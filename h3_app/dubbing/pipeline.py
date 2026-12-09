@@ -1390,7 +1390,12 @@ def _plan(session: sessions.Session, indices: list[int], voice_mode: str, runtim
             if speaker not in speaker_refs:
                 if solo_clean is None:
                     solo_clean = clean_lines(lines, speaker_activity(session))
-                best = speaker_reference(lines, speaker, clean=solo_clean)
+                best = pick_speaker_reference_with_decision(
+                    lines,
+                    speaker,
+                    clean=solo_clean,
+                    clip_resolver=lambda ln: _reference_clip(session, ln),
+                )
                 if best is None:
                     best = max(range(len(lines)), key=lambda i: lines[i]["end"] - lines[i]["start"]
                                if lines[i]["source"] else -1)

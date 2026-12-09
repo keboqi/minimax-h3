@@ -513,6 +513,18 @@ def install_dubbing_page(
                                                             api_key=str(body.get("api_key") or ""))
         return session_answer(request, session_id, status=status)
 
+    @app.post(f"{API}/check-non-speech", include_in_schema=False)
+    @guarded
+    def check_non_speech(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        session_id = str(body.get("session") or "")
+        sess = load(session_id)
+        flagged = review_checks.detect_non_speech_lines(
+            sess.segments,
+            api_key=str(body.get("api_key") or ""),
+        )
+        return {"flagged": flagged, "count": len(flagged)}
+
     @app.put(f"{API}/lines", include_in_schema=False)
     @guarded
     def save_table(request: Request, body: dict = Body(...)):

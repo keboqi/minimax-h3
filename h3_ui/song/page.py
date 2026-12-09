@@ -663,9 +663,15 @@ def install_song_page(app: FastAPI, pages: SongPageState, *, gpu: bool = True) -
                     pages.add_take(latest, engine, run.result, draft, facts)
                     pages.save(owner, latest)
                 # In the background: the take is playable before its score and tags arrive.
+                song_refs = [
+                    (f"Visual inspiration {idx}", ref_path)
+                    for idx, ref_path in enumerate(brief.get("references") or (), start=1)
+                    if ref_path
+                ]
                 media_review.schedule(run.result, brief.get("description") or "", lyrics=brief.get("lyrics") or "",
                                       api_key=writer.get("gemini_api_key") or "",
-                                      enabled=bool(writer.get("review", True)))
+                                      enabled=bool(writer.get("review", True)),
+                                      references=song_refs, context=f"Song · {label}", detailed=True)
             if not run.status.startswith(label):
                 run.status = f"{label} · {run.status}"
 

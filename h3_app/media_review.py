@@ -149,6 +149,26 @@ VIDEO_SCORE_ASPECTS = (
      "(score high if no speech was requested and none is hallucinated)?", SPEECH_LEVELS),
 )
 
+SONG_VOCAL_LEVELS = (
+    "Wrong vocal presence: requested instrumental has singing, or sung lyrics are unintelligible/missing.",
+    "Poor vocal adherence: major vocal dropouts, off-prompt singing, or harsh artifacting.",
+    "Acceptable vocal adherence: generally matches vocal expectations with minor rough spots.",
+    "Good vocal adherence: clear vocal delivery or clean instrumental matching the brief.",
+    "Excellent vocal adherence: crisp, expressive vocals or pure instrumental matching the brief.",
+)
+
+SONG_SCORE_ASPECTS = (
+    ("unwanted_vocals", "vocal_discipline",
+     "Does the track follow vocal vs instrumental expectations (purely instrumental if requested, or audible singing matching lyrics)?",
+     SONG_VOCAL_LEVELS),
+    ("audio_quality", "mix",
+     "How balanced, clear, and free of harsh artifacts or muddiness is the musical arrangement and audio mix?",
+     AUDIO_LEVELS),
+    ("style_consistency", "style",
+     "How faithfully does the instrumentation, genre, mood, and tempo match the song brief?",
+     STYLE_LEVELS),
+)
+
 ADVICE_LEVELS = (
     "Fails the user's advice: the requested fix or preference is completely ignored or contradicted.",
     "Barely addresses the user's advice: small hints, but the main requested point is not met.",
@@ -166,27 +186,30 @@ OVERALL_LEVELS = (
 )
 OVERALL_LABELS = ("Poor take", "Weak take", "Fair take", "Good take", "Strong take")
 
-# Tag questions: (key, question, options or None for yes/no, the tag a yes adds). "none" options add no tag.
+# Tag questions: (key, question, options or None for yes/no, the tag a yes adds). "none"/"other" options add no tag.
 VISUAL_TAGS = (
     ("shot", "What is the main shot type?",
      {"close-up": "A face or object fills the frame.", "medium shot": "People from the waist up, or a mid-sized scene.",
       "wide shot": "Whole bodies or a full location.", "aerial": "Seen from high above.",
-      "none": "None of these fits."}),
+      "other": "Another framing that does not match these."}),
     ("setting", "Where does it take place?",
      {"indoors": "Inside a building or vehicle.", "city": "Outdoors in a town or city.",
       "nature": "Outdoors in nature: countryside, forest, sea, mountains or sky.",
-      "studio": "A plain backdrop, studio or abstract space.", "none": "Cannot tell."}),
+      "studio": "A plain backdrop, studio or abstract space.", "other": "Another setting or unclear."}),
     ("time", "What time of day does it look like?",
-     {"daytime": "", "night": "", "golden hour": "Sunrise or sunset light.", "none": "Cannot tell or not applicable."}),
+     {"daytime": "Bright daylight or daytime interior light.", "night": "Dark nighttime or night exterior lighting.",
+      "golden hour": "Sunrise or sunset warm directional light.", "other": "Unclear time of day or studio-lit."}),
     ("mood", "What is the overall mood?",
-     {"calm": "", "cheerful": "", "dramatic": "Tense or intense.", "sad": "", "eerie": "Dark or unsettling.",
-      "energetic": "Fast and lively.", "none": "No clear mood."}),
+     {"calm": "Relaxed, gentle or peaceful atmosphere.", "cheerful": "Bright, upbeat or joyful tone.",
+      "dramatic": "Tense or intense.", "sad": "Melancholic, somber or sorrowful.", "eerie": "Dark or unsettling.",
+      "energetic": "Fast and lively.", "other": "Neutral mood or none of these."}),
     ("style", "What is the visual style?",
      {"photoreal": "Looks like real camera footage or a photo.", "animation": "Cartoon or 2D animation.",
       "anime": "Japanese anime style.", "3d render": "CGI or 3D rendering.",
-      "illustration": "Painting, drawing or illustration.", "none": "Something else."}),
+      "illustration": "Painting, drawing or illustration.", "other": "Another visual style."}),
     ("people", "How many people are shown?",
-     {"no people": "", "one person": "", "two people": "", "group": "Three or more people."}),
+     {"no people": "No human figures visible.", "one person": "A single person visible.",
+      "two people": "Exactly two people visible.", "group": "Three or more people."}),
     ("animals", "Are animals a main subject?", None, "animals"),
     ("text", "Is legible text or a logo prominent?", None, "text"),
 )
@@ -194,20 +217,27 @@ VIDEO_TAGS = VISUAL_TAGS + (
     ("speech", "Can someone be heard speaking?", None, "dialogue"),
     ("music", "Is music playing?", None, "music"),
     ("motion", "How much does the camera or scene move?",
-     {"static": "Almost still.", "gentle motion": "", "fast motion": "Quick action or camera moves."}),
+     {"static": "Almost still.", "gentle motion": "Slow, subtle subject or camera motion.",
+      "fast motion": "Quick action or camera moves."}),
 )
 SONG_TAGS = (
     ("genre", "What is the main genre?",
-     {"pop": "", "rock": "", "hip hop": "Rap or hip hop.", "electronic": "EDM, house, synth music.",
-      "r&b": "R&B or soul.", "folk": "Folk, acoustic or country.", "jazz": "", "classical": "Orchestral or classical.",
-      "ballad": "A slow emotional song.", "ambient": "Ambient or soundtrack.", "none": "Something else."}),
+     {"pop": "Modern mainstream pop.", "rock": "Guitar-driven or band rock.",
+      "hip hop": "Rap or hip hop.", "electronic": "EDM, house, synth music.",
+      "r&b": "R&B or soul.", "folk": "Folk, acoustic or country.", "jazz": "Swing, smooth, or improvised jazz.",
+      "classical": "Orchestral or classical.", "ballad": "A slow emotional song.",
+      "ambient": "Ambient or soundtrack.", "other": "Another musical genre."}),
     ("vocals", "What vocals are there?",
-     {"male vocals": "", "female vocals": "", "duet": "Two voices.", "choir": "Many voices.",
-      "instrumental": "No vocals."}),
+     {"male vocals": "Primarily male singing voice(s).", "female vocals": "Primarily female singing voice(s).",
+      "duet": "Two voices.", "choir": "Many voices.", "instrumental": "No vocals."}),
     ("mood", "What is the mood?",
-     {"happy": "", "sad": "", "romantic": "", "energetic": "", "calm": "", "dark": "", "epic": "",
-      "none": "No clear mood."}),
-    ("tempo", "What is the tempo?", {"slow tempo": "", "mid tempo": "", "fast tempo": ""}),
+     {"happy": "Upbeat, bright or joyful.", "sad": "Melancholic, sorrowful or reflective.",
+      "romantic": "Tender, warm or affectionate.", "energetic": "Driving, hyped or lively.",
+      "calm": "Peaceful, soft or ambient.", "dark": "Brooding, tense or minor-key.", "epic": "Grand, cinematic or anthemic.",
+      "other": "Neutral or none of these."}),
+    ("tempo", "What is the tempo?",
+     {"slow tempo": "Slow beat or ballad pace.", "mid tempo": "Moderate, steady walking beat.",
+      "fast tempo": "Brisk or high-BPM pace."}),
 )
 
 
@@ -333,6 +363,15 @@ def kind_of(path: str | Path) -> str | None:
     return kind if kind in ("video", "image", "audio") else None
 
 
+def _media_resolution(path: Path, *, use_detailed: bool) -> str:
+    kind = kind_of(path)
+    if kind == "image":
+        return "high"
+    if kind == "video" and use_detailed:
+        return "medium"
+    return "low"
+
+
 def _questions(
     kind: str,
     prompt: str,
@@ -342,18 +381,42 @@ def _questions(
     has_refs: bool = False,
     advice: str = "",
     detailed: bool = False,
+    tag_only: bool = False,
 ) -> tuple[dict[str, dict], tuple]:
+    tags = SONG_TAGS if kind == "audio" else (VIDEO_TAGS if kind == "video" else VISUAL_TAGS)
+    if tag_only:
+        questions = {
+            f"tag_{entry[0]}": (decisions.yes_no(entry[1]) if entry[2] is None else decisions.choice(entry[1], entry[2]))
+            for entry in tags
+        }
+        return questions, tags
+
+    questions: dict[str, dict] = {}
     if kind == "audio":
-        fit = (f"How well does this song match its brief?\nbrief: {prompt}"
-               + (f"\nlyrics: {lyrics[:1500]}" if lyrics else ""))
-        tags = SONG_TAGS
-    else:
+        if prompt or lyrics:
+            if detailed:
+                fit = (
+                    "How well does this song match the Generation prompt and Lyrics in the input?"
+                    if (prompt and lyrics)
+                    else ("How well does this song match the Generation prompt in the input?" if prompt
+                          else "How well does this song match the Lyrics in the input?")
+                )
+            else:
+                fit = (
+                    f"How well does this song match its brief?\nbrief: {prompt}" if prompt
+                    else "How well does this song match its lyrics?"
+                ) + (f"\nlyrics: {lyrics[:1500]}" if lyrics else "")
+            questions["fit"] = decisions.score(fit, FIT_LEVELS)
+    elif prompt:
         noun = "edited image" if edited else ("generated take" if detailed else kind)
-        fit = f"How well does the {noun} match this prompt?\nprompt: {prompt}"
+        fit = (
+            f"How well does the {noun} match the Generation prompt in the input?"
+            if detailed else f"How well does the {noun} match this prompt?\nprompt: {prompt}"
+        )
         if edited:
             fit += "\nJudge whether the requested edit was made, not the whole picture."
-        tags = VIDEO_TAGS if kind == "video" else VISUAL_TAGS
-    questions: dict[str, dict] = {"fit": decisions.score(fit, FIT_LEVELS)}
+        questions["fit"] = decisions.score(fit, FIT_LEVELS)
+
     if detailed or has_refs or advice:
         if has_refs:
             questions["reference_fidelity"] = decisions.score(
@@ -365,20 +428,25 @@ def _questions(
         if kind == "video":
             for answer_key, _score_key, question, levels in VIDEO_SCORE_ASPECTS:
                 questions[answer_key] = decisions.score(question, levels)
+        elif kind == "audio":
+            for answer_key, _score_key, question, levels in SONG_SCORE_ASPECTS:
+                questions[answer_key] = decisions.score(question, levels)
         if advice:
             questions["advice_fit"] = decisions.score(
-                f"How well does the generated take satisfy this user advice?\nuser advice: {advice}",
+                "How well does the generated take satisfy the User advice in the input?",
                 ADVICE_LEVELS,
             )
-        overall_parts = ["its generation prompt"]
+        overall_parts = ["its generation prompt"] if prompt else []
         if has_refs:
             overall_parts.append("the attached reference media")
         if advice:
             overall_parts.append("the user's advice")
         if kind == "video":
             overall_parts.append("overall visual, style, camera, action, continuity, audio, and speech quality")
+        elif kind == "audio":
+            overall_parts.append("vocal adherence, mix balance, and musical style")
         questions["overall"] = decisions.score(
-            "Rate the overall quality of the generated take considering " + ", ".join(overall_parts) + ".",
+            "Rate the overall quality of the generated take considering " + (", ".join(overall_parts) or "overall craft") + ".",
             OVERALL_LEVELS,
         )
     for entry in tags:
@@ -397,9 +465,8 @@ def _tags(answers: Mapping[str, Any], tags: tuple) -> list[str]:
             if probability is not None and probability >= YES_TAG:
                 found.append(entry[3])
         elif isinstance(answer, Mapping) and answer.get("type") == "choice":
-            picked = answer.get("choice")
-            probability = (answer.get("probabilities") or {}).get(picked, answer.get("confidence", 0))
-            if picked and picked != "none" and float(probability or 0) >= CHOICE_TAG:
+            picked, probability, _margin, _conf = decisions.choice_result(answer)
+            if picked and picked not in ("none", "other") and probability >= CHOICE_TAG:
                 found.append(str(picked))
     return found
 
@@ -420,9 +487,12 @@ def _score_percent(answer: Mapping[str, Any] | None) -> int | None:
     return round(fraction * 100) if fraction is not None else None
 
 
-def _label_for(percent: int, labels: tuple[str, ...]) -> str:
+def label_for(percent: int, labels: tuple[str, ...]) -> str:
     fraction = max(0.0, min(1.0, percent / 100.0))
     return labels[min(len(labels) - 1, int(round(fraction * (len(labels) - 1))))]
+
+
+_label_for = label_for
 
 
 def _build_decision_blocks(
@@ -433,55 +503,60 @@ def _build_decision_blocks(
     key: str,
     valid_refs: Sequence[tuple[str, Path]],
     cleaned_prompt: str,
+    cleaned_lyrics: str,
     cleaned_advice: str,
     cleaned_context: str,
     use_detailed: bool,
 ) -> list[dict[str, Any]]:
     if not use_detailed:
-        return [decisions.text(f"A generated {'song' if kind == 'audio' else kind}."), decisions.media(target)]
-
-    media_paths = [ref_path for _, ref_path in valid_refs] + [target]
-    total_bytes = sum(item.stat().st_size for item in media_paths)
-    session = stack.enter_context(gemini.Session(key)) if total_bytes > decisions.MAX_INLINE_BYTES else None
-    uploaded: dict[Path, dict[str, Any]] = {}
-
-    def block_for(media_path: Path) -> dict[str, Any]:
-        if session is None:
-            return decisions.media(media_path)
-        resolved = media_path.resolve()
-        info = uploaded.get(resolved)
-        if info is None:
-            info = session.wait_until_active(session.upload(media_path))
-            uploaded[resolved] = info
-        return decisions.media_uri(info, media_path)
+        raw_items = [
+            decisions.text(f"A generated {'song' if kind == 'audio' else kind}."),
+            decisions.media_spec(target, resolution=_media_resolution(target, use_detailed=False)),
+        ]
+        return decisions.prepare_input_blocks(raw_items, key=key, stack=stack, default_resolution="low")
 
     header_lines = [f"Evaluate the generated {kind} take against its prompt and any attached reference media."]
     if cleaned_context:
         header_lines.append(f"Context: {cleaned_context}")
     if cleaned_prompt:
         header_lines.append(f"Generation prompt: {cleaned_prompt}")
+    if cleaned_lyrics:
+        header_lines.append(f"Lyrics: {cleaned_lyrics[:1500]}")
     if cleaned_advice:
         header_lines.append(f"User advice / requested criteria: {cleaned_advice}")
-    blocks: list[dict[str, Any]] = [decisions.text("\n".join(header_lines))]
+
+    raw_items: list[Any] = [decisions.text("\n".join(header_lines))]
     for label, ref_path in valid_refs:
-        blocks.append(decisions.text(f"Reference media — {label}:"))
-        blocks.append(block_for(ref_path))
-    blocks.append(decisions.text(
+        raw_items.append(decisions.text(f"Reference media — {label}:"))
+        raw_items.append(decisions.media_spec(ref_path, resolution=_media_resolution(ref_path, use_detailed=True)))
+    raw_items.append(decisions.text(
         "Generated take to evaluate (watch the video and listen to its audio):"
         if kind == "video" else f"Generated {kind} to evaluate:"
     ))
-    blocks.append(block_for(target))
-    return blocks
+    raw_items.append(decisions.media_spec(target, resolution=_media_resolution(target, use_detailed=True)))
+    return decisions.prepare_input_blocks(raw_items, key=key, stack=stack, default_resolution="low")
 
 
 def _format_decision_payload(
     answers: Mapping[str, Any],
     tags: tuple,
     *,
+    kind: str = "video",
     use_detailed: bool,
     ref_count: int,
     cleaned_advice: str,
+    tag_only: bool = False,
 ) -> dict[str, Any]:
+    extracted_tags = _tags(answers, tags)
+    if tag_only:
+        return {
+            "status": DONE,
+            "fit": None,
+            "label": "",
+            "tags": extracted_tags,
+            "model": decisions.MODEL,
+            "finished": time.time(),
+        }
     fit_pct = _score_percent(answers.get("fit"))
     overall_pct = _score_percent(answers.get("overall")) if use_detailed else None
     if fit_pct is None and overall_pct is None:
@@ -493,22 +568,25 @@ def _format_decision_payload(
         "status": DONE,
         "fit": fit_pct,
         "label": _label_for(fit_pct, FIT_LABELS),
-        "tags": _tags(answers, tags),
+        "tags": extracted_tags,
         "model": decisions.MODEL,
         "finished": time.time(),
     }
     if use_detailed:
-        breakdown: dict[str, int] = {"prompt": fit_pct}
+        aspect_defs = VIDEO_SCORE_ASPECTS if kind == "video" else (SONG_SCORE_ASPECTS if kind == "audio" else ())
+        breakdown: dict[str, int] = {}
+        if _score_percent(answers.get("fit")) is not None:
+            breakdown["prompt"] = fit_pct
         for answer_key, score_key in (
             ("reference_fidelity", "references"),
-            *((ak, sk) for ak, sk, _, _ in VIDEO_SCORE_ASPECTS),
+            *((ak, sk) for ak, sk, _, _ in aspect_defs),
             ("advice_fit", "advice"),
         ):
             value = _score_percent(answers.get(answer_key))
             if value is not None:
                 breakdown[score_key] = value
         if overall_pct is None:
-            overall_pct = round(sum(breakdown.values()) / len(breakdown))
+            overall_pct = round(sum(breakdown.values()) / len(breakdown)) if breakdown else fit_pct
         payload.update(
             score=overall_pct,
             score_label=_label_for(overall_pct, OVERALL_LABELS),
@@ -530,6 +608,7 @@ def review(
     advice: str = "",
     context: str = "",
     detailed: bool = False,
+    tag_only: bool = False,
 ) -> dict[str, Any]:
     """Score one file against its prompt (plus optional refs & user advice) and tag it.
 
@@ -540,13 +619,14 @@ def review(
     if kind is None:
         raise H3Error(f"{target.name} is not a video, image or audio file.")
     cleaned_prompt = " ".join(str(prompt or "").split())[:MAX_PROMPT_CHARS]
+    cleaned_lyrics = str(lyrics or "").strip()
     cleaned_advice = " ".join(str(advice or "").split())[:MAX_ADVICE_CHARS]
     cleaned_context = " ".join(str(context or "").split())[:MAX_CONTEXT_CHARS]
     valid_refs = _valid_references(references)
-    use_detailed = bool(detailed or valid_refs or cleaned_advice or cleaned_context)
+    use_detailed = False if tag_only else bool(detailed or valid_refs or cleaned_advice or cleaned_context)
     questions, tags = _questions(
-        kind, cleaned_prompt, str(lyrics or "").strip(), edited,
-        has_refs=bool(valid_refs), advice=cleaned_advice, detailed=use_detailed,
+        kind, cleaned_prompt, cleaned_lyrics, edited,
+        has_refs=bool(valid_refs), advice=cleaned_advice, detailed=use_detailed, tag_only=tag_only,
     )
 
     try:
@@ -554,15 +634,123 @@ def review(
             blocks = _build_decision_blocks(
                 stack, target, kind,
                 key=key, valid_refs=valid_refs, cleaned_prompt=cleaned_prompt,
-                cleaned_advice=cleaned_advice, cleaned_context=cleaned_context, use_detailed=use_detailed,
+                cleaned_lyrics=cleaned_lyrics, cleaned_advice=cleaned_advice,
+                cleaned_context=cleaned_context, use_detailed=use_detailed,
             )
             answers = decisions.decide(questions, blocks, key=key, timeout=180)
     except requests.RequestException as exc:
         raise H3Error(f"Gemini Decision could not be reached: {exc}") from exc
 
     return _format_decision_payload(
-        answers, tags, use_detailed=use_detailed, ref_count=len(valid_refs), cleaned_advice=cleaned_advice,
+        answers, tags, kind=kind, use_detailed=use_detailed, ref_count=len(valid_refs),
+        cleaned_advice=cleaned_advice, tag_only=tag_only,
     )
+
+
+def compare_media_pair(
+    path_a: str | Path,
+    path_b: str | Path,
+    *,
+    prompt: str = "",
+    criteria: str = "",
+    references: Sequence[tuple[str, str | Path]] = (),
+    key: str = "",
+) -> dict[str, Any]:
+    """Head-to-head pairwise evaluation of two media takes in one Decision call."""
+    file_a, file_b = Path(path_a), Path(path_b)
+    kind_a, kind_b = kind_of(file_a), kind_of(file_b)
+    if kind_a is None or kind_b is None:
+        raise H3Error("Both items must be valid video, image, or audio files.")
+    if not key:
+        key = decisions.key_or_none("") or ""
+    if not key:
+        raise H3Error("A Gemini API key is required to compare media.")
+    cleaned_prompt = " ".join(str(prompt or "").split())[:MAX_PROMPT_CHARS]
+    cleaned_criteria = " ".join(str(criteria or "").split())[:MAX_ADVICE_CHARS]
+    valid_refs = _valid_references(references)
+
+    header = ["Compare Candidate A and Candidate B side by side."]
+    if cleaned_prompt:
+        header.append(f"Prompt / goal: {cleaned_prompt}")
+    if cleaned_criteria:
+        header.append(f"Evaluation criteria: {cleaned_criteria}")
+
+    raw_items: list[Any] = [decisions.text("\n".join(header))]
+    for label, ref_path in valid_refs:
+        raw_items.append(decisions.text(f"Reference — {label}:"))
+        raw_items.append(decisions.media_spec(ref_path, resolution=_media_resolution(ref_path, use_detailed=True)))
+    raw_items.append(decisions.text("Candidate A:"))
+    raw_items.append(decisions.media_spec(file_a, resolution="high" if kind_a == "image" else "medium"))
+    raw_items.append(decisions.text("Candidate B:"))
+    raw_items.append(decisions.media_spec(file_b, resolution="high" if kind_b == "image" else "medium"))
+
+    options_ab = {
+        "a": "Candidate A clearly outperforms Candidate B.",
+        "b": "Candidate B clearly outperforms Candidate A.",
+        "tie": "Both candidates are roughly equal.",
+    }
+    questions = {
+        "winner": decisions.choice("Overall, which candidate is better?", options_ab),
+        "fidelity": decisions.choice("Which candidate follows the prompt and references better?", options_ab),
+        "quality": decisions.choice("Which candidate has higher visual/audio technical quality?", options_ab),
+    }
+    with ExitStack() as stack:
+        blocks = decisions.prepare_input_blocks(raw_items, key=key, stack=stack, default_resolution="low")
+        answers = decisions.decide(questions, blocks, key=key, timeout=180)
+
+    winner, prob, margin, conf = decisions.choice_result(answers.get("winner"))
+    aspects = {}
+    for k in ("fidelity", "quality"):
+        picked, p, _, _ = decisions.choice_result(answers.get(k))
+        if picked:
+            aspects[k] = {"winner": picked, "probability": round(p, 3)}
+    return {
+        "winner": winner or "tie",
+        "probability": round(prob, 3),
+        "margin": round(margin, 3),
+        "confidence": round(conf, 3),
+        "aspects": aspects,
+    }
+
+
+def rerank_media_by_query(
+    items: Sequence[tuple[str, str]],
+    query: str,
+    *,
+    key: str = "",
+    limit: int = 20,
+) -> list[tuple[str, float]]:
+    """Semantic query re-ranking of media library text summaries in one Decision call."""
+    cleaned_query = " ".join(str(query or "").split())[:300]
+    if not cleaned_query or not items:
+        return []
+    resolved_key = decisions.key_or_none(key) if key else decisions.key_or_none("")
+    if not resolved_key:
+        return []
+    batch = list(items)[:max(1, int(limit))]
+    lines = [f"Search query: {cleaned_query}", "Candidates:"]
+    questions: dict[str, dict[str, Any]] = {}
+    rel_levels = (
+        "Irrelevant to the search query.",
+        "Weakly related; barely matches the query.",
+        "Moderately relevant; matches part of the query.",
+        "Relevant; matches the main intent of the query.",
+        "Highly relevant; matches the exact subject, mood, and details.",
+    )
+    for idx, (asset_id, summary) in enumerate(batch):
+        snippet = " ".join(str(summary or "").split())[:240]
+        lines.append(f"[{idx}] id={asset_id} :: {snippet}")
+        questions[f"rel_{idx}"] = decisions.score(
+            f"How relevant is candidate [{idx}] to the search query?",
+            rel_levels,
+        )
+    answers = decisions.decide(questions, "\n".join(lines), key=resolved_key, timeout=60)
+    scored: list[tuple[str, float]] = []
+    for idx, (asset_id, _summary) in enumerate(batch):
+        frac = decisions.score_fraction(answers.get(f"rel_{idx}"))
+        scored.append((asset_id, float(frac if frac is not None else 0.0)))
+    scored.sort(key=lambda pair: pair[1], reverse=True)
+    return scored
 
 
 def _add_library_tags(path: str | Path, tags: list[str]) -> None:
@@ -592,13 +780,21 @@ def schedule(
     advice: str = "",
     context: str = "",
     detailed: bool = False,
+    tag_only: bool = False,
 ) -> bool:
     """Review ``path`` in the background; True when a review was started.
 
-    Nothing starts without a prompt, a Gemini key, or when ``enabled`` is off. A pending
-    marker is written at once so pages can show that a score is coming.
+    Starts when ``enabled`` is True, a Gemini key is active, and either a prompt,
+    lyrics, references, advice, or ``tag_only=True`` is provided.
     """
-    if not enabled or not path or not str(prompt or "").strip() or kind_of(path) is None:
+    has_signal = bool(
+        tag_only
+        or str(prompt or "").strip()
+        or str(lyrics or "").strip()
+        or references
+        or str(advice or "").strip()
+    )
+    if not enabled or not path or not has_signal or kind_of(path) is None:
         return False
     key = decisions.key_or_none(api_key)
     if key is None or not Path(path).is_file():
@@ -616,6 +812,7 @@ def schedule(
                 payload = review(
                     target, prompt, key=key, lyrics=lyrics, edited=edited,
                     references=ref_list, advice=advice, context=context, detailed=detailed,
+                    tag_only=tag_only,
                 )
             except Exception as exc:  # noqa: BLE001 - a review never affects the generation
                 payload = {"status": FAILED, "error": str(exc)[:300], "finished": time.time()}

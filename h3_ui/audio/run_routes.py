@@ -10,6 +10,7 @@ import uuid
 from fastapi import Body, FastAPI, HTTPException, Request
 
 from h3_app.audio import align as audio_align
+from h3_app.audio import decision_qc as audio_decision_qc
 from h3_app.audio import library as audio_library
 from h3_app.audio import music as audio_music
 from h3_app.audio import sfx as audio_sfx
@@ -95,24 +96,39 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                 temp_val = float(body["temperature"]) if body.get("temperature") not in (None, "") else default_temp
                 top_p_val = float(body["top_p"]) if body.get("top_p") not in (None, "") else default_top_p
                 top_k_val = int(body["top_k"]) if body.get("top_k") not in (None, "") else default_top_k
-                res = audio_tts.synthesize_single_speech(
-                    str(body.get("text") or ""),
-                    runtime,
-                    engine=resolved_engine,
-                    instructions=str(body.get("instructions") or ""),
-                    reference_audio=ref_path or None,
-                    reference_transcript=ref_transcript,
-                    language=str(body.get("language") or "Auto"),
-                    guidance_scale=guidance_val,
-                    temperature=temp_val,
-                    top_p=top_p_val,
-                    top_k=top_k_val,
-                    seed=seed_val,
-                    align_output=bool(body.get("align_output", True)),
-                    free_gpu=pages.services.free_gpu,
-                    hf_token=pages.services.hf_token(),
-                    report=lambda m: setattr(run, "status", m),
-                )
+                variations = max(1, min(4, int(body.get("variations") or 1)))
+                takes_out = [
+                    audio_tts.synthesize_single_speech(
+                        str(body.get("text") or ""),
+                        runtime,
+                        engine=resolved_engine,
+                        instructions=str(body.get("instructions") or ""),
+                        reference_audio=ref_path or None,
+                        reference_transcript=ref_transcript,
+                        language=str(body.get("language") or "Auto"),
+                        guidance_scale=guidance_val,
+                        temperature=temp_val,
+                        top_p=top_p_val,
+                        top_k=top_k_val,
+                        seed=seed_val if idx == 0 else -1,
+                        align_output=bool(body.get("align_output", True)),
+                        free_gpu=pages.services.free_gpu,
+                        hf_token=pages.services.hf_token(),
+                        report=lambda m: setattr(run, "status", m),
+                    )
+                    for idx in range(variations)
+                ]
+                res = takes_out[0]
+                tts_qc = None
+                if len(takes_out) > 1:
+                    tts_qc = audio_decision_qc.evaluate_speech_takes_batch(
+                        takes_out,
+                        text=str(body.get("text") or ""),
+                        direction=str(body.get("instructions") or ""),
+                        voice_ref=ref_path or None,
+                    )
+                    if tts_qc and 0 <= int(tts_qc["winner_index"]) < len(takes_out):
+                        res = takes_out[int(tts_qc["winner_index"])]
                 recent = pages.record_take(
                     owner,
                     kind="tts",
@@ -145,6 +161,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                     "reference_transcript": ref_transcript,
                     "words": res.words,
                     "recent_takes": recent,
+                    **({"decision_qc": tts_qc} if tts_qc else {}),
                 }
                 run.status = f"Generated {res.duration_seconds:.2f}s ({res.backend_label})"
 
@@ -184,6 +201,18 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                     report=lambda m: setattr(run, "status", m),
                     **drama3_options,
                 )
+                vd_qc = None
+                rec_idx = None
+                valid_with_idx = [(idx, c) for idx, c in enumerate(candidates) if c.audio_path is not None]
+                if len(valid_with_idx) > 1:
+                    chosen_cand, vd_qc = audio_decision_qc.pick_best_voice_candidate(
+                        [c for _, c in valid_with_idx],
+                        description=str(body.get("description") or ""),
+                        preview_text=str(body.get("preview_text") or ""),
+                        language=str(body.get("language") or "Auto"),
+                    )
+                    if vd_qc is not None:
+                        rec_idx = next((idx for idx, c in valid_with_idx if c is chosen_cand), None)
                 run.payload = {
                     "candidates": [
                         {
@@ -195,7 +224,8 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                             "error": c.error,
                         }
                         for c in candidates
-                    ]
+                    ],
+                    **({"recommended_index": rec_idx, "decision_qc": vd_qc} if vd_qc else {}),
                 }
                 ok_count = sum(1 for c in candidates if c.audio_path is not None)
                 run.status = f"Audition ready ({ok_count}/{len(candidates)} candidate takes)"
@@ -228,6 +258,17 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                     free_gpu=pages.services.free_gpu,
                     hf_token=pages.services.hf_token(),
                 )
+                sfx_qc = None
+                rec_idx = None
+                valid_sfx = [(idx, t) for idx, t in enumerate(takes) if t.audio_path is not None]
+                if len(valid_sfx) > 1:
+                    chosen_sfx, sfx_qc = audio_decision_qc.pick_best_sfx_take(
+                        [t for _, t in valid_sfx],
+                        prompt=desc,
+                        context=f"Audio Studio · role={role}",
+                    )
+                    if sfx_qc is not None:
+                        rec_idx = next((idx for idx, t in valid_sfx if t is chosen_sfx), None)
                 recent: list[dict[str, Any]] = []
                 for idx, t in enumerate(takes):
                     if t.audio_path is not None:
@@ -253,6 +294,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                         for t in takes
                     ],
                     "recent_takes": recent,
+                    **({"recommended_index": rec_idx, "decision_qc": sfx_qc} if sfx_qc else {}),
                 }
                 run.status = f"Generated {sum(1 for t in takes if t.audio_path)} sound clip(s)"
 

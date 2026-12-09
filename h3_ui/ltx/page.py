@@ -492,9 +492,20 @@ def install_ltx_page(app: FastAPI, pages: LtxPageState, *, gpu: bool = True) -> 
             state = pages.load(owner)
             if issue := pages.issue(state):
                 raise H3Error(issue)
+            mode = state["mode"]
+            media = dict(state["media"])
             values = pages.job_values(state)
             prompt, writer = state["prompt"], dict(state["writer"])
         media_indices = tuple(index for name, index in MEDIA_INDICES.items() if values[index])
+        ltx_refs: list[tuple[str, str]] = []
+        if mode == IMAGE:
+            for slot in KEYFRAMES:
+                if media.get(slot):
+                    ltx_refs.append((slot.replace("_", " "), media[slot]))
+        elif mode == REFERENCE:
+            for idx, ref_path in enumerate(media.get("references") or (), start=1):
+                if ref_path:
+                    ltx_refs.append((f"Reference {idx}", ref_path))
 
         def work(run: LtxRun):
             job = JOBS.accept(owner, FAMILY, values, callback=JOBS.callbacks[FAMILY], key=uuid.uuid4().hex,
@@ -515,7 +526,8 @@ def install_ltx_page(app: FastAPI, pages: LtxPageState, *, gpu: bool = True) -> 
                     pages.save(owner, latest)
                 # In the background: the video plays before its score and tags arrive.
                 media_review.schedule(run.result, prompt, api_key=writer.get("gemini_api_key") or "",
-                                      enabled=bool(writer.get("review", True)), detailed=True)
+                                      enabled=bool(writer.get("review", True)),
+                                      references=ltx_refs, context=f"LTX 2.5 · {mode}", detailed=True)
             if run.error is None and not run.result and run.status.startswith("Error"):
                 run.error = run.status
 

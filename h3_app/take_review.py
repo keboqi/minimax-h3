@@ -12,6 +12,7 @@ prompt, active reference media, scene context, and optional user advice):
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -495,6 +496,24 @@ def _build_review_brief(take_input: TakeReviewInput, attached_refs: Sequence[tup
             "User advice / requested improvements (prioritize these):\n"
             + take_input.advice.strip()
         )
+    decision_summary = media_review.public(take_input.take_path)
+    if decision_summary and decision_summary.get("status") == media_review.DONE:
+        score_val = decision_summary.get("score")
+        fit_val = decision_summary.get("fit")
+        aspects = decision_summary.get("scores") or {}
+        parts = []
+        if score_val is not None:
+            parts.append(f"overall={score_val}/100")
+        elif fit_val is not None:
+            parts.append(f"fit={fit_val}/100")
+        if isinstance(aspects, Mapping) and aspects:
+            aspect_str = ", ".join(f"{k}={v}" for k, v in aspects.items())
+            parts.append(f"breakdown: {aspect_str}")
+            weak = [f"{k}={v}" for k, v in aspects.items() if isinstance(v, (int, float)) and v < 70]
+            if weak:
+                parts.append("low dimensions (<70) to inspect closely: " + ", ".join(weak))
+        if parts:
+            brief_lines.append("Automated Gemini Decision pre-scores: " + "; ".join(parts))
     return "\n".join(brief_lines)
 
 
@@ -581,3 +600,150 @@ def review_take_with_gemini(
     if save:
         media_review.save_llm(take_input.take_path, result)
     return result
+
+
+def rank_takes_comparative(
+    take_paths: Sequence[str | Path],
+    *,
+    prompt: str = "",
+    references: Sequence[tuple[str, str | Path]] = (),
+    api_key: str = "",
+    key: str = "",
+    max_takes: int = 4,
+) -> dict[str, Any]:
+    """Compare 2–4 candidate video/image takes in ONE Gemini Decision call and pick the strongest."""
+    resolved_key = decisions.key_or_none(key or api_key)
+    if not resolved_key:
+        raise H3Error("A Gemini API key is required to rank takes.")
+    candidates = [Path(p) for p in take_paths if p and Path(p).is_file()][:max(2, int(max_takes))]
+    if len(candidates) < 2:
+        if len(candidates) == 1:
+            return {"winner_index": 0, "winner_path": str(candidates[0]), "confidence": 1.0, "margin": 1.0, "passes": True}
+        raise H3Error("At least one valid take file is required to rank.")
+
+    resolution = "low" if len(candidates) > 2 else "medium"
+    header = ["Compare the candidate takes against the prompt and references, and select the best overall take."]
+    if prompt.strip():
+        header.append(f"Prompt: {' '.join(prompt.split())[:3000]}")
+    raw_items: list[Any] = [decisions.text("\n".join(header))]
+    for label, ref_path in references or ():
+        rp = Path(ref_path)
+        if rp.is_file() and media_review.kind_of(rp) is not None:
+            ref_res = "high" if media_review.kind_of(rp) == "image" else "low"
+            raw_items.append(decisions.text(f"Reference — {label}:"))
+            raw_items.append(decisions.media_spec(rp, resolution=ref_res))
+
+    choice_options: dict[str, str] = {}
+    questions: dict[str, dict[str, Any]] = {}
+    for idx, path in enumerate(candidates):
+        raw_items.append(decisions.text(f"Take {idx + 1} ({path.name}):"))
+        res = "high" if media_review.kind_of(path) == "image" else resolution
+        raw_items.append(decisions.media_spec(path, resolution=res))
+        choice_options[f"take_{idx}"] = f"Take {idx + 1} is the strongest overall match to prompt, references, and craft."
+        questions[f"pass_{idx}"] = decisions.yes_no(
+            f"Does Take {idx + 1} pass baseline visual/audio quality without major glitches or prompt misses?",
+            yes="Clean, usable take matching key requirements.",
+            no="Has major artifacts, drift, or broken prompt elements.",
+        )
+    questions["winner"] = decisions.choice("Which take is best overall?", choice_options)
+
+    with ExitStack() as stack:
+        blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack, default_resolution=resolution)
+        answers = decisions.decide(questions, blocks, key=resolved_key, timeout=180)
+
+    picked, prob, margin, conf = decisions.choice_result(answers.get("winner"))
+    winner_index = 0
+    if picked and picked.startswith("take_"):
+        try:
+            winner_index = max(0, min(len(candidates) - 1, int(picked.split("_", 1)[1])))
+        except ValueError:
+            winner_index = 0
+    pass_probs = [decisions.yes_probability(answers.get(f"pass_{i}")) for i in range(len(candidates))]
+    winner_pass = pass_probs[winner_index]
+    return {
+        "winner_index": winner_index,
+        "winner_path": str(candidates[winner_index]),
+        "probability": round(prob, 3),
+        "margin": round(margin, 3),
+        "confidence": round(conf, 3),
+        "passes": True if winner_pass is None else winner_pass >= 0.55,
+        "pass_probabilities": [round(p, 3) if p is not None else None for p in pass_probs],
+    }
+
+
+def audit_storyboard_continuity(
+    shot_clips: Sequence[str | Path],
+    *,
+    scene_context: str = "",
+    api_key: str = "",
+    key: str = "",
+) -> dict[str, Any]:
+    """Audit adjacent storyboard shot pairs for identity, lighting, wardrobe, and transition continuity."""
+    resolved_key = decisions.key_or_none(key or api_key)
+    if not resolved_key:
+        raise H3Error("A Gemini API key is required to audit storyboard continuity.")
+    clips = [Path(p) for p in shot_clips if p and Path(p).is_file()][:6]
+    if len(clips) < 2:
+        return {"pairs": [], "issues": [], "overall_ok": True}
+
+    header = ["Audit visual and audio continuity between consecutive storyboard shots."]
+    if scene_context.strip():
+        header.append(f"Scene context: {' '.join(scene_context.split())[:1500]}")
+    raw_items: list[Any] = [decisions.text("\n".join(header))]
+    for idx, clip in enumerate(clips, start=1):
+        raw_items.append(decisions.text(f"Shot {idx}:"))
+        raw_items.append(decisions.media_spec(clip, resolution="low"))
+
+    questions: dict[str, dict[str, Any]] = {}
+    for i in range(len(clips) - 1):
+        pair_label = f"Shot {i + 1} to Shot {i + 2}"
+        questions[f"identity_{i}"] = decisions.yes_no(
+            f"Between {pair_label}, do recurring characters maintain consistent facial identity and build?",
+            yes="Same recognizable character appearance.",
+            no="Noticeable identity drift or different face/person.",
+        )
+        questions[f"lighting_{i}"] = decisions.yes_no(
+            f"Between {pair_label}, are lighting, palette, and environment consistent for the cut?",
+            yes="Consistent palette, time of day, and setting.",
+            no="Jarring lighting or color shift.",
+        )
+        questions[f"wardrobe_{i}"] = decisions.yes_no(
+            f"Between {pair_label}, do wardrobe and key props stay consistent?",
+            yes="Outfits and props match across the cut.",
+            no="Changed outfit or missing/altered key prop.",
+        )
+        questions[f"transition_{i}"] = decisions.yes_no(
+            f"Between {pair_label}, is the cut smooth without continuity breaks or jarring camera reversal?",
+            yes="Natural editorial progression.",
+            no="Awkward jump cut or reversed screen direction.",
+        )
+
+    with ExitStack() as stack:
+        blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack, default_resolution="low")
+        answers = decisions.decide(questions, blocks, key=resolved_key, timeout=180)
+
+    pairs: list[dict[str, Any]] = []
+    issues: list[str] = []
+    for i in range(len(clips) - 1):
+        dims = {}
+        pair_failed: list[str] = []
+        for dim in ("identity", "lighting", "wardrobe", "transition"):
+            p = decisions.yes_probability(answers.get(f"{dim}_{i}"))
+            dims[dim] = round(p, 3) if p is not None else None
+            if p is not None and p < 0.55:
+                pair_failed.append(dim)
+        ok = not pair_failed
+        if not ok:
+            issues.append(f"Shot {i + 1} → {i + 2}: {', '.join(pair_failed)}")
+        pairs.append({
+            "from_shot": i + 1,
+            "to_shot": i + 2,
+            "ok": ok,
+            "scores": dims,
+            "issues": pair_failed,
+        })
+    return {
+        "pairs": pairs,
+        "issues": issues,
+        "overall_ok": not issues,
+    }

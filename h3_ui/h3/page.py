@@ -955,6 +955,36 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
 
         return start(owner, SCORE, work)
 
+    @app.post(f"{API}/takes/rank", include_in_schema=False)
+    @guarded
+    def rank_takes(request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        with pages.lock:
+            state = pages.load(owner)
+            raw_paths = body.get("paths") or state.get("results") or []
+            seen: set[str] = set()
+            valid_paths: list[str] = []
+            for p in raw_paths:
+                sp = str(p or "").strip()
+                if not sp or sp in seen:
+                    continue
+                valid = owned_result_path(state, sp)
+                seen.add(valid)
+                valid_paths.append(valid)
+            if not valid_paths:
+                raise H3Error("Choose at least one generated video take to rank.")
+            take_input, _ = pages.take_input(state, valid_paths[0])
+            writer = dict(state.get("writer") or {})
+        api_key = str(body.get("gemini_api_key") or writer.get("gemini_api_key") or "")
+        prompt = str(body.get("prompt") or take_input.prompt or state.get("prompt") or "")
+        ranked = take_review.rank_takes_comparative(
+            valid_paths,
+            prompt=prompt,
+            references=list(take_input.references)[:4],
+            api_key=api_key,
+        )
+        return {"ranking": ranked}
+
     @app.post(f"{API}/input-upscale", include_in_schema=False)
     @guarded
     def input_upscale(request: Request, body: dict = Body(...)):

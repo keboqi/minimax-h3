@@ -55,6 +55,7 @@
     basaltBusy: false,
     drama3Error: null,
     geminiKey: null,
+    decision: null,
     openaiKey: null,
     hfToken: null,
     projects: null,
@@ -488,6 +489,33 @@
 
   };
 
+  const renderDecision = () => {
+    const d = app.decision;
+    const box = $("decision-controls");
+    if (!d || !box) return;
+    box.hidden = false;
+    $("decision-enabled").checked = Boolean(d.setting_enabled);
+    $("decision-enabled").disabled = Boolean(d.env_disabled);
+    $("decision-tier").value = d.tier === "paid" ? "paid" : "free";
+    const pill = $("decision-status-pill");
+    if (d.env_disabled) {
+      pill.className = "pill warn";
+      pill.textContent = "Disabled by H3_DECISION=0";
+    } else if (!d.enabled) {
+      pill.className = "pill muted-pill";
+      pill.textContent = "Off";
+    } else if (!d.key_ready) {
+      pill.className = "pill warn";
+      pill.textContent = "Waiting for Gemini key";
+    } else {
+      pill.className = "pill";
+      pill.textContent = `Active · ${d.tier === "paid" ? "Paid tier" : "Free tier"}`;
+    }
+    const u = d.usage || {};
+    $("decision-telemetry").textContent =
+      `RPM ${u.rpm_used ?? 0}/${u.rpm_limit ?? 200} · TPM ${u.tpm_used ?? 0}/${u.tpm_limit ?? 50000} · Calls ${u.requests ?? 0} · Errors ${u.errors ?? 0}`;
+  };
+
   const renderGemini = () => {
     const gk = app.geminiKey;
     $("gemini-key-form").hidden = false;
@@ -503,6 +531,7 @@
       gPill.textContent = "Not configured";
     }
     $("gemini-key-clear").hidden = !gk.session_set;
+    renderDecision();
   };
 
   const renderHfToken = () => {
@@ -1934,6 +1963,7 @@
     }],
     gemini: ["Gemini key status", "/gemini-key", (data) => {
       app.geminiKey = data.gemini_key;
+      if (data.decision) app.decision = data.decision;
       renderGemini();
     }],
     hf: ["Hugging Face token status", "/hf-token", (data) => {
@@ -2137,6 +2167,7 @@
       const data = await post("/gemini-key", {api_key: raw});
       input.value = "";
       app.geminiKey = data.gemini_key;
+      if (data.decision) app.decision = data.decision;
       renderGemini();
       toast(data.message);
     }));
@@ -2145,7 +2176,29 @@
       const data = await request("DELETE", "/gemini-key");
       $("gemini-key-input").value = "";
       app.geminiKey = data.gemini_key;
+      if (data.decision) app.decision = data.decision;
       renderGemini();
+      toast(data.message);
+    }));
+
+    $("decision-enabled").addEventListener("change", guard(async (event) => {
+      const data = await post("/decision", {enabled: event.target.checked});
+      app.decision = data.decision;
+      renderDecision();
+      toast(data.message);
+    }));
+
+    $("decision-tier").addEventListener("change", guard(async (event) => {
+      const data = await post("/decision", {tier: event.target.value});
+      app.decision = data.decision;
+      renderDecision();
+      toast(data.message);
+    }));
+
+    $("decision-reset-usage").addEventListener("click", guard(async () => {
+      const data = await post("/decision", {reset_usage: true});
+      app.decision = data.decision;
+      renderDecision();
       toast(data.message);
     }));
 

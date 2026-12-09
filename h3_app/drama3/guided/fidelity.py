@@ -269,11 +269,16 @@ def _change_lines(changes: list[tuple]) -> list[tuple[str, str]]:
     return lines
 
 
+_DECISION_POLICY = (
+    "Policy: an AI script writer copied an author's text and may ONLY fix obvious typos: a misspelling, "
+    "a wrong Chinese character that sounds the same, an accidentally doubled word or character, or a "
+    "dropped character restored in a name. Answer YES only when the change is strictly such a repair "
+    "with spoken sound and meaning unchanged."
+)
 _DECISION_REPAIR = (
-    "A script writer copied an author's text and may only fix obvious typos: a misspelling, a wrong "
-    "Chinese character that sounds the same, an accidentally doubled word or character, or a dropped "
-    "character restored in a name. Is this change such a repair, with what is heard and meant unchanged?\n"
-    "source: {source}\nscript: {script}")
+    "Is change_{index} strictly a typo repair with meaning and spoken sound unchanged?\n"
+    "source: {source}\nscript: {script}"
+)
 # A Decision verdict counts as a typo repair at or above this probability.
 REPAIR_THRESHOLD = 0.85
 # With Decision, more and larger changes can be judged in one request than Gemma's JSON reply allows.
@@ -300,11 +305,19 @@ def repair_probabilities(changes: list[tuple]) -> list[float | None] | None:
     if key is None or not words:
         return None
     lines = _change_lines([changes[index] for index in words])
-    questions = {f"change_{index}": decisions.yes_no(_DECISION_REPAIR.format(source=source, script=script))
-                 for index, (source, script) in zip(words, lines)}
+    questions = {
+        f"change_{index}": decisions.yes_no(
+            _DECISION_REPAIR.format(index=index, source=source, script=script),
+            yes="Strictly a typo, homophone character, duplicate removal, or restored character keeping meaning unchanged.",
+            no="Alters meaning, word choice, facts, negation, or phrasing beyond typo repair.",
+        )
+        for index, (source, script) in zip(words, lines)
+    }
+    shared_input = decisions.text(
+        "Each question checks one edit an AI script writer made to an author's text.\n" + _DECISION_POLICY
+    )
     try:
-        answers = decisions.decide(questions, decisions.text(
-            "Each question shows one edit an AI script writer made to an author's text."), key=key, timeout=30)
+        answers = decisions.decide(questions, shared_input, key=key, timeout=30)
     except H3Error:
         return None
     return [decisions.yes_probability(answers.get(f"change_{index}")) for index in range(len(changes))]

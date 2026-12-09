@@ -49,6 +49,58 @@ def speaker_reference(lines: list[dict], speaker: str, clean: set[int] | None = 
                                          abs(item[1]["end"] - item[1]["start"] - high)))[0]
 
 
+def pick_speaker_reference_with_decision(
+    lines: list[dict],
+    speaker: str,
+    *,
+    clean: set[int] | None = None,
+    clip_resolver: Any = None,
+    api_key: str = "",
+) -> int | None:
+    """Rank up to 3 clean reference lines for ``speaker`` by acoustic clarity via Gemini Decision."""
+    from pathlib import Path
+    from h3_app.audio import decision_qc
+    from h3_app.llm import decisions
+
+    fallback = speaker_reference(lines, speaker, clean=clean)
+    key = decisions.key_or_none(api_key)
+    if key is None or fallback is None or clip_resolver is None:
+        return fallback
+    own = [(i, s) for i, s in enumerate(lines) if s["speaker"] == speaker and s.get("source")]
+    if clean:
+        solo = [(i, s) for i, s in own if i in clean]
+        if solo:
+            own = solo
+    low, high = REFERENCE_RANGE
+    pool = sorted(
+        [(i, s) for i, s in own if (s["end"] - s["start"]) >= MIN_REFERENCE_SECONDS],
+        key=lambda item: (low <= (item[1]["end"] - item[1]["start"]) <= high, item[1]["end"] - item[1]["start"]),
+        reverse=True,
+    )[:3]
+    if len(pool) < 2:
+        return fallback
+    try:
+        candidates = []
+        for idx, line in pool:
+            clip_path = clip_resolver(line)
+            if clip_path and Path(clip_path).is_file():
+                candidates.append((idx, Path(clip_path)))
+        if len(candidates) < 2:
+            return fallback
+        best_item, _verdict = decision_qc.pick_best_voice_candidate(
+            [p for _, p in candidates],
+            description=f"Clean solo voice cloning reference for speaker {speaker} in video dubbing (no music, noise, reverb, or crosstalk).",
+            preview_text=" | ".join(str(lines[idx].get("source") or "")[:120] for idx, _ in candidates),
+            api_key=key,
+        )
+        for idx, clip_path in candidates:
+            if clip_path == best_item:
+                return idx
+    except Exception:
+        pass
+    return fallback
+
+
 def session_has_diarization(session: sessions.Session) -> bool:
     """Whether ``session`` ran speaker diarization (Nemotron 3 Diarization or Pyannote) on a transcribe-only engine."""
     transcript = session.data.get("transcript")

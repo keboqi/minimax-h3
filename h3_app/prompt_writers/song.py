@@ -63,11 +63,92 @@ Request:
 {idea}"""
 
 
-def _song_style(idea: str) -> tuple[song_brief.Genre | None, int | None]:
-    """Gemma's style profile and stated tempo for ``idea``; (None, None) leaves it to the keyword rules."""
+def classify_song_style_with_decision(
+    description: str,
+    lyrics: str = "",
+    *,
+    api_key: str = "",
+) -> dict[str, Any] | None:
+    """Classify song style, tempo, vocal mode, language, and era in one Gemini Decision call."""
+    from h3_app.llm import decisions
+
+    key = decisions.key_or_none(api_key)
+    idea = str(description or "").strip()
+    if key is None or (not idea and not str(lyrics or "").strip()):
+        return None
+    context_text = (
+        f"Song idea / brief: {idea[:1500]}"
+        + (f"\nLyrics excerpt: {str(lyrics or '').strip()[:800]}" if str(lyrics or "").strip() else "")
+    )
+    questions = {
+        "genre": decisions.choice(
+            "Which song planner structural profile fits this music request best?",
+            {
+                "verse-chorus": "Pop, rock, R&B, soul, jazz, metal, or songs built around verses and a hook chorus.",
+                "rap": "Rap, hip-hop, trap, drill, grime, or rhythmic spoken flow.",
+                "dance": "EDM, house, techno, trance, or club music built on builds and drops.",
+                "ballad": "Slow, restrained ballad, folk, acoustic, country, or lullaby.",
+                "ambient": "Ambient, cinematic, soundtrack, lo-fi, meditation, or underscore drone.",
+            },
+        ),
+        "instrumental": decisions.yes_no(
+            "Does this request ask for an instrumental track without singing/vocals?",
+            yes="Explicitly instrumental / no vocals / background underscore without singing.",
+            no="Wants singing, rap vocals, duet, choir, or does not forbid vocals.",
+        ),
+        "mood": decisions.choice(
+            "What is the dominant mood of the request?",
+            {
+                "upbeat": "Cheerful, groovy, bright, or celebratory.",
+                "energetic": "Driving, high-energy, hyped, or intense.",
+                "romantic": "Tender, warm, or romantic.",
+                "melancholic": "Sad, bittersweet, nostalgic, or emotional.",
+                "calm": "Peaceful, relaxed, soft, or dreamy.",
+                "dark": "Tense, moody, brooding, or suspenseful.",
+                "epic": "Grand, orchestral, heroic, or anthemic.",
+            },
+        ),
+        "tempo": decisions.choice(
+            "What tempo bucket matches the request?",
+            {
+                "slow": "Slow pace (~60-85 BPM): ballad, ambient, relaxed.",
+                "mid": "Moderate steady groove (~86-115 BPM): mid-tempo pop, R&B, folk.",
+                "fast": "Brisk or driving pace (~116-160 BPM): dance, upbeat rock, energetic hip-hop.",
+            },
+        ),
+    }
+    try:
+        answers = decisions.decide(questions, decisions.text(context_text), key=key, timeout=20)
+    except Exception:
+        return None
+    genre_name, _p, _m, _c = decisions.choice_result(answers.get("genre"))
+    mood_name, _, _, _ = decisions.choice_result(answers.get("mood"))
+    tempo_bucket, _, _, _ = decisions.choice_result(answers.get("tempo"))
+    inst_p = decisions.yes_probability(answers.get("instrumental"))
+    bpm = song_brief.extract_bpm(idea)
+    if bpm is None and tempo_bucket in ("slow", "mid", "fast"):
+        bpm = {"slow": 76, "mid": 100, "fast": 126}[tempo_bucket]
+    return {
+        "genre": genre_name,
+        "mood": mood_name,
+        "tempo": tempo_bucket,
+        "bpm": bpm,
+        "instrumental": bool(inst_p is not None and inst_p >= 0.6),
+    }
+
+
+def _song_style(idea: str, *, lyrics: str = "", api_key: str = "") -> tuple[song_brief.Genre | None, int | None]:
+    """Decision-first (when keyed), else Gemma/heuristic style profile and stated tempo for ``idea``."""
     idea = str(idea or "").strip()
     if not idea:
         return None, None
+    explicit_bpm = song_brief.extract_bpm(idea)
+    dec = classify_song_style_with_decision(idea, lyrics=lyrics, api_key=api_key)
+    if dec is not None:
+        genre = song_brief.GENRES.get(str(dec.get("genre") or "").strip().lower())
+        bpm = explicit_bpm if explicit_bpm is not None else dec.get("bpm")
+        valid = isinstance(bpm, (int, float)) and not isinstance(bpm, bool) and 40 <= bpm <= 220
+        return genre, round(bpm) if valid else None
     # The writer waits on this, so give up quickly and let the keyword rules decide.
     answer = gemma.ask_json(_STYLE_REQUEST.format(idea=idea[:2000]), max_output_tokens=64, timeout=8)
     if answer is None:
@@ -107,7 +188,7 @@ def enhance_music3_prompt(
     request_text = original_caption
     if not request_text and draft_lyrics:
         request_text = "Create a fitting music description for these lyrics."
-    genre, bpm = _song_style(original_caption)
+    genre, bpm = _song_style(original_caption, lyrics=original_lyrics, api_key=temporary_api_key)
     brief = song_brief.build_brief(
         engine="MiniMax Music 3", max_seconds=duration, vocals=vocals,
         language=language, use=use, lyrics_policy=lyrics_policy, notes=notes,
@@ -181,7 +262,7 @@ def enhance_yue2_prompt(
     request_text = original_style
     if not request_text and draft_lyrics:
         request_text = "Create a fitting production style for these lyrics."
-    genre, bpm = _song_style(original_style)
+    genre, bpm = _song_style(original_style, lyrics=original_lyrics, api_key=temporary_api_key)
     brief = song_brief.build_brief(
         engine="YuE2", max_seconds=duration, vocals=vocals, language=language,
         use=use, lyrics_policy=lyrics_policy, notes=notes, idea=original_style,

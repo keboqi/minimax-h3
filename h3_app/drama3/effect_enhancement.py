@@ -250,6 +250,18 @@ def copy_prompt(shots, token, runtime):
     return f"{read_system_prompt(prompt_path(runtime), 'Sound Stage effects')}\n\n{request_text(shots, token)}"
 
 
+def audit_effect_stack_with_decision(image_path, stack, *, shot_prompt="", api_key=""):
+    """Optionally audit a validated effect stack against the still image via Gemini Decision."""
+    from h3_app.drama3 import visual_decision
+
+    return visual_decision.audit_effect_stack(
+        image_path,
+        stack,
+        shot_prompt=shot_prompt,
+        api_key=api_key,
+    )
+
+
 def shot_request_text(shot, token, *, can_add_regions=True, user_direction=""):
     direction = _normalize_text(user_direction, 400)
     payload = {

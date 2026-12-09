@@ -42,6 +42,8 @@ class RunOptions:
     h3_settings: Mapping[str, Any] = field(default_factory=dict)
     # Off: later windows reuse window 1's prompt instead of getting their own.
     auto_prompts: bool = True
+    # Off: run Gemini Decision window QC after each rendered window when keyed.
+    auto_qc: bool = False
 
 
 # With no edit request, a later window is written from the prompt before it.
@@ -289,7 +291,26 @@ class WindowRunner:
         _drop_extras(Path(take), name)
         if index + 1 < len(windows):
             self._carry(project, index + 1)
-        yield str(take), f"{label} done"
+        qc_note = ""
+        if getattr(options, "auto_qc", False):
+            try:
+                from . import decision as remake_decision
+
+                win_data = project["windows"][index]
+                verdict = remake_decision.score_remake_window(
+                    take,
+                    carried_frame=win_data.get("carried"),
+                    pictures=pictures,
+                    prompt=text,
+                    mode=options.mode,
+                    window_index=index,
+                    api_key=str((options.writer_keys or {}).get("gemini") or ""),
+                )
+                if verdict and verdict.get("score") is not None:
+                    qc_note = f" (QC {verdict['score']}/100)"
+            except Exception:
+                pass
+        yield str(take), f"{label} done{qc_note}"
 
     def render_take(self, *, mode: str, source: str, pictures: Sequence[str], pins: tuple[int | None, ...],
                     frames: int, prompt: str, size: RenderSize, settings: Mapping[str, Any],
@@ -393,6 +414,18 @@ class WindowRunner:
             "output": str(output), "takes": [window["take"] for window in windows],
             "keep_rest": keep_rest, "spliced": splice_needed,
         }))
+        try:
+            from h3_app import media_review
+
+            media_review.schedule(
+                output,
+                combined_snapshot["prompt"] or (project.get("request") or ""),
+                references=[(f"Reference {i + 1}", p) for i, p in enumerate(windows[0].get("pictures") or ()) if p],
+                context=f"Remake combine · {len(windows)} windows ({combined_snapshot['remake']['mode']})",
+                detailed=True,
+            )
+        except Exception:
+            pass
         return str(output)
 
     @staticmethod

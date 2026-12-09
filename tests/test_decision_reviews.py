@@ -331,5 +331,377 @@ class MediaReviewTests(unittest.TestCase):
         self.assertFalse(store.add_tags(self.root / "other.png", ["x"]))
 
 
+class DecisionClientExtendedTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        from h3_app.jobs import JOBS
+        from h3_app.workspace_store import WorkspaceStore
+
+        self.addCleanup(setattr, JOBS, "store", JOBS.store)
+        JOBS.store = WorkspaceStore(self.root / "store")
+        decisions.reset_budget()
+        self.addCleanup(decisions.reset_budget)
+
+    def test_persistent_settings_and_env_kill_switch(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("H3_DECISION", None)
+            os.environ.pop("GEMINI_API_KEY", None)
+            saved = decisions.save_decision_settings(
+                decisions.DecisionSettings(enabled=False, tier=decisions.TIER_PAID)
+            )
+            self.assertFalse(saved.enabled)
+            self.assertEqual(saved.tier, decisions.TIER_PAID)
+            loaded = decisions.load_decision_settings()
+            self.assertFalse(loaded.enabled)
+            self.assertEqual(loaded.tier, decisions.TIER_PAID)
+            self.assertFalse(decisions.enabled())
+            decisions.save_decision_settings(
+                decisions.DecisionSettings(enabled=True, tier=decisions.TIER_FREE)
+            )
+            self.assertTrue(decisions.enabled())
+        with patch.dict(os.environ, {"H3_DECISION": "0"}):
+            self.assertFalse(decisions.enabled())
+            self.assertIsNone(decisions.key_or_none("secret-key"))
+
+    def test_retry_after_on_429_immediate_401_and_key_redaction(self):
+        secret = "AIzaTestSecretKey12345"
+        http = MagicMock()
+        r429 = response(429, {"error": {"message": f"rate limited {secret}"}})
+        r429.headers = {"Retry-After": "0"}
+        r200 = response(200, {"answers": {"q": {"type": "noul", "noul": 0.8, "confidence": 0.9}},
+                              "usage": {"total_input_tokens": 120}})
+        r200.headers = {}
+        http.post.side_effect = [r429, r200]
+        with patch.object(decisions.time, "sleep") as sleep_mock:
+            out = decisions.decide({"q": decisions.yes_no("Ok?")}, "prompt", key=secret, http=http)
+        self.assertEqual(decisions.yes_probability(out["q"]), 0.8)
+        sleep_mock.assert_called()
+        stats = decisions.usage_stats()
+        self.assertGreaterEqual(stats["requests"], 1)
+        self.assertGreaterEqual(stats["input_tokens"], 120)
+
+        sent_keys: list[str] = []
+        http_san = MagicMock()
+
+        def echo_post(url, headers, json, timeout):
+            sent_keys.extend(json["questions"].keys())
+            return response(200, {"answers": {k: {"type": "noul", "noul": 0.65} for k in json["questions"]}})
+
+        http_san.post.side_effect = echo_post
+        san_out = decisions.decide({"bad key! (1)": decisions.yes_no("Ok?")}, "prompt", key=secret, http=http_san)
+        self.assertRegex(sent_keys[0], decisions._VALID_KEY_RE)
+        self.assertIn("bad key! (1)", san_out)
+
+        http_401 = MagicMock()
+        r401 = response(401, {"error": {"message": f"Invalid key {secret}"}})
+        r401.headers = {}
+        http_401.post.return_value = r401
+        with self.assertRaises(decisions.DecisionError) as ctx:
+            decisions.decide({"q": decisions.yes_no("Ok?")}, "prompt", key=secret, http=http_401)
+        self.assertEqual(http_401.post.call_count, 1)
+        self.assertEqual(ctx.exception.status, 401)
+
+    def test_math_helpers_and_normalize_input(self):
+        norm = decisions._normalize_input([
+            decisions.text("First line"),
+            decisions.text("Second line"),
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "abc"}},
+            decisions.text("Third line"),
+        ])
+        self.assertEqual(len(norm), 3)
+        self.assertEqual(norm[0]["text"], "First line\n\nSecond line")
+
+        score_ans = {
+            "type": "score",
+            "score": 2.4,
+            "probabilities": {"0": 0.0, "1": 0.1, "2": 0.45, "3": 0.4, "4": 0.05},
+        }
+        dist = decisions.score_distribution(score_ans)
+        self.assertIsNotNone(dist)
+        self.assertAlmostEqual(dist["adjacent_mass"], 0.85, places=4)
+        self.assertAlmostEqual(decisions.score_tail_probability(score_ans, 2), 0.9, places=4)
+
+        choice_ans = {
+            "type": "choice",
+            "choice": "a",
+            "confidence": 0.82,
+            "probabilities": {"a": 0.72, "b": 0.25, "tie": 0.03},
+        }
+        picked, prob, margin, conf = decisions.choice_result(choice_ans)
+        self.assertEqual(picked, "a")
+        self.assertAlmostEqual(prob, 0.72)
+        self.assertAlmostEqual(margin, 0.47)
+        self.assertAlmostEqual(conf, 0.82)
+
+    def test_prepare_input_blocks_upgrades_large_media_to_files_api(self):
+        from contextlib import ExitStack
+
+        big = self.root / "large.mp4"
+        big.write_bytes(b"\x00" * 32)
+        spec = decisions.media_spec(big, resolution="low")
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+        mock_session.upload.return_value = {"uri": "https://files/x", "mimeType": "video/mp4"}
+        mock_session.wait_until_active.side_effect = lambda info: info
+        with patch.object(decisions, "FILES_API_THRESHOLD_BYTES", 8), \
+                patch("h3_app.llm.gemini.Session", return_value=mock_session):
+            with ExitStack() as stack:
+                blocks = decisions.prepare_input_blocks(
+                    [decisions.text("Check"), spec],
+                    key="k",
+                    stack=stack,
+                    default_resolution="low",
+                )
+        self.assertEqual(blocks[0], {"type": "text", "text": "Check"})
+        self.assertEqual(blocks[1]["type"], "video")
+        self.assertEqual(blocks[1]["uri"], "https://files/x")
+        self.assertEqual(blocks[1]["mime_type"], "video/mp4")
+        mock_session.__exit__.assert_called_once()
+
+
+class SystemDecisionRouteTests(unittest.TestCase):
+    def setUp(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from h3_app.config import RuntimeConfig
+        from h3_app.jobs import JOBS
+        from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+        from h3_ui.system.page import SystemPageServices, SystemPageState, install_system_page
+
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.addCleanup(setattr, JOBS, "store", JOBS.store)
+        store = JOBS.store = WorkspaceStore(self.root / "store")
+        runtime = RuntimeConfig.from_environment(self.root / "app")
+        services = SystemPageServices(
+            backend_status=lambda: "Connected",
+            unload_all_models=lambda: ("Unloaded", ""),
+            store=store,
+            runtime_config=lambda: runtime,
+            model_specs={},
+        )
+        app = FastAPI()
+        install_owner_cookie(app, store)
+        install_system_page(app, pages=SystemPageState(services))
+        self.client = TestClient(app)
+
+    def test_get_and_post_decision_settings_and_reset(self):
+        with patch.dict(os.environ, {"H3_DECISION": "1"}):
+            r0 = self.client.get("/system/api/decision")
+            self.assertEqual(r0.status_code, 200)
+            d0 = r0.json()["decision"]
+            self.assertIn("enabled", d0)
+            self.assertIn("usage", d0)
+
+            r1 = self.client.post("/system/api/decision", json={"enabled": False, "tier": "paid"})
+            self.assertEqual(r1.status_code, 200)
+            d1 = r1.json()["decision"]
+            self.assertFalse(d1["enabled"])
+            self.assertEqual(d1["tier"], "paid")
+
+            r2 = self.client.post("/system/api/decision", json={"enabled": True, "tier": "free", "reset_usage": True})
+            self.assertEqual(r2.status_code, 200)
+            d2 = r2.json()["decision"]
+            self.assertTrue(d2["enabled"])
+            self.assertEqual(d2["usage"]["requests"], 0)
+
+
+class LipSyncReviewExtendedTests(unittest.TestCase):
+    def test_adjacent_mass_calibrates_uncertain_score_and_roi_crops_hd(self):
+        from types import SimpleNamespace
+        from h3_app.dubbing import lip_sync, lip_sync_review
+
+        answers = {
+            "mouth_fit": {
+                "type": "score", "score": 3.0, "confidence": 0.45,
+                "probabilities": {"0": 0.0, "1": 0.05, "2": 0.35, "3": 0.50, "4": 0.10},
+            },
+            "face_preservation": {"type": "score", "score": 3.0, "confidence": 0.8},
+            "visual_quality": {"type": "score", "score": 3.0, "confidence": 0.8},
+            "assessable": {"type": "noul", "noul": 0.9, "confidence": 0.9},
+            "target_face": {"type": "noul", "noul": 0.9, "confidence": 0.9},
+        }
+        res = lip_sync_review._review_result(answers, 2, 2)
+        self.assertEqual(res["status"], "scored")
+        self.assertTrue(res["passes"])
+        self.assertGreaterEqual(res["metrics"]["mouth_fit"]["adjacent_mass"], 0.78)
+
+        win = lip_sync.LipSyncWindow(
+            speaker="S1", start=0.0, end=1.0, active_start=0.0, active_end=1.0,
+            first_frame=0, source_frames=25, render_frames=25,
+            active_start_frame=0, active_end_frame=24,
+            face_target=(960, 400, 120), shot_index=0,
+        )
+        crop = lip_sync_review._roi_crop_box(win, SimpleNamespace(width=1920, height=1080))
+        self.assertIsNotNone(crop)
+        self.assertLess(crop[2], 1920)
+        self.assertLess(crop[3], 1080)
+
+    def test_compare_top_takes_tiebreaker(self):
+        from dataclasses import asdict
+        from types import SimpleNamespace
+        from h3_app.dubbing import lip_sync, lip_sync_review
+
+        with TemporaryDirectory() as tmp:
+            dub = Path(tmp) / "dub.mp4"
+            dub.write_bytes(b"mp4")
+            win = lip_sync.LipSyncWindow(
+                speaker="S1", start=0.0, end=1.0, active_start=0.0, active_end=1.0,
+                first_frame=0, source_frames=25, render_frames=25,
+                active_start_frame=0, active_end_frame=24,
+                face_target=None, shot_index=0,
+            )
+            shot = lip_sync_review.ReviewShot(
+                track_id=1,
+                windows=(win,),
+                turns=({"speaker": "S1", "start": 0.0, "end": 1.0, "text": "Hello."},),
+            )
+            win_dict = asdict(win)
+            takes = [
+                {"id": "t1", "coverage": "complete",
+                 "review": {"status": "scored", "passes": True, "overall": 0.76},
+                 "windows": [{"window": win_dict, "cache_file": "a.mp4"}]},
+                {"id": "t2", "coverage": "complete",
+                 "review": {"status": "scored", "passes": True, "overall": 0.74},
+                 "windows": [{"window": win_dict, "cache_file": "b.mp4"}]},
+            ]
+            with patch.object(lip_sync_review, "probe_video_metadata", return_value=SimpleNamespace(width=640, height=360, fps="25")), \
+                    patch.object(lip_sync_review, "_pair_clip", side_effect=lambda dub, w, ra, rb, dest, *a, **kw: dest.write_bytes(b"mp4")), \
+                    patch.object(decisions, "decide", return_value={
+                        "winner": {"type": "choice", "choice": "take_b", "confidence": 0.85,
+                                   "probabilities": {"take_a": 0.15, "take_b": 0.8, "tie": 0.05}}
+                    }):
+                picked = lip_sync_review.compare_top_takes(dub, shot, takes, key="k")
+        self.assertEqual(picked, "t2")
+
+
+class MediaAndTakeReviewExtendedTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.img_a = self.root / "a.png"
+        self.img_b = self.root / "b.png"
+        self.song = self.root / "s.mp3"
+        self.vid = self.root / "v.mp4"
+        self.img_a.write_bytes(b"\x89PNGfakeA")
+        self.img_b.write_bytes(b"\x89PNGfakeB")
+        self.song.write_bytes(b"ID3fake")
+        self.vid.write_bytes(b"mp4fake")
+
+    def test_tag_only_mode_song_aspects_compare_and_rerank(self):
+        from h3_app import media_review
+
+        self.assertEqual(media_review.label_for(85, media_review.OVERALL_LABELS), "Good take")
+        self.assertEqual(media_review.label_for(95, media_review.OVERALL_LABELS), "Strong take")
+
+        def tag_answers(questions, blocks, *, key, **kwargs):
+            self.assertNotIn("fit", questions)
+            return {
+                "tag_shot": {"type": "choice", "choice": "portrait", "probabilities": {"portrait": 0.9}},
+                "tag_animals": {"type": "noul", "noul": 0.1},
+            }
+
+        with patch.object(decisions, "decide", side_effect=tag_answers):
+            payload = media_review.review(self.img_a, "", key="k", tag_only=True)
+        self.assertEqual(payload["status"], media_review.DONE)
+        self.assertIsNone(payload["fit"])
+        self.assertIn("portrait", payload["tags"])
+
+        with patch.object(decisions, "key_or_none", return_value="k"), \
+                patch.object(decisions, "decide", side_effect=tag_answers):
+            self.assertTrue(media_review.schedule(self.img_a, "", tag_only=True))
+            for _ in range(50):
+                if (media_review.read(self.img_a) or {}).get("status") == media_review.DONE:
+                    break
+                time.sleep(0.02)
+
+        def song_answers(questions, blocks, *, key, **kwargs):
+            self.assertIn("unwanted_vocals", questions)
+            legend = {str(i): "" for i in range(5)}
+            return {
+                "fit": {"type": "score", "score": 3.5, "legend": legend},
+                "unwanted_vocals": {"type": "score", "score": 4.0, "legend": legend},
+                "audio_quality": {"type": "score", "score": 3.5, "legend": legend},
+                "style_consistency": {"type": "score", "score": 3.0, "legend": legend},
+            }
+
+        with patch.object(decisions, "decide", side_effect=song_answers):
+            song_res = media_review.review(self.song, "upbeat acoustic pop", key="k", detailed=True)
+        self.assertIn("vocal_discipline", song_res["scores"])
+        self.assertIn("mix", song_res["scores"])
+        self.assertIn("style", song_res["scores"])
+
+        with patch.object(decisions, "decide", return_value={
+            "winner": {"type": "choice", "choice": "b", "confidence": 0.88,
+                       "probabilities": {"a": 0.1, "b": 0.85, "tie": 0.05}},
+            "fidelity": {"type": "choice", "choice": "b", "confidence": 0.8, "probabilities": {"b": 0.8, "a": 0.2}},
+            "quality": {"type": "choice", "choice": "b", "confidence": 0.8, "probabilities": {"b": 0.8, "a": 0.2}},
+        }):
+            comp = media_review.compare_media_pair(self.img_a, self.img_b, prompt="red panda", key="k")
+        self.assertEqual(comp["winner"], "b")
+        self.assertAlmostEqual(comp["probability"], 0.85)
+
+        legend = {str(i): "" for i in range(5)}
+        with patch.object(decisions, "key_or_none", return_value="k"), \
+                patch.object(decisions, "decide", return_value={
+                    "rel_0": {"type": "score", "score": 1.0, "legend": legend},
+                    "rel_1": {"type": "score", "score": 4.0, "legend": legend},
+                }):
+            ranked = media_review.rerank_media_by_query([("id0", "rainy street"), ("id1", "sunny beach")], "sunny ocean", key="k")
+        self.assertEqual(ranked[0][0], "id1")
+
+    def test_take_review_brief_prescores_rank_takes_and_continuity(self):
+        from h3_app import media_review, take_review
+
+        media_review.save_decision(self.vid, {
+            "status": media_review.DONE,
+            "score": 68,
+            "fit": 70,
+            "scores": {"visuals": 82, "speech": 45},
+            "tags": [],
+        })
+        inp = take_review.TakeReviewInput(
+            take_path=self.vid,
+            prompt="Mei talks softly by the lantern.",
+            mode="First / last frame",
+            duration=5.0,
+            width=832,
+            height=480,
+            references=(),
+            advice="Fix speech.",
+        )
+        brief = take_review._build_review_brief(inp, [])
+        self.assertIn("Automated Gemini Decision pre-scores", brief)
+        self.assertIn("low dimensions (<70)", brief)
+        self.assertIn("speech=45", brief)
+
+        with patch.object(decisions, "key_or_none", return_value="k"), \
+                patch.object(decisions, "decide", return_value={
+                    "winner": {"type": "choice", "choice": "take_1", "confidence": 0.9,
+                               "probabilities": {"take_0": 0.1, "take_1": 0.85}},
+                    "pass_0": {"type": "noul", "noul": 0.4},
+                    "pass_1": {"type": "noul", "noul": 0.9},
+                }):
+            ranked = take_review.rank_takes_comparative([self.img_a, self.img_b], prompt="portrait", key="k")
+        self.assertEqual(ranked["winner_index"], 1)
+        self.assertEqual(ranked["winner_path"], str(self.img_b))
+        self.assertTrue(ranked["passes"])
+
+        with patch.object(decisions, "key_or_none", return_value="k"), \
+                patch.object(decisions, "decide", return_value={
+                    "identity_0": {"type": "noul", "noul": 0.9},
+                    "lighting_0": {"type": "noul", "noul": 0.3},
+                    "wardrobe_0": {"type": "noul", "noul": 0.8},
+                    "transition_0": {"type": "noul", "noul": 0.85},
+                }):
+            audit = take_review.audit_storyboard_continuity([self.vid, self.img_a], scene_context="Night pier", key="k")
+        self.assertFalse(audit["overall_ok"])
+        self.assertEqual(audit["pairs"][0]["issues"], ["lighting"])
+
+
 if __name__ == "__main__":
     unittest.main()

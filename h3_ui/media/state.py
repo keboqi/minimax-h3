@@ -24,7 +24,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFil
 from fastapi.responses import FileResponse, Response
 
 import h3_models as models
-from h3_app import catalog
+from h3_app import catalog, media_review
 from h3_app.catalog import (
     AUDIO_EXTENSIONS,
     IMAGE_EXTENSIONS,
@@ -294,7 +294,8 @@ class MediaPageState:
         return {"counts": {kind: counts.get(kind, 0) for kind in KINDS}, "engines": choices,
                 "engine": engine if engine in choices else ""}
 
-    def items(self, mode: str, query: str, favorite: bool, engine: str, sort: str, limit: int) -> dict[str, Any]:
+    def items(self, mode: str, query: str, favorite: bool, engine: str, sort: str, limit: int,
+              *, semantic: bool = False) -> dict[str, Any]:
         mode = self.mode_of(mode)
         index = self.services.index()
         summary = self.summary(mode, engine)
@@ -331,6 +332,12 @@ class MediaPageState:
                     is_layered = proj.is_file() and not proj.is_symlink()
                 except OSError:
                     is_layered = False
+            rev = media_review.public(resolved)
+            rev_score = (
+                (rev.get("score") if rev.get("score") is not None else rev.get("fit"))
+                if rev and rev.get("status") == media_review.DONE
+                else None
+            )
             items.append({
                 "path": str(path), "name": resolved.name, "caption": caption,
                 "favorite": bool(row.get("favorite")),
@@ -340,11 +347,37 @@ class MediaPageState:
                 "layered": is_layered,
                 "svg": mode == "Image" and resolved.suffix.lower() == ".svg",
                 "thumb": f"/media-previews/{Path(thumb).name}?v={version}",
+                "review": rev,
+                "review_score": rev_score,
             })
+        reranked = False
+        if semantic and (query or "").strip() and len(items) > 1:
+            candidates = [
+                (it["path"], f"{it['name']} {it['caption']} {' '.join(it['tags'])}")
+                for it in items
+            ]
+            try:
+                scored = media_review.rerank_media_by_query(candidates, query, limit=min(len(items), 20))
+            except Exception:
+                scored = []
+            if scored:
+                score_map = {aid: sc for aid, sc in scored}
+                by_path = {it["path"]: it for it in items}
+                ordered = []
+                for aid, sc in scored:
+                    entry = by_path.pop(aid, None)
+                    if entry is not None:
+                        entry["semantic_score"] = round(float(sc), 3)
+                        ordered.append(entry)
+                for it in items:
+                    if it["path"] in by_path:
+                        ordered.append(it)
+                items = ordered
+                reranked = True
         status = f"{page.total} matching assets · {page.status}" + (
             " · Use Scan historical media to add older or externally created outputs." if page.total == 0 else "")
         return {"items": items, "total": page.total, "more": page.next_cursor is not None, "status": status,
-                **summary}
+                "semantic": reranked, **summary}
 
     # The selected item -----------------------------------------------------------
     def describe(self, mode: str, path: str) -> dict[str, Any]:
@@ -412,6 +445,8 @@ class MediaPageState:
         found["prompt"] = prompt
         found["parameters"] = parameters
         found["summary"] = item_summary
+        found["review"] = media_review.public(file)
+        found["llm_review"] = media_review.public_llm(file)
         return found
 
     def refresh_image_preview(self, image: Path) -> None:

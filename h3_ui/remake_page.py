@@ -415,6 +415,33 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     def combine(request: Request, body: dict = Body(...)):
         return handlers.combine(owner_of(request), _selection(body), keep_rest=body.get("keep_rest"))
 
+    @app.post(f"{api}/window/score", include_in_schema=False)
+    @guarded
+    def score_window(request: Request, body: dict = Body(...)):
+        from h3_app.remake import decision as remake_decision
+
+        owner = owner_of(request)
+        sel = _selection(body)
+        win_idx = int(body.get("window") or 0)
+        data = handlers.project_data(owner, body.get("project") or sel.key)
+        windows = data.get("windows") or []
+        if not 0 <= win_idx < len(windows):
+            raise H3Error("Window index is out of range.")
+        win = windows[win_idx]
+        take_path = win.get("take")
+        if not take_path or not Path(str(take_path)).is_file():
+            raise H3Error("Render this window before scoring it.")
+        review = remake_decision.score_remake_window(
+            take_path,
+            carried_frame=win.get("carried"),
+            pictures=win.get("pictures") or (),
+            prompt=win.get("prompt") or data.get("request") or "",
+            mode=data.get("mode") or "Swap",
+            window_index=win_idx,
+            api_key=str(body.get("api_key") or ""),
+        )
+        return {"window": win_idx, "review": review}
+
     # Frames and pictures ---------------------------------------------------
     @app.post(f"{api}/extract", include_in_schema=False)
     @guarded
@@ -450,6 +477,22 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         handlers.require_readable(owner, body.get("video"), body.get("picture"))
         return handlers.check_alignment(owner, body.get("video"), body.get("base"), body.get("picture"),
                                         body.get("pin"), body.get("view", "Overlay"))
+
+    @app.post(f"{api}/align/verify", include_in_schema=False)
+    @guarded
+    def align_verify(request: Request, body: dict = Body(...)):
+        from h3_app.remake import decision as remake_decision
+
+        owner = owner_of(request)
+        handlers.require_readable(owner, body.get("video"), body.get("picture"))
+        verdict = remake_decision.verify_alignment(
+            body["video"],
+            body["picture"],
+            frame=int(body.get("frame") or 0),
+            pin_info=body.get("pin"),
+            api_key=str(body.get("api_key") or ""),
+        )
+        return {"verdict": verdict}
 
     @app.post(f"{api}/align/apply", include_in_schema=False)
     @guarded

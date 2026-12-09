@@ -427,6 +427,14 @@ def _illustrate_shots_serial(controller, engine, shots, captured, use_references
                     match_characters(controller, engine, draft, who, shot, captured,
                                      record=details["matching"]), label)
                 details["matching"]["output"] = Path(path).name
+                try:
+                    from h3_app.drama3 import visual_decision
+
+                    qc = visual_decision.verify_character_matches(draft, path, who)
+                    if qc is not None:
+                        details["matching"]["decision_qc"] = qc
+                except Exception:
+                    pass
                 snapshot = read_snapshot(path) if engine == "qwen" else None
                 if snapshot:
                     details["matching"].update(job_id=snapshot.get("job_id"),

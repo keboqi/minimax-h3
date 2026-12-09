@@ -17,7 +17,7 @@ import uuid
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 
-from h3_app import storyboard as sb
+from h3_app import storyboard as sb, take_review
 from h3_app.catalog import (
     AUDIO_EXTENSIONS, DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS, IMAGE_EXTENSIONS,
     OPENAI_PROMPT_MODELS, VIDEO_EXTENSIONS,
@@ -215,6 +215,8 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         interrupt=(None if interrupt is None else
                    lambda session, run: interrupt(session, family="storyboard", job_id=run.job_id)),
         store=getattr(handlers.service, "store", None),
+        retry_scene=lambda owner, storyboard_id, scene_id, session: start_generation(
+            owner, storyboard_id, GENERATE_SCENE, session, scene_id=scene_id),
     )
 
     auto_payload = autos.payload
@@ -1022,6 +1024,77 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         result = handlers.score_board_in_use_takes(owner, storyboard_id, gemini_api_key=gemini_api_key)
         return {**payload(owner, storyboard_id), **result}
 
+    @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/rank-takes", include_in_schema=False)
+    @guarded
+    def rank_scene_takes(storyboard_id: str, scene_id: str, request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        board = handlers.service.load(owner, storyboard_id)
+        index = handlers.service.scene_index(board, scene_id)
+        scene = board["scenes"][index]
+        if sb.is_media(scene):
+            raise H3Error("Ranking applies to generated scenes, not Video from Media scenes.")
+        requested_ids = body.get("take_ids") or list(scene.get("takes") or ())
+        scene_take_set = set(scene.get("takes") or ())
+        takes_map = board.get("takes") or {}
+        valid_ids: list[str] = []
+        valid_paths: list[Path] = []
+        seen_ids: set[str] = set()
+        for tid in requested_ids:
+            stid = str(tid or "").strip()
+            if not stid or stid in seen_ids or stid not in scene_take_set:
+                continue
+            video = (takes_map.get(stid) or {}).get("video")
+            if video and Path(video).is_file():
+                seen_ids.add(stid)
+                valid_ids.append(stid)
+                valid_paths.append(Path(video))
+        if not valid_ids:
+            raise H3Error("Generate or add at least one valid take in this scene to rank.")
+        take_input, _ = take_review.storyboard_take_input(
+            board, index, valid_ids[0], cast_dir=handlers.service.cast_dir(storyboard_id),
+        )
+        writer = body.get("writer") if isinstance(body.get("writer"), dict) else {}
+        gemini_api_key = str(body.get("gemini_api_key") or writer.get("gemini_api_key") or "")
+        ranked = take_review.rank_takes_comparative(
+            valid_paths,
+            prompt=str(scene.get("prompt") or take_input.prompt or ""),
+            references=list(take_input.references)[:4],
+            api_key=gemini_api_key,
+        )
+        win_idx = int(ranked.get("winner_index") or 0)
+        winner_tid = valid_ids[max(0, min(len(valid_ids) - 1, win_idx))]
+        return {"ranking": {**ranked, "winner_take_id": winner_tid, "take_ids": valid_ids}}
+
+    @app.post(f"{api}/boards/{{storyboard_id}}/audit-continuity", include_in_schema=False)
+    @guarded
+    def audit_continuity(storyboard_id: str, request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        board = handlers.service.load(owner, storyboard_id)
+        takes_map = board.get("takes") or {}
+        shot_entries: list[tuple[str, int, Path]] = []
+        context_lines: list[str] = [f"Storyboard: {board.get('name') or storyboard_id}"]
+        for idx, scene in enumerate(board.get("scenes") or ()):
+            tid = scene.get("in_use")
+            video = (takes_map.get(tid) or {}).get("video") if tid else None
+            if video and Path(video).is_file():
+                shot_entries.append((str(scene.get("id") or ""), idx + 1, Path(video)))
+                title = str(scene.get("title") or "").strip()
+                prompt = " ".join(str(scene.get("prompt") or "").split())[:140]
+                context_lines.append(f"Shot {len(shot_entries)} (Scene {idx + 1}" + (f" - {title}" if title else "") + f"): {prompt}")
+        writer = body.get("writer") if isinstance(body.get("writer"), dict) else {}
+        gemini_api_key = str(body.get("gemini_api_key") or writer.get("gemini_api_key") or "")
+        audit = take_review.audit_storyboard_continuity(
+            [p for _, _, p in shot_entries],
+            scene_context="\n".join(context_lines),
+            api_key=gemini_api_key,
+        )
+        pairs = list(audit.get("pairs") or [])
+        for idx, pair in enumerate(pairs):
+            if idx + 1 < len(shot_entries):
+                pair["from_scene_id"] = shot_entries[idx][0]
+                pair["to_scene_id"] = shot_entries[idx + 1][0]
+        return {"continuity": audit}
+
     @app.post(f"{api}/boards/{{storyboard_id}}/versions", include_in_schema=False)
     @guarded
     def save_version(storyboard_id: str, request: Request, body: dict = Body(default={})):
@@ -1337,6 +1410,7 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             burn_subtitles=bool(body.get("burn_subtitles", False)),
             export_translation=bool(body.get("export_translation", False)),
             translation_model=str(body.get("translation_model") or ""),
+            qc_retry=bool(body.get("qc_retry", False)),
         )
         return {"auto": auto_payload(owner)}
 

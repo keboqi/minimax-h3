@@ -123,9 +123,28 @@ def music_model_label(model_id: str) -> str:
     return audio_music.BACKGROUND_MUSIC_MODEL_LABELS.get(val, val or "Background music")
 
 
+def evaluate_podcast_music(
+    music_path: str | Path,
+    *,
+    brief: str = "",
+    instrumental: bool = True,
+    api_key: str = "",
+) -> dict[str, Any] | None:
+    """Optionally evaluate a Track 4 background music clip via shared audio Decision QC."""
+    from h3_app.audio import decision_qc
+
+    return decision_qc.evaluate_background_music(
+        music_path,
+        brief=brief,
+        instrumental=instrumental,
+        api_key=api_key,
+    )
+
+
 __all__ = [
     "attach_music_file_to_project",
     "default_saved_music_name",
+    "evaluate_podcast_music",
     "extract_podcast_music_content",
     "music_model_label",
     "resolve_project_music_file",

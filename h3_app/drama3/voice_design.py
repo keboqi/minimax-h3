@@ -186,3 +186,28 @@ def generate_breeze_references(
                 yield DesignResult(spoken.key, None, transcript, spoken.problem or "No audio generated.")
         if batch:
             yield GenerationUpdate(None, f"Designed {done}/{total} voice(s) on {speaker.label}.")
+
+
+def pick_best_design_result(
+    results: list[DesignResult],
+    *,
+    description: str,
+    preview_text: str = "",
+    language: str = "",
+    api_key: str = "",
+) -> tuple[DesignResult, dict | None]:
+    """Select the strongest Drama 3 / Breeze Voice Design candidate using Gemini Decision."""
+    from h3_app.audio import decision_qc
+
+    valid = [r for r in results if r.audio]
+    if not valid:
+        raise H3Error("Voice Design produced no audio candidates.")
+    if len(valid) == 1:
+        return valid[0], None
+    return decision_qc.pick_best_voice_candidate(
+        valid,
+        description=description,
+        preview_text=preview_text,
+        language=language,
+        api_key=api_key,
+    )

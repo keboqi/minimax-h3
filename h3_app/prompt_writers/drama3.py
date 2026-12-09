@@ -418,10 +418,10 @@ def direct_drama3_script(script: str, cast: list[dict], script_mode: str, ask) -
     ``ask(request_text)`` returns the director's (reply, status). A script already
     directed well enough, a failed request, or a reply that changes words keeps its lines.
     """
-    from h3_app.drama3.lint import direction_share, merge_direction, needs_direction
+    from h3_app.drama3.lint import direction_share, merge_direction, needs_direction_with_decision
     from h3_app.workflows.drama3 import names_to_tags, tags_to_names
 
-    if not needs_direction(script):
+    if not needs_direction_with_decision(script):
         return script, ""
     names = {int(entry["speaker_id"]): entry["name"] for entry in cast}
     try:

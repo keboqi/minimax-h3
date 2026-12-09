@@ -921,6 +921,28 @@ def design_and_save_preset(
                 preview_text=preview_text,
                 language=resolved_lang,
             )
+            if verdict and verdict.get("needs_reroll"):
+                report(f"All initial candidates for {name} scored low — generating 1 bonus re-roll…")
+                extra = shared_voice_design.design_voice_candidates(
+                    description=description,
+                    preview_text=preview_text,
+                    runtime=runtime,
+                    engine=engine,
+                    language=resolved_lang,
+                    count=1,
+                    free_gpu=free_gpu,
+                    hf_token=hf_token,
+                    report=report,
+                )
+                extra_valid = [c for c in extra if c.audio_path is not None and c.audio_path.is_file()]
+                if extra_valid:
+                    valid.extend(extra_valid)
+                    best, verdict = podcast_decision.pick_best_voice_candidate(
+                        valid,
+                        description=description,
+                        preview_text=preview_text,
+                        language=resolved_lang,
+                    )
             if verdict and verdict.get("winner"):
                 w = verdict["winner"]
                 report(

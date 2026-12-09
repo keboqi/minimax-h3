@@ -550,6 +550,27 @@ def render_scene_sfx_cues(
                 role=cue_role,
                 profile=resolved_sfx["profile"],
             )
+            if sfx_verdict and sfx_verdict.get("needs_reroll"):
+                report(f"All SFX variations for {cue['cue_id']} flagged for stray vocals — generating 1 clean re-roll…")
+                retry_takes = audio_sfx.generate_sfx_takes(
+                    cue["prompt"],
+                    gen_dur,
+                    variations=1,
+                    role="bed" if r_spec["is_bed"] else "cue",
+                    publish_to_gallery=False,
+                    runtime=runtime,
+                    free_gpu=free_gpu,
+                    hf_token=hf_token,
+                )
+                combined = [t for t in (*takes, *retry_takes) if getattr(t, "audio_path", None) is not None]
+                if len(combined) > len(takes):
+                    takes = combined
+                    chosen, sfx_verdict = podcast_decision.pick_best_sfx_take(
+                        takes,
+                        prompt=cue["prompt"],
+                        role=cue_role,
+                        profile=resolved_sfx["profile"],
+                    )
             if sfx_verdict and sfx_verdict.get("winner"):
                 w = sfx_verdict["winner"]
                 report(f"Gemini Decision picked SFX variation {w['variation']}/{len(takes)} ({w['score']}/100)")

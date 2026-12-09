@@ -2713,43 +2713,14 @@ def render_dual_stem_scene(
         if auto_qc:
             qc_label = "Gemini Decision" if podcast_decision.available() else "local QC"
             report(f"Scoring {generated_takes} take(s) for {sid} with {qc_label}…")
-
-            def _score_candidate(cand: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-                check_cancelled()
-                verdict = podcast_decision.evaluate_chapter_take(
-                    project,
-                    project_dir,
-                    scene_index,
-                    stem_a=cand["stem_a"],
-                    stem_b=cand["stem_b"],
-                    transcript=cand["tx"],
-                    hit_hard_cap=bool(cand["meta"].get("hit_hard_cap")),
-                    dead_air_stall=bool(cand["meta"].get("dead_air_stall")),
-                    preset_a_path=preset_a_path,
-                    preset_b_path=preset_b_path,
-                )
-                return int(cand["take_num"]), verdict
-
-            verdicts_by_num: dict[int, dict[str, Any]] = {}
-            with ThreadPoolExecutor(max_workers=min(generated_takes, MAX_PARALLEL_TAKES), thread_name_prefix="haru-qc") as qc_pool:
-                qc_futs = {
-                    qc_pool.submit(contextvars.copy_context().run, _score_candidate, cand): int(cand["take_num"])
-                    for cand in candidates
-                }
-                for qc_fut in as_completed(qc_futs):
-                    t_num, verdict = qc_fut.result()
-                    verdicts_by_num[t_num] = verdict
-            for cand in candidates:
-                cand["decision"] = verdicts_by_num.get(int(cand["take_num"]))
-
-            ranked = sorted(
+            ranked = podcast_decision.score_chapter_takes(
+                project,
+                project_dir,
+                scene_index,
                 candidates,
-                key=lambda c: (
-                    bool((c.get("decision") or {}).get("pass", False)),
-                    int((c.get("decision") or {}).get("score") or 0),
-                    -int(c["take_num"]),
-                ),
-                reverse=True,
+                preset_a_path=preset_a_path,
+                preset_b_path=preset_b_path,
+                max_parallel=MAX_PARALLEL_TAKES,
             )
             winner = ranked[0]
             alternate_takes = ranked[1:]

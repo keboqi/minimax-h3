@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from fractions import Fraction
 import hashlib
@@ -21,6 +22,7 @@ from . import lip_sync
 RUBRIC_VERSION = 2
 MAX_EXCERPTS = 3
 MIN_CONFIDENCE = 0.65
+MIN_ADJACENT_MASS = 0.78
 MIN_LEAD = 0.08
 MIN_TARGET_PROBABILITY = 0.80
 RUBRICS = {
@@ -134,8 +136,27 @@ def _excerpt(window: lip_sync.LipSyncWindow, turns: tuple[dict, ...]) -> tuple[i
     return start, frames
 
 
+def _roi_crop_box(window: lip_sync.LipSyncWindow, meta) -> tuple[int, int, int, int] | None:
+    """Return an even (cx, cy, cw, ch) ROI around the target face on HD+ clips."""
+    if not window.face_target or meta.width < 640 or meta.height < 480:
+        return None
+    x, y, _ = window.face_target
+    side = max(256, int(round(min(meta.width, meta.height) * 0.55)))
+    side = min(side, meta.width, meta.height)
+    cw = side - (side % 2)
+    ch = side - (side % 2)
+    if cw < 64 or ch < 64:
+        return None
+    cx = max(0, min(meta.width - cw, int(round(x - cw / 2))))
+    cy = max(0, min(meta.height - ch, int(round(y - ch / 2))))
+    cx -= cx % 2
+    cy -= cy % 2
+    return (cx, cy, cw, ch)
+
+
 def _comparison_clip(dub: Path, window: lip_sync.LipSyncWindow, rendered: Path, destination: Path,
-                     start: int, frames: int, meta) -> None:
+                     start: int, frames: int, meta,
+                     crop_box: tuple[int, int, int, int] | None = None) -> None:
     fps = lip_sync.FPS
     rate = Fraction(meta.fps).limit_denominator(100000)
     first = round(start * rate / fps)
@@ -145,10 +166,11 @@ def _comparison_clip(dub: Path, window: lip_sync.LipSyncWindow, rendered: Path, 
     dialogue = lip_sync.fitted_dialogue(dub, window.speaker, start, frames)
     wav.write_bytes(encode_wav(dialogue, lip_sync.FITTED_AUDIO_RATE))
     audio_index = len(inputs) // 2
+    crop_prefix = f"crop={crop_box[2]}:{crop_box[3]}:{crop_box[0]}:{crop_box[1]}," if crop_box else ""
     scale = "scale=480:480:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
     filters.extend((
-        f"[0:v]fps={fps_str}:start_time=0,trim=start_frame={first}:end_frame={stop},setpts=PTS-STARTPTS,{scale}[source]",
-        f"[vout]{scale}[take]",
+        f"[0:v]fps={fps_str}:start_time=0,trim=start_frame={first}:end_frame={stop},setpts=PTS-STARTPTS,{crop_prefix}{scale}[source]",
+        f"[vout]{crop_prefix}{scale}[take]",
         "[source][take]hstack=inputs=2[v]",
     ))
     result = run_media_process([
@@ -171,13 +193,29 @@ def _rating(answer: Mapping | None, kind: str, maximum: int) -> dict:
             raise ValueError("Answer outside the expected range")
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise H3Error("Gemini Decision returned an incomplete or invalid take review. Score the takes again to retry.") from exc
-    return {"value": value / maximum, "confidence": confidence}
+    result = {"value": value / maximum, "confidence": confidence}
+    if kind == "score":
+        dist = decisions.score_distribution(answer)
+        if dist is not None and dist["adjacent_mass"] is not None:
+            result["adjacent_mass"] = dist["adjacent_mass"]
+            if dist["std"] is not None:
+                result["std"] = dist["std"]
+    return result
+
+
+def _is_metric_confident(item: Mapping) -> bool:
+    if item["confidence"] >= MIN_CONFIDENCE:
+        return True
+    adjacent = item.get("adjacent_mass")
+    return adjacent is not None and adjacent >= MIN_ADJACENT_MASS
 
 
 def _review_result(answers: dict, excerpt_count: int, window_count: int) -> dict:
     metrics = {name: _rating(answers.get(name), "score", len(levels) - 1) for name, (_, levels) in RUBRICS.items()}
     checks = {name: _rating(answers.get(name), "noul", 1) for name in CHECKS}
-    confident = all(item["confidence"] >= MIN_CONFIDENCE for item in (*metrics.values(), *checks.values()))
+    metrics_confident = all(_is_metric_confident(item) for item in metrics.values())
+    checks_confident = all(item["confidence"] >= MIN_CONFIDENCE for item in checks.values())
+    confident = metrics_confident and checks_confident
     assessable = confident and checks["assessable"]["value"] >= 0.75
     correct_face = checks["target_face"]["value"] >= MIN_TARGET_PROBABILITY
     values = [item["value"] for item in metrics.values()]
@@ -196,7 +234,7 @@ def score_take(dub: Path, shot: ReviewShot, take: dict, *, key: str) -> dict:
     if len(items) > MAX_EXCERPTS:
         items = [items[round(i * (len(items) - 1) / (MAX_EXCERPTS - 1))] for i in range(MAX_EXCERPTS)]
     meta = probe_video_metadata(dub)
-    blocks = [decisions.text(
+    raw_items: list = [decisions.text(
         "Every comparison clip shows the original picture on the LEFT and the rendered lip-sync take on the RIGHT. "
         "Both sides share the same isolated dubbed dialogue. Compare only the labeled intended speaker. "
         "Use the left side as the reference for appearance and to identify which face should be animated. "
@@ -206,7 +244,8 @@ def score_take(dub: Path, shot: ReviewShot, take: dict, *, key: str) -> dict:
                                              "Use the lowest level observed when quality varies.", levels)
                  for name, (question, levels) in RUBRICS.items()}
     questions.update({name: decisions.yes_no(question) for name, question in CHECKS.items()})
-    with TemporaryDirectory(prefix="h3-lip-sync-review-") as directory:
+    with ExitStack() as stack:
+        directory = stack.enter_context(TemporaryDirectory(prefix="h3-lip-sync-review-"))
         for index, item in enumerate(items, start=1):
             window = lip_sync.LipSyncWindow(**item["window"])
             start, frames = _excerpt(window, shot.turns)
@@ -214,17 +253,123 @@ def score_take(dub: Path, shot: ReviewShot, take: dict, *, key: str) -> dict:
             begin = start / lip_sync.FPS
             lines = " ".join(str(turn.get("text") or "")[:500] for turn in shot.turns
                              if turn["start"] < end and turn["end"] > begin)[:1000]
+            crop_box = _roi_crop_box(window, meta)
             face = "the assigned speaker"
             if window.face_target:
                 x, y, _ = window.face_target
-                face = f"the face near {x / meta.width:.0%} from the left and {y / meta.height:.0%} from the top of each half"
+                if crop_box:
+                    cx, cy, cw, ch = crop_box
+                    face = f"the face near {(x - cx) / cw:.0%} from the left and {(y - cy) / ch:.0%} from the top of each half"
+                else:
+                    face = f"the face near {x / meta.width:.0%} from the left and {y / meta.height:.0%} from the top of each half"
             destination = Path(directory) / f"comparison-{index}.mp4"
             rendered = lip_sync._window_cache_dir(dub) / item["cache_file"]
-            _comparison_clip(dub, window, rendered, destination, start, frames, meta)
-            blocks.append(decisions.text(f"Clip {index}. Intended speaker: {face}. Expected dialogue: {lines}"))
-            blocks.append(decisions.media(destination, resolution="medium"))
+            _comparison_clip(dub, window, rendered, destination, start, frames, meta, crop_box=crop_box)
+            raw_items.append(decisions.text(f"Clip {index}. Intended speaker: {face}. Expected dialogue: {lines}"))
+            raw_items.append(decisions.media_spec(destination, resolution="medium"))
+        blocks = decisions.prepare_input_blocks(raw_items, key=key, stack=stack, default_resolution="medium")
         answers = decisions.decide(questions, blocks, key=key, timeout=90)
     return {"key": _review_key(shot, take), **_review_result(answers, len(items), len(take["windows"]))}
+
+
+def _pair_clip(dub: Path, window: lip_sync.LipSyncWindow, rendered_a: Path, rendered_b: Path,
+               destination: Path, start: int, frames: int, meta,
+               crop_box: tuple[int, int, int, int] | None = None) -> None:
+    fps = lip_sync.FPS
+    rate = Fraction(meta.fps).limit_denominator(100000)
+    first = round(start * rate / fps)
+    stop = max(first + 1, round((start + frames) * rate / fps))
+    wav = destination.with_suffix(".wav")
+    wav.write_bytes(encode_wav(lip_sync.fitted_dialogue(dub, window.speaker, start, frames), lip_sync.FITTED_AUDIO_RATE))
+    # Build two separate comparison renders cleanly and hstack them to avoid filter label collisions.
+    path_a = destination.with_name(f"{destination.stem}-a.mp4")
+    path_b = destination.with_name(f"{destination.stem}-b.mp4")
+    crop_prefix = f"crop={crop_box[2]}:{crop_box[3]}:{crop_box[0]}:{crop_box[1]}," if crop_box else ""
+    scale = "scale=480:480:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+    for rendered, out_path in ((rendered_a, path_a), (rendered_b, path_b)):
+        inputs, filters, _fps = lip_sync._build_splice_filter_graph(dub, [(window, rendered)], meta, first, stop)
+        filters.append(f"[vout]{crop_prefix}{scale}[outv]")
+        res = run_media_process([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs,
+            "-filter_complex_threads", "1", "-filter_complex", ";".join(filters),
+            "-map", "[outv]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-pix_fmt", "yuv420p", str(out_path),
+        ], capture_output=True, text=True, timeout=60, partial_outputs=(out_path,))
+        if res.returncode or not out_path.is_file():
+            raise H3Error("Could not prepare lip-sync tie-break clip.")
+    merged = run_media_process([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(path_a), "-i", str(path_b), "-i", str(wav),
+        "-filter_complex", "[0:v][1:v]hstack=inputs=2[v]", "-map", "[v]", "-map", "2:a:0",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-shortest", str(destination),
+    ], capture_output=True, text=True, timeout=60, partial_outputs=(destination,))
+    if merged.returncode or not destination.is_file():
+        raise H3Error("Could not assemble lip-sync tie-break comparison clip.")
+
+
+def compare_top_takes(dub: Path, shot: ReviewShot, takes: list[dict], *, key: str) -> str | None:
+    """Head-to-head tie-breaker when top two passing complete takes are within MIN_LEAD."""
+    if not key:
+        return None
+    complete = [t for t in takes if t.get("coverage") == "complete" and (t.get("review") or {}).get("status") == "scored" and t["review"].get("passes")]
+    ranked = sorted(complete, key=lambda t: t["review"]["overall"], reverse=True)
+    if len(ranked) < 2:
+        return None
+    best, runner = ranked[0], ranked[1]
+    if best["review"]["overall"] - runner["review"]["overall"] >= MIN_LEAD:
+        return best["id"]
+    b_map = {item["window"]["first_frame"]: item for item in best.get("windows") or ()}
+    pairs = [
+        (item, b_map[item["window"]["first_frame"]])
+        for item in sorted(runner.get("windows") or (), key=lambda w: w["window"]["first_frame"])
+        if item["window"]["first_frame"] in b_map
+    ]
+    if not pairs:
+        return None
+    if len(pairs) > 2:
+        pairs = [pairs[0], pairs[-1]]
+    meta = probe_video_metadata(dub)
+    raw_items: list = [decisions.text(
+        "Each clip shows Take A on the LEFT and Take B on the RIGHT with identical dubbed audio. "
+        "Pick which side has better lip-sync timing, identity preservation and cleaner mouth visuals."
+    )]
+    with ExitStack() as stack:
+        directory = stack.enter_context(TemporaryDirectory(prefix="h3-lip-sync-tiebreak-"))
+        for idx, (item_b, item_a) in enumerate(pairs, start=1):
+            window = lip_sync.LipSyncWindow(**item_a["window"])
+            start, frames = _excerpt(window, shot.turns)
+            crop_box = _roi_crop_box(window, meta)
+            dest = Path(directory) / f"pair-{idx}.mp4"
+            cache_dir = lip_sync._window_cache_dir(dub)
+            _pair_clip(
+                dub, window,
+                cache_dir / item_a["cache_file"],
+                cache_dir / item_b["cache_file"],
+                dest, start, frames, meta, crop_box=crop_box,
+            )
+            raw_items.append(decisions.text(f"Pair {idx}"))
+            raw_items.append(decisions.media_spec(dest, resolution="medium"))
+        blocks = decisions.prepare_input_blocks(raw_items, key=key, stack=stack, default_resolution="medium")
+        answers = decisions.decide(
+            {
+                "winner": decisions.choice(
+                    "Which lip-sync take is better overall?",
+                    {"take_a": "LEFT (Take A) is cleaner and tighter in sync.",
+                     "take_b": "RIGHT (Take B) is cleaner and tighter in sync.",
+                     "tie": "Both takes are effectively equal."},
+                )
+            },
+            blocks,
+            key=key,
+            timeout=90,
+        )
+    picked, _prob, margin, conf = decisions.choice_result(answers.get("winner"))
+    if picked == "take_a" and (margin >= 0.12 or conf >= MIN_CONFIDENCE):
+        return best["id"]
+    if picked == "take_b" and (margin >= 0.12 or conf >= MIN_CONFIDENCE):
+        return runner["id"]
+    return None
 
 
 def score_shot_takes(dub: Path, shot: ReviewShot, candidates: list[dict], *, key: str) -> Iterator[str | tuple[dict, dict]]:

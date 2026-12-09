@@ -201,6 +201,19 @@ def needs_direction(script: str) -> bool:
     return under_directed(script) or bool(shallow_direction(script))
 
 
+def needs_direction_with_decision(script: str, *, api_key: str = "") -> bool:
+    """Heuristic direction check plus optional semantic flatness check via Gemini Decision."""
+    if needs_direction(script):
+        return True
+    try:
+        from h3_app.drama3 import visual_decision
+
+        verdict = visual_decision.needs_direction_check(script, api_key=api_key)
+        return bool(verdict)
+    except Exception:
+        return False
+
+
 def lint_drama3_script(script: str) -> tuple[str, list[str]]:
     """The script with risky cue placements repaired, plus notes for the status line."""
     notes = dict.fromkeys(

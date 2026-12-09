@@ -950,7 +950,7 @@ DECISION_MAX_TOKENS_PER_BATCH = 40_000
 DECISION_TOKENS_PER_SECOND = 180
 DECISION_OVERHEAD_TOKENS = 250
 DECISION_SNIPPET_SECONDS = 2.0
-DECISION_SNIPPET_FPS = 2
+DECISION_SNIPPET_FPS = 4
 DECISION_SNIPPET_WIDTH = 480
 DECISION_MIN_PROB = 0.65
 DECISION_MIN_MARGIN = 0.20
@@ -1150,6 +1150,7 @@ def resolve_uncertain_with_gemini_decision(
     min_prob: float = DECISION_MIN_PROB,
     min_margin: float = DECISION_MIN_MARGIN,
     decide_fn: Callable[..., dict[str, dict[str, Any]]] | None = None,
+    stats_out: dict[str, Any] | None = None,
 ) -> dict[tuple[int, str], ShotSpeakerAssignment]:
     """Use Gemini Decision (`gemini-decision-1`) as a token-budgeted tie-breaker for uncertain shots.
 
@@ -1158,8 +1159,20 @@ def resolve_uncertain_with_gemini_decision(
     (default 40,000 tokens, staying safely below the 50,000 input tokens/min free-tier ceiling).
     Resolved matches are cached beside the source scan so re-runs cost 0 tokens.
     """
+    summary: dict[str, Any] = {
+        "cached": 0,
+        "pending": 0,
+        "batches_total": 0,
+        "batches_sent": 0,
+        "resolved": 0,
+        "off_screen": 0,
+        "uncertain": 0,
+        "errors": 0,
+    }
     key = decisions.key_or_none(api_key)
     if not key:
+        if stats_out is not None:
+            stats_out.update(summary)
         return dict(assignments)
 
     shots_by_index = {shot.index: shot for shot in scan.shots}
@@ -1191,10 +1204,14 @@ def resolve_uncertain_with_gemini_decision(
                     source="gemini-decision", confidence=float(cached_entry.get("confidence", 0.8)),
                     reason=str(cached_entry.get("reason", "Cached Gemini Decision match.")),
                 )
+                summary["cached"] += 1
                 continue
         pending.append((shot, item.speaker, start, end, spoken_text, tracks, cache_key))
 
+    summary["pending"] = len(pending)
     if not pending:
+        if stats_out is not None:
+            stats_out.update(summary)
         return updated
 
     # Pack pending items into token-budgeted batches under max_tokens_per_batch.
@@ -1211,6 +1228,7 @@ def resolve_uncertain_with_gemini_decision(
         current_tokens += est
     if current_batch:
         batches.append(current_batch)
+    summary["batches_total"] = len(batches)
 
     ask = decide_fn or decisions.decide
     limit = max(1, int(max_batches)) if not pace_batches else len(batches)
@@ -1269,8 +1287,10 @@ def resolve_uncertain_with_gemini_decision(
             if not questions:
                 continue
             try:
+                summary["batches_sent"] += 1
                 answers = ask(questions, blocks, key=key, timeout=120)
             except decisions.DecisionError:
+                summary["errors"] += 1
                 break
 
             for q_key, (shot, speaker, tracks_by_key, mid, cache_key) in meta_by_q.items():
@@ -1283,7 +1303,15 @@ def resolve_uncertain_with_gemini_decision(
                     updated[(shot.index, speaker)] = resolved
                     cache[cache_key] = resolved.to_dict()
                     cache_dirty = True
+                    if resolved.status == "off_screen":
+                        summary["off_screen"] += 1
+                    else:
+                        summary["resolved"] += 1
+                else:
+                    summary["uncertain"] += 1
 
     if cache_dirty:
         _save_decision_cache(cache_dir, scan.fingerprint, cache)
+    if stats_out is not None:
+        stats_out.update(summary)
     return updated

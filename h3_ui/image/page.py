@@ -26,7 +26,7 @@ from h3_app.hosted_image import (
     API_IMAGE_ENGINES, DEFAULT_NANO_BANANA_TASK, HOSTED_IMAGE_PROVIDERS, MAI_IMAGE, NANO_BANANA,
     RESOLUTION_PIXELS, hosted_image_dimensions, hosted_image_endpoint, is_nano_banana_3,
 )
-from h3_app import catalog, media_review
+from h3_app import catalog, media_review, take_review
 from h3_app.capabilities import engines_for_task
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
@@ -867,11 +867,13 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
                         latest = pages.load(owner)
                         latest["results"] = list(run.results)
                         pages.save(owner, latest)
+            refs = [(f"Reference {idx}", ref_path) for idx, ref_path in enumerate(references, start=1) if ref_path]
             for path in run.results:
                 # In the background: the score and tags arrive after the image is shown.
                 if Path(path).suffix.lower() != ".svg":
                     media_review.schedule(path, prompt, api_key=writer.get("gemini_api_key") or "",
-                                          enabled=bool(writer.get("review", True)), edited=bool(references))
+                                          enabled=bool(writer.get("review", True)), edited=bool(references),
+                                          references=refs, context=f"Image {mode} ({label})")
             if not run.status.startswith(label):
                 run.status = f"{label} · {run.status}"
 
@@ -924,6 +926,42 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
             with pages.lock:
                 found["state"] = pages.describe(owner, pages.load(owner))
         return found
+
+    @app.post(f"{API}/rank", include_in_schema=False)
+    @guarded
+    def rank_results(request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        with pages.lock:
+            state = pages.load(owner)
+            known = set(state.get("results") or ())
+            raw_paths = body.get("paths") or state.get("results") or []
+            seen: set[str] = set()
+            valid_paths: list[str] = []
+            for p in raw_paths:
+                sp = str(p or "").strip()
+                if not sp or sp in seen or sp not in known:
+                    continue
+                if Path(sp).suffix.lower() == ".svg" or not Path(sp).is_file():
+                    continue
+                seen.add(sp)
+                valid_paths.append(sp)
+            if not valid_paths:
+                raise H3Error("Generate at least one raster image result to rank.")
+            prompt = str(body.get("prompt") or state.get("prompt") or "")
+            refs = [
+                (f"Reference {i + 1}", p)
+                for i, p in enumerate(state.get("references") or ())
+                if p and Path(p).is_file()
+            ][:4]
+            writer = dict(state.get("writer") or {})
+        api_key = str(body.get("gemini_api_key") or writer.get("gemini_api_key") or "")
+        ranked = take_review.rank_takes_comparative(
+            valid_paths,
+            prompt=prompt,
+            references=refs,
+            api_key=api_key,
+        )
+        return {"ranking": ranked}
 
     @app.post(f"{API}/interrupt", include_in_schema=False)
     @guarded

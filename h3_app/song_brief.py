@@ -265,6 +265,11 @@ def detect_bpm(*texts: str) -> int | None:
     return None
 
 
+def extract_bpm(text: str) -> int | None:
+    """Extract an explicit BPM tempo from one text string, or None."""
+    return detect_bpm(text)
+
+
 def wants_instrumental(vocals: str, use: str, idea: str) -> bool:
     if vocals == INSTRUMENTAL:
         return True

@@ -149,9 +149,9 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
     @app.get(f"{API}/items", include_in_schema=False)
     @guarded
     def list_items(request: Request, mode: str = "Video", query: str = "", favorite: bool = False,
-                   engine: str = "", sort: str = "newest", limit: int = PAGE_SIZE):
+                   engine: str = "", sort: str = "newest", limit: int = PAGE_SIZE, semantic: bool = False):
         owner_of(request)
-        return pages.items(mode, query, favorite, engine, sort, limit)
+        return pages.items(mode, query, favorite, engine, sort, limit, semantic=semantic)
 
     @app.get(f"{API}/item", include_in_schema=False)
     @guarded

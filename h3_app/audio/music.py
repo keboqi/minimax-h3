@@ -461,6 +461,24 @@ def mix_underscore_bed(
     )
 
 
+def evaluate_background_music(
+    path: str | Path,
+    *,
+    brief: str = "",
+    instrumental: bool = True,
+    api_key: str = "",
+) -> dict | None:
+    """Optionally evaluate a background music take using Gemini Decision QC."""
+    from . import decision_qc
+
+    return decision_qc.evaluate_background_music(
+        path,
+        brief=brief,
+        instrumental=instrumental,
+        api_key=api_key,
+    )
+
+
 __all__ = [
     "BACKGROUND_MUSIC_MODELS",
     "BACKGROUND_MUSIC_MODEL_IDS",
@@ -479,6 +497,7 @@ __all__ = [
     "clean_instrumental_caption",
     "clean_stable_audio_instrumental_prompt",
     "clean_yue2_instrumental_style",
+    "evaluate_background_music",
     "evaluate_song_brief",
     "mix_underscore_bed",
     "music3_job_values",

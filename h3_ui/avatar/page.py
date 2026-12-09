@@ -24,6 +24,7 @@ from h3_app.catalog import (
     DEFAULT_OPENAI_PROMPT_MODEL,
     IMAGE_EXTENSIONS,
 )
+from h3_app import media_review
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
@@ -31,6 +32,7 @@ from h3_app.llm.config import is_global_backend, load_llm_settings
 from h3_app.media_tools import probe_audio_seconds
 from h3_app.prompt_writers.vidu_s3 import enhance_vidu_s3_avatar_prompt
 from h3_app.provenance import write_snapshot
+from h3_app.vidu_s3 import decision as vidu_decision
 from h3_app.vidu_s3 import (
     ATTRIBUTION_TEXT,
     AVATAR_SECTIONS,
@@ -454,6 +456,13 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             partial_label=partial_label,
         )
         grant(owner, out_path)
+        vidu_decision.schedule_avatar_review(
+            out_path,
+            portrait_path=portrait,
+            audio_path=audio,
+            prompt_timeline=normalized_prompts,
+            reference_timeline=normalized_refs,
+        )
         done_msg = f"Vidu S3-Avatar ({resolved_variant.title()}{draft_label}{extra_label}) finished · {ATTRIBUTION_TEXT}"
         if is_draft:
             done_msg += " · latent cached (click Refine to 2× HD)"
@@ -521,6 +530,10 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             draft=False,
             refined_from=source_take_id,
         )
+        try:
+            proj_meta = load_project(ws, owner, project_id)
+        except Exception:
+            proj_meta = {}
         if auto_clean:
             remove_draft_artifacts(runtime.output_dir, draft_latent=latent_path, kv_dir=kv_dir)
             try:
@@ -534,6 +547,13 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             except Exception:
                 pass
         grant(owner, out_path)
+        vidu_decision.schedule_avatar_review(
+            out_path,
+            portrait_path=proj_meta.get("portrait"),
+            audio_path=proj_meta.get("audio"),
+            prompt_timeline=proj_meta.get("prompt_timeline") or (),
+            reference_timeline=proj_meta.get("reference_timeline") or (),
+        )
         done_msg = f"Vidu S3-Avatar refined to 2× HD ({resolution}) · {ATTRIBUTION_TEXT}"
         if auto_clean:
             done_msg += " · draft & KV cache cleared"
@@ -628,6 +648,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         for take in proj.get("takes") or ():
             if take.get("video") and Path(take["video"]).is_file():
                 grant(owner, take["video"])
+            take["review"] = media_review.public(take.get("video"))
         return {"project": proj}
 
     @app.patch(f"{API}/projects/{{project_id}}", include_in_schema=False)
@@ -1023,6 +1044,46 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
 
         runs.start(PageRun(owner, RUN_KEY, "refine", project=project_id), work_refine)
         return {"run": run_payload(owner), "project": proj}
+
+    @app.post(f"{API}/projects/{{project_id}}/score-take", include_in_schema=False)
+    @guarded
+    def score_take(project_id: str, request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        proj = load_project(ws, owner, project_id)
+        take_id = body.get("take_id") or proj.get("active_take")
+        take = next((t for t in (proj.get("takes") or ()) if t.get("id") == take_id), None)
+        if not take or not take.get("video") or not Path(str(take["video"])).is_file():
+            raise H3Error("Select an Avatar take with a valid video file first.")
+        api_key = str(body.get("gemini_api_key") or "")
+        seam_only = bool(body.get("seam_only", False))
+        raw_beat = body.get("beat_index")
+        beat_index = int(raw_beat) if raw_beat is not None and raw_beat != "" else None
+        if seam_only and beat_index is not None:
+            timeline = proj.get("prompt_timeline") or []
+            prompt = str(timeline[beat_index].get("prompt") or "") if 0 <= beat_index < len(timeline) else ""
+            prev_prompt = str(timeline[beat_index - 1].get("prompt") or "") if 0 <= beat_index - 1 < len(timeline) else ""
+            result = vidu_decision.score_beat_transition(
+                take["video"],
+                beat_index=beat_index,
+                prompt=prompt,
+                prev_prompt=prev_prompt,
+                api_key=api_key,
+            )
+        else:
+            result = vidu_decision.score_avatar_take(
+                take["video"],
+                portrait_path=proj.get("portrait"),
+                audio_path=proj.get("audio"),
+                prompt_timeline=proj.get("prompt_timeline") or (),
+                reference_timeline=proj.get("reference_timeline") or (),
+                beat_index=beat_index,
+                api_key=api_key,
+                save=True,
+            )
+        if result is None:
+            raise H3Error("A Gemini API key is required and Gemini Decision must be enabled to score Avatar takes.")
+        return {"review": result, "take_id": take.get("id")}
 
     @app.post(f"{API}/projects/{{project_id}}/resume", include_in_schema=False)
     @guarded

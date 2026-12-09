@@ -1,0 +1,576 @@
+"""Shared Gemini Decision audio quality-control helpers for Audio Studio, Sound Stage, Podcast & Music.
+
+All functions in this module are gracefully optional: when ``H3_DECISION=0`` or no Gemini API
+key is active, pickers return the first valid candidate and audit helpers return ``None``.
+"""
+
+from __future__ import annotations
+
+from contextlib import ExitStack
+from pathlib import Path
+import shutil
+import tempfile
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from h3_app.audio import pcm
+from h3_app.errors import H3Error
+from h3_app.llm import decisions
+from h3_app.media_tools import run_media_process
+
+COMPACT_THRESHOLD_BYTES = 150 * 1024
+
+VOICE_MATCH_LEVELS = (
+    "Wrong voice: mismatches requested gender, age, register, or sounds completely off-brief.",
+    "Weak match: barely resembles the requested vocal timbre, energy, or studio character.",
+    "Partial match: right gender and rough register, but tone or pacing drifts from the brief.",
+    "Good match: clearly matches the requested pitch, warmth, rhythm, and studio presence.",
+    "Spot-on match: nails gender, age, timbre, articulation, and baseline temperament.",
+)
+
+VOICE_SPEECH_LEVELS = (
+    "Unusable audio: garbled words, cut-off speech, heavy noise, background music, or silence.",
+    "Weak speech: noticeable mispronunciations, robotic artifacts, or distracting static.",
+    "Acceptable speech: intelligible, with mild unnatural cadence or subtle acoustic roughness.",
+    "Natural studio speech: clear pronunciation, steady rhythm, and expressive delivery.",
+    "Crisp broadcast speech: indistinguishable from a studio recording of the target script.",
+)
+
+SFX_MATCH_LEVELS = (
+    "Wrong or silent: does not match the prompt or contains broken harsh noise.",
+    "Weak match: faint resemblance with distracting hiss, clicks, or abrupt unnatural cuts.",
+    "Passable SFX: conveys the general idea, but textures feel thin or slightly artificial.",
+    "Good SFX: clear, clean, believable audio cue fitting the requested prompt and role.",
+    "Studio SFX: vivid, dynamic, natural sound texture with clean attack and decay.",
+)
+
+BGM_MOOD_LEVELS = (
+    "Clashes strongly: wrong genre, mood, or energy for the brief.",
+    "Weak fit: only loosely related to the requested style or pacing.",
+    "Acceptable fit: generally fits the brief though instrumentation feels generic.",
+    "Good fit: captures the intended genre, warmth, tempo, and underscore feel.",
+    "Ideal fit: tailored instrumentation, mood, and mix supporting spoken voice cleanly.",
+)
+
+BGM_MIX_LEVELS = (
+    "Broken audio: heavy clipping, severe distortion, or unmusical noise.",
+    "Rough mix: muddy low-end, harsh highs, or distracting sudden volume jumps.",
+    "Passable mix: usable bed with minor balance or loop seam rough spots.",
+    "Clean mix: balanced frequencies, steady dynamics, and smooth phrasing.",
+    "Studio mix: polished mastering ready to sit cleanly underneath voice.",
+)
+
+TTS_FIDELITY_LEVELS = (
+    "Garbled or wrong words: skipped, repeated, or unintelligible phrasing.",
+    "Noticeable text errors: multiple slurred or misread words.",
+    "Acceptable delivery: mostly accurate words with minor phrasing stumbles.",
+    "Accurate delivery: crisp, intelligible reading matching the script closely.",
+    "Flawless delivery: every word articulated naturally and clearly on cue.",
+)
+
+TTS_EXPRESSION_LEVELS = (
+    "Flat or contradictory: wrong emotion, robotic cadence, or bizarre pauses.",
+    "Stiff delivery: barely reflects direction cues or natural human phrasing.",
+    "Adequate delivery: conveys baseline intent but lacks subtle nuance.",
+    "Expressive delivery: believable acting and natural pacing matching the direction.",
+    "Compelling performance: natural breath, emotion, emphasis, and rhythm.",
+)
+
+
+def _score_pct(answer: Mapping[str, Any] | None) -> int | None:
+    frac = decisions.score_fraction(answer)
+    return round(frac * 100) if frac is not None else None
+
+
+def _media_path_of(item: Any) -> Path | None:
+    if isinstance(item, (str, Path)):
+        p = Path(item)
+        return p if p.is_file() else None
+    if isinstance(item, Mapping):
+        raw = item.get("audio_path") or item.get("audio") or item.get("path")
+        return Path(raw) if raw and Path(raw).is_file() else None
+    raw = getattr(item, "audio_path", None) or getattr(item, "audio", None) or getattr(item, "path", None)
+    return Path(raw) if raw and Path(raw).is_file() else None
+
+
+def write_compact_audio(
+    src: Path,
+    dst: Path | None = None,
+    *,
+    max_seconds: float | None = None,
+    bitrate: str = "48k",
+) -> Path:
+    """Transcode audio > 150 KB to compact mono 24 kHz MP3 for Decision tokens, falling back safely."""
+    source = Path(src)
+    if not source.is_file():
+        return source
+    if max_seconds is None and source.stat().st_size <= COMPACT_THRESHOLD_BYTES and source.suffix.lower() in (".mp3", ".ogg", ".wav"):
+        return source
+    if not shutil.which("ffmpeg"):
+        return source
+    target = Path(dst) if dst is not None else source.with_name(f"{source.stem}.compact.mp3")
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(source)]
+    if max_seconds is not None and max_seconds > 0:
+        cmd.extend(["-t", f"{float(max_seconds):.2f}"])
+    cmd.extend(["-ac", "1", "-ar", "24000", "-c:a", "libmp3lame", "-b:a", bitrate, "-f", "mp3", str(target)])
+    proc = run_media_process(cmd, partial_outputs=(target,))
+    if proc.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+        return target
+    target.unlink(missing_ok=True)
+    return source
+
+
+def encode_compact_array(
+    samples: np.ndarray,
+    sample_rate: int,
+    target_dir: Path,
+    stem: str,
+    *,
+    bitrate: str | None = None,
+) -> Path:
+    """Write a float waveform compactly (MP3 via ffmpeg when available, else 16 kHz PCM16 WAV)."""
+    arr = np.asarray(samples, dtype=np.float32)
+    wav_path = target_dir / f"{stem}.wav"
+    if shutil.which("ffmpeg"):
+        pcm.write_wav(arr, sample_rate, wav_path)
+        mp3_path = target_dir / f"{stem}.mp3"
+        br = bitrate or ("96k" if arr.ndim == 2 else "48k")
+        proc = run_media_process(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(wav_path),
+                "-c:a", "libmp3lame", "-b:a", br,
+                "-f", "mp3", str(mp3_path),
+            ],
+            partial_outputs=(mp3_path,),
+        )
+        if proc.returncode == 0 and mp3_path.is_file() and mp3_path.stat().st_size > 0:
+            wav_path.unlink(missing_ok=True)
+            return mp3_path
+        mp3_path.unlink(missing_ok=True)
+
+    target_sr = 16000
+    if sample_rate != target_sr and arr.size > 0:
+        if arr.ndim == 2:
+            left = pcm.resample_audio(arr[:, 0], sample_rate, target_sr)
+            right = pcm.resample_audio(arr[:, 1], sample_rate, target_sr)
+            m = min(len(left), len(right))
+            arr = np.stack([left[:m], right[:m]], axis=1).astype(np.float32)
+        else:
+            arr = pcm.resample_audio(arr, sample_rate, target_sr)
+    return pcm.write_wav(arr, target_sr, wav_path)
+
+
+def pick_best_voice_candidate(
+    candidates: Sequence[Any],
+    *,
+    description: str,
+    preview_text: str = "",
+    language: str = "",
+    api_key: str = "",
+    key: str = "",
+) -> tuple[Any, dict[str, Any] | None]:
+    """Select the cleanest, most brief-faithful Voice Design candidate via Gemini Decision."""
+    valid = [c for c in candidates if _media_path_of(c) is not None]
+    if not valid:
+        raise H3Error("Voice Design returned no valid audio candidate.")
+    if len(valid) == 1:
+        return valid[0], None
+
+    resolved_key = decisions.key_or_none(key or api_key)
+    if resolved_key is None:
+        return valid[0], None
+
+    try:
+        with ExitStack() as stack:
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="h3-audio-vd-")))
+            raw_items: list[Any] = [
+                decisions.text(
+                    "Voice Design audition: evaluate synthetic voice candidates.\n"
+                    f"Target voice description: {description[:800]}\n"
+                    + (f"Preview text spoken: {preview_text[:500]}\n" if preview_text else "")
+                    + (f"Target language: {language}\n" if language and language.lower() != "auto" else "")
+                )
+            ]
+            questions: dict[str, dict[str, Any]] = {}
+            choice_opts: dict[str, str] = {}
+            for i, cand in enumerate(valid, start=1):
+                src_path = _media_path_of(cand)
+                assert src_path is not None
+                compact = write_compact_audio(src_path, tmp_dir / f"cand_{i}.mp3")
+                raw_items.append(decisions.text(f"Candidate {i} audio:"))
+                raw_items.append(decisions.media_spec(compact))
+                questions[f"match_{i}"] = decisions.score(
+                    f"How faithfully does Candidate {i} match the target voice description (gender, age, pitch, timbre, energy)?",
+                    VOICE_MATCH_LEVELS,
+                )
+                questions[f"speech_{i}"] = decisions.score(
+                    f"How clean, natural, and artifact-free is Candidate {i}'s spoken delivery?",
+                    VOICE_SPEECH_LEVELS,
+                )
+                questions[f"clean_{i}"] = decisions.yes_no(
+                    f"Is Candidate {i} clean dry studio speech in the target language with no background noise, music, garbling, or cutoff?",
+                    yes="Clean dry studio speech matching language and text.",
+                    no="Noisy, clipped, garbled, wrong language, or contains music/cutoff.",
+                )
+                choice_opts[f"candidate_{i}"] = f"Candidate {i} is the cleanest and best match."
+
+            questions["best"] = decisions.choice(
+                "Which candidate is the overall best studio voice reference?",
+                choice_opts,
+            )
+
+            blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack)
+            answers = decisions.decide(questions, blocks, key=resolved_key, timeout=90)
+            best_choice, best_prob, _margin, _conf = decisions.choice_result(answers.get("best"))
+
+            scored: list[tuple[float, int, dict[str, Any]]] = []
+            for idx, _cand in enumerate(valid):
+                i = idx + 1
+                m_pct = _score_pct(answers.get(f"match_{i}"))
+                s_pct = _score_pct(answers.get(f"speech_{i}"))
+                clean_p = decisions.yes_probability(answers.get(f"clean_{i}"))
+                m_val = float(m_pct) if m_pct is not None else 50.0
+                s_val = float(s_pct) if s_pct is not None else 50.0
+                c_val = float(clean_p * 100.0) if clean_p is not None else 50.0
+                bonus = (6.0 + 4.0 * max(0.0, best_prob - 0.5)) if best_choice == f"candidate_{i}" else 0.0
+                total = 0.40 * m_val + 0.40 * s_val + 0.20 * c_val + bonus
+                meta = {
+                    "candidate_index": i,
+                    "score": int(round(min(100.0, total))),
+                    "match": m_pct,
+                    "speech": s_pct,
+                    "clean": round(clean_p * 100) if clean_p is not None else None,
+                    "chosen_best": best_choice == f"candidate_{i}",
+                }
+                scored.append((total, idx, meta))
+
+            scored.sort(key=lambda item: item[0], reverse=True)
+            _, win_idx, win_meta = scored[0]
+            needs_reroll = all(m["score"] < 50 for _, _, m in scored)
+            return valid[win_idx], {
+                "model": decisions.MODEL,
+                "candidates_evaluated": len(valid),
+                "winner": win_meta,
+                "needs_reroll": needs_reroll,
+                "all": [m for _, _, m in scored],
+            }
+    except Exception as exc:
+        print(f"[audio:decision_qc] Voice Design candidate picker skipped ({exc})", flush=True)
+        return valid[0], None
+
+
+def pick_best_sfx_take(
+    takes: Sequence[Any],
+    *,
+    prompt: str = "",
+    description: str = "",
+    context: str = "",
+    role_note: str = "",
+    api_key: str = "",
+    key: str = "",
+) -> tuple[Any, dict[str, Any] | None]:
+    """Select the cleanest, speech-free Stable Audio SFX take via Gemini Decision."""
+    valid = [t for t in takes if _media_path_of(t) is not None]
+    if not valid:
+        raise H3Error("SFX generation returned no valid audio file.")
+    if len(valid) == 1:
+        return valid[0], None
+
+    resolved_key = decisions.key_or_none(key or api_key)
+    if resolved_key is None:
+        return valid[0], None
+
+    brief = (prompt or description).strip()
+    try:
+        with ExitStack() as stack:
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="h3-audio-sfx-")))
+            header_parts = ["Audition the generated sound effect takes."]
+            if context:
+                header_parts.append(context.strip())
+            if brief:
+                header_parts.append(f"Target SFX prompt: {brief[:600]}")
+            if role_note:
+                header_parts.append(role_note.strip())
+            else:
+                header_parts.append("Must cleanly match the prompt with ZERO unwanted speech or vocals.")
+            raw_items: list[Any] = [decisions.text("\n".join(header_parts))]
+            questions: dict[str, dict[str, Any]] = {}
+            choice_opts: dict[str, str] = {}
+            for i, take in enumerate(valid, start=1):
+                src_path = _media_path_of(take)
+                assert src_path is not None
+                compact = write_compact_audio(src_path, tmp_dir / f"sfx_{i}.mp3")
+                raw_items.append(decisions.text(f"SFX Variation {i}:"))
+                raw_items.append(decisions.media_spec(compact))
+                questions[f"match_{i}"] = decisions.score(
+                    f"How cleanly and accurately does SFX Variation {i} match the target SFX prompt?",
+                    SFX_MATCH_LEVELS,
+                )
+                questions[f"no_vocals_{i}"] = decisions.yes_no(
+                    f"Is SFX Variation {i} completely free of unwanted speech, singing/vocals, harsh noise, or abrupt clipping?",
+                    yes="Clean instrumental/tonal SFX with zero speech, vocals, or harsh artifacts.",
+                    no="Contains unwanted speech, vocalization, static, or harsh clipping.",
+                )
+                choice_opts[f"var_{i}"] = f"SFX Variation {i} is cleaner and best suited to the brief."
+
+            questions["best"] = decisions.choice(
+                "Which SFX variation is cleanest and best matches the target cue?",
+                choice_opts,
+            )
+
+            blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack)
+            answers = decisions.decide(questions, blocks, key=resolved_key, timeout=60)
+            best_choice, best_prob, _margin, _conf = decisions.choice_result(answers.get("best"))
+
+            scored: list[tuple[float, int, dict[str, Any]]] = []
+            no_vocal_probs: list[float | None] = []
+            for idx, _take in enumerate(valid):
+                i = idx + 1
+                m_pct = _score_pct(answers.get(f"match_{i}"))
+                clean_p = decisions.yes_probability(answers.get(f"no_vocals_{i}"))
+                no_vocal_probs.append(clean_p)
+                m_val = float(m_pct) if m_pct is not None else 50.0
+                c_val = float(clean_p * 100.0) if clean_p is not None else 50.0
+                vocal_penalty = -35.0 if (clean_p is not None and clean_p < 0.5) else 0.0
+                bonus = (6.0 + 4.0 * max(0.0, best_prob - 0.5)) if best_choice == f"var_{i}" else 0.0
+                total = 0.55 * m_val + 0.45 * c_val + bonus + vocal_penalty
+                scored.append((
+                    total,
+                    idx,
+                    {
+                        "variation": i,
+                        "score": int(round(max(0.0, min(100.0, total)))),
+                        "match": m_pct,
+                        "clean": round(clean_p * 100) if clean_p is not None else None,
+                    },
+                ))
+
+            scored.sort(key=lambda item: item[0], reverse=True)
+            _, win_idx, win_meta = scored[0]
+            usable_probs = [p for p in no_vocal_probs if p is not None]
+            needs_reroll = bool(usable_probs) and all(p < 0.5 for p in usable_probs)
+            return valid[win_idx], {
+                "model": decisions.MODEL,
+                "variations_evaluated": len(valid),
+                "winner": win_meta,
+                "needs_reroll": needs_reroll,
+                "all": [m for _, _, m in scored],
+            }
+    except Exception as exc:
+        print(f"[audio:decision_qc] SFX take picker skipped ({exc})", flush=True)
+        return valid[0], None
+
+
+def audit_sfx_clips(
+    clips: Sequence[tuple[str, Path, str]],
+    *,
+    api_key: str = "",
+    key: str = "",
+) -> dict[str, Any] | None:
+    """Batch-audit resolved/generated Sound Stage SFX clips in ONE Gemini Decision call."""
+    resolved_key = decisions.key_or_none(key or api_key)
+    valid = [(str(name), Path(p), str(desc or "").strip()) for name, p, desc in clips if p and Path(p).is_file()]
+    if resolved_key is None or not valid:
+        return None
+
+    try:
+        with ExitStack() as stack:
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="h3-sfx-audit-")))
+            raw_items: list[Any] = [
+                decisions.text("Audit each Sound Stage sound cue against its description and check for artifacts or stray vocals.")
+            ]
+            questions: dict[str, dict[str, Any]] = {}
+            for i, (cue_name, clip_path, desc) in enumerate(valid[:16]):
+                compact = write_compact_audio(clip_path, tmp_dir / f"cue_{i}.mp3", max_seconds=12.0)
+                raw_items.append(decisions.text(f"Cue [{i}] {cue_name}: {desc or '(sound effect)'}"))
+                raw_items.append(decisions.media_spec(compact))
+                questions[f"fit_{i}"] = decisions.score(
+                    f"How accurately does Cue [{i}] match its described sound?",
+                    SFX_MATCH_LEVELS,
+                )
+                questions[f"clean_{i}"] = decisions.yes_no(
+                    f"Is Cue [{i}] free of unwanted speech/vocals, clipping, or harsh static?",
+                    yes="Clean, usable sound effect.",
+                    no="Stray speech, clipping, or harsh distortion.",
+                )
+            blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack)
+            answers = decisions.decide(questions, blocks, key=resolved_key, timeout=90)
+
+        results: list[dict[str, Any]] = []
+        flagged: list[str] = []
+        for i, (cue_name, _clip_path, _desc) in enumerate(valid[:16]):
+            fit_pct = _score_pct(answers.get(f"fit_{i}"))
+            clean_p = decisions.yes_probability(answers.get(f"clean_{i}"))
+            ok = (fit_pct is None or fit_pct >= 50) and (clean_p is None or clean_p >= 0.5)
+            if not ok:
+                flagged.append(cue_name)
+            results.append({
+                "key": cue_name,
+                "fit": fit_pct,
+                "clean": round(clean_p * 100) if clean_p is not None else None,
+                "pass": ok,
+            })
+        return {"model": decisions.MODEL, "items": results, "flagged": flagged, "pass": not flagged}
+    except Exception as exc:
+        print(f"[audio:decision_qc] SFX batch audit skipped ({exc})", flush=True)
+        return None
+
+
+def evaluate_background_music(
+    path: str | Path,
+    *,
+    brief: str = "",
+    instrumental: bool = True,
+    api_key: str = "",
+    key: str = "",
+) -> dict[str, Any] | None:
+    """Evaluate a generated background music clip on mood fit, mix balance, loopability & vocal discipline."""
+    resolved_key = decisions.key_or_none(key or api_key)
+    clip = Path(path)
+    if resolved_key is None or not clip.is_file():
+        return None
+
+    try:
+        with ExitStack() as stack:
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="h3-bgm-qc-")))
+            compact = write_compact_audio(clip, tmp_dir / "bgm.mp3", max_seconds=45.0)
+            header = ["Evaluate this background music track."]
+            if brief.strip():
+                header.append(f"Music brief: {' '.join(brief.split())[:1200]}")
+            raw_items: list[Any] = [decisions.text("\n".join(header)), decisions.media_spec(compact)]
+            questions: dict[str, dict[str, Any]] = {
+                "mood_fit": decisions.score("How well does the track match the music brief's mood, genre, and energy?", BGM_MOOD_LEVELS),
+                "mix_balance": decisions.score("How clean, balanced, and studio-ready is the audio mix?", BGM_MIX_LEVELS),
+                "loop_friendly": decisions.yes_no(
+                    "Is the track steady enough to loop or underscore cleanly underneath speech?",
+                    yes="Smooth dynamics suited for underscoring/looping.",
+                    no="Erratic jumps or jarring abrupt stops.",
+                ),
+            }
+            if instrumental:
+                questions["instrumental_clean"] = decisions.yes_no(
+                    "Is this track strictly instrumental with NO singing, rapping, or spoken vocals?",
+                    yes="Purely instrumental.",
+                    no="Contains audible singing, choir words, or spoken vocals.",
+                )
+            blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack)
+            answers = decisions.decide(questions, blocks, key=resolved_key, timeout=60)
+
+        mood_pct = _score_pct(answers.get("mood_fit"))
+        mix_pct = _score_pct(answers.get("mix_balance"))
+        loop_p = decisions.yes_probability(answers.get("loop_friendly"))
+        inst_p = decisions.yes_probability(answers.get("instrumental_clean")) if instrumental else None
+        unwanted_vocals = inst_p is not None and inst_p < 0.5
+        vals = [v for v in (mood_pct, mix_pct, round(loop_p * 100) if loop_p is not None else None) if v is not None]
+        score = int(round(sum(vals) / len(vals))) if vals else 75
+        if unwanted_vocals:
+            score = min(score, 45)
+        return {
+            "model": decisions.MODEL,
+            "score": score,
+            "pass": (score >= 60) and not unwanted_vocals,
+            "unwanted_vocals": unwanted_vocals,
+            "scores": {
+                "mood_fit": mood_pct,
+                "mix_balance": mix_pct,
+                "loop_friendly": round(loop_p * 100) if loop_p is not None else None,
+                **({"instrumental_clean": round(inst_p * 100)} if inst_p is not None else {}),
+            },
+        }
+    except Exception as exc:
+        print(f"[audio:decision_qc] BGM evaluation skipped ({exc})", flush=True)
+        return None
+
+
+def evaluate_speech_takes_batch(
+    takes: Sequence[Any],
+    *,
+    text: str,
+    direction: str = "",
+    voice_ref: str | Path | None = None,
+    api_key: str = "",
+    key: str = "",
+) -> dict[str, Any] | None:
+    """Rank 2+ speech synthesis takes in ONE Decision call for text fidelity, expression & clean audio."""
+    resolved_key = decisions.key_or_none(key or api_key)
+    valid = [(idx, item, _media_path_of(item)) for idx, item in enumerate(takes)]
+    valid = [(idx, item, p) for idx, item, p in valid if p is not None]
+    if resolved_key is None or len(valid) < 2:
+        return None
+
+    try:
+        with ExitStack() as stack:
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="h3-tts-batch-")))
+            header = [f"Rank {len(valid)} candidate speech synthesis takes."]
+            header.append(f"Script text: {' '.join(str(text or '').split())[:1000]}")
+            if direction.strip():
+                header.append(f"Direction / style cues: {' '.join(direction.split())[:600]}")
+            raw_items: list[Any] = [decisions.text("\n".join(header))]
+            if voice_ref and Path(voice_ref).is_file():
+                ref_compact = write_compact_audio(Path(voice_ref), tmp_dir / "voice_ref.mp3", max_seconds=10.0)
+                raw_items.append(decisions.text("Target speaker voice reference:"))
+                raw_items.append(decisions.media_spec(ref_compact))
+
+            questions: dict[str, dict[str, Any]] = {}
+            choice_opts: dict[str, str] = {}
+            for pos, (_orig_idx, _item, p) in enumerate(valid):
+                compact = write_compact_audio(p, tmp_dir / f"take_{pos}.mp3", max_seconds=45.0)
+                raw_items.append(decisions.text(f"Take {pos + 1}:"))
+                raw_items.append(decisions.media_spec(compact))
+                questions[f"text_{pos}"] = decisions.score(
+                    f"How accurately and intelligibly does Take {pos + 1} speak the Script text?",
+                    TTS_FIDELITY_LEVELS,
+                )
+                questions[f"expr_{pos}"] = decisions.score(
+                    f"How natural, expressive, and faithful to the direction/voice reference is Take {pos + 1}?",
+                    TTS_EXPRESSION_LEVELS,
+                )
+                questions[f"clean_{pos}"] = decisions.yes_no(
+                    f"Is Take {pos + 1} free of glitches, clipping, dead air, or abrupt cutoffs?",
+                    yes="Clean complete speech take.",
+                    no="Garbled, clipped, noisy, or cut off.",
+                )
+                choice_opts[f"take_{pos}"] = f"Take {pos + 1} is the strongest overall performance."
+
+            questions["best"] = decisions.choice("Which TTS take is best overall?", choice_opts)
+            blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack)
+            answers = decisions.decide(questions, blocks, key=resolved_key, timeout=90)
+            best_choice, best_prob, _margin, _conf = decisions.choice_result(answers.get("best"))
+
+            scored: list[tuple[float, int, int, dict[str, Any]]] = []
+            for pos, (orig_idx, _item, p) in enumerate(valid):
+                t_pct = _score_pct(answers.get(f"text_{pos}"))
+                e_pct = _score_pct(answers.get(f"expr_{pos}"))
+                clean_p = decisions.yes_probability(answers.get(f"clean_{pos}"))
+                t_val = float(t_pct) if t_pct is not None else 50.0
+                e_val = float(e_pct) if e_pct is not None else 50.0
+                c_val = float(clean_p * 100.0) if clean_p is not None else 50.0
+                bonus = (6.0 + 4.0 * max(0.0, best_prob - 0.5)) if best_choice == f"take_{pos}" else 0.0
+                total = 0.40 * t_val + 0.35 * e_val + 0.25 * c_val + bonus
+                scored.append((
+                    total,
+                    orig_idx,
+                    pos,
+                    {
+                        "take_index": orig_idx,
+                        "path": str(p),
+                        "score": int(round(min(100.0, total))),
+                        "text_fidelity": t_pct,
+                        "expression": e_pct,
+                        "clean": round(clean_p * 100) if clean_p is not None else None,
+                    },
+                ))
+            scored.sort(key=lambda row: row[0], reverse=True)
+            _, win_orig_idx, _win_pos, win_meta = scored[0]
+            return {
+                "model": decisions.MODEL,
+                "winner_index": win_orig_idx,
+                "winner_path": win_meta["path"],
+                "winner": win_meta,
+                "all": [m for _, _, _, m in scored],
+            }
+    except Exception as exc:
+        print(f"[audio:decision_qc] Speech take batch QC skipped ({exc})", flush=True)
+        return None

@@ -30,7 +30,7 @@ from h3_app.drama3.serving.config import (
     model_choices_for_backend,
 )
 from h3_app.errors import H3Error
-from h3_app.llm import basalt as llm_basalt, config as llm_config, gemini
+from h3_app.llm import basalt as llm_basalt, config as llm_config, decisions, gemini
 from h3_app.project_transfer import (
     CONFLICT_MODES,
     KIND_LABELS,
@@ -675,6 +675,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 "breeze_tts2": breeze_settings(),
                 "llm": pages.llm(owner),
                 "gemini_key": gemini.session_key_status(owner),
+                "decision": decisions.decision_status(owner=owner, store=pages.services.store),
                 "openai_key": llm_config.session_openai_key_status(owner),
                 "hf_token": h3_models.session_hf_token_status(owner),
                 "projects": pages.local_projects(),
@@ -857,7 +858,11 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
     @guarded
     def get_gemini_key(request: Request):
         owner = _owner(request)
-        return {"gemini_key": gemini.session_key_status(owner)}
+        with gemini.owner_context(owner):
+            return {
+                "gemini_key": gemini.session_key_status(owner),
+                "decision": decisions.decision_status(owner=owner, store=pages.services.store),
+            }
 
     @app.post(f"{API}/gemini-key", include_in_schema=False)
     @guarded
@@ -867,8 +872,11 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         owner = _owner(request)
         api_key = str(body.get("api_key") or "").strip()
         gemini.set_session_key(owner, api_key)
+        with gemini.owner_context(owner):
+            decision = decisions.decision_status(owner=owner, store=pages.services.store)
         return {
             "gemini_key": gemini.session_key_status(owner),
+            "decision": decision,
             "message": (
                 "Session Gemini API key saved in server memory for this browser session."
                 if api_key
@@ -881,9 +889,48 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
     def clear_gemini_key(request: Request):
         owner = _owner(request)
         gemini.clear_session_key(owner)
+        with gemini.owner_context(owner):
+            decision = decisions.decision_status(owner=owner, store=pages.services.store)
         return {
             "gemini_key": gemini.session_key_status(owner),
+            "decision": decision,
             "message": "Session Gemini API key cleared.",
+        }
+
+    @app.get(f"{API}/decision", include_in_schema=False)
+    @guarded
+    def get_decision_settings(request: Request):
+        owner = _owner(request)
+        with gemini.owner_context(owner):
+            return {"decision": decisions.decision_status(owner=owner, store=pages.services.store)}
+
+    @app.post(f"{API}/decision", include_in_schema=False)
+    @guarded
+    def update_decision_settings(request: Request, body: dict = Body(...)):
+        if not isinstance(body, dict):
+            raise H3Error("Invalid Decision settings request body.")
+        owner = _owner(request)
+        current = decisions.load_decision_settings(store=pages.services.store)
+        if "enabled" in body or "tier" in body:
+            enabled = bool(body["enabled"]) if "enabled" in body else current.enabled
+            tier = str(body.get("tier") or current.tier)
+            decisions.save_decision_settings(
+                decisions.DecisionSettings(enabled=enabled, tier=tier),
+                store=pages.services.store,
+            )
+            if pages.services.on_changed is not None:
+                pages.services.on_changed()
+        if body.get("reset_usage"):
+            decisions.reset_budget()
+        with gemini.owner_context(owner):
+            status = decisions.decision_status(owner=owner, store=pages.services.store)
+        return {
+            "decision": status,
+            "message": (
+                "Decision telemetry counters reset."
+                if body.get("reset_usage") and "enabled" not in body and "tier" not in body
+                else "Gemini Decision settings saved."
+            ),
         }
 
     @app.get(f"{API}/hf-token", include_in_schema=False)

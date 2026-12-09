@@ -319,6 +319,29 @@
         <button type="submit" class="btn primary" id="gemini-key-save">Save for session</button>
         <button type="button" class="btn" id="gemini-key-clear" hidden>Clear key</button>
       </form>
+
+      <div id="decision-controls" class="stack-8" style="border-top:1px solid var(--line);padding-top:12px;" hidden>
+        <div class="row between" style="flex-wrap:wrap;gap:8px;">
+          <label class="row tight" style="cursor:pointer;">
+            <input type="checkbox" id="decision-enabled">
+            <span class="label-strong small">Gemini Decision auto-reviews &amp; QC gates</span>
+          </label>
+          <span class="pill muted-pill" id="decision-status-pill">Loading…</span>
+        </div>
+        <div class="row between" style="flex-wrap:wrap;gap:8px;">
+          <label class="row tight small muted">
+            <span class="label-strong">Rate-limit tier</span>
+            <select class="field" id="decision-tier">
+              <option value="free">Free (200 RPM · 50k TPM)</option>
+              <option value="paid">Paid (1,500 RPM · 1M TPM)</option>
+            </select>
+          </label>
+          <div class="row tight">
+            <span class="small muted mono" id="decision-telemetry"></span>
+            <button type="button" class="btn compact" id="decision-reset-usage">Reset counters</button>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- Global Session Hugging Face Token Card -->

@@ -128,6 +128,8 @@ def best_take(server, *, text: str, reference: Path | None, transcript: str | No
               sampling: dict, attempts: int, stopped: threading.Event) -> Attempt:
     """Generate up to ``attempts`` takes of one line; the first that passes its check, else the best."""
     best = None
+    failed_attempts: list[Attempt] = []
+    expected_source = re.sub(r"\([^()]{1,40}\)", " ", text)
     for number in range(1, attempts + 1):
         payload = server.payload(text=text, reference=reference, transcript=transcript,
                                  max_new_tokens=max_new_tokens, sampling=sampling)
@@ -144,14 +146,34 @@ def best_take(server, *, text: str, reference: Path | None, transcript: str | No
                 return best
             raise
         samples, rate = audio.decode_wav(wav)
-        expected_source = re.sub(r"\([^()]{1,40}\)", " ", text)
         check = audio.check_take(samples, rate, expected_seconds(expected_source),
                                  max_seconds=max_new_tokens / FRAMES_PER_SECOND)
         attempt = Attempt(wav, samples, rate, check, number)
         if check.ok:
             return attempt
+        failed_attempts.append(attempt)
         if best is None or check.score < best.check.score:
             best = attempt
+    if len(failed_attempts) >= 2:
+        try:
+            from tempfile import TemporaryDirectory
+            from h3_app.audio import decision_qc, pcm as audio_pcm
+            from h3_app.llm import decisions
+
+            if decisions.key_or_none("") is not None:
+                with TemporaryDirectory(prefix="d3-take-qc-") as tmp:
+                    paths = []
+                    for idx, att in enumerate(failed_attempts):
+                        p = Path(tmp) / f"att_{idx}.wav"
+                        audio_pcm.write_wav(att.samples, att.rate, p)
+                        paths.append(p)
+                    verdict = decision_qc.evaluate_speech_takes_batch(
+                        paths, text=expected_source, direction=text, voice_ref=reference,
+                    )
+                    if verdict and 0 <= int(verdict["winner_index"]) < len(failed_attempts):
+                        return failed_attempts[int(verdict["winner_index"])]
+        except Exception:
+            pass
     return best
 
 
@@ -417,6 +439,23 @@ def _resolve_sounds_for_tree(
         else:
             for key, path in zip(missing_keys, batch):
                 clip_by_key[key] = Path(path)
+        try:
+            from h3_app.audio import decision_qc
+
+            spec_map = dict(zip(missing_keys, missing_specs))
+            audit_inputs = [
+                (k, clip_by_key[k], spec_map[k][0])
+                for k in missing_keys
+                if k in clip_by_key and k in spec_map
+            ]
+            audit = decision_qc.audit_sfx_clips(audit_inputs)
+            if audit and audit.get("flagged"):
+                yield GenerationUpdate(
+                    None,
+                    f"Decision QC warning: review sound clip(s) {', '.join(audit['flagged'][:4])}",
+                )
+        except Exception:
+            pass
 
     yield clip_by_key
 
