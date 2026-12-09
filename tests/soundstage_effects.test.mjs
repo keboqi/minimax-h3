@@ -776,5 +776,26 @@ test("stage_interact maps letterboxed coordinates, hit-tests SAM regions, and dr
   interactor.unbind();
 });
 
+test("camera moves deliver organic Steadicam arcs, handheld micro-roll, and rotational impact impulse", () => {
+  const panMid = cameraMotion(["pan_left"], 0.5);
+  assert.ok(Math.abs(panMid.ty) > 0.2, "pan_left includes subtle Steadicam vertical arc mid-move");
+  assert.ok(panMid.scale > 1.08, "pan_left breathes slightly in scale mid-move");
+  assert.ok(panMid.angle < 0, "pan_left banks subtly into the pan");
+  const panEnd = cameraMotion(["pan_left"], 1);
+  assert.equal(panEnd.ty, 0);
+  assert.equal(panEnd.angle, 0);
+  assert.equal(panEnd.scale, 1.08);
+
+  const swayMid = cameraMotion(["subtle_sway"], 0.5, 1.3);
+  assert.ok(Math.abs(swayMid.angle) > 0.05, "subtle_sway adds organic handheld roll");
+
+  const shakeMid = cameraMotion(["impact_shake"], 0.1, 0.04);
+  assert.ok(Math.abs(shakeMid.angle) > 0.1, "impact_shake adds rotational roll kick");
+
+  const tiltMid = cameraMotion(["dutch_tilt"], 0.5);
+  assert.ok(Math.abs(tiltMid.tx) > 0.2, "dutch_tilt adds lateral tension drift mid-shot");
+});
+
+
 
 

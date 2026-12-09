@@ -14,7 +14,7 @@ import {
 const fraction = (value) => value - Math.floor(value);
 const clamp01 = (value) => Math.max(0, Math.min(1, value));
 const easeInOut = (p) => 0.5 - 0.5 * Math.cos(Math.PI * clamp01(p));
-const round3 = (value) => Math.round(value * 1000) / 1000;
+const round3 = (value) => (Math.round(value * 1000) / 1000) || 0;
 
 const IDENTITY_CAMERA = Object.freeze({ tx: 0, ty: 0, scale: 1, shake: 0, angle: 0, blur: 0 });
 
@@ -37,25 +37,55 @@ const CAMERA_MOVES = {
   },
   pan_left: (p) => {
     const tx = round3(3 - easeInOut(p) * 6);
-    return { css: `translateX(${tx}%) scale(1.08)`, tx, ty: 0, scale: 1.08, shake: 0, angle: 0, blur: 0 };
+    const arc = Math.sin(Math.PI * p);
+    const ty = round3(-arc * 0.42);
+    const scale = round3(1.08 + arc * 0.015);
+    const angle = round3(-arc * 0.22);
+    const css = Math.abs(ty) < 0.001
+      ? `translateX(${tx}%) scale(${scale})`
+      : `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
+    return { css, tx, ty, scale, shake: 0, angle, blur: 0 };
   },
   pan_right: (p) => {
     const tx = round3(-3 + easeInOut(p) * 6);
-    return { css: `translateX(${tx}%) scale(1.08)`, tx, ty: 0, scale: 1.08, shake: 0, angle: 0, blur: 0 };
+    const arc = Math.sin(Math.PI * p);
+    const ty = round3(-arc * 0.42);
+    const scale = round3(1.08 + arc * 0.015);
+    const angle = round3(arc * 0.22);
+    const css = Math.abs(ty) < 0.001
+      ? `translateX(${tx}%) scale(${scale})`
+      : `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
+    return { css, tx, ty, scale, shake: 0, angle, blur: 0 };
   },
   pan_up: (p) => {
     const ty = round3(-3 + easeInOut(p) * 6);
-    return { css: `translateY(${ty}%) scale(1.08)`, tx: 0, ty, scale: 1.08, shake: 0, angle: 0, blur: 0 };
+    const arc = Math.sin(Math.PI * p);
+    const tx = round3(arc * 0.36);
+    const scale = round3(1.08 + arc * 0.015);
+    const css = Math.abs(tx) < 0.001
+      ? `translateY(${ty}%) scale(${scale})`
+      : `translate(${tx}%, ${ty}%) scale(${scale})`;
+    return { css, tx, ty, scale, shake: 0, angle: 0, blur: 0 };
   },
   pan_down: (p) => {
     const ty = round3(3 - easeInOut(p) * 6);
-    return { css: `translateY(${ty}%) scale(1.08)`, tx: 0, ty, scale: 1.08, shake: 0, angle: 0, blur: 0 };
+    const arc = Math.sin(Math.PI * p);
+    const tx = round3(-arc * 0.36);
+    const scale = round3(1.08 + arc * 0.015);
+    const css = Math.abs(tx) < 0.001
+      ? `translateY(${ty}%) scale(${scale})`
+      : `translate(${tx}%, ${ty}%) scale(${scale})`;
+    return { css, tx, ty, scale, shake: 0, angle: 0, blur: 0 };
   },
   subtle_sway: (p, t) => {
     const time = t ?? p * 4;
-    const tx = round3(Math.sin(time * 0.9) * 0.85);
-    const ty = round3(Math.cos(time * 0.65) * 0.55);
-    return { css: `translate(${tx}%, ${ty}%) scale(1.04)`, tx, ty, scale: 1.04, shake: 0, angle: 0, blur: 0 };
+    const tx = round3(Math.sin(time * 0.78) * 0.65 + Math.sin(time * 1.43) * 0.25 + Math.sin(time * 0.37) * 0.16);
+    const ty = round3(Math.cos(time * 0.57) * 0.38 + Math.cos(time * 1.19) * 0.17);
+    const angle = round3(Math.sin(time * 0.48) * 0.28 + Math.sin(time * 1.12) * 0.10);
+    const css = Math.abs(angle) < 0.001
+      ? `translate(${tx}%, ${ty}%) scale(1.04)`
+      : `rotate(${angle}deg) translate(${tx}%, ${ty}%) scale(1.04)`;
+    return { css, tx, ty, scale: 1.04, shake: 0, angle, blur: 0 };
   },
   impact_shake: (p, t) => {
     const time = t ?? p * 4;
@@ -63,27 +93,41 @@ const CAMERA_MOVES = {
       return { css: "scale(1)", tx: 0, ty: 0, scale: 1, shake: 0, angle: 0, blur: 0 };
     }
     const decay = Math.pow(1 - time / 0.45, 2);
-    const tx = round3(Math.sin(time * 58) * 1.6 * decay);
-    const ty = round3(Math.cos(time * 47) * 1.1 * decay);
+    const snap = Math.exp(-time * 6.5);
+    const tx = round3((Math.sin(time * 54) * 1.35 + Math.sin(time * 91) * 0.50) * decay);
+    const ty = round3((Math.cos(time * 43) * 0.78 + Math.cos(time * 77) * 0.32) * decay);
+    const angle = round3((Math.sin(time * 38) * 1.25 + Math.sin(time * 67) * 0.45) * snap * decay);
     const scale = round3(1 + 0.03 * decay);
+    const css = Math.abs(angle) < 0.001
+      ? `translate(${tx}%, ${ty}%) scale(${scale})`
+      : `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
     return {
-      css: `translate(${tx}%, ${ty}%) scale(${scale})`,
+      css,
       tx,
       ty,
       scale,
       shake: round3(decay),
-      angle: 0,
+      angle,
       blur: 0,
     };
   },
   dutch_tilt: (p) => {
-    const angle = round3(-1.5 + easeInOut(p) * 3);
-    const scale = round3(1.04 + p * 0.04);
-    return { css: `rotate(${angle}deg) scale(${scale})`, tx: 0, ty: 0, scale, shake: 0, angle, blur: 0 };
+    const e = easeInOut(p);
+    const angle = round3(-1.5 + e * 3);
+    const scale = round3(1.04 + e * 0.048);
+    const arc = Math.sin(Math.PI * p);
+    const tx = round3(arc * 0.55);
+    const ty = round3(-arc * 0.25);
+    const css = Math.abs(tx) < 0.001
+      ? `rotate(${angle}deg) scale(${scale})`
+      : `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
+    return { css, tx, ty, scale, shake: 0, angle, blur: 0 };
   },
   rack_focus: (p, t) => {
-    const scale = round3(1.05 - easeInOut(p) * 0.05);
-    return { css: `scale(${scale})`, tx: 0, ty: 0, scale, shake: 0, angle: 0, blur: rackBlurDecay(p, t) };
+    const scale = round3(1.055 - easeInOut(p) * 0.055);
+    const ty = round3(-Math.sin(Math.PI * p) * 0.24);
+    const css = Math.abs(ty) < 0.001 ? `scale(${scale})` : `translateY(${ty}%) scale(${scale})`;
+    return { css, tx: 0, ty, scale, shake: 0, angle: 0, blur: rackBlurDecay(p, t) };
   },
 };
 

@@ -132,7 +132,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     }
     if (hoverMask) {
       const activeRegion = hoverRegion !== undefined ? hoverRegion : interactState?.hoveredRegion;
-      const showMask = Boolean(activeRegion?.url && (mode === "focus" || mode === "light" || hoverInfo?.altKey || hoverInfo?.shiftKey));
+      const showMask = Boolean(activeRegion?.url && (mode === "focus" || hoverInfo?.shiftKey));
       if (showMask) {
         hoverMask.style.setProperty("--seg-mask", maskCssUrl(activeRegion.url));
         hoverMask.dataset.active = "true";

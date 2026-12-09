@@ -279,6 +279,49 @@ def check_webgpu_depth_and_layers(page):
     probe_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
     assert probe_frame.getpixel((w // 5, h // 2))[0] > probe_frame.getpixel((w * 4 // 5, h // 2))[0] + 20
 
+    # 8) 2.5D parallax over a sloped depth edge + dark character outline does not drag a dark shadow band across disoccluded background.
+    edge_img = Image.new("RGB", (320, 180), (225, 225, 225))
+    edge_px = edge_img.load()
+    ramp_depth = Image.new("RGB", (320, 180))
+    ramp_px = ramp_depth.load()
+    near_q = 65535
+    far_q = 0
+    for y in range(180):
+        for x in range(320):
+            if x < 156:
+                edge_px[x, y] = (70, 130, 210)
+            elif x < 160:
+                edge_px[x, y] = (12, 12, 16)  # crisp dark character outline at silhouette
+            if x <= 156:
+                q = near_q
+            elif x >= 162:
+                q = far_q
+            else:
+                q = int(near_q * (1.0 - (x - 156) / 6.0))
+            ramp_px[x, y] = ((q >> 8) & 0xFF, q & 0xFF, 0)
+    edge_url = _to_data_url(edge_img)
+    ramp_depth_url = _to_data_url(ramp_depth)
+    assert page.evaluate("""async ({edgeUrl, rampDepthUrl, meta}) => {
+      const load = (src) => new Promise((ok, bad) => {
+        const img = new Image(); img.onload = () => ok(img); img.onerror = bad; img.src = src;
+      });
+      const [edgeStill, rampDepth] = await Promise.all([load(edgeUrl), load(rampDepthUrl)]);
+      const {renderWebGPU} = await import('/soundstage/effects_webgpu.js');
+      const p = window.__depthProbe;
+      return renderWebGPU(p.host, 0, 0, 1.0, 160, 90, {
+        stillBack: edgeStill, depthImage: rampDepth, depthMeta: meta,
+        pointer: {u: 0.95, v: 0.5, active: 1, mode: 0, parallaxX: 1.0, parallaxY: 0, depthZ: 2.0},
+      });
+    }""", {"edgeUrl": edge_url, "rampDepthUrl": ramp_depth_url, "meta": depth_meta})
+    parallax_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    pw, ph = parallax_frame.size
+    mid_y = ph // 2
+    dark_edge_pixels = sum(
+        1 for x in range(pw // 3, pw * 2 // 3)
+        if sum(parallax_frame.getpixel((x, mid_y))) / 3 < 55
+    )
+    assert dark_edge_pixels <= 4, f"expected crisp non-smeared silhouette edge, found {dark_edge_pixels} dark edge pixels"
+
     page.evaluate("""() => {
       delete window.__depthProbe;
       document.getElementById('depth-probe')?.remove();

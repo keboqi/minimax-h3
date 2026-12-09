@@ -187,8 +187,8 @@ export function createStageInteractor({
     }
     const dt = lastTs ? Math.min(0.05, Math.max(0.004, (now - lastTs) / 1000)) : 0.016;
     lastTs = now;
-    const ease = 1 - Math.exp(-dt * 11.5);
-    const focusEase = 1 - Math.exp(-dt * 7.5);
+    const ease = 1 - Math.exp(-dt * 16.5);
+    const focusEase = 1 - Math.exp(-dt * 8.5);
     curPx += (targetPx - curPx) * ease;
     curPy += (targetPy - curPy) * ease;
     curU += (targetU - curU) * ease;
@@ -260,8 +260,10 @@ export function createStageInteractor({
     hovering = info.inside;
     targetU = info.stageU;
     targetV = info.stageV;
-    targetPx = info.inside ? (info.u - 0.5) * 2 : 0;
-    targetPy = info.inside ? (info.v - 0.5) * 2 : 0;
+    const activeMode = effectiveModeId();
+    const parallaxGain = activeMode === INTERACT_MODES.focus ? 0.25 : activeMode === INTERACT_MODES.light ? 0.38 : 1;
+    targetPx = info.inside ? (info.u - 0.5) * 2 * parallaxGain : 0;
+    targetPy = info.inside ? (info.v - 0.5) * 2 * parallaxGain : 0;
     targetActive = info.inside ? 1 : 0;
     if (info.z > 0) ptrDepthZ = info.z;
     const prevId = hoveredRegion?.id ?? null;
