@@ -789,6 +789,12 @@ li.active .h3-word:not(.spoken) { color: var(--muted); }
   color: var(--text); cursor: pointer;
 }
 .enhance-select:focus-visible { outline-offset: -2px; }
+.enhance-tools { gap: 0; padding-right: 10px; }
+.enhance-tools .enhance-select { border-radius: 0; }
+.enhance-refine-check {
+  display: inline-flex; align-items: center; gap: 6px; padding-left: 10px;
+  border-left: 1px solid var(--line-soft); white-space: nowrap;
+}
 .enhance-row-meta {
   display: flex; align-items: center; gap: 6px; margin-top: 2px; min-width: 0;
 }

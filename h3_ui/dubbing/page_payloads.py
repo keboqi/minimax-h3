@@ -44,7 +44,7 @@ PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipelin
                 "refine_timestamps", "translation_context", "voice_mode", "preset", "timing", "max_speed",
                 "speech_volume", "background_volume", "keep_original", "regenerate", "parallel", "word_timing",
                 "fill_empty_with_original", "tts_engine", "rewrite", "rewrite_style", "rewrite_by_hand",
-                "shorten_lines", "readings", "drama3_tags", "enhance_target")
+                "shorten_lines", "readings", "drama3_tags", "enhance_target", "enhance_refine")
 TRANSCRIPTIONS = (
     (pipeline.PIPELINE_LOCAL, "Qwen3-ASR", "Word timing + Nemotron 3 speaker diarization."),
     (pipeline.PIPELINE_COHERE, "Cohere Transcribe 2.0", "14 languages, 10 ms timing + Nemotron 3 diarization."),

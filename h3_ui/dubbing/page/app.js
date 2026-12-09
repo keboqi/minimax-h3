@@ -45,6 +45,7 @@ export const app = {
   filter: "all",
   table: false,
   linesRequest: null,
+  manualLinesOpen: false,
   plan: [],
   optionsOpen: false,
   search: "",
@@ -92,6 +93,9 @@ function defaults(boot) {
     // Gemini prompt options (Drama 3 tags on by default).
     shorten_lines: false, readings: false, drama3_tags: true,
     enhance_target: boot.default_enhance_target || "drama3",
+    enhance_refine: false,
+    manual_lines_mode: "translate",
+    manual_drama3_tags: false,
     voice_mode: boot.voice_modes[0], preset: "Balance", tts_engine: boot.default_tts_engine || "drama3",
     timing: boot.timings[0].key, max_speed: 1.35,
     speech_volume: 100, background_volume: 100, keep_original: true, regenerate: "", parallel: 16,
@@ -841,7 +845,9 @@ function bindChrome() {
     app.settings[key] = field.type === "checkbox" ? field.checked
       : field.type === "range" || field.type === "number" ? Number(field.value) : field.value;
     for (const mirror of document.querySelectorAll(`[data-setting="${key}"]`)) {
-      if (mirror !== field && mirror.tagName === "SELECT") mirror.value = field.value;
+      if (mirror === field) continue;
+      if (mirror.tagName === "SELECT") mirror.value = field.value;
+      else if (mirror.type === "checkbox") mirror.checked = field.checked;
     }
     const out = document.querySelector(`[data-output="${key}"]`);
     if (out) out.textContent = field.dataset.format === "x" ? `${Number(field.value).toFixed(2)}×`

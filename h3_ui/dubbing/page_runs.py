@@ -217,6 +217,26 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         return start(request, LINES, session_id, "translate", handlers.translate_lines, values, reader(2),
                      session_id=session_id)
 
+    @app.post(f"{API}/refine", include_in_schema=False)
+    @guarded
+    def refine_lines_route(request: Request, body: dict = Body(...)):
+        session_id = str(body.get("session") or "")
+        load(session_id)
+        values = [
+            session_id,
+            picked(body),
+            body.get("target_language") or "",
+            body.get("gemini_model") or DEFAULT_GEMINI_PROMPT_MODEL,
+            body.get("api_key") or "",
+            body.get("notes") or "",
+            body.get("style") or pipeline.DEFAULT_STYLE,
+            bool(body.get("shorten_lines", False)),
+            bool(body.get("readings", False)),
+            bool(body.get("drama3_tags", False)),
+        ]
+        return start(request, LINES, session_id, "refine", handlers.refine_lines, values, reader(2),
+                     session_id=session_id)
+
     @app.post(f"{API}/enhance", include_in_schema=False)
     @guarded
     def enhance_lines_route(request: Request, body: dict = Body(...)):
@@ -228,6 +248,11 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
             str(body.get("target") or "drama3"),
             body.get("gemini_model") or DEFAULT_GEMINI_PROMPT_MODEL,
             body.get("api_key") or "",
+            bool(body.get("refine_translations", False)),
+            body.get("style") or pipeline.DEFAULT_STYLE,
+            body.get("notes") or "",
+            bool(body.get("shorten_lines", False)),
+            bool(body.get("readings", False)),
         ]
         return start(request, LINES, session_id, "enhance", handlers.enhance_lines, values, reader(2),
                      session_id=session_id)

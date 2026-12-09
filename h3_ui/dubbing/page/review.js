@@ -2,7 +2,7 @@
 // Edits save as soon as a field is left; the server answers with the session as saved.
 
 import {api} from "./api.js";
-import {clock, copyText, esc, icon, plural, promptOptions, ranges, rich, toast} from "./ui.js";
+import {clock, copyText, esc, icon, plural, promptOptions, ranges, rich, seg, toast} from "./ui.js";
 
 const TONES = ["#c92a2a", "#1864ab", "#2b8a3e", "#6741d9", "#d9480f", "#9c36b5", "#c2255c", "#a07800"];
 
@@ -144,10 +144,14 @@ function readiness(app) {
       <div class="readiness-actions">
         ${fillable ? `<button type="button" class="btn btn-small" data-action="fill" data-busy="lines">Fill untranslated (${session.readiness.untranslated})</button>` : ""}
         ${lines.some((line) => line.translation && line.dub) ? `
-          <span class="combine-tools">
+          <button type="button" class="btn btn-small" data-action="refine-all" data-busy="lines"
+            title="Refine existing ${same ? "rewrites" : "translations"} with the configured LLM for natural spoken dubbing, accuracy, and timing. Uses picked lines, or every voiced line.">Refine${app.picks.size ? ` (${app.picks.size})` : same ? " rewrites" : " translations"}</button>
+          <span class="combine-tools enhance-tools">
             <button type="button" class="btn btn-small" data-action="enhance-all" data-busy="lines"
-              title="Optional step: auto-enhance plain translations with audio tags and emotion cues, or translate Drama 3 tags to Breeze-TTS-2. Uses picked lines, or every voiced line.">${icon("sparkle", 14)} Enhance${app.picks.size ? ` (${app.picks.size})` : " lines"}</button>
+              title="Optional step: auto-enhance plain translations with audio tags and emotion cues, or translate Drama 3 tags to Breeze-TTS-2.${app.settings.enhance_refine ? ` Also refines ${same ? "rewrites" : "translations"}.` : ""} Uses picked lines, or every voiced line.">${icon("sparkle", 14)} Enhance${app.picks.size ? ` (${app.picks.size})` : " lines"}</button>
             <select class="enhance-select" data-setting="enhance_target" aria-label="Enhance target">${enhanceTargetOptions(app)}</select>
+            <label class="check small enhance-refine-check" title="Optional: also refine existing ${same ? "rewrites" : "translations"} for natural spoken dubbing, accuracy, and timing while enhancing.">
+              <input type="checkbox" data-setting="enhance_refine" data-redraw ${app.settings.enhance_refine ? "checked" : ""}> Refine ${same ? "rewrites" : "translations"}</label>
           </span>
           <button type="button" class="btn btn-small" data-action="check-translations" ${app.checking ? "disabled" : ""}
             title="Ask Gemini Decision whether each ${same ? "rewritten" : "translated"} line keeps its meaning and sounds natural. Uses the picked lines, or every line.">${app.checking ? "Checking…" : same ? "Check rewrites" : "Check translations"}</button>` : ""}
@@ -156,6 +160,14 @@ function readiness(app) {
             title="Pick neighbouring lines that read as one sentence, to review and combine">${app.detecting ? "Detecting…" : "Auto-detect combine"}</button>
           <label class="check small" title="Confirm each pair with Gemini Decision from the lines around it, so missing or wrong speaker labels don't decide. Off, or without a Gemini key, fixed rules decide and trust the speaker labels.">
             <input type="checkbox" data-action="combine-context" ${app.settings.combine_context ? "checked" : ""}> By context</label>
+          ${(() => {
+            const {groups, count} = combinePlan(app);
+            if (!groups.length) return "";
+            const action = groups.length === 1 && !pickedGroups(app).length ? "merge-lines" : "merge-groups";
+            const label = groups.length === 1 ? `Combine (${count})` : `Combine ${plural(groups.length, "group")}`;
+            return `<button type="button" class="btn btn-small btn-primary" data-action="${action}"
+              title="Combine selected neighbouring lines into one (keeps the speaker heard longest if speakers differ)">${label}</button>`;
+          })()}
         </span>
         <div class="seg" role="group" aria-label="View mode">
           <button type="button" data-action="table-close" aria-pressed="${!app.table}">Board</button>
@@ -243,12 +255,33 @@ function pickedGroups(app) {
   return groups;
 }
 
-// Two or more picked lines next to each other, all of one speaker, can become one line.
-function mergeable(app) {
-  const picks = [...app.picks].sort((a, b) => a - b);
+// Consecutive runs of 2+ picked lines not already covered by detected groups (works across speaker labels).
+function manualPickedRuns(app, excluded = new Set()) {
+  const picks = [...app.picks].filter((i) => !excluded.has(i)).sort((a, b) => a - b);
   const lines = app.session.board.lines;
-  if (picks.length < 2 || picks.some((n, i) => i && n !== picks[i - 1] + 1)) return false;
-  return picks.every((n) => lines[n] && lines[n].speakerId === lines[picks[0]].speakerId);
+  const runs = [];
+  let run = [];
+  for (const index of picks) {
+    if (!lines[index]) continue;
+    if (!run.length || index === run.at(-1) + 1) run.push(index);
+    else {
+      if (run.length > 1) runs.push(run);
+      run = [index];
+    }
+  }
+  if (run.length > 1) runs.push(run);
+  return runs;
+}
+
+// All combinable neighbouring groups: detected groups plus any manually picked adjacent runs.
+function combinePlan(app) {
+  const detected = pickedGroups(app);
+  const covered = new Set(detected.flat());
+  const manual = manualPickedRuns(app, covered);
+  const groups = [...detected, ...manual].sort((a, b) => a[0] - b[0]);
+  const count = groups.reduce((sum, g) => sum + g.length, 0);
+  const relabel = manual.length > 0 || Boolean(app.mergeRelabel);
+  return {groups, detected, manual, count, relabel};
 }
 
 function fitCell(line) {
@@ -280,16 +313,31 @@ function board(app) {
           <strong>${picks.length} picked</strong>
           <span class="muted small">Line actions use these; Listen and Preview play the first.</span>
           <span class="spacer"></span>
-          ${pickedGroups(app).length ? `<button type="button" class="btn btn-small btn-primary" data-action="merge-groups" title="Join each detected group into one line">Combine ${plural(pickedGroups(app).length, "group")}</button>`
-            : mergeable(app) ? '<button type="button" class="btn btn-small" data-action="merge-lines" title="Join these lines into one line">Combine</button>' : ""}
+          ${(() => {
+            const {groups, detected, count} = combinePlan(app);
+            if (groups.length === 1 && !detected.length) {
+              return `<button type="button" class="btn btn-small btn-primary" data-action="merge-lines"
+                title="Join these ${count} neighbouring lines into one line (keeps the speaker heard longest if speakers differ)">Combine ${count} lines</button>`;
+            }
+            if (groups.length > 0) {
+              return `<button type="button" class="btn btn-small btn-primary" data-action="merge-groups"
+                title="Join each neighbouring group (${count} lines) into one line">Combine ${plural(groups.length, "group")}</button>`;
+            }
+            return `<button type="button" class="btn btn-small" disabled
+              title="Pick 2 or more neighbouring lines (or Shift+click a range) to combine">Combine</button>`;
+          })()}
           <button type="button" class="btn btn-small" data-action="translate" data-busy="lines">${againLabel(app)}</button>
-          <span class="combine-tools">
+          <button type="button" class="btn btn-small" data-action="refine-picked" data-busy="lines"
+            title="Refine picked ${same ? "rewrites" : "translations"} with the configured LLM">Refine ${same ? "rewrites" : "translations"}</button>
+          <span class="combine-tools enhance-tools">
             <button type="button" class="btn btn-small" data-action="enhance-picked" data-busy="lines"
               title="Auto-enhance picked lines or translate Drama 3 format to Breeze-TTS-2">${icon("sparkle", 14)} Enhance</button>
             <select class="enhance-select" data-setting="enhance_target" aria-label="Enhance picked lines target">${enhanceTargetOptions(app)}</select>
+            <label class="check small enhance-refine-check" title="Optional: also refine picked ${same ? "rewrites" : "translations"} while enhancing.">
+              <input type="checkbox" data-setting="enhance_refine" data-redraw ${app.settings.enhance_refine ? "checked" : ""}> Refine</label>
           </span>
           ${app.boot.gpu ? '<button type="button" class="btn btn-small" data-action="take" data-busy="lines">New takes</button>' : ""}
-          <button type="button" class="btn btn-small" data-action="copy-lines-prompt">Copy ${same ? "rewrite" : "translation"} prompt</button>
+          <button type="button" class="btn btn-small" data-action="copy-lines-prompt">${manualCopyLabel(app)}</button>
           <button type="button" class="btn btn-small" data-action="clear-picks">Clear</button>
         </div>` : ""}
       <div class="line-row head">
@@ -371,6 +419,40 @@ function table(app) {
 }
 
 const againLabel = (app) => (app.session.same ? (app.settings.rewrite ? "Rewrite again" : "Copy again") : "Translate again");
+
+function manualLinesMode(app) {
+  const mode = app.settings.manual_lines_mode || "translate";
+  return ["translate", "refine", "enhance"].includes(mode) ? mode : "translate";
+}
+
+function manualCopyLabel(app) {
+  const same = app.session.same;
+  const mode = manualLinesMode(app);
+  const withD3 = Boolean(app.settings.manual_drama3_tags);
+  if (mode === "enhance") return "Copy Drama 3 prompt";
+  if (mode === "refine") return withD3 ? "Copy refine + Drama 3 prompt" : "Copy refine prompt";
+  return withD3 ? `Copy ${same ? "rewrite" : "translation"} + Drama 3 prompt` : `Copy ${same ? "rewrite" : "translation"} prompt`;
+}
+
+function manualApplyLabel(app) {
+  const same = app.session.same;
+  const mode = manualLinesMode(app);
+  const withD3 = Boolean(app.settings.manual_drama3_tags);
+  if (mode === "enhance") return "Apply pasted Drama 3 tags";
+  if (mode === "refine") {
+    return withD3 ? `Apply refined ${same ? "lines" : "translations"} & Drama 3 tags` : `Apply refined ${same ? "lines" : "translations"}`;
+  }
+  return withD3 ? `Apply pasted ${same ? "lines" : "translations"} & Drama 3 tags` : `Apply pasted ${same ? "lines" : "translations"}`;
+}
+
+function manualReplyPlaceholder(app) {
+  const mode = manualLinesMode(app);
+  if (mode === "enhance") return '[{"drama3_text": "First [warm] line"}, {"drama3_text": "Second line [sighs]"}]';
+  if (app.settings.manual_drama3_tags) {
+    return '[{"translation": "First line", "drama3_text": "First [warm] line"}]';
+  }
+  return '["First line", "Second line"]';
+}
 
 // The original slot against the take it needs: a take longer than its slot runs past the mark.
 function fit(line) {
@@ -467,9 +549,11 @@ function inspector(app) {
           </div>` : ""}
           ${same && line.edited && line.translation ? '<button type="button" class="linkish small" data-action="revert">Revert to what was said</button>' : ""}
           ${fit(line)}
-          <div class="grid-2">
-            ${app.boot.gpu ? `<button type="button" class="btn btn-small" data-action="take" data-busy="lines">New take</button>` : ""}
-            <button type="button" class="btn btn-small" data-action="translate" data-busy="lines">${againLabel(app)}</button>
+          <div class="row row-wrap">
+            ${app.boot.gpu ? `<button type="button" class="btn btn-small grow" data-action="take" data-busy="lines">New take</button>` : ""}
+            <button type="button" class="btn btn-small grow" data-action="translate" data-busy="lines">${againLabel(app)}</button>
+            <button type="button" class="btn btn-small grow" data-action="refine-line" data-busy="lines"
+              title="Refine ${app.picks.size ? "picked" : "this line's"} ${same ? "rewrite" : "translation"} with the configured LLM">Refine ${same ? "rewrite" : "translation"}</button>
           </div>
           <label class="check">
             <button type="button" class="switch" role="switch" aria-checked="${line.dub}" data-action="dub" data-line="${app.focus}" aria-label="Dub this line"></button>
@@ -492,6 +576,10 @@ function inspector(app) {
                 title="Generate both Drama 3 enhanced and Breeze-TTS-2 enhanced">${icon("sparkle", 13)} Both</button>
             </div>
           </div>
+          <label class="check small" title="Optional: also refine existing ${same ? "rewrites" : "translations"} for natural spoken dubbing, accuracy, and timing while enhancing.">
+            <input type="checkbox" data-setting="enhance_refine" data-redraw ${app.settings.enhance_refine ? "checked" : ""}>
+            <span>Refine ${same ? "rewrites" : "translations"} while enhancing</span>
+          </label>
           ${showDrama3 ? `
           <div class="field">
             <div class="row align-center">
@@ -526,20 +614,35 @@ function inspector(app) {
           <label class="player-row"><span>Original segment</span><audio controls preload="none" src="${originalSrc}" data-player="original"></audio></label>
           ${app.boot.gpu ? `<label class="player-row"><span>Dub preview</span><audio controls preload="none" src="${previewSrc}" data-player="preview"></audio></label>` : ""}
         </div>
-        <details class="sub">
-          <summary><strong>${same ? "Rewrite" : "Translate"} by hand in a chat model</strong></summary>
+        <details class="sub" data-manual-lines ${app.manualLinesOpen ? "open" : ""}>
+          <summary><strong>${same ? "Rewrite" : "Translate"} &amp; refine by hand in a chat model</strong></summary>
           <div class="stack-12 top-gap">
             <p class="muted small">Copies the picked lines, or every line, with their times, style and notes. No API key.
               Replies reach the copied lines even after other edits.</p>
-            ${promptOptions(app.settings, {same})}
-            <button type="button" class="btn btn-small" data-action="copy-lines-prompt">Copy ${same ? "rewrite" : "translation"} prompt</button>
-            <label class="field">Reply<textarea class="mono" rows="4" data-action="lines-reply" placeholder='["First line", "Second line"]'>${esc(app.linesReply || "")}</textarea></label>
-            <button type="button" class="btn btn-small" data-action="apply-lines-reply">Apply pasted ${same ? "lines" : "translations"}</button>
+            ${seg("manual_lines_mode", [
+              ["translate", same ? "Rewrite" : "Translate"],
+              ["refine", same ? "Refine rewrites" : "Refine translations"],
+              ["enhance", "Drama 3 tags"],
+            ], manualLinesMode(app), {label: "Chat model task"})}
+            ${manualLinesMode(app) === "enhance" ? `
+              <p class="muted small">Keeps every spoken word unchanged and adds Drama 3 delivery cues, audible events and scoped tags into Drama 3 enhanced.</p>`
+            : promptOptions(app.settings, {
+              same,
+              translateOptions: true,
+              transcribe: true,
+              drama3Setting: "manual_drama3_tags",
+              drama3Desc: "Adds Drama 3 [delivery cues], audible events ([sighs], [laughs]) and <scoped> tags into Drama 3 enhanced while keeping Translation in plain text.",
+            })}
+            <button type="button" class="btn btn-small" data-action="copy-lines-prompt">${manualCopyLabel(app)}</button>
+            <label class="field">Reply<textarea class="mono" rows="4" data-action="lines-reply" placeholder="${esc(manualReplyPlaceholder(app))}">${esc(app.linesReply || "")}</textarea></label>
+            <button type="button" class="btn btn-small" data-action="apply-lines-reply">${manualApplyLabel(app)}</button>
           </div>
         </details>
         <div class="row row-wrap top-line">
           <button type="button" class="btn btn-small" data-action="add-line">Add a line after</button>
           <button type="button" class="btn btn-small" data-action="split-line" title="Split line at cursor or midpoint">${icon("scissors", 14)} Split line</button>
+          <button type="button" class="btn btn-small" data-action="combine-next" ${app.focus < lines.length - 1 ? "" : "disabled"}
+            title="${app.focus < lines.length - 1 ? `Combine line ${app.focus + 1} with line ${app.focus + 2}` : "No next line to combine"}">Combine with next</button>
           <span class="spacer"></span>
           <button type="button" class="btn btn-small danger" data-action="delete-line">Delete line</button>
         </div>
@@ -779,14 +882,56 @@ function translateBody(app, picked) {
     rewrite: same && s.rewrite && !s.rewrite_by_hand, shorten_lines: s.shorten_lines, readings: s.readings};
 }
 
+function linesPromptBody(app, picked) {
+  const mode = manualLinesMode(app);
+  if (mode === "enhance") {
+    return {
+      ...translateBody(app, picked),
+      picked,
+      mode: "enhance",
+      drama3_tags: true,
+    };
+  }
+  return {
+    ...translateBody(app, picked),
+    mode,
+    drama3_tags: Boolean(app.settings.manual_drama3_tags),
+  };
+}
+
+function refineBody(app, picked) {
+  const s = app.settings;
+  const target = s.target_language || app.session.target_language;
+  const same = target === app.boot.same;
+  return {
+    session: app.session.id,
+    picked,
+    target_language: target,
+    gemini_model: s.gemini_model,
+    api_key: app.apiKey,
+    notes: s.notes,
+    style: same && s.rewrite ? s.rewrite_style : s.style,
+    shorten_lines: Boolean(s.shorten_lines),
+    readings: Boolean(s.readings),
+    drama3_tags: false,
+  };
+}
+
 function enhanceBody(app, picked, targetOverride = "") {
   const s = app.settings;
+  const targetLang = s.target_language || app.session.target_language;
+  const same = targetLang === app.boot.same;
   return {
     session: app.session.id,
     picked,
     target: targetOverride || s.enhance_target || "drama3",
     gemini_model: s.gemini_model,
     api_key: app.apiKey,
+    refine_translations: Boolean(s.enhance_refine),
+    style: same && s.rewrite ? s.rewrite_style : s.style,
+    notes: s.notes,
+    shorten_lines: Boolean(s.shorten_lines),
+    readings: Boolean(s.readings),
   };
 }
 
@@ -1062,8 +1207,9 @@ export function bindReview(app) {
         app.render();
       }
     } else if (action === "merge-groups") {
+      const {groups, relabel} = combinePlan(app);
       // The picks and groups are cleared only once the lines are combined, so a refusal keeps them.
-      if (await edit(app, "line/merge-groups", {groups: pickedGroups(app), relabel: app.mergeRelabel})) {
+      if (await edit(app, "line/merge-groups", {groups, relabel})) {
         app.picks.clear();
         app.mergeGroups = [];
         if (app.filter === "combine") app.filter = "all";
@@ -1114,6 +1260,10 @@ export function bindReview(app) {
       app.startRun("translate", translateBody(app, [...app.picks]));
     } else if (action === "fill") {
       app.startRun("translate", translateBody(app, []));
+    } else if (action === "refine-all" || action === "refine-picked") {
+      app.startRun("refine", refineBody(app, [...app.picks]));
+    } else if (action === "refine-line") {
+      app.startRun("refine", refineBody(app, lineNumbers(app)));
     } else if (action === "enhance-all" || action === "enhance-picked") {
       app.startRun("enhance", enhanceBody(app, [...app.picks]));
     } else if (action === "enhance-line") {
@@ -1129,7 +1279,7 @@ export function bindReview(app) {
       }
     } else if (action === "copy-lines-prompt") {
       try {
-        const data = await api.post("lines-prompt", translateBody(app, [...app.picks]));
+        const data = await api.post("lines-prompt", linesPromptBody(app, [...app.picks]));
         app.linesRequest = data.request;
         toast(await copyText(data.prompt) ? data.status : "Copy failed.");
       } catch (error) {
@@ -1151,11 +1301,21 @@ export function bindReview(app) {
         toast(error.message, {error: true});
       }
     } else if (action === "merge-lines") {
-      const picked = [...app.picks].sort((a, b) => a - b);
-      if (await edit(app, "line/merge", {picked})) {
+      const {groups} = combinePlan(app);
+      const picked = groups.length === 1 ? groups[0] : [...app.picks].sort((a, b) => a - b);
+      if (await edit(app, "line/merge", {picked, relabel: true})) {
         app.picks.clear();
         app.mergeGroups = [];
         app.render();
+      }
+    } else if (action === "combine-next") {
+      const lines = app.session.board.lines;
+      if (app.focus >= 0 && app.focus < lines.length - 1) {
+        if (await edit(app, "line/merge", {picked: [app.focus, app.focus + 1], relabel: true})) {
+          app.picks.clear();
+          app.mergeGroups = [];
+          app.render();
+        }
       }
     } else if (action === "add-line") {
       edit(app, "line/add", {focus: app.focus});
@@ -1243,6 +1403,11 @@ export function bindReview(app) {
       saveLine(app, {[field]: event.target.value});
     }
   });
+  screen.addEventListener("toggle", (event) => {
+    if (event.target.matches?.("[data-manual-lines]")) {
+      app.manualLinesOpen = Boolean(event.target.open);
+    }
+  }, true);
   screen.addEventListener("input", (event) => {
     if (event.target.matches("[data-line-field], [data-cell]")) {
       dirtyInputEl = event.target;

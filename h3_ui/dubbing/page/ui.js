@@ -134,7 +134,10 @@ export const seg = (name, options, current, {label = "", disabled = false} = {})
 
 // Gemini prompt options, off by default: used by Gemini transcription, the Gemini translator or
 // rewriter, and every copied prompt.
-export const promptOptions = (settings, {same = false, translateOptions = true, transcribe = false} = {}) => `
+export const promptOptions = (
+  settings,
+  {same = false, translateOptions = true, transcribe = false, drama3Setting = "drama3_tags", drama3Desc = ""} = {},
+) => `
   <div class="stack-8">
     ${translateOptions ? `
     <label class="check"><input type="checkbox" data-setting="shorten_lines" ${settings.shorten_lines ? "checked" : ""}>
@@ -144,7 +147,8 @@ export const promptOptions = (settings, {same = false, translateOptions = true, 
       <span>Mark Chinese readings<br><span class="muted small">For Chinese dubs: Gemini adds pinyin only to easily
       misread characters, such as 还{huan2}. Subtitles show the characters only.</span></span></label>` : ""}
     ${transcribe ? `
-    <label class="check"><input type="checkbox" data-setting="drama3_tags" data-redraw ${settings.drama3_tags ? "checked" : ""}>
-      <span>Add Drama 3 audio tags and emotion cues<br><span class="muted small">Gemini listens for vocal emotion,
-      laughs, sighs, whispers and emphasis, keeping Translation in plain text and filling Drama 3 enhanced on each line.</span></span></label>` : ""}
+    <label class="check"><input type="checkbox" data-setting="${esc(drama3Setting)}" data-redraw ${settings[drama3Setting] ? "checked" : ""}>
+      <span>Add Drama 3 audio tags and emotion cues<br><span class="muted small">${esc(
+        drama3Desc || "Gemini listens for vocal emotion, laughs, sighs, whispers and emphasis, keeping Translation in plain text and filling Drama 3 enhanced on each line.",
+      )}</span></span></label>` : ""}
   </div>`;

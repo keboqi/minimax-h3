@@ -454,7 +454,9 @@ def install_dubbing_page(
         picked = body.get("picked") or []
         board = {"session": session_id, "rev": body.get("rev"), "focus": min(picked) if picked and all(isinstance(n, int) for n in picked)
                  else None}
-        return edited(request, session_id, handlers.merge_lines(session_id, board, picked), status_index=2)
+        return edited(request, session_id,
+                      handlers.merge_lines(session_id, board, picked, relabel=bool(body.get("relabel", False))),
+                      status_index=2)
 
     @app.post(f"{API}/line/merge-groups", include_in_schema=False)
     @guarded
@@ -618,7 +620,8 @@ def install_dubbing_page(
         prompt, record, status = gradio_errors(lambda: handlers.lines_prompt(
             body.get("session"), {"picked": body.get("picked") or []}, body.get("target_language"),
             body.get("notes"), body.get("style") or pipeline.DEFAULT_STYLE, bool(body.get("shorten_lines", False)),
-            bool(body.get("readings", False))))
+            bool(body.get("readings", False)), str(body.get("mode") or "translate"),
+            bool(body.get("drama3_tags", False))))
         return {"prompt": prompt, "request": record, "status": status}
 
     @app.post(f"{API}/lines-reply", include_in_schema=False)

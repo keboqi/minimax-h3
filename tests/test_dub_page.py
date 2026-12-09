@@ -254,6 +254,14 @@ class WorkshopPageTests(PageTests):
         self.assertIn("Combined 3 lines", merged["status"])
         other = self.client.post(f"{API}/line/merge", json={"session": created.id, "picked": [0, 1]}).json()
         self.assertIn("one speaker", other["error"])
+        # Manual combine across mislabelled speakers succeeds with relabel=True and keeps the longer-heard speaker
+        cross = self.client.post(f"{API}/line/merge", json={
+            "session": created.id, "picked": [0, 1], "relabel": True,
+        }).json()
+        self.assertEqual(len(cross["session"]["board"]["lines"]), 1)
+        self.assertEqual(cross["session"]["board"]["lines"][0]["speakerId"], "speaker1")
+        self.assertEqual(cross["session"]["board"]["lines"][0]["translation"], "Horn story Piracy crisis Salut")
+        self.assertIn("Combined 2 lines", cross["status"])
         self.assertIn("two or more", self.client.post(f"{API}/line/merge",
                                                       json={"session": created.id, "picked": [0]}).json()["error"])
 
@@ -1179,6 +1187,193 @@ class StudioPageTests(PageTests):
         self.assertIn("if (clock.textContent !== nextClock) clock.textContent = nextClock;", script)
         self.assertIn("element.__h3SyncPlayers = setup;", script)
         self.assertIn("element.__h3TeardownPlayers =", script)
+
+    def test_manual_lines_prompt_refine_and_drama3_enhancement_options(self):
+        created = self.session([
+            {"start": 0.0, "end": 2.0, "speaker": "speaker1", "source": "Hello there!", "translation": "Salut là !"},
+            {"start": 2.5, "end": 4.5, "speaker": "speaker2", "source": "Are you sure?", "translation": "Es-tu sûr ?"},
+        ], target_language="French")
+
+        # 1. Manual refine mode includes both original and current translation
+        refine_prompt = self.client.post(f"{API}/lines-prompt", json={
+            "session": created.id, "picked": [0, 1], "target_language": "French",
+            "mode": "refine", "drama3_tags": False,
+        })
+        self.assertEqual(refine_prompt.status_code, 200, refine_prompt.text)
+        refine_data = refine_prompt.json()
+        self.assertIn("Refine each existing", refine_data["prompt"])
+        self.assertIn('"current": "Salut là !"', refine_data["prompt"])
+        self.assertEqual(refine_data["request"]["mode"], "refine")
+
+        applied_refine = self.client.post(f"{API}/lines-reply", json={
+            "session": created.id,
+            "request": refine_data["request"],
+            "reply": '["Coucou !", "Tu es sûr ?"]',
+        })
+        self.assertEqual(applied_refine.status_code, 200, applied_refine.text)
+        lines = applied_refine.json()["session"]["board"]["lines"]
+        self.assertEqual([line["translation"] for line in lines], ["Coucou !", "Tu es sûr ?"])
+
+        # 2. Manual refine + Drama 3 tags saves both plain translation and sanitized drama3_text
+        refine_d3 = self.client.post(f"{API}/lines-prompt", json={
+            "session": created.id, "picked": [0, 1], "target_language": "French",
+            "mode": "refine", "drama3_tags": True,
+        }).json()
+        self.assertIn('"drama3_text"', refine_d3["prompt"])
+        self.assertTrue(refine_d3["request"]["drama3_tags"])
+
+        reply_d3 = json.dumps([
+            {"translation": "Salut, mon ami!", "drama3_text": "Salut, [warm] mon ami!"},
+            {"translation": "T'es sûr?", "drama3_text": "Different words entirely"},
+        ], ensure_ascii=False)
+        applied_d3 = self.client.post(f"{API}/lines-reply", json={
+            "session": created.id, "request": refine_d3["request"], "reply": reply_d3,
+        }).json()
+        lines2 = applied_d3["session"]["board"]["lines"]
+        self.assertEqual(lines2[0]["translation"], "Salut, mon ami!")
+        self.assertEqual(lines2[0]["drama3_text"], "Salut, [warm] mon ami!")
+        # Line 1 had mismatched spoken words in drama3_text -> plain translation saved, bad drama3_text rejected
+        self.assertEqual(lines2[1]["translation"], "T'es sûr?")
+        self.assertEqual(lines2[1]["drama3_text"], "")
+        self.assertIn("kept plain", applied_d3["status"])
+
+        # 3. Manual Drama 3 enhance-only mode keeps plain translation verbatim and populates drama3_text
+        enhance_only = self.client.post(f"{API}/lines-prompt", json={
+            "session": created.id, "picked": [1], "target_language": "French",
+            "mode": "enhance", "drama3_tags": True,
+        }).json()
+        self.assertEqual(enhance_only["request"]["mode"], "enhance")
+        self.assertIn("T'es sûr?", enhance_only["prompt"])
+        applied_enh = self.client.post(f"{API}/lines-reply", json={
+            "session": created.id,
+            "request": enhance_only["request"],
+            "reply": json.dumps([{"drama3_text": "T'es [soft, hesitant] sûr?"}], ensure_ascii=False),
+        }).json()
+        line1 = applied_enh["session"]["board"]["lines"][1]
+        self.assertEqual(line1["translation"], "T'es sûr?")
+        self.assertEqual(line1["drama3_text"], "T'es [soft, hesitant] sûr?")
+
+    def test_refine_endpoint_and_enhance_with_optional_refine_translations(self):
+        from h3_app.dubbing import enhance as dub_enhance, gemini as dub_gemini
+
+        created = self.session([
+            {
+                "start": 0.0, "end": 2.0, "speaker": "speaker1",
+                "source": "Hello there!", "translation": "Salut là !",
+                "breeze_text": "(chuckles) Salut là !", "breeze_instructions": "Warm",
+            },
+            {
+                "start": 2.5, "end": 4.5, "speaker": "speaker2",
+                "source": "Are you sure?", "translation": "Es-tu sûr ?",
+                "drama3_text": "Es-tu [hesitant] sûr ?",
+            },
+        ], target_language="French")
+
+        boot = self.client.get(f"{API}/boot").json()
+        self.assertIn("enhance_refine", boot["project_keys"])
+
+        def fake_run_job(_run, _owner, _session, _family, values, callback):
+            return callback(*json.loads(json.dumps(values)))
+
+        # 1. Automated /dubbing/api/refine updates plain translation and clears stale tags
+        with patch("h3_ui.dubbing.page.owned_generation", lambda callback, family: callback), \
+                patch("h3_ui.dubbing.page.run_job", fake_run_job), \
+                patch.object(dub_gemini, "refine", return_value=["Coucou !"]) as refine_mock:
+            res = self.client.post(f"{API}/refine", json={
+                "session": created.id, "picked": [0], "target_language": "French",
+                "shorten_lines": True, "readings": False,
+            })
+            self.assertEqual(res.status_code, 200, res.text)
+            done = self.wait("lines", created.id)
+            self.assertIsNone(done["error"])
+            self.assertTrue(refine_mock.called)
+            self.assertTrue(refine_mock.call_args.kwargs["shorten"])
+
+        board = self.client.get(f"{API}/session", params={"id": created.id}).json()["session"]
+        self.assertEqual(board["board"]["lines"][0]["translation"], "Coucou !")
+        self.assertEqual(board["board"]["lines"][0]["breeze_text"], "")
+
+        # 2. Enhance lines (Drama 3) with refine_translations=True refines translation & tags together
+        with patch("h3_ui.dubbing.page.owned_generation", lambda callback, family: callback), \
+                patch("h3_ui.dubbing.page.run_job", fake_run_job), \
+                patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                patch.object(
+                    dub_enhance, "_request_drama3_refine_batch",
+                    return_value={"0": ("Salut toi!", "Salut [warm and cheerful] toi! [chuckles]")},
+                ):
+            res_d3 = self.client.post(f"{API}/enhance", json={
+                "session": created.id, "picked": [0], "target": "drama3",
+                "refine_translations": True, "style": "Natural", "notes": "Keep casual",
+            })
+            self.assertEqual(res_d3.status_code, 200, res_d3.text)
+            done_d3 = self.wait("lines", created.id)
+            self.assertIsNone(done_d3["error"])
+            self.assertIn("Refined and enhanced", done_d3["status"])
+
+        board2 = self.client.get(f"{API}/session", params={"id": created.id}).json()["session"]
+        self.assertEqual(board2["board"]["lines"][0]["translation"], "Salut toi!")
+        self.assertEqual(board2["board"]["lines"][0]["drama3_text"], "Salut [warm and cheerful] toi! [chuckles]")
+
+        # 3. Enhance lines (Breeze-TTS-2) with refine_translations=True refines translation first & clears stale drama3_text
+        with patch("h3_ui.dubbing.page.owned_generation", lambda callback, family: callback), \
+                patch("h3_ui.dubbing.page.run_job", fake_run_job), \
+                patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                patch.object(dub_gemini, "refine", return_value=["Tu es vraiment sûr?"]), \
+                patch.object(
+                    dub_enhance.breeze_script, "adapt_drama3_lines_for_breeze",
+                    return_value=[
+                        dub_enhance.breeze_script.BreezeAdaptedLine(
+                            id="1", speaker="speaker2", language="fr",
+                            instructions="Doucement, hésitant", text="Tu es vraiment sûr?",
+                            source_mode="llm",
+                        )
+                    ],
+                ):
+            res_bz = self.client.post(f"{API}/enhance", json={
+                "session": created.id, "picked": [1], "target": "breeze_tts2",
+                "refine_translations": True,
+            })
+            self.assertEqual(res_bz.status_code, 200, res_bz.text)
+            done_bz = self.wait("lines", created.id)
+            self.assertIsNone(done_bz["error"])
+            self.assertIn("Refined and enhanced", done_bz["status"])
+
+        board3 = self.client.get(f"{API}/session", params={"id": created.id}).json()["session"]
+        self.assertEqual(board3["board"]["lines"][1]["translation"], "Tu es vraiment sûr?")
+        self.assertEqual(board3["board"]["lines"][1]["breeze_instructions"], "Doucement, hésitant")
+        self.assertEqual(board3["board"]["lines"][1]["drama3_text"], "")
+
+        # 4. Enhance lines (Both) with refine_translations=True updates translation, drama3_text, and Breeze atomically
+        with patch("h3_ui.dubbing.page.owned_generation", lambda callback, family: callback), \
+                patch("h3_ui.dubbing.page.run_job", fake_run_job), \
+                patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                patch.object(
+                    dub_enhance, "_request_drama3_refine_batch",
+                    return_value={"0": ("Bon sang, salut!", "Bon sang, [excited] salut!")},
+                ), \
+                patch.object(
+                    dub_enhance.breeze_script, "adapt_drama3_lines_for_breeze",
+                    return_value=[
+                        dub_enhance.breeze_script.BreezeAdaptedLine(
+                            id="0", speaker="speaker1", language="fr",
+                            instructions="Enthousiaste", text="Bon sang, salut!",
+                            source_mode="llm",
+                        )
+                    ],
+                ) as breeze_adapt:
+            res_both = self.client.post(f"{API}/enhance", json={
+                "session": created.id, "picked": [0], "target": "both",
+                "refine_translations": True,
+            })
+            self.assertEqual(res_both.status_code, 200, res_both.text)
+            done_both = self.wait("lines", created.id)
+            self.assertIsNone(done_both["error"])
+            self.assertIn("Bon sang, [excited] salut!", breeze_adapt.call_args.args[0][0]["text"])
+
+        board4 = self.client.get(f"{API}/session", params={"id": created.id}).json()["session"]
+        self.assertEqual(board4["board"]["lines"][0]["translation"], "Bon sang, salut!")
+        self.assertEqual(board4["board"]["lines"][0]["drama3_text"], "Bon sang, [excited] salut!")
+        self.assertEqual(board4["board"]["lines"][0]["breeze_instructions"], "Enthousiaste")
 
 
 if __name__ == "__main__":

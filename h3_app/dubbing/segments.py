@@ -283,6 +283,55 @@ def parse_translation_reply(text: str, count: int) -> list[str]:
     return texts
 
 
+def parse_lines_reply(text: str, count: int) -> list[dict[str, str]]:
+    """``count`` line replies from a JSON array of strings or objects with translation/drama3/breeze fields."""
+    from .enhance import strip_drama3_to_plain
+
+    data = _json_payload(text)
+    if isinstance(data, dict):
+        for key in ("items", "translations", "lines", "segments"):
+            if isinstance(data.get(key), list):
+                data = data[key]
+                break
+    if not isinstance(data, list):
+        raise ValueError("The reply is not a JSON array.")
+    entries: list[dict[str, str]] = []
+    for item in data:
+        if isinstance(item, dict):
+            raw_tr = None
+            for key in ("translation", "translated_text", "text"):
+                if key in item and item[key] is not None:
+                    raw_tr = str(item[key]).strip()
+                    break
+            raw_d3 = None
+            for key in ("drama3_text", "drama3"):
+                if key in item and item[key] is not None:
+                    raw_d3 = " ".join(str(item[key]).splitlines()).strip()
+                    break
+            raw_bt = (
+                " ".join(str(item["breeze_text"]).splitlines()).strip()
+                if item.get("breeze_text") is not None else None
+            )
+            raw_bi = (
+                " ".join(str(item["breeze_instructions"]).split()).strip()
+                if item.get("breeze_instructions") is not None else None
+            )
+            plain = strip_drama3_to_plain(raw_tr) if (raw_tr and raw_d3 is not None) else keep_valid_notes(raw_tr or "")
+            entry: dict[str, str] = {"translation": plain}
+            if raw_d3 is not None:
+                entry["drama3_text"] = raw_d3
+            if raw_bt is not None:
+                entry["breeze_text"] = raw_bt
+            if raw_bi is not None:
+                entry["breeze_instructions"] = raw_bi
+            entries.append(entry)
+        else:
+            entries.append({"translation": keep_valid_notes(str(item or "").strip())})
+    if len(entries) != count:
+        raise ValueError(f"Expected {count} lines, got {len(entries)}.")
+    return entries
+
+
 # ---------------------------------------------------------------------------
 # Subtitles
 # ---------------------------------------------------------------------------

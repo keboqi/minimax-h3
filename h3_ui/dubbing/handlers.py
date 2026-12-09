@@ -111,6 +111,14 @@ def _spaceless(char: str) -> bool:
             or 0xFF00 <= code <= 0xFFEF or 0x0E00 <= code <= 0x0EFF or 0x20000 <= code <= 0x3FFFF)
 
 
+def _dominant_speaker(group: list[dict]) -> str:
+    """The speaker heard longest across a group of lines (first speaker wins ties)."""
+    heard: dict[str, float] = {}
+    for line in group:
+        heard[line["speaker"]] = heard.get(line["speaker"], 0.0) + max(0.0, float(line["end"]) - float(line["start"]))
+    return max(heard, key=heard.get)
+
+
 def _merged(group: list[dict]) -> dict:
     """Neighbouring lines of one speaker as one line: their span, texts joined, dubbed if any was."""
     merged = {
@@ -422,8 +430,12 @@ class DubbingHandlers:
 
         return self._edit_lines(session_id, board, change, "Line deleted.")
 
-    def merge_lines(self, session_id, board, picked):
-        """Combine consecutive picked lines of one speaker into the first. Outputs: board, rows, status."""
+    def merge_lines(self, session_id, board, picked, *, relabel=False):
+        """Combine consecutive picked lines into one. Outputs: board, rows, status.
+
+        When ``relabel`` is True (manual combine across mislabelled speakers), lines with
+        different speaker labels may be combined and keep the speaker heard longest.
+        """
         numbers = sorted({int(n) for n in picked or [] if isinstance(n, int) and not isinstance(n, bool)})
 
         def change(lines):
@@ -435,9 +447,11 @@ class DubbingHandlers:
             if numbers != list(range(numbers[0], numbers[-1] + 1)):
                 raise H3Error("Only lines next to each other can be combined.")
             group = lines[numbers[0]:numbers[-1] + 1]
-            if len({line["speaker"] for line in group}) > 1:
+            if not relabel and len({line["speaker"] for line in group}) > 1:
                 raise H3Error("Only lines of one speaker can be combined.")
             merged = _merged(group)
+            if relabel:
+                merged["speaker"] = _dominant_speaker(group)
             lines[numbers[0]:numbers[-1] + 1] = [merged]
             return merged
 
@@ -476,10 +490,7 @@ class DubbingHandlers:
             for numbers in sorted(runs, reverse=True):
                 group = lines[numbers[0]:numbers[-1] + 1]
                 merged = _merged(group)
-                heard: dict[str, float] = {}
-                for line in group:
-                    heard[line["speaker"]] = heard.get(line["speaker"], 0.0) + line["end"] - line["start"]
-                merged["speaker"] = max(heard, key=heard.get)
+                merged["speaker"] = _dominant_speaker(group)
                 lines[numbers[0]:numbers[-1] + 1] = [merged]
                 first = merged
             return first
@@ -832,7 +843,42 @@ class DubbingHandlers:
         except Exception as exc:
             yield gr.skip(), gr.skip(), self._failed(exc)
 
-    def enhance_lines(self, session_id, board, target="drama3", gemini_model="", api_key=""):
+    def refine_lines(self, session_id, board, target_language="", gemini_model="", api_key="", notes="",
+                     style=pipeline.DEFAULT_STYLE, shorten_lines=False, readings=False, drama3_tags=False):
+        """Refine existing translations/rewrites using the configured LLM.
+
+        Outputs: board, table rows, line status.
+        """
+        try:
+            session = sessions.load(self._runtime(), session_id)
+            indices = [index for index in presenters.board_picks(board) if index < len(session.segments)] or None
+            request = pipeline.AnalyzeRequest(
+                "",
+                target_language=str(target_language or "").strip(),
+                translator=pipeline.TRANSLATOR_GEMINI,
+                gemini_model=gemini_model,
+                api_key=str(api_key or ""),
+                notes=str(notes or ""),
+                style=str(style or ""),
+                shorten_lines=bool(shorten_lines),
+                readings=bool(readings),
+                drama3_tags=bool(drama3_tags),
+            )
+            for update in self._cloud(
+                lambda **kw: pipeline.refine_translations(session_id, indices, request, **kw),
+                without_gpu=True,
+            ):
+                if isinstance(update, pipeline.Analysis):
+                    yield (presenters.board_value(update.session, board),
+                           segment_tools.to_rows(update.session.segments), update.message)
+                else:
+                    yield gr.skip(), gr.skip(), update
+        except Exception as exc:
+            yield gr.skip(), gr.skip(), self._failed(exc)
+
+    def enhance_lines(self, session_id, board, target="drama3", gemini_model="", api_key="",
+                      refine_translations=False, style=pipeline.DEFAULT_STYLE, notes="",
+                      shorten_lines=False, readings=False):
         """Auto-enhance plain translations for Drama 3 / Breeze-TTS-2, or translate Drama 3 cues to Breeze-TTS-2.
 
         Outputs: board, table rows, line status.
@@ -849,6 +895,11 @@ class DubbingHandlers:
                     target=str(target or "drama3"),
                     gemini_model=str(gemini_model or ""),
                     api_key=str(api_key or ""),
+                    refine_translations=bool(refine_translations),
+                    style=str(style or ""),
+                    notes=str(notes or ""),
+                    shorten_lines=bool(shorten_lines),
+                    readings=bool(readings),
                     runtime=kw["runtime"],
                 ),
                 without_gpu=True,
@@ -909,16 +960,34 @@ class DubbingHandlers:
             yield gr.skip(), self._failed(exc)
 
     def lines_prompt(self, session_id, board, target_language, notes, style=pipeline.DEFAULT_STYLE, shorten_lines=False,
-                     readings=False):
+                     readings=False, mode="translate", drama3_tags=False):
         """Outputs: hidden prompt, the record of its lines, line status. Picked lines, else every line."""
         try:
             session = sessions.load(self._runtime(), session_id)
             picked = [index for index in presenters.board_picks(board) if index < len(session.segments)] or None
-            prompt, request = pipeline.translation_request(session, picked, target_language, notes, style,
-                                                           shorten=bool(shorten_lines), readings=bool(readings))
+            prompt, request = pipeline.translation_request(
+                session,
+                picked,
+                target_language,
+                notes,
+                style,
+                shorten=bool(shorten_lines),
+                readings=bool(readings),
+                mode=str(mode or "translate"),
+                drama3_tags=bool(drama3_tags),
+            )
         except H3Error as exc:
             raise gr.Error(str(exc)) from exc
-        return prompt, request, f"Copied a prompt for {len(request['lines'])} line(s) into {request['target']}."
+        count = len(request["lines"])
+        req_mode = request.get("mode", "translate")
+        tags_note = " with Drama 3 tags" if request.get("drama3_tags") and req_mode != "enhance" else ""
+        if req_mode == "enhance":
+            status = f"Copied a Drama 3 enhancement prompt for {count} line(s)."
+        elif req_mode == "refine":
+            status = f"Copied a refine prompt for {count} line(s) into {request['target']}{tags_note}."
+        else:
+            status = f"Copied a prompt for {count} line(s) into {request['target']}{tags_note}."
+        return prompt, request, status
 
     def apply_lines_reply(self, session_id, request, reply, board):
         """Outputs: board, table rows, line status."""

@@ -897,16 +897,166 @@ def _save_translations(session: sessions.Session, results: dict, target: str) ->
     return applied
 
 
+def _save_rich_line_updates(
+    session: sessions.Session,
+    results: dict,
+    target: str,
+    *,
+    enhance_only: bool = False,
+) -> tuple[int, int, int]:
+    """Save translation and/or Drama 3 / Breeze fields onto matched lines.
+
+    Returns ``(applied_count, drama3_count, rejected_drama3_count)``.
+    """
+    from . import enhance as dub_enhance
+
+    applied = 0
+    drama3_saved = 0
+    rejected_drama3 = 0
+
+    def apply(latest: sessions.Session) -> None:
+        nonlocal applied, drama3_saved, rejected_drama3
+        updated = latest.segments
+        for line, entry in segment_tools.matching_updates(updated, results, _source_identity):
+            if enhance_only:
+                raw_d3 = entry.get("drama3_text")
+                if raw_d3 is None:
+                    raw_d3 = entry.get("translation") or ""
+                plain = line.get("translation") or ""
+                if not plain:
+                    continue
+                cleaned = dub_enhance.clean_drama3_text(raw_d3, plain_fallback=plain, verify_words=True)
+                if cleaned:
+                    line["drama3_text"] = cleaned
+                    drama3_saved += 1
+                elif str(raw_d3 or "").strip():
+                    rejected_drama3 += 1
+                    line["drama3_text"] = plain
+                else:
+                    continue
+                if target == SAME_LANGUAGE and unchanged(line):
+                    line["dub"] = True
+                applied += 1
+                continue
+
+            raw_d3 = entry.get("drama3_text")
+            plain = entry.get("translation") or ""
+            if not plain and raw_d3:
+                plain = dub_enhance.strip_drama3_to_plain(raw_d3)
+            if not plain:
+                continue
+            changed = line["translation"] != plain
+            if changed:
+                for enhanced_key in ("drama3_text", "breeze_text", "breeze_instructions"):
+                    line.pop(enhanced_key, None)
+            line["translation"] = plain
+            has_tags = False
+            if raw_d3 is not None:
+                cleaned = dub_enhance.clean_drama3_text(raw_d3, plain_fallback=plain, verify_words=True)
+                if cleaned:
+                    line["drama3_text"] = cleaned
+                    drama3_saved += 1
+                    has_tags = True
+                elif str(raw_d3).strip():
+                    rejected_drama3 += 1
+                    line.pop("drama3_text", None)
+            if entry.get("breeze_text") is not None or entry.get("breeze_instructions") is not None:
+                b_txt, b_inst = dub_enhance.clean_breeze_fields(
+                    entry.get("breeze_text", ""),
+                    entry.get("breeze_instructions", ""),
+                    language_hint=dub_language(latest),
+                )
+                if b_txt:
+                    line["breeze_text"] = b_txt
+                    has_tags = True
+                if b_inst:
+                    line["breeze_instructions"] = b_inst
+                    has_tags = True
+            if target == SAME_LANGUAGE:
+                line["dub"] = bool(plain.strip()) and (not unchanged(line) or has_tags)
+            applied += 1
+        latest.segments = updated
+        if not enhance_only and target:
+            latest.data["target_language"] = target
+
+    sessions.modify(session, apply)
+    return applied, drama3_saved, rejected_drama3
+
+
 def translation_request(session: sessions.Session, indices: list[int] | None, target_language: str,
                         notes: str = "", style: str = DEFAULT_STYLE, *, shorten: bool = False,
-                        readings: bool = False) -> tuple[str, dict]:
+                        readings: bool = False, mode: str = "translate",
+                        drama3_tags: bool = False) -> tuple[str, dict]:
     """A prompt to copy for these lines (all without a choice), and what its reply will answer.
 
+    ``mode`` is ``"translate"`` (fresh translation/rewrite), ``"refine"`` (polish existing
+    translations against their originals), or ``"enhance"`` (add Drama 3 cues/tags while keeping
+    existing translations verbatim). ``drama3_tags`` includes Drama 3 cue/tag markup in the reply.
     The answer is matched to the lines by that record, so edits made meanwhile cannot misplace it.
     """
+    from . import enhance as dub_enhance
+
     lines = session.segments
-    chosen = [i for i in (range(len(lines)) if indices is None else indices) if lines[i]["source"]]
+    resolved_mode = str(mode or "translate").strip().lower()
+    if resolved_mode not in ("translate", "refine", "enhance"):
+        resolved_mode = "translate"
     target = str(target_language or "").strip() or session.data.get("target_language") or ""
+    pool = range(len(lines)) if indices is None else indices
+
+    if resolved_mode == "enhance":
+        chosen = [i for i in pool if 0 <= i < len(lines) and str(lines[i].get("translation") or "").strip()]
+        if not chosen:
+            raise H3Error("Translate the selected line(s) first before adding Drama 3 tags.")
+        prompt = dub_enhance.drama3_manual_prompt(
+            lines,
+            chosen,
+            target_language=dub_language(session),
+            speakers_desc=session.data.get("speakers") or {},
+            same=same_language(session),
+        )
+        return prompt, {
+            "session": session.id,
+            "target": target or session.data.get("target_language") or "",
+            "mode": "enhance",
+            "drama3_tags": True,
+            "lines": [list(_translation_key(i, lines[i])) for i in chosen],
+        }
+
+    if resolved_mode == "refine":
+        chosen = [
+            i
+            for i in pool
+            if 0 <= i < len(lines) and (str(lines[i].get("source") or "").strip() or str(lines[i].get("translation") or "").strip())
+        ]
+        if not chosen:
+            raise H3Error("No line has text to refine.")
+        if not target:
+            raise H3Error("Choose the language to dub into.")
+        sources = [lines[i]["source"] for i in chosen]
+        translations = [lines[i]["translation"] for i in chosen]
+        speakers = [lines[i]["speaker"] for i in chosen]
+        seconds = [lines[i]["end"] - lines[i]["start"] for i in chosen]
+        prompt = gemini.refine_prompt(
+            sources,
+            translations,
+            same_language=(target == SAME_LANGUAGE),
+            speakers=speakers,
+            notes=str(notes or ""),
+            seconds=seconds,
+            shorten=shorten,
+            readings=readings,
+            drama3_tags=bool(drama3_tags),
+            **_language_options(session, target, style),
+        )
+        return prompt, {
+            "session": session.id,
+            "target": target,
+            "mode": "refine",
+            "drama3_tags": bool(drama3_tags),
+            "lines": [list(_translation_key(i, lines[i])) for i in chosen],
+        }
+
+    chosen = [i for i in pool if 0 <= i < len(lines) and lines[i]["source"]]
     if not chosen:
         raise H3Error("No line has original text to translate.")
     if not target:
@@ -915,13 +1065,18 @@ def translation_request(session: sessions.Session, indices: list[int] | None, ta
     seconds = [lines[i]["end"] - lines[i]["start"] for i in chosen]
     build_prompt = gemini.rewrite_prompt if target == SAME_LANGUAGE else gemini.translation_prompt
     prompt = build_prompt(texts, notes=str(notes or ""), seconds=seconds, shorten=shorten, readings=readings,
-                          **_language_options(session, target, style))
-    return prompt, {"session": session.id, "target": target,
-                    "lines": [list(_translation_key(i, lines[i])) for i in chosen]}
+                          drama3_tags=bool(drama3_tags), **_language_options(session, target, style))
+    return prompt, {
+        "session": session.id,
+        "target": target,
+        "mode": "translate",
+        "drama3_tags": bool(drama3_tags),
+        "lines": [list(_translation_key(i, lines[i])) for i in chosen],
+    }
 
 
 def apply_translation_reply(session_id: str, request: dict | None, reply: str, *, runtime) -> Analysis:
-    """Save a chat model's translations for the lines ``translation_request`` copied."""
+    """Save a chat model's translations, refinements, and/or Drama 3 tags for ``translation_request``."""
     if not isinstance(request, dict) or request.get("session") != session_id:
         raise H3Error("Copy the prompt for this session first.")
     if not str(reply or "").strip():
@@ -931,16 +1086,175 @@ def apply_translation_reply(session_id: str, request: dict | None, reply: str, *
     if any(len(key) != 4 for key in keys):
         raise H3Error("Copy the prompt again before applying translations.")
     try:
-        texts = segment_tools.parse_translation_reply(reply, len(keys))
+        entries = segment_tools.parse_lines_reply(reply, len(keys))
     except ValueError as exc:
         raise H3Error(f"The pasted reply could not be read: {exc}") from exc
-    applied = _save_translations(session, {key: text for key, text in zip(keys, texts) if text}, request["target"])
+    mode = str(request.get("mode") or "translate").strip().lower()
+    enhance_only = mode == "enhance"
+    has_rich = enhance_only or bool(request.get("drama3_tags")) or any(
+        "drama3_text" in entry or "breeze_text" in entry or "breeze_instructions" in entry
+        for entry in entries
+    )
+    target = request.get("target") or session.data.get("target_language") or ""
+    if has_rich:
+        applied, drama3_saved, rejected_drama3 = _save_rich_line_updates(
+            session,
+            {key: entry for key, entry in zip(keys, entries)},
+            target,
+            enhance_only=enhance_only,
+        )
+        session = sessions.load(runtime, session_id)
+        skipped = len(keys) - applied
+        reject_note = f" ({rejected_drama3} kept plain because wording changed)" if rejected_drama3 else ""
+        if enhance_only:
+            done = f"Applied Drama 3 tags to {applied} line(s){reject_note}."
+            return Analysis(
+                session,
+                done + (f" {skipped} line(s) were left: edited since copying, or empty in the reply." if skipped else ""),
+            )
+        tag_note = f" with {drama3_saved} Drama 3 enhanced" if drama3_saved else ""
+        if mode == "refine":
+            done = (
+                f"Applied {applied} refined line(s){tag_note}{reject_note}."
+                if target == SAME_LANGUAGE
+                else f"Applied {applied} refined translation(s) into {target}{tag_note}{reject_note}."
+            )
+        else:
+            done = (
+                f"Applied {applied} rewritten line(s){tag_note}{reject_note}."
+                if target == SAME_LANGUAGE
+                else f"Applied {applied} translation(s) into {target}{tag_note}{reject_note}."
+            )
+        return Analysis(
+            session,
+            done
+            + (f" {skipped} line(s) were left: edited since copying, or empty in the reply." if skipped else "")
+            + translation_advice(session.segments)
+            + length_advice(session.segments),
+        )
+
+    texts = [entry["translation"] for entry in entries]
+    applied = _save_translations(session, {key: text for key, text in zip(keys, texts) if text}, target)
     skipped = len(keys) - applied
-    done = (f"Applied {applied} rewritten line(s)." if request["target"] == SAME_LANGUAGE
-            else f"Applied {applied} translation(s) into {request['target']}.")
+    if mode == "refine":
+        done = (
+            f"Applied {applied} refined line(s)."
+            if target == SAME_LANGUAGE
+            else f"Applied {applied} refined translation(s) into {target}."
+        )
+    else:
+        done = (
+            f"Applied {applied} rewritten line(s)."
+            if target == SAME_LANGUAGE
+            else f"Applied {applied} translation(s) into {target}."
+        )
     return Analysis(session, done
                     + (f" {skipped} line(s) were left: edited since copying, or empty in the reply." if skipped else "")
                     + translation_advice(session.segments) + length_advice(session.segments))
+
+
+def refine_translations(
+    session_id: str,
+    indices: list[int] | None,
+    request,
+    *,
+    runtime,
+    free_gpu=None,
+    hf_token=None,
+) -> Iterator[str | Analysis]:
+    """Refine existing translations (or same-language rewrites) using the configured LLM."""
+    del free_gpu, hf_token
+    session = sessions.load(runtime, session_id)
+    lines = session.segments
+    if not lines:
+        raise H3Error("Analyze a source first.")
+    target = str(request.target_language or "").strip() or session.data.get("target_language") or ""
+    if not target:
+        raise H3Error("Choose the language to dub into.")
+    same = target == SAME_LANGUAGE
+    if indices is not None:
+        chosen = [
+            i
+            for i in sorted({int(idx) for idx in indices if 0 <= idx < len(lines)})
+            if str(lines[i].get("source") or "").strip() or str(lines[i].get("translation") or "").strip()
+        ]
+    else:
+        chosen = [
+            i
+            for i, seg in enumerate(lines)
+            if seg.get("dub", True)
+            and (str(seg.get("translation") or "").strip() or str(seg.get("source") or "").strip())
+        ]
+    if not chosen:
+        raise H3Error("No voiced lines ready to refine.")
+
+    options = _language_options(session, target, request.style)
+    include_drama3 = bool(getattr(request, "drama3_tags", False))
+    sources = [lines[i]["source"] for i in chosen]
+    translations = [lines[i]["translation"] for i in chosen]
+    speakers = [lines[i]["speaker"] for i in chosen]
+    seconds = [max(0.1, float(lines[i]["end"]) - float(lines[i]["start"])) for i in chosen]
+
+    results: list = []
+    for first in range(0, len(chosen), GEMINI_TRANSLATE_BATCH):
+        end = first + GEMINI_TRANSLATE_BATCH
+        label = (
+            f"line {chosen[first] + 1}"
+            if len(chosen[first:end]) == 1
+            else f"lines {first + 1}–{min(end, len(chosen))} of {len(chosen)}"
+        )
+        batch = yield from blocking(
+            f"Refining {label}",
+            lambda _report, first=first, end=end: gemini.refine(
+                sources[first:end],
+                translations[first:end],
+                model=request.gemini_model,
+                api_key=request.api_key,
+                same_language=same,
+                speakers=speakers[first:end],
+                notes=request.notes,
+                seconds=seconds[first:end],
+                shorten=request.shorten_lines,
+                readings=request.readings,
+                drama3_tags=include_drama3,
+                **options,
+            ),
+        )
+        results.extend(batch)
+
+    if include_drama3:
+        applied, drama3_saved, rejected_drama3 = _save_rich_line_updates(
+            session,
+            {_translation_key(i, lines[i]): entry for i, entry in zip(chosen, results)},
+            target,
+            enhance_only=False,
+        )
+        session = sessions.load(runtime, session_id)
+        tag_note = f" with {drama3_saved} Drama 3 enhanced" if drama3_saved else ""
+        reject_note = f" ({rejected_drama3} kept plain because wording changed)" if rejected_drama3 else ""
+        msg = (
+            f"Refined {applied} line(s){tag_note}{reject_note}."
+            if same
+            else f"Refined {applied} translation(s) into {target}{tag_note}{reject_note}."
+        )
+        yield Analysis(session, msg + translation_advice(session.segments) + length_advice(session.segments))
+        return
+
+    applied = _save_translations(
+        session,
+        {_translation_key(i, lines[i]): text for i, text in zip(chosen, results) if text},
+        target,
+    )
+    session = sessions.load(runtime, session_id)
+    if same:
+        yield Analysis(session, f"Refined {applied} line(s)." + length_advice(session.segments))
+        return
+    yield Analysis(
+        session,
+        f"Refined {applied} translation(s) into {target}."
+        + translation_advice(session.segments)
+        + length_advice(session.segments),
+    )
 
 
 def retranslate(session_id: str, indices: list[int] | None, request, *, runtime, free_gpu,
