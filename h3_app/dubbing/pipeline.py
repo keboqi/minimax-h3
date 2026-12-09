@@ -43,6 +43,7 @@ from h3_app.provenance import read_snapshot, write_snapshot
 
 from . import (
     cohere_transcribe,
+    diarization,
     gemini,
     mai_transcribe,
     moss,
@@ -130,6 +131,7 @@ from .voices import (
     default_voice_mode,
     nearest_clean,
     overlap_references_available,
+    session_has_diarization as session_has_diarization,
     session_speakers as session_speakers,
     set_speaker as set_speaker,
     speaker_activity,
@@ -206,6 +208,17 @@ class AnalyzeRequest:
     drama3_tags: bool = True
     cohere_transcript_mode: str = cohere_transcribe.DEFAULT_TRANSCRIPT_MODE
     cohere_vad: bool = True
+    # Speaker diarization (Nemotron 3 Diarization by default, or optional Pyannote) + optional
+    # SR-CorrNet overlap separation and WeSpeaker voice identity for transcribe-only engines
+    # (Qwen3-ASR and Cohere Transcribe 2.0).
+    diarize_speakers: bool = True
+    diarization_backend: str = diarization.DEFAULT_BACKEND
+    separate_overlaps: bool = False
+    match_voices: bool = False
+    voice_group: str = ""
+    identity_scope: str = ""
+    min_speakers: int = 0
+    max_speakers: int = 0
 
 
 @dataclass(frozen=True)
@@ -536,21 +549,62 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
             "Finding speech and transcribing with Qwen3-ASR",
             lambda report: tools.run("transcribe", {"audio": str(speech), "language": _language(
                 request.source_language) or None, "aligner": bool(request.aligner),
-                "merge_gap": float(request.merge_gap), "word_details": request.refine_timestamps},
+                "merge_gap": float(request.merge_gap),
+                "word_details": bool(request.refine_timestamps or request.diarize_speakers)},
                 runtime, free_gpu=free_gpu, hf_token=hf_token,
                 report=report))
         if not reply.get("segments"):
             raise H3Error("No speech was found in this source.")
+        groups = reply.get("groups") or []
         transcript = {
             "segments": segment_tools.normalize({"start": s["start"], "end": s["end"], "source": s["text"]}
                                                 for s in reply["segments"]),
             "speakers": {segment_tools.DEFAULT_SPEAKER: "Single voice (local transcription)"},
             "language": reply.get("language") or "",
         }
-        groups = reply.get("groups") or []
+        if request.diarize_speakers:
+            qwen_words = [
+                {
+                    "text": str(w["text"]),
+                    "start": float(w["start"]),
+                    "end": float(w["end"]),
+                    "speaker": segment_tools.DEFAULT_SPEAKER,
+                }
+                for group in groups
+                for w in (group.get("words") or ())
+                if isinstance(w, dict) and str(w.get("text") or "").strip()
+            ]
+            if qwen_words:
+                transcript["words"] = qwen_words
     if request.refine_timestamps and request.pipeline in {PIPELINE_LOCAL, PIPELINE_COHERE} and "refinement" not in transcript:
         transcript = yield from _refine_timestamps(
             session, transcript, groups, runtime=runtime)
+    if request.diarize_speakers and request.pipeline in {PIPELINE_LOCAL, PIPELINE_COHERE} and "diarization" not in transcript:
+        asr_engine = "cohere" if request.pipeline == PIPELINE_COHERE else "qwen"
+        diar_backend = diarization.normalize_backend(request.diarization_backend)
+        diar_name = diarization.backend_label(diar_backend)
+        transcript = yield from blocking(
+            f"Detecting speakers and matching voices with {diar_name} & WeSpeaker"
+            if request.match_voices else f"Detecting speakers and overlaps with {diar_name}",
+            lambda report: diarization.apply_diarization_and_identity(
+                speech,
+                transcript,
+                asr_engine=asr_engine,
+                language=_language(request.source_language) or str(transcript.get("language") or ""),
+                cohere_transcript_mode=request.cohere_transcript_mode,
+                backend=diar_backend,
+                separate_overlaps=bool(request.separate_overlaps),
+                match_voices=bool(request.match_voices),
+                voice_group=str(request.voice_group or ""),
+                identity_scope=str(request.identity_scope or ""),
+                min_speakers=int(request.min_speakers or 0),
+                max_speakers=int(request.max_speakers or 0),
+                runtime=runtime,
+                free_gpu=free_gpu,
+                hf_token=hf_token,
+                report=report,
+            ),
+        )
     if "overlaps" in transcript:
         transcript = dict(transcript)
         raw = transcript.pop("overlaps")
@@ -592,6 +646,8 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
                     "Reuse earlier results to redo them.")
     if transcript.get("refinement"):
         message += " " + transcript["refinement"]["summary"]
+    if isinstance(transcript.get("diarization"), dict) and transcript["diarization"].get("summary"):
+        message += " " + transcript["diarization"]["summary"]
     if session.data.get(SEPARATE_LATER):
         message += " Studio separates the vocals before the first preview or dub."
     yield Analysis(session, message + translation_advice(session.segments) + length_advice(session.segments))
@@ -651,6 +707,20 @@ def _transcript_key(request: AnalyzeRequest) -> str:
     else:
         settings.update(language=_language(request.source_language), aligner=bool(request.aligner),
                         merge_gap=round(float(request.merge_gap), 3))
+    if request.diarize_speakers and request.pipeline in {PIPELINE_LOCAL, PIPELINE_COHERE}:
+        diar_backend = diarization.normalize_backend(request.diarization_backend)
+        settings["diarize_speakers"] = diarization.REVISION
+        settings["diarization_backend"] = diar_backend
+        if request.separate_overlaps:
+            settings["separate_overlaps"] = True
+        if request.match_voices:
+            settings["match_voices"] = True
+            settings["voice_group"] = str(request.voice_group or "").strip()
+            settings["identity_scope"] = diarization.normalize_scope(request.identity_scope)
+        if diar_backend == diarization.BACKEND_PYANNOTE and int(request.min_speakers or 0) > 0:
+            settings["min_speakers"] = int(request.min_speakers)
+        if diar_backend == diarization.BACKEND_PYANNOTE and int(request.max_speakers or 0) > 0:
+            settings["max_speakers"] = int(request.max_speakers)
     return json.dumps(settings, sort_keys=True)
 
 
@@ -1015,8 +1085,10 @@ def _prepare_plan(session, indices, voice_mode, *, runtime, free_gpu, hf_token):
     if voice_mode != VOICE_OVERLAP:
         return _plan(session, indices, voice_mode, runtime), ""
     if not overlap_references_available(session):
-        return (_plan(session, indices, default_voice_mode(session.data.get("pipeline")), runtime),
-                "Overlap references require a speaker transcript from Nemotron, MAI Transcribe 2.5, Gemini, or a pasted reply.")
+        return (_plan(session, indices, default_voice_mode(session.data.get("pipeline"),
+                                                           diarized=session_has_diarization(session)), runtime),
+                "Overlap references require a speaker transcript from Nemotron, MAI Transcribe 2.5, Gemini, "
+                "speaker diarization, or a pasted reply.")
     from . import overlap
 
     lines = session.segments

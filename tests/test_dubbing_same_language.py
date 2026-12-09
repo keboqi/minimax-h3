@@ -155,6 +155,7 @@ class SameLanguageAnalysis(Workspace):
                 return {"texts": ["First line, simply.", "Second."]}
             raise AssertionError(op)
 
+        settings.setdefault("diarize_speakers", False)
         request = pipeline.AnalyzeRequest(str(self.make_audio()), target_language=SAME, separate=False,
                                           refine_timestamps=False, **settings)
         with patch.object(pipeline.tools, "run", side_effect=fake_tools):

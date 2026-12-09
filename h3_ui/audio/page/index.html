@@ -647,6 +647,43 @@
                 </label>
               </div>
             </div>
+            <div class="stack tight" id="tr-diarization-options">
+              <label class="check-row">
+                <span>Detect speakers &amp; overlaps</span>
+                <input type="checkbox" id="tr-diarize-speakers" checked>
+              </label>
+              <div class="stack tight" id="tr-diarization-sub">
+                <label class="stack tight">
+                  <span class="small muted">Speaker diarizer</span>
+                  <select id="tr-diarization-backend" class="field">
+                    <option value="nemotron" selected>Nemotron 3 Diarization (default · open · up to 8 speakers)</option>
+                    <option value="pyannote">Pyannote Community 1 (requires gated HF token)</option>
+                  </select>
+                </label>
+                <div class="grid-two">
+                  <label class="check-row">
+                    <span>Separate overlapping speech (SR-CorrNet + WeSpeaker)</span>
+                    <input type="checkbox" id="tr-separate-overlaps">
+                  </label>
+                  <label class="check-row">
+                    <span>Match registered &amp; persistent voices (WeSpeaker)</span>
+                    <input type="checkbox" id="tr-match-voices">
+                  </label>
+                </div>
+                <div class="grid-two" id="tr-wespeaker-sub" hidden>
+                  <label class="stack tight">
+                    <span class="small muted">Character voice group</span>
+                    <select id="tr-voice-group" class="field">
+                      <option value="">All saved voices</option>
+                    </select>
+                  </label>
+                  <label class="stack tight">
+                    <span class="small muted">Scene identity bank</span>
+                    <input type="text" id="tr-identity-scope" class="field" placeholder="default">
+                  </label>
+                </div>
+              </div>
+            </div>
           </section>
 
           <section class="composer-section top-rule" aria-labelledby="an-stage-heading">

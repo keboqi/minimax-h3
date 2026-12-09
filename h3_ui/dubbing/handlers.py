@@ -217,13 +217,16 @@ class DubbingHandlers:
                                                      translator, target_language))
 
     def _plan_steps(self, separate, separator_model, reuse, transcription, translate, translator, target_language,
-                    *, drama3_tags=True):
+                    *, drama3_tags=True, diarize_speakers=True, diarization_backend="nemotron",
+                    separate_overlaps=False, match_voices=False):
         return presenters.plan_steps(
             separate=bool(separate), separator_model=str(separator_model or ""), reuse=bool(reuse),
             transcription=str(transcription or pipeline.PIPELINE_LOCAL), translate=bool(translate),
             translator=str(translator or pipeline.TRANSLATOR_HYMT),
             target_language=str(target_language or "").strip(), cloud_only=not self.services.gpu,
-            drama3_tags=bool(drama3_tags))
+            drama3_tags=bool(drama3_tags), diarize_speakers=bool(diarize_speakers),
+            diarization_backend=str(diarization_backend or "nemotron"),
+            separate_overlaps=bool(separate_overlaps), match_voices=bool(match_voices))
 
     def options_label(self, separate, separator_model, reuse, transcription, aligner, merge_gap):
         return gr.update(label=presenters.options_label(
@@ -740,15 +743,23 @@ class DubbingHandlers:
                        reuse=True, refine_timestamps=True, translation_context=False, project=None,
                        manual_reply="", style=pipeline.DEFAULT_STYLE, rewrite=False, shorten_lines=False,
                        readings=False, moss_backend="", moss_model="", drama3_tags=True,
-                       cohere_transcript_mode="verbatim", cohere_vad=True):
+                       cohere_transcript_mode="verbatim", cohere_vad=True,
+                       diarize_speakers=True, separate_overlaps=False, match_voices=False,
+                       voice_group="", identity_scope="", min_speakers=0, max_speakers=0,
+                       diarization_backend="nemotron"):
         """Outputs: session id, board, table rows, status, plan. The plan marks the step running."""
         chosen = source or library
         steps = self._plan_steps(separate, separator_model, reuse, transcription, translate, translator,
-                                 target_language, drama3_tags=drama3_tags)
+                                 target_language, drama3_tags=drama3_tags,
+                                 diarize_speakers=diarize_speakers, diarization_backend=diarization_backend,
+                                 separate_overlaps=separate_overlaps, match_voices=match_voices)
         active = None
         try:
             if not chosen:
                 raise H3Error("Upload a video or audio file, or pick one from Media.")
+            resolved_scope = str(identity_scope or "").strip() or (
+                str(project["name"]).strip() if isinstance(project, dict) and project.get("name") else ""
+            )
             request = pipeline.AnalyzeRequest(
                 str(chosen), transcription, str(target_language or "").strip(), source_language, bool(translate),
                 translator, bool(separate), separator_model, bool(aligner), float(merge_gap), gemini_model,
@@ -757,7 +768,15 @@ class DubbingHandlers:
                 bool(rewrite), shorten_lines=bool(shorten_lines), readings=bool(readings), moss_backend=moss_backend,
                 moss_model=moss_model, drama3_tags=bool(drama3_tags),
                 cohere_transcript_mode=str(cohere_transcript_mode or "verbatim"),
-                cohere_vad=bool(cohere_vad))
+                cohere_vad=bool(cohere_vad),
+                diarize_speakers=bool(diarize_speakers),
+                diarization_backend=str(diarization_backend or "nemotron"),
+                separate_overlaps=bool(separate_overlaps),
+                match_voices=bool(match_voices),
+                voice_group=str(voice_group or "").strip(),
+                identity_scope=resolved_scope,
+                min_speakers=max(0, int(min_speakers or 0)),
+                max_speakers=max(0, int(max_speakers or 0)))
             for update in self._cloud(lambda **kw: pipeline.analyze(request, **kw),
                                       without_gpu=transcription in pipeline.CLOUD_PIPELINES):
                 if isinstance(update, pipeline.Analysis):

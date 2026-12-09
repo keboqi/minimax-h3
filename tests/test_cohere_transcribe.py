@@ -503,6 +503,7 @@ class CohereIntegrationTests(unittest.TestCase):
                 separate=False,
                 api_key="gem-key",
                 cohere_transcript_mode="clean",
+                diarize_speakers=False,
             )
             self.assertTrue(req.cohere_vad)
             self.assertTrue(req.refine_timestamps)
@@ -546,6 +547,7 @@ class CohereIntegrationTests(unittest.TestCase):
                     api_key="gem-key",
                     cohere_transcript_mode="clean",
                     cohere_vad=False,
+                    diarize_speakers=False,
                 )
                 list(pipeline.analyze(req_no_vad, runtime=runtime, free_gpu=lambda: None))
                 self.assertEqual(call.call_count, 2)

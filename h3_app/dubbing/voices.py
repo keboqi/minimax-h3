@@ -49,10 +49,18 @@ def speaker_reference(lines: list[dict], speaker: str, clean: set[int] | None = 
                                          abs(item[1]["end"] - item[1]["start"] - high)))[0]
 
 
-def default_voice_mode(pipeline: str | None) -> str:
-    """Nemotron's speaker labels cover overlaps, so its sessions clone from clean speech by default;
-    other transcribers can mislabel a line, which would clone the wrong person."""
-    return VOICE_NEAREST if pipeline == PIPELINE_NEMOTRON else VOICE_LINE
+def session_has_diarization(session: sessions.Session) -> bool:
+    """Whether ``session`` ran speaker diarization (Nemotron 3 Diarization or Pyannote) on a transcribe-only engine."""
+    transcript = session.data.get("transcript")
+    return isinstance(transcript, dict) and isinstance(transcript.get("diarization"), dict) and bool(
+        transcript["diarization"].get("speakers_found")
+    )
+
+
+def default_voice_mode(pipeline: str | None, *, diarized: bool = False) -> str:
+    """Nemotron and diarized sessions have speaker activity & overlap bounds, so they
+    clone from clean speech by default; other transcribers can mislabel a line."""
+    return VOICE_NEAREST if (pipeline == PIPELINE_NEMOTRON or diarized) else VOICE_LINE
 
 
 def speaker_activity(session: sessions.Session) -> dict[str, list[tuple[float, float]]]:
@@ -93,7 +101,7 @@ def speaker_activity(session: sessions.Session) -> dict[str, list[tuple[float, f
 
 def overlap_references_available(session: sessions.Session) -> bool:
     transcript = session.data.get("transcript")
-    return (session.data.get("pipeline") in OVERLAP_PIPELINES
+    return ((session.data.get("pipeline") in OVERLAP_PIPELINES or session_has_diarization(session))
             and isinstance(transcript, dict) and bool(transcript.get("segments")))
 
 
@@ -159,8 +167,8 @@ def nearest_clean(lines: list[dict], index: int, clean: set[int]) -> int | None:
 
 
 def speaker_settings_available(session: sessions.Session) -> bool:
-    """Per-speaker settings need real speakers, which MOSS, Nemotron, MAI Transcribe and Gemini tell apart."""
-    return session.data.get("pipeline") in SPEAKER_PIPELINES
+    """Per-speaker settings need real speakers (MOSS, Nemotron, MAI, Gemini, or Pyannote diarization)."""
+    return session.data.get("pipeline") in SPEAKER_PIPELINES or session_has_diarization(session)
 
 
 def _speaker_volume(value: Any) -> float:
@@ -193,7 +201,7 @@ def set_speaker(runtime, session_id: str, speaker: str, *, voice: str, volume: f
     session = sessions.load(runtime, session_id)
     if not speaker_settings_available(session):
         raise H3Error("Per-speaker voices need a session transcribed with MOSS, Nemotron, MAI Transcribe 2.5 "
-                      "or Gemini, which tell speakers apart.")
+                      "or Gemini, or with speaker diarization enabled.")
     speaker, voice = str(speaker or "").strip(), str(voice or ORIGINAL_VOICE)
     if speaker not in session_speakers(session):
         raise H3Error("Choose one of this session's speakers.")

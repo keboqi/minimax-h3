@@ -282,6 +282,14 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                     merge_gap=float(body.get("merge_gap", 0.35)),
                     refine_boundaries=bool(body.get("refine_boundaries", True)),
                     stem_separation=str(body.get("stem_separation") or "off"),
+                    diarize_speakers=bool(body.get("diarize_speakers", False)),
+                    diarization_backend=str(body.get("diarization_backend") or "nemotron"),
+                    separate_overlaps=bool(body.get("separate_overlaps", False)),
+                    match_voices=bool(body.get("match_voices", False)),
+                    voice_group=str(body.get("voice_group") or ""),
+                    identity_scope=str(body.get("identity_scope") or ""),
+                    min_speakers=int(body.get("min_speakers") or 0),
+                    max_speakers=int(body.get("max_speakers") or 0),
                     free_gpu=pages.services.free_gpu,
                     hf_token=pages.services.hf_token(),
                     report=lambda m: setattr(run, "status", m),
@@ -295,6 +303,8 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                     "engine": res.engine,
                     "segments": res.segments,
                     "words": res.words,
+                    "overlaps": res.overlaps or [],
+                    "diarization": res.diarization,
                     "vtt": audio_align.format_vtt(res.segments, include_word_tags=False) if res.segments else "",
                     "srt": audio_align.format_srt(res.segments) if res.segments else "",
                     "vocals_path": str(res.vocals_path or ""),
@@ -302,7 +312,8 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                     "vocals_url": pages.media_url_for(res.vocals_path, owner=owner) if res.vocals_path else "",
                     "background_url": pages.media_url_for(res.background_path, owner=owner) if res.background_path else "",
                 }
-                run.status = f"Transcribed {len(res.segments)} segment(s)"
+                summary = (res.diarization or {}).get("summary") if isinstance(res.diarization, dict) else ""
+                run.status = f"Transcribed {len(res.segments)} segment(s)" + (f" · {summary}" if summary else "")
 
         pages.runs["transcribe"].start(run, work)
         return {"run": run.public()}

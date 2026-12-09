@@ -204,8 +204,8 @@ function pipelineBadge(p) {
   if (p.cloud || label.includes("gemini")) return "CLOUD · ALL-IN-1";
   if (label.includes("nemotron") || key.includes("nemotron")) return "NVFP4 · OVERLAP";
   if (label.includes("moss") || key.includes("moss")) return "LOCAL · MULTI";
-  if (label.includes("cohere") || key.includes("cohere")) return "LOCAL · 2B";
-  return "LOCAL · 1 SPK";
+  if (label.includes("cohere") || key.includes("cohere")) return "LOCAL · 2B · MULTI";
+  return "LOCAL · MULTI";
 }
 
 function transcription(app) {
@@ -254,6 +254,55 @@ function transcription(app) {
             <option value="${esc(m.key)}" ${m.key === (s.cohere_transcript_mode || "verbatim") ? "selected" : ""}>${esc(m.label)}</option>`).join("")}</select>
           <span class="muted small">14 languages (or Auto-detect) with OmniVAD turn splitting, 10 ms word timing, and Desert Ant Align.</span>
         </label>` : ""}
+      ${(app.boot.gpu && (app.boot.diarization_pipelines || []).includes(pipe)) ? `
+        <div class="sub stack-10">
+          <label class="check">
+            <input type="checkbox" data-setting="diarize_speakers" data-redraw ${s.diarize_speakers !== false ? "checked" : ""}>
+            <span><strong>Detect speakers &amp; overlaps</strong> <span class="muted small">· attributes word timestamps to speakers and unlocks per-speaker voices</span></span>
+          </label>
+          ${s.diarize_speakers !== false ? `
+            <div class="indent stack-10">
+              <label class="field inline">Speaker diarizer
+                <select data-setting="diarization_backend" data-redraw>${(app.boot.diarization_backends || [
+                  {key: "nemotron", label: "Nemotron 3 Diarization (default · open · up to 8 speakers)"},
+                  {key: "pyannote", label: "Pyannote Community 1 (requires gated HF token)"},
+                ]).map((b) => `
+                  <option value="${esc(b.key)}" ${b.key === (s.diarization_backend || "nemotron") ? "selected" : ""}>${esc(b.label)}</option>`).join("")}</select>
+              </label>
+              <label class="check">
+                <input type="checkbox" data-setting="separate_overlaps" data-redraw ${s.separate_overlaps ? "checked" : ""}>
+                <span>Separate overlapping speech <span class="muted small">· uses SR-CorrNet + WeSpeaker to isolate and transcribe 2–5 simultaneous voices</span></span>
+              </label>
+              <label class="check">
+                <input type="checkbox" data-setting="match_voices" data-redraw ${s.match_voices ? "checked" : ""}>
+                <span>Persistent voice identity &amp; character matching (WeSpeaker) <span class="muted small">· matches registered Voice Library characters and keeps speaker IDs across scenes</span></span>
+              </label>
+              ${s.match_voices ? `
+                <div class="row row-wrap align-end">
+                  <label class="field inline grow">Character voices
+                    <select data-setting="voice_group">
+                      <option value="" ${!s.voice_group ? "selected" : ""}>All saved voices</option>
+                      ${(app.boot.voice_groups || ["Global"]).map((grp) => `
+                        <option value="${esc(grp)}" ${grp === s.voice_group ? "selected" : ""}>${esc(grp)}</option>`).join("")}
+                    </select>
+                  </label>
+                  <label class="field inline grow">Scene identity bank
+                    <input data-setting="identity_scope" value="${esc(s.identity_scope || "")}" placeholder="${esc(app.project?.name || "default")}">
+                  </label>
+                  <button type="button" class="btn btn-small" data-action="clear-identity-bank">Reset bank</button>
+                </div>` : ""}
+              ${(s.diarization_backend || "nemotron") === "pyannote" ? `
+                <div class="row row-wrap align-center">
+                  <label class="field inline">Min speakers
+                    <input type="number" min="0" max="20" step="1" style="width:72px" data-setting="min_speakers" value="${Number(s.min_speakers || 0)}">
+                  </label>
+                  <label class="field inline">Max speakers
+                    <input type="number" min="0" max="20" step="1" style="width:72px" data-setting="max_speakers" value="${Number(s.max_speakers || 0)}">
+                  </label>
+                  <span class="muted small">0 = auto-detect speaker count</span>
+                </div>` : ""}
+            </div>` : ""}
+        </div>` : ""}
       ${pipe === app.boot.moss_pipeline ? `
         <label class="field inline">MOSS model
           <select data-setting="moss_model">${app.boot.moss_models.map((m) => `
@@ -317,12 +366,15 @@ function options(app) {
   const local = app.boot.gpu && pipe === app.boot.pipelines[0].key;
   const cohere = app.boot.gpu && pipe === app.boot.cohere_pipeline;
   const cohereVad = s.cohere_vad !== false;
+  const diarTag = (s.diarization_backend || "nemotron") === "pyannote" ? "Pyannote" : "Nemotron 3 Diar";
   const summary = [s.separate ? `Separate vocals · ${s.separator_model.split(" (")[0]}` : "No vocal separation",
     s.reuse ? "Reuse earlier results" : "Redo earlier results",
     ...(local ? [s.aligner ? "Word timing" : "No word timing", `Join < ${Number(s.merge_gap).toFixed(2)} s`,
-      ...(s.refine_timestamps ? ["Align"] : [])] : []),
+      ...(s.refine_timestamps ? ["Align"] : []),
+      ...(s.diarize_speakers !== false ? [s.match_voices ? `${diarTag} + WeSpeaker` : diarTag] : [])] : []),
     ...(cohere ? [cohereVad ? `OmniVAD · Join < ${Number(s.merge_gap).toFixed(2)} s` : "No VAD",
-      ...(s.refine_timestamps ? ["Align"] : [])] : [])].join(" · ");
+      ...(s.refine_timestamps ? ["Align"] : []),
+      ...(s.diarize_speakers !== false ? [s.match_voices ? `${diarTag} + WeSpeaker` : diarTag] : [])] : [])].join(" · ");
   return `
     <section class="card">
       <button type="button" class="disclosure" aria-expanded="${app.optionsOpen}" data-action="toggle-options">
@@ -412,7 +464,9 @@ function schedulePlan(app) {
   const s = app.settings;
   const body = {separate: s.separate, separator_model: s.separator_model, reuse: s.reuse, pipeline: selectedPipeline(app),
     translate: s.translate, translator: s.translator, target_language: s.target_language, rewrite: s.rewrite,
-    rewrite_style: s.rewrite_style, drama3_tags: s.drama3_tags};
+    rewrite_style: s.rewrite_style, drama3_tags: s.drama3_tags, diarize_speakers: s.diarize_speakers !== false,
+    diarization_backend: s.diarization_backend || "nemotron",
+    separate_overlaps: !!s.separate_overlaps, match_voices: !!s.match_voices};
   const key = JSON.stringify(body);
   if (key === planKey) return;
   planKey = key;
@@ -592,6 +646,14 @@ export function bindSource(app) {
       try {
         const data = await api.post("interrupt", {kind: target.dataset.kind, session: app.sessionId});
         toast(data.message);
+      } catch (error) {
+        toast(error.message, {error: true});
+      }
+    } else if (action === "clear-identity-bank") {
+      const scope = (s.identity_scope || app.project?.name || "default").trim();
+      try {
+        const res = await api.post("voice-identities/clear", {scope});
+        toast(res.message);
       } catch (error) {
         toast(error.message, {error: true});
       }

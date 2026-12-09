@@ -37,15 +37,17 @@ DEFAULT_SEPARATOR = "Balanced (BS-Roformer)"
 UPLOAD_DAYS = 14
 # Never kept with a project: API keys. Edited lines and speaker voices live in the session itself.
 PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipeline", "moss_backend", "moss_model",
-                "cohere_transcript_mode", "cohere_vad", "translate", "translator",
+                "cohere_transcript_mode", "cohere_vad", "diarize_speakers", "diarization_backend",
+                "separate_overlaps", "match_voices", "voice_group", "identity_scope", "min_speakers", "max_speakers",
+                "translate", "translator",
                 "gemini_model", "separate", "separator_model", "reuse", "aligner", "merge_gap",
                 "refine_timestamps", "translation_context", "voice_mode", "preset", "timing", "max_speed",
                 "speech_volume", "background_volume", "keep_original", "regenerate", "parallel", "word_timing",
                 "fill_empty_with_original", "tts_engine", "rewrite", "rewrite_style", "rewrite_by_hand",
                 "shorten_lines", "readings", "drama3_tags", "enhance_target")
 TRANSCRIPTIONS = (
-    (pipeline.PIPELINE_LOCAL, "Qwen3-ASR", "One speaker, with word timing."),
-    (pipeline.PIPELINE_COHERE, "Cohere Transcribe 2.0", "14 languages, OmniVAD + 10 ms word timing + Align."),
+    (pipeline.PIPELINE_LOCAL, "Qwen3-ASR", "Word timing + Nemotron 3 speaker diarization."),
+    (pipeline.PIPELINE_COHERE, "Cohere Transcribe 2.0", "14 languages, 10 ms timing + Nemotron 3 diarization."),
     (pipeline.PIPELINE_MOSS, "MOSS", "Speakers take turns. Up to 90 minutes."),
     (pipeline.PIPELINE_NEMOTRON, "Nemotron", "Overlapping speakers, with word timing. Up to 60 minutes."),
     (pipeline.PIPELINE_GEMINI, "Gemini (cloud)", "Uploads the vocals. Needs an API key."),
@@ -281,7 +283,11 @@ def plan_steps(handlers: DubbingHandlers, body: dict) -> list[dict]:
     steps = handlers._plan_steps(bool(body.get("separate", True)), body.get("separator_model") or DEFAULT_SEPARATOR,
                                  bool(body.get("reuse", True)), body.get("pipeline") or pipeline.PIPELINE_LOCAL,
                                  translate and not same, body.get("translator") or pipeline.TRANSLATOR_HYMT, target,
-                                 drama3_tags=bool(body.get("drama3_tags", True)))
+                                 drama3_tags=bool(body.get("drama3_tags", True)),
+                                 diarize_speakers=bool(body.get("diarize_speakers", True)),
+                                 diarization_backend=str(body.get("diarization_backend") or "nemotron"),
+                                 separate_overlaps=bool(body.get("separate_overlaps", False)),
+                                 match_voices=bool(body.get("match_voices", False)))
     if same:
         rewriter = "Gemini" if body.get("translator") == pipeline.TRANSLATOR_GEMINI else "Hy-MT2 (experimental)"
         steps.append((presenters.TRANSLATION,

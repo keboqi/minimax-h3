@@ -774,6 +774,65 @@ def dub_tools_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> 
     ]
 
 
+# Nemotron 3 Diarization (open, ungated, up to 8 concurrent speakers) + optional Pyannote
+# + WeSpeaker voice identity matching for transcribe-only ASR models (Qwen3-ASR, Cohere Transcribe 2.0).
+# Runs in its own isolated venv because nemotron3_diarization uses Transformers main (>=5.24)
+# and pyannote.audio 4.x pulls lightning and torchcodec, keeping dub-tools-venv clean.
+NEMOTRON_DIARIZATION_MODEL_REPO = "nvidia/Nemotron-3-Diarization"
+DIARIZATION_MODEL_REPO = "pyannote/speaker-diarization-community-1"
+WESPEAKER_MODEL_REPO = "pyannote/wespeaker-voxceleb-resnet34-LM"
+DIARIZATION_READY_MARKER = "h3-diarization-ready.txt"
+DIARIZATION_PYTHON = "3.12"
+DIARIZATION_REQUIREMENTS = (
+    f"torch=={TORCH_VERSION}",
+    f"torchaudio=={TORCHAUDIO_VERSION}",
+    f"transformers @ git+{COHERE_TRANSCRIBE_TRANSFORMERS_REPO}@{COHERE_TRANSCRIBE_TRANSFORMERS_REF}",
+    "accelerate>=0.34",
+    "safetensors>=0.8",
+    "pyannote.audio>=4.0,<5",
+    "huggingface-hub>=1.5",
+    "hf-xet>=1.1",
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "soundfile",
+    "librosa>=0.10",
+)
+DIARIZATION_SMOKE = (
+    "import torch, torchaudio, soundfile, librosa, scipy, hf_xet; "
+    "from transformers import AutoModelForAudioFrameClassification, AutoProcessor, Nemotron3DiarizationProcessor; "
+    "from pyannote.audio import Pipeline, Model, Inference; "
+    "assert torch.version.cuda, 'Diarization tools installed CPU-only Torch'; "
+    "assert callable(Nemotron3DiarizationProcessor.extract_speaker_dict); "
+    "assert callable(Pipeline.from_pretrained) and callable(Model.from_pretrained)"
+)
+
+
+def diarization_fingerprint() -> str:
+    """Match first-use installs and the prebuilt Modal Pyannote + WeSpeaker environment."""
+    import hashlib
+
+    pins = "|".join((
+        DIARIZATION_PYTHON,
+        *DIARIZATION_REQUIREMENTS,
+        TORCH_INDEX,
+        DIARIZATION_SMOKE,
+    ))
+    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
+
+
+def diarization_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
+    """Install Pyannote + WeSpeaker in an isolated CUDA Torch environment."""
+    base = venv if isinstance(venv, PurePath) else Path(venv)
+    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
+    uv = [uv] if isinstance(uv, str) else list(uv)
+    return [
+        [*uv, "venv", "--python", DIARIZATION_PYTHON, "--seed", str(base)],
+        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
+         "--index-strategy", "unsafe-best-match", *DIARIZATION_REQUIREMENTS],
+        [python, "-c", DIARIZATION_SMOKE],
+    ]
+
+
 LIP_SYNC_READY_MARKER = "h3-lip-sync-ready.txt"
 LIP_SYNC_PYTHON = "3.12"
 MUSETALK_REPO = "https://github.com/TMElyralab/MuseTalk.git"

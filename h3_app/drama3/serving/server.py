@@ -310,10 +310,11 @@ def gpu_memory():
 def reclaim_audio_tools():
     """Stop resident auxiliary GPU workers; fresh GPU memory if any was running."""
     from h3_app import audio_tools, kandinsky_imagesr, unlimited_svg
-    from h3_app.dubbing import cohere_transcribe
+    from h3_app.dubbing import cohere_transcribe, diarization
 
     stopped = audio_tools.stop()
     stopped = cohere_transcribe.stop() or stopped
+    stopped = diarization.stop() or stopped
     stopped = kandinsky_imagesr.stop() or stopped
     stopped = unlimited_svg.stop() or stopped
     return gpu_memory() if stopped else None

@@ -452,7 +452,7 @@ class PublicUrlStartupTests(unittest.TestCase):
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "service_env")
         namespace = dict(os=os, ROOT=ROOT, COMFY=ROOT, CONFIG=ROOT, OUTPUT=ROOT, DATA=ROOT, COMFY_PORT=8188,
                          DRAMA3_SGLANG_VENV=ROOT, DRAMA3_SGLANG_DATA=ROOT, AUDIO_TOOLS_VENV=ROOT, DUB_TOOLS_VENV=ROOT,
-                         MOSS_PYTHON_VENV=ROOT, COHERE_TRANSCRIBE_VENV=ROOT, LIP_SYNC_VENV=ROOT, KANDINSKY_IMAGESR_VENV=ROOT,
+                         MOSS_PYTHON_VENV=ROOT, COHERE_TRANSCRIBE_VENV=ROOT, DIARIZATION_VENV=ROOT, LIP_SYNC_VENV=ROOT, KANDINSKY_IMAGESR_VENV=ROOT,
                          UNLIMITED_SVG_VENV=ROOT, VIDU_S3_VENV=ROOT, NEMOTRON_VENV=ROOT, NEMOTRON_DATA=ROOT,
                          VLLM_OMNI_VENV=ROOT, BREEZE_OMNI_VENV=ROOT, BREEZE_OMNI_DATA=ROOT, HARU_SERVING_DATA=ROOT,
                          SGLANG_OMNI_VENV=ROOT, BASALT_DIR=ROOT, BASALT_DATA=ROOT, GPT_IMAGE_SECRET_ENVS=(),
@@ -465,6 +465,7 @@ class PublicUrlStartupTests(unittest.TestCase):
         self.assertEqual(environment["H3_DUB_TOOLS_VENV"], ROOT.as_posix())
         self.assertEqual(environment["H3_MOSS_PYTHON_VENV"], ROOT.as_posix())
         self.assertEqual(environment["H3_COHERE_TRANSCRIBE_VENV"], ROOT.as_posix())
+        self.assertEqual(environment["H3_DIARIZATION_VENV"], ROOT.as_posix())
 
     def test_run_h3_enables_both_cloudflare_and_gradio_share_by_default(self):
         launcher = (ROOT / "run_h3.sh").read_text(encoding="utf-8")

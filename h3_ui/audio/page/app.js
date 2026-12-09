@@ -1476,6 +1476,12 @@
         use_vad: $("tr-cohere-vad") ? $("tr-cohere-vad").checked : true,
         refine_boundaries: !$("tr-align-words").disabled && $("tr-align-words").checked
           && ($("tr-cohere-refine") ? $("tr-cohere-refine").checked : true),
+        diarize_speakers: Boolean($("tr-diarize-speakers")?.checked),
+        diarization_backend: $("tr-diarization-backend")?.value || "nemotron",
+        separate_overlaps: Boolean($("tr-diarize-speakers")?.checked && $("tr-separate-overlaps")?.checked),
+        match_voices: Boolean($("tr-diarize-speakers")?.checked && $("tr-match-voices")?.checked),
+        voice_group: $("tr-voice-group")?.value || "",
+        identity_scope: $("tr-identity-scope")?.value || "",
       });
       await pollRun("transcribe", run.id, (res) => applyAnalysis("transcribe", clip, res));
     } else if (activeMode === "align") {
@@ -2063,6 +2069,23 @@
       if (cohereOpts) cohereOpts.hidden = engine !== "cohere_transcribe";
       const cohereRefine = $("tr-cohere-refine");
       if (cohereRefine) cohereRefine.disabled = !$("tr-align-words").checked;
+      const diarOpts = $("tr-diarization-options");
+      const canDiarize = engine === "qwen3_asr" || engine === "cohere_transcribe";
+      if (diarOpts) diarOpts.hidden = !canDiarize;
+      const diarOn = Boolean(canDiarize && $("tr-diarize-speakers")?.checked);
+      const diarSub = $("tr-diarization-sub");
+      if (diarSub) diarSub.hidden = !diarOn;
+      const weSub = $("tr-wespeaker-sub");
+      if (weSub) weSub.hidden = !(diarOn && $("tr-match-voices")?.checked);
+      const voiceGroupSel = $("tr-voice-group");
+      if (voiceGroupSel && Array.isArray(boot.voice_groups)) {
+        const currentGrp = voiceGroupSel.value;
+        voiceGroupSel.replaceChildren(
+          h("option", {value: "", text: "All saved voices"}),
+          ...boot.voice_groups.map((grp) => h("option", {value: grp, text: grp})),
+        );
+        if ([...voiceGroupSel.options].some((o) => o.value === currentGrp)) voiceGroupSel.value = currentGrp;
+      }
       seg(
         $("tr-stems-seg"),
         boot.stem_modes.map((m) => [STEM_LABELS[m.id] || m.label, m.id]),
@@ -2095,6 +2118,8 @@
     };
     renderAnalyzeControls();
     $("tr-align-words").addEventListener("change", renderAnalyzeControls);
+    $("tr-diarize-speakers")?.addEventListener("change", renderAnalyzeControls);
+    $("tr-match-voices")?.addEventListener("change", renderAnalyzeControls);
 
     $("an-upload").addEventListener("change", guard(async (ev) => {
       const file = ev.target.files?.[0];

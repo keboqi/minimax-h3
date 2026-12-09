@@ -2038,6 +2038,7 @@ class DubRenderTests(Workspace):
             return [{"start": 0.2, "end": 2.6, "speaker": "S01", "text": "First line here."},
                     {"start": 2.8, "end": 3.6, "speaker": "S02", "text": "Second."}]
 
+        settings.setdefault("diarize_speakers", False)
         request = pipeline.AnalyzeRequest(str(video), target_language="French", separate=separate, **settings)
         with patch.object(pipeline.tools, "run", side_effect=fake_tools), \
                 patch.object(pipeline.moss, "transcribe", side_effect=fake_moss):

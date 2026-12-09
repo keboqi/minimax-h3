@@ -77,6 +77,7 @@ AUDIO_TOOLS_VENV = ROOT / "audio-tools-venv"
 DUB_TOOLS_VENV = ROOT / "dub-tools-venv"
 MOSS_PYTHON_VENV = ROOT / "moss-python-venv"
 COHERE_TRANSCRIBE_VENV = ROOT / "cohere-transcribe-venv"
+DIARIZATION_VENV = ROOT / "diarization-venv"
 LIP_SYNC_VENV = ROOT / "lip-sync-venv"
 KANDINSKY_IMAGESR_VENV = ROOT / "kandinsky-imagesr-venv"
 UNLIMITED_SVG_VENV = ROOT / "unlimited-svg-venv"
@@ -182,6 +183,9 @@ from h3_requirements import (  # noqa: E402
     COHERE_TRANSCRIBE_READY_MARKER,
     cohere_transcribe_fingerprint,
     cohere_transcribe_install_commands,
+    DIARIZATION_READY_MARKER,
+    diarization_fingerprint,
+    diarization_install_commands,
     LIP_SYNC_READY_MARKER,
     lip_sync_fingerprint,
     lip_sync_install_commands,
@@ -979,6 +983,12 @@ image = image.run_commands(
     f"echo {cohere_transcribe_fingerprint()} > {(COHERE_TRANSCRIBE_VENV / COHERE_TRANSCRIBE_READY_MARKER).as_posix()}",
 )
 
+# Optional Pyannote + WeSpeaker diarization and voice identity worker, isolated from dub-tools.
+image = image.run_commands(
+    *(shlex.join(command) for command in diarization_install_commands(DIARIZATION_VENV)),
+    f"echo {diarization_fingerprint()} > {(DIARIZATION_VENV / DIARIZATION_READY_MARKER).as_posix()}",
+)
+
 # Local bytecode is rewritten by every test run or import. Mounting it changes the
 # function's content hash, which makes Modal discard memory snapshots on each deploy.
 _BYTECODE_IGNORE = ["**/__pycache__", "**/*.pyc"]
@@ -1129,6 +1139,7 @@ def service_env() -> dict[str, str]:
             "H3_DUB_TOOLS_VENV": DUB_TOOLS_VENV.as_posix(),
             "H3_MOSS_PYTHON_VENV": MOSS_PYTHON_VENV.as_posix(),
             "H3_COHERE_TRANSCRIBE_VENV": COHERE_TRANSCRIBE_VENV.as_posix(),
+            "H3_DIARIZATION_VENV": DIARIZATION_VENV.as_posix(),
             "H3_LIP_SYNC_VENV": LIP_SYNC_VENV.as_posix(),
             "H3_KANDINSKY_IMAGESR_VENV": KANDINSKY_IMAGESR_VENV.as_posix(),
             "H3_UNLIMITED_SVG_VENV": UNLIMITED_SVG_VENV.as_posix(),

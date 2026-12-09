@@ -13,9 +13,11 @@ import uuid
 from fastapi import Body, FastAPI, File, Request, UploadFile
 from fastapi.responses import Response
 
+from h3_app.audio import speakers as voice_library
 from h3_app.audio.pcm import encode_wav
 from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS
 from h3_app.dubbing import (
+    diarization,
     mai_transcribe,
     moss,
     nemotron,
@@ -227,7 +229,10 @@ def install_dubbing_page(
                 "source_language": data.get("source_language") or "", "spoken": pipeline.spoken_language(session),
                 "same": pipeline.same_language(session), "rewrite": bool(data.get("rewrite")),
                 "rewrite_style": data.get("rewrite_style") or "", "pipeline": data.get("pipeline") or "",
-                "voice_default": pipeline.default_voice_mode(data.get("pipeline")),
+                "voice_default": pipeline.default_voice_mode(
+                    data.get("pipeline"),
+                    diarized=pipeline.session_has_diarization(session),
+                ),
                 "voice_modes": [mode for mode in pipeline.VOICE_MODES
                                 if mode != pipeline.VOICE_OVERLAP or pipeline.overlap_references_available(session)],
                 "source": source, "board": lines_payload(session),
@@ -268,6 +273,13 @@ def install_dubbing_page(
                           and (key != pipeline.PIPELINE_NEMOTRON or nemotron.supported())],
             "moss_pipeline": pipeline.PIPELINE_MOSS,
             "cohere_pipeline": pipeline.PIPELINE_COHERE,
+            "diarization_pipelines": [pipeline.PIPELINE_LOCAL, pipeline.PIPELINE_COHERE],
+            "diarization_backends": [
+                {"key": diarization.BACKEND_NEMOTRON, "label": "Nemotron 3 Diarization (default · open · up to 8 speakers)"},
+                {"key": diarization.BACKEND_PYANNOTE, "label": "Pyannote Community 1 (requires gated HF token)"},
+            ],
+            "default_diarization_backend": diarization.DEFAULT_BACKEND,
+            "voice_groups": voice_library.list_groups(runtime()),
             "cohere_transcript_modes": [
                 {"key": "verbatim", "label": "Verbatim (keeps fillers & repetitions)"},
                 {"key": "clean", "label": "Clean (removes fillers)"},
@@ -623,6 +635,19 @@ def install_dubbing_page(
     def plan(request: Request, body: dict = Body(...)):
         owner_of(request)
         return {"steps": plan_steps(handlers, body)}
+
+    @app.post(f"{API}/voice-identities/clear", include_in_schema=False)
+    @guarded
+    def clear_voice_identities(request: Request, body: dict = Body(default={})):
+        owner_of(request)
+        scope = diarization.normalize_scope(body.get("scope"))
+        cleared = diarization.clear_identity_bank(runtime(), scope)
+        return {
+            "scope": scope,
+            "cleared": cleared,
+            "message": f"Cleared persistent voice identity bank '{scope}'." if cleared
+            else f"No saved voices in identity bank '{scope}'.",
+        }
 
     ctx.runs = runs
     ctx.active_runs = active_runs

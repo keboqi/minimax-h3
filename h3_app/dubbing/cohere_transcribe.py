@@ -37,6 +37,9 @@ class _CohereBundleWorker(SingleBundleWorker):
         if not short():
             return
         tools.stop()
+        from . import diarization
+
+        diarization.stop()
         if not short():
             return
         audio_tools.stop()

@@ -143,7 +143,32 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
                   bool(body.get("rewrite", False)), bool(body.get("shorten_lines", False)),
                   bool(body.get("readings", False)), str(body.get("moss_backend") or ""),
                   str(body.get("moss_model") or "")]
-        if "cohere_vad" in body:
+        has_diar = any(
+            k in body
+            for k in (
+                "diarize_speakers",
+                "diarization_backend",
+                "separate_overlaps",
+                "match_voices",
+                "voice_group",
+                "identity_scope",
+                "min_speakers",
+                "max_speakers",
+            )
+        )
+        if has_diar:
+            values.append(bool(body.get("drama3_tags", True)))
+            values.append(str(body.get("cohere_transcript_mode") or "verbatim"))
+            values.append(bool(body.get("cohere_vad", True)))
+            values.append(bool(body.get("diarize_speakers", True)))
+            values.append(bool(body.get("separate_overlaps", False)))
+            values.append(bool(body.get("match_voices", False)))
+            values.append(str(body.get("voice_group") or ""))
+            values.append(str(body.get("identity_scope") or ""))
+            values.append(int(body.get("min_speakers") or 0))
+            values.append(int(body.get("max_speakers") or 0))
+            values.append(str(body.get("diarization_backend") or "nemotron"))
+        elif "cohere_vad" in body:
             values.append(bool(body.get("drama3_tags", True)))
             values.append(str(body.get("cohere_transcript_mode") or "verbatim"))
             values.append(bool(body["cohere_vad"]))
@@ -324,7 +349,10 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
             if any(line.get("dub", True) and not line.get("translation") for line in session.segments):
                 raise H3Error("Some lines have no new text. Translate or edit them in Review lines, then run Auto again.")
             settings = dict(body)
-            settings.setdefault("voice_mode", pipeline.default_voice_mode(session.data.get("pipeline")))
+            settings.setdefault("voice_mode", pipeline.default_voice_mode(
+                session.data.get("pipeline"),
+                diarized=pipeline.session_has_diarization(session),
+            ))
             if pipeline.same_language(session) and not session.data.get("rewrite"):
                 settings.setdefault("timing", pipeline.TIMING_MATCH)
             run.step, run.status = "dub", "Generating dub…"

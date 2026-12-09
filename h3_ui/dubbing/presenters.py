@@ -264,8 +264,12 @@ def source_card(path, *, probe=None) -> str:
 
 def plan_steps(*, separate: bool, separator_model: str, reuse: bool, transcription: str, translate: bool,
                translator: str, target_language: str, cloud_only: bool = False,
-               drama3_tags: bool = True) -> list[tuple[str, str, str]]:
+               drama3_tags: bool = True, diarize_speakers: bool = True,
+               diarization_backend: str = "nemotron",
+               separate_overlaps: bool = False, match_voices: bool = False) -> list[tuple[str, str, str]]:
     """The analysis steps as ``(key, title, detail)``; Workshop leaves the GPU's steps to Studio."""
+    from h3_app.dubbing import diarization
+
     steps = []
     if separate:
         steps.append((SEPARATION, "Separate vocals",
@@ -278,6 +282,14 @@ def plan_steps(*, separate: bool, separator_model: str, reuse: bool, transcripti
               pipeline.PIPELINE_GEMINI: "Gemini, telling speakers apart",
               pipeline.PIPELINE_MAI: "MAI Transcribe 2.5 on Azure, with speakers and word timing",
               pipeline.PIPELINE_MANUAL: "From the pasted reply"}.get(transcription, transcription)
+    if diarize_speakers and transcription in {pipeline.PIPELINE_LOCAL, pipeline.PIPELINE_COHERE}:
+        engine_name = diarization.backend_label(diarization_backend)
+        extras = [f"{engine_name} speakers & overlaps"]
+        if separate_overlaps:
+            extras.append("SR-CorrNet overlap separation")
+        if match_voices:
+            extras.append("WeSpeaker voice identity")
+        detail += " · " + " + ".join(extras)
     gemini_transcribe = transcription in {pipeline.PIPELINE_GEMINI, pipeline.PIPELINE_MANUAL}
     if drama3_tags and gemini_transcribe and (
             translate or target_language == pipeline.SAME_LANGUAGE):
@@ -300,7 +312,8 @@ def step_for_status(status: str) -> str | None:
         return SEPARATION
     if "translat" in text and "transcrib" not in text:
         return TRANSLATION
-    if any(word in text for word in ("transcrib", "speakers", "speech", "gemini", "align", "pasted")):
+    if any(word in text for word in ("transcrib", "speakers", "speech", "gemini", "align", "pasted",
+                                     "pyannote", "wespeaker", "diariz", "overlap")):
         return TRANSCRIPTION
     return None
 

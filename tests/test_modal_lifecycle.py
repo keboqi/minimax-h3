@@ -403,6 +403,7 @@ class ModalLifecycleTests(unittest.TestCase):
             "DUB_TOOLS_VENV": PurePosixPath("/opt/h3/dub-tools-venv"),
             "MOSS_PYTHON_VENV": PurePosixPath("/opt/h3/moss-python-venv"),
             "COHERE_TRANSCRIBE_VENV": PurePosixPath("/opt/h3/cohere-transcribe-venv"),
+            "DIARIZATION_VENV": PurePosixPath("/opt/h3/diarization-venv"),
             "LIP_SYNC_VENV": PurePosixPath("/opt/h3/lip-sync-venv"),
             "KANDINSKY_IMAGESR_VENV": PurePosixPath("/opt/h3/kandinsky-imagesr-venv"),
             "UNLIMITED_SVG_VENV": PurePosixPath("/opt/h3/unlimited-svg-venv"),
@@ -434,6 +435,7 @@ class ModalLifecycleTests(unittest.TestCase):
             self.assertEqual(env["H3_PODCAST_HARU_VENV"], "/opt/h3/vllm-omni-venv")
             self.assertEqual(env["H3_PODCAST_HARU_DATA"], "/data/haru-serving")
             self.assertEqual(env["H3_COHERE_TRANSCRIBE_VENV"], "/opt/h3/cohere-transcribe-venv")
+            self.assertEqual(env["H3_DIARIZATION_VENV"], "/opt/h3/diarization-venv")
             self.assertEqual(env["H3_VIDU_S3_VENV"], "/opt/h3/vidu-s3-venv")
 
 

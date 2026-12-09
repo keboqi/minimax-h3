@@ -1,0 +1,1417 @@
+"""Optional Pyannote speaker diarization + WeSpeaker voice identity + overlap separation.
+
+Helps transcribe-only ASR engines (Qwen3-ASR and Cohere Transcribe 2.0) detect who speaks
+when, detect overlapping speech, optionally separate overlapping voices with SR-CorrNet +
+WeSpeaker stem matching, and maintain persistent voice identity across scenes (including
+matching against registered character voices in the shared Voice Library).
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from itertools import permutations
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+import threading
+import time
+from typing import Any, Callable
+
+from h3_app import audio_tools
+from h3_app.errors import H3Error
+from h3_app.jobs import JobCancelled, check_cancelled
+from h3_app.workers import env as worker_env
+from h3_app.workers.resident import ResidentWorker, WorkerSlot
+from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_requirements import (
+    DIARIZATION_READY_MARKER as READY_MARKER,
+    diarization_fingerprint as fingerprint,
+    diarization_install_commands as install_commands,
+)
+
+from . import diarization_worker as layout, nemotron, segments as segment_tools, tools, tools_worker
+from .pcm import FITTED_AUDIO_RATE as RATE, read_slice, write_wav
+
+LOG = logging.getLogger(__name__)
+LABEL = "Speaker diarization & WeSpeaker"
+FAMILY = tools.FAMILY_ANALYZE
+WORKER = Path(__file__).with_name("diarization_worker.py")
+BACKEND_NEMOTRON = layout.BACKEND_NEMOTRON
+BACKEND_PYANNOTE = layout.BACKEND_PYANNOTE
+BACKENDS = layout.BACKENDS
+DEFAULT_BACKEND = layout.DEFAULT_BACKEND
+BACKEND_LABELS = {
+    BACKEND_NEMOTRON: "Nemotron 3 Diarization",
+    BACKEND_PYANNOTE: "Pyannote Community 1",
+}
+LOAD_HEADROOM_MIB = 3 * 1024
+REVISION = 2
+
+
+def normalize_backend(value: str | None) -> str:
+    return layout.normalize_backend(value)
+
+
+def backend_label(value: str | None) -> str:
+    return BACKEND_LABELS[normalize_backend(value)]
+
+# Cosine similarity thresholds for WeSpeaker (L2-normalized 256-dim ResNet34-LM embeddings).
+DEFAULT_MATCH_THRESHOLD = 0.55
+STEM_MATCH_MIN_SIM = 0.35
+STEM_MATCH_MARGIN = 0.06
+MAX_SNAP_GAP = 0.75
+MAX_LINE_CHARS = 90
+OVERLAP_CONTEXT = 1.0
+OVERLAP_MAX_WINDOW = 8.0
+OVERLAP_MIN_WINDOW = 1.0
+OVERLAP_WINDOW_BATCH = 3
+VOICE_GROUP_ALL = ""
+DEFAULT_IDENTITY_SCOPE = "default"
+
+_SLOT = WorkerSlot()
+_BANK_LOCK = threading.Lock()
+_SAFE_SCOPE_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+@dataclass(frozen=True, order=True)
+class OverlapWindow:
+    start: float
+    end: float
+    speakers: tuple[str, ...]
+    core_spans: tuple[tuple[float, float], ...]
+
+
+# ---------------------------------------------------------------------------
+# Worker lifecycle
+# ---------------------------------------------------------------------------
+
+
+def log_dir(runtime) -> Path:
+    path = Path(os.getenv("H3_DIARIZATION_LOG_DIR") or runtime.output_dir / "diarization")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def models_dir(runtime) -> Path:
+    return (runtime.comfy_dir / "models").resolve()
+
+
+def prepare(runtime, log: Path, *, report=None) -> Path:
+    venv = Path(os.getenv("H3_DIARIZATION_VENV") or runtime.script_dir / "h3" / "diarization-venv")
+    return worker_env.prepare_venv(
+        venv,
+        log,
+        name="Pyannote & WeSpeaker",
+        label=LABEL,
+        fingerprint=fingerprint(),
+        ready_marker=READY_MARKER,
+        install_commands=install_commands,
+        timeout=2400,
+        report=report,
+    )
+
+
+def stop() -> bool:
+    """Exit the resident diarization worker; returns True if one was running."""
+    return _SLOT.stop()
+
+
+def release_for_job(family: str) -> None:
+    """Other GPU job families reclaim VRAM by stopping the diarization worker."""
+    if family not in {FAMILY, tools.FAMILY_ANALYZE, "cohere_transcribe"}:
+        stop()
+
+
+def _make_room(worker, free_gpu) -> None:
+    from h3_app.gpu_runtime import gpu_memory, release_idle_servers
+
+    def short() -> bool:
+        memory = gpu_memory()
+        return memory is not None and memory[0] < LOAD_HEADROOM_MIB
+
+    if not short():
+        return
+    tools.stop()
+    if not short():
+        return
+    audio_tools.stop()
+    from . import cohere_transcribe
+
+    cohere_transcribe.stop()
+    if not short():
+        return
+    if free_gpu is not None:
+        free_gpu()
+    if short():
+        release_idle_servers()
+
+
+def run(
+    op: str,
+    payload: dict[str, Any],
+    runtime,
+    *,
+    free_gpu,
+    hf_token: str | None = None,
+    report: Callable[[str], None] = lambda _message: None,
+) -> dict[str, Any]:
+    """Send one request to the resident Pyannote + WeSpeaker worker."""
+    if is_cpu_only():
+        raise H3Error(CPU_ONLY_MESSAGE)
+    from h3_app.gpu_runtime import persist_caches
+    from h3_app.jobs import JOBS
+
+    JOBS.add_gpu_claim_hook(release_for_job)
+    with _SLOT.lock:
+        logs = log_dir(runtime)
+        if _SLOT.running() is None:
+            python = prepare(runtime, logs / f"setup_{time.strftime('%Y%m%d-%H%M%S')}.log", report=report)
+            models = models_dir(runtime)
+            env = {
+                "HF_HOME": str(layout.models_root(models) / "hf"),
+                "HF_XET_HIGH_PERFORMANCE": "1",
+                **({"HF_TOKEN": hf_token} if hf_token else {}),
+            }
+            _SLOT.worker = ResidentWorker(
+                python,
+                WORKER,
+                models,
+                logs / f"worker_{time.strftime('%Y%m%d-%H%M%S')}.log",
+                env=env,
+                label=LABEL,
+            )
+        worker = _SLOT.worker
+
+        def make_room_and_request():
+            report("Making GPU room for speaker diarization")
+            _make_room(worker, free_gpu)
+            backend = normalize_backend(payload.get("backend"))
+            step = {
+                "diarize": f"Detecting speakers and overlaps with {backend_label(backend)}",
+                "embed_clips": "Extracting WeSpeaker voice embeddings",
+            }.get(op, op)
+            report(step)
+            print(f"[{LABEL}] {step}; worker log: {worker.log_path}", flush=True)
+
+            def worker_progress(message: str) -> None:
+                print(f"[{LABEL}] {message}", flush=True)
+                report(message)
+
+            request = {"op": op, **payload}
+            if hf_token and "hf_token" not in request:
+                request["hf_token"] = hf_token
+            return worker.request(request, runtime.generation_timeout, report=worker_progress)
+
+        reply = _SLOT.reaping(worker, make_room_and_request)
+    persist_caches()
+    return reply
+
+
+def diarize(
+    runtime,
+    audio: str | Path,
+    *,
+    backend: str = DEFAULT_BACKEND,
+    min_speakers: int = 0,
+    max_speakers: int = 0,
+    extract_embeddings: bool = True,
+    free_gpu,
+    hf_token: str | None = None,
+    report: Callable[[str], None] = lambda _message: None,
+) -> dict[str, Any]:
+    src = Path(audio)
+    if not src.is_file():
+        raise H3Error(f"Audio file not found for diarization: {src}")
+    resolved_backend = normalize_backend(backend)
+    return run(
+        "diarize",
+        {
+            "audio": str(src.resolve()),
+            "backend": resolved_backend,
+            "min_speakers": max(0, int(min_speakers or 0)),
+            "max_speakers": max(0, int(max_speakers or 0)),
+            "extract_embeddings": bool(extract_embeddings),
+        },
+        runtime,
+        free_gpu=free_gpu,
+        hf_token=hf_token,
+        report=report,
+    )
+
+
+def embed_clips(
+    runtime,
+    clips: list[str | Path | dict[str, Any]],
+    *,
+    free_gpu,
+    hf_token: str | None = None,
+    report: Callable[[str], None] = lambda _message: None,
+) -> dict[str, Any]:
+    if not clips:
+        return {"embeddings": [], "model": layout.wespeaker_model_id()}
+    normalized = [
+        clip if isinstance(clip, dict) else str(Path(clip).resolve())
+        for clip in clips
+    ]
+    return run(
+        "embed_clips",
+        {"clips": normalized},
+        runtime,
+        free_gpu=free_gpu,
+        hf_token=hf_token,
+        report=report,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure math, speaker attribution, and line building
+# ---------------------------------------------------------------------------
+
+
+def cosine_similarity(a: list[float] | None, b: list[float] | None) -> float:
+    if not a or not b or len(a) != len(b):
+        return -1.0
+    dot = sum(float(x) * float(y) for x, y in zip(a, b))
+    na = math.sqrt(sum(float(x) * float(x) for x in a))
+    nb = math.sqrt(sum(float(y) * float(y) for y in b))
+    if na <= 1e-12 or nb <= 1e-12:
+        return -1.0
+    return max(-1.0, min(1.0, dot / (na * nb)))
+
+
+def l2_normalize(vec: list[float]) -> list[float] | None:
+    norm = math.sqrt(sum(float(x) * float(x) for x in vec))
+    if not math.isfinite(norm) or norm <= 1e-12:
+        return None
+    return [float(x) / norm for x in vec]
+
+
+def optimal_bipartite_match(
+    cluster_embeddings: dict[str, list[float]],
+    target_embeddings: dict[str, list[float]],
+    *,
+    threshold: float = DEFAULT_MATCH_THRESHOLD,
+) -> dict[str, tuple[str, float]]:
+    """Optimal 1-to-1 cosine similarity matching between clusters and targets."""
+    clusters = [k for k, v in cluster_embeddings.items() if v]
+    targets = [k for k, v in target_embeddings.items() if v]
+    if not clusters or not targets:
+        return {}
+    try:
+        import numpy as np
+        from scipy.optimize import linear_sum_assignment
+
+        matrix = np.zeros((len(clusters), len(targets)), dtype=np.float64)
+        for i, ck in enumerate(clusters):
+            for j, tk in enumerate(targets):
+                matrix[i, j] = cosine_similarity(cluster_embeddings[ck], target_embeddings[tk])
+        row_ind, col_ind = linear_sum_assignment(-matrix)
+        matched: dict[str, tuple[str, float]] = {}
+        for r, c in zip(row_ind, col_ind):
+            score = float(matrix[r, c])
+            if score >= threshold:
+                matched[clusters[r]] = (targets[c], score)
+        return matched
+    except Exception:
+        # Pure-Python greedy fallback sorted by descending similarity.
+        pairs = sorted(
+            (
+                (cosine_similarity(cluster_embeddings[ck], target_embeddings[tk]), ck, tk)
+                for ck in clusters
+                for tk in targets
+            ),
+            reverse=True,
+        )
+        used_c: set[str] = set()
+        used_t: set[str] = set()
+        matched = {}
+        for score, ck, tk in pairs:
+            if score < threshold:
+                break
+            if ck in used_c or tk in used_t:
+                continue
+            used_c.add(ck)
+            used_t.add(tk)
+            matched[ck] = (tk, float(score))
+        return matched
+
+
+def canonicalize_diarization(raw: dict[str, Any]) -> dict[str, Any]:
+    """Map raw Pyannote labels (SPEAKER_00, ...) to ordered ``speaker1``, ``speaker2``, ..."""
+    turns = layout.normalize_turns(list(raw.get("turns") or ()), duration=float(raw.get("duration") or 0.0))
+    excl = layout.normalize_turns(list(raw.get("exclusive_turns") or ()), duration=float(raw.get("duration") or 0.0))
+    if not excl and turns:
+        excl = layout.derive_exclusive_turns(turns)
+
+    raw_order = list(dict.fromkeys(t["speaker"] for t in turns))
+    for t in excl:
+        if t["speaker"] not in raw_order:
+            raw_order.append(t["speaker"])
+    label_map = {old: f"speaker{idx}" for idx, old in enumerate(raw_order, 1)}
+
+    mapped_turns = [{**t, "speaker": label_map[t["speaker"]]} for t in turns]
+    mapped_excl = [{**t, "speaker": label_map[t["speaker"]]} for t in excl]
+    overlaps = layout.detect_overlaps(mapped_turns)
+    activity = layout.speaker_activity(mapped_turns)
+    raw_embs = raw.get("embeddings") if isinstance(raw.get("embeddings"), dict) else {}
+    embeddings = {
+        label_map[old]: vec
+        for old, vec in raw_embs.items()
+        if old in label_map and isinstance(vec, list) and vec
+    }
+    backend = normalize_backend(raw.get("backend"))
+    return {
+        "backend": backend,
+        "turns": mapped_turns,
+        "exclusive_turns": mapped_excl,
+        "overlaps": overlaps,
+        "activity": activity,
+        "embeddings": embeddings,
+        "embedding_model": str(raw.get("embedding_model") or layout.wespeaker_model_id()),
+        "diarization_model": str(raw.get("diarization_model") or layout.diarization_model_id(backend=backend)),
+        "duration": float(raw.get("duration") or 0.0),
+    }
+
+
+def remap_diarization(diar: dict[str, Any], mapping: dict[str, str]) -> dict[str, Any]:
+    """Apply a cluster-to-final-speaker mapping across turns, overlaps, activity, and embeddings."""
+    def name(spk: str) -> str:
+        return mapping.get(spk, spk)
+
+    turns = [{**t, "speaker": name(t["speaker"])} for t in (diar.get("turns") or ())]
+    excl = [{**t, "speaker": name(t["speaker"])} for t in (diar.get("exclusive_turns") or ())]
+    overlaps = layout.detect_overlaps(turns)
+    activity = layout.speaker_activity(turns)
+    embeddings = {}
+    for old, vec in (diar.get("embeddings") or {}).items():
+        embeddings[name(old)] = vec
+    return {
+        **diar,
+        "turns": turns,
+        "exclusive_turns": excl,
+        "overlaps": overlaps,
+        "activity": activity,
+        "embeddings": embeddings,
+    }
+
+
+def _best_speaker_for_span(
+    start: float,
+    end: float,
+    turns: list[dict[str, Any]],
+    *,
+    max_snap_gap: float = MAX_SNAP_GAP,
+) -> str | None:
+    if not turns:
+        return None
+    eff_end = max(end, start + 0.01)
+    overlaps: dict[str, float] = defaultdict(float)
+    for turn in turns:
+        t_start, t_end = float(turn["start"]), float(turn["end"])
+        if t_end <= start or t_start >= eff_end:
+            continue
+        ov = min(eff_end, t_end) - max(start, t_start)
+        if ov > 0:
+            overlaps[turn["speaker"]] += ov
+    if overlaps:
+        return max(overlaps.items(), key=lambda item: (item[1], -len(item[0])))[0]
+
+    # Nearest turn within snap tolerance.
+    mid = 0.5 * (start + eff_end)
+    best_dist = max_snap_gap + 1e-6
+    best_spk = None
+    for turn in turns:
+        t_start, t_end = float(turn["start"]), float(turn["end"])
+        dist = 0.0 if t_start <= mid <= t_end else min(abs(mid - t_start), abs(mid - t_end))
+        if dist < best_dist:
+            best_dist = dist
+            best_spk = turn["speaker"]
+    return best_spk
+
+
+def attribute_words(
+    words: list[dict[str, Any]],
+    turns: list[dict[str, Any]],
+    exclusive_turns: list[dict[str, Any]] | None = None,
+    *,
+    max_snap_gap: float = MAX_SNAP_GAP,
+) -> list[dict[str, Any]]:
+    """Assign each ASR word timestamp to its Pyannote speaker."""
+    if not words:
+        return []
+    primary = exclusive_turns or turns
+    default_speaker = turns[0]["speaker"] if turns else segment_tools.DEFAULT_SPEAKER
+    last_speaker = default_speaker
+    attributed: list[dict[str, Any]] = []
+    for raw in words:
+        text = str(raw.get("text") or "").strip()
+        if not text:
+            continue
+        start = round(float(raw["start"]), 3)
+        end = round(max(start, float(raw["end"])), 3)
+        spk = _best_speaker_for_span(start, end, primary, max_snap_gap=0.0)
+        if spk is None and primary is not turns:
+            spk = _best_speaker_for_span(start, end, turns, max_snap_gap=0.0)
+        if spk is None:
+            spk = _best_speaker_for_span(start, end, primary, max_snap_gap=max_snap_gap)
+        if spk is None and primary is not turns:
+            spk = _best_speaker_for_span(start, end, turns, max_snap_gap=max_snap_gap)
+        if spk is None:
+            spk = last_speaker
+        last_speaker = spk
+        attributed.append({"text": text, "start": start, "end": end, "speaker": spk})
+    return attributed
+
+
+def attribute_segments(
+    segments: list[dict[str, Any]],
+    turns: list[dict[str, Any]],
+    exclusive_turns: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Fallback speaker attribution when ASR returned segments without word timestamps."""
+    primary = exclusive_turns or turns
+    default_speaker = turns[0]["speaker"] if turns else segment_tools.DEFAULT_SPEAKER
+    last_speaker = default_speaker
+    out: list[dict[str, Any]] = []
+    for seg in segments:
+        start = float(seg["start"])
+        end = float(seg["end"])
+        spk = (
+            _best_speaker_for_span(start, end, primary, max_snap_gap=0.0)
+            or _best_speaker_for_span(start, end, turns, max_snap_gap=MAX_SNAP_GAP)
+            or last_speaker
+        )
+        last_speaker = spk
+        out.append({**seg, "speaker": spk})
+    return segment_tools.normalize(out)
+
+
+def _intervening_solo_turn(
+    speaker: str,
+    prev_end: float,
+    next_start: float,
+    all_words: list[dict[str, Any]],
+) -> bool:
+    """Whether another speaker spoke strictly between ``prev_end`` and ``next_start``."""
+    if next_start <= prev_end + 0.05:
+        return False
+    return any(
+        w["speaker"] != speaker and w["start"] >= prev_end - 0.05 and w["end"] <= next_start + 0.05
+        for w in all_words
+    )
+
+
+def words_to_speaker_lines(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build readable per-speaker lines while preserving simultaneous overlapping speakers."""
+    if not words:
+        return []
+    by_speaker: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for word in sorted(words, key=lambda w: (float(w["start"]), float(w["end"]))):
+        by_speaker[str(word["speaker"])].append(word)
+
+    lines: list[dict[str, Any]] = []
+    for speaker, spk_words in by_speaker.items():
+        current: list[dict[str, Any]] = []
+
+        def close() -> None:
+            if not current:
+                return
+            text = nemotron.join_words([w["text"] for w in current])
+            if text:
+                lines.append({
+                    "start": round(float(current[0]["start"]), 3),
+                    "end": round(max(float(current[-1]["end"]), float(current[0]["start"]) + segment_tools.MIN_SEGMENT_SECONDS), 3),
+                    "speaker": speaker,
+                    "source": text,
+                })
+            current.clear()
+
+        for word in spk_words:
+            if current:
+                last = current[-1]
+                span = float(word["end"]) - float(current[0]["start"])
+                gap = float(word["start"]) - float(last["end"])
+                prospective = nemotron.join_words([*(w["text"] for w in current), word["text"]])
+                if (
+                    gap > nemotron.LINE_PAUSE
+                    or span > nemotron.LINE_MAX
+                    or len(prospective) > MAX_LINE_CHARS
+                    or (nemotron.SENTENCE_END.search(last["text"]) and float(last["end"]) - float(current[0]["start"]) >= nemotron.SENTENCE_MIN)
+                    or _intervening_solo_turn(speaker, float(last["end"]), float(word["start"]), words)
+                ):
+                    close()
+            current.append(word)
+        close()
+    return segment_tools.normalize(lines)
+
+
+# ---------------------------------------------------------------------------
+# WeSpeaker voice cache, registered character matching, and persistent bank
+# ---------------------------------------------------------------------------
+
+
+def _workspace_dubbing_dir(runtime) -> Path:
+    workspace = os.getenv("H3_WORKSPACE_DIR")
+    base = Path(workspace) if workspace else Path(runtime.outputs_dir) / ".h3-workspace"
+    folder = base.resolve() / "dubbing"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _embedding_cache_path(runtime) -> Path:
+    return _workspace_dubbing_dir(runtime) / "wespeaker-cache.json"
+
+
+def _identity_bank_dir(runtime) -> Path:
+    folder = _workspace_dubbing_dir(runtime) / "voice_identities"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def normalize_scope(scope: str | None) -> str:
+    cleaned = _SAFE_SCOPE_RE.sub("-", str(scope or "").strip()).strip(".-").lower()
+    return cleaned[:64] or DEFAULT_IDENTITY_SCOPE
+
+
+def identity_bank_path(runtime, scope: str | None = None) -> Path:
+    return _identity_bank_dir(runtime) / f"{normalize_scope(scope)}.json"
+
+
+def load_identity_bank(runtime, scope: str | None = None) -> dict[str, Any]:
+    path = identity_bank_path(runtime, scope)
+    if not path.is_file():
+        return {
+            "scope": normalize_scope(scope),
+            "model": layout.wespeaker_model_id(),
+            "next_index": 1,
+            "identities": {},
+        }
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("identities"), dict):
+            return {
+                "scope": normalize_scope(scope),
+                "model": str(data.get("model") or layout.wespeaker_model_id()),
+                "next_index": max(1, int(data.get("next_index") or 1)),
+                "identities": dict(data["identities"]),
+            }
+    except (OSError, ValueError, TypeError):
+        pass
+    return {
+        "scope": normalize_scope(scope),
+        "model": layout.wespeaker_model_id(),
+        "next_index": 1,
+        "identities": {},
+    }
+
+
+def save_identity_bank(runtime, bank: dict[str, Any], scope: str | None = None) -> Path:
+    path = identity_bank_path(runtime, scope or bank.get("scope"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(bank, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def clear_identity_bank(runtime, scope: str | None = None) -> bool:
+    """Remove all enrolled cross-scene voiceprints for ``scope``."""
+    with _BANK_LOCK:
+        path = identity_bank_path(runtime, scope)
+        if path.is_file():
+            path.unlink()
+            return True
+        return False
+
+
+def list_identity_scopes(runtime) -> list[dict[str, Any]]:
+    folder = _identity_bank_dir(runtime)
+    scopes: list[dict[str, Any]] = []
+    for path in sorted(folder.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            identities = data.get("identities") if isinstance(data, dict) else {}
+            scopes.append({
+                "scope": path.stem,
+                "speakers": len(identities) if isinstance(identities, dict) else 0,
+                "model": str(data.get("model") or "") if isinstance(data, dict) else "",
+            })
+        except (OSError, ValueError, TypeError):
+            continue
+    return scopes
+
+
+def _load_embedding_cache(runtime) -> dict[str, dict[str, Any]]:
+    path = _embedding_cache_path(runtime)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_embedding_cache(runtime, cache: dict[str, dict[str, Any]]) -> None:
+    path = _embedding_cache_path(runtime)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def registered_voice_embeddings(
+    runtime,
+    *,
+    voice_group: str = VOICE_GROUP_ALL,
+    embedding_model: str = "",
+    free_gpu,
+    hf_token: str | None = None,
+    report: Callable[[str], None] = lambda _message: None,
+) -> dict[str, dict[str, Any]]:
+    """Return ``{preset.key: {"name", "group", "key", "embedding"}}`` for registered character voices."""
+    from h3_app.audio import speakers as voice_lib
+
+    model_id = embedding_model or layout.wespeaker_model_id()
+    groups = (
+        [voice_group]
+        if voice_group and voice_group.lower() != "all"
+        else voice_lib.list_groups(runtime)
+    )
+    presets = []
+    for grp in groups:
+        try:
+            presets.extend(voice_lib.list_speakers(runtime, grp))
+        except Exception:
+            continue
+    if not presets:
+        return {}
+
+    cache = _load_embedding_cache(runtime)
+    pending_presets = []
+    pending_keys = []
+    result: dict[str, dict[str, Any]] = {}
+
+    for preset in presets:
+        try:
+            stat = preset.audio.stat()
+        except OSError:
+            continue
+        cache_key = f"{preset.audio.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{model_id}"
+        cached = cache.get(cache_key)
+        if isinstance(cached, dict) and isinstance(cached.get("embedding"), list) and cached["embedding"]:
+            result[preset.key] = {
+                "name": preset.name,
+                "group": preset.group,
+                "key": preset.key,
+                "embedding": cached["embedding"],
+            }
+        else:
+            pending_presets.append(preset)
+            pending_keys.append(cache_key)
+
+    if pending_presets:
+        reply = embed_clips(
+            runtime,
+            [p.audio for p in pending_presets],
+            free_gpu=free_gpu,
+            hf_token=hf_token,
+            report=report,
+        )
+        embs = list(reply.get("embeddings") or ())
+        updated = False
+        for preset, cache_key, vec in zip(pending_presets, pending_keys, embs):
+            if isinstance(vec, list) and vec:
+                cache[cache_key] = {"embedding": vec, "updated": time.time()}
+                result[preset.key] = {
+                    "name": preset.name,
+                    "group": preset.group,
+                    "key": preset.key,
+                    "embedding": vec,
+                }
+                updated = True
+        if updated:
+            _save_embedding_cache(runtime, cache)
+
+    return result
+
+
+def resolve_speaker_identities(
+    cluster_embeddings: dict[str, list[float]],
+    *,
+    all_clusters: list[str] | None = None,
+    registered_voices: dict[str, dict[str, Any]] | None = None,
+    bank: dict[str, Any] | None = None,
+    embedding_model: str = "",
+    threshold: float = DEFAULT_MATCH_THRESHOLD,
+    enroll_unmatched: bool = True,
+) -> tuple[dict[str, str], dict[str, str], dict[str, dict[str, Any]], dict[str, Any] | None]:
+    """Match diarized clusters against registered character voices, then the persistent scene bank.
+
+    Returns ``(label_map, descriptions, matched_voices, updated_bank)``.
+    """
+    model_id = embedding_model or layout.wespeaker_model_id()
+    label_map: dict[str, str] = {}
+    descriptions: dict[str, str] = {}
+    matched_voices: dict[str, dict[str, Any]] = {}
+    used_names: set[str] = set()
+
+    # 1. Match against registered character voices from the Voice Library.
+    reg = registered_voices or {}
+    if reg and cluster_embeddings:
+        reg_embs = {key: entry["embedding"] for key, entry in reg.items() if entry.get("embedding")}
+        reg_matches = optimal_bipartite_match(cluster_embeddings, reg_embs, threshold=threshold)
+        for cluster, (preset_key, score) in reg_matches.items():
+            entry = reg[preset_key]
+            candidate = segment_tools.speaker_id(entry["name"])
+            if candidate in used_names:
+                candidate = segment_tools.speaker_id(f"{entry['name']} ({entry['group']})")
+            used_names.add(candidate)
+            label_map[cluster] = candidate
+            pct = int(round(score * 100))
+            descriptions[candidate] = f"Matched voice: {entry['name']} ({pct}%)"
+            matched_voices[candidate] = {
+                "name": entry["name"],
+                "preset_key": preset_key,
+                "group": entry.get("group", "Global"),
+                "score": round(score, 3),
+                "source": "registered",
+            }
+
+    # 2. Match remaining speakers against persistent cross-scene voicebank.
+    updated_bank = None
+    if bank is not None:
+        updated_bank = {
+            "scope": str(bank.get("scope") or DEFAULT_IDENTITY_SCOPE),
+            "model": model_id,
+            "next_index": max(1, int(bank.get("next_index") or 1)),
+            "identities": {
+                k: dict(v)
+                for k, v in (bank.get("identities") or {}).items()
+                if isinstance(v, dict) and isinstance(v.get("embedding"), list)
+            },
+        }
+        same_model = str(bank.get("model") or model_id) == model_id
+        remaining = {
+            cluster: vec
+            for cluster, vec in cluster_embeddings.items()
+            if cluster not in label_map and vec
+        }
+        if same_model and remaining and updated_bank["identities"]:
+            bank_embs = {
+                spk: entry["embedding"]
+                for spk, entry in updated_bank["identities"].items()
+                if spk not in used_names and entry.get("embedding")
+            }
+            bank_matches = optimal_bipartite_match(remaining, bank_embs, threshold=threshold)
+            for cluster, (persistent_id, score) in bank_matches.items():
+                used_names.add(persistent_id)
+                label_map[cluster] = persistent_id
+                entry = updated_bank["identities"][persistent_id]
+                scenes = int(entry.get("scenes") or 1)
+                weight = float(min(scenes, 5))
+                old_vec = entry["embedding"]
+                new_vec = remaining[cluster]
+                if len(old_vec) == len(new_vec):
+                    blended = l2_normalize([
+                        (float(o) * weight + float(n)) / (weight + 1.0)
+                        for o, n in zip(old_vec, new_vec)
+                    ])
+                    if blended:
+                        entry["embedding"] = blended
+                entry["scenes"] = scenes + 1
+                entry["updated"] = time.time()
+                pct = int(round(score * 100))
+                descriptions[persistent_id] = f"Persistent voice ({pct}% · {entry['scenes']} scenes)"
+                matched_voices[persistent_id] = {
+                    "name": persistent_id,
+                    "score": round(score, 3),
+                    "scenes": entry["scenes"],
+                    "source": "persistent",
+                }
+
+        # 3. Enroll brand-new speakers into the persistent bank with stable next IDs.
+        if enroll_unmatched:
+            for cluster, vec in remaining.items():
+                if cluster in label_map:
+                    continue
+                while True:
+                    new_id = f"speaker{updated_bank['next_index']}"
+                    updated_bank["next_index"] += 1
+                    if new_id not in used_names and new_id not in updated_bank["identities"]:
+                        break
+                used_names.add(new_id)
+                label_map[cluster] = new_id
+                updated_bank["identities"][new_id] = {
+                    "embedding": list(vec),
+                    "scenes": 1,
+                    "updated": time.time(),
+                }
+                descriptions[new_id] = "New persistent voice enrolled"
+
+    # 4. Ensure any unembedded cluster cannot collide with an already-assigned target ID.
+    fallback_idx = (updated_bank["next_index"] if updated_bank else 1)
+    for cluster in all_clusters or list(cluster_embeddings):
+        if cluster in label_map:
+            continue
+        if cluster not in used_names:
+            label_map[cluster] = cluster
+            used_names.add(cluster)
+            continue
+        while True:
+            candidate = f"speaker{fallback_idx}"
+            fallback_idx += 1
+            if candidate not in used_names and (updated_bank is None or candidate not in updated_bank["identities"]):
+                break
+        label_map[cluster] = candidate
+        used_names.add(candidate)
+
+    return label_map, descriptions, matched_voices, updated_bank
+
+
+# ---------------------------------------------------------------------------
+# Overlap speech separation (SR-CorrNet + WeSpeaker stem matching + ASR)
+# ---------------------------------------------------------------------------
+
+
+def overlap_windows_for(
+    overlaps: list[dict[str, Any]],
+    activity: dict[str, list[list[float]]],
+    duration: float,
+) -> list[OverlapWindow]:
+    """Expand Pyannote overlap intervals with clean context without introducing extra speakers."""
+    if not overlaps or not math.isfinite(duration) or duration <= 0:
+        return []
+    grouped: dict[tuple[str, ...], list[tuple[float, float, float, float]]] = defaultdict(list)
+    for ov in overlaps:
+        speakers = tuple(sorted(set(ov.get("speakers") or ())))
+        if len(speakers) not in tools_worker.OVERLAP_MODELS:
+            continue
+        ov_start, ov_end = float(ov["start"]), float(ov["end"])
+        if ov_end - ov_start < layout.MIN_OVERLAP_SECONDS:
+            continue
+        outsiders = [
+            (float(span[0]), float(span[1]))
+            for spk, spans in activity.items()
+            if spk not in speakers
+            for span in spans
+        ]
+        if any(s < ov_end and e > ov_start for s, e in outsiders):
+            continue
+        left = max([0.0, ov_start - OVERLAP_CONTEXT, *(min(e, ov_start) for s, e in outsiders if s < ov_start)])
+        right = min([duration, ov_end + OVERLAP_CONTEXT, *(max(s, ov_end) for s, e in outsiders if e > ov_end)])
+        if right - left >= OVERLAP_MIN_WINDOW:
+            grouped[speakers].append((left, right, ov_start, ov_end))
+
+    windows: list[OverlapWindow] = []
+    for speakers, entries in grouped.items():
+        entries.sort()
+        merged_groups: list[tuple[float, float, list[tuple[float, float]]]] = []
+        for left, right, c_start, c_end in entries:
+            if merged_groups and left <= merged_groups[-1][1] and right - merged_groups[-1][0] <= OVERLAP_MAX_WINDOW:
+                prev_l, prev_r, cores = merged_groups[-1]
+                cores.append((c_start, c_end))
+                merged_groups[-1] = (prev_l, max(prev_r, right), cores)
+            else:
+                merged_groups.append((left, right, [(c_start, c_end)]))
+        for left, right, cores in merged_groups:
+            if right - left <= OVERLAP_MAX_WINDOW:
+                windows.append(OverlapWindow(round(left, 3), round(right, 3), speakers, tuple(sorted(cores))))
+            else:
+                # Split long overlap spans into <= OVERLAP_MAX_WINDOW chunks centered on core spans.
+                cursor = left
+                while cursor < right:
+                    stop = min(right, cursor + OVERLAP_MAX_WINDOW)
+                    sub_cores = tuple(
+                        (max(cursor, cs), min(stop, ce))
+                        for cs, ce in cores
+                        if ce > cursor and cs < stop
+                    )
+                    if sub_cores and stop - cursor >= OVERLAP_MIN_WINDOW:
+                        windows.append(OverlapWindow(round(cursor, 3), round(stop, 3), speakers, sub_cores))
+                    if stop >= right:
+                        break
+                    cursor = max(cursor + 1.0, stop - 2 * OVERLAP_CONTEXT)
+    return sorted(windows)
+
+
+def match_stems_to_speakers(
+    window_speakers: tuple[str, ...],
+    speaker_embeddings: dict[str, list[float]],
+    stem_embeddings: list[list[float] | None],
+    *,
+    min_similarity: float = STEM_MATCH_MIN_SIM,
+    min_margin: float = STEM_MATCH_MARGIN,
+) -> dict[str, int]:
+    """Match $N$ anonymous SR-CorrNet stems 1-to-1 to the $N$ speakers using WeSpeaker embeddings."""
+    n = len(window_speakers)
+    if n < 2 or len(stem_embeddings) != n:
+        return {}
+    if any(not speaker_embeddings.get(spk) for spk in window_speakers):
+        return {}
+    if any(not emb for emb in stem_embeddings):
+        return {}
+
+    sim = [
+        [cosine_similarity(stem_embeddings[i], speaker_embeddings[spk]) for spk in window_speakers]
+        for i in range(n)
+    ]
+    ranked = sorted(
+        (sum(sim[stem_idx][spk_idx] for stem_idx, spk_idx in enumerate(order)), order)
+        for order in permutations(range(n))
+    )
+    best_total, best_order = ranked[-1]
+    second_total = ranked[-2][0] if len(ranked) >= 2 else -1e9
+    if best_total - second_total < min_margin:
+        return {}
+
+    assignment: dict[str, int] = {}
+    for stem_idx, spk_idx in enumerate(best_order):
+        score = sim[stem_idx][spk_idx]
+        if score >= min_similarity:
+            assignment[window_speakers[spk_idx]] = stem_idx
+    return assignment if len(assignment) >= 2 else {}
+
+
+def _transcribe_separated_stems(
+    stem_paths: list[str],
+    *,
+    asr_engine: str,
+    language: str,
+    cohere_transcript_mode: str,
+    runtime,
+    free_gpu,
+    hf_token: str | None,
+    report: Callable[[str], None],
+) -> list[list[dict[str, Any]]]:
+    if not stem_paths:
+        return []
+    if asr_engine == "cohere":
+        from . import cohere_transcribe
+
+        out: list[list[dict[str, Any]]] = []
+        for path in stem_paths:
+            check_cancelled()
+            try:
+                reply = cohere_transcribe.transcribe(
+                    runtime,
+                    path,
+                    language=language,
+                    align_words=True,
+                    transcript_mode=cohere_transcript_mode,
+                    use_vad=False,
+                    free_gpu=free_gpu,
+                    hf_token=hf_token,
+                    report=report,
+                )
+                out.append(list(reply.get("words") or ()))
+            except JobCancelled:
+                raise
+            except Exception:
+                LOG.exception("Cohere transcription of isolated overlap stem failed")
+                out.append([])
+        return out
+
+    # Default: Qwen3-ASR + ForcedAligner stem batch.
+    reply = tools.run(
+        "transcribe_stems",
+        {"clips": stem_paths, "language": language},
+        runtime,
+        free_gpu=free_gpu,
+        hf_token=hf_token,
+        report=report,
+    )
+    return [list(items or ()) for items in (reply.get("words") or ())]
+
+
+def separate_and_transcribe_overlaps(
+    audio: Path,
+    base_words: list[dict[str, Any]],
+    diar: dict[str, Any],
+    *,
+    asr_engine: str,
+    language: str,
+    cohere_transcript_mode: str = "verbatim",
+    runtime,
+    free_gpu,
+    hf_token: str | None = None,
+    report: Callable[[str], None] = lambda _message: None,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Separate Pyannote-detected overlap windows via SR-CorrNet + WeSpeaker + ASR.
+
+    Returns ``(merged_words, separated_window_count, total_window_count)``.
+    """
+    duration = float(diar.get("duration") or 0.0)
+    overlaps = list(diar.get("overlaps") or ())
+    activity = dict(diar.get("activity") or {})
+    embeddings = dict(diar.get("embeddings") or {})
+
+    windows = overlap_windows_for(overlaps, activity, duration)
+    eligible = [
+        win for win in windows
+        if all(embeddings.get(spk) for spk in win.speakers)
+    ]
+    if not eligible:
+        return base_words, 0, len(windows)
+
+    separated_words: list[dict[str, Any]] = []
+    replaced_cores: list[tuple[float, float]] = []
+    separated_count = 0
+
+    with TemporaryDirectory(prefix="h3-diar-overlap-") as tmp:
+        scratch = Path(tmp)
+        by_count: dict[int, list[OverlapWindow]] = defaultdict(list)
+        for win in eligible:
+            by_count[len(win.speakers)].append(win)
+
+        for count, group in sorted(by_count.items()):
+            for first in range(0, len(group), OVERLAP_WINDOW_BATCH):
+                batch = group[first:first + OVERLAP_WINDOW_BATCH]
+                window_files: list[tuple[OverlapWindow, str]] = []
+                for idx, win in enumerate(batch):
+                    check_cancelled()
+                    try:
+                        samples = read_slice(audio, win.start, win.end)
+                        wav_path = write_wav(samples, RATE, scratch / f"ov-{count}-{first + idx}.wav")
+                        window_files.append((win, str(wav_path)))
+                    except Exception:
+                        LOG.exception("Could not slice audio for overlap separation window")
+                if not window_files:
+                    continue
+                try:
+                    report(f"Separating {len(window_files)} overlapping speech window(s) ({count} speakers)")
+                    sep_reply = tools.run(
+                        "separate_overlap",
+                        {"speaker_count": count, "windows": [path for _, path in window_files]},
+                        runtime,
+                        free_gpu=free_gpu,
+                        hf_token=hf_token,
+                        report=report,
+                    )
+                    stems_per_window = list(sep_reply.get("stems") or ())
+                except JobCancelled:
+                    raise
+                except Exception:
+                    LOG.exception("SR-CorrNet overlap separation failed; keeping mixed ASR words")
+                    continue
+
+                # Batch WeSpeaker embedding extraction across all separated stems in this batch.
+                valid_entries: list[tuple[OverlapWindow, list[str]]] = []
+                flat_stems: list[str] = []
+                for (win, _), stems in zip(window_files, stems_per_window):
+                    if stems and len(stems) == count:
+                        valid_entries.append((win, list(stems)))
+                        flat_stems.extend(stems)
+                if not valid_entries:
+                    continue
+
+                try:
+                    emb_reply = embed_clips(
+                        runtime,
+                        flat_stems,
+                        free_gpu=free_gpu,
+                        hf_token=hf_token,
+                        report=report,
+                    )
+                    flat_embs = list(emb_reply.get("embeddings") or ())
+                except JobCancelled:
+                    raise
+                except Exception:
+                    LOG.exception("WeSpeaker stem embedding failed; keeping mixed ASR words")
+                    continue
+
+                # Match stems to speakers and collect verified stems to transcribe.
+                cursor = 0
+                to_transcribe: list[tuple[OverlapWindow, str, str]] = []
+                matched_windows: set[OverlapWindow] = set()
+                for win, stems in valid_entries:
+                    win_embs = flat_embs[cursor:cursor + count]
+                    cursor += count
+                    assignment = match_stems_to_speakers(win.speakers, embeddings, win_embs)
+                    if not assignment:
+                        continue
+                    matched_windows.add(win)
+                    for speaker, stem_idx in assignment.items():
+                        to_transcribe.append((win, speaker, stems[stem_idx]))
+
+                if not to_transcribe:
+                    continue
+
+                try:
+                    transcribed = _transcribe_separated_stems(
+                        [path for _, _, path in to_transcribe],
+                        asr_engine=asr_engine,
+                        language=language,
+                        cohere_transcript_mode=cohere_transcript_mode,
+                        runtime=runtime,
+                        free_gpu=free_gpu,
+                        hf_token=hf_token,
+                        report=report,
+                    )
+                except JobCancelled:
+                    raise
+                except Exception:
+                    LOG.exception("Transcribing isolated overlap stems failed; keeping mixed ASR words")
+                    continue
+
+                win_new_words: dict[OverlapWindow, list[dict[str, Any]]] = defaultdict(list)
+                for (win, speaker, _), stem_words in zip(to_transcribe, transcribed):
+                    for w in stem_words:
+                        text = str(w.get("text") or "").strip()
+                        if not text:
+                            continue
+                        w_start = round(win.start + float(w["start"]), 3)
+                        w_end = round(min(win.end, win.start + float(w["end"])), 3)
+                        if w_end < w_start:
+                            w_end = w_start
+                        # Keep separated words that fall within the overlap core (with small margin).
+                        if any(w_end > cs - 0.15 and w_start < ce + 0.15 for cs, ce in win.core_spans):
+                            win_new_words[win].append({
+                                "text": text,
+                                "start": w_start,
+                                "end": w_end,
+                                "speaker": speaker,
+                            })
+
+                for win in matched_windows:
+                    found_for_win = win_new_words.get(win) or []
+                    # Require words from at least 2 speakers to replace the mixed overlap region.
+                    if len({w["speaker"] for w in found_for_win}) >= 2:
+                        separated_words.extend(found_for_win)
+                        replaced_cores.extend(win.core_spans)
+                        separated_count += 1
+
+    if not replaced_cores:
+        return base_words, 0, len(windows)
+
+    # Remove mixed-audio words whose midpoint falls inside a replaced overlap core.
+    kept = [
+        w for w in base_words
+        if not any(
+            cs - 0.05 <= 0.5 * (float(w["start"]) + float(w["end"])) <= ce + 0.05
+            for cs, ce in replaced_cores
+        )
+    ]
+    merged = sorted([*kept, *separated_words], key=lambda w: (float(w["start"]), float(w["end"]), str(w["speaker"])))
+    return merged, separated_count, len(windows)
+
+
+# ---------------------------------------------------------------------------
+# High-level orchestration for transcribe-only ASR models
+# ---------------------------------------------------------------------------
+
+
+def apply_diarization_and_identity(
+    audio: str | Path,
+    transcript: dict[str, Any],
+    *,
+    asr_engine: str,
+    language: str = "",
+    cohere_transcript_mode: str = "verbatim",
+    backend: str = DEFAULT_BACKEND,
+    separate_overlaps: bool = False,
+    match_voices: bool = False,
+    voice_group: str = VOICE_GROUP_ALL,
+    identity_scope: str = "",
+    min_speakers: int = 0,
+    max_speakers: int = 0,
+    match_threshold: float = DEFAULT_MATCH_THRESHOLD,
+    runtime,
+    free_gpu,
+    hf_token: str | None = None,
+    report: Callable[[str], None] = lambda _message: None,
+) -> dict[str, Any]:
+    """Run speaker diarization (Nemotron 3 Diarization or Pyannote) + optional WeSpeaker identity & overlap separation.
+
+    Expects ``transcript`` with ``segments`` and optionally ``words`` (from Qwen3-ASR + ForcedAligner
+    or Cohere Transcribe 2.0). Returns an updated transcript dict with speaker-attributed
+    ``segments``, ``words``, ``activity``, ``overlaps``, ``speakers``, and ``diarization`` metadata.
+    """
+    audio_path = Path(audio)
+    resolved_backend = normalize_backend(backend)
+    engine_name = backend_label(resolved_backend)
+    need_embeddings = bool(match_voices or separate_overlaps)
+
+    raw_diar = diarize(
+        runtime,
+        audio_path,
+        backend=resolved_backend,
+        min_speakers=min_speakers,
+        max_speakers=max_speakers,
+        extract_embeddings=need_embeddings,
+        free_gpu=free_gpu,
+        hf_token=hf_token,
+        report=report,
+    )
+    if isinstance(raw_diar, dict) and not raw_diar.get("backend"):
+        raw_diar = {**raw_diar, "backend": resolved_backend}
+    diar = canonicalize_diarization(raw_diar)
+    if not diar["turns"]:
+        return {
+            **transcript,
+            "diarization": {
+                "revision": REVISION,
+                "engine": resolved_backend,
+                "diarization_model": diar["diarization_model"],
+                "wespeaker": bool(match_voices),
+                "speakers_found": 0,
+                "overlaps_found": 0,
+                "separated_overlaps": 0,
+                "matched_voices": {},
+                "summary": f"{engine_name} found no speaker turns; kept original transcript.",
+            },
+        }
+
+    # Optional WeSpeaker identity resolution (registered character voices + persistent scene bank).
+    descriptions: dict[str, str] = {}
+    matched_voices: dict[str, dict[str, Any]] = {}
+    scope = normalize_scope(identity_scope)
+    if match_voices and diar["embeddings"]:
+        report("Matching voices against registered characters and persistent identity bank (WeSpeaker)")
+        reg = registered_voice_embeddings(
+            runtime,
+            voice_group=voice_group,
+            embedding_model=diar["embedding_model"],
+            free_gpu=free_gpu,
+            hf_token=hf_token,
+            report=report,
+        )
+        with _BANK_LOCK:
+            bank = load_identity_bank(runtime, scope)
+            label_map, descriptions, matched_voices, updated_bank = resolve_speaker_identities(
+                diar["embeddings"],
+                all_clusters=list(dict.fromkeys(t["speaker"] for t in diar["turns"])),
+                registered_voices=reg,
+                bank=bank,
+                embedding_model=diar["embedding_model"],
+                threshold=match_threshold,
+            )
+            if updated_bank is not None:
+                save_identity_bank(runtime, updated_bank, scope)
+        if label_map:
+            diar = remap_diarization(diar, label_map)
+
+    raw_words = list(transcript.get("words") or ())
+    separated_overlaps = 0
+    overlap_windows_total = 0
+
+    if raw_words:
+        attributed_words = attribute_words(raw_words, diar["turns"], diar["exclusive_turns"])
+        if separate_overlaps and diar["overlaps"]:
+            attributed_words, separated_overlaps, overlap_windows_total = separate_and_transcribe_overlaps(
+                audio_path,
+                attributed_words,
+                diar,
+                asr_engine=asr_engine,
+                language=language or str(transcript.get("language") or ""),
+                cohere_transcript_mode=cohere_transcript_mode,
+                runtime=runtime,
+                free_gpu=free_gpu,
+                hf_token=hf_token,
+                report=report,
+            )
+        segments = words_to_speaker_lines(attributed_words)
+    else:
+        attributed_words = []
+        segments = attribute_segments(list(transcript.get("segments") or ()), diar["turns"], diar["exclusive_turns"])
+
+    if not segments:
+        segments = list(transcript.get("segments") or ())
+
+    speaker_order = list(dict.fromkeys(seg["speaker"] for seg in segments))
+    speakers_map = {
+        spk: descriptions.get(spk, "")
+        for spk in speaker_order
+    }
+
+    overlap_count = len(diar["overlaps"])
+    reg_matched = sum(1 for v in matched_voices.values() if v.get("source") == "registered")
+    pers_matched = sum(1 for v in matched_voices.values() if v.get("source") == "persistent")
+    parts = [f"{engine_name} detected {len(speaker_order)} speaker(s)"]
+    if overlap_count:
+        if separate_overlaps:
+            parts.append(f"{overlap_count} overlap(s) ({separated_overlaps}/{overlap_windows_total} separated)")
+        else:
+            parts.append(f"{overlap_count} overlap(s)")
+    if match_voices:
+        id_bits = []
+        if reg_matched:
+            id_bits.append(f"{reg_matched} registered character match(es)")
+        if pers_matched:
+            id_bits.append(f"{pers_matched} persistent cross-scene match(es)")
+        parts.append("WeSpeaker: " + (", ".join(id_bits) if id_bits else f"enrolled in '{scope}'"))
+    summary = " · ".join(parts) + "."
+
+    updated = {
+        **transcript,
+        "segments": segments,
+        "speakers": speakers_map,
+        "activity": diar["activity"],
+        "overlaps": diar["overlaps"],
+        "diarization": {
+            "revision": REVISION,
+            "engine": resolved_backend,
+            "diarization_model": diar["diarization_model"],
+            "embedding_model": diar["embedding_model"] if need_embeddings else "",
+            "wespeaker": bool(match_voices),
+            "identity_scope": scope if match_voices else "",
+            "voice_group": voice_group if match_voices else "",
+            "speakers_found": len(speaker_order),
+            "overlaps_found": overlap_count,
+            "separated_overlaps": separated_overlaps,
+            "overlap_windows": overlap_windows_total,
+            "matched_voices": matched_voices,
+            "summary": summary,
+        },
+    }
+    if attributed_words:
+        updated["words"] = attributed_words
+    return updated
+
+
+__all__ = [
+    "BACKEND_LABELS",
+    "BACKEND_NEMOTRON",
+    "BACKEND_PYANNOTE",
+    "BACKENDS",
+    "DEFAULT_BACKEND",
+    "DEFAULT_IDENTITY_SCOPE",
+    "DEFAULT_MATCH_THRESHOLD",
+    "FAMILY",
+    "LABEL",
+    "OverlapWindow",
+    "REVISION",
+    "VOICE_GROUP_ALL",
+    "apply_diarization_and_identity",
+    "attribute_segments",
+    "attribute_words",
+    "backend_label",
+    "canonicalize_diarization",
+    "clear_identity_bank",
+    "cosine_similarity",
+    "diarize",
+    "embed_clips",
+    "identity_bank_path",
+    "list_identity_scopes",
+    "load_identity_bank",
+    "match_stems_to_speakers",
+    "normalize_backend",
+    "normalize_scope",
+    "optimal_bipartite_match",
+    "overlap_windows_for",
+    "prepare",
+    "registered_voice_embeddings",
+    "release_for_job",
+    "remap_diarization",
+    "resolve_speaker_identities",
+    "run",
+    "save_identity_bank",
+    "separate_and_transcribe_overlaps",
+    "stop",
+    "words_to_speaker_lines",
+]
