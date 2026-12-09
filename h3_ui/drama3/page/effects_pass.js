@@ -1,9 +1,11 @@
-import {clearEffectPreview, paintDepthVisualization, preloadEffectDepths, preloadEffectMasks} from "./effects.js";
+import {clearEffectPreview, paintDepthVisualization, preloadEffectDepths, preloadEffectMasks, preloadRegionMasks} from "./effects.js";
 import {EFFECT_CATEGORIES, openEffectPresetPopup} from "./effects_picker.js";
 import {paintStage, showStageStills, stageFrame, stageLayers, stageTimeline} from "./stage.js";
+import {clientPointToImageUv, createStageInteractor, formatDepthLabel} from "./stage_interact.js";
 
 const FULL_FRAME = "full_frame";
 const MAX_TOTAL_REGIONS = 24;
+const ANCHORABLE_PRESETS = new Set(["warm_glow", "flicker", "spotlight", "sunbeams", "lightning"]);
 const MODE_LABELS = {full_frame: "Full frame", inside: "Inside", outside: "Outside", behind: "Behind"};
 const SEG_COLORS = 12;
 const regionColor = (index) => `var(--seg-${index % SEG_COLORS})`;
@@ -11,6 +13,8 @@ const regionColorMap = (shot) => new Map((shot?.regions || []).map((region, inde
 const maskUrl = (url) => `url("${String(url).replace(/["\\]/g, "\\$&")}")`;
 const layerRegions = (layer) => layer.region_ids?.length ? layer.region_ids : (layer.region_id ? [layer.region_id] : []);
 const sameRegions = (a, b) => a.length === b.length && a.every((id, index) => id === b[index]);
+const sameAnchor = (a, b) => (!a && !b) || (Array.isArray(a) && Array.isArray(b) && a[0] === b[0] && a[1] === b[1]);
+const round4 = (v) => Math.round(v * 10000) / 10000;
 
 export function layersToSets(layers, catalog = {}) {
   const sets = [];
@@ -18,6 +22,7 @@ export function layersToSets(layers, catalog = {}) {
     const mode = layer.mode || FULL_FRAME;
     const regionIds = mode === FULL_FRAME ? [] : layerRegions(layer);
     const isCamera = catalog[layer.preset]?.kind === "camera";
+    const anchor = Array.isArray(layer.anchor) && layer.anchor.length === 2 ? [...layer.anchor] : undefined;
     const prev = sets[sets.length - 1];
     if (prev && prev.mode === mode && sameRegions(prev.region_ids, regionIds)) {
       if (isCamera) {
@@ -31,10 +36,12 @@ export function layersToSets(layers, catalog = {}) {
           prev.presets.push(layer.preset);
           prev.intensity = layer.intensity;
           if (mode !== FULL_FRAME) prev.feather = layer.feather;
+          if (anchor) prev.anchor = anchor;
           continue;
         }
         if ((prev.intensity ?? 1) === (layer.intensity ?? 1)
-            && (mode === FULL_FRAME || (prev.feather ?? 1) === (layer.feather ?? 1))) {
+            && (mode === FULL_FRAME || (prev.feather ?? 1) === (layer.feather ?? 1))
+            && sameAnchor(prev.anchor, anchor)) {
           prev.presets.push(layer.preset);
           continue;
         }
@@ -46,6 +53,7 @@ export function layersToSets(layers, catalog = {}) {
       presets: [layer.preset],
       intensity: isCamera ? undefined : layer.intensity,
       feather: isCamera || mode === FULL_FRAME ? undefined : layer.feather,
+      ...(anchor ? {anchor} : {}),
     });
   }
   return sets;
@@ -69,6 +77,9 @@ export function setsToLayers(sets, catalog = {}) {
       }
       if (set.intensity !== undefined) layer.intensity = set.intensity;
       if (effectiveMode !== FULL_FRAME && set.feather !== undefined) layer.feather = set.feather;
+      if (Array.isArray(set.anchor) && set.anchor.length === 2 && ANCHORABLE_PRESETS.has(preset)) {
+        layer.anchor = [round4(set.anchor[0]), round4(set.anchor[1])];
+      }
       layers.push(layer);
     }
   }
@@ -82,6 +93,9 @@ function pruneSetFields(set, catalog) {
   }
   if (!set.presets.some((preset) => catalog[preset]?.kind !== "camera")) {
     set.intensity = undefined;
+  }
+  if (!set.presets.some((preset) => ANCHORABLE_PRESETS.has(preset))) {
+    set.anchor = undefined;
   }
 }
 
@@ -102,11 +116,13 @@ function setAccentColor(set, colors, catalog) {
 export function createEffectsPass({state, $, h, call, copy, writer, interrupt, busy}) {
   let project, selected, mode, draftSets, pasted = "", includeManual = false;
   let shotDirection = "", shotPasted = "", appliedProposalId = null, beforeProposalSets = null, showBeforeProposal = false;
-  let before = false, refine, frameTime = 0, showSegments = false, showDepth = false, playFrame = null;
+  let before = false, refine, frameTime = 0, showSegments = false, showDepth = false, previewLightProbe = false, playFrame = null;
+  let previewInteractor = null;
   const cloneSets = (sets) => (sets || []).map((set) => ({
     ...set,
     region_ids: [...(set.region_ids || [])],
     presets: [...(set.presets || [])],
+    ...(Array.isArray(set.anchor) ? {anchor: [...set.anchor]} : {}),
   }));
   const dialog = () => $("effect-pass-dialog");
   const presetDialog = () => $("effect-preset-dialog");
@@ -188,19 +204,30 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     frameTime = 0;
     showSegments = false;
     showDepth = false;
+    previewLightProbe = false;
     if (!dialog().open) dialog().showModal();
     render(true);
   }
 
   function withMasks(shot, effects) {
-    const urls = new Map(shot.regions.map((region) => [region.id, region.url]));
-    const depths = new Map(shot.regions.filter((region) => region.depth_m != null).map((region) => [region.id, region.depth_m]));
+    const byId = new Map((shot.regions || []).map((region) => [region.id, region]));
     return effects.map((effect) => {
       const ids = layerRegions(effect);
-      const depthVals = ids.map((id) => depths.get(id)).filter((value) => value != null);
-      const depthExtra = depthVals.length ? {region_depth_m: Math.min(...depthVals)} : {};
-      if (ids.length > 1) return {...effect, ...depthExtra, mask_urls: ids.map((id) => urls.get(id)).filter(Boolean)};
-      if (ids.length === 1) return {...effect, ...depthExtra, mask_url: urls.get(ids[0])};
+      const targets = ids.map((id) => byId.get(id)).filter(Boolean);
+      const depthVals = targets.map((r) => r.depth_m).filter((value) => value != null);
+      const boxes = targets.map((r) => r.box).filter((b) => Array.isArray(b) && b.length === 4);
+      const extra = {};
+      if (depthVals.length) extra.region_depth_m = Math.min(...depthVals);
+      if (boxes.length) {
+        const x0 = Math.min(...boxes.map((b) => b[0]));
+        const y0 = Math.min(...boxes.map((b) => b[1]));
+        const x1 = Math.max(...boxes.map((b) => b[2]));
+        const y1 = Math.max(...boxes.map((b) => b[3]));
+        extra.region_box = [round4(x0), round4(y0), round4(x1), round4(y1)];
+        extra.region_center = [round4((x0 + x1) * 0.5), round4((y0 + y1) * 0.5)];
+      }
+      if (ids.length > 1) return {...effect, ...extra, mask_urls: targets.map((r) => r.url).filter(Boolean)};
+      if (ids.length === 1) return {...effect, ...extra, mask_url: targets[0]?.url};
       return effect;
     });
   }
@@ -224,8 +251,31 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     });
   }
 
-  function preview(shot, effects) {
+  function defaultAnchorFor(set, shot, depthMeta) {
+    if (Array.isArray(set.anchor) && set.anchor.length === 2) return set.anchor;
+    const byId = new Map((shot.regions || []).map((r) => [r.id, r]));
+    const boxes = (set.region_ids || []).map((id) => byId.get(id)?.box).filter((b) => Array.isArray(b) && b.length === 4);
+    if (boxes.length) {
+      const x0 = Math.min(...boxes.map((b) => b[0]));
+      const y0 = Math.min(...boxes.map((b) => b[1]));
+      const x1 = Math.max(...boxes.map((b) => b[2]));
+      const y1 = Math.max(...boxes.map((b) => b[3]));
+      if (set.presets.includes("sunbeams")) return [(x0 + x1) * 0.5, Math.max(0.04, y0 * 0.72 + y1 * 0.28)];
+      return [(x0 + x1) * 0.5, (y0 + y1) * 0.5];
+    }
+    if (set.presets.some((p) => p === "sunbeams" || p === "lightning")) {
+      return [depthMeta?.sky_dir?.u ?? 0.26, depthMeta?.sky_dir?.v ?? 0.12];
+    }
+    if (set.presets.includes("spotlight")) {
+      return [depthMeta?.subject_uv?.[0] ?? 0.5, depthMeta?.subject_uv?.[1] ?? 0.46];
+    }
+    return [depthMeta?.warm_anchor?.u ?? 0.5, depthMeta?.warm_anchor?.v ?? 0.55];
+  }
+
+  function preview(shot, effects, {editableSets = null, catalog = null} = {}) {
     stopPlayback();
+    previewInteractor?.unbind?.();
+    previewInteractor = null;
     const row = rowOf(shot);
     const orientation = state.project.video.orientation;
     const {back, front, overlay} = stageLayers();
@@ -241,23 +291,127 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       : [];
     const stillShot = stillOf(shot);
     const depthUrl = stillShot?.depth_url ?? null;
+    const depthMeta = stillShot?.depth_meta ?? null;
     const depthOverlay = depthUrl ? h("canvas", {class: "pass-depth-overlay", "aria-hidden": "true"}) : null;
-    const stage = h("div", {
-      class: `video-stage pass-preview ${orientation === "portrait" ? "portrait" : ""}${activeRegion ? " has-focus-region" : ""}`,
-      "data-show-segments": String(showSegments),
-      "data-show-depth": String(Boolean(showDepth && depthUrl)),
-    }, back, front, overlay, depthOverlay, ...segOverlays);
-    if (showDepth && depthOverlay) paintDepthVisualization(depthOverlay, depthUrl);
+    const hud = h("span", {class: "stage-interact-hud pass-preview-hud", "aria-live": "off", hidden: true});
+    const focusPin = h("span", {class: "stage-focus-pin", "aria-hidden": "true", hidden: true});
     const duration = Math.max(0.05, row.end - row.start);
     const sounds = (state.project.result?.sounds || [])
       .filter((sound) => sound.start >= row.start && sound.start < row.end)
       .map((sound) => ({...sound, start: sound.start - row.start}));
     const [view] = stageTimeline([{start: 0, end: duration, index: row.index, fade: 0, url: row.image,
       effects: effects.map(({preset}) => preset), effect_layers: effects,
+      regions: shot.regions || [],
       focus_cues: stillShot?.focus_cues,
       depth_url: depthUrl,
-      depth_meta: stillShot?.depth_meta ?? null}], sounds);
+      depth_meta: depthMeta}], sounds);
     const layers = {back, front, overlay};
+    let draggingPin = false;
+
+    const anchorPins = [];
+    if (Array.isArray(editableSets) && !showBeforeProposal) {
+      editableSets.forEach((set, setIndex) => {
+        const anchorPreset = set.presets.find((id) => ANCHORABLE_PRESETS.has(id));
+        if (!anchorPreset) return;
+        const [au, av] = defaultAnchorFor(set, shot, depthMeta);
+        const label = catalog?.[anchorPreset]?.label || anchorPreset;
+        const pin = h("button", {
+          type: "button",
+          class: `pass-anchor-pin${set.anchor ? " is-custom" : ""}`,
+          "data-set-index": String(setIndex),
+          title: `Drag to move ${label} origin (Set ${setIndex + 1})`,
+          "aria-label": `${label} origin handle`,
+          style: {left: `${au * 100}%`, top: `${av * 100}%`},
+          onpointerdown: (ev) => {
+            if (busy()) return;
+            ev.stopPropagation();
+            ev.preventDefault();
+            draggingPin = true;
+            pin.setPointerCapture?.(ev.pointerId);
+            const move = (moveEv) => {
+              const pt = clientPointToImageUv(moveEv.clientX, moveEv.clientY, stage, back);
+              set.anchor = [round4(pt.u), round4(pt.v)];
+              pin.style.left = `${pt.u * 100}%`;
+              pin.style.top = `${pt.v * 100}%`;
+              pin.classList.add("is-custom");
+              view.effect_layers = withMasks(shot, setsToLayers(editableSets, catalog || {}));
+              paint();
+            };
+            const done = () => {
+              draggingPin = false;
+              pin.removeEventListener("pointermove", move);
+              pin.removeEventListener("pointerup", done);
+              pin.removeEventListener("pointercancel", done);
+              render(true);
+            };
+            pin.addEventListener("pointermove", move);
+            pin.addEventListener("pointerup", done);
+            pin.addEventListener("pointercancel", done);
+          },
+        }, h("span", {class: "pass-anchor-dot", "aria-hidden": "true"}),
+          h("span", {class: "pass-anchor-tag"}, label));
+        anchorPins.push(pin);
+      });
+    }
+
+    const stage = h("div", {
+      class: `video-stage pass-preview ${orientation === "portrait" ? "portrait" : ""}${activeRegion ? " has-focus-region" : ""}`,
+      "data-show-segments": String(showSegments),
+      "data-show-depth": String(Boolean(showDepth && depthUrl)),
+      onclick: (event) => {
+        if (draggingPin) return;
+        if (event.shiftKey && previewInteractor) {
+          previewInteractor.pullFocusAt(event.clientX, event.clientY);
+        }
+      },
+    }, back, front, overlay, depthOverlay, ...segOverlays, focusPin, hud, ...anchorPins);
+    if (showDepth && depthOverlay) paintDepthVisualization(depthOverlay, depthUrl);
+
+    const updateHud = (region, info) => {
+      if (draggingPin) return;
+      if (!refine?.region) {
+        setFocusRegions(region ? [region.id] : null);
+      }
+      const focusTarget = previewInteractor?.getState(view)?.focusTarget || null;
+      if (focusTarget?.uv) {
+        focusPin.hidden = false;
+        focusPin.style.left = `${focusTarget.uv[0] * 100}%`;
+        focusPin.style.top = `${focusTarget.uv[1] * 100}%`;
+      } else {
+        focusPin.hidden = true;
+      }
+      let text = "";
+      if (info?.inside) {
+        const label = formatDepthLabel(info.z, region);
+        if (label) text = previewLightProbe ? `3D Light · ${label}` : `${label} · Shift+click to focus`;
+      } else if (focusTarget?.label) {
+        text = `Focus · ${focusTarget.label}`;
+      }
+      hud.textContent = text;
+      hud.hidden = !text;
+    };
+
+    const paint = () => dialog()?.open && overlay.isConnected && paintStage(
+      layers,
+      stageFrame([view], Math.min(frameTime, duration)),
+      true,
+      null,
+      previewInteractor?.getState(view) ?? null,
+    );
+
+    if (depthUrl || shot.regions?.length) {
+      previewInteractor = createStageInteractor({
+        getShot: () => view,
+        getStill: () => back,
+        isEnabled: () => Boolean(dialog()?.open && !draggingPin),
+        onUpdate: paint,
+        onHoverRegion: updateHud,
+        onFocusChange: () => updateHud(null, null),
+        initialMode: previewLightProbe ? "light" : "parallax",
+      });
+      previewInteractor.bind(stage);
+    }
+
     const formatTime = (t) => `${t.toFixed(1)} s / ${duration.toFixed(1)} s`;
     const setTime = (t) => {
       frameTime = Math.min(duration, Math.max(0, t));
@@ -286,9 +440,13 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       };
       playFrame = requestAnimationFrame(tick);
     }}, "Play preview");
-    const paint = () => dialog()?.open && overlay.isConnected && paintStage(layers, stageFrame([view], Math.min(frameTime, duration)), true);
     showStageStills(layers, stageFrame([view], 0));
-    Promise.all([back.decode(), preloadEffectMasks([view]), preloadEffectDepths([view])]).then(paint, paint);
+    Promise.all([
+      back.decode(),
+      preloadEffectMasks([view]),
+      preloadRegionMasks(shot.regions || []),
+      preloadEffectDepths([view]),
+    ]).then(paint, paint);
     return h("div", {class: "pass-preview-wrap"}, stage,
       h("div", {class: "effect-timeline"}, playBtn, slider, timeReadout));
   }
@@ -724,7 +882,12 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
             h("input", {type: "range", min: 0, max, step, value: val, disabled: locked,
               oninput: (event) => { readout.textContent = fmt(Number(event.target.value)); },
               onchange: (event) => { set[key] = Number(event.target.value); render(true); }}));
-        })) : null);
+        })) : null,
+    set.presets.some((id) => ANCHORABLE_PRESETS.has(id)) ? h("div", {class: "pass-anchor-row"},
+      h("span", {class: "muted small"}, set.anchor
+        ? `Origin · ${Math.round(set.anchor[0] * 100)}%, ${Math.round(set.anchor[1] * 100)}% (drag pin on preview)`
+        : "Origin · Auto (SAM / Depth) · drag pin on preview to reposition"),
+      set.anchor ? button("Auto origin", () => { set.anchor = undefined; render(true); }, locked) : null) : null);
   }
 
   function renderShotEnhance({shot, catalog, colors, regionMap, locked, rowKey, chatOpen}) {
@@ -844,13 +1007,17 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
           h("div", {class: "effect-options-controls"},
             h("strong", {}, `Shot ${shot.index + 1}`),
             shot.regions.length || hasDepth ? h("div", {class: "pass-preview-toggles"},
+              hasDepth ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(previewLightProbe),
+                title: "Sweep a 3D cursor light across the depth map to inspect 3D relief & shadows",
+                onclick: () => { previewLightProbe = !previewLightProbe; render(true); }},
+              previewLightProbe ? "3D Light: On" : "3D Light") : null,
               hasDepth ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(showDepth),
                 onclick: () => { showDepth = !showDepth; render(true); }},
               showDepth ? "Hide depth" : "Show depth") : null,
               shot.regions.length ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(showSegments),
                 onclick: () => { showSegments = !showSegments; render(true); }},
               showSegments ? `Hide segments (${shot.regions.length})` : `Show segments (${shot.regions.length})`) : null) : null),
-          preview(shot, withMasks(shot, previewLayers)),
+          preview(shot, withMasks(shot, previewLayers), {editableSets: draftSets, catalog}),
           shot.regions.length || canRefine ? h("div", {class: "pass-segments"},
             h("div", {class: "pass-segments-head"},
               h("span", {class: "label"}, `Segments (${shot.regions.length})`),
@@ -943,6 +1110,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     const chatOpen = Boolean(modal.querySelector(".pass-shot-chat")?.open);
     const releasePreview = () => {
       stopPlayback();
+      previewInteractor?.unbind?.();
+      previewInteractor = null;
       clearEffectPreview(modal.querySelector(".pass-preview canvas.still-effects"));
     };
     releasePreview();

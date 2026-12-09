@@ -37,7 +37,7 @@ class EffectScene:
 
     @property
     def revision(self):
-        shots = [{key: value for key, value in shot.items() if key not in ("url", "depth_url")} for shot in self.shots]
+        shots = [{key: value for key, value in shot.items() if key not in ("url", "depth_url", "regions")} for shot in self.shots]
         data = [shots, self.sounds, _renderer_revision()]
         return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 

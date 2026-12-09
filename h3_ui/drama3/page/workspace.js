@@ -1873,9 +1873,10 @@ export function startWorkspace() {
     clearHistoryTakes,
     jumpToScript: (kind, index) => jump.jumpToScript(kind, index),
     selectMixTab: (tabId) => layout.selectMixTab(tabId),
+    stageInteraction: () => stageInteraction,
   });
   const {videoRunning, visualSource, setMediaMode, videoFileButton, paintStills, videoField, renderVideo,
-         renderIllustrateActions, illustrateSummary, shotLanes} = createVideo({
+         renderIllustrateActions, illustrateSummary, shotLanes, stageInteraction} = createVideo({
     state,
     $: (...args) => $(...args),
     h,

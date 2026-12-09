@@ -698,4 +698,83 @@ test("WebGPU dissolve avoids borrowing incoming depth for outgoing shot and pres
   assert.ok(effects.includes("scene?.backLayers ?? fullFrame(scene?.backEffects)"));
 });
 
+test("effect sets round-trip custom anchors and separate differing anchors", () => {
+  const catalog = {
+    warm_glow: {kind: "lighting"},
+    sunbeams: {kind: "atmosphere"},
+    rain: {kind: "atmosphere"},
+  };
+  const sets = layersToSets([
+    {preset: "warm_glow", mode: "full_frame", intensity: 0.8, anchor: [0.25, 0.6]},
+    {preset: "sunbeams", mode: "full_frame", intensity: 0.8, anchor: [0.25, 0.6]},
+    {preset: "warm_glow", mode: "full_frame", intensity: 0.8, anchor: [0.75, 0.3]},
+  ], catalog);
+  assert.equal(sets.length, 2);
+  assert.deepEqual(sets[0].presets, ["warm_glow", "sunbeams"]);
+  assert.deepEqual(sets[0].anchor, [0.25, 0.6]);
+  assert.deepEqual(sets[1].anchor, [0.75, 0.3]);
+
+  const flat = setsToLayers([
+    {mode: "full_frame", region_ids: [], presets: ["warm_glow", "rain"], intensity: 0.8, anchor: [0.25, 0.6]},
+  ], catalog);
+  assert.deepEqual(flat[0].anchor, [0.25, 0.6]);
+  assert.equal(flat[1].anchor, undefined);
+});
+
+test("stage_interact maps letterboxed coordinates, hit-tests SAM regions, and drives interactive focus/light modes", async () => {
+  const {clientPointToImageUv, hitTestRegionsAt, formatDepthLabel, createStageInteractor} =
+    await import("../h3_ui/drama3/page/stage_interact.js");
+
+  // 16:9 image inside a square 200x200 stage -> vertical letterboxing [0.21875..0.78125].
+  const stageEl = {getBoundingClientRect: () => ({left: 0, top: 0, width: 200, height: 200})};
+  const wideImg = {naturalWidth: 1600, naturalHeight: 900};
+  const center = clientPointToImageUv(100, 100, stageEl, wideImg);
+  assert.equal(center.inside, true);
+  assert.ok(Math.abs(center.u - 0.5) < 1e-4 && Math.abs(center.v - 0.5) < 1e-4);
+  const topBar = clientPointToImageUv(100, 10, stageEl, wideImg);
+  assert.equal(topBar.inside, false);
+
+  const regions = [
+    {id: "bg", label: "wall", box: [0, 0, 1, 1], depth_m: 8.5, depth_band: "background"},
+    {id: "fg", label: "lantern", box: [0.2, 0.3, 0.4, 0.7], depth_m: 1.8, depth_band: "foreground"},
+  ];
+  const hit = hitTestRegionsAt(regions, 0.3, 0.5);
+  assert.equal(hit?.id, "fg");
+  assert.equal(formatDepthLabel(1.8, hit), "lantern · 1.8 m · foreground");
+
+  const shot = {
+    shot_id: "shot_1",
+    url: "shot_1.jpg",
+    depth_meta: {subject_z: 4.0},
+    regions,
+  };
+  let updates = 0;
+  let lastFocus = null;
+  const listeners = new Map();
+  const fakeStage = {
+    getBoundingClientRect: () => ({left: 0, top: 0, width: 200, height: 100}),
+    addEventListener: (ev, fn) => listeners.set(ev, fn),
+    removeEventListener: (ev) => listeners.delete(ev),
+  };
+  const interactor = createStageInteractor({
+    getShot: () => shot,
+    getStill: () => ({naturalWidth: 200, naturalHeight: 100}),
+    onUpdate: () => { updates += 1; },
+    onFocusChange: (f) => { lastFocus = f; },
+  });
+  interactor.bind(fakeStage);
+  assert.equal(interactor.getMode(), "parallax");
+  interactor.setMode("light");
+  assert.equal(interactor.getMode(), "light");
+  assert.ok(interactor.pullFocusAt(60, 50));
+  assert.equal(lastFocus?.z, 1.8);
+  assert.equal(lastFocus?.region?.id, "fg");
+  assert.equal(interactor.getState(shot).focusTarget.z, 1.8);
+  // Switching to a different shot automatically clears manual focus.
+  assert.equal(interactor.getState({shot_id: "shot_2", url: "shot_2.jpg"}).focusTarget, null);
+  assert.ok(updates >= 1);
+  interactor.unbind();
+});
+
+
 

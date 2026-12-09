@@ -455,6 +455,19 @@ const attachLayerAssets = (items) => (items || []).map((layer) => {
   return { ...layer, maskUrls, maskImages: imgs };
 });
 
+export function getCachedDepthImage(url) {
+  return readyDepthImage(url);
+}
+
+export function getCachedMaskImage(url) {
+  const image = url ? maskImages.get(url)?.image : null;
+  return image?.complete && image.naturalWidth > 0 ? image : null;
+}
+
+export function preloadRegionMasks(regions) {
+  return preloadImagePool(maskImages, (regions || []).map((region) => region?.url), { swallowErrors: true });
+}
+
 export function preloadEffectDepths(shots) {
   return preloadImagePool(depthImages, (shots || []).map((shot) => shot?.depth_url), { swallowErrors: true });
 }
@@ -634,9 +647,17 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     return;
   }
 
+  const ptrActive = Boolean(
+    scene?.pointer && (
+      ((scene.pointer.active ?? 0) > 0.01 && scene.pointer.mode === 1) ||
+      Math.abs(scene.pointer.parallaxX || 0) > 0.002 ||
+      Math.abs(scene.pointer.parallaxY || 0) > 0.002
+    )
+  );
   const hasDepthCam = Boolean(
-    (depthImage && (scene?.depthMeta?.depth_strength ?? 1) > 0.01 && (scene?.depthMeta?.focus_z || camMovesForDepth(scene?.cam, effects))) ||
-    (fading && backDepthImage && (scene?.backDepthMeta?.depth_strength ?? 1) > 0.01 && (scene?.backDepthMeta?.focus_z || camMovesForDepth(scene?.backCam, scene?.backEffects)))
+    (depthImage && (scene?.depthMeta?.depth_strength ?? 1) > 0.01 && (scene?.depthMeta?.focus_z || ptrActive || camMovesForDepth(scene?.cam, effects))) ||
+    (fading && backDepthImage && (scene?.backDepthMeta?.depth_strength ?? 1) > 0.01 && (scene?.backDepthMeta?.focus_z || ptrActive || camMovesForDepth(scene?.backCam, scene?.backEffects))) ||
+    (scene?.pointer && (scene.pointer.active ?? 0) > 0.01 && scene.pointer.mode === 1)
   );
 
   if (!atmospheres.length && !lights.length && !backAtmospheres.length && !backLights.length && !hasDepthCam) {

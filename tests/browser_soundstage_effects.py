@@ -236,6 +236,49 @@ def check_webgpu_depth_and_layers(page):
     assert sum(pre_thunder.getpixel((w // 2, h // 4))) < 90, pre_thunder.getpixel((w // 2, h // 4))
     assert sum(on_thunder.getpixel((w // 2, h // 4))) > 240, on_thunder.getpixel((w // 2, h // 4))
 
+    # 5) Wavelength-selective underwater absorption: deep water (right, 25m) attenuates red far more than blue.
+    assert page.evaluate("""({meta}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPU, ATMO_IDS}) => {
+      const p = window.__depthProbe;
+      return renderWebGPU(p.host, ATMO_IDS.underwater, 0, 1.0, 160, 90, {
+        stillBack: p.bright, depthImage: p.depth, depthMeta: meta,
+      });
+    })""", {"meta": depth_meta})
+    uw_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    uw_lr, _uw_lg, uw_lb = uw_frame.getpixel((w // 4, h // 2))
+    uw_rr, _uw_rg, uw_rb = uw_frame.getpixel((w * 3 // 4, h // 2))
+    assert (uw_rb - uw_rr) > (uw_lb - uw_lr) + 25, ((uw_lr, uw_lb), (uw_rr, uw_rb))
+
+    # 6) Custom layer.anchor repositions warm_glow 3D relighting from left to right.
+    assert page.evaluate("""({meta}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPULayers}) => {
+      const p = window.__depthProbe;
+      const layers = [{preset: 'warm_glow', mode: 'full_frame', intensity: 1, anchor: [0.18, 0.5]}];
+      return renderWebGPULayers(p.host, layers, 1.0, 160, 90, {
+        stillBack: p.dark, depthImage: p.depth, depthMeta: meta, layers,
+      });
+    })""", {"meta": depth_meta})
+    left_anchor_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    assert page.evaluate("""({meta}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPULayers}) => {
+      const p = window.__depthProbe;
+      const layers = [{preset: 'warm_glow', mode: 'full_frame', intensity: 1, anchor: [0.82, 0.5]}];
+      return renderWebGPULayers(p.host, layers, 1.0, 160, 90, {
+        stillBack: p.dark, depthImage: p.depth, depthMeta: meta, layers,
+      });
+    })""", {"meta": depth_meta})
+    right_anchor_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    assert left_anchor_frame.getpixel((w // 5, h // 2))[0] > left_anchor_frame.getpixel((w * 4 // 5, h // 2))[0] + 15
+    assert right_anchor_frame.getpixel((w * 4 // 5, h // 2))[0] > right_anchor_frame.getpixel((w // 5, h // 2))[0] + 15
+
+    # 7) Interactive 3D cursor light probe relights the hovered surface with depth-aware falloff.
+    assert page.evaluate("""({meta}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPU}) => {
+      const p = window.__depthProbe;
+      return renderWebGPU(p.host, 0, 0, 1.0, 160, 90, {
+        stillBack: p.dark, depthImage: p.depth, depthMeta: meta,
+        pointer: {u: 0.22, v: 0.5, active: 1, mode: 1, parallaxX: -0.5, parallaxY: 0, depthZ: 1.5},
+      });
+    })""", {"meta": depth_meta})
+    probe_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    assert probe_frame.getpixel((w // 5, h // 2))[0] > probe_frame.getpixel((w * 4 // 5, h // 2))[0] + 20
+
     page.evaluate("""() => {
       delete window.__depthProbe;
       document.getElementById('depth-probe')?.remove();

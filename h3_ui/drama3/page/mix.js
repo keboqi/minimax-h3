@@ -24,7 +24,7 @@ export function lineTakes(result) {
   return matches;
 }
 
-export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, named, pick, rows, saveSettings, saveVideo, seek, setMediaMode, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, selectMixTab = null}) {
+export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, named, pick, rows, saveSettings, saveVideo, seek, setMediaMode, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, selectMixTab = null, stageInteraction = null}) {
   const box = $("player");
   const COMPACT_KEY = "h3-soundstage-player-compact";
   const RATES = [1, 1.25, 1.5, 0.85];
@@ -118,6 +118,31 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
             sync();
           }}), "FX") : null,
       visualSource() === "stills" ? h("span", {id: "effects-engine", class: "muted small"}, "FX · Idle") : null,
+      visualSource() === "stills" && stageInteraction ? (() => {
+        const interact = stageInteraction();
+        const curMode = interact?.getMode?.() || "parallax";
+        return h("div", {class: "seg stage-interact-seg", id: "stage-interact-mode", role: "group", "aria-label": "Interactive stage mode"},
+          [
+            ["parallax", "3D Look", "Move cursor for 2.5D depth parallax (Shift+click to focus, Alt+move for 3D light)"],
+            ["focus", "Focus", "Click any depth or segmented object to pull optical focus"],
+            ["light", "3D Light", "Move cursor to relight the 3D scene with live depth-map shadows"],
+          ].map(([id, label, tip]) => h("button", {
+            type: "button",
+            "data-mode": id,
+            "aria-pressed": String(curMode === id),
+            disabled: !effectsOn,
+            title: tip,
+            onclick: () => interact?.setMode?.(id),
+          }, label)));
+      })() : null,
+      visualSource() === "stills" && stageInteraction ? h("button", {
+        type: "button",
+        class: "btn btn-small",
+        id: "stage-reset-focus",
+        hidden: !stageInteraction()?.hasFocus?.(),
+        title: "Return optical focus to automatic shot depth",
+        onclick: () => stageInteraction()?.clearFocus?.(),
+      }, "Reset focus") : null,
       visualSource() === "stills" ? h("span", {id: "effects-motion-hint", class: "muted small", hidden: !motionPaused},
         "Reduced motion") : null,
       fullscreen ? fullscreenButton : null);
@@ -188,8 +213,12 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       const playing = () => (getPlayer().paused ? getPlayer().play() : getPlayer().pause());
       const stills = source === "stills";
       // The stills slide along the mix's audio; an older mix with only a rendered video plays that.
+      const onStageClick = (event) => {
+        if (stageInteraction?.()?.handleStageClick?.(event)) return;
+        playing();
+      };
       const picture = stills
-        ? h("div", {class: "stills", onclick: playing},
+        ? h("div", {class: "stills", onclick: onStageClick},
             Object.values(stageLayers(sync)))
         : mixVideo;
       mixVideo.hidden = stills;
@@ -197,10 +226,16 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       else mixVideo.onclick = playing;
       // Drawn stills keep the frame they were drawn in; a tall one gets a tall stage.
       const tall = (stills ? state.project.video.stills.orientation : state.project.video.orientation) === "portrait";
+      const curMode = stageInteraction?.()?.getMode?.() || "parallax";
       stage = h("div", {class: tall ? "video-area is-portrait" : "video-area"},
         h("div", {class: tall ? "video-stage portrait" : "video-stage", id: "video-stage",
+                  "data-interact-mode": curMode,
                   style: {"--caption-scale": String(state.project.video.subtitle_size / 100)}},
-          picture, h("p", {class: "video-caption", id: "video-caption", "aria-live": "off"})),
+          picture,
+          stills ? h("div", {class: "stage-hover-mask", id: "stage-hover-mask", "aria-hidden": "true"}) : null,
+          stills ? h("span", {class: "stage-focus-pin", id: "stage-focus-pin", "aria-hidden": "true", hidden: true}) : null,
+          stills ? h("span", {class: "stage-interact-hud", id: "stage-interact-hud", "aria-live": "off", hidden: true}) : null,
+          h("p", {class: "video-caption", id: "video-caption", "aria-live": "off"})),
         subtitleControls());
     } else {
       mixVideo.hidden = true;

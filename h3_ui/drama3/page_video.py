@@ -272,6 +272,14 @@ def stills_payload(
                 "beat": item.get("beat") or "", "url": url, "index": row.get("index", index),
                 "effects": row.get("effects", []), "shot_id": shot_id}
         enhanced = by_id.get(shot_id)
+        if enhanced and enhanced["image"] == item["image"] and enhanced.get("regions"):
+            shot["regions"] = [
+                {
+                    **effects_pass.effect_regions.describe(region),
+                    "url": effects_pass.region_url(name, region["mask"]),
+                }
+                for region in enhanced["regions"]
+            ]
         if enhanced and enhanced["image"] == item["image"] and enhanced["applied"] is not None:
             shot["effect_layers"] = effects_pass.layer_payload(name, enhanced, enhanced["applied"])
             shot["effects"] = [layer["preset"] for layer in shot["effect_layers"]]
@@ -457,6 +465,7 @@ def boot_payload(engines: list) -> dict:
             "effect_presets": EFFECT_PRESETS,
             "enhancement_presets": effect_enhancement.CATALOG,
             "enhancement_max_layers": effect_enhancement.MAX_LAYERS,
+            "anchorable_presets": sorted(effect_enhancement.ANCHORABLE_PRESETS),
             "styles": visuals.STYLE_PRESETS, "style_groups": visuals.STYLE_GROUPS,
             "style_uses": visuals.STYLE_USES, "default_style": visuals.DEFAULT_STYLE,
             "custom_style": visuals.CUSTOM_STYLE, "limits": list(LIMITS),

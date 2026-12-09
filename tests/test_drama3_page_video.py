@@ -1794,6 +1794,61 @@ class Drama3PageVideoTests(unittest.TestCase):
         retried = self.project()["video"]["effect_enhancement"]["shots"][0]["proposal"]
         self.assertEqual(retried["effects"], [{"preset": "fog", "mode": "full_frame", "intensity": 0.5}])
 
+    def test_layer_anchors_region_centers_and_stills_regions(self):
+        from h3_app.drama3 import effect_enhancement
+        from h3_app.errors import H3Error
+        from h3_ui.drama3 import effects_export, effects_pass, page_video
+
+        regions = {"region_1", "region_2"}
+        checked = effect_enhancement.check_stack([
+            {"preset": "warm_glow", "mode": "full_frame", "intensity": 0.7, "anchor": [0.25123, 0.625]},
+            {"preset": "sunbeams", "mode": "inside", "region_id": "region_1", "anchor": [0.8, 0.12]},
+            {"preset": "rain", "mode": "full_frame", "anchor": [0.5, 0.5]},
+        ], regions)
+        self.assertEqual(checked[0]["anchor"], [0.2512, 0.625])
+        self.assertEqual(checked[1]["anchor"], [0.8, 0.12])
+        self.assertNotIn("anchor", checked[2])
+
+        for bad_anchor in ([1.2, 0.5], [-0.1, 0.5], [0.5], "center"):
+            with self.assertRaises(H3Error):
+                effect_enhancement.check_stack(
+                    [{"preset": "warm_glow", "mode": "full_frame", "anchor": bad_anchor}],
+                    regions,
+                )
+
+        item = {
+            "regions": [
+                {"id": "region_1", "label": "lantern", "mask": "s.a.region_1.png", "box": [0.1, 0.2, 0.3, 0.6], "depth_m": 2.4},
+                {"id": "region_2", "label": "window", "mask": "s.b.region_2.png", "box": [0.5, 0.1, 0.9, 0.5], "depth_m": 6.0},
+            ],
+        }
+        payload = effects_pass.layer_payload("demo", item, [
+            {"preset": "warm_glow", "mode": "inside", "region_id": "region_1"},
+            {"preset": "fog", "mode": "behind", "region_ids": ["region_1", "region_2"]},
+        ])
+        self.assertEqual(payload[0]["region_box"], [0.1, 0.2, 0.3, 0.6])
+        self.assertEqual(payload[0]["region_center"], [0.2, 0.4])
+        self.assertEqual(payload[0]["region_depth_m"], 2.4)
+        self.assertEqual(payload[1]["region_box"], [0.1, 0.1, 0.9, 0.6])
+        self.assertEqual(payload[1]["region_center"], [0.5, 0.35])
+        self.assertEqual(payload[1]["region_depth_m"], 2.4)
+
+        record = {"revision": "rev1", "fps": 24, "orientation": "landscape",
+                  "shots": [{"first_frame": 0, "frames": 48, "image": "shot_1.jpg", "shot_id": "shot_1"}]}
+        rows = [{"index": 0, "shot_id": "shot_1", "start": 0.0, "end": 2.0,
+                 "image": page_video.still_url("demo", "shot_1.jpg"), "effects": ["fog"]}]
+        enhanced = [{"shot_id": "shot_1", "image": "shot_1.jpg", "applied": None, "regions": item["regions"]}]
+        stills = page_video.stills_payload("demo", record, rows, enhanced)
+        self.assertEqual(len(stills["shots"][0]["regions"]), 2)
+        self.assertEqual(stills["shots"][0]["regions"][0]["label"], "lantern")
+        self.assertIn("effect-mask", stills["shots"][0]["regions"][0]["url"])
+
+        # Transient regions metadata must not alter EffectScene export revision.
+        scene_a = effects_export.EffectScene("rev1", stills["shots"], [])
+        no_regions = [{k: v for k, v in stills["shots"][0].items() if k != "regions"}]
+        scene_b = effects_export.EffectScene("rev1", no_regions, [])
+        self.assertEqual(scene_a.revision, scene_b.revision)
+
 
 if __name__ == "__main__":
     unittest.main()

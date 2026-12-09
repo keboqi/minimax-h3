@@ -62,7 +62,7 @@ export function showStageStills({back, front}, {shot, background, fading}) {
   return changed;
 }
 
-export function paintStage({back, front, overlay}, {shot, background, fading, time}, enabled, showBackend) {
+export function paintStage({back, front, overlay}, {shot, background, fading, time}, enabled, showBackend, interaction = null) {
   const elapsed = time - shot.start;
   const fadeMix = fading ? elapsed / shot.fade : 1;
   const opacity = fading ? String(fadeMix) : "0";
@@ -73,14 +73,20 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
   const cam = fading ? paintCamera(front, shot, effects, time) : backCam;
   if (overlay) {
     const backElapsed = fading ? time - background.start : 0;
-    const depthMeta = shot.depth_meta
+    let depthMeta = shot.depth_meta
       ? resolveFocusDepthMeta(shot.depth_meta, enabled && elapsed >= 0 && shot.focus_cues, elapsed)
       : null;
+    if (enabled && depthMeta && interaction?.focusZ > 0) {
+      depthMeta = {...depthMeta, focus_z: interaction.focusZ};
+    }
     const backDepthMeta = fading && background.depth_meta
       ? resolveFocusDepthMeta(background.depth_meta, enabled && background.focus_cues, backElapsed)
       : null;
+    const pointer = enabled ? (interaction?.pointer ?? null) : null;
     paintEffects(overlay, effects, elapsed, (backend) => {
-      showBackend?.(backend, Boolean(effects.length || backEffects.length || depthMeta?.focus_z || backDepthMeta?.focus_z));
+      showBackend?.(backend, Boolean(
+        effects.length || backEffects.length || depthMeta?.focus_z || backDepthMeta?.focus_z || pointer
+      ));
     }, {
       shotIndex: shot.index, cam, stillBack: back, stillFront: front, fading, fadeMix,
       cueElapsed: cueElapsed(shot.cues.flash, time),
@@ -95,6 +101,7 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
       depthMeta,
       backDepthUrl: fading ? (background.depth_url || null) : null,
       backDepthMeta,
+      pointer,
     });
   }
 }

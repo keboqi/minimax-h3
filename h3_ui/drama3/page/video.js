@@ -1,7 +1,8 @@
-import {effectsEnabled, effectTrack, lastAtOrBefore, preloadEffectDepths, preloadEffectMasks, warmUpcomingShot} from "./effects.js";
+import {effectsEnabled, effectTrack, lastAtOrBefore, preloadEffectDepths, preloadEffectMasks, preloadRegionMasks, warmUpcomingShot} from "./effects.js";
 import {openEffectsPicker} from "./effects_picker.js";
 import {createEffectsPass} from "./effects_pass.js";
 import {paintStage, showStageStills, stageFrame, stageTimeline} from "./stage.js";
+import {createStageInteractor, formatDepthLabel} from "./stage_interact.js";
 
 const EMPTY = Object.freeze([]);
 const startOf = (shot) => shot.start;
@@ -98,9 +99,93 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
   let lastMaskShot = null, lastMaskBackground = null;
   let activeShot = -1, lanes = null, list = null;
   let observedOverlay = null;
+  let currentFrame = null;
+  let boundStillsEl = null;
   const stageResize = typeof ResizeObserver === "function" ? new ResizeObserver(() => sync()) : null;
   const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
   reducedMotion?.addEventListener("change", () => { renderPlayer(); sync(); });
+
+  const maskCssUrl = (url) => `url("${String(url).replace(/["\\]/g, "\\$&")}")`;
+
+  function updateStageInteractUi(hoverRegion = undefined, hoverInfo = undefined) {
+    const stageEl = $("video-stage");
+    const hud = $("stage-interact-hud");
+    const hoverMask = $("stage-hover-mask");
+    const focusPin = $("stage-focus-pin");
+    const resetBtn = $("stage-reset-focus");
+    const mode = stageInteractor.getMode();
+    if (stageEl) stageEl.dataset.interactMode = mode;
+    for (const btn of document.querySelectorAll("#stage-interact-mode button")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.mode === mode));
+    }
+    const interactState = stageInteractor.getState(currentFrame?.shot);
+    const focusTarget = interactState?.focusTarget || null;
+    if (resetBtn) resetBtn.hidden = !focusTarget;
+    if (focusPin) {
+      if (focusTarget?.uv) {
+        focusPin.hidden = false;
+        focusPin.style.left = `${focusTarget.uv[0] * 100}%`;
+        focusPin.style.top = `${focusTarget.uv[1] * 100}%`;
+      } else {
+        focusPin.hidden = true;
+      }
+    }
+    if (hoverMask) {
+      const activeRegion = hoverRegion !== undefined ? hoverRegion : interactState?.hoveredRegion;
+      const showMask = Boolean(activeRegion?.url && (mode === "focus" || mode === "light" || hoverInfo?.altKey || hoverInfo?.shiftKey));
+      if (showMask) {
+        hoverMask.style.setProperty("--seg-mask", maskCssUrl(activeRegion.url));
+        hoverMask.dataset.active = "true";
+      } else {
+        delete hoverMask.dataset.active;
+      }
+    }
+    if (hud) {
+      let text = "";
+      if (hoverInfo?.inside && (mode !== "parallax" || hoverRegion)) {
+        const label = formatDepthLabel(hoverInfo.z, hoverRegion);
+        if (label) {
+          text = mode === "focus" ? `${label} · Click to focus`
+            : mode === "light" ? `3D Light · ${label}`
+              : label;
+        }
+      } else if (focusTarget?.label) {
+        text = `Focus · ${focusTarget.label}`;
+      }
+      hud.textContent = text;
+      hud.hidden = !text;
+    }
+  }
+
+  const stageInteractor = createStageInteractor({
+    getShot: () => currentFrame?.shot ?? null,
+    getStill: () => $("still-back"),
+    isEnabled: () => Boolean(state.project?.video && effectsEnabled(state.project.video, reducedMotion?.matches)),
+    onUpdate: () => sync(),
+    onHoverRegion: (region, info) => updateStageInteractUi(region, info),
+    onFocusChange: () => updateStageInteractUi(),
+  });
+
+  const stageInteraction = {
+    getMode: () => stageInteractor.getMode(),
+    setMode: (nextMode) => {
+      stageInteractor.setMode(nextMode);
+      updateStageInteractUi();
+    },
+    clearFocus: () => {
+      stageInteractor.clearFocus();
+      updateStageInteractUi();
+    },
+    hasFocus: () => Boolean(stageInteractor.getState(currentFrame?.shot)?.focusTarget),
+    handleStageClick: (event) => {
+      if (!state.project?.video || !effectsEnabled(state.project.video, reducedMotion?.matches)) return false;
+      const mode = stageInteractor.getMode();
+      if (mode === "focus" || event.shiftKey) {
+        return stageInteractor.pullFocusAt(event.clientX, event.clientY);
+      }
+      return false;
+    },
+  };
 
   function updateShotHighlights(current) {
     const nextLanes = $("lanes"), nextList = $("shot-list");
@@ -140,6 +225,13 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     const engine = $("effects-engine");
     const layers = {back, front, overlay};
     const frame = stageFrame(shots, time);
+    currentFrame = frame;
+    const stillsEl = back.parentElement;
+    if (stillsEl !== boundStillsEl) {
+      boundStillsEl = stillsEl;
+      stageInteractor.bind(stillsEl);
+      updateStageInteractUi();
+    }
     if (frame.shot !== lastMaskShot || frame.background !== lastMaskBackground) {
       lastMaskShot = frame.shot;
       lastMaskBackground = frame.background;
@@ -148,12 +240,16 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
       if (relevant.some((shot) => shot.effect_layers?.some((layer) => layer.mask_url || layer.mask_urls?.length))) {
         assetLoads.push(preloadEffectMasks(relevant));
       }
+      if (relevant.some((shot) => shot.regions?.length)) {
+        assetLoads.push(preloadRegionMasks(relevant.flatMap((shot) => shot.regions || [])));
+      }
       if (relevant.some((shot) => shot.depth_url)) {
         assetLoads.push(preloadEffectDepths(relevant));
       }
       if (assetLoads.length) {
         Promise.all(assetLoads).then(sync, sync);
       }
+      updateStageInteractUi();
     }
     showStageStills(layers, frame);
     paintStage(layers, frame, enabled, (backend, hasEffects) => {
@@ -162,7 +258,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
         : hasEffects ? "Camera only" : "Idle";
       const label = `Effects engine · ${backend ?? inactive}`;
       if (engine.textContent !== label) engine.textContent = label;
-    });
+    }, enabled ? stageInteractor.getState(frame.shot) : null);
     // Fetch the next images before they are due, so a cut never waits on the network.
     for (let i = frame.index + 1; i < Math.min(shots.length, frame.index + 3); i++) {
       const {url} = shots[i];
@@ -697,5 +793,5 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
   }
 
   return {videoRunning, visualSource, setMediaMode, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,
-          renderIllustrateActions, illustrateSummary, shotLanes, pickShot};
+          renderIllustrateActions, illustrateSummary, shotLanes, pickShot, stageInteraction};
 }

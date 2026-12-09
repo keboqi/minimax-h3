@@ -240,26 +240,37 @@ def region_url(project, mask):
 
 
 def layer_payload(project, item, stack):
-    masks = {region["id"]: region["mask"] for region in item["regions"] or ()}
-    depths = {region["id"]: region["depth_m"] for region in item["regions"] or () if region.get("depth_m") is not None}
+    by_id = {region["id"]: region for region in item["regions"] or ()}
+    masks = {rid: region["mask"] for rid, region in by_id.items()}
+    depths = {rid: region["depth_m"] for rid, region in by_id.items() if region.get("depth_m") is not None}
     payload = []
     for layer in stack:
         ids = layer_region_ids(layer)
         depth_vals = [depths[rid] for rid in ids if rid in depths]
-        depth_extra = {"region_depth_m": min(depth_vals)} if depth_vals else {}
+        boxes = [by_id[rid]["box"] for rid in ids if rid in by_id and isinstance(by_id[rid].get("box"), list) and len(by_id[rid]["box"]) == 4]
+        extra = {}
+        if depth_vals:
+            extra["region_depth_m"] = min(depth_vals)
+        if boxes:
+            x0 = min(b[0] for b in boxes)
+            y0 = min(b[1] for b in boxes)
+            x1 = max(b[2] for b in boxes)
+            y1 = max(b[3] for b in boxes)
+            extra["region_box"] = [round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)]
+            extra["region_center"] = [round((x0 + x1) * 0.5, 4), round((y0 + y1) * 0.5, 4)]
         if len(ids) > 1:
             payload.append({
                 **layer,
                 "mask_files": [masks[rid] for rid in ids],
                 "mask_urls": [region_url(project, masks[rid]) for rid in ids],
-                **depth_extra,
+                **extra,
             })
         elif len(ids) == 1:
             payload.append({
                 **layer,
                 "mask_file": masks[ids[0]],
                 "mask_url": region_url(project, masks[ids[0]]),
-                **depth_extra,
+                **extra,
             })
         else:
             payload.append(layer)

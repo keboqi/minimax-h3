@@ -27,12 +27,14 @@ CATALOG = {
     )}
     for key, preset in EFFECT_PRESETS.items()
 }
+ANCHORABLE_PRESETS = frozenset({"warm_glow", "flicker", "spotlight", "sunbeams", "lightning"})
 LAYER_FIELDS = {
     "preset_or_presets": "single preset ID (`preset`) or ordered list (`presets`) sharing the same mode, target, intensity, and feather",
     "mode": "full_frame, inside, outside, or behind",
     "region_id_or_region_ids": "required when mode != full_frame; single ID (`region_id`) or list of IDs (`region_ids`) combined into one mask",
     "intensity": "optional 0–1 for non-camera presets",
     "feather": "optional 0–32 pixels for masked non-camera presets",
+    "anchor": "optional normalized `[x, y]` origin in 0–1 for positional presets (`warm_glow`, `flicker`, `spotlight`, `sunbeams`, `lightning`)",
 }
 NEW_REGION_FIELDS = {
     "id": "temporary ID such as `new_1` referenced by `region_id` or `region_ids` in `effects`",
@@ -123,6 +125,14 @@ def check_stack(value, regions):
                     if type(number) not in (int, float) or not 0 <= number <= maximum or not isfinite(number):
                         raise H3Error(f"Effect {key} must be between 0 and {maximum}.")
                     clean[key] = number
+                if "anchor" in layer and layer["anchor"] is not None and preset in ANCHORABLE_PRESETS:
+                    raw_anchor = layer["anchor"]
+                    if not isinstance(raw_anchor, list) or len(raw_anchor) != 2:
+                        raise H3Error("Effect anchor must be an [x, y] coordinate between 0 and 1.")
+                    clean["anchor"] = [
+                        _unit_number(raw_anchor[0], "Effect anchor coordinates must be between 0 and 1."),
+                        _unit_number(raw_anchor[1], "Effect anchor coordinates must be between 0 and 1."),
+                    ]
             stack.append(clean)
             if len(stack) > MAX_LAYERS:
                 raise H3Error(f"Use an ordered list of up to {MAX_LAYERS} effect layers.")
