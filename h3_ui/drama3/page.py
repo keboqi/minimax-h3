@@ -67,7 +67,7 @@ STATIC = Path(__file__).with_name("page")
 STATIC_TYPES = {name: "application/javascript" for name in ("app.js", "workspace.js", "saves.js", "transport.js",
                   "script.js", "scriptview.js", "jump.js", "cast.js", "mix.js", "video.js", "effects.js", "effects_webgpu.js",
                   "effects_picker.js", "effects_pass.js",
-                  "library.js", "project.js", "batch.js", "fullscreen.js", "layout.js", "stage.js")}
+                  "library.js", "project.js", "batch.js", "fullscreen.js", "layout.js", "stage.js", "stage_interact.js")}
 STATIC_TYPES["app.css"] = "text/css"
 STATIC_TYPES.update({f"effect-demo-{kind}.webp": "image/webp" for kind in ("camera", "atmosphere", "lighting")})
 GENERATE, REMIX, REGENERATE = "generate", "remix", "regenerate"

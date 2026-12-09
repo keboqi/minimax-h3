@@ -1849,6 +1849,12 @@ class Drama3PageVideoTests(unittest.TestCase):
         scene_b = effects_export.EffectScene("rev1", no_regions, [])
         self.assertEqual(scene_a.revision, scene_b.revision)
 
+        # Every JS module in h3_ui/drama3/page must be served by STATIC_TYPES.
+        from h3_ui.drama3 import page as drama3_page
+
+        on_disk_js = {path.name for path in drama3_page.STATIC.glob("*.js")}
+        self.assertTrue(on_disk_js.issubset(drama3_page.STATIC_TYPES), on_disk_js - set(drama3_page.STATIC_TYPES))
+
 
 if __name__ == "__main__":
     unittest.main()
