@@ -97,6 +97,7 @@ def test_global_llm_config_defaults_persistence_and_session_openai_key(
         "H3_BASALT_PORT",
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
+        "OPENAI_MODEL",
     ):
         monkeypatch.delenv(key, raising=False)
     llm_config.clear_session_openai_key("alice")
@@ -106,6 +107,10 @@ def test_global_llm_config_defaults_persistence_and_session_openai_key(
     assert defaults.basalt_model == DEFAULT_BASALT_LLM_MODEL
     assert defaults.basalt_port == llm_config.DEFAULT_BASALT_PORT
     assert defaults.basalt_sleep_mode == "auto"
+
+    monkeypatch.setenv("OPENAI_MODEL", "custom-openai-model")
+    assert llm_config.default_llm_settings().openai_model == "custom-openai-model"
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
 
     saved = llm_config.save_llm_settings(
         llm_config.LLMGlobalSettings(

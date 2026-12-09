@@ -282,7 +282,7 @@ def default_llm_settings() -> LLMGlobalSettings:
         maximum=1048576,
     )
     basalt_reasoning = _normalize_reasoning(env.get("H3_BASALT_REASONING") or "off")
-    openai_model = str(env.get("H3_OPENAI_MODEL") or "").strip() or DEFAULT_OPENAI_PROMPT_MODEL
+    openai_model = str(env.get("OPENAI_MODEL") or "").strip() or DEFAULT_OPENAI_PROMPT_MODEL
     openai_base_url = str(env.get("OPENAI_BASE_URL") or "").strip()
     return LLMGlobalSettings(
         provider=provider,
