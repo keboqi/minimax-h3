@@ -5,7 +5,58 @@ import {clientPointToImageUv, createStageInteractor, formatDepthLabel} from "./s
 
 const FULL_FRAME = "full_frame";
 const MAX_TOTAL_REGIONS = 24;
-const ANCHORABLE_PRESETS = new Set(["warm_glow", "flicker", "spotlight", "sunbeams", "lightning"]);
+const ANCHORABLE_PRESETS = new Set(["light_3d", "env_light", "warm_glow", "flicker", "spotlight", "cold_tint", "sunbeams", "lightning"]);
+const DYNAMIC_LIGHT_PRESETS = new Set(["light_3d", "env_light", "warm_glow", "flicker", "spotlight", "cold_tint", "lightning", "flash", "dream_bloom"]);
+const LIGHT_COLOR_OPTIONS = [
+  ["", "Preset default"],
+  ["daylight", "Daylight sun"],
+  ["golden_hour", "Golden hour"],
+  ["dawn", "Rose dawn"],
+  ["dusk", "Twilight dusk"],
+  ["night", "Deep night"],
+  ["overcast", "Overcast sky"],
+  ["warm", "Warm tungsten"],
+  ["amber", "Amber lantern"],
+  ["gold", "Golden beacon"],
+  ["white", "Crisp white"],
+  ["cool", "Cool blue"],
+  ["moonlight", "Moonlight"],
+  ["cyan", "Abyssal cyan"],
+  ["fire", "Fire orange"],
+  ["crimson", "Crimson alarm"],
+  ["emerald", "Emerald sea"],
+  ["violet", "Ethereal violet"],
+];
+const LIGHT_LEVEL_OPTIONS = [
+  ["", "Default"],
+  ["subtle", "Subtle fill"],
+  ["balanced", "Balanced key"],
+  ["dramatic", "Dramatic noir"],
+  ["bright", "Bright blazing"],
+];
+const LIGHT_MOTION_OPTIONS = [
+  ["", "Default"],
+  ["steady", "Steady"],
+  ["breathe", "Breathe"],
+  ["flicker", "Flicker"],
+  ["sweep", "Sweep sun/beam"],
+  ["orbit", "3D orbit"],
+  ["clouds", "Cloud shadows"],
+  ["day_to_night", "Day → night"],
+  ["night_to_day", "Night → day"],
+  ["swell", "Swell up"],
+  ["fade", "Fade out"],
+  ["pulse", "Rhythmic pulse"],
+  ["storm", "Storm surge"],
+];
+const FOCUS_PULL_OPTIONS = [
+  ["", "Auto / none"],
+  ["near_to_far", "Near → far"],
+  ["far_to_near", "Far → near"],
+  ["rack_in", "Rack in"],
+  ["subject_shift", "Plane switch"],
+  ["shallow", "Shallow hold"],
+];
 const MODE_LABELS = {full_frame: "Full frame", inside: "Inside", outside: "Outside", behind: "Behind"};
 const SEG_COLORS = 12;
 const regionColor = (index) => `var(--seg-${index % SEG_COLORS})`;
@@ -14,6 +65,7 @@ const maskUrl = (url) => `url("${String(url).replace(/["\\]/g, "\\$&")}")`;
 const layerRegions = (layer) => layer.region_ids?.length ? layer.region_ids : (layer.region_id ? [layer.region_id] : []);
 const sameRegions = (a, b) => a.length === b.length && a.every((id, index) => id === b[index]);
 const sameAnchor = (a, b) => (!a && !b) || (Array.isArray(a) && Array.isArray(b) && a[0] === b[0] && a[1] === b[1]);
+const sameLightStyle = (a, b) => (a.color || "") === (b.color || "") && (a.light_level || "") === (b.light_level || "") && (a.light_motion || "") === (b.light_motion || "");
 const round4 = (v) => Math.round(v * 10000) / 10000;
 
 export function layersToSets(layers, catalog = {}) {
@@ -23,11 +75,21 @@ export function layersToSets(layers, catalog = {}) {
     const regionIds = mode === FULL_FRAME ? [] : layerRegions(layer);
     const isCamera = catalog[layer.preset]?.kind === "camera";
     const anchor = Array.isArray(layer.anchor) && layer.anchor.length === 2 ? [...layer.anchor] : undefined;
+    const focusRegions = isCamera && Array.isArray(layer.focus_regions) && layer.focus_regions.length ? [...layer.focus_regions] : undefined;
+    const lightStyle = !isCamera && DYNAMIC_LIGHT_PRESETS.has(layer.preset)
+      ? {
+        ...(layer.color ? {color: layer.color} : {}),
+        ...(layer.light_level ? {light_level: layer.light_level} : {}),
+        ...(layer.light_motion ? {light_motion: layer.light_motion} : {}),
+      }
+      : {};
     const prev = sets[sets.length - 1];
     if (prev && prev.mode === mode && sameRegions(prev.region_ids, regionIds)) {
       if (isCamera) {
         if (mode === FULL_FRAME && !prev.presets.some((preset) => catalog[preset]?.kind === "camera")) {
           prev.presets.push(layer.preset);
+          if (layer.focus_pull) prev.focus_pull = layer.focus_pull;
+          if (focusRegions) prev.focus_regions = focusRegions;
           continue;
         }
       } else {
@@ -37,12 +99,18 @@ export function layersToSets(layers, catalog = {}) {
           prev.intensity = layer.intensity;
           if (mode !== FULL_FRAME) prev.feather = layer.feather;
           if (anchor) prev.anchor = anchor;
+          Object.assign(prev, lightStyle);
           continue;
         }
+        const prevHasDynLight = prev.presets.some((preset) => DYNAMIC_LIGHT_PRESETS.has(preset));
+        const curHasDynLight = DYNAMIC_LIGHT_PRESETS.has(layer.preset);
+        const compatibleLight = !prevHasDynLight || !curHasDynLight || sameLightStyle(prev, lightStyle);
         if ((prev.intensity ?? 1) === (layer.intensity ?? 1)
             && (mode === FULL_FRAME || (prev.feather ?? 1) === (layer.feather ?? 1))
-            && sameAnchor(prev.anchor, anchor)) {
+            && sameAnchor(prev.anchor, anchor)
+            && compatibleLight) {
           prev.presets.push(layer.preset);
+          if (!prevHasDynLight && curHasDynLight) Object.assign(prev, lightStyle);
           continue;
         }
       }
@@ -54,6 +122,9 @@ export function layersToSets(layers, catalog = {}) {
       intensity: isCamera ? undefined : layer.intensity,
       feather: isCamera || mode === FULL_FRAME ? undefined : layer.feather,
       ...(anchor ? {anchor} : {}),
+      ...(isCamera && layer.focus_pull ? {focus_pull: layer.focus_pull} : {}),
+      ...(focusRegions ? {focus_regions: focusRegions} : {}),
+      ...lightStyle,
     });
   }
   return sets;
@@ -67,7 +138,12 @@ export function setsToLayers(sets, catalog = {}) {
     const effectiveMode = mode !== FULL_FRAME && regionIds.length ? mode : FULL_FRAME;
     for (const preset of set.presets || []) {
       if (catalog[preset]?.kind === "camera") {
-        layers.push({preset, mode: FULL_FRAME});
+        const camLayer = {preset, mode: FULL_FRAME};
+        if (set.focus_pull) camLayer.focus_pull = set.focus_pull;
+        if (Array.isArray(set.focus_regions) && set.focus_regions.length) {
+          camLayer.focus_regions = [...new Set(set.focus_regions)].slice(0, 2);
+        }
+        layers.push(camLayer);
         continue;
       }
       const layer = {preset, mode: effectiveMode};
@@ -79,6 +155,11 @@ export function setsToLayers(sets, catalog = {}) {
       if (effectiveMode !== FULL_FRAME && set.feather !== undefined) layer.feather = set.feather;
       if (Array.isArray(set.anchor) && set.anchor.length === 2 && ANCHORABLE_PRESETS.has(preset)) {
         layer.anchor = [round4(set.anchor[0]), round4(set.anchor[1])];
+      }
+      if (DYNAMIC_LIGHT_PRESETS.has(preset)) {
+        if (set.color) layer.color = set.color;
+        if (set.light_level) layer.light_level = set.light_level;
+        if (set.light_motion) layer.light_motion = set.light_motion;
       }
       layers.push(layer);
     }
@@ -94,8 +175,17 @@ function pruneSetFields(set, catalog) {
   if (!set.presets.some((preset) => catalog[preset]?.kind !== "camera")) {
     set.intensity = undefined;
   }
+  if (!set.presets.some((preset) => catalog[preset]?.kind === "camera")) {
+    set.focus_pull = undefined;
+    set.focus_regions = undefined;
+  }
   if (!set.presets.some((preset) => ANCHORABLE_PRESETS.has(preset))) {
     set.anchor = undefined;
+  }
+  if (!set.presets.some((preset) => DYNAMIC_LIGHT_PRESETS.has(preset))) {
+    set.color = undefined;
+    set.light_level = undefined;
+    set.light_motion = undefined;
   }
 }
 
@@ -123,6 +213,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     region_ids: [...(set.region_ids || [])],
     presets: [...(set.presets || [])],
     ...(Array.isArray(set.anchor) ? {anchor: [...set.anchor]} : {}),
+    ...(Array.isArray(set.focus_regions) ? {focus_regions: [...set.focus_regions]} : {}),
   }));
   const dialog = () => $("effect-pass-dialog");
   const presetDialog = () => $("effect-preset-dialog");
@@ -218,6 +309,16 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       const boxes = targets.map((r) => r.box).filter((b) => Array.isArray(b) && b.length === 4);
       const extra = {};
       if (depthVals.length) extra.region_depth_m = Math.min(...depthVals);
+      if (Array.isArray(effect.focus_regions) && effect.focus_regions.length) {
+        const focusTargets = effect.focus_regions.map((id) => byId.get(id)).filter(Boolean);
+        const fDepths = focusTargets.map((r) => r.depth_m).filter((value) => value != null);
+        if (fDepths.length) extra.focus_depths_m = fDepths;
+        const fCenters = focusTargets
+          .map((r) => r.box)
+          .filter((b) => Array.isArray(b) && b.length === 4)
+          .map((b) => [round4((b[0] + b[2]) * 0.5), round4((b[1] + b[3]) * 0.5)]);
+        if (fCenters.length) extra.focus_centers = fCenters;
+      }
       if (boxes.length) {
         const x0 = Math.min(...boxes.map((b) => b[0]));
         const y0 = Math.min(...boxes.map((b) => b[1]));
@@ -228,7 +329,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       }
       if (ids.length > 1) return {...effect, ...extra, mask_urls: targets.map((r) => r.url).filter(Boolean)};
       if (ids.length === 1) return {...effect, ...extra, mask_url: targets[0]?.url};
-      return effect;
+      return Object.keys(extra).length ? {...effect, ...extra} : effect;
     });
   }
 
@@ -263,8 +364,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       if (set.presets.includes("sunbeams")) return [(x0 + x1) * 0.5, Math.max(0.04, y0 * 0.72 + y1 * 0.28)];
       return [(x0 + x1) * 0.5, (y0 + y1) * 0.5];
     }
-    if (set.presets.some((p) => p === "sunbeams" || p === "lightning")) {
-      return [depthMeta?.sky_dir?.u ?? 0.26, depthMeta?.sky_dir?.v ?? 0.12];
+    if (set.presets.some((p) => p === "sunbeams" || p === "lightning" || p === "env_light")) {
+      return [depthMeta?.sky_dir?.u ?? 0.42, Math.min(0.24, depthMeta?.sky_dir?.v ?? 0.10)];
     }
     if (set.presets.includes("spotlight")) {
       return [depthMeta?.subject_uv?.[0] ?? 0.5, depthMeta?.subject_uv?.[1] ?? 0.46];
@@ -890,6 +991,90 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
               oninput: (event) => { readout.textContent = fmt(Number(event.target.value)); },
               onchange: (event) => { set[key] = Number(event.target.value); render(true); }}));
         })) : null,
+    set.presets.some((id) => DYNAMIC_LIGHT_PRESETS.has(id)) ? h("div", {class: "pass-layer-ranges"},
+      h("label", {class: "pass-range"},
+        h("span", {class: "pass-range-head"}, h("span", {}, "Light color")),
+        (() => {
+          const curColor = set.color || "";
+          const hasNamed = LIGHT_COLOR_OPTIONS.some(([val]) => val === curColor);
+          const opts = hasNamed ? LIGHT_COLOR_OPTIONS : [...LIGHT_COLOR_OPTIONS, [curColor, curColor]];
+          const el = select("Light color", (event) => {
+            set.color = event.target.value || undefined;
+            render(true);
+          }, opts.map(([val, label]) => h("option", {value: val, selected: val === curColor}, label)));
+          el.value = curColor;
+          return el;
+        })()),
+      h("label", {class: "pass-range"},
+        h("span", {class: "pass-range-head"}, h("span", {}, "Light level")),
+        (() => {
+          const curLvl = set.light_level || "";
+          const el = select("Light level", (event) => {
+            set.light_level = event.target.value || undefined;
+            render(true);
+          }, LIGHT_LEVEL_OPTIONS.map(([val, label]) => h("option", {value: val, selected: val === curLvl}, label)));
+          el.value = curLvl;
+          return el;
+        })()),
+      h("label", {class: "pass-range"},
+        h("span", {class: "pass-range-head"}, h("span", {}, "Light motion")),
+        (() => {
+          const curMot = set.light_motion || "";
+          const el = select("Light motion", (event) => {
+            set.light_motion = event.target.value || undefined;
+            render(true);
+          }, LIGHT_MOTION_OPTIONS.map(([val, label]) => h("option", {value: val, selected: val === curMot}, label)));
+          el.value = curMot;
+          return el;
+        })())) : null,
+    hasCamera ? h("div", {class: "pass-layer-ranges"},
+      h("label", {class: "pass-range"},
+        h("span", {class: "pass-range-head"}, h("span", {}, "Focus switch")),
+        (() => {
+          const curFp = set.focus_pull || "";
+          const el = select("Focus switch", (event) => {
+            set.focus_pull = event.target.value || undefined;
+            render(true);
+          }, FOCUS_PULL_OPTIONS.map(([val, label]) => h("option", {value: val, selected: val === curFp}, label)));
+          el.value = curFp;
+          return el;
+        })()),
+      shot.regions.length ? h("label", {class: "pass-range"},
+        h("span", {class: "pass-range-head"}, h("span", {}, "Focus start")),
+        (() => {
+          const r0 = set.focus_regions?.[0] || "";
+          const el = select("Focus start region", (event) => {
+            const next0 = event.target.value;
+            const prev1 = set.focus_regions?.[1];
+            const next = [next0, prev1].filter(Boolean);
+            set.focus_regions = next.length ? [...new Set(next)] : undefined;
+            render(true);
+          }, [
+            h("option", {value: "", selected: !r0}, "Auto depth"),
+            ...shot.regions.map((region) => h("option", {value: region.id, selected: region.id === r0},
+              `${region.label}${region.depth_m != null ? ` (${region.depth_m}m)` : ""}`)),
+          ]);
+          el.value = r0;
+          return el;
+        })()) : null,
+      shot.regions.length > 1 && set.focus_regions?.[0] ? h("label", {class: "pass-range"},
+        h("span", {class: "pass-range-head"}, h("span", {}, "Focus end")),
+        (() => {
+          const r1 = set.focus_regions?.[1] || "";
+          const el = select("Focus end region", (event) => {
+            const next1 = event.target.value;
+            const cur0 = set.focus_regions?.[0];
+            const next = [cur0, next1].filter(Boolean);
+            set.focus_regions = next.length ? [...new Set(next)] : undefined;
+            render(true);
+          }, [
+            h("option", {value: "", selected: !r1}, "Hold single"),
+            ...shot.regions.filter((r) => r.id !== set.focus_regions?.[0]).map((region) => h("option", {value: region.id, selected: region.id === r1},
+              `${region.label}${region.depth_m != null ? ` (${region.depth_m}m)` : ""}`)),
+          ]);
+          el.value = r1;
+          return el;
+        })()) : null) : null,
     set.presets.some((id) => ANCHORABLE_PRESETS.has(id)) ? h("div", {class: "pass-anchor-row"},
       h("span", {class: "muted small"}, set.anchor
         ? `Origin · ${Math.round(set.anchor[0] * 100)}%, ${Math.round(set.anchor[1] * 100)}% (drag pin on preview)`

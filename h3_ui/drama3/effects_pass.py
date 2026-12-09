@@ -3,7 +3,7 @@
 from pathlib import Path
 from urllib.parse import quote
 
-from h3_app.drama3.effect_enhancement import FULL_FRAME, base_stack, layer_region_ids, revision
+from h3_app.drama3.effect_enhancement import FULL_FRAME, base_stack, layer_focus_region_ids, layer_region_ids, revision
 from h3_app.drama3.serving.planner import spoken_text
 from . import effect_depth, effect_regions
 from .visuals import stills_dir
@@ -11,6 +11,9 @@ from .visuals import stills_dir
 
 def _stack_regions_valid(stack, region_ids):
     for layer in stack:
+        focus_ids = layer_focus_region_ids(layer)
+        if focus_ids and any(rid not in region_ids for rid in focus_ids):
+            return False
         if layer.get("mode", FULL_FRAME) == FULL_FRAME:
             continue
         ids = layer_region_ids(layer)
@@ -248,11 +251,23 @@ def layer_payload(project, item, stack):
     payload = []
     for layer in stack:
         ids = layer_region_ids(layer)
+        focus_ids = layer_focus_region_ids(layer)
         depth_vals = [depths[rid] for rid in ids if rid in depths]
         boxes = [by_id[rid]["box"] for rid in ids if rid in by_id and isinstance(by_id[rid].get("box"), list) and len(by_id[rid]["box"]) == 4]
         extra = {}
         if depth_vals:
             extra["region_depth_m"] = min(depth_vals)
+        if focus_ids:
+            focus_depths = [depths[rid] for rid in focus_ids if rid in depths]
+            if focus_depths:
+                extra["focus_depths_m"] = focus_depths
+            focus_centers = []
+            for rid in focus_ids:
+                box = by_id.get(rid, {}).get("box")
+                if isinstance(box, list) and len(box) == 4:
+                    focus_centers.append([round((box[0] + box[2]) * 0.5, 4), round((box[1] + box[3]) * 0.5, 4)])
+            if focus_centers:
+                extra["focus_centers"] = focus_centers
         if boxes:
             x0 = min(b[0] for b in boxes)
             y0 = min(b[1] for b in boxes)
@@ -274,6 +289,8 @@ def layer_payload(project, item, stack):
                 "mask_url": region_url(project, masks[ids[0]]),
                 **extra,
             })
+        elif extra:
+            payload.append({**layer, **extra})
         else:
             payload.append(layer)
     return payload

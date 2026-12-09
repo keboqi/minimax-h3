@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   cameraFilter,
+  cameraFrame,
   cameraMotion,
   cameraTransform,
   colorizeDepthRgba,
@@ -14,9 +15,10 @@ import {
   paintEffects,
   preloadEffectDepths,
   resolveFocusDepthMeta,
+  resolveShotFocusDepthMeta,
 } from "../h3_ui/drama3/page/effects.js";
 import {createEffectsPass, layersToSets, setsToLayers} from "../h3_ui/drama3/page/effects_pass.js";
-import {ATMO_IDS, LIGHT_IDS} from "../h3_ui/drama3/page/effects_webgpu.js";
+import {ATMO_IDS, LIGHT_IDS, parseLightColor} from "../h3_ui/drama3/page/effects_webgpu.js";
 import {createVideo} from "../h3_ui/drama3/page/video.js";
 
 test("camera moves follow the displayed stills across an undrawn shot and a dissolve", (t) => {
@@ -124,7 +126,7 @@ test("shader IDs cover all overlays", () => {
   assert.deepEqual(Object.keys(ATMO_IDS).sort(),
     ["dust", "embers", "fireflies", "fog", "petals", "rain", "smoke", "snow", "sunbeams", "underwater"]);
   assert.deepEqual(Object.keys(LIGHT_IDS).sort(),
-    ["cold_tint", "dream_bloom", "film_grain", "flash", "flicker", "lightning", "scanlines", "spotlight", "vignette", "warm_glow"]);
+    ["cold_tint", "dream_bloom", "env_light", "film_grain", "flash", "flicker", "light_3d", "lightning", "scanlines", "spotlight", "vignette", "warm_glow"]);
 });
 
 test("dissolve crossfades outgoing and incoming overlays instead of cutting at shot start", () => {
@@ -875,6 +877,86 @@ test("stage, effects, and export pipeline forward SAM regions for full-frame sce
   assert.ok(webgpu.includes("CHARACTER_REGION_RE"));
   assert.ok(webgpu.includes("hasSceneSeg"));
   assert.ok(exportHtml.includes("preloadRegionMasks"));
+});
+
+test("3D camera moves drive viewpoint orbitX/orbitY and resolveShotFocusDepthMeta pulls focus across regions", () => {
+  const pushMid = cameraFrame(["push_in"], 0.5, 2.0);
+  assert.ok(Math.abs(pushMid.orbitX) > 0.3, `expected push_in 3D orbit arc, got ${pushMid.orbitX}`);
+  const lookStart = cameraFrame(["look_3d"], 0.0, 0.0);
+  const lookEnd = cameraFrame(["look_3d"], 1.0, 4.0);
+  assert.ok(lookStart.orbitX < -0.5 && lookEnd.orbitX > 0.5, "look_3d should arc across 3D viewpoint");
+  const dollyMid = cameraFrame(["dolly_focus"], 0.5, 2.0);
+  assert.ok(dollyMid.scale > 1.02 && dollyMid.orbitY < -0.1, "dolly_focus should combine 3D dolly and vertical arc");
+
+  const meta = {
+    subject_z: 3.0,
+    z_p10: 1.4,
+    z_p25: 2.2,
+    z_p50: 6.0,
+    z_p90: 22.0,
+    rack_start_z: 14.0,
+    subject_uv: [0.5, 0.5],
+  };
+  const layers = [{
+    preset: "dolly_focus",
+    mode: "full_frame",
+    focus_pull: "near_to_far",
+    focus_regions: ["region_fg", "region_bg"],
+    focus_depths_m: [1.5, 12.0],
+    focus_centers: [[0.3, 0.6], [0.7, 0.3]],
+  }];
+  const startFocus = resolveShotFocusDepthMeta(meta, layers, null, 0.05, 0.2, ["dolly_focus"]);
+  const midFocus = resolveShotFocusDepthMeta(meta, layers, null, 0.45, 1.8, ["dolly_focus"]);
+  const endFocus = resolveShotFocusDepthMeta(meta, layers, null, 0.9, 3.6, ["dolly_focus"]);
+  assert.equal(startFocus.focus_z, 1.5);
+  assert.ok(midFocus.focus_z > 1.5 && midFocus.focus_z < 12.0, `expected smooth diopter focus pull, got ${midFocus.focus_z}`);
+  assert.equal(endFocus.focus_z, 12.0);
+  assert.ok(endFocus.subject_uv[0] > startFocus.subject_uv[0], "subject_uv 3D pivot should track focused region");
+});
+
+test("dynamic 3D light colors, shader uniforms, Canvas 2D fallback, and effect sets round-trip cleanly", async () => {
+  assert.deepEqual(parseLightColor("cyan"), [0.36, 0.88, 1.0]);
+  const parsedHex = parseLightColor("#ff8040");
+  assert.ok(parsedHex && Math.abs(parsedHex[0] - 1) < 0.01 && Math.abs(parsedHex[1] - 0.502) < 0.01);
+  assert.equal(parseLightColor("invalid_color"), null);
+
+  const {WGSL} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  assert.ok(WGSL.includes("fn evalLightDynamics("));
+  assert.ok(WGSL.includes("lightColorParams: vec4f"));
+  assert.ok(WGSL.includes("lightStyleParams: vec4f"));
+  assert.ok(WGSL.includes("camera3dParams: vec4f"));
+  assert.ok(WGSL.includes("light == 11u"));
+  assert.ok(WGSL.includes("light == 12u"));
+  assert.ok(WGSL.includes("let pivotZ = select(dp.subjectZ, dp.focusZ, dp.focusZ > 0.0)"));
+
+  const catalog = {
+    look_3d: {kind: "camera"},
+    light_3d: {kind: "lighting"},
+    env_light: {kind: "lighting"},
+    warm_glow: {kind: "lighting"},
+    rain: {kind: "atmosphere"},
+  };
+  const layers = [
+    {preset: "look_3d", mode: "full_frame", focus_pull: "near_to_far", focus_regions: ["region_1", "region_2"]},
+    {preset: "env_light", mode: "full_frame", intensity: 0.75, anchor: [0.45, 0.1], color: "night", light_level: "dramatic", light_motion: "clouds"},
+    {preset: "light_3d", mode: "full_frame", intensity: 0.85, anchor: [0.62, 0.44], color: "cyan", light_level: "dramatic", light_motion: "sweep"},
+    {preset: "warm_glow", mode: "full_frame", intensity: 0.85, anchor: [0.62, 0.44], color: "amber", light_level: "subtle", light_motion: "flicker"},
+  ];
+  const sets = layersToSets(layers, catalog);
+  assert.equal(sets.length, 3, "differing light styles should stay in separate sets");
+  assert.deepEqual(setsToLayers(sets, catalog), layers);
+
+  // Canvas 2D fallback paints light_3d and env_light cleanly without throwing.
+  const calls = [];
+  const gradient = {addColorStop() {}};
+  const ctx = new Proxy({}, {get: (_, name) => (...args) => {
+    calls.push(name);
+    if (name === "createRadialGradient" || name === "createLinearGradient") return gradient;
+  }, set: () => true});
+  const canvas = {clientWidth: 640, clientHeight: 360, getContext: () => ctx};
+  paintEffects(canvas, ["light_3d"], 0.8);
+  paintEffects(canvas, ["env_light"], 0.8);
+  assert.ok(calls.includes("fillRect"), "expected Canvas 2D light_3d/env_light fill");
 });
 
 

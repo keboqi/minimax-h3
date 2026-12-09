@@ -19,7 +19,7 @@ const easeInOut = (p) => 0.5 - 0.5 * Math.cos(Math.PI * clamp01(p));
 const round3 = (value) => (Math.round(value * 1000) / 1000) || 0;
 
 const IDENTITY_CAMERA = Object.freeze({ tx: 0, ty: 0, scale: 1, shake: 0, angle: 0, blur: 0 });
-const STATIC_FRAME = Object.freeze({...IDENTITY_CAMERA, css: "none", filter: "none"});
+const STATIC_FRAME = Object.freeze({...IDENTITY_CAMERA, orbitX: 0, orbitY: 0, css: "none", filter: "none"});
 
 function rackBlurDecay(p, t) {
   const time = t ?? p * 4;
@@ -28,72 +28,94 @@ function rackBlurDecay(p, t) {
   return round3(0.5 + 0.5 * Math.cos(Math.PI * ((time - 0.08) / 1.02)));
 }
 
-// Single source of truth for camera kinematics; drives both CSS transforms and WebGPU/Canvas2D camera coupling.
+// Single source of truth for 3D camera kinematics; drives both CSS transforms and WebGPU 3D viewpoint parallax / focus coupling.
 const CAMERA_MOVES = {
   push_in: (p) => {
-    const scale = round3(1 + easeInOut(p) * 0.08);
-    return { css: `scale(${scale})`, tx: 0, ty: 0, scale, shake: 0, angle: 0, blur: 0 };
+    const e = easeInOut(p);
+    const scale = round3(1 + e * 0.08);
+    const arc = Math.sin(Math.PI * p);
+    const orbitX = round3(arc * 0.44);
+    const orbitY = round3(-arc * 0.16);
+    return { css: `scale(${scale})`, tx: 0, ty: 0, scale, shake: 0, angle: 0, blur: 0, orbitX, orbitY };
   },
   pull_out: (p) => {
-    const scale = round3(1.08 - easeInOut(p) * 0.08);
-    return { css: `scale(${scale})`, tx: 0, ty: 0, scale, shake: 0, angle: 0, blur: 0 };
+    const e = easeInOut(p);
+    const scale = round3(1.08 - e * 0.08);
+    const arc = Math.sin(Math.PI * p);
+    const orbitX = round3(-arc * 0.44);
+    const orbitY = round3(arc * 0.15);
+    return { css: `scale(${scale})`, tx: 0, ty: 0, scale, shake: 0, angle: 0, blur: 0, orbitX, orbitY };
   },
   pan_left: (p) => {
-    const tx = round3(3 - easeInOut(p) * 6);
+    const e = easeInOut(p);
+    const tx = round3(3 - e * 6);
     const arc = Math.sin(Math.PI * p);
     const ty = round3(-arc * 0.42);
     const scale = round3(1.08 + arc * 0.015);
     const angle = round3(-arc * 0.22);
+    const orbitX = round3(0.72 - e * 1.44);
+    const orbitY = round3(-arc * 0.16);
     const css = Math.abs(ty) < 0.001
       ? `translateX(${tx}%) scale(${scale})`
       : `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
-    return { css, tx, ty, scale, shake: 0, angle, blur: 0 };
+    return { css, tx, ty, scale, shake: 0, angle, blur: 0, orbitX, orbitY };
   },
   pan_right: (p) => {
-    const tx = round3(-3 + easeInOut(p) * 6);
+    const e = easeInOut(p);
+    const tx = round3(-3 + e * 6);
     const arc = Math.sin(Math.PI * p);
     const ty = round3(-arc * 0.42);
     const scale = round3(1.08 + arc * 0.015);
     const angle = round3(arc * 0.22);
+    const orbitX = round3(-0.72 + e * 1.44);
+    const orbitY = round3(-arc * 0.16);
     const css = Math.abs(ty) < 0.001
       ? `translateX(${tx}%) scale(${scale})`
       : `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
-    return { css, tx, ty, scale, shake: 0, angle, blur: 0 };
+    return { css, tx, ty, scale, shake: 0, angle, blur: 0, orbitX, orbitY };
   },
   pan_up: (p) => {
-    const ty = round3(-3 + easeInOut(p) * 6);
+    const e = easeInOut(p);
+    const ty = round3(-3 + e * 6);
     const arc = Math.sin(Math.PI * p);
     const tx = round3(arc * 0.36);
     const scale = round3(1.08 + arc * 0.015);
+    const orbitX = round3(arc * 0.24);
+    const orbitY = round3(0.68 - e * 1.36);
     const css = Math.abs(tx) < 0.001
       ? `translateY(${ty}%) scale(${scale})`
       : `translate(${tx}%, ${ty}%) scale(${scale})`;
-    return { css, tx, ty, scale, shake: 0, angle: 0, blur: 0 };
+    return { css, tx, ty, scale, shake: 0, angle: 0, blur: 0, orbitX, orbitY };
   },
   pan_down: (p) => {
-    const ty = round3(3 - easeInOut(p) * 6);
+    const e = easeInOut(p);
+    const ty = round3(3 - e * 6);
     const arc = Math.sin(Math.PI * p);
     const tx = round3(-arc * 0.36);
     const scale = round3(1.08 + arc * 0.015);
+    const orbitX = round3(-arc * 0.24);
+    const orbitY = round3(-0.68 + e * 1.36);
     const css = Math.abs(tx) < 0.001
       ? `translateY(${ty}%) scale(${scale})`
       : `translate(${tx}%, ${ty}%) scale(${scale})`;
-    return { css, tx, ty, scale, shake: 0, angle: 0, blur: 0 };
+    return { css, tx, ty, scale, shake: 0, angle: 0, blur: 0, orbitX, orbitY };
   },
   subtle_sway: (p, t) => {
     const time = t ?? p * 4;
     const tx = round3(Math.sin(time * 0.78) * 0.65 + Math.sin(time * 1.43) * 0.25 + Math.sin(time * 0.37) * 0.16);
     const ty = round3(Math.cos(time * 0.57) * 0.38 + Math.cos(time * 1.19) * 0.17);
     const angle = round3(Math.sin(time * 0.48) * 0.28 + Math.sin(time * 1.12) * 0.10);
+    const orbitX = round3(Math.sin(time * 0.72) * 0.50 + Math.sin(time * 1.31) * 0.18);
+    const orbitY = round3(Math.cos(time * 0.54) * 0.28 + Math.cos(time * 1.09) * 0.12);
     const css = Math.abs(angle) < 0.001
       ? `translate(${tx}%, ${ty}%) scale(1.04)`
       : `rotate(${angle}deg) translate(${tx}%, ${ty}%) scale(1.04)`;
-    return { css, tx, ty, scale: 1.04, shake: 0, angle, blur: 0 };
+    return { css, tx, ty, scale: 1.04, shake: 0, angle, blur: 0, orbitX, orbitY };
   },
   impact_shake: (p, t) => {
     const time = t ?? p * 4;
     if (time < 0 || time >= 0.45) {
-      return { css: "scale(1)", tx: 0, ty: 0, scale: 1, shake: 0, angle: 0, blur: 0 };
+      return { css: "scale(1)", tx: 0, ty: 0, scale: 1, shake: 0, angle: 0, blur: 0, orbitX: 0, orbitY: 0 };
     }
     const decay = Math.pow(1 - time / 0.45, 2);
     const snap = Math.exp(-time * 6.5);
@@ -101,10 +123,12 @@ const CAMERA_MOVES = {
     const ty = round3((Math.cos(time * 43) * 0.78 + Math.cos(time * 77) * 0.32) * decay);
     const angle = round3((Math.sin(time * 38) * 1.25 + Math.sin(time * 67) * 0.45) * snap * decay);
     const scale = round3(1 + 0.03 * decay);
+    const orbitX = round3(Math.sin(time * 48) * 0.85 * decay);
+    const orbitY = round3(Math.cos(time * 41) * 0.55 * decay);
     const css = Math.abs(angle) < 0.001
       ? `translate(${tx}%, ${ty}%) scale(${scale})`
       : `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
-    return { css, tx, ty, scale, shake: round3(decay), angle, blur: 0 };
+    return { css, tx, ty, scale, shake: round3(decay), angle, blur: 0, orbitX, orbitY };
   },
   dutch_tilt: (p) => {
     const e = easeInOut(p);
@@ -113,16 +137,44 @@ const CAMERA_MOVES = {
     const arc = Math.sin(Math.PI * p);
     const tx = round3(arc * 0.55);
     const ty = round3(-arc * 0.25);
+    const orbitX = round3(-0.55 + e * 1.10);
+    const orbitY = round3(-arc * 0.24);
     const css = Math.abs(tx) < 0.001
       ? `rotate(${angle}deg) scale(${scale})`
       : `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
-    return { css, tx, ty, scale, shake: 0, angle, blur: 0 };
+    return { css, tx, ty, scale, shake: 0, angle, blur: 0, orbitX, orbitY };
   },
   rack_focus: (p, t) => {
-    const scale = round3(1.055 - easeInOut(p) * 0.055);
+    const e = easeInOut(p);
+    const scale = round3(1.055 - e * 0.055);
     const ty = round3(-Math.sin(Math.PI * p) * 0.24);
+    const orbitX = round3(-0.34 + e * 0.68);
+    const orbitY = round3(-Math.sin(Math.PI * p) * 0.18);
     const css = Math.abs(ty) < 0.001 ? `scale(${scale})` : `translateY(${ty}%) scale(${scale})`;
-    return { css, tx: 0, ty, scale, shake: 0, angle: 0, blur: rackBlurDecay(p, t) };
+    return { css, tx: 0, ty, scale, shake: 0, angle: 0, blur: rackBlurDecay(p, t), orbitX, orbitY };
+  },
+  look_3d: (p) => {
+    const e = easeInOut(p);
+    const arc = Math.sin(Math.PI * p);
+    const tx = round3(-0.65 + e * 1.3);
+    const ty = round3(-arc * 0.28);
+    const scale = round3(1.035 + arc * 0.025);
+    const angle = round3((e - 0.5) * 0.42);
+    const orbitX = round3(-0.92 + e * 1.84);
+    const orbitY = round3(-arc * 0.36);
+    const css = `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
+    return { css, tx, ty, scale, shake: 0, angle, blur: 0, orbitX, orbitY };
+  },
+  dolly_focus: (p) => {
+    const e = easeInOut(p);
+    const arc = Math.sin(Math.PI * p);
+    const tx = round3(-0.45 + e * 0.9);
+    const ty = round3(-arc * 0.24);
+    const scale = round3(1.015 + e * 0.065);
+    const orbitX = round3(-0.74 + e * 1.48);
+    const orbitY = round3(-arc * 0.28);
+    const css = `translate(${tx}%, ${ty}%) scale(${scale})`;
+    return { css, tx, ty, scale, shake: 0, angle: 0, blur: 0, orbitX, orbitY };
   },
 };
 
@@ -269,6 +321,121 @@ export function lightningCueElapsed(cues, time) {
   return index < 0 ? 99 : leadTime - cues[index];
 }
 
+function diopterLerp(zA, zB, mixAmt) {
+  const invA = 1 / Math.max(0.2, zA);
+  const invB = 1 / Math.max(0.2, zB);
+  return round3(1 / Math.max(1e-4, invA + (invB - invA) * clamp01(mixAmt)));
+}
+
+/**
+ * Resolve optical thin-lens focus depth & coupled 3D parallax pivot for a shot:
+ * 1) Explicit camera focus_pull / focus_regions or dolly_focus preset (diopter-linear pull + pivot UV tracking)
+ * 2) Automatic dialogue speaker-turn focus_cues
+ */
+export function resolveShotFocusDepthMeta(depthMeta, layers, focusCues, progress, elapsed, effects = null) {
+  if (!depthMeta) return depthMeta;
+  const camLayer = Array.isArray(layers)
+    ? layers.find((layer) => layer && (layer.focus_pull || layer.focus_regions?.length || layer.preset === "dolly_focus"))
+    : null;
+  const hasDollyFocus = Boolean(camLayer?.preset === "dolly_focus" || effects?.includes?.("dolly_focus"));
+  const mode = camLayer?.focus_pull || (camLayer?.focus_depths_m?.length >= 2 ? "subject_shift" : (hasDollyFocus ? "subject_shift" : null));
+  if (mode) {
+    const zP10 = Math.max(0.3, Number(depthMeta.z_p10) || 1.5);
+    const zP25 = Math.max(zP10, Number(depthMeta.z_p25) || 2.5);
+    const zP50 = Math.max(zP25, Number(depthMeta.z_p50) || 6.0);
+    const zP90 = Math.max(zP50, Number(depthMeta.z_p90) || 18.0);
+    const subjectZ = Math.max(0.3, Number(depthMeta.subject_z) || zP25);
+    const rackStartZ = Math.max(0.3, Number(depthMeta.rack_start_z) || zP90);
+    const depths = Array.isArray(camLayer?.focus_depths_m)
+      ? camLayer.focus_depths_m.map(Number).filter((v) => Number.isFinite(v) && v > 0)
+      : [];
+    const centers = Array.isArray(camLayer?.focus_centers) ? camLayer.focus_centers : [];
+
+    let zStart = subjectZ;
+    let zEnd = subjectZ;
+    let uvStart = null;
+    let uvEnd = null;
+    if (depths.length >= 2) {
+      [zStart, zEnd] = depths;
+      if (centers.length >= 2) [uvStart, uvEnd] = centers;
+    } else if (depths.length === 1) {
+      const targetZ = depths[0];
+      const targetUv = centers[0] || null;
+      if (mode === "shallow") {
+        zStart = targetZ;
+        zEnd = targetZ;
+        uvStart = uvEnd = targetUv;
+      } else if (mode === "near_to_far") {
+        if (targetZ > zP10 * 1.25) {
+          zStart = zP10;
+          zEnd = targetZ;
+          uvEnd = targetUv;
+        } else {
+          zStart = targetZ;
+          zEnd = Math.max(zP90, targetZ * 2.2);
+          uvStart = targetUv;
+        }
+      } else if (mode === "far_to_near" || mode === "rack_in") {
+        zStart = Math.max(rackStartZ, targetZ * 1.8);
+        zEnd = targetZ;
+        uvEnd = targetUv;
+      } else {
+        zStart = subjectZ;
+        zEnd = targetZ;
+        uvEnd = targetUv;
+      }
+    } else if (mode === "shallow") {
+      zStart = subjectZ;
+      zEnd = subjectZ;
+    } else if (mode === "near_to_far") {
+      zStart = zP10;
+      zEnd = subjectZ > zP10 * 1.45 ? Math.max(subjectZ, zP50) : zP90;
+    } else if (mode === "far_to_near") {
+      zStart = Math.max(zP90, subjectZ * 1.6);
+      zEnd = Math.min(subjectZ, zP25);
+    } else if (mode === "rack_in") {
+      zStart = rackStartZ;
+      zEnd = subjectZ;
+    } else {
+      // subject_shift / dolly_focus default: pull smoothly across the shot's dominant near-far separation.
+      if (subjectZ > zP10 * 1.35) {
+        zStart = zP10;
+        zEnd = subjectZ;
+      } else {
+        zStart = subjectZ;
+        zEnd = Math.max(zP50, zP90 * 0.72);
+      }
+    }
+
+    const p = clamp01(progress);
+    const t = Math.max(0, Number(elapsed) || 0);
+    let mixAmt = 1;
+    if (mode === "shallow") {
+      mixAmt = 1;
+    } else if (mode === "rack_in") {
+      mixAmt = easeInOut((t - 0.08) / 1.12);
+    } else {
+      // Hold Plane A briefly (0..16%), pull smoothly across 16..74%, settle crisp on Plane B (74..100%).
+      mixAmt = easeInOut((p - 0.16) / 0.58);
+    }
+    const focusZ = diopterLerp(zStart, zEnd, mixAmt);
+    const nextMeta = { ...depthMeta, focus_z: focusZ, explicit_focus_pull: true };
+    const baseUv = Array.isArray(depthMeta.subject_uv) && depthMeta.subject_uv.length === 2
+      ? depthMeta.subject_uv
+      : [0.5, 0.46];
+    if (uvStart || uvEnd) {
+      const a = uvStart || baseUv;
+      const b = uvEnd || baseUv;
+      nextMeta.subject_uv = [
+        round3(a[0] + (b[0] - a[0]) * mixAmt),
+        round3(a[1] + (b[1] - a[1]) * mixAmt),
+      ];
+    }
+    return nextMeta;
+  }
+  return resolveFocusDepthMeta(depthMeta, focusCues, elapsed);
+}
+
 export function resolveFocusDepthMeta(depthMeta, focusCues, elapsed) {
   if (!depthMeta || !Array.isArray(focusCues) || focusCues.length < 2) return depthMeta;
   const t = Math.max(0, Number(elapsed) || 0);
@@ -342,15 +509,20 @@ export function paintEffectPreview(canvas, image, effects, seconds, duration, op
       const w = Math.max(1, Math.round(canvas.clientWidth || canvas.width || 640));
       const h = Math.max(1, Math.round(canvas.clientHeight || canvas.height || 360));
       const t = Math.max(0, seconds);
+      const progress = clamp01(seconds / Math.max(0.001, duration));
+      const resolvedDepthMeta = options.depthMeta
+        ? resolveShotFocusDepthMeta(options.depthMeta, null, null, progress, t, effects)
+        : null;
       if (renderWebGPU(canvas, atmoId, lightId, t, w, h, {
         stillBack: image,
         cam: camera,
         shotIndex: options.shotIndex ?? 0,
         cueElapsed: t,
         depthImage,
-        depthMeta: options.depthMeta ?? null,
+        depthMeta: resolvedDepthMeta,
         regionAssets: attachRegionAssets(options.regions),
-        rackActive: Boolean(effects?.includes?.("rack_focus")),
+        rackActive: Boolean(effects?.includes?.("rack_focus") || effects?.includes?.("dolly_focus")),
+        progress,
       })) {
         return;
       }
@@ -556,7 +728,7 @@ function paintShotStack(target, scratch, matte, image, layers, seconds, cue, see
     const masks = urls.map((url) => maskImages.get(url)?.image).filter((img) => img?.naturalWidth);
     if (mode !== "full_frame" && (!masks.length || masks.length !== urls.length)) continue;
     scratch.clearRect(0, 0, w, h);
-    paintLayer2D(scratch, atmosphere ? [preset] : [], atmosphere ? [] : [preset], seconds, cue, w, h, seed, cam, lightCue);
+    paintLayer2D(scratch, atmosphere ? [preset] : [], atmosphere ? [] : [preset], seconds, cue, w, h, seed, cam, lightCue, layer);
     if (mode !== "full_frame" && masks.length) {
       scratch.save();
       scratch.globalCompositeOperation = mode === "inside" ? "destination-in" : "destination-out";
@@ -686,8 +858,8 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     backDepthImage,
     regionAssets: attachRegionAssets(scene?.regions),
     backRegionAssets: fading ? attachRegionAssets(scene?.backRegions) : null,
-    rackActive: Boolean(effects?.includes?.("rack_focus")),
-    backRackActive: Boolean(fading && scene.backEffects?.includes?.("rack_focus")),
+    rackActive: Boolean(effects?.includes?.("rack_focus") || effects?.includes?.("dolly_focus")),
+    backRackActive: Boolean(fading && (scene.backEffects?.includes?.("rack_focus") || scene.backEffects?.includes?.("dolly_focus"))),
   } : null;
   if (
     atmospheres.length <= 1 &&

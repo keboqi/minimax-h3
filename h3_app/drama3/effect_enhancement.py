@@ -3,6 +3,7 @@
 from hashlib import sha256
 import json
 from math import isfinite
+import re
 
 from h3_app.errors import H3Error
 from h3_app.prompt_writers.common import read_system_prompt, write_prompt
@@ -27,14 +28,48 @@ CATALOG = {
     )}
     for key, preset in EFFECT_PRESETS.items()
 }
-ANCHORABLE_PRESETS = frozenset({"warm_glow", "flicker", "spotlight", "sunbeams", "lightning"})
+ANCHORABLE_PRESETS = frozenset({"light_3d", "env_light", "warm_glow", "flicker", "spotlight", "cold_tint", "sunbeams", "lightning"})
+DYNAMIC_LIGHT_PRESETS = frozenset({
+    "light_3d", "env_light", "warm_glow", "flicker", "spotlight", "cold_tint", "lightning", "flash", "dream_bloom",
+})
+LIGHT_COLORS = {
+    "warm": "#ffbe73",
+    "amber": "#ffa84c",
+    "gold": "#ffe29a",
+    "white": "#f5f8ff",
+    "daylight": "#fff6e5",
+    "golden_hour": "#ffad5c",
+    "dawn": "#ffbfa3",
+    "dusk": "#7a88d8",
+    "night": "#4d74b8",
+    "overcast": "#b8c8dc",
+    "cool": "#8ec0ff",
+    "moonlight": "#94bfff",
+    "cyan": "#5ce1ff",
+    "fire": "#ff7b36",
+    "crimson": "#ff4d4d",
+    "emerald": "#4be8b0",
+    "violet": "#c58bff",
+}
+LIGHT_LEVELS = ("subtle", "balanced", "dramatic", "bright")
+LIGHT_MOTIONS = (
+    "steady", "breathe", "flicker", "sweep", "orbit", "swell", "fade", "pulse", "storm",
+    "clouds", "day_to_night", "night_to_day",
+)
+FOCUS_PULL_MODES = ("near_to_far", "far_to_near", "rack_in", "subject_shift", "shallow")
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 LAYER_FIELDS = {
     "preset_or_presets": "single preset ID (`preset`) or ordered list (`presets`) sharing the same mode, target, intensity, and feather",
     "mode": "full_frame, inside, outside, or behind",
     "region_id_or_region_ids": "required when mode != full_frame; single ID (`region_id`) or list of IDs (`region_ids`) combined into one mask",
     "intensity": "optional 0–1 for non-camera presets",
     "feather": "optional 0–32 pixels for masked non-camera presets",
-    "anchor": "optional normalized `[x, y]` origin in 0–1 for positional presets (`warm_glow`, `flicker`, `spotlight`, `sunbeams`, `lightning`)",
+    "anchor": "optional normalized `[x, y]` origin in 0–1 for positional presets (`light_3d`, `env_light`, `warm_glow`, `flicker`, `spotlight`, `cold_tint`, `sunbeams`, `lightning`)",
+    "color": f"optional light color for lighting presets: one of {', '.join(LIGHT_COLORS)} or `#RRGGBB` hex",
+    "light_level": f"optional lighting contrast/exposure level for lighting presets: {' | '.join(LIGHT_LEVELS)}",
+    "light_motion": f"optional dynamic 3D light evolution for lighting presets: {' | '.join(LIGHT_MOTIONS)}",
+    "focus_pull": f"optional optical depth-of-field / focus-switch mode for camera presets: {' | '.join(FOCUS_PULL_MODES)}",
+    "focus_regions": "optional 1 or 2 `region_id`s on the same shot for camera presets to lock focus onto (`[r0]`) or pull optical focus & 3D parallax pivot between (`[r0, r1]`)",
 }
 NEW_REGION_FIELDS = {
     "id": "temporary ID such as `new_1` referenced by `region_id` or `region_ids` in `effects`",
@@ -65,6 +100,34 @@ def layer_region_ids(layer):
     if isinstance(layer.get("region_id"), str):
         return [layer["region_id"]]
     return []
+
+
+def layer_focus_region_ids(layer):
+    raw = layer.get("focus_regions")
+    if isinstance(raw, list):
+        return [rid for rid in raw if isinstance(rid, str)]
+    return []
+
+
+def layer_all_region_ids(layer):
+    return list(dict.fromkeys([*layer_region_ids(layer), *layer_focus_region_ids(layer)]))
+
+
+def _check_light_color(value):
+    if not isinstance(value, str):
+        raise H3Error("Effect color must be a named light color or #RRGGBB hex string.")
+    cleaned = value.strip().lower()
+    if cleaned in LIGHT_COLORS or _HEX_COLOR_RE.match(cleaned):
+        return cleaned
+    raise H3Error(f"Unsupported light color: {value}.")
+
+
+def _check_focus_regions(raw, regions):
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 2 or any(
+        not isinstance(rid, str) or rid not in regions for rid in raw
+    ):
+        raise H3Error("Camera focus_regions must list 1 or 2 valid region IDs from this shot.")
+    return list(dict.fromkeys(raw))
 
 
 def _layer_region_target(layer, mode, regions):
@@ -116,7 +179,15 @@ def check_stack(value, regions):
                     raise H3Error("Use one camera move per shot.")
                 camera = True
             clean = {"preset": preset, "mode": mode, **target}
-            if spec["kind"] != "camera":
+            if spec["kind"] == "camera":
+                if "focus_pull" in layer and layer["focus_pull"] is not None:
+                    fp = layer["focus_pull"]
+                    if not isinstance(fp, str) or fp not in FOCUS_PULL_MODES:
+                        raise H3Error(f"Effect focus_pull must be one of {', '.join(FOCUS_PULL_MODES)}.")
+                    clean["focus_pull"] = fp
+                if "focus_regions" in layer and layer["focus_regions"] is not None:
+                    clean["focus_regions"] = _check_focus_regions(layer["focus_regions"], regions)
+            else:
                 limits = (("intensity", 1), ("feather", 32)) if mode != FULL_FRAME else (("intensity", 1),)
                 for key, maximum in limits:
                     if key not in layer:
@@ -133,6 +204,19 @@ def check_stack(value, regions):
                         _unit_number(raw_anchor[0], "Effect anchor coordinates must be between 0 and 1."),
                         _unit_number(raw_anchor[1], "Effect anchor coordinates must be between 0 and 1."),
                     ]
+                if preset in DYNAMIC_LIGHT_PRESETS:
+                    if "color" in layer and layer["color"] is not None:
+                        clean["color"] = _check_light_color(layer["color"])
+                    if "light_level" in layer and layer["light_level"] is not None:
+                        lvl = layer["light_level"]
+                        if not isinstance(lvl, str) or lvl not in LIGHT_LEVELS:
+                            raise H3Error(f"Effect light_level must be one of {', '.join(LIGHT_LEVELS)}.")
+                        clean["light_level"] = lvl
+                    if "light_motion" in layer and layer["light_motion"] is not None:
+                        mot = layer["light_motion"]
+                        if not isinstance(mot, str) or mot not in LIGHT_MOTIONS:
+                            raise H3Error(f"Effect light_motion must be one of {', '.join(LIGHT_MOTIONS)}.")
+                        clean["light_motion"] = mot
             stack.append(clean)
             if len(stack) > MAX_LAYERS:
                 raise H3Error(f"Use an ordered list of up to {MAX_LAYERS} effect layers.")
@@ -347,7 +431,7 @@ def check_shot_reply(reply, shot, token, *, verify_revision=True):
     new_regions = check_new_regions(item.get("new_regions"), existing_ids)
     allowed_ids = existing_ids | {region["id"] for region in new_regions}
     stack = check_stack(item.get("effects"), allowed_ids)
-    referenced = {rid for layer in stack for rid in layer_region_ids(layer)}
+    referenced = {rid for layer in stack for rid in layer_all_region_ids(layer)}
     used_new_regions = [region for region in new_regions if region["id"] in referenced]
     return {
         "shot_id": shot_id,
@@ -383,11 +467,28 @@ def resolve_shot_stack(decision, shot, region_id_map=None, *, extra_warnings=())
     remapped = []
     dropped_labels = []
     for layer in decision["effects"]:
-        if layer.get("mode", FULL_FRAME) == FULL_FRAME:
-            remapped.append(dict(layer))
+        item = dict(layer)
+        if "focus_regions" in item:
+            resolved_focus = []
+            for rid in layer_focus_region_ids(item):
+                if rid in existing_ids:
+                    resolved_focus.append(rid)
+                elif rid in mapping:
+                    resolved_focus.append(mapping[rid])
+                else:
+                    label = labels_by_new.get(rid, rid)
+                    if label not in dropped_labels:
+                        dropped_labels.append(label)
+            resolved_focus = list(dict.fromkeys(resolved_focus))
+            if resolved_focus:
+                item["focus_regions"] = resolved_focus
+            else:
+                item.pop("focus_regions", None)
+        if item.get("mode", FULL_FRAME) == FULL_FRAME:
+            remapped.append(item)
             continue
         resolved_ids = []
-        for rid in layer_region_ids(layer):
+        for rid in layer_region_ids(item):
             if rid in existing_ids:
                 resolved_ids.append(rid)
             elif rid in mapping:
@@ -400,7 +501,7 @@ def resolve_shot_stack(decision, shot, region_id_map=None, *, extra_warnings=())
         if not resolved_ids:
             continue
         target = {"region_id": resolved_ids[0]} if len(resolved_ids) == 1 else {"region_ids": resolved_ids}
-        remapped.append({k: v for k, v in layer.items() if k not in ("region_id", "region_ids")} | target)
+        remapped.append({k: v for k, v in item.items() if k not in ("region_id", "region_ids")} | target)
 
     if dropped_labels and not warnings:
         warnings.append(f"Skipped unsegmented target(s): {', '.join(dropped_labels)}.")

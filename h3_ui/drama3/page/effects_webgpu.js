@@ -11,9 +11,66 @@ export const ATMO_IDS = {
 export const LIGHT_IDS = {
   lightning: 1, flash: 2, warm_glow: 3, cold_tint: 4, flicker: 5,
   vignette: 6, film_grain: 7, dream_bloom: 8, scanlines: 9, spotlight: 10,
+  light_3d: 11, env_light: 12,
 };
 
-const UNIFORM_STRUCT_BYTES = 368;
+export const LIGHT_COLOR_RGB = {
+  warm: [1.0, 0.75, 0.45],
+  amber: [1.0, 0.66, 0.30],
+  gold: [1.0, 0.89, 0.60],
+  white: [0.96, 0.97, 1.0],
+  daylight: [1.0, 0.96, 0.90],
+  golden_hour: [1.0, 0.68, 0.36],
+  dawn: [1.0, 0.75, 0.64],
+  dusk: [0.48, 0.53, 0.85],
+  night: [0.30, 0.45, 0.72],
+  overcast: [0.72, 0.78, 0.86],
+  cool: [0.56, 0.75, 1.0],
+  moonlight: [0.58, 0.75, 1.0],
+  cyan: [0.36, 0.88, 1.0],
+  fire: [1.0, 0.48, 0.21],
+  crimson: [1.0, 0.30, 0.30],
+  emerald: [0.29, 0.91, 0.69],
+  violet: [0.77, 0.55, 1.0],
+};
+
+export const LIGHT_LEVEL_IDS = {
+  balanced: 0,
+  subtle: 1,
+  dramatic: 2,
+  bright: 3,
+};
+
+export const LIGHT_MOTION_IDS = {
+  steady: 0,
+  breathe: 1,
+  flicker: 2,
+  sweep: 3,
+  orbit: 4,
+  swell: 5,
+  fade: 6,
+  pulse: 7,
+  storm: 8,
+  clouds: 9,
+  day_to_night: 10,
+  night_to_day: 11,
+};
+
+export function parseLightColor(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const key = value.trim().toLowerCase();
+  if (Object.hasOwn(LIGHT_COLOR_RGB, key)) return LIGHT_COLOR_RGB[key];
+  if (/^#[0-9a-f]{6}$/.test(key)) {
+    return [
+      parseInt(key.slice(1, 3), 16) / 255,
+      parseInt(key.slice(3, 5), 16) / 255,
+      parseInt(key.slice(5, 7), 16) / 255,
+    ];
+  }
+  return null;
+}
+
+const UNIFORM_STRUCT_BYTES = 416;
 const UNIFORM_STRIDE = 512;
 const UNIFORM_SLOT_FLOATS = UNIFORM_STRIDE / 4;
 const MAX_UNIFORM_SLOTS = 48;
@@ -502,7 +559,9 @@ function parallaxMotionActive(cam, pointer) {
     (cam && (
       Math.abs(cam.tx || 0) > 0.001 ||
       Math.abs(cam.ty || 0) > 0.001 ||
-      Math.abs((cam.scale ?? 1) - 1) > 0.001
+      Math.abs((cam.scale ?? 1) - 1) > 0.001 ||
+      Math.abs(cam.orbitX || 0) > 0.002 ||
+      Math.abs(cam.orbitY || 0) > 0.002
     )) ||
     (pointer && (
       Math.abs(pointer.parallaxX || 0) > 0.002 ||
@@ -963,7 +1022,7 @@ function writeDepthUniforms(baseFloatIdx, meta, hasDepth) {
 }
 
 const DEG_TO_RAD = Math.PI / 180;
-const IDENTITY_CAM = { tx: 0, ty: 0, scale: 1, shake: 0, angle: 0, blur: 0 };
+const IDENTITY_CAM = { tx: 0, ty: 0, scale: 1, shake: 0, angle: 0, blur: 0, orbitX: 0, orbitY: 0 };
 
 function writeShotUniformSlot(slotIdx, {
   w, h, seconds, backSeconds = 0, fadeMix = 1, shotSeed = 0, backShotSeed = 0, texMode = 0,
@@ -974,6 +1033,7 @@ function writeShotUniformSlot(slotIdx, {
   depthMeta = null, hasDepth = false, backDepthMeta = null, hasBackDepth = false,
   intensity = 1, maskMode = 0, maskRefZ = 0, hasMask = false, hasSceneSeg = false,
   layerAnchor = null, pointer = null,
+  lightColor = null, lightStyle = null, shotProgress = -1,
 }) {
   const b = slotIdx * UNIFORM_SLOT_FLOATS;
   uniformFloats[b + 0] = w;
@@ -1044,6 +1104,23 @@ function writeShotUniformSlot(slotIdx, {
   uniformFloats[b + 89] = pointer?.parallaxY ?? 0;
   uniformFloats[b + 90] = pointer?.depthZ ?? 0;
   uniformFloats[b + 91] = hasSceneSeg ? 1 : 0;
+
+  const hasColor = Boolean(Array.isArray(lightColor) && lightColor.length === 3);
+  uniformFloats[b + 92] = hasColor ? lightColor[0] : 1;
+  uniformFloats[b + 93] = hasColor ? lightColor[1] : 0.88;
+  uniformFloats[b + 94] = hasColor ? lightColor[2] : 0.68;
+  uniformFloats[b + 95] = hasColor ? 1 : 0;
+
+  const hasStyle = Boolean(lightStyle && lightStyle.hasStyle);
+  uniformFloats[b + 96] = lightStyle?.levelId ?? 0;
+  uniformFloats[b + 97] = lightStyle?.motionId ?? 0;
+  uniformFloats[b + 98] = Number.isFinite(shotProgress) ? shotProgress : -1;
+  uniformFloats[b + 99] = hasStyle ? 1 : 0;
+
+  uniformFloats[b + 100] = cam?.orbitX ?? 0;
+  uniformFloats[b + 101] = cam?.orbitY ?? 0;
+  uniformFloats[b + 102] = backCam?.orbitX ?? 0;
+  uniformFloats[b + 103] = backCam?.orbitY ?? 0;
 }
 
 const IMAGE_ATMOSPHERE = new Set(["rain", "fog", "embers", "sunbeams", "smoke", "underwater"].map((id) => ATMO_IDS[id]));
@@ -1052,12 +1129,16 @@ const IMAGE_LIGHT = new Set(Object.values(LIGHT_IDS).filter((id) => id !== LIGHT
 export function camMoves(cam, effects = null) {
   return Boolean(
     effects?.includes?.("rack_focus") ||
+    effects?.includes?.("look_3d") ||
+    effects?.includes?.("dolly_focus") ||
     (cam && (
       cam.blur || cam.shake ||
       Math.abs(cam.tx || 0) > 0.001 ||
       Math.abs(cam.ty || 0) > 0.001 ||
       Math.abs((cam.scale ?? 1) - 1) > 0.001 ||
-      Math.abs(cam.angle || 0) > 0.001
+      Math.abs(cam.angle || 0) > 0.001 ||
+      Math.abs(cam.orbitX || 0) > 0.002 ||
+      Math.abs(cam.orbitY || 0) > 0.002
     ))
   );
 }
@@ -1206,6 +1287,7 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
     hasBackDepth: Boolean(backDepth),
     hasSceneSeg: Boolean(sceneSeg),
     pointer,
+    shotProgress: scene?.progress ?? -1,
   });
   gpuDevice.queue.writeBuffer(gpuUniformBuffer, 0, uniformBytes, 0, UNIFORM_STRUCT_BYTES);
 
@@ -1329,12 +1411,23 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   let nextSlot = 0;
   const passOps = [];
 
-  function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null) {
+  function resolveLayerLightStyle(layer) {
+    const hasLevel = typeof layer.light_level === "string" && Object.hasOwn(LIGHT_LEVEL_IDS, layer.light_level);
+    const hasMotion = typeof layer.light_motion === "string" && Object.hasOwn(LIGHT_MOTION_IDS, layer.light_motion);
+    if (!hasLevel && !hasMotion) return null;
+    return {
+      levelId: hasLevel ? LIGHT_LEVEL_IDS[layer.light_level] : 0,
+      motionId: hasMotion ? LIGHT_MOTION_IDS[layer.light_motion] : (layer.preset === "light_3d" ? 1 : 0),
+      hasStyle: true,
+    };
+  }
+
+  function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null, shotProgress = -1) {
     const rtA = syncRenderTarget(`${prefix}A`, w, h, "rgba8unorm");
     const pxRt = syncRenderTarget(`${prefix}Px`, w, h, "rgba16float");
     let currentRt = rtA;
     let scratchRt = null;
-    const rackActive = Boolean((shotLayers || []).some((l) => l.preset === "rack_focus"));
+    const rackActive = Boolean((shotLayers || []).some((l) => l.preset === "rack_focus" || l.preset === "dolly_focus" || l.focus_pull));
     const depthView = prepSlot?.refinedDepth?.view || depthSlot?.view;
     const bgView = prepSlot?.bgReady ? prepSlot.bg?.view : null;
     const normalAoView = prepSlot?.normalAo?.view || null;
@@ -1361,6 +1454,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       depthMeta,
       hasDepth: Boolean(depthSlot),
       pointer,
+      shotProgress,
     });
     const baseBind = getCachedBindGroup(stillSlot.view, null, depthView, null, null, bgView, null, normalAoView, null);
     passOps.push({ kind: "base", rtView: currentRt.view, pxView: pxRt.view, slot: baseSlot, bindGroup: baseBind });
@@ -1382,6 +1476,8 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       const intensity = layer.intensity ?? 1;
       const maskRefZ = layer.region_depth_m ?? 0;
       const anchor = resolveLayerAnchor(layer, maskMode);
+      const lightColor = lightId > 0 ? parseLightColor(layer.color) : null;
+      const lightStyle = lightId > 0 ? resolveLayerLightStyle(layer) : null;
       const prev = resolvedLayers.length ? resolvedLayers[resolvedLayers.length - 1] : null;
       if (
         prev &&
@@ -1395,9 +1491,11 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       ) {
         prev.lightId = lightId;
         if (!prev.anchor && anchor) prev.anchor = anchor;
+        prev.lightColor = lightColor;
+        prev.lightStyle = lightStyle;
         continue;
       }
-      resolvedLayers.push({ atmoId, lightId, maskMode, maskEntry, intensity, maskRefZ, anchor });
+      resolvedLayers.push({ atmoId, lightId, maskMode, maskEntry, intensity, maskRefZ, anchor, lightColor, lightStyle });
     }
 
     for (let li = 0; li < resolvedLayers.length; li++) {
@@ -1432,6 +1530,9 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         hasSceneSeg: useSceneSeg,
         layerAnchor: item.anchor,
         pointer,
+        lightColor: item.lightColor,
+        lightStyle: item.lightStyle,
+        shotProgress,
       });
       // Bind MRT pxRt.view to frontBgTex (binding 8) so fsLayer reads precomputed parallax UV & metric depth in 1 load.
       const layerBind = getCachedBindGroup(currentRt.view, stillSlot.view, depthView, null, boundMaskView, bgView, pxRt.view, normalAoView, null);
@@ -1448,14 +1549,15 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   const backSeed = fading ? (scene.backShotIndex ?? 0) : (scene?.shotIndex ?? 0);
   const backMeta = fading ? (scene.backDepthMeta ?? null) : scene?.depthMeta;
   const backRegions = fading ? (scene?.backRegionAssets ?? null) : (scene?.regionAssets ?? null);
+  const backProgress = fading ? (scene.backProgress ?? -1) : (scene?.progress ?? -1);
 
-  const finalBack = scheduleShot("back", stillBack, backDepth, backPrep, backMeta, backCam, backT, backCueT, backLightCueT, backSeed, backLayers, backRegions);
+  const finalBack = scheduleShot("back", stillBack, backDepth, backPrep, backMeta, backCam, backT, backCueT, backLightCueT, backSeed, backLayers, backRegions, backProgress);
   if (!finalBack) return false;
 
   let finalFront = null;
   if (fading) {
     finalFront = scheduleShot("front", stillFront, frontDepth, frontPrep, scene?.depthMeta, scene?.cam, Math.max(0, seconds),
-      Math.max(0, scene?.cueElapsed ?? seconds), scene?.lightningCueElapsed ?? -1, scene?.shotIndex ?? 0, layers ?? [], scene?.regionAssets ?? null);
+      Math.max(0, scene?.cueElapsed ?? seconds), scene?.lightningCueElapsed ?? -1, scene?.shotIndex ?? 0, layers ?? [], scene?.regionAssets ?? null, scene?.progress ?? -1);
     if (!finalFront) return false;
   }
 

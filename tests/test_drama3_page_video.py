@@ -1833,6 +1833,68 @@ class Drama3PageVideoTests(unittest.TestCase):
         self.assertEqual(payload[1]["region_center"], [0.5, 0.35])
         self.assertEqual(payload[1]["region_depth_m"], 2.4)
 
+        # Verify dynamic 3D light options (color, light_level, light_motion) and 3D camera focus switching.
+        checked_3d = effect_enhancement.check_stack([
+            {
+                "preset": "dolly_focus",
+                "mode": "full_frame",
+                "focus_pull": "near_to_far",
+                "focus_regions": ["region_1", "region_2"],
+            },
+            {
+                "preset": "light_3d",
+                "mode": "full_frame",
+                "intensity": 0.82,
+                "anchor": [0.22, 0.41],
+                "color": "cyan",
+                "light_level": "dramatic",
+                "light_motion": "sweep",
+            },
+            {
+                "preset": "env_light",
+                "mode": "full_frame",
+                "intensity": 0.78,
+                "anchor": [0.42, 0.08],
+                "color": "golden_hour",
+                "light_level": "dramatic",
+                "light_motion": "day_to_night",
+            },
+            {
+                "preset": "warm_glow",
+                "mode": "inside",
+                "region_id": "region_1",
+                "intensity": 0.65,
+                "feather": 8,
+                "color": "#ffaa44",
+                "light_level": "bright",
+                "light_motion": "flicker",
+            },
+        ], regions)
+        self.assertEqual(checked_3d[0]["focus_pull"], "near_to_far")
+        self.assertEqual(checked_3d[0]["focus_regions"], ["region_1", "region_2"])
+        self.assertEqual(checked_3d[1]["color"], "cyan")
+        self.assertEqual(checked_3d[1]["light_level"], "dramatic")
+        self.assertEqual(checked_3d[1]["light_motion"], "sweep")
+        self.assertEqual(checked_3d[2]["preset"], "env_light")
+        self.assertEqual(checked_3d[2]["color"], "golden_hour")
+        self.assertEqual(checked_3d[2]["light_motion"], "day_to_night")
+        self.assertEqual(checked_3d[3]["color"], "#ffaa44")
+
+        for bad_layer in (
+            {"preset": "light_3d", "mode": "full_frame", "color": "ultraviolet_x"},
+            {"preset": "light_3d", "mode": "full_frame", "light_level": "extreme"},
+            {"preset": "light_3d", "mode": "full_frame", "light_motion": "teleport"},
+            {"preset": "look_3d", "mode": "full_frame", "focus_pull": "invalid"},
+            {"preset": "look_3d", "mode": "full_frame", "focus_regions": ["region_missing"]},
+            {"preset": "look_3d", "mode": "full_frame", "focus_regions": ["region_1", "region_2", "region_3"]},
+        ):
+            with self.assertRaises(H3Error):
+                effect_enhancement.check_stack([bad_layer], regions)
+
+        focus_payload = effects_pass.layer_payload("demo", item, checked_3d)
+        self.assertEqual(focus_payload[0]["focus_depths_m"], [2.4, 6.0])
+        self.assertEqual(focus_payload[0]["focus_centers"], [[0.2, 0.4], [0.7, 0.3]])
+
         record = {"revision": "rev1", "fps": 24, "orientation": "landscape",
                   "shots": [{"first_frame": 0, "frames": 48, "image": "shot_1.jpg", "shot_id": "shot_1"}]}
         rows = [{"index": 0, "shot_id": "shot_1", "start": 0.0, "end": 2.0,

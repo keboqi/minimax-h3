@@ -5,7 +5,7 @@ import {
   lastAtOrBefore,
   lightningCueElapsed,
   paintEffects,
-  resolveFocusDepthMeta,
+  resolveShotFocusDepthMeta,
 } from "./effects.js";
 
 const EMPTY = Object.freeze([]);
@@ -72,29 +72,48 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
   const backCam = paintCamera(back, background, fading ? backEffects : effects, time);
   const cam = fading ? paintCamera(front, shot, effects, time) : backCam;
   if (overlay) {
+    const progress = Math.max(0, Math.min(1, elapsed / Math.max(0.001, shot.end - shot.start)));
     const backElapsed = fading ? time - background.start : 0;
+    const backProgress = fading ? Math.max(0, Math.min(1, backElapsed / Math.max(0.001, background.end - background.start))) : 0;
     let depthMeta = shot.depth_meta
-      ? resolveFocusDepthMeta(shot.depth_meta, enabled && elapsed >= 0 && shot.focus_cues, elapsed)
+      ? resolveShotFocusDepthMeta(
+        shot.depth_meta,
+        enabled && elapsed >= 0 ? shot.effect_layers : null,
+        enabled && elapsed >= 0 ? shot.focus_cues : null,
+        progress,
+        elapsed,
+        effects,
+      )
       : null;
     if (enabled && depthMeta && interaction?.focusZ > 0) {
       depthMeta = {...depthMeta, focus_z: interaction.focusZ};
     }
     const backDepthMeta = fading && background.depth_meta
-      ? resolveFocusDepthMeta(background.depth_meta, enabled && background.focus_cues, backElapsed)
+      ? resolveShotFocusDepthMeta(
+        background.depth_meta,
+        enabled ? background.effect_layers : null,
+        enabled ? background.focus_cues : null,
+        backProgress,
+        backElapsed,
+        backEffects,
+      )
       : null;
+    const gpuCam = depthMeta?.explicit_focus_pull && cam.blur ? {...cam, blur: 0} : cam;
+    const gpuBackCam = backDepthMeta?.explicit_focus_pull && backCam.blur ? {...backCam, blur: 0} : backCam;
     const pointer = enabled ? (interaction?.pointer ?? null) : null;
     paintEffects(overlay, effects, elapsed, (backend) => {
       showBackend?.(backend, Boolean(
         effects.length || backEffects.length || depthMeta?.focus_z || backDepthMeta?.focus_z || pointer
       ));
     }, {
-      shotIndex: shot.index, cam, stillBack: back, stillFront: front, fading, fadeMix,
+      shotIndex: shot.index, cam: gpuCam, stillBack: back, stillFront: front, fading, fadeMix,
+      progress, backProgress,
       cueElapsed: cueElapsed(shot.cues.flash, time),
       lightningCueElapsed: lightningCueElapsed(shot.cues.lightning, time),
       backEffects, backElapsed,
       backCueElapsed: cueElapsed(background.cues.flash, time),
       backLightningCueElapsed: fading ? lightningCueElapsed(background.cues.lightning, time) : -1,
-      backShotIndex: background.index, backCam,
+      backShotIndex: background.index, backCam: gpuBackCam,
       layers: enabled && elapsed >= 0 ? shot.effect_layers : null,
       backLayers: enabled && fading ? background.effect_layers : null,
       regions: shot.regions || null,

@@ -305,6 +305,109 @@ function paintSurgeFlash(effect, ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, l
   });
 }
 
+const LIGHT_2D_COLORS = {
+  warm: [255, 190, 115],
+  amber: [255, 168, 76],
+  gold: [255, 226, 154],
+  white: [245, 248, 255],
+  daylight: [255, 246, 229],
+  golden_hour: [255, 173, 92],
+  dawn: [255, 191, 163],
+  dusk: [122, 136, 216],
+  night: [77, 116, 184],
+  overcast: [184, 200, 220],
+  cool: [142, 192, 255],
+  moonlight: [148, 191, 255],
+  cyan: [92, 225, 255],
+  fire: [255, 123, 54],
+  crimson: [255, 77, 77],
+  emerald: [75, 232, 176],
+  violet: [197, 139, 255],
+};
+
+function resolve2dColor(color, fallback = [255, 204, 132]) {
+  if (typeof color !== "string") return fallback;
+  const key = color.trim().toLowerCase();
+  if (Object.hasOwn(LIGHT_2D_COLORS, key)) return LIGHT_2D_COLORS[key];
+  if (/^#[0-9a-f]{6}$/.test(key)) {
+    return [parseInt(key.slice(1, 3), 16), parseInt(key.slice(3, 5), 16), parseInt(key.slice(5, 7), 16)];
+  }
+  return fallback;
+}
+
+function paintLight3d(ctx, t, _cueT, w, h, shotSeed, shiftX, shiftY, _lightCueT = -1, layer = null) {
+  const [r, g, b] = resolve2dColor(layer?.color, [255, 206, 138]);
+  const motion = layer?.light_motion || "breathe";
+  const level = layer?.light_level || "balanced";
+  let dx = 0, dy = 0, energy = 1;
+  if (motion === "breathe") {
+    dx = Math.sin(t * 0.42 + shotSeed) * 0.022;
+    dy = Math.cos(t * 0.34 + shotSeed) * 0.015;
+    energy = 0.86 + 0.22 * Math.sin(t * 1.15 + shotSeed);
+  } else if (motion === "flicker") {
+    const fw = 0.5 + 0.24 * Math.sin(t * 6.9) + 0.16 * Math.sin(t * 12.1 + 1.4);
+    energy = 0.58 + 0.65 * fw;
+  } else if (motion === "sweep") {
+    const sweepU = 0.5 - 0.5 * Math.cos(t * 0.85 + shotSeed);
+    dx = -0.32 + 0.64 * sweepU;
+    dy = -0.05 * Math.sin(Math.PI * sweepU);
+  } else if (motion === "orbit") {
+    const ph = t * 0.68 + shotSeed * 1.7;
+    dx = Math.sin(ph) * 0.18;
+    dy = Math.cos(ph * 0.72) * 0.10;
+  } else if (motion === "pulse") {
+    energy = 0.45 + 0.78 * Math.pow(0.5 + 0.5 * Math.sin(t * 2.15 + shotSeed - 1.2), 2.1);
+  }
+  const levelAlpha = level === "subtle" ? 0.16 : level === "dramatic" ? 0.28 : level === "bright" ? 0.34 : 0.24;
+  const anchorU = Array.isArray(layer?.anchor) ? layer.anchor[0] : 0.5;
+  const anchorV = Array.isArray(layer?.anchor) ? layer.anchor[1] : 0.44;
+  const cx = w * clamp01(anchorU + dx) + shiftX;
+  const cy = h * clamp01(anchorV + dy) + shiftY;
+  const alpha = round3(Math.min(0.48, levelAlpha * energy));
+  withComposite(ctx, "screen", () => {
+    if (ctx.createRadialGradient) {
+      const radius = Math.max(w, h) * (level === "dramatic" ? 0.56 : level === "bright" ? 0.84 : 0.68);
+      const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+      grad.addColorStop(0, `rgba(${r},${g},${b},${alpha})`);
+      grad.addColorStop(0.5, `rgba(${r},${g},${b},${round3(alpha * 0.42)})`);
+      grad.addColorStop(1, `rgba(${r},${g},${b},0)`);
+      ctx.fillStyle = grad;
+    } else {
+      ctx.fillStyle = `rgba(${r},${g},${b},${alpha})`;
+    }
+    ctx.fillRect(0, 0, w, h);
+  });
+}
+
+function paintEnvLight(ctx, t, _cueT, w, h, shotSeed, shiftX, shiftY, _lightCueT = -1, layer = null) {
+  const [r, g, b] = resolve2dColor(layer?.color, [255, 246, 229]);
+  const motion = layer?.light_motion || "steady";
+  const level = layer?.light_level || "balanced";
+  const luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  let nightAmt = Math.max(0, Math.min(1, (0.68 - luma) * 1.45 + Math.max(0, (b - r) / 255) * 0.65));
+  if (motion === "day_to_night") nightAmt = clamp01((t % 6) / 6);
+  else if (motion === "night_to_day") nightAmt = 1 - clamp01((t % 6) / 6);
+  const darkAlpha = round3(nightAmt * (level === "dramatic" ? 0.42 : level === "subtle" ? 0.16 : 0.28));
+  if (darkAlpha > 0.01) {
+    ctx.fillStyle = `rgba(18,30,58,${darkAlpha})`;
+    ctx.fillRect(0, 0, w, h);
+  }
+  const topAlpha = round3((level === "bright" ? 0.28 : level === "subtle" ? 0.12 : 0.20) * (1 - nightAmt * 0.45));
+  const sweepDx = motion === "sweep" ? (-0.28 + 0.56 * (0.5 - 0.5 * Math.cos(t * 0.72 + shotSeed))) : 0;
+  const cx = w * clamp01((Array.isArray(layer?.anchor) ? layer.anchor[0] : 0.45) + sweepDx) + shiftX;
+  withComposite(ctx, "screen", () => {
+    if (ctx.createLinearGradient) {
+      const grad = ctx.createLinearGradient(cx, 0, cx, h * 0.85);
+      grad.addColorStop(0, `rgba(${r},${g},${b},${topAlpha})`);
+      grad.addColorStop(1, `rgba(${r},${g},${b},0)`);
+      ctx.fillStyle = grad;
+    } else {
+      ctx.fillStyle = `rgba(${r},${g},${b},${topAlpha})`;
+    }
+    ctx.fillRect(0, 0, w, h);
+  });
+}
+
 const LIGHT_PAINTERS = {
   vignette: paintVignette,
   spotlight: paintSpotlight,
@@ -314,6 +417,8 @@ const LIGHT_PAINTERS = {
   film_grain: paintFilmGrain,
   dream_bloom: paintDreamBloom,
   scanlines: paintScanlines,
+  light_3d: paintLight3d,
+  env_light: paintEnvLight,
   lightning: (ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, lightCueT) => paintSurgeFlash("lightning", ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, lightCueT),
   flash: (ctx, t, cueT, w, h, shotSeed, shiftX, shiftY) => paintSurgeFlash("flash", ctx, t, cueT, w, h, shotSeed, shiftX, shiftY),
 };
@@ -597,7 +702,7 @@ const ATMO_PAINTERS = {
   fireflies: (_effect, ctx, t, w, h, sx, sy) => paintFireflies(ctx, t, w, h, sx, sy),
 };
 
-export function paintLayer2D(ctx, atmospheres, lights, t, cueT, w, h, shotSeed, cam, lightCueT = -1) {
+export function paintLayer2D(ctx, atmospheres, lights, t, cueT, w, h, shotSeed, cam, lightCueT = -1, layer = null) {
   const shiftX = cam ? (cam.tx || 0) * 0.01 * w : 0;
   const shiftY = cam ? (cam.ty || 0) * 0.01 * h : 0;
   for (const effect of atmospheres) {
@@ -605,7 +710,7 @@ export function paintLayer2D(ctx, atmospheres, lights, t, cueT, w, h, shotSeed, 
     painter(effect, ctx, t, w, h, shiftX, shiftY);
   }
   for (const effect of lights) {
-    LIGHT_PAINTERS[effect]?.(ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, lightCueT);
+    LIGHT_PAINTERS[effect]?.(ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, lightCueT, layer);
   }
 }
 

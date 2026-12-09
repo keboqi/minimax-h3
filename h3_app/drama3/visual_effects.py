@@ -14,6 +14,8 @@ EFFECT_PRESETS = {
     "impact_shake": {"label": "Impact shake", "kind": "camera", "description": "Brief damped camera shake at shot start or on sound cues."},
     "dutch_tilt": {"label": "Dutch tilt", "kind": "camera", "description": "Gentle rotational drift with depth push for unease or tension."},
     "rack_focus": {"label": "Rack focus", "kind": "camera", "description": "Optical focus pull between foreground and subject depth planes at shot start."},
+    "look_3d": {"label": "3D parallax look", "kind": "camera", "description": "Smooth 3D viewpoint arc pivoting on the focal plane so foreground and background glide in depth parallax."},
+    "dolly_focus": {"label": "3D dolly & focus", "kind": "camera", "description": "3D parallax camera arc coupled with an optical focus pull that shifts sharpness and 3D pivot across depth planes."},
     "rain": {"label": "Rain", "kind": "atmosphere", "description": "3D depth-layered slanting rain falling in front of and behind subjects."},
     "snow": {"label": "Snow", "kind": "atmosphere", "description": "Soft drifting snowflakes occluded naturally across depth planes."},
     "fog": {"label": "Fog", "kind": "atmosphere", "description": "Volumetric distance mist that thickens with scene depth."},
@@ -34,6 +36,8 @@ EFFECT_PRESETS = {
     "dream_bloom": {"label": "Dream bloom", "kind": "lighting", "description": "Soft ethereal halation stronger over distant highlights."},
     "scanlines": {"label": "Scanlines", "kind": "lighting", "description": "Faint monitor scanlines and cool phosphor glow for screens."},
     "spotlight": {"label": "Spotlight", "kind": "lighting", "description": "Focused overhead light cone isolating the subject from dark surroundings."},
+    "light_3d": {"label": "3D key light", "kind": "lighting", "description": "Sculpted 3D depth-map light with cast SAM shadows, specular sheen, and configurable color, level, and dynamic motion."},
+    "env_light": {"label": "Day/night environment", "kind": "lighting", "description": "Overhead 3D sky and sun/moon environment light with hemisphere shading, directional cast shadows, cloud drift, and day/night simulation."},
 }
 
 

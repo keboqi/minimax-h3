@@ -15,6 +15,8 @@ function previewTime(effects) {
   if (effects.includes("lightning")) return 0.12;
   if (effects.includes("impact_shake")) return 0.07;
   if (effects.includes("rack_focus")) return 0.15;
+  if (effects.includes("dolly_focus")) return 0.9;
+  if (effects.includes("look_3d")) return 1.2;
   return 1.8;
 }
 
