@@ -785,7 +785,7 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   if (scene?.layers || (fading && scene?.backLayers)) {
     paintedOverlays.add(canvas);
     lastPaintArgs = [canvas, effects, seconds, showBackend, scene];
-    if (gpuStatus() === "idle" || gpuStatus() === "ready") {
+    if (gpuStatus() !== "unavailable") {
       probeWebGPU(repaintLast, { layers: true });
     }
     const layerScene = {
@@ -828,7 +828,7 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   }
   paintedOverlays.add(canvas);
   lastPaintArgs = [canvas, effects, seconds, showBackend, scene];
-  if (gpuStatus() === "idle") {
+  if (gpuStatus() !== "unavailable") {
     probeWebGPU(repaintLast);
   }
   const atmoId = ATMO_IDS[atmospheres[0]] || 0;

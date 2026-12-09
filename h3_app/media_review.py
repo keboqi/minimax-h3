@@ -29,7 +29,7 @@ import uuid
 import requests
 
 from h3_app.errors import H3Error
-from h3_app.llm import decisions, gemini
+from h3_app.llm import decisions
 from h3_app.workspace_activity import workspace_task
 
 SUFFIX = ".review.json"
@@ -249,25 +249,26 @@ def review_path(path: str | Path) -> Path:
 def _read_raw(path: str | Path) -> dict[str, Any]:
     target = review_path(path)
     key = str(target)
-    try:
-        st = target.stat()
-    except OSError:
-        _read_cache.pop(key, None)
-        return {}
-    cached = _read_cache.get(key)
-    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return dict(cached[2])
-    try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
+    with _store_lock:
+        try:
+            st = target.stat()
+        except OSError:
+            _read_cache.pop(key, None)
             return {}
-        if len(_read_cache) >= _READ_CACHE_MAX and key not in _read_cache:
-            _read_cache.pop(next(iter(_read_cache)), None)
-        _read_cache[key] = (st.st_mtime_ns, st.st_size, payload)
-        return dict(payload)
-    except (OSError, ValueError):
-        _read_cache.pop(key, None)
-        return {}
+        cached = _read_cache.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return dict(cached[2])
+        try:
+            payload = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                return {}
+            if len(_read_cache) >= _READ_CACHE_MAX and key not in _read_cache:
+                _read_cache.pop(next(iter(_read_cache)), None)
+            _read_cache[key] = (st.st_mtime_ns, st.st_size, payload)
+            return dict(payload)
+        except (OSError, ValueError):
+            _read_cache.pop(key, None)
+            return {}
 
 
 def _write(path: str | Path, payload: Mapping[str, Any]) -> None:
@@ -661,9 +662,8 @@ def compare_media_pair(
     kind_a, kind_b = kind_of(file_a), kind_of(file_b)
     if kind_a is None or kind_b is None:
         raise H3Error("Both items must be valid video, image, or audio files.")
-    if not key:
-        key = decisions.key_or_none("") or ""
-    if not key:
+    resolved_key = decisions.key_or_none(key) or ""
+    if not resolved_key:
         raise H3Error("A Gemini API key is required to compare media.")
     cleaned_prompt = " ".join(str(prompt or "").split())[:MAX_PROMPT_CHARS]
     cleaned_criteria = " ".join(str(criteria or "").split())[:MAX_ADVICE_CHARS]
@@ -694,9 +694,12 @@ def compare_media_pair(
         "fidelity": decisions.choice("Which candidate follows the prompt and references better?", options_ab),
         "quality": decisions.choice("Which candidate has higher visual/audio technical quality?", options_ab),
     }
-    with ExitStack() as stack:
-        blocks = decisions.prepare_input_blocks(raw_items, key=key, stack=stack, default_resolution="low")
-        answers = decisions.decide(questions, blocks, key=key, timeout=180)
+    try:
+        with ExitStack() as stack:
+            blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack, default_resolution="low")
+            answers = decisions.decide(questions, blocks, key=resolved_key, timeout=180)
+    except requests.RequestException as exc:
+        raise H3Error(f"Gemini Decision could not be reached: {exc}") from exc
 
     winner, prob, margin, conf = decisions.choice_result(answers.get("winner"))
     aspects = {}
@@ -789,10 +792,12 @@ def schedule(
     """
     has_signal = bool(
         tag_only
+        or detailed
         or str(prompt or "").strip()
         or str(lyrics or "").strip()
         or references
         or str(advice or "").strip()
+        or str(context or "").strip()
     )
     if not enabled or not path or not has_signal or kind_of(path) is None:
         return False

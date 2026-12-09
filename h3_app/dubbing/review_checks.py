@@ -318,7 +318,7 @@ def detect_combine(session_id: str, *, runtime, context: bool = True,
 
 def detect_non_speech_lines(lines: list[dict], *, key: str = "", api_key: str = "") -> list[dict[str, Any]]:
     """Identify transcribed lines that are singing/lyrics, hallucinations, or sound effects (skip auto-dub)."""
-    resolved_key = key or decisions.key_or_none(api_key) or ""
+    resolved_key = decisions.key_or_none(key or api_key) or ""
     if not resolved_key or not lines:
         return []
     flagged: list[dict[str, Any]] = []
@@ -331,8 +331,10 @@ def detect_non_speech_lines(lines: list[dict], *, key: str = "", api_key: str = 
             txt = str(line.get("source") or "").strip()
             if not txt:
                 continue
+            start_s = float(line.get("start") or 0)
+            end_s = float(line.get("end") or 0)
             transcript_lines.append(
-                f"Line {idx + 1} ({line.get('start', 0):.1f}-{line.get('end', 0):.1f}s): {txt}"
+                f"Line {idx + 1} ({start_s:.1f}-{end_s:.1f}s): {txt}"
             )
             questions[f"kind_{idx}"] = decisions.choice(
                 f"What is Line {idx + 1}?",
@@ -344,7 +346,10 @@ def detect_non_speech_lines(lines: list[dict], *, key: str = "", api_key: str = 
             )
         if not questions:
             continue
-        answers = decisions.decide(questions, decisions.text("\n".join(transcript_lines)), key=resolved_key, timeout=60)
+        try:
+            answers = decisions.decide(questions, decisions.text("\n".join(transcript_lines)), key=resolved_key, timeout=60)
+        except decisions.DecisionError:
+            return flagged
         for qk in questions:
             idx = int(qk.split("_", 1)[1])
             picked, prob, _margin, _conf = decisions.choice_result(answers.get(qk))
@@ -360,7 +365,7 @@ def detect_non_speech_lines(lines: list[dict], *, key: str = "", api_key: str = 
 
 def audit_drama3_cues(lines: list[dict], *, key: str = "", api_key: str = "") -> list[dict[str, Any]]:
     """Audit Drama 3 enhanced dubbing lines to ensure added cues fit emotion/meaning and follow rules."""
-    resolved_key = key or decisions.key_or_none(api_key) or ""
+    resolved_key = decisions.key_or_none(key or api_key) or ""
     if not resolved_key or not lines:
         return []
     targets = [(i, l) for i, l in enumerate(lines) if str(l.get("drama3_text") or "").strip()]
@@ -381,7 +386,10 @@ def audit_drama3_cues(lines: list[dict], *, key: str = "", api_key: str = "") ->
                 yes="Fitting delivery cues preserving every spoken word cleanly.",
                 no="Contradictory emotion, missing/garbled words, or intrusive cue placement.",
             )
-        answers = decisions.decide(questions, decisions.text("\n".join(body)), key=resolved_key, timeout=60)
+        try:
+            answers = decisions.decide(questions, decisions.text("\n".join(body)), key=resolved_key, timeout=60)
+        except decisions.DecisionError:
+            return issues
         for idx, _line in batch:
             p = decisions.yes_probability(answers.get(f"cue_ok_{idx}"))
             if p is not None and p < 0.55:

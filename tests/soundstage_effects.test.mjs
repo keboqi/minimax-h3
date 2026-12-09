@@ -1061,6 +1061,6 @@ test("single-region focus_regions locks focus, keeps depth/center alignment, gat
   assert.ok(effectsSrc.includes("probeWebGPU(repaintLast, { layers: true })"));
   assert.ok(webgpuSrc.includes("memo.invMin === invMin"));
   assert.ok(webgpuSrc.includes("l.focus_regions?.length"));
-  assert.ok(webgpuSrc.includes("finally {\n    layerPassOps.length = 0;\n  }"));
+  assert.ok(webgpuSrc.replace(/\r\n/g, "\n").includes("finally {\n    layerPassOps.length = 0;\n  }"));
 });
 

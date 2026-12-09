@@ -402,6 +402,18 @@ class DecisionClientExtendedTests(unittest.TestCase):
             decisions.decide({"q": decisions.yes_no("Ok?")}, "prompt", key=secret, http=http_401)
         self.assertEqual(http_401.post.call_count, 1)
         self.assertEqual(ctx.exception.status, 401)
+        self.assertNotIn(secret, str(ctx.exception))
+        self.assertNotIn(secret, decisions.usage_stats()["last_error"])
+
+        r_zero = response(429, {})
+        r_zero.headers = {"Retry-After": 0}
+        self.assertEqual(decisions._retry_after_seconds(r_zero), 0.0)
+        r_huge = response(429, {})
+        r_huge.headers = {"Retry-After": "86400"}
+        self.assertEqual(decisions._retry_after_seconds(r_huge), decisions.MAX_RETRY_AFTER_SECONDS)
+        r_date = response(429, {})
+        r_date.headers = {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}
+        self.assertEqual(decisions._retry_after_seconds(r_date), 0.0)
 
     def test_math_helpers_and_normalize_input(self):
         norm = decisions._normalize_input([
@@ -434,6 +446,13 @@ class DecisionClientExtendedTests(unittest.TestCase):
         self.assertAlmostEqual(prob, 0.72)
         self.assertAlmostEqual(margin, 0.47)
         self.assertAlmostEqual(conf, 0.82)
+
+        self.assertIsNone(decisions.yes_probability({"type": "noul", "noul": float("nan")}))
+        self.assertIsNone(decisions.score_fraction({"type": "score", "score": float("nan"), "probabilities": {"0": 0.5, "1": 0.5}}))
+        _p, _tp, _m, c_nan = decisions.choice_result({
+            "type": "choice", "choice": "a", "confidence": float("nan"), "probabilities": {"a": 0.7, "b": 0.3},
+        })
+        self.assertAlmostEqual(c_nan, 0.7)
 
     def test_prepare_input_blocks_upgrades_large_media_to_files_api(self):
         from contextlib import ExitStack
@@ -507,6 +526,11 @@ class SystemDecisionRouteTests(unittest.TestCase):
             d2 = r2.json()["decision"]
             self.assertTrue(d2["enabled"])
             self.assertEqual(d2["usage"]["requests"], 0)
+
+            bad_tier = self.client.post("/system/api/decision", json={"tier": "enterprise"})
+            self.assertEqual(bad_tier.status_code, 400)
+            bad_enabled = self.client.post("/system/api/decision", json={"enabled": "maybe"})
+            self.assertEqual(bad_enabled.status_code, 400)
 
 
 class LipSyncReviewExtendedTests(unittest.TestCase):
@@ -635,7 +659,8 @@ class MediaAndTakeReviewExtendedTests(unittest.TestCase):
         self.assertIn("mix", song_res["scores"])
         self.assertIn("style", song_res["scores"])
 
-        with patch.object(decisions, "decide", return_value={
+        with patch.object(decisions, "key_or_none", return_value="k"), \
+                patch.object(decisions, "decide", return_value={
             "winner": {"type": "choice", "choice": "b", "confidence": 0.88,
                        "probabilities": {"a": 0.1, "b": 0.85, "tie": 0.05}},
             "fidelity": {"type": "choice", "choice": "b", "confidence": 0.8, "probabilities": {"b": 0.8, "a": 0.2}},

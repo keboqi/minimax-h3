@@ -131,6 +131,7 @@ from .voices import (
     default_voice_mode,
     nearest_clean,
     overlap_references_available,
+    pick_speaker_reference_with_decision,
     session_has_diarization as session_has_diarization,
     session_speakers as session_speakers,
     set_speaker as set_speaker,

@@ -647,9 +647,12 @@ def rank_takes_comparative(
         )
     questions["winner"] = decisions.choice("Which take is best overall?", choice_options)
 
-    with ExitStack() as stack:
-        blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack, default_resolution=resolution)
-        answers = decisions.decide(questions, blocks, key=resolved_key, timeout=180)
+    try:
+        with ExitStack() as stack:
+            blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack, default_resolution=resolution)
+            answers = decisions.decide(questions, blocks, key=resolved_key, timeout=180)
+    except requests.RequestException as exc:
+        raise H3Error(f"Gemini take ranking could not be reached: {exc}") from exc
 
     picked, prob, margin, conf = decisions.choice_result(answers.get("winner"))
     winner_index = 0
@@ -718,9 +721,12 @@ def audit_storyboard_continuity(
             no="Awkward jump cut or reversed screen direction.",
         )
 
-    with ExitStack() as stack:
-        blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack, default_resolution="low")
-        answers = decisions.decide(questions, blocks, key=resolved_key, timeout=180)
+    try:
+        with ExitStack() as stack:
+            blocks = decisions.prepare_input_blocks(raw_items, key=resolved_key, stack=stack, default_resolution="low")
+            answers = decisions.decide(questions, blocks, key=resolved_key, timeout=180)
+    except requests.RequestException as exc:
+        raise H3Error(f"Gemini continuity audit could not be reached: {exc}") from exc
 
     pairs: list[dict[str, Any]] = []
     issues: list[str] = []

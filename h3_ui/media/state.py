@@ -25,6 +25,7 @@ from fastapi.responses import FileResponse, Response
 
 import h3_models as models
 from h3_app import catalog, media_review
+from h3_app.llm import decisions
 from h3_app.catalog import (
     AUDIO_EXTENSIONS,
     IMAGE_EXTENSIONS,
@@ -301,7 +302,10 @@ class MediaPageState:
         summary = self.summary(mode, engine)
         limit = max(1, min(int(limit), 2000))
         sort = sort if sort in {value for _label, value in SORTS} else "newest"
-        matching = index.inventory(mode, query or "", bool(favorite), limit=limit, engine=summary["engine"], sort=sort)
+        use_semantic = bool(semantic and (query or "").strip() and decisions.key_or_none("") is not None)
+        inv_query = "" if use_semantic else (query or "")
+        inv_limit = max(limit, 50) if use_semantic else limit
+        matching = index.inventory(mode, inv_query, bool(favorite), limit=inv_limit, engine=summary["engine"], sort=sort)
         page = self.controller.refresh_media_page(mode, limit, paths=matching)
         rows = {str(Path(row["path"])): row for row in getattr(matching, "records", ())}
         version = index.versions.get(mode, 0)
@@ -361,7 +365,6 @@ class MediaPageState:
             except Exception:
                 scored = []
             if scored:
-                score_map = {aid: sc for aid, sc in scored}
                 by_path = {it["path"]: it for it in items}
                 ordered = []
                 for aid, sc in scored:

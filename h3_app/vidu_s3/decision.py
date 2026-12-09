@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 import time
 from typing import Any, Mapping, Sequence
@@ -109,9 +110,10 @@ def score_avatar_take(
 
     with ExitStack() as stack:
         if audio_path and Path(audio_path).is_file():
-            compact_audio = decision_qc.write_compact_audio(Path(audio_path), max_seconds=45.0)
-            if compact_audio != Path(audio_path):
-                stack.callback(compact_audio.unlink, missing_ok=True)
+            tmp_dir = Path(stack.enter_context(TemporaryDirectory(prefix="h3-avatar-qc-")))
+            compact_audio = decision_qc.write_compact_audio(
+                Path(audio_path), dst=tmp_dir / "driving.mp3", max_seconds=45.0,
+            )
             raw_items.append(decisions.text("Original driving vocal track:"))
             raw_items.append(decisions.media_spec(compact_audio))
 

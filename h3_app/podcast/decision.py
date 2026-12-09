@@ -348,6 +348,7 @@ def evaluate_script_chapters(
 
     for idx, sc in enumerate(scenes):
         sid = str(sc.get("scene_id") or f"sc_{idx + 1:02d}")
+        lang_label = _lang_display(resolve_scene_language(dict(project), sc))
         beats_pct = _score_pct(answers.get(f"beats_{sid}"))
         contrast_p = decisions.yes_probability(answers.get(f"contrast_{sid}"))
         legacy_ready_p = decisions.yes_probability(answers.get(f"haru_ready_{sid}"))

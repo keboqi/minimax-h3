@@ -19,7 +19,7 @@ from h3_app import catalog, media_review
 from h3_app.catalog import LAYER_DECOMPOSITION, UNLIMITED_SVG
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS, JobCancelled
-from h3_app.llm import decisions
+from h3_app.llm import decisions, gemini
 from h3_app.layered_images import (
     layer_project_path,
     project_lock,
@@ -421,7 +421,7 @@ def install_media_work_routes(
     @app.post(f"{API}/review", include_in_schema=False)
     @guarded
     def review_media_items(request: Request, body: dict = Body(...)):
-        owner_of(request)
+        owner = owner_of(request)
         mode = pages.mode_of(str(body.get("mode") or ""))
         raw_paths = body.get("paths")
         if raw_paths is None:
@@ -435,38 +435,42 @@ def install_media_work_routes(
         detailed = bool(body.get("detailed", False))
         sync = bool(body.get("sync", False))
         prompt = str(body.get("prompt") or "")
+        if not tag_only and not detailed and not prompt.strip():
+            detailed = True
         api_key = str(body.get("gemini_api_key") or "")
-        if sync and len(files) == 1:
-            key = decisions.key_or_none(api_key)
-            if key is None:
-                raise H3Error("A Gemini API key is required and Gemini Decision must be enabled.")
-            payload = media_review.review(files[0], prompt, key=key, detailed=detailed, tag_only=tag_only)
-            media_review.save_decision(files[0], payload)
-            return {"review": payload, "path": str(files[0])}
-        scheduled = 0
-        skipped = 0
-        for file_path in files:
-            if media_review.schedule(file_path, prompt, api_key=api_key, enabled=True,
-                                     detailed=detailed, tag_only=tag_only):
-                scheduled += 1
-            else:
-                skipped += 1
-        return {"scheduled": scheduled, "skipped": skipped, "total": len(files)}
+        with gemini.owner_context(owner):
+            if sync and len(files) == 1:
+                key = decisions.key_or_none(api_key)
+                if key is None:
+                    raise H3Error("A Gemini API key is required and Gemini Decision must be enabled.")
+                payload = media_review.review(files[0], prompt, key=key, detailed=detailed, tag_only=tag_only)
+                media_review.save_decision(files[0], payload)
+                return {"review": payload, "path": str(files[0])}
+            scheduled = 0
+            skipped = 0
+            for file_path in files:
+                if media_review.schedule(file_path, prompt, api_key=api_key, enabled=True,
+                                         detailed=detailed, tag_only=tag_only):
+                    scheduled += 1
+                else:
+                    skipped += 1
+            return {"scheduled": scheduled, "skipped": skipped, "total": len(files)}
 
     @app.post(f"{API}/compare/evaluate", include_in_schema=False)
     @guarded
     def compare_evaluate(request: Request, body: dict = Body(...)):
-        owner_of(request)
+        owner = owner_of(request)
         mode = pages.mode_of(str(body.get("mode") or ""))
         file_a = pages.managed(str(body.get("path_a") or ""), mode)
         file_b = pages.managed(str(body.get("path_b") or ""), mode)
-        comparison = media_review.compare_media_pair(
-            file_a,
-            file_b,
-            prompt=str(body.get("prompt") or ""),
-            criteria=str(body.get("criteria") or ""),
-            key=str(body.get("gemini_api_key") or ""),
-        )
+        with gemini.owner_context(owner):
+            comparison = media_review.compare_media_pair(
+                file_a,
+                file_b,
+                prompt=str(body.get("prompt") or ""),
+                criteria=str(body.get("criteria") or ""),
+                key=str(body.get("gemini_api_key") or ""),
+            )
         return {"comparison": comparison, "path_a": str(file_a), "path_b": str(file_b)}
 
     @app.get(f"{API}/run", include_in_schema=False)

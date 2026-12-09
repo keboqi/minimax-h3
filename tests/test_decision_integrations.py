@@ -246,7 +246,8 @@ class DubbingAndSongDecisionTests(unittest.TestCase):
             {"source": "Let's walk outside.", "translation": "Let's walk.", "drama3_text": "[angry] Let's walk.", "start": 0.0, "end": 1.5, "speaker": "S1"},
             {"source": "♪ La la la night sky ♪", "translation": "La la", "start": 1.6, "end": 3.5, "speaker": "S2"},
         ]
-        with patch.object(decisions, "decide", return_value={
+        with patch.object(decisions, "key_or_none", return_value="k"), \
+                patch.object(decisions, "decide", return_value={
             "kind_0": {"type": "choice", "choice": "dialogue", "probabilities": {"dialogue": 0.9}},
             "kind_1": {"type": "choice", "choice": "singing", "probabilities": {"singing": 0.92}},
         }):
@@ -255,7 +256,8 @@ class DubbingAndSongDecisionTests(unittest.TestCase):
         self.assertEqual(flagged[0]["index"], 1)
         self.assertEqual(flagged[0]["kind"], "singing")
 
-        with patch.object(decisions, "decide", return_value={"cue_ok_0": {"type": "noul", "noul": 0.25}}):
+        with patch.object(decisions, "key_or_none", return_value="k"), \
+                patch.object(decisions, "decide", return_value={"cue_ok_0": {"type": "noul", "noul": 0.25}}):
             cue_issues = review_checks.audit_drama3_cues(lines, key="k")
         self.assertEqual(cue_issues[0]["index"], 0)
 

@@ -15,6 +15,7 @@ import h3_models as models
 from h3_app import catalog
 from h3_app.catalog import IMAGE_EXTENSIONS
 from h3_app.errors import H3Error
+from h3_app.llm import gemini
 from h3_app.workflows.ming_layers import (
     DEFAULT_LAYER_MODE,
     DEFAULT_LAYER_RESOLUTION,
@@ -150,8 +151,9 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
     @guarded
     def list_items(request: Request, mode: str = "Video", query: str = "", favorite: bool = False,
                    engine: str = "", sort: str = "newest", limit: int = PAGE_SIZE, semantic: bool = False):
-        owner_of(request)
-        return pages.items(mode, query, favorite, engine, sort, limit, semantic=semantic)
+        owner = owner_of(request)
+        with gemini.owner_context(owner):
+            return pages.items(mode, query, favorite, engine, sort, limit, semantic=semantic)
 
     @app.get(f"{API}/item", include_in_schema=False)
     @guarded

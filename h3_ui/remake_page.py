@@ -421,9 +421,11 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         from h3_app.remake import decision as remake_decision
 
         owner = owner_of(request)
-        sel = _selection(body)
+        project = body.get("project")
+        if not project:
+            project = _selection(body).key
         win_idx = int(body.get("window") or 0)
-        data = handlers.project_data(owner, body.get("project") or sel.key)
+        data = handlers.project_data(owner, project)
         windows = data.get("windows") or []
         if not 0 <= win_idx < len(windows):
             raise H3Error("Window index is out of range.")
@@ -486,8 +488,8 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         owner = owner_of(request)
         handlers.require_readable(owner, body.get("video"), body.get("picture"))
         verdict = remake_decision.verify_alignment(
-            body["video"],
-            body["picture"],
+            body.get("video") or "",
+            body.get("picture") or "",
             frame=int(body.get("frame") or 0),
             pin_info=body.get("pin"),
             api_key=str(body.get("api_key") or ""),

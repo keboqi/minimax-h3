@@ -912,8 +912,23 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         owner = _owner(request)
         current = decisions.load_decision_settings(store=pages.services.store)
         if "enabled" in body or "tier" in body:
-            enabled = bool(body["enabled"]) if "enabled" in body else current.enabled
-            tier = str(body.get("tier") or current.tier)
+            if "enabled" in body:
+                raw_enabled = body["enabled"]
+                if isinstance(raw_enabled, bool):
+                    enabled = raw_enabled
+                elif isinstance(raw_enabled, str) and raw_enabled.strip().lower() in ("true", "false", "1", "0"):
+                    enabled = raw_enabled.strip().lower() in ("true", "1")
+                else:
+                    raise H3Error("Decision 'enabled' must be true or false.")
+            else:
+                enabled = current.enabled
+            if "tier" in body:
+                raw_tier = str(body.get("tier") or "").strip().lower()
+                if raw_tier not in decisions.TIERS:
+                    raise H3Error(f"Decision tier must be one of: {', '.join(decisions.TIERS)}.")
+                tier = raw_tier
+            else:
+                tier = current.tier
             decisions.save_decision_settings(
                 decisions.DecisionSettings(enabled=enabled, tier=tier),
                 store=pages.services.store,

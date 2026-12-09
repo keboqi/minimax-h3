@@ -15,6 +15,8 @@ import base64
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass
+import datetime
+from email.utils import parsedate_to_datetime
 import json
 import math
 import os
@@ -46,6 +48,7 @@ FILES_API_THRESHOLD_BYTES = 15 * 1024 * 1024
 RETRY_STATUS = (429, 500, 502, 503, 504)
 # Refused (HTTP 400) requests one ``decide`` call may retry in halves before it gives up.
 MAX_REFUSED = 12
+MAX_RETRY_AFTER_SECONDS = 60.0
 
 SETTINGS_KEY = "llm.decision"
 TIER_FREE = "free"
@@ -57,20 +60,26 @@ TIER_LIMITS: dict[str, tuple[int, int]] = {
 }
 _VALID_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-_http_pool_lock = threading.Lock()
-_http_pool: requests.Session | None = None
+_http_thread_local = threading.local()
 
 
 def _get_http_session() -> requests.Session:
-    global _http_pool
-    with _http_pool_lock:
-        if _http_pool is None:
-            session = requests.Session()
-            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
-            session.mount("https://", adapter)
-            session.mount("http://", adapter)
-            _http_pool = session
-        return _http_pool
+    session = getattr(_http_thread_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _http_thread_local.session = session
+    return session
+
+
+def _redact_secret(message: Any, key: str = "") -> str:
+    text = str(message or "")
+    cleaned_key = str(key or "").strip()
+    if cleaned_key:
+        text = text.replace(cleaned_key, "[redacted]")
+    return re.sub(r"AIza[A-Za-z0-9_-]{8,}", "[redacted]", text)
 
 
 @dataclass(frozen=True)
@@ -152,9 +161,9 @@ class _DecisionBudget:
         rpm_limit, tpm_limit = TIER_LIMITS.get(tier, TIER_LIMITS[TIER_FREE])
         tokens = max(1, int(est_tokens))
         while True:
-            now = time.monotonic()
             wait_for = 0.0
             with self._lock:
+                now = time.monotonic()
                 self._prune_locked(now)
                 rpm_used = len(self._window)
                 tpm_used = sum(entry[1] for entry in self._window)
@@ -436,9 +445,10 @@ def yes_probability(answer: Mapping[str, Any] | None) -> float | None:
     if not isinstance(answer, Mapping) or answer.get("type") != "noul":
         return None
     try:
-        return float(answer["noul"])
+        val = float(answer["noul"])
     except (KeyError, TypeError, ValueError):
         return None
+    return max(0.0, min(1.0, val)) if math.isfinite(val) else None
 
 
 def score_fraction(answer: Mapping[str, Any] | None) -> float | None:
@@ -450,7 +460,9 @@ def score_fraction(answer: Mapping[str, Any] | None) -> float | None:
         value = float(answer["score"])
     except (KeyError, TypeError, ValueError):
         return None
-    return max(0.0, min(1.0, value / (levels - 1))) if levels > 1 else None
+    if levels <= 1 or not math.isfinite(value):
+        return None
+    return max(0.0, min(1.0, value / (levels - 1)))
 
 
 def choice_result(answer: Mapping[str, Any] | None) -> tuple[str | None, float, float, float]:
@@ -477,12 +489,16 @@ def choice_result(answer: Mapping[str, Any] | None) -> tuple[str | None, float, 
                 conf = float(answer.get("confidence", picked_p))
             except (TypeError, ValueError):
                 conf = picked_p
+            if not math.isfinite(conf):
+                conf = picked_p
+            conf = max(0.0, min(1.0, conf))
             return picked, picked_p, max(0.0, best_p - second_p), conf
     picked_raw = answer.get("choice")
     if not picked_raw:
         return None, 0.0, 0.0, 0.0
     try:
-        conf = max(0.0, min(1.0, float(answer.get("confidence", 0.0))))
+        raw_conf = float(answer.get("confidence", 0.0))
+        conf = max(0.0, min(1.0, raw_conf)) if math.isfinite(raw_conf) else 0.0
     except (TypeError, ValueError):
         conf = 0.0
     return str(picked_raw), conf, conf, conf
@@ -587,14 +603,29 @@ def _retry_after_seconds(response: Any) -> float | None:
     headers = getattr(response, "headers", None)
     if not isinstance(headers, Mapping):
         return None
-    raw = headers.get("Retry-After") or headers.get("retry-after")
+    raw = headers.get("Retry-After")
+    if raw is None:
+        raw = headers.get("retry-after")
     if raw is None or not isinstance(raw, (str, int, float)):
         return None
-    try:
-        val = float(str(raw).strip())
-        return max(0.0, val) if math.isfinite(val) else None
-    except (TypeError, ValueError):
+    text = str(raw).strip()
+    if not text:
         return None
+    try:
+        val = float(text)
+        return min(MAX_RETRY_AFTER_SECONDS, max(0.0, val)) if math.isfinite(val) else None
+    except (TypeError, ValueError):
+        pass
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    delta = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    return min(MAX_RETRY_AFTER_SECONDS, max(0.0, delta)) if math.isfinite(delta) else None
 
 
 def _estimate_request_tokens(body: Mapping[str, Any]) -> int:
@@ -676,7 +707,7 @@ def _post(
                 timeout=max(1.0, remaining),
             )
         except (requests.Timeout, requests.ConnectionError) as exc:
-            _BUDGET.record_error(str(exc))
+            _BUDGET.record_error(_redact_secret(exc, key))
             last = attempt == 2 or (call_deadline - time.monotonic()) < backoff + 5
             if last:
                 raise
@@ -692,9 +723,9 @@ def _post(
         time.sleep(min(delay, max(0.0, call_deadline - time.monotonic() - 1.0)))
     assert response is not None
     if not response.ok:
-        err = error(response, "Decision check")
-        _BUDGET.record_error(str(err))
-        raise DecisionError(str(err), response.status_code)
+        err_msg = _redact_secret(error(response, "Decision check"), key)
+        _BUDGET.record_error(err_msg)
+        raise DecisionError(err_msg, response.status_code)
     try:
         payload = response.json()
     except (ValueError, AttributeError):
@@ -752,8 +783,9 @@ def decide(questions: Mapping[str, dict[str, Any]], input: Any, *, key: str,
             for sk, val in ans.items():
                 found[reverse_keys.get(sk, sk)] = val
         except requests.RequestException as exc:
-            _BUDGET.record_error(str(exc))
-            raise DecisionError(f"Gemini Decision could not be reached: {exc}") from exc
+            redacted = _redact_secret(exc, key)
+            _BUDGET.record_error(redacted)
+            raise DecisionError(f"Gemini Decision could not be reached: {redacted}") from exc
         except DecisionError as exc:
             if exc.status in (401, 403):
                 raise
