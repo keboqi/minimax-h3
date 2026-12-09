@@ -5,6 +5,45 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Soundstage</title>
 <link rel="stylesheet" href="app.css">
+<link rel="modulepreload" href="app.js">
+<link rel="modulepreload" href="workspace.js">
+<link rel="modulepreload" href="transport.js">
+<link rel="modulepreload" href="layout.js">
+<link rel="modulepreload" href="project.js">
+<link rel="modulepreload" href="saves.js">
+<link rel="modulepreload" href="script.js">
+<link rel="modulepreload" href="scriptview.js">
+<link rel="modulepreload" href="jump.js">
+<link rel="modulepreload" href="cast.js">
+<link rel="modulepreload" href="mix.js">
+<link rel="modulepreload" href="video.js">
+<link rel="modulepreload" href="library.js">
+<link rel="modulepreload" href="batch.js">
+<link rel="modulepreload" href="fullscreen.js">
+<link rel="modulepreload" href="stage.js">
+<link rel="modulepreload" href="stage_interact.js">
+<link rel="modulepreload" href="effects.js">
+<link rel="modulepreload" href="effects_pass.js">
+<link rel="modulepreload" href="effects_picker.js">
+<link rel="modulepreload" href="effects_canvas2d.js">
+<link rel="modulepreload" href="effects_webgpu.js">
+<link rel="modulepreload" href="effects_shaders.js">
+<script>
+window.__soundstageBoot = fetch("api/boot", {cache: "no-store"}).then(function(r) {
+  return r.ok ? r.json() : null;
+}).catch(function() { return null; });
+try {
+  var __lastProject = localStorage.getItem("h3-soundstage-project");
+  if (__lastProject) {
+    window.__soundstageProject = {
+      name: __lastProject,
+      promise: fetch("api/project?name=" + encodeURIComponent(__lastProject), {cache: "no-store"}).then(function(r) {
+        return r.ok ? r.json() : null;
+      }).catch(function() { return null; }),
+    };
+  }
+} catch (_) {}
+</script>
 </head>
 <body>
 <div id="app" class="app" hidden>

@@ -151,7 +151,7 @@ def manifest_path(folder, image, labels):
     return folder / MASK_FOLDER / f"{image}.{key}.json"
 
 
-def _load_manifest(path: Path) -> list | None:
+def _load_manifest(path: Path, *, known_files=None) -> list | None:
     try:
         regions = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -161,16 +161,20 @@ def _load_manifest(path: Path) -> list | None:
     if all(
         isinstance(region, dict)
         and isinstance(region.get("mask"), str)
-        and (path.parent / region["mask"]).is_file()
+        and (
+            region["mask"] in known_files
+            if known_files is not None
+            else (path.parent / region["mask"]).is_file()
+        )
         for region in regions
     ):
         return regions
     return None
 
 
-def read_regions(folder, image, labels):
+def read_regions(folder, image, labels, *, dir_names=None):
     preferred = manifest_path(folder, image, labels)
-    for path in manifest_candidates(Path(folder) / MASK_FOLDER, image, preferred, ".json"):
-        if (regions := _load_manifest(path)) is not None:
+    for path in manifest_candidates(Path(folder) / MASK_FOLDER, image, preferred, ".json", dir_names=dir_names):
+        if (regions := _load_manifest(path, known_files=dir_names)) is not None:
             return regions
     return None

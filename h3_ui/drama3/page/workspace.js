@@ -969,7 +969,15 @@ export function startWorkspace() {
       await flushEdits();
       if (load !== projectLoad) return;
       revision = saves.revision(name);
-      project = await api(named("/project", name), {unscoped: true});
+      project = null;
+      const preloaded = window.__soundstageProject;
+      if (preloaded && preloaded.name === name) {
+        delete window.__soundstageProject;
+        project = await preloaded.promise;
+      }
+      if (!project) {
+        project = await api(named("/project", name), {unscoped: true});
+      }
       if (load !== projectLoad) return;
       // A save during this read makes its snapshot obsolete, even once edits are clean.
       await flushEdits();
@@ -1742,7 +1750,9 @@ export function startWorkspace() {
       }
     });
     try {
-      state.boot = await api("/boot");
+      const preloadedBoot = window.__soundstageBoot ? await window.__soundstageBoot : null;
+      delete window.__soundstageBoot;
+      state.boot = preloadedBoot || await api("/boot");
     } catch (error) {
       $("loading").textContent = `Soundstage could not open: ${error.message}`;
       return;
@@ -1755,6 +1765,10 @@ export function startWorkspace() {
     }
     const last = readPref(LAST_PROJECT);
     const first = projects.find((project) => project.name === last) ?? projects.find((project) => project.generated) ?? projects[0];
+    if (window.__soundstageProject && window.__soundstageProject.name !== first.name) {
+      delete window.__soundstageProject;
+    }
+    $("loading").textContent = `Opening ${first.name}…`;
     try {
       await loadProject(first.name);
     } catch (error) {

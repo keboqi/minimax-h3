@@ -638,10 +638,16 @@ def _read_previews(folder):
 
 
 def _valid_previews(folder):
+    from h3_app.drama3.effect_cache import dir_file_names
+
+    record = _read_previews(folder)
+    if not record:
+        return {}
+    existing = dir_file_names(folder)
     found = {}
-    for name, item in _read_previews(folder).items():
+    for name, item in record.items():
         if (name in STYLE_PRESETS and isinstance(item, dict) and item.get("prompt") == prompt_key(preview_prompt(name))
-                and (folder / str(item.get("image") or "")).is_file()):
+                and str(item.get("image") or "") in existing):
             found[name] = item["image"]
     return found
 

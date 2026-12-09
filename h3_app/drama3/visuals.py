@@ -503,14 +503,18 @@ def shot_status(shot, still):
 
 def read_stills(audio, root):
     """The mix's stills record, or None when it has none or an image is missing."""
+    from .effect_cache import dir_file_names
+
     folder = stills_dir(audio, root)
     try:
         record = json.loads((folder / STILLS_RECORD).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     shots = record.get("shots") if isinstance(record, dict) else None
-    if (not shots or record.get("source") != Path(audio).name
-            or not all((folder / str(shot.get("image") or "")).is_file() for shot in shots)):
+    if not shots or record.get("source") != Path(audio).name:
+        return None
+    existing = dir_file_names(folder)
+    if not all(str(shot.get("image") or "") in existing for shot in shots):
         return None
     return record
 

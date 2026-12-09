@@ -253,6 +253,7 @@ def stills_payload(
     depth_model: str | None = None,
     style_preset: str | None = None,
     timeline: dict | None = None,
+    depth_names=None,
 ) -> dict | None:
     """The stills the page slides along the mix: each image's time and the seconds it dissolves in."""
     if not record:
@@ -294,11 +295,12 @@ def stills_payload(
         if folder is not None:
             depth_png = None
             raw_meta = None
-            if enhanced and enhanced["image"] == item["image"] and enhanced.get("depth_file"):
-                depth_png = enhanced["depth_file"]
-                raw_meta = enhanced.get("depth_meta")
+            if enhanced and enhanced["image"] == item["image"]:
+                if enhanced.get("depth_file"):
+                    depth_png = enhanced["depth_file"]
+                    raw_meta = enhanced.get("depth_meta")
             else:
-                depth_entry = effect_depth.read_depth(folder, item["image"], depth_model)
+                depth_entry = effect_depth.read_depth(folder, item["image"], depth_model, dir_names=depth_names)
                 if depth_entry is not None:
                     depth_png = depth_entry["png"]
                     raw_meta = depth_entry["meta"]
@@ -434,14 +436,32 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
         sounds = mix_timeline["sounds"] if (items and mix_timeline) else []
         enhancement = effects_pass.public_pass(name, items, sounds, data)
         folder = visuals.stills_dir(audio, root)
+        depth_names = None
         if record:
+            from h3_app.drama3.effect_cache import dir_file_names
+
+            depth_names = dir_file_names(folder / effect_depth.DEPTH_FOLDER)
+            known_depth_files = {
+                item["image"]: item["depth_file"]
+                for item in items
+                if item.get("image") and item.get("depth_file")
+            }
             images = [item["image"] for item in record["shots"] if item.get("image")]
-            depth_missing = len(effect_depth.missing_stills(folder, images, settings["depth_model"]))
+            depth_missing = len(
+                effect_depth.missing_stills(
+                    folder,
+                    images,
+                    settings["depth_model"],
+                    depth_names=depth_names,
+                    known_depth_files=known_depth_files,
+                )
+            )
         stills = stills_payload(name, record, plan["rows"], items,
                                 folder=folder,
                                 depth_model=settings["depth_model"],
                                 style_preset=settings["preset"],
-                                timeline=mix_timeline)
+                                timeline=mix_timeline,
+                                depth_names=depth_names)
         scene = effect_scene(stills, mix_settings)
         video = project_export(audio, data)
         if video is not None:

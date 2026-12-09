@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections.abc import Collection
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import json
 import logging
@@ -9,12 +12,13 @@ from pathlib import Path
 from shutil import copyfile
 import statistics
 from tempfile import TemporaryDirectory
+from threading import Lock
 from urllib.parse import quote
 from uuid import uuid4
 
 from PIL import Image
 
-from h3_app.drama3.effect_cache import manifest_candidates
+from h3_app.drama3.effect_cache import dir_file_names, manifest_candidates
 from h3_app.drama3.effect_enhancement import revision
 from h3_app.errors import H3Error
 from h3_app.graph import Graph
@@ -68,7 +72,7 @@ def artifact_paths(folder: Path | str, image: str, depth_model: str | None = Non
     return base / f"{image}.{key}.depth.png", base / f"{image}.{key}.depth.json"
 
 
-def _load_depth(json_path: Path) -> dict | None:
+def _load_depth(json_path: Path, *, known_files: Collection[str] | None = None) -> dict | None:
     try:
         meta = json.loads(json_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -78,8 +82,10 @@ def _load_depth(json_path: Path) -> dict | None:
     png_name = meta.get("png") or f"{json_path.stem}.png"
     if not isinstance(png_name, str):
         return None
-    png_path = json_path.parent / png_name
-    if not png_path.is_file():
+    if known_files is not None:
+        if png_name not in known_files:
+            return None
+    elif not (json_path.parent / png_name).is_file():
         return None
     try:
         if float(meta.get("inv_max", 0.0)) <= 0.0:
@@ -95,10 +101,18 @@ def read_depth(
     depth_model: str | None = None,
     *,
     exact: bool = False,
+    dir_names: Collection[str] | None = None,
 ) -> dict | None:
     _, exact_json = artifact_paths(folder, image, depth_model)
-    for path in manifest_candidates(Path(folder) / DEPTH_FOLDER, image, exact_json, ".depth.json", exact=exact):
-        if (loaded := _load_depth(path)) is not None:
+    for path in manifest_candidates(
+        Path(folder) / DEPTH_FOLDER,
+        image,
+        exact_json,
+        ".depth.json",
+        exact=exact,
+        dir_names=dir_names,
+    ):
+        if (loaded := _load_depth(path, known_files=dir_names)) is not None:
             return loaded
     return None
 
@@ -225,15 +239,36 @@ def estimate_still(path: Path, depth_model: str, services, runtime) -> dict:
     return _estimate_stills_graph([Path(path)], depth_model, services, runtime)[0]
 
 
-def missing_stills(folder: Path | str, images, depth_model: str | None) -> list[str]:
+def missing_stills(
+    folder: Path | str,
+    images,
+    depth_model: str | None,
+    *,
+    image_names: Collection[str] | None = None,
+    depth_names: Collection[str] | None = None,
+    known_depth_files: dict[str, str] | None = None,
+) -> list[str]:
     """Return deduplicated existing image filenames that lack exact depth artifacts."""
     root = Path(folder)
     preset = normalize_depth_model(depth_model)
     unique = list(dict.fromkeys(str(name) for name in images if name))
-    return [
-        name for name in unique
-        if (root / name).is_file() and read_depth(root, name, preset, exact=True) is None
-    ]
+    if not unique:
+        return []
+    if image_names is None:
+        image_names = dir_file_names(root)
+    if depth_names is None:
+        depth_names = dir_file_names(root / DEPTH_FOLDER)
+    key = depth_key(preset)
+    missing: list[str] = []
+    for name in unique:
+        if name not in image_names:
+            continue
+        exact_png_name = f"{name}.{key}.depth.png"
+        if known_depth_files and known_depth_files.get(name) == exact_png_name and exact_png_name in depth_names:
+            continue
+        if read_depth(root, name, preset, exact=True, dir_names=depth_names) is None:
+            missing.append(name)
+    return missing
 
 
 DEPTH_BATCH_SIZE = 8
@@ -459,6 +494,226 @@ def region_depth_stats(
     if res is None:
         return None
     return {"depth_m": res[0], "depth_band": res[1]}
+
+
+_REGION_STATS_CACHE_FILE = "_region_stats_cache.json"
+_REGION_STATS_CACHE_VERSION = 1
+_DISK_STATS_CACHE: OrderedDict[str, tuple[int, int, dict[str, list]]] = OrderedDict()
+_DISK_STATS_LOCK = Lock()
+_DISK_STATS_LIMIT = 64
+
+
+def _clear_region_stats_disk_cache() -> None:
+    with _DISK_STATS_LOCK:
+        _DISK_STATS_CACHE.clear()
+
+
+def _load_region_stats_cache(cache_path: Path, *, exists_hint: bool | None = None) -> dict[str, list]:
+    if exists_hint is False:
+        return {}
+    key = str(cache_path)
+    try:
+        st = cache_path.stat()
+    except OSError:
+        return {}
+    with _DISK_STATS_LOCK:
+        cached = _DISK_STATS_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            _DISK_STATS_CACHE.move_to_end(key)
+            return cached[2]
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict) or raw.get("version") != _REGION_STATS_CACHE_VERSION:
+        return {}
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    with _DISK_STATS_LOCK:
+        _DISK_STATS_CACHE[key] = (st.st_mtime_ns, st.st_size, entries)
+        _DISK_STATS_CACHE.move_to_end(key)
+        while len(_DISK_STATS_CACHE) > _DISK_STATS_LIMIT:
+            _DISK_STATS_CACHE.popitem(last=False)
+    return entries
+
+
+def _save_region_stats_cache(cache_path: Path, entries: dict[str, list]) -> None:
+    payload = json.dumps({"version": _REGION_STATS_CACHE_VERSION, "entries": entries}, separators=(",", ":"))
+    tmp = cache_path.parent / f".{uuid4().hex[:8]}.stats.tmp"
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(cache_path)
+        st = cache_path.stat()
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    key = str(cache_path)
+    with _DISK_STATS_LOCK:
+        _DISK_STATS_CACHE[key] = (st.st_mtime_ns, st.st_size, entries)
+        _DISK_STATS_CACHE.move_to_end(key)
+        while len(_DISK_STATS_CACHE) > _DISK_STATS_LIMIT:
+            _DISK_STATS_CACHE.popitem(last=False)
+
+
+def _stat_path_pair(path: Path) -> tuple[Path, tuple[int, int] | None]:
+    try:
+        st = path.stat()
+        return path, (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return path, None
+
+
+def enrich_regions_depth_batch(
+    folder: Path | str,
+    shot_entries: list[tuple[dict | None, list[dict] | None]],
+    *,
+    depth_names: Collection[str] | None = None,
+    mask_names: Collection[str] | None = None,
+    max_workers: int = 12,
+) -> list[list[dict] | None]:
+    """Enrich many shots' SAM regions with metric depth stats using a persistent disk cache and parallel fallback."""
+    if not any(depth_entry and regions for depth_entry, regions in shot_entries):
+        return [regions for _, regions in shot_entries]
+
+    root = Path(folder)
+    depth_dir = root / DEPTH_FOLDER
+    mask_dir = root / ".effect-masks"
+    cache_path = depth_dir / _REGION_STATS_CACHE_FILE
+    exists_hint = (_REGION_STATS_CACHE_FILE in depth_names) if depth_names is not None else None
+    cache_entries = _load_region_stats_cache(cache_path, exists_hint=exists_hint)
+
+    unique_paths: dict[Path, None] = {}
+    parsed_shots: list[tuple[str, Path, float, float, float, float] | None] = []
+    for depth_entry, regions in shot_entries:
+        if not depth_entry or not regions:
+            parsed_shots.append(None)
+            continue
+        depth_png = str(depth_entry.get("png") or "")
+        if not depth_png or (depth_names is not None and depth_png not in depth_names):
+            parsed_shots.append(None)
+            continue
+        meta = depth_entry.get("meta") or {}
+        try:
+            inv_min = round(float(meta.get("inv_min", 0.0)), 6)
+            inv_max = round(float(meta["inv_max"]), 6)
+            z_p25 = round(float(meta.get("z_p25", 2.0)), 4)
+            z_p75 = round(float(meta.get("z_p75", 10.0)), 4)
+        except (KeyError, TypeError, ValueError):
+            parsed_shots.append(None)
+            continue
+        inv_span = round(inv_max - inv_min, 6)
+        if inv_span <= 0.0:
+            parsed_shots.append(None)
+            continue
+        depth_path = depth_dir / depth_png
+        unique_paths[depth_path] = None
+        for region in regions:
+            mask_file = region.get("mask")
+            if isinstance(mask_file, str) and mask_file and (mask_names is None or mask_file in mask_names):
+                unique_paths[mask_dir / mask_file] = None
+        parsed_shots.append((depth_png, depth_path, inv_min, inv_span, z_p25, z_p75))
+
+    if not unique_paths:
+        return [regions for _, regions in shot_entries]
+
+    targets = list(unique_paths)
+    stats_map: dict[Path, tuple[int, int]] = {}
+    if len(targets) > 8 and max_workers > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(targets))) as pool:
+            for path, info in pool.map(_stat_path_pair, targets):
+                if info is not None:
+                    stats_map[path] = info
+    else:
+        for path in targets:
+            _, info = _stat_path_pair(path)
+            if info is not None:
+                stats_map[path] = info
+
+    resolved: dict[tuple[int, int], dict] = {}
+    misses_by_depth: dict[str, list[tuple[int, int, str, list, str, int, int, str, int, int, float, float, float, float]]] = {}
+
+    for shot_idx, ((_, regions), parsed) in enumerate(zip(shot_entries, parsed_shots)):
+        if parsed is None or not regions:
+            continue
+        depth_png, depth_path, inv_min, inv_span, z_p25, z_p75 = parsed
+        d_stat = stats_map.get(depth_path)
+        if d_stat is None:
+            continue
+        depth_path_str = str(depth_path)
+        for reg_idx, region in enumerate(regions):
+            mask_file = region.get("mask")
+            if not isinstance(mask_file, str) or not mask_file:
+                continue
+            mask_path = mask_dir / mask_file
+            m_stat = stats_map.get(mask_path)
+            if m_stat is None:
+                continue
+            sig = [d_stat[0], d_stat[1], m_stat[0], m_stat[1], inv_min, inv_span, z_p25, z_p75]
+            cache_key = f"{depth_png}|{mask_file}"
+            cached = cache_entries.get(cache_key)
+            if isinstance(cached, list) and len(cached) == 10 and cached[:8] == sig:
+                if cached[8] is not None and cached[9] is not None:
+                    resolved[(shot_idx, reg_idx)] = {"depth_m": cached[8], "depth_band": cached[9]}
+                continue
+            misses_by_depth.setdefault(depth_path_str, []).append((
+                shot_idx, reg_idx, cache_key, sig,
+                depth_path_str, d_stat[0], d_stat[1],
+                str(mask_path), m_stat[0], m_stat[1],
+                inv_min, inv_span, z_p25, z_p75,
+            ))
+
+    if misses_by_depth:
+        def _compute_group(group):
+            out = []
+            for item in group:
+                (
+                    shot_idx, reg_idx, cache_key, sig,
+                    depth_path_str, d_mtime_ns, d_size,
+                    mask_path_str, m_mtime_ns, m_size,
+                    inv_min, inv_span, z_p25, z_p75,
+                ) = item
+                try:
+                    res = _cached_region_depth_stats(
+                        depth_path_str, d_mtime_ns, d_size,
+                        mask_path_str, m_mtime_ns, m_size,
+                        inv_min, inv_span, z_p25, z_p75,
+                    )
+                except OSError:
+                    res = None
+                out.append((shot_idx, reg_idx, cache_key, sig, res))
+            return out
+
+        groups = list(misses_by_depth.values())
+        updated = dict(cache_entries)
+        if len(groups) > 1 and max_workers > 1:
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(groups))) as pool:
+                computed_groups = list(pool.map(_compute_group, groups))
+        else:
+            computed_groups = [_compute_group(group) for group in groups]
+        for group_res in computed_groups:
+            for shot_idx, reg_idx, cache_key, sig, res in group_res:
+                if res is not None:
+                    resolved[(shot_idx, reg_idx)] = {"depth_m": res[0], "depth_band": res[1]}
+                    updated[cache_key] = [*sig, res[0], res[1]]
+                else:
+                    updated[cache_key] = [*sig, None, None]
+        _save_region_stats_cache(cache_path, updated)
+
+    output: list[list[dict] | None] = []
+    for shot_idx, (_, regions) in enumerate(shot_entries):
+        if regions is None:
+            output.append(None)
+            continue
+        enriched = []
+        for reg_idx, region in enumerate(regions):
+            stats = resolved.get((shot_idx, reg_idx))
+            enriched.append({**region, **stats} if stats else region)
+        output.append(enriched)
+    return output
 
 
 _DEPTH_VIS_PALETTE = (

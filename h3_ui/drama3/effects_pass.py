@@ -1,8 +1,10 @@
 """The optional effects pass over the current drawn shot plan."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote
 
+from h3_app.drama3.effect_cache import dir_file_names
 from h3_app.drama3.effect_enhancement import FULL_FRAME, base_stack, layer_focus_region_ids, layer_region_ids, revision
 from h3_app.drama3.serving.planner import spoken_text
 from . import effect_depth, effect_regions
@@ -22,12 +24,12 @@ def _stack_regions_valid(stack, region_ids):
     return True
 
 
-def _has_mask_file(folder, region):
-    return (
-        isinstance(region, dict)
-        and isinstance(region.get("mask"), str)
-        and (folder / effect_regions.MASK_FOLDER / region["mask"]).is_file()
-    )
+def _has_mask_file(folder, region, *, known_files=None):
+    if not isinstance(region, dict) or not isinstance(region.get("mask"), str):
+        return False
+    if known_files is not None:
+        return region["mask"] in known_files
+    return (folder / effect_regions.MASK_FOLDER / region["mask"]).is_file()
 
 
 def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None):
@@ -35,18 +37,18 @@ def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None)
     fixes = data.get("video_effect_regions") or {}
     subjects = {subject["key"]: subject for subject in subjects}
     folder = stills_dir(audio, root)
-    items = []
-    for row in rows:
-        if not row.get("image_file"):
-            continue
-        shot_id = row["shot_id"]
+    drawn_rows = [row for row in rows if row.get("image_file")]
+    if not drawn_rows:
+        return []
+
+    mask_names = dir_file_names(folder / effect_regions.MASK_FOLDER)
+    depth_names = dir_file_names(folder / effect_depth.DEPTH_FOLDER)
+
+    def _load_row_artifacts(row):
         image = row["image_file"]
         labels, person_labels = effect_regions.concepts_with_people(row, subjects)
-        regions = effect_regions.read_regions(folder, image, labels)
-        entry = saved.get(shot_id) or {}
-        if entry.get("image") != image:
-            entry = {}
-        repaired = fixes.get(shot_id) or {}
+        regions = effect_regions.read_regions(folder, image, labels, dir_names=mask_names)
+        repaired = fixes.get(row["shot_id"]) or {}
         if regions is not None and repaired.get("image") == image:
             replacements = repaired.get("regions") or {}
             seen_ids = set()
@@ -55,18 +57,34 @@ def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None)
                 rid = region["id"]
                 seen_ids.add(rid)
                 replacement = replacements.get(rid)
-                merged.append(replacement if _has_mask_file(folder, replacement) else region)
+                merged.append(replacement if _has_mask_file(folder, replacement, known_files=mask_names) else region)
             for rid, added in replacements.items():
-                if rid not in seen_ids and _has_mask_file(folder, added):
+                if rid not in seen_ids and _has_mask_file(folder, added, known_files=mask_names):
                     merged.append(added)
             regions = merged
-        depth_entry = effect_depth.read_depth(folder, image, depth_model)
-        if regions is not None and depth_entry is not None:
-            enriched = []
-            for region in regions:
-                stats = effect_depth.region_depth_stats(folder, depth_entry, region.get("mask"))
-                enriched.append({**region, **stats} if stats else region)
-            regions = enriched
+        depth_entry = effect_depth.read_depth(folder, image, depth_model, dir_names=depth_names)
+        return labels, person_labels, regions, depth_entry
+
+    if len(drawn_rows) > 4:
+        with ThreadPoolExecutor(max_workers=min(12, len(drawn_rows))) as pool:
+            loaded = list(pool.map(_load_row_artifacts, drawn_rows))
+    else:
+        loaded = [_load_row_artifacts(row) for row in drawn_rows]
+
+    enriched_regions = effect_depth.enrich_regions_depth_batch(
+        folder,
+        [(depth_entry, regions) for _, _, regions, depth_entry in loaded],
+        depth_names=depth_names,
+        mask_names=mask_names,
+    )
+
+    items = []
+    for row, (labels, person_labels, _, depth_entry), regions in zip(drawn_rows, loaded, enriched_regions):
+        shot_id = row["shot_id"]
+        image = row["image_file"]
+        entry = saved.get(shot_id) or {}
+        if entry.get("image") != image:
+            entry = {}
         region_ids = {region["id"] for region in regions or ()}
         stack = entry.get("effects")
         if stack is not None and not _stack_regions_valid(stack, region_ids):
