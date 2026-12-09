@@ -458,6 +458,19 @@ class Worker:
             mono = np.frombuffer(proc.stdout, dtype=np.float32).copy()
             return torch.from_numpy(mono), VOICE_ISOLATOR_RATE
 
+    @staticmethod
+    def _save_isolated_audio(voice_isolation, dst: Path, wav, sample_rate: int) -> None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.stem}.", suffix=".tmp.wav", dir=str(dst.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            voice_isolation.save_audio(str(tmp_path), wav, sample_rate, subtype="PCM_16")
+            os.replace(tmp_path, dst)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
     def _isolate_to_stems(self, source: str, output_dir: Path) -> dict:
         from inworld import voice_isolation
 
@@ -478,8 +491,8 @@ class Worker:
         background = wav - voice
         vocals_path = output_dir / "vocals.wav"
         backing_path = output_dir / "backing.wav"
-        voice_isolation.save_audio(str(vocals_path), voice, sample_rate, subtype="PCM_16")
-        voice_isolation.save_audio(str(backing_path), background, sample_rate, subtype="PCM_16")
+        self._save_isolated_audio(voice_isolation, vocals_path, voice, sample_rate)
+        self._save_isolated_audio(voice_isolation, backing_path, background, sample_rate)
         return {"vocals": str(vocals_path), "backing": str(backing_path)}
 
     def isolate_voice(self, request: dict) -> dict:
@@ -512,7 +525,8 @@ class Worker:
                 wav = voice_isolation.resample(wav, sample_rate, VOICE_ISOLATOR_RATE)
                 sample_rate = VOICE_ISOLATOR_RATE
             voice = isolator.isolate(wav, sample_rate, output_sample_rate=sample_rate)
-            voice_isolation.save_audio(str(dst), voice, sample_rate, subtype="PCM_16")
+            voice = voice.to(dtype=wav.dtype, device=wav.device)
+            self._save_isolated_audio(voice_isolation, dst, voice, sample_rate)
             outputs.append(str(dst))
         return {"outputs": outputs}
 

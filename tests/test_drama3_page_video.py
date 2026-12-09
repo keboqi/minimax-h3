@@ -1825,13 +1825,17 @@ class Drama3PageVideoTests(unittest.TestCase):
         payload = effects_pass.layer_payload("demo", item, [
             {"preset": "warm_glow", "mode": "inside", "region_id": "region_1"},
             {"preset": "fog", "mode": "behind", "region_ids": ["region_1", "region_2"]},
+            {"preset": "rain", "mode": "inside", "region_id": "region_2"},
         ])
         self.assertEqual(payload[0]["region_box"], [0.1, 0.2, 0.3, 0.6])
         self.assertEqual(payload[0]["region_center"], [0.2, 0.4])
         self.assertEqual(payload[0]["region_depth_m"], 2.4)
+        self.assertEqual(payload[0]["region_role"], "light_source")
         self.assertEqual(payload[1]["region_box"], [0.1, 0.1, 0.9, 0.6])
         self.assertEqual(payload[1]["region_center"], [0.5, 0.35])
         self.assertEqual(payload[1]["region_depth_m"], 2.4)
+        self.assertEqual(payload[1]["region_role"], "mixed")
+        self.assertEqual(payload[2]["region_role"], "opening")
 
         # Verify dynamic 3D light options (color, light_level, light_motion) and 3D camera focus switching.
         checked_3d = effect_enhancement.check_stack([
@@ -1894,6 +1898,16 @@ class Drama3PageVideoTests(unittest.TestCase):
         focus_payload = effects_pass.layer_payload("demo", item, checked_3d)
         self.assertEqual(focus_payload[0]["focus_depths_m"], [2.4, 6.0])
         self.assertEqual(focus_payload[0]["focus_centers"], [[0.2, 0.4], [0.7, 0.3]])
+
+        partial_depth_item = {
+            "regions": [
+                {"id": "region_1", "label": "lantern", "mask": "s.a.region_1.png", "box": [0.1, 0.2, 0.3, 0.6]},
+                {"id": "region_2", "label": "window", "mask": "s.b.region_2.png", "box": [0.5, 0.1, 0.9, 0.5], "depth_m": 6.0},
+            ],
+        }
+        paired_payload = effects_pass.layer_payload("demo", partial_depth_item, [checked_3d[0]])
+        self.assertEqual(paired_payload[0]["focus_depths_m"], [6.0])
+        self.assertEqual(paired_payload[0]["focus_centers"], [[0.7, 0.3]])
 
         record = {"revision": "rev1", "fps": 24, "orientation": "landscape",
                   "shots": [{"first_frame": 0, "frames": 48, "image": "shot_1.jpg", "shot_id": "shot_1"}]}

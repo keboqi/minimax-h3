@@ -72,14 +72,20 @@ def release_for_job(family: str) -> None:
         stop()
 
 
-def _make_room(op: str, worker, free_gpu) -> None:
+def _op_model_requirements(op: str, payload: dict | None = None) -> tuple[int, str]:
+    if op == "separate" and isinstance(payload, dict) and payload.get("model") == layout.VOICE_ISOLATOR_MODEL:
+        return LOAD_HEADROOM_MIB["isolate_voice"], OP_MODELS["isolate_voice"]
+    return LOAD_HEADROOM_MIB.get(op, 0), OP_MODELS.get(op, "")
+
+
+def _make_room(op: str, worker, free_gpu, payload: dict | None = None) -> None:
     """Room for ``op``'s models: the worker's idle models go first, then ComfyUI, VoiceDesign and Drama 3.
 
     Nothing is freed when the op's model is already loaded or the GPU has room.
     """
     from h3_app.gpu_runtime import gpu_memory, release_idle_servers
 
-    needed, prefix = LOAD_HEADROOM_MIB.get(op, 0), OP_MODELS.get(op, "")
+    needed, prefix = _op_model_requirements(op, payload)
     if not needed or any(name.startswith(prefix) for name in worker.loaded):
         return
 
@@ -130,14 +136,17 @@ def run(op: str, payload: dict, runtime, *, free_gpu, hf_token: str | None = Non
 
         def make_room_and_request():
             report("Making GPU room for dubbing tools")
-            _make_room(op, worker, free_gpu)
-            step = {"separate": "Separating vocals from the background",
-                    "isolate_voice": "Denoising voice clips with Inworld Voice Isolator",
-                    "transcribe": "Transcribing speech with Qwen3",
-                    "align_lines": "Aligning speech with Qwen3", "align_words": "Timing subtitle words with Qwen3",
-                    "separate_overlap": "Isolating overlapping voices with SR-CorrNet",
-                    "transcribe_stems": "Transcribing and timing isolated voices with Qwen3",
-                    "translate": "Translating lines with Hy-MT"}.get(op, op)
+            _make_room(op, worker, free_gpu, payload)
+            if op == "separate" and payload.get("model") == layout.VOICE_ISOLATOR_MODEL:
+                step = "Denoising speech with Inworld Voice Isolator"
+            else:
+                step = {"separate": "Separating vocals from the background",
+                        "isolate_voice": "Denoising voice clips with Inworld Voice Isolator",
+                        "transcribe": "Transcribing speech with Qwen3",
+                        "align_lines": "Aligning speech with Qwen3", "align_words": "Timing subtitle words with Qwen3",
+                        "separate_overlap": "Isolating overlapping voices with SR-CorrNet",
+                        "transcribe_stems": "Transcribing and timing isolated voices with Qwen3",
+                        "translate": "Translating lines with Hy-MT"}.get(op, op)
             report(step)
             print(f"[{LABEL}] {step}; worker log: {worker.log_path}", flush=True)
 

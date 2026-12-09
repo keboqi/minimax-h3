@@ -322,15 +322,27 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       const boxes = targets.map((r) => r.box).filter((b) => Array.isArray(b) && b.length === 4);
       const extra = {};
       if (depthVals.length) extra.region_depth_m = Math.min(...depthVals);
+      const targetRoles = [...new Set(targets.map((r) => r.role).filter(Boolean))];
+      if (targetRoles.length === 1) extra.region_role = targetRoles[0];
+      else if (targetRoles.length > 1) extra.region_role = "mixed";
       if (Array.isArray(effect.focus_regions) && effect.focus_regions.length) {
-        const focusTargets = effect.focus_regions.map((id) => byId.get(id)).filter(Boolean);
-        const fDepths = focusTargets.map((r) => r.depth_m).filter((value) => value != null);
-        if (fDepths.length) extra.focus_depths_m = fDepths;
-        const fCenters = focusTargets
-          .map((r) => r.box)
-          .filter((b) => Array.isArray(b) && b.length === 4)
-          .map((b) => [round4((b[0] + b[2]) * 0.5), round4((b[1] + b[3]) * 0.5)]);
-        if (fCenters.length) extra.focus_centers = fCenters;
+        const fDepths = [];
+        const fCenters = [];
+        for (const id of effect.focus_regions) {
+          const r = byId.get(id);
+          if (!r || r.depth_m == null) continue;
+          fDepths.push(r.depth_m);
+          const b = r.box;
+          fCenters.push(
+            Array.isArray(b) && b.length === 4
+              ? [round4((b[0] + b[2]) * 0.5), round4((b[1] + b[3]) * 0.5)]
+              : null
+          );
+        }
+        if (fDepths.length) {
+          extra.focus_depths_m = fDepths;
+          if (fCenters.some(Boolean)) extra.focus_centers = fCenters;
+        }
       }
       const bounds = regionBoxBounds(boxes);
       if (bounds) {

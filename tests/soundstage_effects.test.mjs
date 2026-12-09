@@ -18,7 +18,8 @@ import {
   resolveShotFocusDepthMeta,
 } from "../h3_ui/drama3/page/effects.js";
 import {createEffectsPass, layersToSets, setsToLayers} from "../h3_ui/drama3/page/effects_pass.js";
-import {ATMO_IDS, LIGHT_IDS, parseLightColor} from "../h3_ui/drama3/page/effects_webgpu.js";
+import {ATMO_IDS, LIGHT_IDS, is3dEmitterLayer, parseLightColor} from "../h3_ui/drama3/page/effects_webgpu.js";
+import {paintStage} from "../h3_ui/drama3/page/stage.js";
 import {createVideo} from "../h3_ui/drama3/page/video.js";
 
 test("camera moves follow the displayed stills across an undrawn shot and a dissolve", (t) => {
@@ -959,7 +960,107 @@ test("dynamic 3D light colors, shader uniforms, Canvas 2D fallback, and effect s
   assert.ok(calls.includes("fillRect"), "expected Canvas 2D light_3d/env_light fill");
 });
 
+test("single-region focus_regions locks focus, keeps depth/center alignment, gates 3D emitters, and preserves Canvas 2D blur", async () => {
+  const meta = {
+    subject_z: 3.0,
+    z_p10: 1.4,
+    z_p25: 2.2,
+    z_p50: 6.0,
+    z_p90: 22.0,
+    rack_start_z: 14.0,
+    subject_uv: [0.5, 0.5],
+  };
 
+  // Single-region focus_regions without focus_pull locks shallow on push_in, while dolly_focus still pulls.
+  const locked = resolveShotFocusDepthMeta(meta, [{
+    preset: "push_in",
+    mode: "full_frame",
+    focus_regions: ["region_fg"],
+    focus_depths_m: [1.8],
+    focus_centers: [[0.32, 0.58]],
+  }], null, 0.5, 2.0, ["push_in"]);
+  assert.equal(locked.focus_z, 1.8);
+  assert.deepEqual(locked.subject_uv, [0.32, 0.58]);
+  assert.equal(locked.explicit_focus_pull, true);
 
+  const dollySingle = resolveShotFocusDepthMeta(meta, [{
+    preset: "dolly_focus",
+    mode: "full_frame",
+    focus_regions: ["region_fg"],
+    focus_depths_m: [1.8],
+    focus_centers: [[0.32, 0.58]],
+  }], null, 0.1, 0.4, ["dolly_focus"]);
+  assert.notEqual(dollySingle.focus_z, 1.8, "dolly_focus with 1 focus region should pull focus rather than locking shallow");
 
+  // Invalid depth entry skips its paired center cleanly without misaligning subsequent entries.
+  const aligned = resolveShotFocusDepthMeta(meta, [{
+    preset: "look_3d",
+    mode: "full_frame",
+    focus_regions: ["region_bad", "region_good"],
+    focus_depths_m: [null, 7.5],
+    focus_centers: [[0.1, 0.1], [0.76, 0.42]],
+  }], null, 0.5, 2.0, ["look_3d"]);
+  assert.equal(aligned.focus_z, 7.5);
+  assert.deepEqual(aligned.subject_uv, [0.76, 0.42]);
+
+  // 3D emitter promotion only triggers for point practical lights targeting light_source regions, never env_light or openings.
+  const lampRegion = {id: "r_lamp", role: "light_source"};
+  const windowRegion = {id: "r_win", role: "opening"};
+  assert.equal(is3dEmitterLayer({preset: "light_3d", mode: "inside", region_id: "r_lamp", region_role: "light_source"}, [lampRegion], true), true);
+  assert.equal(is3dEmitterLayer({preset: "warm_glow", mode: "inside", region_id: "r_lamp"}, [lampRegion], true), true);
+  assert.equal(is3dEmitterLayer({preset: "flicker", mode: "inside", region_id: "r_lamp"}, [lampRegion], true), true);
+  assert.equal(is3dEmitterLayer({preset: "env_light", mode: "inside", region_id: "r_lamp", region_role: "light_source"}, [lampRegion], true), false);
+  assert.equal(is3dEmitterLayer({preset: "light_3d", mode: "inside", region_id: "r_win", region_role: "opening"}, [windowRegion], true), false);
+  assert.equal(is3dEmitterLayer({preset: "warm_glow", mode: "inside", region_ids: ["r_lamp", "r_win"], region_role: "mixed"}, [lampRegion, windowRegion], true), false);
+  assert.equal(is3dEmitterLayer({preset: "warm_glow", mode: "inside", region_id: "r_lamp", region_role: "light_source"}, [lampRegion], false), false);
+
+  // Canvas 2D fallback retains rack_focus blur when explicit_focus_pull is active.
+  const filters = [];
+  const makeCtx = () => new Proxy({}, {
+    get(target, prop) {
+      if (prop === "canvas") return target.canvas;
+      if (prop in target) return target[prop];
+      return (..._args) => {};
+    },
+    set(target, prop, value) {
+      if (prop === "filter") filters.push(value);
+      target[prop] = value;
+      return true;
+    },
+  });
+  const doc = {
+    createElement() {
+      const ctx = makeCtx();
+      const el = {width: 0, height: 0, getContext: () => ctx};
+      ctx.canvas = el;
+      return el;
+    },
+  };
+  const overlayCtx = makeCtx();
+  const overlay = {clientWidth: 640, clientHeight: 360, width: 640, height: 360, ownerDocument: doc, style: {}, getContext: () => overlayCtx};
+  overlayCtx.canvas = overlay;
+  const back = {style: {}, naturalWidth: 640, naturalHeight: 360, currentSrc: "shot.png", src: "shot.png", complete: true};
+  const front = {style: {}};
+  const shot = {
+    index: 0,
+    start: 0,
+    end: 4,
+    fade: 0,
+    effects: ["rack_focus"],
+    effect_layers: [{preset: "rack_focus", mode: "full_frame", focus_pull: "rack_in"}],
+    depth_meta: meta,
+    cues: {shake: [], flash: []},
+  };
+  paintStage({back, front, overlay}, {shot, background: shot, fading: false, time: 0.05}, true);
+  assert.ok(filters.some((f) => typeof f === "string" && f.startsWith("blur(")), `expected Canvas 2D rack_focus blur, got ${JSON.stringify(filters)}`);
+
+  // Verify probeWebGPU({ layers: true }), layerPassOps cleanup, and value-based sceneSegMemo caching.
+  const {readFileSync} = await import("node:fs");
+  const effectsSrc = readFileSync(new URL("../h3_ui/drama3/page/effects.js", import.meta.url), "utf8");
+  const webgpuSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
+  assert.ok(effectsSrc.includes("probeWebGPU(repaintLast, { layers: true })"));
+  assert.ok(webgpuSrc.includes("memo.invMin === invMin"));
+  assert.ok(webgpuSrc.includes("l.focus_regions?.length"));
+  assert.ok(webgpuSrc.includes("finally {\n    layerPassOps.length = 0;\n  }"));
+});
 

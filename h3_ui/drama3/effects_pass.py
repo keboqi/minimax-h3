@@ -294,6 +294,7 @@ def layer_payload(project, item, stack):
     by_id = {region["id"]: region for region in item["regions"] or ()}
     masks = {rid: region["mask"] for rid, region in by_id.items()}
     depths = {rid: region["depth_m"] for rid, region in by_id.items() if region.get("depth_m") is not None}
+    person_set = set(item.get("person_labels") or DEFAULT_PERSON_LABELS)
     payload = []
     for layer in stack:
         ids = layer_region_ids(layer)
@@ -303,17 +304,30 @@ def layer_payload(project, item, stack):
         extra = {}
         if depth_vals:
             extra["region_depth_m"] = min(depth_vals)
+        if ids:
+            roles = [
+                "character"
+                if region.get("label") in person_set
+                else (region.get("role") or effect_regions.classify_region_role(region.get("label")))
+                for rid in ids
+                if (region := by_id.get(rid)) is not None
+            ]
+            unique_roles = list(dict.fromkeys(roles))
+            if unique_roles:
+                extra["region_role"] = unique_roles[0] if len(unique_roles) == 1 else "mixed"
         if focus_ids:
-            focus_depths = [depths[rid] for rid in focus_ids if rid in depths]
+            focus_depths = []
+            focus_centers = []
+            for rid in focus_ids:
+                if rid not in depths:
+                    continue
+                focus_depths.append(depths[rid])
+                center = region_center(by_id[rid]) if rid in by_id else None
+                focus_centers.append([center[0], center[1]] if center is not None else None)
             if focus_depths:
                 extra["focus_depths_m"] = focus_depths
-            focus_centers = [
-                [center[0], center[1]]
-                for rid in focus_ids
-                if rid in by_id and (center := region_center(by_id[rid])) is not None
-            ]
-            if focus_centers:
-                extra["focus_centers"] = focus_centers
+                if any(c is not None for c in focus_centers):
+                    extra["focus_centers"] = focus_centers
         if boxes:
             x0 = min(b[0] for b in boxes)
             y0 = min(b[1] for b in boxes)

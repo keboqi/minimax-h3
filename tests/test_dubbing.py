@@ -1888,6 +1888,18 @@ class WorkerRoomTests(unittest.TestCase):
             tools._make_room("translate", worker, lambda: None)
         memory.assert_not_called()
 
+    def test_voice_isolator_separate_mode_tracks_loaded_model_in_make_room(self):
+        worker = self.Worker({f"voice_isolator:{tools_worker.VOICE_ISOLATOR_REPO}"})
+        with patch("h3_app.gpu_runtime.gpu_memory") as memory:
+            tools._make_room(
+                "separate",
+                worker,
+                lambda: None,
+                {"model": tools_worker.VOICE_ISOLATOR_MODEL},
+            )
+        memory.assert_not_called()
+        self.assertEqual(worker.requests, [])
+
     def test_dubbing_steps_share_the_gpu_with_the_worker_and_drama3(self):
         from h3_app.drama3.serving import server
 
@@ -3244,6 +3256,68 @@ class SpeechEnhancementTests(Workspace):
             session.id, pipeline.VOICE_LINE, "Balance", pipeline.TIMING_SMART, 1.35, 8, denoise_references=True,
         )
         self.assertTrue(req_enabled.denoise_references)
+
+    def test_denoise_references_caches_skipped_clips_until_source_changes(self):
+        import os
+
+        source = _tone_wav(self.root / "skip_src.wav", 4.0)
+        session = sessions.create(self.runtime, source, video=False)
+        session.set_file("audio", _tone_wav(session.root / "audio.wav", 4.0))
+        session.segments = [
+            {"start": 0.0, "end": 0.05, "speaker": "speaker1", "source": "Too short", "translation": "短"},
+        ]
+        session.data["pipeline"] = pipeline.PIPELINE_GEMINI
+        session.save()
+
+        calls: list[list[dict]] = []
+
+        def fake_skip_then_succeed(op, payload, _runtime, **_kwargs):
+            self.assertEqual(op, "isolate_voice")
+            clips = list(payload["clips"])
+            calls.append(clips)
+            if len(calls) == 1:
+                return {"outputs": [None for _ in clips]}
+            outputs = []
+            for item in clips:
+                out = Path(item["output"])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                _tone_wav(out, 0.2)
+                outputs.append(str(out))
+            return {"outputs": outputs}
+
+        def run_prepare():
+            gen = pipeline._prepare_plan(
+                session, [0], pipeline.VOICE_LINE,
+                runtime=self.runtime, free_gpu=lambda: None, hf_token=None,
+                denoise_references=True,
+            )
+            try:
+                while True:
+                    next(gen)
+            except StopIteration as done:
+                return done.value[0]
+
+        with patch.object(pipeline.tools, "run", side_effect=fake_skip_then_succeed):
+            planned1 = run_prepare()
+            self.assertEqual(len(calls), 1)
+            ref_path = planned1[0].reference
+            self.assertNotIn("references_denoised", str(ref_path))
+            skip_marker = pipeline._denoised_skip_path(pipeline._denoised_reference_path(session, ref_path))
+            self.assertTrue(skip_marker.is_file())
+
+            # Second call honors .skip and does not spawn isolate_voice again.
+            planned2 = run_prepare()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(planned2[0].reference, ref_path)
+
+            # Mutating the underlying extracted clip invalidates .skip and retries.
+            _tone_wav(ref_path, 0.3)
+            st = ref_path.stat()
+            os.utime(ref_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+            planned3 = run_prepare()
+            self.assertEqual(len(calls), 2)
+            self.assertIn("references_denoised", str(planned3[0].reference))
+            self.assertFalse(skip_marker.exists())
 
 
 if __name__ == "__main__":

@@ -1043,6 +1043,13 @@ class AudioTranscribeBackendTests(unittest.TestCase):
                 self.assertEqual(isolated_calls, [(48000, 48000), (48000, 48000)])
                 self.assertTrue(all(sr == 48000 and subtype == "PCM_16" for _, sr, subtype in saved_files))
 
+                fail_dst = root / "out" / "failed_atomic.wav"
+                with patch.object(fake_vi, "save_audio", side_effect=OSError("disk full")):
+                    with self.assertRaises(OSError):
+                        worker.handle({"op": "isolate_voice", "clips": [{"input": str(source), "output": str(fail_dst)}]})
+                self.assertFalse(fail_dst.exists())
+                self.assertEqual(list(fail_dst.parent.glob("*.tmp.wav")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

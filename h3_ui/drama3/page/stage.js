@@ -98,22 +98,20 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
         backEffects,
       )
       : null;
-    const gpuCam = depthMeta?.explicit_focus_pull && cam.blur ? {...cam, blur: 0} : cam;
-    const gpuBackCam = backDepthMeta?.explicit_focus_pull && backCam.blur ? {...backCam, blur: 0} : backCam;
     const pointer = enabled ? (interaction?.pointer ?? null) : null;
     paintEffects(overlay, effects, elapsed, (backend) => {
       showBackend?.(backend, Boolean(
         effects.length || backEffects.length || depthMeta?.focus_z || backDepthMeta?.focus_z || pointer
       ));
     }, {
-      shotIndex: shot.index, cam: gpuCam, stillBack: back, stillFront: front, fading, fadeMix,
+      shotIndex: shot.index, cam, stillBack: back, stillFront: front, fading, fadeMix,
       progress, backProgress,
       cueElapsed: cueElapsed(shot.cues.flash, time),
       lightningCueElapsed: lightningCueElapsed(shot.cues.lightning, time),
       backEffects, backElapsed,
       backCueElapsed: cueElapsed(background.cues.flash, time),
       backLightningCueElapsed: fading ? lightningCueElapsed(background.cues.lightning, time) : -1,
-      backShotIndex: background.index, backCam: gpuBackCam,
+      backShotIndex: background.index, backCam,
       layers: enabled && elapsed >= 0 ? shot.effect_layers : null,
       backLayers: enabled && fading ? background.effect_layers : null,
       regions: shot.regions || null,

@@ -1407,6 +1407,28 @@ def _denoised_reference_path(session: sessions.Session, ref_path: Path) -> Path:
     return session.root / "references_denoised" / f"{flat}.wav"
 
 
+def _denoised_skip_path(dst: Path) -> Path:
+    return dst.with_suffix(".skip")
+
+
+def _ref_signature(ref_path: Path) -> str | None:
+    try:
+        st = ref_path.stat()
+    except OSError:
+        return None
+    return f"{st.st_mtime_ns}:{st.st_size}"
+
+
+def _is_denoised_skipped(ref_path: Path, dst: Path) -> bool:
+    skip_path = _denoised_skip_path(dst)
+    try:
+        recorded = skip_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    sig = _ref_signature(ref_path)
+    return sig is not None and recorded == sig
+
+
 def _is_session_reference(session: sessions.Session, ref_path: Path) -> bool:
     """True when ``ref_path`` is an extracted clip inside the session (not a saved Voice Library preset)."""
     try:
@@ -1433,10 +1455,11 @@ def _denoise_planned_references(
             continue
         dst = _denoised_reference_path(session, ref)
         mapping[ref] = dst
-        if not dst.is_file() or dst.stat().st_size == 0:
-            pending.append({"input": str(ref), "output": str(dst)})
+        if (dst.is_file() and dst.stat().st_size > 0) or _is_denoised_skipped(ref, dst):
+            continue
+        pending.append({"input": str(ref), "output": str(dst)})
     if pending:
-        yield from blocking(
+        reply = yield from blocking(
             "Denoising voice-clone references with Inworld Voice Isolator",
             lambda report: tools.run(
                 "isolate_voice",
@@ -1447,6 +1470,24 @@ def _denoise_planned_references(
                 report=report,
             ),
         )
+        if isinstance(reply, dict) and isinstance(reply.get("outputs"), list) and len(reply["outputs"]) == len(pending):
+            for item, out in zip(pending, reply["outputs"]):
+                src_p = Path(item["input"])
+                dst_p = Path(item["output"])
+                skip_p = _denoised_skip_path(dst_p)
+                if out is None and not (dst_p.is_file() and dst_p.stat().st_size > 0):
+                    sig = _ref_signature(src_p)
+                    if sig is not None:
+                        try:
+                            skip_p.parent.mkdir(parents=True, exist_ok=True)
+                            skip_p.write_text(sig, encoding="utf-8")
+                        except OSError:
+                            pass
+                elif dst_p.is_file() and dst_p.stat().st_size > 0:
+                    try:
+                        skip_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
     for line in planned:
         dst = mapping.get(line.reference)
         if dst is not None and dst.is_file() and dst.stat().st_size > 0:

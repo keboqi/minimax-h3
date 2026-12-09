@@ -510,6 +510,7 @@ _REGION_STATS_CACHE_FILE = "_region_stats_cache.json"
 _REGION_STATS_CACHE_VERSION = 1
 _DISK_STATS_CACHE: OrderedDict[str, tuple[int, int, dict[str, list]]] = OrderedDict()
 _DISK_STATS_LOCK = Lock()
+_DISK_STATS_WRITE_LOCK = Lock()
 _DISK_STATS_LIMIT = 64
 
 
@@ -566,6 +567,15 @@ def _save_region_stats_cache(cache_path: Path, entries: dict[str, list]) -> None
             pass
         return
     _store_disk_stats_cache(str(cache_path), st.st_mtime_ns, st.st_size, entries)
+
+
+def _merge_save_region_stats_cache(cache_path: Path, new_entries: dict[str, list]) -> None:
+    if not new_entries:
+        return
+    with _DISK_STATS_WRITE_LOCK:
+        latest = dict(_load_region_stats_cache(cache_path))
+        latest.update(new_entries)
+        _save_region_stats_cache(cache_path, latest)
 
 
 def _stat_path_pair(path: Path) -> tuple[Path, tuple[int, int] | None]:
@@ -683,26 +693,30 @@ def enrich_regions_depth_batch(
                         mask_path_str, m_mtime_ns, m_size,
                         inv_min, inv_span, z_p25, z_p75,
                     )
+                    errored = False
                 except OSError:
                     res = None
-                out.append((shot_idx, reg_idx, cache_key, sig, res))
+                    errored = True
+                out.append((shot_idx, reg_idx, cache_key, sig, res, errored))
             return out
 
         groups = list(misses_by_depth.values())
-        updated = dict(cache_entries)
+        new_entries: dict[str, list] = {}
         if len(groups) > 1 and max_workers > 1:
             with ThreadPoolExecutor(max_workers=min(max_workers, len(groups))) as pool:
                 computed_groups = list(pool.map(_compute_group, groups))
         else:
             computed_groups = [_compute_group(group) for group in groups]
         for group_res in computed_groups:
-            for shot_idx, reg_idx, cache_key, sig, res in group_res:
+            for shot_idx, reg_idx, cache_key, sig, res, errored in group_res:
+                if errored:
+                    continue
                 if res is not None:
                     resolved[(shot_idx, reg_idx)] = {"depth_m": res[0], "depth_band": res[1]}
-                    updated[cache_key] = [*sig, res[0], res[1]]
+                    new_entries[cache_key] = [*sig, res[0], res[1]]
                 else:
-                    updated[cache_key] = [*sig, None, None]
-        _save_region_stats_cache(cache_path, updated)
+                    new_entries[cache_key] = [*sig, None, None]
+        _merge_save_region_stats_cache(cache_path, new_entries)
 
     output: list[list[dict] | None] = []
     for shot_idx, (_, regions) in enumerate(shot_entries):

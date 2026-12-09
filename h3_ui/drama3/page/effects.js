@@ -321,7 +321,22 @@ export function resolveShotFocusDepthMeta(depthMeta, layers, focusCues, progress
     ? layers.find((layer) => layer && (layer.focus_pull || layer.focus_regions?.length || layer.preset === "dolly_focus"))
     : null;
   const hasDollyFocus = Boolean(camLayer?.preset === "dolly_focus" || effects?.includes?.("dolly_focus"));
-  const mode = camLayer?.focus_pull || (camLayer?.focus_depths_m?.length >= 2 ? "subject_shift" : (hasDollyFocus ? "subject_shift" : null));
+  const rawDepths = Array.isArray(camLayer?.focus_depths_m) ? camLayer.focus_depths_m : [];
+  const rawCenters = Array.isArray(camLayer?.focus_centers) ? camLayer.focus_centers : [];
+  const depths = [];
+  const centers = [];
+  for (let i = 0; i < rawDepths.length; i++) {
+    const v = Number(rawDepths[i]);
+    if (!Number.isFinite(v) || v <= 0) continue;
+    depths.push(v);
+    const c = rawCenters[i];
+    centers.push(Array.isArray(c) && c.length === 2 ? c : null);
+  }
+  const mode = camLayer?.focus_pull || (
+    depths.length >= 2 ? "subject_shift"
+      : (hasDollyFocus ? "subject_shift"
+        : (depths.length === 1 ? "shallow" : null))
+  );
   if (mode) {
     const zP10 = Math.max(0.3, Number(depthMeta.z_p10) || 1.5);
     const zP25 = Math.max(zP10, Number(depthMeta.z_p25) || 2.5);
@@ -329,10 +344,6 @@ export function resolveShotFocusDepthMeta(depthMeta, layers, focusCues, progress
     const zP90 = Math.max(zP50, Number(depthMeta.z_p90) || 18.0);
     const subjectZ = Math.max(0.3, Number(depthMeta.subject_z) || zP25);
     const rackStartZ = Math.max(0.3, Number(depthMeta.rack_start_z) || zP90);
-    const depths = Array.isArray(camLayer?.focus_depths_m)
-      ? camLayer.focus_depths_m.map(Number).filter((v) => Number.isFinite(v) && v > 0)
-      : [];
-    const centers = Array.isArray(camLayer?.focus_centers) ? camLayer.focus_centers : [];
 
     let zStart = subjectZ;
     let zEnd = subjectZ;
@@ -775,7 +786,7 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     paintedOverlays.add(canvas);
     lastPaintArgs = [canvas, effects, seconds, showBackend, scene];
     if (gpuStatus() === "idle" || gpuStatus() === "ready") {
-      probeWebGPU(repaintLast);
+      probeWebGPU(repaintLast, { layers: true });
     }
     const layerScene = {
       ...scene,

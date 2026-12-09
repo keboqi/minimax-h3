@@ -208,6 +208,7 @@ function clearSlotRecord(record, destroyFn = destroyTextureEntry) {
 }
 
 function resetGpuResources() {
+  layerPassOps.length = 0;
   clearSlotRecord(textureSlots);
   clearSlotRecord(renderTargets);
   clearSlotRecord(parallaxPrepSlots, destroyPrepSlot);
@@ -747,11 +748,22 @@ function regionBoxArea(region) {
 // (G=0,   B=255) = solid prop/structure (occludes rain & casts shadows).
 function syncSceneRegionsTexture(hostDoc, regionAssets, depthMeta, stillWidth, stillHeight) {
   if (!hostDoc?.createElement || !Array.isArray(regionAssets) || !regionAssets.length) return null;
+  const invMin = Number(depthMeta?.inv_min ?? 0);
+  const invMax = Number(depthMeta?.inv_max ?? 1);
+  const zP10 = depthMeta?.z_p10;
+  const zP50 = depthMeta?.z_p50;
+  const zP90 = depthMeta?.z_p90;
+  const subjectZ = depthMeta?.subject_z;
   const memo = sceneSegMemo.get(regionAssets);
   if (
     memo &&
     memo.device === gpuDevice &&
-    memo.meta === depthMeta &&
+    memo.invMin === invMin &&
+    memo.invMax === invMax &&
+    memo.zP10 === zP10 &&
+    memo.zP50 === zP50 &&
+    memo.zP90 === zP90 &&
+    memo.subjectZ === subjectZ &&
     memo.w === stillWidth &&
     memo.h === stillHeight &&
     sceneSegTextureCache.get(memo.key) === memo.entry
@@ -760,8 +772,6 @@ function syncSceneRegionsTexture(hostDoc, regionAssets, depthMeta, stillWidth, s
   }
   const ready = regionAssets.filter((r) => readyStill(r?.maskImage));
   if (!ready.length) return null;
-  const invMin = Number(depthMeta?.inv_min ?? 0);
-  const invMax = Number(depthMeta?.inv_max ?? 1);
   const hasRange = invMax > invMin + 1e-5;
   const invSpan = hasRange ? invMax - invMin : 1;
 
@@ -798,11 +808,12 @@ function syncSceneRegionsTexture(hostDoc, regionAssets, depthMeta, stillWidth, s
   const sh = Math.max(1, Math.round(baseH * scale));
   const key = `${sw}x${sh}|${invMin.toFixed(4)}:${invMax.toFixed(4)}|` +
     prepared.map((p) => `${p.src}@${Math.round(p.uSeg * 255)}:${p.isOpening ? 2 : p.isCharacter ? 1 : 0}`).join("|");
+  const memoFields = { device: gpuDevice, invMin, invMax, zP10, zP50, zP90, subjectZ, w: stillWidth, h: stillHeight, key };
   const cached = sceneSegTextureCache.get(key);
   if (cached) {
     sceneSegTextureCache.delete(key);
     sceneSegTextureCache.set(key, cached);
-    sceneSegMemo.set(regionAssets, { device: gpuDevice, meta: depthMeta, w: stillWidth, h: stillHeight, key, entry: cached });
+    sceneSegMemo.set(regionAssets, { ...memoFields, entry: cached });
     return cached;
   }
 
@@ -840,7 +851,7 @@ function syncSceneRegionsTexture(hostDoc, regionAssets, depthMeta, stillWidth, s
   );
   const entry = { texture, view: texture.createView(), width: sw, height: sh };
   sceneSegTextureCache.set(key, entry);
-  sceneSegMemo.set(regionAssets, { device: gpuDevice, meta: depthMeta, w: stillWidth, h: stillHeight, key, entry });
+  sceneSegMemo.set(regionAssets, { ...memoFields, entry });
   while (sceneSegTextureCache.size > MAX_SCENE_SEG_CACHE) {
     const oldest = sceneSegTextureCache.keys().next().value;
     destroyTextureEntry(sceneSegTextureCache.get(oldest));
@@ -1020,9 +1031,9 @@ function writeShotUniformSlot(slotIdx, {
   uniformFloats[b + 19] = frontH;
 
   uniformFloats[b + 20] = (cam.angle || 0) * DEG_TO_RAD;
-  uniformFloats[b + 21] = cam.blur || 0;
+  uniformFloats[b + 21] = (hasDepth && depthMeta?.explicit_focus_pull) ? 0 : (cam.blur || 0);
   uniformFloats[b + 22] = (backCam.angle || 0) * DEG_TO_RAD;
-  uniformFloats[b + 23] = backCam.blur || 0;
+  uniformFloats[b + 23] = (hasBackDepth && backDepthMeta?.explicit_focus_pull) ? 0 : (backCam.blur || 0);
 
   uniformFloats[b + 24] = cueTime;
   uniformFloats[b + 25] = backCueTime;
@@ -1083,7 +1094,7 @@ function writeShotUniformSlot(slotIdx, {
 
 const IMAGE_ATMOSPHERE = new Set(["rain", "fog", "embers", "sunbeams", "smoke", "underwater"].map((id) => ATMO_IDS[id]));
 const IMAGE_LIGHT = new Set(Object.values(LIGHT_IDS).filter((id) => id !== LIGHT_IDS.vignette));
-const EMITTER_LIGHT_IDS = new Set([LIGHT_IDS.light_3d, LIGHT_IDS.warm_glow, LIGHT_IDS.flicker, LIGHT_IDS.env_light]);
+const EMITTER_LIGHT_IDS = new Set([LIGHT_IDS.light_3d, LIGHT_IDS.warm_glow, LIGHT_IDS.flicker]);
 
 export function camMoves(cam, effects = null) {
   return Boolean(
@@ -1321,6 +1332,24 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
 
 const MASK_MODE_IDS = { full_frame: 0, inside: 1, outside: 2, behind: 3 };
 
+export function is3dEmitterLayer(layer, shotRegions = null, hasDepth = true) {
+  if (!hasDepth || !layer || typeof layer !== "object") return false;
+  if ((MASK_MODE_IDS[layer.mode || "full_frame"] ?? 0) !== 1) return false;
+  if (ATMO_IDS[layer.preset] || !EMITTER_LIGHT_IDS.has(LIGHT_IDS[layer.preset] || 0)) return false;
+  if (typeof layer.region_role === "string" && layer.region_role) {
+    return layer.region_role.toLowerCase() === "light_source";
+  }
+  const ids = Array.isArray(layer.region_ids) && layer.region_ids.length
+    ? layer.region_ids
+    : (layer.region_id ? [layer.region_id] : []);
+  if (!ids.length || !Array.isArray(shotRegions)) return false;
+  const byId = new Map(shotRegions.map((reg) => [reg?.id, reg]));
+  return ids.every((id) => {
+    const reg = byId.get(id);
+    return reg && String(reg.role || "").toLowerCase() === "light_source";
+  });
+}
+
 export function warmWebGPUAssets(hostDoc, layers) {
   if (!hostDoc || !layers?.length || gpuState === "unavailable") return false;
   if (!gpuLayerPipeline || gpuState !== "ready") {
@@ -1391,234 +1420,238 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   layerPassOps.length = 0;
   const passOps = layerPassOps;
 
-  function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null, shotProgress = -1) {
-    const rtA = syncRenderTarget(`${prefix}A`, w, h, "rgba8unorm");
-    const pxRt = syncRenderTarget(`${prefix}Px`, w, h, "rgba16float");
-    let currentRt = rtA;
-    let scratchRt = null;
-    const rackActive = Boolean((shotLayers || []).some((l) => l.preset === "rack_focus" || l.preset === "dolly_focus" || l.focus_pull));
-    const depthView = prepSlot?.refinedDepth?.view || depthSlot?.view;
-    const bgView = prepSlot?.bgReady ? prepSlot.bg?.view : null;
-    const normalAoView = prepSlot?.normalAo?.view || null;
-    const hasSceneSegEffect = Boolean(shotRegions?.length && (shotLayers || []).some((l) => {
-      const m = MASK_MODE_IDS[l.mode || "full_frame"] ?? 0;
-      return (m === 0 && (ATMO_IDS[l.preset] || LIGHT_IDS[l.preset])) ||
-        (m === 1 && Boolean(depthSlot) && EMITTER_LIGHT_IDS.has(LIGHT_IDS[l.preset]));
-    }));
-    const sceneSeg = hasSceneSegEffect
-      ? syncSceneRegionsTexture(hostCanvas.ownerDocument, shotRegions, depthMeta, stillSlot.width, stillSlot.height)
-      : null;
-    const baseSlot = nextSlot++;
-    if (baseSlot >= MAX_UNIFORM_SLOTS) return null;
-    writeShotUniformSlot(baseSlot, {
-      w, h,
-      seconds: shotT,
-      fadeMix: 1,
-      shotSeed,
-      texMode: 1,
-      cam: cam || IDENTITY_CAM,
-      backW: stillSlot.width,
-      backH: stillSlot.height,
-      cueTime: shotCueT,
-      lightningCueTime: shotLightCueT,
-      rackActive,
-      depthMeta,
-      hasDepth: Boolean(depthSlot),
-      pointer,
-      shotProgress,
-    });
-    const baseBind = getCachedBindGroup(stillSlot.view, null, depthView, null, null, bgView, null, normalAoView, null);
-    passOps.push({ kind: "base", rtView: currentRt.view, pxView: pxRt.view, slot: baseSlot, bindGroup: baseBind });
-
-    // Resolve valid visual layers and coalesce consecutive (atmo, light) pairs sharing the exact same mask/intensity/depth.
-    const resolvedLayers = [];
-    for (const layer of shotLayers || []) {
-      const preset = layer.preset;
-      const atmoId = ATMO_IDS[preset] || 0;
-      const lightId = LIGHT_IDS[preset] || 0;
-      if (!atmoId && !lightId) continue;
-      const maskModeName = layer.mode || "full_frame";
-      const rawMaskMode = MASK_MODE_IDS[maskModeName] ?? 0;
-      const is3dEmitter = Boolean(
-        rawMaskMode === 1 && depthSlot && atmoId === 0 && EMITTER_LIGHT_IDS.has(lightId)
-      );
-      const maskMode = is3dEmitter ? 4 : rawMaskMode;
-      let maskEntry = null;
-      if (!is3dEmitter && rawMaskMode > 0 && layer.maskImages?.length) {
-        maskEntry = syncMaskTexture(hostCanvas.ownerDocument, layer.maskImages, layer.feather, layer.maskUrls);
-      }
-      if (!is3dEmitter && rawMaskMode > 0 && !maskEntry) continue;
-      const intensity = layer.intensity ?? 1;
-      const maskRefZ = layer.region_depth_m ?? 0;
-      const anchor = resolveLayerAnchor(layer, rawMaskMode);
-      const lightColor = lightId > 0 ? parseLightColor(layer.color) : null;
-      const lightStyle = lightId > 0 ? resolveLayerLightStyle(layer) : null;
-      const prev = resolvedLayers.length ? resolvedLayers[resolvedLayers.length - 1] : null;
-      if (
-        prev &&
-        !is3dEmitter &&
-        prev.atmoId > 0 && prev.lightId === 0 &&
-        atmoId === 0 && lightId > 0 &&
-        prev.maskMode === maskMode &&
-        prev.maskEntry === maskEntry &&
-        Math.abs(prev.intensity - intensity) < 1e-4 &&
-        prev.maskRefZ === maskRefZ &&
-        !(prev.anchor && anchor)
-      ) {
-        prev.lightId = lightId;
-        if (!prev.anchor && anchor) prev.anchor = anchor;
-        prev.lightColor = lightColor;
-        prev.lightStyle = lightStyle;
-        continue;
-      }
-      resolvedLayers.push({ atmoId, lightId, maskMode, maskEntry, intensity, maskRefZ, anchor, lightColor, lightStyle });
-    }
-
-    for (let li = 0; li < resolvedLayers.length; li++) {
-      const item = resolvedLayers[li];
-      const slot = nextSlot++;
-      if (slot >= MAX_UNIFORM_SLOTS) return null;
-      if (!scratchRt) scratchRt = syncRenderTarget(`${prefix}B`, w, h, "rgba8unorm");
-      const dstRt = currentRt === rtA ? scratchRt : rtA;
-      const useSceneSeg = (item.maskMode === 0 || item.maskMode === 4) && Boolean(sceneSeg);
-      const boundMaskView = (item.maskMode > 0 && item.maskMode < 4) ? item.maskEntry?.view : (useSceneSeg ? sceneSeg?.view : null);
-      const isDirectOpaque = directPresent && prefix === "back" && li === resolvedLayers.length - 1;
-      writeShotUniformSlot(slot, {
+  try {
+    function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null, shotProgress = -1) {
+      const rtA = syncRenderTarget(`${prefix}A`, w, h, "rgba8unorm");
+      const pxRt = syncRenderTarget(`${prefix}Px`, w, h, "rgba16float");
+      let currentRt = rtA;
+      let scratchRt = null;
+      const rackActive = Boolean((shotLayers || []).some((l) =>
+        l.preset === "rack_focus" || l.preset === "dolly_focus" || l.focus_pull || l.focus_regions?.length
+      ));
+      const depthView = prepSlot?.refinedDepth?.view || depthSlot?.view;
+      const bgView = prepSlot?.bgReady ? prepSlot.bg?.view : null;
+      const normalAoView = prepSlot?.normalAo?.view || null;
+      const hasSceneSegEffect = Boolean(shotRegions?.length && (shotLayers || []).some((l) => {
+        const m = MASK_MODE_IDS[l.mode || "full_frame"] ?? 0;
+        return (m === 0 && (ATMO_IDS[l.preset] || LIGHT_IDS[l.preset])) ||
+          is3dEmitterLayer(l, shotRegions, Boolean(depthSlot));
+      }));
+      const sceneSeg = hasSceneSegEffect
+        ? syncSceneRegionsTexture(hostCanvas.ownerDocument, shotRegions, depthMeta, stillSlot.width, stillSlot.height)
+        : null;
+      const baseSlot = nextSlot++;
+      if (baseSlot >= MAX_UNIFORM_SLOTS) return null;
+      writeShotUniformSlot(baseSlot, {
         w, h,
         seconds: shotT,
         fadeMix: 1,
         shotSeed,
-        texMode: isDirectOpaque ? 2 : 1,
+        texMode: 1,
         cam: cam || IDENTITY_CAM,
         backW: stillSlot.width,
         backH: stillSlot.height,
         cueTime: shotCueT,
         lightningCueTime: shotLightCueT,
         rackActive,
-        atmoId: item.atmoId,
-        lightId: item.lightId,
         depthMeta,
         hasDepth: Boolean(depthSlot),
-        intensity: item.intensity,
-        maskMode: item.maskMode,
-        maskRefZ: item.maskRefZ,
-        hasMask: Boolean(item.maskEntry),
-        hasSceneSeg: useSceneSeg,
-        layerAnchor: item.anchor,
         pointer,
-        lightColor: item.lightColor,
-        lightStyle: item.lightStyle,
         shotProgress,
       });
-      // Bind MRT pxRt.view to frontBgTex (binding 8) so fsLayer reads precomputed parallax UV & metric depth in 1 load.
-      const layerBind = getCachedBindGroup(currentRt.view, stillSlot.view, depthView, null, boundMaskView, bgView, pxRt.view, normalAoView, null);
-      passOps.push({ kind: "layer", rtView: dstRt.view, slot, bindGroup: layerBind });
-      currentRt = dstRt;
+      const baseBind = getCachedBindGroup(stillSlot.view, null, depthView, null, null, bgView, null, normalAoView, null);
+      passOps.push({ kind: "base", rtView: currentRt.view, pxView: pxRt.view, slot: baseSlot, bindGroup: baseBind });
+
+      // Resolve valid visual layers and coalesce consecutive (atmo, light) pairs sharing the exact same mask/intensity/depth.
+      const resolvedLayers = [];
+      for (const layer of shotLayers || []) {
+        const preset = layer.preset;
+        const atmoId = ATMO_IDS[preset] || 0;
+        const lightId = LIGHT_IDS[preset] || 0;
+        if (!atmoId && !lightId) continue;
+        const maskModeName = layer.mode || "full_frame";
+        const rawMaskMode = MASK_MODE_IDS[maskModeName] ?? 0;
+        const is3dEmitter = is3dEmitterLayer(layer, shotRegions, Boolean(depthSlot));
+        const maskMode = is3dEmitter ? 4 : rawMaskMode;
+        let maskEntry = null;
+        if (!is3dEmitter && rawMaskMode > 0 && layer.maskImages?.length) {
+          maskEntry = syncMaskTexture(hostCanvas.ownerDocument, layer.maskImages, layer.feather, layer.maskUrls);
+        }
+        if (!is3dEmitter && rawMaskMode > 0 && !maskEntry) continue;
+        const intensity = layer.intensity ?? 1;
+        const maskRefZ = layer.region_depth_m ?? 0;
+        const anchor = resolveLayerAnchor(layer, rawMaskMode);
+        const lightColor = lightId > 0 ? parseLightColor(layer.color) : null;
+        const lightStyle = lightId > 0 ? resolveLayerLightStyle(layer) : null;
+        const prev = resolvedLayers.length ? resolvedLayers[resolvedLayers.length - 1] : null;
+        if (
+          prev &&
+          !is3dEmitter &&
+          prev.atmoId > 0 && prev.lightId === 0 &&
+          atmoId === 0 && lightId > 0 &&
+          prev.maskMode === maskMode &&
+          prev.maskEntry === maskEntry &&
+          Math.abs(prev.intensity - intensity) < 1e-4 &&
+          prev.maskRefZ === maskRefZ &&
+          !(prev.anchor && anchor)
+        ) {
+          prev.lightId = lightId;
+          if (!prev.anchor && anchor) prev.anchor = anchor;
+          prev.lightColor = lightColor;
+          prev.lightStyle = lightStyle;
+          continue;
+        }
+        resolvedLayers.push({ atmoId, lightId, maskMode, maskEntry, intensity, maskRefZ, anchor, lightColor, lightStyle });
+      }
+
+      for (let li = 0; li < resolvedLayers.length; li++) {
+        const item = resolvedLayers[li];
+        const slot = nextSlot++;
+        if (slot >= MAX_UNIFORM_SLOTS) return null;
+        if (!scratchRt) scratchRt = syncRenderTarget(`${prefix}B`, w, h, "rgba8unorm");
+        const dstRt = currentRt === rtA ? scratchRt : rtA;
+        const useSceneSeg = (item.maskMode === 0 || item.maskMode === 4) && Boolean(sceneSeg);
+        const boundMaskView = (item.maskMode > 0 && item.maskMode < 4) ? item.maskEntry?.view : (useSceneSeg ? sceneSeg?.view : null);
+        const isDirectOpaque = directPresent && prefix === "back" && li === resolvedLayers.length - 1;
+        writeShotUniformSlot(slot, {
+          w, h,
+          seconds: shotT,
+          fadeMix: 1,
+          shotSeed,
+          texMode: isDirectOpaque ? 2 : 1,
+          cam: cam || IDENTITY_CAM,
+          backW: stillSlot.width,
+          backH: stillSlot.height,
+          cueTime: shotCueT,
+          lightningCueTime: shotLightCueT,
+          rackActive,
+          atmoId: item.atmoId,
+          lightId: item.lightId,
+          depthMeta,
+          hasDepth: Boolean(depthSlot),
+          intensity: item.intensity,
+          maskMode: item.maskMode,
+          maskRefZ: item.maskRefZ,
+          hasMask: Boolean(item.maskEntry),
+          hasSceneSeg: useSceneSeg,
+          layerAnchor: item.anchor,
+          pointer,
+          lightColor: item.lightColor,
+          lightStyle: item.lightStyle,
+          shotProgress,
+        });
+        // Bind MRT pxRt.view to frontBgTex (binding 8) so fsLayer reads precomputed parallax UV & metric depth in 1 load.
+        const layerBind = getCachedBindGroup(currentRt.view, stillSlot.view, depthView, null, boundMaskView, bgView, pxRt.view, normalAoView, null);
+        passOps.push({ kind: "layer", rtView: dstRt.view, slot, bindGroup: layerBind });
+        currentRt = dstRt;
+      }
+      return { view: currentRt.view, pxView: pxRt.view };
     }
-    return { view: currentRt.view, pxView: pxRt.view };
+
+    const backLayers = fading ? (scene.backLayers ?? []) : (layers ?? []);
+    const backT = fading ? Math.max(0, scene.backElapsed ?? 0) : Math.max(0, seconds);
+    const backCueT = fading ? Math.max(0, scene.backCueElapsed ?? backT) : Math.max(0, scene?.cueElapsed ?? seconds);
+    const backLightCueT = fading ? (scene.backLightningCueElapsed ?? -1) : (scene?.lightningCueElapsed ?? -1);
+    const backSeed = fading ? (scene.backShotIndex ?? 0) : (scene?.shotIndex ?? 0);
+    const backMeta = fading ? (scene.backDepthMeta ?? null) : scene?.depthMeta;
+    const backRegions = fading ? (scene?.backRegionAssets ?? null) : (scene?.regionAssets ?? null);
+    const backProgress = fading ? (scene.backProgress ?? -1) : (scene?.progress ?? -1);
+
+    const finalBack = scheduleShot("back", stillBack, backDepth, backPrep, backMeta, backCam, backT, backCueT, backLightCueT, backSeed, backLayers, backRegions, backProgress);
+    if (!finalBack) return false;
+
+    let finalFront = null;
+    if (fading) {
+      finalFront = scheduleShot("front", stillFront, frontDepth, frontPrep, scene?.depthMeta, scene?.cam, Math.max(0, seconds),
+        Math.max(0, scene?.cueElapsed ?? seconds), scene?.lightningCueElapsed ?? -1, scene?.shotIndex ?? 0, layers ?? [], scene?.regionAssets ?? null, scene?.progress ?? -1);
+      if (!finalFront) return false;
+    }
+
+    const canPresentDirect = directPresent && passOps.length >= 2 && passOps[passOps.length - 1].kind === "layer";
+    let presentSlot = -1;
+    let presentBind = null;
+    if (!canPresentDirect) {
+      presentSlot = nextSlot++;
+      if (presentSlot >= MAX_UNIFORM_SLOTS) return false;
+      const activePresentRegions = fading ? (scene?.regionAssets ?? null) : backRegions;
+      const activePresentStill = fading ? stillFront : stillBack;
+      const activePresentMeta = fading ? scene?.depthMeta : backMeta;
+      const presentSceneSeg = ptrLightActive && activePresentRegions?.length
+        ? syncSceneRegionsTexture(hostCanvas.ownerDocument, activePresentRegions, activePresentMeta, activePresentStill?.width, activePresentStill?.height)
+        : null;
+      writeShotUniformSlot(presentSlot, {
+        w, h,
+        seconds,
+        fadeMix: fading ? Math.max(0, Math.min(1, scene?.fadeMix ?? 1)) : 1,
+        texMode: fading ? 2 : 1,
+        cam: scene?.cam || IDENTITY_CAM,
+        backCam: fading ? (scene?.backCam || IDENTITY_CAM) : (scene?.cam || IDENTITY_CAM),
+        backW: stillBack.width,
+        backH: stillBack.height,
+        frontW: stillFront?.width ?? stillBack.width,
+        frontH: stillFront?.height ?? stillBack.height,
+        depthMeta: activePresentMeta,
+        hasDepth: fading ? Boolean(frontDepth) : Boolean(backDepth),
+        backDepthMeta: backMeta,
+        hasBackDepth: Boolean(backDepth),
+        hasSceneSeg: Boolean(presentSceneSeg),
+        pointer,
+      });
+      presentBind = getCachedBindGroup(
+        finalBack.view,
+        finalFront?.view || null,
+        backPrep?.refinedDepth?.view || backDepth?.view,
+        frontPrep?.refinedDepth?.view || frontDepth?.view,
+        presentSceneSeg?.view || null,
+        finalBack.pxView,
+        finalFront?.pxView || null,
+        backPrep?.normalAo?.view,
+        frontPrep?.normalAo?.view
+      );
+    }
+
+    gpuDevice.queue.writeBuffer(gpuUniformBuffer, 0, uniformBytes, 0, nextSlot * UNIFORM_STRIDE);
+
+    const swapView = ctx.getCurrentTexture().createView();
+    for (let i = 0; i < passOps.length; i++) {
+      const op = passOps[i];
+      const isDirectLast = canPresentDirect && i === passOps.length - 1;
+      const colorAttachments = op.kind === "base"
+        ? [
+          { view: op.rtView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: "clear", storeOp: "store" },
+          { view: op.pxView, clearValue: { r: 0, g: 0, b: 0, a: -1 }, loadOp: "clear", storeOp: "store" },
+        ]
+        : [
+          { view: isDirectLast ? swapView : op.rtView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: "clear", storeOp: "store" },
+        ];
+      const pass = encoder.beginRenderPass({ colorAttachments });
+      pass.setPipeline(
+        op.kind === "base" ? gpuBasePipeline : (isDirectLast ? gpuLayerPresentPipeline : gpuLayerPipeline)
+      );
+      pass.setBindGroup(0, op.bindGroup, [op.slot * UNIFORM_STRIDE]);
+      pass.draw(3);
+      pass.end();
+    }
+
+    if (!canPresentDirect) {
+      const finalPass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: swapView,
+          clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          loadOp: "clear",
+          storeOp: "store",
+        }],
+      });
+      finalPass.setPipeline(gpuCompositePipeline);
+      finalPass.setBindGroup(0, presentBind, [presentSlot * UNIFORM_STRIDE]);
+      finalPass.draw(3);
+      finalPass.end();
+    }
+    gpuDevice.queue.submit([encoder.finish()]);
+
+    presentCanvas(hostCanvas, gpuCanvas);
+    return true;
+  } finally {
+    layerPassOps.length = 0;
   }
-
-  const backLayers = fading ? (scene.backLayers ?? []) : (layers ?? []);
-  const backT = fading ? Math.max(0, scene.backElapsed ?? 0) : Math.max(0, seconds);
-  const backCueT = fading ? Math.max(0, scene.backCueElapsed ?? backT) : Math.max(0, scene?.cueElapsed ?? seconds);
-  const backLightCueT = fading ? (scene.backLightningCueElapsed ?? -1) : (scene?.lightningCueElapsed ?? -1);
-  const backSeed = fading ? (scene.backShotIndex ?? 0) : (scene?.shotIndex ?? 0);
-  const backMeta = fading ? (scene.backDepthMeta ?? null) : scene?.depthMeta;
-  const backRegions = fading ? (scene?.backRegionAssets ?? null) : (scene?.regionAssets ?? null);
-  const backProgress = fading ? (scene.backProgress ?? -1) : (scene?.progress ?? -1);
-
-  const finalBack = scheduleShot("back", stillBack, backDepth, backPrep, backMeta, backCam, backT, backCueT, backLightCueT, backSeed, backLayers, backRegions, backProgress);
-  if (!finalBack) return false;
-
-  let finalFront = null;
-  if (fading) {
-    finalFront = scheduleShot("front", stillFront, frontDepth, frontPrep, scene?.depthMeta, scene?.cam, Math.max(0, seconds),
-      Math.max(0, scene?.cueElapsed ?? seconds), scene?.lightningCueElapsed ?? -1, scene?.shotIndex ?? 0, layers ?? [], scene?.regionAssets ?? null, scene?.progress ?? -1);
-    if (!finalFront) return false;
-  }
-
-  const canPresentDirect = directPresent && passOps.length >= 2 && passOps[passOps.length - 1].kind === "layer";
-  let presentSlot = -1;
-  let presentBind = null;
-  if (!canPresentDirect) {
-    presentSlot = nextSlot++;
-    if (presentSlot >= MAX_UNIFORM_SLOTS) return false;
-    const activePresentRegions = fading ? (scene?.regionAssets ?? null) : backRegions;
-    const activePresentStill = fading ? stillFront : stillBack;
-    const activePresentMeta = fading ? scene?.depthMeta : backMeta;
-    const presentSceneSeg = ptrLightActive && activePresentRegions?.length
-      ? syncSceneRegionsTexture(hostCanvas.ownerDocument, activePresentRegions, activePresentMeta, activePresentStill?.width, activePresentStill?.height)
-      : null;
-    writeShotUniformSlot(presentSlot, {
-      w, h,
-      seconds,
-      fadeMix: fading ? Math.max(0, Math.min(1, scene?.fadeMix ?? 1)) : 1,
-      texMode: fading ? 2 : 1,
-      cam: scene?.cam || IDENTITY_CAM,
-      backCam: fading ? (scene?.backCam || IDENTITY_CAM) : (scene?.cam || IDENTITY_CAM),
-      backW: stillBack.width,
-      backH: stillBack.height,
-      frontW: stillFront?.width ?? stillBack.width,
-      frontH: stillFront?.height ?? stillBack.height,
-      depthMeta: activePresentMeta,
-      hasDepth: fading ? Boolean(frontDepth) : Boolean(backDepth),
-      backDepthMeta: backMeta,
-      hasBackDepth: Boolean(backDepth),
-      hasSceneSeg: Boolean(presentSceneSeg),
-      pointer,
-    });
-    presentBind = getCachedBindGroup(
-      finalBack.view,
-      finalFront?.view || null,
-      backPrep?.refinedDepth?.view || backDepth?.view,
-      frontPrep?.refinedDepth?.view || frontDepth?.view,
-      presentSceneSeg?.view || null,
-      finalBack.pxView,
-      finalFront?.pxView || null,
-      backPrep?.normalAo?.view,
-      frontPrep?.normalAo?.view
-    );
-  }
-
-  gpuDevice.queue.writeBuffer(gpuUniformBuffer, 0, uniformBytes, 0, nextSlot * UNIFORM_STRIDE);
-
-  const swapView = ctx.getCurrentTexture().createView();
-  for (let i = 0; i < passOps.length; i++) {
-    const op = passOps[i];
-    const isDirectLast = canPresentDirect && i === passOps.length - 1;
-    const colorAttachments = op.kind === "base"
-      ? [
-        { view: op.rtView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: "clear", storeOp: "store" },
-        { view: op.pxView, clearValue: { r: 0, g: 0, b: 0, a: -1 }, loadOp: "clear", storeOp: "store" },
-      ]
-      : [
-        { view: isDirectLast ? swapView : op.rtView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: "clear", storeOp: "store" },
-      ];
-    const pass = encoder.beginRenderPass({ colorAttachments });
-    pass.setPipeline(
-      op.kind === "base" ? gpuBasePipeline : (isDirectLast ? gpuLayerPresentPipeline : gpuLayerPipeline)
-    );
-    pass.setBindGroup(0, op.bindGroup, [op.slot * UNIFORM_STRIDE]);
-    pass.draw(3);
-    pass.end();
-  }
-
-  if (!canPresentDirect) {
-    const finalPass = encoder.beginRenderPass({
-      colorAttachments: [{
-        view: swapView,
-        clearValue: { r: 0, g: 0, b: 0, a: 0 },
-        loadOp: "clear",
-        storeOp: "store",
-      }],
-    });
-    finalPass.setPipeline(gpuCompositePipeline);
-    finalPass.setBindGroup(0, presentBind, [presentSlot * UNIFORM_STRIDE]);
-    finalPass.draw(3);
-    finalPass.end();
-  }
-  gpuDevice.queue.submit([encoder.finish()]);
-
-  presentCanvas(hostCanvas, gpuCanvas);
-  return true;
 }

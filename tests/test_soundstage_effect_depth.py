@@ -340,6 +340,36 @@ class SoundStageEffectDepthTests(unittest.TestCase):
             self.assertEqual(spy_third.call_count, 2)
             self.assertGreater(third[0][0]["depth_m"], first[0][0]["depth_m"])
 
+    def test_enrich_regions_depth_batch_does_not_cache_transient_oserror(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            depth_dir = root / effect_depth.DEPTH_FOLDER
+            mask_dir = root / ".effect-masks"
+            depth_dir.mkdir()
+            mask_dir.mkdir()
+            depth_path = depth_dir / "shot1.depth.png"
+            mask_path = mask_dir / "shot1.region_1.png"
+            Image.new("RGB", (32, 18), (180, 0, 0)).save(depth_path)
+            Image.new("RGBA", (32, 18), (255, 255, 255, 255)).save(mask_path)
+            entry = {"png": depth_path.name, "meta": {"inv_min": 0.05, "inv_max": 0.65, "z_p25": 2.5, "z_p75": 8.0}}
+            regions = [{"id": "region_1", "label": "person", "mask": mask_path.name}]
+
+            effect_depth._decoded_depth_grid.cache_clear()
+            effect_depth._cached_region_depth_stats.cache_clear()
+            effect_depth._clear_region_stats_disk_cache()
+
+            with patch.object(effect_depth, "_cached_region_depth_stats", side_effect=OSError("transient fuse hiccup")):
+                failed = effect_depth.enrich_regions_depth_batch(root, [(entry, regions)])
+            self.assertNotIn("depth_m", failed[0][0])
+            cache_file = depth_dir / effect_depth._REGION_STATS_CACHE_FILE
+            if cache_file.is_file():
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                self.assertNotIn(f"{depth_path.name}|{mask_path.name}", cached.get("entries", {}))
+
+            effect_depth._clear_region_stats_disk_cache()
+            recovered = effect_depth.enrich_regions_depth_batch(root, [(entry, regions)])
+            self.assertIn("depth_m", recovered[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()
