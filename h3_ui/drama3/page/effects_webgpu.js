@@ -71,10 +71,9 @@ export function parseLightColor(value) {
 }
 
 export const RENDER_QUALITY_OPTIONS = Object.freeze([
-  {id: "overlayHiRes", label: "Hi-res overlay", title: "Render overlay-only effects at screen DPI (was capped at 960px)", default: true},
-  {id: "dither", label: "Dither", title: "Dither the final 8-bit output to remove banding", default: true},
-  {id: "depthBilinear", label: "Smooth depth", title: "Edge-guarded bilinear depth sampling for parallax/occlusion", default: true},
-  {id: "linearBlur", label: "Linear blur", title: "Average DoF/bloom taps in linear light", default: false},
+  {id: "hdrPipeline", label: "Linear HDR", title: "Keep layer passes in unclamped linear HDR with filmic highlight roll-off and rich blacks", default: true},
+  {id: "multiBloom", label: "Multi-scale bloom", title: "3-level HDR downsample/upsample optical bloom pyramid (replaces 4-tap blur)", default: true},
+  {id: "crispDetail", label: "Crisp detail", title: "Contrast-adaptive sharpening on still sampling to preserve artwork sharpness under FX/parallax", default: true},
 ]);
 const RENDER_QUALITY_KEY = "h3-soundstage-render-quality";
 
@@ -126,7 +125,13 @@ const PREP_INPAINT_STEPS = [
 ];
 const PREP_NORMAL_BACK_SLOT = 1 + PREP_INPAINT_STEPS.length;
 const PREP_NORMAL_FRONT_SLOT = PREP_NORMAL_BACK_SLOT + 1;
-const PREP_UNIFORM_SLOTS = PREP_NORMAL_FRONT_SLOT + 1;
+const POST_DOWN0_SLOT = PREP_NORMAL_FRONT_SLOT + 1;
+const POST_DOWN1_SLOT = POST_DOWN0_SLOT + 1;
+const POST_DOWN2_SLOT = POST_DOWN1_SLOT + 1;
+const POST_UP1_SLOT = POST_DOWN2_SLOT + 1;
+const POST_UP0_SLOT = POST_UP1_SLOT + 1;
+const POST_PRESENT_SLOT = POST_UP0_SLOT + 1;
+const PREP_UNIFORM_SLOTS = POST_PRESENT_SLOT + 1;
 
 let gpuState = "idle"; // "idle" | "probing" | "ready" | "unavailable"
 let gpuDevice = null;
@@ -134,15 +139,20 @@ let gpuBindGroupLayout = null;
 let gpuPipelineLayout = null;
 let gpuShaderModule = null;
 let gpuPipeline = null;
+let gpuHdrPipeline = null;
 let gpuBasePipeline = null;
 let gpuLayerPipeline = null;
 let gpuLayerPresentPipeline = null;
 let gpuCompositePipeline = null;
+let gpuCompositeHdrPipeline = null;
 let gpuPrepBindGroupLayout = null;
 let gpuRefineDepthPipeline = null;
 let gpuBakeNormalAoPipeline = null;
 let gpuBgSeedPipeline = null;
 let gpuBgInpaintPipeline = null;
+let gpuBloomDownPipeline = null;
+let gpuBloomUpPipeline = null;
+let gpuPostPresentPipeline = null;
 let gpuPrepUniformBuffer = null;
 let gpuUniformBuffer = null;
 let gpuSampler = null;
@@ -165,6 +175,7 @@ const uniformFloats = new Float32Array(uniformData);
 const uniformUints = new Uint32Array(uniformData);
 const uniformBytes = new Uint8Array(uniformData);
 const prepNormalScratch = new Float32Array(8);
+const postUniformScratch = new Float32Array(6 * (PREP_UNIFORM_STRIDE / 4));
 
 const textureSlots = {
   back: null,
@@ -194,6 +205,7 @@ const bgScratchTargets = {
 const maskTextureCache = new Map();
 const sceneSegTextureCache = new Map();
 const bindGroupCache = new Map();
+const prepBindGroupCache = new Map();
 const sceneSegMemo = new WeakMap();
 const maskArrayMemo = new WeakMap();
 const layerPassOps = [];
@@ -218,6 +230,9 @@ function invalidateBindGroupsForView(view) {
   const token = `:${id}:`;
   for (const key of bindGroupCache.keys()) {
     if (key.includes(token)) bindGroupCache.delete(key);
+  }
+  for (const key of prepBindGroupCache.keys()) {
+    if (key.includes(token)) prepBindGroupCache.delete(key);
   }
 }
 
@@ -255,6 +270,7 @@ function resetGpuResources() {
   clearTextureCache(maskTextureCache);
   clearTextureCache(sceneSegTextureCache);
   bindGroupCache.clear();
+  prepBindGroupCache.clear();
   viewIds = new WeakMap();
   nextViewId = 1;
   for (const tex of gpuDummyTextures) {
@@ -305,7 +321,7 @@ function createFragmentPipeline(device, layout, module, vsEntry, fsEntry, format
 }
 
 async function ensureLayerPipelines() {
-  if (gpuBasePipeline && gpuLayerPipeline && gpuLayerPresentPipeline && gpuCompositePipeline) return true;
+  if (gpuBasePipeline && gpuLayerPipeline && gpuLayerPresentPipeline && gpuCompositePipeline && gpuCompositeHdrPipeline) return true;
   if (!gpuDevice || !gpuShaderModule || !gpuPipelineLayout || gpuState !== "ready") return false;
   if (!layerPipelinesPromise) {
     const device = gpuDevice;
@@ -316,12 +332,14 @@ async function ensureLayerPipelines() {
       createFragmentPipeline(device, layout, module, "vs", "fsLayer", ["rgba16float"]),
       createFragmentPipeline(device, layout, module, "vs", "fsLayerPresent", [gpuFormat]),
       createFragmentPipeline(device, layout, module, "vs", "fsComposite", [gpuFormat]),
-    ]).then(([basePipeline, layerPipeline, layerPresentPipeline, compositePipeline]) => {
+      createFragmentPipeline(device, layout, module, "vs", "fsComposite", ["rgba16float"]),
+    ]).then(([basePipeline, layerPipeline, layerPresentPipeline, compositePipeline, compositeHdrPipeline]) => {
       if (gpuDevice !== device || gpuState !== "ready") return false;
       gpuBasePipeline = basePipeline;
       gpuLayerPipeline = layerPipeline;
       gpuLayerPresentPipeline = layerPresentPipeline;
       gpuCompositePipeline = compositePipeline;
+      gpuCompositeHdrPipeline = compositeHdrPipeline;
       notifyProbeListeners();
       return true;
     }).catch(() => {
@@ -335,7 +353,7 @@ async function ensureLayerPipelines() {
 export async function probeWebGPU(onChange, { layers = false } = {}) {
   if (gpuState === "unavailable") return false;
   if (gpuState === "ready") {
-    if (layers && !(gpuBasePipeline && gpuLayerPipeline && gpuLayerPresentPipeline && gpuCompositePipeline) && onChange) {
+    if (layers && !(gpuBasePipeline && gpuLayerPipeline && gpuLayerPresentPipeline && gpuCompositePipeline && gpuCompositeHdrPipeline) && onChange) {
       probeListeners.add(onChange);
     }
     return layers ? ensureLayerPipelines() : true;
@@ -399,12 +417,16 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
         });
         const prepLayout = device.createPipelineLayout({ bindGroupLayouts: [prepBindGroupLayout] });
 
-        const [pipeline, refineDepthPipeline, bakeNormalAoPipeline, bgSeedPipeline, bgInpaintPipeline] = await Promise.all([
+        const [pipeline, hdrPipeline, refineDepthPipeline, bakeNormalAoPipeline, bgSeedPipeline, bgInpaintPipeline, bloomDownPipeline, bloomUpPipeline, postPresentPipeline] = await Promise.all([
           createFragmentPipeline(device, layout, module, "vs", "fs", [gpuFormat]),
+          createFragmentPipeline(device, layout, module, "vs", "fs", ["rgba16float"]),
           createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsRefineDepth", ["rgba8unorm"]),
           createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBakeNormalAo", ["rgba8unorm"]),
           createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBgSeed", ["rgba8unorm"]),
           createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBgInpaint", ["rgba8unorm"]),
+          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBloomDown", ["rgba16float"]),
+          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBloomUp", ["rgba16float"]),
+          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsPostPresent", [gpuFormat]),
         ]);
 
         const uniformBuffer = device.createBuffer({
@@ -444,15 +466,20 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           gpuPipelineLayout = null;
           gpuShaderModule = null;
           gpuPipeline = null;
+          gpuHdrPipeline = null;
           gpuBasePipeline = null;
           gpuLayerPipeline = null;
           gpuLayerPresentPipeline = null;
           gpuCompositePipeline = null;
+          gpuCompositeHdrPipeline = null;
           gpuPrepBindGroupLayout = null;
           gpuRefineDepthPipeline = null;
           gpuBakeNormalAoPipeline = null;
           gpuBgSeedPipeline = null;
           gpuBgInpaintPipeline = null;
+          gpuBloomDownPipeline = null;
+          gpuBloomUpPipeline = null;
+          gpuPostPresentPipeline = null;
           gpuPrepUniformBuffer = null;
           layerPipelinesPromise = null;
           gpuUniformBuffer = null;
@@ -467,11 +494,15 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
         gpuPipelineLayout = layout;
         gpuShaderModule = module;
         gpuPipeline = pipeline;
+        gpuHdrPipeline = hdrPipeline;
         gpuPrepBindGroupLayout = prepBindGroupLayout;
         gpuRefineDepthPipeline = refineDepthPipeline;
         gpuBakeNormalAoPipeline = bakeNormalAoPipeline;
         gpuBgSeedPipeline = bgSeedPipeline;
         gpuBgInpaintPipeline = bgInpaintPipeline;
+        gpuBloomDownPipeline = bloomDownPipeline;
+        gpuBloomUpPipeline = bloomUpPipeline;
+        gpuPostPresentPipeline = postPresentPipeline;
         gpuPrepUniformBuffer = prepUniformBuffer;
         gpuUniformBuffer = uniformBuffer;
         gpuSampler = sampler;
@@ -1041,7 +1072,7 @@ function writeShotUniformSlot(slotIdx, {
   depthMeta = null, hasDepth = false, backDepthMeta = null, hasBackDepth = false,
   intensity = 1, maskMode = 0, maskRefZ = 0, hasMask = false, hasSceneSeg = false,
   layerAnchor = null, pointer = null,
-  lightColor = null, lightStyle = null, shotProgress = -1,
+  lightColor = null, lightStyle = null, shotProgress = -1, hdrPassOut = false,
 }) {
   const b = slotIdx * UNIFORM_SLOT_FLOATS;
   uniformFloats[b + 0] = w;
@@ -1131,10 +1162,10 @@ function writeShotUniformSlot(slotIdx, {
   uniformFloats[b + 103] = backCam?.orbitY ?? 0;
 
   const q = renderQualityState;
-  uniformFloats[b + 104] = q.overlayHiRes ? 1 : 0;
-  uniformFloats[b + 105] = q.dither ? 1 : 0;
-  uniformFloats[b + 106] = q.depthBilinear ? 1 : 0;
-  uniformFloats[b + 107] = q.linearBlur ? 1 : 0;
+  uniformFloats[b + 104] = q.hdrPipeline ? 1 : 0;
+  uniformFloats[b + 105] = q.multiBloom ? 1 : 0;
+  uniformFloats[b + 106] = q.crispDetail ? 1 : 0;
+  uniformFloats[b + 107] = hdrPassOut ? 1 : 0;
 }
 
 const IMAGE_ATMOSPHERE = new Set(["rain", "fog", "embers", "sunbeams", "smoke", "underwater"].map((id) => ATMO_IDS[id]));
@@ -1188,12 +1219,8 @@ function scaleTargetDims(w, h, back, front, texMode, layerCount = 0) {
     const ratio = Math.min(dprCap, maxDim / Math.max(1, w, h));
     return [Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio))];
   }
-  if (renderQualityState.overlayHiRes) {
-    const rawDpr = globalThis.devicePixelRatio || 1;
-    const ratio = Math.min(Math.min(rawDpr, 2.0), 1920 / Math.max(1, w, h));
-    return [Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio))];
-  }
-  const ratio = Math.min(1, 960 / Math.max(1, w, h));
+  const rawDpr = globalThis.devicePixelRatio || 1;
+  const ratio = Math.min(Math.min(rawDpr, 2.0), 1920 / Math.max(1, w, h));
   return [Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio))];
 }
 
@@ -1267,6 +1294,101 @@ function resolveLayerLightStyle(layer) {
   };
 }
 
+function resolveBloomStrength(atmoIds, lightIds) {
+  for (let i = 0; i < lightIds.length; i++) {
+    const id = lightIds[i];
+    if (id === 8 || id === 2 || id === 1) return 0.32;
+  }
+  for (let i = 0; i < atmoIds.length; i++) {
+    if (atmoIds[i] === 6) return 0.32;
+  }
+  for (let i = 0; i < lightIds.length; i++) {
+    const id = lightIds[i];
+    if (id === 3 || id === 5 || id === 10 || id === 11 || id === 12) return 0.20;
+  }
+  for (let i = 0; i < atmoIds.length; i++) {
+    const id = atmoIds[i];
+    if (id === 5 || id === 9 || id === 10) return 0.20;
+  }
+  return 0.14;
+}
+
+function getCachedPrepBindGroup(viewA, viewB) {
+  const vA = viewA || gpuDummyView;
+  const vB = viewB || gpuDummyView;
+  const key = `:${viewIdOf(vA)}:${viewIdOf(vB)}:`;
+  let group = prepBindGroupCache.get(key);
+  if (group) {
+    prepBindGroupCache.delete(key);
+    prepBindGroupCache.set(key, group);
+    return group;
+  }
+  group = gpuDevice.createBindGroup({
+    layout: gpuPrepBindGroupLayout,
+    entries: [
+      { binding: 0, resource: { buffer: gpuPrepUniformBuffer, offset: 0, size: PREP_UNIFORM_STRUCT_BYTES } },
+      { binding: 1, resource: gpuSampler },
+      { binding: 2, resource: vA },
+      { binding: 3, resource: vB },
+    ],
+  });
+  prepBindGroupCache.set(key, group);
+  while (prepBindGroupCache.size > MAX_BIND_GROUP_CACHE) {
+    prepBindGroupCache.delete(prepBindGroupCache.keys().next().value);
+  }
+  return group;
+}
+
+function encodeMultiBloomPresent(encoder, sceneView, swapView, w, h, { hdrMode, bloomStrength, seconds }) {
+  const w1 = Math.max(1, w >> 1), h1 = Math.max(1, h >> 1);
+  const w2 = Math.max(1, w >> 2), h2 = Math.max(1, h >> 2);
+  const w3 = Math.max(1, w >> 3), h3 = Math.max(1, h >> 3);
+  const bloom0 = syncRenderTarget("bloom0", w1, h1, "rgba16float");
+  const bloom1 = syncRenderTarget("bloom1", w2, h2, "rgba16float");
+  const bloom2 = syncRenderTarget("bloom2", w3, h3, "rgba16float");
+  const bloomUp1 = syncRenderTarget("bloomUp1", w2, h2, "rgba16float");
+  const bloomUp0 = syncRenderTarget("bloomUp0", w1, h1, "rgba16float");
+
+  const S = PREP_UNIFORM_STRIDE / 4;
+  const setSlot = (idx, p0, p1, p2, p3, g0, g1, g2, g3) => {
+    const b = idx * S;
+    postUniformScratch[b + 0] = p0; postUniformScratch[b + 1] = p1;
+    postUniformScratch[b + 2] = p2; postUniformScratch[b + 3] = p3;
+    postUniformScratch[b + 4] = g0; postUniformScratch[b + 5] = g1;
+    postUniformScratch[b + 6] = g2; postUniformScratch[b + 7] = g3;
+  };
+  const hdrFlag = hdrMode ? 1 : 0;
+  setSlot(0, 1 / w, 1 / h, 0.72, 0.35, 0, 0, 0, hdrFlag);
+  setSlot(1, 1 / w1, 1 / h1, 0, 0, 0, 0, 0, 1);
+  setSlot(2, 1 / w2, 1 / h2, 0, 0, 0, 0, 0, 1);
+  setSlot(3, 1 / w3, 1 / h3, 1.25, 0.65, 0, 0, 0, 0);
+  setSlot(4, 1 / w2, 1 / h2, 1.15, 0.75, 0, 0, 0, 0);
+  setSlot(5, bloomStrength, hdrFlag, Math.max(0, seconds), 0, 0, 0, 0, 0);
+  gpuDevice.queue.writeBuffer(gpuPrepUniformBuffer, POST_DOWN0_SLOT * PREP_UNIFORM_STRIDE, postUniformScratch);
+
+  const runPost = (pipeline, targetView, viewA, viewB, slotIdx, clearA = 1) => {
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: targetView,
+        clearValue: { r: 0, g: 0, b: 0, a: clearA },
+        loadOp: "clear",
+        storeOp: "store",
+      }],
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, getCachedPrepBindGroup(viewA, viewB), [slotIdx * PREP_UNIFORM_STRIDE]);
+    pass.draw(3);
+    pass.end();
+  };
+
+  runPost(gpuBloomDownPipeline, bloom0.view, sceneView, null, POST_DOWN0_SLOT);
+  runPost(gpuBloomDownPipeline, bloom1.view, bloom0.view, null, POST_DOWN1_SLOT);
+  runPost(gpuBloomDownPipeline, bloom2.view, bloom1.view, null, POST_DOWN2_SLOT);
+  runPost(gpuBloomUpPipeline, bloomUp1.view, bloom2.view, bloom1.view, POST_UP1_SLOT);
+  runPost(gpuBloomUpPipeline, bloomUp0.view, bloomUp1.view, bloom0.view, POST_UP0_SLOT);
+  runPost(gpuPostPresentPipeline, swapView, sceneView, bloomUp0.view, POST_PRESENT_SLOT, 0);
+}
+
 export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene = null) {
   if (gpuState !== "ready" || !gpuDevice || !gpuPipeline) return false;
   const fading = Boolean(scene?.fading);
@@ -1317,6 +1439,10 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
     ? syncSceneRegionsTexture(hostCanvas.ownerDocument, frontRegions, activeDepthMeta, activeStill?.width, activeStill?.height)
     : null;
 
+  const useMultiBloom = Boolean(
+    renderQualityState.multiBloom && texMode >= 1 &&
+    gpuHdrPipeline && gpuBloomDownPipeline && gpuBloomUpPipeline && gpuPostPresentPipeline
+  );
   const fadeMix = fading ? Math.max(0, Math.min(1, scene?.fadeMix ?? 1)) : 1;
   writeShotUniformSlot(0, {
     w, h,
@@ -1349,6 +1475,7 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
     hasSceneSeg: Boolean(sceneSeg),
     pointer,
     shotProgress: scene?.progress ?? -1,
+    hdrPassOut: useMultiBloom,
   });
   gpuDevice.queue.writeBuffer(gpuUniformBuffer, 0, uniformBytes, 0, UNIFORM_STRUCT_BYTES);
 
@@ -1363,18 +1490,27 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
     backPrep?.normalAo?.view,
     frontPrep?.normalAo?.view
   );
+  const swapView = ctx.getCurrentTexture().createView();
+  const hdrRt = useMultiBloom ? syncRenderTarget("singleHdr", w, h, "rgba16float") : null;
   const pass = encoder.beginRenderPass({
     colorAttachments: [{
-      view: ctx.getCurrentTexture().createView(),
-      clearValue: { r: 0, g: 0, b: 0, a: 0 },
+      view: useMultiBloom ? hdrRt.view : swapView,
+      clearValue: { r: 0, g: 0, b: 0, a: useMultiBloom ? 1 : 0 },
       loadOp: "clear",
       storeOp: "store",
     }],
   });
-  pass.setPipeline(gpuPipeline);
+  pass.setPipeline(useMultiBloom ? gpuHdrPipeline : gpuPipeline);
   pass.setBindGroup(0, bindGroup, [0]);
   pass.draw(3);
   pass.end();
+  if (useMultiBloom) {
+    encodeMultiBloomPresent(encoder, hdrRt.view, swapView, w, h, {
+      hdrMode: renderQualityState.hdrPipeline,
+      bloomStrength: resolveBloomStrength([atmoId, backAtmoId], [lightId, backLightId]),
+      seconds,
+    });
+  }
   gpuDevice.queue.submit([encoder.finish()]);
 
   presentCanvas(hostCanvas, gpuCanvas);
@@ -1465,8 +1601,12 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     backCam, scene?.cam, pointer, encoder,
   );
 
+  const useMultiBloom = Boolean(
+    renderQualityState.multiBloom &&
+    gpuCompositeHdrPipeline && gpuBloomDownPipeline && gpuBloomUpPipeline && gpuPostPresentPipeline
+  );
   const ptrLightActive = Boolean(pointer && (pointer.active ?? 0) > 0.01 && pointer.mode === 1);
-  const directPresent = !fading && !ptrLightActive;
+  const directPresent = !fading && !ptrLightActive && !useMultiBloom;
   let nextSlot = 0;
   layerPassOps.length = 0;
   const passOps = layerPassOps;
@@ -1619,9 +1759,10 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     }
 
     const canPresentDirect = directPresent && passOps.length >= 2 && passOps[passOps.length - 1].kind === "layer";
+    const skipComposite = canPresentDirect || (useMultiBloom && !fading && !ptrLightActive);
     let presentSlot = -1;
     let presentBind = null;
-    if (!canPresentDirect) {
+    if (!skipComposite) {
       presentSlot = nextSlot++;
       if (presentSlot >= MAX_UNIFORM_SLOTS) return false;
       const activePresentRegions = fading ? (scene?.regionAssets ?? null) : backRegions;
@@ -1647,6 +1788,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         hasBackDepth: Boolean(backDepth),
         hasSceneSeg: Boolean(presentSceneSeg),
         pointer,
+        hdrPassOut: useMultiBloom,
       });
       presentBind = getCachedBindGroup(
         finalBack.view,
@@ -1684,19 +1826,51 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       pass.end();
     }
 
-    if (!canPresentDirect) {
+    if (!skipComposite) {
+      const compTarget = useMultiBloom ? syncRenderTarget("compHdr", w, h, "rgba16float") : null;
       const finalPass = encoder.beginRenderPass({
         colorAttachments: [{
-          view: swapView,
-          clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          view: useMultiBloom ? compTarget.view : swapView,
+          clearValue: { r: 0, g: 0, b: 0, a: useMultiBloom ? 1 : 0 },
           loadOp: "clear",
           storeOp: "store",
         }],
       });
-      finalPass.setPipeline(gpuCompositePipeline);
+      finalPass.setPipeline(useMultiBloom ? gpuCompositeHdrPipeline : gpuCompositePipeline);
       finalPass.setBindGroup(0, presentBind, [presentSlot * UNIFORM_STRIDE]);
       finalPass.draw(3);
       finalPass.end();
+      if (useMultiBloom) {
+        const atmoIds = [];
+        const lightIds = [];
+        for (const l of backLayers) {
+          if (ATMO_IDS[l.preset]) atmoIds.push(ATMO_IDS[l.preset]);
+          if (LIGHT_IDS[l.preset]) lightIds.push(LIGHT_IDS[l.preset]);
+        }
+        if (fading) {
+          for (const l of (layers || [])) {
+            if (ATMO_IDS[l.preset]) atmoIds.push(ATMO_IDS[l.preset]);
+            if (LIGHT_IDS[l.preset]) lightIds.push(LIGHT_IDS[l.preset]);
+          }
+        }
+        encodeMultiBloomPresent(encoder, compTarget.view, swapView, w, h, {
+          hdrMode: renderQualityState.hdrPipeline,
+          bloomStrength: resolveBloomStrength(atmoIds, lightIds),
+          seconds,
+        });
+      }
+    } else if (useMultiBloom) {
+      const atmoIds = [];
+      const lightIds = [];
+      for (const l of backLayers) {
+        if (ATMO_IDS[l.preset]) atmoIds.push(ATMO_IDS[l.preset]);
+        if (LIGHT_IDS[l.preset]) lightIds.push(LIGHT_IDS[l.preset]);
+      }
+      encodeMultiBloomPresent(encoder, finalBack.view, swapView, w, h, {
+        hdrMode: renderQualityState.hdrPipeline,
+        bloomStrength: resolveBloomStrength(atmoIds, lightIds),
+        seconds,
+      });
     }
     gpuDevice.queue.submit([encoder.finish()]);
 

@@ -25,8 +25,8 @@ from tests.test_drama3_page_video import API, NAME, PLAN, Drama3PageVideoTests
 def check_webgpu_composite(page):
     sizes = page.evaluate("""async () => {
       const {probeWebGPU, renderWebGPU, setRenderQuality, ATMO_IDS, LIGHT_IDS} = await import('/soundstage/effects_webgpu.js');
-      setRenderQuality('overlayHiRes', false);
-      setRenderQuality('dither', false);
+      setRenderQuality('hdrPipeline', false);
+      setRenderQuality('multiBloom', false);
       try {
         await probeWebGPU();
         const host = document.createElement('canvas');
@@ -57,11 +57,11 @@ def check_webgpu_composite(page):
         });
         return [overlay, canvas.width];
       } finally {
-        setRenderQuality('overlayHiRes', true);
-        setRenderQuality('dither', true);
+        setRenderQuality('hdrPipeline', true);
+        setRenderQuality('multiBloom', true);
       }
     }""")
-    assert sizes == [160, 320], sizes
+    assert sizes == [320, 320], sizes
     frame = Image.open(BytesIO(page.locator("#composite-probe").screenshot())).convert("RGB")
     red, green, blue = frame.getpixel((4, 4))
     assert red < 100 and 125 <= green <= 130 and blue == 0, (red, green, blue)

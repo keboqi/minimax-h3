@@ -274,7 +274,7 @@ test("renderPlayer places Fullscreen below video and renders Exact timeline clip
     const quality = walk(stageControls).find((n) => n.id === "stage-quality");
     assert.ok(quality);
     assert.deepEqual(walk(quality).filter((n) => n["data-quality"]).map((n) => n["data-quality"]),
-      ["overlayHiRes", "dither", "depthBilinear", "linearBlur"]);
+      ["hdrPipeline", "multiBloom", "crispDetail"]);
     const compact = walk(deck).find((n) => n.class === "compact-scrub-wrap");
     assert.ok(walk(compact).some((n) => n.tag === "strong" && n.children.join("") === "Exact timeline"));
     const compactLanes = walk(compact).find((n) => n.id === "compact-lanes");
