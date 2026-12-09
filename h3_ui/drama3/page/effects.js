@@ -1,14 +1,17 @@
 import {
   ATMO_IDS,
   LIGHT_IDS,
+  RENDER_QUALITY_OPTIONS,
   camMoves,
   clearWebGPU,
   destroyWebGPUCanvas,
+  getRenderQuality,
   gpuStatus,
   pointerEngaged,
   probeWebGPU,
   renderWebGPU,
   renderWebGPULayers,
+  setRenderQuality,
   warmWebGPUAssets,
 } from "./effects_webgpu.js";
 import {blendLayer2D, paintLayer2D, withComposite} from "./effects_canvas2d.js";
@@ -529,6 +532,11 @@ export function paintEffectPreview(canvas, image, effects, seconds, duration, op
 
 let lastPaintArgs = null;
 const repaintLast = () => { if (lastPaintArgs?.[0]?.isConnected) paintEffects(...lastPaintArgs); };
+export {RENDER_QUALITY_OPTIONS, getRenderQuality};
+export function setEffectsRenderQuality(id, on) {
+  setRenderQuality(id, on);
+  repaintLast();
+}
 const paintedOverlays = new WeakSet();
 const dissolveCanvases = new WeakMap();
 const maskImages = new Map();

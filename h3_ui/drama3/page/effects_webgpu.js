@@ -70,7 +70,46 @@ export function parseLightColor(value) {
   return null;
 }
 
-const UNIFORM_STRUCT_BYTES = 416;
+export const RENDER_QUALITY_OPTIONS = Object.freeze([
+  {id: "overlayHiRes", label: "Hi-res overlay", title: "Render overlay-only effects at screen DPI (was capped at 960px)", default: true},
+  {id: "dither", label: "Dither", title: "Dither the final 8-bit output to remove banding", default: true},
+  {id: "depthBilinear", label: "Smooth depth", title: "Edge-guarded bilinear depth sampling for parallax/occlusion", default: true},
+  {id: "linearBlur", label: "Linear blur", title: "Average DoF/bloom taps in linear light", default: false},
+]);
+const RENDER_QUALITY_KEY = "h3-soundstage-render-quality";
+
+function loadRenderQualityState() {
+  const state = Object.fromEntries(RENDER_QUALITY_OPTIONS.map((o) => [o.id, o.default]));
+  try {
+    const raw = globalThis.localStorage?.getItem(RENDER_QUALITY_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        for (const opt of RENDER_QUALITY_OPTIONS) {
+          if (typeof parsed[opt.id] === "boolean") state[opt.id] = parsed[opt.id];
+        }
+      }
+    }
+  } catch { /* ignore */ }
+  return state;
+}
+
+let renderQualityState = loadRenderQualityState();
+
+export function getRenderQuality() {
+  return { ...renderQualityState };
+}
+
+export function setRenderQuality(id, on) {
+  if (!RENDER_QUALITY_OPTIONS.some((o) => o.id === id)) return getRenderQuality();
+  renderQualityState = { ...renderQualityState, [id]: Boolean(on) };
+  try {
+    globalThis.localStorage?.setItem(RENDER_QUALITY_KEY, JSON.stringify(renderQualityState));
+  } catch { /* ignore */ }
+  return getRenderQuality();
+}
+
+const UNIFORM_STRUCT_BYTES = 432;
 const UNIFORM_STRIDE = 512;
 const UNIFORM_SLOT_FLOATS = UNIFORM_STRIDE / 4;
 const MAX_UNIFORM_SLOTS = 48;
@@ -275,7 +314,7 @@ async function ensureLayerPipelines() {
     layerPipelinesPromise = Promise.all([
       createFragmentPipeline(device, layout, module, "vs", "fsBase", ["rgba16float", "rgba16float"]),
       createFragmentPipeline(device, layout, module, "vs", "fsLayer", ["rgba16float"]),
-      createFragmentPipeline(device, layout, module, "vs", "fsLayer", [gpuFormat]),
+      createFragmentPipeline(device, layout, module, "vs", "fsLayerPresent", [gpuFormat]),
       createFragmentPipeline(device, layout, module, "vs", "fsComposite", [gpuFormat]),
     ]).then(([basePipeline, layerPipeline, layerPresentPipeline, compositePipeline]) => {
       if (gpuDevice !== device || gpuState !== "ready") return false;
@@ -1090,6 +1129,12 @@ function writeShotUniformSlot(slotIdx, {
   uniformFloats[b + 101] = cam?.orbitY ?? 0;
   uniformFloats[b + 102] = backCam?.orbitX ?? 0;
   uniformFloats[b + 103] = backCam?.orbitY ?? 0;
+
+  const q = renderQualityState;
+  uniformFloats[b + 104] = q.overlayHiRes ? 1 : 0;
+  uniformFloats[b + 105] = q.dither ? 1 : 0;
+  uniformFloats[b + 106] = q.depthBilinear ? 1 : 0;
+  uniformFloats[b + 107] = q.linearBlur ? 1 : 0;
 }
 
 const IMAGE_ATMOSPHERE = new Set(["rain", "fog", "embers", "sunbeams", "smoke", "underwater"].map((id) => ATMO_IDS[id]));
@@ -1141,6 +1186,11 @@ function scaleTargetDims(w, h, back, front, texMode, layerCount = 0) {
     const rawDpr = globalThis.devicePixelRatio || 1;
     const dprCap = layerCount >= 4 ? Math.min(rawDpr, 1.75) : Math.min(rawDpr, 2.0);
     const ratio = Math.min(dprCap, maxDim / Math.max(1, w, h));
+    return [Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio))];
+  }
+  if (renderQualityState.overlayHiRes) {
+    const rawDpr = globalThis.devicePixelRatio || 1;
+    const ratio = Math.min(Math.min(rawDpr, 2.0), 1920 / Math.max(1, w, h));
     return [Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio))];
   }
   const ratio = Math.min(1, 960 / Math.max(1, w, h));

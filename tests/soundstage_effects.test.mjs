@@ -1087,3 +1087,34 @@ test("WebGPU pipeline preserves highlights in linear light, jitters floor splash
   assert.match(shotPrompt, /baked lighting/i);
 });
 
+test("WebGPU A/B render quality options expose defaults, persistence helper, and WGSL entry points", async () => {
+  const {WGSL} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {RENDER_QUALITY_OPTIONS, getRenderQuality, setRenderQuality} = await import("../h3_ui/drama3/page/effects_webgpu.js");
+  const {readFileSync} = await import("node:fs");
+  const webgpuSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
+
+  assert.ok(WGSL.includes("qualityParams: vec4f"));
+  assert.ok(WGSL.includes("fn ditherOut("));
+  assert.ok(WGSL.includes("fn fsLayerPresent("));
+  assert.ok(WGSL.includes("fn decodeNormInvSkySmooth("));
+  assert.ok(WGSL.includes("fn decodeDepthSmoothDims("));
+  assert.ok(webgpuSrc.includes('createFragmentPipeline(device, layout, module, "vs", "fsLayerPresent", [gpuFormat])'));
+
+  assert.deepEqual(
+    RENDER_QUALITY_OPTIONS.map((o) => o.id),
+    ["overlayHiRes", "dither", "depthBilinear", "linearBlur"]
+  );
+  assert.deepEqual(getRenderQuality(), {
+    overlayHiRes: true,
+    dither: true,
+    depthBilinear: true,
+    linearBlur: false,
+  });
+
+  const updated = setRenderQuality("linearBlur", true);
+  assert.equal(updated.linearBlur, true);
+  assert.deepEqual(setRenderQuality("unknownFlag", true), updated);
+  setRenderQuality("linearBlur", false);
+  assert.equal(getRenderQuality().linearBlur, false);
+});
+

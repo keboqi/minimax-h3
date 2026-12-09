@@ -52,6 +52,8 @@ struct Uniforms {
   lightStyleParams: vec4f,
   // x: camOrbitX (-1..1), y: camOrbitY (-1..1), z: backCamOrbitX (-1..1), w: backCamOrbitY (-1..1)
   camera3dParams: vec4f,
+  // x: overlayHiRes, y: dither, z: depthBilinear, w: linearBlur (A/B quality toggles, 0/1)
+  qualityParams: vec4f,
 };
 
 struct SurfaceInfo {
@@ -281,6 +283,16 @@ fn interleavedGradientNoise(pixelPos: vec2f) -> f32 {
   return fract(52.9829189 * fract(dot(pixelPos, vec2f(0.06711056, 0.00583715))));
 }
 
+// Premultiplied-safe triangular-PDF dither (+-1 LSB) applied only to canvas-bound outputs.
+fn ditherOut(c: vec4f, pixelPos: vec2f) -> vec4f {
+  if (u.qualityParams.y < 0.5 || c.a <= 0.0) { return c; }
+  let f = floor(max(0.0, u.timeParams.z) * 24.0);
+  let o = vec2f(fract(f * 0.61803) * 97.0, fract(f * 0.38197) * 61.0);
+  let n = hash21(pixelPos + o) + hash21(pixelPos.yx + o.yx + vec2f(31.7, 11.3)) - 1.0;
+  let rgb = clamp(c.rgb + vec3f(n * (1.0 / 255.0) * c.a), vec3f(0.0), vec3f(c.a));
+  return vec4f(rgb, c.a);
+}
+
 fn selectLevel(lvl: i32, balanced: f32, subtle: f32, dramatic: f32, bright: f32) -> f32 {
   return select(select(balanced, subtle, lvl == 1), select(dramatic, bright, lvl == 3), lvl >= 2);
 }
@@ -345,6 +357,33 @@ const BLOOM_TAPS4 = array<vec2f, 4>(
 const WGSL_DEPTH_AND_GEOMETRY = /* wgsl */ `
 // Exact 1-FMA tap decoder for 16-bit packed RG8 inverse depth + B sky mask (65535 == 255 * 257).
 const RG8_DECODE = vec2f(256.0 / 257.0, 1.0 / 257.0);
+const DEPTH_SMOOTH_EDGE = 0.055; // normalized inv-depth span treated as a silhouette (matches fsRefineDepth)
+
+// (normInvDepth, sky). Bilinear across texel centers when enabled; falls back to nearest across silhouettes.
+fn decodeNormInvSkySmooth(depthTex: texture_2d<f32>, uv: vec2f, dims: vec2i) -> vec2f {
+  let cuv = clamp(uv, vec2f(0.0), vec2f(1.0));
+  let maxC = dims - vec2i(1);
+  let pN = textureLoad(depthTex, clamp(vec2i(cuv * vec2f(dims)), vec2i(0), maxC), 0);
+  let dN = dot(pN.rg, RG8_DECODE);
+  if (u.qualityParams.z < 0.5) { return vec2f(dN, pN.b); }
+  let f = cuv * vec2f(dims) - vec2f(0.5);
+  let fl = floor(f);
+  let fr = f - fl;
+  let i0 = vec2i(fl);
+  let d00 = dot(textureLoad(depthTex, clamp(i0, vec2i(0), maxC), 0).rg, RG8_DECODE);
+  let d10 = dot(textureLoad(depthTex, clamp(i0 + vec2i(1, 0), vec2i(0), maxC), 0).rg, RG8_DECODE);
+  let d01 = dot(textureLoad(depthTex, clamp(i0 + vec2i(0, 1), vec2i(0), maxC), 0).rg, RG8_DECODE);
+  let d11 = dot(textureLoad(depthTex, clamp(i0 + vec2i(1, 1), vec2i(0), maxC), 0).rg, RG8_DECODE);
+  let span = max(max(d00, d10), max(d01, d11)) - min(min(d00, d10), min(d01, d11));
+  if (span > DEPTH_SMOOTH_EDGE) { return vec2f(dN, pN.b); }
+  return vec2f(mix(mix(d00, d10, fr.x), mix(d01, d11, fr.x), fr.y), pN.b);
+}
+
+fn decodeDepthSmoothDims(depthTex: texture_2d<f32>, uv: vec2f, dims: vec2i, dp: DepthParams) -> vec2f {
+  let s = decodeNormInvSkySmooth(depthTex, uv, dims);
+  let invZ = dp.invMin + s.x * max(1e-4, dp.invMax - dp.invMin);
+  return vec2f(clamp(1.0 / max(invZ, 1e-4), 0.1, 150.0), s.y);
+}
 
 // Direct normalized inverse depth in [0, 1] (0 = far/sky, 1 = nearest) in 1 FMA with zero divisions.
 fn decodeNormInvDepthFast(depthTex: texture_2d<f32>, uv: vec2f, dims: vec2i) -> f32 {
@@ -370,7 +409,7 @@ fn decodeDepthZInvDims(depthTex: texture_2d<f32>, uv: vec2f, dims: vec2i, dp: De
 }
 
 fn decodeDepthFast(depthTex: texture_2d<f32>, uv: vec2f, dp: DepthParams) -> vec2f {
-  return decodeDepthFastDims(depthTex, uv, vec2i(textureDimensions(depthTex)), dp);
+  return decodeDepthSmoothDims(depthTex, uv, vec2i(textureDimensions(depthTex)), dp);
 }
 
 fn decodeSceneSegDepth(seg: vec4f, dp: DepthParams) -> f32 {
@@ -1836,7 +1875,7 @@ fn sampleScene(
   var skyCenter = 0.0;
   let depthDims = vec2i(textureDimensions(depthTex));
   if (hasDepth && inside > 0.0) {
-    let tap = decodeDepthFastDims(depthTex, tuv, depthDims, dp);
+    let tap = decodeDepthSmoothDims(depthTex, tuv, depthDims, dp);
     zCenter = tap.x;
     skyCenter = tap.y;
     if (mapped.disocc > 0.001) {
@@ -1849,6 +1888,7 @@ fn sampleScene(
   let needsBloom = applyGrading && effectNeedsBloom(atmo, light, dist.z, cueT);
 
   if ((needsBloom || camBlur > 0.001 || opticalDof) && inside > 0.0) {
+    let linBlur = u.qualityParams.w > 0.5;
     let pxStep = vec2f(1.0) / max(vec2f(64.0), res);
     let dofBaseUv = select(tuv, mapped.bgUv, useBgForDof);
     var blur = rgb;
@@ -1872,7 +1912,11 @@ fn sampleScene(
         let cs = cos(ang);
         let sn = sin(ang);
         let centerWeight = select(0.0, 0.25, coc < 0.35);
-        var dofSum = rgb * centerWeight;
+        var centerAcc = rgb;
+        if (linBlur) {
+          centerAcc = srgbToLinear(rgb);
+        }
+        var dofSum = centerAcc * centerWeight;
         var dofWeight = max(0.0001, centerWeight);
         for (var i: i32 = 0; i < 8; i++) {
           let tap = VOGEL8[i];
@@ -1905,13 +1949,23 @@ fn sampleScene(
             depthW = 0.04;
           }
           let w = depthW * bokehBoost;
-          dofSum += tapRgb * w;
+          var tapAcc = tapRgb;
+          if (linBlur) {
+            tapAcc = srgbToLinear(tapRgb);
+          }
+          dofSum += tapAcc * w;
           dofWeight += w;
         }
-        blur = dofSum / dofWeight;
-        ranBlur = true;
         let dofMix = smoothstep(0.05, 0.42, coc) * 0.84;
-        rgb = mix(rgb, blur, dofMix);
+        if (linBlur) {
+          let blurLin = dofSum / dofWeight;
+          blur = linearToSrgb(blurLin);
+          rgb = linearToSrgb(mix(centerAcc, blurLin, dofMix));
+        } else {
+          blur = dofSum / dofWeight;
+          rgb = mix(rgb, blur, dofMix);
+        }
+        ranBlur = true;
       }
     }
 
@@ -1920,16 +1974,30 @@ fn sampleScene(
       var bSum = vec3f(0.0);
       for (var i: i32 = 0; i < 4; i++) {
         let sUv = mirrorClampUv(dofBaseUv + VOGEL8[i * 2] * maxRadius);
+        var bTap: vec3f;
         if (useBgForDof) {
           let bgTap = textureSampleLevel(bgTex, texSampler, sUv, 0.0);
-          bSum += select(textureSampleLevel(tex, texSampler, sUv, 0.0).rgb, bgTap.rgb, bgTap.a > 0.003);
+          bTap = select(textureSampleLevel(tex, texSampler, sUv, 0.0).rgb, bgTap.rgb, bgTap.a > 0.003);
         } else {
-          bSum += textureSampleLevel(tex, texSampler, sUv, 0.0).rgb;
+          bTap = textureSampleLevel(tex, texSampler, sUv, 0.0).rgb;
+        }
+        if (linBlur) {
+          bSum += srgbToLinear(bTap);
+        } else {
+          bSum += bTap;
         }
       }
-      blur = bSum * 0.25;
-      if (camBlur > 0.001 && !opticalDof) {
-        rgb = mix(rgb, blur, clamp(camBlur * 0.80, 0.0, 0.80));
+      if (linBlur) {
+        let blurLin = bSum * 0.25;
+        blur = linearToSrgb(blurLin);
+        if (camBlur > 0.001 && !opticalDof) {
+          rgb = linearToSrgb(mix(srgbToLinear(rgb), blurLin, clamp(camBlur * 0.80, 0.0, 0.80)));
+        }
+      } else {
+        blur = bSum * 0.25;
+        if (camBlur > 0.001 && !opticalDof) {
+          rgb = mix(rgb, blur, clamp(camBlur * 0.80, 0.0, 0.80));
+        }
       }
     }
 
@@ -2906,8 +2974,7 @@ fn flattenLayerOverlay(lo: LayerOut) -> vec4f {
 
 const WGSL_ENTRY_POINTS = /* wgsl */ `
 // Entry 1: Single-pass standard shots and cross-dissolves.
-@fragment
-fn fs(in: VSOut) -> @location(0) vec4f {
+fn fsMain(in: VSOut) -> vec4f {
   let uv = in.uv;
   let res = u.timeParams.xy;
   let t = max(0.0, u.timeParams.z);
@@ -3010,6 +3077,11 @@ fn fs(in: VSOut) -> @location(0) vec4f {
   return frontOut;
 }
 
+@fragment
+fn fs(in: VSOut) -> @location(0) vec4f {
+  return ditherOut(fsMain(in), in.pos.xy);
+}
+
 // Entry 2 (Unified SAM Layer Pass 1): Base still with 3D parallax, camera shake CA, optical rack-focus + MRT parallax cache.
 @fragment
 fn fsBase(in: VSOut) -> BaseOut {
@@ -3024,8 +3096,7 @@ fn fsBase(in: VSOut) -> BaseOut {
 }
 
 // Entry 3 (Unified SAM Layer Pass 2): Ping-pong masked & depth-occluded layer reusing fsBase's MRT parallax cache in 1 texel load.
-@fragment
-fn fsLayer(in: VSOut) -> @location(0) vec4f {
+fn fsLayerMain(in: VSOut) -> vec4f {
   let res = u.timeParams.xy;
   let aspect = res.x / max(1.0, res.y);
   let dp = frontDepthParams();
@@ -3099,13 +3170,22 @@ fn fsLayer(in: VSOut) -> @location(0) vec4f {
     }
 
     if (effectNeedsBloom(atmo, light, dist.z, cueT)) {
+      let linBlur = u.qualityParams.w > 0.5;
       let texel = vec2f(1.0) / max(vec2f(64.0), res * 0.45);
       let rBlur = texel * 6.5;
       var blur = vec3f(0.0);
       for (var i: i32 = 0; i < 4; i++) {
-        blur += textureSampleLevel(backTex, texSampler, clamp(sampleUv + BLOOM_TAPS4[i] * rBlur, vec2f(0.001), vec2f(0.999)), 0.0).rgb;
+        let bTap = textureSampleLevel(backTex, texSampler, clamp(sampleUv + BLOOM_TAPS4[i] * rBlur, vec2f(0.001), vec2f(0.999)), 0.0).rgb;
+        if (linBlur) {
+          blur += srgbToLinear(bTap);
+        } else {
+          blur += bTap;
+        }
       }
       blur *= 0.25;
+      if (linBlur) {
+        blur = linearToSrgb(blur);
+      }
       rgb = applyHighlightBloom(rgb, blur, t, cueT, lightCueT, atmo, light, shotSeed, weight);
     }
 
@@ -3121,9 +3201,18 @@ fn fsLayer(in: VSOut) -> @location(0) vec4f {
   return vec4f(composited.rgb, select(max(composited.a, dst.a), 1.0, forceOpaque));
 }
 
-// Entry 4 (Unified SAM Layer Pass 3): Present single RT or cross-dissolve backRT -> frontRT + interactive 3D cursor light.
 @fragment
-fn fsComposite(in: VSOut) -> @location(0) vec4f {
+fn fsLayer(in: VSOut) -> @location(0) vec4f {
+  return fsLayerMain(in);
+}
+
+@fragment
+fn fsLayerPresent(in: VSOut) -> @location(0) vec4f {
+  return ditherOut(fsLayerMain(in), in.pos.xy);
+}
+
+// Entry 4 (Unified SAM Layer Pass 3): Present single RT or cross-dissolve backRT -> frontRT + interactive 3D cursor light.
+fn fsCompositeMain(in: VSOut) -> vec4f {
   let res = u.timeParams.xy;
   let backSample = loadExactTexel(backTex, in.pos.xy);
   let frontDp = frontDepthParams();
@@ -3153,6 +3242,11 @@ fn fsComposite(in: VSOut) -> @location(0) vec4f {
     backSample.rgb, in.uv, res, u.texSizes.xy, backDepthTex, backBgTex, backNormalAoTex, frontDp, u.cam, u.camExtra.x, backPx, hasSeg, u.camera3dParams.xy
   );
   return vec4f(lit, 1.0);
+}
+
+@fragment
+fn fsComposite(in: VSOut) -> @location(0) vec4f {
+  return ditherOut(fsCompositeMain(in), in.pos.xy);
 }
 `;
 
