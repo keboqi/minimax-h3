@@ -83,6 +83,14 @@ struct ParallaxSample {
   valid: bool,
 };
 
+struct ParallaxHit {
+  tuv: vec2f,
+  bgUv: vec2f,
+  inside: f32,
+  disocc: f32,
+  dBg: f32,
+};
+
 struct SceneResult {
   color: vec4f,
   px: ParallaxSample,
@@ -95,6 +103,8 @@ struct SceneResult {
 @group(0) @binding(4) var backDepthTex: texture_2d<f32>;
 @group(0) @binding(5) var frontDepthTex: texture_2d<f32>;
 @group(0) @binding(6) var maskTex: texture_2d<f32>;
+@group(0) @binding(7) var backBgTex: texture_2d<f32>;
+@group(0) @binding(8) var frontBgTex: texture_2d<f32>;
 
 struct VSOut {
   @builtin(position) pos: vec4f,
@@ -404,33 +414,34 @@ fn containUv(uv: vec2f, res: vec2f, texSize: vec2f) -> vec3f {
   return vec3f(mirrorClampUv(raw.xy), raw.z);
 }
 
-// Front-to-back 16-step linear + 5-step binary-refinement heightfield ray-march for crisp, rigid 2.5D parallax
-// with exact disocclusion cliff detection and clean-background sampling.
+// Front-to-back 24-step linear + 5-step binary-refinement heightfield ray-march for crisp, rigid 2.5D parallax
+// paired with smooth disocclusion detection and perspective-correct clean-background plane projection.
 fn parallaxContainUv(
   camUv: vec2f,
   res: vec2f,
   texSize: vec2f,
   depthTex: texture_2d<f32>,
+  bgTex: texture_2d<f32>,
   dp: DepthParams,
   cam: vec4f
-) -> vec3f {
+) -> ParallaxHit {
   let rawBase = containUvRaw(camUv, res, texSize);
   let insideOverscan = select(0.0, 1.0, rawBase.x >= -0.055 && rawBase.x <= 1.055 && rawBase.y >= -0.055 && rawBase.y <= 1.055);
   let baseUv = mirrorClampUv(rawBase.xy);
   let strength = dp.depthStrength * dp.parallaxScale;
   if (dp.hasDepth <= 0.5 || strength <= 0.01 || insideOverscan <= 0.5) {
-    return vec3f(baseUv, rawBase.z);
+    return ParallaxHit(baseUv, baseUv, rawBase.z, 0.0, 0.0);
   }
-  let ptrPan = u.pointerExtra.xy * 0.015;
-  let panVec = -cam.xy * 0.54 + ptrPan;
+  let ptrPan = u.pointerExtra.xy * 0.014;
+  let panVec = -cam.xy * 0.50 + ptrPan;
   let dolly = cam.z - 1.0;
-  let radial = (baseUv - dp.subjectUv) * (dolly * 0.28);
+  let radial = (baseUv - dp.subjectUv) * (dolly * 0.26);
   var viewShift = (panVec - radial) * strength;
   let shiftLen = length(viewShift);
   if (shiftLen <= 0.0003) {
-    return vec3f(baseUv, rawBase.z);
+    return ParallaxHit(baseUv, baseUv, rawBase.z, 0.0, 0.0);
   }
-  let maxShift = 0.0165 * strength;
+  let maxShift = 0.0145 * strength;
   if (shiftLen > maxShift) {
     viewShift = viewShift * (maxShift / shiftLen);
   }
@@ -440,7 +451,7 @@ fn parallaxContainUv(
   let invSpan = max(1e-4, dp.invMax - dp.invMin);
   let dPivot = clamp((1.0 / max(dp.subjectZ, 0.25) - dp.invMin) / invSpan, 0.08, 0.92);
 
-  // March front-to-back from d = 1.0 (near) down to d = 0.0 (far).
+  // March front-to-back from d = 1.0 (near) down to d = 0.0 (far) with sub-pixel resolution.
   var prevD = 1.0;
   var prevUv = mirrorClampUv(baseUv + viewShift * (1.0 - dPivot));
   var hit = decodeNormInvDepthFast(depthTex, prevUv, dDims) >= prevD;
@@ -448,8 +459,8 @@ fn parallaxContainUv(
   var loD = 0.0;
 
   if (!hit) {
-    for (var s: i32 = 1; s <= 16; s++) {
-      let curD = 1.0 - f32(s) * (1.0 / 16.0);
+    for (var s: i32 = 1; s <= 24; s++) {
+      let curD = 1.0 - f32(s) * (1.0 / 24.0);
       let curUv = mirrorClampUv(baseUv + viewShift * (curD - dPivot));
       if (decodeNormInvDepthFast(depthTex, curUv, dDims) >= curD) {
         hit = true;
@@ -479,37 +490,82 @@ fn parallaxContainUv(
   }
   let pUv = mirrorClampUv(baseUv + viewShift * (finalD - dPivot));
 
-  // Detect disoccluded side-wall / silhouette-ramp hits (including smooth 2-5px Depth Pro 2 edge ramps).
+  // Detect disoccluded side-walls, stretched ramps, and retreating silhouette fringes smoothly with zero speckles.
   let rayDir = viewShift / max(1e-6, clampedLen);
   let texel = vec2f(1.0) / max(vec2f(64.0), texSize);
   let texelStep = length(rayDir * texel);
-  let probe1 = rayDir * max(texelStep * 3.5, clampedLen * 0.20);
-  let probe2 = probe1 * 2.0;
-  let dBg = min(
-    decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + probe1), dDims),
-    decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + probe2), dDims)
+  let p1 = rayDir * max(texelStep * 1.5, clampedLen * 0.08);
+  let p2 = rayDir * max(texelStep * 3.5, clampedLen * 0.22);
+  let p3 = rayDir * max(texelStep * 5.5, clampedLen * 0.34);
+  let dHit = decodeNormInvDepthFast(depthTex, pUv, dDims);
+  let dBeforeNear = min(
+    decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + p1), dDims),
+    decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + p2), dDims)
   );
-  let dFg = max(
-    decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - probe1), dDims),
-    decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - probe2), dDims)
+  let dBefore = min(dBeforeNear, decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + p3), dDims));
+  let dAfter = max(
+    dHit,
+    max(
+      decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - p1), dDims),
+      decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - p2), dDims)
+    )
   );
-  let cliffHeight = dFg - dBg;
-  if (cliffHeight > 0.09 && (dFg - finalD) > 0.024 && (finalD - dBg) > 0.020) {
-    let stride = rayDir * max(texelStep * 2.2, clampedLen * 0.16);
-    var cleanUv = mirrorClampUv(pUv + probe2);
-    for (var k: i32 = 1; k <= 6; k++) {
-      let testUv = mirrorClampUv(pUv + stride * f32(k));
-      if (decodeNormInvDepthFast(depthTex, testUv, dDims) <= dBg + 0.045) {
-        cleanUv = testUv;
-        break;
+  let cliff = dAfter - dBefore;
+  let gapOpenPx = (clampedLen * max(0.0, cliff)) / max(1e-6, texelStep);
+  let motionActive = smoothstep(0.45, 1.8, gapOpenPx);
+
+  // 1) Direct cliff / stretched side-wall hit & immediate retreating-edge transition:
+  //    stays at 1.0 all the way through the bottom of the cliff so dark foreground edges never speckle onto background.
+  let cliffW = smoothstep(0.055, 0.115, cliff);
+  let belowFg = smoothstep(0.004, 0.026, dAfter - finalD);
+  let wallDisocc = cliffW * belowFg * motionActive;
+
+  // 2) Retreating-silhouette halo feather (3-6px outside a disoccluding edge): smoothly crossfade into clean
+  //    inpainted background so wispy backlit hair or anti-aliased edge halos never stay detached on the background.
+  let f1 = rayDir * (texelStep * 2.2);
+  let f2 = rayDir * (texelStep * 4.5);
+  let f3 = rayDir * (texelStep * 6.5);
+  let dAheadNear = max(
+    decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - f1), dDims),
+    decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - f2), dDims)
+  );
+  let dAhead = max(dAheadNear, decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - f3), dDims));
+  let aheadJump = dAhead - finalD;
+  let aheadGapPx = (clampedLen * max(0.0, aheadJump)) / max(1e-6, texelStep);
+  // Stronger near the cliff (f1/f2), softer fade at outer halo (f3) for a seamless blend.
+  let nearHalo = smoothstep(0.065, 0.13, dAheadNear - finalD);
+  let farHalo = smoothstep(0.085, 0.16, aheadJump) * 0.65;
+  let fringeDisocc = max(nearHalo, farHalo) * smoothstep(1.2, 3.8, aheadGapPx);
+
+  let disocc = clamp(max(wallDisocc, fringeDisocc), 0.0, 1.0);
+
+  var dBg = dBeforeNear;
+  var bgUv = pUv;
+  if (disocc > 0.001) {
+    let bgInfo = textureSampleLevel(bgTex, texSampler, pUv, 0.0);
+    if (bgInfo.a > 0.003) {
+      let dBgTex = clamp((bgInfo.a * 255.0 - 1.0) * (1.0 / 254.0), 0.0, 1.0);
+      dBg = select(dBeforeNear, dBgTex, dBgTex < finalD + 0.03);
+      bgUv = mirrorClampUv(baseUv + viewShift * (dBg - dPivot));
+    } else {
+      // Fallback when clean background layer is unavailable: reflect smoothly into clean background at 1:1 scale.
+      let stride = rayDir * max(texelStep * 2.0, clampedLen * 0.14);
+      var cleanEdge = mirrorClampUv(pUv + p2);
+      for (var k: i32 = 1; k <= 6; k++) {
+        let testUv = mirrorClampUv(pUv + stride * f32(k));
+        if (decodeNormInvDepthFast(depthTex, testUv, dDims) <= dBefore + 0.04) {
+          cleanEdge = testUv;
+          break;
+        }
       }
+      let planeUv = baseUv + viewShift * (dBefore - dPivot);
+      let gapDist = max(0.0, dot(planeUv - cleanEdge, -rayDir));
+      bgUv = mirrorClampUv(cleanEdge + rayDir * (texelStep * 2.5 + gapDist));
+      dBg = dBefore;
     }
-    let wallFrac = clamp((finalD - dBg) / max(0.12, cliffHeight), 0.0, 1.0);
-    let flow = rayDir * texelStep * (2.6 + (1.0 - wallFrac) * 2.4);
-    return vec3f(mirrorClampUv(cleanUv + flow), rawBase.z);
   }
 
-  return vec3f(pUv, rawBase.z);
+  return ParallaxHit(pUv, bgUv, rawBase.z, disocc, dBg);
 }
 
 fn resolveParallaxSample(
@@ -517,18 +573,25 @@ fn resolveParallaxSample(
   res: vec2f,
   texSize: vec2f,
   depthTex: texture_2d<f32>,
+  bgTex: texture_2d<f32>,
   dp: DepthParams,
   cam: vec4f
 ) -> ParallaxSample {
-  let dMap = parallaxContainUv(worldUv, res, texSize, depthTex, dp, cam);
+  let hit = parallaxContainUv(worldUv, res, texSize, depthTex, bgTex, dp, cam);
+  let effUv = mix(hit.tuv, hit.bgUv, step(0.5, hit.disocc));
   var zScene = dp.subjectZ;
   var skyScene = 0.0;
-  if (dMap.z > 0.5 && dp.hasDepth > 0.5 && dp.depthStrength > 0.01) {
-    let info = sampleDepthInfo(depthTex, dMap.xy, dp);
+  if (hit.inside > 0.5 && dp.hasDepth > 0.5 && dp.depthStrength > 0.01) {
+    let info = sampleDepthInfo(depthTex, hit.tuv, dp);
     zScene = info.x;
     skyScene = info.w;
+    if (hit.disocc > 0.001) {
+      let invSpan = max(1e-4, dp.invMax - dp.invMin);
+      let zBg = clamp(1.0 / max(dp.invMin + hit.dBg * invSpan, 1e-4), 0.1, 150.0);
+      zScene = mix(zScene, zBg, hit.disocc);
+    }
   }
-  return ParallaxSample(dMap.xy, dMap.z, zScene, skyScene, true);
+  return ParallaxSample(effUv, hit.inside, zScene, skyScene, true);
 }
 
 // Project a particle/fog plane at metric depth planeZ with true 3D camera + pointer parallax.
@@ -858,6 +921,7 @@ fn applyCursorLight(
   res: vec2f,
   texSize: vec2f,
   depthTex: texture_2d<f32>,
+  bgTex: texture_2d<f32>,
   dp: DepthParams,
   cam: vec4f,
   angleRad: f32,
@@ -877,7 +941,7 @@ fn applyCursorLight(
     var px = cachedPx;
     if (!px.valid) {
       let worldUv = cameraUv(screenUv, cam, angleRad, aspect, dp);
-      px = resolveParallaxSample(worldUv, res, texSize, depthTex, dp, cam);
+      px = resolveParallaxSample(worldUv, res, texSize, depthTex, bgTex, dp, cam);
     }
     if (px.inside > 0.5) {
       let dTuv = px.tuv;
@@ -928,6 +992,7 @@ fn applyCursorLight(
 fn sampleScene(
   tex: texture_2d<f32>,
   depthTex: texture_2d<f32>,
+  bgTex: texture_2d<f32>,
   texSize: vec2f,
   uv: vec2f,
   res: vec2f,
@@ -949,15 +1014,35 @@ fn sampleScene(
   let camUv = cameraUv(uv, cam, angleRad, aspect, dp);
   let dist = computeDistortion(camUv, aspect, t, cueT, lightCueT, atmo, light, cam.w, shotSeed);
   let warpedUv = camUv + dist.xy;
-  let mapped = parallaxContainUv(warpedUv, res, texSize, depthTex, dp, cam);
-  let tuv = mapped.xy;
-  let inside = select(mapped.z, frameMask, cam.z >= 0.999);
+  let mapped = parallaxContainUv(warpedUv, res, texSize, depthTex, bgTex, dp, cam);
+  let tuv = mapped.tuv;
+  let inside = select(mapped.inside, frameMask, cam.z >= 0.999);
 
   let radial = (uv - vec2f(0.5)) * dist.z;
   var rgb = textureSampleLevel(tex, texSampler, tuv, 0.0).rgb;
   if (dist.z > 0.0001) {
     rgb.r = textureSampleLevel(tex, texSampler, mirrorClampUv(tuv + radial), 0.0).r;
     rgb.b = textureSampleLevel(tex, texSampler, mirrorClampUv(tuv - radial), 0.0).b;
+  }
+
+  var useBgForDof = false;
+  if (mapped.disocc > 0.001) {
+    let bgSample = textureSampleLevel(bgTex, texSampler, mapped.bgUv, 0.0);
+    var bgRgb = bgSample.rgb;
+    if (bgSample.a > 0.003) {
+      useBgForDof = mapped.disocc > 0.5;
+      if (dist.z > 0.0001) {
+        bgRgb.r = textureSampleLevel(bgTex, texSampler, mirrorClampUv(mapped.bgUv + radial), 0.0).r;
+        bgRgb.b = textureSampleLevel(bgTex, texSampler, mirrorClampUv(mapped.bgUv - radial), 0.0).b;
+      }
+    } else {
+      bgRgb = textureSampleLevel(tex, texSampler, mapped.bgUv, 0.0).rgb;
+      if (dist.z > 0.0001) {
+        bgRgb.r = textureSampleLevel(tex, texSampler, mirrorClampUv(mapped.bgUv + radial), 0.0).r;
+        bgRgb.b = textureSampleLevel(tex, texSampler, mirrorClampUv(mapped.bgUv - radial), 0.0).b;
+      }
+    }
+    rgb = mix(rgb, bgRgb, mapped.disocc);
   }
 
   let hasDepth = dp.hasDepth > 0.5 && dp.depthStrength > 0.01;
@@ -968,6 +1053,11 @@ fn sampleScene(
     let tap = decodeDepthFastDims(depthTex, tuv, depthDims, dp);
     zCenter = tap.x;
     skyCenter = tap.y;
+    if (mapped.disocc > 0.001) {
+      let invSpan = max(1e-4, dp.invMax - dp.invMin);
+      let zBg = clamp(1.0 / max(dp.invMin + mapped.dBg * invSpan, 1e-4), 0.1, 150.0);
+      zCenter = mix(zCenter, zBg, mapped.disocc);
+    }
   }
   let dollyDofAmt = select(0.0, clamp((cam.z - 1.015) / 0.07, 0.0, 1.0) * 0.28, hasDepth);
   let opticalDof = hasDepth && (camBlur > 0.001 || rackActive > 0.5 || dp.focusZ > 0.0 || dollyDofAmt > 0.02);
@@ -982,6 +1072,7 @@ fn sampleScene(
       vec2f(-0.870, -0.170), vec2f( 0.790, -0.490), vec2f(-0.290,  0.900), vec2f(-0.520, -0.820)
     );
     var blur = vec3f(0.0);
+    let dofBaseUv = select(tuv, mapped.bgUv, useBgForDof);
     if (opticalDof) {
       let fullDof = camBlur > 0.001 || rackActive > 0.5 || dp.focusZ > 0.0;
       let blurAmt = clamp(camBlur, 0.0, 1.0);
@@ -998,9 +1089,17 @@ fn sampleScene(
       var dofSum = vec3f(0.0);
       var dofWeight = 0.0001;
       for (var i: i32 = 0; i < 16; i++) {
-        let sUv = mirrorClampUv(tuv + vogel[i] * dofRadius);
-        let tapRgb = textureSampleLevel(tex, texSampler, sUv, 0.0).rgb;
-        let tapZ = decodeDepthFastDims(depthTex, sUv, depthDims, dp).x;
+        let sUv = mirrorClampUv(dofBaseUv + vogel[i] * dofRadius);
+        var tapRgb: vec3f;
+        var tapZ: f32;
+        if (useBgForDof) {
+          let bgTap = textureSampleLevel(bgTex, texSampler, sUv, 0.0);
+          tapRgb = select(textureSampleLevel(tex, texSampler, sUv, 0.0).rgb, bgTap.rgb, bgTap.a > 0.003);
+          tapZ = zCenter;
+        } else {
+          tapRgb = textureSampleLevel(tex, texSampler, sUv, 0.0).rgb;
+          tapZ = decodeDepthFastDims(depthTex, sUv, depthDims, dp).x;
+        }
         let tapCoc = clamp(abs(1.0 / max(tapZ, 0.1) - invF) / invSpread, 0.0, 1.0);
         let tapLuma = dot(tapRgb, vec3f(0.299, 0.587, 0.114));
         let bokehBoost = 1.0 + smoothstep(0.78, 0.99, tapLuma) * coc * 0.35;
@@ -1015,7 +1114,13 @@ fn sampleScene(
     } else {
       let maxRadius = texel * (6.5 + camBlur * 16.5);
       for (var i: i32 = 0; i < 16; i++) {
-        blur += textureSampleLevel(tex, texSampler, mirrorClampUv(tuv + vogel[i] * maxRadius), 0.0).rgb;
+        let sUv = mirrorClampUv(dofBaseUv + vogel[i] * maxRadius);
+        if (useBgForDof) {
+          let bgTap = textureSampleLevel(bgTex, texSampler, sUv, 0.0);
+          blur += select(textureSampleLevel(tex, texSampler, sUv, 0.0).rgb, bgTap.rgb, bgTap.a > 0.003);
+        } else {
+          blur += textureSampleLevel(tex, texSampler, sUv, 0.0).rgb;
+        }
       }
       blur *= (1.0 / 16.0);
       if (camBlur > 0.001) {
@@ -1033,9 +1138,11 @@ fn sampleScene(
   }
 
   let undistorted = abs(dist.x) + abs(dist.y) < 1e-6;
-  // Pass zScene = 0.0 so renderLayer performs bilinear sampleDepthInfo only when an effect needs volumetric depth,
-  // while still reusing the exact ray-marched parallax UV (tuv, inside) without re-marching.
-  let px = ParallaxSample(tuv, mapped.z, 0.0, skyCenter, undistorted);
+  let effUv = mix(tuv, mapped.bgUv, step(0.5, mapped.disocc));
+  // Pass zScene = zCenter on disoccluded pixels so downstream layers use the revealed background depth,
+  // and 0.0 elsewhere so renderLayer performs bilinear sampleDepthInfo only when an effect needs volumetric depth.
+  let cachedZ = select(0.0, zCenter, mapped.disocc > 0.001);
+  let px = ParallaxSample(effUv, mapped.inside, cachedZ, skyCenter, undistorted);
   return SceneResult(vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)) * inside, inside), px);
 }
 `;
@@ -1056,6 +1163,7 @@ fn renderLayer(
   shotSeed: f32,
   hasBaseTex: bool,
   depthTex: texture_2d<f32>,
+  bgTex: texture_2d<f32>,
   texSize: vec2f,
   dp: DepthParams,
   layerAnchor: vec4f,
@@ -1091,7 +1199,7 @@ fn renderLayer(
         }
       }
     } else {
-      let px = resolveParallaxSample(worldUv, res, texSize, depthTex, dp, cam);
+      let px = resolveParallaxSample(worldUv, res, texSize, depthTex, bgTex, dp, cam);
       dTuv = px.tuv;
       dInside = px.inside;
       zScene = px.zScene;
@@ -1555,41 +1663,41 @@ fn fs(in: VSOut) -> @location(0) vec4f {
   if (texMode >= 1.5) {
     let backDp = backDepthParams();
     let backRes = sampleScene(
-      backTex, backDepthTex, u.texSizes.xy, uv, res, u.backCam, backCamAngle, backCamBlur, backRackActive,
+      backTex, backDepthTex, backBgTex, u.texSizes.xy, uv, res, u.backCam, backCamAngle, backCamBlur, backRackActive,
       backT, backCueT, backLightCueT, backAtmo, backLight, backShotSeed, backDp, true
     );
     let frontRes = sampleScene(
-      frontTex, frontDepthTex, u.texSizes.zw, uv, res, u.cam, camAngle, camBlur, rackActive,
+      frontTex, frontDepthTex, frontBgTex, u.texSizes.zw, uv, res, u.cam, camAngle, camBlur, rackActive,
       t, cueT, lightCueT, atmo, light, shotSeed, frontDp, true
     );
     let backLayer = renderLayer(
       uv, res, backT, backCueT, backLightCueT, backAtmo, backLight, u.backCam, backCamAngle,
-      backShotSeed, true, backDepthTex, u.texSizes.xy, backDp, vec4f(0.0), 0.0, false, backRes.px
+      backShotSeed, true, backDepthTex, backBgTex, u.texSizes.xy, backDp, vec4f(0.0), 0.0, false, backRes.px
     );
     let frontLayer = renderLayer(
       uv, res, t, cueT, lightCueT, atmo, light, u.cam, camAngle,
-      shotSeed, true, frontDepthTex, u.texSizes.zw, frontDp, u.layerAnchor, 0.0, false, frontRes.px
+      shotSeed, true, frontDepthTex, frontBgTex, u.texSizes.zw, frontDp, u.layerAnchor, 0.0, false, frontRes.px
     );
     let compBackRgb = applyCursorLight(
-      applyLayerToBase(backRes.color, backLayer, 1.0).rgb, uv, res, u.texSizes.xy, backDepthTex, backDp, u.backCam, backCamAngle, backRes.px
+      applyLayerToBase(backRes.color, backLayer, 1.0).rgb, uv, res, u.texSizes.xy, backDepthTex, backBgTex, backDp, u.backCam, backCamAngle, backRes.px
     );
     let compFrontRgb = applyCursorLight(
-      applyLayerToBase(frontRes.color, frontLayer, 1.0).rgb, uv, res, u.texSizes.zw, frontDepthTex, frontDp, u.cam, camAngle, frontRes.px
+      applyLayerToBase(frontRes.color, frontLayer, 1.0).rgb, uv, res, u.texSizes.zw, frontDepthTex, frontBgTex, frontDp, u.cam, camAngle, frontRes.px
     );
     return mix(vec4f(compBackRgb, 1.0), vec4f(compFrontRgb, 1.0), fadeMix);
   }
 
   if (hasBaseTex) {
     let baseRes = sampleScene(
-      backTex, backDepthTex, u.texSizes.xy, uv, res, u.cam, camAngle, camBlur, rackActive,
+      backTex, backDepthTex, backBgTex, u.texSizes.xy, uv, res, u.cam, camAngle, camBlur, rackActive,
       t, cueT, lightCueT, atmo, light, shotSeed, frontDp, true
     );
     let frontLayer = renderLayer(
       uv, res, t, cueT, lightCueT, atmo, light, u.cam, camAngle,
-      shotSeed, true, backDepthTex, u.texSizes.xy, frontDp, u.layerAnchor, 0.0, false, baseRes.px
+      shotSeed, true, backDepthTex, backBgTex, u.texSizes.xy, frontDp, u.layerAnchor, 0.0, false, baseRes.px
     );
     let litRgb = applyCursorLight(
-      applyLayerToBase(baseRes.color, frontLayer, 1.0).rgb, uv, res, u.texSizes.xy, backDepthTex, frontDp, u.cam, camAngle, baseRes.px
+      applyLayerToBase(baseRes.color, frontLayer, 1.0).rgb, uv, res, u.texSizes.xy, backDepthTex, backBgTex, frontDp, u.cam, camAngle, baseRes.px
     );
     return vec4f(litRgb, 1.0);
   }
@@ -1597,14 +1705,14 @@ fn fs(in: VSOut) -> @location(0) vec4f {
   let noPx = emptyParallax(frontDp);
   let frontLayer = renderLayer(
     uv, res, t, cueT, lightCueT, atmo, light, u.cam, camAngle,
-    shotSeed, false, backDepthTex, u.texSizes.xy, frontDp, u.layerAnchor, 0.0, false, noPx
+    shotSeed, false, backDepthTex, backBgTex, u.texSizes.xy, frontDp, u.layerAnchor, 0.0, false, noPx
   );
   let frontOverlay = flattenLayerOverlay(frontLayer);
   if (fadeMix < 1.0) {
     let backDp = backDepthParams();
     let backLayer = renderLayer(
       uv, res, backT, backCueT, backLightCueT, backAtmo, backLight, u.backCam, backCamAngle,
-      backShotSeed, false, backDepthTex, u.texSizes.xy, backDp, vec4f(0.0), 0.0, false, emptyParallax(backDp)
+      backShotSeed, false, backDepthTex, backBgTex, u.texSizes.xy, backDp, vec4f(0.0), 0.0, false, emptyParallax(backDp)
     );
     return mix(flattenLayerOverlay(backLayer), frontOverlay, fadeMix);
   }
@@ -1619,7 +1727,7 @@ fn fsBase(in: VSOut) -> @location(0) vec4f {
   let res = u.timeParams.xy;
   let t = max(0.0, u.timeParams.z);
   let base = sampleScene(
-    backTex, backDepthTex, u.texSizes.xy, in.uv, res, u.cam, u.camExtra.x, u.camExtra.y, u.cueParams.z,
+    backTex, backDepthTex, backBgTex, u.texSizes.xy, in.uv, res, u.cam, u.camExtra.x, u.camExtra.y, u.cueParams.z,
     t, max(0.0, u.cueParams.x), u.lightningParams.x, 0u, 0u, u.mixParams.y, dp, false
   ).color;
   return vec4f(base.rgb, base.a);
@@ -1641,7 +1749,7 @@ fn fsLayer(in: VSOut) -> @location(0) vec4f {
   let dst = textureSampleLevel(backTex, texSampler, in.uv, 0.0);
   let camUv = cameraUv(in.uv, u.cam, u.camExtra.x, aspect, dp);
   // Compute parallax UV and surface depth once per layer pass and share with renderLayer.
-  let px = resolveParallaxSample(camUv, res, u.texSizes.xy, backDepthTex, dp, u.cam);
+  let px = resolveParallaxSample(camUv, res, u.texSizes.xy, backDepthTex, backBgTex, dp, u.cam);
   let tuv = px.tuv;
   let inside = max(px.inside, dst.a);
 
@@ -1711,7 +1819,7 @@ fn fsLayer(in: VSOut) -> @location(0) vec4f {
 
   let lo = renderLayer(
     in.uv, res, t, cueT, lightCueT, atmo, light, u.cam, u.camExtra.x, shotSeed,
-    true, backDepthTex, u.texSizes.xy, dp, u.layerAnchor, maskMode, hasMask, px
+    true, backDepthTex, backBgTex, u.texSizes.xy, dp, u.layerAnchor, maskMode, hasMask, px
   );
   let composited = applyLayerToBase(vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)), max(inside, dst.a)), lo, weight);
   return vec4f(composited.rgb, max(composited.a, dst.a));
@@ -1727,17 +1835,357 @@ fn fsComposite(in: VSOut) -> @location(0) vec4f {
     let frontSample = textureSampleLevel(frontTex, texSampler, in.uv, 0.0);
     let backDp = backDepthParams();
     let backLit = applyCursorLight(
-      backSample.rgb, in.uv, res, u.texSizes.xy, backDepthTex, backDp, u.backCam, u.camExtra.z, emptyParallax(backDp)
+      backSample.rgb, in.uv, res, u.texSizes.xy, backDepthTex, backBgTex, backDp, u.backCam, u.camExtra.z, emptyParallax(backDp)
     );
     let frontLit = applyCursorLight(
-      frontSample.rgb, in.uv, res, u.texSizes.zw, frontDepthTex, frontDp, u.cam, u.camExtra.x, emptyParallax(frontDp)
+      frontSample.rgb, in.uv, res, u.texSizes.zw, frontDepthTex, frontBgTex, frontDp, u.cam, u.camExtra.x, emptyParallax(frontDp)
     );
     return vec4f(mix(backLit, frontLit, clamp(u.mixParams.x, 0.0, 1.0)), 1.0);
   }
   let lit = applyCursorLight(
-    backSample.rgb, in.uv, res, u.texSizes.xy, backDepthTex, frontDp, u.cam, u.camExtra.x, emptyParallax(frontDp)
+    backSample.rgb, in.uv, res, u.texSizes.xy, backDepthTex, backBgTex, frontDp, u.cam, u.camExtra.x, emptyParallax(frontDp)
   );
   return vec4f(lit, 1.0);
+}
+`;
+
+// One-time per-shot GPU prepass shaders for artifact-free 2.5D parallax:
+// 1) fsRefineDepth: Color-guided silhouette snapping so fuzzy Depth Pro 2 ramps align tightly to RGB object edges.
+// 2) fsBgSeed: Identifies clean background pixels while eroding a safety margin around foreground cliffs.
+// 3) fsBgInpaint: Multi-scale depth-respecting background propagation + harmonic relaxation behind silhouettes.
+export const WGSL_PREP = /* wgsl */ `
+struct PrepUniforms {
+  // x: stride (in target texels), y: mode (0 = fill, 1 = relax), z: reserved, w: reserved
+  params: vec4f,
+};
+
+@group(0) @binding(0) var<uniform> p: PrepUniforms;
+@group(0) @binding(1) var prepSampler: sampler;
+@group(0) @binding(2) var texA: texture_2d<f32>;
+@group(0) @binding(3) var texB: texture_2d<f32>;
+
+struct VSOut {
+  @builtin(position) pos: vec4f,
+  @location(0) uv: vec2f,
+};
+
+@vertex
+fn vsPrep(@builtin(vertex_index) idx: u32) -> VSOut {
+  var pts = array<vec2f, 3>(
+    vec2f(-1.0, -1.0),
+    vec2f( 3.0, -1.0),
+    vec2f(-1.0,  3.0)
+  );
+  let pt = pts[idx];
+  var out: VSOut;
+  out.pos = vec4f(pt, 0.0, 1.0);
+  out.uv = vec2f(pt.x * 0.5 + 0.5, 0.5 - pt.y * 0.5);
+  return out;
+}
+
+fn decodeDepthCoord(tex: texture_2d<f32>, c: vec2i, dims: vec2i) -> vec2f {
+  let px = textureLoad(tex, clamp(c, vec2i(0), dims - vec2i(1)), 0);
+  let q = round(px.r * 255.0) * 256.0 + round(px.g * 255.0);
+  return vec2f(clamp(q * (1.0 / 65535.0), 0.0, 1.0), px.b);
+}
+
+fn decodeDepthUv(tex: texture_2d<f32>, uv: vec2f, dims: vec2i) -> f32 {
+  let c = clamp(vec2i(clamp(uv, vec2f(0.0), vec2f(1.0)) * vec2f(dims)), vec2i(0), dims - vec2i(1));
+  return decodeDepthCoord(tex, c, dims).x;
+}
+
+fn encodeDepthOut(d: f32, sky: f32) -> vec4f {
+  let q = clamp(round(clamp(d, 0.0, 1.0) * 65535.0), 0.0, 65535.0);
+  let hi = floor(q * (1.0 / 256.0));
+  let lo = q - hi * 256.0;
+  return vec4f(hi * (1.0 / 255.0), lo * (1.0 / 255.0), clamp(sky, 0.0, 1.0), 1.0);
+}
+
+fn encodeBgAlpha(d: f32) -> f32 {
+  return (1.0 + clamp(round(clamp(d, 0.0, 1.0) * 254.0), 0.0, 254.0)) * (1.0 / 255.0);
+}
+
+fn decodeBgAlpha(a: f32) -> f32 {
+  return clamp((round(a * 255.0) - 1.0) * (1.0 / 254.0), 0.0, 1.0);
+}
+
+// Pass 1: Color-guided silhouette depth snapping (texA = still RGB, texB = raw RG8+sky depth).
+@fragment
+fn fsRefineDepth(in: VSOut) -> @location(0) vec4f {
+  let dims = vec2i(textureDimensions(texB));
+  let coord = clamp(vec2i(floor(in.uv * vec2f(dims))), vec2i(0), dims - vec2i(1));
+  let rawPx = textureLoad(texB, coord, 0);
+  let cTap = decodeDepthCoord(texB, coord, dims);
+  let cD = cTap.x;
+  let cSky = cTap.y;
+
+  // Tight neighborhood range check preserves smooth surfaces (faces, walls, floors) bit-exact.
+  let rTight = clamp(i32(round(f32(max(dims.x, dims.y)) / 320.0)), 2, 4);
+  var tightMin = cD;
+  var tightMax = cD;
+  var tightOffsets = array<vec2i, 8>(
+    vec2i(rTight, 0), vec2i(-rTight, 0), vec2i(0, rTight), vec2i(0, -rTight),
+    vec2i(rTight, rTight), vec2i(-rTight, rTight), vec2i(rTight, -rTight), vec2i(-rTight, -rTight)
+  );
+  for (var i: i32 = 0; i < 8; i++) {
+    let dN = decodeDepthCoord(texB, coord + tightOffsets[i], dims).x;
+    tightMin = min(tightMin, dN);
+    tightMax = max(tightMax, dN);
+  }
+  let tightSpan = tightMax - tightMin;
+  if (tightSpan < 0.055) {
+    return rawPx;
+  }
+
+  // Contiguous 5x5 inner window (1px stride, zero stair-stepping!) + 2 outer plateau rings covering wide Depth Pro 2 ramps.
+  let rOuter = clamp(i32(round(f32(max(dims.x, dims.y)) / 95.0)), 6, 12);
+  let rMid = max(3, rOuter / 2);
+  var ringDirs = array<vec2i, 8>(
+    vec2i(1, 0), vec2i(-1, 0), vec2i(0, 1), vec2i(0, -1),
+    vec2i(1, 1), vec2i(-1, 1), vec2i(1, -1), vec2i(-1, -1)
+  );
+
+  var winMin = tightMin;
+  var winMax = tightMax;
+  for (var dy: i32 = -2; dy <= 2; dy++) {
+    for (var dx: i32 = -2; dx <= 2; dx++) {
+      let dN = decodeDepthCoord(texB, coord + vec2i(dx, dy), dims).x;
+      winMin = min(winMin, dN);
+      winMax = max(winMax, dN);
+    }
+  }
+  for (var i: i32 = 0; i < 8; i++) {
+    let dM = decodeDepthCoord(texB, coord + ringDirs[i] * rMid, dims).x;
+    let dO = decodeDepthCoord(texB, coord + ringDirs[i] * rOuter, dims).x;
+    winMin = min(winMin, min(dM, dO));
+    winMax = max(winMax, max(dM, dO));
+  }
+  let winSpan = winMax - winMin;
+  if (winSpan < 0.06) {
+    return rawPx;
+  }
+
+  let fgThresh = winMax - 0.14 * winSpan;
+  let bgThresh = winMin + 0.14 * winSpan;
+  let invDims = vec2f(1.0) / vec2f(dims);
+  let cRgb = textureSampleLevel(texA, prepSampler, (vec2f(coord) + vec2f(0.5)) * invDims, 0.0).rgb;
+
+  var minDistFg = 1e9;
+  var bestFgD = winMax;
+  var bestFgSky = cSky;
+  var minDistBg = 1e9;
+  var bestBgD = winMin;
+  var bestBgSky = cSky;
+
+  for (var dy: i32 = -2; dy <= 2; dy++) {
+    for (var dx: i32 = -2; dx <= 2; dx++) {
+      let qCoord = clamp(coord + vec2i(dx, dy), vec2i(0), dims - vec2i(1));
+      let qTap = decodeDepthCoord(texB, qCoord, dims);
+      if (qTap.x < fgThresh && qTap.x > bgThresh) {
+        continue;
+      }
+      let qRgb = textureSampleLevel(texA, prepSampler, (vec2f(qCoord) + vec2f(0.5)) * invDims, 0.0).rgb;
+      let dc = (cRgb - qRgb) * vec3f(0.85, 1.0, 0.72);
+      let dist = length(dc) + 0.005 * length(vec2f(f32(dx), f32(dy)));
+      if (qTap.x >= fgThresh && dist < minDistFg) {
+        minDistFg = dist;
+        bestFgD = qTap.x;
+        bestFgSky = qTap.y;
+      }
+      if (qTap.x <= bgThresh && dist < minDistBg) {
+        minDistBg = dist;
+        bestBgD = qTap.x;
+        bestBgSky = qTap.y;
+      }
+    }
+  }
+  for (var i: i32 = 0; i < 8; i++) {
+    for (var ring: i32 = 0; ring < 2; ring++) {
+      let rad = select(rMid, rOuter, ring == 1);
+      let off = ringDirs[i] * rad;
+      let qCoord = clamp(coord + off, vec2i(0), dims - vec2i(1));
+      let qTap = decodeDepthCoord(texB, qCoord, dims);
+      if (qTap.x < fgThresh && qTap.x > bgThresh) {
+        continue;
+      }
+      let qRgb = textureSampleLevel(texA, prepSampler, (vec2f(qCoord) + vec2f(0.5)) * invDims, 0.0).rgb;
+      let dc = (cRgb - qRgb) * vec3f(0.85, 1.0, 0.72);
+      let dist = length(dc) + 0.005 * length(vec2f(f32(off.x), f32(off.y)));
+      if (qTap.x >= fgThresh && dist < minDistFg) {
+        minDistFg = dist;
+        bestFgD = qTap.x;
+        bestFgSky = qTap.y;
+      }
+      if (qTap.x <= bgThresh && dist < minDistBg) {
+        minDistBg = dist;
+        bestBgD = qTap.x;
+        bestBgSky = qTap.y;
+      }
+    }
+  }
+
+  if (minDistFg > 1e8 || minDistBg > 1e8) {
+    return rawPx;
+  }
+
+  let edgeStrength = smoothstep(0.055, 0.13, tightSpan);
+  let margin = (minDistBg - minDistFg) / max(0.05, minDistBg + minDistFg);
+  var outD = cD;
+  var outSky = cSky;
+  if (margin > 0.12) {
+    let w = edgeStrength * smoothstep(0.12, 0.34, margin);
+    outD = mix(cD, bestFgD, w);
+    outSky = mix(cSky, bestFgSky, w);
+  } else if (margin < -0.12) {
+    let w = edgeStrength * smoothstep(0.12, 0.34, -margin);
+    outD = mix(cD, bestBgD, w);
+    outSky = mix(cSky, bestBgSky, w);
+  }
+  return encodeDepthOut(outD, outSky);
+}
+
+// Pass 2: Seed clean background pixels (texA = still RGB, texB = refined RG8+sky depth).
+@fragment
+fn fsBgSeed(in: VSOut) -> @location(0) vec4f {
+  let uv = in.uv;
+  let dDims = vec2i(textureDimensions(texB));
+  let dTexel = vec2f(1.0) / vec2f(dDims);
+  let maxDim = f32(max(dDims.x, dDims.y));
+  let cD = decodeDepthUv(texB, uv, dDims);
+  let cRgb = textureSampleLevel(texA, prepSampler, uv, 0.0).rgb;
+
+  var dirs = array<vec2f, 8>(
+    vec2f(1.0, 0.0), vec2f(-1.0, 0.0), vec2f(0.0, 1.0), vec2f(0.0, -1.0),
+    vec2f(0.7071, 0.7071), vec2f(-0.7071, 0.7071), vec2f(0.7071, -0.7071), vec2f(-0.7071, -0.7071)
+  );
+
+  // Eroded halo radius clears wispy backlit hair / anti-aliased edge bleed outside foreground cliffs.
+  let rHalo = max(3.5, maxDim * 0.0058);
+  let rMid = max(8.0, maxDim * 0.0105);
+  let rFar = max(14.0, maxDim * 0.0185);
+
+  var nearMaxD = cD;
+  var minD = cD;
+  var bgSupport: i32 = 0;
+
+  for (var i: i32 = 0; i < 8; i++) {
+    let dir = dirs[i];
+    let dHalf = decodeDepthUv(texB, clamp(uv + dir * (rHalo * 0.5) * dTexel, vec2f(0.0), vec2f(1.0)), dDims);
+    let dHalo = decodeDepthUv(texB, clamp(uv + dir * rHalo * dTexel, vec2f(0.0), vec2f(1.0)), dDims);
+    let dMid = decodeDepthUv(texB, clamp(uv + dir * rMid * dTexel, vec2f(0.0), vec2f(1.0)), dDims);
+    let dFar = decodeDepthUv(texB, clamp(uv + dir * rFar * dTexel, vec2f(0.0), vec2f(1.0)), dDims);
+    nearMaxD = max(nearMaxD, max(dHalf, dHalo));
+    minD = min(minD, min(min(dHalf, dHalo), min(dMid, dFar)));
+    if (dMid <= cD + 0.035) {
+      bgSupport += 1;
+    }
+  }
+
+  let occludesDeeper = (cD - minD) > 0.06;
+  let inFgHalo = (nearMaxD - cD) > 0.06 && bgSupport >= 2;
+  if (occludesDeeper || inFgHalo) {
+    return vec4f(0.0, 0.0, 0.0, 0.0);
+  }
+  return vec4f(cRgb, encodeBgAlpha(cD));
+}
+
+// Pass 3+: Multi-scale depth-respecting background propagation & fill-only harmonic relaxation
+// (texA = current bgPing RGBA, texB = refined RG8+sky depth).
+@fragment
+fn fsBgInpaint(in: VSOut) -> @location(0) vec4f {
+  let bgDims = vec2i(textureDimensions(texA));
+  let dDims = vec2i(textureDimensions(texB));
+  let coord = clamp(vec2i(floor(in.uv * vec2f(bgDims))), vec2i(0), bgDims - vec2i(1));
+  let cur = textureLoad(texA, coord, 0);
+  let uv = (vec2f(coord) + vec2f(0.5)) / vec2f(bgDims);
+  let dOrig = decodeDepthUv(texB, uv, dDims);
+  let s = max(1, i32(round(p.params.x)));
+
+  var offsets = array<vec2i, 8>(
+    vec2i(s, 0), vec2i(-s, 0), vec2i(0, s), vec2i(0, -s),
+    vec2i(s, s), vec2i(-s, s), vec2i(s, -s), vec2i(-s, -s)
+  );
+  var dirWeights = array<f32, 8>(1.0, 1.0, 1.0, 1.0, 0.65, 0.65, 0.65, 0.65);
+
+  // Relax pass: gently smooth only filled/halo pixels using same-layer clean background neighbors.
+  if (p.params.y >= 0.5) {
+    if (cur.a <= 0.002) {
+      return cur;
+    }
+    let curD = decodeBgAlpha(cur.a);
+    let rCheck = vec2f(2.0) / vec2f(bgDims);
+    var maxNearOrig = dOrig;
+    maxNearOrig = max(maxNearOrig, decodeDepthUv(texB, clamp(uv + vec2f(rCheck.x, 0.0), vec2f(0.0), vec2f(1.0)), dDims));
+    maxNearOrig = max(maxNearOrig, decodeDepthUv(texB, clamp(uv - vec2f(rCheck.x, 0.0), vec2f(0.0), vec2f(1.0)), dDims));
+    maxNearOrig = max(maxNearOrig, decodeDepthUv(texB, clamp(uv + vec2f(0.0, rCheck.y), vec2f(0.0), vec2f(1.0)), dDims));
+    maxNearOrig = max(maxNearOrig, decodeDepthUv(texB, clamp(uv - vec2f(0.0, rCheck.y), vec2f(0.0), vec2f(1.0)), dDims));
+    if ((dOrig - curD) < 0.03 && (maxNearOrig - curD) < 0.055) {
+      return cur;
+    }
+    var rgbSum = cur.rgb * 1.5;
+    var dSum = curD * 1.5;
+    var wSum = 1.5;
+    for (var i: i32 = 0; i < 8; i++) {
+      let n = textureLoad(texA, clamp(coord + offsets[i], vec2i(0), bgDims - vec2i(1)), 0);
+      if (n.a > 0.002) {
+        let nD = decodeBgAlpha(n.a);
+        if (abs(nD - curD) < 0.065) {
+          let w = dirWeights[i];
+          rgbSum += n.rgb * w;
+          dSum += nD * w;
+          wSum += w;
+        }
+      }
+    }
+    return vec4f(rgbSum / wSum, encodeBgAlpha(dSum / wSum));
+  }
+
+  // Fill pass: never overwrite already valid clean background.
+  if (cur.a > 0.002) {
+    return cur;
+  }
+
+  var minDeeperD = 2.0;
+  var minAnyD = 2.0;
+  for (var i: i32 = 0; i < 8; i++) {
+    let n = textureLoad(texA, clamp(coord + offsets[i], vec2i(0), bgDims - vec2i(1)), 0);
+    if (n.a > 0.002) {
+      let nD = decodeBgAlpha(n.a);
+      if (nD < dOrig - 0.035) {
+        minDeeperD = min(minDeeperD, nD);
+      }
+      if (nD <= dOrig + 0.04) {
+        minAnyD = min(minAnyD, nD);
+      }
+    }
+  }
+
+  let useDeeper = minDeeperD <= 1.5;
+  let targetMin = select(minAnyD, minDeeperD, useDeeper);
+  if (targetMin > 1.5) {
+    return cur;
+  }
+
+  var rgbSum = vec3f(0.0);
+  var dSum = 0.0;
+  var wSum = 0.0;
+  for (var i: i32 = 0; i < 8; i++) {
+    let n = textureLoad(texA, clamp(coord + offsets[i], vec2i(0), bgDims - vec2i(1)), 0);
+    if (n.a > 0.002) {
+      let nD = decodeBgAlpha(n.a);
+      let ok = select(nD <= dOrig + 0.04, nD < dOrig - 0.035, useDeeper);
+      if (ok) {
+        let w = dirWeights[i] * exp(-max(0.0, nD - targetMin) * 14.0);
+        rgbSum += n.rgb * w;
+        dSum += nD * w;
+        wSum += w;
+      }
+    }
+  }
+  if (wSum <= 0.0) {
+    return cur;
+  }
+  return vec4f(rgbSum / wSum, encodeBgAlpha(dSum / wSum));
 }
 `;
 

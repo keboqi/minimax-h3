@@ -810,11 +810,17 @@ test("colorizeDepthRgba LUT maps endpoints and intermediate depths monotonically
 });
 
 test("WebGPU shader module exposes optimized parallax and normal sharing helpers", async () => {
-  const {WGSL} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {WGSL, WGSL_PREP} = await import("../h3_ui/drama3/page/effects_shaders.js");
   const {camMoves, pointerEngaged} = await import("../h3_ui/drama3/page/effects_webgpu.js");
   assert.ok(WGSL.includes("struct ParallaxSample"));
+  assert.ok(WGSL.includes("struct ParallaxHit"));
+  assert.ok(WGSL.includes("backBgTex"));
+  assert.ok(WGSL.includes("frontBgTex"));
   assert.ok(WGSL.includes("fn decodeNormInvDepthFast("));
   assert.ok(WGSL.includes("fn fbm3("));
+  assert.ok(WGSL_PREP.includes("fn fsRefineDepth("));
+  assert.ok(WGSL_PREP.includes("fn fsBgSeed("));
+  assert.ok(WGSL_PREP.includes("fn fsBgInpaint("));
   assert.equal(camMoves({tx: 0, ty: 0, scale: 1, shake: 0, angle: 0, blur: 0}), false);
   assert.equal(camMoves({tx: 0, ty: 0, scale: 1.05, shake: 0, angle: 0, blur: 0}), true);
   assert.equal(camMoves(null, ["rack_focus"]), true);

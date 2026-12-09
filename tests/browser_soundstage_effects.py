@@ -322,6 +322,50 @@ def check_webgpu_depth_and_layers(page):
     )
     assert dark_edge_pixels <= 4, f"expected crisp non-smeared silhouette edge, found {dark_edge_pixels} dark edge pixels"
 
+    # 9) Wide 10px Depth Pro 2 ramp + wispy foreground fringe over a bright warm background
+    #    inpaints clean background into the disoccluded gap without image sticking.
+    hair_img = Image.new("RGB", (320, 180), (245, 205, 95))
+    hair_px = hair_img.load()
+    hair_depth = Image.new("RGB", (320, 180))
+    hair_dpx = hair_depth.load()
+    for y in range(180):
+        for x in range(320):
+            if x >= 170:
+                hair_px[x, y] = (34, 24, 20)  # dark foreground subject on right
+            elif x >= 166:
+                hair_px[x, y] = (110, 82, 48)  # semi-transparent wispy fringe extending past core silhouette
+            if x >= 176:
+                q = near_q
+            elif x <= 166:
+                q = far_q
+            else:
+                q = int(near_q * ((x - 166) / 10.0))
+            hair_dpx[x, y] = ((q >> 8) & 0xFF, q & 0xFF, 0)
+    assert page.evaluate("""async ({hairUrl, hairDepthUrl, meta}) => {
+      const load = (src) => new Promise((ok, bad) => {
+        const img = new Image(); img.onload = () => ok(img); img.onerror = bad; img.src = src;
+      });
+      const [hairStill, hairDepth] = await Promise.all([load(hairUrl), load(hairDepthUrl)]);
+      const {renderWebGPU} = await import('/soundstage/effects_webgpu.js');
+      const p = window.__depthProbe;
+      return renderWebGPU(p.host, 0, 0, 1.0, 160, 90, {
+        stillBack: hairStill, depthImage: hairDepth, depthMeta: meta,
+        cam: {tx: 3.0, ty: 0, scale: 1.08, shake: 0, angle: 0, blur: 0},
+        pointer: {u: 0.1, v: 0.5, active: 1, mode: 0, parallaxX: -1.0, parallaxY: 0, depthZ: 2.0},
+      });
+    }""", {"hairUrl": _to_data_url(hair_img), "hairDepthUrl": _to_data_url(hair_depth), "meta": depth_meta})
+    hair_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    hw, hh = hair_frame.size
+    hy = hh // 2
+    # Locate the shifted dark subject edge and ensure the disoccluded strip immediately left of it stays clean warm gold.
+    fg_start = next((x for x in range(hw // 3, hw) if sum(hair_frame.getpixel((x, hy))) / 3 < 70), hw)
+    assert hw // 2 <= fg_start < hw - 10, f"expected shifted foreground subject, got fg_start={fg_start}"
+    stuck_fringe_pixels = sum(
+        1 for x in range(max(0, fg_start - 12), max(0, fg_start - 2))
+        if hair_frame.getpixel((x, hy))[0] < 180 or hair_frame.getpixel((x, hy))[1] < 140
+    )
+    assert stuck_fringe_pixels == 0, f"expected clean inpainted background left of silhouette, found {stuck_fringe_pixels} stuck pixels"
+
     page.evaluate("""() => {
       delete window.__depthProbe;
       document.getElementById('depth-probe')?.remove();
