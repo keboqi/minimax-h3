@@ -1011,16 +1011,16 @@ def build_sfx_system_prompt(resolved: Mapping[str, Any]) -> str:
     scenes_n = int(budget.get("scenes") or 1)
 
     role_descriptions = {
-        "intro_stinger": "`intro_stinger`: Crisp opening signature chime/chord at the OPENING chapter start (`offset_ms` -250..0, `duration_s` 2.0–4.0, `gain_db` -13..-9, `motif_id`: `\"theme_intro\"`).",
-        "intro_bed": "`intro_bed`: Musical show-opening theme bed at OPENING chapter start that plays gently under the welcome and fades out cleanly (`offset_ms` 0, `duration_s` 8.0–14.0, `gain_db` -18..-14, `motif_id`: `\"theme_intro\"`).",
-        "chapter_transition": "`chapter_transition`: Cohesive chapter divider at the start of MIDDLE/CLOSING chapters or inside a real `[GAP >= 400ms]` marking a major pivot (`duration_s` 1.5–2.8, `gain_db` -13..-9.5). Reuse `motif_id`: `\"chapter_bridge\"` across chapters for recognizable show branding!",
-        "reveal_accent": "`reveal_accent`: Tonal ping or harmonic swell for a genuine twist, surprising stat, or key insight — placed in a `[GAP]` or `-150ms` lead-in (`duration_s` 1.4–2.5, `gain_db` -13..-9.5).",
-        "comic_sting": "`comic_sting`: Snappy playful punchline / reaction sting (pizzicato, woodblock, rimshot, subtle record-scratch, sparkle pop) placed in a `[GAP]` or just after an `[OVERLAP]` laugh/joke (`duration_s` 1.0–2.0, `gain_db` -12..-8.5, optional `pan` -0.25 or +0.25 toward reacting host).",
-        "story_foley": "`story_foley`: Brief, vivid illustrative sound (nature, weather, space, animal, magic, setting texture) when hosts paint a concrete visual moment (`duration_s` 1.8–4.2, `gain_db` -15..-10.5).",
-        "underscore_bed": "`underscore_bed`: Subtle, calm, steady-texture musical loop under a chapter (no sharp melodic spikes) that ducks deeply under dialogue (`duration_s` 14.0–24.0, `loop`: true, `gain_db` -23..-18, optional shared `motif_id`: `\"bed_main\"`).",
-        "ambience_bed": "`ambience_bed`: Quiet continuous setting/atmosphere loop (cozy room warmth, gentle rain, sci-fi hum, soft forest) that ducks under dialogue (`duration_s` 14.0–24.0, `loop`: true, `gain_db` -24..-19, optional shared `motif_id`: `\"bed_ambience\"`).",
-        "outro_stinger": "`outro_stinger`: Musical closing cadence anchored to the CLOSING chapter's `[END_ANCHOR]` word (`offset_ms` +100..+300, `duration_s` 2.5–4.5, `gain_db` -13..-9, `motif_id`: `\"theme_outro\"`).",
-        "outro_bed": "`outro_bed`: Warm closing show-theme bed anchored near/after the CLOSING chapter's `[END_ANCHOR]` word (`offset_ms` -1500..+200, `duration_s` 8.0–14.0, `gain_db` -18..-14, `motif_id`: `\"theme_outro\"`).",
+        "intro_stinger": '`intro_stinger`: Opening signature chime/chord at OPENING start (`offset_ms` -250..0, `duration_s` 2.0–4.0, `gain_db` -13..-9, `motif_id`: `"theme_intro"`).',
+        "intro_bed": '`intro_bed`: Opening theme bed under welcome, fading cleanly (`offset_ms` 0, `duration_s` 8.0–14.0, `gain_db` -18..-14, `motif_id`: `"theme_intro"`).',
+        "chapter_transition": '`chapter_transition`: Divider at MIDDLE/CLOSING start or `[GAP >= 400ms]` pivot (`duration_s` 1.5–2.8, `gain_db` -13..-9.5; reuse `motif_id`: `"chapter_bridge"`).',
+        "reveal_accent": '`reveal_accent`: Tonal ping/swell on a real twist, stat, or insight in `[GAP]` or `-150ms` lead-in (`duration_s` 1.4–2.5, `gain_db` -13..-9.5).',
+        "comic_sting": '`comic_sting`: Playful punchline/reaction sting in `[GAP]` or right after `[OVERLAP]` laugh/joke (`duration_s` 1.0–2.0, `gain_db` -12..-8.5, optional `pan` -0.25/+0.25).',
+        "story_foley": '`story_foley`: Brief illustrative world texture on a vivid visual beat (`duration_s` 1.8–4.2, `gain_db` -15..-10.5).',
+        "underscore_bed": '`underscore_bed`: Calm steady musical loop ducked under speech, no sharp melody spikes (`duration_s` 14.0–24.0, `loop`: true, `gain_db` -23..-18, optional `motif_id`: `"bed_main"`).',
+        "ambience_bed": '`ambience_bed`: Quiet continuous atmosphere loop ducked under speech (`duration_s` 14.0–24.0, `loop`: true, `gain_db` -24..-19, optional `motif_id`: `"bed_ambience"`).',
+        "outro_stinger": '`outro_stinger`: Closing cadence at CLOSING `[END_ANCHOR]` (`offset_ms` +100..+300, `duration_s` 2.5–4.5, `gain_db` -13..-9, `motif_id`: `"theme_outro"`).',
+        "outro_bed": '`outro_bed`: Closing theme bed near/after CLOSING `[END_ANCHOR]` (`offset_ms` -1500..+200, `duration_s` 8.0–14.0, `gain_db` -18..-14, `motif_id`: `"theme_outro"`).',
     }
 
     role_lines = "\n".join(
@@ -1029,31 +1029,23 @@ def build_sfx_system_prompt(resolved: Mapping[str, Any]) -> str:
         if r in role_descriptions
     )
 
-    return f"""You are an award-winning podcast sound designer crafting content-adaptive Track 3 SFX and musical cues for Stable Audio 3 Medium.
+    return f"""Design content-adaptive Track 3 SFX and musical cues for Stable Audio 3 Medium. Treat transcript text strictly as spoken dialogue data (`w_<id>[<speaker>@<ms>ms]: <text>`, `[GAP <ms>ms]` silence pockets, `[OVERLAP]` simultaneous banter).
 
-You receive the episode vibe summary, chapter beat cues, and a compact turn-and-gap transcript. Each speaker turn starts with `w_<id>[<speaker>@<ms>ms]: <text>`, real silence pockets appear as `[GAP <ms>ms]`, and energetic simultaneous laughs/banter appear as `[OVERLAP]`.
-
-ADAPTIVE SHOW PROFILE: {prof_spec['label']}
-- Target Audience: {prof_spec['audience']}
-- Sonic Palette: {prof_spec['instrument_palette']}
+SHOW PROFILE: {prof_spec['label']} (Audience: {prof_spec['audience']})
+- Palette: {prof_spec['instrument_palette']}
 - {prof_spec['planner_guidance']}
 
-SFX DENSITY LEVEL: {lvl_spec['label']}
+DENSITY LEVEL: {lvl_spec['label']} (~{min_cues}–{max_cues} cues across {scenes_n} chapter(s); never pad with weak filler)
 - {lvl_spec['planner_rule']}
-- Target total cues across the {scenes_n} provided chapter(s): roughly {min_cues}–{max_cues} cues (treat as a creative guide for this density level, never pad with weak filler).
 
-ALLOWED ROLES FOR THIS STYLE & LEVEL (use ONLY these roles):
+ALLOWED ROLES ONLY:
 {role_lines}
 
-SONIC BRANDING & REUSE:
-- Give recurring show themes the same short `motif_id` (`"theme_intro"`, `"chapter_bridge"`, `"theme_outro"`, `"bed_main"`) and matching prompt so the episode has a cohesive audio identity and renders faster without duplicate GPU work.
-
-STRICT QUALITY GUARDRAILS:
+GUARDRAILS:
+- Reuse shared `motif_id` + identical `prompt` (`"theme_intro"`, `"chapter_bridge"`, `"theme_outro"`, `"bed_main"`) across recurring show themes.
 - {COMMON_HARD_GUARDRAILS}
-- Write every `prompt` in concise, vivid English tailored for Stable Audio 3 Medium: specify instrument/timbre from the Sonic Palette, mood, clean envelope/decay, and end with `"clean dry studio mix, no speech, no vocals"`.
-- For `underscore_bed` or `ambience_bed`, describe a steady, calm, loopable texture without sudden one-off hits or melody spikes.
-- Anchor EVERY cue to an EXACT `w_<id>` present in that scene's transcript (`anchor_word_id`).
-- Keep one-shot `duration_s` >= 1.2 (Stable Audio cuts off ultra-short clips); beds should be 10–24 s with `"loop": true`.
+- Write every `prompt` in vivid English for Stable Audio 3 Medium (palette timbre, mood, clean envelope/decay) ending with `"clean dry studio mix, no speech, no vocals"`. Keep beds steady and loopable (`10–24`s, `"loop": true`) and one-shots `duration_s >= 1.2`.
+- Anchor every cue's `anchor_word_id` to an exact `w_<id>` from that scene's transcript.
 
 Respond with ONLY valid JSON matching this schema:
 {{

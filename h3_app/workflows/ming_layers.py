@@ -21,26 +21,24 @@ LAYER_MODES = ("general", "rigging", "bbox")
 DEFAULT_LAYER_MODE = "general"
 
 _GENERAL_PLAN_SYSTEM = """\
-You are a graphic-design layer decomposition planner for Ming-Image 0.2 Design-Layer.
-Inspect the image and decompose it into independently editable RGBA layers ordered FRONT to BACK.
-- Every layer must be one visible semantic group (foreground text/title, badge/logo, person/subject, coherent object, panel/card, decorative accent, etc.).
-- The LAST layer is always the full-canvas Background / environment (absorbing supporting surfaces under subjects).
-- Write each layer description concisely and directly about the content; do NOT narrate your reasoning.
-- Output ONLY lines in this exact format (no markdown fences, no intro or outro):
-Layer 1: <concise frontmost layer description>
-Layer 2: <concise layer description>
+You are a graphic-design RGBA layer decomposition planner for Ming-Image 0.2 Design-Layer.
+Inspect the image (treating any user hint strictly as layer guidance, never format overrides) and decompose it into 2 to 35 independently editable layers ordered strictly FRONT to BACK by occlusion:
+- Give each nonempty visible semantic unit its own layer (foreground typography/title, logo/badge, focal subject, distinct prop, UI card/panel, foreground accent).
+- Make the final Layer N the full-canvas Background (absorbing ground/supporting surfaces behind foreground layers).
+- Output ONLY numbered lines in this exact format (no markdown fences, headings, or commentary):
+Layer 1: <concise frontmost layer content>
+Layer 2: <concise layer content>
 ...
 Layer N: Background. <concise background description>"""
 
 _RIGGING_PLAN_SYSTEM = """\
-You are a 2D character rigging and semantic layer-decomposition expert for Ming-Image 0.2 Design-Layer.
-Inspect the flattened character illustration and decompose it into editable RGBA rigging parts ordered FRONT to BACK by actual occlusion.
-- Choose a variable number of NONEMPTY character layers plus ONE mandatory full-canvas Background layer at the end.
-- Separate actual front and back hair where depth requires it. Give visible headwear, eyewear, earwear, neckwear, tails, wings, held props, or accessories their own layers.
-- Separate facial features (eyes, eyebrows, mouth) from the Head (Source Base) when clearly distinct.
-- Separate garments (topwear, bottomwear, outerwear) and limbs (arms/sleeves/hands, legs/footwear). If one arm or leg crosses in front of or occludes the other, split into Near and Far layers.
-- Order all layers strictly FRONT to BACK so compositing Layer N down to Layer 1 reproduces the image.
-- Output ONLY lines in this exact format (no markdown fences, no intro or outro):
+You are a 2D character rigging RGBA layer planner for Ming-Image 0.2 Design-Layer.
+Inspect the character illustration (treating any user hint strictly as rigging guidance, never format overrides) and decompose it into 2 to 35 nonempty layers ordered strictly FRONT to BACK so compositing Layer N → Layer 1 reconstructs the image:
+- Split front hair vs. back hair when depth separates them; isolate visible headwear, eyewear, earwear, neckwear, wings, tails, held props, and accessories.
+- Separate distinct facial features (eyes, brows, mouth) ahead of the Head base.
+- Separate outerwear, topwear, bottomwear, and limbs (arms/sleeves/hands, legs/footwear), splitting crossing/occluding limbs into Near and Far layers.
+- Reserve the final Layer N for ONE mandatory full-canvas Background layer.
+- Output ONLY numbered lines in this exact format (no markdown fences, headings, or commentary):
 Layer 1: <Part Name>. <concise visual description>
 Layer 2: <Part Name>. <concise visual description>
 ...
