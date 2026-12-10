@@ -226,9 +226,28 @@
     { id: "AmphionLive/AmphionLive-1.0-0.6B", label: "AmphionLive-1.0 0.6B (1 GPU · ~13 GiB · lightweight)" },
   ];
   const AMPHION_CONTEXT_OPTIONS = [
-    { tokens: 8192, minutes: 10.9, label: "8K slots (~11 min · low VRAM)", supported: true },
-    { tokens: 16384, minutes: 21.8, label: "16K slots (~22 min · default + auto-continue)", supported: true },
+    { tokens: 8192, minutes: 10.9, label: "8K slots (~11 min · low VRAM)" },
+    { tokens: 16384, minutes: 21.8, label: "16K slots (~22 min · default)" },
+    { tokens: 32768, minutes: 43.7, label: "32K slots (~44 min · 4B/1.7B/0.6B native peak)" },
+    { tokens: 65536, minutes: 87.4, label: "64K slots (~1.5 hr · 9B hybrid · 96 GB peak)" },
+    { tokens: 131072, minutes: 174.8, label: "128K slots (~2.9 hr · 9B hybrid · H200 / B200)" },
+    { tokens: 262144, minutes: 349.5, label: "256K slots (~5.8 hr · 9B hybrid · B200 / B300)" },
   ];
+  const amphionModelMaxSlots = (modelId = state.project?.serving?.model_path) => {
+    const low = String(modelId || "").toLowerCase();
+    if (/(?:^|[\/_-])(4b|1\.7b|0\.6b)\b/.test(low)) return 32768;
+    return 262144;
+  };
+  const amphionGpuPeakSlots = (modelId = state.project?.serving?.model_path) => {
+    const modelCap = amphionModelMaxSlots(modelId);
+    const totalGib = Number(state.vram?.total_gib || state.boot?.vram?.total_gib || 0);
+    if (!totalGib) return Math.min(modelCap, 65536);
+    const gpuCap = totalGib >= 175 ? 262144
+      : (totalGib >= 130 ? 131072
+        : (totalGib >= 75 ? 65536
+          : (totalGib >= 40 ? 32768 : 16384)));
+    return Math.min(modelCap, gpuCap);
+  };
   const isAmphionBackend = (backend = state.project?.serving?.backend) => backend === "amphion_live";
   const supportsParallelBackend = (backend = state.project?.serving?.backend) => (
     backend === "haru_vllm" || backend === "amphion_live"
@@ -294,8 +313,9 @@
         ? defaultModelForBackend(nextBackend)
         : (prev.model_path || defaultModelForBackend(nextBackend)));
     const curCtx = Number(prev.max_model_len || (isAmphionBackend(nextBackend) ? 16384 : 32768));
+    const ampModelCap = amphionModelMaxSlots(resolvedModel);
     const nextCtx = isAmphionBackend(nextBackend)
-      ? Math.max(8192, Math.min(16384, curCtx > 16384 ? 16384 : curCtx))
+      ? Math.max(8192, Math.min(ampModelCap, curCtx))
       : curCtx;
     state.project.serving = {
       ...prev,
@@ -350,23 +370,36 @@
   const gpuPeakContextTokens = () => Number(state.vram?.max_context_tokens || state.boot?.haru_max_context_tokens || 32768);
   const allowAllContextOptions = () => !hasGpu() || hasRemoteHaru();
 
-  function syncContextWindowSelect(sel, rawTokens, { compact = false, remoteOverride = null, backendOverride = null } = {}) {
+  function syncContextWindowSelect(sel, rawTokens, { compact = false, remoteOverride = null, backendOverride = null, modelOverride = null } = {}) {
     if (!sel) return;
     const backend = backendOverride || state.project?.serving?.backend || "haru_vllm";
+    const allowAll = !hasGpu() || (remoteOverride !== null ? Boolean(remoteOverride) : hasRemoteHaru());
     if (isAmphionBackend(backend)) {
-      const cur = Math.max(8192, Math.min(16384, Number(rawTokens || 16384)));
-      const opts = AMPHION_CONTEXT_OPTIONS.map((o) => ({ ...o, supported: true }));
-      if (!opts.some((o) => Number(o.tokens) === cur)) {
-        opts.unshift({ tokens: cur, label: `${formatCtxK(cur)} slots`, supported: true });
+      const modelId = modelOverride || state.project?.serving?.model_path || "AmphionLive/AmphionLive-1.0-9B";
+      const modelCap = amphionModelMaxSlots(modelId);
+      const peak = allowAll ? modelCap : amphionGpuPeakSlots(modelId);
+      const cur = Number(rawTokens || 16384);
+      const effective = Math.max(8192, Math.min(allowAll ? modelCap : peak, cur));
+      const opts = AMPHION_CONTEXT_OPTIONS
+        .filter((o) => o.tokens <= modelCap)
+        .map((o) => ({ ...o, supported: allowAll ? true : Boolean(o.tokens <= peak) }));
+      if (!opts.some((o) => Number(o.tokens) === effective)) {
+        opts.unshift({ tokens: effective, label: `${formatCtxK(effective)} slots`, supported: true });
       }
       sel.replaceChildren?.(...opts.map((o) => {
-        const label = compact ? `Ctx ${formatCtxK(o.tokens)}` : o.label;
-        return h("option", { value: String(o.tokens), selected: Number(o.tokens) === cur, text: label });
+        const label = compact
+          ? `Ctx ${formatCtxK(o.tokens)}${o.supported ? "" : " (locked)"}`
+          : (o.supported ? o.label : `${o.label} [GPU limit]`);
+        return h("option", {
+          value: String(o.tokens),
+          selected: Number(o.tokens) === effective,
+          disabled: !o.supported,
+          text: label,
+        });
       }));
-      sel.value = String(cur);
+      sel.value = String(effective);
       return;
     }
-    const allowAll = !hasGpu() || (remoteOverride !== null ? Boolean(remoteOverride) : hasRemoteHaru());
     const peak = gpuPeakContextTokens();
     const cur = Number(rawTokens || 32768);
     const effective = allowAll ? cur : Math.min(cur, peak);
@@ -403,17 +436,24 @@
     }));
   }
 
-  function updateContextWindowHint(rawTokens, { remoteOverride = null, backendOverride = null } = {}) {
+  function updateContextWindowHint(rawTokens, { remoteOverride = null, backendOverride = null, modelOverride = null } = {}) {
     const hint = $("serving-context-hint");
     if (!hint) return;
     const backend = backendOverride || state.project?.serving?.backend || "haru_vllm";
+    const isRemote = remoteOverride !== null ? Boolean(remoteOverride) : hasRemoteHaru();
     if (isAmphionBackend(backend)) {
-      hint.textContent = "AmphionLive Thinker cache (--max-slots: 8K–16K) with automatic long-session continuation.";
+      const modelId = modelOverride || $("serving-model")?.value || state.project?.serving?.model_path || "AmphionLive/AmphionLive-1.0-9B";
+      const modelCap = amphionModelMaxSlots(modelId);
+      const peak = amphionGpuPeakSlots(modelId);
+      if (isRemote || !hasGpu()) {
+        hint.textContent = `AmphionLive Thinker cache (--max-slots up to ${formatCtxK(modelCap)} native, plus automatic continuation).`;
+      } else {
+        hint.textContent = `AmphionLive Thinker cache: peak ${formatCtxK(peak)} on this GPU (model native max ${formatCtxK(modelCap)}).`;
+      }
       return;
     }
     const peak = gpuPeakContextTokens();
     const cur = Number(rawTokens || 32768);
-    const isRemote = remoteOverride !== null ? Boolean(remoteOverride) : hasRemoteHaru();
     if (!hasGpu()) {
       hint.textContent = "Workshop CPU mode · Studio GPU enforces its peak at launch (96 GB: 32K, H200: 128K, B200/B300: 256K).";
       return;
@@ -461,9 +501,10 @@
       }
     }
     const remote = Boolean(($("serving-url")?.value || "").trim());
-    const curCtx = Number($("serving-context-window")?.value || (amp ? 16384 : 32768));
-    syncContextWindowSelect($("serving-context-window"), curCtx, { remoteOverride: remote, backendOverride: backend });
-    updateContextWindowHint(curCtx, { remoteOverride: remote, backendOverride: backend });
+    const curModel = modelInput?.value || state.project?.serving?.model_path || defaultModelForBackend(backend);
+    const curCtx = Number($("serving-context-window")?.value || state.project?.serving?.max_model_len || (amp ? 16384 : 32768));
+    syncContextWindowSelect($("serving-context-window"), curCtx, { remoteOverride: remote, backendOverride: backend, modelOverride: curModel });
+    updateContextWindowHint(curCtx, { remoteOverride: remote, backendOverride: backend, modelOverride: curModel });
   }
   const canRunHaru = () => hasGpu() || hasRemoteHaru();
   const isJobActive = () => Boolean(state.activeRun?.active);
@@ -1594,14 +1635,16 @@
     if (evictAlignBtn) evictAlignBtn.textContent = `Evict ${engineDisplayName(activeBackend)} & Align`;
     const ctxSel = $("render-context-select");
     if (ctxSel) {
+      const curModel = state.project.serving?.model_path || defaultModelForBackend(activeBackend);
       syncContextWindowSelect(ctxSel, state.project.serving?.max_model_len || (isAmphionBackend(activeBackend) ? 16384 : 32768), {
         compact: true,
         backendOverride: activeBackend,
+        modelOverride: curModel,
       });
       ctxSel.disabled = !supportsParallelBackend(activeBackend);
-      const peak = gpuPeakContextTokens();
+      const peak = isAmphionBackend(activeBackend) ? amphionGpuPeakSlots(curModel) : gpuPeakContextTokens();
       ctxSel.title = isAmphionBackend(activeBackend)
-        ? "AmphionLive Thinker cache (--max-slots: 8K–16K)"
+        ? `AmphionLive Thinker cache (--max-slots up to ${formatCtxK(amphionModelMaxSlots(curModel))} native; peak ${formatCtxK(peak)} on this GPU)`
         : (allowAllContextOptions()
           ? "Haru context window (max_model_len)"
           : `Haru context window (peaked at ${formatCtxK(peak)} on this GPU; H200: 128K, B200/B300: 256K)`);
@@ -3417,6 +3460,12 @@
     } else {
       state.project.serving.model_path = chosenModel;
       $("serving-model").value = chosenModel;
+      if (isAmphionBackend(nextBackend)) {
+        const cap = amphionModelMaxSlots(chosenModel);
+        if (Number(state.project.serving.max_model_len || 16384) > cap) {
+          state.project.serving.max_model_len = cap;
+        }
+      }
     }
     await persistProject({ serving: state.project.serving });
     toast(`Switched ${engineDisplayName()} model to ${chosenModel}.`);

@@ -58,8 +58,21 @@ AMPHION_VOICE_MIN_S = 1.5
 AMPHION_VOICE_MAX_S = 10.0  # safely under AmphionLive's 12 s voice_clone limit and gateway payload cap
 AMPHION_VOICE_MIN_RMS = 0.008  # safely above voice_clone.py's 0.005 silence floor
 AMPHION_MAX_INSTRUCTIONS_CHARS = 11500
-AMPHION_MAX_SLOTS_RANGE = (4096, 16384)
+AMPHION_MAX_SLOTS_RANGE = (4096, 262144)
 AMPHION_DEFAULT_MAX_SLOTS = 16384
+AMPHION_MODEL_MAX_SLOTS: dict[str, int] = {
+    "9b": 262144,   # Qwen3.5-9B hybrid (max_position_embeddings=262144)
+    "4b": 32768,    # Qwen3-4B dense (max_position_embeddings=40960)
+    "1.7b": 32768,  # Qwen3-1.7B dense (max_position_embeddings=40960)
+    "0.6b": 32768,  # Qwen3-0.6B dense (max_position_embeddings=40960)
+}
+# Per-slot BF16 KV cache bytes per session row: 2 * full_attn_layers * kv_heads * head_dim * 2 bytes.
+AMPHION_KV_BYTES_PER_SLOT: dict[str, int] = {
+    "9b": 8 * 2 * 4 * 256 * 2,     # 32 KiB/slot (only 8 of 32 layers are full-attention)
+    "4b": 36 * 2 * 8 * 128 * 2,    # 144 KiB/slot
+    "1.7b": 28 * 2 * 8 * 128 * 2,  # 112 KiB/slot
+    "0.6b": 28 * 2 * 8 * 128 * 2,  # 112 KiB/slot
+}
 AMPHION_ENCODER_REPO = "nvidia/nemotron-3.5-asr-streaming-0.6b"
 AMPHION_ENCODER_FILE = "nemotron-3.5-asr-streaming-0.6b.nemo"
 AMPHION_TALKER_REPO = "AmphionLive/AmphionLive-1.0-Talker"
@@ -143,19 +156,68 @@ def resolve_amphion_checkpoint_key(model_path_or_key: str | None = None) -> str 
     return None
 
 
-def estimated_amphion_vram_gib(model_path: str, *, talker_quant: str = "none") -> float:
-    """Estimated peak GPU VRAM in GiB for AmphionLive serving."""
+def amphion_model_max_slots(model_path: str | None = None) -> int:
+    """Maximum supported power-of-two Thinker `--max-slots` for the chosen AmphionLive checkpoint."""
+    key = resolve_amphion_checkpoint_key(model_path)
+    if key in AMPHION_MODEL_MAX_SLOTS:
+        return AMPHION_MODEL_MAX_SLOTS[key]
+    return AMPHION_MAX_SLOTS_RANGE[1]
+
+
+def amphion_gpu_max_slots(
+    model_path: str | None = None,
+    *,
+    gpu_total_gib: float | None = None,
+) -> int:
+    """Maximum safe local Thinker `--max-slots` given model architecture and GPU VRAM tier."""
+    model_cap = amphion_model_max_slots(model_path)
+    if gpu_total_gib is None:
+        return min(model_cap, 65536)
+    if gpu_total_gib >= 175.0:
+        gpu_cap = 262144
+    elif gpu_total_gib >= 130.0:
+        gpu_cap = 131072
+    elif gpu_total_gib >= 75.0:
+        gpu_cap = 65536
+    elif gpu_total_gib >= 40.0:
+        gpu_cap = 32768
+    else:
+        gpu_cap = 16384
+    return min(model_cap, gpu_cap)
+
+
+def estimated_amphion_vram_gib(
+    model_path: str,
+    *,
+    talker_quant: str = "none",
+    max_slots: int = AMPHION_DEFAULT_MAX_SLOTS,
+    max_sessions: int = 8,
+) -> float:
+    """Estimated peak GPU VRAM in GiB for AmphionLive serving, including Thinker KV cache scaling."""
     key = resolve_amphion_checkpoint_key(model_path)
     base = float(AMPHION_CHECKPOINTS[key][2]) if key in AMPHION_CHECKPOINTS else 28.4
     if str(talker_quant or "").strip().lower() == "nf4":
-        return round(max(10.0, base - 1.9), 1)
+        base = max(10.0, base - 1.9)
+    extra_slots = max(0, int(max_slots or AMPHION_DEFAULT_MAX_SLOTS) - AMPHION_DEFAULT_MAX_SLOTS)
+    if extra_slots > 0:
+        kv_per_slot = AMPHION_KV_BYTES_PER_SLOT.get(key or "9b", AMPHION_KV_BYTES_PER_SLOT["9b"])
+        extra_kv_gib = (extra_slots * kv_per_slot * max(2, int(max_sessions))) / float(1024 ** 3)
+        base += extra_kv_gib
     return round(base, 1)
 
 
-def effective_amphion_max_slots(requested: int | None = None) -> int:
-    """Map project `max_model_len` onto AmphionLive's supported Thinker `--max-slots` window (4K–16K)."""
+def effective_amphion_max_slots(
+    requested: int | None = None,
+    *,
+    model_path: str | None = None,
+    gpu_total_gib: float | None = None,
+    remote: bool = False,
+) -> int:
+    """Resolve effective AmphionLive Thinker `--max-slots` (bounded by model native ctx and local GPU)."""
     raw = int(requested or AMPHION_DEFAULT_MAX_SLOTS)
-    return max(AMPHION_MAX_SLOTS_RANGE[0], min(AMPHION_MAX_SLOTS_RANGE[1], raw))
+    model_cap = amphion_model_max_slots(model_path)
+    cap = model_cap if remote else amphion_gpu_max_slots(model_path, gpu_total_gib=gpu_total_gib)
+    return max(AMPHION_MAX_SLOTS_RANGE[0], min(cap, raw))
 
 
 def amphion_venv_path(runtime: RuntimeConfig) -> Path:
@@ -342,11 +404,17 @@ def amphion_serve_command(
     port: int,
     max_sessions: int = 8,
     max_slots: int = AMPHION_DEFAULT_MAX_SLOTS,
+    model_path: str | None = None,
     talker_quantization: str = "none",
     talker_procs: int = 1,
     clones_dir: str | Path | None = None,
 ) -> list[str]:
     """Build the `python -m amphionlive1.batched_server` command for podcast dual-stem serving."""
+    resolved_slots = effective_amphion_max_slots(
+        max_slots,
+        model_path=model_path or str(checkpoint_dir),
+        remote=True,
+    )
     cmd = [
         str(python_bin),
         "-m",
@@ -362,7 +430,7 @@ def amphion_serve_command(
         "--max-sessions",
         str(max(2, int(max_sessions))),
         "--max-slots",
-        str(effective_amphion_max_slots(max_slots)),
+        str(resolved_slots),
         "--max-backlog-frames",
         "0",
         "--talker-procs",
@@ -1183,6 +1251,7 @@ class ManagedAmphionServer:
                 port=self.config.port,
                 max_sessions=max_sessions,
                 max_slots=self.config.max_model_len,
+                model_path=self.config.model_path,
                 talker_quantization=talker_quant,
                 clones_dir=clones_dir,
             )

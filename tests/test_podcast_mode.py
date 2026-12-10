@@ -5695,7 +5695,8 @@ class AmphionLiveBackendTests(unittest.TestCase):
             config_yaml=yaml_path,
             port=8765,
             max_sessions=8,
-            max_slots=32768,
+            max_slots=65536,
+            model_path="AmphionLive/AmphionLive-1.0-9B",
             talker_quantization="nf4",
         )
         self.assertIn("amphionlive1.batched_server", cmd)
@@ -5703,7 +5704,26 @@ class AmphionLiveBackendTests(unittest.TestCase):
         self.assertIn("--no-greeting", cmd)
         self.assertIn("--continuation", cmd)
         self.assertIn("--talker-llm-quantization", cmd)
-        self.assertEqual(cmd[cmd.index("--max-slots") + 1], "16384")
+        self.assertEqual(cmd[cmd.index("--max-slots") + 1], "65536")
+
+        # 4B/1.7B/0.6B dense models cap at 32K native slots, while 9B hybrid supports up to 256K.
+        cmd_4b = amphion_serving.amphion_serve_command(
+            "/opt/amphion/bin/python",
+            checkpoint_dir="/models/amphionlive_4b",
+            config_yaml=yaml_path,
+            port=8765,
+            max_slots=131072,
+            model_path="AmphionLive/AmphionLive-1.0-4B",
+        )
+        self.assertEqual(cmd_4b[cmd_4b.index("--max-slots") + 1], "32768")
+        self.assertEqual(
+            amphion_serving.effective_amphion_max_slots(262144, model_path="AmphionLive/AmphionLive-1.0-9B", gpu_total_gib=180.0),
+            262144,
+        )
+        self.assertEqual(
+            amphion_serving.effective_amphion_max_slots(262144, model_path="AmphionLive/AmphionLive-1.0-9B", gpu_total_gib=96.0),
+            65536,
+        )
 
         # Switching shared_haru_server from haru_vllm -> amphion_live swaps cleanly to ManagedAmphionServer.
         cfg_haru = haru_serving.HaruServerConfig(backend="haru_vllm")

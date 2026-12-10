@@ -763,11 +763,15 @@ class HaruServerConfig:
         endpoint_url = str(serving.get("endpoint_url") or (base["endpoint_url"] if backend == base["backend"] else "")).strip()
         raw_ctx = serving.get("max_model_len")
         if backend == "amphion_live":
-            ctx_tokens = amphion_serving.effective_amphion_max_slots(
-                raw_ctx if raw_ctx is not None else amphion_serving.AMPHION_DEFAULT_MAX_SLOTS
-            )
             default_port = base["port"] if backend == base["backend"] else default_port_for_backend(backend)
             default_model = base["model_path"] if backend == base["backend"] else default_model_for_backend(backend)
+            resolved_model = str(serving.get("model_path") or default_model).strip() or default_model
+            ctx_tokens = amphion_serving.effective_amphion_max_slots(
+                raw_ctx if raw_ctx is not None else amphion_serving.AMPHION_DEFAULT_MAX_SLOTS,
+                model_path=resolved_model,
+                gpu_total_gib=current_gpu_total_gib(),
+                remote=bool(endpoint_url),
+            )
         else:
             ctx_tokens = effective_haru_max_model_len(
                 raw_ctx if raw_ctx is not None else base["max_model_len"],
@@ -775,11 +779,12 @@ class HaruServerConfig:
             )
             default_port = base["port"] if backend == base["backend"] else default_port_for_backend(backend)
             default_model = base["model_path"] if backend == base["backend"] else default_model_for_backend(backend)
+            resolved_model = str(serving.get("model_path") or default_model).strip() or default_model
         return cls(
             backend=backend,
             endpoint_url=endpoint_url,
             port=int(serving.get("port") or default_port),
-            model_path=str(serving.get("model_path") or default_model).strip() or default_model,
+            model_path=resolved_model,
             sleep_mode="off" if str(serving.get("sleep_mode") or base["sleep_mode"]).lower() == "off" else "auto",
             max_model_len=ctx_tokens,
         )
@@ -1390,8 +1395,13 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
         haru_state = "evicted"
 
     if cfg.backend == "amphion_live":
-        gpu_peak_ctx = amphion_serving.AMPHION_MAX_SLOTS_RANGE[1]
-        eff_ctx = amphion_serving.effective_amphion_max_slots(cfg.max_model_len)
+        gpu_peak_ctx = amphion_serving.amphion_gpu_max_slots(cfg.model_path, gpu_total_gib=total_gib)
+        eff_ctx = amphion_serving.effective_amphion_max_slots(
+            cfg.max_model_len,
+            model_path=cfg.model_path,
+            gpu_total_gib=total_gib,
+            remote=bool(cfg.endpoint_url),
+        )
     else:
         gpu_peak_ctx = haru_max_context_tokens(gpu_total_gib=total_gib)
         eff_ctx = effective_haru_max_model_len(
@@ -1407,7 +1417,7 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
     active_ctx_for_est = running_ctx if (running_ctx is not None and not restart_needed) else eff_ctx
 
     if cfg.backend == "amphion_live":
-        est_gib = amphion_serving.estimated_amphion_vram_gib(cfg.model_path)
+        est_gib = amphion_serving.estimated_amphion_vram_gib(cfg.model_path, max_slots=active_ctx_for_est)
     elif cfg.backend == "haru_llama":
         est_gib = 18.0
     elif "4b" in cfg.model_path.lower():

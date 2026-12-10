@@ -489,19 +489,19 @@ test("switching serving backend to amphion_live updates defaults and persists cl
   element("serving-sleep").value = "auto";
   element("serving-url").value = "";
 
-  // Changing dropdown to amphion_live switches default port & model automatically.
+  // Changing dropdown to amphion_live switches default port & model automatically while keeping 32K ctx on 9B.
   element("serving-backend").value = "amphion_live";
   element("serving-backend").change({ target: { value: "amphion_live" } });
   assert.equal(element("serving-port").value, "8765");
   assert.equal(element("serving-model").value, "AmphionLive/AmphionLive-1.0-9B");
-  assert.equal(element("serving-context-window").value, "16384");
+  assert.equal(element("serving-context-window").value, "32768");
 
   // Saving persists amphion_live serving config to the server.
   await element("btn-save-serving").click();
   assert.equal(server.serving.backend, "amphion_live");
   assert.equal(server.serving.port, 8765);
   assert.equal(server.serving.model_path, "AmphionLive/AmphionLive-1.0-9B");
-  assert.equal(server.serving.max_model_len, 16384);
+  assert.equal(server.serving.max_model_len, 32768);
 
   // Picking a Haru model directly in Step 3 Engine & Batch switches backend back to haru_vllm.
   await element("render-model-select").change({ target: { value: "higurashi-ai/Haru-122B-A10B-Preview-NVFP4" } });
@@ -509,10 +509,17 @@ test("switching serving backend to amphion_live updates defaults and persists cl
   assert.equal(server.serving.port, 8098);
   assert.equal(server.serving.model_path, "higurashi-ai/Haru-122B-A10B-Preview-NVFP4");
 
-  // Picking amphion_live via Step 3 Engine & Batch backend dropdown switches port/model/context immediately.
+  // Picking amphion_live via Step 3 Engine & Batch backend dropdown switches port/model immediately.
   await element("render-backend-select").change({ target: { value: "amphion_live" } });
   assert.equal(server.serving.backend, "amphion_live");
   assert.equal(server.serving.port, 8765);
   assert.equal(server.serving.model_path, "AmphionLive/AmphionLive-1.0-9B");
-  assert.equal(server.serving.max_model_len, 16384);
+  assert.equal(server.serving.max_model_len, 32768);
+
+  // Switching to AmphionLive 4B while at 64K clamps cleanly to 4B's 32K native limit.
+  state.project.serving.max_model_len = 65536;
+  await element("render-model-select").change({ target: { value: "AmphionLive/AmphionLive-1.0-4B" } });
+  assert.equal(server.serving.backend, "amphion_live");
+  assert.equal(server.serving.model_path, "AmphionLive/AmphionLive-1.0-4B");
+  assert.equal(server.serving.max_model_len, 32768);
 });
