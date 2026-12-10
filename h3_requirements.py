@@ -1164,9 +1164,11 @@ AMPHIONLIVE_EXTRA_REQUIREMENTS = (
     "bitsandbytes>=0.45",
 )
 # NeMo's `requirements_common.txt` deps omitted by upstream `requirements-nemo.txt`
-# (`nemo.collections.asr` imports `datasets` at module load; `pandas<3` stays on numpy 1.26).
+# (`nemo.collections.asr` imports `datasets` at module load; `pyarrow<26` and `pandas<3`
+# keep runtime compatibility with AmphionLive's `numpy==1.26.4` pin).
 AMPHIONLIVE_NEMO_EXTRA_REQUIREMENTS = (
-    "datasets>=4.0",
+    "datasets>=4.0,<5.0",
+    "pyarrow>=21.0.0,<26",
     "pandas<3",
     "inflect",
     "mediapy==1.1.6",
