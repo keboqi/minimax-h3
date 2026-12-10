@@ -712,5 +712,92 @@ class ContextAndScheduleCustomTests(unittest.TestCase):
         self.assertNotIn("pass", pub2)
 
 
+class BatchedPodcastAndWaveformQcTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_podcast_score_chapter_takes_batches_all_takes_and_tiebreak_in_one_call(self):
+        project = {
+            "title": "AI Audio Deep Dive",
+            "language": "en",
+            "speakers": {
+                "host_a": {"name": "Alex", "speaking_style": "Warm curious host"},
+                "host_b": {"name": "Sam", "speaking_style": "Sharp technical co-host"},
+            },
+            "scenes": [{
+                "scene_id": "sc_01",
+                "title": "Opening",
+                "target_duration_s": 60,
+                "first_speaker": "host_a",
+                "display_script": [
+                    {"speaker": "host_a", "text": "Welcome to the show today."},
+                    {"speaker": "host_b", "text": "Glad to unpack real-time audio models with you."},
+                ],
+                "haru_cues": {"situation_a": "Open warmly.", "situation_b": "Respond briskly."},
+            }],
+        }
+        # Clean synthetic alternating stereo stems (4s @ 24kHz) so local_chapter_qc passes cleanly.
+        sr = 24000
+        stem_a = np.zeros(sr * 4, dtype=np.float32)
+        stem_b = np.zeros(sr * 4, dtype=np.float32)
+        stem_a[:sr * 2] = 0.18
+        stem_b[sr * 2:] = 0.18
+        tx = {
+            "host_a": "Welcome everyone to our podcast episode about low latency audio architecture.",
+            "host_b": "Thanks Alex, the full duplex streaming design changes how natural turns feel.",
+        }
+        candidates = [
+            {"take_num": 1, "stem_a": stem_a, "stem_b": stem_b, "tx": tx, "meta": {}},
+            {"take_num": 2, "stem_a": stem_a, "stem_b": stem_b, "tx": tx, "meta": {}},
+            {"take_num": 3, "stem_a": stem_a, "stem_b": stem_b, "tx": tx, "meta": {}},
+        ]
+
+        def single_batch_reply(questions, _blocks, **_kw):
+            out = {}
+            for k in (1, 2, 3):
+                val = 3.2 if k in (1, 2) else 2.2
+                for metric in ("beat_coverage", "natural_flow", "voice_fidelity", "ending_clean", "overall"):
+                    out[f"{metric}_{k}"] = _score(val)
+                for defect in ("repetition_loop", "language_drift", "monologue_imbalance", "audio_artifacts"):
+                    out[f"{defect}_{k}"] = {"type": "noul", "noul": 0.08}
+            out["winner"] = {
+                "type": "choice",
+                "choice": "take_2",
+                "confidence": 0.86,
+                "probabilities": {"take_1": 0.12, "take_2": 0.80, "take_3": 0.04, "tie": 0.04},
+            }
+            return out
+
+        fake_mp3 = self.root / "compact.mp3"
+        fake_mp3.write_bytes(b"ID3" + b"\x00" * 256)
+        with patch.object(decisions, "key_or_none", return_value="k"),                 patch.object(pod_decision, "_write_compact_audio", return_value=fake_mp3),                 patch.object(decisions, "prepare_input_blocks", return_value=[decisions.text("shared")]),                 patch.object(decisions, "decide", side_effect=single_batch_reply) as decide_mock:
+            ranked = pod_decision.score_chapter_takes(project, self.root, 0, candidates)
+
+        # All 3 takes + inline tie-break answered in ONE Gemini Decision request (instead of 4)!
+        self.assertEqual(decide_mock.call_count, 1)
+        self.assertEqual(ranked[0]["take_num"], 2)
+        self.assertTrue(ranked[0]["decision"]["pass"])
+        self.assertFalse(ranked[2]["decision"]["pass"] and ranked[2]["decision"]["score"] > 60)
+
+    def test_speech_takes_batch_accepts_in_memory_waveform_arrays(self):
+        from h3_app.audio import decision_qc
+
+        w1 = (np.ones(8000, dtype=np.float32) * 0.1, 16000)
+        w2 = (np.ones(8000, dtype=np.float32) * 0.15, 16000)
+        fake_mp3 = self.root / "arr.mp3"
+        fake_mp3.write_bytes(b"ID3")
+        with patch.object(decisions, "key_or_none", return_value="k"),                 patch.object(decision_qc, "encode_compact_array", return_value=fake_mp3) as enc_mock,                 patch.object(decisions, "prepare_input_blocks", return_value=[decisions.text("x")]),                 patch.object(decisions, "decide", return_value={
+                    "text_0": _score(2.0), "expr_0": _score(2.0), "clean_0": {"type": "noul", "noul": 0.4},
+                    "text_1": _score(4.0), "expr_1": _score(3.8), "clean_1": {"type": "noul", "noul": 0.95},
+                    "best": {"type": "choice", "choice": "take_1", "confidence": 0.9,
+                             "probabilities": {"take_0": 0.1, "take_1": 0.9}},
+                }):
+            res = decision_qc.evaluate_speech_takes_batch([w1, w2], text="Hello world")
+        self.assertEqual(enc_mock.call_count, 2)
+        self.assertEqual(res["winner_index"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

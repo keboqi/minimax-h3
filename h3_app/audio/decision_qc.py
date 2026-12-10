@@ -79,8 +79,7 @@ TTS_EXPRESSION_LEVELS = (
 
 
 def _score_pct(answer: Mapping[str, Any] | None) -> int | None:
-    frac = decisions.score_fraction(answer)
-    return round(frac * 100) if frac is not None else None
+    return decisions.score_pct(answer)
 
 
 def _media_path_of(item: Any) -> Path | None:
@@ -494,9 +493,25 @@ def evaluate_speech_takes_batch(
     key: str = "",
 ) -> dict[str, Any] | None:
     """Rank 2+ speech synthesis takes in ONE Decision call for text fidelity, expression & clean audio."""
+    def _is_waveform_tuple(item: Any) -> bool:
+        return (
+            isinstance(item, tuple)
+            and len(item) == 2
+            and isinstance(item[0], np.ndarray)
+            and isinstance(item[1], (int, float))
+            and int(item[1]) > 0
+            and item[0].size > 0
+        )
+
     resolved_key = decisions.key_or_none(key or api_key)
-    valid = [(idx, item, _media_path_of(item)) for idx, item in enumerate(takes)]
-    valid = [(idx, item, p) for idx, item, p in valid if p is not None]
+    valid: list[tuple[int, Any, Path | None]] = []
+    for idx, item in enumerate(takes):
+        if _is_waveform_tuple(item):
+            valid.append((idx, item, None))
+        else:
+            p = _media_path_of(item)
+            if p is not None:
+                valid.append((idx, item, p))
     if resolved_key is None or len(valid) < 2:
         return None
 
@@ -515,8 +530,17 @@ def evaluate_speech_takes_batch(
 
             questions: dict[str, dict[str, Any]] = {}
             choice_opts: dict[str, str] = {}
-            for pos, (_orig_idx, _item, p) in enumerate(valid):
-                compact = write_compact_audio(p, tmp_dir / f"take_{pos}.mp3", max_seconds=45.0)
+            resolved_paths: list[str] = []
+            for pos, (_orig_idx, item, p) in enumerate(valid):
+                if p is None:
+                    samples, sr = item
+                    max_samples = int(45.0 * float(sr))
+                    clipped = samples[:max_samples] if len(samples) > max_samples else samples
+                    compact = encode_compact_array(clipped, int(sr), tmp_dir, f"take_{pos}")
+                    resolved_paths.append("")
+                else:
+                    compact = write_compact_audio(p, tmp_dir / f"take_{pos}.mp3", max_seconds=45.0)
+                    resolved_paths.append(str(p))
                 raw_items.append(decisions.text(f"Take {pos + 1}:"))
                 raw_items.append(decisions.media_spec(compact))
                 questions[f"text_{pos}"] = decisions.score(
@@ -555,7 +579,7 @@ def evaluate_speech_takes_batch(
                     pos,
                     {
                         "take_index": orig_idx,
-                        "path": str(p),
+                        "path": resolved_paths[pos],
                         "score": int(round(min(100.0, total))),
                         "text_fidelity": t_pct,
                         "expression": e_pct,
