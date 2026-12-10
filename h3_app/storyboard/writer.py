@@ -22,33 +22,13 @@ from .text import SEPARATOR_LINE, join_scenes
 
 
 STORYBOARD_INSTRUCTIONS = """Storyboard task and output packaging:
-Apply the MiniMax H3 guidelines above to EACH scene's generation prompt.
-The following instructions adapt the single-clip task to a storyboard. Only the outer output
-packaging changes: return a JSON array of scene objects instead of one raw prompt.
-Turn the user's story, rough scene list, or short idea into the requested number of scene prompts.
-Preserve the story's intent, characters, setting, key events, and ending. Expand a short idea into
-a coherent beginning, development, and resolution. Keep character names, appearance, clothing,
-locations, lighting, and sound consistent unless the story calls for a change.
-Each scene is one short video clip: describe concrete visible action, framing/camera movement,
-environment, and relevant sound. Choose each scene's duration from its actual needs: a whole
-number of seconds from {min_seconds} to {max_seconds}, long enough for its action and complete
-dialogue at a natural pace and no longer. Quick beats and reactions get short scenes; dialogue,
-complex action and slow reveals get longer ones. The usual length the user asked for is a guide,
-not a fixed value. Write each prompt's action and timecodes to fill exactly its own duration.
-For flowing scenes, continue directly from the previous scene's final action and maintain spatial
-and temporal continuity; avoid abrupt cuts, location jumps, or resets. A flowing scene's first
-1.6 seconds repeat the end of the previous scene, so allow for them in its duration.
-For separate shots, make each prompt self-contained and describe its establishing composition while preserving story order.
-Write prompts in English, preserving supplied dialogue and visible text in their original language.
-No images, videos, or audio references are attached at this planning stage. Write each scene as
-T2VA, starting with integrated_multimodal_description:, followed by overall_soundscape: and
-non_diegetic_music:, in that order, following the guidelines' shot, dialogue, timing, and sound rules.
-Users can attach cast or frames later. Do not invent reference tags or image-alignment instructions.
-Keep scene timecodes local to each clip, within its chosen duration.
-Do not add scene titles, scene numbers, Markdown headings, upload requirements, or commentary.
-Keep the required H3 field labels inside each prompt string.
-Preserve paragraph breaks within each prompt. Do not use a standalone --- or ---N--- line inside a
-prompt; the application reserves those lines for scene boundaries.
+Apply the MiniMax H3 guidelines above to EACH scene's generation prompt; only outer packaging changes (return a JSON array of scene objects instead of one raw prompt).
+Expand or adapt the user's idea, beat list, or story into the requested number of scenes in story order, preserving intent, key events, ending, and cross-scene consistency of character names, appearance, outfits, locations, lighting, and sound.
+Pick each scene's duration from its actual pacing needs: a whole
+number of seconds from {min_seconds} to {max_seconds} (treating the requested usual length as a guide, not a fixed constant—short for quick beats, longer for dialogue or complex reveals), keeping all internal cut timecodes local to `[0, seconds]`.
+- Flowing sequence: continue directly from the prior scene's end state with unbroken spatial/temporal continuity, accounting for the first 1.6 seconds repeating the tail of the previous clip.
+- Separate shots: give each scene a self-contained establishing composition in story order.
+No reference media are attached yet: write every scene in English (keeping supplied dialogue and visible text in their original language) as pure T2VA (`integrated_multimodal_description:`, `overall_soundscape:`, `non_diegetic_music:` with paragraph breaks preserved, zero `<Picture>`/`<Video>`/`<Audio>` tags or alignment headers, no scene titles/Markdown headings/commentary, and NEVER a standalone `---` or `---N---` line, which is reserved for scene boundaries).
 Return only a JSON array with one object per scene, in story order:
 {{"seconds": <whole seconds>, "prompt": "<complete scene prompt>"}}. No Markdown fences.
 """.format(min_seconds=SCENE_SECONDS[0], max_seconds=SCENE_SECONDS[-1])

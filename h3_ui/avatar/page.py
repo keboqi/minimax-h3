@@ -6,6 +6,8 @@ H200 / B200 / B300) in Studio and full project preparation in CPU Workshop.
 
 from __future__ import annotations
 
+from h3_app.llm import gemini as _llm_gemini
+
 from dataclasses import dataclass
 from pathlib import Path
 import shutil
@@ -1059,28 +1061,29 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         seam_only = bool(body.get("seam_only", False))
         raw_beat = body.get("beat_index")
         beat_index = int(raw_beat) if raw_beat is not None and raw_beat != "" else None
-        if seam_only and beat_index is not None:
-            timeline = proj.get("prompt_timeline") or []
-            prompt = str(timeline[beat_index].get("prompt") or "") if 0 <= beat_index < len(timeline) else ""
-            prev_prompt = str(timeline[beat_index - 1].get("prompt") or "") if 0 <= beat_index - 1 < len(timeline) else ""
-            result = vidu_decision.score_beat_transition(
-                take["video"],
-                beat_index=beat_index,
-                prompt=prompt,
-                prev_prompt=prev_prompt,
-                api_key=api_key,
-            )
-        else:
-            result = vidu_decision.score_avatar_take(
-                take["video"],
-                portrait_path=proj.get("portrait"),
-                audio_path=proj.get("audio"),
-                prompt_timeline=proj.get("prompt_timeline") or (),
-                reference_timeline=proj.get("reference_timeline") or (),
-                beat_index=beat_index,
-                api_key=api_key,
-                save=True,
-            )
+        with _llm_gemini.owner_context(owner):
+            if seam_only and beat_index is not None:
+                timeline = proj.get("prompt_timeline") or []
+                prompt = str(timeline[beat_index].get("prompt") or "") if 0 <= beat_index < len(timeline) else ""
+                prev_prompt = str(timeline[beat_index - 1].get("prompt") or "") if 0 <= beat_index - 1 < len(timeline) else ""
+                result = vidu_decision.score_beat_transition(
+                    take["video"],
+                    beat_index=beat_index,
+                    prompt=prompt,
+                    prev_prompt=prev_prompt,
+                    api_key=api_key,
+                )
+            else:
+                result = vidu_decision.score_avatar_take(
+                    take["video"],
+                    portrait_path=proj.get("portrait"),
+                    audio_path=proj.get("audio"),
+                    prompt_timeline=proj.get("prompt_timeline") or (),
+                    reference_timeline=proj.get("reference_timeline") or (),
+                    beat_index=beat_index,
+                    api_key=api_key,
+                    save=True,
+                )
         if result is None:
             raise H3Error("A Gemini API key is required and Gemini Decision must be enabled to score Avatar takes.")
         return {"review": result, "take_id": take.get("id")}

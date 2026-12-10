@@ -118,6 +118,9 @@ def recommended_take(takes: list[dict]) -> str | None:
         return None
     best = ranked[0]
     if len(ranked) > 1 and best["review"]["overall"] - ranked[1]["review"]["overall"] < MIN_LEAD:
+        for candidate in ranked[:2]:
+            if candidate["review"].get("tiebreak_winner"):
+                return candidate["id"]
         return None
     return best["id"]
 
@@ -373,11 +376,16 @@ def compare_top_takes(dub: Path, shot: ReviewShot, takes: list[dict], *, key: st
 
 
 def score_shot_takes(dub: Path, shot: ReviewShot, candidates: list[dict], *, key: str) -> Iterator[str | tuple[dict, dict]]:
-    """Yield job status and completed scores so the caller can persist each result."""
-    pending = [take for take in candidates if (current_review(shot, take, "complete") or {}).get("status") != "scored"]
-    if not pending:
-        yield "All complete takes for this shot are scored."
-        return
+    """Yield job status and completed scores (plus automatic head-to-head tie-break) so the caller can persist each result."""
+    reviews_by_id: dict[str, dict] = {}
+    pending: list[dict] = []
+    for take in candidates:
+        existing = current_review(shot, take, "complete")
+        if (existing or {}).get("status") == "scored":
+            reviews_by_id[take["id"]] = dict(take["review"])
+        else:
+            pending.append(take)
+
     scored = 0
     errors = []
     for take in pending:
@@ -389,11 +397,45 @@ def score_shot_takes(dub: Path, shot: ReviewShot, candidates: list[dict], *, key
         except H3Error as exc:
             errors.append(f"Take {take['number']}: {exc}")
             continue
+        reviews_by_id[take["id"]] = review
         yield take, review
         scored += 1
     if errors:
         raise H3Error(" ".join(errors))
-    yield f"Reviewed {scored} lip-sync take(s)."
+
+    # Resolve close top-2 ties automatically via side-by-side compare_top_takes.
+    passing = sorted(
+        (
+            {**take, "coverage": "complete", "review": reviews_by_id[take["id"]]}
+            for take in candidates
+            if take["id"] in reviews_by_id
+            and reviews_by_id[take["id"]].get("status") == "scored"
+            and reviews_by_id[take["id"]].get("passes")
+        ),
+        key=lambda item: item["review"]["overall"],
+        reverse=True,
+    )
+    if (
+        len(passing) >= 2
+        and (passing[0]["review"]["overall"] - passing[1]["review"]["overall"]) < MIN_LEAD
+        and not any(item["review"].get("tiebreak_winner") for item in passing[:2])
+    ):
+        yield "Breaking close tie between top lip-sync takes with Gemini Decision…"
+        try:
+            winner_id = compare_top_takes(dub, shot, passing[:2], key=key)
+            if winner_id:
+                win_take = next((t for t in candidates if t["id"] == winner_id), None)
+                if win_take is not None and winner_id in reviews_by_id:
+                    updated_rev = {**reviews_by_id[winner_id], "tiebreak_winner": True}
+                    reviews_by_id[winner_id] = updated_rev
+                    yield win_take, updated_rev
+        except H3Error:
+            pass
+
+    if not pending:
+        yield "All complete takes for this shot are scored."
+    else:
+        yield f"Reviewed {scored} lip-sync take(s)."
 
 
 def save_take_review(dub: Path, shot_key: str, take: dict, review: dict) -> None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextvars
+
 import base64
 from collections import deque
 from dataclasses import dataclass, field
@@ -1717,10 +1719,15 @@ class LiveSimulatorRunner:
                 # Drain any async Gemini Decision repetition-loop confirmation.
                 while not loop_check_result.empty():
                     try:
-                        confirmed, sample_str, req_tick = loop_check_result.get_nowait()
+                        item_res = loop_check_result.get_nowait()
+                        if len(item_res) == 4:
+                            confirmed, sample_str, req_tick, reason_tag = item_res
+                        else:
+                            confirmed, sample_str, req_tick = item_res
+                            reason_tag = "repetition"
                         loop_check_inflight = False
                         if confirmed is True and pending_pivot is None and pending_anti_loop is None:
-                            pending_anti_loop = (sample_str, req_tick, "repetition", "")
+                            pending_anti_loop = (sample_str, req_tick, reason_tag, "")
                     except queue.Empty:
                         break
 
@@ -1751,10 +1758,16 @@ class LiveSimulatorRunner:
                                 req_t = tick
 
                                 def _verify_loop(utts=snap_utts, top=topic_snap, samp=loop_sample, rt=req_t) -> None:
-                                    verdict = podcast_decision.confirm_live_loop(utts, topic=top)
-                                    loop_check_result.put((verdict, samp, rt))
+                                    health = podcast_decision.evaluate_live_health(utts, topic=top)
+                                    if isinstance(health, dict):
+                                        verdict = bool(health.get("is_loop") or health.get("off_topic"))
+                                        reason_tag = "off_topic" if (health.get("off_topic") and not health.get("is_loop")) else "repetition"
+                                    else:
+                                        verdict = None
+                                        reason_tag = "repetition"
+                                    loop_check_result.put((verdict, samp, rt, reason_tag))
 
-                                threading.Thread(target=_verify_loop, name="podcast-live-dec", daemon=True).start()
+                                threading.Thread(target=contextvars.copy_context().run, args=(_verify_loop,), name="podcast-live-dec", daemon=True).start()
                             else:
                                 pending_anti_loop = (loop_sample, tick, "repetition", "")
                     if (

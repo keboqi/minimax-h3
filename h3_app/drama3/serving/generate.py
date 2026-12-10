@@ -156,22 +156,16 @@ def best_take(server, *, text: str, reference: Path | None, transcript: str | No
             best = attempt
     if len(failed_attempts) >= 2:
         try:
-            from tempfile import TemporaryDirectory
-            from h3_app.audio import decision_qc, pcm as audio_pcm
+            from h3_app.audio import decision_qc
             from h3_app.llm import decisions
 
             if decisions.key_or_none("") is not None:
-                with TemporaryDirectory(prefix="d3-take-qc-") as tmp:
-                    paths = []
-                    for idx, att in enumerate(failed_attempts):
-                        p = Path(tmp) / f"att_{idx}.wav"
-                        audio_pcm.write_wav(att.samples, att.rate, p)
-                        paths.append(p)
-                    verdict = decision_qc.evaluate_speech_takes_batch(
-                        paths, text=expected_source, direction=text, voice_ref=reference,
-                    )
-                    if verdict and 0 <= int(verdict["winner_index"]) < len(failed_attempts):
-                        return failed_attempts[int(verdict["winner_index"])]
+                waveforms = [(att.samples, att.rate) for att in failed_attempts]
+                verdict = decision_qc.evaluate_speech_takes_batch(
+                    waveforms, text=expected_source, direction=text, voice_ref=reference,
+                )
+                if verdict and 0 <= int(verdict["winner_index"]) < len(failed_attempts):
+                    return failed_attempts[int(verdict["winner_index"])]
         except Exception:
             pass
     return best

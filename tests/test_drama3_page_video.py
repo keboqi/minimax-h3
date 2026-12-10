@@ -1932,13 +1932,9 @@ class Drama3PageVideoTests(unittest.TestCase):
         self.assertTrue(on_disk_js.issubset(drama3_page.STATIC_TYPES), on_disk_js - set(drama3_page.STATIC_TYPES))
 
     def test_unified_layer_contract_orthogonal_impact_shake_new_presets_and_optical_transitions(self):
-        from h3_app.drama3 import effect_enhancement, effect_regions, visual_effects, visual_plan, visuals
+        from h3_app.drama3 import effect_enhancement, visual_effects, visual_plan, visuals
         from h3_app.errors import H3Error
         from h3_ui.drama3 import page_video
-
-        # Dead wrappers removed in Phase 3 cleanup
-        self.assertFalse(hasattr(effect_enhancement, "audit_effect_stack_with_decision"))
-        self.assertFalse(hasattr(effect_regions, "refine_regions_with_decision"))
 
         # Phase 1: orthogonal impact_shake in check_effects, edit_shot, and check_stack
         combo = ["push_in", "impact_shake", "water_reflection", "memory_grade"]

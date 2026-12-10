@@ -20,6 +20,7 @@ from h3_app.drama3.effect_regions import (
     concepts_with_people,
     manifest_path,
     read_regions,
+    refine_regions_with_decision,
     sam_detection_params,
 )
 from h3_app.errors import H3Error
@@ -170,7 +171,7 @@ def _execute_mask_graph(graph_nodes: dict, client: str, output_folder: Path, ser
                 pass
 
 
-def segment(path, labels, services, runtime, *, clicks=None):
+def segment(path, labels, services, runtime, *, clicks=None, refine_roles: bool = False, api_key: str = ""):
     """Commit a complete manifest only after all of its masks have been written."""
     folder = path.parent
     manifest = manifest_path(folder, path.name, labels)
@@ -208,6 +209,8 @@ def segment(path, labels, services, runtime, *, clicks=None):
             for region in regions:
                 (scratch / region["mask"]).replace(manifest.parent / region["mask"])
             if clicks is None:
+                if refine_roles and regions:
+                    regions = refine_regions_with_decision(path, regions, api_key=api_key)
                 saved = scratch / "regions.json"
                 saved.write_text(json.dumps(regions), encoding="utf-8")
                 saved.replace(manifest)

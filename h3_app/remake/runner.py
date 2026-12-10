@@ -297,17 +297,33 @@ class WindowRunner:
                 from . import decision as remake_decision
 
                 win_data = project["windows"][index]
-                verdict = remake_decision.score_remake_window(
+                staged_source = Path(self.runtime().input_dir) / staged if staged else None
+                source_arg = staged_source if (staged_source is not None and staged_source.is_file()) else None
+                gem_key = str((options.writer_keys or {}).get("gemini") or "")
+                if getattr(options, "auto_qc_sync", False):
+                    verdict = remake_decision.score_remake_window(
+                        take,
+                        source_clip=source_arg,
+                        carried_frame=win_data.get("carried"),
+                        pictures=pictures,
+                        prompt=text,
+                        mode=options.mode,
+                        window_index=index,
+                        api_key=gem_key,
+                    )
+                    if verdict and verdict.get("score") is not None:
+                        qc_note = f" (QC {verdict['score']}/100)"
+                elif remake_decision.schedule_remake_window_review(
                     take,
+                    source_clip=source_arg,
                     carried_frame=win_data.get("carried"),
                     pictures=pictures,
                     prompt=text,
                     mode=options.mode,
                     window_index=index,
-                    api_key=str((options.writer_keys or {}).get("gemini") or ""),
-                )
-                if verdict and verdict.get("score") is not None:
-                    qc_note = f" (QC {verdict['score']}/100)"
+                    api_key=gem_key,
+                ):
+                    qc_note = " (QC queued)"
             except Exception:
                 pass
         yield str(take), f"{label} done{qc_note}"

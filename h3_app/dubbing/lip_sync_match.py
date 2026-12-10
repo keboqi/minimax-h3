@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+
 from dataclasses import dataclass
 import hashlib
 import json
@@ -1096,26 +1098,8 @@ def _parse_choice_decision(
     min_prob: float,
     min_margin: float,
 ) -> ShotSpeakerAssignment | None:
-    if not isinstance(answer, Mapping) or answer.get("type") != "choice":
-        return None
-    probs_raw = answer.get("probabilities")
-    if isinstance(probs_raw, Mapping) and probs_raw:
-        ranked = sorted(
-            ((str(k), float(v)) for k, v in probs_raw.items() if isinstance(v, (int, float))),
-            key=lambda item: item[1],
-            reverse=True,
-        )
-    else:
-        picked = answer.get("choice")
-        conf = answer.get("confidence", 0.0)
-        ranked = [(str(picked), float(conf))] if picked else []
-    if not ranked:
-        return None
-
-    best_opt, best_p = ranked[0]
-    second_p = ranked[1][1] if len(ranked) > 1 else 0.0
-    margin = best_p - second_p
-    if best_p < min_prob or margin < min_margin:
+    best_opt, best_p, margin, _conf = decisions.choice_result(answer)
+    if not best_opt or best_p < min_prob or margin < min_margin:
         return None
 
     if best_opt == "off_screen":
@@ -1236,13 +1220,7 @@ def resolve_uncertain_with_gemini_decision(
         work_dir = Path(directory)
         for batch_idx, batch in enumerate(batches[:limit]):
             check_cancelled()
-            if batch_idx > 0 and pace_batches:
-                deadline = time.monotonic() + DECISION_PACE_SECONDS
-                while time.monotonic() < deadline:
-                    check_cancelled()
-                    time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
-
-            blocks: list[dict[str, Any]] = [
+            raw_items: list[Any] = [
                 decisions.text(
                     "Each clip below shows a short video segment with its original audio and color-coded "
                     "bounding boxes around candidate faces. For each question, identify which boxed person "
@@ -1261,8 +1239,8 @@ def resolve_uncertain_with_gemini_decision(
                     )
                 except H3Error:
                     continue
-                blocks.append(decisions.text(f"{clip_label} (shot {shot.index + 1}, {start:.1f}s-{end:.1f}s):"))
-                blocks.append(decisions.media(clip_path, resolution="low"))
+                raw_items.append(decisions.text(f"{clip_label} (shot {shot.index + 1}, {start:.1f}s-{end:.1f}s):"))
+                raw_items.append(decisions.media_spec(clip_path, resolution="low", duration_s=max(0.25, end - start)))
 
                 options: dict[str, str] = {}
                 tracks_by_key: dict[str, FaceTrack] = {}
@@ -1287,8 +1265,16 @@ def resolve_uncertain_with_gemini_decision(
             if not questions:
                 continue
             try:
-                summary["batches_sent"] += 1
-                answers = ask(questions, blocks, key=key, timeout=120)
+                with ExitStack() as stack:
+                    blocks = decisions.prepare_input_blocks(
+                        raw_items,
+                        key=key,
+                        stack=stack,
+                        default_resolution="low",
+                        question_count=len(questions),
+                    )
+                    summary["batches_sent"] += 1
+                    answers = ask(questions, blocks, key=key, timeout=120)
             except decisions.DecisionError:
                 summary["errors"] += 1
                 break

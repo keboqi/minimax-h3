@@ -8,6 +8,8 @@ thread here, and the page polls it. Remake and Storyboard follow the settings sa
 
 from __future__ import annotations
 
+from h3_app.llm import gemini as _llm_gemini
+
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -977,12 +979,13 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
             writer = dict(state.get("writer") or {})
         api_key = str(body.get("gemini_api_key") or writer.get("gemini_api_key") or "")
         prompt = str(body.get("prompt") or take_input.prompt or state.get("prompt") or "")
-        ranked = take_review.rank_takes_comparative(
-            valid_paths,
-            prompt=prompt,
-            references=list(take_input.references)[:4],
-            api_key=api_key,
-        )
+        with _llm_gemini.owner_context(owner):
+            ranked = take_review.rank_takes_comparative(
+                valid_paths,
+                prompt=prompt,
+                references=list(take_input.references)[:4],
+                api_key=api_key,
+            )
         return {"ranking": ranked}
 
     @app.post(f"{API}/input-upscale", include_in_schema=False)

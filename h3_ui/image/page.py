@@ -8,6 +8,8 @@ A run takes the job path the Gradio Generate button took, in a thread here, and 
 
 from __future__ import annotations
 
+from h3_app.llm import gemini as _llm_gemini
+
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1027,12 +1029,13 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
             ][:4]
             writer = dict(state.get("writer") or {})
         api_key = str(body.get("gemini_api_key") or writer.get("gemini_api_key") or "")
-        ranked = take_review.rank_takes_comparative(
-            valid_paths,
-            prompt=prompt,
-            references=refs,
-            api_key=api_key,
-        )
+        with _llm_gemini.owner_context(owner):
+            ranked = take_review.rank_takes_comparative(
+                valid_paths,
+                prompt=prompt,
+                references=refs,
+                api_key=api_key,
+            )
         return {"ranking": ranked}
 
     @app.post(f"{API}/interrupt", include_in_schema=False)
