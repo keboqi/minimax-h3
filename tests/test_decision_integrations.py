@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -644,6 +645,220 @@ class StudioRankingAndMediaRoutesTests(unittest.TestCase):
             })
         self.assertEqual(cmp_r.status_code, 200, cmp_r.text)
         self.assertEqual(cmp_r.json()["comparison"]["winner"], "a")
+
+
+class ContextAndScheduleCustomTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.vid = self.root / "clip.mp4"
+        self.vid.write_bytes(b"mp4")
+        self.img = self.root / "frame.png"
+        self.img.write_bytes(b"\x89PNG")
+
+    def test_run_queues_propagates_session_owner_context_to_worker_thread(self):
+        from h3_app.llm import gemini
+        from h3_ui.page_queue import QueueItem, QueueMessages, RunQueue, RunQueues
+
+        seen_keys: list[str | None] = []
+
+        class ProbeQueues(RunQueues):
+            working = ("running",)
+            thread_name = "probe-queue"
+
+            def process(self, queue: RunQueue, item: QueueItem) -> None:
+                item.state = "running"
+                seen_keys.append(decisions.key_or_none(""))
+                item.state = "done"
+
+        owner = "owner-queue-ctx-test"
+        gemini.set_session_key(owner, "AIzaQueueSessionKey999")
+        self.addCleanup(gemini.clear_session_key, owner)
+        with patch.dict(os.environ, {"H3_DECISION": "1", "GEMINI_API_KEY": "", "GEMINI_FREE_API_KEY": ""}, clear=False):
+            q = ProbeQueues(QueueMessages("b", "i", "s", "p", "a", "n"), None)
+            run_q = q.start(owner, [QueueItem("b1", "Board 1")], None)
+            for _ in range(100):
+                if run_q.finished_at is not None:
+                    break
+                time.sleep(0.02)
+        self.assertEqual(seen_keys, ["AIzaQueueSessionKey999"])
+
+    def test_schedule_custom_and_unified_sidecar_keys_for_remake_and_avatar(self):
+        from h3_app import media_review
+
+        with patch.object(decisions, "key_or_none", return_value="k"),                 patch.object(decisions, "prepare_input_blocks", return_value=[decisions.text("x")]),                 patch.object(decisions, "decide", return_value={
+                    "edit_adherence": _score(4.0),
+                    "visual_quality": _score(3.5),
+                    "background_preservation": {"type": "noul", "noul": 0.9},
+                }):
+            queued = remake_decision.schedule_remake_window_review(
+                self.vid, source_clip=self.vid, pictures=[self.img], prompt="Swap coat", window_index=2,
+            )
+            self.assertTrue(queued)
+            for _ in range(100):
+                if (media_review.read(self.vid) or {}).get("status") == media_review.DONE:
+                    break
+                time.sleep(0.02)
+        pub = media_review.public(self.vid)
+        self.assertEqual(pub["status"], media_review.DONE)
+        self.assertTrue(pub["pass"])
+        self.assertEqual(pub["window_index"], 2)
+
+        # Re-saving a plain media review cleans up window_index/pass cleanly without stale keys.
+        media_review.save_decision(self.vid, {"status": media_review.DONE, "fit": 80, "label": "Good fit", "tags": []})
+        pub2 = media_review.public(self.vid)
+        self.assertNotIn("window_index", pub2)
+        self.assertNotIn("pass", pub2)
+
+
+class BatchedPodcastAndWaveformQcTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_podcast_score_chapter_takes_batches_all_takes_and_tiebreak_in_one_call(self):
+        project = {
+            "title": "AI Audio Deep Dive",
+            "language": "en",
+            "speakers": {
+                "host_a": {"name": "Alex", "speaking_style": "Warm curious host"},
+                "host_b": {"name": "Sam", "speaking_style": "Sharp technical co-host"},
+            },
+            "scenes": [{
+                "scene_id": "sc_01",
+                "title": "Opening",
+                "target_duration_s": 60,
+                "first_speaker": "host_a",
+                "display_script": [
+                    {"speaker": "host_a", "text": "Welcome to the show today."},
+                    {"speaker": "host_b", "text": "Glad to unpack real-time audio models with you."},
+                ],
+                "haru_cues": {"situation_a": "Open warmly.", "situation_b": "Respond briskly."},
+            }],
+        }
+        # Clean synthetic alternating stereo stems (4s @ 24kHz) so local_chapter_qc passes cleanly.
+        sr = 24000
+        stem_a = np.zeros(sr * 4, dtype=np.float32)
+        stem_b = np.zeros(sr * 4, dtype=np.float32)
+        stem_a[:sr * 2] = 0.18
+        stem_b[sr * 2:] = 0.18
+        tx = {
+            "host_a": "Welcome everyone to our podcast episode about low latency audio architecture.",
+            "host_b": "Thanks Alex, the full duplex streaming design changes how natural turns feel.",
+        }
+        candidates = [
+            {"take_num": 1, "stem_a": stem_a, "stem_b": stem_b, "tx": tx, "meta": {}},
+            {"take_num": 2, "stem_a": stem_a, "stem_b": stem_b, "tx": tx, "meta": {}},
+            {"take_num": 3, "stem_a": stem_a, "stem_b": stem_b, "tx": tx, "meta": {}},
+        ]
+
+        def single_batch_reply(questions, _blocks, **_kw):
+            out = {}
+            for k in (1, 2, 3):
+                val = 3.2 if k in (1, 2) else 2.2
+                for metric in ("beat_coverage", "natural_flow", "voice_fidelity", "ending_clean", "overall"):
+                    out[f"{metric}_{k}"] = _score(val)
+                for defect in ("repetition_loop", "language_drift", "monologue_imbalance", "audio_artifacts"):
+                    out[f"{defect}_{k}"] = {"type": "noul", "noul": 0.08}
+            out["winner"] = {
+                "type": "choice",
+                "choice": "take_2",
+                "confidence": 0.86,
+                "probabilities": {"take_1": 0.12, "take_2": 0.80, "take_3": 0.04, "tie": 0.04},
+            }
+            return out
+
+        fake_mp3 = self.root / "compact.mp3"
+        fake_mp3.write_bytes(b"ID3" + b"\x00" * 256)
+        with patch.object(decisions, "key_or_none", return_value="k"),                 patch.object(pod_decision, "_write_compact_audio", return_value=fake_mp3),                 patch.object(decisions, "prepare_input_blocks", return_value=[decisions.text("shared")]),                 patch.object(decisions, "decide", side_effect=single_batch_reply) as decide_mock:
+            ranked = pod_decision.score_chapter_takes(project, self.root, 0, candidates)
+
+        # All 3 takes + inline tie-break answered in ONE Gemini Decision request (instead of 4)!
+        self.assertEqual(decide_mock.call_count, 1)
+        self.assertEqual(ranked[0]["take_num"], 2)
+        self.assertTrue(ranked[0]["decision"]["pass"])
+        self.assertFalse(ranked[2]["decision"]["pass"] and ranked[2]["decision"]["score"] > 60)
+
+    def test_speech_takes_batch_accepts_in_memory_waveform_arrays(self):
+        from h3_app.audio import decision_qc
+
+        w1 = (np.ones(8000, dtype=np.float32) * 0.1, 16000)
+        w2 = (np.ones(8000, dtype=np.float32) * 0.15, 16000)
+        fake_mp3 = self.root / "arr.mp3"
+        fake_mp3.write_bytes(b"ID3")
+        with patch.object(decisions, "key_or_none", return_value="k"),                 patch.object(decision_qc, "encode_compact_array", return_value=fake_mp3) as enc_mock,                 patch.object(decisions, "prepare_input_blocks", return_value=[decisions.text("x")]),                 patch.object(decisions, "decide", return_value={
+                    "text_0": _score(2.0), "expr_0": _score(2.0), "clean_0": {"type": "noul", "noul": 0.4},
+                    "text_1": _score(4.0), "expr_1": _score(3.8), "clean_1": {"type": "noul", "noul": 0.95},
+                    "best": {"type": "choice", "choice": "take_1", "confidence": 0.9,
+                             "probabilities": {"take_0": 0.1, "take_1": 0.9}},
+                }):
+            res = decision_qc.evaluate_speech_takes_batch([w1, w2], text="Hello world")
+        self.assertEqual(enc_mock.call_count, 2)
+        self.assertEqual(res["winner_index"], 1)
+
+
+class MediaSemanticPoolAndCacheTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_two_stage_semantic_pool_finds_older_catalog_item_and_caches_by_version(self):
+        from h3_ui.media.state import MediaPageServices, MediaPageState
+
+        files = []
+        for idx in range(65):
+            name = "vintage_lighthouse_storm.png" if idx == 64 else f"recent_item_{idx:02d}.png"
+            p = self.root / name
+            p.write_bytes(b"\x89PNG")
+            files.append(p)
+
+        class FakeCtrl:
+            def refresh_media_page(self, mode, limit, paths):
+                chosen = list(paths.paths)[:limit]
+                items = [(p, f"Caption for {p.stem}") for p in chosen]
+                return SimpleNamespace(paths=chosen, items=items, total=paths.total, next_cursor=None, status="Ready")
+
+        class DeepIndex:
+            def __init__(self):
+                self.versions = {"Image": 1}
+
+            def summary(self):
+                return {"Image": len(files), "Video": 0, "Audio": 0}, {"Image": ["Flux"]}
+
+            def inventory(self, mode, query="", favorite=False, *, limit=50, engine="", sort="newest"):
+                q = (query or "").strip().lower()
+                matched = [p for p in files if (not q or q in p.name.lower())][: (limit or len(files))]
+                recs = tuple({"path": str(p), "favorite": 0} for p in matched)
+                return SimpleNamespace(paths=tuple(matched), records=recs, total=len(files), kind=mode)
+
+        idx_obj = DeepIndex()
+        state = MediaPageState(MediaPageServices(controller=FakeCtrl(), index=lambda: idx_obj, enhance=False))
+
+        def score_reply(questions, _text, **_kw):
+            out = {}
+            for qk in questions:
+                num = int(qk.split("_", 1)[1])
+                # Stage 1 puts the lexical match (files[64], vintage_lighthouse_storm.png) at index 0!
+                out[qk] = _score(4.0 if num == 0 else 0.5)
+            return out
+
+        with patch.object(decisions, "key_or_none", return_value="k"),                 patch.object(decisions, "decide", side_effect=score_reply) as decide_mock:
+            first = state.items("Image", "lighthouse", False, "", "newest", 10, semantic=True)
+            second = state.items("Image", "lighthouse", False, "", "newest", 10, semantic=True)
+            self.assertEqual(decide_mock.call_count, 1)  # Second call served from LRU cache!
+            self.assertTrue(first["semantic"])
+            self.assertEqual(len(first["items"]), 10)
+            self.assertEqual(first["items"][0]["name"], "vintage_lighthouse_storm.png")
+            self.assertEqual(second["items"][0]["name"], "vintage_lighthouse_storm.png")
+            self.assertTrue(first["more"])
+
+            # Bumping catalog version invalidates the semantic cache cleanly.
+            idx_obj.versions["Image"] = 2
+            state.items("Image", "lighthouse", False, "", "newest", 10, semantic=True)
+            self.assertEqual(decide_mock.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -88,21 +88,8 @@ SCRIPT_BEATS_LEVELS = (
     "Broadcast-ready arc: tight, vivid beats where every turn adds a fresh angle, fact, or twist.",
 )
 
-VOICE_MATCH_LEVELS = (
-    "Wrong voice: mismatches requested gender, age, register, or sounds completely off-brief.",
-    "Weak match: barely resembles the requested vocal timbre, energy, or studio character.",
-    "Partial match: right gender and rough register, but tone or pacing drifts from the brief.",
-    "Good match: clearly matches the requested pitch, warmth, rhythm, and studio presence.",
-    "Spot-on match: nails gender, age, timbre, articulation, and baseline temperament.",
-)
-
-VOICE_SPEECH_LEVELS = (
-    "Unusable audio: garbled words, cut-off speech, heavy noise, background music, or silence.",
-    "Weak speech: noticeable mispronunciations, robotic artifacts, or distracting static.",
-    "Acceptable speech: intelligible overall, with minor unnatural cadence or slight artifacts.",
-    "Good speech: clear, natural, dry studio pronunciation across the preview text.",
-    "Studio-grade speech: crisp, effortless, clean dry vocal delivery with zero artifacts.",
-)
+VOICE_MATCH_LEVELS = decision_qc.VOICE_MATCH_LEVELS
+VOICE_SPEECH_LEVELS = decision_qc.VOICE_SPEECH_LEVELS
 
 CHAPTER_BEATS_LEVELS = (
     "Off-topic: ignores the planned chapter beats and concrete facts entirely.",
@@ -144,13 +131,7 @@ CHAPTER_OVERALL_LEVELS = (
     "Broadcast-ready chapter: natural chemistry, crisp voices, complete beat arc, and clean finish.",
 )
 
-SFX_MATCH_LEVELS = (
-    "Unusable SFX: contains unwanted speech/vocals, harsh noise, or ignores the prompt completely.",
-    "Weak SFX: barely fits the requested timbre/mood or ends abruptly with clicks.",
-    "Acceptable SFX: recognizable sound matching the prompt, with minor roughness.",
-    "Good SFX: clean, tasteful studio timbre with smooth envelope fitting the prompt.",
-    "Broadcast-ready SFX: polished, musical, cleanly decayed studio cue matching the prompt.",
-)
+SFX_MATCH_LEVELS = decision_qc.SFX_MATCH_LEVELS
 
 _RETAKE_HINTS: dict[str, dict[str, str]] = {
     "en": {
@@ -192,8 +173,7 @@ def _require_key(api_key: str = "", *, action: str = "Gemini Decision check") ->
 
 
 def _score_pct(answer: Mapping[str, Any] | None) -> int | None:
-    frac = decisions.score_fraction(answer)
-    return int(round(frac * 100)) if frac is not None else None
+    return decisions.score_pct(answer)
 
 
 def _label_for(score_pct: int, labels: tuple[str, ...] = TAKE_LABELS) -> str:
@@ -214,6 +194,28 @@ def _hint_text(lang: str, key: str) -> str:
 def _write_compact_audio(samples: np.ndarray, sample_rate: int, target_dir: Path, stem: str) -> Path:
     """Write audio compactly (48k/96k MP3 via ffmpeg if available, else 16 kHz PCM16 WAV) for Decision upload."""
     return decision_qc.encode_compact_array(samples, sample_rate, target_dir, stem)
+
+
+def prepare_speaker_ref_snippets(
+    preset_a_path: Path | None,
+    preset_b_path: Path | None,
+    target_dir: Path,
+) -> tuple[Path | None, Path | None]:
+    """Pre-encode short compact Host A / Host B reference snippets once for multi-chapter reviews."""
+    out: list[Path | None] = [None, None]
+    for idx, (src_preset, stem_name) in enumerate(((preset_a_path, "ref_a"), (preset_b_path, "ref_b"))):
+        if src_preset is None or not Path(src_preset).is_file():
+            continue
+        try:
+            clip = load_mono_24k(src_preset)
+            max_len = int(round(REF_SNIPPET_SECONDS * SAMPLE_RATE_NATIVE))
+            if len(clip) > max_len:
+                clip = clip[:max_len]
+            if len(clip) >= int(SAMPLE_RATE_NATIVE * 0.5):
+                out[idx] = _write_compact_audio(clip, SAMPLE_RATE_NATIVE, target_dir, stem_name)
+        except Exception:
+            out[idx] = None
+    return out[0], out[1]
 
 
 def _reference_snippet_block(preset_path: Path | None, label: str, tmp_dir: Path, stem: str) -> list[dict[str, Any]]:
@@ -644,6 +646,7 @@ def evaluate_chapter_take(
     dead_air_stall: bool = False,
     preset_a_path: Path | None = None,
     preset_b_path: Path | None = None,
+    preencoded_refs: tuple[Path | None, Path | None] | None = None,
     api_key: str = "",
     require_key: bool = False,
 ) -> dict[str, Any]:
@@ -752,8 +755,13 @@ def evaluate_chapter_take(
 
             raw_items: list[Any] = [decisions.text("\n".join(brief_lines))]
             has_refs = False
-            ref_a_blocks = _reference_snippet_block(preset_a_path, f"Reference voice for Host A ({name_a}):", tmp_dir, "ref_a")
-            ref_b_blocks = _reference_snippet_block(preset_b_path, f"Reference voice for Host B ({name_b}):", tmp_dir, "ref_b")
+            if preencoded_refs is not None:
+                enc_a, enc_b = preencoded_refs
+                ref_a_blocks = [decisions.text(f"Reference voice for Host A ({name_a}):"), decisions.media_spec(enc_a)] if (enc_a and Path(enc_a).is_file()) else []
+                ref_b_blocks = [decisions.text(f"Reference voice for Host B ({name_b}):"), decisions.media_spec(enc_b)] if (enc_b and Path(enc_b).is_file()) else []
+            else:
+                ref_a_blocks = _reference_snippet_block(preset_a_path, f"Reference voice for Host A ({name_a}):", tmp_dir, "ref_a")
+                ref_b_blocks = _reference_snippet_block(preset_b_path, f"Reference voice for Host B ({name_b}):", tmp_dir, "ref_b")
             if ref_a_blocks or ref_b_blocks:
                 has_refs = True
                 raw_items.extend(ref_a_blocks)
@@ -1026,6 +1034,325 @@ def build_retry_plan(
     return str(controls["director_tweak"]), float(controls["guidance_scale"])
 
 
+_DEFAULT_EVALUATE_CHAPTER_TAKE = evaluate_chapter_take
+
+
+def _local_only_chapter_verdict(local: Mapping[str, Any], lang: str, now: int, *, error_msg: str = "") -> dict[str, Any]:
+    local_score = 35 if local["hard_fail"] else (72 if local["flags"] else 82)
+    out: dict[str, Any] = {
+        "status": "done",
+        "model": "local-qc",
+        "score": local_score,
+        "label": _label_for(local_score),
+        "pass": not local["hard_fail"] and not local["flags"],
+        "should_retry": bool(local["hard_fail"]),
+        "scores": {},
+        "defects": {},
+        "flags": list(local["flags"]),
+        "defect_keys": list(local["defect_keys"]),
+        "retake_hint": _compose_retake_hint(lang, local["defect_keys"]),
+        "local_metrics": local["metrics"],
+        "finished": now,
+    }
+    if error_msg:
+        out["error"] = error_msg
+    return out
+
+
+def _verdict_from_chapter_answers(
+    answers: Mapping[str, Any],
+    *,
+    suffix: str,
+    local: Mapping[str, Any],
+    lang: str,
+    now: int,
+) -> dict[str, Any]:
+    beats_pct = _score_pct(answers.get(f"beat_coverage{suffix}"))
+    flow_pct = _score_pct(answers.get(f"natural_flow{suffix}"))
+    voice_pct = _score_pct(answers.get(f"voice_fidelity{suffix}"))
+    ending_pct = _score_pct(answers.get(f"ending_clean{suffix}"))
+    overall_pct = _score_pct(answers.get(f"overall{suffix}"))
+
+    aspect_scores = {
+        k: v
+        for k, v in (
+            ("beats", beats_pct),
+            ("flow", flow_pct),
+            ("voice", voice_pct),
+            ("ending", ending_pct),
+        )
+        if v is not None
+    }
+    if overall_pct is None:
+        overall_pct = int(round(sum(aspect_scores.values()) / len(aspect_scores))) if aspect_scores else 70
+
+    defects: dict[str, float] = {}
+    for dkey in ("repetition_loop", "language_drift", "monologue_imbalance", "audio_artifacts"):
+        p = decisions.yes_probability(answers.get(f"{dkey}{suffix}"))
+        if p is not None:
+            defects[dkey] = round(p, 3)
+
+    flags = list(local["flags"])
+    defect_keys = list(local["defect_keys"])
+    hard_defect = bool(local["hard_fail"])
+
+    defect_labels = {
+        "repetition_loop": "Repetition loop",
+        "language_drift": f"Language drift (expected {lang.upper()})",
+        "monologue_imbalance": "One-sided monologue",
+        "audio_artifacts": "Audio glitches / dead air",
+    }
+    for dkey, prob in defects.items():
+        if prob >= DEFECT_WARN_THRESHOLD:
+            label = f"{defect_labels[dkey]} ({round(prob * 100)}%)"
+            if label not in flags:
+                flags.append(label)
+            if dkey not in defect_keys:
+                defect_keys.append(dkey)
+        if prob >= DEFECT_HARD_THRESHOLD:
+            hard_defect = True
+
+    if beats_pct is not None and beats_pct < 50:
+        flags.append(f"Missed planned beats ({beats_pct}/100)")
+        if "low_beats" not in defect_keys:
+            defect_keys.append("low_beats")
+    if ending_pct is not None and ending_pct <= 25:
+        flags.append(f"Abrupt cutoff / unfinished ending ({ending_pct}/100)")
+        if "rough_ending" not in defect_keys:
+            defect_keys.append("rough_ending")
+        hard_defect = True
+    elif ending_pct is not None and ending_pct < 45:
+        flags.append(f"Abrupt ending ({ending_pct}/100)")
+        if "rough_ending" not in defect_keys:
+            defect_keys.append("rough_ending")
+
+    effective_score = int(overall_pct)
+    if local["hard_fail"]:
+        effective_score = min(effective_score, 40)
+    elif hard_defect:
+        effective_score = min(effective_score, 52)
+
+    should_retry = hard_defect or effective_score < DECISION_RETRY_SCORE
+    passed = (
+        (not hard_defect)
+        and effective_score >= DECISION_PASS_SCORE
+        and (ending_pct is None or ending_pct >= 45)
+        and not any(prob >= DEFECT_WARN_THRESHOLD for prob in defects.values())
+    )
+    return {
+        "status": "done",
+        "model": decisions.MODEL,
+        "score": effective_score,
+        "label": _label_for(effective_score),
+        "pass": passed,
+        "should_retry": should_retry,
+        "scores": aspect_scores,
+        "defects": defects,
+        "flags": flags,
+        "defect_keys": defect_keys,
+        "retake_hint": _compose_retake_hint(lang, defect_keys),
+        "local_metrics": local["metrics"],
+        "finished": now,
+    }
+
+
+def evaluate_chapter_takes_batch(
+    project: Mapping[str, Any],
+    project_dir: Path,
+    scene_index: int,
+    candidates: Sequence[dict[str, Any]],
+    *,
+    preset_a_path: Path | None = None,
+    preset_b_path: Path | None = None,
+    api_key: str = "",
+) -> tuple[dict[int, dict[str, Any]], tuple[str | None, float, float]]:
+    """Evaluate 2+ parallel podcast chapter takes + pairwise tie-break in ONE Gemini Decision call."""
+    from h3_app.jobs import check_cancelled
+
+    scene = resolve_scene_index(dict(project), scene_index)
+    sid = str(scene["scene_id"])
+    lang = resolve_scene_language(dict(project), scene)
+    lang_label = _lang_display(lang)
+    key = decisions.key_or_none(api_key)
+    now = int(time.time())
+
+    verdicts: dict[int, dict[str, Any]] = {}
+    surviving: list[tuple[dict[str, Any], dict[str, Any], str, str]] = []
+    for cand in candidates:
+        check_cancelled()
+        t_num = int(cand["take_num"])
+        tx = dict(cand.get("tx") or {}) if isinstance(cand.get("tx"), Mapping) else {}
+        tx_a = str(tx.get("host_a") or "").strip()
+        tx_b = str(tx.get("host_b") or "").strip()
+        local = local_chapter_qc(
+            cand["stem_a"],
+            cand["stem_b"],
+            transcript_a=tx_a,
+            transcript_b=tx_b,
+            expected_lang=lang,
+            hit_hard_cap=bool((cand.get("meta") or {}).get("hit_hard_cap")),
+            dead_air_stall=bool((cand.get("meta") or {}).get("dead_air_stall")),
+        )
+        unrecoverable = bool(local["hard_fail"]) and bool({"dead_air", "monologue_imbalance"} & set(local["defect_keys"]))
+        if key is None or unrecoverable:
+            verdicts[t_num] = _local_only_chapter_verdict(local, lang, now)
+        else:
+            surviving.append((cand, local, tx_a, tx_b))
+
+    if key is None or not surviving:
+        return verdicts, (None, 0.0, 0.0)
+    if len(surviving) == 1:
+        only_cand = surviving[0][0]
+        verdicts[int(only_cand["take_num"])] = evaluate_chapter_take(
+            project,
+            project_dir,
+            scene_index,
+            stem_a=only_cand["stem_a"],
+            stem_b=only_cand["stem_b"],
+            transcript=only_cand.get("tx"),
+            hit_hard_cap=bool((only_cand.get("meta") or {}).get("hit_hard_cap")),
+            dead_air_stall=bool((only_cand.get("meta") or {}).get("dead_air_stall")),
+            preset_a_path=preset_a_path,
+            preset_b_path=preset_b_path,
+            api_key=key,
+        )
+        return verdicts, (None, 0.0, 0.0)
+
+    spk_a = (project.get("speakers") or {}).get("host_a") or {}
+    spk_b = (project.get("speakers") or {}).get("host_b") or {}
+    name_a = str(spk_a.get("name") or "Host A")
+    name_b = str(spk_b.get("name") or "Host B")
+    beats = scene.get("display_script") or []
+    beat_lines = [
+        f"{i}. {name_b if b.get('speaker') == 'host_b' else name_a}"
+        + (f" ({b['cue']})" if b.get("cue") else "")
+        + f": {b.get('text', '')}"
+        for i, b in enumerate(beats, start=1)
+        if str(b.get("text") or "").strip()
+    ]
+    cues = scene.get("haru_cues") or {}
+    tweak = str(scene.get("director_tweak") or "").strip()
+    brief_lines = [
+        f"Evaluate {len(surviving)} candidate takes for Podcast Chapter {sid}: {scene.get('title') or sid}",
+        f"Target spoken language: {lang_label} ({lang})",
+        f"Host A (left channel): {name_a} — {str(spk_a.get('speaking_style') or '')[:500]}",
+        f"Host B (right channel): {name_b} — {str(spk_b.get('speaking_style') or '')[:500]}",
+        f"Expected opening speaker: {name_b if scene.get('first_speaker') == 'host_b' else name_a}",
+    ]
+    if beat_lines:
+        brief_lines.append("Planned beats:\n" + "\n".join(beat_lines[:10]))
+    if str(cues.get("background") or "").strip():
+        brief_lines.append(f"Shared background facts: {str(cues['background'])[:900]}")
+    if str(cues.get("situation_a") or "").strip():
+        brief_lines.append(f"Host A brief: {str(cues['situation_a'])[:900]}")
+    if str(cues.get("situation_b") or "").strip():
+        brief_lines.append(f"Host B brief: {str(cues['situation_b'])[:900]}")
+    if tweak:
+        brief_lines.append(f"Director tweak: {tweak[:400]}")
+
+    def _head_tail(s: str, limit: int = 900) -> str:
+        if len(s) <= limit:
+            return s
+        half = limit // 2 - 8
+        return f"{s[:half]} ... {s[-half:]}"
+
+    try:
+        with ExitStack() as stack:
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pod-dec-batch-")))
+            raw_items: list[Any] = [decisions.text("\n".join(brief_lines))]
+            ref_a_blocks = _reference_snippet_block(preset_a_path, f"Reference voice for Host A ({name_a}):", tmp_dir, "ref_a")
+            ref_b_blocks = _reference_snippet_block(preset_b_path, f"Reference voice for Host B ({name_b}):", tmp_dir, "ref_b")
+            has_refs = bool(ref_a_blocks or ref_b_blocks)
+            raw_items.extend(ref_a_blocks)
+            raw_items.extend(ref_b_blocks)
+
+            questions: dict[str, dict[str, Any]] = {}
+            choice_opts: dict[str, str] = {}
+            for cand, _local, tx_a, tx_b in surviving:
+                t_num = int(cand["take_num"])
+                sfx = f"_{t_num}"
+                stereo = _mix_preview_stereo(cand["stem_a"], cand["stem_b"])
+                dur_s = float(len(stereo)) / float(SAMPLE_RATE_NATIVE) if len(stereo) else 1.0
+                chapter_audio = _write_compact_audio(stereo, SAMPLE_RATE_NATIVE, tmp_dir, f"{sid}_t{t_num}")
+                tx_note = (
+                    f"\nCaptured transcript (Take {t_num}): {name_a}: {_head_tail(tx_a)} | {name_b}: {_head_tail(tx_b)}"
+                    if (tx_a or tx_b)
+                    else ""
+                )
+                raw_items.append(
+                    decisions.text(
+                        f"Take {t_num} stereo audio ({name_a} slightly left, {name_b} slightly right):{tx_note}"
+                    )
+                )
+                raw_items.append(decisions.media_spec(chapter_audio, duration_s=dur_s))
+                voice_q = (
+                    f"In Take {t_num}, how clear, natural, distinct, and faithful to the attached host reference voices are the two speakers?"
+                    if has_refs
+                    else f"In Take {t_num}, how clear, natural, distinct, and free of distortion or codec glitches are the two hosts' voices?"
+                )
+                questions[f"beat_coverage{sfx}"] = decisions.score(
+                    f"In Take {t_num}, how faithfully do the two hosts cover the planned chapter beats, concrete facts, and director tweak?",
+                    CHAPTER_BEATS_LEVELS,
+                )
+                questions[f"natural_flow{sfx}"] = decisions.score(
+                    f"In Take {t_num}, how natural, balanced, and engaging is the two-host conversational flow, chemistry, and turn-taking?",
+                    CHAPTER_FLOW_LEVELS,
+                )
+                questions[f"voice_fidelity{sfx}"] = decisions.score(voice_q, CHAPTER_VOICE_LEVELS)
+                questions[f"ending_clean{sfx}"] = decisions.score(
+                    f"Does Take {t_num} end cleanly on a complete closing thought and natural pause?",
+                    CHAPTER_ENDING_LEVELS,
+                )
+                questions[f"overall{sfx}"] = decisions.score(
+                    f"Rate the overall broadcast quality of Take {t_num}.",
+                    CHAPTER_OVERALL_LEVELS,
+                )
+                questions[f"repetition_loop{sfx}"] = decisions.yes_no(
+                    f"In Take {t_num}, does either host get stuck in a repetition loop?",
+                    yes="Clear repetitive loop or stalled echo spiral.",
+                    no="Normal natural progression without looping.",
+                )
+                questions[f"language_drift{sfx}"] = decisions.yes_no(
+                    f"In Take {t_num}, does either host switch away from {lang_label} into a different language?",
+                    yes="Switches sentences or phrases into the wrong language.",
+                    no=f"Stays naturally in {lang_label} throughout.",
+                )
+                questions[f"monologue_imbalance{sfx}"] = decisions.yes_no(
+                    f"In Take {t_num}, does one host dominate almost the entire chapter in a monologue?",
+                    yes="Severely one-sided monologue or one silent host.",
+                    no="Healthy two-way exchange where both hosts contribute meaningfully.",
+                )
+                questions[f"audio_artifacts{sfx}"] = decisions.yes_no(
+                    f"In Take {t_num}, are there severe audio defects (garbled speech, loud static, harsh clipping, or dead air)?",
+                    yes="Severe audio artifacts, garbling, or dead air.",
+                    no="Clean, intelligible studio speech throughout.",
+                )
+                choice_opts[f"take_{t_num}"] = f"Take {t_num} is the strongest, cleanest, best-paced chapter performance."
+            choice_opts["tie"] = "Top candidate takes are roughly equal."
+            questions["winner"] = decisions.choice(
+                f"Across the candidate takes for chapter {sid}, which take is best overall?",
+                choice_opts,
+            )
+
+            blocks = decisions.prepare_input_blocks(
+                raw_items, key=key, stack=stack, question_count=len(questions),
+            )
+            answers = decisions.decide(questions, blocks, key=key, timeout=150)
+
+        for cand, local, _tx_a, _tx_b in surviving:
+            t_num = int(cand["take_num"])
+            verdicts[t_num] = _verdict_from_chapter_answers(
+                answers, suffix=f"_{t_num}", local=local, lang=lang, now=now,
+            )
+        picked, _prob, margin, conf = decisions.choice_result(answers.get("winner"))
+        return verdicts, (picked, margin, conf)
+    except Exception as exc:
+        print(f"[podcast:decision] Batched chapter {sid} Decision review skipped ({exc})", flush=True)
+        for cand, local, _tx_a, _tx_b in surviving:
+            verdicts[int(cand["take_num"])] = _local_only_chapter_verdict(local, lang, now, error_msg=str(exc))
+        return verdicts, (None, 0.0, 0.0)
+
+
 def score_chapter_takes(
     project: Mapping[str, Any],
     project_dir: Path,
@@ -1037,11 +1364,47 @@ def score_chapter_takes(
     api_key: str = "",
     max_parallel: int = 3,
 ) -> list[dict[str, Any]]:
-    """Score multiple parallel chapter takes (sequential on free tier, bounded parallel on paid) + tie-break top 2."""
+    """Score multiple parallel chapter takes in ONE batched Gemini Decision call + inline tie-breaker."""
     from h3_app.jobs import check_cancelled
 
     if not candidates:
         return []
+
+    # Default path: evaluate all candidate takes + pairwise tie-break in a single shared-input Decision request.
+    if len(candidates) >= 2 and evaluate_chapter_take is _DEFAULT_EVALUATE_CHAPTER_TAKE:
+        verdicts_by_num, (picked_winner, win_margin, win_conf) = evaluate_chapter_takes_batch(
+            project,
+            project_dir,
+            scene_index,
+            candidates,
+            preset_a_path=preset_a_path,
+            preset_b_path=preset_b_path,
+            api_key=api_key,
+        )
+        for cand in candidates:
+            cand["decision"] = verdicts_by_num.get(int(cand["take_num"]))
+        ranked = sorted(
+            candidates,
+            key=lambda c: (
+                bool((c.get("decision") or {}).get("pass", False)),
+                int((c.get("decision") or {}).get("score") or 0),
+                -int(c["take_num"]),
+            ),
+            reverse=True,
+        )
+        if (
+            len(ranked) >= 2
+            and picked_winner
+            and picked_winner.startswith("take_")
+            and (win_margin >= 0.12 or win_conf >= 0.65)
+            and isinstance(ranked[0].get("decision"), dict)
+            and isinstance(ranked[1].get("decision"), dict)
+            and bool(ranked[0]["decision"].get("pass")) == bool(ranked[1]["decision"].get("pass"))
+            and abs(int(ranked[0]["decision"].get("score") or 0) - int(ranked[1]["decision"].get("score") or 0)) <= 6
+        ):
+            if picked_winner == f"take_{int(ranked[1]['take_num'])}":
+                ranked[0], ranked[1] = ranked[1], ranked[0]
+        return ranked
 
     def _score_one(cand: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         check_cancelled()
@@ -1062,7 +1425,7 @@ def score_chapter_takes(
 
     tier = decisions.load_decision_settings().tier
     workers = 1 if tier == decisions.TIER_FREE else max(1, min(len(candidates), int(max_parallel)))
-    verdicts_by_num: dict[int, dict[str, Any]] = {}
+    verdicts_by_num = {}
     if workers <= 1:
         for cand in candidates:
             t_num, verdict = _score_one(cand)
@@ -1276,34 +1639,10 @@ def confirm_live_loop(
     Returns ``True`` (stuck loop -> nudge), ``False`` (normal progression -> do NOT interrupt),
     or ``None`` when Decision is unavailable or unreachable.
     """
-    key = decisions.key_or_none(api_key)
-    if key is None or len(utterances) < 3:
+    health = evaluate_live_health(utterances, topic=topic, api_key=api_key)
+    if not isinstance(health, dict) or health.get("loop_prob") is None:
         return None
-    recent = list(utterances)[-8:]
-    transcript = "\n".join(f"{who}: {txt}" for who, txt in recent)
-    context = (
-        (f"Live podcast topic: {topic[:300]}\n\n" if topic else "")
-        + "Most recent live dialogue turns (chronological):\n"
-        + transcript
-    )
-    questions = {
-        "is_loop": decisions.yes_no(
-            "Are the two live podcast hosts genuinely stuck in a repetitive loop—repeating the same "
-            "point, phrase, or hollow agreement without adding new ideas—such that an automatic "
-            "fresh-angle nudge is needed? Answer NO if they are naturally developing the topic, "
-            "telling a story, or merely reusing normal topic keywords.",
-            yes="Genuinely stuck repeating the same phrase or circular agreement with no forward motion.",
-            no="Normal conversation progression, storytelling, or healthy back-and-forth.",
-        )
-    }
-    try:
-        answers = decisions.decide(questions, decisions.text(context), key=key, timeout=15)
-        prob = decisions.yes_probability(answers.get("is_loop"))
-        if prob is None:
-            return None
-        return prob >= 0.65
-    except Exception:
-        return None
+    return bool(health.get("is_loop"))
 
 
 def evaluate_live_health(

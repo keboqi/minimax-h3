@@ -1033,12 +1033,14 @@ def detect_lip_sync_plan(
         yield "Resolving uncertain speakers with Gemini Decision"
         _ls.check_cancelled()
         player = load_player(dub) if source == dub else None
-        max_batches = 12 if decisions.load_decision_settings().tier == decisions.TIER_PAID else 4
+        is_paid = decisions.load_decision_settings().tier == decisions.TIER_PAID
+        max_batches = 12 if is_paid else 4
+        batch_tokens = 160_000 if is_paid else 40_000
         assignments = resolve_uncertain_with_gemini_decision(
             video=source, scan=scan, lines=saved_lines, assignments=assignments,
             original_audio=player.original if player is not None else None,
             api_key=gemini_api_key, cache_dir=effective_scan_cache,
-            max_batches=max_batches, stats_out=decision_summary,
+            max_tokens_per_batch=batch_tokens, max_batches=max_batches, stats_out=decision_summary,
         )
     automatic = {}
     if merged_overrides:

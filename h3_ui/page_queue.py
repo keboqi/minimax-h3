@@ -15,6 +15,7 @@ from typing import Any, Callable
 import uuid
 
 from h3_app.errors import H3Error
+from h3_app.llm.gemini import owner_context
 from h3_app.workspace_activity import workspace_task
 
 from .page_runs import Run
@@ -318,7 +319,8 @@ class RunQueues:
                 queue.current = item
                 item.started_at = time.time()
                 self._checkpoint(queue)
-                self.process(queue, item)
+                with owner_context(queue.owner):
+                    self.process(queue, item)
                 item.finished_at = time.time()
                 self._checkpoint(queue)
         except Exception as exc:  # The page shows every failure; nothing else reads it.
@@ -335,7 +337,8 @@ class RunQueues:
                     and all(item.state not in (WAITING, FAILED, STOPPED, BLOCKED, *self.working)
                             for item in queue.items)):
                 try:
-                    chain_next(queue)
+                    with owner_context(queue.owner):
+                        chain_next(queue)
                 except Exception as exc:
                     queue.error = f"chain_next failed: {exc}"
                     self._checkpoint(queue)

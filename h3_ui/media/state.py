@@ -10,6 +10,8 @@ Gradio view stays built but unseen for the published API and the modules that st
 
 from __future__ import annotations
 
+from collections import OrderedDict
+
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -249,10 +251,15 @@ class MediaPageState:
             )
         )
 
+    SEMANTIC_POOL_SIZE = 80
+    SEMANTIC_LEXICAL_PREFETCH = 50
+    SEMANTIC_CACHE_MAX = 64
+
     def __init__(self, services: MediaPageServices):
         self.services = services
         self.lock = RLock()
         self.intents: dict[str, DeletionIntent] = {}
+        self._semantic_cache: OrderedDict[tuple[str, str, bool, int, str], list[tuple[str, float]]] = OrderedDict()
 
     @property
     def controller(self):
@@ -302,13 +309,53 @@ class MediaPageState:
         summary = self.summary(mode, engine)
         limit = max(1, min(int(limit), 2000))
         sort = sort if sort in {value for _label, value in SORTS} else "newest"
-        use_semantic = bool(semantic and (query or "").strip() and decisions.key_or_none("") is not None)
-        inv_query = "" if use_semantic else (query or "")
-        inv_limit = max(limit, 50) if use_semantic else limit
-        matching = index.inventory(mode, inv_query, bool(favorite), limit=inv_limit, engine=summary["engine"], sort=sort)
-        page = self.controller.refresh_media_page(mode, limit, paths=matching)
+        cleaned_query = " ".join(str(query or "").split())
+        use_semantic = bool(semantic and cleaned_query and decisions.key_or_none("") is not None)
+        version = int(index.versions.get(mode, 0))
+        if use_semantic:
+            pool_cap = max(limit, self.SEMANTIC_POOL_SIZE)
+            seen_paths: dict[str, Path] = {}
+            merged_records: dict[str, dict[str, Any]] = {}
+
+            def _absorb(inv_res) -> None:
+                for p in getattr(inv_res, "paths", ()) or ():
+                    key_p = str(Path(p))
+                    if key_p not in seen_paths and len(seen_paths) < pool_cap:
+                        seen_paths[key_p] = Path(p)
+                for rec in getattr(inv_res, "records", ()) or ():
+                    if isinstance(rec, dict) and rec.get("path"):
+                        merged_records.setdefault(str(Path(rec["path"])), rec)
+
+            # Stage 1: pull exact/partial lexical & tag matches from across the entire library (regardless of age).
+            _absorb(index.inventory(
+                mode, cleaned_query, bool(favorite),
+                limit=self.SEMANTIC_LEXICAL_PREFETCH, engine=summary["engine"], sort=sort,
+            ))
+            tokens = [tok for tok in cleaned_query.split() if len(tok) >= 3][:3]
+            if len(tokens) > 1 and len(seen_paths) < self.SEMANTIC_LEXICAL_PREFETCH:
+                for tok in tokens:
+                    _absorb(index.inventory(
+                        mode, tok, bool(favorite),
+                        limit=max(16, self.SEMANTIC_LEXICAL_PREFETCH // len(tokens)),
+                        engine=summary["engine"], sort=sort,
+                    ))
+            # Stage 2: backfill with recent/sorted catalog assets so pure conceptual matches without keyword overlap are evaluated.
+            recent_inv = index.inventory(
+                mode, "", bool(favorite),
+                limit=pool_cap, engine=summary["engine"], sort=sort,
+            )
+            _absorb(recent_inv)
+            from types import SimpleNamespace
+
+            pooled_paths = tuple(seen_paths.values())
+            pooled_records = tuple(merged_records[k] for k in seen_paths if k in merged_records)
+            total_assets = max(len(pooled_paths), int(getattr(recent_inv, "total", len(pooled_paths))))
+            matching = SimpleNamespace(paths=pooled_paths, records=pooled_records, total=total_assets, kind=mode)
+            page = self.controller.refresh_media_page(mode, max(limit, len(pooled_paths)), paths=matching)
+        else:
+            matching = index.inventory(mode, query or "", bool(favorite), limit=limit, engine=summary["engine"], sort=sort)
+            page = self.controller.refresh_media_page(mode, limit, paths=matching)
         rows = {str(Path(row["path"])): row for row in getattr(matching, "records", ())}
-        version = index.versions.get(mode, 0)
         items = []
         for path, (thumb, caption) in zip(page.paths, page.items):
             resolved = Path(path)
@@ -355,15 +402,37 @@ class MediaPageState:
                 "review_score": rev_score,
             })
         reranked = False
-        if semantic and (query or "").strip() and len(items) > 1:
-            candidates = [
-                (it["path"], f"{it['name']} {it['caption']} {' '.join(it['tags'])}")
-                for it in items
-            ]
-            try:
-                scored = media_review.rerank_media_by_query(candidates, query, limit=min(len(items), 20))
-            except Exception:
-                scored = []
+        has_more_pooled = False
+        if use_semantic and len(items) > 1:
+            cache_key = (mode, str(summary["engine"] or ""), bool(favorite), version, cleaned_query.lower())
+            scored: list[tuple[str, float]] | None = None
+            with self.lock:
+                cached_scores = self._semantic_cache.get(cache_key)
+                if cached_scores is not None:
+                    self._semantic_cache.move_to_end(cache_key)
+                    scored = list(cached_scores)
+            if scored is None:
+                candidates = [
+                    (
+                        it["path"],
+                        f"{it['name']} {it['engine']} {it['caption']} {' '.join(it['tags'])}".strip(),
+                    )
+                    for it in items[:self.SEMANTIC_POOL_SIZE]
+                ]
+                try:
+                    scored = media_review.rerank_media_by_query(
+                        candidates,
+                        cleaned_query,
+                        limit=min(len(candidates), self.SEMANTIC_POOL_SIZE),
+                    )
+                except Exception:
+                    scored = []
+                if scored:
+                    with self.lock:
+                        self._semantic_cache.pop(cache_key, None)
+                        while len(self._semantic_cache) >= self.SEMANTIC_CACHE_MAX:
+                            self._semantic_cache.popitem(last=False)
+                        self._semantic_cache[cache_key] = list(scored)
             if scored:
                 by_path = {it["path"]: it for it in items}
                 ordered = []
@@ -375,12 +444,16 @@ class MediaPageState:
                 for it in items:
                     if it["path"] in by_path:
                         ordered.append(it)
-                items = ordered
+                has_more_pooled = len(ordered) > limit
+                items = ordered[:limit]
                 reranked = True
+            elif len(items) > limit:
+                has_more_pooled = True
+                items = items[:limit]
         status = f"{page.total} matching assets · {page.status}" + (
             " · Use Scan historical media to add older or externally created outputs." if page.total == 0 else "")
-        return {"items": items, "total": page.total, "more": page.next_cursor is not None, "status": status,
-                "semantic": reranked, **summary}
+        return {"items": items, "total": page.total, "more": bool(page.next_cursor is not None or has_more_pooled),
+                "status": status, "semantic": reranked, **summary}
 
     # The selected item -----------------------------------------------------------
     def describe(self, mode: str, path: str) -> dict[str, Any]:

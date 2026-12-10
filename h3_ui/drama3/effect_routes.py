@@ -138,6 +138,8 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
             return {**payload(owner_of(request), name), "message": "Shot regions are already available."}
         owner, session = owner_of(request), session_of(request)
         runtime = export.deps.runtime_config()
+        refine_roles = bool(body.get("decision_refine", False))
+        decision_key = str(body.get("gemini_api_key") or "")
 
         def work(run):
             failures = []
@@ -150,7 +152,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                         run.status = f"Segmenting shot {index}/{len(pending)} with SAM 3.1…"
                         check_cancelled()
                         try:
-                            effect_regions.segment(folder / image, labels, services, runtime)
+                            effect_regions.segment(folder / image, labels, services, runtime, refine_roles=True, api_key=decision_key) if refine_roles else effect_regions.segment(folder / image, labels, services, runtime)
                         except (H3Error, OSError) as exc:
                             check_cancelled()
                             failures.append(str(exc))
@@ -218,8 +220,10 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
     @guarded
     def generate_effects(name: str, request: Request, body: dict = Body(...)):
         include_manual = body.get("include_manual") is True
+        audit_with_decision = bool(body.get("decision_audit", False))
         shots, token = current_prompt(name, include_manual)
         writer = writer_service(body)
+        decision_key = str(body.get("gemini_api_key") or (writer[1] if len(writer) > 1 else "") or "")
         runtime = export.deps.runtime_config()
 
         def work(run):
@@ -244,6 +248,25 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                     if reply is None:
                         return
                     decisions.extend(effect_enhancement.check_reply(reply, batch, token, verify_revision=False))
+                if audit_with_decision and not run.stop_requested:
+                    folder_dir, shot_items, _, _, _ = effect_context(name)
+                    by_sid = {it["shot_id"]: it for it in shot_items}
+                    for dec_item in decisions:
+                        if dec_item.get("action") == "replace" and dec_item.get("effects"):
+                            shot_info = by_sid.get(dec_item.get("shot_id"))
+                            if shot_info and shot_info.get("image"):
+                                qc = effect_enhancement.audit_effect_stack_with_decision(
+                                    folder_dir / shot_info["image"],
+                                    dec_item["effects"],
+                                    shot_prompt=str(shot_info.get("prompt") or ""),
+                                    api_key=decision_key,
+                                )
+                                if isinstance(qc, dict):
+                                    dec_item["decision_qc"] = qc
+                                    if not qc.get("pass", True):
+                                        warns = list(dec_item.get("warnings") or ())
+                                        warns.append("Gemini Decision flagged effect stack balance or scene fit.")
+                                        dec_item["warnings"] = warns
                 with runs.lock:
                     if not run.stop_requested:
                         store_effect_proposal(name, include_manual, decisions=decisions, expected=token)

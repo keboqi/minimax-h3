@@ -15,6 +15,11 @@ For light Gemini models (`gemini-3.5-flash-lite`, `gemini-decision-1`, `gemma-4-
 
 All other Gemini models (including Pro/Flash prompt models and Nano Banana image models) use: explicit/UI key > System session key > `GEMINI_API_KEY` (they never use `GEMINI_FREE_API_KEY`). On Modal deployments, add `GEMINI_FREE_API_KEY` to the `custom-secret` secret (`H3_MODAL_HF_SECRET`) in each workspace for it to take effect.
 
+### Gemini Decision (`gemini-decision-1`) vs. Gemma checks
+
+- **Gemini Decision (`h3_app/llm/decisions.py`)** handles closed-set probability, ordered rubric scoring, candidate ranking, and multimodal audio/video/image quality gates across Media, Storyboard, Audio Studio, Podcast Studio, Dubbing, Soundstage, Remake, and Avatar Studio. Toggle globally via `H3_DECISION=0` or the **System** page (`free` vs `paid` rate-limit tier). Requests share an in-process 60s RPM/TPM budget with duration/resolution-aware token estimates and a short-TTL Files API URI cache.
+- **Gemma (`h3_app/llm/gemma.py`)** handles short text-synthesis repairs (such as Pinyin/Arpabet reading-note repairs in `h3_app/drama3/gemma_checks.py`) and serves as a text fallback when Decision is disabled.
+
 ## LTX 2.5
 
 The gated LTX-2.5 distilled transformers are available as **INT8 ConvRot

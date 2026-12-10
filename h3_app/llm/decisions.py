@@ -11,12 +11,14 @@ retries a failed chunk in halves so one blocked item does not lose the whole bat
 
 from __future__ import annotations
 
+import atexit
 import base64
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import ExitStack
 from dataclasses import dataclass
 import datetime
 from email.utils import parsedate_to_datetime
+import hashlib
 import json
 import math
 import os
@@ -26,6 +28,7 @@ import re
 import threading
 import time
 from typing import Any, Iterable, Mapping
+import wave
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -34,7 +37,7 @@ from h3_app.catalog import GEMINI_API_ROOT
 from h3_app.errors import H3Error
 
 from . import media_type
-from .gemini import error, resolve_key, session_key_status
+from .gemini import Session as _GeminiSession, delete_uploaded_file, error, resolve_key, session_key_status
 
 MODEL = "gemini-decision-1"
 ENDPOINT = f"{GEMINI_API_ROOT}/v1beta/decisions"
@@ -45,6 +48,11 @@ DEFAULT_CHUNK = 200
 # Inline media is limited to 100 MB per request; base64 grows it by a third.
 MAX_INLINE_BYTES = 60 * 1024 * 1024
 FILES_API_THRESHOLD_BYTES = 15 * 1024 * 1024
+# Multi-chunk batches upgrade earlier so large base64 payloads are not re-sent per chunk.
+MULTI_CHUNK_FILES_THRESHOLD_BYTES = 4 * 1024 * 1024
+FILE_CACHE_TTL_SECONDS = 25 * 60.0
+FILE_CACHE_MAX_ENTRIES = 128
+SETTINGS_CACHE_TTL_SECONDS = 5.0
 RETRY_STATUS = (429, 500, 502, 503, 504)
 # Refused (HTTP 400) requests one ``decide`` call may retry in halves before it gives up.
 MAX_REFUSED = 12
@@ -95,49 +103,76 @@ def _normalize_tier(raw: Any, default: str = TIER_FREE) -> str:
     return value if value in TIERS else default
 
 
+_settings_lock = threading.Lock()
+_settings_cache: tuple[int, float, DecisionSettings] | None = None
+
+
+def _invalidate_settings_cache() -> None:
+    global _settings_cache
+    with _settings_lock:
+        _settings_cache = None
+
+
+def _resolve_store(store=None):
+    if store is not None:
+        return store
+    try:
+        from h3_app.jobs import JOBS
+
+        return JOBS.store
+    except Exception:
+        return None
+
+
 def load_decision_settings(store=None) -> DecisionSettings:
     """Load persisted Decision settings from WorkspaceStore (defaulting to enabled + free tier)."""
-    target = store
-    if target is None:
-        try:
-            from h3_app.jobs import JOBS
-
-            target = JOBS.store
-        except Exception:
-            target = None
+    global _settings_cache
+    target = _resolve_store(store)
     if target is None or not hasattr(target, "get_setting"):
         return DecisionSettings()
+    store_id = id(target)
+    now = time.monotonic()
+    with _settings_lock:
+        cached = _settings_cache
+        if cached is not None and cached[0] == store_id and (now - cached[1]) < SETTINGS_CACHE_TTL_SECONDS:
+            return cached[2]
     try:
         raw = target.get_setting(SETTINGS_KEY)
         if not raw:
-            return DecisionSettings()
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            return DecisionSettings()
-        return DecisionSettings(
-            enabled=bool(parsed.get("enabled", True)),
-            tier=_normalize_tier(parsed.get("tier"), default=TIER_FREE),
-        )
+            resolved = DecisionSettings()
+        else:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                resolved = DecisionSettings()
+            else:
+                resolved = DecisionSettings(
+                    enabled=bool(parsed.get("enabled", True)),
+                    tier=_normalize_tier(parsed.get("tier"), default=TIER_FREE),
+                )
     except Exception:
-        return DecisionSettings()
+        resolved = DecisionSettings()
+    with _settings_lock:
+        _settings_cache = (store_id, now, resolved)
+    return resolved
 
 
 def save_decision_settings(settings: DecisionSettings, store=None) -> DecisionSettings:
     """Validate and persist Decision settings into WorkspaceStore."""
+    global _settings_cache
     validated = DecisionSettings(
         enabled=bool(settings.enabled),
         tier=_normalize_tier(settings.tier, default=TIER_FREE),
     )
-    target = store
-    if target is None:
-        from h3_app.jobs import JOBS
-
-        target = JOBS.store
+    target = _resolve_store(store)
     if target is not None and hasattr(target, "set_setting"):
         target.set_setting(
             SETTINGS_KEY,
             json.dumps({"enabled": validated.enabled, "tier": validated.tier}, sort_keys=True),
         )
+        with _settings_lock:
+            _settings_cache = (id(target), time.monotonic(), validated)
+    else:
+        _invalidate_settings_cache()
     return validated
 
 
@@ -192,6 +227,18 @@ class _DecisionBudget:
                 wait_for = min(wait_for, remaining - 2.0)
             time.sleep(min(wait_for, 5.0))
 
+    def rollback(self, entry: list[Any] | None) -> None:
+        """Release a reservation that aborted before any HTTP request was dispatched."""
+        if entry is None:
+            return
+        with self._lock:
+            try:
+                self._window.remove(entry)
+            except ValueError:
+                pass
+            self._requests = max(0, self._requests - 1)
+            self._input_tokens = max(0, self._input_tokens - int(entry[1]))
+
     def settle(self, entry: list[Any], actual_tokens: int) -> None:
         if actual_tokens <= 0:
             return
@@ -230,18 +277,177 @@ class _DecisionBudget:
             self._last_error = ""
 
 
+class _UploadedMediaCache:
+    """Thread-safe short-TTL cache of active Gemini Files API uploads keyed by file identity & API key."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[str, str, int, int], tuple[float, str, dict[str, Any]]] = OrderedDict()
+
+    @staticmethod
+    def _key_digest(key: str) -> str:
+        return hashlib.sha256(str(key or "").encode("utf-8")).hexdigest()[:16]
+
+    def get(self, key: str, resolved_path: Path, mtime_ns: int, size: int) -> dict[str, Any] | None:
+        if FILE_CACHE_TTL_SECONDS <= 0:
+            return None
+        cache_key = (self._key_digest(key), str(resolved_path), int(mtime_ns), int(size))
+        expired_to_delete: tuple[str, str] | None = None
+        now = time.monotonic()
+        with self._lock:
+            found = self._entries.get(cache_key)
+            if found is None:
+                return None
+            expires_at, api_key, info = found
+            if now >= expires_at:
+                self._entries.pop(cache_key, None)
+                name = str(info.get("name") or "").strip()
+                if name:
+                    expired_to_delete = (api_key, name)
+                found = None
+            else:
+                self._entries.move_to_end(cache_key)
+                result = dict(info)
+        if expired_to_delete is not None:
+            delete_uploaded_file(*expired_to_delete)
+            return None
+        return result
+
+    def put(self, key: str, resolved_path: Path, mtime_ns: int, size: int, info: Mapping[str, Any]) -> None:
+        if FILE_CACHE_TTL_SECONDS <= 0:
+            return
+        cache_key = (self._key_digest(key), str(resolved_path), int(mtime_ns), int(size))
+        now = time.monotonic()
+        expires_at = now + float(FILE_CACHE_TTL_SECONDS)
+        evicted: list[tuple[str, str]] = []
+        with self._lock:
+            stale_keys = [k for k, (exp, _ak, _inf) in self._entries.items() if now >= exp and k != cache_key]
+            for sk in stale_keys:
+                _exp, ak, inf = self._entries.pop(sk)
+                if inf.get("name"):
+                    evicted.append((ak, str(inf["name"])))
+            prev = self._entries.pop(cache_key, None)
+            if prev is not None and prev[2].get("name") and prev[2].get("name") != info.get("name"):
+                evicted.append((prev[1], str(prev[2]["name"])))
+            while len(self._entries) >= max(1, int(FILE_CACHE_MAX_ENTRIES)):
+                _old_k, (_exp, ak, inf) = self._entries.popitem(last=False)
+                if inf.get("name"):
+                    evicted.append((ak, str(inf["name"])))
+            self._entries[cache_key] = (expires_at, key, dict(info))
+        for ak, name in evicted:
+            delete_uploaded_file(ak, name)
+
+    def clear(self, *, delete_remote: bool = False) -> None:
+        to_delete: list[tuple[str, str]] = []
+        with self._lock:
+            if delete_remote:
+                for _exp, ak, inf in self._entries.values():
+                    if inf.get("name"):
+                        to_delete.append((ak, str(inf["name"])))
+            self._entries.clear()
+        for ak, name in to_delete:
+            delete_uploaded_file(ak, name)
+
+    def size(self) -> int:
+        now = time.monotonic()
+        with self._lock:
+            return sum(1 for exp, _ak, _inf in self._entries.values() if exp > now)
+
+
 _BUDGET = _DecisionBudget()
+_FILE_CACHE = _UploadedMediaCache()
+atexit.register(_FILE_CACHE.clear, delete_remote=True)
+
+_token_hint_lock = threading.Lock()
+_uri_token_hints: OrderedDict[tuple[str, str], int] = OrderedDict()
+_inline_token_hints: OrderedDict[tuple[str, int, str, str], int] = OrderedDict()
+_MAX_TOKEN_HINTS = 512
+
+
+def _record_uri_token_hint(uri: str, resolution: str, tokens: int) -> None:
+    key = (str(uri), str(resolution or "low"))
+    with _token_hint_lock:
+        _uri_token_hints.pop(key, None)
+        while len(_uri_token_hints) >= _MAX_TOKEN_HINTS:
+            _uri_token_hints.popitem(last=False)
+        _uri_token_hints[key] = max(32, int(tokens))
+
+
+def _record_inline_token_hint(kind: str, b64_data: str, resolution: str, tokens: int) -> None:
+    key = (str(kind), len(b64_data), b64_data[:24], str(resolution or "low"))
+    with _token_hint_lock:
+        _inline_token_hints.pop(key, None)
+        while len(_inline_token_hints) >= _MAX_TOKEN_HINTS:
+            _inline_token_hints.popitem(last=False)
+        _inline_token_hints[key] = max(32, int(tokens))
+
+
+def _probe_wav_duration(path: Path) -> float | None:
+    if path.suffix.lower() != ".wav":
+        return None
+    try:
+        with wave.open(str(path), "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if rate > 0 and frames >= 0:
+                return float(frames) / float(rate)
+    except Exception:
+        return None
+    return None
+
+
+def _estimate_media_tokens_from_stats(
+    kind: str,
+    *,
+    byte_size: int,
+    resolution: str = "low",
+    duration_s: float | None = None,
+) -> int:
+    res = str(resolution or "low").lower()
+    if kind == "image":
+        return 1120 if res in ("high", "ultra_high") else (560 if res == "medium" else 280)
+    if kind == "audio":
+        dur = duration_s if (duration_s is not None and duration_s > 0) else max(1.0, float(byte_size) / 8_000.0)
+        return max(128, min(24_000, int(math.ceil(dur * 40.0))))
+    # Video token rates scale sharply with resolution and duration.
+    rate = 360.0 if res in ("high", "ultra_high") else (220.0 if res == "medium" else 90.0)
+    if duration_s is not None and duration_s > 0:
+        dur = float(duration_s)
+    else:
+        bytes_per_sec = 240_000.0 if res in ("high", "ultra_high") else (150_000.0 if res == "medium" else 75_000.0)
+        dur = max(1.5, min(180.0, float(byte_size) / bytes_per_sec))
+    return max(256, min(48_000, int(math.ceil(dur * rate))))
+
+
+def _estimate_local_file_tokens(path: Path, kind: str, *, resolution: str = "low", duration_s: float | None = None) -> int:
+    size = path.stat().st_size if path.is_file() else 0
+    resolved_dur = duration_s if (duration_s is not None and duration_s > 0) else (
+        _probe_wav_duration(path) if kind == "audio" else None
+    )
+    return _estimate_media_tokens_from_stats(kind, byte_size=size, resolution=resolution, duration_s=resolved_dur)
+
+
+def clear_file_cache(*, delete_remote: bool = False) -> None:
+    """Clear cached Gemini Files API URIs (optionally deleting remote files immediately)."""
+    _FILE_CACHE.clear(delete_remote=delete_remote)
 
 
 def usage_stats(*, tier: str | None = None) -> dict[str, Any]:
     """Return sliding-window RPM/TPM and cumulative request/token telemetry."""
     resolved_tier = _normalize_tier(tier) if tier is not None else load_decision_settings().tier
-    return _BUDGET.stats(tier=resolved_tier)
+    stats = _BUDGET.stats(tier=resolved_tier)
+    stats["cached_files"] = _FILE_CACHE.size()
+    return stats
 
 
 def reset_budget() -> None:
-    """Reset the in-process Decision budget and telemetry counters."""
+    """Reset the in-process Decision budget, settings cache, and in-memory file URI cache."""
     _BUDGET.reset()
+    _invalidate_settings_cache()
+    _FILE_CACHE.clear(delete_remote=False)
+    with _token_hint_lock:
+        _uri_token_hints.clear()
+        _inline_token_hints.clear()
 
 
 def decision_status(owner: str | None = None, store=None) -> dict[str, Any]:
@@ -250,6 +456,8 @@ def decision_status(owner: str | None = None, store=None) -> dict[str, Any]:
     env_disabled = env_raw in ("0", "off", "false", "no")
     cfg = load_decision_settings(store=store)
     key_info = session_key_status(owner)
+    usage = _BUDGET.stats(tier=cfg.tier)
+    usage["cached_files"] = _FILE_CACHE.size()
     return {
         "enabled": (not env_disabled) and cfg.enabled,
         "setting_enabled": cfg.enabled,
@@ -257,7 +465,7 @@ def decision_status(owner: str | None = None, store=None) -> dict[str, Any]:
         "tier": cfg.tier,
         "model": MODEL,
         "key_ready": key_info["active_source"] != "none",
-        "usage": _BUDGET.stats(tier=cfg.tier),
+        "usage": usage,
     }
 
 
@@ -288,6 +496,26 @@ def key_or_none(temporary_key: str | None = None) -> str | None:
     return key or None
 
 
+def resolve_decision_key(
+    temporary_key: str | None = None,
+    *,
+    required: bool = False,
+    action: str = "Gemini Decision check",
+) -> str | None:
+    """Resolve the active Gemini Decision API key, raising a uniform ``H3Error`` when ``required=True``."""
+    if not enabled():
+        if required:
+            raise H3Error(f"{action} is turned off (H3_DECISION=0).")
+        return None
+    key = key_or_none(temporary_key)
+    if key is None and required:
+        raise H3Error(
+            f"{action} uses Gemini Decision ({MODEL}): set GEMINI_API_KEY or GEMINI_FREE_API_KEY, "
+            "or enter a Gemini API key in System."
+        )
+    return key
+
+
 # Questions ---------------------------------------------------------------------
 def yes_no(instructions: str, *, yes: str = "", no: str = "") -> dict[str, Any]:
     question: dict[str, Any] = {"type": "noul", "instructions": instructions}
@@ -315,27 +543,40 @@ def text(value: str) -> dict[str, Any]:
     return {"type": "text", "text": str(value)}
 
 
-def media_spec(path: str | Path, *, resolution: str = "low") -> dict[str, Any]:
+def media_spec(path: str | Path, *, resolution: str = "low", duration_s: float | None = None) -> dict[str, Any]:
     """Deferred local media item resolved to inline bytes or a Files API URI by ``prepare_input_blocks``."""
-    return {"_h3_media_path": Path(path), "resolution": resolution}
+    spec: dict[str, Any] = {"_h3_media_path": Path(path), "resolution": resolution}
+    if duration_s is not None and duration_s > 0:
+        spec["duration_s"] = float(duration_s)
+    return spec
 
 
-def media(path: str | Path, *, resolution: str = "low") -> dict[str, Any]:
+def media(path: str | Path, *, resolution: str = "low", duration_s: float | None = None) -> dict[str, Any]:
     """An image, video or audio file sent inline."""
     path = Path(path)
     mime = media_type(path)
     kind = mime.split("/", 1)[0]
     if kind not in ("image", "video", "audio"):
         raise H3Error(f"{path.name} is not an image, video or audio file.")
-    if path.stat().st_size > MAX_INLINE_BYTES:
-        raise H3Error(f"{path.name} is too large to check ({path.stat().st_size // 2**20} MB).")
-    block = {"type": kind, "data": base64.b64encode(path.read_bytes()).decode("ascii"), "mime_type": mime}
+    size = path.stat().st_size
+    if size > MAX_INLINE_BYTES:
+        raise H3Error(f"{path.name} is too large to check ({size // 2**20} MB).")
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    block: dict[str, Any] = {"type": kind, "data": encoded, "mime_type": mime}
     if kind != "audio":
         block["resolution"] = resolution
+    est = _estimate_local_file_tokens(path, kind, resolution=resolution, duration_s=duration_s)
+    _record_inline_token_hint(kind, encoded, resolution, est)
     return block
 
 
-def media_uri(file_info: Mapping[str, Any], path: str | Path, *, resolution: str = "low") -> dict[str, Any]:
+def media_uri(
+    file_info: Mapping[str, Any],
+    path: str | Path,
+    *,
+    resolution: str = "low",
+    duration_s: float | None = None,
+) -> dict[str, Any]:
     """An image, video or audio file already uploaded to the Gemini Files API."""
     path = Path(path)
     mime = str(file_info.get("mimeType") or media_type(path))
@@ -348,6 +589,8 @@ def media_uri(file_info: Mapping[str, Any], path: str | Path, *, resolution: str
     block: dict[str, Any] = {"type": kind, "uri": uri, "mime_type": mime}
     if kind != "audio":
         block["resolution"] = resolution
+    est = _estimate_local_file_tokens(path, kind, resolution=resolution, duration_s=duration_s)
+    _record_uri_token_hint(uri, resolution, est)
     return block
 
 
@@ -357,52 +600,76 @@ def prepare_input_blocks(
     key: str,
     stack: ExitStack,
     default_resolution: str = "low",
+    question_count: int = 0,
+    chunk: int = DEFAULT_CHUNK,
 ) -> list[dict[str, Any]]:
     """Build Decision input blocks, auto-upgrading to the Files API when inline limits are exceeded.
 
     Each entry in ``items`` may be a prebuilt block (``text(...)``, ``media(...)``, ``media_uri(...)``),
-    a ``media_spec(path, resolution=...)``, a ``Path``, or a ``(path, resolution)`` tuple.
+    a ``media_spec(path, resolution=..., duration_s=...)``, a ``Path``, or a ``(path, resolution)`` tuple.
+    Reuses short-TTL active Files API URIs across repeated checks on identical unchanged files.
     """
     from . import gemini
 
     entries = list(items)
-    local_specs: list[tuple[int, Path, str]] = []
+    local_specs: list[tuple[int, Path, str, float | None]] = []
     for idx, item in enumerate(entries):
         if isinstance(item, Mapping) and "_h3_media_path" in item:
-            local_specs.append((idx, Path(item["_h3_media_path"]), str(item.get("resolution") or default_resolution)))
+            dur = item.get("duration_s")
+            dur_val = float(dur) if isinstance(dur, (int, float)) and dur > 0 else None
+            local_specs.append((
+                idx,
+                Path(item["_h3_media_path"]),
+                str(item.get("resolution") or default_resolution),
+                dur_val,
+            ))
         elif isinstance(item, Path):
-            local_specs.append((idx, item, default_resolution))
+            local_specs.append((idx, item, default_resolution, None))
         elif isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], (str, Path)):
-            local_specs.append((idx, Path(item[0]), str(item[1] or default_resolution)))
+            local_specs.append((idx, Path(item[0]), str(item[1] or default_resolution), None))
 
     single_limit = min(MAX_INLINE_BYTES, FILES_API_THRESHOLD_BYTES)
     total_bytes = 0
     any_single_over = False
-    for _idx, path, _res in local_specs:
+    stats_by_index: dict[int, tuple[Path, int, int]] = {}
+    for idx, path, _res, _dur in local_specs:
         mime = media_type(path)
         kind = mime.split("/", 1)[0]
         if kind not in ("image", "video", "audio"):
             raise H3Error(f"{path.name} is not an image, video or audio file.")
-        size = path.stat().st_size
-        total_bytes += size
-        if size > single_limit:
+        st = path.stat()
+        total_bytes += st.st_size
+        if st.st_size > single_limit:
             any_single_over = True
+        stats_by_index[idx] = (path.resolve(), st.st_mtime_ns, st.st_size)
 
-    use_files_api = bool(local_specs) and (total_bytes > MAX_INLINE_BYTES or any_single_over)
-    session = stack.enter_context(gemini.Session(key)) if use_files_api else None
+    multi_chunk = int(question_count) > max(1, int(chunk))
+    use_files_api = bool(local_specs) and (
+        total_bytes > MAX_INLINE_BYTES
+        or any_single_over
+        or (multi_chunk and total_bytes > MULTI_CHUNK_FILES_THRESHOLD_BYTES)
+    )
+    session = None
     uploaded: dict[Path, dict[str, Any]] = {}
 
     resolved_by_index: dict[int, dict[str, Any]] = {}
-    for idx, path, resolution in local_specs:
-        if session is None:
-            resolved_by_index[idx] = media(path, resolution=resolution)
-        else:
-            resolved_path = path.resolve()
-            info = uploaded.get(resolved_path)
-            if info is None:
-                info = session.wait_until_active(session.upload(path))
-                uploaded[resolved_path] = info
-            resolved_by_index[idx] = media_uri(info, path, resolution=resolution)
+    for idx, path, resolution, duration_s in local_specs:
+        if not use_files_api:
+            resolved_by_index[idx] = media(path, resolution=resolution, duration_s=duration_s)
+            continue
+        resolved_path, mtime_ns, size = stats_by_index[idx]
+        info = uploaded.get(resolved_path)
+        if info is None:
+            info = _FILE_CACHE.get(key, resolved_path, mtime_ns, size)
+        if info is None:
+            if session is None:
+                session = stack.enter_context(gemini.Session(key))
+            info = session.wait_until_active(session.upload(path))
+            if isinstance(session, _GeminiSession) and FILE_CACHE_TTL_SECONDS > 0 and info.get("name"):
+                session.retain(str(info["name"]))
+                _FILE_CACHE.put(key, resolved_path, mtime_ns, size, info)
+        uploaded[resolved_path] = info
+        resolved_by_index[idx] = media_uri(info, path, resolution=resolution, duration_s=duration_s)
 
     blocks: list[dict[str, Any]] = []
     for idx, item in enumerate(entries):
@@ -463,6 +730,12 @@ def score_fraction(answer: Mapping[str, Any] | None) -> float | None:
     if levels <= 1 or not math.isfinite(value):
         return None
     return max(0.0, min(1.0, value / (levels - 1)))
+
+
+def score_pct(answer: Mapping[str, Any] | None) -> int | None:
+    """A score answer rounded to an integer 0–100 percentage, or None."""
+    frac = score_fraction(answer)
+    return int(round(frac * 100)) if frac is not None else None
 
 
 def choice_result(answer: Mapping[str, Any] | None) -> tuple[str | None, float, float, float]:
@@ -628,6 +901,31 @@ def _retry_after_seconds(response: Any) -> float | None:
     return min(MAX_RETRY_AFTER_SECONDS, max(0.0, delta)) if math.isfinite(delta) else None
 
 
+def _estimate_block_media_tokens(blk: Mapping[str, Any]) -> int:
+    btype = str(blk.get("type") or "")
+    res = str(blk.get("resolution") or "low")
+    if btype == "image":
+        return 1120 if res in ("high", "ultra_high") else (560 if res == "medium" else 280)
+    if btype in ("video", "audio"):
+        uri = blk.get("uri")
+        if isinstance(uri, str) and uri:
+            with _token_hint_lock:
+                hinted = _uri_token_hints.get((uri, res))
+            if hinted is not None:
+                return hinted
+            return 1500
+        b64 = blk.get("data")
+        if isinstance(b64, str) and b64:
+            with _token_hint_lock:
+                hinted_inline = _inline_token_hints.get((btype, len(b64), b64[:24], res))
+            if hinted_inline is not None:
+                return hinted_inline
+            raw_bytes = (len(b64) * 3) // 4
+            return _estimate_media_tokens_from_stats(btype, byte_size=raw_bytes, resolution=res)
+        return 1500
+    return 0
+
+
 def _estimate_request_tokens(body: Mapping[str, Any]) -> int:
     total_chars = 0
     media_tokens = 0
@@ -641,11 +939,8 @@ def _estimate_request_tokens(body: Mapping[str, Any]) -> int:
             btype = blk.get("type")
             if btype == "text":
                 total_chars += len(str(blk.get("text") or ""))
-            elif btype == "image":
-                res = str(blk.get("resolution") or "low")
-                media_tokens += 1120 if res in ("high", "ultra_high") else (560 if res == "medium" else 280)
-            elif btype in ("video", "audio"):
-                media_tokens += 1500
+            elif btype in ("image", "video", "audio"):
+                media_tokens += _estimate_block_media_tokens(blk)
     questions = body.get("questions") or {}
     if isinstance(questions, Mapping):
         for q in questions.values():
@@ -690,37 +985,48 @@ def _post(
     call_deadline = deadline if deadline is not None else (time.monotonic() + timeout)
     tier = load_decision_settings().tier
     est_tokens = _estimate_request_tokens(body)
+    _check_not_cancelled()
+    entry = _BUDGET.reserve(est_tokens, tier=tier, deadline=call_deadline, pace=pace)
+    dispatched = False
     response = None
-    for attempt in range(3):
-        _check_not_cancelled()
-        entry = _BUDGET.reserve(est_tokens, tier=tier, deadline=call_deadline, pace=pace)
-        remaining = call_deadline - time.monotonic()
-        if remaining <= 0.5:
-            _BUDGET.record_error("Decision request timed out.")
-            raise DecisionError("Gemini Decision timed out.")
-        backoff = 2.0 * (attempt + 1) + random.uniform(0.0, 0.35)
-        try:
-            response = http.post(
-                ENDPOINT,
-                headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                json=body,
-                timeout=max(1.0, remaining),
-            )
-        except (requests.Timeout, requests.ConnectionError) as exc:
-            _BUDGET.record_error(_redact_secret(exc, key))
-            last = attempt == 2 or (call_deadline - time.monotonic()) < backoff + 5
-            if last:
-                raise
-            time.sleep(min(backoff, max(0.0, call_deadline - time.monotonic() - 1.0)))
-            continue
-        if response.ok:
-            break
-        retry_after = _retry_after_seconds(response) if response.status_code == 429 else None
-        delay = max(backoff, retry_after) if retry_after is not None else backoff
-        last = attempt == 2 or (call_deadline - time.monotonic()) < delay + 3.0
-        if response.status_code not in RETRY_STATUS or last:
-            break
-        time.sleep(min(delay, max(0.0, call_deadline - time.monotonic() - 1.0)))
+    try:
+        for attempt in range(3):
+            _check_not_cancelled()
+            remaining = call_deadline - time.monotonic()
+            if remaining <= 0.5:
+                if not dispatched:
+                    _BUDGET.rollback(entry)
+                    entry = None
+                _BUDGET.record_error("Decision request timed out.")
+                raise DecisionError("Gemini Decision timed out.")
+            backoff = 2.0 * (attempt + 1) + random.uniform(0.0, 0.35)
+            dispatched = True
+            try:
+                response = http.post(
+                    ENDPOINT,
+                    headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                    json=body,
+                    timeout=max(1.0, remaining),
+                )
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                _BUDGET.record_error(_redact_secret(exc, key))
+                last = attempt == 2 or (call_deadline - time.monotonic()) < backoff + 5
+                if last:
+                    raise
+                time.sleep(min(backoff, max(0.0, call_deadline - time.monotonic() - 1.0)))
+                continue
+            if response.ok:
+                break
+            retry_after = _retry_after_seconds(response) if response.status_code == 429 else None
+            delay = max(backoff, retry_after) if retry_after is not None else backoff
+            last = attempt == 2 or (call_deadline - time.monotonic()) < delay + 3.0
+            if response.status_code not in RETRY_STATUS or last:
+                break
+            time.sleep(min(delay, max(0.0, call_deadline - time.monotonic() - 1.0)))
+    except BaseException:
+        if not dispatched and entry is not None:
+            _BUDGET.rollback(entry)
+        raise
     assert response is not None
     if not response.ok:
         err_msg = _redact_secret(error(response, "Decision check"), key)
@@ -730,7 +1036,7 @@ def _post(
         payload = response.json()
     except (ValueError, AttributeError):
         payload = None
-    if isinstance(payload, Mapping):
+    if isinstance(payload, Mapping) and entry is not None:
         used_tokens = (payload.get("usage") or {}).get("total_input_tokens")
         if isinstance(used_tokens, int) and used_tokens > 0:
             _BUDGET.settle(entry, used_tokens)
@@ -812,4 +1118,3 @@ def decide(questions: Mapping[str, dict[str, Any]], input: Any, *, key: str,
     if not found and first_error is not None:
         raise first_error
     return found
-
