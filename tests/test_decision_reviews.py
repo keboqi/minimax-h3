@@ -479,6 +479,125 @@ class DecisionClientExtendedTests(unittest.TestCase):
         self.assertEqual(blocks[1]["mime_type"], "video/mp4")
         mock_session.__exit__.assert_called_once()
 
+    def test_retries_charge_budget_once_and_settle_exact_tokens(self):
+        decisions.reset_budget()
+        http = MagicMock()
+        r503_a = response(503, {"error": {"message": "busy 1"}})
+        r503_a.headers = {}
+        r503_b = response(503, {"error": {"message": "busy 2"}})
+        r503_b.headers = {}
+        r200 = response(200, {
+            "answers": {"q": {"type": "noul", "noul": 0.9}},
+            "usage": {"total_input_tokens": 345},
+        })
+        r200.headers = {}
+        http.post.side_effect = [r503_a, r503_b, r200]
+        with patch.object(decisions.time, "sleep"):
+            out = decisions.decide({"q": decisions.yes_no("Ok?")}, "shared text", key="k", http=http)
+        self.assertEqual(decisions.yes_probability(out["q"]), 0.9)
+        stats = decisions.usage_stats()
+        self.assertEqual(stats["requests"], 1)
+        self.assertEqual(stats["rpm_used"], 1)
+        self.assertEqual(stats["input_tokens"], 345)
+        self.assertEqual(stats["tpm_used"], 345)
+
+    def test_duration_and_resolution_aware_token_estimates_and_helpers(self):
+        from contextlib import ExitStack
+
+        vid = self.root / "clip.mp4"
+        vid.write_bytes(b"\x00" * 4096)
+        with ExitStack() as stack:
+            low_blocks = decisions.prepare_input_blocks(
+                [decisions.media_spec(vid, resolution="low", duration_s=10.0)],
+                key="k",
+                stack=stack,
+            )
+            med_blocks = decisions.prepare_input_blocks(
+                [decisions.media_spec(vid, resolution="medium", duration_s=30.0)],
+                key="k",
+                stack=stack,
+            )
+        low_est = decisions._estimate_request_tokens({"input": low_blocks, "questions": {"q": decisions.yes_no("?")}})
+        med_est = decisions._estimate_request_tokens({"input": med_blocks, "questions": {"q": decisions.yes_no("?")}})
+        self.assertGreater(med_est, low_est * 4)
+        self.assertEqual(
+            decisions.score_pct({"type": "score", "score": 3.0, "legend": {str(i): "" for i in range(5)}}),
+            75,
+        )
+        with patch.dict(os.environ, {"H3_DECISION": "0"}):
+            with self.assertRaisesRegex(H3Error, "H3_DECISION=0"):
+                decisions.resolve_decision_key("k", required=True, action="Custom check")
+
+    def test_settings_cache_avoids_repeated_store_reads_and_invalidates_on_save(self):
+        from h3_app.jobs import JOBS
+
+        decisions.reset_budget()
+        decisions.save_decision_settings(decisions.DecisionSettings(enabled=True, tier=decisions.TIER_PAID))
+        with patch.object(JOBS.store, "get_setting", wraps=JOBS.store.get_setting) as spy:
+            for _ in range(10):
+                cfg = decisions.load_decision_settings()
+                self.assertEqual(cfg.tier, decisions.TIER_PAID)
+            self.assertEqual(spy.call_count, 0)
+            decisions._invalidate_settings_cache()
+            self.assertEqual(decisions.load_decision_settings().tier, decisions.TIER_PAID)
+            self.assertEqual(spy.call_count, 1)
+            self.assertEqual(decisions.load_decision_settings().tier, decisions.TIER_PAID)
+            self.assertEqual(spy.call_count, 1)
+
+    def test_files_api_short_ttl_cache_reuses_unchanged_uploads_and_multi_chunk_threshold(self):
+        from contextlib import ExitStack
+        from h3_app.llm import gemini
+
+        decisions.reset_budget()
+        big = self.root / "cached_ref.mp4"
+        big.write_bytes(b"\x00" * 64)
+        upload_calls = []
+        delete_calls = []
+
+        def fake_upload(sess, path):
+            idx = len(upload_calls) + 1
+            upload_calls.append(Path(path).name)
+            name = f"files/up_{idx}"
+            sess._uploaded.append(name)
+            return {"name": name, "uri": f"https://files/{idx}", "mimeType": "video/mp4", "state": "ACTIVE"}
+
+        with patch.object(decisions, "MULTI_CHUNK_FILES_THRESHOLD_BYTES", 16),                 patch.object(gemini.Session, "upload", autospec=True, side_effect=fake_upload),                 patch("h3_app.llm.decisions.delete_uploaded_file", side_effect=lambda k, n: delete_calls.append(n)):
+            with ExitStack() as stack1:
+                b1 = decisions.prepare_input_blocks(
+                    [decisions.media_spec(big, resolution="low")],
+                    key="k1",
+                    stack=stack1,
+                    question_count=250,
+                    chunk=200,
+                )
+            with ExitStack() as stack2:
+                b2 = decisions.prepare_input_blocks(
+                    [decisions.media_spec(big, resolution="low")],
+                    key="k1",
+                    stack=stack2,
+                    question_count=250,
+                    chunk=200,
+                )
+            self.assertEqual(len(upload_calls), 1)
+            self.assertEqual(b1[0]["uri"], "https://files/1")
+            self.assertEqual(b2[0]["uri"], "https://files/1")
+            self.assertEqual(decisions.usage_stats()["cached_files"], 1)
+
+            # Mutating file size invalidates cache key and uploads fresh copy.
+            big.write_bytes(b"\x00" * 96)
+            with ExitStack() as stack3:
+                b3 = decisions.prepare_input_blocks(
+                    [decisions.media_spec(big, resolution="low")],
+                    key="k1",
+                    stack=stack3,
+                    question_count=250,
+                    chunk=200,
+                )
+            self.assertEqual(len(upload_calls), 2)
+            self.assertEqual(b3[0]["uri"], "https://files/2")
+            decisions.clear_file_cache(delete_remote=True)
+            self.assertEqual(sorted(delete_calls), ["files/up_1", "files/up_2"])
+
 
 class SystemDecisionRouteTests(unittest.TestCase):
     def setUp(self):

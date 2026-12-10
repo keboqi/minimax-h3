@@ -190,8 +190,24 @@ def empty_reply_reason(payload: dict[str, Any]) -> str:
     return payload.get("promptFeedback", {}).get("blockReason", "no candidate")
 
 
+def delete_uploaded_file(key: str, name: str, *, timeout: float = 15.0) -> None:
+    """Best-effort delete of a remote Gemini Files API resource by name."""
+    cleaned_key = str(key or "").strip()
+    cleaned_name = str(name or "").strip()
+    if not cleaned_key or not cleaned_name:
+        return
+    try:
+        requests.delete(
+            f"{GEMINI_API_ROOT}/v1beta/{cleaned_name}",
+            headers={"x-goog-api-key": cleaned_key},
+            timeout=timeout,
+        )
+    except requests.RequestException:
+        pass
+
+
 class Session:
-    """One HTTP session. Files uploaded through it are deleted when it closes."""
+    """One HTTP session. Files uploaded through it are deleted when it closes unless retained."""
 
     def __init__(self, key: str):
         self.key = key
@@ -212,8 +228,14 @@ class Session:
         finally:
             self.http.close()
 
+    def retain(self, name: str) -> None:
+        """Transfer deletion ownership of ``name`` out of this Session (e.g. to a TTL cache)."""
+        target = str(name or "").strip()
+        if target:
+            self._uploaded = [item for item in self._uploaded if item != target]
+
     def upload(self, path: Path) -> dict[str, Any]:
-        """Upload ``path`` with the resumable protocol; deleted when the session closes."""
+        """Upload ``path`` with the resumable protocol; deleted when the session closes unless retained."""
         mime_type = media_type(path)
         size = path.stat().st_size
         started = self.http.post(
