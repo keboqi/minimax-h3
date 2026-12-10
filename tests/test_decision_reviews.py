@@ -720,6 +720,42 @@ class LipSyncReviewExtendedTests(unittest.TestCase):
                 picked = lip_sync_review.compare_top_takes(dub, shot, takes, key="k")
         self.assertEqual(picked, "t2")
 
+    def test_score_shot_takes_runs_automatic_tiebreak_and_recommended_take_resolves_tie(self):
+        from dataclasses import asdict
+        from h3_app.dubbing import lip_sync, lip_sync_review
+
+        win = lip_sync.LipSyncWindow(
+            speaker="S1", start=0.0, end=1.0, active_start=0.0, active_end=1.0,
+            first_frame=0, source_frames=25, render_frames=25,
+            active_start_frame=0, active_end_frame=24,
+            face_target=None, shot_index=0,
+        )
+        shot = lip_sync_review.ReviewShot(
+            track_id=1,
+            windows=(win,),
+            turns=({"speaker": "S1", "start": 0.0, "end": 1.0, "text": "Hello."},),
+        )
+        win_dict = asdict(win)
+        candidates = [
+            {"id": "t1", "number": 1, "track_id": 1, "windows": [{"window": win_dict, "cache_file": "a.mp4"}]},
+            {"id": "t2", "number": 2, "track_id": 1, "windows": [{"window": win_dict, "cache_file": "b.mp4"}]},
+        ]
+        rev_key = lip_sync_review._review_key(shot, candidates[0])
+        s1 = {"key": rev_key, "status": "scored", "passes": True, "overall": 0.80}
+        s2 = {"key": rev_key, "status": "scored", "passes": True, "overall": 0.77}
+        with TemporaryDirectory() as tmp,                 patch.object(lip_sync_review, "score_take", side_effect=[s1, s2]),                 patch.object(lip_sync_review, "compare_top_takes", return_value="t2") as cmp_mock:
+            dub = Path(tmp) / "dub.mp4"
+            dub.write_bytes(b"mp4")
+            emitted = list(lip_sync_review.score_shot_takes(dub, shot, candidates, key="k"))
+        cmp_mock.assert_called_once()
+        saved_by_id = {item[0]["id"]: item[1] for item in emitted if isinstance(item, tuple)}
+        self.assertTrue(saved_by_id["t2"].get("tiebreak_winner"))
+        enriched = [
+            {"id": "t1", "coverage": "complete", "review": saved_by_id["t1"]},
+            {"id": "t2", "coverage": "complete", "review": saved_by_id["t2"]},
+        ]
+        self.assertEqual(lip_sync_review.recommended_take(enriched), "t2")
+
 
 class MediaAndTakeReviewExtendedTests(unittest.TestCase):
     def setUp(self):
