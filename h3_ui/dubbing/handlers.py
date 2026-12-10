@@ -757,7 +757,7 @@ class DubbingHandlers:
                        cohere_transcript_mode="verbatim", cohere_vad=True,
                        diarize_speakers=True, separate_overlaps=False, match_voices=False,
                        voice_group="", identity_scope="", min_speakers=0, max_speakers=0,
-                       diarization_backend="nemotron"):
+                       diarization_backend="nemotron", gemini_transcribe_tier="free"):
         """Outputs: session id, board, table rows, status, plan. The plan marks the step running."""
         chosen = source or library
         steps = self._plan_steps(separate, separator_model, reuse, transcription, translate, translator,
@@ -787,7 +787,8 @@ class DubbingHandlers:
                 voice_group=str(voice_group or "").strip(),
                 identity_scope=resolved_scope,
                 min_speakers=max(0, int(min_speakers or 0)),
-                max_speakers=max(0, int(max_speakers or 0)))
+                max_speakers=max(0, int(max_speakers or 0)),
+                gemini_transcribe_tier=str(gemini_transcribe_tier or "free"))
             for update in self._cloud(lambda **kw: pipeline.analyze(request, **kw),
                                       without_gpu=transcription in pipeline.CLOUD_PIPELINES):
                 if isinstance(update, pipeline.Analysis):

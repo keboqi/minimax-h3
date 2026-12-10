@@ -201,6 +201,7 @@ function pipelineBadge(p) {
   const label = String(p.label || "").toLowerCase();
   if (label.includes("by hand") || key.includes("manual")) return "NO KEY · JSON";
   if (label.includes("mai") || key.includes("mai")) return "AZURE · CLOUD";
+  if (label.includes("transcribe 1") || key.includes("transcribe 1")) return "GOOGLE · CLOUD";
   if (p.cloud || label.includes("gemini")) return "CLOUD · ALL-IN-1";
   if (label.includes("nemotron") || key.includes("nemotron")) return "NVFP4 · OVERLAP";
   if (label.includes("moss") || key.includes("moss")) return "LOCAL · MULTI";
@@ -319,6 +320,25 @@ function transcription(app) {
             ? "Azure MAI-Transcribe-2.5 (East US) is configured with <code>maispeech_api_key</code>. Separates speakers and returns word-level timestamps."
             : "Requires <code>maispeech_api_key</code> (or <code>MAISPEECH_API_KEY</code>) in <code>.env</code>, Colab Secrets, or Modal secrets."}</p>
         </div>` : ""}
+      ${pipe === app.boot.gemini_transcribe_pipeline ? (() => {
+        const gt = app.boot.gemini_transcribe || {};
+        const tiers = gt.tiers || [
+          {key: "free", label: "Free (GEMINI_FREE_API_KEY · up to 1 hour)", env_var: "GEMINI_FREE_API_KEY", configured: !!gt.free_configured},
+          {key: "paid", label: "Paid (GEMINI_API_KEY · up to 8 hours)", env_var: "GEMINI_API_KEY", configured: !!gt.paid_configured},
+        ];
+        const tier = tiers.find((t) => t.key === s.gemini_transcribe_tier) || tiers[0];
+        const statusMsg = tier.configured
+          ? `Configured with <code>${esc(tier.env_var)}</code>. Separates speakers (up to 15 min) and returns word-level timestamps.`
+          : `Requires <code>${esc(tier.env_var)}</code> in <code>.env</code>, server environment, or Colab/Modal secrets${tier.key === "paid" ? " (or a temporary Gemini key in System)" : ""}.`;
+        return `
+        <div class="sub stack-8">
+          <label class="field inline">Gemini Transcribe 1 tier
+            <select data-setting="gemini_transcribe_tier" data-redraw>${tiers.map((t) => `
+              <option value="${esc(t.key)}" ${t.key === tier.key ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select>
+          </label>
+          <p class="muted small" style="margin:0">${statusMsg}</p>
+        </div>`;
+      })() : ""}
       ${manual ? `
         <div class="sub stack-12">
           <strong>Run it yourself in a chat model</strong>

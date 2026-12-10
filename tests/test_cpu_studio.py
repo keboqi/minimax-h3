@@ -95,7 +95,7 @@ with TemporaryDirectory() as directory:
         assert boots["/soundstage/api/boot"]["gpu"] is False
         assert boots["/dubbing/api/boot"]["gpu"] is False
         assert {item["label"] for item in boots["/dubbing/api/boot"]["pipelines"]} == {
-            "Gemini (cloud)", "MAI Transcribe 2.5", "Gemini by hand",
+            "Gemini (cloud)", "Gemini Transcribe 1", "MAI Transcribe 2.5", "Gemini by hand",
         }
         assert "Remake · Picture 1" in boots["/media/api/boot"]["set_as"]
 

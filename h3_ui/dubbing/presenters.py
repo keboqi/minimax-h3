@@ -280,6 +280,7 @@ def plan_steps(*, separate: bool, separator_model: str, reuse: bool, transcripti
               pipeline.PIPELINE_MOSS: "MOSS, telling speakers apart, on this server",
               pipeline.PIPELINE_NEMOTRON: "Nemotron, with speakers, overlaps and word timing, on this server",
               pipeline.PIPELINE_GEMINI: "Gemini, telling speakers apart",
+              pipeline.PIPELINE_GEMINI_TRANSCRIBE: "Gemini Transcribe 1 (cloud), with speakers and word timing",
               pipeline.PIPELINE_MAI: "MAI Transcribe 2.5 on Azure, with speakers and word timing",
               pipeline.PIPELINE_MANUAL: "From the pasted reply"}.get(transcription, transcription)
     if diarize_speakers and transcription in {pipeline.PIPELINE_LOCAL, pipeline.PIPELINE_COHERE}:

@@ -40,7 +40,7 @@ PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipelin
                 "cohere_transcript_mode", "cohere_vad", "diarize_speakers", "diarization_backend",
                 "separate_overlaps", "match_voices", "voice_group", "identity_scope", "min_speakers", "max_speakers",
                 "translate", "translator",
-                "gemini_model", "separate", "separator_model", "reuse", "aligner", "merge_gap",
+                "gemini_model", "gemini_transcribe_tier", "separate", "separator_model", "reuse", "aligner", "merge_gap",
                 "refine_timestamps", "translation_context", "voice_mode", "preset", "timing", "max_speed",
                 "speech_volume", "background_volume", "keep_original", "regenerate", "parallel", "word_timing",
                 "fill_empty_with_original", "denoise_references", "tts_engine", "rewrite", "rewrite_style", "rewrite_by_hand",
@@ -51,6 +51,7 @@ TRANSCRIPTIONS = (
     (pipeline.PIPELINE_MOSS, "MOSS", "Speakers take turns. Up to 90 minutes."),
     (pipeline.PIPELINE_NEMOTRON, "Nemotron", "Overlapping speakers, with word timing. Up to 60 minutes."),
     (pipeline.PIPELINE_GEMINI, "Gemini (cloud)", "Uploads the vocals. Needs an API key."),
+    (pipeline.PIPELINE_GEMINI_TRANSCRIBE, "Gemini Transcribe 1", "Google cloud ASR. Speakers & word timing. Free (1h) / Paid (8h)."),
     (pipeline.PIPELINE_MAI, "MAI Transcribe 2.5", "Azure cloud. Speakers & word timing. Up to 2 hours."),
     (pipeline.PIPELINE_MANUAL, "Gemini by hand", "Paste a chat model's reply. No key."),
 )

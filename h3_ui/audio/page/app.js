@@ -85,6 +85,8 @@
     cohere_transcribe: ["Cohere Transcribe 2.0", "OmniVAD · 10ms + Align", "2B open ASR across 14 languages with OmniVAD turn splitting and Desert Ant Align."],
     moss_diarize: ["MOSS Diarize", "Speaker turns · 90m", "Labels each speaker turn automatically across long scenes."],
     nemotron_asr: ["Nemotron 3.5", "Overlapping speech", "Handles cross-talk, background noise, and dense rooms."],
+    mai_transcribe: ["MAI Transcribe 2.5", "Azure cloud · 2h", "Cloud speaker diarization & word-level timestamps via Azure Speech."],
+    gemini_transcribe: ["Gemini Transcribe 1", "Google cloud · 1h / 8h", "Cloud speaker diarization & word timestamps. Free (1h) or Paid (8h)."],
   };
 
   const STEM_LABELS = {
@@ -1547,6 +1549,7 @@
         match_voices: Boolean($("tr-diarize-speakers")?.checked && $("tr-match-voices")?.checked),
         voice_group: $("tr-voice-group")?.value || "",
         identity_scope: $("tr-identity-scope")?.value || "",
+        gemini_transcribe_tier: $("tr-gemini-tier")?.value || boot.state.transcribe.gemini_transcribe_tier || "free",
       });
       await pollRun("transcribe", run.id, (res) => applyAnalysis("transcribe", clip, res));
     } else if (activeMode === "align") {
@@ -2236,8 +2239,45 @@
     // Shared Source Clip + Transcribe & Word Align Controls
     const renderAnalyzeControls = () => {
       const engine = boot.state.transcribe.engine;
-      $("tr-language").disabled = engine !== "qwen3_asr" && engine !== "cohere_transcribe";
+      const isCloud = engine === "mai_transcribe" || engine === "gemini_transcribe";
+      $("tr-language").disabled = engine !== "qwen3_asr" && engine !== "cohere_transcribe" && !isCloud;
       $("tr-align-words").disabled = engine === "moss_diarize";
+      const cloudOpts = $("tr-cloud-options");
+      if (cloudOpts) cloudOpts.hidden = !isCloud;
+      const geminiTierWrap = $("tr-gemini-tier-wrap");
+      if (geminiTierWrap) {
+        geminiTierWrap.hidden = engine !== "gemini_transcribe";
+        if (engine === "gemini_transcribe") {
+          const gt = boot.gemini_transcribe || {};
+          const tiers = gt.tiers || [
+            {key: "free", label: "Free (GEMINI_FREE_API_KEY · up to 1 hour)", env_var: "GEMINI_FREE_API_KEY", configured: !!gt.free_configured},
+            {key: "paid", label: "Paid (GEMINI_API_KEY · up to 8 hours)", env_var: "GEMINI_API_KEY", configured: !!gt.paid_configured},
+          ];
+          const tierSel = $("tr-gemini-tier");
+          const curTier = boot.state.transcribe.gemini_transcribe_tier || gt.default_tier || "free";
+          if (tierSel) {
+            tierSel.replaceChildren(...tiers.map((t) => h("option", {value: t.key, text: t.label})));
+            tierSel.value = tiers.some((t) => t.key === curTier) ? curTier : tiers[0].key;
+            boot.state.transcribe.gemini_transcribe_tier = tierSel.value;
+          }
+          const activeTier = tiers.find((t) => t.key === (tierSel?.value || curTier)) || tiers[0];
+          const hint = $("tr-gemini-tier-hint");
+          if (hint) {
+            hint.textContent = activeTier.configured
+              ? `Configured with ${activeTier.env_var}. Speaker diarization up to 15 min + word timestamps.`
+              : `Set ${activeTier.env_var} in .env or server environment${activeTier.key === "paid" ? " (or enter a temporary Gemini key in System)" : ""}.`;
+          }
+        }
+      }
+      const maiHint = $("tr-mai-hint");
+      if (maiHint) {
+        maiHint.hidden = engine !== "mai_transcribe";
+        if (engine === "mai_transcribe") {
+          maiHint.textContent = boot.mai_configured
+            ? "Azure MAI-Transcribe-2.5 is configured with maispeech_api_key. Speakers & word timestamps up to 2 hours."
+            : "Requires maispeech_api_key (or MAISPEECH_API_KEY) in .env, Colab Secrets, or Modal secrets.";
+        }
+      }
       const cohereOpts = $("tr-cohere-options");
       if (cohereOpts) cohereOpts.hidden = engine !== "cohere_transcribe";
       const cohereRefine = $("tr-cohere-refine");
@@ -2297,6 +2337,10 @@
     renderAnalyzeControls();
     renderTranslateControls();
     $("tr-align-words").addEventListener("change", renderAnalyzeControls);
+    $("tr-gemini-tier")?.addEventListener("change", (ev) => {
+      boot.state.transcribe.gemini_transcribe_tier = ev.target.value;
+      renderAnalyzeControls();
+    });
     $("tr-diarize-speakers")?.addEventListener("change", renderAnalyzeControls);
     $("tr-match-voices")?.addEventListener("change", renderAnalyzeControls);
     $("an-translate-lang")?.addEventListener("change", (ev) => {

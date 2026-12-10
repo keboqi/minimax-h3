@@ -94,7 +94,7 @@ class DubbingProjectTests(unittest.TestCase):
         self.assertFalse(boot["gpu"])
         self.assertEqual(
             [p["key"] for p in boot["pipelines"]],
-            [pipeline.PIPELINE_GEMINI, pipeline.PIPELINE_MAI, pipeline.PIPELINE_MANUAL],
+            [pipeline.PIPELINE_GEMINI, pipeline.PIPELINE_GEMINI_TRANSCRIBE, pipeline.PIPELINE_MAI, pipeline.PIPELINE_MANUAL],
         )
         self.assertFalse(any(fn.concurrency_id == "h3-gpu" for fn in cpu.fns.values()))
         uploaded = workshop.post("/dubbing/api/upload", files={"file": ("interview.wav", b"uploaded media")}).json()

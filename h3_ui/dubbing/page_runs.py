@@ -143,7 +143,8 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
                   bool(body.get("rewrite", False)), bool(body.get("shorten_lines", False)),
                   bool(body.get("readings", False)), str(body.get("moss_backend") or ""),
                   str(body.get("moss_model") or "")]
-        has_diar = any(
+        has_tail = "gemini_transcribe_tier" in body
+        has_diar = has_tail or any(
             k in body
             for k in (
                 "diarize_speakers",
@@ -168,6 +169,8 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
             values.append(int(body.get("min_speakers") or 0))
             values.append(int(body.get("max_speakers") or 0))
             values.append(str(body.get("diarization_backend") or "nemotron"))
+            if has_tail:
+                values.append(str(body.get("gemini_transcribe_tier") or "free"))
         elif "cohere_vad" in body:
             values.append(bool(body.get("drama3_tags", True)))
             values.append(str(body.get("cohere_transcript_mode") or "verbatim"))

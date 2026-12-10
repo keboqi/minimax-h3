@@ -45,6 +45,7 @@ from . import (
     cohere_transcribe,
     diarization,
     gemini,
+    gemini_transcribe,
     mai_transcribe,
     moss,
     nemotron,
@@ -114,6 +115,7 @@ from .voices import (
     ORIGINAL_VOICE,
     PIPELINE_COHERE as PIPELINE_COHERE,
     PIPELINE_GEMINI as PIPELINE_GEMINI,
+    PIPELINE_GEMINI_TRANSCRIBE as PIPELINE_GEMINI_TRANSCRIBE,
     PIPELINE_LOCAL as PIPELINE_LOCAL,
     PIPELINE_MAI as PIPELINE_MAI,
     PIPELINE_MANUAL as PIPELINE_MANUAL,
@@ -141,7 +143,7 @@ from .voices import (
     speaker_settings_available as speaker_settings_available,
 )
 # Transcriptions that need no GPU on this server, so Workshop can run them.
-CLOUD_PIPELINES = frozenset({PIPELINE_GEMINI, PIPELINE_MAI, PIPELINE_MANUAL})
+CLOUD_PIPELINES = frozenset({PIPELINE_GEMINI, PIPELINE_GEMINI_TRANSCRIBE, PIPELINE_MAI, PIPELINE_MANUAL})
 TRANSLATOR_HYMT = "Hy-MT 1.8B (local)"
 TRANSLATOR_GEMINI = "Gemini"
 TRANSLATORS = (TRANSLATOR_HYMT, TRANSLATOR_GEMINI)
@@ -220,6 +222,7 @@ class AnalyzeRequest:
     identity_scope: str = ""
     min_speakers: int = 0
     max_speakers: int = 0
+    gemini_transcribe_tier: str = gemini_transcribe.DEFAULT_TIER
 
 
 @dataclass(frozen=True)
@@ -452,7 +455,7 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
     if request.pipeline not in PIPELINES:
         raise H3Error(f"Unknown transcription pipeline: {request.pipeline}")
     if request.cloud_only and request.pipeline not in CLOUD_PIPELINES:
-        raise H3Error("Workshop analyzes with Gemini, MAI Transcribe 2.5, or a pasted reply; "
+        raise H3Error("Workshop analyzes with Gemini, Gemini Transcribe 1, MAI Transcribe 2.5, or a pasted reply; "
                       "open this project in Studio for the others.")
     target_language = str(request.target_language or "").strip()
     same = target_language == SAME_LANGUAGE
@@ -467,6 +470,8 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
         cohere_transcribe.normalize_transcript_mode(request.cohere_transcript_mode)
     if request.pipeline == PIPELINE_MAI:
         mai_transcribe.api_key()
+    if request.pipeline == PIPELINE_GEMINI_TRANSCRIBE:
+        gemini_transcribe.api_key(request.gemini_transcribe_tier, request.api_key)
     key = _transcript_key(request)
     manual = manual_transcript(request.manual_reply) if request.pipeline == PIPELINE_MANUAL else None
     session, earlier, reused = yield from _open_source(request, manual=manual, runtime=runtime, free_gpu=free_gpu,
@@ -536,6 +541,20 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
                 upload,
                 duration=duration,
                 source_language=_language(request.source_language),
+            ),
+        )
+    elif request.pipeline == PIPELINE_GEMINI_TRANSCRIBE:
+        duration = float(session.data.get("duration") or 0.0)
+        resolved_tier = gemini_transcribe.normalize_tier(request.gemini_transcribe_tier)
+        upload = _speech_mp3(session, action="Preparing audio for Gemini Transcribe 1")
+        transcript = yield from blocking(
+            f"Finding speakers and word timings with Gemini Transcribe 1 ({resolved_tier})",
+            lambda _report: gemini_transcribe.transcribe(
+                upload,
+                tier=resolved_tier,
+                duration=duration,
+                source_language=_language(request.source_language),
+                api_key_override=request.api_key,
             ),
         )
     elif request.pipeline == PIPELINE_GEMINI:
@@ -686,6 +705,13 @@ def _transcript_key(request: AnalyzeRequest) -> str:
     elif request.pipeline == PIPELINE_MAI:
         settings.update(
             model=mai_transcribe.MODEL,
+            language=_language(request.source_language),
+            diarization=True,
+            timestamps="word",
+        )
+    elif request.pipeline == PIPELINE_GEMINI_TRANSCRIBE:
+        settings.update(
+            model=gemini_transcribe.MODEL,
             language=_language(request.source_language),
             diarization=True,
             timestamps="word",

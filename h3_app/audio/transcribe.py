@@ -22,12 +22,18 @@ ASR_QWEN3 = "qwen3_asr"
 ASR_COHERE = "cohere_transcribe"
 ASR_MOSS_DIARIZE = "moss_diarize"
 ASR_NEMOTRON = "nemotron_asr"
+ASR_MAI = "mai_transcribe"
+ASR_GEMINI_TRANSCRIBE = "gemini_transcribe"
+
+CLOUD_ASR_ENGINES = frozenset({ASR_MAI, ASR_GEMINI_TRANSCRIBE})
 
 ASR_ENGINE_CHOICES: tuple[tuple[str, str], ...] = (
     ("Qwen3-ASR 1.7B + OmniVAD (fast)", ASR_QWEN3),
     ("Cohere Transcribe 2.0 + OmniVAD (14 langs · 10ms timing)", ASR_COHERE),
     ("MOSS-Transcribe-Diarize (speaker-aware, up to 90m)", ASR_MOSS_DIARIZE),
     ("Nemotron 3.5 Transcribe 30B (overlapping speakers)", ASR_NEMOTRON),
+    ("MAI Transcribe 2.5 (Azure cloud · speakers · up to 2h)", ASR_MAI),
+    ("Gemini Transcribe 1 (Google cloud · Free 1h / Paid 8h)", ASR_GEMINI_TRANSCRIBE),
 )
 
 VOICE_ISOLATOR_STEM = dub_tools.layout.VOICE_ISOLATOR_MODEL
@@ -158,6 +164,48 @@ def _apply_optional_diarization(
     return out_segments, out_words, out_overlaps, diar_meta, full_text
 
 
+def _encode_cloud_mp3(wav_path: Path, target: Path) -> Path:
+    """Compress mono 16 kHz WAV to 64 kbps MP3 for cloud upload, falling back to WAV if ffmpeg fails."""
+    from h3_app.processes import run_media_process
+
+    try:
+        proc = run_media_process(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(wav_path), "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k", str(target),
+            ],
+            partial_outputs=(target,),
+        )
+        if proc.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+            return target
+    except Exception:
+        pass
+    return wav_path
+
+
+def _attach_segment_words(
+    segments: list[dict[str, Any]],
+    words: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Copy segments with ``text`` populated and matching word-level timings attached per turn."""
+    out: list[dict[str, Any]] = []
+    for seg in segments:
+        s_start = float(seg.get("start", 0.0))
+        s_end = float(seg.get("end", s_start))
+        s_speaker = seg.get("speaker")
+        seg_words = [
+            w for w in words
+            if (not s_speaker or not w.get("speaker") or w.get("speaker") == s_speaker)
+            and float(w.get("start", 0.0)) >= s_start - 0.05
+            and float(w.get("end", 0.0)) <= s_end + 0.05
+        ]
+        item = {**seg, "text": seg.get("text") or seg.get("source") or ""}
+        if seg_words:
+            item["words"] = seg_words
+        out.append(item)
+    return out
+
+
 def transcribe_audio(
     source_path: str | Path,
     runtime,
@@ -178,6 +226,8 @@ def transcribe_audio(
     identity_scope: str = "",
     min_speakers: int = 0,
     max_speakers: int = 0,
+    gemini_transcribe_tier: str = "free",
+    api_key: str = "",
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
     report: Callable[[str], None] | None = None,
@@ -198,6 +248,14 @@ def transcribe_audio(
 
         cohere_transcribe.resolve_language(raw_lang)
         cohere_transcribe.normalize_transcript_mode(transcript_mode)
+    elif engine == ASR_MAI:
+        from h3_app.dubbing import mai_transcribe
+
+        mai_transcribe.api_key(api_key)
+    elif engine == ASR_GEMINI_TRANSCRIBE:
+        from h3_app.dubbing import gemini_transcribe
+
+        gemini_transcribe.api_key(gemini_transcribe_tier, api_key)
 
     with tempfile.TemporaryDirectory(prefix="unified-asr-") as tmp:
         tmp_dir = Path(tmp)
@@ -228,6 +286,50 @@ def transcribe_audio(
                 asr_input = pcm.extract_mono_wav(vocals_out, tmp_dir / "vocals_16k.wav", sample_rate=16000)
             if sep_reply.get("backing") and Path(sep_reply["backing"]).is_file():
                 bg_out = Path(sep_reply["backing"])
+
+        if engine in CLOUD_ASR_ENGINES:
+            from h3_app.dubbing import gemini_transcribe, mai_transcribe
+
+            with wave.open(str(asr_input), "rb") as source:
+                duration = source.getnframes() / source.getframerate()
+            upload = _encode_cloud_mp3(asr_input, tmp_dir / "cloud_upload.mp3")
+            if engine == ASR_MAI:
+                report("Transcribing with Azure MAI Transcribe 2.5")
+                reply = mai_transcribe.transcribe(
+                    upload,
+                    duration=duration,
+                    source_language=raw_lang,
+                    api_key_override=api_key,
+                )
+            else:
+                resolved_tier = gemini_transcribe.normalize_tier(gemini_transcribe_tier)
+                report(f"Transcribing with Gemini Transcribe 1 ({resolved_tier})")
+                reply = gemini_transcribe.transcribe(
+                    upload,
+                    tier=resolved_tier,
+                    duration=duration,
+                    source_language=raw_lang,
+                    diarize=True,
+                    word_timestamps=bool(align_words),
+                    api_key_override=api_key,
+                )
+            words = list(reply.get("words") or []) if align_words else []
+            segments = _attach_segment_words(list(reply.get("segments") or []), words)
+            detected_lang = str(reply.get("language") or raw_lang or "")
+            full_text = "\n".join(
+                f"{seg.get('speaker', 'Speaker')}: {seg['text']}"
+                for seg in segments
+                if seg.get("text")
+            )
+            return TranscriptionResult(
+                text=full_text,
+                language=detected_lang,
+                segments=segments,
+                words=words,
+                engine=engine,
+                vocals_path=vocals_out,
+                background_path=bg_out,
+            )
 
         if engine in {ASR_NEMOTRON, ASR_MOSS_DIARIZE}:
             from h3_app.dubbing import moss, nemotron

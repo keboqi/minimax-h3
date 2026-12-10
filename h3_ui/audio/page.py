@@ -34,6 +34,7 @@ from h3_app.audio.serving import (
     save_breeze_settings,
 )
 from h3_app.config import RuntimeConfig
+from h3_app.dubbing import gemini_transcribe, mai_transcribe
 from h3_app.llm.gemini import owner_context
 from h3_app.drama3.serving.config import (
     BACKEND_CHOICES as DRAMA3_BACKEND_CHOICES,
@@ -200,6 +201,7 @@ class AudioPageState(OwnerPageState):
             },
             "transcribe": {
                 "engine": audio_transcribe.ASR_QWEN3,
+                "gemini_transcribe_tier": gemini_transcribe.DEFAULT_TIER,
                 "stem_separation": "off",
                 "language": "Auto",
                 "align_words": True,
@@ -399,6 +401,11 @@ class AudioPageState(OwnerPageState):
             for sound in audio_library.list_sound_presets(runtime)
         ]
 
+    @staticmethod
+    def _gemini_transcribe_status(owner: str) -> dict[str, Any]:
+        with owner_context(owner):
+            return gemini_transcribe.tier_status()
+
     def boot_payload(self, owner: str) -> dict[str, Any]:
         runtime = self.services.runtime()
         state = self.load(owner)
@@ -416,6 +423,8 @@ class AudioPageState(OwnerPageState):
             "speech_engines": [{"label": label, "id": eid} for label, eid in audio_tts.SPEECH_ENGINE_CHOICES],
             "voice_design_engines": list(audio_vd.UNIFIED_VOICE_DESIGN_ENGINES),
             "asr_engines": [{"label": label, "id": eid} for label, eid in audio_transcribe.ASR_ENGINE_CHOICES],
+            "mai_configured": mai_transcribe.available(),
+            "gemini_transcribe": self._gemini_transcribe_status(owner),
             "stem_modes": [{"label": label, "id": mid} for label, mid in audio_transcribe.STEM_MODES],
             "translation_languages": list(audio_translate.TARGET_LANGUAGES),
             "translation_translators": list(audio_translate.TRANSLATORS),

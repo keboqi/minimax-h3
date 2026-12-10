@@ -88,7 +88,9 @@ function defaults(boot) {
     min_speakers: 0,
     max_speakers: 0,
     translate: true, translator: local(boot.translators[0].key, boot.translators[1].key),
-    gemini_model: boot.default_gemini_model, separate: true, separator_model: boot.default_separator, reuse: true,
+    gemini_model: boot.default_gemini_model,
+    gemini_transcribe_tier: boot.gemini_transcribe?.default_tier || "free",
+    separate: true, separator_model: boot.default_separator, reuse: true,
     aligner: true, merge_gap: 0.35, refine_timestamps: true, translation_context: false,
     // Gemini prompt options (Drama 3 tags on by default).
     shorten_lines: false, readings: false, drama3_tags: true,

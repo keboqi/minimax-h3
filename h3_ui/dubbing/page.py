@@ -20,6 +20,7 @@ from h3_app.audio.pcm import encode_wav
 from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS
 from h3_app.dubbing import (
     diarization,
+    gemini_transcribe,
     mai_transcribe,
     moss,
     nemotron,
@@ -259,6 +260,10 @@ def install_dubbing_page(
 
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
 
+    def _gemini_transcribe_status(owner: str) -> dict[str, Any]:
+        with _llm_gemini.owner_context(owner):
+            return gemini_transcribe.tier_status()
+
     @app.get(f"{API}/boot", include_in_schema=False)
     @guarded
     def boot(request: Request):
@@ -289,6 +294,8 @@ def install_dubbing_page(
             "default_cohere_transcript_mode": "verbatim",
             "mai_pipeline": pipeline.PIPELINE_MAI,
             "mai_configured": mai_transcribe.available(),
+            "gemini_transcribe_pipeline": pipeline.PIPELINE_GEMINI_TRANSCRIBE,
+            "gemini_transcribe": _gemini_transcribe_status(owner),
             "moss_backends": [{"key": key, "label": "Python" if key == moss.BACKEND_PYTHON else "SGLang-Omni"}
                               for key in moss.backends()],
             "moss_models": [{"key": key, "label": model.label} for key, model in moss.MODELS.items()],

@@ -312,34 +312,46 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
         if pages.active_run(owner, "transcribe") is not None:
             raise H3Error("Transcription is already running.")
         src_str = str(pages.require_media(owner, body.get("source_path")))
-        run = AudioRun(owner, "transcribe", status="Queued transcription…")
+        engine = str(body.get("engine") or audio_transcribe.ASR_QWEN3)
+        stem_separation = str(body.get("stem_separation") or "off")
+        gemini_transcribe_tier = str(body.get("gemini_transcribe_tier") or "free")
+        api_key = str(body.get("api_key") or "").strip()
+        needs_gpu = engine not in audio_transcribe.CLOUD_ASR_ENGINES or stem_separation.lower() != "off"
+        run = AudioRun(
+            owner,
+            "transcribe",
+            status="Queued transcription…" if needs_gpu else "Starting cloud transcription…",
+        )
         runtime = pages.services.runtime()
 
         def work(_run: Run):
-            with _claim_audio_job(owner, "dubbing_analyze", run):
-                res = audio_transcribe.transcribe_audio(
-                    src_str,
-                    runtime,
-                    engine=str(body.get("engine") or audio_transcribe.ASR_QWEN3),
-                    language=str(body.get("language") or ""),
-                    align_words=bool(body.get("align_words", True)),
-                    transcript_mode=str(body.get("transcript_mode") or "verbatim"),
-                    use_vad=bool(body.get("use_vad", True)),
-                    merge_gap=float(body.get("merge_gap", 0.35)),
-                    refine_boundaries=bool(body.get("refine_boundaries", True)),
-                    stem_separation=str(body.get("stem_separation") or "off"),
-                    diarize_speakers=bool(body.get("diarize_speakers", False)),
-                    diarization_backend=str(body.get("diarization_backend") or "nemotron"),
-                    separate_overlaps=bool(body.get("separate_overlaps", False)),
-                    match_voices=bool(body.get("match_voices", False)),
-                    voice_group=str(body.get("voice_group") or ""),
-                    identity_scope=str(body.get("identity_scope") or ""),
-                    min_speakers=int(body.get("min_speakers") or 0),
-                    max_speakers=int(body.get("max_speakers") or 0),
-                    free_gpu=pages.services.free_gpu,
-                    hf_token=pages.services.hf_token(),
-                    report=lambda m: setattr(run, "status", m),
-                )
+            def _execute():
+                with owner_context(owner):
+                    res = audio_transcribe.transcribe_audio(
+                        src_str,
+                        runtime,
+                        engine=engine,
+                        language=str(body.get("language") or ""),
+                        align_words=bool(body.get("align_words", True)),
+                        transcript_mode=str(body.get("transcript_mode") or "verbatim"),
+                        use_vad=bool(body.get("use_vad", True)),
+                        merge_gap=float(body.get("merge_gap", 0.35)),
+                        refine_boundaries=bool(body.get("refine_boundaries", True)),
+                        stem_separation=stem_separation,
+                        diarize_speakers=bool(body.get("diarize_speakers", False)),
+                        diarization_backend=str(body.get("diarization_backend") or "nemotron"),
+                        separate_overlaps=bool(body.get("separate_overlaps", False)),
+                        match_voices=bool(body.get("match_voices", False)),
+                        voice_group=str(body.get("voice_group") or ""),
+                        identity_scope=str(body.get("identity_scope") or ""),
+                        min_speakers=int(body.get("min_speakers") or 0),
+                        max_speakers=int(body.get("max_speakers") or 0),
+                        gemini_transcribe_tier=gemini_transcribe_tier,
+                        api_key=api_key,
+                        free_gpu=pages.services.free_gpu,
+                        hf_token=pages.services.hf_token(),
+                        report=lambda m: setattr(run, "status", m),
+                    )
                 src_url = pages.media_url_for(src_str)
                 run.payload = {
                     "source_path": src_str,
@@ -360,6 +372,12 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                 }
                 summary = (res.diarization or {}).get("summary") if isinstance(res.diarization, dict) else ""
                 run.status = f"Transcribed {len(res.segments)} segment(s)" + (f" · {summary}" if summary else "")
+
+            if needs_gpu:
+                with _claim_audio_job(owner, "dubbing_analyze", run):
+                    _execute()
+            else:
+                _execute()
 
         pages.runs["transcribe"].start(run, work)
         return {"run": run.public()}

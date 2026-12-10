@@ -629,6 +629,19 @@
                 <input type="checkbox" id="tr-align-words" checked>
               </label>
             </div>
+            <div class="stack tight" id="tr-cloud-options" hidden>
+              <div class="stack tight" id="tr-gemini-tier-wrap" hidden>
+                <label class="stack tight">
+                  <span class="small muted">Gemini Transcribe 1 tier</span>
+                  <select id="tr-gemini-tier" class="field">
+                    <option value="free">Free (GEMINI_FREE_API_KEY · up to 1 hour)</option>
+                    <option value="paid">Paid (GEMINI_API_KEY · up to 8 hours)</option>
+                  </select>
+                </label>
+                <span class="small muted" id="tr-gemini-tier-hint"></span>
+              </div>
+              <span class="small muted" id="tr-mai-hint" hidden></span>
+            </div>
             <div class="stack tight" id="tr-cohere-options" hidden>
               <label class="stack tight" id="tr-transcript-mode-wrap">
                 <span class="small muted">Transcript style (Cohere Transcribe 2.0)</span>
