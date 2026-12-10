@@ -11,7 +11,7 @@ EFFECT_PRESETS = {
     "pan_up": {"label": "Pan up", "kind": "camera", "description": "Rise upward across depth planes to reveal height or sky."},
     "pan_down": {"label": "Pan down", "kind": "camera", "description": "Drift downward across depth planes to reveal the foreground."},
     "subtle_sway": {"label": "Subtle sway", "kind": "camera", "description": "Gentle handheld parallax drift for tense or intimate moments."},
-    "impact_shake": {"label": "Impact shake", "kind": "camera", "description": "Brief damped camera shake at shot start or on sound cues."},
+    "impact_shake": {"label": "Impact shake", "kind": "camera", "description": "Brief damped camera shake at shot start or on sound cues; composes with any camera move."},
     "dutch_tilt": {"label": "Dutch tilt", "kind": "camera", "description": "Gentle rotational drift with depth push for unease or tension."},
     "rack_focus": {"label": "Rack focus", "kind": "camera", "description": "Optical focus pull between foreground and subject depth planes at shot start."},
     "look_3d": {"label": "3D parallax look", "kind": "camera", "description": "Smooth 3D viewpoint arc pivoting on the focal plane so foreground and background glide in depth parallax."},
@@ -26,6 +26,8 @@ EFFECT_PRESETS = {
     "petals": {"label": "Petals", "kind": "atmosphere", "description": "Tumbling blossoms or leaves drifting across foreground and midground."},
     "underwater": {"label": "Underwater", "kind": "atmosphere", "description": "Exponential depth tint, rising bubbles, and surface-angled caustics."},
     "fireflies": {"label": "Fireflies", "kind": "atmosphere", "description": "Bioluminescent motes drifting across separated depth planes at night."},
+    "water_reflection": {"label": "Water reflection", "kind": "atmosphere", "description": "Planar parallax reflection with perspective ripples and Fresnel shimmer across puddles, wet streets, or water."},
+    "heat_haze": {"label": "Heat haze", "kind": "atmosphere", "description": "Depth-weighted convective thermal shimmer and horizon mirage distortion."},
     "lightning": {"label": "Lightning", "kind": "lighting", "description": "Brief cool storm pulses illuminating sky openings and foreground rims."},
     "flash": {"label": "Flash", "kind": "lighting", "description": "One brief white light burst with distance falloff at reveal or impact."},
     "warm_glow": {"label": "Warm glow", "kind": "lighting", "description": "Soft warm 3D light anchored near the scene's warmest practical source."},
@@ -38,17 +40,47 @@ EFFECT_PRESETS = {
     "spotlight": {"label": "Spotlight", "kind": "lighting", "description": "Focused overhead light cone isolating the subject from dark surroundings."},
     "light_3d": {"label": "3D key light", "kind": "lighting", "description": "Sculpted 3D depth-map light with cast SAM shadows, specular sheen, and configurable color, level, and dynamic motion."},
     "env_light": {"label": "Day/night environment", "kind": "lighting", "description": "Overhead 3D sky and sun/moon environment light with hemisphere shading, directional cast shadows, cloud drift, and day/night simulation."},
+    "memory_grade": {"label": "Flashback grade", "kind": "lighting", "description": "Nostalgic warm bleach-bypass grade with soft highlight halation and memory vignette for flashbacks or inner monologue."},
+}
+
+# Camera impulse modifiers that compose orthogonally alongside any single base camera trajectory.
+CAMERA_IMPULSE_PRESETS = frozenset({"impact_shake"})
+
+# Legacy convenience presets map cleanly onto parameterized canonical engines while remaining valid preset IDs.
+PRESET_ALIASES = {
+    "warm_glow": {
+        "canonical": "light_3d",
+        "defaults": {"color": "warm", "light_level": "balanced", "light_motion": "steady"},
+    },
+    "flicker": {
+        "canonical": "light_3d",
+        "defaults": {"color": "fire", "light_level": "dramatic", "light_motion": "flicker"},
+    },
+    "cold_tint": {
+        "canonical": "env_light",
+        "defaults": {"color": "moonlight", "light_level": "balanced", "light_motion": "steady"},
+    },
+    "rack_focus": {
+        "canonical": "dolly_focus",
+        "defaults": {"focus_pull": "rack_in"},
+    },
 }
 
 
 def check_effects(value):
-    """Old shots default to still; allow at most one camera move, one atmosphere, and one lighting effect."""
-    if not isinstance(value, list) or len(value) > 3:
+    """Old shots default to still; allow at most one camera trajectory, optional impact_shake, one atmosphere, and one lighting effect."""
+    if not isinstance(value, list) or len(value) > 4:
         raise H3Error("Shot effects must be a list with at most one camera move, one atmosphere, and one lighting effect.")
     kinds = set()
+    has_impulse = False
     for effect in value:
         if not isinstance(effect, str) or effect not in EFFECT_PRESETS:
             raise H3Error("That shot has an unknown visual effect.")
+        if effect in CAMERA_IMPULSE_PRESETS:
+            if has_impulse:
+                raise H3Error("Choose at most one camera move, one atmosphere, and one lighting effect per shot.")
+            has_impulse = True
+            continue
         kind = EFFECT_PRESETS[effect]["kind"]
         if kind in kinds:
             raise H3Error("Choose at most one camera move, one atmosphere, and one lighting effect per shot.")

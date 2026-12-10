@@ -65,14 +65,34 @@ export function showStageStills({back, front}, {shot, background, fading}) {
 
 export function paintStage({back, front, overlay}, {shot, background, fading, time}, enabled, showBackend, interaction = null) {
   const elapsed = time - shot.start;
-  const fadeMix = fading ? elapsed / shot.fade : 1;
+  const fadeMix = fading ? Math.max(0, Math.min(1, elapsed / shot.fade)) : 1;
+  const transition = fading ? (shot.transition || "dissolve") : "cut";
   const opacity = fading ? String(fadeMix) : "0";
   if (front.style.opacity !== opacity) front.style.opacity = opacity;
   const effects = enabled && elapsed >= 0 ? shot.effects : EMPTY;
   const backEffects = enabled && fading ? background.effects : EMPTY;
   const gpuPresenting = Boolean(overlay && overlay.style?.visibility === "hidden");
-  const backCam = paintCamera(back, background, fading ? backEffects : effects, time, gpuPresenting);
-  const cam = fading ? paintCamera(front, shot, effects, time, gpuPresenting) : backCam;
+  let backCam = paintCamera(back, background, fading ? backEffects : effects, time, gpuPresenting);
+  let cam = fading ? paintCamera(front, shot, effects, time, gpuPresenting) : backCam;
+  if (enabled && fading && transition === "rack_dissolve") {
+    const outBlur = Math.max(backCam.blur || 0, Math.round(Math.pow(fadeMix, 1.35) * 920000) / 1000000);
+    const inBlur = Math.max(cam.blur || 0, Math.round(Math.pow(1 - fadeMix, 1.35) * 920000) / 1000000);
+    backCam = {...backCam, blur: outBlur};
+    cam = {...cam, blur: inBlur};
+    if (!gpuPresenting) {
+      back.style.filter = outBlur > 0 ? `blur(${Math.round(outBlur * 4500) / 1000}px)` : "none";
+      front.style.filter = inBlur > 0 ? `blur(${Math.round(inBlur * 4500) / 1000}px)` : "none";
+    }
+  } else if (enabled && fading && transition === "whip_pan" && !gpuPresenting) {
+    const dir = (shot.index & 1) ? 1 : -1;
+    const s = fadeMix * fadeMix * fadeMix * (fadeMix * (fadeMix * 6 - 15) + 10);
+    const vel = Math.sin(fadeMix * Math.PI);
+    back.style.transform = `translateX(${Math.round(dir * s * 72 * 100) / 100}%) scale(${backCam.scale || 1})`;
+    front.style.transform = `translateX(${Math.round(-dir * (1 - s) * 72 * 100) / 100}%) scale(${cam.scale || 1})`;
+    const whipFilter = vel > 0.05 ? `blur(${Math.round(vel * 10 * 100) / 100}px)` : "none";
+    back.style.filter = whipFilter;
+    front.style.filter = whipFilter;
+  }
   if (overlay) {
     const progress = Math.max(0, Math.min(1, elapsed / Math.max(0.001, shot.end - shot.start)));
     const backElapsed = fading ? time - background.start : 0;
@@ -108,12 +128,13 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
       backDepthMeta = {...backDepthMeta, parallax_scale: 0};
     }
     const pointer = enabled ? (interaction?.pointer ?? null) : null;
+    const isOpticalTrans = fading && transition !== "cut" && transition !== "dissolve";
     paintEffects(overlay, effects, elapsed, (backend) => {
       showBackend?.(backend, Boolean(
-        effects.length || backEffects.length || depthMeta?.focus_z || backDepthMeta?.focus_z || pointer
+        effects.length || backEffects.length || depthMeta?.focus_z || backDepthMeta?.focus_z || pointer || isOpticalTrans
       ));
     }, {
-      shotIndex: shot.index, cam, stillBack: back, stillFront: front, fading, fadeMix,
+      shotIndex: shot.index, cam, stillBack: back, stillFront: front, fading, fadeMix, transition,
       progress, backProgress,
       cueElapsed: cueElapsed(shot.cues.flash, time),
       lightningCueElapsed: lightningCueElapsed(shot.cues.lightning, time),

@@ -52,6 +52,8 @@ struct Uniforms {
   lightStyleParams: vec4f,
   // x: camOrbitX (-1..1), y: camOrbitY (-1..1), z: backCamOrbitX (-1..1), w: backCamOrbitY (-1..1)
   camera3dParams: vec4f,
+  // x: transitionMode (0=dissolve, 1=depth_dissolve, 2=rack_dissolve, 3=whip_pan), y: whipDir (-1 or 1), z: reserved, w: reserved
+  transitionParams: vec4f,
 };
 
 struct SurfaceInfo {
@@ -1677,6 +1679,19 @@ fn computeDistortion(
     ca = max(ca, 0.0014 * colWeight);
   }
 
+  if (atmo == 12u) {
+    let depthWeight = select(
+      0.42 + 0.58 * smoothstep(0.12, 0.96, sceneUv.y),
+      mix(0.26, 1.18, smoothstep(dp.zP10 * 0.85, max(dp.zP10 + 2.0, dp.zP90 * 0.85), zScene)),
+      hasDepth
+    );
+    let riseA = fbm2(auv * vec2f(6.4, 4.2) + vec2f(sin(t * 1.15) * 0.18, t * 1.65)) - 0.47;
+    let riseB = fbm2(auv * vec2f(13.5, 9.0) + vec2f(-cos(t * 1.75) * 0.14, t * 2.85)) - 0.47;
+    let shimmer = (riseA * 0.68 + riseB * 0.32) * depthWeight;
+    offset += vec2f(shimmer * 0.0038, riseB * depthWeight * 0.0026);
+    ca = max(ca, abs(shimmer) * 0.0032);
+  }
+
   if (light == 1u) {
     let env = lightningEnvelope(t, shotSeed, lightCueT);
     ca = max(ca, env.x * 0.011);
@@ -1748,6 +1763,22 @@ fn applyColorGrade(
     } else {
       rgb = grained;
     }
+  } else if (light == 13u) {
+    let lin = select(srgbToLinear(rgb), max(rgb, vec3f(0.0)), isLinear);
+    let luma = dot(lin, vec3f(0.2126, 0.7152, 0.0722));
+    let styleLevel = select(0, i32(round(u.lightStyleParams.x)), u.lightStyleParams.w > 0.5);
+    let desatAmt = select(0.58, select(0.40, select(0.74, 0.50, styleLevel == 3), styleLevel == 2), styleLevel == 1);
+    let bleached = mix(lin, vec3f(luma), desatAmt);
+    // Soft analog print S-curve with lifted blacks and gentle highlight shoulder
+    let lifted = bleached + vec3f(0.016) * (1.0 - clamp(luma, 0.0, 1.0));
+    let rolled = (lifted / (lifted + vec3f(0.16))) * 1.16;
+    let tintSrgb = select(vec3f(1.0, 0.87, 0.70), u.lightColorParams.xyz, u.lightColorParams.w > 0.5);
+    let tintLin = srgbToLinear(clamp(tintSrgb, vec3f(0.05), vec3f(1.0)));
+    let warmTone = normalize(tintLin + vec3f(0.25)) * 1.62;
+    let shadowTone = mix(vec3f(0.95, 0.90, 0.83), warmTone, 0.35);
+    let splitTone = mix(shadowTone, warmTone, smoothstep(0.08, 0.72, luma));
+    let graded = mix(lin, rolled * splitTone, 0.86 * w);
+    rgb = select(linearToSrgb(clamp(graded, vec3f(0.0), vec3f(1.0))), max(graded, vec3f(0.0)), isLinear);
   }
   return rgb;
 }
@@ -1907,7 +1938,7 @@ fn sampleScene(
   let camUv = cameraUv(uv, cam, angleRad, aspect, dp, camOrbit);
   let hasDepth = dp.hasDepth > 0.5 && dp.depthStrength > 0.01;
   var zPreDist = dp.subjectZ;
-  if (hasDepth && (atmo == 1u || atmo == 3u || atmo == 5u || atmo == 7u || atmo == 9u)) {
+  if (hasDepth && (atmo == 1u || atmo == 3u || atmo == 5u || atmo == 7u || atmo == 9u || atmo == 12u)) {
     let baseCuv = containUv(camUv, res, texSize);
     if (baseCuv.z > 0.5) {
       zPreDist = decodeDepthFast(depthTex, baseCuv.xy, dp).x;
@@ -2264,7 +2295,7 @@ fn renderLayer(
         // 1) Horizontal floors / ground / tables: true 3D world-space (pos.x, pos.z) perspective puddle ripples & wet sheen.
         let splashAngleFade = smoothstep(0.50, 0.80, -normalCached.y);
         let vistaFade = 1.0 - smoothstep(7.0, 14.0, dp.zP25);
-        if (floorMask > 0.01) {
+        if (floorMask > 0.01 && vistaFade > 0.01 && distFade > 0.02) {
           floorSplash = rainFloorSplash3D(pos3D.xz, t, zOcc, dp) * floorMask * splashAngleFade * vistaFade * distFade * ds;
           wetFloorSheen = floorMask * (0.04 + 0.10 * fresnel + 0.08 * warmRainCatch) * distFade * ds * vistaFade;
           // Dampen exposed wet ground slightly to add realistic wet-surface contrast under specular ripples.
@@ -2538,6 +2569,37 @@ fn renderLayer(
       let fl = fireflyLayerDepth(fUvs[k], aspect, t * c.z, c.x * ps, c.y, fBokeh[k], fZMin[k], fZMax[k], zTest, dp, useD);
       scr = addScreen(scr, fl.rgb, clamp(fl.a * c.w * ptrBoost, 0.0, 0.96));
     }
+  } else if (atmo == 11u) { // Planar water reflection surface ripples, Fresnel tint & wave-crest specular glints
+    let isInsideMask = maskMode > 0.5 && maskMode < 1.5;
+    let waterLineY = select(0.62, clamp(layerAnchor.y, 0.05, 0.92), layerAnchor.z > 0.5);
+    let rawDy = select(worldUv.y - waterLineY, max(0.004, screenUv.y - waterLineY), isInsideMask);
+    if (rawDy > 0.0 || isInsideMask) {
+      let dy = max(0.006, rawDy);
+      let perspV = 1.0 / (dy + 0.055);
+      let waveA = sin(perspV * 14.5 - t * 2.35 + fbm2(vec2f(wAuv.x * 5.2 + t * 0.24, perspV * 0.55)) * 4.2);
+      let waveB = sin(perspV * 27.0 + t * 1.85 + wAuv.x * 11.0);
+      let crest = smoothstep(0.52, 0.96, waveA * 0.65 + waveB * 0.35);
+      var planeGate = select(smoothstep(-0.01, 0.045, rawDy), 1.0, isInsideMask);
+      if (useD && !isInsideMask) {
+        let nAo = sampleNormalAo(normalAoTex, dTuv);
+        normalCached = nAo.xyz;
+        aoCached = nAo.w;
+        hasNormal = true;
+        let horizSurface = smoothstep(0.24, 0.68, -normalCached.y) * (1.0 - smoothstep(0.25, 0.75, skyEff));
+        planeGate *= mix(1.0, max(horizSurface, 0.18), ds * 0.85) * (1.0 - surf.charCov * 0.92);
+      }
+      let fresnel = clamp(0.24 + 0.62 * pow(clamp(dy / max(0.14, 1.0 - waterLineY), 0.0, 1.0), 0.78), 0.0, 0.92);
+      over = blendOver(over, vec3f(0.10, 0.18, 0.28), planeGate * fresnel * 0.22);
+      let glintCol = mix(vec3f(0.72, 0.88, 1.0), vec3f(1.0, 0.92, 0.78), select(0.0, dp.warmAnchor.w * 0.55, useD));
+      scr = addScreen(scr, glintCol, clamp(crest * planeGate * (0.14 + 0.18 * fresnel), 0.0, 0.36));
+    }
+  } else if (atmo == 12u) { // Standalone convective heat haze shimmer & sun-baked horizon mirage veil
+    let mirageBand = smoothstep(0.18, 0.96, worldUv.y);
+    let depthAir = select(mirageBand, mix(0.18, 1.0, smoothstep(dp.zP10, max(dp.zP10 + 2.5, dp.zP90 * 0.88), zTest)), useD);
+    let boil = fbm2(vec2f(wAuv.x * 5.8 + sin(t * 0.9) * 0.16, wAuv.y * 4.4 + t * 1.35));
+    let shimmerVeil = smoothstep(0.38, 0.84, boil) * depthAir * 0.095;
+    over = blendOver(over, vec3f(0.98, 0.91, 0.78), shimmerVeil);
+    scr = addScreen(scr, vec3f(1.0, 0.88, 0.68), shimmerVeil * 0.55);
   }
   }
 
@@ -2987,6 +3049,17 @@ fn renderLayer(
   }
   }
 
+  if (light == 13u) { // Flashback memory grade: dreamy highlight halation + soft oval memory vignette
+    let dyn = evalLightDynamics(t, shotSeed, 1, select(1, i32(round(u.lightStyleParams.y)), u.lightStyleParams.w > 0.5), u.lightStyleParams.z, vec2f(0.5, 0.45), aspect);
+    let centered = (screenUv - vec2f(0.5)) * vec2f(aspect * 0.84, 1.04);
+    let r = length(centered);
+    let memVig = smoothstep(0.34, 0.92, r);
+    ambient *= mix(vec3f(1.0), vec3f(0.58, 0.50, 0.42), memVig * 0.76);
+    let glowTint = select(vec3f(1.0, 0.90, 0.74), u.lightColorParams.xyz, u.lightColorParams.w > 0.5);
+    let borderBloom = smoothstep(0.22, 0.88, r) * 0.075 + invSmooth(0.0, 0.62, r) * 0.055;
+    scr = addScreen(scr, glowTint, clamp(borderBloom * dyn.z, 0.0, 0.24));
+  }
+
   return LayerOut(vec4f(over.rgb, clamp(over.a, 0.0, 1.0)), scr, relight, ambient);
 }
 
@@ -3080,8 +3153,9 @@ fn fsMain(in: VSOut) -> vec4f {
       uv, res, t, cueT, lightCueT, atmo, light, u.cam, camAngle,
       shotSeed, true, frontDepthTex, frontBgTex, frontNormalAoTex, frontTexSize, frontDp, u.layerAnchor, 0.0, 0.0, false, frontHasSceneSeg, frontRes.px, frontOrbit
     );
+    let frontBaseLin = vec4f(srgbToLinear(frontRes.color.rgb), frontRes.color.a);
     let litFront = applyCursorLight(
-      applyLayerToBase(frontRes.color, frontLayer, 1.0, frontRes.color.rgb, false).rgb, uv, res, frontTexSize,
+      applyLayerToBase(frontBaseLin, frontLayer, 1.0, frontRes.color.rgb, true).rgb, uv, res, frontTexSize,
       frontDepthTex, frontBgTex, frontNormalAoTex, frontDp, u.cam, camAngle, frontRes.px, frontHasSceneSeg, frontOrbit
     );
     frontOut = vec4f(litFront, 1.0);
@@ -3101,8 +3175,9 @@ fn fsMain(in: VSOut) -> vec4f {
       shotSeed, hasBaseTex, backDepthTex, backBgTex, backNormalAoTex, frontTexSize, frontDp, u.layerAnchor, 0.0, 0.0, false, frontHasSceneSeg, basePx, frontOrbit
     );
     if (hasBaseTex) {
+      let baseLin = vec4f(srgbToLinear(baseColor.rgb), baseColor.a);
       let litFront = applyCursorLight(
-        applyLayerToBase(baseColor, frontLayer, 1.0, baseColor.rgb, false).rgb, uv, res, frontTexSize,
+        applyLayerToBase(baseLin, frontLayer, 1.0, baseColor.rgb, true).rgb, uv, res, frontTexSize,
         backDepthTex, backBgTex, backNormalAoTex, frontDp, u.cam, camAngle, basePx, frontHasSceneSeg, frontOrbit
       );
       frontOut = vec4f(litFront, 1.0);
@@ -3129,8 +3204,9 @@ fn fsMain(in: VSOut) -> vec4f {
     );
     var backOut = flattenLayerOverlay(backLayer);
     if (isDissolveTex) {
+      let backLin = vec4f(srgbToLinear(backColor.rgb), backColor.a);
       let litBack = applyCursorLight(
-        applyLayerToBase(backColor, backLayer, 1.0, backColor.rgb, false).rgb, uv, res, u.texSizes.xy, backDepthTex, backBgTex, backNormalAoTex, backDp, u.backCam, backCamAngle, backPx, false, backOrbit
+        applyLayerToBase(backLin, backLayer, 1.0, backColor.rgb, true).rgb, uv, res, u.texSizes.xy, backDepthTex, backBgTex, backNormalAoTex, backDp, u.backCam, backCamAngle, backPx, false, backOrbit
       );
       backOut = vec4f(litBack, 1.0);
     }
@@ -3190,7 +3266,7 @@ fn fsLayerMain(in: VSOut) -> vec4f {
   let hasSceneSeg = (maskMode < 0.5 || isEmitterMode) && u.pointerExtra.w > 0.5 && inside > 0.5;
   let hasDepth = dp.hasDepth > 0.5 && dp.depthStrength > 0.01 && inside > 0.5;
   var zScene = select(dp.subjectZ, px.zScene, hasDepth);
-  let layerNeedsZ = maskMode >= 2.5 || atmo == 1u || atmo == 3u || atmo == 5u || atmo == 7u || atmo == 9u;
+  let layerNeedsZ = maskMode >= 2.5 || atmo == 1u || atmo == 3u || atmo == 5u || atmo == 7u || atmo == 9u || atmo == 11u || atmo == 12u;
   if (hasDepth && hasSceneSeg && layerNeedsZ) {
     zScene = snapDepthWithSceneSeg(zScene, tuv, dp, 0.04);
   }
@@ -3214,7 +3290,7 @@ fn fsLayerMain(in: VSOut) -> vec4f {
       }
     }
     let rawMask = sampledMaskA * inside;
-    let supportsWrap = atmo == 3u || atmo == 6u || atmo == 7u || light == 1u || light == 3u || light == 5u || light == 8u || light == 11u || light == 12u;
+    let supportsWrap = atmo == 3u || atmo == 6u || atmo == 7u || atmo == 11u || atmo == 12u || light == 1u || light == 3u || light == 5u || light == 8u || light == 11u || light == 12u || light == 13u;
     let rimWrap = select(0.0, smoothstep(0.04, 0.48, rawMask) * smoothstep(0.96, 0.42, rawMask) * 0.24, hasMask && supportsWrap);
     if (maskMode < 1.5) { // inside
       maskW = rawMask;
@@ -3251,6 +3327,38 @@ fn fsLayerMain(in: VSOut) -> vec4f {
       }
     }
 
+    if (atmo == 11u) {
+      let isInsideWater = maskMode > 0.5 && maskMode < 1.5;
+      let waterLineY = select(0.62, clamp(u.layerAnchor.y, 0.05, 0.92), u.layerAnchor.z > 0.5);
+      let rawDy = select(in.uv.y - waterLineY, max(0.004, in.uv.y - waterLineY), isInsideWater);
+      if (rawDy > -0.01 || isInsideWater) {
+        let dy = max(0.005, rawDy);
+        let perspV = 1.0 / (dy + 0.055);
+        let ripX = fbm2(vec2f(in.uv.x * aspect * 7.5 + t * 0.26, perspV * 1.4 - t * 0.85)) - 0.47;
+        let ripY = sin(perspV * 15.0 - t * 2.4 + ripX * 5.0) * 0.5 + sin(perspV * 28.0 + in.uv.x * 13.0 + t * 1.7) * 0.5;
+        let amp = clamp(0.004 + dy * 0.024, 0.003, 0.022);
+        let reflUv = vec2f(
+          clamp(in.uv.x + ripX * amp * 1.8 + ripY * amp * 0.35, 0.002, 0.998),
+          clamp(waterLineY - dy * 0.94 + ripY * amp * 0.85, 0.002, 0.998)
+        );
+        var reflGate = select(smoothstep(-0.01, 0.045, rawDy), 1.0, isInsideWater);
+        if (hasDepth && !isInsideWater) {
+          let nAo = sampleNormalAo(backNormalAoTex, tuv);
+          let upSurf = smoothstep(0.22, 0.66, -nAo.y) * (1.0 - smoothstep(0.25, 0.75, px.skyScene));
+          reflGate *= mix(1.0, max(upSurf, 0.16), dp.depthStrength * 0.85);
+        }
+        if (hasSceneSeg && !isInsideWater) {
+          let segTap = textureSampleLevel(maskTex, texSampler, tuv, 0.0);
+          let isCharSeg = smoothstep(0.35, 0.75, segTap.g * segTap.b);
+          reflGate *= (1.0 - isCharSeg * 0.92);
+        }
+        let fresnel = clamp(0.28 + 0.58 * pow(clamp(dy / max(0.14, 1.0 - waterLineY), 0.0, 1.0), 0.76), 0.0, 0.88);
+        let reflSample = textureSampleLevel(backTex, texSampler, reflUv, 0.0).rgb;
+        let tintedRefl = reflSample * vec3f(0.76, 0.87, 0.98);
+        rgb = mix(rgb, tintedRefl, clamp(fresnel * reflGate * weight, 0.0, 0.84));
+      }
+    }
+
     rgb = applyColorGrade(rgb, in.uv, res, t, atmo, light, weight, zScene, dp, hasDepth, true);
   }
 
@@ -3278,20 +3386,84 @@ fn fsCompositeMain(in: VSOut) -> vec4f {
   let hasSeg = u.pointerExtra.w > 0.5;
   let ptrActive = clamp(u.pointerParams.z, 0.0, 1.0) > 0.01 && u.pointerParams.w >= 0.5 && u.pointerParams.w <= 1.5;
   if (u.mixParams.w >= 1.5) {
-    let frontSample = loadExactTexel(frontTex, in.pos.xy);
-    if (!ptrActive) {
-      return vec4f(mix(backSample.rgb, frontSample.rgb, clamp(u.mixParams.x, 0.0, 1.0)), 1.0);
-    }
+    let fadeMix = clamp(u.mixParams.x, 0.0, 1.0);
+    let transMode = i32(round(u.transitionParams.x));
     let backDp = backDepthParams();
+
+    // Mode 3: Whip Pan — fast directional camera pan with 7-tap velocity motion blur & subtle chromatic fringe
+    if (transMode == 3) {
+      let dir = select(-1.0, 1.0, u.transitionParams.y >= 0.0);
+      let s = fadeMix * fadeMix * fadeMix * (fadeMix * (fadeMix * 6.0 - 15.0) + 10.0);
+      let vel = sin(fadeMix * 3.14159265);
+      let blurSpan = vel * 0.055;
+      let caSpan = vel * 0.0045 * dir;
+      let backCenterUv = in.uv + vec2f(dir * s * 0.72, 0.0);
+      let frontCenterUv = in.uv - vec2f(dir * (1.0 - s) * 0.72, 0.0);
+      var backAcc = vec3f(0.0);
+      var frontAcc = vec3f(0.0);
+      for (var k: i32 = -3; k <= 3; k++) {
+        let off = vec2f(f32(k) * (blurSpan / 3.0), 0.0);
+        let bUv = mirrorClampUv(backCenterUv + off);
+        let fUv = mirrorClampUv(frontCenterUv + off);
+        var bTap = textureSampleLevel(backTex, texSampler, bUv, 0.0).rgb;
+        var fTap = textureSampleLevel(frontTex, texSampler, fUv, 0.0).rgb;
+        if (abs(caSpan) > 0.0004 && k == 0) {
+          bTap.r = textureSampleLevel(backTex, texSampler, mirrorClampUv(bUv + vec2f(caSpan, 0.0)), 0.0).r;
+          fTap.b = textureSampleLevel(frontTex, texSampler, mirrorClampUv(fUv - vec2f(caSpan, 0.0)), 0.0).b;
+        }
+        backAcc += bTap;
+        frontAcc += fTap;
+      }
+      let whipRgb = mix(backAcc * (1.0 / 7.0), frontAcc * (1.0 / 7.0), s);
+      return vec4f(max(whipRgb, vec3f(0.0)), 1.0);
+    }
+
+    let frontSample = loadExactTexel(frontTex, in.pos.xy);
+    var backRgb = backSample.rgb;
+    var frontRgb = frontSample.rgb;
     let backPx = unpackParallaxAt(backBgTex, in.pos.xy, in.uv, backDp);
     let frontPx = unpackParallaxAt(frontBgTex, in.pos.xy, in.uv, frontDp);
-    let backLit = applyCursorLight(
-      backSample.rgb, in.uv, res, u.texSizes.xy, backDepthTex, backBgTex, backNormalAoTex, backDp, u.backCam, u.camExtra.z, backPx, false, u.camera3dParams.zw
-    );
-    let frontLit = applyCursorLight(
-      frontSample.rgb, in.uv, res, u.texSizes.zw, frontDepthTex, frontBgTex, frontNormalAoTex, frontDp, u.cam, u.camExtra.x, frontPx, hasSeg, u.camera3dParams.xy
-    );
-    return vec4f(mix(backLit, frontLit, clamp(u.mixParams.x, 0.0, 1.0)), 1.0);
+    if (ptrActive) {
+      backRgb = applyCursorLight(
+        backRgb, in.uv, res, u.texSizes.xy, backDepthTex, backBgTex, backNormalAoTex, backDp, u.backCam, u.camExtra.z, backPx, false, u.camera3dParams.zw
+      );
+      frontRgb = applyCursorLight(
+        frontRgb, in.uv, res, u.texSizes.zw, frontDepthTex, frontBgTex, frontNormalAoTex, frontDp, u.cam, u.camExtra.x, frontPx, hasSeg, u.camera3dParams.xy
+      );
+    }
+
+    // Mode 1: Depth Dissolve — peels incoming shot from near foreground planes to distant background
+    if (transMode == 1) {
+      var nearness = 1.0 - in.uv.y * 0.75;
+      if (frontDp.hasDepth > 0.5 && frontPx.inside > 0.5) {
+        let invSpan = max(1e-4, frontDp.invMax - frontDp.invMin);
+        let invZ = 1.0 / max(0.15, frontPx.zScene);
+        nearness = clamp((invZ - frontDp.invMin) / invSpan, 0.0, 1.0) * (1.0 - frontPx.skyScene * 0.85);
+      } else if (backDp.hasDepth > 0.5 && backPx.inside > 0.5) {
+        let invSpan = max(1e-4, backDp.invMax - backDp.invMin);
+        let invZ = 1.0 / max(0.15, backPx.zScene);
+        nearness = clamp((invZ - backDp.invMin) / invSpan, 0.0, 1.0) * (1.0 - backPx.skyScene * 0.85);
+      }
+      let p = fadeMix * fadeMix * (3.0 - 2.0 * fadeMix);
+      let sweep = 1.16 - p * 1.32;
+      let rawAlpha = smoothstep(sweep - 0.16, sweep + 0.16, nearness);
+      let effAlpha = mix(rawAlpha, fadeMix, 0.18);
+      let edgeBand = 4.0 * rawAlpha * (1.0 - rawAlpha) * sin(fadeMix * 3.14159265);
+      let mistVeil = srgbToLinear(vec3f(0.86, 0.91, 0.98)) * (edgeBand * 0.08);
+      return vec4f(max(mix(backRgb, frontRgb, clamp(effAlpha, 0.0, 1.0)) + mistVeil, vec3f(0.0)), 1.0);
+    }
+
+    // Mode 2: Rack Dissolve — optical bokeh focus pull with gentle highlight halation lift at crossover
+    if (transMode == 2) {
+      let s = fadeMix * fadeMix * fadeMix * (fadeMix * (fadeMix * 6.0 - 15.0) + 10.0);
+      let crossover = sin(fadeMix * 3.14159265);
+      let blended = mix(backRgb, frontRgb, s);
+      let luma = dot(min(blended, vec3f(2.0)), vec3f(0.2126, 0.7152, 0.0722));
+      let halation = max(blended, vec3f(luma)) * (smoothstep(0.28, 0.95, luma) * crossover * 0.12);
+      return vec4f(max(blended + halation, vec3f(0.0)), 1.0);
+    }
+
+    return vec4f(mix(backRgb, frontRgb, fadeMix), 1.0);
   }
   if (!ptrActive) {
     return vec4f(backSample.rgb, 1.0);

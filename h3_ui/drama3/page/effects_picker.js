@@ -112,10 +112,14 @@ function buildEffectCard(h, {
 }
 
 export function openEffectsPicker({h, dialog, row, orientation, presets, depthUrl = null, depthMeta = null, normalUrl = null, regions = null, openEnhanceEditor = null, save, restoreFocus}) {
+  const IMPULSE_ID = "impact_shake";
   const initial = row.effects || [];
-  const selected = new Map(initial.map((id) => [presets[id]?.kind, id]));
+  const selected = new Map(
+    initial.filter((id) => id !== IMPULSE_ID && presets[id]?.kind).map((id) => [presets[id].kind, id])
+  );
+  let impulseSelected = initial.includes(IMPULSE_ID) && presets[IMPULSE_ID] ? IMPULSE_ID : "";
   const choices = Object.entries(presets);
-  let category = CATEGORIES.find(({id}) => selected.has(id)) || CATEGORIES[0];
+  let category = CATEGORIES.find(({id}) => selected.has(id) || (id === 'camera' && impulseSelected)) || CATEGORIES[0];
   let saving = false;
   let frame = null;
   let sourceReady = false;
@@ -186,7 +190,12 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
   const error = h("span", {class: "error small", role: "alert"});
 
   function effects() {
-    return CATEGORIES.map(({id}) => selected.get(id)).filter(Boolean);
+    const out = [];
+    if (selected.get("camera")) out.push(selected.get("camera"));
+    if (impulseSelected) out.push(impulseSelected);
+    if (selected.get("atmosphere")) out.push(selected.get("atmosphere"));
+    if (selected.get("lighting")) out.push(selected.get("lighting"));
+    return out;
   }
 
   function stopPreview() {
@@ -377,8 +386,10 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
   function resetEffects() {
     if (saving) return;
     selected.clear();
+    impulseSelected = "";
     for (const id of initial) {
-      if (presets[id]?.kind) selected.set(presets[id].kind, id);
+      if (id === IMPULSE_ID && presets[id]) impulseSelected = IMPULSE_ID;
+      else if (presets[id]?.kind) selected.set(presets[id].kind, id);
     }
     error.textContent = "";
     renderSelection();
@@ -387,16 +398,25 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
   function renderSelection() {
     const active = effects();
     for (const tab of tabs) {
-      const id = selected.get(tab.dataset.kind);
+      const kind = tab.dataset.kind;
+      const id = selected.get(kind);
       const sub = tab.querySelector(".effect-tab-sub");
-      if (sub) sub.textContent = id && presets[id] ? presets[id].label : "None";
+      if (sub) {
+        if (kind === "camera") {
+          const labels = [id && presets[id] ? presets[id].label : "", impulseSelected && presets[impulseSelected] ? presets[impulseSelected].label : ""].filter(Boolean);
+          sub.textContent = labels.length ? labels.join(" + ") : "None";
+        } else {
+          sub.textContent = id && presets[id] ? presets[id].label : "None";
+        }
+      }
     }
     chips.replaceChildren(...(active.length
       ? active.map((id) => {
         const removeBtn = h("button", {type: "button", class: "effect-chip-remove", "aria-label": `Remove ${presets[id].label}`,
           onclick: () => {
             if (saving) return;
-            selected.delete(presets[id].kind);
+            if (id === IMPULSE_ID) impulseSelected = "";
+            else selected.delete(presets[id].kind);
             error.textContent = "";
             renderSelection();
           }});
@@ -412,8 +432,13 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
 
   function markSelection() {
     const selectedId = selected.get(category.id) || "";
+    const isCamTab = category.id === "camera";
     for (const card of grid.children) {
-      card.setAttribute("aria-pressed", String(card.dataset.effect === selectedId));
+      const cid = card.dataset.effect;
+      const pressed = isCamTab
+        ? (cid === "" ? (!selectedId && !impulseSelected) : cid === IMPULSE_ID ? Boolean(impulseSelected) : cid === selectedId)
+        : cid === selectedId;
+      card.setAttribute("aria-pressed", String(pressed));
     }
   }
 
@@ -433,9 +458,23 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
       playHover,
       stopHover,
       onclick: () => {
-        if (saving || (selected.get(kind) || "") === id) return;
-        if (id) selected.set(kind, id);
-        else selected.delete(kind);
+        if (saving) return;
+        if (kind === "camera") {
+          if (!id) {
+            if (!selected.get("camera") && !impulseSelected) return;
+            selected.delete("camera");
+            impulseSelected = "";
+          } else if (id === IMPULSE_ID) {
+            impulseSelected = impulseSelected ? "" : IMPULSE_ID;
+          } else {
+            if ((selected.get("camera") || "") === id) return;
+            selected.set("camera", id);
+          }
+        } else {
+          if ((selected.get(kind) || "") === id) return;
+          if (id) selected.set(kind, id);
+          else selected.delete(kind);
+        }
         error.textContent = "";
         renderSelection();
       },
@@ -516,6 +555,7 @@ export function openEffectPresetPopup({
   currentPreset = "",
   usedPresets = new Set(),
   blockedKinds = {},
+  blockedPresets = null,
   shotImage = "",
   initialCategory = "",
   onSelect,
@@ -574,7 +614,7 @@ export function openEffectPresetPopup({
   function renderCard([id, preset]) {
     const isCurrent = id === currentPreset;
     const isUsed = !isCurrent && usedPresets.has(id);
-    const disabled = Boolean(blockedReasons[preset.kind]);
+    const disabled = Boolean(blockedReasons[preset.kind] || blockedPresets?.has?.(id));
     const badges = isCurrent || isUsed
       ? h("span", {class: "effect-preset-badges", "aria-hidden": "true"},
         isCurrent ? h("span", {class: "effect-preset-badge is-current"}, "Current") : null,

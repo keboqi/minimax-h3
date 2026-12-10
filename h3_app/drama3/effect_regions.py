@@ -76,7 +76,7 @@ _ROLE_PATTERNS = (
     ("opening", re.compile(r"\b(?:window|skylight|door|doorway|archway|porthole|balcony|gate|aperture|glass pane|storefront)\b")),
     ("light_source", re.compile(r"\b(?:lamp|lantern|candle|fire|flame|fireplace|hearth|torch|chandelier|sconce|neon|streetlight|headlight|bulb)\b")),
     ("shelter", re.compile(r"\b(?:umbrella|parasol|brolly|awning|canopy|roof|eaves|overhang|gazebo|porch)\b")),
-    ("surface", re.compile(r"\b(?:floor|ground|road|street|sidewalk|pavement|cobblestone|puddle|water|pond|river|lake|pool)\b")),
+    ("surface", re.compile(r"\b(?:floor|ground|road|street|sidewalk|pavement|cobblestone|puddle|water|pond|river|lake|pool|sea|ocean|stream|canal|rainwater|mirror|wet floor|wet street)\b")),
     ("display", re.compile(r"\b(?:screen|monitor|television|tv|display|phone|tablet|laptop|radar)\b")),
     ("character", re.compile(r"\b(?:person|woman|man|boy|girl|child|kid|elder|figure|silhouette|character|detective|guard|soldier|monk|traveler|stranger|pilot|singer|dancer|actor|rider|driver|host|guest)\b")),
 )
@@ -178,25 +178,3 @@ def read_regions(folder, image, labels, *, dir_names=None):
         if (regions := _load_manifest(path, known_files=dir_names)) is not None:
             return regions
     return None
-
-
-def refine_regions_with_decision(image_path: str | Path, regions: list[dict], *, api_key: str = "") -> list[dict]:
-    """Optionally attach refined ``decision_role`` tags on detected regions via Gemini Decision."""
-    if not regions or not Path(image_path).is_file():
-        return regions
-    try:
-        from h3_app.drama3 import visual_decision
-
-        role_map = visual_decision.verify_region_roles(image_path, regions, api_key=api_key)
-        if not role_map:
-            return regions
-        updated = []
-        for reg in regions:
-            copy = dict(reg)
-            label = str(reg.get("label") or reg.get("mask") or "")
-            if label in role_map:
-                copy["role"] = role_map[label]
-            updated.append(copy)
-        return updated
-    except Exception:
-        return regions

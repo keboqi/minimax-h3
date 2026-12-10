@@ -7,7 +7,7 @@ import re
 
 from h3_app.errors import H3Error
 from h3_app.prompt_writers.common import read_system_prompt, write_prompt
-from .visual_effects import EFFECT_PRESETS
+from .visual_effects import CAMERA_IMPULSE_PRESETS, EFFECT_PRESETS, PRESET_ALIASES, check_effects
 from .visual_plan import _reply_json
 
 MAX_LAYERS = 16
@@ -31,6 +31,7 @@ CATALOG = {
 ANCHORABLE_PRESETS = frozenset({"light_3d", "env_light", "warm_glow", "flicker", "spotlight", "cold_tint", "sunbeams", "lightning"})
 DYNAMIC_LIGHT_PRESETS = frozenset({
     "light_3d", "env_light", "warm_glow", "flicker", "spotlight", "cold_tint", "lightning", "flash", "dream_bloom",
+    "memory_grade",
 })
 LIGHT_COLORS = {
     "warm": "#ffbe73",
@@ -57,6 +58,7 @@ LIGHT_MOTIONS = (
     "clouds", "day_to_night", "night_to_day",
 )
 FOCUS_PULL_MODES = ("near_to_far", "far_to_near", "rack_in", "subject_shift", "shallow")
+CAMERA_IMPULSE_MODES = tuple(sorted(CAMERA_IMPULSE_PRESETS))
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 LAYER_FIELDS = {
     "preset_or_presets": "single preset ID (`preset`) or ordered list (`presets`) sharing the same mode, target, intensity, and feather",
@@ -70,6 +72,7 @@ LAYER_FIELDS = {
     "light_motion": f"optional dynamic 3D light evolution for lighting presets: {' | '.join(LIGHT_MOTIONS)}",
     "focus_pull": f"optional optical depth-of-field / focus-switch mode for camera presets: {' | '.join(FOCUS_PULL_MODES)}",
     "focus_regions": "optional 1 or 2 `region_id`s on the same shot for camera presets to lock focus onto (`[r0]`) or pull optical focus & 3D parallax pivot between (`[r0, r1]`)",
+    "impulse": f"optional orthogonal camera impulse modifier composed over a camera move: {' | '.join(CAMERA_IMPULSE_MODES)}",
 }
 NEW_REGION_FIELDS = {
     "id": "temporary ID such as `new_1` referenced by `region_id` or `region_ids` in `effects`",
@@ -91,7 +94,45 @@ def revision(value):
 
 
 def base_stack(effects):
-    return [{"preset": preset, "mode": FULL_FRAME} for preset in effects]
+    if not effects:
+        return []
+    out = []
+    for entry in effects:
+        if isinstance(entry, dict):
+            out.append({"mode": FULL_FRAME, **entry})
+        else:
+            out.append({"preset": entry, "mode": FULL_FRAME})
+    return out
+
+
+def canonicalize_layer(layer: dict) -> dict:
+    """Resolve legacy preset aliases onto their canonical parameterized engine with overridable defaults."""
+    preset = layer.get("preset")
+    alias = PRESET_ALIASES.get(preset)
+    if not alias:
+        return dict(layer)
+    resolved = dict(alias.get("defaults") or {})
+    resolved.update(layer)
+    resolved["preset"] = alias["canonical"]
+    resolved["alias_of"] = preset
+    return resolved
+
+
+def normalize_effect_layers(value, regions=None, *, resolve_aliases: bool = False) -> list[dict]:
+    """Unified validator/normalizer accepting either legacy preset string lists or layer dict stacks."""
+    if not value:
+        return []
+    if not isinstance(value, list):
+        raise H3Error(f"Use an ordered list of up to {MAX_LAYERS} effect layers.")
+    if all(isinstance(item, str) for item in value):
+        checked_ids = check_effects(value)
+        layers = base_stack(checked_ids)
+    else:
+        allowed_regions = set(regions) if regions is not None else set()
+        layers = check_stack(value, allowed_regions)
+    if resolve_aliases:
+        return [canonicalize_layer(layer) for layer in layers]
+    return layers
 
 
 def layer_region_ids(layer):
@@ -160,7 +201,8 @@ def check_stack(value, regions):
     if not isinstance(value, list):
         raise H3Error(f"Use an ordered list of up to {MAX_LAYERS} effect layers.")
     stack = []
-    camera = False
+    camera_base = False
+    camera_impulse = False
     for layer in value:
         if not isinstance(layer, dict):
             raise H3Error("Each effect layer must be an object.")
@@ -181,15 +223,26 @@ def check_stack(value, regions):
         for preset in preset_list:
             spec = CATALOG[preset]
             if spec["kind"] == "camera":
-                if camera:
-                    raise H3Error("Use one camera move per shot.")
-                camera = True
+                if preset in CAMERA_IMPULSE_PRESETS:
+                    if camera_impulse:
+                        raise H3Error("Use one camera move per shot.")
+                    camera_impulse = True
+                else:
+                    if camera_base:
+                        raise H3Error("Use one camera move per shot.")
+                    camera_base = True
             clean = {"preset": preset, "mode": mode, **target}
             if spec["kind"] == "camera":
                 if "focus_pull" in layer and layer["focus_pull"] is not None:
                     clean["focus_pull"] = _check_choice(layer["focus_pull"], FOCUS_PULL_MODES, "focus_pull")
                 if "focus_regions" in layer and layer["focus_regions"] is not None:
                     clean["focus_regions"] = _check_focus_regions(layer["focus_regions"], regions)
+                if "impulse" in layer and layer["impulse"] is not None:
+                    impulse = _check_choice(layer["impulse"], CAMERA_IMPULSE_MODES, "impulse")
+                    if preset in CAMERA_IMPULSE_PRESETS or camera_impulse:
+                        raise H3Error("Use one camera move per shot.")
+                    camera_impulse = True
+                    clean["impulse"] = impulse
             else:
                 limits = (("intensity", 1), ("feather", 32)) if mode != FULL_FRAME else (("intensity", 1),)
                 for key, maximum in limits:
@@ -248,18 +301,6 @@ def shot_prompt_path(runtime):
 
 def copy_prompt(shots, token, runtime):
     return f"{read_system_prompt(prompt_path(runtime), 'Sound Stage effects')}\n\n{request_text(shots, token)}"
-
-
-def audit_effect_stack_with_decision(image_path, stack, *, shot_prompt="", api_key=""):
-    """Optionally audit a validated effect stack against the still image via Gemini Decision."""
-    from h3_app.drama3 import visual_decision
-
-    return visual_decision.audit_effect_stack(
-        image_path,
-        stack,
-        shot_prompt=shot_prompt,
-        api_key=api_key,
-    )
 
 
 def shot_request_text(shot, token, *, can_add_regions=True, user_direction=""):

@@ -30,6 +30,28 @@ VIDEO_SIZES_BY_RESOLUTION = {
     "1080p": {"landscape": (1920, 1080), "portrait": (1080, 1920)},
 }
 EXPORT_STOPPED: ContextVar[Callable[[], bool] | None] = ContextVar("soundstage_export_stopped", default=None)
+TRANSITIONS = ("cut", "dissolve", "depth_dissolve", "rack_dissolve", "whip_pan")
+TRANSITION_LABELS = {
+    "cut": "Cut",
+    "dissolve": "Dissolve",
+    "depth_dissolve": "Depth dissolve",
+    "rack_dissolve": "Rack dissolve",
+    "whip_pan": "Whip pan",
+}
+TRANSITION_FADE_FRAMES = {
+    "cut": 0,
+    "dissolve": 12,
+    "depth_dissolve": 16,
+    "rack_dissolve": 16,
+    "whip_pan": 10,
+}
+
+
+def normalize_transition(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = "_".join(value.strip().lower().replace("-", "_").split())
+    return cleaned if cleaned in TRANSITIONS else None
 
 
 def resolution_of(value) -> str:
@@ -59,6 +81,21 @@ class Shot:
     # reference tag (<image2>, <Picture 2>...) so the model knows which input is which person.
     tagged: str = ""
     id: str = ""  # Stable across timing changes and wording corrections.
+    transition: str = ""  # Canonical transition ID ("cut", "dissolve", "depth_dissolve", "rack_dissolve", "whip_pan").
+
+
+def shot_transition(shot: Shot) -> str:
+    if not shot.dissolve:
+        return "cut"
+    norm = normalize_transition(shot.transition)
+    return norm if norm and norm != "cut" else "dissolve"
+
+
+def still_transition(item: dict) -> str:
+    if not item.get("dissolve"):
+        return "cut"
+    norm = normalize_transition(item.get("transition"))
+    return norm if norm and norm != "cut" else "dissolve"
 
 
 def orientation_of(value):
@@ -185,16 +222,26 @@ def render_video(audio, shots, images, output_dir, subtitles: str | None = None,
     return output
 
 
+_FFMPEG_XFADE_BY_TRANSITION = {
+    "depth_dissolve": "smoothup",
+    "whip_pan": "slideleft",
+}
+
+
 def _still_segments(shots, images, canvas):
     still_input = ["-framerate", str(FPS), "-i"]
     for i, (shot, image) in enumerate(zip(shots, images, strict=True)):
         args = [*still_input, str(image)]
         if shot.dissolve and shot.frames > 1:
             # The first frame belongs to the outgoing still. Leave a full incoming frame.
-            seconds = min(12, shot.frames - 1) / FPS
+            mode = shot_transition(shot)
+            fade_frames = TRANSITION_FADE_FRAMES.get(mode, 12)
+            seconds = min(fade_frames, shot.frames - 1) / FPS
+            xfade_mode = _FFMPEG_XFADE_BY_TRANSITION.get(mode)
+            xfade_opts = f"transition={xfade_mode}:" if xfade_mode else ""
             args += [*still_input, str(images[i - 1]), "-filter_complex_threads", "1", "-filter_complex",
                      f"[1:v]{canvas}[prev];[0:v]{canvas}[next];"
-                     f"[prev][next]xfade=duration={seconds}:offset=0"]
+                     f"[prev][next]xfade={xfade_opts}duration={seconds}:offset=0"]
         else:
             args += ["-vf", canvas]
         yield args, shot.frames
@@ -366,7 +413,9 @@ def keep_stills(audio, root, shots, images, details, *, extras=None, total_frame
                     with Image.open(draft) as picture:
                         picture.save(folder / draft_name, "PNG")
                 extra["draft"] = draft_name
+        mode = shot_transition(shot)
         records.append({"first_frame": shot.first, "frames": shot.frames, "dissolve": shot.dissolve,
+                        "transition": mode,
                         "beat": shot.beat, "prompt": shot.prompt, "image": name,
                         **({"shot_id": shot.id} if shot.id else {}), **extra})
     kept = _keep_portraits(folder, portraits)
@@ -384,11 +433,18 @@ def keep_stills(audio, root, shots, images, details, *, extras=None, total_frame
     for old in [*folder.glob("*.jpg"), *folder.glob("*.png")]:
         if not old.name.startswith(f"{revision}-") and old.name not in keep:
             old.unlink(missing_ok=True)
+    from .effect_cache import SIDECAR_FOLDERS
+
     active_prefixes = tuple(f"{name}." for name in keep)
-    for directory in (folder / ".effect-masks", folder / ".effect-depth"):
+    for sub_name in SIDECAR_FOLDERS:
+        directory = folder / sub_name
         if directory.is_dir() and not directory.is_symlink():
             for artifact in directory.iterdir():
-                if artifact.is_file() and not artifact.name.startswith(active_prefixes):
+                if (
+                    artifact.is_file()
+                    and not artifact.name.startswith("_")
+                    and not artifact.name.startswith(active_prefixes)
+                ):
                     artifact.unlink(missing_ok=True)
     return record
 
@@ -436,44 +492,39 @@ def rebind_stills(audio, root, shots, *, previous_audio=None, previous_shots=Non
         return
     total = shots[-1].first + shots[-1].frames
     same = Path(previous_audio) == Path(audio)
+    from .effect_cache import SIDECAR_FOLDERS
+
     if same and record.get("total_frames") == total and all(
-            (item["first_frame"], item["frames"], bool(item["dissolve"]), item.get("shot_id", "")) ==
-            (shot.first, shot.frames, shot.dissolve, shot.id) for shot, item in pairs):
+            (item["first_frame"], item["frames"], bool(item["dissolve"]), still_transition(item), item.get("shot_id", "")) ==
+            (shot.first, shot.frames, shot.dissolve, shot_transition(shot), shot.id) for shot, item in pairs):
         return
     folder = stills_dir(previous_audio, root)
     images = [folder / item["image"] for _, item in pairs]
     if not same:
         destination = stills_dir(audio, root)
         destination.mkdir(parents=True, exist_ok=True)
-        src_masks = folder / ".effect-masks"
-        mask_files = (
-            [entry for entry in src_masks.iterdir() if not entry.is_symlink() and entry.is_file()]
-            if src_masks.is_dir()
-            else []
-        )
-        dst_masks = destination / ".effect-masks"
-        src_depths = folder / ".effect-depth"
-        depth_files = (
-            [entry for entry in src_depths.iterdir() if not entry.is_symlink() and entry.is_file()]
-            if src_depths.is_dir()
-            else []
-        )
-        dst_depths = destination / ".effect-depth"
+        sidecar_entries = []
+        for sub_name in SIDECAR_FOLDERS:
+            src_sub = folder / sub_name
+            files = (
+                [entry for entry in src_sub.iterdir() if not entry.is_symlink() and entry.is_file()]
+                if src_sub.is_dir()
+                else []
+            )
+            if files:
+                sidecar_entries.append((files, destination / sub_name))
         for index, image in enumerate(images):
             target = destination / image.name
             copyfile(image, target)
             prefix = f"{image.name}."
-            for mask_file in mask_files:
-                if mask_file.name.startswith(prefix):
-                    dst_masks.mkdir(parents=True, exist_ok=True)
-                    copyfile(mask_file, dst_masks / mask_file.name)
-            for depth_file in depth_files:
-                if depth_file.name.startswith(prefix):
-                    dst_depths.mkdir(parents=True, exist_ok=True)
-                    copyfile(depth_file, dst_depths / depth_file.name)
+            for files, dst_sub in sidecar_entries:
+                for sidecar_file in files:
+                    if sidecar_file.name.startswith(prefix):
+                        dst_sub.mkdir(parents=True, exist_ok=True)
+                        copyfile(sidecar_file, dst_sub / sidecar_file.name)
             images[index] = target
     drawings = [Shot(shot.first, shot.frames, shot.dissolve, item.get("prompt", ""),
-                     shot.beat, id=shot.id) for shot, item in pairs]
+                     shot.beat, id=shot.id, transition=shot_transition(shot)) for shot, item in pairs]
     extras = [still_metadata(item, folder=folder) for _, item in pairs]
     keep_stills(audio, root, drawings, images, record.get("details") or {},
                 extras=extras, total_frames=total, portraits=kept_portraits(record, root, previous_audio),
@@ -481,14 +532,18 @@ def rebind_stills(audio, root, shots, *, previous_audio=None, previous_shots=Non
 
 
 def retime_stills(audio, root, shots):
-    """Give each kept still its plan shot's cut or dissolve, which needs no redrawing."""
+    """Give each kept still its plan shot's incoming transition, which needs no redrawing."""
     record = read_stills(audio, root)
     if record is None:
         return
     changed = False
     for shot, still in zip(shots, match_stills(shots, record)):
-        if still is not None and bool(still.get("dissolve")) != shot.dissolve:
+        if still is None:
+            continue
+        target_mode = shot_transition(shot)
+        if bool(still.get("dissolve")) != shot.dissolve or still_transition(still) != target_mode:
             still["dissolve"] = shot.dissolve
+            still["transition"] = target_mode
             changed = True
     if changed:
         _write_stills_record(stills_dir(audio, root), {**record, "revision": uuid4().hex[:12]})
@@ -526,7 +581,7 @@ def stills_shots(record):
     last = int(items[-1]["first_frame"]) + int(items[-1]["frames"])
     ends = [*starts[1:], max(last, int(record.get("total_frames") or 0))]
     shots = [Shot(start, end - start, bool(item["dissolve"]) and index > 0, item.get("prompt") or "",
-                  item.get("beat") or "")
+                  item.get("beat") or "", transition=still_transition(item) if index > 0 else "cut")
              for index, (item, start, end) in enumerate(zip(items, starts, ends))]
     return shots, [item["image"] for item in items]
 

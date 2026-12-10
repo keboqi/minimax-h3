@@ -1855,7 +1855,8 @@ def selftest() -> None:
     for key in SOUNDSTAGE_DEPTH_MODEL_KEYS.values():
         assert MODEL_SPECS[key].folder == "depth_pro_2"
         assert key in LAZY_OPTIONAL_MODEL_KEYS
-    assert DEFAULT_SOUNDSTAGE_NORMAL_MODEL == "moge2-vitl"
+    assert DEFAULT_SOUNDSTAGE_NORMAL_MODEL == SOUNDSTAGE_NORMAL_MODEL_OFF
+    assert SOUNDSTAGE_MOGE2_NORMAL_MODEL in SOUNDSTAGE_NORMAL_MODEL_KEYS
     assert SOUNDSTAGE_NORMAL_MODEL_OFF in SOUNDSTAGE_NORMAL_MODEL_LABELS
     for key in SOUNDSTAGE_NORMAL_MODEL_KEYS.values():
         assert MODEL_SPECS[key].folder == "moge_2"

@@ -1,10 +1,12 @@
-"""Lookup of revision-keyed manifests for Soundstage still effects."""
+"""Lookup of revision-keyed manifests and sidecar directories for Soundstage still effects."""
 
 from __future__ import annotations
 
 from collections.abc import Collection
 import os
 from pathlib import Path
+
+SIDECAR_FOLDERS = (".effect-masks", ".effect-depth", ".effect-normals")
 
 _HEX_DIGITS = frozenset("0123456789abcdef")
 _KEY_LEN = 16

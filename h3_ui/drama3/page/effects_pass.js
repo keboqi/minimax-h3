@@ -6,7 +6,8 @@ import {clientPointToImageUv, createStageInteractor, formatDepthLabel} from "./s
 const FULL_FRAME = "full_frame";
 const MAX_TOTAL_REGIONS = 24;
 const ANCHORABLE_PRESETS = new Set(["light_3d", "env_light", "warm_glow", "flicker", "spotlight", "cold_tint", "sunbeams", "lightning"]);
-const DYNAMIC_LIGHT_PRESETS = new Set(["light_3d", "env_light", "warm_glow", "flicker", "spotlight", "cold_tint", "lightning", "flash", "dream_bloom"]);
+const DYNAMIC_LIGHT_PRESETS = new Set(["light_3d", "env_light", "warm_glow", "flicker", "spotlight", "cold_tint", "lightning", "flash", "dream_bloom", "memory_grade"]);
+const CAMERA_IMPULSE_IDS = new Set(["impact_shake"]);
 const LIGHT_COLOR_OPTIONS = [
   ["", "Preset default"],
   ["daylight", "Daylight sun"],
@@ -99,8 +100,12 @@ export function layersToSets(layers, catalog = {}) {
     const prev = sets[sets.length - 1];
     if (prev && prev.mode === mode && sameRegions(prev.region_ids, regionIds)) {
       if (isCamera) {
-        if (mode === FULL_FRAME && !prev.presets.some((preset) => catalog[preset]?.kind === "camera")) {
+        const isImpulse = CAMERA_IMPULSE_IDS.has(layer.preset);
+        const prevHasBaseCam = prev.presets.some((preset) => catalog[preset]?.kind === "camera" && !CAMERA_IMPULSE_IDS.has(preset));
+        const prevHasImpulse = prev.presets.some((preset) => CAMERA_IMPULSE_IDS.has(preset)) || Boolean(prev.impulse);
+        if (mode === FULL_FRAME && (isImpulse ? !prevHasImpulse : !prevHasBaseCam)) {
           prev.presets.push(layer.preset);
+          if (layer.impulse && !prev.presets.includes(layer.impulse)) prev.presets.push(layer.impulse);
           if (layer.focus_pull) prev.focus_pull = layer.focus_pull;
           if (focusRegions) prev.focus_regions = focusRegions;
           continue;
@@ -128,10 +133,13 @@ export function layersToSets(layers, catalog = {}) {
         }
       }
     }
+    const initPresets = isCamera && layer.impulse && !CAMERA_IMPULSE_IDS.has(layer.preset)
+      ? [layer.preset, layer.impulse]
+      : [layer.preset];
     sets.push({
       mode,
       region_ids: [...regionIds],
-      presets: [layer.preset],
+      presets: initPresets,
       intensity: isCamera ? undefined : layer.intensity,
       feather: isCamera || mode === FULL_FRAME ? undefined : layer.feather,
       ...(anchor ? {anchor} : {}),
@@ -152,9 +160,11 @@ export function setsToLayers(sets, catalog = {}) {
     for (const preset of set.presets || []) {
       if (catalog[preset]?.kind === "camera") {
         const camLayer = {preset, mode: FULL_FRAME};
-        if (set.focus_pull) camLayer.focus_pull = set.focus_pull;
-        if (Array.isArray(set.focus_regions) && set.focus_regions.length) {
-          camLayer.focus_regions = [...new Set(set.focus_regions)].slice(0, 2);
+        if (!CAMERA_IMPULSE_IDS.has(preset)) {
+          if (set.focus_pull) camLayer.focus_pull = set.focus_pull;
+          if (Array.isArray(set.focus_regions) && set.focus_regions.length) {
+            camLayer.focus_regions = [...new Set(set.focus_regions)].slice(0, 2);
+          }
         }
         layers.push(camLayer);
         continue;
@@ -216,7 +226,7 @@ function setAccentColor(set, colors, catalog) {
   return "var(--accent)";
 }
 
-export function createEffectsPass({state, $, h, call, copy, writer, interrupt, busy}) {
+export function createEffectsPass({state, $, h, call, copy, writer, interrupt, busy, openQuickPicker = null}) {
   let project, selected, mode, draftSets, pasted = "", includeManual = false;
   let shotDirection = "", shotPasted = "", appliedProposalId = null, beforeProposalSets = null, showBeforeProposal = false;
   let before = false, refine, frameTime = 0, showSegments = false, showDepth = false, showNormal = false, previewParallax = false, previewLightProbe = false, playFrame = null;
@@ -663,16 +673,40 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     ];
   }
 
-  function otherCameraLabel(catalog, excludeSet = -1, excludeEffect = -1) {
+  function cameraUsageState(catalog, excludeSet = -1, excludeEffect = -1) {
+    let baseLabel = "";
+    let hasImpulse = false;
     for (let si = 0; si < draftSets.length; si++) {
       const presets = draftSets[si].presets;
       for (let ei = 0; ei < presets.length; ei++) {
         if (si === excludeSet && ei === excludeEffect) continue;
-        const spec = catalog[presets[ei]];
-        if (spec?.kind === "camera") return spec.label;
+        const pid = presets[ei];
+        const spec = catalog[pid];
+        if (spec?.kind === "camera") {
+          if (CAMERA_IMPULSE_IDS.has(pid)) hasImpulse = true;
+          else if (!baseLabel) baseLabel = spec.label;
+        }
       }
     }
-    return "";
+    return { baseLabel, hasImpulse };
+  }
+
+  function blockedCameraPresetsFor(catalog, setMode, excludeSet = -1, excludeEffect = -1) {
+    const blockedSet = new Set();
+    if (setMode !== FULL_FRAME) {
+      for (const [id, spec] of Object.entries(catalog)) {
+        if (spec?.kind === "camera") blockedSet.add(id);
+      }
+      return blockedSet;
+    }
+    const { baseLabel, hasImpulse } = cameraUsageState(catalog, excludeSet, excludeEffect);
+    for (const [id, spec] of Object.entries(catalog)) {
+      if (spec?.kind !== "camera") continue;
+      if (CAMERA_IMPULSE_IDS.has(id) ? hasImpulse : Boolean(baseLabel)) {
+        blockedSet.add(id);
+      }
+    }
+    return blockedSet;
   }
 
   function blockedKindsFor(catalog, setMode, excludeSet = -1, excludeEffect = -1) {
@@ -680,8 +714,10 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     if (setMode !== FULL_FRAME) {
       blocked.camera = "Camera moves apply to Full frame only.";
     } else {
-      const cam = otherCameraLabel(catalog, excludeSet, excludeEffect);
-      if (cam) blocked.camera = `One camera move per shot — already using ${cam}. Change or remove that effect to pick another.`;
+      const { baseLabel, hasImpulse } = cameraUsageState(catalog, excludeSet, excludeEffect);
+      if (baseLabel && hasImpulse) {
+        blocked.camera = `Already using ${baseLabel} + Impact shake on this shot.`;
+      }
     }
     if (setMode === "behind") blocked.lighting = "Lighting effects do not support Behind mode.";
     return blocked;
@@ -705,12 +741,11 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     const currentPreset = target.kind === "replace" ? (set?.presets[target.effectIndex] || "") : "";
     const usedPresets = new Set(draftSets.flatMap((entry, si) =>
       entry.presets.filter((_, ei) => target.kind !== "replace" || si !== target.setIndex || ei !== target.effectIndex)));
-    const blockedKinds = blockedKindsFor(
-      catalog,
-      isNewSet ? FULL_FRAME : (set?.mode || FULL_FRAME),
-      target.kind === "replace" ? target.setIndex : -1,
-      target.kind === "replace" ? target.effectIndex : -1,
-    );
+    const effSetMode = isNewSet ? FULL_FRAME : (set?.mode || FULL_FRAME);
+    const exSet = target.kind === "replace" ? target.setIndex : -1;
+    const exIdx = target.kind === "replace" ? target.effectIndex : -1;
+    const blockedKinds = blockedKindsFor(catalog, effSetMode, exSet, exIdx);
+    const blockedPresets = blockedCameraPresetsFor(catalog, effSetMode, exSet, exIdx);
     const firstUnblocked = ["camera", "atmosphere", "lighting"].find((kind) => !blockedKinds[kind]) || "atmosphere";
     const initialCategory = target.kind === "replace"
       ? (catalog[currentPreset]?.kind || firstUnblocked)
@@ -734,6 +769,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       currentPreset,
       usedPresets,
       blockedKinds,
+      blockedPresets,
       shotImage: rowOf(shot)?.image || "",
       initialCategory,
       onSelect: (id) => {
@@ -925,6 +961,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
   function renderEffectRow({shot, set, setIndex, presetId, effectIndex, catalog, locked, select}) {
     const spec = catalog[presetId];
     const blocked = blockedKindsFor(catalog, set.mode, setIndex, effectIndex);
+    const blockedPresets = blockedCameraPresetsFor(catalog, set.mode, setIndex, effectIndex);
     const effectSelect = select("Effect", (event) => {
       set.presets[effectIndex] = event.target.value;
       pruneSetFields(set, catalog);
@@ -937,7 +974,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
           .map(([id, item]) => h("option", {
             value: id,
             selected: id === presetId,
-            disabled: catBlocked,
+            disabled: catBlocked || blockedPresets.has(id),
           }, item.label)));
     }));
     effectSelect.value = presetId;
@@ -1331,6 +1368,15 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       h("h2", {id: "effect-pass-title"}, mode === "edit" && shot ? `Shot ${shot.index + 1} effects` : "Enhance visual effects"),
       dirty ? h("span", {class: "chip"}, "Unsaved") : null,
       h("span", {class: "spacer"}),
+      mode === "edit" && shot && openQuickPicker && !running
+        ? button("Quick presets…", () => {
+          if (hasDraftChanges() && typeof confirm === "function" && !confirm("Switch to Quick presets and discard unsaved layer edits?")) return;
+          stopPlayback();
+          closePresetDialog();
+          modal.close();
+          openQuickPicker(rowOf(shot), shot);
+        })
+        : null,
       running ? button("Interrupt", interrupt) : null,
       button("Close", closeDialog)),
     h("div", {class: "style-body pass-body"},

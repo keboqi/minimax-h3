@@ -8,8 +8,8 @@ from math import ceil, isfinite
 from h3_app.errors import H3Error
 from h3_app.llm import repair_json
 from h3_app.prompt_writers.common import read_system_prompt, write_prompt
-from .visuals import FPS, Shot
-from .visual_effects import EFFECT_PRESETS, check_effects
+from .visuals import FPS, TRANSITIONS, Shot, normalize_transition
+from .visual_effects import CAMERA_IMPULSE_PRESETS, EFFECT_PRESETS, check_effects
 
 
 def _text(value):
@@ -177,9 +177,8 @@ def compile_plan(plan, duration, art_direction, limit, *, orientation="landscape
         check_effects([] if raw_effects is None else raw_effects)
         if not all(_text(row.get(key)) for key in ("prompt", "beat")):
             raise H3Error(f"Shot {i} is missing its beat or image prompt.")
-        raw_transition = row.get("transition")
-        transition = raw_transition.strip().lower() if isinstance(raw_transition, str) else raw_transition
-        if transition not in ("cut", "dissolve"):
+        transition = normalize_transition(row.get("transition"))
+        if transition is None:
             raise H3Error(f"Shot {i} has an unknown transition.")
         scene, mentioned = expand_prompt(row["prompt"].strip(), known)
         # Older plans listed references separately instead of mentioning them.
@@ -197,8 +196,9 @@ def compile_plan(plan, duration, art_direction, limit, *, orientation="landscape
                                           f"Art style: {art_style}" if art_style else None, art_direction,
                                           scene]))
         frames = end - first
-        dissolve = first > 0 and frames > 1 and transition == "dissolve"
-        shots.append(Shot(first, frames, dissolve, prompt, row["beat"], references, tagged, row.get("id", "")))
+        dissolve = first > 0 and frames > 1 and transition != "cut"
+        eff_transition = transition if dissolve else "cut"
+        shots.append(Shot(first, frames, dissolve, prompt, row["beat"], references, tagged, row.get("id", ""), eff_transition))
     return shots
 
 
@@ -211,21 +211,50 @@ def edit_shot(plan, index, *, prompt=None, transition=None, effects=None, effect
     if effects is not None:
         row["effects"] = check_effects(effects)
     if effect_kind is not None or effect is not None:
-        if (effects is not None or effect_kind not in ("camera", "atmosphere", "lighting")
-                or not isinstance(effect, str)
-                or (effect and EFFECT_PRESETS.get(effect, {}).get("kind") != effect_kind)):
+        if (effects is not None or effect_kind not in ("camera", "impulse", "atmosphere", "lighting")
+                or not isinstance(effect, str)):
             raise H3Error("Choose a visual effect from the selected category.")
-        by_kind = {EFFECT_PRESETS[item]["kind"]: item for item in row.get("effects", [])}
-        by_kind[effect_kind] = effect
-        row["effects"] = [by_kind[kind] for kind in ("camera", "atmosphere", "lighting") if by_kind.get(kind)]
+        if effect_kind == "impulse":
+            if effect and effect not in CAMERA_IMPULSE_PRESETS:
+                raise H3Error("Choose a visual effect from the selected category.")
+        elif effect and EFFECT_PRESETS.get(effect, {}).get("kind") != effect_kind:
+            raise H3Error("Choose a visual effect from the selected category.")
+        current = list(row.get("effects", []))
+        base_by_kind = {
+            EFFECT_PRESETS[item]["kind"]: item
+            for item in current
+            if item in EFFECT_PRESETS and item not in CAMERA_IMPULSE_PRESETS
+        }
+        impulse_item = next((item for item in current if item in CAMERA_IMPULSE_PRESETS), "")
+        if effect_kind == "impulse":
+            impulse_item = effect
+        elif effect_kind == "camera":
+            if effect in CAMERA_IMPULSE_PRESETS:
+                impulse_item = effect
+            else:
+                base_by_kind["camera"] = effect
+                if not effect:
+                    impulse_item = ""
+        else:
+            base_by_kind[effect_kind] = effect
+        ordered = []
+        if base_by_kind.get("camera"):
+            ordered.append(base_by_kind["camera"])
+        if impulse_item:
+            ordered.append(impulse_item)
+        for kind in ("atmosphere", "lighting"):
+            if base_by_kind.get(kind):
+                ordered.append(base_by_kind[kind])
+        row["effects"] = ordered
     if prompt is not None:
         if not _text(prompt):
             raise H3Error("A shot needs an image prompt.")
         row["prompt"] = " ".join(prompt.split())
     if transition is not None:
-        if transition not in ("cut", "dissolve"):
-            raise H3Error("A shot comes in with a cut or a dissolve.")
-        row["transition"] = transition
+        norm_transition = normalize_transition(transition)
+        if norm_transition is None:
+            raise H3Error("A shot comes in with a cut or a dissolve (dissolve, depth_dissolve, rack_dissolve, or whip_pan).")
+        row["transition"] = norm_transition
     return {**plan, "shots": [*rows[:index], row, *rows[index + 1:]]}
 
 
