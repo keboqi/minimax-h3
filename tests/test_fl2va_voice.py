@@ -136,7 +136,9 @@ class Fl2vaVoiceTests(unittest.TestCase):
             with self.subTest(backend=backend):
                 args = self.enhancer_args(backend)
                 enhanced = args["prompt"] + " The camera moves closer."
-                with patch.object(h3_app.prompt_writers.h3, target, return_value=(enhanced, "Enhanced")) as writer:
+                with patch.object(
+                    h3_app.prompt_writers.h3, target, autospec=True, return_value=(enhanced, "Enhanced")
+                ) as writer:
                     result = app.PROMPTS.enhance_h3_prompt(**args)
                 self.assertEqual(result, (enhanced, "Enhanced"))
                 writer_prompt = writer.call_args.kwargs.get("prompt", writer.call_args.args[0] if writer.call_args.args else None)

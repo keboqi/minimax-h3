@@ -584,7 +584,6 @@ def enhance_h3_prompt(
                 image_frames,
                 runtime=runtime,
                 continuation_media=continuation_media,
-                allow_server_key_for_url=using_global,
             )
         )
     if backend == "OpenAI-compatible":
