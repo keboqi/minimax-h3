@@ -1627,3 +1627,53 @@ class StoryboardPageTests(unittest.TestCase):
         take = board_data["scenes"][0]["takes"][0]
         self.assertTrue(take["subtitle_analyzed"])
         self.assertEqual(take["subtitle_count"], 1)
+
+    def test_subtitle_translation_bisects_on_count_mismatch_and_hymt_handles_none_report(self):
+        from h3_app.storyboard import subtitles as sb_subtitles
+
+        # 1. LLM count-mismatch ("Expected 4 translations, got 2.") bisects recursively and succeeds.
+        seen_batches = []
+
+        def fake_once(self_tr, texts, **kwargs):
+            seen_batches.append(list(texts))
+            if len(texts) > 2:
+                raise ValueError(f"Expected {len(texts)} translations, got {len(texts) - 1}.")
+            return [f"ZH:{t}" for t in texts]
+
+        tr = sb_subtitles.Translation(language="Chinese", translator=sb_subtitles.TRANSLATOR_GEMINI, api_key="k")
+        with patch.object(sb_subtitles.Translation, "_translate_llm_once", fake_once):
+            out = tr.translate(["Line 1", "Line 2", "Line 3", "Line 4"])
+        self.assertEqual(out, ["ZH:Line 1", "ZH:Line 2", "ZH:Line 3", "ZH:Line 4"])
+        self.assertEqual(seen_batches, [
+            ["Line 1", "Line 2", "Line 3", "Line 4"],
+            ["Line 1", "Line 2"],
+            ["Line 3", "Line 4"],
+        ])
+
+        # 2. Hy-MT2 translation via /subtitle-translations passes a callable report (never None) to dubbing.tools.run.
+        created = self.create("Hello.")
+        board_id = created["id"]
+        url = f"{API}/boards/{board_id}"
+        self.assertEqual(
+            self.client.post(f"{url}/generate", json={"action": "scene", "scene_id": created["scenes"][0]["id"]}).status_code,
+            200,
+        )
+        self.assertIsNone(self.wait_for_run(created)["error"])
+        owner = self.store.verify_owner(self.client.cookies[COOKIE])
+        take_id = self.client.get(url).json()["scenes"][0]["takes"][0]["id"]
+        self.service.save_subtitles(owner, board_id, take_id, [{"text": "Hello", "start": 0.1, "end": 1.0, "words": []}])
+
+        captured_reports = []
+
+        def fake_tools_run(op, payload, runtime, **kwargs):
+            captured_reports.append(kwargs.get("report"))
+            kwargs["report"]("Testing progress callback")
+            return {"texts": ["你好"]}
+
+        with patch("h3_app.dubbing.tools.run", side_effect=fake_tools_run):
+            res = self.client.post(
+                f"{url}/subtitle-translations",
+                json={"take_ids": [take_id], "language": "Chinese", "translator": "hymt"},
+            )
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertTrue(callable(captured_reports[0]))

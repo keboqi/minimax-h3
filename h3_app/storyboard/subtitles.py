@@ -27,7 +27,7 @@ from h3_app.processes import run_media_process
 
 from .model import FPS
 
-TRANSLATION_BATCH = 60
+TRANSLATION_BATCH = 30
 DEFAULT_TRANSLATION_MODEL = "gemma-4-26b-a4b-it"
 TRANSLATION_MODELS = (DEFAULT_TRANSLATION_MODEL, "gemma-4-31b-it", "gemini-3.5-flash-lite")
 TRANSLATOR_GEMINI = "gemini"
@@ -121,6 +121,26 @@ class Translation:
     def translate(self, texts: list[str], *, runtime=None, free_gpu=None, report=None) -> list[str]:
         if self.translator == TRANSLATOR_HYMT:
             return self._translate_hymt(texts, runtime=runtime, free_gpu=free_gpu, report=report)
+        return self._translate_with_bisect(texts, runtime=runtime, free_gpu=free_gpu, report=report)
+
+    def _translate_with_bisect(self, texts: list[str], *, runtime=None, free_gpu=None, report=None) -> list[str]:
+        """Translate a batch; if the LLM merges or drops lines, bisect recursively so every cue gets a translation."""
+        try:
+            return self._translate_llm_once(texts, runtime=runtime, free_gpu=free_gpu, report=report)
+        except ValueError as exc:
+            if len(texts) >= 2 and "Expected " in str(exc):
+                mid = len(texts) // 2
+                LOG.warning(
+                    "Subtitle translation line-count mismatch (%s); bisecting %d lines into %d + %d",
+                    exc, len(texts), mid, len(texts) - mid,
+                )
+                return (
+                    self._translate_with_bisect(texts[:mid], runtime=runtime, free_gpu=free_gpu, report=report)
+                    + self._translate_with_bisect(texts[mid:], runtime=runtime, free_gpu=free_gpu, report=report)
+                )
+            raise H3Error(f"The subtitle translation could not be read: {exc}") from exc
+
+    def _translate_llm_once(self, texts: list[str], *, runtime=None, free_gpu=None, report=None) -> list[str]:
         prompt = dub_gemini.translation_prompt(texts, target_language=self.language)
         instructions = (
             "Translate spoken subtitle lines faithfully and concisely. "
@@ -146,10 +166,7 @@ class Translation:
                 )
                 LOG.info("Subtitle global LLM request: model=%s lines=%d elapsed=%.2fs",
                          used_model, len(texts), monotonic() - started)
-                try:
-                    result = parse_translation_reply(reply, len(texts))
-                except ValueError as exc:
-                    raise H3Error(f"The subtitle translation could not be read: {exc}") from exc
+                result = parse_translation_reply(reply, len(texts))
                 result = [" ".join(text.split()) for text in result]
                 if len(result) != len(texts) or not all(result):
                     raise H3Error("The provider did not return a translation for every subtitle line.")
@@ -177,10 +194,7 @@ class Translation:
         finally:
             LOG.info("Subtitle provider request: model=%s lines=%d elapsed=%.2fs",
                      target_model, len(texts), monotonic() - started)
-        try:
-            result = parse_translation_reply(gemini.reply_text(payload), len(texts))
-        except ValueError as exc:
-            raise H3Error(f"The subtitle translation could not be read: {exc}") from exc
+        result = parse_translation_reply(gemini.reply_text(payload), len(texts))
         result = [" ".join(text.split()) for text in result]
         if len(result) != len(texts) or not all(result):
             raise H3Error("The provider did not return a translation for every subtitle line.")
@@ -204,7 +218,7 @@ class Translation:
                 runtime,
                 free_gpu=free_gpu,
                 hf_token=resolve_hf_token(),
-                report=report,
+                report=report or (lambda _message: None),
             )
         finally:
             LOG.info("Subtitle Hy-MT2 request: lines=%d context=%s elapsed=%.2fs",

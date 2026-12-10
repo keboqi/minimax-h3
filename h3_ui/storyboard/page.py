@@ -1275,10 +1275,11 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         if any(take_id not in board["takes"] for take_id in take_ids):
             raise H3Error("A take is no longer available in this storyboard.")
         takes = [board["takes"][take_id] for take_id in dict.fromkeys(take_ids)]
-        translated = service.translate_subtitles(
-            owner, storyboard_id, takes, translation, force=force,
-            free_gpu=getattr(handlers.services, "free_gpu", None),
-        )
+        with _llm_gemini.owner_context(owner):
+            translated = service.translate_subtitles(
+                owner, storyboard_id, takes, translation, force=force,
+                free_gpu=getattr(handlers.services, "free_gpu", None),
+            )
         return {"tracks": {take_id: translation_track_url(storyboard_id, board["takes"][take_id], translation.language, texts)
                            for take_id, texts in translated.items()}}
 

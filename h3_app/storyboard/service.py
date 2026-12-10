@@ -897,10 +897,21 @@ class StoryboardService:
         if translation.translator == subtitles.TRANSLATOR_HYMT:
             translated = translation.translate(texts, runtime=self.runtime(), free_gpu=free_gpu, report=report)
         else:
+            from h3_app.llm import gemini as llm_gemini
+
             batch_size = subtitles.TRANSLATION_BATCH
-            batches = (texts[start:start + batch_size] for start in range(0, len(texts), batch_size))
+            batches = [texts[start:start + batch_size] for start in range(0, len(texts), batch_size)]
+
+            def run_batch(batch: list[str]) -> list[str]:
+                with llm_gemini.owner_context(owner):
+                    if translation.translator == subtitles.TRANSLATOR_LLM:
+                        return translation.translate(
+                            batch, runtime=self.runtime(), free_gpu=free_gpu, report=report,
+                        )
+                    return translation.translate(batch)
+
             # map returns results in submission order even when requests finish out of order.
-            translated = list(chain.from_iterable(_TRANSLATION_POOL.map(translation.translate, batches)))
+            translated = list(chain.from_iterable(_TRANSLATION_POOL.map(run_batch, batches)))
 
         def save(board):
             for take_id, (source, start, count) in pending.items():

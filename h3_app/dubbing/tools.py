@@ -114,10 +114,11 @@ def _make_room(op: str, worker, free_gpu, payload: dict | None = None) -> None:
 
 
 def run(op: str, payload: dict, runtime, *, free_gpu, hf_token: str | None = None,
-        report=lambda _message: None) -> dict:
+        report=None) -> dict:
     """Send one request to the resident worker, preparing the environment and GPU room first."""
     if is_cpu_only():
         raise H3Error(CPU_ONLY_MESSAGE)
+    report = report or (lambda _message: None)
     from h3_app.gpu_runtime import persist_caches
     from h3_app.jobs import JOBS
 
