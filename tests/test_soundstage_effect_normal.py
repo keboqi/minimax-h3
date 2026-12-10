@@ -1,4 +1,4 @@
-"""Unit tests for MoGe-2 surface normal artifact encoding, optional cache, and batch estimation."""
+"""Unit tests for MoGe-2 surface normal artifact encoding, opt-in cache, sidecar migration, and batch estimation."""
 
 import ast
 import json
@@ -11,7 +11,12 @@ from unittest.mock import Mock
 import numpy as np
 from PIL import Image
 
-from h3_models import DEFAULT_SOUNDSTAGE_NORMAL_MODEL, SOUNDSTAGE_NORMAL_MODEL_OFF
+from h3_app.drama3 import visuals
+from h3_models import (
+    DEFAULT_SOUNDSTAGE_NORMAL_MODEL,
+    SOUNDSTAGE_MOGE2_NORMAL_MODEL,
+    SOUNDSTAGE_NORMAL_MODEL_OFF,
+)
 from h3_ui.drama3 import effect_normal
 from h3_ui.drama3.effects_export import EffectScene
 
@@ -44,10 +49,10 @@ class SoundStageEffectNormalTests(unittest.TestCase):
         mask = np.ones((height, width), dtype=np.float32)
         mask[12:16, 0:8] = 0.2  # float sigmoid mask <= 0.5 -> alpha=0 masked out
 
-        png_img, meta = ENCODE_NORMAL(normals, mask, DEFAULT_SOUNDSTAGE_NORMAL_MODEL)
+        png_img, meta = ENCODE_NORMAL(normals, mask, SOUNDSTAGE_MOGE2_NORMAL_MODEL)
         self.assertEqual(png_img.mode, "RGBA")
         self.assertEqual(png_img.size, (width, height))
-        self.assertEqual(meta["preset"], DEFAULT_SOUNDSTAGE_NORMAL_MODEL)
+        self.assertEqual(meta["preset"], SOUNDSTAGE_MOGE2_NORMAL_MODEL)
         self.assertEqual(meta["encoding"], "view_opencv_hemisphere_rgba")
         self.assertLess(meta["valid_fraction"], 1.0)
 
@@ -67,11 +72,14 @@ class SoundStageEffectNormalTests(unittest.TestCase):
         # Grazing perspective +X normal [0.96, 0.0, +0.28] projects to (+1, 0, 0) instead of flipping 180 deg to (-1, 0, 0)!
         self.assertEqual(tuple(int(v) for v in arr[18, 4]), (255, 128, 0, 255))
 
-    def test_optional_off_mode_and_cache_lookup(self):
-        self.assertEqual(effect_normal.normalize_normal_model("unknown"), DEFAULT_SOUNDSTAGE_NORMAL_MODEL)
+    def test_opt_in_default_off_mode_and_cache_lookup(self):
+        self.assertEqual(DEFAULT_SOUNDSTAGE_NORMAL_MODEL, SOUNDSTAGE_NORMAL_MODEL_OFF)
+        self.assertEqual(effect_normal.normalize_normal_model("unknown"), SOUNDSTAGE_NORMAL_MODEL_OFF)
         self.assertEqual(effect_normal.normalize_normal_model(SOUNDSTAGE_NORMAL_MODEL_OFF), SOUNDSTAGE_NORMAL_MODEL_OFF)
+        self.assertEqual(effect_normal.normalize_normal_model(SOUNDSTAGE_MOGE2_NORMAL_MODEL), SOUNDSTAGE_MOGE2_NORMAL_MODEL)
+        self.assertFalse(effect_normal.is_enabled(DEFAULT_SOUNDSTAGE_NORMAL_MODEL))
         self.assertFalse(effect_normal.is_enabled(SOUNDSTAGE_NORMAL_MODEL_OFF))
-        self.assertTrue(effect_normal.is_enabled(DEFAULT_SOUNDSTAGE_NORMAL_MODEL))
+        self.assertTrue(effect_normal.is_enabled(SOUNDSTAGE_MOGE2_NORMAL_MODEL))
 
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -86,16 +94,44 @@ class SoundStageEffectNormalTests(unittest.TestCase):
                 0,
             )
 
-            # When enabled and cached, exact lookup succeeds.
-            png_path, json_path = effect_normal.artifact_paths(folder, still.name, DEFAULT_SOUNDSTAGE_NORMAL_MODEL)
+            # When enabled ("moge2-vitl") and cached, exact lookup succeeds.
+            png_path, json_path = effect_normal.artifact_paths(folder, still.name, SOUNDSTAGE_MOGE2_NORMAL_MODEL)
             png_path.parent.mkdir(parents=True, exist_ok=True)
             Image.new("RGB", (32, 18), (128, 128, 255)).save(png_path)
-            json_path.write_text(json.dumps({"png": png_path.name, "preset": DEFAULT_SOUNDSTAGE_NORMAL_MODEL}), encoding="utf-8")
+            json_path.write_text(json.dumps({"png": png_path.name, "preset": SOUNDSTAGE_MOGE2_NORMAL_MODEL}), encoding="utf-8")
 
-            loaded = effect_normal.read_normal(folder, still.name, DEFAULT_SOUNDSTAGE_NORMAL_MODEL, exact=True)
+            loaded = effect_normal.read_normal(folder, still.name, SOUNDSTAGE_MOGE2_NORMAL_MODEL, exact=True)
             self.assertIsNotNone(loaded)
             self.assertEqual(loaded["png"], png_path.name)
-            self.assertEqual(effect_normal.missing_stills(folder, [still.name], DEFAULT_SOUNDSTAGE_NORMAL_MODEL), [])
+            self.assertEqual(effect_normal.missing_stills(folder, [still.name], SOUNDSTAGE_MOGE2_NORMAL_MODEL), [])
+
+    def test_rebind_stills_migrates_effect_normals_sidecars(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_mix = root / "mix_v1.wav"
+            new_mix = root / "mix_v2.wav"
+            old_mix.write_bytes(b"RIFF")
+            new_mix.write_bytes(b"RIFF")
+            src_img = root / "drawn.png"
+            Image.new("RGB", (64, 36), "navy").save(src_img)
+
+            old_shots = [visuals.Shot(0, 48, False, "Night street", "Opening", id="s1")]
+            visuals.keep_stills(old_mix, root, old_shots, [src_img], {"model": "qwen"}, total_frames=48)
+            record = visuals.read_stills(old_mix, root)
+            still_name = record["shots"][0]["image"]
+            old_folder = visuals.stills_dir(old_mix, root)
+
+            png_path, json_path = effect_normal.artifact_paths(old_folder, still_name, SOUNDSTAGE_MOGE2_NORMAL_MODEL)
+            png_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGBA", (64, 36), (128, 128, 255, 255)).save(png_path)
+            json_path.write_text(json.dumps({"png": png_path.name, "preset": SOUNDSTAGE_MOGE2_NORMAL_MODEL}), encoding="utf-8")
+
+            new_shots = [visuals.Shot(0, 60, False, "Night street", "Opening", id="s1")]
+            visuals.rebind_stills(new_mix, root, new_shots, previous_audio=old_mix, previous_shots=old_shots)
+            new_folder = visuals.stills_dir(new_mix, root)
+            migrated = effect_normal.read_normal(new_folder, still_name, SOUNDSTAGE_MOGE2_NORMAL_MODEL, exact=True)
+            self.assertIsNotNone(migrated)
+            self.assertEqual(migrated["png"], png_path.name)
 
     def test_ensure_stills_normal_gracefully_skips_missing_node_and_commits_batch(self):
         with TemporaryDirectory() as tmp:
@@ -114,7 +150,7 @@ class SoundStageEffectNormalTests(unittest.TestCase):
                 media=SimpleNamespace(stage_file=Mock()),
             )
             skipped = effect_normal.ensure_stills_normal(
-                folder, [still_a.name], DEFAULT_SOUNDSTAGE_NORMAL_MODEL,
+                folder, [still_a.name], SOUNDSTAGE_MOGE2_NORMAL_MODEL,
                 missing_node_services, SimpleNamespace(output_dir=str(root)),
             )
             self.assertEqual(skipped, 0)
@@ -133,8 +169,8 @@ class SoundStageEffectNormalTests(unittest.TestCase):
                     "outputs": {
                         prompt["normal_node"]: {
                             "normal_maps": [
-                                {"filename": "normal_00000_.png", "meta": {"preset": DEFAULT_SOUNDSTAGE_NORMAL_MODEL}},
-                                {"filename": "normal_00001_.png", "meta": {"preset": DEFAULT_SOUNDSTAGE_NORMAL_MODEL}},
+                                {"filename": "normal_00000_.png", "meta": {"preset": SOUNDSTAGE_MOGE2_NORMAL_MODEL}},
+                                {"filename": "normal_00001_.png", "meta": {"preset": SOUNDSTAGE_MOGE2_NORMAL_MODEL}},
                             ]
                         }
                     }
@@ -151,11 +187,11 @@ class SoundStageEffectNormalTests(unittest.TestCase):
                 media=SimpleNamespace(stage_file=lambda p, subdir, reuse=True: Path(p).name),
             )
             count = effect_normal.ensure_stills_normal(
-                folder, [still_a.name, still_b.name], DEFAULT_SOUNDSTAGE_NORMAL_MODEL,
+                folder, [still_a.name, still_b.name], SOUNDSTAGE_MOGE2_NORMAL_MODEL,
                 services, SimpleNamespace(output_dir=str(root)),
             )
             self.assertEqual(count, 2)
-            self.assertEqual(effect_normal.missing_stills(folder, [still_a.name, still_b.name], DEFAULT_SOUNDSTAGE_NORMAL_MODEL), [])
+            self.assertEqual(effect_normal.missing_stills(folder, [still_a.name, still_b.name], SOUNDSTAGE_MOGE2_NORMAL_MODEL), [])
 
     def test_effect_scene_revision_tracks_normal_file_not_url(self):
         base = {"shot_id": "s1", "effects": ["light_3d"]}

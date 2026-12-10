@@ -125,9 +125,9 @@ test("layered atmosphere and lighting overlays both render in one pass", () => {
 
 test("shader IDs cover all overlays", () => {
   assert.deepEqual(Object.keys(ATMO_IDS).sort(),
-    ["dust", "embers", "fireflies", "fog", "petals", "rain", "smoke", "snow", "sunbeams", "underwater"]);
+    ["dust", "embers", "fireflies", "fog", "heat_haze", "petals", "rain", "smoke", "snow", "sunbeams", "underwater", "water_reflection"]);
   assert.deepEqual(Object.keys(LIGHT_IDS).sort(),
-    ["cold_tint", "dream_bloom", "env_light", "film_grain", "flash", "flicker", "light_3d", "lightning", "scanlines", "spotlight", "vignette", "warm_glow"]);
+    ["cold_tint", "dream_bloom", "env_light", "film_grain", "flash", "flicker", "light_3d", "lightning", "memory_grade", "scanlines", "spotlight", "vignette", "warm_glow"]);
 });
 
 test("dissolve crossfades outgoing and incoming overlays instead of cutting at shot start", () => {
@@ -1481,4 +1481,173 @@ test("MoGe-2 normal visualization, alpha-weighted fsBakeNormalAo fallback, and S
   assert.equal(frameNode.dataset.showDepth, "false");
   assert.ok(findBtn("Hide normals"));
   pickerDialog.close();
+});
+
+test("Phase 1-5: orthogonal impact_shake, unified layer aliases, bloom fast-skip, water_reflection, heat_haze, memory_grade, and optical transitions", async (t) => {
+  const {
+    CAMERA_IMPULSE_PRESETS,
+    PRESET_ALIASES,
+    canonicalizeEffectLayer,
+    normalizeEffectLayers,
+  } = await import("../h3_ui/drama3/page/effects.js");
+  const {
+    TRANSITION_MODE_IDS,
+    presetBloomStrength,
+    resolveLayersBloomStrength,
+  } = await import("../h3_ui/drama3/page/effects_webgpu.js");
+  const {WGSL, WGSL_PREP} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {openEffectsPicker} = await import("../h3_ui/drama3/page/effects_picker.js");
+
+  // 1) WGSL & WGSL_PREP brace/paren structural balance + new shader branches
+  for (const [label, code] of [["WGSL", WGSL], ["WGSL_PREP", WGSL_PREP]]) {
+    let braces = 0, parens = 0;
+    const stripped = code.replace(/\/\/[^\n]*/g, '');
+    for (const ch of stripped) {
+      if (ch === "{") braces++;
+      else if (ch === "}") braces--;
+      else if (ch === "(") parens++;
+      else if (ch === ")") parens--;
+      assert.ok(braces >= 0 && parens >= 0, `${label} unbalanced closing delimiter`);
+    }
+    assert.equal(braces, 0, `${label} brace count mismatch`);
+    assert.equal(parens, 0, `${label} paren count mismatch`);
+  }
+  assert.ok(WGSL.includes("transitionParams: vec4f"));
+  assert.ok(WGSL.includes("atmo == 11u"));
+  assert.ok(WGSL.includes("atmo == 12u"));
+  assert.ok(WGSL.includes("light == 13u"));
+  assert.ok(WGSL.includes("transMode == 1"));
+  assert.ok(WGSL.includes("transMode == 2"));
+  assert.ok(WGSL.includes("transMode == 3"));
+  assert.ok(WGSL.includes("if (floorMask > 0.01 && vistaFade > 0.01 && distFade > 0.02)"));
+
+  // 2) Orthogonal impact_shake composes over push_in and decays back cleanly to pure push_in
+  assert.ok(CAMERA_IMPULSE_PRESETS.has("impact_shake"));
+  const purePush = cameraFrame(["push_in"], 0.25, 1.0, 0.08);
+  const shakenPush = cameraFrame(["push_in", "impact_shake"], 0.25, 1.0, 0.08);
+  assert.ok(shakenPush.shake > 0.5, "expected active impact_shake impulse at cueSeconds=0.08");
+  assert.notEqual(shakenPush.tx, purePush.tx, "expected impact_shake lateral displacement on top of push_in");
+  assert.ok(shakenPush.scale > purePush.scale, "expected impact_shake scale punch on top of push_in");
+  const settledPush = cameraFrame(["push_in", "impact_shake"], 0.25, 1.0, 0.8);
+  assert.equal(settledPush.shake, 0);
+  assert.equal(settledPush.scale, purePush.scale);
+  assert.equal(settledPush.orbitX, purePush.orbitX);
+
+  // effectCues detects layer.impulse === "impact_shake"
+  const impulseCues = effectCues(
+    [{start: 0, end: 4, effects: ["push_in"], effect_layers: [{preset: "push_in", mode: "full_frame", impulse: "impact_shake"}]}],
+    [{name: "explosion", start: 1.5, volume: 0.9}],
+  );
+  assert.deepEqual(impulseCues[0].shake, [0, 1.5]);
+
+  // 3) Unified layer normalization & alias resolution
+  assert.ok(PRESET_ALIASES.warm_glow);
+  const resolved = normalizeEffectLayers(["warm_glow", {preset: "rack_focus", mode: "full_frame"}], {resolveAliases: true});
+  assert.equal(resolved[0].preset, "light_3d");
+  assert.equal(resolved[0].alias_of, "warm_glow");
+  assert.equal(resolved[0].color, "warm");
+  assert.equal(canonicalizeEffectLayer({preset: "warm_glow", color: "cyan"}).color, "cyan");
+  assert.equal(resolved[1].preset, "dolly_focus");
+  assert.equal(resolved[1].focus_pull, "rack_in");
+
+  // 4) Phase 2 Bloom fast-skip: non-emissive presets return 0 bloomStrength while emissive/halation presets return > 0
+  assert.equal(presetBloomStrength(ATMO_IDS.rain, 0), 0);
+  assert.equal(presetBloomStrength(ATMO_IDS.heat_haze, LIGHT_IDS.vignette), 0);
+  assert.equal(resolveLayersBloomStrength([{preset: "rain"}, {preset: "film_grain"}]), 0);
+  assert.ok(presetBloomStrength(ATMO_IDS.water_reflection, 0) > 0);
+  assert.ok(presetBloomStrength(0, LIGHT_IDS.memory_grade) > 0);
+  assert.ok(resolveLayersBloomStrength([], [], TRANSITION_MODE_IDS.rack_dissolve) > 0);
+
+  // 5) Canvas 2D renders water_reflection, heat_haze, and memory_grade without throwing
+  const calls = [];
+  const gradient = {addColorStop() {}};
+  const ctx = new Proxy({}, {
+    get: (_, name) => (...args) => {
+      calls.push(name);
+      if (name === "createRadialGradient" || name === "createLinearGradient") return gradient;
+    },
+    set: () => true,
+  });
+  const canvas = {clientWidth: 640, clientHeight: 360, getContext: () => ctx};
+  paintEffects(canvas, ["water_reflection", "memory_grade"], 1.2);
+  paintEffects(canvas, ["heat_haze"], 0.9);
+  assert.ok(calls.includes("fillRect"));
+
+  // 6) Optical transitions: rack_dissolve drives outgoing & incoming blur in paintStage; whip_pan translates stills in CSS fallback
+  const overlay = {clientWidth: 320, clientHeight: 180, width: 320, height: 180, style: {visibility: "visible"}, getContext: () => null};
+  const back = {style: {}, dataset: {}};
+  const front = {style: {}, dataset: {}};
+  const s0 = {index: 0, start: 0, end: 2, fade: 0, transition: "cut", effects: [], cues: {shake: [], flash: []}};
+  const s1 = {index: 1, start: 2, end: 4, fade: 0.6, transition: "rack_dissolve", effects: [], cues: {shake: [], flash: []}};
+  paintStage({back, front, overlay}, {shot: s1, background: s0, fading: true, time: 2.3}, true);
+  assert.match(back.style.filter, /^blur\(/);
+  assert.match(front.style.filter, /^blur\(/);
+
+  const s2 = {index: 2, start: 4, end: 6, fade: 0.4, transition: "whip_pan", effects: [], cues: {shake: [], flash: []}};
+  paintStage({back, front, overlay}, {shot: s2, background: s1, fading: true, time: 4.2}, true);
+  assert.match(back.style.transform, /^translateX\(/);
+  assert.match(front.style.transform, /^translateX\(/);
+
+  // 7) layersToSets & setsToLayers group orthogonal base camera + impact_shake cleanly
+  const camCatalog = {
+    push_in: {kind: "camera", label: "Slow push in", modes: ["full_frame"]},
+    impact_shake: {kind: "camera", label: "Impact shake", modes: ["full_frame"]},
+    water_reflection: {kind: "atmosphere", label: "Water reflection", modes: ["full_frame", "inside", "outside", "behind"]},
+    memory_grade: {kind: "lighting", label: "Flashback grade", modes: ["full_frame", "inside", "outside"]},
+  };
+  const camStack = [
+    {preset: "push_in", mode: "full_frame", focus_pull: "near_to_far"},
+    {preset: "impact_shake", mode: "full_frame"},
+    {preset: "memory_grade", mode: "full_frame", intensity: 0.8, color: "amber"},
+  ];
+  const grouped = layersToSets(camStack, camCatalog);
+  assert.equal(grouped.length, 1);
+  assert.deepEqual(grouped[0].presets, ["push_in", "impact_shake", "memory_grade"]);
+  const roundTripped = setsToLayers(grouped, camCatalog);
+  assert.deepEqual(roundTripped, camStack);
+
+  // 8) Quick picker allows selecting push_in + impact_shake simultaneously
+  const makeNode = (tag) => ({
+    tag, style: {}, dataset: {}, classList: {toggle() {}, add() {}, remove() {}}, children: [], value: tag === "select" ? "camera" : "",
+    removeAttribute() {}, setAttribute(k, v) { this[k] = v; },
+    addEventListener() {}, removeEventListener() {},
+    decode: () => Promise.resolve(),
+    getContext: () => null,
+    replaceChildren(...nodes) { this.children = nodes; },
+    querySelector: () => ({textContent: ""}),
+    querySelectorAll: () => [],
+    showModal() { this.open = true; },
+    close() { this.open = false; this.onclose?.(); },
+  });
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const prevImg = Object.getOwnPropertyDescriptor(globalThis, "Image");
+  Object.defineProperty(globalThis, "window", {value: {matchMedia: () => null}, configurable: true});
+  Object.defineProperty(globalThis, "Image", {value: class { set src(v) { this._src = v; } decode() { return Promise.resolve(); } }, configurable: true});
+  t.after(() => {
+    prevWin ? Object.defineProperty(globalThis, "window", prevWin) : delete globalThis.window;
+    prevImg ? Object.defineProperty(globalThis, "Image", prevImg) : delete globalThis.Image;
+  });
+  const h = (tag, attrs = {}, ...children) => {
+    const node = {...makeNode(tag), ...attrs};
+    node.children = children.flat(Infinity).filter((c) => c != null && c !== false);
+    return node;
+  };
+  const walk = (node) => typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : [];
+  let savedEffects = null;
+  const pickerDialog = makeNode("dialog");
+  openEffectsPicker({
+    h,
+    dialog: pickerDialog,
+    row: {index: 0, image: "", effects: ["push_in"]},
+    orientation: "landscape",
+    presets: camCatalog,
+    save: async (eff) => { savedEffects = eff; return true; },
+    restoreFocus: () => {},
+  });
+  const shakeCard = walk(pickerDialog).find((n) => n.tag === "button" && n["data-effect"] === "impact_shake");
+  assert.ok(shakeCard, "expected impact_shake card in camera tab");
+  shakeCard.onclick();
+  const applyBtn = walk(pickerDialog).find((n) => n.tag === "button" && n.children?.[0] === "Apply effects");
+  await applyBtn.onclick();
+  assert.deepEqual(savedEffects, ["push_in", "impact_shake"]);
 });

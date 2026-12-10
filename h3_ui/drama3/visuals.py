@@ -29,6 +29,11 @@ from h3_app.burned_subtitles import Line, ass_subtitles, word_pieces
 from h3_app.drama3.visual_plan import (ORIENTATIONS, compile_plan, parenthesis_end, plan_art_style, sheet_prompt,
                                       shot_cap, subjects)
 from h3_app.drama3.visuals import (
+    TRANSITIONS,
+    TRANSITION_FADE_FRAMES,
+    TRANSITION_LABELS,
+    shot_transition,
+    still_transition,
     FPS,
     STILLS_QUALITY,
     STILLS_RECORD,

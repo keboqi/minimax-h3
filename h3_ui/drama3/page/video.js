@@ -21,8 +21,25 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     return Boolean((!kind && state.run?.active) || (run?.active && (!kind || run.kind === kind)));
   }
 
+  const launchQuickPicker = (row, enhancement = null) => {
+    if (!row) return;
+    const video = state.project?.video || {};
+    const presets = state.boot.video?.effect_presets || {};
+    const stillShot = (video.stills?.shots || []).find((item) => item.index === row.index || item.shot_id === row.shot_id);
+    openEffectsPicker({
+      h, dialog: $("effects-dialog"), row, orientation: video.orientation, presets,
+      depthUrl: stillShot?.depth_url ?? null,
+      depthMeta: stillShot?.depth_meta ?? null,
+      normalUrl: stillShot?.normal_url ?? null,
+      regions: stillShot?.regions ?? null,
+      openEnhanceEditor: enhancement ? () => effectPass.open(enhancement) : null,
+      save: (effects) => editShot({index: row.index, effects}),
+      restoreFocus: () => $("shot-effects")?.focus(),
+    });
+  };
   const effectPass = createEffectsPass({state, $, h, call: effectCall, copy: copyEffectsPrompt,
-    writer: writerService, interrupt: interruptVideo, busy: videoRunning});
+    writer: writerService, interrupt: interruptVideo, busy: videoRunning,
+    openQuickPicker: launchQuickPicker});
 
   /** What Video shows: the drawn stills, an older mix's rendered video, or nothing yet. */
   function visualSource() {
@@ -497,8 +514,11 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
             },
             title: subjects.get(key)?.anchor || ""}, key)))) : null,
         h("div", {class: "field"}, h("span", {class: "label"}, "Comes in with"),
-          h("div", {class: "seg", role: "group", "aria-label": "Transition"}, ["Cut", "Dissolve"].map((name) => h("button", {
-            type: "button", "aria-pressed": String(row.transition === name), disabled: busy || (row.index === 0 && name === "Dissolve"),
+          h("div", {class: "seg", role: "group", "aria-label": "Transition"}, (
+            state.boot.video?.transitions?.map((t) => t.label)
+            || ["Cut", "Dissolve", "Depth dissolve", "Rack dissolve", "Whip pan"]
+          ).map((name) => h("button", {
+            type: "button", "aria-pressed": String(row.transition === name), disabled: busy || (row.index === 0 && name !== "Cut"),
             onclick: () => row.transition !== name && editShot({index: row.index, transition: name})}, name)))),
         h("button", {type: "button", id: "shot-effects", class: "effect-summary", "aria-haspopup": "dialog",
           "aria-controls": enhancement?.segmented || enhancement?.proposal ? "effect-pass-dialog" : "effects-dialog", disabled: busy,

@@ -504,7 +504,10 @@ def _prune_soundstage_stills(
                 for region in (fix.get("regions") or {}).values()
                 if isinstance(region, dict) and isinstance(region.get("mask"), str)
             }
-            for sub in (stills_folder / ".effect-masks", stills_folder / ".effect-depth"):
+            from h3_app.drama3.effect_cache import SIDECAR_FOLDERS
+
+            for sub_name in SIDECAR_FOLDERS:
+                sub = stills_folder / sub_name
                 if not sub.is_dir() or sub.is_symlink():
                     continue
                 try:
@@ -515,6 +518,7 @@ def _prune_soundstage_stills(
                     if (
                         artifact.is_file()
                         and not artifact.is_symlink()
+                        and not artifact.name.startswith("_")
                         and not artifact.name.startswith(active_prefixes)
                         and artifact.name not in protected_masks
                     ):

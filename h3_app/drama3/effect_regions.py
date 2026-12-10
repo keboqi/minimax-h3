@@ -76,7 +76,7 @@ _ROLE_PATTERNS = (
     ("opening", re.compile(r"\b(?:window|skylight|door|doorway|archway|porthole|balcony|gate|aperture|glass pane|storefront)\b")),
     ("light_source", re.compile(r"\b(?:lamp|lantern|candle|fire|flame|fireplace|hearth|torch|chandelier|sconce|neon|streetlight|headlight|bulb)\b")),
     ("shelter", re.compile(r"\b(?:umbrella|parasol|brolly|awning|canopy|roof|eaves|overhang|gazebo|porch)\b")),
-    ("surface", re.compile(r"\b(?:floor|ground|road|street|sidewalk|pavement|cobblestone|puddle|water|pond|river|lake|pool)\b")),
+    ("surface", re.compile(r"\b(?:floor|ground|road|street|sidewalk|pavement|cobblestone|puddle|water|pond|river|lake|pool|sea|ocean|stream|canal|rainwater|mirror|wet floor|wet street)\b")),
     ("display", re.compile(r"\b(?:screen|monitor|television|tv|display|phone|tablet|laptop|radar)\b")),
     ("character", re.compile(r"\b(?:person|woman|man|boy|girl|child|kid|elder|figure|silhouette|character|detective|guard|soldier|monk|traveler|stranger|pilot|singer|dancer|actor|rider|driver|host|guest)\b")),
 )

@@ -365,6 +365,29 @@ function paintEnvLight(ctx, t, _cueT, w, h, shotSeed, shiftX, shiftY, _lightCueT
   });
 }
 
+function paintMemoryGrade(ctx, t, _cueT, w, h, shotSeed, shiftX, shiftY, _lightCueT = -1, layer = null) {
+  const [r, g, b] = resolve2dColor(layer?.color, [242, 208, 162]);
+  const level = layer?.light_level || "balanced";
+  const motion = layer?.light_motion || "breathe";
+  const breathe = motion === "flicker"
+    ? (0.86 + 0.14 * Math.sin(t * 7.2 + shotSeed))
+    : (0.94 + 0.06 * Math.sin(t * 0.85 + shotSeed));
+  const washAlpha = round3((level === "subtle" ? 0.12 : level === "dramatic" ? 0.24 : 0.18) * breathe);
+  withComposite(ctx, "screen", () => {
+    fillRadial(ctx, w * 0.5 + shiftX * 0.4, h * 0.46 + shiftY * 0.4, 0, Math.max(w, h) * 0.76, [
+      [0, `rgba(${r},${g},${b},${washAlpha})`],
+      [0.62, `rgba(${r},${g},${b},${round3(washAlpha * 0.58)})`],
+      [1, `rgba(${r},${g},${b},0)`],
+    ], `rgba(${r},${g},${b},${round3(washAlpha * 0.7)})`, w, h);
+  });
+  const vigAlpha = level === "subtle" ? 0.26 : level === "dramatic" ? 0.46 : 0.36;
+  fillRadial(ctx, w * 0.5, h * 0.5, Math.min(w, h) * 0.24, Math.max(w, h) * 0.70, [
+    [0, "rgba(44,32,22,0)"],
+    [0.58, `rgba(44,32,22,${round3(vigAlpha * 0.28)})`],
+    [1, `rgba(34,24,16,${round3(vigAlpha)})`],
+  ], `rgba(40,28,18,${round3(vigAlpha * 0.25)})`, w, h);
+}
+
 const LIGHT_PAINTERS = {
   vignette: paintVignette,
   spotlight: paintSpotlight,
@@ -376,6 +399,7 @@ const LIGHT_PAINTERS = {
   scanlines: paintScanlines,
   light_3d: paintLight3d,
   env_light: paintEnvLight,
+  memory_grade: paintMemoryGrade,
   lightning: (ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, lightCueT) => paintSurgeFlash("lightning", ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, lightCueT),
   flash: (ctx, t, cueT, w, h, shotSeed, shiftX, shiftY) => paintSurgeFlash("flash", ctx, t, cueT, w, h, shotSeed, shiftX, shiftY),
 };
@@ -650,6 +674,89 @@ function paintParticles(effect, ctx, t, w, h, shiftX = 0, shiftY = 0) {
   else draw();
 }
 
+function paintWaterReflection(_effect, ctx, t, w, h, shiftX = 0, shiftY = 0, layer = null, sourceCanvas = null) {
+  const waterRatio = Array.isArray(layer?.anchor) && layer.anchor.length === 2
+    ? clamp01(layer.anchor[1])
+    : (Array.isArray(layer?.region_box) && layer.region_box.length === 4 ? clamp01(layer.region_box[1]) : 0.62);
+  const waterY = Math.round(h * Math.max(0.08, Math.min(0.90, waterRatio)));
+  const spanH = Math.max(1, h - waterY);
+
+  if (sourceCanvas && ctx.drawImage && ctx.save && ctx.restore) {
+    const bands = 18;
+    withPreservedAlpha(ctx, (baseAlpha) => {
+      for (let i = 0; i < bands; i++) {
+        const u0 = i / bands;
+        const u1 = (i + 1) / bands;
+        const dstY = waterY + u0 * spanH;
+        const bandH = Math.max(1, (u1 - u0) * spanH + 0.8);
+        const srcY = Math.max(0, waterY - u1 * spanH * 0.94);
+        const rippleX = Math.sin(t * 2.3 + (1 / (u0 + 0.12)) * 2.1) * (1.5 + u0 * 6.5) * (w / 640);
+        const fresnel = 0.24 + 0.48 * Math.pow(u0, 0.78);
+        ctx.globalAlpha = baseAlpha * fresnel;
+        ctx.drawImage(sourceCanvas, 0, srcY, w, Math.min(waterY, bandH), rippleX, dstY, w, bandH);
+      }
+    });
+  }
+
+  if (ctx.createLinearGradient) {
+    const g = ctx.createLinearGradient(0, waterY, 0, h);
+    if (g) {
+      g.addColorStop(0, "rgba(28,56,88,0.06)");
+      g.addColorStop(1, "rgba(18,40,68,0.26)");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, waterY, w, spanH);
+    }
+  } else {
+    ctx.fillStyle = "rgba(24,48,78,0.16)";
+    ctx.fillRect(0, waterY, w, spanH);
+  }
+
+  withComposite(ctx, "screen", () => {
+    const scale = Math.max(0.5, w / 960);
+    for (let i = 0; i < 16; i++) {
+      const frac = Math.pow((i + 0.5) / 16, 1.45);
+      const y = waterY + frac * spanH;
+      const phase = t * 1.85 + i * 1.7;
+      const cx = (fraction(PHASES[i] + Math.sin(phase * 0.35) * 0.08) * 0.84 + 0.08) * w + shiftX * 0.4;
+      const halfLen = (18 + frac * 68 + Math.sin(phase) * 10) * scale;
+      const alpha = round3((0.08 + 0.14 * frac) * (0.65 + 0.35 * Math.sin(phase)));
+      ctx.fillStyle = `rgba(185,225,255,${alpha})`;
+      ctx.fillRect(cx - halfLen, y + shiftY * 0.15, halfLen * 2, Math.max(1, 1.6 * scale * (0.6 + frac)));
+    }
+  });
+}
+
+function paintHeatHaze(_effect, ctx, t, w, h, shiftX = 0, shiftY = 0) {
+  withComposite(ctx, "screen", () => {
+    const topY = h * 0.22;
+    if (ctx.createLinearGradient) {
+      const mirage = ctx.createLinearGradient(0, topY, 0, h);
+      if (mirage) {
+        const pulse = round3(0.055 + 0.02 * Math.sin(t * 1.4));
+        mirage.addColorStop(0, "rgba(255,232,195,0)");
+        mirage.addColorStop(0.58, `rgba(255,226,182,${round3(pulse * 0.55)})`);
+        mirage.addColorStop(1, `rgba(255,216,164,${pulse})`);
+        ctx.fillStyle = mirage;
+        ctx.fillRect(0, topY, w, h - topY);
+      }
+    }
+    const scale = Math.max(0.5, w / 960);
+    for (let i = 0; i < 9; i++) {
+      const rise = fraction(SEEDS[i] - t * (0.12 + (i % 3) * 0.03));
+      const y = h * (0.30 + rise * 0.68) + shiftY * 0.3;
+      const x = (fraction(PHASES[i] + Math.sin(t * 1.3 + i) * 0.05) * 1.2 - 0.1) * w + shiftX * 0.3;
+      const bandW = w * (0.24 + (i % 3) * 0.09);
+      const bandH = (5 + (i % 4) * 3) * scale;
+      const fade = Math.sin(Math.PI * rise);
+      const alpha = round3(0.045 * fade);
+      if (alpha > 0.004) {
+        ctx.fillStyle = `rgba(255,235,198,${alpha})`;
+        ctx.fillRect(x - bandW * 0.5, y, bandW, bandH);
+      }
+    }
+  });
+}
+
 const ATMO_PAINTERS = {
   fog: paintCloud,
   smoke: paintCloud,
@@ -657,18 +764,76 @@ const ATMO_PAINTERS = {
   petals: (_effect, ctx, t, w, h, sx, sy) => paintPetals(ctx, t, w, h, sx, sy),
   underwater: (_effect, ctx, t, w, h, sx, sy) => paintUnderwater(ctx, t, w, h, sx, sy),
   fireflies: (_effect, ctx, t, w, h, sx, sy) => paintFireflies(ctx, t, w, h, sx, sy),
+  water_reflection: paintWaterReflection,
+  heat_haze: (_effect, ctx, t, w, h, sx, sy) => paintHeatHaze(_effect, ctx, t, w, h, sx, sy),
 };
 
-export function paintLayer2D(ctx, atmospheres, lights, t, cueT, w, h, shotSeed, cam, lightCueT = -1, layer = null) {
+export function paintLayer2D(ctx, atmospheres, lights, t, cueT, w, h, shotSeed, cam, lightCueT = -1, layer = null, sourceCanvas = null) {
   const shiftX = cam ? (cam.tx || 0) * 0.01 * w : 0;
   const shiftY = cam ? (cam.ty || 0) * 0.01 * h : 0;
   for (const effect of atmospheres) {
     const painter = ATMO_PAINTERS[effect] || paintParticles;
-    painter(effect, ctx, t, w, h, shiftX, shiftY);
+    painter(effect, ctx, t, w, h, shiftX, shiftY, layer, sourceCanvas);
   }
   for (const effect of lights) {
     LIGHT_PAINTERS[effect]?.(ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, lightCueT, layer);
   }
+}
+
+export function paintTransition2D(ctx, frontCanvas, fadeMix, transitionMode, shotIndex, w, h, matteCtx = null) {
+  const p = clamp01(fadeMix);
+  const s = p * p * p * (p * (p * 6 - 15) + 10);
+  if (transitionMode === "whip_pan") {
+    const dir = (shotIndex & 1) ? 1 : -1;
+    const vel = Math.sin(p * Math.PI);
+    const shiftOut = dir * s * w * 0.72;
+    const shiftIn = -dir * (1 - s) * w * 0.72;
+    if (matteCtx) {
+      matteCtx.clearRect(0, 0, w, h);
+      matteCtx.drawImage(ctx.canvas, 0, 0);
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, w, h);
+      ctx.save();
+      if (vel > 0.05) ctx.filter = `blur(${round3(vel * 12)}px)`;
+      ctx.globalAlpha = 1 - s * 0.5;
+      ctx.drawImage(matteCtx.canvas, shiftOut, 0);
+      ctx.globalAlpha = 0.35 + 0.65 * s;
+      ctx.drawImage(frontCanvas, shiftIn, 0);
+      ctx.restore();
+      return;
+    }
+  }
+  if (transitionMode === "depth_dissolve" && matteCtx && matteCtx.createLinearGradient) {
+    matteCtx.clearRect(0, 0, w, h);
+    matteCtx.drawImage(frontCanvas, 0, 0);
+    matteCtx.save();
+    matteCtx.globalCompositeOperation = "destination-in";
+    const sweepY = (1.15 - p * 1.3) * h;
+    const band = Math.max(24, h * 0.28);
+    const g = matteCtx.createLinearGradient(0, sweepY - band, 0, sweepY + band);
+    g.addColorStop(0, `rgba(0,0,0,${round3(p * 0.35)})`);
+    g.addColorStop(1, "rgba(0,0,0,1)");
+    matteCtx.fillStyle = g;
+    matteCtx.fillRect(0, 0, w, h);
+    matteCtx.restore();
+    ctx.save();
+    ctx.drawImage(matteCtx.canvas, 0, 0);
+    ctx.restore();
+    return;
+  }
+  ctx.save();
+  ctx.globalAlpha = transitionMode === "rack_dissolve" ? s : p;
+  ctx.drawImage(frontCanvas, 0, 0);
+  if (transitionMode === "rack_dissolve") {
+    const halo = round3(Math.sin(p * Math.PI) * 0.10);
+    if (halo > 0.005) {
+      ctx.globalCompositeOperation = "screen";
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = `rgba(255,244,226,${halo})`;
+      ctx.fillRect(0, 0, w, h);
+    }
+  }
+  ctx.restore();
 }
 
 export function blendLayer2D(ctx, layer, atmospheres, lights, t, cueT, weight, shotSeed, cam, lightCueT = -1) {

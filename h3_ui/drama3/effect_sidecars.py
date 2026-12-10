@@ -1,0 +1,272 @@
+"""Shared ComfyUI sidecar batching, manifest lookup, and atomic commit helpers for Sound Stage."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Collection
+import json
+import logging
+from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from PIL import Image
+
+from h3_app.drama3.effect_cache import dir_file_names, manifest_candidates
+from h3_app.errors import H3Error
+from h3_app.graph import Graph
+from h3_app.jobs import check_cancelled
+
+
+def load_png_manifest(
+    json_path: Path,
+    *,
+    known_files: Collection[str] | None = None,
+    validate_meta: Callable[[dict], bool] | None = None,
+) -> dict | None:
+    """Load a sidecar JSON manifest and verify its companion PNG exists."""
+    try:
+        meta = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    png_name = meta.get("png") or f"{json_path.stem}.png"
+    if not isinstance(png_name, str):
+        return None
+    if known_files is not None:
+        if png_name not in known_files:
+            return None
+    elif not (json_path.parent / png_name).is_file():
+        return None
+    if validate_meta is not None and not validate_meta(meta):
+        return None
+    return {"png": png_name, "meta": meta}
+
+
+def read_sidecar_manifest(
+    directory: Path,
+    image: str,
+    exact_json: Path,
+    suffix: str,
+    *,
+    exact: bool = False,
+    dir_names: Collection[str] | None = None,
+    validate_meta: Callable[[dict], bool] | None = None,
+) -> dict | None:
+    """Read the exact or newest fallback sidecar manifest for ``image``."""
+    for path in manifest_candidates(
+        directory,
+        image,
+        exact_json,
+        suffix,
+        exact=exact,
+        dir_names=dir_names,
+    ):
+        if (loaded := load_png_manifest(path, known_files=dir_names, validate_meta=validate_meta)) is not None:
+            return loaded
+    return None
+
+
+def missing_sidecar_stills(
+    folder: Path | str,
+    sidecar_folder: str,
+    images,
+    key: str,
+    kind_ext: str,
+    read_exact_fn: Callable[[Path, str, Collection[str]], dict | None],
+    *,
+    image_names: Collection[str] | None = None,
+    sidecar_names: Collection[str] | None = None,
+    known_files: dict[str, str] | None = None,
+) -> list[str]:
+    """Return deduplicated existing image filenames that lack exact sidecar artifacts."""
+    root = Path(folder)
+    unique = list(dict.fromkeys(str(name) for name in images if name))
+    if not unique:
+        return []
+    if image_names is None:
+        image_names = dir_file_names(root)
+    if sidecar_names is None:
+        sidecar_names = dir_file_names(root / sidecar_folder)
+    missing: list[str] = []
+    for name in unique:
+        if name not in image_names:
+            continue
+        exact_png_name = f"{name}.{key}.{kind_ext}.png"
+        if known_files and known_files.get(name) == exact_png_name and exact_png_name in sidecar_names:
+            continue
+        if read_exact_fn(root, name, sidecar_names) is None:
+            missing.append(name)
+    return missing
+
+
+def group_same_size_batches(folder: Path, names: list[str], batch_size: int) -> list[list[Path]]:
+    """Group still filenames by pixel dimensions so ComfyUI ImageBatch can run in one pass."""
+    groups: dict[tuple[int, int], list[Path]] = {}
+    singles: list[list[Path]] = []
+    for name in names:
+        path = folder / name
+        try:
+            with Image.open(path) as im:
+                dims = im.size
+        except OSError:
+            singles.append([path])
+            continue
+        groups.setdefault(dims, []).append(path)
+    batches: list[list[Path]] = []
+    for items in groups.values():
+        for start in range(0, len(items), batch_size):
+            batches.append(items[start:start + batch_size])
+    batches.extend(singles)
+    return batches
+
+
+def run_sidecar_graph(
+    paths: list[Path],
+    targets: list[tuple[Path, Path]],
+    *,
+    stage_bucket: str,
+    file_stem: str,
+    node_type: str,
+    node_kwargs: dict,
+    output_key: str,
+    label: str,
+    noun: str,
+    services,
+    runtime,
+) -> list[dict]:
+    """Execute a ComfyUI sidecar estimation node for 1..N same-size stills and atomically commit PNG + JSON."""
+    if not paths:
+        return []
+    targets[0][0].parent.mkdir(parents=True, exist_ok=True)
+    client = uuid4().hex
+    output_folder = Path(runtime.output_dir) / "h3" / stage_bucket / client
+    staged = [services.media.stage_file(str(p), stage_bucket, reuse=True) for p in paths]
+
+    graph = Graph()
+    image_node = graph.add("LoadImage", image=staged[0])
+    for staged_img in staged[1:]:
+        nxt = graph.add("LoadImage", image=staged_img)
+        image_node = graph.add("ImageBatch", image1=Graph.out(image_node), image2=Graph.out(nxt))
+    node = graph.add(
+        node_type,
+        image=Graph.out(image_node),
+        filename_prefix=f"h3/{stage_bucket}/{client}/{file_stem}",
+        **node_kwargs,
+    )
+
+    try:
+        prompt = services.execution.submit_prompt(graph.nodes, client)
+        for _ in services.execution.poll_comfy_progress(prompt, graph.nodes):
+            check_cancelled()
+        history = services.execution.wait_for_history(prompt)
+        entries = (history.get("outputs", {}).get(node) or {}).get(output_key, [])
+        if len(paths) == 1:
+            if not entries:
+                raise H3Error(f"{label} produced no {noun} output for this still.")
+            entries = entries[:1]
+        elif len(entries) != len(paths):
+            raise H3Error(f"{label} batch output count did not match requested stills.")
+        check_cancelled()
+        committed = []
+        with TemporaryDirectory(dir=targets[0][0].parent) as temporary:
+            scratch = Path(temporary)
+            staged_commits = []
+            for entry, (png_target, json_target) in zip(entries, targets, strict=True):
+                src_png = output_folder / Path(entry["filename"]).name
+                meta = entry.get("meta")
+                if not src_png.is_file() or not isinstance(meta, dict):
+                    raise H3Error(f"{label} output files were incomplete.")
+                stored_meta = {**meta, "png": png_target.name}
+                tmp_png = scratch / png_target.name
+                tmp_json = scratch / json_target.name
+                copyfile(src_png, tmp_png)
+                tmp_json.write_text(json.dumps(stored_meta, ensure_ascii=False), encoding="utf-8")
+                staged_commits.append((tmp_png, png_target, tmp_json, json_target, stored_meta))
+            for tmp_png, png_target, tmp_json, json_target, stored_meta in staged_commits:
+                tmp_png.replace(png_target)
+                tmp_json.replace(json_target)
+                committed.append({"png": png_target.name, "meta": stored_meta})
+        return committed
+    finally:
+        if output_folder.is_dir():
+            for asset in output_folder.glob("*.png"):
+                asset.unlink(missing_ok=True)
+            try:
+                output_folder.rmdir()
+            except OSError:
+                pass
+
+
+def ensure_sidecar_stills(
+    folder: Path,
+    missing: list[str],
+    *,
+    batch_size: int,
+    label: str,
+    skip_label: str,
+    prepare_fn: Callable[[], None],
+    estimate_one_fn: Callable[[Path], dict],
+    estimate_batch_fn: Callable[[list[Path]], list[dict]],
+    services,
+    on_progress=None,
+    logger: logging.Logger | None = None,
+) -> int:
+    """Backfill missing sidecar artifacts using same-size GPU batching with per-still fallback."""
+    log = logger or logging.getLogger(__name__)
+    if not missing:
+        return 0
+    try:
+        prepare_fn()
+    except (H3Error, OSError) as exc:
+        check_cancelled()
+        log.warning("Skipping %s: %s", skip_label, exc)
+        return 0
+
+    try:
+        info = services.execution.object_info()
+        can_batch = isinstance(info, (dict, set, frozenset, list, tuple)) and "ImageBatch" in info
+    except Exception:
+        can_batch = False
+
+    completed = 0
+    processed = 0
+    total = len(missing)
+
+    def estimate_one(path: Path) -> bool:
+        nonlocal completed, processed
+        check_cancelled()
+        processed += 1
+        if on_progress is not None:
+            on_progress(processed, total)
+        try:
+            estimate_one_fn(path)
+            completed += 1
+            return True
+        except (H3Error, OSError, ValueError) as exc:
+            check_cancelled()
+            log.warning("%s failed for %s: %s", label, path.name, exc)
+            return False
+
+    if can_batch and total > 1:
+        for batch in group_same_size_batches(folder, missing, batch_size):
+            check_cancelled()
+            if len(batch) > 1:
+                if on_progress is not None:
+                    on_progress(min(total, processed + 1), total)
+                try:
+                    done = estimate_batch_fn(batch)
+                    completed += len(done)
+                    processed += len(batch)
+                    continue
+                except (H3Error, OSError, ValueError) as exc:
+                    check_cancelled()
+                    log.warning("%s batch failed (%s); retrying individually.", label, exc)
+            for path in batch:
+                estimate_one(path)
+        return completed
+
+    for name in missing:
+        estimate_one(folder / name)
+    return completed

@@ -1602,14 +1602,15 @@ SOUNDSTAGE_DEPTH_MODEL_LABELS = {
 SOUNDSTAGE_DEPTH_FOCAL_KEY = "soundstage_depthpro2_focal"
 DEFAULT_SOUNDSTAGE_DEPTH_MODEL = "depthpro2-s"
 SOUNDSTAGE_NORMAL_MODEL_OFF = "off"
+SOUNDSTAGE_MOGE2_NORMAL_MODEL = "moge2-vitl"
 SOUNDSTAGE_NORMAL_MODEL_KEYS = {
-    "moge2-vitl": "soundstage_moge2_vitl_normal",
+    SOUNDSTAGE_MOGE2_NORMAL_MODEL: "soundstage_moge2_vitl_normal",
 }
 SOUNDSTAGE_NORMAL_MODEL_LABELS = {
     SOUNDSTAGE_NORMAL_MODEL_OFF: "Off (derive from depth)",
-    "moge2-vitl": "MoGe-2 Large (~1.3 GB, best quality)",
+    SOUNDSTAGE_MOGE2_NORMAL_MODEL: "MoGe-2 Large (~1.3 GB, best quality)",
 }
-DEFAULT_SOUNDSTAGE_NORMAL_MODEL = "moge2-vitl"
+DEFAULT_SOUNDSTAGE_NORMAL_MODEL = SOUNDSTAGE_NORMAL_MODEL_OFF
 TURBO_FUSION_MODEL_KEYS = (
     "turbo_fusion_4step_full_lora",
     "turbo_fusion_8step_full_lora",

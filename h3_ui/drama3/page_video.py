@@ -21,7 +21,7 @@ from urllib.parse import quote
 from fastapi import Body, FastAPI, Request
 
 from h3_app.drama3 import effect_enhancement, voice_looks
-from h3_app.drama3.visual_effects import EFFECT_PRESETS
+from h3_app.drama3.visual_effects import CAMERA_IMPULSE_PRESETS, EFFECT_PRESETS, PRESET_ALIASES
 from h3_app.drama3.visual_plan import (check_plan_reply, edit_shot, edit_subject, full_plan_prompt, mentions,
                                        plan_shots, subjects)
 from h3_app.drama3.visual_timing import shot_speech_cues
@@ -273,12 +273,15 @@ def stills_payload(
     shots = []
     for index, item in enumerate(sorted(record["shots"], key=lambda shot: int(shot["first_frame"]))):
         first, frames = int(item["first_frame"]), int(item["frames"])
-        fade = min(12, frames - 1) / fps if item.get("dissolve") and frames > 1 else 0.0
+        trans_mode = visuals.still_transition(item) if index > 0 else "cut"
+        fade_frames = visuals.TRANSITION_FADE_FRAMES.get(trans_mode, 12)
+        fade = min(fade_frames, frames - 1) / fps if trans_mode != "cut" and frames > 1 else 0.0
         url = still_url(name, item["image"])
         timed = rows_by_id.get(item.get("shot_id"), rows_by_time.get(round(first / fps, 3), {}))
         row = timed if timed.get("image") == url else rows_by_image.get(url, {})
         shot_id = row.get("shot_id")
         shot = {"start": first / fps, "end": (first + frames) / fps, "fade": fade,
+                "transition": trans_mode,
                 "beat": item.get("beat") or "", "url": url, "index": row.get("index", index),
                 "effects": row.get("effects", []), "shot_id": shot_id}
         enhanced = by_id.get(shot_id)
@@ -291,7 +294,12 @@ def stills_payload(
             )
         if enhanced and enhanced["image"] == item["image"] and enhanced["applied"] is not None:
             shot["effect_layers"] = effects_pass.layer_payload(name, enhanced, enhanced["applied"])
-            shot["effects"] = [layer["preset"] for layer in shot["effect_layers"]]
+            derived_effects = []
+            for layer in shot["effect_layers"]:
+                derived_effects.append(layer["preset"])
+                if layer.get("impulse") and layer["impulse"] not in derived_effects:
+                    derived_effects.append(layer["impulse"])
+            shot["effects"] = derived_effects
         if folder is not None:
             depth_png = None
             raw_meta = None
@@ -331,8 +339,14 @@ def stills_payload(
             "orientation": visuals.orientation_of(record.get("orientation"))}
 
 
+_OPTICAL_TRANSITIONS = frozenset({"depth_dissolve", "rack_dissolve", "whip_pan"})
+
+
 def effect_scene(stills, mix_settings):
-    if stills and any(shot["effects"] or shot.get("focus_cues") for shot in stills["shots"]):
+    if stills and any(
+        shot["effects"] or shot.get("focus_cues") or shot.get("transition") in _OPTICAL_TRANSITIONS
+        for shot in stills["shots"]
+    ):
         return EffectScene(stills["revision"], stills["shots"], timeline_payload(mix_settings)["sounds"])
     return None
 
@@ -364,10 +378,13 @@ def plan_rows(name, current, duration, record, settings):
     for index, (shot, still, row, mentioned) in enumerate(zip(shots, visuals.match_stills(shots, record),
                                                               plan["shots"], keys)):
         status = visuals.shot_status(shot, still)
+        trans_mode = visuals.shot_transition(shot)
         rows.append({"index": index, "shot_id": shot.id or f"shot_{index + 1}",
                      "image_file": still["image"] if still else None, "start": round(shot.first / visuals.FPS, 3),
                      "end": round((shot.first + shot.frames) / visuals.FPS, 3),
-                     "transition": "Dissolve" if shot.dissolve else "Cut", "beat": shot.beat,
+                     "transition": visuals.TRANSITION_LABELS.get(trans_mode, "Cut"),
+                     "transition_id": trans_mode,
+                     "beat": shot.beat,
                      "prompt": row["prompt"], "subjects": list(mentioned), "status": status,
                      "effects": row.get("effects", []),
                      "image": still_url(name, still["image"]) if still else None})
@@ -529,6 +546,9 @@ def boot_payload(engines: list) -> dict:
                               for key, label in SOUNDSTAGE_NORMAL_MODEL_LABELS.items()],
             "default_normal_model": DEFAULT_SOUNDSTAGE_NORMAL_MODEL,
             "effect_presets": EFFECT_PRESETS,
+            "preset_aliases": PRESET_ALIASES,
+            "camera_impulse_presets": sorted(CAMERA_IMPULSE_PRESETS),
+            "transitions": [{"id": key, "label": label} for key, label in visuals.TRANSITION_LABELS.items()],
             "enhancement_presets": effect_enhancement.CATALOG,
             "enhancement_max_layers": effect_enhancement.MAX_LAYERS,
             "anchorable_presets": sorted(effect_enhancement.ANCHORABLE_PRESETS),

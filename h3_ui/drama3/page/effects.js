@@ -11,7 +11,7 @@ import {
   renderWebGPULayers,
   warmWebGPUAssets,
 } from "./effects_webgpu.js";
-import {blendLayer2D, paintLayer2D, withComposite} from "./effects_canvas2d.js";
+import {blendLayer2D, paintLayer2D, paintTransition2D, withComposite} from "./effects_canvas2d.js";
 
 // Animation derives from media time: pausing freezes it; seeking reconstructs it.
 const clamp01 = (value) => Math.max(0, Math.min(1, value));
@@ -175,28 +175,84 @@ const CAMERA_MOVES = {
   },
 };
 
-function evaluateCamera(effects, progress, seconds) {
+export const CAMERA_IMPULSE_PRESETS = new Set(["impact_shake"]);
+
+export const PRESET_ALIASES = Object.freeze({
+  warm_glow: Object.freeze({ canonical: "light_3d", defaults: Object.freeze({ color: "warm", light_level: "balanced", light_motion: "steady" }) }),
+  flicker: Object.freeze({ canonical: "light_3d", defaults: Object.freeze({ color: "fire", light_level: "dramatic", light_motion: "flicker" }) }),
+  cold_tint: Object.freeze({ canonical: "env_light", defaults: Object.freeze({ color: "moonlight", light_level: "balanced", light_motion: "steady" }) }),
+  rack_focus: Object.freeze({ canonical: "dolly_focus", defaults: Object.freeze({ focus_pull: "rack_in" }) }),
+});
+
+export function canonicalizeEffectLayer(layer) {
+  if (!layer || typeof layer !== "object") return layer;
+  const alias = PRESET_ALIASES[layer.preset];
+  if (!alias) return { ...layer };
+  return { ...alias.defaults, ...layer, preset: alias.canonical, alias_of: layer.preset };
+}
+
+export function normalizeEffectLayers(effectsOrLayers, { resolveAliases = false } = {}) {
+  if (!Array.isArray(effectsOrLayers) || !effectsOrLayers.length) return [];
+  const layers = effectsOrLayers.map((entry) =>
+    typeof entry === "string" ? { preset: entry, mode: "full_frame" } : { mode: "full_frame", ...entry }
+  );
+  return resolveAliases ? layers.map(canonicalizeEffectLayer) : layers;
+}
+
+function formatComposedCameraCss(tx, ty, angle, scale) {
+  const cssTx = round3(tx), cssTy = round3(ty), cssAngle = round3(angle), cssScale = round3(scale);
+  if (Math.abs(cssTx) < 0.001 && Math.abs(cssTy) < 0.001 && Math.abs(cssAngle) < 0.001) {
+    return `scale(${cssScale})`;
+  }
+  if (Math.abs(cssAngle) < 0.001) {
+    return `translate(${cssTx}%, ${cssTy}%) scale(${cssScale})`;
+  }
+  return `translate(${cssTx}%, ${cssTy}%) rotate(${cssAngle}deg) scale(${cssScale})`;
+}
+
+function evaluateCamera(effects, progress, seconds, cueSeconds = seconds) {
   const p = clamp01(progress);
-  const move = effects?.find?.((id) => Object.hasOwn(CAMERA_MOVES, id));
-  return move ? CAMERA_MOVES[move](p, seconds) : null;
+  const baseMove = effects?.find?.((id) => !CAMERA_IMPULSE_PRESETS.has(id) && Object.hasOwn(CAMERA_MOVES, id));
+  const hasShake = Boolean(effects?.includes?.("impact_shake"));
+  if (!baseMove && !hasShake) return null;
+  if (!baseMove) return CAMERA_MOVES.impact_shake(p, cueSeconds);
+  const base = CAMERA_MOVES[baseMove](p, seconds);
+  if (!hasShake) return base;
+  const imp = CAMERA_MOVES.impact_shake(p, cueSeconds);
+  if (!imp.shake) return base;
+  const tx = round6(base.tx + imp.tx);
+  const ty = round6(base.ty + imp.ty);
+  const scale = round6(base.scale * imp.scale);
+  const angle = round6(base.angle + imp.angle);
+  const orbitX = round6((base.orbitX || 0) + (imp.orbitX || 0));
+  const orbitY = round6((base.orbitY || 0) + (imp.orbitY || 0));
+  return {
+    css: formatComposedCameraCss(tx, ty, angle, scale),
+    tx, ty, scale,
+    shake: imp.shake,
+    angle,
+    blur: base.blur,
+    orbitX,
+    orbitY,
+  };
 }
 
 export function cameraFrame(effects, progress, seconds, cueSeconds = seconds) {
-  const camera = evaluateCamera(effects, progress, effects?.includes("impact_shake") ? cueSeconds : seconds);
+  const camera = evaluateCamera(effects, progress, seconds, cueSeconds);
   if (!camera) return STATIC_FRAME;
   return {...camera, filter: camera.blur > 0 ? `blur(${round3(camera.blur * 4.5)}px)` : "none"};
 }
 
-export function cameraTransform(effects, progress, seconds) {
-  return evaluateCamera(effects, progress, seconds)?.css ?? "none";
+export function cameraTransform(effects, progress, seconds, cueSeconds = seconds) {
+  return evaluateCamera(effects, progress, seconds, cueSeconds)?.css ?? "none";
 }
 
-export function cameraFilter(effects, progress, seconds) {
-  return cameraFrame(effects, progress, seconds).filter;
+export function cameraFilter(effects, progress, seconds, cueSeconds = seconds) {
+  return cameraFrame(effects, progress, seconds, cueSeconds).filter;
 }
 
-export function cameraMotion(effects, progress, seconds) {
-  const evaluated = evaluateCamera(effects, progress, seconds);
+export function cameraMotion(effects, progress, seconds, cueSeconds = seconds) {
+  const evaluated = evaluateCamera(effects, progress, seconds, cueSeconds);
   if (!evaluated) return { ...IDENTITY_CAMERA };
   const { tx, ty, scale, shake, angle, blur } = evaluated;
   return { tx, ty, scale, shake, angle, blur };
@@ -273,7 +329,7 @@ export function effectCues(shots, sounds) {
   let lastFlash = -Infinity;
   let lastLightning = -Infinity;
   return shots.map(({start, end, effects, effect_layers: layers}) => {
-    const hasPreset = (id) => Boolean(effects?.includes?.(id) || layers?.some?.((l) => l?.preset === id));
+    const hasPreset = (id) => Boolean(effects?.includes?.(id) || layers?.some?.((l) => l?.preset === id || l?.impulse === id));
     const shake = hasPreset("impact_shake");
     const flash = hasPreset("flash");
     const lightning = hasPreset("lightning");
@@ -783,7 +839,7 @@ function paintShotStack(target, scratch, matte, image, layers, seconds, cue, see
     const masks = layer.maskImages;
     if (mode !== "full_frame" && (!masks.length || masks.length !== layer.maskUrls.length)) continue;
     scratch.clearRect(0, 0, w, h);
-    paintLayer2D(scratch, atmosphere ? [preset] : [], atmosphere ? [] : [preset], seconds, cue, w, h, seed, cam, lightCue, layer);
+    paintLayer2D(scratch, atmosphere ? [preset] : [], atmosphere ? [] : [preset], seconds, cue, w, h, seed, cam, lightCue, layer, target.canvas);
     if (mode !== "full_frame" && masks.length) {
       scratch.save();
       scratch.globalCompositeOperation = mode === "inside" ? "destination-in" : "destination-out";
@@ -828,12 +884,10 @@ function paintEnhancedScene(canvas, scene, t, width, height) {
     fading ? backLightCue : lightCue);
   if (fading) {
     sizeCanvas(front.canvas, w, h);
+    sizeCanvas(matte.canvas, w, h);
     paintShotStack(front, layer, matte, scene.stillFront, layers,
       t, cue, scene.shotIndex, scene.cam, lightCue);
-    ctx.save();
-    ctx.globalAlpha = clamp01(scene.fadeMix);
-    ctx.drawImage(front.canvas, 0, 0);
-    ctx.restore();
+    paintTransition2D(ctx, front.canvas, scene.fadeMix, scene.transition || "dissolve", scene.shotIndex ?? 1, w, h, matte);
   }
   return true;
 }
@@ -880,13 +934,15 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   const { atmospheres, lights } = splitEffects(effects);
   const { atmospheres: backAtmospheres, lights: backLights } = splitEffects(fading ? scene?.backEffects : null);
   const ptrActive = pointerEngaged(scene?.pointer);
+  const transition = scene?.transition || "dissolve";
+  const hasOpticalTransition = Boolean(fading && transition !== "dissolve" && transition !== "cut");
   const hasDepthCam = Boolean(
     (depthImage && (scene?.depthMeta?.depth_strength ?? 1) > 0.01 && (scene?.depthMeta?.focus_z || ptrActive || camMoves(scene?.cam, effects))) ||
     (fading && backDepthImage && (scene?.backDepthMeta?.depth_strength ?? 1) > 0.01 && (scene?.backDepthMeta?.focus_z || ptrActive || camMoves(scene?.backCam, scene?.backEffects))) ||
     (scene?.pointer && (scene.pointer.active ?? 0) > 0.01 && scene.pointer.mode === 1)
   );
 
-  if (!atmospheres.length && !lights.length && !backAtmospheres.length && !backLights.length && !hasDepthCam) {
+  if (!atmospheres.length && !lights.length && !backAtmospheres.length && !backLights.length && !hasDepthCam && !hasOpticalTransition) {
     lastPaintArgs = null;
     if (paintedOverlays.delete(canvas)) {
       clearWebGPU(canvas);
@@ -925,6 +981,18 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     renderWebGPU(canvas, atmoId, lightId, t, width, height, gpuScene)
   ) {
     showBackend?.("WebGPU");
+    return;
+  }
+  if (hasOpticalTransition && scene?.stillBack?.naturalWidth && scene?.stillFront?.naturalWidth) {
+    const transScene = {
+      ...scene,
+      fading,
+      cueElapsed: cueT,
+      layers: attachLayerAssets(fullFrame(effects)),
+      backLayers: attachLayerAssets(fullFrame(scene?.backEffects)),
+    };
+    const painted = paintEnhancedScene(canvas, transScene, t, width, height);
+    showBackend?.(painted ? "Canvas 2D" : "Unavailable");
     return;
   }
   clearWebGPU(canvas);

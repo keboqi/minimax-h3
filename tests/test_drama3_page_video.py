@@ -1931,6 +1931,99 @@ class Drama3PageVideoTests(unittest.TestCase):
         on_disk_js = {path.name for path in drama3_page.STATIC.glob("*.js")}
         self.assertTrue(on_disk_js.issubset(drama3_page.STATIC_TYPES), on_disk_js - set(drama3_page.STATIC_TYPES))
 
+    def test_unified_layer_contract_orthogonal_impact_shake_new_presets_and_optical_transitions(self):
+        from h3_app.drama3 import effect_enhancement, visual_effects, visual_plan, visuals
+        from h3_app.errors import H3Error
+        from h3_ui.drama3 import page_video
+
+        # Phase 1: orthogonal impact_shake in check_effects, edit_shot, and check_stack
+        combo = ["push_in", "impact_shake", "water_reflection", "memory_grade"]
+        self.assertEqual(visual_effects.check_effects(combo), combo)
+        for invalid in (
+            ["push_in", "pan_left"],
+            ["impact_shake", "impact_shake"],
+            ["push_in", "impact_shake", "rain", "fog"],
+        ):
+            with self.assertRaises(H3Error):
+                visual_effects.check_effects(invalid)
+
+        plan_doc = {
+            "shots": [
+                {"start": 0, "transition": "cut", "beat": "A", "prompt": "Wet alley", "effects": ["push_in", "impact_shake"]},
+                {"start": 2, "transition": "depth_dissolve", "beat": "B", "prompt": "Desert road", "effects": ["heat_haze"]},
+                {"start": 4, "transition": "rack_dissolve", "beat": "C", "prompt": "Old memory", "effects": ["memory_grade"]},
+                {"start": 6, "transition": "whip_pan", "beat": "D", "prompt": "Sudden turn", "effects": []},
+            ]
+        }
+        swapped = visual_plan.edit_shot(plan_doc, 0, effect_kind="camera", effect="look_3d")
+        self.assertEqual(swapped["shots"][0]["effects"], ["look_3d", "impact_shake"])
+        cleared = visual_plan.edit_shot(swapped, 0, effect_kind="camera", effect="")
+        self.assertEqual(cleared["shots"][0]["effects"], [])
+
+        regions = {"puddle_1", "actor_1"}
+        stack_impulse_field = effect_enhancement.check_stack([
+            {"preset": "dolly_focus", "mode": "full_frame", "focus_pull": "rack_in", "impulse": "impact_shake"},
+            {"preset": "water_reflection", "mode": "inside", "region_id": "puddle_1", "intensity": 0.85, "feather": 6},
+            {"preset": "heat_haze", "mode": "behind", "region_id": "actor_1", "intensity": 0.65},
+            {"preset": "memory_grade", "mode": "full_frame", "intensity": 0.8, "color": "amber", "light_level": "dramatic"},
+        ], regions)
+        self.assertEqual(stack_impulse_field[0]["impulse"], "impact_shake")
+        self.assertEqual(stack_impulse_field[1]["preset"], "water_reflection")
+        self.assertEqual(stack_impulse_field[2]["preset"], "heat_haze")
+        self.assertEqual(stack_impulse_field[3]["preset"], "memory_grade")
+
+        stack_pair = effect_enhancement.check_stack([
+            {"preset": "push_in", "mode": "full_frame"},
+            {"preset": "impact_shake", "mode": "full_frame"},
+        ], regions)
+        self.assertEqual([l["preset"] for l in stack_pair], ["push_in", "impact_shake"])
+
+        for bad_cam in (
+            [{"preset": "push_in", "mode": "full_frame"}, {"preset": "pan_left", "mode": "full_frame"}],
+            [{"preset": "push_in", "mode": "full_frame", "impulse": "impact_shake"}, {"preset": "impact_shake", "mode": "full_frame"}],
+            [{"preset": "memory_grade", "mode": "behind", "region_id": "actor_1"}],
+        ):
+            with self.assertRaises(H3Error):
+                effect_enhancement.check_stack(bad_cam, regions)
+
+        # Unified layer normalization & alias resolution
+        norm_from_strings = effect_enhancement.normalize_effect_layers(["warm_glow", "rack_focus"], resolve_aliases=True)
+        self.assertEqual(norm_from_strings[0]["preset"], "light_3d")
+        self.assertEqual(norm_from_strings[0]["alias_of"], "warm_glow")
+        self.assertEqual(norm_from_strings[0]["color"], "warm")
+        self.assertEqual(norm_from_strings[1]["preset"], "dolly_focus")
+        self.assertEqual(norm_from_strings[1]["focus_pull"], "rack_in")
+
+        # Phase 5: Depth-Aware & Optical Transitions compile, persist, retime, and activate EffectScene
+        compiled = visual_plan.compile_plan(plan_doc, 8.0, "cinematic", 10)
+        self.assertEqual([visuals.shot_transition(s) for s in compiled], ["cut", "depth_dissolve", "rack_dissolve", "whip_pan"])
+        self.assertEqual([s.dissolve for s in compiled], [False, True, True, True])
+
+        imgs = [self._make_test_png(f"t_{i}.png") for i in range(4)] if hasattr(self, "_make_test_png") else []
+        if not imgs:
+            from PIL import Image
+            for i in range(4):
+                p = Path(self.runtime.output_dir) / f"trans_{i}.png"
+                Image.new("RGB", (64, 36), (40 + i * 30, 60, 90)).save(p)
+                imgs.append(p)
+        visuals.keep_stills(self.mix, self.runtime.output_dir, compiled, imgs, {"model": "qwen"}, total_frames=8 * 24)
+        rec = visuals.read_stills(self.mix, self.runtime.output_dir)
+        self.assertEqual([visuals.still_transition(s) for s in rec["shots"]], ["cut", "depth_dissolve", "rack_dissolve", "whip_pan"])
+
+        # Retime transition without redrawing
+        retimed_shots = [*compiled[:3], visuals.Shot(compiled[3].first, compiled[3].frames, True, compiled[3].prompt, compiled[3].beat, transition="depth_dissolve")]
+        visuals.retime_stills(self.mix, self.runtime.output_dir, retimed_shots)
+        rec2 = visuals.read_stills(self.mix, self.runtime.output_dir)
+        self.assertEqual(visuals.still_transition(rec2["shots"][3]), "depth_dissolve")
+
+        stills_out = page_video.stills_payload("demo", rec2, [])
+        self.assertEqual([s["transition"] for s in stills_out["shots"]], ["cut", "depth_dissolve", "rack_dissolve", "depth_dissolve"])
+        self.assertAlmostEqual(stills_out["shots"][1]["fade"], 16 / 24, places=4)
+        # EffectScene activates when optical transitions are present even if shot effects are empty
+        only_optical = {"revision": "r_opt", "shots": [{"start": 0.0, "end": 2.0, "fade": 0.0, "transition": "cut", "effects": []},
+                                                        {"start": 2.0, "end": 4.0, "fade": 0.4167, "transition": "whip_pan", "effects": []}]}
+        self.assertIsNotNone(page_video.effect_scene(only_optical, {"sounds": []}))
+
 
 if __name__ == "__main__":
     unittest.main()
