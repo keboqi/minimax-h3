@@ -159,12 +159,78 @@ def _ffmpeg(arguments: list[str], output: Path, failure: str, *, timeout: int) -
     return output
 
 
+def _parse_fps(value: str | None) -> float | None:
+    if not value or value in ("0/0", "N/A"):
+        return None
+    if "/" in value:
+        num, den = value.split("/", 1)
+        try:
+            d = float(den)
+            return float(num) / d if d > 0 else None
+        except ValueError:
+            return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def _can_stream_copy(source: str | Path, *, start: float, end: float, width: int, height: int, has_audio: bool) -> bool:
+    """True when ``source`` already matches the 24 fps H.264/AAC canvas with no trim or color conversion needed."""
+    if not has_audio or float(start) > 0.01:
+        return False
+    process = _run_media(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "stream=codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,r_frame_rate,channels,color_transfer,color_primaries,color_space,color_range,start_time,duration"
+         ":stream_side_data=rotation:format=start_time,duration",
+         "-of", "json", str(source)],
+        timeout=30,
+    )
+    if process.returncode != 0:
+        return False
+    try:
+        data = json.loads(process.stdout or "{}")
+        streams = data.get("streams") or []
+        fmt = data.get("format") or {}
+        video = next(s for s in streams if s.get("codec_type") == "video")
+        audio = next(s for s in streams if s.get("codec_type") == "audio")
+    except (ValueError, StopIteration, TypeError):
+        return False
+    rotation = next((int(side.get("rotation", 0)) for side in video.get("side_data_list") or []
+                     if "rotation" in side), 0)
+    if abs(rotation) % 180 != 0:
+        return False
+    if video.get("codec_name") != "h264" or video.get("pix_fmt") != "yuv420p":
+        return False
+    if int(video.get("width") or 0) != int(width) or int(video.get("height") or 0) != int(height):
+        return False
+    # Require explicit BT.709 TV range so untagged or HDR clips still go through BT.709 normalization.
+    if (video.get("color_space") != "bt709" or video.get("color_range") != "tv"
+            or video.get("color_transfer") in ("smpte2084", "arib-std-b67")):
+        return False
+    fps = _parse_fps(video.get("avg_frame_rate")) or _parse_fps(video.get("r_frame_rate"))
+    if fps is None or not (23.95 <= fps <= 24.05):
+        return False
+    if audio.get("codec_name") != "aac" or int(audio.get("channels") or 0) != 2:
+        return False
+    format_start = max(0.0, _optional_float(fmt.get("start_time")) or 0.0)
+    duration = _stream_end(video, format_start) or _optional_float(fmt.get("duration")) or 0.0
+    if duration <= 0 or abs(float(end) - duration) > 0.05:
+        return False
+    return True
+
+
 def conform(source: str | Path, output: Path, *, start: float, end: float, fit: str, width: int, height: int,
             has_audio: bool) -> Path:
     """The In–Out range at 24 fps on the storyboard's canvas, always with a stereo soundtrack.
 
     Joining takes maps every clip's video and audio, so a silent source gets a silent track.
     """
+    if _can_stream_copy(source, start=start, end=end, width=width, height=height, has_audio=has_audio):
+        return _ffmpeg(
+            ["-i", str(source), "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-movflags", "+faststart"],
+            output, "Couldn't prepare the clip", timeout=600,
+        )
     frames = frame_count(start, end)
     # Non-24-fps rounding or a slightly shorter AAC stream (<= 100 ms) would make ``apad``
     # append digital silence at the end of the clip and its continuation tail; floor to the
@@ -193,7 +259,7 @@ def conform(source: str | Path, output: Path, *, start: float, end: float, fit: 
         [*inputs, "-map", "0:v:0",
          "-vf", f"fps={FPS},{fit_filter(fit, width, height, color=probe_video_color(source))},format=yuv420p,{BT709_SETPARAMS}",
          *audio, "-frames:v", str(frames), "-t", f"{frames / FPS:.6f}",
-         "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
          *BT709_VUI_ARGS, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"],
         output, "Couldn't prepare the clip", timeout=3600,
     )

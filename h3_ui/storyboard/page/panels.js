@@ -490,32 +490,32 @@
       return `${String(mins).padStart(2, "0")}:${rem}`;
     };
 
-    const loadTakeCues = async (take, language) => {
+    let subtitleCuesSeq = 0;
+    const loadTakeCues = async (take, language, key) => {
       if (!take || take.missing) {
+        subtitleCuesSeq += 1;
         state.subtitleCues = [];
         state.subtitleCuesKey = null;
         state.subtitleCuesLoading = false;
         return;
       }
-      const key = `${state.board.id}:${take.id}:${take.subtitles || ""}:${language}`;
-      if (state.subtitleCuesKey === key && !state.subtitleCuesLoading) return;
-      state.subtitleCuesKey = key;
+      const resolvedKey = key || `${state.board.id}:${take.id}:${take.subtitles || ""}:${language}:${savedTranslation(take, language) || ""}`;
+      const seq = ++subtitleCuesSeq;
+      state.subtitleCuesKey = resolvedKey;
       state.subtitlePreviewCueIdx = 0;
       state.subtitlePreviewWordIdx = null;
       state.subtitleCuesLoading = true;
       try {
         const qs = language ? `?translation=${encodeURIComponent(language)}` : "";
         const data = await request("GET", boardUrl(`/takes/${take.id}/subtitles.json${qs}`));
-        if (state.subtitleCuesKey === key) {
-          state.subtitleCues = Array.isArray(data?.cues) ? data.cues.map((c) => ({...c})) : [];
-        }
+        if (seq !== subtitleCuesSeq) return;
+        state.subtitleCues = Array.isArray(data?.cues) ? data.cues.map((c) => ({...c})) : [];
       } catch (err) {
-        if (state.subtitleCuesKey === key) {
-          state.subtitleCues = [];
-          toast(err.message || "Could not load subtitle cues.", true);
-        }
+        if (seq !== subtitleCuesSeq) return;
+        state.subtitleCues = [];
+        toast(err.message || "Could not load subtitle cues.", true);
       } finally {
-        if (state.subtitleCuesKey === key) {
+        if (seq === subtitleCuesSeq) {
           state.subtitleCuesLoading = false;
           if (state.panel === "subtitles") renderInspector();
         }
@@ -540,10 +540,14 @@
 
       const activeScene = scene();
       const activeTake = shownTake();
+      const translationTrack = activeTake && !activeTake.missing ? (savedTranslation(activeTake, language) || "") : "";
       const cueKey = activeTake && !activeTake.missing
-        ? `${state.board.id}:${activeTake.id}:${activeTake.subtitles || ""}:${language}` : null;
-      if (cueKey && state.subtitleCuesKey !== cueKey && !state.subtitleCuesLoading) {
-        loadTakeCues(activeTake, language);
+        ? `${state.board.id}:${activeTake.id}:${activeTake.subtitles || ""}:${language}:${translationTrack}` : null;
+      if (cueKey && state.subtitleCuesKey !== cueKey) {
+        loadTakeCues(activeTake, language, cueKey);
+      } else if (!cueKey && state.subtitleCuesLoading) {
+        subtitleCuesSeq += 1;
+        state.subtitleCuesLoading = false;
       }
 
       const downloadUrl = (ext) => {

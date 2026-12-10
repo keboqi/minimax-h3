@@ -1587,7 +1587,7 @@ test("Uploaded Media scenes participate in subtitle alignment, per-scene transcr
   // 4. Subtitle Studio enables GPU align, shows Re-transcribe audio, and uses Clear subtitles for Media scenes.
   page.state.panel = "subtitles";
   page.state.subtitleCues = [];
-  page.state.subtitleCuesKey = `b1:tm1:${mediaTake.subtitles}:Japanese`;
+  page.state.subtitleCuesKey = `b1:tm1:${mediaTake.subtitles}:Japanese:`;
   page.renderInspector();
   const studioAlignBtn = findAll(inspector, (n) => n.id === "studio-align-subtitles")[0];
   assert.ok(studioAlignBtn);
@@ -1670,6 +1670,84 @@ test("Media scene inspector offers Use this video's resolution and posts /match-
   page.state.board.scenes[0].video.canvas = [1920, 1088];
   page.renderInspector();
   assert.equal(findAll(inspector, (n) => n.id === "match-video-resolution").length, 0);
+});
+
+test("Subtitle Studio does not get stuck on Loading cues when invalidated mid-request", async () => {
+  const findAll = (root, matches, out = []) => {
+    if (!root || typeof root !== "object") return out;
+    if (matches(root)) out.push(root);
+    for (const child of root.children || []) findAll(child, matches, out);
+    return out;
+  };
+  const h = (tag, props, ...children) => ({
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
+    textContent: children.filter((c) => typeof c === "string").join(""),
+    children: children.flat(Infinity).filter(Boolean),
+    replaceChildren(...n) { this.children = n; },
+    replaceWith() {},
+    append(...n) { this.children.push(...n); },
+    setAttribute(k, v) { this.props[k] = v; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  const inspector = h("aside", {id: "inspector"});
+  const nodes = {inspector};
+  const resolvers = [];
+  const context = pageContext({
+    H3PageCommon: {
+      $: (id) => nodes[id] || h("div", {id}), h,
+      visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}}),
+      scoreTone: () => "", decisionScoreChips: () => [], llmReviewNodes: () => [], copyToClipboard() {},
+    },
+    document: {addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], createElementNS: () => h("svg", {})},
+    URLSearchParams,
+    setTimeout() {}, clearTimeout() {},
+    fetch: () => new Promise((resolve) => { resolvers.push(resolve); }),
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, renderInspector};\n})();"), context);
+  const page = context.page;
+  page.state.boot = {
+    gpu: true, library: true, boards: [],
+    subtitle_languages: ["Chinese"], subtitle_models: [], writer: {gemini_models: []},
+  };
+  page.state.board = {
+    id: "b1", name: "Long Clip", pending: 0, queue: [], subtitle_language: "Chinese",
+    scenes: [{
+      id: "sm1", number: 1, title: "Clip", kind: "media", state: "done", issues: [], in_use: "tm1",
+      takes: [{
+        id: "tm1", number: 1, missing: false, subtitle_analyzed: true, subtitle_source: "aligned",
+        subtitle_count: 1, subtitles: "/vtt?v=1", subtitle_translations: {},
+      }],
+    }],
+  };
+  page.state.sceneId = "sm1";
+  page.state.panel = "subtitles";
+
+  // 1. First render triggers first fetch (in flight).
+  page.renderInspector();
+  assert.equal(page.state.subtitleCuesLoading, true);
+  assert.equal(resolvers.length, 1);
+
+  // 2. While first fetch is in flight, translation arrives / key is invalidated and panel re-renders.
+  page.state.board.scenes[0].takes[0].subtitle_translations.Chinese = "/vtt?translation=Chinese";
+  page.state.subtitleCuesKey = null;
+  page.renderInspector();
+  assert.equal(resolvers.length, 2);
+
+  // 3. First (stale) fetch resolves — must NOT overwrite or clear loading for the second fetch.
+  resolvers[0]({ok: true, json: async () => ({cues: [{start: 0, end: 1, text: "Stale", translation: ""}]})});
+  await new Promise((r) => setImmediate(r));
+  assert.equal(page.state.subtitleCuesLoading, true);
+
+  // 4. Second (latest) fetch resolves — clears loading and renders translated cue.
+  resolvers[1]({ok: true, json: async () => ({cues: [{start: 0, end: 1, text: "Hello", translation: "你好"}]})});
+  await new Promise((r) => setImmediate(r));
+  assert.equal(page.state.subtitleCuesLoading, false);
+  assert.equal(page.state.subtitleCues.length, 1);
+  assert.equal(page.state.subtitleCues[0].translation, "你好");
 });
 
 test("refined UI renders collision-free timeline, prompt syntax chips, timing meter, live subtitle monitor, and storage meter", () => {

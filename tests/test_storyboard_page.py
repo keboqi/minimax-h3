@@ -1721,3 +1721,26 @@ class StoryboardPageTests(unittest.TestCase):
         self.assertEqual(media_after["video"]["canvas"], [1280, 704])
         gen_after = next(s for s in data["scenes"] if s["id"] == gen_scene_id)
         self.assertEqual(gen_after["state"], "outdated")
+
+        # Prepare the Media scene, save subtitles + translation, change Fit, and re-prepare:
+        # subtitles & translations stay preserved when video + In/Out didn't change.
+        self.assertEqual(self.client.post(f"{url}/scenes/{media_scene_id}/prepare").status_code, 200)
+        self.assertIsNone(self.wait_for_run(created)["error"])
+        owner = self.store.verify_owner(self.client.cookies[COOKIE])
+        first_take_id = next(s for s in self.client.get(url).json()["scenes"] if s["id"] == media_scene_id)["in_use"]
+        self.service.save_subtitles(owner, board_id, first_take_id, [{"text": "Keep me", "start": 0.2, "end": 1.2, "words": []}])
+        self.service.edit_take_subtitles(
+            owner, board_id, first_take_id,
+            [{"text": "Keep me", "start": 0.2, "end": 1.2, "translation": "保留我"}],
+            language="Chinese",
+        )
+        self.assertEqual(self.client.patch(f"{url}/scenes/{media_scene_id}", json={"fit": "crop"}).status_code, 200)
+        self.assertEqual(self.client.post(f"{url}/scenes/{media_scene_id}/prepare").status_code, 200)
+        self.assertIsNone(self.wait_for_run(created)["error"])
+        reprepared = next(s for s in self.client.get(url).json()["scenes"] if s["id"] == media_scene_id)
+        self.assertNotEqual(reprepared["in_use"], first_take_id)
+        self.assertEqual(reprepared["takes"][0]["subtitle_count"], 1)
+        self.assertIn("Chinese", reprepared["takes"][0]["subtitle_translations"])
+        # Because no continuing scene follows this Media scene, prepare skips cutting _tail.mp4.
+        stored_take = self.service.load(owner, board_id)["takes"][reprepared["in_use"]]
+        self.assertIsNone(stored_take.get("tail"))

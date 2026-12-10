@@ -402,8 +402,8 @@ class StoryboardService:
         return self.change(owner, storyboard_id, edit)[0]
 
     def _conform_take(self, cleanup, storyboard_id, scene_id, take_id, source, *,
-                      start, end, fit, width, height, has_audio):
-        """Prepare the video and continuation tail. The caller keeps the files after saving."""
+                      start, end, fit, width, height, has_audio, cut_tail: bool = True):
+        """Prepare the video and optional continuation tail. The caller keeps the files after saving."""
         prefix = self.output_path(self.take_prefix(storyboard_id, scene_id, take_id))
         prefix.parent.mkdir(parents=True, exist_ok=True)
         video = prefix.with_name(prefix.name + ".mp4")
@@ -414,7 +414,7 @@ class StoryboardService:
         frames = clip.video_frame_total(video)
         if frames < 1:
             raise H3Error("Couldn't read any video frames from this clip.")
-        tail_path = clip.cut_tail(video, tail, frames=frames) if frames >= model.TAIL_FRAMES else None
+        tail_path = clip.cut_tail(video, tail, frames=frames) if cut_tail and frames >= model.TAIL_FRAMES else None
         meta = _bt709_video_meta(video, frames=frames, width=width, height=height)
         return {
             "id": take_id, "scene": scene_id, "video": str(video), "frames": frames,
@@ -437,8 +437,17 @@ class StoryboardService:
 
         def edit(current):
             target = current["scenes"][self.scene_index(current, scene_id)]
+            previous = current["takes"].get(target["in_use"]) if target.get("in_use") else None
+            carried = {}
+            if previous and all(
+                (previous.get("inputs") or {}).get(k) == inputs.get(k)
+                for k in ("kind", "video", "in", "out")
+            ):
+                for key in ("subtitles", "subtitle_translations", "subtitle_revision", "subtitle_error"):
+                    if key in previous:
+                        carried[key] = copy.deepcopy(previous[key])
             current["takes"][take_id] = {
-                **take, "created": time.time(), "prefix_frames": 0, "seed": 0, "inputs": inputs,
+                **take, "created": time.time(), "prefix_frames": 0, "seed": 0, "inputs": inputs, **carried,
             }
             # A Media scene keeps one take: the clip as it is prepared now.
             replaced = [item for item in target["takes"] if item != take_id]
@@ -447,10 +456,12 @@ class StoryboardService:
             kept = self._referenced_take_ids(current)
             return [current["takes"].pop(item) for item in replaced if item not in kept and item in current["takes"]]
 
+        needs_tail = index + 1 < len(board["scenes"]) and model.flows_from_previous(board, index + 1)
         with ExitStack() as cleanup:
             take = self._conform_take(cleanup, storyboard_id, scene_id, take_id, scene["video"],
                                       start=start, end=end, fit=scene.get("fit", model.RESIZE), width=width,
-                                      height=height, has_audio=bool((scene.get("video_info") or {}).get("audio")))
+                                      height=height, has_audio=bool((scene.get("video_info") or {}).get("audio")),
+                                      cut_tail=needs_tail)
             with self.lock:
                 board, dropped = self.change(owner, storyboard_id, edit)
                 cleanup.pop_all()

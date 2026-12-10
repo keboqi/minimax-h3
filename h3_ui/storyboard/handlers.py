@@ -503,19 +503,31 @@ class StoryboardHandlers(StoryboardApiHandlers):
         reencoded_source = False
         if source is not None and not source.get("latent"):
             # A scene from Media: this take's graph encodes the clip's ending itself.
-            if not source.get("tail"):
-                if source.get("omitted"):
+            if source.get("tail") and Path(source["tail"]).is_file():
+                tail = stage_file(source["tail"], TAIL_CATEGORY, reuse=True, runtime=service.runtime())
+            elif source.get("omitted"):
+                raise H3Error(
+                    f"Scene {index}'s continuation data wasn't transferred. "
+                    f"Regenerate scene {index} or re-import with takes in use."
+                )
+            elif sb.is_media(board["scenes"][index - 1]) and source.get("video") and Path(source["video"]).is_file():
+                # Cut the continuation tail lazily if the Media scene was prepared before a continuing scene existed.
+                total = clip.video_frame_total(source["video"])
+                if total < sb.TAIL_FRAMES:
                     raise H3Error(
-                        f"Scene {index}'s continuation data wasn't transferred. "
-                        f"Regenerate scene {index} or re-import with takes in use."
+                        f"Scene {index}'s take is too short to continue from (needs at least "
+                        f"{sb.TAIL_FRAMES / sb.model.FPS:.1f} s)."
                     )
-                if sb.is_media(board["scenes"][index - 1]):
-                    raise H3Error(f"Scene {index} has no ending to continue from. Prepare it again.")
+                with TemporaryDirectory(prefix="storyboard-tail-") as directory:
+                    ending = clip.cut_tail(source["video"], Path(directory) / "tail.mp4", frames=total)
+                    tail = stage_file(str(ending), TAIL_CATEGORY, reuse=True, runtime=service.runtime())
+            elif sb.is_media(board["scenes"][index - 1]):
+                raise H3Error(f"Scene {index} has no ending to continue from. Prepare it again.")
+            else:
                 raise H3Error(
                     f"Scene {index}'s take is too short to continue from (needs at least "
                     f"{sb.TAIL_FRAMES / sb.model.FPS:.1f} s)."
                 )
-            tail = stage_file(source["tail"], TAIL_CATEGORY, reuse=True, runtime=service.runtime())
         elif source is not None and (profile is not None or source.get("profile_override") is not None):
             source_profile = source.get("profile_override", board["profile"])
             target_profile = profile if profile is not None else board["profile"]
