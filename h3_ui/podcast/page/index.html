@@ -663,9 +663,10 @@
             </div>
             <div class="engine-options-bar">
               <span class="eyebrow">Engine &amp; Batch</span>
-              <select id="render-model-select" class="select-subtle" aria-label="Haru model"></select>
-              <select id="render-context-select" class="select-subtle" aria-label="Haru context window"></select>
-              <select id="render-parallel-select" class="select-subtle" aria-label="Parallel vLLM-Omni chapters">
+              <select id="render-backend-select" class="select-subtle" aria-label="Podcast serving engine"></select>
+              <select id="render-model-select" class="select-subtle" aria-label="Podcast model"></select>
+              <select id="render-context-select" class="select-subtle" aria-label="Context window"></select>
+              <select id="render-parallel-select" class="select-subtle" aria-label="Parallel chapters">
                 <option value="1">1× Sequential (Recommended · Best quality &amp; 3.5s tail)</option>
                 <option value="2">2× Parallel (Faster · auto-recovers bad takes 1×)</option>
                 <option value="3">3× Parallel (Faster · auto-recovers bad takes 1×)</option>

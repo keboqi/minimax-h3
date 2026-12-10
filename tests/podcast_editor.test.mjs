@@ -502,4 +502,17 @@ test("switching serving backend to amphion_live updates defaults and persists cl
   assert.equal(server.serving.port, 8765);
   assert.equal(server.serving.model_path, "AmphionLive/AmphionLive-1.0-9B");
   assert.equal(server.serving.max_model_len, 16384);
+
+  // Picking a Haru model directly in Step 3 Engine & Batch switches backend back to haru_vllm.
+  await element("render-model-select").change({ target: { value: "higurashi-ai/Haru-122B-A10B-Preview-NVFP4" } });
+  assert.equal(server.serving.backend, "haru_vllm");
+  assert.equal(server.serving.port, 8098);
+  assert.equal(server.serving.model_path, "higurashi-ai/Haru-122B-A10B-Preview-NVFP4");
+
+  // Picking amphion_live via Step 3 Engine & Batch backend dropdown switches port/model/context immediately.
+  await element("render-backend-select").change({ target: { value: "amphion_live" } });
+  assert.equal(server.serving.backend, "amphion_live");
+  assert.equal(server.serving.port, 8765);
+  assert.equal(server.serving.model_path, "AmphionLive/AmphionLive-1.0-9B");
+  assert.equal(server.serving.max_model_len, 16384);
 });

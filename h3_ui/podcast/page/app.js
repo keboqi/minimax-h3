@@ -262,6 +262,60 @@
     return otherList.some((m) => m.id === clean);
   };
 
+  const DEFAULT_SERVING_BACKENDS = [
+    { id: "haru_vllm", label: "vLLM-Omni / haru_vllm (Managed Full-Duplex)", default_port: 8098 },
+    { id: "haru_llama", label: "haru_llama (GGUF CPU-Split · ~18 GiB)", default_port: 8097 },
+    { id: "amphion_live", label: "AmphionLive-1.0 (Full-Duplex · 13–29 GiB)", default_port: 8765 },
+  ];
+  const servingBackendsList = () => [...(state.boot?.serving_backends || DEFAULT_SERVING_BACKENDS)];
+  const inferBackendForModel = (modelId, currentBackend = "haru_vllm") => {
+    const clean = String(modelId || "").trim();
+    if (!clean) return currentBackend;
+    const ampList = [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)];
+    if (ampList.some((m) => m.id === clean) || /^amphionlive\//i.test(clean)) {
+      return "amphion_live";
+    }
+    const haruList = [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)];
+    if ((haruList.some((m) => m.id === clean) || /^higurashi-ai\/haru/i.test(clean)) && isAmphionBackend(currentBackend)) {
+      return "haru_vllm";
+    }
+    return currentBackend;
+  };
+  function applyServingBackendSwitch(nextBackend, { nextModel = null } = {}) {
+    if (!state.project) return;
+    const prev = state.project.serving || {};
+    const curPort = Number(prev.port || 0);
+    const nextPort = (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765)
+      ? defaultPortForBackend(nextBackend)
+      : curPort;
+    const resolvedModel = nextModel
+      ? String(nextModel).trim()
+      : (isKnownModelForOtherBackend(prev.model_path, nextBackend)
+        ? defaultModelForBackend(nextBackend)
+        : (prev.model_path || defaultModelForBackend(nextBackend)));
+    const curCtx = Number(prev.max_model_len || (isAmphionBackend(nextBackend) ? 16384 : 32768));
+    const nextCtx = isAmphionBackend(nextBackend)
+      ? Math.max(8192, Math.min(16384, curCtx > 16384 ? 16384 : curCtx))
+      : curCtx;
+    state.project.serving = {
+      ...prev,
+      backend: nextBackend,
+      port: nextPort,
+      model_path: resolvedModel,
+      max_model_len: nextCtx,
+    };
+    const sb = $("serving-backend");
+    if (sb) sb.value = nextBackend;
+    const sp = $("serving-port");
+    if (sp) sp.value = String(nextPort);
+    const sm = $("serving-model");
+    if (sm) sm.value = resolvedModel;
+    syncServingPopoverForBackend(nextBackend, { switchDefaults: false });
+    syncContextWindowSelect($("serving-context-window"), nextCtx, { backendOverride: nextBackend });
+    updateContextWindowHint(nextCtx, { backendOverride: nextBackend });
+    renderAll();
+  }
+
   function syncRetryTakesControls() {
     const n = Math.max(1, Math.min(4, Math.round(Number(state.retryTakes || 1))));
     state.retryTakes = n;
@@ -1505,17 +1559,39 @@
       }
     }
     const activeBackend = state.project.serving?.backend || "haru_vllm";
-    const modelSel = $("render-model-select");
-    if (modelSel) {
-      const curModel = state.project.serving?.model_path || defaultModelForBackend(activeBackend);
-      const opts = modelsForBackend(activeBackend);
-      if (!opts.some((m) => m.id === curModel)) {
-        opts.unshift({ id: curModel, label: curModel });
-      }
-      modelSel.replaceChildren(...opts.map((m) =>
-        h("option", { value: m.id, selected: m.id === curModel, text: m.label }),
+    const backendSel = $("render-backend-select");
+    if (backendSel?.replaceChildren) {
+      const backends = servingBackendsList();
+      backendSel.replaceChildren(...backends.map((b) =>
+        h("option", { value: b.id, selected: b.id === activeBackend, text: b.label }),
       ));
+      backendSel.value = activeBackend;
     }
+    const modelSel = $("render-model-select");
+    if (modelSel?.replaceChildren) {
+      const curModel = state.project.serving?.model_path || defaultModelForBackend(activeBackend);
+      const haruOpts = [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)];
+      const ampOpts = [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)];
+      const known = new Set([...haruOpts.map((m) => m.id), ...ampOpts.map((m) => m.id)]);
+      const groups = [];
+      if (curModel && !known.has(curModel)) {
+        groups.push(h("option", { value: curModel, selected: true, text: curModel }));
+      }
+      groups.push(
+        h("optgroup", { label: "Haru (vLLM-Omni / GGUF)" },
+          ...haruOpts.map((m) => h("option", { value: m.id, selected: m.id === curModel, text: m.label })),
+        ),
+      );
+      groups.push(
+        h("optgroup", { label: "AmphionLive-1.0 (Full-Duplex)" },
+          ...ampOpts.map((m) => h("option", { value: m.id, selected: m.id === curModel, text: m.label })),
+        ),
+      );
+      modelSel.replaceChildren(...groups);
+      modelSel.value = curModel;
+    }
+    const evictAlignBtn = $("btn-render-evict");
+    if (evictAlignBtn) evictAlignBtn.textContent = `Evict ${engineDisplayName(activeBackend)} & Align`;
     const ctxSel = $("render-context-select");
     if (ctxSel) {
       syncContextWindowSelect(ctxSel, state.project.serving?.max_model_len || (isAmphionBackend(activeBackend) ? 16384 : 32768), {
@@ -3323,12 +3399,27 @@
   }));
 
   // Step 3 Render controls
+  $("render-backend-select")?.addEventListener("change", guard(async (e) => {
+    if (!state.project) return;
+    const nextBackend = String(e.target.value || "haru_vllm");
+    applyServingBackendSwitch(nextBackend);
+    await persistProject({ serving: state.project.serving });
+    toast(`Switched podcast engine to ${engineDisplayName(nextBackend)} (${state.project.serving.model_path}).`);
+  }));
+
   $("render-model-select").addEventListener("change", guard(async (e) => {
     if (!state.project) return;
-    state.project.serving.model_path = e.target.value;
-    $("serving-model").value = e.target.value;
+    const chosenModel = String(e.target.value || "").trim();
+    const curBackend = state.project.serving?.backend || "haru_vllm";
+    const nextBackend = inferBackendForModel(chosenModel, curBackend);
+    if (nextBackend !== curBackend) {
+      applyServingBackendSwitch(nextBackend, { nextModel: chosenModel });
+    } else {
+      state.project.serving.model_path = chosenModel;
+      $("serving-model").value = chosenModel;
+    }
     await persistProject({ serving: state.project.serving });
-    toast(`Switched ${engineDisplayName()} model to ${e.target.value}.`);
+    toast(`Switched ${engineDisplayName()} model to ${chosenModel}.`);
   }));
 
   $("render-context-select")?.addEventListener("change", guard(async (e) => {
