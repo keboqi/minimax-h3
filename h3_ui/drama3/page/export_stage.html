@@ -9,7 +9,7 @@
 <script type="module">
   import {paintStage, showStageStills, stageFrame, stageLayers, stageTimeline} from "./stage.js";
   import {probeWebGPU} from "./effects_webgpu.js";
-  import {preloadEffectDepths, preloadEffectMasks, preloadRegionMasks} from "./effects.js";
+  import {preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
 
   const layers = stageLayers();
   document.querySelector(".stills").append(...Object.values(layers));
@@ -26,6 +26,7 @@
       assets.push(preloadEffectMasks([frame.shot, frame.background]));
       assets.push(preloadRegionMasks([...(frame.shot?.regions || []), ...(frame.background?.regions || [])]));
       assets.push(preloadEffectDepths([frame.shot, frame.background]));
+      assets.push(preloadEffectNormals([frame.shot, frame.background]));
       lastShot = frame.shot;
       lastBackground = frame.background;
     }

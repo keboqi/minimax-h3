@@ -7,7 +7,7 @@ from urllib.parse import quote
 from h3_app.drama3.effect_cache import dir_file_names
 from h3_app.drama3.effect_enhancement import FULL_FRAME, base_stack, layer_focus_region_ids, layer_region_ids, revision
 from h3_app.drama3.serving.planner import spoken_text
-from . import effect_depth, effect_regions
+from . import effect_depth, effect_normal, effect_regions
 from .visuals import stills_dir
 
 
@@ -62,7 +62,7 @@ def _has_mask_file(folder, region, *, known_files=None):
     return (folder / effect_regions.MASK_FOLDER / region["mask"]).is_file()
 
 
-def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None):
+def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None, normal_model=None):
     saved = data.get("video_effect_stacks") or {}
     fixes = data.get("video_effect_regions") or {}
     subjects = {subject["key"]: subject for subject in subjects}
@@ -73,6 +73,7 @@ def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None)
 
     mask_names = dir_file_names(folder / effect_regions.MASK_FOLDER)
     depth_names = dir_file_names(folder / effect_depth.DEPTH_FOLDER)
+    normal_names = dir_file_names(folder / effect_normal.NORMAL_FOLDER) if effect_normal.is_enabled(normal_model) else frozenset()
 
     def _load_row_artifacts(row):
         image = row["image_file"]
@@ -93,7 +94,8 @@ def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None)
                     merged.append(added)
             regions = merged
         depth_entry = effect_depth.read_depth(folder, image, depth_model, dir_names=depth_names)
-        return labels, person_labels, regions, depth_entry
+        normal_entry = effect_normal.read_normal(folder, image, normal_model, dir_names=normal_names)
+        return labels, person_labels, regions, depth_entry, normal_entry
 
     if len(drawn_rows) > 4:
         with ThreadPoolExecutor(max_workers=min(12, len(drawn_rows))) as pool:
@@ -103,13 +105,13 @@ def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None)
 
     enriched_regions = effect_depth.enrich_regions_depth_batch(
         folder,
-        [(depth_entry, regions) for _, _, regions, depth_entry in loaded],
+        [(depth_entry, regions) for _, _, regions, depth_entry, _ in loaded],
         depth_names=depth_names,
         mask_names=mask_names,
     )
 
     items = []
-    for row, (labels, person_labels, _, depth_entry), regions in zip(drawn_rows, loaded, enriched_regions):
+    for row, (labels, person_labels, _, depth_entry, normal_entry), regions in zip(drawn_rows, loaded, enriched_regions):
         shot_id = row["shot_id"]
         image = row["image_file"]
         entry = saved.get(shot_id) or {}
@@ -137,6 +139,9 @@ def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None)
         if depth_entry is not None:
             item["depth_file"] = depth_entry["png"]
             item["depth_meta"] = depth_entry["meta"]
+        if normal_entry is not None:
+            item["normal_file"] = normal_entry["png"]
+            item["normal_meta"] = normal_entry["meta"]
         items.append(item)
     return items
 

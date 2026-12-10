@@ -3601,7 +3601,8 @@ fn prepAoContrib(z0: f32, zTap: f32, range: f32) -> f32 {
 }
 
 // Pass 1b: Precompute smooth multi-scale edge-aware view-space normal + 8-direction curvature AO once per shot
-// (texB = refined RG8+sky depth). Encoded as (nx*0.5+0.5, ny*0.5+0.5, clamp(-nz, 0, 1), ao).
+// (texB = refined RG8+sky depth, optional texC = MoGe-2 RGB8 normal when p.params.x > 0.5).
+// Encoded as (nx*0.5+0.5, ny*0.5+0.5, clamp(-nz, 0, 1), ao).
 @fragment
 fn fsBakeNormalAo(in: VSOut) -> @location(0) vec4f {
   let uv = in.uv;
@@ -3613,29 +3614,36 @@ fn fsBakeNormalAo(in: VSOut) -> @location(0) vec4f {
   let invFPx = 1.0 / fPx;
 
   let z0 = prepDepthMeters(texB, uv, dDims, invMin, invSpan);
-  let p0 = prepUnproject(uv, z0, texSize, invFPx);
-  let s1 = vec2f(1.8) / texSize;
   let s2 = vec2f(4.2) / texSize;
-
-  let zCard1 = vec4f(
-    prepDepthMeters(texB, uv - vec2f(s1.x, 0.0), dDims, invMin, invSpan),
-    prepDepthMeters(texB, uv + vec2f(s1.x, 0.0), dDims, invMin, invSpan),
-    prepDepthMeters(texB, uv - vec2f(0.0, s1.y), dDims, invMin, invSpan),
-    prepDepthMeters(texB, uv + vec2f(0.0, s1.y), dDims, invMin, invSpan)
-  );
-  let n1 = prepEdgeNormal(uv, p0, z0, s1, zCard1, texSize, invFPx, vec3f(0.0, 0.0, -1.0));
-
   let zCard2 = vec4f(
     prepDepthMeters(texB, uv - vec2f(s2.x, 0.0), dDims, invMin, invSpan),
     prepDepthMeters(texB, uv + vec2f(s2.x, 0.0), dDims, invMin, invSpan),
     prepDepthMeters(texB, uv - vec2f(0.0, s2.y), dDims, invMin, invSpan),
     prepDepthMeters(texB, uv + vec2f(0.0, s2.y), dDims, invMin, invSpan)
   );
-  let n2 = prepEdgeNormal(uv, p0, z0, s2, zCard2, texSize, invFPx, n1);
-  let maxJump = max(max(abs(zCard2.y - z0), abs(zCard2.x - z0)), max(abs(zCard2.w - z0), abs(zCard2.z - z0))) / max(0.35, z0);
-  let wideWeight = 0.55 * (1.0 - smoothstep(0.14, 0.42, maxJump));
-  var n = normalize(mix(n1, n2, wideWeight));
-  if (n.z > 0.0) { n = -n; }
+
+  var n = vec3f(0.0, 0.0, -1.0);
+  if (p.params.x > 0.5) {
+    let raw = textureSampleLevel(texC, prepSampler, uv, 0.0).rgb;
+    let decoded = vec3f(raw.x * 2.0 - 1.0, raw.y * 2.0 - 1.0, -max(0.001, raw.z));
+    let nLen = length(decoded);
+    n = select(vec3f(0.0, 0.0, -1.0), decoded / nLen, nLen > 1e-5);
+  } else {
+    let p0 = prepUnproject(uv, z0, texSize, invFPx);
+    let s1 = vec2f(1.8) / texSize;
+    let zCard1 = vec4f(
+      prepDepthMeters(texB, uv - vec2f(s1.x, 0.0), dDims, invMin, invSpan),
+      prepDepthMeters(texB, uv + vec2f(s1.x, 0.0), dDims, invMin, invSpan),
+      prepDepthMeters(texB, uv - vec2f(0.0, s1.y), dDims, invMin, invSpan),
+      prepDepthMeters(texB, uv + vec2f(0.0, s1.y), dDims, invMin, invSpan)
+    );
+    let n1 = prepEdgeNormal(uv, p0, z0, s1, zCard1, texSize, invFPx, vec3f(0.0, 0.0, -1.0));
+    let n2 = prepEdgeNormal(uv, p0, z0, s2, zCard2, texSize, invFPx, n1);
+    let maxJump = max(max(abs(zCard2.y - z0), abs(zCard2.x - z0)), max(abs(zCard2.w - z0), abs(zCard2.z - z0))) / max(0.35, z0);
+    let wideWeight = 0.55 * (1.0 - smoothstep(0.14, 0.42, maxJump));
+    n = normalize(mix(n1, n2, wideWeight));
+    if (n.z > 0.0) { n = -n; }
+  }
 
   // 8-direction local curvature AO (reuses the 4 cardinal outer taps + 4 diagonal taps).
   let stepUv = vec2f(4.0) / max(vec2f(64.0), texSize);

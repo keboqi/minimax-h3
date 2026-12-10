@@ -509,6 +509,7 @@ export function paintEffectPreview(canvas, image, effects, seconds, duration, op
     const atmoId = ATMO_IDS[atmospheres[0]] || 0;
     const lightId = LIGHT_IDS[lights[0]] || 0;
     const depthImage = readyDepthImage(options.depthUrl);
+    const normalImage = readyNormalImage(options.normalUrl);
     const pointer = options.pointer || null;
     const explicit3d = Boolean(effects?.includes?.("look_3d") || effects?.includes?.("dolly_focus"));
     const hasDepthCam = Boolean(
@@ -537,6 +538,7 @@ export function paintEffectPreview(canvas, image, effects, seconds, duration, op
         cueElapsed: t,
         depthImage,
         depthMeta: resolvedDepthMeta,
+        normalImage,
         regionAssets: attachRegionAssets(options.regions),
         rackActive: Boolean(effects?.includes?.("rack_focus") || effects?.includes?.("dolly_focus")),
         pointer,
@@ -560,6 +562,7 @@ const paintedOverlays = new WeakSet();
 const dissolveCanvases = new WeakMap();
 const maskImages = new Map();
 const depthImages = new Map();
+const normalImages = new Map();
 const stackBuffers = new WeakMap();
 
 const layerMaskUrls = (layer) => layer.mask_urls?.length ? layer.mask_urls : (layer.mask_url ? [layer.mask_url] : []);
@@ -569,6 +572,7 @@ const readyPoolImage = (pool, url) => {
   return image?.complete && image.naturalWidth > 0 ? image : null;
 };
 const readyDepthImage = (url) => readyPoolImage(depthImages, url);
+const readyNormalImage = (url) => readyPoolImage(normalImages, url);
 
 const MAX_CACHED_IMAGES = 48;
 const layerAssetMemo = new WeakMap();
@@ -649,6 +653,10 @@ export function preloadEffectDepths(shots) {
   return preloadImagePool(depthImages, (shots || []).map((shot) => shot?.depth_url), { swallowErrors: true });
 }
 
+export function preloadEffectNormals(shots) {
+  return preloadImagePool(normalImages, (shots || []).map((shot) => shot?.normal_url), { swallowErrors: true });
+}
+
 export function preloadEffectMasks(shots) {
   return preloadImagePool(maskImages, (shots || []).flatMap((shot) => (shot?.effect_layers || []).flatMap(layerMaskUrls)), { swallowErrors: true });
 }
@@ -714,6 +722,21 @@ export async function paintDepthVisualization(canvas, depthUrl) {
   const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
   colorizeDepthRgba(frame.data);
   ctx.putImageData(frame, 0, 0);
+  return true;
+}
+
+/** Paint a shot's view-space RGB8 normal PNG onto ``canvas`` as an inspectable normal overlay. */
+export async function paintNormalVisualization(canvas, normalUrl) {
+  if (!canvas || !normalUrl) return false;
+  await preloadEffectNormals([{ normal_url: normalUrl }]);
+  const img = normalImages.get(normalUrl)?.image;
+  if (!img?.naturalWidth || !img?.naturalHeight) return false;
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext?.("2d");
+  if (!ctx) return false;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0);
   return true;
 }
 
@@ -808,6 +831,8 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   const cueT = Math.max(0, scene?.cueElapsed ?? t);
   const depthImage = readyDepthImage(scene?.depthUrl);
   const backDepthImage = fading ? readyDepthImage(scene?.backDepthUrl) : null;
+  const normalImage = readyNormalImage(scene?.normalUrl);
+  const backNormalImage = fading ? readyNormalImage(scene?.backNormalUrl) : null;
 
   if (scene?.layers || (fading && scene?.backLayers)) {
     paintedOverlays.add(canvas);
@@ -821,6 +846,8 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
       cueElapsed: cueT,
       depthImage,
       backDepthImage,
+      normalImage,
+      backNormalImage,
       regionAssets: attachRegionAssets(scene?.regions),
       backRegionAssets: fading ? attachRegionAssets(scene?.backRegions) : null,
       layers: attachLayerAssets(scene?.layers ?? fullFrame(effects)),
@@ -870,6 +897,8 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     backLightId,
     depthImage,
     backDepthImage,
+    normalImage,
+    backNormalImage,
     regionAssets: attachRegionAssets(scene?.regions),
     backRegionAssets: fading ? attachRegionAssets(scene?.backRegions) : null,
     rackActive: Boolean(effects?.includes?.("rack_focus") || effects?.includes?.("dolly_focus")),

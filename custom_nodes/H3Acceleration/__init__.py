@@ -4224,6 +4224,141 @@ class H3EstimateDepthPro2:
         return {"ui": {"depth_maps": results}}
 
 
+_MOGE2_NORMAL_LOCK = threading.Lock()
+_MOGE2_NORMAL_MODEL_CACHE: dict[str, tuple[str, object]] = {}
+
+
+def _encode_moge2_normal_artifacts(normal_np, mask_np, preset: str):
+    """Encode MoGe-2 view-space OpenCV normals into an RGB8 PNG matching WebGPU sampleNormalAo."""
+    import numpy as np
+    from PIL import Image
+
+    arr = np.asarray(normal_np, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"Expected (H, W, 3) normal map, got {arr.shape}")
+    height, width = int(arr.shape[0]), int(arr.shape[1])
+
+    finite = np.isfinite(arr).all(axis=-1)
+    norms = np.linalg.norm(np.where(finite[..., None], arr, 0.0), axis=-1)
+    valid = finite & (norms > 1e-4)
+    if mask_np is not None:
+        mask_arr = np.asarray(mask_np)
+        if mask_arr.shape[:2] == (height, width):
+            valid = valid & (mask_arr.astype(bool))
+
+    safe_norms = np.where(valid, norms, 1.0)[..., None]
+    unit = np.where(valid[..., None], arr / safe_norms, np.array([0.0, 0.0, -1.0], dtype=np.float32))
+    # Keep normals in the camera-facing hemisphere (nz <= 0 in OpenCV camera space) to match fsBakeNormalAo.
+    backfacing = unit[..., 2] > 0.0
+    unit = np.where(backfacing[..., None], -unit, unit)
+
+    r_ch = np.rint(np.clip(unit[..., 0] * 0.5 + 0.5, 0.0, 1.0) * 255.0).astype(np.uint8)
+    g_ch = np.rint(np.clip(unit[..., 1] * 0.5 + 0.5, 0.0, 1.0) * 255.0).astype(np.uint8)
+    b_ch = np.rint(np.clip(-unit[..., 2], 0.0, 1.0) * 255.0).astype(np.uint8)
+    png_image = Image.fromarray(np.stack((r_ch, g_ch, b_ch), axis=-1), mode="RGB")
+
+    valid_fraction = float(valid.mean()) if height * width > 0 else 0.0
+    meta = {
+        "preset": str(preset),
+        "width": width,
+        "height": height,
+        "encoding": "view_opencv_hemisphere",
+        "valid_fraction": round(valid_fraction, 4),
+    }
+    return png_image, meta
+
+
+class H3EstimateMoGe2Normal:
+    """Estimate view-space surface normal maps for Soundstage stills using MoGe-2."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "preset": (["moge2-vitl"],),
+                "model_name": ("STRING", {"default": "moge2_vitl_normal.pt"}),
+                "filename_prefix": ("STRING", {"default": "h3/soundstage_normal/normal"}),
+            }
+        }
+
+    RETURN_TYPES = ()
+    FUNCTION = "estimate"
+    OUTPUT_NODE = True
+    CATEGORY = "H3/Effects"
+
+    @staticmethod
+    def _resolve_weight(name: str) -> str:
+        base_dir = os.path.realpath(os.path.join(folder_paths.models_dir, "moge_2"))
+        clean = os.path.basename(str(name or "").strip())
+        if not clean:
+            raise ValueError("MoGe-2 checkpoint filename must not be empty.")
+        resolved = os.path.realpath(os.path.join(base_dir, clean))
+        if os.path.commonpath((base_dir, resolved)) != base_dir or not os.path.isfile(resolved):
+            raise FileNotFoundError(f"Missing MoGe-2 checkpoint: {resolved}")
+        return resolved
+
+    @staticmethod
+    def _load_model(preset: str, model_path: str):
+        from moge.model.v2 import MoGeModel
+
+        key = f"{preset}|{model_path}"
+        with _MOGE2_NORMAL_LOCK:
+            cached = _MOGE2_NORMAL_MODEL_CACHE.get("entry")
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            _MOGE2_NORMAL_MODEL_CACHE.clear()
+            model = MoGeModel.from_pretrained(model_path)
+            model.eval()
+            _MOGE2_NORMAL_MODEL_CACHE["entry"] = (key, model)
+            return model
+
+    def estimate(self, image, preset, model_name, filename_prefix):
+        model_path = self._resolve_weight(model_name)
+        device = comfy.model_management.get_torch_device()
+        model = self._load_model(preset, model_path)
+
+        results = []
+        full_output_folder, filename, counter, subfolder, _prefix = folder_paths.get_save_image_path(
+            str(filename_prefix), folder_paths.get_output_directory(), int(image.shape[2]), int(image.shape[1])
+        )
+        os.makedirs(full_output_folder, exist_ok=True)
+        use_fp16 = device.type == "cuda"
+        with _MOGE2_NORMAL_LOCK:
+            try:
+                if device.type != "cpu":
+                    memory = comfy.model_management.module_size(model) + comfy.model_management.minimum_inference_memory()
+                    comfy.model_management.free_memory(memory, device)
+                model = model.to(device).eval()
+                batch_chw = image[..., :3].detach().clamp(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
+                with torch.no_grad():
+                    for index in range(batch_chw.shape[0]):
+                        comfy.model_management.throw_exception_if_processing_interrupted()
+                        tensor = batch_chw[index].to(device=device, dtype=torch.float32)
+                        prediction = model.infer(tensor, use_fp16=use_fp16)
+                        normal_t = prediction.get("normal")
+                        if normal_t is None:
+                            raise RuntimeError("MoGe-2 checkpoint produced no surface normal head output.")
+                        normal_np = normal_t.detach().float().cpu().numpy()
+                        mask_t = prediction.get("mask")
+                        mask_np = mask_t.detach().cpu().numpy() if mask_t is not None else None
+                        png_img, meta = _encode_moge2_normal_artifacts(normal_np, mask_np, preset)
+                        out_name = f"{filename}_{counter + index:05}_.png"
+                        png_img.save(os.path.join(full_output_folder, out_name), format="PNG", compress_level=6)
+                        results.append({
+                            "filename": out_name,
+                            "subfolder": subfolder,
+                            "type": "output",
+                            "meta": meta,
+                        })
+            finally:
+                try:
+                    model.to("cpu")
+                finally:
+                    comfy.model_management.soft_empty_cache()
+        return {"ui": {"normal_maps": results}}
+
+
 NODE_CLASS_MAPPINGS = {
     "H3ContinuationPrefix": H3ContinuationPrefix,
     "H3SaveAVLatent": H3SaveAVLatent,
@@ -4261,6 +4396,7 @@ NODE_CLASS_MAPPINGS = {
     "H3SaveVideoNVENC": H3SaveVideoNVENC,
     "H3SaveDetectedMasks": H3SaveDetectedMasks,
     "H3EstimateDepthPro2": H3EstimateDepthPro2,
+    "H3EstimateMoGe2Normal": H3EstimateMoGe2Normal,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -4290,6 +4426,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "H3SaveVideoNVENC": "MiniMax H3 Save Video (Auto H.264)",
     "H3SaveDetectedMasks": "H3 Save Detected Masks",
     "H3EstimateDepthPro2": "Soundstage Estimate Depth Pro 2",
+    "H3EstimateMoGe2Normal": "Soundstage Estimate MoGe-2 Normal",
     "H3LipSyncMask": "MiniMax H3 Lip Sync Latent Mask",
     "H3LowerFaceMask": "MiniMax H3 Lower-Face Mouth Mask",
     "H3LipSyncPrepareCrop": "MiniMax H3 Lip Sync Prepare Crop",

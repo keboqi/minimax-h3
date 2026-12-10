@@ -129,6 +129,8 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
       depthMeta,
       backDepthUrl: fading ? (background.depth_url || null) : null,
       backDepthMeta,
+      normalUrl: shot.normal_url || null,
+      backNormalUrl: fading ? (background.normal_url || null) : null,
       pointer,
     });
   }

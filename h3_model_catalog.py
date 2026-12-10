@@ -218,6 +218,13 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         expected_sha256="8f567d1c97ff916137288668f6bd306ce2094da2e2b852b0e4539dbb139c8c86",
         revision="622659d44a2002cf9ae4333f2569afa938290d9a",
     ),
+    "soundstage_moge2_vitl_normal": ModelSpec(
+        "Ruicheng/moge-2-vitl-normal", "moge_2", "model.pt",
+        "MoGe-2 Large Surface Normal · Soundstage",
+        local_filename="moge2_vitl_normal.pt",
+        expected_sha256="280741fd09bc3f403ccff9967784c2a391b52d2c0742ae3efdb21d9f90cc1a01",
+        revision="cb0e8bbd6b1e243589717c78e750b1ba4c093acf",
+    ),
     "face_yolov8m": ModelSpec(
         "Bingsu/adetailer", "ultralytics/bbox", "face_yolov8m.pt",
         "ADetailer · YOLOv8m face detector",
@@ -1594,6 +1601,15 @@ SOUNDSTAGE_DEPTH_MODEL_LABELS = {
 }
 SOUNDSTAGE_DEPTH_FOCAL_KEY = "soundstage_depthpro2_focal"
 DEFAULT_SOUNDSTAGE_DEPTH_MODEL = "depthpro2-s"
+SOUNDSTAGE_NORMAL_MODEL_OFF = "off"
+SOUNDSTAGE_NORMAL_MODEL_KEYS = {
+    "moge2-vitl": "soundstage_moge2_vitl_normal",
+}
+SOUNDSTAGE_NORMAL_MODEL_LABELS = {
+    SOUNDSTAGE_NORMAL_MODEL_OFF: "Off (derive from depth)",
+    "moge2-vitl": "MoGe-2 Large (~1.3 GB, best quality)",
+}
+DEFAULT_SOUNDSTAGE_NORMAL_MODEL = "moge2-vitl"
 TURBO_FUSION_MODEL_KEYS = (
     "turbo_fusion_4step_full_lora",
     "turbo_fusion_8step_full_lora",
@@ -1607,6 +1623,7 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     "soundstage_sam31",
     *SOUNDSTAGE_DEPTH_MODEL_KEYS.values(),
     SOUNDSTAGE_DEPTH_FOCAL_KEY,
+    *SOUNDSTAGE_NORMAL_MODEL_KEYS.values(),
     "remake_swap_lora",
     "remake_edit_lora",
     *FLUX3_MODEL_KEYS,

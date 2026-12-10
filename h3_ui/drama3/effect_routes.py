@@ -17,7 +17,7 @@ from h3_gpu import is_cpu_only
 
 from ..job_bindings import owned_generation
 from ..page_runs import guarded
-from . import effect_depth, effect_regions, effects_pass, visuals
+from . import effect_depth, effect_normal, effect_regions, effects_pass, visuals
 from .page_common import PageRun, file_response, found, not_found, run_job, timeline_payload, writer_service
 from .page_store import editing
 from .project_visuals import planning_mix
@@ -49,7 +49,8 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
         plan = plan_payload(name, saved, float(mix.get("duration") or 0), record, mix.get("voices", {}),
                             root, audio, settings)
         items = effects_pass.inventory(audio, root, plan["rows"], plan["subjects"], data,
-                                       speech=shot_speech_cues(mix), depth_model=settings["depth_model"])
+                                       speech=shot_speech_cues(mix), depth_model=settings["depth_model"],
+                                       normal_model=settings["normal_model"])
         if not items:
             raise H3Error("Draw the shots before enhancing their effects.")
         return (
@@ -113,6 +114,14 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
             return []
         return effect_depth.missing_stills(folder, [item["image"] for item in target_items], depth_model)
 
+    def missing_normal_for(folder, target_items, normal_model):
+        if not effect_normal.is_enabled(normal_model):
+            return []
+        get_services = getattr(export.deps, "generation_services", None)
+        if not callable(get_services) or get_services() is None:
+            return []
+        return effect_normal.missing_stills(folder, [item["image"] for item in target_items], normal_model)
+
     @app.post(f"{api}/project/video/effects/segment", include_in_schema=False)
     @guarded
     def segment_effects(name: str, request: Request, body: dict = Body(default={})):
@@ -120,10 +129,12 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
             raise H3Error("Open Sound Stage on the GPU server to run SAM 3.1.")
         folder, items, _, settings, _ = effect_context(name)
         depth_model = settings["depth_model"]
+        normal_model = settings["normal_model"]
         target_items = [find_effect_shot(items, body)] if body.get("shot_id") else items
         pending = {(item["image"], tuple(item["labels"])) for item in target_items if item["regions"] is None}
         depth_images = missing_depth_for(folder, target_items, depth_model)
-        if not pending and not depth_images:
+        normal_images = missing_normal_for(folder, target_items, normal_model)
+        if not pending and not depth_images and not normal_images:
             return {**payload(owner_of(request), name), "message": "Shot regions are already available."}
         owner, session = owner_of(request), session_of(request)
         runtime = export.deps.runtime_config()
@@ -152,6 +163,14 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                         folder, depth_images, depth_model, services, runtime, on_progress=on_depth_progress
                     )
                     yield run.status
+                if normal_images:
+                    def on_normal_progress(index, total):
+                        run.status = f"Estimating normals for shot {index}/{total} with MoGe-2…"
+
+                    effect_normal.ensure_stills_normal(
+                        folder, normal_images, normal_model, services, runtime, on_progress=on_normal_progress
+                    )
+                    yield run.status
 
             run_visual_job(run, owner, session, generate)
             if pending and len(failures) == len(pending):
@@ -160,10 +179,15 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                 run.status = f"Processed {len(pending) - len(failures)} shots."
                 if failures:
                     run.status += f" {len(failures)} failed and can be retried."
-            else:
+            elif depth_images:
                 run.status = "Depth maps ready for visual effects."
+            else:
+                run.status = "Normal maps ready for visual effects."
 
-        status = "Preparing SAM 3.1…" if pending else "Estimating shot depth with Depth Pro 2…"
+        status = (
+            "Preparing SAM 3.1…" if pending
+            else ("Estimating shot depth with Depth Pro 2…" if depth_images else "Estimating shot normals with MoGe-2…")
+        )
         return start_effect_job(request, name, SEGMENT, status, work)
 
     def current_prompt(name, include_manual, editing_data=None):
@@ -397,7 +421,8 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                 try:
                     need_sam = cur_item["regions"] is None
                     need_depth = missing_depth_for(cur_folder, [cur_item], cur_settings["depth_model"])
-                    if need_sam or need_depth:
+                    need_normal = missing_normal_for(cur_folder, [cur_item], cur_settings["normal_model"])
+                    if need_sam or need_depth or need_normal:
                         def prep_visuals():
                             services = export.deps.generation_services()
                             if need_sam:
@@ -410,6 +435,12 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                                 run.status = f"Estimating depth for shot {cur_item['index'] + 1} with Depth Pro 2…"
                                 effect_depth.ensure_stills_depth(
                                     cur_folder, need_depth, cur_settings["depth_model"], services, runtime
+                                )
+                                yield run.status
+                            if need_normal:
+                                run.status = f"Estimating normals for shot {cur_item['index'] + 1} with MoGe-2…"
+                                effect_normal.ensure_stills_normal(
+                                    cur_folder, need_normal, cur_settings["normal_model"], services, runtime
                                 )
                                 yield run.status
 
@@ -672,4 +703,11 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
         return serve_sidecar_png(
             name, file, request, effect_depth.DEPTH_FOLDER,
             r"([\w-]+\.(?:jpg|jpeg|png))\.[0-9a-f]{16}\.depth\.png",
+        )
+
+    @app.get(f"{api}/video/effect-normal", include_in_schema=False)
+    def effect_normal_map(name: str, file: str, request: Request):
+        return serve_sidecar_png(
+            name, file, request, effect_normal.NORMAL_FOLDER,
+            r"([\w-]+\.(?:jpg|jpeg|png))\.[0-9a-f]{16}\.normal\.png",
         )

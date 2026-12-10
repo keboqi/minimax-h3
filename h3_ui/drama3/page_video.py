@@ -29,7 +29,13 @@ from h3_app.errors import H3Error
 from h3_app.hosted_image import API_IMAGE_ENGINES
 from h3_app.provenance import read_snapshot
 from h3_gpu import is_cpu_only
-from h3_models import DEFAULT_SOUNDSTAGE_DEPTH_MODEL, SOUNDSTAGE_DEPTH_MODEL_KEYS, SOUNDSTAGE_DEPTH_MODEL_LABELS
+from h3_models import (
+    DEFAULT_SOUNDSTAGE_DEPTH_MODEL,
+    DEFAULT_SOUNDSTAGE_NORMAL_MODEL,
+    SOUNDSTAGE_DEPTH_MODEL_KEYS,
+    SOUNDSTAGE_DEPTH_MODEL_LABELS,
+    SOUNDSTAGE_NORMAL_MODEL_LABELS,
+)
 
 from ..job_bindings import owned_generation
 from ..page_runs import Runs, guarded
@@ -40,18 +46,18 @@ from .page_common import (PageRun, apply_fields, file_response, found, not_found
 from .page_music import applied_music, mixed_audio, music_mix_id
 from .page_store import editing, project_lock
 from .stage_video import latest_export
-from . import effect_depth, effects_pass, visuals
+from . import effect_depth, effect_normal, effects_pass, visuals
 from .project_visuals import planning_mix, save_project_plan
 
-VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_style": str, "video_limit": int,
-                "video_continuity": bool, "video_orientation": str, "video_subtitles": bool,
+VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_normal_model": str, "video_style": str,
+                "video_limit": int, "video_continuity": bool, "video_orientation": str, "video_subtitles": bool,
                 "video_subtitle_size": int, "video_effects": bool,
                 "video_effects_override_reduced_motion": bool, "video_export_resolution": str}
 LIMITS = (1, 64)
 # The subtitles' size on the video, in percent of their usual size: lowest, highest, step.
 SUBTITLE_SIZES = (50, 200, 10)
 VIDEO_RANGES = {"video_limit": LIMITS, "video_subtitle_size": SUBTITLE_SIZES}
-PLAN, DRAW, SAVE, PREVIEW, DEPTH = "plan", "draw", "save", "preview", "depth"
+PLAN, DRAW, SAVE, PREVIEW, DEPTH, NORMAL = "plan", "draw", "save", "preview", "depth", "normal"
 VideoRun = PageRun
 
 
@@ -84,6 +90,7 @@ def video_settings(data: dict, engines: list) -> dict:
     from h3_app.drama3.visuals import resolution_of
     limit = int(data.get("video_limit") or 16)
     return {"engine": engine, "depth_model": effect_depth.normalize_depth_model(data.get("video_depth_model")),
+            "normal_model": effect_normal.normalize_normal_model(data.get("video_normal_model")),
             "style": style, "preset": visuals.preset_for(style), "limit": limit,
             "orientation": visuals.orientation_of(data.get("video_orientation")),
             "export_resolution": resolution_of(data.get("video_export_resolution")),
@@ -245,9 +252,11 @@ def stills_payload(
     *,
     folder=None,
     depth_model: str | None = None,
+    normal_model: str | None = None,
     style_preset: str | None = None,
     timeline: dict | None = None,
     depth_names=None,
+    normal_names=None,
 ) -> dict | None:
     """The stills the page slides along the mix: each image's time and the seconds it dissolves in."""
     if not record:
@@ -304,6 +313,19 @@ def stills_payload(
                 focus_cues = _shot_focus_cues(shot, enhanced, timeline)
                 if focus_cues:
                     shot["focus_cues"] = focus_cues
+            if effect_normal.is_enabled(normal_model):
+                normal_png = None
+                if enhanced and enhanced["image"] == item["image"]:
+                    normal_png = enhanced.get("normal_file")
+                else:
+                    normal_entry = effect_normal.read_normal(
+                        folder, item["image"], normal_model, dir_names=normal_names
+                    )
+                    if normal_entry is not None:
+                        normal_png = normal_entry["png"]
+                if normal_png:
+                    shot["normal_file"] = normal_png
+                    shot["normal_url"] = effect_normal.normal_url(name, normal_png)
         shots.append(shot)
     return {"revision": record["revision"], "shots": shots,
             "orientation": visuals.orientation_of(record.get("orientation"))}
@@ -399,6 +421,7 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
     scene = None
     enhancement = None
     depth_missing = 0
+    normal_missing = 0
     if result or data.get("visual_plan"):
         try:
             audio, mix_settings = planning_mix(name, data, result, export, store=store, result_snapshot=result_snapshot)
@@ -406,7 +429,7 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
             # A cleared script must remain editable even when it still has an old plan.
             return {**settings, "timing_pending": not bool(result),
                     "plan": {**plan, "saved": bool(data.get("visual_plan")), "error": str(exc)},
-                    "stills": None, "latest": None, "previews": {}, "depth_missing": 0}
+                    "stills": None, "latest": None, "previews": {}, "depth_missing": 0, "normal_missing": 0}
         timing_error = mix_settings.get("visual_timing_error")
         saved = visuals.read_plan(audio)
         current = saved if saved is not None and visuals.plan_satisfies_limit(saved, settings["limit"]) else None
@@ -422,12 +445,14 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
             plan.update(rows=[], subjects=[], counts={}, error=timing_error)
         items = effects_pass.inventory(audio, root, plan["rows"], plan["subjects"], data,
                                        speech=shot_speech_cues(mix_settings) if plan["rows"] else (),
-                                       depth_model=settings["depth_model"])
+                                       depth_model=settings["depth_model"],
+                                       normal_model=settings["normal_model"])
         mix_timeline = timeline_payload(mix_settings) if (items or record) else None
         sounds = mix_timeline["sounds"] if (items and mix_timeline) else []
         enhancement = effects_pass.public_pass(name, items, sounds, data)
         folder = visuals.stills_dir(audio, root)
         depth_names = None
+        normal_names = None
         if record:
             from h3_app.drama3.effect_cache import dir_file_names
 
@@ -447,12 +472,30 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
                     known_depth_files=known_depth_files,
                 )
             )
+            if effect_normal.is_enabled(settings["normal_model"]):
+                normal_names = dir_file_names(folder / effect_normal.NORMAL_FOLDER)
+                known_normal_files = {
+                    item["image"]: item["normal_file"]
+                    for item in items
+                    if item.get("image") and item.get("normal_file")
+                }
+                normal_missing = len(
+                    effect_normal.missing_stills(
+                        folder,
+                        images,
+                        settings["normal_model"],
+                        normal_names=normal_names,
+                        known_normal_files=known_normal_files,
+                    )
+                )
         stills = stills_payload(name, record, plan["rows"], items,
                                 folder=folder,
                                 depth_model=settings["depth_model"],
+                                normal_model=settings["normal_model"],
                                 style_preset=settings["preset"],
                                 timeline=mix_timeline,
-                                depth_names=depth_names)
+                                depth_names=depth_names,
+                                normal_names=normal_names)
         scene = effect_scene(stills, mix_settings)
         video = project_export(audio, data)
         if video is not None:
@@ -467,6 +510,7 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
                 for preset, file in visuals.preview_images(root, settings["engine"]).items()}
     return {**settings, **({"timing_pending": True} if not result else {}), "plan": plan, "stills": stills,
             "latest": latest, "previews": previews, "depth_missing": depth_missing,
+            "normal_missing": normal_missing,
             "effects_revision": scene.revision if scene else None,
             "effect_enhancement": enhancement}
 
@@ -481,6 +525,9 @@ def boot_payload(engines: list) -> dict:
             "depth_models": [{"id": key, "label": SOUNDSTAGE_DEPTH_MODEL_LABELS[key]}
                              for key in SOUNDSTAGE_DEPTH_MODEL_KEYS],
             "default_depth_model": DEFAULT_SOUNDSTAGE_DEPTH_MODEL,
+            "normal_models": [{"id": key, "label": label}
+                              for key, label in SOUNDSTAGE_NORMAL_MODEL_LABELS.items()],
+            "default_normal_model": DEFAULT_SOUNDSTAGE_NORMAL_MODEL,
             "effect_presets": EFFECT_PRESETS,
             "enhancement_presets": effect_enhancement.CATALOG,
             "enhancement_max_layers": effect_enhancement.MAX_LAYERS,
@@ -561,6 +608,49 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             run.status = previous_status
         return count
 
+    def ensure_normal_for_mix(run, owner, session, audio, normal_model):
+        if not has_gpu() or run.stop_requested or not effect_normal.is_enabled(normal_model):
+            return 0
+        get_services = getattr(export.deps, "generation_services", None)
+        services = get_services() if callable(get_services) else None
+        if services is None:
+            return 0
+        runtime = export.deps.runtime_config()
+        record = visuals.read_stills(audio, runtime.output_dir)
+        if not record:
+            return 0
+        folder = visuals.stills_dir(audio, runtime.output_dir)
+        images = [item["image"] for item in record["shots"] if item.get("image")]
+        missing = effect_normal.missing_stills(folder, images, normal_model)
+        if not missing:
+            return 0
+        previous_status = run.status
+        count = 0
+
+        def generate_normal():
+            nonlocal count
+
+            def on_progress(index, total):
+                run.status = f"Estimating normals for shot {index}/{total} with MoGe-2…"
+
+            count = effect_normal.ensure_stills_normal(
+                folder, missing, normal_model, services, runtime, on_progress=on_progress
+            )
+            yield run.status
+
+        callback = owned_generation(generate_normal, "drama3_visuals")
+        for _ in run_job(run, owner, session, "drama3_visuals", [], callback):
+            pass
+        if count and run.kind != SAVE:
+            if run.kind == NORMAL:
+                run.status = f"Normal maps ready ({count})."
+            else:
+                run.status = f"{previous_status} Normal maps ready ({count})." if previous_status else f"Normal maps ready ({count})."
+            run.revision += 1
+        elif previous_status:
+            run.status = previous_status
+        return count
+
     def produce(run, owner, name, session, body):
         """Auto's illustration step, sharing its run, cancellation and GPU job identity."""
         _, audio, mix_settings, settings = mix_of(name, strict=True)
@@ -595,12 +685,14 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         current = video_payload(name, project(name)[0], str(audio), export, store=store)
         if current["plan"]["rows"] and not any(current["plan"]["counts"].get(k) for k in ("changed", "todo")):
             ensure_depth_for_mix(run, owner, session, audio, settings["depth_model"])
+            ensure_normal_for_mix(run, owner, session, audio, settings["normal_model"])
             return
         run.stage, run.status, run.job_id = "illustrate", "Drawing illustrations…", None
         values = [audio.name, settings["engine"], settings["style"], settings["limit"], settings["continuity"],
                   settings["orientation"], json.dumps("missing"), *export.values(owner)]
         drawing_job(export, run, owner, session, export.generate, visuals.VIDEO_INPUT_NAMES, values)
         ensure_depth_for_mix(run, owner, session, audio, settings["depth_model"])
+        ensure_normal_for_mix(run, owner, session, audio, settings["normal_model"])
 
     runs = VideoRuns(produce, busy=busy, lock=admission_lock,
                      blocked=lambda run: blocked(run.owner, run.storyboard_id) if blocked else None,
@@ -619,12 +711,13 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             apply_fields(data, body, VIDEO_FIELDS, VIDEO_RANGES,
                          choices={"video_engine": [key for _, key in export.engines],
                                   "video_depth_model": list(SOUNDSTAGE_DEPTH_MODEL_KEYS),
+                                  "video_normal_model": list(SOUNDSTAGE_NORMAL_MODEL_LABELS),
                                   "video_orientation": list(visuals.ORIENTATIONS),
                                   "video_export_resolution": list(EXPORT_RESOLUTIONS)})
         return payload(owner_of(request), name)
 
     def start_drawing(request: Request, owner: str, name: str, kind: str, generate, input_names, values,
-                      *, depth_context=None):
+                      *, depth_context=None, normal_context=None):
         """Run ``generate`` on the GPU job path as the mix's ``kind`` run, following its status."""
         session = session_of(request)
         def work(run):
@@ -632,6 +725,9 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             if depth_context is not None and not run.stop_requested:
                 audio_path, depth_model = depth_context
                 ensure_depth_for_mix(run, owner, session, audio_path, depth_model)
+            if normal_context is not None and not run.stop_requested:
+                audio_path, normal_model = normal_context
+                ensure_normal_for_mix(run, owner, session, audio_path, normal_model)
 
         run = VideoRun(owner, name, kind)
         run.status = "Waiting for image generation…"
@@ -776,7 +872,8 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         generate = (partial(export.generate, mix=(audio, _mix_settings))
                     if settings["engine"] in API_IMAGE_ENGINES else export.generate)
         return start_drawing(request, owner, name, DRAW, generate, visuals.VIDEO_INPUT_NAMES, values,
-                             depth_context=(audio, settings["depth_model"]))
+                             depth_context=(audio, settings["depth_model"]),
+                             normal_context=(audio, settings["normal_model"]))
 
     @app.post(f"{api}/project/video/preview", include_in_schema=False)
     @guarded
@@ -836,6 +933,42 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             runs.start(run, work)
         return {"video_run": run.public(None)}
 
+    @app.post(f"{api}/project/video/normal", include_in_schema=False)
+    @guarded
+    def generate_normal(name: str, request: Request):
+        """Estimate missing MoGe-2 surface normal maps for the mix's drawn stills using the selected Normal model."""
+        if not has_gpu():
+            raise H3Error("Open Sound Stage on the GPU server to estimate normals.")
+        get_services = getattr(export.deps, "generation_services", None)
+        if not callable(get_services) or get_services() is None:
+            raise H3Error("Normal estimation isn't available here.")
+        owner = owner_of(request)
+        session = session_of(request)
+        root = export.deps.runtime_config().output_dir
+        with runs.lock:
+            check_available(owner, name)
+            _, result, _, settings = mix_of(name)
+            if not effect_normal.is_enabled(settings["normal_model"]):
+                raise H3Error("Choose a normal model before generating surface normal maps.")
+            record = visuals.read_stills(result, root)
+            if record is None or not record.get("shots"):
+                raise H3Error("Draw the shots first: normals are estimated from the drawn images.")
+            folder = visuals.stills_dir(result, root)
+            images = [item["image"] for item in record["shots"] if item.get("image")]
+            missing = effect_normal.missing_stills(folder, images, settings["normal_model"])
+            if not missing:
+                return {**payload(owner, name), "message": "Every drawn shot already has normals for this model."}
+            run = VideoRun(owner, name, NORMAL)
+            run.status = "Estimating shot normals with MoGe-2…"
+
+            def work(run):
+                count = ensure_normal_for_mix(run, owner, session, result, settings["normal_model"])
+                if not count and not run.stop_requested:
+                    run.status = "Every drawn shot already has normals for this model."
+
+            runs.start(run, work)
+        return {"video_run": run.public(None)}
+
     @app.get(f"{api}/video/preview", include_in_schema=False)
     def preview_file(engine: str, file: str, request: Request):
         """A kept style preview; only files the model's previews record names."""
@@ -866,11 +999,13 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                 result, root, current_plan["rows"], current_plan["subjects"], data,
                 speech=shot_speech_cues(mix_settings) if current_plan["rows"] else (),
                 depth_model=settings["depth_model"],
+                normal_model=settings["normal_model"],
             )
             mix_timeline = timeline_payload(mix_settings)
             return effect_scene(
                 stills_payload(name, record, current_plan["rows"], items,
                                folder=folder, depth_model=settings["depth_model"],
+                               normal_model=settings["normal_model"],
                                style_preset=settings["preset"], timeline=mix_timeline),
                 mix_settings,
             )
@@ -878,8 +1013,9 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         def work(run):
             current_scene = scene
             if has_gpu() and current_scene is not None and plan is not None:
-                added = ensure_depth_for_mix(run, owner, session, result, settings["depth_model"])
-                if added > 0:
+                added_depth = ensure_depth_for_mix(run, owner, session, result, settings["depth_model"])
+                added_normal = ensure_normal_for_mix(run, owner, session, result, settings["normal_model"])
+                if added_depth > 0 or added_normal > 0:
                     current_scene = build_scene(plan)
             options = {}
             soundtrack = applied_music(data)

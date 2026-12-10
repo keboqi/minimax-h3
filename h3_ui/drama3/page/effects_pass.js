@@ -1,4 +1,4 @@
-import {clearEffectPreview, paintDepthVisualization, preloadEffectDepths, preloadEffectMasks, preloadRegionMasks} from "./effects.js";
+import {clearEffectPreview, paintDepthVisualization, paintNormalVisualization, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
 import {EFFECT_CATEGORIES, openEffectPresetPopup} from "./effects_picker.js";
 import {paintStage, showStageStills, stageFrame, stageLayers, stageTimeline} from "./stage.js";
 import {clientPointToImageUv, createStageInteractor, formatDepthLabel} from "./stage_interact.js";
@@ -219,7 +219,7 @@ function setAccentColor(set, colors, catalog) {
 export function createEffectsPass({state, $, h, call, copy, writer, interrupt, busy}) {
   let project, selected, mode, draftSets, pasted = "", includeManual = false;
   let shotDirection = "", shotPasted = "", appliedProposalId = null, beforeProposalSets = null, showBeforeProposal = false;
-  let before = false, refine, frameTime = 0, showSegments = false, showDepth = false, previewParallax = false, previewLightProbe = false, playFrame = null;
+  let before = false, refine, frameTime = 0, showSegments = false, showDepth = false, showNormal = false, previewParallax = false, previewLightProbe = false, playFrame = null;
   let previewInteractor = null;
   const cloneSets = (sets) => (sets || []).map((set) => ({
     ...set,
@@ -308,6 +308,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     frameTime = 0;
     showSegments = false;
     showDepth = false;
+    showNormal = false;
     previewParallax = false;
     previewLightProbe = false;
     if (!dialog().open) dialog().showModal();
@@ -415,7 +416,9 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     const stillShot = stillOf(shot);
     const depthUrl = stillShot?.depth_url ?? null;
     const depthMeta = stillShot?.depth_meta ?? null;
+    const normalUrl = stillShot?.normal_url ?? null;
     const depthOverlay = depthUrl ? h("canvas", {class: "pass-depth-overlay", "aria-hidden": "true"}) : null;
+    const normalOverlay = normalUrl ? h("canvas", {class: "pass-normal-overlay", "aria-hidden": "true"}) : null;
     const hud = h("span", {class: "stage-interact-hud pass-preview-hud", "aria-live": "off", hidden: true});
     const focusPin = h("span", {class: "stage-focus-pin", "aria-hidden": "true", hidden: true});
     const duration = Math.max(0.05, row.end - row.start);
@@ -427,7 +430,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       regions: shot.regions || [],
       focus_cues: stillShot?.focus_cues,
       depth_url: depthUrl,
-      depth_meta: depthMeta}], sounds);
+      depth_meta: depthMeta,
+      normal_url: normalUrl}], sounds);
     const layers = {back, front, overlay};
     let draggingPin = false;
 
@@ -481,14 +485,16 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       class: `video-stage pass-preview ${orientation === "portrait" ? "portrait" : ""}${activeRegion ? " has-focus-region" : ""}`,
       "data-show-segments": String(showSegments),
       "data-show-depth": String(Boolean(showDepth && depthUrl)),
+      "data-show-normal": String(Boolean(showNormal && normalUrl)),
       onclick: (event) => {
         if (draggingPin) return;
         if (event.shiftKey && previewInteractor) {
           previewInteractor.pullFocusAt(event.clientX, event.clientY);
         }
       },
-    }, back, front, overlay, depthOverlay, ...segOverlays, focusPin, hud, ...anchorPins);
+    }, back, front, overlay, depthOverlay, normalOverlay, ...segOverlays, focusPin, hud, ...anchorPins);
     if (showDepth && depthOverlay) paintDepthVisualization(depthOverlay, depthUrl);
+    if (showNormal && normalOverlay) paintNormalVisualization(normalOverlay, normalUrl);
 
     let lastHoverRegionId = null;
     let lastHudText = "";
@@ -582,6 +588,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       preloadEffectMasks([view]),
       preloadRegionMasks(shot.regions || []),
       preloadEffectDepths([view]),
+      preloadEffectNormals([view]),
     ]).then(paint, paint);
     return h("div", {class: "pass-preview-wrap"}, stage,
       h("div", {class: "effect-timeline"}, playBtn, slider, timeReadout));
@@ -1176,6 +1183,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       : flatLayers;
     const countEffects = flatLayers.length;
     const hasDepth = Boolean(stillOf(shot)?.depth_url);
+    const hasNormal = Boolean(stillOf(shot)?.normal_url);
     return [
       h("div", {class: "effects-picker-body pass-edit-grid"},
         h("section", {class: "effect-preview", "aria-label": "Layer preview"},
@@ -1191,8 +1199,11 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
                 onclick: () => { previewLightProbe = !previewLightProbe; render(true); }},
               previewLightProbe ? "3D Light: On" : "3D Light") : null,
               hasDepth ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(showDepth),
-                onclick: () => { showDepth = !showDepth; render(true); }},
+                onclick: () => { showDepth = !showDepth; if (showDepth) showNormal = false; render(true); }},
               showDepth ? "Hide depth" : "Show depth") : null,
+              hasNormal ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(showNormal),
+                onclick: () => { showNormal = !showNormal; if (showNormal) showDepth = false; render(true); }},
+              showNormal ? "Hide normals" : "Show normals") : null,
               shot.regions.length ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(showSegments),
                 onclick: () => { showSegments = !showSegments; render(true); }},
               showSegments ? `Hide segments (${shot.regions.length})` : `Show segments (${shot.regions.length})`) : null)),

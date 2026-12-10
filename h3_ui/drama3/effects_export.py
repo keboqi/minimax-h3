@@ -12,6 +12,7 @@ from h3_app.drama3.visuals import FPS
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled, check_cancelled
 from .effect_depth import DEPTH_FOLDER
+from .effect_normal import NORMAL_FOLDER
 from .effect_regions import MASK_FOLDER
 
 PAGE = Path(__file__).with_name("page").resolve()
@@ -38,7 +39,7 @@ class EffectScene:
 
     @property
     def revision(self):
-        shots = [{key: value for key, value in shot.items() if key not in ("url", "depth_url", "regions")} for shot in self.shots]
+        shots = [{key: value for key, value in shot.items() if key not in ("url", "depth_url", "normal_url", "regions")} for shot in self.shots]
         data = [shots, self.sounds, _renderer_revision()]
         return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
@@ -105,6 +106,7 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
     images_by_url = {url: image for image, url in urls.items()}
     masks_by_url = {}
     depths_by_url = {}
+    normals_by_url = {}
     timeline = []
     for shot, image in zip(shots, images, strict=True):
         entry = {**shot, "url": urls[image]}
@@ -125,6 +127,12 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
             entry["depth_url"] = depth_url
         else:
             entry.pop("depth_url", None)
+        if normal_file := shot.get("normal_file"):
+            normal_url = f"/normal/{normal_file}"
+            normals_by_url[normal_url] = image_parent / NORMAL_FOLDER / normal_file
+            entry["normal_url"] = normal_url
+        else:
+            entry.pop("normal_url", None)
         if "effect_layers" in shot:
             entry["effect_layers"] = []
             for layer in shot["effect_layers"]:
@@ -163,6 +171,11 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
         elif depth := depths_by_url.get(path):
             if depth.is_file():
                 route.fulfill(path=depth, content_type="image/png")
+            else:
+                route.abort()
+        elif normal := normals_by_url.get(path):
+            if normal.is_file():
+                route.fulfill(path=normal, content_type="image/png")
             else:
                 route.abort()
         else:

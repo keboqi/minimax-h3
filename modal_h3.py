@@ -164,6 +164,10 @@ from h3_sources import (  # noqa: E402
     VIDEO_DEPTH_REPO,
     DEPTH_PRO2_REF,
     DEPTH_PRO2_REPO,
+    MOGE_REF,
+    MOGE_REPO,
+    UTILS3D_MOGE_REF,
+    UTILS3D_MOGE_REPO,
     CODECOPSD_REF,
     CODECOPSD_REPO,
 )
@@ -733,6 +737,8 @@ def build(revision: str) -> None:
     _run(
         "uv", "pip", "install", "--system", "--upgrade", "--no-deps",
         f"git+{DEPTH_PRO2_REPO}@{DEPTH_PRO2_REF}",
+        f"git+{UTILS3D_MOGE_REPO}@{UTILS3D_MOGE_REF}",
+        f"git+{MOGE_REPO}@{MOGE_REF}",
     )
     controlnet_import = subprocess.run(
         [

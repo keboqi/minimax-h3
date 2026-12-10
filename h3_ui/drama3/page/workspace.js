@@ -243,6 +243,8 @@ export function startWorkspace() {
   const drawPreviews = (presets = "missing") => videoCall("/project/video/preview", {presets});
   /** Estimate missing depth maps for drawn stills with the selected depth model. */
   const generateDepth = () => videoCall("/project/video/depth", {});
+  /** Estimate missing MoGe-2 surface normal maps for drawn stills with the selected normal model. */
+  const generateNormal = () => videoCall("/project/video/normal", {});
 
   /** Change the plan (a shot's prompt or transition, or how a subject looks); drawn shots it touches show as changed. */
   function editPlan(path, body) {
@@ -1906,6 +1908,7 @@ export function startWorkspace() {
     drawImages,
     drawPreviews,
     generateDepth,
+    generateNormal,
     interruptVideo,
     copyPlannerPrompt,
     applyPlannerReply,

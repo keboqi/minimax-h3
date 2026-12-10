@@ -1590,6 +1590,7 @@ def selftest() -> None:
         "soundstage_sam31",
         *SOUNDSTAGE_DEPTH_MODEL_KEYS.values(),
         SOUNDSTAGE_DEPTH_FOCAL_KEY,
+        *SOUNDSTAGE_NORMAL_MODEL_KEYS.values(),
         "remake_swap_lora",
         "remake_edit_lora",
         "video_vae_trt_encoder",
@@ -1853,6 +1854,11 @@ def selftest() -> None:
     assert SOUNDSTAGE_DEPTH_FOCAL_KEY in LAZY_OPTIONAL_MODEL_KEYS
     for key in SOUNDSTAGE_DEPTH_MODEL_KEYS.values():
         assert MODEL_SPECS[key].folder == "depth_pro_2"
+        assert key in LAZY_OPTIONAL_MODEL_KEYS
+    assert DEFAULT_SOUNDSTAGE_NORMAL_MODEL == "moge2-vitl"
+    assert SOUNDSTAGE_NORMAL_MODEL_OFF in SOUNDSTAGE_NORMAL_MODEL_LABELS
+    for key in SOUNDSTAGE_NORMAL_MODEL_KEYS.values():
+        assert MODEL_SPECS[key].folder == "moge_2"
         assert key in LAZY_OPTIONAL_MODEL_KEYS
     print("h3_models selftest OK")
 

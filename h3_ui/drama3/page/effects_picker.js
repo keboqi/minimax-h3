@@ -1,4 +1,4 @@
-import {clearEffectPreview, paintDepthVisualization, paintEffectPreview, preloadEffectDepths, preloadRegionMasks} from "./effects.js";
+import {clearEffectPreview, paintDepthVisualization, paintEffectPreview, preloadEffectDepths, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
 import {createStageInteractor} from "./stage_interact.js";
 
 const CATEGORIES = [
@@ -111,7 +111,7 @@ function buildEffectCard(h, {
   h("span", {class: "muted small"}, preset.description));
 }
 
-export function openEffectsPicker({h, dialog, row, orientation, presets, depthUrl = null, depthMeta = null, regions = null, openEnhanceEditor = null, save, restoreFocus}) {
+export function openEffectsPicker({h, dialog, row, orientation, presets, depthUrl = null, depthMeta = null, normalUrl = null, regions = null, openEnhanceEditor = null, save, restoreFocus}) {
   const initial = row.effects || [];
   const selected = new Map(initial.map((id) => [presets[id]?.kind, id]));
   const choices = Object.entries(presets);
@@ -200,6 +200,7 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
     url: row.image || "",
     depth_url: depthUrl,
     depth_meta: depthMeta,
+    normal_url: normalUrl,
     regions,
   });
   const pickerInteractor = depthUrl ? createStageInteractor({
@@ -225,6 +226,7 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
         shotIndex: row.index,
         depthUrl,
         depthMeta,
+        normalUrl,
         regions,
         pointer: interaction?.pointer || null,
         parallax: interaction?.parallax ?? previewParallax,
@@ -460,9 +462,10 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
     motion?.removeEventListener("change", updateMotion);
     restoreFocus();
   };
-  if (depthUrl || regions?.length) {
+  if (depthUrl || normalUrl || regions?.length) {
     const loads = [];
     if (depthUrl) loads.push(preloadEffectDepths([{depth_url: depthUrl}]));
+    if (normalUrl) loads.push(preloadEffectNormals([{normal_url: normalUrl}]));
     if (regions?.length) loads.push(preloadRegionMasks(regions));
     Promise.all(loads).then(() => {
       if (dialog.open && sourceReady && source.value === "shot") setTime(Number(scrubber.value));

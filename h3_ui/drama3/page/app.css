@@ -891,10 +891,13 @@ button.link { padding: 0; border: 0; background: none; color: var(--accent); fon
 .pass-preview-wrap .pass-preview { width: 100%; max-height: none; }
 .pass-preview-wrap .pass-preview.portrait { width: min(100%, 280px); margin: 0 auto; }
 .pass-preview-toggles { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.pass-depth-overlay { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
+.pass-depth-overlay,
+.pass-normal-overlay { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
   opacity: 0; pointer-events: none; transition: opacity .15s ease; }
 .video-stage[data-show-depth="true"] .pass-depth-overlay,
-.effect-preview-frame[data-show-depth="true"] .pass-depth-overlay { opacity: .92; }
+.effect-preview-frame[data-show-depth="true"] .pass-depth-overlay,
+.video-stage[data-show-normal="true"] .pass-normal-overlay,
+.effect-preview-frame[data-show-normal="true"] .pass-normal-overlay { opacity: .92; }
 .pass-seg-overlay { position: absolute; inset: 0; width: 100%; height: 100%;
   background-color: var(--seg-color, var(--accent)); opacity: 0; pointer-events: none;
   -webkit-mask-image: var(--seg-mask); mask-image: var(--seg-mask);

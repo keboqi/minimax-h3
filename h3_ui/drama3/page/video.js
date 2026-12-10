@@ -1,4 +1,4 @@
-import {effectsEnabled, effectTrack, lastAtOrBefore, preloadEffectDepths, preloadEffectMasks, preloadRegionMasks, warmUpcomingShot} from "./effects.js";
+import {effectsEnabled, effectTrack, lastAtOrBefore, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks, warmUpcomingShot} from "./effects.js";
 import {openEffectsPicker} from "./effects_picker.js";
 import {createEffectsPass, layerRegionIds, maskCssUrl} from "./effects_pass.js";
 import {readPref, writePref} from "./layout.js";
@@ -10,7 +10,7 @@ const startOf = (shot) => shot.start;
 
 // The Illustrate step: the shot plan and its characters and places, drawn into stills that slide
 // along the mix in the shared player. Save to Media renders them as a video from the player.
-export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, show, toneColor, speakerTone, getPlayer, setPlayer}) {
+export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, generateNormal, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, show, toneColor, speakerTone, getPlayer, setPlayer}) {
   const isApiEngine = (id) => Boolean(state.boot.video?.engines?.some((e) => e.id === id && e.api) || id === "gpt_image");
   const canDraw = () => Boolean(state.boot.gpu || isApiEngine(state.project?.video?.engine));
   const STATUS = {drawn: ["Drawn", "status-drawn"], changed: ["Changed", "status-changed"], todo: ["Not drawn", "status-todo"]};
@@ -64,7 +64,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
                      title: "This video is in Media too."}, "Download video");
     }
     const resLabel = video.export_resolution || "720p";
-    return h("button", {type: "button", class: "btn btn-small", id: "video-file", disabled: saving || videoRunning("draw") || videoRunning("depth"),
+    return h("button", {type: "button", class: "btn btn-small", id: "video-file", disabled: saving || videoRunning("draw") || videoRunning("depth") || videoRunning("normal"),
                         title: `Render a ${resLabel} video with the mix from these images, with the selected visual effects and subtitles, and add it to Media`,
                         onclick: () => saveVideoToMedia(includeEffects)}, saving ? "Saving to Media…" : "Save to Media");
   }
@@ -277,6 +277,9 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
       }
       if (relevant.some((shot) => shot.depth_url)) {
         assetLoads.push(preloadEffectDepths(relevant));
+      }
+      if (relevant.some((shot) => shot.normal_url)) {
+        assetLoads.push(preloadEffectNormals(relevant));
       }
       if (assetLoads.length) {
         Promise.all(assetLoads).then(sync, sync);
@@ -505,6 +508,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
             openEffectsPicker({h, dialog: $("effects-dialog"), row, orientation: video.orientation, presets,
               depthUrl: stillShot?.depth_url ?? null,
               depthMeta: stillShot?.depth_meta ?? null,
+              normalUrl: stillShot?.normal_url ?? null,
               regions: stillShot?.regions ?? null,
               openEnhanceEditor: enhancement ? () => effectPass.open(enhancement) : null,
               save: (effects) => editShot({index: row.index, effects}),
@@ -617,10 +621,13 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     const busy = videoRunning();
     const drawing = videoRunning("preview");
     const estimatingDepth = videoRunning("depth");
-    const dialogRunning = drawing || estimatingDepth;
+    const estimatingNormal = videoRunning("normal");
+    const dialogRunning = drawing || estimatingDepth || estimatingNormal;
     const previews = video.previews || {};
     const missing = Object.keys(boot.styles).filter((name) => !previews[name]).length;
     const depthMissing = Number(video.depth_missing || 0);
+    const normalMissing = Number(video.normal_missing || 0);
+    const normalModel = video.normal_model || boot.default_normal_model || "off";
     const rows = rowsOf();
     const status = dialogRunning ? state.videoRun.status : busy ? "Wait for the current planning, drawing or saving to finish." :
       "Style and frame apply when drawing, to the same shot plan; Minimum shots applies when planning.";
@@ -658,6 +665,26 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
               depthMissing
                 ? `${plural(depthMissing, "drawn shot")} missing depth for this model. Switching models lets you regenerate depth without redrawing.`
                 : "Depth Pro 2 runs automatically after drawing to enhance focus, parallax, atmosphere, and lighting.")) : null,
+          boot.normal_models?.length ? h("div", {class: "field"},
+            h("label", {class: "label", for: "video-normal-model"}, "Normal model"),
+            h("div", {class: "depth-row"},
+              h("select", {id: "video-normal-model", disabled: busy, onchange: (event) => saveVideo({video_normal_model: event.target.value})},
+                boot.normal_models.map((item) => h("option", {value: item.id, selected: item.id === normalModel}, item.label))),
+              normalModel !== "off" && (normalMissing || estimatingNormal) ? h("button", {
+                type: "button",
+                class: "btn btn-small",
+                disabled: busy || !state.boot.gpu,
+                title: state.boot.gpu
+                  ? `Estimate surface normals for ${plural(normalMissing, "drawn shot")} missing normals for this model`
+                  : "Open Soundstage in Studio to estimate surface normals.",
+                onclick: () => generateNormal?.(),
+              }, estimatingNormal ? "Estimating normals…" : `Generate missing normals (${normalMissing})`) : null),
+            h("span", {class: "muted small"},
+              normalModel === "off"
+                ? "Optional: when off, WebGPU derives surface normals from the depth map."
+                : normalMissing
+                  ? `${plural(normalMissing, "drawn shot")} missing surface normals. Generate once per shot without redrawing.`
+                  : "MoGe-2 surface normals sharpen 3D relighting, reflections, rain wetness, and cast shadows.")) : null,
           h("div", {class: "field"}, h("span", {class: "label"}, "Frame"),
             h("div", {class: "seg", role: "group", "aria-label": "Frame"}, Object.entries(FRAMES).map(([id, label]) => h("button", {
               type: "button", "aria-pressed": String(video.orientation === id), disabled: busy,
@@ -768,13 +795,14 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     drawButton.disabled = busy || !canDraw();
     drawButton.title = canDraw() ? "Draw the shots not drawn from their current prompt; the others keep their images" : NO_GPU;
     drawButton.textContent = `Draw ${plural(needs, "shot")}`;
-    stop.hidden = !["draw", "preview", "depth", "segment_effects", "enhance_effects", "refine_effect_mask"].some(videoRunning);
+    stop.hidden = !["draw", "preview", "depth", "normal", "segment_effects", "enhance_effects", "refine_effect_mask"].some(videoRunning);
     if (busy) {
       title.textContent = {
         plan: "Planning shots…",
         draw: "Drawing…",
         preview: "Drawing style previews…",
         depth: "Estimating depth…",
+        normal: "Estimating surface normals…",
         segment_effects: "Segmenting shots…",
         enhance_effects: "Enhancing visual effects…",
         refine_effect_mask: "Updating segment mask…",
@@ -787,6 +815,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
         save: "Saving stopped",
         preview: "Style previews stopped",
         depth: "Depth estimation stopped",
+        normal: "Normal estimation stopped",
         segment_effects: "Segmentation stopped",
         enhance_effects: "Effects enhancement stopped",
         refine_effect_mask: "Mask update stopped",
