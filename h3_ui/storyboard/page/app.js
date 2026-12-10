@@ -33,7 +33,7 @@
     editingCast: null, confirmVersionAction: null, pendingMove: null, storage: null,
     previousPrompts: new Map(), dragSceneId: null, dragInsertAfter: false, deletingTake: null, addingTake: false,
     manualTakeFit: "resize",
-    includeOutdated: true, showSubtitles: true, burnSubtitles: false, subtitlesOpen: false,
+    includeOutdated: true, showSubtitles: true, burnSubtitles: false,
     showTranslation: true, exportTranslation: stored.get("h3-storyboard-translate-subtitles") === "true",
     subtitleLayout: "bilingual", subtitleSize: 100, subtitleKaraoke: true, subtitleBackdrop: true,
     hymtContext: stored.get("h3-storyboard-hymt-context") === "true",
@@ -208,17 +208,6 @@
     }
   };
 
-  const toggleSubtitleToolbar = (open) => {
-    state.subtitlesOpen = open;
-    const home = $("subtitle-toolbar-home");
-    if (home) home.hidden = !open;
-    const btn = $("toggle-subtitles");
-    if (btn) {
-      btn.setAttribute("aria-expanded", String(open));
-      btn.className = open ? "btn quiet sm" : "btn sm";
-    }
-  };
-
   const renderTopbar = () => {
     const panelButton = (name, label) => chip(label, state.panel === name, () => {
       state.panel = state.panel === name ? null : name;
@@ -389,55 +378,7 @@
     take.id === item.in_use && !take.missing && take.subtitles)).filter(Boolean);
   const bulkTranslationKey = (boardId, language) => JSON.stringify([boardId, language]);
 
-  const renderSubtitleControls = (take) => {
-    const language = subtitleLanguage();
-    if ($("subtitle-language").value !== language) $("subtitle-language").value = language;
-    const boardId = state.board.id;
-    const available = take?.subtitles && !take.missing;
-    const saved = available && savedTranslation(take, language);
-    const pending = available && pendingTranslations.has(translationKey(boardId, take, language));
-    const captioned = subtitleTakes();
-    const ready = captioned.filter((item) => savedTranslation(item, language)).length;
-    const missing = captioned.length - ready;
-    const bulk = bulkTranslations.get(bulkTranslationKey(boardId, language));
-
-    const subtitles = $("show-subtitles");
-    subtitles.checked = state.showSubtitles;
-    subtitles.disabled = !available && !captioned.length;
-    const show = $("show-translation");
-    show.disabled = !state.showSubtitles || (!saved && !ready);
-    show.checked = Boolean(saved || ready) && state.showTranslation;
-
-    const sceneAction = $("translate-scene");
-    sceneAction.disabled = !available || Boolean(pending);
-    sceneAction.textContent = pending ? "Translating this take…" : saved ? "Regenerate this take" : "Translate this take";
-    const boardAction = $("translate-board");
-    boardAction.disabled = !captioned.length || Boolean(bulk?.running);
-    boardAction.textContent = missing ? `Translate missing takes (${missing})`
-      : captioned.length ? "Regenerate all translations" : "Translate missing takes";
-
-    const exportTranslation = $("export-translation");
-    exportTranslation.disabled = !captioned.length || Boolean(state.run?.active);
-    exportTranslation.checked = state.exportTranslation;
-    const burn = $("burn-subtitles");
-    burn.disabled = exportTranslation.disabled;
-    burn.checked = state.burnSubtitles;
-
-    const status = $("subtitle-status");
-    const number = scene().number;
-    const selected = !available ? "No subtitles" : pending ? "Subtitles available, translating…"
-      : saved ? "Subtitles available, translation ready" : "Subtitles available, translation missing";
-    const text = [
-      `Scene ${number} · ${selected}`,
-      captioned.length ? `${ready} of ${captioned.length} current takes translated` : "",
-      bulk?.running && `Processing translations (${bulk.done}/${bulk.total} finished)`,
-      bulk?.error,
-    ].filter(Boolean).join("  ·  ");
-    if (status.textContent !== text) status.textContent = text;
-  };
-
   const updatePreviewSubtitles = (video, take) => {
-    renderSubtitleControls(take);
     const src = take?.missing ? null : take?.subtitles || null;
     const translated = state.showTranslation && src && savedTranslation(take, subtitleLanguage());
     if (video) setSubtitleTrack(video, translated || src, state.showSubtitles);
@@ -448,6 +389,7 @@
     if (state.showSubtitles === visible) return;
     state.showSubtitles = visible;
     renderPreview();
+    if (state.panel === "subtitles") renderInspector();
   };
 
   const translateScene = async () => {
@@ -457,12 +399,14 @@
     const force = Boolean(savedTranslation(take, options.language));
     const pending = requestTakeTranslation(boardId, take, options, force);
     renderPreview();
+    if (state.panel === "subtitles") renderInspector();
     const track = await act(() => pending);
     if (track && !force && state.board?.id === boardId && shownTake()?.id === take.id
         && subtitleLanguage() === options.language) {
       state.showTranslation = true;
       renderPreview();
     }
+    if (state.board?.id === boardId && state.panel === "subtitles") renderInspector();
   };
 
   const translateBoard = async () => {
@@ -481,7 +425,10 @@
     bulkTranslations.set(key, progress);
     state.showTranslation = true;
     const refresh = () => {
-      if (state.board?.id === boardId && !$("editor").hidden) renderPreview();
+      if (state.board?.id === boardId && !$("editor").hidden) {
+        renderPreview();
+        if (state.panel === "subtitles") renderInspector();
+      }
     };
     refresh();
     const translateNext = async () => {
@@ -885,57 +832,15 @@
   const renderTakes = () => {
     const item = scene();
     if (item.kind === "media") {
-      const busy = Boolean(state.run?.active);
       const shown = shownTake();
       const statusText = item.state === "done"
         ? "Prepared: fitted to the storyboard, as it will play in the full video."
         : item.takes.length
           ? "In, Out, Fit or the storyboard size changed since it was prepared. Press Prepare again in the inspector."
           : "Choose a video, adjust In / Out and Fit, then press Prepare clip in the inspector.";
-      const row = [h("span", {className: "small muted"}, statusText)];
-      if (shown?.subtitle_error) row.push(h("span", {className: "small muted"}, shown.subtitle_error));
-      const choices = [];
-      if (shown && !shown.missing) {
-        if (state.boot?.gpu) {
-          choices.push(busy && state.run?.kind === "subtitles"
-            ? button("Interrupt subtitles", interrupt, "btn danger sm")
-            : button(
-              shown.subtitle_analyzed ? "Re-transcribe subtitles" : "Transcribe subtitles",
-              () => startSubtitles(true, {sceneId: item.id, takeId: shown.id}),
-              "btn sm",
-              {
-                id: "transcribe-media-scene",
-                disabled: busy,
-                title: "Transcribe and word-align speech from this clip's audio on GPU",
-              },
-            ));
-        }
-        if (shown.subtitles) {
-          const language = subtitleLanguage();
-          const saved = savedTranslation(shown, language);
-          const pending = pendingTranslations.has(translationKey(state.board.id, shown, language));
-          choices.push(button(
-            pending ? "Translating subtitles…" : saved ? "Re-translate subtitles" : "Translate subtitles",
-            translateScene,
-            "btn sm",
-            {
-              id: "translate-media-scene",
-              disabled: busy || pending,
-              title: `Translate this clip's subtitles to ${language}`,
-            },
-          ));
-        }
-        choices.push(button("Subtitle Studio →", () => {
-          state.panel = "subtitles";
-          renderTopbar();
-          renderInspector();
-        }, "btn sm quiet", {id: "media-subtitle-studio", title: "Inspect, edit, and translate this clip's subtitles"}));
-      }
-      $("take-row").replaceChildren(
-        choices.length
-          ? h("div", {className: "take-detail"}, row, h("div", {className: "grow"}), choices)
-          : row[0],
-      );
+      const notes = [h("span", {className: "small muted"}, statusText)];
+      if (shown?.subtitle_error) notes.push(h("span", {className: "small muted"}, shown.subtitle_error));
+      $("take-row").replaceChildren(...notes);
       $("take-confirm").replaceChildren();
       $("take-review").replaceChildren();
       state.takeReviewKey = null;
@@ -1695,20 +1600,6 @@
     else if (card.right > viewport.right) strip.scrollLeft += card.right - viewport.right;
   };
 
-  const subtitleAlignmentSummary = () => {
-    const activeTakes = scenes()
-      .map((item) => (item.takes || []).find((take) => take.id === item.in_use && !take.missing))
-      .filter(Boolean);
-    const needsAlign = (take) => {
-      if (take.subtitle_error) return true;
-      if (typeof take.subtitle_analyzed === "boolean") return !take.subtitle_analyzed;
-      return take.subtitle_source !== "aligned" && take.subtitle_source !== "manual";
-    };
-    const pending = activeTakes.filter(needsAlign).length;
-    const failed = activeTakes.filter((take) => Boolean(take.subtitle_error)).length;
-    return {total: activeTakes.length, pending, aligned: activeTakes.length - pending, failed};
-  };
-
   const renderStripActions = () => {
     const run = state.run;
     const busy = run?.active;
@@ -1750,32 +1641,9 @@
         disabled: Boolean(state.batchScoreBusy) || boardScores.unscored === 0,
         title: "Score every unscored in-use generated take across this storyboard with Gemini Decision",
       }),
-      button("Subtitles", () => toggleSubtitleToolbar(!state.subtitlesOpen), state.subtitlesOpen ? "btn quiet sm" : "btn sm", {
-        id: "toggle-subtitles", "aria-controls": "subtitle-toolbar", "aria-expanded": String(state.subtitlesOpen),
-      }),
     );
-    if (state.boot.gpu) {
-      const align = subtitleAlignmentSummary();
-      const forceAlign = align.total > 0 && align.pending === 0;
-      const alignLabel = align.total === 0
-        ? "Generate word-aligned subtitles"
-        : forceAlign
-          ? "Regenerate word-aligned subtitles"
-          : align.aligned > 0
-            ? `Generate missing subtitles (${align.pending})`
-            : `Generate word-aligned subtitles (${align.pending})`;
-      const alignTitle = align.total === 0
-        ? "Generate or prepare at least one scene to transcribe and time audio subtitles"
-        : forceAlign
-          ? `All ${align.total} in-use take(s) have word-aligned subtitles. Click to regenerate.`
-          : `${align.aligned} of ${align.total} in-use take(s) aligned${align.failed ? ` (${align.failed} failed)` : ""}. Click to align remaining.`;
-      actions.push(busy && run.kind === "subtitles"
-        ? button("Interrupt subtitles", interrupt, "btn danger sm")
-        : button(alignLabel, () => startSubtitles(forceAlign), forceAlign ? "btn sm" : "btn sm", {
-          id: "generate-subtitles",
-          disabled: busy || align.total === 0,
-          title: alignTitle,
-        }));
+    if (busy && run.kind === "subtitles") {
+      actions.push(button("Interrupt subtitles", interrupt, "btn danger sm"));
     }
     actions.push(
       h("span", {className: "strip-sep", "aria-hidden": "true"}),
@@ -1789,20 +1657,11 @@
       actions.push(h("div", {className: "run-status", role: "status", id: "run-status"}, run.status));
     }
     $("strip-actions").replaceChildren(...actions);
-    renderSubtitleControls(shownTake());
-  };
-
-  const placeSubtitleToolbar = (fullscreenPanel = null) => {
-    const home = $("subtitle-toolbar-home");
-    const toolbar = $("subtitle-toolbar");
-    if (fullscreenPanel) fullscreenPanel.querySelector(".full-video-head").after(toolbar);
-    else if (toolbar.parentElement !== home) home.append(toolbar);
   };
 
   const closeFullVideo = () => {
     const root = $("full-video");
     const videos = root.querySelectorAll("video");
-    placeSubtitleToolbar();
     refreshFullSubtitles = null;
     root.replaceChildren();
     videos.forEach(releaseVideo);
@@ -1950,13 +1809,35 @@
         ? document.exitFullscreen() : panel.requestFullscreen();
       change.catch(() => toast("Couldn't change fullscreen mode.", true));
     }, "btn sm");
+    const hasAnySubs = playlist.some((t) => t.subtitles);
+    const hasAnyTrans = playlist.some((t) => savedTranslation(t, subtitleLanguage()));
+    const fullShowSubs = hasAnySubs ? h("label", {className: "check-label small"},
+      h("input", {
+        type: "checkbox",
+        checked: state.showSubtitles,
+        onchange: (event) => syncSubtitleVisibility(event.target.checked),
+      }),
+      "Subtitles") : null;
+    const fullShowTrans = hasAnyTrans ? h("label", {className: "check-label small"},
+      h("input", {
+        type: "checkbox",
+        checked: state.showSubtitles && state.showTranslation,
+        disabled: !state.showSubtitles,
+        onchange: (event) => {
+          state.showTranslation = event.target.checked;
+          renderPreview();
+          if (state.panel === "subtitles") renderInspector();
+        },
+      }),
+      subtitleLanguage()) : null;
     const panel = h("div", {className: "full-video-panel", onfullscreenchange: () => {
       const expanded = document.fullscreenElement === panel;
       fullscreen.textContent = expanded ? "Exit fullscreen" : "Fullscreen";
-      if (panel.isConnected) placeSubtitleToolbar(expanded ? panel : null);
     }},
       h("div", {className: "full-video-head"},
         h("strong", {className: "small"}, "Full storyboard preview"), position, h("div", {className: "grow"}),
+        fullShowSubs,
+        fullShowTrans,
         button("Render seamless preview", joinPreview, "btn sm",
           {disabled: Boolean(state.run?.active), title: "Render a single joined MP4 preview with exact overlap blends and audio crossfades"}),
         document.fullscreenEnabled && fullscreen,
@@ -2026,10 +1907,7 @@
     if (event.defaultPrevented || $("editor").hidden || event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key === "Escape" && !$("library").open && !document.fullscreenElement) {
       const actions = $("scene-actions");
-      if (state.subtitlesOpen && event.target.closest("#subtitle-toolbar, #toggle-subtitles")) {
-        toggleSubtitleToolbar(false);
-        $("toggle-subtitles").focus();
-      } else if (state.panel) closePanel();
+      if (state.panel) closePanel();
       else if (actions?.open) {
         actions.open = false;
         actions.querySelector("summary").focus();
@@ -3507,7 +3385,6 @@
         if (state.boot) state.boot.llm = llm;
         if (state.panel === "settings" || state.panel === "subtitles") renderPanel();
       });
-      bindSubtitleControls();
       $("gpu-note").hidden = state.boot.gpu;
       state.auto = state.boot.auto ?? null;
       if (state.auto?.active) state.autoTimer = setTimeout(pollAuto, AUTO_POLL_MS);
@@ -3531,7 +3408,7 @@
   };
   const {
     castPanel, versionsPanel, autoSummary, autoPanel, writerSettings,
-    subtitleLanguage, subtitleTranslator, translationOptions, bindSubtitleControls,
+    subtitleLanguage, subtitleTranslator, translationOptions,
     subtitlesStudioPanel, writerForm, settingsPanel,
   } = globalThis.H3StoryboardPanels.createStoryboardPanels({
     state, h, $, button, chip, toast, stored, act, request, boardUrl,
@@ -3541,6 +3418,7 @@
     renderPreview, renderInspector, renderTopbar, translateScene, translateBoard,
     syncSubtitleVisibility, startAuto, stopAuto, resumeAuto, loadStorage,
     startSubtitles, interrupt, exportToMedia, shownTake, savedTranslation, matchResolution,
+    pendingTranslations, translationKey, bulkTranslations, bulkTranslationKey,
   });
 
   start();

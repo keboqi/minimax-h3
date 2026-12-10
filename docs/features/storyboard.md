@@ -123,32 +123,17 @@ the timeline to batch-score every unscored in-use take across the storyboard.
 ## Subtitles
 
 Dialogue and lyrics inside `<d>` tags in a take's prompt appear as optional subtitles
-with estimated timing. Use the player's subtitle control or **Show subtitles** below the
-timeline to change their visibility. The top bar's **Subtitles** button shows or hides the controls.
+with estimated timing. Open **Subtitles** in the top bar to open **Subtitle Studio** — the
+single workspace for transcribing, translating, editing, previewing, and exporting subtitles
+across all scenes (both generated takes and prepared **Video from Media** clips).
+
 In **Storyboard settings**, turn on **Automatically generate word-aligned subtitles after each take**
-to transcribe and time the generated audio as each take finishes. This setting is off by default.
-In Studio, **Generate word-aligned subtitles** analyzes the takes currently in use — including
-prepared **Video from Media** scenes and uploaded takes — even while the storyboard is incomplete.
-You can also transcribe an individual scene or clip directly from its preview bar or **Subtitle Studio**.
-It reuses completed analyses and can retry takes that had a problem. If speech can only be timed as whole lines, those lines are kept.
-
-The full storyboard preview uses the selected takes' subtitles. **Show subtitles** controls
-them across the entire preview. In the subtitle controls below the timeline, choose a
-target language and model. The default is **Gemma 4 26B A4B IT**, with **Gemma 4 31B IT** and
-**Gemini 3.5 Flash-Lite** also available. All three use the Gemini API key shared with Prompt
-writer. Leave the key blank to use the server's Gemini API key.
-
-**Show translation** adds a smaller, line-timed row under the original captions in either the
-scene take player or the full preview. **Translate this take** translates the take being
-previewed. **Translate missing takes** translates the current takes in storyboard order.
-**Translate on export** includes translations in **Export to Media**. These actions reuse
-translations saved for the same take and language, even after you select a
-different model. **Regenerate translation** replaces the saved translation using the selected
-model. If the original caption text changes, its translation is generated again.
-
-With **Burn in subtitles**, the export draws both rows into the picture when translation is
-enabled. Otherwise, a translated MP4 has separately selectable original and bilingual subtitle
-tracks with line timings. The MP4 player controls how embedded subtitles are styled.
+to transcribe and time audio as each take finishes (off by default). In Studio, **Subtitle Studio**
+lets you transcribe all scenes (**Transcribe all on GPU**) or a single scene (**Transcribe**),
+choose a target language and translator (**Hy-MT2 1.8B** local GPU, **Global LLM**, or **Gemini API**),
+toggle **Show subtitles** and **Show translation** for playback, edit cues and word timings, download
+full-story `.srt` / `.vtt` / `.ass` files, and configure soft SRT tracks or burned-in ASS captions
+for **Export MP4**. The full-video player also includes compact caption toggles in its header.
 
 ## Starting from a video
 
