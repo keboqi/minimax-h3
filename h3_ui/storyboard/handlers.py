@@ -604,18 +604,47 @@ class StoryboardHandlers(StoryboardApiHandlers):
         self.service.save_subtitles(owner, storyboard_id, take_id, lines, error=error)
         return error is None
 
-    def generate_subtitles(self, owner, storyboard_id, *, force: bool = False):
+    def generate_subtitles(self, owner, storyboard_id, *, force: bool = False,
+                           scene_id: str | None = None, take_id: str | None = None):
         board = self.service.load(owner, storyboard_id)
-        takes = [(index, take) for index, scene in enumerate(board["scenes"], 1)
-                 if not sb.is_media(scene) and (take := board["takes"].get(scene["in_use"]))
-                 and take.get("video") and Path(take["video"]).is_file()]
+        takes: list[tuple[int, str, dict[str, Any]]] = []
+        if scene_id is not None or take_id is not None:
+            if scene_id is not None:
+                index = self.service.scene_index(board, scene_id)
+                scene = board["scenes"][index]
+                target_take_id = take_id or scene.get("in_use")
+                if take_id is not None and take_id not in scene.get("takes", ()):
+                    raise H3Error("That take belongs to another scene.")
+                take = board["takes"].get(target_take_id) if target_take_id else None
+                if take is None or not take.get("video") or not Path(take["video"]).is_file():
+                    if sb.is_media(scene):
+                        raise H3Error("Prepare this video clip first to transcribe its subtitles.")
+                    raise H3Error("Generate or upload a take for this scene first.")
+                takes.append((index + 1, scene["id"], take))
+            else:
+                take = board["takes"].get(take_id)
+                if take is None or not take.get("video") or not Path(take["video"]).is_file():
+                    raise H3Error("This take's video isn't available on disk.")
+                owner_scene = next(
+                    ((i, s) for i, s in enumerate(board["scenes"], 1) if take_id in s.get("takes", ())),
+                    None,
+                )
+                number = owner_scene[0] if owner_scene else 1
+                sid = owner_scene[1]["id"] if owner_scene else take.get("scene", "")
+                takes.append((number, sid, take))
+        else:
+            takes = [(index, scene["id"], take) for index, scene in enumerate(board["scenes"], 1)
+                     if (take := board["takes"].get(scene["in_use"]))
+                     and take.get("video") and Path(take["video"]).is_file()]
         if not takes:
-            raise H3Error("Generate at least one scene to create audio subtitles.")
+            raise H3Error("Generate or prepare at least one scene to create audio subtitles.")
         pending = takes if force else [
-            (index, take) for index, take in takes if "subtitles" not in take or take.get("subtitle_error")
+            (index, sid, take) for index, sid, take in takes if "subtitles" not in take or take.get("subtitle_error")
         ]
         failed = []
-        for index, take in pending:
+        for index, sid, take in pending:
+            if sid:
+                self.running_scene[storyboard_id] = sid
             yield f"Scene {index} · Transcribing and timing subtitles", None
             if not self._subtitle_take(owner, storyboard_id, take["id"], take["video"]):
                 failed.append(str(index))
@@ -644,6 +673,18 @@ class StoryboardHandlers(StoryboardApiHandlers):
             if profile is not None:
                 raise H3Error("Choose a generated scene to use MiniMax H3 settings.")
             yield from self.prepare_scene(owner, storyboard_id, scene_id)
+            if self.services.free_gpu is not None:
+                refreshed = self.service.load(owner, storyboard_id)
+                prepared_scene = refreshed["scenes"][self.service.scene_index(refreshed, scene_id)]
+                prepared_take = refreshed["takes"].get(prepared_scene.get("in_use"))
+                if refreshed.get("auto_subtitles") and prepared_take and prepared_take.get("video"):
+                    from h3_app.dubbing import tools
+
+                    yield f"Scene {index + 1} · Transcribing and timing subtitles"
+                    try:
+                        self._subtitle_take(owner, storyboard_id, prepared_take["id"], prepared_take["video"])
+                    finally:
+                        tools.stop()
             return
         count = 1 if profile is not None else int(scene["takes_per_run"])
         base = int(scene["seed"])
@@ -763,6 +804,10 @@ class StoryboardHandlers(StoryboardApiHandlers):
         elif action == GENERATE_SUBTITLES:
             if self.services.free_gpu is None:
                 raise H3Error("Audio subtitles are generated on the GPU endpoint.")
-            yield from self.generate_subtitles(require_owner(request), storyboard_id, force=bool(selection))
+            force = bool(selection.get("force", False)) if isinstance(selection, dict) else bool(selection)
+            take_id = selection.get("take_id") if isinstance(selection, dict) else None
+            yield from self.generate_subtitles(
+                require_owner(request), storyboard_id, force=force, scene_id=scene_id, take_id=take_id,
+            )
         else:
             raise H3Error(f"Unknown storyboard action {action!r}.")

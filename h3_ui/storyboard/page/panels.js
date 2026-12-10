@@ -567,14 +567,13 @@
         return {label: "No captions", cls: ""};
       };
 
-      const generatedWithTake = inUseTakes.filter((x) => x.scene.kind !== "media" && x.take);
-      const pendingAlign = generatedWithTake.filter(({take}) => {
+      const pendingAlign = withTake.filter(({take}) => {
         if (take.subtitle_error) return true;
         if (typeof take.subtitle_analyzed === "boolean") return !take.subtitle_analyzed;
         return take.subtitle_source !== "aligned" && take.subtitle_source !== "manual";
       }).length;
-      const forceAlign = generatedWithTake.length > 0 && pendingAlign === 0;
-      const alignBtnLabel = generatedWithTake.length === 0
+      const forceAlign = withTake.length > 0 && pendingAlign === 0;
+      const alignBtnLabel = withTake.length === 0
         ? "Align audio on GPU"
         : forceAlign
           ? "Regenerate word-aligned subtitles"
@@ -588,7 +587,7 @@
               ? button("Interrupt audio alignment", interrupt, "btn danger sm")
               : button(alignBtnLabel, () => startSubtitles(forceAlign), forceAlign ? "btn sm" : "btn sm quiet", {
                 id: "studio-align-subtitles",
-                disabled: busy || !generatedWithTake.length,
+                disabled: busy || !withTake.length,
               }))
             : h("p", {className: "small muted"}, "Audio word-alignment runs on the GPU endpoint."),
           button(
@@ -625,7 +624,7 @@
             "aria-current": String(isCurrent),
             onclick: () => {
               state.sceneId = sc.id;
-              state.takeId = sc.in_use;
+              state.previewTake = null;
               state.subtitleCuesKey = null;
               renderInspector();
             },
@@ -689,26 +688,39 @@
       const previewCue = cues[previewIdx];
       const previewWordIdx = state.subtitlePreviewWordIdx ?? Math.floor((previewCue?.words?.length || 0) / 2);
       const activeSource = sourceBadge(activeTake && !activeTake.missing ? activeTake : null);
+      const isMediaScene = activeScene.kind === "media";
       const centerCol = h("div", {className: "sub-studio-col"},
         h("div", {className: "row"},
           h("h3", {}, `Scene ${String(activeScene.number).padStart(2, "0")} · ${activeScene.title}`),
           h("span", {className: `sub-pill ${activeSource.cls}`}, activeSource.label),
           h("div", {className: "grow"}),
+          state.boot.gpu
+            ? button(
+              activeTake?.subtitle_analyzed ? "Re-transcribe audio" : "Transcribe audio",
+              () => startSubtitles(true, {sceneId: activeScene.id, takeId: activeTake.id}),
+              "btn sm",
+              {
+                id: "studio-transcribe-take",
+                disabled: !activeTake || activeTake.missing || busy,
+                title: "Transcribe and word-align speech from this scene's audio on GPU",
+              },
+            )
+            : null,
           button("Re-translate take", async () => {
             await translateScene();
             state.subtitleCuesKey = null;
             if (state.panel === "subtitles") renderInspector();
           }, "btn sm", {disabled: !activeTake?.subtitles || activeTake.missing}),
-          button("Reset to prompt", async () => {
+          button(isMediaScene ? "Clear subtitles" : "Reset to prompt", async () => {
             if (!activeTake) return;
             const data = await act(() => request("DELETE", boardUrl(`/takes/${activeTake.id}/subtitles`)),
-              "Reset take subtitles to prompt estimate.");
+              isMediaScene ? "Cleared clip subtitles." : "Reset take subtitles to prompt estimate.");
             if (data) {
               state.subtitleCuesKey = null;
               applyBoard(data);
               renderInspector();
             }
-          }, "btn sm", {disabled: !activeTake || activeTake.missing || busy}),
+          }, "btn sm", {disabled: !activeTake || activeTake.missing || busy || (isMediaScene && !activeTake.subtitle_analyzed && !activeTake.subtitles)}),
         ),
         activeTake?.subtitle_error
           ? h("p", {className: "note"}, activeTake.subtitle_error)
@@ -716,9 +728,13 @@
         state.subtitleCuesLoading
           ? h("p", {className: "muted small"}, "Loading cues…")
           : !activeTake || activeTake.missing
-            ? h("p", {className: "muted small"}, "Generate or select a take for this scene to inspect and edit its subtitles.")
+            ? h("p", {className: "muted small"}, isMediaScene
+              ? "Prepare this video clip first to transcribe, translate, and edit its subtitles."
+              : "Generate or select a take for this scene to inspect and edit its subtitles.")
             : !cues.length
-              ? h("p", {className: "muted small"}, "This take has no dialogue cues yet. Tag dialogue in <d>…</d> or run GPU audio alignment.")
+              ? h("p", {className: "muted small"}, isMediaScene
+                ? "This clip has no dialogue cues yet. Click Transcribe audio (or Align audio on GPU) to extract subtitles from its audio."
+                : "This take has no dialogue cues yet. Tag dialogue in <d>…</d> or run GPU audio alignment.")
               : [
                 ...cues.map((cue, idx) => h("div", {className: "sub-cue-card"},
                   h("div", {className: "sub-cue-head"},

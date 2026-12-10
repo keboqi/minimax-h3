@@ -885,12 +885,57 @@
   const renderTakes = () => {
     const item = scene();
     if (item.kind === "media") {
+      const busy = Boolean(state.run?.active);
+      const shown = shownTake();
       const statusText = item.state === "done"
         ? "Prepared: fitted to the storyboard, as it will play in the full video."
         : item.takes.length
           ? "In, Out, Fit or the storyboard size changed since it was prepared. Press Prepare again in the inspector."
           : "Choose a video, adjust In / Out and Fit, then press Prepare clip in the inspector.";
-      $("take-row").replaceChildren(h("span", {className: "small muted"}, statusText));
+      const row = [h("span", {className: "small muted"}, statusText)];
+      if (shown?.subtitle_error) row.push(h("span", {className: "small muted"}, shown.subtitle_error));
+      const choices = [];
+      if (shown && !shown.missing) {
+        if (state.boot?.gpu) {
+          choices.push(busy && state.run?.kind === "subtitles"
+            ? button("Interrupt subtitles", interrupt, "btn danger sm")
+            : button(
+              shown.subtitle_analyzed ? "Re-transcribe subtitles" : "Transcribe subtitles",
+              () => startSubtitles(true, {sceneId: item.id, takeId: shown.id}),
+              "btn sm",
+              {
+                id: "transcribe-media-scene",
+                disabled: busy,
+                title: "Transcribe and word-align speech from this clip's audio on GPU",
+              },
+            ));
+        }
+        if (shown.subtitles) {
+          const language = subtitleLanguage();
+          const saved = savedTranslation(shown, language);
+          const pending = pendingTranslations.has(translationKey(state.board.id, shown, language));
+          choices.push(button(
+            pending ? "Translating subtitles…" : saved ? "Re-translate subtitles" : "Translate subtitles",
+            translateScene,
+            "btn sm",
+            {
+              id: "translate-media-scene",
+              disabled: busy || pending,
+              title: `Translate this clip's subtitles to ${language}`,
+            },
+          ));
+        }
+        choices.push(button("Subtitle Studio →", () => {
+          state.panel = "subtitles";
+          renderTopbar();
+          renderInspector();
+        }, "btn sm quiet", {id: "media-subtitle-studio", title: "Inspect, edit, and translate this clip's subtitles"}));
+      }
+      $("take-row").replaceChildren(
+        choices.length
+          ? h("div", {className: "take-detail"}, row, h("div", {className: "grow"}), choices)
+          : row[0],
+      );
       $("take-confirm").replaceChildren();
       $("take-review").replaceChildren();
       state.takeReviewKey = null;
@@ -1651,8 +1696,7 @@
   };
 
   const subtitleAlignmentSummary = () => {
-    const generated = scenes()
-      .filter((item) => item.kind !== "media")
+    const activeTakes = scenes()
       .map((item) => (item.takes || []).find((take) => take.id === item.in_use && !take.missing))
       .filter(Boolean);
     const needsAlign = (take) => {
@@ -1660,9 +1704,9 @@
       if (typeof take.subtitle_analyzed === "boolean") return !take.subtitle_analyzed;
       return take.subtitle_source !== "aligned" && take.subtitle_source !== "manual";
     };
-    const pending = generated.filter(needsAlign).length;
-    const failed = generated.filter((take) => Boolean(take.subtitle_error)).length;
-    return {total: generated.length, pending, aligned: generated.length - pending, failed};
+    const pending = activeTakes.filter(needsAlign).length;
+    const failed = activeTakes.filter((take) => Boolean(take.subtitle_error)).length;
+    return {total: activeTakes.length, pending, aligned: activeTakes.length - pending, failed};
   };
 
   const renderStripActions = () => {
@@ -1721,10 +1765,10 @@
             ? `Generate missing subtitles (${align.pending})`
             : `Generate word-aligned subtitles (${align.pending})`;
       const alignTitle = align.total === 0
-        ? "Generate at least one scene to transcribe and time audio subtitles"
+        ? "Generate or prepare at least one scene to transcribe and time audio subtitles"
         : forceAlign
-          ? `All ${align.total} in-use generated take(s) have word-aligned subtitles. Click to regenerate.`
-          : `${align.aligned} of ${align.total} in-use generated take(s) aligned${align.failed ? ` (${align.failed} failed)` : ""}. Click to align remaining.`;
+          ? `All ${align.total} in-use take(s) have word-aligned subtitles. Click to regenerate.`
+          : `${align.aligned} of ${align.total} in-use take(s) aligned${align.failed ? ` (${align.failed} failed)` : ""}. Click to align remaining.`;
       actions.push(busy && run.kind === "subtitles"
         ? button("Interrupt subtitles", interrupt, "btn danger sm")
         : button(alignLabel, () => startSubtitles(forceAlign), forceAlign ? "btn sm" : "btn sm", {
@@ -3009,14 +3053,21 @@
     if (data) followRun(data.run, {started: true});
     renderStripActions();
   };
-  const startSubtitles = async (force = false) => {
-    const data = await act(() => request("POST", boardUrl("/subtitles"), {force: Boolean(force)}));
+  const startSubtitles = async (force = false, target = null) => {
+    const body = {force: Boolean(force)};
+    if (target?.sceneId) body.scene_id = target.sceneId;
+    if (target?.takeId) body.take_id = target.takeId;
+    const data = await act(() => request("POST", boardUrl("/subtitles"), body));
     if (data) {
       followRun(data.run, {started: true});
-      if (!data.run.active) await refreshBoard();
+      if (!data.run.active) {
+        state.subtitleCuesKey = null;
+        await refreshBoard();
+      }
     }
     renderStage();
     renderStripActions();
+    if (state.panel === "subtitles") renderInspector();
   };
   const interrupt = async () => {
     const data = await act(() => request("POST", boardUrl("/interrupt")));
@@ -3161,7 +3212,9 @@
     followRun(run);
     if (revised) {
       state.seenRevision = run.revision;
+      if (run.kind === "subtitles") state.subtitleCuesKey = null;
       await refreshBoard();
+      if (run.kind === "subtitles" && state.panel === "subtitles") renderInspector();
     } else {
       // Only what changed: a rebuilt button loses a click landing on it.
       const status = $("run-status");

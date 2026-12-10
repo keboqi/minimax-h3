@@ -145,7 +145,9 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         run = latest_board_run(owner, storyboard_id)
         if run is None:
             return None
-        public = run.public(handlers.running_scene.get(storyboard_id) if run.kind in ("generate", "prepare") else None)
+        public = run.public(
+            handlers.running_scene.get(storyboard_id) if run.kind in ("generate", "prepare", "subtitles") else None
+        )
         if run.finished_at is None and storyboard_id in handlers.stop_after_current:
             public["stop_after_current"] = True
         return public
@@ -1324,9 +1326,31 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         if not gpu:
             raise H3Error("Audio subtitles are generated on the GPU endpoint.")
         owner = owner_of(request)
-        handlers.service.load(owner, storyboard_id)
+        board = handlers.service.load(owner, storyboard_id)
         force = bool(body.get("force", False)) if isinstance(body, dict) else False
-        start_generation(owner, storyboard_id, GENERATE_SUBTITLES, session_of(request), None, force)
+        scene_id = body.get("scene_id") if isinstance(body, dict) else None
+        take_id = body.get("take_id") if isinstance(body, dict) else None
+        if scene_id is not None:
+            if not isinstance(scene_id, str) or not scene_id:
+                raise H3Error("Choose a valid scene to transcribe.")
+            index = handlers.service.scene_index(board, scene_id)
+            scene = board["scenes"][index]
+            target_take_id = take_id or scene.get("in_use")
+            if take_id is not None and take_id not in scene.get("takes", ()):
+                raise H3Error("That take belongs to another scene.")
+            take = board["takes"].get(target_take_id) if target_take_id else None
+            if take is None or not take.get("video") or not Path(take["video"]).is_file():
+                if sb.is_media(scene):
+                    raise H3Error("Prepare this video clip first to transcribe its subtitles.")
+                raise H3Error("Generate or upload a take for this scene first.")
+        elif take_id is not None:
+            if not isinstance(take_id, str) or take_id not in board["takes"]:
+                raise H3Error("That take is no longer available in this storyboard.")
+            take = board["takes"][take_id]
+            if not take.get("video") or not Path(take["video"]).is_file():
+                raise H3Error("This take's video isn't available on disk.")
+        selection = {"force": force, "take_id": take_id} if take_id else force
+        start_generation(owner, storyboard_id, GENERATE_SUBTITLES, session_of(request), scene_id, selection)
         return {"run": run_payload(owner, storyboard_id)}
 
     @app.post(f"{api}/boards/{{storyboard_id}}/interrupt", include_in_schema=False)

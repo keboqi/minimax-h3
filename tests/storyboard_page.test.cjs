@@ -1481,6 +1481,124 @@ test("Generate word-aligned subtitles button adapts to alignment status and pass
   assert.equal(btn.textContent, "Generate missing subtitles (1)");
 });
 
+test("Uploaded Media scenes participate in subtitle alignment, per-scene transcribe, and Subtitle Studio", async () => {
+  const findAll = (root, matches, out = []) => {
+    if (!root || typeof root !== "object") return out;
+    if (matches(root)) out.push(root);
+    for (const child of root.children || []) findAll(child, matches, out);
+    return out;
+  };
+  const h = (tag, props, ...children) => ({
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
+    textContent: children.filter((c) => typeof c === "string").join(""),
+    children: children.flat(Infinity).filter(Boolean),
+    replaceChildren(...n) { this.children = n; },
+    replaceWith() {},
+    append(...n) { this.children.push(...n); },
+    setAttribute(k, v) { this.props[k] = v; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  const stripActions = h("div", {id: "strip-actions"});
+  const takeRow = h("div", {id: "take-row"});
+  const inspector = h("aside", {id: "inspector"});
+  const nodes = {
+    "strip-actions": stripActions,
+    "take-row": takeRow,
+    "take-confirm": h("div", {id: "take-confirm"}),
+    "take-review": h("div", {id: "take-review"}),
+    "takes-panel": h("div", {id: "takes-panel"}),
+    inspector,
+  };
+  const posted = [];
+  const context = pageContext({
+    H3PageCommon: {
+      $: (id) => nodes[id] || h("div", {id}), h,
+      visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}}),
+      scoreTone: () => "", decisionScoreChips: () => [], llmReviewNodes: () => [], copyToClipboard() {},
+    },
+    document: {addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], createElementNS: () => h("svg", {})},
+    URLSearchParams,
+    setTimeout() {}, clearTimeout() {},
+    fetch: async (url, opts) => {
+      if (opts?.method === "POST") {
+        posted.push({url, body: opts?.body ? JSON.parse(opts.body) : null});
+        return {ok: true, json: async () => ({run: {active: false}})};
+      }
+      if (url.includes("subtitles.json")) {
+        return {ok: true, json: async () => ({cues: []})};
+      }
+      return {ok: true, json: async () => page.state.board};
+    },
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, renderStripActions, renderTakes, renderInspector};\n})();"), context);
+  const page = context.page;
+  page.state.boot = {
+    gpu: true, library: true, boards: [],
+    subtitle_languages: ["Japanese"], subtitle_models: ["gemma-4-26b-a4b-it"],
+    subtitle_translators: [{key: "gemini", label: "Gemini API"}],
+    writer: {gemini_models: []},
+  };
+  const mediaTake = {
+    id: "tm1", number: 1, missing: false, subtitle_analyzed: false,
+    subtitle_source: "none", subtitle_count: 0, subtitles: null, subtitle_translations: {},
+  };
+  page.state.board = {
+    id: "b1", name: "Media Board", pending: 0, queue: [], subtitle_language: "Japanese",
+    scenes: [
+      {
+        id: "sm1", number: 1, title: "Uploaded clip", kind: "media", state: "done",
+        issues: [], in_use: "tm1", takes: [mediaTake],
+      },
+    ],
+  };
+  page.state.sceneId = "sm1";
+
+  // 1. Strip action counts prepared Media scene and enables Generate word-aligned subtitles (1).
+  page.renderStripActions();
+  const stripBtn = findAll(stripActions, (n) => n.id === "generate-subtitles")[0];
+  assert.ok(stripBtn);
+  assert.equal(stripBtn.disabled, false);
+  assert.equal(stripBtn.textContent, "Generate word-aligned subtitles (1)");
+
+  // 2. renderTakes on a prepared Media scene offers Transcribe subtitles and posts scene_id + take_id.
+  page.renderTakes();
+  const mediaTranscribeBtn = findAll(takeRow, (n) => n.id === "transcribe-media-scene")[0];
+  assert.ok(mediaTranscribeBtn);
+  assert.equal(mediaTranscribeBtn.textContent, "Transcribe subtitles");
+  await mediaTranscribeBtn.onclick();
+  assert.deepEqual(
+    posted.filter((p) => p.url.endsWith("/subtitles")).at(-1).body,
+    {force: true, scene_id: "sm1", take_id: "tm1"},
+  );
+
+  // 3. Once transcribed, renderTakes shows Re-transcribe subtitles + Translate subtitles.
+  mediaTake.subtitle_analyzed = true;
+  mediaTake.subtitle_source = "aligned";
+  mediaTake.subtitle_count = 1;
+  mediaTake.subtitles = "/storyboard/api/boards/b1/takes/tm1/subtitles.vtt?v=1";
+  page.renderTakes();
+  assert.equal(findAll(takeRow, (n) => n.id === "transcribe-media-scene")[0].textContent, "Re-transcribe subtitles");
+  assert.equal(findAll(takeRow, (n) => n.id === "translate-media-scene")[0].textContent, "Translate subtitles");
+
+  // 4. Subtitle Studio enables GPU align, shows Re-transcribe audio, and uses Clear subtitles for Media scenes.
+  page.state.panel = "subtitles";
+  page.state.subtitleCues = [];
+  page.state.subtitleCuesKey = `b1:tm1:${mediaTake.subtitles}:Japanese`;
+  page.renderInspector();
+  const studioAlignBtn = findAll(inspector, (n) => n.id === "studio-align-subtitles")[0];
+  assert.ok(studioAlignBtn);
+  assert.equal(studioAlignBtn.disabled, false);
+  const studioTranscribeBtn = findAll(inspector, (n) => n.id === "studio-transcribe-take")[0];
+  assert.ok(studioTranscribeBtn);
+  assert.equal(studioTranscribeBtn.textContent, "Re-transcribe audio");
+  const clearBtn = findAll(inspector, (n) => n.tag === "button" && n.children.includes("Clear subtitles"))[0];
+  assert.ok(clearBtn);
+});
+
 test("refined UI renders collision-free timeline, prompt syntax chips, timing meter, live subtitle monitor, and storage meter", () => {
   const findAll = (root, matches, out = []) => {
     if (!root || typeof root !== "object") return out;

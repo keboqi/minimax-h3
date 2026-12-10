@@ -1484,3 +1484,146 @@ class StoryboardPageTests(unittest.TestCase):
         # Scene 0 is 4.5s (108 frames), Scene 1 trims 1.0s (24 frames), so Scene 1 cue at 1.5s lands at 4.5 + (1.5 - 1.0) = 5.0s!
         self.assertAlmostEqual(captions[1]["start"], 5.0, places=2)
         self.assertAlmostEqual(captions[1]["end"], 6.0, places=2)
+
+    def test_uploaded_media_scene_subtitles_transcribe_translate_and_export(self):
+        from h3_app.storyboard.subtitles import Translation
+        from tests.test_storyboard_media import make_video
+
+        created = self.create("Second scene.")
+        board_id = created["id"]
+        url = f"{API}/boards/{board_id}"
+
+        # Add a Media scene and upload a video clip into it.
+        added = self.client.post(f"{url}/scenes", json={"kind": "media"}).json()
+        media_scene_id = added["scene_id"]
+        clip_path = make_video(self.root / "uploaded_scene.mp4", width=320, height=192, seconds=3.5, audio=True, rate=24)
+        up = self.client.post(
+            f"{url}/scenes/{media_scene_id}/video",
+            files={"file": ("uploaded_scene.mp4", clip_path.read_bytes(), "video/mp4")},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+
+        # Unprepared Media scene rejects single-scene transcription with a helpful error.
+        unprepared = self.client.post(f"{url}/subtitles", json={"scene_id": media_scene_id})
+        self.assertEqual(unprepared.status_code, 400)
+        self.assertIn("Prepare this video clip first", unprepared.json()["error"])
+
+        # Prepare the uploaded Media scene so it gets its conformed take.
+        prep = self.client.post(f"{url}/scenes/{media_scene_id}/prepare")
+        self.assertEqual(prep.status_code, 200, prep.text)
+        self.assertIsNone(self.wait_for_run(created)["error"])
+        board_data = self.client.get(url).json()
+        media_scene = next(s for s in board_data["scenes"] if s["id"] == media_scene_id)
+        media_take = media_scene["takes"][0]
+        self.assertEqual(media_take["subtitle_source"], "none")
+        self.assertFalse(media_take["subtitle_analyzed"])
+
+        transcribed_lines = [
+            {
+                "text": "Welcome aboard.",
+                "start": 0.4,
+                "end": 1.8,
+                "words": [
+                    {"text": "Welcome", "start": 0.4, "end": 1.0},
+                    {"text": "aboard.", "start": 1.1, "end": 1.8},
+                ],
+            }
+        ]
+        # Board-wide /subtitles includes the prepared Media scene.
+        with patch("h3_app.storyboard.subtitles.transcribe", return_value=transcribed_lines) as transcribe:
+            res = self.client.post(f"{url}/subtitles", json={"force": False})
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertIsNone(self.wait_for_run(created)["error"])
+            transcribe.assert_called_once()
+
+        board_data = self.client.get(url).json()
+        media_scene = next(s for s in board_data["scenes"] if s["id"] == media_scene_id)
+        media_take = media_scene["takes"][0]
+        self.assertEqual(media_take["subtitle_source"], "aligned")
+        self.assertTrue(media_take["subtitle_analyzed"])
+        self.assertEqual(media_take["subtitle_count"], 1)
+        vtt = self.client.get(media_take["subtitles"])
+        self.assertEqual(vtt.status_code, 200)
+        self.assertIn("<c>Welcome </c><00:00:01.100><c>aboard.</c>", vtt.text)
+
+        # Single-scene re-transcribe with scene_id + take_id works too.
+        updated_lines = [
+            {
+                "text": "Welcome back.",
+                "start": 0.5,
+                "end": 1.9,
+                "words": [
+                    {"text": "Welcome", "start": 0.5, "end": 1.0},
+                    {"text": "back.", "start": 1.1, "end": 1.9},
+                ],
+            }
+        ]
+        with patch("h3_app.storyboard.subtitles.transcribe", return_value=updated_lines) as transcribe:
+            res = self.client.post(
+                f"{url}/subtitles",
+                json={"force": True, "scene_id": media_scene_id, "take_id": media_take["id"]},
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertIsNone(self.wait_for_run(created)["error"])
+            transcribe.assert_called_once()
+
+        # Translate the Media scene's transcribed subtitles and verify VTT + full-board SRT export.
+        with patch.object(Translation, "translate", return_value=["おかえりなさい。"]):
+            tr_res = self.client.post(
+                f"{url}/subtitle-translations",
+                json={
+                    "take_ids": [media_take["id"]],
+                    "language": "Japanese",
+                    "translator": "gemini",
+                    "gemini_api_key": "k",
+                },
+            )
+        self.assertEqual(tr_res.status_code, 200, tr_res.text)
+        track_url = tr_res.json()["tracks"][media_take["id"]]
+        self.assertIn("Welcome ", self.client.get(track_url).text)
+        self.assertIn("<c.translation>おかえりなさい。</c>", self.client.get(track_url).text)
+
+        srt = self.client.get(f"{url}/subtitles.srt", params={"translation": "Japanese", "layout": "bilingual"})
+        self.assertEqual(srt.status_code, 200)
+        self.assertIn("Welcome back.", srt.text)
+        self.assertIn("おかえりなさい。", srt.text)
+
+        # Clear subtitles on the Media scene via DELETE.
+        cleared = self.client.delete(f"{url}/takes/{media_take['id']}/subtitles")
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        cleared_scene = next(s for s in cleared.json()["scenes"] if s["id"] == media_scene_id)
+        self.assertEqual(cleared_scene["takes"][0]["subtitle_source"], "none")
+        self.assertFalse(cleared_scene["takes"][0]["subtitle_analyzed"])
+
+    def test_auto_subtitles_transcribes_media_scene_during_generate_remaining(self):
+        from tests.test_storyboard_media import make_video
+
+        created = self.create("Generated scene.")
+        board_id = created["id"]
+        url = f"{API}/boards/{board_id}"
+        # Delete the initial generated scene after adding a Media scene so only the Media scene runs.
+        added = self.client.post(f"{url}/scenes", json={"kind": "media"}).json()
+        media_scene_id = added["scene_id"]
+        self.client.delete(f"{url}/scenes/{created['scenes'][0]['id']}")
+        clip_path = make_video(self.root / "auto_sub_media.mp4", width=320, height=192, seconds=3.2, audio=True, rate=24)
+        self.assertEqual(
+            self.client.post(
+                f"{url}/scenes/{media_scene_id}/video",
+                files={"file": ("auto_sub_media.mp4", clip_path.read_bytes(), "video/mp4")},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(self.client.put(f"{url}/subtitle-settings", json={"auto_subtitles": True}).status_code, 200)
+
+        lines = [{"text": "Auto media line.", "start": 0.2, "end": 1.4, "words": []}]
+        with patch("h3_app.storyboard.subtitles.transcribe", return_value=lines) as transcribe, \
+             patch("h3_app.dubbing.tools.stop"):
+            res = self.client.post(f"{url}/generate", json={"action": "remaining"})
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertIsNone(self.wait_for_run(created)["error"])
+            transcribe.assert_called_once()
+
+        board_data = self.client.get(url).json()
+        take = board_data["scenes"][0]["takes"][0]
+        self.assertTrue(take["subtitle_analyzed"])
+        self.assertEqual(take["subtitle_count"], 1)

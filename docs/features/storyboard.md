@@ -127,9 +127,10 @@ with estimated timing. Use the player's subtitle control or **Show subtitles** b
 timeline to change their visibility. The top bar's **Subtitles** button shows or hides the controls.
 In **Storyboard settings**, turn on **Automatically generate word-aligned subtitles after each take**
 to transcribe and time the generated audio as each take finishes. This setting is off by default.
-In Studio, **Generate word-aligned subtitles** analyzes the generated takes currently in use,
-even while the storyboard is incomplete. It reuses completed analyses and can retry takes that
-had a problem. If speech can only be timed as whole lines, those lines are kept.
+In Studio, **Generate word-aligned subtitles** analyzes the takes currently in use — including
+prepared **Video from Media** scenes and uploaded takes — even while the storyboard is incomplete.
+You can also transcribe an individual scene or clip directly from its preview bar or **Subtitle Studio**.
+It reuses completed analyses and can retry takes that had a problem. If speech can only be timed as whole lines, those lines are kept.
 
 The full storyboard preview uses the selected takes' subtitles. **Show subtitles** controls
 them across the entire preview. In the subtitle controls below the timeline, choose a
