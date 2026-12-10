@@ -385,6 +385,13 @@ const VOGEL12 = array<vec2f, 12>(
   vec2f(-0.608, -0.102), vec2f( 0.551, -0.384), vec2f(-0.176,  0.702), vec2f(-0.416, -0.641),
   vec2f( 0.799,  0.194), vec2f(-0.715,  0.506), vec2f( 0.289, -0.875), vec2f( 0.618,  0.745)
 );
+
+const VOGEL16 = array<vec2f, 16>(
+  vec2f( 0.1768,  0.0000), vec2f(-0.2263,  0.2085), vec2f( 0.0338, -0.3924), vec2f( 0.2969,  0.3680),
+  vec2f(-0.5266, -0.0884), vec2f( 0.4772, -0.3323), vec2f(-0.1522,  0.6078), vec2f(-0.3606, -0.5553),
+  vec2f( 0.6920,  0.1683), vec2f(-0.6194,  0.4384), vec2f( 0.2504, -0.7576), vec2f( 0.5350,  0.6454),
+  vec2f(-0.8712, -0.1920), vec2f( 0.8058, -0.4697), vec2f(-0.3375,  0.9037), vec2f(-0.5262, -0.8318)
+);
 `;
 
 const WGSL_DEPTH_AND_GEOMETRY = /* wgsl */ `
@@ -684,9 +691,10 @@ fn parallaxContainUv(
 
   let dDims = vec2i(textureDimensions(depthTex));
   let invSpan = max(1e-4, dp.invMax - dp.invMin);
-  // Couple the 3D parallax pivot plane to the active optical focus depth so focus switching shifts both sharpness and 3D pivot.
+  // Couple the 3D parallax pivot smoothly in diopter space to the active optical focus depth without jerking lateral framing.
   let pivotZ = select(dp.subjectZ, dp.focusZ, dp.focusZ > 0.0);
-  let dPivot = clamp((1.0 / max(pivotZ, 0.25) - dp.invMin) / invSpan, 0.08, 0.92);
+  let invPivot = mix(1.0 / max(dp.subjectZ, 0.25), 1.0 / max(pivotZ, 0.25), 0.38);
+  let dPivot = clamp((invPivot - dp.invMin) / invSpan, 0.12, 0.88);
 
   // Adaptive linear step count (8..24 steps) + analytic advancing-cliff wedge check + 4-step smooth heightfield polish.
   let nSteps = clamp(i32(ceil(shiftPx * 0.95)), 8, 24);
@@ -887,7 +895,7 @@ fn planeParallaxUv(worldUv: vec2f, cam: vec4f, planeZ: f32, dp: DepthParams, cam
   }
   let invSpan = max(0.08, dp.invMax - dp.invMin);
   let pivotZ = select(dp.subjectZ, dp.focusZ, dp.focusZ > 0.0);
-  let invPivot = 1.0 / max(pivotZ, 0.25);
+  let invPivot = mix(1.0 / max(dp.subjectZ, 0.25), 1.0 / max(pivotZ, 0.25), 0.38);
   let invP = 1.0 / max(planeZ, 0.25);
   let relInv = clamp((invP - invPivot) / invSpan, -0.85, 1.45);
   let focalGain = clamp(1.08 / max(0.55, dp.fPxNorm), 0.80, 1.24);
@@ -899,15 +907,29 @@ fn planeParallaxUv(worldUv: vec2f, cam: vec4f, planeZ: f32, dp: DepthParams, cam
   return worldUv + clamp(shift, vec2f(-0.12), vec2f(0.12));
 }
 
+// Shared diopter-linear thin-lens Circle-of-Confusion calculator -> vec4f(coc, invF, focalDeadzone, invSpread).
+fn computeOpticalCoc(zDepth: f32, dp: DepthParams, camBlur: f32) -> vec4f {
+  let blurAmt = clamp(camBlur, 0.0, 1.0);
+  let baseFocusZ = max(0.15, select(dp.subjectZ, dp.focusZ, dp.focusZ > 0.0));
+  let invF = mix(1.0 / baseFocusZ, 1.0 / max(0.15, dp.rackStartZ), blurAmt);
+  let invRange = max(0.0, dp.invMax - dp.invMin);
+  let sceneDofGain = smoothstep(0.045, 0.18, invRange);
+  let focalDeadzone = clamp(invRange * 0.055, 0.018, 0.052);
+  let invSpread = max(0.16, min(0.42, invRange * 0.48));
+  let invC = 1.0 / max(zDepth, 0.1);
+  let coc = smoothstep(focalDeadzone, focalDeadzone + invSpread, abs(invC - invF)) * dp.depthStrength * sceneDofGain;
+  return vec4f(coc, invF, focalDeadzone, invSpread);
+}
+
 // Compute out-of-focus bokeh expansion factor (1.0..1.75) for particles on planeZ relative to active focus depth.
 fn planeBokehScale(planeZ: f32, dp: DepthParams) -> f32 {
   if (dp.hasDepth <= 0.5 || dp.depthStrength <= 0.01) {
     return 1.0;
   }
   let focusZ = select(dp.subjectZ, dp.focusZ, dp.focusZ > 0.0);
-  let invSpan = max(0.10, (dp.invMax - dp.invMin) * 0.65);
+  let invSpan = max(0.10, (dp.invMax - dp.invMin) * 0.52);
   let coc = clamp(abs(1.0 / max(planeZ, 0.2) - 1.0 / max(focusZ, 0.2)) / invSpan, 0.0, 1.0);
-  return 1.0 + coc * 0.72 * dp.depthStrength;
+  return 1.0 + coc * 0.75 * dp.depthStrength;
 }
 
 // Subtle interactive pointer wake / breeze deflection for airborne particles near the cursor.
@@ -1927,11 +1949,11 @@ fn sampleScene(
   var skyCenter = 0.0;
   let depthDims = vec2i(textureDimensions(depthTex));
   if (hasDepth && inside > 0.0) {
-    let tap = decodeDepthFastDims(depthTex, tuv, depthDims, dp);
-    zCenter = tap.x;
-    skyCenter = tap.y;
+    let invSpan = max(1e-4, dp.invMax - dp.invMin);
+    let uSmooth = decodeNormInvDepthSmooth(depthTex, tuv, depthDims);
+    zCenter = clamp(1.0 / max(dp.invMin + uSmooth * invSpan, 1e-4), 0.1, 150.0);
+    skyCenter = decodeDepthFastDims(depthTex, tuv, depthDims, dp).y;
     if (mapped.disocc > 0.001) {
-      let invSpan = max(1e-4, dp.invMax - dp.invMin);
       let zBg = clamp(1.0 / max(dp.invMin + mapped.dBg * invSpan, 1e-4), 0.1, 150.0);
       zCenter = mix(zCenter, zBg, mapped.disocc);
     }
@@ -1945,32 +1967,49 @@ fn sampleScene(
 
     if (opticalDof) {
       let blurAmt = clamp(camBlur, 0.0, 1.0);
-      let zFocus = mix(select(dp.subjectZ, dp.focusZ, dp.focusZ > 0.0), dp.rackStartZ, blurAmt);
-      let invRange = max(0.0, dp.invMax - dp.invMin);
-      // Wide/distant vistas (e.g. 12m..45m) naturally sit near hyperfocal infinity; scale DoF with real depth separation.
-      let sceneDofGain = smoothstep(0.055, 0.22, invRange);
-      // Generous physical in-focus depth band so the focused subject & plane remain 100% tack-sharp and skip DoF taps.
-      let focalDeadzone = max(0.085, invRange * 0.20);
-      let invSpread = max(0.22, invRange * 0.72);
+      let cocParams = computeOpticalCoc(zCenter, dp, blurAmt);
+      let coc = cocParams.x;
+      let invF = cocParams.y;
+      let focalDeadzone = cocParams.z;
+      let invSpread = cocParams.w;
       let invC = 1.0 / max(zCenter, 0.1);
-      let invF = 1.0 / max(zFocus, 0.1);
-      let coc = smoothstep(focalDeadzone, focalDeadzone + invSpread, abs(invC - invF)) * dp.depthStrength * sceneDofGain;
-      if (coc >= 0.05) {
-        let dofRadius = pxStep * coc * mix(5.8, 9.8, blurAmt);
+      let resScale = clamp(max(res.x, res.y) / 960.0, 0.65, 2.25);
+      // 4-tap near-field CoC dilation lets defocused foreground bokeh spill naturally across in-focus background silhouettes.
+      var nearMaxCoc = 0.0;
+      if (!useBgForDof) {
+        let probeR = pxStep * resScale * mix(6.6, 8.8, blurAmt);
+        let p0 = decodeDepthZInvDims(depthTex, mirrorClampUv(dofBaseUv + vec2f( probeR.x,  probeR.y * 0.35)), depthDims, dp);
+        let p1 = decodeDepthZInvDims(depthTex, mirrorClampUv(dofBaseUv + vec2f(-probeR.x, -probeR.y * 0.35)), depthDims, dp);
+        let p2 = decodeDepthZInvDims(depthTex, mirrorClampUv(dofBaseUv + vec2f(-probeR.x * 0.35,  probeR.y)), depthDims, dp);
+        let p3 = decodeDepthZInvDims(depthTex, mirrorClampUv(dofBaseUv + vec2f( probeR.x * 0.35, -probeR.y)), depthDims, dp);
+        let c0 = smoothstep(focalDeadzone, focalDeadzone + invSpread, abs(p0.y - invF)) * smoothstep(zCenter * 0.94, zCenter * 0.80, p0.x);
+        let c1 = smoothstep(focalDeadzone, focalDeadzone + invSpread, abs(p1.y - invF)) * smoothstep(zCenter * 0.94, zCenter * 0.80, p1.x);
+        let c2 = smoothstep(focalDeadzone, focalDeadzone + invSpread, abs(p2.y - invF)) * smoothstep(zCenter * 0.94, zCenter * 0.80, p2.x);
+        let c3 = smoothstep(focalDeadzone, focalDeadzone + invSpread, abs(p3.y - invF)) * smoothstep(zCenter * 0.94, zCenter * 0.80, p3.x);
+        nearMaxCoc = max(max(c0, c1), max(c2, c3));
+      }
+      let gatherCoc = max(coc, nearMaxCoc * 0.92);
+      if (gatherCoc >= 0.006) {
+        let dofRadius = pxStep * resScale * gatherCoc * mix(8.2, 10.8, blurAmt);
         let ang = interleavedGradientNoise(uv * res) * 6.2831853;
         let cs = cos(ang);
         let sn = sin(ang);
-        let centerWeight = select(0.0, 0.28, coc < 0.38);
+        // Smooth C1 center-tap weight and depth-bleed curves eliminate single-frame bokeh pops across focus sweeps.
+        let centerWeight = mix(0.96, 0.08, smoothstep(0.02, 0.45, coc));
+        let bgCleanGate = smoothstep(0.12, 0.34, coc);
+        let farCocOpen = smoothstep(0.08, 0.36, coc);
         let centerAcc = srgbToLinear(rgb);
         var dofSum = centerAcc * centerWeight;
         var dofWeight = max(0.0001, centerWeight);
-        for (var i: i32 = 0; i < 12; i++) {
-          let tap = VOGEL12[i];
+        for (var i: i32 = 0; i < 16; i++) {
+          let tap = VOGEL16[i];
           let rotTap = vec2f(tap.x * cs - tap.y * sn, tap.x * sn + tap.y * cs);
           let sUv = mirrorClampUv(dofBaseUv + rotTap * dofRadius);
           var tapRgb: vec3f;
           var tapZ: f32;
           var tapInvZ: f32;
+          var sharpFgOcc = 0.0;
+          var tapCoc = coc;
           if (useBgForDof) {
             let bgTap = textureSampleLevel(bgTex, texSampler, sUv, 0.0);
             tapRgb = select(textureSampleLevel(tex, texSampler, sUv, 0.0).rgb, bgTap.rgb, bgTap.a > 0.006);
@@ -1980,32 +2019,33 @@ fn sampleScene(
             let zInv = decodeDepthZInvDims(depthTex, sUv, depthDims, dp);
             tapZ = zInv.x;
             tapInvZ = zInv.y;
+            tapCoc = smoothstep(focalDeadzone, focalDeadzone + invSpread, abs(tapInvZ - invF));
+            let closerPre = smoothstep(zCenter * 0.94, zCenter * 0.80, tapZ);
+            // Sample inpainted bgTex ONLY when a defocused background tap is occluded by a closer IN-FOCUS foreground object!
             let rawTapRgb = textureSampleLevel(tex, texSampler, sUv, 0.0).rgb;
-            if (coc > 0.22) {
+            let wantCleanBg = bgCleanGate * closerPre * (1.0 - smoothstep(0.04, 0.28, tapCoc));
+            if (wantCleanBg > 0.001) {
               let bgTap = textureSampleLevel(bgTex, texSampler, sUv, 0.0);
-              let bgOnly = bgTap.a > 0.006 && tapZ >= zCenter * 0.92;
-              tapRgb = select(rawTapRgb, bgTap.rgb, bgOnly);
+              sharpFgOcc = select(0.0, wantCleanBg, bgTap.a > 0.006);
+              tapRgb = mix(rawTapRgb, bgTap.rgb, sharpFgOcc);
             } else {
               tapRgb = rawTapRgb;
             }
           }
-          let tapCoc = smoothstep(focalDeadzone, focalDeadzone + invSpread, abs(tapInvZ - invF));
           let tapLuma = dot(tapRgb, vec3f(0.299, 0.587, 0.114));
-          let bokehBoost = 1.0 + smoothstep(0.80, 0.99, tapLuma) * coc * 0.28;
-          // Depth-respecting bleed rejection: never bleed sharp foreground onto blurry background or far blur onto near edge.
-          let isTapCloser = tapZ < zCenter * 0.88;
-          let isTapFarther = tapZ > zCenter * 1.12;
-          var depthW = 0.30 + 0.70 * tapCoc;
-          if (isTapCloser) {
-            depthW = max(0.03, tapCoc);
-          } else if (isTapFarther && coc < 0.35) {
-            depthW = 0.04;
-          }
+          let bokehBoost = 1.0 + smoothstep(0.80, 0.99, tapLuma) * gatherCoc * 0.28;
+          // Continuous depth-respecting bleed rejection + translucent foreground bokeh spill:
+          let closerAmt = smoothstep(zCenter * 0.96, zCenter * 0.82, tapZ);
+          let fartherAmt = smoothstep(zCenter * 1.04, zCenter * 1.20, tapZ);
+          let baseDepthW = 0.015 + 0.985 * max(coc, tapCoc);
+          let closerW = mix(max(0.02, tapCoc * smoothstep(0.04, 0.22, tapCoc)), baseDepthW, sharpFgOcc);
+          let fartherW = mix(0.03, baseDepthW, farCocOpen);
+          let depthW = mix(mix(baseDepthW, closerW, closerAmt), fartherW, fartherAmt * (1.0 - closerAmt));
           let w = depthW * bokehBoost;
           dofSum += srgbToLinear(tapRgb) * w;
           dofWeight += w;
         }
-        let dofMix = smoothstep(0.05, 0.42, coc) * 0.84;
+        let dofMix = smoothstep(0.006, 0.22, gatherCoc) * 0.94;
         rgb = linearToSrgb(mix(centerAcc, dofSum / dofWeight, dofMix));
         ranBlur = true;
       }
@@ -3155,9 +3195,25 @@ fn fsLayerMain(in: VSOut) -> vec4f {
     zScene = snapDepthWithSceneSeg(zScene, tuv, dp, 0.04);
   }
 
+  let layerDofActive = hasDepth && (u.camExtra.y > 0.001 || u.cueParams.z > 0.5 || dp.focusZ > 0.0);
+  let layerCoc = select(0.0, computeOpticalCoc(zScene, dp, u.camExtra.y).x, layerDofActive);
+
   var maskW = 1.0;
   if (maskMode > 0.5 && !isEmitterMode) {
-    let rawMask = select(0.0, textureSampleLevel(maskTex, texSampler, tuv, 0.0).a * inside, hasMask);
+    var sampledMaskA = 0.0;
+    if (hasMask) {
+      sampledMaskA = textureSampleLevel(maskTex, texSampler, tuv, 0.0).a;
+      if (layerCoc > 0.04) {
+        let mScale = clamp(max(res.x, res.y) / 960.0, 0.65, 2.25);
+        let mR = (vec2f(1.0) / max(vec2f(64.0), res)) * (mScale * layerCoc * 5.2);
+        let mSum = textureSampleLevel(maskTex, texSampler, mirrorClampUv(tuv + vec2f( mR.x,  mR.y * 0.4)), 0.0).a
+                 + textureSampleLevel(maskTex, texSampler, mirrorClampUv(tuv + vec2f(-mR.x, -mR.y * 0.4)), 0.0).a
+                 + textureSampleLevel(maskTex, texSampler, mirrorClampUv(tuv + vec2f(-mR.x * 0.4,  mR.y)), 0.0).a
+                 + textureSampleLevel(maskTex, texSampler, mirrorClampUv(tuv + vec2f( mR.x * 0.4, -mR.y)), 0.0).a;
+        sampledMaskA = mix(sampledMaskA, (sampledMaskA + mSum) * 0.2, smoothstep(0.04, 0.28, layerCoc));
+      }
+    }
+    let rawMask = sampledMaskA * inside;
     let supportsWrap = atmo == 3u || atmo == 6u || atmo == 7u || light == 1u || light == 3u || light == 5u || light == 8u || light == 11u || light == 12u;
     let rimWrap = select(0.0, smoothstep(0.04, 0.48, rawMask) * smoothstep(0.96, 0.42, rawMask) * 0.24, hasMask && supportsWrap);
     if (maskMode < 1.5) { // inside
@@ -3198,7 +3254,9 @@ fn fsLayerMain(in: VSOut) -> vec4f {
     rgb = applyColorGrade(rgb, in.uv, res, t, atmo, light, weight, zScene, dp, hasDepth, true);
   }
 
-  let origRgb = select(vec3f(0.0), textureSampleLevel(frontTex, texSampler, tuv, 0.0).rgb, inside > 0.5);
+  let rawOrigRgb = select(vec3f(0.0), textureSampleLevel(frontTex, texSampler, tuv, 0.0).rgb, inside > 0.5);
+  let defocusAlbedoMix = smoothstep(0.02, 0.26, layerCoc);
+  let origRgb = mix(rawOrigRgb, linearToSrgb(min(max(rgb, vec3f(0.0)), vec3f(1.0))), defocusAlbedoMix);
   let lo = renderLayer(
     in.uv, res, t, cueT, lightCueT, atmo, light, u.cam, u.camExtra.x, shotSeed,
     true, backDepthTex, backBgTex, backNormalAoTex, u.texSizes.xy, dp, u.layerAnchor, select(maskMode, 0.0, isEmitterMode), maskRefZ, select(hasMask, false, isEmitterMode), hasSceneSeg, px, u.camera3dParams.xy

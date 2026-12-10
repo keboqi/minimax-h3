@@ -202,6 +202,7 @@ export function createStageInteractor({
   let hoveredRegion = null;
   let focusTarget = null; // { shotKey, z, uv, label }
   let curFocusZ = 0;
+  let velFocusInv = 0;
   let rafId = null;
   let lastTs = 0;
   let lastPreloadedKey = null;
@@ -234,7 +235,6 @@ export function createStageInteractor({
     velPy = (velPy - omega * tempY) * expTerm;
 
     const ease = 1 - Math.exp(-dt * 16.5);
-    const focusEase = 1 - Math.exp(-dt * 8.5);
     curU += (targetU - curU) * ease;
     curV += (targetV - curV) * ease;
     curActive += (targetActive - curActive) * ease;
@@ -253,12 +253,22 @@ export function createStageInteractor({
         const shot = getShot?.();
         curFocusZ = Number(shot?.depth_meta?.subject_z) || focusTarget.z;
       }
+      // Critically-damped 2nd-order diopter spring for smooth follow-focus pull with zero initial velocity snap or overshoot.
       const invCur = 1 / Math.max(0.2, curFocusZ);
       const invTgt = 1 / Math.max(0.2, focusTarget.z);
-      const nextInv = invCur + (invTgt - invCur) * focusEase;
+      const omegaF = 11.0;
+      const expF = Math.exp(-omegaF * dt);
+      const dInv = invCur - invTgt;
+      const tempF = (velFocusInv + omegaF * dInv) * dt;
+      const nextInv = invTgt + (dInv + tempF) * expF;
+      velFocusInv = (velFocusInv - omegaF * tempF) * expF;
       curFocusZ = 1 / Math.max(1e-4, nextInv);
-      if (Math.abs(invTgt - nextInv) > 0.0015) moving = true;
-      else curFocusZ = focusTarget.z;
+      if (Math.abs(invTgt - nextInv) > 0.0008 || Math.abs(velFocusInv) > 0.004) {
+        moving = true;
+      } else {
+        curFocusZ = focusTarget.z;
+        velFocusInv = 0;
+      }
     }
 
     if (!moving && !hovering && curActive < 0.005) {
@@ -365,6 +375,7 @@ export function createStageInteractor({
     if (!focusTarget) return;
     focusTarget = null;
     curFocusZ = 0;
+    velFocusInv = 0;
     onFocusChange?.(null);
     onUpdate();
   }
@@ -419,6 +430,7 @@ export function createStageInteractor({
     if (focusTarget && key && focusTarget.shotKey !== key) {
       focusTarget = null;
       curFocusZ = 0;
+      velFocusInv = 0;
       onFocusChange?.(null);
     }
     const effMode = effectiveModeId();

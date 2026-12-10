@@ -1281,3 +1281,126 @@ test("stage preserves explicit look_3d/dolly_focus parallax when manual 3D Look 
   assert.ok(lookBtnOn, "expected clicking 3D Look toggle to activate 3D Look: On");
   assert.equal(lookBtnOn["aria-pressed"], "true");
 });
+
+test("focus switching trajectories eliminate round3 scale freezing, widen focus pull to C2 smootherstep, and damp interactive click-to-focus", async (t) => {
+  const {createStageInteractor} = await import("../h3_ui/drama3/page/stage_interact.js");
+
+  // 1) Sub-micron round6 camera motion: 0 frozen scale frames across a 90-frame dolly_focus shot.
+  const scales = [];
+  for (let i = 0; i < 90; i++) {
+    const p = i / 89;
+    scales.push(cameraFrame(["dolly_focus"], p, p * 3.0).scale);
+  }
+  let frozenSteps = 0;
+  for (let i = 1; i < scales.length; i++) {
+    if (Math.abs(scales[i] - scales[i - 1]) < 1e-9) frozenSteps++;
+    assert.ok(scales[i] > scales[i - 1], `dolly_focus scale must advance smoothly every frame (${i}): ${scales[i - 1]} -> ${scales[i]}`);
+  }
+  assert.equal(frozenSteps, 0);
+
+  // 2) C2 smootherstep focus pull spans p = 0.12..0.86 (~70% active shot duration) with smooth diopter progression.
+  const meta = {
+    subject_z: 2.0, z_p10: 1.4, z_p25: 2.0, z_p50: 4.5, z_p90: 22.0, rack_start_z: 18.0, subject_uv: [0.3, 0.5],
+  };
+  const layers = [{
+    preset: "dolly_focus", mode: "full_frame", focus_pull: "near_to_far",
+    focus_regions: ["fg", "bg"], focus_depths_m: [2.0, 4.2], focus_centers: [[0.3, 0.5], [0.7, 0.5]],
+  }];
+  const invFocus = [];
+  for (let i = 0; i < 90; i++) {
+    const p = i / 89;
+    const dm = resolveShotFocusDepthMeta(meta, layers, null, p, p * 3.0, ["dolly_focus"]);
+    invFocus.push(1 / dm.focus_z);
+  }
+  const activeSteps = invFocus.slice(1).filter((v, idx) => Math.abs(v - invFocus[idx]) > 1e-4).length;
+  assert.ok(activeSteps / 89 > 0.65, `expected smooth focus glide across >65% of shot, got ${activeSteps}/89`);
+
+  // 3) Interactive click-to-focus uses critically-damped 2nd-order diopter spring (gentle frame-1 ramp, zero overshoot).
+  const prevRaf = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
+  const prevCaf = Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame");
+  let rafQueue = [];
+  Object.defineProperty(globalThis, "requestAnimationFrame", {
+    value: (cb) => { rafQueue.push(cb); return rafQueue.length; },
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "cancelAnimationFrame", {
+    value: () => { rafQueue = []; },
+    configurable: true,
+  });
+  t.after(() => {
+    prevRaf ? Object.defineProperty(globalThis, "requestAnimationFrame", prevRaf) : delete globalThis.requestAnimationFrame;
+    prevCaf ? Object.defineProperty(globalThis, "cancelAnimationFrame", prevCaf) : delete globalThis.cancelAnimationFrame;
+  });
+
+  const fakeStage = {
+    getBoundingClientRect: () => ({left: 0, top: 0, width: 200, height: 100}),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const shot = {
+    shot_id: "shot_focus", url: "shot_focus.jpg",
+    depth_meta: {subject_z: 1.8},
+    regions: [{id: "bg", label: "background person", depth_m: 8.0, box: [0.5, 0.0, 1.0, 1.0]}],
+  };
+  const interactor = createStageInteractor({
+    getShot: () => shot,
+    getStill: () => ({naturalWidth: 200, naturalHeight: 100}),
+  });
+  interactor.bind(fakeStage);
+  assert.ok(interactor.pullFocusAt(150, 50));
+
+  let now = 1000;
+  const invStart = 1 / 1.8;
+  const invTarget = 1 / 8.0;
+  let prevInv = invStart;
+  const stepDeltas = [];
+  for (let step = 0; step < 60 && rafQueue.length; step++) {
+    const fn = rafQueue.shift();
+    now += 16;
+    fn(now);
+    const fz = interactor.getState(shot).focusZ;
+    const curInv = 1 / fz;
+    assert.ok(curInv <= prevInv + 1e-6, `diopter spring should move monotonically toward far target: ${curInv} vs ${prevInv}`);
+    assert.ok(curInv >= invTarget - 1e-5, `critically-damped diopter spring must never overshoot 8.0m: focusZ=${fz}`);
+    stepDeltas.push(prevInv - curInv);
+    prevInv = curInv;
+  }
+  assert.ok(stepDeltas[1] > stepDeltas[0], `2nd-order spring must ease in smoothly on frame 1 (${stepDeltas[0]} < ${stepDeltas[1]})`);
+  assert.ok(Math.abs(interactor.getState(shot).focusZ - 8.0) < 0.02, `expected convergence to 8.0m, got ${interactor.getState(shot).focusZ}`);
+  interactor.unbind();
+});
+
+test("WebGPU optical DoF exposes VOGEL16, near-field CoC dilation, layer defocus coherence, and suppresses redundant CSS blur", async () => {
+  const {WGSL} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {readFileSync} = await import("node:fs");
+  const stageSrc = readFileSync(new URL("../h3_ui/drama3/page/stage.js", import.meta.url), "utf8");
+  const passSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_pass.js", import.meta.url), "utf8");
+  const pickerSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_picker.js", import.meta.url), "utf8");
+
+  assert.ok(WGSL.includes("const VOGEL16"));
+  assert.ok(WGSL.includes("fn computeOpticalCoc("));
+  assert.ok(WGSL.includes("nearMaxCoc"));
+  assert.ok(WGSL.includes("gatherCoc"));
+  assert.ok(WGSL.includes("wantCleanBg"));
+  assert.ok(WGSL.includes("layerCoc"));
+  assert.ok(WGSL.includes("defocusAlbedoMix"));
+  assert.ok(stageSrc.includes('overlay.style?.visibility === "hidden"'));
+  assert.ok(passSrc.includes("0.005"));
+  assert.ok(pickerSrc.includes("0.005"));
+
+  // Verify stage.js suppresses DOM CSS filter blur on still when WebGPU canvas is presenting (overlay hidden).
+  const overlay = {
+    clientWidth: 320, clientHeight: 180, width: 320, height: 180,
+    style: {visibility: "hidden"},
+    getContext: () => ({clearRect() {}}),
+  };
+  const back = {style: {filter: "blur(4px)"}, naturalWidth: 320, naturalHeight: 180, currentSrc: "s.png", src: "s.png", complete: true};
+  const front = {style: {}};
+  const shot = {
+    index: 0, start: 0, end: 4, fade: 0,
+    effects: ["rack_focus"],
+    cues: {shake: [], flash: []},
+  };
+  paintStage({back, front, overlay}, {shot, background: shot, fading: false, time: 0.05}, true);
+  assert.equal(back.style.filter, "none");
+});

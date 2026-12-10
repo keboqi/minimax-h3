@@ -157,7 +157,7 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
     ...CATEGORIES.map(({id, scene}) => h("option",
       {value: id, selected: !row.image && id === category.id}, `Demo · ${scene}`)));
   const play = h("button", {type: "button", class: "btn btn-small", onclick: playPreview}, "Play preview");
-  const scrubber = h("input", {type: "range", min: 0, max: DURATION, step: 0.02, value: 0,
+  const scrubber = h("input", {type: "range", min: 0, max: DURATION, step: 0.005, value: 0,
     "aria-label": "Preview position", oninput: scrubPreview});
   const timeLabel = h("span", {class: "mono small muted effect-time"}, `0.0 s / ${DURATION.toFixed(1)} s`);
   const timeline = h("div", {class: "effect-timeline"}, play, scrubber, timeLabel);
