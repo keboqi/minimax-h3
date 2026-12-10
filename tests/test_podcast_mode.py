@@ -5698,13 +5698,30 @@ class AmphionLiveBackendTests(unittest.TestCase):
             max_slots=65536,
             model_path="AmphionLive/AmphionLive-1.0-9B",
             talker_quantization="nf4",
+            batched_dots=True,
+            batched_dit=True,
+            dit_rows=8,
         )
         self.assertIn("amphionlive1.batched_server", cmd)
         self.assertIn("--max-backlog-frames", cmd)
         self.assertIn("--no-greeting", cmd)
         self.assertIn("--continuation", cmd)
         self.assertIn("--talker-llm-quantization", cmd)
+        self.assertIn("--batched-dots", cmd)
+        self.assertIn("--talker-cache-prefix", cmd)
+        self.assertIn("--batched-dit", cmd)
+        self.assertEqual(cmd[cmd.index("--dit-rows") + 1], "8")
         self.assertEqual(cmd[cmd.index("--max-slots") + 1], "65536")
+
+        # VRAM-aware batched Talker selection: full batched DiT on 80-96 GB, off on tight 24 GB.
+        self.assertEqual(
+            amphion_serving._select_batched_talker_options("AmphionLive/AmphionLive-1.0-9B", 96.0, max_sessions=8),
+            (True, True, 8),
+        )
+        self.assertEqual(
+            amphion_serving._select_batched_talker_options("AmphionLive/AmphionLive-1.0-9B", 24.0, max_sessions=8, talker_quant="nf4"),
+            (False, False, 0),
+        )
 
         # 4B/1.7B/0.6B dense models cap at 32K native slots, while 9B hybrid supports up to 256K.
         cmd_4b = amphion_serving.amphion_serve_command(

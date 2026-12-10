@@ -396,6 +396,43 @@ def _select_talker_quantization(model_path: str, gpu_total_gib: float | None) ->
     return "nf4" if gpu_total_gib < (bf16_need + 3.0) else "none"
 
 
+def _select_batched_talker_options(
+    model_path: str,
+    gpu_total_gib: float | None,
+    *,
+    max_sessions: int = 8,
+    max_slots: int = AMPHION_DEFAULT_MAX_SLOTS,
+    talker_quant: str = "none",
+) -> tuple[bool, bool, int]:
+    """Select ``(batched_dots, batched_dit, dit_rows)`` based on GPU VRAM headroom.
+
+    ``--batched-dots --talker-cache-prefix`` batches the Dots.TTS LLM + vocoder across concurrent
+    sessions; ``--batched-dit`` also batches the DiT ODE + patch encoder (~0.97 GiB per DiT row).
+    """
+    override = os.getenv("H3_PODCAST_AMPHION_BATCHED_TALKER", "auto").strip().lower()
+    cap_rows = max(2, min(8, int(max_sessions)))
+    if override in {"0", "off", "false", "no"}:
+        return False, False, 0
+    if override in {"1", "on", "true", "yes"}:
+        return True, True, cap_rows
+    if gpu_total_gib is None:
+        return False, False, 0
+    est_gib = estimated_amphion_vram_gib(
+        model_path,
+        talker_quant=talker_quant,
+        max_slots=max_slots,
+        max_sessions=max_sessions,
+    )
+    headroom_gib = float(gpu_total_gib) - est_gib
+    if headroom_gib >= 12.0:
+        return True, True, cap_rows
+    if headroom_gib >= 7.5:
+        return True, True, min(4, cap_rows)
+    if headroom_gib >= 4.0:
+        return True, False, 0
+    return False, False, 0
+
+
 def amphion_serve_command(
     python_bin: str | Path,
     *,
@@ -407,6 +444,9 @@ def amphion_serve_command(
     model_path: str | None = None,
     talker_quantization: str = "none",
     talker_procs: int = 1,
+    batched_dots: bool = False,
+    batched_dit: bool = False,
+    dit_rows: int = 8,
     clones_dir: str | Path | None = None,
 ) -> list[str]:
     """Build the `python -m amphionlive1.batched_server` command for podcast dual-stem serving."""
@@ -440,6 +480,10 @@ def amphion_serve_command(
         "--no-greeting",
         "--continuation",
     ]
+    if batched_dots:
+        cmd.extend(["--batched-dots", "--talker-cache-prefix"])
+        if batched_dit:
+            cmd.extend(["--batched-dit", "--dit-rows", str(max(2, int(dit_rows)))])
     if talker_quantization == "nf4":
         cmd.extend(["--talker-llm-quantization", "nf4"])
     if clones_dir is not None:
@@ -1244,6 +1288,13 @@ class ManagedAmphionServer:
             gpu_total_gib = round(mem[1] / 1024.0, 1) if mem else None
             talker_quant = _select_talker_quantization(self.config.model_path, gpu_total_gib)
             max_sessions = max(4, int(os.getenv("H3_PODCAST_AMPHION_MAX_SESSIONS", "8") or "8"))
+            batched_dots, batched_dit, dit_rows = _select_batched_talker_options(
+                self.config.model_path,
+                gpu_total_gib,
+                max_sessions=max_sessions,
+                max_slots=self.config.max_model_len,
+                talker_quant=talker_quant,
+            )
             cmd = amphion_serve_command(
                 python_bin,
                 checkpoint_dir=ckpt_dir,
@@ -1253,6 +1304,9 @@ class ManagedAmphionServer:
                 max_slots=self.config.max_model_len,
                 model_path=self.config.model_path,
                 talker_quantization=talker_quant,
+                batched_dots=batched_dots,
+                batched_dit=batched_dit,
+                dit_rows=dit_rows,
                 clones_dir=clones_dir,
             )
 
