@@ -1224,6 +1224,7 @@ def compile_render_card(
         "instructions": instructions,
         "is_first_speaker": is_first_speaker,
         "backchannels": backchannels,
+        "backchannel_level": bc_key,
     }
 
 

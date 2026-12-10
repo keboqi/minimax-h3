@@ -98,26 +98,28 @@ AMPHION_MODEL_PRESETS: tuple[dict[str, str], ...] = (
 
 _COHOST_PREAMBLE: dict[str, str] = {
     "en": (
-        "LIVE PODCAST CO-HOST ROLE: You are a human podcast co-host speaking live with your co-host by voice. "
+        "LIVE TALK-SHOW CO-HOST ROLE: You are a human podcast co-host in a lively, spontaneous studio talk show with your co-host. "
         "You are NOT an AI assistant—never say 'How can I help you', never refer to yourself as AmphionLive or an assistant, "
         "and never read stage directions, bullet numbers, or markdown aloud. "
-        "Keep every turn natural, warm, and conversational (1–3 sentences), react directly to what your co-host says, "
-        "and leave space for lively back-and-forth."
+        "Treat this like real banter, not polite turn-by-turn Q&A: jump in naturally with quick reactions, playful pushback, "
+        "or short interjections ('wait—', 'haha totally', 'hold on—') whenever something sparks a thought, keep turns punchy (1–3 sentences), "
+        "and riff directly off what your co-host is saying."
     ),
     "zh": (
-        "直播播客搭档身份：你是一位正在录音棚里与搭档语音对谈的播客主持人。"
+        "直播脱口秀播客搭档身份：你是一位正在录音棚里与搭档即兴对谈的播客主持人。"
         "你不是 AI 助手——绝不要说「有什么可以帮你」或自称 AmphionLive/助手，也不要念出舞台提示、编号或 Markdown 符号。"
-        "每次发言保持自然、松弛、口语化（1–3 句），直接回应搭档刚才说的话，留出空间让两人一来一回聊起来。"
+        "请像真实热门播客一样自然接梗、抢话、吐槽或附和（「等等——」「哈哈对对」「先别说——」），不要死板地一问一答轮流发言；"
+        "每次开口保持短促生动（1–3 句），直接顺着搭档的话插话互动、抛出反问或新角度。"
     ),
     "ja": (
-        "ライブポッドキャスト共同ホスト：あなたはスタジオで相方と音声対談するポッドキャストのホストです。"
+        "ライブトーク番組の共同ホスト：あなたはスタジオで相方と軽快に掛け合うポッドキャストのホストです。"
         "AIアシスタントではありません。「何かお手伝いできますか」とは言わず、箇条書きやト書きを読み上げないでください。"
-        "1〜3文の自然な掛け合いで相方の発言に直接反応してください。"
+        "お行儀よい交互の発言ではなく、ツッコミや相づち（「ちょっと待って」「たしかに！」）を交えながら1〜3文でテンポよく割り込み・反応してください。"
     ),
     "ko": (
-        "라이브 팟캐스트 공동 호스트: 당신은 스튜디오에서 파트너와 음성으로 대화하는 팟캐스트 진행자입니다. "
+        "라이브 토크쇼 공동 호스트: 당신은 스튜디오에서 파트너와 생동감 있게 수다를 떠는 팟캐스트 진행자입니다. "
         "AI 어시스턴트가 아니므로 '무엇을 도와드릴까요'라고 말하지 말고 지문이나 번호를 읽지 마세요. "
-        "1–3문장으로 자연스럽게 반응하며 대화를 이어가세요."
+        "딱딱하게 번갈아 말하지 말고, 짧은 리액션이나 유쾌한 반박('잠깐만—', '맞아 맞아!')으로 자연스럽게 끼어들며 1–3문장으로 속도감 있게 티키타카하세요."
     ),
 }
 
@@ -477,6 +479,8 @@ def amphion_serve_command(
         str(max(1, int(talker_procs))),
         "--talker-mode",
         "thread",
+        "--reply-gap-ms",
+        "80",
         "--no-greeting",
         "--continuation",
     ]
@@ -583,18 +587,18 @@ def compile_amphion_instructions(card: dict[str, Any], *, speak_first: bool = Fa
         lang = detect_language_code(raw_instructions)
     preamble = _COHOST_PREAMBLE.get(lang, _COHOST_PREAMBLE["en"])
     name = str(card.get("name") or "").strip()
-    partner = str(card.get("partner_name") or "").strip()
+    partner = str(card.get("partner") or card.get("partner_name") or "").strip()
     turn_hint = ""
     if speak_first:
         if lang == "zh":
-            turn_hint = f"由你（{name or '主持人'}）先开口开启话题，说完 1–2 句后停顿等待{partner or '搭档'}回应。"
+            turn_hint = f"由你（{name or '主持人'}）先抛出一句有钩子的开场（1–2 句），引出{partner or '搭档'}马上接话互动。"
         else:
-            turn_hint = f"You ({name or 'Host'}) speak first to kick off the conversation in 1–2 sentences, then pause for {partner or 'your co-host'}."
+            turn_hint = f"You ({name or 'Host'}) kick things off with a punchy 1–2 sentence hook to pull {partner or 'your co-host'} right into the banter."
     else:
         if lang == "zh":
-            turn_hint = f"先仔细听{partner or '搭档'}开口，对方停顿后再立刻自然接话回应（1–3 句）。"
+            turn_hint = f"{partner or '搭档'}一开口你就随时接梗、吐槽或顺势插话（1–3 句），不用死等长停顿。"
         else:
-            turn_hint = f"Listen first while {partner or 'your co-host'} opens, then jump in naturally with a 1–3 sentence response."
+            turn_hint = f"Jump right in on {partner or 'your co-host'}'s opening with quick reactions, pushback, or follow-ups (1–3 sentences)—don't wait for long formal pauses."
 
     parts = [preamble, turn_hint, raw_instructions]
     full = "\n\n".join(p for p in parts if p).strip()
@@ -606,9 +610,42 @@ def compile_amphion_instructions(card: dict[str, Any], *, speak_first: bool = Fa
 
 def _kickoff_text(card: dict[str, Any], lang: str) -> str:
     name = str(card.get("name") or "Host A").strip()
-    partner = str(card.get("partner_name") or "your co-host").strip()
+    partner = str(card.get("partner") or card.get("partner_name") or "your co-host").strip()
     tpl = _KICKOFF_CUES.get(lang, _KICKOFF_CUES["en"])
     return tpl.format(name=name, partner=partner)
+
+
+# Calibrated to AmphionLive-1.0 V4.3 null-state yield head (`decode_presets.py` v4.1: yield_threshold=0.005)
+# and tuned for dynamic talk-show turn-taking mapped to H3's `backchannel_level` (`low` | `mid` | `high`).
+AMPHION_INTERACTION_PROFILES: dict[str, dict[str, Any]] = {
+    "low": {
+        "yield_threshold": 0.015,
+        "yield_window": 3,
+        "min_user_speech_frames": 3,
+        "yield_speech_grace_frames": 3,
+        "bias_window": [6, 38],
+        "start_pad_bias": -1.5,
+        "force_reply_after": 1.2,
+    },
+    "mid": {
+        "yield_threshold": 0.005,
+        "yield_window": 3,
+        "min_user_speech_frames": 2,
+        "yield_speech_grace_frames": 3,
+        "bias_window": [2, 34],
+        "start_pad_bias": -2.0,
+        "force_reply_after": 1.0,
+    },
+    "high": {
+        "yield_threshold": 0.003,
+        "yield_window": 3,
+        "min_user_speech_frames": 2,
+        "yield_speech_grace_frames": 4,
+        "bias_window": [0, 36],
+        "start_pad_bias": -2.4,
+        "force_reply_after": 0.85,
+    },
+}
 
 
 def amphion_decode_overrides(
@@ -617,22 +654,27 @@ def amphion_decode_overrides(
     speak_first: bool = True,
     eop_bias: float | None = None,
     temperature_delta: float = 0.0,
+    backchannel_level: str = "mid",
 ) -> dict[str, Any]:
-    """Translate H3 podcast pacing controls into AmphionLive `session.start` `decode` overrides."""
+    """Translate H3 podcast pacing & backchannel controls into AmphionLive V4.3 `decode` overrides."""
+    lvl = str(backchannel_level or "mid").strip().lower()
+    prof = AMPHION_INTERACTION_PROFILES.get(lvl) or AMPHION_INTERACTION_PROFILES["mid"]
     g = clamp(float(guidance_scale), *GUIDANCE_RANGE)
-    # Higher guidance / positive eop_bias gently lowers pad bias so the model responds briskly.
+    # Higher guidance / positive eop_bias gently lowers pad bias so the host jumps in briskly.
     eop = float(eop_bias) if eop_bias is not None else 0.05
-    g_shift = (g - 1.7) * 1.5
-    temp_shift = float(temperature_delta) * 2.0
-    start_pad_bias = round(clamp(-0.6 - eop * 3.0 - g_shift + temp_shift, -3.5, 1.5), 2)
-    opening_pad_bias = round(clamp(start_pad_bias - (1.2 if speak_first else -0.8), -4.0, 2.0), 2)
+    g_shift = (g - 1.7) * 1.2
+    temp_shift = float(temperature_delta) * 1.5
+    start_pad_bias = round(clamp(float(prof["start_pad_bias"]) - (eop - 0.05) * 2.5 - g_shift + temp_shift, -3.5, -0.5), 2)
+    opening_pad_bias = round(clamp(start_pad_bias - (0.8 if speak_first else -0.4), -4.0, 0.5), 2)
     return {
         "start_pad_bias": start_pad_bias,
         "opening_pad_bias": opening_pad_bias,
-        "yield_threshold": 0.35,
-        "yield_window": 2,
-        "min_user_speech_frames": 4,
-        "force_reply_after": 1.6,
+        "bias_window": list(prof["bias_window"]),
+        "yield_threshold": float(prof["yield_threshold"]),
+        "yield_window": int(prof["yield_window"]),
+        "min_user_speech_frames": int(prof["min_user_speech_frames"]),
+        "yield_speech_grace_frames": int(prof["yield_speech_grace_frames"]),
+        "force_reply_after": float(prof["force_reply_after"]),
         "replay_barge_in": True,
     }
 
@@ -1061,6 +1103,7 @@ class AmphionDuplexPair:
                     speak_first=speak_first_a,
                     eop_bias=eop_bias_a,
                     temperature_delta=temp_delta,
+                    backchannel_level=str(card_a.get("backchannel_level") or "mid"),
                 ),
             }
             if voice_a:
@@ -1078,6 +1121,7 @@ class AmphionDuplexPair:
                     speak_first=not speak_first_a,
                     eop_bias=eop_bias_b,
                     temperature_delta=temp_delta,
+                    backchannel_level=str(card_b.get("backchannel_level") or "mid"),
                 ),
             }
             if voice_b:

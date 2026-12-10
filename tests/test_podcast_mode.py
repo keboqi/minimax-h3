@@ -5658,12 +5658,23 @@ class AmphionLiveBackendTests(unittest.TestCase):
                 tick1 = pair.step(tick0.frame_b, tick0.frame_a)
                 tick2 = pair.step(tick1.frame_b, tick1.frame_a)
 
-        # Verify session.start contract: mode=qa, base_prompt=False, greeting=False, cloned voice_sample.
+        # Verify session.start contract: mode=qa, base_prompt=False, greeting=False, V4.3 talk-show decode, voice_sample.
         self.assertEqual(ws_a.sent_json[0]["type"], "session.start")
         self.assertEqual(ws_a.sent_json[0]["mode"], "qa")
         self.assertIs(ws_a.sent_json[0]["base_prompt"], False)
         self.assertIs(ws_a.sent_json[0]["greeting"], False)
         self.assertIn("voice_sample", ws_a.sent_json[0])
+        dec_a = ws_a.sent_json[0]["decode"]
+        self.assertAlmostEqual(dec_a["yield_threshold"], 0.005, places=4)
+        self.assertEqual(dec_a["yield_window"], 3)
+        self.assertEqual(dec_a["yield_speech_grace_frames"], 3)
+        self.assertEqual(dec_a["bias_window"], [2, 34])
+        # Backchannel levels scale barge-in eagerness from calm ("low") to lively banter ("high").
+        dec_low = amphion_serving.amphion_decode_overrides(backchannel_level="low")
+        dec_high = amphion_serving.amphion_decode_overrides(backchannel_level="high")
+        self.assertLess(dec_high["yield_threshold"], dec_low["yield_threshold"])
+        self.assertLess(dec_high["bias_window"][0], dec_low["bias_window"][0])
+        self.assertLess(dec_high["start_pad_bias"], dec_low["start_pad_bias"])
         # Lead speaker A received an input.text kickoff with respond=True; listener B did not.
         self.assertEqual(ws_a.sent_json[1]["type"], "input.text")
         self.assertIs(ws_a.sent_json[1]["respond"], True)
