@@ -529,6 +529,19 @@ def install_dubbing_page(
             )
         return {"flagged": flagged, "count": len(flagged)}
 
+    @app.post(f"{API}/check-drama3-cues", include_in_schema=False)
+    @guarded
+    def check_drama3_cues(request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        session_id = str(body.get("session") or "")
+        sess = load(session_id)
+        with _llm_gemini.owner_context(owner):
+            issues = review_checks.audit_drama3_cues(
+                sess.segments,
+                api_key=str(body.get("api_key") or ""),
+            )
+        return {"issues": issues, "count": len(issues)}
+
     @app.put(f"{API}/lines", include_in_schema=False)
     @guarded
     def save_table(request: Request, body: dict = Body(...)):

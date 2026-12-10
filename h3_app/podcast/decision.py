@@ -1639,34 +1639,10 @@ def confirm_live_loop(
     Returns ``True`` (stuck loop -> nudge), ``False`` (normal progression -> do NOT interrupt),
     or ``None`` when Decision is unavailable or unreachable.
     """
-    key = decisions.key_or_none(api_key)
-    if key is None or len(utterances) < 3:
+    health = evaluate_live_health(utterances, topic=topic, api_key=api_key)
+    if not isinstance(health, dict) or health.get("loop_prob") is None:
         return None
-    recent = list(utterances)[-8:]
-    transcript = "\n".join(f"{who}: {txt}" for who, txt in recent)
-    context = (
-        (f"Live podcast topic: {topic[:300]}\n\n" if topic else "")
-        + "Most recent live dialogue turns (chronological):\n"
-        + transcript
-    )
-    questions = {
-        "is_loop": decisions.yes_no(
-            "Are the two live podcast hosts genuinely stuck in a repetitive loop—repeating the same "
-            "point, phrase, or hollow agreement without adding new ideas—such that an automatic "
-            "fresh-angle nudge is needed? Answer NO if they are naturally developing the topic, "
-            "telling a story, or merely reusing normal topic keywords.",
-            yes="Genuinely stuck repeating the same phrase or circular agreement with no forward motion.",
-            no="Normal conversation progression, storytelling, or healthy back-and-forth.",
-        )
-    }
-    try:
-        answers = decisions.decide(questions, decisions.text(context), key=key, timeout=15)
-        prob = decisions.yes_probability(answers.get("is_loop"))
-        if prob is None:
-            return None
-        return prob >= 0.65
-    except Exception:
-        return None
+    return bool(health.get("is_loop"))
 
 
 def evaluate_live_health(

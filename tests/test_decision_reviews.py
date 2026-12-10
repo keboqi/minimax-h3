@@ -251,6 +251,15 @@ class DubReviewPageTests(PageTests):
             refused = self.client.post(f"{API}/check-translations", json={"session": created.id}).json()
         self.assertIn("GEMINI_API_KEY", refused["error"])
 
+    def test_check_drama3_cues_route_flags_bad_markup_via_decision(self):
+        lines = [dict(line) for line in self.LINES]
+        lines[0]["drama3_text"] = "When [laughing wildly] we got there"
+        created = self.session(lines, target_language="English")
+        with patch.object(decisions, "key_or_none", return_value="k"),                 patch.object(decisions, "decide", return_value={"cue_ok_0": {"type": "noul", "noul": 0.2}}):
+            res = self.client.post(f"{API}/check-drama3-cues", json={"session": created.id}).json()
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(res["issues"][0]["index"], 0)
+
 
 class MediaReviewTests(unittest.TestCase):
     def setUp(self):

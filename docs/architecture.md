@@ -40,7 +40,8 @@ The UI describes the **next run**. Each completed output has an independent **se
 | h3_app/media.py, outputs.py, gallery_store.py | Contained discovery, explicit output context and complete managed gallery inventory |
 | h3_app/provenance.py | Atomic sidecars, copied-media provenance and escaped metadata rendering. Listeners in `SNAPSHOT_LISTENERS` hear of each new sidecar; the media catalog registers there, so provenance imports neither the catalog nor the gallery |
 | h3_app/prompt_writers/ | One prompt writer module per engine (h3, ltx, qwen, flux3, moss_image, song, drama3) over `common.py`'s uploaded-media handling and Gemini/OpenAI-compatible request |
-| h3_app/llm/ | Gemini and OpenAI-compatible clients: transient keys, temporary Gemini file uploads, generation |
+| h3_app/llm/ | Gemini, Gemini Decision (`decisions.py`), Gemma (`gemma.py`), Basalt local, and OpenAI-compatible clients: session/env key resolution, sliding RPM/TPM rate budgets, short-TTL Files API URI caching, and structured generation |
+| h3_app/media_review.py, take_review.py, audio/decision_qc.py | Shared Gemini Decision quality-control layer: context-safe bounded background review pool, `.review.json` sidecar scores/tags, two-stage semantic library reranking, comparative take ranking, continuity audits, and multi-take Voice Design/SFX/TTS/BGM auditioning |
 | h3_app/workers/ | Isolated uv environments, setup steps with cancellation, resident JSON-line worker processes, and `SingleBundleWorker` VRAM lifecycles (`managed.py`) |
 | prompts/ | Writer system prompts for each engine, read through h3_app/config.py |
 | h3_app/song_brief.py, h3_ui/song_controls.py, song_takes.py | Song planning and checks, Song-specific controls and the session take history for Music 3 and YuE2 |
