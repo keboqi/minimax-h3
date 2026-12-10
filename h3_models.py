@@ -1605,6 +1605,7 @@ def selftest() -> None:
         *TURBO_FUSION_MODEL_KEYS,
         "pdmd_4step_lora",
         "dmad_4step_lora",
+        "dmad_8step_lora",
         "larry_turbo_lora",
         "seedvr2_3b_fp16",
         "seedvr2_3b_nvfp4",

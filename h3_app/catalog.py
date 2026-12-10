@@ -13,7 +13,7 @@ from h3_app.settings import (
     PRESETS,
     PRESET_MODEL_PROFILES,
     H3_REGENERATE_16, H3_REGENERATE_384,
-    PDMD_4STEP as PDMD_4STEP_LORA, DMAD_4STEP as DMAD_4STEP_LORA,
+    PDMD_4STEP as PDMD_4STEP_LORA, DMAD_4STEP as DMAD_4STEP_LORA, DMAD_8STEP as DMAD_8STEP_LORA,
     PIKA_FLEX, PIKA_FLEX_SIGMAS as PIKA_FLEX_SIGMAS,
     LIGHTX2V_FUSION_4STEP_FULL, LIGHTX2V_FUSION_8STEP_FULL,
     preset_settings,
@@ -771,6 +771,7 @@ PDMD_REFINEMENT_SETTINGS = {
 STANDARD_TURBO_LORA_SETTINGS = {
     **PDMD_REFINEMENT_SETTINGS,
     DMAD_4STEP_LORA: TurboSpec(4, 1.0, "dmad_4step_lora", "dmad_4step_lora"),
+    DMAD_8STEP_LORA: TurboSpec(8, 1.0, "dmad_8step_lora", "dmad_8step_lora"),
     PIKA_FLEX: TurboSpec(6, 1.0, "pika_flex_fl2va_lora", "pika_flex_ref2va_lora"),
 }
 LIGHTX2V_FUSION_TURBO_SETTINGS = {

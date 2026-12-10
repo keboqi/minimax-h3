@@ -5,7 +5,7 @@ QWEN35_H3_REPO = "https://github.com/alisson-anjos/ComfyUI-Qwen3.5-H3.git"
 QWEN35_H3_REF = "de9835a31a0c200b6149bb84e84d2df015c2b622"
 CONTROLNET_AUX_REF = "c2655d2970d810d8a3d71deed204cdf416b66132"
 CONTROLNET_AUX_REPO = "https://github.com/Fannovel16/comfyui_controlnet_aux.git"
-KJNODES_REF = "e44b59eac99910372ccc14d55f8ac377a254c5c7"
+KJNODES_REF = "2a64f592a9b27166642527dd42f759bc73431286"
 KJNODES_REPO = "https://github.com/kijai/ComfyUI-KJNodes.git"
 LARRY_TURBO_REF = (
     "4274783a23afcfdbea3b4876cb79effd6c510785"  # v1.2.3+ audio/reference fixes
@@ -40,5 +40,5 @@ MOGE_REPO = "https://github.com/microsoft/MoGe.git"
 UTILS3D_MOGE_REF = "62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
 UTILS3D_MOGE_REPO = "https://github.com/EasternJournalist/utils3d-moge.git"
 # CodecOPSD (research/non-commercial code license): standalone ComfyUI pack lives under comfyui/.
-CODECOPSD_REF = "9ab8dc0f4be972d537d9082d0e64f5103f957903"
+CODECOPSD_REF = "436128ba74b67ea8722cb2530fdfb1053736f006"
 CODECOPSD_REPO = "https://github.com/Kiteretsu77/CodecOPSD.git"

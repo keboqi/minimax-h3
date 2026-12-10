@@ -44,7 +44,7 @@ PLAYWRIGHT_REQUIREMENT = "playwright==1.62.0"  # Soundstage stage-frame capture.
 TIMM_REQUIREMENT = "timm>=1.0.27,<1.1"
 DEPTH_PRO2_EXTRA_REQUIREMENTS = ("pillow-heif>=0.20", "av>=14.1")
 H3_AUDIO_T8_REPO = "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git"
-H3_AUDIO_T8_REF = "2820d285ce2b563008715a4a04b8b000727f3de7"  # v1.108.0: Core 0.45+ FinalLayer grids & AV fixes
+H3_AUDIO_T8_REF = "523e1af41530d83bc5e38825d43b8d48430669d3"  # v1.110.0: Director reference scopes, footage ingest & AV fixes
 
 # ComfyUI v0.48.0: native Ideogram 4.6 Dev support (#18322, #18325), MiniMax-H3
 # MLP chunking (#18298), Spark-Attn (#17988), VSA2 (#18281), and comfy-kitchen 0.2.43.
@@ -1144,7 +1144,7 @@ breeze_omni_fingerprint = vllm_omni_fingerprint
 breeze_omni_install_commands = vllm_omni_install_commands
 
 # Basalt local LLM engine (Blackwell sm_120 NVFP4 MoE serving with native sleep/wake).
-BASALT_VERSION = "v0.7.1"
+BASALT_VERSION = "v0.7.2"
 BASALT_REPO = "jesdga95/basalt"
 BASALT_READY_MARKER = "h3-basalt-ready.txt"
 BASALT_PYTHON = "3.12"

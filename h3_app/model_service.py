@@ -145,6 +145,7 @@ def load_model_config(*, runtime: RuntimeConfig) -> ModelConfig:
             "pdmd_4step_lora", MODEL_SPECS["pdmd_4step_lora"].local_name
         ),
         dmad_4step_lora=dmad_lora,
+        dmad_8step_lora=data.get("dmad_8step_lora", MODEL_SPECS["dmad_8step_lora"].local_name),
         pika_flex_fl2va_lora=data.get("pika_flex_fl2va_lora", MODEL_SPECS["pika_flex_fl2va_lora"].local_name),
         pika_flex_ref2va_lora=data.get("pika_flex_ref2va_lora", MODEL_SPECS["pika_flex_ref2va_lora"].local_name),
         turbo_fusion_4step_full_lora=data.get(

@@ -75,6 +75,7 @@ class ModelConfig:
     seedvr2_vae_source: str = "unknown"
     pdmd_4step_lora: str | None = None
     dmad_4step_lora: str | None = None
+    dmad_8step_lora: str | None = MODEL_SPECS["dmad_8step_lora"].local_name
     pika_flex_fl2va_lora: str | None = MODEL_SPECS["pika_flex_fl2va_lora"].local_name
     pika_flex_ref2va_lora: str | None = MODEL_SPECS["pika_flex_ref2va_lora"].local_name
     turbo_fusion_4step_full_lora: str | None = MODEL_SPECS["turbo_fusion_4step_full_lora"].local_name

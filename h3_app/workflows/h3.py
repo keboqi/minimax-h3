@@ -18,6 +18,7 @@ from h3_app.catalog import (
     DEFAULT_RESULT_FORMAT,
     DEFAULT_SLA_PRESET,
     DMAD_4STEP_LORA,
+    DMAD_8STEP_LORA,
     PIKA_FLEX,
     PIKA_FLEX_SIGMAS,
     FUSED_MODULATION_NODE,
@@ -100,7 +101,7 @@ def turbo_required_nodes(
         return {CORE_LORA_LOADER_NODE, CORE_SAMPLER_NODE, "ManualSigmas", "H3RegeneratePrepareLatent"}
     if turbo_variant in STANDARD_TURBO_LORA_SETTINGS:
         required = {CORE_LORA_LOADER_NODE, CORE_SAMPLER_NODE}
-        if turbo_variant in {DMAD_4STEP_LORA, PIKA_FLEX}:
+        if turbo_variant in {DMAD_4STEP_LORA, DMAD_8STEP_LORA, PIKA_FLEX}:
             required.add(H3_SIGMA_SHIFT_NODE)
         if turbo_variant == PIKA_FLEX:
             required.add("ManualSigmas")

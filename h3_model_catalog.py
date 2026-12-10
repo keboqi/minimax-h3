@@ -837,6 +837,14 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             "d3ee9f599ef1ac2d76850e90372ce9064fdc2c16e7f3de6a7ba9bc90cb91eb1b"
         ),
     ),
+    "dmad_8step_lora": ModelSpec(
+        "ZhengmingYu/DMAD", "loras",
+        "minimax_h3/dmad_minimax_h3_8step_full_critic_comfyui.safetensors",
+        "DMAD 8-step full-critic LoRA · official exact ComfyUI BF16 conversion",
+        expected_sha256=(
+            "acb2c015ca171eb175165fca962ba29e2ace8a78f6ce015017561c4b78474933"
+        ),
+    ),
     "larry_turbo_lora": ModelSpec(
         LARRY_TURBO_REPO,
         "loras",
@@ -1660,6 +1668,7 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     "image_vae_500k",
     "pdmd_4step_lora",
     "dmad_4step_lora",
+    "dmad_8step_lora",
     "pika_flex_fl2va_lora",
     "pika_flex_ref2va_lora",
     "turbo_8step_lora",
@@ -1757,6 +1766,7 @@ def _build_config(manifest_name: str) -> dict[str, Any]:
         "turbo_8step_ref_source": turbo_8step_ref_lora.source,
         "pdmd_4step_lora": MODEL_SPECS["pdmd_4step_lora"].local_name,
         "dmad_4step_lora": MODEL_SPECS["dmad_4step_lora"].local_name,
+        "dmad_8step_lora": MODEL_SPECS["dmad_8step_lora"].local_name,
         "pika_flex_fl2va_lora": MODEL_SPECS["pika_flex_fl2va_lora"].local_name,
         "pika_flex_ref2va_lora": MODEL_SPECS["pika_flex_ref2va_lora"].local_name,
         **{key: MODEL_SPECS[key].local_name for key in TURBO_FUSION_MODEL_KEYS},
