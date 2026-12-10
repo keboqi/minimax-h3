@@ -729,12 +729,15 @@ def compare_media_pair(
     }
 
 
+SEMANTIC_RERANK_LIMIT = 80
+
+
 def rerank_media_by_query(
     items: Sequence[tuple[str, str]],
     query: str,
     *,
     key: str = "",
-    limit: int = 20,
+    limit: int = SEMANTIC_RERANK_LIMIT,
 ) -> list[tuple[str, float]]:
     """Semantic query re-ranking of media library text summaries in one Decision call."""
     cleaned_query = " ".join(str(query or "").split())[:300]

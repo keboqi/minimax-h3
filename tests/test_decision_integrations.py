@@ -799,5 +799,67 @@ class BatchedPodcastAndWaveformQcTests(unittest.TestCase):
         self.assertEqual(res["winner_index"], 1)
 
 
+class MediaSemanticPoolAndCacheTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_two_stage_semantic_pool_finds_older_catalog_item_and_caches_by_version(self):
+        from h3_ui.media.state import MediaPageServices, MediaPageState
+
+        files = []
+        for idx in range(65):
+            name = "vintage_lighthouse_storm.png" if idx == 64 else f"recent_item_{idx:02d}.png"
+            p = self.root / name
+            p.write_bytes(b"\x89PNG")
+            files.append(p)
+
+        class FakeCtrl:
+            def refresh_media_page(self, mode, limit, paths):
+                chosen = list(paths.paths)[:limit]
+                items = [(p, f"Caption for {p.stem}") for p in chosen]
+                return SimpleNamespace(paths=chosen, items=items, total=paths.total, next_cursor=None, status="Ready")
+
+        class DeepIndex:
+            def __init__(self):
+                self.versions = {"Image": 1}
+
+            def summary(self):
+                return {"Image": len(files), "Video": 0, "Audio": 0}, {"Image": ["Flux"]}
+
+            def inventory(self, mode, query="", favorite=False, *, limit=50, engine="", sort="newest"):
+                q = (query or "").strip().lower()
+                matched = [p for p in files if (not q or q in p.name.lower())][: (limit or len(files))]
+                recs = tuple({"path": str(p), "favorite": 0} for p in matched)
+                return SimpleNamespace(paths=tuple(matched), records=recs, total=len(files), kind=mode)
+
+        idx_obj = DeepIndex()
+        state = MediaPageState(MediaPageServices(controller=FakeCtrl(), index=lambda: idx_obj, enhance=False))
+
+        def score_reply(questions, _text, **_kw):
+            out = {}
+            for qk in questions:
+                num = int(qk.split("_", 1)[1])
+                # Stage 1 puts the lexical match (files[64], vintage_lighthouse_storm.png) at index 0!
+                out[qk] = _score(4.0 if num == 0 else 0.5)
+            return out
+
+        with patch.object(decisions, "key_or_none", return_value="k"),                 patch.object(decisions, "decide", side_effect=score_reply) as decide_mock:
+            first = state.items("Image", "lighthouse", False, "", "newest", 10, semantic=True)
+            second = state.items("Image", "lighthouse", False, "", "newest", 10, semantic=True)
+            self.assertEqual(decide_mock.call_count, 1)  # Second call served from LRU cache!
+            self.assertTrue(first["semantic"])
+            self.assertEqual(len(first["items"]), 10)
+            self.assertEqual(first["items"][0]["name"], "vintage_lighthouse_storm.png")
+            self.assertEqual(second["items"][0]["name"], "vintage_lighthouse_storm.png")
+            self.assertTrue(first["more"])
+
+            # Bumping catalog version invalidates the semantic cache cleanly.
+            idx_obj.versions["Image"] = 2
+            state.items("Image", "lighthouse", False, "", "newest", 10, semantic=True)
+            self.assertEqual(decide_mock.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
