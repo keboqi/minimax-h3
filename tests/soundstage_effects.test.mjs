@@ -454,7 +454,7 @@ test("shot effects edit popup toggles Show depth / Hide depth alongside Show seg
   const h = (tag, attrs = {}, ...children) => ({tag, ...attrs,
     children: children.flat(Infinity).filter((child) => child != null && child !== false)});
   const walk = (node) => typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : [];
-  const text = (node) => typeof node === "object" ? (node.children || []).map(text).join("") : String(node);
+  const text = (node) => typeof node === "object" ? (node.textContent ?? (node.children || []).map(text).join("")) : String(node);
   const dialog = makeNode("dialog");
   const $ = (id) => id === "effect-pass-dialog" ? dialog : null;
   const shot = {
@@ -572,7 +572,7 @@ test("single-shot effects edit supports AI enhance direction, auto-segment contr
   const h = (tag, attrs = {}, ...children) => ({tag, ...attrs,
     children: children.flat(Infinity).filter((child) => child != null && child !== false)});
   const walk = (node) => typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : [];
-  const text = (node) => typeof node === "object" ? (node.children || []).map(text).join("") : String(node);
+  const text = (node) => typeof node === "object" ? (node.textContent ?? (node.children || []).map(text).join("")) : String(node);
   const dialog = makeNode("dialog");
   const $ = (id) => id === "effect-pass-dialog" ? dialog : null;
 
@@ -1241,7 +1241,7 @@ test("stage preserves explicit look_3d/dolly_focus parallax when manual 3D Look 
   const h = (tag, attrs = {}, ...children) => ({tag, ...attrs,
     children: children.flat(Infinity).filter((child) => child != null && child !== false)});
   const walk = (node) => typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : [];
-  const text = (node) => typeof node === "object" ? (node.children || []).map(text).join("") : String(node);
+  const text = (node) => typeof node === "object" ? (node.textContent ?? (node.children || []).map(text).join("")) : String(node);
   const dialog = makeNode("dialog");
   const $ = (id) => id === "effect-pass-dialog" ? dialog : null;
 
@@ -1403,4 +1403,82 @@ test("WebGPU optical DoF exposes VOGEL16, near-field CoC dilation, layer defocus
   };
   paintStage({back, front, overlay}, {shot, background: shot, fading: false, time: 0.05}, true);
   assert.equal(back.style.filter, "none");
+});
+
+test("MoGe-2 normal visualization, alpha-weighted fsBakeNormalAo fallback, and Show normals toggles work across pass and picker", async (t) => {
+  const {colorizeNormalRgba} = await import("../h3_ui/drama3/page/effects.js");
+  const {WGSL_PREP} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {openEffectsPicker} = await import("../h3_ui/drama3/page/effects_picker.js");
+
+  // 1) colorizeNormalRgba converts OpenCV (+Y down, B=-nz) to human-readable (+Y up, periwinkle +Z) while preserving A=0.
+  const px = new Uint8ClampedArray([
+    128, 128, 255, 255, // front-facing wall (0, 0, -1) -> (128, 127, 255, 255)
+    128, 0, 0, 255,     // upward-facing floor (0, -1, 0) -> bright green (128, 255, 128, 255)
+    128, 128, 255, 0,   // masked sky (A=0) -> left transparent
+  ]);
+  colorizeNormalRgba(px);
+  assert.deepEqual([...px.slice(0, 4)], [128, 127, 255, 255]);
+  assert.deepEqual([...px.slice(4, 8)], [128, 255, 128, 255]);
+  assert.equal(px[11], 0);
+
+  // 2) WGSL_PREP fsBakeNormalAo blends MoGe-2 RGBA validity with Depth Pro 2 fallback via 4-tap alpha-weighted lookup.
+  assert.ok(WGSL_PREP.includes("let mogeCov = clamp(w00 + w10 + w01 + w11, 0.0, 1.0);"));
+  assert.ok(WGSL_PREP.includes("let blended = mix(nDepth, nMoge, mogeCov);"));
+
+  // 3) Quick preset picker (openEffectsPicker) renders Show normals / Hide normals mutually exclusively with Show depth.
+  const makeNode = (tag) => ({
+    tag, style: {}, dataset: {}, classList: {toggle() {}, add() {}, remove() {}}, children: [], value: tag === "select" ? "shot" : "",
+    removeAttribute() {}, setAttribute(k, v) { this[k] = v; },
+    addEventListener() {}, removeEventListener() {},
+    decode: () => Promise.resolve(),
+    getContext: () => null,
+    replaceChildren(...nodes) { this.children = nodes; },
+    querySelector: () => ({textContent: ""}),
+    querySelectorAll: () => [],
+    showModal() { this.open = true; },
+    close() { this.open = false; this.onclose?.(); },
+  });
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const prevImg = Object.getOwnPropertyDescriptor(globalThis, "Image");
+  Object.defineProperty(globalThis, "window", {value: {matchMedia: () => null}, configurable: true});
+  Object.defineProperty(globalThis, "Image", {value: class { set src(v) { this._src = v; } decode() { return Promise.resolve(); } }, configurable: true});
+  t.after(() => {
+    prevWin ? Object.defineProperty(globalThis, "window", prevWin) : delete globalThis.window;
+    prevImg ? Object.defineProperty(globalThis, "Image", prevImg) : delete globalThis.Image;
+  });
+
+  const h = (tag, attrs = {}, ...children) => {
+    const node = {...makeNode(tag), ...attrs};
+    node.children = children.flat(Infinity).filter((c) => c != null && c !== false);
+    return node;
+  };
+  const walk = (node) => typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : [];
+  const text = (node) => typeof node === "object" ? (node.textContent ?? (node.children || []).map(text).join("")) : String(node);
+  const pickerDialog = makeNode("dialog");
+  pickerDialog.open = true;
+  openEffectsPicker({
+    h,
+    dialog: pickerDialog,
+    row: {index: 0, image: "/still/s0.jpg", effects: []},
+    orientation: "landscape",
+    presets: {light_3d: {kind: "lighting", label: "3D Light", description: "3D relighting"}},
+    depthUrl: "/depth/s0.png",
+    depthMeta: {inv_min: 0, inv_max: 0.5},
+    normalUrl: "/normal/s0.png",
+    save: async () => true,
+    restoreFocus: () => {},
+  });
+
+  const findBtn = (lbl) => walk(pickerDialog).find((n) => n.tag === "button" && text(n) === lbl);
+  const frameNode = walk(pickerDialog).find((n) => n.class === "effect-preview-frame");
+  assert.ok(findBtn("Show depth"));
+  assert.ok(findBtn("Show normals"));
+  findBtn("Show depth").onclick();
+  assert.equal(frameNode.dataset.showDepth, "true");
+  assert.equal(frameNode.dataset.showNormal, "false");
+  findBtn("Show normals").onclick();
+  assert.equal(frameNode.dataset.showNormal, "true");
+  assert.equal(frameNode.dataset.showDepth, "false");
+  assert.ok(findBtn("Hide normals"));
+  pickerDialog.close();
 });

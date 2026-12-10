@@ -725,7 +725,17 @@ export async function paintDepthVisualization(canvas, depthUrl) {
   return true;
 }
 
-/** Paint a shot's view-space RGB8 normal PNG onto ``canvas`` as an inspectable normal overlay. */
+/** Convert OpenCV hemisphere RGBA normal pixels (nx*0.5+0.5, ny*0.5+0.5, -nz, validA) in-place to standard (+X right, +Y up, +Z camera) normal map colors. */
+export function colorizeNormalRgba(data) {
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] === 0) continue;
+    data[i + 1] = 255 - data[i + 1];
+    data[i + 2] = Math.min(255, 128 + ((data[i + 2] + 1) >> 1));
+  }
+  return data;
+}
+
+/** Paint a shot's view-space RGBA8 normal PNG onto ``canvas`` as an inspectable normal-map overlay. */
 export async function paintNormalVisualization(canvas, normalUrl) {
   if (!canvas || !normalUrl) return false;
   await preloadEffectNormals([{ normal_url: normalUrl }]);
@@ -737,6 +747,11 @@ export async function paintNormalVisualization(canvas, normalUrl) {
   if (!ctx) return false;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(img, 0, 0);
+  if (ctx.getImageData && ctx.putImageData) {
+    const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    colorizeNormalRgba(frame.data);
+    ctx.putImageData(frame, 0, 0);
+  }
   return true;
 }
 

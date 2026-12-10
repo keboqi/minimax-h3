@@ -32,36 +32,40 @@ ENCODE_NORMAL = _load_normal_encoder()
 
 
 class SoundStageEffectNormalTests(unittest.TestCase):
-    def test_encode_moge2_normal_artifacts_hemisphere_and_mask(self):
-        height, width = 16, 24
+    def test_encode_moge2_normal_artifacts_hemisphere_grazing_and_rgba_mask(self):
+        height, width = 20, 24
         normals = np.zeros((height, width, 3), dtype=np.float32)
         normals[:, :] = [0.0, 0.0, -1.0]  # front-facing in OpenCV camera space
         normals[0:4, 0:8] = [0.6, -0.8, 0.0]  # right + upward-facing
-        normals[4:8, 0:8] = [0.0, 0.0, 1.0]  # backfacing -> should flip to (0, 0, -1)
-        normals[8:12, 0:8] = [np.nan, 0.0, -1.0]  # invalid NaN -> fallback (0, 0, -1)
+        normals[4:8, 0:8] = [0.0, 0.0, 1.0]  # purely backfacing -> degenerate fallback (0, 0, -1)
+        normals[8:12, 0:8] = [np.nan, 0.0, -1.0]  # invalid NaN -> alpha=0 fallback
+        normals[16:20, 0:8] = [0.96, 0.0, 0.28]  # wide-angle grazing +X normal (nz > 0) -> must keep +X azimuth!
 
-        mask = np.ones((height, width), dtype=bool)
-        mask[12:16, 0:8] = False  # masked out -> fallback (0, 0, -1)
+        mask = np.ones((height, width), dtype=np.float32)
+        mask[12:16, 0:8] = 0.2  # float sigmoid mask <= 0.5 -> alpha=0 masked out
 
         png_img, meta = ENCODE_NORMAL(normals, mask, DEFAULT_SOUNDSTAGE_NORMAL_MODEL)
-        self.assertEqual(png_img.mode, "RGB")
+        self.assertEqual(png_img.mode, "RGBA")
         self.assertEqual(png_img.size, (width, height))
         self.assertEqual(meta["preset"], DEFAULT_SOUNDSTAGE_NORMAL_MODEL)
-        self.assertEqual(meta["encoding"], "view_opencv_hemisphere")
+        self.assertEqual(meta["encoding"], "view_opencv_hemisphere_rgba")
         self.assertLess(meta["valid_fraction"], 1.0)
 
         arr = np.asarray(png_img, dtype=np.uint8)
-        # Front-facing (0, 0, -1) -> (128, 128, 255)
-        self.assertEqual(tuple(int(v) for v in arr[2, 16]), (128, 128, 255))
-        # Right + upward (0.6, -0.8, 0.0) -> R ~ 204, G ~ 26, B = 0
+        # Front-facing (0, 0, -1) -> (128, 128, 255, 255)
+        self.assertEqual(tuple(int(v) for v in arr[2, 16]), (128, 128, 255, 255))
+        # Right + upward (0.6, -0.8, 0.0) -> R ~ 204, G ~ 26, B = 0, A = 255
         self.assertAlmostEqual(int(arr[2, 4, 0]), 204, delta=1)
         self.assertAlmostEqual(int(arr[2, 4, 1]), 26, delta=1)
         self.assertEqual(int(arr[2, 4, 2]), 0)
-        # Backfacing flipped to (0, 0, -1)
-        self.assertEqual(tuple(int(v) for v in arr[6, 4]), (128, 128, 255))
-        # NaN and masked pixels fall back to (0, 0, -1)
-        self.assertEqual(tuple(int(v) for v in arr[10, 4]), (128, 128, 255))
-        self.assertEqual(tuple(int(v) for v in arr[14, 4]), (128, 128, 255))
+        self.assertEqual(int(arr[2, 4, 3]), 255)
+        # Purely backfacing (0, 0, +1) -> fallback (128, 128, 255, 255)
+        self.assertEqual(tuple(int(v) for v in arr[6, 4]), (128, 128, 255, 255))
+        # NaN and masked pixels encode alpha = 0 so fsBakeNormalAo blends back to Depth Pro 2 normals
+        self.assertEqual(tuple(int(v) for v in arr[10, 4]), (128, 128, 255, 0))
+        self.assertEqual(tuple(int(v) for v in arr[14, 4]), (128, 128, 255, 0))
+        # Grazing perspective +X normal [0.96, 0.0, +0.28] projects to (+1, 0, 0) instead of flipping 180 deg to (-1, 0, 0)!
+        self.assertEqual(tuple(int(v) for v in arr[18, 4]), (255, 128, 0, 255))
 
     def test_optional_off_mode_and_cache_lookup(self):
         self.assertEqual(effect_normal.normalize_normal_model("unknown"), DEFAULT_SOUNDSTAGE_NORMAL_MODEL)
