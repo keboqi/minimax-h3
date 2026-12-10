@@ -206,6 +206,31 @@ def prepare_haru_checkpoint(runtime) -> None:
     )
 
 
+def prepare_amphionlive_env(runtime, log_path: Path) -> None:
+    from h3_app.podcast import amphion_serving
+
+    if os.name != "posix":
+        raise RuntimeError("AmphionLive (amphion_live) requires Linux")
+    log(f"AmphionLive environment: installing if needed (log: {log_path})")
+    amphion_serving.prepare_amphionlive_env(runtime, log_path, report=log)
+
+
+def prepare_amphionlive_checkpoint(runtime) -> None:
+    from h3_app.podcast import amphion_serving
+    from h3_app.podcast.schema import default_serving
+    from h3_models import resolve_hf_token
+
+    model_ref = default_serving()["model_path"]
+    log(f"AmphionLive checkpoint ({model_ref}): checking")
+    amphion_serving.ensure_amphion_assets_local(
+        model_ref,
+        runtime.comfy_dir / "models",
+        token=resolve_hf_token(),
+        log=log,
+        ram=True,
+    )
+
+
 def prepare_basalt(runtime) -> None:
     from h3_app.llm import basalt as basalt_runtime
     from h3_app.llm.config import load_llm_settings
@@ -254,10 +279,16 @@ def plan(groups: tuple[str, ...], runtime, log_dir: Path, *, files: bool = True,
         from h3_app.podcast.schema import default_serving
 
         serving = default_serving()
-        if serving["backend"] == "haru_vllm" and not serving["endpoint_url"]:
-            haru_log = log_dir / f"haru_vllm_{time.strftime('%Y%m%d-%H%M%S')}.log"
-            steps.append(("vLLM-Omni (haru_vllm) environment", lambda: prepare_haru_vllm(runtime, haru_log)))
-        steps.append(("Haru checkpoint", lambda: prepare_haru_checkpoint(runtime)))
+        if serving["backend"] == "amphion_live":
+            if not serving["endpoint_url"]:
+                amp_log = log_dir / f"amphionlive_{time.strftime('%Y%m%d-%H%M%S')}.log"
+                steps.append(("AmphionLive environment", lambda: prepare_amphionlive_env(runtime, amp_log)))
+            steps.append(("AmphionLive checkpoint & Talker", lambda: prepare_amphionlive_checkpoint(runtime)))
+        else:
+            if serving["backend"] == "haru_vllm" and not serving["endpoint_url"]:
+                haru_log = log_dir / f"haru_vllm_{time.strftime('%Y%m%d-%H%M%S')}.log"
+                steps.append(("vLLM-Omni (haru_vllm) environment", lambda: prepare_haru_vllm(runtime, haru_log)))
+            steps.append(("Haru checkpoint", lambda: prepare_haru_checkpoint(runtime)))
     if "basalt" in groups and others:
         steps.append(("Basalt local LLM runtime", lambda: prepare_basalt(runtime)))
     return steps

@@ -25,7 +25,7 @@ from h3_app.errors import H3Error
 from h3_app.llm import decisions
 from h3_app.llm.gemini import owner_context
 from h3_app.podcast import decision as podcast_decision
-from h3_app.podcast import haru_serving, live as podcast_live, music as podcast_music, planner, post
+from h3_app.podcast import amphion_serving, haru_serving, live as podcast_live, music as podcast_music, planner, post
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import sfx_policy
 from h3_app.podcast import speakers as podcast_speakers
@@ -416,12 +416,14 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "serving_backends": [
                 {"id": "haru_vllm", "label": "vLLM-Omni / haru_vllm (Managed Full-Duplex)", "default_port": 8098},
                 {"id": "haru_llama", "label": "haru_llama (GGUF CPU-Split · ~18 GiB)", "default_port": 8097},
+                {"id": "amphion_live", "label": "AmphionLive-1.0 (Full-Duplex · 13–29 GiB)", "default_port": 8765},
             ],
             "haru_models": [
                 {"id": "higurashi-ai/Haru-122B-A10B-Preview-NVFP4", "label": "Haru-122B NVFP4 (1 Blackwell 96 GB GPU · haru_vllm)"},
                 {"id": "higurashi-ai/Haru-4B", "label": "Haru-4B (1 GPU · ~10 GiB · haru_vllm)"},
                 {"id": "higurashi-ai/Haru-122B-A10B-Preview", "label": "Haru-122B BF16 (4×80 GB GPUs · haru_vllm)"},
             ],
+            "amphion_models": list(amphion_serving.AMPHION_MODEL_PRESETS),
             "export_rates": list(podcast_schema.EXPORT_SAMPLE_RATES),
             "languages": [{"code": c, "label": label} for c, label in podcast_schema.PODCAST_LANGUAGES],
             "max_parallel_scenes": podcast_schema.MAX_PARALLEL_SCENES,
@@ -995,15 +997,15 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             ]
             if not indices:
                 raise H3Error("All chapters are already rendered and none are flagged for retake.")
-        is_vllm = proj["serving"].get("backend") == "haru_vllm"
+        supports_parallel = proj["serving"].get("backend") in podcast_schema.PARALLEL_SERVING_BACKENDS
         max_ch_par = max(1, podcast_schema.MAX_PARALLEL_SCENES // takes_count)
         eff_par = (
             1
-            if len(indices) <= 1 or not is_vllm
+            if len(indices) <= 1 or not supports_parallel
             else max(1, min(max_ch_par, parallel_override or int(proj["serving"].get("parallel_scenes") or podcast_schema.DEFAULT_PARALLEL_SCENES), len(indices)))
         )
         if takes_count > 1:
-            take_mode = f"{takes_count}× parallel takes" if is_vllm else f"{takes_count} sequential takes"
+            take_mode = f"{takes_count}× parallel takes" if supports_parallel else f"{takes_count} sequential takes"
             mode_note = f"{eff_par}× parallel chapters · {take_mode}" if eff_par > 1 else take_mode
         else:
             mode_note = f"{eff_par}× parallel" if eff_par > 1 else "sequential"

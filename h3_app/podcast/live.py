@@ -33,6 +33,7 @@ from .schema import (
     FADE_MS,
     FRAME_SAMPLES,
     GUIDANCE_RANGE,
+    PARALLEL_SERVING_BACKENDS,
     PODCAST_LANGUAGE_CODES,
     PREV_TAIL_SECONDS,
     PodcastStore,
@@ -813,7 +814,8 @@ class LiveSimulatorRunner:
             direction=initial,
         )
         self._lock = threading.Lock()
-        self._pair: haru_serving.HaruDuplexPair | None = None
+        self._pair: Any = None
+        self._pace_realtime = True
 
     def update_mix(
         self,
@@ -1227,7 +1229,7 @@ class LiveSimulatorRunner:
             else:
                 eop_a, eop_b = -0.05, 0.16
 
-        open_kwargs = dict(
+        open_kwargs: dict[str, Any] = dict(
             card_a=card_a,
             card_b=card_b,
             ref_a_b64=ref_a_b64,
@@ -1244,20 +1246,22 @@ class LiveSimulatorRunner:
             timeout=90.0,
             label_prefix="live",
         )
+        if self.config.backend == "amphion_live" and not self._pace_realtime:
+            open_kwargs["step_pace_s"] = 0.0
 
-        # When vLLM-Omni has >= 4 session slots configured (parallel_scenes >= 2), pre-warm the
+        # When a multi-session backend has >= 4 session slots configured (parallel_scenes >= 2), pre-warm the
         # replacement pair BEFORE closing the old pair to eliminate 1–4 s MP3 starvation on swaps.
         serving_cfg = self.project.get("serving") if isinstance(self.project.get("serving"), dict) else {}
         can_prewarm = (
             is_pivot
             and self._pair is not None
-            and self.config.backend == "haru_vllm"
+            and self.config.backend in PARALLEL_SERVING_BACKENDS
             and int(serving_cfg.get("parallel_scenes") or 1) >= 2
         )
         if can_prewarm:
             old_pair = self._pair
             try:
-                pair, tick0 = haru_serving.HaruDuplexPair.open(self.config, **open_kwargs)
+                pair, tick0 = haru_serving.open_duplex_pair(self.config, **open_kwargs)
                 self._pair = pair
                 if old_pair is not None:
                     old_pair.close()
@@ -1268,7 +1272,7 @@ class LiveSimulatorRunner:
         else:
             self._close_pair()
 
-        pair, tick0 = haru_serving.HaruDuplexPair.open(self.config, **open_kwargs)
+        pair, tick0 = haru_serving.open_duplex_pair(self.config, **open_kwargs)
         self._pair = pair
         return tick0.frame_a, tick0.frame_b, tick0.text_a, tick0.text_b
 
@@ -1323,6 +1327,7 @@ class LiveSimulatorRunner:
         pivot_max_wait_ticks: int = LIVE_PIVOT_MAX_WAIT_TICKS,
     ) -> LiveTakeRecord:
         """Main synchronous 7.5 Hz live loop (intended to run in a worker thread)."""
+        self._pace_realtime = bool(pace_realtime)
         default_soft, default_hard = live_rollover_ticks_for_context(self.config.max_model_len)
         cap_ticks = int(LIVE_MAX_DURATION_S / LIVE_FRAME_PERIOD_S)
         if max_ticks is not None:
@@ -1380,7 +1385,8 @@ class LiveSimulatorRunner:
             return elapsed, ra, rb
 
         try:
-            self.on_event({"type": "status", "status": "Connecting live dual Haru sessions…"})
+            engine_lbl = "AmphionLive" if self.config.backend == "amphion_live" else "Haru"
+            self.on_event({"type": "status", "status": f"Connecting live dual {engine_lbl} sessions…"})
             last_a, last_b, txt_a, txt_b = self._open_pair(self.direction, is_pivot=False)
             self.on_event({
                 "type": "ready",

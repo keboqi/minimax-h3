@@ -58,6 +58,7 @@ from h3_requirements import (
     vllm_omni_ref,
 )
 
+from . import amphion_serving
 from .schema import (
     DEFAULT_GUIDANCE_SCALE,
     DEFAULT_PARALLEL_SCENES,
@@ -69,11 +70,14 @@ from .schema import (
     MAX_PARALLEL_SCENES,
     MAX_PARALLEL_TAKES,
     MUTUAL_PAD_FRAMES,
+    PARALLEL_SERVING_BACKENDS,
     SAMPLE_RATE_NATIVE,
     SCENE_DURATION_RANGE_S,
     SERVING_BACKENDS,
     archive_current_scene_take,
     clamp,
+    default_model_for_backend,
+    default_port_for_backend,
     default_serving,
     resolve_project_file,
     resolve_scene_index,
@@ -742,7 +746,7 @@ COEXISTING_FAMILIES = frozenset({"podcast_render", "podcast_haru"})
 
 @dataclass(frozen=True)
 class HaruServerConfig:
-    backend: str = DEFAULT_SERVING_BACKEND  # "haru_vllm" | "haru_llama"
+    backend: str = DEFAULT_SERVING_BACKEND  # "haru_vllm" | "haru_llama" | "amphion_live"
     endpoint_url: str = ""
     port: int = HARU_DEFAULT_PORT
     model_path: str = HARU_DEFAULT_MODEL
@@ -756,29 +760,46 @@ class HaruServerConfig:
         backend = str(serving.get("backend") or base["backend"]).strip()
         if backend not in SERVING_BACKENDS:
             backend = DEFAULT_SERVING_BACKEND
-        endpoint_url = str(serving.get("endpoint_url") or base["endpoint_url"]).strip()
+        endpoint_url = str(serving.get("endpoint_url") or (base["endpoint_url"] if backend == base["backend"] else "")).strip()
         raw_ctx = serving.get("max_model_len")
-        ctx_tokens = effective_haru_max_model_len(
-            raw_ctx if raw_ctx is not None else base["max_model_len"],
-            remote=bool(endpoint_url),
-        )
+        if backend == "amphion_live":
+            ctx_tokens = amphion_serving.effective_amphion_max_slots(
+                raw_ctx if raw_ctx is not None else amphion_serving.AMPHION_DEFAULT_MAX_SLOTS
+            )
+            default_port = base["port"] if backend == base["backend"] else default_port_for_backend(backend)
+            default_model = base["model_path"] if backend == base["backend"] else default_model_for_backend(backend)
+        else:
+            ctx_tokens = effective_haru_max_model_len(
+                raw_ctx if raw_ctx is not None else base["max_model_len"],
+                remote=bool(endpoint_url),
+            )
+            default_port = base["port"] if backend == base["backend"] else default_port_for_backend(backend)
+            default_model = base["model_path"] if backend == base["backend"] else default_model_for_backend(backend)
         return cls(
             backend=backend,
             endpoint_url=endpoint_url,
-            port=int(serving.get("port") or base["port"]),
-            model_path=str(serving.get("model_path") or base["model_path"]).strip(),
+            port=int(serving.get("port") or default_port),
+            model_path=str(serving.get("model_path") or default_model).strip() or default_model,
             sleep_mode="off" if str(serving.get("sleep_mode") or base["sleep_mode"]).lower() == "off" else "auto",
             max_model_len=ctx_tokens,
         )
 
     @property
     def base_url(self) -> str:
+        if self.backend == "amphion_live":
+            return amphion_serving.amphion_http_base_url(self.endpoint_url, self.port)
         if self.endpoint_url:
+            parsed = urlsplit(self.endpoint_url)
+            if parsed.scheme in {"ws", "wss"}:
+                http_scheme = "https" if parsed.scheme == "wss" else "http"
+                return urlunsplit((http_scheme, parsed.netloc, parsed.path, "", "")).rstrip("/")
             return self.endpoint_url.rstrip("/")
         return f"http://127.0.0.1:{self.port}"
 
     @property
     def realtime_ws_urls(self) -> tuple[str, ...]:
+        if self.backend == "amphion_live":
+            return amphion_serving.amphion_ws_urls(self.endpoint_url, self.port)
         parsed = urlsplit(self.base_url)
         ws_scheme = "wss" if parsed.scheme == "https" else "ws"
         root = urlunsplit((ws_scheme, parsed.netloc, "", "", ""))
@@ -1185,12 +1206,12 @@ def _wait_local_port_closed(port: int, *, timeout_s: float = 5.0) -> None:
 
 
 def _server_satisfies_config(
-    srv: ManagedHaruServer | None,
+    srv: ManagedHaruServer | amphion_serving.ManagedAmphionServer | None,
     config: HaruServerConfig,
     *,
     is_active: bool | None = None,
 ) -> bool:
-    """True if an existing managed Haru server can serve ``config`` without restarting.
+    """True if an existing managed podcast server can serve ``config`` without restarting.
 
     On large-VRAM GPUs (H200/B200/B300), a warm server with a larger ``max_model_len``
     already satisfies projects requesting a smaller context window, avoiding unnecessary
@@ -1201,7 +1222,8 @@ def _server_satisfies_config(
     if srv.config == config:
         return True
     if (
-        srv.config.backend == config.backend == "haru_vllm"
+        srv.config.backend == config.backend
+        and srv.config.backend in PARALLEL_SERVING_BACKENDS
         and not srv.config.endpoint_url
         and not config.endpoint_url
         and srv.config.port == config.port
@@ -1216,18 +1238,24 @@ def _server_satisfies_config(
     return False
 
 
-_HARU_SERVER: ManagedHaruServer | None = None
+_HARU_SERVER: ManagedHaruServer | amphion_serving.ManagedAmphionServer | None = None
 _HARU_LOCK = threading.Lock()
 
 
-def shared_haru_server(runtime: RuntimeConfig, config: HaruServerConfig) -> ManagedHaruServer:
+def shared_haru_server(
+    runtime: RuntimeConfig,
+    config: HaruServerConfig,
+) -> ManagedHaruServer | amphion_serving.ManagedAmphionServer:
     global _HARU_SERVER
     JOBS.add_gpu_claim_hook(_release_for_job)
     with _HARU_LOCK:
         if _HARU_SERVER is None or not _server_satisfies_config(_HARU_SERVER, config):
             if _HARU_SERVER is not None:
                 _HARU_SERVER.stop()
-            _HARU_SERVER = ManagedHaruServer(runtime, config)
+            if config.backend == "amphion_live":
+                _HARU_SERVER = amphion_serving.ManagedAmphionServer(runtime, config)
+            else:
+                _HARU_SERVER = ManagedHaruServer(runtime, config)
         return _HARU_SERVER
 
 
@@ -1266,18 +1294,20 @@ def evict_haru_server(
     if not force and keep_haru_vram_resident():
         with _HARU_LOCK:
             srv = _HARU_SERVER
-            is_vllm = (srv is not None and srv.config.backend == "haru_vllm") or (
-                config is not None and config.backend == "haru_vllm"
+            is_managed_resident = (srv is not None and srv.config.backend in PARALLEL_SERVING_BACKENDS) or (
+                config is not None and config.backend in PARALLEL_SERVING_BACKENDS
             )
-        if is_vllm:
+            resident_backend = srv.config.backend if srv is not None else (config.backend if config is not None else "haru_vllm")
+        if is_managed_resident:
             label = gpu_profile().upper() if is_large_vram_gpu() else "large-VRAM GPU"
-            report(f"Keeping haru_vllm warm in VRAM ({label})")
+            report(f"Keeping {resident_backend} warm in VRAM ({label})")
             return False
     with _HARU_LOCK:
         if _HARU_SERVER is not None:
             if _HARU_SERVER.sleep(report=report):
+                _invalidate_health_cache(_HARU_SERVER.config.base_url)
                 return True
-    if config is not None and config.endpoint_url and config.sleep_mode != "off":
+    if config is not None and config.endpoint_url and config.sleep_mode != "off" and config.backend != "amphion_live":
         if omni_worker.sleep_vllm_omni(
             config.base_url,
             stage_ids=(0,),
@@ -1334,10 +1364,15 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
         endpoint_healthy = srv.healthy(timeout=0.5)
         _HEALTH_CACHE[cfg.base_url] = (now, endpoint_healthy)
     elif cfg.endpoint_url:
-        try:
-            endpoint_healthy = requests.get(f"{cfg.base_url}/health", timeout=0.4).ok
-        except requests.RequestException:
-            endpoint_healthy = False
+        probe_paths = ("/healthz", "/status", "/health") if cfg.backend == "amphion_live" else ("/health",)
+        endpoint_healthy = False
+        for probe_path in probe_paths:
+            try:
+                if requests.get(f"{cfg.base_url}{probe_path}", timeout=0.4).ok:
+                    endpoint_healthy = True
+                    break
+            except requests.RequestException:
+                continue
         _HEALTH_CACHE[cfg.base_url] = (now, endpoint_healthy)
 
     audio_loaded = sorted(audio_tools.loaded_models())
@@ -1354,12 +1389,16 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
     else:
         haru_state = "evicted"
 
-    gpu_peak_ctx = haru_max_context_tokens(gpu_total_gib=total_gib)
-    eff_ctx = effective_haru_max_model_len(
-        cfg.max_model_len,
-        gpu_total_gib=total_gib,
-        remote=bool(cfg.endpoint_url),
-    )
+    if cfg.backend == "amphion_live":
+        gpu_peak_ctx = amphion_serving.AMPHION_MAX_SLOTS_RANGE[1]
+        eff_ctx = amphion_serving.effective_amphion_max_slots(cfg.max_model_len)
+    else:
+        gpu_peak_ctx = haru_max_context_tokens(gpu_total_gib=total_gib)
+        eff_ctx = effective_haru_max_model_len(
+            cfg.max_model_len,
+            gpu_total_gib=total_gib,
+            remote=bool(cfg.endpoint_url),
+        )
     is_live_managed = bool(srv is not None and (managed_running or endpoint_healthy) and not sleeping)
     running_ctx = srv.config.max_model_len if is_live_managed else None
     restart_needed = bool(
@@ -1367,7 +1406,9 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
     )
     active_ctx_for_est = running_ctx if (running_ctx is not None and not restart_needed) else eff_ctx
 
-    if cfg.backend == "haru_llama":
+    if cfg.backend == "amphion_live":
+        est_gib = amphion_serving.estimated_amphion_vram_gib(cfg.model_path)
+    elif cfg.backend == "haru_llama":
         est_gib = 18.0
     elif "4b" in cfg.model_path.lower():
         est_gib = 10.0
@@ -1797,6 +1838,16 @@ class HaruDuplexPair:
         self.close()
 
 
+def open_duplex_pair(
+    config: HaruServerConfig,
+    **kwargs: Any,
+) -> tuple[HaruDuplexPair | amphion_serving.AmphionDuplexPair, DuplexTick]:
+    """Open a cross-wired dual-host full-duplex pair using the backend configured on ``config``."""
+    if config.backend == "amphion_live":
+        return amphion_serving.AmphionDuplexPair.open(config, **kwargs)
+    return HaruDuplexPair.open(config, **kwargs)
+
+
 def _sampling_for_guidance(guidance_scale: float, *, temperature_delta: float = 0.0) -> tuple[float, int, float]:
     """Map Haru guidance_scale (1.5–1.9) to lively sampling without over-sharpening at high CFG."""
     g = clamp(float(guidance_scale), *GUIDANCE_RANGE)
@@ -1979,7 +2030,7 @@ def _run_crosswired_websocket_scene(
     temp, top_k, top_p = _sampling_for_guidance(guidance_scale, temperature_delta=temperature_delta)
     seed_a = random.randint(1, 2_147_483_000)
     seed_b = (seed_a + random.randint(17, 99991)) % 2_147_483_000 + 1
-    pair, tick0 = HaruDuplexPair.open(
+    pair, tick0 = open_duplex_pair(
         config,
         card_a=card_a,
         card_b=card_b,
@@ -2060,8 +2111,9 @@ def _run_crosswired_websocket_scene(
                 shown_total_s = float(report_total_s) if report_total_s is not None else eff_target_s
                 if on_frame_progress is not None:
                     on_frame_progress(shown_elapsed_s, shown_total_s)
+                rate_lbl = "12.5 Hz AmphionLive" if config.backend == "amphion_live" else "7.5 Hz"
                 report(
-                    f"Streaming 7.5 Hz dual stems · {shown_elapsed_s:.1f}s / {shown_total_s:.0f}s "
+                    f"Streaming {rate_lbl} dual stems · {shown_elapsed_s:.1f}s / {shown_total_s:.0f}s "
                     f"(A:{a_spoke_frames}f B:{b_spoke_frames}f)"
                 )
 
@@ -2597,7 +2649,7 @@ def render_dual_stem_scene(
             elif decision_verdict is not None:
                 decision_verdict = {**decision_verdict, "attempts": attempts_used, "kept_attempt": 1}
     else:
-        take_workers = eff_takes if cfg.backend == "haru_vllm" else 1
+        take_workers = eff_takes if cfg.backend in PARALLEL_SERVING_BACKENDS else 1
         mode_lbl = f"{take_workers}× parallel" if take_workers > 1 else "sequential"
         takes_lock = threading.Lock()
         active_take_status: dict[int, str] = {}
@@ -2657,9 +2709,10 @@ def render_dual_stem_scene(
                 "decision": None,
             }
 
+        backend_session_lbl = "AmphionLive" if cfg.backend == "amphion_live" else "vLLM-Omni"
         report(
             f"Launching {eff_takes} takes for {sid} ({mode_lbl}"
-            + (f" · {take_workers * 2} vLLM-Omni duplex sessions" if take_workers > 1 else "")
+            + (f" · {take_workers * 2} {backend_session_lbl} duplex sessions" if take_workers > 1 else "")
             + ")…"
         )
         candidates: list[dict[str, Any]] = []
@@ -2854,7 +2907,7 @@ def render_dual_stem_scenes_batch(
     max_ch_par = max(1, MAX_PARALLEL_SCENES // eff_takes)
     eff_parallel = (
         1
-        if len(scene_indices) <= 1 or cfg.backend != "haru_vllm"
+        if len(scene_indices) <= 1 or cfg.backend not in PARALLEL_SERVING_BACKENDS
         else max(1, min(max_ch_par, int(req_par), len(scene_indices)))
     )
     total = len(scene_indices)
@@ -2911,8 +2964,9 @@ def render_dual_stem_scenes_batch(
                 on_scene_done(idx, res)
         return results
 
-    # Warm the shared vLLM-Omni server ONCE before launching concurrent duplex chapter workers.
-    _push_progress(0, {}, stage="Warming Haru server")
+    # Warm the shared full-duplex server ONCE before launching concurrent duplex chapter workers.
+    engine_label = "AmphionLive" if cfg.backend == "amphion_live" else "Haru"
+    _push_progress(0, {}, stage=f"Warming {engine_label} server")
     server = shared_haru_server(runtime, cfg)
     server.ensure_ready(free_gpu, hf_token=hf_token, report=report)
 
@@ -2933,13 +2987,15 @@ def render_dual_stem_scenes_batch(
     done_count = 0
     results_by_idx: dict[int, dict[str, Any]] = {}
 
+    backend_par_lbl = "AmphionLive" if cfg.backend == "amphion_live" else "vLLM-Omni"
+
     def _emit_batch_status() -> None:
         running_bits = [f"{sid}: {st}" for sid, st in sorted(active_status.items())]
         tail = " | ".join(running_bits[:eff_parallel])
         if tail:
-            report(f"vLLM-Omni {eff_parallel}× parallel ({done_count}/{total} done) · {tail}")
+            report(f"{backend_par_lbl} {eff_parallel}× parallel ({done_count}/{total} done) · {tail}")
         else:
-            report(f"vLLM-Omni {eff_parallel}× parallel ({done_count}/{total} done)")
+            report(f"{backend_par_lbl} {eff_parallel}× parallel ({done_count}/{total} done)")
         _push_progress(done_count, dict(active_fracs), stage=f"Rendering {eff_parallel}× parallel")
 
     def _worker(idx: int) -> tuple[int, dict[str, Any]]:
@@ -2990,7 +3046,7 @@ def render_dual_stem_scenes_batch(
             project["scenes"][idx] = worker_project["scenes"][idx]
         return idx, res
 
-    report(f"Launching {total} chapters in {eff_parallel}× parallel ({eff_parallel * 2} vLLM-Omni duplex sessions)…")
+    report(f"Launching {total} chapters in {eff_parallel}× parallel ({eff_parallel * 2} {backend_par_lbl} duplex sessions)…")
     with ThreadPoolExecutor(max_workers=eff_parallel, thread_name_prefix="haru-scene") as pool:
         futures = {
             pool.submit(contextvars.copy_context().run, _worker, idx): idx

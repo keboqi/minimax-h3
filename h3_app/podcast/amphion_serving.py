@@ -1,0 +1,1298 @@
+"""Managed AmphionLive-1.0 (`amphion_live`) dual-stem full-duplex serving and cross-wire bridge."""
+
+from __future__ import annotations
+
+import base64
+from collections import deque
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import threading
+import time
+from typing import Any, Callable
+from urllib.parse import urlsplit, urlunsplit
+
+import numpy as np
+import requests
+import websocket
+import yaml
+
+from h3_app import audio_tools, gpu_runtime
+from h3_app.audio import pcm
+from h3_app.config import RuntimeConfig
+from h3_app.errors import H3Error
+from h3_app.jobs import check_cancelled
+from h3_app.workers import env as worker_env
+from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_requirements import (
+    AMPHIONLIVE_READY_MARKER,
+    AMPHIONLIVE_REF as _DEFAULT_AMPHIONLIVE_REF,
+    amphionlive_fingerprint,
+    amphionlive_install_commands,
+    amphionlive_ref,
+    amphionlive_src_dir,
+)
+
+from .schema import (
+    AMPHION_DEFAULT_MODEL,
+    AMPHION_DEFAULT_PORT,
+    FRAME_SAMPLES,
+    GUIDANCE_RANGE,
+    SAMPLE_RATE_NATIVE,
+    clamp,
+)
+from .speakers import detect_language_code, rms
+
+AMPHION_INPUT_SR = 16000
+AMPHION_OUTPUT_SR = 48000
+AMPHION_FRAME_MS = 80
+AMPHION_STAGE_INIT_TIMEOUT_S = int(os.getenv("H3_PODCAST_AMPHION_STARTUP_TIMEOUT", "900") or "900")
+AMPHION_COMPLETE_MARKER = ".h3-complete"
+AMPHION_VOICE_MIN_S = 1.5
+AMPHION_VOICE_MAX_S = 10.0  # safely under AmphionLive's 12 s voice_clone limit and gateway payload cap
+AMPHION_VOICE_MIN_RMS = 0.008  # safely above voice_clone.py's 0.005 silence floor
+AMPHION_MAX_INSTRUCTIONS_CHARS = 11500
+AMPHION_MAX_SLOTS_RANGE = (4096, 16384)
+AMPHION_DEFAULT_MAX_SLOTS = 16384
+AMPHION_ENCODER_REPO = "nvidia/nemotron-3.5-asr-streaming-0.6b"
+AMPHION_ENCODER_FILE = "nemotron-3.5-asr-streaming-0.6b.nemo"
+AMPHION_TALKER_REPO = "AmphionLive/AmphionLive-1.0-Talker"
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_STARTUP_POLL_SECONDS = 1.0
+_AMPHION_PREFILL_LOCK = threading.Lock()
+
+# (HF repo_id, persistent local folder name, typical BF16 peak GPU VRAM in GiB)
+AMPHION_CHECKPOINTS: dict[str, tuple[str, str, float]] = {
+    "9b": ("AmphionLive/AmphionLive-1.0-9B", "amphionlive_9b", 28.4),
+    "4b": ("AmphionLive/AmphionLive-1.0-4B", "amphionlive_4b", 19.9),
+    "1.7b": ("AmphionLive/AmphionLive-1.0-1.7B", "amphionlive_1_7b", 15.2),
+    "0.6b": ("AmphionLive/AmphionLive-1.0-0.6B", "amphionlive_0_6b", 13.1),
+}
+
+AMPHION_MODEL_PRESETS: tuple[dict[str, str], ...] = (
+    {"id": "AmphionLive/AmphionLive-1.0-9B", "label": "AmphionLive-1.0 9B (1 GPU · ~28 GiB BF16 / ~26 GiB NF4)"},
+    {"id": "AmphionLive/AmphionLive-1.0-4B", "label": "AmphionLive-1.0 4B (1 GPU · ~20 GiB BF16 / ~18 GiB NF4)"},
+    {"id": "AmphionLive/AmphionLive-1.0-1.7B", "label": "AmphionLive-1.0 1.7B (1 GPU · ~15 GiB BF16 / ~13 GiB NF4)"},
+    {"id": "AmphionLive/AmphionLive-1.0-0.6B", "label": "AmphionLive-1.0 0.6B (1 GPU · ~13 GiB · lightweight)"},
+)
+
+_COHOST_PREAMBLE: dict[str, str] = {
+    "en": (
+        "LIVE PODCAST CO-HOST ROLE: You are a human podcast co-host speaking live with your co-host by voice. "
+        "You are NOT an AI assistant—never say 'How can I help you', never refer to yourself as AmphionLive or an assistant, "
+        "and never read stage directions, bullet numbers, or markdown aloud. "
+        "Keep every turn natural, warm, and conversational (1–3 sentences), react directly to what your co-host says, "
+        "and leave space for lively back-and-forth."
+    ),
+    "zh": (
+        "直播播客搭档身份：你是一位正在录音棚里与搭档语音对谈的播客主持人。"
+        "你不是 AI 助手——绝不要说「有什么可以帮你」或自称 AmphionLive/助手，也不要念出舞台提示、编号或 Markdown 符号。"
+        "每次发言保持自然、松弛、口语化（1–3 句），直接回应搭档刚才说的话，留出空间让两人一来一回聊起来。"
+    ),
+    "ja": (
+        "ライブポッドキャスト共同ホスト：あなたはスタジオで相方と音声対談するポッドキャストのホストです。"
+        "AIアシスタントではありません。「何かお手伝いできますか」とは言わず、箇条書きやト書きを読み上げないでください。"
+        "1〜3文の自然な掛け合いで相方の発言に直接反応してください。"
+    ),
+    "ko": (
+        "라이브 팟캐스트 공동 호스트: 당신은 스튜디오에서 파트너와 음성으로 대화하는 팟캐스트 진행자입니다. "
+        "AI 어시스턴트가 아니므로 '무엇을 도와드릴까요'라고 말하지 말고 지문이나 번호를 읽지 마세요. "
+        "1–3문장으로 자연스럽게 반응하며 대화를 이어가세요."
+    ),
+}
+
+_KICKOFF_CUES: dict[str, str] = {
+    "en": "We are live on air now. Open the conversation naturally in character as {name} talking to {partner} (1–2 sentences).",
+    "zh": "节目现在开始录制了。请你直接以{name}的身份自然开口和{partner}聊起来（1–2 句，不要提及这条提示）。",
+    "ja": "収録スタートです。{name}として自然に{partner}へ話しかけて始めてください（1〜2文）。",
+    "ko": "녹음이 시작되었습니다. {name} 역할로 {partner}에게 자연스럽게 말을 걸며 시작하세요 (1–2문장).",
+}
+
+
+def amphion_models_root(models_root: Path | None = None) -> Path:
+    """Return the persistent directory holding downloaded AmphionLive checkpoints and Talker/encoder assets."""
+    configured = os.getenv("H3_PODCAST_AMPHION_MODELS", "").strip()
+    if configured:
+        return Path(configured)
+    base = Path(models_root) if models_root is not None else Path("models")
+    return base / "amphionlive_serving"
+
+
+def resolve_amphion_checkpoint_key(model_path_or_key: str | None = None) -> str | None:
+    """Resolve an AmphionLive checkpoint alias or HF repo ID to an `AMPHION_CHECKPOINTS` key."""
+    raw = str(
+        model_path_or_key
+        if model_path_or_key is not None
+        else os.getenv("H3_PODCAST_AMPHION_MODEL", AMPHION_DEFAULT_MODEL)
+    ).strip()
+    if not raw:
+        return "9b"
+    low = raw.lower()
+    if low in AMPHION_CHECKPOINTS:
+        return low
+    for key, (repo_id, _folder, _gb) in AMPHION_CHECKPOINTS.items():
+        if low == repo_id.lower() or low.endswith(f"-{key}") or low.endswith(f"_{key}"):
+            return key
+    return None
+
+
+def estimated_amphion_vram_gib(model_path: str, *, talker_quant: str = "none") -> float:
+    """Estimated peak GPU VRAM in GiB for AmphionLive serving."""
+    key = resolve_amphion_checkpoint_key(model_path)
+    base = float(AMPHION_CHECKPOINTS[key][2]) if key in AMPHION_CHECKPOINTS else 28.4
+    if str(talker_quant or "").strip().lower() == "nf4":
+        return round(max(10.0, base - 1.9), 1)
+    return round(base, 1)
+
+
+def effective_amphion_max_slots(requested: int | None = None) -> int:
+    """Map project `max_model_len` onto AmphionLive's supported Thinker `--max-slots` window (4K–16K)."""
+    raw = int(requested or AMPHION_DEFAULT_MAX_SLOTS)
+    return max(AMPHION_MAX_SLOTS_RANGE[0], min(AMPHION_MAX_SLOTS_RANGE[1], raw))
+
+
+def amphion_venv_path(runtime: RuntimeConfig) -> Path:
+    configured = os.getenv("H3_PODCAST_AMPHION_VENV", "").strip()
+    if configured:
+        return Path(configured)
+    return runtime.script_dir / "amphionlive-venv"
+
+
+def _amphion_env(venv: Path) -> dict[str, str]:
+    env = worker_env.worker_env()
+    env["PATH"] = str(Path(venv) / "bin") + os.pathsep + os.environ.get("PATH", "")
+    src_root = amphionlive_src_dir(venv)
+    serving_dir = src_root / "model_serving"
+    dots_src = serving_dir / "third_party" / "dots.tts" / "src"
+    env["PYTHONPATH"] = os.pathsep.join((str(serving_dir), str(dots_src)))
+    env.update(worker_env.compiler_env(env))
+    env.update(worker_env.cuda_toolkit_env(env, venv=Path(venv)))
+    return env
+
+
+def _amphion_install_commands(venv: Path, uv: str | list[str] = "uv") -> list[list[str]]:
+    ref = amphionlive_ref(os.getenv("H3_AMPHIONLIVE_REF", _DEFAULT_AMPHIONLIVE_REF))
+    return amphionlive_install_commands(venv, uv=uv, ref=ref)
+
+
+def prepare_amphionlive_env(runtime: RuntimeConfig, log_path: Path, *, report: Callable[[str], None] = print) -> Path:
+    """Ensure the isolated AmphionLive (`amphionlive-venv`) environment and source checkout are ready."""
+    venv = amphion_venv_path(runtime)
+    ref = amphionlive_ref(os.getenv("H3_AMPHIONLIVE_REF", _DEFAULT_AMPHIONLIVE_REF))
+    worker_env.prepare_venv(
+        venv,
+        log_path,
+        name="amphionlive",
+        label="AmphionLive-1.0 Full-Duplex Server",
+        fingerprint=amphionlive_fingerprint(ref=ref),
+        ready_marker=AMPHIONLIVE_READY_MARKER,
+        install_commands=_amphion_install_commands,
+        timeout=2400,
+        env=_amphion_env(venv),
+        report=report,
+    )
+    return venv
+
+
+def _download_hf_snapshot(
+    repo_id: str,
+    target: Path,
+    *,
+    allow_patterns: list[str] | None = None,
+    size_gb: float = 4.0,
+    token: str | None = None,
+    log: Callable[[str], None] = lambda _m: None,
+    ram: bool = False,
+) -> Path:
+    from h3_models import hub_snapshot_bytes, ram_directory
+
+    marker = target / AMPHION_COMPLETE_MARKER
+    if marker.is_file():
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with worker_env.setup_lock(target.parent / f".{target.name}.lock"):
+        if marker.is_file():
+            return target
+        os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+        from huggingface_hub import snapshot_download
+
+        size = hub_snapshot_bytes(repo_id, None, token) or int(size_gb * 1e9)
+        with ram_directory(target, size, log=log, new=ram):
+            target.mkdir(parents=True, exist_ok=True)
+            log(f"[amphion-serving] Downloading {repo_id} (~{size_gb:.1f} GB, first use only).")
+            kwargs: dict[str, Any] = {
+                "repo_id": repo_id,
+                "local_dir": str(target),
+                "token": token or None,
+            }
+            if allow_patterns:
+                kwargs["allow_patterns"] = allow_patterns
+            snapshot_download(**kwargs)
+            marker.write_text(f"{repo_id}\n", encoding="utf-8")
+    return target
+
+
+def ensure_amphion_assets_local(
+    model_path_or_key: str,
+    models_root: Path,
+    *,
+    token: str | None = None,
+    log: Callable[[str], None] = lambda _m: None,
+    ram: bool = False,
+) -> tuple[Path, Path, Path]:
+    """Ensure Thinker checkpoint, Nemotron streaming encoder, and shared Talker exist locally.
+
+    Returns ``(checkpoint_dir, encoder_nemo_path, talker_dir)``.
+    """
+    root = amphion_models_root(models_root)
+    raw = str(model_path_or_key or AMPHION_DEFAULT_MODEL).strip()
+    local_candidate = Path(raw)
+    if local_candidate.is_dir():
+        ckpt_dir = local_candidate.resolve()
+    else:
+        key = resolve_amphion_checkpoint_key(raw)
+        if key is not None:
+            repo_id, folder, est_gb = AMPHION_CHECKPOINTS[key]
+        else:
+            repo_id = raw
+            folder = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("_") or "amphionlive_custom"
+            est_gb = 18.0
+        ckpt_dir = _download_hf_snapshot(
+            repo_id,
+            root / folder,
+            size_gb=max(1.5, est_gb * 0.65),
+            token=token,
+            log=log,
+            ram=ram,
+        )
+
+    encoder_dir = _download_hf_snapshot(
+        AMPHION_ENCODER_REPO,
+        root / "nemotron-3.5-asr-streaming-0.6b",
+        allow_patterns=[AMPHION_ENCODER_FILE],
+        size_gb=1.2,
+        token=token,
+        log=log,
+        ram=ram,
+    )
+    encoder_nemo = encoder_dir / AMPHION_ENCODER_FILE
+    if not encoder_nemo.is_file():
+        candidates = sorted(encoder_dir.glob("*.nemo"))
+        if candidates:
+            encoder_nemo = candidates[0]
+
+    talker_dir = _download_hf_snapshot(
+        AMPHION_TALKER_REPO,
+        root / "amphionlive-1.0-talker",
+        size_gb=5.0,
+        token=token,
+        log=log,
+        ram=ram,
+    )
+    return ckpt_dir, encoder_nemo, talker_dir
+
+
+def write_amphion_model_yaml(
+    target_yaml: Path,
+    *,
+    encoder_path: Path | str,
+    talker_path: Path | str,
+) -> Path:
+    """Write a runtime `model.yaml` pointing AmphionLive at local Nemotron + Talker weights."""
+    payload = {
+        "encoder_path": str(Path(encoder_path).resolve()),
+        "dots_path": str(Path(talker_path).resolve()),
+        "talker_bridge": False,
+        "encoder_prime_frames": 76,
+        "att_context_size": [56, 1],
+        "fusion_dim": 1024,
+        "fusion_window_frames": 38,
+        "header_frames": None,
+        "talker_number_words": False,
+    }
+    target_yaml = Path(target_yaml)
+    target_yaml.parent.mkdir(parents=True, exist_ok=True)
+    target_yaml.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    return target_yaml
+
+
+def _select_talker_quantization(model_path: str, gpu_total_gib: float | None) -> str:
+    override = os.getenv("H3_PODCAST_AMPHION_TALKER_QUANT", "").strip().lower()
+    if override in {"none", "nf4"}:
+        return override
+    if gpu_total_gib is None:
+        return "none"
+    bf16_need = estimated_amphion_vram_gib(model_path, talker_quant="none")
+    # Use NF4 Talker quantization when BF16 peak is close to or above local VRAM.
+    return "nf4" if gpu_total_gib < (bf16_need + 3.0) else "none"
+
+
+def amphion_serve_command(
+    python_bin: str | Path,
+    *,
+    checkpoint_dir: str | Path,
+    config_yaml: str | Path,
+    port: int,
+    max_sessions: int = 8,
+    max_slots: int = AMPHION_DEFAULT_MAX_SLOTS,
+    talker_quantization: str = "none",
+    talker_procs: int = 1,
+    clones_dir: str | Path | None = None,
+) -> list[str]:
+    """Build the `python -m amphionlive1.batched_server` command for podcast dual-stem serving."""
+    cmd = [
+        str(python_bin),
+        "-m",
+        "amphionlive1.batched_server",
+        "--checkpoint",
+        str(checkpoint_dir),
+        "--config",
+        str(config_yaml),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(int(port)),
+        "--max-sessions",
+        str(max(2, int(max_sessions))),
+        "--max-slots",
+        str(effective_amphion_max_slots(max_slots)),
+        "--max-backlog-frames",
+        "0",
+        "--talker-procs",
+        str(max(1, int(talker_procs))),
+        "--talker-mode",
+        "thread",
+        "--no-greeting",
+        "--continuation",
+    ]
+    if talker_quantization == "nf4":
+        cmd.extend(["--talker-llm-quantization", "nf4"])
+    if clones_dir is not None:
+        cmd.extend(["--clones-dir", str(clones_dir)])
+    return cmd
+
+
+def amphion_http_base_url(endpoint_url: str, port: int) -> str:
+    """Convert a configured HTTP(S) or WS(S) endpoint URL to an HTTP(S) base URL for health probes."""
+    raw = str(endpoint_url or "").strip()
+    if not raw:
+        return f"http://127.0.0.1:{int(port)}"
+    parsed = urlsplit(raw)
+    http_scheme = "https" if parsed.scheme in {"https", "wss"} else "http"
+    return urlunsplit((http_scheme, parsed.netloc, "", "", "")).rstrip("/")
+
+
+def amphion_ws_urls(endpoint_url: str, port: int) -> tuple[str, ...]:
+    """Resolve ordered candidate WebSocket URLs for `amphionlive1.batched_server` or SGLang-Omni."""
+    raw = str(endpoint_url or "").strip()
+    if not raw:
+        return (f"ws://127.0.0.1:{int(port)}", f"ws://127.0.0.1:{int(port)}/ws/amphionlive")
+    parsed = urlsplit(raw)
+    ws_scheme = "wss" if parsed.scheme in {"https", "wss"} else "ws"
+    path = parsed.path.rstrip("/")
+    query = parsed.query
+    exact = urlunsplit((ws_scheme, parsed.netloc, path, query, ""))
+    root = urlunsplit((ws_scheme, parsed.netloc, "", "", ""))
+    candidates: list[str] = [exact]
+    if not path:
+        candidates.append(f"{root}/ws/amphionlive")
+    elif path != "/ws/amphionlive":
+        candidates.append(root)
+        candidates.append(f"{root}/ws/amphionlive")
+    return tuple(dict.fromkeys(candidates))
+
+
+def wav_b64_to_amphion_voice_sample(ref_wav_b64: str) -> str:
+    """Convert H3's 24 kHz mono WAV base64 into AmphionLive's 16 kHz mono PCM16 LE `voice_sample` base64.
+
+    Enforces AmphionLive's `voice_clone.py` constraints (`1.5–12.0 s`, `RMS >= 0.005`) so speaker
+    preset cloning never fails validation on long references or quiet recordings.
+    """
+    raw_b64 = str(ref_wav_b64 or "").strip()
+    if not raw_b64:
+        return ""
+    if raw_b64.startswith("data:") and "," in raw_b64:
+        raw_b64 = raw_b64.split(",", 1)[1]
+    wav_bytes = base64.b64decode(raw_b64)
+    samples, rate = pcm.decode_wav(wav_bytes, keep_channels=False)
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if len(arr) == 0:
+        return ""
+    if int(rate) != AMPHION_INPUT_SR:
+        arr = pcm.resample_audio(arr, int(rate), AMPHION_INPUT_SR)
+
+    # Strip dead leading/trailing silence while keeping clean speech onset/offset.
+    if len(arr) > int(0.4 * AMPHION_INPUT_SR):
+        silent = pcm.silent_frames(arr, AMPHION_INPUT_SR, below_peak_db=34.0)
+        voiced = np.flatnonzero(~silent)
+        if len(voiced) > 0:
+            flen = max(1, int(round(pcm.FRAME_SECONDS * AMPHION_INPUT_SR)))
+            start = max(0, (int(voiced[0]) - 2) * flen)
+            end = min(len(arr), (int(voiced[-1]) + 3) * flen)
+            if end - start >= int(0.5 * AMPHION_INPUT_SR):
+                arr = arr[start:end]
+
+    max_samples = int(round(AMPHION_VOICE_MAX_S * AMPHION_INPUT_SR))
+    if len(arr) > max_samples:
+        arr = arr[:max_samples]
+
+    min_samples = int(round(AMPHION_VOICE_MIN_S * AMPHION_INPUT_SR))
+    if len(arr) < min_samples:
+        # Repeat/pad short reference cleanly so it satisfies AmphionLive's 1.5 s minimum.
+        reps = int(math.ceil(min_samples / max(1, len(arr))))
+        arr = np.tile(arr, reps)[:min_samples]
+
+    level = rms(arr)
+    if level < 1e-5:
+        return ""
+    if level < AMPHION_VOICE_MIN_RMS:
+        gain = min(20.0, (AMPHION_VOICE_MIN_RMS * 2.5) / max(level, 1e-6))
+        arr = np.clip(arr * gain, -0.95, 0.95).astype(np.float32)
+
+    arr = pcm.apply_edge_fade(arr, AMPHION_INPUT_SR, seconds=0.012, head=True, tail=True)
+    pcm16 = np.rint(np.clip(arr, -1.0, 32767.0 / 32768.0) * 32768.0).astype("<i2")
+    return base64.b64encode(pcm16.tobytes()).decode("ascii")
+
+
+def compile_amphion_instructions(card: dict[str, Any], *, speak_first: bool = False) -> tuple[str, str]:
+    """Compile an H3 podcast render card into AmphionLive `instructions` + `prompt_language` (`en`|`zh`)."""
+    raw_instructions = str(
+        card.get("instructions") or f"{card.get('persona', '')}\n{card.get('situation', '')}"
+    ).strip()
+    lang = str(card.get("language") or "").strip().lower()
+    if not lang:
+        lang = detect_language_code(raw_instructions)
+    preamble = _COHOST_PREAMBLE.get(lang, _COHOST_PREAMBLE["en"])
+    name = str(card.get("name") or "").strip()
+    partner = str(card.get("partner_name") or "").strip()
+    turn_hint = ""
+    if speak_first:
+        if lang == "zh":
+            turn_hint = f"由你（{name or '主持人'}）先开口开启话题，说完 1–2 句后停顿等待{partner or '搭档'}回应。"
+        else:
+            turn_hint = f"You ({name or 'Host'}) speak first to kick off the conversation in 1–2 sentences, then pause for {partner or 'your co-host'}."
+    else:
+        if lang == "zh":
+            turn_hint = f"先仔细听{partner or '搭档'}开口，对方停顿后再立刻自然接话回应（1–3 句）。"
+        else:
+            turn_hint = f"Listen first while {partner or 'your co-host'} opens, then jump in naturally with a 1–3 sentence response."
+
+    parts = [preamble, turn_hint, raw_instructions]
+    full = "\n\n".join(p for p in parts if p).strip()
+    if len(full) > AMPHION_MAX_INSTRUCTIONS_CHARS:
+        full = full[:AMPHION_MAX_INSTRUCTIONS_CHARS].rstrip()
+    prompt_language = "zh" if lang == "zh" else "en"
+    return full, prompt_language
+
+
+def _kickoff_text(card: dict[str, Any], lang: str) -> str:
+    name = str(card.get("name") or "Host A").strip()
+    partner = str(card.get("partner_name") or "your co-host").strip()
+    tpl = _KICKOFF_CUES.get(lang, _KICKOFF_CUES["en"])
+    return tpl.format(name=name, partner=partner)
+
+
+def amphion_decode_overrides(
+    *,
+    guidance_scale: float = 1.7,
+    speak_first: bool = True,
+    eop_bias: float | None = None,
+    temperature_delta: float = 0.0,
+) -> dict[str, Any]:
+    """Translate H3 podcast pacing controls into AmphionLive `session.start` `decode` overrides."""
+    g = clamp(float(guidance_scale), *GUIDANCE_RANGE)
+    # Higher guidance / positive eop_bias gently lowers pad bias so the model responds briskly.
+    eop = float(eop_bias) if eop_bias is not None else 0.05
+    g_shift = (g - 1.7) * 1.5
+    temp_shift = float(temperature_delta) * 2.0
+    start_pad_bias = round(clamp(-0.6 - eop * 3.0 - g_shift + temp_shift, -3.5, 1.5), 2)
+    opening_pad_bias = round(clamp(start_pad_bias - (1.2 if speak_first else -0.8), -4.0, 2.0), 2)
+    return {
+        "start_pad_bias": start_pad_bias,
+        "opening_pad_bias": opening_pad_bias,
+        "yield_threshold": 0.35,
+        "yield_window": 2,
+        "min_user_speech_frames": 4,
+        "force_reply_after": 1.6,
+        "replay_barge_in": True,
+    }
+
+
+def _resample_48k_to_24k(samples: np.ndarray, src_rate: int = AMPHION_OUTPUT_SR) -> np.ndarray:
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if len(arr) == 0:
+        return arr
+    if int(src_rate) == SAMPLE_RATE_NATIVE:
+        return arr
+    return pcm.resample_audio(arr, int(src_rate), SAMPLE_RATE_NATIVE)
+
+
+def _resample_24k_to_16k_exact(frame_24k: np.ndarray, target_len: int) -> bytes:
+    """Resample one 24 kHz float32 tick frame to exact `target_len` 16 kHz mono PCM16 LE bytes."""
+    arr = np.asarray(frame_24k, dtype=np.float32).reshape(-1)
+    if len(arr) == 0:
+        return np.zeros(target_len, dtype="<i2").tobytes()
+    out = pcm.resample_audio(arr, SAMPLE_RATE_NATIVE, AMPHION_INPUT_SR)
+    if len(out) < target_len:
+        out = np.pad(out, (0, target_len - len(out)))
+    elif len(out) > target_len:
+        out = out[:target_len]
+    pcm16 = np.rint(np.clip(out, -1.0, 32767.0 / 32768.0) * 32768.0).astype("<i2")
+    return pcm16.tobytes()
+
+
+class _AmphionSessionStream:
+    """Async reader + buffered 24 kHz audio/text consumer for one AmphionLive WebSocket session."""
+
+    def __init__(
+        self,
+        ws: websocket.WebSocket,
+        *,
+        label: str,
+        input_sr: int = AMPHION_INPUT_SR,
+        output_sr: int = AMPHION_OUTPUT_SR,
+    ) -> None:
+        self.ws = ws
+        self.label = label
+        self.input_sr = int(input_sr or AMPHION_INPUT_SR)
+        self.output_sr = int(output_sr or AMPHION_OUTPUT_SR)
+        self._lock = threading.Lock()
+        self._audio_chunks: deque[np.ndarray] = deque()
+        self._buffered_samples = 0
+        self._text_parts: list[str] = []
+        self._speaking = False
+        self._yield_count = 0
+        self._last_stats: dict[str, Any] = {}
+        self._error: str | None = None
+        self._closed = False
+        self._stop = threading.Event()
+        self._ready_event = threading.Event()
+        self._reader = threading.Thread(target=self._read_loop, name=f"amphion-rx-{label}", daemon=True)
+        self._reader.start()
+
+    def _read_loop(self) -> None:
+        can_timeout = hasattr(self.ws, "settimeout")
+        if can_timeout:
+            try:
+                self.ws.settimeout(0.35)
+            except Exception:
+                pass
+        try:
+            while not self._stop.is_set():
+                try:
+                    raw = self.ws.recv()
+                except (websocket.WebSocketTimeoutException, TimeoutError):
+                    continue
+                except Exception as exc:
+                    if not self._stop.is_set():
+                        with self._lock:
+                            if self._error is None:
+                                self._error = f"AmphionLive WebSocket error ({self.label}): {exc}"
+                            self._closed = True
+                        self._ready_event.set()
+                    return
+                if not raw:
+                    with self._lock:
+                        self._closed = True
+                    self._ready_event.set()
+                    return
+                if isinstance(raw, (bytes, bytearray, memoryview)):
+                    buf = bytes(raw)
+                    even = len(buf) - (len(buf) % 2)
+                    if even <= 0:
+                        continue
+                    pcm_f = np.frombuffer(buf[:even], dtype="<i2").astype(np.float32) / 32768.0
+                    audio_24k = _resample_48k_to_24k(pcm_f, self.output_sr)
+                    with self._lock:
+                        self._audio_chunks.append(audio_24k)
+                        self._buffered_samples += len(audio_24k)
+                        self._speaking = True
+                    self._ready_event.set()
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except Exception:
+                    continue
+                etype = str(ev.get("type") or "")
+                if etype == "error":
+                    code = str(ev.get("code") or "")
+                    if code == "session_update_invalid":
+                        continue
+                    msg = str(ev.get("message") or ev.get("error") or ev)
+                    with self._lock:
+                        self._error = f"AmphionLive error ({self.label}): {msg}"
+                        self._closed = True
+                    self._ready_event.set()
+                    return
+                with self._lock:
+                    if etype == "reply.started":
+                        self._speaking = True
+                    elif etype == "reply.text":
+                        delta = str(ev.get("delta") or "")
+                        if delta:
+                            self._text_parts.append(delta)
+                    elif etype == "reply.done":
+                        self._speaking = False
+                    elif etype == "yield":
+                        # Barge-in: drop any unplayed queued audio so interruption takes effect immediately.
+                        self._audio_chunks.clear()
+                        self._buffered_samples = 0
+                        self._speaking = False
+                        self._yield_count += 1
+                    elif etype == "stats":
+                        self._last_stats = ev
+                if etype in {"reply.started", "reply.text", "reply.done", "yield"}:
+                    self._ready_event.set()
+        finally:
+            with self._lock:
+                self._closed = True
+            self._ready_event.set()
+
+    def raise_if_error(self) -> None:
+        with self._lock:
+            err = self._error
+        if err:
+            raise H3Error(err)
+
+    def has_activity(self) -> bool:
+        with self._lock:
+            return self._buffered_samples > 0 or bool(self._text_parts) or self._speaking
+
+    def wait_activity(self, timeout_s: float) -> bool:
+        return self._ready_event.wait(timeout=max(0.0, float(timeout_s)))
+
+    def pop_tick(self, n_samples: int = FRAME_SAMPLES) -> tuple[np.ndarray, str, dict[str, Any]]:
+        """Pop exact `n_samples` @ 24 kHz (or zeros if silent), accumulated transcript deltas, and metadata."""
+        self.raise_if_error()
+        with self._lock:
+            text = "".join(self._text_parts)
+            self._text_parts.clear()
+            yields = self._yield_count
+            self._yield_count = 0
+            speaking = self._speaking
+            if self._buffered_samples <= 0:
+                frame = np.zeros(n_samples, dtype=np.float32)
+                is_pad = True
+            else:
+                need = n_samples
+                parts: list[np.ndarray] = []
+                while need > 0 and self._audio_chunks:
+                    head = self._audio_chunks[0]
+                    if len(head) <= need:
+                        parts.append(self._audio_chunks.popleft())
+                        need -= len(head)
+                    else:
+                        parts.append(head[:need])
+                        self._audio_chunks[0] = head[need:]
+                        need = 0
+                out = np.concatenate(parts) if len(parts) > 1 else parts[0]
+                self._buffered_samples = max(0, self._buffered_samples - len(out))
+                if len(out) < n_samples:
+                    out = np.pad(out, (0, n_samples - len(out)))
+                frame = out.astype(np.float32, copy=False)
+                is_pad = False
+            meta: dict[str, Any] = {
+                "is_pad": is_pad,
+                "speaking": speaking,
+                "yields": yields,
+                "buffered_samples": self._buffered_samples,
+            }
+            if self._last_stats:
+                meta["stats"] = dict(self._last_stats)
+            return frame, text, meta
+
+    def send_audio_24k(self, frame_24k: np.ndarray, target_samples_16k: int) -> None:
+        self.raise_if_error()
+        payload = _resample_24k_to_16k_exact(frame_24k, target_samples_16k)
+        send_bin = getattr(self.ws, "send_binary", None)
+        if callable(send_bin):
+            send_bin(payload)
+        else:
+            self.ws.send(payload, opcode=websocket.ABNF.OPCODE_BINARY)
+
+    def send_text_input(self, text: str, *, role: str = "user", respond: bool = False) -> None:
+        self.raise_if_error()
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        payload: dict[str, Any] = {
+            "type": "input.text",
+            "role": "tool" if role == "tool" else "user",
+            "text": clean,
+        }
+        if role == "user" and respond:
+            payload["respond"] = True
+        self.ws.send(json.dumps(payload, ensure_ascii=False))
+
+    def close(self) -> None:
+        self._stop.set()
+        self._ready_event.set()
+        try:
+            self.ws.send(json.dumps({"type": "session.end"}))
+        except Exception:
+            pass
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+        if self._reader.is_alive():
+            self._reader.join(timeout=1.5)
+
+
+def _open_amphion_ws(ws_urls: tuple[str, ...], *, timeout: float = 60.0) -> websocket.WebSocket:
+    last_error: Exception | None = None
+    for url in ws_urls:
+        try:
+            return websocket.create_connection(url, timeout=timeout)
+        except Exception as exc:
+            last_error = exc
+    joined = ", ".join(ws_urls)
+    raise H3Error(f"Could not connect to AmphionLive WebSocket ({joined}): {last_error}")
+
+
+def _wait_session_ready(ws: websocket.WebSocket, *, label: str, timeout: float = 90.0) -> dict[str, Any]:
+    orig_timeout = ws.gettimeout() if hasattr(ws, "gettimeout") else None
+    deadline = time.monotonic() + max(5.0, float(timeout))
+    can_timeout = hasattr(ws, "settimeout")
+    try:
+        while True:
+            check_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise H3Error(f"Timed out waiting for session.ready from AmphionLive ({label}).")
+            if can_timeout:
+                try:
+                    ws.settimeout(min(1.5, max(0.2, remaining)))
+                except Exception:
+                    pass
+            try:
+                raw = ws.recv()
+            except (websocket.WebSocketTimeoutException, TimeoutError):
+                continue
+            if not raw:
+                raise H3Error(f"AmphionLive WebSocket closed before session.ready ({label}).")
+            if isinstance(raw, (bytes, bytearray)):
+                continue
+            event = json.loads(raw)
+            etype = str(event.get("type") or "")
+            if etype == "error":
+                msg = str(event.get("message") or event.get("error") or event)
+                raise H3Error(f"AmphionLive session error ({label}): {msg}")
+            if etype == "session.ready":
+                return event
+    finally:
+        if can_timeout and orig_timeout is not None:
+            try:
+                ws.settimeout(orig_timeout)
+            except Exception:
+                pass
+
+
+def _default_step_pace_s() -> float:
+    raw = os.getenv("H3_PODCAST_AMPHION_STEP_PACE_S", "").strip()
+    if raw:
+        try:
+            return max(0.0, min(0.5, float(raw)))
+        except ValueError:
+            pass
+    return FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
+
+
+class AmphionDuplexPair:
+    """Paired cross-wired AmphionLive WebSocket sessions exposing the same `DuplexTick` API as `HaruDuplexPair`."""
+
+    # Exact 24 kHz -> 16 kHz sample schedule across 3 ticks: 2133 + 2133 + 2134 = 6400 = 5 × 80 ms frames (zero drift).
+    _TICK_SAMPLES_16K = (2133, 2133, 2134)
+
+    def __init__(
+        self,
+        stream_a: _AmphionSessionStream,
+        stream_b: _AmphionSessionStream,
+        *,
+        label_prefix: str = "host",
+        step_pace_s: float | None = None,
+    ) -> None:
+        self._stream_a: _AmphionSessionStream | None = stream_a
+        self._stream_b: _AmphionSessionStream | None = stream_b
+        self._label_prefix = label_prefix
+        self._step_pace_s = _default_step_pace_s() if step_pace_s is None else max(0.0, float(step_pace_s))
+        self._tick_idx = 0
+        self._next_step_wall = time.monotonic()
+
+    @classmethod
+    def open(
+        cls,
+        config: Any,
+        *,
+        card_a: dict[str, Any],
+        card_b: dict[str, Any],
+        ref_a_b64: str,
+        ref_b_b64: str,
+        guidance_scale: float,
+        speak_first_a: bool,
+        temperature: float = 0.7,
+        top_k: int = 25,
+        top_p: float = 1.0,
+        seed_a: int | None = None,
+        seed_b: int | None = None,
+        eop_bias_a: float | None = None,
+        eop_bias_b: float | None = None,
+        timeout: float = 120.0,
+        label_prefix: str = "host",
+        serialize_prefill: bool = True,
+        step_pace_s: float | None = None,
+    ) -> tuple["AmphionDuplexPair", Any]:
+        from .haru_serving import DuplexTick  # shared tick dataclass
+
+        del top_k, top_p, seed_a, seed_b  # AmphionLive Thinker decoding is controlled via `decode` overrides
+
+        ws_urls = amphion_ws_urls(getattr(config, "endpoint_url", ""), getattr(config, "port", AMPHION_DEFAULT_PORT))
+        temp_delta = float(temperature) - 0.80
+
+        def _open_and_prefill() -> tuple["AmphionDuplexPair", DuplexTick]:
+            ws_a = _open_amphion_ws(ws_urls, timeout=timeout)
+            try:
+                ws_b = _open_amphion_ws(ws_urls, timeout=timeout)
+            except Exception:
+                ws_a.close()
+                raise
+
+            instr_a, lang_a = compile_amphion_instructions(card_a, speak_first=speak_first_a)
+            instr_b, lang_b = compile_amphion_instructions(card_b, speak_first=not speak_first_a)
+            voice_a = wav_b64_to_amphion_voice_sample(ref_a_b64)
+            voice_b = wav_b64_to_amphion_voice_sample(ref_b_b64)
+
+            start_a: dict[str, Any] = {
+                "type": "session.start",
+                "mode": "qa",
+                "base_prompt": False,
+                "instructions": instr_a,
+                "prompt_language": lang_a,
+                "greeting": False,
+                "decode": amphion_decode_overrides(
+                    guidance_scale=guidance_scale,
+                    speak_first=speak_first_a,
+                    eop_bias=eop_bias_a,
+                    temperature_delta=temp_delta,
+                ),
+            }
+            if voice_a:
+                start_a["voice_sample"] = voice_a
+
+            start_b: dict[str, Any] = {
+                "type": "session.start",
+                "mode": "qa",
+                "base_prompt": False,
+                "instructions": instr_b,
+                "prompt_language": lang_b,
+                "greeting": False,
+                "decode": amphion_decode_overrides(
+                    guidance_scale=guidance_scale,
+                    speak_first=not speak_first_a,
+                    eop_bias=eop_bias_b,
+                    temperature_delta=temp_delta,
+                ),
+            }
+            if voice_b:
+                start_b["voice_sample"] = voice_b
+
+            try:
+                ws_a.send(json.dumps(start_a, ensure_ascii=False))
+                ws_b.send(json.dumps(start_b, ensure_ascii=False))
+                ready_a = _wait_session_ready(ws_a, label=f"{label_prefix}_a", timeout=timeout)
+                ready_b = _wait_session_ready(ws_b, label=f"{label_prefix}_b", timeout=timeout)
+            except Exception:
+                for sock in (ws_a, ws_b):
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                raise
+
+            stream_a = _AmphionSessionStream(
+                ws_a,
+                label=f"{label_prefix}_a",
+                input_sr=int(ready_a.get("input_sample_rate") or AMPHION_INPUT_SR),
+                output_sr=int(ready_a.get("output_sample_rate") or AMPHION_OUTPUT_SR),
+            )
+            stream_b = _AmphionSessionStream(
+                ws_b,
+                label=f"{label_prefix}_b",
+                input_sr=int(ready_b.get("input_sample_rate") or AMPHION_INPUT_SR),
+                output_sr=int(ready_b.get("output_sample_rate") or AMPHION_OUTPUT_SR),
+            )
+            pair = cls(stream_a, stream_b, label_prefix=label_prefix, step_pace_s=step_pace_s)
+            try:
+                # Kick off the lead host via `input.text` with `respond=True` so it opens on the first quiet frame.
+                lead_stream = stream_a if speak_first_a else stream_b
+                lead_card = card_a if speak_first_a else card_b
+                lead_lang = str(lead_card.get("language") or (lang_a if speak_first_a else lang_b))
+                lead_stream.send_text_input(_kickoff_text(lead_card, lead_lang), role="user", respond=True)
+
+                # Feed a brief 320 ms silence prime (2 Nemotron chunks) so frame 0 activates cleanly.
+                silence = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+                stream_a.send_audio_24k(silence, 2560)
+                stream_b.send_audio_24k(silence, 2560)
+                if pair._step_pace_s > 0:
+                    deadline = time.monotonic() + min(4.0, max(0.6, float(timeout) * 0.1))
+                    while time.monotonic() < deadline and not lead_stream.has_activity():
+                        check_cancelled()
+                        stream_a.raise_if_error()
+                        stream_b.raise_if_error()
+                        lead_stream.wait_activity(0.08)
+                        if not lead_stream.has_activity():
+                            stream_a.send_audio_24k(silence, 1280)
+                            stream_b.send_audio_24k(silence, 1280)
+
+                pair._next_step_wall = time.monotonic()
+                tick0 = pair.step(silence, silence, tick_label="frame 0")
+                return pair, tick0
+            except Exception:
+                pair.close()
+                raise
+
+        if serialize_prefill:
+            with _AMPHION_PREFILL_LOCK:
+                check_cancelled()
+                return _open_and_prefill()
+        return _open_and_prefill()
+
+    def inject_text(self, role: str, text: str, *, respond: bool = False) -> None:
+        """Inject a live text cue into Host A or Host B without closing the AmphionLive session."""
+        target = self._stream_a if role == "host_a" else self._stream_b
+        if target is None:
+            raise H3Error("AmphionLive duplex WebSocket pair is closed.")
+        target.send_text_input(text, role="user", respond=respond)
+
+    def step(self, feed_a: np.ndarray, feed_b: np.ndarray, *, tick_label: str = "tick") -> Any:
+        from .haru_serving import DuplexTick
+
+        del tick_label
+        if self._stream_a is None or self._stream_b is None:
+            raise H3Error("AmphionLive duplex WebSocket pair is closed.")
+        check_cancelled()
+        n16 = self._TICK_SAMPLES_16K[self._tick_idx % 3]
+        self._tick_idx += 1
+        self._stream_a.send_audio_24k(feed_a, n16)
+        self._stream_b.send_audio_24k(feed_b, n16)
+
+        if self._step_pace_s > 0:
+            self._next_step_wall += self._step_pace_s
+            while True:
+                check_cancelled()
+                self._stream_a.raise_if_error()
+                self._stream_b.raise_if_error()
+                rem = self._next_step_wall - time.monotonic()
+                if rem <= 0:
+                    break
+                time.sleep(min(0.05, rem))
+
+        out_a, txt_a, msg_a = self._stream_a.pop_tick(FRAME_SAMPLES)
+        out_b, txt_b, msg_b = self._stream_b.pop_tick(FRAME_SAMPLES)
+        return DuplexTick(frame_a=out_a, frame_b=out_b, text_a=txt_a, text_b=txt_b, msg_a=msg_a, msg_b=msg_b)
+
+    def close(self) -> None:
+        sa, sb = self._stream_a, self._stream_b
+        self._stream_a = None
+        self._stream_b = None
+        for stream in (sa, sb):
+            if stream is not None:
+                stream.close()
+
+    def __enter__(self) -> "AmphionDuplexPair":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+def _wait_process_group_gone(pgid: int, *, grace_s: float = 10.0, kill_wait_s: float = 5.0) -> None:
+    if os.name != "posix" or pgid <= 0:
+        return
+    deadline = time.monotonic() + max(0.0, float(grace_s))
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.15)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        return
+    kill_deadline = time.monotonic() + max(0.0, float(kill_wait_s))
+    while time.monotonic() < kill_deadline:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return
+        time.sleep(0.15)
+
+
+def _wait_local_port_closed(port: int, *, timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.15):
+                pass
+        except OSError:
+            return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.15)
+
+
+class ManagedAmphionServer:
+    """Manages local `amphionlive1.batched_server` on Linux CUDA or connects to a remote AmphionLive server."""
+
+    def __init__(self, runtime: RuntimeConfig, config: Any) -> None:
+        self.runtime = runtime
+        self.config = config
+        self.process: subprocess.Popen | None = None
+        self.log_path: Path | None = None
+        self._log = None
+        self._lock = threading.RLock()
+        self.sleeping = False
+        self._sleep_enabled = False
+
+    def running(self) -> bool:
+        return self.process is not None and self.process.poll() is None
+
+    def healthy(self, timeout: float = 2.0) -> bool:
+        http_base = amphion_http_base_url(self.config.endpoint_url, self.config.port)
+        for path in ("/healthz", "/status", "/health"):
+            try:
+                resp = requests.get(f"{http_base}{path}", timeout=timeout)
+                if resp.status_code == 200:
+                    if path == "/status":
+                        try:
+                            data = resp.json()
+                            if isinstance(data, dict) and data.get("ready") is False:
+                                return False
+                        except Exception:
+                            pass
+                    return True
+            except requests.RequestException:
+                continue
+        return False
+
+    def last_log_line(self) -> str:
+        try:
+            with self.log_path.open("rb") as stream:  # type: ignore[union-attr]
+                end = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, end - 8192))
+                tail = stream.read().decode("utf-8", errors="replace")
+        except (OSError, AttributeError):
+            return ""
+        lines = [_ANSI_RE.sub("", line).strip() for line in re.split(r"[\r\n]+", tail)]
+        lines = [line for line in lines if line]
+        return lines[-1][-180:] if lines else ""
+
+    def log_tail(self, lines: int = 25) -> str:
+        try:
+            text = _ANSI_RE.sub("", self.log_path.read_text(encoding="utf-8", errors="replace")) if self.log_path else ""
+            cleaned = [ln for ln in re.split(r"[\r\n]+", text) if ln.strip()]
+            return "\n".join(cleaned[-lines:]) or "(empty log)"
+        except OSError:
+            return "(no log)"
+
+    def startup_error_excerpt(self, lines: int = 60) -> str:
+        return self.log_tail(lines)
+
+    def ensure_ready(
+        self,
+        free_gpu: Callable[[], None],
+        *,
+        hf_token: str | None = None,
+        report: Callable[[str], None] = lambda _m: None,
+        evict_others: bool = True,
+    ) -> None:
+        """Ensure the configured AmphionLive server is warm and reachable, evicting other GPU workers first."""
+        if is_cpu_only() and not self.config.endpoint_url:
+            raise H3Error(CPU_ONLY_MESSAGE)
+
+        if self.healthy():
+            self.sleeping = False
+            return
+
+        if self.config.endpoint_url:
+            raise H3Error(
+                f"Remote AmphionLive server is not reachable at {self.config.endpoint_url}. "
+                "Start the AmphionLive server (or clear Endpoint URL to run managed local AmphionLive on Linux) and retry."
+            )
+
+        with self._lock:
+            if self.healthy():
+                return
+            if os.name != "posix":
+                raise H3Error(
+                    f"Managed local amphion_live requires Linux; configure a remote AmphionLive URL "
+                    f"(e.g. ws://host:{AMPHION_DEFAULT_PORT}) to render from this host."
+                )
+
+            if evict_others:
+                report("Freeing VRAM from ComfyUI, Voice Design, Drama 3, and Breeze-TTS-2 before loading AmphionLive")
+                free_gpu()
+                audio_tools.stop()
+                from h3_app.audio.serving import omni_client as breeze_omni
+                from h3_app.drama3.serving import server as drama_server
+
+                drama_server.release_all()
+                breeze_omni.release_breeze_for_job("podcast_haru")
+
+            logs_dir = (self.runtime.output_dir / "podcast_serving").resolve()
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            setup_log = logs_dir / f"amphionlive-setup-{time.strftime('%Y%m%d-%H%M%S')}.log"
+            report("Preparing AmphionLive-1.0 environment")
+            venv = prepare_amphionlive_env(self.runtime, setup_log, report=report)
+            python_bin = venv / "bin" / "python"
+            if not python_bin.is_file():
+                raise H3Error(f"AmphionLive Python interpreter not found at {python_bin}.")
+
+            ckpt_dir, encoder_nemo, talker_dir = ensure_amphion_assets_local(
+                self.config.model_path,
+                self.runtime.comfy_dir / "models",
+                token=hf_token,
+                log=report,
+            )
+            config_yaml = write_amphion_model_yaml(
+                logs_dir / f"amphionlive-model-{self.config.port}.yaml",
+                encoder_path=encoder_nemo,
+                talker_path=talker_dir,
+            )
+            clones_dir = logs_dir / "voice-clones"
+            clones_dir.mkdir(parents=True, exist_ok=True)
+
+            mem = gpu_runtime.gpu_memory()
+            gpu_total_gib = round(mem[1] / 1024.0, 1) if mem else None
+            talker_quant = _select_talker_quantization(self.config.model_path, gpu_total_gib)
+            max_sessions = max(4, int(os.getenv("H3_PODCAST_AMPHION_MAX_SESSIONS", "8") or "8"))
+            cmd = amphion_serve_command(
+                python_bin,
+                checkpoint_dir=ckpt_dir,
+                config_yaml=config_yaml,
+                port=self.config.port,
+                max_sessions=max_sessions,
+                max_slots=self.config.max_model_len,
+                talker_quantization=talker_quant,
+                clones_dir=clones_dir,
+            )
+
+            env = _amphion_env(venv)
+            env["HF_XET_HIGH_PERFORMANCE"] = "1"
+            if hf_token:
+                env["HF_TOKEN"] = hf_token
+
+            self.log_path = logs_dir / f"amphionlive-{time.strftime('%Y%m%d-%H%M%S')}.log"
+            self._log = self.log_path.open("ab", buffering=0)
+            serving_cwd = amphionlive_src_dir(venv) / "model_serving"
+
+            model_label = self.config.model_path.rsplit("/", 1)[-1] or "AmphionLive"
+            print(f"[podcast:amphion] Launching: {' '.join(cmd)}", flush=True)
+            print(f"[podcast:amphion] Server log: {self.log_path}", flush=True)
+            report(f"Starting amphion_live {model_label} on port {self.config.port}…")
+            self.process = subprocess.Popen(
+                cmd,
+                cwd=str(serving_cwd) if serving_cwd.is_dir() else None,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=self._log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+            started = time.monotonic()
+            last_console_report = 0.0
+            deadline = started + max(300.0, float(AMPHION_STAGE_INIT_TIMEOUT_S))
+            while time.monotonic() < deadline:
+                check_cancelled()
+                if self.process.poll() is not None:
+                    tail = self.startup_error_excerpt(60)
+                    raise H3Error(
+                        f"amphion_live {model_label} server exited early (code {self.process.returncode}).\n"
+                        f"Log ({self.log_path}):\n{tail}"
+                    )
+                if self.healthy(timeout=1.5):
+                    self.sleeping = False
+                    gpu_runtime.persist_caches()
+                    elapsed = time.monotonic() - started
+                    print(
+                        f"[podcast:amphion] {model_label} ready after {elapsed:.0f}s at ws://127.0.0.1:{self.config.port}",
+                        flush=True,
+                    )
+                    report(f"amphion_live {model_label} ready after {elapsed:.0f}s")
+                    return
+                elapsed = time.monotonic() - started
+                latest = self.last_log_line()
+                msg = (
+                    f"Starting amphion_live {model_label} ({elapsed:.0f}s): {latest}"
+                    if latest
+                    else f"Starting amphion_live {model_label} ({elapsed:.0f}s)…"
+                )
+                report(msg)
+                if elapsed - last_console_report >= 15.0:
+                    print(f"[podcast:amphion] {msg}", flush=True)
+                    last_console_report = elapsed
+                time.sleep(_STARTUP_POLL_SECONDS)
+
+            self.stop()
+            raise H3Error(f"Timed out waiting for amphion_live {model_label} server.\n{self.log_tail(30)}")
+
+    def sleep(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
+        """AmphionLive has no Level-1 sleep mode; stop the managed server cleanly to reclaim VRAM."""
+        with self._lock:
+            if self.running():
+                self.stop()
+                report("Stopped managed amphion_live server and freed VRAM (weights stay cached on disk)")
+                return True
+            return False
+
+    def wake(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
+        del report
+        return False
+
+    def stop(self) -> None:
+        from . import haru_serving
+
+        with self._lock:
+            proc = self.process
+            self.process = None
+            self.sleeping = False
+            haru_serving._invalidate_health_cache(self.config.base_url)
+            if proc is not None:
+                pgid = proc.pid if (os.name == "posix" and isinstance(proc.pid, int) and proc.pid > 0) else None
+                if proc.poll() is None:
+                    try:
+                        if pgid is not None:
+                            os.killpg(pgid, signal.SIGTERM)
+                        else:
+                            proc.terminate()
+                        proc.wait(timeout=15)
+                    except Exception:
+                        try:
+                            if pgid is not None:
+                                os.killpg(pgid, signal.SIGKILL)
+                            else:
+                                proc.kill()
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
+                if pgid is not None:
+                    _wait_process_group_gone(pgid, grace_s=10.0, kill_wait_s=5.0)
+                if not self.config.endpoint_url:
+                    _wait_local_port_closed(self.config.port, timeout_s=5.0)
+            if self._log is not None:
+                try:
+                    self._log.close()
+                except OSError:
+                    pass
+                self._log = None

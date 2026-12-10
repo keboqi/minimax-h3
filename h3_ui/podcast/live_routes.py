@@ -274,13 +274,15 @@ def install_live_routes(
         if srv.healthy(timeout=1.0) and not srv.sleeping:
             return {"ready": True, "vram": haru_serving.vram_lifecycle_status(proj)}
 
+        engine_name = "AmphionLive" if cfg.backend == "amphion_live" else "Haru"
+
         def _do(active_run: PageRun):
             srv.ensure_ready(
                 services.free_gpu,
                 hf_token=services.hf_token(),
                 report=lambda m: setattr(active_run, "status", m),
             )
-            active_run.message = "Haru server is warm and ready for Live Simulator."
+            active_run.message = f"{engine_name} server is warm and ready for Live Simulator."
             active_run.status = "Done."
             yield active_run.status
 
@@ -291,7 +293,7 @@ def install_live_routes(
             kind="render",
             family="podcast_haru",
             values=[id, "live_prepare"],
-            status="Preparing Haru for Live Simulator…",
+            status=f"Preparing {engine_name} for Live Simulator…",
             work_gen=_do,
         )
         return {"ready": False, "run": run.public(id)}

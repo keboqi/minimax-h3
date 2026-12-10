@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 import zipfile
+
+import yaml
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -5504,6 +5508,280 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertIn('export FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-$H3_CACHE_BASE/flashinfer}"', launcher)
         self.assertIn('export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-$H3_CACHE_BASE/vllm}"', launcher)
         self.assertIn('export TORCHINDUCTOR_FX_GRAPH_CACHE="${TORCHINDUCTOR_FX_GRAPH_CACHE:-1}"', launcher)
+
+
+class AmphionLiveBackendTests(unittest.TestCase):
+    """Unit & integration tests for the AmphionLive-1.0 podcast backend engine."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="podcast-amphion-test-")
+        self.root = Path(self._tmp.name)
+        self.runtime = _make_runtime(self.root)
+        self._env_patch = mock.patch.dict(os.environ, {"H3_WORKSPACE_DIR": str(self.root / "ws")})
+        self._env_patch.start()
+        haru_serving.stop_haru_server()
+        with haru_serving._HARU_LOCK:
+            haru_serving._HARU_SERVER = None
+
+    def tearDown(self) -> None:
+        haru_serving.stop_haru_server()
+        with haru_serving._HARU_LOCK:
+            haru_serving._HARU_SERVER = None
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def test_schema_and_server_config_support_amphion_live_and_ws_urls(self) -> None:
+        from h3_app.podcast import amphion_serving
+
+        self.assertIn("amphion_live", schema.SERVING_BACKENDS)
+        proj = schema.new_project_payload("Amphion Test")
+        proj["serving"] = {
+            "backend": "amphion_live",
+            "endpoint_url": "ws://10.0.0.9:8765/",
+            "port": 8765,
+            "model_path": "AmphionLive/AmphionLive-1.0-4B",
+            "max_model_len": 16384,
+            "parallel_scenes": 2,
+        }
+        norm = schema.normalize_project(proj)
+        self.assertEqual(norm["serving"]["backend"], "amphion_live")
+        self.assertEqual(norm["serving"]["endpoint_url"], "ws://10.0.0.9:8765")
+
+        cfg = haru_serving.HaruServerConfig.from_project(norm)
+        self.assertEqual(cfg.backend, "amphion_live")
+        self.assertEqual(cfg.base_url, "http://10.0.0.9:8765")
+        self.assertEqual(cfg.realtime_ws_urls[0], "ws://10.0.0.9:8765")
+        self.assertIn("ws://10.0.0.9:8765/ws/amphionlive", cfg.realtime_ws_urls)
+        self.assertEqual(cfg.max_model_len, 16384)
+        self.assertEqual(amphion_serving.estimated_amphion_vram_gib(cfg.model_path), 19.9)
+        self.assertEqual(amphion_serving.estimated_amphion_vram_gib(cfg.model_path, talker_quant="nf4"), 18.0)
+
+        # Still rejects disallowed URL schemes.
+        with self.assertRaises(H3Error):
+            schema.normalize_project({**proj, "serving": {**proj["serving"], "endpoint_url": "file:///etc/passwd"}})
+
+    def test_voice_sample_conversion_enforces_amphion_clone_bounds(self) -> None:
+        from h3_app.podcast import amphion_serving
+
+        # 1) Long 24 kHz clip (15 s) is resampled to 16 kHz PCM16 LE and capped at <= 10.0 s.
+        long_b64 = base64.b64encode(_tone_wav_bytes(15.0, rate=24000, freq=210.0)).decode("ascii")
+        sample_b64 = amphion_serving.wav_b64_to_amphion_voice_sample(long_b64)
+        raw = base64.b64decode(sample_b64)
+        self.assertEqual(len(raw) % 2, 0)
+        pcm_f = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        dur_s = len(pcm_f) / 16000.0
+        self.assertGreaterEqual(dur_s, 1.5)
+        self.assertLessEqual(dur_s, 10.05)
+        self.assertGreaterEqual(float(np.sqrt(np.mean(pcm_f ** 2))), 0.005)
+
+        # 2) Short 0.6 s clip is padded cleanly up to >= 1.5 s minimum.
+        short_b64 = base64.b64encode(_tone_wav_bytes(0.6, rate=24000, freq=330.0)).decode("ascii")
+        short_out = np.frombuffer(base64.b64decode(amphion_serving.wav_b64_to_amphion_voice_sample(short_b64)), dtype="<i2")
+        self.assertGreaterEqual(len(short_out) / 16000.0, 1.5)
+
+    def test_amphion_duplex_pair_crosswires_audio_text_and_yield_flush(self) -> None:
+        from h3_app.podcast import amphion_serving
+
+        class _FakeAmphionWs:
+            def __init__(self, role: str, scripted_rx: list[str | bytes]) -> None:
+                self.role = role
+                self.sent_json: list[dict[str, object]] = []
+                self.sent_bin: list[bytes] = []
+                self._rx = list(scripted_rx)
+                self._closed = False
+                self._timeout: float | None = 1.0
+
+            def settimeout(self, t: float | None) -> None:
+                self._timeout = t
+
+            def gettimeout(self) -> float | None:
+                return self._timeout
+
+            def send(self, data, opcode=None) -> None:
+                if isinstance(data, (bytes, bytearray)):
+                    self.sent_bin.append(bytes(data))
+                else:
+                    self.sent_json.append(json.loads(data))
+
+            def send_binary(self, data: bytes) -> None:
+                self.sent_bin.append(bytes(data))
+
+            def recv(self):
+                if self._closed:
+                    return b""
+                if self._rx:
+                    return self._rx.pop(0)
+                time.sleep(0.02)
+                raise TimeoutError()
+
+            def close(self) -> None:
+                self._closed = True
+
+        # Create a 320 ms @ 48 kHz tone patch (15360 samples -> 7680 samples @ 24 kHz = 2.4 ticks).
+        t48 = np.linspace(0.0, 0.32, 15360, endpoint=False, dtype=np.float32)
+        patch_48k = np.rint(0.25 * np.sin(2.0 * np.pi * 240.0 * t48) * 32767.0).astype("<i2").tobytes()
+
+        ws_a = _FakeAmphionWs("a", [
+            json.dumps({"type": "session.ready", "mode": "qa", "input_sample_rate": 16000, "output_sample_rate": 48000, "frame_ms": 80}),
+            json.dumps({"type": "reply.started", "frame": 1}),
+            json.dumps({"type": "reply.text", "delta": "Welcome to the show!"}),
+            patch_48k,
+            json.dumps({"type": "reply.done", "frame": 6, "reason": "eos", "text": "Welcome to the show!"}),
+        ])
+        ws_b = _FakeAmphionWs("b", [
+            json.dumps({"type": "session.ready", "mode": "qa", "input_sample_rate": 16000, "output_sample_rate": 48000, "frame_ms": 80}),
+            json.dumps({"type": "reply.started", "frame": 2}),
+            patch_48k,
+            json.dumps({"type": "yield", "frame": 3, "prob": 0.9}),
+        ])
+        opened = iter([ws_a, ws_b])
+
+        cfg = haru_serving.HaruServerConfig(backend="amphion_live", port=8765, model_path="AmphionLive/AmphionLive-1.0-9B")
+        ref_b64 = base64.b64encode(_tone_wav_bytes(2.0, rate=24000, freq=180.0)).decode("ascii")
+        card_a = {"name": "Alex", "partner_name": "Maya", "language": "en", "instructions": "Host A card", "is_first_speaker": True}
+        card_b = {"name": "Maya", "partner_name": "Alex", "language": "en", "instructions": "Host B card", "is_first_speaker": False}
+
+        with mock.patch("h3_app.podcast.amphion_serving._open_amphion_ws", side_effect=lambda *_a, **_kw: next(opened)):
+            pair, tick0 = haru_serving.open_duplex_pair(
+                cfg,
+                card_a=card_a,
+                card_b=card_b,
+                ref_a_b64=ref_b64,
+                ref_b_b64=ref_b64,
+                guidance_scale=1.7,
+                speak_first_a=True,
+                step_pace_s=0.0,
+            )
+            with pair:
+                # Let background readers finish draining scripted messages.
+                time.sleep(0.08)
+                tick1 = pair.step(tick0.frame_b, tick0.frame_a)
+                tick2 = pair.step(tick1.frame_b, tick1.frame_a)
+
+        # Verify session.start contract: mode=qa, base_prompt=False, greeting=False, cloned voice_sample.
+        self.assertEqual(ws_a.sent_json[0]["type"], "session.start")
+        self.assertEqual(ws_a.sent_json[0]["mode"], "qa")
+        self.assertIs(ws_a.sent_json[0]["base_prompt"], False)
+        self.assertIs(ws_a.sent_json[0]["greeting"], False)
+        self.assertIn("voice_sample", ws_a.sent_json[0])
+        # Lead speaker A received an input.text kickoff with respond=True; listener B did not.
+        self.assertEqual(ws_a.sent_json[1]["type"], "input.text")
+        self.assertIs(ws_a.sent_json[1]["respond"], True)
+        self.assertFalse(any(m.get("type") == "input.text" for m in ws_b.sent_json))
+        # Exact drift-free 24k -> 16k schedule: prime 2560 + 3 ticks (2133 + 2133 + 2134 = 6400).
+        sent_samples_a = [len(b) // 2 for b in ws_a.sent_bin]
+        self.assertEqual(sent_samples_a, [2560, 2133, 2133, 2134])
+        # Host A audio & text came through at exact 24 kHz FRAME_SAMPLES; Host B yielded cleanly.
+        self.assertEqual(len(tick1.frame_a), schema.FRAME_SAMPLES)
+        self.assertIn("Welcome to the show!", tick0.text_a + tick1.text_a + tick2.text_a)
+        self.assertGreater(float(np.sqrt(np.mean(np.concatenate([tick0.frame_a, tick1.frame_a, tick2.frame_a]) ** 2))), 0.02)
+        self.assertEqual(ws_a.sent_json[-1]["type"], "session.end")
+
+    def test_managed_amphion_server_command_health_and_switching_from_haru(self) -> None:
+        from h3_app.podcast import amphion_serving
+
+        yaml_path = amphion_serving.write_amphion_model_yaml(
+            self.root / "model.yaml",
+            encoder_path=self.root / "nemotron.nemo",
+            talker_path=self.root / "talker",
+        )
+        parsed = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        self.assertIs(parsed["talker_bridge"], False)
+        self.assertTrue(parsed["encoder_path"].endswith("nemotron.nemo"))
+
+        cmd = amphion_serving.amphion_serve_command(
+            "/opt/amphion/bin/python",
+            checkpoint_dir="/models/amphionlive_9b",
+            config_yaml=yaml_path,
+            port=8765,
+            max_sessions=8,
+            max_slots=32768,
+            talker_quantization="nf4",
+        )
+        self.assertIn("amphionlive1.batched_server", cmd)
+        self.assertIn("--max-backlog-frames", cmd)
+        self.assertIn("--no-greeting", cmd)
+        self.assertIn("--continuation", cmd)
+        self.assertIn("--talker-llm-quantization", cmd)
+        self.assertEqual(cmd[cmd.index("--max-slots") + 1], "16384")
+
+        # Switching shared_haru_server from haru_vllm -> amphion_live swaps cleanly to ManagedAmphionServer.
+        cfg_haru = haru_serving.HaruServerConfig(backend="haru_vllm")
+        cfg_amp = haru_serving.HaruServerConfig(backend="amphion_live", port=8765, model_path="AmphionLive/AmphionLive-1.0-4B")
+        srv1 = haru_serving.shared_haru_server(self.runtime, cfg_haru)
+        self.assertIsInstance(srv1, haru_serving.ManagedHaruServer)
+        srv2 = haru_serving.shared_haru_server(self.runtime, cfg_amp)
+        self.assertIsInstance(srv2, amphion_serving.ManagedAmphionServer)
+
+        # Boot API exposes amphion_live backend and amphion_models alongside Haru.
+        app = FastAPI()
+        ws = WorkspaceStore(self.root / "ws_store")
+        install_owner_cookie(app, ws)
+        install_podcast_page(
+            app,
+            services=PodcastPageServices(runtime=lambda: self.runtime, free_gpu=lambda: None),
+        )
+        with mock.patch.object(JOBS, "store", ws):
+            client = TestClient(app)
+            boot = client.get("/podcast/api/boot").json()
+            backend_ids = [b["id"] for b in boot["serving_backends"]]
+            self.assertIn("amphion_live", backend_ids)
+            self.assertGreaterEqual(len(boot.get("amphion_models") or []), 3)
+
+            # Project PATCH persists amphion_live backend and reports AmphionLive VRAM estimate.
+            created = client.post("/podcast/api/projects", json={"title": "Amphion Episode"}).json()
+            pid = created["project"]["project_id"]
+            patched = client.patch(
+                f"/podcast/api/project?id={pid}",
+                json={"serving": {"backend": "amphion_live", "port": 8765, "model_path": "AmphionLive/AmphionLive-1.0-4B"}},
+            ).json()
+            self.assertEqual(patched["project"]["serving"]["backend"], "amphion_live")
+            self.assertEqual(patched["vram"]["backend"], "amphion_live")
+            self.assertEqual(patched["vram"]["estimated_haru_gib"], 19.9)
+
+    def test_live_simulator_runner_drives_amphion_live_backend(self) -> None:
+        from h3_app.podcast import amphion_serving
+
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.create(example=True)
+        proj["serving"] = {
+            **proj["serving"],
+            "backend": "amphion_live",
+            "port": 8765,
+            "model_path": "AmphionLive/AmphionLive-1.0-9B",
+        }
+        preset_wav = self.root / "preset.wav"
+        preset_wav.write_bytes(_tone_wav_bytes(3.0, rate=24000, freq=220.0))
+
+        voiced = np.full(schema.FRAME_SAMPLES, 0.08, dtype=np.float32)
+        silent = np.zeros(schema.FRAME_SAMPLES, dtype=np.float32)
+        tick0 = haru_serving.DuplexTick(voiced, silent, "Hey Maya!", "", {"is_pad": False}, {"is_pad": True})
+
+        class _FakeAmpPair:
+            def step(self, _fa, _fb, **_kw):
+                return haru_serving.DuplexTick(silent, voiced, "", "Hey Alex!", {"is_pad": True}, {"is_pad": False})
+
+            def close(self) -> None:
+                pass
+
+        events: list[dict[str, object]] = []
+        with (
+            mock.patch("h3_app.podcast.live.resolve_preset_audio", return_value=preset_wav),
+            mock.patch.object(amphion_serving.AmphionDuplexPair, "open", return_value=(_FakeAmpPair(), tick0)) as amp_open,
+        ):
+            runner = live.LiveSimulatorRunner(
+                proj,
+                self.runtime,
+                live.LiveDirection(topic="AmphionLive Test", first_speaker="host_a"),
+                on_event=events.append,
+                audio_mode="pcm16",
+            )
+            rec = runner.run(pace_realtime=False, max_ticks=3)
+
+        amp_open.assert_called_once()
+        self.assertEqual(amp_open.call_args.kwargs.get("step_pace_s"), 0.0)
+        self.assertEqual(len(rec.frames_a), 3)
+        self.assertTrue(any(e.get("type") == "status" and "AmphionLive" in str(e.get("status")) for e in events))
 
 
 if __name__ == "__main__":

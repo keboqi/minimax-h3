@@ -96,7 +96,7 @@
           </div>
           <div class="vram-stages">
             <div class="vram-row"><span>Step 1–2 · LLM + Voice Design</span><span class="mono">0–24 GB · auto-unloads</span></div>
-            <div class="vram-row"><span>Step 3 · Haru (haru_vllm)</span><span class="mono" id="vram-haru-state">evicted</span></div>
+            <div class="vram-row"><span id="vram-engine-row-label">Step 3 · Haru (haru_vllm)</span><span class="mono" id="vram-haru-state">evicted</span></div>
             <div class="vram-row"><span>Step 4 · Stem ASR + Stable Audio SFX / BGM</span><span class="mono">6–16 GB · post-evict</span></div>
             <div class="vram-row"><span>Step 5 · 4-Bus Mix &amp; Export</span><span class="mono">CPU · 0 GB</span></div>
           </div>
@@ -114,19 +114,19 @@
             <rect x="2" y="14" width="20" height="6" rx="2"></rect>
             <path d="M6 7h.01M6 17h.01"></path>
           </svg>
-          <span>Haru Server</span>
+          <span id="serving-btn-label">Haru Server</span>
         </summary>
         <div class="popover popover-wide">
           <div class="popover-head">
-            <strong>Haru-122B Serving Engine</strong>
-            <span class="mono small">7.5 Hz full-duplex</span>
+            <strong id="serving-engine-title">Haru-122B Serving Engine</strong>
+            <span class="mono small" id="serving-engine-rate">7.5 Hz full-duplex</span>
           </div>
           <label class="field">
             <span class="label">Serving backend</span>
             <select id="serving-backend"></select>
           </label>
           <label class="field">
-            <span class="label">Endpoint URL (blank = local managed haru_vllm)</span>
+            <span class="label" id="serving-url-label">Endpoint URL (blank = local managed haru_vllm)</span>
             <input type="url" id="serving-url" placeholder="http://127.0.0.1:8098">
           </label>
           <div class="grid-2">
@@ -149,6 +149,10 @@
               <option value="higurashi-ai/Haru-122B-A10B-Preview-NVFP4">Haru-122B NVFP4 (1 Blackwell 96 GB GPU · haru_vllm)</option>
               <option value="higurashi-ai/Haru-4B">Haru-4B (1 GPU · ~10 GiB · haru_vllm)</option>
               <option value="higurashi-ai/Haru-122B-A10B-Preview">Haru-122B BF16 (4x80 GB · haru_vllm)</option>
+              <option value="AmphionLive/AmphionLive-1.0-9B">AmphionLive-1.0 9B (1 GPU · ~28 GiB BF16 / ~26 GiB NF4)</option>
+              <option value="AmphionLive/AmphionLive-1.0-4B">AmphionLive-1.0 4B (1 GPU · ~20 GiB BF16 / ~18 GiB NF4)</option>
+              <option value="AmphionLive/AmphionLive-1.0-1.7B">AmphionLive-1.0 1.7B (1 GPU · ~15 GiB BF16 / ~13 GiB NF4)</option>
+              <option value="AmphionLive/AmphionLive-1.0-0.6B">AmphionLive-1.0 0.6B (1 GPU · ~13 GiB · lightweight)</option>
             </datalist>
           </label>
           <label class="field">

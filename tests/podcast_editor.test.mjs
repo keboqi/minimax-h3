@@ -456,3 +456,50 @@ test("AI Planner defaults hidden when chapters exist, opens for blank episodes, 
   await element("btn-save-relationship").click();
   assert.equal(server.relationship, "Longtime co-hosts and friendly rivals");
 });
+
+test("switching serving backend to amphion_live updates defaults and persists cleanly", async () => {
+  const { element, state, server } = editor();
+  state.boot = {
+    gpu: true,
+    serving_backends: [
+      { id: "haru_vllm", label: "Haru vLLM", default_port: 8098 },
+      { id: "haru_llama", label: "Haru llama", default_port: 8097 },
+      { id: "amphion_live", label: "AmphionLive-1.0", default_port: 8765 },
+    ],
+    haru_models: [
+      { id: "higurashi-ai/Haru-122B-A10B-Preview-NVFP4", label: "Haru-122B" },
+    ],
+    amphion_models: [
+      { id: "AmphionLive/AmphionLive-1.0-9B", label: "AmphionLive 9B" },
+      { id: "AmphionLive/AmphionLive-1.0-4B", label: "AmphionLive 4B" },
+    ],
+  };
+  state.project.serving = {
+    backend: "haru_vllm",
+    endpoint_url: "",
+    port: 8098,
+    sleep_mode: "auto",
+    model_path: "higurashi-ai/Haru-122B-A10B-Preview-NVFP4",
+    max_model_len: 32768,
+    parallel_scenes: 2,
+  };
+  element("serving-backend").value = "haru_vllm";
+  element("serving-port").value = "8098";
+  element("serving-model").value = "higurashi-ai/Haru-122B-A10B-Preview-NVFP4";
+  element("serving-sleep").value = "auto";
+  element("serving-url").value = "";
+
+  // Changing dropdown to amphion_live switches default port & model automatically.
+  element("serving-backend").value = "amphion_live";
+  element("serving-backend").change({ target: { value: "amphion_live" } });
+  assert.equal(element("serving-port").value, "8765");
+  assert.equal(element("serving-model").value, "AmphionLive/AmphionLive-1.0-9B");
+  assert.equal(element("serving-context-window").value, "16384");
+
+  // Saving persists amphion_live serving config to the server.
+  await element("btn-save-serving").click();
+  assert.equal(server.serving.backend, "amphion_live");
+  assert.equal(server.serving.port, 8765);
+  assert.equal(server.serving.model_path, "AmphionLive/AmphionLive-1.0-9B");
+  assert.equal(server.serving.max_model_len, 16384);
+});

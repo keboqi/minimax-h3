@@ -214,18 +214,68 @@
     renderStep3Render();
   }
 
+  const DEFAULT_HARU_MODELS = [
+    { id: "higurashi-ai/Haru-122B-A10B-Preview-NVFP4", label: "Haru-122B NVFP4 (1 Blackwell 96 GB GPU · haru_vllm)" },
+    { id: "higurashi-ai/Haru-4B", label: "Haru-4B (1 GPU · ~10 GiB · haru_vllm)" },
+    { id: "higurashi-ai/Haru-122B-A10B-Preview", label: "Haru-122B BF16 (4×80 GB GPUs · haru_vllm)" },
+  ];
+  const DEFAULT_AMPHION_MODELS = [
+    { id: "AmphionLive/AmphionLive-1.0-9B", label: "AmphionLive-1.0 9B (1 GPU · ~28 GiB BF16 / ~26 GiB NF4)" },
+    { id: "AmphionLive/AmphionLive-1.0-4B", label: "AmphionLive-1.0 4B (1 GPU · ~20 GiB BF16 / ~18 GiB NF4)" },
+    { id: "AmphionLive/AmphionLive-1.0-1.7B", label: "AmphionLive-1.0 1.7B (1 GPU · ~15 GiB BF16 / ~13 GiB NF4)" },
+    { id: "AmphionLive/AmphionLive-1.0-0.6B", label: "AmphionLive-1.0 0.6B (1 GPU · ~13 GiB · lightweight)" },
+  ];
+  const AMPHION_CONTEXT_OPTIONS = [
+    { tokens: 8192, minutes: 10.9, label: "8K slots (~11 min · low VRAM)", supported: true },
+    { tokens: 16384, minutes: 21.8, label: "16K slots (~22 min · default + auto-continue)", supported: true },
+  ];
+  const isAmphionBackend = (backend = state.project?.serving?.backend) => backend === "amphion_live";
+  const supportsParallelBackend = (backend = state.project?.serving?.backend) => (
+    backend === "haru_vllm" || backend === "amphion_live"
+  );
+  const engineDisplayName = (backend = state.project?.serving?.backend) => (
+    isAmphionBackend(backend) ? "AmphionLive" : "Haru"
+  );
+  const defaultPortForBackend = (backend) => {
+    const fromBoot = (state.boot?.serving_backends || []).find((b) => b.id === backend)?.default_port;
+    if (fromBoot) return Number(fromBoot);
+    if (backend === "amphion_live") return 8765;
+    if (backend === "haru_llama") return 8097;
+    return 8098;
+  };
+  const modelsForBackend = (backend = state.project?.serving?.backend) => (
+    isAmphionBackend(backend)
+      ? [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)]
+      : [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)]
+  );
+  const defaultModelForBackend = (backend = state.project?.serving?.backend) => (
+    modelsForBackend(backend)[0]?.id || (isAmphionBackend(backend)
+      ? "AmphionLive/AmphionLive-1.0-9B"
+      : "higurashi-ai/Haru-122B-A10B-Preview-NVFP4")
+  );
+  const isKnownModelForOtherBackend = (modelId, targetBackend) => {
+    const clean = String(modelId || "").trim();
+    if (!clean) return true;
+    const otherList = isAmphionBackend(targetBackend)
+      ? [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)]
+      : [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)];
+    return otherList.some((m) => m.id === clean);
+  };
+
   function syncRetryTakesControls() {
     const n = Math.max(1, Math.min(4, Math.round(Number(state.retryTakes || 1))));
     state.retryTakes = n;
-    const isVllm = (state.project?.serving?.backend || "haru_vllm") === "haru_vllm";
+    const backend = state.project?.serving?.backend || "haru_vllm";
+    const canPar = supportsParallelBackend(backend);
+    const sessLbl = isAmphionBackend(backend) ? "AmphionLive" : "vLLM";
     const sel = $("retry-takes");
     if (sel) sel.value = String(n);
     const hint = $("retry-takes-hint");
     if (hint) {
       if (n <= 1) {
         hint.textContent = "1 take · 2 sessions";
-      } else if (isVllm) {
-        hint.textContent = `${n}× parallel · ${n * 2} vLLM sessions`;
+      } else if (canPar) {
+        hint.textContent = `${n}× parallel · ${n * 2} ${sessLbl} sessions`;
       } else {
         hint.textContent = `${n} takes · sequential (llama.cpp)`;
       }
@@ -234,7 +284,7 @@
     if (btn) {
       if (n <= 1) {
         btn.textContent = "Regenerate Selected Chapter";
-      } else if (isVllm) {
+      } else if (canPar) {
         btn.textContent = `Regenerate ${n} Takes in Parallel`;
       } else {
         btn.textContent = `Regenerate ${n} Takes`;
@@ -246,8 +296,22 @@
   const gpuPeakContextTokens = () => Number(state.vram?.max_context_tokens || state.boot?.haru_max_context_tokens || 32768);
   const allowAllContextOptions = () => !hasGpu() || hasRemoteHaru();
 
-  function syncContextWindowSelect(sel, rawTokens, { compact = false, remoteOverride = null } = {}) {
+  function syncContextWindowSelect(sel, rawTokens, { compact = false, remoteOverride = null, backendOverride = null } = {}) {
     if (!sel) return;
+    const backend = backendOverride || state.project?.serving?.backend || "haru_vllm";
+    if (isAmphionBackend(backend)) {
+      const cur = Math.max(8192, Math.min(16384, Number(rawTokens || 16384)));
+      const opts = AMPHION_CONTEXT_OPTIONS.map((o) => ({ ...o, supported: true }));
+      if (!opts.some((o) => Number(o.tokens) === cur)) {
+        opts.unshift({ tokens: cur, label: `${formatCtxK(cur)} slots`, supported: true });
+      }
+      sel.replaceChildren?.(...opts.map((o) => {
+        const label = compact ? `Ctx ${formatCtxK(o.tokens)}` : o.label;
+        return h("option", { value: String(o.tokens), selected: Number(o.tokens) === cur, text: label });
+      }));
+      sel.value = String(cur);
+      return;
+    }
     const allowAll = !hasGpu() || (remoteOverride !== null ? Boolean(remoteOverride) : hasRemoteHaru());
     const peak = gpuPeakContextTokens();
     const cur = Number(rawTokens || 32768);
@@ -272,7 +336,7 @@
         supported: true,
       });
     }
-    sel.replaceChildren(...opts.map((o) => {
+    sel.replaceChildren?.(...opts.map((o) => {
       const label = compact
         ? `Ctx ${formatCtxK(o.tokens)}${o.supported ? "" : " (locked)"}`
         : (o.supported ? o.label : `${o.label} [GPU limit]`);
@@ -285,9 +349,14 @@
     }));
   }
 
-  function updateContextWindowHint(rawTokens, { remoteOverride = null } = {}) {
+  function updateContextWindowHint(rawTokens, { remoteOverride = null, backendOverride = null } = {}) {
     const hint = $("serving-context-hint");
     if (!hint) return;
+    const backend = backendOverride || state.project?.serving?.backend || "haru_vllm";
+    if (isAmphionBackend(backend)) {
+      hint.textContent = "AmphionLive Thinker cache (--max-slots: 8K–16K) with automatic long-session continuation.";
+      return;
+    }
     const peak = gpuPeakContextTokens();
     const cur = Number(rawTokens || 32768);
     const isRemote = remoteOverride !== null ? Boolean(remoteOverride) : hasRemoteHaru();
@@ -303,6 +372,44 @@
     const gpuLabel = prof === "DEFAULT" ? "RTX PRO 6000 (96 GB)" : prof;
     const clampNote = cur > peak ? ` · project ${formatCtxK(cur)} capped to ${formatCtxK(peak)} locally` : "";
     hint.textContent = `Peak on ${gpuLabel}: ${formatCtxK(peak)}${clampNote}`;
+  }
+
+  function syncServingPopoverForBackend(backend, { switchDefaults = false } = {}) {
+    const amp = isAmphionBackend(backend);
+    const titleEl = $("serving-engine-title");
+    if (titleEl) titleEl.textContent = amp ? "AmphionLive-1.0 Serving Engine" : "Haru-122B Serving Engine";
+    const rateEl = $("serving-engine-rate");
+    if (rateEl) rateEl.textContent = amp ? "12.5 Hz full-duplex" : "7.5 Hz full-duplex";
+    const urlLabel = $("serving-url-label");
+    if (urlLabel) {
+      urlLabel.textContent = amp
+        ? "Endpoint URL (blank = local managed amphion_live)"
+        : "Endpoint URL (blank = local managed haru_vllm)";
+    }
+    const urlInput = $("serving-url");
+    if (urlInput) urlInput.placeholder = amp ? "ws://127.0.0.1:8765" : "http://127.0.0.1:8098";
+    const modelInput = $("serving-model");
+    if (modelInput) modelInput.placeholder = defaultModelForBackend(backend);
+    const presetsEl = $("haru-model-presets");
+    if (presetsEl?.replaceChildren) {
+      presetsEl.replaceChildren(...modelsForBackend(backend).map((m) =>
+        h("option", { value: m.id, text: m.label }),
+      ));
+    }
+    if (switchDefaults) {
+      const portEl = $("serving-port");
+      const curPort = Number(portEl?.value || 0);
+      if (portEl && (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765)) {
+        portEl.value = String(defaultPortForBackend(backend));
+      }
+      if (modelInput && isKnownModelForOtherBackend(modelInput.value, backend)) {
+        modelInput.value = defaultModelForBackend(backend);
+      }
+    }
+    const remote = Boolean(($("serving-url")?.value || "").trim());
+    const curCtx = Number($("serving-context-window")?.value || (amp ? 16384 : 32768));
+    syncContextWindowSelect($("serving-context-window"), curCtx, { remoteOverride: remote, backendOverride: backend });
+    updateContextWindowHint(curCtx, { remoteOverride: remote, backendOverride: backend });
   }
   const canRunHaru = () => hasGpu() || hasRemoteHaru();
   const isJobActive = () => Boolean(state.activeRun?.active);
@@ -782,30 +889,38 @@
   function renderVramPill() {
     const v = state.vram || state.boot?.vram || {};
     const pill = $("vram-pill");
+    const backend = v.backend || state.project?.serving?.backend || "haru_vllm";
+    const engName = engineDisplayName(backend);
     const haruState = v.haru_state || "evicted";
     const isStarting = haruState === "starting";
     const isWarm = haruState === "warm";
     const gpuAvail = hasGpu();
     pill.classList.toggle("is-warm", isWarm || isStarting);
+    const vramRow = $("vram-engine-row-label");
+    if (vramRow) vramRow.textContent = `Step 3 · ${engName} (${backend})`;
+    const btnLbl = $("serving-btn-label");
+    if (btnLbl) btnLbl.textContent = `${engName} Server`;
+    const evictBtn = $("btn-evict-haru");
+    if (evictBtn) evictBtn.textContent = isAmphionBackend(backend) ? "Stop / Evict AmphionLive" : "Sleep / Evict Haru";
     const vramUsage = v.total_gib ? `${v.used_gib}/${v.total_gib} GiB` : (gpuAvail ? "Ready" : "CPU mode");
     if (!gpuAvail) {
       $("vram-label").textContent = hasRemoteHaru()
-        ? "Workshop · Remote Haru"
+        ? `Workshop · Remote ${engName}`
         : "Workshop · CPU (0 GB GPU)";
       $("vram-usage-detail").textContent = "CPU Workshop";
       $("vram-haru-state").textContent = hasRemoteHaru() ? `remote (${v.haru_state || "ready"})` : "Studio GPU only";
     } else {
-      const reqCtxK = Math.round((v.context_tokens || 32768) / 1024);
+      const reqCtxK = Math.round((v.context_tokens || (isAmphionBackend(backend) ? 16384 : 32768)) / 1024);
       const runCtxK = v.running_context_tokens ? Math.round(v.running_context_tokens / 1024) : null;
       const needsRestart = Boolean(v.restart_needed);
       if (isStarting) {
-        $("vram-label").textContent = `${v.backend || "haru_vllm"} · Starting ${runCtxK || reqCtxK}K (${vramUsage})`;
+        $("vram-label").textContent = `${backend} · Starting ${runCtxK || reqCtxK}K (${vramUsage})`;
       } else if (isWarm && needsRestart && runCtxK) {
-        $("vram-label").textContent = `${v.backend} · Haru ${runCtxK}K→${reqCtxK}K (${vramUsage})`;
+        $("vram-label").textContent = `${backend} · ${engName} ${runCtxK}K→${reqCtxK}K (${vramUsage})`;
       } else if (isWarm) {
-        $("vram-label").textContent = `${v.backend} · Haru Warm (${vramUsage})`;
+        $("vram-label").textContent = `${backend} · ${engName} Warm (${vramUsage})`;
       } else {
-        $("vram-label").textContent = `${v.backend || "haru_vllm"} · ${haruState || "idle"} (${vramUsage})`;
+        $("vram-label").textContent = `${backend} · ${haruState || "idle"} (${vramUsage})`;
       }
       $("vram-usage-detail").textContent = vramUsage;
       if (needsRestart && runCtxK) {
@@ -838,11 +953,12 @@
       const s = state.project.serving;
       $("serving-backend").value = s.backend;
       $("serving-url").value = s.endpoint_url || "";
-      $("serving-port").value = String(s.port || 8098);
+      $("serving-port").value = String(s.port || defaultPortForBackend(s.backend));
       $("serving-sleep").value = s.sleep_mode || "auto";
-      $("serving-model").value = s.model_path || "";
-      syncContextWindowSelect($("serving-context-window"), s.max_model_len || 32768);
-      updateContextWindowHint(s.max_model_len || 32768);
+      $("serving-model").value = s.model_path || defaultModelForBackend(s.backend);
+      syncServingPopoverForBackend(s.backend, { switchDefaults: false });
+      syncContextWindowSelect($("serving-context-window"), s.max_model_len || (isAmphionBackend(s.backend) ? 16384 : 32768), { backendOverride: s.backend });
+      updateContextWindowHint(s.max_model_len || (isAmphionBackend(s.backend) ? 16384 : 32768), { backendOverride: s.backend });
     }
 
     const scenes = state.project?.scenes || [];
@@ -1388,10 +1504,11 @@
         renderBanner.hidden = true;
       }
     }
+    const activeBackend = state.project.serving?.backend || "haru_vllm";
     const modelSel = $("render-model-select");
     if (modelSel) {
-      const curModel = state.project.serving?.model_path || "higurashi-ai/Haru-122B-A10B-Preview-NVFP4";
-      const opts = [...(state.boot?.haru_models || [])];
+      const curModel = state.project.serving?.model_path || defaultModelForBackend(activeBackend);
+      const opts = modelsForBackend(activeBackend);
       if (!opts.some((m) => m.id === curModel)) {
         opts.unshift({ id: curModel, label: curModel });
       }
@@ -1401,17 +1518,22 @@
     }
     const ctxSel = $("render-context-select");
     if (ctxSel) {
-      syncContextWindowSelect(ctxSel, state.project.serving?.max_model_len || 32768, { compact: true });
-      ctxSel.disabled = state.project.serving?.backend !== "haru_vllm";
+      syncContextWindowSelect(ctxSel, state.project.serving?.max_model_len || (isAmphionBackend(activeBackend) ? 16384 : 32768), {
+        compact: true,
+        backendOverride: activeBackend,
+      });
+      ctxSel.disabled = !supportsParallelBackend(activeBackend);
       const peak = gpuPeakContextTokens();
-      ctxSel.title = allowAllContextOptions()
-        ? "Haru context window (max_model_len)"
-        : `Haru context window (peaked at ${formatCtxK(peak)} on this GPU; H200: 128K, B200/B300: 256K)`;
+      ctxSel.title = isAmphionBackend(activeBackend)
+        ? "AmphionLive Thinker cache (--max-slots: 8K–16K)"
+        : (allowAllContextOptions()
+          ? "Haru context window (max_model_len)"
+          : `Haru context window (peaked at ${formatCtxK(peak)} on this GPU; H200: 128K, B200/B300: 256K)`);
     }
     const parSel = $("render-parallel-select");
     if (parSel) {
       parSel.value = String(state.project.serving?.parallel_scenes || 2);
-      parSel.disabled = state.project.serving?.backend !== "haru_vllm";
+      parSel.disabled = !supportsParallelBackend(activeBackend);
     }
     const scenes = state.project.scenes || [];
     const tl = state.timeline || { scenes: [] };
@@ -2884,28 +3006,36 @@
     renderTopbarAndStepper();
   }));
 
+  $("serving-backend")?.addEventListener("change", (e) => {
+    const nextBackend = String(e.target.value || "haru_vllm");
+    syncServingPopoverForBackend(nextBackend, { switchDefaults: true });
+  });
+
   $("serving-url")?.addEventListener("input", (e) => {
     const remote = Boolean((e.target.value || "").trim());
-    const curVal = Number($("serving-context-window")?.value || state.project?.serving?.max_model_len || 32768);
-    syncContextWindowSelect($("serving-context-window"), curVal, { remoteOverride: remote });
-    updateContextWindowHint(curVal, { remoteOverride: remote });
+    const backend = $("serving-backend")?.value || state.project?.serving?.backend || "haru_vllm";
+    const curVal = Number($("serving-context-window")?.value || state.project?.serving?.max_model_len || (isAmphionBackend(backend) ? 16384 : 32768));
+    syncContextWindowSelect($("serving-context-window"), curVal, { remoteOverride: remote, backendOverride: backend });
+    updateContextWindowHint(curVal, { remoteOverride: remote, backendOverride: backend });
   });
 
   $("btn-save-serving").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const chosenCtx = Number($("serving-context-window")?.value || state.project.serving?.max_model_len || 32768);
+    const nextBackend = $("serving-backend").value || "haru_vllm";
+    const chosenCtx = Number($("serving-context-window")?.value || state.project.serving?.max_model_len || (isAmphionBackend(nextBackend) ? 16384 : 32768));
+    const nextModel = $("serving-model").value.trim() || defaultModelForBackend(nextBackend);
     state.project.serving = {
       ...state.project.serving,
-      backend: $("serving-backend").value,
+      backend: nextBackend,
       endpoint_url: $("serving-url").value.trim(),
-      port: Number($("serving-port").value || 8098),
+      port: Number($("serving-port").value || defaultPortForBackend(nextBackend)),
       sleep_mode: $("serving-sleep").value,
-      model_path: $("serving-model").value.trim(),
+      model_path: nextModel,
       max_model_len: chosenCtx,
     };
     await persistProject();
     $("serving-menu").open = false;
-    toast(`Saved Haru serving config (${state.project.serving.backend} · ${formatCtxK(state.project.serving.max_model_len)} ctx).`);
+    toast(`Saved ${engineDisplayName(nextBackend)} serving config (${state.project.serving.backend} · ${formatCtxK(state.project.serving.max_model_len)} ctx).`);
   }));
 
   // Step 1 controls
@@ -3198,7 +3328,7 @@
     state.project.serving.model_path = e.target.value;
     $("serving-model").value = e.target.value;
     await persistProject({ serving: state.project.serving });
-    toast(`Switched Haru model to ${e.target.value}.`);
+    toast(`Switched ${engineDisplayName()} model to ${e.target.value}.`);
   }));
 
   $("render-context-select")?.addEventListener("change", guard(async (e) => {
@@ -3208,7 +3338,7 @@
     syncContextWindowSelect($("serving-context-window"), tokens);
     updateContextWindowHint(tokens);
     await persistProject({ serving: state.project.serving });
-    toast(`Haru context window set to ${formatCtxK(tokens)} (${tokens.toLocaleString()} tokens).`);
+    toast(`${engineDisplayName()} context window set to ${formatCtxK(tokens)} (${tokens.toLocaleString()} tokens).`);
   }));
 
   $("render-parallel-select").addEventListener("change", guard(async (e) => {
@@ -3216,7 +3346,8 @@
     state.project.serving.parallel_scenes = Math.max(1, Math.min(4, Number(e.target.value || 2)));
     renderStep3Render();
     await persistProject({ serving: state.project.serving });
-    toast(`Batch concurrency set to ${state.project.serving.parallel_scenes}× chapter(s) (${state.project.serving.parallel_scenes * 2} vLLM sessions).`);
+    const sessLbl = isAmphionBackend() ? "AmphionLive" : "vLLM";
+    toast(`Batch concurrency set to ${state.project.serving.parallel_scenes}× chapter(s) (${state.project.serving.parallel_scenes * 2} ${sessLbl} sessions).`);
   }));
 
   const onDurationInput = (e) => {
@@ -3338,7 +3469,8 @@
     const res = await api.post(projectUrl("/project/render"), { parallel_scenes: par, auto_qc: autoQc });
     state.activeRun = res.run;
     startPollingRun(res.run.id);
-    toast(par > 1 ? `Started ${par}× parallel vLLM-Omni batch render (${par * 2} duplex sessions).` : "Started sequential batch dual-stem Haru render.");
+    const sessLbl = isAmphionBackend() ? "AmphionLive" : "vLLM-Omni";
+    toast(par > 1 ? `Started ${par}× parallel ${sessLbl} batch render (${par * 2} duplex sessions).` : `Started sequential batch dual-stem ${engineDisplayName()} render.`);
   }));
 
   $("btn-render-one").addEventListener("click", guard(async () => {

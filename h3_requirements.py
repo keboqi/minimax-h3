@@ -1143,6 +1143,111 @@ breeze_omni_requirements = vllm_omni_requirements
 breeze_omni_fingerprint = vllm_omni_fingerprint
 breeze_omni_install_commands = vllm_omni_install_commands
 
+# AmphionLive-1.0 full-duplex speech server (optional Podcast Studio backend engine).
+# Runs in its own isolated Python 3.12 + cu128 venv because AmphionLive pins
+# transformers==5.14.1, torch==2.10.0, numpy==1.26.4, NVIDIA-NeMo/Speech (--no-deps),
+# and rednote-hilab/dots.tts imported from model_serving/third_party/dots.tts/src.
+AMPHIONLIVE_PYTHON = "3.12"
+AMPHIONLIVE_REPO = "https://github.com/AmphionTeam/AmphionLive.git"
+AMPHIONLIVE_REF = "ccd990a0"
+AMPHIONLIVE_DOTS_REPO = "https://github.com/rednote-hilab/dots.tts.git"
+AMPHIONLIVE_DOTS_REF = "b65ca71"
+AMPHIONLIVE_NEMO_SPEC = "nemo_toolkit @ git+https://github.com/NVIDIA-NeMo/Speech.git@097dfe9e2f"
+AMPHIONLIVE_TORCH_INDEX = "https://download.pytorch.org/whl/cu128"
+AMPHIONLIVE_READY_MARKER = ".h3-amphionlive-ready"
+AMPHIONLIVE_TORCH_REQUIREMENTS = (
+    "torch==2.10.0",
+    "torchaudio==2.10.0",
+)
+AMPHIONLIVE_EXTRA_REQUIREMENTS = (
+    "hf-xet>=1.1",
+    "bitsandbytes>=0.45",
+)
+AMPHIONLIVE_SMOKE = (
+    "import sys, pathlib; "
+    "import torch, transformers, websockets, soundfile, silero_vad, onnxruntime; "
+    "import nemo.collections.asr; "
+    "print('amphionlive env ok', torch.__version__, transformers.__version__)"
+)
+
+
+def amphionlive_ref(ref: str | None = None) -> str:
+    """Resolve the git ref used for `AmphionTeam/AmphionLive`."""
+    raw = ref if ref is not None else os.getenv("H3_AMPHIONLIVE_REF", AMPHIONLIVE_REF)
+    return str(raw or "").strip() or AMPHIONLIVE_REF
+
+
+def amphionlive_src_dir(venv: str | Path) -> Path | PurePath:
+    """Source checkout directory kept beside the isolated AmphionLive venv."""
+    base = venv if isinstance(venv, PurePath) else Path(venv)
+    return base.parent / f"{base.name}-src"
+
+
+def amphionlive_fingerprint(ref: str | None = None) -> str:
+    """Fingerprint for the isolated AmphionLive serving environment."""
+    import hashlib
+
+    resolved = amphionlive_ref(ref)
+    pins = "|".join((
+        AMPHIONLIVE_PYTHON,
+        AMPHIONLIVE_REPO,
+        resolved,
+        AMPHIONLIVE_DOTS_REPO,
+        AMPHIONLIVE_DOTS_REF,
+        AMPHIONLIVE_NEMO_SPEC,
+        AMPHIONLIVE_TORCH_INDEX,
+        *AMPHIONLIVE_TORCH_REQUIREMENTS,
+        *AMPHIONLIVE_EXTRA_REQUIREMENTS,
+        AMPHIONLIVE_SMOKE,
+    ))
+    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
+
+
+def amphionlive_install_commands(
+    venv: str | Path,
+    uv: str | list[str] = "uv",
+    *,
+    ref: str | None = None,
+) -> list[list[str]]:
+    """Install steps for the isolated AmphionLive-1.0 full-duplex server environment."""
+    base = venv if isinstance(venv, PurePath) else Path(venv)
+    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
+    src_dir = amphionlive_src_dir(base)
+    src = str(src_dir)
+    serving_dir = src_dir / "model_serving"
+    dots_dir = serving_dir / "third_party" / "dots.tts"
+    reqs = str(serving_dir / "requirements.txt")
+    nemo_reqs = str(serving_dir / "requirements-nemo.txt")
+    constraints = str(serving_dir / "constraints.txt")
+    resolved_ref = amphionlive_ref(ref)
+    clear_src = (
+        "import pathlib, shutil; "
+        f"shutil.rmtree(pathlib.Path({src!r}), ignore_errors=True); "
+        f"pathlib.Path({str(src_dir.parent)!r}).mkdir(parents=True, exist_ok=True)"
+    )
+    smoke_with_path = (
+        f"import sys; sys.path.insert(0, {str(serving_dir)!r}); "
+        f"sys.path.insert(0, {str(dots_dir / 'src')!r}); "
+        "import amphionlive1.batched_server; "
+        + AMPHIONLIVE_SMOKE
+    )
+    uv = [uv] if isinstance(uv, str) else list(uv)
+    return [
+        [*uv, "venv", "--python", AMPHIONLIVE_PYTHON, "--seed", str(base)],
+        [python, "-c", clear_src],
+        ["git", "clone", "--filter=blob:none", AMPHIONLIVE_REPO, src],
+        ["git", "-C", src, "checkout", "--detach", resolved_ref],
+        ["git", "clone", "--filter=blob:none", AMPHIONLIVE_DOTS_REPO, str(dots_dir)],
+        ["git", "-C", str(dots_dir), "checkout", "--detach", AMPHIONLIVE_DOTS_REF],
+        [*uv, "pip", "install", "--python", python, "--index-url", AMPHIONLIVE_TORCH_INDEX,
+         *AMPHIONLIVE_TORCH_REQUIREMENTS],
+        [*uv, "pip", "install", "--python", python, "-r", reqs, "-c", constraints,
+         *AMPHIONLIVE_EXTRA_REQUIREMENTS],
+        [*uv, "pip", "install", "--python", python, "--no-deps", AMPHIONLIVE_NEMO_SPEC],
+        [*uv, "pip", "install", "--python", python, "-r", nemo_reqs, "-c", constraints],
+        [python, "-c", smoke_with_path],
+    ]
+
 # Basalt local LLM engine (Blackwell sm_120 NVFP4 MoE serving with native sleep/wake).
 BASALT_VERSION = "v0.7.2"
 BASALT_REPO = "jesdga95/basalt"
@@ -1326,6 +1431,12 @@ def selftest() -> None:
     assert len(vllm_omni_fingerprint()) == 64
     omni_cmds = vllm_omni_install_commands(Path("/opt/h3/vllm-omni-venv"))
     assert omni_cmds[0][:2] == ["uv", "venv"]
+    assert len(amphionlive_fingerprint()) == 64
+    amp_cmds = amphionlive_install_commands(Path("/opt/h3/amphionlive-venv"))
+    assert amp_cmds[0][:2] == ["uv", "venv"]
+    assert any(AMPHIONLIVE_REPO in cmd for cmd in amp_cmds)
+    assert any(AMPHIONLIVE_DOTS_REPO in cmd for cmd in amp_cmds)
+    assert any(AMPHIONLIVE_NEMO_SPEC in cmd for cmd in amp_cmds)
     assert len(cohere_transcribe_fingerprint()) == 64
     cohere_cmds = cohere_transcribe_install_commands(Path("/opt/h3/cohere-transcribe-venv"))
     assert cohere_cmds[0][:2] == ["uv", "venv"]

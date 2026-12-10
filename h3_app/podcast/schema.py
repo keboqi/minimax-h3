@@ -54,7 +54,10 @@ PREV_TAIL_SECONDS = 3.5
 BACKCHANNEL_LEVELS = ("", "low", "mid", "high")
 
 DEFAULT_SERVING_BACKEND = "haru_vllm"
-SERVING_BACKENDS = ("haru_vllm", "haru_llama")
+SERVING_BACKENDS = ("haru_vllm", "haru_llama", "amphion_live")
+PARALLEL_SERVING_BACKENDS = frozenset({"haru_vllm", "amphion_live"})
+AMPHION_DEFAULT_PORT = 8765
+AMPHION_DEFAULT_MODEL = "AmphionLive/AmphionLive-1.0-9B"
 DEFAULT_PARALLEL_SCENES = 1
 MAX_PARALLEL_SCENES = 4
 MAX_PARALLEL_TAKES = MAX_PARALLEL_SCENES
@@ -179,8 +182,8 @@ def _validate_endpoint_url(raw_url: str) -> str:
     if not url:
         return ""
     parsed = urlsplit(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise H3Error("Haru endpoint URL must start with http:// or https:// and include a host.")
+    if parsed.scheme not in {"http", "https", "ws", "wss"} or not parsed.netloc:
+        raise H3Error("Serving endpoint URL must start with http://, https://, ws://, or wss:// and include a host.")
     return url.rstrip("/")
 
 
@@ -259,23 +262,64 @@ _HARU_MODEL_ALIASES = {
     "bf16": "higurashi-ai/Haru-122B-A10B-Preview",
 }
 
+_AMPHION_MODEL_ALIASES = {
+    "9b": "AmphionLive/AmphionLive-1.0-9B",
+    "amphion-9b": "AmphionLive/AmphionLive-1.0-9B",
+    "amphionlive-1.0-9b": "AmphionLive/AmphionLive-1.0-9B",
+    "4b": "AmphionLive/AmphionLive-1.0-4B",
+    "amphion-4b": "AmphionLive/AmphionLive-1.0-4B",
+    "amphionlive-1.0-4b": "AmphionLive/AmphionLive-1.0-4B",
+    "1.7b": "AmphionLive/AmphionLive-1.0-1.7B",
+    "amphion-1.7b": "AmphionLive/AmphionLive-1.0-1.7B",
+    "amphionlive-1.0-1.7b": "AmphionLive/AmphionLive-1.0-1.7B",
+    "0.6b": "AmphionLive/AmphionLive-1.0-0.6B",
+    "amphion-0.6b": "AmphionLive/AmphionLive-1.0-0.6B",
+    "amphionlive-1.0-0.6b": "AmphionLive/AmphionLive-1.0-0.6B",
+}
+
+
+def default_port_for_backend(backend: str) -> int:
+    if backend == "amphion_live":
+        return AMPHION_DEFAULT_PORT
+    if backend == "haru_llama":
+        return 8097
+    return 8098
+
+
+def default_model_for_backend(backend: str) -> str:
+    if backend == "amphion_live":
+        return AMPHION_DEFAULT_MODEL
+    return _HARU_MODEL_ALIASES["nvfp4"]
+
 
 def default_serving() -> dict[str, Any]:
-    backend = os.getenv("H3_PODCAST_HARU_BACKEND", DEFAULT_SERVING_BACKEND)
-    default_par = DEFAULT_PARALLEL_SCENES if backend == "haru_vllm" else 1
+    backend = str(os.getenv("H3_PODCAST_HARU_BACKEND", DEFAULT_SERVING_BACKEND) or DEFAULT_SERVING_BACKEND).strip()
+    if backend not in SERVING_BACKENDS:
+        backend = DEFAULT_SERVING_BACKEND
+    default_par = DEFAULT_PARALLEL_SCENES if backend in PARALLEL_SERVING_BACKENDS else 1
     raw_par = os.getenv("H3_PODCAST_HARU_PARALLEL", str(default_par))
     try:
         par = max(1, min(MAX_PARALLEL_SCENES, int(raw_par)))
     except ValueError:
         par = default_par
-    raw_model = os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-122B-A10B-Preview-NVFP4").strip()
-    model_path = _HARU_MODEL_ALIASES.get(raw_model.lower(), raw_model) or _HARU_MODEL_ALIASES["nvfp4"]
+    if backend == "amphion_live":
+        raw_model = os.getenv("H3_PODCAST_AMPHION_MODEL", os.getenv("H3_PODCAST_HARU_MODEL", AMPHION_DEFAULT_MODEL)).strip()
+        model_path = _AMPHION_MODEL_ALIASES.get(raw_model.lower(), raw_model) or AMPHION_DEFAULT_MODEL
+        default_port = int(os.getenv("H3_PODCAST_AMPHION_PORT", os.getenv("H3_PODCAST_HARU_PORT", str(AMPHION_DEFAULT_PORT))))
+        endpoint_url = os.getenv("H3_PODCAST_AMPHION_URL", os.getenv("H3_PODCAST_HARU_URL", ""))
+        default_ctx = 16384
+    else:
+        raw_model = os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-122B-A10B-Preview-NVFP4").strip()
+        model_path = _HARU_MODEL_ALIASES.get(raw_model.lower(), raw_model) or _HARU_MODEL_ALIASES["nvfp4"]
+        default_port = int(os.getenv("H3_PODCAST_HARU_PORT", str(default_port_for_backend(backend))))
+        endpoint_url = os.getenv("H3_PODCAST_HARU_URL", "")
+        default_ctx = HARU_DEFAULT_CONTEXT_TOKENS
     raw_ctx = os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip()
-    max_model_len = normalize_haru_context_tokens(raw_ctx, default=HARU_DEFAULT_CONTEXT_TOKENS)
+    max_model_len = normalize_haru_context_tokens(raw_ctx, default=default_ctx)
     return {
         "backend": backend,
-        "endpoint_url": os.getenv("H3_PODCAST_HARU_URL", ""),
-        "port": int(os.getenv("H3_PODCAST_HARU_PORT", "8098")),
+        "endpoint_url": endpoint_url,
+        "port": default_port,
         "model_path": model_path,
         "sleep_mode": os.getenv("H3_PODCAST_HARU_SLEEP", "auto"),
         "parallel_scenes": par,
@@ -1119,8 +1163,10 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
     if serving.get("backend") not in SERVING_BACKENDS:
         serving["backend"] = DEFAULT_SERVING_BACKEND
     serving["endpoint_url"] = _validate_endpoint_url(str(serving.get("endpoint_url") or ""))
-    serving["port"] = max(1024, min(65535, int(serving.get("port") or 8098)))
-    serving["model_path"] = str(serving.get("model_path") or base_serving["model_path"]).strip()
+    fallback_port = default_port_for_backend(serving["backend"])
+    serving["port"] = max(1024, min(65535, int(serving.get("port") or fallback_port)))
+    fallback_model = default_model_for_backend(serving["backend"])
+    serving["model_path"] = str(serving.get("model_path") or fallback_model).strip() or fallback_model
     serving["sleep_mode"] = "off" if str(serving.get("sleep_mode") or "auto").lower() == "off" else "auto"
     raw_par = serving.get("parallel_scenes")
     try:
