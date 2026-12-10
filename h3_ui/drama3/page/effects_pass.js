@@ -544,14 +544,19 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     }
 
     const formatTime = (t) => `${t.toFixed(1)} s / ${duration.toFixed(1)} s`;
+    let lastTimeText = formatTime(Math.min(frameTime, duration));
     const setTime = (t) => {
       frameTime = Math.min(duration, Math.max(0, t));
       slider.value = String(frameTime);
-      timeReadout.textContent = formatTime(frameTime);
+      const nextText = formatTime(frameTime);
+      if (nextText !== lastTimeText) {
+        lastTimeText = nextText;
+        timeReadout.textContent = nextText;
+      }
       paint();
     };
-    const timeReadout = h("span", {class: "mono small muted effect-time"}, formatTime(Math.min(frameTime, duration)));
-    const slider = h("input", {type: "range", min: 0, max: duration, step: 0.025, value: Math.min(frameTime, duration),
+    const timeReadout = h("span", {class: "mono small muted effect-time"}, lastTimeText);
+    const slider = h("input", {type: "range", min: 0, max: duration, step: 0.005, value: Math.min(frameTime, duration),
       "aria-label": "Preview time", oninput: (event) => {
         stopPlayback();
         setTime(Number(event.target.value));

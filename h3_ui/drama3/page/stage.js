@@ -31,12 +31,13 @@ export function stageTimeline(shots, sounds) {
   return shots.map((shot, index) => ({...shot, cues: cues[index]}));
 }
 
-function paintCamera(image, shot, effects, time) {
+function paintCamera(image, shot, effects, time, suppressCssBlur = false) {
   const elapsed = Math.max(0, Math.min(time, shot.end) - shot.start);
   const progress = elapsed / Math.max(0.001, shot.end - shot.start);
   const frame = cameraFrame(effects, progress, elapsed, cueElapsed(shot.cues.shake, time));
   if (image.style.transform !== frame.css) image.style.transform = frame.css;
-  if (image.style.filter !== frame.filter && (image.style.filter || frame.filter !== "none")) image.style.filter = frame.filter;
+  const cssFilter = suppressCssBlur ? "none" : frame.filter;
+  if (image.style.filter !== cssFilter && (image.style.filter || cssFilter !== "none")) image.style.filter = cssFilter;
   return frame;
 }
 
@@ -69,8 +70,9 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
   if (front.style.opacity !== opacity) front.style.opacity = opacity;
   const effects = enabled && elapsed >= 0 ? shot.effects : EMPTY;
   const backEffects = enabled && fading ? background.effects : EMPTY;
-  const backCam = paintCamera(back, background, fading ? backEffects : effects, time);
-  const cam = fading ? paintCamera(front, shot, effects, time) : backCam;
+  const gpuPresenting = Boolean(overlay && overlay.style?.visibility === "hidden");
+  const backCam = paintCamera(back, background, fading ? backEffects : effects, time, gpuPresenting);
+  const cam = fading ? paintCamera(front, shot, effects, time, gpuPresenting) : backCam;
   if (overlay) {
     const progress = Math.max(0, Math.min(1, elapsed / Math.max(0.001, shot.end - shot.start)));
     const backElapsed = fading ? time - background.start : 0;
