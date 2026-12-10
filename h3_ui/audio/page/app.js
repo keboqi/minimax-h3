@@ -2,6 +2,7 @@
 (() => {
   const {$, h, createToast, createClient, seg, openStudio, openSystem, activeLlmBanner, watchGlobalLlm} = window.H3PageCommon;
   const AudioKit = window.H3AudioKit;
+  const SubtitleKit = window.H3SubtitleKit;
   const {toast, guard} = createToast();
   const api = createClient("/audio/api");
   const songApi = createClient("/song/api");
@@ -133,12 +134,42 @@
 
   // Aligned lines & selected word for micro-timing nudges
   let analysisClip = {path: "", name: ""};
-  const emptyAnalysis = () => ({lines: [], word: null, view: "text", exports: {}});
+  const translatePrefs = {
+    language: "",
+    translator: "",
+    model: "",
+    includeContext: false,
+    layout: SubtitleKit ? SubtitleKit.loadPrefs().layout : "bilingual",
+  };
+  const emptyAnalysis = () => ({lines: [], word: null, view: "text", exports: {}, translation: null});
   const analysis = {transcribe: emptyAnalysis(), align: emptyAnalysis()};
   const analysisResult = () => analysis[activeMode];
+  const exportContentFor = (ext) => {
+    const res = analysisResult();
+    if (!res) return "";
+    if ((ext === "srt" || ext === "vtt") && res.translation && res.exports?.layout_exports) {
+      return res.exports.layout_exports[translatePrefs.layout]?.[ext] || res.exports?.[ext] || "";
+    }
+    return res.exports?.[ext] || "";
+  };
   const refreshExports = () => {
+    const res = analysisResult();
+    const hasTimedTranslation = Boolean(res?.translation && res?.exports?.layout_exports && Object.keys(res.exports.layout_exports).length);
+    const layoutWrap = $("an-export-layout-wrap");
+    if (layoutWrap) {
+      layoutWrap.hidden = !hasTimedTranslation;
+      if (hasTimedTranslation && SubtitleKit) {
+        $("an-export-layout-picker").replaceChildren(SubtitleKit.renderLayoutPicker({
+          value: translatePrefs.layout,
+          onChange: (next) => {
+            translatePrefs.layout = next;
+            refreshExports();
+          },
+        }));
+      }
+    }
     for (const ext of ["srt", "vtt", "json"]) {
-      $("btn-export-" + ext).disabled = !analysisResult()?.exports[ext];
+      $("btn-export-" + ext).disabled = !exportContentFor(ext);
     }
   };
   const analysisDrafts = {transcribe: "", align: ""};
@@ -879,6 +910,7 @@
       if (analysisResult()) {
         renderAnalyzeTurns();
         refreshWordInspector();
+        renderTranslateControls();
       }
       refreshExports();
     }
@@ -1144,6 +1176,28 @@
       analysisResult().exports = formatted;
       refreshExports();
     },
+    onTranslationEdited: () => {
+      const cur = analysisResult();
+      if (!cur?.translation) return;
+      const hasSpeakers = cur.lines.some((ln) => String(ln.speaker || "").trim());
+      const translatedText = cur.lines
+        .map((ln) => {
+          const body = String(ln.translation || "").trim();
+          if (!body) return "";
+          return hasSpeakers ? `${ln.speaker || "Speaker"}: ${body}` : body;
+        })
+        .filter(Boolean)
+        .join("\n");
+      cur.translation.text = translatedText;
+      $("an-translation-box").value = translatedText;
+      if (cur.lines.some((ln) => "start" in ln && "end" in ln)) {
+        api.post("/align/format", {lines: cur.lines}).then((formatted) => {
+          if (analysisResult() !== cur) return;
+          cur.exports = {...cur.exports, ...formatted};
+          refreshExports();
+        }).catch(() => {});
+      }
+    },
     rebindSyncStrip: (flatWords, flatIdx, onSelect) => {
       const stage = stageByMode.get(activeMode);
       if (stage) Object.assign(stage, {words: flatWords, selectedWordIndex: flatIdx});
@@ -1209,6 +1263,7 @@
       refreshExports();
       renderAnalyzeTurns();
       refreshWordInspector();
+      renderTranslateControls();
     }
 
     refreshRuntimePill();
@@ -1242,6 +1297,7 @@
   const runLabels = {
     tts: "speech synthesis", voice_design: "voice design", sfx: "Stable Audio generation",
     music_duck: "dialogue mix", transcribe: "transcription", align: "word alignment",
+    translate: "translation",
   };
   const activeAudioRuns = new Map();
   const pollRun = async (kind, runId, onDone) => {
@@ -1533,8 +1589,116 @@
       refreshExports();
       refreshWordInspector();
       renderAnalyzeTurns();
+      renderTranslateControls();
     }
   };
+
+  const renderTranslateControls = () => {
+    if (!boot || !SubtitleKit) return;
+    const gpu = !boot.workshop;
+    const langs = boot.translation_languages || [];
+    const translators = boot.translation_translators || [];
+    const models = boot.translation_models || [];
+    const prefs = SubtitleKit.loadPrefs();
+    translatePrefs.language = SubtitleKit.populateLanguageSelect(
+      $("an-translate-lang"),
+      langs,
+      translatePrefs.language || prefs.language || boot.state?.transcribe?.translate_language || langs[0] || "",
+    );
+    translatePrefs.translator = SubtitleKit.resolveTranslator({
+      translators,
+      gpu,
+      saved: translatePrefs.translator || prefs.translator || boot.state?.transcribe?.translator || "",
+    });
+    translatePrefs.model = SubtitleKit.resolveModel({
+      models,
+      saved: translatePrefs.model || prefs.model || boot.state?.transcribe?.translate_model || "",
+    });
+    translatePrefs.includeContext = Boolean(prefs.includeContext);
+
+    $("an-translator-picker").replaceChildren(SubtitleKit.renderTranslatorPicker({
+      gpu,
+      translators,
+      models,
+      globalLlmSummary: boot.global_llm?.summary || "",
+      translator: translatePrefs.translator,
+      model: translatePrefs.model,
+      includeContext: translatePrefs.includeContext,
+      onChange: (next) => {
+        translatePrefs.translator = next.translator;
+        translatePrefs.model = next.model;
+        translatePrefs.includeContext = Boolean(next.includeContext);
+        renderTranslateControls();
+      },
+    }));
+
+    const cur = analysisResult();
+    const tr = cur?.translation || null;
+    const badge = $("an-translate-badge");
+    badge.hidden = !tr;
+    if (tr) badge.textContent = tr.language;
+    $("btn-an-translate-clear").hidden = !tr;
+    $("btn-an-translate").textContent = tr ? "Re-translate" : "Translate";
+
+    const textWrap = $("an-translation-text-wrap");
+    textWrap.hidden = !tr;
+    if (tr) {
+      $("an-translation-lang-label").textContent = tr.language;
+      $("an-translation-box").value = tr.text || "";
+    } else {
+      $("an-translation-box").value = "";
+    }
+  };
+
+  const applyTranslation = (mode, clip, result) => {
+    if (clip !== analysisClip) return;
+    const cur = analysis[mode];
+    if (!cur) return;
+    cur.lines = result.lines || cur.lines;
+    cur.translation = {
+      language: result.target_language || translatePrefs.language,
+      translator: result.translator || translatePrefs.translator,
+      text: result.translated_text || "",
+    };
+    cur.exports = {
+      ...cur.exports,
+      ...(result.srt ? {srt: result.srt} : {}),
+      ...(result.vtt ? {vtt: result.vtt} : {}),
+      ...(result.json ? {json: result.json} : {}),
+      ...(result.layout_exports && Object.keys(result.layout_exports).length ? {layout_exports: result.layout_exports} : {}),
+    };
+    if (activeMode === mode) {
+      renderTranslateControls();
+      refreshExports();
+      renderAnalyzeTurns();
+    }
+    toast(`Translated ${cur.lines.length} line(s) to ${cur.translation.language}.`);
+  };
+
+  const runTranslate = guard(async () => {
+    const mode = activeMode === "align" ? "align" : "transcribe";
+    const clip = analysisClip;
+    const cur = analysis[mode];
+    const text = $("an-transcript-box").value;
+    if (!cur?.lines?.length && !text.trim()) {
+      return toast("Transcribe audio or enter transcript text before translating.", true);
+    }
+    const targetLanguage = $("an-translate-lang").value || translatePrefs.language;
+    if (!targetLanguage) return toast("Choose a target language.", true);
+    SubtitleKit?.savePref("language", targetLanguage);
+    translatePrefs.language = targetLanguage;
+
+    const {run} = await api.post("/translate", {
+      mode,
+      target_language: targetLanguage,
+      translator: translatePrefs.translator,
+      model: translatePrefs.model,
+      include_context: translatePrefs.includeContext,
+      lines: cur?.lines?.length ? cur.lines : undefined,
+      text,
+    });
+    await pollRun("translate", run.id, (res) => applyTranslation(mode, clip, res));
+  });
 
   const refreshStemSoloBar = () => {
     const bar = $("stem-solo-seg");
@@ -2131,9 +2295,31 @@
       }));
     };
     renderAnalyzeControls();
+    renderTranslateControls();
     $("tr-align-words").addEventListener("change", renderAnalyzeControls);
     $("tr-diarize-speakers")?.addEventListener("change", renderAnalyzeControls);
     $("tr-match-voices")?.addEventListener("change", renderAnalyzeControls);
+    $("an-translate-lang")?.addEventListener("change", (ev) => {
+      translatePrefs.language = ev.target.value;
+      SubtitleKit?.savePref("language", ev.target.value);
+    });
+    $("btn-an-translate")?.addEventListener("click", runTranslate);
+    $("btn-an-translate-clear")?.addEventListener("click", () => {
+      const cur = analysisResult();
+      if (!cur) return;
+      cur.translation = null;
+      cur.lines = (cur.lines || []).map(({translation: _drop, ...rest}) => rest);
+      if (cur.exports?.layout_exports) delete cur.exports.layout_exports;
+      renderTranslateControls();
+      refreshExports();
+      renderAnalyzeTurns();
+    });
+    $("btn-an-copy-translation")?.addEventListener("click", guard(async () => {
+      const txt = $("an-translation-box").value;
+      if (!txt) return;
+      await navigator.clipboard.writeText(txt);
+      toast("Copied translated transcript.");
+    }));
 
     $("an-upload").addEventListener("change", guard(async (ev) => {
       const file = ev.target.files?.[0];
@@ -2208,10 +2394,13 @@
 
     for (const ext of ["srt", "vtt", "json"]) {
       $("btn-export-" + ext).addEventListener("click", () => {
-        const content = analysisResult()?.exports[ext];
+        const content = exportContentFor(ext);
         if (!content) return;
         const name = analysisClip.name.replace(/\.[^.]+$/, "") || "clip";
-        downloadText(name + "." + ext, content, ext === "json" ? "application/json" : undefined);
+        const suffix = (ext === "srt" || ext === "vtt") && analysisResult()?.translation && translatePrefs.layout !== "original"
+          ? `.${translatePrefs.layout}`
+          : "";
+        downloadText(name + suffix + "." + ext, content, ext === "json" ? "application/json" : undefined);
       });
     }
 

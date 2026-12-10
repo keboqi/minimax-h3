@@ -24,6 +24,7 @@ from h3_app.audio import breeze_script
 from h3_app.audio import breeze_tags
 from h3_app.audio import library as audio_library
 from h3_app.audio import transcribe as audio_transcribe
+from h3_app.audio import translate as audio_translate
 from h3_app.audio import tts as audio_tts
 from h3_app.audio import voice_design as audio_vd
 from h3_app.audio.serving import (
@@ -68,7 +69,7 @@ API = f"{ROUTE}/api"
 
 MODES = ("tts", "voice_design", "music", "sfx", "transcribe", "align")
 MODE_ALIASES = {"song": "music"}
-RUN_KINDS = ("tts", "voice_design", "sfx", "transcribe", "align", "music_duck")
+RUN_KINDS = ("tts", "voice_design", "sfx", "transcribe", "align", "translate", "music_duck")
 
 
 def _normalize_mode(mode: Any) -> str | None:
@@ -207,6 +208,10 @@ class AudioPageState(OwnerPageState):
                 "refine_boundaries": True,
                 "source_path": "",
                 "source_name": "",
+                "translate_language": "English",
+                "translator": "",
+                "translate_model": audio_translate.DEFAULT_TRANSLATION_MODEL,
+                "translate_context": False,
             },
             "align": {
                 "source_path": "",
@@ -412,6 +417,9 @@ class AudioPageState(OwnerPageState):
             "voice_design_engines": list(audio_vd.UNIFIED_VOICE_DESIGN_ENGINES),
             "asr_engines": [{"label": label, "id": eid} for label, eid in audio_transcribe.ASR_ENGINE_CHOICES],
             "stem_modes": [{"label": label, "id": mid} for label, mid in audio_transcribe.STEM_MODES],
+            "translation_languages": list(audio_translate.TARGET_LANGUAGES),
+            "translation_translators": list(audio_translate.TRANSLATORS),
+            "translation_models": list(audio_translate.TRANSLATION_MODELS),
             "breeze_tags": breeze_tags.tag_catalog_payload(),
             "qwen_languages": list(qwen_voice_design.LANGUAGES),
             "breeze_serving": {

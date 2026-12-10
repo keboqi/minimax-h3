@@ -154,7 +154,24 @@ def _srt_time(seconds: float) -> str:
     return _vtt_time(seconds).replace(".", ",")
 
 
-def format_vtt(lines: Sequence[dict[str, Any]], *, include_word_tags: bool = True) -> str:
+def _cue_text(cue: dict[str, Any], subtitle_layout: str) -> str:
+    original = str(cue.get("text") or "").strip()
+    translated = str(cue.get("translation") or "").strip()
+    if subtitle_layout == "translated":
+        return translated or original
+    if subtitle_layout == "bilingual":
+        if original and translated:
+            return f"{original}\n{translated}"
+        return original or translated
+    return original
+
+
+def format_vtt(
+    lines: Sequence[dict[str, Any]],
+    *,
+    include_word_tags: bool = True,
+    subtitle_layout: str = "original",
+) -> str:
     """Format aligned lines as WebVTT, optionally embedding `<timestamp><c>` word-sync cues."""
     blocks = ["WEBVTT", ""]
     for cue in lines:
@@ -162,7 +179,10 @@ def format_vtt(lines: Sequence[dict[str, Any]], *, include_word_tags: bool = Tru
         end = max(start + 0.04, float(cue.get("end", start + 0.5)))
         blocks.append(f"{_vtt_time(start)} --> {_vtt_time(end)}")
         words = cue.get("words") or []
-        if include_word_tags and words:
+        translated = str(cue.get("translation") or "").strip()
+        if subtitle_layout == "translated":
+            blocks.append(translated or str(cue.get("text") or ""))
+        elif include_word_tags and words:
             parts: list[str] = []
             for idx, w in enumerate(words):
                 wt = str(w.get("text") or "").strip()
@@ -172,14 +192,15 @@ def format_vtt(lines: Sequence[dict[str, Any]], *, include_word_tags: bool = Tru
                     parts.append(wt)
                 else:
                     parts.append(f"<{_vtt_time(float(w.get('start', start)))}><c> {wt}</c>")
-            blocks.append("".join(parts) if parts else str(cue.get("text") or ""))
+            primary = "".join(parts) if parts else str(cue.get("text") or "")
+            blocks.append(f"{primary}\n{translated}" if (subtitle_layout == "bilingual" and translated) else primary)
         else:
-            blocks.append(str(cue.get("text") or ""))
+            blocks.append(_cue_text(cue, subtitle_layout))
         blocks.append("")
     return "\n".join(blocks).rstrip() + "\n"
 
 
-def format_srt(lines: Sequence[dict[str, Any]]) -> str:
+def format_srt(lines: Sequence[dict[str, Any]], *, subtitle_layout: str = "original") -> str:
     """Format aligned lines as SubRip (`.srt`)."""
     blocks: list[str] = []
     for idx, cue in enumerate(lines, start=1):
@@ -187,9 +208,26 @@ def format_srt(lines: Sequence[dict[str, Any]]) -> str:
         end = max(start + 0.04, float(cue.get("end", start + 0.5)))
         blocks.append(str(idx))
         blocks.append(f"{_srt_time(start)} --> {_srt_time(end)}")
-        blocks.append(str(cue.get("text") or "").strip())
+        blocks.append(_cue_text(cue, subtitle_layout))
         blocks.append("")
     return "\n".join(blocks).rstrip() + "\n"
+
+
+def format_subtitle_exports(
+    lines: Sequence[dict[str, Any]],
+    *,
+    include_word_tags: bool = False,
+) -> dict[str, dict[str, str]]:
+    """Return SRT and WebVTT exports for original, bilingual, and translated layouts."""
+    if not lines:
+        return {}
+    return {
+        layout: {
+            "srt": format_srt(lines, subtitle_layout=layout),
+            "vtt": format_vtt(lines, include_word_tags=include_word_tags, subtitle_layout=layout),
+        }
+        for layout in ("original", "bilingual", "translated")
+    }
 
 
 def format_alignment_json(result: WordAlignmentResult) -> str:
@@ -229,13 +267,16 @@ def format_edited_alignment(body: dict[str, Any]) -> dict[str, Any]:
             ws = _normalize_edited_words(item.get("words") or [])
             start = ws[0]["start"] if ws else float(item.get("start") or 0.0)
             end = ws[-1]["end"] if ws else max(start + 0.2, float(item.get("end") or start + 0.5))
-            lines.append({
+            entry = {
                 "speaker": item.get("speaker") or "",
                 "text": str(item.get("text") or " ".join(w["text"] for w in ws)).strip(),
                 "start": start,
                 "end": end,
                 "words": ws,
-            })
+            }
+            if str(item.get("translation") or "").strip():
+                entry["translation"] = str(item["translation"]).strip()
+            lines.append(entry)
     elif isinstance(raw_words, list) and raw_words:
         ws = _normalize_edited_words(raw_words)
         if ws:
@@ -259,4 +300,5 @@ def format_edited_alignment(body: dict[str, Any]) -> dict[str, Any]:
         "vtt": format_vtt(lines, include_word_tags=True) if lines else "",
         "srt": format_srt(lines) if lines else "",
         "json": format_alignment_json(aligned),
+        "layout_exports": format_subtitle_exports(lines, include_word_tags=True) if lines else {},
     }

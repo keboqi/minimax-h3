@@ -699,8 +699,15 @@
               </div>
             </div>
             <div id="an-turns-view" class="stack"></div>
-            <div id="an-text-view" hidden>
+            <div id="an-text-view" class="stack" hidden>
               <textarea id="an-transcript-box" class="field script-box" rows="8" aria-label="Transcript text" placeholder="Transcribed speech or reference lines to align against the clip…"></textarea>
+              <div id="an-translation-text-wrap" class="stack tight" hidden>
+                <div class="row between wrap">
+                  <span class="small strong">Translation (<span id="an-translation-lang-label"></span>)</span>
+                  <button type="button" class="btn compact" id="btn-an-copy-translation">Copy</button>
+                </div>
+                <textarea id="an-translation-box" class="field script-box" rows="6" aria-label="Translated transcript" placeholder="Translated transcript appears here…"></textarea>
+              </div>
             </div>
           </section>
         </div>
@@ -791,8 +798,29 @@
         </label>
       </section>
 
+      <!-- Transcript: translate -->
+      <section class="card mode-stage" id="an-translate-card" data-stage="analyze" hidden>
+        <div class="row between">
+          <h2>Translate</h2>
+          <span class="badge soft" id="an-translate-badge" hidden></span>
+        </div>
+        <label class="stack tight">
+          <span class="small muted">Target language</span>
+          <select id="an-translate-lang" class="field" aria-label="Translation target language"></select>
+        </label>
+        <div id="an-translator-picker"></div>
+        <div class="row gap-sm">
+          <button type="button" class="btn primary grow" id="btn-an-translate">Translate</button>
+          <button type="button" class="btn compact" id="btn-an-translate-clear" hidden>Clear</button>
+        </div>
+      </section>
+
       <section class="card mode-stage" data-stage="analyze" hidden>
         <h2>Export &amp; hand off</h2>
+        <div id="an-export-layout-wrap" class="stack tight" hidden>
+          <span class="small muted">Subtitle rows</span>
+          <div id="an-export-layout-picker"></div>
+        </div>
         <div class="grid-three">
           <button type="button" class="btn" id="btn-export-srt" disabled>SRT</button>
           <button type="button" class="btn" id="btn-export-vtt" disabled>WebVTT</button>
@@ -923,6 +951,7 @@
 <div id="toast" class="toast" hidden role="status"></div>
 <script src="/page-common/common.js"></script>
 <script src="/page-common/audio_kit.js"></script>
+<script src="/page-common/subtitle_kit.js"></script>
 <script src="takes.js"></script>
 <script src="voice_library.js"></script>
 <script src="align_ui.js"></script>

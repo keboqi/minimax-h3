@@ -115,6 +115,7 @@ COMMON_STATIC_TYPES = {
     "score_radar.css": "text/css",
     "audio_kit.js": "application/javascript",
     "audio_kit.css": "text/css",
+    "subtitle_kit.js": "application/javascript",
 }
 
 

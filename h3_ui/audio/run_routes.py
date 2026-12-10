@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 import uuid
@@ -15,11 +16,14 @@ from h3_app.audio import library as audio_library
 from h3_app.audio import music as audio_music
 from h3_app.audio import sfx as audio_sfx
 from h3_app.audio import transcribe as audio_transcribe
+from h3_app.audio import translate as audio_translate
 from h3_app.audio import tts as audio_tts
 from h3_app.audio import voice_design as audio_vd
 from h3_app.errors import H3Error
 from h3_app.generation.requests import Drama3Request
 from h3_app.jobs import CURRENT_JOB, JOBS, Job
+from h3_app.llm.gemini import owner_context
+from h3_gpu import is_cpu_only
 
 from ..page_routes import interrupt_active_run, owner_of, session_of
 from ..page_runs import Run, guarded
@@ -402,6 +406,95 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
         pages.runs["align"].start(run, work)
         return {"run": run.public()}
 
+    @app.post(f"{api}/translate")
+    @guarded
+    def start_translate(request: Request, body: dict[str, Any] = Body(default={})):
+        owner = owner_of(request)
+        if pages.active_run(owner, "translate") is not None:
+            raise H3Error("Transcript translation is already running.")
+        gpu_available = not is_cpu_only()
+        default_translator = audio_translate.TRANSLATOR_HYMT if gpu_available else audio_translate.TRANSLATOR_LLM
+        target_language = str(body.get("target_language") or body.get("language") or "").strip()
+        translator = str(body.get("translator") or default_translator).strip()
+        model = str(body.get("model") or "").strip()
+        include_context = bool(body.get("include_context", False))
+        gemini_api_key = str(body.get("gemini_api_key") or "").strip()
+        raw_lines = body.get("lines") if isinstance(body.get("lines"), list) else None
+        raw_text = str(body.get("text") or "")
+        mode = "align" if str(body.get("mode") or "") == "align" else "transcribe"
+
+        # Validate language, translator, and input lines synchronously before queueing a run.
+        audio_translate.Translation.from_request(
+            {
+                "language": target_language,
+                "translator": translator,
+                "include_context": include_context,
+                **({"model": model} if model else {}),
+                **({"gemini_api_key": gemini_api_key} if gemini_api_key else {}),
+            },
+            gpu_available=gpu_available,
+        )
+        normalized_lines = audio_translate._normalize_input_lines(raw_lines, raw_text)
+        run = AudioRun(owner, "translate", status=f"Queued translation to {target_language}…")
+        runtime = pages.services.runtime()
+
+        def work(_run: Run):
+            def _execute():
+                with owner_context(owner):
+                    res = audio_translate.translate_transcript(
+                        lines=normalized_lines,
+                        target_language=target_language,
+                        translator=translator,
+                        model=model,
+                        include_context=include_context,
+                        gemini_api_key=gemini_api_key,
+                        gpu_available=gpu_available,
+                        runtime=runtime,
+                        free_gpu=pages.services.free_gpu,
+                        report=lambda m: setattr(run, "status", m),
+                    )
+                has_timings = any("start" in ln and "end" in ln for ln in res.lines)
+                include_word_tags = mode == "align"
+                layout_exports = (
+                    audio_align.format_subtitle_exports(res.lines, include_word_tags=include_word_tags)
+                    if has_timings
+                    else {}
+                )
+                flat_words = [w for ln in res.lines for w in (ln.get("words") or []) if isinstance(w, dict)]
+                json_export = json.dumps(
+                    {
+                        "target_language": res.target_language,
+                        "translator": res.translator,
+                        "lines": res.lines,
+                        "words": flat_words,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                run.payload = {
+                    "mode": mode,
+                    "target_language": res.target_language,
+                    "translator": res.translator,
+                    "model": res.model,
+                    "lines": res.lines,
+                    "text": res.text,
+                    "translated_text": res.translated_text,
+                    "srt": layout_exports.get("original", {}).get("srt", ""),
+                    "vtt": layout_exports.get("original", {}).get("vtt", ""),
+                    "json": json_export,
+                    "layout_exports": layout_exports,
+                }
+                run.status = f"Translated {len(res.lines)} line(s) to {res.target_language}"
+
+            if translator.lower() in (audio_translate.TRANSLATOR_HYMT, "hy-mt", "hy-mt2", "hy-mt 1.8b (local)", "hy-mt2 1.8b"):
+                with _claim_audio_job(owner, "dubbing_translate", run):
+                    _execute()
+            else:
+                _execute()
+
+        pages.runs["translate"].start(run, work)
+        return {"run": run.public()}
+
     @app.post(f"{api}/music/duck")
     @guarded
     def start_music_duck_mix(request: Request, body: dict[str, Any] = Body(default={})):
@@ -466,6 +559,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
             "sfx": "drama3_sound",
             "transcribe": "dubbing_analyze",
             "align": "dubbing_words",
+            "translate": "dubbing_translate",
             "music_duck": "audio_music_duck",
         }[kind]
         return {"message": interrupt_active_run(

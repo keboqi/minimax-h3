@@ -385,6 +385,7 @@
     ];
 
     const writerSettings = () => ({prompt_writer_backend: "global"});
+    const SubtitleKit = window.H3SubtitleKit;
     const TRANSLATION_MODEL_KEY = "h3-storyboard-subtitle-model";
     const TRANSLATOR_KEY = "h3-storyboard-subtitle-translator";
     const HYMT_CONTEXT_KEY = "h3-storyboard-hymt-context";
@@ -394,6 +395,13 @@
       return supported.includes(language) ? language : supported[0];
     };
     const subtitleTranslator = () => {
+      if (SubtitleKit) {
+        return SubtitleKit.resolveTranslator({
+          translators: state.boot?.subtitle_translators || [],
+          gpu: Boolean(state.boot?.gpu),
+          saved: state.subtitleTranslator || "",
+        });
+      }
       const saved = state.subtitleTranslator || stored.get(TRANSLATOR_KEY);
       if (saved === "hymt" && state.boot?.gpu) return "hymt";
       if (saved === "gemini") return "gemini";
@@ -408,16 +416,26 @@
         ? "hymt"
         : value === "gemini" ? "gemini" : "llm";
       state.subtitleTranslator = next;
-      stored.set(TRANSLATOR_KEY, next);
+      if (SubtitleKit) SubtitleKit.savePref("translator", next);
+      else stored.set(TRANSLATOR_KEY, next);
       if (state.panel === "subtitles") renderInspector();
     };
     const subtitleModel = () => {
       const models = state.boot?.subtitle_models || [];
+      if (SubtitleKit) return SubtitleKit.resolveModel({models});
       const saved = stored.get(TRANSLATION_MODEL_KEY);
       return models.includes(saved) ? saved : (models[0] || "");
     };
     const translationOptions = () => {
       const translator = subtitleTranslator();
+      if (SubtitleKit) {
+        return SubtitleKit.buildTranslationOptions({
+          language: subtitleLanguage(),
+          translator,
+          model: subtitleModel(),
+          includeContext: Boolean(state.hymtContext),
+        });
+      }
       if (translator === "hymt") {
         return {
           language: subtitleLanguage(),
@@ -591,53 +609,31 @@
                 ? h("span", {className: `sub-pill ${hasTr ? "ready" : "prompt"}`}, hasTr ? `${language} ready` : `${language} missing`)
                 : null));
         }),
-        h("div", {className: "sub-card-box"},
-          h("div", {className: "row"},
-            h("strong", {className: "small"}, "Translator"),
-            h("span", {className: `sub-pill ${translator === "hymt" ? "aligned" : ""}`},
-              translator === "hymt" ? "Local GPU" : translator === "llm" ? "System LLM" : "Gemini API")),
-          h("div", {className: "sub-segmented"},
-            button("Hy-MT2 1.8B", () => setSubtitleTranslator("hymt"), "", {
-              "aria-pressed": String(translator === "hymt"),
-              disabled: !state.boot.gpu,
-              title: state.boot.gpu ? "Local tencent/Hy-MT2-1.8B on GPU (no API key)" : "Requires GPU endpoint",
-            }),
-            button("Global LLM", () => setSubtitleTranslator("llm"), "", {
-              "aria-pressed": String(translator === "llm"),
-              title: "Use the global LLM configured in System",
-            }),
-            button("Gemini API", () => setSubtitleTranslator("gemini"), "", {
-              "aria-pressed": String(translator === "gemini"),
-              title: "Use a specific Gemini / Gemma model directly",
-            })),
-          translator === "hymt"
-            ? h("div", {className: "column", style: "gap:5px"},
-              h("label", {className: "check-label small"},
-                h("input", {
-                  type: "checkbox",
-                  checked: Boolean(state.hymtContext),
-                  onchange: (event) => {
-                    state.hymtContext = event.target.checked;
-                    stored.set(HYMT_CONTEXT_KEY, String(state.hymtContext));
-                  },
-                }),
-                "Include previous lines (slower)"),
-              h("p", {className: "small muted"}, "Runs local tencent/Hy-MT2-1.8B on the GPU worker. No API key needed."))
-            : translator === "llm"
-              ? h("p", {className: "small muted"},
-                `Uses Global LLM: ${state.boot?.global_llm?.summary || "Configured in System"}.`)
-              : h("div", {className: "column", style: "gap:5px"},
-                h("label", {className: "field"}, "Gemini model",
-                  h("select", {
-                    onchange: (event) => {
-                      stored.set(TRANSLATION_MODEL_KEY, event.target.value);
-                    },
-                  }, (state.boot.subtitle_models || []).map((name) => h("option", {
-                    value: name,
-                    selected: name === subtitleModel(),
-                  }, name)))),
-                h("p", {className: "small muted"}, "Uses System Gemini key or server GEMINI_API_KEY.")),
-        ),
+        SubtitleKit.renderTranslatorPicker({
+          gpu: Boolean(state.boot?.gpu),
+          translators: state.boot?.subtitle_translators || [],
+          models: state.boot?.subtitle_models || [],
+          globalLlmSummary: state.boot?.global_llm?.summary || "",
+          translator,
+          model: subtitleModel(),
+          includeContext: Boolean(state.hymtContext),
+          onChange: (next) => {
+            state.subtitleTranslator = next.translator;
+            state.hymtContext = Boolean(next.includeContext);
+            if (state.panel === "subtitles") renderInspector();
+          },
+          classes: {
+            box: "sub-card-box",
+            header: "row",
+            seg: "sub-segmented",
+            badge: "sub-pill",
+            badgeLocal: "sub-pill aligned",
+            field: "",
+            fieldWrap: "field",
+            check: "check-label small",
+            note: "small muted",
+          },
+        }),
       );
 
       const cues = cueKey && Array.isArray(state.subtitleCues) && !state.subtitleCuesLoading ? state.subtitleCues : [];
@@ -799,13 +795,15 @@
             : "Muxes switchable SRT tracks into MP4 without re-encoding captions.")),
         h("div", {className: "column", style: "gap:5px"},
           h("span", {className: "small muted"}, "Caption rows"),
-          h("div", {className: "sub-segmented"},
-            button("Original", () => { state.subtitleLayout = "original"; renderInspector(); }, "",
-              {"aria-pressed": String(layout === "original")}),
-            button("Bilingual", () => { state.subtitleLayout = "bilingual"; renderInspector(); }, "",
-              {"aria-pressed": String(layout === "bilingual")}),
-            button("Translated", () => { state.subtitleLayout = "translated"; renderInspector(); }, "",
-              {"aria-pressed": String(layout === "translated")}))),
+          SubtitleKit.renderLayoutPicker({
+            value: layout,
+            className: "sub-segmented",
+            ariaLabel: "Caption rows",
+            onChange: (next) => {
+              state.subtitleLayout = next;
+              renderInspector();
+            },
+          })),
         h("div", {className: "sub-card-box"},
           h("div", {className: "row"},
             h("strong", {className: "small"}, "Caption appearance"),

@@ -500,6 +500,14 @@ html[data-framed="true"] .studio-shell { min-height: 0; }
   padding: 12px 14px; border: 1px solid var(--line);
   border-radius: 10px; background: var(--raised);
 }
+.turn-translation-row {
+  display: flex; flex-direction: column; gap: 4px;
+  padding-top: 8px; border-top: 1px dashed var(--line);
+}
+.turn-translation-input {
+  background: var(--surface);
+  font-size: 13px;
+}
 .speaker-pill {
   padding: 2px 9px; border-radius: 999px;
   background: var(--spk1-bg); color: var(--spk1-ink);

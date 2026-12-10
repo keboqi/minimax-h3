@@ -8,6 +8,7 @@
       getSelectedWordRef, setSelectedWordRef,
       getAnalyzeView, setAnalyzeView,
       setExports, rebindSyncStrip, getResult, getSourcePath,
+      onTranslationEdited,
     } = ctx;
 
     const flattenAlignedWords = () => {
@@ -121,6 +122,7 @@
         return;
       }
 
+      const hasTranslation = alignedLines.some((ln) => String(ln.translation || "").trim());
       box.replaceChildren(...alignedLines.map((ln, lineIdx) => {
         const speakerName = ln.speaker || `Turn ${lineIdx + 1}`;
         const startSec = Number(ln.start || 0);
@@ -178,6 +180,19 @@
                 h("span", {class: "mono word-ms", text: `${durMs}ms`}));
               }))
             : h("p", {class: "small", text: ln.text || ""}),
+          hasTranslation ? h("div", {class: "turn-translation-row"},
+            h("span", {class: "eyebrow-mini", text: "Translation"}),
+            h("input", {
+              type: "text",
+              class: "field turn-translation-input",
+              value: ln.translation || "",
+              "aria-label": `Translation for ${speakerName}`,
+              oninput: (ev) => {
+                ln.translation = ev.target.value;
+                if (typeof onTranslationEdited === "function") onTranslationEdited();
+              },
+            }),
+          ) : null,
         );
       }));
     };

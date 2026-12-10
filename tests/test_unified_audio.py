@@ -1051,5 +1051,139 @@ class AudioTranscribeBackendTests(unittest.TestCase):
                 self.assertEqual(list(fail_dst.parent.glob("*.tmp.wav")), [])
 
 
+class TranscriptTranslationTests(unittest.TestCase):
+    def test_translate_transcript_and_subtitle_layouts(self):
+        from h3_app.audio import translate as audio_translate
+        from h3_app.errors import H3Error
+
+        lines = [
+            {
+                "speaker": "Speaker 1",
+                "start": 0.0,
+                "end": 1.4,
+                "text": "Hello world.",
+                "words": [
+                    {"text": "Hello", "start": 0.0, "end": 0.6},
+                    {"text": "world.", "start": 0.7, "end": 1.4},
+                ],
+            },
+            {
+                "speaker": "Speaker 2",
+                "start": 1.6,
+                "end": 3.0,
+                "text": "Good night.",
+                "words": [
+                    {"text": "Good", "start": 1.6, "end": 2.1},
+                    {"text": "night.", "start": 2.2, "end": 3.0},
+                ],
+            },
+        ]
+        with patch.object(
+            audio_translate.Translation,
+            "translate",
+            return_value=["你好世界。", "晚安。"],
+        ):
+            res = audio_translate.translate_transcript(
+                lines=lines,
+                target_language="Chinese",
+                translator=audio_translate.TRANSLATOR_LLM,
+            )
+        self.assertEqual(res.target_language, "Chinese")
+        self.assertEqual(len(res.lines), 2)
+        self.assertEqual(res.lines[0]["translation"], "你好世界。")
+        self.assertEqual(res.translated_text, "Speaker 1: 你好世界。\nSpeaker 2: 晚安。")
+
+        exports = audio_align.format_subtitle_exports(res.lines, include_word_tags=True)
+        self.assertIn("Hello world.", exports["original"]["srt"])
+        self.assertNotIn("你好世界。", exports["original"]["srt"])
+        self.assertIn("Hello world.\n你好世界。", exports["bilingual"]["srt"])
+        self.assertIn("你好世界。", exports["translated"]["srt"])
+        self.assertNotIn("Hello world.", exports["translated"]["srt"])
+        self.assertIn("<00:00:00.700><c> world.</c>\n你好世界。", exports["bilingual"]["vtt"])
+        self.assertNotIn("<c>", exports["translated"]["vtt"])
+
+        edited = audio_align.format_edited_alignment({"lines": res.lines})
+        self.assertEqual(edited["lines"][0]["translation"], "你好世界。")
+        self.assertIn("bilingual", edited["layout_exports"])
+
+        with self.assertRaises(H3Error):
+            audio_translate.translate_transcript(text="", target_language="Chinese", translator="llm")
+        with self.assertRaises(H3Error):
+            audio_translate.translate_transcript(text="Hello", target_language="Klingon", translator="llm")
+
+    def test_audio_translate_route_and_shared_subtitle_kit(self):
+        import time
+        from h3_app.audio import translate as audio_translate
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prev_store = JOBS.store
+            JOBS.store = store = WorkspaceStore(root / "workspace")
+            self.addCleanup(setattr, JOBS, "store", prev_store)
+            runtime = RuntimeConfig.from_environment(Path(__file__).resolve().parents[1], {
+                "COMFY_DIR": str(root / "comfy"),
+                "GRADIO_OUTPUT_DIR": str(root / "gradio_out"),
+            })
+            app = FastAPI()
+            install_owner_cookie(app, store)
+            pages = AudioPageState(AudioPageServices(
+                root=lambda: root / "audio_state",
+                runtime=lambda: runtime,
+                free_gpu=lambda: None,
+            ))
+            install_audio_page(app, pages=pages)
+            client = TestClient(app)
+
+            kit_res = client.get("/page-common/subtitle_kit.js")
+            self.assertEqual(kit_res.status_code, 200)
+            self.assertIn("H3SubtitleKit", kit_res.text)
+            self.assertIn("renderTranslatorPicker", kit_res.text)
+            self.assertIn("renderLayoutPicker", kit_res.text)
+
+            index_res = client.get("/audio/")
+            for required_id in (
+                "an-translate-card",
+                "an-translate-lang",
+                "an-translator-picker",
+                "btn-an-translate",
+                "an-export-layout-picker",
+                "an-translation-box",
+            ):
+                self.assertIn(required_id, index_res.text)
+
+            boot = client.get("/audio/api/boot").json()
+            self.assertIn("Chinese", boot["translation_languages"])
+            self.assertTrue(any(t["key"] == "hymt" for t in boot["translation_translators"]))
+            self.assertTrue(len(boot["translation_models"]) >= 1)
+
+            bad_empty = client.post("/audio/api/translate", json={"target_language": "Chinese", "translator": "llm", "text": ""})
+            self.assertEqual(bad_empty.status_code, 400)
+            bad_lang = client.post("/audio/api/translate", json={"target_language": "InvalidLang", "translator": "llm", "text": "Hi"})
+            self.assertEqual(bad_lang.status_code, 400)
+            self.assertNotIn("translate", client.get("/audio/api/boot").json()["runs"])
+
+            with patch.object(audio_translate.Translation, "translate", return_value=["你好"]):
+                started = client.post("/audio/api/translate", json={
+                    "mode": "transcribe",
+                    "target_language": "Chinese",
+                    "translator": "llm",
+                    "lines": [{"speaker": "Alice", "start": 0.0, "end": 1.2, "text": "Hello"}],
+                })
+                self.assertEqual(started.status_code, 200)
+                run_id = started.json()["run"]["id"]
+                payload = None
+                for _ in range(50):
+                    poll = client.get(f"/audio/api/runs/translate/{run_id}").json()["run"]
+                    if poll["done"]:
+                        self.assertIsNone(poll.get("error"))
+                        payload = poll["payload"]
+                        break
+                    time.sleep(0.02)
+                self.assertIsNotNone(payload)
+                self.assertEqual(payload["target_language"], "Chinese")
+                self.assertEqual(payload["translated_text"], "Alice: 你好")
+                self.assertIn("Hello\n你好", payload["layout_exports"]["bilingual"]["srt"])
+
+
 if __name__ == "__main__":
     unittest.main()
