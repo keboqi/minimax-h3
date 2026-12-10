@@ -80,6 +80,8 @@ AMPHION_TALKER_REPO = "AmphionLive/AmphionLive-1.0-Talker"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _STARTUP_POLL_SECONDS = 1.0
 _AMPHION_PREFILL_LOCK = threading.Lock()
+_ACTIVE_PAIRS_LOCK = threading.Lock()
+_ACTIVE_PAIRS_COUNT = 0
 
 # (HF repo_id, persistent local folder name, typical BF16 peak GPU VRAM in GiB)
 AMPHION_CHECKPOINTS: dict[str, tuple[str, str, float]] = {
@@ -619,31 +621,31 @@ def _kickoff_text(card: dict[str, Any], lang: str) -> str:
 # and tuned for dynamic talk-show turn-taking mapped to H3's `backchannel_level` (`low` | `mid` | `high`).
 AMPHION_INTERACTION_PROFILES: dict[str, dict[str, Any]] = {
     "low": {
-        "yield_threshold": 0.015,
+        "yield_threshold": 0.02,
         "yield_window": 3,
         "min_user_speech_frames": 3,
         "yield_speech_grace_frames": 3,
-        "bias_window": [6, 38],
-        "start_pad_bias": -1.5,
-        "force_reply_after": 1.2,
+        "bias_window": [8, 38],
+        "start_pad_bias": -1.3,
+        "force_reply_after": 1.4,
     },
     "mid": {
+        "yield_threshold": 0.008,
+        "yield_window": 3,
+        "min_user_speech_frames": 3,
+        "yield_speech_grace_frames": 3,
+        "bias_window": [4, 34],
+        "start_pad_bias": -1.6,
+        "force_reply_after": 1.2,
+    },
+    "high": {
         "yield_threshold": 0.005,
         "yield_window": 3,
         "min_user_speech_frames": 2,
         "yield_speech_grace_frames": 3,
         "bias_window": [2, 34],
-        "start_pad_bias": -2.0,
-        "force_reply_after": 1.0,
-    },
-    "high": {
-        "yield_threshold": 0.003,
-        "yield_window": 3,
-        "min_user_speech_frames": 2,
-        "yield_speech_grace_frames": 4,
-        "bias_window": [0, 36],
-        "start_pad_bias": -2.4,
-        "force_reply_after": 0.85,
+        "start_pad_bias": -2.1,
+        "force_reply_after": 0.95,
     },
 }
 
@@ -665,7 +667,9 @@ def amphion_decode_overrides(
     g_shift = (g - 1.7) * 1.2
     temp_shift = float(temperature_delta) * 1.5
     start_pad_bias = round(clamp(float(prof["start_pad_bias"]) - (eop - 0.05) * 2.5 - g_shift + temp_shift, -3.5, -0.5), 2)
-    opening_pad_bias = round(clamp(start_pad_bias - (0.8 if speak_first else -0.4), -4.0, 0.5), 2)
+    # Positive opening_pad_bias strongly favors PAD (staying silent) for the listening host until
+    # the lead speaker finishes their opening line, preventing both hosts from talking over each other at t=0.
+    opening_pad_bias = round(clamp(start_pad_bias - 0.8, -4.0, -1.5), 2) if speak_first else 2.5
     return {
         "start_pad_bias": start_pad_bias,
         "opening_pad_bias": opening_pad_bias,
@@ -995,8 +999,14 @@ def _default_step_pace_s(*, realtime: bool = True) -> float:
             pass
     if realtime:
         return FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
-    # Offline chapter rendering runs faster than real-time on GPU, dynamically tuned by server `stats`.
-    return 0.036
+    # Offline single-chapter renders target ~2x real-time and scale smoothly down to 1x per chapter
+    # at 3-4x parallel concurrency (still 3-4x aggregate episode speed with zero Talker underruns).
+    return 0.065
+
+
+def _active_pair_count() -> int:
+    with _ACTIVE_PAIRS_LOCK:
+        return max(1, _ACTIVE_PAIRS_COUNT)
 
 
 class AmphionDuplexPair:
@@ -1014,6 +1024,7 @@ class AmphionDuplexPair:
         step_pace_s: float | None = None,
         pace_realtime: bool = False,
     ) -> None:
+        global _ACTIVE_PAIRS_COUNT
         self._stream_a: _AmphionSessionStream | None = stream_a
         self._stream_b: _AmphionSessionStream | None = stream_b
         self._label_prefix = label_prefix
@@ -1026,25 +1037,36 @@ class AmphionDuplexPair:
         )
         self._tick_idx = 0
         self._next_step_wall = time.monotonic()
+        self._counted = True
+        with _ACTIVE_PAIRS_LOCK:
+            _ACTIVE_PAIRS_COUNT += 1
 
-    def _adaptive_step_delay_s(self) -> float:
-        """Compute per-tick pacing in offline fast mode so Thinker & Talker run at GPU speed without backlog stalls."""
+    def _adaptive_step_delay_s(self, *, active_pairs: int | None = None) -> float:
+        """Compute per-tick pacing in offline fast mode without starving Dots.TTS under parallel load."""
         if self._step_pace_s <= 0.0:
             return 0.0
         if self._pace_realtime or self._explicit_pace:
             return self._step_pace_s
         assert self._stream_a is not None and self._stream_b is not None
+        rt_period = FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
+        pairs = _active_pair_count() if active_pairs is None else max(1, int(active_pairs))
+        # Scale base pace by concurrent pairs so 4x parallel chapters (8 sessions) don't slam Talker.
+        if pairs >= 3:
+            floor = rt_period
+        elif pairs == 2:
+            floor = 0.095
+        else:
+            floor = self._step_pace_s
         bl_a, fms_a = self._stream_a.stats_snapshot()
         bl_b, fms_b = self._stream_b.stats_snapshot()
         backlog = max(bl_a, bl_b)
         frame_ms = max(fms_a, fms_b)
-        # 1 H3 tick (133.3 ms) = 1.667 AmphionLive 80 ms frames; keep Thinker backlog <= 2 so Talker never pauses.
         if frame_ms > 0.0:
-            base = max(0.022, min(FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE), (frame_ms / 1000.0) * 1.85))
+            base = max(floor, min(rt_period, (frame_ms / 1000.0) * 2.1))
         else:
-            base = self._step_pace_s
+            base = floor
         if backlog >= 2:
-            base = min(0.25, base + 0.022 * float(backlog - 1))
+            base = min(0.25, base + 0.025 * float(backlog - 1))
         return base
 
     @classmethod
@@ -1230,18 +1252,23 @@ class AmphionDuplexPair:
                     break
                 time.sleep(min(0.03, rem))
 
-            # In offline fast mode, if a host is actively speaking and mid-patch, wait briefly for its
-            # Talker patch to arrive so we don't slice spoken replies with artificial silence gaps.
+            # In offline fast mode, never chop an active spoken reply with artificial silence:
+            # wait cleanly for the next Talker patch (up to 1.5 s under heavy parallel load) or reply end.
             if not self._pace_realtime:
                 for stream in (self._stream_a, self._stream_b):
                     if stream.is_speaking_and_starved(FRAME_SAMPLES):
-                        stream.wait_for_samples_or_done(FRAME_SAMPLES, timeout_s=0.14)
+                        stream.wait_for_samples_or_done(FRAME_SAMPLES, timeout_s=1.5)
 
         out_a, txt_a, msg_a = self._stream_a.pop_tick(FRAME_SAMPLES)
         out_b, txt_b, msg_b = self._stream_b.pop_tick(FRAME_SAMPLES)
         return DuplexTick(frame_a=out_a, frame_b=out_b, text_a=txt_a, text_b=txt_b, msg_a=msg_a, msg_b=msg_b)
 
     def close(self) -> None:
+        global _ACTIVE_PAIRS_COUNT
+        if getattr(self, "_counted", False):
+            self._counted = False
+            with _ACTIVE_PAIRS_LOCK:
+                _ACTIVE_PAIRS_COUNT = max(0, _ACTIVE_PAIRS_COUNT - 1)
         sa, sb = self._stream_a, self._stream_b
         self._stream_a = None
         self._stream_b = None

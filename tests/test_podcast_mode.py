@@ -5665,10 +5665,14 @@ class AmphionLiveBackendTests(unittest.TestCase):
         self.assertIs(ws_a.sent_json[0]["greeting"], False)
         self.assertIn("voice_sample", ws_a.sent_json[0])
         dec_a = ws_a.sent_json[0]["decode"]
-        self.assertAlmostEqual(dec_a["yield_threshold"], 0.005, places=4)
+        dec_b = ws_b.sent_json[0]["decode"]
+        self.assertAlmostEqual(dec_a["yield_threshold"], 0.008, places=4)
         self.assertEqual(dec_a["yield_window"], 3)
         self.assertEqual(dec_a["yield_speech_grace_frames"], 3)
-        self.assertEqual(dec_a["bias_window"], [2, 34])
+        self.assertEqual(dec_a["bias_window"], [4, 34])
+        # Opener gets negative opening_pad_bias (eager), listener gets positive opening_pad_bias (stays quiet at t=0).
+        self.assertLess(dec_a["opening_pad_bias"], 0.0)
+        self.assertGreater(dec_b["opening_pad_bias"], 1.5)
         # Backchannel levels scale barge-in eagerness from calm ("low") to lively banter ("high").
         dec_low = amphion_serving.amphion_decode_overrides(backchannel_level="low")
         dec_high = amphion_serving.amphion_decode_overrides(backchannel_level="high")
@@ -5688,25 +5692,39 @@ class AmphionLiveBackendTests(unittest.TestCase):
         self.assertGreater(float(np.sqrt(np.mean(np.concatenate([tick0.frame_a, tick1.frame_a, tick2.frame_a]) ** 2))), 0.02)
         self.assertEqual(ws_a.sent_json[-1]["type"], "session.end")
 
-        # Offline fast mode paces faster than 1x realtime (0.1333s) and adapts to server stats/backlog.
+        # Offline fast mode paces faster than 1x realtime at 1x concurrency, scales smoothly to 1x at 4x parallel,
+        # and adapts to server stats/backlog.
         fast_pair = amphion_serving.AmphionDuplexPair(
             mock.MagicMock(stats_snapshot=lambda: (0, 18.0)),
             mock.MagicMock(stats_snapshot=lambda: (0, 20.0)),
             pace_realtime=False,
         )
-        self.assertLess(fast_pair._adaptive_step_delay_s(), 0.05)
         busy_pair = amphion_serving.AmphionDuplexPair(
             mock.MagicMock(stats_snapshot=lambda: (4, 20.0)),
             mock.MagicMock(stats_snapshot=lambda: (0, 18.0)),
             pace_realtime=False,
         )
-        self.assertGreater(busy_pair._adaptive_step_delay_s(), fast_pair._adaptive_step_delay_s())
         rt_pair = amphion_serving.AmphionDuplexPair(
             mock.MagicMock(stats_snapshot=lambda: (0, 18.0)),
             mock.MagicMock(stats_snapshot=lambda: (0, 18.0)),
             pace_realtime=True,
         )
-        self.assertAlmostEqual(rt_pair._adaptive_step_delay_s(), schema.FRAME_SAMPLES / float(schema.SAMPLE_RATE_NATIVE), places=4)
+        try:
+            self.assertLess(fast_pair._adaptive_step_delay_s(active_pairs=1), 0.08)
+            self.assertAlmostEqual(
+                fast_pair._adaptive_step_delay_s(active_pairs=4),
+                schema.FRAME_SAMPLES / float(schema.SAMPLE_RATE_NATIVE),
+                places=4,
+            )
+            self.assertGreater(
+                busy_pair._adaptive_step_delay_s(active_pairs=1),
+                fast_pair._adaptive_step_delay_s(active_pairs=1),
+            )
+            self.assertAlmostEqual(rt_pair._adaptive_step_delay_s(), schema.FRAME_SAMPLES / float(schema.SAMPLE_RATE_NATIVE), places=4)
+        finally:
+            fast_pair.close()
+            busy_pair.close()
+            rt_pair.close()
 
     def test_managed_amphion_server_command_health_and_switching_from_haru(self) -> None:
         from h3_app.podcast import amphion_serving
