@@ -1,4 +1,4 @@
-import {clearEffectPreview, paintDepthVisualization, paintEffectPreview, preloadEffectDepths, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
+import {clearEffectPreview, paintDepthVisualization, paintEffectPreview, paintNormalVisualization, preloadEffectDepths, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
 import {createStageInteractor} from "./stage_interact.js";
 
 const CATEGORIES = [
@@ -122,6 +122,8 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
   let sourceRequest = 0;
   let showDepth = false;
   let depthPainted = false;
+  let showNormal = false;
+  let normalPainted = false;
   let previewParallax = false;
   const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
 
@@ -140,7 +142,8 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
   const image = h("img", {alt: ""});
   const canvas = h("canvas", {width: 640, height: 360, "aria-hidden": "true"});
   const depthCanvas = depthUrl ? h("canvas", {class: "pass-depth-overlay", "aria-hidden": "true"}) : null;
-  const stage = h("div", {class: "effect-preview-frame", "data-show-depth": "false"}, image, canvas, depthCanvas);
+  const normalCanvas = normalUrl ? h("canvas", {class: "pass-normal-overlay", "aria-hidden": "true"}) : null;
+  const stage = h("div", {class: "effect-preview-frame", "data-show-depth": "false", "data-show-normal": "false"}, image, canvas, depthCanvas, normalCanvas);
   const parallaxToggle = depthUrl ? h("button", {
     type: "button",
     class: "btn btn-small pass-seg-toggle",
@@ -150,6 +153,8 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
   }, "3D Look") : null;
   const depthToggle = depthUrl ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle",
     "aria-pressed": "false", onclick: toggleDepth}, "Show depth") : null;
+  const normalToggle = normalUrl ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle",
+    "aria-pressed": "false", onclick: toggleNormal}, "Show normals") : null;
   const shotLabel = `Shot ${row.index + 1}`;
   const shotOption = h("option", {value: "shot", selected: Boolean(row.image), disabled: !row.image},
     row.image ? shotLabel : `${shotLabel} · No image yet`);
@@ -313,6 +318,20 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
     }
   }
 
+  function syncNormalOverlay() {
+    if (!normalToggle || !normalCanvas) return;
+    const isShot = source.value === "shot";
+    const visible = Boolean(showNormal && isShot);
+    stage.dataset.showNormal = String(visible);
+    normalToggle.disabled = saving || !isShot;
+    normalToggle.setAttribute("aria-pressed", String(visible));
+    normalToggle.textContent = visible ? "Hide normals" : "Show normals";
+    if (visible && !normalPainted) {
+      normalPainted = true;
+      paintNormalVisualization(normalCanvas, normalUrl);
+    }
+  }
+
   function syncParallaxControl() {
     if (!parallaxToggle) return;
     const isShot = source.value === "shot";
@@ -331,6 +350,15 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
 
   function toggleDepth() {
     showDepth = !showDepth;
+    if (showDepth) showNormal = false;
+    syncDepthOverlay();
+    syncNormalOverlay();
+  }
+
+  function toggleNormal() {
+    showNormal = !showNormal;
+    if (showNormal) showDepth = false;
+    syncNormalOverlay();
     syncDepthOverlay();
   }
 
@@ -343,6 +371,7 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
     apply.disabled = saving || unchanged;
     syncParallaxControl();
     syncDepthOverlay();
+    syncNormalOverlay();
   }
 
   function resetEffects() {
@@ -442,7 +471,8 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
         h("div", {class: "effect-preview-controls"},
           h("label", {class: "field"}, h("span", {class: "label"}, "Preview source"), source),
           parallaxToggle,
-          depthToggle),
+          depthToggle,
+          normalToggle),
         stage, timeline, chips, sourceStatus, hint),
       h("section", {class: "effect-options", "aria-label": "Effect options"},
         h("div", {class: "effect-options-controls"},

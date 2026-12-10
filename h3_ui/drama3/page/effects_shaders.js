@@ -3622,27 +3622,52 @@ fn fsBakeNormalAo(in: VSOut) -> @location(0) vec4f {
     prepDepthMeters(texB, uv + vec2f(0.0, s2.y), dDims, invMin, invSpan)
   );
 
-  var n = vec3f(0.0, 0.0, -1.0);
+  let p0 = prepUnproject(uv, z0, texSize, invFPx);
+  let s1 = vec2f(1.8) / texSize;
+  let zCard1 = vec4f(
+    prepDepthMeters(texB, uv - vec2f(s1.x, 0.0), dDims, invMin, invSpan),
+    prepDepthMeters(texB, uv + vec2f(s1.x, 0.0), dDims, invMin, invSpan),
+    prepDepthMeters(texB, uv - vec2f(0.0, s1.y), dDims, invMin, invSpan),
+    prepDepthMeters(texB, uv + vec2f(0.0, s1.y), dDims, invMin, invSpan)
+  );
+  let n1 = prepEdgeNormal(uv, p0, z0, s1, zCard1, texSize, invFPx, vec3f(0.0, 0.0, -1.0));
+  let n2 = prepEdgeNormal(uv, p0, z0, s2, zCard2, texSize, invFPx, n1);
+  let maxJump = max(max(abs(zCard2.y - z0), abs(zCard2.x - z0)), max(abs(zCard2.w - z0), abs(zCard2.z - z0))) / max(0.35, z0);
+  let wideWeight = 0.55 * (1.0 - smoothstep(0.14, 0.42, maxJump));
+  var nDepth = normalize(mix(n1, n2, wideWeight));
+  if (nDepth.z > 0.0) { nDepth = -nDepth; }
+
+  var n = nDepth;
   if (p.params.x > 0.5) {
-    let raw = textureSampleLevel(texC, prepSampler, uv, 0.0).rgb;
-    let decoded = vec3f(raw.x * 2.0 - 1.0, raw.y * 2.0 - 1.0, -max(0.001, raw.z));
-    let nLen = length(decoded);
-    n = select(vec3f(0.0, 0.0, -1.0), decoded / nLen, nLen > 1e-5);
-  } else {
-    let p0 = prepUnproject(uv, z0, texSize, invFPx);
-    let s1 = vec2f(1.8) / texSize;
-    let zCard1 = vec4f(
-      prepDepthMeters(texB, uv - vec2f(s1.x, 0.0), dDims, invMin, invSpan),
-      prepDepthMeters(texB, uv + vec2f(s1.x, 0.0), dDims, invMin, invSpan),
-      prepDepthMeters(texB, uv - vec2f(0.0, s1.y), dDims, invMin, invSpan),
-      prepDepthMeters(texB, uv + vec2f(0.0, s1.y), dDims, invMin, invSpan)
-    );
-    let n1 = prepEdgeNormal(uv, p0, z0, s1, zCard1, texSize, invFPx, vec3f(0.0, 0.0, -1.0));
-    let n2 = prepEdgeNormal(uv, p0, z0, s2, zCard2, texSize, invFPx, n1);
-    let maxJump = max(max(abs(zCard2.y - z0), abs(zCard2.x - z0)), max(abs(zCard2.w - z0), abs(zCard2.z - z0))) / max(0.35, z0);
-    let wideWeight = 0.55 * (1.0 - smoothstep(0.14, 0.42, maxJump));
-    n = normalize(mix(n1, n2, wideWeight));
-    if (n.z > 0.0) { n = -n; }
+    // 4-tap alpha-weighted bilinear lookup prevents masked/premultiplied texels (alpha == 0) from corrupting
+    // silhouette normals and blends masked floors/water/sky seamlessly back to Depth Pro 2 geometry normals.
+    let nDims = vec2i(textureDimensions(texC));
+    let st = clamp(uv, vec2f(0.0), vec2f(1.0)) * vec2f(nDims) - vec2f(0.5);
+    let base = floor(st);
+    let f = clamp(st - base, vec2f(0.0), vec2f(1.0));
+    let maxC = max(vec2i(0), nDims - vec2i(1));
+    let i0 = clamp(vec2i(base), vec2i(0), maxC);
+    let i1 = clamp(i0 + vec2i(1), vec2i(0), maxC);
+    let t00 = textureLoad(texC, i0, 0);
+    let t10 = textureLoad(texC, vec2i(i1.x, i0.y), 0);
+    let t01 = textureLoad(texC, vec2i(i0.x, i1.y), 0);
+    let t11 = textureLoad(texC, i1, 0);
+    let w00 = (1.0 - f.x) * (1.0 - f.y) * t00.a;
+    let w10 = f.x * (1.0 - f.y) * t10.a;
+    let w01 = (1.0 - f.x) * f.y * t01.a;
+    let w11 = f.x * f.y * t11.a;
+    let mogeCov = clamp(w00 + w10 + w01 + w11, 0.0, 1.0);
+    if (mogeCov > 1e-4) {
+      let rawRgb = (t00.rgb * w00 + t10.rgb * w10 + t01.rgb * w01 + t11.rgb * w11) / mogeCov;
+      let decoded = vec3f(rawRgb.x * 2.0 - 1.0, rawRgb.y * 2.0 - 1.0, -max(0.001, rawRgb.z));
+      let nLen = length(decoded);
+      if (nLen > 1e-5) {
+        let nMoge = decoded / nLen;
+        let blended = mix(nDepth, nMoge, mogeCov);
+        let bLen = length(blended);
+        n = select(nDepth, blended / bLen, bLen > 1e-5);
+      }
+    }
   }
 
   // 8-direction local curvature AO (reuses the 4 cardinal outer taps + 4 diagonal taps).

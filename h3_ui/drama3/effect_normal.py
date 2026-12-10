@@ -29,7 +29,7 @@ NORMAL_NODE = "H3EstimateMoGe2Normal"
 NORMAL_FOLDER = ".effect-normals"
 NORMAL_BATCH_SIZE = 8
 _LOG = logging.getLogger(__name__)
-_NORMAL_CACHE_VERSION = 1
+_NORMAL_CACHE_VERSION = 2
 
 
 def normalize_normal_model(value: str | None) -> str:

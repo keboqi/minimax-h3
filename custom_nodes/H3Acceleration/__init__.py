@@ -4229,7 +4229,7 @@ _MOGE2_NORMAL_MODEL_CACHE: dict[str, tuple[str, object]] = {}
 
 
 def _encode_moge2_normal_artifacts(normal_np, mask_np, preset: str):
-    """Encode MoGe-2 view-space OpenCV normals into an RGB8 PNG matching WebGPU sampleNormalAo."""
+    """Encode MoGe-2 view-space OpenCV normals + validity mask into an RGBA8 PNG matching WebGPU fsBakeNormalAo."""
     import numpy as np
     from PIL import Image
 
@@ -4244,25 +4244,34 @@ def _encode_moge2_normal_artifacts(normal_np, mask_np, preset: str):
     if mask_np is not None:
         mask_arr = np.asarray(mask_np)
         if mask_arr.shape[:2] == (height, width):
-            valid = valid & (mask_arr.astype(bool))
+            if np.issubdtype(mask_arr.dtype, np.floating):
+                valid = valid & (mask_arr > 0.5)
+            else:
+                valid = valid & (mask_arr.astype(bool))
 
     safe_norms = np.where(valid, norms, 1.0)[..., None]
-    unit = np.where(valid[..., None], arr / safe_norms, np.array([0.0, 0.0, -1.0], dtype=np.float32))
-    # Keep normals in the camera-facing hemisphere (nz <= 0 in OpenCV camera space) to match fsBakeNormalAo.
-    backfacing = unit[..., 2] > 0.0
-    unit = np.where(backfacing[..., None], -unit, unit)
+    raw_unit = np.where(valid[..., None], arr / safe_norms, np.array([0.0, 0.0, -1.0], dtype=np.float32))
+    # Project wide-angle / grazing perspective normals (nz > 0) onto the camera hemisphere (nz <= 0)
+    # without flipping (nx, ny) azimuth by 180 degrees; purely backfacing (0, 0, +1) falls back to (0, 0, -1).
+    clamped = raw_unit.copy()
+    clamped[..., 2] = np.minimum(clamped[..., 2], 0.0)
+    clamped_norms = np.linalg.norm(clamped, axis=-1)
+    ok_clamped = valid & (clamped_norms > 1e-4)
+    safe_clamped = np.where(ok_clamped, clamped_norms, 1.0)[..., None]
+    unit = np.where(ok_clamped[..., None], clamped / safe_clamped, np.array([0.0, 0.0, -1.0], dtype=np.float32))
 
     r_ch = np.rint(np.clip(unit[..., 0] * 0.5 + 0.5, 0.0, 1.0) * 255.0).astype(np.uint8)
     g_ch = np.rint(np.clip(unit[..., 1] * 0.5 + 0.5, 0.0, 1.0) * 255.0).astype(np.uint8)
     b_ch = np.rint(np.clip(-unit[..., 2], 0.0, 1.0) * 255.0).astype(np.uint8)
-    png_image = Image.fromarray(np.stack((r_ch, g_ch, b_ch), axis=-1), mode="RGB")
+    a_ch = np.where(valid, 255, 0).astype(np.uint8)
+    png_image = Image.fromarray(np.stack((r_ch, g_ch, b_ch, a_ch), axis=-1), mode="RGBA")
 
     valid_fraction = float(valid.mean()) if height * width > 0 else 0.0
     meta = {
         "preset": str(preset),
         "width": width,
         "height": height,
-        "encoding": "view_opencv_hemisphere",
+        "encoding": "view_opencv_hemisphere_rgba",
         "valid_fraction": round(valid_fraction, 4),
     }
     return png_image, meta
@@ -4331,26 +4340,67 @@ class H3EstimateMoGe2Normal:
                     comfy.model_management.free_memory(memory, device)
                 model = model.to(device).eval()
                 batch_chw = image[..., :3].detach().clamp(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
-                with torch.no_grad():
-                    for index in range(batch_chw.shape[0]):
+                total_items = int(batch_chw.shape[0])
+                can_direct_forward = hasattr(model, "num_tokens_range") and callable(getattr(model, "forward", None))
+                model_dtype = getattr(model, "dtype", torch.float32)
+                max_tokens = int(getattr(model, "num_tokens_range", (1200, 3600))[1])
+                chunk_size = min(4, max(1, total_items))
+                offset = 0
+                with torch.inference_mode():
+                    while offset < total_items:
                         comfy.model_management.throw_exception_if_processing_interrupted()
-                        tensor = batch_chw[index].to(device=device, dtype=torch.float32)
-                        prediction = model.infer(tensor, use_fp16=use_fp16)
-                        normal_t = prediction.get("normal")
-                        if normal_t is None:
+                        cur_chunk = min(chunk_size, total_items - offset)
+                        try:
+                            sub_batch = batch_chw[offset:offset + cur_chunk].to(device=device, dtype=model_dtype)
+                            if can_direct_forward:
+                                # Run batched DINOv2 + normal/mask heads directly, skipping unused point-map focal/shift SVD solver.
+                                import contextlib
+
+                                amp_ctx = (
+                                    torch.autocast(device_type="cuda", dtype=torch.float16)
+                                    if (use_fp16 and model_dtype != torch.float16)
+                                    else contextlib.nullcontext()
+                                )
+                                with amp_ctx:
+                                    prediction = model(sub_batch, num_tokens=max_tokens)
+                            else:
+                                prediction = model.infer(sub_batch, force_projection=False, use_fp16=use_fp16)
+                        except getattr(torch, "OutOfMemoryError", RuntimeError) as exc:
+                            if not isinstance(exc, getattr(torch, "OutOfMemoryError", ())) and "out of memory" not in str(exc).lower():
+                                raise
+                            if cur_chunk <= 1:
+                                raise
+                            chunk_size = max(1, cur_chunk // 2)
+                            comfy.model_management.soft_empty_cache()
+                            continue
+
+                        normal_b = prediction.get("normal")
+                        if normal_b is None:
                             raise RuntimeError("MoGe-2 checkpoint produced no surface normal head output.")
-                        normal_np = normal_t.detach().float().cpu().numpy()
-                        mask_t = prediction.get("mask")
-                        mask_np = mask_t.detach().cpu().numpy() if mask_t is not None else None
-                        png_img, meta = _encode_moge2_normal_artifacts(normal_np, mask_np, preset)
-                        out_name = f"{filename}_{counter + index:05}_.png"
-                        png_img.save(os.path.join(full_output_folder, out_name), format="PNG", compress_level=6)
-                        results.append({
-                            "filename": out_name,
-                            "subfolder": subfolder,
-                            "type": "output",
-                            "meta": meta,
-                        })
+                        if normal_b.ndim == 3:
+                            normal_b = normal_b.unsqueeze(0)
+                        normal_batch_np = normal_b.detach().float().cpu().numpy()
+                        mask_b = prediction.get("mask")
+                        if mask_b is not None and mask_b.ndim == 2:
+                            mask_b = mask_b.unsqueeze(0)
+                        mask_batch_np = (
+                            (mask_b.detach().float() > 0.5).cpu().numpy()
+                            if (mask_b is not None and mask_b.is_floating_point())
+                            else (mask_b.detach().cpu().numpy() if mask_b is not None else None)
+                        )
+                        for sub_idx in range(cur_chunk):
+                            item_idx = offset + sub_idx
+                            mask_item = mask_batch_np[sub_idx] if mask_batch_np is not None else None
+                            png_img, meta = _encode_moge2_normal_artifacts(normal_batch_np[sub_idx], mask_item, preset)
+                            out_name = f"{filename}_{counter + item_idx:05}_.png"
+                            png_img.save(os.path.join(full_output_folder, out_name), format="PNG", compress_level=6)
+                            results.append({
+                                "filename": out_name,
+                                "subfolder": subfolder,
+                                "type": "output",
+                                "meta": meta,
+                            })
+                        offset += cur_chunk
             finally:
                 try:
                     model.to("cpu")
