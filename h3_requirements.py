@@ -1163,10 +1163,21 @@ AMPHIONLIVE_EXTRA_REQUIREMENTS = (
     "hf-xet>=1.1",
     "bitsandbytes>=0.45",
 )
+# NeMo's `requirements_common.txt` deps omitted by upstream `requirements-nemo.txt`
+# (`nemo.collections.asr` imports `datasets` at module load; `pandas<3` stays on numpy 1.26).
+AMPHIONLIVE_NEMO_EXTRA_REQUIREMENTS = (
+    "datasets>=4.0",
+    "pandas<3",
+    "inflect",
+    "mediapy==1.1.6",
+    "sacremoses>=0.0.43",
+)
 AMPHIONLIVE_SMOKE = (
-    "import sys, pathlib; "
     "import torch, transformers, websockets, soundfile, silero_vad, onnxruntime; "
-    "import nemo.collections.asr; "
+    "import transformers.models.qwen3_5; "
+    "import nemo.collections.asr.modules; "
+    "import dots_tts.models.dots_tts.model; "
+    "import amphionlive1.layout; "
     "print('amphionlive env ok', torch.__version__, transformers.__version__)"
 )
 
@@ -1198,6 +1209,7 @@ def amphionlive_fingerprint(ref: str | None = None) -> str:
         AMPHIONLIVE_TORCH_INDEX,
         *AMPHIONLIVE_TORCH_REQUIREMENTS,
         *AMPHIONLIVE_EXTRA_REQUIREMENTS,
+        *AMPHIONLIVE_NEMO_EXTRA_REQUIREMENTS,
         AMPHIONLIVE_SMOKE,
     ))
     return hashlib.sha256(pins.encode("utf-8")).hexdigest()
@@ -1244,7 +1256,8 @@ def amphionlive_install_commands(
         [*uv, "pip", "install", "--python", python, "-r", reqs, "-c", constraints,
          *AMPHIONLIVE_EXTRA_REQUIREMENTS],
         [*uv, "pip", "install", "--python", python, "--no-deps", AMPHIONLIVE_NEMO_SPEC],
-        [*uv, "pip", "install", "--python", python, "-r", nemo_reqs, "-c", constraints],
+        [*uv, "pip", "install", "--python", python, "-r", nemo_reqs, "-c", constraints,
+         *AMPHIONLIVE_NEMO_EXTRA_REQUIREMENTS],
         [python, "-c", smoke_with_path],
     ]
 
