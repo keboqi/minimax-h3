@@ -11,7 +11,13 @@
   <p id="workshop-note" class="notice" hidden>Hosted image engines generate and edit through their APIs without starting a GPU.</p>
   <section class="bar" aria-label="Image controls" tabindex="0">
     <div class="seg" role="group" aria-label="Image task" id="mode"></div>
-    <div class="seg" role="group" aria-label="Image model" id="models"></div>
+    <button type="button" class="model-trigger" id="model-picker-btn" aria-expanded="false" aria-controls="model-drawer" aria-haspopup="true">
+      <span class="model-trigger-kicker">Model</span>
+      <span class="model-trigger-name" id="model-picker-name"></span>
+      <span class="chip" id="model-picker-badge"></span>
+      <span class="chip" id="model-picker-meta" hidden></span>
+      <svg class="model-trigger-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+    </button>
     <div class="readiness">
       <div class="steps" id="steps"></div>
       <p class="small muted" role="status" id="readiness"></p>
@@ -19,6 +25,15 @@
     <button type="button" class="btn quiet" id="refresh">Refresh status</button>
     <button type="button" class="btn" id="stop" hidden>Interrupt</button>
     <button type="button" class="btn primary big" id="run" title="Ctrl / ⌘ + Enter"><span id="run-label">Generate image</span> <kbd aria-hidden="true">Ctrl ↵</kbd></button>
+  </section>
+  <section class="panel model-drawer" id="model-drawer" aria-label="Choose image model" hidden>
+    <div class="model-drawer-head">
+      <div class="seg" role="group" aria-label="Filter models" id="model-filters"></div>
+      <input id="model-search" class="field model-search" type="search" placeholder="Search models or features (e.g. typography, 8K, layout)…" aria-label="Search image models">
+      <button type="button" class="btn quiet compact" id="model-drawer-close">Close</button>
+    </div>
+    <div class="model-recent" id="model-recent" hidden></div>
+    <div class="model-sections" id="model-sections"></div>
   </section>
   <p class="status" id="run-status" role="status" aria-label="Generation progress" hidden></p>
 
@@ -145,6 +160,12 @@
         <div class="row setting" id="gpt-endpoints-row" hidden><span class="small muted name">Endpoints</span>
           <div class="seg wrap" role="group" aria-label="GPT Image endpoints" id="gpt-endpoints"></div>
           <span class="small muted" id="gpt-endpoints-note"></span></div>
+        <div class="row setting" id="magic-prompt-row" hidden><span class="small muted name">Magic Prompt</span>
+          <div class="seg" role="group" aria-label="Magic Prompt" id="magic-prompt"></div>
+          <span class="small muted" id="magic-prompt-note"></span></div>
+        <div class="row setting" id="snapback-row" hidden><span class="small muted name">Snapback</span>
+          <div class="seg" role="group" aria-label="Snapback" id="snapback"></div>
+          <span class="small muted" id="snapback-note"></span></div>
         <div class="row setting" id="batch-row" hidden><span class="small muted name">Variations</span>
           <div class="seg wrap" role="group" aria-label="Images per batch" id="batch"></div>
           <span class="small muted" id="batch-note">same inputs, a different seed each</span></div>

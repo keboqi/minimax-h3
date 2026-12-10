@@ -26,9 +26,13 @@ from h3_models import (
     QWEN_IMAGE21_TEXT_ENCODER_CHOICES,
     RECAVSR_MODEL_KEYS,
     DEFAULT_FIBO2_PRECISION,
+    DEFAULT_IDEOGRAM46_MODEL,
+    DEFAULT_IDEOGRAM46_TEXT_ENCODER,
     DEFAULT_MOSS_IMAGE_MODEL,
     FIBO2_MODEL_CHOICES,
     FIBO2_TEXT_ENCODERS,
+    IDEOGRAM46_MODEL_CHOICES,
+    IDEOGRAM46_TEXT_ENCODER_CHOICES,
     DEFAULT_MOSS_IMAGE_TEXT_ENCODER,
     DEFAULT_MOSS_IMAGE_VAE,
     MOSS_IMAGE_MODEL_CHOICES,
@@ -262,6 +266,7 @@ def catalog_groups() -> dict[str, tuple[str, ...]]:
         "FLUX 3 Image Klein": ("flux3_",),
         "MOSS-Image": ("moss_image_",),
         "Fibo 2.0": ("fibo2_",),
+        "Ideogram 4.6 Dev": ("ideogram46_",),
         "Drama 3": ("drama3_",),
         "Breeze-TTS-2": ("breeze_tts2_",),
         AUDIO_TOOLS_FAMILY: (),
@@ -303,6 +308,12 @@ def model_presets() -> dict[str, tuple[str, ...]]:
         MOSS_IMAGE_VAE_CHOICES[DEFAULT_MOSS_IMAGE_VAE],
     )
     fibo = (FIBO2_MODEL_CHOICES["Dev"][DEFAULT_FIBO2_PRECISION], FIBO2_TEXT_ENCODERS["generate"], "flux3_vae")
+    ideogram46 = (
+        IDEOGRAM46_MODEL_CHOICES[DEFAULT_IDEOGRAM46_MODEL],
+        IDEOGRAM46_TEXT_ENCODER_CHOICES[DEFAULT_IDEOGRAM46_TEXT_ENCODER],
+        "flux3_vae",
+        "ideogram46_magic_prompt_lora",
+    )
     return {
         "MiniMax H3 defaults": tuple(dict.fromkeys((
             *PRELOAD_MODEL_KEYS, "turbo_lora", "turbo_fusion_8step_full_lora",
@@ -331,6 +342,7 @@ def model_presets() -> dict[str, tuple[str, ...]]:
         "Fibo 2.0 + editing": (
             *fibo, FIBO2_MODEL_CHOICES["Edit Turbo"][DEFAULT_FIBO2_PRECISION], FIBO2_TEXT_ENCODERS["edit"],
         ),
+        "Ideogram 4.6 Dev defaults": ideogram46,
         "Drama 3 SGLang-Omni checkpoint": ("drama3_sglang_checkpoint",),
         "Drama 3 SGLang-Omni int4 checkpoint": ("drama3_sglang_int4",),
         "Drama 3 ComfyUI (FP8 + codec)": ("drama3_comfy_fp8", "drama3_comfy_codec"),

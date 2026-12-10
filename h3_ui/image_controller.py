@@ -20,9 +20,10 @@ from h3_app.hosted_image import (
     DEFAULT_NANO_BANANA_TASK, DEFAULT_NANO_BANANA_THINKING, HOSTED_IMAGE_PROVIDERS, NANO_BANANA,
     hosted_aspect_ratios, is_nano_banana_3, validate_hosted_image_settings,
 )
+from h3_app.workflows.ideogram46 import IDEOGRAM46_MAX_REFERENCES
 from .h3.layout import start_frame_generation_resolution
 
-IMAGE_MODELS = ("h3", "qwen", "flux3", "moss_image", "fibo2", "ming_image", "nemotron_image", *API_IMAGE_ENGINES)
+IMAGE_MODELS = ("h3", "qwen", "flux3", "moss_image", "fibo2", "ming_image", "nemotron_image", "ideogram46", *API_IMAGE_ENGINES)
 GENERATE_ONLY_IMAGE_MODELS = {
     "moss_image": "MOSS-Image",
     "ming_image": "Ming-Image 0.2 Design",
@@ -76,6 +77,7 @@ def reference_limit(engine, variant="Off", h3_backend=H3_IMAGE_OFFICIAL):
         "fibo2": 4,
         "ming_image": 0,
         "nemotron_image": 0,
+        "ideogram46": IDEOGRAM46_MAX_REFERENCES,
         "gpt_image": GPT_IMAGE_MAX_REFERENCES,
     }[engine]
 
@@ -89,7 +91,8 @@ def reference_tag(engine, index, count, separate=False):
     if engine == "qwen":
         return None if separate and count > 1 else f"<image{index}>"
     return {"h3": f"<Picture {index}>", "flux3": f"<ref_image_{index - 1}>",
-            "fibo2": f"<image_{index}>", "gpt_image": f"<image_{index}>"}.get(engine)
+            "fibo2": f"<image_{index}>", "ideogram46": f"image {index}",
+            "gpt_image": f"<image_{index}>"}.get(engine)
 
 
 def draft_issue(engine, mode, prompt, references, variant="Off", fibo_model="Dev", separate=False, h3_backend=H3_IMAGE_OFFICIAL,
@@ -237,10 +240,17 @@ GENERATION_OPTIONS = {
         ("model_choice", "model"), ("width", "width"), ("height", "height"), ("seed", "seed"),
         ("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"),
     ),
+    "ideogram46": (
+        ("model_choice", "model"), ("text_encoder_choice", "text_encoder"),
+        ("width", "width"), ("height", "height"), ("edit_size", "edit_size"),
+        ("seed", "seed"), ("steps", "steps"),
+        ("magic_prompt", "magic_prompt"), ("snapback", "snapback"),
+    ),
 }
 GENERATION_METHODS = {"qwen": "generate_qwen_image21", "flux3": "generate_flux3",
                       "moss_image": "generate_moss_image", "fibo2": "generate_fibo2",
-                      "ming_image": "generate_ming_image", "nemotron_image": "generate_nemotron_image"}
+                      "ming_image": "generate_ming_image", "nemotron_image": "generate_nemotron_image",
+                      "ideogram46": "generate_ideogram46"}
 
 
 class ImageGenerationController:

@@ -595,6 +595,8 @@ def generated_image_family(image: str | Path, *, runtime: RuntimeConfig) -> str:
             return UNLIMITED_SVG
         if resolved.name.lower().startswith("nemotron_image_"):
             return "Nemotron-Labs-Image 30B"
+        if resolved.name.lower().startswith("ideogram46_"):
+            return "Ideogram 4.6 Dev"
         if resolved.name.lower().startswith("gpt_image_"):
             return "GPT Image"
         if resolved.name.lower().startswith("nano_banana_"):

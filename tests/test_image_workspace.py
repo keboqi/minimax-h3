@@ -219,7 +219,7 @@ class ReferenceTagTests(unittest.TestCase):
     def test_each_model_names_a_reference_its_own_way(self):
         for engine, tags in (("h3", ("<Picture 1>", "<Picture 2>")), ("qwen", ("<image1>", "<image2>")),
                              ("fibo2", ("<image_1>", "<image_2>")), ("flux3", ("<ref_image_0>", "<ref_image_1>")),
-                             ("gpt_image", ("<image_1>", "<image_2>"))):
+                             ("ideogram46", ("image 1", "image 2")), ("gpt_image", ("<image_1>", "<image_2>"))):
             with self.subTest(engine=engine):
                 self.assertEqual(tuple(reference_tag(engine, i, 2) for i in (1, 2)), tags)
 

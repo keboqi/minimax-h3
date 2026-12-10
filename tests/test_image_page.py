@@ -116,7 +116,7 @@ class ImagePageTests(unittest.TestCase):
         self.assertTrue(state["readiness"]["ready"])
 
     def test_every_model_exposes_and_saves_variations(self):
-        for engine in ("h3", "qwen", "flux3", "moss_image", "fibo2"):
+        for engine in ("h3", "qwen", "flux3", "moss_image", "fibo2", "ideogram46"):
             with self.subTest(engine=engine):
                 state = self.change("engine", engine=engine)
                 batch = state["batch"]
@@ -159,12 +159,12 @@ class ImagePageTests(unittest.TestCase):
         for name in own:
             self.assertIn(name.partition("__")[2], {*GROUP_OF, *COMPOSE}, name)
         self.assertEqual([engine["id"] for engine in self.boot["engines"]],
-                         ["h3", "qwen", "flux3", "moss_image", "fibo2", "ming_image", "nemotron_image",
+                         ["h3", "qwen", "flux3", "moss_image", "fibo2", "ming_image", "nemotron_image", "ideogram46",
                           "gpt_image", "nano_banana", "mai_image"])
         self.assertEqual({engine: [tier["label"] for tier in tiers] for engine, tiers in self.boot["sizes"].items()},
                          {"qwen": ["1K", "2K"], "h3": ["4M", "8M", "16M"], "flux3": ["1K", "2K"],
                           "moss_image": ["1M", "2M"], "fibo2": ["1M", "2M"],
-                          "ming_image": ["1K", "2K"], "nemotron_image": ["1K"],
+                          "ming_image": ["1K", "2K"], "nemotron_image": ["1K"], "ideogram46": ["1M", "2M", "4M"],
                           "gpt_image": ["2M"], "nano_banana": [], "mai_image": []})
 
     def test_hosted_image_models_price_hints_and_batch_limits(self):
@@ -693,6 +693,34 @@ class ImagePageTests(unittest.TestCase):
                           return_value={"options": {"gpt_image__use_failback": True}, "engine": "gpt_image"}):
             state = self.page_state().load("owner")
         self.assertEqual(state["options"]["gpt_image__endpoints"], ["primary", "failback"])
+
+    def test_ideogram46_api_metadata_controls_and_restore(self):
+        meta = next(engine for engine in self.boot["engines"] if engine["id"] == "ideogram46")
+        self.assertEqual(meta["label"], "Ideogram 4.6 Dev")
+        self.assertEqual((meta["category"], meta["can_edit"], meta["max_references"], meta["gated"]),
+                         ("local", True, 10, True))
+        self.assertTrue(meta["tagline"] and meta["highlights"])
+
+        state = self.change("engine", engine="ideogram46")
+        self.assertFalse(state["can_enhance"])
+        self.assertEqual(state["magic_prompt"]["name"], "ideogram46__magic_prompt")
+        self.assertTrue(state["magic_prompt"]["value"])
+        self.assertIsNone(state["snapback"])
+        self.assertIsNone(state["edit_size"])
+
+        state = self.upload("one.png", "two.png")
+        state = self.change("mode", mode=EDIT_MODE)
+        self.assertEqual(state["snapback"]["name"], "ideogram46__snapback")
+        self.assertTrue(state["snapback"]["value"])
+        self.assertEqual(state["edit_size"]["name"], "ideogram46__edit_size")
+        self.assertEqual([ref["tag"] for ref in state["references"]], ["image 1", "image 2"])
+
+        state = self.change(ideogram46__magic_prompt=False, ideogram46__snapback=False)
+        self.assertFalse(state["magic_prompt"]["value"])
+        self.assertFalse(state["snapback"]["value"])
+        restored = self.change("restore")
+        self.assertTrue(restored["magic_prompt"]["value"])
+        self.assertTrue(restored["snapback"]["value"])
 
     def page_state(self):
         return self.export.settings.load.__self__

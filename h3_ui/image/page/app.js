@@ -9,8 +9,25 @@
     sharedMultiSeg(node, options, current, pick, {onEmpty: () => toast("Keep at least one model selected.", true), ...extra});
   const openStudio = (task, label) => sharedOpenStudio(task, label, toast);
 
+  const RECENT_KEY = "h3:image-recent-models";
+  const loadRecentEngines = () => {
+    try {
+      const raw = localStorage.getItem(RECENT_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((id) => typeof id === "string") : [];
+    } catch {
+      return [];
+    }
+  };
+  const saveRecentEngines = (ids) => {
+    try {
+      localStorage.setItem(RECENT_KEY, JSON.stringify(ids));
+    } catch { /* Ignore storage restrictions. */ }
+  };
+
   const app = {boot: null, s: null, runs: {}, progress: [], take: 0, suggestion: null, previous: null,
-               enhanceNote: "", polling: false};
+               enhanceNote: "", polling: false, pickerOpen: false, modelFilter: "all", modelQuery: "",
+               recentEngines: loadRecentEngines()};
 
   const take = (answer) => {
     if (!answer) return;
@@ -42,6 +59,175 @@
     post("/ui", {ui: app.s.ui}).catch(() => { /* Remembering the open group is a convenience. */ });
   };
   const engine = () => app.boot.engines.find((item) => item.id === app.s.engine);
+
+  const isAvailable = (item) => Boolean(item) && (app.s?.api_availability?.[item.id] ?? item.available !== false);
+  const categoryOf = (item) => item?.category || (item?.api ? "api" : "local");
+  const canEditOf = (item) => item?.can_edit !== false;
+  const taglineOf = (item) => item?.tagline || item?.description || "";
+  const highlightsOf = (item) => Array.isArray(item?.highlights) ? item.highlights : [];
+  const recordRecent = (id) => {
+    if (!id) return;
+    const next = [id, ...app.recentEngines.filter((item) => item !== id)].slice(0, 4);
+    if (next.length === app.recentEngines.length && next.every((item, idx) => item === app.recentEngines[idx])) return;
+    app.recentEngines = next;
+    saveRecentEngines(next);
+  };
+  const matchingEngines = () => {
+    const query = app.modelQuery.trim().toLowerCase();
+    return app.boot.engines.filter((item) => {
+      if (app.modelFilter === "local" && categoryOf(item) !== "local") return false;
+      if (app.modelFilter === "api" && categoryOf(item) !== "api") return false;
+      if (app.modelFilter === "edit" && !canEditOf(item)) return false;
+      if (!query) return true;
+      const categoryWords = categoryOf(item) === "api" ? "cloud api" : "local gpu";
+      const haystack = [item.label, item.id, taglineOf(item), ...highlightsOf(item), categoryWords].join(" ").toLowerCase();
+      return haystack.includes(query);
+    });
+  };
+  const selectEngine = (id) => {
+    recordRecent(id);
+    app.pickerOpen = false;
+    $("model-drawer").hidden = true;
+    $("model-picker-btn").setAttribute("aria-expanded", "false");
+    queueFit();
+    change("engine", {engine: id});
+  };
+  const openPicker = () => {
+    app.pickerOpen = true;
+    renderModelPicker();
+    queueFit();
+    $("model-search").focus();
+  };
+  const closePicker = (returnFocus = false) => {
+    if (!app.pickerOpen) return;
+    app.pickerOpen = false;
+    renderModelPicker();
+    queueFit();
+    if (returnFocus) $("model-picker-btn").focus();
+  };
+  const togglePicker = () => (app.pickerOpen ? closePicker(false) : openPicker());
+  const renderModelCard = (item) => {
+    const selected = item.id === app.s.engine;
+    const available = isAvailable(item);
+    const badges = [];
+    if (selected) badges.push(h("span", {class: "chip good", text: "Active"}));
+    if (!available) badges.push(h("span", {class: "chip warn", text: "Not available"}));
+    badges.push(h("span", {class: "chip", text: canEditOf(item) ? "Edit" : "Gen only"}));
+    if (item.gated) badges.push(h("span", {class: "chip warn", text: "HF token"}));
+    const description = taglineOf(item) || (!available ? (item.credentials_hint || "") : "");
+    const tags = highlightsOf(item).map((tag) => h("span", {class: "chip", text: tag}));
+    return h("button", {
+      type: "button",
+      class: available ? "model-card" : "model-card unavailable",
+      "data-engine": item.id,
+      "aria-pressed": String(selected),
+      title: available ? "" : (item.credentials_hint || ""),
+      onclick: () => selectEngine(item.id),
+    },
+      h("div", {class: "model-card-head"},
+        h("span", {class: "model-card-title", text: item.label}),
+        h("span", {class: "model-card-badges"}, badges),
+      ),
+      description ? h("span", {class: "model-card-desc", text: description}) : null,
+      tags.length ? h("span", {class: "model-card-tags"}, tags) : null,
+    );
+  };
+  const renderModelPicker = () => {
+    const active = engine() || app.boot.engines[0];
+    const available = active ? isAvailable(active) : true;
+    const trigger = $("model-picker-btn");
+    trigger.setAttribute("aria-expanded", String(app.pickerOpen));
+    trigger.title = active ? (available ? taglineOf(active) : (active.credentials_hint || "")) : "";
+    $("model-picker-name").textContent = active ? active.label : "";
+    const badge = $("model-picker-badge");
+    badge.textContent = !active ? "" : !available ? "Not available" : categoryOf(active) === "api" ? "Cloud API" : "Local GPU";
+    badge.className = !available ? "chip warn" : categoryOf(active) === "api" ? "chip" : "chip good";
+    const meta = $("model-picker-meta");
+    if (active && active.can_edit !== undefined) {
+      meta.hidden = false;
+      meta.textContent = canEditOf(active) ? "Gen + Edit" : "Gen only";
+    } else {
+      meta.hidden = true;
+      meta.textContent = "";
+    }
+    $("model-drawer").hidden = !app.pickerOpen;
+    if (!app.pickerOpen) return;
+
+    const total = app.boot.engines.length;
+    const localCount = app.boot.engines.filter((item) => categoryOf(item) === "local").length;
+    const apiCount = app.boot.engines.filter((item) => categoryOf(item) === "api").length;
+    const editCount = app.boot.engines.filter((item) => canEditOf(item)).length;
+    const filters = [[`All (${total})`, "all"]];
+    if (localCount > 0) filters.push([`Local GPU (${localCount})`, "local"]);
+    if (apiCount > 0) filters.push([`Cloud API (${apiCount})`, "api"]);
+    if (editCount > 0 && total > 1) filters.push([`Edit capable (${editCount})`, "edit"]);
+    if (!filters.some(([, id]) => id === app.modelFilter)) app.modelFilter = "all";
+    seg($("model-filters"), filters, app.modelFilter, (value) => {
+      app.modelFilter = value;
+      renderModelPicker();
+      queueFit();
+    });
+    if (document.activeElement !== $("model-search") && $("model-search").value !== app.modelQuery) {
+      $("model-search").value = app.modelQuery;
+    }
+
+    const byId = new Map(app.boot.engines.map((item) => [item.id, item]));
+    const recentItems = app.recentEngines.map((id) => byId.get(id)).filter(Boolean);
+    const showRecent = !app.modelQuery.trim() && total > 3 && recentItems.length >= 2;
+    const recentNode = $("model-recent");
+    recentNode.hidden = !showRecent;
+    if (showRecent) {
+      recentNode.replaceChildren(
+        h("span", {class: "model-recent-label", text: "Recent"}),
+        ...recentItems.map((item) => h("button", {
+          type: "button",
+          "aria-pressed": String(item.id === app.s.engine),
+          title: isAvailable(item) ? taglineOf(item) : (item.credentials_hint || ""),
+          text: item.label,
+          onclick: () => selectEngine(item.id),
+        })),
+      );
+    } else {
+      recentNode.replaceChildren();
+    }
+
+    const matches = matchingEngines();
+    if (!matches.length) {
+      $("model-sections").replaceChildren(
+        h("div", {class: "model-empty"},
+          h("p", {text: "No image models match the current filter or search."}),
+          h("button", {
+            type: "button",
+            class: "btn compact",
+            text: "Reset filters",
+            onclick: () => {
+              app.modelFilter = "all";
+              app.modelQuery = "";
+              $("model-search").value = "";
+              renderModelPicker();
+              queueFit();
+              $("model-search").focus();
+            },
+          }),
+        ),
+      );
+      return;
+    }
+
+    const sections = [
+      ["Local GPU", "Runs on your ComfyUI GPU", matches.filter((item) => categoryOf(item) === "local")],
+      ["Cloud API", "Hosted API models", matches.filter((item) => categoryOf(item) === "api")],
+    ].filter(([, , items]) => items.length > 0);
+    $("model-sections").replaceChildren(...sections.map(([title, subtitle, items]) =>
+      h("section", {class: "model-section", "aria-label": title},
+        h("div", {class: "model-section-head"},
+          h("span", {class: "model-section-title", text: title}),
+          h("span", {class: "model-section-sub", text: subtitle}),
+        ),
+        h("div", {class: "model-grid"}, items.map(renderModelCard)),
+      ),
+    ));
+  };
 
   // Controls ----------------------------------------------------------------
   const commitOf = (field) => (value) => field.store === "writer" ? changeWriter({[field.name]: value}) : change("edit", {[field.name]: value});
@@ -205,6 +391,7 @@
     h3: "MiniMax H3 Image (Official): 6 steps, CFG 1, native 16 MP and up to 16 reference images.",
     flux3: "Distilled models run 16 steps at CFG 1; Base models run 50 steps at CFG 4.",
     fibo2: "Dev runs 30 steps at CFG 5. Edit Turbo edits in 4 steps and needs Edit.",
+    ideogram46: "Ideogram 4.6 Dev runs 12 steps (no CFG) with optional Magic Prompt and Edit Snapback.",
     gpt_image: "GPT Image runs at 1920×1088 or 1088×1920. Primary and failback each allow 2 requests/min per model.",
   };
   const sizeChoice = () => {
@@ -226,7 +413,7 @@
     const {preset, batch, edit_size: editSize, gpt_models: gptModels, gpt_endpoints: endpoints,
       hosted_model: hostedModel, hosted_resolution: hostedSize, hosted_aspect_ratio: hostedRatio,
       hosted_task: hostedTask, hosted_background: hostedBg, hosted_thinking: hostedThinking,
-      hosted_grounding: hostedGrounding} = app.s;
+      hosted_grounding: hostedGrounding, magic_prompt: magicPrompt, snapback} = app.s;
     $("preset-box").hidden = !preset;
     $("no-preset").hidden = Boolean(preset || hostedModel);
     if (preset) {
@@ -263,6 +450,24 @@
         {onEmpty: () => toast("Keep at least one endpoint selected.", true)});
       const missing = endpoints.choices.filter(([, id]) => !app.s[`${id}_available`]);
       $("gpt-endpoints-note").textContent = missing.map(([label]) => `${label} needs configuration`).join(" · ");
+    }
+    $("magic-prompt-row").hidden = !magicPrompt;
+    if (magicPrompt) {
+      seg($("magic-prompt"), [["Off", false], ["On", true]], Boolean(magicPrompt.value),
+        (value) => change("edit", {[magicPrompt.name]: value}));
+      $("magic-prompt").title = magicPrompt.hint || "";
+      $("magic-prompt-note").textContent = magicPrompt.value
+        ? "Expands short prompts into JSON locally"
+        : "Verbatim prompt & exact quoted text";
+    }
+    $("snapback-row").hidden = !snapback;
+    if (snapback) {
+      seg($("snapback"), [["Off", false], ["On", true]], Boolean(snapback.value),
+        (value) => change("edit", {[snapback.name]: value}));
+      $("snapback").title = snapback.hint || "";
+      $("snapback-note").textContent = snapback.value
+        ? "Preserves untouched pixels from image 1"
+        : "Free generation across full canvas";
     }
     $("batch-row").hidden = !batch;
     if (batch) {
@@ -317,15 +522,23 @@
   };
 
   // Prompt ------------------------------------------------------------------
-  let promptTimer;
+  let promptTimer = null;
+  let pendingDrafts = 0;
   let pendingSave = Promise.resolve();
   const saveDraft = (accepted = false) => {
     clearTimeout(promptTimer);
+    promptTimer = null;
     const body = {prompt: $("prompt").value, accepted};
     if (app.s.layout) body.layout = {name: app.s.layout.name, value: $("layout").value};
     // Blur, autosave and Generate can overlap. Write their snapshots in the order taken.
+    pendingDrafts += 1;
     const save = pendingSave.then(async () => {
-      const answer = await post("/prompt", body);
+      let answer;
+      try {
+        answer = await post("/prompt", body);
+      } finally {
+        pendingDrafts = Math.max(0, pendingDrafts - 1);
+      }
       if ($("prompt").value === body.prompt && (!body.layout || $("layout").value === body.layout.value)) take(answer);
     });
     pendingSave = save.catch(() => {});
@@ -335,7 +548,10 @@
   const promptEdited = () => {
     app.s.prompt = $("prompt").value;
     clearTimeout(promptTimer);
-    promptTimer = setTimeout(autosave, 500);
+    promptTimer = setTimeout(() => {
+      promptTimer = null;
+      autosave();
+    }, 500);
     renderReadiness();
   };
   const renderPrompt = () => {
@@ -345,7 +561,7 @@
     $("prompt").placeholder = promptOptional
       ? "Direct upscale uses your reference images without a text prompt."
       : editing ? "Describe what to change and what to preserve." : "Describe the image you want to create.";
-    if (document.activeElement !== $("prompt") && $("prompt").value !== app.s.prompt) $("prompt").value = app.s.prompt;
+    if (document.activeElement !== $("prompt") && !promptTimer && pendingDrafts === 0 && $("prompt").value !== app.s.prompt) $("prompt").value = app.s.prompt;
     $("generate-note").hidden = editing || !app.s.guidance;
     $("generate-note").textContent = app.s.guidance;
     const run = app.runs.enhance;
@@ -500,6 +716,8 @@
     } else if (!app.s.hosted_model) {
       chips.push(app.s.seed === -1 ? "Random seed" : `Seed ${app.s.seed}`);
     }
+    if (app.s.magic_prompt) chips.push(app.s.magic_prompt.value ? "Magic Prompt On" : "Magic Prompt Off");
+    if (app.s.snapback?.value) chips.push("Snapback");
     if (app.s.separate?.value) chips.push("Each image separately");
     if (app.s.layout?.value?.trim()) chips.push("Layout boxes");
     $("summary-chips").replaceChildren(...chips.map((text) => h("span", {class: "chip", text})));
@@ -508,17 +726,8 @@
   const render = () => {
     if (!app.s) return;
     seg($("mode"), app.boot.modes, app.s.mode, (value) => change("mode", {mode: value}), {disabled: app.s.generate_only});
-    const isAvailable = (item) => app.s.api_availability?.[item.id] ?? item.available !== false;
-    seg($("models"), app.boot.engines.map((item) => [
-      isAvailable(item) ? item.label : `${item.label} (not available)`,
-      item.id,
-    ]), app.s.engine, (value) => change("engine", {engine: value}));
-    for (const [index, item] of app.boot.engines.entries()) {
-      const button = $("models").children[index];
-      if (button) {
-        button.title = isAvailable(item) ? "" : item.credentials_hint;
-      }
-    }
+    recordRecent(app.s.engine);
+    renderModelPicker();
     $("references").hidden = !app.s.editing;
     // Typing in a Fine-tune box must not lose the box to a redraw from another answer.
     const typing = $("fine-rows").contains(document.activeElement) && ["INPUT", "TEXTAREA"].includes(document.activeElement.tagName);
@@ -570,6 +779,7 @@
     $("prompt").addEventListener("blur", autosave);
     $("empty").addEventListener("click", guard(async () => {
       clearTimeout(promptTimer);
+      promptTimer = null;
       await pendingSave;
       const answer = await post("/empty");
       app.suggestion = null;
@@ -638,7 +848,48 @@
       renderPrompt();
       renderFine();
     });
+    $("model-picker-btn").addEventListener("click", togglePicker);
+    $("model-drawer-close").addEventListener("click", () => closePicker(true));
+    $("model-search").addEventListener("input", (event) => {
+      app.modelQuery = event.target.value;
+      renderModelPicker();
+      queueFit();
+    });
+    $("model-search").addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (app.modelQuery) {
+          app.modelQuery = "";
+          $("model-search").value = "";
+          renderModelPicker();
+          queueFit();
+        } else {
+          closePicker(true);
+        }
+        return;
+      }
+      if (event.key === "Enter") {
+        const matches = matchingEngines();
+        if (matches.length === 1) {
+          event.preventDefault();
+          selectEngine(matches[0].id);
+        }
+      }
+    });
+    document.addEventListener("click", (event) => {
+      if (!app.pickerOpen) return;
+      const target = event.target;
+      if (target instanceof Node && !target.isConnected) return;
+      if ($("model-drawer").contains(target) || $("model-picker-btn").contains(target)) return;
+      closePicker(false);
+    });
     document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && app.pickerOpen) {
+        event.preventDefault();
+        closePicker(true);
+        return;
+      }
       if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey) || event.repeat) return;
       event.preventDefault();
       if (!$("run").disabled) $("run").click();

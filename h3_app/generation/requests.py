@@ -7,6 +7,8 @@ from typing import Any, Mapping
 
 from h3_gpu import default_flux3_model
 from h3_models import (
+    DEFAULT_IDEOGRAM46_MODEL,
+    DEFAULT_IDEOGRAM46_TEXT_ENCODER,
     DEFAULT_MING_IMAGE_MODEL,
     DEFAULT_MING_IMAGE_TEXT_ENCODER,
     DEFAULT_NEMOTRON_IMAGE_MODEL,
@@ -81,6 +83,21 @@ class NemotronImageRequest:
     temperature: float = 0.9
     top_p: float = 1.0
     top_k: int = 0
+
+
+@dataclass(frozen=True)
+class Ideogram46Request:
+    prompt: str
+    model_choice: str = DEFAULT_IDEOGRAM46_MODEL
+    text_encoder_choice: str = DEFAULT_IDEOGRAM46_TEXT_ENCODER
+    reference_images: tuple[str, ...] = ()
+    width: int = 1440
+    height: int = 1440
+    edit_size: str = "Match first image size"
+    seed: int = -1
+    steps: int = 12
+    magic_prompt: bool = True
+    snapback: bool = True
 
 
 @dataclass(frozen=True)

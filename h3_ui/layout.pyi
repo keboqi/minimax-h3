@@ -61,6 +61,7 @@ class AppViews:
     fibo2: gr.Group | None = None
     ming_image: gr.Group | None = None
     nemotron_image: gr.Group | None = None
+    ideogram46: gr.Group | None = None
     dubbing: gr.Column | None = None
     create_tab: gr.Tab | None = None
     jobs_tab: gr.Tab | None = None
@@ -216,6 +217,8 @@ def create_workspace_views(*, summary_root=None, task_root=None, engine_root=Non
                     ming_image = gr.Group(elem_classes=["h3-engine-view"])
                 with gr.Tab("Nemotron-Labs-Image 30B", id="nemotron_image"):
                     nemotron_image = gr.Group(elem_classes=["h3-engine-view"])
+                with gr.Tab("Ideogram 4.6 Dev", id="ideogram46"):
+                    ideogram46 = gr.Group(elem_classes=["h3-engine-view"])
                 with gr.Tab("Remake", id="remake"):
                     remake = gr.Column(elem_classes=["h3-engine-view"])
                 with gr.Tab("Storyboard", id="storyboard"):
@@ -265,6 +268,7 @@ def create_workspace_views(*, summary_root=None, task_root=None, engine_root=Non
         fibo2,
         ming_image,
         nemotron_image,
+        ideogram46,
         dubbing,
         create_tab,
         jobs_tab,

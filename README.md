@@ -124,12 +124,15 @@ backends; GPU inference and deployment are validated separately.
 - **Pruna P-H3-Image** remains selectable under H3 image backend: its eight-step
   LoRA reuses the selected Video FL2VA base and supports up to eight images.
 - Audio results decode the native H3 stereo soundtrack without creating a video
-- One Image workspace for Qwen Image 2.1, FLUX 3, MiniMax H3, MOSS-Image and Fibo 2.0,
-  with a shared prompt, ordered editing references, results, and independent model settings
+- One Image workspace for Qwen Image 2.1, FLUX 3, MiniMax H3, MOSS-Image, Fibo 2.0,
+  Ming-Image 0.2 Design, Nemotron-Labs-Image 30B, Ideogram 4.6 Dev, GPT Image, Nano Banana,
+  and MAI-Image, with a shared prompt, ordered editing references, results, and independent model settings
 - Official H3 Image has independent image settings; Pruna reuses the Video → MiniMax H3 model profile
 - MOSS-Image supports text-to-image generation only, with Fast, Balanced and Quality
   presets and optional Spectrum acceleration
 - Fibo 2.0 Dev generation/editing and Edit Turbo, with ordered reference images
+- Ideogram 4.6 Dev 9.3B open-weight precision image editing and typography with local
+  Magic Prompt (Qwen3-VL 8B LoRA) and Snapback pixel preservation
 - A dedicated LTX-2.5 text/image-to-video tab with synchronized audio
 - A dedicated MiniMax Music 3 tab for caption-and-lyrics song generation
 - A dedicated YuE2 tab for score-planned or direct lyrics-to-song generation
@@ -523,29 +526,26 @@ and fall back to the built-in rules. Set `H3_GEMMA=0` to turn them off.
 The Modal runtime mounts every model-specific prompt instruction file, including
 the Qwen Image 2.1 and YuE2 writers, without rebuilding the heavy ComfyUI image.
 
-The deployment pins the ComfyUI v0.47.0 release at immutable revision
-`4ff9e8438fef74e5953a852e9ce22b738f0c837a`. It avoids INT8 linear dispatch on GB300
-([Comfy-Org/ComfyUI#17973](https://github.com/Comfy-Org/ComfyUI/pull/17973)), adds
+The deployment pins the ComfyUI v0.48.0 release at immutable revision
+`96489a738aa2b10cf8505d63348543d5d9e0595a`. It adds native Ideogram 4.6 Dev
+support (`Ideogram4Scheduler`, `Ideogram46MagicPrompt`, `Ideogram46Snapback`,
+[Comfy-Org/ComfyUI#18322](https://github.com/Comfy-Org/ComfyUI/pull/18322),
+[Comfy-Org/ComfyUI#18325](https://github.com/Comfy-Org/ComfyUI/pull/18325)),
+MiniMax-H3 MLP peak-VRAM chunking ([Comfy-Org/ComfyUI#18298](https://github.com/Comfy-Org/ComfyUI/pull/18298)),
+Spark-Attn and VSA2 sparse attention, and retains all prior v0.47.0 fixes:
+avoiding INT8 linear dispatch on GB300
+([Comfy-Org/ComfyUI#17973](https://github.com/Comfy-Org/ComfyUI/pull/17973)),
 `ModelMergeMiniMaxH3` ([Comfy-Org/ComfyUI#17843](https://github.com/Comfy-Org/ComfyUI/pull/17843)),
-reduces Flux activation memory ([Comfy-Org/ComfyUI#17688](https://github.com/Comfy-Org/ComfyUI/pull/17688)),
-and retains the Dynamic VRAM sampling-schedule restore fix
-([Comfy-Org/ComfyUI#16491](https://github.com/Comfy-Org/ComfyUI/pull/16491)).
-The release includes native RelayVSR, adaptive SeedVR2
-VAE slicing ([Comfy-Org/ComfyUI#17508](https://github.com/Comfy-Org/ComfyUI/pull/17508)), including native Sol H3 VAE decoding,
-H3 latent upscaling, official H3 Image conditioning/PDD sampling, and Pruna LoRA bypass support.
-Refinement and H3 Regenerate use Core's optimized
-upscaler with a bundled loader that preserves FP32/BF16/FP16 precision choices.
-Fast and Singularity select the lazily downloaded
-Sol INT8 decoder while retaining LightVAE Lite encoding. It also includes native Fibo 2.0
-support ([Comfy-Org/ComfyUI#17240](https://github.com/Comfy-Org/ComfyUI/pull/17240)).
-It includes MOSS RoPE/color-depth and edit controls, H3 PDD LoRA fixes,
-the Fibo model, text encoder and node, a top-p nucleus fix for native text generation, a
-Pad Image node and an opt-in agent host (off unless `--enable-agent`). It also encodes
-structured Fibo 2.0 negatives as written instead of cleaning them like captions
-([Comfy-Org/ComfyUI#17285](https://github.com/Comfy-Org/ComfyUI/pull/17285)), so our
-text-to-image negative applies as intended, and adds aimdo 0.6.0 dynamic-VRAM KV caches for
-Qwen Image 2.1. It requires frontend package 1.59.15, Comfy Kitchen 0.2.42,
-aimdo 0.6.0, workflow templates 0.11.123 and embedded docs 0.5.18.
+reduced Flux activation memory ([Comfy-Org/ComfyUI#17688](https://github.com/Comfy-Org/ComfyUI/pull/17688)),
+the Dynamic VRAM sampling-schedule restore fix
+([Comfy-Org/ComfyUI#16491](https://github.com/Comfy-Org/ComfyUI/pull/16491)),
+native RelayVSR, adaptive SeedVR2
+VAE slicing ([Comfy-Org/ComfyUI#17508](https://github.com/Comfy-Org/ComfyUI/pull/17508)), native Sol H3 VAE decoding,
+H3 latent upscaling, official H3 Image conditioning/PDD sampling, Pruna LoRA bypass support,
+and native Fibo 2.0 support ([Comfy-Org/ComfyUI#17240](https://github.com/Comfy-Org/ComfyUI/pull/17240),
+[Comfy-Org/ComfyUI#17285](https://github.com/Comfy-Org/ComfyUI/pull/17285)).
+It requires frontend package 1.61.13, Comfy Kitchen 0.2.43,
+aimdo 0.6.2, workflow templates 0.11.130 and embedded docs 0.5.19.
 Media offers native RelayVSR 2x and 4x enhancement for videos and images,
 ReCaVSR 2x/4x and Kandinsky 6.0 VSR 2x/2.25x/4x for videos, and Kandinsky
 ImageSR 2.0 (1x/2x/4x with Creativity 0–8) for images, with matching models

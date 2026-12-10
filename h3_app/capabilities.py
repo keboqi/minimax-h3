@@ -54,6 +54,8 @@ ENGINES += (
                      "6B MIT-licensed design and text-to-image model optimized for 2K typography and layouts."),
     EngineCapability("nemotron_image", "Nemotron-Labs-Image 30B", ("Image",),
                      "NVIDIA 30B-A3B autoregressive MoE text-to-image model (non-commercial / research use)."),
+    EngineCapability("ideogram46", "Ideogram 4.6 Dev", ("Image",),
+                     "9.3B open-weight precision image editing and typography with local Magic Prompt and Snapback."),
     EngineCapability("gpt_image", "GPT Image", ("Image",),
                      "OpenAI GPT Image at 1920×1088 or 1088×1920. GPT Image 2.5 Sunburst and Flare support medium quality."),
     EngineCapability("nano_banana", "Nano Banana", ("Image",),

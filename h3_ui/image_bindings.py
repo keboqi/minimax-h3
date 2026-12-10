@@ -161,8 +161,9 @@ def bind_image_workspace(view, app_views, engine_views, handlers, h3, deps, demo
         trigger_mode="always_last", **QUIET,
     )
 
-    edit_controls = [engine_views[engine].edit_size for engine in ("qwen", "flux3", "fibo2")]
-    edit_controls.extend([view.h3_edit_size, engine_views["qwen"].batch_edit_inputs, engine_views["qwen"].reference_resolution])
+    edit_controls = [engine_views[engine].edit_size for engine in ("qwen", "flux3", "fibo2", "ideogram46")]
+    edit_controls.extend([engine_views["ideogram46"].snapback, view.h3_edit_size,
+                          engine_views["qwen"].batch_edit_inputs, engine_views["qwen"].reference_resolution])
     edit_controls.extend(component for name, component in view.hosted_fields.items()
                          if name.endswith("__match_first_aspect"))
     cache_controls = [engine_views["qwen"].cache_device, engine_views["qwen"].cache_dtype]
@@ -218,6 +219,9 @@ def bind_image_workspace(view, app_views, engine_views, handlers, h3, deps, demo
             note += " First image is the target; use `<image1>`, `<image2>`, … for multiple references."
         if engine == "fibo2":
             note += " Plain text or VGL JSON supported; refer to images as `<image_1>`, `<image_2>`, …"
+        if engine == "ideogram46":
+            note += (" Refer to images as `image 1`, `image 2`, …; Snapback restores untouched pixels from `image 1`."
+                     if editing else " Quote exact lettering; Magic Prompt expands short prompts locally.")
         if editing and engine == "gpt_image":
             note += " Refer to images as `<image_1>`, `<image_2>`, …"
         if editing and engine == "h3":

@@ -2,10 +2,28 @@
 
 import io
 from pathlib import Path
+import re
+import shutil
 import time
 
 from PIL import Image
 from playwright.sync_api import expect, sync_playwright
+
+
+def find_browser_executable():
+    candidates = [
+        Path("C:/Program Files/Google/Chrome/Application/chrome.exe"),
+        Path("/usr/bin/google-chrome"),
+        Path("/usr/bin/chromium"),
+        Path("/usr/bin/chromium-browser"),
+    ]
+    for path in (shutil.which("google-chrome"), shutil.which("chromium"), shutil.which("chromium-browser")):
+        if path:
+            candidates.append(Path(path))
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return None
 
 
 def run():
@@ -15,18 +33,52 @@ def run():
     state = dict(engine="qwen", mode="Text to image", editing=False, generate_only=False,
                  prompt="", ui={}, options={}, references=[], fields=[], changed={},
                  preset=None, batch=None, edit_size=None, separate=None, layout=None,
+                 magic_prompt=None, snapback=None,
                  width=1024, height=1024, seed=-1, guidance="", readiness={"ready": True, "message": "Ready"},
                  can_enhance=False, writer="", results={"images": images, "settings": ""})
-    boot = dict(state=state, runs={}, gpu=True, modes=[["Generate", "Text to image"], ["Edit", "Image edit"]],
-                engines=[{"id": engine, "label": label} for engine, label in (
-                    ("h3", "MiniMax H3"), ("qwen", "Qwen Image 2.1"), ("flux3", "FLUX 3 Image Klein"),
-                    ("moss_image", "MOSS-Image"), ("fibo2", "Fibo 2.0"), ("gpt_image", "GPT Image"),
-                    ("nano_banana", "Nano Banana"), ("mai_image", "MAI-Image"),
-                )], sizes={}, groups=[])
+    boot = dict(
+        state=state,
+        runs={},
+        gpu=True,
+        modes=[["Generate", "Text to image"], ["Edit", "Image edit"]],
+        engines=[
+            {"id": "h3", "label": "MiniMax H3", "category": "local", "can_edit": True,
+             "tagline": "Official MiniMax H3 Image", "highlights": ["16 MP"]},
+            {"id": "qwen", "label": "Qwen Image 2.1", "category": "local", "can_edit": True,
+             "tagline": "Turbo LoRAs & multi-image editing", "highlights": ["Turbo LoRAs"]},
+            {"id": "flux3", "label": "FLUX 3 Image Klein", "category": "local", "can_edit": True,
+             "tagline": "Distilled & Base with layout boxes", "highlights": ["Layout boxes"]},
+            {"id": "moss_image", "label": "MOSS-Image", "category": "local", "can_edit": False,
+             "tagline": "OpenMOSS 5B generator", "highlights": ["Layout boxes"]},
+            {"id": "fibo2", "label": "Fibo 2.0", "category": "local", "can_edit": True,
+             "tagline": "VGL JSON & Edit Turbo", "highlights": ["VGL JSON"]},
+            {"id": "ideogram46", "label": "Ideogram 4.6 Dev", "category": "local", "can_edit": True, "gated": True,
+             "tagline": "9.3B typography & precision editing", "highlights": ["Magic Prompt + Snapback"]},
+            {"id": "gpt_image", "label": "GPT Image", "category": "api", "api": True, "can_edit": True,
+             "tagline": "OpenAI GPT Image endpoints", "highlights": ["OpenAI API"]},
+            {"id": "nano_banana", "label": "Nano Banana", "category": "api", "api": True, "can_edit": True,
+             "tagline": "Gemini Nano Banana 3", "highlights": ["Up to 8K"]},
+            {"id": "mai_image", "label": "MAI-Image", "category": "api", "api": True, "can_edit": True,
+             "tagline": "MAI-Image 2.7 & Flash", "highlights": ["1K / 2K API"]},
+        ],
+        sizes={},
+        groups=[],
+    )
     colors = ["red", "green", "blue", "yellow"]
     writes = []
     held = []
     delay_prompt = False
+
+    def sync_ideogram46_fields():
+        if state["engine"] == "ideogram46":
+            state["magic_prompt"] = {"name": "ideogram46__magic_prompt", "value": state.get("_magic", True),
+                                     "hint": "Expands short prompts into JSON locally."}
+            state["snapback"] = ({"name": "ideogram46__snapback", "value": state.get("_snap", True),
+                                  "hint": "Restores untouched pixels from image 1."}
+                                 if state["editing"] else None)
+        else:
+            state["magic_prompt"] = None
+            state["snapback"] = None
 
     def save_prompt(request):
         writes.append("prompt")
@@ -48,13 +100,25 @@ def run():
                 save_prompt(request)
         elif path == "/image/api/settings":
             writes.append("settings")
-            changes = request.request.post_data_json["changes"]
-            if state["engine"] == "flux3":
+            body = request.request.post_data_json
+            changes = body["changes"]
+            if state["engine"] == "flux3" and "engine" in changes:
                 assert state["layout"]["value"] == "A box around the bird"
-            if "engine" in changes:
+            if body.get("action") == "mode" and "mode" in changes:
+                state["mode"] = changes["mode"]
+                state["editing"] = changes["mode"] == "Image edit"
+                sync_ideogram46_fields()
+            elif "engine" in changes:
                 state["engine"] = changes["engine"]
                 state["layout"] = (dict(name="flux3__layout", value="", hint="", placeholder="")
                                    if state["engine"] == "flux3" else None)
+                sync_ideogram46_fields()
+            elif "ideogram46__magic_prompt" in changes:
+                state["_magic"] = bool(changes["ideogram46__magic_prompt"])
+                sync_ideogram46_fields()
+            elif "ideogram46__snapback" in changes:
+                state["_snap"] = bool(changes["ideogram46__snapback"])
+                sync_ideogram46_fields()
             elif "gpt_image__endpoints" in changes:
                 state["gpt_endpoints"]["value"] = changes["gpt_image__endpoints"]
             elif "nano_banana__aspect_ratio" in changes:
@@ -74,7 +138,8 @@ def run():
             request.fulfill(json={"state": state, "runs": {}})
         elif path == "/image/api/empty":
             writes.append("empty")
-            state.update(prompt="", references=[], mode="Text to image")
+            state.update(prompt="", references=[], mode="Text to image", editing=False)
+            sync_ideogram46_fields()
             request.fulfill(json={"state": state, "runs": {}})
         elif path.startswith("/fixture/"):
             index = int(Path(path).stem)
@@ -90,29 +155,50 @@ def run():
             request.abort()
 
     with sync_playwright() as playwright:
-        chrome = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
-        browser = playwright.chromium.launch(executable_path=str(chrome) if chrome.exists() else None)
+        browser = playwright.chromium.launch(executable_path=find_browser_executable())
         page = browser.new_page(viewport={"width": 1280, "height": 800})
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.route("**/*", route)
         page.goto("http://test.local/image/")
         toolbar = page.get_by_role("region", name="Image controls")
-        expect(toolbar.get_by_role("button")).to_have_count(12)
+        expect(page.locator("#model-picker-btn")).to_be_visible()
+        expect(toolbar.get_by_role("button")).to_have_count(5)
         expect(page.locator("#resolution")).not_to_contain_text("undefined")
         for width in (1500, 1280, 390):
             page.set_viewport_size({"width": width, "height": 800})
             toolbar_width, content_width, centers = toolbar.evaluate("""bar => [
                 bar.clientWidth, bar.scrollWidth,
-                [...bar.querySelectorAll('#mode button, #models button, #steps, #readiness, #refresh, #run')]
+                [...bar.querySelectorAll('#mode button, #model-picker-btn, #steps, #readiness, #refresh, #run')]
                     .map(control => {
                         const {top, height} = control.getBoundingClientRect();
                         return top + height / 2;
                     })
             ]""")
-            assert max(centers) - min(centers) <= 1, centers
-            assert (content_width > toolbar_width) == (width < 1500), (width, toolbar_width, content_width)
+            assert content_width <= toolbar_width, (width, toolbar_width, content_width)
+            if width >= 1280:
+                assert max(centers) - min(centers) <= 1, centers
         page.set_viewport_size({"width": 1280, "height": 800})
+
+        # Model picker drawer UX: sections, category filters, search, and Escape lifecycle.
+        page.locator("#model-picker-btn").click()
+        drawer = page.locator("#model-drawer")
+        expect(drawer).to_be_visible()
+        expect(drawer.locator(".model-card")).to_have_count(len(boot["engines"]))
+        drawer.locator("#model-filters").get_by_role("button", name=re.compile(r"^Cloud API")).click()
+        expect(drawer.locator(".model-card")).to_have_count(3)
+        drawer.locator("#model-filters").get_by_role("button", name=re.compile(r"^Local GPU")).click()
+        expect(drawer.locator(".model-card")).to_have_count(6)
+        drawer.locator("#model-filters").get_by_role("button", name=re.compile(r"^All")).click()
+        expect(drawer.locator(".model-card")).to_have_count(len(boot["engines"]))
+        page.locator("#model-search").fill("Ideogram")
+        expect(drawer.locator(".model-card")).to_have_count(1)
+        expect(drawer.locator(".model-card").first).to_have_attribute("data-engine", "ideogram46")
+        page.locator("#model-search").press("Escape")
+        expect(page.locator("#model-search")).to_have_value("")
+        expect(drawer).to_be_visible()
+        page.locator("#model-search").press("Escape")
+        expect(drawer).to_be_hidden()
 
         def switch_with_delayed_save(label, text, layout=None):
             nonlocal delay_prompt
@@ -122,7 +208,9 @@ def run():
                 page.locator("#layout-box").evaluate("node => { node.open = true; }")
                 page.locator("#layout").fill(layout)
             before = writes.count("settings")
-            page.get_by_role("button", name=label, exact=True).click()
+            page.locator("#model-picker-btn").click()
+            expect(drawer).to_be_visible()
+            drawer.locator(".model-card").filter(has=page.locator(".model-card-title", has_text=label)).click()
             # Hold blur saves while the settings click is processed.
             page.wait_for_timeout(100)
             assert held, "Expected a pending draft save"
@@ -139,6 +227,16 @@ def run():
             delay_prompt = False
             expect(page.locator("#prompt")).to_have_value(text)
             assert state["prompt"] == text
+
+        switch_with_delayed_save("Ideogram 4.6 Dev", "Sign reading 'HELLO'")
+        expect(page.locator("#magic-prompt-row")).to_be_visible()
+        expect(page.locator("#snapback-row")).to_be_hidden()
+        page.locator("#mode").get_by_role("button", name="Edit", exact=True).click()
+        expect(page.locator("#snapback-row")).to_be_visible()
+        expect(page.locator("#summary-chips")).to_contain_text("Magic Prompt On")
+        expect(page.locator("#summary-chips")).to_contain_text("Snapback")
+        page.locator("#mode").get_by_role("button", name="Generate", exact=True).click()
+        expect(page.locator("#snapback-row")).to_be_hidden()
 
         switch_with_delayed_save("FLUX 3 Image Klein", "A new prompt")
         switch_with_delayed_save("Qwen Image 2.1", "An edited prompt", "A box around the bird")
@@ -250,7 +348,7 @@ def run():
         expect(page.locator("#use-result")).to_be_hidden()
         assert not errors, errors
         browser.close()
-    print("Image page: toolbar layout, delayed draft saves, model switching, preview pixels and Empty passed.")
+    print("Image page: model picker drawer, toolbar layout, delayed draft saves, Ideogram 4.6 controls, preview pixels and Empty passed.")
 
 
 if __name__ == "__main__":

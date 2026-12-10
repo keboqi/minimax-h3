@@ -86,7 +86,7 @@ PLAN_TIMEOUT = 300  # Seconds before planning gives up on the writer.
 # Widescreen sizes on each model's grid, so stills fill the 1280x720 video without bars.
 _WIDESCREEN = {"qwen": (1664, 928), "h3": (1664, 928), "flux3": (1344, 768),
                "moss_image": (1344, 768), "fibo2": (1344, 768), "ming_image": (1344, 768),
-               "nemotron_image": (1360, 768), "gpt_image": (1920, 1088)}
+               "nemotron_image": (1360, 768), "ideogram46": (1344, 768), "gpt_image": (1920, 1088)}
 
 
 PORTRAIT_SIZE = 1024
@@ -120,7 +120,7 @@ def _size(engine, captured, width, height):
         captured[f"{engine}__match_first_aspect"] = False
     else:
         captured.update({f"{engine}__width": width, f"{engine}__height": height})
-        if engine in ("qwen", "flux3"):
+        if engine in ("qwen", "flux3", "ideogram46"):
             captured[f"{engine}__edit_size"] = QWEN_EDIT_SIZE_MANUAL
 
 
@@ -128,6 +128,7 @@ def widescreen(engine, captured, orientation="landscape"):
     """One image per request at a 16:9 size (9:16 for ``portrait``), whatever the Image tab is set to."""
     captured.update(qwen__batch_count=1, qwen__batch_edit_inputs=False, moss_image__layout="", flux3__layout="",
                     qwen__output_resolution_1k=None, qwen__output_resolution_2k=None, gpt_image__batch_count=1,
+                    ideogram46__batch_count=1,
                     **{f"{name}__batch_count": 1 for name in HOSTED_IMAGE_PROVIDERS})
     if engine == "nano_banana":
         captured.update(nano_banana__task="standard", nano_banana__background="auto")

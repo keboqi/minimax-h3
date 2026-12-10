@@ -47,6 +47,8 @@ MING_IMAGE_REPO = "Comfy-Org/Ming-Image"
 MING_IMAGE_REVISION = "6d403d8d73dcad7de33d60c856ceeb1e6a90e591"
 NEMOTRON_IMAGE_REPO = "PedroMarinhoDev/Nemotron-Labs-Image-ComfyUI"
 NEMOTRON_IMAGE_REVISION = "125b2ec3c90ea443664f42d0c9ce49965059e886"
+IDEOGRAM46_REPO = "ideogram-ai/Ideogram-4.6-dev-Comfy"
+IDEOGRAM46_REVISION = "d93b2476272e07ca999f8931ed950b7d8691c2ac"
 DRAMA3_COMFY_REPO = "PedroMarinhoDev/Drama-3-ComfyUI"
 DRAMA3_COMFY_REVISION = "28eee7f3ef71d7104de710ef956ecbaf793819f6"
 CODECOPSD_REF2VA_REPO = "HikariDawn/CodecOPSD-H3-Ref2VA"
@@ -453,6 +455,21 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "Nemotron-Labs-Image L24SQ pixel decoder (VAE)",
         expected_sha256="944ee1507429764af1bbd9ede289b785cec034e70c37f993f6dd108a71d97e98",
         revision=NEMOTRON_IMAGE_REVISION,
+    ),
+    "ideogram46_bf16": ModelSpec(
+        IDEOGRAM46_REPO, "diffusion_models", "diffusion_models/ideogram_4.6_bf16.safetensors",
+        "Ideogram 4.6 Dev BF16 · ComfyUI",
+        revision=IDEOGRAM46_REVISION,
+    ),
+    "ideogram46_int8": ModelSpec(
+        IDEOGRAM46_REPO, "diffusion_models", "diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+        "Ideogram 4.6 Dev INT8 ConvRot · ComfyUI",
+        revision=IDEOGRAM46_REVISION,
+    ),
+    "ideogram46_magic_prompt_lora": ModelSpec(
+        IDEOGRAM46_REPO, "loras", "loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
+        "Ideogram 4.6 Dev Magic Prompt LoRA BF16",
+        revision=IDEOGRAM46_REVISION,
     ),
     "drama3_asr": ModelSpec(
         "PedroMarinhoDev/Qwen3-ASR-ComfyUI", "asr", "qwen3_asr_1.7b_bf16.safetensors",
@@ -1502,6 +1519,26 @@ NEMOTRON_IMAGE_MODEL_KEYS = (
     *NEMOTRON_IMAGE_MODEL_CHOICES.values(),
     "nemotron_image_vae",
 )
+IDEOGRAM46_MODEL_INT8 = "INT8 ConvRot (recommended)"
+IDEOGRAM46_MODEL_BF16 = "BF16"
+IDEOGRAM46_MODEL_CHOICES = {
+    IDEOGRAM46_MODEL_INT8: "ideogram46_int8",
+    IDEOGRAM46_MODEL_BF16: "ideogram46_bf16",
+}
+DEFAULT_IDEOGRAM46_MODEL = IDEOGRAM46_MODEL_BF16 if is_b300() else IDEOGRAM46_MODEL_INT8
+IDEOGRAM46_TEXT_ENCODER_INT8 = "INT8 ConvRot (recommended)"
+IDEOGRAM46_TEXT_ENCODER_BF16 = "BF16"
+IDEOGRAM46_TEXT_ENCODER_CHOICES = {
+    IDEOGRAM46_TEXT_ENCODER_INT8: "qwen_image21_text_int8",
+    IDEOGRAM46_TEXT_ENCODER_BF16: "qwen_image21_text_bf16",
+}
+DEFAULT_IDEOGRAM46_TEXT_ENCODER = IDEOGRAM46_TEXT_ENCODER_BF16 if is_b300() else IDEOGRAM46_TEXT_ENCODER_INT8
+IDEOGRAM46_MODEL_KEYS = (
+    *IDEOGRAM46_MODEL_CHOICES.values(),
+    "ideogram46_magic_prompt_lora",
+    *IDEOGRAM46_TEXT_ENCODER_CHOICES.values(),
+    "flux3_vae",
+)
 DRAMA3_ASR_CHOICES = {"1.7B (quality)": "drama3_asr", "0.6B (smaller)": "drama3_asr_small"}
 DEFAULT_DRAMA3_ASR = "1.7B (quality)"
 DRAMA3_ASR_MODEL_KEYS = tuple(DRAMA3_ASR_CHOICES.values())
@@ -1582,6 +1619,7 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     "ming_image_layer_text_int8",
     "ming_image_layer_text_w4a8",
     *NEMOTRON_IMAGE_MODEL_KEYS,
+    *IDEOGRAM46_MODEL_KEYS,
     *DRAMA3_ASR_MODEL_KEYS,
     *DRAMA3_COMFY_MODEL_KEYS,
     *BREEZE_TTS2_COMFY_MODEL_KEYS,

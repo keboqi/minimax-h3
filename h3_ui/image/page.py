@@ -89,8 +89,55 @@ GROUP_OF = {
 # Options Compose shows itself; a change to one is not a change to the preset's settings.
 COMPOSE = ("preset", "batch_count", "batch_edit_inputs", "edit_size", "layout",
            "output_resolution_1k", "output_resolution_2k", "models", "endpoints", "resolution", "aspect_ratio",
-           "match_first_aspect", "task", "background", "thinking_level", "grounding")
+           "match_first_aspect", "task", "background", "thinking_level", "grounding", "magic_prompt", "snapback")
 EDIT_ONLY = ("reference_resolution", "cache_device", "cache_dtype")
+
+IMAGE_MODEL_META = {
+    "h3": {
+        "tagline": "Official MiniMax H3 Image & Pruna FL2VA profile, up to 16 MP.",
+        "highlights": ["Up to 16 MP", "6 steps", "Official / Pruna"],
+    },
+    "qwen": {
+        "tagline": "Versatile generation & multi-image editing with Turbo LoRAs.",
+        "highlights": ["Turbo LoRAs", "Batch edit", "Alpha-aware"],
+    },
+    "flux3": {
+        "tagline": "FLUX 3 Klein distilled or Base with layout boxes & upsampler.",
+        "highlights": ["Layout boxes", "Distilled / Base", "Prompt upsampler"],
+    },
+    "moss_image": {
+        "tagline": "OpenMOSS 5B generator with layout boxes & Spectrum speedups.",
+        "highlights": ["Layout boxes", "4–8 step Turbo", "5B"],
+    },
+    "fibo2": {
+        "tagline": "Structured VGL JSON & plain-text generation plus 4-step Edit Turbo.",
+        "highlights": ["VGL JSON", "4-step Edit Turbo", "1M / 2M"],
+    },
+    "ming_image": {
+        "tagline": "6B MIT-licensed design model tuned for 2K typography & layouts.",
+        "highlights": ["2K Typography", "MIT license", "12 steps"],
+    },
+    "nemotron_image": {
+        "tagline": "NVIDIA 30B-A3B autoregressive MoE generator (research / non-commercial).",
+        "highlights": ["30B-A3B MoE", "Autoregressive", "Research"],
+    },
+    "ideogram46": {
+        "tagline": "9.3B precision sentence editor & typography with Magic Prompt & Snapback.",
+        "highlights": ["12 steps · no CFG", "Magic Prompt + Snapback", "Up to 4K"],
+    },
+    "gpt_image": {
+        "tagline": "OpenAI GPT Image 2 & 2.5 API across primary/failback endpoints.",
+        "highlights": ["OpenAI API", "1920×1088", "Multi-model"],
+    },
+    "nano_banana": {
+        "tagline": "Gemini Nano Banana 3 up to 8K, alpha cutouts, SVG & hard masks.",
+        "highlights": ["Up to 8K", "Alpha · SVG · Mask", "Search grounding"],
+    },
+    "mai_image": {
+        "tagline": "MAI-Image 2.7 & 2.7 Flash API generation and editing at 1K/2K.",
+        "highlights": ["1K / 2K API", "2.7 & Flash", "Fast"],
+    },
+}
 
 
 def _clamp_gpt_image_options(options: dict[str, Any]) -> None:
@@ -185,6 +232,11 @@ class ImagePageState(OwnerPageState):
         from h3_app.catalog import H3_IMAGE_4M_RESOLUTION_PRESETS, H3_IMAGE_8M_RESOLUTION_PRESETS
         from h3_app.gpt_image import GPT_IMAGE_RESOLUTION_PRESETS
         from h3_app.h3_image import H3_IMAGE_16M_PRESETS
+        from h3_app.workflows.ideogram46 import (
+            IDEOGRAM46_1M_RESOLUTION_PRESETS,
+            IDEOGRAM46_2M_RESOLUTION_PRESETS,
+            IDEOGRAM46_4M_RESOLUTION_PRESETS,
+        )
         from ..image_controller import suggest_prompt
         from ..page_fields import spec_of
 
@@ -214,6 +266,11 @@ class ImagePageState(OwnerPageState):
                         }.items()
                     },
                     "h3": (H3_IMAGE_4M_RESOLUTION_PRESETS, H3_IMAGE_8M_RESOLUTION_PRESETS, H3_IMAGE_16M_PRESETS),
+                    "ideogram46": (
+                        IDEOGRAM46_1M_RESOLUTION_PRESETS,
+                        IDEOGRAM46_2M_RESOLUTION_PRESETS,
+                        IDEOGRAM46_4M_RESOLUTION_PRESETS,
+                    ),
                     "gpt_image": (GPT_IMAGE_RESOLUTION_PRESETS,),
                 },
                 suggest=partial(suggest_prompt, engine_handlers, runtime=services.engine_deps.runtime_config()),
@@ -441,6 +498,11 @@ class ImagePageState(OwnerPageState):
                 options[key_of(engine, "model_choice")], options[key_of(engine, "resolution")],
                 task=options.get(key_of(engine, "task"), DEFAULT_NANO_BANANA_TASK),
             )
+        if engine == "ideogram46":
+            for parameter in ("magic_prompt", "snapback"):
+                key = key_of(engine, parameter)
+                if key in clean:
+                    options[key] = clean[key]
 
     def fine_names(self, engine: str) -> list[str]:
         if engine in HOSTED_IMAGE_PROVIDERS:
@@ -526,6 +588,9 @@ class ImagePageState(OwnerPageState):
             note += " Native 2K design model (12 steps, Euler)."
         if engine == "nemotron_image":
             note += " Autoregressive 30B-A3B model; non-commercial / research use only."
+        if engine == "ideogram46":
+            note += (" Refer to images as image 1, image 2, …; Snapback restores untouched pixels from image 1."
+                     if editing else " Put exact text in quotes; Magic Prompt expands short prompts into JSON captions locally.")
         if editing and engine == "gpt_image":
             note += " Refer to images as <image_1>, <image_2>, …"
         if editing and engine == "h3":
@@ -644,6 +709,7 @@ class ImagePageState(OwnerPageState):
             "preset": compose("preset"), "batch": batch,
             "gpt_models": compose("models"), "gpt_endpoints": compose("endpoints"), "gpt_price_hint": gpt_price,
             "edit_size": compose("edit_size", editing), "separate": compose("batch_edit_inputs", editing),
+            "magic_prompt": compose("magic_prompt"), "snapback": compose("snapback", editing),
             "layout": compose("layout"),
             "width": width, "height": height,
             "seed": options.get(key_of(engine, "seed")),
@@ -698,6 +764,12 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
                     "id": engine.id,
                     "label": engine.label,
                     "description": engine.description,
+                    "category": "api" if engine.id in API_IMAGE_ENGINES else "local",
+                    "can_edit": engine.id not in GENERATE_ONLY_IMAGE_MODELS,
+                    "max_references": reference_limit(engine.id),
+                    "tagline": IMAGE_MODEL_META.get(engine.id, {}).get("tagline", engine.description),
+                    "highlights": IMAGE_MODEL_META.get(engine.id, {}).get("highlights", []),
+                    "gated": engine.id in {"flux3", "ideogram46"},
                     "available": described["state"]["api_availability"].get(engine.id, True),
                     "api": engine.id in API_IMAGE_ENGINES,
                     "credentials_hint": (HOSTED_IMAGE_PROVIDERS[engine.id].credentials_hint

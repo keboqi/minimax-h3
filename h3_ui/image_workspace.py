@@ -41,6 +41,7 @@ OPTION_FIELDS = {
     "fibo2": ("model", "precision", "steps", "cfg"),
     "ming_image": ("model", "text_encoder", "steps"),
     "nemotron_image": ("model", "temperature", "top_p", "top_k"),
+    "ideogram46": ("model", "text_encoder", "steps", "magic_prompt", "snapback"),
 }
 
 
