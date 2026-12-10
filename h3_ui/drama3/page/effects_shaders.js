@@ -1682,8 +1682,8 @@ fn computeDistortion(
   if (atmo == 12u) {
     let depthWeight = select(
       0.42 + 0.58 * smoothstep(0.12, 0.96, sceneUv.y),
-      mix(0.26, 1.18, smoothstep(dp.zP10 * 0.85, max(dp.zP10 + 2.0, dp.zP90 * 0.85), zScene)),
-      hasDepth
+      mix(0.26, 1.18, smoothstep(dp.zP10 * 0.85, max(dp.zP10 + 2.0, dp.zP90 * 0.85), zOcc)),
+      useD
     );
     let riseA = fbm2(auv * vec2f(6.4, 4.2) + vec2f(sin(t * 1.15) * 0.18, t * 1.65)) - 0.47;
     let riseB = fbm2(auv * vec2f(13.5, 9.0) + vec2f(-cos(t * 1.75) * 0.14, t * 2.85)) - 0.47;
@@ -3046,18 +3046,16 @@ fn renderLayer(
       ambient *= mix(vec3f(1.0), mix(groundBounceCol, envCol, topWash * 0.55) * gradExposure, ambContrast * 0.82);
       scr = addScreen(scr, envCol, clamp(topWash * 0.22 * keyGain * energy * cloudVis * (1.0 - nightAmt * 0.45), 0.0, 0.38));
     }
-  }
-  }
-
-  if (light == 13u) { // Flashback memory grade: dreamy highlight halation + soft oval memory vignette
-    let dyn = evalLightDynamics(t, shotSeed, 1, select(1, i32(round(u.lightStyleParams.y)), u.lightStyleParams.w > 0.5), u.lightStyleParams.z, vec2f(0.5, 0.45), aspect);
+  } else if (light == 13u) { // Flashback memory grade: dreamy highlight halation + soft oval memory vignette
+    let dyn = evalLightDynamics(t, shotProgress, shotSeed, lightCueT, select(1, styleMotion, hasStyle));
     let centered = (screenUv - vec2f(0.5)) * vec2f(aspect * 0.84, 1.04);
     let r = length(centered);
     let memVig = smoothstep(0.34, 0.92, r);
     ambient *= mix(vec3f(1.0), vec3f(0.58, 0.50, 0.42), memVig * 0.76);
-    let glowTint = select(vec3f(1.0, 0.90, 0.74), u.lightColorParams.xyz, u.lightColorParams.w > 0.5);
+    let glowTint = select(vec3f(1.0, 0.90, 0.74), customCol, hasCustomCol);
     let borderBloom = smoothstep(0.22, 0.88, r) * 0.075 + invSmooth(0.0, 0.62, r) * 0.055;
     scr = addScreen(scr, glowTint, clamp(borderBloom * dyn.z, 0.0, 0.24));
+  }
   }
 
   return LayerOut(vec4f(over.rgb, clamp(over.a, 0.0, 1.0)), scr, relight, ambient);

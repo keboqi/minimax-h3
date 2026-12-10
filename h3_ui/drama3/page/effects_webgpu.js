@@ -499,7 +499,8 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
         await ensureLayerPipelines();
         notifyProbeListeners();
         return true;
-      } catch {
+      } catch (err) {
+        console.warn("[SoundStage WebGPU] init failed, falling back to Canvas 2D:", err);
         gpuState = "unavailable";
         probeListeners.clear();
         return false;
