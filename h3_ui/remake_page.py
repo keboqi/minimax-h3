@@ -7,6 +7,8 @@ and the page polls it, so it outlives the page that started it.
 
 from __future__ import annotations
 
+from h3_app.llm import gemini as _llm_gemini
+
 import hashlib
 import json
 from pathlib import Path
@@ -433,15 +435,16 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         take_path = win.get("take")
         if not take_path or not Path(str(take_path)).is_file():
             raise H3Error("Render this window before scoring it.")
-        review = remake_decision.score_remake_window(
-            take_path,
-            carried_frame=win.get("carried"),
-            pictures=win.get("pictures") or (),
-            prompt=win.get("prompt") or data.get("request") or "",
-            mode=data.get("mode") or "Swap",
-            window_index=win_idx,
-            api_key=str(body.get("api_key") or ""),
-        )
+        with _llm_gemini.owner_context(owner):
+            review = remake_decision.score_remake_window(
+                take_path,
+                carried_frame=win.get("carried"),
+                pictures=win.get("pictures") or (),
+                prompt=win.get("prompt") or data.get("request") or "",
+                mode=data.get("mode") or "Swap",
+                window_index=win_idx,
+                api_key=str(body.get("api_key") or ""),
+            )
         return {"window": win_idx, "review": review}
 
     # Frames and pictures ---------------------------------------------------
@@ -487,13 +490,14 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
 
         owner = owner_of(request)
         handlers.require_readable(owner, body.get("video"), body.get("picture"))
-        verdict = remake_decision.verify_alignment(
-            body.get("video") or "",
-            body.get("picture") or "",
-            frame=int(body.get("frame") or 0),
-            pin_info=body.get("pin"),
-            api_key=str(body.get("api_key") or ""),
-        )
+        with _llm_gemini.owner_context(owner):
+            verdict = remake_decision.verify_alignment(
+                body.get("video") or "",
+                body.get("picture") or "",
+                frame=int(body.get("frame") or 0),
+                pin_info=body.get("pin"),
+                api_key=str(body.get("api_key") or ""),
+            )
         return {"verdict": verdict}
 
     @app.post(f"{api}/align/apply", include_in_schema=False)

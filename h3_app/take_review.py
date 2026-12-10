@@ -372,11 +372,8 @@ def score_take(
     """Score a generated take with Gemini Decision using take + prompt + refs + optional advice."""
     if not take_input.take_path.is_file():
         raise H3Error("This take video is no longer available on disk.")
-    if not decisions.enabled():
-        raise H3Error("Gemini Decision scoring is turned off (H3_DECISION=0).")
-    key = decisions.key_or_none(api_key)
-    if key is None:
-        raise H3Error("Set GEMINI_API_KEY or GEMINI_FREE_API_KEY, or enter a Gemini key in System.")
+    key = decisions.resolve_decision_key(api_key, required=True, action="Gemini Decision scoring")
+    assert key is not None
     payload = media_review.review(
         take_input.take_path,
         take_input.prompt,

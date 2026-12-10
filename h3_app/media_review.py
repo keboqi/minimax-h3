@@ -17,13 +17,15 @@ a failed request only means no score is shown.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import contextvars
 import json
 import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 import uuid
 
 import requests
@@ -43,7 +45,10 @@ MAX_PROMPT_CHARS = 6000
 MAX_ADVICE_CHARS = 2000
 MAX_CONTEXT_CHARS = 2000
 # At most this many reviews run at once; more wait their turn.
-_slots = threading.BoundedSemaphore(int(os.getenv("H3_REVIEW_WORKERS", "3") or 3))
+_REVIEW_WORKERS = max(1, int(os.getenv("H3_REVIEW_WORKERS", "3") or 3))
+_slots = threading.BoundedSemaphore(_REVIEW_WORKERS)
+_executor_lock = threading.Lock()
+_executor: ThreadPoolExecutor | None = None
 _store_lock = threading.RLock()
 _READ_CACHE_MAX = 2048
 # (str(review_file), mtime_ns, size) -> parsed dict; keeps board_payload fast on repeated saves.
@@ -52,7 +57,16 @@ _read_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
 _DECISION_KEYS = (
     "status", "started", "finished", "fit", "label", "score", "score_label",
     "scores", "tags", "ref_count", "advice", "model", "error",
+    "pass", "clean_prob", "window_index", "details",
 )
+
+
+def _get_review_executor() -> ThreadPoolExecutor:
+    global _executor
+    with _executor_lock:
+        if _executor is None:
+            _executor = ThreadPoolExecutor(max_workers=_REVIEW_WORKERS, thread_name_prefix="h3-decision-qc")
+        return _executor
 
 FIT_LEVELS = (
     "Ignores the prompt: the main subject or action is missing or wrong.",
@@ -341,7 +355,7 @@ def public(path: str | Path | None) -> dict[str, Any] | None:
     shown: dict[str, Any] = {"status": saved.get("status")}
     if saved.get("status") == DONE:
         shown.update(fit=saved.get("fit"), label=saved.get("label"), tags=saved.get("tags") or [])
-        for key in ("score", "score_label", "scores", "ref_count", "advice", "model", "finished"):
+        for key in ("score", "score_label", "scores", "pass", "clean_prob", "window_index", "details", "ref_count", "advice", "model", "finished"):
             if key in saved and saved[key] is not None:
                 shown[key] = saved[key]
     elif saved.get("status") == FAILED:
@@ -484,8 +498,7 @@ def _valid_references(references: Sequence[tuple[str, str | Path]]) -> list[tupl
 
 
 def _score_percent(answer: Mapping[str, Any] | None) -> int | None:
-    fraction = decisions.score_fraction(answer)
-    return round(fraction * 100) if fraction is not None else None
+    return decisions.score_pct(answer)
 
 
 def label_for(percent: int, labels: tuple[str, ...]) -> str:
@@ -771,6 +784,49 @@ def _add_library_tags(path: str | Path, tags: list[str]) -> None:
         pass
 
 
+def schedule_custom(
+    path: str | Path | None,
+    compute: Callable[[str], Mapping[str, Any] | None],
+    *,
+    api_key: str = "",
+    enabled: bool = True,
+) -> bool:
+    """Run a Decision review callback on the shared bounded background pool, preserving ContextVars."""
+    if not enabled or not path or kind_of(path) is None:
+        return False
+    key = decisions.key_or_none(api_key)
+    if key is None or not Path(path).is_file():
+        return False
+    target = Path(path)
+    try:
+        _write_decision(target, {"status": PENDING, "started": time.time()})
+    except OSError:
+        return False
+    captured_ctx = contextvars.copy_context()
+
+    def run() -> None:
+        with _slots:
+            try:
+                result = compute(key)
+                if not isinstance(result, Mapping):
+                    payload: dict[str, Any] = {"status": FAILED, "error": "Decision review returned no score.", "finished": time.time()}
+                else:
+                    payload = dict(result)
+                    payload.setdefault("status", DONE)
+                    payload.setdefault("finished", time.time())
+            except Exception as exc:  # noqa: BLE001 - a review never affects the generation
+                payload = {"status": FAILED, "error": str(exc)[:300], "finished": time.time()}
+            try:
+                _write_decision(target, payload)
+            except OSError:
+                return
+            if payload.get("status") == DONE and payload.get("tags"):
+                _add_library_tags(target, list(payload["tags"]))
+
+    _get_review_executor().submit(captured_ctx.run, workspace_task(run))
+    return True
+
+
 def schedule(
     path: str | Path | None,
     prompt: str,
@@ -799,34 +855,19 @@ def schedule(
         or str(advice or "").strip()
         or str(context or "").strip()
     )
-    if not enabled or not path or not has_signal or kind_of(path) is None:
+    if not has_signal:
         return False
-    key = decisions.key_or_none(api_key)
-    if key is None or not Path(path).is_file():
+    target = Path(path) if path else None
+    if target is None:
         return False
-    target = Path(path)
     ref_list = tuple((str(label), Path(ref_path)) for label, ref_path in (references or ()) if ref_path)
-    try:
-        _write_decision(target, {"status": PENDING, "started": time.time()})
-    except OSError:
-        return False
-
-    def run() -> None:
-        with _slots:
-            try:
-                payload = review(
-                    target, prompt, key=key, lyrics=lyrics, edited=edited,
-                    references=ref_list, advice=advice, context=context, detailed=detailed,
-                    tag_only=tag_only,
-                )
-            except Exception as exc:  # noqa: BLE001 - a review never affects the generation
-                payload = {"status": FAILED, "error": str(exc)[:300], "finished": time.time()}
-            try:
-                _write_decision(target, payload)
-            except OSError:
-                return
-            if payload["status"] == DONE:
-                _add_library_tags(target, payload["tags"])
-
-    threading.Thread(target=workspace_task(run), name=f"review-{target.name}", daemon=True).start()
-    return True
+    return schedule_custom(
+        target,
+        lambda resolved_key: review(
+            target, prompt, key=resolved_key, lyrics=lyrics, edited=edited,
+            references=ref_list, advice=advice, context=context, detailed=detailed,
+            tag_only=tag_only,
+        ),
+        api_key=api_key,
+        enabled=enabled,
+    )

@@ -56,8 +56,7 @@ SEAM_LEVELS = (
 
 
 def _score_pct(answer: Mapping[str, Any] | None) -> int | None:
-    frac = decisions.score_fraction(answer)
-    return round(frac * 100) if frac is not None else None
+    return decisions.score_pct(answer)
 
 
 def score_avatar_take(
@@ -188,29 +187,21 @@ def schedule_avatar_review(
 ) -> bool:
     """Run ``score_avatar_take`` in a background daemon thread when a Decision key is configured."""
     target = Path(video_path)
-    key = decisions.key_or_none(api_key)
-    if key is None or not target.is_file():
-        return False
-
-    def _run() -> None:
-        try:
-            score_avatar_take(
-                target,
-                portrait_path=portrait_path,
-                audio_path=audio_path,
-                prompt_timeline=prompt_timeline,
-                reference_timeline=reference_timeline,
-                api_key=key,
-                save=True,
-            )
-        except Exception as exc:
-            media_review.save_decision(
-                target,
-                {"status": media_review.FAILED, "error": str(exc)[:300], "finished": time.time()},
-            )
-
-    threading.Thread(target=_run, name=f"avatar-qc-{target.name}", daemon=True).start()
-    return True
+    prompt_copy = tuple(dict(seg) for seg in (prompt_timeline or ()) if isinstance(seg, Mapping))
+    ref_copy = tuple(dict(ev) for ev in (reference_timeline or ()) if isinstance(ev, Mapping))
+    return media_review.schedule_custom(
+        target,
+        lambda resolved_key: score_avatar_take(
+            target,
+            portrait_path=portrait_path,
+            audio_path=audio_path,
+            prompt_timeline=prompt_copy,
+            reference_timeline=ref_copy,
+            api_key=resolved_key,
+            save=False,
+        ),
+        api_key=api_key,
+    )
 
 
 def score_beat_transition(

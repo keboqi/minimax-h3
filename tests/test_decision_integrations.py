@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -644,6 +645,71 @@ class StudioRankingAndMediaRoutesTests(unittest.TestCase):
             })
         self.assertEqual(cmp_r.status_code, 200, cmp_r.text)
         self.assertEqual(cmp_r.json()["comparison"]["winner"], "a")
+
+
+class ContextAndScheduleCustomTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.vid = self.root / "clip.mp4"
+        self.vid.write_bytes(b"mp4")
+        self.img = self.root / "frame.png"
+        self.img.write_bytes(b"\x89PNG")
+
+    def test_run_queues_propagates_session_owner_context_to_worker_thread(self):
+        from h3_app.llm import gemini
+        from h3_ui.page_queue import QueueItem, QueueMessages, RunQueue, RunQueues
+
+        seen_keys: list[str | None] = []
+
+        class ProbeQueues(RunQueues):
+            working = ("running",)
+            thread_name = "probe-queue"
+
+            def process(self, queue: RunQueue, item: QueueItem) -> None:
+                item.state = "running"
+                seen_keys.append(decisions.key_or_none(""))
+                item.state = "done"
+
+        owner = "owner-queue-ctx-test"
+        gemini.set_session_key(owner, "AIzaQueueSessionKey999")
+        self.addCleanup(gemini.clear_session_key, owner)
+        with patch.dict(os.environ, {"H3_DECISION": "1", "GEMINI_API_KEY": "", "GEMINI_FREE_API_KEY": ""}, clear=False):
+            q = ProbeQueues(QueueMessages("b", "i", "s", "p", "a", "n"), None)
+            run_q = q.start(owner, [QueueItem("b1", "Board 1")], None)
+            for _ in range(100):
+                if run_q.finished_at is not None:
+                    break
+                time.sleep(0.02)
+        self.assertEqual(seen_keys, ["AIzaQueueSessionKey999"])
+
+    def test_schedule_custom_and_unified_sidecar_keys_for_remake_and_avatar(self):
+        from h3_app import media_review
+
+        with patch.object(decisions, "key_or_none", return_value="k"),                 patch.object(decisions, "prepare_input_blocks", return_value=[decisions.text("x")]),                 patch.object(decisions, "decide", return_value={
+                    "edit_adherence": _score(4.0),
+                    "visual_quality": _score(3.5),
+                    "background_preservation": {"type": "noul", "noul": 0.9},
+                }):
+            queued = remake_decision.schedule_remake_window_review(
+                self.vid, source_clip=self.vid, pictures=[self.img], prompt="Swap coat", window_index=2,
+            )
+            self.assertTrue(queued)
+            for _ in range(100):
+                if (media_review.read(self.vid) or {}).get("status") == media_review.DONE:
+                    break
+                time.sleep(0.02)
+        pub = media_review.public(self.vid)
+        self.assertEqual(pub["status"], media_review.DONE)
+        self.assertTrue(pub["pass"])
+        self.assertEqual(pub["window_index"], 2)
+
+        # Re-saving a plain media review cleans up window_index/pass cleanly without stale keys.
+        media_review.save_decision(self.vid, {"status": media_review.DONE, "fit": 80, "label": "Good fit", "tags": []})
+        pub2 = media_review.public(self.vid)
+        self.assertNotIn("window_index", pub2)
+        self.assertNotIn("pass", pub2)
 
 
 if __name__ == "__main__":

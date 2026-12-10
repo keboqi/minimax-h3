@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from h3_app.llm import gemini as _llm_gemini
+
 from dataclasses import dataclass, field
 from pathlib import Path
 import shutil
@@ -506,23 +508,25 @@ def install_dubbing_page(
     @app.post(f"{API}/check-translations", include_in_schema=False)
     @guarded
     def check_translations(request: Request, body: dict = Body(...)):
-        owner_of(request)
+        owner = owner_of(request)
         session_id = str(body.get("session") or "")
         picked = [n for n in body.get("picked") or [] if isinstance(n, int) and not isinstance(n, bool)]
-        _session, status = review_checks.check_translations(session_id, picked or None, runtime=runtime(),
-                                                            api_key=str(body.get("api_key") or ""))
+        with _llm_gemini.owner_context(owner):
+            _session, status = review_checks.check_translations(session_id, picked or None, runtime=runtime(),
+                                                                api_key=str(body.get("api_key") or ""))
         return session_answer(request, session_id, status=status)
 
     @app.post(f"{API}/check-non-speech", include_in_schema=False)
     @guarded
     def check_non_speech(request: Request, body: dict = Body(...)):
-        owner_of(request)
+        owner = owner_of(request)
         session_id = str(body.get("session") or "")
         sess = load(session_id)
-        flagged = review_checks.detect_non_speech_lines(
-            sess.segments,
-            api_key=str(body.get("api_key") or ""),
-        )
+        with _llm_gemini.owner_context(owner):
+            flagged = review_checks.detect_non_speech_lines(
+                sess.segments,
+                api_key=str(body.get("api_key") or ""),
+            )
         return {"flagged": flagged, "count": len(flagged)}
 
     @app.put(f"{API}/lines", include_in_schema=False)

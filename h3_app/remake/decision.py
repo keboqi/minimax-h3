@@ -32,8 +32,7 @@ EDIT_ADHERENCE_LEVELS = (
 
 
 def _score_pct(answer: Mapping[str, Any] | None) -> int | None:
-    frac = decisions.score_fraction(answer)
-    return round(frac * 100) if frac is not None else None
+    return decisions.score_pct(answer)
 
 
 def score_remake_window(
@@ -133,6 +132,38 @@ def score_remake_window(
     if save:
         media_review.save_decision(take, payload)
     return payload
+
+
+
+def schedule_remake_window_review(
+    take_path: str | Path,
+    *,
+    source_clip: str | Path | None = None,
+    carried_frame: str | Path | None = None,
+    pictures: Sequence[str | Path] = (),
+    prompt: str = "",
+    mode: str = "Swap",
+    window_index: int = 0,
+    api_key: str = "",
+) -> bool:
+    """Queue non-blocking Remake window QC on the shared bounded Decision review executor."""
+    target = Path(take_path)
+    pics_copy = tuple(pictures or ())
+    return media_review.schedule_custom(
+        target,
+        lambda resolved_key: score_remake_window(
+            target,
+            source_clip=source_clip,
+            carried_frame=carried_frame,
+            pictures=pics_copy,
+            prompt=prompt,
+            mode=mode,
+            window_index=window_index,
+            api_key=resolved_key,
+            save=False,
+        ),
+        api_key=api_key,
+    )
 
 
 def verify_alignment(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextvars
+
 import base64
 from collections import deque
 from dataclasses import dataclass, field
@@ -1754,7 +1756,7 @@ class LiveSimulatorRunner:
                                     verdict = podcast_decision.confirm_live_loop(utts, topic=top)
                                     loop_check_result.put((verdict, samp, rt))
 
-                                threading.Thread(target=_verify_loop, name="podcast-live-dec", daemon=True).start()
+                                threading.Thread(target=contextvars.copy_context().run, args=(_verify_loop,), name="podcast-live-dec", daemon=True).start()
                             else:
                                 pending_anti_loop = (loop_sample, tick, "repetition", "")
                     if (

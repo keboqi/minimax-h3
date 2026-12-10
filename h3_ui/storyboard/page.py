@@ -8,6 +8,8 @@ long-lived connection and a run outlives the page that started it.
 
 from __future__ import annotations
 
+from h3_app.llm import gemini as _llm_gemini
+
 import hashlib
 import json
 from pathlib import Path
@@ -1055,12 +1057,13 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         )
         writer = body.get("writer") if isinstance(body.get("writer"), dict) else {}
         gemini_api_key = str(body.get("gemini_api_key") or writer.get("gemini_api_key") or "")
-        ranked = take_review.rank_takes_comparative(
-            valid_paths,
-            prompt=str(scene.get("prompt") or take_input.prompt or ""),
-            references=list(take_input.references)[:4],
-            api_key=gemini_api_key,
-        )
+        with _llm_gemini.owner_context(owner):
+            ranked = take_review.rank_takes_comparative(
+                valid_paths,
+                prompt=str(scene.get("prompt") or take_input.prompt or ""),
+                references=list(take_input.references)[:4],
+                api_key=gemini_api_key,
+            )
         win_idx = int(ranked.get("winner_index") or 0)
         winner_tid = valid_ids[max(0, min(len(valid_ids) - 1, win_idx))]
         return {"ranking": {**ranked, "winner_take_id": winner_tid, "take_ids": valid_ids}}
@@ -1083,11 +1086,12 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
                 context_lines.append(f"Shot {len(shot_entries)} (Scene {idx + 1}" + (f" - {title}" if title else "") + f"): {prompt}")
         writer = body.get("writer") if isinstance(body.get("writer"), dict) else {}
         gemini_api_key = str(body.get("gemini_api_key") or writer.get("gemini_api_key") or "")
-        audit = take_review.audit_storyboard_continuity(
-            [p for _, _, p in shot_entries],
-            scene_context="\n".join(context_lines),
-            api_key=gemini_api_key,
-        )
+        with _llm_gemini.owner_context(owner):
+            audit = take_review.audit_storyboard_continuity(
+                [p for _, _, p in shot_entries],
+                scene_context="\n".join(context_lines),
+                api_key=gemini_api_key,
+            )
         pairs = list(audit.get("pairs") or [])
         for idx, pair in enumerate(pairs):
             if idx + 1 < len(shot_entries):
