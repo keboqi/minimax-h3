@@ -164,9 +164,11 @@ different shape. **Crop** keeps the proportions and cuts off what spills over, c
 Under it, the first and last frame of the range are drawn in a box of the storyboard's
 shape, exactly as the chosen Fit will make them; switching Fit redraws them at once. The
 last frame matters most, because it's where the next scene picks up. Padding with bars
-isn't offered: the bars would be carried into the next scene. Until a scene has been
-generated, **Match the storyboard to this video's shape** reshapes the storyboard to the
-video, keeping about its pixel count, so the video fits without either.
+isn't offered: the bars would be carried into the next scene. Use **Use this video's
+resolution** (or **Settings › Match resolution from video scene**) to set the storyboard's
+resolution to the video's dimensions (aligned to the nearest 32-pixel H3 grid). Until a scene
+has been generated, **Match the storyboard to this video's shape** also lets you reshape the
+storyboard to the video's aspect ratio while keeping about its pixel count.
 
 **Prepare clip** fits the range to the storyboard at 24 fps, adds a silent track to a
 silent video, and cuts its last 73 frames (about 3 s) for the next scene. It runs on the

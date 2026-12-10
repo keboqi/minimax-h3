@@ -387,6 +387,20 @@ class StoryboardService:
             board["profile"] = {**board["profile"], "width": width, "height": height}
         return self.change(owner, storyboard_id, edit)[0]
 
+    def match_video_resolution(self, owner, storyboard_id, scene_id):
+        """Set the storyboard's resolution to this Media scene's video resolution (aligned to the H3 32px grid)."""
+        def edit(board):
+            scene = board["scenes"][self.scene_index(board, scene_id)]
+            if not model.is_media(scene):
+                raise H3Error("Only a video scene from Media can set the storyboard's resolution.")
+            info = scene.get("video_info")
+            if not info or not info.get("width") or not info.get("height"):
+                raise H3Error("Choose a video first.")
+            width = model.on_grid(info["width"])
+            height = model.on_grid(info["height"])
+            board["profile"] = {**board["profile"], "width": width, "height": height}
+        return self.change(owner, storyboard_id, edit)[0]
+
     def _conform_take(self, cleanup, storyboard_id, scene_id, take_id, source, *,
                       start, end, fit, width, height, has_audio):
         """Prepare the video and continuation tail. The caller keeps the files after saving."""

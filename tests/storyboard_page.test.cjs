@@ -1599,6 +1599,79 @@ test("Uploaded Media scenes participate in subtitle alignment, per-scene transcr
   assert.ok(clearBtn);
 });
 
+test("Media scene inspector offers Use this video's resolution and posts /match-resolution", async () => {
+  const findAll = (root, matches, out = []) => {
+    if (!root || typeof root !== "object") return out;
+    if (matches(root)) out.push(root);
+    for (const child of root.children || []) findAll(child, matches, out);
+    return out;
+  };
+  const h = (tag, props, ...children) => ({
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
+    textContent: children.filter((c) => typeof c === "string").join(""),
+    children: children.flat(Infinity).filter(Boolean),
+    replaceChildren(...n) { this.children = n; },
+    replaceWith() {},
+    append(...n) { this.children.push(...n); },
+    setAttribute(k, v) { this.props[k] = v; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  const inspector = h("aside", {id: "inspector"});
+  const nodes = {inspector};
+  const posted = [];
+  const context = pageContext({
+    H3PageCommon: {
+      $: (id) => nodes[id] || h("div", {id}), h,
+      visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}}),
+      scoreTone: () => "", decisionScoreChips: () => [], llmReviewNodes: () => [], copyToClipboard() {},
+    },
+    document: {addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], createElementNS: () => h("svg", {})},
+    URLSearchParams,
+    setTimeout() {}, clearTimeout() {},
+    fetch: async (url, opts) => {
+      posted.push({url, method: opts?.method || "GET"});
+      return {ok: true, json: async () => page.state.board};
+    },
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, renderInspector};\n})();"), context);
+  const page = context.page;
+  page.state.boot = {
+    gpu: true, library: true, boards: [],
+    subtitle_languages: ["English"], subtitle_models: [], writer: {gemini_models: []},
+  };
+  page.state.board = {
+    id: "b1", name: "Clip Board", settings: "832×480", done: 0, pending: 1, queue: [],
+    scenes: [{
+      id: "sm1", number: 1, title: "Uploaded HD", kind: "media", state: "draft",
+      issues: [], takes: [], in_use: null, seconds: 4, added: "Adds 4 s.", runs_as: "Video from Media",
+      context: "Plays a video from Media as it is.",
+      video: {
+        fit: "resize", canvas: [832, 480], grid_size: [1920, 1088], in: 0, out: 4,
+        tail_frames: 73, min_seconds: 3.042, continued: false, can_reshape: true,
+        clip: {url: "/v.mp4", poster: "/p.jpg", name: "hd.mp4", width: 1920, height: 1080, seconds: 4, audio: true},
+        stills: {first: "/s1.jpg", last: "/s2.jpg"},
+      },
+    }],
+  };
+  page.state.sceneId = "sm1";
+
+  page.renderInspector();
+  const btn = findAll(inspector, (n) => n.id === "match-video-resolution")[0];
+  assert.ok(btn);
+  assert.equal(btn.textContent, "Use this video's resolution (1920×1088)");
+  await btn.onclick();
+  assert.equal(posted.at(-1).url, "/storyboard/api/boards/b1/scenes/sm1/match-resolution");
+
+  // Once storyboard canvas matches grid_size, the button is no longer shown.
+  page.state.board.scenes[0].video.canvas = [1920, 1088];
+  page.renderInspector();
+  assert.equal(findAll(inspector, (n) => n.id === "match-video-resolution").length, 0);
+});
+
 test("refined UI renders collision-free timeline, prompt syntax chips, timing meter, live subtitle monitor, and storage meter", () => {
   const findAll = (root, matches, out = []) => {
     if (!root || typeof root !== "object") return out;

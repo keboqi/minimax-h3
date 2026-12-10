@@ -2473,11 +2473,31 @@
     const clip = video.clip;
     if (!clip) return h("div", {id: "fit-preview"});
     const same = clip.width && clip.height && Math.abs(clip.width / clip.height - width / height) < 0.01;
+    const [targetW, targetH] = video.grid_size || [clip.width, clip.height];
+    const sameResolution = Boolean(targetW && targetH && targetW === width && targetH === height);
+    const busy = Boolean(state.run?.active);
+    const gridAdjusted = Boolean(targetW && targetH && (targetW !== clip.width || targetH !== clip.height));
     const frame = (label, url) => h("figure", {className: "fit-frame"},
       h("div", {className: "fit-box", style: `aspect-ratio:${width} / ${height}`},
         h("img", {src: url, alt: `${label} frame, ${video.fit === "crop" ? "cropped" : "resized"} to ${width}×${height}`,
           className: `fit-${video.fit}`})),
       h("figcaption", {className: "small muted"}, label));
+    const actions = [
+      !sameResolution && targetW && targetH && button(
+        `Use this video's resolution (${targetW}×${targetH})`,
+        () => matchResolution(item.id, targetW, targetH),
+        "btn sm",
+        {
+          id: "match-video-resolution",
+          disabled: busy,
+          title: gridAdjusted
+            ? `Set storyboard resolution to ${targetW}×${targetH} (nearest 32px grid to ${clip.width}×${clip.height})`
+            : `Set storyboard resolution to ${targetW}×${targetH}`,
+        },
+      ),
+      !same && video.can_reshape && button("Match the storyboard to this video's shape", matchShape, "btn sm",
+        {disabled: busy, title: "Reshape the storyboard, keeping about its pixel count, so the video fits without stretching or cropping"}),
+    ].filter(Boolean);
     return h("div", {id: "fit-preview", className: "fit-preview"},
       h("div", {className: "fit-frames"},
         frame(`First · ${seconds(video.in)}`, video.stills.first),
@@ -2486,13 +2506,23 @@
         `Storyboard ${width}×${height} · video ${clip.width}×${clip.height}. `,
         same ? "Same shape, so Fit changes nothing."
           : video.fit === "crop" ? "Crop cuts off what's outside the box." : "Resize changes the proportions to fill the box."),
-      !same && video.can_reshape && button("Match the storyboard to this video's shape", matchShape, "btn sm",
-        {title: "Reshape the storyboard, keeping about its pixel count, so the video fits without stretching or cropping"}));
+      actions.length ? h("div", {className: "chips"}, ...actions) : null);
   };
   const matchShape = async () => {
     const url = sceneUrl("/match-shape");
     await flush();
     const data = await act(() => request("POST", url), "The storyboard now has this video's shape.");
+    if (data) applyBoard(data);
+  };
+  const matchResolution = async (sceneId = state.sceneId, targetW = null, targetH = null) => {
+    const url = boardUrl(`/scenes/${sceneId}/match-resolution`);
+    await flush();
+    const sizeText = targetW && targetH ? `${targetW}×${targetH}` : "this video's resolution";
+    const hadDone = state.board.done > 0;
+    const message = hadDone
+      ? `Storyboard resolution set to ${sizeText}. Scenes made at the old size are out of date.`
+      : `Storyboard resolution set to ${sizeText}.`;
+    const data = await act(() => request("POST", url), message);
     if (data) applyBoard(data);
   };
 
@@ -3510,7 +3540,7 @@
     projectMediaForKind, browseGlobalMedia, posterImg, queueSave,
     renderPreview, renderInspector, renderTopbar, translateScene, translateBoard,
     syncSubtitleVisibility, startAuto, stopAuto, resumeAuto, loadStorage,
-    startSubtitles, interrupt, exportToMedia, shownTake, savedTranslation,
+    startSubtitles, interrupt, exportToMedia, shownTake, savedTranslation, matchResolution,
   });
 
   start();

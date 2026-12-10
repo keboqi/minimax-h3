@@ -635,6 +635,14 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         handlers.service.match_video_shape(owner, storyboard_id, scene_id)
         return payload(owner, storyboard_id)
 
+    @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/match-resolution", include_in_schema=False)
+    @guarded
+    def match_resolution(storyboard_id: str, scene_id: str, request: Request):
+        owner = owner_of(request)
+        require_idle(owner, storyboard_id, "changing the storyboard resolution")
+        handlers.service.match_video_resolution(owner, storyboard_id, scene_id)
+        return payload(owner, storyboard_id)
+
     @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/prepare", include_in_schema=False)
     @guarded
     def prepare(storyboard_id: str, scene_id: str, request: Request):

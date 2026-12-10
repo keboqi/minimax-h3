@@ -8,7 +8,7 @@
       projectMediaForKind, browseGlobalMedia, posterImg, queueSave,
       renderPreview, renderInspector, renderTopbar, translateScene, translateBoard,
       syncSubtitleVisibility, startAuto, stopAuto, resumeAuto, loadStorage,
-      startSubtitles, interrupt, exportToMedia, shownTake, savedTranslation,
+      startSubtitles, interrupt, exportToMedia, shownTake, savedTranslation, matchResolution,
     } = ctx;
 
     const formatBytes = (bytes) => {
@@ -978,11 +978,46 @@
           }}), label),
         h("p", {className: "small muted"}, hint),
       ];
+      const mediaVideoScenes = scenes().filter((item) => item.kind === "media" && item.video?.clip?.width && item.video?.clip?.height);
+      const resolutionCard = mediaVideoScenes.length ? (() => {
+        const selectedId = mediaVideoScenes.some((item) => item.id === state.resolutionSceneId)
+          ? state.resolutionSceneId
+          : mediaVideoScenes[0].id;
+        state.resolutionSceneId = selectedId;
+        const chosen = mediaVideoScenes.find((item) => item.id === selectedId) || mediaVideoScenes[0];
+        const [targetW, targetH] = chosen.video.grid_size || [chosen.video.clip.width, chosen.video.clip.height];
+        const [curW, curH] = chosen.video.canvas || [];
+        const alreadySame = targetW === curW && targetH === curH;
+        const picker = h("select", {
+          id: "settings-video-resolution-scene",
+          onchange: (event) => {
+            state.resolutionSceneId = event.target.value;
+            renderInspector();
+          },
+        }, mediaVideoScenes.map((item) => {
+          const [gw, gh] = item.video.grid_size || [item.video.clip.width, item.video.clip.height];
+          return h("option", {value: item.id, selected: item.id === selectedId},
+            `Scene ${String(item.number).padStart(2, "0")} · ${item.title} (${gw}×${gh})`);
+        }));
+        return h("div", {className: "settings-card"},
+          h("span", {className: "settings-card-title"}, "Match resolution from video scene"),
+          h("label", {className: "field"}, "Video scene", picker),
+          h("div", {className: "row"},
+            button(
+              alreadySame ? `Already ${targetW}×${targetH}` : `Set storyboard to ${targetW}×${targetH}`,
+              () => matchResolution(chosen.id, targetW, targetH),
+              "btn sm",
+              {id: "settings-apply-video-resolution", disabled: Boolean(state.run?.active) || alreadySame},
+            )),
+          h("p", {className: "small muted"},
+            "Aligns the storyboard canvas to the selected video scene's resolution (nearest 32px grid). Scenes made at the old size will need preparing or generating again."));
+      })() : null;
       return [
         panelHead("Storyboard settings"),
         state.board.settings && h("div", {className: "settings-card"},
           h("span", {className: "settings-card-title"}, "MiniMax H3 Generation Profile"),
           h("p", {className: "small mono muted"}, state.board.settings)),
+        resolutionCard,
         h("div", {className: "settings-card"},
           h("span", {className: "settings-card-title"}, "Post-generation automation"),
           ...settingToggle(

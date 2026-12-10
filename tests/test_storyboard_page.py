@@ -1677,3 +1677,47 @@ class StoryboardPageTests(unittest.TestCase):
             )
         self.assertEqual(res.status_code, 200, res.text)
         self.assertTrue(callable(captured_reports[0]))
+
+    def test_match_video_resolution_updates_storyboard_canvas_and_marks_stale(self):
+        from tests.test_storyboard_media import make_video
+
+        created = self.create("Generated scene.")
+        board_id = created["id"]
+        gen_scene_id = created["scenes"][0]["id"]
+        url = f"{API}/boards/{board_id}"
+
+        # Generate the first scene so we can verify resolution change still works and marks it out of date.
+        self.assertEqual(
+            self.client.post(f"{url}/generate", json={"action": "scene", "scene_id": gen_scene_id}).status_code,
+            200,
+        )
+        self.assertIsNone(self.wait_for_run(created)["error"])
+
+        # Add a Media scene; before uploading a video, match-resolution refuses cleanly.
+        media_scene_id = self.client.post(f"{url}/scenes", json={"kind": "media"}).json()["scene_id"]
+        no_vid = self.client.post(f"{url}/scenes/{media_scene_id}/match-resolution")
+        self.assertEqual(no_vid.status_code, 400)
+        self.assertIn("Choose a video first", no_vid.json()["error"])
+
+        # Non-media scene refuses cleanly.
+        non_media = self.client.post(f"{url}/scenes/{gen_scene_id}/match-resolution")
+        self.assertEqual(non_media.status_code, 400)
+
+        # Upload a 1280x720 video -> nearest 32px grid is 1280x704 (round(22.5) * 32).
+        clip_path = make_video(self.root / "hd_clip.mp4", width=1280, height=720, seconds=3.2, audio=True, rate=24)
+        up = self.client.post(
+            f"{url}/scenes/{media_scene_id}/video",
+            files={"file": ("hd_clip.mp4", clip_path.read_bytes(), "video/mp4")},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+        media_payload = next(s for s in up.json()["scenes"] if s["id"] == media_scene_id)
+        self.assertEqual(media_payload["video"]["grid_size"], [1280, 704])
+
+        matched = self.client.post(f"{url}/scenes/{media_scene_id}/match-resolution")
+        self.assertEqual(matched.status_code, 200, matched.text)
+        data = matched.json()
+        self.assertIn("1280×704", data["settings"])
+        media_after = next(s for s in data["scenes"] if s["id"] == media_scene_id)
+        self.assertEqual(media_after["video"]["canvas"], [1280, 704])
+        gen_after = next(s for s in data["scenes"] if s["id"] == gen_scene_id)
+        self.assertEqual(gen_after["state"], "outdated")

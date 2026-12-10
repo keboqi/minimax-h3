@@ -251,6 +251,8 @@ def _video(storyboard_id, board, index) -> dict[str, Any] | None:
         item["clip"] = {**_media(storyboard_id, scene["video"]), "poster": poster_url(scene["video"]),
                         "width": info.get("width"), "height": info.get("height"),
                         "seconds": info.get("seconds"), "audio": bool(info.get("audio"))}
+        if info.get("width") and info.get("height"):
+            item["grid_size"] = [sb.model.on_grid(info["width"]), sb.model.on_grid(info["height"])]
         item["stills"] = {"first": still_url(storyboard_id, scene, "first"),
                           "last": still_url(storyboard_id, scene, "last")}
     return item
