@@ -57,7 +57,9 @@ class ModalImageSetupTests(unittest.TestCase):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         expected = {
             "RTX-PRO-6000": "default",
+            "A100-40GB": "a100",
             "A100-80GB": "a100",
+            "A100": "a100",
             "H100": "h100",
             "H200": "h200",
             "B200": "b200",
@@ -66,7 +68,9 @@ class ModalImageSetupTests(unittest.TestCase):
         self.assertEqual(self.namespace["GPU_PROFILES"], expected)
         for gpu_arg, expected_profile in (
             ("rtx-pro-6000", "default"),
+            ("a100-40gb", "a100"),
             ("a100-80gb", "a100"),
+            ("a100", "a100"),
             ("h100", "h100"),
             ("h200", "h200"),
             ("b200", "b200"),

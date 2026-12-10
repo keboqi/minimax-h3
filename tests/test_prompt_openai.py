@@ -272,6 +272,36 @@ class RemotePromptOpenAITests(unittest.TestCase):
             "moss_image.openai_model": "my-model",  # typed models survive a reload
         })
 
+    def test_global_openai_endpoint_uses_server_api_key(self) -> None:
+        from h3_app.llm import config as llm_config
+        from h3_app.prompt_writers import common as writer_common
+
+        global_cfg = llm_config.LLMGlobalSettings(
+            provider=llm_config.PROVIDER_OPENAI,
+            openai_model="custom-router-model",
+            openai_base_url="https://router.example/v1",
+        )
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "server-openai-key", "OPENAI_BASE_URL": "https://router.example/v1"}),
+            patch.object(writer_common, "load_llm_settings", return_value=global_cfg),
+            patch.object(writer_common.openai_compatible, "complete", return_value="Enhanced prompt") as complete,
+        ):
+            enhanced, status = writer_common.write_prompt(
+                prompt="A quiet street at dusk",
+                model="ignored",
+                temporary_api_key="",
+                target="FLUX 3",
+                system_path=Path("prompts/prompt_flux3_t2i.txt"),
+                media_values=(),
+                context="",
+                backend="System",
+            )
+        self.assertEqual(enhanced, "Enhanced prompt")
+        self.assertIn("Enhanced FLUX 3 prompt", status)
+        self.assertEqual(complete.call_args.args[0], "server-openai-key")
+        self.assertEqual(complete.call_args.args[1], "custom-router-model")
+        self.assertEqual(complete.call_args.args[4], "https://router.example/v1")
+
 
 if __name__ == "__main__":
     unittest.main()

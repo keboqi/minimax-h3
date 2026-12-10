@@ -225,7 +225,7 @@ class ColabLauncherTests(unittest.TestCase):
             chosen = subprocess.run([str(bash), launcher.as_posix()], env=dict(env, H3_DRAMA3_SGLANG_CHECKPOINT="int4"),
                                     capture_output=True, text=True, check=True)
             self.assertEqual(chosen.stdout.splitlines()[-1], "int4")
-            for gpu in ("NVIDIA A100-SXM4-80GB, 81920", "NVIDIA A100 80GB PCIe, 81159"):
+            for gpu in ("NVIDIA A100-SXM4-40GB, 40960", "NVIDIA A100-SXM4-80GB, 81920", "NVIDIA A100 80GB PCIe, 81159"):
                 fallback = subprocess.run([str(bash), launcher.as_posix()], env=dict(env, TEST_GPU=gpu),
                                           capture_output=True, text=True, check=True)
                 self.assertEqual(fallback.stdout.splitlines()[-1], "int4")
@@ -249,7 +249,7 @@ class ColabLauncherTests(unittest.TestCase):
             self.assertNotEqual(old_driver.returncode, 0)
             self.assertIn("driver 580", old_driver.stderr)
             self.assertEqual(old_driver.stdout, "")
-            for gpu in ("", "NVIDIA T4, 15360", "NVIDIA A100-SXM4-40GB, 40960",
+            for gpu in ("", "NVIDIA T4, 15360",
                         "NVIDIA GH200, 97887", "RTX PRO 6000, 97887\nRTX PRO 6000, 97887"):
                 failed = subprocess.run([str(bash), launcher.as_posix()], env=dict(env, TEST_GPU=gpu),
                                         capture_output=True, text=True)

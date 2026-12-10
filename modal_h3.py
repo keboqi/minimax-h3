@@ -106,7 +106,7 @@ UI_PORT = 7860
 APP = os.getenv("H3_MODAL_APP_NAME", "minimax-h3")
 VOL = os.getenv("H3_MODAL_VOLUME", "minimax-h3-data")
 GPU = os.getenv("H3_MODAL_GPU", "RTX-PRO-6000").strip().upper()
-GPU_PROFILES = {"RTX-PRO-6000": "default", "A100-80GB": "a100", "H100": "h100", "H200": "h200", "B200": "b200", "B300": "b300"}
+GPU_PROFILES = {"RTX-PRO-6000": "default", "A100-40GB": "a100", "A100-80GB": "a100", "A100": "a100", "H100": "h100", "H200": "h200", "B200": "b200", "B300": "b300"}
 if GPU not in GPU_PROFILES:
     raise ValueError(f"H3_MODAL_GPU must be one of {', '.join(GPU_PROFILES)}")
 MIN_CONTAINERS = int(os.getenv("H3_MODAL_MIN_CONTAINERS", "0"))

@@ -213,7 +213,7 @@ def detect_profile(*, colab: bool = False) -> str:
         name, _, memory = rows[0].partition(",")
         if re.search(r"\bA100\b", name.upper()):
             try:
-                enough_memory = int(memory.strip().split()[0]) >= 75000
+                enough_memory = int(memory.strip().split()[0]) >= 38000
             except (ValueError, IndexError):
                 enough_memory = False
             if enough_memory or not colab:
@@ -223,7 +223,7 @@ def detect_profile(*, colab: bool = False) -> str:
         elif "RTX PRO 6000" in name.upper():
             return "default"
     if colab:
-        raise ValueError("The Studio needs RTX PRO 6000, A100 80 GB, H100, H200, B200 or B300. Select a supported GPU or use Workshop.")
+        raise ValueError("The Studio needs RTX PRO 6000, A100 (40 GB or 80 GB), H100, H200, B200 or B300. Select a supported GPU or use Workshop.")
     return "default"
 
 

@@ -212,11 +212,14 @@ def _enhance_h3_prompt_with_openai(
     *,
     runtime: RuntimeConfig,
     continuation_media: Path | None = None,
+    allow_server_key_for_url: bool = False,
 ) -> tuple[str, str]:
     """Generate or enhance an H3 prompt through an OpenAI-compatible chat API."""
     try:
         openai_model = openai_compatible.model(openai_model)
-        key = openai_compatible.api_key(temporary_api_key, openai_base_url)
+        key = openai_compatible.api_key(
+            temporary_api_key, openai_base_url, allow_server_key_for_url=allow_server_key_for_url
+        )
         system_prompt, media, request_text = _prepare_h3_hosted_request(
             prompt=prompt,
             mode=mode,
@@ -459,7 +462,8 @@ def enhance_h3_prompt(
 ) -> tuple[str, str]:
     """Dispatch H3 prompt enhancement to the selected prompt-writer backend."""
     original_prompt = str(prompt or "")
-    if is_global_backend(backend):
+    using_global = is_global_backend(backend)
+    if using_global:
         global_cfg = load_llm_settings()
         if global_cfg.provider == PROVIDER_BASALT:
             backend = "Local (Basalt)"
@@ -580,6 +584,7 @@ def enhance_h3_prompt(
                 image_frames,
                 runtime=runtime,
                 continuation_media=continuation_media,
+                allow_server_key_for_url=using_global,
             )
         )
     if backend == "OpenAI-compatible":
@@ -614,6 +619,7 @@ def enhance_h3_prompt(
                 openai_base_url,
                 runtime=runtime,
                 continuation_media=continuation_media,
+                allow_server_key_for_url=using_global,
             )
         )
     if backend != "Local MiniMax-H3 8B":

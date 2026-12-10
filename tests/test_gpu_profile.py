@@ -36,7 +36,7 @@ class GpuProfileTests(unittest.TestCase):
         for gpu, supported, a100, datacenter in (
             ('NVIDIA A100-SXM4-80GB, 81920 MiB, 580.126.16', True, True, ''),
             ('NVIDIA A100 80GB PCIe, 81159 MiB, 580.126.16', True, True, ''),
-            ('NVIDIA A100-SXM4-40GB, 40960 MiB, 580.126.16', False, False, ''),
+            ('NVIDIA A100-SXM4-40GB, 40960 MiB, 580.126.16', True, True, ''),
             ('NVIDIA RTX PRO 6000, 97887 MiB, 580.126.16', True, False, ''),
             ('NVIDIA H100 80GB HBM3, 81559 MiB, 580.126.16', True, False, 'H100'),
             ('NVIDIA H200 NVL, 143771 MiB, 580.126.16', True, False, 'H200'),
@@ -77,7 +77,7 @@ class GpuProfileTests(unittest.TestCase):
             self.assertEqual(h3_gpu.detect_profile(), "default")
 
     def test_colab_detection_rejects_small_unknown_missing_and_multiple_gpus(self):
-        for gpu in ("", "NVIDIA T4, 15360", "NVIDIA A100-SXM4-40GB, 40960",
+        for gpu in ("", "NVIDIA T4, 15360",
                     "NVIDIA A100, unknown", "NVIDIA RTX A1000, 81920",
                     "NVIDIA GH200, 97887", "NVIDIA GB200, 192000", "NVIDIA GB300, 294912",
                     "NVIDIA A100, 81920\nNVIDIA A100, 81920",
@@ -85,7 +85,8 @@ class GpuProfileTests(unittest.TestCase):
             with patch.object(subprocess, "check_output", return_value=gpu):
                 with self.assertRaisesRegex(ValueError, 'Studio needs'):
                     h3_gpu.detect_profile(colab=True)
-        for gpu, profile in (("NVIDIA A100-SXM4-80GB, 81920", "a100"),
+        for gpu, profile in (("NVIDIA A100-SXM4-40GB, 40960", "a100"),
+                             ("NVIDIA A100-SXM4-80GB, 81920", "a100"),
                              ("NVIDIA A100 80GB PCIe, 81159", "a100"),
                              ("NVIDIA H100 80GB HBM3, 81559", "h100"),
                              ("NVIDIA H100 PCIe, 81559", "h100"),

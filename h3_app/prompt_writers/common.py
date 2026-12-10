@@ -210,7 +210,8 @@ def write_prompt(
     the request in its own format, such as FLUX 3's TARGET CANVAS line; any
     non-empty ``context`` (e.g. validation retry feedback) is appended cleanly.
     """
-    if is_global_backend(backend):
+    using_global = is_global_backend(backend)
+    if using_global:
         global_cfg = load_llm_settings()
         if global_cfg.provider == PROVIDER_BASALT:
             backend = "Local (Basalt)"
@@ -249,6 +250,7 @@ def write_prompt(
             temperature=temperature,
             json_output=json_output,
             system_prompt_override=system_prompt_override,
+            allow_server_key_for_url=using_global,
         )
     if backend != "Gemini":
         return str(prompt or ""), f"Prompt enhancement failed: unsupported backend {backend!r}."
@@ -314,11 +316,14 @@ def write_prompt_openai(
     temperature: float | None = None,
     json_output: bool = False,
     system_prompt_override: str | None = None,
+    allow_server_key_for_url: bool = False,
 ) -> tuple[str, str]:
     """Use the OpenAI-compatible endpoint with a target-specific prompt and images."""
     try:
         model = openai_compatible.model(model)
-        key = openai_compatible.api_key(temporary_api_key, temporary_url)
+        key = openai_compatible.api_key(
+            temporary_api_key, temporary_url, allow_server_key_for_url=allow_server_key_for_url
+        )
         system_prompt = (
             system_prompt_override.strip()
             if system_prompt_override is not None
