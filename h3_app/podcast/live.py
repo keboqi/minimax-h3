@@ -1246,8 +1246,10 @@ class LiveSimulatorRunner:
             timeout=90.0,
             label_prefix="live",
         )
-        if self.config.backend == "amphion_live" and not self._pace_realtime:
-            open_kwargs["step_pace_s"] = 0.0
+        if self.config.backend == "amphion_live":
+            open_kwargs["pace_realtime"] = bool(self._pace_realtime)
+            if not self._pace_realtime:
+                open_kwargs["step_pace_s"] = 0.0
 
         # When a multi-session backend has >= 4 session slots configured (parallel_scenes >= 2), pre-warm the
         # replacement pair BEFORE closing the old pair to eliminate 1–4 s MP3 starvation on swaps.

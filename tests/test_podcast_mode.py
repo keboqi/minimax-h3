@@ -5677,6 +5677,26 @@ class AmphionLiveBackendTests(unittest.TestCase):
         self.assertGreater(float(np.sqrt(np.mean(np.concatenate([tick0.frame_a, tick1.frame_a, tick2.frame_a]) ** 2))), 0.02)
         self.assertEqual(ws_a.sent_json[-1]["type"], "session.end")
 
+        # Offline fast mode paces faster than 1x realtime (0.1333s) and adapts to server stats/backlog.
+        fast_pair = amphion_serving.AmphionDuplexPair(
+            mock.MagicMock(stats_snapshot=lambda: (0, 18.0)),
+            mock.MagicMock(stats_snapshot=lambda: (0, 20.0)),
+            pace_realtime=False,
+        )
+        self.assertLess(fast_pair._adaptive_step_delay_s(), 0.05)
+        busy_pair = amphion_serving.AmphionDuplexPair(
+            mock.MagicMock(stats_snapshot=lambda: (4, 20.0)),
+            mock.MagicMock(stats_snapshot=lambda: (0, 18.0)),
+            pace_realtime=False,
+        )
+        self.assertGreater(busy_pair._adaptive_step_delay_s(), fast_pair._adaptive_step_delay_s())
+        rt_pair = amphion_serving.AmphionDuplexPair(
+            mock.MagicMock(stats_snapshot=lambda: (0, 18.0)),
+            mock.MagicMock(stats_snapshot=lambda: (0, 18.0)),
+            pace_realtime=True,
+        )
+        self.assertAlmostEqual(rt_pair._adaptive_step_delay_s(), schema.FRAME_SAMPLES / float(schema.SAMPLE_RATE_NATIVE), places=4)
+
     def test_managed_amphion_server_command_health_and_switching_from_haru(self) -> None:
         from h3_app.podcast import amphion_serving
 

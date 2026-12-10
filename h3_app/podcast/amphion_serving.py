@@ -777,8 +777,45 @@ class _AmphionSessionStream:
         with self._lock:
             return self._buffered_samples > 0 or bool(self._text_parts) or self._speaking
 
+    def is_speaking_and_starved(self, min_samples: int = FRAME_SAMPLES) -> bool:
+        with self._lock:
+            return self._speaking and self._buffered_samples < min_samples and not self._closed
+
+    def stats_snapshot(self) -> tuple[int, float]:
+        """Return ``(backlog_frames, frame_ms_p50)`` from the latest server ``stats`` event."""
+        with self._lock:
+            st = self._last_stats
+        if not st:
+            return 0, 0.0
+        try:
+            backlog = max(0, int(st.get("backlog_frames") or 0))
+        except (TypeError, ValueError):
+            backlog = 0
+        try:
+            f_ms = max(0.0, float(st.get("frame_ms_p50") or 0.0))
+        except (TypeError, ValueError):
+            f_ms = 0.0
+        return backlog, f_ms
+
     def wait_activity(self, timeout_s: float) -> bool:
+        self._ready_event.clear()
+        if self.has_activity():
+            return True
         return self._ready_event.wait(timeout=max(0.0, float(timeout_s)))
+
+    def wait_for_samples_or_done(self, min_samples: int, timeout_s: float) -> bool:
+        """Wait until at least `min_samples` are buffered or the current reply finishes/yields."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            self.raise_if_error()
+            with self._lock:
+                if self._buffered_samples >= min_samples or not self._speaking or self._closed:
+                    return True
+                self._ready_event.clear()
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            self._ready_event.wait(timeout=min(0.04, rem))
 
     def pop_tick(self, n_samples: int = FRAME_SAMPLES) -> tuple[np.ndarray, str, dict[str, Any]]:
         """Pop exact `n_samples` @ 24 kHz (or zeros if silent), accumulated transcript deltas, and metadata."""
@@ -907,14 +944,17 @@ def _wait_session_ready(ws: websocket.WebSocket, *, label: str, timeout: float =
                 pass
 
 
-def _default_step_pace_s() -> float:
+def _default_step_pace_s(*, realtime: bool = True) -> float:
     raw = os.getenv("H3_PODCAST_AMPHION_STEP_PACE_S", "").strip()
     if raw:
         try:
             return max(0.0, min(0.5, float(raw)))
         except ValueError:
             pass
-    return FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
+    if realtime:
+        return FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
+    # Offline chapter rendering runs faster than real-time on GPU, dynamically tuned by server `stats`.
+    return 0.036
 
 
 class AmphionDuplexPair:
@@ -930,13 +970,40 @@ class AmphionDuplexPair:
         *,
         label_prefix: str = "host",
         step_pace_s: float | None = None,
+        pace_realtime: bool = False,
     ) -> None:
         self._stream_a: _AmphionSessionStream | None = stream_a
         self._stream_b: _AmphionSessionStream | None = stream_b
         self._label_prefix = label_prefix
-        self._step_pace_s = _default_step_pace_s() if step_pace_s is None else max(0.0, float(step_pace_s))
+        self._pace_realtime = bool(pace_realtime)
+        self._explicit_pace = step_pace_s is not None or bool(os.getenv("H3_PODCAST_AMPHION_STEP_PACE_S", "").strip())
+        self._step_pace_s = (
+            _default_step_pace_s(realtime=self._pace_realtime)
+            if step_pace_s is None
+            else max(0.0, float(step_pace_s))
+        )
         self._tick_idx = 0
         self._next_step_wall = time.monotonic()
+
+    def _adaptive_step_delay_s(self) -> float:
+        """Compute per-tick pacing in offline fast mode so Thinker & Talker run at GPU speed without backlog stalls."""
+        if self._step_pace_s <= 0.0:
+            return 0.0
+        if self._pace_realtime or self._explicit_pace:
+            return self._step_pace_s
+        assert self._stream_a is not None and self._stream_b is not None
+        bl_a, fms_a = self._stream_a.stats_snapshot()
+        bl_b, fms_b = self._stream_b.stats_snapshot()
+        backlog = max(bl_a, bl_b)
+        frame_ms = max(fms_a, fms_b)
+        # 1 H3 tick (133.3 ms) = 1.667 AmphionLive 80 ms frames; keep Thinker backlog <= 2 so Talker never pauses.
+        if frame_ms > 0.0:
+            base = max(0.022, min(FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE), (frame_ms / 1000.0) * 1.85))
+        else:
+            base = self._step_pace_s
+        if backlog >= 2:
+            base = min(0.25, base + 0.022 * float(backlog - 1))
+        return base
 
     @classmethod
     def open(
@@ -960,6 +1027,7 @@ class AmphionDuplexPair:
         label_prefix: str = "host",
         serialize_prefill: bool = True,
         step_pace_s: float | None = None,
+        pace_realtime: bool = False,
     ) -> tuple["AmphionDuplexPair", Any]:
         from .haru_serving import DuplexTick  # shared tick dataclass
 
@@ -1040,7 +1108,13 @@ class AmphionDuplexPair:
                 input_sr=int(ready_b.get("input_sample_rate") or AMPHION_INPUT_SR),
                 output_sr=int(ready_b.get("output_sample_rate") or AMPHION_OUTPUT_SR),
             )
-            pair = cls(stream_a, stream_b, label_prefix=label_prefix, step_pace_s=step_pace_s)
+            pair = cls(
+                stream_a,
+                stream_b,
+                label_prefix=label_prefix,
+                step_pace_s=step_pace_s,
+                pace_realtime=pace_realtime,
+            )
             try:
                 # Kick off the lead host via `input.text` with `respond=True` so it opens on the first quiet frame.
                 lead_stream = stream_a if speak_first_a else stream_b
@@ -1095,8 +1169,14 @@ class AmphionDuplexPair:
         self._stream_a.send_audio_24k(feed_a, n16)
         self._stream_b.send_audio_24k(feed_b, n16)
 
-        if self._step_pace_s > 0:
-            self._next_step_wall += self._step_pace_s
+        delay_s = self._adaptive_step_delay_s()
+        if delay_s > 0.0:
+            now = time.monotonic()
+            if not self._pace_realtime:
+                # In offline fast mode, pace from current time so Talker patch waits never accumulate debt.
+                self._next_step_wall = now + delay_s
+            else:
+                self._next_step_wall = max(now - delay_s, self._next_step_wall) + delay_s
             while True:
                 check_cancelled()
                 self._stream_a.raise_if_error()
@@ -1104,7 +1184,14 @@ class AmphionDuplexPair:
                 rem = self._next_step_wall - time.monotonic()
                 if rem <= 0:
                     break
-                time.sleep(min(0.05, rem))
+                time.sleep(min(0.03, rem))
+
+            # In offline fast mode, if a host is actively speaking and mid-patch, wait briefly for its
+            # Talker patch to arrive so we don't slice spoken replies with artificial silence gaps.
+            if not self._pace_realtime:
+                for stream in (self._stream_a, self._stream_b):
+                    if stream.is_speaking_and_starved(FRAME_SAMPLES):
+                        stream.wait_for_samples_or_done(FRAME_SAMPLES, timeout_s=0.14)
 
         out_a, txt_a, msg_a = self._stream_a.pop_tick(FRAME_SAMPLES)
         out_b, txt_b, msg_b = self._stream_b.pop_tick(FRAME_SAMPLES)
