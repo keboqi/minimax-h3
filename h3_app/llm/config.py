@@ -320,6 +320,13 @@ def load_llm_settings(store=None) -> LLMGlobalSettings:
     payload = _read_store_payload(store)
     if not payload:
         return defaults
+    saved_openai_model = str(payload.get("openai_model") or "").strip()
+    if not saved_openai_model or (
+        saved_openai_model == DEFAULT_OPENAI_PROMPT_MODEL and defaults.openai_model != DEFAULT_OPENAI_PROMPT_MODEL
+    ):
+        openai_model = defaults.openai_model
+    else:
+        openai_model = saved_openai_model
     return LLMGlobalSettings(
         provider=normalize_provider(payload.get("provider"), default=defaults.provider),
         gemini_model=_normalize_gemini_model(payload.get("gemini_model") or defaults.gemini_model),
@@ -343,10 +350,8 @@ def load_llm_settings(store=None) -> LLMGlobalSettings:
             maximum=1048576,
         ),
         basalt_reasoning=_normalize_reasoning(payload.get("basalt_reasoning") or defaults.basalt_reasoning),
-        openai_model=str(payload.get("openai_model") or defaults.openai_model).strip() or DEFAULT_OPENAI_PROMPT_MODEL,
-        openai_base_url=str(
-            payload["openai_base_url"] if "openai_base_url" in payload else defaults.openai_base_url
-        ).strip(),
+        openai_model=openai_model,
+        openai_base_url=str(payload.get("openai_base_url") or defaults.openai_base_url).strip(),
     )
 
 

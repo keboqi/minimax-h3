@@ -17,6 +17,7 @@ class ColabSecretsTests(unittest.TestCase):
         "GEMINI_API_KEY",
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
+        "OPENAI_MODEL",
         "GPT_IMAGE_API_URL",
         "GPT_IMAGE_API_FAILBACK_URL",
         "GPT_IMAGE_API_KEY",
@@ -70,7 +71,7 @@ class ColabSecretsTests(unittest.TestCase):
                 self.assertNotIn("stale-private-value", output)
 
     def test_optional_missing_secrets_do_not_block_available_token(self):
-        self.get.side_effect = ["hf-private-value", None, "", "  ", "", None, "  ", "", "", ""]
+        self.get.side_effect = ["hf-private-value", None, "", "  ", "", "", None, "  ", "", "", ""]
         with patch.dict(os.environ, {}, clear=True):
             output = self.run_cell()
             self.assertEqual(dict(os.environ), {"HF_TOKEN": "hf-private-value"})

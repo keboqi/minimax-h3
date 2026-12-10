@@ -130,6 +130,26 @@ def test_global_llm_config_defaults_persistence_and_session_openai_key(
     reloaded = llm_config.load_llm_settings()
     assert reloaded == saved
 
+    # Persisted default placeholder model and empty base URL fall back to env vars.
+    monkeypatch.setenv("OPENAI_MODEL", "env-openai-model")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://env.example/v1")
+    from_env = llm_config.load_llm_settings()
+    assert from_env.openai_model == "env-openai-model"
+    assert from_env.openai_base_url == "https://env.example/v1"
+
+    # Explicit non-default saved OpenAI settings still take precedence over env vars.
+    custom_saved = llm_config.save_llm_settings(
+        llm_config.LLMGlobalSettings(
+            provider=llm_config.PROVIDER_OPENAI,
+            openai_model="explicit-saved-model",
+            openai_base_url="https://saved.example/v1",
+        )
+    )
+    reloaded_custom = llm_config.load_llm_settings()
+    assert reloaded_custom == custom_saved
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
     # Session OpenAI key stays in memory, masked, and isolated by owner.
     llm_config.set_session_openai_key("alice", "sk-test-1234567890")
     status = llm_config.session_openai_key_status("alice")
