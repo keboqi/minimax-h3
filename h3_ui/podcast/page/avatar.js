@@ -32,6 +32,38 @@ window.H3PodcastAvatar = (() => {
     });
   }
 
+  function downscaleImage(img, scale) {
+    if (scale >= 0.99 || !img.naturalWidth || !img.naturalHeight) return img;
+    const nw = Math.max(1, Math.round(img.naturalWidth * scale));
+    const nh = Math.max(1, Math.round(img.naturalHeight * scale));
+    const c = document.createElement("canvas");
+    c.width = nw;
+    c.height = nh;
+    const g = c.getContext("2d");
+    g.imageSmoothingEnabled = true;
+    g.imageSmoothingQuality = "high";
+    g.drawImage(img, 0, 0, nw, nh);
+    return c;
+  }
+
+  async function loadImagesLimited(entries, textures, texScale, concurrency = 4) {
+    let idx = 0;
+    const worker = async () => {
+      while (idx < entries.length) {
+        const cur = entries[idx++];
+        if (!cur || textures.has(cur.rel)) continue;
+        try {
+          const img = await loadImage(cur.url);
+          textures.set(cur.rel, downscaleImage(img, texScale));
+        } catch {
+          /* ignore optional texture load errors */
+        }
+      }
+    };
+    const count = Math.min(concurrency, entries.length);
+    await Promise.all(Array.from({ length: count }, worker));
+  }
+
   async function loadPuppet(avatarId, apiBase = "/podcast/api") {
     const id = String(avatarId || "").trim();
     if (!id) return null;
@@ -45,23 +77,34 @@ window.H3PodcastAvatar = (() => {
         throw new Error(err.detail || `Could not load avatar ${id} (${res.status})`);
       }
       const model = await res.json();
-      const texPaths = new Set();
+      const cw = Number(model.canvas?.[0] || 1024);
+      // Downscale 1024x1536 textures once to ~0.5x for 4x faster real-time Canvas2D rendering in 250px slots.
+      const texScale = cw > 640 ? 0.5 : 1.0;
+      const corePaths = new Set();
+      const exprPaths = new Set();
       for (const layer of model.layers || []) {
+        const targetSet = layer.expression ? exprPaths : corePaths;
         for (const k of ["texture", "mask", "talk", "brow_tex"]) {
-          if (layer[k]) texPaths.add(layer[k]);
+          if (layer[k]) targetSet.add(layer[k]);
         }
         if (Array.isArray(layer.frames)) {
-          for (const f of layer.frames) if (f) texPaths.add(f);
+          for (const f of layer.frames) if (f) targetSet.add(f);
         }
       }
+      const toEntry = (rel) => ({
+        rel,
+        url: `${apiBase}/avatars/${enc}/tex/${rel.split("/").map(encodeURIComponent).join("/")}`,
+      });
       const textures = new Map();
-      await Promise.all(
-        Array.from(texPaths).map(async (rel) => {
-          const url = `${apiBase}/avatars/${enc}/tex/${rel.split("/").map(encodeURIComponent).join("/")}`;
-          const img = await loadImage(url);
-          textures.set(rel, img);
-        }),
-      );
+      // Load core body/face/eye/mouth layers first with max 3 concurrent requests so audio stem streams never starve.
+      await loadImagesLimited(Array.from(corePaths).map(toEntry), textures, texScale, 3);
+      // Lazy-load expression overlays in the background at low concurrency (2 at a time).
+      const bgExpr = Array.from(exprPaths).filter((p) => !corePaths.has(p)).map(toEntry);
+      if (bgExpr.length) {
+        setTimeout(() => {
+          loadImagesLimited(bgExpr, textures, texScale, 2).catch(() => {});
+        }, 400);
+      }
       return { id, model, textures };
     })();
 
@@ -411,6 +454,19 @@ window.H3PodcastAvatar = (() => {
       this.puppet = null;
       this.flipX = false;
       this.scale = 1.0;
+      this._cssW = 0;
+      this._cssH = 0;
+      if (typeof ResizeObserver !== "undefined") {
+        this._ro = new ResizeObserver((entries) => {
+          for (const e of entries) {
+            if (e.contentRect.width > 0 && e.contentRect.height > 0) {
+              this._cssW = e.contentRect.width;
+              this._cssH = e.contentRect.height;
+            }
+          }
+        });
+        this._ro.observe(canvas);
+      }
     }
 
     setPuppet(puppet, { flipX = false, scale = 1.0 } = {}) {
@@ -420,10 +476,11 @@ window.H3PodcastAvatar = (() => {
     }
 
     _syncSize() {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const rect = this.canvas.getBoundingClientRect();
-      const w = Math.max(120, Math.round((rect.width || 240) * dpr));
-      const h = Math.max(120, Math.round((rect.height || 240) * dpr));
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const cw = this._cssW || this.canvas.clientWidth || 240;
+      const ch = this._cssH || this.canvas.clientHeight || 240;
+      const w = Math.max(120, Math.round(cw * dpr));
+      const h = Math.max(120, Math.round(ch * dpr));
       if (this.canvas.width !== w || this.canvas.height !== h) {
         this.canvas.width = w;
         this.canvas.height = h;
@@ -500,11 +557,18 @@ window.H3PodcastAvatar = (() => {
       const chest = anchors.chest || { cx: cw * 0.5, cy: ch * 0.72, rx: cw * 0.25, ry: ch * 0.14 };
       const isChibi = (model.profile?.id || "").includes("chibi");
 
-      // Portrait crop framing: show upper bust cleanly (full body for chibi)
-      const viewH = isChibi ? ch * 0.98 : ch * 0.68;
-      const baseScale = Math.max(w / cw, h / viewH) * this.scale;
+      // Portrait bust framing: fit head + mouth + shoulders cleanly inside any aspect-ratio slot.
+      const topY = Math.max(0, Number(anchors.top_y || 0));
+      const cropBottom = isChibi
+        ? ch
+        : Math.min(ch, Math.max(neckY + head.ry * 1.95, ch * 0.72));
+      const viewH = Math.max(1, cropBottom - topY);
+      const baseScale = Math.min((w * 0.94) / cw, (h * 0.96) / viewH) * this.scale;
       const drawW = cw * baseScale;
-      const topPad = isChibi ? (h - ch * baseScale) * 0.5 : Math.min(0, -Number(anchors.top_y || 0) * baseScale + h * 0.02);
+      // Anchor bust cleanly to the bottom edge with ~4% headroom above top_y.
+      const topPad = isChibi
+        ? (h - ch * baseScale) * 0.5
+        : (h - cropBottom * baseScale);
 
       const p = rigState.params;
       const radX = (p.angleX * Math.PI) / 180;
@@ -879,16 +943,23 @@ window.H3PodcastAvatar = (() => {
       stage._lastProvider = inputProvider;
       if (stage._raf) return;
       stage._lastPerf = performance.now();
+      let lastDrawAt = 0;
       const frame = (now) => {
         stage._raf = requestAnimationFrame(frame);
-        const dt = clamp((now - stage._lastPerf) / 1000, 0.001, 0.08);
-        stage._lastPerf = now;
-        stage._idleClock += dt;
 
         // Skip rendering if canvases are hidden (saves CPU/GPU on inactive tabs)
         if (!canvasA.offsetParent && !canvasB.offsetParent) return;
 
         const info = typeof stage._lastProvider === "function" ? (stage._lastProvider() || {}) : {};
+        const isActive = Boolean((info.mode === "live" && info.active) || (info.mode === "offline" && info.playing));
+        // Render at 30 fps during playback (matches 30 Hz lip-sync) and 15 fps while idle to keep playback snappy.
+        const minIntervalMs = isActive ? 32 : 66;
+        if (now - lastDrawAt < minIntervalMs) return;
+        lastDrawAt = now;
+
+        const dt = clamp((now - stage._lastPerf) / 1000, 0.001, 0.1);
+        stage._lastPerf = now;
+        stage._idleClock += dt;
         let inA = { mouthOpen: 0, vowel: 0 };
         let inB = { mouthOpen: 0, vowel: 0 };
         let clockSec = stage._idleClock;

@@ -71,16 +71,17 @@ class PodcastPageServices:
     interrupt: Callable[..., str] | None = None
     music_handlers: Any = None
     yue2_handlers: Any = None
+    generation_services: Callable[[], Any] | None = None
 
     @classmethod
     def from_bootstrap(cls, app_services, engine_handlers: dict[str, Any] | None = None) -> "PodcastPageServices":
         runtime_fn = app_services.engine_deps.runtime_config
         dub_services = getattr(getattr(app_services, "dubbing_actions", None), "services", None)
         free_gpu_fn = getattr(dub_services, "free_gpu", None) or (lambda: None)
+        gen_services_fn = getattr(app_services.engine_deps, "generation_services", None)
 
         def _hf_token() -> str | None:
-            gen_fn = app_services.engine_deps.generation_services
-            gen = gen_fn() if callable(gen_fn) else None
+            gen = gen_services_fn() if callable(gen_services_fn) else None
             tok = getattr(gen, "hf_token", None)
             if callable(tok):
                 resolved = tok()
@@ -100,6 +101,7 @@ class PodcastPageServices:
             interrupt=app_services.interrupt,
             music_handlers=handlers.get("music"),
             yue2_handlers=handlers.get("yue2"),
+            generation_services=gen_services_fn,
         )
 
 
@@ -2024,9 +2026,13 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     install_avatar_routes(
         app,
         api=API,
+        services=services,
         store=store,
         avatar_store=avatar_store,
         project_payload=project_payload,
+        launch_job=launch_job,
+        set_run_progress=_set_run_progress,
+        public_run=_public_run,
     )
 
     # --- Live Conversation Simulator Routes ---

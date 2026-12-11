@@ -1,17 +1,21 @@
-"""Virtual Host (`.bcpuppet`) preset, upload, texture serving, and offline lip-sync track routes."""
+"""Virtual Host (`.bcpuppet`) preset, upload, AI creation (Ideogram 4.6 Dev), texture serving, and lip-sync routes."""
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from pathlib import Path
+import tempfile
+from typing import Any, Callable, Iterator
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import Response
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse, Response
 
 from h3_app.errors import H3Error
+from h3_app.podcast import avatar_creator as podcast_avatar_creator
 from h3_app.podcast import avatars as podcast_avatars
 from h3_app.podcast import schema as podcast_schema
+from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 
-from ..page_routes import file_response, owner_of
+from ..page_routes import PageRun, file_response, owner_of, session_of
 from ..page_runs import guarded
 
 
@@ -22,13 +26,208 @@ def install_avatar_routes(
     store: Callable[[], podcast_schema.PodcastStore],
     avatar_store: Callable[[], podcast_avatars.PodcastAvatarStore],
     project_payload: Callable[[str, str], dict[str, Any]],
+    services: Any = None,
+    launch_job: Callable[..., PageRun] | None = None,
+    set_run_progress: Callable[..., None] | None = None,
+    public_run: Callable[[PageRun, str], dict[str, Any]] | None = None,
 ) -> None:
-    """Register BaoCut `.bcpuppet` preset catalog, asset serving, custom upload, and offline lip-sync routes."""
+    """Register BaoCut `.bcpuppet` catalog, AI creator (Ideogram 4.6 Dev), upload, and offline lip-sync routes."""
+
+    def _require_ideogram_services() -> Any:
+        if is_cpu_only():
+            raise H3Error(f"AI Virtual Host creation requires Studio GPU (Ideogram 4.6 Dev). {CPU_ONLY_MESSAGE}")
+        gen_fn = getattr(services, "generation_services", None) if services is not None else None
+        gen = gen_fn() if callable(gen_fn) else gen_fn
+        if gen is None:
+            raise H3Error("Image generation services (Ideogram 4.6 Dev) are unavailable in this runtime.")
+        return gen
 
     @app.get(f"{api}/avatars", include_in_schema=False)
     @guarded
     def list_avatars_route():
         return {"avatars": avatar_store().list_presets()}
+
+    @app.get(f"{api}/avatars/create/config", include_in_schema=False)
+    @guarded
+    def avatar_create_config_route():
+        return {
+            "available": not is_cpu_only() and getattr(services, "generation_services", None) is not None,
+            "engine": "Ideogram 4.6 Dev",
+            "base_system_prompt": podcast_avatar_creator.BASE_RIG_SYSTEM_PROMPT,
+            "styles": [
+                {"id": sid, "label": spec["label"], "width": spec["width"], "height": spec["height"]}
+                for sid, spec in podcast_avatar_creator.AVATAR_STYLES.items()
+            ],
+            "expression_presets": [
+                {"id": "none", "label": "Fast · Core only (7 edits)"},
+                {"id": "standard", "label": "Standard · + Smile & Surprised (9 edits)"},
+                {"id": "full", "label": "Full · All 5 expressions (12 edits)"},
+            ],
+        }
+
+    @app.get(f"{api}/avatars/draft/{{draft_id}}/image", include_in_schema=False)
+    @guarded
+    def avatar_draft_image_route(draft_id: str):
+        ddir = podcast_avatar_creator._draft_dir(avatar_store().root, draft_id)
+        base_png = ddir / "base.png"
+        if not base_png.is_file():
+            raise HTTPException(status_code=404, detail="Draft portrait not found")
+        return file_response(base_png, cache="private, max-age=3600", media_type="image/png")
+
+    @app.post(f"{api}/avatars/create/base", include_in_schema=False)
+    @guarded
+    async def create_avatar_base_route(
+        request: Request,
+        prompt: str = Form(""),
+        style: str = Form("anime"),
+        seed: int = Form(-1),
+        steps: int = Form(12),
+        project_id: str = Form(""),
+        reference_image: UploadFile | None = File(None),
+    ):
+        if launch_job is None or public_run is None:
+            raise H3Error("Background job runner is unavailable.")
+        gen_services = _require_ideogram_services()
+        owner = owner_of(request)
+        session = session_of(request)
+        pid = str(project_id or "").strip()
+        proj = store().load(pid) if pid else None
+
+        ref_tmp_path: Path | None = None
+        if reference_image is not None and reference_image.filename:
+            raw_ref = await reference_image.read(20 * 1024 * 1024 + 1)
+            if len(raw_ref) > 20 * 1024 * 1024:
+                raise H3Error("Reference image exceeds the 20 MB limit.")
+            if raw_ref:
+                suffix = Path(reference_image.filename).suffix.lower() or ".png"
+                tmp_file = tempfile.NamedTemporaryFile(prefix="h3_av_ref_", suffix=suffix, delete=False)
+                tmp_file.write(raw_ref)
+                tmp_file.close()
+                ref_tmp_path = Path(tmp_file.name)
+
+        rt = services.runtime()
+        av_root = avatar_store().root
+
+        def _work(active_run: PageRun) -> Iterator[str]:
+            try:
+                if set_run_progress:
+                    set_run_progress(active_run.id, stage="Base Portrait · Ideogram 4.6 Dev", percent=15)
+                yield "Generating front-facing base portrait with Ideogram 4.6 Dev…"
+                draft = podcast_avatar_creator.generate_base_avatar(
+                    avatar_root=av_root,
+                    user_prompt=prompt,
+                    style=style,
+                    reference_image_path=ref_tmp_path,
+                    seed=seed,
+                    steps=steps,
+                    services=gen_services,
+                    runtime=rt,
+                    project=proj,
+                    report=lambda m: set_run_progress(active_run.id, stage=m) if set_run_progress else None,
+                )
+                if set_run_progress:
+                    set_run_progress(active_run.id, stage="Base portrait ready", percent=100)
+                active_run.result = {
+                    "draft": draft,
+                    "preview_url": f"{api}/avatars/draft/{draft['draft_id']}/image",
+                    "status": "Base portrait generated! Review it, then click Auto-Generate Layers & Pack.",
+                }
+                yield active_run.result["status"]
+            finally:
+                if ref_tmp_path is not None:
+                    ref_tmp_path.unlink(missing_ok=True)
+
+        run = launch_job(
+            owner=owner,
+            session=session,
+            project_id=pid or "avatar_creator",
+            kind="avatar_base",
+            family="ideogram4",
+            values=[],
+            status="Generating base portrait with Ideogram 4.6 Dev…",
+            work_gen=_work,
+        )
+        return {"run": public_run(run, pid or "avatar_creator")}
+
+    @app.post(f"{api}/avatars/create/build", include_in_schema=False)
+    @guarded
+    def create_avatar_build_route(request: Request, body: dict = Body(...)):
+        if launch_job is None or public_run is None:
+            raise H3Error("Background job runner is unavailable.")
+        gen_services = _require_ideogram_services()
+        owner = owner_of(request)
+        session = session_of(request)
+        draft_id = str(body.get("draft_id") or "").strip()
+        if not draft_id:
+            raise H3Error("Generate a base portrait first.")
+        name = str(body.get("name") or "AI Host").strip()
+        expression_preset = str(body.get("expression_preset") or "standard").strip().lower()
+        seed = int(body.get("seed") if body.get("seed") is not None else -1)
+        steps = int(body.get("steps") if body.get("steps") is not None else 12)
+        pid = str(body.get("project_id") or "").strip()
+        target_role = str(body.get("role") or "").strip()
+        proj = store().load(pid) if pid else None
+        rt = services.runtime()
+        av_store = avatar_store()
+
+        def _work(active_run: PageRun) -> Iterator[str]:
+            total_steps = 3 + len(podcast_avatar_creator.MOUTH_PROMPTS) + len(
+                podcast_avatar_creator.EXPRESSION_PRESETS.get(expression_preset, podcast_avatar_creator.EXPRESSION_PRESETS["standard"])
+            )
+            step_counter = [0]
+
+            def _report(msg: str) -> None:
+                if msg.startswith("["):
+                    step_counter[0] += 1
+                pct = min(95, int(round((step_counter[0] / max(1, total_steps + 1)) * 100)))
+                if set_run_progress:
+                    set_run_progress(active_run.id, stage=msg, percent=pct)
+
+            yield f"Building .bcpuppet layers ({total_steps} Ideogram 4.6 Dev edits)…"
+            entry = podcast_avatar_creator.build_puppet_from_draft(
+                avatar_store=av_store,
+                draft_id=draft_id,
+                name=name,
+                expression_preset=expression_preset,
+                seed=seed,
+                steps=steps,
+                services=gen_services,
+                runtime=rt,
+                project=proj,
+                report=_report,
+            )
+            res_payload: dict[str, Any] = {
+                "avatar": entry,
+                "avatars": av_store.list_presets(),
+                "status": f"Created & bound virtual host '{entry['name']}'!",
+            }
+            if pid and target_role in {"host_a", "host_b"}:
+                st = store()
+
+                def _bind(p: dict[str, Any]) -> None:
+                    cur_av = dict(p["speakers"][target_role].get("avatar") or podcast_schema.default_avatar(target_role))
+                    cur_av["avatar_id"] = entry["id"]
+                    cur_av["enabled"] = True
+                    p["speakers"][target_role]["avatar"] = cur_av
+
+                st.edit(pid, _bind)
+                res_payload.update(project_payload(owner, pid))
+            if set_run_progress:
+                set_run_progress(active_run.id, stage="Virtual host ready", percent=100)
+            active_run.result = res_payload
+            yield res_payload["status"]
+
+        run = launch_job(
+            owner=owner,
+            session=session,
+            project_id=pid or "avatar_creator",
+            kind="avatar_build",
+            family="ideogram4",
+            values=[],
+            status="Auto-generating virtual host layers with Ideogram 4.6 Dev…",
+            work_gen=_work,
+        )
+        return {"run": public_run(run, pid or "avatar_creator")}
 
     @app.get(f"{api}/avatars/{{avatar_id}}/thumb", include_in_schema=False)
     @guarded
@@ -103,9 +302,14 @@ def install_avatar_routes(
 
     @app.get(f"{api}/project/avatar-tracks", include_in_schema=False)
     @guarded
-    def project_avatar_tracks_route(id: str):
+    def project_avatar_tracks_route(id: str, request: Request):
         st = store()
         proj = st.load(id)
         pdir = st.project_dir(id)
         timeline = podcast_schema.compute_timeline(proj, pdir)
-        return podcast_avatars.build_episode_avatar_tracks(proj, pdir, timeline)
+        payload = podcast_avatars.build_episode_avatar_tracks(proj, pdir, timeline)
+        has_ver = bool(str(request.query_params.get("v") or "").strip())
+        return JSONResponse(
+            content=payload,
+            headers={"Cache-Control": "private, max-age=300" if has_ver else "private, no-cache"},
+        )

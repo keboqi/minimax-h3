@@ -948,6 +948,8 @@
   });
 
   let avatarCatalog = [];
+  let avatarFilter = "all";
+  let avatarCreatorDraft = null;
   let avatarTrackLoadedKey = "";
   let avatarTrackInflightKey = "";
 
@@ -989,14 +991,15 @@
       if ($("mix-avatar-sync-badge")) $("mix-avatar-sync-badge").textContent = "Build 4-Bus Mix for 30 Hz Lip-Sync";
       return;
     }
-    const stamp = state.mixStamp || state.project.updated_at || "";
+    const stamp = state.mixStamp || "";
     const wCount = (state.timeline?.words || []).length;
     const key = `${state.project.project_id}:${stamp}:${wCount}`;
     if (!force && (avatarTrackLoadedKey === key || avatarTrackInflightKey === key)) return;
     avatarTrackInflightKey = key;
     if ($("mix-avatar-sync-badge")) $("mix-avatar-sync-badge").textContent = "Analyzing 30 Hz Lip-Sync…";
     try {
-      const tr = await api.request("GET", projectUrl("/project/avatar-tracks"));
+      const vq = stamp ? `&v=${encodeURIComponent(stamp)}` : "";
+      const tr = await api.request("GET", `${projectUrl("/project/avatar-tracks")}${vq}`);
       if (avatarTrackInflightKey !== key) return;
       mixAvatarStage.setOfflineTrack(tr);
       avatarTrackLoadedKey = key;
@@ -1710,44 +1713,97 @@
     $("card-backchannels").value = (activeCfg.backchannels || []).join(", ");
 
     const avCfg = ensureHostAvatarCfg(activeCfg, state.hostSlot);
-    const avSel = $("card-avatar-select");
-    if (avSel) {
-      const opts = [h("option", { value: "", text: "— None (hide avatar) —" })];
-      const baocutList = avatarCatalog.filter((a) => a.source !== "custom");
-      const customList = avatarCatalog.filter((a) => a.source === "custom");
-      if (customList.length) {
-        opts.push(h("optgroup", { label: "Custom Uploaded (.bcpuppet)" }, ...customList.map((a) =>
-          h("option", { value: a.id, text: `${a.name} (${a.style || "custom"})` }),
-        )));
-      }
-      if (baocutList.length) {
-        opts.push(h("optgroup", { label: "BaoCut Presets (MIT)" }, ...baocutList.map((a) =>
-          h("option", { value: a.id, text: `${a.name}${a.zh ? ` · ${a.zh}` : ""} (${a.style}, ${a.gender})` }),
-        )));
-      } else if (avCfg.avatar_id) {
-        opts.push(h("option", { value: avCfg.avatar_id, text: avCfg.avatar_id }));
-      }
-      avSel.replaceChildren(...opts);
-      avSel.value = avCfg.avatar_id || "";
-    }
     if ($("card-avatar-enabled")) $("card-avatar-enabled").checked = avCfg.enabled !== false;
     if ($("card-avatar-flip")) $("card-avatar-flip").checked = Boolean(avCfg.flip_x);
-    const thumbEl = $("card-avatar-thumb");
-    const lookEl = $("card-avatar-look");
     const avMeta = avatarCatalog.find((a) => a.id === avCfg.avatar_id);
-    if (thumbEl) {
-      if (avCfg.avatar_id) {
-        thumbEl.src = `/podcast/api/avatars/${encodeURIComponent(avCfg.avatar_id)}/thumb`;
-        thumbEl.hidden = false;
-      } else {
-        thumbEl.removeAttribute("src");
-        thumbEl.hidden = true;
-      }
+    if ($("card-avatar-selected-label")) {
+      $("card-avatar-selected-label").textContent = avMeta
+        ? `Selected: ${avMeta.name}${avMeta.zh ? ` · ${avMeta.zh}` : ""}`
+        : (avCfg.avatar_id ? `Selected: ${avCfg.avatar_id}` : "Selected: None");
     }
+    const avFiltersEl = $("card-avatar-filters");
+    if (avFiltersEl) {
+      const hasCustom = avatarCatalog.some((a) => a.source === "custom");
+      const filterDefs = [
+        ["all", "All"],
+        ["anime", "Anime"],
+        ["chibi", "Chibi"],
+        ...(hasCustom ? [["custom", "Custom"]] : []),
+      ];
+      if (!filterDefs.some(([k]) => k === avatarFilter)) avatarFilter = "all";
+      avFiltersEl.replaceChildren(...filterDefs.map(([key, label]) =>
+        h("button", {
+          type: "button",
+          class: "btn btn-xs",
+          "aria-pressed": String(avatarFilter === key),
+          text: label,
+          onclick: () => { avatarFilter = key; renderStep2Speakers(); },
+        }),
+      ));
+    }
+    const avGallery = $("card-avatar-gallery");
+    if (avGallery) {
+      const selectAvatarId = guard(async (nextId) => {
+        if (!state.project) return;
+        const cfg = state.project.speakers[state.hostSlot];
+        const cur = ensureHostAvatarCfg(cfg, state.hostSlot);
+        cur.avatar_id = nextId || "";
+        if (nextId) cur.enabled = true;
+        renderStep2Speakers();
+        syncAvatarStages();
+        await persistProject({ speakers: { [state.hostSlot]: { avatar: cur } } });
+      });
+      const filteredAvs = avatarCatalog.filter((a) => {
+        if (avatarFilter === "all") return true;
+        if (avatarFilter === "custom") return a.source === "custom";
+        return a.style === avatarFilter;
+      });
+      const cards = [
+        h("button", {
+          type: "button",
+          role: "option",
+          "aria-selected": String(!avCfg.avatar_id),
+          class: `avatar-card ${!avCfg.avatar_id ? "is-selected" : ""}`,
+          title: "Hide virtual host for this speaker",
+          onclick: () => selectAvatarId(""),
+        },
+          h("div", { class: "avatar-card-none", text: "None" }),
+          h("div", { class: "avatar-card-meta" },
+            h("span", { class: "avatar-card-name", text: "Off" }),
+          ),
+          !avCfg.avatar_id ? h("span", { class: "avatar-card-check", text: "✓", "aria-hidden": "true" }) : null,
+        ),
+        ...filteredAvs.map((a) => {
+          const isSel = avCfg.avatar_id === a.id;
+          return h("button", {
+            type: "button",
+            role: "option",
+            "aria-selected": String(isSel),
+            class: `avatar-card ${isSel ? "is-selected" : ""}`,
+            title: `${a.name}${a.zh ? ` · ${a.zh}` : ""} — ${a.look || a.style}`,
+            onclick: () => selectAvatarId(a.id),
+          },
+            h("img", {
+              class: "avatar-card-img",
+              src: `/podcast/api/avatars/${encodeURIComponent(a.id)}/thumb`,
+              alt: a.name,
+              loading: "lazy",
+            }),
+            h("div", { class: "avatar-card-meta" },
+              h("span", { class: "avatar-card-name", text: a.name }),
+              h("span", { class: "avatar-card-tag", text: a.style === "chibi" ? "Q" : (a.source === "custom" ? "★" : (a.zh || "")) }),
+            ),
+            isSel ? h("span", { class: "avatar-card-check", text: "✓", "aria-hidden": "true" }) : null,
+          );
+        }),
+      ];
+      avGallery.replaceChildren(...cards);
+    }
+    const lookEl = $("card-avatar-look");
     if (lookEl) {
       lookEl.textContent = avMeta?.look
         ? `${avMeta.look} (${avMeta.license || "MIT"})`
-        : "Choose a BaoCut preset or upload a custom .bcpuppet package.";
+        : "Click any host portrait to assign. MIT BaoCut presets cache automatically.";
     }
 
     if (document.activeElement !== $("design-spk-name")) $("design-spk-name").value = activeCfg.name || "";
@@ -3837,7 +3893,6 @@
     if ($("card-backchannel-level")) cfg.backchannel_level = $("card-backchannel-level").value || "";
     cfg.backchannels = $("card-backchannels").value.split(",").map((s) => s.trim()).filter(Boolean);
     const avCfg = ensureHostAvatarCfg(cfg, state.hostSlot);
-    if ($("card-avatar-select")) avCfg.avatar_id = $("card-avatar-select").value || "";
     if ($("card-avatar-enabled")) avCfg.enabled = Boolean($("card-avatar-enabled").checked);
     if ($("card-avatar-flip")) avCfg.flip_x = Boolean($("card-avatar-flip").checked);
     await persistProject();
@@ -3849,14 +3904,12 @@
     if (!state.project) return;
     const cfg = state.project.speakers[state.hostSlot];
     const avCfg = ensureHostAvatarCfg(cfg, state.hostSlot);
-    if ($("card-avatar-select")) avCfg.avatar_id = $("card-avatar-select").value || "";
     if ($("card-avatar-enabled")) avCfg.enabled = Boolean($("card-avatar-enabled").checked);
     if ($("card-avatar-flip")) avCfg.flip_x = Boolean($("card-avatar-flip").checked);
     renderStep2Speakers();
     syncAvatarStages();
     await persistProject({ speakers: { [state.hostSlot]: { avatar: avCfg } } });
   });
-  $("card-avatar-select")?.addEventListener("change", saveAvatarSelectionQuick);
   $("card-avatar-enabled")?.addEventListener("change", saveAvatarSelectionQuick);
   $("card-avatar-flip")?.addEventListener("change", saveAvatarSelectionQuick);
 
@@ -3873,6 +3926,89 @@
     setProjectPayload(res);
     syncAvatarStages();
     toast(res.status || "Imported custom .bcpuppet virtual host.");
+  }));
+
+  $("btn-toggle-avatar-creator")?.addEventListener("click", () => {
+    const panel = $("avatar-creator-panel");
+    if (!panel) return;
+    const nextOpen = panel.hidden;
+    panel.hidden = !nextOpen;
+    $("btn-toggle-avatar-creator").setAttribute("aria-expanded", String(nextOpen));
+    const canGpu = Boolean(state.boot?.gpu);
+    if ($("av-create-cpu-note")) $("av-create-cpu-note").hidden = canGpu;
+    if ($("btn-av-create-base")) $("btn-av-create-base").disabled = !canGpu;
+    if ($("btn-av-create-build")) $("btn-av-create-build").disabled = !canGpu || !avatarCreatorDraft;
+    if (nextOpen && state.project && $("av-create-name") && !$("av-create-name").value) {
+      $("av-create-name").value = state.project.speakers[state.hostSlot]?.name || "";
+    }
+  });
+
+  $("av-create-ref")?.addEventListener("change", (e) => {
+    const hasFile = Boolean(e.target.files?.[0]);
+    if ($("av-create-mode-badge")) $("av-create-mode-badge").textContent = hasFile ? "I2I Reference" : "T2I";
+  });
+
+  $("btn-av-create-base")?.addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const prompt = ($("av-create-prompt")?.value || "").trim();
+    const refFile = $("av-create-ref")?.files?.[0] || null;
+    if (!prompt && !refFile) {
+      toast("Enter a character description or choose a reference image first.", true);
+      return;
+    }
+    const form = new FormData();
+    form.append("prompt", prompt);
+    form.append("style", $("av-create-style")?.value || "anime");
+    form.append("project_id", state.project.project_id);
+    if (refFile) form.append("reference_image", refFile);
+    if ($("av-create-status")) $("av-create-status").textContent = "Generating…";
+    const started = await api.post("/avatars/create/base", form, { form: true });
+    const done = await waitForRun(started.run.id, {
+      initialStatus: "Generating base virtual host portrait (Ideogram 4.6 Dev)…",
+      metaLabel: "stage · avatar base",
+    });
+    const res = done?.result || {};
+    if (res.draft) {
+      avatarCreatorDraft = res.draft;
+      if ($("av-create-preview-img") && res.preview_url) {
+        $("av-create-preview-img").src = `${res.preview_url}?t=${Date.now()}`;
+      }
+      if ($("av-create-name") && !$("av-create-name").value) {
+        $("av-create-name").value = state.project.speakers[state.hostSlot]?.name || "AI Host";
+      }
+      if ($("av-create-step2")) $("av-create-step2").hidden = false;
+      if ($("btn-av-create-build")) $("btn-av-create-build").disabled = false;
+      if ($("av-create-status")) $("av-create-status").textContent = "Base ready ✓";
+      toast(res.status || "Base portrait generated!");
+    }
+  }));
+
+  $("btn-av-create-build")?.addEventListener("click", guard(async () => {
+    if (!state.project || !avatarCreatorDraft?.draft_id) {
+      toast("Generate a base portrait first.", true);
+      return;
+    }
+    const name = ($("av-create-name")?.value || state.project.speakers[state.hostSlot]?.name || "AI Host").trim();
+    const expr = $("av-create-expr")?.value || "standard";
+    if ($("av-create-status")) $("av-create-status").textContent = "Building layers…";
+    const started = await api.post("/avatars/create/build", {
+      draft_id: avatarCreatorDraft.draft_id,
+      name,
+      expression_preset: expr,
+      project_id: state.project.project_id,
+      role: state.hostSlot,
+    });
+    const done = await waitForRun(started.run.id, {
+      initialStatus: "Auto-generating .bcpuppet layers with Ideogram 4.6 Dev…",
+      metaLabel: "stage · avatar build",
+    });
+    const res = done?.result || {};
+    if (Array.isArray(res.avatars)) avatarCatalog = res.avatars;
+    if (res.project) setProjectPayload(res);
+    else renderStep2Speakers();
+    syncAvatarStages();
+    if ($("av-create-status")) $("av-create-status").textContent = "Packed & bound ✓";
+    toast(res.status || `Created virtual host '${name}'!`);
   }));
 
   const bindStageToggle = (btnId, gridId) => {
@@ -4713,6 +4849,11 @@
       if (state.project) {
         renderStep2Speakers();
         syncAvatarStages();
+      }
+    }).catch(() => {});
+    api.request("GET", "/avatars/create/config").then((cfg) => {
+      if (cfg?.base_system_prompt && $("av-create-sysprompt")) {
+        $("av-create-sysprompt").textContent = cfg.base_system_prompt;
       }
     }).catch(() => {});
 

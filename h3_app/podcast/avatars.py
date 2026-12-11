@@ -592,7 +592,7 @@ def extract_offline_lip_track(
     words: Sequence[dict[str, Any]] = (),
     fps: int = AVATAR_LIP_FPS,
 ) -> tuple[list[float], list[float], float]:
-    """Compute a 30 Hz `(mouth_open, vowel)` track for one isolated host WAV stem."""
+    """Compute a 30 Hz `(mouth_open, vowel)` track for one isolated host WAV stem (vectorized NumPy)."""
     sr = SAMPLE_RATE_NATIVE
     samples = np.asarray(pcm.load_audio_file(Path(audio_path), sr, stereo=False), dtype=np.float32).reshape(-1)
     if len(samples) == 0 or sr <= 0:
@@ -601,32 +601,53 @@ def extract_offline_lip_track(
     hop = max(1, int(round(sr / float(fps))))
     n_frames = max(1, int(math.ceil(len(samples) / float(hop))))
 
-    raw_rms = np.zeros(n_frames, dtype=np.float32)
+    # Pad to exact multiple of hop and reshape once for vectorized RMS + batched FFT.
+    pad_len = n_frames * hop - len(samples)
+    padded = np.pad(samples, (0, pad_len)) if pad_len > 0 else samples
+    frames = padded.reshape(n_frames, hop)
+    raw_rms = np.sqrt(np.mean(frames * frames, axis=1, dtype=np.float64)).astype(np.float32)
+
     raw_vowel = np.zeros(n_frames, dtype=np.float32)
-    for i in range(n_frames):
-        s0 = i * hop
-        seg = samples[s0 : min(len(samples), s0 + hop)]
-        if len(seg) == 0:
-            continue
-        r = float(np.sqrt(np.mean(seg * seg)))
-        raw_rms[i] = r
-        raw_vowel[i] = _subframe_spectral_vowel(seg, sr, r)
+    voiced_idx = np.flatnonzero(raw_rms >= 0.012)
+    if len(voiced_idx) > 0 and hop >= 64:
+        win = np.hanning(hop).astype(np.float32)
+        freqs = np.fft.rfftfreq(hop, d=1.0 / float(sr))
+        m_low = (freqs >= 140.0) & (freqs < 700.0)
+        m_mid = (freqs >= 700.0) & (freqs < 2100.0)
+        m_hi = (freqs >= 2100.0) & (freqs < 5200.0)
+        # Process voiced frames in chunks of 4096 to keep peak RAM tiny even on 1-hour episodes.
+        for start in range(0, len(voiced_idx), 4096):
+            batch_ids = voiced_idx[start : start + 4096]
+            spec = np.abs(np.fft.rfft(frames[batch_ids] * win, axis=1))
+            pwr = spec * spec
+            e_low = np.sum(pwr[:, m_low], axis=1)
+            e_mid = np.sum(pwr[:, m_mid], axis=1)
+            e_hi = np.sum(pwr[:, m_hi], axis=1)
+            tot = e_low + e_mid + e_hi
+            valid = tot > 1e-10
+            vals = np.zeros(len(batch_ids), dtype=np.float32)
+            if np.any(valid):
+                r_low = e_low[valid] / tot[valid]
+                r_hi = e_hi[valid] / tot[valid]
+                vals[valid] = np.clip((r_hi * 2.4) - (r_low * 1.15), -1.0, 1.0).astype(np.float32)
+            raw_vowel[batch_ids] = vals
 
     # Adaptive ceiling based on 95th percentile of voiced frames so quiet/loud voices both open nicely.
-    voiced = raw_rms[raw_rms > 0.012]
+    voiced = raw_rms[voiced_idx]
     p95 = float(np.percentile(voiced, 95)) if len(voiced) >= 10 else 0.20
     ceil = max(0.08, min(0.45, p95 * 1.15))
     floor = max(0.008, min(0.018, ceil * 0.06))
 
+    # Vectorized target mouth curve + fast asymmetric attack/release smoothing at 30 Hz.
+    targets = np.clip((raw_rms - floor) / max(1e-5, ceil - floor), 0.0, 1.0)
+    targets = np.where(raw_rms > floor, np.power(targets, 0.72), 0.0).astype(np.float32)
+
     mouth_arr = np.zeros(n_frames, dtype=np.float32)
     prev = 0.0
-    # Asymmetric attack/release smoothing at 30 Hz (fast open, natural close).
     alpha_up = 0.68
     alpha_dn = 0.34
-    for i in range(n_frames):
-        target = _rms_to_mouth_open(float(raw_rms[i]), floor=floor, ceil=ceil)
-        alpha = alpha_up if target >= prev else alpha_dn
-        prev = prev + alpha * (target - prev)
+    for i, target in enumerate(targets.tolist()):
+        prev = prev + (alpha_up if target >= prev else alpha_dn) * (target - prev)
         mouth_arr[i] = prev
 
     # Blend word-aligned vowel hints when Step 4 alignment exists.
@@ -640,9 +661,11 @@ def extract_offline_lip_track(
             e_ms = float(w.get("global_end_ms") if w.get("global_end_ms") is not None else (w.get("end_ms") or s_ms + 80.0))
             f0 = max(0, int(math.floor((s_ms / 1000.0) * fps)))
             f1 = min(n_frames, max(f0 + 1, int(math.ceil((e_ms / 1000.0) * fps))))
-            for fi in range(f0, f1):
-                if mouth_arr[fi] > 0.12:
-                    vowel_arr[fi] = float(clamp(0.40 * vowel_arr[fi] + 0.60 * hint, -1.0, 1.0))
+            sl_m = mouth_arr[f0:f1]
+            mask = sl_m > 0.12
+            if np.any(mask):
+                sl_v = vowel_arr[f0:f1]
+                sl_v[mask] = np.clip(0.40 * sl_v[mask] + 0.60 * hint, -1.0, 1.0)
 
     # Mild temporal smoothing on vowel to avoid single-frame flips.
     if n_frames >= 3:
@@ -651,8 +674,8 @@ def extract_offline_lip_track(
         vowel_arr = v_smooth
 
     return (
-        [round(float(x), 3) for x in mouth_arr],
-        [round(float(x), 3) for x in vowel_arr],
+        np.round(mouth_arr, 2).tolist(),
+        np.round(vowel_arr, 2).tolist(),
         round(duration_s, 3),
     )
 

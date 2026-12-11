@@ -1,0 +1,776 @@
+"""Create `.bcpuppet` virtual host packages using Ideogram 4.6 Dev (T2I/I2I base + pixel-aligned edits + slicer)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import io
+import json
+from pathlib import Path
+import shutil
+from typing import Any, Callable
+import uuid
+import zipfile
+
+import numpy as np
+from PIL import Image
+
+from h3_app.config import RuntimeConfig
+from h3_app.errors import H3Error
+from h3_app.generation.ideogram46 import generate_ideogram46
+from h3_app.generation.requests import Ideogram46Request
+from h3_app.podcast import avatars as podcast_avatars
+from h3_app.podcast import haru_serving
+from h3_app.podcast.schema import atomic_write_json
+
+AVATAR_STYLES: dict[str, dict[str, Any]] = {
+    "anime": {
+        "label": "Soft Anime (1024×1536)",
+        "profile_id": "anime_half",
+        "width": 1024,
+        "height": 1536,
+        "style_prompt": (
+            "Polished soft anime illustration: smooth gradient shading and warm highlights on skin and hair, "
+            "gentle rosy warmth on the cheeks, large glossy eyes with crisp dark eyelashes and clear white sclera, "
+            "thin dark line art, soft even studio lighting from the upper front."
+        ),
+        "framing_prompt": (
+            "Half-body portrait from above the top of the head down to the waist, head occupying the upper ~40% of the frame."
+        ),
+    },
+    "chibi": {
+        "label": "Chibi (1024×1536)",
+        "profile_id": "chibi",
+        "width": 1024,
+        "height": 1536,
+        "style_prompt": (
+            "Cute polished 2D anime chibi illustration with big expressive glossy eyes, smooth cel-and-soft shading, "
+            "clean dark line art, vibrant colors, soft even studio lighting."
+        ),
+        "framing_prompt": (
+            "Cute chibi proportions, large head occupying the upper half of the frame, full upper body visible down to the bottom edge."
+        ),
+    },
+    "flat": {
+        "label": "Flat Vector (1024×1024)",
+        "profile_id": "flat_half",
+        "width": 1024,
+        "height": 1024,
+        "style_prompt": (
+            "Clean flat 2D vector illustration, thick even dark outlines, flat solid colours with at most one darker shade per colour, limited crisp palette."
+        ),
+        "framing_prompt": (
+            "Head-and-shoulders bust portrait, face taking about 45% of the image height, cut cleanly below the shoulders."
+        ),
+    },
+}
+
+BASE_RIG_SYSTEM_PROMPT = (
+    "Virtual podcast host character sheet portrait for 2D puppet rigging. "
+    "Strictly facing the camera straight on, head centered and upright (zero head tilt or 3/4 turn). "
+    "Both eyes fully open looking directly at the viewer with clear white sclera visible around the irises. "
+    "Both eyebrows clearly visible with bangs ending at or above the eyebrows—nothing covering the eyes, face, or neck. "
+    "Neutral relaxed expression with the mouth gently closed as one clean short horizontal line. "
+    "Plain uniform solid chroma-key green (#00B140) background with zero gradients, zero shadows on the background, no text, no microphone, no props."
+)
+
+PARTMAP_PROMPT = (
+    "Turn the attached character image into a flat colour-coded segmentation map of its parts, for a puppet rig. "
+    "Keep every part in the exact same pixel position, outline, and size: same head position, same hair silhouette, every hair strand and bang tip in place. "
+    "Do not move, zoom, crop, simplify, or redraw any shapes. Only replace the colours. "
+    "Paint each part in one flat solid colour, with no shading, no gradients, no outlines, no texture, no anti-aliasing halos: "
+    "- bangs and all hair on top of the head and in front of the forehead: pure red #FF0000; "
+    "- side hair locks hanging beside the face and in front of the shoulders: pure magenta #FF00FF; "
+    "- back hair behind the head, neck, and shoulders: pure blue #0000FF; "
+    "- face skin and nose: pure yellow #FFFF00; "
+    "- ears: pink #FF80C0; "
+    "- neck and bare skin below the chin: orange #FF8000; "
+    "- eyebrows: purple #8000FF; "
+    "- whites of the eyes (sclera): pure white #FFFFFF; "
+    "- irises and pupils (highlights included): cyan #00FFFF; "
+    "- eyelashes and upper/lower eye lines: pure black #000000; "
+    "- lips and mouth line: dark red #800000; "
+    "- all clothing, collar, and accessories: mid grey #808080; "
+    "- background stays the same plain solid green #00B140."
+)
+
+BALD_PROMPT = (
+    "Edit the attached character image to remove ALL hair completely so the character has a smooth bare bald head. "
+    "Keep the face, eyes, eyebrows, nose, closed mouth, clothing, pose, lighting, and solid #00B140 green background pixel-identical. "
+    "Draw the bare scalp in the exact same skin colour and soft shading as the face, with a natural round skull outline continuing from the temples. "
+    "Cleanly complete the ears, neck, and shoulders/collar where hair used to cover them, and fill everywhere hair stuck out beyond the head with the exact same flat #00B140 green background. "
+    "No hair strands, no stubble, no hat."
+)
+
+LIDS_PROMPT = (
+    "Edit the attached character image. Change ONLY the eyes so both eyes are gently and naturally closed (blinking). "
+    "Keep everything else pixel-identical: same head position and size, same eyebrows, closed mouth, hair, clothes, lighting, and solid #00B140 green background. "
+    "Do not move, zoom, crop, or redraw anything outside the eye area. "
+    "Draw each closed eye as a relaxed downward-curved eyelid line with dark eyelashes resting naturally over skin-coloured eyelids (not smiling ^ ^ eyes)."
+)
+
+MOUTH_PROMPTS: dict[str, str] = {
+    "half": (
+        "a small relaxed half-open speaking mouth (slight oval gap showing a hint of upper teeth and warm dark interior), "
+        "centered on the exact same spot as the original closed mouth"
+    ),
+    "open": (
+        "a clearly open speaking mouth (tall oval 'ah' shape showing upper teeth, tongue, and dark interior), "
+        "centered on the exact same spot as the original closed mouth"
+    ),
+    "round": (
+        "a small rounded pursed 'oh / oo' vowel mouth (compact circular opening), "
+        "centered on the exact same spot as the original closed mouth"
+    ),
+    "wide": (
+        "a horizontally wide 'ee / eh' vowel speaking mouth (corners pulled slightly wider, narrow open gap showing teeth), "
+        "centered on the exact same spot as the original closed mouth"
+    ),
+}
+
+EXPRESSION_PROMPTS: dict[str, str] = {
+    "smile": "warm happy smiling expression with gently upturned smile, bright smiling eyes, slightly raised cheerful eyebrows, and subtle rosy cheeks",
+    "surprised": "surprised expression with widened eyes, raised eyebrows, and a small surprised open mouth",
+    "shy": "shy bashful expression with soft rosy blush across the cheeks, slightly softened eyebrows, and a tiny bashful smile",
+    "angry": "playfully annoyed/angry expression with furrowed angled eyebrows, intense eyes, and a firm frown",
+    "sad": "gentle sad/empathetic expression with slightly upturned inner eyebrows, wistful eyes, and a soft downturned mouth",
+}
+
+EXPRESSION_PRESETS: dict[str, tuple[str, ...]] = {
+    "none": (),
+    "standard": ("smile", "surprised"),
+    "full": ("smile", "surprised", "shy", "angry", "sad"),
+}
+
+# RGB palette centroids matching PARTMAP_PROMPT
+_PART_PALETTE: list[tuple[str, tuple[int, int, int]]] = [
+    ("front_hair", (255, 0, 0)),
+    ("side_hair", (255, 0, 255)),
+    ("back_hair", (0, 0, 255)),
+    ("face", (255, 255, 0)),
+    ("ears", (255, 128, 192)),
+    ("neck", (255, 128, 0)),
+    ("brows", (128, 0, 255)),
+    ("sclera", (255, 255, 255)),
+    ("iris", (0, 255, 255)),
+    ("lashes", (0, 0, 0)),
+    ("mouth", (128, 0, 0)),
+    ("clothes", (128, 128, 128)),
+    ("bg", (0, 177, 64)),
+]
+_PART_NAMES = [p[0] for p in _PART_PALETTE]
+_PART_RGB = np.array([p[1] for p in _PART_PALETTE], dtype=np.float32)
+
+
+def build_base_portrait_prompt(
+    user_prompt: str,
+    *,
+    style: str = "anime",
+    has_reference: bool = False,
+) -> str:
+    """Combine the mandatory virtual-host rigging system prompt with style & user description."""
+    st = AVATAR_STYLES.get(style) or AVATAR_STYLES["anime"]
+    desc = " ".join(str(user_prompt or "").split()).strip()
+    parts = [BASE_RIG_SYSTEM_PROMPT, st["framing_prompt"], st["style_prompt"]]
+    if has_reference:
+        parts.append(
+            "Redraw the character from the attached reference image in this exact front-facing virtual-host pose and style, "
+            "faithfully preserving their hairstyle, hair colour, eye colour, facial identity, and clothing."
+        )
+    if desc:
+        parts.append(f"Character details: {desc}")
+    elif not has_reference:
+        parts.append("Character details: friendly young adult podcast host in casual studio attire.")
+    return " ".join(parts)
+
+
+def _mouth_edit_prompt(desc: str) -> str:
+    return (
+        "Edit the attached character image. Change ONLY the mouth. Keep everything else pixel-identical: "
+        "same head position and size, same eyes, eyebrows, hair, clothes, colours, shading, outlines, and solid #00B140 green background. "
+        "Do not move, zoom, crop, or redraw anything outside the mouth area. "
+        f"New mouth: {desc}. Match the exact drawing style and shading of the face."
+    )
+
+
+def _expression_edit_prompt(desc: str) -> str:
+    return (
+        "Edit the attached character image. Change ONLY the facial expression (eyes, eyebrows, cheeks, and mouth). "
+        "Keep everything else pixel-identical: same head position and size, same hair silhouette, clothes, lighting, and solid #00B140 green background. "
+        "Do not move, zoom, crop, or redraw the head outline, hair, or clothing. "
+        f"New expression: {desc}. Match the exact drawing style and shading."
+    )
+
+
+def _draft_dir(avatar_root: Path, draft_id: str) -> Path:
+    clean = str(draft_id or "").strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean:
+        raise H3Error("Invalid avatar draft ID.")
+    return (Path(avatar_root).resolve() / "_drafts" / clean).resolve()
+
+
+def _run_ideogram_edit(
+    *,
+    prompt: str,
+    width: int,
+    height: int,
+    reference_images: tuple[str, ...],
+    snapback: bool,
+    seed: int,
+    steps: int,
+    services: Any,
+    runtime: RuntimeConfig,
+    progress: Callable[[str], None],
+) -> Path:
+    req = Ideogram46Request(
+        prompt=prompt,
+        reference_images=reference_images,
+        width=width,
+        height=height,
+        edit_size="Match first image size" if reference_images else "Manual",
+        seed=seed,
+        steps=steps,
+        magic_prompt=False,
+        snapback=snapback,
+    )
+    out_paths, _meta = generate_ideogram46(req, services, runtime, progress=lambda _p, msg="": progress(str(msg)))
+    if not out_paths:
+        raise H3Error("Ideogram 4.6 Dev did not return an image.")
+    return Path(out_paths[0]).resolve()
+
+
+def generate_base_avatar(
+    *,
+    avatar_root: Path,
+    user_prompt: str,
+    style: str = "anime",
+    reference_image_path: Path | None = None,
+    seed: int = -1,
+    steps: int = 12,
+    services: Any,
+    runtime: RuntimeConfig,
+    project: dict[str, Any] | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> dict[str, Any]:
+    """Generate a front-facing virtual host base portrait with Ideogram 4.6 Dev (T2I or I2I)."""
+    style_key = style if style in AVATAR_STYLES else "anime"
+    st = AVATAR_STYLES[style_key]
+    if project is not None:
+        haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
+
+    draft_id = f"avd_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    ddir = _draft_dir(avatar_root, draft_id)
+    ddir.mkdir(parents=True, exist_ok=True)
+
+    refs: tuple[str, ...] = ()
+    if reference_image_path is not None and Path(reference_image_path).is_file():
+        ref_copy = ddir / f"ref{Path(reference_image_path).suffix.lower() or '.png'}"
+        shutil.copy2(reference_image_path, ref_copy)
+        refs = (str(ref_copy),)
+
+    full_prompt = build_base_portrait_prompt(user_prompt, style=style_key, has_reference=bool(refs))
+    report("Generating front-facing base portrait with Ideogram 4.6 Dev…")
+    out_path = _run_ideogram_edit(
+        prompt=full_prompt,
+        width=st["width"],
+        height=st["height"],
+        reference_images=refs,
+        snapback=False,
+        seed=seed,
+        steps=max(6, min(30, int(steps or 12))),
+        services=services,
+        runtime=runtime,
+        progress=report,
+    )
+    base_png = ddir / "base.png"
+    with Image.open(out_path) as im:
+        im.convert("RGB").resize((st["width"], st["height"]), Image.Resampling.LANCZOS).save(base_png, "PNG")
+
+    meta = {
+        "draft_id": draft_id,
+        "style": style_key,
+        "width": st["width"],
+        "height": st["height"],
+        "user_prompt": user_prompt,
+        "full_prompt": full_prompt,
+        "has_reference": bool(refs),
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    atomic_write_json(ddir / "draft.json", meta)
+    return meta
+
+
+# ---------------------------------------------------------------------------
+# Pure Python/NumPy/Pillow `.bcpuppet` Slicer & Packer
+# ---------------------------------------------------------------------------
+
+
+def _chroma_key_alpha(rgb: np.ndarray) -> np.ndarray:
+    """Compute foreground alpha in [0, 255] by keying against the 4-corner solid background color."""
+    h, w, _ = rgb.shape
+    pad = max(4, min(20, w // 40))
+    corners = np.concatenate(
+        [
+            rgb[:pad, :pad].reshape(-1, 3),
+            rgb[:pad, -pad:].reshape(-1, 3),
+            rgb[-pad:, :pad].reshape(-1, 3),
+            rgb[-pad:, -pad:].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    bg = np.median(corners, axis=0).astype(np.float32)
+    diff = rgb.astype(np.float32) - bg
+    dist = np.sqrt(np.sum(diff * diff, axis=2))
+    # Smooth key ramp between dist 38 (fully transparent) and 78 (fully opaque)
+    alpha = np.clip((dist - 38.0) / 40.0, 0.0, 1.0)
+    return (alpha * 255.0).astype(np.uint8)
+
+
+def _classify_partmap(partmap_rgb: np.ndarray, fg_mask: np.ndarray) -> dict[str, np.ndarray]:
+    """Assign each foreground pixel to its nearest color-coded anatomical part."""
+    flat = partmap_rgb.reshape(-1, 3).astype(np.float32)
+    # Squared Euclidean distance to each palette centroid
+    dists = np.sum((flat[:, None, :] - _PART_RGB[None, :, :]) ** 2, axis=2)
+    labels = np.argmin(dists, axis=1).reshape(partmap_rgb.shape[:2])
+    out: dict[str, np.ndarray] = {}
+    for idx, name in enumerate(_PART_NAMES):
+        out[name] = fg_mask & (labels == idx)
+    return out
+
+
+def _bbox_of(mask: np.ndarray, pad: int = 4) -> tuple[int, int, int, int] | None:
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return None
+    h, w = mask.shape
+    x0 = max(0, int(xs.min()) - pad)
+    y0 = max(0, int(ys.min()) - pad)
+    x1 = min(w, int(xs.max()) + 1 + pad)
+    y1 = min(h, int(ys.max()) + 1 + pad)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def _crop_rgba_png(rgb: np.ndarray, alpha: np.ndarray, bbox: tuple[int, int, int, int]) -> bytes:
+    x, y, w, h = bbox
+    rgba = np.dstack([rgb[y : y + h, x : x + w], alpha[y : y + h, x : x + w]])
+    buf = io.BytesIO()
+    Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _feather_mask(mask_bool: np.ndarray, radius: int = 2) -> np.ndarray:
+    """Soften binary mask edges slightly using Pillow box blur."""
+    if radius <= 0:
+        return (mask_bool.astype(np.uint8) * 255)
+    from PIL import ImageFilter
+
+    im = Image.fromarray((mask_bool.astype(np.uint8) * 255), mode="L")
+    return np.asarray(im.filter(ImageFilter.GaussianBlur(radius=radius)), dtype=np.uint8)
+
+
+def _dilate_mask(mask_bool: np.ndarray, size: int = 5) -> np.ndarray:
+    from PIL import ImageFilter
+
+    im = Image.fromarray((mask_bool.astype(np.uint8) * 255), mode="L")
+    return np.asarray(im.filter(ImageFilter.MaxFilter(size=size)), dtype=np.uint8) > 127
+
+
+def slice_and_pack_bcpuppet(
+    *,
+    name: str,
+    style: str,
+    base_path: Path,
+    partmap_path: Path,
+    bald_path: Path,
+    lids_path: Path,
+    mouth_paths: dict[str, Path],
+    expression_paths: dict[str, Path] | None = None,
+) -> tuple[bytes, bytes]:
+    """Slice pixel-aligned base + partmap + edits into a valid `.bcpuppet` ZIP + `.webp` thumbnail."""
+    base_im = Image.open(base_path).convert("RGB")
+    cw, ch = base_im.size
+    base_rgb = np.asarray(base_im, dtype=np.uint8)
+
+    def _load_aligned(p: Path) -> np.ndarray:
+        with Image.open(p) as im:
+            rgb = im.convert("RGB")
+            if rgb.size != (cw, ch):
+                rgb = rgb.resize((cw, ch), Image.Resampling.LANCZOS)
+            return np.asarray(rgb, dtype=np.uint8)
+
+    part_rgb = _load_aligned(partmap_path)
+    bald_rgb = _load_aligned(bald_path)
+    lids_rgb = _load_aligned(lids_path)
+
+    fg_alpha = _chroma_key_alpha(base_rgb)
+    fg_mask = fg_alpha > 20
+    bald_alpha = _chroma_key_alpha(bald_rgb)
+
+    parts = _classify_partmap(part_rgb, fg_mask)
+
+    # Core regions
+    front_hair_m = parts["front_hair"]
+    side_hair_m = parts["side_hair"]
+    back_hair_m = parts["back_hair"]
+    hair_all_m = front_hair_m | side_hair_m | back_hair_m
+    face_skin_m = parts["face"] | parts["ears"]
+    brows_m = parts["brows"]
+    sclera_m = parts["sclera"]
+    iris_m = parts["iris"]
+    lashes_m = parts["lashes"]
+    eyes_all_m = sclera_m | iris_m | lashes_m
+    mouth_m = parts["mouth"]
+    body_m = parts["clothes"] | parts["neck"]
+
+    # Head & anchor geometry
+    head_union = face_skin_m | eyes_all_m | brows_m | mouth_m | front_hair_m
+    head_box = _bbox_of(head_union, pad=0) or (int(cw * 0.25), int(ch * 0.1), int(cw * 0.5), int(ch * 0.4))
+    face_box = _bbox_of(face_skin_m | eyes_all_m | mouth_m, pad=4) or head_box
+    hx, hy, hw, hh = face_box
+    head_cx = hx + hw * 0.5
+    head_cy = hy + hh * 0.48
+    head_rx = max(40.0, hw * 0.5)
+    head_ry = max(50.0, hh * 0.52)
+    neck_y = float(hy + hh)
+    fg_box = _bbox_of(fg_mask, pad=0) or (0, 0, cw, ch)
+    top_y = float(fg_box[1])
+    bottom_y = float(fg_box[1] + fg_box[3] - 1)
+    chest_box = _bbox_of(body_m, pad=0) or (int(cw * 0.15), int(neck_y), int(cw * 0.7), int(ch - neck_y))
+    chest_cx = chest_box[0] + chest_box[2] * 0.5
+    chest_cy = chest_box[1] + chest_box[3] * 0.45
+
+    textures: dict[str, bytes] = {}
+    layers: list[dict[str, Any]] = []
+
+    def _add_layer(
+        lid: str,
+        tex_name: str,
+        rgb_src: np.ndarray,
+        alpha_src: np.ndarray,
+        bbox: tuple[int, int, int, int],
+        *,
+        group: str,
+        depth: float = 0.0,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        textures[tex_name] = _crop_rgba_png(rgb_src, alpha_src, bbox)
+        entry: dict[str, Any] = {
+            "id": lid,
+            "texture": tex_name,
+            "x": bbox[0],
+            "y": bbox[1],
+            "w": bbox[2],
+            "h": bbox[3],
+            "group": group,
+            "depth": depth,
+        }
+        if extra:
+            entry.update(extra)
+        layers.append(entry)
+
+    # 1. Back hair
+    bh_box = _bbox_of(back_hair_m, pad=4)
+    if bh_box:
+        bh_a = np.minimum(fg_alpha, _feather_mask(back_hair_m, 1))
+        _add_layer("back_hair", "textures/back_hair.png", base_rgb, bh_a, bh_box, group="hair_back", depth=-0.35)
+
+    # 2. Body (below neck_y, using bald_rgb where hair used to cover shoulders/collar)
+    yy = np.arange(ch)[:, None]
+    body_region = body_m | ((bald_alpha > 20) & (yy >= int(neck_y - 12)) & (~face_skin_m))
+    body_box = _bbox_of(body_region, pad=4)
+    if body_box:
+        body_rgb_comp = np.where(hair_all_m[:, :, None], bald_rgb, base_rgb)
+        body_a = np.where(hair_all_m, bald_alpha, fg_alpha)
+        body_a = np.minimum(body_a, _feather_mask(body_region, 1))
+        _add_layer("body", "textures/body.png", body_rgb_comp, body_a, body_box, group="body", depth=0.0)
+
+    # 3. Face (skin + ears + bald scalp under hair above neck_y)
+    scalp_region = (bald_alpha > 20) & (yy < int(neck_y + 8)) & (~body_m)
+    face_full_m = face_skin_m | eyes_all_m | mouth_m | scalp_region
+    face_box_full = _bbox_of(face_full_m, pad=4) or face_box
+    face_rgb_comp = np.where((hair_all_m | brows_m)[:, :, None], bald_rgb, base_rgb)
+    face_a = np.where(hair_all_m, bald_alpha, fg_alpha)
+    face_a = np.minimum(face_a, _feather_mask(face_full_m, 1))
+    _add_layer("face", "textures/face.png", face_rgb_comp, face_a, face_box_full, group="head", depth=0.0)
+
+    # 4. Left & Right Eyes (split by head_cx)
+    xx = np.arange(cw)[None, :]
+    for side, side_mask in (("L", xx < head_cx), ("R", xx >= head_cx)):
+        e_m = eyes_all_m & side_mask
+        e_box = _bbox_of(e_m, pad=6)
+        if not e_box:
+            continue
+        ex, ey, ew, eh = e_box
+        piv = [round(ex + ew * 0.5, 1), round(ey + eh * 0.55, 1)]
+        # Closed eyelid layer from `lids_rgb`
+        lid_a = _feather_mask(_dilate_mask(e_m, 9), 3)
+        _add_layer(
+            f"eye_{side}_closed",
+            f"textures/eye_{side}_closed.png",
+            lids_rgb,
+            lid_a,
+            e_box,
+            group="head",
+            depth=0.0,
+            extra={"role": f"lid_{side}"},
+        )
+        # Open eye sclera + lashes (fill iris area with sclera median color so iris can move freely!)
+        scl_m = sclera_m & side_mask
+        ir_m = iris_m & side_mask
+        scl_color = np.median(base_rgb[scl_m], axis=0).astype(np.uint8) if np.any(scl_m) else np.array([248, 248, 250], dtype=np.uint8)
+        eye_base_rgb = base_rgb.copy()
+        if np.any(ir_m):
+            eye_base_rgb[ir_m] = scl_color
+        eye_a = _feather_mask(_dilate_mask(e_m, 5), 2)
+        mask_tex = f"textures/eye_{side}_mask.png"
+        scl_opening = _feather_mask(scl_m | ir_m, 1)
+        textures[mask_tex] = _crop_rgba_png(np.full_like(base_rgb, 255), scl_opening, e_box)
+        _add_layer(
+            f"eye_{side}",
+            f"textures/eye_{side}.png",
+            eye_base_rgb,
+            eye_a,
+            e_box,
+            group="head",
+            depth=0.0,
+            extra={"role": f"eye_{side}", "mask": mask_tex, "pivot": piv},
+        )
+        # Iris layer
+        ir_box = _bbox_of(ir_m, pad=2)
+        if ir_box:
+            ir_a = _feather_mask(ir_m, 1)
+            _add_layer(
+                f"iris_{side}",
+                f"textures/iris_{side}.png",
+                base_rgb,
+                ir_a,
+                ir_box,
+                group="head",
+                depth=0.0,
+                extra={
+                    "role": f"iris_{side}",
+                    "pivot": piv,
+                    "clip": f"eye_{side}",
+                    "range": [round(max(8.0, ew * 0.16), 1), round(max(5.0, eh * 0.11), 1)],
+                },
+            )
+
+    # 5. Mouth frames (closed + half + open + round + wide)
+    m_seed_m = mouth_m
+    if not np.any(m_seed_m):
+        # Fallback mouth region in lower face
+        m_seed_m = np.zeros((ch, cw), dtype=bool)
+        m_seed_m[int(head_cy + head_ry * 0.45) : int(head_cy + head_ry * 0.72), int(head_cx - head_rx * 0.25) : int(head_cx + head_rx * 0.25)] = True
+    m_box_base = _bbox_of(m_seed_m, pad=max(14, int(head_rx * 0.16)))
+    if m_box_base:
+        mx, my, mw, mh = m_box_base
+        # Soft elliptical feather alpha so mouth patches blend invisibly onto face skin
+        gy, gx = np.ogrid[:mh, :mw]
+        cy_m, cx_m = mh * 0.5, mw * 0.5
+        ell = ((gx - cx_m) / max(1.0, mw * 0.48)) ** 2 + ((gy - cy_m) / max(1.0, mh * 0.48)) ** 2
+        m_alpha_patch = (np.clip((1.0 - ell) / 0.35, 0.0, 1.0) * 255.0).astype(np.uint8)
+        m_alpha_full = np.zeros((ch, cw), dtype=np.uint8)
+        m_alpha_full[my : my + mh, mx : mx + mw] = m_alpha_patch
+
+        viseme_order = ["closed", "half", "open", "round", "wide"]
+        frame_files: list[str] = []
+        viseme_names: list[str] = []
+        for vname in viseme_order:
+            src_rgb = base_rgb if vname == "closed" else (_load_aligned(mouth_paths[vname]) if vname in mouth_paths else None)
+            if src_rgb is None:
+                continue
+            fname = f"textures/mouth_{vname}.png"
+            textures[fname] = _crop_rgba_png(src_rgb, m_alpha_full, m_box_base)
+            frame_files.append(fname)
+            viseme_names.append(vname)
+        if frame_files:
+            layers.append({
+                "id": "mouth",
+                "texture": frame_files[0],
+                "frames": frame_files,
+                "visemes": viseme_names,
+                "x": mx,
+                "y": my,
+                "w": mw,
+                "h": mh,
+                "group": "head",
+                "depth": 0.0,
+                "role": "mouth",
+                "pivot": [round(mx + mw * 0.5, 1), round(my + mh * 0.42, 1)],
+            })
+
+    # 6. Expression overlays (optional)
+    expressions_meta: list[dict[str, Any]] = []
+    expr_items = expression_paths or {}
+    for eid, epath in expr_items.items():
+        if not Path(epath).is_file():
+            continue
+        er_rgb = _load_aligned(Path(epath))
+        diff = np.mean(np.abs(er_rgb.astype(np.float32) - base_rgb.astype(np.float32)), axis=2)
+        changed = (diff > 14.0) & face_full_m & (~hair_all_m)
+        ebox = _bbox_of(changed, pad=8) or face_box
+        patch_a = _feather_mask(_dilate_mask(changed, 7), 3)
+        tex_main = f"textures/expr_{eid}.png"
+        textures[tex_main] = _crop_rgba_png(er_rgb, patch_a, ebox)
+        # Talk variant blanks out mouth area so speaking visemes remain visible
+        talk_a = patch_a.copy()
+        if m_box_base:
+            mx, my, mw, mh = m_box_base
+            talk_a[my : my + mh, mx : mx + mw] = 0
+        tex_talk = f"textures/expr_{eid}_talk.png"
+        textures[tex_talk] = _crop_rgba_png(er_rgb, talk_a, ebox)
+        layers.append({
+            "id": f"expr_{eid}",
+            "texture": tex_main,
+            "talk": tex_talk,
+            "x": ebox[0],
+            "y": ebox[1],
+            "w": ebox[2],
+            "h": ebox[3],
+            "group": "head",
+            "depth": 0.0,
+            "role": "expr",
+            "expression": eid,
+        })
+        expressions_meta.append({"id": eid, "label": {"en": eid.title()}})
+
+    # 7. Side hair, Front hair, Brows
+    sh_box = _bbox_of(side_hair_m, pad=4)
+    if sh_box:
+        sh_a = np.minimum(fg_alpha, _feather_mask(side_hair_m, 1))
+        _add_layer("side_hair", "textures/side_hair.png", base_rgb, sh_a, sh_box, group="hair_side", depth=0.06)
+
+    fh_box = _bbox_of(front_hair_m, pad=4)
+    if fh_box:
+        fh_a = np.minimum(fg_alpha, _feather_mask(front_hair_m, 1))
+        _add_layer("front_hair", "textures/front_hair.png", base_rgb, fh_a, fh_box, group="hair_front", depth=0.12)
+
+    br_box = _bbox_of(brows_m, pad=3)
+    if br_box:
+        br_a = np.minimum(fg_alpha, _feather_mask(brows_m, 1))
+        _add_layer("brows", "textures/brows.png", base_rgb, br_a, br_box, group="head", depth=0.0)
+
+    profile_id = (AVATAR_STYLES.get(style) or AVATAR_STYLES["anime"])["profile_id"]
+    model = {
+        "format": "baocut-puppet",
+        "version": 1,
+        "name": name,
+        "canvas": [cw, ch],
+        "profile": {"id": profile_id, "facing": "front", "glasses": False},
+        "anchors": {
+            "head": {"cx": round(head_cx, 1), "cy": round(head_cy, 1), "rx": round(head_rx, 1), "ry": round(head_ry, 1)},
+            "face": [face_box[0], face_box[1], face_box[0] + face_box[2], face_box[1] + face_box[3]],
+            "neck_y": round(neck_y, 1),
+            "collar_y": round(min(ch - 1, neck_y + head_ry * 0.25), 1),
+            "top_y": round(top_y, 1),
+            "bottom_y": round(bottom_y, 1),
+            "chest": {
+                "cx": round(chest_cx, 1),
+                "cy": round(chest_cy, 1),
+                "rx": round(chest_box[2] * 0.4, 1),
+                "ry": round(chest_box[3] * 0.3, 1),
+            },
+        },
+        "rig": {"neck": {"twist": 0.5}},
+        "expressions": expressions_meta,
+        "layers": layers,
+    }
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("model.json", json.dumps(model, ensure_ascii=False, indent=1))
+        for tname, tbytes in textures.items():
+            zf.writestr(tname, tbytes)
+    puppet_bytes = zbuf.getvalue()
+
+    # Build 256x384 transparent WebP thumbnail from keyed base portrait
+    thumb_rgba = Image.fromarray(np.dstack([base_rgb, fg_alpha]), mode="RGBA")
+    thumb_rgba.thumbnail((256, 384), Image.Resampling.LANCZOS)
+    tbuf = io.BytesIO()
+    thumb_rgba.save(tbuf, format="WEBP", quality=88)
+    return puppet_bytes, tbuf.getvalue()
+
+
+def build_puppet_from_draft(
+    *,
+    avatar_store: podcast_avatars.PodcastAvatarStore,
+    draft_id: str,
+    name: str,
+    expression_preset: str = "standard",
+    seed: int = -1,
+    steps: int = 12,
+    services: Any,
+    runtime: RuntimeConfig,
+    project: dict[str, Any] | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> dict[str, Any]:
+    """Run Ideogram 4.6 Dev edit sequence on a generated base portrait and pack into `.bcpuppet`."""
+    ddir = _draft_dir(avatar_store.root, draft_id)
+    meta_path = ddir / "draft.json"
+    base_png = ddir / "base.png"
+    if not meta_path.is_file() or not base_png.is_file():
+        raise H3Error("Avatar draft not found. Generate a base portrait first.")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    style = str(meta.get("style") or "anime")
+    cw = int(meta.get("width") or 1024)
+    ch = int(meta.get("height") or 1536)
+    exprs = EXPRESSION_PRESETS.get(expression_preset, EXPRESSION_PRESETS["standard"])
+
+    if project is not None:
+        haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
+
+    total_edits = 3 + len(MOUTH_PROMPTS) + len(exprs)
+    step_num = 0
+    eff_steps = max(6, min(30, int(steps or 12)))
+
+    def _next_edit(label: str, prompt: str, target_name: str, *, snapback: bool) -> Path:
+        nonlocal step_num
+        step_num += 1
+        report(f"[{step_num}/{total_edits}] Ideogram 4.6 Dev: {label}…")
+        out_p = _run_ideogram_edit(
+            prompt=prompt,
+            width=cw,
+            height=ch,
+            reference_images=(str(base_png),),
+            snapback=snapback,
+            seed=seed,
+            steps=eff_steps,
+            services=services,
+            runtime=runtime,
+            progress=lambda _m: None,
+        )
+        dst = ddir / target_name
+        shutil.copy2(out_p, dst)
+        return dst
+
+    partmap_png = _next_edit("segmentation map (partmap)", PARTMAP_PROMPT, "partmap.png", snapback=False)
+    bald_png = _next_edit("bald head inpaint", BALD_PROMPT, "bald.png", snapback=True)
+    lids_png = _next_edit("closed eyelids (blink)", LIDS_PROMPT, "lids.png", snapback=True)
+
+    mouth_paths: dict[str, Path] = {}
+    for mkey, mdesc in MOUTH_PROMPTS.items():
+        mouth_paths[mkey] = _next_edit(f"mouth ({mkey})", _mouth_edit_prompt(mdesc), f"mouth_{mkey}.png", snapback=True)
+
+    expr_paths: dict[str, Path] = {}
+    for ek in exprs:
+        edesc = EXPRESSION_PROMPTS.get(ek)
+        if edesc:
+            expr_paths[ek] = _next_edit(f"expression ({ek})", _expression_edit_prompt(edesc), f"expr_{ek}.png", snapback=True)
+
+    report("Slicing layers & packing .bcpuppet archive…")
+    display_name = " ".join(str(name or "AI Host").split())[:60] or "AI Host"
+    puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+        name=display_name,
+        style=style,
+        base_path=base_png,
+        partmap_path=partmap_png,
+        bald_path=bald_png,
+        lids_path=lids_png,
+        mouth_paths=mouth_paths,
+        expression_paths=expr_paths,
+    )
+    entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
+    # Save crisp transparent WebP thumbnail beside custom .bcpuppet
+    (avatar_store.custom_dir / f"{entry['id']}.webp").write_bytes(thumb_webp)
+    return entry

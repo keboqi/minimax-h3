@@ -625,31 +625,80 @@
                 <div class="avatar-picker-box stack-xs" id="card-avatar-box">
                   <div class="row-between wrap-gap">
                     <span class="eyebrow">Virtual Host Avatar (.bcpuppet)</span>
-                    <label class="inline-field small">
-                      <input type="checkbox" id="card-avatar-enabled" checked>
-                      <span>Show on stage</span>
-                    </label>
-                  </div>
-                  <div class="row-gap avatar-picker-row">
-                    <img id="card-avatar-thumb" class="avatar-thumb" alt="Selected virtual host preview" hidden>
-                    <div class="stack-xs flex-1-min">
-                      <label class="field">
-                        <span class="sr-only">Virtual host preset</span>
-                        <select id="card-avatar-select" aria-label="Virtual host preset"></select>
+                    <div class="row-gap-sm wrap-gap">
+                      <label class="inline-field small">
+                        <input type="checkbox" id="card-avatar-enabled" checked>
+                        <span>Show on stage</span>
                       </label>
-                      <div class="row-between wrap-gap">
-                        <label class="inline-field small">
-                          <input type="checkbox" id="card-avatar-flip">
-                          <span>Flip horizontal</span>
+                      <label class="inline-field small">
+                        <input type="checkbox" id="card-avatar-flip">
+                        <span>Flip</span>
+                      </label>
+                      <label class="btn btn-xs avatar-upload-btn" title="Import a custom .bcpuppet package">
+                        <span>+ Upload</span>
+                        <input type="file" id="card-avatar-upload" accept=".bcpuppet,.zip" hidden>
+                      </label>
+                      <button type="button" class="btn btn-xs btn-primary" id="btn-toggle-avatar-creator" aria-expanded="false">+ Create AI Host</button>
+                    </div>
+                  </div>
+                  <div class="avatar-creator-panel stack-xs" id="avatar-creator-panel" hidden>
+                    <div class="row-between wrap-gap">
+                      <strong class="small">Create Virtual Host · Ideogram 4.6 Dev</strong>
+                      <span class="chip mono" id="av-create-mode-badge">T2I / I2I</span>
+                    </div>
+                    <div id="av-create-cpu-note" class="small muted" hidden>Requires Studio GPU (Ideogram 4.6 Dev). You can still pick presets or upload `.bcpuppet` files in CPU Workshop.</div>
+                    <div class="grid-2">
+                      <label class="field">
+                        <span class="label">Art style</span>
+                        <select id="av-create-style" aria-label="Virtual host art style">
+                          <option value="anime">Soft Anime (1024×1536)</option>
+                          <option value="chibi">Chibi (1024×1536)</option>
+                          <option value="flat">Flat Vector (1024×1024)</option>
+                        </select>
+                      </label>
+                      <label class="field">
+                        <span class="label">Auto-edit layers</span>
+                        <select id="av-create-expr" aria-label="Virtual host expression preset">
+                          <option value="standard" selected>Standard · + Smile &amp; Surprised (9 edits)</option>
+                          <option value="none">Fast · Core mouth/blink only (7 edits)</option>
+                          <option value="full">Full · All 5 expressions (12 edits)</option>
+                        </select>
+                      </label>
+                    </div>
+                    <label class="field">
+                      <span class="label">Character description (hair, eyes, outfit, vibe)</span>
+                      <textarea id="av-create-prompt" rows="2" placeholder="e.g. Friendly late-20s tech host with wavy dark hair, glasses, warm brown eyes, olive overshirt over a white tee"></textarea>
+                    </label>
+                    <label class="field">
+                      <span class="label">Optional reference image (I2I — leave empty for T2I)</span>
+                      <input type="file" id="av-create-ref" accept=".png,.jpg,.jpeg,.webp">
+                    </label>
+                    <details class="small muted">
+                      <summary>Base rigging system prompt (auto-applied)</summary>
+                      <p class="small muted" id="av-create-sysprompt" style="margin:6px 0 0">Straight-on front face, centered head, open eyes with visible whites, bangs above brows, neutral closed mouth, solid #00B140 green background.</p>
+                    </details>
+                    <div class="row-between wrap-gap">
+                      <button type="button" class="btn btn-small btn-primary" id="btn-av-create-base">1. Generate Base Portrait</button>
+                      <span class="small muted mono" id="av-create-status"></span>
+                    </div>
+                    <div class="avatar-creator-preview" id="av-create-step2" hidden>
+                      <img id="av-create-preview-img" class="avatar-draft-img" alt="Generated base virtual host portrait">
+                      <div class="stack-xs flex-1-min">
+                        <label class="field">
+                          <span class="label">Virtual host name</span>
+                          <input type="text" id="av-create-name" maxlength="60" placeholder="e.g. Alex">
                         </label>
-                        <label class="btn btn-xs avatar-upload-btn" title="Import a custom .bcpuppet package">
-                          <span>+ Upload .bcpuppet</span>
-                          <input type="file" id="card-avatar-upload" accept=".bcpuppet,.zip" hidden>
-                        </label>
+                        <p class="small muted" style="margin:0">Looks good? Auto-generate segmentation map, bald inpaint, blink lids, 4 mouth visemes, and expressions with Ideogram 4.6 Dev Snapback.</p>
+                        <button type="button" class="btn btn-small btn-primary" id="btn-av-create-build">2. Auto-Generate Layers &amp; Pack .bcpuppet</button>
                       </div>
                     </div>
                   </div>
-                  <span class="small muted" id="card-avatar-look">MIT BaoCut presets lazy-download on first playback.</span>
+                  <div class="row-between wrap-gap">
+                    <div class="row-gap-sm wrap-gap" id="card-avatar-filters"></div>
+                    <span class="small muted" id="card-avatar-selected-label"></span>
+                  </div>
+                  <div class="avatar-gallery" id="card-avatar-gallery" role="listbox" aria-label="Virtual host presets"></div>
+                  <span class="small muted" id="card-avatar-look">Click any host portrait to assign. MIT BaoCut presets cache automatically.</span>
                 </div>
                 <div class="info-callout small stack-xs">
                   <span class="eyebrow">How Voice Continuity Stays Locked</span>

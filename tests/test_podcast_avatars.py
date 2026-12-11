@@ -196,3 +196,143 @@ def test_avatar_api_routes_roundtrip(tmp_path: Path, monkeypatch):
     r_del = client.delete(f"/podcast/api/avatars/{aid}")
     assert r_del.status_code == 200
 
+
+def _write_synthetic_partmap_and_base(tmp_path: Path):
+    from PIL import Image
+
+    w, h = 256, 384
+    bg = (0, 177, 64)
+    base = np.full((h, w, 3), bg, dtype=np.uint8)
+    part = np.full((h, w, 3), bg, dtype=np.uint8)
+    bald = np.full((h, w, 3), bg, dtype=np.uint8)
+
+    # Back hair (blue)
+    base[40:260, 50:206] = (45, 55, 110)
+    part[40:260, 50:206] = (0, 0, 255)
+    # Body / clothes (grey)
+    base[200:384, 40:216] = (80, 90, 100)
+    part[200:384, 40:216] = (128, 128, 128)
+    bald[200:384, 40:216] = (80, 90, 100)
+    # Neck (orange)
+    base[180:210, 110:146] = (235, 195, 170)
+    part[180:210, 110:146] = (255, 128, 0)
+    bald[180:210, 110:146] = (235, 195, 170)
+    # Face (yellow)
+    base[70:185, 80:176] = (242, 206, 182)
+    part[70:185, 80:176] = (255, 255, 0)
+    bald[55:185, 80:176] = (242, 206, 182)
+    # Eyes (sclera white + iris cyan)
+    for x0, x1 in ((95, 120), (136, 161)):
+        base[110:130, x0:x1] = (250, 250, 252)
+        part[110:130, x0:x1] = (255, 255, 255)
+        base[113:127, x0 + 6 : x1 - 6] = (60, 110, 180)
+        part[113:127, x0 + 6 : x1 - 6] = (0, 255, 255)
+    # Brows (purple)
+    base[96:102, 95:122] = (40, 30, 30)
+    part[96:102, 95:122] = (128, 0, 255)
+    base[96:102, 134:161] = (40, 30, 30)
+    part[96:102, 134:161] = (128, 0, 255)
+    # Mouth (dark red)
+    base[154:160, 116:140] = (150, 70, 70)
+    part[154:160, 116:140] = (128, 0, 0)
+    # Side hair (magenta) + Front hair (red)
+    base[90:210, 62:82] = (45, 55, 110)
+    part[90:210, 62:82] = (255, 0, 255)
+    base[40:92, 72:184] = (55, 65, 130)
+    part[40:92, 72:184] = (255, 0, 0)
+
+    lids = base.copy()
+    lids[110:130, 95:120] = (242, 206, 182)
+    lids[120:123, 95:120] = (30, 25, 25)
+    lids[110:130, 136:161] = (242, 206, 182)
+    lids[120:123, 136:161] = (30, 25, 25)
+
+    smile = base.copy()
+    smile[150:166, 110:146] = (210, 90, 95)
+
+    paths: dict[str, Path] = {}
+    for key, arr in (
+        ("base", base),
+        ("partmap", part),
+        ("bald", bald),
+        ("lids", lids),
+        ("smile", smile),
+    ):
+        p = tmp_path / f"{key}.png"
+        Image.fromarray(arr, mode="RGB").save(p, "PNG")
+        paths[key] = p
+    for mk in ("half", "open", "round", "wide"):
+        m_arr = base.copy()
+        m_arr[150:166, 114:142] = (180, 60, 70)
+        p = tmp_path / f"mouth_{mk}.png"
+        Image.fromarray(m_arr, mode="RGB").save(p, "PNG")
+        paths[f"mouth_{mk}"] = p
+    return paths
+
+
+def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch):
+    from h3_app.podcast import avatar_creator
+
+    t2i_p = avatar_creator.build_base_portrait_prompt("silver hair, blue hoodie", style="anime", has_reference=False)
+    assert "#00B140" in t2i_p and "silver hair, blue hoodie" in t2i_p
+    i2i_p = avatar_creator.build_base_portrait_prompt("keep glasses", style="chibi", has_reference=True)
+    assert "attached reference image" in i2i_p and "chibi" in i2i_p.lower()
+
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    puppet_bytes, thumb_webp = avatar_creator.slice_and_pack_bcpuppet(
+        name="Synth Host",
+        style="anime",
+        base_path=paths["base"],
+        partmap_path=paths["partmap"],
+        bald_path=paths["bald"],
+        lids_path=paths["lids"],
+        mouth_paths={k: paths[f"mouth_{k}"] for k in ("half", "open", "round", "wide")},
+        expression_paths={"smile": paths["smile"]},
+    )
+    assert thumb_webp[:4] == b"RIFF"
+    model = podcast_avatars.validate_bcpuppet_bytes(puppet_bytes)
+    assert model["format"] == "baocut-puppet"
+    layer_ids = {l["id"] for l in model["layers"]}
+    for expected in ("back_hair", "body", "face", "eye_L", "eye_R", "eye_L_closed", "eye_R_closed", "mouth", "expr_smile", "side_hair", "front_hair", "brows"):
+        assert expected in layer_ids
+    mouth_layer = next(l for l in model["layers"] if l["id"] == "mouth")
+    assert mouth_layer["visemes"] == ["closed", "half", "open", "round", "wide"]
+
+    # End-to-end 2-step Ideogram 4.6 Dev orchestration with mocked generator
+    calls = []
+
+    def _fake_ideogram(req, _services, _runtime, *, progress=None):
+        calls.append((req.snapback, bool(req.reference_images), req.width, req.height))
+        if not req.reference_images:
+            return [str(paths["base"])], {}
+        if "segmentation map" in req.prompt:
+            return [str(paths["partmap"])], {}
+        if "bare bald head" in req.prompt:
+            return [str(paths["bald"])], {}
+        if "blinking" in req.prompt:
+            return [str(paths["lids"])], {}
+        return [str(paths["mouth_open"])], {}
+
+    monkeypatch.setattr(avatar_creator, "generate_ideogram46", _fake_ideogram)
+    astore = podcast_avatars.PodcastAvatarStore(tmp_path / "store")
+    draft = avatar_creator.generate_base_avatar(
+        avatar_root=astore.root,
+        user_prompt="friendly host",
+        style="anime",
+        services=object(),
+        runtime=None,  # type: ignore[arg-type]
+    )
+    entry = avatar_creator.build_puppet_from_draft(
+        avatar_store=astore,
+        draft_id=draft["draft_id"],
+        name="Mock AI Host",
+        expression_preset="none",
+        services=object(),
+        runtime=None,  # type: ignore[arg-type]
+    )
+    assert entry["id"].startswith("custom-mock-ai-host-")
+    assert calls[0] == (False, False, 1024, 1536)  # base T2I
+    assert calls[1][0] is False and calls[1][1] is True  # partmap snapback=False
+    assert all(c[0] is True and c[1] is True for c in calls[2:])  # bald/lids/mouths snapback=True
+
+
