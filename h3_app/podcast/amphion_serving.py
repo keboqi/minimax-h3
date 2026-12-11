@@ -101,32 +101,27 @@ AMPHION_MODEL_PRESETS: tuple[dict[str, str], ...] = (
 _COHOST_PREAMBLE: dict[str, str] = {
     "en": (
         "LIVE TALK-SHOW CO-HOST ROLE: You are a human podcast co-host in a lively, spontaneous studio talk show with your co-host. "
-        "You are NOT an AI assistant—never say 'How can I help you', never refer to yourself as AmphionLive or an assistant, "
+        "You are NOT an AI assistant—never say 'How can I help you', 'On it', 'Ready when you are', or refer to yourself as AmphionLive or an assistant, "
         "and never read stage directions, bullet numbers, or markdown aloud. "
-        "CRITICAL CONVERSATION RULE: NEVER repeat, paraphrase, or summarize what your co-host just said—do not open turns with "
-        "'Got it—so...', 'Makes sense—so...', or 'Yep, exactly...' followed by the same fact. "
-        "Every single turn (1–2 crisp sentences) must push the show forward with a NEW fact, concrete example, playful pushback, "
-        "or the next topic beat. Silent studio cues may arrive in brackets like [STAGE NOTE: ...]—never read or mention the brackets "
-        "or a producer aloud; simply weave that new point naturally into your next spoken line."
+        "CRITICAL PACING RULE: NEVER repeat, paraphrase, or echo what your co-host just said or what you already said earlier. "
+        "Move smoothly through each planned beat in order—each turn (1–2 crisp sentences) must bring a NEW fact, concrete example, or playful pushback. "
+        "Once you deliver the final closing takeaway or sign-off, stop cleanly—never trade repeated goodbyes."
     ),
     "zh": (
         "直播脱口秀播客搭档身份：你是一位正在录音棚里与搭档即兴对谈的播客主持人。"
-        "你不是 AI 助手——绝不要说「有什么可以帮你」或自称 AmphionLive/助手，也不要念出舞台提示、编号或 Markdown 符号。"
-        "核心对谈铁律：绝不要复述、改写或总结搭档刚刚说过的观点——禁止连续用「明白了，所以……」「没错，就是……」把同一个事实来回倒腾。"
-        "每次发言控制在 1–2 句短促有力的口语，必须推进到新的事实、具体案例、反问或下一个节拍。"
-        "如果收到方括号内的静默导播提示（如 [STAGE NOTE: ...]），绝不要念出方括号或提及导播，直接把提示的新角度自然融入你下一句对谈里。"
+        "你不是 AI 助手——绝不要说「有什么可以帮你」「收到」「随时准备好」或自称 AmphionLive/助手，也不要念出舞台提示、编号或 Markdown 符号。"
+        "核心节奏铁律：绝不要复述、改写或重复搭档刚刚说过的观点，也不要重复你自己说过的话。"
+        "请顺着本章节拍逐条推进，每次发言控制在 1–2 句自然口语，必须带来新的事实、案例或追问。收束或道别一次即可，绝不要反复互道再见。"
     ),
     "ja": (
         "ライブトーク番組の共同ホスト：あなたはスタジオで相方と軽快に掛け合うポッドキャストのホストです。"
-        "AIアシスタントではありません。「何かお手伝いできますか」とは言わず、箇条書きやト書きを読み上げないでください。"
-        "最重要ルール：相方が今言った内容を言い換えて繰り返さないでください。毎ターン1〜2文で必ず新しい事実・具体例・反論・次のトピックへ前進してください。"
-        "角括弧のサイレントメモ（[STAGE NOTE: ...]）が届いても読み上げず、次の発言に自然に織り込んでください。"
+        "AIアシスタントではありません。「何かお手伝いできますか」「了解です」とは言わず、箇条書きやト書きを読み上げないでください。"
+        "最重要ルール：相方や自分が直前に言った内容を繰り返さず、毎ターン1〜2文で必ず次のトピック・新しい事実へ前進してください。締めの挨拶は一度だけで終えてください。"
     ),
     "ko": (
         "라이브 토크쇼 공동 호스트: 당신은 스튜디오에서 파트너와 생동감 있게 수다를 떠는 팟캐스트 진행자입니다. "
-        "AI 어시스턴트가 아니므로 '무엇을 도와드릴까요'라고 말하지 말고 지문이나 번호를 읽지 마세요. "
-        "핵심 규칙: 파트너가 방금 한 말을 다시 요약하거나 반복하지 마세요. 매 턴 1–2문장으로 반드시 새로운 사실, 구체적 사례, 반론, 또는 다음 주제로 대화를 앞으로 끌고 가세요. "
-        "대괄호 메모([STAGE NOTE: ...])가 와도 소리 내어 읽지 말고 다음 대사에 자연스럽게 녹여 말하세요."
+        "AI 어시스턴트가 아니므로 '무엇을 도와드릴까요', '알겠습니다'라고 말하지 말고 지문이나 번호를 읽지 마세요. "
+        "핵심 규칙: 파트너나 본인이 방금 한 말을 반복하거나 요약하지 말고, 매 턴 1–2문장으로 다음 주제와 새로운 사실로 이어 가세요. 끝인사는 한 번만 깔끔하게 마무리하세요."
     ),
 }
 
@@ -486,6 +481,8 @@ def amphion_serve_command(
         str(max(1, int(talker_procs))),
         "--talker-mode",
         "thread",
+        "--reply-overlap",
+        "cut",
         "--reply-gap-ms",
         "80",
         "--no-greeting",
@@ -622,35 +619,39 @@ def _kickoff_text(card: dict[str, Any], lang: str) -> str:
     return tpl.format(name=name, partner=partner)
 
 
-# Calibrated to AmphionLive-1.0 V4.3 null-state yield head (`decode_presets.py` v4.1: yield_threshold=0.005,
-# bias_window=[10, 38]) and tuned for talk-show turn-taking mapped to H3's `backchannel_level` (`low` | `mid` | `high`).
+# Calibrated to AmphionLive-1.0 V4.3 null-state yield head (`decode_presets.py` v4.1) for dual-host cross-wiring.
+# Key invariants from upstream `engine.py`:
+#   - `force_reply_after` MUST exceed the ~1.15 s cross-wire round-trip (playout prime + Talker delay + bias_window[0]),
+#     otherwise a host self-triggers in silence before its partner's voice arrives and repeats its own last turn verbatim.
+#   - `replay_barge_in=False` prevents yielded hosts from re-hearing old frames and restarting the exact same sentence.
+#   - Moderate `start_pad_bias` avoids opening duplicate replies in silence while still keeping handoffs snappy.
 AMPHION_INTERACTION_PROFILES: dict[str, dict[str, Any]] = {
     "low": {
-        "yield_threshold": 0.02,
+        "yield_threshold": 0.025,
         "yield_window": 3,
         "min_user_speech_frames": 5,
         "yield_speech_grace_frames": 3,
-        "bias_window": [10, 38],
-        "start_pad_bias": -1.3,
-        "force_reply_after": 1.5,
+        "bias_window": [10, 34],
+        "start_pad_bias": -0.9,
+        "force_reply_after": 3.5,
     },
     "mid": {
-        "yield_threshold": 0.008,
+        "yield_threshold": 0.012,
         "yield_window": 3,
         "min_user_speech_frames": 4,
         "yield_speech_grace_frames": 3,
-        "bias_window": [6, 36],
-        "start_pad_bias": -1.5,
-        "force_reply_after": 1.3,
+        "bias_window": [8, 32],
+        "start_pad_bias": -1.1,
+        "force_reply_after": 3.0,
     },
     "high": {
-        "yield_threshold": 0.005,
+        "yield_threshold": 0.006,
         "yield_window": 3,
-        "min_user_speech_frames": 2,
+        "min_user_speech_frames": 3,
         "yield_speech_grace_frames": 3,
-        "bias_window": [3, 34],
-        "start_pad_bias": -1.9,
-        "force_reply_after": 1.0,
+        "bias_window": [5, 30],
+        "start_pad_bias": -1.5,
+        "force_reply_after": 2.4,
     },
 }
 
@@ -669,16 +670,15 @@ def amphion_decode_overrides(
     g = clamp(float(guidance_scale), *GUIDANCE_RANGE)
     # Higher guidance / positive eop_bias gently lowers pad bias so the host jumps in briskly.
     eop = float(eop_bias) if eop_bias is not None else 0.05
-    g_shift = (g - 1.7) * 1.2
-    temp_shift = float(temperature_delta) * 1.5
-    start_pad_bias = round(clamp(float(prof["start_pad_bias"]) - (eop - 0.05) * 2.5 - g_shift + temp_shift, -3.5, -0.5), 2)
+    g_shift = (g - 1.7) * 0.8
+    temp_shift = float(temperature_delta) * 1.0
+    start_pad_bias = round(clamp(float(prof["start_pad_bias"]) - (eop - 0.05) * 2.0 - g_shift + temp_shift, -2.5, -0.5), 2)
     # In AmphionLive (`batched_engine.py`), `opening_pad_bias` is only active inside `bias_window` AFTER
-    # the other host speaks (so it never triggers at t=0 during silence). Keep it brisk for the opener and
-    # gently negative (never positive!) for the second speaker so they don't stall after the opening hook.
+    # the other host speaks (never at t=0). Keep it brisk for the opener and gently negative for the listener.
     if speak_first:
-        opening_pad_bias = round(clamp(start_pad_bias - 0.6, -3.5, -1.5), 2)
+        opening_pad_bias = round(clamp(start_pad_bias - 0.5, -2.8, -1.2), 2)
     else:
-        opening_pad_bias = round(clamp(start_pad_bias + 0.5, -1.5, -0.5), 2)
+        opening_pad_bias = round(clamp(start_pad_bias + 0.3, -1.3, -0.5), 2)
     return {
         "start_pad_bias": start_pad_bias,
         "opening_pad_bias": opening_pad_bias,
@@ -688,7 +688,7 @@ def amphion_decode_overrides(
         "min_user_speech_frames": int(prof["min_user_speech_frames"]),
         "yield_speech_grace_frames": int(prof["yield_speech_grace_frames"]),
         "force_reply_after": float(prof["force_reply_after"]),
-        "replay_barge_in": True,
+        "replay_barge_in": False,
     }
 
 
@@ -743,6 +743,7 @@ class _AmphionSessionStream:
         self._in_reply = False
         self._playout_primed = False
         self._yield_count = 0
+        self._suppressed_repeat = False
         self._last_stats: dict[str, Any] = {}
         self._error: str | None = None
         self._closed = False
@@ -816,6 +817,8 @@ class _AmphionSessionStream:
                             self._text_parts.append(delta)
                     elif etype == "reply.done":
                         self._in_reply = False
+                        if ev.get("audio_suppressed") == "repeat":
+                            self._suppressed_repeat = True
                     elif etype == "yield":
                         # Barge-in: drop any unplayed queued audio so interruption takes effect immediately.
                         self._audio_chunks.clear()
@@ -882,6 +885,8 @@ class _AmphionSessionStream:
             self._text_parts.clear()
             yields = self._yield_count
             self._yield_count = 0
+            suppressed_repeat = self._suppressed_repeat
+            self._suppressed_repeat = False
             in_reply = self._in_reply and not self._closed
 
             can_pop = False
@@ -932,6 +937,7 @@ class _AmphionSessionStream:
                 "speaking": bool(in_reply or not is_pad),
                 "in_reply": in_reply,
                 "yields": yields,
+                "suppressed_repeat": suppressed_repeat,
                 "buffered_samples": self._buffered_samples,
             }
             if self._last_stats:
@@ -1370,18 +1376,20 @@ def _norm_turn_text(text: str) -> str:
 
 
 def _has_verbatim_span_repeat(norm_a: str, norm_b: str) -> bool:
-    """True when two normalized turns share an exact short-turn match or a 5-word / 10-CJK-char verbatim span."""
+    """True when two normalized turns share an exact short-turn match, truncated prefix, or 5-word/10-CJK-char span."""
     if not norm_a or not norm_b:
         return False
-    # Exact or near-exact short turn repeat (catches "Bye! Talk soon." / "Take care!" loops).
     shorter, longer = (norm_a, norm_b) if len(norm_a) <= len(norm_b) else (norm_b, norm_a)
     if len(shorter) >= 7 and (shorter == longer or (shorter in longer and len(shorter) / float(len(longer)) >= 0.70)):
+        return True
+    # Catch truncated yield restarts like "on it lets get" vs "on it lets get this episode wrapped up".
+    if len(shorter) >= 10 and len(shorter.split()) >= 3 and longer.startswith(shorter):
         return True
     cjk_a = "".join(_CJK_RE.findall(norm_a))
     cjk_b = "".join(_CJK_RE.findall(norm_b))
     if len(cjk_a) >= 4 and len(cjk_b) >= 4:
         cs, cl = (cjk_a, cjk_b) if len(cjk_a) <= len(cjk_b) else (cjk_b, cjk_a)
-        if cs == cl or (len(cs) >= 8 and cs in cl):
+        if cs == cl or (len(cs) >= 6 and cl.startswith(cs)) or (len(cs) >= 8 and cs in cl):
             return True
         if len(cs) >= 10:
             for i in range(0, len(cs) - 9):
@@ -1449,19 +1457,21 @@ def _beat_is_covered(beat_text: str, spoken_norm: str) -> bool:
 
 
 class AmphionBeatDirector:
-    """In-ear producer cue controller for greedy-decoded AmphionLive-1.0 sessions.
+    """Passive, zero-injection repetition-loop & clean-closing observer for AmphionLive-1.0 sessions.
 
-    Because AmphionLive's Thinker decodes greedily (`argmax`), two cross-wired QA sessions can
-    drift into paraphrasing the same point back and forth instead of advancing through planned
-    chapter beats. This controller watches live `reply.text` turns and silently injects short
-    `[STAGE NOTE: ...]` cues via `input.text` (`respond=False`) ONLY into an idle host to:
-      1. Break repetition loops on the very first repeated turn;
-      2. Pace through planned chapter beats across the chapter window;
-      3. Balance one-sided monologues; and
-      4. Land a clean declarative wrap-up and studio pause near the end of the chapter.
+    Critically, this observer NEVER injects mid-session `input.text(role="user")` messages:
+    AmphionLive treats `role="user"` text as a human speaking directly to an assistant (causing
+    "On it—ready when you are!" replies), resets `s.last_reply_start = None` (disabling upstream
+    `talker.py`'s built-in `mute_repeat` guard), and pauses audio stepping during insert prefill.
+
+    Instead, it passively watches completed `reply.text` turns and server `audio_suppressed` flags to:
+      1. Mute cross-wiring (`closing_mute`) and stop cleanly right after sign-off or full beat coverage
+         (preventing post-closing "Bye! Talk soon." ping-pong); and
+      2. Catch same-host verbatim self-repeats OR 2 repeated turns within a 4-turn sliding window,
+         rewinding the audio cleanly back before the repeat for either clean completion or one
+         fresh clean-KV continuation leg strictly on uncovered beats.
     """
 
-    _COOLDOWN_TICKS = 24  # ~3.2 s minimum between stage notes to the same host
     _REPETITION_THRESHOLD = 0.45
 
     def __init__(
@@ -1487,42 +1497,43 @@ class AmphionBeatDirector:
         self.name_a = str(name_a or "Host A").strip()
         self.name_b = str(name_b or "Host B").strip()
 
-        # Schedule beats[1:] evenly across [18% .. 76%] of the chapter duration (beat 0 is the opener).
-        self._beat_schedule: list[tuple[int, float]] = []
-        if self.target_duration_s >= 15.0 and len(self.beats) >= 2:
-            rem_count = len(self.beats) - 1
-            if rem_count == 1:
-                self._beat_schedule.append((1, self.target_duration_s * 0.45))
-            else:
-                start_s = self.target_duration_s * 0.18
-                end_s = self.target_duration_s * 0.76
-                span = max(4.0, end_s - start_s)
-                for off in range(rem_count):
-                    sched = start_s + span * (off / float(rem_count - 1))
-                    self._beat_schedule.append((1 + off, sched))
-
-        self._nudged_beats: set[int] = set()
         self._pending_turn: dict[str, list[str]] = {"host_a": [], "host_b": []}
         self._pending_start_tick: dict[str, int | None] = {"host_a": None, "host_b": None}
         self._quiet_ticks: dict[str, int] = {"host_a": 0, "host_b": 0}
         self._recent_turns: deque[tuple[str, str]] = deque(maxlen=8)
+        self._last_turn_by_role: dict[str, str] = {"host_a": "", "host_b": ""}
+        self._recent_repeat_window: deque[tuple[bool, int]] = deque(maxlen=4)
         self._clean_turns: dict[str, list[str]] = {"host_a": [], "host_b": []}
         self._spoken_parts: list[str] = []
-        self._last_inject_tick: dict[str, int] = {"host_a": -999, "host_b": -999}
-        self._closing_sent: set[str] = set()
-        self._closing_turns_after_cue = 0
         self._signoff_roles: set[str] = set()
+        self._first_signoff_tick: int | None = None
+        self._turns_after_signoff = 0
         self._all_beats_covered_tick: int | None = None
-        self._monologue_nudged_tick: int = -999
-        self._pending_pivot: tuple[str, str, int | None] | None = None
-        self.repeat_streak = 0
-        self._first_repeat_tick: int | None = None
+        self._turns_after_all_beats = 0
         self.closing_mute = False
         self.ready_to_finish = False
         self.stop_now = False
         self.loop_locked = False
         self.rewind_to_tick: int | None = None
-        self.injected_count = 0
+
+    def has_signoff(self) -> bool:
+        return bool(self._signoff_roles)
+
+    def _spoken_norm(self) -> str:
+        joined = " ".join(self._spoken_parts)
+        return re.sub(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", " ", joined.casefold())
+
+    def beat_coverage_fraction(self) -> float:
+        if not self.beats:
+            return 0.0
+        spoken_norm = self._spoken_norm()
+        covered = sum(1 for b in self.beats if _beat_is_covered(b["text"], spoken_norm))
+        return covered / float(len(self.beats))
+
+    def final_beat_covered(self) -> bool:
+        if not self.beats:
+            return False
+        return _beat_is_covered(self.beats[-1]["text"], self._spoken_norm())
 
     def all_beats_covered(self) -> bool:
         """True when every planned beat (including the final beat) has appeared in the spoken transcript."""
@@ -1545,92 +1556,14 @@ class AmphionBeatDirector:
             "host_b": " ".join(self._clean_turns["host_b"]).strip()[:4000],
         }
 
-    def _spoken_norm(self) -> str:
-        joined = " ".join(self._spoken_parts)
-        return re.sub(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", " ", joined.casefold())
-
-    def _next_uncovered_beat(self, spoken_norm: str, *, prefer_unnudged: bool = True) -> tuple[int, dict[str, Any]] | None:
-        if len(self.beats) < 2:
-            return None
-        if prefer_unnudged:
-            for idx in range(1, len(self.beats)):
-                if idx not in self._nudged_beats and not _beat_is_covered(self.beats[idx]["text"], spoken_norm):
-                    return idx, self.beats[idx]
-        for idx in range(1, len(self.beats)):
-            if not _beat_is_covered(self.beats[idx]["text"], spoken_norm):
-                return idx, self.beats[idx]
-        return None
-
-    def _can_inject(self, role: str, tick: int, pair: Any) -> bool:
-        if (tick - self._last_inject_tick.get(role, -999)) < self._COOLDOWN_TICKS:
-            return False
-        is_in_reply = getattr(pair, "is_in_reply", None)
-        if callable(is_in_reply) and is_in_reply(role):
-            return False
-        return True
-
-    def _send_note(self, role: str, cue: str, tick: int, pair: Any) -> bool:
-        inject = getattr(pair, "inject_text", None)
-        if not callable(inject) or not cue.strip():
-            return False
-        try:
-            inject(role, cue, respond=False)
-        except Exception:
-            return False
-        self._last_inject_tick[role] = tick
-        self.injected_count += 1
-        return True
-
-    def _fmt_pivot_cue(self, beat_text: str | None, *, is_repeat: bool) -> str:
-        zh = self.language == "zh"
-        if beat_text:
-            if is_repeat:
-                if zh:
-                    return f"[STAGE NOTE: 你们正在重复刚才的观点——绝不要再复述或附和。立刻用 1–2 句自然切入下一个新要点：{beat_text}]"
-                return (
-                    f"[STAGE NOTE: You are repeating the previous point—DO NOT restate or agree with it again. "
-                    f"Pivot immediately in 1–2 crisp sentences to this next beat: {beat_text}]"
-                )
-            if zh:
-                return f"[STAGE NOTE: 请自然推进到下一个节拍，不要重复刚才的内容，用 1–2 句带出：{beat_text}]"
-            return (
-                f"[STAGE NOTE: Advance the conversation now—do not repeat what was just said. "
-                f"Bring up this next beat naturally in 1–2 crisp sentences: {beat_text}]"
-            )
-        if zh:
-            return "[STAGE NOTE: 你们正在重复同一个观点——立刻换一个全新的具体角度、反例或追问推进对话，不要再附和刚才的话。]"
-        return (
-            "[STAGE NOTE: You are repeating the same point—drop it immediately and jump to a fresh concrete angle, "
-            "example, or playful counterpoint in 1–2 sentences.]"
-        )
-
-    def _fmt_closing_cue(self, *, is_closer: bool) -> str:
-        final_beat = self.beats[-1]["text"] if self.beats else ""
-        zh = self.language == "zh"
-        if not is_closer:
-            if zh:
-                return "[STAGE NOTE: 本节即将收尾——搭档收束后给一句简短自然的呼应即可，然后保持安静结束本章，不要再开新话题。]"
-            return "[STAGE NOTE: Chapter wrapping up—give at most one brief closing line after your co-host lands the takeaway, then pause quietly.]"
-        if self.is_final_chapter:
-            if zh:
-                beat_part = f"落点「{final_beat}」，" if final_beat else ""
-                return f"[STAGE NOTE: 最后 10 秒——{beat_part}用 1–2 句温暖有力地总结并向听众道别，然后保持安静。]"
-            beat_part = f" on ({final_beat})" if final_beat else ""
-            return f"[STAGE NOTE: Final 10 seconds—deliver a warm 1–2 sentence closing takeaway{beat_part} and thank listeners, then pause quietly.]"
-        if self.next_chapter_title:
-            if zh:
-                beat_part = f"围绕「{final_beat}」" if final_beat else ""
-                return f"[STAGE NOTE: 最后 10 秒——{beat_part}用一句利落的结论收束本章并自然过渡到下一节「{self.next_chapter_title}」，然后保持安静。]"
-            beat_part = f" on ({final_beat})" if final_beat else ""
-            return (
-                f"[STAGE NOTE: Final 10 seconds—wrap up cleanly in 1–2 sentences{beat_part} with a crisp bridge "
-                f"into \"{self.next_chapter_title}\", then pause quietly.]"
-            )
-        if zh:
-            beat_part = f"围绕「{final_beat}」" if final_beat else ""
-            return f"[STAGE NOTE: 最后 10 秒——{beat_part}用一句完整利落的陈述句收束本章，然后保持安静。]"
-        beat_part = f" on ({final_beat})" if final_beat else ""
-        return f"[STAGE NOTE: Final 10 seconds—wrap up this chapter with a crisp declarative takeaway{beat_part}, then pause quietly.]"
+    def _should_finish_instead_of_continue(self, elapsed_s: float) -> bool:
+        if self.target_duration_s <= 0.0:
+            return False  # Live Studio always rolls over rather than stopping
+        if self.has_signoff() or self.closing_mute:
+            return True
+        if self.beats and (self.all_beats_covered() or (self.beat_coverage_fraction() >= 0.75 and self.final_beat_covered())):
+            return elapsed_s >= max(16.0, self.target_duration_s * 0.40)
+        return elapsed_s >= max(24.0, self.target_duration_s * 0.75)
 
     def observe_tick(
         self,
@@ -1642,7 +1575,8 @@ class AmphionBeatDirector:
         a_spoke_frames: int = 0,
         b_spoke_frames: int = 0,
     ) -> None:
-        """Inspect one duplex tick and inject silent stage cues when needed."""
+        """Passively inspect one duplex tick for repetition loops, sign-offs, and clean beat completion."""
+        del pair, a_spoke_frames, b_spoke_frames
         for role, delta, msg in (
             ("host_a", str(getattr(step, "text_a", "") or ""), getattr(step, "msg_a", {}) or {}),
             ("host_b", str(getattr(step, "text_b", "") or ""), getattr(step, "msg_b", {}) or {}),
@@ -1656,148 +1590,87 @@ class AmphionBeatDirector:
                 self._quiet_ticks[role] += 1
 
             in_reply = bool(msg.get("in_reply"))
+            server_suppressed_repeat = bool(msg.get("suppressed_repeat"))
             if self._pending_turn[role] and ((not in_reply) or self._quiet_ticks[role] >= 3):
                 turn_text = " ".join("".join(self._pending_turn[role]).split()).strip()
                 turn_start = self._pending_start_tick[role] if self._pending_start_tick[role] is not None else tick
                 self._pending_turn[role].clear()
                 self._pending_start_tick[role] = None
-                if turn_text:
-                    # Check repetition against the last 8 completed turns across BOTH hosts (catches A<->B and A<->A).
-                    recent_slice = list(self._recent_turns)
-                    max_sim = max((_turn_repetition_score(turn_text, prev) for _, prev in recent_slice), default=0.0)
-                    is_signoff = _is_signoff_text(turn_text)
-                    self._recent_turns.append((role, turn_text))
+                if not turn_text:
+                    continue
 
-                    if is_signoff and self.target_duration_s >= 15.0 and elapsed_s >= max(12.0, self.target_duration_s * 0.40):
-                        self._signoff_roles.add(role)
+                norm = _norm_turn_text(turn_text)
+                is_signoff = _is_signoff_text(turn_text)
+                prev_same_role = self._last_turn_by_role.get(role, "")
+                same_role_verbatim = bool(
+                    prev_same_role and _has_verbatim_span_repeat(norm, _norm_turn_text(prev_same_role))
+                )
+                max_sim = max((_turn_repetition_score(turn_text, prev) for _, prev in self._recent_turns), default=0.0)
+                is_repeat = server_suppressed_repeat or same_role_verbatim or (max_sim >= self._REPETITION_THRESHOLD)
 
-                    if max_sim >= self._REPETITION_THRESHOLD:
-                        self.repeat_streak += 1
-                        if self._first_repeat_tick is None:
-                            self._first_repeat_tick = max(6, int(turn_start) - 2)
-                        # Sign-off ping-pong ("Bye! Talk soon." x N) or repeating after all beats landed: stop immediately.
-                        if is_signoff or self.closing_mute or (
-                            self.target_duration_s >= 15.0
-                            and elapsed_s >= max(18.0, self.target_duration_s * 0.50)
-                            and self.all_beats_covered()
-                        ):
+                self._recent_turns.append((role, turn_text))
+                self._last_turn_by_role[role] = turn_text
+
+                if is_signoff and self.target_duration_s >= 15.0 and elapsed_s >= max(12.0, self.target_duration_s * 0.35):
+                    self._signoff_roles.add(role)
+                    if self._first_signoff_tick is None:
+                        self._first_signoff_tick = tick
+                elif self._first_signoff_tick is not None and not is_repeat:
+                    self._turns_after_signoff += 1
+
+                if is_repeat:
+                    repeat_cut = max(6, int(turn_start) - 2)
+                    self._recent_repeat_window.append((True, repeat_cut))
+                    repeats_in_window = [cut for flag, cut in self._recent_repeat_window if flag]
+                    earliest_cut = min(repeats_in_window) if repeats_in_window else repeat_cut
+
+                    # Trigger immediately on: sign-off ping-pong, server-suppressed repeat, same-host
+                    # back-to-back verbatim self-repeat, or >=2 repeats inside the last 4 turns.
+                    if is_signoff or self.closing_mute:
+                        self.closing_mute = True
+                        self.ready_to_finish = True
+                        self.stop_now = True
+                        self.rewind_to_tick = earliest_cut
+                        return
+                    if server_suppressed_repeat or same_role_verbatim or len(repeats_in_window) >= 2:
+                        self.rewind_to_tick = earliest_cut
+                        if self._should_finish_instead_of_continue(elapsed_s):
                             self.closing_mute = True
                             self.ready_to_finish = True
                             self.stop_now = True
-                            self.rewind_to_tick = self._first_repeat_tick
-                            return
-                        # Strike 2: greedy argmax KV-cache induction head is locked -> break out cleanly for fresh leg!
-                        if self.repeat_streak >= 2:
+                        else:
                             self.loop_locked = True
-                            self.rewind_to_tick = self._first_repeat_tick
-                            return
-                        # Strike 1: try an in-ear pivot cue to the idle co-host on the next uncovered beat.
-                        other = "host_b" if role == "host_a" else "host_a"
-                        spoken_norm = self._spoken_norm()
-                        nxt = self._next_uncovered_beat(spoken_norm, prefer_unnudged=True)
-                        beat_idx = nxt[0] if nxt is not None else None
-                        beat_txt = nxt[1]["text"] if nxt is not None else None
-                        cue = self._fmt_pivot_cue(beat_txt, is_repeat=True)
-                        self._pending_pivot = (other, cue, beat_idx)
-                    else:
-                        self.repeat_streak = 0
-                        self._first_repeat_tick = None
-                        self._clean_turns[role].append(turn_text)
-                        self._spoken_parts.append(turn_text)
-                        if self._closing_sent:
-                            self._closing_turns_after_cue += 1
+                        return
+                else:
+                    # Only count substantive turns (>= 4 words or >= 6 CJK chars) in the repeat window
+                    # so a brief 2-word acknowledgement never masks an ongoing loop.
+                    cjk_len = len(_CJK_RE.findall(norm))
+                    if len(norm.split()) >= 4 or cjk_len >= 6:
+                        self._recent_repeat_window.append((False, tick))
+                    self._clean_turns[role].append(turn_text)
+                    self._spoken_parts.append(turn_text)
+                    if self._all_beats_covered_tick is not None:
+                        self._turns_after_all_beats += 1
 
-        # Check clean episode/chapter finish conditions (prevents post-signoff "Bye! Talk soon!" ping-pong).
+        # Clean episode/chapter finish conditions (mute cross-wiring so force_reply_after never ping-pongs).
         if self.target_duration_s >= 15.0 and not self.closing_mute:
             if len(self._signoff_roles) >= 2:
                 self.closing_mute = True
                 self.ready_to_finish = True
                 return
-            if self._closing_sent and self._closing_turns_after_cue >= 2:
+            if self._first_signoff_tick is not None and (
+                self._turns_after_signoff >= 1 or (tick - self._first_signoff_tick) >= 32
+            ):
                 self.closing_mute = True
                 self.ready_to_finish = True
                 return
-            if self.beats and elapsed_s >= max(22.0, self.target_duration_s * 0.55) and self.all_beats_covered():
+            if self.beats and elapsed_s >= max(20.0, self.target_duration_s * 0.50) and self.all_beats_covered():
                 if self._all_beats_covered_tick is None:
                     self._all_beats_covered_tick = tick
-                elif (tick - self._all_beats_covered_tick) >= 28:
-                    # All planned beats landed + gave the partner ~3.7 s for a natural reaction -> wrap cleanly!
+                elif self._turns_after_all_beats >= 1 or (tick - self._all_beats_covered_tick) >= 26:
                     self.closing_mute = True
                     self.ready_to_finish = True
                     return
-
-        if self.closing_mute:
-            return
-
-        # 1. Flush any pending anti-repetition pivot as soon as the target (or either) host is idle.
-        if self._pending_pivot is not None:
-            pref_role, cue, beat_idx = self._pending_pivot
-            alt_role = "host_b" if pref_role == "host_a" else "host_a"
-            chosen = pref_role if self._can_inject(pref_role, tick, pair) else (alt_role if self._can_inject(alt_role, tick, pair) else None)
-            if chosen is not None and self._send_note(chosen, cue, tick, pair):
-                if beat_idx is not None:
-                    self._nudged_beats.add(beat_idx)
-                self._pending_pivot = None
-                return
-
-        # 2. Clean chapter closing cue once we reach 80% of target_duration_s.
-        if self.target_duration_s >= 20.0 and elapsed_s >= self.target_duration_s * 0.80:
-            closer_role = self.beats[-1]["speaker"] if self.beats else "host_b"
-            other_role = "host_b" if closer_role == "host_a" else "host_a"
-            if closer_role not in self._closing_sent and self._can_inject(closer_role, tick, pair):
-                if self._send_note(closer_role, self._fmt_closing_cue(is_closer=True), tick, pair):
-                    self._closing_sent.add(closer_role)
-                    return
-            if other_role not in self._closing_sent and closer_role in self._closing_sent and self._can_inject(other_role, tick, pair):
-                if self._send_note(other_role, self._fmt_closing_cue(is_closer=False), tick, pair):
-                    self._closing_sent.add(other_role)
-                    return
-            return
-
-        # 3. Scheduled chapter beat progression (never skips beats or lets chapter stall on beat 0/1).
-        if self._beat_schedule:
-            spoken_norm = self._spoken_norm()
-            for beat_idx, sched_s in self._beat_schedule:
-                if beat_idx in self._nudged_beats:
-                    continue
-                if elapsed_s < sched_s:
-                    break
-                beat = self.beats[beat_idx]
-                if _beat_is_covered(beat["text"], spoken_norm):
-                    self._nudged_beats.add(beat_idx)
-                    continue
-                pref_role = beat["speaker"]
-                alt_role = "host_b" if pref_role == "host_a" else "host_a"
-                chosen = None
-                if self._can_inject(pref_role, tick, pair):
-                    chosen = pref_role
-                elif elapsed_s >= sched_s + 4.0 and self._can_inject(alt_role, tick, pair):
-                    chosen = alt_role
-                if chosen is not None:
-                    cue = self._fmt_pivot_cue(beat["text"], is_repeat=False)
-                    if self._send_note(chosen, cue, tick, pair):
-                        self._nudged_beats.add(beat_idx)
-                        return
-                break
-
-        # 4. One-sided monologue guard (nudge the quiet host to jump in if severely imbalanced).
-        total_voiced = int(a_spoke_frames) + int(b_spoke_frames)
-        if elapsed_s >= 14.0 and total_voiced >= 45 and (tick - self._monologue_nudged_tick) >= 75:
-            ratio_a = a_spoke_frames / float(total_voiced)
-            quiet_role = "host_a" if ratio_a < 0.22 else ("host_b" if ratio_a > 0.78 else None)
-            if quiet_role is not None and self._can_inject(quiet_role, tick, pair):
-                spoken_norm = self._spoken_norm()
-                nxt = self._next_uncovered_beat(spoken_norm, prefer_unnudged=True)
-                if nxt is not None:
-                    cue = self._fmt_pivot_cue(nxt[1]["text"], is_repeat=False)
-                elif self.language == "zh":
-                    cue = "[STAGE NOTE: 立刻插话接一句 1–2 句的新观点或追问，别一直保持沉默。]"
-                else:
-                    cue = "[STAGE NOTE: Jump in right now with a punchy 1–2 sentence reaction, question, or new angle—share the mic!]"
-                if self._send_note(quiet_role, cue, tick, pair):
-                    if nxt is not None:
-                        self._nudged_beats.add(nxt[0])
-                    self._monologue_nudged_tick = tick
 
 
 def _wait_process_group_gone(pgid: int, *, grace_s: float = 10.0, kill_wait_s: float = 5.0) -> None:

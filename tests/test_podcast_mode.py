@@ -5666,10 +5666,12 @@ class AmphionLiveBackendTests(unittest.TestCase):
         self.assertIn("voice_sample", ws_a.sent_json[0])
         dec_a = ws_a.sent_json[0]["decode"]
         dec_b = ws_b.sent_json[0]["decode"]
-        self.assertAlmostEqual(dec_a["yield_threshold"], 0.008, places=4)
+        self.assertAlmostEqual(dec_a["yield_threshold"], 0.012, places=4)
         self.assertEqual(dec_a["yield_window"], 3)
         self.assertEqual(dec_a["yield_speech_grace_frames"], 3)
-        self.assertEqual(dec_a["bias_window"], [6, 36])
+        self.assertEqual(dec_a["bias_window"], [8, 32])
+        self.assertIs(dec_a["replay_barge_in"], False)
+        self.assertGreaterEqual(dec_a["force_reply_after"], 2.5)
         # Opener gets brisk negative opening_pad_bias; listener gets gentler negative opening_pad_bias (never positive,
         # since AmphionLive only applies opening_pad_bias inside bias_window AFTER the opener speaks).
         self.assertLess(dec_a["opening_pad_bias"], dec_b["opening_pad_bias"])
@@ -5953,81 +5955,50 @@ class AmphionLiveBackendTests(unittest.TestCase):
             {"speaker": "host_b", "text": "NVFP4 quantization shrinks 122B weights to fit on a single 96GB Blackwell GPU"},
             {"speaker": "host_a", "text": "Real-time 7.5Hz streaming latency stays under 200ms end to end"},
         ]
-        director = amphion_serving.AmphionBeatDirector(
-            beats=beats,
-            target_duration_s=60.0,
-            language="en",
-            is_final_chapter=False,
-            next_chapter_title="Audio Mastering Tricks",
-            name_a="Alex",
-            name_b="Maya",
-        )
         pair = _FakePair()
         silent = np.zeros(schema.FRAME_SAMPLES, dtype=np.float32)
 
-        def _tick(t: int, elapsed: float, ta: str = "", tb: str = "", in_a: bool = False, in_b: bool = False):
-            pair.in_reply["host_a"] = in_a
-            pair.in_reply["host_b"] = in_b
-            step = haru_serving.DuplexTick(
-                silent, silent, ta, tb,
-                {"is_pad": not bool(ta), "in_reply": in_a},
-                {"is_pad": not bool(tb), "in_reply": in_b},
-            )
-            director.observe_tick(t, elapsed, step, pair, a_spoke_frames=20, b_spoke_frames=20)
+        # 1) Passive observer NEVER injects mid-session input.text (avoids "On it!" assistant replies & mute_repeat reset).
+        d_passive = amphion_serving.AmphionBeatDirector(beats=beats, target_duration_s=60.0, language="en")
+        for t, el, ta, tb in (
+            (10, 4.0, "The 122B is the full model size, only 10B active weights load into VRAM.", ""),
+            (25, 7.0, "", "Got it—122B is the full model size, only 10B active weights load into VRAM."),
+            (40, 10.0, "Yep, 122B is the full model size, only 10B active weights load into VRAM.", ""),
+        ):
+            step = haru_serving.DuplexTick(silent, silent, ta, tb, {"is_pad": not bool(ta), "in_reply": False}, {"is_pad": not bool(tb), "in_reply": False})
+            d_passive.observe_tick(t, el, step, pair, a_spoke_frames=20, b_spoke_frames=20)
+        self.assertEqual(injected, [], "Passive director must never inject mid-session role=user stage notes")
+        self.assertTrue(d_passive.loop_locked)
+        self.assertEqual(d_passive.rewind_to_tick, 23)
+        self.assertEqual(len(d_passive.uncovered_beats()), 2)
 
-        # Simulate the exact greedy echo loop reported by the user:
-        _tick(1, 1.0, tb="The 122B is the full model size, but only 10B active weights load into VRAM and the rest stays off-chip.")
-        _tick(5, 2.0, ta="Got it—so the 122B is the total, but only 10B loads into VRAM. That's the trick keeping latency low.")
-        _tick(10, 3.5, tb="Yep, exactly. Only the active experts get loaded into VRAM, so the rest stays off-chip and keeps it snappy.")
-        # Repetition circuit breaker must have fired and injected Beat 2 to idle host_a with respond=False!
-        self.assertGreaterEqual(len(injected), 1)
-        role0, cue0, resp0 = injected[0]
-        self.assertEqual(role0, "host_a")
-        self.assertIs(resp0, False)
-        self.assertIn("[STAGE NOTE:", cue0)
-        self.assertIn("NVFP4", cue0)
-
-        # Advance to scheduled beat 3 window (~76% -> 45.6s) while beat 3 is still uncovered.
-        _tick(280, 46.0)
-        self.assertTrue(any("200ms" in cue for _, cue, _ in injected), f"Expected scheduled beat 3 cue in {injected}")
-
-        # Advance past 80% closing window (50s) -> must inject closing bridge cue referencing next chapter.
-        _tick(340, 50.0)
-        self.assertTrue(any("Audio Mastering Tricks" in cue for _, cue, _ in injected), f"Expected closing bridge cue in {injected}")
-
-        # 2) Short sign-off ping-pong ("Bye! Talk soon." x N) & 5-word phrase repeats must score 1.0 and trigger clean stop.
+        # 2) Same-host back-to-back verbatim self-repeat (e.g. Alex repeating same sentence twice) triggers immediately,
+        #    and truncated yield prefixes ("On it—let's get" vs "On it—let's get this episode wrapped up.") are caught.
         self.assertEqual(amphion_serving._turn_repetition_score("Bye! Talk soon.", "Bye, talk soon!"), 1.0)
         self.assertEqual(
-            amphion_serving._turn_repetition_score(
-                "So the takeaway: fast enough to feel instant, slow enough to keep the audio rich.",
-                "And that's the whole game—fast enough to feel instant, slow enough to keep the audio rich. Push it further.",
-            ),
+            amphion_serving._turn_repetition_score("On it—let's get", "On it—let's get this episode wrapped up."),
             1.0,
         )
+        d_self = amphion_serving.AmphionBeatDirector(beats=beats, target_duration_s=60.0, language="en")
+        dup = "That's the whole studio in one workstation GPU—zero bleed, full control."
+        for t, el, ta in ((12, 5.0, dup), (30, 8.0, dup)):
+            step = haru_serving.DuplexTick(silent, silent, ta, "", {"is_pad": False, "in_reply": False}, {"is_pad": True, "in_reply": False})
+            d_self.observe_tick(t, el, step, pair, a_spoke_frames=25, b_spoke_frames=25)
+        self.assertTrue(d_self.loop_locked)
+        self.assertEqual(d_self.rewind_to_tick, 28)
+        self.assertEqual(d_self.clean_transcript()["host_a"], dup)
+
+        # 3) Single-host sign-off + 1 partner turn (or both signing off) engages closing_mute & ready_to_finish.
         d_signoff = amphion_serving.AmphionBeatDirector(beats=beats, target_duration_s=60.0, language="en", is_final_chapter=True)
         for t, el, ta, tb in (
-            (10, 30.0, "Thanks for listening, everyone. See you next week!", ""),
-            (20, 34.0, "", "Alright listeners, thank you for tuning in to Episode 14. See you next week!"),
+            (10, 30.0, "Alright, that's it for Episode 14—thank you all for tuning in, and we'll see you next week!", ""),
+            (24, 33.0, "", "Such a fun chat today, happy mixing everyone!"),
         ):
             step = haru_serving.DuplexTick(silent, silent, ta, tb, {"is_pad": not bool(ta), "in_reply": False}, {"is_pad": not bool(tb), "in_reply": False})
             d_signoff.observe_tick(t, el, step, pair, a_spoke_frames=40, b_spoke_frames=40)
-        self.assertTrue(d_signoff.closing_mute, "Both hosts signing off must mute cross-wiring to prevent Bye! Talk soon! ping-pong")
+        self.assertTrue(d_signoff.has_signoff())
+        self.assertTrue(d_signoff.closing_mute, "Sign-off + partner wrap-up must mute cross-wiring to prevent goodbye ping-pong")
         self.assertTrue(d_signoff.ready_to_finish)
-
-        # 3) Strike 2 on greedy KV-cache repetition loop sets loop_locked + rewind_to_tick and omits repeats from clean_transcript.
-        d_loop = amphion_serving.AmphionBeatDirector(beats=beats, target_duration_s=60.0, language="en")
-        loop_line = "Right, and that's the whole trick—when the voices know each other, the pauses and overlaps just flow."
-        for t, el, ta, tb in (
-            (10, 4.0, loop_line, ""),
-            (25, 6.0, "", loop_line),   # Strike 1 -> stage note pivot
-            (40, 8.0, loop_line, ""),   # Strike 2 -> KV-cache locked -> loop_locked + rewind
-        ):
-            step = haru_serving.DuplexTick(silent, silent, ta, tb, {"is_pad": not bool(ta), "in_reply": False}, {"is_pad": not bool(tb), "in_reply": False})
-            d_loop.observe_tick(t, el, step, pair, a_spoke_frames=30, b_spoke_frames=30)
-        self.assertTrue(d_loop.loop_locked)
-        self.assertEqual(d_loop.rewind_to_tick, 23)
-        self.assertEqual(d_loop.clean_transcript()["host_b"], "")
-        self.assertEqual(d_loop.clean_transcript()["host_a"], loop_line)
 
 
 if __name__ == "__main__":

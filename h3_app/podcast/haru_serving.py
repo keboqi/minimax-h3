@@ -2253,6 +2253,8 @@ def _run_crosswired_websocket_scene(
             meta_out["hit_hard_cap"] = (not stopped_naturally) and (not dead_air_stall) and (not loop_breakout) and (mutual_pad_run == 0)
             meta_out["dead_air_stall"] = dead_air_stall
             meta_out["loop_breakout"] = loop_breakout
+            meta_out["signoff_reached"] = bool(amphion_director.has_signoff()) if amphion_director is not None else False
+            meta_out["uncovered_beats"] = amphion_director.uncovered_beats() if amphion_director is not None else []
             meta_out["max_gap_s"] = round(max_mutual_pad_run * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE), 2)
             meta_out["dead_air_ratio"] = round(total_mutual_pad_frames / float(max(1, len(frames_a))), 3)
             meta_out["a_spoke_frames"] = a_spoke_frames
@@ -2510,13 +2512,21 @@ def render_dual_stem_scene(
             elapsed_s = len(trimmed_a) / float(SAMPLE_RATE_NATIVE)
             remaining_s = float(eff_duration_s) - elapsed_s
             stalled_mid = bool(meta_buf.get("dead_air_stall"))
-            loop_breakout_mid = bool(meta_buf.get("loop_breakout"))
+            signoff_done = bool(meta_buf.get("signoff_reached"))
+            uncovered_mid = list(meta_buf.get("uncovered_beats") or [])
+            loop_breakout_mid = (
+                bool(meta_buf.get("loop_breakout"))
+                and cont_idx == 1
+                and not signoff_done
+                and bool(uncovered_mid)
+            )
             short_long_chapter = (
                 eff_duration_s >= 90
+                and not signoff_done
                 and elapsed_s < float(eff_duration_s) * 0.65
                 and remaining_s >= 25.0
             )
-            if not ((stalled_mid and remaining_s >= 15.0) or (loop_breakout_mid and remaining_s >= 10.0) or short_long_chapter):
+            if not ((stalled_mid and remaining_s >= 15.0) or (loop_breakout_mid and remaining_s >= 12.0) or short_long_chapter):
                 break
 
             raw_a, raw_b = trimmed_a, trimmed_b
@@ -2534,11 +2544,15 @@ def render_dual_stem_scene(
                 last_spk = str(meta_buf.get("last_speaker") or "host_a")
                 next_spk = "host_b" if last_spk == "host_a" else "host_a"
 
-            rem_beats = _select_remaining_beats(
-                beats,
-                elapsed_s=elapsed_s,
-                target_duration_s=float(eff_duration_s),
-                transcript=tx_buf,
+            rem_beats = (
+                uncovered_mid
+                if (loop_breakout_mid and uncovered_mid)
+                else _select_remaining_beats(
+                    beats,
+                    elapsed_s=elapsed_s,
+                    target_duration_s=float(eff_duration_s),
+                    transcript=tx_buf,
+                )
             )
             cont_tweak = attempt_tweak
             if loop_breakout_mid:
@@ -2612,6 +2626,8 @@ def render_dual_stem_scene(
             meta_buf["hit_hard_cap"] = bool(leg_meta.get("hit_hard_cap"))
             meta_buf["dead_air_stall"] = bool(leg_meta.get("dead_air_stall"))
             meta_buf["loop_breakout"] = bool(leg_meta.get("loop_breakout"))
+            meta_buf["signoff_reached"] = bool(meta_buf.get("signoff_reached") or leg_meta.get("signoff_reached"))
+            meta_buf["uncovered_beats"] = list(leg_meta.get("uncovered_beats") or [])
             meta_buf["max_gap_s"] = float(leg_meta.get("max_gap_s") or 0.0)
             meta_buf["a_spoke_frames"] = voiced_a_total + int(leg_meta.get("a_spoke_frames") or 0)
             meta_buf["b_spoke_frames"] = voiced_b_total + int(leg_meta.get("b_spoke_frames") or 0)
@@ -2622,7 +2638,12 @@ def render_dual_stem_scene(
         # Hard-cap cutoff rescue: if Haru ran past the grace window mid-sentence after solid banter,
         # rewind to the latest clean pause and run one short wrap-up leg focused on the final beat.
         voiced_total = int(meta_buf.get("a_spoke_frames") or 0) + int(meta_buf.get("b_spoke_frames") or 0)
-        if bool(meta_buf.get("hit_hard_cap")) and not bool(meta_buf.get("dead_air_stall")) and voiced_total >= 16:
+        if (
+            bool(meta_buf.get("hit_hard_cap"))
+            and not bool(meta_buf.get("dead_air_stall"))
+            and not bool(meta_buf.get("signoff_reached"))
+            and voiced_total >= 16
+        ):
             rew_a, rew_b, rewound_s = _rewind_to_last_pause(raw_a, raw_b)
             if rewound_s > 0.0 and len(rew_a) >= 4 * FRAME_SAMPLES:
                 last_spk = str(meta_buf.get("last_speaker") or "host_a")
