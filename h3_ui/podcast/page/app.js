@@ -505,6 +505,10 @@
     const curCtx = Number($("serving-context-window")?.value || state.project?.serving?.max_model_len || (amp ? 16384 : 32768));
     syncContextWindowSelect($("serving-context-window"), curCtx, { remoteOverride: remote, backendOverride: backend, modelOverride: curModel });
     updateContextWindowHint(curCtx, { remoteOverride: remote, backendOverride: backend, modelOverride: curModel });
+    const beatField = $("serving-beat-mode-field");
+    if (beatField) beatField.hidden = !amp;
+    const beatSel = $("serving-beat-mode");
+    if (beatSel) beatSel.value = state.project?.serving?.beat_mode || "timed";
   }
   const canRunHaru = () => hasGpu() || hasRemoteHaru();
   const isJobActive = () => Boolean(state.activeRun?.active);
@@ -1648,6 +1652,12 @@
         : (allowAllContextOptions()
           ? "Haru context window (max_model_len)"
           : `Haru context window (peaked at ${formatCtxK(peak)} on this GPU; H200: 128K, B200/B300: 256K)`);
+    }
+    const beatModeSel = $("render-beat-mode-select");
+    if (beatModeSel) {
+      const amp = isAmphionBackend(activeBackend);
+      beatModeSel.hidden = !amp;
+      beatModeSel.value = state.project.serving?.beat_mode || "timed";
     }
     const parSel = $("render-parallel-select");
     if (parSel) {
@@ -3151,6 +3161,7 @@
       sleep_mode: $("serving-sleep").value,
       model_path: nextModel,
       max_model_len: chosenCtx,
+      beat_mode: $("serving-beat-mode")?.value || state.project.serving?.beat_mode || "timed",
     };
     await persistProject();
     $("serving-menu").open = false;
@@ -3479,6 +3490,17 @@
     updateContextWindowHint(tokens);
     await persistProject({ serving: state.project.serving });
     toast(`${engineDisplayName()} context window set to ${formatCtxK(tokens)} (${tokens.toLocaleString()} tokens).`);
+  }));
+
+  $("render-beat-mode-select")?.addEventListener("change", guard(async (e) => {
+    if (!state.project) return;
+    const mode = String(e.target.value || "timed") === "embed" ? "embed" : "timed";
+    state.project.serving.beat_mode = mode;
+    if ($("serving-beat-mode")) $("serving-beat-mode").value = mode;
+    await persistProject({ serving: state.project.serving });
+    toast(mode === "timed"
+      ? "AmphionLive beat mode: Auto Timed Triggers (mid-call input.text)."
+      : "AmphionLive beat mode: Embedded Beats (system prompt).");
   }));
 
   $("render-parallel-select").addEventListener("change", guard(async (e) => {

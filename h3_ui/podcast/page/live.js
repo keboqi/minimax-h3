@@ -265,13 +265,37 @@ window.H3PodcastLive = (() => {
             renderLiveBeatsUI();
           },
         });
+        const isAmphion = state.project?.serving?.backend === "amphion_live";
+        const triggerBtn = isAmphion
+          ? h("button", {
+              type: "button",
+              class: "btn btn-xs",
+              text: "▶",
+              title: liveSim.active
+                ? "Inject this beat live via AmphionLive input.text (no reconnect)"
+                : "Go Live to trigger this beat mid-call via AmphionLive input.text",
+              disabled: !liveSim.active || !String(beat.text || beat.cue || "").trim(),
+              onclick: () => {
+                if (!liveSim.active || !liveSim.ws || liveSim.ws.readyState !== WebSocket.OPEN) return;
+                liveSim.ws.send(JSON.stringify({
+                  type: "trigger_beat",
+                  index: idx,
+                  speaker: beat.speaker === "host_b" ? "host_b" : "host_a",
+                  cue: beat.cue || "",
+                  text: beat.text || "",
+                }));
+                toast(`Triggered Beat #${idx + 1} live → ${beat.speaker === "host_b" ? nameB : nameA}`);
+              },
+            })
+          : null;
+        const actions = triggerBtn ? [triggerBtn, upBtn, downBtn, delBtn] : [upBtn, downBtn, delBtn];
         return h("div", { class: `turn-card live-beat-card ${beat.speaker === "host_b" ? "is-b" : "is-a"}` },
           h("div", { class: "row-between wrap-gap" },
             h("div", { class: "row-gap-sm" },
               h("span", { class: "beat-num mono", text: String(idx + 1) }),
               sel,
             ),
-            h("div", { class: "row-gap-sm" }, upBtn, downBtn, delBtn),
+            h("div", { class: "row-gap-sm" }, ...actions),
           ),
           cueInput,
           textInput,
@@ -703,6 +727,7 @@ window.H3PodcastLive = (() => {
       $("btn-live-pivot").disabled = !liveSim.active;
       const nudgeBtn = $("btn-live-nudge");
       if (nudgeBtn) nudgeBtn.disabled = !liveSim.active;
+      renderLiveBeatsUI();
       const saveBtn = $("btn-live-save");
       if (saveBtn) {
         saveBtn.disabled = !liveSim.takeId;
@@ -930,13 +955,21 @@ window.H3PodcastLive = (() => {
         } else if (msg.type === "pivoted") {
           const langTag = msg.language ? ` [${String(msg.language).toUpperCase()}]` : "";
           const beatTag = msg.beat_count ? ` · ${msg.beat_count} guided ${msg.beat_count === 1 ? "beat" : "beats"}` : "";
+          const modeTag = msg.inline_inject ? " (live input.text)" : "";
           if (msg.first_speaker === "host_a" || msg.first_speaker === "host_b") {
             liveSim.firstSpeaker = msg.first_speaker;
             render();
           }
-          appendMarker(`✓ Live pivot active${langTag}${beatTag} at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
+          appendMarker(`✓ Live pivot active${modeTag}${langTag}${beatTag} at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
+        } else if (msg.type === "beat_triggered") {
+          const num = typeof msg.index === "number" ? `#${msg.index + 1}` : "";
+          const kind = msg.auto ? "⏱ Auto beat" : "▶ Beat";
+          const spk = msg.speaker_name || (msg.speaker === "host_b" ? "Host B" : "Host A");
+          const snippet = String(msg.cue || msg.text || "").slice(0, 72);
+          appendMarker(`${kind} ${num} → ${spk} at ${fmtTime((msg.elapsed_s || 0) * 1000)}: ${snippet}`);
         } else if (msg.type === "rollover") {
-          appendMarker(`↻ Refreshed live memory window seamlessly at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
+          const how = msg.native_continuation ? "via AmphionLive --continuation" : "seamlessly";
+          appendMarker(`↻ Refreshed live memory window ${how} at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
         } else if (msg.type === "anti_loop") {
           const st = getState();
           const nextName = msg.next_speaker === "host_b"

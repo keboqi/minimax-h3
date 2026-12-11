@@ -160,6 +160,13 @@
             <select id="serving-context-window" aria-label="Haru context window"></select>
             <span class="small muted mono" id="serving-context-hint"></span>
           </label>
+          <label class="field" id="serving-beat-mode-field" hidden>
+            <span class="label">Beat trigger mode (AmphionLive)</span>
+            <select id="serving-beat-mode" aria-label="AmphionLive beat trigger mode">
+              <option value="timed">Auto Timed Beats (mid-call input.text)</option>
+              <option value="embed">Embedded Beats (system prompt)</option>
+            </select>
+          </label>
           <div class="popover-actions">
             <button type="button" class="btn btn-small btn-primary" id="btn-save-serving">Save serving config</button>
           </div>
@@ -666,6 +673,10 @@
               <select id="render-backend-select" class="select-subtle" aria-label="Podcast serving engine"></select>
               <select id="render-model-select" class="select-subtle" aria-label="Podcast model"></select>
               <select id="render-context-select" class="select-subtle" aria-label="Context window"></select>
+              <select id="render-beat-mode-select" class="select-subtle" aria-label="AmphionLive beat trigger mode" hidden title="AmphionLive native mid-call input.text timed beat trigger vs embedding beats in the system prompt">
+                <option value="timed">Timed Beats (input.text)</option>
+                <option value="embed">Embedded Beats (Prompt)</option>
+              </select>
               <select id="render-parallel-select" class="select-subtle" aria-label="Parallel chapters">
                 <option value="1">1× Sequential (Recommended · Best quality &amp; 3.5s tail)</option>
                 <option value="2">2× Parallel (Faster · auto-recovers bad takes 1×)</option>

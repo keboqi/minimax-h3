@@ -604,6 +604,53 @@ def _kickoff_text(card: dict[str, Any], lang: str) -> str:
     return tpl.format(name=name, partner=partner)
 
 
+def format_amphion_beat_injection(
+    beat: dict[str, Any],
+    *,
+    speaker_name: str,
+    partner_name: str,
+    language: str = "en",
+) -> str:
+    """Format one guided beat as a concise in-character `input.text` trigger (`respond=True`)."""
+    text = str(beat.get("text") or "").strip()
+    cue = str(beat.get("cue") or "").strip()
+    body = f"({cue}) {text}".strip() if (cue and text) else (text or cue)
+    if not body:
+        return ""
+    who = str(speaker_name or "Host").strip()
+    other = str(partner_name or "your co-host").strip()
+    lang = str(language or "en").strip().lower()
+    if lang == "zh":
+        return f"由{who}对{other}自然聊起：{body}"
+    if lang == "ja":
+        return f"{who}として{other}へ自然に話しかけてください：{body}"
+    if lang == "ko":
+        return f"{who} 역할로 {other}에게 자연스럽게 이야기하세요: {body}"
+    return f"Speak now as {who} to {other}: {body}"
+
+
+def schedule_amphion_beats(
+    beats: list[dict[str, Any]] | None,
+    target_duration_s: float,
+) -> list[tuple[float, int, dict[str, Any]]]:
+    """Compute evenly spaced `(trigger_s, beat_index, beat)` timestamps for beats[1:] over `target_duration_s`.
+
+    Beat 0 is delivered immediately at `t = 0` via the session kickoff `input.text(..., respond=True)`.
+    Subsequent beats `1..N-1` fire at `target_duration_s * (i / N)` so a 4-beat 120 s chapter paces
+    cleanly at `0 s, 30 s, 60 s, 90 s` without cramming all beats into the opening 25 s.
+    """
+    valid = [b for b in (beats or []) if isinstance(b, dict) and str(b.get("text") or b.get("cue") or "").strip()]
+    n = len(valid)
+    dur = max(10.0, float(target_duration_s or 0.0))
+    if n <= 1:
+        return []
+    out: list[tuple[float, int, dict[str, Any]]] = []
+    for idx in range(1, n):
+        trigger_s = round(dur * (idx / float(n)), 2)
+        out.append((trigger_s, idx, valid[idx]))
+    return out
+
+
 # Calibrated to AmphionLive-1.0 V4.3 null-state yield head (`decode_presets.py` v4.1) for dual-host cross-wiring.
 # Key invariants from upstream `engine.py`:
 #   - `force_reply_after` MUST exceed the ~1.15 s cross-wire round-trip (playout prime + Talker delay + bias_window[0]),
@@ -729,6 +776,7 @@ class _AmphionSessionStream:
         self._in_reply = False
         self._playout_primed = False
         self._yield_count = 0
+        self._continued_count = 0
         self._suppressed_repeat = False
         self._last_stats: dict[str, Any] = {}
         self._error: str | None = None
@@ -812,6 +860,8 @@ class _AmphionSessionStream:
                         self._playout_primed = False
                         self._in_reply = False
                         self._yield_count += 1
+                    elif etype == "session.continued":
+                        self._continued_count += 1
                     elif etype == "stats":
                         self._last_stats = ev
                 if etype in {"reply.started", "reply.text", "reply.done", "yield"}:
@@ -871,6 +921,8 @@ class _AmphionSessionStream:
             self._text_parts.clear()
             yields = self._yield_count
             self._yield_count = 0
+            continued = self._continued_count
+            self._continued_count = 0
             suppressed_repeat = self._suppressed_repeat
             self._suppressed_repeat = False
             in_reply = self._in_reply and not self._closed
@@ -923,6 +975,7 @@ class _AmphionSessionStream:
                 "speaking": bool(in_reply or not is_pad),
                 "in_reply": in_reply,
                 "yields": yields,
+                "continued": continued,
                 "suppressed_repeat": suppressed_repeat,
                 "buffered_samples": self._buffered_samples,
             }
@@ -1119,6 +1172,7 @@ class AmphionDuplexPair:
         serialize_prefill: bool = True,
         step_pace_s: float | None = None,
         pace_realtime: bool = False,
+        kickoff_text_override: str = "",
     ) -> tuple["AmphionDuplexPair", Any]:
         from .haru_serving import DuplexTick  # shared tick dataclass
 
@@ -1213,7 +1267,8 @@ class AmphionDuplexPair:
                 lead_stream = stream_a if speak_first_a else stream_b
                 lead_card = card_a if speak_first_a else card_b
                 lead_lang = str(lead_card.get("language") or (lang_a if speak_first_a else lang_b))
-                lead_stream.send_text_input(_kickoff_text(lead_card, lead_lang), role="user", respond=True)
+                kickoff_cue = str(kickoff_text_override or "").strip() or _kickoff_text(lead_card, lead_lang)
+                lead_stream.send_text_input(kickoff_cue, role="user", respond=True)
 
                 # Feed a brief 320 ms silence prime (2 Nemotron chunks) so frame 0 activates cleanly.
                 silence = np.zeros(FRAME_SAMPLES, dtype=np.float32)

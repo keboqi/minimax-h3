@@ -6033,6 +6033,122 @@ class AmphionLiveBackendTests(unittest.TestCase):
         thinker.reset_row(1)
         self.assertEqual(len(thinker._h3_row_hist[1]), 0)
 
+    def test_amphion_timed_beats_offline_and_live_zero_teardown_injections(self) -> None:
+        from h3_app.podcast import amphion_serving
+
+        beats = [
+            {"speaker": "host_a", "cue": "Hook", "text": "Tease the 122B latency myth"},
+            {"speaker": "host_b", "cue": "Reveal", "text": "Only 10B active experts fire per frame"},
+            {"speaker": "host_a", "cue": "Hardware", "text": "How does 122B fit on one 96GB GPU?"},
+            {"speaker": "host_b", "cue": "Proof", "text": "NVFP4 packs experts into 80GB"},
+        ]
+        # 1) Pure schedule math: 4 beats over 120s -> beats[1:] at 30s, 60s, 90s; over 60s -> 15s, 30s, 45s.
+        sched_120 = amphion_serving.schedule_amphion_beats(beats, 120.0)
+        self.assertEqual([t for t, _, _ in sched_120], [30.0, 60.0, 90.0])
+        self.assertEqual([i for _, i, _ in sched_120], [1, 2, 3])
+        sched_60 = amphion_serving.schedule_amphion_beats(beats, 60.0)
+        self.assertEqual([t for t, _, _ in sched_60], [15.0, 30.0, 45.0])
+
+        # 2) Offline `_run_crosswired_websocket_scene` with timed_beats kicks off Beat 0 and injects Beat 1 at 5s on a 10s window.
+        offline_injected: list[tuple[str, str, bool]] = []
+        voiced = np.full(schema.FRAME_SAMPLES, 0.08, dtype=np.float32)
+        silent = np.zeros(schema.FRAME_SAMPLES, dtype=np.float32)
+        tick0 = haru_serving.DuplexTick(voiced, silent, "Teasing 122B.", "", {"is_pad": False}, {"is_pad": True})
+
+        class _FakeTimedPair:
+            def step(self, _fa, _fb, **_kw):
+                return haru_serving.DuplexTick(voiced, voiced, "Talking", "Replying", {"is_pad": False}, {"is_pad": False})
+
+            def inject_text(self, role: str, text: str, *, respond: bool = False) -> None:
+                offline_injected.append((role, text, respond))
+
+            def close(self) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                self.close()
+
+        cfg = haru_serving.HaruServerConfig(backend="amphion_live", port=8765, beat_mode="timed")
+        with mock.patch.object(amphion_serving.AmphionDuplexPair, "open", return_value=(_FakeTimedPair(), tick0)) as amp_open:
+            haru_serving._run_crosswired_websocket_scene(
+                cfg,
+                ref_a_b64="",
+                ref_b_b64="",
+                card_a={"name": "Alex", "partner": "Maya", "language": "en", "is_first_speaker": True},
+                card_b={"name": "Maya", "partner": "Alex", "language": "en", "is_first_speaker": False},
+                guidance_scale=1.7,
+                target_duration_s=10.0,
+                max_frames=45,  # 6.0 s -> Beat 1 scheduled at 5.0 s must fire
+                timed_beats=beats[:2],
+            )
+        self.assertIn("Tease the 122B latency myth", amp_open.call_args.kwargs.get("kickoff_text_override", ""))
+        self.assertEqual(len(offline_injected), 1)
+        self.assertEqual(offline_injected[0][0], "host_b")
+        self.assertIn("Only 10B active experts", offline_injected[0][1])
+        self.assertIs(offline_injected[0][2], True)
+
+        # 3) Live Studio zero-teardown `trigger_beat`, `nudge`, and `pivot` inject via `input.text` without reopening WS.
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.create(example=True)
+        proj["serving"] = {
+            **proj["serving"],
+            "backend": "amphion_live",
+            "port": 8765,
+            "model_path": "AmphionLive/AmphionLive-1.0-9B",
+            "beat_mode": "timed",
+        }
+        preset_wav = self.root / "preset_timed.wav"
+        preset_wav.write_bytes(_tone_wav_bytes(3.0, rate=24000, freq=220.0))
+
+        live_injected: list[tuple[str, str, bool]] = []
+        tick_counter = {"n": 0}
+
+        class _FakeLiveAmpPair:
+            def step(self, _fa, _fb, **_kw):
+                tick_counter["n"] += 1
+                cont = 1 if tick_counter["n"] == 4 else 0
+                return haru_serving.DuplexTick(
+                    silent, silent, "", "", {"is_pad": True, "continued": cont}, {"is_pad": True, "continued": 0}
+                )
+
+            def inject_text(self, role: str, text: str, *, respond: bool = False) -> None:
+                live_injected.append((role, text, respond))
+
+            def close(self) -> None:
+                pass
+
+        live_events: list[dict[str, object]] = []
+        with (
+            mock.patch("h3_app.podcast.live.resolve_preset_audio", return_value=preset_wav),
+            mock.patch.object(amphion_serving.AmphionDuplexPair, "open", return_value=(_FakeLiveAmpPair(), tick0)) as live_open,
+        ):
+            runner = live.LiveSimulatorRunner(
+                proj,
+                self.runtime,
+                live.LiveDirection(topic="Amphion Live Beats", language="en", first_speaker="host_a", beats=beats[:2]),
+                on_event=live_events.append,
+                audio_mode="pcm16",
+                anti_loop=False,
+            )
+            # Queue a manual beat trigger, a fresh-angle nudge, and a mid-call twist pivot before running.
+            runner.request_beat_trigger({"index": 1, "speaker": "host_b", "cue": "Reveal", "text": "Only 10B active experts fire"})
+            runner.request_fresh_angle("Challenge Maya on power draw")
+            runner.request_pivot({"twist": "Now compare with cloud APIs"}, immediate=True)
+            runner.run(pace_realtime=False, max_ticks=10)
+
+        # Must have opened the AmphionLive WebSocket pair ONCE — zero teardowns on beat trigger, nudge, or pivot!
+        self.assertEqual(live_open.call_count, 1)
+        self.assertIn("Tease the 122B latency myth", live_open.call_args.kwargs.get("kickoff_text_override", ""))
+        # Beat trigger, pivot, and nudge all used `inject_text(..., respond=True)`.
+        self.assertGreaterEqual(len(live_injected), 2)
+        self.assertTrue(all(resp is True for _, _, resp in live_injected))
+        self.assertTrue(any(e.get("type") == "beat_triggered" and e.get("speaker") == "host_b" for e in live_events))
+        self.assertTrue(any(e.get("type") == "pivoted" and e.get("inline_inject") is True for e in live_events))
+        self.assertTrue(any(e.get("type") == "rollover" and e.get("native_continuation") is True for e in live_events))
+
 
 if __name__ == "__main__":
     unittest.main()

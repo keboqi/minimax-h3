@@ -58,6 +58,8 @@ SERVING_BACKENDS = ("haru_vllm", "haru_llama", "amphion_live")
 PARALLEL_SERVING_BACKENDS = frozenset({"haru_vllm", "amphion_live"})
 AMPHION_DEFAULT_PORT = 8765
 AMPHION_DEFAULT_MODEL = "AmphionLive/AmphionLive-1.0-9B"
+AMPHION_BEAT_MODES: tuple[str, ...] = ("timed", "embed")
+AMPHION_DEFAULT_BEAT_MODE = "timed"
 DEFAULT_PARALLEL_SCENES = 1
 MAX_PARALLEL_SCENES = 4
 MAX_PARALLEL_TAKES = MAX_PARALLEL_SCENES
@@ -324,6 +326,7 @@ def default_serving() -> dict[str, Any]:
         "sleep_mode": os.getenv("H3_PODCAST_HARU_SLEEP", "auto"),
         "parallel_scenes": par,
         "max_model_len": max_model_len,
+        "beat_mode": AMPHION_DEFAULT_BEAT_MODE,
     }
 
 
@@ -1178,6 +1181,8 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         serving.get("max_model_len"),
         default=base_serving["max_model_len"],
     )
+    raw_beat_mode = str(serving.get("beat_mode") or AMPHION_DEFAULT_BEAT_MODE).strip().lower()
+    serving["beat_mode"] = raw_beat_mode if raw_beat_mode in AMPHION_BEAT_MODES else AMPHION_DEFAULT_BEAT_MODE
 
     raw_sfx_bus = raw.get("sfx_bus") if isinstance(raw.get("sfx_bus"), dict) else {}
     sfx_bus = {

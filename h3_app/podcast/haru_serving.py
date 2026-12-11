@@ -60,6 +60,8 @@ from h3_requirements import (
 
 from . import amphion_serving
 from .schema import (
+    AMPHION_BEAT_MODES,
+    AMPHION_DEFAULT_BEAT_MODE,
     DEFAULT_GUIDANCE_SCALE,
     DEFAULT_PARALLEL_SCENES,
     DEFAULT_SCENE_DURATION_S,
@@ -752,6 +754,7 @@ class HaruServerConfig:
     model_path: str = HARU_DEFAULT_MODEL
     sleep_mode: str = "auto"
     max_model_len: int = HARU_DEFAULT_CONTEXT_TOKENS
+    beat_mode: str = AMPHION_DEFAULT_BEAT_MODE
 
     @classmethod
     def from_project(cls, project: dict[str, Any]) -> "HaruServerConfig":
@@ -780,6 +783,8 @@ class HaruServerConfig:
             default_port = base["port"] if backend == base["backend"] else default_port_for_backend(backend)
             default_model = base["model_path"] if backend == base["backend"] else default_model_for_backend(backend)
             resolved_model = str(serving.get("model_path") or default_model).strip() or default_model
+        raw_beat_mode = str(serving.get("beat_mode") or base.get("beat_mode") or AMPHION_DEFAULT_BEAT_MODE).strip().lower()
+        beat_mode = raw_beat_mode if raw_beat_mode in AMPHION_BEAT_MODES else AMPHION_DEFAULT_BEAT_MODE
         return cls(
             backend=backend,
             endpoint_url=endpoint_url,
@@ -787,6 +792,7 @@ class HaruServerConfig:
             model_path=resolved_model,
             sleep_mode="off" if str(serving.get("sleep_mode") or base["sleep_mode"]).lower() == "off" else "auto",
             max_model_len=ctx_tokens,
+            beat_mode=beat_mode,
         )
 
     @property
@@ -2023,6 +2029,7 @@ def _run_crosswired_websocket_scene(
     meta_out: dict[str, Any] | None = None,
     on_frame_progress: Callable[[float, float], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
+    timed_beats: list[dict[str, Any]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Cross-wire two concurrent `haru_vllm` `/v1/realtime?duplex=1` sessions over a conversational time window."""
     eff_target_s = clamp(float(target_duration_s or DEFAULT_SCENE_DURATION_S), 10.0, float(SCENE_DURATION_RANGE_S[1]))
@@ -2036,12 +2043,33 @@ def _run_crosswired_websocket_scene(
     floor_frames = min(MIN_SCENE_FRAMES, max(12, int(round(target_frames * 0.45))))
     min_stop_frames = min(eff_max_frames, max(floor_frames, int(round(target_frames * clamp(min_stop_ratio, 0.3, 0.95)))))
 
-    speak_first_a = bool(card_a.get("is_first_speaker", True))
+    use_timed_beats = bool(config.backend == "amphion_live" and timed_beats)
+    valid_timed = (
+        [b for b in (timed_beats or []) if isinstance(b, dict) and str(b.get("text") or b.get("cue") or "").strip()]
+        if use_timed_beats
+        else []
+    )
+    name_a = str(card_a.get("name") or "Host A").strip()
+    name_b = str(card_b.get("name") or "Host B").strip()
+    scene_lang = str(card_a.get("language") or card_b.get("language") or "en").strip().lower()
+    if valid_timed:
+        speak_first_a = str(valid_timed[0].get("speaker") or "host_a") != "host_b"
+        kickoff_override = amphion_serving.format_amphion_beat_injection(
+            valid_timed[0],
+            speaker_name=name_a if speak_first_a else name_b,
+            partner_name=name_b if speak_first_a else name_a,
+            language=scene_lang,
+        )
+        beat_schedule = amphion_serving.schedule_amphion_beats(valid_timed, eff_target_s)
+    else:
+        speak_first_a = bool(card_a.get("is_first_speaker", True))
+        kickoff_override = ""
+        beat_schedule = []
+
     temp, top_k, top_p = _sampling_for_guidance(guidance_scale, temperature_delta=temperature_delta)
     seed_a = random.randint(1, 2_147_483_000)
     seed_b = (seed_a + random.randint(17, 99991)) % 2_147_483_000 + 1
-    pair, tick0 = open_duplex_pair(
-        config,
+    open_kwargs: dict[str, Any] = dict(
         card_a=card_a,
         card_b=card_b,
         ref_a_b64=ref_a_b64,
@@ -2058,6 +2086,9 @@ def _run_crosswired_websocket_scene(
         timeout=120.0,
         label_prefix="host",
     )
+    if config.backend == "amphion_live" and kickoff_override:
+        open_kwargs["kickoff_text_override"] = kickoff_override
+    pair, tick0 = open_duplex_pair(config, **open_kwargs)
     with pair:
         last_a, last_b = tick0.frame_a, tick0.frame_b
         frames_a: list[np.ndarray] = [last_a]
@@ -2075,9 +2106,29 @@ def _run_crosswired_websocket_scene(
 
         stopped_naturally = False
         stop_reason = "hard_cap"
+        next_beat_pos = 0
 
         for tick in range(1, eff_max_frames):
             check_cancelled()
+            # AmphionLive timed beat trigger: inject each scheduled beat cleanly via `input.text` (`respond=True`).
+            if beat_schedule and next_beat_pos < len(beat_schedule) and callable(getattr(pair, "inject_text", None)):
+                cur_s = tick * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
+                sched_s, beat_idx, beat_item = beat_schedule[next_beat_pos]
+                if cur_s >= sched_s:
+                    role = "host_b" if str(beat_item.get("speaker") or "") == "host_b" else "host_a"
+                    cue_txt = amphion_serving.format_amphion_beat_injection(
+                        beat_item,
+                        speaker_name=name_b if role == "host_b" else name_a,
+                        partner_name=name_a if role == "host_b" else name_b,
+                        language=scene_lang,
+                    )
+                    if cue_txt:
+                        pair.inject_text(role, cue_txt, respond=True)
+                    next_beat_pos += 1
+                    print(
+                        f"[podcast:amphion] Timed beat {beat_idx + 1}/{len(valid_timed)} -> {role} at {cur_s:.1f}s",
+                        flush=True,
+                    )
             # Cross-wire: feed Host B's previous 133 ms frame into session A, and Host A's into session B.
             step = pair.step(last_b, last_a, tick_label=f"tick {tick}")
             frames_a.append(step.frame_a)
@@ -2351,12 +2402,14 @@ def render_dual_stem_scene(
         # so progress always reflects `eff_duration_s` and Haru keeps natural flow without artificial splits.
         # Only if the session stalls mid-chapter, finishes far short of `eff_duration_s`, or hits the hard
         # duration cap mid-sentence do we seamlessly continue/wrap up on demand.
+        use_amphion_timed = bool(cfg.backend == "amphion_live" and cfg.beat_mode == "timed" and beats)
         card_a, card_b, lang_code = compile_scene_cards(
             project,
             scene_index,
             director_tweak=attempt_tweak,
             target_duration_s=eff_duration_s,
             language_override=language_override,
+            beats_override=[] if use_amphion_timed else None,
             include_closing=True,
             backchannel_level_a=attempt_bc_a,
             backchannel_level_b=attempt_bc_b,
@@ -2399,6 +2452,7 @@ def render_dual_stem_scene(
             meta_out=meta_buf,
             on_frame_progress=frame_progress_cb,
             report=report_cb,
+            timed_beats=beats if use_amphion_timed else None,
         )
 
         # On-demand seamless continuation: if Haru stalled after real speech OR ended far short of a long
@@ -2448,7 +2502,7 @@ def render_dual_stem_scene(
                 project,
                 scene_index,
                 recent_transcript=tx_buf,
-                remaining_beats=rem_beats,
+                remaining_beats=[] if (use_amphion_timed and rem_beats) else rem_beats,
                 target_duration_s=leg_target_s,
                 is_final_leg=True,
                 next_speaker=next_spk,
@@ -2491,6 +2545,7 @@ def render_dual_stem_scene(
                 meta_out=leg_meta,
                 on_frame_progress=frame_progress_cb,
                 report=report_cb,
+                timed_beats=rem_beats if (use_amphion_timed and rem_beats) else None,
             )
             leg_voiced = int(leg_meta.get("a_spoke_frames") or 0) + int(leg_meta.get("b_spoke_frames") or 0)
             if leg_meta.get("dead_air_stall") and leg_voiced < 4:

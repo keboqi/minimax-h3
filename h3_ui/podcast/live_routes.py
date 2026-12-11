@@ -483,6 +483,8 @@ def install_live_routes(
                         runner.request_pivot(msg, immediate=bool(msg.get("immediate", False)))
                     elif mtype == "nudge":
                         runner.request_fresh_angle(str(msg.get("nudge") or ""))
+                    elif mtype == "trigger_beat":
+                        runner.request_beat_trigger(msg)
                     elif mtype == "mix":
                         runner.update_mix(
                             vol_a=msg.get("vol_a"),
