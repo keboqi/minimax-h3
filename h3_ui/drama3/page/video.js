@@ -3,7 +3,13 @@ import {openEffectsPicker} from "./effects_picker.js";
 import {createEffectsPass, layerRegionIds, maskCssUrl} from "./effects_pass.js";
 import {readPref, writePref} from "./layout.js";
 import {paintStage, showStageStills, stageFrame, stageTimeline} from "./stage.js";
-import {createStageInteractor, formatDepthLabel} from "./stage_interact.js";
+import {
+  CURSOR_LIGHT_TYPES,
+  DEFAULT_CURSOR_LIGHT_STRENGTH,
+  DEFAULT_CURSOR_LIGHT_TYPE,
+  createStageInteractor,
+  formatDepthLabel,
+} from "./stage_interact.js";
 
 const EMPTY = Object.freeze([]);
 const startOf = (shot) => shot.start;
@@ -151,6 +157,21 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
       for (const btn of document.querySelectorAll("#stage-interact-mode button[data-mode]")) {
         btn.setAttribute("aria-pressed", String(btn.dataset.mode === mode));
       }
+      const lightControls = $("stage-light-controls");
+      if (lightControls) lightControls.hidden = mode !== "light";
+    }
+    const lightTypeEl = $("stage-light-type");
+    if (lightTypeEl && lightTypeEl.value !== stageInteractor.getLightType()) {
+      lightTypeEl.value = stageInteractor.getLightType();
+    }
+    const lightStrengthPct = Math.round(stageInteractor.getLightStrength() * 100);
+    const lightStrengthEl = $("stage-light-strength");
+    if (lightStrengthEl && Number(lightStrengthEl.value) !== lightStrengthPct) {
+      lightStrengthEl.value = String(lightStrengthPct);
+    }
+    const lightStrengthVal = $("stage-light-strength-val");
+    if (lightStrengthVal && lightStrengthVal.textContent !== `${lightStrengthPct}%`) {
+      lightStrengthVal.textContent = `${lightStrengthPct}%`;
     }
     const interactState = stageInteractor.getState(currentFrame?.shot);
     const focusTarget = interactState?.focusTarget || null;
@@ -179,11 +200,16 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     }
     if (hud) {
       let text = "";
-      if (hoverInfo?.inside && (mode === "focus" || mode === "light" || hoverRegion)) {
+      const zOff = stageInteractor.getLightZOffset?.() || 0;
+      const zTag = Math.abs(zOff) >= 0.05 ? ` (${zOff > 0 ? "+" : ""}${zOff.toFixed(1)}m)` : "";
+      const locked = Boolean(interactState?.lockedLight);
+      if (locked && mode === "light") {
+        text = `3D Light locked${zTag} · Scroll Z · Click to unlock`;
+      } else if (hoverInfo?.inside && (mode === "focus" || mode === "light" || hoverRegion)) {
         const label = formatDepthLabel(hoverInfo.z, hoverRegion);
         if (label) {
           text = mode === "focus" ? `${label} · Click to focus`
-            : mode === "light" ? `3D Light · ${label}`
+            : mode === "light" ? `3D Light · ${label}${zTag} · Click to lock`
               : label;
         }
       } else if (focusTarget?.label) {
@@ -194,6 +220,10 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
         hud.textContent = text;
         hud.hidden = !text;
       }
+    }
+    const saveLightBtn = $("stage-light-save");
+    if (saveLightBtn) {
+      saveLightBtn.disabled = !stageInteractor.getCurrentLightSpec(currentFrame?.shot);
     }
   }
 
@@ -206,6 +236,8 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     onFocusChange: () => updateStageInteractUi(),
     initialMode: "off",
     initialParallax: readPref("3d-look", false) === true,
+    initialLightType: readPref("3d-light-type", DEFAULT_CURSOR_LIGHT_TYPE),
+    initialLightStrength: readPref("3d-light-strength", DEFAULT_CURSOR_LIGHT_STRENGTH),
   });
 
   const stageInteraction = {
@@ -221,16 +253,84 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
       stageInteractor.setParallax(next);
       updateStageInteractUi();
     },
+    lightTypes: CURSOR_LIGHT_TYPES,
+    getLightType: () => stageInteractor.getLightType(),
+    setLightType: (nextType) => {
+      stageInteractor.setLightType(nextType);
+      writePref("3d-light-type", stageInteractor.getLightType());
+      updateStageInteractUi();
+    },
+    getLightStrength: () => stageInteractor.getLightStrength(),
+    setLightStrength: (nextStrength) => {
+      stageInteractor.setLightStrength(nextStrength);
+      writePref("3d-light-strength", stageInteractor.getLightStrength());
+      updateStageInteractUi();
+    },
     clearFocus: () => {
       stageInteractor.clearFocus();
       updateStageInteractUi();
     },
     hasFocus: () => Boolean(stageInteractor.getState(currentFrame?.shot)?.focusTarget),
+    canSaveLight: () => Boolean(stageInteractor.getCurrentLightSpec(currentFrame?.shot)),
+    saveManualLight: async () => {
+      const shot = currentFrame?.shot;
+      const spec = stageInteractor.getCurrentLightSpec(shot);
+      if (!shot || !spec || !effectCall) return false;
+      const round4 = (v) => Math.round(v * 10000) / 10000;
+      const round3 = (v) => Math.round(v * 1000) / 1000;
+      const level = spec.lightStrength <= 0.4 ? "subtle" : (spec.lightStrength >= 0.8 ? "dramatic" : "balanced");
+      const presetMap = {
+        point: {preset: "light_3d", light_type: "point", color: "warm", light_motion: "steady"},
+        sun: {preset: "env_light", light_type: "outdoor", color: "daylight", light_motion: "steady"},
+        moon: {preset: "env_light", light_type: "outdoor", color: "moonlight", light_motion: "steady"},
+        spot: {preset: "light_3d", light_type: "spot", color: "warm", light_motion: "steady"},
+        fire: {preset: "light_3d", light_type: "point", color: "fire", light_motion: "flicker"},
+      };
+      const base = presetMap[spec.lightType] || presetMap.point;
+      const useEmit = Boolean(spec.region?.id && (spec.lightType === "point" || spec.lightType === "spot" || spec.lightType === "fire"));
+      const layer = {
+        ...base,
+        mode: useEmit ? "emit" : "full_frame",
+        ...(useEmit ? {region_id: spec.region.id} : {}),
+        intensity: round3(spec.lightStrength),
+        anchor: [round4(spec.u), round4(spec.v)],
+        ...(spec.z >= 0.15 ? {anchor_z: round3(spec.z)} : {}),
+        light_level: level,
+      };
+      const passShots = state.project?.video?.effect_enhancement?.shots || [];
+      const item = passShots.find((s) => (shot.shot_id && s.shot_id === shot.shot_id) || s.index === shot.index);
+      const existing = Array.isArray(item?.applied)
+        ? item.applied.map((entry) => ({...entry}))
+        : (shot.effects || []).map((preset) => ({preset, mode: "full_frame"}));
+      const maxLayers = state.boot.video?.enhancement_max_layers || 16;
+      const next = [...existing];
+      if (next.length >= maxLayers) {
+        const replaceIdx = next.findLastIndex((entry) => entry.preset === "light_3d" || entry.preset === "env_light");
+        if (replaceIdx >= 0) next[replaceIdx] = layer;
+        else next[next.length - 1] = layer;
+      } else {
+        next.push(layer);
+      }
+      await effectCall("shot", {
+        ...(shot.shot_id ? {shot_id: shot.shot_id} : {}),
+        index: shot.index,
+        effects: next,
+      });
+      stageInteractor.clearLightLock();
+      stageInteractor.setMode("off");
+      updateStageInteractUi();
+      return true;
+    },
     handleStageClick: (event) => {
       if (!state.project?.video || !effectsEnabled(state.project.video, reducedMotion?.matches)) return false;
       const mode = stageInteractor.getMode();
       if (mode === "focus" || event.shiftKey) {
         return stageInteractor.pullFocusAt(event.clientX, event.clientY);
+      }
+      if (mode === "light") {
+        const handled = stageInteractor.toggleLightLockAt(event.clientX, event.clientY);
+        if (handled) updateStageInteractUi();
+        return handled;
       }
       return false;
     },

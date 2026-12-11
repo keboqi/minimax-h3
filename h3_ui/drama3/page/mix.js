@@ -144,6 +144,48 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
             onclick: () => interact?.setMode?.(interact.getMode?.() === id ? "off" : id),
           }, label)));
       })() : null,
+      visualSource() === "stills" && stageInteraction ? (() => {
+        const interact = stageInteraction();
+        const curMode = interact?.getMode?.() || "off";
+        const types = interact?.lightTypes || [];
+        const curType = interact?.getLightType?.() || "point";
+        const curPct = Math.round((interact?.getLightStrength?.() ?? 0.55) * 100);
+        return h("div", {
+          class: "stage-light-controls",
+          id: "stage-light-controls",
+          hidden: curMode !== "light",
+          role: "group",
+          "aria-label": "Manual 3D light settings",
+        },
+          h("select", {
+            id: "stage-light-type",
+            class: "stage-light-select",
+            "aria-label": "3D light type",
+            disabled: !effectsOn,
+            value: curType,
+            onchange: (event) => interact?.setLightType?.(event.target.value),
+          }, types.map((item) => h("option", {value: item.id, selected: item.id === curType}, item.label))),
+          h("label", {class: "stage-light-strength", title: "3D light strength"},
+            h("input", {
+              id: "stage-light-strength",
+              type: "range",
+              min: "15",
+              max: "100",
+              step: "5",
+              disabled: !effectsOn,
+              value: String(curPct),
+              oninput: (event) => interact?.setLightStrength?.(Number(event.target.value) / 100),
+            }),
+            h("span", {id: "stage-light-strength-val", class: "muted small"}, `${curPct}%`)),
+          h("button", {
+            type: "button",
+            id: "stage-light-save",
+            class: "btn btn-small",
+            disabled: !effectsOn || !interact?.canSaveLight?.(),
+            title: "Save this 3D light position, type, and strength to the current shot",
+            onclick: () => interact?.saveManualLight?.(),
+          }, "Save light"));
+      })() : null,
       visualSource() === "stills" && stageInteraction ? h("button", {
         type: "button",
         class: "btn btn-small",

@@ -15,8 +15,11 @@ MAX_NEW_REGIONS = 6
 MIN_INCLUDE_POINTS = 2
 MAX_REGION_POINTS = 8
 FULL_FRAME = "full_frame"
+EMIT = "emit"
+EMITTER_PRESETS = frozenset({"light_3d", "warm_glow", "flicker", "spotlight", "env_light", "cold_tint", "lightning"})
 MODES = {
     FULL_FRAME: "Apply to the whole shot.",
+    EMIT: "Radiate 3D light from the selected object's position and metric depth across the surrounding scene with normal-map shading and cast shadows.",
     "inside": "Apply inside the selected silhouette.",
     "outside": "Apply everywhere outside the selected silhouette.",
     "behind": "Show the effect behind the selected foreground or midground silhouette using its metric depth so closer objects occlude it.",
@@ -24,7 +27,7 @@ MODES = {
 CATALOG = {
     key: {**preset, "modes": [FULL_FRAME] + (
         ["inside", "outside", "behind"] if preset["kind"] == "atmosphere" else
-        ["inside", "outside"] if preset["kind"] == "lighting" else []
+        ([EMIT, "inside", "outside"] if key in EMITTER_PRESETS else ["inside", "outside"]) if preset["kind"] == "lighting" else []
     )}
     for key, preset in EFFECT_PRESETS.items()
 }
@@ -52,6 +55,7 @@ LIGHT_COLORS = {
     "emerald": "#4be8b0",
     "violet": "#c58bff",
 }
+LIGHT_TYPES = ("point", "spot", "area", "directional", "outdoor", "indoor")
 LIGHT_LEVELS = ("subtle", "balanced", "dramatic", "bright")
 LIGHT_MOTIONS = (
     "steady", "breathe", "flicker", "sweep", "orbit", "swell", "fade", "pulse", "storm",
@@ -62,12 +66,14 @@ CAMERA_IMPULSE_MODES = tuple(sorted(CAMERA_IMPULSE_PRESETS))
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 LAYER_FIELDS = {
     "preset_or_presets": "single preset ID (`preset`) or ordered list (`presets`) sharing the same mode, target, intensity, and feather",
-    "mode": "full_frame, inside, outside, or behind",
+    "mode": "full_frame, emit (radiate 3D light from object), inside, outside, or behind",
     "region_id_or_region_ids": "required when mode != full_frame; single ID (`region_id`) or list of IDs (`region_ids`) combined into one mask",
     "intensity": "optional 0–1 for non-camera presets",
-    "feather": "optional 0–32 pixels for masked non-camera presets",
+    "feather": "optional 0–32 pixels for masked non-camera presets (not used by full_frame or emit)",
     "anchor": "optional normalized `[x, y]` origin in 0–1 for positional presets (`light_3d`, `env_light`, `warm_glow`, `flicker`, `spotlight`, `cold_tint`, `sunbeams`, `lightning`)",
+    "anchor_z": "optional metric depth in meters (0.15–150) for 3D positional lights",
     "color": f"optional light color for lighting presets: one of {', '.join(LIGHT_COLORS)} or `#RRGGBB` hex",
+    "light_type": f"optional physical light source type for lighting presets: {' | '.join(LIGHT_TYPES)}",
     "light_level": f"optional lighting contrast/exposure level for lighting presets: {' | '.join(LIGHT_LEVELS)}",
     "light_motion": f"optional dynamic 3D light evolution for lighting presets: {' | '.join(LIGHT_MOTIONS)}",
     "focus_pull": f"optional optical depth-of-field / focus-switch mode for camera presets: {' | '.join(FOCUS_PULL_MODES)}",
@@ -244,7 +250,7 @@ def check_stack(value, regions):
                     camera_impulse = True
                     clean["impulse"] = impulse
             else:
-                limits = (("intensity", 1), ("feather", 32)) if mode != FULL_FRAME else (("intensity", 1),)
+                limits = (("intensity", 1), ("feather", 32)) if mode not in (FULL_FRAME, EMIT) else (("intensity", 1),)
                 for key, maximum in limits:
                     if key not in layer:
                         continue
@@ -260,9 +266,16 @@ def check_stack(value, regions):
                         _unit_number(raw_anchor[0], "Effect anchor coordinates must be between 0 and 1."),
                         _unit_number(raw_anchor[1], "Effect anchor coordinates must be between 0 and 1."),
                     ]
+                if "anchor_z" in layer and layer["anchor_z"] is not None and preset in ANCHORABLE_PRESETS:
+                    az = layer["anchor_z"]
+                    if type(az) not in (int, float) or not isfinite(az) or not 0.15 <= az <= 150:
+                        raise H3Error("Effect anchor_z must be between 0.15 and 150 meters.")
+                    clean["anchor_z"] = round(float(az), 3)
                 if preset in DYNAMIC_LIGHT_PRESETS:
                     if "color" in layer and layer["color"] is not None:
                         clean["color"] = _check_light_color(layer["color"])
+                    if "light_type" in layer and layer["light_type"] is not None:
+                        clean["light_type"] = _check_choice(layer["light_type"], LIGHT_TYPES, "light_type")
                     if "light_level" in layer and layer["light_level"] is not None:
                         clean["light_level"] = _check_choice(layer["light_level"], LIGHT_LEVELS, "light_level")
                     if "light_motion" in layer and layer["light_motion"] is not None:

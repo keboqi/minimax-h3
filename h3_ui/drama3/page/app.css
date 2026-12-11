@@ -811,6 +811,14 @@ button.link { padding: 0; border: 0; background: none; color: var(--accent); fon
   border: 1.5px solid rgba(255, 232, 168, .92); box-shadow: 0 0 0 1px rgba(0, 0, 0, .45), inset 0 0 0 1px rgba(0, 0, 0, .35); }
 .stage-focus-pin::after { content: ""; position: absolute; inset: 9px; border-radius: 50%; background: rgba(255, 232, 168, .9); }
 .stage-interact-seg button { font-size: 12px; padding: 0 9px; min-height: 28px; }
+.stage-light-controls { display: inline-flex; align-items: center; gap: 6px; padding: 0 6px;
+  min-height: 28px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface); }
+.stage-light-controls[hidden] { display: none; }
+.stage-light-select { font-size: 12px; padding: 2px 6px; min-height: 24px; border: 0; background: transparent;
+  color: inherit; cursor: pointer; }
+.stage-light-strength { display: inline-flex; align-items: center; gap: 5px; margin: 0; }
+.stage-light-strength input[type="range"] { width: 68px; accent-color: var(--accent); cursor: pointer; }
+.stage-light-strength span { min-width: 32px; text-align: right; font-variant-numeric: tabular-nums; }
 .pass-anchor-pin { position: absolute; z-index: 5; transform: translate(-50%, -50%); display: inline-flex;
   align-items: center; gap: 5px; padding: 3px 8px 3px 5px; border-radius: 999px;
   border: 1.5px solid rgba(255, 212, 128, .92); background: rgba(16, 18, 22, .82); color: #fff5d6;

@@ -1156,7 +1156,7 @@ function writeShotUniformSlot(slotIdx, {
   uniformFloats[b + 96] = lightStyle?.levelId ?? 0;
   uniformFloats[b + 97] = lightStyle?.motionId ?? 0;
   uniformFloats[b + 98] = Number.isFinite(shotProgress) ? shotProgress : -1;
-  uniformFloats[b + 99] = hasStyle ? 1 : 0;
+  uniformFloats[b + 99] = hasStyle ? (1 + (lightStyle?.typeId ?? 0)) : 0;
 
   uniformFloats[b + 100] = cam?.orbitX ?? 0;
   uniformFloats[b + 101] = cam?.orbitY ?? 0;
@@ -1173,7 +1173,19 @@ const IMAGE_ATMOSPHERE = new Set(["rain", "fog", "embers", "sunbeams", "smoke", 
 const ATMO_NAME_BY_ID = Object.fromEntries(Object.entries(ATMO_IDS).map(([k, v]) => [v, k]));
 const LIGHT_NAME_BY_ID = Object.fromEntries(Object.entries(LIGHT_IDS).map(([k, v]) => [v, k]));
 const IMAGE_LIGHT = new Set(Object.values(LIGHT_IDS).filter((id) => id !== LIGHT_IDS.vignette));
-const EMITTER_LIGHT_IDS = new Set([LIGHT_IDS.light_3d, LIGHT_IDS.warm_glow, LIGHT_IDS.flicker]);
+const EMITTER_LIGHT_IDS = new Set([
+  LIGHT_IDS.light_3d, LIGHT_IDS.warm_glow, LIGHT_IDS.flicker,
+  LIGHT_IDS.spotlight, LIGHT_IDS.env_light, LIGHT_IDS.cold_tint, LIGHT_IDS.lightning,
+]);
+const LEGACY_INSIDE_EMITTER_IDS = new Set([LIGHT_IDS.light_3d, LIGHT_IDS.warm_glow, LIGHT_IDS.flicker]);
+const LIGHT_TYPE_IDS = Object.freeze({
+  point: 1,
+  spot: 2,
+  area: 3,
+  directional: 4,
+  indoor: 5,
+  outdoor: 6,
+});
 
 export function camMoves(cam, effects = null) {
   return Boolean(
@@ -1306,10 +1318,12 @@ function syncShotPrepPair(
 function resolveLayerLightStyle(layer) {
   const hasLevel = typeof layer.light_level === "string" && Object.hasOwn(LIGHT_LEVEL_IDS, layer.light_level);
   const hasMotion = typeof layer.light_motion === "string" && Object.hasOwn(LIGHT_MOTION_IDS, layer.light_motion);
-  if (!hasLevel && !hasMotion) return null;
+  const hasType = typeof layer.light_type === "string" && Object.hasOwn(LIGHT_TYPE_IDS, layer.light_type);
+  if (!hasLevel && !hasMotion && !hasType) return null;
   return {
     levelId: hasLevel ? LIGHT_LEVEL_IDS[layer.light_level] : 0,
     motionId: hasMotion ? LIGHT_MOTION_IDS[layer.light_motion] : (layer.preset === "light_3d" ? 1 : 0),
+    typeId: hasType ? LIGHT_TYPE_IDS[layer.light_type] : 0,
     hasStyle: true,
   };
 }
@@ -1600,12 +1614,17 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
   return true;
 }
 
-const MASK_MODE_IDS = { full_frame: 0, inside: 1, outside: 2, behind: 3 };
+const MASK_MODE_IDS = { full_frame: 0, inside: 1, outside: 2, behind: 3, emit: 4 };
 
 export function is3dEmitterLayer(layer, shotRegions = null, hasDepth = true) {
   if (!hasDepth || !layer || typeof layer !== "object") return false;
-  if ((MASK_MODE_IDS[layer.mode || "full_frame"] ?? 0) !== 1) return false;
-  if (ATMO_IDS[layer.preset] || !EMITTER_LIGHT_IDS.has(LIGHT_IDS[layer.preset] || 0)) return false;
+  const rawMode = MASK_MODE_IDS[layer.mode || "full_frame"] ?? 0;
+  const lightId = LIGHT_IDS[layer.preset] || 0;
+  if (ATMO_IDS[layer.preset] || !EMITTER_LIGHT_IDS.has(lightId)) return false;
+  // Explicit "emit" mode radiates 3D light from any segmented object regardless of label/role.
+  if (rawMode === 4) return true;
+  // Legacy compatibility: "inside" on a light_source region for practical lights also radiates in 3D.
+  if (rawMode !== 1 || !LEGACY_INSIDE_EMITTER_IDS.has(lightId)) return false;
   if (typeof layer.region_role === "string" && layer.region_role) {
     return layer.region_role.toLowerCase() === "light_source";
   }
@@ -1642,8 +1661,11 @@ export function warmWebGPUAssets(hostDoc, layers) {
 }
 
 function resolveLayerAnchor(layer, maskMode) {
+  const explicitZ = Number.isFinite(Number(layer.anchor_z)) && Number(layer.anchor_z) > 0.05
+    ? Number(layer.anchor_z)
+    : (maskMode > 0 && Number.isFinite(Number(layer.region_depth_m)) ? Number(layer.region_depth_m) : 0);
   if (Array.isArray(layer.anchor) && layer.anchor.length === 2) {
-    return { u: Number(layer.anchor[0]), v: Number(layer.anchor[1]), z: 0 };
+    return { u: Number(layer.anchor[0]), v: Number(layer.anchor[1]), z: explicitZ };
   }
   if (maskMode === 1 && layer.preset === "water_reflection" && Array.isArray(layer.region_box) && layer.region_box.length === 4) {
     const [x0, y0, x1] = layer.region_box;
@@ -1654,7 +1676,7 @@ function resolveLayerAnchor(layer, maskMode) {
     return { u: (x0 + x1) * 0.5, v: Math.max(0.03, y0 * 0.72 + y1 * 0.28), z: layer.region_depth_m ?? 0 };
   }
   if (maskMode > 0 && Array.isArray(layer.region_center) && layer.region_center.length === 2) {
-    return { u: Number(layer.region_center[0]), v: Number(layer.region_center[1]), z: layer.region_depth_m ?? 0 };
+    return { u: Number(layer.region_center[0]), v: Number(layer.region_center[1]), z: explicitZ };
   }
   return null;
 }
@@ -1887,6 +1909,14 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       const presentSceneSeg = ptrLightActive && activePresentRegions?.length
         ? syncSceneRegionsTexture(hostCanvas.ownerDocument, activePresentRegions, activePresentMeta, activePresentStill?.width, activePresentStill?.height)
         : null;
+      const presentLightTypes = { point: 0, sun: 1, moon: 2, spot: 3, fire: 4 };
+      const presentLightStyle = ptrLightActive
+        ? {
+          levelId: presentLightTypes[pointer?.lightType] ?? 0,
+          motionId: Number.isFinite(Number(pointer?.lightStrength)) ? Math.max(0.15, Math.min(1.0, Number(pointer.lightStrength))) : 0.55,
+          hasStyle: true,
+        }
+        : null;
       writeShotUniformSlot(presentSlot, {
         w, h,
         seconds,
@@ -1904,6 +1934,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         hasBackDepth: Boolean(backDepth),
         hasSceneSeg: Boolean(presentSceneSeg),
         pointer,
+        lightStyle: presentLightStyle,
         transitionMode,
         transitionDir,
       });

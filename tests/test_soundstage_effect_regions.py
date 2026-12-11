@@ -412,3 +412,40 @@ class SoundStageEffectRegionsTests(unittest.TestCase):
         self.assertEqual(desc["role"], "opening")
         char_desc = effect_regions.describe({"id": "region_2", "label": "hero", "box": [0.3, 0.2, 0.6, 0.9]}, is_person=True)
         self.assertEqual(char_desc["role"], "character")
+
+    def test_emit_mode_light_type_and_anchor_z_validation(self):
+        from h3_app.drama3 import effect_enhancement
+        from h3_app.errors import H3Error
+
+        stack = effect_enhancement.check_stack([
+            {
+                "preset": "light_3d",
+                "mode": "emit",
+                "region_id": "region_1",
+                "intensity": 0.6,
+                "anchor": [0.5, 0.35],
+                "anchor_z": 4.25,
+                "light_type": "area",
+                "color": "cyan",
+                "light_level": "balanced",
+                "light_motion": "steady",
+            },
+            {
+                "preset": "env_light",
+                "mode": "full_frame",
+                "intensity": 0.5,
+                "light_type": "indoor",
+                "color": "warm",
+            },
+        ], {"region_1"})
+        self.assertEqual(stack[0]["mode"], "emit")
+        self.assertEqual(stack[0]["light_type"], "area")
+        self.assertEqual(stack[0]["anchor_z"], 4.25)
+        self.assertEqual(stack[1]["light_type"], "indoor")
+
+        with self.assertRaises(H3Error):
+            effect_enhancement.check_stack([{"preset": "fog", "mode": "emit", "region_id": "region_1"}], {"region_1"})
+        with self.assertRaises(H3Error):
+            effect_enhancement.check_stack([{"preset": "light_3d", "mode": "full_frame", "light_type": "laser"}], set())
+        with self.assertRaises(H3Error):
+            effect_enhancement.check_stack([{"preset": "light_3d", "mode": "full_frame", "anchor_z": 0.01}], set())

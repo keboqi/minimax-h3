@@ -1652,3 +1652,109 @@ test("Phase 1-5: orthogonal impact_shake, unified layer aliases, bloom fast-skip
   await applyBtn.onclick();
   assert.deepEqual(savedEffects, ["push_in", "impact_shake"]);
 });
+
+test("manual 3D light supports type and strength controls with gentler default", async () => {
+  const {
+    CURSOR_LIGHT_TYPES,
+    DEFAULT_CURSOR_LIGHT_STRENGTH,
+    createStageInteractor,
+  } = await import("../h3_ui/drama3/page/stage_interact.js");
+  const {WGSL} = await import("../h3_ui/drama3/page/effects_shaders.js");
+
+  assert.equal(DEFAULT_CURSOR_LIGHT_STRENGTH, 0.55);
+  assert.deepEqual(CURSOR_LIGHT_TYPES.map((t) => t.id), ["point", "sun", "moon", "spot", "fire"]);
+  assert.ok(WGSL.includes("ptrLightType") && WGSL.includes("ptrStrength"));
+
+  let updates = 0;
+  let moveHandler = null;
+  const stageEl = {
+    getBoundingClientRect: () => ({left: 0, top: 0, width: 200, height: 100}),
+    addEventListener: (name, fn) => { if (name === "pointermove") moveHandler = fn; },
+    removeEventListener: () => {},
+  };
+  const shot = {shot_id: "s1", url: "/s1.jpg", depth_meta: {subject_z: 3.0}};
+  const interactor = createStageInteractor({
+    getShot: () => shot,
+    getStill: () => ({naturalWidth: 200, naturalHeight: 100}),
+    onUpdate: () => { updates += 1; },
+    initialMode: "light",
+  });
+  interactor.bind(stageEl);
+  assert.equal(interactor.getLightType(), "point");
+  assert.equal(interactor.getLightStrength(), 0.55);
+
+  interactor.setLightType("sun");
+  interactor.setLightStrength(0.35);
+  assert.equal(interactor.getLightType(), "sun");
+  assert.equal(interactor.getLightStrength(), 0.35);
+
+  interactor.setLightStrength(5.0);
+  assert.equal(interactor.getLightStrength(), 1.0);
+  interactor.setLightStrength(0.01);
+  assert.equal(interactor.getLightStrength(), 0.15);
+  interactor.setLightType("unknown_type");
+  assert.equal(interactor.getLightType(), "point");
+
+  interactor.setLightType("moon");
+  interactor.setLightStrength(0.45);
+  const origRaf = globalThis.requestAnimationFrame;
+  let rafCb = null;
+  globalThis.requestAnimationFrame = (cb) => { rafCb = cb; return 1; };
+  try {
+    moveHandler({clientX: 120, clientY: 40});
+    rafCb?.(16);
+    const st = interactor.getState(shot);
+    assert.equal(st.pointer?.lightType, "moon");
+    assert.equal(st.pointer?.lightStrength, 0.45);
+    assert.ok(updates > 0);
+
+    // Lock light on click, nudge Z offset, and read spec for saving to shot.
+    assert.equal(interactor.toggleLightLockAt(100, 50), true);
+    interactor.nudgeLightZ(0.5);
+    const spec = interactor.getCurrentLightSpec(shot);
+    assert.equal(spec.locked, true);
+    assert.equal(spec.lightType, "moon");
+    assert.equal(spec.z, 3.5);
+    assert.equal(interactor.toggleLightLockAt(100, 50), true);
+    assert.equal(interactor.getCurrentLightSpec(shot).locked, false);
+  } finally {
+    globalThis.requestAnimationFrame = origRaf;
+    interactor.unbind();
+  }
+});
+
+test("emit mode, light_type, indoor/outdoor env_light, and anchor_z round-trip cleanly", async () => {
+  const {is3dEmitterLayer} = await import("../h3_ui/drama3/page/effects_webgpu.js");
+  const {layersToSets, setsToLayers} = await import("../h3_ui/drama3/page/effects_pass.js");
+  const {WGSL} = await import("../h3_ui/drama3/page/effects_shaders.js");
+
+  // Explicit emit mode works on ANY segmented region (e.g. role: "object"), not just light_source.
+  const objectRegions = [{id: "r1", label: "armillary sphere", role: "object"}];
+  assert.equal(is3dEmitterLayer({preset: "light_3d", mode: "emit", region_id: "r1"}, objectRegions, true), true);
+  assert.equal(is3dEmitterLayer({preset: "env_light", mode: "emit", region_id: "r1"}, objectRegions, true), true);
+  assert.equal(is3dEmitterLayer({preset: "light_3d", mode: "inside", region_id: "r1"}, objectRegions, true), false);
+  assert.equal(is3dEmitterLayer({preset: "fog", mode: "emit", region_id: "r1"}, objectRegions, true), false);
+
+  // Round-trip emit, light_type, and anchor_z through effects_pass sets.
+  const catalog = {
+    light_3d: {kind: "lighting"},
+    env_light: {kind: "lighting"},
+  };
+  const input = [
+    {preset: "light_3d", mode: "emit", region_id: "r1", intensity: 0.6, anchor: [0.5, 0.35], anchor_z: 4.2, light_type: "area", color: "cyan"},
+    {preset: "env_light", mode: "full_frame", intensity: 0.5, light_type: "indoor", color: "warm"},
+  ];
+  const sets = layersToSets(input, catalog);
+  assert.equal(sets.length, 2);
+  assert.equal(sets[0].mode, "emit");
+  assert.equal(sets[0].light_type, "area");
+  assert.equal(sets[0].anchor_z, 4.2);
+  assert.equal(sets[1].light_type, "indoor");
+  const out = setsToLayers(sets, catalog);
+  assert.deepEqual(out, input);
+
+  // Shader exposes light type dispatch, indoor env mode, and true emitter depth placement.
+  assert.ok(WGSL.includes("styleLightType"));
+  assert.ok(WGSL.includes("isIndoorEnv"));
+  assert.ok(WGSL.includes("emitLightZ"));
+});

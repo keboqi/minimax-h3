@@ -1858,6 +1858,10 @@ fn applyCursorLight(
   let ptrUv = u.pointerParams.xy;
   let dist2D = length((screenUv - ptrUv) * vec2f(aspect, 1.0));
   let ds = select(0.0, dp.depthStrength, dp.hasDepth > 0.5);
+  // Manual 3D light type (0=warm lamp, 1=sun, 2=moon, 3=spotlight, 4=fire) & strength (0.15..1.0, default 0.55).
+  let ptrLightType = select(0, i32(round(u.lightStyleParams.x)), u.lightStyleParams.w > 0.5);
+  let ptrStrength = select(0.55, clamp(u.lightStyleParams.y, 0.15, 1.0), u.lightStyleParams.w > 0.5);
+  let tSec = u.timeParams.z;
   var rgb = linearToSrgb(tonemapHdr(rgb_in));
 
   if (ds > 0.01) {
@@ -1877,41 +1881,94 @@ fn applyCursorLight(
       let nAo = sampleNormalAo(normalAoTex, dTuv);
       let normal = nAo.xyz;
       let ao = nAo.w;
+      let wetBoost = select(0.0, clamp(-normal.y * 0.75 + 0.25, 0.0, 1.0), u.effectIds.x == 1u);
+      let ign = interleavedGradientNoise(screenUv * res);
+      let eyePos = cameraEyePos3D(texSize, dp, cam, camOrbit);
+      let origLuma = dot(rgb, vec3f(0.299, 0.587, 0.114));
+      let hiKeep = smoothstep(0.72, 0.96, origLuma);
+      let amt = probeAmt * ds * ptrStrength;
+
+      if (ptrLightType == 1 || ptrLightType == 2) {
+        // Directional Sun (1) or Moon (2): parallel rays steered by cursor with hemisphere shading & uniform cast shadows.
+        let isMoon = ptrLightType == 2;
+        let elev = clamp(1.0 - ptrUv.y * 1.15, 0.06, 0.96);
+        let dirVec = normalize(vec3f((ptrUv.x - 0.5) * 2.35, -elev, -0.44));
+        let ndotl = max(0.0, dot(normal, dirVec));
+        let wrapN = clamp((dot(normal, dirVec) + 0.22) / 1.22, 0.0, 1.0);
+        let upHemi = clamp(-normal.y * 0.65 + 0.35, 0.0, 1.0);
+        let shadowReach = min(max(dp.zP50 * 1.15, 4.5), 10.5);
+        let castShadow = select(
+          1.0,
+          sampleSoftShadow(depthTex, pos, normal, dirVec * shadowReach, texSize, dp, ign, hasSceneSeg, false),
+          px.skyScene < 0.94
+        );
+        let viewDir = normalize(eyePos - pos);
+        let halfVec = normalize(dirVec + viewDir);
+        let spec = pow(max(0.0, dot(normal, halfVec)), mix(24.0, 48.0, wetBoost)) * mix(0.28, 0.58, wetBoost);
+        let rim = pow(clamp(1.0 - abs(normal.z), 0.0, 1.0), 2.3) * (0.25 + 0.75 * castShadow);
+        let sunWarm = mix(vec3f(1.06, 0.78, 0.48), vec3f(1.04, 0.98, 0.88), smoothstep(0.15, 0.75, elev));
+        let keyCol = select(sunWarm, vec3f(0.72, 0.86, 1.10), isMoon);
+        let shadowCol = select(vec3f(0.46, 0.50, 0.60), vec3f(0.32, 0.39, 0.56), isMoon);
+        let bounceCol = select(vec3f(0.92, 0.88, 0.84), vec3f(0.68, 0.76, 0.90), isMoon);
+        let totalShade = clamp((1.0 - castShadow) * (1.0 - px.skyScene) * 0.72 + (1.0 - wrapN) * 0.32 + (1.0 - ao) * 0.45, 0.0, 0.72);
+        let hemiFill = mix(bounceCol, vec3f(1.0), upHemi);
+        let shadeMul = mix(vec3f(1.0), hemiFill * mix(vec3f(1.0), shadowCol, totalShade), clamp(amt * 0.78, 0.0, 0.78));
+        let baseLit = rgb * mix(shadeMul, vec3f(1.0), hiKeep * 0.65);
+        let direct = (0.12 + 0.88 * ndotl) * castShadow * ao * (1.0 - px.skyScene * 0.72);
+        let relit = baseLit + (rgb + vec3f(0.03)) * keyCol * ((direct * select(0.92, 0.76, isMoon) + rim * select(0.24, 0.36, isMoon)) * amt);
+        let specCol = mix(keyCol, vec3f(1.0), 0.45) * (spec * castShadow * amt);
+        let skyHalo = keyCol * (invSmooth(0.0, 0.36, dist2D) * 0.09 * amt * (0.35 + 0.65 * px.skyScene));
+        let outRgb = clamp(max(baseLit, softClipKnee(relit + specCol + skyHalo, 0.90)), vec3f(0.0), vec3f(1.0));
+        return srgbToLinear(outRgb);
+      }
 
       let ptrTexUv = containUv(cameraUv(ptrUv, cam, angleRad, aspect, dp, camOrbit), res, texSize).xy;
       let sampledPtrZ = decodeDepthFast(depthTex, ptrTexUv, dp).x;
       let rawPtrZ = select(sampledPtrZ, u.pointerExtra.z, u.pointerExtra.z > 0.08);
-      let lightZ = max(0.28, rawPtrZ - max(0.28, rawPtrZ * 0.18));
-      let lightPos = unprojectPos(ptrTexUv, lightZ, texSize, dp.fPxNorm);
-      let wetBoost = select(0.0, clamp(-normal.y * 0.75 + 0.25, 0.0, 1.0), u.effectIds.x == 1u);
-      let ign = interleavedGradientNoise(screenUv * res);
-      let eyePos = cameraEyePos3D(texSize, dp, cam, camOrbit);
+      let isSpot = ptrLightType == 3;
+      let isFire = ptrLightType == 4;
+      let flicker = select(1.0, 0.88 + 0.08 * sin(tSec * 11.3) + 0.04 * sin(tSec * 23.7 + 1.1), isFire);
+      let pullMul = select(0.18, 0.24, isSpot);
+      let lightZ = max(0.28, rawPtrZ - max(0.28, rawPtrZ * pullMul));
+      let targetPos = unprojectPos(ptrTexUv, max(0.28, rawPtrZ), texSize, dp.fPxNorm);
+      let pointPos = unprojectPos(ptrTexUv, lightZ, texSize, dp.fPxNorm);
+      let spotPos = targetPos + vec3f((ptrUv.x - 0.5) * 0.45, -max(0.85, rawPtrZ * 0.34), -max(0.75, rawPtrZ * 0.30));
+      let lightPos = select(pointPos, spotPos, isSpot);
+      let reach = max(1.3, dp.zP50 * select(select(0.68, 0.52, isFire), 0.92, isSpot));
       let pl = evalPointLight3D(
         depthTex, pos, normal, lightPos, eyePos, texSize, dp, ign, hasSceneSeg, px.skyScene,
-        max(1.5, dp.zP50 * 0.68), 0.18, mix(22.0, 44.0, wetBoost), mix(0.36, 0.72, wetBoost)
+        reach, 0.18, mix(22.0, 44.0, wetBoost), mix(0.32, 0.64, wetBoost)
       );
+      var cone = 1.0;
+      if (isSpot) {
+        let spotAxis = normalize(targetPos - spotPos);
+        let toFrag = normalize(pos - spotPos);
+        cone = smoothstep(0.82, 0.955, dot(toFrag, spotAxis));
+      }
 
       // True cast shadows (behind SAM segments & depth occluders) + attached self-shadows (surfaces facing away from light).
-      let castShadow = (1.0 - pl.shadow) * smoothstep(0.01, 0.24, pl.falloff + 0.14);
-      let attachedShadow = (1.0 - pl.wrapNdotL) * smoothstep(0.06, 0.70, pl.falloff) * 0.44;
-      let totalShade = clamp(castShadow * 0.78 + attachedShadow * (0.45 + 0.55 * pl.shadow) + (1.0 - ao) * 0.75, 0.0, 0.80);
+      let effFalloff = pl.falloff * cone;
+      let castShadow = (1.0 - pl.shadow) * smoothstep(0.01, 0.24, effFalloff + 0.12);
+      let attachedShadow = (1.0 - pl.wrapNdotL) * smoothstep(0.06, 0.70, effFalloff) * 0.40;
+      let totalShade = clamp(castShadow * 0.72 + attachedShadow * (0.45 + 0.55 * pl.shadow) + (1.0 - ao) * 0.60, 0.0, 0.72);
 
-      let irradiance = (0.14 + 0.86 * pl.ndotl) * pl.falloff * pl.shadow * ao;
-      let farAmbient = mix(vec3f(0.56, 0.61, 0.72), vec3f(1.0), clamp(pl.falloff * 1.35, 0.0, 1.0));
-      let shadowTint = mix(vec3f(1.0), vec3f(0.22, 0.26, 0.36), totalShade);
-      let origLuma = dot(rgb, vec3f(0.299, 0.587, 0.114));
-      let hiKeep = smoothstep(0.74, 0.96, origLuma);
-      let baseLit = rgb * mix(vec3f(1.0), mix(farAmbient * shadowTint, vec3f(1.0), hiKeep * 0.65), probeAmt * ds * 0.84);
-      let warmKey = vec3f(1.08, 0.90, 0.68);
-      let relit = baseLit + (rgb + vec3f(0.05)) * warmKey * ((irradiance * 1.20 + pl.rim * 0.48) * probeAmt * ds);
-      let specCol = vec3f(1.0, 0.95, 0.85) * (pl.spec * pl.falloff * pl.shadow * probeAmt * ds);
-      let coreGlow = vec3f(1.0, 0.91, 0.74) * (invSmooth(0.0, 0.14, dist2D) * 0.14 * probeAmt * (0.25 + 0.75 * pl.shadow));
-      let outRgb = clamp(max(baseLit, softClipKnee(relit + specCol + coreGlow, 0.88)), vec3f(0.0), vec3f(1.0));
+      let irradiance = (0.14 + 0.86 * pl.ndotl) * effFalloff * pl.shadow * ao * flicker;
+      let farDim = select(vec3f(0.66, 0.70, 0.79), vec3f(0.50, 0.54, 0.66), isSpot);
+      let farAmbient = mix(farDim, vec3f(1.0), clamp(effFalloff * 1.35, 0.0, 1.0));
+      let shadowTint = mix(vec3f(1.0), vec3f(0.34, 0.38, 0.48), totalShade);
+      let ambMix = clamp(amt * select(0.76, 0.92, isSpot), 0.0, 0.80);
+      let baseLit = rgb * mix(vec3f(1.0), mix(farAmbient * shadowTint, vec3f(1.0), hiKeep * 0.65), ambMix);
+      let keyCol = select(select(vec3f(1.06, 0.89, 0.68), vec3f(1.14, 0.68, 0.34), isFire), vec3f(1.04, 0.96, 0.84), isSpot);
+      let relit = baseLit + (rgb + vec3f(0.04)) * keyCol * ((irradiance * select(0.95, 1.12, isSpot) + pl.rim * cone * 0.36 * flicker) * amt);
+      let specCol = mix(keyCol, vec3f(1.0), 0.45) * (pl.spec * effFalloff * pl.shadow * flicker * amt);
+      let coreGlow = keyCol * (invSmooth(0.0, select(0.14, 0.18, isFire), dist2D) * select(0.09, 0.06, isSpot) * flicker * amt * (0.25 + 0.75 * pl.shadow));
+      let outRgb = clamp(max(baseLit, softClipKnee(relit + specCol + coreGlow, 0.90)), vec3f(0.0), vec3f(1.0));
       return srgbToLinear(outRgb);
     }
   }
-  let fallbackGlow = invSmooth(0.0, 0.42, dist2D) * 0.22 * probeAmt;
-  let outRgb = clamp(rgb + vec3f(1.0, 0.90, 0.74) * fallbackGlow * (vec3f(1.0) - rgb), vec3f(0.0), vec3f(1.0));
+  let fallbackCol = select(vec3f(1.0, 0.90, 0.74), vec3f(0.74, 0.86, 1.0), ptrLightType == 2);
+  let fallbackGlow = invSmooth(0.0, 0.42, dist2D) * 0.18 * probeAmt * ptrStrength;
+  let outRgb = clamp(rgb + fallbackCol * fallbackGlow * (vec3f(1.0) - rgb), vec3f(0.0), vec3f(1.0));
   return srgbToLinear(outRgb);
 }
 
@@ -2617,6 +2674,7 @@ fn renderLayer(
   let hasCustomCol = u.lightColorParams.w > 0.5;
   let customCol = u.lightColorParams.xyz;
   let hasStyle = u.lightStyleParams.w > 0.5;
+  let styleLightType = select(0, max(0, i32(round(u.lightStyleParams.w)) - 1), hasStyle);
   let styleLevel = i32(round(u.lightStyleParams.x));
   let styleMotion = i32(round(u.lightStyleParams.y));
   let shotProgress = u.lightStyleParams.z;
@@ -2893,43 +2951,100 @@ fn renderLayer(
       let pos = unprojectPos(dTuv, zOcc, texSize, dp.fPxNorm);
       let normal = normalCached;
       let ao = aoCached;
-      let lightTexUv = containUv(center, res, texSize).xy;
-      let sampledAnchorZ = decodeDepthFast(depthTex, lightTexUv, dp).x;
-      let rawAnchorZ = select(
-        select(dp.warmAnchor.z, sampledAnchorZ, dp.warmAnchor.w < 0.35),
-        select(sampledAnchorZ, layerAnchor.w, layerAnchor.w > 0.05),
-        hasCustomAnchor
-      );
-      let pullFrac = clamp(0.18 + dyn.w, 0.06, 0.36);
-      let lightZ = max(0.28, rawAnchorZ - max(0.26, rawAnchorZ * pullFrac));
-      let lightPos = unprojectPos(lightTexUv, lightZ, texSize, dp.fPxNorm);
-      let pl = evalPointLight3D(
-        depthTex, pos, normal, lightPos, eyePos3D, texSize, dp, ign, segShadowReady, skyEff,
-        max(1.5, dp.zP50 * 0.68 * reachMul), 0.20, mix(22.0, 44.0, wetGloss), mix(specGain, specGain * 1.75, wetGloss)
-      );
-
-      let castShadow = (1.0 - pl.shadow) * smoothstep(0.01, 0.24, pl.falloff + 0.14) * (1.0 - skyEff);
-      let attachedShadow = (1.0 - pl.wrapNdotL) * smoothstep(0.06, 0.70, pl.falloff) * 0.44;
-      let totalShade = clamp(castShadow * 0.78 + attachedShadow * (0.45 + 0.55 * pl.shadow) + (1.0 - ao) * 0.70, 0.0, shadeCap);
-
-      let warmBias = clamp(keyCol.r - keyCol.b, -0.6, 0.6) * 0.5 + 0.5;
       let isLocalEmitter = u.layerParams.y > 3.5;
-      let baseFarFill = mix(vec3f(0.80, 0.84, 0.92), vec3f(0.85, 0.88, 0.94), warmBias);
-      let farFillCol = select(baseFarFill, vec3f(0.95, 0.96, 0.98), isLocalEmitter);
-      let deepShadowCol = mix(vec3f(0.32, 0.38, 0.50), vec3f(0.38, 0.42, 0.52), warmBias);
-      let farAmbient = mix(farFillCol, vec3f(1.0), clamp(pl.falloff * 1.35 * min(1.2, energy), 0.0, 1.0));
-      let shadowTint = mix(vec3f(1.0), deepShadowCol, totalShade);
-      ambient *= mix(vec3f(1.0), farAmbient * shadowTint, clamp(ambAmt * ds, 0.0, 0.86));
+      let isDirType = styleLightType == 4;
+      let isSpotType = styleLightType == 2;
+      let isAreaType = styleLightType == 3;
+      let warmBias = clamp(keyCol.r - keyCol.b, -0.6, 0.6) * 0.5 + 0.5;
 
-      let irradiance = (0.14 + 0.86 * pl.ndotl) * pl.falloff * pl.shadow * ao * energy;
-      let rimLight = pl.rim * energy;
-      relight += keyCol * ((irradiance * keyGain + rimLight * (keyGain * 0.42)) * ds);
-      let floorLift = irradiance * 0.075 * keyGain * ds;
-      let specAmt = pl.spec * pl.falloff * pl.shadow * energy * ds;
-      let coreGlow = invSmooth(0.0, 0.18 * mix(1.0, reachMul, 0.4), dist2D) * coreAmt * energy * (0.25 + 0.75 * pl.shadow);
-      scr = addScreen(scr, keyCol, clamp(floorLift + coreGlow, 0.0, 0.42));
-      if (specAmt > 0.002) {
-        scr = addScreen(scr, specTint, clamp(specAmt, 0.0, 0.38));
+      if (isDirType) {
+        // Directional key (sun/moon/distant beam): parallel 3D rays steered by anchor with uniform cast shadows.
+        let elev = clamp(1.0 - center.y * 1.12, 0.08, 0.96);
+        let dirVec = normalize(vec3f((center.x - 0.5) * 2.35, -elev, -0.45));
+        let ndotl = max(0.0, dot(normal, dirVec));
+        let wrapN = clamp((dot(normal, dirVec) + 0.24) / 1.24, 0.0, 1.0);
+        let shadowReach = min(max(dp.zP50 * 1.15, 4.5), 10.5);
+        let castShadow = select(
+          1.0,
+          sampleSoftShadow(depthTex, pos, normal, dirVec * shadowReach, texSize, dp, ign, segShadowReady, false),
+          skyEff < 0.94
+        );
+        let viewDir = normalize(eyePos3D - pos);
+        let halfVec = normalize(dirVec + viewDir);
+        let spec = pow(max(0.0, dot(normal, halfVec)), mix(24.0, 48.0, wetGloss)) * mix(specGain, specGain * 1.75, wetGloss);
+        let rim = pow(clamp(1.0 - abs(normal.z), 0.0, 1.0), 2.2) * (0.28 + 0.72 * castShadow);
+        let totalShade = clamp((1.0 - castShadow) * (1.0 - skyEff) * 0.74 + (1.0 - wrapN) * 0.34 + (1.0 - ao) * 0.52, 0.0, shadeCap);
+        let deepShadowCol = mix(vec3f(0.36, 0.42, 0.54), vec3f(0.42, 0.45, 0.54), warmBias);
+        ambient *= mix(vec3f(1.0), mix(vec3f(1.0), deepShadowCol, totalShade), clamp(ambAmt * ds, 0.0, 0.84));
+        let irradiance = (0.14 + 0.86 * ndotl) * castShadow * ao * energy * (1.0 - skyEff * 0.70);
+        relight += keyCol * ((irradiance * keyGain + rim * energy * (keyGain * 0.36)) * ds);
+        let specAmt = spec * castShadow * energy * ds * (1.0 - skyEff);
+        if (specAmt > 0.002) {
+          scr = addScreen(scr, specTint, clamp(specAmt, 0.0, 0.36));
+        }
+      } else {
+        let lightTexUv = containUv(center, res, texSize).xy;
+        let sampledAnchorZ = decodeDepthFast(depthTex, lightTexUv, dp).x;
+        let rawAnchorZ = select(
+          select(dp.warmAnchor.z, sampledAnchorZ, dp.warmAnchor.w < 0.35),
+          select(sampledAnchorZ, layerAnchor.w, layerAnchor.w > 0.05),
+          hasCustomAnchor
+        );
+        let pullFrac = clamp(0.18 + dyn.w, 0.06, 0.36);
+        // True midground/object emitter placement: keep emit-mode lights near the object's real depth so
+        // foreground characters closer than the emitter get dramatic back-rims instead of being front-washed.
+        let stdLightZ = max(0.28, rawAnchorZ - max(0.26, rawAnchorZ * pullFrac));
+        let emitLightZ = max(0.25, rawAnchorZ - min(0.22, rawAnchorZ * 0.06));
+        let lightZ = select(stdLightZ, emitLightZ, isLocalEmitter);
+        let lightPos = unprojectPos(lightTexUv, lightZ, texSize, dp.fPxNorm);
+        let typeReach = select(select(1.0, 1.38, isAreaType), 1.15, isSpotType);
+        let typeWrap = select(0.20, 0.42, isAreaType);
+        let typeSpecPow = select(mix(22.0, 44.0, wetGloss), mix(12.0, 24.0, wetGloss), isAreaType);
+        let typeSpecGain = select(specGain, specGain * 0.62, isAreaType);
+        let pl = evalPointLight3D(
+          depthTex, pos, normal, lightPos, eyePos3D, texSize, dp, ign, segShadowReady, skyEff,
+          max(1.5, dp.zP50 * 0.68 * reachMul * typeReach), typeWrap, typeSpecPow, mix(typeSpecGain, typeSpecGain * 1.75, wetGloss)
+        );
+        var cone = 1.0;
+        if (isSpotType) {
+          let aimUv = mix(dp.subjectUv, vec2f(center.x, min(0.92, center.y + 0.34)), smoothstep(0.08, 0.22, length(center - dp.subjectUv)));
+          let aimTexUv = containUv(aimUv, res, texSize).xy;
+          let aimPos = unprojectPos(aimTexUv, max(0.4, dp.subjectZ), texSize, dp.fPxNorm);
+          let spotAxis = normalize(aimPos - lightPos);
+          let toFrag = normalize(pos - lightPos);
+          cone = smoothstep(0.76, 0.94, dot(toFrag, spotAxis));
+        }
+
+        let effFalloff = pl.falloff * cone;
+        let castWeight = select(0.78, 0.56, isAreaType);
+        let castShadow = (1.0 - pl.shadow) * smoothstep(0.01, 0.24, effFalloff + 0.14) * (1.0 - skyEff);
+        let attachedShadow = (1.0 - pl.wrapNdotL) * smoothstep(0.06, 0.70, effFalloff) * select(0.44, 0.28, isAreaType);
+        let totalShade = clamp(castShadow * castWeight + attachedShadow * (0.45 + 0.55 * pl.shadow) + (1.0 - ao) * 0.66, 0.0, shadeCap);
+
+        let baseFarFill = mix(vec3f(0.80, 0.84, 0.92), vec3f(0.85, 0.88, 0.94), warmBias);
+        let farFillCol = select(baseFarFill, vec3f(0.94, 0.95, 0.98), isLocalEmitter || isAreaType);
+        let deepShadowCol = mix(vec3f(0.32, 0.38, 0.50), vec3f(0.38, 0.42, 0.52), warmBias);
+        let farAmbient = mix(farFillCol, vec3f(1.0), clamp(effFalloff * 1.35 * min(1.2, energy), 0.0, 1.0));
+        let shadowTint = mix(vec3f(1.0), deepShadowCol, totalShade);
+        let effAmbAmt = clamp(ambAmt * select(1.0, 1.18, isSpotType) * select(1.0, 0.78, isAreaType) * ds, 0.0, 0.86);
+        ambient *= mix(vec3f(1.0), farAmbient * shadowTint, effAmbAmt);
+
+        let diffuseTerm = select(0.14 + 0.86 * pl.ndotl, 0.26 + 0.74 * pl.wrapNdotL, isAreaType);
+        let irradiance = diffuseTerm * effFalloff * pl.shadow * ao * energy;
+        let rimLight = pl.rim * cone * energy;
+        // Subtle normal-aware room bounce on shadowed undersides for richer 3D modeling.
+        let bounceAmt = (1.0 - pl.ndotl) * clamp(-normal.y * 0.45 + 0.55, 0.0, 1.0) * effFalloff * ao * energy * select(0.08, 0.16, isAreaType);
+        relight += keyCol * ((irradiance * keyGain + rimLight * (keyGain * 0.42) + bounceAmt * keyGain) * ds);
+        let floorLift = irradiance * 0.075 * keyGain * ds;
+        let specAmt = pl.spec * effFalloff * pl.shadow * energy * ds;
+        // For emit-mode objects, weight the core glow to the emitter's depth so it illuminates the object cleanly without washing foreground silhouettes.
+        let depthCoreMatch = select(1.0, 0.30 + 0.70 * exp(-abs(zOcc - rawAnchorZ) * 0.45), isLocalEmitter);
+        let coreRadius = 0.18 * mix(1.0, reachMul, 0.4) * select(1.0, 1.45, isAreaType);
+        let coreGlow = invSmooth(0.0, coreRadius, dist2D) * coreAmt * energy * (0.25 + 0.75 * pl.shadow) * depthCoreMatch;
+        scr = addScreen(scr, keyCol, clamp(floorLift + coreGlow, 0.0, 0.42));
+        if (specAmt > 0.002) {
+          scr = addScreen(scr, specTint, clamp(specAmt, 0.0, 0.38));
+        }
       }
     } else {
       let fallbackGlow = invSmooth(0.0, 0.46 * reachMul, dist2D) * (0.24 * keyGain * energy);
@@ -2990,57 +3105,67 @@ fn renderLayer(
       cloudVis = mix(select(0.24, 0.14, motionId == 8), 1.15, smoothstep(0.34, 0.68, cNoise));
     }
 
+    let isIndoorEnv = styleLightType == 5;
+    let isPortalEmitter = u.layerParams.y > 3.5;
     let skyDomeCol = mix(envCol * 0.92 + vec3f(0.06, 0.08, 0.12), vec3f(0.09, 0.15, 0.29), nightAmt * 0.78);
     let isTimeShift = motionId == 10 || motionId == 11;
     let nightExpMin = select(selectLevel(styleLevel, 0.76, 0.88, 0.52, 0.90), 0.42, isTimeShift);
     let nightExposure = mix(1.04, nightExpMin, nightAmt);
-    let groundBounceCol = mix(
-      mix(vec3f(0.76, 0.76, 0.80), envCol * 0.72 + vec3f(0.28), 0.50),
-      vec3f(0.46, 0.54, 0.68),
-      nightAmt
+    let groundBounceCol = select(
+      mix(
+        mix(vec3f(0.76, 0.76, 0.80), envCol * 0.72 + vec3f(0.28), 0.50),
+        vec3f(0.46, 0.54, 0.68),
+        nightAmt
+      ),
+      mix(vec3f(0.84, 0.82, 0.80), envCol * 0.65 + vec3f(0.35), 0.55),
+      isIndoorEnv
     );
 
     if (useD) {
       let pos = unprojectPos(dTuv, zOcc, texSize, dp.fPxNorm);
       let n = normalCached;
       let ao = aoCached;
-      // Overhead directional sun/moon vector pointing from top hemisphere toward the scene.
-      let envDir = normalize(vec3f((sunUv.x - 0.5) * 2.15, -(0.92 - sunUv.y * 0.95), -0.46));
+      // Overhead directional sun/moon vector (outdoor) or room/window portal vector (indoor).
+      let outdoorDir = normalize(vec3f((sunUv.x - 0.5) * 2.15, -(0.92 - sunUv.y * 0.95), -0.46));
+      let indoorDir = normalize(vec3f((sunUv.x - 0.5) * 2.25, -(0.68 - sunUv.y * 0.85), select(-0.55, -0.35, isPortalEmitter)));
+      let envDir = select(outdoorDir, indoorDir, isIndoorEnv);
       let ndotl = max(0.0, dot(n, envDir));
-      let wrapSun = clamp((dot(n, envDir) + 0.22) / 1.22, 0.0, 1.0);
+      let wrapSun = clamp((dot(n, envDir) + select(0.22, 0.36, isIndoorEnv)) / select(1.22, 1.36, isIndoorEnv), 0.0, 1.0);
       let upHemisphere = clamp(-n.y * 0.65 + 0.35, 0.0, 1.0);
-      let shadowReach = min(max(dp.zP50 * 1.15, 4.5), 10.0);
+      let shadowReach = select(min(max(dp.zP50 * 1.15, 4.5), 10.0), min(max(dp.zP50 * 0.85, 3.0), 6.5), isIndoorEnv);
+      let effSky = select(skyEff, 0.0, isIndoorEnv);
       let castShadow = select(
         1.0,
         sampleSoftShadow(depthTex, pos, n, envDir * shadowReach, texSize, dp, ign, segShadowReady, false),
-        skyEff < 0.94
+        effSky < 0.94
       );
-      let effectiveSun = castShadow * cloudVis;
-      let inShadow = clamp((1.0 - effectiveSun) * (1.0 - skyEff) * 0.78 + (1.0 - wrapSun) * 0.34 + (1.0 - ao) * 0.48, 0.0, 0.90);
+      let effectiveSun = castShadow * select(cloudVis, 1.0, isIndoorEnv);
+      let inShadow = clamp((1.0 - effectiveSun) * (1.0 - effSky) * select(0.78, 0.60, isIndoorEnv) + (1.0 - wrapSun) * 0.34 + (1.0 - ao) * select(0.48, 0.58, isIndoorEnv), 0.0, 0.90);
 
       // Hemisphere ambient + time-of-day exposure + directional cast shadow darkening.
-      let hemiTint = mix(groundBounceCol, mix(vec3f(1.0), envCol * 0.95 + vec3f(0.12), 0.55), upHemisphere);
+      let hemiTint = mix(groundBounceCol, mix(vec3f(1.0), envCol * 0.95 + vec3f(0.12), select(0.55, 0.42, isIndoorEnv)), upHemisphere);
       let shadowMul = mix(vec3f(1.0), mix(vec3f(0.52, 0.56, 0.66), vec3f(0.40, 0.47, 0.62), nightAmt), inShadow * shadowDepth);
-      let envAmbient = hemiTint * shadowMul * mix(1.0, nightExposure, ambContrast * 0.92);
-      // Sky pixels shift cleanly toward time-of-day sky dome rather than receiving ground cast shadows.
+      let envAmbient = hemiTint * shadowMul * mix(1.0, nightExposure, ambContrast * select(0.92, 0.65, isIndoorEnv));
+      // Sky pixels shift cleanly toward time-of-day sky dome (outdoor only; indoor suppresses sky dome grading).
       let skyGrade = mix(vec3f(1.0), mix(envCol * 0.96 + vec3f(0.12), vec3f(0.52, 0.62, 0.82), nightAmt), clamp(ambContrast * 0.55, 0.0, 0.65));
-      ambient *= mix(mix(vec3f(1.0), envAmbient, clamp(ambContrast * ds, 0.0, 0.88)), skyGrade, skyEff);
+      ambient *= mix(mix(vec3f(1.0), envAmbient, clamp(ambContrast * ds, 0.0, 0.88)), skyGrade, effSky);
 
-      // Overhead directional sun/moon relight + top-sky rim + wet/dry specular sheen.
+      // Directional relight + rim + specular sheen (softer ceiling/wall bounce for indoor).
       let viewDir = normalize(eyePos3D - pos);
       let halfVec = normalize(envDir + viewDir);
-      let spec = pow(max(0.0, dot(n, halfVec)), mix(24.0, 48.0, wetGloss)) * mix(specGain, specGain * 1.75, wetGloss);
+      let spec = pow(max(0.0, dot(n, halfVec)), mix(select(24.0, 16.0, isIndoorEnv), 48.0, wetGloss)) * mix(specGain, specGain * 1.75, wetGloss);
       let topRim = pow(clamp(1.0 - abs(n.z), 0.0, 1.0), 2.2) * upHemisphere * (0.30 + 0.70 * effectiveSun);
-      let directKey = (0.12 + 0.88 * ndotl) * effectiveSun * ao * energy * (1.0 - skyEff * 0.75);
-      let skyTopFill = upHemisphere * ao * energy * mix(0.22, 0.30, nightAmt) * (0.45 + 0.55 * cloudVis);
-      relight += envCol * ((directKey * keyGain + skyTopFill * keyGain * 0.65 + topRim * keyGain * 0.42) * ds);
+      let directKey = (select(0.12, 0.18, isIndoorEnv) + select(0.88, 0.82, isIndoorEnv) * ndotl) * effectiveSun * ao * energy * (1.0 - effSky * 0.75);
+      let skyTopFill = upHemisphere * ao * energy * mix(0.22, 0.30, nightAmt) * (0.45 + 0.55 * select(cloudVis, 1.0, isIndoorEnv));
+      let roomBounce = select(0.0, (1.0 - upHemisphere) * ao * energy * 0.18, isIndoorEnv);
+      relight += envCol * ((directKey * keyGain + (skyTopFill + roomBounce) * keyGain * 0.65 + topRim * keyGain * 0.42) * ds);
 
-      // Subtle overhead horizon/sky glow & aerial perspective at far depths.
+      // Subtle overhead horizon/sky glow & aerial perspective at far depths (outdoor only; indoor gets soft portal halo).
       let farFactor = smoothstep(dp.subjectZ * 0.9, max(dp.zP90, dp.subjectZ + 1.0), zOcc);
-      let topGrad = invSmooth(0.0, 0.78, worldUv.y) * (0.14 + 0.22 * skyEff + 0.14 * farFactor);
-      let sunHalo = invSmooth(0.0, 0.55, length((worldUv - sunUv) * vec2f(aspect * 0.85, 1.0))) * (0.14 * energy * cloudVis) * (0.35 + 0.65 * max(skyEff, farFactor));
-      let specAmt = spec * effectiveSun * energy * ds * (1.0 - skyEff);
-      let nightVeil = clamp((farFactor * 0.10 + skyEff * 0.12) * nightAmt * ambContrast, 0.0, 0.14);
+      let topGrad = select(invSmooth(0.0, 0.78, worldUv.y) * (0.14 + 0.22 * skyEff + 0.14 * farFactor), 0.0, isIndoorEnv);
+      let sunHalo = invSmooth(0.0, select(0.55, 0.42, isIndoorEnv), length((worldUv - sunUv) * vec2f(aspect * 0.85, 1.0))) * (select(0.14, 0.11, isIndoorEnv) * energy * select(cloudVis, 1.0, isIndoorEnv)) * select(0.35 + 0.65 * max(skyEff, farFactor), 0.65, isIndoorEnv);
+      let specAmt = spec * effectiveSun * energy * ds * (1.0 - effSky);
+      let nightVeil = select(clamp((farFactor * 0.10 + skyEff * 0.12) * nightAmt * ambContrast, 0.0, 0.14), 0.0, isIndoorEnv);
       if (nightVeil > 0.002) {
         over = blendOver(over, skyDomeCol, nightVeil);
       }

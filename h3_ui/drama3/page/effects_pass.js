@@ -28,6 +28,15 @@ const LIGHT_COLOR_OPTIONS = [
   ["emerald", "Emerald sea"],
   ["violet", "Ethereal violet"],
 ];
+const LIGHT_TYPE_OPTIONS = [
+  ["", "Preset default"],
+  ["point", "Point / Practical"],
+  ["spot", "Spotlight cone"],
+  ["area", "Area / Portal"],
+  ["directional", "Directional sun/moon"],
+  ["outdoor", "Outdoor sky (env)"],
+  ["indoor", "Indoor room (env)"],
+];
 const LIGHT_LEVEL_OPTIONS = [
   ["", "Default"],
   ["subtle", "Subtle fill"],
@@ -58,7 +67,7 @@ const FOCUS_PULL_OPTIONS = [
   ["subject_shift", "Plane switch"],
   ["shallow", "Shallow hold"],
 ];
-const MODE_LABELS = {full_frame: "Full frame", inside: "Inside", outside: "Outside", behind: "Behind"};
+const MODE_LABELS = {full_frame: "Full frame", emit: "Emit light", inside: "Inside", outside: "Outside", behind: "Behind"};
 const SEG_COLORS = 12;
 const regionColor = (index) => `var(--seg-${index % SEG_COLORS})`;
 const regionColorMap = (shot) => new Map((shot?.regions || []).map((region, index) => [region.id, regionColor(index)]));
@@ -66,7 +75,7 @@ export const maskCssUrl = (url) => `url("${String(url).replace(/["\\]/g, "\\$&")
 export const layerRegionIds = (layer) => layer.region_ids?.length ? layer.region_ids : (layer.region_id ? [layer.region_id] : []);
 const sameRegions = (a, b) => a.length === b.length && a.every((id, index) => id === b[index]);
 const sameAnchor = (a, b) => (!a && !b) || (Array.isArray(a) && Array.isArray(b) && a[0] === b[0] && a[1] === b[1]);
-const sameLightStyle = (a, b) => (a.color || "") === (b.color || "") && (a.light_level || "") === (b.light_level || "") && (a.light_motion || "") === (b.light_motion || "");
+const sameLightStyle = (a, b) => (a.color || "") === (b.color || "") && (a.light_type || "") === (b.light_type || "") && (a.light_level || "") === (b.light_level || "") && (a.light_motion || "") === (b.light_motion || "");
 const round4 = (v) => Math.round(v * 10000) / 10000;
 
 function regionBoxBounds(boxes) {
@@ -89,10 +98,12 @@ export function layersToSets(layers, catalog = {}) {
     const regionIds = mode === FULL_FRAME ? [] : layerRegionIds(layer);
     const isCamera = catalog[layer.preset]?.kind === "camera";
     const anchor = Array.isArray(layer.anchor) && layer.anchor.length === 2 ? [...layer.anchor] : undefined;
+    const anchorZ = Number.isFinite(Number(layer.anchor_z)) && Number(layer.anchor_z) > 0 ? Number(layer.anchor_z) : undefined;
     const focusRegions = isCamera && Array.isArray(layer.focus_regions) && layer.focus_regions.length ? [...layer.focus_regions] : undefined;
     const lightStyle = !isCamera && DYNAMIC_LIGHT_PRESETS.has(layer.preset)
       ? {
         ...(layer.color ? {color: layer.color} : {}),
+        ...(layer.light_type ? {light_type: layer.light_type} : {}),
         ...(layer.light_level ? {light_level: layer.light_level} : {}),
         ...(layer.light_motion ? {light_motion: layer.light_motion} : {}),
       }
@@ -115,8 +126,9 @@ export function layersToSets(layers, catalog = {}) {
         if (prevOnlyCamera) {
           prev.presets.push(layer.preset);
           prev.intensity = layer.intensity;
-          if (mode !== FULL_FRAME) prev.feather = layer.feather;
+          if (mode !== FULL_FRAME && mode !== "emit") prev.feather = layer.feather;
           if (anchor) prev.anchor = anchor;
+          if (anchorZ !== undefined) prev.anchor_z = anchorZ;
           Object.assign(prev, lightStyle);
           continue;
         }
@@ -124,8 +136,9 @@ export function layersToSets(layers, catalog = {}) {
         const curHasDynLight = DYNAMIC_LIGHT_PRESETS.has(layer.preset);
         const compatibleLight = !prevHasDynLight || !curHasDynLight || sameLightStyle(prev, lightStyle);
         if ((prev.intensity ?? 1) === (layer.intensity ?? 1)
-            && (mode === FULL_FRAME || (prev.feather ?? 1) === (layer.feather ?? 1))
+            && (mode === FULL_FRAME || mode === "emit" || (prev.feather ?? 1) === (layer.feather ?? 1))
             && sameAnchor(prev.anchor, anchor)
+            && prev.anchor_z === anchorZ
             && compatibleLight) {
           prev.presets.push(layer.preset);
           if (!prevHasDynLight && curHasDynLight) Object.assign(prev, lightStyle);
@@ -141,8 +154,9 @@ export function layersToSets(layers, catalog = {}) {
       region_ids: [...regionIds],
       presets: initPresets,
       intensity: isCamera ? undefined : layer.intensity,
-      feather: isCamera || mode === FULL_FRAME ? undefined : layer.feather,
+      feather: isCamera || mode === FULL_FRAME || mode === "emit" ? undefined : layer.feather,
       ...(anchor ? {anchor} : {}),
+      ...(anchorZ !== undefined ? {anchor_z: anchorZ} : {}),
       ...(isCamera && layer.focus_pull ? {focus_pull: layer.focus_pull} : {}),
       ...(focusRegions ? {focus_regions: focusRegions} : {}),
       ...lightStyle,
@@ -175,12 +189,16 @@ export function setsToLayers(sets, catalog = {}) {
         else if (regionIds.length > 1) layer.region_ids = [...regionIds];
       }
       if (set.intensity !== undefined) layer.intensity = set.intensity;
-      if (effectiveMode !== FULL_FRAME && set.feather !== undefined) layer.feather = set.feather;
+      if (effectiveMode !== FULL_FRAME && effectiveMode !== "emit" && set.feather !== undefined) layer.feather = set.feather;
       if (Array.isArray(set.anchor) && set.anchor.length === 2 && ANCHORABLE_PRESETS.has(preset)) {
         layer.anchor = [round4(set.anchor[0]), round4(set.anchor[1])];
       }
+      if (Number.isFinite(Number(set.anchor_z)) && Number(set.anchor_z) > 0 && ANCHORABLE_PRESETS.has(preset)) {
+        layer.anchor_z = Math.round(Number(set.anchor_z) * 1000) / 1000;
+      }
       if (DYNAMIC_LIGHT_PRESETS.has(preset)) {
         if (set.color) layer.color = set.color;
+        if (set.light_type) layer.light_type = set.light_type;
         if (set.light_level) layer.light_level = set.light_level;
         if (set.light_motion) layer.light_motion = set.light_motion;
       }
@@ -194,6 +212,8 @@ function pruneSetFields(set, catalog) {
   if (set.mode === FULL_FRAME) {
     set.region_ids = [];
     set.feather = undefined;
+  } else if (set.mode === "emit") {
+    set.feather = undefined;
   }
   if (!set.presets.some((preset) => catalog[preset]?.kind !== "camera")) {
     set.intensity = undefined;
@@ -204,9 +224,11 @@ function pruneSetFields(set, catalog) {
   }
   if (!set.presets.some((preset) => ANCHORABLE_PRESETS.has(preset))) {
     set.anchor = undefined;
+    set.anchor_z = undefined;
   }
   if (!set.presets.some((preset) => DYNAMIC_LIGHT_PRESETS.has(preset))) {
     set.color = undefined;
+    set.light_type = undefined;
     set.light_level = undefined;
     set.light_motion = undefined;
   }
@@ -1026,7 +1048,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       set.focus_regions = next.length ? [...new Set(next)] : undefined;
     };
 
-    const applyModes = [FULL_FRAME, ...(shot.regions.length ? ["inside", "outside", "behind"] : [])];
+    const hasAtmo = set.presets.some((id) => catalog[id]?.kind === "atmosphere");
+    const applyModes = [FULL_FRAME, ...(shot.regions.length ? ["emit", "inside", "outside", "behind"] : [])];
     const applySelect = select("Apply", (event) => {
       set.mode = event.target.value;
       pruneSetFields(set, catalog);
@@ -1037,7 +1060,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     }, applyModes.map((way) => h("option", {
       value: way,
       selected: way === set.mode,
-      disabled: (way !== FULL_FRAME && hasCamera) || (way === "behind" && hasLighting),
+      disabled: (way !== FULL_FRAME && hasCamera) || (way === "behind" && hasLighting) || (way === "emit" && (!hasLighting || hasAtmo)),
     }, MODE_LABELS[way])));
     applySelect.value = set.mode;
 
@@ -1073,7 +1096,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
         }, "+ Add effect"))),
     hasOverlay ? h("div", {class: "pass-layer-ranges"},
       ...[["intensity", 1, 0.05, 1, (v) => `${Math.round(v * 100)}%`],
-        ...(set.mode !== FULL_FRAME && set.region_ids.length ? [["feather", 32, 1, 1, (v) => `${v} px`]] : [])]
+        ...(set.mode !== FULL_FRAME && set.mode !== "emit" && set.region_ids.length ? [["feather", 32, 1, 1, (v) => `${v} px`]] : [])]
         .map(([key, max, step, fallback, fmt]) => {
           const val = set[key] ?? fallback;
           const readout = h("span", {class: "mono small"}, fmt(val));
@@ -1084,6 +1107,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
               onchange: (event) => { set[key] = Number(event.target.value); render(true); }}));
         })) : null,
     set.presets.some((id) => DYNAMIC_LIGHT_PRESETS.has(id)) ? h("div", {class: "pass-layer-ranges"},
+      labeledSelect("Light type", "Light type", set.light_type || "", LIGHT_TYPE_OPTIONS,
+        (val) => { set.light_type = val || undefined; }),
       labeledSelect("Light color", "Light color", set.color || "",
         LIGHT_COLOR_OPTIONS.some(([val]) => val === (set.color || ""))
           ? LIGHT_COLOR_OPTIONS

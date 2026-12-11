@@ -554,6 +554,7 @@ def boot_payload(engines: list) -> dict:
             "anchorable_presets": sorted(effect_enhancement.ANCHORABLE_PRESETS),
             "dynamic_light_presets": sorted(effect_enhancement.DYNAMIC_LIGHT_PRESETS),
             "light_colors": effect_enhancement.LIGHT_COLORS,
+            "light_types": list(effect_enhancement.LIGHT_TYPES),
             "light_levels": list(effect_enhancement.LIGHT_LEVELS),
             "light_motions": list(effect_enhancement.LIGHT_MOTIONS),
             "focus_pull_modes": list(effect_enhancement.FOCUS_PULL_MODES),

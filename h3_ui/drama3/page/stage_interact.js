@@ -172,6 +172,33 @@ export const INTERACT_MODES = {
   focus: 2,
 };
 
+export const CURSOR_LIGHT_TYPES = Object.freeze([
+  Object.freeze({id: "point", label: "Warm lamp"}),
+  Object.freeze({id: "sun", label: "Sun"}),
+  Object.freeze({id: "moon", label: "Moon"}),
+  Object.freeze({id: "spot", label: "Spotlight"}),
+  Object.freeze({id: "fire", label: "Fire"}),
+]);
+export const CURSOR_LIGHT_TYPE_IDS = Object.freeze({
+  point: 0,
+  sun: 1,
+  moon: 2,
+  spot: 3,
+  fire: 4,
+});
+export const DEFAULT_CURSOR_LIGHT_TYPE = "point";
+export const DEFAULT_CURSOR_LIGHT_STRENGTH = 0.55;
+
+function normalizeCursorLightType(value) {
+  return typeof value === "string" && Object.hasOwn(CURSOR_LIGHT_TYPE_IDS, value) ? value : DEFAULT_CURSOR_LIGHT_TYPE;
+}
+
+function normalizeCursorLightStrength(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return DEFAULT_CURSOR_LIGHT_STRENGTH;
+  return round2(Math.max(0.15, Math.min(1.0, num)));
+}
+
 /**
  * Interactive pointer controller for a Sound Stage playback or preview stage.
  * Drives toggleable 2.5D pointer look-around parallax, 3D cursor relighting,
@@ -186,9 +213,13 @@ export function createStageInteractor({
   onFocusChange = null,
   initialMode = "off",
   initialParallax = false,
+  initialLightType = DEFAULT_CURSOR_LIGHT_TYPE,
+  initialLightStrength = DEFAULT_CURSOR_LIGHT_STRENGTH,
 } = {}) {
   let mode = initialMode;
   let parallaxEnabled = Boolean(initialParallax);
+  let lightType = normalizeCursorLightType(initialLightType);
+  let lightStrength = normalizeCursorLightStrength(initialLightStrength);
   let stageEl = null;
   let hovering = false;
   let altHeld = false;
@@ -199,6 +230,9 @@ export function createStageInteractor({
   let velPx = 0, velPy = 0;
   let targetActive = 0, curActive = 0;
   let ptrDepthZ = 0;
+  let lightZOffset = 0;
+  let lockedLight = null; // { shotKey, u, v, stageU, stageV, z, region }
+  let lastLightPoint = null; // { shotKey, u, v, z, region }
   let hoveredRegion = null;
   let focusTarget = null; // { shotKey, z, uv, label }
   let curFocusZ = 0;
@@ -315,21 +349,32 @@ export function createStageInteractor({
     if (!isEnabled() || !stageEl) return;
     altHeld = Boolean(event.altKey);
     const info = inspectPoint(event.clientX, event.clientY);
-    hovering = info.inside;
-    targetU = info.stageU;
-    targetV = info.stageV;
+    const shot = getShot?.();
     const activeMode = effectiveModeId();
+    const hasLocked = Boolean(lockedLight && lockedLight.shotKey === shotKeyOf(shot) && activeMode === INTERACT_MODES.light);
+    if (!hasLocked) {
+      hovering = info.inside;
+      targetU = info.stageU;
+      targetV = info.stageV;
+    } else {
+      hovering = true;
+      targetU = lockedLight.stageU;
+      targetV = lockedLight.stageV;
+    }
     const parallaxGain = !parallaxEnabled ? 0
       : activeMode === INTERACT_MODES.focus ? 0.25
         : activeMode === INTERACT_MODES.light ? 0.38 : 1;
     // Cushion letterbox/pillarbox crossings smoothly across a 22% margin instead of snapping from +-1 to 0.
     const tMargin = info.stageInside ? Math.min(1, (info.marginDist || 0) / 0.22) : 1;
     const edgeCushion = info.inside ? 1 : (1 - tMargin * tMargin * (3 - 2 * tMargin));
-    hovering = Boolean(info.inside || (parallaxEnabled && edgeCushion > 0.01));
+    hovering = Boolean(hasLocked || info.inside || (parallaxEnabled && edgeCushion > 0.01));
     targetPx = parallaxEnabled ? (info.u - 0.5) * 2 * parallaxGain * edgeCushion : 0;
     targetPy = parallaxEnabled ? (info.v - 0.5) * 2 * parallaxGain * edgeCushion : 0;
-    targetActive = info.inside ? 1 : (parallaxEnabled ? edgeCushion : 0);
-    if (info.z > 0) ptrDepthZ = info.z;
+    targetActive = hasLocked ? 1 : (info.inside ? 1 : (parallaxEnabled ? edgeCushion : 0));
+    if (!hasLocked && info.z > 0) ptrDepthZ = info.z;
+    if (!hasLocked && info.inside && activeMode === INTERACT_MODES.light) {
+      lastLightPoint = {shotKey: shotKeyOf(shot), u: info.u, v: info.v, z: info.z, region: info.region};
+    }
     const prevId = hoveredRegion?.id ?? null;
     hoveredRegion = info.region;
     if ((hoveredRegion?.id ?? null) !== prevId || onHoverRegion) {
@@ -339,14 +384,24 @@ export function createStageInteractor({
   }
 
   function handlePointerLeave() {
-    hovering = false;
     altHeld = false;
     targetPx = 0;
     targetPy = 0;
-    targetActive = 0;
+    const shot = getShot?.();
+    const keepLocked = Boolean(lockedLight && lockedLight.shotKey === shotKeyOf(shot) && effectiveModeId() === INTERACT_MODES.light);
+    hovering = keepLocked;
+    targetActive = keepLocked ? 1 : 0;
     hoveredRegion = null;
     onHoverRegion?.(null, null);
     wake();
+  }
+
+  function handleWheel(event) {
+    if (!isEnabled() || !stageEl || effectiveModeId() !== INTERACT_MODES.light) return;
+    if (!hovering && !lockedLight) return;
+    event.preventDefault?.();
+    const dir = event.deltaY > 0 ? 1 : -1;
+    nudgeLightZ(dir * 0.25);
   }
 
   function pullFocusAt(clientX, clientY) {
@@ -383,10 +438,87 @@ export function createStageInteractor({
   function setMode(nextMode) {
     if (!(nextMode in INTERACT_MODES)) return;
     mode = nextMode;
+    if (mode !== "light") {
+      lockedLight = null;
+      lightZOffset = 0;
+    }
     if (mode !== "focus" && !hovering) {
       targetActive = 0;
     }
     onUpdate();
+  }
+
+  function toggleLightLockAt(clientX, clientY) {
+    if (effectiveModeId() !== INTERACT_MODES.light) return false;
+    const shot = getShot?.();
+    if (!shot) return false;
+    const key = shotKeyOf(shot);
+    if (lockedLight && lockedLight.shotKey === key) {
+      lockedLight = null;
+      onUpdate();
+      return true;
+    }
+    const info = inspectPoint(clientX, clientY);
+    if (!info.inside) return false;
+    const baseZ = info.z > 0 ? info.z : (Number(shot.depth_meta?.subject_z) || 3.0);
+    lockedLight = {
+      shotKey: key,
+      u: info.u,
+      v: info.v,
+      stageU: info.stageU,
+      stageV: info.stageV,
+      z: baseZ,
+      region: info.region,
+    };
+    lastLightPoint = {shotKey: key, u: info.u, v: info.v, z: baseZ, region: info.region};
+    ptrDepthZ = baseZ;
+    targetU = info.stageU;
+    targetV = info.stageV;
+    curU = info.stageU;
+    curV = info.stageV;
+    targetActive = 1;
+    curActive = 1;
+    hovering = true;
+    onUpdate();
+    return true;
+  }
+
+  function clearLightLock() {
+    if (!lockedLight) return;
+    lockedLight = null;
+    if (!hovering) targetActive = 0;
+    onUpdate();
+  }
+
+  function setLightZOffset(nextOffset) {
+    const num = Number(nextOffset);
+    const clamped = Number.isFinite(num) ? round2(Math.max(-3.0, Math.min(3.0, num))) : 0;
+    if (lightZOffset === clamped) return;
+    lightZOffset = clamped;
+    onUpdate();
+  }
+
+  function nudgeLightZ(delta) {
+    setLightZOffset(lightZOffset + delta);
+  }
+
+  function getCurrentLightSpec(shot) {
+    const key = shotKeyOf(shot);
+    const src = (lockedLight && lockedLight.shotKey === key)
+      ? lockedLight
+      : (lastLightPoint && lastLightPoint.shotKey === key ? lastLightPoint : null);
+    if (!src) return null;
+    const rawZ = src.z > 0 ? src.z : (Number(shot?.depth_meta?.subject_z) || 0);
+    const z = rawZ > 0 ? round2(Math.max(0.25, rawZ + lightZOffset)) : 0;
+    return {
+      u: src.u,
+      v: src.v,
+      z,
+      lightType,
+      lightStrength,
+      region: src.region || null,
+      locked: Boolean(lockedLight && lockedLight.shotKey === key),
+    };
   }
 
   function setParallax(on) {
@@ -404,18 +536,34 @@ export function createStageInteractor({
     onUpdate();
   }
 
+  function setLightType(nextType) {
+    const normalized = normalizeCursorLightType(nextType);
+    if (lightType === normalized) return;
+    lightType = normalized;
+    onUpdate();
+  }
+
+  function setLightStrength(nextStrength) {
+    const normalized = normalizeCursorLightStrength(nextStrength);
+    if (lightStrength === normalized) return;
+    lightStrength = normalized;
+    onUpdate();
+  }
+
   function bind(element) {
     unbind();
     stageEl = element;
     if (!stageEl) return;
     stageEl.addEventListener?.("pointermove", handlePointerMove);
     stageEl.addEventListener?.("pointerleave", handlePointerLeave);
+    stageEl.addEventListener?.("wheel", handleWheel, {passive: false});
   }
 
   function unbind() {
     if (stageEl) {
       stageEl.removeEventListener?.("pointermove", handlePointerMove);
       stageEl.removeEventListener?.("pointerleave", handlePointerLeave);
+      stageEl.removeEventListener?.("wheel", handleWheel);
       stageEl = null;
     }
     if (rafId != null && typeof cancelAnimationFrame === "function") {
@@ -433,22 +581,34 @@ export function createStageInteractor({
       velFocusInv = 0;
       onFocusChange?.(null);
     }
+    if (lockedLight && key && lockedLight.shotKey !== key) {
+      lockedLight = null;
+      lightZOffset = 0;
+    }
     const effMode = effectiveModeId();
-    const hasMotion = curActive > 0.005 || Math.abs(curPx) > 0.002 || Math.abs(curPy) > 0.002;
+    const isLockedHere = Boolean(lockedLight && lockedLight.shotKey === key && effMode === INTERACT_MODES.light);
+    const hasMotion = isLockedHere || curActive > 0.005 || Math.abs(curPx) > 0.002 || Math.abs(curPy) > 0.002;
+    const effDepthZ = ptrDepthZ > 0 ? Math.max(0.25, ptrDepthZ + lightZOffset) : 0;
     const pointer = hasMotion
       ? {
-        u: curU,
-        v: curV,
-        active: curActive,
+        u: isLockedHere ? lockedLight.stageU : curU,
+        v: isLockedHere ? lockedLight.stageV : curV,
+        active: isLockedHere ? 1 : curActive,
         mode: effMode,
         parallaxX: curPx,
         parallaxY: curPy,
-        depthZ: ptrDepthZ,
+        depthZ: effDepthZ,
+        lightType,
+        lightStrength,
       }
       : null;
     return {
       mode,
       parallax: parallaxEnabled,
+      lightType,
+      lightStrength,
+      lightZOffset,
+      lockedLight: isLockedHere ? lockedLight : null,
       pointer,
       focusZ: focusTarget ? curFocusZ : 0,
       focusTarget,
@@ -463,6 +623,16 @@ export function createStageInteractor({
     getMode: () => mode,
     setParallax,
     getParallax: () => parallaxEnabled,
+    setLightType,
+    getLightType: () => lightType,
+    setLightStrength,
+    getLightStrength: () => lightStrength,
+    setLightZOffset,
+    getLightZOffset: () => lightZOffset,
+    nudgeLightZ,
+    toggleLightLockAt,
+    clearLightLock,
+    getCurrentLightSpec,
     pullFocusAt,
     clearFocus,
     inspectPoint,

@@ -139,7 +139,15 @@ def audit_effect_stack(
     if key is None or not img.is_file() or not stack_layers:
         return None
     layer_desc = [
-        f"{i + 1}. preset={layer.get('preset')} mode={layer.get('mode')} intensity={layer.get('intensity', 'default')}"
+        " ".join(
+            part for part in (
+                f"{i + 1}. preset={layer.get('preset')}",
+                f"mode={layer.get('mode')}",
+                f"light_type={layer['light_type']}" if layer.get("light_type") else "",
+                f"color={layer['color']}" if layer.get("color") else "",
+                f"intensity={layer.get('intensity', 'default')}",
+            ) if part
+        )
         for i, layer in enumerate(stack_layers)
     ]
     text_block = (
