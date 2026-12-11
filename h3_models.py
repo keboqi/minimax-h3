@@ -1772,7 +1772,7 @@ def selftest() -> None:
         "soundstage_sam31",
         *SOUNDSTAGE_DEPTH_MODEL_KEYS.values(),
         SOUNDSTAGE_DEPTH_FOCAL_KEY,
-        *SOUNDSTAGE_NORMAL_MODEL_KEYS.values(),
+        *(k for k in SOUNDSTAGE_NORMAL_MODEL_KEYS.values() if k not in SOUNDSTAGE_DEPTH_MODEL_KEYS.values()),
         "remake_swap_lora",
         "remake_edit_lora",
         "video_vae_trt_encoder",
@@ -2035,14 +2035,16 @@ def selftest() -> None:
         assert key in LAZY_OPTIONAL_MODEL_KEYS
     assert DEFAULT_SOUNDSTAGE_DEPTH_MODEL == "depthpro2-s"
     assert SOUNDSTAGE_DEPTH_FOCAL_KEY in LAZY_OPTIONAL_MODEL_KEYS
-    for key in SOUNDSTAGE_DEPTH_MODEL_KEYS.values():
-        assert MODEL_SPECS[key].folder == "depth_pro_2"
+    for preset, key in SOUNDSTAGE_DEPTH_MODEL_KEYS.items():
+        expected_folder = "moge_3" if preset == SOUNDSTAGE_MOGE3_MODEL else "depth_pro_2"
+        assert MODEL_SPECS[key].folder == expected_folder
         assert key in LAZY_OPTIONAL_MODEL_KEYS
     assert DEFAULT_SOUNDSTAGE_NORMAL_MODEL == SOUNDSTAGE_NORMAL_MODEL_OFF
-    assert SOUNDSTAGE_MOGE2_NORMAL_MODEL in SOUNDSTAGE_NORMAL_MODEL_KEYS
+    assert SOUNDSTAGE_MOGE3_MODEL in SOUNDSTAGE_DEPTH_MODEL_KEYS
+    assert SOUNDSTAGE_MOGE3_MODEL in SOUNDSTAGE_NORMAL_MODEL_KEYS
     assert SOUNDSTAGE_NORMAL_MODEL_OFF in SOUNDSTAGE_NORMAL_MODEL_LABELS
     for key in SOUNDSTAGE_NORMAL_MODEL_KEYS.values():
-        assert MODEL_SPECS[key].folder == "moge_2"
+        assert MODEL_SPECS[key].folder == "moge_3"
         assert key in LAZY_OPTIONAL_MODEL_KEYS
     print("h3_models selftest OK")
 

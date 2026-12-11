@@ -54,6 +54,8 @@ from h3_sources import (
     VIDEO_DEPTH_REPO,
     DEPTH_PRO2_REF,
     DEPTH_PRO2_REPO,
+    FLEX_GEMM_REF,
+    FLEX_GEMM_REPO,
     MOGE_REF,
     MOGE_REPO,
     UTILS3D_MOGE_REF,
@@ -141,6 +143,7 @@ def _setup_inputs() -> dict[str, str]:
              BUNDLED_ACCEL_NODE)
     inputs = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
     inputs["depth_pro2_ref"] = DEPTH_PRO2_REF
+    inputs["flex_gemm_ref"] = FLEX_GEMM_REF
     inputs["moge_ref"] = MOGE_REF
     inputs["utils3d_moge_ref"] = UTILS3D_MOGE_REF
     inputs["timm_requirement"] = TIMM_REQUIREMENT
@@ -1072,6 +1075,7 @@ def sync_external_nodes(
         TIMM_REQUIREMENT,
         f"git+{DEPTH_PRO2_REPO}@{DEPTH_PRO2_REF}",
         f"git+{UTILS3D_MOGE_REPO}@{UTILS3D_MOGE_REF}",
+        f"git+{FLEX_GEMM_REPO}@{FLEX_GEMM_REF}",
         f"git+{MOGE_REPO}@{MOGE_REF}",
         f"kornia=={KORNIA_VERSION}",
         f"kornia-rs=={KORNIA_RS_VERSION}",

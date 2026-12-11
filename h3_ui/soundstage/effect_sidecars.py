@@ -122,24 +122,23 @@ def group_same_size_batches(folder: Path, names: list[str], batch_size: int) -> 
     return batches
 
 
-def run_sidecar_graph(
+def run_multi_sidecar_graph(
     paths: list[Path],
-    targets: list[tuple[Path, Path]],
+    target_groups: dict[str, tuple[list[tuple[Path, Path]], str]],
     *,
     stage_bucket: str,
     file_stem: str,
     node_type: str,
     node_kwargs: dict,
-    output_key: str,
     label: str,
-    noun: str,
     services,
     runtime,
-) -> list[dict]:
-    """Execute a ComfyUI sidecar estimation node for 1..N same-size stills and atomically commit PNG + JSON."""
-    if not paths:
-        return []
-    targets[0][0].parent.mkdir(parents=True, exist_ok=True)
+) -> dict[str, list[dict]]:
+    """Execute one ComfyUI sidecar node for 1..N same-size stills and atomically commit one or more PNG+JSON streams."""
+    if not paths or not target_groups:
+        return {key: [] for key in target_groups}
+    for targets, _noun in target_groups.values():
+        targets[0][0].parent.mkdir(parents=True, exist_ok=True)
     client = uuid4().hex
     output_folder = Path(runtime.output_dir) / "h3" / stage_bucket / client
     staged = [services.media.stage_file(str(p), stage_bucket, reuse=True) for p in paths]
@@ -161,34 +160,42 @@ def run_sidecar_graph(
         for _ in services.execution.poll_comfy_progress(prompt, graph.nodes):
             check_cancelled()
         history = services.execution.wait_for_history(prompt)
-        entries = (history.get("outputs", {}).get(node) or {}).get(output_key, [])
-        if len(paths) == 1:
-            if not entries:
-                raise H3Error(f"{label} produced no {noun} output for this still.")
-            entries = entries[:1]
-        elif len(entries) != len(paths):
-            raise H3Error(f"{label} batch output count did not match requested stills.")
+        node_outputs = history.get("outputs", {}).get(node) or {}
+        validated: dict[str, list[dict]] = {}
+        for output_key, (targets, noun) in target_groups.items():
+            entries = node_outputs.get(output_key, [])
+            if len(paths) == 1:
+                if not entries:
+                    raise H3Error(f"{label} produced no {noun} output for this still.")
+                entries = entries[:1]
+            elif len(entries) != len(paths):
+                raise H3Error(f"{label} batch output count did not match requested stills.")
+            validated[output_key] = entries
         check_cancelled()
-        committed = []
-        with TemporaryDirectory(dir=targets[0][0].parent) as temporary:
-            scratch = Path(temporary)
-            staged_commits = []
-            for entry, (png_target, json_target) in zip(entries, targets, strict=True):
-                src_png = output_folder / Path(entry["filename"]).name
-                meta = entry.get("meta")
-                if not src_png.is_file() or not isinstance(meta, dict):
-                    raise H3Error(f"{label} output files were incomplete.")
-                stored_meta = {**meta, "png": png_target.name}
-                tmp_png = scratch / png_target.name
-                tmp_json = scratch / json_target.name
-                copyfile(src_png, tmp_png)
-                tmp_json.write_text(json.dumps(stored_meta, ensure_ascii=False), encoding="utf-8")
-                staged_commits.append((tmp_png, png_target, tmp_json, json_target, stored_meta))
-            for tmp_png, png_target, tmp_json, json_target, stored_meta in staged_commits:
-                tmp_png.replace(png_target)
-                tmp_json.replace(json_target)
-                committed.append({"png": png_target.name, "meta": stored_meta})
-        return committed
+        results: dict[str, list[dict]] = {}
+        for output_key, (targets, _noun) in target_groups.items():
+            entries = validated[output_key]
+            committed = []
+            with TemporaryDirectory(dir=targets[0][0].parent) as temporary:
+                scratch = Path(temporary)
+                staged_commits = []
+                for entry, (png_target, json_target) in zip(entries, targets, strict=True):
+                    src_png = output_folder / Path(entry["filename"]).name
+                    meta = entry.get("meta")
+                    if not src_png.is_file() or not isinstance(meta, dict):
+                        raise H3Error(f"{label} output files were incomplete.")
+                    stored_meta = {**meta, "png": png_target.name}
+                    tmp_png = scratch / png_target.name
+                    tmp_json = scratch / json_target.name
+                    copyfile(src_png, tmp_png)
+                    tmp_json.write_text(json.dumps(stored_meta, ensure_ascii=False), encoding="utf-8")
+                    staged_commits.append((tmp_png, png_target, tmp_json, json_target, stored_meta))
+                for tmp_png, png_target, tmp_json, json_target, stored_meta in staged_commits:
+                    tmp_png.replace(png_target)
+                    tmp_json.replace(json_target)
+                    committed.append({"png": png_target.name, "meta": stored_meta})
+            results[output_key] = committed
+        return results
     finally:
         if output_folder.is_dir():
             for asset in output_folder.glob("*.png"):
@@ -197,6 +204,36 @@ def run_sidecar_graph(
                 output_folder.rmdir()
             except OSError:
                 pass
+
+
+def run_sidecar_graph(
+    paths: list[Path],
+    targets: list[tuple[Path, Path]],
+    *,
+    stage_bucket: str,
+    file_stem: str,
+    node_type: str,
+    node_kwargs: dict,
+    output_key: str,
+    label: str,
+    noun: str,
+    services,
+    runtime,
+) -> list[dict]:
+    """Execute a ComfyUI sidecar estimation node for 1..N same-size stills and atomically commit PNG + JSON."""
+    if not paths:
+        return []
+    return run_multi_sidecar_graph(
+        paths,
+        {output_key: (targets, noun)},
+        stage_bucket=stage_bucket,
+        file_stem=file_stem,
+        node_type=node_type,
+        node_kwargs=node_kwargs,
+        label=label,
+        services=services,
+        runtime=runtime,
+    )[output_key]
 
 
 def ensure_sidecar_stills(

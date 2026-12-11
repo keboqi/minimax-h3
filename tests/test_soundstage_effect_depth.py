@@ -13,8 +13,8 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from h3_app.errors import H3Error
-from h3_models import DEFAULT_SOUNDSTAGE_DEPTH_MODEL
-from h3_ui.soundstage import effect_depth, visuals
+from h3_models import DEFAULT_SOUNDSTAGE_DEPTH_MODEL, SOUNDSTAGE_MOGE3_MODEL
+from h3_ui.soundstage import effect_depth, effect_normal, visuals
 
 
 def _load_encoder():
@@ -369,6 +369,71 @@ class SoundStageEffectDepthTests(unittest.TestCase):
             effect_depth._clear_region_stats_disk_cache()
             recovered = effect_depth.enrich_regions_depth_batch(root, [(entry, regions)])
             self.assertIn("depth_m", recovered[0][0])
+
+    def test_moge3_joint_depth_and_normal_runs_in_single_pass(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "stills"
+            folder.mkdir()
+            still_a = folder / "shot_a.jpg"
+            still_b = folder / "shot_b.jpg"
+            Image.new("RGB", (48, 32), "gray").save(still_a)
+            Image.new("RGB", (48, 32), "navy").save(still_b)
+
+            calls = []
+            ensured_keys = []
+
+            def submit_prompt(nodes, client):
+                moge_node = next(nid for nid, spec in nodes.items() if spec["class_type"] == effect_depth.MOGE3_NODE)
+                inputs = nodes[moge_node]["inputs"]
+                calls.append((inputs["preset"], inputs["outputs"]))
+                out_dir = root / "h3" / "soundstage_moge3" / client
+                out_dir.mkdir(parents=True, exist_ok=True)
+                for idx in range(2):
+                    Image.new("RGB", (48, 32), (120, 0, 0)).save(out_dir / f"moge3_depth_{idx:05d}_.png")
+                    Image.new("RGBA", (48, 32), (128, 128, 255, 255)).save(out_dir / f"moge3_normal_{idx:05d}_.png")
+                return {"client": client, "node": moge_node}
+
+            def wait_for_history(prompt):
+                return {
+                    "outputs": {
+                        prompt["node"]: {
+                            "depth_maps": [
+                                {"filename": "moge3_depth_00000_.png", "meta": {"preset": SOUNDSTAGE_MOGE3_MODEL, "inv_min": 0.0, "inv_max": 0.5}},
+                                {"filename": "moge3_depth_00001_.png", "meta": {"preset": SOUNDSTAGE_MOGE3_MODEL, "inv_min": 0.0, "inv_max": 0.5}},
+                            ],
+                            "normal_maps": [
+                                {"filename": "moge3_normal_00000_.png", "meta": {"preset": SOUNDSTAGE_MOGE3_MODEL}},
+                                {"filename": "moge3_normal_00001_.png", "meta": {"preset": SOUNDSTAGE_MOGE3_MODEL}},
+                            ],
+                        }
+                    }
+                }
+
+            services = SimpleNamespace(
+                execution=SimpleNamespace(
+                    object_info=lambda: {effect_depth.MOGE3_NODE: {}, "ImageBatch": {}},
+                    submit_prompt=submit_prompt,
+                    poll_comfy_progress=lambda prompt, nodes: iter(()),
+                    wait_for_history=wait_for_history,
+                ),
+                models=SimpleNamespace(ensure_model_keys=lambda keys: ensured_keys.append(tuple(keys))),
+                media=SimpleNamespace(stage_file=lambda p, subdir, reuse=True: Path(p).name),
+            )
+            depth_count, normal_count = effect_depth.ensure_stills_depth_and_normal(
+                folder,
+                [still_a.name, still_b.name],
+                [still_a.name, still_b.name],
+                SOUNDSTAGE_MOGE3_MODEL,
+                SOUNDSTAGE_MOGE3_MODEL,
+                services,
+                SimpleNamespace(output_dir=str(root)),
+            )
+            self.assertEqual((depth_count, normal_count), (2, 2))
+            self.assertEqual(calls, [(SOUNDSTAGE_MOGE3_MODEL, "both")])
+            self.assertEqual(ensured_keys, [("soundstage_moge3_vitg",)])
+            self.assertEqual(effect_depth.missing_stills(folder, [still_a.name, still_b.name], SOUNDSTAGE_MOGE3_MODEL), [])
+            self.assertEqual(effect_normal.missing_stills(folder, [still_a.name, still_b.name], SOUNDSTAGE_MOGE3_MODEL), [])
 
 
 if __name__ == "__main__":

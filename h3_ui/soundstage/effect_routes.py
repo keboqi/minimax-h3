@@ -215,20 +215,29 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                             for shot_item in target_items:
                                 if shot_item["image"] in resegmented_images:
                                     fixes.pop(shot_item["shot_id"], None)
-                if depth_images:
+                if depth_images or normal_images:
+                    depth_label = effect_depth.depth_model_label(depth_model)
+
                     def on_depth_progress(index, total):
-                        run.status = f"Estimating depth for shot {index}/{total} with Depth Pro 2…"
+                        run.status = f"Estimating depth for shot {index}/{total} with {depth_label}…"
 
-                    effect_depth.ensure_stills_depth(
-                        folder, depth_images, depth_model, services, runtime, on_progress=on_depth_progress
-                    )
-                    yield run.status
-                if normal_images:
                     def on_normal_progress(index, total):
-                        run.status = f"Estimating normals for shot {index}/{total} with MoGe-2…"
+                        run.status = f"Estimating normals for shot {index}/{total} with MoGe-3…"
 
-                    effect_normal.ensure_stills_normal(
-                        folder, normal_images, normal_model, services, runtime, on_progress=on_normal_progress
+                    def on_joint_progress(index, total):
+                        run.status = f"Estimating depth & normals for shot {index}/{total} with MoGe-3…"
+
+                    effect_depth.ensure_stills_depth_and_normal(
+                        folder,
+                        depth_images,
+                        normal_images,
+                        depth_model,
+                        normal_model,
+                        services,
+                        runtime,
+                        on_depth_progress=on_depth_progress,
+                        on_normal_progress=on_normal_progress,
+                        on_joint_progress=on_joint_progress,
                     )
                     yield run.status
 
@@ -246,9 +255,14 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
             else:
                 run.status = "Normal maps ready for visual effects."
 
+        depth_label = effect_depth.depth_model_label(depth_model)
+        shared_moge3 = bool(depth_images and normal_images and effect_depth.is_moge3_model(depth_model) and depth_model == normal_model)
         status = (
             "Preparing SAM 3.1…" if pending
-            else ("Estimating shot depth with Depth Pro 2…" if depth_images else "Estimating shot normals with MoGe-2…")
+            else (
+                "Estimating shot depth & normals with MoGe-3…" if shared_moge3
+                else (f"Estimating shot depth with {depth_label}…" if depth_images else "Estimating shot normals with MoGe-3…")
+            )
         )
         return start_effect_job(request, name, SEGMENT, status, work)
 
@@ -545,16 +559,23 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                                     on_status=_on_shot_vlm_status,
                                 )
                                 yield run.status
-                            if need_depth:
-                                run.status = f"Estimating depth for shot {cur_item['index'] + 1} with Depth Pro 2…"
-                                effect_depth.ensure_stills_depth(
-                                    cur_folder, need_depth, cur_settings["depth_model"], services, runtime
-                                )
-                                yield run.status
-                            if need_normal:
-                                run.status = f"Estimating normals for shot {cur_item['index'] + 1} with MoGe-2…"
-                                effect_normal.ensure_stills_normal(
-                                    cur_folder, need_normal, cur_settings["normal_model"], services, runtime
+                            if need_depth or need_normal:
+                                depth_label = effect_depth.depth_model_label(cur_settings["depth_model"])
+                                shot_num = cur_item["index"] + 1
+                                if need_depth and need_normal and effect_depth.is_moge3_model(cur_settings["depth_model"]) and cur_settings["depth_model"] == cur_settings["normal_model"]:
+                                    run.status = f"Estimating depth & normals for shot {shot_num} with MoGe-3…"
+                                elif need_depth:
+                                    run.status = f"Estimating depth for shot {shot_num} with {depth_label}…"
+                                else:
+                                    run.status = f"Estimating normals for shot {shot_num} with MoGe-3…"
+                                effect_depth.ensure_stills_depth_and_normal(
+                                    cur_folder,
+                                    need_depth,
+                                    need_normal,
+                                    cur_settings["depth_model"],
+                                    cur_settings["normal_model"],
+                                    services,
+                                    runtime,
                                 )
                                 yield run.status
 

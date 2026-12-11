@@ -3904,7 +3904,7 @@ fn prepAoContrib(z0: f32, zTap: f32, range: f32) -> f32 {
 }
 
 // Pass 1b: Precompute smooth multi-scale edge-aware view-space normal + 8-direction curvature AO once per shot
-// (texB = refined RG8+sky depth, optional texC = MoGe-2 RGB8 normal when p.params.x > 0.5).
+// (texB = refined RG8+sky depth, optional texC = MoGe-3 RGB8 normal when p.params.x > 0.5).
 // Encoded as (nx*0.5+0.5, ny*0.5+0.5, clamp(-nz, 0, 1), ao).
 @fragment
 fn fsBakeNormalAo(in: VSOut) -> @location(0) vec4f {

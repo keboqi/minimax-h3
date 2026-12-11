@@ -771,7 +771,11 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
             h("span", {class: "muted small"},
               depthMissing
                 ? `${plural(depthMissing, "drawn shot")} missing depth for this model. Switching models lets you regenerate depth without redrawing.`
-                : "Depth Pro 2 runs automatically after drawing to enhance focus, parallax, atmosphere, and lighting.")) : null,
+                : (video.depth_model || boot.default_depth_model) === "moge3-vitg"
+                  ? (normalModel === "moge3-vitg"
+                    ? "MoGe-3 Giant estimates both depth and surface normals in a single pass."
+                    : "MoGe-3 Giant runs automatically after drawing to enhance focus, parallax, atmosphere, and lighting.")
+                  : "Depth Pro 2 runs automatically after drawing to enhance focus, parallax, atmosphere, and lighting.")) : null,
           boot.normal_models?.length ? h("div", {class: "field"},
             h("label", {class: "label", for: "video-normal-model"}, "Normal model"),
             h("div", {class: "depth-row"},
@@ -791,7 +795,9 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
                 ? "Optional: when off, WebGPU derives surface normals from the depth map."
                 : normalMissing
                   ? `${plural(normalMissing, "drawn shot")} missing surface normals. Generate once per shot without redrawing.`
-                  : "MoGe-2 surface normals sharpen 3D relighting, reflections, rain wetness, and cast shadows.")) : null,
+                  : (video.depth_model || boot.default_depth_model) === "moge3-vitg"
+                    ? "Shared with MoGe-3 Giant depth — both depth and surface normals are generated in one pass."
+                    : "MoGe-3 surface normals sharpen 3D relighting, reflections, rain wetness, and cast shadows.")) : null,
           h("div", {class: "field"}, h("span", {class: "label"}, "Frame"),
             h("div", {class: "seg", role: "group", "aria-label": "Frame"}, Object.entries(FRAMES).map(([id, label]) => h("button", {
               type: "button", "aria-pressed": String(video.orientation === id), disabled: busy,

@@ -4224,12 +4224,12 @@ class H3EstimateDepthPro2:
         return {"ui": {"depth_maps": results}}
 
 
-_MOGE2_NORMAL_LOCK = threading.Lock()
-_MOGE2_NORMAL_MODEL_CACHE: dict[str, tuple[str, object]] = {}
+_MOGE3_LOCK = threading.Lock()
+_MOGE3_MODEL_CACHE: dict[str, tuple[str, object]] = {}
 
 
-def _encode_moge2_normal_artifacts(normal_np, mask_np, preset: str):
-    """Encode MoGe-2 view-space OpenCV normals + validity mask into an RGBA8 PNG matching WebGPU fsBakeNormalAo."""
+def _encode_moge_normal_artifacts(normal_np, mask_np, preset: str):
+    """Encode MoGe view-space OpenCV normals + validity mask into an RGBA8 PNG matching WebGPU fsBakeNormalAo."""
     import numpy as np
     from PIL import Image
 
@@ -4277,18 +4277,22 @@ def _encode_moge2_normal_artifacts(normal_np, mask_np, preset: str):
     return png_image, meta
 
 
-class H3EstimateMoGe2Normal:
-    """Estimate view-space surface normal maps for Soundstage stills using MoGe-2."""
+class H3EstimateMoGe3:
+    """Estimate metric depth maps and/or view-space surface normal maps for Soundstage stills using MoGe-3."""
 
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
                 "image": ("IMAGE",),
-                "preset": (["moge2-vitl"],),
-                "model_name": ("STRING", {"default": "moge2_vitl_normal.pt"}),
-                "filename_prefix": ("STRING", {"default": "h3/soundstage_normal/normal"}),
-            }
+                "preset": (["moge3-vitg"],),
+                "model_name": ("STRING", {"default": "moge3_vitg.pt"}),
+                "outputs": (["both", "depth", "normal"],),
+                "filename_prefix": ("STRING", {"default": "h3/soundstage_moge3/moge3"}),
+            },
+            "optional": {
+                "refine_steps": ("INT", {"default": 3, "min": 0, "max": 6}),
+            },
         }
 
     RETURN_TYPES = ()
@@ -4298,53 +4302,63 @@ class H3EstimateMoGe2Normal:
 
     @staticmethod
     def _resolve_weight(name: str) -> str:
-        base_dir = os.path.realpath(os.path.join(folder_paths.models_dir, "moge_2"))
+        base_dir = os.path.realpath(os.path.join(folder_paths.models_dir, "moge_3"))
         clean = os.path.basename(str(name or "").strip())
         if not clean:
-            raise ValueError("MoGe-2 checkpoint filename must not be empty.")
+            raise ValueError("MoGe-3 checkpoint filename must not be empty.")
         resolved = os.path.realpath(os.path.join(base_dir, clean))
         if os.path.commonpath((base_dir, resolved)) != base_dir or not os.path.isfile(resolved):
-            raise FileNotFoundError(f"Missing MoGe-2 checkpoint: {resolved}")
+            raise FileNotFoundError(f"Missing MoGe-3 checkpoint: {resolved}")
         return resolved
 
     @staticmethod
     def _load_model(preset: str, model_path: str):
-        from moge.model.v2 import MoGeModel
+        from moge.model.v3 import MoGeModel
 
         key = f"{preset}|{model_path}"
-        with _MOGE2_NORMAL_LOCK:
-            cached = _MOGE2_NORMAL_MODEL_CACHE.get("entry")
+        with _MOGE3_LOCK:
+            cached = _MOGE3_MODEL_CACHE.get("entry")
             if cached is not None and cached[0] == key:
                 return cached[1]
-            _MOGE2_NORMAL_MODEL_CACHE.clear()
+            _MOGE3_MODEL_CACHE.clear()
             model = MoGeModel.from_pretrained(model_path)
             model.eval()
-            _MOGE2_NORMAL_MODEL_CACHE["entry"] = (key, model)
+            _MOGE3_MODEL_CACHE["entry"] = (key, model)
             return model
 
-    def estimate(self, image, preset, model_name, filename_prefix):
+    def estimate(self, image, preset, model_name, outputs, filename_prefix, refine_steps=3):
+        want_depth = outputs in ("both", "depth")
+        want_normal = outputs in ("both", "normal")
+        if not want_depth and not want_normal:
+            raise ValueError(f"Unsupported MoGe-3 outputs mode: {outputs}")
+        steps = max(0, int(refine_steps))
+
         model_path = self._resolve_weight(model_name)
         device = comfy.model_management.get_torch_device()
         model = self._load_model(preset, model_path)
 
-        results = []
+        depth_results = []
+        normal_results = []
+        img_h, img_w = int(image.shape[1]), int(image.shape[2])
         full_output_folder, filename, counter, subfolder, _prefix = folder_paths.get_save_image_path(
-            str(filename_prefix), folder_paths.get_output_directory(), int(image.shape[2]), int(image.shape[1])
+            str(filename_prefix), folder_paths.get_output_directory(), img_w, img_h
         )
         os.makedirs(full_output_folder, exist_ok=True)
         use_fp16 = device.type == "cuda"
-        with _MOGE2_NORMAL_LOCK:
+        with _MOGE3_LOCK:
             try:
                 if device.type != "cpu":
                     memory = comfy.model_management.module_size(model) + comfy.model_management.minimum_inference_memory()
                     comfy.model_management.free_memory(memory, device)
                 model = model.to(device).eval()
-                batch_chw = image[..., :3].detach().clamp(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
+                clamped = image[..., :3].detach().clamp(0.0, 1.0)
+                batch_chw = clamped.permute(0, 3, 1, 2).contiguous()
+                batch_uint8 = clamped.mul(255.0).round().to(torch.uint8).cpu().numpy() if want_depth else None
                 total_items = int(batch_chw.shape[0])
                 can_direct_forward = hasattr(model, "num_tokens_range") and callable(getattr(model, "forward", None))
                 model_dtype = getattr(model, "dtype", torch.float32)
                 max_tokens = int(getattr(model, "num_tokens_range", (1200, 3600))[1])
-                chunk_size = min(4, max(1, total_items))
+                chunk_size = min(2 if want_depth else 4, max(1, total_items))
                 offset = 0
                 with torch.inference_mode():
                     while offset < total_items:
@@ -4352,8 +4366,17 @@ class H3EstimateMoGe2Normal:
                         cur_chunk = min(chunk_size, total_items - offset)
                         try:
                             sub_batch = batch_chw[offset:offset + cur_chunk].to(device=device, dtype=model_dtype)
-                            if can_direct_forward:
-                                # Run batched DINOv2 + normal/mask heads directly, skipping unused point-map focal/shift SVD solver.
+                            if want_depth:
+                                prediction = model.infer(
+                                    sub_batch,
+                                    force_projection=False,
+                                    apply_mask=True,
+                                    refine_steps=steps,
+                                    use_fp16=use_fp16,
+                                )
+                            elif can_direct_forward:
+                                # Normal-only fast path: normal_head + mask_head depend only on neck_features,
+                                # skipping the 3D sparse refiner and focal/shift SVD solver.
                                 import contextlib
 
                                 amp_ctx = (
@@ -4362,9 +4385,14 @@ class H3EstimateMoGe2Normal:
                                     else contextlib.nullcontext()
                                 )
                                 with amp_ctx:
-                                    prediction = model(sub_batch, num_tokens=max_tokens)
+                                    prediction = model(sub_batch, num_tokens=max_tokens, refine_steps=0)
                             else:
-                                prediction = model.infer(sub_batch, force_projection=False, use_fp16=use_fp16)
+                                prediction = model.infer(
+                                    sub_batch,
+                                    force_projection=False,
+                                    refine_steps=0,
+                                    use_fp16=use_fp16,
+                                )
                         except getattr(torch, "OutOfMemoryError", RuntimeError) as exc:
                             if not isinstance(exc, getattr(torch, "OutOfMemoryError", ())) and "out of memory" not in str(exc).lower():
                                 raise
@@ -4374,39 +4402,74 @@ class H3EstimateMoGe2Normal:
                             comfy.model_management.soft_empty_cache()
                             continue
 
-                        normal_b = prediction.get("normal")
-                        if normal_b is None:
-                            raise RuntimeError("MoGe-2 checkpoint produced no surface normal head output.")
-                        if normal_b.ndim == 3:
-                            normal_b = normal_b.unsqueeze(0)
-                        normal_batch_np = normal_b.detach().float().cpu().numpy()
-                        mask_b = prediction.get("mask")
-                        if mask_b is not None and mask_b.ndim == 2:
-                            mask_b = mask_b.unsqueeze(0)
-                        mask_batch_np = (
-                            (mask_b.detach().float() > 0.5).cpu().numpy()
-                            if (mask_b is not None and mask_b.is_floating_point())
-                            else (mask_b.detach().cpu().numpy() if mask_b is not None else None)
-                        )
-                        for sub_idx in range(cur_chunk):
-                            item_idx = offset + sub_idx
-                            mask_item = mask_batch_np[sub_idx] if mask_batch_np is not None else None
-                            png_img, meta = _encode_moge2_normal_artifacts(normal_batch_np[sub_idx], mask_item, preset)
-                            out_name = f"{filename}_{counter + item_idx:05}_.png"
-                            png_img.save(os.path.join(full_output_folder, out_name), format="PNG", compress_level=6)
-                            results.append({
-                                "filename": out_name,
-                                "subfolder": subfolder,
-                                "type": "output",
-                                "meta": meta,
-                            })
+                        if want_depth:
+                            depth_b = prediction.get("depth")
+                            if depth_b is None:
+                                raise RuntimeError("MoGe-3 checkpoint produced no metric depth output.")
+                            if depth_b.ndim == 2:
+                                depth_b = depth_b.unsqueeze(0)
+                            depth_batch_np = depth_b.detach().float().cpu().numpy()
+                            intr_b = prediction.get("intrinsics")
+                            if intr_b is not None and intr_b.ndim == 2:
+                                intr_b = intr_b.unsqueeze(0)
+                            intr_batch_np = intr_b.detach().float().cpu().numpy() if intr_b is not None else None
+                            for sub_idx in range(cur_chunk):
+                                item_idx = offset + sub_idx
+                                rgb_np = batch_uint8[item_idx]
+                                f_px = float(max(rgb_np.shape[0], rgb_np.shape[1]) * 1.1)
+                                if intr_batch_np is not None:
+                                    fx_norm = float(intr_batch_np[sub_idx, 0, 0])
+                                    if math.isfinite(fx_norm) and fx_norm > 0.0:
+                                        f_px = fx_norm * float(rgb_np.shape[1])
+                                png_img, meta = _encode_depthpro2_artifacts(depth_batch_np[sub_idx], rgb_np, f_px, preset)
+                                out_name = f"{filename}_depth_{counter + item_idx:05}_.png"
+                                png_img.save(os.path.join(full_output_folder, out_name), format="PNG", compress_level=6)
+                                depth_results.append({
+                                    "filename": out_name,
+                                    "subfolder": subfolder,
+                                    "type": "output",
+                                    "meta": meta,
+                                })
+
+                        if want_normal:
+                            normal_b = prediction.get("normal")
+                            if normal_b is None:
+                                raise RuntimeError("MoGe-3 checkpoint produced no surface normal head output.")
+                            if normal_b.ndim == 3:
+                                normal_b = normal_b.unsqueeze(0)
+                            normal_batch_np = normal_b.detach().float().cpu().numpy()
+                            mask_b = prediction.get("mask")
+                            if mask_b is not None and mask_b.ndim == 2:
+                                mask_b = mask_b.unsqueeze(0)
+                            mask_batch_np = (
+                                (mask_b.detach().float() > 0.5).cpu().numpy()
+                                if (mask_b is not None and mask_b.is_floating_point())
+                                else (mask_b.detach().cpu().numpy() if mask_b is not None else None)
+                            )
+                            for sub_idx in range(cur_chunk):
+                                item_idx = offset + sub_idx
+                                mask_item = mask_batch_np[sub_idx] if mask_batch_np is not None else None
+                                png_img, meta = _encode_moge_normal_artifacts(normal_batch_np[sub_idx], mask_item, preset)
+                                out_name = f"{filename}_normal_{counter + item_idx:05}_.png"
+                                png_img.save(os.path.join(full_output_folder, out_name), format="PNG", compress_level=6)
+                                normal_results.append({
+                                    "filename": out_name,
+                                    "subfolder": subfolder,
+                                    "type": "output",
+                                    "meta": meta,
+                                })
                         offset += cur_chunk
             finally:
                 try:
                     model.to("cpu")
                 finally:
                     comfy.model_management.soft_empty_cache()
-        return {"ui": {"normal_maps": results}}
+        ui = {}
+        if want_depth:
+            ui["depth_maps"] = depth_results
+        if want_normal:
+            ui["normal_maps"] = normal_results
+        return {"ui": ui}
 
 
 NODE_CLASS_MAPPINGS = {
@@ -4446,7 +4509,7 @@ NODE_CLASS_MAPPINGS = {
     "H3SaveVideoNVENC": H3SaveVideoNVENC,
     "H3SaveDetectedMasks": H3SaveDetectedMasks,
     "H3EstimateDepthPro2": H3EstimateDepthPro2,
-    "H3EstimateMoGe2Normal": H3EstimateMoGe2Normal,
+    "H3EstimateMoGe3": H3EstimateMoGe3,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -4476,7 +4539,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "H3SaveVideoNVENC": "MiniMax H3 Save Video (Auto H.264)",
     "H3SaveDetectedMasks": "H3 Save Detected Masks",
     "H3EstimateDepthPro2": "Soundstage Estimate Depth Pro 2",
-    "H3EstimateMoGe2Normal": "Soundstage Estimate MoGe-2 Normal",
+    "H3EstimateMoGe3": "Soundstage Estimate MoGe-3",
     "H3LipSyncMask": "MiniMax H3 Lip Sync Latent Mask",
     "H3LowerFaceMask": "MiniMax H3 Lower-Face Mouth Mask",
     "H3LipSyncPrepareCrop": "MiniMax H3 Lip Sync Prepare Crop",

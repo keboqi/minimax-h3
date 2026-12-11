@@ -1,4 +1,4 @@
-"""Estimate, cache, and inspect MoGe-2 view-space surface normal maps for Sound Stage stills."""
+"""Estimate, cache, and inspect MoGe-3 view-space surface normal maps for Sound Stage stills."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from h3_app.errors import H3Error
 from h3_models import (
     DEFAULT_SOUNDSTAGE_NORMAL_MODEL,
     MODEL_SPECS,
+    SOUNDSTAGE_MOGE3_MODEL,
     SOUNDSTAGE_NORMAL_MODEL_KEYS,
     SOUNDSTAGE_NORMAL_MODEL_OFF,
 )
@@ -22,16 +23,21 @@ from .effect_sidecars import (
     run_sidecar_graph,
 )
 
-NORMAL_NODE = "H3EstimateMoGe2Normal"
+NORMAL_NODE = "H3EstimateMoGe3"
 NORMAL_FOLDER = ".effect-normals"
 NORMAL_BATCH_SIZE = 8
 _LOG = logging.getLogger(__name__)
 _NORMAL_CACHE_VERSION = 2
+_LEGACY_NORMAL_MODEL_ALIASES = {
+    "moge2-vitl": SOUNDSTAGE_MOGE3_MODEL,
+}
 
 
 def normalize_normal_model(value: str | None) -> str:
     if value == SOUNDSTAGE_NORMAL_MODEL_OFF:
         return SOUNDSTAGE_NORMAL_MODEL_OFF
+    if value in _LEGACY_NORMAL_MODEL_ALIASES:
+        return _LEGACY_NORMAL_MODEL_ALIASES[value]
     return value if value in SOUNDSTAGE_NORMAL_MODEL_KEYS else DEFAULT_SOUNDSTAGE_NORMAL_MODEL
 
 
@@ -90,12 +96,12 @@ def prepare(services, normal_model: str | None = None) -> None:
     if not model_key:
         return
     if NORMAL_NODE not in services.execution.object_info():
-        raise H3Error(f"Update ComfyUI and the bundled H3 nodes for MoGe-2 ({NORMAL_NODE} missing).")
+        raise H3Error(f"Update ComfyUI and the bundled H3 nodes for MoGe-3 ({NORMAL_NODE} missing).")
     services.models.ensure_model_keys((model_key,))
 
 
 def _estimate_stills_graph(paths: list[Path], normal_model: str, services, runtime) -> list[dict]:
-    """Run MoGe-2 normal estimation for one or more same-size stills and atomically commit PNG + JSON."""
+    """Run MoGe-3 normal estimation for one or more same-size stills and atomically commit PNG + JSON."""
     if not paths:
         return []
     preset = normalize_normal_model(normal_model)
@@ -114,9 +120,10 @@ def _estimate_stills_graph(paths: list[Path], normal_model: str, services, runti
         node_kwargs={
             "preset": preset,
             "model_name": MODEL_SPECS[model_key].local_name,
+            "outputs": "normal",
         },
         output_key="normal_maps",
-        label="MoGe-2",
+        label="MoGe-3",
         noun="normal",
         services=services,
         runtime=runtime,
@@ -172,7 +179,7 @@ def ensure_stills_normal(
     *,
     on_progress=None,
 ) -> int:
-    """Backfill MoGe-2 surface normal maps for any stills missing exact artifacts."""
+    """Backfill MoGe-3 surface normal maps for any stills missing exact artifacts."""
     if services is None:
         return 0
     preset = normalize_normal_model(normal_model)
@@ -184,8 +191,8 @@ def ensure_stills_normal(
         root,
         missing,
         batch_size=NORMAL_BATCH_SIZE,
-        label="MoGe-2 normal estimation",
-        skip_label="Soundstage MoGe-2 normal estimation",
+        label="MoGe-3 normal estimation",
+        skip_label="Soundstage MoGe-3 normal estimation",
         prepare_fn=lambda: prepare(services, preset),
         estimate_one_fn=lambda path: estimate_still(path, preset, services, runtime),
         estimate_batch_fn=lambda batch: estimate_stills_batch(batch, preset, services, runtime),

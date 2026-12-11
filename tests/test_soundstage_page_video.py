@@ -1306,7 +1306,9 @@ class SoundstagePageVideoTests(unittest.TestCase):
         boot = self.ok(self.client.get(f"{API}/boot"))["video"]
         self.assertEqual(boot["default_depth_model"], "depthpro2-s")
         self.assertEqual([item["id"] for item in boot["depth_models"]],
-                         ["depthpro2-s", "depthpro2-b", "depthpro2-l", "depthpro2-h"])
+                         ["depthpro2-s", "depthpro2-b", "depthpro2-l", "depthpro2-h", "moge3-vitg"])
+        self.assertEqual([item["id"] for item in boot["normal_models"]],
+                         ["off", "moge3-vitg"])
         self.assertEqual(self.project()["video"]["depth_model"], "depthpro2-s")
 
         updated = self.ok(self.client.patch(f"{API}/project/video", params=NAME,

@@ -1,4 +1,4 @@
-"""Estimate, cache, and inspect Depth Pro 2 metric depth maps for Sound Stage stills."""
+"""Estimate, cache, and inspect Depth Pro 2 and MoGe-3 metric depth maps for Sound Stage stills."""
 
 from __future__ import annotations
 
@@ -18,11 +18,13 @@ from PIL import Image
 
 from h3_app.soundstage.effect_enhancement import revision
 from h3_app.errors import H3Error
+from . import effect_normal
 from .effect_sidecars import (
     ensure_sidecar_stills,
     load_png_manifest,
     missing_sidecar_stills,
     read_sidecar_manifest,
+    run_multi_sidecar_graph,
     run_sidecar_graph,
 )
 from h3_models import (
@@ -30,9 +32,11 @@ from h3_models import (
     MODEL_SPECS,
     SOUNDSTAGE_DEPTH_FOCAL_KEY,
     SOUNDSTAGE_DEPTH_MODEL_KEYS,
+    SOUNDSTAGE_MOGE3_MODEL,
 )
 
 DEPTH_NODE = "H3EstimateDepthPro2"
+MOGE3_NODE = "H3EstimateMoGe3"
 DEPTH_FOLDER = ".effect-depth"
 FLAT_DEPTH_STYLES = frozenset({
     "Pixel art",
@@ -58,9 +62,22 @@ def normalize_depth_model(value: str | None) -> str:
     return value if value in SOUNDSTAGE_DEPTH_MODEL_KEYS else DEFAULT_SOUNDSTAGE_DEPTH_MODEL
 
 
+def is_moge3_model(depth_model: str | None = None) -> bool:
+    return normalize_depth_model(depth_model) == SOUNDSTAGE_MOGE3_MODEL
+
+
+def depth_model_label(depth_model: str | None = None) -> str:
+    return "MoGe-3" if is_moge3_model(depth_model) else "Depth Pro 2"
+
+
 def depth_key(depth_model: str | None = None) -> str:
     preset = normalize_depth_model(depth_model)
     model_key = SOUNDSTAGE_DEPTH_MODEL_KEYS[preset]
+    if is_moge3_model(preset):
+        return revision([
+            MODEL_SPECS[model_key].expected_sha256,
+            _DEPTH_CACHE_VERSION,
+        ])[:16]
     return revision([
         MODEL_SPECS[model_key].expected_sha256,
         MODEL_SPECS[SOUNDSTAGE_DEPTH_FOCAL_KEY].expected_sha256,
@@ -146,13 +163,18 @@ def effective_meta(meta: dict | None, style_preset: str | None = None) -> dict |
 def prepare(services, depth_model: str | None = None) -> None:
     preset = normalize_depth_model(depth_model)
     model_key = SOUNDSTAGE_DEPTH_MODEL_KEYS[preset]
+    if is_moge3_model(preset):
+        if MOGE3_NODE not in services.execution.object_info():
+            raise H3Error(f"Update ComfyUI and the bundled H3 nodes for MoGe-3 ({MOGE3_NODE} missing).")
+        services.models.ensure_model_keys((model_key,))
+        return
     if DEPTH_NODE not in services.execution.object_info():
         raise H3Error(f"Update ComfyUI and the bundled H3 nodes for Depth Pro 2 ({DEPTH_NODE} missing).")
     services.models.ensure_model_keys((model_key, SOUNDSTAGE_DEPTH_FOCAL_KEY))
 
 
 def _estimate_stills_graph(paths: list[Path], depth_model: str, services, runtime) -> list[dict]:
-    """Run Depth Pro 2 for one or more same-size stills and atomically commit RG8 PNG + anchor JSON."""
+    """Run Depth Pro 2 or MoGe-3 for one or more same-size stills and atomically commit RG8 PNG + anchor JSON."""
     if not paths:
         return []
     preset = normalize_depth_model(depth_model)
@@ -160,6 +182,24 @@ def _estimate_stills_graph(paths: list[Path], depth_model: str, services, runtim
     paths = [Path(p) for p in paths]
     folder = paths[0].parent
     targets = [artifact_paths(folder, p.name, preset) for p in paths]
+    if is_moge3_model(preset):
+        return run_sidecar_graph(
+            paths,
+            targets,
+            stage_bucket="soundstage_moge3",
+            file_stem="moge3",
+            node_type=MOGE3_NODE,
+            node_kwargs={
+                "preset": preset,
+                "model_name": MODEL_SPECS[model_key].local_name,
+                "outputs": "depth",
+            },
+            output_key="depth_maps",
+            label="MoGe-3",
+            noun="depth",
+            services=services,
+            runtime=runtime,
+        )
     return run_sidecar_graph(
         paths,
         targets,
@@ -177,6 +217,36 @@ def _estimate_stills_graph(paths: list[Path], depth_model: str, services, runtim
         services=services,
         runtime=runtime,
     )
+
+
+def _estimate_moge3_joint_graph(paths: list[Path], preset: str, services, runtime) -> list[dict]:
+    """Run MoGe-3 once for 1..N same-size stills and atomically commit both depth and normal sidecars."""
+    if not paths:
+        return []
+    model_key = SOUNDSTAGE_DEPTH_MODEL_KEYS[preset]
+    paths = [Path(p) for p in paths]
+    folder = paths[0].parent
+    depth_targets = [artifact_paths(folder, p.name, preset) for p in paths]
+    normal_targets = [effect_normal.artifact_paths(folder, p.name, preset) for p in paths]
+    results = run_multi_sidecar_graph(
+        paths,
+        {
+            "depth_maps": (depth_targets, "depth"),
+            "normal_maps": (normal_targets, "normal"),
+        },
+        stage_bucket="soundstage_moge3",
+        file_stem="moge3",
+        node_type=MOGE3_NODE,
+        node_kwargs={
+            "preset": preset,
+            "model_name": MODEL_SPECS[model_key].local_name,
+            "outputs": "both",
+        },
+        label="MoGe-3",
+        services=services,
+        runtime=runtime,
+    )
+    return results["depth_maps"]
 
 
 def estimate_still(path: Path, depth_model: str, services, runtime) -> dict:
@@ -229,18 +299,19 @@ def ensure_stills_depth(
     *,
     on_progress=None,
 ) -> int:
-    """Backfill Depth Pro 2 depth maps for any stills missing exact artifacts."""
+    """Backfill Depth Pro 2 or MoGe-3 depth maps for any stills missing exact artifacts."""
     if services is None:
         return 0
     root = Path(folder)
     preset = normalize_depth_model(depth_model)
     missing = missing_stills(root, images, preset)
+    label = depth_model_label(preset)
     return ensure_sidecar_stills(
         root,
         missing,
         batch_size=DEPTH_BATCH_SIZE,
-        label="Depth Pro 2",
-        skip_label="Soundstage Depth Pro 2 estimation",
+        label=label,
+        skip_label=f"Soundstage {label} estimation",
         prepare_fn=lambda: prepare(services, preset),
         estimate_one_fn=lambda path: estimate_still(path, preset, services, runtime),
         estimate_batch_fn=lambda batch: estimate_stills_batch(batch, preset, services, runtime),
@@ -248,6 +319,66 @@ def ensure_stills_depth(
         on_progress=on_progress,
         logger=_LOG,
     )
+
+
+def ensure_stills_depth_and_normal(
+    folder: Path | str,
+    depth_images,
+    normal_images,
+    depth_model: str | None,
+    normal_model: str | None,
+    services,
+    runtime,
+    *,
+    on_depth_progress=None,
+    on_normal_progress=None,
+    on_joint_progress=None,
+) -> tuple[int, int]:
+    """Backfill missing depth and normal sidecars, running one joint MoGe-3 pass when both use MoGe-3."""
+    if services is None:
+        return 0, 0
+    root = Path(folder)
+    depth_preset = normalize_depth_model(depth_model)
+    normal_preset = effect_normal.normalize_normal_model(normal_model)
+    missing_depth = missing_stills(root, depth_images, depth_preset)
+    missing_normal = (
+        effect_normal.missing_stills(root, normal_images, normal_preset)
+        if effect_normal.is_enabled(normal_preset)
+        else []
+    )
+    depth_count = 0
+    normal_count = 0
+    if is_moge3_model(depth_preset) and depth_preset == normal_preset:
+        normal_set = set(missing_normal)
+        shared = [name for name in missing_depth if name in normal_set]
+        if shared:
+            joint_count = ensure_sidecar_stills(
+                root,
+                shared,
+                batch_size=DEPTH_BATCH_SIZE,
+                label="MoGe-3 depth & normal estimation",
+                skip_label="Soundstage MoGe-3 depth & normal estimation",
+                prepare_fn=lambda: prepare(services, depth_preset),
+                estimate_one_fn=lambda path: _estimate_moge3_joint_graph([path], depth_preset, services, runtime)[0],
+                estimate_batch_fn=lambda batch: _estimate_moge3_joint_graph(batch, depth_preset, services, runtime),
+                services=services,
+                on_progress=on_joint_progress or on_depth_progress,
+                logger=_LOG,
+            )
+            depth_count += joint_count
+            normal_count += joint_count
+            shared_set = set(shared)
+            missing_depth = [name for name in missing_depth if name not in shared_set]
+            missing_normal = [name for name in missing_normal if name not in shared_set]
+    if missing_depth:
+        depth_count += ensure_stills_depth(
+            root, missing_depth, depth_preset, services, runtime, on_progress=on_depth_progress
+        )
+    if missing_normal:
+        normal_count += effect_normal.ensure_stills_normal(
+            root, missing_normal, normal_preset, services, runtime, on_progress=on_normal_progress
+        )
+    return depth_count, normal_count
 
 
 _STATS_GRID = (128, 72)
