@@ -383,6 +383,7 @@
       port: nextPort,
       model_path: resolvedModel,
       max_model_len: nextCtx,
+      beat_mode: isAmphionBackend(nextBackend) ? "timed" : "embed",
     };
     const sb = $("serving-backend");
     if (sb) sb.value = nextBackend;
@@ -565,21 +566,6 @@
     const curCtx = Number($("serving-context-window")?.value || state.project?.serving?.max_model_len || (amp ? 16384 : 32768));
     syncContextWindowSelect($("serving-context-window"), curCtx, { remoteOverride: remote, backendOverride: backend, modelOverride: curModel });
     updateContextWindowHint(curCtx, { remoteOverride: remote, backendOverride: backend, modelOverride: curModel });
-    const beatField = $("serving-beat-mode-field");
-    if (beatField) beatField.hidden = false;
-    const beatLbl = $("serving-beat-mode-label");
-    if (beatLbl) beatLbl.textContent = amp ? "Beat trigger mode (AmphionLive · input.text)" : "Beat trigger mode (Haru · chained hot-swap)";
-    const beatSel = $("serving-beat-mode");
-    if (beatSel) {
-      const defBm = amp ? "timed" : "embed";
-      beatSel.value = state.project?.serving?.beat_mode || defBm;
-      const timedOpt = typeof beatSel.querySelector === "function" ? beatSel.querySelector('option[value="timed"]') : null;
-      if (timedOpt) {
-        timedOpt.textContent = amp
-          ? "Timed Beats (mid-call input.text)"
-          : "Timed Beats (wave-chained hot-swap)";
-      }
-    }
   }
   const canRunHaru = () => hasGpu() || hasRemoteHaru();
   const isJobActive = () => Boolean(state.activeRun?.active);
@@ -1390,8 +1376,7 @@
     if (previewBtn) previewBtn.setAttribute("aria-pressed", String(state.showCardPreview));
     if (previewBox) previewBox.hidden = !state.showCardPreview;
 
-    const activeBeatMode = state.project.serving?.beat_mode || (isAmphionBackend() ? "timed" : "embed");
-    const isEmbedBeatMode = activeBeatMode === "embed";
+    const showBeatTime = isAmphionBackend();
     $("display-turns").replaceChildren(...sc.display_script.map((turn, tIdx) => {
       const sel = h("select", {
         "aria-label": "Turn speaker",
@@ -1400,38 +1385,38 @@
         h("option", { value: "host_a", selected: turn.speaker === "host_a", text: `Host A · ${nameA}` }),
         h("option", { value: "host_b", selected: turn.speaker === "host_b", text: `Host B · ${nameB}` }),
       );
-      const atWrap = h("label", {
-        class: `beat-time-wrap mono${isEmbedBeatMode ? " is-dim" : ""}`,
-        title: isEmbedBeatMode
-          ? "Optional trigger second (active when Beat Mode in Step 3 is set to Timed Beats)"
-          : "Optional Timed Beat trigger second (leave blank to auto-space evenly across chapter duration)",
-      },
-        h("span", { text: "@" }),
-        h("input", {
-          type: "number",
-          class: "beat-time-input mono",
-          min: "0",
-          max: "3600",
-          step: "1",
-          placeholder: "auto",
-          value: turn.at_s !== undefined && turn.at_s !== null && turn.at_s !== "" ? String(turn.at_s) : "",
-          "aria-label": `Beat ${tIdx + 1} trigger time in seconds`,
-          oninput: (e) => {
-            const raw = e.target.value.trim();
-            if (!raw) {
-              delete sc.display_script[tIdx].at_s;
-            } else {
-              const v = Number(raw);
-              if (Number.isFinite(v) && v >= 0) {
-                const clamped = Math.min(3600, Math.round(v * 10) / 10);
-                sc.display_script[tIdx].at_s = Number.isInteger(clamped) ? clamped : clamped;
-              }
-            }
-            markDirty();
+      const atWrap = showBeatTime
+        ? h("label", {
+            class: "beat-time-wrap mono",
+            title: "Optional AmphionLive timed beat trigger second (leave blank to auto-space evenly across chapter duration)",
           },
-        }),
-        h("span", { text: "s" }),
-      );
+            h("span", { text: "@" }),
+            h("input", {
+              type: "number",
+              class: "beat-time-input mono",
+              min: "0",
+              max: "3600",
+              step: "1",
+              placeholder: "auto",
+              value: turn.at_s !== undefined && turn.at_s !== null && turn.at_s !== "" ? String(turn.at_s) : "",
+              "aria-label": `Beat ${tIdx + 1} trigger time in seconds`,
+              oninput: (e) => {
+                const raw = e.target.value.trim();
+                if (!raw) {
+                  delete sc.display_script[tIdx].at_s;
+                } else {
+                  const v = Number(raw);
+                  if (Number.isFinite(v) && v >= 0) {
+                    const clamped = Math.min(3600, Math.round(v * 10) / 10);
+                    sc.display_script[tIdx].at_s = Number.isInteger(clamped) ? clamped : clamped;
+                  }
+                }
+                markDirty();
+              },
+            }),
+            h("span", { text: "s" }),
+          )
+        : null;
       const cueInput = h("input", {
         type: "text",
         class: "beat-cue-input",
@@ -1760,20 +1745,6 @@
         : (allowAllContextOptions()
           ? "Haru context window (max_model_len)"
           : `Haru context window (peaked at ${formatCtxK(peak)} on this GPU; H200: 128K, B200/B300: 256K)`);
-    }
-    const beatModeSel = $("render-beat-mode-select");
-    if (beatModeSel) {
-      const amp = isAmphionBackend(activeBackend);
-      const defBm = amp ? "timed" : "embed";
-      beatModeSel.hidden = false;
-      beatModeSel.value = state.project.serving?.beat_mode || defBm;
-      const timedOpt = typeof beatModeSel.querySelector === "function" ? beatModeSel.querySelector('option[value="timed"]') : null;
-      if (timedOpt) {
-        timedOpt.textContent = amp ? "Timed Beats (input.text)" : "Timed Beats (chained hot-swap)";
-      }
-      beatModeSel.title = amp
-        ? "AmphionLive native mid-call input.text timed beat trigger vs embedding beats in the system prompt"
-        : "Haru Timed Beats: wave-chained beat legs with 3.5 s audio tail & Live Studio pre-warmed hot-swap vs single-session embedded prompt";
     }
     const parSel = $("render-parallel-select");
     if (parSel) {
@@ -2128,7 +2099,7 @@
       if (!beats.length) {
         beatsEl.replaceChildren(h("span", { class: "muted", text: "No beats defined for this chapter." }));
       } else {
-        const showAtTag = (state.project.serving?.beat_mode || (isAmphionBackend() ? "timed" : "embed")) === "timed";
+        const showAtTag = isAmphionBackend();
         beatsEl.replaceChildren(...beats.map((b, i) => {
           const isB = b.speaker === "host_b";
           const atTag = showAtTag && b.at_s !== undefined && b.at_s !== null && b.at_s !== "" ? ` @${b.at_s}s` : "";
@@ -3499,7 +3470,7 @@
       sleep_mode: $("serving-sleep").value,
       model_path: nextModel,
       max_model_len: chosenCtx,
-      beat_mode: $("serving-beat-mode")?.value || state.project.serving?.beat_mode || "timed",
+      beat_mode: isAmphionBackend(nextBackend) ? "timed" : "embed",
     };
     await persistProject();
     $("serving-menu").open = false;
@@ -3828,18 +3799,6 @@
     updateContextWindowHint(tokens);
     await persistProject({ serving: state.project.serving });
     toast(`${engineDisplayName()} context window set to ${formatCtxK(tokens)} (${tokens.toLocaleString()} tokens).`);
-  }));
-
-  $("render-beat-mode-select")?.addEventListener("change", guard(async (e) => {
-    if (!state.project) return;
-    const mode = String(e.target.value || "timed") === "embed" ? "embed" : "timed";
-    state.project.serving.beat_mode = mode;
-    if ($("serving-beat-mode")) $("serving-beat-mode").value = mode;
-    await persistProject({ serving: state.project.serving });
-    const how = isAmphionBackend() ? "mid-call input.text" : "wave-chained hot-swap";
-    toast(mode === "timed"
-      ? `${engineDisplayName()} beat mode: Timed Beats (${how}).`
-      : `${engineDisplayName()} beat mode: Embedded Beats (system prompt).`);
   }));
 
   $("render-parallel-select").addEventListener("change", guard(async (e) => {

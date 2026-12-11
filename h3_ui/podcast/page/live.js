@@ -281,65 +281,59 @@ window.H3PodcastLive = (() => {
           },
         });
         const isAmphion = state.project?.serving?.backend === "amphion_live";
-        const activeBeatMode = state.project?.serving?.beat_mode || (isAmphion ? "timed" : "embed");
-        const isEmbedBeatMode = activeBeatMode === "embed";
-        const atWrap = h("label", {
-          class: `beat-time-wrap mono${isEmbedBeatMode ? " is-dim" : ""}`,
-          title: isEmbedBeatMode
-            ? "Optional trigger second (active when Beat Mode is set to Timed Beats)"
-            : "Optional Timed Beat trigger second (leave blank to auto-space every 22 s)",
-        },
-          h("span", { text: "@" }),
-          h("input", {
-            type: "number",
-            class: "beat-time-input mono",
-            min: "0",
-            max: "3600",
-            step: "1",
-            placeholder: "auto",
-            value: beat.at_s !== undefined && beat.at_s !== null && beat.at_s !== "" ? String(beat.at_s) : "",
-            "aria-label": `Live beat ${idx + 1} trigger time in seconds`,
-            oninput: (e) => {
-              const raw = e.target.value.trim();
-              if (!raw) {
-                delete liveSim.beats[idx].at_s;
-              } else {
-                const v = parseBeatAtS(raw);
-                if (v !== undefined) liveSim.beats[idx].at_s = v;
-              }
-              liveSim.beatsDirty = true;
-              liveSim.consoleDirty = true;
+        const atWrap = isAmphion
+          ? h("label", {
+              class: "beat-time-wrap mono",
+              title: "Optional AmphionLive timed beat trigger second (leave blank to auto-space every 22 s)",
             },
-          }),
-          h("span", { text: "s" }),
-        );
-        const triggerBtn = h("button", {
-          type: "button",
-          class: "btn btn-xs",
-          text: "▶",
-          title: liveSim.active
-            ? (isAmphion
-              ? "Inject this beat live via AmphionLive input.text (no reconnect)"
-              : "Trigger this beat live on next breath pause via Haru pre-warmed hot-swap")
-            : "Go Live to trigger this beat on demand",
-          disabled: !liveSim.active || !String(beat.text || beat.cue || "").trim(),
-          onclick: () => {
-            if (!liveSim.active || !liveSim.ws || liveSim.ws.readyState !== WebSocket.OPEN) return;
-            liveSim.ws.send(JSON.stringify({
-              type: "trigger_beat",
-              index: idx,
-              speaker: beat.speaker === "host_b" ? "host_b" : "host_a",
-              cue: beat.cue || "",
-              text: beat.text || "",
-            }));
-            toast(
-              isAmphion
-                ? `Triggered Beat #${idx + 1} live → ${beat.speaker === "host_b" ? nameB : nameA}`
-                : `Queued Beat #${idx + 1} (next pause hot-swap) → ${beat.speaker === "host_b" ? nameB : nameA}`,
-            );
-          },
-        });
-        const actions = [triggerBtn, upBtn, downBtn, delBtn];
+              h("span", { text: "@" }),
+              h("input", {
+                type: "number",
+                class: "beat-time-input mono",
+                min: "0",
+                max: "3600",
+                step: "1",
+                placeholder: "auto",
+                value: beat.at_s !== undefined && beat.at_s !== null && beat.at_s !== "" ? String(beat.at_s) : "",
+                "aria-label": `Live beat ${idx + 1} trigger time in seconds`,
+                oninput: (e) => {
+                  const raw = e.target.value.trim();
+                  if (!raw) {
+                    delete liveSim.beats[idx].at_s;
+                  } else {
+                    const v = parseBeatAtS(raw);
+                    if (v !== undefined) liveSim.beats[idx].at_s = v;
+                  }
+                  liveSim.beatsDirty = true;
+                  liveSim.consoleDirty = true;
+                },
+              }),
+              h("span", { text: "s" }),
+            )
+          : null;
+        const triggerBtn = isAmphion
+          ? h("button", {
+              type: "button",
+              class: "btn btn-xs",
+              text: "▶",
+              title: liveSim.active
+                ? "Inject this beat live via AmphionLive input.text (no reconnect)"
+                : "Go Live to trigger this beat mid-call via AmphionLive input.text",
+              disabled: !liveSim.active || !String(beat.text || beat.cue || "").trim(),
+              onclick: () => {
+                if (!liveSim.active || !liveSim.ws || liveSim.ws.readyState !== WebSocket.OPEN) return;
+                liveSim.ws.send(JSON.stringify({
+                  type: "trigger_beat",
+                  index: idx,
+                  speaker: beat.speaker === "host_b" ? "host_b" : "host_a",
+                  cue: beat.cue || "",
+                  text: beat.text || "",
+                }));
+                toast(`Triggered Beat #${idx + 1} live → ${beat.speaker === "host_b" ? nameB : nameA}`);
+              },
+            })
+          : null;
+        const actions = triggerBtn ? [triggerBtn, upBtn, downBtn, delBtn] : [upBtn, downBtn, delBtn];
         return h("div", { class: `turn-card live-beat-card ${beat.speaker === "host_b" ? "is-b" : "is-a"}` },
           h("div", { class: "row-between wrap-gap" },
             h("div", { class: "row-gap-sm" },
@@ -1016,10 +1010,9 @@ window.H3PodcastLive = (() => {
         } else if (msg.type === "beat_triggered") {
           const num = typeof msg.index === "number" ? `#${msg.index + 1}` : "";
           const kind = msg.auto ? "⏱ Auto beat" : "▶ Beat";
-          const via = msg.hot_swap ? " (hot-swap)" : "";
           const spk = msg.speaker_name || (msg.speaker === "host_b" ? "Host B" : "Host A");
           const snippet = String(msg.cue || msg.text || "").slice(0, 72);
-          appendMarker(`${kind} ${num}${via} → ${spk} at ${fmtTime((msg.elapsed_s || 0) * 1000)}: ${snippet}`);
+          appendMarker(`${kind} ${num} → ${spk} at ${fmtTime((msg.elapsed_s || 0) * 1000)}: ${snippet}`);
         } else if (msg.type === "rollover") {
           const how = msg.native_continuation ? "via AmphionLive --continuation" : "seamlessly";
           appendMarker(`↻ Refreshed live memory window ${how} at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);

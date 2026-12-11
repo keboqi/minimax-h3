@@ -784,9 +784,7 @@ class HaruServerConfig:
             default_port = base["port"] if backend == base["backend"] else default_port_for_backend(backend)
             default_model = base["model_path"] if backend == base["backend"] else default_model_for_backend(backend)
             resolved_model = str(serving.get("model_path") or default_model).strip() or default_model
-        default_bm = default_beat_mode_for_backend(backend)
-        raw_beat_mode = str(serving.get("beat_mode") or "").strip().lower()
-        beat_mode = raw_beat_mode if raw_beat_mode in AMPHION_BEAT_MODES else default_bm
+        beat_mode = default_beat_mode_for_backend(backend)
         return cls(
             backend=backend,
             endpoint_url=endpoint_url,
@@ -2025,7 +2023,6 @@ def _run_crosswired_websocket_scene(
     eop_bias_a: float | None = None,
     eop_bias_b: float | None = None,
     min_stop_ratio: float = 0.85,
-    grace_seconds: float | None = None,
     report_offset_s: float = 0.0,
     report_total_s: float | None = None,
     transcript_out: dict[str, str] | None = None,
@@ -2035,10 +2032,9 @@ def _run_crosswired_websocket_scene(
     timed_beats: list[dict[str, Any]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Cross-wire two concurrent `haru_vllm` `/v1/realtime?duplex=1` sessions over a conversational time window."""
-    eff_target_s = clamp(float(target_duration_s or DEFAULT_SCENE_DURATION_S), 4.0, float(SCENE_DURATION_RANGE_S[1]))
+    eff_target_s = clamp(float(target_duration_s or DEFAULT_SCENE_DURATION_S), 10.0, float(SCENE_DURATION_RANGE_S[1]))
     target_frames = int(round(eff_target_s * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
-    eff_grace_s = GRACE_WRAP_UP_SECONDS if grace_seconds is None else max(1.0, float(grace_seconds))
-    grace_frames = int(round(eff_grace_s * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
+    grace_frames = int(round(GRACE_WRAP_UP_SECONDS * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
     if max_frames is None:
         # Allow up to +10 s grace past target window to stop on a natural mutual pause.
         eff_max_frames = min(HARD_MAX_SCENE_FRAMES, target_frames + grace_frames)
@@ -2411,13 +2407,10 @@ def render_dual_stem_scene(
         # so progress always reflects `eff_duration_s` and Haru keeps natural flow without artificial splits.
         # Only if the session stalls mid-chapter, finishes far short of `eff_duration_s`, or hits the hard
         # duration cap mid-sentence do we seamlessly continue/wrap up on demand.
-        use_amphion_timed = bool(cfg.backend == "amphion_live" and cfg.beat_mode == "timed" and beats)
-        use_haru_timed = bool(
-            cfg.backend != "amphion_live"
-            and cfg.beat_mode == "timed"
-            and beats
-            and (len(beats) >= 2 or not amphion_serving.amphion_beat0_uses_kickoff(beats))
-        )
+        # Native beat delivery per backend:
+        # - AmphionLive: always timed runtime beats via mid-call `input.text(..., respond=True)`.
+        # - Haru: always single-session embedded beats in the opening card (preserves DeltaNet + DRY state).
+        use_amphion_timed = bool(cfg.backend == "amphion_live" and beats)
         if use_prev_chain:
             use_ref_a, use_ref_b = ref_a_b64, ref_b_b64
         else:
@@ -2431,194 +2424,45 @@ def render_dual_stem_scene(
                 ).decode("ascii")
             use_ref_a, use_ref_b = clean_ref_a_b64, clean_ref_b_b64
 
+        card_a, card_b, lang_code = compile_scene_cards(
+            project,
+            scene_index,
+            director_tweak=attempt_tweak,
+            target_duration_s=eff_duration_s,
+            language_override=language_override,
+            beats_override=[] if use_amphion_timed else None,
+            include_closing=True,
+            backchannel_level_a=attempt_bc_a,
+            backchannel_level_b=attempt_bc_b,
+        )
+
+        if take_tag:
+            prefix = f"Rendering {sid} {take_tag} [{lang_code.upper()}]"
+        else:
+            prefix = f"Auto-retry {sid} [{lang_code.upper()}]" if attempt_num > 1 else f"Rendering {sid} [{lang_code.upper()}]"
+        report_cb(f"{prefix} via {cfg.backend} · {eff_duration_s}s window · cfg {attempt_guidance:.2f}")
+
         tx_buf: dict[str, str] = {"host_a": "", "host_b": ""}
         meta_buf: dict[str, Any] = {}
-
-        if use_haru_timed:
-            # Haru Timed Beats: run beat-anchored legs using Haru's wave-chained continuation (3.5 s audio tail
-            # + recent transcript + 30 ms cosine crossfade) so every beat triggers right on its scheduled second
-            # (`0/30/60/90` auto or custom `at_s`) with focused KV context and zero long-session repetition drift.
-            beat_schedule = amphion_serving.schedule_amphion_beats(beats, float(eff_duration_s))
-            beat0_kickoff = amphion_serving.amphion_beat0_uses_kickoff(beats)
-            haru_legs: list[tuple[float, int | None, list[dict[str, Any]], str]] = []
-            if beat0_kickoff:
-                b0_spk = "host_b" if str(beats[0].get("speaker") or "") == "host_b" else "host_a"
-                haru_legs.append((0.0, 0, [beats[0]], b0_spk))
-            else:
-                open_spk = "host_b" if str(scene.get("first_speaker") or "") == "host_b" else "host_a"
-                haru_legs.append((0.0, None, [], open_spk))
-            for sched_s, b_idx, b_item in beat_schedule:
-                b_spk = "host_b" if str(b_item.get("speaker") or "") == "host_b" else "host_a"
-                haru_legs.append((float(sched_s), int(b_idx), [b_item], b_spk))
-
-            leg0_end_s = haru_legs[1][0] if len(haru_legs) > 1 else float(eff_duration_s)
-            leg0_target_s = max(4.0, leg0_end_s)
-            leg0_beats = haru_legs[0][2]
-            leg0_lead = haru_legs[0][3]
-            card_a, card_b, lang_code = compile_scene_cards(
-                project,
-                scene_index,
-                director_tweak=attempt_tweak,
-                target_duration_s=max(10, int(round(leg0_target_s))),
-                language_override=language_override,
-                beats_override=leg0_beats,
-                include_closing=(len(haru_legs) == 1),
-                backchannel_level_a=attempt_bc_a,
-                backchannel_level_b=attempt_bc_b,
-            )
-            card_a["is_first_speaker"] = (leg0_lead == "host_a")
-            card_b["is_first_speaker"] = (leg0_lead == "host_b")
-
-            if take_tag:
-                prefix = f"Rendering {sid} {take_tag} [{lang_code.upper()}]"
-            else:
-                prefix = f"Auto-retry {sid} [{lang_code.upper()}]" if attempt_num > 1 else f"Rendering {sid} [{lang_code.upper()}]"
-            report_cb(
-                f"{prefix} via {cfg.backend} (timed beats · {len(haru_legs)} legs) · {eff_duration_s}s · cfg {attempt_guidance:.2f}"
-            )
-            raw_a, raw_b = _run_crosswired_websocket_scene(
-                cfg,
-                ref_a_b64=use_ref_a,
-                ref_b_b64=use_ref_b,
-                card_a=card_a,
-                card_b=card_b,
-                guidance_scale=attempt_guidance,
-                target_duration_s=leg0_target_s,
-                min_stop_ratio=0.88 if len(haru_legs) > 1 else 0.85,
-                grace_seconds=4.0 if len(haru_legs) > 1 else None,
-                temperature_delta=attempt_temp_delta,
-                eop_bias_a=attempt_eop_a,
-                eop_bias_b=attempt_eop_b,
-                report_offset_s=0.0,
-                report_total_s=float(eff_duration_s),
-                transcript_out=tx_buf,
-                meta_out=meta_buf,
-                on_frame_progress=frame_progress_cb,
-                report=report_cb,
-            )
-
-            for leg_i in range(1, len(haru_legs)):
-                check_cancelled()
-                leg_start_s, b_idx, leg_beats, lead_spk = haru_legs[leg_i]
-                is_final_leg = leg_i == (len(haru_legs) - 1)
-                raw_a, raw_b = _trim_trailing_silence(raw_a, raw_b, keep_pad_frames=2)
-                elapsed_s = len(raw_a) / float(SAMPLE_RATE_NATIVE)
-                next_boundary_s = haru_legs[leg_i + 1][0] if not is_final_leg else float(eff_duration_s)
-                min_leg_s = 12.0 if is_final_leg else 6.0
-                leg_target_s = max(min_leg_s, next_boundary_s - elapsed_s)
-                cont_a, cont_b, _ = compile_continuation_cards(
-                    project,
-                    scene_index,
-                    recent_transcript=tx_buf,
-                    remaining_beats=leg_beats,
-                    target_duration_s=max(10, int(round(leg_target_s))),
-                    is_final_leg=is_final_leg,
-                    next_speaker=lead_spk,
-                    director_tweak=attempt_tweak,
-                    language_override=language_override,
-                    backchannel_level_a=attempt_bc_a,
-                    backchannel_level_b=attempt_bc_b,
-                )
-                cont_ref_a = base64.b64encode(
-                    pcm.encode_wav(
-                        chain_reference_samples(preset_a_path, raw_a, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
-                        SAMPLE_RATE_NATIVE,
-                    )
-                ).decode("ascii")
-                cont_ref_b = base64.b64encode(
-                    pcm.encode_wav(
-                        chain_reference_samples(preset_b_path, raw_b, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
-                        SAMPLE_RATE_NATIVE,
-                    )
-                ).decode("ascii")
-
-                custom_tag = (
-                    f"custom @{leg_beats[0]['at_s']}s"
-                    if (leg_beats and leg_beats[0].get("at_s") is not None)
-                    else f"auto @{leg_start_s:.0f}s"
-                )
-                beat_num_lbl = f"{b_idx + 1}/{len(beats)}" if b_idx is not None else f"leg {leg_i + 1}"
-                print(
-                    f"[podcast:haru] Timed beat {beat_num_lbl} ({custom_tag}) -> {lead_spk} "
-                    f"at {elapsed_s:.1f}s (window {leg_target_s:.1f}s)",
-                    flush=True,
-                )
-                report_cb(
-                    f"{prefix} · Beat {beat_num_lbl} ({custom_tag}) · {elapsed_s:.0f}s / {eff_duration_s}s…"
-                )
-                leg_tx: dict[str, str] = {"host_a": "", "host_b": ""}
-                leg_meta: dict[str, Any] = {}
-                seg_a, seg_b = _run_crosswired_websocket_scene(
-                    cfg,
-                    ref_a_b64=cont_ref_a,
-                    ref_b_b64=cont_ref_b,
-                    card_a=cont_a,
-                    card_b=cont_b,
-                    guidance_scale=attempt_guidance,
-                    target_duration_s=leg_target_s,
-                    min_stop_ratio=0.85 if is_final_leg else 0.88,
-                    grace_seconds=None if is_final_leg else 4.0,
-                    temperature_delta=attempt_temp_delta,
-                    eop_bias_a=attempt_eop_a,
-                    eop_bias_b=attempt_eop_b,
-                    report_offset_s=elapsed_s,
-                    report_total_s=float(eff_duration_s),
-                    transcript_out=leg_tx,
-                    meta_out=leg_meta,
-                    on_frame_progress=frame_progress_cb,
-                    report=report_cb,
-                )
-                raw_a = _crossfade_concat(raw_a, seg_a)
-                raw_b = _crossfade_concat(raw_b, seg_b)
-                if leg_tx.get("host_a"):
-                    tx_buf["host_a"] = (f"{tx_buf['host_a']} {leg_tx['host_a']}".strip())[:4000]
-                if leg_tx.get("host_b"):
-                    tx_buf["host_b"] = (f"{tx_buf['host_b']} {leg_tx['host_b']}".strip())[:4000]
-                meta_buf["hit_hard_cap"] = bool(leg_meta.get("hit_hard_cap"))
-                meta_buf["dead_air_stall"] = bool(leg_meta.get("dead_air_stall"))
-                meta_buf["a_spoke_frames"] = int(meta_buf.get("a_spoke_frames") or 0) + int(leg_meta.get("a_spoke_frames") or 0)
-                meta_buf["b_spoke_frames"] = int(meta_buf.get("b_spoke_frames") or 0) + int(leg_meta.get("b_spoke_frames") or 0)
-                meta_buf["max_gap_s"] = max(float(meta_buf.get("max_gap_s") or 0.0), float(leg_meta.get("max_gap_s") or 0.0))
-                meta_buf["last_speaker"] = str(leg_meta.get("last_speaker") or lead_spk)
-                meta_buf["stop_reason"] = str(leg_meta.get("stop_reason") or "timed_beat")
-        else:
-            card_a, card_b, lang_code = compile_scene_cards(
-                project,
-                scene_index,
-                director_tweak=attempt_tweak,
-                target_duration_s=eff_duration_s,
-                language_override=language_override,
-                beats_override=[] if use_amphion_timed else None,
-                include_closing=True,
-                backchannel_level_a=attempt_bc_a,
-                backchannel_level_b=attempt_bc_b,
-            )
-
-            if take_tag:
-                prefix = f"Rendering {sid} {take_tag} [{lang_code.upper()}]"
-            else:
-                prefix = f"Auto-retry {sid} [{lang_code.upper()}]" if attempt_num > 1 else f"Rendering {sid} [{lang_code.upper()}]"
-            report_cb(f"{prefix} via {cfg.backend} · {eff_duration_s}s window · cfg {attempt_guidance:.2f}")
-
-            raw_a, raw_b = _run_crosswired_websocket_scene(
-                cfg,
-                ref_a_b64=use_ref_a,
-                ref_b_b64=use_ref_b,
-                card_a=card_a,
-                card_b=card_b,
-                guidance_scale=attempt_guidance,
-                target_duration_s=eff_duration_s,
-                temperature_delta=attempt_temp_delta,
-                eop_bias_a=attempt_eop_a,
-                eop_bias_b=attempt_eop_b,
-                report_offset_s=0.0,
-                report_total_s=float(eff_duration_s),
-                transcript_out=tx_buf,
-                meta_out=meta_buf,
-                on_frame_progress=frame_progress_cb,
-                report=report_cb,
-                timed_beats=beats if use_amphion_timed else None,
-            )
+        raw_a, raw_b = _run_crosswired_websocket_scene(
+            cfg,
+            ref_a_b64=use_ref_a,
+            ref_b_b64=use_ref_b,
+            card_a=card_a,
+            card_b=card_b,
+            guidance_scale=attempt_guidance,
+            target_duration_s=eff_duration_s,
+            temperature_delta=attempt_temp_delta,
+            eop_bias_a=attempt_eop_a,
+            eop_bias_b=attempt_eop_b,
+            report_offset_s=0.0,
+            report_total_s=float(eff_duration_s),
+            transcript_out=tx_buf,
+            meta_out=meta_buf,
+            on_frame_progress=frame_progress_cb,
+            report=report_cb,
+            timed_beats=beats if use_amphion_timed else None,
+        )
 
         # On-demand seamless continuation: if Haru stalled after real speech OR ended far short of a long
         # target window (< 65% with >= 25s remaining), trim any trailing silence, hand the mic to the

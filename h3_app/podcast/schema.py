@@ -1221,9 +1221,7 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         serving.get("max_model_len"),
         default=base_serving["max_model_len"],
     )
-    default_bm = default_beat_mode_for_backend(serving["backend"])
-    raw_beat_mode = str(raw_serving.get("beat_mode") or "").strip().lower()
-    serving["beat_mode"] = raw_beat_mode if raw_beat_mode in AMPHION_BEAT_MODES else default_bm
+    serving["beat_mode"] = default_beat_mode_for_backend(serving["backend"])
 
     raw_sfx_bus = raw.get("sfx_bus") if isinstance(raw.get("sfx_bus"), dict) else {}
     sfx_bus = {
