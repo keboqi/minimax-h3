@@ -263,9 +263,11 @@ def _run_ideogram_edit(
             if status:
                 last_status = str(status)
                 progress(last_status.splitlines()[0][:140])
-            outs = getattr(update, "outputs", None)
-            if outs:
-                final_outputs = [str(p) for p in outs if p]
+            out_val = getattr(update, "output", None)
+            if isinstance(out_val, (list, tuple)):
+                final_outputs = [str(p) for p in out_val if p]
+            elif isinstance(out_val, str) and out_val:
+                final_outputs = [out_val]
         if not final_outputs:
             raise H3Error(last_status or "Ideogram 4.6 Dev did not return an image.")
         return Path(final_outputs[0]).resolve()

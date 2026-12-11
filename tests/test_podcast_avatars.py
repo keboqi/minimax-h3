@@ -300,9 +300,10 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
 
     # End-to-end 2-step Ideogram 4.6 Dev orchestration with mocked generator + input_dir staging
     from types import SimpleNamespace
+    from h3_app.generation.results import GenerationUpdate
 
-    def _upd(outputs, status):
-        return SimpleNamespace(outputs=outputs, status=status)
+    def _upd(output, status):
+        return GenerationUpdate(output=output, status=status)
 
     calls = []
     fake_input_dir = tmp_path / "comfy_input"
