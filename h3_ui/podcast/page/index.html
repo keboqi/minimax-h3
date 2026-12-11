@@ -160,10 +160,10 @@
             <select id="serving-context-window" aria-label="Haru context window"></select>
             <span class="small muted mono" id="serving-context-hint"></span>
           </label>
-          <label class="field" id="serving-beat-mode-field" hidden>
-            <span class="label">Beat trigger mode (AmphionLive)</span>
-            <select id="serving-beat-mode" aria-label="AmphionLive beat trigger mode">
-              <option value="timed">Auto Timed Beats (mid-call input.text)</option>
+          <label class="field" id="serving-beat-mode-field">
+            <span class="label" id="serving-beat-mode-label">Beat trigger mode</span>
+            <select id="serving-beat-mode" aria-label="Podcast beat trigger mode">
+              <option value="timed">Timed Beats (auto / custom @s)</option>
               <option value="embed">Embedded Beats (system prompt)</option>
             </select>
           </label>
@@ -673,8 +673,8 @@
               <select id="render-backend-select" class="select-subtle" aria-label="Podcast serving engine"></select>
               <select id="render-model-select" class="select-subtle" aria-label="Podcast model"></select>
               <select id="render-context-select" class="select-subtle" aria-label="Context window"></select>
-              <select id="render-beat-mode-select" class="select-subtle" aria-label="AmphionLive beat trigger mode" hidden title="AmphionLive native mid-call input.text timed beat trigger vs embedding beats in the system prompt">
-                <option value="timed">Timed Beats (input.text)</option>
+              <select id="render-beat-mode-select" class="select-subtle" aria-label="Podcast beat trigger mode" title="Timed Beats: triggers each beat on schedule (AmphionLive input.text or Haru chained hot-swap) vs embedding all beats in the opening prompt">
+                <option value="timed">Timed Beats (auto / @s)</option>
                 <option value="embed">Embedded Beats (Prompt)</option>
               </select>
               <select id="render-parallel-select" class="select-subtle" aria-label="Parallel chapters">

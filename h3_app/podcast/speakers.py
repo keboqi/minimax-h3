@@ -1450,6 +1450,8 @@ def compile_continuation_cards(
     next_speaker: str = "host_a",
     director_tweak: str | None = None,
     language_override: str | None = None,
+    backchannel_level_a: str = "",
+    backchannel_level_b: str = "",
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Compile seamless mid-chapter continuation cards without re-injecting chapter cold-open cues."""
     scenes = project.get("scenes") or []
@@ -1516,6 +1518,7 @@ def compile_continuation_cards(
         situation=_sit_for(str(cues.get("situation_a") or "")),
         is_first_speaker=(lead_role == "host_a"),
         self_role="host_a",
+        backchannel_level_override=backchannel_level_a,
         **common_kwargs,
     )
     card_b = compile_render_card(
@@ -1524,6 +1527,7 @@ def compile_continuation_cards(
         situation=_sit_for(str(cues.get("situation_b") or "")),
         is_first_speaker=(lead_role == "host_b"),
         self_role="host_b",
+        backchannel_level_override=backchannel_level_b,
         **common_kwargs,
     )
     return card_a, card_b, script_lang

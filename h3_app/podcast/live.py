@@ -1218,8 +1218,14 @@ class LiveSimulatorRunner:
             and not is_pivot
             and direction.beats
         )
-        compile_dir = (
-            LiveDirection(
+        use_haru_timed_open = bool(
+            self.config.backend != "amphion_live"
+            and self.config.beat_mode == "timed"
+            and not is_pivot
+            and direction.beats
+        )
+        if use_amphion_timed:
+            compile_dir = LiveDirection(
                 topic=direction.topic,
                 background=direction.background,
                 relationship=direction.relationship,
@@ -1232,9 +1238,31 @@ class LiveSimulatorRunner:
                 beats=[],
                 beats_updated=False,
             )
-            if use_amphion_timed
-            else direction
-        )
+        elif use_haru_timed_open:
+            # In Haru Timed mode, deliver only Beat 0 on open (or no beats if Beat 0 has at_s > 0)
+            # so later beats fire right on schedule via seamless pre-warmed hot-swaps.
+            b0_kick = amphion_serving.amphion_beat0_uses_kickoff(direction.beats)
+            open_beats = [dict(direction.beats[0])] if b0_kick else []
+            open_first = (
+                ("host_b" if str(direction.beats[0].get("speaker") or "") == "host_b" else "host_a")
+                if b0_kick
+                else direction.first_speaker
+            )
+            compile_dir = LiveDirection(
+                topic=direction.topic,
+                background=direction.background,
+                relationship=direction.relationship,
+                persona_a=direction.persona_a,
+                persona_b=direction.persona_b,
+                twist=direction.twist,
+                language=direction.language,
+                first_speaker=open_first,
+                guidance_scale=direction.guidance_scale,
+                beats=open_beats,
+                beats_updated=bool(open_beats),
+            )
+        else:
+            compile_dir = direction
         card_a, card_b, resolved_lang = self._compile_pair_cards(
             compile_dir,
             include_recent=is_pivot,
@@ -1277,8 +1305,8 @@ class LiveSimulatorRunner:
             card_b=card_b,
             ref_a_b64=ref_a_b64,
             ref_b_b64=ref_b_b64,
-            guidance_scale=direction.guidance_scale,
-            speak_first_a=(direction.first_speaker == "host_a"),
+            guidance_scale=compile_dir.guidance_scale,
+            speak_first_a=(compile_dir.first_speaker == "host_a"),
             temperature=live_temp,
             top_k=LIVE_TOP_K,
             top_p=LIVE_TOP_P,
@@ -1464,6 +1492,7 @@ class LiveSimulatorRunner:
             })
 
             pending_pivot: tuple[LiveDirection, bool, int] | None = None
+            pending_haru_beat: tuple[dict[str, Any], int | None, bool, int] | None = None
             pending_anti_loop: tuple[str, int, str, str] | None = None  # (loop_sample, tick, reason, custom_nudge)
             loop_check_inflight = False
             loop_check_result: queue.Queue[tuple[bool | None, str, int]] = queue.Queue()
@@ -1494,15 +1523,22 @@ class LiveSimulatorRunner:
                 anti_loop_nudge: str = "",
                 avoid_phrase: str = "",
                 anti_loop_reason: str = "repetition",
+                beat_trigger_meta: dict[str, Any] | None = None,
             ) -> None:
                 nonlocal last_a, last_b, tick, session_ticks, last_swap_tick, next_wall
                 nonlocal active_first_speaker, last_active_speaker, quiet_streak
                 nonlocal session_voiced_a, session_voiced_b, anti_loop_streak
+                nonlocal timed_live_schedule, timed_live_pos, timed_live_triggered
                 self._elapsed_s = cur_elapsed
                 prev_dir: LiveDirection | None = None
                 changes: list[str] = []
                 swap_dir = cand_dir
-                if is_auto_rollover:
+                if beat_trigger_meta is not None:
+                    # Focused Haru timed/manual beat hot-swap: preserve full direction beat queue.
+                    with self._lock:
+                        prev_dir = self.direction
+                    swap_dir = cand_dir
+                elif is_auto_rollover:
                     # Never replay old guided beats on a long-session KV rollover.
                     swap_dir = LiveDirection(
                         topic=cand_dir.topic,
@@ -1561,6 +1597,22 @@ class LiveSimulatorRunner:
                         eff_first = "host_b" if last_active_speaker == "host_a" else "host_a"
                     else:
                         eff_first = eff_cand.first_speaker
+                    swap_beats = [dict(b) for b in eff_cand.beats]
+                    if use_timed_live and (not is_amphion_live) and fresh_beats and eff_cand.beats:
+                        timed_live_schedule = amphion_serving.schedule_amphion_live_beats(
+                            eff_cand.beats,
+                            default_interval_s=LIVE_AMPHION_BEAT_INTERVAL_S,
+                            start_offset_s=cur_elapsed,
+                        )
+                        timed_live_pos = 0
+                        if amphion_serving.amphion_beat0_uses_kickoff(eff_cand.beats):
+                            timed_live_triggered = {0}
+                            swap_beats = [dict(eff_cand.beats[0])]
+                            if not eff_cand.explicit_first_speaker:
+                                eff_first = eff_cand.beats[0]["speaker"]
+                        else:
+                            timed_live_triggered = set()
+                            swap_beats = []
                     swap_dir = LiveDirection(
                         topic=eff_cand.topic,
                         background=eff_cand.background,
@@ -1571,9 +1623,9 @@ class LiveSimulatorRunner:
                         language=eff_cand.language,
                         first_speaker=eff_first,
                         guidance_scale=eff_cand.guidance_scale,
-                        beats=[dict(b) for b in eff_cand.beats],
+                        beats=swap_beats,
                         explicit_first_speaker=False,
-                        beats_updated=fresh_beats,
+                        beats_updated=bool(swap_beats) if (use_timed_live and not is_amphion_live) else fresh_beats,
                     )
                     # Persist direction with one-shot beats_updated=False so unrelated future pivots
                     # (e.g. twist chip or persona tweak) don't replay Beat 1.
@@ -1587,7 +1639,7 @@ class LiveSimulatorRunner:
                         language=swap_dir.language,
                         first_speaker=swap_dir.first_speaker,
                         guidance_scale=swap_dir.guidance_scale,
-                        beats=[dict(b) for b in swap_dir.beats],
+                        beats=[dict(b) for b in eff_cand.beats],
                         explicit_first_speaker=False,
                         beats_updated=False,
                     )
@@ -1641,6 +1693,13 @@ class LiveSimulatorRunner:
                         "nudge": anti_loop_nudge,
                         "loop_sample": avoid_phrase,
                     })
+                elif beat_trigger_meta is not None:
+                    self.on_event({
+                        "type": "beat_triggered",
+                        **beat_trigger_meta,
+                        "elapsed_s": cur_elapsed,
+                        "hot_swap": True,
+                    })
                 elif is_auto_rollover:
                     print(
                         f"[podcast:live] Rolled over live KV sessions seamlessly at {cur_elapsed:.1f}s (tick {tick})",
@@ -1687,20 +1746,20 @@ class LiveSimulatorRunner:
                 next_wall = time.monotonic()
 
             is_amphion_live = self.config.backend == "amphion_live"
-            use_amphion_timed_live = bool(is_amphion_live and self.config.beat_mode == "timed")
+            use_timed_live = bool(self.config.beat_mode == "timed")
             timed_live_schedule: list[tuple[float, int, dict[str, Any]]] = (
                 amphion_serving.schedule_amphion_live_beats(
                     self.direction.beats,
                     default_interval_s=LIVE_AMPHION_BEAT_INTERVAL_S,
                     start_offset_s=0.0,
                 )
-                if (use_amphion_timed_live and self.direction.beats)
+                if (use_timed_live and self.direction.beats)
                 else []
             )
             timed_live_pos = 0
             timed_live_triggered: set[int] = (
                 {0}
-                if (use_amphion_timed_live and amphion_serving.amphion_beat0_uses_kickoff(self.direction.beats))
+                if (use_timed_live and amphion_serving.amphion_beat0_uses_kickoff(self.direction.beats))
                 else set()
             )
             name_a = str(self.host_a_cfg.get("name") or "Host A").strip()
@@ -1808,23 +1867,31 @@ class LiveSimulatorRunner:
                 if server_continued:
                     self.on_event({"type": "rollover", "elapsed_s": elapsed_s, "native_continuation": True})
 
-                # AmphionLive on-demand beat trigger (`▶` button in Live Studio, zero WebSocket teardown).
+                # On-demand beat trigger (`▶` button in Live Studio):
+                # - AmphionLive: instant zero-teardown `input.text(..., respond=True)`
+                # - Haru: seamless pre-warmed hot-swap on next natural breath pause
                 while not self.beat_trigger_queue.empty():
                     try:
                         req_beat = self.beat_trigger_queue.get_nowait()
                     except queue.Empty:
                         break
-                    if is_amphion_live and _inject_amphion_live_beat(
-                        req_beat,
-                        beat_idx=req_beat.get("index"),
-                        cur_elapsed=elapsed_s,
-                        auto=False,
-                    ):
-                        if isinstance(req_beat.get("index"), int):
-                            timed_live_triggered.add(req_beat["index"])
+                    req_idx = req_beat.get("index")
+                    if is_amphion_live:
+                        if _inject_amphion_live_beat(
+                            req_beat,
+                            beat_idx=req_idx,
+                            cur_elapsed=elapsed_s,
+                            auto=False,
+                        ):
+                            if isinstance(req_idx, int):
+                                timed_live_triggered.add(req_idx)
+                    else:
+                        pending_haru_beat = (dict(req_beat), req_idx if isinstance(req_idx, int) else None, False, tick)
+                        if isinstance(req_idx, int):
+                            timed_live_triggered.add(req_idx)
 
-                # AmphionLive auto-timed beat trigger schedule in Live Studio (`beat_mode == "timed"`).
-                if use_amphion_timed_live and timed_live_schedule:
+                # Auto-timed beat trigger schedule in Live Studio (`beat_mode == "timed"` for both engines).
+                if use_timed_live and timed_live_schedule:
                     while (
                         timed_live_pos < len(timed_live_schedule)
                         and timed_live_schedule[timed_live_pos][1] in timed_live_triggered
@@ -1833,14 +1900,19 @@ class LiveSimulatorRunner:
                     if timed_live_pos < len(timed_live_schedule):
                         sched_s, sched_idx, sched_beat = timed_live_schedule[timed_live_pos]
                         if elapsed_s >= sched_s:
-                            _inject_amphion_live_beat(
-                                sched_beat,
-                                beat_idx=sched_idx,
-                                cur_elapsed=elapsed_s,
-                                auto=True,
-                            )
-                            timed_live_triggered.add(sched_idx)
-                            timed_live_pos += 1
+                            if is_amphion_live:
+                                _inject_amphion_live_beat(
+                                    sched_beat,
+                                    beat_idx=sched_idx,
+                                    cur_elapsed=elapsed_s,
+                                    auto=True,
+                                )
+                                timed_live_triggered.add(sched_idx)
+                                timed_live_pos += 1
+                            elif pending_haru_beat is None and pending_pivot is None:
+                                pending_haru_beat = (dict(sched_beat), sched_idx, True, tick)
+                                timed_live_triggered.add(sched_idx)
+                                timed_live_pos += 1
 
                 if session_signaled_done and tick < cap_ticks:
                     with self._lock:
@@ -1968,7 +2040,7 @@ class LiveSimulatorRunner:
                                         default_interval_s=LIVE_AMPHION_BEAT_INTERVAL_S,
                                         start_offset_s=elapsed_s,
                                     )
-                                    if use_amphion_timed_live
+                                    if use_timed_live
                                     else []
                                 )
                                 timed_live_pos = 0
@@ -2022,6 +2094,42 @@ class LiveSimulatorRunner:
                             self.on_event({"type": "pivoted", **pivot_meta})
                             continue
                         _do_swap(cand_dir, cur_elapsed=elapsed_s, is_auto_rollover=False)
+                        continue
+                elif pending_haru_beat is not None and tick < cap_ticks:
+                    beat_item, b_idx, b_auto, req_tick = pending_haru_beat
+                    max_wait = min(pivot_max_wait, 12 if not b_auto else 22)
+                    if natural_pause or (tick - req_tick) >= max_wait:
+                        pending_haru_beat = None
+                        pending_anti_loop = None
+                        with self._lock:
+                            cur_dir = self.direction
+                        spk = "host_b" if str(beat_item.get("speaker") or "") == "host_b" else "host_a"
+                        beat_dir = LiveDirection(
+                            topic=cur_dir.topic,
+                            background=cur_dir.background,
+                            relationship=cur_dir.relationship,
+                            persona_a=cur_dir.persona_a,
+                            persona_b=cur_dir.persona_b,
+                            twist="",
+                            language=cur_dir.language,
+                            first_speaker=spk,
+                            guidance_scale=cur_dir.guidance_scale,
+                            beats=[dict(beat_item)],
+                            explicit_first_speaker=True,
+                            beats_updated=True,
+                        )
+                        _do_swap(
+                            beat_dir,
+                            cur_elapsed=elapsed_s,
+                            beat_trigger_meta={
+                                "index": b_idx,
+                                "speaker": spk,
+                                "speaker_name": name_b if spk == "host_b" else name_a,
+                                "cue": str(beat_item.get("cue") or "").strip(),
+                                "text": str(beat_item.get("text") or "").strip(),
+                                "auto": bool(b_auto),
+                            },
+                        )
                         continue
                 elif pending_anti_loop is not None and tick < cap_ticks:
                     loop_sample, detected_at, reason, custom_nudge = pending_anti_loop

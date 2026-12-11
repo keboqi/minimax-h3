@@ -6511,6 +6511,151 @@ class PodcastRefineTests(unittest.TestCase):
         self.assertEqual(len(restored_a), n_samp)
         self.assertNotIn("last_refine", sc)
 
+    def test_haru_timed_beats_offline_chained_legs_and_live_hot_swap(self) -> None:
+        # 1) Default beat_mode: Haru defaults to `embed` (preserving classic single-session behavior),
+        #    while explicit `timed` is preserved cleanly for Haru.
+        proj_default = self.store.create(example=True)
+        self.assertEqual(proj_default["serving"]["backend"], "haru_vllm")
+        self.assertEqual(proj_default["serving"]["beat_mode"], "embed")
+        self.assertEqual(haru_serving.HaruServerConfig.from_project(proj_default).beat_mode, "embed")
+
+        # 2) Offline Haru `beat_mode="timed"` runs beat-anchored wave-chained legs (one focused beat per leg,
+        #    respecting custom `at_s`, including Beat 0 > 0, and crossfading stems + transcript seamlessly).
+        pid = proj_default["project_id"]
+        pdir = self.store.project_dir(pid)
+        preset_wav = self.root / "haru_timed_preset.wav"
+        preset_wav.write_bytes(_tone_wav_bytes(3.0, rate=24000, freq=220.0))
+
+        proj_default["serving"]["beat_mode"] = "timed"
+        sc = proj_default["scenes"][0]
+        sc["target_duration_s"] = 60
+        sc["display_script"] = [
+            {"speaker": "host_a", "cue": "Hook", "text": "Tease the 122B latency myth", "at_s": 0},
+            {"speaker": "host_b", "cue": "Reveal", "text": "Only 10B active experts fire", "at_s": 20},
+            {"speaker": "host_a", "cue": "Close", "text": "Wrap up single-GPU workstation takeaway", "at_s": 40},
+        ]
+        self.store.save(proj_default)
+
+        leg_calls: list[dict[str, object]] = []
+
+        def _fake_ws_leg(cfg, **kwargs):
+            leg_calls.append({
+                "target_duration_s": kwargs.get("target_duration_s"),
+                "grace_seconds": kwargs.get("grace_seconds"),
+                "card_a": kwargs.get("card_a"),
+                "card_b": kwargs.get("card_b"),
+            })
+            leg_idx = len(leg_calls)
+            frames = 150  # 20.0 s at 7.5 Hz
+            n_s = frames * schema.FRAME_SAMPLES
+            arr_a = np.full(n_s, 0.05, dtype=np.float32)
+            arr_b = np.full(n_s, 0.04, dtype=np.float32)
+            tx = kwargs.get("transcript_out")
+            if isinstance(tx, dict):
+                tx["host_a"] = f"Host A leg {leg_idx}"
+                tx["host_b"] = f"Host B leg {leg_idx}"
+            meta = kwargs.get("meta_out")
+            if isinstance(meta, dict):
+                meta.update({
+                    "hit_hard_cap": False,
+                    "dead_air_stall": False,
+                    "a_spoke_frames": 80,
+                    "b_spoke_frames": 70,
+                    "max_gap_s": 0.4,
+                    "stop_reason": "natural_pause",
+                    "last_speaker": "host_b" if leg_idx % 2 == 1 else "host_a",
+                })
+            return arr_a, arr_b
+
+        with (
+            mock.patch("h3_app.podcast.haru_serving.resolve_preset_audio", return_value=preset_wav),
+            mock.patch("h3_app.podcast.haru_serving._run_crosswired_websocket_scene", side_effect=_fake_ws_leg),
+        ):
+            res = haru_serving.render_dual_stem_scene(
+                proj_default,
+                pdir,
+                0,
+                _make_runtime(self.root),
+                free_gpu=lambda: None,
+                ensure_server_ready=False,
+                auto_qc=False,
+            )
+
+        self.assertEqual(len(leg_calls), 3, "Expected 3 timed beat legs for 3-beat Haru timed chapter")
+        # Leg 0 carries Beat 1 only (not Beat 2 or 3), Leg 1 carries Beat 2 with Host B speaking first, Leg 2 carries Beat 3!
+        self.assertIn("Tease the 122B latency myth", leg_calls[0]["card_a"]["instructions"])
+        self.assertNotIn("Only 10B active experts fire", leg_calls[0]["card_a"]["instructions"])
+        self.assertTrue(leg_calls[0]["card_a"]["is_first_speaker"])
+        self.assertEqual(leg_calls[0]["grace_seconds"], 4.0)
+
+        self.assertIn("Only 10B active experts fire", leg_calls[1]["card_b"]["instructions"])
+        self.assertIn("Host A leg 1", leg_calls[1]["card_b"]["instructions"])
+        self.assertTrue(leg_calls[1]["card_b"]["is_first_speaker"])
+        self.assertEqual(leg_calls[1]["grace_seconds"], 4.0)
+
+        self.assertIn("Wrap up single-GPU workstation takeaway", leg_calls[2]["card_a"]["instructions"])
+        self.assertTrue(leg_calls[2]["card_a"]["is_first_speaker"])
+        self.assertIsNone(leg_calls[2]["grace_seconds"])
+
+        self.assertIn("Host A leg 1", sc["render_transcript"]["host_a"])
+        self.assertIn("Host A leg 3", sc["render_transcript"]["host_a"])
+        self.assertGreater(res["duration_samples"] / float(schema.SAMPLE_RATE_NATIVE), 50.0)
+
+        # 3) Live Studio Haru `beat_mode="timed"` opens with Beat 0 only, auto-triggers Beat 1 at custom `at_s=0.4`,
+        #    and handles manual `▶` trigger for Beat 2 without double-firing!
+        opened_calls: list[dict[str, object]] = []
+        silent = np.zeros(schema.FRAME_SAMPLES, dtype=np.float32)
+        voiced = np.full(schema.FRAME_SAMPLES, 0.08, dtype=np.float32)
+        tick0 = haru_serving.DuplexTick(voiced, silent, "Opening Beat 1.", "", {"is_pad": False}, {"is_pad": True})
+
+        class _FakeHaruLivePair:
+            def step(self, _fa, _fb, **_kw):
+                return haru_serving.DuplexTick(silent, silent, "", "", {"is_pad": True}, {"is_pad": True})
+
+            def close(self) -> None:
+                pass
+
+        def _fake_haru_open(cfg, **kwargs):
+            opened_calls.append(kwargs)
+            return _FakeHaruLivePair(), tick0
+
+        live_events: list[dict[str, object]] = []
+        with (
+            mock.patch("h3_app.podcast.live.resolve_preset_audio", return_value=preset_wav),
+            mock.patch("h3_app.podcast.haru_serving.open_duplex_pair", side_effect=_fake_haru_open),
+        ):
+            runner = live.LiveSimulatorRunner(
+                proj_default,
+                _make_runtime(self.root),
+                live.LiveDirection(
+                    topic="Haru Timed Live Beats",
+                    language="en",
+                    first_speaker="host_a",
+                    beats=[
+                        {"speaker": "host_a", "cue": "Hook", "text": "Beat 1 opening hook"},
+                        {"speaker": "host_b", "cue": "Auto", "text": "Beat 2 auto trigger at 0.4s", "at_s": 0.4},
+                        {"speaker": "host_a", "cue": "Manual", "text": "Beat 3 manual trigger", "at_s": 0.9},
+                    ],
+                ),
+                on_event=live_events.append,
+                audio_mode="pcm16",
+                anti_loop=False,
+            )
+            # Trigger Beat #3 manually early; Beat #2 must still auto-trigger at 0.4s and Beat #3 must not double-fire!
+            runner.request_beat_trigger({"index": 2, "speaker": "host_a", "cue": "Manual", "text": "Beat 3 manual trigger"})
+            runner.run(pace_realtime=False, max_ticks=14)
+
+        # Initial open should only embed Beat 1 (not Beat 2 or 3).
+        self.assertGreaterEqual(len(opened_calls), 3)
+        self.assertIn("Beat 1 opening hook", opened_calls[0]["card_a"]["instructions"])
+        self.assertNotIn("Beat 2 auto trigger", opened_calls[0]["card_a"]["instructions"])
+
+        beat_evs = [e for e in live_events if e.get("type") == "beat_triggered"]
+        triggered_indices = [e.get("index") for e in beat_evs]
+        self.assertEqual(triggered_indices.count(1), 1, f"Expected Haru auto beat 1 to fire once: {beat_evs}")
+        self.assertEqual(triggered_indices.count(2), 1, f"Expected Haru manual beat 2 to fire once: {beat_evs}")
+        self.assertTrue(all(e.get("hot_swap") is True for e in beat_evs))
+
 
 if __name__ == "__main__":
     unittest.main()
