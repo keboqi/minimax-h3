@@ -78,7 +78,7 @@ export function parseLightColor(value) {
   return null;
 }
 
-const UNIFORM_STRUCT_BYTES = 432;
+const UNIFORM_STRUCT_BYTES = 512;
 const UNIFORM_STRIDE = 512;
 const UNIFORM_SLOT_FLOATS = UNIFORM_STRIDE / 4;
 const MAX_UNIFORM_SLOTS = 48;
@@ -115,6 +115,11 @@ let gpuShaderModule = null;
 let gpuPipeline = null;
 let gpuHdrPipeline = null;
 let gpuBasePipeline = null;
+let gpuLensPipeline = null;
+let gpuVolumePipeline = null;
+let gpuVolumeResolvePipeline = null;
+let gpuTemporalPipeline = null;
+let temporalHistory = null;
 let gpuLayerPipeline = null;
 let gpuCompositeHdrPipeline = null;
 let gpuPrepBindGroupLayout = null;
@@ -243,6 +248,7 @@ function clearSlotRecord(record, destroyFn = destroyTextureEntry) {
 }
 
 function resetGpuResources() {
+  temporalHistory = null;
   layerPassOps.length = 0;
   resolvedLayers.length = 0;
   lastPostW = 0;
@@ -321,9 +327,17 @@ async function ensureLayerPipelines() {
       createFragmentPipeline(device, layout, module, "vs", "fsBase", ["rgba16float", "rgba16float"]),
       createFragmentPipeline(device, layout, module, "vs", "fsLayer", ["rgba16float"]),
       createFragmentPipeline(device, layout, module, "vs", "fsComposite", ["rgba16float"]),
-    ]).then(([basePipeline, layerPipeline, compositeHdrPipeline]) => {
+      createFragmentPipeline(device, layout, module, "vs", "fsLens", ["rgba16float"]),
+      createFragmentPipeline(device, layout, module, "vs", "fsVolume", ["rgba16float"]),
+      createFragmentPipeline(device, layout, module, "vs", "fsVolumeResolve", ["rgba16float"]),
+      createFragmentPipeline(device, layout, module, "vs", "fsTemporal", ["rgba16float"]),
+    ]).then(([basePipeline, layerPipeline, compositeHdrPipeline, lensPipeline, volumePipeline, volumeResolvePipeline, temporalPipeline]) => {
       if (gpuDevice !== device || gpuState !== "ready") return false;
       gpuBasePipeline = basePipeline;
+      gpuLensPipeline = lensPipeline;
+      gpuVolumePipeline = volumePipeline;
+      gpuVolumeResolvePipeline = volumeResolvePipeline;
+      gpuTemporalPipeline = temporalPipeline;
       gpuLayerPipeline = layerPipeline;
       gpuCompositeHdrPipeline = compositeHdrPipeline;
       notifyProbeListeners();
@@ -455,6 +469,10 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           gpuPipeline = null;
           gpuHdrPipeline = null;
           gpuBasePipeline = null;
+          gpuLensPipeline = null;
+          gpuVolumePipeline = null;
+          gpuVolumeResolvePipeline = null;
+          gpuTemporalPipeline = null;
           gpuLayerPipeline = null;
           gpuCompositeHdrPipeline = null;
           gpuPrepBindGroupLayout = null;
@@ -991,12 +1009,14 @@ function getGpuCanvas(hostCanvas, create) {
 }
 
 export function clearWebGPU(hostCanvas) {
+  if (temporalHistory?.host === hostCanvas) temporalHistory = null;
   const gpuCanvas = getGpuCanvas(hostCanvas, false);
   if (gpuCanvas && gpuCanvas.style.visibility !== "hidden") gpuCanvas.style.visibility = "hidden";
   if (hostCanvas.style && hostCanvas.style.visibility !== "visible") hostCanvas.style.visibility = "visible";
 }
 
 export function destroyWebGPUCanvas(hostCanvas) {
+  if (temporalHistory?.host === hostCanvas) temporalHistory = null;
   const gpuCanvas = getGpuCanvas(hostCanvas, false);
   if (gpuCanvas) {
     configuredCanvases.delete(gpuCanvas);
@@ -1075,6 +1095,7 @@ function writeShotUniformSlot(slotIdx, {
   layerAnchor = null, pointer = null,
   lightColor = null, lightStyle = null, shotProgress = -1,
   transitionMode = 0, transitionDir = 1,
+  lensPass = false, volumePass = false,
 }) {
   const b = slotIdx * UNIFORM_SLOT_FLOATS;
   uniformFloats[b + 0] = w;
@@ -1165,8 +1186,9 @@ function writeShotUniformSlot(slotIdx, {
 
   uniformFloats[b + 104] = transitionMode;
   uniformFloats[b + 105] = transitionDir;
-  uniformFloats[b + 106] = 0;
-  uniformFloats[b + 107] = 0;
+  uniformFloats[b + 106] = lensPass ? 1 : 0;
+  uniformFloats[b + 107] = volumePass ? 1 : 0;
+  uniformFloats.fill(0, b + 108, b + 128);
 }
 
 const IMAGE_ATMOSPHERE = new Set(["rain", "fog", "embers", "sunbeams", "smoke", "underwater", "water_reflection", "heat_haze"].map((id) => ATMO_IDS[id]));
@@ -1348,23 +1370,28 @@ export function presetBloomStrength(atmoId, lightId) {
   return 0;
 }
 
-function resolveIdsBloomStrength(a0, a1, l0, l1) {
-  return Math.max(presetBloomStrength(a0, l0), presetBloomStrength(a1, l1));
+function transitionBloom(back, front, mode, fadeMix) {
+  const t = Math.min(1, Math.max(0, fadeMix));
+  const mix = mode === 2 || mode === 3 ? t ** 3 * (t * (t * 6 - 15) + 10) : t;
+  const crossover = mode === 2 && t > 0 && t < 1 ? 0.18 * Math.sin(Math.PI * t) : 0;
+  return Math.max(back * (1 - mix) + front * mix, crossover);
 }
 
-export function resolveLayersBloomStrength(layersA, layersB = null, transitionMode = 0) {
-  let strength = transitionMode === 2 ? 0.18 : 0;
-  for (let pass = 0; pass < 2; pass++) {
-    const list = pass === 0 ? layersA : layersB;
-    if (!list) continue;
-    for (let i = 0; i < list.length; i++) {
-      const p = list[i].preset;
-      const s = presetBloomStrength(ATMO_IDS[p] || 0, LIGHT_IDS[p] || 0);
-      if (s === 0.32) return 0.32;
-      if (s > strength) strength = s;
-    }
+function shotBloomStrength(layers) {
+  let strength = 0;
+  for (const layer of layers || []) {
+    const intensity = Math.min(1, Math.max(0, layer.intensity ?? 1));
+    if (!(intensity > 0.001)) continue;
+    const atmo = layer.atmoId ?? ATMO_IDS[layer.preset];
+    const light = layer.lightId ?? LIGHT_IDS[layer.preset];
+    strength = Math.max(strength, intensity * presetBloomStrength(atmo, light));
   }
   return strength;
+}
+
+export function resolveLayersBloomStrength(layersA, layersB = null, transitionMode = 0, fadeMix = 0.5) {
+  const back = shotBloomStrength(layersA);
+  return layersB ? transitionBloom(back, shotBloomStrength(layersB), transitionMode, fadeMix) : back;
 }
 
 function getCachedPrepBindGroup(viewA, viewB, viewC = null) {
@@ -1500,6 +1527,7 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
     });
   }
 
+  temporalHistory = null;
   const depthState = resolveShotDepthState(scene, fading);
   const { backDepthMeta, frontDepthMeta, hasBackDepth, hasFrontDepth } = depthState;
   const rackActive = Boolean(scene?.rackActive);
@@ -1613,7 +1641,8 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
   pass.end();
   if (useMultiBloom) {
     encodeMultiBloomPresent(encoder, hdrRt.view, swapView, w, h, {
-      bloomStrength: resolveIdsBloomStrength(atmoId, backAtmoId, lightId, backLightId),
+      bloomStrength: transitionBloom(presetBloomStrength(backAtmoId, backLightId),
+        presetBloomStrength(atmoId, lightId), 0, fading ? scene.fadeMix : 1),
       seconds,
     });
   }
@@ -1793,6 +1822,80 @@ function resolveLayerAnchor(layer, maskMode, shotProgress = -1, seconds = 0, sho
   return null;
 }
 
+// A combined pass has one shared anchor. Only merge an anchored light
+// with atmosphere that ignores that anchor.
+function compatibleAnchors(prev, atmoId, anchor) {
+  if (!prev.anchor && !anchor) return true;
+  const atmosphericAnchor = atmoId ? anchor : prev.anchor;
+  const atmosphere = atmoId || prev.atmoId;
+  return !atmosphericAnchor && atmosphere !== ATMO_IDS.sunbeams && atmosphere !== ATMO_IDS.smoke;
+}
+
+const AIR_TINT = {
+  [LIGHT_IDS.lightning]: [0.86, 0.93, 1],
+  [LIGHT_IDS.flash]: [0.96, 0.97, 1],
+  [LIGHT_IDS.warm_glow]: [1, 0.76, 0.44],
+  [LIGHT_IDS.flicker]: [1, 0.62, 0.26],
+  [LIGHT_IDS.spotlight]: [1, 0.94, 0.76],
+  [LIGHT_IDS.light_3d]: [1, 0.90, 0.68],
+  [LIGHT_IDS.env_light]: [1, 0.96, 0.90],
+};
+
+// Resolve after coalescing so atmospheric illumination is independent of
+// layer order. Masked lights may illuminate only their own masked volume.
+function writeAirLights(slot, item, lights, pointer) {
+  const base = slot * UNIFORM_SLOT_FLOATS;
+  let n = 0;
+  for (const light of lights) {
+    if (light.maskMode !== 0 && light.maskMode !== 4 &&
+        (light.maskMode !== item.maskMode || light.maskEntry !== item.maskEntry)) continue;
+    const b = base + 108 + n * 8;
+    const style = light.lightStyle;
+    const gain = Math.min(1, light.intensity) * ([1, 0.68, 1.28, 1.48][style?.levelId ?? 0] ?? 1);
+    const color = light.lightColor || AIR_TINT[light.lightId];
+    uniformFloats[b] = light.anchor?.u ?? -1;
+    uniformFloats[b + 1] = light.anchor?.v ?? -1;
+    uniformFloats[b + 2] = light.anchor?.z ?? 0;
+    uniformFloats[b + 3] = light.lightId;
+    for (let c = 0; c < 3; c++) uniformFloats[b + 4 + c] = color[c] * gain;
+    uniformFloats[b + 7] = (style?.typeId ?? 0) * 16 +
+      (style?.motionId ?? (light.lightId === LIGHT_IDS.light_3d ? 1 : 0));
+    if (++n === 2) break;
+  }
+  if (pointer?.mode === 1 && pointer.active > 0.01) {
+    uniformFloats[base + 126] = pointer.active * (pointer.lightStrength ?? 0.55);
+    uniformFloats[base + 127] = pointer.lightType === "spot" ? 1 : 0;
+  }
+}
+
+// Keep short-lived history only for slowly varying fields and sampled
+// shadows. Fast particles, film grain, flashes and transitions stay live.
+function temporalKey(layers, hasDepth) {
+  let useful = false;
+  const key = [];
+  for (const l of layers) {
+    if (l.atmoId && ![ATMO_IDS.fog, ATMO_IDS.smoke, ATMO_IDS.sunbeams].includes(l.atmoId)) return null;
+    if ([LIGHT_IDS.flash, LIGHT_IDS.lightning, LIGHT_IDS.flicker, LIGHT_IDS.film_grain, LIGHT_IDS.scanlines].includes(l.lightId)) return null;
+    useful ||= !!l.atmoId || (hasDepth && EMITTER_LIGHT_IDS.has(l.lightId));
+    key.push([l.atmoId, l.lightId, l.intensity, l.maskMode, l.maskEntry ? viewIdOf(l.maskEntry.view) : 0,
+      l.maskRefZ, l.anchor, l.lightColor, l.lightStyle]);
+  }
+  return useful ? JSON.stringify(key) : null;
+}
+
+// The base pass writes both the focused still and its parallax map. Both
+// survive until the next frame unless a second layer writes back into A.
+// Texture slots can be re-uploaded in place, so view identity alone is unsafe.
+function baseMatches(state, still, depth, prep, pxView, slot) {
+  if (!state || state.still !== still.src || state.depth !== depth?.src ||
+      state.prep !== prep || state.pxView !== pxView) return false;
+  const start = slot * UNIFORM_SLOT_FLOATS;
+  for (let i = 0; i < state.words.length; i++) {
+    if (state.words[i] !== uniformUints[start + i]) return false;
+  }
+  return true;
+}
+
 export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = null) {
   if (gpuState !== "ready" || !gpuDevice) return false;
   if (!gpuBasePipeline || !gpuLayerPipeline || !gpuCompositeHdrPipeline) {
@@ -1816,7 +1919,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   if (layers) {
     for (let i = 0; i < layers.length; i++) {
       const preset = layers[i].preset;
-      if (ATMO_IDS[preset] || LIGHT_IDS[preset]) activeLayerCount++;
+      if ((layers[i].intensity ?? 1) > 0.001 && (ATMO_IDS[preset] || LIGHT_IDS[preset])) activeLayerCount++;
     }
   }
   [w, h] = scaleTargetDims(w, h, stillBack, stillFront, 1, activeLayerCount);
@@ -1841,6 +1944,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   );
 
   const ptrLightActive = Boolean(pointer && (pointer.active ?? 0) > 0.01 && pointer.mode === 1);
+  let nextHistory = null;
   let nextSlot = 0;
   layerPassOps.length = 0;
   const passOps = layerPassOps;
@@ -1862,7 +1966,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
           if (!rackActive && !focusOff && (l.preset === "rack_focus" || l.preset === "dolly_focus" || l.focus_pull || l.focus_regions?.length)) {
             rackActive = true;
           }
-          if (hasShotRegions && !hasSceneSegEffect) {
+          if (hasShotRegions && !hasSceneSegEffect && (l.intensity ?? 1) > 0.001) {
             const m = MASK_MODE_IDS[l.mode || "full_frame"] ?? 0;
             if ((m === 0 && (ATMO_IDS[l.preset] || LIGHT_IDS[l.preset])) || is3dEmitterLayer(l, shotRegions, hasDepthSlot)) {
               hasSceneSegEffect = true;
@@ -1878,25 +1982,24 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         : null;
       const baseSlot = nextSlot++;
       if (baseSlot >= MAX_UNIFORM_SLOTS) return null;
+      const lensPass = hasDepthSlot && depthMeta.inv_max > (depthMeta.inv_min ?? 0) &&
+        (rackActive || depthMeta.focus_z > 0 || cam?.blur > 0.001);
       writeShotUniformSlot(baseSlot, {
-        w, h,
-        seconds: shotT,
+        w, h, lensPass,
+        // fsBase has no animated effects. Keep its inputs independent of
+        // the layer clocks so changes in focus or camera alone invalidate it.
+        seconds: 0,
         fadeMix: 1,
         shotSeed,
         texMode: 1,
         cam: cam || IDENTITY_CAM,
         backW: stillSlot.width,
         backH: stillSlot.height,
-        cueTime: shotCueT,
-        lightningCueTime: shotLightCueT,
         rackActive,
         depthMeta,
         hasDepth: hasDepthSlot,
         pointer,
-        shotProgress,
       });
-      const baseBind = getCachedBindGroup(stillSlot.view, null, depthView, null, null, bgView, null, normalAoView, null);
-      passOps.push({ kind: "base", rtView: currentRt.view, pxView: pxRt.view, slot: baseSlot, bindGroup: baseBind });
 
       // Resolve valid visual layers and coalesce consecutive (atmo, light) pairs sharing the exact same mask/intensity/depth.
       resolvedLayers.length = 0;
@@ -1904,7 +2007,8 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         const preset = layer.preset;
         const atmoId = ATMO_IDS[preset] || 0;
         const lightId = LIGHT_IDS[preset] || 0;
-        if (!atmoId && !lightId) continue;
+        const intensity = layer.intensity ?? 1;
+        if ((!atmoId && !lightId) || !(intensity > 0.001)) continue;
         const maskModeName = layer.mode || "full_frame";
         const rawMaskMode = MASK_MODE_IDS[maskModeName] ?? 0;
         const is3dEmitter = is3dEmitterLayer(layer, shotRegions, hasDepthSlot);
@@ -1914,7 +2018,6 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
           maskEntry = syncMaskTexture(hostCanvas.ownerDocument, layer.maskImages, layer.feather, layer.maskUrls);
         }
         if (!is3dEmitter && rawMaskMode > 0 && !maskEntry) continue;
-        const intensity = layer.intensity ?? 1;
         const maskRefZ = layer.region_depth_m ?? 0;
         const anchor = resolveLayerAnchor(layer, rawMaskMode, shotProgress, shotT, shotRegions);
         const lightColor = lightId > 0 ? parseLightColor(layer.color) : null;
@@ -1932,7 +2035,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
           prev.maskEntry === maskEntry &&
           Math.abs(prev.intensity - intensity) < 1e-4 &&
           prev.maskRefZ === maskRefZ &&
-          !(prev.anchor && anchor)
+          compatibleAnchors(prev, atmoId, anchor)
         ) {
           if (atmoId > 0) prev.atmoId = atmoId;
           if (lightId > 0) {
@@ -1946,6 +2049,33 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         resolvedLayers.push({ atmoId, lightId, maskMode, maskEntry, intensity, maskRefZ, anchor, lightColor, lightStyle });
       }
 
+      const reuse = baseMatches(rtA.baseState, stillSlot, depthSlot, prepSlot, pxRt.view, baseSlot);
+      if (resolvedLayers.length > 1) rtA.baseState = null;
+      if (!reuse) {
+        const baseBind = getCachedBindGroup(stillSlot.view, null, depthView, null, null, bgView, null, normalAoView, null);
+        // Borrow the first layer's scratch target until the lens resolves
+        // into A. The cached result is always the finished, focused image.
+        if (lensPass) scratchRt = syncRenderTarget(`${prefix}B`, w, h, "rgba16float");
+        const baseOp = { pipeline: gpuBasePipeline, rtView: (scratchRt || rtA).view, pxView: pxRt.view, slot: baseSlot, bindGroup: baseBind };
+        if (resolvedLayers.length <= 1) {
+          baseOp.target = rtA;
+          baseOp.state = { still: stillSlot.src, depth: depthSlot?.src, prep: prepSlot, pxView: pxRt.view };
+        }
+        passOps.push(baseOp);
+        if (lensPass) {
+          passOps.push({ pipeline: gpuLensPipeline, rtView: rtA.view, slot: baseSlot,
+            bindGroup: getCachedBindGroup(scratchRt.view, null, null, null, null) });
+        }
+      }
+
+      const airLights = resolvedLayers.filter(l => AIR_TINT[l.lightId])
+        .sort((a, b) => b.intensity - a.intensity);
+      const historyKey = !fading && !ptrLightActive ? temporalKey(resolvedLayers, hasDepthSlot) : null;
+      const prev = temporalHistory;
+      const dt = prev ? shotT - prev.time : -1;
+      const continuous = historyKey !== null && prev?.host === hostCanvas && prev.key === historyKey &&
+        dt >= 0 && dt <= 0.10 && baseMatches(prev, stillSlot, depthSlot, prepSlot, pxRt.view, baseSlot);
+      const phase = continuous ? (prev.phase + (dt > 0 ? 1 : 0)) % 8 : 0;
       for (let li = 0; li < resolvedLayers.length; li++) {
         const item = resolvedLayers[li];
         const slot = nextSlot++;
@@ -1954,8 +2084,9 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         const dstRt = currentRt === rtA ? scratchRt : rtA;
         const useSceneSeg = (item.maskMode === 0 || item.maskMode === 4) && Boolean(sceneSeg);
         const boundMaskView = (item.maskMode > 0 && item.maskMode < 4) ? item.maskEntry?.view : (useSceneSeg ? sceneSeg?.view : null);
+        const volumePass = item.atmoId === ATMO_IDS.fog || item.atmoId === ATMO_IDS.smoke;
         writeShotUniformSlot(slot, {
-          w, h,
+          w, h, volumePass,
           seconds: shotT,
           fadeMix: 1,
           shotSeed,
@@ -1981,12 +2112,40 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
           lightStyle: item.lightStyle,
           shotProgress,
         });
+        if (item.atmoId) writeAirLights(slot, item, airLights, pointer);
+        uniformFloats[slot * UNIFORM_SLOT_FLOATS + 125] = phase;
         // Bind MRT pxRt.view to frontBgTex (binding 8) so fsLayer reads precomputed parallax UV & metric depth in 1 load.
-        const layerBind = getCachedBindGroup(currentRt.view, stillSlot.view, depthView, null, boundMaskView, bgView, pxRt.view, normalAoView, null);
-        passOps.push({ kind: "layer", rtView: dstRt.view, slot, bindGroup: layerBind });
+        let volumeView = null;
+        if (volumePass) {
+          // All layers and both shots consume this field before the next write.
+          volumeView = syncRenderTarget("volume", Math.ceil(w / 2), Math.ceil(h / 2), "rgba16float").view;
+          passOps.push({ pipeline: gpuVolumePipeline, rtView: volumeView, slot,
+            bindGroup: getCachedBindGroup(null, null, null, null, null, null, pxRt.view) });
+        }
+        const layerBind = getCachedBindGroup(currentRt.view, stillSlot.view, depthView, volumeView, boundMaskView, bgView, pxRt.view, normalAoView, null);
+        const pipeline = volumePass && !item.lightId ? gpuVolumeResolvePipeline : gpuLayerPipeline;
+        passOps.push({ pipeline, rtView: dstRt.view, slot, bindGroup: layerBind });
         currentRt = dstRt;
       }
-      return { view: currentRt.view, pxView: pxRt.view };
+      if (historyKey !== null) {
+        const last = passOps[passOps.length - 1];
+        const index = continuous && dt > 0 ? 1 - prev.index : (prev?.index ?? 0);
+        const target = syncRenderTarget(`temporal${index}`, w, h, "rgba16float");
+        if (continuous && dt > 0) {
+          uniformFloats[last.slot * UNIFORM_SLOT_FLOATS + 124] = Math.min(0.78, Math.exp(-dt * 13));
+          passOps.push({ pipeline: gpuTemporalPipeline, rtView: target.view, slot: last.slot,
+            bindGroup: getCachedBindGroup(currentRt.view, prev.view, null, null, null) });
+        } else if (!continuous || prev.progress !== shotProgress) {
+          // Seed directly without a copy or a read from an uninitialized texture.
+          last.rtView = target.view;
+        }
+        const start = baseSlot * UNIFORM_SLOT_FLOATS;
+        nextHistory = { host: hostCanvas, key: historyKey, time: shotT, progress: shotProgress, phase, index,
+          view: target.view, still: stillSlot.src, depth: depthSlot?.src, prep: prepSlot, pxView: pxRt.view,
+          words: uniformUints.slice(start, start + UNIFORM_STRUCT_BYTES / 4) };
+        currentRt = target;
+      }
+      return { view: currentRt.view, pxView: pxRt.view, bloom: shotBloomStrength(resolvedLayers) };
     }
 
     const backLayers = fading ? (scene.backLayers ?? []) : (layers ?? []);
@@ -2069,7 +2228,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     const swapView = ctx.getCurrentTexture().createView();
     for (let i = 0; i < passOps.length; i++) {
       const op = passOps[i];
-      const colorAttachments = op.kind === "base"
+      const colorAttachments = op.pxView
         ? [
           { view: op.rtView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: "clear", storeOp: "store" },
           { view: op.pxView, clearValue: { r: 0, g: 0, b: 0, a: -1 }, loadOp: "clear", storeOp: "store" },
@@ -2078,7 +2237,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
           { view: op.rtView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: "clear", storeOp: "store" },
         ];
       const pass = encoder.beginRenderPass({ colorAttachments });
-      pass.setPipeline(op.kind === "base" ? gpuBasePipeline : gpuLayerPipeline);
+      pass.setPipeline(op.pipeline);
       pass.setBindGroup(0, op.bindGroup, [op.slot * UNIFORM_STRIDE]);
       pass.draw(3);
       pass.end();
@@ -2102,11 +2261,24 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       presentSourceView = compTarget.view;
     }
     encodeMultiBloomPresent(encoder, presentSourceView, swapView, w, h, {
-      bloomStrength: resolveLayersBloomStrength(backLayers, fading ? layers : null, transitionMode),
+      bloomStrength: finalFront
+        ? transitionBloom(finalBack.bloom, finalFront.bloom, transitionMode, scene.fadeMix)
+        : finalBack.bloom,
       seconds,
     });
     gpuDevice.queue.submit([encoder.finish()]);
 
+    temporalHistory = nextHistory;
+    // Commit only after submission. A shot may abort while resolving its
+    // other layers or the second side of a dissolve.
+    for (const op of passOps) {
+      if (!op.target) continue;
+      const start = op.slot * UNIFORM_SLOT_FLOATS;
+      const words = op.target.baseState?.words || new Uint32Array(UNIFORM_STRUCT_BYTES / 4);
+      words.set(uniformUints.subarray(start, start + words.length));
+      op.state.words = words;
+      op.target.baseState = op.state;
+    }
     presentCanvas(hostCanvas, gpuCanvas);
     return true;
   } finally {

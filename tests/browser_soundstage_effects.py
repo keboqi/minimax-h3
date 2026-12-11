@@ -14,6 +14,7 @@ import wave
 
 from PIL import Image
 from PIL import ImageDraw
+from PIL import ImageStat
 from playwright.sync_api import expect, sync_playwright
 import uvicorn
 
@@ -150,6 +151,54 @@ def check_webgpu_depth_and_layers(page):
     right_luma = sum(sum(fog_frame.getpixel((x, y))) / 3.0 for x in range(w * 5 // 8, w * 7 // 8, 4) for y in range(h // 2, h * 7 // 8, 4))
     assert right_luma > left_luma + 50, (left_luma, right_luma)
 
+    def fog_probe(t, layers, cam=None):
+        assert page.evaluate("""async ({meta, t, layers, cam}) => {
+          const p = window.__depthProbe;
+          const {renderWebGPULayers} = await import('/soundstage/effects_webgpu.js');
+          return renderWebGPULayers(p.host, layers, t, 160, 90, {
+            stillBack: p.dark, depthImage: p.depth, depthMeta: meta, cam,
+          });
+        }""", dict(meta=fog_meta, t=t, layers=layers, cam=cam))
+        return Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+
+    # A held frame must be stable. Seeking and camera changes start fresh.
+    mist = [{"preset": "fog", "intensity": 0.9}]
+    first = fog_probe(1.5, mist)
+    accumulated = fog_probe(1.54, mist)
+    assert accumulated.tobytes() == fog_probe(1.54, mist).tobytes()
+    fog_probe(3, mist)
+    fresh = fog_probe(1.54, mist)
+    assert accumulated.tobytes() != fresh.tobytes()
+    assert first.tobytes() == fog_probe(1.5, mist).tobytes()
+    moved = {"scale": 1.04, "tx": 1, "ty": 0}
+    after_move = fog_probe(1.54, mist, moved)
+    fog_probe(3, mist, moved)
+    assert after_move.tobytes() == fog_probe(1.54, mist, moved).tobytes()
+
+    # A lamp in a separate pass should tint the scattering in the fog.
+    def lamp_red(layers):
+        lamp = {"preset": "warm_glow", "anchor": [0.75, 0.7], "color": "#ff4000"}
+        frame = fog_probe(2, [lamp, *layers])
+        r, _, b = ImageStat.Stat(frame.crop((w*7//10, h*6//10, w*8//10, h*8//10))).mean
+        return r - b
+
+    assert lamp_red(mist) > lamp_red([]) + 10
+
+    # An interior sun should cast shafts downward, leaving only a smooth glow
+    # above it. Compare mirrored strips away from the bright central core.
+    assert page.evaluate("""() => import('/soundstage/effects_webgpu.js').then(({renderWebGPULayers}) => {
+      const p = window.__depthProbe;
+      const layers = [{preset: 'sunbeams', mode: 'full_frame', intensity: 1, anchor: [0.5, 0.54]}];
+      return renderWebGPULayers(p.host, layers, 1.5, 160, 90, {stillBack: p.dark, layers});
+    })""")
+    beams = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    upper = beams.crop((w // 3, h // 8, 2 * w // 3, h // 3))
+    lower = beams.crop((w // 3, h - h // 3, 2 * w // 3, h - h // 8))
+    glow = ImageStat.Stat(upper.convert("L"))
+    shafts = ImageStat.Stat(lower.convert("L"))
+    assert shafts.mean[0] > glow.mean[0] + 3, (glow.mean, shafts.mean)
+    assert glow.stddev[0] < 3 and shafts.stddev[0] > 6, (glow.stddev, shafts.stddev)
+
     # 2) Optical thin-lens rack_focus: focus near left (blur=0) keeps left stripes sharper; blur=1 flips focus to far right.
     assert page.evaluate("""({meta}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPU}) => {
       const p = window.__depthProbe;
@@ -185,6 +234,102 @@ def check_webgpu_depth_and_layers(page):
     cue_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
     assert (_row_contrast(cue_frame, w * 3 // 5, w * 5 // 6, h // 2)
             > _row_contrast(cue_frame, w // 6, w * 2 // 5, h // 2) + 15)
+
+    # Exercise the focused base, half-size fields and scratch reuse on
+    # both sides of a dissolve. A seek must reproduce the same sharp plane.
+    def focused_volume(z, fading=False):
+        assert page.evaluate("""async ({meta, fading}) => {
+          const p = window.__depthProbe;
+          const {renderWebGPULayers} = await import('/soundstage/effects_webgpu.js');
+          const layers = [{preset: 'fog'}, {preset: 'smoke', intensity: 0.45}];
+          return renderWebGPULayers(p.host, layers, 1.2, 160, 90, {
+            stillBack: fading ? p.dark : p.stripe, stillFront: p.stripe,
+            depthImage: p.depth, depthMeta: meta, fading, fadeMix: 0.5,
+            backDepthImage: p.depth, backDepthMeta: {...meta, focus_z: 3},
+            backLayers: [{preset: 'smoke'}, {preset: 'warm_glow'}],
+          });
+        }""", {"meta": {**depth_meta, "focus_z": z}, "fading": fading})
+        return Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+
+    focused_near = focused_volume(1.5)
+    mixed = focused_volume(25, fading=True)
+    focused_far = focused_volume(25)
+    assert focused_volume(1.5).tobytes() == focused_near.tobytes()
+    # Compare each strip against itself. The distant strip has heavier
+    # atmospheric attenuation even when the lens is focused on it.
+    for sharp, soft, x0, x1 in (
+        (focused_near, focused_far, w // 6, w * 2 // 5),
+        (focused_far, focused_near, w * 3 // 5, w * 5 // 6),
+    ):
+        sharp_contrast = _row_contrast(sharp, x0, x1, h // 2)
+        soft_contrast = _row_contrast(soft, x0, x1, h // 2)
+        assert sharp_contrast > soft_contrast + 8, (sharp_contrast, soft_contrast)
+    assert mixed.tobytes() not in (focused_near.tobytes(), focused_far.tobytes())
+
+    # A single bright line should soften in place without displaced replicas.
+    line = Image.new("RGB", (160, 90), (24, 24, 24))
+    ImageDraw.Draw(line).rectangle((79, 0, 80, 89), fill=(235, 235, 235))
+    assert page.evaluate("""async url => {
+      const p = window.__depthProbe;
+      const still = new Image();
+      still.src = url;
+      await still.decode();
+      const {renderWebGPU} = await import('/soundstage/effects_webgpu.js');
+      return renderWebGPU(p.host, 0, 0, 0, 160, 90, {
+        stillBack: still, rackActive: true, cam: {scale: 1, blur: 1},
+      });
+    }""", _to_data_url(line))
+    soft = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("L")
+    profile = [ImageStat.Stat(soft.crop((x, 0, x + 1, h))).mean[0] for x in range(w)]
+    assert 60 < max(profile) < 210, max(profile)
+    assert max(profile[:w // 2 - 8] + profile[w // 2 + 8:]) < 28
+    assert abs(profile[w // 2 - 3] - profile[w // 2 + 2]) < 5
+
+    # Scanlines must produce alternating brightness even at exact pixel centers.
+    assert page.evaluate("""() => import('/soundstage/effects_webgpu.js').then(({renderWebGPU, LIGHT_IDS}) => {
+      const p = window.__depthProbe;
+      return renderWebGPU(p.host, 0, LIGHT_IDS.scanlines, 0, 160, 90, {stillBack: p.stripe});
+    })""")
+    crt = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("L")
+    rows = [ImageStat.Stat(crt.crop((w // 4, y, 3 * w // 4, y + 1))).mean[0]
+            for y in range(h // 4, h // 4 + 6)]
+    assert max(rows) - min(rows) > 1.5, rows
+
+    # Reuse the base across overlay clocks, then force a second layer to
+    # overwrite it. Returning to the same shot must recover the clean still.
+    def render_stack(presets, t=1.0, source="stripe"):
+        assert page.evaluate("""async ({presets, t, source}) => {
+          const p = window.__depthProbe;
+          const {renderWebGPULayers} = await import('/soundstage/effects_webgpu.js');
+          return renderWebGPULayers(p.host, presets, t, 160, 90, {stillBack: p[source]});
+        }""", {"presets": presets, "t": t, "source": source})
+        return page.locator("#depth-probe").screenshot()
+
+    clean = render_stack([])
+    assert render_stack([{"preset": "dream_bloom", "intensity": 0}]) == clean
+    assert render_stack([{"preset": "dream_bloom", "mode": "inside"}]) == clean
+    assert render_stack([{"preset": "fog"}], 2) != render_stack([{"preset": "fog"}], 4)
+    assert render_stack([{"preset": "fog"}, {"preset": "rain"}]) != clean
+    assert render_stack([]) == clean
+    assert render_stack([], source="dark") != clean
+    assert render_stack([]) == clean
+
+    # At mid-pan the two shots occupy opposite halves. Check both directions
+    # to catch reflected copies, or an accidental full-frame dissolve.
+    for index in (1, 2):
+        assert page.evaluate("""async index => {
+          const p = window.__depthProbe;
+          const {renderWebGPULayers} = await import('/soundstage/effects_webgpu.js');
+          return renderWebGPULayers(p.host, [], 1, 160, 90, {
+            stillBack: p.dark, stillFront: p.stripe, fading: true,
+            fadeMix: 0.5, transition: 'whip_pan', shotIndex: index,
+          });
+        }""", index)
+        pan = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("L")
+        left = ImageStat.Stat(pan.crop((0, 0, w // 3, h))).mean[0]
+        right = ImageStat.Stat(pan.crop((2 * w // 3, 0, w, h))).mean[0]
+        outgoing, incoming = (left, right) if index == 1 else (right, left)
+        assert abs(outgoing - 24) < 1 and incoming > 100, (index, left, right)
 
     # 3) Unified SAM renderWebGPULayers: inside cold_tint on left + behind fog (region_depth_m=3.0).
     assert page.evaluate("""({meta}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPULayers}) => {
@@ -497,6 +642,18 @@ def check_webgpu_depth_and_layers(page):
     bs_l, bs_r = _half_means(behind_smoke)
     assert abs(bs_l - 24.0) < 1.0 and bs_r > bs_l + 6.0, (bs_l, bs_r)
 
+    # Short and long sun rays share the same split-depth occluder.
+    assert page.evaluate("""({meta}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPULayers}) => {
+      const p = window.__depthProbe;
+      const layers = [{preset: 'sunbeams', mode: 'full_frame', intensity: 1, anchor: [0.5, 0.1]}];
+      return renderWebGPULayers(p.host, layers, 1.5, 160, 90, {
+        stillBack: p.dark, depthImage: p.depth, depthMeta: meta, layers,
+      });
+    })""", {"meta": fog_meta})
+    sun = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    near, far = _half_means(sun)
+    assert far > near + 3, (near, far)
+
     # 14) 3D Cursor Light casts real dark shadows behind a SAM 3.1 solid 'person' segment (not just brightening).
     mid_gray_img = Image.new("RGB", (160, 90), (140, 140, 140))
     wall_depth, wall_meta = _encode_split_depth_png((160, 90), z_left=5.0, z_right=5.0)
@@ -625,6 +782,34 @@ def check_webgpu_depth_and_layers(page):
         char_body_sum += _box_mean(rf3d, 0.12, 0.38, 0.58, 0.88)
         floor_exposed_sum += _box_mean(rf3d, 0.60, 0.88, 0.58, 0.88)
     assert floor_exposed_sum > char_body_sum + 10.0, (char_body_sum, floor_exposed_sum)
+
+    # Snow builds up on a reconstructed floor while the person stays clear.
+    snow = []
+    roof_depth = floor_depth.copy()
+    ImageDraw.Draw(roof_depth).rectangle((86, 47, 155, 53), fill=(255, 255, 0))
+    for ts, roof in ((0, None), (10, None), (0, None), (10, _to_data_url(roof_depth))):
+        assert page.evaluate("""async ({meta, t, roof}) => {
+          const p = window.__depthProbe;
+          let depthImage = p.floorDepth;
+          if (roof) {
+            depthImage = new Image(); depthImage.src = roof; await depthImage.decode();
+          }
+          const {renderWebGPU, ATMO_IDS} = await import('/soundstage/effects_webgpu.js');
+          return renderWebGPU(p.host, ATMO_IDS.snow, 0, t, 160, 90, {
+            stillBack: p.dark, depthImage, depthMeta: meta,
+            regionAssets: [{url: 'seg-char-left', label: 'person', is_person: true,
+              depth_m: 1.8, box: [0, 0, 0.5, 1], maskImage: p.mask}],
+          });
+        }""", {"meta": floor_meta, "t": ts, "roof": roof})
+        snow.append(Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB"))
+    assert snow[0].tobytes() == snow[2].tobytes()
+    body, floor = [
+        _box_mean(snow[1], x0, x1, 0.58, 0.88) - _box_mean(snow[0], x0, x1, 0.58, 0.88)
+        for x0, x1 in ((0.12, 0.38), (0.60, 0.88))
+    ]
+    assert floor > 15 and floor > body + 15, (body, floor)
+    exposed, sheltered = [_box_mean(snow[i], 0.60, 0.88, 0.63, 0.70) for i in (1, 3)]
+    assert exposed > sheltered + 10, (exposed, sheltered)
 
     # 17) Stacked env_light (night) + local light_3d emitter + rain preserves bright highlights,
     #     avoids crushing unoccluded midtones, and keeps full >=1920px resolution for 3+ layers.

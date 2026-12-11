@@ -52,8 +52,12 @@ struct Uniforms {
   lightStyleParams: vec4f,
   // x: camOrbitX (-1..1), y: camOrbitY (-1..1), z: backCamOrbitX (-1..1), w: backCamOrbitY (-1..1)
   camera3dParams: vec4f,
-  // x: transitionMode (0=dissolve, 1=depth_dissolve, 2=rack_dissolve, 3=whip_pan), y: whipDir (-1 or 1), z: reserved, w: reserved
+  // x: transitionMode, y: whipDir, z: separate lens pass, w: half-resolution volume field
   transitionParams: vec4f,
+  // Pairs of (anchor.xy, depth, preset) and (tinted radiance.rgb, type*16 + motion).
+  airLights: array<vec4f, 4>,
+  // x: history weight, y: sample phase, z: cursor light power, w: cursor spot
+  airControl: vec4f,
 };
 
 struct SurfaceInfo {
@@ -207,6 +211,28 @@ fn noise2(p: vec2f) -> f32 {
   return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
 }
 
+// Curl of a scalar gradient-noise field. Differentiate the interpolation
+// analytically so each flow sample only needs four lattice hashes. Quintic
+// weights keep velocity and its first derivative continuous across cells.
+fn atmosphereFlow(p: vec2f) -> vec2f {
+  let cell = floor(p);
+  let f = fract(p);
+  let w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  let k = f * (f - 1.0);
+  let dw = 30.0 * k * k;
+  let a = hash22(cell) - 0.5;
+  let b = hash22(cell + vec2f(1.0, 0.0)) - 0.5;
+  let c = hash22(cell + vec2f(0.0, 1.0)) - 0.5;
+  let d = hash22(cell + 1.0) - 0.5;
+  let va = dot(a, f);
+  let vb = dot(b, f - vec2f(1.0, 0.0));
+  let vc = dot(c, f - vec2f(0.0, 1.0));
+  let vd = dot(d, f - 1.0);
+  let slope = mix(mix(a, b, w.x), mix(c, d, w.x), w.y)
+    + dw * vec2f(mix(vb - va, vd - vc, w.y), mix(vc - va, vd - vb, w.x));
+  return vec2f(slope.y, -slope.x);
+}
+
 fn fbm(p_in: vec2f) -> f32 {
   var p = p_in;
   var v = 0.0;
@@ -277,6 +303,10 @@ fn mirrorClampUv(rawUv: vec2f) -> vec2f {
 
 fn invSmooth(low: f32, high: f32, x: f32) -> f32 {
   return 1.0 - smoothstep(low, high, x);
+}
+
+fn gaussianProfile(x: f32) -> f32 {
+  return exp(-x * x);
 }
 
 fn interleavedGradientNoise(pixelPos: vec2f) -> f32 {
@@ -376,11 +406,6 @@ fn unpackParallaxAt(pxTex: texture_2d<f32>, pixelPos: vec2f, uv: vec2f, dp: Dept
   let pxCoord = clamp(vec2i(pixelPos), vec2i(0), pxDims - vec2i(1));
   return unpackParallaxData(textureLoad(pxTex, pxCoord, 0), uv, dp);
 }
-
-const VOGEL8 = array<vec2f, 8>(
-  vec2f( 0.250,  0.000), vec2f(-0.320,  0.295), vec2f( 0.048, -0.555), vec2f( 0.420,  0.520),
-  vec2f(-0.745, -0.125), vec2f( 0.675, -0.470), vec2f(-0.215,  0.860), vec2f(-0.510, -0.785)
-);
 
 const VOGEL12 = array<vec2f, 12>(
   vec2f( 0.204,  0.000), vec2f(-0.261,  0.241), vec2f( 0.039, -0.453), vec2f( 0.343,  0.425),
@@ -484,7 +509,7 @@ fn cameraEyePos3D(texSize: vec2f, dp: DepthParams, cam: vec4f, camOrbit: vec2f) 
     return vec3f(0.0);
   }
   let orbitVec = clamp(u.pointerExtra.xy + camOrbit, vec2f(-1.35), vec2f(1.35)) - clamp(cam.xy * 16.0, vec2f(-0.65), vec2f(0.65));
-  let pivotZ = max(0.6, select(dp.subjectZ, dp.focusZ, dp.focusZ > 0.0));
+  let pivotZ = max(0.6, dp.subjectZ);
   let maxDim = max(texSize.x, texSize.y);
   let fPx = max(16.0, dp.fPxNorm * maxDim);
   let eyeXy = orbitVec * vec2f(0.062, 0.052) * texSize * (pivotZ / fPx) * ds;
@@ -693,9 +718,8 @@ fn parallaxContainUv(
 
   let dDims = vec2i(textureDimensions(depthTex));
   let invSpan = max(1e-4, dp.invMax - dp.invMin);
-  // Couple the 3D parallax pivot smoothly in diopter space to the active optical focus depth without jerking lateral framing.
-  let pivotZ = select(dp.subjectZ, dp.focusZ, dp.focusZ > 0.0);
-  let invPivot = mix(1.0 / max(dp.subjectZ, 0.25), 1.0 / max(pivotZ, 0.25), 0.38);
+  // Pulling focus changes the lens, not the camera or the parallax pivot.
+  let invPivot = 1.0 / max(dp.subjectZ, 0.25);
   let dPivot = clamp((invPivot - dp.invMin) / invSpan, 0.12, 0.88);
 
   // Adaptive linear step count (8..24 steps) + analytic advancing-cliff wedge check + 4-step smooth heightfield polish.
@@ -896,8 +920,7 @@ fn planeParallaxUv(worldUv: vec2f, cam: vec4f, planeZ: f32, dp: DepthParams, cam
     return worldUv + ptrShift * (0.012 * dp.parallaxScale);
   }
   let invSpan = max(0.08, dp.invMax - dp.invMin);
-  let pivotZ = select(dp.subjectZ, dp.focusZ, dp.focusZ > 0.0);
-  let invPivot = mix(1.0 / max(dp.subjectZ, 0.25), 1.0 / max(pivotZ, 0.25), 0.38);
+  let invPivot = 1.0 / max(dp.subjectZ, 0.25);
   let invP = 1.0 / max(planeZ, 0.25);
   let relInv = clamp((invP - invPivot) / invSpan, -0.85, 1.45);
   let focalGain = clamp(1.08 / max(0.55, dp.fPxNorm), 0.80, 1.24);
@@ -923,22 +946,22 @@ fn computeOpticalCoc(zDepth: f32, dp: DepthParams, camBlur: f32) -> vec4f {
   let invF = mix(1.0 / baseFocusZ, 1.0 / max(0.15, dp.rackStartZ), blurAmt);
   let invRange = max(0.0, dp.invMax - dp.invMin);
   let sceneDofGain = smoothstep(0.045, 0.18, invRange);
-  let focalDeadzone = clamp(invRange * 0.08, 0.024, 0.068);
-  let invSpread = max(0.28, min(0.75, invRange * 0.85));
+  // A close outlier in the depth map should not flatten the entire focus pull.
+  let sceneSpan = 1.0 / max(0.15, dp.zP10) - 1.0 / max(0.15, dp.zP90);
+  let lensSpan = clamp(sceneSpan, invRange * 0.25, invRange);
+  let focalDeadzone = clamp(lensSpan * 0.065, 0.009, 0.045);
+  let invSpread = clamp(lensSpan * 0.86, 0.125, 0.72);
   let invC = 1.0 / max(zDepth, 0.1);
   let coc = opticalCocCurve(abs(invC - invF), focalDeadzone, invSpread) * dp.depthStrength * sceneDofGain;
   return vec4f(coc, invF, focalDeadzone, invSpread);
 }
 
 // Compute out-of-focus bokeh expansion factor (1.0..1.75) for particles on planeZ relative to active focus depth.
-fn planeBokehScale(planeZ: f32, dp: DepthParams) -> f32 {
+fn planeBokehScale(planeZ: f32, dp: DepthParams, camBlur: f32) -> f32 {
   if (dp.hasDepth <= 0.5 || dp.depthStrength <= 0.01) {
     return 1.0;
   }
-  let focusZ = select(dp.subjectZ, dp.focusZ, dp.focusZ > 0.0);
-  let invSpan = max(0.10, (dp.invMax - dp.invMin) * 0.52);
-  let coc = clamp(abs(1.0 / max(planeZ, 0.2) - 1.0 / max(focusZ, 0.2)) / invSpan, 0.0, 1.0);
-  return 1.0 + coc * 0.75 * dp.depthStrength;
+  return 1.0 + 0.75 * computeOpticalCoc(planeZ, dp, camBlur).x;
 }
 
 // Subtle interactive pointer wake / breeze deflection for airborne particles near the cursor.
@@ -957,6 +980,12 @@ fn pointerParticleWarp(uv: vec2f, aspect: f32, strength: f32) -> vec2f {
   return uv - vec2f(swirl.x / max(0.1, aspect), swirl.y) * (influence * strength);
 }
 
+// Positive slope means the air moves left as it falls. Share the gust
+// between drops, flakes and the upwind visibility probes.
+fn windSlope(t: f32, seed: f32) -> f32 {
+  return 0.24 + 0.078 * sin(t * 0.71 + seed * 2.13) + 0.034 * sin(t * 1.37 + seed);
+}
+
 // Fuse Depth Pro 2 metric depth with crisp SAM scene segments (when bound in maskTex) and detect upward silhouette ledges.
 fn resolveSurfaceInfo(
   depthTex: texture_2d<f32>,
@@ -968,7 +997,8 @@ fn resolveSurfaceInfo(
   maskMode: f32,
   hasMask: bool,
   hasSceneSeg: bool,
-  needContours: bool
+  needContours: bool,
+  wind: f32
 ) -> SurfaceInfo {
   var zOcc = zScene;
   var sky = skyScene;
@@ -1012,8 +1042,15 @@ fn resolveSurfaceInfo(
     let zUp2 = decodeDepthFastDims(depthTex, clamp(dTuv - vec2f(0.0, 0.026), vec2f(0.0), vec2f(1.0)), dDims, dp).x;
     let cliff = smoothstep(1.25, 1.85, max(zUp1, zUp2) / max(0.25, zOcc)) * (1.0 - smoothstep(0.30, 0.75, sky));
     topEdge = max(topEdge, cliff * (1.0 - openCov));
-    let zOver = decodeDepthFastDims(depthTex, clamp(dTuv - vec2f(0.0, 0.085), vec2f(0.0), vec2f(1.0)), dDims, dp).x;
-    sheltered = smoothstep(0.62, 0.32, zOver / max(0.25, zOcc)) * 0.65;
+    let upwind = vec2f(wind * f32(dDims.y) / f32(dDims.x), -1.0);
+    for (var i = 1; i <= 3; i++) {
+      let probe = dTuv + upwind * (0.042 * f32(i));
+      if (probe.y <= 0.0 || probe.x >= 1.0) { break; }
+      let roof = decodeDepthFastDims(depthTex, probe, dDims, dp);
+      let block = invSmooth(0.36, 0.80, roof.x / max(0.25, zOcc)) * (1.0 - roof.y);
+      sheltered = max(sheltered, block * (1.0 - 0.09 * f32(i)));
+    }
+    sheltered *= dp.depthStrength * (1.0 - openCov);
   }
 
   return SurfaceInfo(zOcc, zScene, sky, solidCov, charCov, openCov, topEdge, sheltered);
@@ -1081,15 +1118,16 @@ fn rainFloorSplashCell(p: vec2f, t: f32, seedOff: vec2f, speedScale: f32) -> f32
   let cycle = fract(t * (1.8 + rnd.y * 1.5) * speedScale + rnd.x * 7.13);
   let radius = 0.04 + cycle * 0.24;
   let distW = length(f);
-  let ring1 = exp(-pow((distW - radius) / 0.044, 2.0));
-  let ring2 = exp(-pow((distW - radius * 0.54) / 0.036, 2.0)) * 0.50;
+  let ring1 = gaussianProfile((distW - radius) / 0.044);
+  let ring2 = gaussianProfile((distW - radius * 0.54) / 0.036) * 0.50;
   let fade = smoothstep(0.0, 0.08, cycle) * (1.0 - smoothstep(0.42, 0.95, cycle));
   let crown = invSmooth(0.0, 0.11, distW) * smoothstep(0.0, 0.05, cycle) * (1.0 - smoothstep(0.14, 0.34, cycle)) * 0.84;
   return ((ring1 + ring2) * fade * 0.86 + crown) * (0.50 + 0.50 * rnd.y);
 }
 
 fn rainFloorSplash3D(worldXZ: vec2f, t: f32, zScene: f32, dp: DepthParams) -> f32 {
-  let unitScale = clamp(3.2 / max(0.8, dp.subjectZ * 0.65), 0.75, 3.4);
+  // Keep nearby rings small even when the focus subject is far away.
+  let unitScale = clamp(5.6 / max(0.8, dp.subjectZ * 0.65), 2.8, 4.5);
   let rot2 = mat2x2f(0.7986, 0.6018, -0.6018, 0.7986);
   let p1 = worldXZ * unitScale;
   let p2 = (rot2 * worldXZ) * (unitScale * 1.85) + vec2f(17.3, 9.1);
@@ -1170,6 +1208,7 @@ fn rainGlassBeads(uv: vec2f, aspect: f32, t: f32) -> f32 {
 // Per-drop depth-occluded, bokeh-softened slanting rain with teardrop leading-head luminance profile.
 fn rainLayerDepth(
   uv: vec2f,
+  res: vec2f,
   t: f32,
   scale: vec2f,
   speed: f32,
@@ -1185,8 +1224,8 @@ fn rainLayerDepth(
   if (useD && dp.depthStrength >= 0.99 && zTest < zMin * 0.86) {
     return 0.0;
   }
-  let gust = slantAmt + sin(t * 0.42 + uv.y * 1.6) * 0.020;
-  let slant = vec2f(uv.x + uv.y * gust, uv.y);
+  let gust = windSlope(t, u.mixParams.y) + slantAmt - 0.24;
+  let slant = vec2f(uv.x + uv.y * gust * res.y / res.x, uv.y);
   let st = slant * scale + vec2f(0.0, -t * speed);
   let id = floor(st);
   let f = fract(st);
@@ -1194,7 +1233,11 @@ fn rainLayerDepth(
   if (rnd < densityThresh) { return 0.0; }
   let x = fract(rnd * 17.31) * 0.66 + 0.17;
   let dx = abs(f.x - x);
-  let halfW = 0.038 * mix(1.0, bokeh, 0.72);
+  // Filter in cell space so distant drops cover fractions of a pixel
+  // instead of breaking into bright dots as they move across columns.
+  let pixel = scale / res;
+  let width = 0.038 * mix(1.0, bokeh, 0.72);
+  let halfW = min(0.17, sqrt(width * width + pixel.x * pixel.x * 0.90));
   if (dx >= halfW) { return 0.0; }
   let yStart = fract(rnd * 31.73) * 0.24;
   if (f.y < yStart) { return 0.0; }
@@ -1205,9 +1248,11 @@ fn rainLayerDepth(
   let vis = select(1.0, particleVis(zTest, dropZ, dp), useD);
   if (vis <= 0.005) { return 0.0; }
   let energyNorm = 1.0 / sqrt(max(1.0, bokeh));
-  let crossProfile = invSmooth(0.0, halfW, dx);
+  let crossProfile = invSmooth(0.0, halfW, dx) * (width / halfW);
   let uAlong = clamp((f.y - yStart) / max(0.05, len), 0.0, 1.0);
-  let inSpan = smoothstep(yStart, yStart + 0.04, f.y) * invSmooth(yStart + len - 0.04, yStart + len + 0.02, f.y);
+  let tip = clamp(pixel.y, 0.04, 0.16);
+  let inSpan = smoothstep(yStart, yStart + max(tip, len * 0.28), f.y)
+    * invSmooth(yStart + len - tip, yStart + len + 0.02, f.y);
   let headProfile = 0.30 + 0.70 * pow(uAlong, 1.4);
   let streak = crossProfile * inSpan * headProfile * energyNorm;
   return streak * (0.48 + 0.52 * rnd) * vis;
@@ -1387,7 +1432,7 @@ fn bubbleLayerDepth(
           if (d2 < maxR2) {
             let r = radius * (0.58 + 0.48 * rnd.y) * bokehMix;
             let d = sqrt(d2);
-            let rim = exp(-pow((d - r * 0.82) / max(0.025, r * 0.28 * bokeh), 2.0)) * 0.78;
+            let rim = gaussianProfile((d - r * 0.82) / max(0.025, r * 0.28 * bokeh)) * 0.78;
             let body = invSmooth(r * 0.2, r * 1.15, d) * 0.18;
             let spec = invSmooth(0.0, r * 0.36, length(rel - vec2f(-r * 0.34, -r * 0.34))) * 0.85;
             let b = clamp(rim + body + spec, 0.0, 1.0) * (0.55 + 0.45 * rnd.y) * vis;
@@ -1637,6 +1682,12 @@ fn evalLightDynamics(t: f32, progress: f32, shotSeed: f32, lightCueT: f32, motio
   return vec4f(0.0, 0.0, 1.0, 0.0);
 }
 
+fn volumeDistortion(auv: vec2f, t: f32, zOcc: f32, dp: DepthParams, useD: bool) -> vec2f {
+  let depthWeight = select(1.0, clamp((zOcc - dp.zP10) / max(2.0, dp.zP90 - dp.zP10), 0.15, 1.0), useD);
+  let n = fbm2(auv * 3.5 + vec2f(t * 0.14, -t * 0.18)) - 0.47;
+  return vec2f(n * 0.0008, n * 0.0005) * smoothstep(0.22, 0.65, depthWeight);
+}
+
 fn computeDistortion(
   sceneUv: vec2f,
   aspect: f32,
@@ -1664,12 +1715,10 @@ fn computeDistortion(
     let uv0 = pointerParticleWarp(planeParallaxUv(sceneUv, cam, strata.z0, dp, camOrbit), aspect, 0.022);
     let ps = strata.persp;
     // Near-lens stratum drives crisp refraction without duplicating all 4 rain strata from renderLayer.
-    let r0 = rainLayerDepth(uv0, t, vec2f(15.0 * aspect * ps, 4.8 * ps), 5.4 / sqrt(ps), 0.27, 0.84, 1.25, strata.z0 * 0.72, strata.z0 * 1.12, strata.zTest, dp, useD);
+    let r0 = rainLayerDepth(uv0, u.timeParams.xy, t, vec2f(15.0 * aspect * ps, 4.8 * ps), 5.4 / sqrt(ps), 0.27, 0.84, 1.25, strata.z0 * 0.72, strata.z0 * 1.12, strata.zTest, dp, useD);
     offset += vec2f(-0.0024, 0.0038) * (r0 * 0.75);
   } else if (atmo == 3u || atmo == 7u) {
-    let depthWeight = select(1.0, clamp((zOcc - dp.zP10) / max(2.0, dp.zP90 - dp.zP10), 0.15, 1.0), useD);
-    let n = fbm2(auv * 3.5 + vec2f(t * 0.14, -t * 0.18)) - 0.47;
-    offset += vec2f(n * 0.0008, n * 0.0005) * smoothstep(0.22, 0.65, depthWeight);
+    offset += volumeDistortion(auv, t, zOcc, dp, useD);
   } else if (atmo == 5u) {
     // Subtle convective heat shimmer rising around warm practical anchor / lower frame.
     let heatAnchor = select(vec2f(0.5, 0.78), dp.warmAnchor.xy, useD && dp.warmAnchor.w > 0.25);
@@ -1728,6 +1777,22 @@ fn computeDistortion(
   return vec3f(offset, ca);
 }
 
+// Blend fine and coarse grain. Keep the exposure constant for each film frame.
+fn filmGrain(pixel: vec2f, t: f32) -> f32 {
+  let frame = floor(t * 24.0);
+  let offset = floor(fract(frame * vec2f(0.618034, 0.414214)) * 1024.0);
+  let fine = hash21(floor(pixel) + offset);
+  let coarse = hash21(floor(pixel * 0.5) + offset.yx + 37.0);
+  return (fine - 0.5) * 0.72 + (coarse - 0.5) * 0.38;
+}
+
+// The vertical phase of projected waves grows as 1 / distance to
+// the horizon. Fade frequencies that no longer fit within a pixel.
+fn waterWaveGain(perspV: f32, height: f32) -> vec2f {
+  let phaseStep = vec2f(15.0, 28.0) * (perspV * perspV / height);
+  return 1.0 - smoothstep(vec2f(1.4), vec2f(3.14), phaseStep);
+}
+
 fn applyColorGrade(
   rgb_in: vec3f,
   uv: vec2f,
@@ -1762,8 +1827,7 @@ fn applyColorGrade(
     let baseSrgb = select(rgb, linearToSrgb(min(max(rgb, vec3f(0.0)), vec3f(1.0))), isLinear);
     let luma = dot(baseSrgb, vec3f(0.299, 0.587, 0.114));
     let midWeight = 0.35 + 2.6 * luma * (1.0 - luma);
-    let frame = floor(t * 24.0);
-    let g = hash21(floor(uv * res * 0.5) + vec2f(frame * 13.7, frame * 7.3)) - 0.5;
+    let g = filmGrain(uv * res, t);
     let grained = clamp(baseSrgb + vec3f(g * 0.11 * midWeight * w), vec3f(0.0), vec3f(1.0));
     if (isLinear) {
       rgb = srgbToLinear(grained) + max(rgb - vec3f(1.0), vec3f(0.0));
@@ -1950,12 +2014,12 @@ fn applyCursorLight(
       let effFalloff = pl.falloff * cone;
       let castShadow = (1.0 - pl.shadow) * smoothstep(0.01, 0.24, effFalloff + 0.12);
       let attachedShadow = (1.0 - pl.wrapNdotL) * smoothstep(0.06, 0.70, effFalloff) * 0.40;
-      let totalShade = clamp(castShadow * 0.72 + attachedShadow * (0.45 + 0.55 * pl.shadow) + (1.0 - ao) * 0.60, 0.0, 0.72);
+      let totalShade = clamp(castShadow * 0.92 + attachedShadow * (0.45 + 0.55 * pl.shadow) + (1.0 - ao) * 0.60, 0.0, 0.88);
 
       let irradiance = (0.14 + 0.86 * pl.ndotl) * effFalloff * pl.shadow * ao * flicker;
       let farDim = select(vec3f(0.66, 0.70, 0.79), vec3f(0.50, 0.54, 0.66), isSpot);
       let farAmbient = mix(farDim, vec3f(1.0), clamp(effFalloff * 1.35, 0.0, 1.0));
-      let shadowTint = mix(vec3f(1.0), vec3f(0.34, 0.38, 0.48), totalShade);
+      let shadowTint = mix(vec3f(1.0), vec3f(0.26, 0.30, 0.40), totalShade);
       let ambMix = clamp(amt * select(0.76, 0.92, isSpot), 0.0, 0.80);
       let baseLit = rgb * mix(vec3f(1.0), mix(farAmbient * shadowTint, vec3f(1.0), hiKeep * 0.65), ambMix);
       let keyCol = select(select(vec3f(1.06, 0.89, 0.68), vec3f(1.14, 0.68, 0.34), isFire), vec3f(1.04, 0.96, 0.84), isSpot);
@@ -2056,9 +2120,11 @@ fn sampleScene(
   let opticalDof = hasDepth && (camBlur > 0.001 || rackActive > 0.5 || dp.focusZ > 0.0);
 
   if ((camBlur > 0.001 || opticalDof) && inside > 0.0) {
-    let pxStep = vec2f(1.0) / max(vec2f(64.0), res);
+    // Convert output pixels to image UVs after object-fit: contain.
+    let fit = min(res.x / texSize.x, res.y / texSize.y);
+    let pxStep = 1.0 / max(vec2f(1.0), texSize * fit);
+    let resScale = clamp(max(res.x, res.y) / 960.0, 0.65, 2.25);
     let dofBaseUv = select(tuv, mapped.bgUv, useBgForDof);
-    var ranBlur = false;
 
     if (opticalDof) {
       let blurAmt = clamp(camBlur, 0.0, 1.0);
@@ -2069,7 +2135,6 @@ fn sampleScene(
       let invSpread = cocParams.w;
       let invC = 1.0 / max(zCenter, 0.1);
       let cocScale = dp.depthStrength * smoothstep(0.045, 0.18, max(0.0, dp.invMax - dp.invMin));
-      let resScale = clamp(max(res.x, res.y) / 960.0, 0.65, 2.25);
       // 4-tap near-field CoC dilation lets defocused foreground bokeh feather gently across in-focus background edges.
       var nearMaxCoc = 0.0;
       if (!useBgForDof) {
@@ -2078,15 +2143,15 @@ fn sampleScene(
         let p1 = decodeDepthZInvDims(depthTex, mirrorClampUv(dofBaseUv + vec2f(-probeR.x, -probeR.y * 0.35)), depthDims, dp);
         let p2 = decodeDepthZInvDims(depthTex, mirrorClampUv(dofBaseUv + vec2f(-probeR.x * 0.35,  probeR.y)), depthDims, dp);
         let p3 = decodeDepthZInvDims(depthTex, mirrorClampUv(dofBaseUv + vec2f( probeR.x * 0.35, -probeR.y)), depthDims, dp);
-        let c0 = opticalCocCurve(abs(p0.y - invF), focalDeadzone, invSpread) * cocScale * smoothstep(zCenter * 0.94, zCenter * 0.80, p0.x);
-        let c1 = opticalCocCurve(abs(p1.y - invF), focalDeadzone, invSpread) * cocScale * smoothstep(zCenter * 0.94, zCenter * 0.80, p1.x);
-        let c2 = opticalCocCurve(abs(p2.y - invF), focalDeadzone, invSpread) * cocScale * smoothstep(zCenter * 0.94, zCenter * 0.80, p2.x);
-        let c3 = opticalCocCurve(abs(p3.y - invF), focalDeadzone, invSpread) * cocScale * smoothstep(zCenter * 0.94, zCenter * 0.80, p3.x);
+        let c0 = opticalCocCurve(abs(p0.y - invF), focalDeadzone, invSpread) * cocScale * invSmooth(zCenter * 0.80, zCenter * 0.94, p0.x);
+        let c1 = opticalCocCurve(abs(p1.y - invF), focalDeadzone, invSpread) * cocScale * invSmooth(zCenter * 0.80, zCenter * 0.94, p1.x);
+        let c2 = opticalCocCurve(abs(p2.y - invF), focalDeadzone, invSpread) * cocScale * invSmooth(zCenter * 0.80, zCenter * 0.94, p2.x);
+        let c3 = opticalCocCurve(abs(p3.y - invF), focalDeadzone, invSpread) * cocScale * invSmooth(zCenter * 0.80, zCenter * 0.94, p3.x);
         nearMaxCoc = max(max(c0, c1), max(c2, c3));
       }
-      let gatherCoc = max(coc, nearMaxCoc * 0.58);
-      if (gatherCoc >= 0.006) {
-        let dofRadius = pxStep * resScale * gatherCoc * mix(4.2, 5.8, blurAmt);
+      let gatherCoc = max(coc, nearMaxCoc * 0.65);
+      if (gatherCoc * resScale > 0.055) {
+        let dofRadius = pxStep * resScale * gatherCoc * 6.0;
         let ang = interleavedGradientNoise(uv * res) * 6.2831853;
         let cs = cos(ang);
         let sn = sin(ang);
@@ -2116,7 +2181,7 @@ fn sampleScene(
             tapZ = zInv.x;
             tapInvZ = zInv.y;
             tapCoc = opticalCocCurve(abs(tapInvZ - invF), focalDeadzone, invSpread) * cocScale;
-            let closerPre = smoothstep(zCenter * 0.94, zCenter * 0.80, tapZ);
+            let closerPre = invSmooth(zCenter * 0.80, zCenter * 0.94, tapZ);
             // Sample inpainted bgTex ONLY when a defocused background tap is occluded by a closer IN-FOCUS foreground object!
             let rawTapRgb = textureSampleLevel(tex, texSampler, sUv, 0.0).rgb;
             let wantCleanBg = bgCleanGate * closerPre * (1.0 - smoothstep(0.04, 0.28, tapCoc));
@@ -2131,7 +2196,7 @@ fn sampleScene(
           let tapLuma = dot(tapRgb, vec3f(0.299, 0.587, 0.114));
           let bokehBoost = 1.0 + smoothstep(0.80, 0.99, tapLuma) * gatherCoc * 0.28;
           // Continuous depth-respecting bleed rejection + translucent foreground bokeh spill:
-          let closerAmt = smoothstep(zCenter * 0.96, zCenter * 0.82, tapZ);
+          let closerAmt = invSmooth(zCenter * 0.82, zCenter * 0.96, tapZ);
           let fartherAmt = smoothstep(zCenter * 1.04, zCenter * 1.20, tapZ);
           let baseDepthW = 0.015 + 0.985 * max(coc, tapCoc);
           let closerW = mix(max(0.02, tapCoc * smoothstep(0.04, 0.22, tapCoc)), baseDepthW, sharpFgOcc);
@@ -2141,27 +2206,33 @@ fn sampleScene(
           dofSum += srgbToLinear(tapRgb) * w;
           dofWeight += w;
         }
-        let dofMix = smoothstep(0.01, 0.72, gatherCoc) * 0.84;
+        // The aperture controls blur radius. Retaining a sharp copy at
+        // large radii creates double edges and crunchy background texture.
+        let dofMix = max(smoothstep(0.055, 0.32, coc * resScale),
+                         0.48 * smoothstep(0.15, 0.75, nearMaxCoc));
         rgb = linearToSrgb(mix(centerAcc, dofSum / dofWeight, dofMix));
-        ranBlur = true;
       }
     }
 
-    if (!ranBlur && camBlur > 0.001 && !opticalDof) {
-      let maxRadius = pxStep * (9.5 + camBlur * 16.0);
-      var bSum = vec3f(0.0);
-      for (var i: i32 = 0; i < 4; i++) {
-        let sUv = mirrorClampUv(dofBaseUv + VOGEL8[i * 2] * maxRadius);
-        var bTap: vec3f;
-        if (useBgForDof) {
-          let bgTap = textureSampleLevel(bgTex, texSampler, sUv, 0.0);
-          bTap = select(textureSampleLevel(tex, texSampler, sUv, 0.0).rgb, bgTap.rgb, bgTap.a > 0.006);
-        } else {
-          bTap = textureSampleLevel(tex, texSampler, sUv, 0.0).rgb;
-        }
-        bSum += srgbToLinear(bTap);
+    if (!opticalDof) {
+      // No depth map: use a centered, softly weighted aperture with a
+      // continuous radius. Paired samples keep the centroid fixed.
+      let radius = pxStep * resScale * (6.0 * clamp(camBlur, 0.0, 1.0));
+      let angle = interleavedGradientNoise(uv * res) * 3.14159265;
+      let axis = vec2f(cos(angle), sin(angle));
+      let rotation = mat2x2f(axis, vec2f(-axis.y, axis.x));
+      var bSum = srgbToLinear(rgb);
+      var total = 1.0;
+      for (var i: i32 = 0; i < 16; i++) {
+        let tap = VOGEL16[i];
+        let offset = (rotation * tap) * radius;
+        let w = 1.0 - 0.84 * dot(tap, tap);
+        let a = textureSampleLevel(tex, texSampler, mirrorClampUv(tuv + offset), 0.0).rgb;
+        let b = textureSampleLevel(tex, texSampler, mirrorClampUv(tuv - offset), 0.0).rgb;
+        bSum += (srgbToLinear(a) + srgbToLinear(b)) * w;
+        total += 2.0 * w;
       }
-      rgb = linearToSrgb(mix(srgbToLinear(rgb), bSum * 0.25, clamp(camBlur * 0.80, 0.0, 0.80)));
+      rgb = linearToSrgb(bSum / total);
     }
   }
 
@@ -2177,6 +2248,198 @@ fn sampleScene(
 `;
 
 const WGSL_LAYER_RENDERER = /* wgsl */ `
+// Only the slowly varying, warped density fields run at half width and
+// height. Scattering, visibility, masks, refraction and lights stay full size.
+fn volumeNoise(atmo: u32, midAuv: vec2f, farAuv: vec2f, t: f32) -> vec2f {
+  if (atmo == 3u) {
+    let curl = atmosphereFlow(midAuv * 1.6 + vec2f(t * 0.035, 1.7 - t * 0.028)) * 0.12;
+    let n1 = fbm((midAuv + curl) * 2.1 + vec2f(t * 0.068, sin(t * 0.12) * 0.045));
+    let n2 = fbm3((farAuv - curl * 0.45) * 3.3 + vec2f(-t * 0.044, 2.4 + cos(t * 0.09) * 0.04)) * 1.0714;
+    return vec2f(n1, n2);
+  }
+  let warp1 = atmosphereFlow(midAuv * 2.1 + vec2f(4.1, t * 0.14)) * 0.19;
+  let warp2 = atmosphereFlow(farAuv * 3.0 + vec2f(2.7, t * 0.10)) * 0.125;
+  let s1 = fbm((midAuv + warp1) * 2.5 + vec2f(sin(t * 0.24) * 0.16, t * 0.19));
+  let s2 = fbm3((farAuv + warp2) * 4.2 + vec2f(-t * 0.08, t * 0.27)) * 1.0714;
+  return vec2f(s1, s2);
+}
+
+@fragment
+fn fsVolume(in: VSOut) -> @location(0) vec4f {
+  let res = u.timeParams.xy;
+  let dp = frontDepthParams();
+  let aspect = res.x / res.y;
+  let px = unpackParallaxAt(frontBgTex, in.uv * res, in.uv, dp);
+  let useD = dp.hasDepth > 0.5 && dp.depthStrength > 0.01 && px.inside > 0.5;
+  let strata = computeDepthStrata(dp, u.layerParams.y, u.layerParams.z, px.zScene, useD);
+  let orbit = u.camera3dParams.xy;
+  let phase = u.airControl.y;
+  let jitter = fract(vec2f(0.754878, 0.569840) * phase + 0.5) - 0.5;
+  let world = cameraUv(in.uv + jitter / res, u.cam, u.camExtra.x, aspect, dp, orbit);
+  let mid = planeParallaxUv(world, u.cam, strata.z2, dp, orbit) * vec2f(aspect, 1.0);
+  let far = planeParallaxUv(world, u.cam, strata.z3, dp, orbit) * vec2f(aspect, 1.0);
+  let field = volumeNoise(u.effectIds.x, mid, far, max(0.0, u.timeParams.z));
+  return vec4f(field, select(0.0, px.zScene, useD), px.inside);
+}
+
+// Binding 5 is free during a layer pass. Reject neighbors across silhouettes
+// and evaluate locally if a thin feature falls between all four samples.
+fn volumeField(atmo: u32, mid: vec2f, far: vec2f, uv: vec2f, t: f32, z: f32, useD: bool) -> vec2f {
+  if (u.transitionParams.w > 0.5) {
+    if (!useD) { return textureSampleLevel(frontDepthTex, texSampler, uv, 0.0).xy; }
+    let dims = vec2i(textureDimensions(frontDepthTex));
+    let point = uv * vec2f(dims) - 0.5;
+    let base = vec2i(floor(point));
+    let f = fract(point);
+    var total = 0.0;
+    var sum = vec2f(0.0);
+    for (var i = 0; i < 4; i++) {
+      let offset = vec2i(i % 2, i / 2);
+      let tap = textureLoad(frontDepthTex, clamp(base + offset, vec2i(0), dims - 1), 0);
+      let spatial = mix(1.0 - f, f, vec2f(offset));
+      let w = spatial.x * spatial.y * tap.w * invSmooth(0.04, 0.20, abs(tap.z - z) / max(0.1, z));
+      total += w;
+      sum += tap.xy * w;
+    }
+    if (total > 0.01) { return sum / total; }
+  }
+  return volumeNoise(atmo, mid, far, t);
+}
+
+// Light intercepted by airborne material. Use the same tracked anchors,
+// motion curves and cue clock as the direct light on scene surfaces.
+fn airRadiance(uv: vec2f, world: vec2f, aspect: f32, z: f32, dp: DepthParams, useD: bool) -> vec3f {
+  let t = u.timeParams.z;
+  let seed = u.mixParams.y;
+  let metric = vec2f(aspect, 1.0);
+  var energy = vec3f(0.0);
+  for (var i = 0; i < 2; i++) {
+    let source = u.airLights[i * 2];
+    let kind = i32(source.w);
+    if (kind == 0) { break; }
+    let color = u.airLights[i * 2 + 1];
+    let style = i32(color.w);
+    let dyn = evalLightDynamics(t, u.lightStyleParams.z, seed, u.lightningParams.x, style % 16);
+    var power = dyn.z;
+    var origin = dp.warmAnchor.xy;
+    var reach = 0.54;
+    if (kind == 1) {
+      let bolt = lightningEnvelope(t, seed, u.lightningParams.x);
+      power = bolt.x * 4.0;
+      origin = vec2f(bolt.y, 0.16);
+      reach = 1.55;
+    } else if (kind == 2) {
+      power = pow(max(0.0, 1.0 - u.cueParams.x / 0.45), 1.35);
+      origin = vec2f(0.5);
+      reach = 1.45;
+    } else if (kind == 3 || kind == 5) {
+      let flicker = kind == 5;
+      origin = select(vec2f(0.5 + sin(t * 0.22) * 0.05, 0.42 + cos(t * 0.18) * 0.035),
+        vec2f(0.5 + sin(t * 5.3) * 0.018, 0.62 + cos(t * 7.1) * 0.01), flicker);
+      if (useD) { origin = mix(origin, dp.warmAnchor.xy, dp.warmAnchor.w * dp.depthStrength); }
+      if (flicker) { power *= 0.72 + 0.22 * sin(t * 6.7) + 0.12 * sin(t * 11.3 + 1.4); }
+    } else if (kind == 12) {
+      origin = dp.skyDir;
+      reach = 1.55;
+      power *= 0.58;
+    } else {
+      origin = select(vec2f(0.5, 0.44), dp.subjectUv, useD);
+      if (kind == 11 && useD) {
+        origin = mix(dp.subjectUv, dp.warmAnchor.xy, clamp(dp.warmAnchor.w, 0.15, 1.0));
+      }
+    }
+    origin = select(origin, source.xy, source.x >= 0.0) + dyn.xy;
+    let delta = (world - origin) * metric;
+    var falloff = invSmooth(0.0, reach, length(delta));
+    if (kind == 10 || style / 16 == 2) {
+      let axis = vec2f(origin.x, -0.12);
+      let along = clamp((world.y - axis.y) / max(0.15, origin.y - axis.y), 0.0, 1.0);
+      let cone = invSmooth(0.01, 0.045 + 0.26 * along, abs(delta.x)) * invSmooth(0.0, 0.32, delta.y);
+      falloff = max(falloff * 0.55, cone);
+    }
+    if (useD && source.z > 0.05) {
+      falloff *= smoothstep(0.44, 1.02, z / source.z);
+    }
+    energy += color.rgb * (falloff * power);
+  }
+  if (u.airControl.z > 0.0) {
+    let d = (uv - u.pointerParams.xy) * metric;
+    var pool = invSmooth(0.0, 0.46, length(d));
+    if (u.airControl.w > 0.5) {
+      let cone = invSmooth(0.0, 0.035 + 0.21 * uv.y, abs(d.x)) * invSmooth(0.0, 0.16, d.y);
+      pool = max(pool, cone);
+    }
+    energy += vec3f(1.0, 0.90, 0.72) * (pool * u.airControl.z);
+  }
+  return min(energy, vec3f(1.8));
+}
+
+fn volumeOver(
+  atmo: u32, screenUv: vec2f, worldUv: vec2f, aspect: f32, t: f32,
+  dp: DepthParams, zScene: f32, useD: bool, skyEff: f32, strata: DepthStrata,
+  cam: vec4f, orbit: vec2f, layerAnchor: vec4f
+) -> vec4f {
+  let zMid = strata.z2;
+  let zFar = strata.z3;
+  let zTest = strata.zTest;
+  let ds = dp.depthStrength;
+  let mid = planeParallaxUv(worldUv, cam, zMid, dp, orbit) * vec2f(aspect, 1.0);
+  let far = planeParallaxUv(worldUv, cam, zFar, dp, orbit) * vec2f(aspect, 1.0);
+  let field = volumeField(atmo, mid, far, screenUv, t, zScene, useD);
+  var over = vec4f(0.0);
+  if (atmo == 3u) {
+    let n1 = field.x;
+    let n2 = field.y;
+    let fogMask = smoothstep(0.20, 0.95, worldUv.y);
+    let legacyDensity = smoothstep(0.30, 0.82, n1 * 0.62 + n2 * 0.38) * fogMask * 0.42;
+    var density = legacyDensity;
+    var fogCol = vec3f(0.84, 0.90, 0.93);
+    if (useD) {
+      let zStart = strata.zFloor;
+      let depthSpan = max(2.0, dp.zP90 - zStart);
+      let beer = 1.0 - exp(-2.40 * max(0.0, zTest - zStart) / depthSpan);
+      let skyAtten = mix(1.0, 0.24, smoothstep(0.35, 0.90, skyEff));
+      let heightHug = 0.28 + 0.72 * smoothstep(0.08, 0.92, worldUv.y);
+      let strataN = mix(n1, n2, smoothstep(zMid, zFar, zTest));
+      let volumetric = smoothstep(0.18, 0.76, strataN * 0.70 + n1 * 0.30) * heightHug * beer * skyAtten * 0.66;
+      density = mix(legacyDensity, volumetric, ds);
+      let warmNear = invSmooth(0.0, 0.65, length((worldUv - dp.warmAnchor.xy) * vec2f(aspect, 1.0))) * dp.warmAnchor.w;
+      let skyGlow = invSmooth(0.0, 0.95, length((worldUv - dp.skyDir) * vec2f(aspect, 1.0))) * (0.45 + 0.55 * beer);
+      fogCol = mix(vec3f(0.79, 0.87, 0.94), vec3f(0.96, 0.87, 0.74), clamp(warmNear * 0.48, 0.0, 0.48));
+      fogCol = mix(fogCol, vec3f(0.90, 0.94, 0.98), clamp(skyGlow * 0.25, 0.0, 0.25));
+    }
+    over = blendOver(over, fogCol, density);
+  } else {
+    let s1 = field.x;
+    let s2 = field.y;
+    let riseFade = smoothstep(0.0, 0.88, worldUv.y) * (0.68 + 0.32 * smoothstep(0.18, 0.95, worldUv.y));
+    let legacyDensity = smoothstep(0.36, 0.86, s1 * 0.62 + s2 * 0.38) * riseFade * 0.39;
+    var density = legacyDensity;
+    var smokeCol = mix(vec3f(0.40, 0.43, 0.48), vec3f(0.56, 0.59, 0.64), smoothstep(0.35, 0.82, s1));
+    if (useD) {
+      let zStart = max(0.3, strata.zFloor);
+      let beer = 1.0 - exp(-1.90 * max(0.0, zTest - zStart) / max(2.5, dp.zP90 - zStart));
+      let midPlume = exp(-abs(zTest - max(dp.subjectZ * 1.35, zStart + 0.8)) / max(1.5, dp.subjectZ)) * 0.36;
+      let vol = smoothstep(0.26, 0.82, s1 * 0.60 + s2 * 0.40) * riseFade * clamp(beer + midPlume, 0.0, 1.0) * 0.54;
+      density = mix(legacyDensity, vol, ds);
+      let warmAnchorUv = select(dp.warmAnchor.xy, layerAnchor.xy, layerAnchor.z > 0.5);
+      let warmStrength = select(dp.warmAnchor.w, 0.85, layerAnchor.z > 0.5);
+      let warmScatter = invSmooth(0.0, 0.58, length((worldUv - warmAnchorUv) * vec2f(aspect, 1.0))) * warmStrength;
+      let skyRim = invSmooth(0.0, 0.95, length((worldUv - dp.skyDir) * vec2f(aspect, 1.0))) * smoothstep(0.42, 0.82, s1 - s2 * 0.35 + 0.25);
+      smokeCol = mix(smokeCol, vec3f(0.82, 0.58, 0.38), clamp(warmScatter * 0.58, 0.0, 0.58));
+      smokeCol = mix(smokeCol, vec3f(0.72, 0.79, 0.88), clamp(skyRim * 0.28, 0.0, 0.28));
+    }
+    over = blendOver(over, smokeCol, density);
+  }
+  if (over.a > 0.001) {
+    let incident = airRadiance(screenUv, worldUv, aspect, zScene, dp, useD);
+    let scatter = 1.0 - exp(-2.2 * over.a);
+    let tint = mix(over.rgb, over.rgb * incident, clamp(max(incident.r, max(incident.g, incident.b)) * 0.52, 0.0, 0.75));
+    over = vec4f(tint + incident * (scatter * 0.20), over.a);
+  }
+  return over;
+}
+
 // Render one shot's procedural atmosphere + lighting layer into separate occlusion-over and emissive-screen components.
 // Reuses cachedPx when provided and computes surface normals at most once even when both atmosphere and lighting need them.
 fn renderLayer(
@@ -2202,7 +2465,8 @@ fn renderLayer(
   hasMask: bool,
   hasSceneSeg: bool,
   cachedPx: ParallaxSample,
-  camOrbit: vec2f
+  camOrbit: vec2f,
+  camBlur: f32
 ) -> LayerOut {
   let aspect = res.x / max(1.0, res.y);
   let worldUv = cameraUv(screenUv, cam, angleRad, aspect, dp, camOrbit);
@@ -2245,11 +2509,12 @@ fn renderLayer(
   let useD = ds > 0.01 && dInside > 0.5;
   var surf = SurfaceInfo(zScene, zScene, skyScene, 0.0, 0.0, 0.0, 0.0, 0.0);
   if (needDepth) {
-    surf = resolveSurfaceInfo(depthTex, dTuv, zScene, skyScene, dp, useD, maskMode, hasMask, hasSceneSeg && dInside > 0.5, atmo == 1u);
+    surf = resolveSurfaceInfo(depthTex, dTuv, zScene, skyScene, dp, useD, maskMode, hasMask,
+      hasSceneSeg && dInside > 0.5, atmo == 1u || atmo == 2u, windSlope(t, shotSeed));
   }
   let zOcc = surf.zOcc;
   let skyEff = surf.sky;
-  let ign = interleavedGradientNoise(screenUv * res);
+  let ign = fract(interleavedGradientNoise(screenUv * res) + u.airControl.y * 0.618034);
 
   // Lazy precomputed normal+AO cache, virtual 3D eye vector, & rain wetness gloss shared between atmosphere and lighting passes.
   var normalCached = vec3f(0.0, 0.0, -1.0);
@@ -2271,10 +2536,10 @@ fn renderLayer(
     let uvMid1 = planeParallaxUv(worldUv, cam, zMid1, dp, camOrbit);
     let uvMid = planeParallaxUv(worldUv, cam, zMid, dp, camOrbit);
     let uvFar = planeParallaxUv(worldUv, cam, zFar, dp, camOrbit);
-    let bokehNear = planeBokehScale(zNear, dp);
-    let bokehMid1 = planeBokehScale(zMid1, dp);
-    let bokehMid = planeBokehScale(zMid, dp);
-    let bokehFar = planeBokehScale(zFar, dp);
+    let bokehNear = planeBokehScale(zNear, dp, camBlur);
+    let bokehMid1 = planeBokehScale(zMid1, dp, camBlur);
+    let bokehMid = planeBokehScale(zMid, dp, camBlur);
+    let bokehFar = planeBokehScale(zFar, dp, camBlur);
 
     if (atmo == 1u) { // True 3D spatial rain: sparse foreground air -> dense depth/SAM-occluded midground & far curtains + 3D world-space floor puddles + character top-contour spray + wet vertical walls
     let p0 = pointerParticleWarp(uvNear, aspect, 0.024);
@@ -2315,7 +2580,8 @@ fn renderLayer(
     for (var k: i32 = 0; k < 4; k++) {
       let rp = rParams[k];
       let sc = vec2f(rScales[k].x * aspect, rScales[k].y);
-      rainSum += rainLayerDepth(rUvs[k], t, sc, rp.x, rp.y, rp.z, rBokeh[k], rZMin[k], rZMax[k], zTest, dp, useD) * rp.w;
+      let exposed = 1.0 - surf.sheltered * (0.18 + 0.26 * f32(k));
+      rainSum += rainLayerDepth(rUvs[k], res, t, sc, rp.x, rp.y, rp.z, rBokeh[k], rZMin[k], rZMax[k], zTest, dp, useD) * rp.w * exposed;
     }
     let rainA = clamp(rainSum, 0.0, 0.72);
     // Raindrops catch practical warm lights (lamps/lanterns) and storm sky direction.
@@ -2362,16 +2628,20 @@ fn renderLayer(
         let vistaFade = 1.0 - smoothstep(7.0, 14.0, dp.zP25);
         if (floorMask > 0.01 && vistaFade > 0.01 && distFade > 0.02) {
           floorSplash = rainFloorSplash3D(pos3D.xz, t, zOcc, dp) * floorMask * splashAngleFade * vistaFade * distFade * ds;
-          wetFloorSheen = floorMask * (0.04 + 0.10 * fresnel + 0.08 * warmRainCatch) * distFade * ds * vistaFade;
+          // Analytic buildup is stable across seeks and independent of FPS.
+          let pooling = (1.0 - exp(-t * 0.32)) * noise2(pos3D.xz * 1.35 + shotSeed);
+          wetFloorSheen = floorMask * (0.04 + 0.10 * fresnel + 0.08 * warmRainCatch + 0.14 * pooling) * distFade * ds * vistaFade;
           // Dampen exposed wet ground slightly to add realistic wet-surface contrast under specular ripples.
-          ambient *= mix(vec3f(1.0), vec3f(0.94, 0.95, 0.98), floorMask * distFade * ds * 0.22);
+          ambient *= mix(vec3f(1.0), vec3f(0.88, 0.91, 0.96), floorMask * distFade * ds * (0.12 + pooling * 0.70));
         }
         // 2) Characters & foreground solid objects: wet-shoulder rim glint + crown/shoulder impact spray (NO flat floor puddles!).
         let charTop = upFacing * surf.charCov * shelterFactor;
-        charTopSplash = rainEdgeSplash(dTuv, aspect, t * 1.1) * charTop * distFade * ds;
+        if (charTop > 0.0) {
+          charTopSplash = rainEdgeSplash(dTuv, aspect, t * 1.1) * charTop * distFade * ds;
+        }
         charRimGlint = fresnel * (0.25 + 0.75 * clamp(-normalCached.y + 0.45, 0.0, 1.0)) * max(surf.solidCov, upFacing * 0.65) * notSky * openSuppress * 0.13 * distFade * ds;
         // 3) Vertical & sloped architectural walls: tangent-plane gravity-aligned damp runnels with droplet beads.
-        let wallDistFade = (1.0 - smoothstep(max(4.5, dp.subjectZ * 1.15), min(11.0, max(7.5, dp.subjectZ * 1.85)), zOcc)) * vistaFade;
+        let wallDistFade = invSmooth(clamp(dp.subjectZ * 1.15, 4.5, 9.0), clamp(dp.subjectZ * 1.85, 7.5, 11.0), zOcc) * vistaFade;
         if (vertMask > 0.02 && wallDistFade > 0.01) {
           wallRunnel = rainWallRunnels3D(pos3D, normalCached, t, dp) * vertMask * wallDistFade * distFade * ds * 0.11;
         }
@@ -2379,7 +2649,10 @@ fn renderLayer(
         wetGloss = clamp((floorMask * 0.92 + charTop * 0.78 + vertMask * 0.36 + surf.topEdge * 0.50) * distFade * ds, 0.0, 1.0);
       }
       // 4) Top silhouette contours (heads, shoulders, umbrellas, roof eaves, awnings): bouncing impact spray.
-      let contourSplash = rainEdgeSplash(dTuv, aspect, t) * surf.topEdge * distFade * openSuppress * select(0.75, ds, useD);
+      var contourSplash = 0.0;
+      if (surf.topEdge > 0.0) {
+        contourSplash = rainEdgeSplash(dTuv, aspect, t) * surf.topEdge * distFade * openSuppress * select(0.75, ds, useD);
+      }
       let impactCol = mix(vec3f(0.84, 0.92, 1.0), rainCol, 0.48);
       let impactAmt = clamp(floorSplash * 0.36 + wetFloorSheen + contourSplash * 0.40 + charTopSplash * 0.36 + charRimGlint + wallRunnel, 0.0, 0.48);
       scr = addScreen(scr, impactCol, impactAmt);
@@ -2402,8 +2675,8 @@ fn renderLayer(
       vec4f(23.0, 0.09, 0.28, 0.38)
     );
     var sShape = array<vec4f, 4>(
-      vec4f(0.19, 2.55 + 0.55 * (bokehNear - 1.0), 0.56, 0.44),
-      vec4f(0.15, 2.25, 0.42, 0.68),
+      vec4f(0.15, 2.55 + 0.55 * (bokehNear - 1.0), 0.56, 0.36),
+      vec4f(0.12, 2.25, 0.42, 0.60),
       vec4f(0.12, 2.10, 0.38, 0.52),
       vec4f(0.095, 1.95, 0.36, 0.36)
     );
@@ -2411,12 +2684,14 @@ fn renderLayer(
     var sZMin = array<f32, 4>(zNear * 0.78, zNear * 1.05, zMid1, zMid);
     var sZMax = array<f32, 4>(zNear * 1.18, zMid1, zMid, zFar * 1.15);
     var snowSum = 0.0;
+    let gust = windSlope(t, shotSeed);
     for (var k: i32 = 0; k < 4; k++) {
       let gs = sGridSpd[k];
       let sh = sShape[k];
       let bk = sBokeh[k];
-      let dotS = particleDotsDepth(sUvs[k], aspect, t, gs.x * ps, gs.y * spdScale, gs.z * spdScale, gs.w, sh.x * bk, sh.y, sh.z, 0.14, bk, sZMin[k], sZMax[k], zTest, dp, useD);
-      snowSum += dotS.x * sh.w;
+      let drift = vec2f((gust - 0.24) * (0.28 + uvNear.y * 0.45) / aspect, 0.0);
+      let dotS = particleDotsDepth(sUvs[k] + drift, aspect, t, gs.x * ps, -gs.y * spdScale, gs.z * spdScale, gs.w, sh.x * bk, sh.y, sh.z, 0.14, bk, sZMin[k], sZMax[k], zTest, dp, useD);
+      snowSum += dotS.x * sh.w * (1.0 - surf.sheltered * (0.18 + 0.26 * f32(k)));
     }
     let snowA = clamp(snowSum, 0.0, 0.92);
     var snowCol = vec3f(0.94, 0.97, 1.0);
@@ -2425,36 +2700,24 @@ fn renderLayer(
       snowCol = mix(snowCol, vec3f(1.0, 0.95, 0.88), clamp(warmFlake * 0.45, 0.0, 0.40));
       let frostHaze = (1.0 - exp(-1.15 * max(0.0, zTest - zMid1) / max(3.0, zFar - zMid1))) * (1.0 - skyEff * 0.72) * 0.11 * ds;
       over = blendOver(over, vec3f(0.84, 0.90, 0.97), clamp(frostHaze, 0.0, 0.16));
+      if (maskMode != 1.0 && skyEff < 0.8 && surf.charCov < 0.5) {
+        let normalAo = sampleNormalAo(normalAoTex, dTuv);
+        normalCached = normalAo.xyz;
+        aoCached = normalAo.w;
+        hasNormal = true;
+        let shelf = smoothstep(0.46, 0.86, -normalCached.y);
+        // Distant normals become unreliable where the ground meets the horizon.
+        let rangeFade = invSmooth(max(4.0, dp.zP50), max(8.0, dp.zP50 * 1.8), zOcc);
+        let exposed = (1.0 - surf.sheltered) * (1.0 - surf.openCov) *
+          invSmooth(0.2, 0.8, skyEff) * invSmooth(0.1, 0.5, surf.charCov) * rangeFade;
+        let settled = (1.0 - exp(-0.19 * t)) * max(shelf, surf.topEdge * 0.48);
+        let cover = settled * exposed * (0.55 + 0.45 * noise2(dTuv * vec2f(62.0, 42.0) + shotSeed));
+        over = blendOver(over, snowCol, cover * ds * 0.36);
+      }
     }
     over = blendOver(over, snowCol, snowA);
-  } else if (atmo == 3u) { // Multi-strata 3D curl-warped Beer-Lambert volumetric fog + SAM-snapped edges + dual light scattering
-    let midAuv = vec2f(uvMid.x * aspect, uvMid.y);
-    let farAuv = vec2f(uvFar.x * aspect, uvFar.y);
-    let curl = vec2f(
-      fbm2(midAuv * 1.6 + vec2f(t * 0.035, 1.7)) - 0.47,
-      fbm2(midAuv * 1.6 + vec2f(5.3, -t * 0.028)) - 0.47
-    ) * 0.24;
-    let n1 = fbm((midAuv + curl) * 2.1 + vec2f(t * 0.068, sin(t * 0.12) * 0.045));
-    let n2 = fbm3((farAuv - curl * 0.45) * 3.3 + vec2f(-t * 0.044, 2.4 + cos(t * 0.09) * 0.04)) * 1.0714;
-    let fogMask = smoothstep(0.20, 0.95, worldUv.y);
-    let legacyDensity = smoothstep(0.30, 0.82, n1 * 0.62 + n2 * 0.38) * fogMask * 0.42;
-    var density = legacyDensity;
-    var fogCol = vec3f(0.84, 0.90, 0.93);
-    if (useD) {
-      let zStart = strata.zFloor;
-      let depthSpan = max(2.0, dp.zP90 - zStart);
-      let beer = 1.0 - exp(-2.40 * max(0.0, zTest - zStart) / depthSpan);
-      let skyAtten = mix(1.0, 0.24, smoothstep(0.35, 0.90, skyEff));
-      let heightHug = 0.28 + 0.72 * smoothstep(0.08, 0.92, worldUv.y);
-      let strataN = mix(n1, n2, smoothstep(zMid, zFar, zTest));
-      let volumetric = smoothstep(0.18, 0.76, strataN * 0.70 + n1 * 0.30) * heightHug * beer * skyAtten * 0.66;
-      density = mix(legacyDensity, volumetric, ds);
-      let warmNear = invSmooth(0.0, 0.65, length((worldUv - dp.warmAnchor.xy) * vec2f(aspect, 1.0))) * dp.warmAnchor.w;
-      let skyGlow = invSmooth(0.0, 0.95, length((worldUv - dp.skyDir) * vec2f(aspect, 1.0))) * (0.45 + 0.55 * beer);
-      fogCol = mix(vec3f(0.79, 0.87, 0.94), vec3f(0.96, 0.87, 0.74), clamp(warmNear * 0.48, 0.0, 0.48));
-      fogCol = mix(fogCol, vec3f(0.90, 0.94, 0.98), clamp(skyGlow * 0.25, 0.0, 0.25));
-    }
-    over = blendOver(over, fogCol, density);
+  } else if (atmo == 3u || atmo == 7u) {
+    over = volumeOver(atmo, screenUv, worldUv, aspect, t, dp, zScene, useD, skyEff, strata, cam, camOrbit, layerAnchor);
   } else if (atmo == 4u) { // 3-strata per-mote depth & SAM-occluded floating dust with specular twinkle & key-light illumination
     let p0 = pointerParticleWarp(uvNear, aspect, 0.028);
     let p1 = pointerParticleWarp(uvMid1, aspect, 0.016);
@@ -2494,18 +2757,25 @@ fn renderLayer(
     }
     let emberGlow = smoothstep(0.66, 1.0, worldUv.y) * (0.045 + 0.02 * sin(t * 5.4)) * select(1.0, particleVis(zTest, zMid, dp) * 0.6 + 0.4, useD);
     scr = addScreen(scr, vec3f(1.0, 0.44, 0.12), emberGlow);
-  } else if (atmo == 6u) { // 16-step IGN-jittered depth + SAM-occluded volumetric sunbeams + sunlit dust motes
+  } else if (atmo == 6u) { // Adaptive IGN-jittered depth + SAM-occluded volumetric sunbeams + sunlit dust motes
     let autoOrigin = select(vec2f(0.24, 0.05), dp.skyDir, useD);
     let skyOrigin = select(autoOrigin, layerAnchor.xy, layerAnchor.z > 0.5);
     let sunPos = vec2f(skyOrigin.x * aspect, skyOrigin.y - select(0.10, 0.04, layerAnchor.z > 0.5));
     let delta = wAuv - sunPos;
     let dist = length(delta);
-    let angle = atan2(delta.y, delta.x);
-    let r1 = fbm3(vec2f(angle * 7.5 + sin(t * 0.16) * 0.22, dist * 1.15 - t * 0.04));
-    let r2 = fbm2(vec2f(angle * 14.5 - t * 0.06, dist * 1.9 - t * 0.05));
-    let phase = 0.50 + 0.50 * pow(invSmooth(0.0, 1.25, dist / max(0.8, aspect * 0.85)), 1.35);
-    let cone = smoothstep(0.06, 0.48, max(0.24, sin(angle))) * invSmooth(0.04, 1.88, dist / max(1.0, aspect * 0.85));
-    let baseShafts = (smoothstep(0.32, 0.78, r1) * 0.72 + smoothstep(0.34, 0.72, r2) * 0.36) * cone * phase;
+    // Place the angular wrap above the source, outside the downward cone.
+    // Fade unresolved spokes into the glow within a few pixels of the origin.
+    let radiusPx = dist * res.y;
+    let cone = smoothstep(-0.25, 0.48, delta.y / max(dist, 0.00001))
+      * invSmooth(0.04, 1.88, dist / max(1.0, aspect * 0.85)) * smoothstep(2.0, 14.0, radiusPx);
+    var baseShafts = 0.0;
+    if (cone > 0.0) {
+      let angle = 1.57079633 - atan2(delta.x, delta.y);
+      let r1 = fbm3(vec2f(angle * 7.5 + sin(t * 0.16) * 0.22, dist * 1.15 - t * 0.04));
+      let r2 = fbm2(vec2f(angle * 14.5 - t * 0.06, dist * 1.9 - t * 0.05));
+      let phase = 0.50 + 0.50 * pow(invSmooth(0.0, 1.25, dist / max(0.8, aspect * 0.85)), 1.35);
+      baseShafts = (smoothstep(0.32, 0.78, r1) * 0.72 + smoothstep(0.34, 0.72, r2) * 0.36) * cone * phase;
+    }
     var shafts = baseShafts;
     var rayTrans = 1.0;
     if (useD && baseShafts > 0.002) {
@@ -2516,8 +2786,13 @@ fn renderLayer(
       let skyThresh = max(max(zFarMid * 0.92, dp.subjectZ * 1.22), select(0.0, maskRefZ * 1.05, maskMode >= 2.5));
       let samCastShadow = hasMask && maskMode >= 1.5;
       let sceneSegCastShadow = hasSceneSeg && dInside > 0.5;
-      for (var s: i32 = 1; s <= 16; s++) {
-        let frac = (f32(s) - 0.5 + ign * 0.85) * (1.0 / 16.5);
+      // Short rays cross fewer unique depth texels. Keep one stratified
+      // sample per interval, with the same jitter every frame.
+      let rayPixels = length((startTexUv - dTuv) * vec2f(dDims));
+      let steps = i32(clamp(ceil(rayPixels / 8.0), 6.0, 16.0));
+      let invSteps = 1.0 / f32(steps);
+      for (var s: i32 = 0; s < steps; s++) {
+        let frac = (f32(s) + 0.075 + ign * 0.85) * invSteps;
         let rayUv = mix(dTuv, startTexUv, frac);
         let rayTap = decodeDepthFastDims(depthTex, rayUv, dDims, dp);
         var passOpen = max(rayTap.y, smoothstep(skyThresh * 0.62, skyThresh * 1.12, rayTap.x));
@@ -2534,7 +2809,7 @@ fn renderLayer(
         }
         occAccum += passOpen;
       }
-      rayTrans = occAccum * (1.0 / 16.0);
+      rayTrans = occAccum * invSteps;
       let depthMix = smoothstep(strata.zFloor * 0.88, max(zFarMid, strata.zFloor + 1.5), zTest) * (0.28 + 0.72 * rayTrans);
       shafts = baseShafts * mix(1.0, depthMix, ds * 0.90);
     }
@@ -2547,31 +2822,6 @@ fn renderLayer(
     let sourceGlow = invSmooth(0.0, 0.92 * aspect, dist) * 0.14;
     let beamCol = mix(vec3f(1.0, 0.90, 0.68), vec3f(1.0, 0.96, 0.86), clamp(invSmooth(0.0, 0.65 * aspect, dist), 0.0, 1.0));
     scr = addScreen(scr, beamCol, clamp(shafts * 0.42 + sourceGlow + sunlitMotes, 0.0, 0.64));
-  } else if (atmo == 7u) { // Multi-strata curl-warped 3D parallax billowing smoke with SAM edges & directional lighting
-    let midAuv = vec2f(uvMid.x * aspect, uvMid.y);
-    let farAuv = vec2f(uvFar.x * aspect, uvFar.y);
-    let warp1 = vec2f(fbm2(midAuv * 2.1 + vec2f(0.0, t * 0.13)) - 0.47, fbm2(midAuv * 2.1 + vec2f(4.1, t * 0.15)) - 0.47) * 0.38;
-    let warp2 = vec2f(fbm2(farAuv * 3.0 + vec2f(2.7, t * 0.09)) - 0.47, fbm2(farAuv * 3.0 + vec2f(7.3, t * 0.11)) - 0.47) * 0.25;
-    let s1 = fbm((midAuv + warp1) * 2.5 + vec2f(sin(t * 0.24) * 0.16, t * 0.19));
-    let s2 = fbm3((farAuv + warp2) * 4.2 + vec2f(-t * 0.08, t * 0.27)) * 1.0714;
-    let riseFade = smoothstep(0.0, 0.88, worldUv.y) * (0.68 + 0.32 * smoothstep(0.18, 0.95, worldUv.y));
-    let legacyDensity = smoothstep(0.36, 0.86, s1 * 0.62 + s2 * 0.38) * riseFade * 0.39;
-    var density = legacyDensity;
-    var smokeCol = mix(vec3f(0.40, 0.43, 0.48), vec3f(0.56, 0.59, 0.64), smoothstep(0.35, 0.82, s1));
-    if (useD) {
-      let zStart = max(0.3, strata.zFloor);
-      let beer = 1.0 - exp(-1.90 * max(0.0, zTest - zStart) / max(2.5, dp.zP90 - zStart));
-      let midPlume = exp(-abs(zTest - max(dp.subjectZ * 1.35, zStart + 0.8)) / max(1.5, dp.subjectZ)) * 0.36;
-      let vol = smoothstep(0.26, 0.82, s1 * 0.60 + s2 * 0.40) * riseFade * clamp(beer + midPlume, 0.0, 1.0) * 0.54;
-      density = mix(legacyDensity, vol, ds);
-      let warmAnchorUv = select(dp.warmAnchor.xy, layerAnchor.xy, layerAnchor.z > 0.5);
-      let warmStrength = select(dp.warmAnchor.w, 0.85, layerAnchor.z > 0.5);
-      let warmScatter = invSmooth(0.0, 0.58, length((worldUv - warmAnchorUv) * vec2f(aspect, 1.0))) * warmStrength;
-      let skyRim = invSmooth(0.0, 0.95, length((worldUv - dp.skyDir) * vec2f(aspect, 1.0))) * smoothstep(0.42, 0.82, s1 - s2 * 0.35 + 0.25);
-      smokeCol = mix(smokeCol, vec3f(0.82, 0.58, 0.38), clamp(warmScatter * 0.58, 0.0, 0.58));
-      smokeCol = mix(smokeCol, vec3f(0.72, 0.79, 0.88), clamp(skyRim * 0.28, 0.0, 0.28));
-    }
-    over = blendOver(over, smokeCol, density);
   } else if (atmo == 8u) { // 3-strata per-petal depth & SAM-occluded tumbling notched blossoms with 3D flip shading & DoF bokeh
     let pNearUv = pointerParticleWarp(uvNear, aspect, 0.036);
     let pMidUv = pointerParticleWarp(uvMid1, aspect, 0.020);
@@ -2643,7 +2893,8 @@ fn renderLayer(
       let perspV = 1.0 / (dy + 0.055);
       let waveA = sin(perspV * 14.5 - t * 2.35 + fbm2(vec2f(wAuv.x * 5.2 + t * 0.24, perspV * 0.55)) * 4.2);
       let waveB = sin(perspV * 27.0 + t * 1.85 + wAuv.x * 11.0);
-      let crest = smoothstep(0.52, 0.96, waveA * 0.65 + waveB * 0.35);
+      let waves = waterWaveGain(perspV, res.y);
+      let crest = smoothstep(0.52, 0.96, waveA * waves.x * 0.65 + waveB * waves.y * 0.35);
       var planeGate = select(smoothstep(-0.01, 0.045, rawDy), 1.0, isInsideMask);
       if (useD && !isInsideMask) {
         let nAo = sampleNormalAo(normalAoTex, dTuv);
@@ -2666,6 +2917,15 @@ fn renderLayer(
     over = blendOver(over, vec3f(0.98, 0.91, 0.78), shimmerVeil);
     scr = addScreen(scr, vec3f(1.0, 0.88, 0.68), shimmerVeil * 0.55);
   }
+  }
+
+  // Illuminate the particle coverage before direct surface lighting so
+  // dark empty space stays dark and the same mask controls both terms.
+  if (atmo == 1u || atmo == 2u || atmo == 4u || atmo == 8u) {
+    let incident = airRadiance(screenUv, worldUv, aspect, zOcc, dp, useD);
+    let coverage = max(over.a, max(scr.r, max(scr.g, scr.b)));
+    scr += incident * (coverage * 0.66);
+    over = vec4f(over.rgb * (vec3f(1.0) + incident * 0.32), over.a);
   }
 
   // --- Lighting & Framing Pass ---
@@ -2848,13 +3108,13 @@ fn renderLayer(
     }
     over = blendOver(over, moonWashCol, clamp(strength * pulse, 0.0, 0.24));
   } else if (light == 6u) { // vignette: smooth cinema anamorphic lens falloff
-    let d = length((screenUv - 0.5) * vec2f(1.12, 1.0));
+    let center = mix(vec2f(0.5), clamp(dp.subjectUv, vec2f(0.20), vec2f(0.80)), 0.35 * ds);
+    let d = length((screenUv - center) * vec2f(1.12, 1.0));
     let vig = pow(smoothstep(0.30, 0.88, d), 1.35) * 0.52;
     ambient *= mix(vec3f(1.0), vec3f(0.42, 0.44, 0.50), vig);
     over = blendOver(over, vec3f(0.0), vig * 0.42);
   } else if (light == 7u && !hasBaseTex) { // film_grain overlay fallback
-    let frame = floor(t * 24.0);
-    let g = hash21(floor(screenUv * res * 0.5) + vec2f(frame * 13.7, frame * 7.3)) - 0.5;
+    let g = filmGrain(screenUv * res, t);
     let grainRgb = select(vec3f(0.0), vec3f(1.0), g > 0.0);
     over = blendOver(over, grainRgb, abs(g) * 0.14);
   } else if (light == 8u) { // dream_bloom: Pro-Mist film halation stronger in distant depth planes
@@ -2872,7 +3132,8 @@ fn renderLayer(
     }
     scr = addScreen(scr, dreamCol, dream);
   } else if (light == 9u) { // scanlines (screen-space)
-    let line = 0.5 - 0.5 * cos(screenUv.y * res.y * 3.14159);
+    // Pixel centers are half-integers. Sample a full cycle every three rows.
+    let line = 0.5 - 0.5 * cos((screenUv.y * res.y - 0.5) * 2.0943951);
     let bar = invSmooth(0.0, 0.08, abs(fract(screenUv.y - t * 0.08) - 0.5));
     let crtVig = smoothstep(0.42, 0.92, length((screenUv - 0.5) * vec2f(1.1, 1.05))) * 0.22;
     over = blendOver(over, vec3f(0.03, 0.07, 0.11), clamp(line * 0.16 + crtVig, 0.0, 0.45));
@@ -2906,11 +3167,10 @@ fn renderLayer(
       let spotTexUv = containUv(vec2f(swayX, 0.04), res, texSize).xy;
       let spotPos = unprojectPos(spotTexUv, max(0.35, targetZ * 0.88), texSize, dp.fPxNorm);
       let spotToLight = spotPos - pos;
-      let spotShadow = select(
-        1.0,
-        mix(1.0, sampleSoftShadow(depthTex, pos, n, spotToLight, texSize, dp, ign, segShadowReady, true), 0.86 * ds),
-        lit > 0.01 && skyEff < 0.94
-      );
+      var spotShadow = 1.0;
+      if (lit > 0.01 && skyEff < 0.94) {
+        spotShadow = mix(1.0, sampleSoftShadow(depthTex, pos, n, spotToLight, texSize, dp, ign, segShadowReady, true), 0.86 * ds);
+      }
       let spotWetSpec = select(0.0, pow(max(0.0, dot(n, normalize(normalize(spotToLight) + normalize(eyePos3D - pos)))), 42.0) * wetGloss * lit * spotShadow * 0.28, wetGloss > 0.01);
       rimCatch = pow(clamp(1.0 - abs(n.z), 0.0, 1.0), 2.2) * clamp(-n.y + 0.35, 0.0, 1.0) * zPool * lit * spotShadow + spotWetSpec;
       lit *= mix(1.0, (0.28 + 0.72 * zPool) * topCatch * spotShadow, ds * 0.90);
@@ -3282,7 +3542,7 @@ fn fsMain(in: VSOut) -> vec4f {
     );
     frontLayer = renderLayer(
       uv, res, t, cueT, lightCueT, atmo, light, u.cam, camAngle,
-      shotSeed, true, frontDepthTex, frontBgTex, frontNormalAoTex, frontTexSize, frontDp, u.layerAnchor, 0.0, 0.0, false, frontHasSceneSeg, frontRes.px, frontOrbit
+      shotSeed, true, frontDepthTex, frontBgTex, frontNormalAoTex, frontTexSize, frontDp, u.layerAnchor, 0.0, 0.0, false, frontHasSceneSeg, frontRes.px, frontOrbit, camBlur
     );
     let frontBaseLin = vec4f(srgbToLinear(frontRes.color.rgb), frontRes.color.a);
     let litFront = applyCursorLight(
@@ -3303,7 +3563,7 @@ fn fsMain(in: VSOut) -> vec4f {
     }
     frontLayer = renderLayer(
       uv, res, t, cueT, lightCueT, atmo, light, u.cam, camAngle,
-      shotSeed, hasBaseTex, backDepthTex, backBgTex, backNormalAoTex, frontTexSize, frontDp, u.layerAnchor, 0.0, 0.0, false, frontHasSceneSeg, basePx, frontOrbit
+      shotSeed, hasBaseTex, backDepthTex, backBgTex, backNormalAoTex, frontTexSize, frontDp, u.layerAnchor, 0.0, 0.0, false, frontHasSceneSeg, basePx, frontOrbit, camBlur
     );
     if (hasBaseTex) {
       let baseLin = vec4f(srgbToLinear(baseColor.rgb), baseColor.a);
@@ -3331,7 +3591,7 @@ fn fsMain(in: VSOut) -> vec4f {
     }
     let backLayer = renderLayer(
       uv, res, backT, backCueT, backLightCueT, backAtmo, backLight, u.backCam, backCamAngle,
-      backShotSeed, hasBaseTex, backDepthTex, backBgTex, backNormalAoTex, u.texSizes.xy, backDp, vec4f(0.0), 0.0, 0.0, false, false, backPx, backOrbit
+      backShotSeed, hasBaseTex, backDepthTex, backBgTex, backNormalAoTex, u.texSizes.xy, backDp, vec4f(0.0), 0.0, 0.0, false, false, backPx, backOrbit, backCamBlur
     );
     var backOut = flattenLayerOverlay(backLayer);
     if (isDissolveTex) {
@@ -3359,14 +3619,192 @@ fn fs(in: VSOut) -> @location(0) vec4f {
 // Entry 2 (Unified SAM Layer Pass 1): Base still with 3D parallax, camera shake CA, optical rack-focus + MRT parallax cache.
 @fragment
 fn fsBase(in: VSOut) -> BaseOut {
-  let dp = frontDepthParams();
+  var dp = frontDepthParams();
   let res = u.timeParams.xy;
   let t = max(0.0, u.timeParams.z);
+  let lens = u.transitionParams.z > 0.5;
+  if (lens) { dp.focusZ = 0.0; }
   let baseRes = sampleScene(
-    backTex, backDepthTex, backBgTex, u.texSizes.xy, in.uv, res, u.cam, u.camExtra.x, u.camExtra.y, u.cueParams.z,
+    backTex, backDepthTex, backBgTex, u.texSizes.xy, in.uv, res, u.cam, u.camExtra.x,
+    select(u.camExtra.y, 0.0, lens), select(u.cueParams.z, 0.0, lens),
     t, max(0.0, u.cueParams.x), u.lightningParams.x, 0u, 0u, u.mixParams.y, dp, false, false, u.camera3dParams.xy, true
   );
-  return BaseOut(vec4f(srgbToLinear(baseRes.color.rgb), baseRes.color.a), packParallaxData(baseRes.px, in.uv));
+  var alpha = baseRes.color.a;
+  if (lens) {
+    // The intermediate HDR alpha holds signed blur, negative in front of
+    // the focal plane. Keep the letterbox sentinel well outside [-1,1]
+    // so even a small bilinear contribution triggers a nearest lookup.
+    let z = max(baseRes.px.zScene, 0.1);
+    let lensParams = computeOpticalCoc(z, frontDepthParams(), u.camExtra.y);
+    let signedCoc = select(lensParams.x, -lensParams.x, 1.0 / z > lensParams.y);
+    alpha = select(256.0, clamp(signedCoc, -1.0, 1.0), alpha > 0.5);
+  }
+  return BaseOut(vec4f(srgbToLinear(baseRes.color.rgb), alpha), packParallaxData(baseRes.px, in.uv));
+}
+
+// Half of a two-ring aperture for previews. The mirrored taps complete
+// four samples on the inner disk and twelve on the outer annulus.
+const LENS_RING8 = array<vec2f, 8>(
+  vec2f(0.35, 0.0), vec2f(0.0, 0.35),
+  vec2f(0.763, 0.204), vec2f(0.559, 0.559), vec2f(0.204, 0.763),
+  vec2f(-0.204, 0.763), vec2f(-0.559, 0.559), vec2f(-0.763, 0.204)
+);
+
+// Resolve the lens in screen space after camera projection. Gather foreground
+// coverage separately so an out-of-focus shoulder can soften over the distance
+// without pulling a sharp face into the background blur.
+@fragment
+fn fsLens(in: VSOut) -> @location(0) vec4f {
+  let coord = vec2i(in.pos.xy);
+  let hi = vec2i(textureDimensions(backTex)) - 1;
+  let center = textureLoad(backTex, coord, 0);
+  if (center.a > 1.5) { return vec4f(0.0); }
+  let radius = 6.0 * clamp(max(u.timeParams.x, u.timeParams.y) / 960.0, 0.70, 2.25);
+  let centerR = abs(center.a) * radius;
+  var nearR = max(0.0, -center.a) * radius;
+  for (var i = 0; i < 8; i++) {
+    let offset = vec2i(round(VOGEL16[i * 2] * radius * 0.80));
+    let c = textureLoad(backTex, clamp(coord + offset, vec2i(0), hi), 0).a;
+    nearR = max(nearR, -c * radius);
+  }
+  let reach = max(centerR, nearR);
+  if (reach < 0.5) { return vec4f(center.rgb, 1.0); }
+  // Small apertures are already covered by the bilinear footprints.
+  // Increase rotation only when the gaps would show repeated highlights.
+  let angle = 0.35 + (hash21(in.pos.xy) - 0.5) * 3.14159265 * smoothstep(3.0, 7.0, reach);
+  let axis = vec2f(cos(angle), sin(angle));
+  let rot = mat2x2f(axis, vec2f(-axis.y, axis.x));
+  var farSum = vec3f(0.0);
+  var nearSum = vec3f(0.0);
+  var farWeight = 0.0;
+  var nearWeight = 0.0;
+  var coverage = 0.0;
+  var area = 0.0;
+  // Select once per output size, never per focus distance.
+  let small = max(u.timeParams.x, u.timeParams.y) <= 512.0;
+  let pairs = select(16, 8, small);
+  for (var i = 0; i < pairs; i++) {
+    var point = VOGEL16[i];
+    if (small) { point = LENS_RING8[i]; }
+    let delta = rot * point * reach;
+    let r = length(delta);
+    let aperture = invSmooth(reach - 0.7, reach + 0.7, r);
+    for (var side = -1; side <= 1; side += 2) {
+      let pos = in.pos.xy + delta * f32(side);
+      var tap = textureSampleLevel(backTex, texSampler, pos / u.timeParams.xy, 0.0);
+      // Avoid blending a letterbox sentinel or a sharp silhouette into
+      // a distant disk when a bilinear footprint crosses a depth cliff.
+      if (tap.a > 1.0 || abs(tap.a - center.a) > 0.18) {
+        tap = textureLoad(backTex, clamp(vec2i(pos), vec2i(0), hi), 0);
+      }
+      if (tap.a > 1.5) { continue; }
+      area += aperture;
+      let highlight = 1.0 + 0.32 * smoothstep(0.60, 1.0, dot(tap.rgb, vec3f(0.2126, 0.7152, 0.0722)));
+      let tapR = tap.a * radius;
+      if (tapR < -0.25) {
+        let disk = invSmooth(-tapR - 0.7, -tapR + 0.7, r);
+        coverage += disk;
+        nearSum += tap.rgb * (disk * highlight);
+        nearWeight += disk * highlight;
+      } else {
+        let samePlane = invSmooth(0.5, 2.5, abs(tapR - center.a * radius));
+        let w = invSmooth(centerR - 0.7, centerR + 0.7, r)
+          * select(samePlane, 1.0, center.a < 0.0) * highlight;
+        farSum += tap.rgb * w;
+        farWeight += w;
+      }
+    }
+  }
+  let nearColor = nearSum / max(nearWeight, 0.0001);
+  let farColor = farSum / max(farWeight, 0.0001);
+  let blur = smoothstep(0.5, 1.6, centerR);
+  var outColor = mix(center.rgb, farColor, blur * min(1.0, farWeight));
+  let spill = clamp(coverage / max(area, 1.0), 0.0, 1.0);
+  let nearAlpha = select(spill, mix(1.0, spill, min(1.0, farWeight)), center.a < 0.0);
+  outColor = mix(outColor, nearColor, nearAlpha * smoothstep(0.5, 1.6, nearR) * min(1.0, nearWeight));
+  return vec4f(outColor, 1.0);
+}
+
+fn layerWeight(tuv: vec2f, inside: f32, hasDepth: bool, zScene: f32, layerCoc: f32) -> f32 {
+  let res = u.timeParams.xy;
+  let atmo = u.effectIds.x;
+  let light = u.effectIds.y;
+  let maskMode = u.layerParams.y;
+  let maskRefZ = u.layerParams.z;
+  let hasMask = u.layerParams.w > 0.5;
+  let isEmitterMode = maskMode > 3.5;
+  let dp = frontDepthParams();
+  var maskW = 1.0;
+  if (maskMode > 0.5 && !isEmitterMode) {
+    var sampledMaskA = 0.0;
+    if (hasMask) {
+      sampledMaskA = textureSampleLevel(maskTex, texSampler, tuv, 0.0).a;
+      if (layerCoc > 0.04) {
+        let mScale = clamp(max(res.x, res.y) / 960.0, 0.65, 2.25);
+        let mR = (vec2f(1.0) / max(vec2f(64.0), res)) * (mScale * layerCoc * 3.0);
+        let mSum = textureSampleLevel(maskTex, texSampler, mirrorClampUv(tuv + vec2f( mR.x,  mR.y * 0.4)), 0.0).a
+                 + textureSampleLevel(maskTex, texSampler, mirrorClampUv(tuv + vec2f(-mR.x, -mR.y * 0.4)), 0.0).a
+                 + textureSampleLevel(maskTex, texSampler, mirrorClampUv(tuv + vec2f(-mR.x * 0.4,  mR.y)), 0.0).a
+                 + textureSampleLevel(maskTex, texSampler, mirrorClampUv(tuv + vec2f( mR.x * 0.4, -mR.y)), 0.0).a;
+        sampledMaskA = mix(sampledMaskA, (sampledMaskA + mSum) * 0.2, smoothstep(0.04, 0.55, layerCoc));
+      }
+    }
+    let rawMask = sampledMaskA * inside;
+    let supportsWrap = atmo == 3u || atmo == 6u || atmo == 7u || atmo == 11u || atmo == 12u || light == 1u || light == 3u || light == 5u || light == 8u || light == 11u || light == 12u || light == 13u;
+    let rimWrap = select(0.0, smoothstep(0.04, 0.48, rawMask) * invSmooth(0.42, 0.96, rawMask) * 0.24, hasMask && supportsWrap);
+    if (maskMode < 1.5) { // inside
+      maskW = rawMask;
+    } else if (maskMode < 2.5) { // outside
+      maskW = clamp(select(1.0, 1.0 - rawMask, hasMask) + rimWrap, 0.0, 1.0);
+    } else { // behind: outside silhouette + clean depth-occlusion behind object's metric depth + subtle rim light-wrap
+      var baseOut = select(1.0, 1.0 - rawMask, hasMask);
+      if (hasDepth && maskRefZ > 0.05) {
+        let occ = smoothstep(maskRefZ * 0.90, maskRefZ * 1.04, zScene);
+        baseOut *= mix(1.0, occ, dp.depthStrength);
+      }
+      maskW = clamp(baseOut + rimWrap, 0.0, 1.0);
+    }
+  }
+
+  return maskW * clamp(u.layerParams.x, 0.0, 1.0);
+}
+
+// Dedicated fog/smoke resolve. Keep the full layer path for pairs that
+// also need relighting, and share mask, density and HDR math with it.
+@fragment
+fn fsVolumeResolve(in: VSOut) -> @location(0) vec4f {
+  let dp = frontDepthParams();
+  let res = u.timeParams.xy;
+  let aspect = res.x / res.y;
+  let t = max(0.0, u.timeParams.z);
+  let dst = loadExactTexel(backTex, in.pos.xy);
+  let px = unpackParallaxAt(frontBgTex, in.pos.xy, in.uv, dp);
+  let inside = max(px.inside, dst.a);
+  let useD = dp.hasDepth > 0.5 && dp.depthStrength > 0.01 && px.inside > 0.5;
+  let mode = u.layerParams.y;
+  let seg = mode < 0.5 && u.pointerExtra.w > 0.5 && px.inside > 0.5;
+  let surf = resolveSurfaceInfo(backDepthTex, px.tuv, px.zScene, px.skyScene, dp,
+    useD, mode, u.layerParams.w > 0.5, seg, false, 0.0);
+  let dof = useD && (u.camExtra.y > 0.001 || u.cueParams.z > 0.5 || dp.focusZ > 0.0);
+  let coc = select(0.0, computeOpticalCoc(surf.zOcc, dp, u.camExtra.y).x, dof);
+  let weight = layerWeight(px.tuv, inside, useD, surf.zOcc, coc);
+  if (weight <= 0.001) { return dst; }
+  let orbit = u.camera3dParams.xy;
+  let world = cameraUv(in.uv, u.cam, u.camExtra.x, aspect, dp, orbit);
+  let strata = computeDepthStrata(dp, mode, u.layerParams.z, surf.zOcc, useD);
+  let over = volumeOver(u.effectIds.x, in.uv, world, aspect, t, dp, px.zScene,
+    useD, surf.sky, strata, u.cam, orbit, u.layerAnchor);
+  var rgb = dst.rgb;
+  if (inside > 0.0) {
+    let offset = volumeDistortion(world * vec2f(aspect, 1.0), t, surf.zOcc, dp, useD) * weight;
+    if (dot(abs(offset), res) > 0.025) {
+      rgb = textureSampleLevel(backTex, texSampler, clamp(in.uv + offset, vec2f(0.001), vec2f(0.999)), 0.0).rgb;
+    }
+  }
+  let orig = textureSampleLevel(frontTex, texSampler, px.tuv, 0.0).rgb;
+  let albedo = mix(orig, linearToSrgb(clamp(rgb, vec3f(0.0), vec3f(1.0))), smoothstep(0.04, 0.55, coc));
+  let layer = LayerOut(over, vec3f(0.0), vec3f(0.0), vec3f(1.0));
+  return applyLayerToBase(vec4f(rgb, inside), layer, weight, albedo, true);
 }
 
 // Entry 3 (Unified SAM Layer Pass 2): Ping-pong masked & depth-occluded layer reusing fsBase's MRT parallax cache in 1 texel load.
@@ -3388,7 +3826,6 @@ fn fsLayerMain(in: VSOut) -> vec4f {
   let tuv = px.tuv;
   let inside = max(px.inside, dst.a);
 
-  let intensity = clamp(u.layerParams.x, 0.0, 1.0);
   let maskMode = u.layerParams.y;
   let maskRefZ = u.layerParams.z;
   let hasMask = u.layerParams.w > 0.5;
@@ -3405,42 +3842,8 @@ fn fsLayerMain(in: VSOut) -> vec4f {
   let layerDofActive = hasDepth && (u.camExtra.y > 0.001 || u.cueParams.z > 0.5 || dp.focusZ > 0.0);
   let layerCoc = select(0.0, computeOpticalCoc(zScene, dp, u.camExtra.y).x, layerDofActive);
 
-  var maskW = 1.0;
-  if (maskMode > 0.5 && !isEmitterMode) {
-    var sampledMaskA = 0.0;
-    if (hasMask) {
-      sampledMaskA = textureSampleLevel(maskTex, texSampler, tuv, 0.0).a;
-      if (layerCoc > 0.04) {
-        let mScale = clamp(max(res.x, res.y) / 960.0, 0.65, 2.25);
-        let mR = (vec2f(1.0) / max(vec2f(64.0), res)) * (mScale * layerCoc * 3.0);
-        let mSum = textureSampleLevel(maskTex, texSampler, mirrorClampUv(tuv + vec2f( mR.x,  mR.y * 0.4)), 0.0).a
-                 + textureSampleLevel(maskTex, texSampler, mirrorClampUv(tuv + vec2f(-mR.x, -mR.y * 0.4)), 0.0).a
-                 + textureSampleLevel(maskTex, texSampler, mirrorClampUv(tuv + vec2f(-mR.x * 0.4,  mR.y)), 0.0).a
-                 + textureSampleLevel(maskTex, texSampler, mirrorClampUv(tuv + vec2f( mR.x * 0.4, -mR.y)), 0.0).a;
-        sampledMaskA = mix(sampledMaskA, (sampledMaskA + mSum) * 0.2, smoothstep(0.04, 0.55, layerCoc));
-      }
-    }
-    let rawMask = sampledMaskA * inside;
-    let supportsWrap = atmo == 3u || atmo == 6u || atmo == 7u || atmo == 11u || atmo == 12u || light == 1u || light == 3u || light == 5u || light == 8u || light == 11u || light == 12u || light == 13u;
-    let rimWrap = select(0.0, smoothstep(0.04, 0.48, rawMask) * smoothstep(0.96, 0.42, rawMask) * 0.24, hasMask && supportsWrap);
-    if (maskMode < 1.5) { // inside
-      maskW = rawMask;
-    } else if (maskMode < 2.5) { // outside
-      maskW = clamp(select(1.0, 1.0 - rawMask, hasMask) + rimWrap, 0.0, 1.0);
-    } else { // behind: outside silhouette + clean depth-occlusion behind object's metric depth + subtle rim light-wrap
-      var baseOut = select(1.0, 1.0 - rawMask, hasMask);
-      if (hasDepth && maskRefZ > 0.05) {
-        let occ = smoothstep(maskRefZ * 0.90, maskRefZ * 1.04, zScene);
-        baseOut *= mix(1.0, occ, dp.depthStrength);
-      }
-      maskW = clamp(baseOut + rimWrap, 0.0, 1.0);
-    }
-  }
-
-  let weight = maskW * intensity;
-  if (weight <= 0.001) {
-    return dst;
-  }
+  let weight = layerWeight(tuv, inside, hasDepth, zScene, layerCoc);
+  if (weight <= 0.001) { return dst; }
 
   var rgb = dst.rgb;
   if (inside > 0.0) {
@@ -3449,7 +3852,8 @@ fn fsLayerMain(in: VSOut) -> vec4f {
     let wOff = dist.xy * weight;
     let wCa = dist.z * weight;
     let sampleUv = clamp(in.uv + wOff, vec2f(0.001), vec2f(0.999));
-    if (abs(wOff.x) + abs(wOff.y) > 0.00025 || wCa > 0.0001) {
+    // Use a subpixel threshold so slow shimmer doesn't jump at high resolutions.
+    if (dot(abs(wOff), res) > 0.025 || wCa > 0.0001) {
       rgb = textureSampleLevel(backTex, texSampler, sampleUv, 0.0).rgb;
       if (wCa > 0.0001) {
         let radial = (in.uv - vec2f(0.5)) * wCa;
@@ -3466,7 +3870,9 @@ fn fsLayerMain(in: VSOut) -> vec4f {
         let dy = max(0.005, rawDy);
         let perspV = 1.0 / (dy + 0.055);
         let ripX = fbm2(vec2f(in.uv.x * aspect * 7.5 + t * 0.26, perspV * 1.4 - t * 0.85)) - 0.47;
-        let ripY = sin(perspV * 15.0 - t * 2.4 + ripX * 5.0) * 0.5 + sin(perspV * 28.0 + in.uv.x * 13.0 + t * 1.7) * 0.5;
+        let waves = waterWaveGain(perspV, res.y);
+        let ripY = sin(perspV * 15.0 - t * 2.4 + ripX * 5.0) * 0.5 * waves.x
+          + sin(perspV * 28.0 + in.uv.x * 13.0 + t * 1.7) * 0.5 * waves.y;
         let amp = clamp(0.004 + dy * 0.024, 0.003, 0.022);
         let reflUv = vec2f(
           clamp(in.uv.x + ripX * amp * 1.8 + ripY * amp * 0.35, 0.002, 0.998),
@@ -3498,7 +3904,7 @@ fn fsLayerMain(in: VSOut) -> vec4f {
   let origRgb = mix(rawOrigRgb, linearToSrgb(min(max(rgb, vec3f(0.0)), vec3f(1.0))), defocusAlbedoMix);
   let lo = renderLayer(
     in.uv, res, t, cueT, lightCueT, atmo, light, u.cam, u.camExtra.x, shotSeed,
-    true, backDepthTex, backBgTex, backNormalAoTex, u.texSizes.xy, dp, u.layerAnchor, select(maskMode, 0.0, isEmitterMode), maskRefZ, select(hasMask, false, isEmitterMode), hasSceneSeg, px, u.camera3dParams.xy
+    true, backDepthTex, backBgTex, backNormalAoTex, u.texSizes.xy, dp, u.layerAnchor, select(maskMode, 0.0, isEmitterMode), maskRefZ, select(hasMask, false, isEmitterMode), hasSceneSeg, px, u.camera3dParams.xy, u.camExtra.y
   );
   let composited = applyLayerToBase(vec4f(max(rgb, vec3f(0.0)), max(inside, dst.a)), lo, weight, origRgb, true);
   return vec4f(composited.rgb, max(composited.a, dst.a));
@@ -3507,6 +3913,30 @@ fn fsLayerMain(in: VSOut) -> vec4f {
 @fragment
 fn fsLayer(in: VSOut) -> @location(0) vec4f {
   return fsLayerMain(in);
+}
+
+// Static camera only. Reject changing radiance and clamp to the current
+// cross-neighborhood so the previous frame cannot leave a bright trail.
+@fragment
+fn fsTemporal(in: VSOut) -> @location(0) vec4f {
+  let c = vec2i(in.pos.xy);
+  let hi = vec2i(textureDimensions(backTex)) - 1;
+  let now = textureLoad(backTex, c, 0);
+  let old = textureLoad(frontTex, c, 0);
+  let delta = abs(now.rgb - old.rgb);
+  let change = max(delta.x, max(delta.y, delta.z));
+  if (abs(now.a - old.a) > 0.01 || change > 0.08) { return now; }
+  var low = now.rgb;
+  var high = now.rgb;
+  for (var i = 0; i < 4; i++) {
+    let dir = array<vec2i, 4>(vec2i(1,0), vec2i(-1,0), vec2i(0,1), vec2i(0,-1))[i];
+    let sampleRgb = textureLoad(backTex, clamp(c + dir, vec2i(0), hi), 0).rgb;
+    low = min(low, sampleRgb);
+    high = max(high, sampleRgb);
+  }
+  let confidence = invSmooth(0.008, 0.08, change);
+  let prior = clamp(old.rgb, low - 0.001, high + 0.001);
+  return vec4f(mix(now.rgb, prior, u.airControl.x * confidence), now.a);
 }
 
 // Entry 4 (Unified SAM Layer Pass 3): Present single RT or cross-dissolve backRT -> frontRT + interactive 3D cursor light.
@@ -3521,32 +3951,31 @@ fn fsCompositeMain(in: VSOut) -> vec4f {
     let transMode = i32(round(u.transitionParams.x));
     let backDp = backDepthParams();
 
-    // Mode 3: Whip Pan — fast directional camera pan with 7-tap velocity motion blur & subtle chromatic fringe
+    // Slide adjacent frames past a single shutter. Each sample belongs to
+    // just one shot, so neither frame is reflected or doubled at the seam.
     if (transMode == 3) {
       let dir = select(-1.0, 1.0, u.transitionParams.y >= 0.0);
       let s = fadeMix * fadeMix * fadeMix * (fadeMix * (fadeMix * 6.0 - 15.0) + 10.0);
-      let vel = sin(fadeMix * 3.14159265);
-      let blurSpan = vel * 0.055;
-      let caSpan = vel * 0.0045 * dir;
-      let backCenterUv = in.uv + vec2f(dir * s * 0.72, 0.0);
-      let frontCenterUv = in.uv - vec2f(dir * (1.0 - s) * 0.72, 0.0);
-      var backAcc = vec3f(0.0);
-      var frontAcc = vec3f(0.0);
-      for (var k: i32 = -3; k <= 3; k++) {
-        let off = vec2f(f32(k) * (blurSpan / 3.0), 0.0);
-        let bUv = mirrorClampUv(backCenterUv + off);
-        let fUv = mirrorClampUv(frontCenterUv + off);
-        var bTap = textureSampleLevel(backTex, texSampler, bUv, 0.0).rgb;
-        var fTap = textureSampleLevel(frontTex, texSampler, fUv, 0.0).rgb;
-        if (abs(caSpan) > 0.0004 && k == 0) {
-          bTap.r = textureSampleLevel(backTex, texSampler, mirrorClampUv(bUv + vec2f(caSpan, 0.0)), 0.0).r;
-          fTap.b = textureSampleLevel(frontTex, texSampler, mirrorClampUv(fUv - vec2f(caSpan, 0.0)), 0.0).b;
+      let velocity = 16.0 * fadeMix * fadeMix * (1.0 - fadeMix) * (1.0 - fadeMix);
+      let span = min(0.068 * velocity, min(s, 1.0 - s));
+      // Narrow shutters need fewer taps. Randomize only when the spacing
+      // exceeds the bilinear footprint, using a stable screen-space seed.
+      let taps = clamp(ceil(span * res.x), 1.0, 32.0);
+      let jitter = mix(0.5, hash21(in.pos.xy), smoothstep(1.0, 2.0, span * res.x / taps));
+      var sum = vec3f(0.0);
+      var weight = 0.0;
+      for (var i = 0; i < i32(taps); i++) {
+        let phase = (f32(i) + jitter) * (2.0 / taps) - 1.0;
+        let x = in.uv.x + dir * (s + phase * span);
+        let w = 1.0 - 0.78 * phase * phase;
+        if (x < 0.0 || x >= 1.0) {
+          sum += textureSampleLevel(frontTex, texSampler, vec2f(x - dir, in.uv.y), 0.0).rgb * w;
+        } else {
+          sum += textureSampleLevel(backTex, texSampler, vec2f(x, in.uv.y), 0.0).rgb * w;
         }
-        backAcc += bTap;
-        frontAcc += fTap;
+        weight += w;
       }
-      let whipRgb = mix(backAcc * (1.0 / 7.0), frontAcc * (1.0 / 7.0), s);
-      return vec4f(max(whipRgb, vec3f(0.0)), 1.0);
+      return vec4f(max(sum / weight, vec3f(0.0)), 1.0);
     }
 
     let frontSample = loadExactTexel(frontTex, in.pos.xy);
@@ -4002,7 +4431,7 @@ fn fsBgSeed(in: VSOut) -> @location(0) vec4f {
 
   // Eroded halo radius clears wispy backlit hair / anti-aliased edge bleed; wide ring prevents narrow foreground
   // pillars/characters from seeding foreground interior pixels near disocclusion edges.
-  let rHalo = max(3.5, maxDim * 0.0074);
+  let rHalo = max(6.5, maxDim * 0.0074);
   let rMid = max(8.0, maxDim * 0.0110);
   let rFar = max(15.0, maxDim * 0.0210);
   let rWide = max(26.0, maxDim * 0.0380);
@@ -4271,8 +4700,10 @@ fn fsPostPresent(in: VSOut) -> @location(0) vec4f {
   let dims = vec2i(textureDimensions(texA));
   let coord = clamp(vec2i(in.pos.xy), vec2i(0), dims - vec2i(1));
   let scene = textureLoad(texA, coord, 0);
-  let bloom = max(textureSampleLevel(texB, prepSampler, in.uv, 0.0).rgb, vec3f(0.0));
-  let lin = max(scene.rgb, vec3f(0.0)) + bloom * p.params.x;
+  var lin = max(scene.rgb, vec3f(0.0));
+  if (p.params.x > 0.0) {
+    lin += max(textureSampleLevel(texB, prepSampler, in.uv, 0.0).rgb, vec3f(0.0)) * p.params.x;
+  }
   let mapped = prepLinearToSrgb(prepTonemapHdr(lin));
   let f = floor(max(0.0, p.params.z) * 24.0);
   let o = vec2f(fract(f * 0.61803) * 97.0, fract(f * 0.38197) * 61.0);

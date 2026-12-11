@@ -948,7 +948,8 @@ test("dynamic 3D light colors, shader uniforms, Canvas 2D fallback, and effect s
   assert.ok(WGSL.includes("camera3dParams: vec4f"));
   assert.ok(WGSL.includes("light == 11u"));
   assert.ok(WGSL.includes("light == 12u"));
-  assert.ok(WGSL.includes("let pivotZ = select(dp.subjectZ, dp.focusZ, dp.focusZ > 0.0)"));
+  assert.ok(WGSL.includes("let invPivot = 1.0 / max(dp.subjectZ, 0.25)"));
+  assert.doesNotMatch(WGSL, /let (?:invPivot|pivotZ) = .*focusZ/);
 
   const catalog = {
     look_3d: {kind: "camera"},
@@ -1508,6 +1509,13 @@ test("Phase 1-5: orthogonal impact_shake, unified layer aliases, bloom fast-skip
   assert.ok(presetBloomStrength(ATMO_IDS.water_reflection, 0) > 0);
   assert.ok(presetBloomStrength(0, LIGHT_IDS.memory_grade) > 0);
   assert.ok(resolveLayersBloomStrength([], [], TRANSITION_MODE_IDS.rack_dissolve) > 0);
+  const glow = [{preset: "dream_bloom", intensity: 0.5}];
+  assert.equal(resolveLayersBloomStrength([{preset: "dream_bloom", intensity: 0}]), 0);
+  assert.equal(resolveLayersBloomStrength(glow), 0.16);
+  assert.equal(resolveLayersBloomStrength([], glow, 0, 0), 0);
+  assert.equal(resolveLayersBloomStrength([], glow, 0, 0.25), 0.04);
+  assert.equal(resolveLayersBloomStrength(glow, [], 0, 1), 0);
+  assert.equal(resolveLayersBloomStrength([], [], TRANSITION_MODE_IDS.rack_dissolve, 1), 0);
 
   // 5) Canvas 2D renders water_reflection, heat_haze, and memory_grade without throwing
   const calls = [];
