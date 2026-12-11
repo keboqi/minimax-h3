@@ -1,0 +1,660 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Step 5 · 4-Bus Mastering &amp; Live Studio</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: 'Inter', system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: #2dd4bf; text-decoration: none; }
+  a:hover { color: #5eead4; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid #2dd4bf; outline-offset: 2px; }
+</style>
+</helmet>
+
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-family: 'Inter', system-ui, sans-serif; font-size: 13.5px; line-height: 1.45;">
+
+  <!-- Unified Single-Row Studio Command Bar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 10px 20px; background: {{t.surface}}; border-bottom: 1px solid {{t.border}};">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+      <div style="display: inline-flex; align-items: center; gap: 9px;">
+        <span style="width: 30px; height: 30px; border-radius: 8px; background: {{t.brandBg}}; color: {{t.accent}}; display: inline-flex; align-items: center; justify-content: center; border: 1px solid {{t.accentBorder}};" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"></path>
+            <path d="M19 10v1a7 7 0 0 1-14 0v-1"></path>
+            <path d="M12 18v4"></path>
+            <path d="M8 22h8"></path>
+          </svg>
+        </span>
+        <span style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15.5px; font-weight: 700; letter-spacing: -0.02em; color: {{t.text}};">Podcast Studio</span>
+      </div>
+
+      <span style="width: 1px; height: 18px; background: {{t.border}};" aria-hidden="true"></span>
+
+      <!-- Interactive Episode vs Live Studio Switcher -->
+      <nav aria-label="Workspace mode" style="display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; background: {{t.well}}; border: 1px solid {{t.borderSoft}};">
+        <button type="button" onClick="{{ setModeMix }}" style="display: inline-flex; align-items: center; height: 28px; padding: 0 11px; border: 0; border-radius: 6px; background: {{mixTabBg}}; color: {{mixTabColor}}; font-size: 12.5px; font-weight: 700;">Episode · Mix</button>
+        <button type="button" onClick="{{ setModeLive }}" style="display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px; border: 0; border-radius: 6px; background: {{liveTabBg}}; color: {{liveTabColor}}; font-size: 12.5px; font-weight: 700;">
+          <span style="width: 6px; height: 6px; border-radius: 999px; background: #ef4444;" aria-hidden="true"></span>
+          <span>Live Studio</span>
+        </button>
+      </nav>
+
+      <div style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 8px; background: {{t.well}}; border: 1px solid {{t.border}};">
+        <span style="font-size: 12.5px; font-weight: 600; color: {{t.text}};">Ep. 14 · Why 122B MoE Runs Live</span>
+      </div>
+    </div>
+
+    <nav aria-label="Production stages" style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px;">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 11px; border-radius: 8px; color: {{t.muted}}; font-size: 12.5px; font-weight: 600;">
+        <span style="width: 18px; height: 18px; border-radius: 999px; background: {{t.okBg}}; border: 1px solid {{t.okBorder}}; color: {{t.okText}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">1</span>
+        <span>Script</span>
+      </a>
+      <span style="color: {{t.muted}}; font-size: 12px;" aria-hidden="true">/</span>
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 11px; border-radius: 8px; color: {{t.muted}}; font-size: 12.5px; font-weight: 600;">
+        <span style="width: 18px; height: 18px; border-radius: 999px; background: {{t.okBg}}; border: 1px solid {{t.okBorder}}; color: {{t.okText}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">2</span>
+        <span>Cast</span>
+      </a>
+      <span style="color: {{t.muted}}; font-size: 12px;" aria-hidden="true">/</span>
+      <a href="RenderAndQC.dc.html" style="display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 11px; border-radius: 8px; color: {{t.muted}}; font-size: 12.5px; font-weight: 600;">
+        <span style="width: 18px; height: 18px; border-radius: 999px; background: {{t.okBg}}; border: 1px solid {{t.okBorder}}; color: {{t.okText}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">3</span>
+        <span>Render</span>
+      </a>
+      <span style="color: {{t.muted}}; font-size: 12px;" aria-hidden="true">/</span>
+      <a href="AlignAndSFX.dc.html" style="display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 11px; border-radius: 8px; color: {{t.muted}}; font-size: 12.5px; font-weight: 600;">
+        <span style="width: 18px; height: 18px; border-radius: 999px; background: {{t.okBg}}; border: 1px solid {{t.okBorder}}; color: {{t.okText}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">4</span>
+        <span>Align &amp; SFX</span>
+      </a>
+      <span style="color: {{t.muted}}; font-size: 12px;" aria-hidden="true">/</span>
+      <button type="button" onClick="{{ setModeMix }}" style="display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.accentBorder}}; background: {{t.accentSoft}}; color: {{t.accentText}}; font-size: 12.5px; font-weight: 700;">
+        <span style="width: 18px; height: 18px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">5</span>
+        <span>Mix</span>
+      </button>
+    </nav>
+
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <span style="display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 11px; border-radius: 999px; border: 1px solid {{t.okBorder}}; background: {{t.okBg}}; color: {{t.okText}}; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; font-weight: 600;">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.okDot}};" aria-hidden="true"></span>
+        <span>{{hardwarePill}}</span>
+      </span>
+    </div>
+  </header>
+
+  <!-- ================= VIEW A: STEP 5 · 4-BUS MASTERING CONSOLE ================= -->
+  <sc-if value="{{ isMixMode }}" hint-placeholder-val="{{ true }}">
+    <main style="flex: 1; padding: 20px 24px; display: flex; flex-direction: column; gap: 16px; max-width: 1440px; width: 100%; margin: 0 auto;">
+
+      <!-- Master Transport & Chapter Scrubber Deck -->
+      <section aria-label="Master transport deck" style="padding: 16px 18px; border-radius: 14px; background: {{t.stageBg}}; border: 1px solid {{t.stageBorder}}; display: flex; flex-direction: column; gap: 14px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+          <div style="display: flex; align-items: center; gap: 12px;">
+            <button type="button" onClick="{{ toggleMixPlay }}" aria-label="Play or pause 4-bus mix" style="width: 44px; height: 44px; border-radius: 999px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; display: inline-flex; align-items: center; justify-content: center;">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7,4 20,12 7,20"></polygon></svg>
+            </button>
+            <div>
+              <h1 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 17px; font-weight: 700; color: {{t.stageText}};">Synchronized 4-Bus WebAudio Mastering Console</h1>
+              <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{t.stageMuted}}; margin-top: 2px;">
+                <strong style="color: {{t.accentText}};">{{mixClock}}</strong> / 07:59.90 · CPU Mastering · 0 GB VRAM
+              </div>
+            </div>
+          </div>
+
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+            <div role="group" aria-label="Export sample rate" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 8px; background: {{t.stagePanel}}; border: 1px solid {{t.stageBorder}};">
+              <button type="button" onClick="{{ setRate32 }}" style="height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: {{rate32Bg}}; color: {{rate32Color}}; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; font-weight: 700;">32 kHz</button>
+              <button type="button" onClick="{{ setRate48 }}" style="height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: {{rate48Bg}}; color: {{rate48Color}}; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; font-weight: 700;">48 kHz</button>
+            </div>
+            <button type="button" style="height: 36px; padding: 0 15px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700;">Build 4-Bus Stems &amp; Master</button>
+          </div>
+        </div>
+
+        <!-- Scrubber & Chapter Markers -->
+        <div style="padding: 10px 12px; border-radius: 10px; background: {{t.stagePanel}}; border: 1px solid {{t.stageBorder}}; display: flex; flex-direction: column; gap: 8px;">
+          <div style="height: 8px; border-radius: 999px; background: #1e293b; overflow: hidden; display: flex;" aria-hidden="true">
+            <span style="width: 34%; background: {{t.accent}}; border-radius: 999px;"></span>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-family: 'JetBrains Mono', monospace; font-size: 11px;">
+            <span style="color: {{t.stageMuted}};">0:00 · sc_01 Cold Open</span>
+            <span style="color: {{t.accentText}}; font-weight: 700;">1:58 · sc_02 7.5 Hz Dual Tracks</span>
+            <span style="color: {{t.stageMuted}};">4:00 · sc_03 Character Cards</span>
+            <span style="color: {{t.stageMuted}};">5:55 · sc_04 Retakes &amp; Sign-Off</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4-Bus Channel Strip Grid -->
+      <section aria-label="4-bus fader channels" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 12px;">
+        <sc-for list="{{ buses }}" as="b" hint-placeholder-count="4">
+          <div style="padding: 14px 15px; border-radius: 12px; background: {{t.surface}}; border: 1.5px solid {{b.border}}; opacity: {{b.opacity}}; display: flex; flex-direction: column; gap: 10px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <span style="display: inline-flex; align-items: center; gap: 7px;">
+                <span style="width: 8px; height: 8px; border-radius: 999px; background: {{b.color}};" aria-hidden="true"></span>
+                <strong style="font-size: 13px; color: {{b.color}};">{{b.label}}</strong>
+              </span>
+              <div style="display: inline-flex; gap: 5px;">
+                <button type="button" onClick="{{ b.toggleMute }}" style="width: 28px; height: 26px; border-radius: 6px; border: 1px solid {{b.muteBorder}}; background: {{b.muteBg}}; color: {{b.muteColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700;">M</button>
+                <button type="button" onClick="{{ b.toggleSolo }}" style="width: 28px; height: 26px; border-radius: 6px; border: 1px solid {{b.soloBorder}}; background: {{b.soloBg}}; color: {{b.soloColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700;">S</button>
+              </div>
+            </div>
+
+            <!-- 12-Segment LED VU Meter -->
+            <div style="display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 3px; padding: 6px 8px; border-radius: 7px; background: {{t.stageBg}}; border: 1px solid {{t.stageBorder}};" aria-hidden="true">
+              <sc-for list="{{ b.vu }}" as="seg" hint-placeholder-count="12">
+                <span style="height: 7px; border-radius: 2px; background: {{seg}};"></span>
+              </sc-for>
+            </div>
+
+            <div style="display: flex; align-items: center; justify-content: space-between; font-family: 'JetBrains Mono', monospace; font-size: 11.5px;">
+              <span style="color: {{t.text}}; font-weight: 700;">{{b.db}}</span>
+              <span style="color: {{t.muted}};">Pan {{b.pan}}</span>
+              <span style="color: {{t.muted}};">{{b.meta}}</span>
+            </div>
+          </div>
+        </sc-for>
+      </section>
+
+      <!-- Bottom Split: Virtual Host Stage + Live Karaoke | Export Bundle & Handoffs -->
+      <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: stretch;">
+
+        <!-- Left: Compact Integrated Virtual Host + Overlap-Aware Subtitles -->
+        <section aria-label="Virtual hosts and karaoke subtitles" style="flex: 999 1 580px; min-width: 0; padding: 16px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 12px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 9px;">
+              <strong style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; color: {{t.text}};">Live Word Highlight &amp; Overlap-Aware Subtitles</strong>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.accentText}};">30 Hz Lip-Sync</span>
+            </div>
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+              <!-- 3-Way Host Layout Switcher: Cards (A) | Desk (B) | Hidden -->
+              <div role="group" aria-label="Host stage layout" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 8px; background: {{t.well}}; border: 1px solid {{t.borderSoft}};">
+                <button type="button" onClick="{{ setHostCards }}" style="height: 26px; padding: 0 9px; border: 0; border-radius: 6px; background: {{cardsBtnBg}}; color: {{cardsBtnColor}}; font-size: 11.5px; font-weight: 700;">Cards</button>
+                <button type="button" onClick="{{ setHostDesk }}" style="height: 26px; padding: 0 9px; border: 0; border-radius: 6px; background: {{deskBtnBg}}; color: {{deskBtnColor}}; font-size: 11.5px; font-weight: 700;">Desk</button>
+                <button type="button" onClick="{{ setHostHidden }}" style="height: 26px; padding: 0 9px; border: 0; border-radius: 6px; background: {{hiddenBtnBg}}; color: {{hiddenBtnColor}}; font-size: 11.5px; font-weight: 700;">Hidden</button>
+              </div>
+              <div role="group" aria-label="Subtitle preview mode" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 8px; background: {{t.well}};">
+                <button type="button" style="height: 26px; padding: 0 10px; border: 0; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 700;">Live Karaoke</button>
+                <button type="button" style="height: 26px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: {{t.muted}}; font-size: 11.5px; font-weight: 600;">.ass (\kf)</button>
+                <button type="button" style="height: 26px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: {{t.muted}}; font-size: 11.5px; font-weight: 600;">words.json</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Layout A: Inline Speech Cards -->
+          <sc-if value="{{ isHostCards }}" hint-placeholder-val="{{ true }}">
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr)); gap: 10px;">
+              <!-- Host A Integrated Card -->
+              <div style="display: flex; align-items: stretch; min-height: 114px; border-radius: 11px; overflow: hidden; background: {{t.stageBg}}; border: 1px solid {{t.hostABorder}};">
+                <div style="width: 96px; flex: 0 0 96px; background: linear-gradient(180deg, #162436 0%, #0b1118 100%); border-right: 1px solid {{t.hostABorder}}; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; position: relative; padding-top: 10px;">
+                  <svg width="74" height="92" viewBox="0 0 80 98" fill="none" aria-hidden="true">
+                    <path d="M12 98c2-20 14-30 28-30s26 10 28 30" fill="#cbd5e1"></path>
+                    <path d="M24 68c4 6 10 9 16 9s12-3 16-9l3 30H21l3-30z" fill="#e2e8f0"></path>
+                    <rect x="33" y="54" width="14" height="16" rx="6" fill="#f6c7a8"></rect>
+                    <ellipse cx="40" cy="39" rx="18" ry="20" fill="#fbd3b6"></ellipse>
+                    <path d="M20 38c0-15 9-25 20-25s20 10 20 25c-4-7-10-12-20-12s-16 5-20 12z" fill="#312e81"></path>
+                    <circle cx="33" cy="40" r="2.2" fill="#1e1b4b"></circle>
+                    <circle cx="47" cy="40" r="2.2" fill="#1e1b4b"></circle>
+                    <path d="M36 49c2 2 6 2 8 0" stroke="#9a5b44" stroke-width="2" stroke-linecap="round"></path>
+                  </svg>
+                </div>
+                <div style="flex: 1; min-width: 0; padding: 11px 13px; display: flex; flex-direction: column; justify-content: space-between; gap: 8px;">
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                    <span style="display: inline-flex; align-items: center; gap: 6px;">
+                      <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.hostA}};" aria-hidden="true"></span>
+                      <strong style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{t.hostA}};">ALEX · HOST A</strong>
+                    </span>
+                    <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: {{t.stageMuted}};">Listening</span>
+                  </div>
+                  <div style="font-size: 13.5px; line-height: 1.5; color: {{t.stageText}};">
+                    So when we laugh over each other, there is zero mic bleed on my track.
+                  </div>
+                </div>
+              </div>
+
+              <!-- Host B Integrated Card (Active Speaker) -->
+              <div style="display: flex; align-items: stretch; min-height: 114px; border-radius: 11px; overflow: hidden; background: {{t.stageBg}}; border: 1.5px solid {{t.hostB}};">
+                <div style="width: 96px; flex: 0 0 96px; background: linear-gradient(180deg, #2e1d14 0%, #0e0b0a 100%); border-right: 1px solid {{t.hostBBorder}}; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; position: relative; padding-top: 10px;">
+                  <svg width="74" height="92" viewBox="0 0 80 98" fill="none" aria-hidden="true">
+                    <path d="M12 98c3-20 14-29 28-29s25 9 28 29" fill="#f3d8b8"></path>
+                    <path d="M27 69h26l2 29H25l2-29z" fill="#bfdbfe"></path>
+                    <path d="M18 42c0-18 10-29 22-29s22 11 22 29v24c-4 3-8 4-12 4H30c-4 0-8-1-12-4V42z" fill="#7c4a28"></path>
+                    <ellipse cx="40" cy="40" rx="16.5" ry="18.5" fill="#fde0c8"></ellipse>
+                    <path d="M23 36c3-10 10-16 17-16s14 6 17 16c-5-4-11-6-17-6s-12 2-17 6z" fill="#7c4a28"></path>
+                    <circle cx="33.5" cy="41" r="2.3" fill="#451a03"></circle>
+                    <circle cx="46.5" cy="41" r="2.3" fill="#451a03"></circle>
+                    <ellipse cx="40" cy="50" rx="3.5" ry="2.6" fill="#be5a4a"></ellipse>
+                  </svg>
+                </div>
+                <div style="flex: 1; min-width: 0; padding: 11px 13px; display: flex; flex-direction: column; justify-content: space-between; gap: 8px;">
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                    <span style="display: inline-flex; align-items: center; gap: 6px;">
+                      <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.hostB}};" aria-hidden="true"></span>
+                      <strong style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{t.hostB}};">MAYA · SPEAKING</strong>
+                    </span>
+                    <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: {{t.accentText}};">−14.2 dB</span>
+                  </div>
+                  <div style="font-size: 13.5px; line-height: 1.5; color: {{t.stageText}};">
+                    Exactly — every <span style="padding: 1px 6px; border-radius: 4px; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700;">133 ms</span> frame feeds straight into your listener stream.
+                  </div>
+                </div>
+              </div>
+            </div>
+          </sc-if>
+
+          <!-- Layout B: Facing Desk Dialogue Dock -->
+          <sc-if value="{{ isHostDesk }}" hint-placeholder-val="{{ false }}">
+            <div style="padding: 11px; border-radius: 11px; background: {{t.stageBg}}; border: 1px solid {{t.stageBorder}}; display: flex; flex-wrap: wrap; align-items: stretch; gap: 11px;">
+              <div style="width: 102px; flex: 0 0 102px; border-radius: 9px; overflow: hidden; background: linear-gradient(180deg, #162436 0%, #0b1118 100%); border: 1px solid {{t.hostABorder}}; display: flex; align-items: flex-end; justify-content: center; position: relative; padding-top: 6px;">
+                <svg width="78" height="96" viewBox="0 0 80 98" fill="none" aria-hidden="true">
+                  <path d="M12 98c2-20 14-30 28-30s26 10 28 30" fill="#cbd5e1"></path>
+                  <path d="M24 68c4 6 10 9 16 9s12-3 16-9l3 30H21l3-30z" fill="#e2e8f0"></path>
+                  <rect x="33" y="54" width="14" height="16" rx="6" fill="#f6c7a8"></rect>
+                  <ellipse cx="40" cy="39" rx="18" ry="20" fill="#fbd3b6"></ellipse>
+                  <path d="M20 38c0-15 9-25 20-25s20 10 20 25c-4-7-10-12-20-12s-16 5-20 12z" fill="#312e81"></path>
+                  <circle cx="33" cy="40" r="2.2" fill="#1e1b4b"></circle>
+                  <circle cx="47" cy="40" r="2.2" fill="#1e1b4b"></circle>
+                  <path d="M36 49c2 2 6 2 8 0" stroke="#9a5b44" stroke-width="2" stroke-linecap="round"></path>
+                </svg>
+                <span style="position: absolute; left: 6px; bottom: 6px; padding: 1px 7px; border-radius: 999px; background: rgba(10,13,18,0.84); border: 1px solid {{t.hostABorder}}; font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 700; color: {{t.hostA}};">ALEX</span>
+              </div>
+
+              <div style="flex: 999 1 280px; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 8px;">
+                <div style="padding: 9px 12px; border-radius: 9px; background: rgba(96, 165, 250, 0.12); border: 1px solid rgba(96, 165, 250, 0.30); display: flex; align-items: baseline; gap: 9px;">
+                  <strong style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.hostA}};">ALEX</strong>
+                  <span style="font-size: 13.5px; color: {{t.stageText}};">So when we laugh over each other, there is zero mic bleed on my track.</span>
+                </div>
+                <div style="padding: 9px 12px; border-radius: 9px; background: rgba(251, 146, 60, 0.14); border: 1px solid rgba(251, 146, 60, 0.45); display: flex; align-items: baseline; justify-content: flex-end; gap: 9px; text-align: right;">
+                  <span style="font-size: 13.5px; color: {{t.stageText}};">Exactly — every <span style="padding: 1px 6px; border-radius: 4px; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700;">133 ms</span> frame feeds straight into your listener stream.</span>
+                  <strong style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.hostB}};">MAYA</strong>
+                </div>
+              </div>
+
+              <div style="width: 102px; flex: 0 0 102px; border-radius: 9px; overflow: hidden; background: linear-gradient(180deg, #2e1d14 0%, #0e0b0a 100%); border: 1.5px solid {{t.hostB}}; display: flex; align-items: flex-end; justify-content: center; position: relative; padding-top: 6px;">
+                <svg width="78" height="96" viewBox="0 0 80 98" fill="none" aria-hidden="true">
+                  <path d="M12 98c3-20 14-29 28-29s25 9 28 29" fill="#f3d8b8"></path>
+                  <path d="M27 69h26l2 29H25l2-29z" fill="#bfdbfe"></path>
+                  <path d="M18 42c0-18 10-29 22-29s22 11 22 29v24c-4 3-8 4-12 4H30c-4 0-8-1-12-4V42z" fill="#7c4a28"></path>
+                  <ellipse cx="40" cy="40" rx="16.5" ry="18.5" fill="#fde0c8"></ellipse>
+                  <path d="M23 36c3-10 10-16 17-16s14 6 17 16c-5-4-11-6-17-6s-12 2-17 6z" fill="#7c4a28"></path>
+                  <circle cx="33.5" cy="41" r="2.3" fill="#451a03"></circle>
+                  <circle cx="46.5" cy="41" r="2.3" fill="#451a03"></circle>
+                  <ellipse cx="40" cy="50" rx="3.5" ry="2.6" fill="#be5a4a"></ellipse>
+                </svg>
+                <span style="position: absolute; right: 6px; bottom: 6px; padding: 1px 7px; border-radius: 999px; background: rgba(10,13,18,0.84); border: 1px solid {{t.hostB}}; font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 700; color: {{t.hostB}};">MAYA</span>
+              </div>
+            </div>
+          </sc-if>
+
+          <!-- Compact Subtitle-Only Fallback (When Hosts Hidden) -->
+          <sc-if value="{{ isHostHidden }}" hint-placeholder-val="{{ false }}">
+            <div style="padding: 11px 12px; border-radius: 10px; background: {{t.stageBg}}; border: 1px solid {{t.stageBorder}}; display: flex; flex-direction: column; gap: 7px;">
+              <div style="display: flex; align-items: baseline; gap: 10px; padding: 7px 10px; border-radius: 7px; background: rgba(96, 165, 250, 0.12); border: 1px solid rgba(96, 165, 250, 0.28);">
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; color: {{t.hostA}}; min-width: 44px;">ALEX</span>
+                <span style="font-size: 13px; color: {{t.stageText}};">So when we laugh over each other, there is zero mic bleed on my track.</span>
+              </div>
+              <div style="display: flex; align-items: baseline; gap: 10px; padding: 7px 10px; border-radius: 7px; background: rgba(251, 146, 60, 0.12); border: 1px solid rgba(251, 146, 60, 0.28);">
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; color: {{t.hostB}}; min-width: 44px;">MAYA</span>
+                <span style="font-size: 13px; color: {{t.stageText}};">Exactly — every <span style="padding: 1px 6px; border-radius: 4px; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700;">133 ms</span> frame feeds straight into your listener stream.</span>
+              </div>
+            </div>
+          </sc-if>
+
+          <div style="display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: {{t.muted}}; padding-top: 2px;">
+            <span>Switch between Cards (side-by-side) and Desk (facing dialogue) or hide hosts anytime</span>
+            <a href="AvatarSubtitleStage.dc.html" style="font-weight: 700; color: {{t.accentText}};">Inspect A/B switcher →</a>
+          </div>
+        </section>
+
+        <!-- Right: Track 4 Music Summary & Production Export Bundle -->
+        <aside aria-label="Production export bundle" style="flex: 0 0 380px; padding: 16px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 14px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <strong style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; color: {{t.text}};">Production Export Bundle</strong>
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accentText}};">{{exportRateLabel}}</span>
+          </div>
+
+          <!-- Track 4 Music Quick Strip -->
+          <div style="padding: 11px 12px; border-radius: 10px; background: {{t.musicSoft}}; border: 1px solid {{t.musicBorder}}; display: flex; flex-direction: column; gap: 6px;">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+              <strong style="font-size: 12.5px; color: {{t.music}};">Track 4 · Midnight Rhodes Bed</strong>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.music}};">Duck −7.5 dB</span>
+            </div>
+            <div style="font-size: 11.5px; color: {{t.muted}};">35 s seamless loop · Music 3 · Saved to shared library</div>
+          </div>
+
+          <!-- Readiness & Download -->
+          <div style="display: flex; flex-direction: column; gap: 8px;">
+            <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 3px 8px; border-radius: 6px; background: {{t.okBg}}; color: {{t.okText}};">4/4 Stems Ready</span>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 3px 8px; border-radius: 6px; background: {{t.well}}; border: 1px solid {{t.borderSoft}}; color: {{t.text}};">1,420 Words · 11 SFX</span>
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+              <button type="button" style="height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.border}}; background: {{t.well}}; color: {{t.text}}; font-family: 'JetBrains Mono', monospace; font-size: 11px;">master.wav</button>
+              <button type="button" style="height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.border}}; background: {{t.well}}; color: {{t.text}}; font-family: 'JetBrains Mono', monospace; font-size: 11px;">host_a.wav</button>
+              <button type="button" style="height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.border}}; background: {{t.well}}; color: {{t.text}}; font-family: 'JetBrains Mono', monospace; font-size: 11px;">host_b.wav</button>
+              <button type="button" style="height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.border}}; background: {{t.well}}; color: {{t.text}}; font-family: 'JetBrains Mono', monospace; font-size: 11px;">subtitles.ass</button>
+            </div>
+          </div>
+
+          <button type="button" style="height: 40px; border-radius: 9px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700;">Download Production Bundle (.zip)</button>
+
+          <!-- Video Podcast Handoff -->
+          <div style="padding-top: 12px; border-top: 1px solid {{t.borderSoft}}; display: flex; flex-direction: column; gap: 8px;">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: {{t.muted}};">Send to Video Podcast (Vidu S3 Avatar)</span>
+            <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+              <button type="button" style="height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.border}}; background: {{t.well}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Host A → Avatar</button>
+              <button type="button" style="height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.border}}; background: {{t.well}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Host B → Avatar</button>
+              <button type="button" style="height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.accentBorder}}; background: {{t.accentSoft}}; color: {{t.accentText}}; font-size: 12px; font-weight: 700;">Master → Avatar</button>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </main>
+  </sc-if>
+
+  <!-- ================= VIEW B: LIVE STUDIO · REAL-TIME SIMULATOR ================= -->
+  <sc-if value="{{ isLiveMode }}" hint-placeholder-val="{{ false }}">
+    <main style="flex: 1; padding: 20px 24px; display: flex; flex-direction: column; gap: 16px; max-width: 1440px; width: 100%; margin: 0 auto;">
+
+      <!-- On-Air Broadcast Transport Strip -->
+      <section aria-label="On-air transport" style="padding: 14px 18px; border-radius: 13px; background: {{t.stageBg}}; border: 1px solid {{liveTransportBorder}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px;">
+          <span style="display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px; border-radius: 999px; background: {{liveBadgeBg}}; color: {{liveBadgeColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; font-weight: 700;">
+            <span style="width: 7px; height: 7px; border-radius: 999px; background: {{liveBadgeDot}};" aria-hidden="true"></span>
+            <span>{{liveBadgeText}}</span>
+          </span>
+          <strong style="font-family: 'JetBrains Mono', monospace; font-size: 18px; color: {{t.stageText}};">{{liveClock}}</strong>
+          <span style="font-size: 12.5px; color: {{t.stageMuted}};">Scenario: <strong style="color: {{t.stageText}};">Ep. 14 · 122B MoE Live</strong></span>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+          <button type="button" onClick="{{ toggleLiveOnAir }}" style="height: 36px; padding: 0 16px; border-radius: 8px; border: 0; background: {{liveActionBg}}; color: {{liveActionColor}}; font-size: 13px; font-weight: 700;">{{liveActionLabel}}</button>
+          <button type="button" style="height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.stageBorder}}; background: {{t.stagePanel}}; color: {{t.stageText}}; font-size: 12.5px; font-weight: 600;">Fresh Angle</button>
+          <button type="button" style="height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.stageBorder}}; background: {{t.stagePanel}}; color: {{t.stageText}}; font-size: 12.5px; font-weight: 600;">Save Take as Chapter</button>
+        </div>
+      </section>
+
+      <!-- Even 50/50 Live Studio Split -->
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr)); gap: 16px; flex: 1;">
+
+        <!-- Left (50%): On-Air Broadcast Monitor & Live Transcript -->
+        <section style="padding: 16px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 14px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <strong style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; color: {{t.text}};">On-Air Monitor &amp; Live Transcript</strong>
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">24 kHz Stereo · 96 kbps</span>
+          </div>
+
+          <!-- Dual Host Live VU Deck -->
+          <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; padding: 12px; border-radius: 11px; background: {{t.stageBg}}; border: 1px solid {{t.stageBorder}};">
+            <div style="padding: 10px 12px; border-radius: 9px; background: {{t.stagePanel}}; border: 1px solid {{t.hostABorder}}; display: flex; flex-direction: column; gap: 8px;">
+              <div style="display: flex; align-items: center; justify-content: space-between;">
+                <strong style="font-size: 12.5px; color: {{t.hostA}};">Alex · L20%</strong>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: {{t.stageMuted}};">−18.4 dB</span>
+              </div>
+              <div style="height: 8px; border-radius: 999px; background: #1e293b; overflow: hidden;" aria-hidden="true">
+                <div style="width: 48%; height: 100%; background: {{t.hostA}};"></div>
+              </div>
+            </div>
+            <div style="padding: 10px 12px; border-radius: 9px; background: {{t.stagePanel}}; border: 1px solid {{t.hostBBorder}}; display: flex; flex-direction: column; gap: 8px;">
+              <div style="display: flex; align-items: center; justify-content: space-between;">
+                <strong style="font-size: 12.5px; color: {{t.hostB}};">Maya · R20%</strong>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: {{t.accentText}};">−12.1 dB</span>
+              </div>
+              <div style="height: 8px; border-radius: 999px; background: #1e293b; overflow: hidden;" aria-hidden="true">
+                <div style="width: 82%; height: 100%; background: {{t.hostB}};"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live Transcript Feed -->
+          <div style="display: flex; flex-direction: column; gap: 8px; flex: 1;">
+            <div style="padding: 10px 12px; border-radius: 9px; background: {{t.well}}; border: 1px solid {{t.borderSoft}};">
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; color: {{t.hostA}};">ALEX · 01:02</span>
+              <p style="margin: 4px 0 0; font-size: 13px; color: {{t.text}};">Okay, fair point on sparse routing — but what happens when I interrupt you mid-sentence right now?</p>
+            </div>
+            <div style="padding: 10px 12px; border-radius: 9px; background: {{t.well}}; border: 1px solid {{t.borderSoft}};">
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; color: {{t.hostB}};">MAYA · 01:06</span>
+              <p style="margin: 4px 0 0; font-size: 13px; color: {{t.text}};">Haha, I hear you in 133 milliseconds and yield the floor naturally — and both of our WAV stems stay 100% isolated.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right (50%): Urgency-First Runtime Director Console -->
+        <aside style="padding: 16px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 14px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <strong style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; color: {{t.text}};">Runtime Director Console</strong>
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accentText}};">Hot-Pivot · 3.5s tail</span>
+          </div>
+
+          <!-- Featured Producer Twist Box -->
+          <div style="padding: 13px; border-radius: 11px; background: {{t.well}}; border: 1px solid {{t.accentBorder}}; display: flex; flex-direction: column; gap: 9px;">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+              <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: {{t.accentText}};">Live Producer Twist Cue</span>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">Zero restart</span>
+            </div>
+            <input type="text" aria-label="Producer twist cue" value="{{twistText}}" style="width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid {{t.border}}; background: {{t.surface}}; color: {{t.text}}; font-size: 13px;">
+            <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+              <sc-for list="{{ twistChips }}" as="tc" hint-placeholder-count="5">
+                <button type="button" onClick="{{ tc.pick }}" style="height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid {{t.border}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600;">{{tc.label}}</button>
+              </sc-for>
+            </div>
+          </div>
+
+          <!-- Current Topic & Guardrails -->
+          <div style="display: flex; flex-direction: column; gap: 8px; flex: 1;">
+            <label for="live-topic-in" style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Active Topic</label>
+            <input id="live-topic-in" type="text" value="Why 122B MoE runs live on one 96 GB workstation GPU" style="width: 100%; padding: 8px 11px; border-radius: 8px; border: 1px solid {{t.border}}; background: {{t.well}}; color: {{t.text}}; font-size: 13px;">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px;">
+              <span style="font-size: 12px; color: {{t.muted}};">Lead: <strong style="color: {{t.hostA}};">Host A</strong> · Auto anti-loop: <strong style="color: {{t.okText}};">On</strong></span>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{t.muted}};">CFG 1.70</span>
+            </div>
+          </div>
+
+          <!-- Pinned Apply Live Pivot CTA -->
+          <button type="button" style="height: 40px; border-radius: 9px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700;">Apply Live Pivot (On Next Pause)</button>
+        </aside>
+      </div>
+    </main>
+  </sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["studio-dark","daylight-desk"],"default":"studio-dark"},"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      mode: 'mix',
+      mixPlaying: false,
+      hostLayout: 'cards',
+      sampleRate: '32000',
+      muted: { a: false, b: false, sfx: false, music: false },
+      solo: { a: false, b: false, sfx: false, music: false },
+      liveOnAir: true,
+      twistText: 'Introduce a playful, sharp disagreement and challenge each other\u2019s assumptions.'
+    };
+  }
+
+  renderVals() {
+    const isDark = (this.props.theme ?? 'studio-dark') === 'studio-dark';
+    const t = isDark ? {
+      bg: '#0e1116',
+      surface: '#151921',
+      well: '#1c222c',
+      stageBg: '#0a0d12',
+      stagePanel: '#121720',
+      stageBorder: '#232c3b',
+      stageText: '#f1f5f9',
+      stageMuted: '#94a3b8',
+      border: '#283140',
+      borderSoft: '#202836',
+      text: '#f1f5f9',
+      muted: '#94a3b8',
+      brandBg: '#0f2422',
+      accent: '#2dd4bf',
+      accentInk: '#062420',
+      accentSoft: '#102d2b',
+      accentBorder: '#1f5e57',
+      accentText: '#5eead4',
+      okBg: '#112a20',
+      okBorder: '#1e523c',
+      okText: '#6ee7b7',
+      okDot: '#34d399',
+      dangerBg: '#3a1622',
+      dangerBorder: '#8c2d4b',
+      dangerText: '#fda4af',
+      hostA: '#60a5fa',
+      hostABorder: '#23446d',
+      hostB: '#fb923c',
+      hostBBorder: '#66381e',
+      sfx: '#facc15',
+      sfxBorder: '#6b5316',
+      music: '#c084fc',
+      musicSoft: '#241838',
+      musicBorder: '#5b3994'
+    } : {
+      bg: '#f4f5f7',
+      surface: '#ffffff',
+      well: '#f8f9fb',
+      stageBg: '#11161f',
+      stagePanel: '#181f2b',
+      stageBorder: '#2a3444',
+      stageText: '#f1f5f9',
+      stageMuted: '#9aa7b8',
+      border: '#d6dce5',
+      borderSoft: '#e5eaf0',
+      text: '#111827',
+      muted: '#4b5563',
+      brandBg: '#0f172a',
+      accent: '#0f766e',
+      accentInk: '#ffffff',
+      accentSoft: '#e6f6f4',
+      accentBorder: '#99d6ce',
+      accentText: '#0f766e',
+      okBg: '#e8f7ee',
+      okBorder: '#a7e0bf',
+      okText: '#166534',
+      okDot: '#22c55e',
+      dangerBg: '#fee2e2',
+      dangerBorder: '#fca5a5',
+      dangerText: '#991b1b',
+      hostA: '#1d4ed8',
+      hostABorder: '#bfdbfe',
+      hostB: '#c2410c',
+      hostBBorder: '#fed7aa',
+      sfx: '#a16207',
+      sfxBorder: '#fde047',
+      music: '#7c3aed',
+      musicSoft: '#f5f3ff',
+      musicBorder: '#ddd6fe'
+    };
+
+    const anySolo = Object.values(this.state.solo).some(Boolean);
+    const makeVu = (level, color, silenced) => {
+      const arr = [];
+      for (let i = 0; i < 12; i++) {
+        if (silenced || i >= level) arr.push('#1e293b');
+        else if (i >= 10) arr.push('#f87171');
+        else arr.push(color);
+      }
+      return arr;
+    };
+
+    const busSpecs = [
+      { key: 'a', label: 'Track 1 · Alex', color: t.hostA, border: t.hostABorder, db: '−0.4 dB', pan: 'L20%', meta: 'Mono 24k', lvl: 8 },
+      { key: 'b', label: 'Track 2 · Maya', color: t.hostB, border: t.hostBBorder, db: '−0.4 dB', pan: 'R20%', meta: 'Mono 24k', lvl: 10 },
+      { key: 'sfx', label: 'Track 3 · SFX Bus', color: t.sfx, border: t.sfxBorder, db: '0.0 dB', pan: 'Center', meta: '11 cues', lvl: 5 },
+      { key: 'music', label: 'Track 4 · Music', color: t.music, border: t.musicBorder, db: '−6.0 dB', pan: 'Center', meta: 'Ducking', lvl: 4 }
+    ];
+
+    const buses = busSpecs.map((b) => {
+      const m = this.state.muted[b.key];
+      const s = this.state.solo[b.key];
+      const silenced = m || (anySolo && !s);
+      return {
+        ...b,
+        opacity: silenced ? '0.45' : '1',
+        vu: makeVu(b.lvl, b.color, silenced),
+        muteBg: m ? t.dangerBg : t.well,
+        muteBorder: m ? t.dangerBorder : t.border,
+        muteColor: m ? t.dangerText : t.muted,
+        soloBg: s ? t.accentSoft : t.well,
+        soloBorder: s ? t.accentBorder : t.border,
+        soloColor: s ? t.accentText : t.muted,
+        toggleMute: () => this.setState({ muted: { ...this.state.muted, [b.key]: !m } }),
+        toggleSolo: () => this.setState({ solo: { ...this.state.solo, [b.key]: !s } })
+      };
+    });
+
+    const isMix = this.state.mode === 'mix';
+    const isLive = !isMix;
+    const r32 = this.state.sampleRate === '32000';
+    const onAir = this.state.liveOnAir;
+
+    const twistOptions = [
+      { label: 'Fresh angle', text: 'Move to a completely fresh angle with a concrete real-world example neither host has mentioned yet.' },
+      { label: 'Disagreement', text: 'Introduce a playful, sharp disagreement and challenge each other\u2019s assumptions.' },
+      { label: 'Funny story', text: 'Share a hilarious personal anecdote related to this topic.' },
+      { label: 'Plot twist', text: 'Breaking plot twist: reveal a surprising new benchmark that flips the debate.' },
+      { label: 'Wrap up', text: 'Start wrapping up the discussion with a memorable punchline and warm sign-off.' }
+    ];
+    const twistChips = twistOptions.map((item) => ({
+      label: item.label,
+      pick: () => this.setState({ twistText: item.text })
+    }));
+
+    return {
+      t,
+      buses,
+      twistChips,
+      twistText: this.state.twistText,
+      isMixMode: isMix,
+      isLiveMode: isLive,
+      mixTabBg: isMix ? t.surface : 'transparent',
+      mixTabColor: isMix ? t.text : t.muted,
+      liveTabBg: isLive ? t.surface : 'transparent',
+      liveTabColor: isLive ? t.text : t.muted,
+      hardwarePill: isMix ? 'CPU Mastering · 0/96 GB' : 'Haru-122B · Live (81/96 GB)',
+      mixClock: this.state.mixPlaying ? '02:31.14' : '02:18.40',
+      rate32Bg: r32 ? t.accent : 'transparent',
+      rate32Color: r32 ? t.accentInk : t.stageMuted,
+      rate48Bg: !r32 ? t.accent : 'transparent',
+      rate48Color: !r32 ? t.accentInk : t.stageMuted,
+      exportRateLabel: r32 ? '32 kHz WAV' : '48 kHz WAV',
+      liveTransportBorder: onAir ? '#7f1d1d' : t.stageBorder,
+      liveBadgeBg: onAir ? '#450a0a' : t.stagePanel,
+      liveBadgeColor: onAir ? '#fca5a5' : t.stageMuted,
+      liveBadgeDot: onAir ? '#ef4444' : '#64748b',
+      liveBadgeText: onAir ? 'ON AIR · 7.5 Hz' : 'STANDBY',
+      liveClock: onAir ? '01:14.28' : '00:00.00',
+      liveActionBg: onAir ? '#dc2626' : t.accent,
+      liveActionColor: onAir ? '#ffffff' : t.accentInk,
+      liveActionLabel: onAir ? 'Stop Broadcast' : 'Go Live',
+      isHostCards: this.state.hostLayout === 'cards',
+      isHostDesk: this.state.hostLayout === 'desk',
+      isHostHidden: this.state.hostLayout === 'hidden',
+      cardsBtnBg: this.state.hostLayout === 'cards' ? t.surface : 'transparent',
+      cardsBtnColor: this.state.hostLayout === 'cards' ? t.text : t.muted,
+      deskBtnBg: this.state.hostLayout === 'desk' ? t.surface : 'transparent',
+      deskBtnColor: this.state.hostLayout === 'desk' ? t.text : t.muted,
+      hiddenBtnBg: this.state.hostLayout === 'hidden' ? t.surface : 'transparent',
+      hiddenBtnColor: this.state.hostLayout === 'hidden' ? t.text : t.muted,
+      setHostCards: () => this.setState({ hostLayout: 'cards' }),
+      setHostDesk: () => this.setState({ hostLayout: 'desk' }),
+      setHostHidden: () => this.setState({ hostLayout: 'hidden' }),
+      setModeMix: () => this.setState({ mode: 'mix' }),
+      setModeLive: () => this.setState({ mode: 'live' }),
+      toggleMixPlay: () => this.setState({ mixPlaying: !this.state.mixPlaying }),
+      setRate32: () => this.setState({ sampleRate: '32000' }),
+      setRate48: () => this.setState({ sampleRate: '48000' }),
+      toggleLiveOnAir: () => this.setState({ liveOnAir: !onAir })
+    };
+  }
+}
+</script>
+</body>
+</html>

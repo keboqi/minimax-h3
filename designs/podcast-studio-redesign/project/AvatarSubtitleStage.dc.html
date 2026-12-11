@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Switchable Avatar + Subtitle Stage (Cards &amp; Desk)</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: 'Inter', system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: #2dd4bf; text-decoration: none; }
+  a:hover { color: #5eead4; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  :focus-visible { outline: 2px solid #2dd4bf; outline-offset: 2px; }
+</style>
+</helmet>
+
+<div style="min-height: 100vh; padding: 24px 28px; background: {{t.bg}}; color: {{t.text}}; font-family: 'Inter', system-ui, sans-serif; font-size: 13.5px; line-height: 1.45; display: flex; flex-direction: column; gap: 22px;">
+
+  <!-- Header -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid {{t.border}};">
+    <div>
+      <div style="display: inline-flex; align-items: center; gap: 8px;">
+        <a href="MixAndLive.dc.html" style="font-size: 12px; font-weight: 600; color: {{t.muted}};">← Back to Step 5 Mix</a>
+        <span style="color: {{t.border}};" aria-hidden="true">/</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.accentText}};">LIVE INTERACTIVE COMPONENT</span>
+      </div>
+      <h1 style="margin: 4px 0 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; color: {{t.text}};">Switchable Virtual Host + Subtitle Stage (Cards · Desk · Hidden)</h1>
+    </div>
+
+    <div role="group" aria-label="Sample language" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 8px; background: {{t.well}}; border: 1px solid {{t.borderSoft}};">
+      <button type="button" onClick="{{ setLangZh }}" style="height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: {{zhBg}}; color: {{zhColor}}; font-size: 12px; font-weight: 700;">中文 (xzs / hsh)</button>
+      <button type="button" onClick="{{ setLangEn }}" style="height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: {{enBg}}; color: {{enColor}}; font-size: 12px; font-weight: 700;">English (Alex / Maya)</button>
+    </div>
+  </header>
+
+  <!-- ================= LIVE SWITCHABLE COMPONENT ================= -->
+  <section aria-label="Interactive switchable stage" style="padding: 18px 20px; border-radius: 14px; background: {{t.surface}}; border: 1.5px solid {{t.accentBorder}}; display: flex; flex-direction: column; gap: 14px;">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+        <strong style="font-family: 'Space Grotesk', sans-serif; font-size: 15.5px; color: {{t.text}};">Live Word Highlight &amp; Overlap-Aware Subtitles</strong>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.accentText}};">30 Hz Word + Audio Lip-Sync</span>
+      </div>
+
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+        <!-- Unified 3-Way Stage Mode Switcher -->
+        <div role="group" aria-label="Host stage layout" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 8px; background: {{t.well}}; border: 1px solid {{t.border}};">
+          <button type="button" onClick="{{ setCards }}" style="height: 28px; padding: 0 11px; border: 0; border-radius: 6px; background: {{cardsBg}}; color: {{cardsColor}}; font-size: 12px; font-weight: 700;">Cards (A)</button>
+          <button type="button" onClick="{{ setDesk }}" style="height: 28px; padding: 0 11px; border: 0; border-radius: 6px; background: {{deskBg}}; color: {{deskColor}}; font-size: 12px; font-weight: 700;">Desk (B)</button>
+          <button type="button" onClick="{{ setHidden }}" style="height: 28px; padding: 0 11px; border: 0; border-radius: 6px; background: {{hiddenBg}}; color: {{hiddenColor}}; font-size: 12px; font-weight: 700;">Hidden</button>
+        </div>
+
+        <div role="group" aria-label="Subtitle view" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 8px; background: {{t.well}};">
+          <button type="button" style="height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 700;">Live Karaoke</button>
+          <button type="button" style="height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: {{t.muted}}; font-size: 11.5px; font-weight: 600;">.ass (\kf)</button>
+          <button type="button" style="height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: {{t.muted}}; font-size: 11.5px; font-weight: 600;">words.json</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODE A: CARDS -->
+    <sc-if value="{{ isCards }}" hint-placeholder-val="{{ true }}">
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: 12px;">
+        <div style="display: flex; align-items: stretch; min-height: 112px; border-radius: 11px; overflow: hidden; background: {{t.stageBg}}; border: 1px solid {{t.hostABorder}};">
+          <div style="width: 96px; flex: 0 0 96px; background: linear-gradient(180deg, #162436 0%, #0b1118 100%); border-right: 1px solid {{t.hostABorder}}; display: flex; align-items: flex-end; justify-content: center; padding-top: 8px;">
+            <svg width="76" height="96" viewBox="0 0 80 98" fill="none" aria-hidden="true">
+              <path d="M12 98c2-20 14-30 28-30s26 10 28 30" fill="#cbd5e1"></path>
+              <path d="M24 68c4 6 10 9 16 9s12-3 16-9l3 30H21l3-30z" fill="#e2e8f0"></path>
+              <rect x="33" y="54" width="14" height="16" rx="6" fill="#f6c7a8"></rect>
+              <ellipse cx="40" cy="39" rx="18" ry="20" fill="#fbd3b6"></ellipse>
+              <path d="M20 38c0-15 9-25 20-25s20 10 20 25c-4-7-10-12-20-12s-16 5-20 12z" fill="#312e81"></path>
+              <circle cx="33" cy="40" r="2.2" fill="#1e1b4b"></circle>
+              <circle cx="47" cy="40" r="2.2" fill="#1e1b4b"></circle>
+              <path d="M36 49c2 2 6 2 8 0" stroke="#9a5b44" stroke-width="2" stroke-linecap="round"></path>
+            </svg>
+          </div>
+          <div style="flex: 1; min-width: 0; padding: 12px 15px; display: flex; flex-direction: column; justify-content: space-between; gap: 8px;">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+              <span style="display: inline-flex; align-items: center; gap: 7px;">
+                <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.hostA}};" aria-hidden="true"></span>
+                <strong style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{t.hostA}};">{{nameA}}</strong>
+              </span>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: {{t.stageMuted}};">Listening</span>
+            </div>
+            <div style="font-size: 14.5px; line-height: 1.5; color: {{t.stageText}};">{{lineA}}</div>
+          </div>
+        </div>
+
+        <div style="display: flex; align-items: stretch; min-height: 112px; border-radius: 11px; overflow: hidden; background: {{t.stageBg}}; border: 1.5px solid {{t.hostB}};">
+          <div style="width: 96px; flex: 0 0 96px; background: linear-gradient(180deg, #2e1d14 0%, #0e0b0a 100%); border-right: 1px solid {{t.hostBBorder}}; display: flex; align-items: flex-end; justify-content: center; padding-top: 8px;">
+            <svg width="76" height="96" viewBox="0 0 80 98" fill="none" aria-hidden="true">
+              <path d="M12 98c3-20 14-29 28-29s25 9 28 29" fill="#f3d8b8"></path>
+              <path d="M27 69h26l2 29H25l2-29z" fill="#bfdbfe"></path>
+              <path d="M18 42c0-18 10-29 22-29s22 11 22 29v24c-4 3-8 4-12 4H30c-4 0-8-1-12-4V42z" fill="#7c4a28"></path>
+              <ellipse cx="40" cy="40" rx="16.5" ry="18.5" fill="#fde0c8"></ellipse>
+              <path d="M23 36c3-10 10-16 17-16s14 6 17 16c-5-4-11-6-17-6s-12 2-17 6z" fill="#7c4a28"></path>
+              <circle cx="33.5" cy="41" r="2.3" fill="#451a03"></circle>
+              <circle cx="46.5" cy="41" r="2.3" fill="#451a03"></circle>
+              <ellipse cx="40" cy="50" rx="3.5" ry="2.6" fill="#be5a4a"></ellipse>
+            </svg>
+          </div>
+          <div style="flex: 1; min-width: 0; padding: 12px 15px; display: flex; flex-direction: column; justify-content: space-between; gap: 8px;">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+              <span style="display: inline-flex; align-items: center; gap: 7px;">
+                <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.hostB}};" aria-hidden="true"></span>
+                <strong style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{t.hostB}};">{{nameB}}</strong>
+              </span>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: {{t.accentText}};">SPEAKING · −14.2 dB</span>
+            </div>
+            <div style="font-size: 14.5px; line-height: 1.5; color: {{t.stageText}};">
+              {{lineBPre}} <span style="padding: 1px 6px; border-radius: 4px; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700;">{{lineBHi}}</span> {{lineBPost}}
+            </div>
+          </div>
+        </div>
+      </div>
+    </sc-if>
+
+    <!-- MODE B: FACING DESK -->
+    <sc-if value="{{ isDesk }}" hint-placeholder-val="{{ false }}">
+      <div style="padding: 12px; border-radius: 12px; background: {{t.stageBg}}; border: 1px solid {{t.stageBorder}}; display: flex; flex-wrap: wrap; align-items: stretch; gap: 12px;">
+        <div style="width: 108px; flex: 0 0 108px; border-radius: 10px; overflow: hidden; background: linear-gradient(180deg, #162436 0%, #0b1118 100%); border: 1px solid {{t.hostABorder}}; display: flex; align-items: flex-end; justify-content: center; position: relative; padding-top: 6px;">
+          <svg width="82" height="102" viewBox="0 0 80 98" fill="none" aria-hidden="true">
+            <path d="M12 98c2-20 14-30 28-30s26 10 28 30" fill="#cbd5e1"></path>
+            <path d="M24 68c4 6 10 9 16 9s12-3 16-9l3 30H21l3-30z" fill="#e2e8f0"></path>
+            <rect x="33" y="54" width="14" height="16" rx="6" fill="#f6c7a8"></rect>
+            <ellipse cx="40" cy="39" rx="18" ry="20" fill="#fbd3b6"></ellipse>
+            <path d="M20 38c0-15 9-25 20-25s20 10 20 25c-4-7-10-12-20-12s-16 5-20 12z" fill="#312e81"></path>
+            <circle cx="33" cy="40" r="2.2" fill="#1e1b4b"></circle>
+            <circle cx="47" cy="40" r="2.2" fill="#1e1b4b"></circle>
+            <path d="M36 49c2 2 6 2 8 0" stroke="#9a5b44" stroke-width="2" stroke-linecap="round"></path>
+          </svg>
+          <span style="position: absolute; left: 6px; bottom: 6px; padding: 1px 7px; border-radius: 999px; background: rgba(10,13,18,0.82); border: 1px solid {{t.hostABorder}}; font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 700; color: {{t.hostA}};">{{nameA}}</span>
+        </div>
+
+        <div style="flex: 999 1 320px; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 8px;">
+          <div style="padding: 10px 14px; border-radius: 10px; background: rgba(96, 165, 250, 0.12); border: 1px solid rgba(96, 165, 250, 0.30); display: flex; align-items: baseline; gap: 10px;">
+            <strong style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.hostA}};">{{nameA}}</strong>
+            <span style="font-size: 14px; color: {{t.stageText}};">{{lineA}}</span>
+          </div>
+          <div style="padding: 10px 14px; border-radius: 10px; background: rgba(251, 146, 60, 0.14); border: 1px solid rgba(251, 146, 60, 0.45); display: flex; align-items: baseline; justify-content: flex-end; gap: 10px; text-align: right;">
+            <span style="font-size: 14px; color: {{t.stageText}};">{{lineBPre}} <span style="padding: 1px 6px; border-radius: 4px; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700;">{{lineBHi}}</span> {{lineBPost}}</span>
+            <strong style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.hostB}};">{{nameB}}</strong>
+          </div>
+        </div>
+
+        <div style="width: 108px; flex: 0 0 108px; border-radius: 10px; overflow: hidden; background: linear-gradient(180deg, #2e1d14 0%, #0e0b0a 100%); border: 1.5px solid {{t.hostB}}; display: flex; align-items: flex-end; justify-content: center; position: relative; padding-top: 6px;">
+          <svg width="82" height="102" viewBox="0 0 80 98" fill="none" aria-hidden="true">
+            <path d="M12 98c3-20 14-29 28-29s25 9 28 29" fill="#f3d8b8"></path>
+            <path d="M27 69h26l2 29H25l2-29z" fill="#bfdbfe"></path>
+            <path d="M18 42c0-18 10-29 22-29s22 11 22 29v24c-4 3-8 4-12 4H30c-4 0-8-1-12-4V42z" fill="#7c4a28"></path>
+            <ellipse cx="40" cy="40" rx="16.5" ry="18.5" fill="#fde0c8"></ellipse>
+            <path d="M23 36c3-10 10-16 17-16s14 6 17 16c-5-4-11-6-17-6s-12 2-17 6z" fill="#7c4a28"></path>
+            <circle cx="33.5" cy="41" r="2.3" fill="#451a03"></circle>
+            <circle cx="46.5" cy="41" r="2.3" fill="#451a03"></circle>
+            <ellipse cx="40" cy="50" rx="3.5" ry="2.6" fill="#be5a4a"></ellipse>
+          </svg>
+          <span style="position: absolute; right: 6px; bottom: 6px; padding: 1px 7px; border-radius: 999px; background: rgba(10,13,18,0.82); border: 1px solid {{t.hostB}}; font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 700; color: {{t.hostB}};">{{nameB}}</span>
+        </div>
+      </div>
+    </sc-if>
+
+    <!-- MODE C: HIDDEN (SUBTITLES ONLY) -->
+    <sc-if value="{{ isHidden }}" hint-placeholder-val="{{ false }}">
+      <div style="padding: 10px 12px; border-radius: 10px; background: {{t.stageBg}}; border: 1px solid {{t.stageBorder}}; display: flex; flex-direction: column; gap: 7px;">
+        <div style="display: flex; align-items: baseline; gap: 10px; padding: 7px 11px; border-radius: 7px; background: rgba(96, 165, 250, 0.12); border: 1px solid rgba(96, 165, 250, 0.28);">
+          <strong style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{t.hostA}}; min-width: 44px;">{{nameA}}</strong>
+          <span style="font-size: 13.5px; color: {{t.stageText}};">{{lineA}}</span>
+        </div>
+        <div style="display: flex; align-items: baseline; gap: 10px; padding: 7px 11px; border-radius: 7px; background: rgba(251, 146, 60, 0.12); border: 1px solid rgba(251, 146, 60, 0.28);">
+          <strong style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{t.hostB}}; min-width: 44px;">{{nameB}}</strong>
+          <span style="font-size: 13.5px; color: {{t.stageText}};">{{lineBPre}} <span style="padding: 1px 6px; border-radius: 4px; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700;">{{lineBHi}}</span> {{lineBPost}}</span>
+        </div>
+      </div>
+    </sc-if>
+  </section>
+
+  <!-- Quick Reference: When to use Cards (A) vs Desk (B) -->
+  <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 14px;">
+    <div style="padding: 14px 16px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 6px;">
+      <div style="display: flex; align-items: center; justify-content: space-between;">
+        <strong style="font-family: 'Space Grotesk', sans-serif; font-size: 14.5px; color: {{t.text}};">Cards (A) · Side-by-Side</strong>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.accentText}};">~112 px height</span>
+      </div>
+      <p style="margin: 0; font-size: 12.5px; color: {{t.muted}}; line-height: 1.5;">Best in narrow split columns (Step 5 Mix beside Export Bundle, or Live Studio 50/50 split). Keeps each speaker&apos;s face immediately next to their line with clear per-host status.</p>
+    </div>
+
+    <div style="padding: 14px 16px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 6px;">
+      <div style="display: flex; align-items: center; justify-content: space-between;">
+        <strong style="font-family: 'Space Grotesk', sans-serif; font-size: 14.5px; color: {{t.text}};">Desk (B) · Facing Dialogue</strong>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.accentText}};">~126 px height</span>
+      </div>
+      <p style="margin: 0; font-size: 12.5px; color: {{t.muted}}; line-height: 1.5;">Best on wide screens and long sentences. Anchors both hosts on opposite edges framing full-width overlap-aware dialogue lines in the center so banter reads naturally back-and-forth.</p>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["studio-dark","daylight-desk"],"default":"studio-dark"},"$preview":{"width":1200,"height":980}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      layout: 'cards',
+      lang: 'zh'
+    };
+  }
+
+  renderVals() {
+    const isDark = (this.props.theme ?? 'studio-dark') === 'studio-dark';
+    const t = isDark ? {
+      bg: '#0e1116',
+      surface: '#151921',
+      well: '#1c222c',
+      stageBg: '#0a0d12',
+      stageBorder: '#232c3b',
+      stageText: '#f1f5f9',
+      stageMuted: '#94a3b8',
+      border: '#283140',
+      borderSoft: '#202836',
+      text: '#f1f5f9',
+      muted: '#94a3b8',
+      accent: '#2dd4bf',
+      accentInk: '#062420',
+      accentSoft: '#102d2b',
+      accentBorder: '#1f5e57',
+      accentText: '#5eead4',
+      hostA: '#60a5fa',
+      hostABorder: '#23446d',
+      hostB: '#fb923c',
+      hostBBorder: '#66381e'
+    } : {
+      bg: '#f4f5f7',
+      surface: '#ffffff',
+      well: '#f8f9fb',
+      stageBg: '#11161f',
+      stageBorder: '#2a3444',
+      stageText: '#f1f5f9',
+      stageMuted: '#9aa7b8',
+      border: '#d6dce5',
+      borderSoft: '#e5eaf0',
+      text: '#111827',
+      muted: '#4b5563',
+      accent: '#0f766e',
+      accentInk: '#ffffff',
+      accentSoft: '#e6f6f4',
+      accentBorder: '#99d6ce',
+      accentText: '#0f766e',
+      hostA: '#60a5fa',
+      hostABorder: '#2c4f82',
+      hostB: '#fb923c',
+      hostBBorder: '#7c4120'
+    };
+
+    const lay = this.state.layout;
+    const isZh = this.state.lang === 'zh';
+    return {
+      t,
+      isCards: lay === 'cards',
+      isDesk: lay === 'desk',
+      isHidden: lay === 'hidden',
+      cardsBg: lay === 'cards' ? t.surface : 'transparent',
+      cardsColor: lay === 'cards' ? t.text : t.muted,
+      deskBg: lay === 'desk' ? t.surface : 'transparent',
+      deskColor: lay === 'desk' ? t.text : t.muted,
+      hiddenBg: lay === 'hidden' ? t.surface : 'transparent',
+      hiddenColor: lay === 'hidden' ? t.text : t.muted,
+      zhBg: isZh ? t.surface : 'transparent',
+      zhColor: isZh ? t.text : t.muted,
+      enBg: !isZh ? t.surface : 'transparent',
+      enColor: !isZh ? t.text : t.muted,
+      nameA: isZh ? 'XZS' : 'ALEX',
+      nameB: isZh ? 'HSH' : 'MAYA',
+      lineA: isZh ? '\u671f\u8282\u76ee\u7684\u611f\u89c9\uff0c\u4e24\u4e2a\u4eba\u540c\u65f6\u7b11\u4e5f\u4e0d\u4f1a\u4e32\u97f3\u3002' : 'So when we laugh over each other, there is zero mic bleed on my track.',
+      lineBPre: isZh ? '\u6765\u4e2a' : 'Exactly \u2014 every',
+      lineBHi: isZh ? '\u7ed3\u679c' : '133 ms',
+      lineBPost: isZh ? '\u5bf9\u554a\uff0c\u8fd9\u5c31\u662f\u53cc\u8f68\u9694\u79bb\u7684\u597d\u5904\u3002' : 'frame feeds straight into your listener stream.',
+      setCards: () => this.setState({ layout: 'cards' }),
+      setDesk: () => this.setState({ layout: 'desk' }),
+      setHidden: () => this.setState({ layout: 'hidden' }),
+      setLangZh: () => this.setState({ lang: 'zh' }),
+      setLangEn: () => this.setState({ lang: 'en' })
+    };
+  }
+}
+</script>
+</body>
+</html>

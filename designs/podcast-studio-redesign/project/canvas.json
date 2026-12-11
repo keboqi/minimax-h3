@@ -1,0 +1,78 @@
+{
+  "v": 3,
+  "attachments": {},
+  "boards": {
+    "AlignAndSFX.dc.html": {
+      "expand": "fill",
+      "h": 1060,
+      "is_interactive": true,
+      "title": "Step 4 · Word Alignment & Track 3 SFX",
+      "w": 1440,
+      "x": 3040,
+      "y": 0
+    },
+    "AvatarSubtitleStage.dc.html": {
+      "expand": "fill",
+      "h": 980,
+      "is_interactive": true,
+      "title": "Compact Avatar + Subtitles · 3 Layout Options",
+      "w": 1200,
+      "x": 4560,
+      "y": 1240
+    },
+    "Main.dc.html": {
+      "expand": "fill",
+      "h": 1060,
+      "is_interactive": true,
+      "title": "Episode Studio · Script & Cast",
+      "w": 1440,
+      "x": 0,
+      "y": 0
+    },
+    "MixAndLive.dc.html": {
+      "expand": "fill",
+      "h": 1120,
+      "is_interactive": true,
+      "title": "Step 5 · 4-Bus Mastering & Live Studio",
+      "w": 1440,
+      "x": 4560,
+      "y": 0
+    },
+    "RenderAndQC.dc.html": {
+      "expand": "fill",
+      "h": 1060,
+      "is_interactive": true,
+      "title": "Step 3 · Dual-Stem Render & Take QC",
+      "w": 1440,
+      "x": 1520,
+      "y": 0
+    }
+  },
+  "createdOnFiles": {
+    "at": "2026-12-12T07:05:00Z",
+    "v": 1
+  },
+  "designSystems": [],
+  "launch": {
+    "view": "canvas"
+  },
+  "notes": {
+    "row-title": {
+      "kind": "title1",
+      "maxW": 6000,
+      "text": "Podcast Studio · 4-Track Workstation Redesign",
+      "w": 240,
+      "x": 0,
+      "y": -260
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "RenderAndQC.dc.html",
+    "AlignAndSFX.dc.html",
+    "MixAndLive.dc.html",
+    "AvatarSubtitleStage.dc.html"
+  ],
+  "pages": [],
+  "title": "Podcast Studio UI/UX Redesign"
+}

@@ -4021,8 +4021,47 @@
       e.currentTarget.textContent = nextHidden ? "Show Hosts" : "Hide Hosts";
     });
   };
-  bindStageToggle("btn-toggle-mix-avatars", "mix-avatar-grid");
   bindStageToggle("btn-toggle-live-avatars", "live-avatar-grid");
+
+  // Step 5 unified Avatar + Subtitles layout switcher: Cards (Option A) | Desk (Option B) | Hidden
+  (() => {
+    const stageEl = $("mix-avatar-stage");
+    const segBtns = document.querySelectorAll("#mix-avatar-layout-seg button");
+    const legacyBtn = $("btn-toggle-mix-avatars");
+    const STORAGE_KEY = "h3_podcast_mix_host_layout";
+    const VALID = new Set(["cards", "desk", "hidden"]);
+
+    const applyMixHostLayout = (mode, persist = true) => {
+      const next = VALID.has(mode) ? mode : "cards";
+      if (stageEl) stageEl.dataset.hostLayout = next;
+      segBtns.forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.hostLayout === next));
+      });
+      if (legacyBtn) {
+        const shown = next !== "hidden";
+        legacyBtn.setAttribute("aria-pressed", String(shown));
+        legacyBtn.textContent = shown ? "Hide Hosts" : "Show Hosts";
+      }
+      if (persist) {
+        try { window.localStorage?.setItem(STORAGE_KEY, next); } catch { /* ignore */ }
+      }
+    };
+
+    let saved = "cards";
+    try {
+      const raw = window.localStorage?.getItem(STORAGE_KEY);
+      if (VALID.has(raw)) saved = raw;
+    } catch { /* ignore */ }
+    applyMixHostLayout(saved, false);
+
+    segBtns.forEach((btn) => {
+      btn.addEventListener("click", () => applyMixHostLayout(btn.dataset.hostLayout || "cards", true));
+    });
+    legacyBtn?.addEventListener("click", () => {
+      const cur = stageEl?.dataset.hostLayout || "cards";
+      applyMixHostLayout(cur === "hidden" ? "cards" : "hidden", true);
+    });
+  })();
 
   $("btn-upload-speaker").addEventListener("click", guard(async () => {
     if (!state.project) return;

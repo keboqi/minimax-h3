@@ -1388,36 +1388,47 @@
           </section>
 
           <div class="cols-2-wide">
-            <!-- Left: Live Karaoke & Overlap-Aware ASS Preview -->
+            <!-- Left: Compact Integrated Virtual Host Stage + Overlap-Aware Subtitles -->
             <section class="card main-col">
               <div class="card-head">
-                <strong class="section-title">Live Word Highlight &amp; Overlap-Aware Subtitles</strong>
-                <div class="seg" role="group" aria-label="Subtitle view" id="sub-view-seg">
-                  <button type="button" data-sub="live" aria-pressed="true">Live Karaoke</button>
-                  <button type="button" data-sub="ass" aria-pressed="false">.ass (\kf)</button>
-                  <button type="button" data-sub="json" aria-pressed="false">words.json</button>
+                <div class="row-gap wrap-gap">
+                  <strong class="section-title">Live Word Highlight &amp; Overlap-Aware Subtitles</strong>
+                  <span class="mono small stage-mint-inline" id="mix-avatar-sync-badge">30 Hz Lip-Sync</span>
+                </div>
+                <div class="row-gap-sm wrap-gap">
+                  <div class="seg" role="group" aria-label="Virtual host stage layout" id="mix-avatar-layout-seg">
+                    <button type="button" data-host-layout="cards" aria-pressed="true" title="Side-by-side host cards with inline subtitles">Cards</button>
+                    <button type="button" data-host-layout="desk" aria-pressed="false" title="Facing hosts framing center dialogue">Desk</button>
+                    <button type="button" data-host-layout="hidden" aria-pressed="false" title="Hide virtual hosts (subtitles only)">Hidden</button>
+                  </div>
+                  <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-toggle-mix-avatars" aria-pressed="true" hidden>Hide Hosts</button>
+                  <div class="seg" role="group" aria-label="Subtitle view" id="sub-view-seg">
+                    <button type="button" data-sub="live" aria-pressed="true">Live Karaoke</button>
+                    <button type="button" data-sub="ass" aria-pressed="false">.ass (\kf)</button>
+                    <button type="button" data-sub="json" aria-pressed="false">words.json</button>
+                  </div>
                 </div>
               </div>
               <div class="card-body stack-sm scroll-y">
-                <div class="avatar-stage" id="mix-avatar-stage">
-                  <div class="row-between avatar-stage-bar">
-                    <span class="mono small stage-muted">Virtual Host Stage · <strong id="mix-avatar-sync-badge" class="stage-mint">30 Hz Lip-Sync</strong></span>
-                    <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-toggle-mix-avatars" aria-pressed="true">Hide Hosts</button>
-                  </div>
-                  <div class="avatar-stage-grid" id="mix-avatar-grid">
-                    <div class="avatar-slot is-a">
+                <div class="avatar-karaoke-stage" id="mix-avatar-stage" data-host-layout="cards">
+                  <div class="mix-stage-body" id="mix-avatar-grid">
+                    <div class="avatar-slot is-a" id="mix-avatar-slot-a">
                       <canvas id="mix-avatar-a" class="avatar-canvas"></canvas>
                       <span class="avatar-slot-badge is-a" id="mix-avatar-label-a">Alex</span>
                     </div>
-                    <div class="avatar-slot is-b">
+                    <div class="karaoke-line karaoke-a" id="karaoke-line-a">
+                      <span class="karaoke-spk" id="k-spk-a">Alex</span>
+                      <span id="k-text-a" class="karaoke-words">Press Play after building the 4-bus mix to watch synchronized word highlighting.</span>
+                    </div>
+                    <div class="karaoke-line karaoke-b" id="karaoke-line-b">
+                      <span class="karaoke-spk" id="k-spk-b">Maya</span>
+                      <span id="k-text-b" class="karaoke-words">Overlapping lines stack cleanly without colliding.</span>
+                    </div>
+                    <div class="avatar-slot is-b" id="mix-avatar-slot-b">
                       <canvas id="mix-avatar-b" class="avatar-canvas"></canvas>
                       <span class="avatar-slot-badge is-b" id="mix-avatar-label-b">Maya</span>
                     </div>
                   </div>
-                </div>
-                <div class="karaoke-stage" id="karaoke-stage">
-                  <div class="karaoke-line karaoke-a"><span class="karaoke-spk" id="k-spk-a">Alex</span><span id="k-text-a" class="karaoke-words">Press Play after building the 3-bus mix to watch synchronized word highlighting.</span></div>
-                  <div class="karaoke-line karaoke-b"><span class="karaoke-spk" id="k-spk-b">Maya</span><span id="k-text-b" class="karaoke-words">Overlapping lines stack cleanly without colliding.</span></div>
                 </div>
                 <div id="mix-transcript-scenes" class="row-gap wrap-gap"></div>
                 <div id="live-transcript-box" class="word-chips live-transcript-scroll"></div>
@@ -1583,8 +1594,8 @@
               <div class="card-body stack-md scroll-y">
                 <audio id="live-audio-player" class="audio-bar" controls playsinline hidden></audio>
 
-                <!-- Virtual Host Stage (Live Studio) -->
-                <div class="avatar-stage" id="live-avatar-stage">
+                <!-- Virtual Host Stage (Live Studio · Compact) -->
+                <div class="avatar-stage live-avatar-stage" id="live-avatar-stage">
                   <div class="row-between avatar-stage-bar">
                     <span class="mono small stage-muted">Live Virtual Hosts · <strong class="stage-mint">30 Hz Clock-Locked</strong></span>
                     <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-toggle-live-avatars" aria-pressed="true">Hide Hosts</button>
