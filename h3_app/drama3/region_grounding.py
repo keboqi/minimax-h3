@@ -21,15 +21,25 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 import json
+import logging
 from math import isfinite
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+import re
+import time
+from typing import Any, Callable, Mapping, Sequence
 
 from h3_app.drama3.effect_regions import MAX_REGIONS, classify_region_role
 from h3_app.drama3.visual_plan import _reply_json
 from h3_app.errors import H3Error
+from h3_app.jobs import check_cancelled
 from h3_app.llm import decisions
 from h3_app.prompt_writers.common import read_system_prompt, write_prompt
+
+_LOG = logging.getLogger(__name__)
+_RATE_LIMIT_RE = re.compile(r"\b429\b|rate[\s_-]*limit|resource[\s_-]*exhausted|too many requests|quota", re.IGNORECASE)
+_RETRY_AFTER_RE = re.compile(r"(?:retry(?:\s+after|\s+in)?|wait)\s+(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?", re.IGNORECASE)
+_RATE_LIMIT_BACKOFF_SECONDS = (8.0, 16.0, 30.0, 45.0)
+_MAX_RATE_LIMIT_WAIT_SECONDS = 65.0
 
 VALID_ROLES = frozenset({"character", "light_source", "opening", "shelter", "surface", "display", "object"})
 
@@ -179,6 +189,32 @@ def parse_vlm_grounding_reply(reply: str | Mapping[str, Any], *, max_regions: in
     return proposals
 
 
+def _rate_limit_wait_seconds(message: str, attempt: int) -> float | None:
+    """Return wait duration in seconds if `message` indicates an HTTP 429 / rate limit, else None."""
+    if not _RATE_LIMIT_RE.search(str(message or "")):
+        return None
+    fallback = _RATE_LIMIT_BACKOFF_SECONDS[min(attempt, len(_RATE_LIMIT_BACKOFF_SECONDS) - 1)]
+    match = _RETRY_AFTER_RE.search(str(message or ""))
+    if match:
+        try:
+            parsed = float(match.group(1))
+            if isfinite(parsed) and parsed > 0:
+                return min(_MAX_RATE_LIMIT_WAIT_SECONDS, max(2.0, parsed + 1.0))
+        except ValueError:
+            pass
+    return fallback
+
+
+def _sleep_cancellable(seconds: float) -> None:
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        check_cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(1.0, remaining))
+
+
 def ground_regions_vlm(
     image_path: str | Path,
     *,
@@ -187,8 +223,10 @@ def ground_regions_vlm(
     writer: tuple[Any, ...] | None = None,
     runtime=None,
     max_regions: int = MAX_REGIONS,
+    max_rate_limit_retries: int = 4,
+    on_status: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Use a Vision LLM to detect & localize visible scene elements for SAM 3.1."""
+    """Use a Vision LLM to detect & localize visible scene elements for SAM 3.1 (auto-retrying 429s)."""
     img = Path(image_path)
     if not img.is_file():
         raise H3Error(f"Shot image not found for grounding: {img}")
@@ -223,25 +261,40 @@ def ground_regions_vlm(
             "", "", "Global", "", "", None,
         )
 
-    reply, status = write_prompt(
-        prompt=request_str,
-        request_text=request_str,
-        model=model,
-        temporary_api_key=gemini_key,
-        backend=backend,
-        openai_api_key=openai_key,
-        openai_model=openai_model,
-        openai_base_url=openai_url,
-        target="Sound Stage region grounding",
-        system_path=system_path,
-        system_prompt_override=system_prompt,
-        media_values=[("<Shot Image>", img)],
-        context="",
-        temperature=0.2,
-        json_output=True,
-    )
-    if status.startswith("Prompt enhancement failed"):
-        raise H3Error(status)
+    retries = max(0, int(max_rate_limit_retries))
+    reply = ""
+    status = ""
+    for attempt in range(retries + 1):
+        check_cancelled()
+        reply, status = write_prompt(
+            prompt=request_str,
+            request_text=request_str,
+            model=model,
+            temporary_api_key=gemini_key,
+            backend=backend,
+            openai_api_key=openai_key,
+            openai_model=openai_model,
+            openai_base_url=openai_url,
+            target="Sound Stage region grounding",
+            system_path=system_path,
+            system_prompt_override=system_prompt,
+            media_values=[("<Shot Image>", img)],
+            context="",
+            temperature=0.2,
+            json_output=True,
+        )
+        if not status.startswith("Prompt enhancement failed"):
+            break
+        wait_s = _rate_limit_wait_seconds(status, attempt)
+        if wait_s is None or attempt >= retries:
+            _LOG.warning("VLM region grounding failed for %s: %s", img.name, status)
+            raise H3Error(status)
+        msg = f"Rate limited (429) — waiting {int(round(wait_s))}s before VLM retry {attempt + 1}/{retries}…"
+        _LOG.warning("VLM region grounding rate-limited for %s (%s); waiting %.1fs (attempt %d/%d)",
+                     img.name, status, wait_s, attempt + 1, retries)
+        if on_status is not None:
+            on_status(msg)
+        _sleep_cancellable(wait_s)
     return parse_vlm_grounding_reply(reply, max_regions=max_regions)
 
 

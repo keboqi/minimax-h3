@@ -335,9 +335,11 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       dups ? `${dups} dup` : "",
       rej ? `${rej} filtered` : "",
     ].filter(Boolean).join(" · ");
-    return h("details", {class: "muted small", style: {marginTop: "6px"}},
+    const prefix = report.source === "concepts_fallback" ? "Fallback (concepts)" : "VLM detected";
+    return h("details", {class: "muted small", style: {marginTop: "6px"}, open: Boolean(report.error)},
       h("summary", {style: {cursor: "pointer"}},
-        `VLM detected ${report.proposed_count} → SAM caught ${report.matched_count}${extras ? ` (${extras})` : ""}`),
+        `${prefix} ${report.proposed_count} → SAM caught ${report.matched_count}${extras ? ` (${extras})` : ""}`),
+      report.error ? h("div", {style: {marginTop: "4px", color: "var(--warn)"}}, `VLM fallback reason: ${report.error}`) : null,
       h("div", {style: {marginTop: "4px", display: "flex", flexDirection: "column", gap: "2px"}},
         ...report.items.map((it) => h("div", {}, formatReportItem(it)))));
   };

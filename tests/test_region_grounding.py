@@ -206,6 +206,43 @@ class RegionGroundingTests(unittest.TestCase):
             self.assertEqual(res, [{"id": "region_1", "label": "person"}])
             mock_seg.assert_called_once()
 
+    def test_ground_regions_vlm_retries_429_with_wait_and_status_messaging(self):
+        with TemporaryDirectory() as tmp:
+            still = Path(tmp) / "shot.png"
+            Image.new("RGB", (64, 48), (40, 50, 70)).save(still)
+            ok_reply = json.dumps({
+                "regions": [
+                    {
+                        "label": "lamp",
+                        "prompt": "lamp",
+                        "role": "light_source",
+                        "box_2d": [200, 200, 500, 500],
+                        "include": [[0.35, 0.35], [0.38, 0.40]],
+                    }
+                ]
+            })
+            responses = [
+                ("", "Prompt enhancement failed: HTTP 429 RESOURCE_EXHAUSTED, please retry in 12.5s"),
+                (ok_reply, "Enhanced"),
+            ]
+            statuses = []
+            waits = []
+            with (
+                patch.object(region_grounding, "write_prompt", side_effect=responses) as mock_write,
+                patch.object(region_grounding, "_sleep_cancellable", side_effect=lambda s: waits.append(s)),
+            ):
+                proposals = region_grounding.ground_regions_vlm(
+                    still,
+                    on_status=statuses.append,
+                )
+            self.assertEqual(mock_write.call_count, 2)
+            self.assertEqual(len(proposals), 1)
+            self.assertEqual(proposals[0]["label"], "lamp")
+            self.assertEqual(waits, [13.5])
+            self.assertEqual(len(statuses), 1)
+            self.assertIn("429", statuses[0])
+            self.assertIn("14s", statuses[0])
+
 
 if __name__ == "__main__":
     unittest.main()

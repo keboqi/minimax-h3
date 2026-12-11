@@ -1,6 +1,7 @@
 """Create and reuse source-sized SAM 3.1 masks for finished Sound Stage stills."""
 
 import json
+import logging
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -811,27 +812,52 @@ def segment_vlm(
     verify_masks: bool = False,
     refine_roles: bool = False,
     fallback_to_concepts: bool = True,
+    on_status=None,
 ) -> list[dict]:
     """Run Vision LLM grounding followed by hybrid text + point SAM 3.1 segmentation."""
     from h3_app.drama3.region_grounding import ground_regions_vlm
 
     label_list = list(labels) if labels else (concepts(row, subjects or {}) if row is not None else [])
-    def _fallback():
-        if refine_roles:
-            return segment(path, label_list, services, runtime, refine_roles=True, api_key=api_key)
-        return segment(path, label_list, services, runtime)
+    def _fallback(reason: str):
+        logging.getLogger(__name__).warning("Falling back to concept SAM segmentation for %s: %s", Path(path).name, reason)
+        if on_status is not None:
+            on_status(f"VLM unavailable ({reason[:80]}) — falling back to concept SAM…")
+        regions = (
+            segment(path, label_list, services, runtime, refine_roles=True, api_key=api_key)
+            if refine_roles
+            else segment(path, label_list, services, runtime)
+        )
+        p = Path(path)
+        report = {
+            "source": "concepts_fallback",
+            "error": reason,
+            "proposed_count": len(label_list),
+            "matched_count": len(regions),
+            "items": [
+                {"label": lbl, "prompt": lbl, "status": "matched" if any(r.get("label") == lbl for r in regions) else "missed", "via": "concepts"}
+                for lbl in label_list
+            ],
+            "matched": [r.get("label", "") for r in regions],
+            "missed": [lbl for lbl in label_list if not any(r.get("label") == lbl for r in regions)],
+            "duplicates": [],
+            "rejected_verify": [],
+        }
+        rpath = grounding_report_path(p.parent, p.name)
+        rpath.parent.mkdir(parents=True, exist_ok=True)
+        rpath.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+        return regions
 
     try:
         proposals = ground_regions_vlm(
-            path, row=row, subjects=subjects, writer=writer, runtime=runtime
+            path, row=row, subjects=subjects, writer=writer, runtime=runtime, on_status=on_status
         )
-    except H3Error:
+    except H3Error as exc:
         if fallback_to_concepts and label_list:
-            return _fallback()
+            return _fallback(str(exc))
         raise
 
     if not proposals and fallback_to_concepts and label_list:
-        return _fallback()
+        return _fallback("VLM returned 0 regions")
 
     return segment_grounded(
         path,

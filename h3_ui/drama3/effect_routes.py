@@ -175,6 +175,9 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                                 s["key"]: {"kind": s.get("kind", ""), "anchor": s.get("description", "")}
                                 for s in subj_info if s.get("key")
                             }
+                            def _on_vlm_status(msg, idx=index, total=len(pending)):
+                                run.status = f"Shot {idx}/{total}: {msg}"
+
                             effect_regions.segment_vlm(
                                 folder / image,
                                 labels=labels,
@@ -186,6 +189,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                                 api_key=decision_key,
                                 verify_masks=verify_masks,
                                 refine_roles=refine_roles,
+                                on_status=_on_vlm_status,
                             )
                             rep = effect_regions.read_grounding_report(folder, image)
                             if rep:
@@ -512,6 +516,9 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                                 effect_regions.prepare(services)
                                 check_cancelled()
                                 subj_info = cur_item.get("subjects_info") or ()
+                                def _on_shot_vlm_status(msg, num=cur_item["index"] + 1):
+                                    run.status = f"Shot {num}: {msg}"
+
                                 effect_regions.segment_vlm(
                                     cur_folder / cur_item["image"],
                                     labels=cur_item["labels"],
@@ -527,6 +534,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                                     services=services,
                                     runtime=runtime,
                                     writer=writer,
+                                    on_status=_on_shot_vlm_status,
                                 )
                                 yield run.status
                             if need_depth:
