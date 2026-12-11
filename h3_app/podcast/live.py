@@ -43,6 +43,7 @@ from .schema import (
     next_scene_id,
     normalize_language_code,
     normalize_scene,
+    parse_beat_at_s,
     resolve_project_file,
 )
 from .speakers import (
@@ -311,11 +312,11 @@ _LIVE_BEATS_HEADERS: dict[str, str] = {
     ),
 }
 
-def normalize_live_beats(raw: Any) -> list[dict[str, str]]:
-    """Normalize ordered live speaker beats (`speaker`, optional `cue`, `text`)."""
+def normalize_live_beats(raw: Any) -> list[dict[str, Any]]:
+    """Normalize ordered live speaker beats (`speaker`, optional `cue`, `text`, optional `at_s`)."""
     if not isinstance(raw, (list, tuple)):
         return []
-    out: list[dict[str, str]] = []
+    out: list[dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, dict):
             continue
@@ -325,7 +326,11 @@ def normalize_live_beats(raw: Any) -> list[dict[str, str]]:
         text = " ".join(str(item.get("text") or "").split()).strip()[:500]
         if not text and not cue:
             continue
-        out.append({"speaker": spk, "cue": cue, "text": text or cue})
+        entry: dict[str, Any] = {"speaker": spk, "cue": cue, "text": text or cue}
+        at_s = parse_beat_at_s(item.get("at_s"))
+        if at_s is not None:
+            entry["at_s"] = at_s
+        out.append(entry)
         if len(out) >= 16:
             break
     return out
@@ -682,7 +687,7 @@ class LiveDirection:
     language: str = ""  # "" / "auto" or explicit Haru language code ("en", "zh", ...)
     first_speaker: str = "host_a"  # "host_a" | "host_b"
     guidance_scale: float = DEFAULT_GUIDANCE_SCALE
-    beats: list[dict[str, str]] = field(default_factory=list)
+    beats: list[dict[str, Any]] = field(default_factory=list)
     explicit_first_speaker: bool = False
     beats_updated: bool = True
 
@@ -1288,7 +1293,7 @@ class LiveSimulatorRunner:
             open_kwargs["pace_realtime"] = bool(self._pace_realtime)
             if not self._pace_realtime:
                 open_kwargs["step_pace_s"] = 0.0
-            if use_amphion_timed and direction.beats:
+            if use_amphion_timed and amphion_serving.amphion_beat0_uses_kickoff(direction.beats):
                 b0 = direction.beats[0]
                 b0_is_a = str(b0.get("speaker") or "host_a") != "host_b"
                 open_kwargs["speak_first_a"] = b0_is_a
@@ -1682,13 +1687,22 @@ class LiveSimulatorRunner:
                 next_wall = time.monotonic()
 
             is_amphion_live = self.config.backend == "amphion_live"
-            timed_live_beats = (
-                list(self.direction.beats)
-                if (is_amphion_live and self.config.beat_mode == "timed" and self.direction.beats)
+            use_amphion_timed_live = bool(is_amphion_live and self.config.beat_mode == "timed")
+            timed_live_schedule: list[tuple[float, int, dict[str, Any]]] = (
+                amphion_serving.schedule_amphion_live_beats(
+                    self.direction.beats,
+                    default_interval_s=LIVE_AMPHION_BEAT_INTERVAL_S,
+                    start_offset_s=0.0,
+                )
+                if (use_amphion_timed_live and self.direction.beats)
                 else []
             )
-            timed_live_next_idx = 1 if timed_live_beats else 0
-            timed_live_next_s = LIVE_AMPHION_BEAT_INTERVAL_S
+            timed_live_pos = 0
+            timed_live_triggered: set[int] = (
+                {0}
+                if (use_amphion_timed_live and amphion_serving.amphion_beat0_uses_kickoff(self.direction.beats))
+                else set()
+            )
             name_a = str(self.host_a_cfg.get("name") or "Host A").strip()
             name_b = str(self.host_b_cfg.get("name") or "Host B").strip()
 
@@ -1806,25 +1820,27 @@ class LiveSimulatorRunner:
                         cur_elapsed=elapsed_s,
                         auto=False,
                     ):
-                        if isinstance(req_beat.get("index"), int) and req_beat["index"] >= timed_live_next_idx:
-                            timed_live_next_idx = req_beat["index"] + 1
-                            timed_live_next_s = elapsed_s + LIVE_AMPHION_BEAT_INTERVAL_S
+                        if isinstance(req_beat.get("index"), int):
+                            timed_live_triggered.add(req_beat["index"])
 
                 # AmphionLive auto-timed beat trigger schedule in Live Studio (`beat_mode == "timed"`).
-                if (
-                    is_amphion_live
-                    and timed_live_beats
-                    and timed_live_next_idx < len(timed_live_beats)
-                    and elapsed_s >= timed_live_next_s
-                ):
-                    _inject_amphion_live_beat(
-                        timed_live_beats[timed_live_next_idx],
-                        beat_idx=timed_live_next_idx,
-                        cur_elapsed=elapsed_s,
-                        auto=True,
-                    )
-                    timed_live_next_idx += 1
-                    timed_live_next_s = elapsed_s + LIVE_AMPHION_BEAT_INTERVAL_S
+                if use_amphion_timed_live and timed_live_schedule:
+                    while (
+                        timed_live_pos < len(timed_live_schedule)
+                        and timed_live_schedule[timed_live_pos][1] in timed_live_triggered
+                    ):
+                        timed_live_pos += 1
+                    if timed_live_pos < len(timed_live_schedule):
+                        sched_s, sched_idx, sched_beat = timed_live_schedule[timed_live_pos]
+                        if elapsed_s >= sched_s:
+                            _inject_amphion_live_beat(
+                                sched_beat,
+                                beat_idx=sched_idx,
+                                cur_elapsed=elapsed_s,
+                                auto=True,
+                            )
+                            timed_live_triggered.add(sched_idx)
+                            timed_live_pos += 1
 
                 if session_signaled_done and tick < cap_ticks:
                     with self._lock:
@@ -1946,17 +1962,39 @@ class LiveSimulatorRunner:
                             if cand_dir.background.strip() and cand_dir.background.strip() != prev_dir.background.strip():
                                 parts.append(cand_dir.background.strip())
                             if cand_dir.beats_updated and cand_dir.beats:
-                                timed_live_beats = list(cand_dir.beats)
-                                timed_live_next_idx = 1
-                                timed_live_next_s = elapsed_s + LIVE_AMPHION_BEAT_INTERVAL_S
-                                b0 = cand_dir.beats[0]
-                                target_role = "host_b" if str(b0.get("speaker") or "") == "host_b" else "host_a"
-                                pivot_cue = amphion_serving.format_amphion_beat_injection(
-                                    b0,
-                                    speaker_name=name_b if target_role == "host_b" else name_a,
-                                    partner_name=name_a if target_role == "host_b" else name_b,
-                                    language=self._active_lang or "en",
+                                timed_live_schedule = (
+                                    amphion_serving.schedule_amphion_live_beats(
+                                        cand_dir.beats,
+                                        default_interval_s=LIVE_AMPHION_BEAT_INTERVAL_S,
+                                        start_offset_s=elapsed_s,
+                                    )
+                                    if use_amphion_timed_live
+                                    else []
                                 )
+                                timed_live_pos = 0
+                                if amphion_serving.amphion_beat0_uses_kickoff(cand_dir.beats):
+                                    timed_live_triggered = {0}
+                                    b0 = cand_dir.beats[0]
+                                    target_role = "host_b" if str(b0.get("speaker") or "") == "host_b" else "host_a"
+                                    pivot_cue = amphion_serving.format_amphion_beat_injection(
+                                        b0,
+                                        speaker_name=name_b if target_role == "host_b" else name_a,
+                                        partner_name=name_a if target_role == "host_b" else name_b,
+                                        language=self._active_lang or "en",
+                                    )
+                                else:
+                                    timed_live_triggered = set()
+                                    pivot_text = " — ".join(parts)
+                                    pivot_cue = (
+                                        amphion_serving.format_amphion_beat_injection(
+                                            {"text": pivot_text},
+                                            speaker_name=name_b if target_role == "host_b" else name_a,
+                                            partner_name=name_a if target_role == "host_b" else name_b,
+                                            language=self._active_lang or "en",
+                                        )
+                                        if pivot_text
+                                        else ""
+                                    )
                             else:
                                 pivot_text = " — ".join(parts) or cand_dir.topic.strip()
                                 pivot_cue = amphion_serving.format_amphion_beat_injection(

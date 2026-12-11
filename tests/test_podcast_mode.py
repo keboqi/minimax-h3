@@ -6149,6 +6149,193 @@ class AmphionLiveBackendTests(unittest.TestCase):
         self.assertTrue(any(e.get("type") == "pivoted" and e.get("inline_inject") is True for e in live_events))
         self.assertTrue(any(e.get("type") == "rollover" and e.get("native_continuation") is True for e in live_events))
 
+    def test_amphion_custom_beat_trigger_times(self) -> None:
+        from h3_app.podcast import amphion_serving
+
+        # 1) Schema & Live beat normalization preserve valid optional `at_s` and drop blank/invalid values.
+        sc = schema.normalize_scene(
+            {
+                "scene_id": "sc_01",
+                "title": "Custom Timed Beats",
+                "display_script": [
+                    {"speaker": "host_a", "text": "Beat 1", "at_s": 0},
+                    {"speaker": "host_b", "text": "Beat 2", "at_s": "25.5"},
+                    {"speaker": "host_a", "text": "Beat 3", "at_s": ""},
+                    {"speaker": "host_b", "text": "Beat 4", "at_s": -5},
+                ],
+            },
+            0,
+        )
+        self.assertEqual(sc["display_script"][0].get("at_s"), 0)
+        self.assertEqual(sc["display_script"][1].get("at_s"), 25.5)
+        self.assertNotIn("at_s", sc["display_script"][2])
+        self.assertNotIn("at_s", sc["display_script"][3])
+
+        live_beats = live.normalize_live_beats([
+            {"speaker": "host_a", "cue": "Hook", "text": "Open", "at_s": 5},
+            {"speaker": "host_b", "cue": "Flip", "text": "Pushback", "at_s": None},
+        ])
+        self.assertEqual(live_beats[0].get("at_s"), 5)
+        self.assertNotIn("at_s", live_beats[1])
+
+        # 2) Offline schedule_amphion_beats: all-custom, mixed interpolation, and explicit Beat 0 > 0.
+        all_custom = [
+            {"speaker": "host_a", "text": "B0", "at_s": 0},
+            {"speaker": "host_b", "text": "B1", "at_s": 15},
+            {"speaker": "host_a", "text": "B2", "at_s": 55},
+            {"speaker": "host_b", "text": "B3", "at_s": 105},
+        ]
+        self.assertTrue(amphion_serving.amphion_beat0_uses_kickoff(all_custom))
+        self.assertEqual(
+            [(t, i) for t, i, _ in amphion_serving.schedule_amphion_beats(all_custom, 120.0)],
+            [(15.0, 1), (55.0, 2), (105.0, 3)],
+        )
+
+        mixed_mid = [
+            {"speaker": "host_a", "text": "B0"},
+            {"speaker": "host_b", "text": "B1", "at_s": 20},
+            {"speaker": "host_a", "text": "B2"},
+            {"speaker": "host_b", "text": "B3", "at_s": 100},
+        ]
+        self.assertEqual(
+            [(t, i) for t, i, _ in amphion_serving.schedule_amphion_beats(mixed_mid, 120.0)],
+            [(20.0, 1), (60.0, 2), (100.0, 3)],
+        )
+
+        mixed_tail = [
+            {"speaker": "host_a", "text": "B0"},
+            {"speaker": "host_b", "text": "B1", "at_s": 15},
+            {"speaker": "host_a", "text": "B2"},
+            {"speaker": "host_b", "text": "B3"},
+        ]
+        self.assertEqual(
+            [(t, i) for t, i, _ in amphion_serving.schedule_amphion_beats(mixed_tail, 120.0)],
+            [(15.0, 1), (50.0, 2), (85.0, 3)],
+        )
+
+        delayed_b0 = [
+            {"speaker": "host_a", "text": "B0", "at_s": 10},
+            {"speaker": "host_b", "text": "B1"},
+            {"speaker": "host_a", "text": "B2", "at_s": 90},
+        ]
+        self.assertFalse(amphion_serving.amphion_beat0_uses_kickoff(delayed_b0))
+        self.assertEqual(
+            [(t, i) for t, i, _ in amphion_serving.schedule_amphion_beats(delayed_b0, 120.0)],
+            [(10.0, 0), (50.0, 1), (90.0, 2)],
+        )
+
+        # 3) Offline `_run_crosswired_websocket_scene` honors explicit `at_s` (including Beat 0 > 0) instead of 0/30/60/90.
+        offline_injected: list[tuple[str, str, bool]] = []
+        voiced = np.full(schema.FRAME_SAMPLES, 0.08, dtype=np.float32)
+        silent = np.zeros(schema.FRAME_SAMPLES, dtype=np.float32)
+        tick0 = haru_serving.DuplexTick(voiced, silent, "Opening.", "", {"is_pad": False}, {"is_pad": True})
+
+        class _FakeTimedPair:
+            def step(self, _fa, _fb, **_kw):
+                return haru_serving.DuplexTick(voiced, voiced, "A", "B", {"is_pad": False}, {"is_pad": False})
+
+            def inject_text(self, role: str, text: str, *, respond: bool = False) -> None:
+                offline_injected.append((role, text, respond))
+
+            def close(self) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                self.close()
+
+        custom_beats = [
+            {"speaker": "host_a", "cue": "Delayed Hook", "text": "Drop the 122B reveal at 1 second", "at_s": 1.0},
+            {"speaker": "host_b", "cue": "Fast Follow", "text": "Counter with NVFP4 stats at 2 seconds", "at_s": 2.0},
+        ]
+        cfg = haru_serving.HaruServerConfig(backend="amphion_live", port=8765, beat_mode="timed")
+        with mock.patch.object(amphion_serving.AmphionDuplexPair, "open", return_value=(_FakeTimedPair(), tick0)) as amp_open:
+            haru_serving._run_crosswired_websocket_scene(
+                cfg,
+                ref_a_b64="",
+                ref_b_b64="",
+                card_a={"name": "Alex", "partner": "Maya", "language": "en", "is_first_speaker": True},
+                card_b={"name": "Maya", "partner": "Alex", "language": "en", "is_first_speaker": False},
+                guidance_scale=1.7,
+                target_duration_s=120.0,
+                max_frames=25,  # ~3.33 s -> both custom beats (1.0 s, 2.0 s) must fire; auto (60 s) would not!
+                timed_beats=custom_beats,
+            )
+        self.assertNotIn("kickoff_text_override", amp_open.call_args.kwargs)
+        self.assertEqual(len(offline_injected), 2)
+        self.assertEqual(offline_injected[0][0], "host_a")
+        self.assertIn("Drop the 122B reveal", offline_injected[0][1])
+        self.assertEqual(offline_injected[1][0], "host_b")
+        self.assertIn("Counter with NVFP4 stats", offline_injected[1][1])
+
+        # 4) Live Studio `schedule_amphion_live_beats` honors custom `at_s` and auto-triggers on time.
+        live_sched = amphion_serving.schedule_amphion_live_beats(
+            [
+                {"speaker": "host_a", "text": "B0"},
+                {"speaker": "host_b", "text": "B1", "at_s": 10},
+                {"speaker": "host_a", "text": "B2"},
+            ],
+            default_interval_s=22.0,
+            start_offset_s=5.0,
+        )
+        self.assertEqual([(t, i) for t, i, _ in live_sched], [(15.0, 1), (37.0, 2)])
+
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.create(example=True)
+        proj["serving"] = {
+            **proj["serving"],
+            "backend": "amphion_live",
+            "port": 8765,
+            "model_path": "AmphionLive/AmphionLive-1.0-9B",
+            "beat_mode": "timed",
+        }
+        preset_wav = self.root / "preset_custom_at.wav"
+        preset_wav.write_bytes(_tone_wav_bytes(3.0, rate=24000, freq=220.0))
+
+        live_injected: list[tuple[str, str, bool]] = []
+
+        class _FakeLiveCustomPair:
+            def step(self, _fa, _fb, **_kw):
+                return haru_serving.DuplexTick(silent, silent, "", "", {"is_pad": True}, {"is_pad": True})
+
+            def inject_text(self, role: str, text: str, *, respond: bool = False) -> None:
+                live_injected.append((role, text, respond))
+
+            def close(self) -> None:
+                pass
+
+        live_events: list[dict[str, object]] = []
+        with (
+            mock.patch("h3_app.podcast.live.resolve_preset_audio", return_value=preset_wav),
+            mock.patch.object(amphion_serving.AmphionDuplexPair, "open", return_value=(_FakeLiveCustomPair(), tick0)),
+        ):
+            runner = live.LiveSimulatorRunner(
+                proj,
+                self.runtime,
+                live.LiveDirection(
+                    topic="Custom Live Timing",
+                    language="en",
+                    first_speaker="host_a",
+                    beats=[
+                        {"speaker": "host_a", "text": "Opening beat"},
+                        {"speaker": "host_b", "text": "Auto fire at 0.4s", "at_s": 0.4},
+                        {"speaker": "host_a", "text": "Manually triggered early", "at_s": 0.8},
+                    ],
+                ),
+                on_event=live_events.append,
+                audio_mode="pcm16",
+                anti_loop=False,
+            )
+            # Trigger Beat #3 manually before its 0.8s scheduled time -> must NOT fire a second time at 0.8s!
+            runner.request_beat_trigger({"index": 2, "speaker": "host_a", "text": "Manually triggered early"})
+            runner.run(pace_realtime=False, max_ticks=10)
+
+        triggered_indices = [e.get("index") for e in live_events if e.get("type") == "beat_triggered"]
+        self.assertEqual(triggered_indices.count(1), 1, f"Expected Beat 1 to auto-fire once at 0.4s: {live_events}")
+        self.assertEqual(triggered_indices.count(2), 1, f"Expected manually triggered Beat 2 not to double-fire: {live_events}")
+
 
 if __name__ == "__main__":
     unittest.main()

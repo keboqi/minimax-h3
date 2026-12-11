@@ -20,6 +20,7 @@ from .schema import (
     atomic_write_json,
     clamp,
     normalize_language_code,
+    parse_beat_at_s,
     path_lock,
 )
 
@@ -170,10 +171,10 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
 )
 
 
-def _normalize_scenario_beats(raw: Any) -> list[dict[str, str]]:
+def _normalize_scenario_beats(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, (list, tuple)):
         return []
-    out: list[dict[str, str]] = []
+    out: list[dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, dict):
             continue
@@ -183,7 +184,11 @@ def _normalize_scenario_beats(raw: Any) -> list[dict[str, str]]:
         text = " ".join(str(item.get("text") or "").split()).strip()[:500]
         if not text and not cue:
             continue
-        out.append({"speaker": spk, "cue": cue, "text": text or cue})
+        entry: dict[str, Any] = {"speaker": spk, "cue": cue, "text": text or cue}
+        at_s = parse_beat_at_s(item.get("at_s"))
+        if at_s is not None:
+            entry["at_s"] = at_s
+        out.append(entry)
         if len(out) >= 16:
             break
     return out

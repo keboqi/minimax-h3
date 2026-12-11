@@ -1317,6 +1317,8 @@
     if (previewBtn) previewBtn.setAttribute("aria-pressed", String(state.showCardPreview));
     if (previewBox) previewBox.hidden = !state.showCardPreview;
 
+    const showBeatTime = isAmphionBackend();
+    const isEmbedBeatMode = (state.project.serving?.beat_mode || "timed") === "embed";
     $("display-turns").replaceChildren(...sc.display_script.map((turn, tIdx) => {
       const sel = h("select", {
         "aria-label": "Turn speaker",
@@ -1325,6 +1327,40 @@
         h("option", { value: "host_a", selected: turn.speaker === "host_a", text: `Host A · ${nameA}` }),
         h("option", { value: "host_b", selected: turn.speaker === "host_b", text: `Host B · ${nameB}` }),
       );
+      const atWrap = showBeatTime
+        ? h("label", {
+            class: `beat-time-wrap mono${isEmbedBeatMode ? " is-dim" : ""}`,
+            title: isEmbedBeatMode
+              ? "Optional trigger second (used when AmphionLive Beat Mode is set to Timed Triggers)"
+              : "Optional AmphionLive Timed trigger second (leave blank to auto-space evenly across chapter duration)",
+          },
+            h("span", { text: "@" }),
+            h("input", {
+              type: "number",
+              class: "beat-time-input mono",
+              min: "0",
+              max: "3600",
+              step: "1",
+              placeholder: "auto",
+              value: turn.at_s !== undefined && turn.at_s !== null && turn.at_s !== "" ? String(turn.at_s) : "",
+              "aria-label": `Beat ${tIdx + 1} trigger time in seconds`,
+              oninput: (e) => {
+                const raw = e.target.value.trim();
+                if (!raw) {
+                  delete sc.display_script[tIdx].at_s;
+                } else {
+                  const v = Number(raw);
+                  if (Number.isFinite(v) && v >= 0) {
+                    const clamped = Math.min(3600, Math.round(v * 10) / 10);
+                    sc.display_script[tIdx].at_s = Number.isInteger(clamped) ? clamped : clamped;
+                  }
+                }
+                markDirty();
+              },
+            }),
+            h("span", { text: "s" }),
+          )
+        : null;
       const cueInput = h("input", {
         type: "text",
         class: "beat-cue-input",
@@ -1377,6 +1413,7 @@
           h("div", { class: "row-gap-sm" },
             h("span", { class: "beat-num mono", text: String(tIdx + 1) }),
             sel,
+            ...(atWrap ? [atWrap] : []),
           ),
           h("div", { class: "row-gap-sm" }, moveUp, moveDown, del),
         ),
@@ -2012,10 +2049,12 @@
       if (!beats.length) {
         beatsEl.replaceChildren(h("span", { class: "muted", text: "No beats defined for this chapter." }));
       } else {
+        const showAtTag = isAmphionBackend() && (state.project.serving?.beat_mode || "timed") === "timed";
         beatsEl.replaceChildren(...beats.map((b, i) => {
           const isB = b.speaker === "host_b";
+          const atTag = showAtTag && b.at_s !== undefined && b.at_s !== null && b.at_s !== "" ? ` @${b.at_s}s` : "";
           return h("div", { class: "compare-line" },
-            h("strong", { class: isB ? "host-b-text" : "host-a-text", text: `${i + 1}. ${isB ? nameB : nameA}${b.cue ? ` (${b.cue})` : ""}: ` }),
+            h("strong", { class: isB ? "host-b-text" : "host-a-text", text: `${i + 1}.${atTag} ${isB ? nameB : nameA}${b.cue ? ` (${b.cue})` : ""}: ` }),
             h("span", { text: b.text }),
           );
         }));

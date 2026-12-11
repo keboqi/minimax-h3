@@ -2053,13 +2053,17 @@ def _run_crosswired_websocket_scene(
     name_b = str(card_b.get("name") or "Host B").strip()
     scene_lang = str(card_a.get("language") or card_b.get("language") or "en").strip().lower()
     if valid_timed:
-        speak_first_a = str(valid_timed[0].get("speaker") or "host_a") != "host_b"
-        kickoff_override = amphion_serving.format_amphion_beat_injection(
-            valid_timed[0],
-            speaker_name=name_a if speak_first_a else name_b,
-            partner_name=name_b if speak_first_a else name_a,
-            language=scene_lang,
-        )
+        if amphion_serving.amphion_beat0_uses_kickoff(valid_timed):
+            speak_first_a = str(valid_timed[0].get("speaker") or "host_a") != "host_b"
+            kickoff_override = amphion_serving.format_amphion_beat_injection(
+                valid_timed[0],
+                speaker_name=name_a if speak_first_a else name_b,
+                partner_name=name_b if speak_first_a else name_a,
+                language=scene_lang,
+            )
+        else:
+            speak_first_a = bool(card_a.get("is_first_speaker", True))
+            kickoff_override = ""
         beat_schedule = amphion_serving.schedule_amphion_beats(valid_timed, eff_target_s)
     else:
         speak_first_a = bool(card_a.get("is_first_speaker", True))
@@ -2125,8 +2129,9 @@ def _run_crosswired_websocket_scene(
                     if cue_txt:
                         pair.inject_text(role, cue_txt, respond=True)
                     next_beat_pos += 1
+                    custom_tag = f"custom @{beat_item['at_s']}s" if beat_item.get("at_s") is not None else "auto"
                     print(
-                        f"[podcast:amphion] Timed beat {beat_idx + 1}/{len(valid_timed)} -> {role} at {cur_s:.1f}s",
+                        f"[podcast:amphion] Timed beat {beat_idx + 1}/{len(valid_timed)} ({custom_tag}) -> {role} at {cur_s:.1f}s",
                         flush=True,
                     )
             # Cross-wire: feed Host B's previous 133 ms frame into session A, and Host A's into session B.

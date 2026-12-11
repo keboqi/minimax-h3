@@ -46,6 +46,7 @@ from .schema import (
     GUIDANCE_RANGE,
     SAMPLE_RATE_NATIVE,
     clamp,
+    parse_beat_at_s,
 )
 from .speakers import detect_language_code, rms
 
@@ -629,25 +630,104 @@ def format_amphion_beat_injection(
     return f"Speak now as {who} to {other}: {body}"
 
 
+def amphion_beat0_uses_kickoff(beats: list[dict[str, Any]] | None) -> bool:
+    """Return True when Beat 0 should fire at `t = 0` via the opening kickoff `input.text`."""
+    valid = [b for b in (beats or []) if isinstance(b, dict) and str(b.get("text") or b.get("cue") or "").strip()]
+    if not valid:
+        return False
+    at0 = parse_beat_at_s(valid[0].get("at_s"))
+    return at0 is None or float(at0) <= 0.0
+
+
 def schedule_amphion_beats(
     beats: list[dict[str, Any]] | None,
     target_duration_s: float,
 ) -> list[tuple[float, int, dict[str, Any]]]:
-    """Compute evenly spaced `(trigger_s, beat_index, beat)` timestamps for beats[1:] over `target_duration_s`.
+    """Compute `(trigger_s, beat_index, beat)` timestamps for AmphionLive timed beat injection.
 
-    Beat 0 is delivered immediately at `t = 0` via the session kickoff `input.text(..., respond=True)`.
-    Subsequent beats `1..N-1` fire at `target_duration_s * (i / N)` so a 4-beat 120 s chapter paces
-    cleanly at `0 s, 30 s, 60 s, 90 s` without cramming all beats into the opening 25 s.
+    - Any beat carrying an explicit non-negative `at_s` fires at that exact second.
+    - Unset beats interpolate smoothly between their nearest anchored neighbors (starting at `0.0 s`
+      and ending at `target_duration_s`). When no beat sets `at_s`, this reduces to even spacing
+      `target_duration_s * (i / N)` (e.g. `0 s, 30 s, 60 s, 90 s` for 4 beats on 120 s).
+    - Beat 0 fires immediately at `t = 0` via the session kickoff `input.text` unless Beat 0 has an
+      explicit `at_s > 0`, in which case Beat 0 is included in the returned mid-call schedule.
     """
     valid = [b for b in (beats or []) if isinstance(b, dict) and str(b.get("text") or b.get("cue") or "").strip()]
     n = len(valid)
     dur = max(10.0, float(target_duration_s or 0.0))
-    if n <= 1:
+    if n == 0:
         return []
+
+    raw_times: list[float | None] = [
+        (float(v) if v is not None else None)
+        for v in (parse_beat_at_s(b.get("at_s")) for b in valid)
+    ]
+    beat0_is_kickoff = raw_times[0] is None or raw_times[0] <= 0.0
+    times: list[float | None] = list(raw_times)
+    if times[0] is None:
+        times[0] = 0.0
+
+    # Interpolate any contiguous runs of unset (`None`) timestamps among indices 1..n-1.
+    i = 1
+    while i < n:
+        if times[i] is not None:
+            i += 1
+            continue
+        start = i
+        while i < n and times[i] is None:
+            i += 1
+        end = i - 1
+        prev_t = float(times[start - 1] or 0.0)
+        if i < n and times[i] is not None:
+            next_t = float(times[i])
+            span_slots = i - (start - 1)
+        else:
+            next_t = max(dur, prev_t)
+            span_slots = n - (start - 1)
+        for j in range(start, end + 1):
+            frac = (j - (start - 1)) / float(span_slots)
+            times[j] = prev_t + (next_t - prev_t) * frac
+
+    start_idx = 1 if beat0_is_kickoff else 0
     out: list[tuple[float, int, dict[str, Any]]] = []
-    for idx in range(1, n):
-        trigger_s = round(dur * (idx / float(n)), 2)
+    for idx in range(start_idx, n):
+        trigger_s = round(float(times[idx] or 0.0), 2)
         out.append((trigger_s, idx, valid[idx]))
+    out.sort(key=lambda item: (item[0], item[1]))
+    return out
+
+
+def schedule_amphion_live_beats(
+    beats: list[dict[str, Any]] | None,
+    *,
+    default_interval_s: float = 22.0,
+    start_offset_s: float = 0.0,
+) -> list[tuple[float, int, dict[str, Any]]]:
+    """Compute `(trigger_s, beat_index, beat)` timestamps for AmphionLive Live Studio sessions.
+
+    - Explicit `at_s` values fire at `start_offset_s + at_s`.
+    - Unset beats space forward by `default_interval_s` from the previous scheduled beat.
+    - Beat 0 fires immediately at `start_offset_s` via kickoff/pivot unless it sets `at_s > 0`.
+    """
+    valid = [b for b in (beats or []) if isinstance(b, dict) and str(b.get("text") or b.get("cue") or "").strip()]
+    if not valid:
+        return []
+    interval = max(1.0, float(default_interval_s or 22.0))
+    offset = max(0.0, float(start_offset_s or 0.0))
+    at0 = parse_beat_at_s(valid[0].get("at_s"))
+    beat0_is_kickoff = at0 is None or float(at0) <= 0.0
+    prev_t = offset
+    out: list[tuple[float, int, dict[str, Any]]] = []
+    start_idx = 1 if beat0_is_kickoff else 0
+    for idx in range(start_idx, len(valid)):
+        explicit = parse_beat_at_s(valid[idx].get("at_s"))
+        if explicit is not None:
+            trigger_s = round(offset + float(explicit), 2)
+        else:
+            trigger_s = round(prev_t + interval, 2)
+        prev_t = trigger_s
+        out.append((trigger_s, idx, valid[idx]))
+    out.sort(key=lambda item: (item[0], item[1]))
     return out
 
 

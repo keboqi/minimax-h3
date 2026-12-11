@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -919,13 +920,29 @@ def example_project_payload_ja(*, project_id: str | None = None) -> dict[str, An
     return normalize_project(proj)
 
 
+def parse_beat_at_s(value: Any) -> int | float | None:
+    """Parse an optional non-negative beat trigger timestamp in seconds (capped at 3600 s)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    clamped = round(min(3600.0, parsed), 1)
+    return int(clamped) if clamped.is_integer() else clamped
+
+
 def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
     scene_id = str(raw.get("scene_id") or f"sc_{index + 1:02d}").strip()
     if not _SCENE_ID_RE.match(scene_id):
         scene_id = f"sc_{index + 1:02d}"
 
     raw_lines = raw.get("display_script") or []
-    display_script: list[dict[str, str]] = []
+    display_script: list[dict[str, Any]] = []
     for item in raw_lines:
         if not isinstance(item, dict):
             continue
@@ -934,10 +951,13 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
             spk = "host_b" if spk in {"b", "speaker_b", "cohost", "co-host"} else "host_a"
         text = " ".join(str(item.get("text") or "").split()).strip()
         cue = " ".join(str(item.get("cue") or item.get("intent") or "").split()).strip()[:160]
+        at_s = parse_beat_at_s(item.get("at_s"))
         if text:
-            entry: dict[str, str] = {"speaker": spk, "text": text}
+            entry: dict[str, Any] = {"speaker": spk, "text": text}
             if cue:
                 entry["cue"] = cue
+            if at_s is not None:
+                entry["at_s"] = at_s
             display_script.append(entry)
 
     cues_raw = raw.get("haru_cues") if isinstance(raw.get("haru_cues"), dict) else {}

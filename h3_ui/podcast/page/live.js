@@ -98,6 +98,13 @@ window.H3PodcastLive = (() => {
       ]);
     }
 
+    function parseBeatAtS(raw) {
+      if (raw === undefined || raw === null || raw === "") return undefined;
+      const v = Number(raw);
+      if (!Number.isFinite(v) || v < 0) return undefined;
+      return Math.min(3600, Math.round(v * 10) / 10);
+    }
+
     function normalizeBeatsList(raw) {
       if (!Array.isArray(raw)) return [];
       const out = [];
@@ -106,7 +113,10 @@ window.H3PodcastLive = (() => {
         const spk = String(b.speaker || "host_a").trim().toLowerCase() === "host_b" ? "host_b" : "host_a";
         const cue = String(b.cue || b.intent || "").trim();
         const text = String(b.text || "").trim();
-        out.push({ speaker: spk, cue, text });
+        const item = { speaker: spk, cue, text };
+        const atS = parseBeatAtS(b.at_s);
+        if (atS !== undefined) item.at_s = atS;
+        out.push(item);
         if (out.length >= 16) break;
       }
       return out;
@@ -114,11 +124,16 @@ window.H3PodcastLive = (() => {
 
     function currentBeatsPayload() {
       return (liveSim.beats || [])
-        .map((b) => ({
-          speaker: b.speaker === "host_b" ? "host_b" : "host_a",
-          cue: String(b.cue || "").trim(),
-          text: String(b.text || "").trim(),
-        }))
+        .map((b) => {
+          const item = {
+            speaker: b.speaker === "host_b" ? "host_b" : "host_a",
+            cue: String(b.cue || "").trim(),
+            text: String(b.text || "").trim(),
+          };
+          const atS = parseBeatAtS(b.at_s);
+          if (atS !== undefined) item.at_s = atS;
+          return item;
+        })
         .filter((b) => b.text || b.cue);
     }
 
@@ -266,6 +281,39 @@ window.H3PodcastLive = (() => {
           },
         });
         const isAmphion = state.project?.serving?.backend === "amphion_live";
+        const isEmbedBeatMode = (state.project?.serving?.beat_mode || "timed") === "embed";
+        const atWrap = isAmphion
+          ? h("label", {
+              class: `beat-time-wrap mono${isEmbedBeatMode ? " is-dim" : ""}`,
+              title: isEmbedBeatMode
+                ? "Optional trigger second (used when AmphionLive Beat Mode is set to Timed Triggers)"
+                : "Optional AmphionLive Timed trigger second (leave blank to auto-space every 22 s)",
+            },
+              h("span", { text: "@" }),
+              h("input", {
+                type: "number",
+                class: "beat-time-input mono",
+                min: "0",
+                max: "3600",
+                step: "1",
+                placeholder: "auto",
+                value: beat.at_s !== undefined && beat.at_s !== null && beat.at_s !== "" ? String(beat.at_s) : "",
+                "aria-label": `Live beat ${idx + 1} trigger time in seconds`,
+                oninput: (e) => {
+                  const raw = e.target.value.trim();
+                  if (!raw) {
+                    delete liveSim.beats[idx].at_s;
+                  } else {
+                    const v = parseBeatAtS(raw);
+                    if (v !== undefined) liveSim.beats[idx].at_s = v;
+                  }
+                  liveSim.beatsDirty = true;
+                  liveSim.consoleDirty = true;
+                },
+              }),
+              h("span", { text: "s" }),
+            )
+          : null;
         const triggerBtn = isAmphion
           ? h("button", {
               type: "button",
@@ -294,6 +342,7 @@ window.H3PodcastLive = (() => {
             h("div", { class: "row-gap-sm" },
               h("span", { class: "beat-num mono", text: String(idx + 1) }),
               sel,
+              ...(atWrap ? [atWrap] : []),
             ),
             h("div", { class: "row-gap-sm" }, ...actions),
           ),
