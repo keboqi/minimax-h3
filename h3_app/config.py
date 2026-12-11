@@ -31,6 +31,7 @@ PROMPT_SYSTEM_FILES: dict[str, str] = {
     "Drama 3 visuals": "prompt_drama3_visuals.txt",
     "Sound Stage effects": "prompt_soundstage_effects.txt",
     "Sound Stage shot effects": "prompt_soundstage_shot_effects.txt",
+    "Sound Stage region grounding": "prompt_soundstage_region_grounding.txt",
     "Drama 3 guided plan": "prompt_drama3_guided_plan.txt",
     "Drama 3 guided preserve": "prompt_drama3_guided_preserve.txt",
     "Drama 3 guided brief": "prompt_drama3_guided_brief.txt",
