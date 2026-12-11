@@ -100,50 +100,28 @@ AMPHION_MODEL_PRESETS: tuple[dict[str, str], ...] = (
 
 _COHOST_PREAMBLE: dict[str, str] = {
     "en": (
-        "LIVE TALK-SHOW CO-HOST ROLE: You are a human podcast co-host in a lively, spontaneous studio talk show with your co-host. "
-        "You are NOT an AI assistant—never say 'How can I help you', 'On it', 'Ready when you are', or refer to yourself as AmphionLive or an assistant, "
-        "and never read stage directions, bullet numbers, or markdown aloud. "
-        "CRITICAL PACING RULE: NEVER repeat, paraphrase, or echo what your co-host just said or what you already said earlier. "
-        "Move smoothly through each planned beat in order—each turn (1–2 crisp sentences) must bring a NEW fact, concrete example, or playful pushback. "
-        "Once you deliver the final closing takeaway or sign-off, stop cleanly—never trade repeated goodbyes."
+        "You are a human podcast co-host in a live studio conversation with your co-host. "
+        "You are not an AI assistant—speak naturally in character without reading stage directions, labels, or markdown."
     ),
     "zh": (
-        "直播脱口秀播客搭档身份：你是一位正在录音棚里与搭档即兴对谈的播客主持人。"
-        "你不是 AI 助手——绝不要说「有什么可以帮你」「收到」「随时准备好」或自称 AmphionLive/助手，也不要念出舞台提示、编号或 Markdown 符号。"
-        "核心节奏铁律：绝不要复述、改写或重复搭档刚刚说过的观点，也不要重复你自己说过的话。"
-        "请顺着本章节拍逐条推进，每次发言控制在 1–2 句自然口语，必须带来新的事实、案例或追问。收束或道别一次即可，绝不要反复互道再见。"
+        "你是一位正在录音棚里与搭档对谈的播客主持人。"
+        "你不是 AI 助手——请直接以主持人身份自然口语对谈，不要念出舞台提示、编号或 Markdown 符号。"
     ),
     "ja": (
-        "ライブトーク番組の共同ホスト：あなたはスタジオで相方と軽快に掛け合うポッドキャストのホストです。"
-        "AIアシスタントではありません。「何かお手伝いできますか」「了解です」とは言わず、箇条書きやト書きを読み上げないでください。"
-        "最重要ルール：相方や自分が直前に言った内容を繰り返さず、毎ターン1〜2文で必ず次のトピック・新しい事実へ前進してください。締めの挨拶は一度だけで終えてください。"
+        "あなたはスタジオで相方と対談するポッドキャストの共同ホストです。"
+        "AIアシスタントではありません。箇条書きやト書きを読み上げず、自然に会話してください。"
     ),
     "ko": (
-        "라이브 토크쇼 공동 호스트: 당신은 스튜디오에서 파트너와 생동감 있게 수다를 떠는 팟캐스트 진행자입니다. "
-        "AI 어시스턴트가 아니므로 '무엇을 도와드릴까요', '알겠습니다'라고 말하지 말고 지문이나 번호를 읽지 마세요. "
-        "핵심 규칙: 파트너나 본인이 방금 한 말을 반복하거나 요약하지 말고, 매 턴 1–2문장으로 다음 주제와 새로운 사실로 이어 가세요. 끝인사는 한 번만 깔끔하게 마무리하세요."
+        "당신은 스튜디오에서 파트너와 대화를 나누는 팟캐스트 공동 호스트입니다. "
+        "AI 어시스턴트가 아니므로 지문이나 번호를 읽지 말고 자연스럽게 대화하세요."
     ),
 }
 
 _KICKOFF_CUES: dict[str, str] = {
-    "en": "Start speaking right away in character as {name} talking to {partner} (1–2 crisp sentences){beat_clause}.",
-    "zh": "请直接以{name}的身份自然开口和{partner}聊起来（1–2 句，不要提及这条提示）{beat_clause}。",
-    "ja": "{name}として自然に{partner}へ話しかけて始めてください（1〜2文）{beat_clause}。",
-    "ko": "{name} 역할로 {partner}에게 자연스럽게 말을 걸며 시작하세요 (1–2문장){beat_clause}.",
-}
-
-_MID_CHAPTER_KICKOFF_CUES: dict[str, str] = {
-    "en": "You are already mid-episode—NO 'hey', NO 'welcome back', NO 'we're live'. Jump straight in as {name} talking to {partner} (1–2 crisp sentences){beat_clause}.",
-    "zh": "节目已经在播出了——不要打招呼、不要说「欢迎回来」或「我们开始直播」。请以{name}的身份直接切入话题和{partner}聊（1–2 句）{beat_clause}。",
-    "ja": "番組の途中です。「ようこそ」「ライブ開始」などの挨拶は一切なしで、{name}としてすぐ本題に入ってください（1〜2文）{beat_clause}。",
-    "ko": "방송 중반입니다. 인사나 '환영합니다' 없이 {name} 역할로 바로 본론을 꺼내세요 (1–2문장){beat_clause}.",
-}
-
-_CONTINUATION_KICKOFF_CUES: dict[str, str] = {
-    "en": "Continue seamlessly mid-conversation as {name}—NO greeting, NO 'hey', NO 'welcome back', NO 'let's get into it'. Pick up straight from {partner}'s last point in 1–2 crisp sentences{beat_clause}.",
-    "zh": "请以{name}的身份无缝接着刚才的话题往下聊——绝不要打招呼、不要说「欢迎回来」或「我们开始吧」，直接承接{partner}刚说的话推进（1–2 句）{beat_clause}。",
-    "ja": "会話の途中から{name}としてシームレスに続けてください。挨拶ややり直しは一切禁止で、{partner}の直前の発言を受けて1〜2文で進めてください{beat_clause}。",
-    "ko": "대화 중간에서 {name} 역할로 매끄럽게 이어가세요. 인사나 처음부터 시작하는 말은 금지하고, {partner}의 직전 발언을 받아 1–2문장으로 이어가세요{beat_clause}.",
+    "en": "Speak now in character as {name} talking to {partner}.",
+    "zh": "请以{name}的身份直接开口和{partner}对话。",
+    "ja": "{name}として{partner}へ話しかけてください。",
+    "ko": "{name} 역할로 {partner}에게 말을 걸며 시작하세요.",
 }
 
 
@@ -451,6 +429,9 @@ def _select_batched_talker_options(
     return False, False, 0
 
 
+_AMPHION_SERVER_WRAPPER = Path(__file__).resolve().with_name("amphion_server_wrapper.py")
+
+
 def amphion_serve_command(
     python_bin: str | Path,
     *,
@@ -467,16 +448,20 @@ def amphion_serve_command(
     dit_rows: int = 8,
     clones_dir: str | Path | None = None,
 ) -> list[str]:
-    """Build the `python -m amphionlive1.batched_server` command for podcast dual-stem serving."""
+    """Build the managed AmphionLive server command (wrapped with Thinker sampling & anti-repetition)."""
     resolved_slots = effective_amphion_max_slots(
         max_slots,
         model_path=model_path or str(checkpoint_dir),
         remote=True,
     )
+    use_wrapper = (
+        os.getenv("H3_AMPHION_DISABLE_SAMPLING_WRAPPER", "").strip().lower() not in {"1", "true", "yes", "on"}
+        and _AMPHION_SERVER_WRAPPER.is_file()
+    )
+    entry = [str(_AMPHION_SERVER_WRAPPER)] if use_wrapper else ["-m", "amphionlive1.batched_server"]
     cmd = [
         str(python_bin),
-        "-m",
-        "amphionlive1.batched_server",
+        *entry,
         "--checkpoint",
         str(checkpoint_dir),
         "--config",
@@ -597,6 +582,7 @@ def wav_b64_to_amphion_voice_sample(ref_wav_b64: str) -> str:
 
 def compile_amphion_instructions(card: dict[str, Any], *, speak_first: bool = False) -> tuple[str, str]:
     """Compile an H3 podcast render card into AmphionLive `instructions` + `prompt_language` (`en`|`zh`)."""
+    del speak_first  # turn ownership is already encoded cleanly in the compiled H3 render card
     raw_instructions = str(
         card.get("instructions") or f"{card.get('persona', '')}\n{card.get('situation', '')}"
     ).strip()
@@ -604,22 +590,7 @@ def compile_amphion_instructions(card: dict[str, Any], *, speak_first: bool = Fa
     if not lang:
         lang = detect_language_code(raw_instructions)
     preamble = _COHOST_PREAMBLE.get(lang, _COHOST_PREAMBLE["en"])
-    name = str(card.get("name") or "").strip()
-    partner = str(card.get("partner") or card.get("partner_name") or "").strip()
-    turn_hint = ""
-    if speak_first:
-        if lang == "zh":
-            turn_hint = f"由你（{name or '主持人'}）先抛出一句有钩子的开场（1–2 句），引出{partner or '搭档'}马上接话互动。"
-        else:
-            turn_hint = f"You ({name or 'Host'}) kick things off with a punchy 1–2 sentence hook to pull {partner or 'your co-host'} right into the banter."
-    else:
-        if lang == "zh":
-            turn_hint = f"{partner or '搭档'}一开口你就随时接梗、吐槽或顺势插话（1–3 句），不用死等长停顿。"
-        else:
-            turn_hint = f"Jump right in on {partner or 'your co-host'}'s opening with quick reactions, pushback, or follow-ups (1–3 sentences)—don't wait for long formal pauses."
-
-    parts = [preamble, turn_hint, raw_instructions]
-    full = "\n\n".join(p for p in parts if p).strip()
+    full = "\n\n".join(p for p in (preamble, raw_instructions) if p).strip()
     if len(full) > AMPHION_MAX_INSTRUCTIONS_CHARS:
         full = full[:AMPHION_MAX_INSTRUCTIONS_CHARS].rstrip()
     prompt_language = "zh" if lang == "zh" else "en"
@@ -629,28 +600,8 @@ def compile_amphion_instructions(card: dict[str, Any], *, speak_first: bool = Fa
 def _kickoff_text(card: dict[str, Any], lang: str) -> str:
     name = str(card.get("name") or "Host A").strip()
     partner = str(card.get("partner") or card.get("partner_name") or "your co-host").strip()
-    is_cont = bool(card.get("is_continuation"))
-    ch_idx = card.get("chapter_index")
-    is_mid = (not is_cont) and isinstance(ch_idx, int) and ch_idx > 0
-    beat = str(card.get("opening_beat") or "").strip()[:220]
-    if beat:
-        if lang == "zh":
-            beat_clause = f"，直接展开这个要点：{beat}"
-        elif lang == "ja":
-            beat_clause = f"。このポイントから切り出してください：{beat}"
-        elif lang == "ko":
-            beat_clause = f". 이 포인트로 바로 이어가세요: {beat}"
-        else:
-            beat_clause = f" focusing directly on: {beat}"
-    else:
-        beat_clause = ""
-    if is_cont:
-        tpl = _CONTINUATION_KICKOFF_CUES.get(lang, _CONTINUATION_KICKOFF_CUES["en"])
-    elif is_mid:
-        tpl = _MID_CHAPTER_KICKOFF_CUES.get(lang, _MID_CHAPTER_KICKOFF_CUES["en"])
-    else:
-        tpl = _KICKOFF_CUES.get(lang, _KICKOFF_CUES["en"])
-    return tpl.format(name=name, partner=partner, beat_clause=beat_clause)
+    tpl = _KICKOFF_CUES.get(lang, _KICKOFF_CUES["en"])
+    return tpl.format(name=name, partner=partner)
 
 
 # Calibrated to AmphionLive-1.0 V4.3 null-state yield head (`decode_presets.py` v4.1) for dual-host cross-wiring.
@@ -1351,366 +1302,6 @@ class AmphionDuplexPair:
 
     def __exit__(self, *_exc: Any) -> None:
         self.close()
-
-
-_STOPWORDS_EN = frozenset({
-    "the", "and", "that", "this", "with", "for", "you", "your", "are", "was", "were", "just",
-    "yeah", "yep", "yes", "right", "got", "makes", "sense", "into", "from", "about", "what",
-    "how", "they", "them", "their", "there", "have", "has", "had", "but", "not", "all", "can",
-    "its", "only", "really", "very", "like", "well", "actually", "basically", "exactly", "totally",
-    "sure", "okay", "here", "where", "when", "then", "than", "also", "still", "more", "most",
-    "some", "such", "does", "did", "done", "doing", "been", "being", "will", "would", "could",
-    "should", "might", "going", "thing", "things", "way", "kind", "sort", "pretty", "super",
-    "one", "two", "get", "gets", "let", "lets", "mean", "means", "say", "says", "said",
-})
-_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
-
-
-def _content_features(text: str) -> set[str]:
-    """Extract normalized content words (3+ chars, minus conversational filler) and CJK bigrams."""
-    raw = str(text or "").strip()
-    if not raw:
-        return set()
-    low = raw.casefold()
-    feats: set[str] = set()
-    cjk = _CJK_RE.findall(low)
-    if len(cjk) >= 4:
-        joined = "".join(cjk)
-        for i in range(len(joined) - 1):
-            feats.add(joined[i : i + 2])
-    for tok in re.findall(r"[a-z0-9]+", low):
-        if any(ch.isdigit() for ch in tok):
-            feats.add(tok)
-        elif len(tok) >= 3 and tok not in _STOPWORDS_EN:
-            # Light plural/verb stem normalization so "load"/"loads"/"loaded" match as one topic cue.
-            if len(tok) >= 5 and tok.endswith("ed"):
-                tok = tok[:-2]
-            elif len(tok) >= 5 and tok.endswith("ing"):
-                tok = tok[:-3]
-            elif len(tok) >= 4 and tok.endswith("s") and not tok.endswith("ss"):
-                tok = tok[:-1]
-            feats.add(tok)
-    return feats
-
-
-_SIGNOFF_RE = re.compile(
-    r"(?:\b(?:thanks?\s+for\s+(?:listening|tuning\s+in)|see\s+you\s+(?:next|soon)|talk\s+soon|"
-    r"take\s+care|bye[\s,!.]*(?:everyone|for\s+now|talk\s+soon)?|goodbye|until\s+next\s+(?:time|week)|"
-    r"catch\s+you\s+(?:next|later)|have\s+a\s+great\s+(?:day|week))\b|"
-    r"感谢收听|下期再?见|下次见|拜拜|再见|谢谢收听|また次回|さようなら|다음\s*시간|안녕히)",
-    re.IGNORECASE,
-)
-
-
-def _is_signoff_text(text: str) -> bool:
-    return bool(_SIGNOFF_RE.search(str(text or "")))
-
-
-def _norm_turn_text(text: str) -> str:
-    return re.sub(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", " ", str(text or "").casefold()).strip()
-
-
-def _has_verbatim_span_repeat(norm_a: str, norm_b: str) -> bool:
-    """True when two normalized turns share an exact short-turn match, truncated prefix, or 5-word/10-CJK-char span."""
-    if not norm_a or not norm_b:
-        return False
-    shorter, longer = (norm_a, norm_b) if len(norm_a) <= len(norm_b) else (norm_b, norm_a)
-    if len(shorter) >= 7 and (shorter == longer or (shorter in longer and len(shorter) / float(len(longer)) >= 0.70)):
-        return True
-    # Catch truncated yield restarts like "on it lets get" vs "on it lets get this episode wrapped up".
-    if len(shorter) >= 10 and len(shorter.split()) >= 3 and longer.startswith(shorter):
-        return True
-    cjk_a = "".join(_CJK_RE.findall(norm_a))
-    cjk_b = "".join(_CJK_RE.findall(norm_b))
-    if len(cjk_a) >= 4 and len(cjk_b) >= 4:
-        cs, cl = (cjk_a, cjk_b) if len(cjk_a) <= len(cjk_b) else (cjk_b, cjk_a)
-        if cs == cl or (len(cs) >= 6 and cl.startswith(cs)) or (len(cs) >= 8 and cs in cl):
-            return True
-        if len(cs) >= 10:
-            for i in range(0, len(cs) - 9):
-                if cs[i : i + 10] in cl:
-                    return True
-    words_a = norm_a.split()
-    words_b = norm_b.split()
-    if len(words_a) >= 5 and len(words_b) >= 5:
-        spans_b = {" ".join(words_b[i : i + 5]) for i in range(len(words_b) - 4)}
-        for i in range(len(words_a) - 4):
-            if " ".join(words_a[i : i + 5]) in spans_b:
-                return True
-    return False
-
-
-def _turn_repetition_score(text_a: str, text_b: str) -> float:
-    """Return repetition similarity in `[0, 1]` between two turns (exact, 5-word verbatim span, or content overlap)."""
-    na = _norm_turn_text(text_a)
-    nb = _norm_turn_text(text_b)
-    if _has_verbatim_span_repeat(na, nb):
-        return 1.0
-    fa = _content_features(text_a)
-    fb = _content_features(text_b)
-    denom = min(len(fa), len(fb))
-    if denom < 4:
-        return 0.0
-    inter = len(fa & fb)
-    if inter < 4:
-        return 0.0
-    return inter / float(denom)
-
-
-def _beat_is_covered(beat_text: str, spoken_norm: str) -> bool:
-    """True when >= 35% of a beat's weighted key terms/bigrams already appeared in `spoken_norm`."""
-    if not beat_text or not spoken_norm:
-        return False
-    norm = re.sub(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", " ", str(beat_text).casefold()).strip()
-    if not norm:
-        return False
-    cjk = _CJK_RE.findall(norm)
-    if len(cjk) >= 6:
-        joined = "".join(cjk)
-        grams = {joined[i : i + 2] for i in range(len(joined) - 1)}
-        nums = {n for n in re.findall(r"\d+", norm) if len(n) >= 2}
-        if not grams and not nums:
-            return False
-        total_w = float(len(grams)) + 2.0 * float(len(nums))
-        hits_w = float(sum(1 for g in grams if g in spoken_norm)) + 2.0 * float(sum(1 for n in nums if n in spoken_norm))
-        return (hits_w / max(1.0, total_w)) >= 0.35
-    tokens = re.findall(r"[A-Za-z0-9]+", str(beat_text))
-    weighted: list[tuple[str, float]] = []
-    for idx, tok in enumerate(tokens):
-        low = tok.casefold()
-        has_digit = any(ch.isdigit() for ch in tok)
-        is_entity = (idx > 0 and tok[:1].isupper() and len(tok) >= 3) or (tok.isupper() and len(tok) >= 2)
-        if has_digit or is_entity:
-            weighted.append((low, 2.0))
-        elif len(low) >= 4 and low not in _STOPWORDS_EN:
-            weighted.append((low, 1.0))
-    if not weighted:
-        return False
-    total_w = sum(w for _, w in weighted)
-    hits_w = sum(w for tok, w in weighted if tok in spoken_norm)
-    return (hits_w / max(1.0, total_w)) >= 0.35
-
-
-class AmphionBeatDirector:
-    """Passive, zero-injection repetition-loop & clean-closing observer for AmphionLive-1.0 sessions.
-
-    Critically, this observer NEVER injects mid-session `input.text(role="user")` messages:
-    AmphionLive treats `role="user"` text as a human speaking directly to an assistant (causing
-    "On it—ready when you are!" replies), resets `s.last_reply_start = None` (disabling upstream
-    `talker.py`'s built-in `mute_repeat` guard), and pauses audio stepping during insert prefill.
-
-    Instead, it passively watches completed `reply.text` turns and server `audio_suppressed` flags to:
-      1. Mute cross-wiring (`closing_mute`) and stop cleanly right after sign-off or full beat coverage
-         (preventing post-closing "Bye! Talk soon." ping-pong); and
-      2. Catch same-host verbatim self-repeats OR 2 repeated turns within a 4-turn sliding window,
-         rewinding the audio cleanly back before the repeat for either clean completion or one
-         fresh clean-KV continuation leg strictly on uncovered beats.
-    """
-
-    _REPETITION_THRESHOLD = 0.45
-
-    def __init__(
-        self,
-        *,
-        beats: list[dict[str, Any]] | None = None,
-        target_duration_s: float = 0.0,
-        language: str = "en",
-        is_final_chapter: bool = False,
-        next_chapter_title: str = "",
-        name_a: str = "Host A",
-        name_b: str = "Host B",
-    ) -> None:
-        self.beats: list[dict[str, Any]] = [
-            {"speaker": "host_b" if str(b.get("speaker") or "") == "host_b" else "host_a", "text": str(b.get("text") or "").strip()}
-            for b in (beats or [])
-            if isinstance(b, dict) and str(b.get("text") or "").strip()
-        ]
-        self.target_duration_s = max(0.0, float(target_duration_s or 0.0))
-        self.language = str(language or "en").strip().lower()
-        self.is_final_chapter = bool(is_final_chapter)
-        self.next_chapter_title = str(next_chapter_title or "").strip()
-        self.name_a = str(name_a or "Host A").strip()
-        self.name_b = str(name_b or "Host B").strip()
-
-        self._pending_turn: dict[str, list[str]] = {"host_a": [], "host_b": []}
-        self._pending_start_tick: dict[str, int | None] = {"host_a": None, "host_b": None}
-        self._quiet_ticks: dict[str, int] = {"host_a": 0, "host_b": 0}
-        self._recent_turns: deque[tuple[str, str]] = deque(maxlen=8)
-        self._last_turn_by_role: dict[str, str] = {"host_a": "", "host_b": ""}
-        self._recent_repeat_window: deque[tuple[bool, int]] = deque(maxlen=4)
-        self._clean_turns: dict[str, list[str]] = {"host_a": [], "host_b": []}
-        self._spoken_parts: list[str] = []
-        self._signoff_roles: set[str] = set()
-        self._first_signoff_tick: int | None = None
-        self._turns_after_signoff = 0
-        self._all_beats_covered_tick: int | None = None
-        self._turns_after_all_beats = 0
-        self.closing_mute = False
-        self.ready_to_finish = False
-        self.stop_now = False
-        self.loop_locked = False
-        self.rewind_to_tick: int | None = None
-
-    def has_signoff(self) -> bool:
-        return bool(self._signoff_roles)
-
-    def _spoken_norm(self) -> str:
-        joined = " ".join(self._spoken_parts)
-        return re.sub(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", " ", joined.casefold())
-
-    def beat_coverage_fraction(self) -> float:
-        if not self.beats:
-            return 0.0
-        spoken_norm = self._spoken_norm()
-        covered = sum(1 for b in self.beats if _beat_is_covered(b["text"], spoken_norm))
-        return covered / float(len(self.beats))
-
-    def final_beat_covered(self) -> bool:
-        if not self.beats:
-            return False
-        return _beat_is_covered(self.beats[-1]["text"], self._spoken_norm())
-
-    def all_beats_covered(self) -> bool:
-        """True when every planned beat (including the final beat) has appeared in the spoken transcript."""
-        if not self.beats:
-            return False
-        spoken_norm = self._spoken_norm()
-        return all(_beat_is_covered(b["text"], spoken_norm) for b in self.beats)
-
-    def uncovered_beats(self) -> list[dict[str, Any]]:
-        """Return planned beats not yet covered in the clean spoken transcript."""
-        if not self.beats:
-            return []
-        spoken_norm = self._spoken_norm()
-        return [b for b in self.beats if not _beat_is_covered(b["text"], spoken_norm)]
-
-    def clean_transcript(self) -> dict[str, str]:
-        """Return per-host transcript built strictly from non-repeating turns (excludes rewound loop turns)."""
-        return {
-            "host_a": " ".join(self._clean_turns["host_a"]).strip()[:4000],
-            "host_b": " ".join(self._clean_turns["host_b"]).strip()[:4000],
-        }
-
-    def _should_finish_instead_of_continue(self, elapsed_s: float) -> bool:
-        if self.target_duration_s <= 0.0:
-            return False  # Live Studio always rolls over rather than stopping
-        if self.has_signoff() or self.closing_mute:
-            return True
-        if self.beats and (self.all_beats_covered() or (self.beat_coverage_fraction() >= 0.75 and self.final_beat_covered())):
-            return elapsed_s >= max(24.0, self.target_duration_s * 0.75)
-        return elapsed_s >= max(30.0, self.target_duration_s * 0.82)
-
-    def observe_tick(
-        self,
-        tick: int,
-        elapsed_s: float,
-        step: Any,
-        pair: Any,
-        *,
-        a_spoke_frames: int = 0,
-        b_spoke_frames: int = 0,
-    ) -> None:
-        """Passively inspect one duplex tick for repetition loops, sign-offs, and clean beat completion."""
-        del pair, a_spoke_frames, b_spoke_frames
-        for role, delta, msg in (
-            ("host_a", str(getattr(step, "text_a", "") or ""), getattr(step, "msg_a", {}) or {}),
-            ("host_b", str(getattr(step, "text_b", "") or ""), getattr(step, "msg_b", {}) or {}),
-        ):
-            if delta:
-                if not self._pending_turn[role]:
-                    self._pending_start_tick[role] = tick
-                self._pending_turn[role].append(delta)
-                self._quiet_ticks[role] = 0
-            else:
-                self._quiet_ticks[role] += 1
-
-            in_reply = bool(msg.get("in_reply"))
-            server_suppressed_repeat = bool(msg.get("suppressed_repeat"))
-            if self._pending_turn[role] and ((not in_reply) or self._quiet_ticks[role] >= 3):
-                turn_text = " ".join("".join(self._pending_turn[role]).split()).strip()
-                turn_start = self._pending_start_tick[role] if self._pending_start_tick[role] is not None else tick
-                self._pending_turn[role].clear()
-                self._pending_start_tick[role] = None
-                if not turn_text:
-                    continue
-
-                norm = _norm_turn_text(turn_text)
-                is_signoff = _is_signoff_text(turn_text)
-                prev_same_role = self._last_turn_by_role.get(role, "")
-                same_role_verbatim = bool(
-                    prev_same_role and _has_verbatim_span_repeat(norm, _norm_turn_text(prev_same_role))
-                )
-                max_sim = max((_turn_repetition_score(turn_text, prev) for _, prev in self._recent_turns), default=0.0)
-                is_repeat = server_suppressed_repeat or same_role_verbatim or (max_sim >= self._REPETITION_THRESHOLD)
-
-                self._recent_turns.append((role, turn_text))
-                self._last_turn_by_role[role] = turn_text
-
-                signoff_min_s = (
-                    max(18.0, self.target_duration_s * 0.50)
-                    if self.is_final_chapter
-                    else max(24.0, self.target_duration_s * 0.72)
-                )
-                if is_signoff and self.target_duration_s >= 15.0 and elapsed_s >= signoff_min_s:
-                    self._signoff_roles.add(role)
-                    if self._first_signoff_tick is None:
-                        self._first_signoff_tick = tick
-                elif self._first_signoff_tick is not None and not is_repeat:
-                    self._turns_after_signoff += 1
-
-                if is_repeat:
-                    repeat_cut = max(6, int(turn_start) - 2)
-                    self._recent_repeat_window.append((True, repeat_cut))
-                    repeats_in_window = [cut for flag, cut in self._recent_repeat_window if flag]
-                    earliest_cut = min(repeats_in_window) if repeats_in_window else repeat_cut
-
-                    # Trigger immediately on: sign-off ping-pong, server-suppressed repeat, same-host
-                    # back-to-back verbatim self-repeat, or >=2 repeats inside the last 4 turns.
-                    if is_signoff or self.closing_mute:
-                        self.closing_mute = True
-                        self.ready_to_finish = True
-                        self.stop_now = True
-                        self.rewind_to_tick = earliest_cut
-                        return
-                    if server_suppressed_repeat or same_role_verbatim or len(repeats_in_window) >= 2:
-                        self.rewind_to_tick = earliest_cut
-                        if self._should_finish_instead_of_continue(elapsed_s):
-                            self.closing_mute = True
-                            self.ready_to_finish = True
-                            self.stop_now = True
-                        else:
-                            self.loop_locked = True
-                        return
-                else:
-                    # Only count substantive turns (>= 4 words or >= 6 CJK chars) in the repeat window
-                    # so a brief 2-word acknowledgement never masks an ongoing loop.
-                    cjk_len = len(_CJK_RE.findall(norm))
-                    if len(norm.split()) >= 4 or cjk_len >= 6:
-                        self._recent_repeat_window.append((False, tick))
-                    self._clean_turns[role].append(turn_text)
-                    self._spoken_parts.append(turn_text)
-                    if self._all_beats_covered_tick is not None:
-                        self._turns_after_all_beats += 1
-
-        # Clean episode/chapter finish conditions (mute cross-wiring so force_reply_after never ping-pongs).
-        if self.target_duration_s >= 15.0 and not self.closing_mute:
-            if len(self._signoff_roles) >= 2:
-                self.closing_mute = True
-                self.ready_to_finish = True
-                return
-            if self._first_signoff_tick is not None and (
-                self._turns_after_signoff >= 1 or (tick - self._first_signoff_tick) >= 32
-            ):
-                self.closing_mute = True
-                self.ready_to_finish = True
-                return
-            if self.beats and elapsed_s >= max(28.0, self.target_duration_s * 0.78) and self.all_beats_covered():
-                if self._all_beats_covered_tick is None:
-                    self._all_beats_covered_tick = tick
-                elif self._turns_after_all_beats >= 1 or (tick - self._all_beats_covered_tick) >= 26:
-                    self.closing_mute = True
-                    self.ready_to_finish = True
-                    return
 
 
 def _wait_process_group_gone(pgid: int, *, grace_s: float = 10.0, kill_wait_s: float = 5.0) -> None:

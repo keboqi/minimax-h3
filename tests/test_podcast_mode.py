@@ -5676,20 +5676,6 @@ class AmphionLiveBackendTests(unittest.TestCase):
         # since AmphionLive only applies opening_pad_bias inside bias_window AFTER the opener speaks).
         self.assertLess(dec_a["opening_pad_bias"], dec_b["opening_pad_bias"])
         self.assertLess(dec_b["opening_pad_bias"], 0.0)
-        # Continuation and mid-chapter kickoffs must never say "live on air" and must anchor to the next beat.
-        cont_kick = amphion_serving._kickoff_text(
-            {"name": "Maya", "partner": "Alex", "is_continuation": True, "opening_beat": "Cross-wiring zero-bleed stems"},
-            "en",
-        )
-        self.assertNotIn("live on air", cont_kick.lower())
-        self.assertIn("NO greeting", cont_kick)
-        self.assertIn("Cross-wiring zero-bleed stems", cont_kick)
-        mid_kick = amphion_serving._kickoff_text(
-            {"name": "Maya", "partner": "Alex", "chapter_index": 1, "opening_beat": "7.5 Hz clock"},
-            "en",
-        )
-        self.assertIn("mid-episode", mid_kick)
-        self.assertIn("7.5 Hz clock", mid_kick)
         # Backchannel levels scale barge-in eagerness from calm ("low") to lively banter ("high").
         dec_low = amphion_serving.amphion_decode_overrides(backchannel_level="low")
         dec_high = amphion_serving.amphion_decode_overrides(backchannel_level="high")
@@ -5768,7 +5754,12 @@ class AmphionLiveBackendTests(unittest.TestCase):
             batched_dit=True,
             dit_rows=8,
         )
-        self.assertIn("amphionlive1.batched_server", cmd)
+        self.assertTrue(
+            any("amphion_server_wrapper.py" in part for part in cmd),
+            f"Expected sampling wrapper launcher in {cmd}",
+        )
+        self.assertIn("--reply-overlap", cmd)
+        self.assertEqual(cmd[cmd.index("--reply-overlap") + 1], "cut")
         self.assertIn("--max-backlog-frames", cmd)
         self.assertIn("--no-greeting", cmd)
         self.assertIn("--continuation", cmd)
@@ -5949,79 +5940,98 @@ class AmphionLiveBackendTests(unittest.TestCase):
         finally:
             stream.close()
 
-    def test_amphion_beat_director_breaks_repetition_loops_and_advances_beats(self) -> None:
-        from h3_app.podcast import amphion_serving
+    def test_amphion_server_wrapper_applies_sampling_rep_penalty_and_ngram_block(self) -> None:
+        import torch
+        from h3_app.podcast import amphion_server_wrapper as wrapper
 
-        injected: list[tuple[str, str, bool]] = []
+        # Build a lightweight fake BatchedThinker whose lm_head always prefers token 14 (a repeat!)
+        # over token 15, while preserving control tokens (<|pad|>=0, <|im_start|>=1, <|im_end|>=2).
+        class _FakeLMHead:
+            def __call__(self, h: torch.Tensor) -> torch.Tensor:
+                batch = h.shape[0]
+                logits = torch.full((batch, 32), -5.0, dtype=torch.float32)
+                logits[:, 14] = 10.0  # greedy argmax repeat token
+                logits[:, 15] = 6.0   # fresh alternative token
+                logits[:, 0] = 20.0   # <|pad|> must be masked out during content sampling
+                return logits
 
-        class _FakePair:
+        class _FakeThinker:
             def __init__(self) -> None:
-                self.in_reply = {"host_a": False, "host_b": False}
+                self.model = type("M", (), {"pad_id": 0, "im_start": 1, "im_end": 2, "tool_call_ids": (3, 4)})()
+                self.causal = type("C", (), {"lm_head": _FakeLMHead()})()
 
-            def is_in_reply(self, role: str) -> bool:
-                return self.in_reply[role]
+            def reset_row(self, r: int) -> None:
+                pass
 
-            def inject_text(self, role: str, text: str, *, respond: bool = False) -> None:
-                injected.append((role, text, respond))
+            def move_row(self, src: int, dst: int) -> None:
+                pass
 
-        beats = [
-            {"speaker": "host_a", "text": "122B total parameters but only 10B active experts fire per frame"},
-            {"speaker": "host_b", "text": "NVFP4 quantization shrinks 122B weights to fit on a single 96GB Blackwell GPU"},
-            {"speaker": "host_a", "text": "Real-time 7.5Hz streaming latency stays under 200ms end to end"},
-        ]
-        pair = _FakePair()
-        silent = np.zeros(schema.FRAME_SAMPLES, dtype=np.float32)
+            def restore(self, r: int, snap: dict) -> None:
+                pass
 
-        # 1) Passive observer NEVER injects mid-session input.text (avoids "On it!" assistant replies & mute_repeat reset).
-        d_passive = amphion_serving.AmphionBeatDirector(beats=beats, target_duration_s=60.0, language="en")
-        for t, el, ta, tb in (
-            (10, 4.0, "The 122B is the full model size, only 10B active weights load into VRAM.", ""),
-            (25, 7.0, "", "Got it—122B is the full model size, only 10B active weights load into VRAM."),
-            (40, 10.0, "Yep, 122B is the full model size, only 10B active weights load into VRAM.", ""),
-        ):
-            step = haru_serving.DuplexTick(silent, silent, ta, tb, {"is_pad": not bool(ta), "in_reply": False}, {"is_pad": not bool(tb), "in_reply": False})
-            d_passive.observe_tick(t, el, step, pair, a_spoke_frames=20, b_spoke_frames=20)
-        self.assertEqual(injected, [], "Passive director must never inject mid-session role=user stage notes")
-        self.assertTrue(d_passive.loop_locked)
-        self.assertEqual(d_passive.rewind_to_tick, 23)
-        self.assertEqual(len(d_passive.uncovered_beats()), 2)
+            def step(self, rows: list[dict], n_rows: int, *, graph=None):
+                tok = [14] * n_rows
+                for row in rows:
+                    if row.get("closed"):
+                        tok[row["row"]] = 0  # <|pad|>
+                    elif row.get("force_eos"):
+                        tok[row["row"]] = 2  # <|im_end|>
+                hidden = torch.zeros((n_rows, 8), dtype=torch.float32)
+                return tok, [15] * n_rows, [0.0] * n_rows, [0.0] * n_rows, hidden
 
-        # 2) Same-host back-to-back verbatim self-repeat (e.g. Alex repeating same sentence twice) triggers immediately,
-        #    and truncated yield prefixes ("On it—let's get" vs "On it—let's get this episode wrapped up.") are caught.
-        self.assertEqual(amphion_serving._turn_repetition_score("Bye! Talk soon.", "Bye, talk soon!"), 1.0)
-        self.assertEqual(
-            amphion_serving._turn_repetition_score("On it—let's get", "On it—let's get this episode wrapped up."),
-            1.0,
+        cfg = wrapper.ThinkerSamplingConfig(
+            temperature=0.0,  # deterministic greedy AFTER penalties & n-gram block for reproducible assertion
+            top_k=40,
+            top_p=0.90,
+            repetition_penalty=1.15,
+            frequency_penalty=0.20,
+            no_repeat_ngram_size=5,
         )
-        d_self = amphion_serving.AmphionBeatDirector(beats=beats, target_duration_s=60.0, language="en")
-        dup = "That's the whole studio in one workstation GPU—zero bleed, full control."
-        for t, el, ta in ((12, 5.0, dup), (30, 8.0, dup)):
-            step = haru_serving.DuplexTick(silent, silent, ta, "", {"is_pad": False, "in_reply": False}, {"is_pad": True, "in_reply": False})
-            d_self.observe_tick(t, el, step, pair, a_spoke_frames=25, b_spoke_frames=25)
-        self.assertTrue(d_self.loop_locked)
-        self.assertEqual(d_self.rewind_to_tick, 28)
-        self.assertEqual(d_self.clean_transcript()["host_a"], dup)
+        wrapper.patch_batched_thinker_cls(_FakeThinker, cfg=cfg)
+        thinker = _FakeThinker()
 
-        # 3) Single-host sign-off + 1 partner turn (or both signing off) engages closing_mute & ready_to_finish.
-        d_signoff = amphion_serving.AmphionBeatDirector(beats=beats, target_duration_s=60.0, language="en", is_final_chapter=True)
-        for t, el, ta, tb in (
-            (10, 30.0, "Alright, that's it for Episode 14—thank you all for tuning in, and we'll see you next week!", ""),
-            (24, 33.0, "", "Such a fun chat today, happy mixing everyone!"),
-        ):
-            step = haru_serving.DuplexTick(silent, silent, ta, tb, {"is_pad": not bool(ta), "in_reply": False}, {"is_pad": not bool(tb), "in_reply": False})
-            d_signoff.observe_tick(t, el, step, pair, a_spoke_frames=40, b_spoke_frames=40)
-        self.assertTrue(d_signoff.has_signoff())
-        self.assertTrue(d_signoff.closing_mute, "Sign-off + partner wrap-up must mute cross-wiring to prevent goodbye ping-pong")
-        self.assertTrue(d_signoff.ready_to_finish)
+        # 1) Listening (closed=True), forced header (user=None, bias=0.0), and EOS (<|im_end|>=2) stay untouched.
+        toks, _, _, _, _ = thinker.step(
+            [
+                {"row": 0, "token": 0, "closed": True, "yield_in": False, "user": torch.zeros(4), "bias": -1.5},
+                {"row": 1, "token": 10, "closed": False, "yield_in": False, "user": None, "bias": 0.0},
+                {"row": 2, "token": 10, "closed": False, "yield_in": False, "user": torch.zeros(4), "bias": 0.0, "force_eos": True},
+            ],
+            3,
+        )
+        self.assertEqual(toks[0], 0, "Listening <|pad|> must stay untouched")
+        self.assertEqual(toks[1], 14, "Forced header slot must stay untouched")
+        self.assertEqual(toks[2], 2, "Natural <|im_end|> EOS must stay untouched")
 
-        # 4) 120s chapter must NOT early-close at 55s even after beats are mentioned (must reach >= 78% of 120s).
-        d_long = amphion_serving.AmphionBeatDirector(beats=beats, target_duration_s=120.0, language="en")
-        all_text = " ".join(b["text"] for b in beats)
-        step_early = haru_serving.DuplexTick(silent, silent, all_text, "", {"is_pad": False, "in_reply": False}, {"is_pad": True, "in_reply": False})
-        d_long.observe_tick(410, 55.0, step_early, pair, a_spoke_frames=180, b_spoke_frames=180)
-        d_long.observe_tick(450, 60.0, haru_serving.DuplexTick(silent, silent, "", "Great point on that.", {"is_pad": True, "in_reply": False}, {"is_pad": False, "in_reply": False}), pair, a_spoke_frames=180, b_spoke_frames=190)
-        self.assertFalse(d_long.closing_mute, "120s chapter must not early-close at 60s")
-        self.assertFalse(d_long.ready_to_finish)
+        # 2) Seed row 0 history with [10, 11, 12, 13, 14, 10, 11, 12, 13]: next token 14 would complete a
+        #    repeated 5-gram (10,11,12,13,14) -> MUST be hard-blocked and pick token 15 instead (never <|pad|>=0!).
+        thinker.reset_row(0)
+        thinker._h3_row_hist[0].extend([10, 11, 12, 13, 14, 10, 11, 12, 13])
+        toks2, _, _, _, _ = thinker.step(
+            [{"row": 0, "token": 13, "closed": False, "yield_in": False, "user": torch.zeros(4), "bias": 0.0}],
+            1,
+        )
+        self.assertEqual(toks2[0], 15, "5-gram repeat token 14 must be blocked even with highest logit")
+
+        # 3) Stochastic sampling (temperature=0.72, top_k=40, top_p=0.90) never emits control tokens and varies across draws.
+        logits = torch.full((32,), -5.0, dtype=torch.float32)
+        logits[0] = 50.0  # <|pad|> control token must stay masked
+        logits[16] = 4.0
+        logits[17] = 4.0
+        logits[18] = 4.0
+        samp_cfg = wrapper.ThinkerSamplingConfig(temperature=0.72, top_k=40, top_p=0.90, repetition_penalty=1.15)
+        draws = {
+            wrapper.sample_content_token(logits, history=[], control_ids={0, 1, 2, 3, 4}, fallback_token=16, cfg=samp_cfg, torch_mod=torch)
+            for _ in range(30)
+        }
+        self.assertTrue(draws.issubset({16, 17, 18}))
+        self.assertGreaterEqual(len(draws), 2, "Stochastic sampling must vary across equal-logit candidates")
+
+        # 4) move_row transfers history and reset_row clears it cleanly.
+        thinker.move_row(0, 1)
+        self.assertEqual(list(thinker._h3_row_hist[1])[-1], 15)
+        thinker.reset_row(1)
+        self.assertEqual(len(thinker._h3_row_hist[1]), 0)
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ from h3_app.audio import pcm
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 
-from . import amphion_serving, haru_serving
+from . import haru_serving
 from .live_scenarios import DEFAULT_LIVE_SCENARIOS, LiveScenarioStore, normalize_live_scenario
 from .schema import (
     ANCHOR_SECONDS,
@@ -1629,22 +1629,8 @@ class LiveSimulatorRunner:
                 last_swap_tick = tick
                 next_wall = time.monotonic()
 
-            def _new_amphion_live_director() -> amphion_serving.AmphionBeatDirector | None:
-                if self.config.backend != "amphion_live":
-                    return None
-                return amphion_serving.AmphionBeatDirector(
-                    beats=None,
-                    target_duration_s=0.0,
-                    language=self._active_lang,
-                    name_a=str(self.host_a_cfg.get("name") or "Host A"),
-                    name_b=str(self.host_b_cfg.get("name") or "Host B"),
-                )
-
-            amphion_live_director = _new_amphion_live_director()
-
             while not self.stop_event.is_set() and tick < cap_ticks:
                 session_signaled_done = False
-                step = None
                 if tick > 0:
                     assert self._pair is not None
                     try:
@@ -1682,19 +1668,6 @@ class LiveSimulatorRunner:
                     session_voiced_a += 1
                 if voiced_b:
                     session_voiced_b += 1
-                if amphion_live_director is not None and step is not None and self._pair is not None:
-                    amphion_live_director.language = self._active_lang
-                    amphion_live_director.observe_tick(
-                        tick,
-                        elapsed_s,
-                        step,
-                        self._pair,
-                        a_spoke_frames=session_voiced_a,
-                        b_spoke_frames=session_voiced_b,
-                    )
-                    if amphion_live_director.loop_locked and pending_pivot is None and pending_anti_loop is None:
-                        pending_anti_loop = ("", tick, "repetition", "")
-                        amphion_live_director = _new_amphion_live_director()
                 if voiced_a and not voiced_b:
                     last_active_speaker = "host_a"
                 elif voiced_b and not voiced_a:

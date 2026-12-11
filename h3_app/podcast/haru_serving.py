@@ -2023,9 +2023,6 @@ def _run_crosswired_websocket_scene(
     meta_out: dict[str, Any] | None = None,
     on_frame_progress: Callable[[float, float], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
-    beats: list[dict[str, Any]] | None = None,
-    is_final_chapter: bool = False,
-    next_chapter_title: str = "",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Cross-wire two concurrent `haru_vllm` `/v1/realtime?duplex=1` sessions over a conversational time window."""
     eff_target_s = clamp(float(target_duration_s or DEFAULT_SCENE_DURATION_S), 10.0, float(SCENE_DURATION_RANGE_S[1]))
@@ -2079,42 +2076,10 @@ def _run_crosswired_websocket_scene(
         stopped_naturally = False
         stop_reason = "hard_cap"
 
-        amphion_director = (
-            amphion_serving.AmphionBeatDirector(
-                beats=beats,
-                target_duration_s=eff_target_s,
-                language=str(card_a.get("language") or card_b.get("language") or "en"),
-                is_final_chapter=is_final_chapter,
-                next_chapter_title=next_chapter_title,
-                name_a=str(card_a.get("name") or "Host A"),
-                name_b=str(card_b.get("name") or "Host B"),
-            )
-            if config.backend == "amphion_live" and callable(getattr(pair, "inject_text", None))
-            else None
-        )
-        if amphion_director is not None:
-            amphion_director.observe_tick(
-                0,
-                FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE),
-                tick0,
-                pair,
-                a_spoke_frames=a_spoke_frames,
-                b_spoke_frames=b_spoke_frames,
-            )
-
-        loop_breakout = False
-        rewound_clean_tx: dict[str, str] | None = None
-        zero_frame = np.zeros(FRAME_SAMPLES, dtype=np.float32)
-
         for tick in range(1, eff_max_frames):
             check_cancelled()
             # Cross-wire: feed Host B's previous 133 ms frame into session A, and Host A's into session B.
-            # When AmphionBeatDirector engages `closing_mute` (after closing/sign-off), feed silence so
-            # force_reply_after / start_pad_bias never ping-pong "Bye! Talk soon!" back and forth.
-            if amphion_director is not None and amphion_director.closing_mute:
-                step = pair.step(zero_frame, zero_frame, tick_label=f"tick {tick}")
-            else:
-                step = pair.step(last_b, last_a, tick_label=f"tick {tick}")
+            step = pair.step(last_b, last_a, tick_label=f"tick {tick}")
             frames_a.append(step.frame_a)
             frames_b.append(step.frame_b)
             last_a, last_b = step.frame_a, step.frame_b
@@ -2150,47 +2115,6 @@ def _run_crosswired_websocket_scene(
                 if mutual_pad_run > max_mutual_pad_run:
                     max_mutual_pad_run = mutual_pad_run
 
-            if amphion_director is not None:
-                amphion_director.observe_tick(
-                    tick,
-                    (tick + 1) * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE),
-                    step,
-                    pair,
-                    a_spoke_frames=a_spoke_frames,
-                    b_spoke_frames=b_spoke_frames,
-                )
-                if amphion_director.stop_now or amphion_director.loop_locked:
-                    # Rewind out the repeated turn back to the nearest quiet pause before it started.
-                    cut = amphion_director.rewind_to_tick
-                    if cut is not None and 8 <= cut < len(frames_a):
-                        lo = max(8, cut - 16)
-                        snapped = cut
-                        for idx in range(cut, lo - 1, -1):
-                            if rms(frames_a[idx]) < PAD_RMS_THRESHOLD and rms(frames_b[idx]) < PAD_RMS_THRESHOLD:
-                                snapped = idx + 1
-                                break
-                        frames_a = frames_a[:snapped]
-                        frames_b = frames_b[:snapped]
-                    rewound_clean_tx = amphion_director.clean_transcript()
-                    if amphion_director.loop_locked and not amphion_director.all_beats_covered():
-                        loop_breakout = True
-                        stop_reason = "loop_breakout"
-                        print(
-                            f"[podcast:amphion] Breaking greedy repetition loop at tick {tick} "
-                            f"(rewound to {len(frames_a)}f / {len(frames_a) * FRAME_SAMPLES / SAMPLE_RATE_NATIVE:.1f}s) "
-                            "for clean KV continuation",
-                            flush=True,
-                        )
-                    else:
-                        stopped_naturally = True
-                        stop_reason = "natural_pause"
-                        print(
-                            f"[podcast:amphion] Stopping cleanly after closing/complete beats at tick {tick} "
-                            f"(trimmed to {len(frames_a)}f / {len(frames_a) * FRAME_SAMPLES / SAMPLE_RATE_NATIVE:.1f}s)",
-                            flush=True,
-                        )
-                    break
-
             if tick % 15 == 0:
                 elapsed_audio_s = (tick + 1) * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
                 shown_elapsed_s = float(report_offset_s) + elapsed_audio_s
@@ -2223,15 +2147,6 @@ def _run_crosswired_websocket_scene(
                 break
 
             both_exchanged = a_spoke_frames >= 4 and b_spoke_frames >= 4
-            if (
-                amphion_director is not None
-                and amphion_director.ready_to_finish
-                and both_exchanged
-                and mutual_pad_run >= MUTUAL_PAD_FRAMES
-            ):
-                stopped_naturally = True
-                stop_reason = "natural_pause"
-                break
             # Before target_duration_s, require a genuine ~1.33s end-of-chapter pause so a routine
             # 0.67s turn-taking breath doesn't chop the conversation; inside the grace window, stop on 0.67s.
             required_pause_frames = MUTUAL_PAD_FRAMES if tick >= target_frames else CHAPTER_END_PAUSE_FRAMES
@@ -2240,21 +2155,14 @@ def _run_crosswired_websocket_scene(
                 stop_reason = "natural_pause"
                 break
 
-        if rewound_clean_tx is not None:
-            full_a = rewound_clean_tx.get("host_a", "")
-            full_b = rewound_clean_tx.get("host_b", "")
-        else:
-            full_a = " ".join("".join(a_transcript).split()).strip()
-            full_b = " ".join("".join(b_transcript).split()).strip()
+        full_a = " ".join("".join(a_transcript).split()).strip()
+        full_b = " ".join("".join(b_transcript).split()).strip()
         if transcript_out is not None:
             transcript_out["host_a"] = full_a[:4000]
             transcript_out["host_b"] = full_b[:4000]
         if meta_out is not None:
-            meta_out["hit_hard_cap"] = (not stopped_naturally) and (not dead_air_stall) and (not loop_breakout) and (mutual_pad_run == 0)
+            meta_out["hit_hard_cap"] = (not stopped_naturally) and (not dead_air_stall) and (mutual_pad_run == 0)
             meta_out["dead_air_stall"] = dead_air_stall
-            meta_out["loop_breakout"] = loop_breakout
-            meta_out["signoff_reached"] = bool(amphion_director.has_signoff()) if amphion_director is not None else False
-            meta_out["uncovered_beats"] = amphion_director.uncovered_beats() if amphion_director is not None else []
             meta_out["max_gap_s"] = round(max_mutual_pad_run * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE), 2)
             meta_out["dead_air_ratio"] = round(total_mutual_pad_frames / float(max(1, len(frames_a))), 3)
             meta_out["a_spoke_frames"] = a_spoke_frames
@@ -2422,8 +2330,6 @@ def render_dual_stem_scene(
     clean_ref_b_b64: str | None = None
 
     beats = [b for b in (scene.get("display_script") or []) if isinstance(b, dict) and str(b.get("text") or "").strip()]
-    is_final_chapter = scene_index >= len(scenes) - 1
-    next_chapter_title = str(scenes[scene_index + 1].get("title") or "").strip() if not is_final_chapter else ""
 
     def _run_attempt(
         attempt_tweak: str,
@@ -2493,15 +2399,12 @@ def render_dual_stem_scene(
             meta_out=meta_buf,
             on_frame_progress=frame_progress_cb,
             report=report_cb,
-            beats=beats,
-            is_final_chapter=is_final_chapter,
-            next_chapter_title=next_chapter_title,
         )
 
         # On-demand seamless continuation: if Haru stalled after real speech OR ended far short of a long
-        # target window (< 75% with >= 20s remaining), trim any trailing silence, hand the mic to the
-        # quieter host, and seamlessly continue until reaching `eff_duration_s` (up to 3 legs on 105s+ chapters).
-        max_continuations = 3 if eff_duration_s >= 105 else 2
+        # target window (< 65% with >= 25s remaining), trim any trailing silence, hand the mic to the
+        # quieter host, and seamlessly continue until reaching `eff_duration_s` (at most 2 continuations).
+        max_continuations = 2
         for cont_idx in range(1, max_continuations + 1):
             voiced_a_total = int(meta_buf.get("a_spoke_frames") or 0)
             voiced_b_total = int(meta_buf.get("b_spoke_frames") or 0)
@@ -2512,20 +2415,12 @@ def render_dual_stem_scene(
             elapsed_s = len(trimmed_a) / float(SAMPLE_RATE_NATIVE)
             remaining_s = float(eff_duration_s) - elapsed_s
             stalled_mid = bool(meta_buf.get("dead_air_stall"))
-            signoff_done = bool(meta_buf.get("signoff_reached"))
-            uncovered_mid = list(meta_buf.get("uncovered_beats") or [])
-            loop_breakout_mid = (
-                bool(meta_buf.get("loop_breakout"))
-                and not signoff_done
-                and (bool(uncovered_mid) or (eff_duration_s >= 90 and elapsed_s < float(eff_duration_s) * 0.72))
-            )
             short_long_chapter = (
                 eff_duration_s >= 90
-                and not signoff_done
-                and elapsed_s < float(eff_duration_s) * 0.75
-                and remaining_s >= 20.0
+                and elapsed_s < float(eff_duration_s) * 0.65
+                and remaining_s >= 25.0
             )
-            if not ((stalled_mid and remaining_s >= 15.0) or (loop_breakout_mid and remaining_s >= 12.0) or short_long_chapter):
+            if not ((stalled_mid and remaining_s >= 15.0) or short_long_chapter):
                 break
 
             raw_a, raw_b = trimmed_a, trimmed_b
@@ -2543,24 +2438,12 @@ def render_dual_stem_scene(
                 last_spk = str(meta_buf.get("last_speaker") or "host_a")
                 next_spk = "host_b" if last_spk == "host_a" else "host_a"
 
-            rem_beats = (
-                uncovered_mid
-                if (loop_breakout_mid and uncovered_mid)
-                else _select_remaining_beats(
-                    beats,
-                    elapsed_s=elapsed_s,
-                    target_duration_s=float(eff_duration_s),
-                    transcript=tx_buf,
-                )
+            rem_beats = _select_remaining_beats(
+                beats,
+                elapsed_s=elapsed_s,
+                target_duration_s=float(eff_duration_s),
+                transcript=tx_buf,
             )
-            cont_tweak = attempt_tweak
-            if loop_breakout_mid:
-                fresh_note = (
-                    "不要重复前面已经聊过的内容，直接推进到下面尚未覆盖的新节拍并自然收束本章。"
-                    if lang_code == "zh"
-                    else "Do NOT repeat earlier points—jump straight into the remaining uncovered beats and wrap up cleanly."
-                )
-                cont_tweak = f"{attempt_tweak} {fresh_note}".strip()
             cont_a, cont_b, _ = compile_continuation_cards(
                 project,
                 scene_index,
@@ -2569,7 +2452,7 @@ def render_dual_stem_scene(
                 target_duration_s=leg_target_s,
                 is_final_leg=True,
                 next_speaker=next_spk,
-                director_tweak=cont_tweak,
+                director_tweak=attempt_tweak,
                 language_override=language_override,
             )
             cont_ref_a = base64.b64encode(
@@ -2585,7 +2468,7 @@ def render_dual_stem_scene(
                 )
             ).decode("ascii")
 
-            reason_lbl = "breaking repetition loop" if loop_breakout_mid else ("recovering pause" if stalled_mid else "continuing")
+            reason_lbl = "recovering pause" if stalled_mid else "continuing"
             report_cb(
                 f"{prefix} · {reason_lbl} ({elapsed_s:.0f}s / {eff_duration_s}s)…"
             )
@@ -2608,9 +2491,6 @@ def render_dual_stem_scene(
                 meta_out=leg_meta,
                 on_frame_progress=frame_progress_cb,
                 report=report_cb,
-                beats=rem_beats,
-                is_final_chapter=is_final_chapter,
-                next_chapter_title=next_chapter_title,
             )
             leg_voiced = int(leg_meta.get("a_spoke_frames") or 0) + int(leg_meta.get("b_spoke_frames") or 0)
             if leg_meta.get("dead_air_stall") and leg_voiced < 4:
@@ -2624,9 +2504,6 @@ def render_dual_stem_scene(
                 tx_buf["host_b"] = f"{tx_buf.get('host_b', '').strip()} {leg_tx['host_b']}".strip()[:4000]
             meta_buf["hit_hard_cap"] = bool(leg_meta.get("hit_hard_cap"))
             meta_buf["dead_air_stall"] = bool(leg_meta.get("dead_air_stall"))
-            meta_buf["loop_breakout"] = bool(leg_meta.get("loop_breakout"))
-            meta_buf["signoff_reached"] = bool(meta_buf.get("signoff_reached") or leg_meta.get("signoff_reached"))
-            meta_buf["uncovered_beats"] = list(leg_meta.get("uncovered_beats") or [])
             meta_buf["max_gap_s"] = float(leg_meta.get("max_gap_s") or 0.0)
             meta_buf["a_spoke_frames"] = voiced_a_total + int(leg_meta.get("a_spoke_frames") or 0)
             meta_buf["b_spoke_frames"] = voiced_b_total + int(leg_meta.get("b_spoke_frames") or 0)
@@ -2637,12 +2514,7 @@ def render_dual_stem_scene(
         # Hard-cap cutoff rescue: if Haru ran past the grace window mid-sentence after solid banter,
         # rewind to the latest clean pause and run one short wrap-up leg focused on the final beat.
         voiced_total = int(meta_buf.get("a_spoke_frames") or 0) + int(meta_buf.get("b_spoke_frames") or 0)
-        if (
-            bool(meta_buf.get("hit_hard_cap"))
-            and not bool(meta_buf.get("dead_air_stall"))
-            and not bool(meta_buf.get("signoff_reached"))
-            and voiced_total >= 16
-        ):
+        if bool(meta_buf.get("hit_hard_cap")) and not bool(meta_buf.get("dead_air_stall")) and voiced_total >= 16:
             rew_a, rew_b, rewound_s = _rewind_to_last_pause(raw_a, raw_b)
             if rewound_s > 0.0 and len(rew_a) >= 4 * FRAME_SAMPLES:
                 last_spk = str(meta_buf.get("last_speaker") or "host_a")
@@ -2692,9 +2564,6 @@ def render_dual_stem_scene(
                     meta_out=wrap_meta,
                     on_frame_progress=frame_progress_cb,
                     report=report_cb,
-                    beats=wrap_beats,
-                    is_final_chapter=is_final_chapter,
-                    next_chapter_title=next_chapter_title,
                 )
                 wrap_voiced = int(wrap_meta.get("a_spoke_frames") or 0) + int(wrap_meta.get("b_spoke_frames") or 0)
                 if wrap_voiced >= 4 and not bool(wrap_meta.get("dead_air_stall")):
