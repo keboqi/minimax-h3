@@ -5995,6 +5995,40 @@ class AmphionLiveBackendTests(unittest.TestCase):
         _tick(340, 50.0)
         self.assertTrue(any("Audio Mastering Tricks" in cue for _, cue, _ in injected), f"Expected closing bridge cue in {injected}")
 
+        # 2) Short sign-off ping-pong ("Bye! Talk soon." x N) & 5-word phrase repeats must score 1.0 and trigger clean stop.
+        self.assertEqual(amphion_serving._turn_repetition_score("Bye! Talk soon.", "Bye, talk soon!"), 1.0)
+        self.assertEqual(
+            amphion_serving._turn_repetition_score(
+                "So the takeaway: fast enough to feel instant, slow enough to keep the audio rich.",
+                "And that's the whole game—fast enough to feel instant, slow enough to keep the audio rich. Push it further.",
+            ),
+            1.0,
+        )
+        d_signoff = amphion_serving.AmphionBeatDirector(beats=beats, target_duration_s=60.0, language="en", is_final_chapter=True)
+        for t, el, ta, tb in (
+            (10, 30.0, "Thanks for listening, everyone. See you next week!", ""),
+            (20, 34.0, "", "Alright listeners, thank you for tuning in to Episode 14. See you next week!"),
+        ):
+            step = haru_serving.DuplexTick(silent, silent, ta, tb, {"is_pad": not bool(ta), "in_reply": False}, {"is_pad": not bool(tb), "in_reply": False})
+            d_signoff.observe_tick(t, el, step, pair, a_spoke_frames=40, b_spoke_frames=40)
+        self.assertTrue(d_signoff.closing_mute, "Both hosts signing off must mute cross-wiring to prevent Bye! Talk soon! ping-pong")
+        self.assertTrue(d_signoff.ready_to_finish)
+
+        # 3) Strike 2 on greedy KV-cache repetition loop sets loop_locked + rewind_to_tick and omits repeats from clean_transcript.
+        d_loop = amphion_serving.AmphionBeatDirector(beats=beats, target_duration_s=60.0, language="en")
+        loop_line = "Right, and that's the whole trick—when the voices know each other, the pauses and overlaps just flow."
+        for t, el, ta, tb in (
+            (10, 4.0, loop_line, ""),
+            (25, 6.0, "", loop_line),   # Strike 1 -> stage note pivot
+            (40, 8.0, loop_line, ""),   # Strike 2 -> KV-cache locked -> loop_locked + rewind
+        ):
+            step = haru_serving.DuplexTick(silent, silent, ta, tb, {"is_pad": not bool(ta), "in_reply": False}, {"is_pad": not bool(tb), "in_reply": False})
+            d_loop.observe_tick(t, el, step, pair, a_spoke_frames=30, b_spoke_frames=30)
+        self.assertTrue(d_loop.loop_locked)
+        self.assertEqual(d_loop.rewind_to_tick, 23)
+        self.assertEqual(d_loop.clean_transcript()["host_b"], "")
+        self.assertEqual(d_loop.clean_transcript()["host_a"], loop_line)
+
 
 if __name__ == "__main__":
     unittest.main()

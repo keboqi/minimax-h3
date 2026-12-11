@@ -628,7 +628,7 @@ AMPHION_INTERACTION_PROFILES: dict[str, dict[str, Any]] = {
     "low": {
         "yield_threshold": 0.02,
         "yield_window": 3,
-        "min_user_speech_frames": 3,
+        "min_user_speech_frames": 5,
         "yield_speech_grace_frames": 3,
         "bias_window": [10, 38],
         "start_pad_bias": -1.3,
@@ -637,7 +637,7 @@ AMPHION_INTERACTION_PROFILES: dict[str, dict[str, Any]] = {
     "mid": {
         "yield_threshold": 0.008,
         "yield_window": 3,
-        "min_user_speech_frames": 3,
+        "min_user_speech_frames": 4,
         "yield_speech_grace_frames": 3,
         "bias_window": [6, 36],
         "start_pad_bias": -1.5,
@@ -1352,8 +1352,57 @@ def _content_features(text: str) -> set[str]:
     return feats
 
 
+_SIGNOFF_RE = re.compile(
+    r"(?:\b(?:thanks?\s+for\s+(?:listening|tuning\s+in)|see\s+you\s+(?:next|soon)|talk\s+soon|"
+    r"take\s+care|bye[\s,!.]*(?:everyone|for\s+now|talk\s+soon)?|goodbye|until\s+next\s+(?:time|week)|"
+    r"catch\s+you\s+(?:next|later)|have\s+a\s+great\s+(?:day|week))\b|"
+    r"感谢收听|下期再?见|下次见|拜拜|再见|谢谢收听|また次回|さようなら|다음\s*시간|안녕히)",
+    re.IGNORECASE,
+)
+
+
+def _is_signoff_text(text: str) -> bool:
+    return bool(_SIGNOFF_RE.search(str(text or "")))
+
+
+def _norm_turn_text(text: str) -> str:
+    return re.sub(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", " ", str(text or "").casefold()).strip()
+
+
+def _has_verbatim_span_repeat(norm_a: str, norm_b: str) -> bool:
+    """True when two normalized turns share an exact short-turn match or a 5-word / 10-CJK-char verbatim span."""
+    if not norm_a or not norm_b:
+        return False
+    # Exact or near-exact short turn repeat (catches "Bye! Talk soon." / "Take care!" loops).
+    shorter, longer = (norm_a, norm_b) if len(norm_a) <= len(norm_b) else (norm_b, norm_a)
+    if len(shorter) >= 7 and (shorter == longer or (shorter in longer and len(shorter) / float(len(longer)) >= 0.70)):
+        return True
+    cjk_a = "".join(_CJK_RE.findall(norm_a))
+    cjk_b = "".join(_CJK_RE.findall(norm_b))
+    if len(cjk_a) >= 4 and len(cjk_b) >= 4:
+        cs, cl = (cjk_a, cjk_b) if len(cjk_a) <= len(cjk_b) else (cjk_b, cjk_a)
+        if cs == cl or (len(cs) >= 8 and cs in cl):
+            return True
+        if len(cs) >= 10:
+            for i in range(0, len(cs) - 9):
+                if cs[i : i + 10] in cl:
+                    return True
+    words_a = norm_a.split()
+    words_b = norm_b.split()
+    if len(words_a) >= 5 and len(words_b) >= 5:
+        spans_b = {" ".join(words_b[i : i + 5]) for i in range(len(words_b) - 4)}
+        for i in range(len(words_a) - 4):
+            if " ".join(words_a[i : i + 5]) in spans_b:
+                return True
+    return False
+
+
 def _turn_repetition_score(text_a: str, text_b: str) -> float:
-    """Return topical containment similarity in `[0, 1]` between two turns (0 if too short)."""
+    """Return repetition similarity in `[0, 1]` between two turns (exact, 5-word verbatim span, or content overlap)."""
+    na = _norm_turn_text(text_a)
+    nb = _norm_turn_text(text_b)
+    if _has_verbatim_span_repeat(na, nb):
+        return 1.0
     fa = _content_features(text_a)
     fb = _content_features(text_b)
     denom = min(len(fa), len(fb))
@@ -1454,14 +1503,47 @@ class AmphionBeatDirector:
 
         self._nudged_beats: set[int] = set()
         self._pending_turn: dict[str, list[str]] = {"host_a": [], "host_b": []}
+        self._pending_start_tick: dict[str, int | None] = {"host_a": None, "host_b": None}
         self._quiet_ticks: dict[str, int] = {"host_a": 0, "host_b": 0}
-        self._recent_turns: deque[tuple[str, str]] = deque(maxlen=6)
+        self._recent_turns: deque[tuple[str, str]] = deque(maxlen=8)
+        self._clean_turns: dict[str, list[str]] = {"host_a": [], "host_b": []}
         self._spoken_parts: list[str] = []
         self._last_inject_tick: dict[str, int] = {"host_a": -999, "host_b": -999}
         self._closing_sent: set[str] = set()
+        self._closing_turns_after_cue = 0
+        self._signoff_roles: set[str] = set()
+        self._all_beats_covered_tick: int | None = None
         self._monologue_nudged_tick: int = -999
         self._pending_pivot: tuple[str, str, int | None] | None = None
+        self.repeat_streak = 0
+        self._first_repeat_tick: int | None = None
+        self.closing_mute = False
+        self.ready_to_finish = False
+        self.stop_now = False
+        self.loop_locked = False
+        self.rewind_to_tick: int | None = None
         self.injected_count = 0
+
+    def all_beats_covered(self) -> bool:
+        """True when every planned beat (including the final beat) has appeared in the spoken transcript."""
+        if not self.beats:
+            return False
+        spoken_norm = self._spoken_norm()
+        return all(_beat_is_covered(b["text"], spoken_norm) for b in self.beats)
+
+    def uncovered_beats(self) -> list[dict[str, Any]]:
+        """Return planned beats not yet covered in the clean spoken transcript."""
+        if not self.beats:
+            return []
+        spoken_norm = self._spoken_norm()
+        return [b for b in self.beats if not _beat_is_covered(b["text"], spoken_norm)]
+
+    def clean_transcript(self) -> dict[str, str]:
+        """Return per-host transcript built strictly from non-repeating turns (excludes rewound loop turns)."""
+        return {
+            "host_a": " ".join(self._clean_turns["host_a"]).strip()[:4000],
+            "host_b": " ".join(self._clean_turns["host_b"]).strip()[:4000],
+        }
 
     def _spoken_norm(self) -> str:
         joined = " ".join(self._spoken_parts)
@@ -1566,8 +1648,9 @@ class AmphionBeatDirector:
             ("host_b", str(getattr(step, "text_b", "") or ""), getattr(step, "msg_b", {}) or {}),
         ):
             if delta:
+                if not self._pending_turn[role]:
+                    self._pending_start_tick[role] = tick
                 self._pending_turn[role].append(delta)
-                self._spoken_parts.append(delta)
                 self._quiet_ticks[role] = 0
             else:
                 self._quiet_ticks[role] += 1
@@ -1575,13 +1658,40 @@ class AmphionBeatDirector:
             in_reply = bool(msg.get("in_reply"))
             if self._pending_turn[role] and ((not in_reply) or self._quiet_ticks[role] >= 3):
                 turn_text = " ".join("".join(self._pending_turn[role]).split()).strip()
+                turn_start = self._pending_start_tick[role] if self._pending_start_tick[role] is not None else tick
                 self._pending_turn[role].clear()
+                self._pending_start_tick[role] = None
                 if turn_text:
-                    # Check repetition against the last 3 completed turns across both hosts.
-                    recent_slice = list(self._recent_turns)[-3:]
+                    # Check repetition against the last 8 completed turns across BOTH hosts (catches A<->B and A<->A).
+                    recent_slice = list(self._recent_turns)
                     max_sim = max((_turn_repetition_score(turn_text, prev) for _, prev in recent_slice), default=0.0)
+                    is_signoff = _is_signoff_text(turn_text)
                     self._recent_turns.append((role, turn_text))
+
+                    if is_signoff and self.target_duration_s >= 15.0 and elapsed_s >= max(12.0, self.target_duration_s * 0.40):
+                        self._signoff_roles.add(role)
+
                     if max_sim >= self._REPETITION_THRESHOLD:
+                        self.repeat_streak += 1
+                        if self._first_repeat_tick is None:
+                            self._first_repeat_tick = max(6, int(turn_start) - 2)
+                        # Sign-off ping-pong ("Bye! Talk soon." x N) or repeating after all beats landed: stop immediately.
+                        if is_signoff or self.closing_mute or (
+                            self.target_duration_s >= 15.0
+                            and elapsed_s >= max(18.0, self.target_duration_s * 0.50)
+                            and self.all_beats_covered()
+                        ):
+                            self.closing_mute = True
+                            self.ready_to_finish = True
+                            self.stop_now = True
+                            self.rewind_to_tick = self._first_repeat_tick
+                            return
+                        # Strike 2: greedy argmax KV-cache induction head is locked -> break out cleanly for fresh leg!
+                        if self.repeat_streak >= 2:
+                            self.loop_locked = True
+                            self.rewind_to_tick = self._first_repeat_tick
+                            return
+                        # Strike 1: try an in-ear pivot cue to the idle co-host on the next uncovered beat.
                         other = "host_b" if role == "host_a" else "host_a"
                         spoken_norm = self._spoken_norm()
                         nxt = self._next_uncovered_beat(spoken_norm, prefer_unnudged=True)
@@ -1589,6 +1699,35 @@ class AmphionBeatDirector:
                         beat_txt = nxt[1]["text"] if nxt is not None else None
                         cue = self._fmt_pivot_cue(beat_txt, is_repeat=True)
                         self._pending_pivot = (other, cue, beat_idx)
+                    else:
+                        self.repeat_streak = 0
+                        self._first_repeat_tick = None
+                        self._clean_turns[role].append(turn_text)
+                        self._spoken_parts.append(turn_text)
+                        if self._closing_sent:
+                            self._closing_turns_after_cue += 1
+
+        # Check clean episode/chapter finish conditions (prevents post-signoff "Bye! Talk soon!" ping-pong).
+        if self.target_duration_s >= 15.0 and not self.closing_mute:
+            if len(self._signoff_roles) >= 2:
+                self.closing_mute = True
+                self.ready_to_finish = True
+                return
+            if self._closing_sent and self._closing_turns_after_cue >= 2:
+                self.closing_mute = True
+                self.ready_to_finish = True
+                return
+            if self.beats and elapsed_s >= max(22.0, self.target_duration_s * 0.55) and self.all_beats_covered():
+                if self._all_beats_covered_tick is None:
+                    self._all_beats_covered_tick = tick
+                elif (tick - self._all_beats_covered_tick) >= 28:
+                    # All planned beats landed + gave the partner ~3.7 s for a natural reaction -> wrap cleanly!
+                    self.closing_mute = True
+                    self.ready_to_finish = True
+                    return
+
+        if self.closing_mute:
+            return
 
         # 1. Flush any pending anti-repetition pivot as soon as the target (or either) host is idle.
         if self._pending_pivot is not None:

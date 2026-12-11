@@ -1629,17 +1629,18 @@ class LiveSimulatorRunner:
                 last_swap_tick = tick
                 next_wall = time.monotonic()
 
-            amphion_live_director = (
-                amphion_serving.AmphionBeatDirector(
+            def _new_amphion_live_director() -> amphion_serving.AmphionBeatDirector | None:
+                if self.config.backend != "amphion_live":
+                    return None
+                return amphion_serving.AmphionBeatDirector(
                     beats=None,
                     target_duration_s=0.0,
                     language=self._active_lang,
                     name_a=str(self.host_a_cfg.get("name") or "Host A"),
                     name_b=str(self.host_b_cfg.get("name") or "Host B"),
                 )
-                if self.config.backend == "amphion_live"
-                else None
-            )
+
+            amphion_live_director = _new_amphion_live_director()
 
             while not self.stop_event.is_set() and tick < cap_ticks:
                 session_signaled_done = False
@@ -1691,6 +1692,9 @@ class LiveSimulatorRunner:
                         a_spoke_frames=session_voiced_a,
                         b_spoke_frames=session_voiced_b,
                     )
+                    if amphion_live_director.loop_locked and pending_pivot is None and pending_anti_loop is None:
+                        pending_anti_loop = ("", tick, "repetition", "")
+                        amphion_live_director = _new_amphion_live_director()
                 if voiced_a and not voiced_b:
                     last_active_speaker = "host_a"
                 elif voiced_b and not voiced_a:
