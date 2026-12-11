@@ -346,26 +346,32 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
   const renderBatchGroundingReport = (shots) => {
     const reported = (shots || []).filter((shot) => shot.grounding_report && Array.isArray(shot.grounding_report.items));
     if (!reported.length) return null;
-    let totProp = 0, totMatch = 0, totMiss = 0;
+    let totProp = 0, totMatch = 0, totMiss = 0, totFallback = 0;
     for (const shot of reported) {
       totProp += Number(shot.grounding_report.proposed_count || 0);
       totMatch += Number(shot.grounding_report.matched_count || 0);
       totMiss += (shot.grounding_report.missed || []).length;
+      if (shot.grounding_report.source === "concepts_fallback") totFallback += 1;
     }
-    return h("details", {class: "muted small", style: {marginTop: "4px"}},
+    return h("details", {class: "muted small", style: {marginTop: "4px"}, open: totFallback > 0},
       h("summary", {style: {cursor: "pointer"}},
-        `VLM detection log (${reported.length} shot${reported.length === 1 ? "" : "s"}): ${totProp} detected → ${totMatch} caught by SAM${totMiss ? ` · ${totMiss} missed` : ""}`),
+        `VLM detection log (${reported.length} shot${reported.length === 1 ? "" : "s"}): ${totProp} detected → ${totMatch} caught by SAM`
+        + `${totMiss ? ` · ${totMiss} missed` : ""}`
+        + `${totFallback ? ` · ⚠ ${totFallback} fallback` : ""}`),
       h("div", {style: {marginTop: "4px", display: "flex", flexDirection: "column", gap: "4px"}},
         ...reported.map((shot) => {
           const r = shot.grounding_report;
+          const isFallback = r.source === "concepts_fallback";
+          const tag = isFallback ? "⚠ Fallback" : "✓ VLM";
           const allLabels = r.items.map((it) => it.label).join(", ");
           const notes = [
+            isFallback && r.error ? `reason: ${r.error}` : "",
             r.missed?.length ? `missed: ${r.missed.join(", ")}` : "",
             r.duplicates?.length ? `dup: ${r.duplicates.join(", ")}` : "",
             r.rejected_verify?.length ? `filtered: ${r.rejected_verify.join(", ")}` : "",
           ].filter(Boolean).join(" · ");
-          return h("div", {},
-            `Shot ${shot.index + 1}: ${r.proposed_count} detected (${allLabels}) → ${r.matched_count} caught${notes ? ` · ${notes}` : ""}`);
+          return h("div", {style: isFallback ? {color: "var(--warn)"} : undefined},
+            `Shot ${shot.index + 1} [${tag}]: ${r.proposed_count} detected (${allLabels}) → ${r.matched_count} caught${notes ? ` · ${notes}` : ""}`);
         })));
   };
   const selectedWriter = () => writer();
@@ -783,6 +789,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     const {shots, proposal} = panel();
     const catalog = state.boot.video.enhancement_presets || {};
     const segmented = shots.filter((shot) => shot.segmented).length;
+    const nonVlmSegmented = shots.filter((shot) => shot.segmented && shot.grounding_report?.source !== "vlm").length;
     const eligible = shots.some((shot) => shot.regions.length && (!shot.manual || includeManual));
     const locked = busy();
     const items = proposal?.decisions || [];
@@ -797,6 +804,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       h("div", {class: "pass-actions"},
         button(segmented ? "Segment missing shots" : "Segment shots", () => api("segment", segmentPayload()),
           locked || segmented === shots.length || !state.boot.gpu),
+        nonVlmSegmented ? button(`Retry non-VLM (${nonVlmSegmented})`, () => api("segment", segmentPayload({only_fallback: true})),
+          locked || !state.boot.gpu) : null,
         segmented ? button("Re-segment all", () => api("segment", segmentPayload({force: true})),
           locked || !state.boot.gpu) : null,
         verifyMasksToggle(locked || !state.boot.gpu)),

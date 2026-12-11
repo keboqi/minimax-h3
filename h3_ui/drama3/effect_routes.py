@@ -132,13 +132,16 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
         normal_model = settings["normal_model"]
         target_items = [find_effect_shot(items, body)] if body.get("shot_id") else items
         force_resegment = bool(body.get("force", False))
+        only_fallback = bool(body.get("only_fallback", False))
         verify_masks = bool(body.get("verify_masks", False))
         pending_map: dict[tuple[str, tuple[str, ...]], dict] = {}
         for item in target_items:
-            if item["regions"] is None or force_resegment:
+            is_non_vlm = (item.get("grounding_report") or {}).get("source") != "vlm"
+            if item["regions"] is None or force_resegment or (only_fallback and is_non_vlm):
                 key = (item["image"], tuple(item["labels"]))
                 pending_map.setdefault(key, item)
         pending = sorted(pending_map)
+        clear_overrides = force_resegment or only_fallback
         depth_images = missing_depth_for(folder, target_items, depth_model)
         normal_images = missing_normal_for(folder, target_items, normal_model)
         if not pending and not depth_images and not normal_images:
@@ -199,13 +202,13 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                                     f"Shot {index}/{len(pending)}: VLM detected {rep.get('proposed_count', 0)}"
                                     f" → SAM caught {rep.get('matched_count', 0)}"
                                 )
-                            if force_resegment:
+                            if clear_overrides:
                                 resegmented_images.add(image)
                         except (H3Error, OSError) as exc:
                             check_cancelled()
                             failures.append(str(exc))
                         yield run.status
-                if force_resegment and resegmented_images:
+                if clear_overrides and resegmented_images:
                     with editing(store, name) as data:
                         fixes = data.get("video_effect_regions")
                         if isinstance(fixes, dict):
