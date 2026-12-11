@@ -209,6 +209,15 @@ def clamp(value: float, lo: float, hi: float) -> float:
 _clamp = clamp
 
 
+def default_avatar(role: str) -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "avatar_id": "host-ren" if role == "host_a" else "host-rin",
+        "flip_x": False,
+        "scale": 1.0,
+    }
+
+
 def default_host(role: str) -> dict[str, Any]:
     if role == "host_a":
         return {
@@ -237,6 +246,7 @@ def default_host(role: str) -> dict[str, Any]:
                 "parameters means high latency, so let us unpack what actually happens under the hood."
             ),
             "voice_language": "English",
+            "avatar": default_avatar("host_a"),
         }
     return {
         "preset_id": "",
@@ -263,6 +273,7 @@ def default_host(role: str) -> dict[str, Any]:
             "smoothly. Separating both hosts onto isolated tracks also keeps every reaction clean."
         ),
         "voice_language": "English",
+        "avatar": default_avatar("host_b"),
     }
 
 
@@ -1198,6 +1209,21 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         merged["backchannels"] = bc[:12]
         raw_bc_lvl = str(merged.get("backchannel_level") or "").strip().lower()
         merged["backchannel_level"] = raw_bc_lvl if raw_bc_lvl in {"low", "mid", "high"} else ""
+        base_av = default_avatar(role)
+        raw_av = merged.get("avatar") if isinstance(merged.get("avatar"), dict) else {}
+        av_id = str(raw_av.get("avatar_id") if raw_av.get("avatar_id") is not None else base_av["avatar_id"]).strip().lower()
+        if av_id and not re.match(r"^[a-z0-9][a-z0-9_-]{0,63}$", av_id):
+            av_id = base_av["avatar_id"]
+        try:
+            av_scale = round(_clamp(float(raw_av.get("scale") if raw_av.get("scale") is not None else base_av["scale"]), 0.5, 1.8), 2)
+        except (TypeError, ValueError):
+            av_scale = base_av["scale"]
+        merged["avatar"] = {
+            "enabled": bool(raw_av.get("enabled", base_av["enabled"])),
+            "avatar_id": av_id,
+            "flip_x": bool(raw_av.get("flip_x", base_av["flip_x"])),
+            "scale": av_scale,
+        }
         speakers[role] = merged
 
     base_serving = default_serving()

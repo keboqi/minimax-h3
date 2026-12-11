@@ -23,6 +23,7 @@ window.H3PodcastLive = (() => {
       currentWriterPayload,
       bindTabs,
       waitForRun,
+      avatarStage = null,
     } = deps;
 
     const liveSim = {
@@ -44,6 +45,7 @@ window.H3PodcastLive = (() => {
       gainA: null,
       gainB: null,
       nextTime: 0,
+      pcmStartTime: 0,
       firstSpeaker: "host_a",
       firstSpeakerExplicit: false,
       relationship: "",
@@ -717,6 +719,7 @@ window.H3PodcastLive = (() => {
       // Keep a ~350 ms jitter buffer so hot-pivots glide smoothly without clicks.
       if (liveSim.nextTime < now + 0.04) {
         liveSim.nextTime = now + 0.35;
+        if (!liveSim.pcmStartTime) liveSim.pcmStartTime = liveSim.nextTime;
       }
       const srcA = liveSim.ctx.createBufferSource();
       const srcB = liveSim.ctx.createBufferSource();
@@ -887,6 +890,8 @@ window.H3PodcastLive = (() => {
       }
       liveSim.active = false;
       liveSim.nextTime = 0;
+      liveSim.pcmStartTime = 0;
+      avatarStage?.clearLiveBuffer();
       $("live-meter-a").style.width = "0%";
       $("live-meter-b").style.width = "0%";
       updateButtons();
@@ -911,6 +916,8 @@ window.H3PodcastLive = (() => {
       stopMixer(true);
       teardownMp3Player();
       liveSim.nextTime = 0;
+      liveSim.pcmStartTime = 0;
+      avatarStage?.clearLiveBuffer();
       liveSim.firstSpeakerExplicit = false;
       liveSim.lastBubbleSpeaker = "";
       liveSim.lastSpeakerEl = { a: null, b: null };
@@ -989,9 +996,11 @@ window.H3PodcastLive = (() => {
           $("live-clock").textContent = fmtTime((msg.elapsed_s || 0) * 1000);
           $("live-meter-a").style.width = `${Math.min(100, Math.round((msg.rms_a || 0) * 650))}%`;
           $("live-meter-b").style.width = `${Math.min(100, Math.round((msg.rms_b || 0) * 650))}%`;
+          avatarStage?.pushLiveFrame(msg);
           if (msg.text_a) appendTranscript("host_a", msg.text_a);
           if (msg.text_b) appendTranscript("host_b", msg.text_b);
         } else if (msg.type === "pivoting") {
+          avatarStage?.triggerReaction("both", "surprised", 1.1, 3);
           const langTag = msg.language ? `[${String(msg.language).toUpperCase()}] ` : "";
           const changeTags = Array.isArray(msg.changes) && msg.changes.length
             ? ` (${msg.changes.map((c) => c.replace("persona_a", "persona A").replace("persona_b", "persona B")).join(", ")})`
@@ -1008,6 +1017,7 @@ window.H3PodcastLive = (() => {
           }
           appendMarker(`✓ Live pivot active${modeTag}${langTag}${beatTag} at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
         } else if (msg.type === "beat_triggered") {
+          avatarStage?.triggerReaction(msg.speaker === "host_b" ? "host_b" : "host_a", "smile", 1.4, -4);
           const num = typeof msg.index === "number" ? `#${msg.index + 1}` : "";
           const kind = msg.auto ? "⏱ Auto beat" : "▶ Beat";
           const spk = msg.speaker_name || (msg.speaker === "host_b" ? "Host B" : "Host A");
@@ -1345,11 +1355,23 @@ window.H3PodcastLive = (() => {
       }));
     }
 
+    function getHeardAudioClockSec() {
+      if (!liveSim.active) return 0;
+      if (liveSim.audioFormat === "mp3") {
+        const el = $("live-audio-player");
+        if (el && Number.isFinite(el.currentTime) && el.currentTime > 0) return el.currentTime;
+      } else if (liveSim.ctx && liveSim.pcmStartTime > 0) {
+        return Math.max(0, liveSim.ctx.currentTime - liveSim.pcmStartTime);
+      }
+      return 0;
+    }
+
     return Object.assign(liveSim, {
       render,
       stopSession,
       resetForProjectSwitch,
       bindEvents,
+      getHeardAudioClockSec,
     });
   }
 

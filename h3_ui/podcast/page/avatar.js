@@ -1,0 +1,956 @@
+"use strict";
+
+// Browser-side BaoCut `.bcpuppet` layered virtual host renderer + two-host lifelike behavior engine.
+// Supports both offline 30 Hz lip-sync tracks (Step 5 Mix) and clock-aligned 30 Hz live sub-frames (Live Studio).
+window.H3PodcastAvatar = (() => {
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (e0, e1, x) => {
+    const t = clamp((x - e0) / Math.max(1e-5, e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+
+  // Smooth deterministic multi-octave pseudo-noise in [-1, 1]
+  function smoothNoise(t, seed) {
+    return (
+      Math.sin(t * 0.73 + seed * 1.7) * 0.50 +
+      Math.sin(t * 1.61 + seed * 3.1 + 1.2) * 0.32 +
+      Math.sin(t * 2.93 + seed * 5.3 + 2.7) * 0.18
+    );
+  }
+
+  // ---- Shared Puppet Asset Cache ----
+  const modelCache = new Map(); // avatarId -> Promise<LoadedPuppet>
+
+  function loadImage(url) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error(`Failed to load texture: ${url}`));
+      img.src = url;
+    });
+  }
+
+  async function loadPuppet(avatarId, apiBase = "/podcast/api") {
+    const id = String(avatarId || "").trim();
+    if (!id) return null;
+    if (modelCache.has(id)) return modelCache.get(id);
+
+    const promise = (async () => {
+      const enc = encodeURIComponent(id);
+      const res = await fetch(`${apiBase}/avatars/${enc}/model.json`);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Could not load avatar ${id} (${res.status})`);
+      }
+      const model = await res.json();
+      const texPaths = new Set();
+      for (const layer of model.layers || []) {
+        for (const k of ["texture", "mask", "talk", "brow_tex"]) {
+          if (layer[k]) texPaths.add(layer[k]);
+        }
+        if (Array.isArray(layer.frames)) {
+          for (const f of layer.frames) if (f) texPaths.add(f);
+        }
+      }
+      const textures = new Map();
+      await Promise.all(
+        Array.from(texPaths).map(async (rel) => {
+          const url = `${apiBase}/avatars/${enc}/tex/${rel.split("/").map(encodeURIComponent).join("/")}`;
+          const img = await loadImage(url);
+          textures.set(rel, img);
+        }),
+      );
+      return { id, model, textures };
+    })();
+
+    modelCache.set(id, promise);
+    promise.catch(() => {
+      if (modelCache.get(id) === promise) modelCache.delete(id);
+    });
+    return promise;
+  }
+
+  // ---- Second-Order Spring (1/120 s fixed step) ----
+  function createSpring(initial = 0, stiffness = 95, damping = 13) {
+    return { x: initial, v: 0, k: stiffness, d: damping };
+  }
+
+  function stepSpring(s, target, dt) {
+    const a = (target - s.x) * s.k - s.v * s.d;
+    s.v += a * dt;
+    s.x += s.v * dt;
+    return s.x;
+  }
+
+  // ---- Per-Host Autonomous & Dyadic Behavior State ----
+  class HostRigState {
+    constructor(seat, seed) {
+      this.seat = seat; // -1 = left (Host A), +1 = right (Host B)
+      this.seed = seed;
+      // Current smoothed rig parameters (BaoCut 17-param subset)
+      this.params = {
+        angleX: 0,
+        angleY: 0,
+        angleZ: 0,
+        eyeLOpen: 1,
+        eyeROpen: 1,
+        eyeBallX: 0,
+        eyeBallY: 0,
+        browLY: 0,
+        browRY: 0,
+        mouthOpen: 0,
+        vowel: 0,
+        smile: 0,
+        bodyX: 0,
+        bodyZ: 0,
+        breath: 0.5,
+        moveX: 0,
+        moveY: 0,
+      };
+      this.expressions = { smile: 0, shy: 0, angry: 0, sad: 0, surprised: 0 };
+
+      // Mouth hysteresis state (per BaoCut puppet-format-spec §3)
+      this.mouthViseme = "closed";
+      this.mouthDwellSec = 0;
+
+      // Springs for natural motion & hair follow-through
+      this.spAngleX = createSpring(0, 58, 12);
+      this.spAngleY = createSpring(0, 72, 13);
+      this.spAngleZ = createSpring(0, 46, 11);
+      this.spEyeX = createSpring(0, 175, 22); // eyes lead head!
+      this.spEyeY = createSpring(0, 175, 22);
+      this.spBodyX = createSpring(0, 28, 9);  // body trails head!
+      this.spBodyZ = createSpring(0, 26, 9);
+      this.spHairX = createSpring(0, 38, 6.5); // bouncy secondary hair sway
+      this.spHairY = createSpring(0, 44, 7.2);
+      this.spMoveY = createSpring(0, 68, 13);
+
+      // Blink state machine
+      this.blinkTimer = 1.4 + (seed % 2.1);
+      this.blinkPhase = -1; // < 0 means open
+      this.doubleBlinkQueued = false;
+
+      // Gaze target state
+      this.gazeHoldTimer = 0.8 + (seed % 1.3);
+      this.gazeMode = "camera"; // "camera" | "partner" | "glance"
+      this.gazeOffsetX = 0;
+      this.gazeOffsetY = 0;
+
+      // Speech & listening prosody tracking
+      this.prevMouth = 0;
+      this.speechEnergy = 0;
+      this.speechDur = 0;
+      this.silenceDur = 2.0;
+      this.nodImpulse = 0;
+      this.tiltImpulse = 0;
+      this.exprTarget = "";
+      this.exprTimer = 0;
+      this.partnerWasSpeaking = false;
+    }
+
+    _nextBlinkInterval(seedVal) {
+      // Pseudo-random log-normal-ish interval in [1.8, 5.8] s
+      const u = Math.abs(Math.sin(seedVal * 12.9898 + this.seed * 78.233)) % 1;
+      const v = Math.abs(Math.sin(seedVal * 37.719 + this.seed * 19.13)) % 1;
+      return clamp(2.1 + (u + v) * 1.75, 1.8, 5.8);
+    }
+
+    triggerReaction(expr, duration = 1.6, nod = 0) {
+      if (expr) {
+        this.exprTarget = expr;
+        this.exprTimer = Math.max(this.exprTimer, duration);
+      }
+      if (nod) this.nodImpulse = clamp(this.nodImpulse + nod, -12, 12);
+    }
+
+    step(dt, clockSec, selfInput, partnerInput) {
+      const mRaw = clamp(Number(selfInput.mouthOpen || 0), 0, 1);
+      const vRaw = clamp(Number(selfInput.vowel || 0), -1, 1);
+      const partnerOpen = clamp(Number(partnerInput.mouthOpen || 0), 0, 1);
+
+      // Smooth mouthOpen slightly for visual squash-and-stretch while preserving crispness
+      const mAlpha = mRaw > this.params.mouthOpen ? 0.55 : 0.30;
+      this.params.mouthOpen = lerp(this.params.mouthOpen, mRaw, 1 - Math.pow(1 - mAlpha, dt * 60));
+      this.params.vowel = lerp(this.params.vowel, vRaw, 1 - Math.pow(1 - 0.35, dt * 60));
+
+      // BaoCut §3 mouth viseme hysteresis (0.12 / 0.50, ±0.04 hysteresis, >= 55 ms dwell)
+      this.mouthDwellSec += dt;
+      if (this.mouthDwellSec >= 0.055) {
+        const m = this.params.mouthOpen;
+        const vw = this.params.vowel;
+        let nextVis = this.mouthViseme;
+        // Loudness tier with ±0.04 hysteresis
+        const isClosed = this.mouthViseme === "closed";
+        const isOpen = this.mouthViseme === "open" || this.mouthViseme === "round" || this.mouthViseme === "wide";
+        let baseTier = "half";
+        if (isClosed) {
+          baseTier = m > 0.16 ? (m > 0.54 ? "open" : "half") : "closed";
+        } else if (isOpen) {
+          baseTier = m < 0.08 ? "closed" : (m < 0.46 ? "half" : "open");
+        } else {
+          baseTier = m < 0.08 ? "closed" : (m > 0.54 ? "open" : "half");
+        }
+        // Vowel override when mouth is open enough
+        if (baseTier !== "closed") {
+          if (vw < -0.65) {
+            nextVis = "round";
+          } else if (vw > 0.65) {
+            nextVis = "wide";
+          } else if ((this.mouthViseme === "round" || this.mouthViseme === "wide") && Math.abs(vw) > 0.35) {
+            nextVis = this.mouthViseme;
+          } else {
+            nextVis = baseTier;
+          }
+        } else {
+          nextVis = "closed";
+        }
+        if (nextVis !== this.mouthViseme) {
+          this.mouthViseme = nextVis;
+          this.mouthDwellSec = 0;
+        }
+      }
+
+      // Speech & listening state
+      const speaking = mRaw > 0.11;
+      const partnerSpeaking = partnerOpen > 0.11;
+      const overlap = speaking && partnerSpeaking;
+      this.speechEnergy = lerp(this.speechEnergy, mRaw, 1 - Math.exp(-dt * 6));
+      if (speaking) {
+        this.speechDur += dt;
+        this.silenceDur = 0;
+      } else {
+        this.silenceDur += dt;
+        this.speechDur = Math.max(0, this.speechDur - dt * 2.5);
+      }
+
+      // Speech onset derivative -> emphasis nod (avoids raw-volume bobbing!)
+      const onset = Math.max(0, mRaw - this.prevMouth);
+      this.prevMouth = lerp(this.prevMouth, mRaw, 1 - Math.exp(-dt * 12));
+      if (speaking && onset > 0.18) {
+        this.nodImpulse = clamp(this.nodImpulse - onset * 14.0, -9.5, 6.0);
+      }
+
+      // Question text cue -> subtle head tilt
+      if (selfInput.textDelta && /[?？]/.test(selfInput.textDelta)) {
+        this.tiltImpulse = clamp(this.tiltImpulse + (this.seat * -6.5), -9, 9);
+      }
+      if (selfInput.textDelta && /(haha|hehe|lol|笑|哈哈|あは|ふふ)/i.test(selfInput.textDelta)) {
+        this.triggerReaction("smile", 2.0, -4.0);
+      }
+      if (selfInput.textDelta && /[!！]/.test(selfInput.textDelta) && mRaw > 0.35) {
+        this.triggerReaction("surprised", 0.9, 3.0);
+      }
+
+      // Active listening: when partner pauses after speaking, give a subtle listening nod
+      if (!speaking && this.partnerWasSpeaking && !partnerSpeaking) {
+        this.nodImpulse = clamp(this.nodImpulse - 4.8, -8, 4);
+        // Natural blink at conversational beat boundary
+        if (this.blinkPhase < 0 && this.blinkTimer < 2.2) {
+          this.blinkTimer = 0.05;
+        }
+      }
+      // Short backchannel burst while partner talks -> affirming nod + warm smile
+      if (overlap && this.speechDur > 0.08 && this.speechDur < 0.75) {
+        this.nodImpulse = clamp(this.nodImpulse - dt * 14.0, -7.5, 4);
+        if (!this.exprTarget) this.triggerReaction("smile", 1.1, 0);
+      }
+      this.partnerWasSpeaking = partnerSpeaking;
+
+      // Decay impulses
+      this.nodImpulse *= Math.exp(-dt * 4.2);
+      this.tiltImpulse *= Math.exp(-dt * 2.2);
+
+      // 1. Autonomic Breathing (out of phase per host)
+      const breathFreq = this.seat < 0 ? 0.23 : 0.27;
+      const breathPhase = clockSec * Math.PI * 2 * breathFreq + this.seed;
+      const breathBase = 0.5 + 0.5 * Math.sin(breathPhase);
+      this.params.breath = clamp(breathBase + (speaking ? 0.12 : 0), 0, 1);
+
+      // 2. Natural Blinking (asymmetric close 65ms, hold 30ms, open 120ms)
+      let eyeOpen = 1.0;
+      if (this.blinkPhase >= 0) {
+        this.blinkPhase += dt;
+        if (this.blinkPhase < 0.065) {
+          eyeOpen = 1 - smoothstep(0, 0.065, this.blinkPhase);
+        } else if (this.blinkPhase < 0.095) {
+          eyeOpen = 0.0;
+        } else if (this.blinkPhase < 0.215) {
+          eyeOpen = smoothstep(0.095, 0.215, this.blinkPhase);
+        } else {
+          this.blinkPhase = -1;
+          eyeOpen = 1.0;
+          if (this.doubleBlinkQueued) {
+            this.doubleBlinkQueued = false;
+            this.blinkTimer = 0.16;
+          } else {
+            this.blinkTimer = this._nextBlinkInterval(clockSec);
+            this.doubleBlinkQueued = (Math.abs(Math.sin(clockSec * 7.13 + this.seed)) % 1) < 0.12;
+          }
+        }
+      } else {
+        this.blinkTimer -= dt;
+        // Suppress blink right during peak vocal emphasis
+        if (this.blinkTimer <= 0 && !(speaking && mRaw > 0.58)) {
+          this.blinkPhase = 0;
+        }
+      }
+      this.params.eyeLOpen = eyeOpen;
+      this.params.eyeROpen = eyeOpen;
+
+      // 3. Dyadic Gaze & Head Orientation
+      // Partner direction: Host A (seat=-1, left) looks right (+1) toward Host B; Host B (seat=+1) looks left (-1).
+      const partnerDir = -this.seat;
+      this.gazeHoldTimer -= dt;
+      if (this.gazeHoldTimer <= 0) {
+        const r = Math.abs(Math.sin(clockSec * 4.37 + this.seed * 2.9)) % 1;
+        if (speaking) {
+          // Speaker alternates ~60% camera, ~40% partner
+          this.gazeMode = r < 0.58 ? "camera" : "partner";
+          this.gazeHoldTimer = 1.4 + r * 2.1;
+        } else if (partnerSpeaking) {
+          // Listener focuses ~78% on speaker, ~22% brief camera/notes glance
+          this.gazeMode = r < 0.78 ? "partner" : "camera";
+          this.gazeHoldTimer = 1.6 + r * 2.4;
+        } else {
+          // Idle standby: gentle camera/glance mix
+          this.gazeMode = r < 0.65 ? "camera" : (r < 0.88 ? "partner" : "glance");
+          this.gazeHoldTimer = 2.0 + r * 2.5;
+        }
+        this.gazeOffsetX = (Math.sin(clockSec * 9.1 + this.seed) * 0.16);
+        this.gazeOffsetY = (Math.cos(clockSec * 6.7 + this.seed) * 0.12);
+      }
+
+      let targetEyeX = this.gazeOffsetX;
+      let targetEyeY = this.gazeOffsetY;
+      let targetAngleX = smoothNoise(clockSec * 0.55, this.seed) * 2.6;
+      let targetAngleY = smoothNoise(clockSec * 0.45, this.seed + 4.1) * 1.8;
+      let targetAngleZ = smoothNoise(clockSec * 0.38, this.seed + 8.3) * 1.9;
+
+      if (this.gazeMode === "partner") {
+        targetEyeX = partnerDir * 0.58 + this.gazeOffsetX * 0.4;
+        targetEyeY = 0.04 + this.gazeOffsetY * 0.4;
+        targetAngleX += partnerDir * (partnerSpeaking && !speaking ? 9.5 : 6.2);
+      } else if (this.gazeMode === "glance") {
+        targetEyeX = -partnerDir * 0.35;
+        targetEyeY = -0.18;
+        targetAngleX += -partnerDir * 3.5;
+        targetAngleY -= 2.0;
+      } else {
+        // Camera gaze: slight natural orientation toward center
+        targetAngleX += partnerDir * 1.8;
+      }
+
+      if (speaking) {
+        // Expressive conversational sway while talking
+        targetAngleX += Math.sin(clockSec * 1.35 + this.seed) * 4.5 * this.speechEnergy;
+        targetAngleZ += Math.sin(clockSec * 0.95 + this.seed * 2) * 3.4 * this.speechEnergy;
+        targetAngleY += this.nodImpulse + (this.speechEnergy * 2.2);
+      } else {
+        targetAngleY += this.nodImpulse;
+      }
+      targetAngleZ += this.tiltImpulse;
+
+      // Subtle speech hop / breathing lift
+      const targetMoveY =
+        (this.params.breath - 0.5) * 0.008 +
+        (speaking ? Math.max(0, onset) * 0.018 : 0);
+
+      // Fixed 1/120 s spring integration (clamped substeps for tab-background safety)
+      const clampedDt = Math.min(dt, 0.06);
+      const stepSize = 1 / 120;
+      const steps = Math.max(1, Math.round(clampedDt / stepSize));
+      const h = clampedDt / steps;
+      for (let i = 0; i < steps; i++) {
+        stepSpring(this.spEyeX, clamp(targetEyeX, -1, 1), h);
+        stepSpring(this.spEyeY, clamp(targetEyeY, -1, 1), h);
+        stepSpring(this.spAngleX, clamp(targetAngleX, -24, 24), h);
+        stepSpring(this.spAngleY, clamp(targetAngleY, -20, 20), h);
+        stepSpring(this.spAngleZ, clamp(targetAngleZ, -18, 18), h);
+        // Body trails head at ~32% amplitude
+        stepSpring(this.spBodyX, clamp(this.spAngleX.x * 0.32, -10, 10), h);
+        stepSpring(this.spBodyZ, clamp(this.spAngleZ.x * 0.28 + (this.params.breath - 0.5) * 1.2, -10, 10), h);
+        // Secondary hair sway driven by head velocity/position
+        stepSpring(this.spHairX, this.spAngleX.x + this.spAngleZ.x * 0.5, h);
+        stepSpring(this.spHairY, this.spAngleY.x, h);
+        stepSpring(this.spMoveY, targetMoveY, h);
+      }
+
+      this.params.eyeBallX = clamp(this.spEyeX.x, -1, 1);
+      this.params.eyeBallY = clamp(this.spEyeY.x, -1, 1);
+      this.params.angleX = clamp(this.spAngleX.x, -30, 30);
+      this.params.angleY = clamp(this.spAngleY.x, -30, 30);
+      this.params.angleZ = clamp(this.spAngleZ.x, -30, 30);
+      this.params.bodyX = clamp(this.spBodyX.x, -10, 10);
+      this.params.bodyZ = clamp(this.spBodyZ.x, -10, 10);
+      this.params.moveY = clamp(this.spMoveY.x, -0.05, 0.05);
+      this.params.browLY = clamp(this.params.angleY * 0.03 + (speaking ? this.speechEnergy * 0.25 : 0), -1, 1);
+      this.params.browRY = this.params.browLY;
+
+      // Expression blending
+      if (this.exprTimer > 0) {
+        this.exprTimer -= dt;
+        if (this.exprTimer <= 0) this.exprTarget = "";
+      }
+      for (const k of Object.keys(this.expressions)) {
+        const tgt = this.exprTarget === k ? 1.0 : 0.0;
+        this.expressions[k] = lerp(this.expressions[k], tgt, 1 - Math.exp(-dt * 8));
+      }
+      this.params.smile = this.expressions.smile;
+    }
+  }
+
+  // ---- Layered `.bcpuppet` Canvas2D Renderer ----
+  class PuppetCanvasRenderer {
+    constructor(canvas) {
+      this.canvas = canvas;
+      this.ctx = canvas.getContext("2d");
+      this.eyeScratch = document.createElement("canvas");
+      this.eyeScratchCtx = this.eyeScratch.getContext("2d");
+      this.puppet = null;
+      this.flipX = false;
+      this.scale = 1.0;
+    }
+
+    setPuppet(puppet, { flipX = false, scale = 1.0 } = {}) {
+      this.puppet = puppet;
+      this.flipX = Boolean(flipX);
+      this.scale = clamp(Number(scale || 1.0), 0.5, 1.8);
+    }
+
+    _syncSize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const rect = this.canvas.getBoundingClientRect();
+      const w = Math.max(120, Math.round((rect.width || 240) * dpr));
+      const h = Math.max(120, Math.round((rect.height || 240) * dpr));
+      if (this.canvas.width !== w || this.canvas.height !== h) {
+        this.canvas.width = w;
+        this.canvas.height = h;
+      }
+      return { w, h };
+    }
+
+    _drawMaskedEye(ctx, eyeLayer, maskImg, irisLayer, shineLayer, textures, eyeBallX, eyeBallY, eyeOpen) {
+      const eyeImg = textures.get(eyeLayer.texture);
+      if (!eyeImg) return;
+      const bw = Math.max(1, Math.ceil(eyeLayer.w));
+      const bh = Math.max(1, Math.ceil(eyeLayer.h));
+      if (this.eyeScratch.width !== bw || this.eyeScratch.height !== bh) {
+        this.eyeScratch.width = bw;
+        this.eyeScratch.height = bh;
+      }
+      const sctx = this.eyeScratchCtx;
+      sctx.clearRect(0, 0, bw, bh);
+
+      // Draw sclera/eye frame first
+      sctx.globalCompositeOperation = "source-over";
+      sctx.drawImage(eyeImg, 0, 0, bw, bh);
+
+      // Clip iris + shine inside eye opening mask (or eye alpha)
+      if (irisLayer || shineLayer) {
+        const drawPupilPart = (part, scaleRange = 1.0) => {
+          if (!part) return;
+          const img = textures.get(part.texture);
+          if (!img) return;
+          const rx = Array.isArray(part.range) ? Number(part.range[0] || 18) : 18;
+          const ry = Array.isArray(part.range) ? Number(part.range[1] || 9) : 9;
+          const dx = eyeBallX * rx * scaleRange;
+          const dy = -eyeBallY * ry * scaleRange;
+          sctx.drawImage(img, part.x - eyeLayer.x + dx, part.y - eyeLayer.y + dy, part.w, part.h);
+        };
+        if (maskImg) {
+          // Composite iris/shine into a temp clipped pass using destination-in? Simpler: draw onto eye using source-atop
+          // when mask is white-on-transparent; for BaoCut eye_*_mask.png, white pixels define the sclera opening.
+          sctx.save();
+          sctx.globalCompositeOperation = "source-atop";
+          drawPupilPart(irisLayer, 1.0);
+          drawPupilPart(shineLayer, 1.12);
+          sctx.restore();
+        } else {
+          sctx.save();
+          sctx.globalCompositeOperation = "source-atop";
+          drawPupilPart(irisLayer, 1.0);
+          drawPupilPart(shineLayer, 1.12);
+          sctx.restore();
+        }
+      }
+
+      const pivX = Array.isArray(eyeLayer.pivot) ? eyeLayer.pivot[0] : (eyeLayer.x + eyeLayer.w * 0.5);
+      const pivY = Array.isArray(eyeLayer.pivot) ? eyeLayer.pivot[1] : (eyeLayer.y + eyeLayer.h * 0.5);
+      const squashY = lerp(0.14, 1.0, clamp(eyeOpen, 0, 1));
+      ctx.save();
+      ctx.translate(pivX, pivY);
+      ctx.scale(1, squashY);
+      ctx.drawImage(this.eyeScratch, eyeLayer.x - pivX, eyeLayer.y - pivY, bw, bh);
+      ctx.restore();
+    }
+
+    render(rigState, { speakingGlow = 0 } = {}) {
+      const { w, h } = this._syncSize();
+      const ctx = this.ctx;
+      ctx.clearRect(0, 0, w, h);
+
+      if (!this.puppet) return;
+      const { model, textures } = this.puppet;
+      const [cw, ch] = model.canvas || [1024, 1536];
+      const anchors = model.anchors || {};
+      const head = anchors.head || { cx: cw * 0.5, cy: ch * 0.28, rx: cw * 0.18, ry: ch * 0.16 };
+      const neckY = Number(anchors.neck_y || head.cy + head.ry * 0.95);
+      const chest = anchors.chest || { cx: cw * 0.5, cy: ch * 0.72, rx: cw * 0.25, ry: ch * 0.14 };
+      const isChibi = (model.profile?.id || "").includes("chibi");
+
+      // Portrait crop framing: show upper bust cleanly (full body for chibi)
+      const viewH = isChibi ? ch * 0.98 : ch * 0.68;
+      const baseScale = Math.max(w / cw, h / viewH) * this.scale;
+      const drawW = cw * baseScale;
+      const topPad = isChibi ? (h - ch * baseScale) * 0.5 : Math.min(0, -Number(anchors.top_y || 0) * baseScale + h * 0.02);
+
+      const p = rigState.params;
+      const radX = (p.angleX * Math.PI) / 180;
+      const radY = (p.angleY * Math.PI) / 180;
+      const radZ = (p.angleZ * Math.PI) / 180;
+      const bodyRadZ = (p.bodyZ * Math.PI) / 180;
+      const hairLagX = (rigState.spHairX.x - p.angleX) * 0.9;
+      const hairLagY = (rigState.spHairY.x - p.angleY) * 0.7;
+
+      // Subtle speaking aura behind character
+      if (speakingGlow > 0.04) {
+        const grad = ctx.createRadialGradient(w * 0.5, h * 0.42, w * 0.06, w * 0.5, h * 0.48, w * 0.55);
+        grad.addColorStop(0, `rgba(99, 179, 237, ${(speakingGlow * 0.22).toFixed(3)})`);
+        grad.addColorStop(1, "rgba(99, 179, 237, 0)");
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+      }
+
+      // Find active expression overlay (highest weight above 0.3)
+      let activeExpr = "";
+      let activeExprAlpha = 0;
+      for (const [eid, wt] of Object.entries(rigState.expressions)) {
+        const a = smoothstep(0.3, 0.7, wt);
+        if (a > activeExprAlpha) {
+          activeExprAlpha = a;
+          activeExpr = eid;
+        }
+      }
+
+      const layers = model.layers || [];
+      const byRole = new Map();
+      const exprEyes = new Map();
+      for (const l of layers) {
+        if (l.role && !l.expression) byRole.set(l.role, l);
+        if (l.expression && (l.role === "expr_eye_L" || l.role === "expr_eye_R")) {
+          exprEyes.set(`${l.expression}:${l.role}`, l);
+        }
+      }
+
+      ctx.save();
+      // Mirror horizontally if requested
+      if (this.flipX) {
+        ctx.translate(w, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.translate((w - drawW) * 0.5, topPad - p.moveY * ch * baseScale);
+      ctx.scale(baseScale, baseScale);
+
+      // Apply subtle body sway around bottom-center
+      const bodyPivotX = cw * 0.5;
+      const bodyPivotY = ch * 0.98;
+      ctx.translate(bodyPivotX + p.bodyX * 2.2, bodyPivotY);
+      ctx.rotate(bodyRadZ * 0.45);
+      ctx.translate(-bodyPivotX, -bodyPivotY);
+
+      const drawHeadTransformed = (depth, fn) => {
+        ctx.save();
+        // Pivot around neck so head stays anchored to collar
+        ctx.translate(head.cx, neckY);
+        ctx.rotate(radZ * 0.85);
+        // 2.5D parallax shift by layer depth
+        const parallaxX = Math.sin(radX) * head.rx * (0.14 + depth * 0.55);
+        const parallaxY = -Math.sin(radY) * head.ry * (0.11 + depth * 0.35);
+        const foreshortenX = 1 - Math.abs(Math.sin(radX)) * 0.055;
+        ctx.translate(parallaxX, parallaxY);
+        ctx.scale(foreshortenX, 1);
+        ctx.translate(-head.cx, -neckY);
+        fn();
+        ctx.restore();
+      };
+
+      const exprEyeL = activeExpr && activeExprAlpha > 0.5 ? exprEyes.get(`${activeExpr}:expr_eye_L`) : null;
+      const exprEyeR = activeExpr && activeExprAlpha > 0.5 ? exprEyes.get(`${activeExpr}:expr_eye_R`) : null;
+
+      for (const layer of layers) {
+        const role = layer.role || "";
+        const group = layer.group || "";
+        const depth = Number(layer.depth || 0);
+
+        // Skip layers rendered as sub-parts of eyes or handled via active expression
+        if (role === "iris_L" || role === "shine_L" || role === "iris_R" || role === "shine_R") continue;
+        if (role === "expr_eye_L" || role === "expr_eye_R") continue;
+
+        if (group === "body") {
+          const img = textures.get(layer.texture);
+          if (!img) continue;
+          // Breathing expansion around chest anchor
+          const bScale = 1 + (p.breath - 0.5) * 0.016;
+          ctx.save();
+          ctx.translate(chest.cx, chest.cy);
+          ctx.scale(1 + (bScale - 1) * 0.5, bScale);
+          ctx.drawImage(img, layer.x - chest.cx, layer.y - chest.cy, layer.w, layer.h);
+          ctx.restore();
+          continue;
+        }
+
+        if (group === "hair_back" || group === "hair_side" || group === "hair_front") {
+          const img = textures.get(layer.texture);
+          if (!img) continue;
+          drawHeadTransformed(depth, () => {
+            const swayFactor = group === "hair_back" ? 1.5 : (group === "hair_side" ? 1.15 : 0.75);
+            const sx = -hairLagX * swayFactor;
+            const sy = hairLagY * swayFactor * 0.6;
+            ctx.drawImage(img, layer.x + sx, layer.y + sy, layer.w, layer.h);
+          });
+          continue;
+        }
+
+        if (role === "lid_L" || role === "lid_R") {
+          const openVal = role === "lid_L" ? p.eyeLOpen : p.eyeROpen;
+          if (openVal > 0.38) continue;
+          const img = textures.get(layer.texture);
+          if (!img) continue;
+          const lidAlpha = 1 - smoothstep(0.08, 0.38, openVal);
+          drawHeadTransformed(depth + 0.02, () => {
+            ctx.save();
+            ctx.globalAlpha = lidAlpha;
+            ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
+            ctx.restore();
+          });
+          continue;
+        }
+
+        if (role === "eye_L" || role === "eye_R") {
+          const isL = role === "eye_L";
+          const openVal = isL ? p.eyeLOpen : p.eyeROpen;
+          if (openVal <= 0.12) continue;
+          const activeEye = (isL ? exprEyeL : exprEyeR) || layer;
+          const maskImg = activeEye.mask ? textures.get(activeEye.mask) : null;
+          const iris = byRole.get(isL ? "iris_L" : "iris_R");
+          const shine = byRole.get(isL ? "shine_L" : "shine_R");
+          drawHeadTransformed(depth + 0.02, () => {
+            ctx.save();
+            ctx.globalAlpha = smoothstep(0.12, 0.34, openVal);
+            this._drawMaskedEye(ctx, activeEye, maskImg, iris, shine, textures, p.eyeBallX, p.eyeBallY, openVal);
+            ctx.restore();
+          });
+          continue;
+        }
+
+        if (role === "mouth") {
+          const visemes = Array.isArray(layer.visemes) ? layer.visemes : ["closed", "half", "open", "round", "wide"];
+          const frames = Array.isArray(layer.frames) && layer.frames.length ? layer.frames : [layer.texture];
+          let idx = visemes.indexOf(rigState.mouthViseme);
+          if (idx < 0 || idx >= frames.length) idx = 0;
+          const img = textures.get(frames[idx]) || textures.get(layer.texture);
+          if (!img) continue;
+          const pivX = Array.isArray(layer.pivot) ? layer.pivot[0] : (layer.x + layer.w * 0.5);
+          const pivY = Array.isArray(layer.pivot) ? layer.pivot[1] : (layer.y + layer.h * 0.5);
+          // Micro squash/stretch so transitions between discrete viseme PNGs look fluid
+          const mStretchY = 1 + (p.mouthOpen > 0.12 ? (p.mouthOpen - 0.3) * 0.16 : 0);
+          drawHeadTransformed(depth + 0.03, () => {
+            ctx.save();
+            ctx.translate(pivX, pivY);
+            ctx.scale(1, clamp(mStretchY, 0.9, 1.16));
+            ctx.drawImage(img, layer.x - pivX, layer.y - pivY, layer.w, layer.h);
+            ctx.restore();
+          });
+          continue;
+        }
+
+        if (role === "expr") {
+          if (!activeExpr || layer.expression !== activeExpr || activeExprAlpha <= 0.02) continue;
+          const useTalk = p.mouthOpen > 0.12 && layer.talk && textures.has(layer.talk);
+          const img = textures.get(useTalk ? layer.talk : layer.texture);
+          if (!img) continue;
+          drawHeadTransformed(depth + 0.02, () => {
+            ctx.save();
+            ctx.globalAlpha = activeExprAlpha;
+            ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
+            if (layer.brow_tex && textures.has(layer.brow_tex)) {
+              const browImg = textures.get(layer.brow_tex);
+              ctx.drawImage(browImg, layer.x, layer.y - p.browLY * 5, layer.w, layer.h);
+            }
+            ctx.restore();
+          });
+          continue;
+        }
+
+        // Standard head layers (`face`, `brows`, etc.)
+        if (layer.id === "brows" && activeExpr && activeExprAlpha > 0.55) {
+          // Expression patch already redraws brows
+          continue;
+        }
+        const img = textures.get(layer.texture);
+        if (!img) continue;
+        drawHeadTransformed(depth, () => {
+          const browShiftY = layer.id === "brows" ? -p.browLY * 6.0 : 0;
+          ctx.drawImage(img, layer.x, layer.y + browShiftY, layer.w, layer.h);
+        });
+      }
+
+      ctx.restore();
+    }
+  }
+
+  // ---- Dual-Host Stage Controller (shared by Step 5 Mix & Live Studio) ----
+  function createDualHostStage({ canvasA, canvasB, apiBase = "/podcast/api" }) {
+    const rendererA = new PuppetCanvasRenderer(canvasA);
+    const rendererB = new PuppetCanvasRenderer(canvasB);
+    const rigA = new HostRigState(-1, 1.17);
+    const rigB = new HostRigState(+1, 4.63);
+
+    const stage = {
+      enabledA: true,
+      enabledB: true,
+      avatarIdA: "",
+      avatarIdB: "",
+      loadingA: false,
+      loadingB: false,
+      offlineTrack: null, // { fps, duration_s, host_a: { mouth, vowel }, host_b: { mouth, vowel } }
+      liveBuffer: [], // [{ t, ma, mb, va, vb, ta, tb }]
+      liveClockOffset: null,
+      _raf: 0,
+      _lastPerf: 0,
+      _idleClock: 0,
+      _lastProvider: null,
+    };
+
+    async function setHosts(cfgA, cfgB) {
+      const a = cfgA || {};
+      const b = cfgB || {};
+      stage.enabledA = a.enabled !== false;
+      stage.enabledB = b.enabled !== false;
+
+      const jobs = [];
+      const idA = String(a.avatar_id || "").trim();
+      if (stage.enabledA && idA) {
+        if (idA !== stage.avatarIdA || !rendererA.puppet) {
+          stage.avatarIdA = idA;
+          stage.loadingA = true;
+          jobs.push(
+            loadPuppet(idA, apiBase)
+              .then((p) => {
+                if (stage.avatarIdA === idA) rendererA.setPuppet(p, { flipX: a.flip_x, scale: a.scale });
+              })
+              .catch(() => {})
+              .finally(() => {
+                if (stage.avatarIdA === idA) stage.loadingA = false;
+              }),
+          );
+        } else if (rendererA.puppet) {
+          rendererA.setPuppet(rendererA.puppet, { flipX: a.flip_x, scale: a.scale });
+        }
+      } else {
+        stage.avatarIdA = "";
+        rendererA.setPuppet(null);
+      }
+
+      const idB = String(b.avatar_id || "").trim();
+      if (stage.enabledB && idB) {
+        if (idB !== stage.avatarIdB || !rendererB.puppet) {
+          stage.avatarIdB = idB;
+          stage.loadingB = true;
+          jobs.push(
+            loadPuppet(idB, apiBase)
+              .then((p) => {
+                if (stage.avatarIdB === idB) rendererB.setPuppet(p, { flipX: b.flip_x, scale: b.scale });
+              })
+              .catch(() => {})
+              .finally(() => {
+                if (stage.avatarIdB === idB) stage.loadingB = false;
+              }),
+          );
+        } else if (rendererB.puppet) {
+          rendererB.setPuppet(rendererB.puppet, { flipX: b.flip_x, scale: b.scale });
+        }
+      } else {
+        stage.avatarIdB = "";
+        rendererB.setPuppet(null);
+      }
+
+      if (jobs.length) await Promise.all(jobs);
+    }
+
+    function setOfflineTrack(track) {
+      stage.offlineTrack = track || null;
+    }
+
+    function clearLiveBuffer() {
+      stage.liveBuffer = [];
+      stage.liveClockOffset = null;
+    }
+
+    function pushLiveFrame(msg) {
+      const elapsed = Number(msg.elapsed_s || 0);
+      const envA = Array.isArray(msg.env_a) && msg.env_a.length ? msg.env_a : [clamp((msg.rms_a || 0) * 5.2, 0, 1)];
+      const envB = Array.isArray(msg.env_b) && msg.env_b.length ? msg.env_b : [clamp((msg.rms_b || 0) * 5.2, 0, 1)];
+      const visA = Array.isArray(msg.vis_a) && msg.vis_a.length ? msg.vis_a : envA.map(() => 0);
+      const visB = Array.isArray(msg.vis_b) && msg.vis_b.length ? msg.vis_b : envB.map(() => 0);
+      const k = Math.max(envA.length, envB.length, 1);
+      const tickDur = 3200 / 24000; // 0.13333 s
+      const subDur = tickDur / k;
+      const tStart = Math.max(0, elapsed - tickDur);
+      for (let i = 0; i < k; i++) {
+        stage.liveBuffer.push({
+          t: tStart + (i + 0.5) * subDur,
+          ma: Number(envA[Math.min(i, envA.length - 1)] || 0),
+          mb: Number(envB[Math.min(i, envB.length - 1)] || 0),
+          va: Number(visA[Math.min(i, visA.length - 1)] || 0),
+          vb: Number(visB[Math.min(i, visB.length - 1)] || 0),
+          ta: i === 0 ? String(msg.text_a || "") : "",
+          tb: i === 0 ? String(msg.text_b || "") : "",
+        });
+      }
+      // Keep ~20 s of 30 Hz sub-frames bounded in memory
+      if (stage.liveBuffer.length > 650) {
+        stage.liveBuffer.splice(0, stage.liveBuffer.length - 650);
+      }
+    }
+
+    function triggerReaction(role, expr, duration = 1.4, nod = 0) {
+      if (role === "host_a" || role === "both") rigA.triggerReaction(expr, duration, nod);
+      if (role === "host_b" || role === "both") rigB.triggerReaction(expr, duration, nod);
+    }
+
+    function _sampleOffline(sec) {
+      const tr = stage.offlineTrack;
+      if (!tr || !tr.fps) return null;
+      const idx = Math.max(0, Math.floor(sec * tr.fps));
+      const maArr = tr.host_a?.mouth || [];
+      const vaArr = tr.host_a?.vowel || [];
+      const mbArr = tr.host_b?.mouth || [];
+      const vbArr = tr.host_b?.vowel || [];
+      return {
+        a: { mouthOpen: idx < maArr.length ? maArr[idx] : 0, vowel: idx < vaArr.length ? vaArr[idx] : 0 },
+        b: { mouthOpen: idx < mbArr.length ? mbArr[idx] : 0, vowel: idx < vbArr.length ? vbArr[idx] : 0 },
+      };
+    }
+
+    function _sampleLive(audioClockSec) {
+      const buf = stage.liveBuffer;
+      if (!buf.length) {
+        return { a: { mouthOpen: 0, vowel: 0 }, b: { mouthOpen: 0, vowel: 0 } };
+      }
+      // Align audioClockSec (e.g., MSE audioEl.currentTime) with server elapsed_s
+      let targetT;
+      if (Number.isFinite(audioClockSec) && audioClockSec > 0) {
+        const latestT = buf[buf.length - 1].t;
+        if (stage.liveClockOffset === null) {
+          stage.liveClockOffset = Math.max(0, latestT - audioClockSec - 0.12);
+        }
+        targetT = audioClockSec + stage.liveClockOffset;
+        // Gently track if MSE jumped/pruned
+        if (Math.abs(latestT - targetT) > 4.0) {
+          stage.liveClockOffset = Math.max(0, latestT - audioClockSec - 0.15);
+          targetT = audioClockSec + stage.liveClockOffset;
+        }
+      } else {
+        targetT = buf[buf.length - 1].t;
+      }
+      // Binary search for closest sub-frame <= targetT
+      let lo = 0;
+      let hi = buf.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (buf[mid].t <= targetT) lo = mid;
+        else hi = mid - 1;
+      }
+      const f = buf[lo];
+      const textA = f.ta || "";
+      const textB = f.tb || "";
+      f.ta = "";
+      f.tb = "";
+      return {
+        a: { mouthOpen: f.ma, vowel: f.va, textDelta: textA },
+        b: { mouthOpen: f.mb, vowel: f.vb, textDelta: textB },
+      };
+    }
+
+    function startLoop(inputProvider) {
+      stage._lastProvider = inputProvider;
+      if (stage._raf) return;
+      stage._lastPerf = performance.now();
+      const frame = (now) => {
+        stage._raf = requestAnimationFrame(frame);
+        const dt = clamp((now - stage._lastPerf) / 1000, 0.001, 0.08);
+        stage._lastPerf = now;
+        stage._idleClock += dt;
+
+        // Skip rendering if canvases are hidden (saves CPU/GPU on inactive tabs)
+        if (!canvasA.offsetParent && !canvasB.offsetParent) return;
+
+        const info = typeof stage._lastProvider === "function" ? (stage._lastProvider() || {}) : {};
+        let inA = { mouthOpen: 0, vowel: 0 };
+        let inB = { mouthOpen: 0, vowel: 0 };
+        let clockSec = stage._idleClock;
+
+        if (info.mode === "live" && info.active) {
+          const sampled = _sampleLive(info.audioClockSec);
+          inA = sampled.a;
+          inB = sampled.b;
+          if (Number.isFinite(info.audioClockSec) && info.audioClockSec > 0) {
+            clockSec = info.audioClockSec;
+          }
+        } else if (info.mode === "offline" && info.playing) {
+          const sec = Number(info.playheadSec || 0);
+          clockSec = sec;
+          const sampled = _sampleOffline(sec);
+          if (sampled) {
+            inA = sampled.a;
+            inB = sampled.b;
+          } else {
+            inA = { mouthOpen: clamp(Number(info.fallbackMouthA || 0), 0, 1), vowel: 0 };
+            inB = { mouthOpen: clamp(Number(info.fallbackMouthB || 0), 0, 1), vowel: 0 };
+          }
+        }
+
+        rigA.step(dt, clockSec, inA, inB);
+        rigB.step(dt, clockSec, inB, inA);
+
+        if (stage.enabledA) {
+          rendererA.render(rigA, { speakingGlow: rigA.speechEnergy });
+        } else {
+          rendererA.ctx.clearRect(0, 0, canvasA.width, canvasA.height);
+        }
+        if (stage.enabledB) {
+          rendererB.render(rigB, { speakingGlow: rigB.speechEnergy });
+        } else {
+          rendererB.ctx.clearRect(0, 0, canvasB.width, canvasB.height);
+        }
+      };
+      stage._raf = requestAnimationFrame(frame);
+    }
+
+    function stopLoop() {
+      if (stage._raf) {
+        cancelAnimationFrame(stage._raf);
+        stage._raf = 0;
+      }
+    }
+
+    return Object.assign(stage, {
+      setHosts,
+      setOfflineTrack,
+      clearLiveBuffer,
+      pushLiveFrame,
+      triggerReaction,
+      startLoop,
+      stopLoop,
+    });
+  }
+
+  return {
+    loadPuppet,
+    createDualHostStage,
+    HostRigState,
+  };
+})();

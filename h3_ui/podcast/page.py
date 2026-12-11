@@ -25,7 +25,7 @@ from h3_app.errors import H3Error
 from h3_app.llm import decisions
 from h3_app.llm.gemini import owner_context
 from h3_app.podcast import decision as podcast_decision
-from h3_app.podcast import amphion_serving, haru_serving, live as podcast_live, music as podcast_music, planner, post
+from h3_app.podcast import amphion_serving, avatars as podcast_avatars, haru_serving, live as podcast_live, music as podcast_music, planner, post
 from h3_app.podcast import refine as podcast_refine
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import sfx_policy
@@ -46,12 +46,14 @@ from ..page_routes import (
     session_of,
 )
 from ..page_runs import Runs, guarded
+from .avatar_routes import install_avatar_routes
 from .live_routes import LiveSessionManager, install_live_routes
 from .music_routes import install_music_routes, music_models_catalog
 
 STATIC = Path(__file__).with_name("page")
 STATIC_TYPES = {
     "app.js": "application/javascript",
+    "avatar.js": "application/javascript",
     "mixer.js": "application/javascript",
     "live.js": "application/javascript",
     "app.css": "text/css",
@@ -2013,6 +2015,18 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         writer_kwargs=_writer_kwargs,
         serve_audio=_serve_audio,
         prewarm_mix_mp3s=_prewarm_mix_mp3s_async,
+    )
+
+    # --- Virtual Host (`.bcpuppet`) Avatar Routes ---
+    def avatar_store() -> podcast_avatars.PodcastAvatarStore:
+        return podcast_avatars.PodcastAvatarStore(store().root / "_avatars")
+
+    install_avatar_routes(
+        app,
+        api=API,
+        store=store,
+        avatar_store=avatar_store,
+        project_payload=project_payload,
     )
 
     # --- Live Conversation Simulator Routes ---

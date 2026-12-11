@@ -908,6 +908,18 @@
   };
 
   const mixer = window.H3PodcastMixer.createMixer({ $, h, toast, fmtTime, getState: () => state });
+  const mixAvatarStage = (window.H3PodcastAvatar && $("mix-avatar-a") && $("mix-avatar-b"))
+    ? window.H3PodcastAvatar.createDualHostStage({
+      canvasA: $("mix-avatar-a"),
+      canvasB: $("mix-avatar-b"),
+    })
+    : null;
+  const liveAvatarStage = (window.H3PodcastAvatar && $("live-avatar-a") && $("live-avatar-b"))
+    ? window.H3PodcastAvatar.createDualHostStage({
+      canvasA: $("live-avatar-a"),
+      canvasB: $("live-avatar-b"),
+    })
+    : null;
   const liveSim = window.H3PodcastLive.createLiveController({
     $,
     h,
@@ -932,7 +944,94 @@
     currentWriterPayload,
     bindTabs,
     waitForRun,
+    avatarStage: liveAvatarStage,
   });
+
+  let avatarCatalog = [];
+  let avatarTrackLoadedKey = "";
+  let avatarTrackInflightKey = "";
+
+  function defaultAvatarCfg(role) {
+    return {
+      enabled: true,
+      avatar_id: role === "host_a" ? "host-ren" : "host-rin",
+      flip_x: false,
+      scale: 1.0,
+    };
+  }
+
+  function ensureHostAvatarCfg(cfg, role) {
+    if (!cfg.avatar || typeof cfg.avatar !== "object") {
+      cfg.avatar = defaultAvatarCfg(role);
+    }
+    return cfg.avatar;
+  }
+
+  function syncAvatarStages() {
+    if (!state.project) return;
+    const spkA = state.project.speakers.host_a;
+    const spkB = state.project.speakers.host_b;
+    const avA = ensureHostAvatarCfg(spkA, "host_a");
+    const avB = ensureHostAvatarCfg(spkB, "host_b");
+    if ($("mix-avatar-label-a")) $("mix-avatar-label-a").textContent = spkA.name || "Host A";
+    if ($("mix-avatar-label-b")) $("mix-avatar-label-b").textContent = spkB.name || "Host B";
+    if ($("live-avatar-label-a")) $("live-avatar-label-a").textContent = spkA.name || "Host A";
+    if ($("live-avatar-label-b")) $("live-avatar-label-b").textContent = spkB.name || "Host B";
+    mixAvatarStage?.setHosts(avA, avB);
+    liveAvatarStage?.setHosts(avA, avB);
+  }
+
+  async function ensureOfflineAvatarTracks(force = false) {
+    if (!mixAvatarStage || !state.project) return;
+    if (!state.exports?.track_1_host_a || !state.exports?.track_2_host_b) {
+      mixAvatarStage.setOfflineTrack(null);
+      avatarTrackLoadedKey = "";
+      if ($("mix-avatar-sync-badge")) $("mix-avatar-sync-badge").textContent = "Build 4-Bus Mix for 30 Hz Lip-Sync";
+      return;
+    }
+    const stamp = state.mixStamp || state.project.updated_at || "";
+    const wCount = (state.timeline?.words || []).length;
+    const key = `${state.project.project_id}:${stamp}:${wCount}`;
+    if (!force && (avatarTrackLoadedKey === key || avatarTrackInflightKey === key)) return;
+    avatarTrackInflightKey = key;
+    if ($("mix-avatar-sync-badge")) $("mix-avatar-sync-badge").textContent = "Analyzing 30 Hz Lip-Sync…";
+    try {
+      const tr = await api.request("GET", projectUrl("/project/avatar-tracks"));
+      if (avatarTrackInflightKey !== key) return;
+      mixAvatarStage.setOfflineTrack(tr);
+      avatarTrackLoadedKey = key;
+      if ($("mix-avatar-sync-badge")) {
+        $("mix-avatar-sync-badge").textContent = wCount > 0 ? "30 Hz Word + Audio Lip-Sync" : "30 Hz Audio Lip-Sync";
+      }
+    } catch {
+      if (avatarTrackInflightKey === key && $("mix-avatar-sync-badge")) {
+        $("mix-avatar-sync-badge").textContent = "Live WebAudio Lip-Sync";
+      }
+    } finally {
+      if (avatarTrackInflightKey === key) avatarTrackInflightKey = "";
+    }
+  }
+
+  if (mixAvatarStage) {
+    mixAvatarStage.startLoop(() => {
+      const fb = mixer.playing ? mixer.sampleFallbackMouths() : { a: 0, b: 0 };
+      return {
+        mode: "offline",
+        playing: mixer.playing,
+        playheadSec: mixer.playing ? mixer.currentPlayheadSec() : mixer.offsetSec,
+        fallbackMouthA: fb.a,
+        fallbackMouthB: fb.b,
+      };
+    });
+  }
+
+  if (liveAvatarStage) {
+    liveAvatarStage.startLoop(() => ({
+      mode: "live",
+      active: liveSim.active,
+      audioClockSec: liveSim.getHeardAudioClockSec(),
+    }));
+  }
 
   function setProjectPayload(data, { keepPolling = false, preserveEdits = false, draft = null } = {}) {
     const switched = data.project && data.project.project_id !== state.project?.project_id;
@@ -1609,6 +1708,47 @@
     if ($("card-relationship")) $("card-relationship").value = state.project.relationship || "";
     if ($("card-backchannel-level")) $("card-backchannel-level").value = activeCfg.backchannel_level || "";
     $("card-backchannels").value = (activeCfg.backchannels || []).join(", ");
+
+    const avCfg = ensureHostAvatarCfg(activeCfg, state.hostSlot);
+    const avSel = $("card-avatar-select");
+    if (avSel) {
+      const opts = [h("option", { value: "", text: "— None (hide avatar) —" })];
+      const baocutList = avatarCatalog.filter((a) => a.source !== "custom");
+      const customList = avatarCatalog.filter((a) => a.source === "custom");
+      if (customList.length) {
+        opts.push(h("optgroup", { label: "Custom Uploaded (.bcpuppet)" }, ...customList.map((a) =>
+          h("option", { value: a.id, text: `${a.name} (${a.style || "custom"})` }),
+        )));
+      }
+      if (baocutList.length) {
+        opts.push(h("optgroup", { label: "BaoCut Presets (MIT)" }, ...baocutList.map((a) =>
+          h("option", { value: a.id, text: `${a.name}${a.zh ? ` · ${a.zh}` : ""} (${a.style}, ${a.gender})` }),
+        )));
+      } else if (avCfg.avatar_id) {
+        opts.push(h("option", { value: avCfg.avatar_id, text: avCfg.avatar_id }));
+      }
+      avSel.replaceChildren(...opts);
+      avSel.value = avCfg.avatar_id || "";
+    }
+    if ($("card-avatar-enabled")) $("card-avatar-enabled").checked = avCfg.enabled !== false;
+    if ($("card-avatar-flip")) $("card-avatar-flip").checked = Boolean(avCfg.flip_x);
+    const thumbEl = $("card-avatar-thumb");
+    const lookEl = $("card-avatar-look");
+    const avMeta = avatarCatalog.find((a) => a.id === avCfg.avatar_id);
+    if (thumbEl) {
+      if (avCfg.avatar_id) {
+        thumbEl.src = `/podcast/api/avatars/${encodeURIComponent(avCfg.avatar_id)}/thumb`;
+        thumbEl.hidden = false;
+      } else {
+        thumbEl.removeAttribute("src");
+        thumbEl.hidden = true;
+      }
+    }
+    if (lookEl) {
+      lookEl.textContent = avMeta?.look
+        ? `${avMeta.look} (${avMeta.license || "MIT"})`
+        : "Choose a BaoCut preset or upload a custom .bcpuppet package.";
+    }
 
     if (document.activeElement !== $("design-spk-name")) $("design-spk-name").value = activeCfg.name || "";
     if (document.activeElement !== $("design-spk-desc")) $("design-spk-desc").value = activeCfg.voice_description || "";
@@ -2800,6 +2940,8 @@
     $("bus-name-b").textContent = spkB.name;
     $("k-spk-a").textContent = spkA.name;
     $("k-spk-b").textContent = spkB.name;
+    syncAvatarStages();
+    ensureOfflineAvatarTracks(false);
     $("export-rate-badge").textContent = `${Math.round(rate / 1000)} kHz WAV`;
     $("mix-total").textContent = fmtTime(state.timeline?.total_ms || 0);
 
@@ -3249,7 +3391,10 @@
     if (state.step === "render") renderStep3Render();
     if (state.step === "align") renderStep4Align();
     if (state.step === "mix") renderStep5Mix();
-    if (state.step === "live") liveSim.render();
+    if (state.step === "live") {
+      liveSim.render();
+      syncAvatarStages();
+    }
   }
 
   // --- Event Bindings ---
@@ -3691,9 +3836,57 @@
     if ($("card-relationship")) state.project.relationship = $("card-relationship").value.trim();
     if ($("card-backchannel-level")) cfg.backchannel_level = $("card-backchannel-level").value || "";
     cfg.backchannels = $("card-backchannels").value.split(",").map((s) => s.trim()).filter(Boolean);
+    const avCfg = ensureHostAvatarCfg(cfg, state.hostSlot);
+    if ($("card-avatar-select")) avCfg.avatar_id = $("card-avatar-select").value || "";
+    if ($("card-avatar-enabled")) avCfg.enabled = Boolean($("card-avatar-enabled").checked);
+    if ($("card-avatar-flip")) avCfg.flip_x = Boolean($("card-avatar-flip").checked);
     await persistProject();
+    syncAvatarStages();
     toast(`Saved Haru render_card for ${cfg.name}.`);
   }));
+
+  const saveAvatarSelectionQuick = guard(async () => {
+    if (!state.project) return;
+    const cfg = state.project.speakers[state.hostSlot];
+    const avCfg = ensureHostAvatarCfg(cfg, state.hostSlot);
+    if ($("card-avatar-select")) avCfg.avatar_id = $("card-avatar-select").value || "";
+    if ($("card-avatar-enabled")) avCfg.enabled = Boolean($("card-avatar-enabled").checked);
+    if ($("card-avatar-flip")) avCfg.flip_x = Boolean($("card-avatar-flip").checked);
+    renderStep2Speakers();
+    syncAvatarStages();
+    await persistProject({ speakers: { [state.hostSlot]: { avatar: avCfg } } });
+  });
+  $("card-avatar-select")?.addEventListener("change", saveAvatarSelectionQuick);
+  $("card-avatar-enabled")?.addEventListener("change", saveAvatarSelectionQuick);
+  $("card-avatar-flip")?.addEventListener("change", saveAvatarSelectionQuick);
+
+  $("card-avatar-upload")?.addEventListener("change", guard(async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !state.project) return;
+    const form = new FormData();
+    form.append("file", file);
+    form.append("project_id", state.project.project_id);
+    form.append("role", state.hostSlot);
+    const res = await api.post("/avatars/upload", form, { form: true });
+    if (Array.isArray(res.avatars)) avatarCatalog = res.avatars;
+    setProjectPayload(res);
+    syncAvatarStages();
+    toast(res.status || "Imported custom .bcpuppet virtual host.");
+  }));
+
+  const bindStageToggle = (btnId, gridId) => {
+    $(btnId)?.addEventListener("click", (e) => {
+      const grid = $(gridId);
+      if (!grid) return;
+      const nextHidden = !grid.hidden;
+      grid.hidden = nextHidden;
+      e.currentTarget.setAttribute("aria-pressed", String(!nextHidden));
+      e.currentTarget.textContent = nextHidden ? "Show Hosts" : "Hide Hosts";
+    });
+  };
+  bindStageToggle("btn-toggle-mix-avatars", "mix-avatar-grid");
+  bindStageToggle("btn-toggle-live-avatars", "live-avatar-grid");
 
   $("btn-upload-speaker").addEventListener("click", guard(async () => {
     if (!state.project) return;
@@ -4493,7 +4686,9 @@
           },
         });
         mixer.invalidateCache();
+        avatarTrackLoadedKey = "";
         setProjectPayload(res);
+        ensureOfflineAvatarTracks(true);
         toast(res.status);
       },
       { bannerStage: "4-Bus Mixdown", bannerText: "Assembling sample-locked stems & mastering stereo output…" },
@@ -4513,6 +4708,13 @@
     state.musicLibrary = boot.music_library || [];
     state.vram = boot.vram;
     liveSim.scenarios = boot.live_scenarios || [];
+    api.request("GET", "/avatars").then((res) => {
+      avatarCatalog = Array.isArray(res?.avatars) ? res.avatars : [];
+      if (state.project) {
+        renderStep2Speakers();
+        syncAvatarStages();
+      }
+    }).catch(() => {});
 
     const musicModelSel = $("music-gen-model");
     if (musicModelSel) {

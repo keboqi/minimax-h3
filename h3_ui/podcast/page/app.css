@@ -649,6 +649,69 @@ textarea { resize: vertical; line-height: 1.5; }
 .karaoke-b .karaoke-spk { color: #ffa94d; }
 .k-hi { padding: 2px 5px; border-radius: 5px; background: #5cd6b8; color: #08241d; font-weight: 700; }
 
+/* ---- Virtual Host (.bcpuppet) Stage & Picker ---- */
+.avatar-stage {
+  padding: 10px 12px 12px;
+  border-radius: 12px;
+  background: radial-gradient(circle at 50% 0%, #152520 0%, var(--stage-bg) 72%);
+  border: 1px solid var(--stage-line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.avatar-stage-bar { align-items: center; }
+.avatar-stage-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.avatar-slot {
+  position: relative;
+  height: 230px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: linear-gradient(180deg, rgba(16, 30, 26, 0.85) 0%, rgba(9, 17, 15, 0.96) 100%);
+  border: 1px solid var(--stage-line);
+}
+.avatar-slot.is-a { border-color: rgba(116, 192, 252, 0.32); }
+.avatar-slot.is-b { border-color: rgba(255, 169, 77, 0.32); }
+.avatar-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.avatar-slot-badge {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(8, 16, 14, 0.78);
+  border: 1px solid var(--stage-line);
+  pointer-events: none;
+}
+.avatar-slot-badge.is-a { color: #74c0fc; border-color: rgba(116, 192, 252, 0.45); }
+.avatar-slot-badge.is-b { color: #ffa94d; border-color: rgba(255, 169, 77, 0.45); }
+.avatar-picker-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+}
+.avatar-picker-row { align-items: center; }
+.avatar-thumb {
+  width: 52px;
+  height: 76px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--stage-bg);
+  flex-shrink: 0;
+}
+.avatar-upload-btn { cursor: pointer; display: inline-flex; align-items: center; }
+
 .export-group { padding: 11px 13px; border-radius: 11px; border: 1px solid var(--line-soft); background: var(--raised); display: flex; flex-direction: column; gap: 7px; }
 .export-links { display: flex; flex-wrap: wrap; gap: 6px; }
 

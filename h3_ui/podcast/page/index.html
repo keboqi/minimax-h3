@@ -622,6 +622,35 @@
                   </label>
                   <label class="field"><span class="label">Optional backchannel notes</span><input type="text" id="card-backchannels" placeholder="right, mm-hmm, haha"></label>
                 </div>
+                <div class="avatar-picker-box stack-xs" id="card-avatar-box">
+                  <div class="row-between wrap-gap">
+                    <span class="eyebrow">Virtual Host Avatar (.bcpuppet)</span>
+                    <label class="inline-field small">
+                      <input type="checkbox" id="card-avatar-enabled" checked>
+                      <span>Show on stage</span>
+                    </label>
+                  </div>
+                  <div class="row-gap avatar-picker-row">
+                    <img id="card-avatar-thumb" class="avatar-thumb" alt="Selected virtual host preview" hidden>
+                    <div class="stack-xs flex-1-min">
+                      <label class="field">
+                        <span class="sr-only">Virtual host preset</span>
+                        <select id="card-avatar-select" aria-label="Virtual host preset"></select>
+                      </label>
+                      <div class="row-between wrap-gap">
+                        <label class="inline-field small">
+                          <input type="checkbox" id="card-avatar-flip">
+                          <span>Flip horizontal</span>
+                        </label>
+                        <label class="btn btn-xs avatar-upload-btn" title="Import a custom .bcpuppet package">
+                          <span>+ Upload .bcpuppet</span>
+                          <input type="file" id="card-avatar-upload" accept=".bcpuppet,.zip" hidden>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                  <span class="small muted" id="card-avatar-look">MIT BaoCut presets lazy-download on first playback.</span>
+                </div>
                 <div class="info-callout small stack-xs">
                   <span class="eyebrow">How Voice Continuity Stays Locked</span>
                   <div class="flow-chain mono small">
@@ -1321,6 +1350,22 @@
                 </div>
               </div>
               <div class="card-body stack-sm scroll-y">
+                <div class="avatar-stage" id="mix-avatar-stage">
+                  <div class="row-between avatar-stage-bar">
+                    <span class="mono small stage-muted">Virtual Host Stage · <strong id="mix-avatar-sync-badge" class="stage-mint">30 Hz Lip-Sync</strong></span>
+                    <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-toggle-mix-avatars" aria-pressed="true">Hide Hosts</button>
+                  </div>
+                  <div class="avatar-stage-grid" id="mix-avatar-grid">
+                    <div class="avatar-slot is-a">
+                      <canvas id="mix-avatar-a" class="avatar-canvas"></canvas>
+                      <span class="avatar-slot-badge is-a" id="mix-avatar-label-a">Alex</span>
+                    </div>
+                    <div class="avatar-slot is-b">
+                      <canvas id="mix-avatar-b" class="avatar-canvas"></canvas>
+                      <span class="avatar-slot-badge is-b" id="mix-avatar-label-b">Maya</span>
+                    </div>
+                  </div>
+                </div>
                 <div class="karaoke-stage" id="karaoke-stage">
                   <div class="karaoke-line karaoke-a"><span class="karaoke-spk" id="k-spk-a">Alex</span><span id="k-text-a" class="karaoke-words">Press Play after building the 3-bus mix to watch synchronized word highlighting.</span></div>
                   <div class="karaoke-line karaoke-b"><span class="karaoke-spk" id="k-spk-b">Maya</span><span id="k-text-b" class="karaoke-words">Overlapping lines stack cleanly without colliding.</span></div>
@@ -1489,6 +1534,24 @@
               <div class="card-body stack-md scroll-y">
                 <audio id="live-audio-player" class="audio-bar" controls playsinline hidden></audio>
 
+                <!-- Virtual Host Stage (Live Studio) -->
+                <div class="avatar-stage" id="live-avatar-stage">
+                  <div class="row-between avatar-stage-bar">
+                    <span class="mono small stage-muted">Live Virtual Hosts · <strong class="stage-mint">30 Hz Clock-Locked</strong></span>
+                    <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-toggle-live-avatars" aria-pressed="true">Hide Hosts</button>
+                  </div>
+                  <div class="avatar-stage-grid" id="live-avatar-grid">
+                    <div class="avatar-slot is-a">
+                      <canvas id="live-avatar-a" class="avatar-canvas"></canvas>
+                      <span class="avatar-slot-badge is-a" id="live-avatar-label-a">Alex</span>
+                    </div>
+                    <div class="avatar-slot is-b">
+                      <canvas id="live-avatar-b" class="avatar-canvas"></canvas>
+                      <span class="avatar-slot-badge is-b" id="live-avatar-label-b">Maya</span>
+                    </div>
+                  </div>
+                </div>
+
                 <!-- Dark Broadcast VU Meter Deck -->
                 <div class="broadcast-stage live-vu-deck">
                   <div class="live-host-box is-a">
@@ -1643,6 +1706,7 @@
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </div>
 <script src="/page-common/common.js"></script>
+<script src="avatar.js"></script>
 <script src="mixer.js"></script>
 <script src="live.js"></script>
 <script src="app.js"></script>

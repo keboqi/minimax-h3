@@ -603,6 +603,26 @@ window.H3PodcastMixer = (() => {
       mixer.raf = requestAnimationFrame(tick);
     }
 
+    function sampleFallbackMouths() {
+      if (!mixer.playing) return { a: 0, b: 0 };
+      if (!mixer.vuData) mixer.vuData = new Uint8Array(128);
+      const anySolo = BUS_KEYS.some((k) => mixer.solo[k]);
+      const readBus = (k) => {
+        const analyser = mixer.analysers[k];
+        const silenced = mixer.mute[k] || (anySolo && !mixer.solo[k]);
+        if (!analyser || silenced || !mixer.hasTrack[k]) return 0;
+        analyser.getByteTimeDomainData(mixer.vuData);
+        let sumSq = 0;
+        for (let i = 0; i < mixer.vuData.length; i++) {
+          const v = (mixer.vuData[i] - 128) / 128;
+          sumSq += v * v;
+        }
+        const rms = Math.sqrt(sumSq / mixer.vuData.length);
+        return rms <= 0.01 ? 0 : Math.min(1, Math.pow((rms - 0.01) / 0.21, 0.72));
+      };
+      return { a: readBus("a"), b: readBus("b") };
+    }
+
     return Object.assign(mixer, {
       syncFromProject,
       invalidateCache,
@@ -612,6 +632,8 @@ window.H3PodcastMixer = (() => {
       renderTranscriptScene,
       updateKaraokeAt,
       startAt,
+      currentPlayheadSec: _currentPlayheadSec,
+      sampleFallbackMouths,
     });
   }
 

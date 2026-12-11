@@ -25,7 +25,7 @@ from h3_app.audio import pcm
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 
-from . import amphion_serving, haru_serving
+from . import amphion_serving, avatars as podcast_avatars, haru_serving
 from .live_scenarios import DEFAULT_LIVE_SCENARIOS, LiveScenarioStore, normalize_live_scenario
 from .schema import (
     ANCHOR_SECONDS,
@@ -1412,6 +1412,8 @@ class LiveSimulatorRunner:
         def _record_and_emit(tick_idx: int, fa: np.ndarray, fb: np.ndarray, ta: str, tb: str) -> tuple[float, float, float]:
             ra = rms(fa)
             rb = rms(fb)
+            env_a, vis_a = podcast_avatars.extract_live_lip_subframes(fa, text_hint=ta)
+            env_b, vis_b = podcast_avatars.extract_live_lip_subframes(fb, text_hint=tb)
             elapsed = round((tick_idx + 1) * LIVE_FRAME_PERIOD_S, 2)
             self.ring_a.append(fa)
             self.ring_b.append(fb)
@@ -1432,6 +1434,10 @@ class LiveSimulatorRunner:
                 "text_b": tb,
                 "rms_a": round(ra, 4),
                 "rms_b": round(rb, 4),
+                "env_a": env_a,
+                "env_b": env_b,
+                "vis_a": vis_a,
+                "vis_b": vis_b,
             }
             if encoder is not None:
                 left, right = self._mix_stereo(fa, fb)
