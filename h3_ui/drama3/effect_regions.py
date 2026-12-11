@@ -600,3 +600,216 @@ def render_regions_preview(
     dest.parent.mkdir(parents=True, exist_ok=True)
     final_rgb.save(dest, format="PNG")
     return dest
+
+
+def _add_hybrid_proposal_nodes(graph: Graph, source_node: str, checkpoint: str, prefix: str,
+                               proposals: list[dict], width: int, height: int):
+    """Attach text + point SAM3_Detect branches for each grounded proposal into one ComfyUI graph."""
+    node_plan: list[tuple[dict, str | None, str | None]] = []
+    for index, req in enumerate(proposals):
+        text_out = None
+        prompt_text = str(req.get("prompt") or "").strip()
+        if prompt_text and prompt_text.isascii():
+            text_enc = graph.add("CLIPTextEncode", clip=Graph.out(checkpoint, 1), text=prompt_text)
+            t_thresh, t_refine = sam_detection_params(prompt_text)
+            tmask = graph.add(
+                "SAM3_Detect",
+                model=Graph.out(checkpoint),
+                image=Graph.out(source_node),
+                individual_masks=True,
+                refine_iterations=t_refine,
+                threshold=t_thresh,
+                conditioning=Graph.out(text_enc),
+            )
+            text_out = graph.add(MASK_OUTPUT_NODE, masks=Graph.out(tmask), filename_prefix=f"{prefix}/{index}_txt")
+
+        point_out = None
+        inc = list(req.get("include") or ())
+        if not inc and req.get("box"):
+            bx0, by0, bx1, by1 = req["box"]
+            cx, cy = (bx0 + bx1) * 0.5, (by0 + by1) * 0.5
+            if (bx1 - bx0) >= (by1 - by0):
+                inc = [[bx0 + (bx1 - bx0) * 0.35, cy], [bx0 + (bx1 - bx0) * 0.65, cy]]
+            else:
+                inc = [[cx, by0 + (by1 - by0) * 0.35], [cx, by0 + (by1 - by0) * 0.65]]
+        if inc:
+            pos_px = norm_points_to_pixels(inc, width, height)
+            neg_px = norm_points_to_pixels(req.get("exclude") or (), width, height)
+            pmask = graph.add(
+                "SAM3_Detect",
+                model=Graph.out(checkpoint),
+                image=Graph.out(source_node),
+                individual_masks=False,
+                refine_iterations=3,
+                threshold=0.48,
+                positive_coords=json.dumps(pos_px),
+                negative_coords=json.dumps(neg_px),
+            )
+            point_out = graph.add(MASK_OUTPUT_NODE, masks=Graph.out(pmask), filename_prefix=f"{prefix}/{index}_pt")
+
+        node_plan.append((req, text_out, point_out))
+    return node_plan
+
+
+def segment_grounded(
+    path: Path | str,
+    proposals: list[dict],
+    services,
+    runtime,
+    *,
+    cache_labels=None,
+    verify_masks: bool = False,
+    min_verify_prob: float = 0.50,
+    api_key: str = "",
+    max_regions: int = MAX_REGIONS,
+) -> list[dict]:
+    """Segment grounded (label + prompt + box/points) proposals in one SAM 3.1 pass and commit manifest."""
+    path = Path(path)
+    folder = path.parent
+    key_labels = list(cache_labels) if cache_labels is not None else [str(p.get("label") or "") for p in proposals]
+    manifest = manifest_path(folder, path.name, key_labels)
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    if not proposals:
+        manifest.write_text("[]", encoding="utf-8")
+        return []
+
+    with Image.open(path) as source_img:
+        width, height = source_img.size
+
+    client = uuid4().hex
+    output_folder = Path(runtime.output_dir) / "h3" / "soundstage_masks" / client
+    staged = services.media.stage_file(str(path), "soundstage_masks", reuse=True)
+    prefix = f"h3/soundstage_masks/{client}"
+
+    graph = Graph()
+    source_node = graph.add("LoadImage", image=staged)
+    checkpoint = graph.add("CheckpointLoaderSimple", ckpt_name=MODEL_SPECS[MODEL].local_name)
+    node_plan = _add_hybrid_proposal_nodes(graph, source_node, checkpoint, prefix, proposals, width, height)
+
+    def build_regions(outputs):
+        regions: list[dict] = []
+        seen: list[Image.Image] = []
+        total_pixels = width * height
+        with TemporaryDirectory(dir=manifest.parent) as temporary:
+            scratch = Path(temporary)
+            for req, text_out, point_out in node_plan:
+                if len(regions) >= max_regions:
+                    break
+                text_assets = (outputs.get(text_out) or {}).get("images", []) if text_out else []
+                point_assets = (outputs.get(point_out) or {}).get("images", []) if point_out else []
+                text_masks = _collect_masks(
+                    text_assets, output_folder, total_pixels, merge=False, filter_full_frame=True
+                )
+                point_masks = _collect_masks(
+                    point_assets, output_folder, total_pixels, merge=False, filter_full_frame=True
+                )
+                chosen = _select_best_new_mask(text_masks, point_masks, req, width, height)
+                if chosen is None:
+                    continue
+                mask, nbox = chosen
+                small = _small_binary(mask)
+                if any(_same_mask(small, other) for other in seen):
+                    continue
+                seen.append(small)
+                region_id = f"region_{len(regions) + 1}"
+                filename = f"{path.name}.{client}.{region_id}.png"
+                _save_rgba_mask(mask, scratch / filename)
+                role = str(req.get("role") or "") or classify_region_role(req.get("prompt") or req.get("label"))
+                entry = {
+                    "id": region_id,
+                    "label": str(req.get("label") or req.get("prompt") or region_id),
+                    "role": role,
+                    "mask": filename,
+                    "box": nbox,
+                }
+                if req.get("source"):
+                    entry["source"] = str(req["source"])
+                regions.append(entry)
+
+            check_cancelled()
+            if verify_masks and regions:
+                from h3_app.drama3.region_grounding import verify_region_masks
+
+                overlay_path = render_regions_preview(path, scratch, regions, scratch / "verify.png")
+                if overlay_path is not None:
+                    scores = verify_region_masks(overlay_path, regions, api_key=api_key)
+                    if scores:
+                        kept = []
+                        for reg in regions:
+                            sc = scores.get(reg["id"])
+                            if sc is not None and sc < min_verify_prob:
+                                continue
+                            if sc is not None:
+                                reg = {**reg, "verify_score": sc}
+                            kept.append(reg)
+                        regions = kept
+
+            for reg in regions:
+                (scratch / reg["mask"]).replace(manifest.parent / reg["mask"])
+            saved = scratch / "regions.json"
+            saved.write_text(json.dumps(regions), encoding="utf-8")
+            saved.replace(manifest)
+        return regions
+
+    return _execute_mask_graph(graph.nodes, client, output_folder, services, build_regions)
+
+
+def segment_with_mode(
+    path: Path | str,
+    *,
+    mode: str = "concepts",
+    labels=(),
+    row=None,
+    subjects=None,
+    services=None,
+    runtime=None,
+    writer=None,
+    api_key: str = "",
+    verify_masks: bool = False,
+    refine_roles: bool = False,
+    fallback_to_concepts: bool = True,
+) -> list[dict]:
+    """Run SAM 3.1 segmentation using 'concepts' (legacy), 'vlm' (Option 2), or 'decision' (Option 1)."""
+    from h3_app.drama3.region_grounding import (
+        MODE_CONCEPTS,
+        MODE_DECISION,
+        MODE_VLM,
+        ground_regions_decision,
+        ground_regions_vlm,
+        normalize_detection_mode,
+    )
+
+    resolved_mode = normalize_detection_mode(mode, default=MODE_CONCEPTS)
+    label_list = list(labels) if labels else (concepts(row, subjects or {}) if row is not None else [])
+
+    if resolved_mode == MODE_CONCEPTS:
+        return segment(path, label_list, services, runtime, refine_roles=refine_roles, api_key=api_key)
+
+    try:
+        if resolved_mode == MODE_VLM:
+            proposals = ground_regions_vlm(
+                path, row=row, subjects=subjects, writer=writer, runtime=runtime
+            )
+        elif resolved_mode == MODE_DECISION:
+            proposals = ground_regions_decision(
+                path, row=row, subjects=subjects, api_key=api_key
+            )
+        else:
+            proposals = []
+    except H3Error:
+        if fallback_to_concepts and label_list:
+            return segment(path, label_list, services, runtime, refine_roles=refine_roles, api_key=api_key)
+        raise
+
+    if not proposals and fallback_to_concepts and label_list:
+        return segment(path, label_list, services, runtime, refine_roles=refine_roles, api_key=api_key)
+
+    return segment_grounded(
+        path,
+        proposals,
+        services,
+        runtime,
+        cache_labels=label_list if label_list else None,
+        verify_masks=verify_masks,
+        api_key=api_key,
+    )

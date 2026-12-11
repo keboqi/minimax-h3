@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from fastapi import Body, Request
 
-from h3_app.drama3 import effect_enhancement
+from h3_app.drama3 import effect_enhancement, region_grounding
 from h3_app.drama3.visual_timing import shot_speech_cues
 from h3_app.errors import H3Error
 from h3_app.jobs import check_cancelled
@@ -131,7 +131,15 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
         depth_model = settings["depth_model"]
         normal_model = settings["normal_model"]
         target_items = [find_effect_shot(items, body)] if body.get("shot_id") else items
-        pending = {(item["image"], tuple(item["labels"])) for item in target_items if item["regions"] is None}
+        detection_mode = region_grounding.normalize_detection_mode(body.get("detection_mode"))
+        force_resegment = bool(body.get("force", False))
+        verify_masks = bool(body.get("verify_masks", False))
+        pending_map: dict[tuple[str, tuple[str, ...]], dict] = {}
+        for item in target_items:
+            if item["regions"] is None or force_resegment:
+                key = (item["image"], tuple(item["labels"]))
+                pending_map.setdefault(key, item)
+        pending = sorted(pending_map)
         depth_images = missing_depth_for(folder, target_items, depth_model)
         normal_images = missing_normal_for(folder, target_items, normal_model)
         if not pending and not depth_images and not normal_images:
@@ -139,7 +147,8 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
         owner, session = owner_of(request), session_of(request)
         runtime = export.deps.runtime_config()
         refine_roles = bool(body.get("decision_refine", False))
-        decision_key = str(body.get("gemini_api_key") or "")
+        writer = writer_service(body) if detection_mode == region_grounding.MODE_VLM else None
+        decision_key = str(body.get("gemini_api_key") or (writer[1] if writer and len(writer) > 1 else "") or "")
 
         def work(run):
             failures = []
@@ -148,11 +157,37 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                 services = export.deps.generation_services()
                 if pending:
                     effect_regions.prepare(services)
-                    for index, (image, labels) in enumerate(sorted(pending), 1):
+                    for index, (image, labels) in enumerate(pending, 1):
                         run.status = f"Segmenting shot {index}/{len(pending)} with SAM 3.1…"
                         check_cancelled()
                         try:
-                            effect_regions.segment(folder / image, labels, services, runtime, refine_roles=True, api_key=decision_key) if refine_roles else effect_regions.segment(folder / image, labels, services, runtime)
+                            if detection_mode == region_grounding.MODE_CONCEPTS:
+                                effect_regions.segment(folder / image, labels, services, runtime, refine_roles=True, api_key=decision_key) if refine_roles else effect_regions.segment(folder / image, labels, services, runtime)
+                            else:
+                                cur_item = pending_map[(image, labels)]
+                                subj_info = cur_item.get("subjects_info") or ()
+                                row_ctx = {
+                                    "prompt": cur_item.get("prompt", ""),
+                                    "beat": cur_item.get("beat", ""),
+                                    "subjects": [s["key"] for s in subj_info if s.get("key")],
+                                }
+                                subj_ctx = {
+                                    s["key"]: {"kind": s.get("kind", ""), "anchor": s.get("description", "")}
+                                    for s in subj_info if s.get("key")
+                                }
+                                effect_regions.segment_with_mode(
+                                    folder / image,
+                                    mode=detection_mode,
+                                    labels=labels,
+                                    row=row_ctx,
+                                    subjects=subj_ctx,
+                                    services=services,
+                                    runtime=runtime,
+                                    writer=writer,
+                                    api_key=decision_key,
+                                    verify_masks=verify_masks,
+                                    refine_roles=refine_roles,
+                                )
                         except (H3Error, OSError) as exc:
                             check_cancelled()
                             failures.append(str(exc))
