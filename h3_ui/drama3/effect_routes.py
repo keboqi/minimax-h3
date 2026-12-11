@@ -152,6 +152,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
 
         def work(run):
             failures = []
+            resegmented_images: set[str] = set()
 
             def generate():
                 services = export.deps.generation_services()
@@ -188,10 +189,19 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                                     verify_masks=verify_masks,
                                     refine_roles=refine_roles,
                                 )
+                            if force_resegment:
+                                resegmented_images.add(image)
                         except (H3Error, OSError) as exc:
                             check_cancelled()
                             failures.append(str(exc))
                         yield run.status
+                if force_resegment and resegmented_images:
+                    with editing(store, name) as data:
+                        fixes = data.get("video_effect_regions")
+                        if isinstance(fixes, dict):
+                            for shot_item in target_items:
+                                if shot_item["image"] in resegmented_images:
+                                    fixes.pop(shot_item["shot_id"], None)
                 if depth_images:
                     def on_depth_progress(index, total):
                         run.status = f"Estimating depth for shot {index}/{total} with Depth Pro 2…"

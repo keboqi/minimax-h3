@@ -68,6 +68,11 @@ const FOCUS_PULL_OPTIONS = [
   ["shallow", "Shallow hold"],
 ];
 const MODE_LABELS = {full_frame: "Full frame", emit: "Emit light", inside: "Inside", outside: "Outside", behind: "Behind"};
+const DETECTION_MODE_OPTIONS = [
+  ["vlm", "Detect: VLM (Vision LLM)"],
+  ["decision", "Detect: Decision (Grid)"],
+  ["concepts", "Detect: Concepts (Fast)"],
+];
 const SEG_COLORS = 12;
 const regionColor = (index) => `var(--seg-${index % SEG_COLORS})`;
 const regionColorMap = (shot) => new Map((shot?.regions || []).map((region, index) => [region.id, regionColor(index)]));
@@ -275,6 +280,7 @@ function setAccentColor(set, colors, catalog) {
 
 export function createEffectsPass({state, $, h, call, copy, writer, interrupt, busy, openQuickPicker = null}) {
   let project, selected, mode, draftSets, pasted = "", includeManual = false;
+  let detectionMode = "vlm", verifyMasks = false;
   let shotDirection = "", shotPasted = "", appliedProposalId = null, beforeProposalSets = null, showBeforeProposal = false;
   let before = false, refine, frameTime = 0, showSegments = false, showDepth = false, showNormal = false, previewParallax = false, previewLightProbe = false, playFrame = null;
   let previewInteractor = null;
@@ -298,6 +304,27 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
   const button = (label, onclick, disabled = false, extra = "") =>
     h("button", {type: "button", class: `btn btn-small ${extra}`.trim(), onclick, disabled}, label);
   const api = (action, body = {}) => call(`/project/video/effects/${action}`, body);
+  const segmentPayload = (extra = {}) => ({
+    ...extra,
+    detection_mode: detectionMode,
+    verify_masks: verifyMasks,
+    ...(detectionMode === "vlm" ? {writer: selectedWriter()} : {}),
+  });
+  const detectionModeSelect = (disabled) => h("select", {
+    "aria-label": "Segment detection mode",
+    title: "How SAM 3.1 chooses objects and points to segment",
+    disabled,
+    onchange: (event) => { detectionMode = event.target.value; render(true); },
+  }, DETECTION_MODE_OPTIONS.map(([val, label]) => h("option", {value: val, selected: detectionMode === val}, label)));
+  const verifyMasksToggle = (disabled) => detectionMode === "concepts" ? null : h("label", {
+    class: "check",
+    title: "Use Gemini Decision to check and filter inaccurate SAM 3.1 masks",
+  }, h("input", {
+    type: "checkbox",
+    checked: verifyMasks,
+    disabled,
+    onchange: (event) => { verifyMasks = event.target.checked; render(true); },
+  }), "Verify masks");
   const selectedWriter = () => writer();
   const writerModelName = () => {
     if (state.boot?.global_llm?.summary) return state.boot.global_llm.summary;
@@ -725,8 +752,13 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     return [
       h("p", {class: "muted small"}, `${segmented} of ${shots.length} drawn shots segmented.`),
       h("div", {class: "pass-actions"},
-        button(segmented ? "Segment missing shots" : "Segment shots", () => api("segment"),
+        detectionModeSelect(locked || !state.boot.gpu),
+        button(segmented ? "Segment missing shots" : "Segment shots", () => api("segment", segmentPayload()),
           locked || segmented === shots.length || !state.boot.gpu),
+        segmented ? button("Re-segment all", () => api("segment", segmentPayload({force: true})),
+          locked || !state.boot.gpu) : null,
+        verifyMasksToggle(locked || !state.boot.gpu)),
+      h("div", {class: "pass-actions"},
         button(modelName ? `Generate with ${modelName}` : "Generate with selected LLM",
           () => api("generate", {include_manual: includeManual, writer: selectedWriter()}), locked || !eligible),
         button("Copy prompt", () => copy("prompt", {include_manual: includeManual}), locked || !eligible)),
@@ -1449,7 +1481,6 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
               h("span", {class: "pass-seg-dot", "aria-hidden": "true"}),
               h("span", {class: "pass-seg-text"}, region.label),
               h("span", {class: "pass-seg-pos"}, `· ${region.position}`))),
-              !shot.segmented && canRefine ? button("Segment shot", () => api("segment", rowKey), locked) : null,
               shot.segmented && canRefine ? h("button", {
                 type: "button",
                 class: "pass-seg-chip pass-seg-add",
@@ -1461,7 +1492,13 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
                     : {mode: "add", region: null, label: "", type: "include", include: [], exclude: []};
                   render(true);
                 },
-              }, "+ Add segment") : null)) : null,
+              }, "+ Add segment") : null),
+            canRefine ? h("div", {class: "pass-actions"},
+              detectionModeSelect(locked),
+              !shot.segmented
+                ? button("Segment shot", () => api("segment", segmentPayload(rowKey)), locked)
+                : button("Re-segment shot", () => api("segment", segmentPayload({...rowKey, force: true})), locked),
+              verifyMasksToggle(locked)) : null) : null,
           refine ? maskEditor(shot) : null),
         h("section", {class: "pass-layers-col", "aria-label": "Effect sets"},
           renderShotEnhance({shot, catalog, colors, regionMap, locked, rowKey, chatOpen}),
