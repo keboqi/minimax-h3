@@ -565,9 +565,9 @@ class MediaPageState:
 
         The same views as ``result_view_values``, with their media served by this page for this item only.
         """
-        from h3_app.drama3.results import DRAMA3_FAMILY
+        from h3_app.soundstage.results import SOUNDSTAGE_FAMILY
         from h3_app.dubbing.results import DUB_FAMILY, TRACKS, load_player
-        from h3_ui.drama3.stage_video import ILLUSTRATED_FAMILY, latest_export, stage_video_html
+        from h3_ui.soundstage.stage_video import ILLUSTRATED_FAMILY, latest_export, stage_video_html
         from h3_ui.dubbing.player import player_html
         from ..result_views import soundstage_html
 
@@ -580,7 +580,7 @@ class MediaPageState:
             return f"{API}/stage?{item_query}"
 
         try:
-            if family == DRAMA3_FAMILY:
+            if family == SOUNDSTAGE_FAMILY:
                 latest = latest_export(item)
                 found.update(soundstage=soundstage_html(item, snapshot.get("settings") or {}),
                              stage=stage_video_html(latest, url=stage_url) if latest else "",
@@ -608,7 +608,7 @@ class MediaPageState:
         return Path(location)
 
     def stage(self, mode: str, path: str) -> Path:
-        from h3_ui.drama3.stage_video import latest_export
+        from h3_ui.soundstage.stage_video import latest_export
 
         file = self.managed(path, mode)
         found = latest_export(file) if mode == "Audio" else file if mode == "Video" else None

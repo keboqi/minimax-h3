@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {createSaves} from "../h3_ui/drama3/page/saves.js";
-import {createProjects} from "../h3_ui/drama3/page/project.js";
-import {createApi, createPoller, StaleResponse} from "../h3_ui/drama3/page/transport.js";
+import {createSaves} from "../h3_ui/soundstage/page/saves.js";
+import {createProjects} from "../h3_ui/soundstage/page/project.js";
+import {createApi, createPoller, StaleResponse} from "../h3_ui/soundstage/page/transport.js";
 
 const deferred = () => {
   let resolve, reject;

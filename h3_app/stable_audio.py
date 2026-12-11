@@ -47,7 +47,7 @@ def generate_sound_results(items, runtime, *, free_gpu, hf_token: str | None = N
     Returns ``[(Path | None, error)]`` in the same order; only a worker failure fails the run.
     """
     validated = [validate_sound_inputs(description, duration) for description, duration in items]
-    output_dir = runtime.output_dir / "drama3_sounds"
+    output_dir = runtime.output_dir / "soundstage_sounds"
     output_dir.mkdir(parents=True, exist_ok=True)
     targets = [output_dir / f"StableAudio3_{uuid.uuid4().hex}.wav" for _item in validated]
     try:
@@ -92,7 +92,7 @@ def generate_sound_references(
         else validate_sound_inputs(item[0], item[1])
         for item in items
     ]
-    output_dir = runtime.output_dir / "drama3_sounds"
+    output_dir = runtime.output_dir / "soundstage_sounds"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     results: list[Path | None] = [None] * len(validated)

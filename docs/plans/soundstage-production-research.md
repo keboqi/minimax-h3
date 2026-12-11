@@ -1,6 +1,6 @@
 # Soundstage immersion: concrete implementation gaps
 
-Audit: 2026-11-01. Scope: Single-pass and Guided with Advanced sound rendering. User interaction remains unchanged. This replaces the earlier broad recommendations with observed limitations and specific proposed changes. Implementation now covers shared sound metadata/routing, duration classes, phrase anchors and holds, anchored/resumable beds, measured reaction entries, clean dialogue sidechains, and both writers’ creative guidance. Guided also preserves character profiles and shared beat context. See docs/features/drama3.md and tests/test_drama3_immersive.py.
+Audit: 2026-11-01. Scope: Single-pass and Guided with Advanced sound rendering. User interaction remains unchanged. This replaces the earlier broad recommendations with observed limitations and specific proposed changes. Implementation now covers shared sound metadata/routing, duration classes, phrase anchors and holds, anchored/resumable beds, measured reaction entries, clean dialogue sidechains, and both writers’ creative guidance. Guided also preserves character profiles and shared beat context. See docs/features/soundstage.md and tests/test_soundstage_immersive.py.
 
 ## Conclusion
 

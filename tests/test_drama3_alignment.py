@@ -250,15 +250,15 @@ class AlignmentTests(unittest.TestCase):
             self.assertIn("Remix once", list(alignment.repair_result(result, runtime, free_gpu=lambda: None))[-1])
 
     def test_soundstage_repair_handler_refreshes_subtitles_only(self):
-        from h3_ui.drama3.handlers import Drama3Handlers, Drama3Services
+        from h3_ui.soundstage.handlers import SoundstageHandlers, SoundstageServices
 
-        handlers = Drama3Handlers(Drama3Services(runtime_config=lambda: None, stage_file=lambda *_: None,
+        handlers = SoundstageHandlers(SoundstageServices(runtime_config=lambda: None, stage_file=lambda *_: None,
             generation_services=lambda: None, free_gpu=lambda: None, resolve_result=lambda _path: "original.mp3"))
         with patch("h3_app.drama3.serving.alignment.repair_result", return_value=iter([
                 "Aligning saved speech", "All word timings generated: 1/1 lines aligned."])) as repair, \
-                patch.object(handlers, "drama3_subtitles", return_value={"value": "updated subtitles"}) as subtitles, \
+                patch.object(handlers, "soundstage_subtitles", return_value={"value": "updated subtitles"}) as subtitles, \
                 patch("h3_models.resolve_hf_token", return_value=None), patch("h3_app.dubbing.tools.stop"):
-            updates = list(handlers.repair_drama3_words("cached/result.mp3"))
+            updates = list(handlers.repair_soundstage_words("cached/result.mp3"))
         self.assertEqual(updates[-1], ({"value": "updated subtitles"}, "All word timings generated: 1/1 lines aligned."))
         self.assertEqual(repair.call_args.args[0], "original.mp3")
         subtitles.assert_called_once_with("cached/result.mp3")

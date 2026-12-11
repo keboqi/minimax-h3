@@ -1,4 +1,4 @@
-"""LLM + deterministic adapter converting Soundstage (Drama 3) script lines into Breeze-TTS-2 inputs.
+"""LLM + deterministic adapter converting Sound Stage (Drama 3 markup) script lines into Breeze-TTS-2 inputs.
 
 Translates Drama 3 ``[delivery cue]``, ``<whisper>...</whisper>`` scoped prosody tags,
 ``[laughs]`` audible events, and ``{pinyin}`` notes into Breeze-TTS-2:

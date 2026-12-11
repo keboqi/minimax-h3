@@ -20,7 +20,7 @@ from h3_app.audio import breeze_script, pcm as audio_pcm
 from h3_app.audio.serving import BACKEND_VLLM_OMNI, BreezeServingSettings, OmniBreezeServer
 from h3_app.config import RuntimeConfig
 from h3_app.drama3 import voice_design as drama3_vd
-from h3_app.drama3.results import DRAMA3_FAMILY, result_settings
+from h3_app.soundstage.results import SOUNDSTAGE_FAMILY, result_settings
 from h3_app.drama3.serving import audio as drama_audio, generate as drama_generate
 from h3_app.generation import requests as generation_requests
 from h3_app.generation.drama3 import validate_drama3
@@ -29,9 +29,9 @@ from h3_app.jobs import JOBS
 from h3_app.llm import gemma
 from h3_app.provenance import write_snapshot
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
-from h3_ui.drama3.controls import UPLOAD_VOICE
-from h3_ui.drama3.handlers import Drama3Handlers, Drama3Services
-from h3_ui.drama3.page import install_soundstage_page, result_payload
+from h3_ui.soundstage.controls import UPLOAD_VOICE
+from h3_ui.soundstage.handlers import SoundstageHandlers, SoundstageServices
+from h3_ui.soundstage.page import install_soundstage_page, result_payload
 
 API = "/soundstage/api"
 
@@ -247,8 +247,8 @@ class SoundstageBreezeVoiceDesignTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.runtime = _runtime(self.root)
         self.runtime.output_dir.mkdir(parents=True, exist_ok=True)
-        self.handlers = Drama3Handlers(
-            Drama3Services(
+        self.handlers = SoundstageHandlers(
+            SoundstageServices(
                 runtime_config=lambda: self.runtime,
                 stage_file=lambda path, *_a, **_kw: str(path),
                 generation_services=lambda: SimpleNamespace(models=Mock()),
@@ -283,7 +283,7 @@ class SoundstageBreezeVoiceDesignTests(unittest.TestCase):
                 patch("h3_models.resolve_hf_token", return_value=None):
             # Single voice with Drama 3's default temperature=2.0 -> clamped to 0.9
             updates = list(
-                self.handlers.generate_drama3_voice(
+                self.handlers.generate_soundstage_voice(
                     "Warm alto narrator", "Welcome back to the harbor.", "Auto",
                     drama3_vd.ENGINE_BREEZE, temperature=2.0, top_p=1.0, top_k=0, max_frames=8192,
                 )
@@ -302,7 +302,7 @@ class SoundstageBreezeVoiceDesignTests(unittest.TestCase):
             slots[0] = [UPLOAD_VOICE, False, "Warm narrator", "Night fell quickly.", "Auto"]
             slots[1] = [UPLOAD_VOICE, False, "Gruff captain", "Hold the line.", "Auto"]
             batch_updates = list(
-                self.handlers.generate_drama3_voices(*settings, 4, 2, True, *[v for s in slots for v in s])
+                self.handlers.generate_soundstage_voices(*settings, 4, 2, True, *[v for s in slots for v in s])
             )
             self.assertIn("Generated 2 of 2", batch_updates[-1][-1])
             self.assertTrue(Path(batch_updates[-1][0]).is_file())
@@ -312,7 +312,7 @@ class SoundstageBreezeVoiceDesignTests(unittest.TestCase):
 
             # Voice Library -> Try new voices (takes)
             takes_updates = list(
-                self.handlers.generate_drama3_voice_takes(
+                self.handlers.generate_soundstage_voice_takes(
                     "Global/Mia", 2, "Warm narrator", "Night fell quickly.",
                     drama3_vd.ENGINE_BREEZE, temperature=2.0, top_p=1.0, top_k=30, max_frames=8192, parallel=4,
                 )
@@ -656,28 +656,28 @@ class SoundstagePageBreezeApiTests(unittest.TestCase):
             out = self.output_dir / "drama3" / f"out_{uuid.uuid4().hex}.mp3"
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(b"ID3")
-            write_snapshot(out, {"family": DRAMA3_FAMILY, "settings": {"duration": 1.0, "chunks": [], "sounds": []}})
+            write_snapshot(out, {"family": SOUNDSTAGE_FAMILY, "settings": {"duration": 1.0, "chunks": [], "sounds": []}})
             yield GenerationUpdate(str(out), "Done.")
 
         actions = SimpleNamespace(
-            generate_drama3=fake_generate,
-            remix_drama3=fake_generate,
-            regenerate_drama3_line=fake_generate,
-            generate_drama3_voice=lambda *a: iter(()),
-            generate_drama3_voices=lambda *a: iter(()),
-            generate_drama3_sound=lambda *a: iter(()),
-            generate_drama3_sounds=lambda *a: iter(()),
-            transcribe_drama3_voice=lambda *a: ("", ""),
-            prepare_drama3_cast=lambda *a: iter(()),
-            generate_drama3_voice_takes=lambda *a: iter(()),
-            enhance_drama3_text=lambda *a: (),
-            copy_drama3_writer_prompt=lambda *a: "",
-            apply_drama3_writer_reply=lambda *a: (),
-            sync_drama3_script_sounds=None,
-            repair_drama3_words=None,
-            load_drama3_example=None,
-            load_drama3_example_zh=None,
-            load_drama3_example_zh_latest=None,
+            generate_soundstage=fake_generate,
+            remix_soundstage=fake_generate,
+            regenerate_soundstage_line=fake_generate,
+            generate_soundstage_voice=lambda *a: iter(()),
+            generate_soundstage_voices=lambda *a: iter(()),
+            generate_soundstage_sound=lambda *a: iter(()),
+            generate_soundstage_sounds=lambda *a: iter(()),
+            transcribe_soundstage_voice=lambda *a: ("", ""),
+            prepare_soundstage_cast=lambda *a: iter(()),
+            generate_soundstage_voice_takes=lambda *a: iter(()),
+            enhance_soundstage_text=lambda *a: (),
+            copy_soundstage_writer_prompt=lambda *a: "",
+            apply_soundstage_writer_reply=lambda *a: (),
+            sync_soundstage_script_sounds=None,
+            repair_soundstage_words=None,
+            load_soundstage_example=None,
+            load_soundstage_example_zh=None,
+            load_soundstage_example_zh_latest=None,
         )
         app = FastAPI()
         install_owner_cookie(app, self.store)

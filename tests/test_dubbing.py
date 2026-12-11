@@ -1715,9 +1715,9 @@ class ReviewFixTests(Workspace):
         return session
 
     def saved_voice(self, name="Alice"):
-        from h3_app.drama3 import speakers as drama3_speakers
+        from h3_app.soundstage import speakers as soundstage_speakers
 
-        return drama3_speakers.save_speaker(name, _tone_wav(self.root / f"{name}.wav", 3.0), "Hello there.",
+        return soundstage_speakers.save_speaker(name, _tone_wav(self.root / f"{name}.wav", 3.0), "Hello there.",
                                             self.runtime)
 
     def test_speaker_settings_are_offered_only_for_sessions_with_speakers(self):
@@ -1749,9 +1749,9 @@ class ReviewFixTests(Workspace):
         self.assertEqual((planned[1].reference, planned[1].transcript), (voice.audio, "Hello there."))
         self.assertEqual(planned[0].reference.parent.name, "references")  # speaker1 is still cloned
 
-        from h3_app.drama3 import speakers as drama3_speakers
+        from h3_app.soundstage import speakers as soundstage_speakers
 
-        drama3_speakers.delete_speaker(voice.key, self.runtime)
+        soundstage_speakers.delete_speaker(voice.key, self.runtime)
         with self.assertRaisesRegex(H3Error, "Choose another voice for speaker2 under Speakers"):
             pipeline._plan(session, [1], pipeline.VOICE_LINE, self.runtime)
 

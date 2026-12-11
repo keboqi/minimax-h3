@@ -11,10 +11,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from h3_app.config import PROMPT_SYSTEM_FILES, RuntimeConfig
-from h3_app.drama3 import effect_enhancement, visual_plan
+from h3_app.soundstage import effect_enhancement, visual_plan
 from h3_app.drama3.serving.planner import AUDIBLE_EVENTS
 from h3_app.dubbing import gemini as dub_gemini
-from h3_app.prompt_writers import common, drama3 as drama3_writer, h3 as h3_writer
+from h3_app.prompt_writers import common, soundstage as soundstage_writer, h3 as h3_writer
 from h3_app.take_review import TAKE_REVIEW_INSTRUCTIONS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,9 +76,9 @@ class SystemPromptCatalogAndContentTests(unittest.TestCase):
             self.assertEqual(common.read_system_prompt(custom, "MiniMax H3"), "Custom H3 rules v2 updated")
 
     def test_drama3_basic_mode_strips_advanced_staging_and_guided_direction_lists_all_events(self) -> None:
-        drama3_path = PROMPTS_DIR / "prompt_drama3.txt"
-        basic = drama3_writer.read_drama3_system_prompt(drama3_path, script_mode="Basic")
-        advanced = drama3_writer.read_drama3_system_prompt(drama3_path, script_mode="Advanced")
+        soundstage_path = PROMPTS_DIR / "prompt_soundstage.txt"
+        basic = soundstage_writer.read_soundstage_system_prompt(soundstage_path, script_mode="Basic")
+        advanced = soundstage_writer.read_soundstage_system_prompt(soundstage_path, script_mode="Advanced")
         self.assertLess(len(basic), int(len(advanced) * 0.58))
         self.assertNotIn("Advanced Sound & Vocal Staging", basic)
         self.assertNotIn("coastal_storm", basic)
@@ -87,7 +87,7 @@ class SystemPromptCatalogAndContentTests(unittest.TestCase):
         self.assertIn("Advanced Sound & Vocal Staging", advanced)
         self.assertNotIn("DRAMA3_ADVANCED", advanced)
 
-        guided_dir = (PROMPTS_DIR / "prompt_drama3_guided_direction.txt").read_text(encoding="utf-8")
+        guided_dir = (PROMPTS_DIR / "prompt_soundstage_guided_direction.txt").read_text(encoding="utf-8")
         event_line = next(line for line in guided_dir.splitlines() if line.startswith("- event (optional):"))
         offered = {item.strip().rstrip(".") for item in event_line.split("only one of:", 1)[1].split(",")}
         self.assertEqual(offered, set(AUDIBLE_EVENTS))
@@ -183,7 +183,7 @@ class WriterPlumbingAndBoundaryTests(unittest.TestCase):
         self.assertNotIn("temperature", second_kwargs)
 
     def test_visual_plan_retry_delivers_validation_error_on_second_attempt(self) -> None:
-        runtime = SimpleNamespace(prompt_systems={"Drama 3 visuals": PROMPTS_DIR / "prompt_drama3_visuals.txt"})
+        runtime = SimpleNamespace(prompt_systems={"Sound Stage visuals": PROMPTS_DIR / "prompt_soundstage_visuals.txt"})
         settings = {
             "duration": 8.0,
             "title": "Test",

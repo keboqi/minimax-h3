@@ -12,10 +12,10 @@ from unittest.mock import Mock, patch
 import gradio as gr
 
 from h3_app import audio_tools, voice_design
-from h3_app.drama3 import speakers as drama3_speakers
-from h3_app.prompt_writers import common as writers_common, drama3 as drama3_writer
+from h3_app.soundstage import speakers as soundstage_speakers
+from h3_app.prompt_writers import common as writers_common, soundstage as soundstage_writer
 from h3_app.config import RuntimeConfig
-from h3_app.drama3.cast import parse_script_cast
+from h3_app.soundstage.cast import parse_script_cast
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled
 from h3_app.workers import env as worker_env
@@ -68,10 +68,10 @@ class CastValidationTests(unittest.TestCase):
 
     @patch("h3_app.prompt_writers.common.write_prompt")
     def test_structured_writer_is_atomic_and_preserves_mode_and_existing_ids(self, enhance):
-        runtime = SimpleNamespace(prompt_systems={"Drama 3": Path("prompts/prompt_drama3.txt")})
+        runtime = SimpleNamespace(prompt_systems={"Sound Stage": Path("prompts/prompt_soundstage.txt")})
         def rewrite(reply, text="Hello there.", **kwargs):
             enhance.return_value = reply, "Enhanced prompt with writer"
-            return drama3_writer.enhance_drama3_text(text, "model", "", runtime=runtime,
+            return soundstage_writer.enhance_soundstage_text(text, "model", "", runtime=runtime,
                                                      return_cast=True, **kwargs)
         script, status, cast = rewrite(writer_reply(5))
         self.assertEqual(cast[0]["speaker_id"], 5)
@@ -137,13 +137,13 @@ class VoiceDesignTests(unittest.TestCase):
         self.assertEqual(requests[0][1]["description"], "Warm narrator")
         self.assertTrue(audio.is_file())
         with patch.dict(os.environ, {"H3_WORKSPACE_DIR": str(self.root / "workspace")}):
-            saved = drama3_speakers.save_speaker("Narrator", audio, transcript, self.runtime, "Warm narrator")
+            saved = soundstage_speakers.save_speaker("Narrator", audio, transcript, self.runtime, "Warm narrator")
             self.assertEqual((saved.transcript, saved.description), (transcript, "Warm narrator"))
             metadata = saved.audio.parent / "speaker.json"
             old = json.loads(metadata.read_text(encoding="utf-8"))
             del old["description"]
             metadata.write_text(json.dumps(old), encoding="utf-8")
-            self.assertEqual(drama3_speakers.load_speaker("Narrator", self.runtime).description, "")
+            self.assertEqual(soundstage_speakers.load_speaker("Narrator", self.runtime).description, "")
 
     def test_failed_worker_removes_partial_audio(self):
         def run(model, payload, runtime, **kwargs):
@@ -155,21 +155,21 @@ class VoiceDesignTests(unittest.TestCase):
         self.assertEqual(list(self.runtime.output_dir.rglob("*.wav")), [])
 
     def test_saved_preset_identity_and_description_reach_the_matching_writer_slot(self):
-        from h3_ui.application import drama3_handlers
+        from h3_ui.application import soundstage_handlers
         clip = self.root / "uploaded.wav"
         clip.write_bytes(b"RIFF" + b"x" * 80)
         response = json.dumps({"script": "<|speaker:5|> Hello there.", "speakers": [cast_entry(5, "Narrator")]})
         with patch.dict(os.environ, {"H3_WORKSPACE_DIR": str(self.root / "workspace")}), \
-                patch.object(drama3_handlers, "_runtime_config", return_value=self.runtime), \
+                patch.object(soundstage_handlers, "_runtime_config", return_value=self.runtime), \
                 patch.object(writers_common, "write_prompt", return_value=(response, "Enhanced prompt")) as writer:
-            saved = drama3_speakers.save_speaker("Narrator", clip, "Uploaded words.", self.runtime, "A measured baritone.")
+            saved = soundstage_speakers.save_speaker("Narrator", clip, "Uploaded words.", self.runtime, "A measured baritone.")
             voices = ["Upload a clip", None, ""] * 16
             voices[15:18] = [saved.name, None, ""]
-            result = drama3_handlers.enhance_drama3_text("Hello there.", "Auto", "model", "", "OpenAI-compatible", "key", "llm", "",
+            result = soundstage_handlers.enhance_soundstage_text("Hello there.", "Auto", "model", "", "OpenAI-compatible", "key", "llm", "",
                                                     *voices, *([""] * 48), 4)
             self.assertEqual(result[17:19], (saved.name, saved.description))
             self.assertIn("A measured baritone.", writer.call_args.kwargs["context"])
-            self.assertEqual(drama3_speakers.load_speaker(saved.name, self.runtime).transcript, "Uploaded words.")
+            self.assertEqual(soundstage_speakers.load_speaker(saved.name, self.runtime).transcript, "Uploaded words.")
 
     def test_cancelled_setup_step_is_terminated_and_reaped(self):
         process = Mock()
@@ -352,16 +352,16 @@ class ResidentAudioToolsTests(unittest.TestCase):
 
 class CastSlotTests(unittest.TestCase):
     def rewrite(self, response, *, name="", description="", reference=False, text="Original"):
-        from h3_ui.application import drama3_handlers
+        from h3_ui.application import soundstage_handlers
         voices = ["Upload a clip", None, ""] * 16
         if reference:
             voices[15:18] = ["Upload a clip", "uploaded.wav", "The exact uploaded words."]
         metadata = [""] * 48
         metadata[15:18] = [name, description, "Old preview"]
-        runtime = SimpleNamespace(prompt_systems={"Drama 3": Path("prompts/prompt_drama3.txt")})
-        with patch.object(drama3_handlers, "_runtime_config", return_value=runtime), \
+        runtime = SimpleNamespace(prompt_systems={"Sound Stage": Path("prompts/prompt_soundstage.txt")})
+        with patch.object(soundstage_handlers, "_runtime_config", return_value=runtime), \
                 patch.object(writers_common, "write_prompt", return_value=(response, "Enhanced prompt")):
-            return drama3_handlers.enhance_drama3_text(text, "Auto", "model", "", "OpenAI-compatible", "key", "llm", "",
+            return soundstage_handlers.enhance_soundstage_text(text, "Auto", "model", "", "OpenAI-compatible", "key", "llm", "",
                                                   *voices, *metadata, 4)
 
     def test_writer_populates_the_matching_slot_and_reveals_sparse_ids(self):
@@ -383,29 +383,29 @@ class CastSlotTests(unittest.TestCase):
             self.assertTrue(all(value == {"__type__": "update"} for value in result[2:]))
 
     def test_copied_prompt_contains_system_prompt_slot_context_and_speech_text(self):
-        from h3_ui.application import drama3_handlers
+        from h3_ui.application import soundstage_handlers
         voices = ["Upload a clip", None, ""] * 16
         metadata = [""] * 48
         metadata[6:9] = ["Mia", "Bright young voice", ""]
-        runtime = SimpleNamespace(prompt_systems={"Drama 3": Path("prompts/prompt_drama3.txt")})
-        with patch.object(drama3_handlers, "_runtime_config", return_value=runtime):
-            text = drama3_handlers.copy_drama3_writer_prompt("MIA: Hello there.", "Auto",
+        runtime = SimpleNamespace(prompt_systems={"Sound Stage": Path("prompts/prompt_soundstage.txt")})
+        with patch.object(soundstage_handlers, "_runtime_config", return_value=runtime):
+            text = soundstage_handlers.copy_soundstage_writer_prompt("MIA: Hello there.", "Auto",
                                                              *voices, *metadata, 4)
             with self.assertRaises(gr.Error) as failed:
-                drama3_handlers.copy_drama3_writer_prompt("  ", "Auto", *voices, *metadata, 4)
-        self.assertTrue(text.startswith(Path("prompts/prompt_drama3.txt").read_text(encoding="utf-8").strip()[:80]))
+                soundstage_handlers.copy_soundstage_writer_prompt("  ", "Auto", *voices, *metadata, 4)
+        self.assertTrue(text.startswith(Path("prompts/prompt_soundstage.txt").read_text(encoding="utf-8").strip()[:80]))
         self.assertIn('"speaker_id": 2, "name": "Mia"', text)
         self.assertTrue(text.rstrip().endswith("User text:\nMIA: Hello there."))
         self.assertIn("speech text", str(failed.exception))
 
     def test_pasted_reply_fills_slots_like_the_built_in_writer(self):
-        from h3_ui.application import drama3_handlers
+        from h3_ui.application import soundstage_handlers
         voices = ["Upload a clip", None, ""] * 16
-        runtime = SimpleNamespace(prompt_systems={"Drama 3": Path("prompts/prompt_drama3.txt")})
+        runtime = SimpleNamespace(prompt_systems={"Sound Stage": Path("prompts/prompt_soundstage.txt")})
         fenced = "Here is the result:\n```json\n" + writer_reply(5) + "\n```"
-        with patch.object(drama3_handlers, "_runtime_config", return_value=runtime):
-            result = drama3_handlers.apply_drama3_writer_reply(fenced, "Hello there.", "Auto", *voices, *[""] * 48, 4)
-            bad = drama3_handlers.apply_drama3_writer_reply("not json", "Original", "Auto", *voices, *[""] * 48, 4)
+        with patch.object(soundstage_handlers, "_runtime_config", return_value=runtime):
+            result = soundstage_handlers.apply_soundstage_writer_reply(fenced, "Hello there.", "Auto", *voices, *[""] * 48, 4)
+            bad = soundstage_handlers.apply_soundstage_writer_reply("not json", "Original", "Auto", *voices, *[""] * 48, 4)
         # The script comes back naming its speakers, whichever form the writer used.
         self.assertEqual(result[0], "Character 5: Hello there.")
         self.assertIn("Applied the pasted", result[1])
@@ -416,8 +416,8 @@ class CastSlotTests(unittest.TestCase):
         self.assertTrue(all(value == {"__type__": "update"} for value in bad[2:]))
 
     def test_unchecked_skip_regenerates_speakers_that_already_have_a_clip(self):
-        from h3_ui.application import drama3_handlers
-        from h3_ui.drama3.controls import UPLOAD_VOICE
+        from h3_ui.application import soundstage_handlers
+        from h3_ui.soundstage.controls import UPLOAD_VOICE
         calls = []
 
         def single(description, *args):
@@ -427,12 +427,12 @@ class CastSlotTests(unittest.TestCase):
         slots = [[UPLOAD_VOICE, False, "", "", "Auto"] for _ in range(16)]
         slots[0] = [UPLOAD_VOICE, True, "Deep", "Hey.", "Auto"]
         slots[1] = ["Saved Alice", True, "Bright", "Hi.", "Auto"]
-        with patch.object(drama3_handlers, "generate_drama3_voice", side_effect=single):
-            list(drama3_handlers.generate_drama3_voices(*settings, 8, 2, False, *[v for slot in slots for v in slot]))
+        with patch.object(soundstage_handlers, "generate_soundstage_voice", side_effect=single):
+            list(soundstage_handlers.generate_soundstage_voices(*settings, 8, 2, False, *[v for slot in slots for v in slot]))
         self.assertEqual(calls, ["Deep"])  # saved speakers are never overwritten
 
     def test_saved_speaker_tries_keep_the_saved_voice_selected(self):
-        from h3_ui.application import drama3_handlers
+        from h3_ui.application import soundstage_handlers
         results = iter([("one.wav", "Hello."), H3Error("broken"), ("three.wav", "Hello.")])
 
         def design(*args, **kwargs):
@@ -440,9 +440,9 @@ class CastSlotTests(unittest.TestCase):
             if isinstance(result, Exception):
                 raise result
             return result
-        with patch.object(drama3_handlers, "_runtime_config"), \
+        with patch.object(soundstage_handlers, "_runtime_config"), \
                 patch.object(voice_design, "generate_reference", side_effect=design):
-            updates = list(drama3_handlers.generate_drama3_voice_takes(
+            updates = list(soundstage_handlers.generate_soundstage_voice_takes(
                 "Story/Alice", 3, "Warm", "Hello.", "Qwen3-TTS VoiceDesign"))
         *clips, choice, brief, status = updates[-1]
         self.assertEqual([clip["value"] for clip in clips], ["one.wav", None, "three.wav", None])
@@ -454,15 +454,15 @@ class CastSlotTests(unittest.TestCase):
         self.assertIn("broken", status)
 
     def test_generation_failure_preserves_current_audio_and_transcript(self):
-        from h3_ui.application import drama3_handlers
-        with patch.object(drama3_handlers, "_runtime_config"), \
+        from h3_ui.application import soundstage_handlers
+        with patch.object(soundstage_handlers, "_runtime_config"), \
                 patch.object(voice_design, "generate_reference", side_effect=H3Error("broken")):
-            updates = list(drama3_handlers.generate_drama3_voice("Warm", "Hello.", "Auto", "Qwen3-TTS VoiceDesign"))
+            updates = list(soundstage_handlers.generate_soundstage_voice("Warm", "Hello.", "Auto", "Qwen3-TTS VoiceDesign"))
         self.assertEqual(updates[-1][:2], ({"__type__": "update"}, {"__type__": "update"}))
         self.assertIn("failed", updates[-1][2])
 
     def test_drama3_generator_uses_the_tab_sampling(self):
-        from h3_ui.application import drama3_handlers
+        from h3_ui.application import soundstage_handlers
         from h3_app.drama3 import voice_design as drama3_voice_design
         from h3_app.generation.results import GenerationUpdate
         seen = {}
@@ -471,11 +471,11 @@ class CastSlotTests(unittest.TestCase):
             seen.update(description=description, text=text, request=request)
             yield GenerationUpdate(None, "Generating")
             yield GenerationUpdate("voice.wav", "Hello.")
-        with patch.object(drama3_handlers, "_runtime_config"), patch.object(drama3_handlers, "_generation_services"), \
+        with patch.object(soundstage_handlers, "_runtime_config"), patch.object(soundstage_handlers, "_generation_services"), \
                 patch("h3_models.resolve_hf_token", return_value=None), \
                 patch.object(voice_design, "generate_reference") as qwen, \
                 patch.object(drama3_voice_design, "generate_drama3_reference", side_effect=design):
-            updates = list(drama3_handlers.generate_drama3_voice(
+            updates = list(soundstage_handlers.generate_soundstage_voice(
                 "Warm", "Hello.", "Auto", "Drama 3", temperature=0.7, top_k=30, max_frames=4096))
         qwen.assert_not_called()
         self.assertEqual((seen["request"].temperature, seen["request"].top_k, seen["request"].max_frames),
@@ -485,8 +485,8 @@ class CastSlotTests(unittest.TestCase):
 
 
     def test_generate_all_fills_only_shown_upload_slots_with_a_brief_and_no_clip(self):
-        from h3_ui.application import drama3_handlers
-        from h3_ui.drama3.controls import UPLOAD_VOICE
+        from h3_ui.application import soundstage_handlers
+        from h3_ui.soundstage.controls import UPLOAD_VOICE
         calls = []
 
         def single(description, preview, language, *settings):
@@ -503,8 +503,8 @@ class CastSlotTests(unittest.TestCase):
         slots[2] = [UPLOAD_VOICE, True, "Deep", "Hey.", "Auto"]
         slots[3] = [UPLOAD_VOICE, False, "Broken", "Oops.", "Auto"]
         slots[5] = [UPLOAD_VOICE, False, "Hidden", "Not shown.", "Auto"]
-        with patch.object(drama3_handlers, "generate_drama3_voice", side_effect=single):
-            updates = list(drama3_handlers.generate_drama3_voices(*settings, 8, 4, True, *[v for slot in slots for v in slot]))
+        with patch.object(soundstage_handlers, "generate_soundstage_voice", side_effect=single):
+            updates = list(soundstage_handlers.generate_soundstage_voices(*settings, 8, 4, True, *[v for slot in slots for v in slot]))
         self.assertEqual([call[0] for call in calls], ["Warm", "Broken"])
         self.assertEqual(calls[0][2], settings)
         self.assertEqual(len(updates[-1]), 49)
@@ -517,11 +517,11 @@ class CastSlotTests(unittest.TestCase):
         self.assertIn("speaker 3", updates[-1][-1])
 
     def test_generate_all_with_drama3_sends_every_brief_in_one_batch_with_the_parallel_setting(self):
-        from h3_ui.application import drama3_handlers
+        from h3_ui.application import soundstage_handlers
         from h3_app.drama3 import voice_design as drama3_voice_design
         from h3_app.drama3.voice_design import DesignResult
         from h3_app.generation.results import GenerationUpdate
-        from h3_ui.drama3.controls import UPLOAD_VOICE
+        from h3_ui.soundstage.controls import UPLOAD_VOICE
         seen = {}
 
         def batch(briefs, request, *args, **kwargs):
@@ -533,11 +533,11 @@ class CastSlotTests(unittest.TestCase):
         slots = [[UPLOAD_VOICE, False, "", "", "Auto"] for _ in range(16)]
         slots[0] = [UPLOAD_VOICE, False, "Warm", "Hello.", "Auto"]
         slots[1] = [UPLOAD_VOICE, False, "Bright", "Hi there.", "Auto"]
-        with patch.object(drama3_handlers, "_runtime_config"), patch.object(drama3_handlers, "_generation_services"), \
+        with patch.object(soundstage_handlers, "_runtime_config"), patch.object(soundstage_handlers, "_generation_services"), \
                 patch("h3_models.resolve_hf_token", return_value=None), \
-                patch.object(drama3_handlers, "generate_drama3_voice") as single, \
+                patch.object(soundstage_handlers, "generate_soundstage_voice") as single, \
                 patch.object(drama3_voice_design, "generate_drama3_references", side_effect=batch):
-            updates = list(drama3_handlers.generate_drama3_voices(*settings, 6, 2, True, *[v for slot in slots for v in slot]))
+            updates = list(soundstage_handlers.generate_soundstage_voices(*settings, 6, 2, True, *[v for slot in slots for v in slot]))
         single.assert_not_called()
         self.assertEqual(seen["briefs"], {0: ("Warm", "Hello."), 1: ("Bright", "Hi there.")})
         self.assertEqual((seen["request"].parallel, seen["request"].top_k), (6, 30))

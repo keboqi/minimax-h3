@@ -14,9 +14,9 @@ from PIL import Image
 
 from h3_app.jobs import CURRENT_JOB, JOBS, Job, JobCoordinator
 from h3_app.generation.results import GenerationUpdate
-from h3_app.drama3.visuals import Shot
+from h3_app.soundstage.visuals import Shot
 from h3_app.errors import H3Error
-from h3_ui.drama3.visuals import illustrate_shots
+from h3_ui.soundstage.visuals import illustrate_shots
 
 
 class ApiImageSchedulingTests(unittest.TestCase):

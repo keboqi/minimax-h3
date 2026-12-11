@@ -19,8 +19,8 @@ import numpy as np
 import requests
 
 from h3_app import stable_audio
-from h3_app.drama3 import sounds as drama3_sounds
-from h3_app.drama3.results import CHARACTER_POSITIONS, DRAMA3_FAMILY, is_narrator, result_settings, script_fingerprint
+from h3_app.soundstage import sounds as soundstage_sounds
+from h3_app.soundstage.results import CHARACTER_POSITIONS, SOUNDSTAGE_FAMILY, is_narrator, result_settings, script_fingerprint
 from h3_app.errors import H3Error
 from h3_app.generation.results import GenerationUpdate, fresh_audio
 from h3_app.jobs import CURRENT_JOB, check_cancelled
@@ -395,7 +395,7 @@ def _resolve_sounds_for_tree(
             key = lookup_name.strip().casefold()
             if key in clip_by_key:
                 continue
-            preset = drama3_sounds.find_sound(lookup_name, runtime)
+            preset = soundstage_sounds.find_sound(lookup_name, runtime)
             if preset is not None and preset.audio.is_file():
                 clip_by_key[key] = preset.audio
 
@@ -1354,7 +1354,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     result.parent.mkdir(parents=True, exist_ok=True)
     audio.save_mp3(joined, rate, result)
     try:
-        from h3_app.drama3.results import lossless_master_path
+        from h3_app.soundstage.results import lossless_master_path
         master = lossless_master_path(result)
         master.parent.mkdir(parents=True, exist_ok=True)
         tmp_master = master.with_name(f".{uuid.uuid4().hex}.wav")
@@ -1364,7 +1364,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         pass
     failed = [take for take in ordered if take.check is not None and not take.check.ok]
     write_snapshot(result, {
-        "family": DRAMA3_FAMILY,
+        "family": SOUNDSTAGE_FAMILY,
         "settings": {
             "title": title,
             "backend": label,

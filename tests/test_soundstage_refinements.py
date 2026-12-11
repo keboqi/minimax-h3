@@ -21,37 +21,37 @@ from h3_app.audio.breeze_script import (
     adapt_drama3_lines_for_breeze,
 )
 from h3_app.audio.serving.omni_client import OmniBreezeServer
-from h3_app.drama3.results import lossless_master_for, lossless_master_path
+from h3_app.soundstage.results import lossless_master_for, lossless_master_path
 from h3_app.drama3.serving.alignment import align_takes
-from h3_app.drama3.visuals import EXPORT_RESOLUTIONS, video_size_for
+from h3_app.soundstage.visuals import EXPORT_RESOLUTIONS, video_size_for
 from h3_app.jobs import JOBS
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
-from h3_ui.drama3.page import install_soundstage_page
+from h3_ui.soundstage.page import install_soundstage_page
 
 
 class _FakeActions:
-    sync_drama3_script_sounds = None
+    sync_soundstage_script_sounds = None
 
-    def generate_drama3(self, *args, **kwargs):
+    def generate_soundstage(self, *args, **kwargs):
         yield None, "ok"
 
-    def remix_drama3(self, *args, **kwargs):
+    def remix_soundstage(self, *args, **kwargs):
         yield None, "ok"
 
-    def regenerate_drama3_line(self, *args, **kwargs):
+    def regenerate_soundstage_line(self, *args, **kwargs):
         yield None, "ok"
 
-    def repair_drama3_words(self, *args, **kwargs):
+    def repair_soundstage_words(self, *args, **kwargs):
         yield None, "ok"
 
-    def apply_drama3_writer_reply(self, reply_raw, before, speaker_mode, *slots, strict_source=False):
-        from h3_ui.drama3.controls import DRAMA3_VOICE_SLOTS, UPLOAD_VOICE
+    def apply_soundstage_writer_reply(self, reply_raw, before, speaker_mode, *slots, strict_source=False):
+        from h3_ui.soundstage.controls import SOUNDSTAGE_VOICE_SLOTS, UPLOAD_VOICE
 
         data = json.loads(reply_raw)
         script = data.get("script", "")
         speakers = data.get("speakers") or []
         details = []
-        for idx in range(DRAMA3_VOICE_SLOTS):
+        for idx in range(SOUNDSTAGE_VOICE_SLOTS):
             spk = speakers[idx] if idx < len(speakers) else {}
             details.extend([
                 spk.get("description", ""),
@@ -59,8 +59,8 @@ class _FakeActions:
                 spk.get("name", ""),
             ])
         shown = max(1, len(speakers))
-        vis = [None] * (DRAMA3_VOICE_SLOTS + 2)
-        presets = [UPLOAD_VOICE] * DRAMA3_VOICE_SLOTS
+        vis = [None] * (SOUNDSTAGE_VOICE_SLOTS + 2)
+        presets = [UPLOAD_VOICE] * SOUNDSTAGE_VOICE_SLOTS
         return [script, "Script ready.", *details, shown, *vis, *presets, data.get("title", "")]
 
 

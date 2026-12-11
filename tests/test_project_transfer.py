@@ -23,7 +23,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from h3_app.config import RuntimeConfig
-from h3_app.drama3 import sounds as drama3_sounds, speakers as drama3_speakers
+from h3_app.soundstage import sounds as soundstage_sounds, speakers as soundstage_speakers
 from h3_app.drama3.serving.takes import takes_root
 from h3_app.dubbing import projects as dubbing_projects, results as dub_results, session as dub_sessions
 from h3_app.errors import H3Error
@@ -47,8 +47,8 @@ from h3_app.provenance import read_snapshot, snapshot_path, write_snapshot
 from h3_app.remake.project import Projects as RemakeProjects
 from h3_app.storyboard import StoryboardService, model as sb_model
 from h3_app.workspace_store import WorkspaceStore
-from h3_ui.drama3 import visuals as drama3_visuals
-from h3_ui.drama3.controls import UPLOAD_SOUND, UPLOAD_VOICE
+from h3_ui.soundstage import visuals as soundstage_visuals
+from h3_ui.soundstage.controls import UPLOAD_SOUND, UPLOAD_VOICE
 from h3_ui.project_transfer import install_project_transfer_routes
 from h3_ui.storyboard.payload import board_payload
 
@@ -268,12 +268,12 @@ def test_soundstage_roundtrip_with_mix_presets_stills_and_takes(tmp_path: Path):
     with _using_workspace_env(src_runtime):
         voice_ref = tmp_path / "alice.wav"
         voice_ref.write_bytes(b"RIFF-alice")
-        saved_speaker = drama3_speakers.save_speaker(
+        saved_speaker = soundstage_speakers.save_speaker(
             "Alice", voice_ref, "Hello there.", src_runtime, "Warm alto", "StoryCast"
         )
         sound_ref = tmp_path / "thunder.wav"
         sound_ref.write_bytes(b"RIFF-thunder")
-        saved_sound = drama3_sounds.save_sound("Thunder", sound_ref, "Distant rumble", 4, src_runtime)
+        saved_sound = soundstage_sounds.save_sound("Thunder", sound_ref, "Distant rumble", 4, src_runtime)
 
         clips_dir = src_runtime.output_dir / "h3" / ".soundstage" / "clips"
         clips_dir.mkdir(parents=True, exist_ok=True)
@@ -296,13 +296,13 @@ def test_soundstage_roundtrip_with_mix_presets_stills_and_takes(tmp_path: Path):
                 },
             },
         )
-        drama3_visuals.write_plan(mix_path, "Editorial ink", 6, {"shots": [{"beat": "Opening"}], "script_cues": []})
-        stills_folder = drama3_visuals.stills_dir(mix_path, src_runtime.output_dir)
+        soundstage_visuals.write_plan(mix_path, "Editorial ink", 6, {"shots": [{"beat": "Opening"}], "script_cues": []})
+        stills_folder = soundstage_visuals.stills_dir(mix_path, src_runtime.output_dir)
         stills_folder.mkdir(parents=True, exist_ok=True)
         (stills_folder / "shot1.jpg").write_bytes(b"jpeg-bytes")
         (stills_folder / ".effect-masks").mkdir(parents=True, exist_ok=True)
         (stills_folder / ".effect-masks" / "mask1.png").write_bytes(b"mask-bytes")
-        (stills_folder / drama3_visuals.STILLS_RECORD).write_text(
+        (stills_folder / soundstage_visuals.STILLS_RECORD).write_text(
             json.dumps({"revision": "rev1", "source": mix_path.name, "shots": [{"image": "shot1.jpg"}]}),
             encoding="utf-8",
         )
@@ -335,7 +335,7 @@ def test_soundstage_roundtrip_with_mix_presets_stills_and_takes(tmp_path: Path):
     with _using_workspace_env(dst_runtime):
         existing_voice = tmp_path / "existing_alice.wav"
         existing_voice.write_bytes(b"EXISTING-DO-NOT-OVERWRITE")
-        drama3_speakers.save_speaker(
+        soundstage_speakers.save_speaker(
             "Alice", existing_voice, "Keep me.", dst_runtime, "Existing local voice", "StoryCast"
         )
         result = import_project_archive(archive, store=dst_store, runtime=dst_runtime, conflict="rename")
@@ -348,17 +348,17 @@ def test_soundstage_roundtrip_with_mix_presets_stills_and_takes(tmp_path: Path):
         dst_mix = Path(loaded_result)
         assert dst_mix.is_file() and dst_mix.read_bytes() == b"mix-mp3-bytes"
         assert snapshot_path(dst_mix).is_file()
-        assert drama3_visuals.read_plan(dst_mix)["style"] == "Editorial ink"
-        dst_stills = drama3_visuals.read_stills(dst_mix, dst_runtime.output_dir)
+        assert soundstage_visuals.read_plan(dst_mix)["style"] == "Editorial ink"
+        dst_stills = soundstage_visuals.read_stills(dst_mix, dst_runtime.output_dir)
         assert dst_stills is not None and dst_stills["shots"][0]["image"] == "shot1.jpg"
         assert (
-            drama3_visuals.stills_dir(dst_mix, dst_runtime.output_dir) / ".effect-masks" / "mask1.png"
+            soundstage_visuals.stills_dir(dst_mix, dst_runtime.output_dir) / ".effect-masks" / "mask1.png"
         ).read_bytes() == b"mask-bytes"
         assert (takes_root(dst_runtime) / f"{take_key}.wav").read_bytes() == b"take-wav-bytes"
         assert (dst_runtime.output_dir / "h3" / ".soundstage" / "clips" / "slot0.wav").read_bytes() == b"slot0-audio"
         assert (dst_runtime.output_dir / "h3" / ".soundstage" / "clips" / "bgm.mp3").read_bytes() == b"bgm-audio"
-        assert drama3_sounds.find_sound("Thunder", dst_runtime).audio.read_bytes() == b"RIFF-thunder"
-        assert drama3_speakers.load_speaker(saved_speaker.key, dst_runtime).audio.read_bytes() == b"EXISTING-DO-NOT-OVERWRITE"
+        assert soundstage_sounds.find_sound("Thunder", dst_runtime).audio.read_bytes() == b"RIFF-thunder"
+        assert soundstage_speakers.load_speaker(saved_speaker.key, dst_runtime).audio.read_bytes() == b"EXISTING-DO-NOT-OVERWRITE"
         audio_records, audio_total = dst_store.catalog_page(
             kind="Audio", roots=(dst_runtime.output_dir, dst_runtime.outputs_dir)
         )
@@ -376,11 +376,11 @@ def test_soundstage_draft_plan_and_conflict_modes(tmp_path: Path):
             hashlib.sha256(b"Story").hexdigest() + ".wav"
         )
         plan_audio.parent.mkdir(parents=True, exist_ok=True)
-        drama3_visuals.write_plan(plan_audio, "Clean line", 4, {"shots": [{"beat": "Draft shot"}], "script_cues": []})
-        plan_stills = drama3_visuals.stills_dir(plan_audio, src_runtime.output_dir)
+        soundstage_visuals.write_plan(plan_audio, "Clean line", 4, {"shots": [{"beat": "Draft shot"}], "script_cues": []})
+        plan_stills = soundstage_visuals.stills_dir(plan_audio, src_runtime.output_dir)
         plan_stills.mkdir(parents=True, exist_ok=True)
         (plan_stills / "draft.jpg").write_bytes(b"draft-still")
-        (plan_stills / drama3_visuals.STILLS_RECORD).write_text(
+        (plan_stills / soundstage_visuals.STILLS_RECORD).write_text(
             json.dumps({"revision": "r1", "source": plan_audio.name, "shots": [{"image": "draft.jpg"}]}),
             encoding="utf-8",
         )
@@ -406,8 +406,8 @@ def test_soundstage_draft_plan_and_conflict_modes(tmp_path: Path):
         renamed_plan_audio = dst_runtime.output_dir / ".soundstage" / "plans" / (
             hashlib.sha256(b"Story (imported)").hexdigest() + ".wav"
         )
-        assert drama3_visuals.read_plan(renamed_plan_audio)["style"] == "Clean line"
-        assert drama3_visuals.read_stills(renamed_plan_audio, dst_runtime.output_dir) is not None
+        assert soundstage_visuals.read_plan(renamed_plan_audio)["style"] == "Clean line"
+        assert soundstage_visuals.read_stills(renamed_plan_audio, dst_runtime.output_dir) is not None
 
         overwritten = import_project_archive(archive, store=dst_store, runtime=dst_runtime, conflict="overwrite")
         assert overwritten["status"] == "overwritten"
@@ -509,7 +509,7 @@ def test_dubbing_roundtrip_and_rename_conflict(tmp_path: Path):
         source_video.write_bytes(b"source-mp4")
         speaker_wav = tmp_path / "ref.wav"
         speaker_wav.write_bytes(b"speaker-wav")
-        speaker = drama3_speakers.save_speaker("Host", speaker_wav, "Welcome", src_runtime)
+        speaker = soundstage_speakers.save_speaker("Host", speaker_wav, "Welcome", src_runtime)
 
         session = dub_sessions.create(src_runtime, source_video, video=True)
         dub_out_dir = src_runtime.outputs_dir / "dubbing"
@@ -569,7 +569,7 @@ def test_dubbing_roundtrip_and_rename_conflict(tmp_path: Path):
         loaded_data, loaded_session = dubbing_projects.load(dst_runtime, "Trailer Dub")
         assert loaded_session.id != session.id
         assert loaded_session.path("source").read_bytes() == b"source-mp4"
-        assert drama3_speakers.load_speaker(speaker.key, dst_runtime).audio.read_bytes() == b"speaker-wav"
+        assert soundstage_speakers.load_speaker(speaker.key, dst_runtime).audio.read_bytes() == b"speaker-wav"
         assert (takes_root(dst_runtime) / f"{take_key}.wav").read_bytes() == b"dub-take-wav"
         saved_result = dub_results.load_result(loaded_session.data["last_output"])
         assert saved_result is not None and saved_result.video.read_bytes() == b"dub-mp4"
@@ -866,8 +866,8 @@ def test_gradio_mounted_server_serves_transfer_routes_and_ui_callbacks(tmp_path:
 def test_soundstage_transfer_preserves_sam_segments_across_drama3_and_legacy_manifest_keys(tmp_path: Path):
     from PIL import Image
 
-    from h3_app.drama3.visuals import FPS, Shot
-    from h3_ui.drama3 import effect_regions, effects_pass
+    from h3_app.soundstage.visuals import FPS, Shot
+    from h3_ui.soundstage import effect_regions, effects_pass
 
     src_runtime, src_store = _make_workspace(tmp_path / "source")
     dst_runtime, dst_store = _make_workspace(tmp_path / "target")
@@ -882,9 +882,9 @@ def test_soundstage_transfer_preserves_sam_segments_across_drama3_and_legacy_man
             {"family": "Drama 3", "settings": {"title": "SAM Story", "duration": 4.0, "chunks": [], "sounds": []}},
         )
 
-        drama3_visuals.write_plan(
+        soundstage_visuals.write_plan(
             mix_path,
-            drama3_visuals.STYLE_PRESETS[drama3_visuals.DEFAULT_STYLE],
+            soundstage_visuals.STYLE_PRESETS[soundstage_visuals.DEFAULT_STYLE],
             1,
             {
                 "characters": {"elena": "Elena, a woman in a navy coat"},
@@ -905,9 +905,9 @@ def test_soundstage_transfer_preserves_sam_segments_across_drama3_and_legacy_man
         still_src = tmp_path / "shot1.png"
         Image.new("RGB", (64, 36), "teal").save(still_src)
         shots = [Shot(0, 4 * FPS, False, "Elena stands by the window.", "Window", id="shot_1")]
-        drama3_visuals.keep_stills(mix_path, src_runtime.output_dir, shots, [still_src], {}, total_frames=4 * FPS)
-        stills_folder = drama3_visuals.stills_dir(mix_path, src_runtime.output_dir)
-        image_name = drama3_visuals.read_stills(mix_path, src_runtime.output_dir)["shots"][0]["image"]
+        soundstage_visuals.keep_stills(mix_path, src_runtime.output_dir, shots, [still_src], {}, total_frames=4 * FPS)
+        stills_folder = soundstage_visuals.stills_dir(mix_path, src_runtime.output_dir)
+        image_name = soundstage_visuals.read_stills(mix_path, src_runtime.output_dir)["shots"][0]["image"]
 
         mask_dir = stills_folder / ".effect-masks"
         mask_dir.mkdir(parents=True, exist_ok=True)
@@ -961,7 +961,7 @@ def test_soundstage_transfer_preserves_sam_segments_across_drama3_and_legacy_man
         assert loaded_result is not None
         dst_mix = Path(loaded_result)
         assert dst_mix.is_file() and dst_mix.read_bytes() == b"drama3-mix-bytes"
-        dst_stills_dir = drama3_visuals.stills_dir(dst_mix, dst_runtime.output_dir)
+        dst_stills_dir = soundstage_visuals.stills_dir(dst_mix, dst_runtime.output_dir)
         assert (dst_stills_dir / ".effect-masks" / canonical_manifest_name).is_file()
 
         items = effects_pass.inventory(dst_mix, dst_runtime.output_dir, rows, subjects, loaded_payload)
@@ -980,7 +980,7 @@ def test_soundstage_transfer_preserves_sam_segments_across_drama3_and_legacy_man
         dst_drama3.mkdir(parents=True, exist_ok=True)
         (dst_drama3 / mix_path.name).write_bytes(b"existing-drama3-mix")
         dst_mix.unlink()
-        dst_stills = drama3_visuals.stills_dir(dst_mix, dst_runtime.output_dir)
+        dst_stills = soundstage_visuals.stills_dir(dst_mix, dst_runtime.output_dir)
         assert dst_stills.is_dir()
 
         renamed = import_project_archive(archive, store=dst_store, runtime=dst_runtime, conflict="rename")
@@ -999,11 +999,11 @@ def test_local_project_rename_and_delete_all_four_kinds(tmp_path: Path):
         store.save_soundstage_project("SS Two", {"text": "[Host] Two", "title": "Two"})
         old_plan_audio = _soundstage_plan_audio(runtime, "SS One")
         old_plan_audio.parent.mkdir(parents=True, exist_ok=True)
-        drama3_visuals.write_plan(old_plan_audio, "Editorial ink", 2, {"shots": [], "script_cues": []})
-        old_stills = drama3_visuals.stills_dir(old_plan_audio, runtime.output_dir)
+        soundstage_visuals.write_plan(old_plan_audio, "Editorial ink", 2, {"shots": [], "script_cues": []})
+        old_stills = soundstage_visuals.stills_dir(old_plan_audio, runtime.output_dir)
         old_stills.mkdir(parents=True, exist_ok=True)
         (old_stills / "shot1.jpg").write_bytes(b"jpg-bytes")
-        (old_stills / drama3_visuals.STILLS_RECORD).write_text(
+        (old_stills / soundstage_visuals.STILLS_RECORD).write_text(
             json.dumps({"revision": "rev1", "source": old_plan_audio.name, "shots": [{"image": "shot1.jpg"}]}),
             encoding="utf-8",
         )
@@ -1016,11 +1016,11 @@ def test_local_project_rename_and_delete_all_four_kinds(tmp_path: Path):
         ss_ren = rename_local_project("soundstage", "SS One", "SS Renamed", store=store, runtime=runtime)
         assert ss_ren["id"] == "SS Renamed"
         new_plan_audio = _soundstage_plan_audio(runtime, "SS Renamed")
-        assert drama3_visuals.plan_path(new_plan_audio).is_file()
-        assert not drama3_visuals.plan_path(old_plan_audio).exists()
+        assert soundstage_visuals.plan_path(new_plan_audio).is_file()
+        assert not soundstage_visuals.plan_path(old_plan_audio).exists()
         assert not old_stills.exists()
         stills_rec = json.loads(
-            (drama3_visuals.stills_dir(new_plan_audio, runtime.output_dir) / drama3_visuals.STILLS_RECORD).read_text(
+            (soundstage_visuals.stills_dir(new_plan_audio, runtime.output_dir) / soundstage_visuals.STILLS_RECORD).read_text(
                 encoding="utf-8"
             )
         )
@@ -1029,8 +1029,8 @@ def test_local_project_rename_and_delete_all_four_kinds(tmp_path: Path):
         delete_local_project("soundstage", "SS Renamed", store=store, runtime=runtime)
         with pytest.raises(ValueError):
             store.soundstage_project("SS Renamed")
-        assert not drama3_visuals.plan_path(new_plan_audio).exists()
-        assert not drama3_visuals.stills_dir(new_plan_audio, runtime.output_dir).exists()
+        assert not soundstage_visuals.plan_path(new_plan_audio).exists()
+        assert not soundstage_visuals.stills_dir(new_plan_audio, runtime.output_dir).exists()
 
         # 2. Storyboard
         board_service = StoryboardService(store, lambda: runtime)
@@ -1496,7 +1496,7 @@ def test_storyboard_references_cast_and_media_scenes_stay_done_after_transfer(tm
 
 
 def test_soundstage_clip_collision_isolation_illustrated_video_and_pre1980_mtime(tmp_path: Path):
-    from h3_ui.drama3.stage_video import ILLUSTRATED_FAMILY, latest_export
+    from h3_ui.soundstage.stage_video import ILLUSTRATED_FAMILY, latest_export
 
     src_runtime, src_store = _make_workspace(tmp_path / "source")
     dst_runtime, dst_store = _make_workspace(tmp_path / "target")
@@ -1906,11 +1906,11 @@ def test_workshop_to_gpu_studio_and_back_incremental_sync_all_four_kinds(tmp_pat
     ss_takes = takes_root(ws_runtime)
     ss_takes.mkdir(parents=True, exist_ok=True)
     (ss_takes / f"{take0_key}.wav").write_bytes(heavy_ss_take0)
-    ss_stills = drama3_visuals.stills_dir(ss_mix, ws_runtime.output_dir)
+    ss_stills = soundstage_visuals.stills_dir(ss_mix, ws_runtime.output_dir)
     ss_stills.mkdir(parents=True, exist_ok=True)
     (ss_stills / "shot1.jpg").write_bytes(heavy_ss_still1)
     (ss_stills / "obsolete_shot.jpg").write_bytes(b"remove-me-on-sync")
-    (ss_stills / drama3_visuals.STILLS_RECORD).write_text(
+    (ss_stills / soundstage_visuals.STILLS_RECORD).write_text(
         json.dumps(
             {
                 "revision": "r1",
@@ -2057,10 +2057,10 @@ def test_workshop_to_gpu_studio_and_back_incremental_sync_all_four_kinds(tmp_pat
                 "settings": {"title": "Big Drama", "chunks": [{"take": take0_key}, {"take": take1_key}]},
             },
         )
-        gpu_stills = drama3_visuals.stills_dir(gpu_mix, gpu_runtime.output_dir)
+        gpu_stills = soundstage_visuals.stills_dir(gpu_mix, gpu_runtime.output_dir)
         (gpu_stills / "obsolete_shot.jpg").unlink()
         (gpu_stills / "shot2.jpg").write_bytes(b"gpu-new-shot2-jpg")
-        (gpu_stills / drama3_visuals.STILLS_RECORD).write_text(
+        (gpu_stills / soundstage_visuals.STILLS_RECORD).write_text(
             json.dumps(
                 {
                     "revision": "r2",
@@ -2137,7 +2137,7 @@ def test_workshop_to_gpu_studio_and_back_incremental_sync_all_four_kinds(tmp_pat
         ws_ss_mix = Path(ws_ss_res)
         assert ws_ss_mix.read_bytes() == b"gpu-updated-mix-mp3"
         assert (takes_root(ws_runtime) / f"{take1_key}.wav").read_bytes() == b"gpu-new-take1-wav"
-        ws_ss_stills = drama3_visuals.stills_dir(ws_ss_mix, ws_runtime.output_dir)
+        ws_ss_stills = soundstage_visuals.stills_dir(ws_ss_mix, ws_runtime.output_dir)
         assert (ws_ss_stills / "shot1.jpg").read_bytes() == heavy_ss_still1
         assert (ws_ss_stills / "shot2.jpg").read_bytes() == b"gpu-new-shot2-jpg"
         assert not (ws_ss_stills / "obsolete_shot.jpg").exists()

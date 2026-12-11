@@ -16,11 +16,11 @@ import {
   preloadEffectDepths,
   resolveFocusDepthMeta,
   resolveShotFocusDepthMeta,
-} from "../h3_ui/drama3/page/effects.js";
-import {createEffectsPass, layersToSets, setsToLayers} from "../h3_ui/drama3/page/effects_pass.js";
-import {ATMO_IDS, LIGHT_IDS, is3dEmitterLayer, parseLightColor} from "../h3_ui/drama3/page/effects_webgpu.js";
-import {paintStage} from "../h3_ui/drama3/page/stage.js";
-import {createVideo} from "../h3_ui/drama3/page/video.js";
+} from "../h3_ui/soundstage/page/effects.js";
+import {createEffectsPass, layersToSets, setsToLayers} from "../h3_ui/soundstage/page/effects_pass.js";
+import {ATMO_IDS, LIGHT_IDS, is3dEmitterLayer, parseLightColor} from "../h3_ui/soundstage/page/effects_webgpu.js";
+import {paintStage} from "../h3_ui/soundstage/page/stage.js";
+import {createVideo} from "../h3_ui/soundstage/page/video.js";
 
 test("camera moves follow the displayed stills across an undrawn shot and a dissolve", (t) => {
   const globals = {window: {}, document: {querySelectorAll: () => []}, Image: class {}};
@@ -681,7 +681,7 @@ test("single-shot effects edit supports AI enhance direction, auto-segment contr
 
 test("video action bar reports accurate titles for effects enhancement runs and errors instead of Drawing stopped", async () => {
   const {readFileSync} = await import("node:fs");
-  const source = readFileSync(new URL("../h3_ui/drama3/page/video.js", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../h3_ui/soundstage/page/video.js", import.meta.url), "utf8");
   assert.ok(source.includes('enhance_effects: "Enhancing visual effects…"'));
   assert.ok(source.includes('enhance_effects: "Effects enhancement stopped"'));
   assert.ok(source.includes('segment_effects: "Segmentation stopped"'));
@@ -690,8 +690,8 @@ test("video action bar reports accurate titles for effects enhancement runs and 
 
 test("WebGPU dissolve avoids borrowing incoming depth for outgoing shot and preserves non-layered effects", async () => {
   const {readFileSync} = await import("node:fs");
-  const webgpu = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
-  const effects = readFileSync(new URL("../h3_ui/drama3/page/effects.js", import.meta.url), "utf8");
+  const webgpu = readFileSync(new URL("../h3_ui/soundstage/page/effects_webgpu.js", import.meta.url), "utf8");
+  const effects = readFileSync(new URL("../h3_ui/soundstage/page/effects.js", import.meta.url), "utf8");
   assert.ok(!webgpu.includes("scene?.backDepthImage ?? scene?.depthImage"));
   assert.ok(!webgpu.includes("scene.backDepthImage ?? scene.depthImage"));
   assert.ok(!webgpu.includes("scene?.backDepthMeta ?? scene?.depthMeta"));
@@ -724,9 +724,9 @@ test("effect sets round-trip custom anchors and separate differing anchors", () 
   assert.equal(flat[1].anchor, undefined);
 });
 
-test("stage_interact maps letterboxed coordinates, hit-tests SAM regions, and drives interactive focus/light modes", async () => {
+test("stage_interact maps letterboxed coordinates, hit-tests SAM regions, and drives 3D Look/Focus toggles and light mode", async () => {
   const {clientPointToImageUv, hitTestRegionsAt, formatDepthLabel, createStageInteractor} =
-    await import("../h3_ui/drama3/page/stage_interact.js");
+    await import("../h3_ui/soundstage/page/stage_interact.js");
 
   // 16:9 image inside a square 200x200 stage -> vertical letterboxing [0.21875..0.78125].
   const stageEl = {getBoundingClientRect: () => ({left: 0, top: 0, width: 200, height: 200})};
@@ -752,7 +752,6 @@ test("stage_interact maps letterboxed coordinates, hit-tests SAM regions, and dr
     regions,
   };
   let updates = 0;
-  let lastFocus = null;
   const listeners = new Map();
   const fakeStage = {
     getBoundingClientRect: () => ({left: 0, top: 0, width: 200, height: 100}),
@@ -763,7 +762,6 @@ test("stage_interact maps letterboxed coordinates, hit-tests SAM regions, and dr
     getShot: () => shot,
     getStill: () => ({naturalWidth: 200, naturalHeight: 100}),
     onUpdate: () => { updates += 1; },
-    onFocusChange: (f) => { lastFocus = f; },
   });
   interactor.bind(fakeStage);
   assert.equal(interactor.getMode(), "off");
@@ -776,23 +774,29 @@ test("stage_interact maps letterboxed coordinates, hit-tests SAM regions, and dr
   assert.equal(interactor.getParallax(), false);
   interactor.setMode("light");
   assert.equal(interactor.getMode(), "light");
-  assert.ok(interactor.pullFocusAt(60, 50));
-  assert.equal(lastFocus?.z, 1.8);
-  assert.equal(lastFocus?.region?.id, "fg");
-  assert.equal(interactor.getState(shot).focusTarget.z, 1.8);
-  // Switching to a different shot automatically clears manual focus.
-  assert.equal(interactor.getState({shot_id: "shot_2", url: "shot_2.jpg"}).focusTarget, null);
+  // Focus is an on/off toggle for depth/focus effects (default on); there is no click-to-focus on an item.
+  assert.equal(interactor.getFocus(), true);
+  assert.equal(interactor.getState(shot).focus, true);
+  interactor.setFocus(false);
+  assert.equal(interactor.getFocus(), false);
+  assert.equal(interactor.getState(shot).focus, false);
+  assert.equal(interactor.pullFocusAt, undefined);
+  assert.equal(interactor.setMode("focus"), undefined);
+  assert.equal(interactor.getMode(), "light");
   assert.ok(updates >= 1);
   interactor.unbind();
 
   const {readFileSync} = await import("node:fs");
-  const stageSrc = readFileSync(new URL("../h3_ui/drama3/page/stage.js", import.meta.url), "utf8");
-  const webgpuSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
-  const mixSrc = readFileSync(new URL("../h3_ui/drama3/page/mix.js", import.meta.url), "utf8");
+  const stageSrc = readFileSync(new URL("../h3_ui/soundstage/page/stage.js", import.meta.url), "utf8");
+  const webgpuSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_webgpu.js", import.meta.url), "utf8");
+  const mixSrc = readFileSync(new URL("../h3_ui/soundstage/page/mix.js", import.meta.url), "utf8");
   assert.ok(stageSrc.includes("interaction?.parallax === false"));
   assert.ok(stageSrc.includes("parallax_scale: 0"));
   assert.ok(webgpuSrc.includes("1440 / Math.max(1, stillSlot.width, stillSlot.height)"));
   assert.ok(mixSrc.includes('id: "stage-3d-look"'));
+  assert.ok(mixSrc.includes('id: "stage-focus"'));
+  assert.ok(stageSrc.includes("interaction?.focus !== false"));
+  assert.ok(stageSrc.includes("focusOff: !focusOn"));
 });
 
 test("camera moves deliver organic Steadicam arcs, handheld micro-roll, and rotational impact impulse", () => {
@@ -829,8 +833,8 @@ test("colorizeDepthRgba LUT maps endpoints and intermediate depths monotonically
 });
 
 test("WebGPU shader module exposes optimized parallax and normal sharing helpers", async () => {
-  const {WGSL, WGSL_PREP} = await import("../h3_ui/drama3/page/effects_shaders.js");
-  const {camMoves, pointerEngaged} = await import("../h3_ui/drama3/page/effects_webgpu.js");
+  const {WGSL, WGSL_PREP} = await import("../h3_ui/soundstage/page/effects_shaders.js");
+  const {camMoves, pointerEngaged} = await import("../h3_ui/soundstage/page/effects_webgpu.js");
   assert.ok(WGSL.includes("struct ParallaxSample"));
   assert.ok(WGSL.includes("struct ParallaxHit"));
   assert.ok(WGSL.includes("struct SurfaceInfo"));
@@ -868,7 +872,7 @@ test("WebGPU shader module exposes optimized parallax and normal sharing helpers
   assert.ok(WGSL_PREP.includes("fn fsBgSeed("));
   assert.ok(WGSL_PREP.includes("fn fsBgInpaint("));
   const {readFileSync} = await import("node:fs");
-  const webgpuSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
+  const webgpuSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_webgpu.js", import.meta.url), "utf8");
   assert.ok(webgpuSrc.includes("gpuCompositeHdrPipeline"));
   assert.ok(webgpuSrc.includes("gpuBakeNormalAoPipeline"));
   assert.ok(webgpuSrc.includes("parallaxMotionActive"));
@@ -883,10 +887,10 @@ test("WebGPU shader module exposes optimized parallax and normal sharing helpers
 
 test("stage, effects, and export pipeline forward SAM regions for full-frame scene segment occlusion", async () => {
   const {readFileSync} = await import("node:fs");
-  const stage = readFileSync(new URL("../h3_ui/drama3/page/stage.js", import.meta.url), "utf8");
-  const effects = readFileSync(new URL("../h3_ui/drama3/page/effects.js", import.meta.url), "utf8");
-  const webgpu = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
-  const exportHtml = readFileSync(new URL("../h3_ui/drama3/page/export_stage.html", import.meta.url), "utf8");
+  const stage = readFileSync(new URL("../h3_ui/soundstage/page/stage.js", import.meta.url), "utf8");
+  const effects = readFileSync(new URL("../h3_ui/soundstage/page/effects.js", import.meta.url), "utf8");
+  const webgpu = readFileSync(new URL("../h3_ui/soundstage/page/effects_webgpu.js", import.meta.url), "utf8");
+  const exportHtml = readFileSync(new URL("../h3_ui/soundstage/page/export_stage.html", import.meta.url), "utf8");
   assert.ok(stage.includes("regions: shot.regions || null"));
   assert.ok(stage.includes("backRegions: fading ? (background.regions || null) : null"));
   assert.ok(effects.includes("attachRegionAssets"));
@@ -937,7 +941,7 @@ test("dynamic 3D light colors, shader uniforms, Canvas 2D fallback, and effect s
   assert.ok(parsedHex && Math.abs(parsedHex[0] - 1) < 0.01 && Math.abs(parsedHex[1] - 0.502) < 0.01);
   assert.equal(parseLightColor("invalid_color"), null);
 
-  const {WGSL} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {WGSL} = await import("../h3_ui/soundstage/page/effects_shaders.js");
   assert.ok(WGSL.includes("fn evalLightDynamics("));
   assert.ok(WGSL.includes("lightColorParams: vec4f"));
   assert.ok(WGSL.includes("lightStyleParams: vec4f"));
@@ -1072,8 +1076,8 @@ test("single-region focus_regions locks focus, keeps depth/center alignment, gat
 
   // Verify probeWebGPU({ layers: true }), layerPassOps cleanup, and value-based sceneSegMemo caching.
   const {readFileSync} = await import("node:fs");
-  const effectsSrc = readFileSync(new URL("../h3_ui/drama3/page/effects.js", import.meta.url), "utf8");
-  const webgpuSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
+  const effectsSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects.js", import.meta.url), "utf8");
+  const webgpuSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_webgpu.js", import.meta.url), "utf8");
   assert.ok(effectsSrc.includes("probeWebGPU(repaintLast, { layers: true })"));
   assert.ok(webgpuSrc.includes("memo.invMin === invMin"));
   assert.ok(webgpuSrc.includes("l.focus_regions?.length"));
@@ -1081,9 +1085,9 @@ test("single-region focus_regions locks focus, keeps depth/center alignment, gat
 });
 
 test("WebGPU pipeline preserves highlights in linear light, jitters floor splashes, avoids 720p cap, and prompts respect baked lighting", async () => {
-  const {WGSL} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {WGSL} = await import("../h3_ui/soundstage/page/effects_shaders.js");
   const {readFileSync} = await import("node:fs");
-  const webgpuSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
+  const webgpuSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_webgpu.js", import.meta.url), "utf8");
   const batchPrompt = readFileSync(new URL("../prompts/prompt_soundstage_effects.txt", import.meta.url), "utf8");
   const shotPrompt = readFileSync(new URL("../prompts/prompt_soundstage_shot_effects.txt", import.meta.url), "utf8");
 
@@ -1104,9 +1108,9 @@ test("WebGPU pipeline preserves highlights in linear light, jitters floor splash
 });
 
 test("WebGPU permanent HDR, multi-scale bloom, crisp detail, and optimized host pipelines", async () => {
-  const {WGSL, WGSL_PREP} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {WGSL, WGSL_PREP} = await import("../h3_ui/soundstage/page/effects_shaders.js");
   const {readFileSync} = await import("node:fs");
-  const webgpuSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
+  const webgpuSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_webgpu.js", import.meta.url), "utf8");
 
   assert.ok(!WGSL.includes("qualityParams"));
   assert.ok(!WGSL.includes("BLOOM_TAPS4"));
@@ -1127,9 +1131,9 @@ test("WebGPU permanent HDR, multi-scale bloom, crisp detail, and optimized host 
 });
 
 test("2.5D simulation shaders expose smooth heightfield, advancing-cliff wedge, 63px deeper-only inpaint, VOGEL12, and moving-eye 3D speculars", async () => {
-  const {WGSL, WGSL_PREP} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {WGSL, WGSL_PREP} = await import("../h3_ui/soundstage/page/effects_shaders.js");
   const {readFileSync} = await import("node:fs");
-  const webgpuSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
+  const webgpuSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_webgpu.js", import.meta.url), "utf8");
 
   assert.ok(WGSL.includes("fn decodeNormInvDepthSmooth("));
   assert.ok(WGSL.includes("fn cameraEyePos3D("));
@@ -1146,7 +1150,7 @@ test("2.5D simulation shaders expose smooth heightfield, advancing-cliff wedge, 
 });
 
 test("stage_interact cushions letterbox margins smoothly and converges with zero overshoot via critically-damped spring", async (t) => {
-  const {clientPointToImageUv, createStageInteractor} = await import("../h3_ui/drama3/page/stage_interact.js");
+  const {clientPointToImageUv, createStageInteractor} = await import("../h3_ui/soundstage/page/stage_interact.js");
   const prevRaf = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
   const prevCaf = Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame");
   let rafQueue = [];
@@ -1213,8 +1217,8 @@ test("stage_interact cushions letterbox margins smoothly and converges with zero
 
 test("stage preserves explicit look_3d/dolly_focus parallax when manual 3D Look is Off, and Visual Effects editors toggle 3D Look", async (t) => {
   const {readFileSync} = await import("node:fs");
-  const stageSrc = readFileSync(new URL("../h3_ui/drama3/page/stage.js", import.meta.url), "utf8");
-  const pickerSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_picker.js", import.meta.url), "utf8");
+  const stageSrc = readFileSync(new URL("../h3_ui/soundstage/page/stage.js", import.meta.url), "utf8");
+  const pickerSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_picker.js", import.meta.url), "utf8");
   assert.ok(stageSrc.includes('explicit3dMove'));
   assert.ok(pickerSrc.includes('"3D Look: On" : "3D Look"'));
 
@@ -1282,8 +1286,8 @@ test("stage preserves explicit look_3d/dolly_focus parallax when manual 3D Look 
   assert.equal(lookBtnOn["aria-pressed"], "true");
 });
 
-test("focus switching trajectories eliminate round3 scale freezing, widen focus pull to C2 smootherstep, and damp interactive click-to-focus", async (t) => {
-  const {createStageInteractor} = await import("../h3_ui/drama3/page/stage_interact.js");
+test("focus switching trajectories eliminate round3 scale freezing, widen focus pull to C2 smootherstep", async (t) => {
+  const {createStageInteractor} = await import("../h3_ui/soundstage/page/stage_interact.js");
 
   // 1) Sub-micron round6 camera motion: 0 frozen scale frames across a 90-frame dolly_focus shot.
   const scales = [];
@@ -1314,68 +1318,14 @@ test("focus switching trajectories eliminate round3 scale freezing, widen focus 
   }
   const activeSteps = invFocus.slice(1).filter((v, idx) => Math.abs(v - invFocus[idx]) > 1e-4).length;
   assert.ok(activeSteps / 89 > 0.65, `expected smooth focus glide across >65% of shot, got ${activeSteps}/89`);
-
-  // 3) Interactive click-to-focus uses critically-damped 2nd-order diopter spring (gentle frame-1 ramp, zero overshoot).
-  const prevRaf = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
-  const prevCaf = Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame");
-  let rafQueue = [];
-  Object.defineProperty(globalThis, "requestAnimationFrame", {
-    value: (cb) => { rafQueue.push(cb); return rafQueue.length; },
-    configurable: true,
-  });
-  Object.defineProperty(globalThis, "cancelAnimationFrame", {
-    value: () => { rafQueue = []; },
-    configurable: true,
-  });
-  t.after(() => {
-    prevRaf ? Object.defineProperty(globalThis, "requestAnimationFrame", prevRaf) : delete globalThis.requestAnimationFrame;
-    prevCaf ? Object.defineProperty(globalThis, "cancelAnimationFrame", prevCaf) : delete globalThis.cancelAnimationFrame;
-  });
-
-  const fakeStage = {
-    getBoundingClientRect: () => ({left: 0, top: 0, width: 200, height: 100}),
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const shot = {
-    shot_id: "shot_focus", url: "shot_focus.jpg",
-    depth_meta: {subject_z: 1.8},
-    regions: [{id: "bg", label: "background person", depth_m: 8.0, box: [0.5, 0.0, 1.0, 1.0]}],
-  };
-  const interactor = createStageInteractor({
-    getShot: () => shot,
-    getStill: () => ({naturalWidth: 200, naturalHeight: 100}),
-  });
-  interactor.bind(fakeStage);
-  assert.ok(interactor.pullFocusAt(150, 50));
-
-  let now = 1000;
-  const invStart = 1 / 1.8;
-  const invTarget = 1 / 8.0;
-  let prevInv = invStart;
-  const stepDeltas = [];
-  for (let step = 0; step < 60 && rafQueue.length; step++) {
-    const fn = rafQueue.shift();
-    now += 16;
-    fn(now);
-    const fz = interactor.getState(shot).focusZ;
-    const curInv = 1 / fz;
-    assert.ok(curInv <= prevInv + 1e-6, `diopter spring should move monotonically toward far target: ${curInv} vs ${prevInv}`);
-    assert.ok(curInv >= invTarget - 1e-5, `critically-damped diopter spring must never overshoot 8.0m: focusZ=${fz}`);
-    stepDeltas.push(prevInv - curInv);
-    prevInv = curInv;
-  }
-  assert.ok(stepDeltas[1] > stepDeltas[0], `2nd-order spring must ease in smoothly on frame 1 (${stepDeltas[0]} < ${stepDeltas[1]})`);
-  assert.ok(Math.abs(interactor.getState(shot).focusZ - 8.0) < 0.02, `expected convergence to 8.0m, got ${interactor.getState(shot).focusZ}`);
-  interactor.unbind();
 });
 
 test("WebGPU optical DoF exposes VOGEL16, near-field CoC dilation, layer defocus coherence, and suppresses redundant CSS blur", async () => {
-  const {WGSL} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {WGSL} = await import("../h3_ui/soundstage/page/effects_shaders.js");
   const {readFileSync} = await import("node:fs");
-  const stageSrc = readFileSync(new URL("../h3_ui/drama3/page/stage.js", import.meta.url), "utf8");
-  const passSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_pass.js", import.meta.url), "utf8");
-  const pickerSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_picker.js", import.meta.url), "utf8");
+  const stageSrc = readFileSync(new URL("../h3_ui/soundstage/page/stage.js", import.meta.url), "utf8");
+  const passSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_pass.js", import.meta.url), "utf8");
+  const pickerSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_picker.js", import.meta.url), "utf8");
 
   assert.ok(WGSL.includes("const VOGEL16"));
   assert.ok(WGSL.includes("fn opticalCocCurve("));
@@ -1407,9 +1357,9 @@ test("WebGPU optical DoF exposes VOGEL16, near-field CoC dilation, layer defocus
 });
 
 test("MoGe-2 normal visualization, alpha-weighted fsBakeNormalAo fallback, and Show normals toggles work across pass and picker", async (t) => {
-  const {colorizeNormalRgba} = await import("../h3_ui/drama3/page/effects.js");
-  const {WGSL_PREP} = await import("../h3_ui/drama3/page/effects_shaders.js");
-  const {openEffectsPicker} = await import("../h3_ui/drama3/page/effects_picker.js");
+  const {colorizeNormalRgba} = await import("../h3_ui/soundstage/page/effects.js");
+  const {WGSL_PREP} = await import("../h3_ui/soundstage/page/effects_shaders.js");
+  const {openEffectsPicker} = await import("../h3_ui/soundstage/page/effects_picker.js");
 
   // 1) colorizeNormalRgba converts OpenCV (+Y down, B=-nz) to human-readable (+Y up, periwinkle +Z) while preserving A=0.
   const px = new Uint8ClampedArray([
@@ -1490,14 +1440,14 @@ test("Phase 1-5: orthogonal impact_shake, unified layer aliases, bloom fast-skip
     PRESET_ALIASES,
     canonicalizeEffectLayer,
     normalizeEffectLayers,
-  } = await import("../h3_ui/drama3/page/effects.js");
+  } = await import("../h3_ui/soundstage/page/effects.js");
   const {
     TRANSITION_MODE_IDS,
     presetBloomStrength,
     resolveLayersBloomStrength,
-  } = await import("../h3_ui/drama3/page/effects_webgpu.js");
-  const {WGSL, WGSL_PREP} = await import("../h3_ui/drama3/page/effects_shaders.js");
-  const {openEffectsPicker} = await import("../h3_ui/drama3/page/effects_picker.js");
+  } = await import("../h3_ui/soundstage/page/effects_webgpu.js");
+  const {WGSL, WGSL_PREP} = await import("../h3_ui/soundstage/page/effects_shaders.js");
+  const {openEffectsPicker} = await import("../h3_ui/soundstage/page/effects_picker.js");
 
   // 1) WGSL & WGSL_PREP brace/paren structural balance + new shader branches
   for (const [label, code] of [["WGSL", WGSL], ["WGSL_PREP", WGSL_PREP]]) {
@@ -1658,8 +1608,8 @@ test("manual 3D light supports type and strength controls with gentler default",
     CURSOR_LIGHT_TYPES,
     DEFAULT_CURSOR_LIGHT_STRENGTH,
     createStageInteractor,
-  } = await import("../h3_ui/drama3/page/stage_interact.js");
-  const {WGSL} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  } = await import("../h3_ui/soundstage/page/stage_interact.js");
+  const {WGSL} = await import("../h3_ui/soundstage/page/effects_shaders.js");
 
   assert.equal(DEFAULT_CURSOR_LIGHT_STRENGTH, 0.55);
   assert.deepEqual(CURSOR_LIGHT_TYPES.map((t) => t.id), ["point", "sun", "moon", "spot", "fire"]);
@@ -1724,9 +1674,9 @@ test("manual 3D light supports type and strength controls with gentler default",
 });
 
 test("emit mode, light_type, indoor/outdoor env_light, and anchor_z round-trip cleanly", async () => {
-  const {is3dEmitterLayer} = await import("../h3_ui/drama3/page/effects_webgpu.js");
-  const {layersToSets, setsToLayers} = await import("../h3_ui/drama3/page/effects_pass.js");
-  const {WGSL} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {is3dEmitterLayer} = await import("../h3_ui/soundstage/page/effects_webgpu.js");
+  const {layersToSets, setsToLayers} = await import("../h3_ui/soundstage/page/effects_pass.js");
+  const {WGSL} = await import("../h3_ui/soundstage/page/effects_shaders.js");
 
   // Explicit emit mode works on ANY segmented region (e.g. role: "object"), not just light_source.
   const objectRegions = [{id: "r1", label: "armillary sphere", role: "object"}];
@@ -1760,8 +1710,8 @@ test("emit mode, light_type, indoor/outdoor env_light, and anchor_z round-trip c
 });
 
 test("light_track and light_regions evaluate smooth 3D trajectories and round-trip through effects_pass", async () => {
-  const {evaluateLightTrack} = await import("../h3_ui/drama3/page/effects_webgpu.js");
-  const {layersToSets, setsToLayers} = await import("../h3_ui/drama3/page/effects_pass.js");
+  const {evaluateLightTrack} = await import("../h3_ui/soundstage/page/effects_webgpu.js");
+  const {layersToSets, setsToLayers} = await import("../h3_ui/soundstage/page/effects_pass.js");
 
   // 3-point 3D track: starts at p0, passes near p1 at midpoint, ends at p2, with diopter-linear Z.
   const pts = [[0.15, 0.30, 2.0], [0.50, 0.50, 4.0], [0.85, 0.30, 8.0]];

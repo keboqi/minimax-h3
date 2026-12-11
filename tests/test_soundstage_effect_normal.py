@@ -11,14 +11,14 @@ from unittest.mock import Mock
 import numpy as np
 from PIL import Image
 
-from h3_app.drama3 import visuals
+from h3_app.soundstage import visuals
 from h3_models import (
     DEFAULT_SOUNDSTAGE_NORMAL_MODEL,
     SOUNDSTAGE_MOGE2_NORMAL_MODEL,
     SOUNDSTAGE_NORMAL_MODEL_OFF,
 )
-from h3_ui.drama3 import effect_normal
-from h3_ui.drama3.effects_export import EffectScene
+from h3_ui.soundstage import effect_normal
+from h3_ui.soundstage.effects_export import EffectScene
 
 
 def _load_normal_encoder():

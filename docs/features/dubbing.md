@@ -158,7 +158,7 @@ each one changes only the prompt:
   prompt sets no speech rate or length limit.
 - **Mark Chinese readings** asks Gemini to add tone-number pinyin, such as
   `还{huan2}`, only to easily misread characters in Chinese text, in the same
-  format as [Soundstage's notes](drama3.md). Drama 3 receives the notes as phoneme
+  format as [Soundstage's notes](soundstage.md). Drama 3 receives the notes as phoneme
   tags. Review lines shows them so you can fix or delete them, and the subtitles,
   word timing and result player show only the characters. A malformed note in
   Gemini's reply is dropped and the line keeps its text.

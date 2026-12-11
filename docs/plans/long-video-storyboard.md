@@ -92,7 +92,7 @@ Deleting a storyboard deletes its takes and latents. Takes stay out of Media; ex
 
 ## UI
 
-New `h3_ui/storyboard/` package following the `h3_ui/drama3/` layout (`view.py`, `bindings.py`, `handlers.py`). Register it as a new Create task, placed before Soundstage:
+New `h3_ui/storyboard/` package following the `h3_ui/soundstage/` layout (`view.py`, `bindings.py`, `handlers.py`). Register it as a new Create task, placed before Soundstage:
 
 - `h3_app/capabilities.py`: add `"Storyboard"` to `TASKS` before `"TTS"`, and an `EngineCapability("storyboard", "Storyboard", ("Storyboard",), …)` before `drama3`.
 - `h3_ui/layout.py`: an engine tab with id `storyboard` before the Soundstage tab, and `FORMAT_FOR_TASK["Storyboard"] = "Video"`. The task label is already the plain name, so `TASK_LABELS` needs no entry.

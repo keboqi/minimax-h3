@@ -6,7 +6,7 @@ from unittest.mock import patch
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled
 from h3_ui.page_runs import Run, Runs
-from h3_ui.drama3.page_common import PageRun, run_job
+from h3_ui.soundstage.page_common import PageRun, run_job
 
 
 class SoundstageRunTests(unittest.TestCase):

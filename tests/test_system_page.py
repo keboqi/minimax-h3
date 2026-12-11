@@ -459,7 +459,7 @@ class SystemPageTests(unittest.TestCase):
 
         for rel in (
             "h3_ui/h3/page/app.js",
-            "h3_ui/drama3/page/script.js",
+            "h3_ui/soundstage/page/script.js",
             "h3_ui/dubbing/page/source.js",
             "h3_ui/storyboard/page/index.html",
         ):

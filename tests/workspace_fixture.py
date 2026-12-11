@@ -127,8 +127,8 @@ def fake_drama3_references(briefs, request, *args, **kwargs):
         yield DesignResult(key, fake_voice_clip(), preview)
 
 
-fake_drama3_voice.__signature__ = inspect.signature(app.drama3_handlers.generate_drama3_voice)
-app.drama3_handlers.generate_drama3_voice = fake_drama3_voice
+fake_drama3_voice.__signature__ = inspect.signature(app.soundstage_handlers.generate_soundstage_voice)
+app.soundstage_handlers.generate_soundstage_voice = fake_drama3_voice
 from h3_app.drama3 import voice_design as drama3_voice_design  # noqa: E402
 
 drama3_voice_design.generate_drama3_references = fake_drama3_references

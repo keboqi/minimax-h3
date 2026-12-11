@@ -67,7 +67,7 @@ PAGE_MODULES = (
     "h3_ui/remake_page.py",
     "h3_ui/avatar/page.py",
     "h3_ui/storyboard/page.py",
-    "h3_ui/drama3/page.py",
+    "h3_ui/soundstage/page.py",
     "h3_ui/dubbing/page.py",
 )
 SHARED_PAGE_NAMES = {"plain", "Run", "Runs", "guarded", "OwnerPageState", "private_page_root", "install_static_page"}

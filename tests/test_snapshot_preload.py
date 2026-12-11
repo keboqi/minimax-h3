@@ -95,20 +95,20 @@ class PreloaderTests(unittest.TestCase):
             snapshot_preload.preload_video(SimpleNamespace(generate=generate))
 
     def test_soundstage_requires_every_default_model(self):
-        handlers = SimpleNamespace(preload_drama3_models=Mock(return_value=iter(["Preload finished."])))
-        app = SimpleNamespace(drama3_handlers=handlers)
+        handlers = SimpleNamespace(preload_soundstage_models=Mock(return_value=iter(["Preload finished."])))
+        app = SimpleNamespace(soundstage_handlers=handlers)
         with patch("h3_app.audio_tools.loaded_models", return_value={"voice_design"}), \
                 patch.object(server, "server_ready", return_value=False):
             with self.assertRaisesRegex(RuntimeError, "did not load stable_audio, SGLang-Omni"):
                 snapshot_preload.preload_soundstage(app)
-        handlers.preload_drama3_models.assert_called_once_with(
+        handlers.preload_soundstage_models.assert_called_once_with(
             "Qwen3-TTS VoiceDesign", "Advanced (sound enhanced)")
 
     def test_soundstage_with_every_model_loaded(self):
-        handlers = SimpleNamespace(preload_drama3_models=Mock(return_value=iter(["Preload finished."])))
+        handlers = SimpleNamespace(preload_soundstage_models=Mock(return_value=iter(["Preload finished."])))
         with patch("h3_app.audio_tools.loaded_models", return_value={"voice_design", "stable_audio"}), \
                 patch.object(server, "server_ready", return_value=True):
-            snapshot_preload.preload_soundstage(SimpleNamespace(drama3_handlers=handlers))
+            snapshot_preload.preload_soundstage(SimpleNamespace(soundstage_handlers=handlers))
 
 
 if __name__ == "__main__":

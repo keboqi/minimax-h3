@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {createScriptView, matchReadySound, buildLineTakeMap} from "../h3_ui/drama3/page/scriptview.js";
+import {createScriptView, matchReadySound, buildLineTakeMap} from "../h3_ui/soundstage/page/scriptview.js";
 
 function makeNode(tag, attrs = {}, ...children) {
   const classes = new Set(String(attrs.class || "").split(/\s+/).filter(Boolean));

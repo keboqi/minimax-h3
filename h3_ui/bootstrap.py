@@ -285,7 +285,7 @@ def build_ui(
             H3ViewServices.from_bootstrap(catalog, services),
             advanced_root=app_views.generation_settings,
         )
-        engine_actions = services.drama3_actions
+        engine_actions = services.soundstage_actions
         engine_views = {}
         engine_handlers = {}
         for feature in FEATURES:
@@ -318,15 +318,15 @@ def build_ui(
         demo.h3_routes = (*getattr(demo, "h3_routes", ()),
                           partial(install_remake_page, handlers=engine_handlers["remake"], interrupt=services.interrupt))
         # Soundstage is its own page; the tab shows it and keeps the API endpoints.
-        from .drama3.tab import build_soundstage_tab
-        from .drama3.visuals import video_export as soundstage_video_export
+        from .soundstage.tab import build_soundstage_tab
+        from .soundstage.visuals import video_export as soundstage_video_export
 
-        build_soundstage_tab(app_views.drama3, engine_actions)
+        build_soundstage_tab(app_views.soundstage, engine_actions)
         # The Image page hands the export its settings; nothing is captured from Gradio.
         video_export = soundstage_video_export(image_controller, services.engine_deps)
         if services.soundstage_workspace is not None:
             from h3_app.drama3.serving.takes import takes_root
-            from .drama3.page import install_soundstage_page
+            from .soundstage.page import install_soundstage_page
 
             store, output_dir = services.soundstage_workspace
             demo.h3_routes = (*demo.h3_routes, partial(

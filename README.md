@@ -32,7 +32,7 @@ Ctrl/⌘+Enter generates with the visible engine.
 Mobile section links jump to compose, generate, preview, and settings.
 Create supports H3,
 LTX 2.5, Qwen Image 2.1, FLUX 3, MOSS-Image, Fibo 2.0, MiniMax Music 3, YuE2,
-[Soundstage](docs/features/drama3.md), the audio production workspace powered by Drama 3, and
+[Soundstage](docs/features/soundstage.md), the audio production workspace powered by Drama 3, and
 [Dubbing](docs/features/dubbing.md), which transcribes, translates (or keeps the language and fixes or rewrites lines) and re-voices a video
 with each speaker's cloned voice, with every line editable before dubbing. Prompt suggestions require
 acceptance. Media includes indexed search, shared tags/favorites, lineage,
@@ -194,7 +194,7 @@ backends; GPU inference and deployment are validated separately.
 - [Remake](docs/features/remake.md) for editing existing footage with Viggle Remake or Vidu S3-Editing
 - [Vidu S3 (Editing & Avatar)](docs/features/vidu-s3.md) for local single-GPU Vidu S3-Editing and Avatar Studio (Mini default, Pro optional)
 - [Storyboard](docs/features/storyboard.md) for long videos made of H3 scenes
-- [Soundstage](docs/features/drama3.md) and [Dubbing](docs/features/dubbing.md)
+- [Soundstage](docs/features/soundstage.md) and [Dubbing](docs/features/dubbing.md)
 - [Workspace operating guide](docs/workspace.md): storage, ownership, jobs and backups
 
 ## Requirements
@@ -365,7 +365,7 @@ Features in the Colab notebook:
 
 Compose dialogue, reuse a saved cast, and generate speech on SGLang-Omni
 (Linux). Auto can rewrite a draft, prepare voices and sounds, and render it.
-See the [Drama 3 guide](docs/features/drama3.md) for the workflow, speaker library,
+See the [Drama 3 guide](docs/features/soundstage.md) for the workflow, speaker library,
 backend configuration and deployment requirements.
 
 ## Deploy with Modal

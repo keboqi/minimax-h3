@@ -991,13 +991,13 @@ class UiContractTests(unittest.TestCase):
 
     def test_optional_engine_writers_voices_and_transcription_are_bound(self) -> None:
         api = self.demo.get_api_info()["named_endpoints"]
-        drama = [row["parameter_name"] for row in api["/generate_drama3"]["parameters"]]
+        drama = [row["parameter_name"] for row in api["/generate_soundstage"]["parameters"]]
         slots = [f"speaker_{n}_{field}" for n in range(16) for field in ("voice", "audio", "transcript")]
         sound_slots = [f"sound_{n}_{field}" for n in range(16) for field in ("preset", "audio", "name", "description", "duration")]
         self.assertEqual(drama, ["text", *slots, "temperature", "top_p", "top_k", "max_frames",
                                  "parallel", "retries", "script_mode", *sound_slots, "title",
                                  *[f"speaker_{n}_name" for n in range(16)], "word_timing"])
-        enhance = [row["parameter_name"] for row in api["/enhance_drama3_text"]["parameters"]]
+        enhance = [row["parameter_name"] for row in api["/enhance_soundstage_text"]["parameters"]]
         self.assertEqual(enhance[:8], ["text", "speaker_mode", "model", "temporary_api_key",
                                        "backend", "openai_api_key", "openai_model", "openai_base_url"])
         metadata = [f"speaker_{n}_{field}" for n in range(16)
@@ -1006,13 +1006,13 @@ class UiContractTests(unittest.TestCase):
         # The Writer workflow comes last, so existing positional callers keep working.
         self.assertEqual(enhance[8:], [*slots, *metadata, "shown_slots", "script_mode", "speaker_group",
                                        "writer_workflow", "max_batch_lines", "strict_source", "smart_budget_profile"])
-        voice = api["/generate_drama3_voice"]
+        voice = api["/generate_soundstage_voice"]
         self.assertEqual([row["parameter_name"] for row in voice["parameters"]],
                          ["description", "preview_text", "language", "engine",
                           "temperature", "top_p", "top_k", "max_frames"])
-        transcribe = api["/transcribe_drama3_voice"]
+        transcribe = api["/transcribe_soundstage_voice"]
         self.assertEqual([row["parameter_name"] for row in transcribe["parameters"]], ["audio", "model_choice"])
-        for name in ("/regenerate_drama3_line", "/remix_drama3", "/generate_drama3_sound", "/preload_drama3_models"):
+        for name in ("/regenerate_soundstage_line", "/remix_soundstage", "/generate_soundstage_sound", "/preload_soundstage_models"):
             self.assertIn(name, api)
         flux = [row["parameter_name"] for row in api["/enhance_flux3_prompt"]["parameters"]]
         self.assertEqual(flux, ["prompt", "reference_images", "width", "height", "model",
@@ -1037,10 +1037,10 @@ class UiContractTests(unittest.TestCase):
         self.assertEqual(self.components[moss["MOSS-Image preset"]]["props"]["value"], "Fast")
         self.assertEqual(self.components[moss["Turbo LoRA"]]["props"]["value"], "Lodestones DMD (8-step)")
         self.assertIn("Rewrite as", labels("enhance_moss_image_prompt"))
-        drama = labels("generate_drama3")
+        drama = labels("generate_soundstage")
         self.assertNotIn("drama_model", drama)
         self.assertNotIn("backend", drama)
-        self.assertIn("model_choice", labels("transcribe_drama3_voice"))
+        self.assertIn("model_choice", labels("transcribe_soundstage_voice"))
         from h3_ui.persistence import EXTRA_FIELDS
         self.assertIn("prompt_enhancer", EXTRA_FIELDS["qwen_image21"])
         self.assertIn("upsampler", EXTRA_FIELDS["flux3"])

@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 import logging
 
-from h3_app.drama3.results import result_settings
+from h3_app.soundstage.results import result_settings
 from h3_app.jobs import CURRENT_JOB, JobCancelled
 from . import audio, takes
 from .alignment import align_take

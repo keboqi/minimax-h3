@@ -98,13 +98,13 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
     @app.get(f"{ROUTE}/results.js", include_in_schema=False)
     def media_result_js():
         """The result views' scripts, as a module the page calls on each view it shows."""
-        from h3_ui.drama3.result_view import DRAMA3_SUBTITLES_JS
-        from h3_ui.drama3.stage_video import STAGE_VIDEO_JS
+        from h3_ui.soundstage.result_view import SOUNDSTAGE_SUBTITLES_JS
+        from h3_ui.soundstage.stage_video import STAGE_VIDEO_JS
         from h3_ui.dubbing.player import PLAYER_JS
         from h3_ui.player_fullscreen import BIND_FULLSCREEN_JS
 
         return Response(
-            f"export const followSubtitles = {DRAMA3_SUBTITLES_JS.strip()};\n"
+            f"export const followSubtitles = {SOUNDSTAGE_SUBTITLES_JS.strip()};\n"
             f"export {BIND_FULLSCREEN_JS.strip()}\n"
             f"export function bindPlayer(element) {{\n{PLAYER_JS}\n}}\n"
             f"export function bindStage(element) {{\n{STAGE_VIDEO_JS}\n}}\n",

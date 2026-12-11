@@ -59,10 +59,10 @@ def preload_soundstage(app) -> None:
     from h3_app import audio_tools
     from h3_app.drama3.serving import server
     from h3_app.drama3.voice_design import ENGINE_QWEN
-    from h3_app.prompt_writers.drama3 import DRAMA3_SCRIPT_ADVANCED
+    from h3_app.prompt_writers.soundstage import DRAMA3_SCRIPT_ADVANCED
 
     status = ""
-    for status in app.drama3_handlers.preload_drama3_models(ENGINE_QWEN, DRAMA3_SCRIPT_ADVANCED):
+    for status in app.soundstage_handlers.preload_soundstage_models(ENGINE_QWEN, DRAMA3_SCRIPT_ADVANCED):
         _log(status)
     # The preload leaves a model that did not load to its step; a snapshot must not.
     missing = sorted({"voice_design", "stable_audio"} - audio_tools.loaded_models())

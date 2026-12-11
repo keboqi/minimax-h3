@@ -36,7 +36,7 @@ class MediaResultViewTests(unittest.TestCase):
         self.assertEqual((dub, stage, switch), ("", "", False))
         self.assertIn(f'data-media="{RESULT_ID}"', soundstage)
         self.assertIn("Hello there.", soundstage)
-        self.assertIn("h3-drama3-stage-map", soundstage)
+        self.assertIn("h3-soundstage-stage-map", soundstage)
         self.assertIn("rain", soundstage)
 
     def test_illustrated_video_shows_with_its_mix_and_on_its_own(self):
@@ -167,7 +167,7 @@ class LibraryConsoleImportTests(unittest.TestCase):
                 "import h3_ui.result_views\n"
                 "h3_ui.result_views.result_view_values('missing.mp3')\n"
                 "print(sorted(name for name in sys.modules if name.startswith(('h3_app.dubbing.pipeline', "
-                "'h3_app.drama3.serving', 'h3_ui.drama3.view'))))")
+                "'h3_app.drama3.serving', 'h3_ui.soundstage.view'))))")
         completed = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(completed.stdout.strip(), "[]")

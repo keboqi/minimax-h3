@@ -94,7 +94,7 @@ class BootstrapServices:
     fbcache_preset_defaults: Callable
     generate_for_ui: Callable
     generate_with_ui_defaults: Callable
-    drama3_actions: Any
+    soundstage_actions: Any
     dubbing_actions: Any
     engine_deps: EngineDeps
     generation_readiness_state: Callable

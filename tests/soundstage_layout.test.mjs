@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bindTablist, createLayout, readPref, writePref} from "../h3_ui/drama3/page/layout.js";
+import {bindTablist, createLayout, readPref, writePref} from "../h3_ui/soundstage/page/layout.js";
 
 function makeElement(attrs = {}) {
   const listeners = new Map();

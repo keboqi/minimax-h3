@@ -38,7 +38,7 @@ def sounds_root(runtime: RuntimeConfig) -> Path:
         or getattr(runtime, "script_dir", Path("."))
     )
     base = Path(workspace) if workspace else Path(outputs_dir) / ".h3-workspace"
-    return base.resolve() / "drama3_sounds"
+    return base.resolve() / "soundstage_sounds"
 
 
 def normalize_sound_name(name: str) -> str:

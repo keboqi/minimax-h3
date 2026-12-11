@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
 
-from h3_ui.drama3 import effect_regions
+from h3_ui.soundstage import effect_regions
 
 
 class SoundStageEffectRegionsTests(unittest.TestCase):
@@ -170,8 +170,8 @@ class SoundStageEffectRegionsTests(unittest.TestCase):
             self.assertEqual(effect_regions.read_regions(root, "shot.jpg", labels), [])
 
     def test_rebind_stills_copies_matching_effect_masks(self):
-        from h3_app.drama3.visuals import FPS, Shot
-        from h3_ui.drama3 import visuals
+        from h3_app.soundstage.visuals import FPS, Shot
+        from h3_ui.soundstage import visuals
 
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -414,7 +414,7 @@ class SoundStageEffectRegionsTests(unittest.TestCase):
         self.assertEqual(char_desc["role"], "character")
 
     def test_emit_mode_light_type_and_anchor_z_validation(self):
-        from h3_app.drama3 import effect_enhancement
+        from h3_app.soundstage import effect_enhancement
         from h3_app.errors import H3Error
 
         stack = effect_enhancement.check_stack([
@@ -451,9 +451,9 @@ class SoundStageEffectRegionsTests(unittest.TestCase):
             effect_enhancement.check_stack([{"preset": "light_3d", "mode": "full_frame", "anchor_z": 0.01}], set())
 
     def test_light_track_and_light_regions_validation_and_payload(self):
-        from h3_app.drama3 import effect_enhancement
+        from h3_app.soundstage import effect_enhancement
         from h3_app.errors import H3Error
-        from h3_ui.drama3 import effects_pass
+        from h3_ui.soundstage import effects_pass
 
         stack = effect_enhancement.check_stack([
             {

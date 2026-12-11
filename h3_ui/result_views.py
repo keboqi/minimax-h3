@@ -13,12 +13,12 @@ from pathlib import Path
 
 import gradio as gr
 
-from h3_app.drama3.results import DRAMA3_FAMILY, result_settings
+from h3_app.soundstage.results import SOUNDSTAGE_FAMILY, result_settings
 from h3_app.dubbing.results import DUB_FAMILY, Player, load_player
 from h3_app.provenance import read_snapshot
-from h3_ui.drama3.result_view import DRAMA3_SUBTITLES_JS, subtitles_html
-from h3_ui.drama3.stage_video import ELEM_CLASS as STAGE_VIDEO_CLASS
-from h3_ui.drama3.stage_video import ILLUSTRATED_FAMILY, STAGE_VIDEO_JS, latest_export, stage_video_html
+from h3_ui.soundstage.result_view import SOUNDSTAGE_SUBTITLES_JS, subtitles_html
+from h3_ui.soundstage.stage_video import ELEM_CLASS as STAGE_VIDEO_CLASS
+from h3_ui.soundstage.stage_video import ILLUSTRATED_FAMILY, STAGE_VIDEO_JS, latest_export, stage_video_html
 from h3_ui.dubbing.player import ELEM_CLASS as PLAYER_CLASS, PLAYER_JS, player_html
 
 ELEM_CLASS = "h3-result-view"
@@ -26,7 +26,7 @@ ELEM_CLASS = "h3-result-view"
 
 def soundstage_panel() -> gr.HTML:
     """Hidden until a result with line timings is shown; the page loads its script."""
-    return gr.HTML("", visible=False, elem_classes=["h3-drama3-subtitle-panel", ELEM_CLASS])
+    return gr.HTML("", visible=False, elem_classes=["h3-soundstage-subtitle-panel", ELEM_CLASS])
 
 
 def dub_panel() -> gr.HTML:
@@ -35,7 +35,7 @@ def dub_panel() -> gr.HTML:
 
 def load_result_view_scripts(blocks: gr.Blocks) -> None:
     """Soundstage views follow their player, so the script must register media before any loads."""
-    blocks.load(None, js=DRAMA3_SUBTITLES_JS, api_name=False)
+    blocks.load(None, js=SOUNDSTAGE_SUBTITLES_JS, api_name=False)
 
 
 def panel_update(value: str):
@@ -71,7 +71,7 @@ def stage_panel() -> gr.HTML:
 def stage_mode_switch() -> gr.Radio:
     """Audio or Video for a Soundstage mix that has an illustrated video; hidden otherwise."""
     return gr.Radio(["Audio", "Video"], value="Audio", show_label=False, visible=False,
-                    elem_classes=["h3-drama3-result-mode"])
+                    elem_classes=["h3-soundstage-result-mode"])
 
 
 def result_view_values(selected) -> tuple[str, str, str, bool]:
@@ -84,7 +84,7 @@ def result_view_values(selected) -> tuple[str, str, str, bool]:
     snapshot = read_snapshot(path) if path else None
     family = (snapshot or {}).get("family")
     try:
-        if family == DRAMA3_FAMILY:
+        if family == SOUNDSTAGE_FAMILY:
             latest = latest_export(path)
             return (soundstage_html(path, snapshot.get("settings") or {}), "",
                     stage_video_html(latest), latest is not None)

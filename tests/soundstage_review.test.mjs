@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {createMix, lineTakes} from "../h3_ui/drama3/page/mix.js";
-import {interruptedRun} from "../h3_ui/drama3/page/transport.js";
-import {createProjects} from "../h3_ui/drama3/page/project.js";
-import {createLibrary} from "../h3_ui/drama3/page/library.js";
+import {createMix, lineTakes} from "../h3_ui/soundstage/page/mix.js";
+import {interruptedRun} from "../h3_ui/soundstage/page/transport.js";
+import {createProjects} from "../h3_ui/soundstage/page/project.js";
+import {createLibrary} from "../h3_ui/soundstage/page/library.js";
 
 test("overlapping dialogue selects only its own speaker's take", () => {
   const a = {key: "a", speaker: "A", text: "Opening", start: 0, end: 5};

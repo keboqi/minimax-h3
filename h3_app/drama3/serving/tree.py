@@ -10,7 +10,7 @@ from h3_app.workflows.drama3 import NAME_LINE
 
 from .rooms import SCENE_ROOMS, scene_room_name
 from .speaker_effects import extract_speaker_effects, has_speaker_effects, strip_speaker_effects
-from h3_app.drama3.sound_policy import (
+from h3_app.soundstage.sound_policy import (
     DURATION_CLASSES, LEAD_IN_RANGE, PERSPECTIVES, SOUND_ROLES, TAIL_RANGE, sound_perspective, gain_envelope,
 )
 

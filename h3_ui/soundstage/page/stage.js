@@ -1,0 +1,172 @@
+import {
+  cameraFrame,
+  cueElapsed,
+  effectCues,
+  lastAtOrBefore,
+  lightningCueElapsed,
+  paintEffects,
+  resolveShotFocusDepthMeta,
+} from "./effects.js";
+
+const EMPTY = Object.freeze([]);
+const startOf = (shot) => shot.start;
+
+export function stageLayers(onload) {
+  const back = document.createElement("img"), front = document.createElement("img");
+  back.id = "still-back";
+  front.id = "still-front";
+  for (const image of [back, front]) {
+    image.className = "still";
+    image.alt = "";
+    if (onload) image.addEventListener("load", onload);
+  }
+  const overlay = document.createElement("canvas");
+  overlay.id = overlay.className = "still-effects";
+  overlay.setAttribute("aria-hidden", "true");
+  return {back, front, overlay};
+}
+
+export function stageTimeline(shots, sounds) {
+  const cues = effectCues(shots, sounds);
+  return shots.map((shot, index) => ({...shot, cues: cues[index]}));
+}
+
+function paintCamera(image, shot, effects, time, suppressCssBlur = false) {
+  const elapsed = Math.max(0, Math.min(time, shot.end) - shot.start);
+  const progress = elapsed / Math.max(0.001, shot.end - shot.start);
+  const frame = cameraFrame(effects, progress, elapsed, cueElapsed(shot.cues.shake, time));
+  if (image.style.transform !== frame.css) image.style.transform = frame.css;
+  const cssFilter = suppressCssBlur ? "none" : frame.filter;
+  if (image.style.filter !== cssFilter && (image.style.filter || cssFilter !== "none")) image.style.filter = cssFilter;
+  return frame;
+}
+
+function withoutFocus(depthMeta) {
+  if (depthMeta.focus_z == null && !depthMeta.explicit_focus_pull) return depthMeta;
+  const {focus_z: _focusZ, explicit_focus_pull: _pull, ...rest} = depthMeta;
+  return rest;
+}
+
+function showStill(image, url) {
+  if (image.dataset.src === url) return false;
+  image.dataset.src = url;
+  image.src = url;
+  return true;
+}
+
+export function stageFrame(shots, time) {
+  const index = Math.max(0, lastAtOrBefore(shots, time, startOf));
+  const shot = shots[index];
+  const fading = index > 0 && shot.fade > 0 && time < shot.start + shot.fade;
+  const background = fading ? shots[index - 1] : shot;
+  return {index, shot, background, fading, time};
+}
+
+export function showStageStills({back, front}, {shot, background, fading}) {
+  const changed = [];
+  if (showStill(back, background.url)) changed.push(back);
+  if (fading && showStill(front, shot.url)) changed.push(front);
+  return changed;
+}
+
+export function paintStage({back, front, overlay}, {shot, background, fading, time}, enabled, showBackend, interaction = null) {
+  const elapsed = time - shot.start;
+  // Playback's Focus toggle: off drops authored focus pulls, rack focus and optical depth-of-field blur.
+  const focusOn = interaction?.focus !== false;
+  const fadeMix = fading ? Math.max(0, Math.min(1, elapsed / shot.fade)) : 1;
+  const transition = fading ? (shot.transition || "dissolve") : "cut";
+  const opacity = fading ? String(fadeMix) : "0";
+  if (front.style.opacity !== opacity) front.style.opacity = opacity;
+  const effects = enabled && elapsed >= 0 ? shot.effects : EMPTY;
+  const backEffects = enabled && fading ? background.effects : EMPTY;
+  const gpuPresenting = Boolean(overlay && overlay.style?.visibility === "hidden");
+  let backCam = paintCamera(back, background, fading ? backEffects : effects, time, gpuPresenting || !focusOn);
+  let cam = fading ? paintCamera(front, shot, effects, time, gpuPresenting || !focusOn) : backCam;
+  if (!focusOn) {
+    if (backCam.blur) backCam = {...backCam, blur: 0};
+    if (cam.blur) cam = {...cam, blur: 0};
+  }
+  if (enabled && fading && transition === "rack_dissolve") {
+    const outBlur = Math.max(backCam.blur || 0, Math.round(Math.pow(fadeMix, 1.35) * 920000) / 1000000);
+    const inBlur = Math.max(cam.blur || 0, Math.round(Math.pow(1 - fadeMix, 1.35) * 920000) / 1000000);
+    backCam = {...backCam, blur: outBlur};
+    cam = {...cam, blur: inBlur};
+    if (!gpuPresenting) {
+      back.style.filter = outBlur > 0 ? `blur(${Math.round(outBlur * 4500) / 1000}px)` : "none";
+      front.style.filter = inBlur > 0 ? `blur(${Math.round(inBlur * 4500) / 1000}px)` : "none";
+    }
+  } else if (enabled && fading && transition === "whip_pan" && !gpuPresenting) {
+    const dir = (shot.index & 1) ? 1 : -1;
+    const s = fadeMix * fadeMix * fadeMix * (fadeMix * (fadeMix * 6 - 15) + 10);
+    const vel = Math.sin(fadeMix * Math.PI);
+    back.style.transform = `translateX(${Math.round(dir * s * 72 * 100) / 100}%) scale(${backCam.scale || 1})`;
+    front.style.transform = `translateX(${Math.round(-dir * (1 - s) * 72 * 100) / 100}%) scale(${cam.scale || 1})`;
+    const whipFilter = vel > 0.05 ? `blur(${Math.round(vel * 10 * 100) / 100}px)` : "none";
+    back.style.filter = whipFilter;
+    front.style.filter = whipFilter;
+  }
+  if (overlay) {
+    const progress = Math.max(0, Math.min(1, elapsed / Math.max(0.001, shot.end - shot.start)));
+    const backElapsed = fading ? time - background.start : 0;
+    const backProgress = fading ? Math.max(0, Math.min(1, backElapsed / Math.max(0.001, background.end - background.start))) : 0;
+    let depthMeta = shot.depth_meta
+      ? (focusOn
+        ? resolveShotFocusDepthMeta(
+          shot.depth_meta,
+          enabled && elapsed >= 0 ? shot.effect_layers : null,
+          enabled && elapsed >= 0 ? shot.focus_cues : null,
+          progress,
+          elapsed,
+          effects,
+        )
+        : withoutFocus(shot.depth_meta))
+      : null;
+    const explicit3dMove = (list) => Boolean(list?.includes?.("look_3d") || list?.includes?.("dolly_focus"));
+    if (depthMeta && interaction?.parallax === false && !explicit3dMove(effects)) {
+      depthMeta = {...depthMeta, parallax_scale: 0};
+    }
+    let backDepthMeta = fading && background.depth_meta
+      ? (focusOn
+        ? resolveShotFocusDepthMeta(
+          background.depth_meta,
+          enabled ? background.effect_layers : null,
+          enabled ? background.focus_cues : null,
+          backProgress,
+          backElapsed,
+          backEffects,
+        )
+        : withoutFocus(background.depth_meta))
+      : null;
+    if (backDepthMeta && interaction?.parallax === false && !explicit3dMove(backEffects)) {
+      backDepthMeta = {...backDepthMeta, parallax_scale: 0};
+    }
+    const pointer = enabled ? (interaction?.pointer ?? null) : null;
+    const isOpticalTrans = fading && transition !== "cut" && transition !== "dissolve";
+    paintEffects(overlay, effects, elapsed, (backend) => {
+      showBackend?.(backend, Boolean(
+        effects.length || backEffects.length || depthMeta?.focus_z || backDepthMeta?.focus_z || pointer || isOpticalTrans
+      ));
+    }, {
+      shotIndex: shot.index, cam, stillBack: back, stillFront: front, fading, fadeMix, transition,
+      progress, backProgress,
+      cueElapsed: cueElapsed(shot.cues.flash, time),
+      lightningCueElapsed: lightningCueElapsed(shot.cues.lightning, time),
+      backEffects, backElapsed,
+      backCueElapsed: cueElapsed(background.cues.flash, time),
+      backLightningCueElapsed: fading ? lightningCueElapsed(background.cues.lightning, time) : -1,
+      backShotIndex: background.index, backCam,
+      layers: enabled && elapsed >= 0 ? shot.effect_layers : null,
+      backLayers: enabled && fading ? background.effect_layers : null,
+      regions: shot.regions || null,
+      backRegions: fading ? (background.regions || null) : null,
+      depthUrl: shot.depth_url || null,
+      depthMeta,
+      backDepthUrl: fading ? (background.depth_url || null) : null,
+      backDepthMeta,
+      normalUrl: shot.normal_url || null,
+      backNormalUrl: fading ? (background.normal_url || null) : null,
+      pointer,
+      focusOff: !focusOn,
+    });
+  }
+}

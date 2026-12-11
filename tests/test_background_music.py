@@ -28,7 +28,7 @@ from h3_app.jobs import JOBS
 from h3_app.podcast import post as podcast_post
 from h3_app.podcast import schema as podcast_schema
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
-from h3_ui.drama3.page import install_soundstage_page
+from h3_ui.soundstage.page import install_soundstage_page
 from h3_ui.podcast import PodcastPageServices, install_podcast_page
 
 
@@ -185,9 +185,9 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
         self.ss_output = self.root / "soundstage-out"
         self.ss_takes = self.root / "soundstage-takes"
         self.ss_actions = SimpleNamespace(
-            generate_drama3=lambda *a: iter(()),
-            remix_drama3=lambda *a: iter(()),
-            regenerate_drama3_line=lambda *a: iter(()),
+            generate_soundstage=lambda *a: iter(()),
+            remix_soundstage=lambda *a: iter(()),
+            regenerate_soundstage_line=lambda *a: iter(()),
         )
         install_soundstage_page(
             self.app,

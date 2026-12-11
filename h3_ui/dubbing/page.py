@@ -613,7 +613,7 @@ def install_dubbing_page(
             if not chosen_voice:
                 chosen_voice = pipeline.speaker_settings(loaded).get(names[int(speaker)], {}).get("voice", "")
             if chosen_voice:
-                from h3_app.drama3.speakers import load_speaker
+                from h3_app.soundstage.speakers import load_speaker
 
                 preset = load_speaker(chosen_voice, rt)
                 return file_response(str(preset.audio), cache="no-store")

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {createVideo} from "../h3_ui/drama3/page/video.js";
+import {createVideo} from "../h3_ui/soundstage/page/video.js";
 
 test("the video file button follows the current effects and reduced motion", (t) => {
   const oldWindow = globalThis.window;

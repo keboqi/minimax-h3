@@ -17,9 +17,9 @@ from PIL import ImageDraw
 from playwright.sync_api import expect, sync_playwright
 import uvicorn
 
-from h3_app.drama3.visuals import FPS, Shot, render_video
-from h3_ui.drama3 import effects_export
-from tests.test_drama3_page_video import API, NAME, PLAN, Drama3PageVideoTests
+from h3_app.soundstage.visuals import FPS, Shot, render_video
+from h3_ui.soundstage import effects_export
+from tests.test_soundstage_page_video import API, NAME, PLAN, SoundstagePageVideoTests
 
 
 def check_webgpu_composite(page):
@@ -698,7 +698,7 @@ def check_webgpu_depth_and_layers(page):
 
 
 def check_enhancement(page, fixture):
-    from h3_ui.drama3 import effect_regions, visuals
+    from h3_ui.soundstage import effect_regions, visuals
 
     fixture.runtime.script_dir = Path.cwd()
     video = fixture.project()["video"]
@@ -887,7 +887,7 @@ def check_enhancement(page, fixture):
 
 
 def run(*, webgpu=False):
-    fixture = Drama3PageVideoTests()
+    fixture = SoundstagePageVideoTests()
     fixture.setUp()
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))

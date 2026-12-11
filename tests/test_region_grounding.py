@@ -9,9 +9,9 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
 
-from h3_app.drama3 import region_grounding
+from h3_app.soundstage import region_grounding
 from h3_app.errors import H3Error
-from h3_ui.drama3 import effect_regions
+from h3_ui.soundstage import effect_regions
 
 
 class RegionGroundingTests(unittest.TestCase):
@@ -258,7 +258,7 @@ class RegionGroundingTests(unittest.TestCase):
             self.assertIn("14s", statuses[0])
 
     def test_effect_enhancement_generate_reply_retries_429_with_status(self):
-        from h3_app.drama3 import effect_enhancement
+        from h3_app.soundstage import effect_enhancement
 
         ok_reply = json.dumps({"revision": "rev-1", "shots": []})
         responses = [

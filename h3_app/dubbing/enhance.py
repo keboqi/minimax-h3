@@ -16,7 +16,7 @@ from h3_app.audio import breeze_script
 from h3_app.audio.breeze_tags import detect_speech_language, normalize_breeze_tags
 from h3_app.audio.phonemes import keep_valid_notes, strip_notes
 from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS
-from h3_app.drama3 import lint as drama_lint
+from h3_app.soundstage import lint as drama_lint
 from h3_app.drama3.phonemes import note_problems
 from h3_app.drama3.serving.speaker_effects import extract_speaker_effects
 from h3_app.errors import H3Error

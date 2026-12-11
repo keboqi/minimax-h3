@@ -6,7 +6,7 @@ from h3_app.public_url import launch_cloudflare, public_url_settings, start_grad
 from .prompt_controller import PromptController, PromptServices
 from .model_controller import ModelController, ModelServices
 from .dubbing.handlers import LIBRARY_LIMIT as DUBBING_LIBRARY_LIMIT, DubbingHandlers, DubbingServices
-from .drama3.handlers import Drama3Handlers, Drama3Services
+from .soundstage.handlers import SoundstageHandlers, SoundstageServices
 from .media_controller import MediaController, MediaServices
 
 from .h3.layout import (
@@ -960,7 +960,7 @@ def generate(
     )
 
 
-drama3_handlers = Drama3Handlers(Drama3Services(
+soundstage_handlers = SoundstageHandlers(SoundstageServices(
     # Late-bound so the application's runtime hooks stay patchable.
     runtime_config=lambda: _runtime_config(),
     stage_file=lambda *args: stage_file(*args),
@@ -1076,9 +1076,9 @@ def _storyboard_handlers():
     ))
 
 
-def _drama3_actions():
-    from h3_ui.drama3.bindings import Drama3Actions
-    return Drama3Actions.of(drama3_handlers, interrupt=interrupt)
+def _soundstage_actions():
+    from h3_ui.soundstage.bindings import SoundstageActions
+    return SoundstageActions.of(soundstage_handlers, interrupt=interrupt)
 
 
 def interrupt(request: gr.Request, family: str = "h3", job_id: str | None = None) -> str:
@@ -1184,7 +1184,7 @@ def build_ui(*, runtime: RuntimeConfig | None = None, store=None, build_models=N
             fbcache_preset_defaults=fbcache_preset_defaults,
             generate_for_ui=H3.generate_for_ui,
             generate_with_ui_defaults=H3.generate_with_ui_defaults,
-            drama3_actions=_drama3_actions(),
+            soundstage_actions=_soundstage_actions(),
             dubbing_actions=dubbing_actions,
             engine_deps=_engine_deps(),
             soundstage_workspace=(JOBS.store, active_runtime.output_dir),

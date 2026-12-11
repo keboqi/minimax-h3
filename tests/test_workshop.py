@@ -556,7 +556,7 @@ class ModelManagerTests(unittest.TestCase):
         from fastapi.testclient import TestClient
         from h3_app.jobs import JOBS
         from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
-        from h3_ui.drama3.workshop import build_soundstage_workshop
+        from h3_ui.soundstage.workshop import build_soundstage_workshop
         from h3_ui.media_console import media_runtime
 
         data = Path(self.temp.name)

@@ -432,7 +432,7 @@ def filter_pinned_requirements(
     return filtered, skipped
 
 
-DRAMA3_SGLANG_READY_MARKER = "h3-drama3-ready.txt"
+DRAMA3_SGLANG_READY_MARKER = "h3-soundstage-ready.txt"
 
 DRAMA3_SGLANG_SMOKE = (
     "import importlib.metadata as m, torch; "

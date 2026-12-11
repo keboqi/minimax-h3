@@ -5,9 +5,9 @@ import unittest
 from unittest import mock
 
 from h3_app import song_brief
-from h3_app.drama3 import gemma_checks
-from h3_app.drama3.guided.fidelity import accepted_repairs_note, validate_source_fidelity
-from h3_app.drama3.guided.schema import StageError, load_answer
+from h3_app.soundstage import gemma_checks
+from h3_app.soundstage.guided.fidelity import accepted_repairs_note, validate_source_fidelity
+from h3_app.soundstage.guided.schema import StageError, load_answer
 from h3_app.dubbing.segments import parse_translation_reply
 from h3_app.errors import H3Error
 from h3_app.llm import gemma, repair_json

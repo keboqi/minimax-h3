@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from weakref import WeakKeyDictionary
 
-from h3_app.drama3.results import planning_audio, resolve_result
+from h3_app.soundstage.results import planning_audio, resolve_result
 from h3_app.errors import H3Error
 from h3_app.formatting import format_bytes, plural
 
@@ -147,7 +147,7 @@ def _derive_legacy_dubbing_take_keys(
     existing_stems: set[str] | None,
 ) -> set[str]:
     """Derive active Drama 3 take keys for pre-aa76daa or imported sessions without starting servers."""
-    from h3_app.drama3.results import result_settings
+    from h3_app.soundstage.results import result_settings
     from h3_app.drama3.serving import generate as d3_generate, takes as take_store
     from h3_app.drama3.serving.speech import LineSpeaker
     from h3_app.audio.speakers import load_speaker
@@ -358,7 +358,7 @@ def _active_drama3_take_keys(
     existing_stems: set[str] | None = None,
 ) -> set[str]:
     """Return every Drama 3 take key still referenced by any Soundstage mix or Dubbing session."""
-    from h3_app.drama3.results import result_settings
+    from h3_app.soundstage.results import result_settings
     from h3_app.dubbing import projects as dubbing_projects, session as dub_sessions
 
     protected: set[str] = set()
@@ -458,7 +458,7 @@ def _prune_soundstage_stills(
     output_dir: Path,
 ) -> tuple[int, int]:
     """Delete unreferenced stills images, effect masks/depth caches, and superseded plan dirs."""
-    from h3_app.drama3 import visuals
+    from h3_app.soundstage import visuals
 
     removed_files = 0
     freed_bytes = 0
@@ -504,7 +504,7 @@ def _prune_soundstage_stills(
                 for region in (fix.get("regions") or {}).values()
                 if isinstance(region, dict) and isinstance(region.get("mask"), str)
             }
-            from h3_app.drama3.effect_cache import SIDECAR_FOLDERS
+            from h3_app.soundstage.effect_cache import SIDECAR_FOLDERS
 
             for sub_name in SIDECAR_FOLDERS:
                 sub = stills_folder / sub_name
@@ -539,7 +539,7 @@ def _prune_soundstage_stills(
 
 def _prune_soundstage_music_mixes(store, runtime) -> tuple[int, int]:
     """Delete cached background-music mixes not referenced by any Soundstage project."""
-    from h3_app.drama3.music_state import applied_music, desired_music, music_mix_id
+    from h3_app.soundstage.music_state import applied_music, desired_music, music_mix_id
 
     music_mixes_dir = Path(runtime.output_dir) / "h3" / ".soundstage" / "music-mixes"
     if not music_mixes_dir.is_dir() or music_mixes_dir.is_symlink():
@@ -600,7 +600,7 @@ def _clear_soundstage_history_takes(
 ) -> dict[str, Any]:
     if store is None:
         raise H3Error("Workspace store is unavailable.")
-    from h3_app.drama3.results import result_settings
+    from h3_app.soundstage.results import result_settings
 
     try:
         payload, result = store.soundstage_project(project_id)

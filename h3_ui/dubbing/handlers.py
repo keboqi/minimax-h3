@@ -662,10 +662,10 @@ class DubbingHandlers:
 
     def _voice_choices(self):
         """The original voice, then every saved Drama 3 speaker."""
-        from h3_app.audio import speakers as drama3_speakers
+        from h3_app.audio import speakers as soundstage_speakers
 
         choices = [("Cloned from the original", pipeline.ORIGINAL_VOICE)]
-        for entry in drama3_speakers.speaker_names(self._runtime()):
+        for entry in soundstage_speakers.speaker_names(self._runtime()):
             choices.append(entry if isinstance(entry, tuple) else (entry, entry))
         return choices
 

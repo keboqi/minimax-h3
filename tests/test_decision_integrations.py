@@ -18,8 +18,8 @@ from PIL import Image
 from h3_app import catalog, song_brief
 from h3_app.config import RuntimeConfig
 from h3_app.contracts import GENERATION_FIELDS
-from h3_app.drama3 import lint as drama3_lint
-from h3_app.drama3 import visual_decision
+from h3_app.soundstage import lint as soundstage_lint
+from h3_app.soundstage import visual_decision
 from h3_app.dubbing import lip_sync_match, review_checks, voices
 from h3_app.jobs import JOBS
 from h3_app.llm import decisions
@@ -445,7 +445,7 @@ class AvatarRemakeDrama3Tests(unittest.TestCase):
         directed_script = '<narrator>[sigh] First sentence.</narrator>\n<narrator>[softly] Second sentence.</narrator>'
         with patch.object(decisions, "key_or_none", return_value="k"), \
                 patch.object(decisions, "decide", return_value={"flat_or_undirected": {"type": "noul", "noul": 0.8}}):
-            self.assertTrue(drama3_lint.needs_direction_with_decision(directed_script, api_key="k"))
+            self.assertTrue(soundstage_lint.needs_direction_with_decision(directed_script, api_key="k"))
 
 
 class StudioRankingAndMediaRoutesTests(unittest.TestCase):

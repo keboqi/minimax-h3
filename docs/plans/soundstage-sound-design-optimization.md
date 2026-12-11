@@ -4,9 +4,9 @@ Date: 2026-11-01. Scope: scene-based sound and music design in Advanced mode, fo
 
 ## Implementation status (2026-11-01)
 
-Implemented: Phase 0, Phase 1, Phase 2 items 1–4, Phase 3, Phase 4, and Phase 6 items 1, 3 and 4. Tests are in `tests/test_drama3_sound_design.py`, and the user docs are in `docs/features/drama3.md` § Scene sound design.
+Implemented: Phase 0, Phase 1, Phase 2 items 1–4, Phase 3, Phase 4, and Phase 6 items 1, 3 and 4. Tests are in `tests/test_soundstage_sound_design.py`, and the user docs are in `docs/features/soundstage.md` § Scene sound design.
 
-- **Phase 0:** `h3_app/drama3/sound_report.py` builds the density report. Every Advanced rewrite appends its one-line summary to the writer status. Writer drop notes keep appearing in the existing status notes. The baseline numbers are not recorded yet, because they need real writer runs.
+- **Phase 0:** `h3_app/soundstage/sound_report.py` builds the density report. Every Advanced rewrite appends its one-line summary to the writer status. Writer drop notes keep appearing in the existing status notes. The baseline numbers are not recorded yet, because they need real writer runs.
 - **Phase 2 item 5 (during without a phrase):** only the prompt changed; it now requires a phrase for `during`. The compiler keeps its midpoint fallback rather than downgrading to `with`, because the fallback still lands inside the line.
 - **Phase 6 item 2:** implemented as a test that both prompts document the shared vocabulary (duration classes, roles, levels, transitions, `lead_in`/`tail`), not as prompt templating.
 
@@ -22,11 +22,11 @@ The prompts are well structured and the renderer is mature. The remaining gaps a
 
 | # | Problem | Evidence | Where |
 | --- | --- | --- | --- |
-| 1 | Too few effects compared with a human editor | About a dozen restraint clauses and almost no positive pressure; "a short scene usually needs zero to four"; the quiet-plan example is shown first; "do not invent actions" is read as "only explicitly narrated sounds" | `prompts/prompt_drama3_guided_sound.txt`, `prompts/prompt_drama3.txt` §Scene design |
-| 2 | Event cap truncates dense scenes | `event_budget = min(16, max(4, (lines + 3) // 4))` allows 5 events in a 20-line scene | `h3_app/drama3/guided/compile.py:220` |
+| 1 | Too few effects compared with a human editor | About a dozen restraint clauses and almost no positive pressure; "a short scene usually needs zero to four"; the quiet-plan example is shown first; "do not invent actions" is read as "only explicitly narrated sounds" | `prompts/prompt_soundstage_guided_sound.txt`, `prompts/prompt_soundstage.txt` §Scene design |
+| 2 | Event cap truncates dense scenes | `event_budget = min(16, max(4, (lines + 3) // 4))` allows 5 events in a 20-line scene | `h3_app/soundstage/guided/compile.py:220` |
 | 3 | Dialogue scenes often play dry | "room is null for ordinary conversations" and optional ambience; no room-tone concept | both sound prompts |
 | 4 | Guided has no level control | Fixed volumes: ambience 0.4, music 0.2, effect 1.0, stinger 0.4. A blizzard and a hushed chamber play at the same level | `compile.py:33` `SOUND_SETTINGS` |
-| 5 | Score has no story-wide identity | Sound batches run in parallel and cannot see each other; each one invents its own music | `drama3_guided.py:404` |
+| 5 | Score has no story-wide identity | Sound batches run in parallel and cannot see each other; each one invents its own music | `soundstage_guided.py:404` |
 | 6 | Every scene transition is identical | Fixed 0.8 s `SCENE_PAUSE`, 1 s bed tail and 0.8 s lead-in; no establishing moment or sound bridge | `compile.py:26`, `serving/audio.py:654-656` |
 | 7 | Durations are coarse | Guided effects default to 4 s; only accent/reaction/texture classes exist | `compile.py:33`, `sound_policy.py` |
 | 8 | Sound knowledge is duplicated and drifts | Vocabulary, ranges and rules are written separately in two prompts, in `compile.py` and in `sound_policy.py` | prompts, compile, sound_policy |
@@ -42,7 +42,7 @@ The prompts are well structured and the renderer is mature. The remaining gaps a
 
 ## Phase 0: Measurement first
 
-Add `sound_density_report(script) -> dict` beside `h3_app/drama3/lint.py`. It is pure text analysis of a compiled Advanced script and reports, per scene:
+Add `sound_density_report(script) -> dict` beside `h3_app/soundstage/lint.py`. It is pure text analysis of a compiled Advanced script and reports, per scene:
 - speech lines and events
 - events per line, and events per 100 spoken words (per 200 characters for CJK), because a long Chinese narrator line is not comparable to a short English reply
 - whether a bed or room is present
@@ -80,7 +80,7 @@ Code changes:
 - `compile.py` event budget: `min(32, max(6, (lines + 1) // 2))`. Move the constants into `sound_policy.py` first (Phase 6.1), as part of this phase.
 - Keep the one-comic-accent rule and `_drop_performed_sounds` unchanged.
 
-Tests: update the `tests/test_drama3_writer_guidance.py` assertions that pin prompt wording. Add a compile test where a 20-line scene keeps 10 events.
+Tests: update the `tests/test_soundstage_writer_guidance.py` assertions that pin prompt wording. Add a compile test where a 20-line scene keeps 10 events.
 
 Done when Phase 0 stats on the baseline stories show higher events per line in action and ordinary scenes, intimate scenes stay sparse, and no guardrail regressions appear in the notes (performed duplicates, invented crowds).
 
@@ -123,19 +123,19 @@ Done when a multi-batch run produces a shared music naming and instrumentation a
    - `bridge`: the previous scene's `tail` about 3 s, scene pause reduced to 0.3 s, and an optional transition-role sound placed at the boundary.
 3. **Single-pass.** Document `lead_in`/`tail` in the scene-design section and the transition example.
 
-Tests: `tests/test_drama3_mix_details.py` covers lead-in and tail lengths. A compile test covers each transition type. A tree round-trip test keeps the new attributes, and `tests/test_drama3_examples.py` still parses the updated Single-pass example.
+Tests: `tests/test_soundstage_mix_details.py` covers lead-in and tail lengths. A compile test covers each transition type. A tree round-trip test keeps the new attributes, and `tests/test_soundstage_examples.py` still parses the updated Single-pass example.
 
 Done when the opening scene gets an audible establishing bed before the first line, and a bridge transition carries the outgoing bed under the next scene's opening without a gap or click.
 
 ## Phase 5: Optional density setting
 
-A Sparse / Standard / Rich selector in Advanced mode, next to the script mode in `h3_ui/drama3/writer.py`. It is passed through `sound_context` as one instruction line that scales Phase 1's density table (about 0.5×, 1×, 1.5×) and the event budget. Standard is the default and behaves as Phase 1. This touches the UI layout, the snapshot preload contract and `tests/test_ui_contract.py`, so it is a separate change after Phases 1–4 prove out.
+A Sparse / Standard / Rich selector in Advanced mode, next to the script mode in `h3_ui/soundstage/writer.py`. It is passed through `sound_context` as one instruction line that scales Phase 1's density table (about 0.5×, 1×, 1.5×) and the event budget. Standard is the default and behaves as Phase 1. This touches the UI layout, the snapshot preload contract and `tests/test_ui_contract.py`, so it is a separate change after Phases 1–4 prove out.
 
 ## Phase 6: Refactor (problem 8)
 
 Do these alongside the phases above, not as one large refactor at the end.
 
-1. **One source of sound policy.** Move into `h3_app/drama3/sound_policy.py`:
+1. **One source of sound policy.** Move into `h3_app/soundstage/sound_policy.py`:
    - `SOUND_SETTINGS`, the level table, duration classes (with `event`) and the event-budget formula
    - transition presets
    - the scene-type density table

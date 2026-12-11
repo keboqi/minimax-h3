@@ -66,8 +66,8 @@ class PhonemeNoteTests(unittest.TestCase):
         self.assertIsNone(insert_cue("尉迟恭{yu4 chi2 gong1}", "[sad]"))
 
     def test_coverage_subtitles_and_direction_keep_the_characters(self):
-        from h3_app.drama3.lint import merge_direction, missing_source_phrases
-        from h3_ui.drama3.result_view import _CUE
+        from h3_app.soundstage.lint import merge_direction, missing_source_phrases
+        from h3_ui.soundstage.result_view import _CUE
 
         self.assertEqual(missing_source_phrases("他把书还给了老师。", "<|speaker:0|> 他把书还{huan2}给了老师。",
                                                 source_mode="preserve"), [])
@@ -84,7 +84,7 @@ class PhonemeNoteTests(unittest.TestCase):
             self.assertEqual((kept, taken, refused), (script, 0, 1), detached)
 
     def test_previews_and_writer_replies(self):
-        from h3_app.drama3.cast import parse_script_cast_and_sounds
+        from h3_app.soundstage.cast import parse_script_cast_and_sounds
 
         speaker = {"speaker_id": 0, "name": "narrator", "description": "A female voice: warm.",
                    "preview_text": "雨下了一整夜。"}
@@ -121,10 +121,10 @@ class PhonemeNoteTests(unittest.TestCase):
     def test_writer_prompt_asks_for_risky_readings_only(self):
         from pathlib import Path
 
-        prompt = (Path(__file__).resolve().parents[1] / "prompts" / "prompt_drama3.txt").read_text(encoding="utf-8")
+        prompt = (Path(__file__).resolve().parents[1] / "prompts" / "prompt_soundstage.txt").read_text(encoding="utf-8")
         self.assertIn("mark a reading only where it is easy to get wrong", prompt)
         self.assertIn("Do not mark ordinary words", prompt)
-        director = (Path(__file__).resolve().parents[1] / "prompts" / "prompt_drama3_direction.txt").read_text(
+        director = (Path(__file__).resolve().parents[1] / "prompts" / "prompt_soundstage_direction.txt").read_text(
             encoding="utf-8")
         self.assertIn("pinyin such as 还{huan2}", director)
         self.assertIn("Arpabet such as Siobhan{SH IH0 V AO1 N}", director)

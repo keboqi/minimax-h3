@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw
 
 from h3_app.errors import H3Error
 from h3_models import DEFAULT_SOUNDSTAGE_DEPTH_MODEL
-from h3_ui.drama3 import effect_depth, visuals
+from h3_ui.soundstage import effect_depth, visuals
 
 
 def _load_encoder():
@@ -154,7 +154,7 @@ class SoundStageEffectDepthTests(unittest.TestCase):
                 )
 
     def test_rebind_stills_preserves_depth_sidecars(self):
-        from h3_app.drama3.visuals import Shot
+        from h3_app.soundstage.visuals import Shot
 
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -280,7 +280,7 @@ class SoundStageEffectDepthTests(unittest.TestCase):
                 self.assertEqual(sky_px, effect_depth._SKY_VIS_RGB)
 
     def test_static_shot_index_skips_dissolves_and_active_effects(self):
-        from h3_ui.drama3.effects_export import _static_shot_index
+        from h3_ui.soundstage.effects_export import _static_shot_index
 
         timeline = [
             {"index": 0, "start": 0.0, "end": 2.0, "fade": 0.0, "effects": []},

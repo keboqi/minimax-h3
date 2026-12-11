@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-FULLSCREEN_SCRIPT = Path(__file__).parent / "drama3" / "page" / "fullscreen.js"
+FULLSCREEN_SCRIPT = Path(__file__).parent / "soundstage" / "page" / "fullscreen.js"
 BIND_FULLSCREEN_JS = FULLSCREEN_SCRIPT.read_text(encoding="utf-8").removeprefix("export ")
 FULLSCREEN_BUTTON = '<button type="button" data-fullscreen hidden>Fullscreen</button>'
 

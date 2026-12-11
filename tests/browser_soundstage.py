@@ -10,13 +10,13 @@ import wave
 from playwright.sync_api import expect, sync_playwright
 import uvicorn
 
-from h3_app.prompt_writers.drama3 import DRAMA3_SCRIPT_ADVANCED
+from h3_app.prompt_writers.soundstage import DRAMA3_SCRIPT_ADVANCED
 from h3_app.provenance import write_snapshot
-from tests.test_drama3_page_video import Drama3PageVideoTests
+from tests.test_soundstage_page_video import SoundstagePageVideoTests
 
 
 def run():
-    fixture = Drama3PageVideoTests()
+    fixture = SoundstagePageVideoTests()
     fixture.setUp()
     list(fixture.fake_export(fixture.mix.name, "qwen", "ink wash", 2, True, "landscape", "null"))
     legacy_mix = fixture.mix.with_name("legacy.mp3")

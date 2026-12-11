@@ -12,7 +12,7 @@ import shutil
 import stat as stat_mod
 from typing import Any, Callable
 
-from h3_app.drama3.results import latest_illustrated_video, planning_audio, resolve_result
+from h3_app.soundstage.results import latest_illustrated_video, planning_audio, resolve_result
 from h3_app.errors import H3Error
 from h3_app.formatting import plural
 from h3_app.provenance import snapshot_path
@@ -249,7 +249,7 @@ def project_export_stamp(
             ).fetchone()
         if row is None:
             raise H3Error(f'Soundstage project "{project_id}" no longer exists.')
-        from h3_app.drama3 import visuals
+        from h3_app.soundstage import visuals
 
         result = row["result"]
         result_path = resolve_result(result, runtime.output_dir)
@@ -369,7 +369,7 @@ def rename_local_project(
             except ValueError as exc:
                 raise H3Error(str(exc)) from exc
             if cleaned != project_id:
-                from h3_app.drama3 import visuals
+                from h3_app.soundstage import visuals
 
                 old_plan_audio = planning_audio(project_id, runtime.output_dir)
                 new_plan_audio = planning_audio(cleaned, runtime.output_dir)
@@ -485,7 +485,7 @@ def delete_local_project(
                 store.delete_soundstage_project(project_id)
             except ValueError as exc:
                 raise H3Error(str(exc)) from exc
-            from h3_app.drama3 import visuals
+            from h3_app.soundstage import visuals
 
             plan_audio = planning_audio(project_id, runtime.output_dir)
             visuals.plan_path(plan_audio).unlink(missing_ok=True)

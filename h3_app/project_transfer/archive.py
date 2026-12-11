@@ -972,7 +972,7 @@ def _register_imported_media_batch(
 
 
 def _collect_referenced_speakers(keys: Iterable[str], runtime) -> tuple[list[dict[str, Any]], list[tuple[Path, str]]]:
-    from h3_app.audio import speakers as drama3_speakers
+    from h3_app.audio import speakers as soundstage_speakers
 
     metadata: list[dict[str, Any]] = []
     files: list[tuple[Path, str]] = []
@@ -983,7 +983,7 @@ def _collect_referenced_speakers(keys: Iterable[str], runtime) -> tuple[list[dic
             continue
         seen.add(key)
         try:
-            preset = drama3_speakers.load_speaker(key, runtime)
+            preset = soundstage_speakers.load_speaker(key, runtime)
         except H3Error:
             continue
         if not preset.audio.is_file():
@@ -1097,7 +1097,7 @@ def _resolve_named_conflict(
 def _restore_referenced_speakers(entries: list[dict[str, Any]], src: _ArchiveSource, runtime) -> None:
     if not entries:
         return
-    from h3_app.audio import speakers as drama3_speakers
+    from h3_app.audio import speakers as soundstage_speakers
 
     pending: list[dict[str, Any]] = []
     for entry in entries:
@@ -1106,7 +1106,7 @@ def _restore_referenced_speakers(entries: list[dict[str, Any]], src: _ArchiveSou
         if not key or not src.has_entry(audio_file):
             continue
         try:
-            drama3_speakers.load_speaker(key, runtime)
+            soundstage_speakers.load_speaker(key, runtime)
             continue
         except H3Error:
             pending.append(entry)
@@ -1120,7 +1120,7 @@ def _restore_referenced_speakers(entries: list[dict[str, Any]], src: _ArchiveSou
             clip = tmp_root / f"voice_{index}{suffix}"
             try:
                 src.materialize_direct(audio_file, clip)
-                drama3_speakers.save_speaker(
+                soundstage_speakers.save_speaker(
                     str(entry.get("name") or ""),
                     clip,
                     str(entry.get("transcript") or ""),

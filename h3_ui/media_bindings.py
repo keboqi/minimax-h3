@@ -26,7 +26,7 @@ from .job_bindings import bind_gpu_action, owned_generation, owned_interrupt
 from .media_view import GalleryView
 from .media_previews import browser_preview_updates, browser_gallery_items
 from .result_views import result_view_updates, switch_stage
-from h3_ui.drama3.stage_video import PAUSE_JS
+from h3_ui.soundstage.stage_video import PAUSE_JS
 
 
 def bind_gallery_view(

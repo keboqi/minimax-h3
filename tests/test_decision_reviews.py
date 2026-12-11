@@ -101,7 +101,7 @@ class SourceChangeLabelTests(unittest.TestCase):
     SCRIPT = "Speaker 1: She walked to the old mill and closed the heavy door."
 
     def test_meaning_changes_are_named_before_typo_fixes(self):
-        from h3_app.drama3.guided import fidelity
+        from h3_app.soundstage.guided import fidelity
 
         changes = [("words", "opened", "closed", 0.05), ("words", "teh", "the", 0.97)]
         note = fidelity.source_change_note(changes)
@@ -110,7 +110,7 @@ class SourceChangeLabelTests(unittest.TestCase):
         self.assertIn("Review them", fidelity.source_change_note([("words", "a", "b")]))
 
     def test_labels_come_from_one_decision_request(self):
-        from h3_app.drama3.guided import fidelity
+        from h3_app.soundstage.guided import fidelity
 
         with patch.object(fidelity, "_decision_key", return_value="k"), \
                 patch.object(decisions, "decide", return_value={"change_0": {"type": "noul", "noul": 0.1}}) as asked:
@@ -120,7 +120,7 @@ class SourceChangeLabelTests(unittest.TestCase):
         self.assertAlmostEqual(changes[0][3], 0.1)
 
     def test_strict_check_accepts_only_confident_repairs(self):
-        from h3_app.drama3.guided import fidelity
+        from h3_app.soundstage.guided import fidelity
 
         source, script = "I will recieve it.", "Speaker 1: I will receeve it."
         for probability, accepted in ((0.95, True), (0.4, False)):

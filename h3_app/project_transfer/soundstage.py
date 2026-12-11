@@ -11,8 +11,8 @@ from tempfile import TemporaryDirectory
 from typing import Any
 import uuid
 
-from h3_app.drama3.results import clips_dir as soundstage_clips_dir
-from h3_app.drama3.results import latest_illustrated_video, planning_audio, resolve_result
+from h3_app.soundstage.results import clips_dir as soundstage_clips_dir
+from h3_app.soundstage.results import latest_illustrated_video, planning_audio, resolve_result
 from h3_app.errors import H3Error
 from h3_app.provenance import read_snapshot, snapshot_path
 from h3_models import write_json_atomic
@@ -65,7 +65,7 @@ def _write_canonical_effect_manifests(
     """Emit current-key SAM 3.1 manifests during export so older servers also recognize them."""
     if not stills_folder.is_dir() or duration <= 0:
         return
-    from h3_app.drama3 import effect_regions, visual_plan, visuals
+    from h3_app.soundstage import effect_regions, visual_plan, visuals
 
     saved_plan = visuals.read_plan(audio_path)
     record = visuals.read_stills(audio_path, output_dir)
@@ -103,11 +103,11 @@ def _write_canonical_effect_manifests(
 
 
 def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime) -> str:
-    from h3_app.audio import sounds as drama3_sounds
-    from h3_app.drama3 import visuals
-    from h3_app.drama3.results import result_settings
+    from h3_app.audio import sounds as soundstage_sounds
+    from h3_app.soundstage import visuals
+    from h3_app.soundstage.results import result_settings
     from h3_app.drama3.serving.takes import takes_root
-    from h3_app.drama3.slots import DRAMA3_SOUND_SLOTS, DRAMA3_VOICE_SLOTS, UPLOAD_SOUND, UPLOAD_VOICE
+    from h3_app.soundstage.slots import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS, UPLOAD_SOUND, UPLOAD_VOICE
 
     try:
         raw_payload, result = store.soundstage_project(project_id)
@@ -144,7 +144,7 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
         return stored_name
 
     speaker_keys: list[str] = []
-    for slot in range(DRAMA3_VOICE_SLOTS):
+    for slot in range(SOUNDSTAGE_VOICE_SLOTS):
         field_name = f"voice_{slot}_audio"
         if payload.get(field_name):
             payload[field_name] = archive_clip(payload[field_name])
@@ -157,7 +157,7 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
 
     referenced_sounds: list[dict[str, Any]] = []
     seen_sounds: set[str] = set()
-    for slot in range(DRAMA3_SOUND_SLOTS):
+    for slot in range(SOUNDSTAGE_SOUND_SLOTS):
         field_name = f"sound_{slot}_audio"
         if payload.get(field_name):
             payload[field_name] = archive_clip(payload[field_name])
@@ -169,7 +169,7 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
             continue
         seen_sounds.add(sound_name)
         try:
-            saved = drama3_sounds.load_sound(sound_name, runtime)
+            saved = soundstage_sounds.load_sound(sound_name, runtime)
         except H3Error:
             continue
         if not saved.audio.is_file():
@@ -249,7 +249,7 @@ def _stage_soundstage_clips(
     conflict: str,
 ) -> None:
     """Stage clips for the shared Soundstage folder without clobbering unrelated projects."""
-    from h3_app.drama3.slots import DRAMA3_SOUND_SLOTS, DRAMA3_VOICE_SLOTS
+    from h3_app.soundstage.slots import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS
 
     clips_root = clips_dir.resolve()
     clip_renames: dict[str, str] = {}
@@ -288,12 +288,12 @@ def _stage_soundstage_clips(
         src.stage_entry(tx, arc_name, target, allow_in_place=False)
 
     if clip_renames:
-        for slot in range(DRAMA3_VOICE_SLOTS):
+        for slot in range(SOUNDSTAGE_VOICE_SLOTS):
             field_name = f"voice_{slot}_audio"
             val = payload.get(field_name)
             if isinstance(val, str) and val in clip_renames:
                 payload[field_name] = clip_renames[val]
-        for slot in range(DRAMA3_SOUND_SLOTS):
+        for slot in range(SOUNDSTAGE_SOUND_SLOTS):
             field_name = f"sound_{slot}_audio"
             val = payload.get(field_name)
             if isinstance(val, str) and val in clip_renames:
@@ -311,7 +311,7 @@ def _stage_soundstage_clips(
 def _restore_referenced_sounds(entries: list[dict[str, Any]], src: _ArchiveSource, runtime) -> None:
     if not entries:
         return
-    from h3_app.audio import sounds as drama3_sounds
+    from h3_app.audio import sounds as soundstage_sounds
 
     pending: list[dict[str, Any]] = []
     for entry in entries:
@@ -319,7 +319,7 @@ def _restore_referenced_sounds(entries: list[dict[str, Any]], src: _ArchiveSourc
         audio_file = str(entry.get("audio_file") or "")
         if not sound_name or not src.has_entry(audio_file):
             continue
-        if drama3_sounds.find_sound(sound_name, runtime) is not None:
+        if soundstage_sounds.find_sound(sound_name, runtime) is not None:
             continue
         pending.append(entry)
     if not pending:
@@ -332,7 +332,7 @@ def _restore_referenced_sounds(entries: list[dict[str, Any]], src: _ArchiveSourc
             clip = tmp_root / f"sound_{index}{suffix}"
             try:
                 src.materialize_direct(audio_file, clip)
-                drama3_sounds.save_sound(
+                soundstage_sounds.save_sound(
                     str(entry.get("name") or ""),
                     clip,
                     str(entry.get("description") or ""),
@@ -355,7 +355,7 @@ def _import_soundstage(
     source_name: str,
     deferred_media: list[tuple[Path, dict[str, Any] | None]] | None = None,
 ) -> dict[str, Any]:
-    from h3_app.drama3 import visuals
+    from h3_app.soundstage import visuals
     from h3_app.drama3.serving.takes import takes_root
 
     data = json.loads(src.read_bytes("project.json"))

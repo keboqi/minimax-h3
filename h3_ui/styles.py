@@ -720,7 +720,7 @@ button.h3-busy { pointer-events: none; opacity: .6; }
 .h3-workspace .h3-dub-cue-source { font-size: 12px; opacity: .8; }
 /* Soundstage results in Media: name colors after VS Code's Light+ and Dark+ themes, shared by the
    timeline, subtitles and stage. */
-.h3-workspace .h3-drama3-subtitles {
+.h3-workspace .h3-soundstage-subtitles {
   --h3-hl-text: #1f2328; --h3-hl-punct: #800000; --h3-hl-cue: #008000; --h3-hl-pause: #098658;
   --h3-hl-keyword: #af00db; --h3-hl-tag: #800000; --h3-hl-effect: #267f99; --h3-hl-attr: #e50000;
   --h3-hl-value: #0000ff; --h3-hl-sound: #795e26; --h3-hl-sequence: #b35c00; --h3-hl-narrator: #5b6b80;
@@ -728,18 +728,18 @@ button.h3-busy { pointer-events: none; opacity: .6; }
   --h3-hl-name0: #c92a2a; --h3-hl-name1: #1864ab; --h3-hl-name2: #2b8a3e; --h3-hl-name3: #6741d9;
   --h3-hl-name4: #d9480f; --h3-hl-name5: #9c36b5; --h3-hl-name6: #c2255c; --h3-hl-name7: #a07800;
 }
-.dark .h3-workspace .h3-drama3-subtitles {
+.dark .h3-workspace .h3-soundstage-subtitles {
   --h3-hl-text: #d4d4d4; --h3-hl-punct: #808080; --h3-hl-cue: #6a9955; --h3-hl-pause: #b5cea8;
   --h3-hl-keyword: #c586c0; --h3-hl-tag: #569cd6; --h3-hl-effect: #4ec9b0; --h3-hl-attr: #9cdcfe;
   --h3-hl-value: #ce9178; --h3-hl-sound: #dcdcaa; --h3-hl-sequence: #d7ba7d; --h3-hl-narrator: #94a3b8;
   --h3-hl-name0: #ff8787; --h3-hl-name1: #74c0fc; --h3-hl-name2: #a9e34b; --h3-hl-name3: #b197fc;
   --h3-hl-name4: #ffa94d; --h3-hl-name5: #da77f2; --h3-hl-name6: #f783ac; --h3-hl-name7: #ffd43b;
 }
-.h3-workspace .h3-drama3-subtitles ol { position: relative; max-height: min(360px, 45vh); overflow-y: auto; margin: 0; padding: 6px; list-style: none; border: 1px solid var(--h3-border); border-radius: 12px; background: var(--h3-muted-surface); }
-.h3-workspace .h3-drama3-subtitles li { display: flex; gap: 10px; margin: 0; padding: 6px 10px; border-radius: 8px; cursor: pointer; color: var(--h3-muted); font-size: 14px; line-height: 1.5; transition: background 160ms ease, color 160ms ease; }
-.h3-workspace .h3-drama3-subtitles li:hover { background: var(--h3-surface); }
-.h3-workspace .h3-drama3-subtitles li.past { opacity: .7; }
-.h3-workspace .h3-drama3-subtitles li.active { color: var(--h3-text); background: var(--h3-surface); box-shadow: inset 3px 0 var(--h3-accent); }
+.h3-workspace .h3-soundstage-subtitles ol { position: relative; max-height: min(360px, 45vh); overflow-y: auto; margin: 0; padding: 6px; list-style: none; border: 1px solid var(--h3-border); border-radius: 12px; background: var(--h3-muted-surface); }
+.h3-workspace .h3-soundstage-subtitles li { display: flex; gap: 10px; margin: 0; padding: 6px 10px; border-radius: 8px; cursor: pointer; color: var(--h3-muted); font-size: 14px; line-height: 1.5; transition: background 160ms ease, color 160ms ease; }
+.h3-workspace .h3-soundstage-subtitles li:hover { background: var(--h3-surface); }
+.h3-workspace .h3-soundstage-subtitles li.past { opacity: .7; }
+.h3-workspace .h3-soundstage-subtitles li.active { color: var(--h3-text); background: var(--h3-surface); box-shadow: inset 3px 0 var(--h3-accent); }
 .h3-workspace .h3-subtitle-speaker { flex: 0 0 auto; max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--h3-accent); font-size: 12px; font-weight: 650; padding-top: 2px; }
 .h3-workspace .h3-subtitle-text { min-width: 0; }
 /* Word-by-word subtitles: a lit line dims what is still to come and marks the word being said. */
@@ -749,53 +749,53 @@ button.h3-busy { pointer-events: none; opacity: .6; }
 .h3-workspace .h3-dub-player-caption .h3-word:not(.spoken) { color: rgba(255, 255, 255, .6); }
 .h3-workspace .h3-dub-player-caption .h3-word.current { color: #ffd76a; background: none; }
 /* Speaker tones: the narrator's and the eight character colors of the script box. */
-.h3-workspace .h3-drama3-tone-narrator { --h3-tone: var(--h3-hl-narrator); }
-.h3-workspace .h3-drama3-tone-none { --h3-tone: var(--h3-muted); }
-.h3-workspace .h3-drama3-tone-0 { --h3-tone: var(--h3-hl-name0); }
-.h3-workspace .h3-drama3-tone-1 { --h3-tone: var(--h3-hl-name1); }
-.h3-workspace .h3-drama3-tone-2 { --h3-tone: var(--h3-hl-name2); }
-.h3-workspace .h3-drama3-tone-3 { --h3-tone: var(--h3-hl-name3); }
-.h3-workspace .h3-drama3-tone-4 { --h3-tone: var(--h3-hl-name4); }
-.h3-workspace .h3-drama3-tone-5 { --h3-tone: var(--h3-hl-name5); }
-.h3-workspace .h3-drama3-tone-6 { --h3-tone: var(--h3-hl-name6); }
-.h3-workspace .h3-drama3-tone-7 { --h3-tone: var(--h3-hl-name7); }
-.h3-workspace .h3-drama3-subtitles .h3-subtitle-speaker { color: var(--h3-tone, var(--h3-accent)); }
+.h3-workspace .h3-soundstage-tone-narrator { --h3-tone: var(--h3-hl-narrator); }
+.h3-workspace .h3-soundstage-tone-none { --h3-tone: var(--h3-muted); }
+.h3-workspace .h3-soundstage-tone-0 { --h3-tone: var(--h3-hl-name0); }
+.h3-workspace .h3-soundstage-tone-1 { --h3-tone: var(--h3-hl-name1); }
+.h3-workspace .h3-soundstage-tone-2 { --h3-tone: var(--h3-hl-name2); }
+.h3-workspace .h3-soundstage-tone-3 { --h3-tone: var(--h3-hl-name3); }
+.h3-workspace .h3-soundstage-tone-4 { --h3-tone: var(--h3-hl-name4); }
+.h3-workspace .h3-soundstage-tone-5 { --h3-tone: var(--h3-hl-name5); }
+.h3-workspace .h3-soundstage-tone-6 { --h3-tone: var(--h3-hl-name6); }
+.h3-workspace .h3-soundstage-tone-7 { --h3-tone: var(--h3-hl-name7); }
+.h3-workspace .h3-soundstage-subtitles .h3-subtitle-speaker { color: var(--h3-tone, var(--h3-accent)); }
 /* Cast grid: one card per shown speaker; only the picked speaker's slot shows below. */
 /* The result's voices and sounds on lanes, one row per clip playing at the same time;
    clicking a segment seeks, the playhead follows the player. */
-.h3-workspace .h3-drama3-timeline { display: flex; margin-bottom: 8px; border: 1px solid var(--h3-border); border-radius: 10px; background: var(--h3-muted-surface); overflow: hidden; }
-.h3-workspace .h3-drama3-lane-names { display: flex; flex: 0 0 auto; flex-direction: column; border-right: 1px solid var(--h3-border); }
-.h3-workspace :is(.h3-drama3-lane-names > span, .h3-drama3-lane) { box-sizing: border-box; height: calc(var(--rows) * 24px + 8px); }
-.h3-workspace :is(.h3-drama3-lane-names > span + span, .h3-drama3-lane + .h3-drama3-lane) { border-top: 1px dashed var(--h3-border); }
-.h3-workspace .h3-drama3-lane-names > span { display: flex; align-items: center; padding: 0 10px; color: var(--h3-muted); font-size: 11px; font-weight: 650; }
-.h3-workspace .h3-drama3-lanes { position: relative; flex: 1 1 auto; min-width: 0; }
-.h3-workspace .h3-drama3-lane { position: relative; }
-.h3-workspace .h3-drama3-segment {
+.h3-workspace .h3-soundstage-timeline { display: flex; margin-bottom: 8px; border: 1px solid var(--h3-border); border-radius: 10px; background: var(--h3-muted-surface); overflow: hidden; }
+.h3-workspace .h3-soundstage-lane-names { display: flex; flex: 0 0 auto; flex-direction: column; border-right: 1px solid var(--h3-border); }
+.h3-workspace :is(.h3-soundstage-lane-names > span, .h3-soundstage-lane) { box-sizing: border-box; height: calc(var(--rows) * 24px + 8px); }
+.h3-workspace :is(.h3-soundstage-lane-names > span + span, .h3-soundstage-lane + .h3-soundstage-lane) { border-top: 1px dashed var(--h3-border); }
+.h3-workspace .h3-soundstage-lane-names > span { display: flex; align-items: center; padding: 0 10px; color: var(--h3-muted); font-size: 11px; font-weight: 650; }
+.h3-workspace .h3-soundstage-lanes { position: relative; flex: 1 1 auto; min-width: 0; }
+.h3-workspace .h3-soundstage-lane { position: relative; }
+.h3-workspace .h3-soundstage-segment {
   position: absolute; top: calc(4px + var(--row, 0) * 24px); height: 20px; min-width: 3px; padding: 0; border: 0; border-radius: 4px; cursor: pointer;
   background: color-mix(in srgb, var(--h3-tone) 28%, var(--h3-surface)); box-shadow: inset 0 -3px var(--h3-tone);
 }
-.h3-workspace .h3-drama3-segment:is(:hover, .active) { background: color-mix(in srgb, var(--h3-tone) 55%, var(--h3-surface)); }
-.h3-workspace .h3-drama3-segment.active { outline: 2px solid var(--h3-text); outline-offset: -2px; }
-.h3-workspace .h3-drama3-segment:focus-visible { z-index: 1; outline: 2px solid var(--h3-focus); outline-offset: 1px; }
-.h3-workspace .h3-drama3-sound { display: flex; align-items: center; padding: 0 6px; color: var(--h3-text); font-size: 11px; text-align: left; }
-.h3-workspace .h3-drama3-sound > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.h3-workspace .h3-drama3-tone-bed { --h3-tone: var(--h3-hl-effect); }
-.h3-workspace .h3-drama3-tone-cue { --h3-tone: var(--h3-hl-sound); }
-.h3-workspace .h3-drama3-playhead { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--h3-text); pointer-events: none; }
-.h3-workspace .h3-drama3-playhead[hidden] { display: none; }
+.h3-workspace .h3-soundstage-segment:is(:hover, .active) { background: color-mix(in srgb, var(--h3-tone) 55%, var(--h3-surface)); }
+.h3-workspace .h3-soundstage-segment.active { outline: 2px solid var(--h3-text); outline-offset: -2px; }
+.h3-workspace .h3-soundstage-segment:focus-visible { z-index: 1; outline: 2px solid var(--h3-focus); outline-offset: 1px; }
+.h3-workspace .h3-soundstage-sound { display: flex; align-items: center; padding: 0 6px; color: var(--h3-text); font-size: 11px; text-align: left; }
+.h3-workspace .h3-soundstage-sound > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.h3-workspace .h3-soundstage-tone-bed { --h3-tone: var(--h3-hl-effect); }
+.h3-workspace .h3-soundstage-tone-cue { --h3-tone: var(--h3-hl-sound); }
+.h3-workspace .h3-soundstage-playhead { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--h3-text); pointer-events: none; }
+.h3-workspace .h3-soundstage-playhead[hidden] { display: none; }
 /* The stage: each voice where the mix places it, left to right. */
-.h3-workspace .h3-drama3-stage-map { position: relative; margin-top: 10px; padding: 10px 56px 24px; border: 1px solid var(--h3-border); border-radius: 12px; background: var(--h3-muted-surface); }
-.h3-workspace .h3-drama3-stage-label { position: absolute; top: 10px; left: 12px; color: var(--h3-muted); font-size: 12px; font-weight: 650; }
-.h3-workspace .h3-drama3-stage-field { position: relative; height: 58px; border-bottom: 1px solid var(--h3-border); }
-.h3-workspace .h3-drama3-stage-voice {
+.h3-workspace .h3-soundstage-stage-map { position: relative; margin-top: 10px; padding: 10px 56px 24px; border: 1px solid var(--h3-border); border-radius: 12px; background: var(--h3-muted-surface); }
+.h3-workspace .h3-soundstage-stage-label { position: absolute; top: 10px; left: 12px; color: var(--h3-muted); font-size: 12px; font-weight: 650; }
+.h3-workspace .h3-soundstage-stage-field { position: relative; height: 58px; border-bottom: 1px solid var(--h3-border); }
+.h3-workspace .h3-soundstage-stage-voice {
   position: absolute; top: 2px; max-width: 40%; transform: translateX(-50%); padding: 2px 10px; border-radius: 999px; overflow: hidden;
   background: var(--h3-tone); color: var(--h3-surface); font-size: 12px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap;
 }
-.h3-workspace .h3-drama3-stage-voice[data-row="1"] { top: 28px; }
-.h3-workspace .h3-drama3-stage-side { position: absolute; bottom: -20px; transform: translateX(-50%); color: var(--h3-muted); font-size: 11px; }
-.h3-workspace .h3-drama3-stage-side:nth-last-child(3) { left: 0; }
-.h3-workspace .h3-drama3-stage-side:nth-last-child(2) { left: 50%; }
-.h3-workspace .h3-drama3-stage-side:nth-last-child(1) { left: 100%; }
+.h3-workspace .h3-soundstage-stage-voice[data-row="1"] { top: 28px; }
+.h3-workspace .h3-soundstage-stage-side { position: absolute; bottom: -20px; transform: translateX(-50%); color: var(--h3-muted); font-size: 11px; }
+.h3-workspace .h3-soundstage-stage-side:nth-last-child(3) { left: 0; }
+.h3-workspace .h3-soundstage-stage-side:nth-last-child(2) { left: 50%; }
+.h3-workspace .h3-soundstage-stage-side:nth-last-child(1) { left: 100%; }
 /* Narrower windows stack the bar's parts; each row scrolls sideways instead of wrapping. */
 @media (max-width: 1480px) {
   div.h3-workspace.column:where(:has(#h3-main-tabs [data-tab-id="models"])) { grid-template-columns: auto minmax(0, 1fr) auto auto; }

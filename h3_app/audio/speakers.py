@@ -38,7 +38,7 @@ class SpeakerPreset:
 def speakers_root(runtime: RuntimeConfig) -> Path:
     workspace = os.getenv("H3_WORKSPACE_DIR")
     base = Path(workspace) if workspace else runtime.outputs_dir / ".h3-workspace"
-    return base.resolve() / "drama3_speakers"
+    return base.resolve() / "soundstage_speakers"
 
 
 def normalize_name(name: str) -> str:

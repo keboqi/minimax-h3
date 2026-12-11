@@ -54,7 +54,7 @@ class AppViews:
     # Fine-tune: the H3 settings tabs under Compose and Preview.
     generation_settings: gr.Column | None = None
     flux3: gr.Group | None = None
-    drama3: gr.Group | None = None
+    soundstage: gr.Group | None = None
     moss_image: gr.Group | None = None
     fibo2: gr.Group | None = None
     ming_image: gr.Group | None = None
@@ -220,7 +220,7 @@ def create_workspace_views(*, summary_root=None, task_root=None, engine_root=Non
                 with gr.Tab("Storyboard", id="storyboard"):
                     storyboard = gr.Column(elem_classes=["h3-engine-view", "h3-storyboard-shell"])
                 with gr.Tab("Soundstage", id="drama3"):
-                    drama3 = gr.Column(elem_classes=["h3-engine-view", "h3-soundstage-shell"])
+                    soundstage = gr.Column(elem_classes=["h3-engine-view", "h3-soundstage-shell"])
                 with gr.Tab("Podcast", id="podcast"):
                     podcast = gr.Column(elem_classes=["h3-engine-view", "h3-podcast-shell"])
                 with gr.Tab("Dubbing", id="dub"):
@@ -261,7 +261,7 @@ def create_workspace_views(*, summary_root=None, task_root=None, engine_root=Non
         jobs_count,
         generation_settings,
         flux3,
-        drama3,
+        soundstage,
         moss_image,
         fibo2,
         ming_image,
