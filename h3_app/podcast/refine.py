@@ -55,56 +55,23 @@ _SENTENCE_END_PUNCT_RE = re.compile(r"[.!?。！？…]+[\"'”’)\]]*$")
 _CLAUSE_BREAK_PUNCT_RE = re.compile(r"[,;—–，、；：]+$")
 
 
-REFINE_SYSTEM_PROMPT = """You are a precision podcast audio editor refining an already-recorded two-host full-duplex chapter.
-You receive:
-1. The planned chapter beats (so you know what topics and takeaways belong in the episode).
-2. The exact chronologically ordered spoken clauses (`c_0`, `c_1`, ...) transcribed independently from isolated Host A and Host B stems, with millisecond timestamps and `[OVERLAP]` flags when both hosts speak simultaneously.
-3. Any long mutual silence gaps (`g_0`, `g_1`, ...) marked `[DEAD_AIR]`.
+REFINE_SYSTEM_PROMPT = """Podcast audio editor. Input: planned beats + chronological clauses (`c_k A|B [OVL]: text`) from isolated Host A/B stems + long silence gaps (`g_k [GAP Xs]`).
+Cut ONLY clear defects:
+- `repetition`: repeated points, agreement loops, or repeated sign-offs (keep first clean delivery, cut repeats)
+- `hallucination`: off-topic tangents or stray foreign/nonsense artifacts
+- `stutter`: broken false starts immediately restarted cleanly (cut the false start)
+- `bad_ending`: unfinished/garbled trailing cutoff at chapter end
+- `dead_air`: long silence `g_k` >= 1.8s -> `trim_silence` (`keep_ms`: 450)
+- `clutter`: broken crosstalk/echo ruining clarity
 
-Your job is to propose surgical cuts that make the chapter tighter, cleaner, and broadcast-ready while preserving natural conversational chemistry.
+Rules:
+- If a bad clause has `[OVL]` with clean speech from the other host, use `mute_host` (`speaker`: `"host_a"` or `"host_b"`) instead of `delete_both`.
+- Never cut natural backchannels ("yeah", "haha", "right", "mm-hmm", "对") unless stuck in a loop.
+- Keep at least one clean delivery of every planned beat. If chapter is clean, return `"cuts": []`.
+- Group adjacent bad clauses into one cut (`clause_ids`). Keep `summary` <= 15 words and each `reason` <= 10 words; never quote full text.
 
-WHAT TO CUT:
-1. `repetition`: Repeated sentences, echoed takeaways, circular agreement loops, or repeated sign-offs (e.g. "Bye! Talk soon!" repeated 3 times — keep the FIRST clean delivery, cut the redundant repeats).
-2. `hallucination`: Random off-topic tangents, stray foreign words, or nonsensical artifacts that do not belong to the chapter.
-3. `stutter`: Broken false starts or aborted restarts where the same host immediately restarts the sentence cleanly (cut the broken false start, keep the clean delivery).
-4. `bad_ending`: Abrupt unfinished fragments or garbled trailing words at the very end of the chapter.
-5. `dead_air`: Awkward long mutual silence stalls (`g_k` >= 1.8 s) — trim down to ~450 ms of natural studio pause using `trim_silence`.
-6. `clutter`: Clearly broken/accidental filler or echoed crosstalk that ruins clarity.
-
-CRITICAL EDITING RULES:
-- **Prefer `mute_host` over `delete_both` whenever a bad clause has `[OVERLAP]` with clean speech from the other host!** `mute_host` silently erases only the offending host's stem while keeping the other host's good audio completely intact.
-- Use `delete_both` when cutting time from both hosts together (repetitions, loops, stutters, off-topic spans where the other host is NOT delivering an important line you want to keep).
-- NEVER cut brief natural backchannels ("yeah", "haha", "right", "mm-hmm", "totally", "对", "没错") unless they are part of a stuck loop.
-- NEVER cut the ONLY delivery of a planned beat — preserve every key point and fact at least once.
-- If the chapter is already clean with no meaningful repeats or defects, return an empty `"cuts": []` list! Do NOT invent unnecessary cuts.
-- Group consecutive bad clauses that form one continuous cut into a single cut entry (`clause_ids: ["c_12", "c_13"]`).
-
-Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching this exact schema:
-{
-  "summary": "One concise sentence summarizing what was cleaned (or 'Chapter is already clean — no cuts needed.').",
-  "cuts": [
-    {
-      "action": "delete_both",
-      "clause_ids": ["c_14", "c_15"],
-      "category": "repetition",
-      "reason": "Both hosts repeat the same 10B active experts takeaway just stated in c_10-c_11."
-    },
-    {
-      "action": "mute_host",
-      "speaker": "host_b",
-      "clause_ids": ["c_19"],
-      "category": "hallucination",
-      "reason": "Off-topic tangent overlapping Host A's clean closing line."
-    },
-    {
-      "action": "trim_silence",
-      "gap_id": "g_0",
-      "keep_ms": 450,
-      "category": "dead_air",
-      "reason": "Tighten 3.2s dead-air pause to a natural studio beat."
-    }
-  ]
-}"""
+Return ONLY JSON:
+{"summary":"...","cuts":[{"action":"delete_both","clause_ids":["c_4","c_5"],"category":"repetition","reason":"Repeats c_2 takeaway"},{"action":"mute_host","speaker":"host_b","clause_ids":["c_9"],"category":"hallucination","reason":"Off-topic overlap"},{"action":"trim_silence","gap_id":"g_0","keep_ms":450,"category":"dead_air","reason":"Trim 3.2s pause"}]}"""
 
 
 def _join_words(words: Sequence[dict[str, Any]]) -> str:
@@ -267,58 +234,52 @@ def build_refine_prompt(
     name_b = str((speakers.get("host_b") or {}).get("name") or "Host B").strip()
 
     lines: list[str] = [
-        f"Episode: {project.get('title') or 'Untitled Podcast'}",
-        f"Chapter: {scene['scene_id']} — {scene.get('title') or scene['scene_id']} ({eff_dur_s}s, target {scene.get('target_duration_s', 120)}s)",
-        f"Hosts: host_a = {name_a}, host_b = {name_b}",
+        f"{scene['scene_id']} · {scene.get('title') or scene['scene_id']} ({eff_dur_s}s) | A={name_a}, B={name_b}",
     ]
 
     beats = scene.get("display_script") or []
     if beats:
-        lines.append("")
-        lines.append("Planned chapter beats (keep at least one clean delivery of each beat):")
+        beat_parts = []
         for idx, b in enumerate(beats, start=1):
-            who = name_b if b.get("speaker") == "host_b" else name_a
-            cue = f" ({b['cue']})" if b.get("cue") else ""
-            lines.append(f"{idx}. {who}{cue}: {b.get('text') or ''}")
+            who = "B" if b.get("speaker") == "host_b" else "A"
+            txt = str(b.get("text") or b.get("cue") or "").strip()[:120]
+            if txt:
+                beat_parts.append(f"{idx}.{who}: {txt}")
+        if beat_parts:
+            lines.append("Beats: " + " | ".join(beat_parts))
 
     decision = scene.get("decision") if isinstance(scene.get("decision"), dict) else None
     if decision and decision.get("status"):
         flags = decision.get("flags") or []
         loop_txt = str(decision.get("repetition_sample") or "").strip()
         if flags or loop_txt:
-            lines.append("")
-            hint_parts = [f"score {decision.get('overall_score')}/100"]
+            hint_parts = []
             if flags:
-                hint_parts.append("flags: " + ", ".join(str(f) for f in flags[:6]))
+                hint_parts.append(",".join(str(f) for f in flags[:4]))
             if loop_txt:
-                hint_parts.append(f'repeated phrase hint: "{loop_txt[:120]}"')
-            lines.append("Prior QC signal: " + " | ".join(hint_parts))
+                hint_parts.append(f'loop:"{loop_txt[:80]}"')
+            lines.append("QC: " + " | ".join(hint_parts))
 
-    # Interleave clauses and dead-air gaps chronologically so the editor reads the true pacing.
+    # Interleave compact clauses and dead-air gaps chronologically (zero redundant per-word timestamps).
     timeline_items: list[tuple[int, int, str]] = []
     for cl in clauses:
-        who_tag = f"{cl['speaker']} ({name_b if cl['speaker'] == 'host_b' else name_a})"
-        ovl_tag = " [OVERLAP]" if cl["overlaps_other"] else ""
-        s_sec = cl["start_ms"] / 1000.0
-        e_sec = cl["end_ms"] / 1000.0
+        who = "B" if cl["speaker"] == "host_b" else "A"
+        ovl_tag = " [OVL]" if cl["overlaps_other"] else ""
         timeline_items.append((
             cl["start_ms"],
             0,
-            f"{cl['clause_id']} [{who_tag} @ {s_sec:.1f}s-{e_sec:.1f}s | {cl['start_word_id']}..{cl['end_word_id']}]{ovl_tag}: {cl['text']}",
+            f"{cl['clause_id']} {who}{ovl_tag}: {cl['text']}",
         ))
     for g in gaps:
-        s_sec = g["start_ms"] / 1000.0
-        e_sec = g["end_ms"] / 1000.0
         d_sec = g["duration_ms"] / 1000.0
+        pos_tag = f" {g['position']}" if g["position"] != "internal" else ""
         timeline_items.append((
             g["start_ms"],
             1,
-            f"{g['gap_id']} [DEAD_AIR {g['position']} @ {s_sec:.1f}s-{e_sec:.1f}s | {d_sec:.1f}s silence]",
+            f"{g['gap_id']} [GAP{pos_tag} {d_sec:.1f}s]",
         ))
     timeline_items.sort(key=lambda item: (item[0], item[1]))
 
-    lines.append("")
-    lines.append("Isolated dual-stem transcript timeline:")
     lines.extend(line for _, _, line in timeline_items)
 
     user_block = "\n".join(lines).strip()
@@ -469,6 +430,10 @@ def parse_refine_reply(
             continue
 
         req_speaker = str(item.get("speaker") or "").strip().lower()
+        if req_speaker == "a":
+            req_speaker = "host_a"
+        elif req_speaker == "b":
+            req_speaker = "host_b"
         if action == "mute_host":
             if req_speaker not in {"host_a", "host_b"}:
                 if len(speakers_in_cut) == 1:
