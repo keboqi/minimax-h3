@@ -256,6 +256,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             meta = dict(run_meta.get(run.id) or {})
         if meta:
             data["progress"] = meta
+        res = getattr(run, "result", None)
+        if res is not None:
+            data["result"] = res
         return data
 
     def _podcast_busy_reason(project_id: str) -> str | None:

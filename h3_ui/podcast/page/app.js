@@ -3972,24 +3972,29 @@
     form.append("project_id", state.project.project_id);
     if (refFile) form.append("reference_image", refFile);
     if ($("av-create-status")) $("av-create-status").textContent = "Generating…";
-    const started = await api.post("/avatars/create/base", form, { form: true });
-    const done = await waitForRun(started.run.id, {
-      initialStatus: "Generating base virtual host portrait (Ideogram 4.6 Dev)…",
-      metaLabel: "stage · avatar base",
-    });
-    const res = done?.result || {};
-    if (res.draft) {
-      avatarCreatorDraft = res.draft;
-      if ($("av-create-preview-img") && res.preview_url) {
-        $("av-create-preview-img").src = `${res.preview_url}?t=${Date.now()}`;
+    try {
+      const started = await api.post("/avatars/create/base", form, { form: true });
+      const done = await waitForRun(started.run.id, {
+        initialStatus: "Generating base virtual host portrait (Ideogram 4.6 Dev)…",
+        metaLabel: "stage · avatar base",
+      });
+      const res = done?.result || {};
+      if (res.draft) {
+        avatarCreatorDraft = res.draft;
+        if ($("av-create-preview-img") && res.preview_url) {
+          $("av-create-preview-img").src = `${res.preview_url}?t=${Date.now()}`;
+        }
+        if ($("av-create-name") && !$("av-create-name").value) {
+          $("av-create-name").value = state.project.speakers[state.hostSlot]?.name || "AI Host";
+        }
+        if ($("av-create-step2")) $("av-create-step2").hidden = false;
+        if ($("btn-av-create-build")) $("btn-av-create-build").disabled = false;
+        if ($("av-create-status")) $("av-create-status").textContent = "Base ready ✓";
+        toast(res.status || "Base portrait generated!");
       }
-      if ($("av-create-name") && !$("av-create-name").value) {
-        $("av-create-name").value = state.project.speakers[state.hostSlot]?.name || "AI Host";
-      }
-      if ($("av-create-step2")) $("av-create-step2").hidden = false;
-      if ($("btn-av-create-build")) $("btn-av-create-build").disabled = false;
-      if ($("av-create-status")) $("av-create-status").textContent = "Base ready ✓";
-      toast(res.status || "Base portrait generated!");
+    } finally {
+      $("run-pill").hidden = true;
+      showRunProgress("");
     }
   }));
 
@@ -4001,24 +4006,29 @@
     const name = ($("av-create-name")?.value || state.project.speakers[state.hostSlot]?.name || "AI Host").trim();
     const expr = $("av-create-expr")?.value || "standard";
     if ($("av-create-status")) $("av-create-status").textContent = "Building layers…";
-    const started = await api.post("/avatars/create/build", {
-      draft_id: avatarCreatorDraft.draft_id,
-      name,
-      expression_preset: expr,
-      project_id: state.project.project_id,
-      role: state.hostSlot,
-    });
-    const done = await waitForRun(started.run.id, {
-      initialStatus: "Auto-generating .bcpuppet layers with Ideogram 4.6 Dev…",
-      metaLabel: "stage · avatar build",
-    });
-    const res = done?.result || {};
-    if (Array.isArray(res.avatars)) avatarCatalog = res.avatars;
-    if (res.project) setProjectPayload(res);
-    else renderStep2Speakers();
-    syncAvatarStages();
-    if ($("av-create-status")) $("av-create-status").textContent = "Packed & bound ✓";
-    toast(res.status || `Created virtual host '${name}'!`);
+    try {
+      const started = await api.post("/avatars/create/build", {
+        draft_id: avatarCreatorDraft.draft_id,
+        name,
+        expression_preset: expr,
+        project_id: state.project.project_id,
+        role: state.hostSlot,
+      });
+      const done = await waitForRun(started.run.id, {
+        initialStatus: "Auto-generating .bcpuppet layers with Ideogram 4.6 Dev…",
+        metaLabel: "stage · avatar build",
+      });
+      const res = done?.result || {};
+      if (Array.isArray(res.avatars)) avatarCatalog = res.avatars;
+      if (res.project) setProjectPayload(res);
+      else renderStep2Speakers();
+      syncAvatarStages();
+      if ($("av-create-status")) $("av-create-status").textContent = "Packed & bound ✓";
+      toast(res.status || `Created virtual host '${name}'!`);
+    } finally {
+      $("run-pill").hidden = true;
+      showRunProgress("");
+    }
   }));
 
   const bindStageToggle = (btnId, gridId) => {
