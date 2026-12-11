@@ -280,6 +280,112 @@ class RegionGroundingTests(unittest.TestCase):
         self.assertEqual(len(statuses), 1)
         self.assertIn("429", statuses[0])
 
+    def test_grounded_sam_uses_native_bboxes_glass_pane_alias_cross_excludes_and_foreground_subtraction(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            still = root / "shot.jpg"
+            Image.new("RGB", (100, 60), (30, 40, 60)).save(still)
+
+            captured_graphs = []
+
+            def submit(graph, client):
+                captured_graphs.append(graph)
+                outputs = {}
+                out_folder = root / "h3" / "soundstage_masks" / client
+                out_folder.mkdir(parents=True, exist_ok=True)
+                for node, spec in graph.items():
+                    if spec["class_type"] != effect_regions.MASK_OUTPUT_NODE:
+                        continue
+                    sam = graph[spec["inputs"]["masks"][0]]
+                    outputs[node] = {"images": []}
+                    if "conditioning" in sam["inputs"]:
+                        text = graph[sam["inputs"]["conditioning"][0]]["inputs"]["text"]
+                        if text == "girl":
+                            p = out_folder / "girl.png"
+                            m = Image.new("L", (100, 60), 0)
+                            ImageDraw.Draw(m).rectangle((25, 10, 49, 59), fill=255)
+                            m.save(p)
+                            outputs[node]["images"].append({"filename": p.name})
+                        elif text == "glass pane":
+                            # Two window panes caught by the companion "glass pane" branch (left pane + right pane behind girl).
+                            for idx, rect in enumerate(((0, 0, 22, 40), (24, 0, 44, 40))):
+                                p = out_folder / f"pane_{idx}.png"
+                                m = Image.new("L", (100, 60), 0)
+                                ImageDraw.Draw(m).rectangle(rect, fill=255)
+                                m.save(p)
+                                outputs[node]["images"].append({"filename": p.name})
+                return {"outputs": outputs}
+
+            services = SimpleNamespace(
+                media=SimpleNamespace(stage_file=Mock(return_value="shot.jpg")),
+                execution=SimpleNamespace(
+                    object_info=lambda: {"SAM3_Detect": {"input": {"optional": {"bboxes": ("BOUNDING_BOX",)}}}},
+                    submit_prompt=submit,
+                    poll_comfy_progress=Mock(return_value=[]),
+                    wait_for_history=lambda prompt: prompt,
+                ),
+            )
+            proposals = [
+                {
+                    "id": "vlm_1",
+                    "label": "Lin Xiaoman",
+                    "prompt": "girl",
+                    "role": "character",
+                    "box": [0.25, 0.16, 0.50, 1.0],
+                    "include": [[0.35, 0.35], [0.35, 0.70]],
+                    "exclude": [],
+                    "merge": False,
+                    "source": "vlm",
+                },
+                {
+                    "id": "vlm_2",
+                    "label": "corridor windows",
+                    "prompt": "window",
+                    "role": "opening",
+                    "box": [0.0, 0.0, 0.45, 0.68],
+                    "include": [[0.10, 0.30], [0.32, 0.30]],
+                    "exclude": [],
+                    "merge": True,
+                    "source": "vlm",
+                },
+            ]
+
+            regions = effect_regions.segment_grounded(
+                still, proposals, services, SimpleNamespace(output_dir=root)
+            )
+            self.assertEqual(len(regions), 2)
+            graph = captured_graphs[0]
+            # Verify companion "glass pane" CLIP node was added for "window".
+            clip_texts = [
+                spec["inputs"]["text"]
+                for spec in graph.values()
+                if spec["class_type"] == "CLIPTextEncode"
+            ]
+            self.assertIn("window", clip_texts)
+            self.assertIn("glass pane", clip_texts)
+
+            # Verify native ComfyUI `bboxes` and auto-injected cross-object `negative_coords` on window's geom node.
+            geom_nodes = [
+                spec["inputs"]
+                for spec in graph.values()
+                if spec["class_type"] == "SAM3_Detect" and "bboxes" in spec["inputs"]
+            ]
+            self.assertEqual(len(geom_nodes), 2)
+            win_geom = next(n for n in geom_nodes if n["bboxes"]["x"] == 0)
+            self.assertEqual(win_geom["bboxes"], {"x": 0, "y": 0, "width": 45, "height": 41})
+            win_negs = json.loads(win_geom["negative_coords"])
+            # Girl's include point [0.35, 0.35] -> pixel (35, 21) was auto-injected into window's negative_coords!
+            self.assertIn({"x": 35, "y": 21}, win_negs)
+
+            # Verify foreground character mask was carved out of the overlapping corridor window mask.
+            win_reg = next(r for r in regions if r["label"] == "corridor windows")
+            with Image.open(root / effect_regions.MASK_FOLDER / win_reg["mask"]) as win_rgba:
+                alpha = win_rgba.getchannel("A")
+                # Inside left pane (10, 20) -> kept (255).
+                self.assertEqual(alpha.getpixel((10, 20)), 255)
+                # Inside overlapping girl silhouette (35, 25) -> carved out (0)!
+                self.assertEqual(alpha.getpixel((35, 25)), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

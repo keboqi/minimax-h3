@@ -617,17 +617,158 @@ def render_regions_preview(
     return dest
 
 
-def _add_hybrid_proposal_nodes(graph: Graph, source_node: str, checkpoint: str, prefix: str,
-                               proposals: list[dict], width: int, height: int):
-    """Attach text + point SAM3_Detect branches for each grounded proposal into one ComfyUI graph."""
-    node_plan: list[tuple[dict, str | None, str | None]] = []
+_ROLE_LAYER_PRIORITY = {
+    "character": 0,
+    "light_source": 1,
+    "display": 1,
+    "shelter": 1,
+    "object": 1,
+    "opening": 2,
+    "surface": 2,
+}
+
+
+def norm_box_to_comfy_bbox(box, width: int, height: int) -> dict[str, int]:
+    """Convert normalized `[x0, y0, x1, y1]` (0..1) into ComfyUI `BOUNDING_BOX` `{x, y, width, height}`."""
+    x0 = min(width - 1, max(0, int(round(float(box[0]) * width))))
+    y0 = min(height - 1, max(0, int(round(float(box[1]) * height))))
+    x1 = min(width, max(x0 + 1, int(round(float(box[2]) * width))))
+    y1 = min(height, max(y0 + 1, int(round(float(box[3]) * height))))
+    return {"x": x0, "y": y0, "width": max(1, x1 - x0), "height": max(1, y1 - y0)}
+
+
+def _sam_supports_bboxes(services) -> bool:
+    """Check whether ComfyUI's SAM3_Detect exposes the native `bboxes` input (default True when unknown)."""
+    try:
+        info = services.execution.object_info()
+    except Exception:
+        return True
+    if not isinstance(info, dict):
+        return True
+    sam_info = info.get("SAM3_Detect")
+    if not isinstance(sam_info, dict):
+        return True
+    inputs = sam_info.get("input") or {}
+    optional = inputs.get("optional") or {}
+    required = inputs.get("required") or {}
+    return "bboxes" in optional or "bboxes" in required
+
+
+def _enrich_proposals_with_cross_excludes(proposals: list[dict]) -> list[dict]:
+    """Sanitize stray out-of-box points and inject foreground points as `exclude` for overlapping background items."""
+    prepared: list[dict] = []
+    for req in proposals:
+        copy = dict(req)
+        box = copy.get("box")
+        inc = [list(pt) for pt in (copy.get("include") or ())]
+        if isinstance(box, (list, tuple)) and len(box) == 4 and inc:
+            bx0, by0, bx1, by1 = box
+            pad = 0.03
+            in_box = [
+                pt for pt in inc
+                if (bx0 - pad) <= pt[0] <= (bx1 + pad) and (by0 - pad) <= pt[1] <= (by1 + pad)
+            ]
+            if in_box:
+                inc = in_box
+        copy["include"] = inc
+        copy["exclude"] = [list(pt) for pt in (copy.get("exclude") or ())]
+        prepared.append(copy)
+
+    for idx_a, prop_a in enumerate(prepared):
+        box_a = prop_a.get("box")
+        if not (isinstance(box_a, (list, tuple)) and len(box_a) == 4):
+            continue
+        role_a = str(prop_a.get("role") or "") or classify_region_role(prop_a.get("prompt") or prop_a.get("label"))
+        prio_a = _ROLE_LAYER_PRIORITY.get(role_a, 1)
+        area_a = _box_area(box_a)
+        existing_ex = {(round(pt[0], 4), round(pt[1], 4)) for pt in prop_a["exclude"]}
+        for idx_b, prop_b in enumerate(prepared):
+            if idx_a == idx_b:
+                continue
+            box_b = prop_b.get("box")
+            if not (isinstance(box_b, (list, tuple)) and len(box_b) == 4):
+                continue
+            if _box_intersection_area(box_a, box_b) <= 0.0:
+                continue
+            role_b = str(prop_b.get("role") or "") or classify_region_role(prop_b.get("prompt") or prop_b.get("label"))
+            prio_b = _ROLE_LAYER_PRIORITY.get(role_b, 1)
+            area_b = _box_area(box_b)
+            # Inject B's interior points as negative_coords for A when B is closer/higher-priority
+            # or a smaller prop sitting inside/on a larger container object.
+            is_foreground_over_a = (prio_b < prio_a) or (
+                prio_b == prio_a and role_a == "object" and area_b < area_a * 0.45
+            )
+            if not is_foreground_over_a:
+                continue
+            pts_b = prop_b.get("include") or [[(box_b[0] + box_b[2]) * 0.5, (box_b[1] + box_b[3]) * 0.5]]
+            for pt in pts_b[:2]:
+                if box_a[0] <= pt[0] <= box_a[2] and box_a[1] <= pt[1] <= box_a[3]:
+                    key = (round(pt[0], 4), round(pt[1], 4))
+                    if key not in existing_ex and len(prop_a["exclude"]) < 8:
+                        existing_ex.add(key)
+                        prop_a["exclude"].append([key[0], key[1]])
+    return prepared
+
+
+def _subtract_foreground_occluders(
+    region_masks: list[tuple[dict, Image.Image]],
+    width: int,
+    height: int,
+) -> list[tuple[dict, Image.Image]]:
+    """Subtract closer foreground silhouettes (characters, small props) from overlapped background/container masks."""
+    if len(region_masks) < 2:
+        return region_masks
+    total_pixels = width * height
+    areas = [mask.point(_BINARY_LUT).histogram()[255] for _, mask in region_masks]
+    updated: list[tuple[dict, Image.Image]] = []
+    for idx_a, (entry_a, mask_a) in enumerate(region_masks):
+        role_a = str(entry_a.get("role") or "") or classify_region_role(entry_a.get("label"))
+        prio_a = _ROLE_LAYER_PRIORITY.get(role_a, 1)
+        area_a = areas[idx_a]
+        occluders: list[Image.Image] = []
+        for idx_b, (entry_b, mask_b) in enumerate(region_masks):
+            if idx_a == idx_b:
+                continue
+            if _box_intersection_area(entry_a["box"], entry_b["box"]) <= 0.0:
+                continue
+            role_b = str(entry_b.get("role") or "") or classify_region_role(entry_b.get("label"))
+            prio_b = _ROLE_LAYER_PRIORITY.get(role_b, 1)
+            area_b = areas[idx_b]
+            if prio_b < prio_a or (prio_b == prio_a and role_a == "object" and area_b < area_a * 0.45):
+                occluders.append(mask_b)
+        if not occluders:
+            updated.append((entry_a, mask_a))
+            continue
+        combined_occ = _combine_masks(occluders)
+        carved = ImageChops.subtract(mask_a, combined_occ)
+        new_pbox = _valid_mask(carved, total_pixels, True)
+        if new_pbox is not None:
+            updated.append(({**entry_a, "box": _norm_box(new_pbox, width, height)}, carved))
+        else:
+            updated.append((entry_a, mask_a))
+    return updated
+
+
+def _add_hybrid_proposal_nodes(
+    graph: Graph,
+    source_node: str,
+    checkpoint: str,
+    prefix: str,
+    proposals: list[dict],
+    width: int,
+    height: int,
+    *,
+    use_bboxes: bool = True,
+):
+    """Attach text (+ glass-pane alias for windows) and native box+point SAM3_Detect branches into one graph."""
+    node_plan: list[tuple[dict, list[str], str | None]] = []
     for index, req in enumerate(proposals):
-        text_out = None
+        text_outs: list[str] = []
         prompt_text = str(req.get("prompt") or "").strip()
+        role = str(req.get("role") or "") or classify_region_role(prompt_text or req.get("label"))
         if prompt_text and prompt_text.isascii():
             text_enc = graph.add("CLIPTextEncode", clip=Graph.out(checkpoint, 1), text=prompt_text)
             t_thresh, t_refine = sam_detection_params(prompt_text)
-            role = str(req.get("role") or "") or classify_region_role(prompt_text)
             # Lower threshold for VLM-grounded openings (windows/skylights/doors with outdoor views);
             # _select_best_new_mask uses the VLM box + include/exclude points to filter false positives.
             if role == "opening" and (req.get("box") or req.get("include")):
@@ -641,20 +782,41 @@ def _add_hybrid_proposal_nodes(graph: Graph, source_node: str, checkpoint: str, 
                 threshold=t_thresh,
                 conditioning=Graph.out(text_enc),
             )
-            text_out = graph.add(MASK_OUTPUT_NODE, masks=Graph.out(tmask), filename_prefix=f"{prefix}/{index}_txt")
+            text_outs.append(graph.add(MASK_OUTPUT_NODE, masks=Graph.out(tmask), filename_prefix=f"{prefix}/{index}_txt"))
 
-        point_out = None
+            # For multi-pane windows with outdoor views, also probe "glass pane" and merge inside the VLM box.
+            if role == "opening" and "window" in prompt_text.lower() and prompt_text.lower() != "glass pane":
+                pane_enc = graph.add("CLIPTextEncode", clip=Graph.out(checkpoint, 1), text="glass pane")
+                pane_mask = graph.add(
+                    "SAM3_Detect",
+                    model=Graph.out(checkpoint),
+                    image=Graph.out(source_node),
+                    individual_masks=True,
+                    refine_iterations=t_refine,
+                    threshold=0.28,
+                    conditioning=Graph.out(pane_enc),
+                )
+                text_outs.append(graph.add(MASK_OUTPUT_NODE, masks=Graph.out(pane_mask), filename_prefix=f"{prefix}/{index}_pane"))
+
+        geom_out = None
         inc = list(req.get("include") or ())
-        if not inc and req.get("box"):
+        has_box = isinstance(req.get("box"), (list, tuple)) and len(req["box"]) == 4
+        if not inc and has_box:
             bx0, by0, bx1, by1 = req["box"]
             cx, cy = (bx0 + bx1) * 0.5, (by0 + by1) * 0.5
             if (bx1 - bx0) >= (by1 - by0):
                 inc = [[bx0 + (bx1 - bx0) * 0.35, cy], [bx0 + (bx1 - bx0) * 0.65, cy]]
             else:
                 inc = [[cx, by0 + (by1 - by0) * 0.35], [cx, by0 + (by1 - by0) * 0.65]]
-        if inc:
-            pos_px = norm_points_to_pixels(inc, width, height)
-            neg_px = norm_points_to_pixels(req.get("exclude") or (), width, height)
+        if inc or (use_bboxes and has_box):
+            geom_inputs: dict = {}
+            if use_bboxes and has_box:
+                geom_inputs["bboxes"] = norm_box_to_comfy_bbox(req["box"], width, height)
+            if inc:
+                geom_inputs["positive_coords"] = json.dumps(norm_points_to_pixels(inc, width, height))
+            neg_pts = req.get("exclude") or ()
+            if neg_pts or inc:
+                geom_inputs["negative_coords"] = json.dumps(norm_points_to_pixels(neg_pts, width, height))
             pmask = graph.add(
                 "SAM3_Detect",
                 model=Graph.out(checkpoint),
@@ -662,12 +824,11 @@ def _add_hybrid_proposal_nodes(graph: Graph, source_node: str, checkpoint: str, 
                 individual_masks=False,
                 refine_iterations=3,
                 threshold=0.48,
-                positive_coords=json.dumps(pos_px),
-                negative_coords=json.dumps(neg_px),
+                **geom_inputs,
             )
-            point_out = graph.add(MASK_OUTPUT_NODE, masks=Graph.out(pmask), filename_prefix=f"{prefix}/{index}_pt")
+            geom_out = graph.add(MASK_OUTPUT_NODE, masks=Graph.out(pmask), filename_prefix=f"{prefix}/{index}_pt")
 
-        node_plan.append((req, text_out, point_out))
+        node_plan.append((req, text_outs, geom_out))
     return node_plan
 
 
@@ -696,6 +857,9 @@ def segment_grounded(
     with Image.open(path) as source_img:
         width, height = source_img.size
 
+    enriched_proposals = _enrich_proposals_with_cross_excludes(proposals)
+    use_bboxes = _sam_supports_bboxes(services)
+
     client = uuid4().hex
     output_folder = Path(runtime.output_dir) / "h3" / "soundstage_masks" / client
     staged = services.media.stage_file(str(path), "soundstage_masks", reuse=True)
@@ -704,25 +868,31 @@ def segment_grounded(
     graph = Graph()
     source_node = graph.add("LoadImage", image=staged)
     checkpoint = graph.add("CheckpointLoaderSimple", ckpt_name=MODEL_SPECS[MODEL].local_name)
-    node_plan = _add_hybrid_proposal_nodes(graph, source_node, checkpoint, prefix, proposals, width, height)
+    node_plan = _add_hybrid_proposal_nodes(
+        graph, source_node, checkpoint, prefix, enriched_proposals, width, height, use_bboxes=use_bboxes
+    )
 
     def build_regions(outputs):
-        regions: list[dict] = []
+        region_masks: list[tuple[dict, Image.Image]] = []
         seen: list[Image.Image] = []
         report_items: list[dict] = []
         total_pixels = width * height
         with TemporaryDirectory(dir=manifest.parent) as temporary:
             scratch = Path(temporary)
-            for req, text_out, point_out in node_plan:
+            for req, text_outs, point_out in node_plan:
                 label_text = str(req.get("label") or req.get("prompt") or "")
                 prompt_text = str(req.get("prompt") or "")
                 role_text = str(req.get("role") or "") or classify_region_role(prompt_text or label_text)
                 item_entry = {"label": label_text, "prompt": prompt_text, "role": role_text, "status": "missed"}
-                if len(regions) >= max_regions:
+                if len(region_masks) >= max_regions:
                     item_entry["status"] = "capped"
                     report_items.append(item_entry)
                     continue
-                text_assets = (outputs.get(text_out) or {}).get("images", []) if text_out else []
+                text_assets = [
+                    asset
+                    for out_node in text_outs
+                    for asset in (outputs.get(out_node) or {}).get("images", [])
+                ]
                 point_assets = (outputs.get(point_out) or {}).get("images", []) if point_out else []
                 text_masks = _collect_masks(
                     text_assets, output_folder, total_pixels, merge=False, filter_full_frame=True
@@ -742,9 +912,8 @@ def segment_grounded(
                     report_items.append(item_entry)
                     continue
                 seen.append(small)
-                region_id = f"region_{len(regions) + 1}"
+                region_id = f"region_{len(region_masks) + 1}"
                 filename = f"{path.name}.{client}.{region_id}.png"
-                _save_rgba_mask(mask, scratch / filename)
                 entry = {
                     "id": region_id,
                     "label": label_text or region_id,
@@ -754,10 +923,17 @@ def segment_grounded(
                 }
                 if req.get("source"):
                     entry["source"] = str(req["source"])
-                regions.append(entry)
+                region_masks.append((entry, mask))
                 item_entry["status"] = "matched"
                 item_entry["region_id"] = region_id
                 report_items.append(item_entry)
+
+            # Carve out overlapping closer foreground silhouettes (characters, tabletop props) from background masks.
+            region_masks = _subtract_foreground_occluders(region_masks, width, height)
+            regions: list[dict] = []
+            for entry, mask in region_masks:
+                _save_rgba_mask(mask, scratch / entry["mask"])
+                regions.append(entry)
 
             check_cancelled()
             if verify_masks and regions:
