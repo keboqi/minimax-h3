@@ -431,7 +431,12 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "live_scenarios": scenario_store().list_scenarios(),
             "asr_engines": [{"id": eid, "label": label} for label, eid in audio_transcribe.ASR_ENGINE_CHOICES],
             "voice_design_engines": [
-                e for e in shared_vd.UNIFIED_VOICE_DESIGN_ENGINES if e != shared_vd.ENGINE_DRAMA3
+                shared_vd.ENGINE_QWEN,
+                *(
+                    e
+                    for e in shared_vd.UNIFIED_VOICE_DESIGN_ENGINES
+                    if e not in (shared_vd.ENGINE_QWEN, shared_vd.ENGINE_DRAMA3)
+                ),
             ],
             "voice_design_languages": list(VOICE_DESIGN_LANGUAGES),
             "music_models": music_models_catalog(

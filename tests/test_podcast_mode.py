@@ -2798,10 +2798,11 @@ class PodcastDecisionTests(unittest.TestCase):
         self.assertLess(abs(float(a[12799])), 1e-3, "Voiced tail must fade smoothly before appended zero pad")
         self.assertLess(abs(float(b[12799])), 1e-3, "Voiced tail must fade smoothly before appended zero pad")
 
-        # Boot payload should advertise decision availability and omit unsupported Drama 3 voice design engine.
+        # Boot payload should advertise decision availability, default Voice Design to Qwen, and omit Drama 3.
         boot = self.client.get("/podcast/api/boot").json()
         self.assertTrue(boot["decision_available"])
         self.assertNotIn("Drama 3", boot["voice_design_engines"])
+        self.assertEqual(boot["voice_design_engines"][0], "Qwen3-TTS VoiceDesign")
 
 
 class PodcastRoadmapTests(unittest.TestCase):
