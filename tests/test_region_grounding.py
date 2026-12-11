@@ -1,4 +1,4 @@
-"""Unit tests for Option 1 (Gemini Decision grid) and Option 2 (Vision LLM) SAM 3.1 region grounding."""
+"""Unit tests for Vision LLM SAM 3.1 region grounding and optional Gemini Decision mask verification."""
 
 import json
 from pathlib import Path
@@ -86,73 +86,6 @@ class RegionGroundingTests(unittest.TestCase):
             req = json.loads(kwargs["request_text"])
             self.assertEqual(req["shot_prompt"], "Detective stands in rain.")
             self.assertEqual(req["subjects"][0]["key"], "chen")
-
-    def test_ground_regions_decision_presence_and_grid_heatmap(self):
-        with TemporaryDirectory() as tmp:
-            still = Path(tmp) / "shot.jpg"
-            Image.new("RGB", (96, 64), (20, 30, 45)).save(still)
-
-            # Verify grid overlay helper renders a valid RGB JPEG.
-            grid_out = Path(tmp) / "grid_test.jpg"
-            region_grounding.render_grid_overlay(still, grid_out, cols=4, rows=3)
-            with Image.open(grid_out) as gimg:
-                self.assertEqual(gimg.size, (96, 64))
-                self.assertEqual(gimg.mode, "RGB")
-
-            call_count = 0
-
-            def fake_decide(questions, blocks, *, key, timeout=45):
-                nonlocal call_count
-                call_count += 1
-                if call_count == 1:
-                    # Presence check: only "person" and "lamp" are visible.
-                    out = {}
-                    for qk, q in questions.items():
-                        instr = q["instructions"]
-                        if "'person'" in instr:
-                            out[qk] = {"type": "noul", "noul": 0.94}
-                        elif "'lamp'" in instr:
-                            out[qk] = {"type": "noul", "noul": 0.85}
-                        else:
-                            out[qk] = {"type": "noul", "noul": 0.08}
-                    return out
-                # Grid check (4x3: A1..D3):
-                # person (c_idx=0) in A1, B1, C1 (left column col=0); lamp (c_idx=1) in B4 (col=3, row=1).
-                out = {}
-                for qk in questions:
-                    if qk in ("g_0_A1", "g_0_B1", "g_0_C1"):
-                        out[qk] = {"type": "noul", "noul": 0.90}
-                    elif qk == "g_1_B4":
-                        out[qk] = {"type": "noul", "noul": 0.88}
-                    else:
-                        out[qk] = {"type": "noul", "noul": 0.05}
-                return out
-
-            with (
-                patch.object(region_grounding.decisions, "resolve_decision_key", return_value="fake-key"),
-                patch.object(region_grounding.decisions, "prepare_input_blocks", return_value=[]),
-                patch.object(region_grounding.decisions, "decide", side_effect=fake_decide),
-            ):
-                proposals = region_grounding.ground_regions_decision(
-                    still,
-                    row={"prompt": "A person near a lamp."},
-                    grid_cols=4,
-                    grid_rows=3,
-                )
-
-            self.assertEqual(call_count, 2)
-            self.assertEqual([p["label"] for p in proposals], ["person", "lamp"])
-            person, lamp = proposals
-            self.assertEqual(person["source"], "decision")
-            self.assertEqual(person["role"], "character")
-            self.assertEqual(person["box"], [0.0, 0.0, 0.25, 1.0])
-            self.assertEqual(len(person["include"]), 3)
-            self.assertTrue(len(person["exclude"]) >= 1)
-
-            self.assertEqual(lamp["role"], "light_source")
-            self.assertEqual(lamp["box"], [0.75, 0.3333, 1.0, 0.6667])
-            self.assertEqual(len(lamp["include"]), 2)
-            self.assertTrue(lamp["merge"])
 
     def test_segment_grounded_and_optional_decision_mask_verification(self):
         with TemporaryDirectory() as tmp:
@@ -246,7 +179,16 @@ class RegionGroundingTests(unittest.TestCase):
             self.assertEqual(regions[0]["verify_score"], 0.92)
             self.assertEqual(effect_regions.read_regions(root, still.name, ["person", "lamp"]), regions)
 
-    def test_segment_with_mode_falls_back_to_concepts_when_grounding_unavailable(self):
+            # Grounding report records proposed vs caught vs verify-rejected items.
+            report = effect_regions.read_grounding_report(root, still.name)
+            self.assertIsNotNone(report)
+            self.assertEqual(report["proposed_count"], 2)
+            self.assertEqual(report["matched_count"], 1)
+            self.assertEqual(report["matched"], ["desk lantern"])
+            self.assertEqual(report["rejected_verify"], ["bad prop"])
+            self.assertEqual(report["missed"], [])
+
+    def test_segment_vlm_falls_back_to_concepts_when_grounding_unavailable(self):
         with TemporaryDirectory() as tmp:
             still = Path(tmp) / "shot.jpg"
             Image.new("RGB", (32, 32)).save(still)
@@ -254,9 +196,8 @@ class RegionGroundingTests(unittest.TestCase):
                 patch.object(region_grounding, "ground_regions_vlm", side_effect=H3Error("no key")),
                 patch.object(effect_regions, "segment", return_value=[{"id": "region_1", "label": "person"}]) as mock_seg,
             ):
-                res = effect_regions.segment_with_mode(
+                res = effect_regions.segment_vlm(
                     still,
-                    mode="vlm",
                     labels=["person"],
                     services=Mock(),
                     runtime=Mock(),

@@ -83,6 +83,7 @@ def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None,
         image = row["image_file"]
         labels, person_labels = effect_regions.concepts_with_people(row, subjects)
         regions = effect_regions.read_regions(folder, image, labels, dir_names=mask_names)
+        grounding_report = effect_regions.read_grounding_report(folder, image, dir_names=mask_names)
         repaired = fixes.get(row["shot_id"]) or {}
         if regions is not None and repaired.get("image") == image:
             replacements = repaired.get("regions") or {}
@@ -99,7 +100,7 @@ def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None,
             regions = merged
         depth_entry = effect_depth.read_depth(folder, image, depth_model, dir_names=depth_names)
         normal_entry = effect_normal.read_normal(folder, image, normal_model, dir_names=normal_names)
-        return labels, person_labels, regions, depth_entry, normal_entry
+        return labels, person_labels, regions, depth_entry, normal_entry, grounding_report
 
     if len(drawn_rows) > 4:
         with ThreadPoolExecutor(max_workers=min(12, len(drawn_rows))) as pool:
@@ -109,13 +110,13 @@ def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None,
 
     enriched_regions = effect_depth.enrich_regions_depth_batch(
         folder,
-        [(depth_entry, regions) for _, _, regions, depth_entry, _ in loaded],
+        [(depth_entry, regions) for _, _, regions, depth_entry, _, _ in loaded],
         depth_names=depth_names,
         mask_names=mask_names,
     )
 
     items = []
-    for row, (labels, person_labels, _, depth_entry, normal_entry), regions in zip(drawn_rows, loaded, enriched_regions):
+    for row, (labels, person_labels, _, depth_entry, normal_entry, grounding_report), regions in zip(drawn_rows, loaded, enriched_regions):
         shot_id = row["shot_id"]
         image = row["image_file"]
         entry = saved.get(shot_id) or {}
@@ -146,6 +147,8 @@ def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None,
         if normal_entry is not None:
             item["normal_file"] = normal_entry["png"]
             item["normal_meta"] = normal_entry["meta"]
+        if grounding_report is not None:
+            item["grounding_report"] = grounding_report
         items.append(item)
     return items
 
@@ -447,6 +450,7 @@ def public_pass(project, items, sounds, data):
                    "segmented": item["regions"] is not None, "effects": item["applied"],
                    "manual": item["manual"], "default": item["default"],
                    "proposal": format_shot_proposal(item),
+                   **({"grounding_report": item["grounding_report"]} if item.get("grounding_report") else {}),
                    "regions": describe_shot_regions(item["regions"], item.get("person_labels"), project=project)} for item in items],
         "proposal": proposal,
     }

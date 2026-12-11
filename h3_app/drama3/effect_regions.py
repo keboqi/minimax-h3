@@ -151,6 +151,24 @@ def manifest_path(folder, image, labels):
     return folder / MASK_FOLDER / f"{image}.{key}.json"
 
 
+def grounding_report_path(folder, image):
+    return Path(folder) / MASK_FOLDER / f"{image}.grounding.json"
+
+
+def read_grounding_report(folder, image, *, dir_names=None) -> dict | None:
+    report_name = f"{image}.grounding.json"
+    if dir_names is not None and report_name not in dir_names:
+        return None
+    path = grounding_report_path(folder, image)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _load_manifest(path: Path, *, known_files=None) -> list | None:
     try:
         regions = json.loads(path.read_text(encoding="utf-8"))

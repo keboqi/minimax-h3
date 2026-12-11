@@ -1,10 +1,11 @@
-"""Visual region grounding for SAM 3.1: Vision LLM (Option 2) and Gemini Decision grid (Option 1).
+"""Vision LLM region grounding for SAM 3.1 + optional Gemini Decision mask verification.
 
-Both grounders produce a unified list of normalized proposal dicts ready for
-hybrid text + point SAM 3.1 segmentation::
+``ground_regions_vlm`` asks a Vision LLM to detect visible scene elements in a
+finished Sound Stage still and returns normalized proposals for hybrid text +
+point SAM 3.1 segmentation::
 
     {
-        "id": "ground_1",
+        "id": "vlm_1",
         "label": "desk lantern",
         "prompt": "brass desk lamp",
         "role": "light_source",
@@ -12,8 +13,7 @@ hybrid text + point SAM 3.1 segmentation::
         "include": [[x, y], ...],          # normalized 0..1 interior points
         "exclude": [[x, y], ...],          # optional normalized 0..1 exterior points
         "merge": False,
-        "confidence": 0.91,                # optional 0..1 score
-        "source": "vlm" | "decision",
+        "source": "vlm",
     }
 """
 
@@ -23,63 +23,15 @@ from contextlib import ExitStack
 import json
 from math import isfinite
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, Mapping, Sequence
 
-from PIL import Image, ImageDraw
-
-from h3_app.drama3.effect_regions import (
-    MAX_REGIONS,
-    MERGE_LABELS,
-    OBJECTS,
-    classify_region_role,
-    concepts_with_people,
-)
+from h3_app.drama3.effect_regions import MAX_REGIONS, classify_region_role
 from h3_app.drama3.visual_plan import _reply_json
 from h3_app.errors import H3Error
 from h3_app.llm import decisions
 from h3_app.prompt_writers.common import read_system_prompt, write_prompt
 
-MODE_CONCEPTS = "concepts"
-MODE_VLM = "vlm"
-MODE_DECISION = "decision"
-DETECTION_MODES = (MODE_CONCEPTS, MODE_VLM, MODE_DECISION)
-
 VALID_ROLES = frozenset({"character", "light_source", "opening", "shelter", "surface", "display", "object"})
-
-GRID_COLS = 6
-GRID_ROWS = 4
-GRID_ROW_LETTERS = "ABCDEFGH"
-
-# Curated cinematic concepts probed in Gemini Decision Step 1 (merged with shot-derived concepts).
-DECISION_CORE_CANDIDATES = (
-    "person",
-    "window",
-    "skylight",
-    "door",
-    "archway",
-    "lamp",
-    "lantern",
-    "candle",
-    "fire",
-    "fireplace",
-    "umbrella",
-    "awning",
-    "pillar",
-    "puddle",
-    "screen",
-    "mirror",
-    "tree",
-    "vehicle",
-    "sign",
-    "table",
-    "chair",
-)
-
-
-def normalize_detection_mode(value: Any, *, default: str = MODE_CONCEPTS) -> str:
-    cleaned = str(value or "").strip().lower()
-    return cleaned if cleaned in DETECTION_MODES else default
 
 
 def _clamp01(value: float) -> float:
@@ -161,10 +113,6 @@ def _points_from_box(box: Sequence[float]) -> list[list[float]]:
     ]
 
 
-# ---------------------------------------------------------------------------
-# Option 2: Vision LLM Grounding (open-vocabulary label + box_2d + points)
-# ---------------------------------------------------------------------------
-
 def grounding_prompt_path(runtime=None) -> Path:
     if runtime is not None:
         systems = getattr(runtime, "prompt_systems", {}) or {}
@@ -221,7 +169,7 @@ def parse_vlm_grounding_reply(reply: str | Mapping[str, Any], *, max_regions: in
             "include": include,
             "exclude": exclude,
             "merge": merge,
-            "source": MODE_VLM,
+            "source": "vlm",
         }
         if box is not None:
             spec["box"] = box
@@ -240,7 +188,7 @@ def ground_regions_vlm(
     runtime=None,
     max_regions: int = MAX_REGIONS,
 ) -> list[dict[str, Any]]:
-    """Option 2: Use a Vision LLM (e.g. Gemini Flash) to detect & localize visible scene elements."""
+    """Use a Vision LLM to detect & localize visible scene elements for SAM 3.1."""
     img = Path(image_path)
     if not img.is_file():
         raise H3Error(f"Shot image not found for grounding: {img}")
@@ -296,294 +244,6 @@ def ground_regions_vlm(
         raise H3Error(status)
     return parse_vlm_grounding_reply(reply, max_regions=max_regions)
 
-
-# ---------------------------------------------------------------------------
-# Option 1: Gemini Decision Grounding (presence yes/no + labeled grid yes/no)
-# ---------------------------------------------------------------------------
-
-def grid_cell_id(col: int, row: int) -> str:
-    return f"{GRID_ROW_LETTERS[row]}{col + 1}"
-
-
-def grid_cell_bounds(col: int, row: int, cols: int = GRID_COLS, rows: int = GRID_ROWS) -> list[float]:
-    return [
-        _clamp01(col / cols),
-        _clamp01(row / rows),
-        _clamp01((col + 1) / cols),
-        _clamp01((row + 1) / rows),
-    ]
-
-
-def grid_cell_center(col: int, row: int, cols: int = GRID_COLS, rows: int = GRID_ROWS) -> list[float]:
-    return [_clamp01((col + 0.5) / cols), _clamp01((row + 0.5) / rows)]
-
-
-def render_grid_overlay(
-    image_path: str | Path,
-    out_path: str | Path,
-    *,
-    cols: int = GRID_COLS,
-    rows: int = GRID_ROWS,
-    max_side: int = 1024,
-) -> Path:
-    """Render a crisp, semi-transparent labeled spatial grid (A1..F4) onto a copy of the still."""
-    with Image.open(image_path) as base_img:
-        rgb = base_img.convert("RGB")
-    longest = max(rgb.size)
-    if max_side > 0 and longest > max_side:
-        scale = max_side / float(longest)
-        rgb = rgb.resize(
-            (max(1, round(rgb.size[0] * scale)), max(1, round(rgb.size[1] * scale))),
-            Image.Resampling.LANCZOS,
-        )
-    width, height = rgb.size
-    canvas = rgb.convert("RGBA")
-    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-
-    # Subtle cyan/white grid lines with dark halo for readability on both dark and bright scenes.
-    for c in range(1, cols):
-        x = round(c * width / cols)
-        draw.line([(x, 0), (x, height)], fill=(0, 0, 0, 140), width=3)
-        draw.line([(x, 0), (x, height)], fill=(240, 250, 255, 190), width=1)
-    for r in range(1, rows):
-        y = round(r * height / rows)
-        draw.line([(0, y), (width, y)], fill=(0, 0, 0, 140), width=3)
-        draw.line([(0, y), (width, y)], fill=(240, 250, 255, 190), width=1)
-
-    for r in range(rows):
-        for c in range(cols):
-            label = grid_cell_id(c, r)
-            x0 = round(c * width / cols) + 4
-            y0 = round(r * height / rows) + 4
-            try:
-                tbox = draw.textbbox((0, 0), label)
-                tw, th = tbox[2] - tbox[0], tbox[3] - tbox[1]
-            except AttributeError:
-                tw, th = len(label) * 6, 11
-            draw.rectangle((x0, y0, x0 + tw + 6, y0 + th + 4), fill=(10, 14, 18, 185))
-            draw.text((x0 + 3, y0 + 2), label, fill=(255, 245, 180, 245))
-
-    dest = Path(out_path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    Image.alpha_composite(canvas, overlay).convert("RGB").save(dest, format="JPEG", quality=88)
-    return dest
-
-
-def decision_candidate_concepts(
-    row: Mapping[str, Any] | None = None,
-    subjects: Mapping[str, Mapping[str, Any]] | None = None,
-    *,
-    extra_candidates: Sequence[str] = (),
-    max_candidates: int = 32,
-) -> list[str]:
-    """Build a deduplicated ASCII English candidate pool for Gemini Decision presence probing."""
-    shot_labels, _ = concepts_with_people(row or {}, subjects or {})
-    pool = list(dict.fromkeys([
-        *shot_labels,
-        *(c.strip().lower() for c in extra_candidates if isinstance(c, str) and c.strip() and c.isascii()),
-        *DECISION_CORE_CANDIDATES,
-        *OBJECTS,
-    ]))
-    return [item for item in pool if item and item.isascii()][:max(1, int(max_candidates))]
-
-
-def _proposal_from_grid_probs(
-    concept: str,
-    cell_probs: Mapping[tuple[int, int], float],
-    *,
-    cols: int = GRID_COLS,
-    rows: int = GRID_ROWS,
-    cell_threshold: float = 0.62,
-    fallback_threshold: float = 0.42,
-    exclude_threshold: float = 0.15,
-    presence_prob: float = 1.0,
-    index: int = 1,
-) -> dict[str, Any] | None:
-    """Convert a 2D grid probability map for one concept into box + include/exclude SAM 3.1 points."""
-    ranked = sorted(cell_probs.items(), key=lambda kv: kv[1], reverse=True)
-    if not ranked:
-        return None
-    hits = [(coord, prob) for coord, prob in ranked if prob >= cell_threshold]
-    if not hits:
-        top_coord, top_prob = ranked[0]
-        if top_prob < fallback_threshold:
-            return None
-        hits = [(top_coord, top_prob)]
-
-    hit_coords = [coord for coord, _ in hits]
-    hit_set = set(hit_coords)
-    min_c = min(c for c, _ in hit_coords)
-    max_c = max(c for c, _ in hit_coords)
-    min_r = min(r for _, r in hit_coords)
-    max_r = max(r for _, r in hit_coords)
-    box = [
-        _clamp01(min_c / cols),
-        _clamp01(min_r / rows),
-        _clamp01((max_c + 1) / cols),
-        _clamp01((max_r + 1) / rows),
-    ]
-
-    # Pick up to 4 highest-confidence cell centers as include points.
-    include = [grid_cell_center(c, r, cols, rows) for (c, r), _ in hits[:4]]
-    if len(include) == 1:
-        # Spread a second interior point inside the same cell so SAM receives 2 distinct interior points.
-        c0, r0 = hit_coords[0]
-        b = grid_cell_bounds(c0, r0, cols, rows)
-        include = _points_from_box(b)
-
-    # Pick up to 4 low-probability immediate neighbor cells as exclude points for cleaner edges.
-    neighbor_candidates: list[tuple[float, tuple[int, int]]] = []
-    seen_neighbors: set[tuple[int, int]] = set()
-    for c, r in hit_coords:
-        for dc, dr in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            nc, nr = c + dc, r + dr
-            if 0 <= nc < cols and 0 <= nr < rows and (nc, nr) not in hit_set and (nc, nr) not in seen_neighbors:
-                seen_neighbors.add((nc, nr))
-                prob = cell_probs.get((nc, nr), 1.0)
-                if prob <= exclude_threshold:
-                    neighbor_candidates.append((prob, (nc, nr)))
-    neighbor_candidates.sort(key=lambda item: item[0])
-    exclude = [grid_cell_center(c, r, cols, rows) for _, (c, r) in neighbor_candidates[:4]]
-
-    return {
-        "id": f"dec_{index}",
-        "label": concept,
-        "prompt": concept.lower(),
-        "role": classify_region_role(concept),
-        "box": box,
-        "include": include,
-        "exclude": exclude,
-        "merge": concept.lower() in MERGE_LABELS,
-        "confidence": round(float(presence_prob), 4),
-        "source": MODE_DECISION,
-    }
-
-
-def ground_regions_decision(
-    image_path: str | Path,
-    *,
-    row: Mapping[str, Any] | None = None,
-    subjects: Mapping[str, Mapping[str, Any]] | None = None,
-    api_key: str = "",
-    max_regions: int = MAX_REGIONS,
-    extra_candidates: Sequence[str] = (),
-    grid_cols: int = GRID_COLS,
-    grid_rows: int = GRID_ROWS,
-    presence_threshold: float = 0.60,
-    cell_threshold: float = 0.62,
-    exclude_threshold: float = 0.15,
-) -> list[dict[str, Any]]:
-    """Option 1: Pure Gemini Decision grounding (presence yes/no batch + labeled grid heatmap)."""
-    img = Path(image_path)
-    if not img.is_file():
-        raise H3Error(f"Shot image not found for Decision grounding: {img}")
-    key = decisions.resolve_decision_key(api_key, required=True, action="Decision region grounding")
-    assert key is not None
-
-    candidates = decision_candidate_concepts(row, subjects, extra_candidates=extra_candidates)
-    if not candidates:
-        return []
-
-    shot_hint = _norm_text((row or {}).get("prompt", ""), 400)
-    header_parts = ["Inspect this Sound Stage still image and determine which objects are clearly visible."]
-    if shot_hint:
-        header_parts.append(f"Shot description (for context only — judge strictly by what is visible): {shot_hint}")
-
-    # Step 1: Batched presence check across all candidate concepts in 1 Decision request.
-    presence_qs = {
-        f"p_{idx}": decisions.yes_no(
-            f"Is a '{concept}' clearly visible in this image?",
-            yes=f"At least one '{concept}' is visibly drawn in the scene.",
-            no=f"No '{concept}' is visible in this image.",
-        )
-        for idx, concept in enumerate(candidates)
-    }
-    with ExitStack() as stack:
-        blocks = decisions.prepare_input_blocks(
-            [decisions.text("\n".join(header_parts)), decisions.media_spec(img, resolution="medium")],
-            key=key,
-            stack=stack,
-            default_resolution="medium",
-            question_count=len(presence_qs),
-        )
-        presence_answers = decisions.decide(presence_qs, blocks, key=key, timeout=45)
-
-    present: list[tuple[str, float]] = []
-    for idx, concept in enumerate(candidates):
-        prob = decisions.yes_probability(presence_answers.get(f"p_{idx}"))
-        if prob is not None and prob >= presence_threshold:
-            present.append((concept, prob))
-    present.sort(key=lambda item: item[1], reverse=True)
-    present = present[:max(1, int(max_regions))]
-    if not present:
-        return []
-
-    # Step 2: Render labeled spatial grid and localize each present concept in 1 Decision request.
-    with TemporaryDirectory() as tmpdir:
-        grid_img = render_grid_overlay(
-            img,
-            Path(tmpdir) / "grid.jpg",
-            cols=grid_cols,
-            rows=grid_rows,
-        )
-        grid_qs: dict[str, dict[str, Any]] = {}
-        meta_by_q: dict[str, tuple[int, int, int]] = {}
-        for c_idx, (concept, _prob) in enumerate(present):
-            for r in range(grid_rows):
-                for c in range(grid_cols):
-                    cid = grid_cell_id(c, r)
-                    qk = f"g_{c_idx}_{cid}"
-                    grid_qs[qk] = decisions.yes_no(
-                        f"Does grid cell {cid} contain part of the '{concept}'?",
-                        yes=f"The '{concept}' visibly overlaps grid cell {cid}.",
-                        no=f"Grid cell {cid} does not contain the '{concept}'.",
-                    )
-                    meta_by_q[qk] = (c_idx, c, r)
-
-        with ExitStack() as stack:
-            blocks = decisions.prepare_input_blocks(
-                [
-                    decisions.text(
-                        f"This still image has a {grid_cols}x{grid_rows} labeled grid "
-                        f"({grid_cell_id(0, 0)} to {grid_cell_id(grid_cols - 1, grid_rows - 1)}). "
-                        "For each question, judge whether the named object visibly overlaps that labeled grid cell."
-                    ),
-                    decisions.media_spec(grid_img, resolution="medium"),
-                ],
-                key=key,
-                stack=stack,
-                default_resolution="medium",
-                question_count=len(grid_qs),
-            )
-            grid_answers = decisions.decide(grid_qs, blocks, key=key, timeout=60)
-
-    probs_by_concept: list[dict[tuple[int, int], float]] = [{} for _ in present]
-    for qk, (c_idx, c, r) in meta_by_q.items():
-        prob = decisions.yes_probability(grid_answers.get(qk))
-        if prob is not None:
-            probs_by_concept[c_idx][(c, r)] = prob
-
-    proposals: list[dict[str, Any]] = []
-    for c_idx, (concept, pres_prob) in enumerate(present):
-        prop = _proposal_from_grid_probs(
-            concept,
-            probs_by_concept[c_idx],
-            cols=grid_cols,
-            rows=grid_rows,
-            cell_threshold=cell_threshold,
-            exclude_threshold=exclude_threshold,
-            presence_prob=pres_prob,
-            index=len(proposals) + 1,
-        )
-        if prop is not None:
-            proposals.append(prop)
-    return proposals
-
-
-# ---------------------------------------------------------------------------
-# Optional Post-SAM Mask Verification via Gemini Decision
-# ---------------------------------------------------------------------------
 
 def verify_region_masks(
     overlay_image_path: str | Path,

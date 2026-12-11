@@ -18,7 +18,9 @@ from h3_app.drama3.effect_regions import (
     classify_region_role,
     concepts,
     concepts_with_people,
+    grounding_report_path,
     manifest_path,
+    read_grounding_report,
     read_regions,
     refine_regions_with_decision,
     sam_detection_params,
@@ -689,12 +691,19 @@ def segment_grounded(
     def build_regions(outputs):
         regions: list[dict] = []
         seen: list[Image.Image] = []
+        report_items: list[dict] = []
         total_pixels = width * height
         with TemporaryDirectory(dir=manifest.parent) as temporary:
             scratch = Path(temporary)
             for req, text_out, point_out in node_plan:
+                label_text = str(req.get("label") or req.get("prompt") or "")
+                prompt_text = str(req.get("prompt") or "")
+                role_text = str(req.get("role") or "") or classify_region_role(prompt_text or label_text)
+                item_entry = {"label": label_text, "prompt": prompt_text, "role": role_text, "status": "missed"}
                 if len(regions) >= max_regions:
-                    break
+                    item_entry["status"] = "capped"
+                    report_items.append(item_entry)
+                    continue
                 text_assets = (outputs.get(text_out) or {}).get("images", []) if text_out else []
                 point_assets = (outputs.get(point_out) or {}).get("images", []) if point_out else []
                 text_masks = _collect_masks(
@@ -705,26 +714,31 @@ def segment_grounded(
                 )
                 chosen = _select_best_new_mask(text_masks, point_masks, req, width, height)
                 if chosen is None:
+                    report_items.append(item_entry)
                     continue
                 mask, nbox = chosen
                 small = _small_binary(mask)
                 if any(_same_mask(small, other) for other in seen):
+                    item_entry["status"] = "duplicate"
+                    report_items.append(item_entry)
                     continue
                 seen.append(small)
                 region_id = f"region_{len(regions) + 1}"
                 filename = f"{path.name}.{client}.{region_id}.png"
                 _save_rgba_mask(mask, scratch / filename)
-                role = str(req.get("role") or "") or classify_region_role(req.get("prompt") or req.get("label"))
                 entry = {
                     "id": region_id,
-                    "label": str(req.get("label") or req.get("prompt") or region_id),
-                    "role": role,
+                    "label": label_text or region_id,
+                    "role": role_text,
                     "mask": filename,
                     "box": nbox,
                 }
                 if req.get("source"):
                     entry["source"] = str(req["source"])
                 regions.append(entry)
+                item_entry["status"] = "matched"
+                item_entry["region_id"] = region_id
+                report_items.append(item_entry)
 
             check_cancelled()
             if verify_masks and regions:
@@ -735,13 +749,21 @@ def segment_grounded(
                     scores = verify_region_masks(overlay_path, regions, api_key=api_key)
                     if scores:
                         kept = []
+                        rejected_ids = set()
                         for reg in regions:
                             sc = scores.get(reg["id"])
                             if sc is not None and sc < min_verify_prob:
+                                rejected_ids.add(reg["id"])
                                 continue
                             if sc is not None:
                                 reg = {**reg, "verify_score": sc}
                             kept.append(reg)
+                        for item_entry in report_items:
+                            rid = item_entry.get("region_id")
+                            if rid in scores:
+                                item_entry["verify_score"] = scores[rid]
+                            if rid in rejected_ids:
+                                item_entry["status"] = "rejected_verify"
                         regions = kept
 
             for reg in regions:
@@ -749,15 +771,28 @@ def segment_grounded(
             saved = scratch / "regions.json"
             saved.write_text(json.dumps(regions), encoding="utf-8")
             saved.replace(manifest)
+
+            report = {
+                "source": str(proposals[0].get("source") or "vlm") if proposals else "vlm",
+                "proposed_count": len(report_items),
+                "matched_count": len(regions),
+                "items": report_items,
+                "matched": [it["label"] for it in report_items if it["status"] == "matched"],
+                "missed": [it["label"] for it in report_items if it["status"] == "missed"],
+                "duplicates": [it["label"] for it in report_items if it["status"] == "duplicate"],
+                "rejected_verify": [it["label"] for it in report_items if it["status"] == "rejected_verify"],
+            }
+            report_tmp = scratch / "grounding.json"
+            report_tmp.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+            report_tmp.replace(grounding_report_path(folder, path.name))
         return regions
 
     return _execute_mask_graph(graph.nodes, client, output_folder, services, build_regions)
 
 
-def segment_with_mode(
+def segment_vlm(
     path: Path | str,
     *,
-    mode: str = "concepts",
     labels=(),
     row=None,
     subjects=None,
@@ -769,40 +804,26 @@ def segment_with_mode(
     refine_roles: bool = False,
     fallback_to_concepts: bool = True,
 ) -> list[dict]:
-    """Run SAM 3.1 segmentation using 'concepts' (legacy), 'vlm' (Option 2), or 'decision' (Option 1)."""
-    from h3_app.drama3.region_grounding import (
-        MODE_CONCEPTS,
-        MODE_DECISION,
-        MODE_VLM,
-        ground_regions_decision,
-        ground_regions_vlm,
-        normalize_detection_mode,
-    )
+    """Run Vision LLM grounding followed by hybrid text + point SAM 3.1 segmentation."""
+    from h3_app.drama3.region_grounding import ground_regions_vlm
 
-    resolved_mode = normalize_detection_mode(mode, default=MODE_CONCEPTS)
     label_list = list(labels) if labels else (concepts(row, subjects or {}) if row is not None else [])
-
-    if resolved_mode == MODE_CONCEPTS:
-        return segment(path, label_list, services, runtime, refine_roles=refine_roles, api_key=api_key)
+    def _fallback():
+        if refine_roles:
+            return segment(path, label_list, services, runtime, refine_roles=True, api_key=api_key)
+        return segment(path, label_list, services, runtime)
 
     try:
-        if resolved_mode == MODE_VLM:
-            proposals = ground_regions_vlm(
-                path, row=row, subjects=subjects, writer=writer, runtime=runtime
-            )
-        elif resolved_mode == MODE_DECISION:
-            proposals = ground_regions_decision(
-                path, row=row, subjects=subjects, api_key=api_key
-            )
-        else:
-            proposals = []
+        proposals = ground_regions_vlm(
+            path, row=row, subjects=subjects, writer=writer, runtime=runtime
+        )
     except H3Error:
         if fallback_to_concepts and label_list:
-            return segment(path, label_list, services, runtime, refine_roles=refine_roles, api_key=api_key)
+            return _fallback()
         raise
 
     if not proposals and fallback_to_concepts and label_list:
-        return segment(path, label_list, services, runtime, refine_roles=refine_roles, api_key=api_key)
+        return _fallback()
 
     return segment_grounded(
         path,

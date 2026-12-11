@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from fastapi import Body, Request
 
-from h3_app.drama3 import effect_enhancement, region_grounding
+from h3_app.drama3 import effect_enhancement
 from h3_app.drama3.visual_timing import shot_speech_cues
 from h3_app.errors import H3Error
 from h3_app.jobs import check_cancelled
@@ -131,7 +131,6 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
         depth_model = settings["depth_model"]
         normal_model = settings["normal_model"]
         target_items = [find_effect_shot(items, body)] if body.get("shot_id") else items
-        detection_mode = region_grounding.normalize_detection_mode(body.get("detection_mode"))
         force_resegment = bool(body.get("force", False))
         verify_masks = bool(body.get("verify_masks", False))
         pending_map: dict[tuple[str, tuple[str, ...]], dict] = {}
@@ -147,47 +146,54 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
         owner, session = owner_of(request), session_of(request)
         runtime = export.deps.runtime_config()
         refine_roles = bool(body.get("decision_refine", False))
-        writer = writer_service(body) if detection_mode == region_grounding.MODE_VLM else None
-        decision_key = str(body.get("gemini_api_key") or (writer[1] if writer and len(writer) > 1 else "") or "")
+        writer = writer_service(body)
+        decision_key = str(body.get("gemini_api_key") or (writer[1] if len(writer) > 1 else "") or "")
 
         def work(run):
             failures = []
             resegmented_images: set[str] = set()
+            total_proposed = 0
+            total_matched = 0
 
             def generate():
+                nonlocal total_proposed, total_matched
                 services = export.deps.generation_services()
                 if pending:
                     effect_regions.prepare(services)
                     for index, (image, labels) in enumerate(pending, 1):
-                        run.status = f"Segmenting shot {index}/{len(pending)} with SAM 3.1…"
+                        run.status = f"Segmenting shot {index}/{len(pending)} with VLM + SAM 3.1…"
                         check_cancelled()
                         try:
-                            if detection_mode == region_grounding.MODE_CONCEPTS:
-                                effect_regions.segment(folder / image, labels, services, runtime, refine_roles=True, api_key=decision_key) if refine_roles else effect_regions.segment(folder / image, labels, services, runtime)
-                            else:
-                                cur_item = pending_map[(image, labels)]
-                                subj_info = cur_item.get("subjects_info") or ()
-                                row_ctx = {
-                                    "prompt": cur_item.get("prompt", ""),
-                                    "beat": cur_item.get("beat", ""),
-                                    "subjects": [s["key"] for s in subj_info if s.get("key")],
-                                }
-                                subj_ctx = {
-                                    s["key"]: {"kind": s.get("kind", ""), "anchor": s.get("description", "")}
-                                    for s in subj_info if s.get("key")
-                                }
-                                effect_regions.segment_with_mode(
-                                    folder / image,
-                                    mode=detection_mode,
-                                    labels=labels,
-                                    row=row_ctx,
-                                    subjects=subj_ctx,
-                                    services=services,
-                                    runtime=runtime,
-                                    writer=writer,
-                                    api_key=decision_key,
-                                    verify_masks=verify_masks,
-                                    refine_roles=refine_roles,
+                            cur_item = pending_map[(image, labels)]
+                            subj_info = cur_item.get("subjects_info") or ()
+                            row_ctx = {
+                                "prompt": cur_item.get("prompt", ""),
+                                "beat": cur_item.get("beat", ""),
+                                "subjects": [s["key"] for s in subj_info if s.get("key")],
+                            }
+                            subj_ctx = {
+                                s["key"]: {"kind": s.get("kind", ""), "anchor": s.get("description", "")}
+                                for s in subj_info if s.get("key")
+                            }
+                            effect_regions.segment_vlm(
+                                folder / image,
+                                labels=labels,
+                                row=row_ctx,
+                                subjects=subj_ctx,
+                                services=services,
+                                runtime=runtime,
+                                writer=writer,
+                                api_key=decision_key,
+                                verify_masks=verify_masks,
+                                refine_roles=refine_roles,
+                            )
+                            rep = effect_regions.read_grounding_report(folder, image)
+                            if rep:
+                                total_proposed += int(rep.get("proposed_count") or 0)
+                                total_matched += int(rep.get("matched_count") or 0)
+                                run.status = (
+                                    f"Shot {index}/{len(pending)}: VLM detected {rep.get('proposed_count', 0)}"
+                                    f" → SAM caught {rep.get('matched_count', 0)}"
                                 )
                             if force_resegment:
                                 resegmented_images.add(image)
@@ -224,6 +230,8 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                 raise H3Error(f"SAM 3.1 could not segment these shots. {failures[0]}")
             if pending:
                 run.status = f"Processed {len(pending) - len(failures)} shots."
+                if total_proposed:
+                    run.status += f" VLM detected {total_proposed} → SAM caught {total_matched}."
                 if failures:
                     run.status += f" {len(failures)} failed and can be retried."
             elif depth_images:
@@ -503,7 +511,23 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                                 run.status = f"Segmenting shot {cur_item['index'] + 1} with SAM 3.1…"
                                 effect_regions.prepare(services)
                                 check_cancelled()
-                                effect_regions.segment(cur_folder / cur_item["image"], cur_item["labels"], services, runtime)
+                                subj_info = cur_item.get("subjects_info") or ()
+                                effect_regions.segment_vlm(
+                                    cur_folder / cur_item["image"],
+                                    labels=cur_item["labels"],
+                                    row={
+                                        "prompt": cur_item.get("prompt", ""),
+                                        "beat": cur_item.get("beat", ""),
+                                        "subjects": [s["key"] for s in subj_info if s.get("key")],
+                                    },
+                                    subjects={
+                                        s["key"]: {"kind": s.get("kind", ""), "anchor": s.get("description", "")}
+                                        for s in subj_info if s.get("key")
+                                    },
+                                    services=services,
+                                    runtime=runtime,
+                                    writer=writer,
+                                )
                                 yield run.status
                             if need_depth:
                                 run.status = f"Estimating depth for shot {cur_item['index'] + 1} with Depth Pro 2…"
