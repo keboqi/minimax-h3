@@ -315,12 +315,13 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
   }), "Verify masks");
   const formatReportItem = (it) => {
     const promptNote = it.prompt && it.prompt.toLowerCase() !== String(it.label || "").toLowerCase() ? ` [${it.prompt}]` : "";
-    if (it.status === "matched") return `✓ ${it.label}${promptNote}`;
+    const viaNote = it.via ? ` · ${it.via}` : "";
+    if (it.status === "matched") return `✓ ${it.label}${promptNote}${viaNote}`;
     if (it.status === "missed") return `✗ ${it.label}${promptNote} (SAM missed)`;
-    if (it.status === "duplicate") return `≈ ${it.label}${promptNote} (duplicate)`;
+    if (it.status === "duplicate") return `≈ ${it.label}${promptNote}${viaNote} (duplicate)`;
     if (it.status === "rejected_verify") {
       const pct = typeof it.verify_score === "number" ? ` ${Math.round(it.verify_score * 100)}%` : "";
-      return `✗ ${it.label}${promptNote} (verify filtered${pct})`;
+      return `✗ ${it.label}${promptNote}${viaNote} (verify filtered${pct})`;
     }
     return `… ${it.label}${promptNote} (${it.status || "skipped"})`;
   };

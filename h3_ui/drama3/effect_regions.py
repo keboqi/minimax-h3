@@ -286,14 +286,20 @@ def _mask_point_hits(mask, points, width: int, height: int) -> float:
     return hits / len(points)
 
 
-def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height: int):
+def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height: int, *, return_source: bool = False):
     total_pixels = width * height
     include = req.get("include") or []
     exclude = req.get("exclude") or []
     hint_box = req.get("box")
+    role = str(req.get("role") or "") or classify_region_role(req.get("prompt") or req.get("label"))
     want_merge = bool(req.get("merge")) or (
         req.get("prompt") in MERGE_LABELS and not include and hint_box is None
+    ) or (
+        role == "opening" and hint_box is not None and len(text_masks) > 1
     )
+
+    def _pack(mask, nbox, via):
+        return (mask, nbox, via) if return_source else (mask, nbox)
 
     def valid_norm(masks):
         out = []
@@ -312,11 +318,12 @@ def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height
             if (hint_box is None or _box_containment(nbox, hint_box) >= 0.2 or _box_iou(nbox, hint_box) >= 0.1)
             and (not exclude or _mask_point_hits(mask, exclude, width, height) < 0.5)
         ]
-        pool = matching or [mask for mask, _ in valid_text]
-        combined = _combine_masks(pool)
-        pbox = _valid_mask(combined, total_pixels, True)
-        if pbox:
-            return combined, _norm_box(pbox, width, height)
+        if matching or hint_box is None:
+            pool = matching or [mask for mask, _ in valid_text]
+            combined = _combine_masks(pool)
+            pbox = _valid_mask(combined, total_pixels, True)
+            if pbox:
+                return _pack(combined, _norm_box(pbox, width, height), "merged")
 
     def score_candidate(mask, nbox, *, source_bonus: float, consensus_bonus: float = 0.0) -> tuple[float, bool]:
         score = source_bonus + consensus_bonus
@@ -342,17 +349,17 @@ def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height
     scored = []
     for idx, (mask, nbox) in enumerate(valid_text):
         agree = max((_mask_iou(text_small[idx], ps) for ps in point_small), default=0.0)
-        scored.append((*score_candidate(mask, nbox, source_bonus=0.25, consensus_bonus=0.55 if agree >= 0.45 else 0.0), mask, nbox))
+        scored.append((*score_candidate(mask, nbox, source_bonus=0.25, consensus_bonus=0.55 if agree >= 0.45 else 0.0), mask, nbox, "text"))
     for idx, (mask, nbox) in enumerate(valid_point):
         agree = max((_mask_iou(point_small[idx], ts) for ts in text_small), default=0.0)
-        scored.append((*score_candidate(mask, nbox, source_bonus=0.0, consensus_bonus=0.35 if agree >= 0.45 else 0.0), mask, nbox))
+        scored.append((*score_candidate(mask, nbox, source_bonus=0.0, consensus_bonus=0.35 if agree >= 0.45 else 0.0), mask, nbox, "point"))
     if not scored:
         return None
     scored.sort(key=lambda entry: entry[0], reverse=True)
-    best_score, best_matched, best_mask, best_box = scored[0]
+    best_score, best_matched, best_mask, best_box, best_via = scored[0]
     if (include or hint_box is not None) and (best_score < -0.5 or not best_matched):
         return None
-    return best_mask, best_box
+    return _pack(best_mask, best_box, best_via)
 
 
 def segment_new_regions(
@@ -712,11 +719,12 @@ def segment_grounded(
                 point_masks = _collect_masks(
                     point_assets, output_folder, total_pixels, merge=False, filter_full_frame=True
                 )
-                chosen = _select_best_new_mask(text_masks, point_masks, req, width, height)
+                chosen = _select_best_new_mask(text_masks, point_masks, req, width, height, return_source=True)
                 if chosen is None:
                     report_items.append(item_entry)
                     continue
-                mask, nbox = chosen
+                mask, nbox, match_via = chosen
+                item_entry["via"] = match_via
                 small = _small_binary(mask)
                 if any(_same_mask(small, other) for other in seen):
                     item_entry["status"] = "duplicate"
