@@ -5669,10 +5669,11 @@ class AmphionLiveBackendTests(unittest.TestCase):
         self.assertAlmostEqual(dec_a["yield_threshold"], 0.008, places=4)
         self.assertEqual(dec_a["yield_window"], 3)
         self.assertEqual(dec_a["yield_speech_grace_frames"], 3)
-        self.assertEqual(dec_a["bias_window"], [4, 34])
-        # Opener gets negative opening_pad_bias (eager), listener gets positive opening_pad_bias (stays quiet at t=0).
-        self.assertLess(dec_a["opening_pad_bias"], 0.0)
-        self.assertGreater(dec_b["opening_pad_bias"], 1.5)
+        self.assertEqual(dec_a["bias_window"], [6, 36])
+        # Opener gets brisk negative opening_pad_bias; listener gets gentler negative opening_pad_bias (never positive,
+        # since AmphionLive only applies opening_pad_bias inside bias_window AFTER the opener speaks).
+        self.assertLess(dec_a["opening_pad_bias"], dec_b["opening_pad_bias"])
+        self.assertLess(dec_b["opening_pad_bias"], 0.0)
         # Backchannel levels scale barge-in eagerness from calm ("low") to lively banter ("high").
         dec_low = amphion_serving.amphion_decode_overrides(backchannel_level="low")
         dec_high = amphion_serving.amphion_decode_overrides(backchannel_level="high")
@@ -5710,7 +5711,7 @@ class AmphionLiveBackendTests(unittest.TestCase):
             pace_realtime=True,
         )
         try:
-            self.assertLess(fast_pair._adaptive_step_delay_s(active_pairs=1), 0.08)
+            self.assertLess(fast_pair._adaptive_step_delay_s(active_pairs=1), 0.09)
             self.assertAlmostEqual(
                 fast_pair._adaptive_step_delay_s(active_pairs=4),
                 schema.FRAME_SAMPLES / float(schema.SAMPLE_RATE_NATIVE),
@@ -5868,6 +5869,131 @@ class AmphionLiveBackendTests(unittest.TestCase):
         self.assertEqual(amp_open.call_args.kwargs.get("step_pace_s"), 0.0)
         self.assertEqual(len(rec.frames_a), 3)
         self.assertTrue(any(e.get("type") == "status" and "AmphionLive" in str(e.get("status")) for e in events))
+
+    def test_amphion_playout_priming_prevents_mid_word_silence_holes(self) -> None:
+        from h3_app.podcast import amphion_serving
+
+        # Build a 160 ms @ 48 kHz patch (7680 samples -> 3840 @ 24 kHz) with constant 0.25 amplitude.
+        patch_160ms = np.full(7680, int(0.25 * 32767), dtype="<i2").tobytes()
+        events_q: list[str | bytes] = []
+        closed = {"v": False}
+
+        class _StepWs:
+            def settimeout(self, _t: float) -> None:
+                pass
+
+            def send(self, _d, opcode=None) -> None:
+                pass
+
+            def recv(self):
+                if closed["v"]:
+                    return b""
+                if events_q:
+                    return events_q.pop(0)
+                time.sleep(0.01)
+                raise TimeoutError()
+
+            def close(self) -> None:
+                closed["v"] = True
+
+        stream = amphion_serving._AmphionSessionStream(_StepWs(), label="prime-test")
+        try:
+            # Reply starts and 1st 160 ms patch arrives (3840 < 4800 prime threshold): must wait to prime, NOT pop+zero-pad.
+            events_q.append(json.dumps({"type": "reply.started", "frame": 1}))
+            events_q.append(patch_160ms)
+            time.sleep(0.06)
+            f0, _, m0 = stream.pop_tick(schema.FRAME_SAMPLES)
+            self.assertTrue(m0["is_pad"])
+            self.assertTrue(m0["in_reply"])
+            self.assertEqual(m0["buffered_samples"], 3840)
+
+            # 2nd 160 ms patch arrives (total 7680 >= 4800): primes and pops 2 full contiguous ticks (3200 + 3200 = 6400),
+            # leaving 1280 samples intact — and while reply is still active, MUST NOT zero-pad those 1280 samples!
+            events_q.append(patch_160ms)
+            time.sleep(0.06)
+            f1, _, m1 = stream.pop_tick(schema.FRAME_SAMPLES)
+            f2, _, m2 = stream.pop_tick(schema.FRAME_SAMPLES)
+            f3, _, m3 = stream.pop_tick(schema.FRAME_SAMPLES)
+            self.assertFalse(m1["is_pad"])
+            self.assertFalse(m2["is_pad"])
+            self.assertGreater(float(np.min(np.abs(f1[100:-100]))), 0.1)
+            self.assertGreater(float(np.min(np.abs(f2[100:-100]))), 0.1)
+            self.assertTrue(m3["is_pad"], "Partial 1280-sample remainder mid-reply must stay buffered, not zero-padded")
+            self.assertEqual(m3["buffered_samples"], 1280)
+
+            # Once reply.done arrives, the final 1280-sample tail flushes cleanly with a fade-out.
+            events_q.append(json.dumps({"type": "reply.done", "frame": 8, "reason": "eos", "text": "Hi"}))
+            time.sleep(0.06)
+            f4, _, m4 = stream.pop_tick(schema.FRAME_SAMPLES)
+            self.assertFalse(m4["is_pad"])
+            self.assertFalse(m4["in_reply"])
+            self.assertEqual(m4["buffered_samples"], 0)
+            self.assertGreater(float(np.max(np.abs(f4[:1000]))), 0.1)
+            self.assertAlmostEqual(float(f4[-1]), 0.0, places=5)
+        finally:
+            stream.close()
+
+    def test_amphion_beat_director_breaks_repetition_loops_and_advances_beats(self) -> None:
+        from h3_app.podcast import amphion_serving
+
+        injected: list[tuple[str, str, bool]] = []
+
+        class _FakePair:
+            def __init__(self) -> None:
+                self.in_reply = {"host_a": False, "host_b": False}
+
+            def is_in_reply(self, role: str) -> bool:
+                return self.in_reply[role]
+
+            def inject_text(self, role: str, text: str, *, respond: bool = False) -> None:
+                injected.append((role, text, respond))
+
+        beats = [
+            {"speaker": "host_a", "text": "122B total parameters but only 10B active experts fire per frame"},
+            {"speaker": "host_b", "text": "NVFP4 quantization shrinks 122B weights to fit on a single 96GB Blackwell GPU"},
+            {"speaker": "host_a", "text": "Real-time 7.5Hz streaming latency stays under 200ms end to end"},
+        ]
+        director = amphion_serving.AmphionBeatDirector(
+            beats=beats,
+            target_duration_s=60.0,
+            language="en",
+            is_final_chapter=False,
+            next_chapter_title="Audio Mastering Tricks",
+            name_a="Alex",
+            name_b="Maya",
+        )
+        pair = _FakePair()
+        silent = np.zeros(schema.FRAME_SAMPLES, dtype=np.float32)
+
+        def _tick(t: int, elapsed: float, ta: str = "", tb: str = "", in_a: bool = False, in_b: bool = False):
+            pair.in_reply["host_a"] = in_a
+            pair.in_reply["host_b"] = in_b
+            step = haru_serving.DuplexTick(
+                silent, silent, ta, tb,
+                {"is_pad": not bool(ta), "in_reply": in_a},
+                {"is_pad": not bool(tb), "in_reply": in_b},
+            )
+            director.observe_tick(t, elapsed, step, pair, a_spoke_frames=20, b_spoke_frames=20)
+
+        # Simulate the exact greedy echo loop reported by the user:
+        _tick(1, 1.0, tb="The 122B is the full model size, but only 10B active weights load into VRAM and the rest stays off-chip.")
+        _tick(5, 2.0, ta="Got it—so the 122B is the total, but only 10B loads into VRAM. That's the trick keeping latency low.")
+        _tick(10, 3.5, tb="Yep, exactly. Only the active experts get loaded into VRAM, so the rest stays off-chip and keeps it snappy.")
+        # Repetition circuit breaker must have fired and injected Beat 2 to idle host_a with respond=False!
+        self.assertGreaterEqual(len(injected), 1)
+        role0, cue0, resp0 = injected[0]
+        self.assertEqual(role0, "host_a")
+        self.assertIs(resp0, False)
+        self.assertIn("[STAGE NOTE:", cue0)
+        self.assertIn("NVFP4", cue0)
+
+        # Advance to scheduled beat 3 window (~76% -> 45.6s) while beat 3 is still uncovered.
+        _tick(280, 46.0)
+        self.assertTrue(any("200ms" in cue for _, cue, _ in injected), f"Expected scheduled beat 3 cue in {injected}")
+
+        # Advance past 80% closing window (50s) -> must inject closing bridge cue referencing next chapter.
+        _tick(340, 50.0)
+        self.assertTrue(any("Audio Mastering Tricks" in cue for _, cue, _ in injected), f"Expected closing bridge cue in {injected}")
 
 
 if __name__ == "__main__":

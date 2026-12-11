@@ -2023,6 +2023,9 @@ def _run_crosswired_websocket_scene(
     meta_out: dict[str, Any] | None = None,
     on_frame_progress: Callable[[float, float], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
+    beats: list[dict[str, Any]] | None = None,
+    is_final_chapter: bool = False,
+    next_chapter_title: str = "",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Cross-wire two concurrent `haru_vllm` `/v1/realtime?duplex=1` sessions over a conversational time window."""
     eff_target_s = clamp(float(target_duration_s or DEFAULT_SCENE_DURATION_S), 10.0, float(SCENE_DURATION_RANGE_S[1]))
@@ -2076,6 +2079,29 @@ def _run_crosswired_websocket_scene(
         stopped_naturally = False
         stop_reason = "hard_cap"
 
+        amphion_director = (
+            amphion_serving.AmphionBeatDirector(
+                beats=beats,
+                target_duration_s=eff_target_s,
+                language=str(card_a.get("language") or card_b.get("language") or "en"),
+                is_final_chapter=is_final_chapter,
+                next_chapter_title=next_chapter_title,
+                name_a=str(card_a.get("name") or "Host A"),
+                name_b=str(card_b.get("name") or "Host B"),
+            )
+            if config.backend == "amphion_live" and callable(getattr(pair, "inject_text", None))
+            else None
+        )
+        if amphion_director is not None:
+            amphion_director.observe_tick(
+                0,
+                FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE),
+                tick0,
+                pair,
+                a_spoke_frames=a_spoke_frames,
+                b_spoke_frames=b_spoke_frames,
+            )
+
         for tick in range(1, eff_max_frames):
             check_cancelled()
             # Cross-wire: feed Host B's previous 133 ms frame into session A, and Host A's into session B.
@@ -2114,6 +2140,16 @@ def _run_crosswired_websocket_scene(
                 total_mutual_pad_frames += 1
                 if mutual_pad_run > max_mutual_pad_run:
                     max_mutual_pad_run = mutual_pad_run
+
+            if amphion_director is not None:
+                amphion_director.observe_tick(
+                    tick,
+                    (tick + 1) * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE),
+                    step,
+                    pair,
+                    a_spoke_frames=a_spoke_frames,
+                    b_spoke_frames=b_spoke_frames,
+                )
 
             if tick % 15 == 0:
                 elapsed_audio_s = (tick + 1) * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
@@ -2330,6 +2366,8 @@ def render_dual_stem_scene(
     clean_ref_b_b64: str | None = None
 
     beats = [b for b in (scene.get("display_script") or []) if isinstance(b, dict) and str(b.get("text") or "").strip()]
+    is_final_chapter = scene_index >= len(scenes) - 1
+    next_chapter_title = str(scenes[scene_index + 1].get("title") or "").strip() if not is_final_chapter else ""
 
     def _run_attempt(
         attempt_tweak: str,
@@ -2399,6 +2437,9 @@ def render_dual_stem_scene(
             meta_out=meta_buf,
             on_frame_progress=frame_progress_cb,
             report=report_cb,
+            beats=beats,
+            is_final_chapter=is_final_chapter,
+            next_chapter_title=next_chapter_title,
         )
 
         # On-demand seamless continuation: if Haru stalled after real speech OR ended far short of a long
@@ -2491,6 +2532,9 @@ def render_dual_stem_scene(
                 meta_out=leg_meta,
                 on_frame_progress=frame_progress_cb,
                 report=report_cb,
+                beats=rem_beats,
+                is_final_chapter=is_final_chapter,
+                next_chapter_title=next_chapter_title,
             )
             leg_voiced = int(leg_meta.get("a_spoke_frames") or 0) + int(leg_meta.get("b_spoke_frames") or 0)
             if leg_meta.get("dead_air_stall") and leg_voiced < 4:
@@ -2564,6 +2608,9 @@ def render_dual_stem_scene(
                     meta_out=wrap_meta,
                     on_frame_progress=frame_progress_cb,
                     report=report_cb,
+                    beats=wrap_beats,
+                    is_final_chapter=is_final_chapter,
+                    next_chapter_title=next_chapter_title,
                 )
                 wrap_voiced = int(wrap_meta.get("a_spoke_frames") or 0) + int(wrap_meta.get("b_spoke_frames") or 0)
                 if wrap_voiced >= 4 and not bool(wrap_meta.get("dead_air_stall")):
