@@ -12,6 +12,18 @@ from .visuals import FPS, TRANSITIONS, Shot, normalize_transition
 from .visual_effects import CAMERA_IMPULSE_PRESETS, EFFECT_PRESETS, check_effects
 
 
+# The planner selects bare preset IDs before any masks or light tracks exist.
+# Keep the richer editor descriptions available to post-draw enhancement.
+_PLAN_DESCRIPTIONS = {
+    "light_3d": "Relight a subject in depth. Show a dominant fixture or opening and nearby surfaces that receive its light.",
+    "env_light": "Relight the whole setting. Establish a clear sky direction outdoors or a window and bounce surfaces indoors.",
+    "rain": "Depth-layered rain across the shot. Show exposed wet ground and clear shelter edges.",
+    "snow": "Drifting snow across the shot. Show exposed surfaces, contrasting silhouettes and shelter boundaries.",
+    "scanlines": "Apply scanlines across the whole image only for a view through a display.",
+    "water_reflection": "Add moving reflections to a broad lower water plane with a visible shoreline or subject above it.",
+}
+
+
 def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
@@ -312,12 +324,16 @@ def plan_request(settings, minimum):
     if not cues:
         raise H3Error("This mix has no timed dialogue. Generate a mix before planning.")
     speakers = _speakers(settings, cues)
+    presets = {
+        name: {**spec, "description": _PLAN_DESCRIPTIONS.get(name, spec["description"])}
+        for name, spec in EFFECT_PRESETS.items()
+    }
     return json.dumps(dict(title=settings.get("title"), duration=None if settings.get("untimed") else duration,
                            timing="untimed" if settings.get("untimed") else "anchored", script=settings.get("script", ""),
                            anchor_format="cue (zero-based dialogue index), offset (fraction 0 <= offset < 1)",
                            min_shots=int(minimum), max_shots=MAX_SHOTS if settings.get("untimed") else shot_cap(duration, minimum),
                            **({"speakers": speakers} if speakers else {}), cues=cues,
-                           sounds=settings.get("sounds") or [], effect_presets=EFFECT_PRESETS), ensure_ascii=False)
+                           sounds=settings.get("sounds") or [], effect_presets=presets), ensure_ascii=False)
 
 
 def full_plan_prompt(settings, minimum, *, runtime):

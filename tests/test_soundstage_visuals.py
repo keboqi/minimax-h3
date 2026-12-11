@@ -730,6 +730,29 @@ class IllustratedMixTests(unittest.TestCase):
         self.assertIn("metric depth", effects_req["application_modes"]["behind"])
         self.assertIn("Depth-occluded", effects_req["presets"]["sunbeams"]["description"])
 
+    def test_effect_ready_example_compiles_without_baking_playback_into_stills(self):
+        from h3_app.soundstage import effect_enhancement
+        from h3_app.soundstage.visual_plan import check_plan_reply, full_plan_prompt
+
+        settings = {"duration": 10, "chunks": [{"name": "Mara", "text": "Too late.", "start": 0, "end": 10}]}
+        runtime = SimpleNamespace(prompt_systems={"Sound Stage visuals": Path("prompts/prompt_soundstage_visuals.txt")})
+        system, request = full_plan_prompt(settings, 2, runtime=runtime).split("\n\n----- USER REQUEST -----\n\n")
+        presets = json.loads(request)["effect_presets"]
+        self.assertEqual(set(presets), set(effect_enhancement.CATALOG))
+        self.assertNotIn("tracks", presets["light_3d"]["description"])
+        self.assertIn("tracks", effect_enhancement.CATALOG["light_3d"]["description"])
+
+        example = system[system.index("{", system.index("OUTPUT JSON CONTRACT")):]
+        plan, shots = check_plan_reply(example, settings, 2)
+        self.assertEqual([row["effects"] for row in plan["shots"]], [["rain"], ["rack_focus"]])
+        self.assertEqual([shot.first for shot in shots], [0, 120])
+        self.assertEqual(shots[0].references, ("mara", "station"))
+        self.assertEqual(shots[1].references, ("mara", "watch", "station"))
+        self.assertIn("exposed platform", shots[0].prompt)
+        self.assertIn("cracked ivory dial", shots[1].prompt)
+        self.assertNotIn("rack_focus", shots[1].prompt)
+        self.assertNotIn("rain", shots[1].prompt.lower())
+
     def test_plan_shots_retries_once_on_validation_error_and_normalizes_transition_and_null_effects(self):
         settings = {"duration": 10, "chunks": [{"name": "Ana", "text": "Wait here.", "start": 0, "end": 5}]}
         runtime = SimpleNamespace(prompt_systems={"Sound Stage visuals": Path("prompts/prompt_soundstage_visuals.txt")})
