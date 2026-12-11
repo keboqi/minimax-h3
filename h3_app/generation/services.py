@@ -147,6 +147,10 @@ class EnsureYuE2Models(Protocol):
     def __call__(self, model_choice: str) -> bool: ...
 
 
+class EnsureAceMusicFlashModels(Protocol):
+    def __call__(self, model_choice: str) -> bool: ...
+
+
 class EnsureProfileModel(Protocol):
     def __call__(self, profile_key: str, profile: ModelProfile, mode: str) -> bool: ...
 
@@ -188,6 +192,10 @@ class MissingQwenImage21ModelNames(Protocol):
 
 
 class MissingYuE2ModelNames(Protocol):
+    def __call__(self, model_choice: str) -> list[str]: ...
+
+
+class MissingAceMusicFlashModelNames(Protocol):
     def __call__(self, model_choice: str) -> list[str]: ...
 
 
@@ -287,6 +295,7 @@ class ModelsServices:
     ensure_music3_models: EnsureMusic3Models
     ensure_qwen_image21_models: EnsureQwenImage21Models
     ensure_yue2_models: EnsureYuE2Models
+    ensure_ace_music_flash_models: EnsureAceMusicFlashModels
     ensure_profile_model: EnsureProfileModel
     ensure_seedvr2_upscale_models: EnsureSeedvr2UpscaleModels
     ensure_single_frame_image_vae: EnsureSingleFrameImageVae
@@ -297,6 +306,7 @@ class ModelsServices:
     missing_music3_model_names: MissingMusic3ModelNames
     missing_qwen_image21_model_names: MissingQwenImage21ModelNames
     missing_yue2_model_names: MissingYuE2ModelNames
+    missing_ace_music_flash_model_names: MissingAceMusicFlashModelNames
     trt_vae_decoder_paths: TrtVaeDecoderPaths
     unload_comfy_models: UnloadComfyModels
     h3_text_encoder_settings: H3TextEncoderSettings

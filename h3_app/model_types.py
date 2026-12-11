@@ -25,6 +25,7 @@ from h3_models import (
     MUSIC3_MODEL_CHOICES,
     MUSIC3_SHARED_MODEL_KEYS,
     YUE2_MODEL_CHOICES,
+    ACE_MUSIC_FLASH_MODEL_CHOICES,
     SEEDVR2_MODEL_CHOICES,
 )
 
@@ -217,3 +218,10 @@ def yue2_model_keys(model_choice: str) -> tuple[str, ...]:
     if choice not in YUE2_MODEL_CHOICES:
         raise H3Error(f"Unknown YuE2 model: {model_choice}")
     return (YUE2_MODEL_CHOICES[choice],)
+
+
+def ace_music_flash_model_keys(model_choice: str) -> tuple[str, ...]:
+    choice = str(model_choice)
+    if choice not in ACE_MUSIC_FLASH_MODEL_CHOICES:
+        raise H3Error(f"Unknown ACE Music V1 Flash model: {model_choice}")
+    return (ACE_MUSIC_FLASH_MODEL_CHOICES[choice],)

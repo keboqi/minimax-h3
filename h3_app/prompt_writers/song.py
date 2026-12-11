@@ -308,3 +308,45 @@ def enhance_yue2_prompt(
         )
         new_lyrics = song_brief.instrumental_tags(plan)
     return new_style, new_lyrics, status
+
+
+@gemma.uses_writer_key
+def enhance_ace_music_flash_prompt(
+    prompt: str,
+    model: str,
+    temporary_api_key: str,
+    lyrics: str,
+    duration: float = 120,
+    backend: str = "Gemini",
+    openai_api_key: str = "",
+    openai_model: str = DEFAULT_OPENAI_PROMPT_MODEL,
+    vocals: str = song_brief.AUTO,
+    language: str = song_brief.AUTO,
+    use: str = song_brief.AUTO,
+    lyrics_policy: str = song_brief.KEEP_LYRICS,
+    notes: str = "",
+    openai_base_url: str | None = None,
+    *,
+    runtime: RuntimeConfig,
+) -> tuple[str, str, str]:
+    """Draft a natural-language caption and structured lyrics for ACE Music V1 Flash."""
+    return enhance_music3_prompt(
+        prompt,
+        model,
+        temporary_api_key,
+        lyrics,
+        None,
+        None,
+        None,
+        backend=backend,
+        openai_api_key=openai_api_key,
+        openai_model=openai_model,
+        duration=duration,
+        vocals=vocals,
+        language=language,
+        use=use,
+        lyrics_policy=lyrics_policy,
+        notes=notes,
+        openai_base_url=openai_base_url,
+        runtime=runtime,
+    )

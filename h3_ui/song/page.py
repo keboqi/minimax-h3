@@ -20,14 +20,20 @@ from fastapi import Body, FastAPI, Request
 
 from h3_app import song_brief
 from h3_app.capabilities import engines_for_task
+from h3_app.catalog import ACE_MUSIC_FLASH_DEFAULTS
 from h3_app.errors import H3Error
+from h3_app.generation import ace_music_flash as ace_music_flash_generation
+from h3_app.generation.requests import AceMusicFlashRequest
 from h3_app import media_review
 from h3_app.jobs import JOBS
+from h3_app.prompt_writers import song as song_writer
 from h3_app.provenance import render_snapshot
 from h3_app.reference_metadata import describe_reference
+from h3_models import ACE_MUSIC_FLASH_MODEL_CHOICES
 
 from ..engine_readiness import song_issue
 from ..job_admission import execute_accepted
+from ..job_bindings import owned_generation
 from ..page_fields import (
     FieldSpec, change_writer, coerce, global_llm_summary, option_row,
     path_of as _path_of, plain, quote_path as _quote, resolve_page_writer, spec_of, update_value, writer_rows,
@@ -39,22 +45,23 @@ from ..page_routes import (
 from ..page_runs import Run, Runs, guarded
 from ..page_state import OwnerPageState, private_page_root
 from ..song_controls import DURATION_PRESETS, QUICK_FIXES, SECTION_INSERTS, STARTERS, reused_score_lyrics
-from ..song_takes import MAX_TAKES, describe_takes, take_label
+from ..song_takes import MAX_TAKES, describe_takes, take_facts as song_take_facts, take_label
 
 STATIC = Path(__file__).with_name("page")
 STATIC_TYPES = {"app.js": "application/javascript", "app.css": "text/css"}
 ROUTE = "/song"
 API = f"{ROUTE}/api"
-ENGINES = ("music", "yue2")
+ENGINES = ("music", "yue2", "ace_music_flash")
+SCORE_ENGINES = frozenset({"yue2", "ace_music_flash"})
 GENERATE, WRITE = "generate", "write"
 # One take at a time per owner, whichever model sings it; each model's draft has its own Write.
 TAKE_KEY = "song"
 BUSY = {GENERATE: "A take is already being made.", WRITE: "The writer is already working on this song."}
 REFERENCE_LIMIT = 3  # Music 3's writer reads up to three pictures.
-# The draft's description is Music 3's caption and YuE2's style, by the names their generations take.
-DESCRIPTION = {"music": "caption", "yue2": "style"}
+# The draft's description is Music 3 / ACE Music Flash's caption and YuE2's style.
+DESCRIPTION = {"music": "caption", "yue2": "style", "ace_music_flash": "caption"}
 # The engine names the song check and the writers know.
-CHECK_ENGINE = {"music": "MiniMax Music 3", "yue2": "YuE2"}
+CHECK_ENGINE = {"music": "MiniMax Music 3", "yue2": "YuE2", "ace_music_flash": "ACE Music V1 Flash"}
 WRITE_FAILED = "Prompt enhancement failed"
 
 # What each generation takes, in its order: draft text by name, every other value from the options.
@@ -63,34 +70,115 @@ JOB_ORDER = {
     "yue2": ("model", "style", "lyrics", "abc", "mode", "duration", "seed", "steps", "cfg", "temperature", "top_p",
              "top_k", "repetition_penalty", "max_abc_tokens", "abc_temperature", "abc_top_p", "abc_top_k",
              "abc_repetition_penalty", "abc_penalty_window", "tiled"),
+    "ace_music_flash": (
+        "model", "caption", "lyrics", "abc", "mode", "duration", "seed", "steps", "cfg", "loop_depth",
+        "temperature", "top_p", "top_k", "repetition_penalty", "penalty_window", "max_abc_tokens",
+        "abc_temperature", "abc_top_p", "abc_top_k", "abc_repetition_penalty", "abc_penalty_window", "tiled",
+    ),
 }
 DRAFT_TEXT = ("caption", "style", "lyrics", "abc")
 # What a take remembers of the draft that made it, as the Gradio take history did.
 TAKE_DRAFT = {
     "music": ("caption", "lyrics", "duration", "vocals", "language", "use"),
     "yue2": ("style", "lyrics", "abc", "mode", "duration", "vocals", "language", "use"),
+    "ace_music_flash": ("caption", "lyrics", "abc", "mode", "duration", "vocals", "language", "use"),
 }
 # Options the brief and the score show themselves; Generation settings shows the rest by group.
 BRIEF = ("duration", "vocals", "language", "use", "lyrics_policy", "mode")
 GROUPS = (
     ("Model & seed", "Which weights load, and a fixed seed to repeat a take."),
     ("Sampling", "How the song is sampled."),
-    ("Score writing", "How YuE2 plans the ABC score before it sings."),
+    ("Score writing", "How the model plans the ABC score before it sings."),
     ("Decode", "Memory use while the audio is decoded."),
 )
 GROUP_OF = {
-    "model": 0, "seed": 0,
+    "model": 0, "seed": 0, "loop_depth": 0,
     "steps": 1, "cfg": 1, "ar_cfg": 1, "top_k": 1, "temperature": 1, "top_p": 1, "repetition_penalty": 1,
+    "penalty_window": 1,
     "max_abc_tokens": 2, "abc_temperature": 2, "abc_top_p": 2, "abc_top_k": 2, "abc_repetition_penalty": 2,
     "abc_penalty_window": 2,
     "tiled": 3,
 }
 
 
+def ace_music_flash_fields() -> dict[str, FieldSpec]:
+    """Native FieldSpecs for ACE Music V1 Flash (no legacy Gradio view required)."""
+    d = ACE_MUSIC_FLASH_DEFAULTS
+    specs = {
+        "model": FieldSpec(
+            "choice", "Checkpoint", d["model"],
+            tuple((name, name) for name in ACE_MUSIC_FLASH_MODEL_CHOICES),
+            hint="INT8 ConvRot single-file checkpoint (~6.9 GB); downloads on first use.",
+        ),
+        "duration": FieldSpec(
+            "int", "Maximum seconds", d["duration"], minimum=1, maximum=600, step=1,
+            hint="A length limit up to 10 minutes (600 s); the song may finish sooner.",
+        ),
+        "seed": FieldSpec("int", "Seed (-1 random)", d["seed"]),
+        "loop_depth": FieldSpec(
+            "int", "Loop depth", d["loop_depth"], minimum=1, maximum=20, step=1,
+            hint="Passes through the looped transformer core per token (default 2; 1 is fastest, 3 is deeper).",
+        ),
+        "mode": FieldSpec(
+            "choice", "Composition", d["mode"],
+            (("Plan ABC score (best)", "abc"), ("No score (fastest)", "off")),
+            hint="Planning an ABC score first gives stronger melody and clearer song form.",
+        ),
+        "steps": FieldSpec("int", "Diffusion steps", d["steps"], minimum=1, maximum=100, step=1),
+        "cfg": FieldSpec("num", "Diffusion CFG", d["cfg"], minimum=0, maximum=20, step=0.05),
+        "temperature": FieldSpec("num", "Music temperature", d["temperature"], minimum=0.05, maximum=2.0, step=0.05),
+        "top_p": FieldSpec("num", "Music top-p", d["top_p"], minimum=0.01, maximum=1.0, step=0.01),
+        "top_k": FieldSpec("int", "Music top-k", d["top_k"], minimum=1, maximum=1000, step=1),
+        "repetition_penalty": FieldSpec(
+            "num", "Music repetition penalty", d["repetition_penalty"], minimum=1.0, maximum=2.0, step=0.005,
+        ),
+        "penalty_window": FieldSpec(
+            "int", "Music penalty window", d["penalty_window"], minimum=0, maximum=100, step=1,
+        ),
+        "max_abc_tokens": FieldSpec("int", "Maximum ABC tokens", d["max_abc_tokens"], minimum=1, maximum=8192, step=1),
+        "abc_temperature": FieldSpec("num", "ABC temperature", d["abc_temperature"], minimum=0.05, maximum=2.0, step=0.05),
+        "abc_top_p": FieldSpec("num", "ABC top-p", d["abc_top_p"], minimum=0.01, maximum=1.0, step=0.01),
+        "abc_top_k": FieldSpec("int", "ABC top-k", d["abc_top_k"], minimum=1, maximum=1000, step=1),
+        "abc_repetition_penalty": FieldSpec(
+            "num", "ABC repetition penalty", d["abc_repetition_penalty"], minimum=1.0, maximum=2.0, step=0.005,
+        ),
+        "abc_penalty_window": FieldSpec(
+            "int", "ABC penalty window", d["abc_penalty_window"], minimum=0, maximum=100, step=1,
+        ),
+        "tiled": FieldSpec(
+            "bool", "Tiled audio decode", d["tiled_decode"],
+            hint="Recommended for long songs to reduce peak VRAM.",
+        ),
+        "vocals": FieldSpec(
+            "choice", "Who sings", song_brief.AUTO,
+            tuple((c, c) for c in song_brief.VOCAL_CHOICES),
+            hint="Auto picks a voice that suits the idea.",
+        ),
+        "language": FieldSpec(
+            "choice", "Lyric language", song_brief.AUTO,
+            tuple((c, c) for c in song_brief.LANGUAGE_CHOICES),
+            hint="Auto follows your idea's language.",
+        ),
+        "use": FieldSpec(
+            "choice", "Made for", song_brief.AUTO,
+            tuple((c, c) for c in song_brief.USE_CHOICES),
+            hint="Shapes structure and ending.",
+        ),
+        "lyrics_policy": FieldSpec(
+            "choice", "Your lyrics when you press Write", song_brief.KEEP_LYRICS,
+            tuple((c, c) for c in song_brief.LYRICS_POLICIES),
+        ),
+    }
+    return {key_of("ace_music_flash", name): spec for name, spec in specs.items()}
+
+
 def fields_of(views: Mapping[str, Any]) -> dict[str, FieldSpec]:
-    """Each model's options by job name, as its unseen Gradio view declares them."""
-    return {key_of(engine, name): spec_of(getattr(views[engine], name))
-            for engine in ENGINES for name in (*GROUP_OF, *BRIEF) if getattr(views[engine], name, None) is not None}
+    """Each model's options by job name, as its unseen Gradio view or native spec declares them."""
+    out = {key_of(engine, name): spec_of(getattr(views[engine], name))
+           for engine in ENGINES if engine in views
+           for name in (*GROUP_OF, *BRIEF) if getattr(views[engine], name, None) is not None}
+    out.update(ace_music_flash_fields())
+    return out
 
 
 @dataclass(frozen=True)
@@ -140,12 +228,14 @@ def blank_draft() -> dict[str, Any]:
             "previous": None}
 
 
-def score_and_mode(take: Mapping[str, Any], current_mode: str) -> tuple[str, str, dict[str, str]]:
+def score_and_mode(take: Mapping[str, Any], current_mode: str, *, engine: str = "yue2") -> tuple[str, str, dict[str, str]]:
     """A take's score, the composition mode to sing it in, and the words it was sung with."""
     value = take.get("score") or ""
     if not value:
         raise H3Error(f"Take {take.get('number')} planned no score to reuse.")
     words = {"score": value, "lyrics": str((take.get("draft") or {}).get("lyrics") or "")}
+    if engine == "ace_music_flash":
+        return value, "abc", words
     # Sing a score in the mode it was planned in: a melody-only score is not a full arrangement.
     planned = take.get("score_mode")
     if planned in {"full", "melody"}:
@@ -170,15 +260,57 @@ class SongPageState(OwnerPageState):
         *,
         library: Callable[[], Any],
     ) -> SongPageState:
+        deps = services.engine_deps
+
+        def _generate_ace_music_flash(
+            model_choice, caption, lyrics, abc, mode, max_duration, seed, steps, cfg, loop_depth,
+            temperature, top_p, top_k, repetition_penalty, penalty_window, max_abc_tokens,
+            abc_temperature, abc_top_p, abc_top_k, abc_repetition_penalty, abc_penalty_window,
+            tiled_decode,
+        ):
+            request = AceMusicFlashRequest(
+                model_choice=model_choice, caption=caption, lyrics=lyrics, abc=abc, mode=mode,
+                max_duration=max_duration, seed=seed, steps=steps, cfg=cfg, loop_depth=loop_depth,
+                temperature=temperature, top_p=top_p, top_k=top_k, repetition_penalty=repetition_penalty,
+                penalty_window=penalty_window, max_abc_tokens=max_abc_tokens,
+                abc_temperature=abc_temperature, abc_top_p=abc_top_p, abc_top_k=abc_top_k,
+                abc_repetition_penalty=abc_repetition_penalty, abc_penalty_window=abc_penalty_window,
+                tiled_decode=tiled_decode,
+            )
+            yield from ace_music_flash_generation.generate_ace_music_flash(
+                request, deps.generation_services(), deps.runtime_config(),
+            )
+
+        if "ace_music_flash" not in JOBS.callbacks:
+            JOBS.callbacks["ace_music_flash"] = owned_generation(
+                _generate_ace_music_flash, "ace_music_flash", input_names=JOB_ORDER["ace_music_flash"],
+            )
+
+        def _enhance_ace_music_flash(
+            caption, model, temporary_api_key, lyrics, duration,
+            backend="Gemini", openai_api_key="", openai_model="", vocals="Auto", language="Auto",
+            use="Auto", lyrics_policy="Keep my lyrics", notes="", openai_base_url=None,
+        ):
+            return song_writer.enhance_ace_music_flash_prompt(
+                caption, model, temporary_api_key, lyrics, duration,
+                backend=backend, openai_api_key=openai_api_key, openai_model=openai_model,
+                vocals=vocals, language=language, use=use, lyrics_policy=lyrics_policy,
+                notes=notes, openai_base_url=openai_base_url, runtime=deps.runtime_config(),
+            )
+
         return cls(
             SongPageServices(
-                root=lambda: private_song_root(services.engine_deps.runtime_config(), JOBS.store.root),
+                root=lambda: private_song_root(deps.runtime_config(), JOBS.store.root),
                 fields=fields_of(engine_views),
                 enhance={
                     "music": engine_handlers["music"].enhance_music3_prompt,
                     "yue2": engine_handlers["yue2"].enhance_yue2_prompt,
+                    "ace_music_flash": _enhance_ace_music_flash,
                 },
-                take_facts={engine: engine_handlers[engine].take_facts for engine in ("music", "yue2")},
+                take_facts={
+                    **{engine: engine_handlers[engine].take_facts for engine in ("music", "yue2")},
+                    "ace_music_flash": lambda value: song_take_facts(value, deps.resolve_result),
+                },
                 interrupt=services.interrupt,
                 library=library,
             )
@@ -265,6 +397,11 @@ class SongPageState(OwnerPageState):
                     writer["backend"], writer["openai_api_key"], writer["openai_model"], option("duration"),
                     option("vocals"), option("language"), option("use"), option("lyrics_policy"), draft["notes"],
                     base_url)
+        if engine == "ace_music_flash":
+            return (draft["description"], writer["model"], writer["gemini_api_key"], draft["lyrics"],
+                    option("duration"), writer["backend"], writer["openai_api_key"], writer["openai_model"],
+                    option("vocals"), option("language"), option("use"), option("lyrics_policy"), draft["notes"],
+                    base_url)
         return (draft["description"], writer["model"], writer["gemini_api_key"], draft["lyrics"], option("mode"),
                 option("duration"), writer["backend"], writer["openai_api_key"], writer["openai_model"],
                 option("vocals"), option("language"), option("use"), option("lyrics_policy"), draft["notes"],
@@ -339,10 +476,10 @@ class SongPageState(OwnerPageState):
 
     def reuse_score(self, state: dict[str, Any], index) -> None:
         engine = state["engine"]
-        if engine != "yue2":
-            raise H3Error("Only YuE2 plans a score.")
+        if engine not in SCORE_ENGINES:
+            raise H3Error("Only YuE2 and ACE Music V1 Flash plan a score.")
         current = state["options"][key_of(engine, "mode")]
-        score, mode, words = score_and_mode(self.take_at(state, index), current)
+        score, mode, words = score_and_mode(self.take_at(state, index), current, engine=engine)
         state["drafts"][engine]["abc"] = score
         state["options"][key_of(engine, "mode")] = mode
         state["drafts"][engine]["score_words"] = words
@@ -364,7 +501,7 @@ class SongPageState(OwnerPageState):
         draft, options = state["drafts"][engine], state["options"]
         option = lambda name: options[key_of(engine, name)]
         words = ""
-        if engine == "yue2":
+        if engine in SCORE_ENGINES:
             words = reused_score_lyrics(draft["abc"], option("mode"), draft["score_words"])
         return song_brief.render_check(
             engine=CHECK_ENGINE[engine], description=draft["description"], lyrics=draft["lyrics"],

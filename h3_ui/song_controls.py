@@ -55,10 +55,19 @@ STARTERS = {
         "A bright Mandopop song about the first day of summer, with an airy "
         "female vocal, acoustic guitar, and handclaps.",
     ),
+    "ace_music_flash": (
+        "A bright Japanese anime opening theme, J-pop meets J-rock hybrid, 172 BPM, "
+        "clear female lead vocal, twin electric guitars, punchy drums, and bright piano.",
+        "A warm late-night neo-soul ballad, 84 BPM, intimate velvet female vocal, "
+        "Rhodes electric piano, brushed snare, and a deep round upright bass.",
+        "A purely instrumental cinematic lo-fi study beat, 88 BPM, mellow felt piano, "
+        "soft vinyl crackle, warm analog synth pad, and crisp boom-bap percussion.",
+    ),
 }
 DURATION_PRESETS = {
     "music": ((30, "30 sec"), (60, "1 min"), (120, "2 min"), (180, "3 min")),
     "yue2": ((60, "1 min"), (120, "2 min"), (180, "3 min"), (300, "5 min")),
+    "ace_music_flash": ((30, "30 sec"), (60, "1 min"), (120, "2 min"), (180, "3 min"), (300, "5 min")),
 }
 
 

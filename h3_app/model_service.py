@@ -34,6 +34,7 @@ from h3_app.model_types import (
     model_file_is_ready,
     music3_model_keys,
     yue2_model_keys,
+    ace_music_flash_model_keys,
     seedvr2_upscale_model_names,
     trt_vae_engine_name,
 )
@@ -962,3 +963,16 @@ def missing_yue2_model_names(model_choice: str, *, runtime: RuntimeConfig) -> li
 def ensure_yue2_models(model_choice: str, *, runtime: RuntimeConfig) -> bool:
     """Lazily install the selected YuE2 checkpoint from the official Comfy-Org repo."""
     return ensure_models(yue2_model_keys(model_choice), runtime=runtime, log_prefix="[yue2-on-demand]")
+
+
+def missing_ace_music_flash_model_names(model_choice: str, *, runtime: RuntimeConfig) -> list[str]:
+    return missing_model_names(ace_music_flash_model_keys(model_choice), runtime=runtime)
+
+
+def ensure_ace_music_flash_models(model_choice: str, *, runtime: RuntimeConfig) -> bool:
+    """Lazily install the selected ACE Music V1 Flash checkpoint from the official Comfy-Org repo."""
+    return ensure_models(
+        ace_music_flash_model_keys(model_choice),
+        runtime=runtime,
+        log_prefix="[ace-music-flash-on-demand]",
+    )

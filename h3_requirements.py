@@ -46,12 +46,13 @@ DEPTH_PRO2_EXTRA_REQUIREMENTS = ("pillow-heif>=0.20", "av>=14.1")
 H3_AUDIO_T8_REPO = "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git"
 H3_AUDIO_T8_REF = "523e1af41530d83bc5e38825d43b8d48430669d3"  # v1.110.0: Director reference scopes, footage ingest & AV fixes
 
-# ComfyUI v0.48.0: native Ideogram 4.6 Dev support (#18322, #18325), MiniMax-H3
-# MLP chunking (#18298), Spark-Attn (#17988), VSA2 (#18281), and comfy-kitchen 0.2.43.
-COMFY_REF = "96489a738aa2b10cf8505d63348543d5d9e0595a"
+# ComfyUI main after v0.48.0: native ACE Music V1 Flash support (#18379, #18386),
+# Ideogram 4.6 Dev (#18322, #18325), MiniMax-H3 MLP chunking (#18298), Spark-Attn (#17988),
+# VSA2 (#18281), and comfy-kitchen 0.2.43.
+COMFY_REF = "35415aed11de69d5aee991790e29648e3dabfacd"
 # Keep these versions aligned with the pinned ComfyUI requirements.
 COMFY_KITCHEN_VERSION = "0.2.43"
-COMFY_FRONTEND_VERSION = "1.61.13"
+COMFY_FRONTEND_VERSION = "1.61.17"
 # Drama 3 speech supports SGLang-Omni or ComfyUI-Drama3; this node pack supplies both
 # Qwen3-ASR transcription nodes and ComfyUI Drama 3 speech generation/codec nodes.
 DRAMA3_REPO = "https://github.com/PedroMarinhoDev/ComfyUI-Drama3.git"
@@ -1404,10 +1405,10 @@ def selftest() -> None:
     assert LTX_HDR_REQUIREMENTS == ("colour-science==0.4.6", "openimageio==3.0.12.0")
     assert KERNELS_VERSION == "0.16.0"
     assert TRANSFORMERS_REQUIREMENT == "transformers>=4.57.1,<5.18"
-    assert COMFY_REF == "96489a738aa2b10cf8505d63348543d5d9e0595a"
+    assert COMFY_REF == "35415aed11de69d5aee991790e29648e3dabfacd"
     assert DRAMA3_REF == "cb44d7cbbe80f51611153579df58da69ee9dc01f"
     assert COMFY_KITCHEN_VERSION == "0.2.43"
-    assert COMFY_FRONTEND_VERSION == "1.61.13"
+    assert COMFY_FRONTEND_VERSION == "1.61.17"
     assert WSPROTO_VERSION == "1.2.0"
     assert len(LTX25_WORKFLOW_FILENAMES) == 13
     with tempfile.TemporaryDirectory() as temp:

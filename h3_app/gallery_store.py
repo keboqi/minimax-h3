@@ -632,6 +632,8 @@ def generated_audio_family(audio: str | Path, *, runtime: RuntimeConfig) -> str:
         return "MiniMax Music 3"
     if "yue2" in name:
         return "YuE2"
+    if "ace_music_flash" in name:
+        return "ACE Music V1 Flash"
     if "drama3" in name:
         return "Drama 3"
     outputs_root = runtime.outputs_dir.resolve()

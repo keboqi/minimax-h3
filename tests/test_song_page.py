@@ -38,15 +38,19 @@ class SongPageTests(unittest.TestCase):
         self.generated, self.written, self.stopped = [], [], []
         self.writer_answer = None
         self.hold = None
-        for engine in ("music", "yue2"):
+        for engine in ("music", "yue2", "ace_music_flash"):
             previous = JOBS.callbacks.get(engine)
             JOBS.callbacks[engine] = owned_generation(self.generator(engine), engine, input_names=JOB_ORDER[engine])
             self.addCleanup(lambda engine=engine, previous=previous:
                             JOBS.callbacks.update({engine: previous}) if previous else JOBS.callbacks.pop(engine, None))
         self.state = SongPageState(replace(
             self.services, root=lambda: self.root / "pages",
-            enhance={"music": self.writer("music"), "yue2": self.writer("yue2")},
-            take_facts={"music": self.facts, "yue2": self.facts},
+            enhance={
+                "music": self.writer("music"),
+                "yue2": self.writer("yue2"),
+                "ace_music_flash": self.writer("ace_music_flash"),
+            },
+            take_facts={"music": self.facts, "yue2": self.facts, "ace_music_flash": self.facts},
             interrupt=self.interrupt, library=lambda: None))
         app = FastAPI()
         install_owner_cookie(app, self.store)
@@ -112,7 +116,7 @@ class SongPageTests(unittest.TestCase):
 
     # Tests -----------------------------------------------------------------
     def test_boot_draws_both_models_with_their_view_defaults(self):
-        self.assertEqual([engine["id"] for engine in self.boot["engines"]], ["music", "yue2"])
+        self.assertEqual([engine["id"] for engine in self.boot["engines"]], ["music", "yue2", "ace_music_flash"])
         state = self.boot["state"]
         self.assertEqual(state["engine"], "music")
         self.assertEqual(state["brief"]["duration"]["value"], 120)

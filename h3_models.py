@@ -1746,6 +1746,7 @@ def selftest() -> None:
         "veda_r2va",
         "semantic_bridge_v1",
         "codecopsd_ref2va_lora",
+        "sensenova_realita_int8",
         "speed_fl2va",
         "speed_ref2va",
         "quality_fl2va",
@@ -1834,6 +1835,7 @@ def selftest() -> None:
         "music3_vae",
         "yue2_int8",
         "yue2_bf16",
+        "ace_music_flash_int8",
         "qwen_image21_dit_int8",
         "qwen_image21_dit_bf16",
         "qwen_image21_text_int8",
@@ -2009,6 +2011,8 @@ def selftest() -> None:
     assert set(LTX25_MODEL_KEYS).isdisjoint(PRELOAD_MODEL_KEYS)
     assert set(MUSIC3_MODEL_KEYS).isdisjoint(PRELOAD_MODEL_KEYS)
     assert set(YUE2_MODEL_KEYS).isdisjoint(PRELOAD_MODEL_KEYS)
+    assert set(ACE_MUSIC_FLASH_MODEL_KEYS).isdisjoint(PRELOAD_MODEL_KEYS)
+    assert DEFAULT_ACE_MUSIC_FLASH_MODEL == "INT8 ConvRot"
     assert DEFAULT_YUE2_MODEL == "INT8 ConvRot (lower VRAM)"
     assert DEFAULT_MUSIC3_MODEL == "INT8 ConvRot (lower VRAM)"
     assert len(LTX25_ICLORA_MODEL_KEYS) == 5

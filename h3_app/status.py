@@ -87,6 +87,12 @@ def node_stage(class_type: str, workflow_classes: set[str] | None = None) -> str
         return "Generating acoustic conditioning"
     if name == "EmptyYuE2LatentAudio":
         return "Preparing YuE2 audio latents"
+    if name == "AceMusicFlashGenerateABC":
+        return "Composing ACE Music V1 Flash score"
+    if name == "TextEncodeAceMusicFlash":
+        return "Generating ACE Music V1 Flash tokens"
+    if name == "EmptyAceMusicFlashLatentAudio":
+        return "Preparing ACE Music V1 Flash audio latents"
     if name in {
         "EmptyLTXVLatentVideo",
         "LTXVEmptyLatentAudio",
@@ -167,6 +173,8 @@ def node_stage(class_type: str, workflow_classes: set[str] | None = None) -> str
             return "Generating music"
         if "YuE2GenerateMusic" in workflow_classes:
             return "Generating YuE2 audio"
+        if "TextEncodeAceMusicFlash" in workflow_classes:
+            return "Generating ACE Music V1 Flash audio"
         if image_only:
             return "Generating image"
         return "Generating video and audio"

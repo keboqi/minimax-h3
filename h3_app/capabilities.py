@@ -42,6 +42,12 @@ ENGINES = (
         ("Audio / Music",),
         "Music and song generation with lyrics and score-specific controls.",
     ),
+    EngineCapability(
+        "ace_music_flash",
+        "ACE Music V1 Flash",
+        ("Audio / Music",),
+        "Fast local looped-transformer song generation up to 10 minutes with optional ABC score.",
+    ),
 )
 ENGINES += (
     EngineCapability("flux3", "FLUX 3 Image Klein", ("Image",),

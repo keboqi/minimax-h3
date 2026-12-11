@@ -26,6 +26,15 @@
       change: "Say what you hear. The writer changes only that, and you review the new draft before the next take. To keep a melody, reuse its score first.",
       run: "Generate with YuE2",
     },
+    ace_music_flash: {
+      description: "Song idea / music description",
+      hint: "Start with an idea, or paste a finished music description. Leave lyrics empty for an instrumental.",
+      placeholder: "A bright Japanese anime opening theme, J-pop meets J-rock, 172 BPM, clear female lead vocal, twin electric guitars, punchy drums, and bright piano.",
+      draft: "ACE Music V1 Flash sings these lyrics (or plays an instrumental if left blank). Write keeps your words unless you choose Polish.",
+      write: "Write drafts lyrics and a production description for you to review. Write & generate applies them without review and starts a take; Undo still works.",
+      change: "Say what you hear. The writer changes only that, and you review the new draft before the next take. To keep a melody, reuse its score first.",
+      run: "Generate with ACE Music Flash",
+    },
   };
   const POLICY_HINT = {
     "Keep my lyrics": "Keep sends your words exactly, though a take can still mis-sing a word.",
@@ -282,10 +291,10 @@
   };
   const renderDraft = () => {
     const {draft, brief} = app.s;
-    const yue = app.s.engine === "yue2";
-    if (!yue) app.tab = "lyrics";
-    $("tab-score").hidden = !yue;
-    $("draft-tabs").hidden = !yue;
+    const hasScore = app.s.engine === "yue2" || app.s.engine === "ace_music_flash";
+    if (!hasScore) app.tab = "lyrics";
+    $("tab-score").hidden = !hasScore;
+    $("draft-tabs").hidden = !hasScore;
     $("tab-lyrics").setAttribute("aria-pressed", String(app.tab === "lyrics"));
     $("tab-score").setAttribute("aria-pressed", String(app.tab === "score"));
     $("lyrics-pane").hidden = app.tab !== "lyrics";
@@ -301,7 +310,7 @@
     const policy = brief.lyrics_policy;
     seg($("policy"), policy.choices, policy.value, (value) => change("edit", {[policy.name]: value}));
     $("policy-hint").textContent = POLICY_HINT[policy.value] || policy.hint;
-    if (yue && brief.mode) {
+    if (hasScore && brief.mode) {
       seg($("composition"), brief.mode.choices, brief.mode.value, (value) => change("edit", {[brief.mode.name]: value}));
       $("composition-hint").textContent = brief.mode.hint;
       $("abc").disabled = brief.mode.value === "off";
@@ -423,7 +432,7 @@
       $("use-seed").textContent = `Use ${who} seed`;
       $("use-seed").disabled = takeA.seed === null || takeA.seed === undefined;
       $("reuse-score").textContent = `Reuse ${who} score`;
-      $("reuse-score").hidden = app.s.engine !== "yue2";
+      $("reuse-score").hidden = !(app.s.engine === "yue2" || app.s.engine === "ace_music_flash");
       $("reuse-score").disabled = !takeA.has_score;
       $("download").href = `${takeA.url}&download=true`;
       $("download").download = takeA.name;
@@ -495,6 +504,9 @@
     if (app.s.engine === "yue2") {
       about.push(" Model license: CC-BY-NC-4.0 · ",
         h("a", {href: "https://huggingface.co/Comfy-Org/YuE2", target: "_blank", rel: "noopener", text: "model details"}));
+    } else if (app.s.engine === "ace_music_flash") {
+      about.push(" Model license: ACE Music v1 Flash Community · ",
+        h("a", {href: "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash", target: "_blank", rel: "noopener", text: "model details"}));
     }
     $("about").replaceChildren(...about);
     $("workshop-note").hidden = app.gpu;

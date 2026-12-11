@@ -35,6 +35,7 @@ LTX25_PIXEL_UPSCALER_REPO = "Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscal
 LTX25_CQ_ENHANCER_REPO = "CQdesign/LTX-2.5-CQ-Video-and-Image-Enhancer-LoRAs"
 MINIMAX_MUSIC3_REPO = "Comfy-Org/MiniMax-Music-3"
 YUE2_REPO = "Comfy-Org/YuE2"
+ACE_MUSIC_FLASH_REPO = "Comfy-Org/ACE-Music-V1-Flash"
 QWEN_IMAGE21_REPO = "Comfy-Org/Qwen-Image-2.1"
 QWEN_IMAGE21_LIGHTNING_REPO = "lightx2v/Qwen-Image-2.1-Lightning"
 QWEN_IMAGE21_VIGGLE_REPO = "Viggle/Qwen-Image-2.1-viggle-turbo"
@@ -53,6 +54,8 @@ DRAMA3_COMFY_REPO = "PedroMarinhoDev/Drama-3-ComfyUI"
 DRAMA3_COMFY_REVISION = "28eee7f3ef71d7104de710ef956ecbaf793819f6"
 CODECOPSD_REF2VA_REPO = "HikariDawn/CodecOPSD-H3-Ref2VA"
 CODECOPSD_REF2VA_REVISION = "bbed8513c65d06008f07d4e6be7140eab86c6d41"
+SENSENOVA_REALITA_REPO = "Comfy-Org/SenseNova-Realita"
+SENSENOVA_REALITA_REVISION = "067a6670a4e3ea461782b2179d29a0601dc6a32c"
 BASALT_UNCENSORED_REPO = "Delamain21/Qwen4-35B-A3B-benthecarman-Uncensored-NVFP4-Basalt"
 BASALT_UNCENSORED_FILE = "Qwen4-35B-A3B-benthecarman-Uncensored-NVFP4.basalt"
 BASALT_OFFICIAL_REPO = "jesdga/Qwen4-35B-A3B-Basalt"
@@ -604,6 +607,14 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         expected_sha256="6836d3496613f806e2c3bd69b81e267c9f8741a0bb9ef24ad1ea3692ed1b79c8",
         revision=CODECOPSD_REF2VA_REVISION,
     ),
+    "sensenova_realita_int8": ModelSpec(
+        SENSENOVA_REALITA_REPO,
+        "diffusion_models",
+        "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors",
+        "SenseNova-Realita V1.0 · INT8 ConvRot streaming H3 Avatar",
+        expected_sha256="98abf2489c2b8ec98592bf93378e885cdb255dfdb3d2b7dea45e70bdcb5bb8f7",
+        revision=SENSENOVA_REALITA_REVISION,
+    ),
     "speed_fl2va": ModelSpec(
         MODEL_REPO,
         "diffusion_models",
@@ -1121,6 +1132,13 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "checkpoints/yue2_3b_bf16.safetensors",
         "YuE2 3B BF16",
     ),
+    "ace_music_flash_int8": ModelSpec(
+        ACE_MUSIC_FLASH_REPO,
+        "checkpoints",
+        "checkpoints/ace_music_v1_flash_int8_convrot.safetensors",
+        "ACE Music V1 Flash INT8 ConvRot",
+        expected_sha256="488199ccb20e60b094a89b4f0a1e3a1d490a474e82eafe81ccb7c8baaa7fa71f",
+    ),
     "qwen_image21_pe_t2i_int8": ModelSpec(
         QWEN_IMAGE21_REPO, "text_encoders", "text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors",
         "Qwen Image 2.1 native T2I prompt enhancer INT8",
@@ -1385,6 +1403,11 @@ YUE2_MODEL_CHOICES = {
 }
 DEFAULT_YUE2_MODEL = "BF16" if is_b300() else "INT8 ConvRot (lower VRAM)"
 YUE2_MODEL_KEYS = tuple(YUE2_MODEL_CHOICES.values())
+ACE_MUSIC_FLASH_MODEL_CHOICES = {
+    "INT8 ConvRot": "ace_music_flash_int8",
+}
+DEFAULT_ACE_MUSIC_FLASH_MODEL = "INT8 ConvRot"
+ACE_MUSIC_FLASH_MODEL_KEYS = tuple(ACE_MUSIC_FLASH_MODEL_CHOICES.values())
 QWEN_IMAGE21_MODEL_CHOICES = {
     "INT8 ConvRot (lower VRAM)": "qwen_image21_dit_int8",
     "BF16": "qwen_image21_dit_bf16",
@@ -1684,6 +1707,7 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     *LTX25_OFFICIAL_WORKFLOW_MODEL_KEYS,
     *MUSIC3_MODEL_KEYS,
     *YUE2_MODEL_KEYS,
+    *ACE_MUSIC_FLASH_MODEL_KEYS,
     *QWEN_IMAGE21_MODEL_KEYS,
 )
 SHARED_MODEL_KEYS = tuple(

@@ -987,7 +987,7 @@
 
     const engineChoices = songBoot
       ? [
-          ...songBoot.engines.map((e) => [e.label.replace("MiniMax ", ""), e.id]),
+          ...songBoot.engines.map((e) => [e.label.replace("MiniMax ", "").replace(" V1 ", " "), e.id]),
           ["Stable Audio 3", "stable_audio"],
         ]
       : [["Stable Audio 3", "stable_audio"]];
@@ -1034,7 +1034,11 @@
     }
 
     const engMeta = songBoot.engines.find((e) => e.id === songState.engine);
-    $("sm-model-range").textContent = songState.engine === "yue2" ? "Score + up to 15m" : "Up to 5m";
+    $("sm-model-range").textContent = songState.engine === "yue2"
+      ? "Score + up to 15m"
+      : songState.engine === "ace_music_flash"
+        ? "Score + up to 10m"
+        : "Up to 5m";
     $("sm-engine-desc").textContent = engMeta?.description || "Studio vocals, structured arrangements, and instrumental underscores.";
     $("sm-readiness-note").textContent = songState.readiness?.message || "";
 
@@ -1108,7 +1112,7 @@
     );
 
     // Score tab & Undo & Suggestion banner
-    const hasScoreTab = songState.engine === "yue2";
+    const hasScoreTab = songState.engine === "yue2" || songState.engine === "ace_music_flash";
     $("tab-sm-score").hidden = !hasScoreTab;
     if (!hasScoreTab && smDraftTab === "score") smDraftTab = "lyrics";
     $("tab-sm-lyrics").setAttribute("aria-pressed", String(smDraftTab === "lyrics"));

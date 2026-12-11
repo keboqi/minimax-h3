@@ -6,8 +6,8 @@ import gradio as gr
 def song_issue(family: str, description: str, lyrics: str) -> str:
     """What a song still needs before Generate, or "" when it may start; the Song page asks too."""
     description, lyrics = str(description or "").strip(), str(lyrics or "").strip()
-    if family == "music":
-        # Music 3 rejects a request without a caption; lyrics alone need a description first.
+    if family in {"music", "ace_music_flash"}:
+        # Music 3 and ACE Music V1 Flash require a caption; empty lyrics mean instrumental.
         if description:
             return ""
         if lyrics:

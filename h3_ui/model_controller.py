@@ -65,6 +65,8 @@ _RUNTIME_FORWARDS = (
     "ensure_qwen_image21_models",
     "missing_yue2_model_names",
     "ensure_yue2_models",
+    "missing_ace_music_flash_model_names",
+    "ensure_ace_music_flash_models",
     "ensure_model_keys",
 )
 
