@@ -252,7 +252,12 @@ def _run_ideogram_edit(
         )
         final_outputs: list[str] = []
         last_status = ""
-        gen = generate_ideogram46(req, services, runtime, progress=lambda _p, msg="": progress(str(msg)))
+        gen = generate_ideogram46(
+            req,
+            services,
+            runtime,
+            progress=lambda _p=None, desc="", **_kw: progress(str(desc)) if desc else None,
+        )
         for update in gen:
             status = getattr(update, "status", "") or ""
             if status:

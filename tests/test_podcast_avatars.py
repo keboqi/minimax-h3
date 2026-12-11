@@ -314,6 +314,8 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
         for ref_name in req.reference_images:
             assert not Path(ref_name).is_absolute()
             assert (fake_input_dir / ref_name).is_file()
+        if callable(progress):
+            progress((1, 12), desc="Sampling")
         yield _upd(None, "Running mock Ideogram 4.6 Dev…")
         if not req.reference_images:
             yield _upd([str(paths["base"])], "done")
