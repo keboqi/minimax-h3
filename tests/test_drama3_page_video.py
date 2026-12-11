@@ -148,8 +148,11 @@ class Drama3PageVideoTests(unittest.TestCase):
         request = json.loads(copied.split("\n\n")[-1])
         first, second = request["shots"]
         self.assertEqual(first["regions"][0]["position"], "middle left")
-        self.assertEqual(first["speech"], [{"speaker": "Mia", "text": "Plums!"}])
-        self.assertEqual(second["speech"], [])
+        # Copy prompt includes shot_prompt and omits beat/speech/sounds/effects/depth_summary.
+        self.assertIn("shot_prompt", first)
+        self.assertIn("shot_prompt", second)
+        for omitted in ("beat", "speech", "sounds", "effects", "depth_summary"):
+            self.assertNotIn(omitted, first)
         stack = [{"preset": "rain", "mode": "inside", "region_id": "region_1"},
                  {"preset": "cold_tint", "mode": "inside", "region_id": "region_1"}]
         reply = json.dumps({"revision": request["revision"], "shots": [
@@ -162,9 +165,14 @@ class Drama3PageVideoTests(unittest.TestCase):
             self.ok(call("generate", {"writer": {"openai_model": "selected-model",
                                                    "prompt_writer_backend": "OpenAI-compatible"}}))
             self.assertIsNone(self.wait()["error"])
-            self.assertEqual(writer.call_args.kwargs["media_values"], [])
+            media_labels = [label for label, _ in writer.call_args.kwargs["media_values"]]
+            self.assertIn(f"<Shot Image: {first['shot_id']}>", media_labels)
+            self.assertIn(f"<Shot Image: {second['shot_id']}>", media_labels)
+            self.assertTrue(any(label.startswith(f"<Segmented Regions Overlay: {first['shot_id']}>") for label in media_labels))
             self.assertEqual(writer.call_args.kwargs["openai_model"], "selected-model")
-            self.assertEqual(json.loads(writer.call_args.kwargs["request_text"]), request)
+            gen_req = json.loads(writer.call_args.kwargs["request_text"])
+            self.assertEqual(gen_req["revision"], request["revision"])
+            self.assertNotIn("shot_prompt", gen_req["shots"][0])
         generated = self.project()["video"]["effect_enhancement"]["proposal"]
         self.assertEqual(pasted["decisions"], generated["decisions"])
         with patch("h3_ui.drama3.effect_routes.WRITER_BATCH_SIZE", 1), patch(
@@ -178,7 +186,6 @@ class Drama3PageVideoTests(unittest.TestCase):
         with self.store.edit_soundstage_project(NAME["name"]) as project:
             project["text"] = "Mia: Plums?"
         updated = json.loads(self.ok(call("prompt"))["prompt"].split("\n\n")[-1])
-        self.assertEqual(updated["shots"][0]["speech"], [{"speaker": "Mia", "text": "Plums?"}])
         self.assertNotEqual(updated["revision"], request["revision"])
         self.assertIsNone(self.project()["video"]["effect_enhancement"]["proposal"])
         self.assertEqual(call("apply", {"id": generated["id"]}).status_code, 400)
@@ -1385,9 +1392,13 @@ class Drama3PageVideoTests(unittest.TestCase):
         subjects = refreshed["plan"]["subjects"]
         items = effects_pass.inventory(self.mix, self.runtime.output_dir, rows, subjects, data, depth_model="depthpro2-s")
         prompt_shots, _ = effects_pass.prompt_input(items, [])
-        self.assertIn("depth_summary", prompt_shots[0])
-        self.assertIn("depth_m", prompt_shots[0]["regions"][0])
-        self.assertIn("depth_band", prompt_shots[0]["regions"][0])
+        self.assertNotIn("depth_summary", prompt_shots[0])
+        self.assertNotIn("depth_m", prompt_shots[0]["regions"][0])
+        self.assertNotIn("depth_band", prompt_shots[0]["regions"][0])
+        shot_input, _ = effects_pass.shot_prompt_input(items, [], items[0]["shot_id"])
+        self.assertIn("depth_summary", shot_input)
+        self.assertIn("depth_m", shot_input["regions"][0])
+        self.assertIn("depth_band", shot_input["regions"][0])
 
         # Changing depth artifact updates EffectScene revision.
         for item in depth_dir.glob("*.depth.json"):

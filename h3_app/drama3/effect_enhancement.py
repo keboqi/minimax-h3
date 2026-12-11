@@ -398,9 +398,14 @@ def _invoke_writer(request, writer, system_path, target, *, media_values=(), con
     return reply
 
 
-def generate_reply(shots, token, writer, runtime, *, context=""):
+def generate_reply(shots, token, writer, runtime, *, media_values=(), context=""):
     return _invoke_writer(
-        request_text(shots, token), writer, prompt_path(runtime), "Sound Stage effects", context=context
+        request_text(shots, token),
+        writer,
+        prompt_path(runtime),
+        "Sound Stage effects",
+        media_values=media_values,
+        context=context,
     )
 
 
@@ -645,7 +650,7 @@ def check_reply(reply, shots, token, *, verify_revision=True):
             if item.get("action") != "replace":
                 raise H3Error("Expected a keep or replace decision.")
             stack = check_stack(item.get("effects"), {region["id"] for region in shot["regions"]})
-            if stack == shot["effects"]:
+            if "effects" in shot and stack == shot["effects"]:
                 decisions.append({"shot_id": shot_id, "action": "keep"})
             else:
                 decisions.append({"shot_id": shot_id, "action": "replace", "effects": stack})

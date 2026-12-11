@@ -24,7 +24,7 @@ from .project_visuals import planning_mix
 
 SEGMENT, ENHANCE, REFINE_MASK = "segment_effects", "enhance_effects", "refine_effect_mask"
 EFFECT_RUNS = (SEGMENT, ENHANCE, REFINE_MASK)
-WRITER_BATCH_SIZE = 24
+WRITER_BATCH_SIZE = 8
 MAX_TOTAL_REGIONS = 24
 
 
@@ -227,9 +227,9 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
         )
         return start_effect_job(request, name, SEGMENT, status, work)
 
-    def current_prompt(name, include_manual, editing_data=None):
+    def current_prompt(name, include_manual, editing_data=None, *, include_shot_prompt=False):
         _, items, sounds = effect_inputs(name, editing_data)
-        shots, token = effects_pass.prompt_input(items, sounds, include_manual)
+        shots, token = effects_pass.prompt_input(items, sounds, include_manual, include_shot_prompt=include_shot_prompt)
         if not shots:
             raise H3Error("No segmented shots are available for enhancement with these options.")
         return shots, token
@@ -248,7 +248,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
     @guarded
     def effects_prompt(name: str, request: Request, body: dict = Body(default={})):
         owner_of(request)
-        shots, token = current_prompt(name, body.get("include_manual") is True)
+        shots, token = current_prompt(name, body.get("include_manual") is True, include_shot_prompt=True)
         return {"prompt": effect_enhancement.copy_prompt(shots, token, export.deps.runtime_config())}
 
     @app.post(f"{api}/project/video/effects/generate", include_in_schema=False)
@@ -256,7 +256,10 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
     def generate_effects(name: str, request: Request, body: dict = Body(...)):
         include_manual = body.get("include_manual") is True
         audit_with_decision = bool(body.get("decision_audit", False))
-        shots, token = current_prompt(name, include_manual)
+        folder, items, sounds = effect_inputs(name)
+        shots, token = effects_pass.prompt_input(items, sounds, include_manual, include_shot_prompt=False)
+        if not shots:
+            raise H3Error("No segmented shots are available for enhancement with these options.")
         writer = writer_service(body)
         decision_key = str(body.get("gemini_api_key") or (writer[1] if len(writer) > 1 else "") or "")
         runtime = export.deps.runtime_config()
@@ -270,16 +273,19 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                     if run.stop_requested:
                         return
                     run.status = f"Writing visual effects · batch {index}/{len(batches)}…"
-                    reply = await_writer_reply(
-                        pool,
-                        run,
-                        effect_enhancement.generate_reply,
-                        batch,
-                        token,
-                        writer,
-                        runtime,
-                        timeout_message="The effects writer timed out. Try again or paste a reply.",
-                    )
+                    with TemporaryDirectory() as scratch:
+                        media_values = effects_pass.batch_media_inputs(folder, items, batch, scratch)
+                        reply = await_writer_reply(
+                            pool,
+                            run,
+                            effect_enhancement.generate_reply,
+                            batch,
+                            token,
+                            writer,
+                            runtime,
+                            media_values=media_values,
+                            timeout_message="The effects writer timed out. Try again or paste a reply.",
+                        )
                     if reply is None:
                         return
                     decisions.extend(effect_enhancement.check_reply(reply, batch, token, verify_revision=False))

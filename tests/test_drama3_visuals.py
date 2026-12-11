@@ -716,7 +716,7 @@ class IllustratedMixTests(unittest.TestCase):
         self.assertNotIn("art_direction", visuals_prompt)
 
         effects_prompt = Path("prompts/prompt_soundstage_effects.txt").read_text(encoding="utf-8")
-        for token in ("depth_summary", "depth_m", "depth_band", '"behind"', '"inside"', '"outside"', "max_layers_per_shot"):
+        for token in ("<Shot Image: shot_id>", "<Segmented Regions Overlay: shot_id>", "shot_prompt", '"emit"', '"behind"', '"inside"', '"outside"', "max_layers_per_shot"):
             self.assertIn(token, effects_prompt)
 
         settings = {"duration": 8, "title": "Night", "chunks": [{"name": "Ana", "text": "Look.", "start": 0, "end": 2}]}

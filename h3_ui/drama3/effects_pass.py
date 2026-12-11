@@ -27,12 +27,16 @@ def describe_shot_regions(
     *,
     project: str | None = None,
     include_person_flag: bool = False,
+    include_depth: bool = True,
 ) -> list[dict]:
     person_set = set(person_labels or DEFAULT_PERSON_LABELS)
     out = []
     for region in regions or ():
         is_person = region.get("label") in person_set
         described = effect_regions.describe(region, is_person=is_person)
+        if not include_depth:
+            described.pop("depth_m", None)
+            described.pop("depth_band", None)
         if project is not None:
             described["url"] = region_url(project, region["mask"])
         if include_person_flag and is_person:
@@ -146,25 +150,47 @@ def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None,
     return items
 
 
-def prompt_input(items, sounds, include_manual=False):
+def prompt_input(items, sounds, include_manual=False, *, include_shot_prompt=False):
     shots = []
     for item in items:
         if not item["regions"] or (item["manual"] and not include_manual):
             continue
-        shot = {"shot_id": item["shot_id"], "beat": item["beat"],
-                "speech": [{"speaker": s["speaker"], "text": s["text"]} for s in item["speech"]],
-                "effects": item["applied"] if item["applied"] is not None else item["default"],
-                "sounds": [sound["name"] for sound in sounds
-                           if sound["start"] is not None and item["start"] <= sound["start"] < item["end"]],
-                "regions": describe_shot_regions(item["regions"], item.get("person_labels"))}
-        if item.get("depth_meta"):
-            meta = item["depth_meta"]
-            shot["depth_summary"] = {
-                "subject_m": meta.get("subject_z"),
-                "range_m": [meta.get("z_p10"), meta.get("z_p90")],
-            }
+        shot = {
+            "shot_id": item["shot_id"],
+            **({"shot_prompt": item.get("prompt", "")} if include_shot_prompt else {}),
+            "regions": describe_shot_regions(item["regions"], item.get("person_labels"), include_depth=False),
+        }
         shots.append(shot)
     return shots, revision([items, sounds, include_manual])
+
+
+def batch_media_inputs(folder, items, batch_shots, scratch_dir):
+    """Build `<Shot Image: shot_id>` and `<Segmented Regions Overlay: shot_id>` pairs for batch VLM enhancement."""
+    folder = Path(folder)
+    scratch = Path(scratch_dir)
+    by_id = {item["shot_id"]: item for item in items}
+    media = []
+    for shot in batch_shots:
+        shot_id = shot["shot_id"]
+        item = by_id.get(shot_id)
+        if not item:
+            continue
+        still_path = folder / item["image"]
+        if still_path.is_file():
+            media.append((f"<Shot Image: {shot_id}>", still_path))
+        if item.get("regions"):
+            seg_vis = effect_regions.render_regions_preview(
+                still_path,
+                folder / effect_regions.MASK_FOLDER,
+                item["regions"],
+                scratch / f"{shot_id}_regions.png",
+            )
+            if seg_vis is not None:
+                media.append((
+                    f"<Segmented Regions Overlay: {shot_id}> (colored masks and [region_id: label] badges)",
+                    seg_vis,
+                ))
+    return media
 
 
 def _neighbor_summary(item):
