@@ -695,9 +695,12 @@
             <h2>Model readiness</h2>
             <span class="pill mono" id="models-summary-pill"></span>
           </div>
-          <p class="muted small">Check which registered model files are already local. Missing files download when used (cached 30s).</p>
+          <p class="muted small">Check which registered model files are already local, or remove downloaded models to free space. Removed files download again when used (cached 30s).</p>
         </div>
-        <button type="button" class="btn" id="models-refresh">Refresh local model presence</button>
+        <div class="row tight">
+          <button type="button" class="btn danger" id="models-clear-all" disabled>Clear downloaded models</button>
+          <button type="button" class="btn" id="models-refresh">Refresh local model presence</button>
+        </div>
       </div>
 
       <div id="models-load" role="status"></div>
@@ -709,14 +712,40 @@
           <span class="mono small muted" id="models-shown-count"></span>
         </div>
 
+        <div class="select-hint" id="models-select-hint">
+          <span>Select downloaded models to remove them and free disk space.</span>
+          <button type="button" class="btn compact" id="models-select-local">Select shown local</button>
+        </div>
+        <div class="selection-bar" id="models-selection-bar" role="region" aria-label="Model selection actions" hidden>
+          <div class="selection-count">
+            <span class="selection-badge mono" id="models-selection-count">0</span>
+            <span id="models-selection-label">selected</span>
+            <button type="button" class="link-btn" id="models-clear-selection">Clear</button>
+          </div>
+          <div class="row tight">
+            <button type="button" class="btn compact on-ink solid" id="models-remove-selected">Remove selected</button>
+          </div>
+        </div>
+
+        <div class="callout fail row between" id="models-confirm" role="alert" hidden>
+          <span class="small" id="models-confirm-text"></span>
+          <div class="row tight">
+            <button type="button" class="btn compact" id="models-confirm-cancel">Cancel</button>
+            <button type="button" class="btn compact solid-danger" id="models-confirm-go">Remove</button>
+          </div>
+        </div>
+
         <div class="table-wrap" role="region" aria-label="Local model file presence" tabindex="0">
           <table>
             <thead>
               <tr>
+                <th scope="col" class="models-check-col"><span class="sr-only">Select</span></th>
                 <th scope="col">Component</th>
                 <th scope="col">Family</th>
                 <th scope="col">Folder / File</th>
+                <th scope="col" class="models-size-col">Size</th>
                 <th scope="col">Presence</th>
+                <th scope="col" class="models-action-col">Action</th>
               </tr>
             </thead>
             <tbody id="models-tbody"></tbody>

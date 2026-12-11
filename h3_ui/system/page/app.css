@@ -696,7 +696,11 @@ a:hover { text-decoration: underline; }
   white-space: nowrap;
 }
 .table-wrap tbody tr:last-child td { border-bottom: 0; }
+.table-wrap tbody tr.is-selected td { background: var(--soft); }
 .table-wrap td.path { overflow-wrap: anywhere; }
+.table-wrap .models-check-col { width: 36px; text-align: center; }
+.table-wrap .models-size-col { white-space: nowrap; text-align: right; }
+.table-wrap .models-action-col { white-space: nowrap; text-align: right; }
 
 .engines-grid {
   display: grid;

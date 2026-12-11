@@ -557,6 +557,12 @@ class SystemPageState:
             "counts": counts,
         }
 
+    def _manifest_path(self) -> Path | None:
+        runtime = self.services.runtime_config()
+        if runtime is not None and getattr(runtime, "models_config", None) is not None:
+            return Path(runtime.models_config).parent / "h3_model_manifest.json"
+        return Path(self.services.models_root()).parent / "h3_model_manifest.json"
+
     def models_inventory(self, *, refresh: bool = False) -> dict[str, Any]:
         with self.lock:
             now_mono = time.monotonic()
@@ -570,15 +576,24 @@ class SystemPageState:
             root = Path(self.services.models_root())
             items: list[dict[str, Any]] = []
             seen_families: set[str] = set()
+            seen_files: set[str] = set()
             present_count = 0
+            total_bytes = 0
             for key, spec in dict(self.services.model_specs).items():
                 path = root / spec.folder / spec.local_name
+                size_bytes = 0
                 try:
-                    present = path.is_file() and path.stat().st_size > 0
+                    if path.is_file():
+                        size_bytes = int(path.stat().st_size)
                 except OSError:
-                    present = False
+                    size_bytes = 0
+                present = size_bytes > 0
                 if present:
                     present_count += 1
+                    rel_path = f"{spec.folder}/{spec.local_name}"
+                    if rel_path not in seen_files:
+                        seen_files.add(rel_path)
+                        total_bytes += size_bytes
                 family = model_family(key)
                 seen_families.add(family)
                 items.append(
@@ -589,6 +604,7 @@ class SystemPageState:
                         "file": spec.local_name,
                         "path": f"{spec.folder}/{spec.local_name}",
                         "present": present,
+                        "size_bytes": size_bytes if present else 0,
                     }
                 )
             total_count = len(items)
@@ -600,6 +616,7 @@ class SystemPageState:
                 "present_count": present_count,
                 "missing_count": total_count - present_count,
                 "total_count": total_count,
+                "total_bytes": total_bytes,
                 "families": ordered_families,
                 "cached_seconds": int(MODEL_CACHE_TTL),
                 "checked_at": time.time(),
@@ -607,6 +624,53 @@ class SystemPageState:
             self._models_cache = payload
             self._models_checked_at = now_mono
             return payload
+
+    def remove_models(self, keys: Sequence[str]) -> dict[str, Any]:
+        cleaned = [str(k).strip() for k in keys if str(k).strip()]
+        if not cleaned:
+            raise H3Error("Select at least one model to remove.")
+        try:
+            outcome = h3_models.remove_models(
+                root=Path(self.services.models_root()),
+                manifest_path=self._manifest_path(),
+                model_keys=cleaned,
+                model_specs=self.services.model_specs,
+            )
+        except (KeyError, ValueError) as exc:
+            raise H3Error(str(exc)) from exc
+        with self.lock:
+            self._models_cache = None
+        if (outcome["removed_count"] > 0 or outcome["bytes_freed"] > 0) and self.services.on_changed is not None:
+            self.services.on_changed()
+        return {"outcome": outcome, "models": self.models_inventory(refresh=True)}
+
+    def clear_models(self, *, family: str | None = None, clear_caches: bool = True) -> dict[str, Any]:
+        family_filter = str(family or "").strip()
+        if family_filter and family_filter.lower() != "all":
+            keys = [key for key in self.services.model_specs if model_family(key) == family_filter]
+            if not keys:
+                raise H3Error(f"Unknown model family: {family_filter}")
+            outcome = h3_models.remove_models(
+                root=Path(self.services.models_root()),
+                manifest_path=self._manifest_path(),
+                model_keys=keys,
+                clear_all=False,
+                clear_download_caches=False,
+                model_specs=self.services.model_specs,
+            )
+        else:
+            outcome = h3_models.remove_models(
+                root=Path(self.services.models_root()),
+                manifest_path=self._manifest_path(),
+                clear_all=True,
+                clear_download_caches=bool(clear_caches),
+                model_specs=self.services.model_specs,
+            )
+        with self.lock:
+            self._models_cache = None
+        if (outcome["removed_count"] > 0 or outcome["bytes_freed"] > 0) and self.services.on_changed is not None:
+            self.services.on_changed()
+        return {"outcome": outcome, "models": self.models_inventory(refresh=True)}
 
     def engines(self) -> list[dict[str, Any]]:
         return engine_entries()
@@ -1215,6 +1279,30 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
     def models(request: Request, refresh: bool = False):
         _owner(request)
         return pages.models_inventory(refresh=bool(refresh))
+
+    @app.post(f"{API}/models/remove", include_in_schema=False)
+    @guarded
+    def models_remove(request: Request, body: dict = Body(...)):
+        if not isinstance(body, dict):
+            raise H3Error("Invalid model removal request.")
+        _owner(request)
+        raw_keys = body.get("keys")
+        if raw_keys is None and body.get("key") is not None:
+            raw_keys = [body.get("key")]
+        if not isinstance(raw_keys, list):
+            raise H3Error("Specify model keys to remove.")
+        return pages.remove_models([str(item) for item in raw_keys])
+
+    @app.post(f"{API}/models/clear", include_in_schema=False)
+    @guarded
+    def models_clear(request: Request, body: dict = Body(default_factory=dict)):
+        if not isinstance(body, dict):
+            raise H3Error("Invalid model clear request.")
+        _owner(request)
+        return pages.clear_models(
+            family=body.get("family"),
+            clear_caches=bool(body.get("clear_caches", True)),
+        )
 
     @app.get(f"{API}/engines", include_in_schema=False)
     @guarded

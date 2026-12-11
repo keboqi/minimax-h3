@@ -834,6 +834,104 @@ class SystemPageTests(unittest.TestCase):
         refreshed = self.ok(self.client.get(f"{API}/models?refresh=1"))
         self.assertEqual(refreshed["present_count"], 2)
         self.assertEqual(refreshed["missing_count"], 1)
+        self.assertEqual(refreshed["total_bytes"], len(b"weights") * 2)
+        by_key = {item["key"]: item for item in refreshed["items"]}
+        self.assertEqual(by_key["h3_image_dit"]["size_bytes"], len(b"weights"))
+        self.assertEqual(by_key["ltx25_distilled_int8"]["size_bytes"], 0)
+
+    def test_remove_models_deletes_files_updates_manifest_and_validates_keys(self):
+        import json
+        from h3_models import model_manifest_key
+
+        manifest_path = self.runtime.models_config.parent / "h3_model_manifest.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        h3_spec = self.specs["h3_image_dit"]
+        d3_spec = self.specs["drama3_comfy_w4a8"]
+        d3_file = self.models_root / d3_spec.folder / d3_spec.local_name
+        d3_file.parent.mkdir(parents=True, exist_ok=True)
+        d3_file.write_bytes(b"drama-weights")
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "files": {
+                        model_manifest_key(h3_spec): {"size": len(b"weights")},
+                        model_manifest_key(d3_spec): {"size": len(b"drama-weights")},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Validation errors
+        self.refused(self.client.post(f"{API}/models/remove", json={"keys": []}), "Select at least one")
+        self.refused(self.client.post(f"{API}/models/remove", json={"keys": ["does_not_exist"]}), "Unknown model keys")
+
+        # Single key removal
+        res = self.ok(self.client.post(f"{API}/models/remove", json={"key": "h3_image_dit"}))
+        self.assertEqual(res["outcome"]["removed"], ["h3_image_dit"])
+        self.assertEqual(res["outcome"]["removed_count"], 1)
+        self.assertEqual(res["outcome"]["bytes_freed"], len(b"weights"))
+        self.assertEqual(res["models"]["present_count"], 1)
+        self.assertFalse((self.models_root / h3_spec.folder / h3_spec.local_name).exists())
+        self.assertTrue(d3_file.is_file())
+        self.changed.assert_called_once()
+
+        manifest_after = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertNotIn(model_manifest_key(h3_spec), manifest_after["files"])
+        self.assertIn(model_manifest_key(d3_spec), manifest_after["files"])
+
+        # Removing an already-absent key succeeds with absent_count=1 and does not fail.
+        again = self.ok(self.client.post(f"{API}/models/remove", json={"keys": ["h3_image_dit"]}))
+        self.assertEqual(again["outcome"]["removed_count"], 0)
+        self.assertEqual(again["outcome"]["absent_count"], 1)
+
+    def test_clear_models_clears_by_family_and_all_including_download_caches(self):
+        d3_spec = self.specs["drama3_comfy_w4a8"]
+        ltx_spec = self.specs["ltx25_distilled_int8"]
+        d3_file = self.models_root / d3_spec.folder / d3_spec.local_name
+        ltx_file = self.models_root / ltx_spec.folder / ltx_spec.local_name
+        for target, payload in ((d3_file, b"drama3-bytes"), (ltx_file, b"ltx-bytes-1234")):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+
+        cache_file = self.models_root / ".hf-download-cache" / "abc" / "def" / "part.bin"
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_bytes(b"partial-cache-data")
+
+        # Unknown family is rejected.
+        self.refused(self.client.post(f"{API}/models/clear", json={"family": "NoSuchFamily"}), "Unknown model family")
+
+        # Clear a single family.
+        fam_res = self.ok(self.client.post(f"{API}/models/clear", json={"family": "Drama 3"}))
+        self.assertEqual(fam_res["outcome"]["removed"], ["drama3_comfy_w4a8"])
+        self.assertFalse(d3_file.exists())
+        self.assertTrue(ltx_file.is_file())
+        self.assertEqual(fam_res["models"]["present_count"], 2)
+
+        # Clear all remaining models and download caches.
+        all_res = self.ok(self.client.post(f"{API}/models/clear", json={"clear_caches": True}))
+        self.assertEqual(sorted(all_res["outcome"]["removed"]), ["h3_image_dit", "ltx25_distilled_int8"])
+        self.assertEqual(all_res["models"]["present_count"], 0)
+        self.assertEqual(all_res["models"]["total_bytes"], 0)
+        self.assertFalse((self.models_root / ".hf-download-cache").exists())
+        self.assertGreaterEqual(
+            all_res["outcome"]["bytes_freed"],
+            len(b"weights") + len(b"ltx-bytes-1234") + len(b"partial-cache-data"),
+        )
+
+        # Clearing when already empty is a safe no-op.
+        empty_res = self.ok(self.client.post(f"{API}/models/clear", json={}))
+        self.assertEqual(empty_res["outcome"]["removed_count"], 0)
+        self.assertIn("No downloaded models", empty_res["outcome"]["message"])
+
+    def test_models_ui_exposes_remove_and_clear_controls(self):
+        html = self.client.get("/system/").text
+        js = self.client.get("/system/app.js").text
+        for token in ("models-clear-all", "models-selection-bar", "models-remove-selected", "models-confirm"):
+            self.assertIn(token, html)
+        for token in ("/models/remove", "/models/clear", "commitModelRemoval"):
+            self.assertIn(token, js)
 
     # 9. Historical media scan run --------------------------------------------
     def test_scan_runs_index_rebuild(self):

@@ -95,6 +95,9 @@
     presenceFilter: "all",
     familyFilter: "all",
     modelQuery: "",
+    selectedModels: new Set(),
+    confirmModelAction: null,
+    modelsRemoving: false,
     engines: [],
     engineFilter: "all",
     runs: {},
@@ -1524,10 +1527,69 @@
     }
   };
 
+  const formatBytes = (numBytes) => {
+    const value = Number(numBytes) || 0;
+    if (value <= 0) return "0 B";
+    if (value >= 1024 ** 3) return `${(value / (1024 ** 3)).toFixed(2)} GiB`;
+    if (value >= 1024 ** 2) return `${(value / (1024 ** 2)).toFixed(1)} MiB`;
+    if (value >= 1024) return `${(value / 1024).toFixed(1)} KiB`;
+    return `${Math.round(value)} B`;
+  };
+
+  const syncSelectedModels = () => {
+    const presentKeys = new Set((app.models?.items || []).filter((it) => it.present).map((it) => it.key));
+    app.selectedModels = new Set([...app.selectedModels].filter((k) => presentKeys.has(k)));
+    if (app.confirmModelAction?.type === "selected" && !app.selectedModels.size) {
+      app.confirmModelAction = null;
+    }
+    if (app.confirmModelAction?.type === "single" && !presentKeys.has(app.confirmModelAction.key)) {
+      app.confirmModelAction = null;
+    }
+    if (app.confirmModelAction?.type === "clear" && !presentKeys.size) {
+      app.confirmModelAction = null;
+    }
+  };
+
+  const getVisibleModels = () => {
+    const m = app.models;
+    if (!m) return [];
+    const q = app.modelQuery.trim().toLowerCase();
+    return (m.items || []).filter((item) => {
+      if (app.presenceFilter === "local" && !item.present) return false;
+      if (app.presenceFilter === "ondemand" && item.present) return false;
+      if (app.familyFilter !== "all" && item.family !== app.familyFilter) return false;
+      if (q && !item.key.toLowerCase().includes(q)
+          && !item.path.toLowerCase().includes(q)
+          && !item.family.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  };
+
+  const selectedModelBytes = () => {
+    const seenPaths = new Set();
+    let total = 0;
+    for (const item of app.models?.items || []) {
+      if (!item.present || !app.selectedModels.has(item.key)) continue;
+      if (seenPaths.has(item.path)) continue;
+      seenPaths.add(item.path);
+      total += Number(item.size_bytes) || 0;
+    }
+    return total;
+  };
+
   const renderModels = () => {
     const m = app.models;
+    if (!m) return;
+    syncSelectedModels();
     $("models-content").hidden = false;
-    $("models-summary-pill").textContent = `${m.present_count ?? 0} present locally · ${m.missing_count ?? 0} downloads when used`;
+    const totalSizeTag = m.total_bytes > 0 ? ` · ${formatBytes(m.total_bytes)}` : "";
+    $("models-summary-pill").textContent = `${m.present_count ?? 0} present locally${totalSizeTag} · ${m.missing_count ?? 0} downloads when used`;
+
+    const clearAllBtn = $("models-clear-all");
+    clearAllBtn.disabled = app.modelsRemoving || !(m.present_count > 0);
+    clearAllBtn.textContent = app.modelsRemoving && app.confirmModelAction?.type === "clear"
+      ? "Clearing models…"
+      : "Clear downloaded models";
 
     $("models-presence-filters").replaceChildren(...PRESENCE_FILTERS.map(([id, label]) =>
       h("button", {
@@ -1542,29 +1604,132 @@
       ...(m.families || []).map((f) => h("option", {value: f, text: f})));
     familySel.value = app.familyFilter;
 
-    const q = app.modelQuery.trim().toLowerCase();
-    const visibleModels = (m.items || []).filter((item) => {
-      if (app.presenceFilter === "local" && !item.present) return false;
-      if (app.presenceFilter === "ondemand" && item.present) return false;
-      if (app.familyFilter !== "all" && item.family !== app.familyFilter) return false;
-      if (q && !item.key.toLowerCase().includes(q)
-          && !item.path.toLowerCase().includes(q)
-          && !item.family.toLowerCase().includes(q)) return false;
-      return true;
-    });
+    const visibleModels = getVisibleModels();
+    const visibleLocal = visibleModels.filter((it) => it.present);
+
+    // Selection bar & hint
+    const selectedCount = app.selectedModels.size;
+    $("models-select-hint").hidden = selectedCount > 0 || !(m.present_count > 0);
+    $("models-selection-bar").hidden = selectedCount === 0;
+    const selectLocalBtn = $("models-select-local");
+    selectLocalBtn.textContent = `Select ${visibleLocal.length} shown local`;
+    selectLocalBtn.disabled = app.modelsRemoving || !visibleLocal.length;
+    $("models-selection-count").textContent = String(selectedCount);
+    const selBytes = selectedModelBytes();
+    $("models-selection-label").textContent = selBytes > 0 ? `selected (${formatBytes(selBytes)})` : "selected";
+    $("models-clear-selection").disabled = app.modelsRemoving;
+    const removeSelBtn = $("models-remove-selected");
+    removeSelBtn.disabled = app.modelsRemoving || !selectedCount;
+    removeSelBtn.textContent = app.modelsRemoving && app.confirmModelAction?.type === "selected"
+      ? "Removing…"
+      : `Remove ${selectedCount} selected`;
+
+    // Inline confirmation bar
+    const confirmBox = $("models-confirm");
+    const action = app.confirmModelAction;
+    confirmBox.hidden = !action;
+    if (action) {
+      let text = "";
+      let goLabel = "Remove";
+      if (action.type === "single") {
+        const sizeNote = action.size > 0 ? ` (${formatBytes(action.size)})` : "";
+        text = `Remove downloaded model "${action.key}"${sizeNote}? It will download again automatically when needed.`;
+      } else if (action.type === "selected") {
+        const sizeNote = selBytes > 0 ? ` (${formatBytes(selBytes)})` : "";
+        text = `Remove ${plural(selectedCount, "selected model")}${sizeNote}? Removed models download again automatically when needed.`;
+      } else if (action.type === "clear") {
+        const sizeNote = m.total_bytes > 0 ? ` (${formatBytes(m.total_bytes)})` : "";
+        text = `Clear all ${plural(m.present_count ?? 0, "downloaded model")}${sizeNote} and partial download caches? Models download again automatically when needed.`;
+        goLabel = "Clear all models";
+      }
+      $("models-confirm-text").textContent = text;
+      $("models-confirm-cancel").disabled = app.modelsRemoving;
+      const goBtn = $("models-confirm-go");
+      goBtn.disabled = app.modelsRemoving;
+      goBtn.textContent = app.modelsRemoving ? "Removing…" : goLabel;
+    }
 
     $("models-shown-count").textContent = `Showing ${visibleModels.length} of ${m.total_count ?? 0}`;
-    $("models-tbody").replaceChildren(...visibleModels.map((item) =>
-      h("tr", {},
+    $("models-tbody").replaceChildren(...visibleModels.map((item) => {
+      const checked = item.present && app.selectedModels.has(item.key);
+      return h("tr", {class: checked ? "is-selected" : ""},
+        h("td", {class: "models-check-col"},
+          item.present
+            ? h("input", {
+              type: "checkbox",
+              checked,
+              disabled: app.modelsRemoving,
+              "aria-label": `Select ${item.key}`,
+              onchange: (event) => {
+                if (event.target.checked) app.selectedModels.add(item.key);
+                else app.selectedModels.delete(item.key);
+                if (app.confirmModelAction?.type === "selected" && !app.selectedModels.size) {
+                  app.confirmModelAction = null;
+                }
+                renderModels();
+                queueFit();
+              },
+            })
+            : null),
         h("td", {class: "mono", text: item.key}),
         h("td", {class: "muted", text: item.family}),
         h("td", {class: "mono path", text: item.path}),
+        h("td", {class: "mono small muted models-size-col", text: item.present && item.size_bytes > 0 ? formatBytes(item.size_bytes) : "—"}),
         h("td", {},
           h("span", {class: item.present ? "pill" : "pill warn"},
             h("span", {class: "dot", "aria-hidden": "true"}),
-            item.present ? "Present locally" : "Downloads when used")))));
+            item.present ? "Present locally" : "Downloads when used")),
+        h("td", {class: "models-action-col"},
+          item.present
+            ? h("button", {
+              type: "button",
+              class: "btn compact danger",
+              disabled: app.modelsRemoving,
+              "aria-label": `Remove ${item.key}`,
+              onclick: () => {
+                app.confirmModelAction = {type: "single", key: item.key, path: item.path, size: item.size_bytes || 0};
+                renderModels();
+                queueFit();
+              },
+            }, "Remove")
+            : h("span", {class: "small muted", text: "—"})));
+    }));
 
   };
+
+  const commitModelRemoval = guard(async () => {
+    const action = app.confirmModelAction;
+    if (!action || app.modelsRemoving) return;
+    app.modelsRemoving = true;
+    renderModels();
+    try {
+      let data;
+      if (action.type === "single") {
+        data = await post("/models/remove", {key: action.key});
+      } else if (action.type === "selected") {
+        const keys = [...app.selectedModels];
+        if (!keys.length) return;
+        data = await post("/models/remove", {keys});
+      } else if (action.type === "clear") {
+        data = await post("/models/clear", {clear_caches: true});
+      } else {
+        return;
+      }
+      if (data.models) app.models = data.models;
+      app.confirmModelAction = null;
+      if (action.type === "selected" || action.type === "clear") app.selectedModels.clear();
+      syncSelectedModels();
+      renderHeroAndTiles();
+      renderModels();
+      queueFit();
+      const failed = Number(data.outcome?.failed_count) || 0;
+      toast(data.outcome?.message || "Models updated.", failed > 0);
+    } finally {
+      app.modelsRemoving = false;
+      renderModels();
+      queueFit();
+    }
+  });
 
   const renderEngines = () => {
     const engines = app.engines;
@@ -2354,6 +2519,43 @@
         toast(`Local model presence refreshed (${app.models.present_count}/${app.models.total_count} local).`);
       }
     });
+
+    $("models-clear-all").addEventListener("click", () => {
+      if (!(app.models?.present_count > 0) || app.modelsRemoving) return;
+      app.confirmModelAction = app.confirmModelAction?.type === "clear" ? null : {type: "clear"};
+      renderModels();
+      queueFit();
+    });
+
+    $("models-select-local").addEventListener("click", () => {
+      for (const item of getVisibleModels()) {
+        if (item.present) app.selectedModels.add(item.key);
+      }
+      renderModels();
+      queueFit();
+    });
+
+    $("models-clear-selection").addEventListener("click", () => {
+      app.selectedModels.clear();
+      if (app.confirmModelAction?.type === "selected") app.confirmModelAction = null;
+      renderModels();
+      queueFit();
+    });
+
+    $("models-remove-selected").addEventListener("click", () => {
+      if (!app.selectedModels.size || app.modelsRemoving) return;
+      app.confirmModelAction = app.confirmModelAction?.type === "selected" ? null : {type: "selected"};
+      renderModels();
+      queueFit();
+    });
+
+    $("models-confirm-cancel").addEventListener("click", () => {
+      app.confirmModelAction = null;
+      renderModels();
+      queueFit();
+    });
+
+    $("models-confirm-go").addEventListener("click", commitModelRemoval);
 
     $("models-family").addEventListener("change", (event) => {
       app.familyFilter = event.target.value;

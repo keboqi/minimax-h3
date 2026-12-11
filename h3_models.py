@@ -1499,6 +1499,188 @@ def sync_models(
     return build_model_config(manifest_path.name)
 
 
+def remove_models(
+    *,
+    root: Path,
+    manifest_path: Path | None = None,
+    model_keys: Iterable[str] | None = None,
+    clear_all: bool = False,
+    clear_download_caches: bool = False,
+    model_specs: Any = None,
+) -> dict[str, Any]:
+    """Remove downloaded model files, their RAM targets, caches, and manifest entries.
+
+    Multiple catalog keys that map to the same physical file are deduplicated and
+    handled under the same per-destination lock used by ``sync_models()``.
+    """
+    specs = dict(MODEL_SPECS if model_specs is None else model_specs)
+    if clear_all and model_keys is None:
+        selected_keys = tuple(specs.keys())
+    else:
+        selected_keys = tuple(dict.fromkeys(model_keys or ()))
+        unknown = sorted(set(selected_keys) - set(specs))
+        if unknown:
+            raise KeyError("Unknown model keys: " + ", ".join(unknown))
+
+    root = Path(root).resolve()
+    root_abs = Path(os.path.abspath(root))
+    ram_root = ram_models_dir()
+    ram_root_abs = Path(os.path.abspath(ram_root)) if ram_root is not None else None
+
+    # Deduplicate aliases that point to the same physical file.
+    groups: dict[str, tuple[ModelSpec, list[str]]] = {}
+    for key in selected_keys:
+        spec = specs[key]
+        mkey = model_manifest_key(spec)
+        if mkey not in groups:
+            groups[mkey] = (spec, [key])
+        else:
+            groups[mkey][1].append(key)
+
+    # Validate every destination path before mutating disk state.
+    validated: list[tuple[str, ModelSpec, list[str], Path]] = []
+    for mkey, (spec, keys_in_group) in groups.items():
+        dest = root / spec.folder / spec.local_name
+        dest_abs = Path(os.path.abspath(dest))
+        if dest_abs == root_abs or not dest_abs.is_relative_to(root_abs):
+            raise ValueError(f"Model path escapes the models directory: {mkey}")
+        validated.append((mkey, spec, keys_in_group, dest))
+
+    removed_keys: list[str] = []
+    absent_keys: list[str] = []
+    failed: list[dict[str, str]] = []
+    manifest_keys_to_drop: list[str] = []
+    bytes_freed = 0
+
+    for mkey, _spec, keys_in_group, dest in validated:
+        lock_id = hashlib.sha256(os.path.normcase(str(dest.absolute())).encode()).hexdigest()
+        with model_manifest_lock(root / ".model-locks" / lock_id):
+            dest_exists = dest.is_symlink() or dest.exists()
+            file_removed = False
+            group_failed = False
+
+            if dest_exists:
+                ram_target: Path | None = None
+                size = 0
+                try:
+                    if dest.is_symlink():
+                        try:
+                            resolved = dest.resolve()
+                            if (
+                                ram_root_abs is not None
+                                and resolved.is_relative_to(ram_root_abs)
+                                and resolved.is_file()
+                            ):
+                                ram_target = resolved
+                                size = resolved.stat().st_size
+                        except OSError:
+                            ram_target = None
+                        dest.unlink()
+                        if ram_target is not None:
+                            ram_target.unlink(missing_ok=True)
+                    elif dest.is_dir():
+                        size = _directory_bytes(dest)
+                        shutil.rmtree(dest)
+                    else:
+                        size = dest.stat().st_size
+                        dest.unlink()
+                    bytes_freed += max(0, int(size))
+                    file_removed = True
+                except FileNotFoundError:
+                    dest_exists = False
+                except OSError as exc:
+                    group_failed = True
+                    for key in keys_in_group:
+                        failed.append({"key": key, "error": str(exc)})
+
+            # Clean up per-destination partial download caches & temporary files.
+            if not group_failed:
+                cache_hash = hashlib.sha256(str(dest.absolute()).encode()).hexdigest()
+                for base in (root, ram_root):
+                    if base is None:
+                        continue
+                    cache_parent = base / ".hf-download-cache" / cache_hash
+                    if cache_parent.is_dir():
+                        try:
+                            bytes_freed += _directory_bytes(cache_parent)
+                        except OSError:
+                            pass
+                        shutil.rmtree(cache_parent, ignore_errors=True)
+                for suffix in (".partial", ".ram-link-partial"):
+                    sibling = dest.with_name(dest.name + suffix)
+                    try:
+                        if sibling.is_file() or sibling.is_symlink():
+                            bytes_freed += sibling.stat().st_size if sibling.is_file() else 0
+                            sibling.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+                manifest_keys_to_drop.append(mkey)
+                if file_removed:
+                    removed_keys.extend(keys_in_group)
+                else:
+                    absent_keys.extend(keys_in_group)
+
+    if clear_download_caches:
+        for base in (root, ram_root):
+            if base is None:
+                continue
+            dl_cache = base / ".hf-download-cache"
+            if dl_cache.is_dir():
+                try:
+                    bytes_freed += _directory_bytes(dl_cache)
+                except OSError:
+                    pass
+                shutil.rmtree(dl_cache, ignore_errors=True)
+
+    if manifest_path is not None and manifest_keys_to_drop:
+        manifest_path = Path(manifest_path)
+        if manifest_path.is_file():
+            with model_manifest_lock(manifest_path):
+                manifest = read_json(manifest_path, None)
+                if isinstance(manifest, dict) and isinstance(manifest.get("files"), dict):
+                    changed = False
+                    for mkey in manifest_keys_to_drop:
+                        if mkey in manifest["files"]:
+                            manifest["files"].pop(mkey, None)
+                            changed = True
+                    if changed:
+                        write_json_atomic(manifest_path, manifest)
+
+    removed_count = len(removed_keys)
+    absent_count = len(absent_keys)
+    failed_count = len(failed)
+    freed_display = _format_bytes(bytes_freed)
+    if removed_count and failed_count:
+        message = (
+            f"Removed {removed_count} model{'s' if removed_count != 1 else ''} "
+            f"({freed_display} freed); {failed_count} failed."
+        )
+    elif removed_count:
+        message = (
+            f"Removed {removed_count} model{'s' if removed_count != 1 else ''} "
+            f"({freed_display} freed)."
+        )
+    elif failed_count:
+        message = f"Could not remove {failed_count} model{'s' if failed_count != 1 else ''}."
+    elif bytes_freed > 0:
+        message = f"Cleared model download cache ({freed_display} freed)."
+    else:
+        message = "No downloaded models to remove."
+
+    return {
+        "removed": removed_keys,
+        "absent": absent_keys,
+        "failed": failed,
+        "removed_count": removed_count,
+        "absent_count": absent_count,
+        "failed_count": failed_count,
+        "bytes_freed": bytes_freed,
+        "freed_display": freed_display,
+        "message": message,
+    }
+
+
 def validate_config_files(
     root: Path,
     config: dict[str, Any],
@@ -1866,10 +2048,39 @@ def selftest() -> None:
 
 
 if __name__ == "__main__":
+    import argparse
     import sys
 
-    if "--prune-cache" in sys.argv:
-        freed = prune_hf_cache()
-        print(f"Hugging Face cache pruned ({freed} bytes freed)")
-    else:
+    if len(sys.argv) == 1:
         selftest()
+    else:
+        parser = argparse.ArgumentParser(description="MiniMax H3 model inventory utilities")
+        parser.add_argument("--prune-cache", action="store_true", help="Prune stale Hugging Face cache entries")
+        parser.add_argument("--remove", nargs="+", metavar="KEY", help="Remove one or more downloaded model keys")
+        parser.add_argument("--clear-all", action="store_true", help="Remove all downloaded models and download caches")
+        parser.add_argument("--root", type=Path, default=Path("h3/ComfyUI/models"), help="Models root directory")
+        parser.add_argument("--manifest", type=Path, default=None, help="Path to h3_model_manifest.json")
+        args = parser.parse_args()
+        if args.prune_cache:
+            freed = prune_hf_cache()
+            print(f"Hugging Face cache pruned ({_format_bytes(freed)} freed)")
+        elif args.clear_all or args.remove:
+            manifest = args.manifest
+            if manifest is None:
+                candidate = args.root.resolve().parent.parent / "h3_model_manifest.json"
+                if candidate.is_file():
+                    manifest = candidate
+            result = remove_models(
+                root=args.root,
+                manifest_path=manifest,
+                model_keys=args.remove,
+                clear_all=bool(args.clear_all),
+                clear_download_caches=bool(args.clear_all),
+            )
+            print(result["message"])
+            if result["failed_count"]:
+                for entry in result["failed"]:
+                    print(f"  failed: {entry['key']}: {entry['error']}", file=sys.stderr)
+                raise SystemExit(1)
+        else:
+            selftest()
