@@ -71,7 +71,7 @@ class RegionGroundingTests(unittest.TestCase):
                     }
                 ]
             })
-            with patch.object(region_grounding, "write_prompt", return_value=(fake_reply, "Enhanced")) as mock_write:
+            with patch.object(region_grounding, "write_prompt", autospec=True, return_value=(fake_reply, "Enhanced")) as mock_write:
                 proposals = region_grounding.ground_regions_vlm(
                     still,
                     row={"prompt": "Detective stands in rain.", "beat": "Arrival", "subjects": ["chen"]},

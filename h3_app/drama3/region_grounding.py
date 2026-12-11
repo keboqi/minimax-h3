@@ -288,6 +288,7 @@ def ground_regions_vlm(
         system_path=system_path,
         system_prompt_override=system_prompt,
         media_values=[("<Shot Image>", img)],
+        context="",
         temperature=0.2,
         json_output=True,
     )
