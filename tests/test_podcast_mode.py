@@ -6337,5 +6337,179 @@ class AmphionLiveBackendTests(unittest.TestCase):
         self.assertEqual(triggered_indices.count(2), 1, f"Expected manually triggered Beat 2 not to double-fire: {live_events}")
 
 
+class PodcastRefineTests(unittest.TestCase):
+    """Tests for Step 4 AI Auto-Cut & Refine (clause analysis, overlap protection, dual-stem splice, undo)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="h3-podcast-refine-")
+        self.root = Path(self._tmp.name)
+        self.store = schema.PodcastStore(self.root / "podcast_projects")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_clauses_overlap_protection_dual_stem_splice_and_undo(self) -> None:
+        from h3_app.audio import pcm
+        from h3_app.podcast import refine
+
+        proj = self.store.create(example=True)
+        pid = proj["project_id"]
+        pdir = self.store.project_dir(pid)
+        sc = proj["scenes"][0]
+        sid = sc["scene_id"]
+
+        # Create 16.0 s dual-stem audio: Host A = 220 Hz tone, Host B = 440 Hz tone (0.25 amplitude).
+        sr = schema.SAMPLE_RATE_NATIVE
+        total_s = 16.0
+        n_samp = int(round(total_s * sr / schema.FRAME_SAMPLES)) * schema.FRAME_SAMPLES
+        t = np.arange(n_samp, dtype=np.float32) / float(sr)
+        stem_a = (0.25 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+        stem_b = (0.25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+        # Carve a 2.4 s mutual dead-air gap at 12.0s–14.4s.
+        stem_a[int(12.0 * sr) : int(14.4 * sr)] = 0.0
+        stem_b[int(12.0 * sr) : int(14.4 * sr)] = 0.0
+
+        wav_a = schema.resolve_project_file(pdir, sc["stems"]["host_a_wav"])
+        wav_b = schema.resolve_project_file(pdir, sc["stems"]["host_b_wav"])
+        wav_a.parent.mkdir(parents=True, exist_ok=True)
+        pcm.write_wav(stem_a, sr, wav_a)
+        pcm.write_wav(stem_b, sr, wav_b)
+
+        # Build aligned word timeline with:
+        # - 0.5–3.0s: Host A clean opening
+        # - 3.2–6.0s: Host A clean explanation, OVERLAPPED at 4.0–5.2s by Host B off-topic tangent
+        # - 6.5–10.5s: Repeated loop on both hosts (to ripple-delete)
+        # - 12.0–14.4s: Mutual dead-air silence gap (2.4s)
+        # - 14.5–15.6s: Host B clean wrap-up
+        words = [
+            {"id": "w_0", "speaker": "host_a", "word": "Welcome", "start_ms": 500, "end_ms": 1100},
+            {"id": "w_1", "speaker": "host_a", "word": "back", "start_ms": 1150, "end_ms": 1700},
+            {"id": "w_2", "speaker": "host_a", "word": "everyone.", "start_ms": 1750, "end_ms": 2600},
+            {"id": "w_3", "speaker": "host_a", "word": "Only", "start_ms": 3200, "end_ms": 3700},
+            {"id": "w_4", "speaker": "host_a", "word": "ten", "start_ms": 3750, "end_ms": 4300},
+            {"id": "w_5", "speaker": "host_a", "word": "billion", "start_ms": 4350, "end_ms": 5000},
+            {"id": "w_6", "speaker": "host_a", "word": "fire.", "start_ms": 5050, "end_ms": 5800},
+            # Host B off-topic tangent overlapping Host A's clean sentence at 4.0–5.2s:
+            {"id": "w_7", "speaker": "host_b", "word": "Student", "start_ms": 4000, "end_ms": 4550},
+            {"id": "w_8", "speaker": "host_b", "word": "camps.", "start_ms": 4600, "end_ms": 5200},
+            # Repeated loop at 6.5–10.5s:
+            {"id": "w_9", "speaker": "host_a", "word": "That's", "start_ms": 6500, "end_ms": 7100},
+            {"id": "w_10", "speaker": "host_a", "word": "the", "start_ms": 7150, "end_ms": 7600},
+            {"id": "w_11", "speaker": "host_a", "word": "trick.", "start_ms": 7650, "end_ms": 8300},
+            {"id": "w_12", "speaker": "host_b", "word": "Yes", "start_ms": 8600, "end_ms": 9200},
+            {"id": "w_13", "speaker": "host_b", "word": "the", "start_ms": 9250, "end_ms": 9700},
+            {"id": "w_14", "speaker": "host_b", "word": "trick.", "start_ms": 9750, "end_ms": 10500},
+            # Clean wrap-up after 2.4s dead air (10.5s -> 14.5s = 4.0s gap):
+            {"id": "w_15", "speaker": "host_b", "word": "See", "start_ms": 14500, "end_ms": 14900},
+            {"id": "w_16", "speaker": "host_b", "word": "you", "start_ms": 14950, "end_ms": 15250},
+            {"id": "w_17", "speaker": "host_b", "word": "soon!", "start_ms": 15300, "end_ms": 15800},
+        ]
+        sc["duration_samples"] = n_samp
+        sc["words"] = words
+        sc["aligned_stems_sig"] = schema.scene_stems_signature(pdir, sc)
+        sc["sfx_cues"] = [
+            {
+                "cue_id": "sfx_01",
+                "anchor_word_id": "w_15",
+                "offset_ms": 0,
+                "prompt": "Warm outro chime",
+                "duration_s": 2.0,
+                "gain_db": -12.0,
+                "pan": 0.0,
+                "loop": False,
+                "muted": False,
+                "file": f"scenes/{sid}/sfx_01.wav",
+            }
+        ]
+        self.store.save(proj)
+
+        # 1) Clause builder must keep Host A's overlapped sentence intact and detect the dead-air gap.
+        seg = refine.build_scene_clauses(words, duration_ms=int(total_s * 1000))
+        clauses = seg["clauses"]
+        gaps = seg["gaps"]
+        tangent_clause = next(c for c in clauses if "Student" in c["text"])
+        loop_clauses = [c for c in clauses if "trick" in c["text"]]
+        self.assertTrue(tangent_clause["overlaps_other"])
+        self.assertEqual(len(loop_clauses), 2)
+        self.assertGreaterEqual(len(gaps), 1)
+        internal_gap = next(g for g in gaps if g["position"] == "internal")
+        self.assertGreaterEqual(internal_gap["duration_ms"], 3000)
+
+        # 2) Parser must auto-downgrade `delete_both` on Host B's overlapping tangent -> `mute_host(host_b)`!
+        fake_llm_reply = json.dumps({
+            "summary": "Muted off-topic overlap, cut repeated loop, and tightened dead air.",
+            "cuts": [
+                {
+                    "action": "delete_both",
+                    "clause_ids": [tangent_clause["clause_id"]],
+                    "category": "hallucination",
+                    "reason": "Off-topic tangent overlapping Host A.",
+                },
+                {
+                    "action": "delete_both",
+                    "clause_ids": [c["clause_id"] for c in loop_clauses],
+                    "category": "repetition",
+                    "reason": "Repeated takeaway loop.",
+                },
+                {
+                    "action": "trim_silence",
+                    "gap_id": internal_gap["gap_id"],
+                    "keep_ms": 450,
+                    "category": "dead_air",
+                    "reason": "Tighten long silence.",
+                },
+            ],
+        })
+        parsed = refine.parse_refine_reply(fake_llm_reply, sc, seg)
+        cuts = parsed["cuts"]
+        self.assertEqual(len(cuts), 3)
+        self.assertEqual(cuts[0]["action"], "mute_host")
+        self.assertEqual(cuts[0]["speaker"], "host_b")
+        self.assertEqual(cuts[1]["action"], "delete_both")
+        self.assertEqual(cuts[2]["action"], "delete_both")
+        self.assertEqual(cuts[2]["category"], "dead_air")
+
+        # 3) Apply cuts: stems must shrink cleanly, stay sample-locked, mute Host B only on overlap, archive backup!
+        meta = refine.apply_scene_cuts(proj, pdir, 0, cuts, summary=parsed["summary"])
+        self.assertTrue(meta["backup_take_id"])
+        self.assertEqual(meta["cuts_applied"], 3)
+        self.assertEqual(meta["muted_spans"], 1)
+        self.assertGreater(meta["removed_s"], 5.0)
+        self.assertEqual(sc["take_history"][0]["label"], "Pre-cut raw")
+
+        new_a = speakers.load_mono_24k(wav_a)
+        new_b = speakers.load_mono_24k(wav_b)
+        self.assertEqual(len(new_a), len(new_b))
+        self.assertEqual(len(new_a), sc["duration_samples"])
+        self.assertEqual(sc["duration_samples"] % schema.FRAME_SAMPLES, 0)
+        self.assertLess(len(new_a), n_samp - int(5.0 * sr))
+
+        # Around 4.3s–4.9s (where Host B was spot-muted), Host A must still have full voice energy while Host B is silent!
+        chk_s0, chk_s1 = int(4.3 * sr), int(4.9 * sr)
+        self.assertGreater(speakers.rms(new_a[chk_s0:chk_s1]), 0.12)
+        self.assertLess(speakers.rms(new_b[chk_s0:chk_s1]), 0.005)
+
+        # Words, transcript, aligned_stems_sig, and SFX anchor must stay synchronized!
+        surviving_texts = [w["word"] for w in sc["words"]]
+        self.assertIn("Welcome", surviving_texts)
+        self.assertIn("billion", surviving_texts)
+        self.assertIn("soon!", surviving_texts)
+        self.assertNotIn("Student", surviving_texts)
+        self.assertNotIn("trick.", surviving_texts)
+        self.assertEqual(sc["aligned_stems_sig"], schema.scene_stems_signature(pdir, sc))
+        self.assertIn("Welcome back everyone.", sc["render_transcript"]["host_a"])
+        self.assertNotIn("Student", sc["render_transcript"]["host_b"])
+        # SFX cue originally anchored to w_15 ("See") must now point to the remapped "See" word ID!
+        see_word = next(w for w in sc["words"] if w["word"] == "See")
+        self.assertEqual(sc["sfx_cues"][0]["anchor_word_id"], see_word["id"])
+        self.assertLess(see_word["start_ms"], 10000)
+
+        # 4) Undo via restore_scene_take cleanly restores original 16s stems.
+        schema.restore_scene_take(proj, pdir, 0, meta["backup_take_id"])
+        restored_a = speakers.load_mono_24k(wav_a)
+        self.assertEqual(len(restored_a), n_samp)
+        self.assertNotIn("last_refine", sc)
+
+
 if __name__ == "__main__":
     unittest.main()

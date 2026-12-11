@@ -875,7 +875,13 @@
             </div>
             <span class="phase-arrow" aria-hidden="true">──▶</span>
             <div class="phase-group">
-              <span class="phase-tag is-sfx mono">Phase B · Track 3 SFX</span>
+              <span class="phase-tag is-refine mono">Phase B · AI Auto-Cut</span>
+              <button type="button" class="btn btn-small" id="btn-refine-analyze">Analyze Chapter</button>
+              <button type="button" class="btn btn-small" id="btn-refine-auto-all">Auto-Cut All</button>
+            </div>
+            <span class="phase-arrow" aria-hidden="true">──▶</span>
+            <div class="phase-group">
+              <span class="phase-tag is-sfx mono">Phase C · Track 3 SFX</span>
               <button type="button" class="btn btn-small" id="btn-composite-sfx">Recomposite CPU</button>
               <button type="button" class="btn btn-small" id="btn-render-sfx-missing">Render Missing SFX</button>
               <button type="button" class="btn btn-primary btn-small" id="btn-render-sfx-all">Render All SFX</button>
@@ -907,6 +913,7 @@
                 </div>
               </div>
               <div class="card-body stack-md scroll-y">
+                <div id="align-refine-box" class="refine-box stack-sm" hidden></div>
                 <div class="lane-card lane-a">
                   <div class="row-between">
                     <span class="row-gap-sm">

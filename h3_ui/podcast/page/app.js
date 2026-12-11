@@ -138,6 +138,8 @@
     sfxPresetsAll: false,
     retryTakes: 1,
     takePreview: { sceneId: "", takeId: "", a: null, b: null },
+    refineProposals: {},
+    refinePreview: { sceneId: "", cutId: "", a: null, b: null, timer: null },
     dirty: false,
     busyOps: new Set(),
     activeRun: null,
@@ -212,6 +214,64 @@
     audioA.play().catch(() => {});
     audioB.play().catch(() => {});
     renderStep3Render();
+  }
+
+  function stopRefinePreview() {
+    const prev = state.refinePreview;
+    if (!prev) return;
+    if (prev.timer) {
+      clearTimeout(prev.timer);
+      prev.timer = null;
+    }
+    for (const key of ["a", "b"]) {
+      const el = prev[key];
+      if (el) {
+        try { el.pause(); } catch { /* ignore */ }
+        try { el.src = ""; } catch { /* ignore */ }
+      }
+      prev[key] = null;
+    }
+    prev.sceneId = "";
+    prev.cutId = "";
+  }
+
+  function toggleRefineCutPreview(sceneId, cut) {
+    if (!state.project || !sceneId || !cut) return;
+    const same = state.refinePreview.sceneId === sceneId && state.refinePreview.cutId === cut.cut_id;
+    stopRefinePreview();
+    if (same) {
+      if (state.step === "align") renderStep4Align();
+      return;
+    }
+    const pid = encodeURIComponent(state.project.project_id);
+    const sid = encodeURIComponent(sceneId);
+    const row = (state.timeline?.scenes || []).find((r) => r.scene_id === sceneId);
+    const sig = encodeURIComponent(String(row?.stems_sig || Date.now()));
+    const startSec = Math.max(0, Number(cut.start_ms || 0) / 1000 - 0.8);
+    const endSec = Math.max(startSec + 0.5, Number(cut.end_ms || 0) / 1000 + 0.8);
+    const audioA = new Audio(`/podcast/api/project/audio/scene_a?id=${pid}&scene_id=${sid}&v=${sig}`);
+    const audioB = new Audio(`/podcast/api/project/audio/scene_b?id=${pid}&scene_id=${sid}&v=${sig}`);
+    const playFrom = () => {
+      try { audioA.currentTime = startSec; } catch { /* ignore */ }
+      try { audioB.currentTime = startSec; } catch { /* ignore */ }
+      audioA.play().catch(() => {});
+      audioB.play().catch(() => {});
+    };
+    let readyCount = 0;
+    const onReady = () => {
+      readyCount += 1;
+      if (readyCount >= 2 && state.refinePreview.cutId === cut.cut_id) playFrom();
+    };
+    audioA.addEventListener("loadedmetadata", onReady, { once: true });
+    audioB.addEventListener("loadedmetadata", onReady, { once: true });
+    const stopTimer = setTimeout(() => {
+      if (state.refinePreview.cutId === cut.cut_id) {
+        stopRefinePreview();
+        if (state.step === "align") renderStep4Align();
+      }
+    }, Math.max(800, Math.round((endSec - startSec) * 1000) + 450));
+    state.refinePreview = { sceneId, cutId: cut.cut_id, a: audioA, b: audioB, timer: stopTimer };
+    if (state.step === "align") renderStep4Align();
   }
 
   const DEFAULT_HARU_MODELS = [
@@ -887,6 +947,8 @@
       showRunProgress("");
       mixer.stop(true);
       stopTakePreview();
+      stopRefinePreview();
+      state.refineProposals = {};
       syncAudioSrc($("audio-scene-a"), "", "");
       syncAudioSrc($("audio-scene-b"), "", "");
       syncAudioSrc($("audio-scene-sfx"), "", "");
@@ -2156,6 +2218,30 @@
       alignAllBtn.disabled = !gpuAvail || renderedCount === 0 || jobBusy;
       alignAllBtn.title = !gpuAvail ? NO_GPU_TIP : (jobBusy ? JOB_BUSY_TIP : (renderedCount === 0 ? "Render at least one chapter in Step 3 first." : ""));
     }
+    const alignedCount = tl.scenes.filter((s, idx) => Boolean(s.rendered_stems && (scenes[idx]?.words || []).length > 0)).length;
+    const refineBusy = isBusy("refine_propose") || isBusy("refine_apply");
+    const scCur = activeScene();
+    const rowCur = tl.scenes[state.sceneIdx] || {};
+    const curAligned = Boolean(scCur && rowCur.rendered_stems && (scCur.words || []).length > 0);
+    const refineAnalyzeBtn = $("btn-refine-analyze");
+    if (refineAnalyzeBtn) {
+      refineAnalyzeBtn.disabled = !curAligned || jobBusy || refineBusy;
+      refineAnalyzeBtn.title = jobBusy
+        ? JOB_BUSY_TIP
+        : (!curAligned
+          ? "Align this chapter in Phase A first so AI Auto-Cut can inspect its word timeline."
+          : `Analyze ${scCur?.scene_id || "chapter"} for repeats, off-topic tangents, stutters, and dead air (CPU + LLM)`);
+    }
+    const refineAllBtn = $("btn-refine-auto-all");
+    if (refineAllBtn) {
+      refineAllBtn.textContent = alignedCount > 0 ? `Auto-Cut All (${alignedCount})` : "Auto-Cut All";
+      refineAllBtn.disabled = alignedCount === 0 || jobBusy || refineBusy;
+      refineAllBtn.title = jobBusy
+        ? JOB_BUSY_TIP
+        : (alignedCount === 0
+          ? "Align at least one rendered chapter in Phase A first."
+          : "Analyze and auto-cut repeats/bad segments across all aligned chapters (archives each raw take first)");
+    }
     const sfxMissBtn = $("btn-render-sfx-missing");
     if (sfxMissBtn) {
       sfxMissBtn.textContent = `Render Missing SFX (${missingSfxCount})`;
@@ -2199,7 +2285,7 @@
       const wordCnt = (sc.words || []).length || tlRow.word_count || 0;
       const sfxCnt = (sc.sfx_cues || []).length;
       const badgeText = isActiveJob
-        ? "Aligning…"
+        ? (state.activeRun?.kind === "refine" ? "Refining…" : "Aligning…")
         : needsAlign
           ? "Needs Align"
           : (tlRow.rendered_stems && wordCnt > 0 ? "Aligned" : (tlRow.rendered_stems ? "Stems Only" : "Pending Step 3"));
@@ -2213,7 +2299,7 @@
         class: `strip-tile ${isActiveJob ? "is-rendering" : ""}`,
         "aria-pressed": String(idx === state.sceneIdx),
         title: needsAlign ? `${sc.scene_id} stems were rendered or regenerated and need alignment` : "",
-        onclick: () => { state.sceneIdx = idx; state.selectedWordId = ""; state.selectedCueIdx = 0; renderStep4Align(); },
+        onclick: () => { stopRefinePreview(); state.sceneIdx = idx; state.selectedWordId = ""; state.selectedCueIdx = 0; renderStep4Align(); },
       },
         h("div", { class: "row-between" },
           h("span", { class: "mono small", text: sc.scene_id }),
@@ -2221,7 +2307,7 @@
         ),
         h("strong", { text: sc.title }),
         h("div", { class: "row-between small muted mono" },
-          h("span", { text: `${wordCnt}w` }),
+          h("span", { text: `${wordCnt}w${sc.last_refine?.removed_s > 0 ? ` · -${sc.last_refine.removed_s}s` : ""}` }),
           h("span", { class: sfxCnt ? "sfx-text" : "", text: `${sfxCnt} SFX` }),
         ),
       );
@@ -2367,6 +2453,201 @@
     $("align-count-a").textContent = `${wordsA.length} words`;
     $("align-count-b").textContent = `${wordsB.length} words`;
 
+    const nameA = state.project.speakers?.host_a?.name || "Host A";
+    const nameB = state.project.speakers?.host_b?.name || "Host B";
+    const activeProposal = sc ? state.refineProposals[sc.scene_id] : null;
+    const refineBox = $("align-refine-box");
+    if (refineBox) {
+      if (isBusy("refine_propose") && sc) {
+        refineBox.hidden = false;
+        refineBox.className = "refine-box stack-sm";
+        refineBox.replaceChildren(
+          h("div", { class: "inline-busy small muted" },
+            h("span", { class: "spinner", "aria-hidden": "true" }),
+            h("span", { text: `Analyzing ${sc.scene_id} isolated word timeline for repeats, hallucinations, and dead air…` }),
+          ),
+        );
+      } else if (activeProposal && sc) {
+        refineBox.hidden = false;
+        refineBox.className = "refine-box stack-sm";
+        const cuts = activeProposal.cuts || [];
+        const enabledCuts = cuts.filter((c) => c.enabled !== false);
+        const estRemovedS = enabledCuts
+          .filter((c) => c.action === "delete_both")
+          .reduce((acc, c) => acc + Math.max(0, Number(c.duration_ms || 0)) / 1000, 0);
+        const origS = Number(activeProposal.original_duration_s || 0);
+        const estNewS = Math.max(0, origS - estRemovedS);
+        const catLabels = {
+          repetition: "Repetition",
+          hallucination: "Hallucination",
+          stutter: "Stutter",
+          dead_air: "Dead Air",
+          bad_ending: "Bad Ending",
+          clutter: "Clutter",
+        };
+        const headerEl = h("div", { class: "row-between wrap-gap" },
+          h("div", { class: "row-gap-sm wrap-gap" },
+            h("strong", { text: `AI Auto-Cut Proposal · ${sc.scene_id}` }),
+            h("span", {
+              class: "chip chip-warn mono",
+              text: cuts.length
+                ? `${enabledCuts.length}/${cuts.length} selected · ${origS.toFixed(1)}s → ${estNewS.toFixed(1)}s (-${estRemovedS.toFixed(1)}s)`
+                : "Clean take · 0 cuts",
+            }),
+          ),
+          h("div", { class: "row-gap-sm" },
+            cuts.length
+              ? h("button", {
+                  type: "button",
+                  class: "btn btn-xs",
+                  text: enabledCuts.length === cuts.length ? "Uncheck All" : "Check All",
+                  onclick: () => {
+                    const nextVal = enabledCuts.length !== cuts.length;
+                    for (const c of cuts) c.enabled = nextVal;
+                    renderStep4Align();
+                  },
+                })
+              : null,
+            h("button", {
+              type: "button",
+              class: "btn btn-xs",
+              text: "Dismiss",
+              onclick: () => {
+                stopRefinePreview();
+                delete state.refineProposals[sc.scene_id];
+                renderStep4Align();
+              },
+            }),
+          ),
+        );
+        const summaryEl = activeProposal.summary
+          ? h("div", { class: "small muted", text: activeProposal.summary })
+          : null;
+        const listNode = cuts.length
+          ? h("div", { class: "refine-cut-list" }, ...cuts.map((cut) => {
+              const isChecked = cut.enabled !== false;
+              const isPlaying = state.refinePreview.sceneId === sc.scene_id && state.refinePreview.cutId === cut.cut_id;
+              const actionTag = cut.action === "mute_host"
+                ? `Mute ${cut.speaker === "host_b" ? nameB : nameA}`
+                : "Cut Both";
+              const actionCls = cut.action === "mute_host" ? "chip chip-warn" : "chip chip-danger";
+              const durLbl = `${(Math.max(0, Number(cut.duration_ms || 0)) / 1000).toFixed(1)}s`;
+              return h("div", { class: `refine-cut-row${isChecked ? "" : " is-unchecked"}` },
+                h("input", {
+                  type: "checkbox",
+                  checked: isChecked,
+                  "aria-label": `Toggle ${cut.cut_id}`,
+                  onchange: (e) => {
+                    cut.enabled = Boolean(e.target.checked);
+                    renderStep4Align();
+                  },
+                }),
+                h("div", { class: "refine-cut-body" },
+                  h("div", { class: "row-between wrap-gap" },
+                    h("div", { class: "row-gap-sm wrap-gap" },
+                      h("span", { class: actionCls, text: actionTag }),
+                      h("span", { class: "chip-outline mono", text: catLabels[cut.category] || cut.category || "Edit" }),
+                      h("span", { class: "mono small muted", text: `${fmtTime(cut.start_ms)}–${fmtTime(cut.end_ms)} · -${durLbl}` }),
+                    ),
+                    h("button", {
+                      type: "button",
+                      class: "btn btn-xs mono",
+                      text: isPlaying ? "■ Stop" : "▶ Audition",
+                      title: "Listen to both stems around this cut region before applying",
+                      onclick: () => toggleRefineCutPreview(sc.scene_id, cut),
+                    }),
+                  ),
+                  cut.text ? h("div", { class: "refine-cut-text", text: `“${cut.text}”` }) : null,
+                  cut.reason ? h("div", { class: "refine-cut-reason", text: cut.reason }) : null,
+                ),
+              );
+            }))
+          : null;
+        const footerNode = cuts.length
+          ? h("div", { class: "row-between wrap-gap" },
+              h("span", { class: "small muted", text: "Original unedited stems are automatically archived in Saved Takes before splicing." }),
+              h("button", {
+                type: "button",
+                class: "btn btn-primary btn-small",
+                id: "btn-refine-apply-selected",
+                disabled: enabledCuts.length === 0 || jobBusy || isBusy("refine_apply"),
+                text: isBusy("refine_apply") ? "Splicing Stems…" : `Apply ${enabledCuts.length} Selected Edit${enabledCuts.length === 1 ? "" : "s"}`,
+                onclick: guard(async () => {
+                  stopRefinePreview();
+                  await withBusyOp("refine_apply", "btn-refine-apply-selected", "Splicing Stems…", async () => {
+                    const res = await api.post(projectUrl("/project/refine/apply"), {
+                      scene_id: sc.scene_id,
+                      cuts: enabledCuts,
+                      summary: activeProposal.summary || "",
+                    });
+                    delete state.refineProposals[sc.scene_id];
+                    setProjectPayload(res);
+                    toast(res.status);
+                  }, { bannerStage: "AI Auto-Cut", bannerText: `Splicing dual stems and remapping words for ${sc.scene_id}…` });
+                }),
+              }),
+            )
+          : null;
+        refineBox.replaceChildren(...[headerEl, summaryEl, listNode, footerNode].filter(Boolean));
+      } else if (sc?.last_refine) {
+        const lr = sc.last_refine;
+        const hasBackup = Boolean(
+          lr.backup_take_id && (sc.take_history || []).some((tk) => tk.take_id === lr.backup_take_id),
+        );
+        refineBox.hidden = false;
+        refineBox.className = "refine-box is-done";
+        refineBox.replaceChildren(
+          h("div", { class: "row-between wrap-gap" },
+            h("div", { class: "row-gap-sm wrap-gap" },
+              h("span", { class: "chip chip-ok", text: "AI Refined" }),
+              h("span", {
+                class: "mono small",
+                text: `${lr.cuts_applied} edit${lr.cuts_applied === 1 ? "" : "s"} · ${Number(lr.original_duration_s || 0).toFixed(1)}s → ${Number(lr.refined_duration_s || 0).toFixed(1)}s (-${Number(lr.removed_s || 0).toFixed(1)}s)`,
+              }),
+              lr.summary ? h("span", { class: "small muted", text: lr.summary }) : null,
+            ),
+            h("div", { class: "row-gap-sm" },
+              hasBackup
+                ? h("button", {
+                    type: "button",
+                    class: "btn btn-xs",
+                    disabled: jobBusy || refineBusy,
+                    text: "Undo Cut (Restore Raw)",
+                    title: `Restore pre-cut raw take ${lr.backup_take_id} (archived in Saved Takes)`,
+                    onclick: guard(async () => {
+                      stopRefinePreview();
+                      const res = await api.post(projectUrl("/project/scene/restore_take"), {
+                        scene_id: sc.scene_id,
+                        take_id: lr.backup_take_id,
+                      });
+                      delete state.refineProposals[sc.scene_id];
+                      setProjectPayload(res);
+                      toast(`Restored raw pre-cut stems for ${sc.scene_id}.`);
+                    }),
+                  })
+                : null,
+            ),
+          ),
+        );
+      } else {
+        refineBox.hidden = true;
+        refineBox.replaceChildren();
+      }
+    }
+
+    const enabledProposedCuts = (activeProposal?.cuts || []).filter((c) => c.enabled !== false);
+    const wordCutClass = (w) => {
+      if (!enabledProposedCuts.length) return "";
+      const mid = (Number(w.start_ms || 0) + Number(w.end_ms || 0)) / 2;
+      for (const c of enabledProposedCuts) {
+        if (mid >= Number(c.start_ms || 0) && mid <= Number(c.end_ms || 0)) {
+          if (c.action === "delete_both") return "is-cut-proposed";
+          if (c.action === "mute_host" && c.speaker === w.speaker) return "is-mute-proposed";
+        }
+      }
+      return "";
+    };
+
     const cueByWord = new Map((sc.sfx_cues || []).map((c) => [c.anchor_word_id, c.cue_id]));
     const row = tl.scenes[state.sceneIdx] || {};
     const renderLane = (el, list) => {
@@ -2385,9 +2666,10 @@
           : []),
         ...list.map((w) => {
           const tag = cueByWord.get(w.id);
+          const cutCls = wordCutClass(w);
           return h("button", {
             type: "button",
-            class: `word-chip ${state.selectedWordId === w.id ? "is-picked" : ""} ${w.overlap ? "is-ovl" : ""}`,
+            class: `word-chip ${state.selectedWordId === w.id ? "is-picked" : ""} ${w.overlap ? "is-ovl" : ""} ${cutCls}`,
             onclick: () => {
               state.selectedWordId = w.id;
               if (tag) {
@@ -3788,6 +4070,41 @@
     state.activeRun = res.run;
     startPollingRun(res.run.id);
     toast("Evicting Haru & aligning isolated Host A / Host B stems…");
+  }));
+
+  $("btn-refine-analyze")?.addEventListener("click", guard(async () => {
+    const sc = activeScene();
+    if (!state.project || !sc) return;
+    stopRefinePreview();
+    await withBusyOp(
+      "refine_propose",
+      "btn-refine-analyze",
+      "Analyzing…",
+      async () => {
+        const res = await api.post(projectUrl("/project/refine/propose"), {
+          scene_id: sc.scene_id,
+          writer: currentWriterPayload(),
+        });
+        if (res.proposal) {
+          state.refineProposals[sc.scene_id] = res.proposal;
+        }
+        renderStep4Align();
+        toast(res.status);
+      },
+      { bannerStage: "AI Auto-Cut", bannerText: `Analyzing ${sc.scene_id} word timeline for repeats and bad segments…` },
+    );
+  }));
+
+  $("btn-refine-auto-all")?.addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    stopRefinePreview();
+    state.refineProposals = {};
+    const res = await api.post(projectUrl("/project/refine/auto_all"), {
+      writer: currentWriterPayload(),
+    });
+    state.activeRun = res.run;
+    startPollingRun(res.run.id);
+    toast("Running AI Auto-Cut across aligned chapters (raw takes archived automatically)…");
   }));
 
   $("btn-propose-sfx").addEventListener("click", guard(async () => {

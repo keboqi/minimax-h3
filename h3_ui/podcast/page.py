@@ -26,6 +26,7 @@ from h3_app.llm import decisions
 from h3_app.llm.gemini import owner_context
 from h3_app.podcast import decision as podcast_decision
 from h3_app.podcast import amphion_serving, haru_serving, live as podcast_live, music as podcast_music, planner, post
+from h3_app.podcast import refine as podcast_refine
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import sfx_policy
 from h3_app.podcast import speakers as podcast_speakers
@@ -1361,6 +1362,177 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 if haru_serving.keep_haru_vram_resident()
                 else "Evicting Haru and aligning isolated stems…"
             ),
+            work_gen=_do,
+        )
+        return {"run": _public_run(run, id)}
+
+    @app.post(f"{API}/project/refine/propose", include_in_schema=False)
+    @guarded
+    def refine_propose_route(id: str, request: Request, body: dict = Body(default={})):
+        """Analyze one aligned chapter's word timeline with LLM and return reviewable cut/mute proposals."""
+        owner = owner_of(request)
+        st = store()
+        proj_snap = st.load(id)
+        scene_id = str(body.get("scene_id") or "").strip()
+        if not scene_id:
+            raise H3Error("Provide scene_id to analyze cuts for a chapter.")
+        idx = _resolve_scene_indices(proj_snap, scene_id, require_match=True)[0]
+        with owner_context(owner):
+            proposal = podcast_refine.propose_scene_cuts(
+                proj_snap,
+                idx,
+                **_writer_kwargs(body),
+            )
+        cut_n = len(proposal.get("cuts") or [])
+        tok_note = f" (~{proposal.get('estimated_tokens', 0)} tokens)" if proposal.get("estimated_tokens") else ""
+        if cut_n > 0:
+            status = (
+                f"Found {cut_n} suggested edit(s) for {scene_id} "
+                f"(-{proposal.get('removed_s', 0.0):.1f}s){tok_note}. Review and click Apply Cuts."
+            )
+        else:
+            status = f"{scene_id} looks clean — no repeats or bad segments detected{tok_note}."
+        return {"proposal": proposal, "status": status}
+
+    @app.post(f"{API}/project/refine/apply", include_in_schema=False)
+    @guarded
+    def refine_apply_route(id: str, request: Request, body: dict = Body(...)):
+        """Apply approved AI cuts/mutes to both host stems, remapping words, SFX anchors, and duration."""
+        owner = owner_of(request)
+        st = store()
+        pdir = st.project_dir(id)
+        scene_id = str(body.get("scene_id") or "").strip()
+        if not scene_id:
+            raise H3Error("Provide scene_id to apply cuts.")
+        cuts = body.get("cuts")
+        if not isinstance(cuts, list) or not cuts:
+            raise H3Error("Provide a non-empty list of cuts to apply.")
+        summary = str(body.get("summary") or "").strip()
+        refine_meta: dict[str, Any] = {}
+
+        def _apply(proj: dict[str, Any]) -> None:
+            idx = _resolve_scene_indices(proj, scene_id, require_match=True)[0]
+            meta = podcast_refine.apply_scene_cuts(proj, pdir, idx, cuts, summary=summary)
+            refine_meta.update(meta)
+
+        st.edit(id, _apply)
+        return {
+            **project_payload(owner, id),
+            "refine": refine_meta,
+            "status": (
+                f"Refined {scene_id}: {refine_meta.get('cuts_applied', 0)} edit(s), "
+                f"{refine_meta.get('original_duration_s', 0.0):.1f}s → {refine_meta.get('refined_duration_s', 0.0):.1f}s "
+                f"(-{refine_meta.get('removed_s', 0.0):.1f}s; raw take saved in Saved Takes)."
+            ),
+        }
+
+    @app.post(f"{API}/project/refine/auto_all", include_in_schema=False)
+    @guarded
+    def refine_auto_all_route(id: str, request: Request, body: dict = Body(default={})):
+        """Batch-analyze and auto-cut all aligned chapters (non-destructively archiving each raw take)."""
+        owner = owner_of(request)
+        session = session_of(request)
+        st = store()
+        proj_snap = st.load(id)
+        pdir = st.project_dir(id)
+        scene_id = str(body.get("scene_id") or "").strip() or None
+        indices = _resolve_scene_indices(proj_snap, scene_id, require_match=bool(scene_id))
+        tl = podcast_schema.compute_timeline(proj_snap, pdir)
+        tl_by_id = {row["scene_id"]: row for row in tl["scenes"]}
+        eligible = [
+            idx
+            for idx in indices
+            if (proj_snap["scenes"][idx].get("words") or [])
+            and tl_by_id.get(proj_snap["scenes"][idx]["scene_id"], {}).get("rendered_stems")
+        ]
+        if not eligible:
+            raise H3Error("Align at least one rendered chapter in Phase A before running AI Auto-Cut.")
+        writer_kw = _writer_kwargs(body)
+
+        def _do(active_run: PageRun):
+            total_scenes = len(eligible)
+            refined_scenes = 0
+            total_cuts = 0
+            total_removed_s = 0.0
+            for step_num, idx in enumerate(eligible, start=1):
+                cur = st.load(id)
+                if idx >= len(cur["scenes"]):
+                    continue
+                sid = cur["scenes"][idx]["scene_id"]
+                _set_run_progress(
+                    active_run.id,
+                    stage=f"AI Auto-Cut {sid} ({step_num}/{total_scenes})",
+                    current=step_num - 1,
+                    total=total_scenes,
+                    percent=int(round(((step_num - 1) / float(max(1, total_scenes))) * 100)),
+                    active_scenes=[sid],
+                )
+                active_run.status = f"Analyzing aligned transcript for {sid} ({step_num}/{total_scenes})…"
+                yield active_run.status
+                with owner_context(owner):
+                    proposal = podcast_refine.propose_scene_cuts(cur, idx, **writer_kw)
+                proposed_cuts = proposal.get("cuts") or []
+                if proposed_cuts:
+                    active_run.status = (
+                        f"Splicing {len(proposed_cuts)} edit(s) on {sid} "
+                        f"(-{proposal.get('removed_s', 0.0):.1f}s)…"
+                    )
+                    yield active_run.status
+                    meta_box: dict[str, Any] = {}
+
+                    def _apply_one(
+                        latest: dict[str, Any],
+                        target_sid=sid,
+                        cut_list=proposed_cuts,
+                        cut_sum=proposal.get("summary") or "",
+                    ) -> None:
+                        t_idx = next(
+                            (i for i, s in enumerate(latest["scenes"]) if s["scene_id"] == target_sid),
+                            None,
+                        )
+                        if t_idx is not None:
+                            meta_box.update(
+                                podcast_refine.apply_scene_cuts(
+                                    latest,
+                                    pdir,
+                                    t_idx,
+                                    cut_list,
+                                    summary=cut_sum,
+                                )
+                            )
+
+                    st.edit(id, _apply_one)
+                    if meta_box:
+                        refined_scenes += 1
+                        total_cuts += int(meta_box.get("cuts_applied") or 0)
+                        total_removed_s += float(meta_box.get("removed_s") or 0.0)
+                        active_run.revision += 1
+                _set_run_progress(
+                    active_run.id,
+                    stage=f"AI Auto-Cut {sid} ({step_num}/{total_scenes})",
+                    current=step_num,
+                    total=total_scenes,
+                    percent=int(round((step_num / float(max(1, total_scenes))) * 100)),
+                    active_scenes=[],
+                )
+            if refined_scenes > 0:
+                active_run.message = (
+                    f"AI Auto-Cut refined {refined_scenes}/{total_scenes} chapter(s): "
+                    f"{total_cuts} edit(s), -{total_removed_s:.1f}s removed (raw takes archived)."
+                )
+            else:
+                active_run.message = f"Checked {total_scenes} aligned chapter(s) — all looked clean, no cuts needed."
+            active_run.status = "Done."
+            yield active_run.status
+
+        run = launch_job(
+            owner=owner,
+            session=session,
+            project_id=id,
+            kind="refine",
+            family="podcast_refine",
+            values=[id, scene_id or "all"],
+            status="Analyzing aligned chapters for AI Auto-Cut…",
             work_gen=_do,
         )
         return {"run": _public_run(run, id)}

@@ -1138,6 +1138,19 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
         out_scene["decision"] = dict(raw["decision"])
     if isinstance(raw.get("script_decision"), dict) and raw["script_decision"].get("status"):
         out_scene["script_decision"] = dict(raw["script_decision"])
+    if isinstance(raw.get("last_refine"), dict) and raw["last_refine"].get("applied_at"):
+        lr = raw["last_refine"]
+        out_scene["last_refine"] = {
+            "applied_at": str(lr.get("applied_at") or "")[:40],
+            "backup_take_id": str(lr.get("backup_take_id") or "")[:40],
+            "cuts_applied": max(0, int(lr.get("cuts_applied") or 0)),
+            "muted_spans": max(0, int(lr.get("muted_spans") or 0)),
+            "deleted_spans": max(0, int(lr.get("deleted_spans") or 0)),
+            "original_duration_s": round(max(0.0, float(lr.get("original_duration_s") or 0.0)), 2),
+            "refined_duration_s": round(max(0.0, float(lr.get("refined_duration_s") or 0.0)), 2),
+            "removed_s": round(max(0.0, float(lr.get("removed_s") or 0.0)), 2),
+            "summary": " ".join(str(lr.get("summary") or "").split())[:240],
+        }
     return out_scene
 
 
@@ -1511,6 +1524,7 @@ def archive_current_scene_take(
     project_dir: Path,
     scene: dict[str, Any],
     *,
+    label: str = "",
     max_takes: int = MAX_ARCHIVED_TAKES,
 ) -> dict[str, Any] | None:
     """Copy a chapter's existing rendered stems into `scenes/<sid>/takes/<take_id>/` before overwriting."""
@@ -1545,6 +1559,9 @@ def archive_current_scene_take(
         "host_a_wav": rel_a,
         "host_b_wav": rel_b,
     }
+    clean_label = " ".join(str(label or "").split())[:40]
+    if clean_label:
+        entry["label"] = clean_label
     if bool(scene.get("take_pinned", False)):
         entry["pinned"] = True
     if isinstance(scene.get("decision"), dict) and scene["decision"].get("status"):
@@ -1662,6 +1679,7 @@ def restore_scene_take(
         scene["needs_retake"] = False
     scene["words"] = []
     scene["aligned_stems_sig"] = ""
+    scene.pop("last_refine", None)
     return target
 
 

@@ -534,6 +534,18 @@ textarea { resize: vertical; line-height: 1.5; }
 .word-chip .w-ms { font-size: 10px; color: var(--muted); }
 .word-chip.is-active-word { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 .word-chip.is-active-word .w-ms { color: var(--accent-ink); }
+.word-chip.is-cut-proposed {
+  border-color: var(--danger-border, #e5534b);
+  background: var(--danger-soft, rgba(229, 83, 75, 0.14));
+  text-decoration: line-through;
+  opacity: 0.78;
+}
+.word-chip.is-mute-proposed {
+  border-color: var(--warn-border, #d29922);
+  background: var(--warn-soft, rgba(210, 153, 34, 0.14));
+  text-decoration: line-through;
+  opacity: 0.82;
+}
 
 .cue-row { padding: 9px 11px; border-radius: 9px; border: 1.5px solid var(--line-soft); background: var(--raised); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .cue-row.is-active { border-color: var(--sfx-line); background: var(--sfx-soft); }
@@ -958,7 +970,28 @@ textarea { resize: vertical; line-height: 1.5; }
   text-transform: uppercase; letter-spacing: 0.05em;
 }
 .phase-tag.is-align { background: var(--accent-soft); color: var(--accent-text); }
+.phase-tag.is-refine { background: var(--warn-soft, rgba(210, 153, 34, 0.16)); color: var(--warn, #d29922); }
 .phase-tag.is-sfx { background: var(--sfx-soft); color: var(--sfx); }
+.refine-box {
+  padding: 11px 13px; border-radius: 11px;
+  border: 1px solid var(--warn-border, var(--line));
+  background: var(--raised);
+}
+.refine-box.is-done {
+  border-color: var(--ok-border, var(--line-soft));
+  background: var(--surface);
+}
+.refine-cut-list { display: flex; flex-direction: column; gap: 7px; max-height: 240px; overflow-y: auto; }
+.refine-cut-row {
+  display: flex; align-items: flex-start; gap: 9px;
+  padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--line-soft); background: var(--surface);
+}
+.refine-cut-row.is-unchecked { opacity: 0.55; }
+.refine-cut-row input[type="checkbox"] { margin-top: 3px; flex: none; }
+.refine-cut-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.refine-cut-text { font-size: 12.5px; line-height: 1.38; color: var(--text); }
+.refine-cut-reason { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
 .phase-arrow { color: var(--muted); opacity: 0.65; font-weight: 700; user-select: none; }
 
 .word-chip-top { display: inline-flex; align-items: center; gap: 5px; }
