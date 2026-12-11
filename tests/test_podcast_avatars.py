@@ -298,20 +298,34 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
     mouth_layer = next(l for l in model["layers"] if l["id"] == "mouth")
     assert mouth_layer["visemes"] == ["closed", "half", "open", "round", "wide"]
 
-    # End-to-end 2-step Ideogram 4.6 Dev orchestration with mocked generator
+    # End-to-end 2-step Ideogram 4.6 Dev orchestration with mocked generator + input_dir staging
+    from types import SimpleNamespace
+
+    def _upd(outputs, status):
+        return SimpleNamespace(outputs=outputs, status=status)
+
     calls = []
+    fake_input_dir = tmp_path / "comfy_input"
+    fake_rt = SimpleNamespace(input_dir=fake_input_dir)
 
     def _fake_ideogram(req, _services, _runtime, *, progress=None):
-        calls.append((req.snapback, bool(req.reference_images), req.width, req.height))
+        calls.append((req.snapback, bool(req.reference_images), req.width, req.height, req.reference_images))
+        # Verify any reference image was staged as a relative filename inside runtime.input_dir!
+        for ref_name in req.reference_images:
+            assert not Path(ref_name).is_absolute()
+            assert (fake_input_dir / ref_name).is_file()
+        yield _upd(None, "Running mock Ideogram 4.6 Dev…")
         if not req.reference_images:
-            return [str(paths["base"])], {}
+            yield _upd([str(paths["base"])], "done")
+            return
         if "segmentation map" in req.prompt:
-            return [str(paths["partmap"])], {}
-        if "bare bald head" in req.prompt:
-            return [str(paths["bald"])], {}
-        if "blinking" in req.prompt:
-            return [str(paths["lids"])], {}
-        return [str(paths["mouth_open"])], {}
+            yield _upd([str(paths["partmap"])], "done")
+        elif "bare bald head" in req.prompt:
+            yield _upd([str(paths["bald"])], "done")
+        elif "blinking" in req.prompt:
+            yield _upd([str(paths["lids"])], "done")
+        else:
+            yield _upd([str(paths["mouth_open"])], "done")
 
     monkeypatch.setattr(avatar_creator, "generate_ideogram46", _fake_ideogram)
     astore = podcast_avatars.PodcastAvatarStore(tmp_path / "store")
@@ -320,7 +334,7 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
         user_prompt="friendly host",
         style="anime",
         services=object(),
-        runtime=None,  # type: ignore[arg-type]
+        runtime=fake_rt,  # type: ignore[arg-type]
     )
     entry = avatar_creator.build_puppet_from_draft(
         avatar_store=astore,
@@ -328,11 +342,12 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
         name="Mock AI Host",
         expression_preset="none",
         services=object(),
-        runtime=None,  # type: ignore[arg-type]
+        runtime=fake_rt,  # type: ignore[arg-type]
     )
     assert entry["id"].startswith("custom-mock-ai-host-")
-    assert calls[0] == (False, False, 1024, 1536)  # base T2I
+    assert calls[0][:4] == (False, False, 1024, 1536)  # base T2I
     assert calls[1][0] is False and calls[1][1] is True  # partmap snapback=False
     assert all(c[0] is True and c[1] is True for c in calls[2:])  # bald/lids/mouths snapback=True
+    assert list(fake_input_dir.glob("h3_av_*")) == []  # staged temp files cleaned up
 
 

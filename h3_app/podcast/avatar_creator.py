@@ -221,21 +221,52 @@ def _run_ideogram_edit(
     runtime: RuntimeConfig,
     progress: Callable[[str], None],
 ) -> Path:
-    req = Ideogram46Request(
-        prompt=prompt,
-        reference_images=reference_images,
-        width=width,
-        height=height,
-        edit_size="Match first image size" if reference_images else "Manual",
-        seed=seed,
-        steps=steps,
-        magic_prompt=False,
-        snapback=snapback,
-    )
-    out_paths, _meta = generate_ideogram46(req, services, runtime, progress=lambda _p, msg="": progress(str(msg)))
-    if not out_paths:
-        raise H3Error("Ideogram 4.6 Dev did not return an image.")
-    return Path(out_paths[0]).resolve()
+    staged_names: list[str] = []
+    staged_files: list[Path] = []
+    input_dir = getattr(runtime, "input_dir", None)
+    try:
+        for ref in reference_images:
+            src = Path(ref)
+            if input_dir is not None and src.is_file():
+                inp = Path(input_dir)
+                inp.mkdir(parents=True, exist_ok=True)
+                ext = src.suffix.lower() if src.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} else ".png"
+                staged_name = f"h3_av_{uuid.uuid4().hex[:12]}{ext}"
+                dst = inp / staged_name
+                shutil.copy2(src, dst)
+                staged_names.append(staged_name)
+                staged_files.append(dst)
+            else:
+                staged_names.append(str(ref))
+
+        req = Ideogram46Request(
+            prompt=prompt,
+            reference_images=tuple(staged_names),
+            width=width,
+            height=height,
+            edit_size="Match first image size" if staged_names else "Manual",
+            seed=seed,
+            steps=steps,
+            magic_prompt=False,
+            snapback=snapback,
+        )
+        final_outputs: list[str] = []
+        last_status = ""
+        gen = generate_ideogram46(req, services, runtime, progress=lambda _p, msg="": progress(str(msg)))
+        for update in gen:
+            status = getattr(update, "status", "") or ""
+            if status:
+                last_status = str(status)
+                progress(last_status.splitlines()[0][:140])
+            outs = getattr(update, "outputs", None)
+            if outs:
+                final_outputs = [str(p) for p in outs if p]
+        if not final_outputs:
+            raise H3Error(last_status or "Ideogram 4.6 Dev did not return an image.")
+        return Path(final_outputs[0]).resolve()
+    finally:
+        for f in staged_files:
+            f.unlink(missing_ok=True)
 
 
 def generate_base_avatar(
