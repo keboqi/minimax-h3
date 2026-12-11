@@ -126,6 +126,61 @@ class ApiImageSchedulingTests(unittest.TestCase):
             self.assertEqual(finished["shots"], paths)
             self.assertEqual(set(seen), {("gpt-image-2",), ("gpt-image-2.5-flare",)})
 
+    def test_gpt_image_sunburst_flare_primary_failback_runs_eight_in_parallel(self):
+        with TemporaryDirectory() as folder:
+            paths = [str(Path(folder) / f"shot-{i}.png") for i in range(8)]
+            for path in paths:
+                Image.new("RGB", (4, 4)).save(path)
+            barrier = Barrier(8)
+            seen_models, seen_endpoints = [], []
+
+            def generate(engine, mode, prompt, refs, options):
+                self.assertEqual(engine, "gpt_image")
+                self.assertEqual(options["gpt_image__batch_count"], 1)
+                seen_models.append(options["gpt_image__models"])
+                seen_endpoints.append(tuple(options["gpt_image__endpoints"]))
+                yield None, "Starting"
+                barrier.wait(timeout=3)
+                idx = int(prompt.split("-")[1])
+                yield [paths[idx]], "Complete"
+
+            shots = [Shot(i * 24, 24, False, f"shot-{i}") for i in range(8)]
+            env = {
+                "GPT_IMAGE_API_URL": "https://primary.invalid/v1",
+                "GPT_IMAGE_API_KEY": "primary-key",
+                "GPT_IMAGE_API_FAILBACK_URL": "https://failback.invalid/v1",
+                "GPT_IMAGE_API_FAILBACK_KEY": "failback-key",
+            }
+            captured = {
+                "gpt_image__models": ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"],
+                "gpt_image__endpoints": ["primary", "failback"],
+                "gpt_image__quality": "medium",
+            }
+            with patch.dict(os.environ, env, clear=False):
+                list(illustrate_shots(SimpleNamespace(generate=generate), "gpt_image", shots, captured, False))
+            self.assertEqual(seen_models.count(("gpt-image-2.5-sunburst",)), 4)
+            self.assertEqual(seen_models.count(("gpt-image-2.5-flare",)), 4)
+            self.assertEqual(set(seen_endpoints), {("primary", "failback")})
+
+    def test_hosted_provider_parallelism_uses_provider_concurrency(self):
+        with TemporaryDirectory() as folder:
+            paths = [str(Path(folder) / f"shot-{i}.png") for i in range(6)]
+            for path in paths:
+                Image.new("RGB", (4, 4)).save(path)
+            barrier = Barrier(6)
+
+            def generate(engine, mode, prompt, refs, options):
+                self.assertEqual(engine, "mai_image")
+                self.assertEqual(options["mai_image__batch_count"], 1)
+                self.assertNotIn("gpt_image__models", options)
+                yield None, "Starting"
+                barrier.wait(timeout=3)
+                idx = int(prompt.split("-")[1])
+                yield [paths[idx]], "Complete"
+
+            shots = [Shot(i * 24, 24, False, f"shot-{i}") for i in range(6)]
+            list(illustrate_shots(SimpleNamespace(generate=generate), "mai_image", shots, {}, False))
+
 
 class WorkshopApiImageTests(unittest.TestCase):
     def test_workshop_generates_edits_and_rejects_gpu_engines(self):

@@ -22,7 +22,7 @@ from uuid import uuid4
 import gradio as gr
 
 from h3_app.capabilities import engines_for_task
-from h3_app.hosted_image import HOSTED_IMAGE_PROVIDERS
+from h3_app.hosted_image import API_IMAGE_ENGINES, HOSTED_IMAGE_PROVIDERS
 from h3_app.drama3.results import DRAMA3_FAMILY
 from h3_app.catalog import QWEN_EDIT_SIZE_MANUAL, QWEN_EDIT_SIZE_MATCH
 from h3_app.burned_subtitles import Line, ass_subtitles, word_pieces
@@ -256,7 +256,7 @@ def _stream(updates, label):
     return path
 
 
-def _parallel_images(tasks, captured):
+def _parallel_images(tasks, captured, engine="gpt_image"):
     """Stream independent API jobs; publish results only on the calling thread."""
     from concurrent.futures import ThreadPoolExecutor
     from contextvars import copy_context
@@ -266,17 +266,26 @@ def _parallel_images(tasks, captured):
                                   gpt_image_max_concurrency, normalize_gpt_image_models)
     from h3_app.jobs import check_cancelled
 
-    models = normalize_gpt_image_models(captured.get("gpt_image__models", (DEFAULT_GPT_IMAGE_MODEL,)))
-    endpoints = captured.get("gpt_image__endpoints", bool(captured.get("gpt_image__use_failback")))
-    workers = gpt_image_max_concurrency(models, endpoints,
-                                        credentials=gpt_image_credentials())
+    if engine == "gpt_image":
+        models = normalize_gpt_image_models(captured.get("gpt_image__models") or (DEFAULT_GPT_IMAGE_MODEL,))
+        endpoints = captured.get("gpt_image__endpoints")
+        if endpoints is None:
+            endpoints = bool(captured.get("gpt_image__use_failback"))
+        workers = gpt_image_max_concurrency(models, endpoints,
+                                            credentials=gpt_image_credentials())
+    else:
+        models = ()
+        workers = HOSTED_IMAGE_PROVIDERS[engine].requests_per_minute
     events, stop = Queue(), Event()
 
     def run(index, task):
         iterator = None
         try:
-            options = {**captured, "gpt_image__models": (models[index % len(models)],),
-                       "gpt_image__batch_count": 1}
+            if engine == "gpt_image":
+                options = {**captured, "gpt_image__models": (models[index % len(models)],),
+                           "gpt_image__batch_count": 1}
+            else:
+                options = {**captured, f"{engine}__batch_count": 1}
             iterator = task(options)
             while not stop.is_set():
                 check_cancelled()
@@ -319,7 +328,7 @@ def _parallel_images(tasks, captured):
 
 def illustrate_shots(controller, engine, shots, captured, use_references, finished=None, portraits=None,
                      orientation="landscape", *, on_shot=None):
-    if engine not in HOSTED_IMAGE_PROVIDERS:
+    if engine not in API_IMAGE_ENGINES:
         return (yield from _illustrate_shots_serial(controller, engine, shots, captured, use_references,
                                                     finished, portraits, orientation, on_shot=on_shot))
     finished = {"portraits": {}, "shots": []} if finished is None else finished
@@ -342,7 +351,7 @@ def illustrate_shots(controller, engine, shots, captured, use_references, finish
         return task
 
     if missing:
-        for index, complete, value in _parallel_images([portrait_task(key) for key in missing], options):
+        for index, complete, value in _parallel_images([portrait_task(key) for key in missing], options, engine=engine):
             if complete:
                 drawn[missing[index]] = value
             else:
@@ -359,7 +368,7 @@ def illustrate_shots(controller, engine, shots, captured, use_references, finish
         return task
 
     images, records = [None] * len(shots), [None] * len(shots)
-    for index, complete, value in _parallel_images([shot_task(i) for i in range(len(shots))], options):
+    for index, complete, value in _parallel_images([shot_task(i) for i in range(len(shots))], options, engine=engine):
         if not complete:
             yield value[0], str(value[1]).replace("Shot 1 of 1", f"Shot {index + 1} of {len(shots)}")
             continue
@@ -739,7 +748,7 @@ def draw_previews(controller, deps, engine, presets, *values):
     captured = dict(zip(controller.fields, values, strict=True))
     widescreen(engine, captured)
     file = None
-    if engine == "gpt_image":
+    if engine in API_IMAGE_ENGINES:
         completed = 0
         def task(name):
             def draw(options):
@@ -747,7 +756,7 @@ def draw_previews(controller, deps, engine, presets, *values):
                     engine, "Text to image", preview_prompt(name), [], options), f"Preview · {name}"))
             return draw
 
-        for index, complete, value in _parallel_images([task(name) for name in names], captured):
+        for index, complete, value in _parallel_images([task(name) for name in names], captured, engine=engine):
             if complete:
                 completed += 1
                 file = keep_preview(root, engine, names[index], value)

@@ -1378,6 +1378,7 @@ test("WebGPU optical DoF exposes VOGEL16, near-field CoC dilation, layer defocus
   const pickerSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_picker.js", import.meta.url), "utf8");
 
   assert.ok(WGSL.includes("const VOGEL16"));
+  assert.ok(WGSL.includes("fn opticalCocCurve("));
   assert.ok(WGSL.includes("fn computeOpticalCoc("));
   assert.ok(WGSL.includes("nearMaxCoc"));
   assert.ok(WGSL.includes("gatherCoc"));
