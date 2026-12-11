@@ -593,7 +593,84 @@ textarea { resize: vertical; line-height: 1.5; }
 }
 .mix-chapter-marker:hover { color: #f1f5f9; border-color: var(--stage-line); }
 .mix-chapter-marker.is-active { color: #2dd4bf; border-color: rgba(45, 212, 191, 0.45); background: rgba(45, 212, 191, 0.14); font-weight: 700; }
-.live-transcript-scroll { max-height: 360px; overflow-y: auto; align-content: flex-start; padding: 2px; }
+.mix-transcript-drawer {
+  border-radius: 10px;
+  border: 1px solid var(--line-soft);
+  background: var(--raised);
+  padding: 8px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.mix-transcript-body {
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+.tx-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tx-turn {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+}
+.tx-turn.is-a { border-color: var(--host-a-line); }
+.tx-turn.is-b { border-color: var(--host-b-line); }
+.tx-turn-meta {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex: none;
+  min-width: 88px;
+}
+.tx-turn-spk {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+}
+.tx-turn-time {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.tx-turn-words {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 1px 2px;
+  min-width: 0;
+  line-height: 1.6;
+}
+.tx-word {
+  border: 0;
+  background: transparent;
+  padding: 1px 3px;
+  border-radius: 4px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+  transition: background 90ms ease, color 90ms ease;
+}
+.tx-word:hover {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.tx-word.is-ovl {
+  text-decoration: underline dotted var(--warn);
+  text-underline-offset: 3px;
+}
+.tx-word.is-active-word {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+.live-transcript-scroll { align-content: flex-start; padding: 2px; }
 .bus-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 11px; }
 .bus-row { padding: 12px 14px; border-radius: 12px; border: 1.5px solid var(--line); background: var(--raised); display: flex; flex-direction: column; gap: 9px; }
 .bus-row.bus-a { border-color: var(--host-a-line); }

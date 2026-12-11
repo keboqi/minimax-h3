@@ -3053,6 +3053,13 @@
         });
       }));
     }
+    const txSummary = $("mix-transcript-summary");
+    if (txSummary) {
+      const totalWords = (state.timeline?.words || []).length;
+      txSummary.textContent = totalWords
+        ? `${totalWords} words across ${(state.project.scenes || []).length} chapters · click any word to seek`
+        : "No aligned words yet";
+    }
 
     document.querySelectorAll("#export-rate-seg button").forEach((b) => {
       b.setAttribute("aria-pressed", String(Number(b.dataset.rate) === rate));
@@ -3080,6 +3087,7 @@
     mixer.applyBusRouting();
     renderTrack4Music();
 
+    const txDrawer = $("mix-transcript-drawer");
     const txBox = $("live-transcript-box");
     const codeBox = $("sub-code-box");
     document.querySelectorAll("#sub-view-seg button").forEach((b) => {
@@ -3087,10 +3095,12 @@
     });
     const reqId = ++state.subViewReqId;
     if (state.subView === "live") {
+      if (txDrawer) txDrawer.hidden = false;
       txBox.hidden = false;
       codeBox.hidden = true;
       mixer.renderTranscriptScene(activeSceneId);
     } else {
+      if (txDrawer) txDrawer.hidden = true;
       txBox.hidden = true;
       codeBox.hidden = false;
       const requestedFmt = state.subView;
@@ -4060,6 +4070,32 @@
     legacyBtn?.addEventListener("click", () => {
       const cur = stageEl?.dataset.hostLayout || "cards";
       applyMixHostLayout(cur === "hidden" ? "cards" : "hidden", true);
+    });
+  })();
+
+  // Step 5 collapsible word-level transcript (hidden by default; scroll-free dialogue turns when shown)
+  (() => {
+    const toggleBtn = $("btn-toggle-mix-transcript");
+    const bodyEl = $("mix-transcript-body");
+    const STORAGE_KEY = "h3_podcast_mix_transcript_open";
+    const applyOpen = (open, persist = true) => {
+      const isOpen = Boolean(open);
+      if (bodyEl) bodyEl.hidden = !isOpen;
+      if (toggleBtn) {
+        toggleBtn.setAttribute("aria-expanded", String(isOpen));
+        toggleBtn.textContent = isOpen ? "Hide Transcript" : "Show Transcript";
+      }
+      if (persist) {
+        try { window.localStorage?.setItem(STORAGE_KEY, isOpen ? "1" : "0"); } catch { /* ignore */ }
+      }
+    };
+    let savedOpen = false;
+    try {
+      savedOpen = window.localStorage?.getItem(STORAGE_KEY) === "1";
+    } catch { /* ignore */ }
+    applyOpen(savedOpen, false);
+    toggleBtn?.addEventListener("click", () => {
+      applyOpen(Boolean(bodyEl?.hidden), true);
     });
   })();
 

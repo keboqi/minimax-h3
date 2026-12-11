@@ -401,6 +401,7 @@ window.H3PodcastMixer = (() => {
       _syncChapterHighlights(targetId);
       const sceneWords = targetId ? words.filter((w) => w.scene_id === targetId) : words;
       if (!sceneWords.length) {
+        mixer._txWordNodes = [];
         txBox.replaceChildren(h("span", {
           class: "small muted",
           text: words.length
@@ -409,19 +410,45 @@ window.H3PodcastMixer = (() => {
         }));
         return;
       }
-      txBox.replaceChildren(...sceneWords.map((w) =>
-        h("button", {
-          type: "button",
-          class: `word-chip ${w.overlap ? "is-ovl" : ""}`,
-          "data-start-ms": String(w.global_start_ms),
-          "data-end-ms": String(w.global_end_ms),
-          onclick: () => startAt(w.global_start_ms / 1000),
-        },
-          h("span", { class: w.speaker === "host_a" ? "host-a-text" : "host-b-text", text: w.word }),
-          h("span", { class: "w-ms mono", text: fmtTime(w.global_start_ms) }),
-        ),
-      ));
-      txBox.scrollTop = 0;
+      // Group consecutive words by speaker into compact, scroll-free dialogue turns.
+      const spkA = state.project?.speakers?.host_a?.name || "Host A";
+      const spkB = state.project?.speakers?.host_b?.name || "Host B";
+      const turns = [];
+      for (const w of sceneWords) {
+        const last = turns[turns.length - 1];
+        if (last && last.speaker === w.speaker && (w.global_start_ms - last.lastEndMs) < 1600) {
+          last.words.push(w);
+          last.lastEndMs = w.global_end_ms;
+        } else {
+          turns.push({ speaker: w.speaker, startMs: w.global_start_ms, lastEndMs: w.global_end_ms, words: [w] });
+        }
+      }
+      const wordNodes = [];
+      const turnEls = turns.map((turn) => {
+        const isA = turn.speaker === "host_a";
+        const btns = turn.words.map((w) => {
+          const btn = h("button", {
+            type: "button",
+            class: `tx-word ${w.overlap ? "is-ovl" : ""}`,
+            "data-start-ms": String(w.global_start_ms),
+            "data-end-ms": String(w.global_end_ms),
+            title: `${fmtTime(w.global_start_ms)} · Click to seek`,
+            onclick: () => startAt(w.global_start_ms / 1000),
+            text: w.word,
+          });
+          wordNodes.push(btn);
+          return btn;
+        });
+        return h("div", { class: `tx-turn ${isA ? "is-a" : "is-b"}` },
+          h("span", { class: "tx-turn-meta" },
+            h("span", { class: `tx-turn-spk ${isA ? "host-a-text" : "host-b-text"}`, text: isA ? spkA : spkB }),
+            h("span", { class: "tx-turn-time", text: fmtTime(turn.startMs) }),
+          ),
+          h("span", { class: "tx-turn-words" }, ...btns),
+        );
+      });
+      mixer._txWordNodes = wordNodes;
+      txBox.replaceChildren(...turnEls);
     }
 
     function updateKaraokeAt(sec) {
@@ -456,10 +483,10 @@ window.H3PodcastMixer = (() => {
           return h("span", { class: isNow ? "k-hi" : "", text: (i ? " " : "") + w.word });
         }));
       }
-      const txBox = $("live-transcript-box");
-      if (txBox && !txBox.hidden) {
-        for (const node of txBox.children) {
-          if (!node.dataset?.startMs) continue;
+      const txBody = $("mix-transcript-body");
+      const txNodes = mixer._txWordNodes || [];
+      if (txBody && !txBody.hidden && txNodes.length) {
+        for (const node of txNodes) {
           const s0 = Number(node.dataset.startMs);
           const s1 = Number(node.dataset.endMs);
           const active = ms >= s0 && ms <= s1;

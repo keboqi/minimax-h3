@@ -1430,8 +1430,20 @@
                     </div>
                   </div>
                 </div>
-                <div id="mix-transcript-scenes" class="row-gap wrap-gap"></div>
-                <div id="live-transcript-box" class="word-chips live-transcript-scroll"></div>
+                <!-- Collapsible Scroll-Free Word Transcript (Hidden by Default) -->
+                <div class="mix-transcript-drawer" id="mix-transcript-drawer">
+                  <div class="row-between wrap-gap mix-transcript-bar">
+                    <span class="row-gap-sm">
+                      <span class="eyebrow">Word-Level Transcript</span>
+                      <span class="mono small muted" id="mix-transcript-summary">0 words · click any word to seek</span>
+                    </span>
+                    <button type="button" class="btn btn-xs" id="btn-toggle-mix-transcript" aria-expanded="false" aria-controls="mix-transcript-body">Show Transcript</button>
+                  </div>
+                  <div id="mix-transcript-body" class="stack-sm mix-transcript-body" hidden>
+                    <div id="mix-transcript-scenes" class="row-gap wrap-gap"></div>
+                    <div id="live-transcript-box" class="tx-flow"></div>
+                  </div>
+                </div>
                 <pre id="sub-code-box" class="code-box mono" hidden></pre>
               </div>
             </section>
