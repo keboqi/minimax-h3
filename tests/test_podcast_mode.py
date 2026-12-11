@@ -5669,13 +5669,27 @@ class AmphionLiveBackendTests(unittest.TestCase):
         self.assertAlmostEqual(dec_a["yield_threshold"], 0.012, places=4)
         self.assertEqual(dec_a["yield_window"], 3)
         self.assertEqual(dec_a["yield_speech_grace_frames"], 3)
-        self.assertEqual(dec_a["bias_window"], [8, 32])
+        self.assertEqual(dec_a["bias_window"], [6, 36])
         self.assertIs(dec_a["replay_barge_in"], False)
-        self.assertGreaterEqual(dec_a["force_reply_after"], 2.5)
+        self.assertGreaterEqual(dec_a["force_reply_after"], 1.8)
         # Opener gets brisk negative opening_pad_bias; listener gets gentler negative opening_pad_bias (never positive,
         # since AmphionLive only applies opening_pad_bias inside bias_window AFTER the opener speaks).
         self.assertLess(dec_a["opening_pad_bias"], dec_b["opening_pad_bias"])
         self.assertLess(dec_b["opening_pad_bias"], 0.0)
+        # Continuation and mid-chapter kickoffs must never say "live on air" and must anchor to the next beat.
+        cont_kick = amphion_serving._kickoff_text(
+            {"name": "Maya", "partner": "Alex", "is_continuation": True, "opening_beat": "Cross-wiring zero-bleed stems"},
+            "en",
+        )
+        self.assertNotIn("live on air", cont_kick.lower())
+        self.assertIn("NO greeting", cont_kick)
+        self.assertIn("Cross-wiring zero-bleed stems", cont_kick)
+        mid_kick = amphion_serving._kickoff_text(
+            {"name": "Maya", "partner": "Alex", "chapter_index": 1, "opening_beat": "7.5 Hz clock"},
+            "en",
+        )
+        self.assertIn("mid-episode", mid_kick)
+        self.assertIn("7.5 Hz clock", mid_kick)
         # Backchannel levels scale barge-in eagerness from calm ("low") to lively banter ("high").
         dec_low = amphion_serving.amphion_decode_overrides(backchannel_level="low")
         dec_high = amphion_serving.amphion_decode_overrides(backchannel_level="high")
@@ -5999,6 +6013,15 @@ class AmphionLiveBackendTests(unittest.TestCase):
         self.assertTrue(d_signoff.has_signoff())
         self.assertTrue(d_signoff.closing_mute, "Sign-off + partner wrap-up must mute cross-wiring to prevent goodbye ping-pong")
         self.assertTrue(d_signoff.ready_to_finish)
+
+        # 4) 120s chapter must NOT early-close at 55s even after beats are mentioned (must reach >= 78% of 120s).
+        d_long = amphion_serving.AmphionBeatDirector(beats=beats, target_duration_s=120.0, language="en")
+        all_text = " ".join(b["text"] for b in beats)
+        step_early = haru_serving.DuplexTick(silent, silent, all_text, "", {"is_pad": False, "in_reply": False}, {"is_pad": True, "in_reply": False})
+        d_long.observe_tick(410, 55.0, step_early, pair, a_spoke_frames=180, b_spoke_frames=180)
+        d_long.observe_tick(450, 60.0, haru_serving.DuplexTick(silent, silent, "", "Great point on that.", {"is_pad": True, "in_reply": False}, {"is_pad": False, "in_reply": False}), pair, a_spoke_frames=180, b_spoke_frames=190)
+        self.assertFalse(d_long.closing_mute, "120s chapter must not early-close at 60s")
+        self.assertFalse(d_long.ready_to_finish)
 
 
 if __name__ == "__main__":

@@ -1214,6 +1214,16 @@ def compile_render_card(
             card_lines.extend([headers[field_key], val])
     instructions = "\n".join(card_lines)
 
+    opening_beat = ""
+    if beats:
+        for b in beats:
+            if isinstance(b, dict) and str(b.get("text") or "").strip():
+                if not opening_beat:
+                    opening_beat = str(b.get("text") or "").strip()
+                if str(b.get("speaker") or "") == self_role:
+                    opening_beat = str(b.get("text") or "").strip()
+                    break
+
     return {
         "name": name,
         "partner": partner_name,
@@ -1225,6 +1235,9 @@ def compile_render_card(
         "is_first_speaker": is_first_speaker,
         "backchannels": backchannels,
         "backchannel_level": bc_key,
+        "is_continuation": bool(is_continuation),
+        "chapter_index": chapter_index,
+        "opening_beat": opening_beat,
     }
 
 

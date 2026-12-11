@@ -126,10 +126,24 @@ _COHOST_PREAMBLE: dict[str, str] = {
 }
 
 _KICKOFF_CUES: dict[str, str] = {
-    "en": "We are live on air now. Open the conversation naturally in character as {name} talking to {partner} (1–2 sentences).",
-    "zh": "节目现在开始录制了。请你直接以{name}的身份自然开口和{partner}聊起来（1–2 句，不要提及这条提示）。",
-    "ja": "収録スタートです。{name}として自然に{partner}へ話しかけて始めてください（1〜2文）。",
-    "ko": "녹음이 시작되었습니다. {name} 역할로 {partner}에게 자연스럽게 말을 걸며 시작하세요 (1–2문장).",
+    "en": "Start speaking right away in character as {name} talking to {partner} (1–2 crisp sentences){beat_clause}.",
+    "zh": "请直接以{name}的身份自然开口和{partner}聊起来（1–2 句，不要提及这条提示）{beat_clause}。",
+    "ja": "{name}として自然に{partner}へ話しかけて始めてください（1〜2文）{beat_clause}。",
+    "ko": "{name} 역할로 {partner}에게 자연스럽게 말을 걸며 시작하세요 (1–2문장){beat_clause}.",
+}
+
+_MID_CHAPTER_KICKOFF_CUES: dict[str, str] = {
+    "en": "You are already mid-episode—NO 'hey', NO 'welcome back', NO 'we're live'. Jump straight in as {name} talking to {partner} (1–2 crisp sentences){beat_clause}.",
+    "zh": "节目已经在播出了——不要打招呼、不要说「欢迎回来」或「我们开始直播」。请以{name}的身份直接切入话题和{partner}聊（1–2 句）{beat_clause}。",
+    "ja": "番組の途中です。「ようこそ」「ライブ開始」などの挨拶は一切なしで、{name}としてすぐ本題に入ってください（1〜2文）{beat_clause}。",
+    "ko": "방송 중반입니다. 인사나 '환영합니다' 없이 {name} 역할로 바로 본론을 꺼내세요 (1–2문장){beat_clause}.",
+}
+
+_CONTINUATION_KICKOFF_CUES: dict[str, str] = {
+    "en": "Continue seamlessly mid-conversation as {name}—NO greeting, NO 'hey', NO 'welcome back', NO 'let's get into it'. Pick up straight from {partner}'s last point in 1–2 crisp sentences{beat_clause}.",
+    "zh": "请以{name}的身份无缝接着刚才的话题往下聊——绝不要打招呼、不要说「欢迎回来」或「我们开始吧」，直接承接{partner}刚说的话推进（1–2 句）{beat_clause}。",
+    "ja": "会話の途中から{name}としてシームレスに続けてください。挨拶ややり直しは一切禁止で、{partner}の直前の発言を受けて1〜2文で進めてください{beat_clause}。",
+    "ko": "대화 중간에서 {name} 역할로 매끄럽게 이어가세요. 인사나 처음부터 시작하는 말은 금지하고, {partner}의 직전 발언을 받아 1–2문장으로 이어가세요{beat_clause}.",
 }
 
 
@@ -615,8 +629,28 @@ def compile_amphion_instructions(card: dict[str, Any], *, speak_first: bool = Fa
 def _kickoff_text(card: dict[str, Any], lang: str) -> str:
     name = str(card.get("name") or "Host A").strip()
     partner = str(card.get("partner") or card.get("partner_name") or "your co-host").strip()
-    tpl = _KICKOFF_CUES.get(lang, _KICKOFF_CUES["en"])
-    return tpl.format(name=name, partner=partner)
+    is_cont = bool(card.get("is_continuation"))
+    ch_idx = card.get("chapter_index")
+    is_mid = (not is_cont) and isinstance(ch_idx, int) and ch_idx > 0
+    beat = str(card.get("opening_beat") or "").strip()[:220]
+    if beat:
+        if lang == "zh":
+            beat_clause = f"，直接展开这个要点：{beat}"
+        elif lang == "ja":
+            beat_clause = f"。このポイントから切り出してください：{beat}"
+        elif lang == "ko":
+            beat_clause = f". 이 포인트로 바로 이어가세요: {beat}"
+        else:
+            beat_clause = f" focusing directly on: {beat}"
+    else:
+        beat_clause = ""
+    if is_cont:
+        tpl = _CONTINUATION_KICKOFF_CUES.get(lang, _CONTINUATION_KICKOFF_CUES["en"])
+    elif is_mid:
+        tpl = _MID_CHAPTER_KICKOFF_CUES.get(lang, _MID_CHAPTER_KICKOFF_CUES["en"])
+    else:
+        tpl = _KICKOFF_CUES.get(lang, _KICKOFF_CUES["en"])
+    return tpl.format(name=name, partner=partner, beat_clause=beat_clause)
 
 
 # Calibrated to AmphionLive-1.0 V4.3 null-state yield head (`decode_presets.py` v4.1) for dual-host cross-wiring.
@@ -631,27 +665,27 @@ AMPHION_INTERACTION_PROFILES: dict[str, dict[str, Any]] = {
         "yield_window": 3,
         "min_user_speech_frames": 5,
         "yield_speech_grace_frames": 3,
-        "bias_window": [10, 34],
-        "start_pad_bias": -0.9,
-        "force_reply_after": 3.5,
+        "bias_window": [8, 36],
+        "start_pad_bias": -1.3,
+        "force_reply_after": 2.2,
     },
     "mid": {
         "yield_threshold": 0.012,
         "yield_window": 3,
         "min_user_speech_frames": 4,
         "yield_speech_grace_frames": 3,
-        "bias_window": [8, 32],
-        "start_pad_bias": -1.1,
-        "force_reply_after": 3.0,
+        "bias_window": [6, 36],
+        "start_pad_bias": -1.45,
+        "force_reply_after": 1.9,
     },
     "high": {
         "yield_threshold": 0.006,
         "yield_window": 3,
         "min_user_speech_frames": 3,
         "yield_speech_grace_frames": 3,
-        "bias_window": [5, 30],
-        "start_pad_bias": -1.5,
-        "force_reply_after": 2.4,
+        "bias_window": [4, 34],
+        "start_pad_bias": -1.75,
+        "force_reply_after": 1.6,
     },
 }
 
@@ -668,17 +702,18 @@ def amphion_decode_overrides(
     lvl = str(backchannel_level or "mid").strip().lower()
     prof = AMPHION_INTERACTION_PROFILES.get(lvl) or AMPHION_INTERACTION_PROFILES["mid"]
     g = clamp(float(guidance_scale), *GUIDANCE_RANGE)
-    # Higher guidance / positive eop_bias gently lowers pad bias so the host jumps in briskly.
+    # Higher guidance / positive eop_bias gently lowers pad bias so the host jumps in briskly,
+    # while keeping a floor of -1.15 so Take #4 ("Patient pace") never stalls into dead air.
     eop = float(eop_bias) if eop_bias is not None else 0.05
     g_shift = (g - 1.7) * 0.8
     temp_shift = float(temperature_delta) * 1.0
-    start_pad_bias = round(clamp(float(prof["start_pad_bias"]) - (eop - 0.05) * 2.0 - g_shift + temp_shift, -2.5, -0.5), 2)
+    start_pad_bias = round(clamp(float(prof["start_pad_bias"]) - (eop - 0.05) * 1.5 - g_shift + temp_shift, -2.5, -1.15), 2)
     # In AmphionLive (`batched_engine.py`), `opening_pad_bias` is only active inside `bias_window` AFTER
     # the other host speaks (never at t=0). Keep it brisk for the opener and gently negative for the listener.
     if speak_first:
-        opening_pad_bias = round(clamp(start_pad_bias - 0.5, -2.8, -1.2), 2)
+        opening_pad_bias = round(clamp(start_pad_bias - 0.5, -2.8, -1.5), 2)
     else:
-        opening_pad_bias = round(clamp(start_pad_bias + 0.3, -1.3, -0.5), 2)
+        opening_pad_bias = round(clamp(start_pad_bias + 0.25, -1.5, -0.9), 2)
     return {
         "start_pad_bias": start_pad_bias,
         "opening_pad_bias": opening_pad_bias,
@@ -1562,8 +1597,8 @@ class AmphionBeatDirector:
         if self.has_signoff() or self.closing_mute:
             return True
         if self.beats and (self.all_beats_covered() or (self.beat_coverage_fraction() >= 0.75 and self.final_beat_covered())):
-            return elapsed_s >= max(16.0, self.target_duration_s * 0.40)
-        return elapsed_s >= max(24.0, self.target_duration_s * 0.75)
+            return elapsed_s >= max(24.0, self.target_duration_s * 0.75)
+        return elapsed_s >= max(30.0, self.target_duration_s * 0.82)
 
     def observe_tick(
         self,
@@ -1611,7 +1646,12 @@ class AmphionBeatDirector:
                 self._recent_turns.append((role, turn_text))
                 self._last_turn_by_role[role] = turn_text
 
-                if is_signoff and self.target_duration_s >= 15.0 and elapsed_s >= max(12.0, self.target_duration_s * 0.35):
+                signoff_min_s = (
+                    max(18.0, self.target_duration_s * 0.50)
+                    if self.is_final_chapter
+                    else max(24.0, self.target_duration_s * 0.72)
+                )
+                if is_signoff and self.target_duration_s >= 15.0 and elapsed_s >= signoff_min_s:
                     self._signoff_roles.add(role)
                     if self._first_signoff_tick is None:
                         self._first_signoff_tick = tick
@@ -1664,7 +1704,7 @@ class AmphionBeatDirector:
                 self.closing_mute = True
                 self.ready_to_finish = True
                 return
-            if self.beats and elapsed_s >= max(20.0, self.target_duration_s * 0.50) and self.all_beats_covered():
+            if self.beats and elapsed_s >= max(28.0, self.target_duration_s * 0.78) and self.all_beats_covered():
                 if self._all_beats_covered_tick is None:
                     self._all_beats_covered_tick = tick
                 elif self._turns_after_all_beats >= 1 or (tick - self._all_beats_covered_tick) >= 26:

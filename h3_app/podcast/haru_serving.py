@@ -2499,9 +2499,9 @@ def render_dual_stem_scene(
         )
 
         # On-demand seamless continuation: if Haru stalled after real speech OR ended far short of a long
-        # target window (< 65% with >= 25s remaining), trim any trailing silence, hand the mic to the
-        # quieter host, and seamlessly continue until reaching `eff_duration_s` (at most 2 continuations).
-        max_continuations = 2
+        # target window (< 75% with >= 20s remaining), trim any trailing silence, hand the mic to the
+        # quieter host, and seamlessly continue until reaching `eff_duration_s` (up to 3 legs on 105s+ chapters).
+        max_continuations = 3 if eff_duration_s >= 105 else 2
         for cont_idx in range(1, max_continuations + 1):
             voiced_a_total = int(meta_buf.get("a_spoke_frames") or 0)
             voiced_b_total = int(meta_buf.get("b_spoke_frames") or 0)
@@ -2516,15 +2516,14 @@ def render_dual_stem_scene(
             uncovered_mid = list(meta_buf.get("uncovered_beats") or [])
             loop_breakout_mid = (
                 bool(meta_buf.get("loop_breakout"))
-                and cont_idx == 1
                 and not signoff_done
-                and bool(uncovered_mid)
+                and (bool(uncovered_mid) or (eff_duration_s >= 90 and elapsed_s < float(eff_duration_s) * 0.72))
             )
             short_long_chapter = (
                 eff_duration_s >= 90
                 and not signoff_done
-                and elapsed_s < float(eff_duration_s) * 0.65
-                and remaining_s >= 25.0
+                and elapsed_s < float(eff_duration_s) * 0.75
+                and remaining_s >= 20.0
             )
             if not ((stalled_mid and remaining_s >= 15.0) or (loop_breakout_mid and remaining_s >= 12.0) or short_long_chapter):
                 break
