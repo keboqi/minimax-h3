@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Avatar — Vidu S3</title>
+<title>Avatar Studio — Vidu S3 &amp; SenseNova-Realita</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -13,14 +13,21 @@
     <div class="topbar-main">
       <div class="topbar-left">
         <div class="brand">
-          <span class="brand-badge" aria-hidden="true">S3</span>
+          <span class="brand-badge" id="brand-badge" aria-hidden="true">S3</span>
           <div class="brand-copy">
             <div class="row tight">
               <h1>Avatar Studio</h1>
               <span class="pill quiet-pill" id="attribution-badge">Powered by Vidu S3</span>
             </div>
-            <p class="small muted">Audio-driven acting &amp; lip-sync · Zero motion reset on KV resume</p>
+            <p class="small muted" id="brand-subtitle">Audio-driven acting &amp; lip-sync · Zero motion reset on KV resume</p>
           </div>
+        </div>
+
+        <span class="topbar-divider" aria-hidden="true"></span>
+
+        <div class="seg" role="group" aria-label="Avatar engine" id="engine-seg">
+          <button type="button" class="seg-btn" data-engine="vidu_s3" aria-pressed="true">Vidu S3</button>
+          <button type="button" class="seg-btn" data-engine="sensenova_realita" aria-pressed="false">SenseNova-Realita</button>
         </div>
 
         <span class="topbar-divider" aria-hidden="true"></span>
@@ -51,33 +58,41 @@
     <!-- Collapsible Engine, Single-GPU 4-Stage Pipeline & Cache Drawer -->
     <div id="engine-drawer" class="engine-drawer" hidden>
       <div class="engine-controls-row">
-        <label class="inline" title="Mini (INT8/BF16) fits all GPUs (80–288 GB). Pro (W4A8 MoE) is recommended on H200 / B200 / B300.">
+        <label class="inline" data-engine-only="vidu_s3" title="Mini (INT8/BF16) fits all GPUs (80–288 GB). Pro (W4A8 MoE) is recommended on H200 / B200 / B300.">
           <span class="small muted">Model</span>
           <select id="variant" class="field tight" aria-label="Vidu S3 model variant"></select>
         </label>
-        <label class="inline" title="Backbone resolution preset; the refiner upscales 2× to HD.">
+        <label class="inline" data-engine-only="vidu_s3" title="Backbone resolution preset; the refiner upscales 2× to HD.">
           <span class="small muted">Resolution</span>
           <select id="resolution" class="field tight" aria-label="Resolution preset"></select>
         </label>
+        <label class="inline" data-engine-only="sensenova_realita" title="RefA2V lip-syncs to driving audio; RefA2VA clones a reference voice from text; Ref2VA generates speech and video from text alone." hidden>
+          <span class="small muted">Mode</span>
+          <select id="realita-mode" class="field tight" aria-label="SenseNova-Realita generation mode"></select>
+        </label>
+        <label class="inline" data-engine-only="sensenova_realita" title="Streaming resolution (matched to portrait aspect ratio, 32-aligned)." hidden>
+          <span class="small muted">Resolution</span>
+          <select id="realita-resolution" class="field tight" aria-label="SenseNova-Realita resolution"></select>
+        </label>
         <label class="inline" title="Clip length in 0.5-second increments (at least 1.0 s).">
           <span class="small muted">Duration (s)</span>
-          <input id="duration" class="field tight mono num" type="number" min="1" max="120" step="0.5" value="10" aria-label="Duration in seconds">
+          <input id="duration" class="field tight mono num" type="number" min="1" max="149" step="0.5" value="10" aria-label="Duration in seconds">
         </label>
         <label class="inline">
           <span class="small muted">Seed</span>
           <input id="seed" class="field tight mono num" type="number" min="0" step="1" value="42" aria-label="Seed">
         </label>
-        <label class="inline toggle-pill" title="Skip the 2× Refiner for fast 1× preview and cache latents so you can refine any selected draft take to 2× HD without re-running the Backbone.">
+        <label class="inline toggle-pill" data-engine-only="vidu_s3" title="Skip the 2× Refiner for fast 1× preview and cache latents so you can refine any selected draft take to 2× HD without re-running the Backbone.">
           <input type="checkbox" id="draft-mode">
           <span class="small">Fast draft (1×)</span>
         </label>
-        <label class="inline toggle-pill" title="Opt-in: save rolling KV-cache checkpoints at each beat boundary so you can seamlessly regenerate from Beat 2+ without re-running earlier beats. Auto-deleted on 2× HD refine.">
+        <label class="inline toggle-pill" data-engine-only="vidu_s3" title="Opt-in: save rolling KV-cache checkpoints at each beat boundary so you can seamlessly regenerate from Beat 2+ without re-running earlier beats. Auto-deleted on 2× HD refine.">
           <input type="checkbox" id="save-checkpoints">
           <span class="small">Beat KV checkpoints</span>
         </label>
         <span class="grow"></span>
         <span id="avatar-gpu-pill" class="pill good">Mini · Default Single-GPU</span>
-        <button type="button" class="btn quiet compact" id="clear-cache" title="Clear cached draft latents and beat KV checkpoints" hidden>Clear cache</button>
+        <button type="button" class="btn quiet compact" id="clear-cache" data-engine-only="vidu_s3" title="Clear cached draft latents and beat KV checkpoints" hidden>Clear cache</button>
       </div>
 
       <!-- Live 4-Stage Single-GPU Sequential Execution Strip -->
@@ -181,12 +196,12 @@
               <h2>Synchronized Director Timeline</h2>
               <span id="unified-summary" class="pill mono">0 beats · 0 swaps</span>
             </div>
-            <p class="small muted">Driving audio, proportional acting beats (3–5 s), KV checkpoints, and &lt;Image1&gt;–&lt;Image3&gt; swaps on one shared ruler.</p>
+            <p class="small muted" id="timeline-subtitle">Driving audio, proportional acting beats (3–5 s), KV checkpoints, and &lt;Image1&gt;–&lt;Image3&gt; swaps on one shared ruler.</p>
           </div>
           <div class="row tight">
             <button type="button" class="btn compact quiet" id="plan-segments">Auto-split 3–5 s</button>
             <button type="button" class="btn compact" id="add-segment">+ Add beat</button>
-            <button type="button" class="btn compact" id="add-ref-event">+ Ref swap</button>
+            <button type="button" class="btn compact" id="add-ref-event" data-engine-only="vidu_s3">+ Ref swap</button>
           </div>
         </div>
 
@@ -194,11 +209,11 @@
         <div class="track-block" id="card-audio">
           <div class="row between">
             <div class="row tight">
-              <span class="track-label">Track 1 · Driving Audio &amp; Lip-Sync</span>
+              <span class="track-label" id="audio-track-label">Track 1 · Driving Audio &amp; Lip-Sync</span>
               <span id="vocal-mode-pill" class="pill" hidden>Direct audio</span>
             </div>
             <div class="row tight">
-              <label class="inline check compact-check" title="For singing tracks (Music 3 / YuE2), isolate vocals for lip-sync while muxing the full mastered song into the final MP4.">
+              <label class="inline check compact-check" id="isolate-vocals-wrap" title="For singing tracks (Music 3 / YuE2), isolate vocals for lip-sync while muxing the full mastered song into the final MP4.">
                 <input type="checkbox" id="isolate-vocals">
                 <span class="small">Isolate vocals for lip-sync</span>
               </label>
@@ -214,7 +229,7 @@
         <div id="unified-timeline" class="unified-timeline"></div>
 
         <!-- Inline Reference Swap Editor Drawer (collapsible / clean) -->
-        <details class="ref-editor-details" id="card-refs">
+        <details class="ref-editor-details" id="card-refs" data-engine-only="vidu_s3">
           <summary class="row between">
             <span>Manage Reference Swap Assets (&lt;Image1&gt;–&lt;Image3&gt;)</span>
             <span class="small muted" id="ref-editor-count">0 swap events</span>
@@ -245,7 +260,7 @@
           <!-- Global Direction Brief + Write All with AI -->
           <div class="brief-box">
             <label class="stack" style="gap: 4px;">
-              <span class="small muted">Direction brief (seeds AI 7-section timeline writer)</span>
+              <span class="small muted" id="brief-label">Direction brief (seeds AI 7-section timeline writer)</span>
               <textarea id="direction-brief" class="field" rows="2" placeholder="Warm studio host explaining the launch, picks up the red fan at 5s, smiles warmly at camera."></textarea>
             </label>
             <div class="row between tight">

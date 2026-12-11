@@ -75,6 +75,9 @@ def default_project(name: str = "Untitled Avatar", *, project_id: str | None = N
         "source_kind": "upload",
         "source_label": "",
         "return_storyboard": None,
+        "engine": "vidu_s3",
+        "realita_mode": "refa2v",
+        "realita_resolution": "544",
         "variant": policy.DEFAULT_VARIANT,
         "precision": "auto",
         "resolution": policy.DEFAULT_RESOLUTION,
@@ -119,6 +122,7 @@ def list_projects(workspace_root: Path, owner: str) -> list[dict[str, Any]]:
                 "id": pid,
                 "name": str(data.get("name") or folder.name),
                 "updated_at": float(data.get("updated_at") or 0.0),
+                "engine": str(data.get("engine") or "vidu_s3"),
                 "variant": str(data.get("variant") or policy.DEFAULT_VARIANT),
                 "duration": float(data.get("duration") or policy.DEFAULT_AVATAR_DURATION_S),
                 "has_portrait": bool(data.get("portrait")),
@@ -163,6 +167,12 @@ def save_project(workspace_root: Path, owner: str, payload: Mapping[str, Any]) -
         existing = load_project(workspace_root, owner, pid) if (folder / "project.json").is_file() else default_project(project_id=pid)
         merged = {**existing, **dict(payload), "id": pid, "updated_at": time.time()}
         merged["name"] = str(merged.get("name") or "Untitled Avatar").strip() or "Untitled Avatar"
+        raw_engine = str(merged.get("engine") or "vidu_s3").strip().lower()
+        merged["engine"] = raw_engine if raw_engine in {"vidu_s3", "sensenova_realita"} else "vidu_s3"
+        raw_rmode = str(merged.get("realita_mode") or "refa2v").strip().lower()
+        merged["realita_mode"] = raw_rmode if raw_rmode in {"refa2v", "refa2va", "ref2va"} else "refa2v"
+        raw_rres = str(merged.get("realita_resolution") or "544").strip().lower().rstrip("p")
+        merged["realita_resolution"] = raw_rres if raw_rres in {"544", "768"} else "544"
         merged["variant"] = policy.normalize_variant(merged.get("variant"))
         merged["resolution"] = policy.normalize_resolution(merged.get("resolution"))
         try:
@@ -221,6 +231,8 @@ def record_take(
     kv_dir: str | None = None,
     kv_checkpoints: list[dict[str, Any]] | None = None,
     partial_label: str | None = None,
+    engine: str = "vidu_s3",
+    realita_mode: str | None = None,
 ) -> dict[str, Any]:
     data = load_project(workspace_root, owner, project_id)
     take_id = f"take-{uuid.uuid4().hex[:8]}"
@@ -228,6 +240,7 @@ def record_take(
         "id": take_id,
         "video": str(video_path),
         "created_at": time.time(),
+        "engine": str(engine or "vidu_s3"),
         "variant": variant,
         "resolution": resolution,
         "duration": duration,
@@ -236,6 +249,8 @@ def record_take(
         "height": height,
         "draft": bool(draft),
     }
+    if realita_mode:
+        entry["realita_mode"] = str(realita_mode)
     if draft_latent:
         entry["draft_latent"] = str(draft_latent)
     if refined_from:

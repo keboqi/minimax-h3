@@ -34,6 +34,19 @@ from h3_app.llm.config import is_global_backend, load_llm_settings
 from h3_app.media_tools import probe_audio_seconds
 from h3_app.prompt_writers.vidu_s3 import enhance_vidu_s3_avatar_prompt
 from h3_app.provenance import write_snapshot
+from h3_app.realita import run_realita_avatar
+from h3_app.workflows.realita import (
+    DEFAULT_MODE as REALITA_DEFAULT_MODE,
+    DEFAULT_RESOLUTION as REALITA_DEFAULT_RESOLUTION,
+    MODE_REF2VA as REALITA_MODE_REF2VA,
+    MODE_REFA2V as REALITA_MODE_REFA2V,
+    REALITA_ATTRIBUTION_TEXT,
+    REALITA_LICENSE_SUMMARY,
+    REALITA_MODE_PRESETS,
+    REALITA_RESOLUTION_PRESETS,
+    normalize_realita_mode,
+    normalize_realita_resolution,
+)
 from h3_app.vidu_s3 import decision as vidu_decision
 from h3_app.vidu_s3 import (
     ATTRIBUTION_TEXT,
@@ -561,11 +574,105 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             done_msg += " · draft & KV cache cleared"
         yield str(out_path), done_msg
 
+    def _generate_realita_job(
+        owner: str,
+        project_id: str,
+        portrait: str,
+        audio: str | None,
+        global_prompt: str,
+        prompt_timeline: list[dict[str, Any]],
+        duration: float,
+        realita_mode: str,
+        realita_resolution: str,
+        seed: int,
+        isolate_vocals: bool,
+    ):
+        runtime = services.runtime()
+        ws = _workspace_root(runtime)
+        resolved_mode = normalize_realita_mode(realita_mode)
+        resolved_res = normalize_realita_resolution(realita_resolution)
+        resolved_duration = normalize_avatar_duration(duration)
+        resolved_seed = int(seed if seed is not None else 42)
+
+        driving_audio = Path(audio) if audio else None
+        mux_audio: Path | None = None
+        yield None, f"Preparing SenseNova-Realita V1.0 ({resolved_mode.upper()} · {resolved_res}p)…"
+        if resolved_mode == REALITA_MODE_REFA2V and isolate_vocals and driving_audio is not None:
+            vocals = _try_isolate_vocals(driving_audio, runtime, services.free_gpu, None)
+            if vocals is not None:
+                mux_audio = driving_audio
+                driving_audio = vocals
+
+        out_dir = Path(runtime.output_dir) / "h3"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"realita_avatar_{resolved_mode}_{int(time.time())}_{uuid.uuid4().hex[:8]}.mp4"
+
+        yield None, (
+            f"Running SenseNova-Realita V1.0 ({resolved_mode.upper()} · {resolved_res}p · "
+            f"{resolved_duration:.1f}s)…"
+        )
+        reply = run_realita_avatar(
+            image_path=portrait,
+            audio_path=driving_audio,
+            mux_audio_path=mux_audio,
+            output_path=out_path,
+            global_prompt=global_prompt,
+            prompt_timeline=prompt_timeline,
+            duration=resolved_duration,
+            mode=resolved_mode,
+            resolution=resolved_res,
+            seed=resolved_seed,
+            runtime=runtime,
+            free_gpu=services.free_gpu,
+        )
+
+        write_snapshot(out_path, {
+            "family": "Avatar",
+            "engine": "SenseNova-Realita V1.0",
+            "attribution": REALITA_ATTRIBUTION_TEXT,
+            "avatar": {
+                "engine": "sensenova_realita",
+                "project_id": project_id,
+                "mode": resolved_mode,
+                "resolution": resolved_res,
+                "duration": resolved_duration,
+                "seed": resolved_seed,
+                "isolated_vocals": bool(mux_audio is not None),
+                "width": reply.get("width"),
+                "height": reply.get("height"),
+                "fps": reply.get("fps", FPS),
+                "frames": reply.get("frames"),
+            },
+        })
+        record_take(
+            ws,
+            owner,
+            project_id,
+            video_path=out_path,
+            engine="sensenova_realita",
+            realita_mode=resolved_mode,
+            variant="int8_convrot",
+            resolution=f"{resolved_res}p",
+            duration=resolved_duration,
+            seed=resolved_seed,
+            width=int(reply.get("width") or 0),
+            height=int(reply.get("height") or 0),
+            draft=False,
+        )
+        grant(owner, out_path)
+        done_msg = (
+            f"SenseNova-Realita V1.0 ({resolved_mode.upper()} · {resolved_res}p) finished · "
+            f"{REALITA_ATTRIBUTION_TEXT}"
+        )
+        yield str(out_path), done_msg
+
     avatar_callback = owned_generation(_generate_avatar_job, "vidu_s3_avatar")
     avatar_refine_callback = owned_generation(_refine_avatar_job, "vidu_s3_avatar_refine")
+    realita_callback = owned_generation(_generate_realita_job, "sensenova_realita_avatar")
     if services.gpu:
         JOBS.register_callback("vidu_s3_avatar", avatar_callback)
         JOBS.register_callback("vidu_s3_avatar_refine", avatar_refine_callback)
+        JOBS.register_callback("sensenova_realita_avatar", realita_callback)
 
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
     install_agent_capabilities(app, gpu=bool(services.gpu and not is_cpu_only()))
@@ -584,6 +691,31 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             "projects": projects,
             "incoming_project": incoming_project,
             "run": run_payload(owner),
+            "default_engine": "vidu_s3",
+            "engines": [
+                {
+                    "id": "vidu_s3",
+                    "label": "Vidu S3-Avatar",
+                    "short": "Vidu S3",
+                    "attribution": ATTRIBUTION_TEXT,
+                    "license": LICENSE_SUMMARY,
+                },
+                {
+                    "id": "sensenova_realita",
+                    "label": "SenseNova-Realita V1.0 (H3)",
+                    "short": "Realita",
+                    "attribution": REALITA_ATTRIBUTION_TEXT,
+                    "license": REALITA_LICENSE_SUMMARY,
+                },
+            ],
+            "realita": {
+                "default_mode": REALITA_DEFAULT_MODE,
+                "default_resolution": REALITA_DEFAULT_RESOLUTION,
+                "modes": [{"id": key, "label": label} for key, label in REALITA_MODE_PRESETS],
+                "resolutions": [{"id": key, "label": label} for key, label in REALITA_RESOLUTION_PRESETS],
+                "attribution": REALITA_ATTRIBUTION_TEXT,
+                "license": REALITA_LICENSE_SUMMARY,
+            },
             "default_variant": DEFAULT_VARIANT,
             "default_resolution": DEFAULT_RESOLUTION,
             "default_duration": DEFAULT_AVATAR_DURATION_S,
@@ -835,7 +967,8 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         pid = proj["id"]
 
         for field in (
-            "name", "direction_brief", "variant", "precision", "resolution", "seed",
+            "name", "direction_brief", "engine", "realita_mode", "realita_resolution",
+            "variant", "precision", "resolution", "seed",
             "isolate_vocals", "source_kind", "source_label", "draft", "save_checkpoints",
         ):
             if field in body and body[field] is not None:
@@ -954,6 +1087,51 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         proj = save_project(ws, owner, {**load_project(ws, owner, project_id), **body, "id": project_id})
         if not proj.get("portrait") or not Path(proj["portrait"]).is_file():
             raise H3Error("Add a character portrait image before generating.")
+        engine = str(proj.get("engine") or "vidu_s3").strip().lower()
+        session = session_of(request)
+
+        if engine == "sensenova_realita":
+            realita_mode = normalize_realita_mode(proj.get("realita_mode"))
+            audio_path = proj.get("audio")
+            if realita_mode != REALITA_MODE_REF2VA:
+                if not audio_path or not Path(audio_path).is_file():
+                    need = "driving audio track" if realita_mode == REALITA_MODE_REFA2V else "reference voice audio clip"
+                    raise H3Error(f"Add a {need} before generating with SenseNova-Realita ({realita_mode.upper()}).")
+            duration = normalize_avatar_duration(proj.get("duration"))
+            values = [
+                owner,
+                project_id,
+                proj["portrait"],
+                audio_path if (audio_path and Path(audio_path).is_file()) else None,
+                str(proj.get("direction_brief") or ""),
+                list(proj.get("prompt_timeline") or []),
+                duration,
+                realita_mode,
+                normalize_realita_resolution(proj.get("realita_resolution")),
+                int(proj.get("seed") if proj.get("seed") is not None else 42),
+                bool(proj.get("isolate_vocals", False)),
+            ]
+
+            def work_realita(run: PageRun):
+                for output, status in run_job(
+                    run,
+                    owner,
+                    session,
+                    "sensenova_realita_avatar",
+                    values,
+                    JOBS.callbacks["sensenova_realita_avatar"],
+                    media_indices=(2, 3) if values[3] else (2,),
+                    output_indices=(0,),
+                ):
+                    if status:
+                        run.status = status
+                    if output:
+                        run.result_url = grant(owner, output)
+                    run.revision += 1
+
+            runs.start(PageRun(owner, RUN_KEY, "realita", project=project_id), work_realita)
+            return {"run": run_payload(owner), "project": proj}
+
         if not proj.get("audio") or not Path(proj["audio"]).is_file():
             raise H3Error("Add a driving audio track before generating.")
         duration = normalize_avatar_duration(proj.get("duration"))
@@ -976,7 +1154,6 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             bool(proj.get("draft", False)),
             bool(proj.get("save_checkpoints", False)),
         ]
-        session = session_of(request)
 
         def work(run: PageRun):
             for output, status in run_job(
@@ -1280,8 +1457,11 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         owner = owner_of(request)
         stop_vidu_s3()
         active_refine = runs.active(owner, RUN_KEY, "refine")
+        active_realita = runs.active(owner, RUN_KEY, "realita")
         if active_refine is not None:
             message = interrupt_active_run(request, active_refine, "vidu_s3_avatar_refine", services.interrupt)
+        elif active_realita is not None:
+            message = interrupt_active_run(request, active_realita, "sensenova_realita_avatar", services.interrupt)
         else:
             message = interrupt_active_run(request, runs.active(owner, RUN_KEY, "generate"), "vidu_s3_avatar", services.interrupt)
         return {"message": message, "run": run_payload(owner)}

@@ -263,6 +263,7 @@ from h3_requirements import (  # noqa: E402
 from h3_node_patches import (  # noqa: E402
     TRT_VAE_NODE_REF,
     TRT_VAE_NODE_REPO,
+    patch_comfy_realita_streaming,
     patch_larry_turbo_node,
     patch_qwen_spectrum_node,
     patch_trt_vae_node,
@@ -367,6 +368,7 @@ def build(revision: str) -> None:
 
     _clone(COMFY_REPO, Path(COMFY), ref=COMFY_REF)
     _print_git_revision(Path(COMFY))
+    patch_comfy_realita_streaming(Path(COMFY))
 
     audio_t8_dir = Path(COMFY) / "custom_nodes" / "minimax-h3-audio-T8"
     drama3_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-Drama3"

@@ -67,6 +67,7 @@ from h3_models import prune_hf_cache, read_json, sync_models, write_json_atomic
 from h3_node_patches import (
     TRT_VAE_NODE_REF,
     TRT_VAE_NODE_REPO,
+    patch_comfy_realita_streaming,
     patch_larry_turbo_node,
     patch_qwen_spectrum_node,
     patch_trt_vae_node,
@@ -807,6 +808,7 @@ def install_environment(comfy: Path) -> None:
         required_paths=("main.py", "requirements.txt"),
         clean_untracked=False,
     )
+    patch_comfy_realita_streaming(comfy)
     install_comfy_requirements(comfy)
     app_constraint_path: Path | None = None
     try:

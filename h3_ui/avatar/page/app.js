@@ -34,6 +34,70 @@
   const gpu = () => state.boot?.gpu !== false;
   const running = () => Boolean(state.run?.active);
   const sectionNames = () => (state.boot?.sections?.length ? state.boot.sections : DEFAULT_SECTIONS);
+  const currentEngine = () => (state.project?.engine === "sensenova_realita" ? "sensenova_realita" : "vidu_s3");
+  const isRealita = () => currentEngine() === "sensenova_realita";
+  const currentRealitaMode = () => $("realita-mode")?.value || state.project?.realita_mode || state.boot?.realita?.default_mode || "refa2v";
+  const currentRealitaResolution = () => $("realita-resolution")?.value || state.project?.realita_resolution || state.boot?.realita?.default_resolution || "544";
+
+  const applyEngineUi = () => {
+    const realita = isRealita();
+    const rmode = currentRealitaMode();
+    for (const btn of document.querySelectorAll("#engine-seg [data-engine]")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.engine === currentEngine()));
+    }
+    for (const el of document.querySelectorAll("[data-engine-only]")) {
+      const only = el.dataset.engineOnly;
+      if (el.id === "clear-cache") continue;
+      el.hidden = only !== currentEngine();
+    }
+    if ($("clear-cache")) {
+      $("clear-cache").hidden = realita || Number(state.cacheStats?.files || 0) <= 0;
+    }
+    if ($("brand-badge")) $("brand-badge").textContent = realita ? "H3" : "S3";
+    if ($("attribution-badge")) {
+      $("attribution-badge").textContent = realita
+        ? (state.boot?.realita?.attribution || "Powered by SenseNova-Realita V1.0 · MiniMax-H3")
+        : (state.boot?.attribution || "Powered by Vidu S3");
+    }
+    if ($("brand-subtitle")) {
+      $("brand-subtitle").textContent = realita
+        ? "Block-causal MiniMax-H3 streaming · 17-frame chunks · RefA2V / RefA2VA / Ref2VA"
+        : "Audio-driven acting & lip-sync · Zero motion reset on KV resume";
+    }
+    if ($("license-note")) {
+      $("license-note").textContent = realita
+        ? (state.boot?.realita?.license || "")
+        : (state.boot?.license || "");
+    }
+    if ($("timeline-subtitle")) {
+      $("timeline-subtitle").textContent = realita
+        ? "Audio input & chunk-aligned motion prompts (switches every 17 frames at 24 fps)."
+        : "Driving audio, proportional acting beats (3–5 s), KV checkpoints, and <Image1>–<Image3> swaps on one shared ruler.";
+    }
+    if ($("audio-track-label")) {
+      $("audio-track-label").textContent = !realita
+        ? "Track 1 · Driving Audio & Lip-Sync"
+        : rmode === "refa2va"
+          ? "Track 1 · Reference Voice Clip (RefA2VA)"
+          : rmode === "ref2va"
+            ? "Track 1 · Audio (Optional · Ref2VA generates speech from text)"
+            : "Track 1 · Driving Audio & Lip-Sync (RefA2V)";
+    }
+    if ($("isolate-vocals-wrap")) {
+      $("isolate-vocals-wrap").hidden = realita && rmode !== "refa2v";
+    }
+    if ($("brief-label")) {
+      $("brief-label").textContent = realita
+        ? "Global prompt (character, scene, and voice description for <Picture 1>)"
+        : "Direction brief (seeds AI 7-section timeline writer)";
+    }
+    if ($("prompt-view-seg")) $("prompt-view-seg").hidden = realita;
+    if ($("readiness-gpu-hint")) {
+      $("readiness-gpu-hint").textContent = realita
+        ? "ComfyUI MiniMax-H3 Streaming · 4 steps/chunk"
+        : "Single-GPU staged VRAM release";
+    }
+  };
 
   const applyTheme = () => {
     let dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -148,9 +212,55 @@
   };
 
   const renderEngineSummaryAndPipeline = () => {
+    const dur = Math.max(1, Number($("duration")?.value) || Number(state.project?.duration) || 10);
+    const isCpu = !gpu();
+    const strip = $("avatar-pipeline-strip");
+
+    if (isRealita()) {
+      const rmode = currentRealitaMode();
+      const rres = currentRealitaResolution();
+      const modeTag = rmode === "refa2va" ? "RefA2VA" : rmode === "ref2va" ? "Ref2VA" : "RefA2V";
+      if ($("engine-summary-text")) {
+        $("engine-summary-text").textContent = `Realita INT8 · ${modeTag} · ${rres}p · ${dur.toFixed(1)}s`;
+      }
+      if (!strip) return;
+      const stages = [
+        {
+          step: "Stage 1",
+          title: "Qwen3-VL 32B",
+          meta: isCpu ? "CPU Prep (Deferred)" : "Stock MiniMax-H3 Text Encoder",
+          cls: isCpu ? "skipped" : "active",
+        },
+        {
+          step: "Stage 2",
+          title: "H3 Video & Audio VAE",
+          meta: isCpu ? "CPU Prep (Deferred)" : (rmode === "refa2v" ? "Portrait + Driving Audio Hold" : rmode === "refa2va" ? "Portrait + Reference Voice" : "Portrait Reference (Text-to-AV)"),
+          cls: isCpu ? "skipped" : "active",
+        },
+        {
+          step: "Stage 3",
+          title: "Realita V1.0 INT8",
+          meta: isCpu ? "Renders in Studio GPU" : "4 steps / 17f chunk · INT8 KV Cache",
+          cls: isCpu ? "skipped" : "active",
+        },
+        {
+          step: "Stage 4",
+          title: "VAE Decode + 24fps MP4",
+          meta: isCpu ? "Renders in Studio GPU" : (rmode === "refa2v" ? "Video Decode + Clean Audio Mux" : "Video + Audio VAE Decode"),
+          cls: isCpu ? "skipped" : "active",
+        },
+      ];
+      strip.replaceChildren(...stages.map((st) => h("div", {className: `pipe-stage ${st.cls}`},
+        h("div", {className: "pipe-stage-head mono"},
+          h("span", {}, st.step),
+          h("span", {}, st.cls === "skipped" ? "DEFERRED" : "STREAMING")),
+        h("strong", {}, st.title),
+        h("span", {className: "muted"}, st.meta))));
+      return;
+    }
+
     const v = $("variant")?.value || "mini";
     const res = $("resolution")?.value || "512";
-    const dur = Math.max(1, Number($("duration")?.value) || Number(state.project?.duration) || 10);
     const isDraft = Boolean($("draft-mode")?.checked);
     const isKv = Boolean($("save-checkpoints")?.checked);
     const item = (state.boot?.variants || []).find((x) => x.id === v);
@@ -160,11 +270,9 @@
       $("engine-summary-text").textContent = `${v === "pro" ? "Pro" : "Mini"} ${backend} · ${resShort} · ${dur.toFixed(1)}s${isDraft ? " · Draft 1×" : " · 2× HD"}${isKv ? " · KV" : ""}`;
     }
 
-    const strip = $("avatar-pipeline-strip");
     if (!strip) return;
     const bbGb = item?.approx_backbone_gb ?? (v === "pro" ? 82.8 : 24.5);
     const rfGb = item?.approx_refiner_gb ?? 15.6;
-    const isCpu = !gpu();
     const stages = [
       {
         step: "Stage 1",
@@ -219,16 +327,28 @@
   const renderReadinessRail = () => {
     const proj = state.project;
     if (!proj) return;
+    const realita = isRealita();
+    const rmode = currentRealitaMode();
     const hasPortrait = Boolean(proj.portrait);
     const hasAudio = Boolean(proj.audio);
+    const audioReady = realita && rmode === "ref2va" ? true : hasAudio;
     const segs = proj.prompt_timeline || [];
     const filledSegs = segs.filter((s) => (s.prompt || "").trim().length > 0).length;
-    const hasPrompts = segs.length > 0 && filledSegs === segs.length;
+    const hasBrief = Boolean((($("direction-brief")?.value ?? proj.direction_brief) || "").trim());
+    const hasPrompts = realita ? (hasBrief || filledSegs > 0) : (segs.length > 0 && filledSegs === segs.length);
+    const audioLabel = realita && rmode === "ref2va"
+      ? "Text-to-Speech (No audio needed)"
+      : hasAudio
+        ? `${realita && rmode === "refa2va" ? "Ref Voice" : "Audio"} · ${Number(proj.audio_duration || proj.duration || 0).toFixed(1)}s`
+        : (realita && rmode === "refa2va" ? "Add Reference Voice" : "Add Driving Audio");
+    const beatLabel = realita
+      ? `${filledSegs}/${segs.length} Motion Beat${segs.length === 1 ? "" : "s"}`
+      : `${segs.length} Beat${segs.length === 1 ? "" : "s"} · ${(proj.reference_timeline || []).length} Ref Swap${(proj.reference_timeline || []).length === 1 ? "" : "s"}`;
     const steps = [
       {num: "1", label: hasPortrait ? "Portrait Ready" : "Add Portrait", done: hasPortrait, onClick: () => { setStageView("portrait"); $("card-portrait")?.scrollIntoView({behavior: "smooth", block: "center"}); }},
-      {num: "2", label: hasAudio ? `Audio · ${Number(proj.audio_duration || proj.duration || 0).toFixed(1)}s` : "Add Driving Audio", done: hasAudio, onClick: () => $("card-audio")?.scrollIntoView({behavior: "smooth", block: "center"})},
-      {num: "3", label: `${segs.length} Beat${segs.length === 1 ? "" : "s"} · ${(proj.reference_timeline || []).length} Ref Swap${(proj.reference_timeline || []).length === 1 ? "" : "s"}`, done: hasPrompts, onClick: () => $("card-prompts")?.scrollIntoView({behavior: "smooth", block: "center"})},
-      {num: "4", label: hasPortrait && hasAudio && hasPrompts ? "Ready to Render" : "Render Avatar", done: false, onClick: () => $("generate-btn")?.focus()},
+      {num: "2", label: audioLabel, done: audioReady, onClick: () => $("card-audio")?.scrollIntoView({behavior: "smooth", block: "center"})},
+      {num: "3", label: beatLabel, done: hasPrompts, onClick: () => $("card-prompts")?.scrollIntoView({behavior: "smooth", block: "center"})},
+      {num: "4", label: hasPortrait && audioReady && hasPrompts ? "Ready to Render" : "Render Avatar", done: false, onClick: () => $("generate-btn")?.focus()},
     ];
     const firstPending = steps.findIndex((s) => !s.done);
     const container = $("avatar-steps");
@@ -241,15 +361,23 @@
         h("span", {className: "avatar-step-num mono"}, s.num),
         h("span", {}, s.label))));
     }
-    const v = $("variant").value;
-    const item = (state.boot?.variants || []).find((x) => x.id === v);
     const pill = $("avatar-gpu-pill");
-    if (pill && item) {
-      pill.className = item.recommended ? "pill good" : "pill warn";
-      pill.textContent = v === "pro"
-        ? (item.recommended ? "Pro MoE · GPU Ready" : "Pro MoE · H200/B200/B300 recommended")
-        : "Mini · Default Single-GPU";
-      pill.title = item.note || "";
+    if (pill) {
+      if (realita) {
+        pill.className = "pill good";
+        pill.textContent = "Realita V1.0 · ComfyUI H3 INT8";
+        pill.title = "Runs in ComfyUI using stock MiniMax-H3 text encoder & VAEs + SenseNova-Realita INT8 ConvRot.";
+      } else {
+        const v = $("variant").value;
+        const item = (state.boot?.variants || []).find((x) => x.id === v);
+        if (item) {
+          pill.className = item.recommended ? "pill good" : "pill warn";
+          pill.textContent = v === "pro"
+            ? (item.recommended ? "Pro MoE · GPU Ready" : "Pro MoE · H200/B200/B300 recommended")
+            : "Mini · Default Single-GPU";
+          pill.title = item.note || "";
+        }
+      }
     }
     renderHandoffPill();
     renderEngineSummaryAndPipeline();
@@ -263,8 +391,11 @@
     const segs = proj.prompt_timeline || [];
     const refs = [...(proj.reference_timeline || [])].sort((a, b) => Number(a.start || 0) - Number(b.start || 0));
     if (state.focusedSegment >= segs.length) state.focusedSegment = Math.max(0, segs.length - 1);
+    const realita = isRealita();
     if ($("unified-summary")) {
-      $("unified-summary").textContent = `${segs.length} beat${segs.length === 1 ? "" : "s"} · ${refs.length} ref swap${refs.length === 1 ? "" : "s"} · ${duration.toFixed(1)}s`;
+      $("unified-summary").textContent = realita
+        ? `${segs.length} motion beat${segs.length === 1 ? "" : "s"} · ${duration.toFixed(1)}s`
+        : `${segs.length} beat${segs.length === 1 ? "" : "s"} · ${refs.length} ref swap${refs.length === 1 ? "" : "s"} · ${duration.toFixed(1)}s`;
     }
     if ($("ref-editor-count")) {
       $("ref-editor-count").textContent = `${refs.length} swap event${refs.length === 1 ? "" : "s"}`;
@@ -286,6 +417,8 @@
       const refLabel = activeImgs.length
         ? activeImgs.map((_, i) => `<Image${i + 1}>`).join(" ")
         : "Portrait only";
+      const chunks = Math.max(1, Math.round((beatDur * 24) / 17));
+      const hasText = Boolean((seg.prompt || "").trim());
       return h("button", {
         type: "button",
         className: `ut-beat${state.focusedSegment === idx ? " active" : ""}`,
@@ -300,10 +433,12 @@
         h("div", {className: "row between", style: "width:100%"},
           h("span", {className: "mono small strong"}, `${start.toFixed(1)}–${end.toFixed(1)}s`),
           h("div", {className: "row tight"},
-            kvReady ? h("span", {className: "pill info mono", title: "Saved KV checkpoint for seamless resume"}, "KV") : null,
-            h("span", {className: `pill ${found === totalSections ? "good" : "warn"} mono`}, `${found}/${totalSections}`))),
-        h("strong", {className: "small"}, `Beat ${idx + 1}`),
-        h("span", {className: "small muted"}, refLabel));
+            !realita && kvReady ? h("span", {className: "pill info mono", title: "Saved KV checkpoint for seamless resume"}, "KV") : null,
+            realita
+              ? h("span", {className: `pill ${hasText ? "good" : ""} mono`}, `${chunks * 17}f`)
+              : h("span", {className: `pill ${found === totalSections ? "good" : "warn"} mono`}, `${found}/${totalSections}`))),
+        h("strong", {className: "small"}, realita ? `Motion ${idx + 1}` : `Beat ${idx + 1}`),
+        h("span", {className: "small muted"}, realita ? (hasText ? "Motion prompt set" : "Inherits global prompt") : refLabel));
     });
 
     const refNodes = refs.length
@@ -324,16 +459,31 @@
       })
       : [h("p", {className: "small muted", style: "margin:0"}, "No mid-clip reference swaps scheduled — opening portrait drives the full clip.")];
 
-    root.replaceChildren(
+    const tracks = [
       h("div", {className: "ut-ruler mono", "aria-hidden": "true"}, ...ticks.map((t) => h("span", {}, t))),
-      h("span", {className: "ut-track-label"}, "Track 2 · Acting Beats (Proportional · Click to inspect)"),
+      h("span", {className: "ut-track-label"}, realita ? "Track 2 · Motion Prompts (17-Frame Chunks · Click to edit)" : "Track 2 · Acting Beats (Proportional · Click to inspect)"),
       h("div", {className: "ut-beats-track"}, ...beatNodes),
-      h("span", {className: "ut-track-label"}, "Track 3 · Reference Swaps (<Image1>–<Image3>)"),
-      h("div", {className: "ut-strip"}, ...refNodes),
-    );
+    ];
+    if (!realita) {
+      tracks.push(
+        h("span", {className: "ut-track-label"}, "Track 3 · Reference Swaps (<Image1>–<Image3>)"),
+        h("div", {className: "ut-strip"}, ...refNodes),
+      );
+    }
+    root.replaceChildren(...tracks);
   };
 
   const renderVariantNote = () => {
+    if (isRealita()) {
+      const rmode = currentRealitaMode();
+      $("variant-note").textContent = rmode === "refa2va"
+        ? "RefA2VA: portrait + reference voice clip; your global & motion prompts dictate the spoken lines and acting."
+        : rmode === "ref2va"
+          ? "Ref2VA: portrait + text only; SenseNova-Realita generates both speech and synchronized video chunk-by-chunk."
+          : "RefA2V: portrait + driving audio; SenseNova-Realita lip-syncs and animates in 17-frame streaming chunks (4 steps/chunk).";
+      renderReadinessRail();
+      return;
+    }
     const v = $("variant").value;
     const item = (state.boot?.variants || []).find((x) => x.id === v);
     $("variant-note").textContent = item ? item.note : "";
@@ -377,9 +527,16 @@
       $("takes-count-label").textContent = `${takes.length} take${takes.length === 1 ? "" : "s"}`;
     }
     if ($("take-stage-tag")) {
-      $("take-stage-tag").textContent = active
-        ? (active.draft ? `DRAFT 1× · ${active.variant.toUpperCase()} · ${active.resolution}` : `2× HD · ${active.variant.toUpperCase()} · ${active.resolution}`)
-        : "ACTIVE TAKE · 24 FPS H.264";
+      if (!active) {
+        $("take-stage-tag").textContent = "ACTIVE TAKE · 24 FPS H.264";
+      } else if (active.engine === "sensenova_realita") {
+        const modeStr = String(active.realita_mode || "refa2v").toUpperCase();
+        $("take-stage-tag").textContent = `REALITA · ${modeStr} · ${active.resolution}`;
+      } else {
+        $("take-stage-tag").textContent = active.draft
+          ? `DRAFT 1× · ${active.variant.toUpperCase()} · ${active.resolution}`
+          : `2× HD · ${active.variant.toUpperCase()} · ${active.resolution}`;
+      }
     }
     if (active && $("result-video").dataset.videoPath !== active.video) {
       $("result-video").dataset.videoPath = active.video;
@@ -388,7 +545,7 @@
       delete $("result-video").dataset.videoPath;
     }
 
-    const activeCanRefine = Boolean(active && active.draft && active.draft_latent);
+    const activeCanRefine = Boolean(active && active.engine !== "sensenova_realita" && active.draft && active.draft_latent);
     if ($("refine-take")) {
       $("refine-take").hidden = !(activeCanRefine && gpu());
       $("refine-take").disabled = running();
@@ -411,12 +568,17 @@
       $("takes-list").replaceChildren(h("span", {className: "small muted"}, "No takes yet — click Generate Avatar or Draft Avatar (1×)."));
     } else {
       $("takes-list").replaceChildren(...takes.map((t, idx) => {
-        const canRefine = Boolean(t.draft && t.draft_latent);
+        const isRealitaTake = t.engine === "sensenova_realita";
+        const canRefine = Boolean(!isRealitaTake && t.draft && t.draft_latent);
         const ckptCount = (t.kv_checkpoints || []).length;
-        const badge = t.draft
-          ? h("span", {className: "pill warn"}, "Draft 1×")
-          : h("span", {className: "pill good"}, t.refined_from ? "Refined 2× HD" : "2× HD");
-        const label = `Take ${takes.length - idx} · ${t.variant} · ${t.resolution} · ${Number(t.duration).toFixed(1)}s${t.partial_label ? ` · ${t.partial_label}` : ""}`;
+        const badge = isRealitaTake
+          ? h("span", {className: "pill info"}, `Realita · ${String(t.realita_mode || "refa2v").toUpperCase()}`)
+          : t.draft
+            ? h("span", {className: "pill warn"}, "Draft 1×")
+            : h("span", {className: "pill good"}, t.refined_from ? "Refined 2× HD" : "2× HD");
+        const label = isRealitaTake
+          ? `Take ${takes.length - idx} · Realita · ${t.resolution} · ${Number(t.duration).toFixed(1)}s`
+          : `Take ${takes.length - idx} · ${t.variant} · ${t.resolution} · ${Number(t.duration).toFixed(1)}s${t.partial_label ? ` · ${t.partial_label}` : ""}`;
         return h("div", {
           className: `take-row${active && t.id === active.id ? " active" : ""}`,
         },
@@ -498,12 +660,76 @@
 
   const buildBeatCard = (seg, idx, segments, activeTake, activeCkpts) => {
     const proj = state.project;
-    const sections = sectionNames();
-    const total = sections.length;
     const range = seg.time_range || [0, proj.duration || 10];
     const start = Number(range[0] || 0);
     const end = Number(range[1] || proj.duration || 10);
     const beatDur = Math.max(0.5, end - start);
+
+    if (isRealita()) {
+      const chunks = Math.max(1, Math.round((beatDur * 24) / 17));
+      const chunkFrames = chunks * 17;
+      return h("div", {
+        id: `avatar-seg-${idx}`,
+        className: `seg-card${state.focusedSegment === idx ? " focused" : ""}`,
+        onclick: () => {
+          if (state.focusedSegment !== idx) {
+            state.focusedSegment = idx;
+            renderUnifiedTimeline();
+          }
+        },
+      },
+        h("div", {className: "row between"},
+          h("div", {className: "row tight"},
+            h("strong", {className: "small"}, `Motion ${idx + 1}`),
+            h("input", {
+              className: "field tight mono num", type: "number", min: "0", step: "0.5",
+              value: String(range[0]), "aria-label": `Segment ${idx + 1} start`,
+              onchange: (e) => {
+                seg.time_range = [Math.max(0, Number(e.target.value) || 0), range[1]];
+                renderUnifiedTimeline();
+                renderPromptTimeline();
+              },
+            }),
+            h("span", {className: "small muted"}, "to"),
+            h("input", {
+              className: "field tight mono num", type: "number", min: "0.5", step: "0.5",
+              value: String(range[1]), "aria-label": `Segment ${idx + 1} end`,
+              onchange: (e) => {
+                seg.time_range = [range[0], Math.max(range[0] + 0.5, Number(e.target.value) || 1)];
+                renderUnifiedTimeline();
+                renderPromptTimeline();
+              },
+            }),
+            h("span", {className: "small muted"}, "s")),
+          h("div", {className: "row tight"},
+            h("span", {className: "pill info mono", title: "Switches align to 17-frame streaming chunks at 24 fps"}, `${chunkFrames}f (${chunks} chunk${chunks === 1 ? "" : "s"})`),
+            segments.length > 1 ? h("button", {
+              type: "button", className: "btn compact quiet danger-text",
+              onclick: (e) => {
+                e.stopPropagation();
+                segments.splice(idx, 1);
+                state.focusedSegment = Math.max(0, Math.min(state.focusedSegment, segments.length - 1));
+                renderPromptTimeline();
+                renderUnifiedTimeline();
+                renderReadinessRail();
+              },
+            }, "Remove") : null)),
+        h("textarea", {
+          className: "field",
+          rows: 5,
+          value: seg.prompt || "",
+          "aria-label": `Motion prompt ${idx + 1}`,
+          placeholder: "Describe the character's action, facial expression, gesture, or spoken line for this segment (optional — leave blank to rely on the global prompt).",
+          oninput: (e) => {
+            seg.prompt = e.target.value;
+            renderReadinessRail();
+          },
+          onchange: () => { renderUnifiedTimeline(); renderPromptTimeline(); },
+        }));
+    }
+
+    const sections = sectionNames();
+    const total = sections.length;
     const found = countSections(seg.prompt);
     const activeImgs = activeRefsAt(start);
     const validation = validateBeatPrompt(seg.prompt, beatDur, activeImgs.length);
@@ -727,6 +953,7 @@
 
   const renderRun = () => {
     const active = running();
+    const realita = isRealita();
     const isDraft = Boolean($("draft-mode")?.checked);
     $("interrupt-btn").hidden = !active;
     $("generate-btn").disabled = !gpu() || active;
@@ -734,7 +961,9 @@
       ? "Render in Studio"
       : active
         ? (state.run?.kind === "refine" ? "Refining to 2× HD…" : "Generating…")
-        : (isDraft ? "Draft Avatar (1×)" : "Generate Avatar");
+        : realita
+          ? "Generate Realita"
+          : (isDraft ? "Draft Avatar (1×)" : "Generate Avatar");
     const status = state.run?.status || "";
     $("run-status").hidden = !status;
     $("run-status").textContent = status;
@@ -841,11 +1070,14 @@
     renderProjectSelect();
     $("variant").value = proj.variant || state.boot.default_variant;
     $("resolution").value = proj.resolution || state.boot.default_resolution;
+    if ($("realita-mode")) $("realita-mode").value = proj.realita_mode || state.boot?.realita?.default_mode || "refa2v";
+    if ($("realita-resolution")) $("realita-resolution").value = proj.realita_resolution || state.boot?.realita?.default_resolution || "544";
     $("duration").value = String(proj.duration || state.boot.default_duration);
     $("seed").value = String(proj.seed ?? 42);
     if ($("draft-mode")) $("draft-mode").checked = Boolean(proj.draft);
     if ($("save-checkpoints")) $("save-checkpoints").checked = Boolean(proj.save_checkpoints);
     $("direction-brief").value = proj.direction_brief || "";
+    applyEngineUi();
     renderVariantNote();
     renderMedia();
     renderRefTimeline();
@@ -857,6 +1089,9 @@
 
   const collectProjectPayload = () => ({
     ...state.project,
+    engine: currentEngine(),
+    realita_mode: currentRealitaMode(),
+    realita_resolution: currentRealitaResolution(),
     variant: $("variant").value,
     resolution: $("resolution").value,
     duration: Number($("duration").value) || state.boot.default_duration,
@@ -1034,6 +1269,32 @@
       renderProject();
     }));
     $("save-project").addEventListener("click", safely(() => saveCurrent()));
+    for (const btn of document.querySelectorAll("#engine-seg [data-engine]")) {
+      btn.addEventListener("click", () => {
+        if (!state.project) return;
+        state.project.engine = btn.dataset.engine;
+        applyEngineUi();
+        renderVariantNote();
+        renderMedia();
+        renderPromptTimeline();
+        renderUnifiedTimeline();
+        renderReadinessRail();
+        renderRun();
+      });
+    }
+    $("realita-mode")?.addEventListener("change", () => {
+      if (state.project) state.project.realita_mode = $("realita-mode").value;
+      applyEngineUi();
+      renderVariantNote();
+      renderReadinessRail();
+    });
+    $("realita-resolution")?.addEventListener("change", () => {
+      if (state.project) state.project.realita_resolution = $("realita-resolution").value;
+      renderEngineSummaryAndPipeline();
+    });
+    $("direction-brief")?.addEventListener("input", () => {
+      if (isRealita()) renderReadinessRail();
+    });
     $("variant").addEventListener("change", renderVariantNote);
     $("resolution").addEventListener("change", renderEngineSummaryAndPipeline);
 
@@ -1237,6 +1498,12 @@
     $("license-note").textContent = data.license || "";
     $("variant").replaceChildren(...(data.variants || []).map((v) => h("option", {value: v.id}, v.label)));
     $("resolution").replaceChildren(...(data.resolutions || []).map((r) => h("option", {value: r.id}, r.label)));
+    if ($("realita-mode") && data.realita?.modes) {
+      $("realita-mode").replaceChildren(...data.realita.modes.map((m) => h("option", {value: m.id}, m.label)));
+    }
+    if ($("realita-resolution") && data.realita?.resolutions) {
+      $("realita-resolution").replaceChildren(...data.realita.resolutions.map((r) => h("option", {value: r.id}, r.label)));
+    }
     renderCache(data.cache);
 
     const renderLlm = (llm) => {
