@@ -295,9 +295,9 @@ def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height
     role = str(req.get("role") or "") or classify_region_role(req.get("prompt") or req.get("label"))
     want_merge = bool(req.get("merge")) or (
         req.get("prompt") in MERGE_LABELS and not include and hint_box is None
-    ) or (
-        role == "opening" and hint_box is not None and len(text_masks) > 1
     )
+    if role == "character":
+        want_merge = False
 
     def _pack(mask, nbox, via):
         return (mask, nbox, via) if return_source else (mask, nbox)
@@ -313,18 +313,21 @@ def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height
     valid_text = valid_norm(text_masks)
     valid_point = valid_norm(point_masks)
 
+    merged = None
     if want_merge and len(valid_text) > 1:
         matching = [
             mask for mask, nbox in valid_text
-            if (hint_box is None or _box_containment(nbox, hint_box) >= 0.2 or _box_iou(nbox, hint_box) >= 0.1)
-            and (not exclude or _mask_point_hits(mask, exclude, width, height) < 0.5)
+            if (hint_box is None or _box_containment(nbox, hint_box) >= 0.55)
+            and (hint_box is not None or not include or _mask_point_hits(mask, include, width, height) > 0)
+            and not _mask_point_hits(mask, exclude, width, height)
         ]
-        if matching or hint_box is None:
-            pool = matching or [mask for mask, _ in valid_text]
-            combined = _combine_masks(pool)
+        # A union is another candidate. A geometry mask may cover more panes
+        # or fit the requested extent better than the text detections.
+        if len(matching) > 1:
+            combined = _combine_masks(matching)
             pbox = _valid_mask(combined, total_pixels, True)
             if pbox:
-                return _pack(combined, _norm_box(pbox, width, height), "merged")
+                merged = (combined, _norm_box(pbox, width, height))
 
     def score_candidate(mask, nbox, *, source_bonus: float, consensus_bonus: float = 0.0) -> tuple[float, bool]:
         score = source_bonus + consensus_bonus
@@ -348,12 +351,15 @@ def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height
     text_small = [_small_binary(mask) for mask, _ in valid_text]
     point_small = [_small_binary(mask) for mask, _ in valid_point]
     scored = []
+    if merged:
+        scored.append((*score_candidate(*merged, source_bonus=0.4), *merged, "merged"))
     for idx, (mask, nbox) in enumerate(valid_text):
         agree = max((_mask_iou(text_small[idx], ps) for ps in point_small), default=0.0)
         scored.append((*score_candidate(mask, nbox, source_bonus=0.25, consensus_bonus=0.55 if agree >= 0.45 else 0.0), mask, nbox, "text"))
     for idx, (mask, nbox) in enumerate(valid_point):
         agree = max((_mask_iou(point_small[idx], ts) for ts in text_small), default=0.0)
         scored.append((*score_candidate(mask, nbox, source_bonus=0.0, consensus_bonus=0.35 if agree >= 0.45 else 0.0), mask, nbox, "point"))
+    scored = [entry for entry in scored if entry[1]]
     if not scored:
         return None
     scored.sort(key=lambda entry: entry[0], reverse=True)
@@ -399,55 +405,10 @@ def segment_new_regions(
     graph = Graph()
     source_node = graph.add("LoadImage", image=staged)
     checkpoint = graph.add("CheckpointLoaderSimple", ckpt_name=MODEL_SPECS[MODEL].local_name)
-    node_plan: list[tuple[dict, str | None, str | None]] = []
-
-    for index, req in enumerate(requests):
-        text_out = None
-        prompt_text = str(req.get("prompt") or "").strip()
-        if prompt_text and prompt_text.isascii():
-            text_enc = graph.add("CLIPTextEncode", clip=Graph.out(checkpoint, 1), text=prompt_text)
-            t_thresh, t_refine = sam_detection_params(prompt_text)
-            role = str(req.get("role") or "") or classify_region_role(prompt_text)
-            # Lower threshold for VLM-grounded openings (windows/skylights/doors with outdoor views);
-            # _select_best_new_mask uses the VLM box + include/exclude points to filter false positives.
-            if role == "opening" and (req.get("box") or req.get("include")):
-                t_thresh = min(t_thresh, 0.28)
-            tmask = graph.add(
-                "SAM3_Detect",
-                model=Graph.out(checkpoint),
-                image=Graph.out(source_node),
-                individual_masks=True,
-                refine_iterations=t_refine,
-                threshold=t_thresh,
-                conditioning=Graph.out(text_enc),
-            )
-            text_out = graph.add(MASK_OUTPUT_NODE, masks=Graph.out(tmask), filename_prefix=f"{prefix}/{index}_txt")
-
-        point_out = None
-        inc = list(req.get("include") or ())
-        if not inc and req.get("box"):
-            bx0, by0, bx1, by1 = req["box"]
-            cx, cy = (bx0 + bx1) * 0.5, (by0 + by1) * 0.5
-            if (bx1 - bx0) >= (by1 - by0):
-                inc = [[bx0 + (bx1 - bx0) * 0.35, cy], [bx0 + (bx1 - bx0) * 0.65, cy]]
-            else:
-                inc = [[cx, by0 + (by1 - by0) * 0.35], [cx, by0 + (by1 - by0) * 0.65]]
-        if inc:
-            pos_px = norm_points_to_pixels(inc, width, height)
-            neg_px = norm_points_to_pixels(req.get("exclude") or (), width, height)
-            pmask = graph.add(
-                "SAM3_Detect",
-                model=Graph.out(checkpoint),
-                image=Graph.out(source_node),
-                individual_masks=False,
-                refine_iterations=3,
-                threshold=0.48,
-                positive_coords=json.dumps(pos_px),
-                negative_coords=json.dumps(neg_px),
-            )
-            point_out = graph.add(MASK_OUTPUT_NODE, masks=Graph.out(pmask), filename_prefix=f"{prefix}/{index}_pt")
-
-        node_plan.append((req, text_out, point_out))
+    node_plan = _add_hybrid_proposal_nodes(
+        graph, source_node, checkpoint, prefix, _enrich_proposals_with_cross_excludes(requests),
+        width, height, use_bboxes=_sam_supports_bboxes(services),
+    )
 
     def collect_new_regions(outputs):
         created: dict[str, dict] = {}
@@ -460,8 +421,8 @@ def segment_new_regions(
             scratch = Path(temporary)
             staged_files: list[tuple[Path, Path]] = []
             file_seq = 1
-            for req, text_out, point_out in node_plan:
-                text_assets = (outputs.get(text_out) or {}).get("images", []) if text_out else []
+            for req, text_outs, point_out in node_plan:
+                text_assets = [asset for node in text_outs for asset in (outputs.get(node) or {}).get("images", [])]
                 point_assets = (outputs.get(point_out) or {}).get("images", []) if point_out else []
                 text_masks = _collect_masks(
                     text_assets, output_folder, total_pixels, merge=False, filter_full_frame=True
@@ -495,7 +456,7 @@ def segment_new_regions(
                 created[custom_id] = {
                     "id": custom_id,
                     "label": req["label"],
-                    "role": classify_region_role(req.get("prompt") or req["label"]),
+                    "role": req.get("role") or classify_region_role(req.get("prompt") or req["label"]),
                     "mask": filename,
                     "box": nbox,
                 }
@@ -668,10 +629,9 @@ def _enrich_proposals_with_cross_excludes(proposals: list[dict]) -> list[dict]:
                 pt for pt in inc
                 if (bx0 - pad) <= pt[0] <= (bx1 + pad) and (by0 - pad) <= pt[1] <= (by1 + pad)
             ]
-            if in_box:
-                inc = in_box
+            inc = in_box
         copy["include"] = inc
-        copy["exclude"] = [list(pt) for pt in (copy.get("exclude") or ())]
+        copy["exclude"] = [list(pt) for pt in (copy.get("exclude") or ()) if list(pt) not in inc]
         prepared.append(copy)
 
     for idx_a, prop_a in enumerate(prepared):
@@ -682,6 +642,7 @@ def _enrich_proposals_with_cross_excludes(proposals: list[dict]) -> list[dict]:
         prio_a = _ROLE_LAYER_PRIORITY.get(role_a, 1)
         area_a = _box_area(box_a)
         existing_ex = {(round(pt[0], 4), round(pt[1], 4)) for pt in prop_a["exclude"]}
+        existing_ex.update((round(x, 4), round(y, 4)) for x, y in prop_a["include"])
         for idx_b, prop_b in enumerate(prepared):
             if idx_a == idx_b:
                 continue
@@ -762,41 +723,33 @@ def _add_hybrid_proposal_nodes(
 ):
     """Attach text (+ glass-pane alias for windows) and native box+point SAM3_Detect branches into one graph."""
     node_plan: list[tuple[dict, list[str], str | None]] = []
+    # Text detection sees the whole still. Reuse it for repeated nouns while
+    # preserving per-instance box, click and exclusion prompts.
+    detections = {}
+
+    def detect_text(text, threshold, refine, suffix):
+        key = (text, threshold, refine)
+        if key not in detections:
+            enc = graph.add("CLIPTextEncode", clip=Graph.out(checkpoint, 1), text=text)
+            mask = graph.add(
+                "SAM3_Detect", model=Graph.out(checkpoint), image=Graph.out(source_node),
+                individual_masks=True, refine_iterations=refine, threshold=threshold,
+                conditioning=Graph.out(enc),
+            )
+            detections[key] = graph.add(MASK_OUTPUT_NODE, masks=Graph.out(mask), filename_prefix=f"{prefix}/{suffix}")
+        return detections[key]
+
     for index, req in enumerate(proposals):
         text_outs: list[str] = []
-        prompt_text = str(req.get("prompt") or "").strip()
+        prompt_text = str(req.get("prompt") or "").strip().lower()
         role = str(req.get("role") or "") or classify_region_role(prompt_text or req.get("label"))
         if prompt_text and prompt_text.isascii():
-            text_enc = graph.add("CLIPTextEncode", clip=Graph.out(checkpoint, 1), text=prompt_text)
-            t_thresh, t_refine = sam_detection_params(prompt_text)
-            # Lower threshold for VLM-grounded openings (windows/skylights/doors with outdoor views);
-            # _select_best_new_mask uses the VLM box + include/exclude points to filter false positives.
+            threshold, refine = sam_detection_params(prompt_text)
             if role == "opening" and (req.get("box") or req.get("include")):
-                t_thresh = min(t_thresh, 0.28)
-            tmask = graph.add(
-                "SAM3_Detect",
-                model=Graph.out(checkpoint),
-                image=Graph.out(source_node),
-                individual_masks=True,
-                refine_iterations=t_refine,
-                threshold=t_thresh,
-                conditioning=Graph.out(text_enc),
-            )
-            text_outs.append(graph.add(MASK_OUTPUT_NODE, masks=Graph.out(tmask), filename_prefix=f"{prefix}/{index}_txt"))
-
-            # For multi-pane windows with outdoor views, also probe "glass pane" and merge inside the VLM box.
-            if role == "opening" and "window" in prompt_text.lower() and prompt_text.lower() != "glass pane":
-                pane_enc = graph.add("CLIPTextEncode", clip=Graph.out(checkpoint, 1), text="glass pane")
-                pane_mask = graph.add(
-                    "SAM3_Detect",
-                    model=Graph.out(checkpoint),
-                    image=Graph.out(source_node),
-                    individual_masks=True,
-                    refine_iterations=t_refine,
-                    threshold=0.28,
-                    conditioning=Graph.out(pane_enc),
-                )
-                text_outs.append(graph.add(MASK_OUTPUT_NODE, masks=Graph.out(pane_mask), filename_prefix=f"{prefix}/{index}_pane"))
+                threshold = min(threshold, 0.28)
+            text_outs.append(detect_text(prompt_text, threshold, refine, f"{index}_txt"))
+            if role == "opening" and "window" in prompt_text:
+                text_outs.append(detect_text("glass pane", 0.28, refine, f"{index}_pane"))
 
         geom_out = None
         inc = list(req.get("include") or ())

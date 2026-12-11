@@ -28,6 +28,16 @@ WRITER_BATCH_SIZE = 8
 MAX_TOTAL_REGIONS = 24
 
 
+def _grounding_context(item):
+    layers = item["applied"] if item.get("applied") is not None else item.get("default", ())
+    return {
+        "prompt": item.get("prompt", ""),
+        "beat": item.get("beat", ""),
+        "subjects": [s["key"] for s in item.get("subjects_info") or () if s.get("key")],
+        "effects": list(dict.fromkeys(layer["preset"] for layer in layers if layer.get("preset"))),
+    }
+
+
 def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, session_of, project, payload,
                           mix_of, check_available, video_settings, plan_payload):
     def has_gpu() -> bool:
@@ -169,11 +179,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                         try:
                             cur_item = pending_map[(image, labels)]
                             subj_info = cur_item.get("subjects_info") or ()
-                            row_ctx = {
-                                "prompt": cur_item.get("prompt", ""),
-                                "beat": cur_item.get("beat", ""),
-                                "subjects": [s["key"] for s in subj_info if s.get("key")],
-                            }
+                            row_ctx = _grounding_context(cur_item)
                             subj_ctx = {
                                 s["key"]: {"kind": s.get("kind", ""), "anchor": s.get("description", "")}
                                 for s in subj_info if s.get("key")
@@ -544,11 +550,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                                 effect_regions.segment_vlm(
                                     cur_folder / cur_item["image"],
                                     labels=cur_item["labels"],
-                                    row={
-                                        "prompt": cur_item.get("prompt", ""),
-                                        "beat": cur_item.get("beat", ""),
-                                        "subjects": [s["key"] for s in subj_info if s.get("key")],
-                                    },
+                                    row=_grounding_context(cur_item),
                                     subjects={
                                         s["key"]: {"kind": s.get("kind", ""), "anchor": s.get("description", "")}
                                         for s in subj_info if s.get("key")

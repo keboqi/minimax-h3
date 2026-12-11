@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from h3_app.soundstage.effect_cache import dir_file_names
-from h3_app.soundstage.effect_enhancement import FULL_FRAME, base_stack, layer_focus_region_ids, layer_region_ids, revision
+from h3_app.soundstage.effect_enhancement import FULL_FRAME, base_stack, layer_all_region_ids, layer_focus_region_ids, layer_region_ids, revision
 from h3_app.drama3.serving.planner import spoken_text
 from . import effect_depth, effect_normal, effect_regions
 from .visuals import stills_dir
@@ -47,13 +47,11 @@ def describe_shot_regions(
 
 def _stack_regions_valid(stack, region_ids):
     for layer in stack:
-        focus_ids = layer_focus_region_ids(layer)
-        if focus_ids and any(rid not in region_ids for rid in focus_ids):
+        if any(rid not in region_ids for rid in layer_all_region_ids(layer)):
             return False
         if layer.get("mode", FULL_FRAME) == FULL_FRAME:
             continue
-        ids = layer_region_ids(layer)
-        if not ids or any(rid not in region_ids for rid in ids):
+        if not layer_region_ids(layer):
             return False
     return True
 

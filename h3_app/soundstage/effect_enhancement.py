@@ -15,6 +15,7 @@ _LOG = logging.getLogger(__name__)
 
 MAX_LAYERS = 16
 MAX_NEW_REGIONS = 6
+VALID_ROLES = frozenset({"character", "light_source", "opening", "shelter", "surface", "display", "object"})
 MAX_LIGHT_TRACK_POINTS = 8
 MAX_LIGHT_REGIONS = 6
 MIN_INCLUDE_POINTS = 2
@@ -88,9 +89,10 @@ LAYER_FIELDS = {
     "impulse": f"optional orthogonal camera impulse modifier composed over a camera move: {' | '.join(CAMERA_IMPULSE_MODES)}",
 }
 NEW_REGION_FIELDS = {
-    "id": "temporary ID such as `new_1` referenced by `region_id` or `region_ids` in `effects`",
+    "id": "temporary ID such as `new_1` referenced by region_id, region_ids, focus_regions or light_regions in effects",
+    "role": "optional physical role from " + ", ".join(sorted(VALID_ROLES)),
     "label": "short display label using clear physical object nouns (for example `brass lantern`, `red umbrella`, `stone pillar`)",
-    "prompt": "concise ASCII English visual noun phrase (1–4 words: optional color/material + object noun, never proper names) for SAM 3.1 text detection",
+    "prompt": "concise ASCII English visual noun phrase (1–3 words, common object noun, never proper names) for SAM 3.1 text detection",
     "box": "normalized `[x0, y0, x1, y1]` bounding box in 0–1 coordinates tightly framing the complete object in <Shot Image>",
     "include": "required 2–4 (up to 8) distinct normalized `[x, y]` interior points spread across structurally distinct parts of the object in <Shot Image> so SAM 3.1 segments the full silhouette",
     "exclude": "optional normalized `[x, y]` points just outside the silhouette on adjacent background or occluders for razor-sharp SAM 3.1 edges",
@@ -164,7 +166,9 @@ def layer_focus_region_ids(layer):
 
 
 def layer_all_region_ids(layer):
-    return list(dict.fromkeys([*layer_region_ids(layer), *layer_focus_region_ids(layer)]))
+    chain = layer.get("light_regions")
+    light_ids = [rid for rid in chain if isinstance(rid, str)] if isinstance(chain, list) else []
+    return list(dict.fromkeys([*layer_region_ids(layer), *layer_focus_region_ids(layer), *light_ids]))
 
 
 def _check_light_color(value):
@@ -534,6 +538,10 @@ def check_new_regions(value, existing_ids, *, max_new=MAX_NEW_REGIONS):
             "exclude": exclude,
             "merge": merge,
         }
+        if "role" in entry:
+            if not isinstance(entry["role"], str) or entry["role"] not in VALID_ROLES:
+                raise H3Error("Unknown new region role.")
+            spec["role"] = entry["role"]
         if box is not None:
             spec["box"] = box
         cleaned.append(spec)
@@ -615,7 +623,7 @@ def resolve_shot_stack(decision, shot, region_id_map=None, *, extra_warnings=())
     remapped = []
     dropped_labels = []
 
-    def resolve_ids(ids):
+    def resolve_ids(ids, *, allow_revisits=False):
         resolved = []
         for rid in ids:
             if rid in existing_ids:
@@ -626,10 +634,18 @@ def resolve_shot_stack(decision, shot, region_id_map=None, *, extra_warnings=())
                 label = labels_by_new.get(rid, rid)
                 if label not in dropped_labels:
                     dropped_labels.append(label)
-        return list(dict.fromkeys(resolved))
+        return resolved if allow_revisits else list(dict.fromkeys(resolved))
 
     for layer in decision["effects"]:
         item = dict(layer)
+        if "light_regions" in item:
+            chain = resolve_ids(item["light_regions"], allow_revisits=True)
+            # Preserve A -> B -> A. A failed chain must never become a
+            # full-frame light at an unrelated default position.
+            if len(set(chain)) < 2:
+                warnings.append("Skipped a moving light with fewer than two distinct targets.")
+                continue
+            item["light_regions"] = chain
         if "focus_regions" in item:
             resolved_focus = resolve_ids(layer_focus_region_ids(item))
             if resolved_focus:
@@ -645,8 +661,10 @@ def resolve_shot_stack(decision, shot, region_id_map=None, *, extra_warnings=())
         target = {"region_id": resolved_ids[0]} if len(resolved_ids) == 1 else {"region_ids": resolved_ids}
         remapped.append({k: v for k, v in item.items() if k not in ("region_id", "region_ids")} | target)
 
-    if dropped_labels and not warnings:
+    if dropped_labels and not extra_warnings:
         warnings.append(f"Skipped unsegmented target(s): {', '.join(dropped_labels)}.")
+    if decision["effects"] and not remapped:
+        return _resolved_decision(shot_id, "keep", summary=summary, warnings=warnings)
     clean_stack = check_stack(remapped, existing_ids | set(mapping.values()))
     added_regions = list(dict.fromkeys(
         target_id for target_id in mapping.values() if target_id not in existing_ids

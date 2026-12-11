@@ -88,7 +88,7 @@ class RegionGroundingTests(unittest.TestCase):
             with patch.object(region_grounding, "write_prompt", autospec=True, return_value=(fake_reply, "Enhanced")) as mock_write:
                 proposals = region_grounding.ground_regions_vlm(
                     still,
-                    row={"prompt": "Detective stands in rain.", "beat": "Arrival", "subjects": ["chen"]},
+                    row={"prompt": "Detective stands in rain.", "beat": "Arrival", "subjects": ["chen"], "effects": ["rain"]},
                     subjects={"chen": {"kind": "characters", "anchor": "man in dark trenchcoat"}},
                 )
             self.assertEqual(len(proposals), 1)
@@ -100,6 +100,40 @@ class RegionGroundingTests(unittest.TestCase):
             req = json.loads(kwargs["request_text"])
             self.assertEqual(req["shot_prompt"], "Detective stands in rain.")
             self.assertEqual(req["subjects"][0]["key"], "chen")
+            self.assertEqual(req["planned_effects"], ["rain"])
+
+    def test_repeated_people_share_detection_but_keep_independent_geometry(self):
+        graph = effect_regions.Graph()
+        proposals = region_grounding.parse_vlm_grounding_reply({"regions": [
+            {"prompt": "person", "role": "character", "box": [0, 0, 0.4, 1], "merge": True},
+            {"prompt": "person", "role": "character", "box": [0.6, 0, 1, 1]},
+        ]})
+        for proposal in proposals:
+            self.assertFalse(proposal["merge"])
+        plan = effect_regions._add_hybrid_proposal_nodes(graph, "source", "model", "prefix", proposals, 100, 100)
+        self.assertEqual(plan[0][1], plan[1][1])
+        self.assertNotEqual(plan[0][2], plan[1][2])
+        detectors = [n["inputs"] for n in graph.nodes.values() if n["class_type"] == "SAM3_Detect"]
+        self.assertEqual(len(detectors), 3)
+        self.assertEqual([d["bboxes"]["x"] for d in detectors if "bboxes" in d], [0, 60])
+
+    def test_window_union_obeys_merge_flag_and_exclusions(self):
+        panes = []
+        for x in (10, 50):
+            pane = Image.new("L", (100, 100))
+            ImageDraw.Draw(pane).rectangle((x, 20, x + 29, 79), fill=255)
+            panes.append(pane)
+        req = dict(prompt="window", role="opening", box=[0.1, 0.2, 0.8, 0.8],
+                   include=[[0.2, 0.5]], merge=False)
+
+        def select():
+            return effect_regions._select_best_new_mask(panes, [], req, 100, 100)[0]
+
+        self.assertEqual(select().getbbox(), (10, 20, 40, 80))
+        req.update(merge=True, include=[[0.2, 0.5], [0.6, 0.5]])
+        self.assertEqual(select().getbbox(), (10, 20, 80, 80))
+        req.update(include=[[0.2, 0.5]], exclude=[[0.6, 0.5]])
+        self.assertEqual(select().getbbox(), (10, 20, 40, 80))
 
     def test_segment_grounded_and_optional_decision_mask_verification(self):
         with TemporaryDirectory() as tmp:

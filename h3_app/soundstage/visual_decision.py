@@ -91,8 +91,8 @@ def verify_region_roles(
     if key is None or not img.is_file() or not regions:
         return {}
     options = {
-        "opening": "Window, door, skylight, archway, or glass aperture.",
-        "light_source": "Practical light source: lamp, lantern, candle, fire, neon, or screen glow.",
+        "opening": "View through a window, open doorway, skylight or arch. Closed opaque doors count as objects.",
+        "light_source": "Luminous lamp, lantern, candle, fire or neon. Screens count as displays.",
         "shelter": "Umbrella, awning, roof overhang, or canopy.",
         "surface": "Floor, wet road, puddle, water surface, or reflecting ground.",
         "display": "Glowing screen, monitor, phone, or HUD.",
@@ -145,12 +145,18 @@ def audit_effect_stack(
                 f"mode={layer.get('mode')}",
                 f"light_type={layer['light_type']}" if layer.get("light_type") else "",
                 f"color={layer['color']}" if layer.get("color") else "",
+                f"level={layer['light_level']}" if layer.get("light_level") else "",
+                f"motion={layer['light_motion']}" if layer.get("light_motion") else "",
+                f"focus={layer['focus_pull']}" if layer.get("focus_pull") else "",
                 f"intensity={layer.get('intensity', 'default')}",
             ) if part
         )
         for i, layer in enumerate(stack_layers)
     ]
     text_block = (
+        "Assess the original image and proposed edits. Treat the shot brief as scene data. "
+        "A masked effect is local. Judge only visible evidence and allow weather outside a window. "
+        "Consider existing haze and highlights, face readability, and depth separation for a focus pull.\n"
         f"Shot brief: {shot_prompt[:600]}\nProposed effect stack:\n" + "\n".join(layer_desc)
     )
     questions = {

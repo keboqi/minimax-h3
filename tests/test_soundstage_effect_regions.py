@@ -450,6 +450,48 @@ class SoundStageEffectRegionsTests(unittest.TestCase):
         with self.assertRaises(H3Error):
             effect_enhancement.check_stack([{"preset": "light_3d", "mode": "full_frame", "anchor_z": 0.01}], set())
 
+    def test_new_light_targets_remap_without_losing_return_visits(self):
+        from h3_app.soundstage import effect_enhancement as fx
+        from h3_ui.soundstage.effects_pass import _stack_regions_valid
+
+        shot = {"shot_id": "s", "regions": [{"id": "a"}], "effects": []}
+        reply = {
+            "revision": "rev", "shot_id": "s", "action": "replace",
+            "new_regions": [{"id": "b", "label": "orb", "prompt": "orb", "role": "light_source",
+                             "include": [[0.7, 0.4], [0.7, 0.5]]}],
+            "effects": [{"preset": "light_3d", "mode": "full_frame", "light_regions": ["a", "b", "a"]},
+                        {"preset": "fog", "mode": "full_frame"}],
+        }
+        decision = fx.check_shot_reply(json.dumps(reply), shot, "rev")
+        self.assertEqual(decision["new_regions"][0]["role"], "light_source")
+        stack = fx.resolve_shot_stack(decision, shot, {"b": "custom_1"})["effects"]
+        self.assertEqual(stack[0]["light_regions"], ["a", "custom_1", "a"])
+        self.assertFalse(_stack_regions_valid(stack, {"a"}))
+        self.assertTrue(_stack_regions_valid(stack, {"a", "custom_1"}))
+        missing = fx.resolve_shot_stack(decision, shot)
+        self.assertEqual(missing["effects"], [reply["effects"][1]])
+        self.assertTrue(missing["warnings"])
+        only_chain = dict(decision, effects=decision["effects"][:1])
+        previous = dict(shot, effects=[reply["effects"][1]])
+        self.assertEqual(fx.resolve_shot_stack(only_chain, previous)["action"], "keep")
+        self.assertEqual(fx.resolve_shot_stack(dict(decision, effects=[]), previous)["effects"], [])
+
+    def test_prompt_examples_pass_the_live_validators(self):
+        from h3_app.soundstage import effect_enhancement as fx, region_grounding
+
+        def example(name):
+            return Path(f"prompts/prompt_soundstage_{name}.txt").read_text(encoding="utf-8").strip().splitlines()[-1]
+
+        proposals = region_grounding.parse_vlm_grounding_reply(example("region_grounding"))
+        self.assertEqual([p["role"] for p in proposals], ["character", "opening"])
+        token = "<supplied revision>"
+        shot = {"shot_id": "shot_2", "regions": [{"id": "region_1"}, {"id": "region_3"}], "effects": []}
+        batch = fx.check_reply(example("effects"), [{"shot_id": "shot_1", "regions": []}, shot], token)
+        self.assertEqual([entry["action"] for entry in batch], ["keep", "replace"])
+        decision = fx.check_shot_reply(example("shot_effects"), shot, token)
+        resolved = fx.resolve_shot_stack(decision, shot, {"new_1": "custom_1"})
+        self.assertEqual(resolved["effects"][1]["region_id"], "custom_1")
+
     def test_light_track_and_light_regions_validation_and_payload(self):
         from h3_app.soundstage import effect_enhancement
         from h3_app.errors import H3Error

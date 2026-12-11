@@ -28,6 +28,7 @@ import re
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from h3_app.soundstage.effect_enhancement import VALID_ROLES
 from h3_app.soundstage.effect_regions import MAX_REGIONS, classify_region_role
 from h3_app.soundstage.visual_plan import _reply_json
 from h3_app.errors import H3Error
@@ -40,8 +41,6 @@ _RATE_LIMIT_RE = re.compile(r"\b429\b|rate[\s_-]*limit|resource[\s_-]*exhausted|
 _RETRY_AFTER_RE = re.compile(r"(?:retry(?:\s+after|\s+in)?|wait)\s+(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?", re.IGNORECASE)
 _RATE_LIMIT_BACKOFF_SECONDS = (8.0, 16.0, 30.0, 45.0)
 _MAX_RATE_LIMIT_WAIT_SECONDS = 65.0
-
-VALID_ROLES = frozenset({"character", "light_source", "opening", "shelter", "surface", "display", "object"})
 
 
 def _clamp01(value: float) -> float:
@@ -223,7 +222,7 @@ def parse_vlm_grounding_reply(
 
         raw_role = str(entry.get("role") or "").strip().lower()
         role = raw_role if raw_role in VALID_ROLES else classify_region_role(prompt or label)
-        merge = bool(entry.get("merge", False))
+        merge = entry.get("merge") is True and role != "character"
 
         spec: dict[str, Any] = {
             "id": f"vlm_{len(proposals) + 1}",
@@ -300,7 +299,9 @@ def ground_regions_vlm(
             "anchor": _norm_text(subj.get("anchor", ""), 160),
         })
 
+    effects = [e for e in (row.get("effects") or ()) if isinstance(e, str)]
     request_payload = {
+        **({"planned_effects": effects} if effects else {}),
         "max_regions": max(1, int(max_regions)),
         **({"shot_prompt": _norm_text(row.get("prompt", ""), 600)} if row.get("prompt") else {}),
         **({"beat": _norm_text(row.get("beat", ""), 240)} if row.get("beat") else {}),
@@ -393,7 +394,7 @@ def verify_region_masks(
                 [
                     decisions.text(
                         "Inspect this dimmed still with colored SAM 3.1 segmentation overlays and `[id: label]` badges. "
-                        "Evaluate whether each highlighted mask accurately covers its labeled object."
+                        "Check the visible silhouette for each badge independently. Allow real occlusion and gaps between panes. Reject swapped people, merged neighbors, wall spill and halos around lamps. Ignore badge pixels."
                     ),
                     decisions.media_spec(overlay, resolution="medium"),
                 ],
