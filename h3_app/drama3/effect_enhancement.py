@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 import json
+import logging
 from math import isfinite
 import re
 
@@ -9,6 +10,8 @@ from h3_app.errors import H3Error
 from h3_app.prompt_writers.common import read_system_prompt, write_prompt
 from .visual_effects import CAMERA_IMPULSE_PRESETS, EFFECT_PRESETS, PRESET_ALIASES, check_effects
 from .visual_plan import _reply_json
+
+_LOG = logging.getLogger(__name__)
 
 MAX_LAYERS = 16
 MAX_NEW_REGIONS = 6
@@ -384,21 +387,47 @@ def copy_shot_prompt(shot, token, runtime, *, can_add_regions=True, user_directi
     return f"{read_system_prompt(shot_prompt_path(runtime), 'Sound Stage shot effects')}\n\n{body}"
 
 
-def _invoke_writer(request, writer, system_path, target, *, media_values=(), context=""):
+def _invoke_writer(
+    request,
+    writer,
+    system_path,
+    target,
+    *,
+    media_values=(),
+    context="",
+    max_rate_limit_retries: int = 4,
+    on_status=None,
+    should_stop=None,
+):
+    from h3_app.drama3.region_grounding import _rate_limit_wait_seconds, _sleep_cancellable
+
     model, gemini_key, backend, openai_key, openai_model, openai_url = writer
-    reply, status = write_prompt(
-        prompt=request, request_text=request, model=model, temporary_api_key=gemini_key,
-        backend=backend, openai_api_key=openai_key, openai_model=openai_model,
-        openai_base_url=openai_url, target=target, system_path=system_path,
-        media_values=list(media_values), context=context, temperature=0.3,
-        json_output=True,
-    )
-    if status.startswith("Prompt enhancement failed"):
-        raise H3Error(status)
-    return reply
+    retries = max(0, int(max_rate_limit_retries))
+    for attempt in range(retries + 1):
+        if should_stop is not None and should_stop():
+            return ""
+        reply, status = write_prompt(
+            prompt=request, request_text=request, model=model, temporary_api_key=gemini_key,
+            backend=backend, openai_api_key=openai_key, openai_model=openai_model,
+            openai_base_url=openai_url, target=target, system_path=system_path,
+            media_values=list(media_values), context=context, temperature=0.3,
+            json_output=True,
+        )
+        if not status.startswith("Prompt enhancement failed"):
+            return reply
+        wait_s = _rate_limit_wait_seconds(status, attempt)
+        if wait_s is None or attempt >= retries:
+            _LOG.warning("%s failed: %s", target, status)
+            raise H3Error(status)
+        msg = f"Rate limited (429) — waiting {int(round(wait_s))}s before retry {attempt + 1}/{retries}…"
+        _LOG.warning("%s rate-limited (%s); waiting %.1fs (attempt %d/%d)", target, status, wait_s, attempt + 1, retries)
+        if on_status is not None:
+            on_status(msg)
+        _sleep_cancellable(wait_s, should_stop=should_stop)
+    raise H3Error(status)
 
 
-def generate_reply(shots, token, writer, runtime, *, media_values=(), context=""):
+def generate_reply(shots, token, writer, runtime, *, media_values=(), context="", on_status=None, should_stop=None):
     return _invoke_writer(
         request_text(shots, token),
         writer,
@@ -406,16 +435,19 @@ def generate_reply(shots, token, writer, runtime, *, media_values=(), context=""
         "Sound Stage effects",
         media_values=media_values,
         context=context,
+        on_status=on_status,
+        should_stop=should_stop,
     )
 
 
 def generate_shot_reply(
-    shot, token, writer, runtime, *, media_values=(), can_add_regions=True, user_direction="", context=""
+    shot, token, writer, runtime, *, media_values=(), can_add_regions=True, user_direction="", context="",
+    on_status=None, should_stop=None,
 ):
     request = shot_request_text(shot, token, can_add_regions=can_add_regions, user_direction=user_direction)
     return _invoke_writer(
         request, writer, shot_prompt_path(runtime), "Sound Stage shot effects",
-        media_values=media_values, context=context,
+        media_values=media_values, context=context, on_status=on_status, should_stop=should_stop,
     )
 
 

@@ -205,10 +205,12 @@ def _rate_limit_wait_seconds(message: str, attempt: int) -> float | None:
     return fallback
 
 
-def _sleep_cancellable(seconds: float) -> None:
+def _sleep_cancellable(seconds: float, *, should_stop: Callable[[], bool] | None = None) -> None:
     deadline = time.monotonic() + max(0.0, float(seconds))
     while True:
         check_cancelled()
+        if should_stop is not None and should_stop():
+            return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return

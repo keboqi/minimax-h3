@@ -243,6 +243,29 @@ class RegionGroundingTests(unittest.TestCase):
             self.assertIn("429", statuses[0])
             self.assertIn("14s", statuses[0])
 
+    def test_effect_enhancement_generate_reply_retries_429_with_status(self):
+        from h3_app.drama3 import effect_enhancement
+
+        ok_reply = json.dumps({"revision": "rev-1", "shots": []})
+        responses = [
+            ("", "Prompt enhancement failed: HTTP 429 rate limit exceeded, retry after 9s"),
+            (ok_reply, "OK"),
+        ]
+        statuses = []
+        waits = []
+        writer = ("gemini-2.5-flash", "k", "Gemini", "", "", None)
+        runtime = SimpleNamespace(script_dir=Path.cwd())
+        with (
+            patch.object(effect_enhancement, "write_prompt", side_effect=responses) as mock_write,
+            patch.object(region_grounding, "_sleep_cancellable", side_effect=lambda s, **kw: waits.append(s)),
+        ):
+            reply = effect_enhancement.generate_reply([], "rev-1", writer, runtime, on_status=statuses.append)
+        self.assertEqual(reply, ok_reply)
+        self.assertEqual(mock_write.call_count, 2)
+        self.assertEqual(waits, [10.0])
+        self.assertEqual(len(statuses), 1)
+        self.assertIn("429", statuses[0])
+
 
 if __name__ == "__main__":
     unittest.main()

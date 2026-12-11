@@ -298,6 +298,9 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                     if run.stop_requested:
                         return
                     run.status = f"Writing visual effects · batch {index}/{len(batches)}…"
+                    def _on_batch_status(msg, idx=index, total=len(batches)):
+                        run.status = f"Visual effects batch {idx}/{total}: {msg}"
+
                     with TemporaryDirectory() as scratch:
                         media_values = effects_pass.batch_media_inputs(folder, items, batch, scratch)
                         reply = await_writer_reply(
@@ -309,6 +312,8 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                             writer,
                             runtime,
                             media_values=media_values,
+                            on_status=_on_batch_status,
+                            should_stop=lambda: run.stop_requested,
                             timeout_message="The effects writer timed out. Try again or paste a reply.",
                         )
                     if reply is None:
@@ -574,6 +579,9 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                 with TemporaryDirectory() as scratch:
                     media_values = effects_pass.shot_media_inputs(cur_folder, cur_item, scratch)
                     retry_context = ""
+                    def _on_shot_enhance_status(msg, num=cur_item["index"] + 1):
+                        run.status = f"Shot {num} effects: {msg}"
+
                     for attempt in range(2):
                         reply = await_writer_reply(
                             pool,
@@ -588,6 +596,8 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                             can_add_regions=can_add,
                             user_direction=direction,
                             context=retry_context,
+                            on_status=_on_shot_enhance_status,
+                            should_stop=lambda: run.stop_requested,
                         )
                         if run.stop_requested or reply is None:
                             return

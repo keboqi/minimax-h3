@@ -827,18 +827,19 @@ def segment_vlm(
             if refine_roles
             else segment(path, label_list, services, runtime)
         )
+        regions_list = list(regions or ())
         p = Path(path)
         report = {
             "source": "concepts_fallback",
             "error": reason,
             "proposed_count": len(label_list),
-            "matched_count": len(regions),
+            "matched_count": len(regions_list),
             "items": [
-                {"label": lbl, "prompt": lbl, "status": "matched" if any(r.get("label") == lbl for r in regions) else "missed", "via": "concepts"}
+                {"label": lbl, "prompt": lbl, "status": "matched" if any(r.get("label") == lbl for r in regions_list) else "missed", "via": "concepts"}
                 for lbl in label_list
             ],
-            "matched": [r.get("label", "") for r in regions],
-            "missed": [lbl for lbl in label_list if not any(r.get("label") == lbl for r in regions)],
+            "matched": [r.get("label", "") for r in regions_list],
+            "missed": [lbl for lbl in label_list if not any(r.get("label") == lbl for r in regions_list)],
             "duplicates": [],
             "rejected_verify": [],
         }
