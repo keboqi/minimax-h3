@@ -38,7 +38,7 @@ EFFECT_PRESETS = {
     "dream_bloom": {"label": "Dream bloom", "kind": "lighting", "description": "Soft ethereal halation stronger over distant highlights."},
     "scanlines": {"label": "Scanlines", "kind": "lighting", "description": "Faint monitor scanlines and cool phosphor glow for screens."},
     "spotlight": {"label": "Spotlight", "kind": "lighting", "description": "Focused overhead light cone isolating the subject from dark surroundings."},
-    "light_3d": {"label": "3D key light", "kind": "lighting", "description": "Sculpted 3D depth- and normal-map light (point, spot, area/portal, or directional) with cast SAM shadows, emit-from-object support, specular sheen, and configurable color, level, and dynamic motion."},
+    "light_3d": {"label": "3D key light", "kind": "lighting", "description": "Sculpted 3D depth- and normal-map light (point, spot, area/portal, or directional) with cast SAM shadows, emit-from-object mode, custom moving tracks, object-chain paths, and configurable color, level, and motion."},
     "env_light": {"label": "Day/night environment", "kind": "lighting", "description": "3D outdoor sky/sun/moon or indoor room/window-portal environment light with hemisphere bounce, directional cast shadows, cloud drift, and day/night simulation."},
     "memory_grade": {"label": "Flashback grade", "kind": "lighting", "description": "Nostalgic warm bleach-bypass grade with soft highlight halation and memory vignette for flashbacks or inner monologue."},
 }

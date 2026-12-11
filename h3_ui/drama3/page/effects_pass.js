@@ -75,6 +75,7 @@ export const maskCssUrl = (url) => `url("${String(url).replace(/["\\]/g, "\\$&")
 export const layerRegionIds = (layer) => layer.region_ids?.length ? layer.region_ids : (layer.region_id ? [layer.region_id] : []);
 const sameRegions = (a, b) => a.length === b.length && a.every((id, index) => id === b[index]);
 const sameAnchor = (a, b) => (!a && !b) || (Array.isArray(a) && Array.isArray(b) && a[0] === b[0] && a[1] === b[1]);
+const sameTrack = (a, b) => (!a?.length && !b?.length) || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((pt, i) => pt.length === b[i].length && pt.every((v, j) => v === b[i][j])));
 const sameLightStyle = (a, b) => (a.color || "") === (b.color || "") && (a.light_type || "") === (b.light_type || "") && (a.light_level || "") === (b.light_level || "") && (a.light_motion || "") === (b.light_motion || "");
 const round4 = (v) => Math.round(v * 10000) / 10000;
 
@@ -99,6 +100,12 @@ export function layersToSets(layers, catalog = {}) {
     const isCamera = catalog[layer.preset]?.kind === "camera";
     const anchor = Array.isArray(layer.anchor) && layer.anchor.length === 2 ? [...layer.anchor] : undefined;
     const anchorZ = Number.isFinite(Number(layer.anchor_z)) && Number(layer.anchor_z) > 0 ? Number(layer.anchor_z) : undefined;
+    const lightTrack = !isCamera && Array.isArray(layer.light_track) && layer.light_track.length >= 2
+      ? layer.light_track.map((pt) => [...pt])
+      : undefined;
+    const lightRegions = !isCamera && Array.isArray(layer.light_regions) && layer.light_regions.length >= 2
+      ? [...layer.light_regions]
+      : undefined;
     const focusRegions = isCamera && Array.isArray(layer.focus_regions) && layer.focus_regions.length ? [...layer.focus_regions] : undefined;
     const lightStyle = !isCamera && DYNAMIC_LIGHT_PRESETS.has(layer.preset)
       ? {
@@ -129,6 +136,8 @@ export function layersToSets(layers, catalog = {}) {
           if (mode !== FULL_FRAME && mode !== "emit") prev.feather = layer.feather;
           if (anchor) prev.anchor = anchor;
           if (anchorZ !== undefined) prev.anchor_z = anchorZ;
+          if (lightTrack) prev.light_track = lightTrack;
+          if (lightRegions) prev.light_regions = lightRegions;
           Object.assign(prev, lightStyle);
           continue;
         }
@@ -139,6 +148,8 @@ export function layersToSets(layers, catalog = {}) {
             && (mode === FULL_FRAME || mode === "emit" || (prev.feather ?? 1) === (layer.feather ?? 1))
             && sameAnchor(prev.anchor, anchor)
             && prev.anchor_z === anchorZ
+            && sameTrack(prev.light_track, lightTrack)
+            && sameRegions(prev.light_regions || [], lightRegions || [])
             && compatibleLight) {
           prev.presets.push(layer.preset);
           if (!prevHasDynLight && curHasDynLight) Object.assign(prev, lightStyle);
@@ -157,6 +168,8 @@ export function layersToSets(layers, catalog = {}) {
       feather: isCamera || mode === FULL_FRAME || mode === "emit" ? undefined : layer.feather,
       ...(anchor ? {anchor} : {}),
       ...(anchorZ !== undefined ? {anchor_z: anchorZ} : {}),
+      ...(lightTrack ? {light_track: lightTrack} : {}),
+      ...(lightRegions ? {light_regions: lightRegions} : {}),
       ...(isCamera && layer.focus_pull ? {focus_pull: layer.focus_pull} : {}),
       ...(focusRegions ? {focus_regions: focusRegions} : {}),
       ...lightStyle,
@@ -196,6 +209,16 @@ export function setsToLayers(sets, catalog = {}) {
       if (Number.isFinite(Number(set.anchor_z)) && Number(set.anchor_z) > 0 && ANCHORABLE_PRESETS.has(preset)) {
         layer.anchor_z = Math.round(Number(set.anchor_z) * 1000) / 1000;
       }
+      if (Array.isArray(set.light_track) && set.light_track.length >= 2 && ANCHORABLE_PRESETS.has(preset)) {
+        layer.light_track = set.light_track.slice(0, 8).map((pt) =>
+          pt.length >= 3 && Number.isFinite(Number(pt[2])) && Number(pt[2]) > 0
+            ? [round4(pt[0]), round4(pt[1]), Math.round(Number(pt[2]) * 1000) / 1000]
+            : [round4(pt[0]), round4(pt[1])]
+        );
+      }
+      if (Array.isArray(set.light_regions) && set.light_regions.length >= 2 && ANCHORABLE_PRESETS.has(preset)) {
+        layer.light_regions = set.light_regions.slice(0, 6);
+      }
       if (DYNAMIC_LIGHT_PRESETS.has(preset)) {
         if (set.color) layer.color = set.color;
         if (set.light_type) layer.light_type = set.light_type;
@@ -225,6 +248,8 @@ function pruneSetFields(set, catalog) {
   if (!set.presets.some((preset) => ANCHORABLE_PRESETS.has(preset))) {
     set.anchor = undefined;
     set.anchor_z = undefined;
+    set.light_track = undefined;
+    set.light_regions = undefined;
   }
   if (!set.presets.some((preset) => DYNAMIC_LIGHT_PRESETS.has(preset))) {
     set.color = undefined;
@@ -258,6 +283,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     region_ids: [...(set.region_ids || [])],
     presets: [...(set.presets || [])],
     ...(Array.isArray(set.anchor) ? {anchor: [...set.anchor]} : {}),
+    ...(Array.isArray(set.light_track) ? {light_track: set.light_track.map((pt) => [...pt])} : {}),
+    ...(Array.isArray(set.light_regions) ? {light_regions: [...set.light_regions]} : {}),
     ...(Array.isArray(set.focus_regions) ? {focus_regions: [...set.focus_regions]} : {}),
   }));
   const dialog = () => $("effect-pass-dialog");
@@ -472,8 +499,64 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       editableSets.forEach((set, setIndex) => {
         const anchorPreset = set.presets.find((id) => ANCHORABLE_PRESETS.has(id));
         if (!anchorPreset) return;
-        const [au, av] = defaultAnchorFor(set, shot, depthMeta);
         const label = catalog?.[anchorPreset]?.label || anchorPreset;
+        if (Array.isArray(set.light_track) && set.light_track.length >= 2) {
+          set.light_track.forEach((wp, wpIdx) => {
+            const pin = h("button", {
+              type: "button",
+              class: "pass-anchor-pin is-custom is-track",
+              "data-set-index": String(setIndex),
+              "data-waypoint": String(wpIdx),
+              title: `Drag waypoint ${wpIdx + 1} of ${set.light_track.length} (${label})`,
+              "aria-label": `${label} waypoint ${wpIdx + 1}`,
+              style: {left: `${wp[0] * 100}%`, top: `${wp[1] * 100}%`},
+              onpointerdown: (ev) => {
+                if (busy()) return;
+                ev.stopPropagation();
+                ev.preventDefault();
+                draggingPin = true;
+                pin.setPointerCapture?.(ev.pointerId);
+                const move = (moveEv) => {
+                  const pt = clientPointToImageUv(moveEv.clientX, moveEv.clientY, stage, back);
+                  set.light_track[wpIdx] = wp.length >= 3 ? [round4(pt.u), round4(pt.v), wp[2]] : [round4(pt.u), round4(pt.v)];
+                  pin.style.left = `${pt.u * 100}%`;
+                  pin.style.top = `${pt.v * 100}%`;
+                  view.effect_layers = withMasks(shot, setsToLayers(editableSets, catalog || {}));
+                  paint();
+                };
+                const done = () => {
+                  draggingPin = false;
+                  pin.removeEventListener("pointermove", move);
+                  pin.removeEventListener("pointerup", done);
+                  pin.removeEventListener("pointercancel", done);
+                  render(true);
+                };
+                pin.addEventListener("pointermove", move);
+                pin.addEventListener("pointerup", done);
+                pin.addEventListener("pointercancel", done);
+              },
+            }, h("span", {class: "pass-anchor-dot", "aria-hidden": "true"}),
+              h("span", {class: "pass-anchor-tag"}, `${wpIdx + 1}`));
+            anchorPins.push(pin);
+          });
+          return;
+        }
+        if (Array.isArray(set.light_regions) && set.light_regions.length >= 2) {
+          const byId = new Map((shot.regions || []).map((r) => [r.id, r]));
+          set.light_regions.forEach((rid, idx) => {
+            const reg = byId.get(rid);
+            if (!reg?.box || reg.box.length !== 4) return;
+            const cx = (reg.box[0] + reg.box[2]) * 0.5;
+            const cy = (reg.box[1] + reg.box[3]) * 0.5;
+            anchorPins.push(h("span", {
+              class: "pass-anchor-pin is-custom is-chain",
+              style: {left: `${cx * 100}%`, top: `${cy * 100}%`},
+            }, h("span", {class: "pass-anchor-dot", "aria-hidden": "true"}),
+              h("span", {class: "pass-anchor-tag"}, `${idx + 1} · ${reg.label}`)));
+          });
+          return;
+        }
+        const [au, av] = defaultAnchorFor(set, shot, depthMeta);
         const pin = h("button", {
           type: "button",
           class: `pass-anchor-pin${set.anchor ? " is-custom" : ""}`,
@@ -1127,11 +1210,77 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       shot.regions.length > 1 && set.focus_regions?.[0] ? labeledSelect("Focus end", "Focus end region", set.focus_regions?.[1] || "",
         [["", "Hold single"], ...shot.regions.filter((r) => r.id !== set.focus_regions?.[0]).map(regionLabelOpt)],
         (val) => updateFocusRegions(set.focus_regions?.[0], val)) : null) : null,
-    set.presets.some((id) => ANCHORABLE_PRESETS.has(id)) ? h("div", {class: "pass-anchor-row"},
-      h("span", {class: "muted small"}, set.anchor
-        ? `Origin · ${Math.round(set.anchor[0] * 100)}%, ${Math.round(set.anchor[1] * 100)}% (drag pin on preview)`
-        : "Origin · Auto (SAM / Depth) · drag pin on preview to reposition"),
-      set.anchor ? button("Auto origin", () => { set.anchor = undefined; render(true); }, locked) : null) : null);
+    set.presets.some((id) => ANCHORABLE_PRESETS.has(id)) ? (() => {
+      const hasTrack = Array.isArray(set.light_track) && set.light_track.length >= 2;
+      const hasChain = Array.isArray(set.light_regions) && set.light_regions.length >= 2;
+      const addTrackPoint = () => {
+        set.light_regions = undefined;
+        if (!Array.isArray(set.light_track) || set.light_track.length < 2) {
+          const start = Array.isArray(set.anchor) ? [set.anchor[0], set.anchor[1]] : [0.22, 0.36];
+          const end = [round4(start[0] > 0.5 ? 0.22 : 0.78), round4(Math.min(0.82, start[1] + 0.08))];
+          set.light_track = [start, end];
+        } else if (set.light_track.length < 8) {
+          const last = set.light_track[set.light_track.length - 1];
+          set.light_track.push([round4(Math.min(0.92, Math.max(0.08, last[0] > 0.5 ? last[0] - 0.22 : last[0] + 0.22))), round4(last[1])]);
+        }
+        render(true);
+      };
+      const addChainRegion = (rid) => {
+        if (!rid) return;
+        set.light_track = undefined;
+        const cur = Array.isArray(set.light_regions) ? [...set.light_regions] : [];
+        if (cur.length < 6) {
+          cur.push(rid);
+          set.light_regions = cur;
+        }
+        render(true);
+      };
+      return h("div", {class: "pass-track-box"},
+        h("div", {class: "pass-anchor-row"},
+          h("span", {class: "muted small"}, hasTrack
+            ? `Light track · ${set.light_track.length} waypoints (drag numbered pins on preview)`
+            : hasChain
+              ? `Object chain · ${set.light_regions.map((id) => regionMap.get(id)?.label || id).join(" → ")}`
+              : set.anchor
+                ? `Origin · ${Math.round(set.anchor[0] * 100)}%, ${Math.round(set.anchor[1] * 100)}% (drag pin on preview)`
+                : "Origin · Auto (SAM / Depth) · drag pin on preview to reposition"),
+          !hasTrack && !hasChain && set.anchor ? button("Auto origin", () => { set.anchor = undefined; set.anchor_z = undefined; render(true); }, locked) : null,
+          button(hasTrack ? "+ Waypoint" : "+ Moving track", addTrackPoint, locked || (hasTrack && set.light_track.length >= 8)),
+          hasTrack ? button("Clear track", () => { set.light_track = undefined; render(true); }, locked) : null),
+        hasTrack ? h("div", {class: "pass-track-chips"},
+          ...set.light_track.map((wp, idx) => h("span", {class: "pass-track-chip"},
+            `${idx + 1} · ${Math.round(wp[0] * 100)}%, ${Math.round(wp[1] * 100)}%`,
+            set.light_track.length > 2 ? h("button", {
+              type: "button",
+              class: "pass-chip-x",
+              disabled: locked,
+              title: `Remove waypoint ${idx + 1}`,
+              onclick: () => { set.light_track.splice(idx, 1); render(true); },
+            }, "×") : null))) : null,
+        shot.regions.length >= 2 ? h("div", {class: "pass-chain-row"},
+          select("Add object to light chain", (ev) => {
+            addChainRegion(ev.target.value);
+            ev.target.value = "";
+          }, [
+            h("option", {value: ""}, hasChain ? `+ Chain next object (${set.light_regions.length}/6)` : "+ Chain light across objects…"),
+            ...shot.regions.map((reg) => h("option", {value: reg.id}, regionLabelOpt(reg)[1])),
+          ], {disabled: locked || (hasChain && set.light_regions.length >= 6)}),
+          hasChain ? button("Clear chain", () => { set.light_regions = undefined; render(true); }, locked) : null,
+          ...(Array.isArray(set.light_regions) && set.light_regions.length ? [h("div", {class: "pass-track-chips"},
+            ...set.light_regions.map((rid, idx) => h("span", {class: "pass-track-chip"},
+              `${idx + 1}. ${regionMap.get(rid)?.label || rid}`,
+              h("button", {
+                type: "button",
+                class: "pass-chip-x",
+                disabled: locked,
+                title: "Remove from chain",
+                onclick: () => {
+                  set.light_regions.splice(idx, 1);
+                  if (set.light_regions.length === 0) set.light_regions = undefined;
+                  render(true);
+                },
+              }, "×"))))] : [])) : null);
+    })() : null);
   }
 
   function renderShotEnhance({shot, catalog, colors, regionMap, locked, rowKey, chatOpen}) {

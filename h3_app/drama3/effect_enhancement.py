@@ -12,6 +12,8 @@ from .visual_plan import _reply_json
 
 MAX_LAYERS = 16
 MAX_NEW_REGIONS = 6
+MAX_LIGHT_TRACK_POINTS = 8
+MAX_LIGHT_REGIONS = 6
 MIN_INCLUDE_POINTS = 2
 MAX_REGION_POINTS = 8
 FULL_FRAME = "full_frame"
@@ -72,6 +74,8 @@ LAYER_FIELDS = {
     "feather": "optional 0–32 pixels for masked non-camera presets (not used by full_frame or emit)",
     "anchor": "optional normalized `[x, y]` origin in 0–1 for positional presets (`light_3d`, `env_light`, `warm_glow`, `flicker`, `spotlight`, `cold_tint`, `sunbeams`, `lightning`)",
     "anchor_z": "optional metric depth in meters (0.15–150) for 3D positional lights",
+    "light_track": "optional ordered list of 2–8 `[x, y]` or `[x, y, z]` waypoints (`x, y` in 0–1, optional `z` in 0.15–150 m) defining a smooth 3D moving light path across the shot (acts like moving the manual 3D light)",
+    "light_regions": "optional ordered list of 2–6 `region_id`s on the same shot chaining the 3D light smoothly from object to object using each region's 3D centroid and metric depth",
     "color": f"optional light color for lighting presets: one of {', '.join(LIGHT_COLORS)} or `#RRGGBB` hex",
     "light_type": f"optional physical light source type for lighting presets: {' | '.join(LIGHT_TYPES)}",
     "light_level": f"optional lighting contrast/exposure level for lighting presets: {' | '.join(LIGHT_LEVELS)}",
@@ -183,6 +187,33 @@ def _check_focus_regions(raw, regions):
     return list(dict.fromkeys(raw))
 
 
+def _check_light_track(raw):
+    if not isinstance(raw, list) or not 2 <= len(raw) <= MAX_LIGHT_TRACK_POINTS:
+        raise H3Error(f"Light track must list between 2 and {MAX_LIGHT_TRACK_POINTS} [x, y] or [x, y, z] waypoints.")
+    points = []
+    for item in raw:
+        if not isinstance(item, list) or len(item) not in (2, 3):
+            raise H3Error("Each light_track waypoint must be [x, y] or [x, y, z].")
+        x = _unit_number(item[0], "Light track coordinates must be between 0 and 1.")
+        y = _unit_number(item[1], "Light track coordinates must be between 0 and 1.")
+        if len(item) == 3:
+            z = item[2]
+            if type(z) not in (int, float) or not isfinite(z) or not 0.15 <= z <= 150:
+                raise H3Error("Light track z depth must be between 0.15 and 150 meters.")
+            points.append([x, y, round(float(z), 3)])
+        else:
+            points.append([x, y])
+    return points
+
+
+def _check_light_regions(raw, regions):
+    if not isinstance(raw, list) or not 2 <= len(raw) <= MAX_LIGHT_REGIONS or any(
+        not isinstance(rid, str) or rid not in regions for rid in raw
+    ):
+        raise H3Error(f"Light chain light_regions must list 2 to {MAX_LIGHT_REGIONS} valid region IDs from this shot.")
+    return list(raw)
+
+
 def _layer_region_target(layer, mode, regions):
     if mode == FULL_FRAME:
         return {}
@@ -271,6 +302,10 @@ def check_stack(value, regions):
                     if type(az) not in (int, float) or not isfinite(az) or not 0.15 <= az <= 150:
                         raise H3Error("Effect anchor_z must be between 0.15 and 150 meters.")
                     clean["anchor_z"] = round(float(az), 3)
+                if "light_track" in layer and layer["light_track"] is not None and preset in ANCHORABLE_PRESETS:
+                    clean["light_track"] = _check_light_track(layer["light_track"])
+                if "light_regions" in layer and layer["light_regions"] is not None and preset in ANCHORABLE_PRESETS:
+                    clean["light_regions"] = _check_light_regions(layer["light_regions"], regions)
                 if preset in DYNAMIC_LIGHT_PRESETS:
                     if "color" in layer and layer["color"] is not None:
                         clean["color"] = _check_light_color(layer["color"])

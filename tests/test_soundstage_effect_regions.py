@@ -449,3 +449,40 @@ class SoundStageEffectRegionsTests(unittest.TestCase):
             effect_enhancement.check_stack([{"preset": "light_3d", "mode": "full_frame", "light_type": "laser"}], set())
         with self.assertRaises(H3Error):
             effect_enhancement.check_stack([{"preset": "light_3d", "mode": "full_frame", "anchor_z": 0.01}], set())
+
+    def test_light_track_and_light_regions_validation_and_payload(self):
+        from h3_app.drama3 import effect_enhancement
+        from h3_app.errors import H3Error
+        from h3_ui.drama3 import effects_pass
+
+        stack = effect_enhancement.check_stack([
+            {
+                "preset": "light_3d",
+                "mode": "full_frame",
+                "intensity": 0.55,
+                "light_type": "spot",
+                "light_track": [[0.15, 0.3], [0.5, 0.45, 3.5], [0.85, 0.3]],
+            },
+            {
+                "preset": "light_3d",
+                "mode": "full_frame",
+                "intensity": 0.6,
+                "light_regions": ["r1", "r2", "r1"],
+            },
+        ], {"r1", "r2"})
+        self.assertEqual(stack[0]["light_track"], [[0.15, 0.3], [0.5, 0.45, 3.5], [0.85, 0.3]])
+        self.assertEqual(stack[1]["light_regions"], ["r1", "r2", "r1"])
+
+        item = {
+            "regions": [
+                {"id": "r1", "label": "woman", "mask": "m1.png", "box": [0.1, 0.2, 0.3, 0.8], "depth_m": 2.2},
+                {"id": "r2", "label": "armillary", "mask": "m2.png", "box": [0.4, 0.1, 0.6, 0.5], "depth_m": 7.5},
+            ]
+        }
+        payload = effects_pass.layer_payload("demo", item, stack)
+        self.assertEqual(payload[1]["light_track_points"], [[0.2, 0.5, 2.2], [0.5, 0.3, 7.5], [0.2, 0.5, 2.2]])
+
+        with self.assertRaises(H3Error):
+            effect_enhancement.check_stack([{"preset": "light_3d", "mode": "full_frame", "light_track": [[0.5, 0.5]]}], set())
+        with self.assertRaises(H3Error):
+            effect_enhancement.check_stack([{"preset": "light_3d", "mode": "full_frame", "light_regions": ["r1", "missing"]}], {"r1"})

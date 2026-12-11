@@ -831,6 +831,14 @@ button.link { padding: 0; border: 0; background: none; color: var(--accent); fon
   box-shadow: 0 0 6px rgba(255, 188, 72, .85); flex: none; }
 .pass-anchor-tag { white-space: nowrap; }
 .pass-anchor-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.pass-track-box { display: flex; flex-direction: column; gap: 6px; }
+.pass-track-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.pass-track-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface); font-size: 11px; }
+.pass-chip-x { border: 0; background: transparent; color: inherit; cursor: pointer; padding: 0 2px; font-size: 12px; line-height: 1; opacity: .75; }
+.pass-chip-x:hover { opacity: 1; }
+.pass-chain-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pass-anchor-pin.is-chain { pointer-events: none; border-style: dashed; }
 .pass-body, .pass-proposal { display: grid; gap: 12px; min-width: 0; }
 .pass-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .pass-actions select { min-height: 36px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px;

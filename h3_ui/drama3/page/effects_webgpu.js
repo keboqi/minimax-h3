@@ -1315,14 +1315,23 @@ function syncShotPrepPair(
   return { backPrep, frontPrep };
 }
 
+function hasLayerTrack(layer) {
+  return Boolean(
+    (Array.isArray(layer?.light_track) && layer.light_track.length >= 2) ||
+    (Array.isArray(layer?.light_track_points) && layer.light_track_points.length >= 2) ||
+    (Array.isArray(layer?.light_regions) && layer.light_regions.length >= 2)
+  );
+}
+
 function resolveLayerLightStyle(layer) {
   const hasLevel = typeof layer.light_level === "string" && Object.hasOwn(LIGHT_LEVEL_IDS, layer.light_level);
   const hasMotion = typeof layer.light_motion === "string" && Object.hasOwn(LIGHT_MOTION_IDS, layer.light_motion);
   const hasType = typeof layer.light_type === "string" && Object.hasOwn(LIGHT_TYPE_IDS, layer.light_type);
-  if (!hasLevel && !hasMotion && !hasType) return null;
+  const hasTrack = hasLayerTrack(layer);
+  if (!hasLevel && !hasMotion && !hasType && !hasTrack) return null;
   return {
     levelId: hasLevel ? LIGHT_LEVEL_IDS[layer.light_level] : 0,
-    motionId: hasMotion ? LIGHT_MOTION_IDS[layer.light_motion] : (layer.preset === "light_3d" ? 1 : 0),
+    motionId: hasMotion ? LIGHT_MOTION_IDS[layer.light_motion] : (hasTrack ? 0 : (layer.preset === "light_3d" ? 1 : 0)),
     typeId: hasType ? LIGHT_TYPE_IDS[layer.light_type] : 0,
     hasStyle: true,
   };
@@ -1660,7 +1669,110 @@ export function warmWebGPUAssets(hostDoc, layers) {
   return true;
 }
 
-function resolveLayerAnchor(layer, maskMode) {
+function trackEase(p) {
+  const x = Math.max(0, Math.min(1, p));
+  return x * x * x * (x * (x * 6 - 15) + 10);
+}
+
+/**
+ * Evaluate a smooth 3D moving light track (2..8 [u, v] or [u, v, z] waypoints) at shotProgress (0..1)
+ * or looping seconds when shotProgress < 0. Uses arc-length Catmull-Rom spline on (u, v) and
+ * diopter-linear interpolation on z (or z=0 to sample live metric depth at (u, v) like the manual 3D light).
+ */
+export function evaluateLightTrack(rawPoints, shotProgress = -1, seconds = 0) {
+  if (!Array.isArray(rawPoints) || rawPoints.length < 2) return null;
+  const pts = [];
+  for (let i = 0; i < rawPoints.length; i++) {
+    const p = rawPoints[i];
+    if (!Array.isArray(p) || p.length < 2) continue;
+    const u = Number(p[0]);
+    const v = Number(p[1]);
+    if (!Number.isFinite(u) || !Number.isFinite(v)) continue;
+    const z = p.length >= 3 && Number.isFinite(Number(p[2])) && Number(p[2]) > 0.05 ? Number(p[2]) : 0;
+    pts.push([Math.max(0, Math.min(1, u)), Math.max(0, Math.min(1, v)), z]);
+  }
+  const n = pts.length;
+  if (n < 2) return null;
+
+  // Brief 5% hold at start & end of a shot, silky C2 quintic glide in between; smooth ping-pong in looping preview.
+  let t;
+  if (Number.isFinite(shotProgress) && shotProgress >= 0) {
+    t = trackEase((shotProgress - 0.05) / 0.90);
+  } else {
+    t = 0.5 - 0.5 * Math.cos((Number(seconds) || 0) * 0.65);
+  }
+  if (t <= 0) return { u: pts[0][0], v: pts[0][1], z: pts[0][2] };
+  if (t >= 1) return { u: pts[n - 1][0], v: pts[n - 1][1], z: pts[n - 1][2] };
+
+  // Arc-length cumulative parameterization for uniform visual glide speed across segments.
+  const cumLen = [0];
+  let total = 0;
+  for (let i = 1; i < n; i++) {
+    total += Math.max(0.02, Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+    cumLen.push(total);
+  }
+  const targetDist = t * total;
+  let seg = 0;
+  while (seg < n - 2 && cumLen[seg + 1] < targetDist) seg++;
+  const segLen = Math.max(1e-4, cumLen[seg + 1] - cumLen[seg]);
+  const s = Math.max(0, Math.min(1, (targetDist - cumLen[seg]) / segLen));
+
+  let u, v;
+  if (n === 2) {
+    u = pts[0][0] + (pts[1][0] - pts[0][0]) * s;
+    v = pts[0][1] + (pts[1][1] - pts[0][1]) * s;
+  } else {
+    const p0 = pts[Math.max(0, seg - 1)];
+    const p1 = pts[seg];
+    const p2 = pts[seg + 1];
+    const p3 = pts[Math.min(n - 1, seg + 2)];
+    const s2 = s * s;
+    const s3 = s2 * s;
+    u = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * s + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * s2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * s3);
+    v = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * s + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * s2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * s3);
+  }
+  u = Math.max(0.02, Math.min(0.98, u));
+  v = Math.max(0.02, Math.min(0.98, v));
+
+  const zA = pts[seg][2];
+  const zB = pts[seg + 1][2];
+  let z = 0;
+  if (zA > 0.05 && zB > 0.05) {
+    const invA = 1 / Math.max(0.2, zA);
+    const invB = 1 / Math.max(0.2, zB);
+    z = 1 / Math.max(1e-4, invA + (invB - invA) * s);
+  }
+  return { u, v, z };
+}
+
+function resolveRegionChainPoints(regionIds, shotRegions) {
+  if (!Array.isArray(regionIds) || regionIds.length < 2 || !Array.isArray(shotRegions) || !shotRegions.length) return null;
+  const byId = new Map(shotRegions.map((reg) => [reg.id, reg]));
+  const pts = [];
+  for (let i = 0; i < regionIds.length; i++) {
+    const reg = byId.get(regionIds[i]);
+    if (!reg || !Array.isArray(reg.box) || reg.box.length !== 4) continue;
+    const cx = (reg.box[0] + reg.box[2]) * 0.5;
+    const cy = (reg.box[1] + reg.box[3]) * 0.5;
+    if (Number.isFinite(Number(reg.depth_m)) && Number(reg.depth_m) > 0.05) {
+      pts.push([cx, cy, Number(reg.depth_m)]);
+    } else {
+      pts.push([cx, cy]);
+    }
+  }
+  return pts.length >= 2 ? pts : null;
+}
+
+function resolveLayerAnchor(layer, maskMode, shotProgress = -1, seconds = 0, shotRegions = null) {
+  const trackPoints = (Array.isArray(layer.light_track) && layer.light_track.length >= 2)
+    ? layer.light_track
+    : ((Array.isArray(layer.light_track_points) && layer.light_track_points.length >= 2)
+      ? layer.light_track_points
+      : resolveRegionChainPoints(layer.light_regions, shotRegions));
+  if (trackPoints) {
+    const tracked = evaluateLightTrack(trackPoints, shotProgress, seconds);
+    if (tracked) return tracked;
+  }
   const explicitZ = Number.isFinite(Number(layer.anchor_z)) && Number(layer.anchor_z) > 0.05
     ? Number(layer.anchor_z)
     : (maskMode > 0 && Number.isFinite(Number(layer.region_depth_m)) ? Number(layer.region_depth_m) : 0);
@@ -1803,7 +1915,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         if (!is3dEmitter && rawMaskMode > 0 && !maskEntry) continue;
         const intensity = layer.intensity ?? 1;
         const maskRefZ = layer.region_depth_m ?? 0;
-        const anchor = resolveLayerAnchor(layer, rawMaskMode);
+        const anchor = resolveLayerAnchor(layer, rawMaskMode, shotProgress, shotT, shotRegions);
         const lightColor = lightId > 0 ? parseLightColor(layer.color) : null;
         const lightStyle = lightId > 0 ? resolveLayerLightStyle(layer) : null;
         const prev = resolvedLayers.length ? resolvedLayers[resolvedLayers.length - 1] : null;

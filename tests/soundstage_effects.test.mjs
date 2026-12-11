@@ -1758,3 +1758,40 @@ test("emit mode, light_type, indoor/outdoor env_light, and anchor_z round-trip c
   assert.ok(WGSL.includes("isIndoorEnv"));
   assert.ok(WGSL.includes("emitLightZ"));
 });
+
+test("light_track and light_regions evaluate smooth 3D trajectories and round-trip through effects_pass", async () => {
+  const {evaluateLightTrack} = await import("../h3_ui/drama3/page/effects_webgpu.js");
+  const {layersToSets, setsToLayers} = await import("../h3_ui/drama3/page/effects_pass.js");
+
+  // 3-point 3D track: starts at p0, passes near p1 at midpoint, ends at p2, with diopter-linear Z.
+  const pts = [[0.15, 0.30, 2.0], [0.50, 0.50, 4.0], [0.85, 0.30, 8.0]];
+  const start = evaluateLightTrack(pts, 0.0, 0);
+  const mid = evaluateLightTrack(pts, 0.5, 1.5);
+  const end = evaluateLightTrack(pts, 1.0, 3.0);
+  assert.equal(start.u, 0.15);
+  assert.equal(start.z, 2.0);
+  assert.ok(Math.abs(mid.u - 0.5) < 0.02 && Math.abs(mid.v - 0.5) < 0.02, `unexpected midpoint: ${JSON.stringify(mid)}`);
+  assert.ok(mid.z > 2.0 && mid.z < 8.0, `expected intermediate depth at midpoint, got ${mid.z}`);
+  assert.equal(end.u, 0.85);
+  assert.equal(end.z, 8.0);
+
+  // 2D-only track leaves z=0 so the shader samples live metric depth at (u, v) like manual 3D light.
+  const flatMid = evaluateLightTrack([[0.2, 0.4], [0.8, 0.4]], 0.5, 1.0);
+  assert.equal(flatMid.z, 0);
+  assert.ok(Math.abs(flatMid.u - 0.5) < 0.02);
+
+  // Looping preview mode (shotProgress < 0) smoothly oscillates with seconds.
+  const loop0 = evaluateLightTrack([[0.2, 0.4], [0.8, 0.4]], -1, 0);
+  const loop1 = evaluateLightTrack([[0.2, 0.4], [0.8, 0.4]], -1, Math.PI / 0.65);
+  assert.ok(loop0.u < 0.25 && loop1.u > 0.75);
+
+  // Round-trip light_track and light_regions through layersToSets / setsToLayers.
+  const catalog = {light_3d: {kind: "lighting"}};
+  const layers = [
+    {preset: "light_3d", mode: "full_frame", intensity: 0.55, light_type: "spot", light_track: [[0.1, 0.3], [0.5, 0.45], [0.9, 0.3]]},
+    {preset: "light_3d", mode: "full_frame", intensity: 0.6, light_type: "point", light_regions: ["r1", "r2", "r1"]},
+  ];
+  const sets = layersToSets(layers, catalog);
+  assert.equal(sets.length, 2);
+  assert.deepEqual(setsToLayers(sets, catalog), layers);
+});

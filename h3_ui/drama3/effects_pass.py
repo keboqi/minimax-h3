@@ -333,6 +333,21 @@ def layer_payload(project, item, stack):
                 extra["focus_depths_m"] = focus_depths
                 if any(c is not None for c in focus_centers):
                     extra["focus_centers"] = focus_centers
+        raw_light_regions = layer.get("light_regions")
+        if isinstance(raw_light_regions, list) and len(raw_light_regions) >= 2:
+            track_pts = []
+            for rid in raw_light_regions:
+                if rid not in by_id:
+                    continue
+                center = region_center(by_id[rid])
+                if center is None:
+                    continue
+                if rid in depths:
+                    track_pts.append([center[0], center[1], round(float(depths[rid]), 3)])
+                else:
+                    track_pts.append([center[0], center[1]])
+            if len(track_pts) >= 2:
+                extra["light_track_points"] = track_pts
         if boxes:
             x0 = min(b[0] for b in boxes)
             y0 = min(b[1] for b in boxes)
