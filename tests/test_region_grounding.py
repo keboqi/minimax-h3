@@ -56,6 +56,20 @@ class RegionGroundingTests(unittest.TestCase):
         self.assertEqual(second["box"], [0.1, 0.05, 0.4, 0.45])
         self.assertEqual(len(second["include"]), 2)
 
+        # Qwen-style bbox_2d in raw pixel coordinates (> 1000) scales using image_size.
+        qwen_reply = json.dumps({
+            "regions": [{
+                "label": "big window",
+                "prompt": "window",
+                "role": "opening",
+                "bbox_2d": [640, 0, 1280, 360],
+                "include": [[960, 180], [1120, 180]],
+            }]
+        })
+        qwen_props = region_grounding.parse_vlm_grounding_reply(qwen_reply, image_size=(1280, 720))
+        self.assertEqual(qwen_props[0]["box"], [0.5, 0.0, 1.0, 0.5])
+        self.assertEqual(qwen_props[0]["include"], [[0.75, 0.25], [0.875, 0.25]])
+
     def test_ground_regions_vlm_invokes_writer_with_shot_image_and_context(self):
         with TemporaryDirectory() as tmp:
             still = Path(tmp) / "shot.png"

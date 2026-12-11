@@ -407,6 +407,11 @@ def segment_new_regions(
         if prompt_text and prompt_text.isascii():
             text_enc = graph.add("CLIPTextEncode", clip=Graph.out(checkpoint, 1), text=prompt_text)
             t_thresh, t_refine = sam_detection_params(prompt_text)
+            role = str(req.get("role") or "") or classify_region_role(prompt_text)
+            # Lower threshold for VLM-grounded openings (windows/skylights/doors with outdoor views);
+            # _select_best_new_mask uses the VLM box + include/exclude points to filter false positives.
+            if role == "opening" and (req.get("box") or req.get("include")):
+                t_thresh = min(t_thresh, 0.28)
             tmask = graph.add(
                 "SAM3_Detect",
                 model=Graph.out(checkpoint),
@@ -622,6 +627,11 @@ def _add_hybrid_proposal_nodes(graph: Graph, source_node: str, checkpoint: str, 
         if prompt_text and prompt_text.isascii():
             text_enc = graph.add("CLIPTextEncode", clip=Graph.out(checkpoint, 1), text=prompt_text)
             t_thresh, t_refine = sam_detection_params(prompt_text)
+            role = str(req.get("role") or "") or classify_region_role(prompt_text)
+            # Lower threshold for VLM-grounded openings (windows/skylights/doors with outdoor views);
+            # _select_best_new_mask uses the VLM box + include/exclude points to filter false positives.
+            if role == "opening" and (req.get("box") or req.get("include")):
+                t_thresh = min(t_thresh, 0.28)
             tmask = graph.add(
                 "SAM3_Detect",
                 model=Graph.out(checkpoint),

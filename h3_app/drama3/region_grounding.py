@@ -52,8 +52,60 @@ def _norm_text(value: Any, limit: int) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
-def _parse_box(entry: Mapping[str, Any]) -> list[float] | None:
-    """Parse either Gemini native `box_2d` ([ymin, xmin, ymax, xmax] in 0..1000) or normalized `box` ([x0, y0, x1, y1] in 0..1)."""
+def _scale_xy(x: float, y: float, image_size: tuple[int, int] | None = None, *, pixel_mode: bool = False) -> tuple[float, float]:
+    if x <= 1.0 and y <= 1.0 and not pixel_mode:
+        return x, y
+    if (pixel_mode or x > 1000.0 or y > 1000.0) and image_size and image_size[0] > 0 and image_size[1] > 0:
+        return x / float(image_size[0]), y / float(image_size[1])
+    return x / 1000.0, y / 1000.0
+
+
+def _entry_is_pixel_coords(entry: Mapping[str, Any]) -> bool:
+    for key in ("box", "bbox_2d", "box_2d"):
+        raw = entry.get(key)
+        if isinstance(raw, (list, tuple)):
+            for v in raw:
+                try:
+                    if float(v) > 1000.0:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+    for key in ("include", "points", "exclude"):
+        raw = entry.get(key)
+        if isinstance(raw, (list, tuple)):
+            for pt in raw:
+                if isinstance(pt, (list, tuple)):
+                    for v in pt:
+                        try:
+                            if float(v) > 1000.0:
+                                return True
+                        except (TypeError, ValueError):
+                            pass
+    return False
+
+
+def _parse_box(entry: Mapping[str, Any], *, image_size: tuple[int, int] | None = None, pixel_mode: bool = False) -> list[float] | None:
+    """Parse `box`/`bbox_2d` ([x0, y0, x1, y1]) or Gemini `box_2d` ([ymin, xmin, ymax, xmax]) in 0..1, 0..1000, or pixels."""
+    for key in ("box", "bbox_2d"):
+        raw_box = entry.get(key)
+        if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+            try:
+                vals = [float(v) for v in raw_box]
+            except (TypeError, ValueError):
+                vals = []
+            if len(vals) == 4 and all(isfinite(v) for v in vals):
+                if max(vals) <= 1.0 and not pixel_mode:
+                    x0, y0, x1, y1 = vals
+                elif (pixel_mode or max(vals) > 1000.0) and image_size and image_size[0] > 0 and image_size[1] > 0:
+                    w, h = float(image_size[0]), float(image_size[1])
+                    x0, y0, x1, y1 = vals[0] / w, vals[1] / h, vals[2] / w, vals[3] / h
+                else:
+                    x0, y0, x1, y1 = (v / 1000.0 for v in vals)
+                x0, x1 = _clamp01(min(x0, x1)), _clamp01(max(x0, x1))
+                y0, y1 = _clamp01(min(y0, y1)), _clamp01(max(y0, y1))
+                if x1 - x0 >= 0.01 and y1 - y0 >= 0.01:
+                    return [x0, y0, x1, y1]
+
     raw_2d = entry.get("box_2d")
     if isinstance(raw_2d, (list, tuple)) and len(raw_2d) == 4:
         try:
@@ -61,30 +113,27 @@ def _parse_box(entry: Mapping[str, Any]) -> list[float] | None:
         except (TypeError, ValueError):
             vals = []
         if len(vals) == 4 and all(isfinite(v) for v in vals):
-            scale = 1000.0 if max(vals) > 1.0 else 1.0
-            ymin, xmin, ymax, xmax = (v / scale for v in vals)
+            if max(vals) <= 1.0 and not pixel_mode:
+                ymin, xmin, ymax, xmax = vals
+            elif (pixel_mode or max(vals) > 1000.0) and image_size and image_size[0] > 0 and image_size[1] > 0:
+                w, h = float(image_size[0]), float(image_size[1])
+                ymin, xmin, ymax, xmax = vals[0] / h, vals[1] / w, vals[2] / h, vals[3] / w
+            else:
+                ymin, xmin, ymax, xmax = (v / 1000.0 for v in vals)
             x0, x1 = _clamp01(min(xmin, xmax)), _clamp01(max(xmin, xmax))
             y0, y1 = _clamp01(min(ymin, ymax)), _clamp01(max(ymin, ymax))
-            if x1 - x0 >= 0.01 and y1 - y0 >= 0.01:
-                return [x0, y0, x1, y1]
-
-    raw_box = entry.get("box")
-    if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
-        try:
-            vals = [float(v) for v in raw_box]
-        except (TypeError, ValueError):
-            vals = []
-        if len(vals) == 4 and all(isfinite(v) for v in vals):
-            scale = 1000.0 if max(vals) > 1.0 else 1.0
-            x0, y0, x1, y1 = (v / scale for v in vals)
-            x0, x1 = _clamp01(min(x0, x1)), _clamp01(max(x0, x1))
-            y0, y1 = _clamp01(min(y0, y1)), _clamp01(max(y0, y1))
             if x1 - x0 >= 0.01 and y1 - y0 >= 0.01:
                 return [x0, y0, x1, y1]
     return None
 
 
-def _parse_points(raw: Any, *, max_points: int = 8) -> list[list[float]]:
+def _parse_points(
+    raw: Any,
+    *,
+    max_points: int = 8,
+    image_size: tuple[int, int] | None = None,
+    pixel_mode: bool = False,
+) -> list[list[float]]:
     if not isinstance(raw, (list, tuple)):
         return []
     out: list[list[float]] = []
@@ -98,8 +147,7 @@ def _parse_points(raw: Any, *, max_points: int = 8) -> list[list[float]]:
             continue
         if not (isfinite(x) and isfinite(y)):
             continue
-        if x > 1.0 or y > 1.0:
-            x, y = x / 1000.0, y / 1000.0
+        x, y = _scale_xy(x, y, image_size, pixel_mode=pixel_mode)
         pt = (_clamp01(x), _clamp01(y))
         if pt not in seen:
             seen.add(pt)
@@ -134,7 +182,12 @@ def grounding_prompt_path(runtime=None) -> Path:
     return Path(__file__).resolve().parents[2] / "prompts" / "prompt_soundstage_region_grounding.txt"
 
 
-def parse_vlm_grounding_reply(reply: str | Mapping[str, Any], *, max_regions: int = MAX_REGIONS) -> list[dict[str, Any]]:
+def parse_vlm_grounding_reply(
+    reply: str | Mapping[str, Any],
+    *,
+    max_regions: int = MAX_REGIONS,
+    image_size: tuple[int, int] | None = None,
+) -> list[dict[str, Any]]:
     """Parse and normalize a Vision LLM grounding JSON reply into SAM 3.1 region proposals."""
     parsed = reply if isinstance(reply, Mapping) else _reply_json(str(reply or ""))
     if isinstance(parsed, list):
@@ -159,9 +212,10 @@ def parse_vlm_grounding_reply(reply: str | Mapping[str, Any], *, max_regions: in
         if not label:
             continue
 
-        box = _parse_box(entry)
-        include = _parse_points(entry.get("include") or entry.get("points"), max_points=8)
-        exclude = _parse_points(entry.get("exclude"), max_points=8)
+        pixel_mode = _entry_is_pixel_coords(entry)
+        box = _parse_box(entry, image_size=image_size, pixel_mode=pixel_mode)
+        include = _parse_points(entry.get("include") or entry.get("points"), max_points=8, image_size=image_size, pixel_mode=pixel_mode)
+        exclude = _parse_points(entry.get("exclude"), max_points=8, image_size=image_size, pixel_mode=pixel_mode)
         if not include and box is not None:
             include = _points_from_box(box)
         if not prompt and not include:
@@ -297,7 +351,15 @@ def ground_regions_vlm(
         if on_status is not None:
             on_status(msg)
         _sleep_cancellable(wait_s)
-    return parse_vlm_grounding_reply(reply, max_regions=max_regions)
+    image_size = None
+    try:
+        from PIL import Image
+
+        with Image.open(img) as im:
+            image_size = im.size
+    except Exception:
+        image_size = None
+    return parse_vlm_grounding_reply(reply, max_regions=max_regions, image_size=image_size)
 
 
 def verify_region_masks(
