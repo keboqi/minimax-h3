@@ -354,3 +354,145 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
     assert list(fake_input_dir.glob("h3_av_*")) == []  # staged temp files cleaned up
 
 
+def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
+    """End-to-end integration test through install_podcast_page, Runs, _public_run, and all avatar routes."""
+    import time
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from h3_app.config import RuntimeConfig
+    from h3_app.generation.results import GenerationUpdate
+    from h3_app.jobs import JOBS
+    from h3_app.podcast import avatar_creator
+    from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+    from h3_ui.podcast import avatar_routes, page as podcast_page
+
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    ws_dir = tmp_path / "ws"
+    ws_store = WorkspaceStore(tmp_path / "ws_store")
+    comfy_dir = tmp_path / "ComfyUI"
+    (comfy_dir / "input").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("H3_WORKSPACE_DIR", str(ws_dir))
+    monkeypatch.setenv("H3_CPU_ONLY", "0")
+    monkeypatch.setattr(JOBS, "store", ws_store)
+    monkeypatch.setattr(podcast_page, "is_cpu_only", lambda: False)
+    monkeypatch.setattr(avatar_routes, "is_cpu_only", lambda: False)
+    monkeypatch.setattr(avatar_creator.haru_serving, "evict_haru_server", lambda **_kw: None)
+
+    def _fake_ideogram(req, _services, runtime, *, progress=None):
+        for ref_name in req.reference_images:
+            assert not Path(ref_name).is_absolute()
+            assert (runtime.input_dir / ref_name).is_file()
+        if callable(progress):
+            progress((6, 12), desc="Sampling")
+        yield GenerationUpdate(None, "Running Ideogram 4.6 Dev…")
+        if "segmentation map" in req.prompt:
+            yield GenerationUpdate([str(paths["partmap"])], "done")
+        elif "bare bald head" in req.prompt:
+            yield GenerationUpdate([str(paths["bald"])], "done")
+        elif "blinking" in req.prompt:
+            yield GenerationUpdate([str(paths["lids"])], "done")
+        elif "Change ONLY the mouth" in req.prompt:
+            yield GenerationUpdate([str(paths["mouth_open"])], "done")
+        elif "Change ONLY the facial expression" in req.prompt:
+            yield GenerationUpdate([str(paths["smile"])], "done")
+        else:
+            yield GenerationUpdate([str(paths["base"])], "done")
+
+    monkeypatch.setattr(avatar_creator, "generate_ideogram46", _fake_ideogram)
+
+    rt = RuntimeConfig(
+        script_dir=Path.cwd(),
+        comfy_url="http://127.0.0.1:8188",
+        comfy_dir=comfy_dir,
+        models_config=tmp_path / "models.json",
+        outputs_dir=tmp_path / "outputs",
+    )
+    svcs = podcast_page.PodcastPageServices(
+        runtime=lambda: rt,
+        free_gpu=lambda: None,
+        generation_services=lambda: SimpleNamespace(),
+    )
+    app = FastAPI()
+    install_owner_cookie(app, ws_store)
+    podcast_page.install_podcast_page(app, services=svcs)
+    client = TestClient(app)
+
+    # Create project
+    r_proj = client.post("/podcast/api/projects", json={"title": "E2E Avatar Test"})
+    assert r_proj.status_code == 200
+    pid = r_proj.json()["project"]["project_id"]
+
+    # Check creator config
+    r_cfg = client.get("/podcast/api/avatars/create/config")
+    assert r_cfg.status_code == 200
+    assert r_cfg.json()["available"] is True
+    assert "#00B140" in r_cfg.json()["base_system_prompt"]
+
+    def _poll_run(run_id: str) -> dict:
+        for _ in range(80):
+            r = client.get(f"/podcast/api/runs/{run_id}")
+            assert r.status_code == 200
+            run_data = r.json()["run"]
+            if not run_data["active"]:
+                return run_data
+            time.sleep(0.05)
+        raise AssertionError(f"Run {run_id} did not finish in time")
+
+    # Step 1: Generate base portrait (I2I with reference image upload)
+    r_base = client.post(
+        "/podcast/api/avatars/create/base",
+        data={"prompt": "friendly tech host", "style": "anime", "project_id": pid},
+        files={"reference_image": ("ref.png", paths["base"].read_bytes(), "image/png")},
+    )
+    assert r_base.status_code == 200
+    base_done = _poll_run(r_base.json()["run"]["id"])
+    assert base_done["error"] is None, f"Base run failed: {base_done}"
+    assert "result" in base_done and base_done["result"]["draft"]["draft_id"]
+    draft_id = base_done["result"]["draft"]["draft_id"]
+    preview_url = base_done["result"]["preview_url"]
+
+    # Verify draft preview image loads cleanly
+    r_prev = client.get(preview_url)
+    assert r_prev.status_code == 200
+    assert r_prev.content.startswith(b"\x89PNG")
+
+    # Step 2: Auto-generate layers & pack .bcpuppet, bound to host_a
+    r_build = client.post(
+        "/podcast/api/avatars/create/build",
+        json={
+            "draft_id": draft_id,
+            "name": "E2E Host",
+            "expression_preset": "standard",
+            "project_id": pid,
+            "role": "host_a",
+        },
+    )
+    assert r_build.status_code == 200
+    build_done = _poll_run(r_build.json()["run"]["id"])
+    assert build_done["error"] is None, f"Build run failed: {build_done}"
+    res = build_done["result"]
+    aid = res["avatar"]["id"]
+    assert res["project"]["speakers"]["host_a"]["avatar"]["avatar_id"] == aid
+    assert any(a["id"] == aid for a in res["avatars"])
+
+    # Verify thumbnail, model.json, and texture serving
+    r_thumb = client.get(f"/podcast/api/avatars/{aid}/thumb")
+    assert r_thumb.status_code == 200 and r_thumb.content[:4] == b"RIFF"
+
+    r_model = client.get(f"/podcast/api/avatars/{aid}/model.json")
+    assert r_model.status_code == 200
+    model = r_model.json()
+    assert model["format"] == "baocut-puppet"
+    expr_ids = {e["id"] for e in model["expressions"]}
+    assert expr_ids == {"smile", "surprised"}
+
+    r_tex = client.get(f"/podcast/api/avatars/{aid}/tex/textures/face.png")
+    assert r_tex.status_code == 200 and r_tex.content.startswith(b"\x89PNG")
+
+    # Ensure no leaked temp files in ComfyUI/input
+    assert list((comfy_dir / "input").glob("h3_av_*")) == []
+
+
+
