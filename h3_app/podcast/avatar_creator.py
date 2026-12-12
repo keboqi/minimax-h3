@@ -954,13 +954,20 @@ def slice_and_pack_bcpuppet(
         # Open eye sclera + lashes (fill iris area with sclera median color so iris can move freely!)
         scl_m = sclera_m & side_mask
         ir_m = iris_m & side_mask
+        # Fill bright white catchlight holes inside the iris so catchlights move with the iris
+        try:
+            from scipy import ndimage
+
+            ir_m = ndimage.binary_fill_holes(ir_m) & (~lashes_m)
+        except Exception:
+            pass
         scl_color = np.median(base_rgb[scl_m], axis=0).astype(np.uint8) if np.any(scl_m) else np.array([248, 248, 250], dtype=np.uint8)
         eye_base_rgb = base_rgb.copy()
         if np.any(ir_m):
             eye_base_rgb[ir_m] = scl_color
         eye_a = _feather_mask(_dilate_mask(e_m, 5), 2)
         mask_tex = f"textures/eye_{side}_mask.png"
-        scl_opening = _feather_mask(scl_m | ir_m, 1)
+        scl_opening = _feather_mask((scl_m | ir_m) & (~lashes_m), 1)
         textures[mask_tex] = _crop_rgba_png(np.full_like(base_rgb, 255), scl_opening, e_box)
         _add_layer(
             f"eye_{side}",

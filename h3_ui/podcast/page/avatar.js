@@ -565,17 +565,17 @@ window.H3PodcastAvatar = (() => {
       const chest = anchors.chest || { cx: cw * 0.5, cy: ch * 0.72, rx: cw * 0.25, ry: ch * 0.14 };
       const isChibi = (model.profile?.id || "").includes("chibi");
 
-      // Portrait bust framing: fit head + mouth + shoulders cleanly inside any aspect-ratio slot.
+      // Portrait bust framing: fit [topY..cropBottom] cleanly inside any aspect-ratio slot with zero cropping.
       const topY = Math.max(0, Number(anchors.top_y || 0));
+      const bottomY = Math.min(ch, Math.max(topY + 1, Number(anchors.bottom_y || ch)));
       const cropBottom = isChibi
-        ? ch
-        : Math.min(ch, Math.max(neckY + head.ry * 1.95, ch * 0.72));
+        ? bottomY
+        : Math.min(bottomY, Math.max(neckY + head.ry * 1.95, ch * 0.72));
       const viewH = Math.max(1, cropBottom - topY);
-      const baseScale = Math.min((w * 0.94) / cw, (h * 0.96) / viewH) * this.scale;
+      const baseScale = Math.min((w * 0.94) / cw, (h * 0.94) / viewH) * this.scale;
       const drawW = cw * baseScale;
-      // Anchor bust cleanly to the bottom edge with ~4% headroom above top_y.
       const topPad = isChibi
-        ? (h - ch * baseScale) * 0.5
+        ? (h - viewH * baseScale) * 0.5 - topY * baseScale
         : (h - cropBottom * baseScale);
 
       const p = rigState.params;
@@ -670,10 +670,13 @@ window.H3PodcastAvatar = (() => {
         if (group === "hair_back" || group === "hair_side" || group === "hair_front") {
           const img = textures.get(layer.texture);
           if (!img) continue;
-          drawHeadTransformed(depth, () => {
-            const swayFactor = group === "hair_back" ? 1.5 : (group === "hair_side" ? 1.15 : 0.75);
+          // Keep front_hair locked cleanly to the skull/hairline so it never detaches and exposes scalp;
+          // only hanging back/side hair locks sway gently.
+          const effDepth = group === "hair_front" ? Math.min(depth, 0.03) : depth;
+          drawHeadTransformed(effDepth, () => {
+            const swayFactor = group === "hair_back" ? 0.35 : (group === "hair_side" ? 0.2 : 0.0);
             const sx = -hairLagX * swayFactor;
-            const sy = hairLagY * swayFactor * 0.6;
+            const sy = hairLagY * swayFactor * 0.5;
             ctx.drawImage(img, layer.x + sx, layer.y + sy, layer.w, layer.h);
           });
           continue;
