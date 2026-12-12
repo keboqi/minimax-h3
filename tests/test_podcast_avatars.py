@@ -393,7 +393,11 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(avatar_routes, "is_cpu_only", lambda: False)
     monkeypatch.setattr(avatar_creator.haru_serving, "evict_haru_server", lambda **_kw: None)
 
+    from h3_app.catalog import QWEN_EDIT_SIZE_MANUAL
+    from h3_app.generation.ideogram46 import validate_ideogram46
+
     def _fake_ideogram(req, _services, runtime, *, progress=None):
+        validate_ideogram46(req)  # Run REAL production validator on every Ideogram46Request!
         for ref_name in req.reference_images:
             assert not Path(ref_name).is_absolute()
             assert (runtime.input_dir / ref_name).is_file()
@@ -412,8 +416,8 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
         elif "Change ONLY the facial expression" in req.prompt:
             yield GenerationUpdate([str(paths["smile"])], "done")
         else:
-            # Base portrait in I2I mode MUST use Manual size to respect target 1024x1536 aspect ratio!
-            assert req.edit_size == "Manual"
+            # Base portrait in I2I mode MUST use QWEN_EDIT_SIZE_MANUAL to respect target 1024x1536 aspect ratio!
+            assert req.edit_size == QWEN_EDIT_SIZE_MANUAL
             yield GenerationUpdate([str(paths["base"])], "done")
 
     monkeypatch.setattr(avatar_creator, "generate_ideogram46", _fake_ideogram)

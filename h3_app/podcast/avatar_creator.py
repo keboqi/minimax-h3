@@ -14,6 +14,7 @@ import zipfile
 import numpy as np
 from PIL import Image
 
+from h3_app.catalog import QWEN_EDIT_SIZE_MANUAL
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.generation.ideogram46 import generate_ideogram46
@@ -248,7 +249,7 @@ def _run_ideogram_edit(
             reference_images=tuple(staged_names),
             width=width,
             height=height,
-            edit_size="Manual" if (force_manual_size or not staged_names) else "Match first image size",
+            edit_size=QWEN_EDIT_SIZE_MANUAL if (force_manual_size or not staged_names) else "Match first image size",
             seed=seed,
             steps=steps,
             magic_prompt=False,
