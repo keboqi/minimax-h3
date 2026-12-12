@@ -412,7 +412,7 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
             yield GenerationUpdate([str(paths["bald"])], "done")
         elif "blink" in req.prompt:
             yield GenerationUpdate([str(paths["lids"])], "done")
-        elif "Change ONLY the mouth" in req.prompt:
+        elif "Edit ONLY the mouth" in req.prompt:
             yield GenerationUpdate([str(paths["mouth_open"])], "done")
         elif "Change ONLY the facial expression" in req.prompt:
             yield GenerationUpdate([str(paths["smile"])], "done")

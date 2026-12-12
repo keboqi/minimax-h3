@@ -278,20 +278,21 @@ LIDS_PROMPT = (
 
 MOUTH_PROMPTS: dict[str, str] = {
     "half": (
-        "barely open, as in 'ee' or 's': the lips parted by a narrow gap showing a thin strip of upper teeth; "
-        "about as wide as the original closed mouth, with the opening about one fifth as tall as it is wide"
+        "a clearly visible relaxed half-open speaking mouth (lips parted into a neat oval gap showing upper teeth and dark interior, "
+        "about 1.1x as wide as the original closed mouth and about 0.4x as tall as it is wide, clearly readable while speaking)"
     ),
     "open": (
-        "open in a relaxed 'ah': dark interior with subtle upper teeth and tongue showing; "
-        "about as wide as the original closed mouth and about half as tall as it is wide"
+        "a clearly open expressive 'ah' speaking mouth (tall rounded oval showing upper teeth, tongue, and dark interior, "
+        "about 1.25x as wide as the original closed mouth and about 0.85x as tall as it is wide—clearly larger and more open than half-open, "
+        "without reaching the chin or altering the face shape)"
     ),
     "round": (
-        "lips rounded into a small oval, as in 'oh': about two thirds as wide as the original closed mouth "
-        "and about as tall as it is wide, dark inside"
+        "a clearly readable rounded 'oh / oo' vowel mouth (pursed circular-oval opening with dark interior, "
+        "about 0.85x as wide as the original closed mouth and slightly taller than it is wide)"
     ),
     "wide": (
-        "upper teeth resting lightly on the lower lip, as in 'f' or 'v': about as wide as the original closed mouth, "
-        "with subtle upper teeth showing above the lower lip"
+        "a clearly visible horizontally wider 'ee / eh' vowel speaking mouth (corners drawn gently outward to about 1.3x the original closed mouth width, "
+        "about 0.35x as tall as it is wide, showing upper teeth and dark interior without stretching across the cheeks)"
     ),
 }
 
@@ -358,11 +359,11 @@ def build_base_portrait_prompt(
 
 def _mouth_edit_prompt(desc: str) -> str:
     return (
-        "Edit the attached character image. Change ONLY the mouth. Keep everything else pixel-identical: "
-        "same head position and size, same eyes, eyebrows, nose, chin, hair, headwear, clothes, colours, shading, outlines, and solid #00B140 green background. "
-        "Do not move, zoom, crop, or redraw anything outside the small mouth area. "
-        "Keep the mouth compact, subtle, and strictly proportional to the character's original small closed mouth—never exaggerated or oversized. "
-        f"New mouth: {desc}. Match the exact drawing style, line weight, and shading of the face."
+        "Edit ONLY the mouth inside the attached character image. "
+        "Do NOT alter, move, reshape, or re-shade the face, cheeks, chin, jawline, nose, eyes, eyebrows, hair, headwear, clothes, "
+        "skin colour, outlines, lighting, or solid #00B140 green background—every pixel outside the mouth itself must stay 100% pixel-identical. "
+        "Keep the mouth centered on the exact same spot as the original closed mouth. "
+        f"New mouth: {desc}. Match the exact drawing style, line weight, and shading of the original."
     )
 
 
