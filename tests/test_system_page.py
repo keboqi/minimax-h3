@@ -987,6 +987,106 @@ class SystemPageTests(unittest.TestCase):
             image_after = self.ok(client.get("/image/api/boot"))
             self.assertTrue(image_after["state"]["api_availability"]["nano_banana"])
 
+    # 12. Jobs tab & API inside System ----------------------------------------
+    def test_jobs_api_lists_outputs_recovery_and_cancel(self):
+        html = self.client.get("/system/").text
+        for token in ('data-tab="jobs"', 'id="panel-jobs"', "jobs-tbody", "jobs-recovery-key"):
+            self.assertIn(token, html)
+
+        initial = self.ok(self.client.get(f"{API}/jobs"))
+        self.assertEqual(initial["counts"]["total"], 0)
+        self.assertEqual(initial["jobs"], [])
+
+        out_file = self.root / "sample_output.txt"
+        out_file.write_text("hello output", encoding="utf-8")
+        job = JOBS.accept(self.owner, "h3-video", ["prompt"], key="sys-job-1")
+        job.outputs.append(str(out_file))
+        job.persist()
+
+        listed = self.ok(self.client.get(f"{API}/jobs"))
+        self.assertEqual(listed["counts"]["queued"], 1)
+        self.assertEqual(listed["counts"]["total"], 1)
+        entry = listed["jobs"][0]
+        self.assertEqual(entry["id"], job.id)
+        self.assertEqual(entry["family"], "h3-video")
+        self.assertTrue(entry["can_cancel"])
+        self.assertEqual(len(entry["outputs"]), 1)
+
+        dl = self.client.get(entry["outputs"][0]["url"])
+        self.assertEqual(dl.status_code, 200)
+        self.assertEqual(dl.text, "hello output")
+
+        key_resp = self.ok(self.client.get(f"{API}/jobs/recovery-key"))
+        self.assertTrue(key_resp["recovery_key"])
+
+        cancelled = self.ok(self.client.post(f"{API}/jobs/{job.id}/cancel", json={}))
+        self.assertEqual(cancelled["counts"]["cancelled"], 1)
+        self.assertEqual(cancelled["counts"]["queued"], 0)
+
+    # 13. Merged Workshop Models catalog inside System ------------------------
+    def test_managed_workshop_models_review_remove_and_download(self):
+        import h3_workshop
+
+        volume = Mock()
+        manager = h3_workshop.ModelManager(self.root / "vol", volume)
+        fixture_path = manager._path("turbo_lora")
+        fixture_path.parent.mkdir(parents=True, exist_ok=True)
+        fixture_path.write_bytes(b"fixture-bytes")
+
+        services = SystemPageServices(
+            backend_status=lambda: self.backend_text,
+            unload_all_models=self.unloaded,
+            store=self.store,
+            runtime_config=lambda: self.runtime,
+            index=lambda: self.index,
+            model_specs=self.specs,
+            models_root=lambda: manager.root,
+            model_manager=manager,
+            model_groups=h3_workshop.catalog_groups(),
+            model_presets=h3_workshop.model_presets(),
+        )
+        pages = SystemPageState(services)
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        install_system_page(app, pages=pages)
+        client = TestClient(app)
+
+        inv = self.ok(client.get(f"{API}/models?refresh=1"))
+        self.assertTrue(inv["managed"])
+        self.assertEqual(inv["incomplete_count"], 1)
+        self.assertIn("MiniMax H3 defaults", inv["presets"])
+        by_key = {item["key"]: item for item in inv["items"]}
+        self.assertEqual(by_key["turbo_lora"]["state"], "Unverified / incomplete")
+        self.assertTrue(by_key["turbo_lora"]["present"])
+
+        # Removing without a review token fails in managed mode.
+        bad = client.post(f"{API}/models/remove", json={"keys": ["turbo_lora"]})
+        self.assertEqual(bad.status_code, 400)
+
+        # Review + confirm removal succeeds and deletes the file.
+        review = self.ok(client.post(f"{API}/models/review", json={"keys": ["turbo_lora"]}))
+        self.assertIn(fixture_path.name, review["review"])
+        removed = self.ok(
+            client.post(f"{API}/models/remove", json={"keys": ["turbo_lora"], "token": review["token"]})
+        )
+        self.assertIn("Removed 1", removed["outcome"]["message"])
+        self.assertFalse(fixture_path.exists())
+        self.assertEqual(removed["models"]["incomplete_count"], 0)
+
+        # Download runs asynchronously and reports failures cleanly.
+        with patch("h3_workshop.sync_models", side_effect=RuntimeError("offline")):
+            self.ok(client.post(f"{API}/models/download", json={"keys": ["turbo_lora"]}))
+            deadline = time.monotonic() + 5.0
+            run = None
+            while time.monotonic() < deadline:
+                run = self.ok(client.get(f"{API}/run"))["runs"]["models"]
+                if run and not run["active"]:
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(run)
+            self.assertFalse(run["active"])
+            self.assertEqual(run["failed"], ["turbo_lora"])
+            self.assertIn("offline", run["message"])
 
 
 if __name__ == "__main__":

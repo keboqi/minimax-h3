@@ -76,6 +76,7 @@
   <div class="tabs-bar">
     <div class="seg tabs-seg" role="tablist" aria-label="System sections" id="section-tabs">
       <button type="button" role="tab" data-tab="runtime" aria-selected="true">Runtime &amp; Serving</button>
+      <button type="button" role="tab" data-tab="jobs" aria-selected="false">Jobs <span class="count mono" id="tab-jobs-count" hidden></span></button>
       <button type="button" role="tab" data-tab="projects" aria-selected="false">Projects <span class="count mono" id="tab-projects-count" hidden></span></button>
       <button type="button" role="tab" data-tab="models" aria-selected="false">Models &amp; Engines <span class="count mono" id="tab-models-count" hidden></span></button>
       <button type="button" role="tab" data-tab="maintenance" aria-selected="false">Maintenance</button>
@@ -368,7 +369,166 @@
     </section>
   </section>
 
-  <!-- TAB 2: Projects & Transfer -->
+  <!-- TAB 2: Jobs -->
+  <section id="panel-jobs" role="tabpanel" class="tab-panel" hidden>
+    <dl class="metrics" aria-label="Job counts">
+      <div class="metric">
+        <dt>Queued</dt>
+        <dd class="mono" id="jobs-count-queued">0</dd>
+      </div>
+      <div class="metric">
+        <dt>Active</dt>
+        <dd class="mono ink" id="jobs-count-active">0</dd>
+      </div>
+      <div class="metric">
+        <dt>Completed</dt>
+        <dd class="mono" id="jobs-count-completed">0</dd>
+      </div>
+      <div class="metric">
+        <dt>Needs attention</dt>
+        <dd class="mono" id="jobs-count-attention">0</dd>
+      </div>
+    </dl>
+
+    <div class="split">
+      <section class="panel main-col" aria-labelledby="jobs-history-heading">
+        <div class="panel-head">
+          <div class="panel-head-col">
+            <h2 id="jobs-history-heading">Request history</h2>
+            <p class="muted small">Track requests, download outputs, and recover unfinished work. Updates every 2 seconds while this tab is open.</p>
+          </div>
+          <div class="row tight">
+            <select class="field" id="jobs-filter" aria-label="Filter jobs by status">
+              <option value="all">All jobs</option>
+              <option value="queued">Queued</option>
+              <option value="active">Active</option>
+              <option value="completed">Completed</option>
+              <option value="needs_attention">Needs attention</option>
+              <option value="cancelled">Cancelled</option>
+            </select>
+            <button type="button" class="btn primary compact" id="jobs-refresh">Refresh jobs</button>
+          </div>
+        </div>
+
+        <div id="jobs-load" role="status"></div>
+        <div id="jobs-content" class="stack-10" hidden>
+          <div class="table-wrap" id="jobs-table-wrap" role="region" aria-label="Request history" tabindex="0">
+            <table aria-label="Jobs for this browser owner">
+              <thead>
+                <tr>
+                  <th scope="col">Request / engine</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Current stage</th>
+                  <th scope="col">Elapsed</th>
+                  <th scope="col">Outputs</th>
+                </tr>
+              </thead>
+              <tbody id="jobs-tbody"></tbody>
+            </table>
+          </div>
+          <div class="empty-box muted" id="jobs-empty" hidden>
+            <strong id="jobs-empty-title">No jobs yet</strong>
+            <p class="small" id="jobs-empty-sub">Start a request in Create. Its progress and outputs will appear here.</p>
+          </div>
+        </div>
+      </section>
+
+      <aside class="panel aside-col" aria-label="Job details">
+        <h2>Job details</h2>
+        <div class="empty-box muted" id="jobs-detail-empty">
+          <strong>Select a job</strong>
+          <p class="small">Review progress, outputs, and retry options.</p>
+        </div>
+        <div id="jobs-detail-content" class="stack-10" hidden>
+          <div class="row between">
+            <div class="row tight">
+              <span class="pill" id="jobs-detail-state"></span>
+              <code class="mono" id="jobs-detail-id"></code>
+            </div>
+            <span class="small muted" id="jobs-detail-family"></span>
+          </div>
+          <p class="small" id="jobs-detail-stage" role="status"></p>
+
+          <div id="jobs-outputs-wrap" class="stack-4" hidden>
+            <span class="eyebrow">Retained outputs</span>
+            <ul class="jobs-outputs-list" id="jobs-outputs-list"></ul>
+          </div>
+
+          <div class="row tight">
+            <button type="button" class="btn danger compact" id="jobs-cancel-btn" disabled>Cancel selected job</button>
+          </div>
+
+          <details class="disclosure" id="jobs-retry-details">
+            <summary>Retry &amp; recovery</summary>
+            <div class="disclosure-body stack-10">
+              <p class="small muted">Retry failed variants with their recorded seeds, or finish a retained source without repeating generation.</p>
+              <div class="stack-8">
+                <span class="label-strong small">Failed variants to retry</span>
+                <div class="stack-4" id="jobs-failed-variants"></div>
+                <div>
+                  <button type="button" class="btn primary compact" id="jobs-retry-btn" disabled>Retry failed variants</button>
+                </div>
+              </div>
+              <div class="stack-8">
+                <label class="stack small muted">
+                  <span class="label-strong">Retained H3 source variant</span>
+                  <select class="field" id="jobs-finishing-variant"></select>
+                </label>
+                <div>
+                  <button type="button" class="btn compact" id="jobs-finishing-btn" disabled>Retry finishing only</button>
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <details class="disclosure" id="jobs-ledger-details">
+            <summary>Recorded execution and seeds</summary>
+            <div class="disclosure-body">
+              <pre class="jobs-ledger mono small" id="jobs-ledger-pre"></pre>
+            </div>
+          </details>
+
+          <div id="jobs-action-status" class="callout soft small" role="status" hidden></div>
+        </div>
+      </aside>
+    </div>
+
+    <section class="panel" aria-label="Browser ownership and recovery">
+      <details class="disclosure">
+        <summary>Browser ownership and recovery</summary>
+        <div class="disclosure-body stack-10">
+          <p class="small muted">Technical job history survives server restarts. Unsaved prompts and uploaded input copies expire after 30 minutes or a restart. This browser's signed ownership cookie expires after 30 days. Recovery never automatically repeats inference. Keep a recovery key to reopen jobs after losing browser cookies. The key grants access to your job history; keep it private.</p>
+          <div class="auth-grid">
+            <div class="stack-8">
+              <label class="stack small muted">
+                <span class="label-strong">Browser recovery key</span>
+                <input type="password" class="field mono" id="jobs-recovery-key" readonly placeholder="Click below to reveal">
+              </label>
+              <div class="row tight">
+                <button type="button" class="btn compact" id="jobs-show-key">Show my recovery key</button>
+                <button type="button" class="btn compact" id="jobs-toggle-key" hidden>Reveal</button>
+              </div>
+            </div>
+            <form id="jobs-restore-form" class="stack-8" autocomplete="off">
+              <label class="stack small muted">
+                <span class="label-strong">Restore browser recovery key</span>
+                <input type="password" class="field mono" id="jobs-recovery-input" placeholder="Paste recovery key…" autocomplete="new-password">
+              </label>
+              <div>
+                <button type="submit" class="btn compact" id="jobs-restore-owner">Restore owner and reload</button>
+              </div>
+            </form>
+          </div>
+          <div class="row tight">
+            <button type="button" class="btn compact" id="jobs-reconcile">Reconnect to backend history</button>
+          </div>
+          <div id="jobs-recovery-status" class="callout soft small" role="status" hidden></div>
+        </div>
+      </details>
+    </section>
+  </section>
+
+  <!-- TAB 3: Projects & Transfer -->
   <section id="panel-projects" role="tabpanel" class="tab-panel" hidden>
 
     <!-- VIEW: manage local projects + connect -->
@@ -687,25 +847,52 @@
     </div>
   </section>
 
-  <!-- TAB 3: Models & Engines -->
+  <!-- TAB 4: Models & Engines -->
   <section id="panel-models" role="tabpanel" class="tab-panel" hidden>
     <section class="panel">
       <div class="panel-head">
         <div>
           <div class="row tight">
-            <h2>Model readiness</h2>
+            <h2 id="models-heading">Model readiness</h2>
             <span class="pill mono" id="models-summary-pill"></span>
           </div>
-          <p class="muted small">Check which registered model files are already local, or remove downloaded models to free space. Removed files download again when used (cached 30s).</p>
+          <p class="muted small" id="models-subtitle">Check which registered model files are already local, or remove downloaded models to free space. Removed files download again when used (cached 30s).</p>
         </div>
         <div class="row tight">
+          <button type="button" class="btn" id="models-measure" hidden disabled>Measure folder sizes</button>
           <button type="button" class="btn danger" id="models-clear-all" disabled>Clear downloaded models</button>
           <button type="button" class="btn" id="models-refresh">Refresh local model presence</button>
         </div>
       </div>
 
+      <div id="models-workshop-note" class="callout soft small" hidden>
+        Stop GPU endpoints before changing the shared volume. Restart them afterward to load changes. For gated models, accept the Hugging Face terms and set <code>HF_TOKEN</code> in your Modal Secret.
+      </div>
+
       <div id="models-load" role="status"></div>
+      <div id="models-op-status" class="callout soft stack-4 small" role="status" hidden>
+        <div class="row between">
+          <strong id="models-op-title"></strong>
+          <span class="mono small" id="models-op-pct" hidden></span>
+        </div>
+        <div class="bar-track" id="models-op-bar" aria-hidden="true" hidden><div class="bar-fill" id="models-op-fill"></div></div>
+        <pre class="models-review-pre mono small" id="models-op-detail" hidden></pre>
+      </div>
+
       <div id="models-content" class="stack-10" hidden>
+        <div class="filter-bar" id="models-presets-bar" hidden>
+          <select class="field" id="models-preset" aria-label="Model preset">
+            <option value="">Choose a preset…</option>
+          </select>
+          <button type="button" class="btn compact" id="models-add-preset" disabled>Add preset</button>
+          <button type="button" class="btn compact danger" id="models-retry-failed" hidden>Select failed items</button>
+          <label class="row tight small muted" style="cursor:pointer;">
+            <input type="checkbox" id="models-selected-only">
+            <span>Selected only</span>
+          </label>
+          <button type="button" class="btn compact" id="models-reset-filters">Reset filters</button>
+        </div>
+
         <div class="filter-bar">
           <div class="seg" role="group" aria-label="Filter by presence" id="models-presence-filters"></div>
           <select class="field" id="models-family" aria-label="Filter by model family"></select>
@@ -714,8 +901,13 @@
         </div>
 
         <div class="select-hint" id="models-select-hint">
-          <span>Select downloaded models to remove them and free disk space.</span>
-          <button type="button" class="btn compact" id="models-select-local">Select shown local</button>
+          <span id="models-select-hint-text">Select downloaded models to remove them and free disk space.</span>
+          <div class="row tight">
+            <button type="button" class="btn compact" id="models-select-local">Select shown local</button>
+            <button type="button" class="btn compact" id="models-select-installed" hidden>Select installed</button>
+            <button type="button" class="btn compact" id="models-select-missing" hidden>Select missing</button>
+            <button type="button" class="btn compact" id="models-select-incomplete" hidden>Select incomplete</button>
+          </div>
         </div>
         <div class="selection-bar" id="models-selection-bar" role="region" aria-label="Model selection actions" hidden>
           <div class="selection-count">
@@ -724,16 +916,20 @@
             <button type="button" class="link-btn" id="models-clear-selection">Clear</button>
           </div>
           <div class="row tight">
+            <button type="button" class="btn compact on-ink solid" id="models-download-selected" hidden>Download / update selected</button>
             <button type="button" class="btn compact on-ink solid" id="models-remove-selected">Remove selected</button>
           </div>
         </div>
 
-        <div class="callout fail row between" id="models-confirm" role="alert" hidden>
-          <span class="small" id="models-confirm-text"></span>
-          <div class="row tight">
-            <button type="button" class="btn compact" id="models-confirm-cancel">Cancel</button>
-            <button type="button" class="btn compact solid-danger" id="models-confirm-go">Remove</button>
+        <div class="callout fail stack-8" id="models-confirm" role="alert" hidden>
+          <div class="row between" style="flex-wrap:wrap;gap:8px;">
+            <span class="small" id="models-confirm-text"></span>
+            <div class="row tight">
+              <button type="button" class="btn compact" id="models-confirm-cancel">Cancel</button>
+              <button type="button" class="btn compact solid-danger" id="models-confirm-go">Remove</button>
+            </div>
           </div>
+          <pre class="models-review-pre mono small" id="models-confirm-detail" hidden></pre>
         </div>
 
         <div class="table-wrap" role="region" aria-label="Local model file presence" tabindex="0">
@@ -752,6 +948,7 @@
             <tbody id="models-tbody"></tbody>
           </table>
         </div>
+        <div class="empty-box muted" id="models-empty" hidden>No matching models. Change your search or reset filters.</div>
       </div>
     </section>
 

@@ -11,14 +11,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+import threading
 from threading import RLock
 import time
 from typing import Any, Callable, Mapping, Sequence
+import uuid
 
 from fastapi import Body, FastAPI, Request
 
 import h3_models
 from h3_app.capabilities import ENGINES
+from h3_app.jobs import JOBS, JobCancelled
 from h3_app.drama3.serving.config import (
     BACKEND_CHOICES,
     BACKEND_COMFYUI,
@@ -56,8 +59,9 @@ from h3_app.project_transfer.remote import (
     push_remote_projects,
 )
 
+from ..job_admission import execute_accepted
 from ..page_fields import plain
-from ..page_routes import install_static_page, owner_of
+from ..page_routes import file_response, install_static_page, not_found, owner_of, session_of
 from ..page_runs import Run, Runs, guarded
 
 STATIC = Path(__file__).with_name("page")
@@ -65,11 +69,12 @@ STATIC_TYPES = {"app.js": "application/javascript", "app.css": "text/css"}
 ROUTE = "/system"
 API = f"{ROUTE}/api"
 
-UNLOAD, SCAN, IMPORT = "unload", "scan", "import"
+UNLOAD, SCAN, IMPORT, MODELS_OP = "unload", "scan", "import", "models"
 BUSY = {
     UNLOAD: "A VRAM release is already running.",
     SCAN: "A historical media scan is already running.",
     IMPORT: "A project import is already running.",
+    MODELS_OP: "A model download is already running.",
 }
 MODEL_CACHE_TTL = 30.0
 _TASK_DISPLAY = {"TTS": "Soundstage", "Dub": "Dubbing"}
@@ -343,11 +348,16 @@ class SystemPageServices:
     model_specs: Mapping[str, Any] = ()  # type: ignore[assignment]
     models_root: Callable[[], Path] = lambda: Path("models")
     on_changed: Callable[[], None] | None = None
+    api_get: Callable[..., Any] | None = None
+    api_post: Callable[..., Any] | None = None
+    model_manager: Any = None
+    model_groups: Mapping[str, Sequence[str]] | None = None
+    model_presets: Mapping[str, Sequence[str]] | None = None
 
 
 @dataclass
 class SystemRun(Run):
-    """Long System operation (unload, scan, project import) exposed to polling."""
+    """Long System operation (unload, scan, project import, model download) exposed to polling."""
 
     results: list[dict[str, Any]] | None = None
     backend: dict[str, Any] | None = None
@@ -356,6 +366,7 @@ class SystemRun(Run):
     url: str | None = None
     progress: float | None = None
     items: list[dict[str, Any]] | None = None
+    failed: list[str] | None = None
     cancel: TransferCancelToken | None = field(default=None, repr=False, compare=False)
 
     def public(self, scene_id=None) -> dict[str, Any]:
@@ -369,6 +380,7 @@ class SystemRun(Run):
             "url": self.url,
             "progress": self.progress,
             "items": items_snapshot,
+            "failed": list(self.failed) if self.failed is not None else None,
         }
 
 
@@ -384,6 +396,9 @@ class SystemPageState:
         store,
         index: Callable[[], Any] | None,
         model_specs: Mapping[str, Any],
+        model_manager: Any = None,
+        model_groups: Mapping[str, Sequence[str]] | None = None,
+        model_presets: Mapping[str, Sequence[str]] | None = None,
         on_changed: Callable[[], None] | None = None,
     ) -> SystemPageState:
         runtime_fn = getattr(services.engine_deps, "runtime_config", None)
@@ -400,6 +415,11 @@ class SystemPageState:
                 model_specs=model_specs,
                 models_root=lambda: catalog.COMFY_DIR / "models",
                 on_changed=on_changed,
+                api_get=getattr(services, "api_get", None),
+                api_post=getattr(services, "api_post", None),
+                model_manager=model_manager,
+                model_groups=model_groups,
+                model_presets=model_presets,
             )
         )
 
@@ -408,6 +428,8 @@ class SystemPageState:
         self.lock = RLock()
         self._models_cache: dict[str, Any] | None = None
         self._models_checked_at = 0.0
+        self._model_review: tuple[str, Any] | None = None
+        self._managed_meta_cache: dict[str, Any] | None = None
 
     def backend(self) -> dict[str, Any]:
         return parse_backend_status(self.services.backend_status())
@@ -565,15 +587,121 @@ class SystemPageState:
             return Path(runtime.models_config).parent / "h3_model_manifest.json"
         return Path(self.services.models_root()).parent / "h3_model_manifest.json"
 
-    def models_inventory(self, *, refresh: bool = False) -> dict[str, Any]:
+    def _managed_catalog_meta(self) -> dict[str, Any]:
+        if self._managed_meta_cache is not None:
+            return self._managed_meta_cache
+        manager = self.services.model_manager
+        groups = dict(self.services.model_groups or {})
+        presets = {str(name): list(keys) for name, keys in dict(self.services.model_presets or {}).items()}
+        families = {key: family for family, keys in groups.items() for key in keys}
+        aliases: dict[Any, list[str]] = {}
+        for key in families:
+            aliases.setdefault(manager.identity(key), []).append(key)
+        canonical = {key: keys[0] for keys in aliases.values() for key in keys}
+        uses: dict[str, list[str]] = {key: [] for key in canonical.values()}
+        for name, keys in presets.items():
+            for key in manager._keys(keys):
+                cid = canonical.get(key, key)
+                uses.setdefault(cid, []).append(name)
+        ordered_families = list(dict.fromkeys(families.values()))
+        self._managed_meta_cache = {
+            "families": families,
+            "canonical": canonical,
+            "uses": uses,
+            "presets": presets,
+            "ordered_families": ordered_families,
+        }
+        return self._managed_meta_cache
+
+    def _build_managed_inventory(self, rows: Sequence[Sequence[Any]]) -> dict[str, Any]:
+        meta = self._managed_catalog_meta()
+        items: list[dict[str, Any]] = []
+        seen_families: set[str] = set()
+        seen_canonical_bytes: set[str] = set()
+        installed_count = 0
+        missing_count = 0
+        incomplete_count = 0
+        unavailable_count = 0
+        total_bytes = 0
+        has_unmeasured = False
+        for row in rows:
+            key, folder, name, state, size, repo = row
+            path = "/".join(part for part in (str(folder or ""), str(name or "")) if part)
+            family = meta["families"].get(key) or model_family(key)
+            seen_families.add(family)
+            canonical_id = meta["canonical"].get(key, key)
+            uses = meta["uses"].get(canonical_id, [])
+            is_installed = state == "Installed"
+            is_incomplete = state == "Unverified / incomplete"
+            is_missing = state == "Missing"
+            is_unavailable = state == "Unavailable"
+            present = is_installed or is_incomplete
+            if is_installed:
+                installed_count += 1
+            elif is_incomplete:
+                incomplete_count += 1
+            elif is_missing:
+                missing_count += 1
+            else:
+                unavailable_count += 1
+            if present:
+                if size is None:
+                    has_unmeasured = True
+                elif canonical_id not in seen_canonical_bytes:
+                    seen_canonical_bytes.add(canonical_id)
+                    total_bytes += int(size)
+            items.append(
+                {
+                    "key": key,
+                    "canonical_id": canonical_id,
+                    "family": family,
+                    "folder": str(folder or ""),
+                    "file": str(name or ""),
+                    "path": path,
+                    "repo": str(repo or ""),
+                    "state": str(state),
+                    "present": present,
+                    "installed": is_installed,
+                    "size_bytes": None if size is None else int(size),
+                    "uses": list(uses),
+                }
+            )
+        ordered_families = [f for f in meta["ordered_families"] if f in seen_families] + sorted(
+            seen_families - set(meta["ordered_families"])
+        )
+        return {
+            "managed": True,
+            "items": items,
+            "present_count": installed_count,
+            "missing_count": missing_count,
+            "incomplete_count": incomplete_count,
+            "unavailable_count": unavailable_count,
+            "total_count": len(items),
+            "total_bytes": total_bytes,
+            "has_unmeasured": has_unmeasured,
+            "families": ordered_families,
+            "presets": meta["presets"],
+            "cached_seconds": int(MODEL_CACHE_TTL),
+            "checked_at": time.time(),
+        }
+
+    def models_inventory(self, *, refresh: bool = False, measure: bool = False) -> dict[str, Any]:
         with self.lock:
             now_mono = time.monotonic()
             if (
                 self._models_cache is not None
                 and not refresh
+                and not measure
                 and now_mono - self._models_checked_at < MODEL_CACHE_TTL
             ):
                 return self._models_cache
+
+            if self.services.model_manager is not None:
+                rows = self.services.model_manager.refresh(measure_snapshots=bool(measure))
+                payload = self._build_managed_inventory(rows)
+                self._models_cache = payload
+                self._models_checked_at = now_mono
+                return payload
 
             root = Path(self.services.models_root())
             items: list[dict[str, Any]] = []
@@ -614,12 +742,17 @@ class SystemPageState:
                 seen_families - set(_FAMILY_ORDER)
             )
             payload = {
+                "managed": False,
                 "items": items,
                 "present_count": present_count,
                 "missing_count": total_count - present_count,
+                "incomplete_count": 0,
+                "unavailable_count": 0,
                 "total_count": total_count,
                 "total_bytes": total_bytes,
+                "has_unmeasured": False,
                 "families": ordered_families,
+                "presets": {},
                 "cached_seconds": int(MODEL_CACHE_TTL),
                 "checked_at": time.time(),
             }
@@ -627,10 +760,71 @@ class SystemPageState:
             self._models_checked_at = now_mono
             return payload
 
-    def remove_models(self, keys: Sequence[str]) -> dict[str, Any]:
+    def review_models_removal(self, keys: Sequence[str]) -> dict[str, Any]:
+        manager = self.services.model_manager
+        if manager is None:
+            raise H3Error("Managed model removal review is not available in this mode.")
+        cleaned = [str(k).strip() for k in keys if str(k).strip()]
+        if not cleaned:
+            raise H3Error("Select models first.")
+        try:
+            signature, entries = manager.review_removal(cleaned)
+        except ValueError as exc:
+            raise H3Error(str(exc)) from exc
+        meta = self._managed_catalog_meta()
+        token = uuid.uuid4().hex
+        total_bytes = sum(int(entry[2]) for entry in entries)
+        lines = [f"Remove {len(entries)} items ({total_bytes / 1024**3:.3f} GiB)?"]
+        structured: list[dict[str, Any]] = []
+        for key, rel_path, size in entries:
+            cid = meta["canonical"].get(key, key)
+            names = meta["uses"].get(cid, [])
+            suffix = f" · Used by {', '.join(names)}" if names else ""
+            lines.append(f"{rel_path} · {size / 1024**3:.3f} GiB{suffix}")
+            structured.append(
+                {
+                    "key": key,
+                    "path": rel_path,
+                    "size_bytes": int(size),
+                    "uses": list(names),
+                }
+            )
+        with self.lock:
+            self._model_review = (token, signature)
+        return {
+            "token": token,
+            "review": "\n".join(lines),
+            "entries": structured,
+            "total_bytes": total_bytes,
+        }
+
+    def remove_models(self, keys: Sequence[str], *, token: str | None = None) -> dict[str, Any]:
         cleaned = [str(k).strip() for k in keys if str(k).strip()]
         if not cleaned:
             raise H3Error("Select at least one model to remove.")
+        if self.services.model_manager is not None:
+            with self.lock:
+                review = self._model_review
+                if not review or not token or token != review[0]:
+                    raise H3Error("Review removal again before confirming.")
+                reviewed_sig = review[1]
+                self._model_review = None
+            try:
+                result = self.services.model_manager.remove(cleaned, True, reviewed=reviewed_sig)
+            except ValueError as exc:
+                raise H3Error(str(exc)) from exc
+            with self.lock:
+                self._models_cache = self._build_managed_inventory(result.rows)
+                self._models_checked_at = time.monotonic()
+                models_payload = self._models_cache
+            return {
+                "outcome": {
+                    "message": result.message,
+                    "failed": list(result.failed),
+                    "failed_count": len(result.failed),
+                },
+                "models": models_payload,
+            }
         try:
             outcome = h3_models.remove_models(
                 root=Path(self.services.models_root()),
@@ -677,6 +871,159 @@ class SystemPageState:
     def engines(self) -> list[dict[str, Any]]:
         return engine_entries()
 
+    @staticmethod
+    def _serialize_job(job, now: float) -> dict[str, Any]:
+        safe_ledger = [
+            {key: value for key, value in entry.items() if key != "graph_json"}
+            for entry in job.ledger
+        ]
+        failed = sorted(job.failed_variants)
+        retryable = bool(
+            job.finished_at
+            and job.callback
+            and failed
+            and all(i in job.variant_seeds for i in failed)
+            and not any(entry.get("state") == "submission_unknown" for entry in job.ledger)
+        )
+        sources = [
+            {"index": i, "label": f"Variant {i + 1}"}
+            for i, path in job.recoverable_sources.items()
+            if Path(path).is_file()
+        ]
+        outputs = [
+            {
+                "index": idx,
+                "name": Path(path).name,
+                "url": f"{API}/jobs/{job.id}/output/{idx}",
+            }
+            for idx, path in enumerate(job.outputs)
+            if Path(path).is_file()
+        ]
+        elapsed_s = max(0, int((job.finished_at or now) - job.created_at))
+        return {
+            "id": job.id,
+            "short_id": job.id[:8],
+            "family": job.family,
+            "state": job.state,
+            "stage": str(job.stage or ""),
+            "error": str(job.error or ""),
+            "created_at": job.created_at,
+            "finished_at": job.finished_at,
+            "elapsed_s": elapsed_s,
+            "output_count": len(job.outputs),
+            "outputs": outputs,
+            "ledger": safe_ledger,
+            "can_cancel": job.finished_at is None,
+            "failed_variants": [{"index": i, "label": f"Variant {i + 1}"} for i in failed],
+            "can_retry": retryable,
+            "recoverable_sources": sources,
+            "can_retry_finishing": bool(sources) and bool(job.finishing_callbacks) and job.finished_at is not None,
+        }
+
+    def jobs_snapshot(self, owner: str) -> dict[str, Any]:
+        now = time.time()
+        jobs = JOBS.list_owned(owner)
+        queued = sum(1 for j in jobs if j.state == "queued")
+        active = sum(1 for j in jobs if j.finished_at is None and j.state != "queued")
+        completed = sum(1 for j in jobs if j.state == "completed")
+        needs_attention = sum(1 for j in jobs if j.state in {"failed", "submission_unknown", "recovering"})
+        cancelled = sum(1 for j in jobs if j.state == "cancelled")
+        return {
+            "jobs": [self._serialize_job(job, now) for job in jobs],
+            "counts": {
+                "queued": queued,
+                "active": active,
+                "completed": completed,
+                "needs_attention": needs_attention,
+                "cancelled": cancelled,
+                "total": len(jobs),
+            },
+        }
+
+    def _owned_job(self, owner: str, job_id: str):
+        try:
+            return JOBS.owned(owner, job_id)
+        except (KeyError, PermissionError, ValueError) as exc:
+            raise H3Error(str(exc)) from exc
+
+    def cancel_job(self, owner: str, job_id: str) -> dict[str, Any]:
+        job = self._owned_job(owner, job_id)
+        message = JOBS.cancel(owner, job.family, self.services.api_get, self.services.api_post, job_id=job.id)
+        return {"message": str(message or "Cancellation requested."), **self.jobs_snapshot(owner)}
+
+    @staticmethod
+    def _spawn_job_execution(job_id: str, session) -> None:
+        def _worker():
+            try:
+                for _ in execute_accepted(job_id, session):
+                    pass
+            except JobCancelled:
+                pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name=f"h3-job-retry-{job_id[:8]}", daemon=True).start()
+
+    def retry_job(self, owner: str, job_id: str, variants: Sequence[int], session) -> dict[str, Any]:
+        self._owned_job(owner, job_id)
+        try:
+            new_job = JOBS.retry(owner, job_id, variants=[int(v) for v in variants])
+        except ValueError as exc:
+            raise H3Error(str(exc)) from exc
+        self._spawn_job_execution(new_job.id, session)
+        return {
+            "job_id": new_job.id,
+            "message": f"Retrying job {new_job.id[:8]}…",
+            **self.jobs_snapshot(owner),
+        }
+
+    def retry_finishing(self, owner: str, job_id: str, index: int, session) -> dict[str, Any]:
+        source_job = self._owned_job(owner, job_id)
+        if source_job.finished_at is None:
+            raise H3Error("Wait for generation to finish before retrying finishing.")
+        try:
+            callback, path = source_job.retry_finishing(int(index))
+        except (KeyError, ValueError) as exc:
+            raise H3Error(str(exc)) from exc
+        new_job = JOBS.accept(
+            owner,
+            "h3-finishing",
+            [path],
+            callback=callback,
+            media_indices=(0,),
+            output_indices=(0,),
+            key=uuid.uuid4().hex,
+            retry_of=job_id,
+        )
+        new_job.variant = int(index)
+        if int(index) in source_job.variant_seeds:
+            new_job.variant_seeds[int(index)] = source_job.variant_seeds[int(index)]
+        entries = [entry for entry in source_job.ledger if entry.get("variant") == int(index)]
+        new_job.replay_ledger = entries[source_job.finishing_offsets.get(int(index), len(entries)):]
+        self._spawn_job_execution(new_job.id, session)
+        return {
+            "job_id": new_job.id,
+            "message": f"Retrying finishing ({new_job.id[:8]})…",
+            **self.jobs_snapshot(owner),
+        }
+
+    def recovery_key(self, owner: str) -> str:
+        if owner.startswith("api:"):
+            raise H3Error("Open the workspace in a browser to create a durable recovery key.")
+        return JOBS.store.recovery_key(owner)
+
+    def reconcile_jobs(self, owner: str) -> dict[str, Any]:
+        if self.services.api_get is None:
+            raise H3Error("Backend history is unavailable. No work was replayed.")
+        try:
+            JOBS.reconcile(owner, self.services.api_get)
+        except Exception as exc:
+            raise H3Error(f"Backend history is unavailable: {exc}. No work was replayed.") from exc
+        return {
+            "message": "Backend history reconciled. Unknown submissions require manual review before a new request.",
+            **self.jobs_snapshot(owner),
+        }
+
 
 def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageState:
     """Mount ``/system/`` and ``/system/api/*`` on ``app``."""
@@ -694,6 +1041,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         UNLOAD: Runs(BUSY[UNLOAD]),
         SCAN: Runs(BUSY[SCAN]),
         IMPORT: import_runs,
+        MODELS_OP: Runs(BUSY[MODELS_OP]),
     }
 
     def _owner(request: Request) -> str:
@@ -749,6 +1097,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 "projects": pages.local_projects(),
                 "models": pages.models_inventory(),
                 "engines": pages.engines(),
+                "jobs": pages.jobs_snapshot(owner),
                 "cpu_only": is_cpu_only(),
                 **session(owner),
             }
@@ -1283,9 +1632,70 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
 
     @app.get(f"{API}/models", include_in_schema=False)
     @guarded
-    def models(request: Request, refresh: bool = False):
+    def models(request: Request, refresh: bool = False, measure: bool = False):
         _owner(request)
-        return pages.models_inventory(refresh=bool(refresh))
+        return pages.models_inventory(refresh=bool(refresh), measure=bool(measure))
+
+    @app.post(f"{API}/models/review", include_in_schema=False)
+    @guarded
+    def models_review(request: Request, body: dict = Body(...)):
+        if not isinstance(body, dict):
+            raise H3Error("Invalid model review request.")
+        _owner(request)
+        raw_keys = body.get("keys")
+        if raw_keys is None and body.get("key") is not None:
+            raw_keys = [body.get("key")]
+        if not isinstance(raw_keys, list):
+            raise H3Error("Specify model keys to review.")
+        return pages.review_models_removal([str(item) for item in raw_keys])
+
+    @app.post(f"{API}/models/download", include_in_schema=False)
+    @guarded
+    def models_download(request: Request, body: dict = Body(...)):
+        if not isinstance(body, dict):
+            raise H3Error("Invalid model download request.")
+        owner = _owner(request)
+        manager = pages.services.model_manager
+        if manager is None:
+            raise H3Error("Model downloads are managed in Workshop mode.")
+        raw_keys = body.get("keys")
+        if not isinstance(raw_keys, list) or not raw_keys:
+            raise H3Error("Select models first.")
+        keys = [str(item).strip() for item in raw_keys if str(item).strip()]
+        if not keys:
+            raise H3Error("Select models first.")
+        try:
+            selected = manager._keys(keys)
+        except ValueError as exc:
+            raise H3Error(str(exc)) from exc
+
+        def work(run: SystemRun):
+            def on_progress(fraction: float, desc: str = "") -> None:
+                run.progress = min(1.0, max(0.0, float(fraction)))
+                if desc:
+                    run.status = str(desc)
+                run.revision += 1
+
+            result = manager.download(selected, progress=on_progress)
+            with pages.lock:
+                pages._models_cache = pages._build_managed_inventory(result.rows)
+                pages._models_checked_at = time.monotonic()
+            run.progress = 1.0
+            run.message = result.message
+            run.status = result.message
+            run.failed = list(result.failed)
+            run.revision += 1
+
+        return start(
+            SystemRun(
+                owner,
+                MODELS_OP,
+                MODELS_OP,
+                status=f"Checking / downloading {len(selected)} model{'s' if len(selected) != 1 else ''}…",
+                progress=0.0,
+            ),
+            work,
+        )
 
     @app.post(f"{API}/models/remove", include_in_schema=False)
     @guarded
@@ -1298,7 +1708,8 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             raw_keys = [body.get("key")]
         if not isinstance(raw_keys, list):
             raise H3Error("Specify model keys to remove.")
-        return pages.remove_models([str(item) for item in raw_keys])
+        token = str(body.get("token") or "") or None
+        return pages.remove_models([str(item) for item in raw_keys], token=token)
 
     @app.post(f"{API}/models/clear", include_in_schema=False)
     @guarded
@@ -1316,6 +1727,63 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
     def engines(request: Request):
         _owner(request)
         return {"engines": pages.engines()}
+
+    @app.get(f"{API}/jobs", include_in_schema=False)
+    @guarded
+    def read_jobs(request: Request):
+        owner = _owner(request)
+        return pages.jobs_snapshot(owner)
+
+    @app.get(f"{API}/jobs/recovery-key", include_in_schema=False)
+    @guarded
+    def read_recovery_key(request: Request):
+        owner = _owner(request)
+        return {"recovery_key": pages.recovery_key(owner)}
+
+    @app.post(f"{API}/jobs/reconcile", include_in_schema=False)
+    @guarded
+    def reconcile_jobs(request: Request):
+        owner = _owner(request)
+        return pages.reconcile_jobs(owner)
+
+    @app.get(f"{API}/jobs/{{job_id}}/output/{{index}}", include_in_schema=False)
+    def read_job_output(job_id: str, index: int, request: Request):
+        owner = _owner(request)
+        try:
+            job = JOBS.owned(owner, job_id)
+        except (KeyError, PermissionError, ValueError) as exc:
+            raise not_found() from exc
+        if index < 0 or index >= len(job.outputs):
+            raise not_found()
+        path = job.outputs[index]
+        return file_response(path, filename=Path(path).name)
+
+    @app.post(f"{API}/jobs/{{job_id}}/cancel", include_in_schema=False)
+    @guarded
+    def cancel_job(job_id: str, request: Request):
+        owner = _owner(request)
+        return pages.cancel_job(owner, job_id)
+
+    @app.post(f"{API}/jobs/{{job_id}}/retry", include_in_schema=False)
+    @guarded
+    def retry_job(job_id: str, request: Request, body: dict = Body(default_factory=dict)):
+        if not isinstance(body, dict):
+            raise H3Error("Invalid retry request.")
+        owner = _owner(request)
+        variants = body.get("variants")
+        if not isinstance(variants, list):
+            raise H3Error("Specify failed variants to retry.")
+        return pages.retry_job(owner, job_id, variants, session_of(request))
+
+    @app.post(f"{API}/jobs/{{job_id}}/retry-finishing", include_in_schema=False)
+    @guarded
+    def retry_job_finishing(job_id: str, request: Request, body: dict = Body(default_factory=dict)):
+        if not isinstance(body, dict):
+            raise H3Error("Invalid finishing retry request.")
+        owner = _owner(request)
+        if body.get("variant") is None:
+            raise H3Error("Specify a source variant to retry finishing.")
+        return pages.retry_finishing(owner, job_id, int(body["variant"]), session_of(request))
 
     @app.post(f"{API}/scan", include_in_schema=False)
     @guarded

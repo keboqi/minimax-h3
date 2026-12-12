@@ -235,16 +235,13 @@ def create_workspace_views(*, summary_root=None, task_root=None, engine_root=Non
             gallery = gr.Column(elem_classes=["h3-gallery-shell"], visible=False)
         models = None
         models_tab = None
-        if include_models:
-            with gr.Tab("Models", id="models") as models_tab:
-                models = gr.Column(elem_classes=["h3-models-shell"])
-        with gr.Tab("Jobs", id="jobs") as jobs_tab:
-            jobs = gr.Column(elem_classes=["h3-ops-page", "h3-jobs-shell"])
+        jobs_tab = None
         with gr.Tab("System", id="system") as system_tab:
             # Everything people do happens on the page at /system/ (system/page.py), outside Gradio.
             gr.HTML(SYSTEM_FRAME)
-            # The Gradio view stays built but unseen: it keeps the published API/queue bindings
-            # and component contracts that existing tests still reference.
+            # The Gradio views stay built but unseen: they keep the published API/queue bindings,
+            # header jobs summary poller, and component contracts that existing tests still reference.
+            jobs = gr.Column(elem_classes=["h3-ops-page", "h3-jobs-shell"], visible=False)
             system = gr.Column(elem_classes=["h3-ops-page"], visible=False)
     return AppViews(
         tabs,
@@ -272,9 +269,7 @@ def create_workspace_views(*, summary_root=None, task_root=None, engine_root=Non
         dubbing,
         create_tab,
         jobs_tab,
-        (create_tab, gallery_tab, models_tab, jobs_tab, system_tab)
-        if models_tab is not None
-        else (create_tab, gallery_tab, jobs_tab, system_tab),
+        (create_tab, gallery_tab, system_tab),
         storyboard=storyboard,
         remake=remake,
         image=image,

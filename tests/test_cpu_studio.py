@@ -69,13 +69,13 @@ with TemporaryDirectory() as directory:
     store = WorkspaceStore(root / "h3-workspace")
     demo = h3_workshop.build_ui(manager, (runtime, store))
     try:
-        assert any(getattr(block, "label", None) == "Models" for block in demo.blocks.values())
+        assert not any(getattr(block, "label", None) in {"Models", "Jobs"} for block in demo.blocks.values())
         server = h3_workshop._server(demo, runtime, host="127.0.0.1", port=7860)
         client = TestClient(server.config.app)
 
         for route in (
             "/", "/h3/", "/image/", "/song/", "/ltx/",
-            "/media/", "/remake/", "/soundstage/", "/storyboard/", "/dubbing/",
+            "/media/", "/remake/", "/soundstage/", "/storyboard/", "/dubbing/", "/system/",
         ):
             response = client.get(route)
             assert response.status_code == 200, (route, response.status_code)
@@ -84,11 +84,14 @@ with TemporaryDirectory() as directory:
         for route in (
             "/h3/api/boot", "/image/api/boot", "/song/api/boot", "/ltx/api/boot",
             "/media/api/boot", "/remake/api/boot", "/soundstage/api/boot",
-            "/storyboard/api/boot", "/dubbing/api/boot",
+            "/storyboard/api/boot", "/dubbing/api/boot", "/system/api/boot",
         ):
             response = client.get(route)
             assert response.status_code == 200, (route, response.status_code, response.text)
             boots[route] = response.json()
+
+        assert boots["/system/api/boot"]["models"]["managed"] is True
+        assert "jobs" in boots["/system/api/boot"]
 
         assert boots["/storyboard/api/boot"]["gpu"] is False
         assert boots["/remake/api/boot"]["gpu"] is True

@@ -201,6 +201,9 @@ def build_ui(
     services: BootstrapServices,
     *,
     build_models=None,
+    model_manager=None,
+    model_groups=None,
+    model_presets=None,
     on_workspace_import=None,
 ) -> gr.Blocks:
     audio_probe_cache.install()
@@ -245,7 +248,6 @@ def build_ui(
             summary_root=summary_root,
             task_root=task_root,
             engine_root=engine_root,
-            include_models=build_models is not None,
         )
         system_view = build_system_view(app_views.system, initial_backend, initial_summary)
         from .project_transfer import (
@@ -566,6 +568,9 @@ def build_ui(
             store=_JOBS.store,
             index=lambda: gallery_components.search.h3_asset_index,
             model_specs=MODEL_SPECS,
+            model_manager=model_manager,
+            model_groups=model_groups,
+            model_presets=model_presets,
             on_changed=on_workspace_import,
         )
         demo.h3_routes = (*demo.h3_routes, partial(install_system_page, pages=system_pages))

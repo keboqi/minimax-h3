@@ -730,7 +730,7 @@ class UiContractTests(unittest.TestCase):
         tab_nodes = layout["children"]
         self.assertEqual(
             [self.components[node["id"]]["props"]["label"] for node in tab_nodes],
-            ["Create", "Media", "Jobs", "System"],
+            ["Create", "Media", "System"],
         )
         engine_tabs = next(
             c

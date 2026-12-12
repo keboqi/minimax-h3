@@ -578,18 +578,22 @@ TITLE = "Prism Workshop"
 
 
 def build_ui(manager: ModelManager | None, media=None, *, commit_workspace_import: bool = True):
-    """Full Prism Studio UI on CPU, plus the Models tab when ``manager`` is given."""
+    """Full Prism Studio UI on CPU; when ``manager`` is given, System → Models & Engines manages the shared volume."""
     from h3_ui import application as studio_app
 
     runtime, store = media if media is not None else (None, None)
-    build_models = (lambda _ui, tab: _build_models(tab, manager)) if manager is not None else None
     on_import = (
         manager.volume.commit
         if commit_workspace_import and manager is not None and manager.volume is not None
         else None
     )
     ui = studio_app.build_ui(
-        runtime=runtime, store=store, build_models=build_models, on_workspace_import=on_import,
+        runtime=runtime,
+        store=store,
+        model_manager=manager,
+        model_groups=catalog_groups() if manager is not None else None,
+        model_presets=model_presets() if manager is not None else None,
+        on_workspace_import=on_import,
     )
     return ui.queue(default_concurrency_limit=1, max_size=8)
 

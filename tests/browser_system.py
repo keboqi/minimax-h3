@@ -72,6 +72,7 @@ def check_system_page(browser):
         payloads = {
             "projects": {"projects": [local_board], "counts": {"all": 1, "storyboard": 1}},
             "projects/tailscale": {"peers": [{"id": "test-peer", "name": "Test Workshop"}]},
+            "jobs": {"jobs": [], "counts": {"queued": 0, "active": 0, "completed": 0, "needs_attention": 0, "cancelled": 0, "total": 0}},
             "engines": {"engines": []},
             "llm": {"llm": {}},
             "gemini-key": {"gemini_key": {}},

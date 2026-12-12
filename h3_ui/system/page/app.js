@@ -38,6 +38,20 @@
     ["local", "Present locally"],
     ["ondemand", "Downloads when used"],
   ];
+  const MANAGED_STATUS_FILTERS = [
+    ["all", "All"],
+    ["Installed", "Installed"],
+    ["Missing", "Missing"],
+    ["Unverified / incomplete", "Incomplete"],
+  ];
+  const JOB_STATUS_FILTERS = {
+    all: () => true,
+    queued: (job) => job.state === "queued",
+    active: (job) => job.finished_at == null && job.state !== "queued",
+    completed: (job) => job.state === "completed",
+    needs_attention: (job) => ["failed", "submission_unknown", "recovering"].includes(job.state),
+    cancelled: (job) => job.state === "cancelled",
+  };
   const ENGINE_FILTERS = [
     ["all", "All"],
     ["video", "Video"],
@@ -97,9 +111,24 @@
     presenceFilter: "all",
     familyFilter: "all",
     modelQuery: "",
+    modelsSelectedOnly: false,
     selectedModels: new Set(),
     confirmModelAction: null,
     modelsRemoving: false,
+    modelsFailed: [],
+    modelsOpMessage: "",
+    modelsOpError: false,
+    jobs: null,
+    jobsFilter: "all",
+    selectedJobId: null,
+    selectedFailedVariants: new Set(),
+    selectedFinishingVariant: null,
+    jobsActionStatus: "",
+    jobsActionError: false,
+    jobsRecoveryStatus: "",
+    jobsRecoveryError: false,
+    jobsBusy: false,
+    jobsPollTimer: null,
     engines: [],
     engineFilter: "all",
     runs: {},
@@ -221,6 +250,11 @@
     ].filter(Boolean).join(" · ");
 
     // Tab counts
+    const jCounts = app.jobs?.counts;
+    const activeJobs = (jCounts?.queued || 0) + (jCounts?.active || 0);
+    const totalJobs = jCounts?.total || 0;
+    $("tab-jobs-count").hidden = !app.jobs || !totalJobs;
+    $("tab-jobs-count").textContent = activeJobs > 0 ? `${activeJobs} active` : (totalJobs ? String(totalJobs) : "");
     $("tab-projects-count").hidden = !app.projects;
     $("tab-projects-count").textContent = pCount ?? "";
     $("tab-models-count").hidden = !app.models;
@@ -1570,8 +1604,36 @@
     return `${Math.round(value)} B`;
   };
 
+  const isManagedModels = () => Boolean(app.models?.managed);
+  const modelsBusy = () => app.modelsRemoving || app.startingRuns.has("models") || Boolean(app.runs.models?.active);
+
+  const selectModelKey = (key) => {
+    const items = app.models?.items || [];
+    const target = items.find((it) => it.key === key);
+    if (!target) return;
+    if (isManagedModels()) {
+      const cid = target.canonical_id || target.key;
+      for (const other of items) {
+        if ((other.canonical_id || other.key) === cid && other.key !== key) {
+          app.selectedModels.delete(other.key);
+        }
+      }
+    }
+    app.selectedModels.add(key);
+  };
+
   const syncSelectedModels = () => {
-    const presentKeys = new Set((app.models?.items || []).filter((it) => it.present).map((it) => it.key));
+    const items = app.models?.items || [];
+    if (isManagedModels()) {
+      const allKeys = new Set(items.map((it) => it.key));
+      app.selectedModels = new Set([...app.selectedModels].filter((k) => allKeys.has(k)));
+      if (app.confirmModelAction?.type === "managed-review") {
+        const stillValid = (app.confirmModelAction.keys || []).every((k) => allKeys.has(k));
+        if (!stillValid) app.confirmModelAction = null;
+      }
+      return;
+    }
+    const presentKeys = new Set(items.filter((it) => it.present).map((it) => it.key));
     app.selectedModels = new Set([...app.selectedModels].filter((k) => presentKeys.has(k)));
     if (app.confirmModelAction?.type === "selected" && !app.selectedModels.size) {
       app.confirmModelAction = null;
@@ -1587,48 +1649,145 @@
   const getVisibleModels = () => {
     const m = app.models;
     if (!m) return [];
-    const q = app.modelQuery.trim().toLowerCase();
+    const managed = isManagedModels();
+    const terms = app.modelQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
     return (m.items || []).filter((item) => {
-      if (app.presenceFilter === "local" && !item.present) return false;
-      if (app.presenceFilter === "ondemand" && item.present) return false;
+      if (managed) {
+        if (app.presenceFilter !== "all" && item.state !== app.presenceFilter) return false;
+        if (app.modelsSelectedOnly && !app.selectedModels.has(item.key)) return false;
+      } else {
+        if (app.presenceFilter === "local" && !item.present) return false;
+        if (app.presenceFilter === "ondemand" && item.present) return false;
+      }
       if (app.familyFilter !== "all" && item.family !== app.familyFilter) return false;
-      if (q && !item.key.toLowerCase().includes(q)
-          && !item.path.toLowerCase().includes(q)
-          && !item.family.toLowerCase().includes(q)) return false;
+      if (terms.length) {
+        const haystack = [item.key, item.path, item.family, item.repo || "", ...(item.uses || [])]
+          .join(" ").toLowerCase();
+        if (!terms.every((t) => haystack.includes(t))) return false;
+      }
       return true;
     });
   };
 
-  const selectedModelBytes = () => {
-    const seenPaths = new Set();
-    let total = 0;
+  const selectedModelStats = () => {
+    const seenIds = new Set();
+    let totalBytes = 0;
+    let localCount = 0;
+    let unmeasured = false;
     for (const item of app.models?.items || []) {
-      if (!item.present || !app.selectedModels.has(item.key)) continue;
-      if (seenPaths.has(item.path)) continue;
-      seenPaths.add(item.path);
-      total += Number(item.size_bytes) || 0;
+      if (!app.selectedModels.has(item.key)) continue;
+      if (!item.present) continue;
+      localCount += 1;
+      const dedupeKey = isManagedModels() ? (item.canonical_id || item.key) : item.path;
+      if (seenIds.has(dedupeKey)) continue;
+      seenIds.add(dedupeKey);
+      if (item.size_bytes == null) unmeasured = true;
+      else totalBytes += Number(item.size_bytes) || 0;
     }
-    return total;
+    return {totalBytes, localCount, unmeasured};
+  };
+
+  const renderModelsRun = () => {
+    const run = app.runs.models;
+    const active = app.startingRuns.has("models") || Boolean(run?.active);
+    const box = $("models-op-status");
+    const hasMessage = Boolean(active || run?.error || run?.message || app.modelsOpMessage);
+    box.hidden = !hasMessage;
+    if (!hasMessage) return;
+
+    const isError = Boolean(run?.error || (run?.failed && run.failed.length) || app.modelsOpError);
+    box.className = isError ? "callout fail stack-4 small" : "callout soft stack-4 small";
+    const pct = Number.isFinite(run?.progress) ? Math.round(Math.min(1, Math.max(0, run.progress)) * 100) : 0;
+    $("models-op-title").textContent = active
+      ? (run?.status || "Working on models…")
+      : (run?.error ? "Model operation failed" : (app.modelsOpMessage ? "Model operation" : "Model operation finished"));
+    $("models-op-pct").hidden = !active;
+    if (active) $("models-op-pct").textContent = `${pct}%`;
+    $("models-op-bar").hidden = !active;
+    if (active) $("models-op-fill").style.width = `${pct}%`;
+
+    const detailText = active ? "" : (run?.error || run?.message || app.modelsOpMessage || "");
+    const detailEl = $("models-op-detail");
+    detailEl.hidden = !detailText;
+    if (detailText) detailEl.textContent = detailText;
   };
 
   const renderModels = () => {
     const m = app.models;
     if (!m) return;
+    const managed = isManagedModels();
+    const busy = modelsBusy();
     syncSelectedModels();
+    renderModelsRun();
     $("models-content").hidden = false;
-    const totalSizeTag = m.total_bytes > 0 ? ` · ${formatBytes(m.total_bytes)}` : "";
-    $("models-summary-pill").textContent = `${m.present_count ?? 0} present locally${totalSizeTag} · ${m.missing_count ?? 0} downloads when used`;
 
+    // Header & Workshop controls
+    $("models-heading").textContent = managed ? "Model catalog" : "Model readiness";
+    $("models-subtitle").textContent = managed
+      ? "Download, verify, or remove checkpoints on the shared volume."
+      : "Check which registered model files are already local, or remove downloaded models to free space. Removed files download again when used (cached 30s).";
+    $("models-workshop-note").hidden = !managed;
+
+    const totalSizeTag = m.total_bytes > 0 ? ` · ${formatBytes(m.total_bytes)}` : "";
+    if (managed) {
+      const parts = [
+        `${m.present_count ?? 0} installed`,
+        `${m.missing_count ?? 0} missing`,
+        `${m.incomplete_count ?? 0} incomplete`,
+      ];
+      if (m.unavailable_count > 0) parts.push(`${m.unavailable_count} unavailable`);
+      if (m.total_bytes > 0) parts.push(formatBytes(m.total_bytes) + (m.has_unmeasured ? " + unmeasured" : ""));
+      $("models-summary-pill").textContent = parts.join(" · ");
+    } else {
+      $("models-summary-pill").textContent = `${m.present_count ?? 0} present locally${totalSizeTag} · ${m.missing_count ?? 0} downloads when used`;
+    }
+
+    const measureBtn = $("models-measure");
+    measureBtn.hidden = !managed;
+    measureBtn.disabled = busy || !(m.items?.length > 0);
     const clearAllBtn = $("models-clear-all");
-    clearAllBtn.disabled = app.modelsRemoving || !(m.present_count > 0);
+    clearAllBtn.hidden = managed;
+    clearAllBtn.disabled = busy || !(m.present_count > 0);
     clearAllBtn.textContent = app.modelsRemoving && app.confirmModelAction?.type === "clear"
       ? "Clearing models…"
       : "Clear downloaded models";
+    $("models-refresh").textContent = managed ? "Refresh inventory" : "Refresh local model presence";
+    $("models-refresh").disabled = busy;
 
-    $("models-presence-filters").replaceChildren(...PRESENCE_FILTERS.map(([id, label]) =>
+    // Presets bar (managed mode)
+    const presetsBar = $("models-presets-bar");
+    presetsBar.hidden = !managed;
+    if (managed) {
+      const presetSel = $("models-preset");
+      const currentPreset = presetSel.value;
+      const presetNames = Object.keys(m.presets || {});
+      presetSel.replaceChildren(
+        h("option", {value: "", text: "Choose a preset…"}),
+        ...presetNames.map((name) => h("option", {value: name, text: name})),
+      );
+      presetSel.value = presetNames.includes(currentPreset) ? currentPreset : "";
+      presetSel.disabled = busy;
+      $("models-add-preset").disabled = busy || !presetSel.value;
+      $("models-retry-failed").hidden = !app.modelsFailed.length;
+      $("models-retry-failed").disabled = busy;
+      $("models-selected-only").checked = app.modelsSelectedOnly;
+      $("models-selected-only").disabled = busy;
+      $("models-reset-filters").disabled = busy;
+    }
+
+    // Status / presence filters
+    const filterChoices = managed
+      ? [
+        ...MANAGED_STATUS_FILTERS,
+        ...(m.unavailable_count > 0 ? [["Unavailable", "Unavailable"]] : []),
+      ]
+      : PRESENCE_FILTERS;
+    if (!filterChoices.some(([id]) => id === app.presenceFilter)) app.presenceFilter = "all";
+    $("models-presence-filters").replaceChildren(...filterChoices.map(([id, label]) =>
       h("button", {
         type: "button",
         "aria-pressed": String(app.presenceFilter === id),
+        disabled: busy,
         onclick: () => { app.presenceFilter = id; renderModels(); queueFit(); },
       }, label)));
 
@@ -1637,39 +1796,98 @@
       h("option", {value: "all", text: "All families"}),
       ...(m.families || []).map((f) => h("option", {value: f, text: f})));
     familySel.value = app.familyFilter;
+    familySel.disabled = busy;
+    $("models-search").placeholder = managed
+      ? "Search name, file, repository or preset…"
+      : "Search component or filename…";
 
     const visibleModels = getVisibleModels();
     const visibleLocal = visibleModels.filter((it) => it.present);
 
     // Selection bar & hint
     const selectedCount = app.selectedModels.size;
-    $("models-select-hint").hidden = selectedCount > 0 || !(m.present_count > 0);
-    $("models-selection-bar").hidden = selectedCount === 0;
+    const stats = selectedModelStats();
+    $("models-select-hint").hidden = managed ? false : (selectedCount > 0 || !(m.present_count > 0));
+    $("models-select-hint-text").textContent = managed
+      ? "Select models to download, update, or remove."
+      : "Select downloaded models to remove them and free disk space.";
     const selectLocalBtn = $("models-select-local");
+    selectLocalBtn.hidden = managed;
     selectLocalBtn.textContent = `Select ${visibleLocal.length} shown local`;
-    selectLocalBtn.disabled = app.modelsRemoving || !visibleLocal.length;
+    selectLocalBtn.disabled = busy || !visibleLocal.length;
+
+    const bulkSpecs = [
+      ["models-select-installed", "Installed", "installed"],
+      ["models-select-missing", "Missing", "missing"],
+      ["models-select-incomplete", "Unverified / incomplete", "incomplete"],
+    ];
+    for (const [btnId, stateName, word] of bulkSpecs) {
+      const btn = $(btnId);
+      btn.hidden = !managed;
+      if (managed) {
+        const selectedCids = new Set(
+          (m.items || []).filter((i) => app.selectedModels.has(i.key)).map((i) => i.canonical_id || i.key)
+        );
+        const count = new Set(
+          visibleModels.filter((i) => i.state === stateName && !selectedCids.has(i.canonical_id || i.key))
+            .map((i) => i.canonical_id || i.key)
+        ).size;
+        btn.disabled = busy || !count;
+        btn.textContent = `Select ${count} ${word}`;
+      }
+    }
+
+    $("models-selection-bar").hidden = selectedCount === 0;
     $("models-selection-count").textContent = String(selectedCount);
-    const selBytes = selectedModelBytes();
-    $("models-selection-label").textContent = selBytes > 0 ? `selected (${formatBytes(selBytes)})` : "selected";
-    $("models-clear-selection").disabled = app.modelsRemoving;
+    if (managed) {
+      const outside = selectedCount - visibleModels.filter((i) => app.selectedModels.has(i.key)).length;
+      const missingSel = selectedCount - stats.localCount;
+      const parts = [
+        "selected",
+        `${missingSel} missing`,
+        `${formatBytes(stats.totalBytes)}${stats.unmeasured ? " + unmeasured" : ""} local`,
+      ];
+      if (outside > 0) parts.push(`${outside} outside filters`);
+      $("models-selection-label").textContent = parts.join(" · ");
+    } else {
+      $("models-selection-label").textContent = stats.totalBytes > 0 ? `selected (${formatBytes(stats.totalBytes)})` : "selected";
+    }
+    $("models-clear-selection").disabled = busy;
+
+    const downloadSelBtn = $("models-download-selected");
+    downloadSelBtn.hidden = !managed;
+    downloadSelBtn.disabled = busy || !selectedCount;
+    downloadSelBtn.textContent = (app.startingRuns.has("models") || app.runs.models?.active)
+      ? "Downloading…"
+      : "Download / update selected";
+
     const removeSelBtn = $("models-remove-selected");
-    removeSelBtn.disabled = app.modelsRemoving || !selectedCount;
-    removeSelBtn.textContent = app.modelsRemoving && app.confirmModelAction?.type === "selected"
-      ? "Removing…"
-      : `Remove ${selectedCount} selected`;
+    removeSelBtn.disabled = busy || (managed ? !stats.localCount : !selectedCount);
+    removeSelBtn.textContent = managed
+      ? "Review removal"
+      : (app.modelsRemoving && app.confirmModelAction?.type === "selected"
+        ? "Removing…"
+        : `Remove ${selectedCount} selected`);
 
     // Inline confirmation bar
     const confirmBox = $("models-confirm");
     const action = app.confirmModelAction;
     confirmBox.hidden = !action;
+    const detailPre = $("models-confirm-detail");
+    detailPre.hidden = true;
     if (action) {
       let text = "";
       let goLabel = "Remove";
-      if (action.type === "single") {
+      if (action.type === "managed-review") {
+        text = "Review the files below before confirming removal from the shared volume.";
+        goLabel = "Confirm removal";
+        detailPre.hidden = false;
+        detailPre.textContent = action.review || "";
+      } else if (action.type === "single") {
         const sizeNote = action.size > 0 ? ` (${formatBytes(action.size)})` : "";
         text = `Remove downloaded model "${action.key}"${sizeNote}? It will download again automatically when needed.`;
       } else if (action.type === "selected") {
-        const sizeNote = selBytes > 0 ? ` (${formatBytes(selBytes)})` : "";
+        const sizeNote = stats.totalBytes > 0 ? ` (${formatBytes(stats.totalBytes)})` : "";
         text = `Remove ${plural(selectedCount, "selected model")}${sizeNote}? Removed models download again automatically when needed.`;
       } else if (action.type === "clear") {
         const sizeNote = m.total_bytes > 0 ? ` (${formatBytes(m.total_bytes)})` : "";
@@ -1677,27 +1895,48 @@
         goLabel = "Clear all models";
       }
       $("models-confirm-text").textContent = text;
-      $("models-confirm-cancel").disabled = app.modelsRemoving;
+      $("models-confirm-cancel").disabled = busy;
       const goBtn = $("models-confirm-go");
-      goBtn.disabled = app.modelsRemoving;
+      goBtn.disabled = busy;
       goBtn.textContent = app.modelsRemoving ? "Removing…" : goLabel;
     }
 
     $("models-shown-count").textContent = `Showing ${visibleModels.length} of ${m.total_count ?? 0}`;
+    $("models-empty").hidden = visibleModels.length > 0;
     $("models-tbody").replaceChildren(...visibleModels.map((item) => {
-      const checked = item.present && app.selectedModels.has(item.key);
+      const selectable = managed || item.present;
+      const checked = selectable && app.selectedModels.has(item.key);
+      let badgeClass = item.present ? "pill" : "pill warn";
+      let badgeText = item.present ? "Present locally" : "Downloads when used";
+      if (managed) {
+        badgeText = item.state || (item.present ? "Installed" : "Missing");
+        if (item.state === "Installed") badgeClass = "pill";
+        else if (item.state === "Unverified / incomplete") badgeClass = "pill warn";
+        else if (item.state === "Unavailable") badgeClass = "pill fail";
+        else badgeClass = "pill muted-pill";
+      }
+      const sizeText = item.present
+        ? (item.size_bytes == null ? "Unmeasured" : (item.size_bytes > 0 ? formatBytes(item.size_bytes) : "—"))
+        : "—";
+      const pathCell = h("td", {class: "mono path"},
+        item.path,
+        managed && item.repo ? h("span", {class: "models-repo-sub", text: item.repo}) : null);
+
       return h("tr", {class: checked ? "is-selected" : ""},
         h("td", {class: "models-check-col"},
-          item.present
+          selectable
             ? h("input", {
               type: "checkbox",
               checked,
-              disabled: app.modelsRemoving,
-              "aria-label": `Select ${item.key}`,
+              disabled: busy,
+              "aria-label": managed ? item.key : `Select ${item.key}`,
               onchange: (event) => {
-                if (event.target.checked) app.selectedModels.add(item.key);
+                if (event.target.checked) selectModelKey(item.key);
                 else app.selectedModels.delete(item.key);
                 if (app.confirmModelAction?.type === "selected" && !app.selectedModels.size) {
+                  app.confirmModelAction = null;
+                }
+                if (app.confirmModelAction?.type === "managed-review") {
                   app.confirmModelAction = null;
                 }
                 renderModels();
@@ -1707,38 +1946,71 @@
             : null),
         h("td", {class: "mono", text: item.key}),
         h("td", {class: "muted", text: item.family}),
-        h("td", {class: "mono path", text: item.path}),
-        h("td", {class: "mono small muted models-size-col", text: item.present && item.size_bytes > 0 ? formatBytes(item.size_bytes) : "—"}),
+        pathCell,
+        h("td", {class: "mono small muted models-size-col", text: sizeText}),
         h("td", {},
-          h("span", {class: item.present ? "pill" : "pill warn"},
+          h("span", {class: badgeClass},
             h("span", {class: "dot", "aria-hidden": "true"}),
-            item.present ? "Present locally" : "Downloads when used")),
+            badgeText)),
         h("td", {class: "models-action-col"},
           item.present
             ? h("button", {
               type: "button",
               class: "btn compact danger",
-              disabled: app.modelsRemoving,
+              disabled: busy,
               "aria-label": `Remove ${item.key}`,
               onclick: () => {
-                app.confirmModelAction = {type: "single", key: item.key, path: item.path, size: item.size_bytes || 0};
-                renderModels();
-                queueFit();
+                if (managed) {
+                  reviewManagedRemoval([item.key]);
+                } else {
+                  app.confirmModelAction = {type: "single", key: item.key, path: item.path, size: item.size_bytes || 0};
+                  renderModels();
+                  queueFit();
+                }
               },
             }, "Remove")
             : h("span", {class: "small muted", text: "—"})));
     }));
-
   };
+
+  const reviewManagedRemoval = guard(async (keys) => {
+    if (!keys?.length || modelsBusy()) return;
+    app.modelsRemoving = true;
+    renderModels();
+    try {
+      const data = await post("/models/review", {keys});
+      app.confirmModelAction = {
+        type: "managed-review",
+        keys,
+        token: data.token,
+        review: data.review,
+      };
+    } finally {
+      app.modelsRemoving = false;
+      renderModels();
+      queueFit();
+    }
+  });
+
+  const downloadSelectedModels = guard(async () => {
+    const keys = [...app.selectedModels];
+    if (!keys.length || modelsBusy()) return;
+    app.confirmModelAction = null;
+    app.modelsOpMessage = "";
+    app.modelsOpError = false;
+    await startRun("models", "/models/download", {keys});
+  });
 
   const commitModelRemoval = guard(async () => {
     const action = app.confirmModelAction;
-    if (!action || app.modelsRemoving) return;
+    if (!action || modelsBusy()) return;
     app.modelsRemoving = true;
     renderModels();
     try {
       let data;
-      if (action.type === "single") {
+      if (action.type === "managed-review") {
+        data = await post("/models/remove", {keys: action.keys, token: action.token});
+      } else if (action.type === "single") {
         data = await post("/models/remove", {key: action.key});
       } else if (action.type === "selected") {
         const keys = [...app.selectedModels];
@@ -1752,6 +2024,12 @@
       if (data.models) app.models = data.models;
       app.confirmModelAction = null;
       if (action.type === "selected" || action.type === "clear") app.selectedModels.clear();
+      if (action.type === "managed-review") {
+        for (const k of action.keys || []) app.selectedModels.delete(k);
+        app.modelsFailed = data.outcome?.failed || [];
+        app.modelsOpMessage = data.outcome?.message || "";
+        app.modelsOpError = Boolean(app.modelsFailed.length);
+      }
       syncSelectedModels();
       renderHeroAndTiles();
       renderModels();
@@ -1764,6 +2042,183 @@
       queueFit();
     }
   });
+
+  // Jobs tab rendering, actions & 2s polling -----------------------------------
+  const jobStateTone = (state) => {
+    if (state === "completed") return "pill";
+    if (state === "failed" || state === "submission_unknown") return "pill fail";
+    if (state === "cancelled") return "pill muted-pill";
+    if (state === "queued") return "pill warn";
+    return "pill";
+  };
+
+  const renderJobs = () => {
+    const data = app.jobs;
+    if (!data) return;
+    $("jobs-content").hidden = false;
+    const counts = data.counts || {};
+    $("jobs-count-queued").textContent = String(counts.queued || 0);
+    $("jobs-count-active").textContent = String(counts.active || 0);
+    $("jobs-count-completed").textContent = String(counts.completed || 0);
+    $("jobs-count-attention").textContent = String(counts.needs_attention || 0);
+
+    const allJobs = data.jobs || [];
+    if (app.selectedJobId && !allJobs.some((j) => j.id === app.selectedJobId)) {
+      app.selectedJobId = null;
+      app.selectedFailedVariants.clear();
+      app.selectedFinishingVariant = null;
+    }
+
+    const match = JOB_STATUS_FILTERS[app.jobsFilter] || JOB_STATUS_FILTERS.all;
+    const visible = allJobs.filter(match);
+    $("jobs-table-wrap").hidden = !visible.length;
+    $("jobs-empty").hidden = Boolean(visible.length);
+    if (!visible.length) {
+      $("jobs-empty-title").textContent = allJobs.length ? "No matching jobs" : "No jobs yet";
+      $("jobs-empty-sub").textContent = allJobs.length
+        ? "Choose another status to see more requests."
+        : "Start a request in Create. Its progress and outputs will appear here.";
+    }
+
+    $("jobs-tbody").replaceChildren(...visible.map((job) => {
+      const selected = job.id === app.selectedJobId;
+      return h("tr", {class: selected ? "is-selected" : ""},
+        h("td", {},
+          h("button", {
+            type: "button",
+            class: "jobs-row-btn",
+            "aria-current": String(selected),
+            "aria-label": `Inspect job ${job.short_id}`,
+            onclick: () => {
+              app.selectedJobId = job.id;
+              app.selectedFailedVariants = new Set((job.failed_variants || []).map((v) => v.index));
+              app.selectedFinishingVariant = job.recoverable_sources?.[0]?.index ?? null;
+              app.jobsActionStatus = "";
+              renderJobs();
+              queueFit();
+            },
+          },
+          h("code", {class: "mono", text: job.short_id}),
+          h("span", {class: "small muted", text: job.family}))),
+        h("td", {},
+          h("span", {class: jobStateTone(job.state)},
+            h("span", {class: "dot", "aria-hidden": "true"}),
+            String(job.state || "").replace(/_/g, " "))),
+        h("td", {class: "small", text: job.stage || "—"}),
+        h("td", {class: "mono small muted", text: `${job.elapsed_s ?? 0}s`}),
+        h("td", {class: "mono small muted", text: String(job.output_count ?? 0)}));
+    }));
+
+    // Inspector
+    const selected = allJobs.find((j) => j.id === app.selectedJobId) || null;
+    $("jobs-detail-empty").hidden = Boolean(selected);
+    $("jobs-detail-content").hidden = !selected;
+    if (selected) {
+      const pill = $("jobs-detail-state");
+      pill.className = jobStateTone(selected.state);
+      pill.textContent = String(selected.state || "").replace(/_/g, " ");
+      $("jobs-detail-id").textContent = selected.short_id;
+      $("jobs-detail-family").textContent = selected.family;
+      $("jobs-detail-stage").textContent = selected.error || selected.stage || "—";
+
+      const outputs = selected.outputs || [];
+      $("jobs-outputs-wrap").hidden = !outputs.length;
+      $("jobs-outputs-list").replaceChildren(...outputs.map((out) =>
+        h("li", {}, h("a", {href: out.url, download: out.name, text: out.name}))));
+
+      $("jobs-cancel-btn").disabled = app.jobsBusy || !selected.can_cancel;
+
+      // Failed variants checkboxes
+      const failed = selected.failed_variants || [];
+      const validFailed = new Set(failed.map((f) => f.index));
+      app.selectedFailedVariants = new Set([...app.selectedFailedVariants].filter((i) => validFailed.has(i)));
+      if (!app.selectedFailedVariants.size && failed.length && !app._failedTouchedForJob?.[selected.id]) {
+        for (const f of failed) app.selectedFailedVariants.add(f.index);
+      }
+      const failedWrap = $("jobs-failed-variants");
+      if (failed.length) {
+        failedWrap.replaceChildren(...failed.map((f) =>
+          h("label", {class: "row tight small", style: "cursor:pointer;"},
+            h("input", {
+              type: "checkbox",
+              checked: app.selectedFailedVariants.has(f.index),
+              disabled: app.jobsBusy || !selected.can_retry,
+              onchange: (event) => {
+                app._failedTouchedForJob = {...(app._failedTouchedForJob || {}), [selected.id]: true};
+                if (event.target.checked) app.selectedFailedVariants.add(f.index);
+                else app.selectedFailedVariants.delete(f.index);
+                $("jobs-retry-btn").disabled = app.jobsBusy || !selected.can_retry || !app.selectedFailedVariants.size;
+              },
+            }),
+            f.label)));
+      } else {
+        failedWrap.replaceChildren(h("span", {class: "small muted", text: "No failed variants."}));
+      }
+      $("jobs-retry-btn").disabled = app.jobsBusy || !selected.can_retry || !app.selectedFailedVariants.size;
+
+      // Finishing source variant
+      const sources = selected.recoverable_sources || [];
+      const finSel = $("jobs-finishing-variant");
+      finSel.replaceChildren(
+        ...(sources.length
+          ? sources.map((s) => h("option", {value: String(s.index), text: s.label}))
+          : [h("option", {value: "", text: "No retained source variants"})]),
+      );
+      if (sources.length) {
+        const validSrc = sources.some((s) => s.index === app.selectedFinishingVariant);
+        if (!validSrc) app.selectedFinishingVariant = sources[0].index;
+        finSel.value = String(app.selectedFinishingVariant);
+      } else {
+        app.selectedFinishingVariant = null;
+      }
+      finSel.disabled = app.jobsBusy || !selected.can_retry_finishing;
+      $("jobs-finishing-btn").disabled = app.jobsBusy || !selected.can_retry_finishing || app.selectedFinishingVariant == null;
+
+      $("jobs-ledger-pre").textContent = JSON.stringify(selected.ledger || [], null, 2);
+
+      const actBox = $("jobs-action-status");
+      actBox.hidden = !app.jobsActionStatus;
+      actBox.className = app.jobsActionError ? "callout fail small" : "callout soft small";
+      if (app.jobsActionStatus) actBox.textContent = app.jobsActionStatus;
+    }
+
+    const recBox = $("jobs-recovery-status");
+    recBox.hidden = !app.jobsRecoveryStatus;
+    recBox.className = app.jobsRecoveryError ? "callout fail small" : "callout soft small";
+    if (app.jobsRecoveryStatus) recBox.textContent = app.jobsRecoveryStatus;
+  };
+
+  const isFrameVisible = () => {
+    let frame = null;
+    try { frame = window.frameElement; } catch { /* Framed by another origin. */ }
+    if (document.hidden) return false;
+    return frame ? frame.getClientRects().length > 0 : innerWidth > 0;
+  };
+
+  const stopJobsPoll = () => {
+    if (app.jobsPollTimer !== null) {
+      clearTimeout(app.jobsPollTimer);
+      app.jobsPollTimer = null;
+    }
+  };
+
+  const scheduleJobsPoll = (delay = 2000) => {
+    stopJobsPoll();
+    const counts = app.jobs?.counts || {};
+    const hasUnfinished = (counts.queued || 0) + (counts.active || 0) > 0;
+    const shouldPoll = isFrameVisible() && (app.tab === "jobs" || hasUnfinished);
+    if (!shouldPoll) return;
+    app.jobsPollTimer = setTimeout(async () => {
+      app.jobsPollTimer = null;
+      try {
+        const data = await request("GET", "/jobs");
+        app.jobs = data;
+        renderHeroAndTiles();
+        renderJobs();
+      } catch { /* Retry on next tick. */ }
+      scheduleJobsPoll(2000);
+    }, delay);
+  };
 
   const renderEngines = () => {
     const engines = app.engines;
@@ -1808,10 +2263,16 @@
     for (const button of $("section-tabs").querySelectorAll("button[data-tab]")) {
       button.setAttribute("aria-selected", String(button.dataset.tab === tabId));
     }
-    for (const id of ["runtime", "projects", "models", "maintenance"]) {
+    for (const id of ["runtime", "jobs", "projects", "models", "maintenance"]) {
       $(`panel-${id}`).hidden = id !== tabId;
     }
     if (tabId === "projects" && app.tailscaleEnabled && !app.tailscaleDiscovered) discoverWorkshop();
+    if (tabId === "jobs") {
+      loadSection("jobs");
+      scheduleJobsPoll(2000);
+    } else {
+      scheduleJobsPoll(2000);
+    }
     queueFit();
   };
 
@@ -2074,7 +2535,7 @@
     queueFit();
   });
 
-  const runRenderers = {unload: renderUnload, import: renderTransferRun, scan: renderMaintenance};
+  const runRenderers = {unload: renderUnload, import: renderTransferRun, scan: renderMaintenance, models: renderModels};
   const takeRuns = (runs, before, startedKind) => {
     for (const [kind, run] of Object.entries(runs)) {
       if (startedKind && kind !== startedKind) continue;
@@ -2107,6 +2568,10 @@
       if (kind === "import") {
         if (run.direction === "push") refreshTransferDestination(run.peer_id, run.url);
         else reloadSection("projects");
+      }
+      if (kind === "models") {
+        app.modelsFailed = Array.isArray(run.failed) ? run.failed : [];
+        reloadSection("models");
       }
     }
     schedulePoll();
@@ -2184,6 +2649,11 @@
       app.models = data;
       renderModels();
     }],
+    jobs: ["job history", "/jobs", (data) => {
+      app.jobs = data;
+      renderJobs();
+      scheduleJobsPoll(2000);
+    }],
     engines: ["engine capabilities", "/engines", (data) => {
       app.engines = data.engines;
       renderEngines();
@@ -2202,7 +2672,7 @@
   };
 
   const pendingSections = new Map();
-  const refreshButtons = {backend: "refresh-backend", projects: "projects-refresh", models: "models-refresh"};
+  const refreshButtons = {backend: "refresh-backend", projects: "projects-refresh", models: "models-refresh", jobs: "jobs-refresh"};
   const loadSection = (key, overridePath) => {
     if (pendingSections.has(key)) return pendingSections.get(key);
     const [label, path, apply] = sections[key];
@@ -2552,12 +3022,89 @@
 
     $("models-refresh").addEventListener("click", async () => {
       if (await loadSection("models", "/models?refresh=1")) {
-        toast(`Local model presence refreshed (${app.models.present_count}/${app.models.total_count} local).`);
+        toast(isManagedModels()
+          ? "Model inventory refreshed."
+          : `Local model presence refreshed (${app.models.present_count}/${app.models.total_count} local).`);
       }
     });
 
+    $("models-measure").addEventListener("click", async () => {
+      if (await loadSection("models", "/models?refresh=1&measure=1")) {
+        app.modelsOpMessage = "Local sizes updated.";
+        app.modelsOpError = false;
+        renderModelsRun();
+        toast("Local sizes updated.");
+      }
+    });
+
+    $("models-preset").addEventListener("change", (event) => {
+      $("models-add-preset").disabled = modelsBusy() || !event.target.value;
+    });
+
+    $("models-add-preset").addEventListener("click", () => {
+      const preset = $("models-preset").value;
+      const keys = app.models?.presets?.[preset] || [];
+      for (const key of keys) selectModelKey(key);
+      app.confirmModelAction = null;
+      renderModels();
+      queueFit();
+    });
+
+    $("models-retry-failed").addEventListener("click", () => {
+      app.selectedModels.clear();
+      for (const key of app.modelsFailed) selectModelKey(key);
+      app.presenceFilter = "all";
+      app.familyFilter = "all";
+      app.modelQuery = "";
+      $("models-search").value = "";
+      app.modelsSelectedOnly = true;
+      app.confirmModelAction = null;
+      renderModels();
+      queueFit();
+    });
+
+    $("models-selected-only").addEventListener("change", (event) => {
+      app.modelsSelectedOnly = event.target.checked;
+      renderModels();
+      queueFit();
+    });
+
+    $("models-reset-filters").addEventListener("click", () => {
+      app.presenceFilter = "all";
+      app.familyFilter = "all";
+      app.modelQuery = "";
+      app.modelsSelectedOnly = false;
+      $("models-search").value = "";
+      renderModels();
+      queueFit();
+    });
+
+    for (const [btnId, stateName] of [
+      ["models-select-installed", "Installed"],
+      ["models-select-missing", "Missing"],
+      ["models-select-incomplete", "Unverified / incomplete"],
+    ]) {
+      $(btnId).addEventListener("click", () => {
+        const selectedCids = new Set(
+          (app.models?.items || []).filter((i) => app.selectedModels.has(i.key)).map((i) => i.canonical_id || i.key)
+        );
+        for (const item of getVisibleModels()) {
+          const cid = item.canonical_id || item.key;
+          if (item.state === stateName && !selectedCids.has(cid)) {
+            selectModelKey(item.key);
+            selectedCids.add(cid);
+          }
+        }
+        app.confirmModelAction = null;
+        renderModels();
+        queueFit();
+      });
+    }
+
+    $("models-download-selected").addEventListener("click", downloadSelectedModels);
+
     $("models-clear-all").addEventListener("click", () => {
-      if (!(app.models?.present_count > 0) || app.modelsRemoving) return;
+      if (!(app.models?.present_count > 0) || modelsBusy()) return;
       app.confirmModelAction = app.confirmModelAction?.type === "clear" ? null : {type: "clear"};
       renderModels();
       queueFit();
@@ -2573,17 +3120,164 @@
 
     $("models-clear-selection").addEventListener("click", () => {
       app.selectedModels.clear();
-      if (app.confirmModelAction?.type === "selected") app.confirmModelAction = null;
+      app.modelsSelectedOnly = false;
+      if (app.confirmModelAction?.type === "selected" || app.confirmModelAction?.type === "managed-review") {
+        app.confirmModelAction = null;
+      }
       renderModels();
       queueFit();
     });
 
     $("models-remove-selected").addEventListener("click", () => {
-      if (!app.selectedModels.size || app.modelsRemoving) return;
+      if (!app.selectedModels.size || modelsBusy()) return;
+      if (isManagedModels()) {
+        const localKeys = (app.models?.items || [])
+          .filter((item) => app.selectedModels.has(item.key) && item.present)
+          .map((item) => item.key);
+        if (!localKeys.length) return;
+        reviewManagedRemoval(localKeys);
+        return;
+      }
       app.confirmModelAction = app.confirmModelAction?.type === "selected" ? null : {type: "selected"};
       renderModels();
       queueFit();
     });
+
+    // Jobs tab bindings
+    $("jobs-refresh").addEventListener("click", async () => {
+      if (await loadSection("jobs")) toast("Jobs refreshed.");
+    });
+
+    $("jobs-filter").addEventListener("change", (event) => {
+      app.jobsFilter = event.target.value;
+      renderJobs();
+      queueFit();
+    });
+
+    $("jobs-finishing-variant").addEventListener("change", (event) => {
+      app.selectedFinishingVariant = event.target.value === "" ? null : Number(event.target.value);
+      renderJobs();
+    });
+
+    $("jobs-cancel-btn").addEventListener("click", guard(async () => {
+      if (!app.selectedJobId || app.jobsBusy) return;
+      app.jobsBusy = true;
+      renderJobs();
+      try {
+        const data = await post(`/jobs/${encodeURIComponent(app.selectedJobId)}/cancel`, {});
+        app.jobs = {jobs: data.jobs, counts: data.counts};
+        app.jobsActionStatus = data.message || "Cancellation requested.";
+        app.jobsActionError = false;
+        renderHeroAndTiles();
+        renderJobs();
+        scheduleJobsPoll(2000);
+        toast(app.jobsActionStatus);
+      } finally {
+        app.jobsBusy = false;
+        renderJobs();
+        queueFit();
+      }
+    }));
+
+    $("jobs-retry-btn").addEventListener("click", guard(async () => {
+      const variants = [...app.selectedFailedVariants];
+      if (!app.selectedJobId || !variants.length || app.jobsBusy) return;
+      app.jobsBusy = true;
+      renderJobs();
+      try {
+        const data = await post(`/jobs/${encodeURIComponent(app.selectedJobId)}/retry`, {variants});
+        app.jobs = {jobs: data.jobs, counts: data.counts};
+        if (data.job_id) app.selectedJobId = data.job_id;
+        app.jobsActionStatus = data.message || "Retry started.";
+        app.jobsActionError = false;
+        renderHeroAndTiles();
+        renderJobs();
+        scheduleJobsPoll(2000);
+        toast(app.jobsActionStatus);
+      } finally {
+        app.jobsBusy = false;
+        renderJobs();
+        queueFit();
+      }
+    }));
+
+    $("jobs-finishing-btn").addEventListener("click", guard(async () => {
+      if (!app.selectedJobId || app.selectedFinishingVariant == null || app.jobsBusy) return;
+      app.jobsBusy = true;
+      renderJobs();
+      try {
+        const data = await post(`/jobs/${encodeURIComponent(app.selectedJobId)}/retry-finishing`, {
+          variant: app.selectedFinishingVariant,
+        });
+        app.jobs = {jobs: data.jobs, counts: data.counts};
+        if (data.job_id) app.selectedJobId = data.job_id;
+        app.jobsActionStatus = data.message || "Finishing retry started.";
+        app.jobsActionError = false;
+        renderHeroAndTiles();
+        renderJobs();
+        scheduleJobsPoll(2000);
+        toast(app.jobsActionStatus);
+      } finally {
+        app.jobsBusy = false;
+        renderJobs();
+        queueFit();
+      }
+    }));
+
+    $("jobs-show-key").addEventListener("click", guard(async () => {
+      const data = await request("GET", "/jobs/recovery-key");
+      const input = $("jobs-recovery-key");
+      input.value = data.recovery_key || "";
+      input.type = "text";
+      $("jobs-toggle-key").hidden = false;
+      $("jobs-toggle-key").textContent = "Hide";
+      toast("Browser recovery key loaded.");
+    }));
+
+    $("jobs-toggle-key").addEventListener("click", () => {
+      const input = $("jobs-recovery-key");
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      $("jobs-toggle-key").textContent = showing ? "Reveal" : "Hide";
+    });
+
+    $("jobs-restore-form").addEventListener("submit", guard(async (event) => {
+      event.preventDefault();
+      const key = $("jobs-recovery-input").value.trim();
+      if (!key) {
+        app.jobsRecoveryStatus = "Paste a browser recovery key first.";
+        app.jobsRecoveryError = true;
+        renderJobs();
+        return;
+      }
+      const response = await fetch("/workspace/owner/recover", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({key}),
+      });
+      if (!response.ok) {
+        app.jobsRecoveryStatus = "Invalid browser recovery key.";
+        app.jobsRecoveryError = true;
+        renderJobs();
+        toast("Invalid browser recovery key.", true);
+        return;
+      }
+      try {
+        (window.top || window.parent || window).location.reload();
+      } catch {
+        window.location.reload();
+      }
+    }));
+
+    $("jobs-reconcile").addEventListener("click", guard(async () => {
+      const data = await post("/jobs/reconcile", {});
+      app.jobs = {jobs: data.jobs, counts: data.counts};
+      app.jobsRecoveryStatus = data.message || "Backend history reconciled.";
+      app.jobsRecoveryError = false;
+      renderHeroAndTiles();
+      renderJobs();
+      toast(app.jobsRecoveryStatus);
+    }));
 
     $("models-confirm-cancel").addEventListener("click", () => {
       app.confirmModelAction = null;
@@ -2655,7 +3349,12 @@
       }).observe(frame || document.documentElement);
     };
     whenShown(() => {
-      for (const key of ["backend", "llm", "gemini", "hf", "projects", "session"]) loadSection(key);
+      for (const key of ["backend", "llm", "gemini", "hf", "projects", "jobs", "session"]) loadSection(key);
+      scheduleJobsPoll(2000);
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) stopJobsPoll();
+      else scheduleJobsPoll(2000);
     });
 
     bind();

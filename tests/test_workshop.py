@@ -315,24 +315,21 @@ class ModelManagerTests(unittest.TestCase):
         ui = manager_module.build_ui(self.manager, (runtime, WorkspaceStore(data / "h3-workspace")))
         blocks = ui.blocks.values()
         labels = {getattr(block, "label", None) for block in blocks}
-        self.assertTrue({"Create", "Media", "Models", "Jobs", "System"} <= labels)
+        self.assertTrue({"Create", "Media", "System"} <= labels)
         tabs = next(block for block in blocks if isinstance(block, gr.Tabs))
         self.assertEqual([child.label for child in tabs.children],
-                         ["Create", "Media", "Models", "Jobs", "System"])
+                         ["Create", "Media", "System"])
         self.assertTrue(all(isinstance(child, gr.Tab) for child in tabs.children))
         self.assertGreaterEqual(len(getattr(ui, "h3_routes", ())), 9)
-        models_tab = next(child for child in tabs.children if child.label == "Models")
-        load_event = next(dep for dep in ui.config["dependencies"]
-                          if dep["backend_fn"] and
-                          (models_tab._id, "select") in map(tuple, dep["targets"]) and
-                          ui.fns[dep["id"]].fn.__name__ == "load")
-        load = ui.fns[load_event["id"]].fn
-        payload, approval = load()
-        self.assertIsNone(approval)
-        data = json.loads(payload)
-        visible = [key for key, _, _, state, *_ in data["rows"]
-                   if data["families"][key] == "Soundstage" and state == "Missing"]
-        self.assertEqual(data["canonical"]["singularity_fl2va"], data["canonical"]["singularity_ref2va"])
+        from h3_ui.system.page import install_system_page
+        system_route = next(r for r in ui.h3_routes if getattr(r, "func", None) is install_system_page)
+        system_pages = system_route.keywords["pages"]
+        data = system_pages.models_inventory(refresh=True)
+        self.assertTrue(data["managed"])
+        by_key = {item["key"]: item for item in data["items"]}
+        visible = [item["key"] for item in data["items"]
+                   if item["family"] == "Soundstage" and item["state"] == "Missing"]
+        self.assertEqual(by_key["singularity_fl2va"]["canonical_id"], by_key["singularity_ref2va"]["canonical_id"])
         self.assertIn("soundstage_sam31", visible)
         self.assertTrue(all(key.startswith("soundstage_") for key in visible))
 
@@ -358,7 +355,10 @@ class ModelManagerTests(unittest.TestCase):
         self.assertTrue(ui.get_config_file()["fill_width"])
         tabs = next(block for block in ui.blocks.values() if isinstance(block, gr.Tabs))
         self.assertEqual([child.label for child in tabs.children],
-                         ["Create", "Media", "Jobs", "System"])
+                         ["Create", "Media", "System"])
+        from h3_ui.system.page import install_system_page
+        system_route = next(r for r in ui.h3_routes if getattr(r, "func", None) is install_system_page)
+        self.assertFalse(system_route.keywords["pages"].models_inventory(refresh=True)["managed"])
         buttons = {block.value for block in ui.blocks.values() if type(block).__name__ == "Button"}
         self.assertNotIn("Reload shared volume", buttons)
 

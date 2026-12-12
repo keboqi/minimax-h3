@@ -1162,6 +1162,58 @@ a:hover { text-decoration: underline; }
 .transfer-item-name { font-size: 14.5px; }
 .pill.solid-pill { background: var(--accent); color: var(--accent-ink); }
 
+/* Jobs tab & merged Models catalog --------------------------------------- */
+.jobs-row-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.jobs-row-btn:hover { color: var(--ink); }
+.jobs-outputs-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.jobs-outputs-list a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink);
+  font-size: 13px;
+  word-break: break-all;
+}
+.jobs-ledger,
+.models-review-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow: auto;
+  font-size: 12px;
+}
+.models-repo-sub {
+  display: block;
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 767px) {
   .app { padding: 12px 6px 24px; }
   .prow-meta { order: 5; flex-basis: 100%; padding-left: 62px; justify-content: flex-start; }
