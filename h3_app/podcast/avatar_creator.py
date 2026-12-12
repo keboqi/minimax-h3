@@ -858,12 +858,16 @@ def slice_and_pack_bcpuppet(
     neck_y = float(hy + hh)
 
     yy = np.arange(ch)[:, None]
+    xx = np.arange(cw)[None, :]
     # Hats/caps/headbands classified as `clothes` above neck_y move with the head (`front_hair`).
-    headwear_m = parts["clothes"] & (yy < int(neck_y - max(8, hh * 0.1)))
+    # Also discard anti-aliased red+yellow=orange (`neck`) and white+black=grey (`clothes`) specks
+    # above the chin line (art.md §5: ignore stray orange pixels along the bangs/face boundary).
+    below_chin = yy >= int(neck_y - max(24.0, hh * 0.08))
+    headwear_m = parts["clothes"] & (yy < int(hy + hh * 0.25)) & (~face_core_m)
     if np.any(headwear_m):
         front_hair_m = front_hair_m | headwear_m
     hair_all_m = front_hair_m | side_hair_m | back_hair_m
-    body_m = (parts["clothes"] & (~headwear_m)) | parts["neck"]
+    body_m = ((parts["clothes"] & (~headwear_m)) | parts["neck"]) & below_chin
 
     fg_box = _bbox_of(fg_mask, pad=0) or (0, 0, cw, ch)
     top_y = float(fg_box[1])
@@ -902,7 +906,6 @@ def slice_and_pack_bcpuppet(
         layers.append(entry)
 
     # 1. Back hair (hanging hair behind neck/shoulders — never steals temple/crown hair from head!)
-    xx = np.arange(cw)[None, :]
     hanging_back_hair_m = back_hair_m & (yy >= int(head_cy)) & (~face_core_m)
     bh_box = _bbox_of(hanging_back_hair_m, pad=4)
     if bh_box:
@@ -927,26 +930,54 @@ def slice_and_pack_bcpuppet(
     face_a = np.minimum(fg_alpha, _feather_mask(head_full_m, 1))
     _add_layer("face", "textures/face.png", base_rgb, face_a, face_box_full, group="head", depth=0.0)
 
-    # 4. Left & Right Eyes (locate primarily from Snapback `diff(base, lids)` so anti-aliased partmap never clips eyes!)
+    # 4. Left & Right Eyes (strictly anchored to each eye's iris + Snapback diff(base, lids) so stray
+    #    black outline pixels on hair/ears/chin NEVER blow up eye_L/eye_R boxes!)
     base_f = base_rgb.astype(np.float32)
     lids_diff = np.mean(np.abs(lids_rgb.astype(np.float32) - base_f), axis=2)
-    upper_face_gate = face_core_m & (yy >= int(hy - 8)) & (yy <= int(head_cy + head_ry * 0.42))
+    upper_face_gate = face_core_m & (yy >= int(hy - 8)) & (yy <= int(head_cy + head_ry * 0.45))
     lids_changed_all = (lids_diff > 16.0) & upper_face_gate
+    eye_boxes: list[tuple[int, int, int, int]] = []
 
     for side, side_mask in (("L", xx < head_cx), ("R", xx >= head_cx)):
-        pm_eye_m = eyes_all_m & side_mask
+        ir_seed = _largest_component(iris_m & side_mask & face_core_m)
         diff_eye_m = _largest_component(lids_changed_all & side_mask)
-        # Prefer Snapback diff(base, lids) when substantial; fall back to partmap eyes
-        e_m = diff_eye_m if int(diff_eye_m.sum()) >= 36 else pm_eye_m
-        if not np.any(e_m):
+        # Build a tight anatomical search window around this eye's iris (or blink diff)
+        anchor_m = ir_seed if int(ir_seed.sum()) >= 25 else diff_eye_m
+        if not np.any(anchor_m):
+            anchor_m = _largest_component((sclera_m | iris_m) & side_mask & upper_face_gate)
+        if not np.any(anchor_m):
             continue
-        e_box = _bbox_of(e_m | pm_eye_m, pad=8)
+        ab = _bbox_of(anchor_m, pad=0)
+        if not ab:
+            continue
+        ax, ay, aw, ah = ab
+        pad_x = max(24, int(aw * 0.65))
+        pad_y = max(20, int(ah * 0.55))
+        eye_gate = (
+            side_mask
+            & (xx >= max(0, ax - pad_x))
+            & (xx < min(cw, ax + aw + pad_x))
+            & (yy >= max(0, ay - pad_y))
+            & (yy < min(ch, ay + ah + pad_y))
+        )
+        pm_eye_m = (sclera_m | iris_m | lashes_m) & eye_gate
+        e_m = (diff_eye_m & eye_gate) if int((diff_eye_m & eye_gate).sum()) >= 36 else pm_eye_m
+        if not np.any(e_m):
+            e_m = pm_eye_m
+        e_box = _bbox_of(e_m | pm_eye_m, pad=10)
         if not e_box:
             continue
+        eye_boxes.append(e_box)
         ex, ey, ew, eh = e_box
         piv = [round(ex + ew * 0.5, 1), round(ey + eh * 0.55, 1)]
-        # Closed eyelid layer directly from Snapback `lids_rgb` (blends seamlessly onto `base_rgb` skin)
-        lid_a = np.minimum(_feather_mask(_dilate_mask(e_m, 9), 3), fg_alpha)
+        # Closed eyelid layer directly from Snapback `lids_rgb` with smooth elliptical feather covering
+        # the full eye box so no faint open-eye outline ring peeks out when blinking!
+        gy_e, gx_e = np.ogrid[:eh, :ew]
+        ell_e = ((gx_e - ew * 0.5) / max(1.0, ew * 0.49)) ** 2 + ((gy_e - eh * 0.5) / max(1.0, eh * 0.49)) ** 2
+        lid_patch_a = (np.clip((1.0 - ell_e) / 0.25, 0.0, 1.0) * 255.0).astype(np.uint8)
+        lid_a = np.zeros((ch, cw), dtype=np.uint8)
+        lid_a[ey : ey + eh, ex : ex + ew] = lid_patch_a
+        lid_a = np.minimum(lid_a, fg_alpha)
         _add_layer(
             f"eye_{side}_closed",
             f"textures/eye_{side}_closed.png",
@@ -958,19 +989,19 @@ def slice_and_pack_bcpuppet(
             extra={"role": f"lid_{side}"},
         )
         # Open eye sclera + lashes + iris (keep base_rgb exact at neutral gaze; fill catchlights inside iris)
-        scl_m = sclera_m & side_mask & _dilate_mask(e_m | pm_eye_m, 7)
-        ir_m = iris_m & side_mask & _dilate_mask(e_m | pm_eye_m, 7)
+        scl_m = sclera_m & eye_gate
+        ir_m = ir_seed.copy()
         try:
             from scipy import ndimage
 
-            ir_m = ndimage.binary_fill_holes(ir_m) & (~lashes_m)
+            ir_m = ndimage.binary_fill_holes(ir_m) & (~lashes_m) & eye_gate
         except Exception:
             pass
         scl_color = np.median(base_rgb[scl_m], axis=0).astype(np.uint8) if np.any(scl_m) else np.array([248, 248, 250], dtype=np.uint8)
         eye_base_rgb = base_rgb.copy()
         if np.any(ir_m):
             eye_base_rgb[ir_m] = scl_color
-        eye_a = np.minimum(_feather_mask(_dilate_mask(e_m | pm_eye_m, 5), 2), fg_alpha)
+        eye_a = np.minimum(_feather_mask(_dilate_mask(pm_eye_m, 5), 2), fg_alpha)
         mask_tex = f"textures/eye_{side}_mask.png"
         scl_opening = _feather_mask((scl_m | ir_m) & (~lashes_m), 1)
         textures[mask_tex] = _crop_rgba_png(np.full_like(base_rgb, 255), scl_opening, e_box)
@@ -1120,9 +1151,24 @@ def slice_and_pack_bcpuppet(
         fh_a = np.minimum(fg_alpha, _feather_mask(front_hair_m, 1))
         _add_layer("front_hair", "textures/front_hair.png", base_rgb, fh_a, fh_box, group="hair_front", depth=0.03)
 
-    br_box = _bbox_of(brows_m, pad=3)
+    # Brows: gate strictly above the eyes so red+blue=purple boundary specks on hair/ears are excluded.
+    if eye_boxes:
+        ey_top = min(b[1] for b in eye_boxes)
+        ey_h = max(b[3] for b in eye_boxes)
+        ex_min = min(b[0] for b in eye_boxes)
+        ex_max = max(b[0] + b[2] for b in eye_boxes)
+        brow_gate = (
+            (yy >= max(0, int(ey_top - ey_h * 0.85)))
+            & (yy <= int(ey_top + 12))
+            & (xx >= max(0, int(ex_min - 24)))
+            & (xx <= min(cw, int(ex_max + 24)))
+        )
+        clean_brows_m = brows_m & brow_gate
+    else:
+        clean_brows_m = brows_m & face_core_m
+    br_box = _bbox_of(clean_brows_m, pad=3)
     if br_box:
-        br_a = np.minimum(fg_alpha, _feather_mask(brows_m, 1))
+        br_a = np.minimum(fg_alpha, _feather_mask(clean_brows_m, 1))
         _add_layer("brows", "textures/brows.png", base_rgb, br_a, br_box, group="head", depth=0.0)
 
     profile_id = (AVATAR_STYLES.get(style) or AVATAR_STYLES["anime"])["profile_id"]
