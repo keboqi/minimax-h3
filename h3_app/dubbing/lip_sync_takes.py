@@ -45,7 +45,7 @@ def window_cache_key(
 ) -> str:
     """Deterministic key for caching one rendered window so retries/edits skip unchanged shots."""
     payload = {
-        "version": {"h3": 7, "musetalk": 7, "tbdub": 1}.get(engine, 5),
+        "version": {"h3": 7, "musetalk": 7, "tbdub": 2}.get(engine, 5),
         "engine": str(engine),
         "dub": video_fingerprint(dub),
         "window": [

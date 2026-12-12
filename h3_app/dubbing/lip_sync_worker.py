@@ -847,8 +847,36 @@ def _ensure_tbdub_weights(root: Path, mode: str, progress) -> Path:
     return base
 
 
+def _read_tbdub_rgb(stream, count: int):
+    """Read one packed RGB crop at a time from the isolated worker's binary stdin."""
+    import numpy as np
+
+    size = TBDUB_CROP_SIZE
+    for index in range(count):
+        data = stream.read(size * size * 3)
+        if len(data) != size * size * 3:
+            raise RuntimeError(f"Incomplete TBDub crop {index + 1}/{count}.")
+        yield np.frombuffer(data, dtype=np.uint8).reshape(size, size, 3)
+
+
+def _tbdub_landmark_box(detections, tracked):
+    """Prefer a detection overlapping the speaker over a more confident bystander."""
+    best = tracked
+    best_rank = None
+    size = TBDUB_CROP_SIZE
+    for detection in detections:
+        rel = detection.location_data.relative_bounding_box
+        x, y = int(rel.xmin * size), int(rel.ymin * size)
+        box = (x, y, x + int(rel.width * size), y + int(rel.height * size))
+        overlap = _box_iou(box, tracked) if tracked is not None else 1.0
+        rank = (overlap, detection.score[0])
+        if overlap > 0 and (best_rank is None or rank > best_rank):
+            best, best_rank = box, rank
+    return best
+
+
 def _tbdub_preprocess_crop_in_process(
-    video_path: str,
+    frame_count: int,
     model_path: str,
     report_path: str,
     fallback_boxes_path: str | None = None,
@@ -867,12 +895,10 @@ def _tbdub_preprocess_crop_in_process(
     import numpy as np
 
     _ensure_src_on_path()
-    from preprocessing import build_face_bbox_from_landmarks, frames_bgr_to_pil_from_video, process_bbox
+    from preprocessing import build_face_bbox_from_landmarks, process_bbox
     from preprocessing_mediapipe import crop_detected_face
 
-    frames = frames_bgr_to_pil_from_video(video_path)
-    if not frames:
-        raise ValueError("The cropped video contains no readable frames.")
+    width = height = TBDUB_CROP_SIZE
     fallback_boxes: list[list[int] | None] = []
     if fallback_boxes_path and Path(fallback_boxes_path).is_file():
         fallback_boxes = json.loads(Path(fallback_boxes_path).read_text(encoding="utf-8"))
@@ -882,23 +908,14 @@ def _tbdub_preprocess_crop_in_process(
         mp.solutions.face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5) as far,
         mp.solutions.face_detection.FaceDetection(model_selection=0, min_detection_confidence=0.5) as near,
     ):
-        for index, frame in enumerate(frames):
-            pixels = np.asarray(frame)
+        for index, pixels in enumerate(_read_tbdub_rgb(sys.stdin.buffer, frame_count)):
             result = far.process(pixels)
             detections = result.detections or near.process(pixels).detections or []
+            tracked = fallback_boxes[index] if index < len(fallback_boxes) else None
+            selected = _tbdub_landmark_box(detections, tracked)
             box = None
-            if detections:
-                detection = max(detections, key=lambda item: item.score[0])
-                rel = detection.location_data.relative_bounding_box
-                width, height = frame.size
-                box = SimpleNamespace(
-                    origin_x=int(rel.xmin * width),
-                    origin_y=int(rel.ymin * height),
-                    width=int(rel.width * width),
-                    height=int(rel.height * height),
-                )
-            elif index < len(fallback_boxes) and fallback_boxes[index]:
-                fx1, fy1, fx2, fy2 = fallback_boxes[index]
+            if selected is not None:
+                fx1, fy1, fx2, fy2 = selected
                 box = SimpleNamespace(
                     origin_x=int(fx1),
                     origin_y=int(fy1),
@@ -916,7 +933,7 @@ def _tbdub_preprocess_crop_in_process(
     )
     landmarks: list[Any] = []
     with mp_vision.FaceLandmarker.create_from_options(options) as landmarker:
-        for index, face_input in enumerate(face_inputs):
+        for face_input in face_inputs:
             points = None
             if face_input is not None:
                 crop, matrix = face_input
@@ -926,7 +943,7 @@ def _tbdub_preprocess_crop_in_process(
                         [(pt.x * 256, pt.y * 256, 1) for pt in result.face_landmarks[0]],
                         dtype=np.float32,
                     )
-                    points = (local @ matrix.T) / np.array(frames[index].size, dtype=np.float32)
+                    points = (local @ matrix.T) / TBDUB_CROP_SIZE
             landmarks.append(points)
 
     valid = np.array([pts is not None for pts in landmarks], dtype=bool)
@@ -943,13 +960,12 @@ def _tbdub_preprocess_crop_in_process(
         for coord in range(stacked.shape[2]):
             interpolated[:, pt_idx, coord] = np.interp(x_grid, indices, stacked[:, pt_idx, coord])
 
-    width, height = frames[0].size
     boxes = build_face_bbox_from_landmarks(interpolated, width, height)
     boxes, case_flag = process_bbox(boxes, width, height, force_fix=False)
     report = {
         "success": True,
-        "frames": len(frames),
-        "bboxes": boxes,
+        "frames": frame_count,
+        "bboxes": np.asarray(boxes).tolist(),
         "crop_mode": int(case_flag),
         "missing_frames": np.flatnonzero(~valid).tolist(),
     }
@@ -957,13 +973,14 @@ def _tbdub_preprocess_crop_in_process(
 
 
 def _preprocess_tbdub_crop(
-    crop_video: Path,
+    crops_rgb: Any,
     landmarker_path: Path,
     fallback_boxes: Sequence[tuple[int, int, int, int] | None],
     tbdub_dir: Path,
 ) -> tuple[list[Any], list[Any], list[list[int]], int]:
     """Run MediaPipe preprocessing on the 512x512 crop in an isolated CPU subprocess."""
-    from preprocessing import crop_and_resize_frames, frames_bgr_to_pil_from_video
+    from PIL import Image
+    from preprocessing import crop_and_resize_frames
 
     with tempfile.TemporaryDirectory(prefix="tbdub-mp-") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -985,8 +1002,8 @@ def _preprocess_tbdub_crop(
             "faulthandler",
             str(Path(__file__).resolve()),
             "tbdub-preprocess",
-            "--video",
-            str(crop_video),
+            "--frames",
+            str(len(crops_rgb)),
             "--model",
             str(landmarker_path),
             "--report",
@@ -994,16 +1011,23 @@ def _preprocess_tbdub_crop(
             "--fallback-boxes",
             str(fallback_path),
         ]
-        completed = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        # Both processes see exactly the same pixels, without a lossy intermediate MP4.
+        try:
+            completed = subprocess.run(
+                cmd, env=env, input=memoryview(crops_rgb).cast("B"),
+                capture_output=True, check=False, timeout=max(120, len(crops_rgb) * 2),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"TBDub landmark alignment timed out after {exc.timeout}s.") from exc
         report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
         if completed.returncode != 0 or not report.get("success"):
-            detail = report.get("error") or (completed.stderr or completed.stdout or "").strip()[-300:]
+            detail = report.get("error") or (completed.stderr or completed.stdout or b"")[-500:].decode(errors="replace").strip()
             raise RuntimeError(detail or "TBDub MediaPipe preprocessing failed.")
 
-    raw_frames = frames_bgr_to_pil_from_video(str(crop_video))
     boxes = report["bboxes"]
-    if len(raw_frames) != len(boxes):
+    if len(crops_rgb) != len(boxes):
         raise RuntimeError("Video frame count changed during TBDub preprocessing.")
+    raw_frames = [Image.fromarray(frame) for frame in crops_rgb]
     ref_frames = crop_and_resize_frames(raw_frames, boxes)
     return raw_frames, ref_frames, boxes, int(report.get("crop_mode", 0))
 
@@ -1445,11 +1469,122 @@ class Worker:
         _write_cfr_mp4(out_frames, output_path, src_fps)
         return {"output_path": str(output_path), "frames": len(out_frames)}
 
-    def _render_tbdub(self, request: dict) -> dict:
-        import cv2
-        import numpy as np
+    def _infer_tbdub(self, bundle, audio_16k, raw_video, reference_video, bboxes, seed):
+        """Denoise overlapping clips and decode once, releasing tensors before compositing."""
         import torch
 
+        tbdub_dir = bundle["tbdub_dir"]
+        tbdub_mode = bundle["mode"]
+        real_length = len(reference_video)
+        pipeline = bundle["pipeline"]
+        prompt_embedding = bundle["prompt_embedding"]
+        args = bundle["args"]
+
+        _ensure_src_on_path()
+        _ensure_modelscope_shim()
+        from video_utils import (
+            blend_crop_video_with_ref,
+            color_correction_lab,
+            make_pingpong_indices,
+            paste_video_back,
+        )
+
+        is_student = tbdub_mode == "student"
+        stride = TBDUB_CLIP_FRAMES - TBDUB_MOTION_FRAMES
+        # The prepared WAV has exactly 640 samples per target frame. Counting
+        # samples via floating-point seconds can drop the last frame.
+        preroll = TBDUB_MOTION_FRAMES if is_student else 0
+        num_clips = max(1, math.ceil((real_length + preroll - TBDUB_MOTION_FRAMES) / stride))
+        required_video_length = num_clips * stride + TBDUB_MOTION_FRAMES - preroll
+        indices = make_pingpong_indices(len(reference_video), required_video_length)
+        ref_seq = [reference_video[i] for i in indices]
+        model_ref = ([ref_seq[0]] * TBDUB_MOTION_FRAMES + ref_seq) if is_student else ref_seq
+        num_steps = int(getattr(args, "num_student_steps", 2)) if is_student else int(getattr(args, "num_inference_steps", 30))
+        sigma_shift = float(getattr(args, "sigma_shift", 1.0 if is_student else 5.0))
+        motion_from_latents = bool(getattr(args, "motion_from_latents", is_student))
+        ref_cfg_scale = float(getattr(args, "ref_cfg_scale", 2.0))
+        audio_cfg_scale = float(getattr(args, "audio_cfg_scale", 6.0))
+        mode_label = "Student" if is_student else "Teacher"
+        motion_video = model_ref[:TBDUB_MOTION_FRAMES] if is_student else None
+        motion_latents = None
+        hubert_features = None
+        latent_segments = []
+        clip_start = 0
+        with _cwd(tbdub_dir), torch.inference_mode(), contextlib.ExitStack() as cleanup:
+            if bundle.get("cpu_offload"):
+                cleanup.callback(pipeline.load_models_to_device, [])
+            for clip_index in range(num_clips):
+                self.progress(
+                    f"Denoising TBDub {mode_label} (clip {clip_index + 1}/{num_clips}, {num_steps} steps)"
+                )
+                audio_start = clip_start - preroll
+                clip_seed = seed + clip_index if is_student else seed
+                reference_clip = model_ref[clip_start : clip_start + TBDUB_CLIP_FRAMES]
+                generated_clip, outputs = pipeline(
+                    ref_video=reference_clip,
+                    start_idx=audio_start,
+                    audio_npy_path=None,
+                    audio_wav_path=str(audio_16k),
+                    hubert_feat=hubert_features,
+                    per_chunk_audio=False,
+                    prompt="",
+                    prompt_emb=prompt_embedding,
+                    motion_video=motion_video,
+                    motion_latents=motion_latents,
+                    height=TBDUB_CROP_SIZE,
+                    width=TBDUB_CROP_SIZE,
+                    num_frames=TBDUB_CLIP_FRAMES,
+                    motion_latents_num_frames=TBDUB_MOTION_LATENT_FRAMES,
+                    ref_cfg_scale=ref_cfg_scale,
+                    audio_cfg_scale=audio_cfg_scale,
+                    num_inference_steps=num_steps,
+                    sigma_shift=sigma_shift,
+                    seed=clip_seed,
+                    use_dynamic_cfg=not is_student,
+                    cfg_merge=not is_student,
+                    replace_border_latents=True,
+                    replace_border_latents_width=1,
+                    replace_border_each_step=not is_student,
+                    decode_output=not motion_from_latents and clip_index + 1 < num_clips,
+                )
+                if hubert_features is None:
+                    hubert_features = outputs.get("hubert_feat")
+                output_latents = outputs["latents"]
+                if clip_index + 1 < num_clips and motion_from_latents:
+                    motion_video = None
+                    motion_latents = output_latents[:, :, -TBDUB_MOTION_LATENT_FRAMES:].clone()
+                elif clip_index + 1 < num_clips:
+                    generated_clip = color_correction_lab(generated_clip, reference_clip)
+                    motion_video = generated_clip[-TBDUB_MOTION_FRAMES:]
+                latent_segments.append(
+                    output_latents if clip_index == 0 else output_latents[:, :, TBDUB_MOTION_LATENT_FRAMES:]
+                )
+                clip_start += stride
+            self.progress(f"Decoding TBDub {mode_label} video")
+            all_latents = latent_segments[0] if num_clips == 1 else torch.cat(latent_segments, dim=2)
+            del latent_segments, output_latents, outputs, motion_latents, hubert_features
+            pipeline.load_models_to_device(["vae"])
+            decoded = pipeline.vae.decode(
+                all_latents,
+                device=pipeline.device,
+                tiled=False,
+                tile_size=(32, 32),
+                tile_stride=(16, 16),
+            )
+            generated_video = pipeline.vae_output_to_video(decoded)
+        del decoded, all_latents
+        if is_student:
+            generated_video = generated_video[TBDUB_MOTION_FRAMES:]
+        if len(generated_video) < real_length:
+            raise RuntimeError(f"TBDub decoded {len(generated_video)} frames, expected at least {real_length}.")
+        generated_video = generated_video[:real_length]
+        generated_video = color_correction_lab(generated_video, reference_video)
+        blended_video = blend_crop_video_with_ref(
+            generated_video, reference_video, replace_border_latents_width=1,
+        )
+        return paste_video_back(blended_video, raw_video, bboxes)
+
+    def _render_tbdub(self, request: dict) -> dict:
         video_path = Path(request["video_path"])
         audio_path = Path(request["audio_path"])
         output_path = Path(request["output_path"])
@@ -1463,21 +1598,27 @@ class Worker:
 
         frames_24, _ = _read_video_frames(video_path)
         src_count = len(frames_24)
+        expected = int(request.get("source_frames", src_count))
+        if src_count != expected:
+            raise RuntimeError(f"TBDub input slice has {src_count} frames, expected {expected}.")
         height, width = frames_24[0].shape[:2]
 
         # TBDub operates at 25 fps (50 Hz HuBERT = 2 audio steps per video frame).
         dst_count = max(1, round(src_count * TBDUB_FPS / src_fps))
         idx_24_to_25 = resample_frame_indices(src_count, dst_count)
-        frames_25 = [frames_24[i] for i in idx_24_to_25]
-        scaled_target = None
-        if face_target is not None:
-            tf = max(0, min(dst_count - 1, round(int(face_target[2]) * TBDUB_FPS / src_fps)))
-            scaled_target = (int(face_target[0]), int(face_target[1]), tf)
+        idx_25_to_24 = resample_frame_indices(dst_count, src_count)
+        weights_24 = temporal_opacity_weights(src_count, active_start, active_end)
+        self.progress(f"Tracking faces across {src_count} source frames")
+        # Track in source time so duplicate frames don't bias detection or shift the anchor.
+        detections = _detect_faces_per_frame(frames_24, get_analyzer=self._get_face_analyzer)
+        tracked = select_target_face(detections, face_target)
+        detections_25 = [detections[i] for i in idx_24_to_25]
+        boxes_25 = _smooth_boxes([tracked[i] for i in idx_24_to_25], width, height)
+        if not any(w > 0 and boxes_25[j] is not None for j, w in zip(idx_25_to_24, weights_24)):
+            raise RuntimeError("No face detected for TBDub rendering in active lip-sync frames.")
 
-        detections_25 = _detect_faces_per_frame(frames_25, get_analyzer=self._get_face_analyzer)
-        boxes_25 = _smooth_boxes(select_target_face(detections_25, scaled_target), width, height)
-        if not any(box is not None for box in boxes_25):
-            raise RuntimeError("No detected face in lip-sync window.")
+        import cv2
+        import numpy as np
 
         crop_track = tbdub_crop_track(boxes_25)
         other_faces_25 = [
@@ -1486,9 +1627,11 @@ class Worker:
         ]
 
         # Build smoothed 512x512 25fps face crops with bystander faces blurred (hukikae strategy).
-        crop_frames_bgr: list[Any] = []
+        crops_rgb = np.empty((dst_count, TBDUB_CROP_SIZE, TBDUB_CROP_SIZE, 3), dtype=np.uint8)
         fallback_boxes: list[tuple[int, int, int, int] | None] = []
-        for frame, crop, box, others in zip(frames_25, crop_track, boxes_25, other_faces_25):
+        for i, source_index in enumerate(idx_24_to_25):
+            frame = frames_24[source_index]
+            crop, box, others = crop_track[i], boxes_25[i], other_faces_25[i]
             work = frame.copy() if others else frame
             for ox1, oy1, ox2, oy2 in others:
                 work[oy1:oy2, ox1:ox2] = cv2.GaussianBlur(
@@ -1501,163 +1644,39 @@ class Worker:
                 work, matrix, (TBDUB_CROP_SIZE, TBDUB_CROP_SIZE),
                 flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE,
             )
-            crop_frames_bgr.append(warped)
+            cv2.cvtColor(warped, cv2.COLOR_BGR2RGB, dst=crops_rgb[i])
             fallback_boxes.append(tbdub_project_box_to_crop(box, crop) if box is not None else None)
 
         bundle = self._load_tbdub(tbdub_mode)
-        tbdub_dir = bundle["tbdub_dir"]
-        base = bundle["base"]
-        pipeline = bundle["pipeline"]
-        prompt_embedding = bundle["prompt_embedding"]
-        args = bundle["args"]
-
-        _ensure_src_on_path()
-        _ensure_modelscope_shim()
-        from video_utils import (
-            blend_crop_video_with_ref,
-            color_correction_lab,
-            get_audio_length,
-            get_total_length,
-            make_pingpong_indices,
-            paste_video_back,
-        )
-
         with tempfile.TemporaryDirectory(prefix="tbdub-window-") as tmp_dir:
             tmp_path = Path(tmp_dir)
-            crop_in = tmp_path / "crop_in.mp4"
             audio_16k = tmp_path / "audio_16k.wav"
-            _write_cfr_mp4(crop_frames_bgr, crop_in, TBDUB_FPS)
             _prepare_tbdub_audio(audio_path, dst_count, audio_16k)
 
             self.progress("Aligning face landmarks for TBDub")
             raw_video, reference_video, bboxes, _case_flag = _preprocess_tbdub_crop(
-                crop_in, base / "face_landmarker.task", fallback_boxes, tbdub_dir,
+                crops_rgb, bundle["base"] / "face_landmarker.task", fallback_boxes, bundle["tbdub_dir"],
             )
+            del crops_rgb
 
-            is_student = tbdub_mode == "student"
-            first_clip_preroll = is_student
-            stride = TBDUB_CLIP_FRAMES - TBDUB_MOTION_FRAMES
-            total_length = get_total_length(
-                str(audio_16k),
-                clip_num_frames=TBDUB_CLIP_FRAMES,
-                motion_num_frames=TBDUB_MOTION_FRAMES,
-            )
-            audio_length = get_audio_length(str(audio_16k))
-            real_length = min(dst_count, audio_length, total_length)
-            if real_length <= 0:
-                raise RuntimeError(f"Driving audio has no usable TBDub frames ({audio_length}).")
-
-            if first_clip_preroll:
-                num_clips = max(1, (real_length + stride - 1) // stride)
-                required_video_length = num_clips * stride
-            else:
-                num_clips = 1 + max(0, total_length - TBDUB_CLIP_FRAMES) // stride
-                required_video_length = total_length
-
-            indices = make_pingpong_indices(len(reference_video), required_video_length)
-            ref_seq = [reference_video[i] for i in indices]
-            raw_seq = [raw_video[i] for i in indices]
-            bbox_seq = [bboxes[i] for i in indices]
-            model_ref = ([ref_seq[0]] * TBDUB_MOTION_FRAMES + ref_seq) if first_clip_preroll else ref_seq
-
-            num_steps = int(getattr(args, "num_student_steps", 2)) if is_student else int(getattr(args, "num_inference_steps", 30))
-            sigma_shift = float(getattr(args, "sigma_shift", 1.0 if is_student else 5.0))
-            motion_from_latents = bool(getattr(args, "motion_from_latents", is_student))
-            ref_cfg_scale = float(getattr(args, "ref_cfg_scale", 2.0))
-            audio_cfg_scale = float(getattr(args, "audio_cfg_scale", 6.0))
-            mode_label = "Student" if is_student else "Teacher"
-
-            motion_video = model_ref[:TBDUB_MOTION_FRAMES] if first_clip_preroll else None
-            motion_latents = None
-            hubert_features = None
-            latent_segments = []
-            clip_start = 0
-
-            with _cwd(tbdub_dir), torch.inference_mode():
-                for clip_index in range(num_clips):
-                    self.progress(
-                        f"Denoising TBDub {mode_label} (clip {clip_index + 1}/{num_clips}, {num_steps} steps)"
-                    )
-                    audio_start = clip_start - TBDUB_MOTION_FRAMES if first_clip_preroll else clip_start
-                    clip_seed = seed + clip_index if is_student else seed
-                    reference_clip = model_ref[clip_start : clip_start + TBDUB_CLIP_FRAMES]
-                    generated_clip, outputs = pipeline(
-                        ref_video=reference_clip,
-                        start_idx=audio_start,
-                        audio_npy_path=None,
-                        audio_wav_path=str(audio_16k),
-                        hubert_feat=hubert_features,
-                        per_chunk_audio=False,
-                        prompt="",
-                        prompt_emb=prompt_embedding,
-                        motion_video=motion_video,
-                        motion_latents=motion_latents,
-                        height=TBDUB_CROP_SIZE,
-                        width=TBDUB_CROP_SIZE,
-                        num_frames=TBDUB_CLIP_FRAMES,
-                        motion_latents_num_frames=TBDUB_MOTION_LATENT_FRAMES,
-                        ref_cfg_scale=ref_cfg_scale,
-                        audio_cfg_scale=audio_cfg_scale,
-                        num_inference_steps=num_steps,
-                        sigma_shift=sigma_shift,
-                        seed=clip_seed,
-                        use_dynamic_cfg=not is_student,
-                        cfg_merge=not is_student,
-                        replace_border_latents=True,
-                        replace_border_latents_width=1,
-                        replace_border_each_step=not is_student,
-                        decode_output=not motion_from_latents,
-                    )
-                    if hubert_features is None:
-                        hubert_features = outputs.get("hubert_feat")
-                    output_latents = outputs["latents"]
-                    if motion_from_latents:
-                        motion_video = None
-                        motion_latents = output_latents[:, :, -TBDUB_MOTION_LATENT_FRAMES:].clone()
-                    else:
-                        generated_clip = color_correction_lab(generated_clip, reference_clip)
-                        motion_video = generated_clip[-TBDUB_MOTION_FRAMES:]
-                    latent_segments.append(
-                        output_latents if clip_index == 0 else output_latents[:, :, TBDUB_MOTION_LATENT_FRAMES:]
-                    )
-                    clip_start += stride
-
-                self.progress(f"Decoding TBDub {mode_label} video")
-                all_latents = torch.cat(latent_segments, dim=2)
-                pipeline.load_models_to_device(["vae"])
-                decoded = pipeline.vae.decode(
-                    all_latents,
-                    device=pipeline.device,
-                    tiled=False,
-                    tile_size=(32, 32),
-                    tile_stride=(16, 16),
-                )
-                generated_video = pipeline.vae_output_to_video(decoded)
-                if bundle.get("cpu_offload"):
-                    pipeline.load_models_to_device([])
-
-            if first_clip_preroll:
-                generated_video = generated_video[TBDUB_MOTION_FRAMES:]
-            generated_video = generated_video[:real_length]
-            generated_video = color_correction_lab(generated_video, ref_seq[:real_length])
-            blended_video = blend_crop_video_with_ref(
-                generated_video, ref_seq[:real_length], replace_border_latents_width=1,
-            )
-            pasted_crop_pil = paste_video_back(blended_video, raw_seq[:real_length], bbox_seq[:real_length])
+            pasted_crop_pil = self._infer_tbdub(bundle, audio_16k, raw_video, reference_video, bboxes, seed)
+            del raw_video, reference_video
+            if len(pasted_crop_pil) != dst_count:
+                raise RuntimeError(f"TBDub returned {len(pasted_crop_pil)} frames, expected {dst_count}.")
             synced_crops_25 = [
                 cv2.cvtColor(np.asarray(frame.convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2BGR)
                 for frame in pasted_crop_pil
             ]
+            del pasted_crop_pil
 
+        self.progress("Blending TBDub results into source frames")
         # Paste synced 512x512 25fps crops back onto 24fps source frames (hukikae.paste strategy).
-        idx_25_to_24 = resample_frame_indices(dst_count, src_count)
-        weights_24 = temporal_opacity_weights(src_count, active_start, active_end)
         out_frames = []
         rendered = 0
         feather_scale = max(0.3, float(feather) / 6.0)
         for orig, j, weight in zip(frames_24, idx_25_to_24, weights_24):
             box = boxes_25[j]
-            if box is None or j >= len(synced_crops_25) or weight <= 0.0:
+            if box is None or weight <= 0.0:
                 out_frames.append(orig)
                 continue
             x1, y1, x2, y2 = box
@@ -1697,7 +1716,8 @@ class Worker:
                 mask *= 1.0 - away
             alpha = np.clip(mask * float(weight), 0.0, 1.0)[..., None]
 
-            frame_out = orig.copy()
+            # Source frames are private to this window and no longer needed for inference.
+            frame_out = orig
             roi = frame_out[ry0:ry1, rx0:rx1].astype(np.float32)
             frame_out[ry0:ry1, rx0:rx1] = np.clip(back * alpha + roi * (1.0 - alpha) + 0.5, 0, 255).astype(np.uint8)
             out_frames.append(frame_out)
@@ -1740,11 +1760,11 @@ if __name__ == "__main__":
         import argparse
 
         parser = argparse.ArgumentParser()
-        parser.add_argument("--video", required=True)
+        parser.add_argument("--frames", required=True, type=int)
         parser.add_argument("--model", required=True)
         parser.add_argument("--report", required=True)
         parser.add_argument("--fallback-boxes", default=None)
         opts = parser.parse_args(sys.argv[2:])
-        _tbdub_preprocess_crop_in_process(opts.video, opts.model, opts.report, opts.fallback_boxes)
+        _tbdub_preprocess_crop_in_process(opts.frames, opts.model, opts.report, opts.fallback_boxes)
     else:
         raise SystemExit(f"Unknown command: {sys.argv[1]}")

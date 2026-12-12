@@ -191,6 +191,41 @@ class LipSyncWorkerRenderTests(unittest.TestCase):
         np.testing.assert_array_equal(rendered[1:], synced[1:])
         self.assertTrue(_is_no_face_error(RuntimeError("Face not detected")))
 
+    def test_tbdub_landmarks_follow_target_even_when_bystander_scores_higher(self):
+        def detection(x, confidence):
+            rel = SimpleNamespace(xmin=x, ymin=0.25, width=0.25, height=0.25)
+            return SimpleNamespace(location_data=SimpleNamespace(relative_bounding_box=rel), score=[confidence])
+
+        target = (130, 128, 256, 256)
+        other = detection(0.75, 0.99)
+        both = [other, detection(0.25, 0.6)]
+        choose = lip_sync_worker._tbdub_landmark_box
+        self.assertEqual(choose(both, target), (128, 128, 256, 256))
+        self.assertEqual(choose([other], target), target)
+        self.assertEqual(choose(both, None), (384, 128, 512, 256))
+
+    def test_tbdub_rgb_transport_preserves_channels_and_rejects_truncation(self):
+        size = lip_sync_worker.TBDUB_CROP_SIZE
+        crops = np.empty((2, size, size, 3), dtype=np.uint8)
+        crops[0] = (1, 99, 254)
+        crops[1] = (125, 42, 32)
+        stream = io.BytesIO(memoryview(crops).cast("B"))
+        np.testing.assert_array_equal(list(lip_sync_worker._read_tbdub_rgb(stream, 2)), crops)
+        with self.assertRaisesRegex(RuntimeError, "Incomplete TBDub crop"):
+            list(lip_sync_worker._read_tbdub_rgb(io.BytesIO(b"short"), 1))
+
+    def test_tbdub_rejects_short_slice_and_padding_only_faces_before_loading(self):
+        frames = [self.frames[0]] * 24
+        with patch.object(lip_sync_worker, "_read_video_frames", return_value=(frames, 24)), \
+                patch.object(lip_sync_worker, "_detect_faces_per_frame", return_value=[[self.box]] + [[]] * 23) as detect, \
+                patch.object(self.worker, "_load_tbdub") as load:
+            with self.assertRaisesRegex(RuntimeError, "expected 25"):
+                self.worker._render_tbdub(dict(self.request, fps=24, source_frames=25))
+            with self.assertRaisesRegex(RuntimeError, "No face detected"):
+                self.worker._render_tbdub(dict(self.request, fps=24, active_start_frame=3))
+            self.assertEqual(len(detect.call_args.args[0]), 24)
+            load.assert_not_called()
+
     def test_tbdub_crop_other_faces_audio_and_render_pipeline(self):
         from PIL import Image
         import soundfile as sf
@@ -265,8 +300,6 @@ class LipSyncWorkerRenderTests(unittest.TestCase):
         fake_video_utils = SimpleNamespace(
             blend_crop_video_with_ref=lambda gen, _ref, **_kw: gen,
             color_correction_lab=lambda gen, _ref, **_kw: gen,
-            get_audio_length=lambda _path: 4,
-            get_total_length=lambda _path, **_kw: 77,
             make_pingpong_indices=lambda n, target: [i % n for i in range(target)],
             paste_video_back=lambda blended, _raw, _bboxes: blended,
         )
@@ -294,7 +327,7 @@ class LipSyncWorkerRenderTests(unittest.TestCase):
 
         with patch.dict(sys.modules, {"torch": fake_torch, "video_utils": fake_video_utils}), \
                 patch.object(self.worker, "_load_tbdub", return_value=fake_bundle), \
-                patch.object(lip_sync_worker, "_read_video_frames", return_value=(frames, 25.0)), \
+                patch.object(lip_sync_worker, "_read_video_frames", return_value=([f.copy() for f in frames], 25.0)), \
                 patch.object(
                     lip_sync_worker, "_detect_faces_per_frame",
                     return_value=[[target_box, bystander_box]] * 4,
@@ -325,15 +358,42 @@ class LipSyncWorkerRenderTests(unittest.TestCase):
         self.assertFalse(pipeline_calls[0]["cfg_merge"])
         self.assertFalse(pipeline_calls[0]["decode_output"])
         self.assertEqual(pipeline_calls[0]["start_idx"], -5)
-        # Second _write_cfr_mp4 call is the final composited output (first is crop_in.mp4).
-        self.assertEqual(write.call_count, 2)
-        rendered = write.call_args_list[1].args[0]
+        write.assert_called_once()
+        rendered = write.call_args.args[0]
         # Inactive padding frames 0 and 3 remain completely untouched.
         np.testing.assert_array_equal(rendered[0], frames[0])
         np.testing.assert_array_equal(rendered[3], frames[3])
         # Active frame 1 modifies the target face center while keeping bystander face pixels exact.
         self.assertGreater(int(rendered[1][28, 28, 0]), 100)
         np.testing.assert_array_equal(rendered[1][10:34, 86:110], frames[1][10:34, 86:110])
+
+        # The second Student clip starts 72 frames later and reuses HuBERT and motion.
+        pipeline_calls.clear()
+        fake_bundle["pipeline"].vae_output_to_video = lambda _: list(range(149))
+        fake_bundle["pipeline"].load_models_to_device = Mock()
+        with patch.dict(sys.modules, {"torch": fake_torch, "video_utils": fake_video_utils}):
+            def infer(count):
+                frames = list(range(count))
+                return self.worker._infer_tbdub(fake_bundle, out_audible, frames, frames, [], 42)
+
+            self.assertEqual(infer(73), list(range(5, 78)))
+            self.assertEqual([c["start_idx"] for c in pipeline_calls], [-5, 67])
+            self.assertEqual(pipeline_calls[1]["hubert_feat"], "cached-hubert")
+            self.assertIsNotNone(pipeline_calls[1]["motion_latents"])
+            pipeline_calls.clear()
+            fake_bundle["mode"] = "teacher"
+            fake_bundle["args"].motion_from_latents = False
+            self.assertEqual(infer(77), list(range(77)))
+            self.assertEqual(len(pipeline_calls), 1)
+            self.assertEqual(pipeline_calls[0]["num_inference_steps"], 30)
+            self.assertEqual(pipeline_calls[0]["start_idx"], 0)
+            fake_bundle["pipeline"].vae_output_to_video = lambda _: []
+            with self.assertRaisesRegex(RuntimeError, "decoded 0 frames"):
+                infer(77)
+            fake_bundle["pipeline"].vae.decode = Mock(side_effect=RuntimeError("decode failed"))
+            with self.assertRaisesRegex(RuntimeError, "decode failed"):
+                infer(77)
+            fake_bundle["pipeline"].load_models_to_device.assert_called_with([])
 
 
 class LipSyncTests(unittest.TestCase):
