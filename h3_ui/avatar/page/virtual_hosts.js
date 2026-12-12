@@ -35,8 +35,10 @@ async function copyText(text) {
 export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu }) {
   let catalog = [];
   let filter = "all";
+  let searchQuery = "";
   let selectedId = "";
   let flipX = false;
+  let stageBackdrop = "studio";
   let stagePreview = null;
   let draft = null;
   let busy = ""; // "" | "base" | "import" | "build"
@@ -44,6 +46,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
   let layersData = null; // { avatar_id, name, has_sources, dirty, layers: [...], cuts: [...] }
   let layersTab = "cuts"; // "cuts" | "sources"
   let layersSelected = new Set();
+  let focusedLayerKey = "";
   let layersRev = 0;
   let sourceMode = "generate"; // "generate" | "import"
   let mediaItems = [];
@@ -104,11 +107,13 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     const warnings = quality?.warnings;
     for (const key of ["vh-quality", "vh-layers-quality"]) {
       const panel = $(key);
+      if (!panel) continue;
       panel.hidden = !Array.isArray(warnings);
       if (panel.hidden) continue;
+      panel.classList.toggle("has-warnings", warnings.length > 0);
       const summary = warnings.length
         ? `Bundled avatar · ${warnings.length} quality warning${warnings.length === 1 ? "" : "s"}`
-        : "Bundled avatar · No quality warnings";
+        : "All rig checks passed · Face, eye masks & speech frames OK";
       panel.replaceChildren(
         h("summary", { text: summary }),
         h("ul", {}, (warnings.length ? warnings : ["Checked face position, eye masks, speech frames and portrait edges."])
@@ -127,15 +132,30 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       apiBase,
       onLoadState: (id, loading, error, quality) => {
         showQuality(quality);
-        $("vh-load-status").textContent = loading ? "Loading host…" : error?.message || "";
-        $("btn-vh-retry").hidden = !error;
-        for (const action of ["demo", "smile", "surprised"]) {
-          $("btn-vh-" + action).disabled = !id || loading || Boolean(error);
+        if ($("vh-load-status")) {
+          $("vh-load-status").textContent = loading
+            ? "Loading host rig…"
+            : (error?.message || "Idle · Natural blink & subtle head breath");
+        }
+        if ($("btn-vh-retry")) $("btn-vh-retry").hidden = !error;
+        for (const action of ["demo", "smile", "surprised", "nod"]) {
+          if ($("btn-vh-" + action)) $("btn-vh-" + action).disabled = !id || loading || Boolean(error);
         }
       },
       onStateChange: (playing) => {
-        if ($("btn-vh-demo")) {
-          $("btn-vh-demo").textContent = playing ? "■ Stop Demo" : "▶ Try Demo Speech";
+        if ($("btn-vh-demo-text")) {
+          $("btn-vh-demo-text").textContent = playing ? "Stop Demo" : "Try Demo Speech";
+        } else if ($("btn-vh-demo")) {
+          $("btn-vh-demo").textContent = playing ? "Stop Demo" : "Try Demo Speech";
+        }
+        if ($("vh-viseme-bar")) $("vh-viseme-bar").classList.toggle("is-live", Boolean(playing));
+        if ($("vh-stage-tag")) {
+          $("vh-stage-tag").textContent = playing ? "LIVE DEMO · 30 HZ VISEME SYNC" : "LIVE STAGE · 30 HZ RIG";
+        }
+        if ($("vh-load-status") && playing) {
+          $("vh-load-status").textContent = "Speaking · Live 30 Hz viseme sync active";
+        } else if ($("vh-load-status") && !playing) {
+          $("vh-load-status").textContent = "Idle · Natural blink & subtle head breath";
         }
       },
     });
@@ -150,16 +170,28 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     if ($("vh-detail-name")) {
       $("vh-detail-name").textContent = item ? `${item.name}${item.zh ? ` · ${item.zh}` : ""}` : "Select a Virtual Host";
     }
+    if ($("vh-detail-source")) {
+      $("vh-detail-source").hidden = !item;
+      if (item) {
+        $("vh-detail-source").textContent = item.source === "custom" ? "Custom .bcpuppet" : "BaoCut MIT Preset";
+        $("vh-detail-source").className = `pill ${item.source === "custom" ? "good" : "quiet-pill"}`;
+      }
+    }
     if ($("vh-detail-meta")) {
       $("vh-detail-meta").textContent = item
-        ? `${item.style || "custom"} · ${item.source === "custom" ? "Custom (syncs via System → Projects)" : "BaoCut MIT Preset"} · ${item.id}`
+        ? `${item.style || "custom"} · ${item.id}`
         : "Click any portrait on the left to preview live 2D lip-sync & eye/head motion.";
     }
     if ($("vh-detail-look")) $("vh-detail-look").textContent = item?.look || "";
+    if ($("vh-look-box")) $("vh-look-box").hidden = !item?.look;
     if ($("vh-custom-actions")) $("vh-custom-actions").hidden = !(item && item.source === "custom");
     if ($("btn-vh-edit-layers")) {
       $("btn-vh-edit-layers").hidden = !(item && item.source === "custom");
-      $("btn-vh-edit-layers").textContent = item?.has_sources ? "Edit Layers" : "Inspect Cuts";
+      if ($("btn-vh-edit-layers-text")) {
+        $("btn-vh-edit-layers-text").textContent = item?.has_sources ? "Edit Layers" : "Inspect Cuts";
+      } else {
+        $("btn-vh-edit-layers").textContent = item?.has_sources ? "Edit Layers" : "Inspect Cuts";
+      }
     }
     const pv = ensureStage();
     if (pv) {
@@ -170,10 +202,15 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
   const renderGallery = () => {
     const grid = $("vh-gallery");
     if (!grid) return;
+    const q = searchQuery.trim().toLowerCase();
     const filtered = catalog.filter((item) => {
-      if (filter === "all") return true;
-      if (filter === "custom") return item.source === "custom";
-      return item.style === filter;
+      if (filter === "custom" && item.source !== "custom") return false;
+      if (filter !== "all" && filter !== "custom" && item.style !== filter) return false;
+      if (q) {
+        const hay = `${item.name || ""} ${item.zh || ""} ${item.style || ""} ${item.look || ""} ${item.id || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
     });
     if ($("vh-count-pill")) {
       const customCount = catalog.filter((a) => a.source === "custom").length;
@@ -183,9 +220,11 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       grid.replaceChildren(h("div", {
         class: "small muted",
         style: "grid-column:1/-1;padding:24px;text-align:center",
-        text: filter === "custom"
-          ? "No custom virtual hosts yet. Click + Create Virtual Host or + Upload .bcpuppet above."
-          : "No virtual hosts match this filter.",
+        text: q
+          ? `No virtual hosts match "${searchQuery.trim()}".`
+          : (filter === "custom"
+            ? "No custom virtual hosts yet. Click Create Virtual Host or Import .bcpuppet in the topbar."
+            : "No virtual hosts match this filter."),
       }));
       return;
     }
@@ -196,18 +235,24 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         class: `vh-card${isSel ? " is-selected" : ""}`,
         role: "option",
         "aria-selected": String(isSel),
-        title: `${item.name} (${item.style})`,
+        title: `${item.name} (${item.style || "custom"})`,
         onClick: safely(() => selectHost(item.id)),
       }, [
-        h("img", {
-          src: `${apiBase}/avatars/${encodeURIComponent(item.id)}/thumb${item.updated_at ? `?v=${encodeURIComponent(item.updated_at)}` : ""}`,
-          alt: item.name,
-          loading: "lazy",
-        }),
-        item.source === "custom" ? h("span", { class: "vh-badge", text: "Custom" }) : null,
-        h("div", { class: "vh-card-label" }, [
-          h("span", { class: "vh-card-name", text: item.name }),
-          item.zh ? h("span", { class: "vh-card-zh", text: item.zh }) : null,
+        h("div", { class: "vh-card-media" }, [
+          h("img", {
+            src: `${apiBase}/avatars/${encodeURIComponent(item.id)}/thumb${item.updated_at ? `?v=${encodeURIComponent(item.updated_at)}` : ""}`,
+            alt: item.name,
+            loading: "lazy",
+          }),
+          item.style ? h("span", { class: "vh-style-tag", text: item.style }) : null,
+          item.source === "custom" ? h("span", { class: "vh-badge", text: "Custom" }) : null,
+        ]),
+        h("div", { class: "vh-card-body" }, [
+          h("div", { class: "vh-card-label" }, [
+            h("span", { class: "vh-card-name", text: item.name }),
+            item.zh ? h("span", { class: "vh-card-zh", text: item.zh }) : null,
+          ]),
+          item.look ? h("span", { class: "vh-card-look", text: item.look }) : null,
         ]),
       ]);
     }));
@@ -224,6 +269,53 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
   };
 
   // --- Creator Modal ---
+  const renderStyleCards = () => {
+    const wrap = $("vh-style-cards");
+    const sel = $("vh-create-style");
+    if (!wrap || !sel) return;
+    const curVal = sel.value || "anime";
+    const opts = Array.from(sel.options).map((o) => {
+      const m = o.textContent.match(/^([^(]+?)(?:\s*\(([^)]+)\))?$/);
+      return {
+        id: o.value,
+        title: (m?.[1] || o.textContent).trim(),
+        spec: (m?.[2] || (o.value === "custom" ? "Custom prompt" : "")).trim(),
+      };
+    });
+    wrap.replaceChildren(...opts.map((opt) => {
+      const isSel = opt.id === curVal;
+      return h("button", {
+        type: "button",
+        class: `vh-choice-card${isSel ? " is-selected" : ""}`,
+        role: "radio",
+        "aria-checked": String(isSel),
+        disabled: Boolean(busy),
+        onClick: () => {
+          if (busy) return;
+          sel.value = opt.id;
+          renderStyleCards();
+          syncCreatorButtons();
+        },
+      }, [
+        h("strong", { text: opt.title }),
+        opt.spec ? h("span", { class: "mono", text: opt.spec }) : null,
+      ]);
+    }));
+  };
+
+  const syncExprCards = () => {
+    const sel = $("vh-create-expr");
+    const wrap = $("vh-expr-cards");
+    if (!sel || !wrap) return;
+    const cur = sel.value || "standard";
+    wrap.querySelectorAll("button[data-expr]").forEach((btn) => {
+      const isSel = btn.dataset.expr === cur;
+      btn.classList.toggle("is-selected", isSel);
+      btn.setAttribute("aria-checked", String(isSel));
+      btn.disabled = Boolean(busy);
+    });
+  };
+
   const syncCreatorButtons = (statusOverride = null) => {
     const canGpu = Boolean(isGpu?.());
     const baseModelId = $("vh-create-model")?.value || "qwen_image21";
@@ -232,6 +324,13 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     const canEdit = isModelUsable(editModelId, "edit_models");
     const isBusy = Boolean(busy);
     if ($("vh-create-cpu-note")) $("vh-create-cpu-note").hidden = canGpu || (canBase && canEdit);
+    if ($("vh-step-1")) {
+      $("vh-step-1").classList.toggle("is-done", Boolean(draft));
+      $("vh-step-1").classList.toggle("is-active", !draft);
+    }
+    if ($("vh-step-2")) {
+      $("vh-step-2").classList.toggle("is-active", Boolean(draft));
+    }
     const baseBtn = $("btn-vh-create-base");
     if (baseBtn) {
       baseBtn.disabled = !canBase || isBusy;
@@ -256,6 +355,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     if ($("vh-custom-style-box")) {
       $("vh-custom-style-box").hidden = ($("vh-create-style")?.value || "anime") !== "custom";
     }
+    renderStyleCards();
+    syncExprCards();
     if (statusOverride !== null && $("vh-create-status")) {
       $("vh-create-status").textContent = statusOverride;
     }
@@ -425,6 +526,28 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       renderGallery();
     });
 
+    $("vh-search")?.addEventListener("input", (e) => {
+      searchQuery = e.target.value || "";
+      renderGallery();
+    });
+
+    $("vh-backdrop-seg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-backdrop]");
+      if (!btn) return;
+      stageBackdrop = btn.dataset.backdrop;
+      $("vh-backdrop-seg").querySelectorAll("button").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.backdrop === stageBackdrop));
+      });
+      if ($("vh-stage-box")) $("vh-stage-box").dataset.backdrop = stageBackdrop;
+    });
+
+    $("vh-expr-cards")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-expr]");
+      if (!btn || busy) return;
+      if ($("vh-create-expr")) $("vh-create-expr").value = btn.dataset.expr;
+      syncExprCards();
+    });
+
     $("btn-vh-upload")?.addEventListener("click", () => $("vh-upload-input")?.click());
     $("vh-upload-input")?.addEventListener("change", safely(async (e) => {
       const file = e.target.files?.[0];
@@ -541,6 +664,44 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       }
     };
 
+    const updateLoupe = (info) => {
+      if (!$("vh-layer-loupe")) return;
+      const stage = $("vh-loupe-stage");
+      const img = $("vh-loupe-img");
+      const empty = $("vh-loupe-empty");
+      if (stage) stage.classList.toggle("is-checker", layersTab === "cuts");
+      if ($("vh-loupe-tag")) {
+        $("vh-loupe-tag").textContent = layersTab === "cuts" ? "ALPHA CHECKER · CUT LOUPE" : "RAW SOURCE EDIT · LOUPE";
+      }
+      if (!info) {
+        if ($("vh-loupe-title")) $("vh-loupe-title").textContent = "Cut Loupe";
+        if ($("vh-loupe-meta")) $("vh-loupe-meta").textContent = "Click any layer card to inspect";
+        if ($("vh-loupe-dims")) $("vh-loupe-dims").hidden = true;
+        if ($("vh-loupe-key")) $("vh-loupe-key").textContent = "—";
+        if ($("vh-loupe-tex")) $("vh-loupe-tex").textContent = "—";
+        if (img) img.hidden = true;
+        if (empty) empty.hidden = false;
+        return;
+      }
+      if ($("vh-loupe-title")) $("vh-loupe-title").textContent = info.label || info.key;
+      if ($("vh-loupe-meta")) $("vh-loupe-meta").textContent = layersTab === "cuts" ? "Bundled .bcpuppet cut" : "Raw source layer";
+      if ($("vh-loupe-dims")) {
+        $("vh-loupe-dims").hidden = !info.dims;
+        $("vh-loupe-dims").textContent = info.dims || "";
+      }
+      if ($("vh-loupe-key")) $("vh-loupe-key").textContent = info.key || "—";
+      if ($("vh-loupe-tex")) $("vh-loupe-tex").textContent = info.tex || "—";
+      if (img && info.imageUrl) {
+        img.src = info.imageUrl;
+        img.alt = info.label || "Focused layer";
+        img.hidden = false;
+        if (empty) empty.hidden = true;
+      } else {
+        if (img) img.hidden = true;
+        if (empty) empty.hidden = false;
+      }
+    };
+
     const renderLayersGrid = () => {
       const grid = $("vh-layers-grid");
       if (!grid) return;
@@ -552,6 +713,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       if (layersTab === "cuts") {
         const cuts = layersData?.cuts || [];
         if (!cuts.length) {
+          updateLoupe(null);
           grid.replaceChildren(h("div", {
             class: "small muted",
             style: "grid-column:1/-1;padding:24px;text-align:center",
@@ -559,15 +721,36 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
           }));
           return;
         }
+        if (!cuts.some((c) => (c.source_key || c.id) === focusedLayerKey)) {
+          focusedLayerKey = cuts[0].source_key || cuts[0].id || "";
+        }
+        const activeCut = cuts.find((c) => (c.source_key || c.id) === focusedLayerKey) || cuts[0];
+        updateLoupe({
+          label: activeCut.label,
+          key: activeCut.source_key || activeCut.id,
+          dims: `${activeCut.w}×${activeCut.h}`,
+          tex: activeCut.texture || activeCut.id,
+          imageUrl: activeCut.image_url ? `${activeCut.image_url}?v=${vq}` : "",
+        });
         grid.replaceChildren(...cuts.map((cut) => {
           const srcKey = cut.source_key || "";
+          const cutFocusId = srcKey || cut.id || "";
+          const isFocused = cutFocusId === focusedLayerKey;
           const canRegen = Boolean(hasSrc && srcKey);
-          return h("div", { class: "vh-layer-card" }, [
+          return h("div", { class: `vh-layer-card${isFocused ? " is-focused" : ""}` }, [
             h("div", { class: "vh-layer-head" }, [
               h("span", { text: cut.label, title: `${cut.label} (${cut.texture})` }),
               h("span", { class: "small muted mono", text: `${cut.w}×${cut.h}` }),
             ]),
-            h("div", { class: "vh-layer-thumb is-checker" }, [
+            h("button", {
+              type: "button",
+              class: "vh-layer-thumb is-checker",
+              "aria-label": `Inspect ${cut.label}`,
+              onClick: () => {
+                focusedLayerKey = cutFocusId;
+                renderLayersGrid();
+              },
+            }, [
               cut.image_url
                 ? h("img", { src: `${cut.image_url}?v=${vq}`, alt: cut.label, loading: "lazy" })
                 : h("span", { class: "small muted", text: "Missing" }),
@@ -592,6 +775,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
 
       const layers = layersData?.layers || [];
       if (!layers.length) {
+        updateLoupe(null);
         grid.replaceChildren(h("div", {
           class: "small muted",
           style: "grid-column:1/-1;padding:24px;text-align:center",
@@ -599,9 +783,21 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         }));
         return;
       }
+      if (!layers.some((l) => l.key === focusedLayerKey)) {
+        focusedLayerKey = layers[0].key || "";
+      }
+      const activeLayer = layers.find((l) => l.key === focusedLayerKey) || layers[0];
+      updateLoupe({
+        label: activeLayer.label,
+        key: activeLayer.key,
+        dims: activeLayer.exists ? "Raw source" : "Pending",
+        tex: `${activeLayer.key}.png`,
+        imageUrl: activeLayer.exists && activeLayer.image_url ? `${activeLayer.image_url}?v=${vq}` : "",
+      });
       grid.replaceChildren(...layers.map((layer) => {
         const isEditable = Boolean(layer.editable);
         const isSel = isEditable && layersSelected.has(layer.key);
+        const isFocused = layer.key === focusedLayerKey;
         const cb = isEditable ? h("input", {
           type: "checkbox",
           checked: isSel,
@@ -611,19 +807,28 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
           cb.addEventListener("change", () => {
             if (cb.checked) layersSelected.add(layer.key);
             else layersSelected.delete(layer.key);
+            focusedLayerKey = layer.key;
             syncLayersUi();
             renderLayersGrid();
           });
         }
         return h("div", {
-          class: `vh-layer-card${isSel ? " is-selected" : ""}${!isEditable ? " is-reference" : ""}`,
+          class: `vh-layer-card${isSel ? " is-selected" : ""}${isFocused ? " is-focused" : ""}${!isEditable ? " is-reference" : ""}`,
         }, [
           h("div", { class: "vh-layer-head" }, [
             isEditable
               ? h("label", {}, [cb, h("span", { text: layer.label, title: layer.label })])
               : h("span", { text: layer.label, title: layer.label }),
           ]),
-          h("div", { class: "vh-layer-thumb" }, [
+          h("button", {
+            type: "button",
+            class: "vh-layer-thumb",
+            "aria-label": `Inspect ${layer.label}`,
+            onClick: () => {
+              focusedLayerKey = layer.key;
+              renderLayersGrid();
+            },
+          }, [
             layer.exists && layer.image_url
               ? h("img", { src: `${layer.image_url}?v=${vq}`, alt: layer.label, loading: "lazy" })
               : h("span", { class: "small muted", text: "Not generated yet" }),
@@ -718,6 +923,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     });
     $("btn-vh-smile")?.addEventListener("click", () => ensureStage()?.triggerReaction("smile", 2.0, -4));
     $("btn-vh-surprised")?.addEventListener("click", () => ensureStage()?.triggerReaction("surprised", 1.6, 3));
+    $("btn-vh-nod")?.addEventListener("click", () => ensureStage()?.triggerReaction("", 0, -6));
     $("vh-flip-x")?.addEventListener("change", (e) => {
       flipX = Boolean(e.target.checked);
       if (selectedId) selectHost(selectedId);

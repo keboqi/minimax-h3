@@ -54,12 +54,15 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
     for (const el of document.querySelectorAll("[data-video-mode]")) {
       el.hidden = vhMode;
     }
+    for (const el of document.querySelectorAll("[data-vh-mode]")) {
+      el.hidden = !vhMode;
+    }
     if (vhMode) {
       if ($("engine-drawer")) $("engine-drawer").hidden = true;
-      if ($("brand-badge")) $("brand-badge").textContent = "2D";
-      if ($("attribution-badge")) $("attribution-badge").textContent = "Shared Virtual Hosts · .bcpuppet";
+      if ($("brand-badge")) $("brand-badge").textContent = "VH";
+      if ($("attribution-badge")) $("attribution-badge").textContent = "2D Puppet Rig · 30 Hz Lip-Sync";
       if ($("brand-subtitle")) {
-        $("brand-subtitle").textContent = "Reusable 2D talking hosts for Podcast Studio, Dubbing & cross-server Workshop sync";
+        $("brand-subtitle").textContent = "Shared .bcpuppet virtual hosts for Podcast Studio, Dubbing & cross-server Workshop sync";
       }
       vhManager.show().catch((err) => toast(err?.message || "Could not load Virtual Hosts.", true));
       return;
