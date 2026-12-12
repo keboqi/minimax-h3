@@ -128,7 +128,7 @@ BASE_RIG_SYSTEM_PROMPT = (
     "Leave clean background margin above the top of the head, hair, or hat so nothing is cropped. "
     "Both eyes fully open looking directly at the viewer with clear white sclera visible around the irises. "
     "Both eyebrows clearly visible with bangs ending at or above the eyebrows—nothing covering the eyes, face, or neck. "
-    "Neutral relaxed expression with the mouth gently closed as one clean short horizontal line. "
+    "Neutral relaxed expression with a small, short closed horizontal mouth line (no wide grin or upturned smile corners). "
     "Plain uniform solid chroma-key green (#00B140) background with zero gradients, zero shadows on the background, no text, no microphone, no props."
 )
 
@@ -1119,10 +1119,22 @@ def slice_and_pack_bcpuppet(
         patch_a = np.minimum(_feather_mask(_dilate_mask(changed, 7), 3), fg_alpha)
         tex_main = f"textures/expr_{eid}.png"
         textures[tex_main] = _crop_rgba_png(er_rgb, patch_a, ebox)
+        # Talk variant blanks out BOTH the neutral mouth box AND any wider expression mouth corners
+        # (per BaoCut puppet-format-spec.md §2.3: when an expression draws a wider mouth than neutral,
+        # the entire expression mouth must be blanked in `talk` so speaking visemes never collide with smile corners).
         talk_a = patch_a.copy()
         if m_box_base:
             mx, my, mw, mh = m_box_base
-            talk_a[my : my + mh, mx : mx + mw] = 0
+            expr_mouth_zone = (
+                (np.abs(xx - m_cx) <= max(mw * 0.95, head_rx * 0.55))
+                & (yy >= int(m_cy - max(mh * 0.65, head_ry * 0.16)))
+                & (yy <= int(min(neck_y - 2.0, m_cy + max(mh * 0.85, head_ry * 0.24))))
+            )
+            blank_mask = np.zeros((ch, cw), dtype=bool)
+            blank_mask[my : my + mh, mx : mx + mw] = True
+            blank_mask = blank_mask | (changed & expr_mouth_zone)
+            blank_a = _feather_mask(_dilate_mask(blank_mask, size=17), radius=3)
+            talk_a = np.round(talk_a.astype(np.float32) * (1.0 - blank_a.astype(np.float32) / 255.0)).astype(np.uint8)
         tex_talk = f"textures/expr_{eid}_talk.png"
         textures[tex_talk] = _crop_rgba_png(er_rgb, talk_a, ebox)
         layers.append({

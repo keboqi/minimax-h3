@@ -944,6 +944,31 @@ def test_rest_pose_matches_base_portrait_even_with_bald_temple_artifacts(tmp_pat
     bad_ratio = float(np.mean(diff[core_fg] > 18.0))
     assert bad_ratio < 0.02, f"Rest pose diverged from base.png on {bad_ratio:.2%} of foreground pixels"
 
+    # Also verify wide expr_smile mouth corners are blanked in expr_smile_talk.png
+    smile_im = np.asarray(Image.open(paths["base"]).convert("RGB"), dtype=np.uint8).copy()
+    smile_im[147:155, 88:168] = (90, 30, 35)  # wider upturned smile extending beyond neutral mouth
+    wide_smile_p = tmp_path / "expr_wide_smile.png"
+    Image.fromarray(smile_im, mode="RGB").save(wide_smile_p)
+    bcp2, _ = avatar_creator.slice_and_pack_bcpuppet(
+        name="Smile Talk Test",
+        style="anime",
+        base_path=paths["base"],
+        partmap_path=paths["partmap"],
+        bald_path=paths["bald"],
+        lids_path=paths["lids"],
+        mouth_paths={k: paths["mouth_open"] for k in ("half", "open", "round", "wide")},
+        expression_paths={"smile": wide_smile_p},
+    )
+    m2 = podcast_avatars.validate_bcpuppet_bytes(bcp2)
+    ex_layer = next(l for l in m2["layers"] if l["id"] == "expr_smile")
+    with zipfile.ZipFile(io.BytesIO(bcp2), "r") as zf2:
+        talk_im = np.asarray(Image.open(io.BytesIO(zf2.read(ex_layer["talk"]))).convert("RGBA"))
+    # Wide smile corner at x=90, y=150 must be blanked (alpha == 0) in expr_smile_talk.png!
+    lx, ly = 90 - ex_layer["x"], 150 - ex_layer["y"]
+    if 0 <= lx < talk_im.shape[1] and 0 <= ly < talk_im.shape[0]:
+        assert int(talk_im[ly, lx, 3]) == 0
+
+
 
 
 

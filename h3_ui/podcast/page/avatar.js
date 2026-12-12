@@ -648,6 +648,22 @@ window.H3PodcastAvatar = (() => {
 
       const exprEyeL = activeExpr && activeExprAlpha > 0.5 ? exprEyes.get(`${activeExpr}:expr_eye_L`) : null;
       const exprEyeR = activeExpr && activeExprAlpha > 0.5 ? exprEyes.get(`${activeExpr}:expr_eye_R`) : null;
+      const deferMouthAfterExpr = Boolean(activeExpr && activeExprAlpha > 0.02 && p.mouthOpen > 0.12);
+      let deferredMouthLayer = null;
+
+      const drawMouthLayer = (layer) => {
+        const visemes = Array.isArray(layer.visemes) ? layer.visemes : ["closed", "half", "open", "round", "wide"];
+        const frames = Array.isArray(layer.frames) && layer.frames.length ? layer.frames : [layer.texture];
+        let idx = visemes.indexOf(rigState.mouthViseme);
+        if (idx < 0 || idx >= frames.length) idx = 0;
+        const img = textures.get(frames[idx]) || textures.get(layer.texture);
+        if (!img) return;
+        const depth = Number(layer.depth || 0);
+        // Clean discrete viseme swap at 1:1 scale (no vertical face/mouth stretching)
+        drawHeadTransformed(depth + 0.02, () => {
+          ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
+        });
+      };
 
       for (const layer of layers) {
         const role = layer.role || "";
@@ -715,16 +731,11 @@ window.H3PodcastAvatar = (() => {
         }
 
         if (role === "mouth") {
-          const visemes = Array.isArray(layer.visemes) ? layer.visemes : ["closed", "half", "open", "round", "wide"];
-          const frames = Array.isArray(layer.frames) && layer.frames.length ? layer.frames : [layer.texture];
-          let idx = visemes.indexOf(rigState.mouthViseme);
-          if (idx < 0 || idx >= frames.length) idx = 0;
-          const img = textures.get(frames[idx]) || textures.get(layer.texture);
-          if (!img) continue;
-          // Clean discrete viseme swap at 1:1 scale (no vertical face/mouth stretching)
-          drawHeadTransformed(depth + 0.02, () => {
-            ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
-          });
+          if (deferMouthAfterExpr) {
+            deferredMouthLayer = layer;
+          } else {
+            drawMouthLayer(layer);
+          }
           continue;
         }
 
@@ -743,6 +754,10 @@ window.H3PodcastAvatar = (() => {
             }
             ctx.restore();
           });
+          if (deferredMouthLayer) {
+            drawMouthLayer(deferredMouthLayer);
+            deferredMouthLayer = null;
+          }
           continue;
         }
 
@@ -757,6 +772,10 @@ window.H3PodcastAvatar = (() => {
           const browShiftY = layer.id === "brows" ? -p.browLY * 6.0 : 0;
           ctx.drawImage(img, layer.x, layer.y + browShiftY, layer.w, layer.h);
         });
+      }
+      if (deferredMouthLayer) {
+        drawMouthLayer(deferredMouthLayer);
+        deferredMouthLayer = null;
       }
 
       ctx.restore();
