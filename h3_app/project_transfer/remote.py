@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import json
@@ -77,27 +78,31 @@ def _retry_sleep_seconds(attempt: int, response: httpx.Response | None = None) -
     return min(4.0, 0.25 * (2**attempt))
 
 
+def _get_metadata(client: httpx.Client, url: str, **kwargs: Any) -> httpx.Response:
+    """Retry read-only probes without replaying a potentially committed upload."""
+    for attempt in range(_HTTP_MAX_ATTEMPTS - 1):
+        response = None
+        try:
+            response = client.get(url, **kwargs)
+            if response.status_code not in _TRANSIENT_HTTP_STATUSES:
+                return response
+        except httpx.RequestError:
+            pass
+        time.sleep(_pkg._retry_sleep_seconds(attempt, response))
+    return client.get(url, **kwargs)
+
+
 def fetch_remote_projects(
     base_url: str, *, headers: dict[str, str] | None = None, timeout: float = 30.0,
     proxy: str | None = None,
 ) -> dict[str, Any]:
     """Query a remote Prism Studio or Workshop server for its exportable projects."""
     normalized = normalize_server_url(base_url)
-    response: httpx.Response | None = None
     with httpx.Client(timeout=timeout, **http_client_options(proxy)) as client:
-        for attempt in range(_HTTP_MAX_ATTEMPTS):
-            try:
-                response = client.get(f"{normalized}/api/projects/transfer/list", headers=headers or {})
-            except httpx.RequestError as exc:
-                if attempt + 1 < _HTTP_MAX_ATTEMPTS:
-                    time.sleep(_pkg._retry_sleep_seconds(attempt))
-                    continue
-                raise H3Error(f"Could not reach {normalized}: {exc}") from exc
-            if response.status_code in _TRANSIENT_HTTP_STATUSES and attempt + 1 < _HTTP_MAX_ATTEMPTS:
-                time.sleep(_pkg._retry_sleep_seconds(attempt, response))
-                continue
-            break
-    assert response is not None
+        try:
+            response = _get_metadata(client, f"{normalized}/api/projects/transfer/list", headers=headers or {})
+        except httpx.RequestError as exc:
+            raise H3Error(f"Could not reach {normalized}: {exc}") from exc
     if response.status_code >= 400:
         raise _translate_http_error(response, normalized)
     try:
@@ -365,6 +370,49 @@ class _PreparedPush:
     upload_params: dict[str, str] | None = None
 
 
+def _transfer_ranges(
+    start: int, end: int, span: int, workers: int, name: str,
+    transfer: Callable[[int, int, Callable[[], None]], None],
+    cancel_check: Callable[[], None] | None,
+) -> None:
+    """Claim half-open ranges on demand and stop siblings on the first error."""
+    class SiblingFailed(Exception):
+        pass
+
+    failed = threading.Event()
+    offsets = iter(range(start, end, span))
+    lock = threading.Lock()
+
+    def check() -> None:
+        if failed.is_set():
+            raise SiblingFailed
+        if cancel_check is not None:
+            cancel_check()
+
+    def run() -> None:
+        try:
+            while True:
+                with lock:
+                    first = next(offsets, None)
+                if first is None:
+                    return
+                check()
+                transfer(first, min(first + span, end), check)
+        except SiblingFailed:
+            return
+        except Exception:
+            failed.set()
+            raise
+
+    if workers == 1:
+        run()
+        return
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name) as pool:
+        futures = [pool.submit(run) for _ in range(workers)]
+        for future in futures:
+            future.result()
+
+
 def _upload_archive_parts(
     client: httpx.Client,
     upload_url: str,
@@ -437,11 +485,10 @@ def _upload_archive_parts(
             else:
                 progress(f"Uploading {display} · {format_bytes(reported)} of {format_bytes(size)}")
 
-    def send_part(first: int, end_excl: int) -> None:
+    def send_part(first: int, end_excl: int, check: Callable[[], None]) -> None:
         part_len = end_excl - first
         for attempt in range(_HTTP_MAX_ATTEMPTS):
-            if cancel_check is not None:
-                cancel_check()
+            check()
             part_sent = 0
 
             def part_chunks():
@@ -450,14 +497,13 @@ def _upload_archive_parts(
                 with archive.open("rb") as handle:
                     handle.seek(first)
                     while remaining > 0:
-                        if cancel_check is not None:
-                            cancel_check()
+                        check()
                         chunk = handle.read(min(_STREAM_CHUNK_BYTES, remaining))
                         if not chunk:
-                            break
+                            raise H3Error("Project archive was truncated during upload.")
                         remaining -= len(chunk)
-                        part_sent += len(chunk)
                         yield chunk
+                        part_sent += len(chunk)
                         report_delta(len(chunk))
 
             resp: httpx.Response | None = None
@@ -483,23 +529,12 @@ def _upload_archive_parts(
                 with sent_lock:
                     nonlocal sent_total
                     sent_total = max(0, sent_total - part_sent)
-            if cancel_check is not None:
-                cancel_check()
+            check()
             time.sleep(_pkg._retry_sleep_seconds(attempt, resp))
 
     uploaded = False
     try:
-        if part_workers == 1:
-            for first in range(0, size, span):
-                send_part(first, min(first + span, size))
-        else:
-            with ThreadPoolExecutor(max_workers=part_workers, thread_name_prefix="h3-push-part") as pool:
-                futures = [
-                    pool.submit(send_part, first, min(first + span, size))
-                    for first in range(0, size, span)
-                ]
-                for fut in futures:
-                    fut.result()
+        _transfer_ranges(0, size, span, part_workers, "h3-push-part", send_part, cancel_check)
         if cancel_check is not None:
             cancel_check()
         uploaded = True
@@ -606,7 +641,7 @@ def push_remote_projects(
     normalized_base = normalize_server_url(base_url)
     upload_url = f"{normalized_base}/api/projects/transfer/upload"
     multipart_supported = True
-    has_uncommitted_changes = False
+    uncommitted: list[int] = []
 
     def check_item_cancel(idx: int) -> None:
         if cancel is not None:
@@ -631,7 +666,7 @@ def push_remote_projects(
             }
             if conflict == "skip":
                 query_params["conflict"] = "skip"
-            response = client.get(f"{upload_url}/overwrite", params=query_params)
+            response = _get_metadata(client, f"{upload_url}/overwrite", params=query_params)
             if response.status_code in (404, 405):
                 return {}
             if not response.is_success:
@@ -814,9 +849,11 @@ def push_remote_projects(
             return on_upload_bytes, on_saving
 
         def record_completed(idx: int, result: dict[str, Any], commit_now: bool) -> None:
-            nonlocal has_uncommitted_changes
             if result.get("status") in {"imported", "renamed", "overwritten"}:
-                has_uncommitted_changes = not commit_now
+                if commit_now:
+                    uncommitted.clear()
+                else:
+                    uncommitted.append(idx)
             tracker.finish_item(idx, result)
             ordered_results[idx] = result
 
@@ -983,14 +1020,21 @@ def push_remote_projects(
                     finally:
                         drain_completes(keep_at_most=0)
         finally:
-            if has_uncommitted_changes:
+            if uncommitted:
                 tracker.set_stage(0.97, "Saving pushed projects on remote server…")
                 try:
                     commit_resp = client.post(f"{upload_url}/commit")
-                    if commit_resp.status_code not in (404, 405) and not commit_resp.is_success:
+                    if not commit_resp.is_success:
                         raise _translate_http_error(commit_resp, normalized_base)
-                except (H3Error, httpx.RequestError):
-                    pass
+                    confirmation = commit_resp.json()
+                    if not isinstance(confirmation, dict) or confirmation.get("committed") is not True:
+                        raise H3Error("Remote server did not confirm the batch save.")
+                except (H3Error, httpx.RequestError, ValueError) as exc:
+                    for idx in uncommitted:
+                        result = ordered_results[idx]
+                        assert result is not None
+                        result.update(status="failed", message=f"Uploaded, but could not confirm batch save: {exc}")
+                        tracker.finish_item(idx, result)
     tracker.set_stage(1.0, "Push aborted." if (cancel is not None and cancel.is_cancelled()) else "Push complete.")
     return [res for res in ordered_results if res is not None]
 
@@ -1064,13 +1108,13 @@ def _download_archive_tail(
     done = start
     lock = threading.Lock()
 
-    def fetch(first: int, last: int) -> None:
+    def fetch(first: int, end: int, check: Callable[[], None]) -> None:
         nonlocal done
+        last = end - 1
         with archive_path.open("r+b") as handle:
             handle.seek(first)
             for attempt in range(_HTTP_MAX_ATTEMPTS):
-                if cancel_check is not None:
-                    cancel_check()
+                check()
                 offset = handle.tell()
                 range_headers = {**headers, "Range": f"bytes={offset}-{last}", "If-Range": etag}
                 response = None
@@ -1082,8 +1126,7 @@ def _download_archive_tail(
                                     or response.headers.get("content-encoding", "identity") != "identity"):
                                 raise ValueError("Remote archive range changed or is unavailable")
                             for chunk in response.iter_bytes(chunk_size=_STREAM_CHUNK_BYTES):
-                                if cancel_check is not None:
-                                    cancel_check()
+                                check()
                                 if handle.tell() + len(chunk) > last + 1:
                                     raise ValueError("Oversized archive range")
                                 handle.write(chunk)
@@ -1102,16 +1145,11 @@ def _download_archive_tail(
                 if handle.tell() == last + 1:
                     return
                 if attempt + 1 < _HTTP_MAX_ATTEMPTS:
-                    if cancel_check is not None:
-                        cancel_check()
+                    check()
                     time.sleep(_pkg._retry_sleep_seconds(attempt, response))
             raise ValueError("Incomplete archive range")
 
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="h3-archive-range") as pool:
-        futures = [pool.submit(fetch, first, min(first + span, total) - 1)
-                   for first in range(start, total, span)]
-        for future in futures:
-            future.result()
+    _transfer_ranges(start, total, span, workers, "h3-archive-range", fetch, cancel_check)
 
 
 def _stream_archive_with_resume(
@@ -1587,6 +1625,11 @@ def import_remote_projects(
             in_flight: dict[Future[_DownloadedItem], int] = {}
             ready: dict[int, _DownloadedItem | Exception] = {}
             unfinished: set[int] = set(pending_indices)
+            # Preserve conflict resolution order within each kind. Each index
+            # leaves its queue once, including out-of-order failures and skips.
+            by_kind: dict[str, deque[int]] = defaultdict(deque)
+            for idx in pending_indices:
+                by_kind[items[idx][0]].append(idx)
             next_submit_pos = 0
 
             def refill_window() -> None:
@@ -1608,14 +1651,10 @@ def import_remote_projects(
                     return True
                 if cancel is not None and cancel.is_cancelled(item_idx):
                     return True
-                head_idx = min(unfinished)
-                if item_idx == head_idx:
-                    return True
-                item_kind = items[item_idx][0]
-                return not any(
-                    earlier < item_idx and items[earlier][0] == item_kind
-                    for earlier in unfinished
-                )
+                queue = by_kind[items[item_idx][0]]
+                while queue[0] not in unfinished:
+                    queue.popleft()
+                return queue[0] == item_idx
 
             def finalize_item(item_idx: int) -> None:
                 nonlocal changed

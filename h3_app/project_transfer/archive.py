@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import dataclass, field
+from functools import cached_property
 import hashlib
 import json
 import logging
@@ -605,15 +607,22 @@ class _ArchiveSource:
             if is_content:
                 self.transferred_content_count += 1
 
+    @cached_property
+    def _sorted_entries(self) -> list[str]:
+        # The manifest excludes reused names already present in the ZIP.
+        return sorted((*self._zip_infos, *self.reused_specs))
+
     def all_entries(self) -> set[str]:
-        return set(self._zip_infos) | set(self.reused_specs)
+        return set(self._sorted_entries)
 
     def has_entry(self, arc_name: str) -> bool:
         return arc_name in self._zip_infos or arc_name in self.reused_specs
 
     def prefix_entries(self, prefix: str) -> list[str]:
-        head = prefix.rstrip("/") + "/"
-        return sorted(name for name in self.all_entries() if name.startswith(head))
+        root = prefix.rstrip("/")
+        names = self._sorted_entries
+        # '0' immediately follows '/' in Unicode, so this covers all descendants.
+        return names[bisect_left(names, root + "/"):bisect_left(names, root + "0")]
 
     def read_bytes(self, arc_name: str) -> bytes:
         if self._entry_size(arc_name) > _MAX_METADATA_BYTES:

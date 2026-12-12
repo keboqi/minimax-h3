@@ -93,6 +93,68 @@ def test_large_push_retries_only_one_bounded_part(tmp_path, monkeypatch):
     assert b"".join(received[offset] for offset in sorted(received)) == data
 
 
+def test_failed_part_stops_upload_and_releases_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(remote, "IO_CHUNK_BYTES", 64)
+    monkeypatch.setattr(remote, "_MAX_PARALLEL_UPLOADS", 2)
+    archive = tmp_path / "large.zip"
+    archive.write_bytes(b"a" * 12800)
+    requests = []
+
+    def serve(request):
+        requests.append(request.method)
+        if request.method == "POST":
+            return httpx.Response(200, json={"upload_id": "demo"})
+        if request.method == "DELETE":
+            assert request.url.path.endswith("/demo")
+            return httpx.Response(204)
+        return httpx.Response(409, json={"detail": "Session lost"})
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        with pytest.raises(H3Error, match="Session lost"):
+            remote._upload_archive_parts(
+                client, "http://peer/upload", "http://peer", archive, archive.stat().st_size,
+                "demo", lambda _: None,
+            )
+    assert 1 <= requests.count("PUT") <= 2
+    assert requests[-1] == "DELETE"
+
+
+@pytest.mark.parametrize("status", [503, 200])
+def test_skip_probe_retries_and_unconfirmed_save_affects_only_uploaded_items(monkeypatch, status):
+    probes = []
+    saves = []
+
+    def serve(request):
+        if request.url.path.endswith("/overwrite"):
+            pid = request.url.params["id"]
+            if pid == "existing":
+                probes.append(pid)
+                if len(probes) == 1:
+                    return httpx.Response(503)
+                return httpx.Response(200, json={"id": pid})
+            return httpx.Response(200, json={})
+        if request.url.path.endswith("/init"):
+            return httpx.Response(404)
+        if request.method == "PUT":
+            assert request.url.params["commit"] == "false"
+            saves.append(request.read())
+            return httpx.Response(200, json={"status": "imported", "message": "Uploaded"})
+        assert request.url.path.endswith("/commit")
+        return httpx.Response(status, json={"committed": False})
+
+    monkeypatch.setattr(remote, "http_client_options", lambda _: {"transport": httpx.MockTransport(serve)})
+    monkeypatch.setattr(remote._pkg, "_retry_sleep_seconds", lambda *_: 0)
+    monkeypatch.setattr(remote, "export_project_archive", lambda k, p, path, **kw: path.write_bytes(b"zip"))
+    results = remote.push_remote_projects(
+        "http://peer", [("soundstage", "new"), ("soundstage", "existing")],
+        store=None, runtime=None, conflict="skip", storyboard_takes="all", progress=lambda _: None,
+    )
+    assert len(probes) == 2
+    assert saves == [b"zip"]
+    assert [item["status"] for item in results] == ["failed", "skipped"]
+    assert "batch save" in results[0]["message"]
+
+
 def _rewrite_archive_json(archive: Path, name: str, mutate) -> None:
     """Replace one JSON entry inside an exported archive, keeping every other entry."""
     with zipfile.ZipFile(archive) as zf:
