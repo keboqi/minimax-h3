@@ -55,6 +55,65 @@ class Workspace(unittest.TestCase):
         self._tmp.cleanup()
 
 
+class PipelineWorkTests(Workspace):
+    def test_parallel_work_inherits_context_and_stops_scheduling_on_close(self):
+        import contextvars
+
+        job = contextvars.ContextVar("job")
+        job.set("dub")
+        started = []
+        barrier = threading.Barrier(2, timeout=5)
+
+        def work(index):
+            started.append(index)
+            barrier.wait()
+            return job.get()
+
+        results = pipeline._parallel("test-dub", 2, list(range(100)), work)
+        self.assertEqual(next(results), "dub")
+        results.close()
+        self.assertCountEqual(started, [0, 1])
+
+    def test_interrupted_encode_preserves_previous_output(self):
+        target = self.root / "dub.mp3"
+        target.write_bytes(b"previous")
+
+        def encode(args, **kwargs):
+            Path(args[-1]).write_bytes(b"new")
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(pipeline, "run_media_process", encode), \
+                patch.object(pipeline, "check_cancelled", side_effect=pipeline.JobCancelled):
+            with self.assertRaises(pipeline.JobCancelled):
+                pipeline._ffmpeg([], target, action="Encoding")
+        self.assertEqual(target.read_bytes(), b"previous")
+        self.assertFalse(list(self.root.glob("*.partial.mp3")))
+
+    def test_partial_cache_copy_is_discarded_and_next_encode_repairs_cache(self):
+        source = self.root / "audio.wav"
+        source.touch()
+        cache = self.root / "cache"
+        dest = self.root / "original.mp3"
+
+        def broken_copy(source, target):
+            target.write_bytes(b"partial")
+            raise OSError("out of space")
+
+        def encode(args, target, **kwargs):
+            target.write_bytes(b"complete")
+            return target
+
+        with patch.object(pipeline, "_ffmpeg", side_effect=encode) as encoder:
+            with patch.object(shutil, "copyfile", broken_copy):
+                pipeline._player_track(source, dest, 1, cache, "audio")
+            self.assertEqual(list(cache.iterdir()), [])
+            pipeline._player_track(source, dest, 1, cache, "audio")
+            dest.unlink()
+            pipeline._player_track(source, dest, 1, cache, "audio")
+            self.assertEqual(encoder.call_count, 2)
+            self.assertEqual(dest.read_bytes(), b"complete")
+
+
 class VideoSizeTests(unittest.TestCase):
     def test_subtitle_canvas_matches_the_autorotated_picture(self):
         for rotation in (None, 0, 90, -90, 180, 270):
@@ -269,12 +328,16 @@ class WorkerHelperTests(unittest.TestCase):
     def test_first_use_install_compiles_with_gcc_when_clang_is_missing(self):
         from h3_app.workers import env as worker_env
 
+        def fake_install(*args, **kwargs):
+            python = worker_env.python_path(Path(root) / "venv")
+            python.parent.mkdir(parents=True, exist_ok=True)
+            python.touch()
+
         with TemporaryDirectory() as root, \
                 patch.dict(os.environ, {"H3_DUB_TOOLS_VENV": str(Path(root) / "venv")}), \
                 patch.object(worker_env.shutil, "which", side_effect=lambda name: None if name == "clang" else name), \
                 patch.object(worker_env, "uv_command", return_value=["uv"]), \
-                patch.object(worker_env, "run_process",
-                             side_effect=lambda *a, **k: (Path(root) / "venv").mkdir(exist_ok=True)) as run:
+                patch.object(worker_env, "run_process", side_effect=fake_install) as run:
             os.environ.pop("CC", None)
             tools.prepare(runtime_for(Path(root)), Path(root) / "setup.log")
         self.assertEqual(run.call_count, 3)
@@ -1372,7 +1435,9 @@ class ReviewFixTests(Workspace):
                 patch.object(speech.LineSpeaker, "ready", return_value=iter(())), \
                 patch.object(speech, "persist_caches"), patch.object(pipeline.tools, "stop"), \
                 patch.object(pipeline.tools, "run", side_effect=AssertionError("No ASR checks for generation")):
-            first = synthesize()
+            with patch.object(pipeline, "_record_take_problems") as problems:
+                first = synthesize()
+                problems.assert_not_called()
             cached = synthesize()
             self.assertEqual(fake.speech.call_count, 1)
             fresh = synthesize(fresh=True)
@@ -2106,8 +2171,10 @@ class DubRenderTests(Workspace):
 
         session = self.analyze(self.make_video(), separate=True)
         with patch.object(pipeline, "_synthesize", side_effect=self.fake_synthesize):
-            result = list(pipeline.dub(pipeline.DubRequest(session.id), runtime=self.runtime,
-                                       free_gpu=lambda: None))[-1]
+            updates = list(pipeline.dub(pipeline.DubRequest(session.id), runtime=self.runtime,
+                                        free_gpu=lambda: None))
+        result = updates[-1]
+        self.assertTrue(any("3/3 tracks" in message for message in updates[:-1]))
         player = result.player
         folder = self.runtime.outputs_dir / "dubbing" / pipeline.PLAYER_DIR / result.audio.stem
         self.assertEqual({player.dub.parent, player.original.parent, player.music.parent}, {folder})
@@ -2493,8 +2560,6 @@ class DubRenderTests(Workspace):
         self.assertEqual(calls[0]["style"], pipeline.TRANSLATION_STYLES["Teens"])
 
     def test_hymt_retry_keeps_the_style_and_drops_the_notes(self):
-        import torch
-
         prompts = []
 
         class Encoded(dict):
@@ -2509,8 +2574,8 @@ class DubRenderTests(Workspace):
                 return messages[0]["content"]
 
             def __call__(self, batch, **_kwargs):
-                return Encoded(input_ids=torch.zeros((len(batch), 1), dtype=int),
-                               attention_mask=torch.ones((len(batch), 1), dtype=int))
+                return Encoded(input_ids=np.zeros((len(batch), 1), dtype=int),
+                               attention_mask=np.ones((len(batch), 1), dtype=int))
 
             def decode(self, *_args, **_kwargs):
                 return "" if len(prompts) == 1 else "Bonjour"  # the first attempt fails its check
@@ -2518,7 +2583,7 @@ class DubRenderTests(Workspace):
         model = SimpleNamespace(device="cpu", generate=lambda input_ids, **_kwargs: input_ids)
         worker = tools_worker.Worker.__new__(tools_worker.Worker)
         worker.progress = lambda _message: None
-        worker.torch = lambda: torch
+        worker.torch = lambda: SimpleNamespace(inference_mode=nullcontext)
         worker._translator = lambda: (Tokenizer(), model)
         reply = worker.translate({"texts": ["Hello"], "target_language": "French", "notes": "Keep Mei.",
                                   "style": "formal"})
@@ -2678,7 +2743,8 @@ class DubRenderTests(Workspace):
         with patch.object(pipeline, "_ffmpeg", wraps=pipeline._ffmpeg) as encode:
             synced_export = pipeline.export_subtitled_video(str(result.video), str(result.subtitles[0]),
                                                             runtime=self.runtime, mode="both", lip_sync=True)
-        self.assertEqual(encode.call_args.args[0][:2], ["-i", str(lip_sync)])
+        self.assertEqual(encode.call_args.args[0][0], "-i")
+        self.assertEqual(Path(encode.call_args.args[0][1]), lip_sync)
         self.assertEqual(self.streams(synced_export), ["video", "audio", "subtitle", "subtitle"])
         synced_settings = pipeline.read_snapshot(synced_export)["settings"]
         self.assertEqual(synced_settings["source"], lip_sync.name)

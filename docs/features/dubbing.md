@@ -421,6 +421,12 @@ original, or change its volume. Changes save at once.
   finish with the source voice on any line whose take still fails after retries, instead
   of stopping the run.
 
+On long projects, the status shows how many lines have been checked for saved
+takes before voice generation starts. After mixing, it reports audio encoding
+and player preparation. With separated audio, the counter shows which of the
+three tracks just finished (dub, original voice or music). They can finish in
+any order. Wait for **Result** before starting word alignment or a gap remix.
+
 ### Failed takes
 
 Each line gets up to two attempts. A take fails its check when it is silent,

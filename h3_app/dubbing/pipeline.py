@@ -13,7 +13,7 @@ Each step is a generator of status strings that ends with one result object.
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing, ExitStack
 import contextvars
 from dataclasses import dataclass
@@ -28,7 +28,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Generator, Iterator, TypeVar
 import uuid
 import wave
 
@@ -311,13 +311,16 @@ def blocking(label: str, work: Callable[[Callable[[str], None]], Any]) -> Iterat
 
 def _ffmpeg(arguments: list[str], target: Path, *, timeout: float = 3600, action: str) -> Path:
     partial = target.with_name(f"{target.stem}.{uuid.uuid4().hex[:8]}.partial{target.suffix}")
-    process = run_media_process(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *arguments, str(partial)],
-                                timeout=timeout, partial_outputs=(partial,))
-    if process.returncode != 0 or not partial.is_file() or partial.stat().st_size == 0:
+    try:
+        process = run_media_process(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *arguments, str(partial)],
+                                    timeout=timeout, partial_outputs=(partial,))
+        if process.returncode != 0 or not partial.is_file() or partial.stat().st_size == 0:
+            raise H3Error(f"{action} failed: {process.stderr.strip()[-600:] or 'ffmpeg reported no output'}")
+        check_cancelled()
+        partial.replace(target)
+        return target
+    finally:
         partial.unlink(missing_ok=True)
-        raise H3Error(f"{action} failed: {process.stderr.strip()[-600:] or 'ffmpeg reported no output'}")
-    partial.replace(target)
-    return target
 
 
 def _to_pcm(source: Path, target: Path, *, channels: int = 2, action: str) -> Path:
@@ -1659,6 +1662,39 @@ def timed_take(take: np.ndarray, lines: list[dict], index: int, duration: float,
     return (*match(take, RATE, available, cache), available)
 
 
+_Item = TypeVar("_Item")
+_Result = TypeVar("_Result")
+
+
+def _parallel(name: str, workers: int, items: list[_Item], work: Callable[[_Item], _Result]) -> Iterator[_Result]:
+    """Yield in completion order, keeping at most one task per worker in flight.
+
+    Each task inherits the job's Interrupt. Wait for active writers before leaving
+    the stage, even if a sibling fails or the progress stream closes.
+    """
+    if len(items) <= 1 or workers == 1:
+        for item in items:
+            check_cancelled()
+            yield work(item)
+        return
+    remaining = iter(items)
+    with ThreadPoolExecutor(max_workers=min(workers, len(items)), thread_name_prefix=name) as pool:
+        pending = set()
+        while True:
+            check_cancelled()
+            for _ in range(workers - len(pending)):
+                try:
+                    item = next(remaining)
+                except StopIteration:
+                    break
+                pending.add(pool.submit(contextvars.copy_context().run, work, item))
+            if not pending:
+                return
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                yield future.result()
+
+
 def place_takes(planned: list[_Line], lines: list[dict], duration: float, request: DubRequest,
                 cache: Path | None = None, *, assume_others: bool = False) -> dict[int, Timed]:
     """Each voiced line's take as it will play and where it starts, for any timing.
@@ -1669,11 +1705,8 @@ def place_takes(planned: list[_Line], lines: list[dict], duration: float, reques
     with_audio = [line for line in planned if line.take is not None and len(line.take)]
 
     def run(work: Callable[[_Line], Timed]) -> dict[int, Timed]:
-        # Each worker runs in this job's context, so Interrupt reaches its ffmpeg runs.
-        with ThreadPoolExecutor(max_workers=min(TIMING_WORKERS, max(1, len(with_audio))),
-                                thread_name_prefix="dub-timing") as pool:
-            futures = {line.index: pool.submit(contextvars.copy_context().run, work, line) for line in with_audio}
-            return {index: future.result() for index, future in futures.items()}
+        results = dict(_parallel("dub-timing", TIMING_WORKERS, with_audio, lambda line: (line.index, work(line))))
+        return {line.index: results[line.index] for line in with_audio}
 
     if request.timing != TIMING_SMART:
         def classic(line: _Line) -> Timed:
@@ -1751,7 +1784,10 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     speech_inputs = []
     line_texts: dict[int, str] = {}
     instructions = {}
-    for line in planned:
+    for checked, line in enumerate(planned):
+        check_cancelled()
+        if checked and checked % 100 == 0:
+            yield f"Checking saved takes: {checked}/{len(planned)} lines"
         if line.reference not in staged:
             staged[line.reference] = speaker.reference(line.reference)
         reference = staged[line.reference]
@@ -1798,7 +1834,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     for update in speaker.ready(free_gpu, hf_token):
         yield update.status
 
-    started, done = time.monotonic(), 0
+    started, done, failed = time.monotonic(), 0, 0
     outcomes: dict[int, tuple[dict, str]] = {}
     pending_by_index = {line.index: line for line in pending}
     speaker_options = {"line_instructions": instructions} if is_breeze else {}
@@ -1813,9 +1849,12 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
                         problem = KEPT_ORIGINAL
                     elif not spoken.samples.size:
                         problem = problem or "no translated audio returned"
-                    outcomes[line.index] = (line.segment, problem)
+                    # Only failures and recovered lines need an immediate manifest write.
+                    if problem or line.index in previous_problems:
+                        outcomes[line.index] = (line.segment, problem)
                     done += 1
                     if problem:
+                        failed += 1
                         line.note = problem
                         line.take = None
                         # Remove a stale failed take at this identity; it must never
@@ -1836,7 +1875,6 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
                 if outcomes:
                     _record_take_problems(session, outcomes)
                     outcomes.clear()
-                failed = sum(bool(line.note) and line.take is None for line in pending)
                 warning = f"; {failed} failed (see Review lines)" if failed else ""
                 yield f"Voicing lines: {done}/{len(pending)} ({time.monotonic() - started:.0f}s){warning}"
     finally:
@@ -2373,12 +2411,47 @@ def export_subtitled_video(
     return result
 
 
+def _copy_track(source: Path, target: Path) -> None:
+    """Publish only complete copies, including when another job reads the cache."""
+    partial = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        shutil.copyfile(source, partial)
+        check_cancelled()
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def _player_track(source: Path, dest: Path, gain: float, cache_dir: Path, stem: str) -> Path:
+    cached = None
+    if stem:
+        try:
+            st = source.stat()
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            # Older entries could have been published halfway through a copy.
+            identity = hashlib.sha256(str(source).encode()).hexdigest()[:16]
+            cached = cache_dir / f"v2_{stem}_{identity}_{st.st_size}_{st.st_mtime_ns}_{gain:.3f}.mp3"
+            if cached.is_file() and cached.stat().st_size > 0:
+                _copy_track(cached, dest)
+                return dest
+        except OSError:
+            pass  # An unavailable cache must not prevent encoding.
+    built = _ffmpeg(["-i", str(source), "-af", f"volume={gain:.3f}", *PLAYER_MP3],
+                    dest, action=f"Preparing the result player ({dest.stem})")
+    if cached is not None:
+        try:
+            _copy_track(built, cached)
+        except OSError:
+            pass
+    return built
+
+
 def _player(session: sessions.Session, speech: Path, folder: Path, *, separated: bool, speech_gain: float,
             background_gain: float, video: Path | None, mixed: Path, lines: list[dict],
             spoken: dict[int, tuple[float, float]], duration: float, language: str,
             words: dict[int, dict[str, list[dict]]] | None = None,
             problems: dict[int, str] | None = None,
-            fill_empty_with_original: bool = False) -> Player:
+            fill_empty_with_original: bool = False) -> Generator[str, None, Player]:
     """The dub's voice, the original voice and the background as separate tracks for the result player.
 
     Without separation the background still holds the original voices, so the player
@@ -2386,36 +2459,24 @@ def _player(session: sessions.Session, speech: Path, folder: Path, *, separated:
     """
     folder.mkdir(parents=True, exist_ok=True)
 
-    def encode(source: Path, name: str, gain: float, *, cache_stem: str = "") -> Path:
-        dest = folder / name
-        if cache_stem:
-            try:
-                st = source.stat()
-                cache_dir = session.root / "player_cache"
-                cache_dir.mkdir(parents=True, exist_ok=True)
-                cached = cache_dir / f"{cache_stem}_{st.st_size}_{st.st_mtime_ns}_{gain:.3f}.mp3"
-                if cached.is_file() and cached.stat().st_size > 0:
-                    shutil.copy2(cached, dest)
-                    return dest
-                built = _ffmpeg(["-i", str(source), "-af", f"volume={gain:.3f}", *PLAYER_MP3],
-                                dest, action="Preparing the result player")
-                try:
-                    shutil.copy2(built, cached)
-                except OSError:
-                    pass
-                return built
-            except OSError:
-                pass
-        return _ffmpeg(["-i", str(source), "-af", f"volume={gain:.3f}", *PLAYER_MP3],
-                       dest, action="Preparing the result player")
-
+    tracks = [("original", "vocals" if separated else "audio", 1.0)]
     if separated:
-        dub_track = encode(speech, "dub.mp3", speech_gain)
-        music = encode(session.path("backing"), "music.mp3", background_gain, cache_stem="backing")
-        original = encode(session.path("vocals"), "original.mp3", 1.0, cache_stem="vocals")
-    else:
-        dub_track, music = mixed, None
-        original = encode(session.path("audio"), "original.mp3", 1.0, cache_stem="audio")
+        tracks.extend([("dub", "", speech_gain), ("music", "backing", background_gain)])
+
+    def encode(track: tuple[str, str, float]) -> tuple[str, Path]:
+        name, stem, gain = track
+        source = session.path(stem) if stem else speech
+        if source is None or not source.is_file():
+            raise H3Error(f"Missing {stem or 'speech'} audio for the result player. Prepare audio and dub again.")
+        return name, _player_track(source, folder / f"{name}.mp3", gain, session.root / "player_cache", stem)
+
+    encoded = {}
+    with closing(_parallel("dub-player", min(3, TIMING_WORKERS), tracks, encode)) as completed:
+        for name, path in completed:
+            encoded[name] = path
+            if separated:
+                yield f"Preparing the result player: {len(encoded)}/{len(tracks)} tracks ({name} ready)"
+    dub_track, original, music = encoded.get("dub", mixed), encoded["original"], encoded.get("music")
     shown = subtitle_lines(lines, spoken)
     cues = [{"start": line["start"], "end": line["end"], "shown_start": shown[index]["start"],
              "shown_end": shown[index]["end"],
@@ -2548,6 +2609,7 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
             finally:
                 tmp_srt.unlink(missing_ok=True)
             subtitles.append(path)
+    yield "Encoding the dubbed audio"
     audio_out = _ffmpeg(["-i", str(mix), *OUTPUT_MP3], output_dir / f"{stem}.mp3",
                         action="Encoding the dubbed audio")
     if resolved_tts == ENGINE_BREEZE_TTS2:
@@ -2615,14 +2677,17 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
                                          align_source=session.data.get("pipeline") != PIPELINE_NEMOTRON)
     yield "Preparing the result player"
     _prune_players(output_dir)
-    player = _player(session, speech, output_dir / PLAYER_DIR / stem, separated=separated, speech_gain=speech_gain,
-                     background_gain=background_gain, video=video_out, mixed=audio_out, lines=lines,
-                     spoken=spoken, duration=duration + overrun, language=label, words=words,
-                     problems={line.index: line.note for line in kept},
-                     fill_empty_with_original=bool(request.fill_empty_with_original and separated))
+    folder = output_dir / PLAYER_DIR / stem
+    player = yield from _player(
+        session, speech, folder, separated=separated, speech_gain=speech_gain,
+        background_gain=background_gain, video=video_out, mixed=audio_out, lines=lines,
+        spoken=spoken, duration=duration + overrun, language=label, words=words,
+        problems={line.index: line.note for line in kept},
+        fill_empty_with_original=bool(request.fill_empty_with_original and separated),
+    )
+    yield "Saving the result player and audio for later alignment"
     # Freeze the exact fitted clips and dialogue for alignment without regenerating
     # voices or applying any edits made after this dub.
-    folder = output_dir / PLAYER_DIR / stem
     try:
         # Media shows this player again for the dub's outputs.
         save_player(folder, player)
