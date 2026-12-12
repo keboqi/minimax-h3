@@ -73,6 +73,7 @@
     localSort: "updated",
     menuKey: null,
     projectsView: "manage",
+    reviewKind: "all",
     reviewShow: "all",
     reviewQuery: "",
     reviewShown: [],
@@ -565,6 +566,15 @@
 
   // Projects: helpers ------------------------------------------------------------
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const isVirtualHost = (item) => item?.kind === "virtual_host";
+  const itemNoun = (items) => {
+    if (!items || !items.length) return "project";
+    const vhCount = items.filter(isVirtualHost).length;
+    if (vhCount === items.length) return "virtual host";
+    if (vhCount > 0) return "item";
+    return "project";
+  };
+  const pluralItems = (items, prefix = "") => plural(items.length, `${prefix}${itemNoun(items)}`);
   const KIND_ABBR = {soundstage: "SS", storyboard: "SB", dubbing: "DB", remake: "RM", podcast: "PD", virtual_host: "VH"};
   const KIND_ORDER = Object.fromEntries(PROJECT_KINDS.map(([kind], index) => [kind, index]));
   const ICONS = {
@@ -691,7 +701,7 @@
     confirmBox.hidden = !app.confirmBatchClear || count === 0;
     if (!confirmBox.hidden) {
       $("local-batch-confirm-text").textContent =
-        `Clear history takes in ${plural(count, "project")}? Takes in use and published Media outputs are kept; alternate takes and version history are deleted.`;
+        `Clear history takes in ${pluralItems(selectedLocalProjects())}? Takes in use and published Media outputs are kept; alternate takes and version history are deleted.`;
       $("local-batch-confirm-cancel").disabled = app.localClearing;
       $("local-batch-confirm-go").disabled = app.localClearing;
     }
@@ -738,7 +748,7 @@
           type: "text",
           class: "field grow local-rename-input",
           value: app.renameDraft,
-          "aria-label": "New project name",
+          "aria-label": isVirtualHost(item) ? "New virtual host name" : "New project name",
           oninput: (event) => { app.renameDraft = event.target.value; },
           onkeydown: (event) => {
             if (event.key === "Enter") { event.preventDefault(); commitRename(item); }
@@ -773,7 +783,7 @@
           item.summary ? h("span", {class: "small muted", text: item.summary}) : null),
         h("div", {class: "prow-meta"},
           onRemote && onRemote(item)
-            ? h("span", {class: "remote-chip", title: `A project with this id or name exists on ${remoteName()}`},
+            ? h("span", {class: "remote-chip", title: `A ${isVirtualHost(item) ? "virtual host" : "project"} with this id or name exists on ${remoteName()}`},
               icon("check", 12), `On ${remoteName()}`)
             : null,
           updated
@@ -837,7 +847,7 @@
         : null,
       menuItem("eraser", "Clear history takes…", () => { resetRowState(); app.confirmClearKey = key; rerender(); }),
       h("div", {class: "row-menu-sep", role: "separator"}),
-      menuItem("trash", "Remove project…", () => { resetRowState(); app.confirmDeleteKey = key; rerender(); }, "danger")));
+      menuItem("trash", isVirtualHost(item) ? "Remove virtual host…" : "Remove project…", () => { resetRowState(); app.confirmDeleteKey = key; rerender(); }, "danger")));
     }
 
     if (confirmingClear) {
@@ -957,7 +967,7 @@
     if (!connected) return;
 
     $("conn-name").textContent = remoteName();
-    $("conn-sub").textContent = [remoteSub(), plural(app.remoteProjects.length, "project")].filter(Boolean).join(" · ");
+    $("conn-sub").textContent = [remoteSub(), pluralItems(app.remoteProjects)].filter(Boolean).join(" · ");
     $("remote-disconnect").disabled = busy;
 
     const pushable = canPush();
@@ -998,7 +1008,7 @@
       }, icon("close", 14)))));
     $("open-push").disabled = !selected.length;
     $("open-push-label").textContent = selected.length
-      ? `Review push of ${plural(selected.length, "project")}`
+      ? `Review push of ${pluralItems(selected)}`
       : "Review push";
   };
 
@@ -1018,7 +1028,7 @@
     const destLabel = pushing ? name : "this server";
 
     $("review-heading").textContent = pushing ? `Push to ${name}` : `Import from ${name}`;
-    const here = {name: "This server", sub: plural(localProjects().length, "project")};
+    const here = {name: "This server", sub: pluralItems(localProjects())};
     const there = {name, sub: remoteSub()};
     const [from, to] = pushing ? [here, there] : [there, here];
     $("route-from-name").textContent = from.name;
@@ -1030,15 +1040,33 @@
     $("review-pick-title").textContent = pushing ? "Projects on this server" : `Projects on ${name}`;
     $("review-pick-sub").textContent = `Grouped by type. Badges compare each project with ${destLabel}.`;
 
-    const newTotal = list.filter((p) => !existsAtDest(p)).length;
+    const kindCounts = {all: list.length};
+    for (const [kind] of PROJECT_KINDS) {
+      if (kind !== "all") kindCounts[kind] = 0;
+    }
+    for (const p of list) {
+      const k = String(p.kind || "");
+      if (k in kindCounts) kindCounts[k] += 1;
+    }
+    $("review-kind-filters").replaceChildren(...PROJECT_KINDS.map(([kind, label]) => h("button", {
+      type: "button",
+      class: "chip",
+      "aria-pressed": String(app.reviewKind === kind),
+      onclick: () => { app.reviewKind = kind; renderReview(); queueFit(); },
+    }, label, " ", h("span", {class: "count mono", text: String(kindCounts[kind] ?? 0)}))));
+
+    const kindFiltered = app.reviewKind === "all"
+      ? list
+      : list.filter((p) => p.kind === app.reviewKind);
+    const newTotal = kindFiltered.filter((p) => !existsAtDest(p)).length;
     seg($("review-show"), [
-      [`All ${list.length}`, "all"],
+      [`All ${kindFiltered.length}`, "all"],
       [`New ${newTotal}`, "new"],
-      [`Already there ${list.length - newTotal}`, "exists"],
+      [`Already there ${kindFiltered.length - newTotal}`, "exists"],
     ], app.reviewShow, (value) => { app.reviewShow = value; renderReview(); queueFit(); });
 
     const q = app.reviewQuery.trim().toLowerCase();
-    const shown = list.filter((p) => {
+    const shown = kindFiltered.filter((p) => {
       const exists = existsAtDest(p);
       if (app.reviewShow === "new" && exists) return false;
       if (app.reviewShow === "exists" && !exists) return false;
@@ -1068,7 +1096,9 @@
             h("h4", {class: "group-title", text: group.label}),
             h("span", {
               class: "small muted mono",
-              text: picked ? `${picked}/${keys.length} selected` : plural(keys.length, "project"),
+              text: picked
+                ? `${picked}/${keys.length} selected`
+                : plural(keys.length, group.kind === "virtual_host" ? "virtual host" : "project"),
             })),
           h("button", {
             type: "button",
@@ -1149,9 +1179,10 @@
     $("remote-push-btn").hidden = !pushing;
     const button = pushing ? $("remote-push-btn") : $("remote-import-btn");
     button.disabled = busy || !picked.length;
+    const emptyPickNoun = list.length && list.every(isVirtualHost) ? "virtual host" : "project";
     button.textContent = running
       ? "Another transfer is running"
-      : (picked.length ? `${pushing ? "Push" : "Import"} ${plural(picked.length, "project")}` : "Select at least one project");
+      : (picked.length ? `${pushing ? "Push" : "Import"} ${pluralItems(picked)}` : `Select at least one ${emptyPickNoun}`);
   };
 
   // Projects: views --------------------------------------------------------------
@@ -1185,6 +1216,7 @@
   const openReview = (direction = app.transferDirection) => {
     if (!isConnected()) return;
     app.transferDirection = direction === "push" && canPush() ? "push" : "pull";
+    app.reviewKind = "all";
     app.reviewShow = "all";
     app.reviewQuery = "";
     $("review-search").value = "";
@@ -1276,7 +1308,7 @@
               class: "btn compact danger transfer-abort-item",
               "data-role": "abort-item",
               text: "Abort",
-              "aria-label": `Abort ${item.name || item.id || "project"}`,
+              "aria-label": `Abort ${item.name || item.id || (isVirtualHost(item) ? "virtual host" : "project")}`,
               hidden: true,
               onclick: () => abortTransfer({index: idx}),
             }))),
@@ -1357,7 +1389,7 @@
 
     const verb = importRun.direction === "push" ? "Pushing" : "Importing";
     const titleText = active
-      ? `${verb} ${plural(total, "project")}`
+      ? `${verb} ${pluralItems(items)}`
       : (importRun.error || importRun.message || `Transfer finished (${total} processed)`);
     const titleEl = prog.querySelector('[data-role="title"]');
     if (titleEl.textContent !== titleText) titleEl.textContent = titleText;
@@ -1381,9 +1413,10 @@
     if (!active || abortingAll) app.confirmAbortAll = false;
     confirmBox.hidden = !app.confirmAbortAll;
     if (app.confirmAbortAll) {
-      const finished = total - unfinished;
+      const unfinishedItems = items.filter((it) => !TRANSFER_TERMINAL_STATES.has(it.state));
+      const finishedItems = items.filter((it) => TRANSFER_TERMINAL_STATES.has(it.state));
       prog.querySelector('[data-role="abort-confirm-text"]').textContent =
-        `Abort ${plural(unfinished, "unfinished project")}?` + (finished ? ` ${plural(finished, "finished project")} stay as they are.` : "");
+        `Abort ${pluralItems(unfinishedItems, "unfinished ")}?` + (finishedItems.length ? ` ${pluralItems(finishedItems, "finished ")} stay as they are.` : "");
       prog.querySelector('[data-role="abort-confirm-go"]').textContent = `Abort ${unfinished}`;
     }
     prog.querySelector('[data-role="dismiss"]').hidden = active;
@@ -1485,7 +1518,7 @@
 
     const noun = pushing ? "Push" : "Import";
     let title;
-    if (run.active) title = `${pushing ? "Pushing" : "Importing"} ${plural(stats.total || 1, "project")}`;
+    if (run.active) title = `${pushing ? "Pushing" : "Importing"} ${stats.items.length ? pluralItems(stats.items) : plural(1, "project")}`;
     else if (run.error) title = `${noun} failed`;
     else if (stats.total) title = `${noun} finished · ${stats.ok} of ${stats.total} transferred`;
     else title = run.message || `${noun} finished`;
@@ -1498,7 +1531,7 @@
     $("transfer-last-fill").style.width = `${pct}%`;
 
     $("run-heading").textContent = run.active
-      ? (where ? `${pushing ? "Pushing to" : "Importing from"} ${where}` : `${pushing ? "Pushing" : "Importing"} projects`)
+      ? (where ? `${pushing ? "Pushing to" : "Importing from"} ${where}` : `${pushing ? "Pushing" : "Importing"} ${itemNoun(stats.items)}s`)
       : `${noun} finished`;
 
     const retryable = !run.active && stats.failed > 0 && Boolean(last?.payload);
@@ -1800,7 +1833,7 @@
       app.remoteProjects = data.projects || [];
       app.remoteSelected = new Set();
       app.transferDirection = "pull";
-      toast(`Connected to ${app.remoteServerApp} · ${plural(app.remoteProjects.length, "project")}.`);
+      toast(`Connected to ${app.remoteServerApp} · ${pluralItems(app.remoteProjects)}.`);
     } catch (error) {
       const message = String(error?.message || "Could not connect.");
       const authHint = /\b(401|403)\b|unauthori[sz]ed|forbidden/i.test(message);
@@ -1826,6 +1859,7 @@
     app.remoteApp = "";
     app.remoteProjects = [];
     app.remoteSelected = new Set();
+    app.reviewKind = "all";
     app.transferDirection = "pull";
     app.remoteError = "";
     if (app.projectsView === "review") app.projectsView = "manage";
@@ -1959,7 +1993,7 @@
     renderLocalProjects();
     renderRemoteImport();
     queueFit();
-    toast(data.outcome?.message || "Project renamed.");
+    toast(data.outcome?.message || (isVirtualHost(item) ? "Virtual host renamed." : "Project renamed."));
   });
 
   const runClearTakes = guard(async (payload, applyOutcome) => {
@@ -2013,7 +2047,7 @@
     renderLocalProjects();
     renderRemoteImport();
     queueFit();
-    toast(data.outcome?.message || "Project removed.");
+    toast(data.outcome?.message || (isVirtualHost(item) ? "Virtual host removed." : "Project removed."));
   });
 
   const refreshTransferDestination = guard(async (peerId, targetUrl) => {
@@ -2486,6 +2520,7 @@
     $("route-swap").addEventListener("click", () => {
       if (!canPush()) return;
       app.transferDirection = app.transferDirection === "push" ? "pull" : "push";
+      app.reviewKind = "all";
       app.reviewShow = "all";
       renderReview();
       renderTransferPanel();

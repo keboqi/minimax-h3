@@ -73,6 +73,7 @@ def check_system_page(browser):
             "projects": {"projects": [local_board], "counts": {"all": 1, "storyboard": 1}},
             "projects/tailscale": {"peers": [{"id": "test-peer", "name": "Test Workshop"}]},
             "engines": {"engines": []},
+            "llm": {"llm": {}},
             "gemini-key": {"gemini_key": {}},
             "hf-token": {"hf_token": {}},
             "drama3": {"drama3": {}},
@@ -158,6 +159,51 @@ def check_system_page(browser):
     page.get_by_role("tab", name="Runtime & Serving").click()
     page.get_by_role("button", name="Unload all models / free VRAM").click()
     expect(page.locator("#tile-vram-val")).to_have_text("10.0 / 80.0 GiB used")
+    # Verify remote project type filter and virtual host transfer wording.
+    remote_host = {"kind": "virtual_host", "id": "custom-host-1", "name": "Host Maya"}
+    remote_board = {"kind": "storyboard", "id": "remote-board", "name": "Remote board"}
+    page.unroute("https://system.test/system/api/**")
+    vh_payloads = []
+
+    def api_vh(route):
+        path = route.request.url.split("/system/api/", 1)[1]
+        if path == "projects/remote":
+            return route.fulfill(json={
+                "app": "Remote Studio",
+                "push": True,
+                "projects": [remote_board, remote_host],
+            })
+        if path == "projects/import":
+            body = route.request.post_data_json or {}
+            vh_payloads.append(body)
+            runs["import"] = run(
+                "import-vh", "Importing Virtual Host Host Maya…",
+                active=True, direction="pull", url=body.get("url"),
+                items=[{"index": 0, "kind": "virtual_host", "id": "custom-host-1", "name": "Host Maya", "state": "active", "phase": "Downloading", "progress": 0.4}],
+            )
+            return route.fulfill(json={"runs": runs, "tailscale_projects": True})
+        if path == "run":
+            return route.fulfill(json={"runs": runs, "tailscale_projects": True})
+        return api(route)
+
+    page.route("https://system.test/system/api/**", api_vh)
+    page.get_by_role("tab", name="Projects").click()
+    page.get_by_role("button", name="URL", exact=True).click()
+    page.locator("#remote-url").fill("https://vh.studio.test")
+    page.get_by_role("button", name="Connect", exact=True).click()
+    page.get_by_role("button", name="Choose projects to import").click()
+    kind_bar = page.locator("#review-kind-filters")
+    expect(kind_bar).to_be_visible()
+    expect(page.locator("#remote-projects-list")).to_contain_text("1 virtual host")
+    kind_bar.get_by_role("button", name="Virtual Host 1").click()
+    expect(page.locator("#remote-projects-list")).to_contain_text("Host Maya")
+    expect(page.locator("#remote-projects-list")).not_to_contain_text("Remote board")
+    page.get_by_role("checkbox", name="Select Host Maya").check()
+    expect(page.locator("#remote-import-btn")).to_have_text("Import 1 virtual host")
+    page.locator("#remote-import-btn").click()
+    expect(page.locator("#remote-progress")).to_contain_text("Importing 1 virtual host")
+    assert vh_payloads and vh_payloads[0]["items"][0]["kind"] == "virtual_host"
+
     assert not errors, errors
     page.close()
 

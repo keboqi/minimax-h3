@@ -142,6 +142,7 @@ class SystemPageTests(unittest.TestCase):
         self.assertEqual(html.status_code, 200)
         self.assertIn("app.js", html.text)
         self.assertIn("projects-review", html.text)
+        self.assertIn("review-kind-filters", html.text)
         self.assertIn("review-show", html.text)
         self.assertIn("remote-projects-empty", html.text)
         self.assertIn("remote-storyboard-takes-wrap", html.text)
@@ -783,6 +784,8 @@ class SystemPageTests(unittest.TestCase):
                 "storyboard": 1,
                 "dubbing": 2,
                 "remake": 1,
+                "podcast": 0,
+                "virtual_host": 0,
                 "custom": 1,
             },
         )

@@ -1169,6 +1169,11 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             str(body.get("modal_secret") or ""),
         ) if not peer_id else {}
 
+        batch_noun = (
+            "virtual hosts"
+            if all(item["kind"] == "virtual_host" for item in initial_items)
+            else ("items" if any(item["kind"] == "virtual_host" for item in initial_items) else "projects")
+        )
         cancel_token = TransferCancelToken()
 
         def work(run: SystemRun):
@@ -1176,7 +1181,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 if fraction is not None:
                     current = run.progress if run.progress is not None else 0.0
                     run.progress = max(current, min(1.0, max(0.0, float(fraction))))
-                run.status = str(desc or ("Pushing projects…" if direction == "push" else "Importing projects…"))
+                run.status = str(desc or (f"Pushing {batch_noun}…" if direction == "push" else f"Importing {batch_noun}…"))
                 run.revision += 1
 
             def on_progress_update(snapshot: dict[str, Any]) -> None:
@@ -1226,10 +1231,10 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             run.revision += 1
 
         initial_status = (
-            f"Pushing {len(selections)} projects…"
+            f"Pushing {len(selections)} {batch_noun}…"
             if direction == "push" and len(selections) > 1
             else (
-                f"Importing {len(selections)} projects…"
+                f"Importing {len(selections)} {batch_noun}…"
                 if direction == "pull" and len(selections) > 1
                 else "Connecting to remote server…"
             )

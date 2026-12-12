@@ -148,6 +148,22 @@ class TransferCancelToken:
             raise _TransferCancelled("Transfer aborted.")
 
 
+def _kind_phrase(kind: str) -> str:
+    label = KIND_LABELS.get(kind, kind)
+    return label if kind == "virtual_host" else f"{label} project"
+
+
+def _batch_noun(items: Sequence[Mapping[str, Any]], *, plural_form: bool = True) -> str:
+    kinds = [str(it.get("kind") or "") for it in items]
+    if kinds and all(k == "virtual_host" for k in kinds):
+        base = "virtual host"
+    elif any(k == "virtual_host" for k in kinds):
+        base = "item"
+    else:
+        base = "project"
+    return f"{base}s" if plural_form else base
+
+
 def _result_state_and_phase(status: str, *, direction: str) -> tuple[str, str]:
     cleaned = str(status or "").strip().lower()
     if cleaned == "imported":
@@ -256,7 +272,7 @@ class _TransferProgressTracker:
             return f"{it['phase']} {it['name']}…"
         done = sum(1 for it in self._items if it["state"] in _TERMINAL_STATES)
         verb = "Pushing" if self._direction == "push" else "Importing"
-        return f"{verb} {total} projects · {done} of {total} done"
+        return f"{verb} {total} {_batch_noun(self._items, plural_form=total != 1)} · {done} of {total} done"
 
     def _emit(
         self,
@@ -733,7 +749,7 @@ def push_remote_projects(
                 idx,
                 phase="Preparing",
                 progress=0.04,
-                detail="Packaging project…",
+                detail="Packaging virtual host…" if kind == "virtual_host" else "Packaging project…",
                 single_desc=f"Preparing {display}…",
                 force=True,
             )
@@ -1331,7 +1347,7 @@ def _stream_archive_with_resume(
             raise H3Error(f"Transfer connection error from {normalized_url}: {exc}") from exc
 
     verb = "sync" if allow_delta_responses else "download"
-    raise H3Error(f"Could not {verb} {KIND_LABELS.get(kind, kind)} project {project_id!r}.")
+    raise H3Error(f"Could not {verb} {_kind_phrase(kind)} {project_id!r}.")
 
 
 def _download_project_archive(
@@ -1502,7 +1518,7 @@ def import_remote_projects(
                 nonlocal delta_supported
                 check_item_cancel(item_idx)
                 kind, project_id, remote_name = items[item_idx]
-                label = KIND_LABELS.get(kind, kind)
+                kind_desc = _kind_phrase(kind)
                 display = remote_name or project_id
                 archive_path = tmp_root / f"transfer_{item_idx}.zip"
                 item_cancel = lambda: check_item_cancel(item_idx)
@@ -1521,7 +1537,7 @@ def import_remote_projects(
                         total_bytes=expected_bytes,
                         base_progress=0.0,
                         span_progress=1.0,
-                        single_desc=f"{verb} {label} project {display}… ({size_note})",
+                        single_desc=f"{verb} {kind_desc} {display}… ({size_note})",
                     )
 
                 local_state: _LocalOverwriteState | None = None
@@ -1531,7 +1547,7 @@ def import_remote_projects(
                         phase="Checking",
                         progress=0.01,
                         detail="Checking local files…",
-                        single_desc=f"Checking local {label} project {display} for incremental sync…",
+                        single_desc=f"Checking local {kind_desc} {display} for incremental sync…",
                         force=True,
                     )
                     local_state = _pkg.inspect_local_project_for_delta(
@@ -1550,7 +1566,7 @@ def import_remote_projects(
                         phase="Syncing",
                         progress=0.02,
                         detail="Requesting changed files…",
-                        single_desc=f"Syncing {label} project {display}…",
+                        single_desc=f"Syncing {kind_desc} {display}…",
                         force=True,
                     )
                     outcome, payload = _download_project_delta(
@@ -1595,7 +1611,7 @@ def import_remote_projects(
                     phase="Downloading",
                     progress=0.01,
                     detail="Connecting…",
-                    single_desc=f"Downloading {label} project {display}…",
+                    single_desc=f"Downloading {kind_desc} {display}…",
                     force=True,
                 )
                 full_path = _download_project_archive(
@@ -1660,6 +1676,7 @@ def import_remote_projects(
                 nonlocal changed
                 kind, project_id, remote_name = items[item_idx]
                 label = KIND_LABELS.get(kind, kind)
+                kind_desc = _kind_phrase(kind)
                 display = remote_name or project_id
                 archive_path = tmp_root / f"transfer_{item_idx}.zip"
                 outcome_or_exc = ready.pop(item_idx)
@@ -1708,7 +1725,7 @@ def import_remote_projects(
                         phase="Importing",
                         progress=0.98,
                         detail="Unpacking & saving…",
-                        single_desc=f"Importing {label} project {display}…",
+                        single_desc=f"Importing {kind_desc} {display}…",
                         force=True,
                     )
                     local_map = downloaded.local_state.files_by_sha256 if downloaded.local_state else None
@@ -1730,7 +1747,7 @@ def import_remote_projects(
                             phase="Downloading",
                             progress=0.80,
                             detail="Downloading full archive…",
-                            single_desc=f"Downloading full {label} project {display}…",
+                            single_desc=f"Downloading full {kind_desc} {display}…",
                             force=True,
                         )
                         fallback_path = _download_project_archive(
@@ -1749,7 +1766,7 @@ def import_remote_projects(
                             phase="Importing",
                             progress=0.88,
                             detail="Unpacking & saving…",
-                            single_desc=f"Importing {label} project {display}…",
+                            single_desc=f"Importing {kind_desc} {display}…",
                             force=True,
                         )
                         result = import_project_archive(
