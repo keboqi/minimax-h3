@@ -353,6 +353,19 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
     assert all(c[0] is True and c[1] is True for c in calls[2:])  # bald/lids/mouths snapback=True
     assert list(fake_input_dir.glob("h3_av_*")) == []  # staged temp files cleaned up
 
+    # Verify snapback=False disables Snapback on layer edits too
+    calls.clear()
+    avatar_creator.build_puppet_from_draft(
+        avatar_store=astore,
+        draft_id=draft["draft_id"],
+        name="Mock AI Host NoSnap",
+        expression_preset="none",
+        snapback=False,
+        services=object(),
+        runtime=fake_rt,  # type: ignore[arg-type]
+    )
+    assert len(calls) >= 6 and all(c[0] is False for c in calls)
+
 
 def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
     """End-to-end integration test through install_podcast_page, Runs, _public_run, and all avatar routes."""

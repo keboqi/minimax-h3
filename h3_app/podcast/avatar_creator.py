@@ -752,6 +752,7 @@ def build_puppet_from_draft(
     draft_id: str,
     name: str,
     expression_preset: str = "standard",
+    snapback: bool = True,
     seed: int = -1,
     steps: int = 12,
     services: Any,
@@ -798,19 +799,20 @@ def build_puppet_from_draft(
         shutil.copy2(out_p, dst)
         return dst
 
+    use_snapback = bool(snapback)
     partmap_png = _next_edit("segmentation map (partmap)", PARTMAP_PROMPT, "partmap.png", snapback=False)
-    bald_png = _next_edit("bald head inpaint", BALD_PROMPT, "bald.png", snapback=True)
-    lids_png = _next_edit("closed eyelids (blink)", LIDS_PROMPT, "lids.png", snapback=True)
+    bald_png = _next_edit("bald head inpaint", BALD_PROMPT, "bald.png", snapback=use_snapback)
+    lids_png = _next_edit("closed eyelids (blink)", LIDS_PROMPT, "lids.png", snapback=use_snapback)
 
     mouth_paths: dict[str, Path] = {}
     for mkey, mdesc in MOUTH_PROMPTS.items():
-        mouth_paths[mkey] = _next_edit(f"mouth ({mkey})", _mouth_edit_prompt(mdesc), f"mouth_{mkey}.png", snapback=True)
+        mouth_paths[mkey] = _next_edit(f"mouth ({mkey})", _mouth_edit_prompt(mdesc), f"mouth_{mkey}.png", snapback=use_snapback)
 
     expr_paths: dict[str, Path] = {}
     for ek in exprs:
         edesc = EXPRESSION_PROMPTS.get(ek)
         if edesc:
-            expr_paths[ek] = _next_edit(f"expression ({ek})", _expression_edit_prompt(edesc), f"expr_{ek}.png", snapback=True)
+            expr_paths[ek] = _next_edit(f"expression ({ek})", _expression_edit_prompt(edesc), f"expr_{ek}.png", snapback=use_snapback)
 
     report("Slicing layers & packing .bcpuppet archive…")
     display_name = " ".join(str(name or "AI Host").split())[:60] or "AI Host"

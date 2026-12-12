@@ -162,6 +162,7 @@ def install_avatar_routes(
             raise H3Error("Generate a base portrait first.")
         name = str(body.get("name") or "AI Host").strip()
         expression_preset = str(body.get("expression_preset") or "standard").strip().lower()
+        snapback = bool(body.get("snapback", True))
         seed = int(body.get("seed") if body.get("seed") is not None else -1)
         steps = int(body.get("steps") if body.get("steps") is not None else 12)
         pid = str(body.get("project_id") or "").strip()
@@ -189,6 +190,7 @@ def install_avatar_routes(
                 draft_id=draft_id,
                 name=name,
                 expression_preset=expression_preset,
+                snapback=snapback,
                 seed=seed,
                 steps=steps,
                 services=gen_services,

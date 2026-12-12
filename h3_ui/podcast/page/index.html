@@ -1802,7 +1802,17 @@
                 <span class="label">Virtual host name</span>
                 <input type="text" id="av-create-name" maxlength="60" placeholder="e.g. Alex">
               </label>
-              <p class="small muted" style="margin:0">Auto-generates segmentation map, bald inpaint, blink lids, 4 mouth visemes, and expressions with Ideogram 4.6 Dev Snapback, then packs &amp; binds `.bcpuppet`.</p>
+              <div class="row-between wrap-gap">
+                <div class="stack-xs" style="gap:2px">
+                  <span class="label">Snapback</span>
+                  <span class="small muted">Preserves untouched pixels from image 1</span>
+                </div>
+                <div class="seg" role="group" aria-label="Snapback mode" id="av-create-snapback-seg">
+                  <button type="button" data-snapback="off" aria-pressed="false">Off</button>
+                  <button type="button" data-snapback="on" aria-pressed="true">On</button>
+                </div>
+              </div>
+              <p class="small muted" style="margin:0">Auto-generates segmentation map, bald inpaint, blink lids, 4 mouth visemes, and expressions, then packs &amp; binds `.bcpuppet`.</p>
               <button type="button" class="btn btn-primary btn-block" id="btn-av-create-build" disabled>2. Auto-Generate Layers &amp; Pack .bcpuppet</button>
             </div>
           </div>

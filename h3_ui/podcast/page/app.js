@@ -3970,6 +3970,7 @@
   }));
 
   let avatarCreatorBusy = ""; // "" | "base" | "build"
+  let avatarCreatorSnapback = true;
 
   const syncAvatarCreatorButtons = (statusOverride = null) => {
     const canGpu = Boolean(state.boot?.gpu);
@@ -3992,6 +3993,10 @@
     for (const id of ["av-create-style", "av-create-expr", "av-create-prompt", "av-create-ref", "av-create-name"]) {
       if ($(id)) $(id).disabled = busy;
     }
+    document.querySelectorAll("#av-create-snapback-seg button").forEach((b) => {
+      b.disabled = busy;
+      b.setAttribute("aria-pressed", String((b.dataset.snapback === "on") === avatarCreatorSnapback));
+    });
     if (statusOverride !== null && $("av-create-status")) {
       $("av-create-status").textContent = statusOverride;
     }
@@ -4052,6 +4057,13 @@
     if (e.key === "Escape" && $("avatar-creator-modal") && !$("avatar-creator-modal").hidden) {
       closeAvatarCreatorModal();
     }
+  });
+
+  document.querySelectorAll("#av-create-snapback-seg button").forEach((b) => {
+    b.addEventListener("click", () => {
+      avatarCreatorSnapback = b.dataset.snapback === "on";
+      syncAvatarCreatorButtons();
+    });
   });
 
   $("av-create-ref")?.addEventListener("change", (e) => {
@@ -4123,6 +4135,7 @@
         draft_id: avatarCreatorDraft.draft_id,
         name,
         expression_preset: expr,
+        snapback: avatarCreatorSnapback,
         project_id: state.project.project_id,
         role: state.hostSlot,
       });
