@@ -36,6 +36,23 @@ MAX_CUSTOM_PUPPET_BYTES = 48 * 1024 * 1024  # 48 MB upload cap
 
 _AVATAR_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SAFE_TEX_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
+_SMALL_CANVAS = (384, 576)
+
+
+def _small_texture(data: bytes, canvas: list[int]) -> bytes | None:
+    """Scale every cut by the same factor, keeping the original rig coordinates."""
+    from PIL import Image
+
+    width, height = canvas
+    scale = min(_SMALL_CANVAS[0] / width, _SMALL_CANVAS[1] / height)
+    with Image.open(io.BytesIO(data), formats=("PNG", "WEBP", "JPEG")) as image:
+        if image.width * image.height > 16_777_216:
+            return None
+        size = tuple(max(1, round(d * scale)) for d in image.size)
+        small = image.convert("RGBA").resize(size, Image.Resampling.LANCZOS)
+    out = io.BytesIO()
+    small.save(out, format="WEBP", lossless=True, method=1)
+    return out.getvalue()
 
 # MIT-licensed original characters from JimLiu/baocut (`stickers/hosts/host-<slug>.bcpuppet`).
 BAOCUT_BUILTIN_HOSTS: tuple[dict[str, str], ...] = (
@@ -249,8 +266,12 @@ def validate_bcpuppet_bytes(raw: bytes) -> dict[str, Any]:
         raise H3Error("Uploaded avatar package is empty.")
     if len(raw) > MAX_CUSTOM_PUPPET_BYTES:
         raise H3Error("Avatar package exceeds the 48 MB size limit.")
+    return _read_puppet_model(io.BytesIO(raw))
+
+
+def _read_puppet_model(source: Path | io.BytesIO) -> dict[str, Any]:
     try:
-        zf = zipfile.ZipFile(io.BytesIO(raw), "r")
+        zf = zipfile.ZipFile(source, "r")
     except zipfile.BadZipFile as exc:
         raise H3Error("Invalid .bcpuppet file: not a valid ZIP archive.") from exc
     with zf:
@@ -263,28 +284,39 @@ def validate_bcpuppet_bytes(raw: bytes) -> dict[str, Any]:
             raise H3Error(f"Invalid model.json inside .bcpuppet: {exc}") from exc
         if not isinstance(model, dict):
             raise H3Error("Invalid model.json: root must be a JSON object.")
-        if model.get("format") != "baocut-puppet" or int(model.get("version") or 0) != 1:
+        if model.get("format") != "baocut-puppet" or model.get("version") not in (1, "1"):
             raise H3Error("Unsupported puppet format: expected format='baocut-puppet' version=1.")
         layers = model.get("layers")
         if not isinstance(layers, list) or not layers:
             raise H3Error("Invalid .bcpuppet file: model.json contains no layers.")
+        has_base = False
         for layer in layers:
             if not isinstance(layer, dict):
-                continue
+                raise H3Error("Invalid .bcpuppet file: each layer must be an object.")
             refs: list[str] = []
             for key in ("texture", "mask", "talk", "brow_tex"):
                 v = layer.get(key)
+                if v is not None and not isinstance(v, str):
+                    raise H3Error(f"Invalid texture reference for {key}.")
                 if isinstance(v, str) and v.strip():
                     refs.append(v.strip())
+                    if key == "texture" and not layer.get("expression"):
+                        has_base = True
             frames = layer.get("frames")
             if isinstance(frames, list):
-                refs.extend(str(f).strip() for f in frames if isinstance(f, str) and f.strip())
+                if any(not isinstance(f, str) or not f.strip() for f in frames):
+                    raise H3Error("Invalid frame texture reference.")
+                refs.extend(f.strip() for f in frames)
+                if frames and not layer.get("expression"):
+                    has_base = True
             for ref in refs:
                 norm = ref.replace("\\", "/")
                 if norm.startswith("/") or ".." in Path(norm).parts or not _SAFE_TEX_RE.match(norm):
                     raise H3Error(f"Unsafe texture path inside .bcpuppet: {ref}")
                 if norm not in names:
                     raise H3Error(f"Missing texture '{norm}' referenced by model.json.")
+        if not has_base:
+            raise H3Error("Invalid .bcpuppet file: no base textures.")
         return model
 
 
@@ -384,15 +416,19 @@ class PodcastAvatarStore:
         with self._meta_lock:
             atomic_write_json(self._custom_index_path, entries)
 
-    def _download_file(self, url: str, target: Path, *, timeout: float = 30.0) -> Path:
+    def _download_file(self, url: str, target: Path, *, timeout: float = 30.0, refresh: bool = False) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
         with path_lock(target):
-            if target.is_file() and target.stat().st_size > 0:
+            if not refresh and target.is_file() and target.stat().st_size > 0:
                 return target
             req = UrlRequest(url, headers={"User-Agent": "MiniMax-H3-PodcastStudio/1.0"})
             try:
                 with urlopen(req, timeout=timeout) as resp:
-                    data = resp.read()
+                    if target.suffix == ".bcpuppet":
+                        data = resp.read(MAX_CUSTOM_PUPPET_BYTES + 1)
+                        validate_bcpuppet_bytes(data)
+                    else:
+                        data = resp.read()
             except (HTTPError, URLError, TimeoutError, OSError) as exc:
                 raise H3Error(f"Could not download BaoCut host asset ({target.name}): {exc}") from exc
             if not data:
@@ -496,13 +532,73 @@ class PodcastAvatarStore:
         raise H3Error(f"No thumbnail found for avatar '{aid}'.")
 
     def read_model_json(self, avatar_id: str) -> dict[str, Any]:
-        pkg = self.resolve_package_path(avatar_id, download=True)
-        with zipfile.ZipFile(pkg, "r") as zf:
-            if "model.json" not in zf.namelist():
-                raise H3Error(f"Corrupt avatar package '{avatar_id}': missing model.json.")
-            return json.loads(zf.read("model.json").decode("utf-8"))
+        aid = normalize_avatar_id(avatar_id)
+        pkg = self.resolve_package_path(aid, download=True)
+        with path_lock(pkg):
+            try:
+                return _read_puppet_model(pkg)
+            except H3Error:
+                if aid not in BUILTIN_BY_ID:
+                    raise
+            # Replace corrupt preset caches only after validating the new download.
+            self._download_file(f"{self.base_url}/{aid}.bcpuppet", pkg, timeout=60.0, refresh=True)
+            return _read_puppet_model(pkg)
 
-    def read_texture_bytes(self, avatar_id: str, rel_path: str) -> tuple[bytes, str]:
+    def _cached_small_texture(self, aid: str, zf: zipfile.ZipFile, clean: str) -> bytes | None:
+        # Include the model CRC because a canvas change also changes every cut's scale.
+        info = zf.getinfo(clean)
+        revision = f"{clean}:{info.CRC}:{info.file_size}:{zf.getinfo('model.json').CRC}:{_SMALL_CANVAS}"
+        key = hashlib.sha256(revision.encode()).hexdigest()
+        target = self.root / ".small" / aid / f"{key}.webp"
+        def read_cached() -> bytes | None:
+            try:
+                cached = target.read_bytes()
+            except FileNotFoundError:
+                return None
+            if cached[8:12] == b"WEBP" and int.from_bytes(cached[4:8], "little") + 8 == len(cached):
+                return cached
+            return None
+
+        cached = read_cached()
+        if cached:
+            return cached
+        with path_lock(target):
+            cached = read_cached()
+            if cached:
+                return cached
+            canvas = json.loads(zf.read("model.json")).get("canvas", [1024, 1536])
+            if not isinstance(canvas, list) or len(canvas) != 2 or not all(type(d) is int and d > 0 for d in canvas):
+                return None
+            if all(d <= limit for d, limit in zip(canvas, _SMALL_CANVAS)):
+                return None
+            data = _small_texture(zf.read(info), canvas)
+            if data is None:
+                return None
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+            temp_path = Path(tmp.name)
+            try:
+                with tmp:
+                    tmp.write(data)
+                temp_path.replace(target)
+            finally:
+                temp_path.unlink(missing_ok=True)
+            return data
+
+    def prepare_small_textures(self, avatar_id: str, puppet_bytes: bytes) -> None:
+        """Warm the local cache for a freshly generated package, without changing exports."""
+        aid = normalize_avatar_id(avatar_id)
+        if not aid:
+            return
+        try:
+            with zipfile.ZipFile(io.BytesIO(puppet_bytes)) as zf:
+                for name in zf.namelist():
+                    if name.startswith("textures/") and name.endswith(".png"):
+                        self._cached_small_texture(aid, zf, name)
+        except (OSError, ValueError, KeyError, ImportError, zipfile.BadZipFile):
+            return  # A cache failure must not fail an already completed build.
+
+    def read_texture_bytes(self, avatar_id: str, rel_path: str, *, small: bool = False) -> tuple[bytes, str]:
         clean = str(rel_path or "").strip().replace("\\", "/").lstrip("/")
         if not clean or ".." in Path(clean).parts or not _SAFE_TEX_RE.match(clean):
             raise H3Error("Invalid avatar texture path.")
@@ -510,6 +606,13 @@ class PodcastAvatarStore:
         with zipfile.ZipFile(pkg, "r") as zf:
             if clean not in zf.namelist():
                 raise H3Error(f"Texture '{clean}' not found in '{avatar_id}'.")
+            if small and clean.lower().endswith((".png", ".webp", ".jpg", ".jpeg")):
+                try:
+                    compact = self._cached_small_texture(pkg.stem, zf, clean)
+                    if compact:
+                        return compact, "image/webp"
+                except (OSError, ValueError, KeyError, ImportError):
+                    pass  # Optional cache or codec unavailable. Serve the original.
             data = zf.read(clean)
         ext = Path(clean).suffix.lower()
         mime = {
@@ -597,6 +700,7 @@ class PodcastAvatarStore:
                 raise
             if thumb_webp:
                 (self.custom_dir / f"{aid}.webp").write_bytes(thumb_webp)
+            shutil.rmtree(self.root / ".small" / aid, ignore_errors=True)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._meta_lock:
             entries = self._load_custom_index()
@@ -704,6 +808,7 @@ class PodcastAvatarStore:
                 p.unlink(missing_ok=True)
                 removed = True
         src_dir = self.custom_dir / f"{aid}.sources"
+        shutil.rmtree(self.root / ".small" / aid, ignore_errors=True)
         if src_dir.is_dir():
             shutil.rmtree(src_dir, ignore_errors=True)
             removed = True

@@ -100,6 +100,24 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     }
   };
 
+  const showQuality = (quality) => {
+    const warnings = quality?.warnings;
+    for (const key of ["vh-quality", "vh-layers-quality"]) {
+      const panel = $(key);
+      panel.hidden = !Array.isArray(warnings);
+      if (panel.hidden) continue;
+      const summary = warnings.length
+        ? `Bundled avatar · ${warnings.length} quality warning${warnings.length === 1 ? "" : "s"}`
+        : "Bundled avatar · No quality warnings";
+      panel.replaceChildren(
+        h("summary", { text: summary }),
+        h("ul", {}, (warnings.length ? warnings : ["Checked face position, eye masks, speech frames and portrait edges."])
+          .map(text => h("li", { text }))),
+      );
+      panel.open = warnings.length > 0;
+    }
+  };
+
   const ensureStage = () => {
     if (stagePreview || !window.H3PodcastAvatar?.createSingleHostPreview) return stagePreview;
     const canvas = $("vh-stage-canvas");
@@ -107,6 +125,14 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     stagePreview = window.H3PodcastAvatar.createSingleHostPreview({
       canvas,
       apiBase,
+      onLoadState: (id, loading, error, quality) => {
+        showQuality(quality);
+        $("vh-load-status").textContent = loading ? "Loading host…" : error?.message || "";
+        $("btn-vh-retry").hidden = !error;
+        for (const action of ["demo", "smile", "surprised"]) {
+          $("btn-vh-" + action).disabled = !id || loading || Boolean(error);
+        }
+      },
       onStateChange: (playing) => {
         if ($("btn-vh-demo")) {
           $("btn-vh-demo").textContent = playing ? "■ Stop Demo" : "▶ Try Demo Speech";
@@ -136,8 +162,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       $("btn-vh-edit-layers").textContent = item?.has_sources ? "Edit Layers" : "Inspect Cuts";
     }
     const pv = ensureStage();
-    if (pv && item) {
-      await pv.setHost({ enabled: true, avatar_id: item.id, flip_x: flipX, forceReload });
+    if (pv) {
+      await pv.setHost({ avatar_id: item?.id, flip_x: flipX, forceReload });
     }
   };
 
@@ -501,13 +527,12 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         if (Array.isArray(res.avatars)) catalog = res.avatars;
         if (res.layers) layersData = res.layers;
         layersRev = Date.now();
-        window.H3PodcastAvatar?.invalidatePuppet?.(avatarId);
         await selectHost(avatarId, { forceReload: true });
         layersTab = "cuts";
         syncLayersUi("Rebundled ✓");
         toast?.(res.status || "Rebundled .bcpuppet!");
       } catch (err) {
-        syncLayersUi("Rebundle failed");
+        syncLayersUi(err.message || "Rebundle failed");
         throw err;
       } finally {
         layersBusy = false;
@@ -684,6 +709,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       toast?.(res.status || "Deleted virtual host.");
     }));
 
+    $("btn-vh-retry")?.addEventListener("click", safely(() => selectHost(selectedId, { forceReload: true })));
     $("btn-vh-demo")?.addEventListener("click", () => {
       const pv = ensureStage();
       if (!pv) return;

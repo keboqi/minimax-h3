@@ -549,6 +549,9 @@ dialog.library {
   position: relative;
 }
 .vh-stage-canvas { width: 100%; height: 100%; display: block; }
+.vh-quality { border-top: 1px solid var(--border); padding-top: 8px; }
+.vh-quality summary { cursor: pointer; font-weight: 600; }
+.vh-quality ul { margin: 6px 0; padding-left: 18px; line-height: 1.5; max-height: 9em; overflow: auto; }
 
 /* ---- Create Virtual Host Modal ---- */
 .vh-modal-backdrop {

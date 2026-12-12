@@ -20,51 +20,43 @@ window.H3PodcastAvatar = (() => {
   }
 
   // ---- Shared Puppet Asset Cache ----
-  const modelCache = new Map(); // avatarId -> Promise<LoadedPuppet>
+  const modelCaches = { full: new Map(), small: new Map() };
   const puppetRevs = new Map(); // avatarId -> cache-busting timestamp
 
   function invalidatePuppet(avatarId) {
     const id = String(avatarId || "").trim();
     if (!id) return;
-    modelCache.delete(id);
-    puppetRevs.set(id, Date.now());
+    for (const cache of Object.values(modelCaches)) cache.delete(id);
+    puppetRevs.set(id, Math.max(Date.now(), (puppetRevs.get(id) || 0) + 1));
   }
 
   function loadImage(url) {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.crossOrigin = "anonymous";
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error(`Failed to load texture: ${url}`));
+      const timer = setTimeout(() => {
+        img.src = "";
+        reject(new Error("Texture request timed out"));
+      }, 15000);
+      img.onload = () => { clearTimeout(timer); resolve(img); };
+      img.onerror = () => { clearTimeout(timer); reject(new Error("Texture request failed")); };
       img.src = url;
     });
   }
 
-  function downscaleImage(img, scale) {
-    if (scale >= 0.99 || !img.naturalWidth || !img.naturalHeight) return img;
-    const nw = Math.max(1, Math.round(img.naturalWidth * scale));
-    const nh = Math.max(1, Math.round(img.naturalHeight * scale));
-    const c = document.createElement("canvas");
-    c.width = nw;
-    c.height = nh;
-    const g = c.getContext("2d");
-    g.imageSmoothingEnabled = true;
-    g.imageSmoothingQuality = "high";
-    g.drawImage(img, 0, 0, nw, nh);
-    return c;
-  }
-
-  async function loadImagesLimited(entries, textures, texScale, concurrency = 4) {
+  async function loadImagesLimited(entries, textures, concurrency, required = false) {
     let idx = 0;
     const worker = async () => {
       while (idx < entries.length) {
         const cur = entries[idx++];
         if (!cur || textures.has(cur.rel)) continue;
         try {
-          const img = await loadImage(cur.url);
-          textures.set(cur.rel, downscaleImage(img, texScale));
+          const img = await loadImage(cur.url).catch(() =>
+            loadImage(cur.url + (cur.url.includes("?") ? "&" : "?") + "retry=" + Date.now())
+          );
+          textures.set(cur.rel, img);
         } catch {
-          /* ignore optional texture load errors */
+          if (required) throw new Error(`Could not load avatar texture ${cur.rel}.`);
         }
       }
     };
@@ -72,7 +64,8 @@ window.H3PodcastAvatar = (() => {
     await Promise.all(Array.from({ length: count }, worker));
   }
 
-  async function loadPuppet(avatarId, apiBase = "/podcast/api") {
+  async function loadPuppet(avatarId, apiBase = "/podcast/api", small = false) {
+    const modelCache = small ? modelCaches.small : modelCaches.full;
     const id = String(avatarId || "").trim();
     if (!id) return null;
     if (modelCache.has(id)) return modelCache.get(id);
@@ -81,15 +74,13 @@ window.H3PodcastAvatar = (() => {
       const enc = encodeURIComponent(id);
       const rev = puppetRevs.get(id);
       const qs = rev ? `?v=${rev}` : "";
-      const res = await fetch(`${apiBase}/avatars/${enc}/model.json${qs}`);
+      const res = await fetch(`${apiBase}/avatars/${enc}/model.json${qs}`, { signal: AbortSignal.timeout(75000) });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.detail || `Could not load avatar ${id} (${res.status})`);
       }
       const model = await res.json();
-      const cw = Number(model.canvas?.[0] || 1024);
-      // Downscale 1024x1536 textures once to ~0.5x for 4x faster real-time Canvas2D rendering in 250px slots.
-      const texScale = cw > 640 ? 0.5 : 1.0;
+      const textureQuery = small ? (qs ? qs + "&size=small" : "?size=small") : qs;
       const corePaths = new Set();
       const exprPaths = new Set();
       for (const layer of model.layers || []) {
@@ -103,19 +94,20 @@ window.H3PodcastAvatar = (() => {
       }
       const toEntry = (rel) => ({
         rel,
-        url: `${apiBase}/avatars/${enc}/tex/${rel.split("/").map(encodeURIComponent).join("/")}${qs}`,
+        url: `${apiBase}/avatars/${enc}/tex/${rel.split("/").map(encodeURIComponent).join("/")}${textureQuery}`,
       });
       const textures = new Map();
       // Load core body/face/eye/mouth layers first with max 3 concurrent requests so audio stem streams never starve.
-      await loadImagesLimited(Array.from(corePaths).map(toEntry), textures, texScale, 3);
+      if (!corePaths.size) throw new Error("Avatar has no base textures.");
+      await loadImagesLimited(Array.from(corePaths).map(toEntry), textures, 3, true);
       // Lazy-load expression overlays in the background at low concurrency (2 at a time).
       const bgExpr = Array.from(exprPaths).filter((p) => !corePaths.has(p)).map(toEntry);
       if (bgExpr.length) {
         setTimeout(() => {
-          loadImagesLimited(bgExpr, textures, texScale, 2).catch(() => {});
+          loadImagesLimited(bgExpr, textures, 2).catch(() => {});
         }, 400);
       }
-      return { id, model, textures };
+      return { id, model, textures, rev };
     })();
 
     modelCache.set(id, promise);
@@ -665,7 +657,14 @@ window.H3PodcastAvatar = (() => {
         const visemes = Array.isArray(layer.visemes) ? layer.visemes : ["closed", "half", "open", "round", "wide"];
         const frames = Array.isArray(layer.frames) && layer.frames.length ? layer.frames : [layer.texture];
         let idx = visemes.indexOf(rigState.mouthViseme);
-        if (idx < 0 || idx >= frames.length) idx = 0;
+        if (idx < 0 || idx >= frames.length) {
+          // Two-frame rigs should stay open through rounded and wide vowels.
+          if (rigState.mouthViseme !== "closed") {
+            idx = visemes.indexOf("open");
+            if (idx < 0 || idx >= frames.length) idx = visemes.indexOf("half");
+          }
+          if (idx < 0 || idx >= frames.length) idx = 0;
+        }
         const img = textures.get(frames[idx]) || textures.get(layer.texture);
         if (!img) return;
         const depth = Number(layer.depth || 0);
@@ -793,7 +792,36 @@ window.H3PodcastAvatar = (() => {
   }
 
   // ---- Dual-Host Stage Controller (shared by Step 5 Mix & Live Studio) ----
-  function createDualHostStage({ canvasA, canvasB, apiBase = "/podcast/api" }) {
+  // Each canvas owns its selection, even when two canvases share a pending download.
+  function createHostSelection(renderer, apiBase, small, update) {
+    let sequence = 0;
+    return async (cfg) => {
+      const request = ++sequence;
+      const id = String(cfg?.avatar_id || "").trim();
+      const options = { flipX: cfg?.flip_x, scale: cfg?.scale };
+      if (cfg?.forceReload) invalidatePuppet(id);
+      if (id && renderer.puppet?.id === id && renderer.puppet.rev === puppetRevs.get(id)) {
+        renderer.setPuppet(renderer.puppet, options);
+        update(id, false, null);
+        return;
+      }
+      renderer.setPuppet(null);
+      update(id, Boolean(id), null);
+      if (!id) return;
+      let puppet;
+      try {
+        puppet = await loadPuppet(id, apiBase, small);
+      } catch (error) {
+        if (request === sequence) update(id, false, error);
+        return;
+      }
+      if (request !== sequence) return;
+      renderer.setPuppet(puppet, options);
+      update(id, false, null);
+    };
+  }
+
+  function createDualHostStage({ canvasA, canvasB, small = true, apiBase = "/podcast/api" }) {
     const rendererA = new PuppetCanvasRenderer(canvasA);
     const rendererB = new PuppetCanvasRenderer(canvasB);
     const rigA = new HostRigState(-1, 1.17);
@@ -815,60 +843,21 @@ window.H3PodcastAvatar = (() => {
       _lastProvider: null,
     };
 
-    async function setHosts(cfgA, cfgB) {
-      const a = cfgA || {};
-      const b = cfgB || {};
-      stage.enabledA = a.enabled !== false;
-      stage.enabledB = b.enabled !== false;
+    const selectA = createHostSelection(rendererA, apiBase, small, (id, loading, error) => {
+      stage.avatarIdA = id;
+      stage.loadingA = loading;
+      stage.errorA = error;
+    });
+    const selectB = createHostSelection(rendererB, apiBase, small, (id, loading, error) => {
+      stage.avatarIdB = id;
+      stage.loadingB = loading;
+      stage.errorB = error;
+    });
 
-      const jobs = [];
-      const idA = String(a.avatar_id || "").trim();
-      if (stage.enabledA && idA) {
-        if (idA !== stage.avatarIdA || !rendererA.puppet) {
-          stage.avatarIdA = idA;
-          stage.loadingA = true;
-          jobs.push(
-            loadPuppet(idA, apiBase)
-              .then((p) => {
-                if (stage.avatarIdA === idA) rendererA.setPuppet(p, { flipX: a.flip_x, scale: a.scale });
-              })
-              .catch(() => {})
-              .finally(() => {
-                if (stage.avatarIdA === idA) stage.loadingA = false;
-              }),
-          );
-        } else if (rendererA.puppet) {
-          rendererA.setPuppet(rendererA.puppet, { flipX: a.flip_x, scale: a.scale });
-        }
-      } else {
-        stage.avatarIdA = "";
-        rendererA.setPuppet(null);
-      }
-
-      const idB = String(b.avatar_id || "").trim();
-      if (stage.enabledB && idB) {
-        if (idB !== stage.avatarIdB || !rendererB.puppet) {
-          stage.avatarIdB = idB;
-          stage.loadingB = true;
-          jobs.push(
-            loadPuppet(idB, apiBase)
-              .then((p) => {
-                if (stage.avatarIdB === idB) rendererB.setPuppet(p, { flipX: b.flip_x, scale: b.scale });
-              })
-              .catch(() => {})
-              .finally(() => {
-                if (stage.avatarIdB === idB) stage.loadingB = false;
-              }),
-          );
-        } else if (rendererB.puppet) {
-          rendererB.setPuppet(rendererB.puppet, { flipX: b.flip_x, scale: b.scale });
-        }
-      } else {
-        stage.avatarIdB = "";
-        rendererB.setPuppet(null);
-      }
-
-      if (jobs.length) await Promise.all(jobs);
+    async function setHosts(a, b) {
+      stage.enabledA = a?.enabled !== false;
+      stage.enabledB = b?.enabled !== false;
+      await Promise.all([selectA(stage.enabledA ? a : null), selectB(stage.enabledB ? b : null)]);
     }
 
     function setOfflineTrack(track) {
@@ -1047,7 +1036,7 @@ window.H3PodcastAvatar = (() => {
   }
 
   // ---- Single-Host Interactive Audition Preview (Step 2 "Try Avatar") ----
-  function createSingleHostPreview({ canvas, apiBase = "/podcast/api", onStateChange = () => {} }) {
+  function createSingleHostPreview({ canvas, small = false, apiBase = "/podcast/api", onStateChange = () => {}, onLoadState = () => {} }) {
     const renderer = new PuppetCanvasRenderer(canvas);
     const rig = new HostRigState(-1, 2.31);
     const dummyPartner = { mouthOpen: 0, vowel: 0 };
@@ -1124,26 +1113,13 @@ window.H3PodcastAvatar = (() => {
       return { mouthOpen, vowel };
     }
 
-    async function setHost(cfg) {
-      const c = cfg || {};
-      const id = String(c.avatar_id || "").trim();
-      if (!id) {
-        preview.avatarId = "";
-        renderer.setPuppet(null);
-        return;
-      }
-      if (id !== preview.avatarId || !renderer.puppet || c.forceReload) {
-        preview.avatarId = id;
-        try {
-          const p = await loadPuppet(id, apiBase);
-          if (preview.avatarId === id) renderer.setPuppet(p, { flipX: c.flip_x, scale: c.scale });
-        } catch {
-          /* ignore */
-        }
-      } else {
-        renderer.setPuppet(renderer.puppet, { flipX: c.flip_x, scale: c.scale });
-      }
-    }
+    const setHost = createHostSelection(renderer, apiBase, small, (id, loading, error) => {
+      if (preview.playing && preview.avatarId !== id) stop();
+      preview.avatarId = id;
+      preview.loading = loading;
+      preview.error = error;
+      onLoadState(id, loading, error, renderer.puppet?.model.quality);
+    });
 
     function stop() {
       if (preview.audioEl) {

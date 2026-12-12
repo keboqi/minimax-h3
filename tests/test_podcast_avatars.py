@@ -49,7 +49,11 @@ def _make_sample_bcpuppet(name: str = "Test Host") -> bytes:
             },
         ],
     }
-    tiny_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    from PIL import Image
+
+    image = io.BytesIO()
+    Image.new("RGBA", (32, 24), (10, 20, 30, 128)).save(image, "PNG")
+    tiny_png = image.getvalue()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
         zf.writestr("model.json", json.dumps(model))
         zf.writestr("textures/body.png", tiny_png)
@@ -110,6 +114,44 @@ def test_avatar_store_catalog_and_custom_bcpuppet_roundtrip(tmp_path: Path):
 
     assert store.delete_custom_avatar(entry["id"]) is True
     assert all(p["id"] != entry["id"] for p in store.list_presets())
+
+
+def test_preset_download_and_cache_repair(tmp_path: Path, monkeypatch):
+    store = podcast_avatars.PodcastAvatarStore(tmp_path)
+    target = store.baocut_dir / "host-ren.bcpuppet"
+    responses = iter([b"not a zip", b"bad replacement", _make_sample_bcpuppet()])
+    monkeypatch.setattr(podcast_avatars, "urlopen", lambda req, timeout: io.BytesIO(next(responses)))
+    with pytest.raises(H3Error):
+        store.read_model_json("host-ren")
+    assert not target.exists()
+    target.write_bytes(b"old corrupt cache")
+    with pytest.raises(H3Error):
+        store.read_model_json("host-ren")
+    assert target.read_bytes() == b"old corrupt cache"
+    assert store.read_model_json("host-ren")["name"] == "Test Host"
+    assert store.read_model_json("host-ren")["name"] == "Test Host"
+
+
+def test_compact_texture_cache_reuse_repair_and_invalidation(tmp_path: Path, monkeypatch):
+    store = podcast_avatars.PodcastAvatarStore(tmp_path)
+    raw = _make_sample_bcpuppet()
+    aid = store.import_custom_bcpuppet("test.bcpuppet", raw)["id"]
+    cache = tmp_path / ".small" / aid
+    rel = "textures/face.png"
+    original = store.read_texture_bytes(aid, rel)
+    compact = store.read_texture_bytes(aid, rel, small=True)
+    assert compact[1] == "image/webp"
+    next(cache.glob("*.webp")).write_bytes(b"truncated")
+    assert store.read_texture_bytes(aid, rel, small=True) == compact
+    with monkeypatch.context() as patch:
+        patch.setattr(podcast_avatars, "_small_texture", lambda *_: pytest.fail("unexpected resize"))
+        assert podcast_avatars.PodcastAvatarStore(tmp_path).read_texture_bytes(aid, rel, small=True) == compact
+    store.update_custom_bcpuppet(aid, _make_sample_bcpuppet("Updated"))
+    assert not cache.exists()
+    monkeypatch.setattr(podcast_avatars, "_small_texture", lambda *_: None)
+    assert store.read_texture_bytes(aid, rel, small=True) == original
+    with pytest.raises(H3Error):
+        store.read_texture_bytes(aid, "../secret.png", small=True)
 
 
 def test_validate_bcpuppet_rejects_bad_archive():
@@ -192,9 +234,18 @@ def test_avatar_api_routes_roundtrip(tmp_path: Path, monkeypatch):
     r_tex = client.get(f"/podcast/api/avatars/{aid}/tex/textures/face.png")
     assert r_tex.status_code == 200
     assert r_tex.content.startswith(b"\x89PNG")
+    from PIL import Image
+
+    small = client.get(f"/podcast/api/avatars/{aid}/tex/textures/face.png?size=small")
+    assert small.headers["content-type"] == "image/webp"
+    with Image.open(io.BytesIO(small.content)) as img:
+        assert img.size == (24, 18)
+        assert img.getpixel((0, 0))[3] == 128
+    assert Image.open(io.BytesIO(r_tex.content)).size == (32, 24)
 
     r_del = client.delete(f"/podcast/api/avatars/{aid}")
     assert r_del.status_code == 200
+    assert not (astore.root / ".small" / aid).exists()
 
 
 def _write_synthetic_partmap_and_base(tmp_path: Path):
@@ -268,6 +319,77 @@ def _write_synthetic_partmap_and_base(tmp_path: Path):
         Image.fromarray(m_arr, mode="RGB").save(p, "PNG")
         paths[f"mouth_{mk}"] = p
     return paths
+
+
+def test_generated_avatar_quality_checks(tmp_path: Path):
+    from PIL import Image
+    from h3_app.podcast import avatar_creator
+
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    mouths = {v: paths[f"mouth_{v}"] for v in ("half", "open", "round", "wide")}
+
+    def pack():
+        raw, _ = avatar_creator.slice_and_pack_bcpuppet(
+            name="Quality", style="anime", base_path=paths["base"], partmap_path=paths["partmap"],
+            bald_path=paths["bald"], lids_path=paths["lids"], mouth_paths=mouths,
+        )
+        return podcast_avatars.validate_bcpuppet_bytes(raw)["quality"]
+
+    assert "identical" in pack()["warnings"][0]
+    pose = np.array(Image.open(paths["mouth_wide"]))
+    pose[153:159, 110:146] = (90, 30, 40)
+    Image.fromarray(pose).save(mouths["wide"])
+    assert pack()["warnings"] == []
+    mouths["half"] = paths["base"]
+    paths["lids"] = paths["base"]
+    pm = np.array(Image.open(paths["partmap"]))
+    pm[110:130, 95:120] = (255, 255, 0)
+    Image.fromarray(pm).save(paths["partmap"])
+    report = pack()
+    assert len(report["eye_mask_pixels"]) == 1
+    assert report["mouth_change_pixels"]["half"] == 0
+    warnings = " ".join(report["warnings"])
+    assert "blink" in warnings and "eye mask" in warnings and "half" in warnings
+    mouths.clear()
+    with pytest.raises(H3Error, match="mouth movement"):
+        pack()
+    Image.new("RGB", (256, 384), "blue").save(paths["partmap"])
+    with pytest.raises(H3Error, match="partmap"):
+        pack()
+    Image.new("RGB", (256, 384), "green").save(paths["base"])
+    with pytest.raises(H3Error, match="foreground"):
+        pack()
+
+
+def test_fringe_check_ignores_interior_green():
+    from h3_app.podcast.avatar_creator import _has_green_fringe
+
+    rgb = np.zeros((80, 80, 3), dtype=np.uint8)
+    mask = np.zeros((80, 80), dtype=bool)
+    mask[10:70, 10:70] = True
+    rgb[30:50, 30:50, 1] = 180
+    assert not _has_green_fringe(rgb, mask)
+    rgb[10:12, 10:70, 1] = 180
+    assert _has_green_fringe(rgb, mask)
+
+
+def test_failed_quality_check_keeps_bundled_avatar(tmp_path: Path):
+    from h3_app.podcast import avatar_creator
+
+    store = podcast_avatars.PodcastAvatarStore(tmp_path / "hosts")
+    raw = _make_sample_bcpuppet()
+    aid = store.import_custom_bcpuppet("working.bcpuppet", raw)["id"]
+    sources = store.sources_dir(aid)
+    sources.mkdir(parents=True, exist_ok=True)
+    paths = _write_synthetic_partmap_and_base(sources)
+    for pose in ("half", "open", "round", "wide"):
+        paths[f"mouth_{pose}"].write_bytes(paths["base"].read_bytes())
+    meta = sources / "meta.json"
+    meta.write_text('{"dirty": true}', encoding="utf-8")
+    with pytest.raises(H3Error, match="mouth movement"):
+        avatar_creator.rebundle_avatar_from_sources(avatar_store=store, avatar_id=aid)
+    assert store.resolve_package_path(aid).read_bytes() == raw
+    assert json.loads(meta.read_text(encoding="utf-8"))["dirty"]
 
 
 def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch):
@@ -349,6 +471,10 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
         runtime=fake_rt,  # type: ignore[arg-type]
     )
     assert entry["id"].startswith("custom-mock-ai-host-")
+    quality = astore.read_model_json(entry["id"])["quality"]
+    assert list((astore.root / ".small" / entry["id"]).glob("*.webp"))
+    assert len(quality["eye_mask_pixels"]) == 2
+    assert not any("estimated" in warning for warning in quality["warnings"])
     assert calls[0][:4] == (False, False, 1024, 1536)  # base T2I
     assert calls[1][0] is False and calls[1][1] is True  # partmap snapback=False
     assert all(c[0] is True and c[1] is True for c in calls[2:])  # bald/lids/mouths snapback=True
@@ -1123,6 +1249,7 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
     assert any(c["id"] == "expr_shy" for c in rebundle_data["layers"]["cuts"])
 
     model_after = client.get(f"/avatar/api/avatars/{aid}/model.json").json()
+    assert model_after["quality"]["mouth_change_pixels"]["open"] > 0
     layer_ids = {l["id"] for l in model_after["layers"]}
     assert "expr_shy" in layer_ids
 

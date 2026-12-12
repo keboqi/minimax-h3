@@ -334,6 +334,10 @@
       <div class="vh-stage-box">
         <canvas id="vh-stage-canvas" class="vh-stage-canvas"></canvas>
       </div>
+      <div role="status" class="small">
+        <span id="vh-load-status"></span>
+        <button type="button" class="btn compact" id="btn-vh-retry" hidden>Retry preview</button>
+      </div>
       <div class="row between tight wrap">
         <div class="row tight wrap">
           <button type="button" class="btn primary compact" id="btn-vh-demo">▶ Try Demo Speech</button>
@@ -346,6 +350,7 @@
         </label>
       </div>
       <p class="small muted" id="vh-detail-look" style="margin:0"></p>
+      <details class="vh-quality small" id="vh-quality" hidden></details>
     </aside>
   </section>
 </div>
@@ -536,6 +541,7 @@
         <span class="small muted" id="vh-layers-hint">Inspect transparent cuts to spot bad layers, regenerate only the bad ones, then click <strong>Rebundle .bcpuppet</strong> once all look good.</span>
         <span class="small muted mono" id="vh-layers-status"></span>
       </div>
+      <details class="vh-quality small" id="vh-layers-quality" hidden></details>
       <div id="vh-layers-grid" class="vh-layers-grid"></div>
     </div>
   </div>

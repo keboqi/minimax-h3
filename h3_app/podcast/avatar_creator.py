@@ -12,7 +12,7 @@ import uuid
 import zipfile
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from h3_app.catalog import QWEN_EDIT_SIZE_MANUAL
 from h3_app.config import RuntimeConfig
@@ -811,7 +811,7 @@ def generate_base_avatar(
             arr = np.asarray(rgb_im, dtype=np.uint8)
             corner_bg = tuple(int(v) for v in np.median(arr[:8, :8].reshape(-1, 3), axis=0))
             canvas = Image.new("RGB", (st["width"], st["height"]), corner_bg)
-            rgb_im.thumbnail((st["width"], st["height"]), Image.Resampling.LANCZOS)
+            rgb_im = ImageOps.contain(rgb_im, canvas.size, Image.Resampling.LANCZOS)
             ox = (st["width"] - rgb_im.width) // 2
             oy = st["height"] - rgb_im.height  # bottom-align bust to canvas bottom edge
             canvas.paste(rgb_im, (ox, oy))
@@ -868,7 +868,7 @@ def import_base_avatar_image(
         raise H3Error(f"Could not read image file: {exc}") from exc
 
     # Aspect-preserving fit inside target canvas, bottom-aligned (never stretched).
-    rgba_im.thumbnail((tw, th), Image.Resampling.LANCZOS)
+    rgba_im = ImageOps.contain(rgba_im, (tw, th), Image.Resampling.LANCZOS)
     ox = (tw - rgba_im.width) // 2
     oy = th - rgba_im.height
 
@@ -879,7 +879,7 @@ def import_base_avatar_image(
     preview_png = ddir / "base_preview.png"
     if has_transparency:
         preview_canvas = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
-        preview_canvas.paste(rgba_im, (ox, oy), rgba_im)
+        preview_canvas.paste(rgba_im, (ox, oy))
         preview_canvas.save(preview_png, "PNG")
 
         green_canvas = Image.new("RGBA", (tw, th), (0, 177, 64, 255))
@@ -1122,6 +1122,14 @@ def _inpaint_skin_region(rgb: np.ndarray, hole_mask: np.ndarray, skin_mask: np.n
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
+def _has_green_fringe(rgb: np.ndarray, foreground: np.ndarray) -> bool:
+    """Look only along the keyed silhouette, ignoring green eyes and interior details."""
+    edge = foreground & _dilate_mask(~foreground, size=7)
+    pixels = rgb[edge].astype(np.int16)
+    green = pixels[:, 1] - np.maximum(pixels[:, 0], pixels[:, 2])
+    return np.count_nonzero(green > 32) >= max(12, len(pixels) * 0.04)
+
+
 def slice_and_pack_bcpuppet(
     *,
     name: str,
@@ -1137,20 +1145,29 @@ def slice_and_pack_bcpuppet(
     base_im = Image.open(base_path).convert("RGB")
     cw, ch = base_im.size
     base_rgb = np.asarray(base_im, dtype=np.uint8)
+    warnings: list[str] = []
+    stretched: list[str] = []
 
-    def _load_aligned(p: Path) -> np.ndarray:
+    def _load_aligned(p: Path, *, categorical: bool = False) -> np.ndarray:
         with Image.open(p) as im:
             rgb = im.convert("RGB")
             if rgb.size != (cw, ch):
-                rgb = rgb.resize((cw, ch), Image.Resampling.LANCZOS)
+                if abs(rgb.width * ch / (rgb.height * cw) - 1) > 0.03:
+                    stretched.append(p.stem)
+                # Interpolation invents palette labels and can isolate the mouth from the face.
+                rgb = rgb.resize((cw, ch), Image.Resampling.NEAREST if categorical else Image.Resampling.LANCZOS)
             return np.asarray(rgb, dtype=np.uint8)
 
-    part_rgb = _load_aligned(partmap_path)
+    part_rgb = _load_aligned(partmap_path, categorical=True)
     bald_rgb = _load_aligned(bald_path)
     lids_rgb = _load_aligned(lids_path)
 
     base_rgb, fg_alpha = _chroma_key_rgba(base_rgb)
     fg_mask = fg_alpha > 20
+    if np.count_nonzero(fg_mask) < max(64, cw * ch * 0.001):
+        raise H3Error("No usable foreground remains after background removal. Choose a clearer base portrait.")
+    if _has_green_fringe(base_rgb, fg_mask):
+        warnings.append("Possible green outline. Check the base portrait against a dark background.")
     bald_rgb, bald_alpha = _chroma_key_rgba(bald_rgb)
 
     parts = _classify_partmap(part_rgb, fg_mask)
@@ -1169,6 +1186,9 @@ def slice_and_pack_bcpuppet(
 
     # Head & anchor geometry (filter stray single-pixel noise so anchors stay tight & accurate!)
     face_core_m = _largest_component(face_skin_m | eyes_all_m | mouth_m)
+    face_pixels = int(np.count_nonzero(face_core_m))
+    if np.count_nonzero(face_core_m & parts["face"]) < max(16, cw * ch * 0.0001):
+        raise H3Error("No usable face in the segmentation map. Regenerate the partmap layer.")
     head_union = face_core_m | brows_m | front_hair_m
     head_box = _bbox_of(head_union, pad=0) or (int(cw * 0.25), int(ch * 0.1), int(cw * 0.5), int(ch * 0.4))
     face_box = _bbox_of(face_core_m, pad=4) or head_box
@@ -1259,6 +1279,7 @@ def slice_and_pack_bcpuppet(
     upper_face_gate = face_core_m & (yy >= int(hy - 8)) & (yy <= int(head_cy + head_ry * 0.45))
     lids_changed_all = (lids_diff > 16.0) & upper_face_gate
     eye_boxes: list[tuple[int, int, int, int]] = []
+    eye_areas: list[int] = []
 
     for side, side_mask in (("L", xx < head_cx), ("R", xx >= head_cx)):
         ir_seed = _largest_component(iris_m & side_mask & face_core_m)
@@ -1326,6 +1347,10 @@ def slice_and_pack_bcpuppet(
         eye_a = np.minimum(_feather_mask(_dilate_mask(pm_eye_m, 5), 2), fg_alpha)
         mask_tex = f"textures/eye_{side}_mask.png"
         scl_opening = _feather_mask((scl_m | ir_m) & (~lashes_m), 1)
+        opening = scl_opening > 127
+        eye_areas.append(int(np.count_nonzero(opening)))
+        if not np.any(opening & lids_changed_all):
+            warnings.append(f"Eye {side} shows no blink change inside its mask. Inspect lids and partmap.")
         textures[mask_tex] = _crop_rgba_png(np.full_like(base_rgb, 255), scl_opening, e_box)
         _add_layer(
             f"eye_{side}",
@@ -1357,6 +1382,11 @@ def slice_and_pack_bcpuppet(
                 },
             )
 
+    if len(eye_areas) < 2 or min(eye_areas) < max(4, face_pixels * 0.0005):
+        warnings.append("An eye mask is missing or nearly empty. Inspect the partmap before using eye motion.")
+    elif min(eye_areas) < max(eye_areas) * 0.25:
+        warnings.append("Eye masks differ greatly in size. Check both eyes in the partmap.")
+
     # 5. Mouth frames (closed + half + open + round + wide)
     #    Locate from Snapback `diff(base, mouth_edits)` inside the tight lower-center mouth gate.
     #    Crop all 5 visemes with the exact same soft feathered skin mask: at rest (`closed`), 100% identical
@@ -1369,12 +1399,15 @@ def slice_and_pack_bcpuppet(
 
     m_seed_m = _largest_component(mouth_m & face_core_m)
     if not np.any(m_seed_m):
+        warnings.append("Mouth position was estimated. Check lip alignment and the partmap.")
         m_seed_m = np.zeros((ch, cw), dtype=bool)
         m_seed_m[int(head_cy + head_ry * 0.45) : int(head_cy + head_ry * 0.68), int(head_cx - head_rx * 0.20) : int(head_cx + head_rx * 0.20)] = True
 
     seed_box = _bbox_of(m_seed_m, pad=0)
     m_cx = (seed_box[0] + seed_box[2] * 0.5) if seed_box else head_cx
     m_cy = (seed_box[1] + seed_box[3] * 0.5) if seed_box else (head_cy + head_ry * 0.56)
+    if abs(m_cx - head_cx) > hw * 0.28 or not hy + hh * 0.45 < m_cy < hy + hh * 0.97:
+        warnings.append("Mouth appears outside the lower center of the face. Check the partmap.")
 
     mouth_gate = (
         face_core_m
@@ -1385,11 +1418,26 @@ def slice_and_pack_bcpuppet(
         & (yy <= int(min(neck_y - 4.0, m_cy + max(28.0, head_ry * 0.24))))
     )
     m_union_m = m_seed_m.copy()
+    motion: dict[str, int] = {}
+    drifting: list[str] = []
     for vname, m_rgb in loaded_mouths.items():
         if vname == "closed":
             continue
         diff_base = np.mean(np.abs(m_rgb.astype(np.float32) - base_f), axis=2)
-        m_union_m = m_union_m | ((diff_base > 16.0) & mouth_gate)
+        changed_mouth = (diff_base > 16.0) & mouth_gate
+        motion[vname] = int(np.count_nonzero(changed_mouth))
+        if np.count_nonzero((diff_base > 32) & face_core_m & ~mouth_gate) > face_pixels * 0.15:
+            drifting.append(vname)
+        m_union_m |= changed_mouth
+
+    min_motion = max(4, face_pixels * 0.0002)
+    if max(motion.values(), default=0) < min_motion:
+        raise H3Error("No visible mouth movement. Check the partmap and regenerate the open mouth layer.")
+    weak = [v for v in viseme_order[1:] if motion.get(v, 0) < min_motion]
+    if weak:
+        warnings.append(f"Missing or nearly static mouth frames ({', '.join(weak)}). Check these speech poses.")
+    if drifting:
+        warnings.append(f"Mouth edits also changed much of the face ({', '.join(drifting)}). Check for visible seams.")
 
     m_box_base = _bbox_of(m_union_m, pad=12)
     if m_box_base:
@@ -1412,6 +1460,8 @@ def slice_and_pack_bcpuppet(
             textures[fname] = _crop_rgba_png(src_rgb, m_alpha_full, m_box_base)
             frame_files.append(fname)
             viseme_names.append(vname)
+        if len(frame_files) > 2 and len({textures[f] for f in frame_files[1:]}) == 1:
+            warnings.append("All speaking poses are identical. Regenerate individual mouth layers for more natural speech.")
         if frame_files:
             layers.append({
                 "id": "mouth",
@@ -1451,6 +1501,8 @@ def slice_and_pack_bcpuppet(
         er_green_dom = er_f[:, :, 1] - np.maximum(er_f[:, :, 0], er_f[:, :, 2])
         diff = np.mean(np.abs(er_f - base_f), axis=2)
         changed = (diff > 14.0) & expr_face_gate & (er_green_dom < 28.0)
+        if not np.any(changed):
+            warnings.append(f"Expression '{eid}' has no visible facial changes. Regenerate its source layer.")
         ebox = _bbox_of(changed, pad=8) or face_box
         patch_a = np.minimum(_feather_mask(_dilate_mask(changed, 7), 3), fg_alpha)
         tex_main = f"textures/expr_{eid}.png"
@@ -1519,6 +1571,8 @@ def slice_and_pack_bcpuppet(
         br_a = np.minimum(fg_alpha, _feather_mask(clean_brows_m, 1))
         _add_layer("brows", "textures/brows.png", base_rgb, br_a, br_box, group="head", depth=0.0)
 
+    if stretched:
+        warnings.append(f"Aspect ratio changed during alignment. Inspect {', '.join(stretched)} for distortion.")
     profile_id = (AVATAR_STYLES.get(style) or AVATAR_STYLES["anime"])["profile_id"]
     model = {
         "format": "baocut-puppet",
@@ -1541,6 +1595,7 @@ def slice_and_pack_bcpuppet(
             },
         },
         "rig": {"neck": {"twist": 0.5}},
+        "quality": {"warnings": warnings, "eye_mask_pixels": eye_areas, "mouth_change_pixels": motion},
         "expressions": expressions_meta,
         "layers": layers,
     }
@@ -1664,6 +1719,7 @@ def build_puppet_from_draft(
         expression_paths=expr_paths,
     )
     entry["has_sources"] = True
+    avatar_store.prepare_small_textures(entry["id"], puppet_bytes)
     return entry
 
 
@@ -2001,6 +2057,7 @@ def rebundle_avatar_from_sources(
     meta["style"] = style
     meta["dirty"] = False
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    avatar_store.prepare_small_textures(avatar_id, puppet_bytes)
     return updated
 
 

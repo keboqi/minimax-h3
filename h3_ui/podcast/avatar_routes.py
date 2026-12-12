@@ -402,8 +402,8 @@ def install_avatar_routes(
 
     @app.get(f"{api}/avatars/{{avatar_id}}/tex/{{tex_path:path}}", include_in_schema=False)
     @guarded
-    def avatar_texture_route(avatar_id: str, tex_path: str):
-        data, mime = avatar_store().read_texture_bytes(avatar_id, tex_path)
+    def avatar_texture_route(avatar_id: str, tex_path: str, size: str = "full"):
+        data, mime = avatar_store().read_texture_bytes(avatar_id, tex_path, small=size == "small")
         cache_hdr = "private, no-cache" if str(avatar_id).startswith("custom-") else "public, max-age=86400"
         return Response(
             content=data,

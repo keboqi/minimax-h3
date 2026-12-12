@@ -924,6 +924,7 @@
   const cardAvatarPreview = (window.H3PodcastAvatar && $("card-avatar-preview"))
     ? window.H3PodcastAvatar.createSingleHostPreview({
       canvas: $("card-avatar-preview"),
+      small: true,
       onStateChange: (playing, mode) => {
         const btn = $("btn-try-avatar");
         if (btn) btn.textContent = playing ? "■ Stop" : "▶ Try with Voice";
