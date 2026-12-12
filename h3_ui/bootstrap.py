@@ -388,7 +388,11 @@ def build_ui(
                 *demo.h3_routes,
                 partial(
                     install_podcast_page,
-                    services=PodcastPageServices.from_bootstrap(services, engine_handlers=engine_handlers),
+                    services=PodcastPageServices.from_bootstrap(
+                        services,
+                        engine_handlers=engine_handlers,
+                        library=remake_library,
+                    ),
                 ),
             )
         if app_views.avatar is not None:

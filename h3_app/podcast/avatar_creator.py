@@ -169,20 +169,20 @@ LIDS_PROMPT = (
 
 MOUTH_PROMPTS: dict[str, str] = {
     "half": (
-        "a small relaxed half-open speaking mouth (slight oval gap showing a hint of upper teeth and warm dark interior), "
-        "centered on the exact same spot as the original closed mouth"
+        "a small, delicate half-open speaking mouth (tiny relaxed oval gap showing a subtle hint of upper teeth and warm dark interior), "
+        "keeping the mouth compact and roughly the same width as the original closed mouth, centered on the exact same spot"
     ),
     "open": (
-        "a clearly open speaking mouth (tall oval 'ah' shape showing upper teeth, tongue, and dark interior), "
-        "centered on the exact same spot as the original closed mouth"
+        "a natural moderately open speaking mouth (compact soft rounded-oval 'ah' shape showing subtle upper teeth and warm dark interior), "
+        "keeping the mouth small and proportional to the character's face—NOT oversized or reaching near the chin, centered on the exact same spot"
     ),
     "round": (
-        "a small rounded pursed 'oh / oo' vowel mouth (compact circular opening), "
+        "a small neat rounded pursed 'oh / oo' vowel mouth (compact small circular opening narrower than the closed mouth), "
         "centered on the exact same spot as the original closed mouth"
     ),
     "wide": (
-        "a horizontally wide 'ee / eh' vowel speaking mouth (corners pulled slightly wider, narrow open gap showing teeth), "
-        "centered on the exact same spot as the original closed mouth"
+        "a gentle moderately wide 'ee / eh' vowel speaking mouth (corners only slightly wider than the original closed mouth—about 1.15x to 1.25x width, "
+        "never stretching across the cheeks—with a narrow subtle open gap showing upper teeth), centered on the exact same spot"
     ),
 }
 
@@ -248,9 +248,10 @@ def build_base_portrait_prompt(
 def _mouth_edit_prompt(desc: str) -> str:
     return (
         "Edit the attached character image. Change ONLY the mouth. Keep everything else pixel-identical: "
-        "same head position and size, same eyes, eyebrows, hair, clothes, colours, shading, outlines, and solid #00B140 green background. "
-        "Do not move, zoom, crop, or redraw anything outside the mouth area. "
-        f"New mouth: {desc}. Match the exact drawing style and shading of the face."
+        "same head position and size, same eyes, eyebrows, nose, chin, hair, headwear, clothes, colours, shading, outlines, and solid #00B140 green background. "
+        "Do not move, zoom, crop, or redraw anything outside the small mouth area. "
+        "Keep the mouth compact, subtle, and strictly proportional to the character's original small closed mouth—never exaggerated or oversized. "
+        f"New mouth: {desc}. Match the exact drawing style, line weight, and shading of the face."
     )
 
 
@@ -523,6 +524,83 @@ def generate_base_avatar(
     return meta
 
 
+def import_base_avatar_image(
+    *,
+    avatar_root: Path,
+    image_path: str | Path,
+    style: str = "anime",
+    source_label: str = "upload",
+) -> dict[str, Any]:
+    """Import an existing image (uploaded or selected from Media) as a Step 1 base portrait draft.
+
+    Preserves aspect ratio (bottom-aligned, never stretched). If the input already has a transparent
+    background, preserves its alpha for `base_preview.png` and composites it onto solid `#00B140`
+    chroma-key green for `base.png` so Ideogram 4.6 Dev Snapback layer edits stay clean.
+    """
+    src = Path(image_path)
+    if not src.is_file():
+        raise H3Error("Selected base image file was not found.")
+    style_key = style if style in AVATAR_STYLES else "anime"
+    st = AVATAR_STYLES[style_key]
+    tw, th = st["width"], st["height"]
+
+    draft_id = f"avd_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    ddir = _draft_dir(avatar_root, draft_id)
+    ddir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with Image.open(src) as raw_im:
+            rgba_im = raw_im.convert("RGBA")
+    except Exception as exc:
+        raise H3Error(f"Could not read image file: {exc}") from exc
+
+    # Aspect-preserving fit inside target canvas, bottom-aligned (never stretched).
+    rgba_im.thumbnail((tw, th), Image.Resampling.LANCZOS)
+    ox = (tw - rgba_im.width) // 2
+    oy = th - rgba_im.height
+
+    alpha_arr = np.asarray(rgba_im.getchannel("A"), dtype=np.uint8)
+    has_transparency = bool(np.mean(alpha_arr < 240) > 0.05)
+
+    base_png = ddir / "base.png"
+    preview_png = ddir / "base_preview.png"
+    if has_transparency:
+        preview_canvas = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        preview_canvas.paste(rgba_im, (ox, oy), rgba_im)
+        preview_canvas.save(preview_png, "PNG")
+
+        green_canvas = Image.new("RGBA", (tw, th), (0, 177, 64, 255))
+        green_canvas.alpha_composite(preview_canvas)
+        green_canvas.convert("RGB").save(base_png, "PNG")
+    else:
+        rgb_im = rgba_im.convert("RGB")
+        if rgb_im.size != (tw, th):
+            arr = np.asarray(rgb_im, dtype=np.uint8)
+            corner_bg = tuple(int(v) for v in np.median(arr[:8, :8].reshape(-1, 3), axis=0))
+            canvas = Image.new("RGB", (tw, th), corner_bg)
+            canvas.paste(rgb_im, (ox, oy))
+            rgb_im = canvas
+        rgb_im.save(base_png, "PNG")
+        base_arr = np.asarray(rgb_im, dtype=np.uint8)
+        prev_rgb, prev_alpha = _chroma_key_rgba(base_arr)
+        Image.fromarray(np.dstack([prev_rgb, prev_alpha]), mode="RGBA").save(preview_png, "PNG")
+
+    meta = {
+        "draft_id": draft_id,
+        "style": style_key,
+        "base_model": source_label,
+        "width": tw,
+        "height": th,
+        "user_prompt": "",
+        "full_prompt": "",
+        "has_reference": False,
+        "source_name": src.name,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    atomic_write_json(ddir / "draft.json", meta)
+    return meta
+
+
 # ---------------------------------------------------------------------------
 # Pure Python/NumPy/Pillow `.bcpuppet` Slicer & Packer
 # ---------------------------------------------------------------------------
@@ -553,12 +631,14 @@ def _chroma_key_rgba(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     diff = f - bg
     dist = np.sqrt(np.sum(diff * diff, axis=2))
 
-    # Candidate background: close to corner color OR clearly green-screen dominant when bg is green.
+    # Candidate background: close to corner color OR green-dominant shadow/glow when bg is green.
+    # Because bg_mask is border-connected flood-fill, catching dark green ambient glow/vignette
+    # outside the character's dark outline never punches out green eyes or clothes inside the character.
     bg_is_green = bool(bg[1] > max(bg[0], bg[2]) + 25.0)
     green_dom = g - np.maximum(r, b)
     cand = dist < 82.0
     if bg_is_green:
-        cand = cand | ((green_dom > 28.0) & (g > 75.0) & (dist < 145.0))
+        cand = cand | ((green_dom > 12.0) & (g > 28.0) & (dist < 195.0))
 
     # Flood-fill connected background starting from all border candidate pixels (C-fast via scipy if available).
     try:
@@ -602,25 +682,28 @@ def _chroma_key_rgba(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
                 bg_mask[cy, cx + 1] = True
                 q.append((cy, cx + 1))
 
-    # Also key enclosed pure chroma-key green pockets trapped between hair locks and shoulders.
+    # Also key enclosed pure chroma-key green pockets trapped between hair locks and shoulders
+    # (tight tolerance so natural green eyes or green outfits inside the character stay solid).
     if bg_is_green:
-        enclosed_green = (dist < 46.0) & (green_dom > 55.0) & (g > 125.0)
+        enclosed_green = (dist < 24.0) & (green_dom > 70.0) & (g > 140.0)
         bg_mask = bg_mask | enclosed_green
 
-    # Soft anti-aliased edge ramp on the 1-2px border around bg_mask + despill green halo.
+    # Soft anti-aliased edge ramp on the border around bg_mask + thorough green halo despill.
     fg_mask = ~bg_mask
     alpha_f = fg_mask.astype(np.float32)
-    edge_band = fg_mask & _dilate_mask(bg_mask, size=5)
+    edge_band = fg_mask & _dilate_mask(bg_mask, size=9)
     if bg_is_green and np.any(edge_band):
-        spill = np.clip((green_dom - 6.0) / 52.0, 0.0, 1.0)
-        alpha_f[edge_band] = np.clip(1.0 - spill[edge_band] * 0.85, 0.0, 1.0)
+        spill = np.clip((green_dom - 4.0) / 34.0, 0.0, 1.0)
+        alpha_f[edge_band] = np.clip(1.0 - spill[edge_band], 0.0, 1.0)
+        # Drop near-zero wispy green fringe cleanly to 0
+        alpha_f[edge_band & (alpha_f < 0.12)] = 0.0
     alpha = (alpha_f * 255.0).astype(np.uint8)
 
     out_rgb = rgb.copy()
     if bg_is_green:
-        despill_band = edge_band & (green_dom > 4.0)
+        despill_band = _dilate_mask(bg_mask, size=11) & (green_dom > 2.0)
         if np.any(despill_band):
-            rb_cap = np.minimum(255.0, np.maximum(r[despill_band], b[despill_band]) + 4.0)
+            rb_cap = np.maximum(r[despill_band], b[despill_band])
             out_rgb[despill_band, 1] = np.minimum(out_rgb[despill_band, 1], rb_cap.astype(np.uint8))
     return out_rgb, alpha
 
@@ -718,7 +801,6 @@ def slice_and_pack_bcpuppet(
     front_hair_m = parts["front_hair"]
     side_hair_m = parts["side_hair"]
     back_hair_m = parts["back_hair"]
-    hair_all_m = front_hair_m | side_hair_m | back_hair_m
     face_skin_m = parts["face"] | parts["ears"]
     brows_m = parts["brows"]
     sclera_m = parts["sclera"]
@@ -726,9 +808,8 @@ def slice_and_pack_bcpuppet(
     lashes_m = parts["lashes"]
     eyes_all_m = sclera_m | iris_m | lashes_m
     mouth_m = parts["mouth"]
-    body_m = parts["clothes"] | parts["neck"]
 
-    # Head & anchor geometry
+    # Head & anchor geometry (compute neck_y first so headwear above neck_y attaches to the head, not body!)
     head_union = face_skin_m | eyes_all_m | brows_m | mouth_m | front_hair_m
     head_box = _bbox_of(head_union, pad=0) or (int(cw * 0.25), int(ch * 0.1), int(cw * 0.5), int(ch * 0.4))
     face_box = _bbox_of(face_skin_m | eyes_all_m | mouth_m, pad=4) or head_box
@@ -738,6 +819,15 @@ def slice_and_pack_bcpuppet(
     head_rx = max(40.0, hw * 0.5)
     head_ry = max(50.0, hh * 0.52)
     neck_y = float(hy + hh)
+
+    yy = np.arange(ch)[:, None]
+    # Hats/caps/headbands classified as `clothes` above neck_y move with the head (`front_hair`).
+    headwear_m = parts["clothes"] & (yy < int(neck_y - max(8, hh * 0.1)))
+    if np.any(headwear_m):
+        front_hair_m = front_hair_m | headwear_m
+    hair_all_m = front_hair_m | side_hair_m | back_hair_m
+    body_m = (parts["clothes"] & (~headwear_m)) | parts["neck"]
+
     fg_box = _bbox_of(fg_mask, pad=0) or (0, 0, cw, ch)
     top_y = float(fg_box[1])
     bottom_y = float(fg_box[1] + fg_box[3] - 1)
@@ -781,7 +871,6 @@ def slice_and_pack_bcpuppet(
         _add_layer("back_hair", "textures/back_hair.png", base_rgb, bh_a, bh_box, group="hair_back", depth=-0.35)
 
     # 2. Body (below neck_y, using bald_rgb where hair used to cover shoulders/collar)
-    yy = np.arange(ch)[:, None]
     body_region = body_m | ((bald_alpha > 20) & (yy >= int(neck_y - 12)) & (~face_skin_m))
     body_box = _bbox_of(body_region, pad=4)
     if body_box:
@@ -862,27 +951,50 @@ def slice_and_pack_bcpuppet(
             )
 
     # 5. Mouth frames (closed + half + open + round + wide)
-    m_seed_m = mouth_m
+    # Build the mouth crop box from the UNION of partmap mouth AND the actual changed pixels across all
+    # generated mouth visemes (clamped to the lower face) so wider/taller visemes are never clipped.
+    viseme_order = ["closed", "half", "open", "round", "wide"]
+    loaded_mouths: dict[str, np.ndarray] = {"closed": base_rgb}
+    for vname in viseme_order[1:]:
+        if vname in mouth_paths and Path(mouth_paths[vname]).is_file():
+            loaded_mouths[vname] = _load_aligned(mouth_paths[vname])
+
+    m_seed_m = mouth_m.copy()
     if not np.any(m_seed_m):
-        # Fallback mouth region in lower face
         m_seed_m = np.zeros((ch, cw), dtype=bool)
         m_seed_m[int(head_cy + head_ry * 0.45) : int(head_cy + head_ry * 0.72), int(head_cx - head_rx * 0.25) : int(head_cx + head_rx * 0.25)] = True
-    m_box_base = _bbox_of(m_seed_m, pad=max(14, int(head_rx * 0.16)))
+
+    lower_face_gate = (
+        (face_skin_m | mouth_m)
+        & (~eyes_all_m)
+        & (~hair_all_m)
+        & (yy >= int(head_cy + head_ry * 0.12))
+        & (yy <= int(hy + hh + 6))
+    )
+    m_union_m = m_seed_m.copy()
+    base_f = base_rgb.astype(np.float32)
+    for vname, m_rgb in loaded_mouths.items():
+        if vname == "closed":
+            continue
+        diff = np.mean(np.abs(m_rgb.astype(np.float32) - base_f), axis=2)
+        m_union_m = m_union_m | ((diff > 14.0) & lower_face_gate)
+
+    m_box_base = _bbox_of(m_union_m, pad=max(16, int(head_rx * 0.12)))
     if m_box_base:
         mx, my, mw, mh = m_box_base
-        # Soft elliptical feather alpha so mouth patches blend invisibly onto face skin
+        # Soft elliptical feather alpha (clamped to face skin so mouth never bleeds outside chin outline)
         gy, gx = np.ogrid[:mh, :mw]
         cy_m, cx_m = mh * 0.5, mw * 0.5
-        ell = ((gx - cx_m) / max(1.0, mw * 0.48)) ** 2 + ((gy - cy_m) / max(1.0, mh * 0.48)) ** 2
-        m_alpha_patch = (np.clip((1.0 - ell) / 0.35, 0.0, 1.0) * 255.0).astype(np.uint8)
+        ell = ((gx - cx_m) / max(1.0, mw * 0.49)) ** 2 + ((gy - cy_m) / max(1.0, mh * 0.49)) ** 2
+        m_alpha_patch = (np.clip((1.0 - ell) / 0.28, 0.0, 1.0) * 255.0).astype(np.uint8)
         m_alpha_full = np.zeros((ch, cw), dtype=np.uint8)
         m_alpha_full[my : my + mh, mx : mx + mw] = m_alpha_patch
+        m_alpha_full = np.minimum(m_alpha_full, fg_alpha)
 
-        viseme_order = ["closed", "half", "open", "round", "wide"]
         frame_files: list[str] = []
         viseme_names: list[str] = []
         for vname in viseme_order:
-            src_rgb = base_rgb if vname == "closed" else (_load_aligned(mouth_paths[vname]) if vname in mouth_paths else None)
+            src_rgb = loaded_mouths.get(vname)
             if src_rgb is None:
                 continue
             fname = f"textures/mouth_{vname}.png"

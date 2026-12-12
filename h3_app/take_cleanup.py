@@ -15,13 +15,14 @@ from h3_app.soundstage.results import planning_audio, resolve_result
 from h3_app.errors import H3Error
 from h3_app.formatting import format_bytes, plural
 
-PROJECT_KINDS = ("soundstage", "storyboard", "dubbing", "remake", "podcast")
+PROJECT_KINDS = ("soundstage", "storyboard", "dubbing", "remake", "podcast", "virtual_host")
 KIND_LABELS = {
     "soundstage": "Soundstage",
     "storyboard": "Storyboard",
     "dubbing": "Dubbing",
     "remake": "Remake",
     "podcast": "Podcast",
+    "virtual_host": "Virtual Host",
 }
 PROJECT_TRANSFER_LOCK = threading.RLock()
 _BUSY_CHECKS_LOCK = threading.Lock()

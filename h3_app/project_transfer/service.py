@@ -29,6 +29,7 @@ from .podcast import _export_podcast, _import_podcast
 from .remake import _export_remake, _import_remake
 from .soundstage import _export_soundstage, _import_soundstage
 from .storyboard import _export_storyboard, _import_storyboard
+from .virtual_host import _export_virtual_host, _import_virtual_host
 
 def build_project_export_plan(
     kind: str,
@@ -60,6 +61,8 @@ def build_project_export_plan(
             plan.display_name = _export_dubbing(plan, project_id, runtime=runtime)
         elif kind == "podcast":
             plan.display_name = _export_podcast(plan, project_id, runtime=runtime)
+        elif kind == "virtual_host":
+            plan.display_name = _export_virtual_host(plan, project_id, runtime=runtime)
         else:
             plan.display_name = _export_remake(plan, project_id, runtime=runtime)
     if compute_digests:
@@ -195,6 +198,14 @@ def import_project_archive(
                 )
         if kind == "podcast":
             return _import_podcast(
+                src,
+                runtime=runtime,
+                conflict=conflict,
+                source_id=source_id,
+                source_name=source_name,
+            )
+        if kind == "virtual_host":
+            return _import_virtual_host(
                 src,
                 runtime=runtime,
                 conflict=conflict,

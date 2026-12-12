@@ -1752,16 +1752,6 @@
         <div class="avatar-creator-grid">
           <!-- Left Column: Step 1 Base Portrait Setup -->
           <div class="stack-sm">
-            <label class="field">
-              <span class="label">Base portrait model (Step 1)</span>
-              <select id="av-create-model" aria-label="Base portrait image model">
-                <option value="qwen_image21" selected>Qwen Image 2.1 (T2I &amp; I2I · Anime/Chibi)</option>
-                <option value="flux3">FLUX 3 Klein (T2I &amp; I2I)</option>
-                <option value="ideogram46">Ideogram 4.6 Dev (T2I &amp; I2I)</option>
-                <option value="fibo2">Fibo 2.0 (T2I &amp; I2I)</option>
-                <option value="moss_image">MOSS-Image (T2I only)</option>
-              </select>
-            </label>
             <div class="grid-2">
               <label class="field">
                 <span class="label">Art style</span>
@@ -1780,26 +1770,76 @@
                 </select>
               </label>
             </div>
-            <label class="field">
-              <span class="label">Character description (hair, eyes, outfit, vibe)</span>
-              <textarea id="av-create-prompt" rows="3" placeholder="e.g. Friendly late-20s tech host with wavy dark hair, glasses, warm brown eyes, olive overshirt over a white tee"></textarea>
-            </label>
-            <label class="field">
-              <span class="label">Optional reference image (I2I — leave empty for T2I)</span>
-              <input type="file" id="av-create-ref" accept=".png,.jpg,.jpeg,.webp">
-            </label>
-            <details class="small muted">
-              <summary>Base rigging system prompt (auto-applied)</summary>
-              <p class="small muted" id="av-create-sysprompt" style="margin:6px 0 0">Straight-on front face, centered head, open eyes with visible whites, bangs above brows, neutral closed mouth, solid #00B140 green background.</p>
-            </details>
-            <button type="button" class="btn btn-primary btn-block" id="btn-av-create-base">1. Generate Base Portrait</button>
+
+            <div class="seg seg-fill" role="group" aria-label="Base portrait source" id="av-create-source-seg">
+              <button type="button" data-src="generate" aria-pressed="true">Generate Here</button>
+              <button type="button" data-src="import" aria-pressed="false">Upload / Media</button>
+            </div>
+
+            <!-- Panel A: Generate Base Portrait Here -->
+            <div id="av-create-panel-generate" class="stack-sm">
+              <label class="field">
+                <span class="label">Base portrait model (Step 1)</span>
+                <select id="av-create-model" aria-label="Base portrait image model">
+                  <option value="qwen_image21" selected>Qwen Image 2.1 (T2I &amp; I2I · Anime/Chibi)</option>
+                  <option value="flux3">FLUX 3 Klein (T2I &amp; I2I)</option>
+                  <option value="ideogram46">Ideogram 4.6 Dev (T2I &amp; I2I)</option>
+                  <option value="fibo2">Fibo 2.0 (T2I &amp; I2I)</option>
+                  <option value="moss_image">MOSS-Image (T2I only)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="label">Character description (hair, eyes, outfit, vibe)</span>
+                <textarea id="av-create-prompt" rows="3" placeholder="e.g. Friendly late-20s tech host with wavy dark hair, glasses, warm brown eyes, olive overshirt over a white tee"></textarea>
+              </label>
+              <label class="field">
+                <span class="label">Optional reference image (I2I — leave empty for T2I)</span>
+                <input type="file" id="av-create-ref" accept=".png,.jpg,.jpeg,.webp">
+              </label>
+              <details class="small muted">
+                <summary>Base rigging system prompt (auto-applied)</summary>
+                <p class="small muted" id="av-create-sysprompt" style="margin:6px 0 0">Straight-on front face, centered head, open eyes with visible whites, bangs above brows, neutral closed mouth, solid #00B140 green background.</p>
+              </details>
+              <div class="row-gap-sm">
+                <button type="button" class="btn btn-primary flex-1" id="btn-av-create-base">1. Generate Base Portrait</button>
+                <button type="button" class="btn" id="btn-av-copy-prompt" title="Copy the full assembled prompt (style + description + rigging rules) to generate externally">Copy Prompt</button>
+              </div>
+            </div>
+
+            <!-- Panel B: Upload or Select Base Portrait from Media -->
+            <div id="av-create-panel-import" class="stack-sm" hidden>
+              <div class="av-copy-bar">
+                <div class="row-between wrap-gap">
+                  <span class="small muted">Generate elsewhere? Copy the exact rigging prompt:</span>
+                  <button type="button" class="btn btn-xs" id="btn-av-copy-prompt-import">Copy Prompt</button>
+                </div>
+                <label class="inline-field small muted">
+                  <input type="checkbox" id="av-create-copy-i2i">
+                  <span>Include photo-to-avatar (I2I) style-transfer instructions</span>
+                </label>
+              </div>
+              <label class="field">
+                <span class="label">Upload base portrait image (PNG / JPG / WebP)</span>
+                <input type="file" id="av-create-upload-base" accept=".png,.jpg,.jpeg,.webp">
+              </label>
+              <div id="av-create-media-box" class="stack-xs">
+                <div class="row-between wrap-gap">
+                  <span class="label">Or select from Media library</span>
+                  <div class="row-gap-sm">
+                    <input type="search" id="av-create-media-search" class="av-media-search" placeholder="Filter media…">
+                    <button type="button" class="btn btn-xs" id="btn-av-create-media-refresh">Refresh</button>
+                  </div>
+                </div>
+                <div id="av-create-media-grid" class="av-media-grid" role="listbox" aria-label="Media library images"></div>
+              </div>
+            </div>
           </div>
 
           <!-- Right Column: Step 2 Preview & Auto-Build -->
           <div class="stack-sm avatar-creator-right">
             <div class="avatar-preview-stage">
               <div id="av-create-preview-empty" class="small muted avatar-preview-empty">
-                Generate a base portrait on the left to preview it here before auto-generating all puppet layers.
+                Generate, upload, or select a base portrait from Media on the left to preview it here before auto-generating puppet layers.
               </div>
               <img id="av-create-preview-img" class="avatar-draft-img" alt="Generated base virtual host portrait" hidden>
             </div>

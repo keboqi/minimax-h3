@@ -9,12 +9,14 @@ from typing import Any, Callable, Iterator
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 
+from h3_app.catalog import IMAGE_EXTENSIONS
 from h3_app.errors import H3Error
 from h3_app.podcast import avatar_creator as podcast_avatar_creator
 from h3_app.podcast import avatars as podcast_avatars
 from h3_app.podcast import schema as podcast_schema
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 
+from ..page_fields import library_items, library_source
 from ..page_routes import PageRun, file_response, owner_of, session_of
 from ..page_runs import guarded
 
@@ -23,9 +25,9 @@ def install_avatar_routes(
     app: FastAPI,
     *,
     api: str,
-    store: Callable[[], podcast_schema.PodcastStore],
     avatar_store: Callable[[], podcast_avatars.PodcastAvatarStore],
-    project_payload: Callable[[str, str], dict[str, Any]],
+    store: Callable[[], podcast_schema.PodcastStore] | None = None,
+    project_payload: Callable[[str, str], dict[str, Any]] | None = None,
     services: Any = None,
     launch_job: Callable[..., PageRun] | None = None,
     set_run_progress: Callable[..., None] | None = None,
@@ -42,6 +44,10 @@ def install_avatar_routes(
             raise H3Error("Image generation services (Ideogram 4.6 Dev) are unavailable in this runtime.")
         return gen
 
+    def _library() -> Any:
+        lib_fn = getattr(services, "library", None) if services is not None else None
+        return lib_fn() if callable(lib_fn) else lib_fn
+
     @app.get(f"{api}/avatars", include_in_schema=False)
     @guarded
     def list_avatars_route():
@@ -52,6 +58,7 @@ def install_avatar_routes(
     def avatar_create_config_route():
         return {
             "available": not is_cpu_only() and getattr(services, "generation_services", None) is not None,
+            "has_library": _library() is not None,
             "engine": "Ideogram 4.6 Dev",
             "base_system_prompt": podcast_avatar_creator.BASE_RIG_SYSTEM_PROMPT,
             "base_models": [
@@ -69,6 +76,87 @@ def install_avatar_routes(
                 {"id": "full", "label": "Full · All 5 expressions (12 edits)"},
             ],
         }
+
+    @app.post(f"{api}/avatars/create/prompt", include_in_schema=False)
+    @guarded
+    def avatar_create_prompt_route(body: dict = Body(...)):
+        prompt = str(body.get("prompt") or "")
+        style = str(body.get("style") or "anime")
+        has_reference = bool(body.get("has_reference", False))
+        full_prompt = podcast_avatar_creator.build_base_portrait_prompt(
+            prompt,
+            style=style,
+            has_reference=has_reference,
+        )
+        return {"prompt": full_prompt}
+
+    @app.get(f"{api}/avatars/media", include_in_schema=False)
+    @guarded
+    def avatar_media_library_route(request: Request, query: str = "", limit: int = 36):
+        owner_of(request)
+        lib = _library()
+        if lib is None:
+            return {"items": [], "available": False}
+        data = library_items(lib, query, limit, mode="Image")
+        raster_items = [
+            it for it in (data.get("items") or [])
+            if Path(str(it.get("path") or "")).suffix.lower() in IMAGE_EXTENSIONS
+        ]
+        return {"items": raster_items, "available": True}
+
+    @app.post(f"{api}/avatars/create/import-base", include_in_schema=False)
+    @guarded
+    async def import_avatar_base_route(
+        request: Request,
+        style: str = Form("anime"),
+        media_path: str = Form(""),
+        file: UploadFile | None = File(None),
+    ):
+        owner_of(request)
+        av_root = avatar_store().root
+        tmp_path: Path | None = None
+        try:
+            if file is not None and file.filename:
+                raw = await file.read(20 * 1024 * 1024 + 1)
+                if len(raw) > 20 * 1024 * 1024:
+                    raise H3Error("Base portrait image exceeds the 20 MB limit.")
+                if not raw:
+                    raise H3Error("Uploaded image file is empty.")
+                suffix = Path(file.filename).suffix.lower() or ".png"
+                if suffix not in IMAGE_EXTENSIONS:
+                    raise H3Error("Choose a PNG, JPG, or WebP image for the base portrait.")
+                tmp_file = tempfile.NamedTemporaryFile(prefix="h3_av_base_", suffix=suffix, delete=False)
+                tmp_file.write(raw)
+                tmp_file.close()
+                tmp_path = Path(tmp_file.name)
+                src_path: str | Path = tmp_path
+                source_label = "upload"
+            elif str(media_path or "").strip():
+                lib = _library()
+                if lib is None:
+                    raise H3Error("Media library is unavailable here.")
+                src_str = library_source(lib, str(media_path).strip())
+                if Path(src_str).suffix.lower() not in IMAGE_EXTENSIONS:
+                    raise H3Error("SVG files cannot be used as a raster base portrait; choose a PNG, JPG, or WebP image.")
+                src_path = src_str
+                source_label = "media"
+            else:
+                raise H3Error("Upload an image file or select an image from Media first.")
+
+            draft = podcast_avatar_creator.import_base_avatar_image(
+                avatar_root=av_root,
+                image_path=src_path,
+                style=style,
+                source_label=source_label,
+            )
+            return {
+                "draft": draft,
+                "preview_url": f"{api}/avatars/draft/{draft['draft_id']}/image",
+                "status": "Base portrait loaded! Review it, then click Auto-Generate Layers & Pack.",
+            }
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
     @app.get(f"{api}/avatars/draft/{{draft_id}}/image", include_in_schema=False)
     @guarded
@@ -99,7 +187,7 @@ def install_avatar_routes(
         owner = owner_of(request)
         session = session_of(request)
         pid = str(project_id or "").strip()
-        proj = store().load(pid) if pid else None
+        proj = store().load(pid) if (pid and store is not None) else None
 
         ref_tmp_path: Path | None = None
         if reference_image is not None and reference_image.filename:
@@ -178,7 +266,7 @@ def install_avatar_routes(
         steps = int(body.get("steps") if body.get("steps") is not None else 12)
         pid = str(body.get("project_id") or "").strip()
         target_role = str(body.get("role") or "").strip()
-        proj = store().load(pid) if pid else None
+        proj = store().load(pid) if (pid and store is not None) else None
         rt = services.runtime()
         av_store = avatar_store()
 
@@ -214,7 +302,7 @@ def install_avatar_routes(
                 "avatars": av_store.list_presets(),
                 "status": f"Created & bound virtual host '{entry['name']}'!",
             }
-            if pid and target_role in {"host_a", "host_b"}:
+            if pid and target_role in {"host_a", "host_b"} and store is not None and project_payload is not None:
                 st = store()
 
                 def _bind(p: dict[str, Any]) -> None:
@@ -288,7 +376,7 @@ def install_avatar_routes(
         }
         pid = str(project_id or "").strip()
         target_role = str(role or "").strip()
-        if pid and target_role in {"host_a", "host_b"}:
+        if pid and target_role in {"host_a", "host_b"} and store is not None and project_payload is not None:
             owner = owner_of(request)
             st = store()
 
@@ -302,6 +390,17 @@ def install_avatar_routes(
             out.update(project_payload(owner, pid))
         return out
 
+    @app.patch(f"{api}/avatars/{{avatar_id}}", include_in_schema=False)
+    @guarded
+    def rename_avatar_route(avatar_id: str, body: dict = Body(...)):
+        new_name = str(body.get("name") or "").strip()
+        entry = avatar_store().rename_custom_avatar(avatar_id, new_name)
+        return {
+            "avatar": entry,
+            "avatars": avatar_store().list_presets(),
+            "status": f"Renamed virtual host to '{entry['name']}'.",
+        }
+
     @app.delete(f"{api}/avatars/{{avatar_id}}", include_in_schema=False)
     @guarded
     def delete_avatar_route(avatar_id: str):
@@ -313,16 +412,17 @@ def install_avatar_routes(
             "status": f"Deleted custom avatar '{avatar_id}'.",
         }
 
-    @app.get(f"{api}/project/avatar-tracks", include_in_schema=False)
-    @guarded
-    def project_avatar_tracks_route(id: str, request: Request):
-        st = store()
-        proj = st.load(id)
-        pdir = st.project_dir(id)
-        timeline = podcast_schema.compute_timeline(proj, pdir)
-        payload = podcast_avatars.build_episode_avatar_tracks(proj, pdir, timeline)
-        has_ver = bool(str(request.query_params.get("v") or "").strip())
-        return JSONResponse(
-            content=payload,
-            headers={"Cache-Control": "private, max-age=300" if has_ver else "private, no-cache"},
-        )
+    if store is not None:
+        @app.get(f"{api}/project/avatar-tracks", include_in_schema=False)
+        @guarded
+        def project_avatar_tracks_route(id: str, request: Request):
+            st = store()
+            proj = st.load(id)
+            pdir = st.project_dir(id)
+            timeline = podcast_schema.compute_timeline(proj, pdir)
+            payload = podcast_avatars.build_episode_avatar_tracks(proj, pdir, timeline)
+            has_ver = bool(str(request.query_params.get("v") or "").strip())
+            return JSONResponse(
+                content=payload,
+                headers={"Cache-Control": "private, max-age=300" if has_ver else "private, no-cache"},
+            )

@@ -574,5 +574,298 @@ def test_avatar_creator_multi_base_models_with_real_validators(tmp_path: Path, m
     assert ("qwen_image21", "Image edit", True) in seen
 
 
+def test_avatar_creator_copy_prompt_and_import_base_routes(tmp_path: Path, monkeypatch):
+    """Verify Copy Prompt, direct Upload Base Portrait (opaque + transparent RGBA), and Select from Media."""
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from PIL import Image
+
+    from h3_app.config import RuntimeConfig
+    from h3_app.jobs import JOBS
+    from h3_app.podcast import avatar_creator
+    from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+    from h3_ui.podcast import page as podcast_page
+
+    ws_dir = tmp_path / "ws"
+    ws_store = WorkspaceStore(tmp_path / "ws_store")
+    monkeypatch.setenv("H3_WORKSPACE_DIR", str(ws_dir))
+    monkeypatch.setattr(JOBS, "store", ws_store)
+
+    # Create a fake Media library with one raster PNG and one SVG (SVG must be filtered out)
+    media_dir = tmp_path / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    media_png = media_dir / "hero_portrait.png"
+    media_svg = media_dir / "vector_logo.svg"
+    Image.new("RGB", (512, 512), (0, 177, 64)).save(media_png, "PNG")
+    media_svg.write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf-8")
+
+    # Also build a transparent RGBA portrait to verify alpha preservation + #00B140 green composite
+    rgba_im = Image.new("RGBA", (400, 600), (0, 0, 0, 0))
+    for y in range(120, 560):
+        for x in range(100, 300):
+            rgba_im.putpixel((x, y), (245, 200, 175, 255))
+    rgba_buf = io.BytesIO()
+    rgba_im.save(rgba_buf, "PNG")
+
+    class _FakeIndex:
+        versions = {"Image": 7}
+
+        def inventory(self, _mode: str, query: str = "", limit: int = 36):
+            items = [media_png, media_svg]
+            if query:
+                items = [p for p in items if query.lower() in p.name.lower()]
+            return items[:limit]
+
+    class _FakeLibrary:
+        index = _FakeIndex()
+
+        def refresh_page(self, _mode: str, _limit: int, *, paths=()):
+            return SimpleNamespace(
+                paths=list(paths),
+                items=[(p, p.name) for p in paths],
+            )
+
+        def validate_path(self, source: str, _mode: str):
+            if Path(source).resolve() not in {media_png.resolve(), media_svg.resolve()}:
+                raise ValueError("outside media library")
+
+    rt = RuntimeConfig(
+        script_dir=Path.cwd(),
+        comfy_url="http://127.0.0.1:8188",
+        comfy_dir=tmp_path / "ComfyUI",
+        models_config=tmp_path / "models.json",
+        outputs_dir=tmp_path / "out",
+    )
+    app = FastAPI()
+    install_owner_cookie(app, ws_store)
+    podcast_page.install_podcast_page(
+        app,
+        services=podcast_page.PodcastPageServices(
+            runtime=lambda: rt,
+            free_gpu=lambda: None,
+            library=lambda: _FakeLibrary(),
+        ),
+    )
+    client = TestClient(app)
+
+    # 1. Config advertises has_library=True
+    cfg = client.get("/podcast/api/avatars/create/config").json()
+    assert cfg["has_library"] is True
+
+    # 2. Copy Prompt endpoint returns exact assembled T2I and I2I prompts
+    p_t2i = client.post(
+        "/podcast/api/avatars/create/prompt",
+        json={"prompt": "glasses, green hoodie", "style": "chibi", "has_reference": False},
+    )
+    assert p_t2i.status_code == 200
+    assert "chibi" in p_t2i.json()["prompt"].lower()
+    assert "glasses, green hoodie" in p_t2i.json()["prompt"]
+    assert "#00B140" in p_t2i.json()["prompt"]
+
+    p_i2i = client.post(
+        "/podcast/api/avatars/create/prompt",
+        json={"prompt": "", "style": "anime", "has_reference": True},
+    )
+    assert p_i2i.status_code == 200
+    assert "NOT a photograph" in p_i2i.json()["prompt"]
+
+    # 3. Upload transparent RGBA PNG -> base_preview.png keeps transparency, base.png has #00B140 green
+    up = client.post(
+        "/podcast/api/avatars/create/import-base",
+        data={"style": "anime"},
+        files={"file": ("transparent_host.png", rgba_buf.getvalue(), "image/png")},
+    )
+    assert up.status_code == 200, up.text
+    up_data = up.json()
+    assert up_data["draft"]["base_model"] == "upload"
+    assert up_data["draft"]["width"] == 1024 and up_data["draft"]["height"] == 1536
+    prev = client.get(up_data["preview_url"])
+    assert prev.status_code == 200
+    prev_im = Image.open(io.BytesIO(prev.content)).convert("RGBA")
+    assert prev_im.getpixel((4, 4))[3] == 0  # transparent corner preserved
+    ddir = avatar_creator._draft_dir(ws_dir / "virtual_hosts", up_data["draft"]["draft_id"])
+    base_im = Image.open(ddir / "base.png").convert("RGB")
+    assert base_im.getpixel((4, 4)) == (0, 177, 64)  # composited on #00B140 for Ideogram Snapback
+
+    # 4. Media library lists raster PNG only (filters out SVG) and imports cleanly
+    mlist = client.get("/podcast/api/avatars/media?query=hero")
+    assert mlist.status_code == 200
+    items = mlist.json()["items"]
+    assert len(items) == 1 and items[0]["path"] == str(media_png)
+
+    med = client.post(
+        "/podcast/api/avatars/create/import-base",
+        data={"style": "flat", "media_path": str(media_png)},
+    )
+    assert med.status_code == 200, med.text
+    med_data = med.json()
+    assert med_data["draft"]["base_model"] == "media"
+    assert med_data["draft"]["width"] == 1024 and med_data["draft"]["height"] == 1024
+    assert client.get(med_data["preview_url"]).status_code == 200
+
+
+def test_virtual_host_shared_avatar_page_and_workshop_sync(tmp_path: Path, monkeypatch):
+    """Verify legacy migration, /avatar/ Virtual Hosts routes, and cross-server Persistent Workshop sync."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from h3_app.config import RuntimeConfig
+    from h3_app.jobs import JOBS
+    from h3_app.project_transfer import (
+        delete_local_project,
+        export_project_archive,
+        import_project_archive,
+        list_local_projects,
+        rename_local_project,
+    )
+    from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+    from h3_ui.avatar import AvatarPageServices, install_avatar_page
+
+    # 1. Server A: test legacy migration from podcast_projects/_avatars -> virtual_hosts
+    ws_a = tmp_path / "ws_a"
+    ws_store_a = WorkspaceStore(tmp_path / "ws_store_a")
+    monkeypatch.setenv("H3_WORKSPACE_DIR", str(ws_a))
+    monkeypatch.setattr(JOBS, "store", ws_store_a)
+
+    legacy_store = podcast_avatars.PodcastAvatarStore(ws_a / "podcast_projects" / "_avatars")
+    raw_bcp = _make_sample_bcpuppet("Legacy Host")
+    legacy_entry = legacy_store.import_custom_bcpuppet("legacy.bcpuppet", raw_bcp, display_name="Legacy Host")
+
+    rt_a = RuntimeConfig(
+        script_dir=Path.cwd(),
+        comfy_url="http://127.0.0.1:8188",
+        comfy_dir=tmp_path / "ComfyUI",
+        models_config=tmp_path / "models.json",
+        outputs_dir=tmp_path / "out_a",
+    )
+    shared_a = podcast_avatars.VirtualHostStore.for_runtime(rt_a)
+    assert shared_a.get_custom_avatar(legacy_entry["id"]) is not None
+
+    # 2. Mount /avatar/ page and test Virtual Host routes (list, upload, rename, prompt, puppet.js)
+    app = FastAPI()
+    install_owner_cookie(app, ws_store_a)
+    install_avatar_page(
+        app,
+        services=AvatarPageServices(runtime=lambda: rt_a, free_gpu=lambda: None, gpu=False),
+    )
+    client = TestClient(app)
+    assert client.get("/avatar/puppet.js").status_code == 200
+    r_list = client.get("/avatar/api/avatars")
+    assert r_list.status_code == 200
+    assert any(a["id"] == legacy_entry["id"] for a in r_list.json()["avatars"])
+
+    r_ren = client.patch(f"/avatar/api/avatars/{legacy_entry['id']}", json={"name": "Migrated Host"})
+    assert r_ren.status_code == 200
+    assert r_ren.json()["avatar"]["name"] == "Migrated Host"
+
+    # 3. Persistent Workshop Sync: list -> export from Server A -> import into Server B
+    local_a = list_local_projects(None, rt_a)
+    vh_items = [it for it in local_a if it["kind"] == "virtual_host"]
+    assert len(vh_items) == 1
+    assert vh_items[0]["id"] == legacy_entry["id"]
+    assert vh_items[0]["name"] == "Migrated Host"
+
+    archive_zip = tmp_path / "vh_transfer.zip"
+    export_project_archive("virtual_host", legacy_entry["id"], archive_zip, store=None, runtime=rt_a)
+    assert archive_zip.is_file()
+
+    # Switch to Server B workspace
+    ws_b = tmp_path / "ws_b"
+    monkeypatch.setenv("H3_WORKSPACE_DIR", str(ws_b))
+    rt_b = RuntimeConfig(
+        script_dir=Path.cwd(),
+        comfy_url="http://127.0.0.1:8188",
+        comfy_dir=tmp_path / "ComfyUI",
+        models_config=tmp_path / "models.json",
+        outputs_dir=tmp_path / "out_b",
+    )
+    imp = import_project_archive(archive_zip, store=None, runtime=rt_b, conflict="rename")
+    assert imp["kind"] == "virtual_host"
+    assert imp["status"] == "imported"
+    assert imp["target_name"] == "Migrated Host"
+
+    # Verify skip, overwrite, rename conflict modes + System rename/delete on Server B
+    imp_skip = import_project_archive(archive_zip, store=None, runtime=rt_b, conflict="skip")
+    assert imp_skip["status"] == "skipped"
+    imp_ov = import_project_archive(archive_zip, store=None, runtime=rt_b, conflict="overwrite")
+    assert imp_ov["status"] == "overwritten"
+    imp_ren = import_project_archive(archive_zip, store=None, runtime=rt_b, conflict="rename")
+    assert imp_ren["status"] == "renamed"
+    assert imp_ren["target_id"] != imp["target_id"]
+
+    renamed = rename_local_project("virtual_host", imp["target_id"], "Workshop Host B", store=None, runtime=rt_b)
+    assert renamed["name"] == "Workshop Host B"
+    deleted = delete_local_project("virtual_host", imp["target_id"], store=None, runtime=rt_b)
+    assert deleted["id"] == imp["target_id"]
+
+
+def test_chroma_key_removes_dark_green_glow_and_mouth_diff_union_and_hat_grouping(tmp_path: Path):
+    """Verify dark-green outer halo is keyed cleanly, mouth box expands to fit wide visemes, and hats attach to head."""
+    from PIL import Image
+    from h3_app.podcast import avatar_creator
+
+    # 1. Synthetic red circle surrounded by a 14px dark-green ambient glow on #00B140 green screen,
+    #    with a green eye safely inside the black outline.
+    h, w = 256, 256
+    rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    rgb[:, :] = (0, 177, 64)
+    yy, xx = np.ogrid[:h, :w]
+    dist_c = np.sqrt((xx - 128) ** 2 + (yy - 128) ** 2)
+    # Dark green glow ring (radius 64..78): dark green (8, 72, 18)
+    rgb[(dist_c >= 64) & (dist_c < 78)] = (8, 72, 18)
+    # Black outline (radius 60..64)
+    rgb[(dist_c >= 60) & (dist_c < 64)] = (18, 18, 18)
+    # Red hat interior (radius < 60)
+    rgb[dist_c < 60] = (210, 30, 35)
+    # Green eye inside the interior (must NOT be punched out!)
+    rgb[(xx - 128) ** 2 + (yy - 128) ** 2 < 10 ** 2] = (30, 170, 75)
+
+    out_rgb, alpha = avatar_creator._chroma_key_rgba(rgb)
+    # Glow ring pixel (radius ~71) must be fully transparent!
+    assert int(alpha[128, 128 + 71]) == 0
+    # Red interior and interior green eye must remain solid opaque!
+    assert int(alpha[128, 128 + 30]) == 255
+    assert int(alpha[128, 128]) == 255
+
+    # 2. Mouth diff-union expands beyond tiny closed mouth AND hat above neck_y attaches to front_hair
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    # Paint a wide mouth in mouth_wide that is wider than partmap's small mouth line
+    wide_im = np.asarray(Image.open(paths["mouth_open"]).convert("RGB"), dtype=np.uint8).copy()
+    wide_im[146:158, 92:164] = (75, 25, 35)  # 72px wide mouth inside face
+    wide_path = tmp_path / "mouth_wide_big.png"
+    Image.fromarray(wide_im, mode="RGB").save(wide_path)
+
+    # Paint a hat in partmap as clothes (#808080) above the head
+    pm_im = np.asarray(Image.open(paths["partmap"]).convert("RGB"), dtype=np.uint8).copy()
+    base_im = np.asarray(Image.open(paths["base"]).convert("RGB"), dtype=np.uint8).copy()
+    pm_im[18:48, 86:170] = (128, 128, 128)  # clothes color on top of head
+    base_im[18:48, 86:170] = (220, 28, 32)  # red cap pixels
+    hat_pm = tmp_path / "partmap_hat.png"
+    hat_base = tmp_path / "base_hat.png"
+    Image.fromarray(pm_im, mode="RGB").save(hat_pm)
+    Image.fromarray(base_im, mode="RGB").save(hat_base)
+
+    bcp, _thumb = avatar_creator.slice_and_pack_bcpuppet(
+        name="Hat Host",
+        style="chibi",
+        base_path=hat_base,
+        partmap_path=hat_pm,
+        bald_path=paths["bald"],
+        lids_path=paths["lids"],
+        mouth_paths={"half": paths["mouth_open"], "open": paths["mouth_open"], "round": paths["mouth_open"], "wide": wide_path},
+    )
+    model = podcast_avatars.validate_bcpuppet_bytes(bcp)
+    mouth_layer = next(l for l in model["layers"] if l["id"] == "mouth")
+    # Mouth box must enclose the 72px-wide mouth (x=92..164)
+    assert mouth_layer["x"] <= 92 and (mouth_layer["x"] + mouth_layer["w"]) >= 164
+    # Front hair layer must enclose the top of the red cap (y=18)
+    fh_layer = next(l for l in model["layers"] if l["id"] == "front_hair")
+    assert fh_layer["y"] <= 20
+
+
+
+
+
 
 

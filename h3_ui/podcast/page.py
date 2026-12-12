@@ -72,9 +72,16 @@ class PodcastPageServices:
     music_handlers: Any = None
     yue2_handlers: Any = None
     generation_services: Callable[[], Any] | None = None
+    library: Callable[[], Any] = lambda: None
 
     @classmethod
-    def from_bootstrap(cls, app_services, engine_handlers: dict[str, Any] | None = None) -> "PodcastPageServices":
+    def from_bootstrap(
+        cls,
+        app_services,
+        engine_handlers: dict[str, Any] | None = None,
+        *,
+        library: Callable[[], Any] = lambda: None,
+    ) -> "PodcastPageServices":
         runtime_fn = app_services.engine_deps.runtime_config
         dub_services = getattr(getattr(app_services, "dubbing_actions", None), "services", None)
         free_gpu_fn = getattr(dub_services, "free_gpu", None) or (lambda: None)
@@ -102,6 +109,7 @@ class PodcastPageServices:
             music_handlers=handlers.get("music"),
             yue2_handlers=handlers.get("yue2"),
             generation_services=gen_services_fn,
+            library=library,
         )
 
 
@@ -2022,9 +2030,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         prewarm_mix_mp3s=_prewarm_mix_mp3s_async,
     )
 
-    # --- Virtual Host (`.bcpuppet`) Avatar Routes ---
+    # --- Virtual Host (`.bcpuppet`) Shared Store & Routes ---
     def avatar_store() -> podcast_avatars.PodcastAvatarStore:
-        return podcast_avatars.PodcastAvatarStore(store().root / "_avatars")
+        return podcast_avatars.PodcastAvatarStore.for_runtime(services.runtime())
 
     install_avatar_routes(
         app,

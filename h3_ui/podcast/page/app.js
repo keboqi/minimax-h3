@@ -3969,7 +3969,25 @@
     toast(res.status || "Imported custom .bcpuppet virtual host.");
   }));
 
-  let avatarCreatorBusy = ""; // "" | "base" | "build"
+  let avatarCreatorBusy = ""; // "" | "base" | "import" | "build"
+  let avatarCreatorSource = "generate"; // "generate" | "import"
+  let avatarMediaItems = [];
+  let avatarMediaLoaded = false;
+  let avatarSelectedMediaPath = "";
+
+  const applyAvatarDraftPreview = (res) => {
+    if (!res?.draft) return;
+    avatarCreatorDraft = res.draft;
+    if ($("av-create-preview-img") && res.preview_url) {
+      $("av-create-preview-img").src = `${res.preview_url}?t=${Date.now()}`;
+      $("av-create-preview-img").hidden = false;
+    }
+    if ($("av-create-preview-empty")) $("av-create-preview-empty").hidden = true;
+    if ($("av-create-name") && !$("av-create-name").value) {
+      $("av-create-name").value = state.project?.speakers?.[state.hostSlot]?.name || "AI Host";
+    }
+    if ($("av-create-status")) $("av-create-status").textContent = "Base ready ✓";
+  };
 
   const syncAvatarCreatorButtons = (statusOverride = null) => {
     const canGpu = Boolean(state.boot?.gpu);
@@ -3989,12 +4007,125 @@
         ? "Auto-Generating Layers & Packing…"
         : "2. Auto-Generate Layers & Pack .bcpuppet";
     }
-    for (const id of ["av-create-model", "av-create-style", "av-create-expr", "av-create-prompt", "av-create-ref", "av-create-name"]) {
+    for (const id of [
+      "av-create-model", "av-create-style", "av-create-expr", "av-create-prompt",
+      "av-create-ref", "av-create-upload-base", "av-create-name",
+      "btn-av-copy-prompt", "btn-av-copy-prompt-import", "btn-av-create-media-refresh",
+    ]) {
       if ($(id)) $(id).disabled = busy;
     }
     if (statusOverride !== null && $("av-create-status")) {
       $("av-create-status").textContent = statusOverride;
     }
+  };
+
+  const renderAvatarMediaGrid = () => {
+    const grid = $("av-create-media-grid");
+    if (!grid) return;
+    if (!avatarMediaItems.length) {
+      grid.replaceChildren(h("div", {
+        class: "small muted",
+        style: "grid-column:1/-1;padding:10px 4px;text-align:center",
+        text: "No raster images found in Media library.",
+      }));
+      return;
+    }
+    grid.replaceChildren(...avatarMediaItems.map((item) => {
+      const selected = item.path === avatarSelectedMediaPath;
+      const btn = h("button", {
+        type: "button",
+        class: `av-media-tile${selected ? " is-selected" : ""}`,
+        role: "option",
+        "aria-selected": String(selected),
+        title: item.caption || item.path,
+        onClick: guard(async () => {
+          if (avatarCreatorBusy) return;
+          avatarSelectedMediaPath = item.path;
+          renderAvatarMediaGrid();
+          const form = new FormData();
+          form.append("media_path", item.path);
+          form.append("style", $("av-create-style")?.value || "anime");
+          avatarCreatorBusy = "import";
+          syncAvatarCreatorButtons("Loading image from Media…");
+          try {
+            const res = await api.post("/avatars/create/import-base", form, { form: true });
+            applyAvatarDraftPreview(res);
+            toast(res.status || "Base portrait loaded from Media!");
+          } catch (err) {
+            if ($("av-create-status")) $("av-create-status").textContent = "Failed";
+            throw err;
+          } finally {
+            avatarCreatorBusy = "";
+            syncAvatarCreatorButtons();
+          }
+        }),
+      }, [
+        h("img", { src: item.thumb, alt: item.caption || "Media image", loading: "lazy" }),
+        h("span", { class: "av-media-tile-cap", text: item.caption || item.path.split(/[\\/]/).pop() || "Image" }),
+      ]);
+      return btn;
+    }));
+  };
+
+  const loadAvatarMediaLibrary = async (query = "") => {
+    const grid = $("av-create-media-grid");
+    if (grid) {
+      grid.replaceChildren(h("div", {
+        class: "small muted",
+        style: "grid-column:1/-1;padding:10px 4px;text-align:center",
+        text: "Loading Media images…",
+      }));
+    }
+    try {
+      const q = encodeURIComponent((query || "").trim());
+      const res = await api.request("GET", `/avatars/media?query=${q}&limit=36`);
+      avatarMediaItems = Array.isArray(res?.items) ? res.items : [];
+      avatarMediaLoaded = true;
+      renderAvatarMediaGrid();
+    } catch {
+      avatarMediaItems = [];
+      if (grid) {
+        grid.replaceChildren(h("div", {
+          class: "small muted",
+          style: "grid-column:1/-1;padding:10px 4px;text-align:center",
+          text: "Media library unavailable here. Use Upload above instead.",
+        }));
+      }
+    }
+  };
+
+  const setAvatarCreatorSource = (src) => {
+    avatarCreatorSource = src === "import" ? "import" : "generate";
+    $("av-create-source-seg")?.querySelectorAll("button").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.src === avatarCreatorSource));
+    });
+    if ($("av-create-panel-generate")) $("av-create-panel-generate").hidden = avatarCreatorSource !== "generate";
+    if ($("av-create-panel-import")) $("av-create-panel-import").hidden = avatarCreatorSource !== "import";
+    if ($("av-create-mode-badge")) {
+      if (avatarCreatorSource === "import") {
+        $("av-create-mode-badge").textContent = "Upload / Media";
+      } else {
+        const hasRef = Boolean($("av-create-ref")?.files?.[0]);
+        $("av-create-mode-badge").textContent = hasRef ? "I2I Reference" : "T2I";
+      }
+    }
+    if (avatarCreatorSource === "import" && !avatarMediaLoaded) {
+      loadAvatarMediaLibrary($("av-create-media-search")?.value || "");
+    }
+  };
+
+  const copyAvatarBasePrompt = async ({ forceI2i = null } = {}) => {
+    const prompt = ($("av-create-prompt")?.value || "").trim();
+    const style = $("av-create-style")?.value || "anime";
+    const hasRef = forceI2i !== null ? Boolean(forceI2i) : Boolean($("av-create-ref")?.files?.[0]);
+    const res = await api.post("/avatars/create/prompt", {
+      prompt,
+      style,
+      has_reference: hasRef,
+    });
+    if (!res?.prompt) throw new Error("Could not assemble base portrait prompt.");
+    await copyText(res.prompt);
+    toast("Base portrait prompt copied! Generate externally, then upload or pick from Media.");
   };
 
   const openAvatarCreatorModal = () => {
@@ -4015,6 +4146,50 @@
     const modal = $("avatar-creator-modal");
     if (modal) modal.hidden = true;
   };
+  $("av-create-source-seg")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-src]");
+    if (!btn || avatarCreatorBusy) return;
+    setAvatarCreatorSource(btn.dataset.src);
+  });
+  $("btn-av-copy-prompt")?.addEventListener("click", guard(async () => {
+    await copyAvatarBasePrompt();
+  }));
+  $("btn-av-copy-prompt-import")?.addEventListener("click", guard(async () => {
+    await copyAvatarBasePrompt({ forceI2i: Boolean($("av-create-copy-i2i")?.checked) });
+  }));
+  $("av-create-upload-base")?.addEventListener("change", guard(async (e) => {
+    const file = e.target.files?.[0];
+    if (!file || avatarCreatorBusy) return;
+    avatarSelectedMediaPath = "";
+    renderAvatarMediaGrid();
+    const form = new FormData();
+    form.append("file", file);
+    form.append("style", $("av-create-style")?.value || "anime");
+    avatarCreatorBusy = "import";
+    syncAvatarCreatorButtons("Loading uploaded portrait…");
+    try {
+      const res = await api.post("/avatars/create/import-base", form, { form: true });
+      applyAvatarDraftPreview(res);
+      toast(res.status || "Base portrait uploaded!");
+    } catch (err) {
+      if ($("av-create-status")) $("av-create-status").textContent = "Failed";
+      throw err;
+    } finally {
+      avatarCreatorBusy = "";
+      syncAvatarCreatorButtons();
+    }
+  }));
+  $("btn-av-create-media-refresh")?.addEventListener("click", guard(async () => {
+    await loadAvatarMediaLibrary($("av-create-media-search")?.value || "");
+  }));
+  let avatarMediaSearchTimer = null;
+  $("av-create-media-search")?.addEventListener("input", (e) => {
+    if (avatarMediaSearchTimer) clearTimeout(avatarMediaSearchTimer);
+    const val = e.target.value || "";
+    avatarMediaSearchTimer = setTimeout(() => {
+      loadAvatarMediaLibrary(val);
+    }, 220);
+  });
   $("btn-toggle-avatar-creator")?.addEventListener("click", openAvatarCreatorModal);
   $("btn-try-avatar")?.addEventListener("click", guard(async () => {
     if (!cardAvatarPreview || !state.project) return;
@@ -4087,16 +4262,7 @@
       });
       const res = done?.result || {};
       if (res.draft) {
-        avatarCreatorDraft = res.draft;
-        if ($("av-create-preview-img") && res.preview_url) {
-          $("av-create-preview-img").src = `${res.preview_url}?t=${Date.now()}`;
-          $("av-create-preview-img").hidden = false;
-        }
-        if ($("av-create-preview-empty")) $("av-create-preview-empty").hidden = true;
-        if ($("av-create-name") && !$("av-create-name").value) {
-          $("av-create-name").value = state.project.speakers[state.hostSlot]?.name || "AI Host";
-        }
-        if ($("av-create-status")) $("av-create-status").textContent = "Base ready ✓";
+        applyAvatarDraftPreview(res);
         toast(res.status || "Base portrait generated!");
       }
     } catch (err) {

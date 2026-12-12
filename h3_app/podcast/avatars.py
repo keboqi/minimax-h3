@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import threading
 from typing import Any, Sequence
@@ -287,8 +288,68 @@ def validate_bcpuppet_bytes(raw: bytes) -> dict[str, Any]:
         return model
 
 
+def default_virtual_hosts_root(runtime: Any | None = None) -> Path:
+    """Shared top-level Virtual Host (`.bcpuppet`) library root under the H3 workspace."""
+    ws_env = str(os.environ.get("H3_WORKSPACE_DIR") or "").strip()
+    if ws_env:
+        base = Path(ws_env)
+    elif runtime is not None and getattr(runtime, "outputs_dir", None) is not None:
+        base = Path(runtime.outputs_dir) / ".h3-workspace"
+    else:
+        base = Path.cwd() / "gradio_outputs" / ".h3-workspace"
+    return base.resolve() / "virtual_hosts"
+
+
+def _migrate_legacy_podcast_avatars(target_root: Path) -> None:
+    """One-time non-destructive copy of legacy `<workspace>/podcast_projects/_avatars` into `<workspace>/virtual_hosts`."""
+    legacy = target_root.parent / "podcast_projects" / "_avatars"
+    if not legacy.is_dir() or legacy.resolve() == target_root.resolve():
+        return
+    for sub in ("baocut", "custom"):
+        src_sub = legacy / sub
+        if not src_sub.is_dir():
+            continue
+        dst_sub = target_root / sub
+        dst_sub.mkdir(parents=True, exist_ok=True)
+        for item in src_sub.iterdir():
+            if not item.is_file():
+                continue
+            dst_file = dst_sub / item.name
+            if not dst_file.exists():
+                try:
+                    shutil.copy2(item, dst_file)
+                except OSError:
+                    pass
+    legacy_idx = legacy / "custom" / "index.json"
+    target_idx = target_root / "custom" / "index.json"
+    if legacy_idx.is_file():
+        try:
+            old_entries = json.loads(legacy_idx.read_text(encoding="utf-8"))
+        except Exception:
+            old_entries = []
+        if isinstance(old_entries, list) and old_entries:
+            cur_entries: list[dict[str, Any]] = []
+            if target_idx.is_file():
+                try:
+                    parsed = json.loads(target_idx.read_text(encoding="utf-8"))
+                    if isinstance(parsed, list):
+                        cur_entries = parsed
+                except Exception:
+                    cur_entries = []
+            cur_ids = {str(e.get("id") or "") for e in cur_entries}
+            added = False
+            for entry in old_entries:
+                aid = str(entry.get("id") or "").strip()
+                if aid and aid not in cur_ids and (target_root / "custom" / f"{aid}.bcpuppet").is_file():
+                    cur_entries.append(entry)
+                    cur_ids.add(aid)
+                    added = True
+            if added or not target_idx.is_file():
+                atomic_write_json(target_idx, cur_entries)
+
+
 class PodcastAvatarStore:
-    """Manages lazy-downloaded MIT BaoCut host presets and user-uploaded custom `.bcpuppet` packages."""
+    """Manages shared MIT BaoCut host presets and custom `.bcpuppet` Virtual Host packages."""
 
     def __init__(self, root: Path, *, base_url: str = BAOCUT_HOSTS_BASE_URL) -> None:
         self.root = Path(root).resolve()
@@ -298,6 +359,12 @@ class PodcastAvatarStore:
         self._meta_lock = threading.RLock()
         self.baocut_dir.mkdir(parents=True, exist_ok=True)
         self.custom_dir.mkdir(parents=True, exist_ok=True)
+
+    @classmethod
+    def for_runtime(cls, runtime: Any | None = None, *, base_url: str = BAOCUT_HOSTS_BASE_URL) -> "PodcastAvatarStore":
+        root = default_virtual_hosts_root(runtime)
+        _migrate_legacy_podcast_avatars(root)
+        return cls(root, base_url=base_url)
 
     @property
     def _custom_index_path(self) -> Path:
@@ -482,6 +549,69 @@ class PodcastAvatarStore:
         self._save_custom_index(entries)
         return {**entry, "zh": "", "age": "", "source": "custom", "license": "Custom", "cached": True}
 
+    def list_custom_avatars(self) -> list[dict[str, Any]]:
+        """Return only user-created / uploaded custom `.bcpuppet` virtual hosts."""
+        out: list[dict[str, Any]] = []
+        for entry in self._load_custom_index():
+            aid = str(entry.get("id") or "").strip()
+            if not aid:
+                continue
+            pkg = self.custom_dir / f"{aid}.bcpuppet"
+            if not pkg.is_file():
+                continue
+            out.append({
+                "id": aid,
+                "name": str(entry.get("name") or aid),
+                "style": str(entry.get("style") or "custom"),
+                "gender": str(entry.get("gender") or ""),
+                "look": str(entry.get("look") or "Custom .bcpuppet package"),
+                "created_at": str(entry.get("created_at") or ""),
+                "updated_at": str(entry.get("updated_at") or entry.get("created_at") or ""),
+                "source": "custom",
+                "license": "Custom",
+                "cached": True,
+            })
+        return out
+
+    def get_custom_avatar(self, avatar_id: str) -> dict[str, Any] | None:
+        aid = normalize_avatar_id(avatar_id)
+        if not aid:
+            return None
+        for entry in self.list_custom_avatars():
+            if entry["id"] == aid:
+                return entry
+        return None
+
+    def upsert_custom_avatar_entry(self, entry: dict[str, Any]) -> None:
+        aid = normalize_avatar_id(entry.get("id"))
+        if not aid:
+            raise H3Error("Invalid custom avatar ID.")
+        with self._meta_lock:
+            entries = [e for e in self._load_custom_index() if e.get("id") != aid]
+            entries.append(dict(entry))
+            self._save_custom_index(entries)
+
+    def rename_custom_avatar(self, avatar_id: str, new_name: str) -> dict[str, Any]:
+        aid = normalize_avatar_id(avatar_id)
+        clean = " ".join(str(new_name or "").split())[:60]
+        if not aid or not aid.startswith("custom-"):
+            raise H3Error("Only custom virtual hosts can be renamed.")
+        if not clean:
+            raise H3Error("Virtual host name cannot be empty.")
+        with self._meta_lock:
+            entries = self._load_custom_index()
+            found: dict[str, Any] | None = None
+            for entry in entries:
+                if entry.get("id") == aid:
+                    entry["name"] = clean
+                    entry["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    found = dict(entry)
+                    break
+            if found is None or not (self.custom_dir / f"{aid}.bcpuppet").is_file():
+                raise H3Error(f"Custom virtual host '{aid}' not found.")
+            self._save_custom_index(entries)
+        return {**found, "zh": "", "age": "", "source": "custom", "license": "Custom", "cached": True}
+
     def delete_custom_avatar(self, avatar_id: str) -> bool:
         aid = normalize_avatar_id(avatar_id)
         if not aid or not aid.startswith("custom-"):
@@ -495,6 +625,9 @@ class PodcastAvatarStore:
         entries = [e for e in self._load_custom_index() if e.get("id") != aid]
         self._save_custom_index(entries)
         return removed
+
+
+VirtualHostStore = PodcastAvatarStore
 
 
 # ---------------------------------------------------------------------------

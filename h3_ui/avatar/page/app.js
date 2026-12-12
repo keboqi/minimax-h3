@@ -1,3 +1,5 @@
+import { initVirtualHostsManager } from "./virtual_hosts.js";
+
 (() => {
   const {$, h, createToast, createClient, activeLlmBanner, watchGlobalLlm} = globalThis.H3PageCommon;
   const API = "/avatar/api";
@@ -28,10 +30,12 @@
     cacheStats: {files: 0, mb: 0},
     pollTimer: null,
     pulseTimer: null,
+    virtualHostsMode: false,
   };
 
   const fileUrl = (path) => `${API}/file?path=${encodeURIComponent(path)}`;
   const gpu = () => state.boot?.gpu !== false;
+  const vhManager = initVirtualHostsManager({ apiBase: API, toast, isGpu: gpu });
   const running = () => Boolean(state.run?.active);
   const sectionNames = () => (state.boot?.sections?.length ? state.boot.sections : DEFAULT_SECTIONS);
   const currentEngine = () => (state.project?.engine === "sensenova_realita" ? "sensenova_realita" : "vidu_s3");
@@ -40,11 +44,27 @@
   const currentRealitaResolution = () => $("realita-resolution")?.value || state.project?.realita_resolution || state.boot?.realita?.default_resolution || "544";
 
   const applyEngineUi = () => {
+    const vhMode = Boolean(state.virtualHostsMode);
     const realita = isRealita();
     const rmode = currentRealitaMode();
     for (const btn of document.querySelectorAll("#engine-seg [data-engine]")) {
-      btn.setAttribute("aria-pressed", String(btn.dataset.engine === currentEngine()));
+      const target = vhMode ? "virtual_hosts" : currentEngine();
+      btn.setAttribute("aria-pressed", String(btn.dataset.engine === target));
     }
+    for (const el of document.querySelectorAll("[data-video-mode]")) {
+      el.hidden = vhMode;
+    }
+    if (vhMode) {
+      if ($("engine-drawer")) $("engine-drawer").hidden = true;
+      if ($("brand-badge")) $("brand-badge").textContent = "2D";
+      if ($("attribution-badge")) $("attribution-badge").textContent = "Shared Virtual Hosts · .bcpuppet";
+      if ($("brand-subtitle")) {
+        $("brand-subtitle").textContent = "Reusable 2D talking hosts for Podcast Studio, Dubbing & cross-server Workshop sync";
+      }
+      vhManager.show().catch((err) => toast(err?.message || "Could not load Virtual Hosts.", true));
+      return;
+    }
+    vhManager.hide();
     for (const el of document.querySelectorAll("[data-engine-only]")) {
       const only = el.dataset.engineOnly;
       if (el.id === "clear-cache") continue;
@@ -1271,6 +1291,12 @@
     $("save-project").addEventListener("click", safely(() => saveCurrent()));
     for (const btn of document.querySelectorAll("#engine-seg [data-engine]")) {
       btn.addEventListener("click", () => {
+        if (btn.dataset.engine === "virtual_hosts") {
+          state.virtualHostsMode = true;
+          applyEngineUi();
+          return;
+        }
+        state.virtualHostsMode = false;
         if (!state.project) return;
         state.project.engine = btn.dataset.engine;
         applyEngineUi();
@@ -1529,6 +1555,8 @@
       state.project = created.project;
       state.projects = created.projects;
     }
+    const urlTab = new URLSearchParams(window.location.search).get("tab");
+    if (urlTab === "virtual_hosts") state.virtualHostsMode = true;
     bind();
     renderProject();
     if (state.run?.active) pollRun();
