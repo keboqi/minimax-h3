@@ -29,13 +29,18 @@ AVATAR_STYLES: dict[str, dict[str, Any]] = {
         "profile_id": "anime_half",
         "width": 1024,
         "height": 1536,
+        "i2i_lead": (
+            "Transform the person in the attached reference image into a 100% 2D Japanese anime VTuber / Live2D character illustration "
+            "(completely stylized 2D hand-drawn anime art—NOT a photograph, NO realistic human skin texture, NO 3D render)."
+        ),
         "style_prompt": (
-            "Polished soft anime illustration: smooth gradient shading and warm highlights on skin and hair, "
-            "gentle rosy warmth on the cheeks, large glossy eyes with crisp dark eyelashes and clear white sclera, "
-            "thin dark line art, soft even studio lighting from the upper front."
+            "Polished modern Japanese 2D anime Live2D bust illustration: crisp thin dark anime line art, large stylized glossy anime eyes "
+            "with gradient irises and bright white catchlights, small simplified anime nose and mouth, cel-and-soft-shaded anime hair strands "
+            "with bright highlights, smooth anime skin with gentle rosy cheek blush, soft even studio lighting."
         ),
         "framing_prompt": (
-            "Half-body portrait from above the top of the head down to the waist, head occupying the upper ~40% of the frame."
+            "Vertical 2:3 half-body anime portrait from above the top of the head down to the waist, head occupying the upper ~40% of the frame, "
+            "clean anime proportions with generous green margin above the hair/hat."
         ),
     },
     "chibi": {
@@ -43,12 +48,18 @@ AVATAR_STYLES: dict[str, dict[str, Any]] = {
         "profile_id": "chibi",
         "width": 1024,
         "height": 1536,
+        "i2i_lead": (
+            "Transform the person in the attached reference image into a super-deformed 2D Japanese Q-version CHIBI anime character illustration "
+            "(100% cute 2D cartoon chibi drawing—NOT a photograph, NO realistic human proportions, NO realistic face, NO 3D render)."
+        ),
         "style_prompt": (
-            "Cute polished 2D anime chibi illustration with big expressive glossy eyes, smooth cel-and-soft shading, "
-            "clean dark line art, vibrant colors, soft even studio lighting."
+            "Classic 2D Japanese chibi / Nendoroid-style anime illustration: huge oversized cute round chibi head, giant sparkling round anime eyes, "
+            "tiny simplified nose and cute small mouth, tiny petite chibi shoulders and upper torso (2-head-tall chibi proportions), "
+            "clean dark anime outlines, vibrant cel-and-soft shading."
         ),
         "framing_prompt": (
-            "Cute chibi proportions, large head occupying the upper half of the frame, full upper body visible down to the bottom edge."
+            "Vertical 2:3 cute chibi character portrait: oversized chibi head occupying the upper ~55% of the frame, tiny chibi upper body below, "
+            "generous green margin above the top of the head/hair/hat."
         ),
     },
     "flat": {
@@ -56,19 +67,25 @@ AVATAR_STYLES: dict[str, dict[str, Any]] = {
         "profile_id": "flat_half",
         "width": 1024,
         "height": 1024,
+        "i2i_lead": (
+            "Transform the person in the attached reference image into a 100% flat 2D cartoon vector character illustration "
+            "(completely stylized flat vector art—NOT a photograph, NO realistic shading or photo textures)."
+        ),
         "style_prompt": (
-            "Clean flat 2D vector illustration, thick even dark outlines, flat solid colours with at most one darker shade per colour, limited crisp palette."
+            "Clean flat 2D vector cartoon illustration, thick even dark outlines, flat solid colour blocks with at most one cel shadow shade per colour, "
+            "simplified expressive cartoon eyes and features, limited crisp palette."
         ),
         "framing_prompt": (
-            "Head-and-shoulders bust portrait, face taking about 45% of the image height, cut cleanly below the shoulders."
+            "Square 1:1 head-and-shoulders cartoon bust portrait, face taking about 45% of the image height, cut cleanly below the shoulders, "
+            "generous green margin above the hair/hat."
         ),
     },
 }
 
 BASE_RIG_SYSTEM_PROMPT = (
-    "Virtual podcast host character sheet portrait for 2D puppet rigging. "
-    "Strictly facing the camera straight on, head centered and upright (zero head tilt or 3/4 turn), natural undistorted proportions. "
-    "Leave clean margin above the top of the head, hair, or hat so nothing is cropped at the top edge. "
+    "2D virtual podcast host character sheet for Live2D/puppet rigging (NOT a photo). "
+    "Strictly facing the camera straight on, head centered and upright (zero head tilt or 3/4 turn). "
+    "Leave clean background margin above the top of the head, hair, or hat so nothing is cropped. "
     "Both eyes fully open looking directly at the viewer with clear white sclera visible around the irises. "
     "Both eyebrows clearly visible with bangs ending at or above the eyebrows—nothing covering the eyes, face, or neck. "
     "Neutral relaxed expression with the mouth gently closed as one clean short horizontal line. "
@@ -169,17 +186,18 @@ def build_base_portrait_prompt(
     style: str = "anime",
     has_reference: bool = False,
 ) -> str:
-    """Combine the mandatory virtual-host rigging system prompt with style & user description."""
+    """Put target 2D art style FIRST (especially for I2I photo-to-anime/chibi transfer), then rig constraints."""
     st = AVATAR_STYLES.get(style) or AVATAR_STYLES["anime"]
     desc = " ".join(str(user_prompt or "").split()).strip()
-    parts = [BASE_RIG_SYSTEM_PROMPT, st["framing_prompt"], st["style_prompt"]]
+    parts: list[str] = []
     if has_reference:
-        aspect_note = "vertical 2:3 portrait" if st["height"] > st["width"] else "square 1:1 portrait"
+        parts.append(st["i2i_lead"])
         parts.append(
-            f"Redraw the character from the attached reference image in this {aspect_note} front-facing virtual-host pose and art style, "
-            "keeping natural undistorted body/head proportions (never stretch or squish) while faithfully preserving their hairstyle, "
-            "hair colour, eye colour, facial identity, headwear, and clothing."
+            "Translate their recognizable hairstyle, hair colour, eye colour, outfit, headwear, and vibe completely into 2D drawn art."
         )
+    parts.append(st["style_prompt"])
+    parts.append(st["framing_prompt"])
+    parts.append(BASE_RIG_SYSTEM_PROMPT)
     if desc:
         parts.append(f"Character details: {desc}")
     elif not has_reference:
@@ -436,6 +454,11 @@ def _chroma_key_rgba(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             if cx + 1 < w and cand[cy, cx + 1] and not bg_mask[cy, cx + 1]:
                 bg_mask[cy, cx + 1] = True
                 q.append((cy, cx + 1))
+
+    # Also key enclosed pure chroma-key green pockets trapped between hair locks and shoulders.
+    if bg_is_green:
+        enclosed_green = (dist < 46.0) & (green_dom > 55.0) & (g > 125.0)
+        bg_mask = bg_mask | enclosed_green
 
     # Soft anti-aliased edge ramp on the 1-2px border around bg_mask + despill green halo.
     fg_mask = ~bg_mask
