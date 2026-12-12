@@ -195,6 +195,14 @@ all done is only exported. One with a scene that still needs input gets the scen
 can, is marked **Not exported**, and the queue moves on; a failed storyboard is marked
 **Failed** and the queue moves on too.
 
+**Retry scenes scoring below 55/100 once** is off by default. With Gemini Decision
+configured, it reuses saved scores or sends generated clips and prompts to Gemini for
+review. A low score triggers one new take with a random seed. The queue selects it,
+keeps the original in history, and regenerates its continuations up to the next cut.
+This uses extra GPU time. Uploaded takes and Media scenes are skipped. If review is
+unavailable the queue reports it and proceeds. If generation fails the storyboard
+is marked **Failed** and the queue continues with the next one.
+
 The queue runs on the server, so the page can be closed. While it runs, the top bar shows
 which storyboard it is on, and a page showing the storyboard the queue just finished moves
 to the next one with it. **Stop auto render** interrupts the current storyboard, keeping

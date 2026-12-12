@@ -123,7 +123,7 @@ def _previous_ending_url(storyboard_id: str, scene_id: str, prev_take_id: str) -
             + urlencode({"take": prev_take_id}))
 
 
-def _scene(storyboard_id, board, index, states, continuations, *, start_seconds: float = 0.0) -> dict[str, Any]:
+def _scene(storyboard_id, board, index, states, continuations, *, start_seconds: float, added_raw: float, can_reshape: bool) -> dict[str, Any]:
     scene = board["scenes"][index]
     media = sb.scene_media(scene)
     flow = sb.flows_from_previous(board, index)
@@ -173,10 +173,9 @@ def _scene(storyboard_id, board, index, states, continuations, *, start_seconds:
         if prev_take and prev_path and Path(prev_path).is_file():
             previous_ending = _previous_ending_url(storyboard_id, scene["id"], prev_take["id"])
             previous_video = file_url(storyboard_id, prev_path)
-    added_raw = max(0.0, sb.new_seconds(board, index))
     return {
         "id": scene["id"], "number": index + 1, "title": scene["title"], "prompt": scene["prompt"],
-        "seconds": round(sb.new_seconds(board, index), 1) if sb.is_media(scene) else scene["seconds"],
+        "seconds": round(added_raw, 1) if sb.is_media(scene) else scene["seconds"],
         "link": scene["link"], "flow": flow, "overlap": int(scene["overlap"]),
         "seed": int(scene["seed"]), "takes_per_run": int(scene["takes_per_run"]), "cast": list(scene["cast"]),
         "mode": media["mode"], "runs_as": sb.runs_as(board, index), "state": state,
@@ -196,7 +195,7 @@ def _scene(storyboard_id, board, index, states, continuations, *, start_seconds:
         "ref_videos": [{**_media(storyboard_id, path), "poster": poster_url(path)} for path in media["ref_videos"]],
         "ref_audios": [_media(storyboard_id, path) for path in media["ref_audios"]],
         "takes": takes, "in_use": scene["in_use"], "thumb": _thumb(storyboard_id, board, scene, media),
-        "kind": sb.MEDIA if sb.is_media(scene) else "generated", "video": _video(storyboard_id, board, index),
+        "kind": sb.MEDIA if sb.is_media(scene) else "generated", "video": _video(storyboard_id, board, index, can_reshape),
     }
 
 
@@ -235,7 +234,7 @@ def _subtitle_tracks(storyboard_id, take):
     }
 
 
-def _video(storyboard_id, board, index) -> dict[str, Any] | None:
+def _video(storyboard_id, board, index, can_reshape) -> dict[str, Any] | None:
     """A scene from Media: its clip, range, fit, the canvas it fits and its Fit preview frames."""
     scene = board["scenes"][index]
     if not sb.is_media(scene):
@@ -246,7 +245,7 @@ def _video(storyboard_id, board, index) -> dict[str, Any] | None:
     following = index + 1 < len(board["scenes"]) and sb.flows_from_previous(board, index + 1)
     item = {"fit": scene.get("fit", sb.RESIZE), "canvas": [width, height], "in": start, "out": end,
             "tail_frames": sb.TAIL_FRAMES, "min_seconds": round(sb.TAIL_FRAMES / sb.model.FPS, 3),
-            "continued": following, "clip": None, "can_reshape": not sb.model.generated_takes(board)}
+            "continued": following, "clip": None, "can_reshape": can_reshape}
     if scene.get("video"):
         item["clip"] = {**_media(storyboard_id, scene["video"]), "poster": poster_url(scene["video"]),
                         "width": info.get("width"), "height": info.get("height"),
@@ -267,16 +266,19 @@ def board_payload(storyboard_id: str, board: dict[str, Any]) -> dict[str, Any]:
             continuations.setdefault(source, []).append(number)
     scenes = []
     elapsed = 0.0
+    can_reshape = not sb.model.generated_takes(board)
     for index in range(len(board["scenes"])):
-        scenes.append(_scene(storyboard_id, board, index, states, continuations, start_seconds=elapsed))
-        elapsed += max(0.0, sb.new_seconds(board, index))
+        added = max(0.0, sb.new_seconds(board, index))
+        scenes.append(_scene(storyboard_id, board, index, states, continuations,
+                             start_seconds=elapsed, added_raw=added, can_reshape=can_reshape))
+        elapsed += added
     done = states.count(sb.DONE)
     return {
         "id": storyboard_id, "name": board["name"], "settings": sb.profile_summary(board["profile"]),
         "auto_subtitles": board.get("auto_subtitles", False),
         "auto_score": bool(board.get("auto_score", False)),
         "subtitle_language": board.get("subtitle_language", subtitles.TARGET_LANGUAGES[0]),
-        "total": clock(sb.total_seconds(board)), "done": done, "pending": len(states) - done,
+        "total": clock(elapsed), "done": done, "pending": len(states) - done,
         "queue": list(board["queue"]), "scenes": scenes, "generated": bool(board["takes"]),
         "cast": [{**_media(storyboard_id, member["image"], picture=True), "name": member["name"]}
                  for member in board["cast"]],

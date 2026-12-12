@@ -734,6 +734,71 @@ class StoryboardPageTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"{API}/boards/{unselected['id']}").json()["done"], 0)
         self.assertEqual(self.client.get(f"{API}/boot").json()["auto"]["id"], auto["id"])
 
+    def test_auto_retry_rebuilds_continuations_without_reviewing_obsolete_takes(self):
+        board = self.create()
+        with (
+            patch.object(self.service, "render", side_effect=self.fake_render) as render,
+            patch("h3_ui.storyboard.auto.decisions.key_or_none", return_value="key"),
+            patch("h3_ui.storyboard.auto.media_review.review", return_value={"status": "done", "score": 30}) as review,
+        ):
+            response = self.client.post(f"{API}/auto", json={"ids": [board["id"]], "qc_retry": True})
+            self.assertEqual(response.status_code, 200, response.text)
+            auto = self.wait_for_auto()
+        self.assertEqual(auto["items"][0]["state"], "exported", auto)
+        self.assertEqual(review.call_count, 1)
+        document = render.call_args.args[0]
+        self.assertEqual(sb.pending_scenes(document), [])
+        self.assertEqual([len(scene["takes"]) for scene in document["scenes"]], [2, 2, 2])
+
+    def test_edit_during_auto_retry_preserves_selection_and_skips_export(self):
+        board = self.create("One.")
+        calls = []
+
+        def generate(values, graph, outputs):
+            calls.append(graph)
+            if len(calls) == 2:
+                self.service.update_scene("editor", board["id"], board["scenes"][0]["id"], prompt="Edited.")
+            yield from self.fake_take(values, graph, outputs)
+
+        self.handlers.services = replace(self.handlers.services, generate_take=generate)
+        with (
+            patch.object(self.service, "render") as render,
+            patch("h3_ui.storyboard.auto.decisions.key_or_none", return_value="key"),
+            patch("h3_ui.storyboard.auto.media_review.review", return_value={"status": "done", "score": 35}),
+        ):
+            self.client.post(f"{API}/auto", json={"ids": [board["id"]], "qc_retry": True})
+            auto = self.wait_for_auto()
+        self.assertEqual(auto["items"][0]["state"], "failed", auto)
+        render.assert_not_called()
+        scene = self.service.load("editor", board["id"])["scenes"][0]
+        self.assertEqual(len(scene["takes"]), 2)
+        self.assertEqual(scene["in_use"], scene["takes"][0])
+        self.assertEqual(scene["prompt"], "Edited.")
+
+    def test_auto_retry_failure_skips_export_and_keeps_next_board(self):
+        first, second = self.create("One."), self.create("Two.")
+        calls = []
+
+        def generate(values, graph, outputs):
+            calls.append(graph)
+            if len(calls) == 2:
+                raise RuntimeError("Retry failed")
+            yield from self.fake_take(values, graph, outputs)
+
+        self.handlers.services = replace(self.handlers.services, generate_take=generate)
+        with (
+            patch.object(self.service, "render", side_effect=self.fake_render) as render,
+            patch("h3_ui.storyboard.auto.decisions.key_or_none", return_value="key"),
+            patch("h3_ui.storyboard.auto.media_review.review", side_effect=[
+                {"status": "done", "score": 30}, {"status": "done", "score": 90},
+            ]),
+        ):
+            self.client.post(f"{API}/auto", json={"ids": [first["id"], second["id"]], "qc_retry": True})
+            auto = self.wait_for_auto()
+        self.assertEqual([item["state"] for item in auto["items"]], ["failed", "exported"], auto)
+        self.assertIn("Retry failed", auto["items"][0]["detail"])
+        self.assertEqual(render.call_count, 1)
+
     def test_auto_render_does_not_export_a_storyboard_with_scenes_that_need_input(self):
         blocked, ready = self.create(), self.create("Alpha.")
         self.client.patch(self.scene_url(blocked, 1), json={"prompt": ""})

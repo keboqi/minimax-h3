@@ -49,6 +49,7 @@ WRITER_DEFAULTS = {
     "local_prompt_base_model": "", "local_prompt_max_tokens": 512, "local_prompt_temperature": 0.7,
     "local_prompt_top_p": 0.9, "local_prompt_greedy": False, "local_prompt_seed": 0,
 }
+RETRY_SCENE = "quality_retry"
 GENERATE_SCENE, GENERATE_REMAINING, SWITCH_AND_REGENERATE = "scene", "remaining", "switch"
 GENERATE_WITH_H3_SETTINGS = "scene_h3_settings"
 GENERATE_SUBTITLES = "subtitles"
@@ -487,13 +488,15 @@ class StoryboardHandlers(StoryboardApiHandlers):
         return path
 
     # Generation ------------------------------------------------------------
-    def _take(self, owner, storyboard_id, scene_id, seed, *, profile=None, take_id=None):
+    def _take(self, owner, storyboard_id, scene_id, seed, *, profile=None, take_id=None, retry_of=None):
         """Generate one take of the selected scene and yield status text."""
         service = self.service
         board = service.load(owner, storyboard_id)
         index = service.scene_index(board, scene_id)
         scene = board["scenes"][index]
         sb.check_scene(board, index)
+        if retry_of and (scene["in_use"] != retry_of or sb.scene_states(board)[index] != sb.DONE):
+            raise H3Error("The scene changed during review. Check its selected take.")
         source = None
         if sb.flows_from_previous(board, index):
             source = board["takes"][board["scenes"][index - 1]["in_use"]]
@@ -565,7 +568,9 @@ class StoryboardHandlers(StoryboardApiHandlers):
         job = CURRENT_JOB.get()
         saved = service.record_take(owner, storyboard_id, scene["id"], take_id, video=video, latents=outputs,
                                     seed=seed, inputs=inputs, job_id=job.id if job else None,
-                                    profile_override=profile, reencoded_source=reencoded_source)
+                                    profile_override=profile, reencoded_source=reencoded_source, retry_of=retry_of)
+        if retry_of and saved["scenes"][service.scene_index(saved, scene_id)]["in_use"] != take_id:
+            raise H3Error("The scene changed during the retry. The new take is in its history.")
         if saved.get("auto_score"):
             # Score asynchronously in the background with prompt + active refs so generation never waits.
             captured = self.settings.get(owner, {})
@@ -803,10 +808,26 @@ class StoryboardHandlers(StoryboardApiHandlers):
         affected = self.depends_on(board, index)
         yield from self._generate_pending(owner, storyboard_id, board, affected)
 
+    def _quality_retry(self, owner, storyboard_id, scene_id, expected_take):
+        """Generate one fresh sample and select it only if the reviewed take is still current."""
+        service = self.service
+        if not expected_take:
+            raise H3Error("Select a take to retry.")
+        self.running_scene[storyboard_id] = scene_id
+        take_id = sb.new_id()
+        for status in self._take(owner, storyboard_id, scene_id, random.randrange(2**63 - 1),
+                                 take_id=take_id, retry_of=expected_take):
+            yield status, None
+        saved = service.load(owner, storyboard_id)
+        index = service.scene_index(saved, scene_id)
+        yield f"Scene {index + 1} retried.", saved["takes"][take_id]["video"]
+
     def run_job(self, action, storyboard_id, scene_id, selection, request=None):
         """Run a retained job. Selection holds the take ID for a switch or the captured H3 profile."""
         if action == GENERATE_SCENE:
             yield from self.generate_scene(storyboard_id, scene_id, request)
+        elif action == RETRY_SCENE:
+            yield from self._quality_retry(require_owner(request), storyboard_id, scene_id, selection)
         elif action == GENERATE_WITH_H3_SETTINGS:
             yield from self.generate_scene(storyboard_id, scene_id, request, profile=selection)
         elif action == GENERATE_REMAINING:

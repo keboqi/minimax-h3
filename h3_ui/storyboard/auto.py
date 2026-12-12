@@ -40,7 +40,7 @@ class AutoRenders(RunQueues):
     def __init__(self, service: Callable[[], sb.StoryboardService], *,
                  start_generation: Callable[[str, str, Any], Run], start_export: Callable[[str, str], Run],
                  interrupt: Callable[[Any, Run], str] | None, store=None, job_lookup=None,
-                 retry_scene: Callable[[str, str, str, Any], Run] | None = None):
+                 retry_scene: Callable[[str, str, str, str, Any], Run] | None = None):
         super().__init__(MESSAGES, interrupt, store=store, kind="storyboard_auto", job_lookup=job_lookup)
         self.service = service
         self.start_generation = start_generation
@@ -65,83 +65,122 @@ class AutoRenders(RunQueues):
         return run.kind == "generate"  # An export finishes; it's quick and leaves nothing half made.
 
     def process(self, queue: RunQueue, item: QueueItem):
-        owner, storyboard_id = queue.owner, item.key
         try:
-            board = self.service().load(owner, storyboard_id)
-        except (H3Error, ValueError, KeyError) as exc:
+            self._render_board(queue, item)
+        except (H3Error, ValueError, KeyError, OSError) as exc:
             item.state, item.detail = FAILED, str(exc) or "This storyboard is gone."
-            return
-        item.name = board["name"]
-        # Only when a scene can be made: one that needs input would take a GPU turn for nothing.
-        if sb.runnable_scenes(board):
+
+    @staticmethod
+    def _stopped(queue, item):
+        if not queue.stopping:
+            return False
+        item.state, item.detail = STOPPED, "Interrupted. The scenes made so far are kept."
+        return True
+
+    def _generate(self, queue, item, scene=None):
+        args = queue.owner, item.key
+        if scene is None:
+            run = self.start_generation(*args, queue.session)
+        else:
+            run = self.retry_scene(*args, scene["id"], scene["in_use"], queue.session)
+        self.wait(queue, run)
+        if run.status == "Interrupted.":
+            queue.stopping = True
+        if self._stopped(queue, item):
+            return False
+        if run.error:
+            item.state, item.detail = FAILED, f"{item.detail} {run.error}".strip()
+            return False
+        return True
+
+    def _complete_board(self, queue, item, board):
+        readiness = sb.model.scene_readiness(board)
+        if sb.model.READY in readiness:
             item.state, item.detail = RENDERING, ""
-            try:
-                run = self.wait(queue, self.start_generation(owner, storyboard_id, queue.session))
-            except H3Error as exc:
-                item.state, item.detail = FAILED, str(exc)
-                return
-            if queue.stopping or run.status == "Interrupted.":
-                queue.stopping = True
-                item.state, item.detail = STOPPED, "Interrupted; the scenes made so far are kept."
-                return
-            if run.error:
-                item.state, item.detail = FAILED, run.error
-                return
-            board = self.service().load(owner, storyboard_id)
-        left = sb.pending_scenes(board)
+            if not self._generate(queue, item):
+                return None
+            board = self.service().load(queue.owner, item.key)
+            readiness = sb.model.scene_readiness(board)
+        left = [str(i) for i, status in enumerate(readiness, 1) if status != sb.DONE]
         if left:
-            numbers = ", ".join(str(index + 1) for index in left)
             item.state = INCOMPLETE
-            item.detail = (f"Not exported: scene {numbers} still need{'s' if len(left) == 1 else ''} input "
-                           "or wait for one that does.")
+            item.detail = f"Not exported. Check scene {', '.join(left)} for missing input or unfinished work."
+            return None
+        return board
+
+    def _render_board(self, queue, item):
+        board = self.service().load(queue.owner, item.key)
+        item.name = board["name"]
+        if self._stopped(queue, item):
             return
+        board = self._complete_board(queue, item, board)
+        if board is None:
+            return
+        warning = ""
         if queue.options.get("qc_retry") and self.retry_scene is not None:
             key = decisions.key_or_none("")
-            if key is not None:
-                retried_any = False
-                for scene in board.get("scenes") or ():
-                    if sb.is_media(scene):
-                        continue
-                    take_id = scene.get("in_use")
-                    take = (board.get("takes") or {}).get(take_id) if take_id else None
-                    video = take.get("video") if take else None
-                    if not video or not Path(video).is_file():
-                        continue
-                    try:
-                        rev = media_review.public(video)
-                        if not rev or rev.get("status") != media_review.DONE:
-                            rev = media_review.review(video, scene.get("prompt") or "", key=key, detailed=True)
-                            media_review.save_decision(video, rev)
-                        score = rev.get("score") if rev.get("score") is not None else rev.get("fit")
-                        if score is not None and score < 55:
-                            item.state, item.detail = RENDERING, f"QC retry on scene {scene.get('id')}…"
-                            retry_run = self.wait(queue, self.retry_scene(owner, storyboard_id, scene["id"], queue.session))
-                            retried_any = True
-                            if queue.stopping or retry_run.status == "Interrupted.":
-                                queue.stopping = True
-                                item.state, item.detail = STOPPED, "Interrupted; the scenes made so far are kept."
-                                return
-                    except Exception:
-                        continue
-                if retried_any:
-                    board = self.service().load(owner, storyboard_id)
-        item.state, item.detail = EXPORTING, ""
-        try:
-            export_opts = {}
-            if queue.options.get("burn_subtitles"):
-                export_opts["burn_subtitles"] = True
-            if queue.options.get("export_translation"):
-                export_opts["export_translation"] = True
-                if queue.options.get("translation_model"):
-                    export_opts["translation_model"] = queue.options["translation_model"]
-            if export_opts:
-                run = self.wait(queue, self.start_export(owner, storyboard_id, **export_opts))
+            if key is None:
+                warning = " Quality review skipped. Gemini Decision is unavailable."
             else:
-                run = self.wait(queue, self.start_export(owner, storyboard_id))
-        except H3Error as exc:
-            item.state, item.detail = FAILED, str(exc)
+                warning = self._review_scenes(queue, item, board, key)
+                if warning is None:
+                    return
+        if self._stopped(queue, item):
             return
+        item.state, item.detail = EXPORTING, ""
+        options = {name: True for name in ("burn_subtitles", "export_translation") if queue.options.get(name)}
+        if options.get("export_translation") and queue.options.get("translation_model"):
+            options["translation_model"] = queue.options["translation_model"]
+        run = self.wait(queue, self.start_export(queue.owner, item.key, **options))
         if run.error:
             item.state, item.detail = FAILED, run.error
         else:
-            item.state, item.detail = EXPORTED, run.message or "Exported to Media."
+            item.state, item.detail = EXPORTED, (run.message or "Exported to Media.") + warning
+
+    def _review_scenes(self, queue, item, board, key):
+        """Return an optional export warning, or None if generation stopped or failed."""
+        warning = ""
+        skipped = []
+        affected = set()
+        retried = False
+        for index, scene in enumerate(board["scenes"]):
+            if self._stopped(queue, item):
+                return None
+            if index in affected or sb.is_media(scene):
+                continue
+            take = sb.active_take(board, scene)
+            if sb.is_imported_take(take):
+                continue
+            video = take.get("video")
+            if not video or not Path(video).is_file():
+                continue
+            item.state, item.detail = RENDERING, f"Reviewing scene {index + 1} of {len(board['scenes'])}."
+            try:
+                rev = media_review.public(video)
+                if not rev or rev.get("status") != media_review.DONE:
+                    rev = media_review.review(video, scene.get("prompt") or "", key=key, detailed=True)
+                    media_review.save_decision(video, rev)
+                score = rev.get("score") if rev.get("score") is not None else rev.get("fit")
+            except Exception:
+                # Reviews are optional. Generation failures must still stop this board.
+                skipped.append(str(index + 1))
+                continue
+            if not isinstance(score, (int, float)) or score >= 55:
+                continue
+            if self._stopped(queue, item):
+                return None
+            item.detail = f"Retrying scene {index + 1} (score {score}/100)."
+            if not self._generate(queue, item, scene):
+                return None
+            retried = True
+            # Don't score obsolete continuations. Refresh them together after all retries.
+            affected.update(sb.affected_by(board, index))
+        if skipped:
+            warning = f" Review unavailable for scene {', '.join(skipped)}."
+        if retried:
+            if self._stopped(queue, item):
+                return None
+            board = self.service().load(queue.owner, item.key)
+            if self._complete_board(queue, item, board) is None:
+                return None
+        return warning

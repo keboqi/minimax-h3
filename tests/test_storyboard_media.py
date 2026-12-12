@@ -59,6 +59,24 @@ def media_board(*links, size=(320, 192)):
     return document
 
 
+class TakeMetadataTests(unittest.TestCase):
+    def test_probe_is_shared_with_captions_and_invalidated_on_change(self):
+        result = SimpleNamespace(returncode=0, stdout='{"streams":[{"nb_read_packets":"120","width":640}]}')
+        with TemporaryDirectory() as directory, patch.object(sb.clip, "_run_media", return_value=result) as probe:
+            path = Path(directory) / "take.mp4"
+            path.write_bytes(b"one")
+            self.assertEqual(sb.clip.video_frame_total(path), 120)
+            self.assertEqual(sb.clip.take_metadata(str(path))[1]["width"], 640)
+            self.assertEqual(probe.call_count, 1)
+            path.write_bytes(b"new take")
+            result.stdout = '{"streams":[]}'
+            with self.assertRaises(H3Error):
+                sb.clip.take_metadata(path)
+            result.stdout = '{"streams":[{"nb_read_packets":"240"}]}'
+            self.assertEqual(sb.clip.video_frame_total(path), 240)
+            self.assertEqual(probe.call_count, 3)
+
+
 class MediaSceneModelTests(unittest.TestCase):
     def test_a_media_scene_never_continues_but_the_next_scene_can(self):
         document = media_board("flow")

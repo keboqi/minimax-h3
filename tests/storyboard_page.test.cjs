@@ -10,6 +10,18 @@ const source = ["posters.js", "panels.js", "app.js"].map((f) => fs.readFileSync(
 
 function pageContext(options) {
   const context = vm.createContext(options);
+  context.window ??= {};
+  // The shared subtitle picker builds native nodes alongside the page's test helpers.
+  if (context.document && !context.document.createElement) {
+    context.Node = {[Symbol.hasInstance]: (value) => Boolean(value?.tag)};
+    context.document.createTextNode = (text) => text;
+    context.document.createElement = (tag) => ({
+      tag, children: [], append(...nodes) { this.children.push(...nodes); },
+      addEventListener(name, fn) { this["on" + name] = fn; },
+      setAttribute(name, value) { this[name] = value; },
+    });
+  }
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../h3_ui/page_static/subtitle_kit.js"), "utf8"), context);
   const overrides = context.H3PageCommon;
   vm.runInContext(commonSource, context);
   Object.assign(context.H3PageCommon, overrides);
@@ -1159,6 +1171,11 @@ test("autoPanel renders Resume button, ETA, recovered/blocked badges, and export
     ],
   };
   page.renderInspector();
+  const retryLabel = findAll(nodes.inspector, (n) => n.tag === "label" && n.textContent.includes("55/100"))[0];
+  const retry = retryLabel.children[0];
+  assert.equal(retry.checked, false);
+  retry.onchange({target: {checked: true}});
+  assert.equal(page.state.autoRetry, true);
   const resumeBtn = findAll(nodes.inspector, (n) => n.id === "resume-auto-render")[0];
   assert.ok(resumeBtn);
   const badges = findAll(nodes.inspector, (n) => n.className?.includes("auto-badge")).map((n) => n.textContent);
@@ -1380,7 +1397,8 @@ test("Subtitle Studio supports Hy-MT2 1.8B local translator, cue editing, and bu
   page.state.subtitleCuesKey = "b1:t1:/vtt:Japanese:/vtt-ja";
   page.state.subtitleCues = [{index: 0, start: 0.2, end: 1.5, text: "Hello harbor.", translation: "こんにちは港。", words: [{text: "Hello", start: 0.2, end: 0.7}]}];
 
-  // Default translator is Gemini; clicking Hy-MT2 switches translationOptions to local Hy-MT2.
+  // Start from a saved Gemini preference and switch to local Hy-MT2.
+  page.state.subtitleTranslator = "gemini";
   assert.equal(page.translationOptions().translator, "gemini");
   page.renderInspector();
   const hymtBtn = findAll(inspector, (n) => n.tag === "button" && n.children.includes("Hy-MT2 1.8B"))[0];
@@ -1864,7 +1882,7 @@ test("refined UI renders collision-free timeline, prompt syntax chips, timing me
   // 3. Subtitle Studio live 16:9 caption preview monitor
   page.state.sceneId = "s1";
   page.state.panel = "subtitles";
-  page.state.subtitleCuesKey = "b1:t1:/vtt:Chinese";
+  page.state.subtitleCuesKey = "b1:t1:/vtt:Chinese:/vtt-zh";
   page.state.subtitleCues = [{start: 0.4, end: 2.0, text: "Clear the ledge", translation: "跃过边缘", words: [{text: "Clear", start: 0.4}, {text: "ledge", start: 1.2}]}];
   page.state.subtitleCues.push({start: 3, end: 4, text: "Jump now", words: [{text: "Jump", start: 3}, {text: "now", start: 3.5}]});
   page.renderInspector();

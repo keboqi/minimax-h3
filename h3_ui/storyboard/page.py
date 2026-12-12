@@ -40,7 +40,7 @@ from ..page_routes import install_static_page, interrupt_active_run, owner_of, s
 from ..page_runs import Run as Run, Runs as Runs, guarded as guarded
 from .auto import WAITING, AutoRenders
 from .handlers import (
-    GENERATE_REMAINING, GENERATE_SCENE, GENERATE_SUBTITLES, GENERATE_WITH_H3_SETTINGS,
+    GENERATE_REMAINING, GENERATE_SCENE, GENERATE_SUBTITLES, GENERATE_WITH_H3_SETTINGS, RETRY_SCENE,
     SWITCH_AND_REGENERATE, StoryboardHandlers,
 )
 from .payload import board_payload, file_url, referenced_paths, translation_track_url
@@ -219,8 +219,8 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         interrupt=(None if interrupt is None else
                    lambda session, run: interrupt(session, family="storyboard", job_id=run.job_id)),
         store=getattr(handlers.service, "store", None),
-        retry_scene=lambda owner, storyboard_id, scene_id, session: start_generation(
-            owner, storyboard_id, GENERATE_SCENE, session, scene_id=scene_id),
+        retry_scene=lambda owner, storyboard_id, scene_id, take_id, session: start_generation(
+            owner, storyboard_id, RETRY_SCENE, session, scene_id=scene_id, selection=take_id),
     )
 
     auto_payload = autos.payload

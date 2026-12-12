@@ -244,7 +244,7 @@ def flows_from_previous(board: dict[str, Any], index: int) -> bool:
     return index > 0 and scene["link"] == FLOW and not is_media(scene)
 
 
-def scene_inputs(board: dict[str, Any], index: int) -> dict[str, Any]:
+def scene_inputs(board: dict[str, Any], index: int, *, digest: str | None = None) -> dict[str, Any]:
     """What a take of this scene must have been made from to be current."""
     scene = board["scenes"][index]
     if is_media(scene):
@@ -259,7 +259,7 @@ def scene_inputs(board: dict[str, Any], index: int) -> dict[str, Any]:
         # Stored cast filenames identify immutable pictures across branches and restores.
         "cast": [[name, Path(image).name] for name, image in selected_cast(board, scene)]
                 if scene.get("mode") == REFERENCES else sorted(scene["cast"]),
-        "profile": profile_digest(board["profile"]),
+        "profile": digest or profile_digest(board["profile"]),
         "flow": flow,
         "overlap": int(scene["overlap"]) if flow else None,
         "source_take": board["scenes"][index - 1]["in_use"] if flow else None,
@@ -270,11 +270,15 @@ def scene_inputs(board: dict[str, Any], index: int) -> dict[str, Any]:
 def scene_states(board: dict[str, Any]) -> list[str]:
     """Done, outdated or draft per scene. A flow scene follows its predecessor."""
     states = []
+    digest = None
     for index, scene in enumerate(board["scenes"]):
         take = active_take(board, scene)
         if take is None:
             states.append(DRAFT)
-        elif take["inputs"] != scene_inputs(board, index) or (
+            continue
+        if digest is None and not is_media(scene):
+            digest = profile_digest(board["profile"])
+        if take["inputs"] != scene_inputs(board, index, digest=digest) or (
             flows_from_previous(board, index) and states[index - 1] != DONE
         ):
             states.append(OUTDATED)

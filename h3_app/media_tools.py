@@ -316,6 +316,18 @@ def still_scale_filter(
     )
 
 
+def video_color_fields(stream: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "width": int(stream.get("width") or 0),
+        "height": int(stream.get("height") or 0),
+        "color_space": str(stream.get("color_space") or ""),
+        "color_transfer": str(stream.get("color_transfer") or ""),
+        "color_primaries": str(stream.get("color_primaries") or ""),
+        "color_range": str(stream.get("color_range") or ""),
+        "pix_fmt": str(stream.get("pix_fmt") or ""),
+    }
+
+
 def probe_video_color(source: str | Path) -> dict[str, Any]:
     """Best-effort probe of video dimensions and color tags; returns empty defaults if unavailable."""
     path = Path(source)
@@ -334,15 +346,7 @@ def probe_video_color(source: str | Path) -> dict[str, Any]:
         if not streams:
             return {}
         stream = streams[0]
-        return {
-            "width": int(stream.get("width") or 0),
-            "height": int(stream.get("height") or 0),
-            "color_space": str(stream.get("color_space") or ""),
-            "color_transfer": str(stream.get("color_transfer") or ""),
-            "color_primaries": str(stream.get("color_primaries") or ""),
-            "color_range": str(stream.get("color_range") or ""),
-            "pix_fmt": str(stream.get("pix_fmt") or ""),
-        }
+        return video_color_fields(stream)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {}
 

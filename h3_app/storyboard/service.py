@@ -20,7 +20,7 @@ from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.gallery_store import gallery_thumbnail_path
 from h3_app.media_review import review_path
-from h3_app.media_tools import BT709_VUI_ARGS, bt709_normalize_filter, probe_video_color
+from h3_app.media_tools import BT709_VUI_ARGS, bt709_normalize_filter
 from h3_app.processes import run_media_process
 
 from . import clip, model, subtitles
@@ -44,6 +44,13 @@ def _file_sig(path: str | Path) -> list[int] | None:
         return [int(st.st_size), int(st.st_mtime_ns)]
     except OSError:
         return None
+
+
+def _current_video_meta(take: dict[str, Any]) -> dict[str, Any]:
+    meta = take.get("video_meta")
+    if isinstance(meta, dict) and meta.get("sig") and meta["sig"] == _file_sig(take["video"]):
+        return meta
+    return {}
 
 
 def _bt709_video_meta(path: str | Path, *, frames: int, width: int, height: int) -> dict[str, Any] | None:
@@ -663,7 +670,7 @@ class StoryboardService:
 
     # Takes -----------------------------------------------------------------
     def record_take(self, owner, storyboard_id, scene_id, take_id, *, video, latents, seed, inputs, job_id=None,
-                    profile_override=None, reencoded_source=False):
+                    profile_override=None, reencoded_source=False, retry_of=None):
         prefix_frames = int(latents.get("prefix_frames", 0))
 
         def edit(board):
@@ -680,7 +687,13 @@ class StoryboardService:
             scene["takes"].append(take_id)
             # An experiment preserves the selected take. Regular generation replaces stale inputs.
             current = board["takes"].get(scene["in_use"]) if scene["in_use"] else None
-            if current is None or current.get("omitted") or (
+            if retry_of is not None:
+                # Preserve a concurrent edit or take switch, keeping the retry in history.
+                index = self.scene_index(board, scene_id)
+                if (scene["in_use"] == retry_of and current and current["inputs"] == inputs
+                        and model.scene_states(board)[index] == model.DONE):
+                    scene["in_use"] = take_id
+            elif current is None or current.get("omitted") or (
                 profile_override is None and current["inputs"] != inputs
             ):
                 scene["in_use"] = take_id
@@ -1404,9 +1417,8 @@ class StoryboardService:
         """Exact frame count of a take's video, matching ``render()`` so subtitle timelines never drift."""
         video = take.get("video")
         if video and Path(video).is_file():
-            meta = take.get("video_meta") if isinstance(take.get("video_meta"), dict) else None
-            sig = _file_sig(video)
-            if meta and sig is not None and meta.get("sig") == sig and int(meta.get("frames") or 0) > 0:
+            meta = _current_video_meta(take)
+            if int(meta.get("frames") or 0) > 0:
                 return int(meta["frames"])
             frames = clip.video_frame_total(video)
             if frames > 0:
@@ -1457,21 +1469,19 @@ class StoryboardService:
             for scene in board["scenes"]
         )
         # An outdated regular take can still be selected after the board changes size.
-        take_metas = []
-        for scene, item in zip(board["scenes"], clips):
-            take = board["takes"].get(scene["in_use"]) if scene.get("in_use") else None
-            meta = take.get("video_meta") if isinstance(take, dict) else None
-            sig = _file_sig(item["video"])
-            valid = isinstance(meta, dict) and sig is not None and meta.get("sig") == sig
-            take_metas.append(meta if valid else None)
-        colors = [
-            dict(meta["color"]) if meta and isinstance(meta.get("color"), dict) else probe_video_color(item["video"])
-            for item, meta in zip(clips, take_metas)
-        ]
-        totals = [
-            int(meta["frames"]) if meta and int(meta.get("frames") or 0) > 0 else clip.video_frame_total(item["video"])
-            for item, meta in zip(clips, take_metas)
-        ]
+        colors, totals = [], []
+        for number, scene in enumerate(board["scenes"], 1):
+            take = board["takes"][scene["in_use"]]
+            meta = _current_video_meta(take)
+            if isinstance(meta.get("color"), dict) and int(meta.get("frames") or 0) > 0:
+                frames, color = int(meta["frames"]), meta["color"]
+            else:
+                try:
+                    frames, color = clip.take_metadata(take["video"])
+                except H3Error as exc:
+                    raise H3Error(f"Scene {number}: {exc}") from exc
+            totals.append(frames)
+            colors.append(color)
         generation_size = model.generation_canvas(board["profile"])
         resize = mixed or any(
             (color.get("width"), color.get("height")) != generation_size for color in colors

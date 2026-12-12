@@ -331,7 +331,10 @@
         onchange: (event) => { state.autoBurnSubtitles = event.target.checked; }});
       const transCheck = h("input", {type: "checkbox", checked: Boolean(state.autoTranslateSubtitles),
         onchange: (event) => { state.autoTranslateSubtitles = event.target.checked; }});
+      const retryCheck = h("input", {type: "checkbox", checked: Boolean(state.autoRetry),
+        onchange: (event) => { state.autoRetry = event.target.checked; }});
       const renderButton = button("", () => startAuto({
+        qc_retry: Boolean(state.autoRetry),
         burn_subtitles: Boolean(state.autoBurnSubtitles),
         export_translation: Boolean(state.autoTranslateSubtitles),
         translation_model: translationOptions().model,
@@ -370,7 +373,9 @@
             h("div", {className: board.needs_input.length ? "small needs" : "small muted"}, autoBoardNote(board))))),
         h("div", {className: "chips"},
           h("label", {className: "check-label"}, burnCheck, "Burn in subtitles when available"),
-          h("label", {className: "check-label"}, transCheck, "Translate subtitles on export")),
+          h("label", {className: "check-label"}, transCheck, "Translate subtitles on export"),
+          h("label", {className: "check-label"}, retryCheck, "Retry scenes scoring below 55/100 once")),
+        h("p", {className: "small muted"}, "Retries use saved scores or send clips and prompts to Gemini Decision for review. Retrying a scene also regenerates its continuations and uses extra GPU time."),
         h("p", {className: "small muted"}, "Storyboards render in the order listed. Scenes that still need input are skipped, and their storyboard isn't exported."),
         h("div", {className: "chips"}, renderButton),
       ];

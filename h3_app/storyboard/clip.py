@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from h3_app.media_tools import (
     bt709_scale_filter,
     probe_video_color,
     still_scale_filter,
+    video_color_fields,
 )
 from h3_app.processes import run_media_process
 
@@ -281,17 +283,38 @@ def cut_tail(conformed: str | Path, output: Path, *, frames: int) -> Path:
     )
 
 
-def video_frame_total(path: str | Path) -> int:
-    """The exact number of video frames in a file (packets, so no decoding)."""
+@lru_cache(maxsize=512)
+def _probe_take(path: Path, signature: tuple[int, ...]) -> tuple[int, dict[str, Any]]:
+    """Count packets and read color in one pass. The file signature invalidates replaced takes."""
     process = _run_media(
         ["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
-         "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
+         "-show_entries", "stream=nb_read_packets,width,height,pix_fmt,color_space,color_transfer,color_primaries,color_range",
+         "-of", "json", str(path)],
         timeout=120,
     )
     try:
-        return int((process.stdout or "").strip().split(",")[0])
-    except ValueError as exc:
-        raise H3Error(f"Couldn't count the frames of {Path(path).name}.") from exc
+        stream = json.loads(process.stdout)["streams"][0]
+        frames = int(stream["nb_read_packets"])
+        if process.returncode or frames <= 0:
+            raise ValueError
+        return frames, video_color_fields(stream)
+    except (ValueError, TypeError, KeyError, IndexError) as exc:
+        raise H3Error(f"Couldn't count the frames of {path.name}.") from exc
+
+
+def take_metadata(path: str | Path) -> tuple[int, dict[str, Any]]:
+    source = Path(path).absolute()
+    try:
+        stat = source.stat()
+    except OSError as exc:
+        raise H3Error(f"Couldn't read {source.name}.") from exc
+    frames, color = _probe_take(source, (stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_ctime_ns))
+    return frames, color.copy()
+
+
+def video_frame_total(path: str | Path) -> int:
+    """The exact number of video frames in a file (packets, so no decoding)."""
+    return take_metadata(path)[0]
 
 
 def still(source: str | Path, seconds: float | None, output: Path, *, width: int = 640) -> Path:
