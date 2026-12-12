@@ -388,6 +388,7 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
             progress((6, 12), desc="Sampling")
         yield GenerationUpdate(None, "Running Ideogram 4.6 Dev…")
         if "segmentation map" in req.prompt:
+            assert req.edit_size == "Match first image size"
             yield GenerationUpdate([str(paths["partmap"])], "done")
         elif "bare bald head" in req.prompt:
             yield GenerationUpdate([str(paths["bald"])], "done")
@@ -398,6 +399,8 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
         elif "Change ONLY the facial expression" in req.prompt:
             yield GenerationUpdate([str(paths["smile"])], "done")
         else:
+            # Base portrait in I2I mode MUST use Manual size to respect target 1024x1536 aspect ratio!
+            assert req.edit_size == "Manual"
             yield GenerationUpdate([str(paths["base"])], "done")
 
     monkeypatch.setattr(avatar_creator, "generate_ideogram46", _fake_ideogram)

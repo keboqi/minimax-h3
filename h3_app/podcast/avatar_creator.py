@@ -66,7 +66,8 @@ AVATAR_STYLES: dict[str, dict[str, Any]] = {
 
 BASE_RIG_SYSTEM_PROMPT = (
     "Virtual podcast host character sheet portrait for 2D puppet rigging. "
-    "Strictly facing the camera straight on, head centered and upright (zero head tilt or 3/4 turn). "
+    "Strictly facing the camera straight on, head centered and upright (zero head tilt or 3/4 turn), natural undistorted proportions. "
+    "Leave clean margin above the top of the head, hair, or hat so nothing is cropped at the top edge. "
     "Both eyes fully open looking directly at the viewer with clear white sclera visible around the irises. "
     "Both eyebrows clearly visible with bangs ending at or above the eyebrows—nothing covering the eyes, face, or neck. "
     "Neutral relaxed expression with the mouth gently closed as one clean short horizontal line. "
@@ -172,9 +173,11 @@ def build_base_portrait_prompt(
     desc = " ".join(str(user_prompt or "").split()).strip()
     parts = [BASE_RIG_SYSTEM_PROMPT, st["framing_prompt"], st["style_prompt"]]
     if has_reference:
+        aspect_note = "vertical 2:3 portrait" if st["height"] > st["width"] else "square 1:1 portrait"
         parts.append(
-            "Redraw the character from the attached reference image in this exact front-facing virtual-host pose and style, "
-            "faithfully preserving their hairstyle, hair colour, eye colour, facial identity, and clothing."
+            f"Redraw the character from the attached reference image in this {aspect_note} front-facing virtual-host pose and art style, "
+            "keeping natural undistorted body/head proportions (never stretch or squish) while faithfully preserving their hairstyle, "
+            "hair colour, eye colour, facial identity, headwear, and clothing."
         )
     if desc:
         parts.append(f"Character details: {desc}")
@@ -220,6 +223,7 @@ def _run_ideogram_edit(
     services: Any,
     runtime: RuntimeConfig,
     progress: Callable[[str], None],
+    force_manual_size: bool = False,
 ) -> Path:
     staged_names: list[str] = []
     staged_files: list[Path] = []
@@ -244,7 +248,7 @@ def _run_ideogram_edit(
             reference_images=tuple(staged_names),
             width=width,
             height=height,
-            edit_size="Match first image size" if staged_names else "Manual",
+            edit_size="Manual" if (force_manual_size or not staged_names) else "Match first image size",
             seed=seed,
             steps=steps,
             magic_prompt=False,
@@ -318,10 +322,22 @@ def generate_base_avatar(
         services=services,
         runtime=runtime,
         progress=report,
+        force_manual_size=True,
     )
     base_png = ddir / "base.png"
     with Image.open(out_path) as im:
-        im.convert("RGB").resize((st["width"], st["height"]), Image.Resampling.LANCZOS).save(base_png, "PNG")
+        rgb_im = im.convert("RGB")
+        # Never stretch/distort aspect ratio: fit inside target canvas and pad with corner bg color if needed.
+        if rgb_im.size != (st["width"], st["height"]):
+            arr = np.asarray(rgb_im, dtype=np.uint8)
+            corner_bg = tuple(int(v) for v in np.median(arr[:8, :8].reshape(-1, 3), axis=0))
+            canvas = Image.new("RGB", (st["width"], st["height"]), corner_bg)
+            rgb_im.thumbnail((st["width"], st["height"]), Image.Resampling.LANCZOS)
+            ox = (st["width"] - rgb_im.width) // 2
+            oy = st["height"] - rgb_im.height  # bottom-align bust to canvas bottom edge
+            canvas.paste(rgb_im, (ox, oy))
+            rgb_im = canvas
+        rgb_im.save(base_png, "PNG")
 
     meta = {
         "draft_id": draft_id,

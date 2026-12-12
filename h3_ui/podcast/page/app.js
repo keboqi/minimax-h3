@@ -741,7 +741,7 @@
     };
   }
 
-  async function waitForRun(runId, { initialStatus = "Working…", metaLabel = "", isCancelled = () => false } = {}) {
+  async function waitForRun(runId, { initialStatus = "Working…", metaLabel = "", isCancelled = () => false, onProgress = null } = {}) {
     state.activeRun = { id: runId, active: true };
     $("run-pill").hidden = false;
     $("run-status-text").textContent = initialStatus;
@@ -770,6 +770,7 @@
       const statusText = run.status || "Working…";
       $("run-status-text").textContent = statusText;
       showRunProgress(statusText, run.log || "", metaLabel || "", _progressOptsFromRun(run, metaLabel));
+      if (typeof onProgress === "function") onProgress(run);
     }
     return null;
   }
@@ -3968,14 +3969,39 @@
     toast(res.status || "Imported custom .bcpuppet virtual host.");
   }));
 
+  let avatarCreatorBusy = ""; // "" | "base" | "build"
+
+  const syncAvatarCreatorButtons = (statusOverride = null) => {
+    const canGpu = Boolean(state.boot?.gpu);
+    const busy = Boolean(avatarCreatorBusy);
+    if ($("av-create-cpu-note")) $("av-create-cpu-note").hidden = canGpu;
+    const baseBtn = $("btn-av-create-base");
+    if (baseBtn) {
+      baseBtn.disabled = !canGpu || busy;
+      baseBtn.textContent = avatarCreatorBusy === "base"
+        ? "Generating Base Portrait…"
+        : (avatarCreatorDraft ? "1. Regenerate Base Portrait" : "1. Generate Base Portrait");
+    }
+    const buildBtn = $("btn-av-create-build");
+    if (buildBtn) {
+      buildBtn.disabled = !canGpu || busy || !avatarCreatorDraft;
+      buildBtn.textContent = avatarCreatorBusy === "build"
+        ? "Auto-Generating Layers & Packing…"
+        : "2. Auto-Generate Layers & Pack .bcpuppet";
+    }
+    for (const id of ["av-create-style", "av-create-expr", "av-create-prompt", "av-create-ref", "av-create-name"]) {
+      if ($(id)) $(id).disabled = busy;
+    }
+    if (statusOverride !== null && $("av-create-status")) {
+      $("av-create-status").textContent = statusOverride;
+    }
+  };
+
   const openAvatarCreatorModal = () => {
     const modal = $("avatar-creator-modal");
     if (!modal) return;
     modal.hidden = false;
-    const canGpu = Boolean(state.boot?.gpu);
-    if ($("av-create-cpu-note")) $("av-create-cpu-note").hidden = canGpu;
-    if ($("btn-av-create-base")) $("btn-av-create-base").disabled = !canGpu;
-    if ($("btn-av-create-build")) $("btn-av-create-build").disabled = !canGpu || !avatarCreatorDraft;
+    syncAvatarCreatorButtons();
     if (state.project) {
       const slotLabel = state.hostSlot === "host_a" ? "Host A" : "Host B";
       const spkName = state.project.speakers[state.hostSlot]?.name || slotLabel;
@@ -4034,7 +4060,7 @@
   });
 
   $("btn-av-create-base")?.addEventListener("click", guard(async () => {
-    if (!state.project) return;
+    if (!state.project || avatarCreatorBusy) return;
     const prompt = ($("av-create-prompt")?.value || "").trim();
     const refFile = $("av-create-ref")?.files?.[0] || null;
     if (!prompt && !refFile) {
@@ -4046,12 +4072,17 @@
     form.append("style", $("av-create-style")?.value || "anime");
     form.append("project_id", state.project.project_id);
     if (refFile) form.append("reference_image", refFile);
-    if ($("av-create-status")) $("av-create-status").textContent = "Generating…";
+    avatarCreatorBusy = "base";
+    syncAvatarCreatorButtons("Generating base portrait…");
     try {
       const started = await api.post("/avatars/create/base", form, { form: true });
       const done = await waitForRun(started.run.id, {
         initialStatus: "Generating base virtual host portrait (Ideogram 4.6 Dev)…",
         metaLabel: "stage · avatar base",
+        onProgress: (r) => {
+          const st = r?.progress?.stage || r?.status || "Generating…";
+          if ($("av-create-status")) $("av-create-status").textContent = st;
+        },
       });
       const res = done?.result || {};
       if (res.draft) {
@@ -4064,24 +4095,29 @@
         if ($("av-create-name") && !$("av-create-name").value) {
           $("av-create-name").value = state.project.speakers[state.hostSlot]?.name || "AI Host";
         }
-        if ($("btn-av-create-build")) $("btn-av-create-build").disabled = false;
         if ($("av-create-status")) $("av-create-status").textContent = "Base ready ✓";
         toast(res.status || "Base portrait generated!");
       }
+    } catch (err) {
+      if ($("av-create-status")) $("av-create-status").textContent = "Failed";
+      throw err;
     } finally {
+      avatarCreatorBusy = "";
+      syncAvatarCreatorButtons();
       $("run-pill").hidden = true;
       showRunProgress("");
     }
   }));
 
   $("btn-av-create-build")?.addEventListener("click", guard(async () => {
-    if (!state.project || !avatarCreatorDraft?.draft_id) {
-      toast("Generate a base portrait first.", true);
+    if (!state.project || avatarCreatorBusy || !avatarCreatorDraft?.draft_id) {
+      if (!avatarCreatorDraft?.draft_id) toast("Generate a base portrait first.", true);
       return;
     }
     const name = ($("av-create-name")?.value || state.project.speakers[state.hostSlot]?.name || "AI Host").trim();
     const expr = $("av-create-expr")?.value || "standard";
-    if ($("av-create-status")) $("av-create-status").textContent = "Building layers…";
+    avatarCreatorBusy = "build";
+    syncAvatarCreatorButtons("Starting layer edits…");
     try {
       const started = await api.post("/avatars/create/build", {
         draft_id: avatarCreatorDraft.draft_id,
@@ -4093,6 +4129,11 @@
       const done = await waitForRun(started.run.id, {
         initialStatus: "Auto-generating .bcpuppet layers with Ideogram 4.6 Dev…",
         metaLabel: "stage · avatar build",
+        onProgress: (r) => {
+          const st = r?.progress?.stage || r?.status || "Building layers…";
+          const pct = typeof r?.progress?.percent === "number" ? ` (${r.progress.percent}%)` : "";
+          if ($("av-create-status")) $("av-create-status").textContent = `${st}${pct}`;
+        },
       });
       const res = done?.result || {};
       if (Array.isArray(res.avatars)) avatarCatalog = res.avatars;
@@ -4102,7 +4143,12 @@
       if ($("av-create-status")) $("av-create-status").textContent = "Packed & bound ✓";
       toast(res.status || `Created virtual host '${name}'!`);
       closeAvatarCreatorModal();
+    } catch (err) {
+      if ($("av-create-status")) $("av-create-status").textContent = "Failed";
+      throw err;
     } finally {
+      avatarCreatorBusy = "";
+      syncAvatarCreatorButtons();
       $("run-pill").hidden = true;
       showRunProgress("");
     }
