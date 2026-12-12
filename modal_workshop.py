@@ -50,22 +50,13 @@ TAILSCALE_EXIT_NODE = os.getenv("H3_TAILSCALE_WORKSHOP_EXIT_NODE", "1").strip().
 )
 LOCAL_WORKSPACE = os.getenv("H3_MODAL_WORKSHOP_LOCAL", "0") == "1"
 
-_BYTECODE_IGNORE = ["**/__pycache__", "**/*.pyc"]
-_LOCAL_FILES = (
-    "gradio_app.py",
-    "h3_models.py",
-    "h3_model_catalog.py",
-    "h3_gpu.py",
-    "h3_workshop.py",
-    "h3_prompt_rewriter.py",
-    "h3_requirements.py",
-    "h3_workshop_requirements.py",
-)
-_LOCAL_DIRS = ("h3_app", "h3_ui", "prompts")
-
 sys.path.insert(0, str(LOCAL if IS_LOCAL else Path(ROOT)))
 
 if IS_LOCAL:
+    from h3_modal_image import PACKAGES, WORKSHOP_FILES, install_tailscale, mount_runtime
+
+    _LOCAL_FILES = WORKSHOP_FILES
+    _LOCAL_DIRS = (*PACKAGES, "prompts")
     missing = [str(LOCAL / name) for name in _LOCAL_FILES if not (LOCAL / name).is_file()]
     missing.extend(str(LOCAL / name) for name in _LOCAL_DIRS if not (LOCAL / name).is_dir())
     if missing:
@@ -79,37 +70,25 @@ image = (
     # ffmpeg/ffprobe: Remake source probing/frame extraction, Storyboard clips/joining, and video posters.
     .apt_install("ffmpeg")
 )
-if TAILSCALE_SECRET_NAME or PERSISTENT_WORKSHOP:
-    tailscale_env = {
-        "H3_MODAL_TAILSCALE_PERSISTENT": "1" if PERSISTENT_WORKSHOP else "0",
-        "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:persistent"),
-        "H3_TAILSCALE_WORKSHOP_HOSTNAME": TAILSCALE_HOSTNAME,
-        "H3_TAILSCALE_WORKSHOP_EXIT_NODE": "1" if TAILSCALE_EXIT_NODE else "0",
-    }
-    if TAILSCALE_SECRET_NAME:
-        tailscale_env["H3_MODAL_TAILSCALE_SECRET"] = TAILSCALE_SECRET_NAME
-    image = image.apt_install("curl", "ca-certificates").run_commands(
-        "curl -fsSL https://tailscale.com/install.sh | sh",
-    ).env(tailscale_env)
 if IS_LOCAL:
     from h3_workshop_requirements import WORKSHOP_MINIMAL_REQUIREMENTS
 
     image = image.uv_pip_install(*WORKSHOP_MINIMAL_REQUIREMENTS)
+    if TAILSCALE_SECRET_NAME or PERSISTENT_WORKSHOP:
+        tailscale_env = {
+            "H3_MODAL_TAILSCALE_PERSISTENT": "1" if PERSISTENT_WORKSHOP else "0",
+            "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:persistent"),
+            "H3_TAILSCALE_WORKSHOP_HOSTNAME": TAILSCALE_HOSTNAME,
+            "H3_TAILSCALE_WORKSHOP_EXIT_NODE": "1" if TAILSCALE_EXIT_NODE else "0",
+        }
+        if TAILSCALE_SECRET_NAME:
+            tailscale_env["H3_MODAL_TAILSCALE_SECRET"] = TAILSCALE_SECRET_NAME
+        image = install_tailscale(image).env(tailscale_env)
     if LOCAL_WORKSPACE:
         image = image.env({"H3_MODAL_WORKSHOP_LOCAL": "1"})
-    for filename in _LOCAL_FILES:
-        image = image.add_local_file(
-            LOCAL / filename,
-            remote_path=(ROOT / filename).as_posix(),
-            copy=False,
-        )
-    for dirname in _LOCAL_DIRS:
-        image = image.add_local_dir(
-            LOCAL / dirname,
-            remote_path=(ROOT / dirname).as_posix(),
-            copy=False,
-            ignore=_BYTECODE_IGNORE,
-        )
+    image = mount_runtime(
+        image, LOCAL, ROOT, ((LOCAL / name, ROOT / name) for name in _LOCAL_FILES), _LOCAL_DIRS,
+    )
 
 volume = modal.Volume.from_name(VOL, create_if_missing=True)
 app = modal.App(APP, image=image)

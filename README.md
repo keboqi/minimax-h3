@@ -381,6 +381,12 @@ By default `modal_h3.py` provisions `RTX-PRO-6000`. Set `H3_MODAL_GPU` to
 `A100-80GB`, `H100`, `H200`, `B200`, or `B300` before `modal deploy` to target another
 supported GPU profile.
 
+Keep `h3_modal_image.py` and `h3_modal_sources.py` beside the deploy scripts.
+The GPU build installs isolated workers before copying ComfyUI build inputs,
+so changing a node pin can reuse those worker layers. It fetches up to four
+nodes at once and retries failed fetches twice at the same commit. UI and
+prompt edits use runtime mounts. Redeploy normally to pick them up.
+
 For fast CPU-only deployment focused on project review, media browsing, and
 backup/transfer without building the GPU image, Playwright, or URL
 downloaders, deploy the standalone minimal Workshop script instead:

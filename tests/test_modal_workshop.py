@@ -80,7 +80,10 @@ class ModalWorkshopDeployTests(unittest.TestCase):
             [("ffmpeg",), ("curl", "ca-certificates")],
         )
         image.uv_pip_install.assert_called_once_with("gradio==6.31.0", "requests>=2.32")
-        image.run_commands.assert_called_once_with("curl -fsSL https://tailscale.com/install.sh | sh")
+        install, verify = image.run_commands.call_args.args
+        self.assertIn("--retry 3", install)
+        self.assertIn("https://tailscale.com/install.sh -o /tmp/h3-tailscale.sh && sh", install)
+        self.assertEqual(verify, "tailscale version")
         image.run_function.assert_not_called()
         self.assertEqual(ns["APP"], "minimax-h3-workshop")
         self.assertEqual(ns["VOL"], "minimax-h3-data")

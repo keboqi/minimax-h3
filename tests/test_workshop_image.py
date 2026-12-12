@@ -50,6 +50,19 @@ class WorkshopImageIsolationTests(unittest.TestCase):
         self.assertEqual(cpu_before.uv_pip_install.call_args.args, ("cpu-package==1",))
         self.assertEqual(cpu_after.uv_pip_install.call_args.args, ("cpu-package==2",))
 
+    def test_isolated_workers_precede_source_copies_and_gpu_build(self):
+        ns, studio, _ = self.recipe(("cpu-package==1",))
+        calls = studio.mock_calls
+        first_copy = next(i for i, call in enumerate(calls) if call[0] == "add_local_file")
+        build = next(i for i, call in enumerate(calls) if call[0] == "run_function")
+        self.assertLess(first_copy, build)
+        commands = [cmd for call in calls[:first_copy] if call[0] == "run_commands" for cmd in call.args]
+        for worker in ("MOSS_PYTHON", "VLLM_OMNI", "COHERE_TRANSCRIBE", "DIARIZATION", "BASALT"):
+            self.assertTrue(any(cmd.endswith("/" + ns[worker + "_READY_MARKER"]) for cmd in commands), worker)
+        for i, call in enumerate(calls):
+            if call[0] in ("add_local_file", "add_local_dir"):
+                self.assertEqual(call.kwargs["copy"], i < build)
+
     def test_remote_build_import_does_not_need_workshop_module(self):
         # The module is deliberately unavailable, as it is in Studio's build image.
         _, _, cpu = self.recipe((), local=False)

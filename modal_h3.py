@@ -21,7 +21,6 @@ LOCAL = Path(__file__).resolve().parent
 ROOT = PurePosixPath("/opt/h3")
 COMFY = ROOT / "ComfyUI"
 UI = ROOT / "gradio_app.py"
-UI_PACKAGE = ROOT / "h3_ui"
 SHARED_MODELS = ROOT / "h3_models.py"
 SHARED_REQUIREMENTS = ROOT / "h3_requirements.py"
 SHARED_SOURCES = ROOT / "h3_sources.py"
@@ -54,6 +53,8 @@ PROMPT_FILES = (
     "prompt_moss_image.txt",
     "prompt_remake.txt",
     "prompt_breeze_script_adapt.txt",
+    "prompt_vidu_s3_avatar.txt",
+    "prompt_vidu_s3_editing.txt",
 )
 ACCEL_DEST = COMFY / "custom_nodes" / "H3Acceleration" / "__init__.py"
 
@@ -273,6 +274,7 @@ _BUILD_LOCAL_MOUNTS = (
     (LOCAL_SHARED_REQUIREMENTS, SHARED_REQUIREMENTS),
     (LOCAL_SHARED_SOURCES, SHARED_SOURCES),
     (LOCAL_NODE_PATCHES, NODE_PATCHES),
+    (LOCAL / "h3_modal_sources.py", ROOT / "h3_modal_sources.py"),
 )
 _RUNTIME_LOCAL_MOUNTS = (
     (LOCAL_UI, UI),
@@ -294,7 +296,10 @@ _BUILD_LOCAL_FILES = tuple(local for local, _ in _BUILD_LOCAL_MOUNTS)
 _RUNTIME_LOCAL_FILES = tuple(local for local, _ in _RUNTIME_LOCAL_MOUNTS)
 _REQUIRED_LOCAL_FILES = _BUILD_LOCAL_FILES + _RUNTIME_LOCAL_FILES + (LOCAL_WORKSHOP_REQUIREMENTS,)
 if IS_LOCAL:
-    missing = [str(path) for path in _REQUIRED_LOCAL_FILES if not path.is_file()]
+    from h3_modal_image import PACKAGES, WORKSHOP_FILES, install_tailscale, mount_runtime
+
+    required = set(_REQUIRED_LOCAL_FILES).union(LOCAL / name for name in WORKSHOP_FILES)
+    missing = sorted(str(path) for path in required if not path.is_file())
     for package in (LOCAL_UI_PACKAGE, LOCAL / "h3_app"):
         if not package.is_dir():
             missing.append(str(package))
@@ -331,145 +336,45 @@ def _run(
     )
 
 
-def _clone(url: str, destination: Path, *, ref: str | None = None) -> None:
-    if ref is None:
-        _run("git", "clone", "--depth", "1", url, destination)
-        return
-
-    _run("git", "init", destination)
-    _run("git", "-C", destination, "remote", "add", "origin", url)
-    _run("git", "-C", destination, "fetch", "--depth", "1", "origin", ref)
-    _run("git", "-C", destination, "checkout", "--detach", "FETCH_HEAD")
-
-
-
-def _print_git_revision(directory: Path) -> None:
-    try:
-        revision = subprocess.check_output(
-            ["git", "-C", str(directory), "rev-parse", "--short=12", "HEAD"],
-            text=True,
-        ).strip()
-        print(
-            f"[modal-h3] node revision {directory.name}: {revision}",
-            flush=True,
-        )
-    except Exception:
-        pass
-
-
 def build(revision: str) -> None:
     """Build-time clone/install step baked into the Modal image."""
+    from h3_modal_sources import checkout, install_nodes
+
     print("[modal-h3] runtime", revision, flush=True)
+    comfy = Path(COMFY)
+    checkout(COMFY_REPO, COMFY_REF, comfy)
+    patch_comfy_realita_streaming(comfy)
 
-    if not Path(SHARED_REQUIREMENTS).is_file():
-        raise RuntimeError(
-            f"Missing shared requirements module: {SHARED_REQUIREMENTS}"
-        )
+    nodes = comfy / "custom_nodes"
+    sources = {
+        "ComfyUI-Drama3": (DRAMA3_REPO, DRAMA3_REF),
+        "minimax-h3-audio-T8": (H3_AUDIO_T8_REPO, H3_AUDIO_T8_REF),
+        "ComfyUI-Breeze-TTS-2": (BREEZE_TTS2_COMFY_REPO, BREEZE_TTS2_COMFY_REF),
+        "ComfyUI-ReCaVSR": (RECAVSR_REPO, RECAVSR_REF),
+        "ComfyUI-Nemotron-Image": (NEMOTRON_IMAGE_REPO, NEMOTRON_IMAGE_REF),
+        "kandinsky6-sr": (KANDINSKY_VSR_REPO, KANDINSKY_VSR_REF),
+        "ComfyUI-CodecOPSD": (CODECOPSD_REPO, CODECOPSD_REF),
+        "ComfyUI_sol-attn_Blackwell": (SOL_REPO, SOL_REF),
+        "ComfyUI-PlagueKind-Nodes": (SLA_REPO, SLA_REF),
+        "Veda-on-ComfyUI": (VEDA_REPO, VEDA_REF),
+        "ComfyUI-H3-FaceRefine": (FACE_REFINE_REPO, FACE_REFINE_REF),
+        "ComfyUI-Spectrum-MiniMax-H3": (SPECTRUM_REPO, SPECTRUM_REF),
+        "ComfyUI-Spectrum-Qwen-Proper": (SPECTRUM_QWEN_REPO, SPECTRUM_QWEN_REF),
+        "ComfyUI-Qwen3.5-H3": (QWEN35_H3_REPO, QWEN35_H3_REF),
+        "ComfyUI-Spectrum-MOSS": (SPECTRUM_MOSS_REPO, SPECTRUM_MOSS_REF),
+        "ComfyUI-H3VAE_TRT": (TRT_VAE_NODE_REPO, TRT_VAE_NODE_REF),
+        "ComfyUI-MiniMax-H3-Turbo": (LARRY_TURBO_REPO, LARRY_TURBO_REF),
+        "ComfyUI-LTXVideo": (LTXVIDEO_REPO, LTXVIDEO_REF),
+        "ComfyUI-KJNodes": (KJNODES_REPO, KJNODES_REF),
+        "comfyui_controlnet_aux": (CONTROLNET_AUX_REPO, CONTROLNET_AUX_REF),
+        "ComfyUI-Video-Depth-Anything": (VIDEO_DEPTH_REPO, VIDEO_DEPTH_REF),
+    }
+    install_nodes(nodes, sources, subtree_only={"kandinsky6-sr", "ComfyUI-CodecOPSD"})
+    patch_qwen_spectrum_node(nodes / "ComfyUI-Spectrum-Qwen-Proper")
+    patch_trt_vae_node(nodes / "ComfyUI-H3VAE_TRT")
+    patch_larry_turbo_node(nodes / "ComfyUI-MiniMax-H3-Turbo")
 
-    _clone(COMFY_REPO, Path(COMFY), ref=COMFY_REF)
-    _print_git_revision(Path(COMFY))
-    patch_comfy_realita_streaming(Path(COMFY))
-
-    audio_t8_dir = Path(COMFY) / "custom_nodes" / "minimax-h3-audio-T8"
-    drama3_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-Drama3"
-    _clone(DRAMA3_REPO, drama3_dir, ref=DRAMA3_REF)
-    _print_git_revision(drama3_dir)
-    _clone(H3_AUDIO_T8_REPO, audio_t8_dir, ref=H3_AUDIO_T8_REF)
-    _print_git_revision(audio_t8_dir)
-
-    breeze_tts2_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-Breeze-TTS-2"
-    _clone(BREEZE_TTS2_COMFY_REPO, breeze_tts2_dir, ref=BREEZE_TTS2_COMFY_REF)
-    _print_git_revision(breeze_tts2_dir)
-
-    recavsr_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-ReCaVSR"
-    _clone(RECAVSR_REPO, recavsr_dir, ref=RECAVSR_REF)
-    _print_git_revision(recavsr_dir)
-
-    nemotron_image_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-Nemotron-Image"
-    _clone(NEMOTRON_IMAGE_REPO, nemotron_image_dir, ref=NEMOTRON_IMAGE_REF)
-    _print_git_revision(nemotron_image_dir)
-
-    kandinsky_vsr_src = Path(ROOT) / "kandinsky-video-sr-src"
-    _clone(KANDINSKY_VSR_REPO, kandinsky_vsr_src, ref=KANDINSKY_VSR_REF)
-    _print_git_revision(kandinsky_vsr_src)
-    kandinsky_vsr_dir = Path(COMFY) / "custom_nodes" / "kandinsky6-sr"
-    if kandinsky_vsr_dir.exists():
-        shutil.rmtree(kandinsky_vsr_dir)
-    shutil.copytree(kandinsky_vsr_src / "comfyui", kandinsky_vsr_dir)
-    shutil.rmtree(kandinsky_vsr_src, ignore_errors=True)
-
-    codecopsd_src = Path(ROOT) / "codecopsd-src"
-    _clone(CODECOPSD_REPO, codecopsd_src, ref=CODECOPSD_REF)
-    _print_git_revision(codecopsd_src)
-    codecopsd_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-CodecOPSD"
-    if codecopsd_dir.exists():
-        shutil.rmtree(codecopsd_dir)
-    shutil.copytree(codecopsd_src / "comfyui", codecopsd_dir)
-    shutil.rmtree(codecopsd_src, ignore_errors=True)
-
-    sol_dir = Path(COMFY) / "custom_nodes" / "ComfyUI_sol-attn_Blackwell"
-    _clone(SOL_REPO, sol_dir, ref=SOL_REF)
-    _print_git_revision(sol_dir)
-
-    sla_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-PlagueKind-Nodes"
-    _clone(SLA_REPO, sla_dir, ref=SLA_REF)
-    _print_git_revision(sla_dir)
-
-    veda_dir = Path(COMFY) / "custom_nodes" / "Veda-on-ComfyUI"
-    _clone(VEDA_REPO, veda_dir, ref=VEDA_REF)
-    _print_git_revision(veda_dir)
-
-    face_refine_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-H3-FaceRefine"
-    _clone(FACE_REFINE_REPO, face_refine_dir, ref=FACE_REFINE_REF)
-    _print_git_revision(face_refine_dir)
-
-    spectrum_dir = (
-        Path(COMFY) / "custom_nodes" / "ComfyUI-Spectrum-MiniMax-H3"
-    )
-    _clone(SPECTRUM_REPO, spectrum_dir, ref=SPECTRUM_REF)
-    _print_git_revision(spectrum_dir)
-
-    spectrum_qwen_dir = (
-        Path(COMFY) / "custom_nodes" / "ComfyUI-Spectrum-Qwen-Proper"
-    )
-    _clone(SPECTRUM_QWEN_REPO, spectrum_qwen_dir, ref=SPECTRUM_QWEN_REF)
-    patch_qwen_spectrum_node(spectrum_qwen_dir)
-    _print_git_revision(spectrum_qwen_dir)
-
-    _clone(QWEN35_H3_REPO, Path(COMFY) / "custom_nodes" / "ComfyUI-Qwen3.5-H3", ref=QWEN35_H3_REF)
-
-    spectrum_moss_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-Spectrum-MOSS"
-    _clone(SPECTRUM_MOSS_REPO, spectrum_moss_dir, ref=SPECTRUM_MOSS_REF)
-    _print_git_revision(spectrum_moss_dir)
-
-    trt_vae_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-H3VAE_TRT"
-    _clone(TRT_VAE_NODE_REPO, trt_vae_dir, ref=TRT_VAE_NODE_REF)
-    patch_trt_vae_node(trt_vae_dir)
-    _print_git_revision(trt_vae_dir)
-
-    larry_turbo_dir = (
-        Path(COMFY) / "custom_nodes" / "ComfyUI-MiniMax-H3-Turbo"
-    )
-    _clone(LARRY_TURBO_REPO, larry_turbo_dir, ref=LARRY_TURBO_REF)
-    patch_larry_turbo_node(larry_turbo_dir)
-    _print_git_revision(larry_turbo_dir)
-
-    official_nodes = (
-        (LTXVIDEO_REPO, LTXVIDEO_REF, "ComfyUI-LTXVideo"),
-        (KJNODES_REPO, KJNODES_REF, "ComfyUI-KJNodes"),
-        (CONTROLNET_AUX_REPO, CONTROLNET_AUX_REF, "comfyui_controlnet_aux"),
-        (VIDEO_DEPTH_REPO, VIDEO_DEPTH_REF, "ComfyUI-Video-Depth-Anything"),
-    )
-    installed_nodes: dict[str, Path] = {}
-    for repo, ref, directory_name in official_nodes:
-        destination = Path(COMFY) / "custom_nodes" / directory_name
-        _clone(repo, destination, ref=ref)
-        _print_git_revision(destination)
-        installed_nodes[directory_name] = destination
-
-    workflow_source = (
-        installed_nodes["ComfyUI-LTXVideo"] / "example_workflows" / "2.5"
-    )
+    workflow_source = nodes / "ComfyUI-LTXVideo" / "example_workflows" / "2.5"
     workflow_destination = (
         Path(COMFY) / "user" / "default" / "workflows" / "LTX 2.5"
     )
@@ -652,20 +557,14 @@ def build(revision: str) -> None:
             flush=True,
         )
 
-    custom_requirements = [
-        kandinsky_vsr_dir / "requirements.txt",
-        codecopsd_dir / "requirements.txt",
-        sol_dir / "requirements.txt",
-        sla_dir / "requirements.txt",
-        veda_dir / "requirements.txt",
-        spectrum_dir / "requirements.txt",
-        larry_turbo_dir / "requirements.txt",
-    ]
-    custom_requirements.extend(
-        directory / "requirements.txt"
-        for directory in installed_nodes.values()
-    )
-    for requirements in custom_requirements:
+    # Only these nodes install requirements. Preserve the tested resolution order.
+    for name in (
+        "kandinsky6-sr", "ComfyUI-CodecOPSD", "ComfyUI_sol-attn_Blackwell",
+        "ComfyUI-PlagueKind-Nodes", "Veda-on-ComfyUI", "ComfyUI-Spectrum-MiniMax-H3",
+        "ComfyUI-MiniMax-H3-Turbo", "ComfyUI-LTXVideo", "ComfyUI-KJNodes",
+        "comfyui_controlnet_aux", "ComfyUI-Video-Depth-Anything",
+    ):
+        requirements = nodes / name / "requirements.txt"
         if not requirements.is_file():
             continue
         filtered, skipped = filter_pinned_requirements(
@@ -908,49 +807,6 @@ image = image.run_commands(
     f"{(VIDU_S3_VENV / VIDU_S3_READY_MARKER).as_posix()}",
 )
 
-if IS_LOCAL:
-    for local_path, remote_path in _BUILD_LOCAL_MOUNTS:
-        image = image.add_local_file(
-            local_path,
-            remote_path=remote_path.as_posix(),
-            copy=True,
-        )
-
-image = image.env({"H3_MODAL_GPU": GPU, "H3_GPU_PROFILE": GPU_PROFILES[GPU]}).run_function(
-    build,
-    timeout=7200,
-    kwargs={"revision": REVISION},
-)
-
-# Dub & Translate enables Desert Ant Align timestamp refinement by default.
-# Ubuntu 24.04's Node package is too old for its native SDK (Node >=22).
-# Keep this after the expensive Python layers so adding it reuses those builds.
-image = (
-    image.run_commands(
-        "curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/h3-nodesource-setup.sh",
-        "bash /tmp/h3-nodesource-setup.sh",
-        "grep -rq nodesource /etc/apt/sources.list.d/",
-    )
-    .apt_install("nodejs")
-    .run_commands(
-        "node -e \"if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1)\"",
-        "npm --version",
-        "rm /tmp/h3-nodesource-setup.sh",
-    )
-    # Soundstage burns subtitles into its videos; Noto CJK covers Chinese, Japanese and Korean
-    # (and Latin). After the expensive layers, so adding it reuses those builds.
-    .apt_install("fonts-noto-cjk", "fontconfig")
-    .uv_pip_install(PLAYWRIGHT_REQUIREMENT)
-    .env({"PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright"})
-    .run_commands("python -m playwright install --with-deps --only-shell chromium")
-    # MediaPipe FaceMesh for lip-sync mouth-motion (MAR) backup and landmark lip/jaw masks.
-    # Installed with --no-deps so pinned numpy/opencv/protobuf constraints stay untouched.
-    .run_commands(
-        "uv pip install --system --no-deps mediapipe==0.10.21",
-        "uv pip install --system flatbuffers absl-py attrs",
-    )
-)
-
 # Keep MOSS Python's Transformers environment in its own layer so the first short
 # clip in a fresh container only needs the model checkpoint from the volume.
 image = image.run_commands(
@@ -973,7 +829,7 @@ image = image.run_commands(
     (
         f"rm -rf {shlex.quote(BASALT_DIR.as_posix())} /tmp/h3-basalt-extract "
         f"&& mkdir -p {shlex.quote(BASALT_DIR.as_posix())} /tmp/h3-basalt-extract "
-        f"&& curl -fsSL {shlex.quote(_BASALT_ARCHIVE_URL)} -o /tmp/h3-basalt.tar.gz "
+        f"&& curl -fsSL --retry 3 --connect-timeout 20 {shlex.quote(_BASALT_ARCHIVE_URL)} -o /tmp/h3-basalt.tar.gz "
         f"&& tar -xzf /tmp/h3-basalt.tar.gz -C /tmp/h3-basalt-extract "
         f"&& python -c \"import pathlib, shutil; "
         f"src = pathlib.Path('/tmp/h3-basalt-extract'); "
@@ -1001,46 +857,62 @@ image = image.run_commands(
     f"echo {diarization_fingerprint()} > {(DIARIZATION_VENV / DIARIZATION_READY_MARKER).as_posix()}",
 )
 
-# Local bytecode is rewritten by every test run or import. Mounting it changes the
-# function's content hash, which makes Modal discard memory snapshots on each deploy.
-_BYTECODE_IGNORE = ["**/__pycache__", "**/*.pyc"]
-
-def with_project_tailscale(image, *, secret_env="H3_MODAL_TAILSCALE_SECRET", secret_name=None):
-    if secret_name is None:
-        secret_name = TAILSCALE_SECRET_NAME if secret_env == "H3_MODAL_TAILSCALE_SECRET" else os.getenv(secret_env, "").strip()
-    if secret_name:
-        return image.apt_install("curl", "ca-certificates").run_commands(
-            "curl -fsSL https://tailscale.com/install.sh | sh",
-        ).env({
-            secret_env: secret_name,
-            "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:persistent"),
-        })
-    return image
-
-
-image = with_project_tailscale(image)
+# Keep source pins and GPU selection downstream of all isolated workers.
 if IS_LOCAL:
-    # Runtime-only changes are mounted when containers start. Keeping these
-    # after all build steps prevents normal code iteration from rebuilding
-    # ComfyUI and its dependency stack.
-    for local_path, remote_path in _RUNTIME_LOCAL_MOUNTS:
+    for local_path, remote_path in _BUILD_LOCAL_MOUNTS:
         image = image.add_local_file(
             local_path,
             remote_path=remote_path.as_posix(),
-            copy=False,
+            copy=True,
         )
-    image = image.add_local_dir(
-        LOCAL_UI_PACKAGE,
-        remote_path=UI_PACKAGE.as_posix(),
-        copy=False,
-        ignore=_BYTECODE_IGNORE,
+
+image = image.env({"H3_MODAL_GPU": GPU, "H3_GPU_PROFILE": GPU_PROFILES[GPU]}).run_function(
+    build,
+    timeout=7200,
+    kwargs={"revision": REVISION},
+)
+
+# Dub & Translate enables Desert Ant Align timestamp refinement by default.
+# Ubuntu 24.04's Node package is too old for its native SDK (Node >=22).
+# Keep this after the expensive Python layers so adding it reuses those builds.
+image = (
+    image.run_commands(
+        "curl -fsSL --retry 3 --connect-timeout 20 https://deb.nodesource.com/setup_22.x -o /tmp/h3-nodesource-setup.sh",
+        "bash /tmp/h3-nodesource-setup.sh",
+        "grep -rq nodesource /etc/apt/sources.list.d/",
     )
-    image = image.add_local_dir(
-        LOCAL / "h3_app",
-        remote_path=(ROOT / "h3_app").as_posix(),
-        copy=False,
-        ignore=_BYTECODE_IGNORE,
+    .apt_install("nodejs")
+    .run_commands(
+        "node -e \"if (Number(process.versions.node.split('.')[0]) < 22) process.exit(1)\"",
+        "npm --version",
+        "rm /tmp/h3-nodesource-setup.sh",
     )
+    # Soundstage burns subtitles into its videos; Noto CJK covers Chinese, Japanese and Korean
+    # (and Latin). After the expensive layers, so adding it reuses those builds.
+    .apt_install("fonts-noto-cjk", "fontconfig")
+    .uv_pip_install(PLAYWRIGHT_REQUIREMENT)
+    .env({"PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright"})
+    .run_commands("python -m playwright install --with-deps --only-shell chromium")
+    # MediaPipe FaceMesh for lip-sync mouth-motion (MAR) backup and landmark lip/jaw masks.
+    # Installed with --no-deps so pinned numpy/opencv/protobuf constraints stay untouched.
+    .run_commands(
+        "uv pip install --system --no-deps mediapipe==0.10.21",
+        "uv pip install --system flatbuffers absl-py attrs",
+    )
+)
+
+def with_project_tailscale(image, secret_name, secret_env="H3_MODAL_TAILSCALE_SECRET"):
+    if not secret_name:
+        return image
+    return install_tailscale(image).env({
+        secret_env: secret_name,
+        "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:persistent"),
+    })
+
+
+if IS_LOCAL:
+    image = with_project_tailscale(image, TAILSCALE_SECRET_NAME)
+    image = mount_runtime(image, LOCAL, ROOT, _RUNTIME_LOCAL_MOUNTS, PACKAGES)
 
 volume = modal.Volume.from_name(VOL, create_if_missing=True)
 app = modal.App(APP, image=image)
@@ -1062,9 +934,6 @@ console_image = (
 workshop_secrets = deployment_secrets
 if WORKSHOP_TAILSCALE_SECRET_NAME:
     workshop_secrets = [hf_secret, modal.Secret.from_name(WORKSHOP_TAILSCALE_SECRET_NAME)]
-    console_image = with_project_tailscale(console_image, secret_env="H3_MODAL_WORKSHOP_TAILSCALE_SECRET")
-else:
-    console_image = with_project_tailscale(console_image)
 if IS_LOCAL:
     # Image recipes are resolved by the local deploy process. The GPU build's
     # remote module import must not need this CPU-only dependency module.
@@ -1073,27 +942,20 @@ if IS_LOCAL:
     console_image = console_image.uv_pip_install(*WORKSHOP_REQUIREMENTS).run_commands(
         "python -m playwright install --with-deps --only-shell chromium",
     )
-    # Modal imports this deployment module in each image, so the lightweight
-    # build-configuration modules must also be available in the CPU container.
-    for filename in (
-        "gradio_app.py", "h3_models.py", "h3_model_catalog.py", "h3_gpu.py", "h3_workshop.py", "h3_sources.py", "h3_prompt_rewriter.py",
-        "h3_requirements.py", "h3_workshop_requirements.py", "h3_node_patches.py", "prompts/prompt.txt",
-    ):
-        console_image = console_image.add_local_file(
-            LOCAL / filename, remote_path=(ROOT / filename).as_posix(), copy=False,
+    if WORKSHOP_TAILSCALE_SECRET_NAME:
+        console_image = with_project_tailscale(
+            console_image, WORKSHOP_TAILSCALE_SECRET_NAME, "H3_MODAL_WORKSHOP_TAILSCALE_SECRET",
         )
-    for name in PROMPT_FILES:
-        if name != "prompt.txt":
-            console_image = console_image.add_local_file(
-                LOCAL_PROMPTS / name, remote_path=(PROMPTS / name).as_posix(), copy=False,
-            )
-    # Repository snapshots reuse the runtime's own downloaders and layouts, and
-    # the media library reuses the main application's controller and views.
-    for package in ("h3_app", "h3_ui"):
-        console_image = console_image.add_local_dir(
-            LOCAL / package, remote_path=(ROOT / package).as_posix(),
-            copy=False, ignore=_BYTECODE_IGNORE,
-        )
+    else:
+        console_image = with_project_tailscale(console_image, TAILSCALE_SECRET_NAME)
+    # This CPU image also imports the main deploy module's build configuration.
+    console_files = (
+        *WORKSHOP_FILES, "h3_sources.py", "h3_node_patches.py",
+        *(f"prompts/{name}" for name in PROMPT_FILES),
+    )
+    console_image = mount_runtime(
+        console_image, LOCAL, ROOT, ((LOCAL / name, ROOT / name) for name in console_files), PACKAGES,
+    )
 
 
 def layout() -> None:
