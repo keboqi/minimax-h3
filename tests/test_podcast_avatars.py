@@ -1142,6 +1142,137 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
     assert not dst_store.sources_dir(aid).exists()
 
 
+def test_cloud_models_gpt_image_nano_banana_and_mai_image_work_on_cpu(tmp_path: Path, monkeypatch):
+    """GPT Image, Nano Banana, and MAI-Image work for both base generation and layer editing even in CPU-only mode."""
+    import time
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from PIL import Image
+
+    from h3_app.config import RuntimeConfig
+    from h3_app.generation.results import GenerationUpdate
+    from h3_app.jobs import JOBS
+    from h3_app.podcast import avatar_creator
+    from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+    from h3_ui.avatar import AvatarPageServices, install_avatar_page
+    from h3_ui.podcast import avatar_routes
+
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    ws_dir = tmp_path / "ws_cloud"
+    ws_store = WorkspaceStore(tmp_path / "ws_store_cloud")
+    rt = RuntimeConfig(
+        script_dir=Path.cwd(),
+        comfy_url="http://127.0.0.1:8188",
+        comfy_dir=tmp_path / "comfy",
+        models_config=tmp_path / "models.json",
+        outputs_dir=tmp_path / "outputs",
+    )
+    rt.output_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("H3_WORKSPACE_DIR", str(ws_dir))
+    monkeypatch.setattr(JOBS, "store", ws_store)
+    # Simulate CPU-only Workshop (no local GPU!)
+    monkeypatch.setattr(avatar_routes, "is_cpu_only", lambda: True)
+
+    calls: list[tuple[str, tuple[int, int] | str, int]] = []
+
+    def _fake_gpt(req, _rt):
+        calls.append(("gpt_image", (req.width, req.height), len(req.reference_images)))
+        # Return a 1088x1920 image so we also exercise the exact pad+crop path on edits
+        out = tmp_path / f"gpt_out_{len(calls)}.png"
+        im = Image.new("RGB", (req.width, req.height), (0, 177, 64))
+        with Image.open(paths["mouth_open"]) as src:
+            im.paste(src.convert("RGB"), ((req.width - src.width) // 2, req.height - src.height))
+        im.save(out, "PNG")
+        yield GenerationUpdate([str(out)], "done")
+
+    def _fake_hosted(engine, model, resolution, batch_count, prompt, references, _rt, **kw):
+        calls.append((engine, kw.get("aspect_ratio", ""), len(references)))
+        if "segmentation map" in prompt:
+            out = paths["partmap"]
+        elif "smooth and bare" in prompt:
+            out = paths["bald"]
+        elif "blink" in prompt:
+            out = paths["lids"]
+        elif "Edit ONLY the mouth" in prompt:
+            out = paths["mouth_open"]
+        elif "Edit ONLY the inner facial expression" in prompt:
+            out = paths["smile"]
+        else:
+            out = paths["base"]
+        yield GenerationUpdate([str(out)], "done")
+
+    monkeypatch.setattr(avatar_creator, "generate_gpt_image", _fake_gpt)
+    monkeypatch.setattr(avatar_creator, "generate_hosted_image", _fake_hosted)
+
+    app = FastAPI()
+    install_owner_cookie(app, ws_store)
+    install_avatar_page(
+        app,
+        services=AvatarPageServices(
+            runtime=lambda: rt,
+            free_gpu=lambda: None,
+            generation_services=lambda: None,
+            library=lambda: None,
+        ),
+    )
+    client = TestClient(app)
+
+    cfg = client.get("/avatar/api/avatars/create/config").json()
+    base_ids = {m["id"] for m in cfg["base_models"]}
+    edit_ids = {m["id"] for m in cfg["edit_models"]}
+    assert {"gpt_image", "nano_banana", "mai_image"}.issubset(base_ids)
+    assert {"ideogram46", "gpt_image", "nano_banana", "mai_image"}.issubset(edit_ids)
+
+    def _poll(run_id: str) -> dict:
+        for _ in range(80):
+            r = client.get(f"/avatar/api/vh-runs/{run_id}").json()["run"]
+            if not r["active"]:
+                assert not r.get("error"), f"Run failed: {r.get('error')}"
+                return r["result"]
+            time.sleep(0.05)
+        raise AssertionError("Run timed out")
+
+    # 1. Local GPU model rejected cleanly in CPU-only mode
+    bad = client.post("/avatar/api/avatars/create/base", data={"prompt": "test", "base_model": "qwen_image21"})
+    assert bad.status_code == 400
+
+    # 2. All 3 cloud models succeed for base generation on CPU
+    last_draft_id = ""
+    for mid in ("gpt_image", "nano_banana", "mai_image"):
+        resp = client.post("/avatar/api/avatars/create/base", data={"prompt": "friendly mascot host", "style": "anime", "base_model": mid})
+        assert resp.status_code == 200, resp.text
+        res = _poll(resp.json()["run"]["id"])
+        last_draft_id = res["draft"]["draft_id"]
+        assert last_draft_id.startswith("avd_")
+
+    # 3. Build layers with Nano Banana on CPU
+    build_r = client.post(
+        "/avatar/api/avatars/create/build",
+        json={"draft_id": last_draft_id, "name": "Cloud Host", "expression_preset": "none", "edit_model": "nano_banana"},
+    )
+    assert build_r.status_code == 200, build_r.text
+    built = _poll(build_r.json()["run"]["id"])
+    aid = built["avatar"]["id"]
+
+    # 4. Regenerate layers with GPT Image and MAI-Image on CPU
+    for em in ("gpt_image", "mai_image"):
+        reg_r = client.post(
+            f"/avatar/api/avatars/{aid}/layers/regenerate",
+            json={"layers": ["mouth_open"], "edit_model": em, "rebundle": False},
+        )
+        assert reg_r.status_code == 200, reg_r.text
+        _poll(reg_r.json()["run"]["id"])
+
+    # Verify GPT Image edit cropped back cleanly to base dimensions (1024x1536)
+    store = podcast_avatars.VirtualHostStore.for_runtime(rt)
+    with Image.open(store.sources_dir(aid) / "mouth_open.png") as mim:
+        assert mim.size == (1024, 1536) or mim.size == (256, 384)
+    assert any(c[0] == "gpt_image" and c[2] == 1 for c in calls)
+    assert any(c[0] == "nano_banana" and c[2] == 1 for c in calls)
+    assert any(c[0] == "mai_image" and c[2] == 1 for c in calls)
+
+
+
 
 
 

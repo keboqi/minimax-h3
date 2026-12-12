@@ -6,6 +6,7 @@ polling; they do not survive server restarts or coordinate separate processes.
 from __future__ import annotations
 from dataclasses import dataclass, field
 import functools
+import inspect
 from threading import Event, RLock, Thread
 import time
 from typing import Any, Callable
@@ -107,6 +108,15 @@ class Runs:
 
 def guarded(endpoint):
     """Every refusal reaches the page as ``{"error": message}``."""
+    if inspect.iscoroutinefunction(endpoint):
+        @functools.wraps(endpoint)
+        async def async_run(*args, **kwargs):
+            try:
+                return await endpoint(*args, **kwargs)
+            except (H3Error, ValueError, TypeError, KeyError) as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+
+        return async_run
 
     @functools.wraps(endpoint)
     def run(*args, **kwargs):

@@ -3989,26 +3989,42 @@
     if ($("av-create-status")) $("av-create-status").textContent = "Base ready ✓";
   };
 
+  let avatarCreateConfig = null;
+  const isAvatarModelUsable = (modelId, listKey = "base_models") => {
+    const canGpu = Boolean(state.boot?.gpu);
+    const list = avatarCreateConfig?.[listKey];
+    if (Array.isArray(list)) {
+      const hit = list.find((m) => m.id === modelId);
+      if (hit) return hit.requires_gpu ? canGpu : Boolean(hit.available);
+    }
+    if (modelId === "gpt_image" || modelId === "nano_banana" || modelId === "mai_image") return true;
+    return canGpu;
+  };
+
   const syncAvatarCreatorButtons = (statusOverride = null) => {
     const canGpu = Boolean(state.boot?.gpu);
+    const baseModelId = $("av-create-model")?.value || "qwen_image21";
+    const editModelId = $("av-create-edit-model")?.value || "ideogram46";
+    const canBase = isAvatarModelUsable(baseModelId, "base_models");
+    const canEdit = isAvatarModelUsable(editModelId, "edit_models");
     const busy = Boolean(avatarCreatorBusy);
-    if ($("av-create-cpu-note")) $("av-create-cpu-note").hidden = canGpu;
+    if ($("av-create-cpu-note")) $("av-create-cpu-note").hidden = canGpu || (canBase && canEdit);
     const baseBtn = $("btn-av-create-base");
     if (baseBtn) {
-      baseBtn.disabled = !canGpu || busy;
+      baseBtn.disabled = !canBase || busy;
       baseBtn.textContent = avatarCreatorBusy === "base"
         ? "Generating Base Portrait…"
         : (avatarCreatorDraft ? "1. Regenerate Base Portrait" : "1. Generate Base Portrait");
     }
     const buildBtn = $("btn-av-create-build");
     if (buildBtn) {
-      buildBtn.disabled = !canGpu || busy || !avatarCreatorDraft;
+      buildBtn.disabled = !canEdit || busy || !avatarCreatorDraft;
       buildBtn.textContent = avatarCreatorBusy === "build"
         ? "Auto-Generating Layers & Packing…"
         : "2. Auto-Generate Layers & Pack .bcpuppet";
     }
     for (const id of [
-      "av-create-model", "av-create-style", "av-create-custom-style", "av-create-custom-aspect",
+      "av-create-model", "av-create-edit-model", "av-create-style", "av-create-custom-style", "av-create-custom-aspect",
       "av-create-expr", "av-create-prompt", "av-create-ref", "av-create-upload-base", "av-create-name",
       "btn-av-copy-prompt", "btn-av-copy-prompt-import", "btn-av-create-media-refresh",
     ]) {
@@ -4155,6 +4171,8 @@
     if (modal) modal.hidden = true;
   };
   $("av-create-style")?.addEventListener("change", () => syncAvatarCreatorButtons());
+  $("av-create-model")?.addEventListener("change", () => syncAvatarCreatorButtons());
+  $("av-create-edit-model")?.addEventListener("change", () => syncAvatarCreatorButtons());
   $("av-create-source-seg")?.addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-src]");
     if (!btn || avatarCreatorBusy) return;
@@ -4295,6 +4313,7 @@
     }
     const name = ($("av-create-name")?.value || state.project.speakers[state.hostSlot]?.name || "AI Host").trim();
     const expr = $("av-create-expr")?.value || "standard";
+    const editModel = $("av-create-edit-model")?.value || "ideogram46";
     avatarCreatorBusy = "build";
     syncAvatarCreatorButtons("Starting layer edits…");
     try {
@@ -4302,6 +4321,7 @@
         draft_id: avatarCreatorDraft.draft_id,
         name,
         expression_preset: expr,
+        edit_model: editModel,
         project_id: state.project.project_id,
         role: state.hostSlot,
       });
@@ -5239,6 +5259,7 @@
       }
     }).catch(() => {});
     api.request("GET", "/avatars/create/config").then((cfg) => {
+      avatarCreateConfig = cfg || null;
       if (cfg?.base_system_prompt && $("av-create-sysprompt")) {
         $("av-create-sysprompt").textContent = cfg.base_system_prompt;
       }
@@ -5247,12 +5268,18 @@
           h("option", { value: m.id, selected: m.id === cfg.default_base_model, text: m.label }),
         ));
       }
+      if (Array.isArray(cfg?.edit_models) && $("av-create-edit-model")) {
+        $("av-create-edit-model").replaceChildren(...cfg.edit_models.map((m) =>
+          h("option", { value: m.id, selected: m.id === cfg.default_edit_model, text: m.label }),
+        ));
+      }
       if (Array.isArray(cfg?.styles) && $("av-create-style")) {
         const curStyle = $("av-create-style").value || "anime";
         $("av-create-style").replaceChildren(...cfg.styles.map((s) =>
           h("option", { value: s.id, selected: s.id === curStyle, text: s.label }),
         ));
       }
+      syncAvatarCreatorButtons();
     }).catch(() => {});
 
     const musicModelSel = $("music-gen-model");

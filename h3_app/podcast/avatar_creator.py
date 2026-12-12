@@ -19,6 +19,8 @@ from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.generation.fibo2 import generate_fibo2
 from h3_app.generation.flux3 import generate_flux3
+from h3_app.generation.gpt_image import GptImageRequest, generate_gpt_image
+from h3_app.generation.hosted_image import generate_hosted_image
 from h3_app.generation.ideogram46 import generate_ideogram46
 from h3_app.generation.moss_image import generate_moss_image
 from h3_app.generation.qwen import generate_qwen_image21
@@ -29,6 +31,8 @@ from h3_app.generation.requests import (
     MossImageRequest,
     QwenImage21Request,
 )
+from h3_app.gpt_image import DEFAULT_GPT_IMAGE_MODEL, GPT_IMAGE_QUALITY, gpt_image_credentials
+from h3_app.hosted_image import HOSTED_IMAGE_PROVIDERS, MAI_IMAGE, NANO_BANANA, hosted_image_endpoint
 from h3_app.podcast import avatars as podcast_avatars
 from h3_app.podcast import haru_serving
 from h3_app.podcast.schema import atomic_write_json
@@ -36,32 +40,93 @@ from h3_models import QWEN_IMAGE21_MODEL_CHOICES, QWEN_IMAGE21_TEXT_ENCODER_CHOI
 
 BASE_IMAGE_MODELS: dict[str, dict[str, Any]] = {
     "qwen_image21": {
-        "label": "Qwen Image 2.1 (T2I & I2I · Anime/Chibi)",
+        "label": "Qwen Image 2.1 (GPU · T2I & I2I)",
         "family": "qwen_image21",
         "supports_i2i": True,
+        "requires_gpu": True,
     },
     "flux3": {
-        "label": "FLUX 3 Klein (T2I & I2I)",
+        "label": "FLUX 3 Klein (GPU · T2I & I2I)",
         "family": "flux3",
         "supports_i2i": True,
+        "requires_gpu": True,
     },
     "ideogram46": {
-        "label": "Ideogram 4.6 Dev (T2I & I2I)",
+        "label": "Ideogram 4.6 Dev (GPU · T2I & I2I)",
         "family": "ideogram4",
         "supports_i2i": True,
+        "requires_gpu": True,
     },
     "fibo2": {
-        "label": "Fibo 2.0 (T2I & I2I)",
+        "label": "Fibo 2.0 (GPU · T2I & I2I)",
         "family": "fibo2",
         "supports_i2i": True,
+        "requires_gpu": True,
     },
     "moss_image": {
-        "label": "MOSS-Image (T2I only)",
+        "label": "MOSS-Image (GPU · T2I only)",
         "family": "moss_image",
         "supports_i2i": False,
+        "requires_gpu": True,
+    },
+    "gpt_image": {
+        "label": "GPT Image (API · T2I & I2I)",
+        "family": "gpt_image",
+        "supports_i2i": True,
+        "requires_gpu": False,
+    },
+    "nano_banana": {
+        "label": "Nano Banana (Gemini API · T2I & I2I)",
+        "family": "nano_banana",
+        "supports_i2i": True,
+        "requires_gpu": False,
+    },
+    "mai_image": {
+        "label": "MAI-Image (API · T2I & I2I)",
+        "family": "mai_image",
+        "supports_i2i": True,
+        "requires_gpu": False,
     },
 }
 DEFAULT_BASE_IMAGE_MODEL = "qwen_image21"
+
+EDIT_IMAGE_MODELS: dict[str, dict[str, Any]] = {
+    "ideogram46": {
+        "label": "Ideogram 4.6 Dev (GPU · Snapback)",
+        "family": "ideogram4",
+        "requires_gpu": True,
+    },
+    "nano_banana": {
+        "label": "Nano Banana (Gemini API)",
+        "family": "nano_banana",
+        "requires_gpu": False,
+    },
+    "gpt_image": {
+        "label": "GPT Image (API)",
+        "family": "gpt_image",
+        "requires_gpu": False,
+    },
+    "mai_image": {
+        "label": "MAI-Image (API)",
+        "family": "mai_image",
+        "requires_gpu": False,
+    },
+}
+DEFAULT_EDIT_IMAGE_MODEL = "ideogram46"
+
+
+def image_model_available(model_key: str, *, gpu_available: bool) -> bool:
+    """Return True if a base or edit image model can run in the current runtime."""
+    spec = BASE_IMAGE_MODELS.get(model_key) or EDIT_IMAGE_MODELS.get(model_key)
+    if not spec:
+        return False
+    if spec.get("requires_gpu", True):
+        return bool(gpu_available)
+    if model_key == "gpt_image":
+        return bool(gpt_image_credentials().endpoints())
+    if model_key in (NANO_BANANA, MAI_IMAGE):
+        return hosted_image_endpoint(model_key) is not None
+    return False
 
 AVATAR_STYLES: dict[str, dict[str, Any]] = {
     "anime": {
@@ -420,6 +485,83 @@ def _stage_reference_images(reference_images: tuple[str, ...], runtime: RuntimeC
     return staged_names, staged_files
 
 
+def _run_cloud_image_model(
+    *,
+    model_key: str,
+    prompt: str,
+    width: int,
+    height: int,
+    reference_images: tuple[str, ...],
+    runtime: RuntimeConfig,
+    progress: Callable[[str], None],
+    is_edit: bool = False,
+) -> Path:
+    """Run GPT Image, Nano Banana, or MAI-Image (T2I or I2I/layer edit) without requiring local GPU."""
+    spec = BASE_IMAGE_MODELS.get(model_key) or EDIT_IMAGE_MODELS.get(model_key)
+    label = spec["label"] if spec else model_key
+
+    if model_key == "gpt_image":
+        gpt_w, gpt_h = (1088, 1920) if height >= width else (1920, 1088)
+        tmp_padded: Path | None = None
+        crop_box: tuple[int, int, int, int] | None = None
+        refs = tuple(str(p) for p in reference_images if p)
+        try:
+            # When editing an avatar base portrait (e.g. 1024x1536 or 1024x1024) on GPT Image's fixed 1088x1920 canvas,
+            # pad onto solid #00B140 green before sending and crop back the exact region afterwards to keep 1:1 alignment.
+            if is_edit and len(refs) == 1 and Path(refs[0]).is_file():
+                with Image.open(refs[0]) as src_im:
+                    rgb_src = src_im.convert("RGB")
+                    bw, bh = rgb_src.size
+                    if bw <= gpt_w and bh <= gpt_h:
+                        ox = (gpt_w - bw) // 2
+                        oy = gpt_h - bh
+                        canvas = Image.new("RGB", (gpt_w, gpt_h), (0, 177, 64))
+                        canvas.paste(rgb_src, (ox, oy))
+                        tmp_padded = runtime.output_dir / f".h3_av_gptpad_{uuid.uuid4().hex[:10]}.png"
+                        tmp_padded.parent.mkdir(parents=True, exist_ok=True)
+                        canvas.save(tmp_padded, "PNG")
+                        refs = (str(tmp_padded),)
+                        crop_box = (ox, oy, ox + bw, oy + bh)
+            req = GptImageRequest(
+                prompt=prompt,
+                models=(DEFAULT_GPT_IMAGE_MODEL,),
+                quality=GPT_IMAGE_QUALITY,
+                width=gpt_w,
+                height=gpt_h,
+                batch_count=1,
+                reference_images=refs,
+            )
+            gen = generate_gpt_image(req, runtime)
+            out_path = _consume_image_generator(gen, progress, label)
+            if crop_box is not None:
+                with Image.open(out_path) as out_im:
+                    out_rgb = out_im.convert("RGB")
+                    if out_rgb.size == (gpt_w, gpt_h):
+                        cropped = out_rgb.crop(crop_box)
+                        cropped.save(out_path, "PNG")
+            return out_path
+        finally:
+            if tmp_padded is not None:
+                tmp_padded.unlink(missing_ok=True)
+
+    if model_key in (NANO_BANANA, MAI_IMAGE):
+        provider = HOSTED_IMAGE_PROVIDERS[model_key]
+        aspect = "1:1" if width == height else ("2:3" if height > width else "3:2")
+        gen = generate_hosted_image(
+            model_key,
+            provider.default_model,
+            "1K",
+            1,
+            prompt,
+            [str(p) for p in reference_images if p],
+            runtime,
+            aspect_ratio=aspect,
+        )
+        return _consume_image_generator(gen, progress, label)
+
+    raise H3Error(f"Unsupported cloud image model '{model_key}'.")
+
+
 def _run_base_image_model(
     *,
     base_model: str,
@@ -436,7 +578,19 @@ def _run_base_image_model(
     model_key = base_model if base_model in BASE_IMAGE_MODELS else DEFAULT_BASE_IMAGE_MODEL
     spec = BASE_IMAGE_MODELS[model_key]
     if reference_images and not spec["supports_i2i"]:
-        raise H3Error(f"{spec['label']} does not support reference images (I2I). Clear the reference image or pick Qwen Image 2.1 / FLUX 3 / Ideogram 4.6.")
+        raise H3Error(f"{spec['label']} does not support reference images (I2I). Clear the reference image or pick an I2I-capable model.")
+
+    if not spec.get("requires_gpu", True):
+        return _run_cloud_image_model(
+            model_key=model_key,
+            prompt=prompt,
+            width=width,
+            height=height,
+            reference_images=reference_images,
+            runtime=runtime,
+            progress=progress,
+            is_edit=False,
+        )
 
     staged_names, staged_files = _stage_reference_images(reference_images, runtime)
     prog_cb = lambda _p=None, desc="", **_kw: progress(str(desc)) if desc else None
@@ -555,6 +709,47 @@ def _run_ideogram_edit(
             f.unlink(missing_ok=True)
 
 
+def _run_layer_edit(
+    *,
+    edit_model: str,
+    prompt: str,
+    width: int,
+    height: int,
+    reference_images: tuple[str, ...],
+    snapback: bool,
+    seed: int,
+    steps: int,
+    services: Any,
+    runtime: RuntimeConfig,
+    progress: Callable[[str], None],
+) -> Path:
+    model_key = edit_model if edit_model in EDIT_IMAGE_MODELS else DEFAULT_EDIT_IMAGE_MODEL
+    spec = EDIT_IMAGE_MODELS[model_key]
+    if not spec.get("requires_gpu", True):
+        return _run_cloud_image_model(
+            model_key=model_key,
+            prompt=prompt,
+            width=width,
+            height=height,
+            reference_images=reference_images,
+            runtime=runtime,
+            progress=progress,
+            is_edit=True,
+        )
+    return _run_ideogram_edit(
+        prompt=prompt,
+        width=width,
+        height=height,
+        reference_images=reference_images,
+        snapback=snapback,
+        seed=seed,
+        steps=steps,
+        services=services,
+        runtime=runtime,
+        progress=progress,
+    )
+
+
 def generate_base_avatar(
     *,
     avatar_root: Path,
@@ -574,7 +769,7 @@ def generate_base_avatar(
     """Generate a front-facing virtual host base portrait with the chosen image model (T2I or I2I)."""
     style_key, st = resolve_avatar_style(style, custom_style=custom_style, custom_aspect=custom_aspect)
     model_key = base_model if base_model in BASE_IMAGE_MODELS else DEFAULT_BASE_IMAGE_MODEL
-    if project is not None:
+    if project is not None and BASE_IMAGE_MODELS[model_key].get("requires_gpu", True):
         haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
 
     draft_id = f"avd_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -1371,6 +1566,7 @@ def build_puppet_from_draft(
     draft_id: str,
     name: str,
     expression_preset: str = "standard",
+    edit_model: str = DEFAULT_EDIT_IMAGE_MODEL,
     snapback: bool = True,
     seed: int = -1,
     steps: int = 12,
@@ -1379,7 +1575,7 @@ def build_puppet_from_draft(
     project: dict[str, Any] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
-    """Run Ideogram 4.6 Dev edit sequence on a generated base portrait and pack into `.bcpuppet`."""
+    """Run layer edit sequence on a generated base portrait and pack into `.bcpuppet`."""
     ddir = _draft_dir(avatar_store.root, draft_id)
     meta_path = ddir / "draft.json"
     base_png = ddir / "base.png"
@@ -1390,8 +1586,10 @@ def build_puppet_from_draft(
     cw = int(meta.get("width") or 1024)
     ch = int(meta.get("height") or 1536)
     exprs = EXPRESSION_PRESETS.get(expression_preset, EXPRESSION_PRESETS["standard"])
+    edit_key = edit_model if edit_model in EDIT_IMAGE_MODELS else DEFAULT_EDIT_IMAGE_MODEL
+    edit_spec = EDIT_IMAGE_MODELS[edit_key]
 
-    if project is not None:
+    if project is not None and edit_spec.get("requires_gpu", True):
         haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
 
     total_edits = 3 + len(MOUTH_PROMPTS) + len(exprs)
@@ -1401,8 +1599,9 @@ def build_puppet_from_draft(
     def _next_edit(label: str, prompt: str, target_name: str, *, snapback: bool) -> Path:
         nonlocal step_num
         step_num += 1
-        report(f"[{step_num}/{total_edits}] Ideogram 4.6 Dev: {label}…")
-        out_p = _run_ideogram_edit(
+        report(f"[{step_num}/{total_edits}] {edit_spec['label']}: {label}…")
+        out_p = _run_layer_edit(
+            edit_model=edit_key,
             prompt=prompt,
             width=cw,
             height=ch,
@@ -1811,6 +2010,7 @@ def regenerate_avatar_layers(
     avatar_id: str,
     layer_keys: list[str] | tuple[str, ...],
     custom_note: str = "",
+    edit_model: str = DEFAULT_EDIT_IMAGE_MODEL,
     seed: int = -1,
     steps: int = 12,
     rebundle: bool = False,
@@ -1859,7 +2059,9 @@ def regenerate_avatar_layers(
     use_snapback = bool(meta.get("snapback", True))
     eff_steps = max(6, min(30, int(steps or meta.get("steps") or 12)))
 
-    if project is not None:
+    edit_key = edit_model if edit_model in EDIT_IMAGE_MODELS else DEFAULT_EDIT_IMAGE_MODEL
+    edit_spec = EDIT_IMAGE_MODELS[edit_key]
+    if project is not None and edit_spec.get("requires_gpu", True):
         haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
 
     note_clean = " ".join(str(custom_note or "").split()).strip()
@@ -1869,8 +2071,9 @@ def regenerate_avatar_layers(
         prompt = spec["prompt"]
         if note_clean:
             prompt = f"{prompt} Additional adjustment: {note_clean}"
-        report(f"[{idx}/{total}] Ideogram 4.6 Dev: regenerating {spec['label']}…")
-        out_p = _run_ideogram_edit(
+        report(f"[{idx}/{total}] {edit_spec['label']}: regenerating {spec['label']}…")
+        out_p = _run_layer_edit(
+            edit_model=edit_key,
             prompt=prompt,
             width=cw,
             height=ch,

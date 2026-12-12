@@ -35,13 +35,24 @@ def install_avatar_routes(
 ) -> None:
     """Register BaoCut `.bcpuppet` catalog, AI creator (Ideogram 4.6 Dev), upload, and offline lip-sync routes."""
 
-    def _require_ideogram_services() -> Any:
+    def _gpu_image_services() -> Any | None:
         if is_cpu_only():
-            raise H3Error(f"AI Virtual Host creation requires Studio GPU (Ideogram 4.6 Dev). {CPU_ONLY_MESSAGE}")
+            return None
         gen_fn = getattr(services, "generation_services", None) if services is not None else None
-        gen = gen_fn() if callable(gen_fn) else gen_fn
+        return gen_fn() if callable(gen_fn) else gen_fn
+
+    def _require_model_services(model_key: str, models_map: dict[str, dict[str, Any]]) -> Any | None:
+        spec = models_map.get(model_key)
+        if spec and not spec.get("requires_gpu", True):
+            return None
+        if is_cpu_only():
+            label = spec["label"] if spec else model_key
+            raise H3Error(
+                f"{label} requires Studio GPU. Switch to a cloud API model (GPT Image / Nano Banana / MAI-Image) or run on GPU. {CPU_ONLY_MESSAGE}"
+            )
+        gen = _gpu_image_services()
         if gen is None:
-            raise H3Error("Image generation services (Ideogram 4.6 Dev) are unavailable in this runtime.")
+            raise H3Error("Local GPU image generation services are unavailable in this runtime.")
         return gen
 
     def _library() -> Any:
@@ -56,16 +67,46 @@ def install_avatar_routes(
     @app.get(f"{api}/avatars/create/config", include_in_schema=False)
     @guarded
     def avatar_create_config_route():
+        gpu_ok = _gpu_image_services() is not None
+        base_models = [
+            {
+                "id": mid,
+                "label": spec["label"],
+                "supports_i2i": spec["supports_i2i"],
+                "requires_gpu": bool(spec.get("requires_gpu", True)),
+                "available": podcast_avatar_creator.image_model_available(mid, gpu_available=gpu_ok),
+            }
+            for mid, spec in podcast_avatar_creator.BASE_IMAGE_MODELS.items()
+        ]
+        edit_models = [
+            {
+                "id": mid,
+                "label": spec["label"],
+                "requires_gpu": bool(spec.get("requires_gpu", True)),
+                "available": podcast_avatar_creator.image_model_available(mid, gpu_available=gpu_ok),
+            }
+            for mid, spec in podcast_avatar_creator.EDIT_IMAGE_MODELS.items()
+        ]
+        default_base = (
+            podcast_avatar_creator.DEFAULT_BASE_IMAGE_MODEL
+            if gpu_ok
+            else next((m["id"] for m in base_models if m["available"]), podcast_avatar_creator.DEFAULT_BASE_IMAGE_MODEL)
+        )
+        default_edit = (
+            podcast_avatar_creator.DEFAULT_EDIT_IMAGE_MODEL
+            if gpu_ok
+            else next((m["id"] for m in edit_models if m["available"]), podcast_avatar_creator.DEFAULT_EDIT_IMAGE_MODEL)
+        )
         return {
-            "available": not is_cpu_only() and getattr(services, "generation_services", None) is not None,
+            "available": gpu_ok or any(m["available"] for m in base_models) or any(m["available"] for m in edit_models),
+            "gpu_available": gpu_ok,
             "has_library": _library() is not None,
             "engine": "Ideogram 4.6 Dev",
             "base_system_prompt": podcast_avatar_creator.BASE_RIG_SYSTEM_PROMPT,
-            "base_models": [
-                {"id": mid, "label": spec["label"], "supports_i2i": spec["supports_i2i"]}
-                for mid, spec in podcast_avatar_creator.BASE_IMAGE_MODELS.items()
-            ],
-            "default_base_model": podcast_avatar_creator.DEFAULT_BASE_IMAGE_MODEL,
+            "base_models": base_models,
+            "default_base_model": default_base,
+            "edit_models": edit_models,
+            "default_edit_model": default_edit,
             "styles": [
                 {"id": sid, "label": spec["label"], "width": spec["width"], "height": spec["height"]}
                 for sid, spec in podcast_avatar_creator.AVATAR_STYLES.items()
@@ -191,7 +232,9 @@ def install_avatar_routes(
     ):
         if launch_job is None or public_run is None:
             raise H3Error("Background job runner is unavailable.")
-        gen_services = _require_ideogram_services()
+        model_key = base_model if base_model in podcast_avatar_creator.BASE_IMAGE_MODELS else podcast_avatar_creator.DEFAULT_BASE_IMAGE_MODEL
+        model_spec = podcast_avatar_creator.BASE_IMAGE_MODELS[model_key]
+        gen_services = _require_model_services(model_key, podcast_avatar_creator.BASE_IMAGE_MODELS)
         owner = owner_of(request)
         session = session_of(request)
         pid = str(project_id or "").strip()
@@ -211,8 +254,6 @@ def install_avatar_routes(
 
         rt = services.runtime()
         av_root = avatar_store().root
-        model_key = base_model if base_model in podcast_avatar_creator.BASE_IMAGE_MODELS else podcast_avatar_creator.DEFAULT_BASE_IMAGE_MODEL
-        model_spec = podcast_avatar_creator.BASE_IMAGE_MODELS[model_key]
 
         def _work(active_run: PageRun) -> Iterator[str]:
             try:
@@ -263,7 +304,10 @@ def install_avatar_routes(
     def create_avatar_build_route(request: Request, body: dict = Body(...)):
         if launch_job is None or public_run is None:
             raise H3Error("Background job runner is unavailable.")
-        gen_services = _require_ideogram_services()
+        raw_edit_model = str(body.get("edit_model") or podcast_avatar_creator.DEFAULT_EDIT_IMAGE_MODEL).strip()
+        edit_key = raw_edit_model if raw_edit_model in podcast_avatar_creator.EDIT_IMAGE_MODELS else podcast_avatar_creator.DEFAULT_EDIT_IMAGE_MODEL
+        edit_spec = podcast_avatar_creator.EDIT_IMAGE_MODELS[edit_key]
+        gen_services = _require_model_services(edit_key, podcast_avatar_creator.EDIT_IMAGE_MODELS)
         owner = owner_of(request)
         session = session_of(request)
         draft_id = str(body.get("draft_id") or "").strip()
@@ -293,12 +337,13 @@ def install_avatar_routes(
                 if set_run_progress:
                     set_run_progress(active_run.id, stage=msg, percent=pct)
 
-            yield f"Building .bcpuppet layers ({total_steps} Ideogram 4.6 Dev edits)…"
+            yield f"Building .bcpuppet layers ({total_steps} {edit_spec['label']} edits)…"
             entry = podcast_avatar_creator.build_puppet_from_draft(
                 avatar_store=av_store,
                 draft_id=draft_id,
                 name=name,
                 expression_preset=expression_preset,
+                edit_model=edit_key,
                 snapback=snapback,
                 seed=seed,
                 steps=steps,
@@ -333,9 +378,9 @@ def install_avatar_routes(
             session=session,
             project_id=pid or "avatar_creator",
             kind="avatar_build",
-            family="ideogram4",
+            family=edit_spec["family"],
             values=[],
-            status="Auto-generating virtual host layers with Ideogram 4.6 Dev…",
+            status=f"Auto-generating virtual host layers with {edit_spec['label']}…",
             work_gen=_work,
         )
         return {"run": public_run(run, pid or "avatar_creator")}
@@ -409,7 +454,10 @@ def install_avatar_routes(
     def regenerate_avatar_layers_route(avatar_id: str, request: Request, body: dict = Body(...)):
         if launch_job is None or public_run is None:
             raise H3Error("Background job runner is unavailable.")
-        gen_services = _require_ideogram_services()
+        raw_edit_model = str(body.get("edit_model") or podcast_avatar_creator.DEFAULT_EDIT_IMAGE_MODEL).strip()
+        edit_key = raw_edit_model if raw_edit_model in podcast_avatar_creator.EDIT_IMAGE_MODELS else podcast_avatar_creator.DEFAULT_EDIT_IMAGE_MODEL
+        edit_spec = podcast_avatar_creator.EDIT_IMAGE_MODELS[edit_key]
+        gen_services = _require_model_services(edit_key, podcast_avatar_creator.EDIT_IMAGE_MODELS)
         owner = owner_of(request)
         session = session_of(request)
         raw_layers = body.get("layers")
@@ -441,12 +489,13 @@ def install_avatar_routes(
                 if set_run_progress:
                     set_run_progress(active_run.id, stage=msg, percent=pct)
 
-            yield f"Regenerating {total} layer{'s' if total != 1 else ''} with Ideogram 4.6 Dev…"
+            yield f"Regenerating {total} layer{'s' if total != 1 else ''} with {edit_spec['label']}…"
             updated = podcast_avatar_creator.regenerate_avatar_layers(
                 avatar_store=av_store,
                 avatar_id=avatar_id,
                 layer_keys=layer_keys,
                 custom_note=custom_note,
+                edit_model=edit_key,
                 seed=seed,
                 steps=steps,
                 rebundle=rebundle,
@@ -476,9 +525,9 @@ def install_avatar_routes(
             session=session,
             project_id=pid or "avatar_creator",
             kind="avatar_regen",
-            family="ideogram4",
+            family=edit_spec["family"],
             values=[],
-            status=f"Regenerating {len(layer_keys)} avatar layer{'s' if len(layer_keys) != 1 else ''}…",
+            status=f"Regenerating {len(layer_keys)} avatar layer{'s' if len(layer_keys) != 1 else ''} with {edit_spec['label']}…",
             work_gen=_work,
         )
         return {"run": public_run(run, pid or "avatar_creator")}

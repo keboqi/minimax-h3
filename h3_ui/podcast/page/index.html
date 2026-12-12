@@ -1866,7 +1866,16 @@
                 <span class="label">Virtual host name</span>
                 <input type="text" id="av-create-name" maxlength="60" placeholder="e.g. Alex">
               </label>
-              <p class="small muted" style="margin:0">Uses <strong>Ideogram 4.6 Dev (Snapback On)</strong> to auto-generate segmentation map, bald inpaint, blink lids, 4 mouth visemes, and expressions, then packs &amp; binds `.bcpuppet`.</p>
+              <label class="field">
+                <span class="label">Layer edit model (Step 2)</span>
+                <select id="av-create-edit-model" aria-label="Layer edit image model">
+                  <option value="ideogram46" selected>Ideogram 4.6 Dev (GPU · Snapback)</option>
+                  <option value="nano_banana">Nano Banana (Gemini API)</option>
+                  <option value="gpt_image">GPT Image (API)</option>
+                  <option value="mai_image">MAI-Image (API)</option>
+                </select>
+              </label>
+              <p class="small muted" style="margin:0">Auto-generates segmentation map, bald inpaint, blink lids, 4 mouth visemes, and expressions, then packs &amp; binds `.bcpuppet`.</p>
               <button type="button" class="btn btn-primary btn-block" id="btn-av-create-build" disabled>2. Auto-Generate Layers &amp; Pack .bcpuppet</button>
             </div>
           </div>

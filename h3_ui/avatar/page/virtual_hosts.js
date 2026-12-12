@@ -49,7 +49,19 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
   let mediaItems = [];
   let mediaLoaded = false;
   let selectedMediaPath = "";
+  let createConfig = null;
   let initialized = false;
+
+  const isModelUsable = (modelId, listKey = "base_models") => {
+    const canGpu = Boolean(isGpu?.());
+    const list = createConfig?.[listKey];
+    if (Array.isArray(list)) {
+      const hit = list.find((m) => m.id === modelId);
+      if (hit) return hit.requires_gpu ? canGpu : Boolean(hit.available);
+    }
+    if (modelId === "gpt_image" || modelId === "nano_banana" || modelId === "mai_image") return true;
+    return canGpu;
+  };
 
   const req = async (method, path, body = null, { form = false } = {}) => {
     const opts = { method, credentials: "same-origin" };
@@ -188,24 +200,28 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
   // --- Creator Modal ---
   const syncCreatorButtons = (statusOverride = null) => {
     const canGpu = Boolean(isGpu?.());
+    const baseModelId = $("vh-create-model")?.value || "qwen_image21";
+    const editModelId = $("vh-create-edit-model")?.value || "ideogram46";
+    const canBase = isModelUsable(baseModelId, "base_models");
+    const canEdit = isModelUsable(editModelId, "edit_models");
     const isBusy = Boolean(busy);
-    if ($("vh-create-cpu-note")) $("vh-create-cpu-note").hidden = canGpu;
+    if ($("vh-create-cpu-note")) $("vh-create-cpu-note").hidden = canGpu || (canBase && canEdit);
     const baseBtn = $("btn-vh-create-base");
     if (baseBtn) {
-      baseBtn.disabled = !canGpu || isBusy;
+      baseBtn.disabled = !canBase || isBusy;
       baseBtn.textContent = busy === "base"
         ? "Generating Base Portrait…"
         : (draft ? "1. Regenerate Base Portrait" : "1. Generate Base Portrait");
     }
     const buildBtn = $("btn-vh-create-build");
     if (buildBtn) {
-      buildBtn.disabled = !canGpu || isBusy || !draft;
+      buildBtn.disabled = !canEdit || isBusy || !draft;
       buildBtn.textContent = busy === "build"
         ? "Auto-Generating Layers & Packing…"
         : "2. Auto-Generate Layers & Pack .bcpuppet";
     }
     for (const id of [
-      "vh-create-model", "vh-create-style", "vh-create-custom-style", "vh-create-custom-aspect",
+      "vh-create-model", "vh-create-edit-model", "vh-create-style", "vh-create-custom-style", "vh-create-custom-aspect",
       "vh-create-expr", "vh-create-prompt", "vh-create-ref", "vh-create-upload-base", "vh-create-name",
       "btn-vh-copy-prompt", "btn-vh-copy-prompt-import", "btn-vh-create-media-refresh",
     ]) {
@@ -346,6 +362,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     initialized = true;
 
     req("GET", "/avatars/create/config").then((cfg) => {
+      createConfig = cfg || null;
       if (cfg?.base_system_prompt && $("vh-create-sysprompt")) {
         $("vh-create-sysprompt").textContent = cfg.base_system_prompt;
       }
@@ -354,12 +371,22 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
           h("option", { value: m.id, selected: m.id === cfg.default_base_model, text: m.label }),
         ));
       }
+      if (Array.isArray(cfg?.edit_models)) {
+        for (const selId of ["vh-create-edit-model", "vh-layers-edit-model"]) {
+          if ($(selId)) {
+            $(selId).replaceChildren(...cfg.edit_models.map((m) =>
+              h("option", { value: m.id, selected: m.id === cfg.default_edit_model, text: m.label }),
+            ));
+          }
+        }
+      }
       if (Array.isArray(cfg?.styles) && $("vh-create-style")) {
         const curStyle = $("vh-create-style").value || "anime";
         $("vh-create-style").replaceChildren(...cfg.styles.map((s) =>
           h("option", { value: s.id, selected: s.id === curStyle, text: s.label }),
         ));
       }
+      syncCreatorButtons();
     }).catch(() => {});
 
     $("vh-filter-seg")?.addEventListener("click", (e) => {
@@ -386,10 +413,11 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     }));
 
     const syncLayersUi = (statusOverride = null) => {
-      const canGpu = Boolean(isGpu?.());
+      const editModelId = $("vh-layers-edit-model")?.value || "ideogram46";
+      const canRegen = isModelUsable(editModelId, "edit_models");
       const hasSrc = Boolean(layersData?.has_sources);
       const isDirty = Boolean(layersData?.dirty);
-      if ($("vh-layers-cpu-note")) $("vh-layers-cpu-note").hidden = canGpu || !hasSrc;
+      if ($("vh-layers-cpu-note")) $("vh-layers-cpu-note").hidden = canRegen || !hasSrc;
       if ($("vh-layers-dirty-pill")) $("vh-layers-dirty-pill").hidden = !isDirty;
       if ($("vh-layers-regen-bar")) $("vh-layers-regen-bar").hidden = !hasSrc;
       const rebundleBtn = $("btn-vh-layers-rebundle");
@@ -403,11 +431,12 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       const selBtn = $("btn-vh-layers-regen-sel");
       if (selBtn) {
         const cnt = layersSelected.size;
-        selBtn.disabled = !canGpu || layersBusy || cnt === 0;
+        selBtn.disabled = !canRegen || layersBusy || cnt === 0;
         selBtn.textContent = layersBusy ? "Regenerating…" : `Regenerate Selected (${cnt})`;
       }
       if ($("btn-vh-layers-clear")) $("btn-vh-layers-clear").disabled = layersBusy || layersSelected.size === 0;
       if ($("vh-layers-note")) $("vh-layers-note").disabled = layersBusy;
+      if ($("vh-layers-edit-model")) $("vh-layers-edit-model").disabled = layersBusy;
       $("vh-layers-tab-seg")?.querySelectorAll("button[data-tab]").forEach((b) => {
         b.setAttribute("aria-pressed", String(b.dataset.tab === layersTab));
         if (b.dataset.tab === "sources") b.disabled = !hasSrc;
@@ -426,6 +455,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       if (layersBusy || !layersData?.avatar_id || !keys?.length) return;
       const avatarId = layersData.avatar_id;
       const customNote = ($("vh-layers-note")?.value || "").trim();
+      const editModel = $("vh-layers-edit-model")?.value || "ideogram46";
       layersBusy = true;
       syncLayersUi(`Regenerating ${keys.length} layer${keys.length > 1 ? "s" : ""}…`);
       renderLayersGrid();
@@ -433,6 +463,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         const started = await req("POST", `/avatars/${encodeURIComponent(avatarId)}/layers/regenerate`, {
           layers: keys,
           custom_note: customNote,
+          edit_model: editModel,
           rebundle: false,
         });
         const done = await waitForVhRun(started.run.id, (r) => {
@@ -488,7 +519,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     const renderLayersGrid = () => {
       const grid = $("vh-layers-grid");
       if (!grid) return;
-      const canGpu = Boolean(isGpu?.());
+      const editModelId = $("vh-layers-edit-model")?.value || "ideogram46";
+      const canGpu = isModelUsable(editModelId, "edit_models");
       const hasSrc = Boolean(layersData?.has_sources);
       const vq = layersRev || Date.now();
 
@@ -617,6 +649,10 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       renderLayersGrid();
     });
     $("btn-vh-layers-rebundle")?.addEventListener("click", safely(() => runRebundle()));
+    $("vh-layers-edit-model")?.addEventListener("change", () => {
+      syncLayersUi();
+      renderLayersGrid();
+    });
     $("btn-vh-layers-clear")?.addEventListener("click", () => {
       layersSelected.clear();
       syncLayersUi();
@@ -679,6 +715,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     });
 
     $("vh-create-style")?.addEventListener("change", () => syncCreatorButtons());
+    $("vh-create-model")?.addEventListener("change", () => syncCreatorButtons());
+    $("vh-create-edit-model")?.addEventListener("change", () => syncCreatorButtons());
     $("vh-create-source-seg")?.addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-src]");
       if (!btn || busy) return;
@@ -766,6 +804,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       }
       const name = ($("vh-create-name")?.value || "AI Host").trim();
       const expr = $("vh-create-expr")?.value || "standard";
+      const editModel = $("vh-create-edit-model")?.value || "ideogram46";
       busy = "build";
       syncCreatorButtons("Starting layer edits…");
       try {
@@ -773,6 +812,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
           draft_id: draft.draft_id,
           name,
           expression_preset: expr,
+          edit_model: editModel,
         });
         const done = await waitForVhRun(started.run.id, (r) => {
           const st = r?.progress?.stage || r?.status || "Building layers…";

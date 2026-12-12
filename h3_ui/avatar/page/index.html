@@ -474,7 +474,16 @@
             <span class="small muted">Virtual host name</span>
             <input type="text" id="vh-create-name" class="field tight" maxlength="60" placeholder="e.g. Alex">
           </label>
-          <p class="small muted" style="margin:0">Uses <strong>Ideogram 4.6 Dev (Snapback On)</strong> to auto-generate segmentation map, bald inpaint, blink lids, 4 mouth visemes, and expressions, then packs `.bcpuppet` into the shared Virtual Host library.</p>
+          <label class="stack" style="gap:4px">
+            <span class="small muted">Layer edit model (Step 2)</span>
+            <select id="vh-create-edit-model" class="field tight">
+              <option value="ideogram46" selected>Ideogram 4.6 Dev (GPU · Snapback)</option>
+              <option value="nano_banana">Nano Banana (Gemini API)</option>
+              <option value="gpt_image">GPT Image (API)</option>
+              <option value="mai_image">MAI-Image (API)</option>
+            </select>
+          </label>
+          <p class="small muted" style="margin:0">Auto-generates segmentation map, bald inpaint, blink lids, 4 mouth visemes, and expressions, then packs `.bcpuppet` into the shared Virtual Host library.</p>
           <button type="button" class="btn primary" id="btn-vh-create-build" disabled>2. Auto-Generate Layers &amp; Pack .bcpuppet</button>
         </div>
       </div>
@@ -505,7 +514,16 @@
         </div>
       </div>
       <div class="vh-layers-toolbar" id="vh-layers-regen-bar">
-        <label class="stack" style="gap:4px;flex:1;min-width:220px">
+        <label class="stack" style="gap:4px;min-width:190px">
+          <span class="small muted">Edit model</span>
+          <select id="vh-layers-edit-model" class="field tight">
+            <option value="ideogram46" selected>Ideogram 4.6 Dev (GPU · Snapback)</option>
+            <option value="nano_banana">Nano Banana (Gemini API)</option>
+            <option value="gpt_image">GPT Image (API)</option>
+            <option value="mai_image">MAI-Image (API)</option>
+          </select>
+        </label>
+        <label class="stack" style="gap:4px;flex:1;min-width:200px">
           <span class="small muted">Optional adjustment note (appended to regenerated layer prompt, or leave blank to re-roll with a new seed)</span>
           <input type="text" id="vh-layers-note" class="field tight" placeholder="e.g. keep mouth slightly smaller, keep face contour identical">
         </label>
