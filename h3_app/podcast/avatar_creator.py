@@ -915,19 +915,20 @@ def slice_and_pack_bcpuppet(
         body_a = np.minimum(body_a, _feather_mask(body_region, 1))
         _add_layer("body", "textures/body.png", body_rgb_comp, body_a, body_box, group="body", depth=0.0)
 
-    # 3. Face (skin + ears + bald scalp under hair above neck_y, with eyes & mouth inpainted to clean skin
-    #    just like real BaoCut `.bcpuppet` so blinks and mouth swaps sit cleanly on skin with zero double-render!)
-    scalp_region = (bald_alpha > 20) & (yy < int(neck_y + 8)) & (~body_m)
+    # 3. Face (skin + ears + bald scalp ONLY underneath front/side hair so bald_rgb NEVER covers back_hair
+    #    or widens the character's face silhouette! Eyes & mouth are inpainted to clean skin.)
+    front_or_side_hair_m = front_hair_m | side_hair_m
+    scalp_region = (bald_alpha > 20) & (yy < int(neck_y + 8)) & (~body_m) & (~back_hair_m) & front_or_side_hair_m
     face_full_m = face_skin_m | eyes_all_m | mouth_m | scalp_region
     face_box_full = _bbox_of(face_full_m, pad=4) or face_box
-    face_rgb_comp = np.where((hair_all_m | brows_m)[:, :, None], bald_rgb, base_rgb)
+    face_rgb_comp = np.where((front_or_side_hair_m | brows_m)[:, :, None], bald_rgb, base_rgb)
     # Clean skin under eyes and mouth on face.png
     xx = np.arange(cw)[None, :]
     for _side_mask in (xx < head_cx, xx >= head_cx):
         face_rgb_comp = _inpaint_skin_region(face_rgb_comp, eyes_all_m & _side_mask, face_skin_m)
     clean_mouth_skin_ref = _inpaint_skin_region(face_rgb_comp, mouth_m, face_skin_m)
     face_rgb_comp = clean_mouth_skin_ref
-    face_a = np.where(hair_all_m, bald_alpha, fg_alpha)
+    face_a = np.where(front_or_side_hair_m, bald_alpha, fg_alpha)
     face_a = np.minimum(face_a, _feather_mask(face_full_m, 1))
     _add_layer("face", "textures/face.png", face_rgb_comp, face_a, face_box_full, group="head", depth=0.0)
 
