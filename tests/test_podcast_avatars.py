@@ -325,7 +325,7 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
             yield _upd([str(paths["partmap"])], "done")
         elif "bare bald head" in req.prompt:
             yield _upd([str(paths["bald"])], "done")
-        elif "blinking" in req.prompt:
+        elif "blink" in req.prompt:
             yield _upd([str(paths["lids"])], "done")
         else:
             yield _upd([str(paths["mouth_open"])], "done")
@@ -410,7 +410,7 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
             yield GenerationUpdate([str(paths["partmap"])], "done")
         elif "bare bald head" in req.prompt:
             yield GenerationUpdate([str(paths["bald"])], "done")
-        elif "blinking" in req.prompt:
+        elif "blink" in req.prompt:
             yield GenerationUpdate([str(paths["lids"])], "done")
         elif "Change ONLY the mouth" in req.prompt:
             yield GenerationUpdate([str(paths["mouth_open"])], "done")
@@ -902,6 +902,48 @@ def test_chroma_key_removes_dark_green_glow_and_mouth_diff_union_and_hat_groupin
     # Front hair layer must enclose the top of the red cap (y=18)
     fh_layer = next(l for l in model["layers"] if l["id"] == "front_hair")
     assert fh_layer["y"] <= 20
+
+
+def test_rest_pose_matches_base_portrait_even_with_bald_temple_artifacts(tmp_path: Path):
+    """Invariant #1 (BaoCut rest-diff): at neutral rest, compositing all layers reproduces base.png cleanly."""
+    from PIL import Image
+    from h3_app.podcast import avatar_creator
+
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    # Inject ugly black temple stripes into bald.png — they must NEVER bleed onto the head at rest!
+    bald_im = np.asarray(Image.open(paths["bald"]).convert("RGB"), dtype=np.uint8).copy()
+    bald_im[70:115, 70:186] = (10, 10, 10)
+    bad_bald = tmp_path / "bald_striped.png"
+    Image.fromarray(bald_im, mode="RGB").save(bad_bald)
+
+    bcp, _thumb = avatar_creator.slice_and_pack_bcpuppet(
+        name="Rest Fidelity Host",
+        style="anime",
+        base_path=paths["base"],
+        partmap_path=paths["partmap"],
+        bald_path=bad_bald,
+        lids_path=paths["lids"],
+        mouth_paths={k: paths["mouth_open"] for k in ("half", "open", "round", "wide")},
+    )
+    model = podcast_avatars.validate_bcpuppet_bytes(bcp)
+    cw, ch = model["canvas"]
+    comp = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    with zipfile.ZipFile(io.BytesIO(bcp), "r") as zf:
+        for layer in model["layers"]:
+            role = layer.get("role") or ""
+            if role in ("lid_L", "lid_R", "expr", "expr_eye_L", "expr_eye_R"):
+                continue
+            tex = Image.open(io.BytesIO(zf.read(layer["texture"]))).convert("RGBA")
+            comp.alpha_composite(tex, (int(layer["x"]), int(layer["y"])))
+
+    base_rgb, base_a = avatar_creator._chroma_key_rgba(np.asarray(Image.open(paths["base"]).convert("RGB"), dtype=np.uint8))
+    comp_arr = np.asarray(comp, dtype=np.uint8)
+    # Check interior face/forehead pixels (away from 2px outer silhouette anti-aliasing)
+    core_fg = base_a > 240
+    diff = np.mean(np.abs(comp_arr[:, :, :3].astype(np.float32) - base_rgb.astype(np.float32)), axis=2)
+    bad_ratio = float(np.mean(diff[core_fg] > 18.0))
+    assert bad_ratio < 0.02, f"Rest pose diverged from base.png on {bad_ratio:.2%} of foreground pixels"
+
 
 
 

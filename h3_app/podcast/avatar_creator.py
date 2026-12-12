@@ -161,28 +161,30 @@ BALD_PROMPT = (
 )
 
 LIDS_PROMPT = (
-    "Edit the attached character image. Change ONLY the eyes so both eyes are gently and naturally closed (blinking). "
-    "Keep everything else pixel-identical: same head position and size, same eyebrows, closed mouth, hair, clothes, lighting, and solid #00B140 green background. "
-    "Do not move, zoom, crop, or redraw anything outside the eye area. "
-    "Draw each closed eye as a relaxed downward-curved eyelid line with dark eyelashes resting naturally over skin-coloured eyelids (not smiling ^ ^ eyes)."
+    "Edit the attached character image. Change ONLY the eyes. Keep everything else pixel-identical: "
+    "same head position and size, same eyebrows, mouth, hair, clothes, colours, outlines, lighting, and solid #00B140 green background. "
+    "Do not move, zoom, crop, or redraw anything outside the eyes. Keep the mouth closed as in the original. "
+    "New eyes: both eyes fully closed in a relaxed blink—each eye becomes a single lowered upper eyelid line curving gently downward "
+    "like a shallow 'u' where the lower half of the open eye was (not upward smiling '^ ^' arcs). "
+    "Draw them in the exact same line weight, style, and colours as the original."
 )
 
 MOUTH_PROMPTS: dict[str, str] = {
     "half": (
-        "a small, delicate half-open speaking mouth (tiny relaxed oval gap showing a subtle hint of upper teeth and warm dark interior), "
-        "keeping the mouth compact and roughly the same width as the original closed mouth, centered on the exact same spot"
+        "barely open, as in 'ee' or 's': the lips parted by a narrow gap showing a thin strip of upper teeth; "
+        "about as wide as the original closed mouth, with the opening about one fifth as tall as it is wide"
     ),
     "open": (
-        "a natural moderately open speaking mouth (compact soft rounded-oval 'ah' shape showing subtle upper teeth and warm dark interior), "
-        "keeping the mouth small and proportional to the character's face—NOT oversized or reaching near the chin, centered on the exact same spot"
+        "open in a relaxed 'ah': dark interior with subtle upper teeth and tongue showing; "
+        "about as wide as the original closed mouth and about half as tall as it is wide"
     ),
     "round": (
-        "a small neat rounded pursed 'oh / oo' vowel mouth (compact small circular opening narrower than the closed mouth), "
-        "centered on the exact same spot as the original closed mouth"
+        "lips rounded into a small oval, as in 'oh': about two thirds as wide as the original closed mouth "
+        "and about as tall as it is wide, dark inside"
     ),
     "wide": (
-        "a gentle moderately wide 'ee / eh' vowel speaking mouth (corners only slightly wider than the original closed mouth—about 1.15x to 1.25x width, "
-        "never stretching across the cheeks—with a narrow subtle open gap showing upper teeth), centered on the exact same spot"
+        "upper teeth resting lightly on the lower lip, as in 'f' or 'v': about as wide as the original closed mouth, "
+        "with subtle upper teeth showing above the lower lip"
     ),
 }
 
@@ -899,15 +901,17 @@ def slice_and_pack_bcpuppet(
             entry.update(extra)
         layers.append(entry)
 
-    # 1. Back hair
-    bh_box = _bbox_of(back_hair_m, pad=4)
+    # 1. Back hair (hanging hair behind neck/shoulders — never steals temple/crown hair from head!)
+    xx = np.arange(cw)[None, :]
+    hanging_back_hair_m = back_hair_m & (yy >= int(head_cy)) & (~face_core_m)
+    bh_box = _bbox_of(hanging_back_hair_m, pad=4)
     if bh_box:
-        bh_a = np.minimum(fg_alpha, _feather_mask(back_hair_m, 1))
+        bh_a = np.minimum(fg_alpha, _feather_mask(hanging_back_hair_m, 1))
         _add_layer("back_hair", "textures/back_hair.png", base_rgb, bh_a, bh_box, group="hair_back", depth=-0.35)
 
-    # 2. Body (overlap behind lower neck so head nods/tilts never open a gap between chin and collar)
+    # 2. Body (below neck_y + overlap behind lower neck; uses bald_rgb ONLY where hanging hair covered shoulders)
     neck_overlap = max(24, int(head_ry * 0.18))
-    body_region = body_m | ((bald_alpha > 20) & (yy >= int(neck_y - neck_overlap)) & (~face_skin_m))
+    body_region = body_m | ((bald_alpha > 20) & (yy >= int(neck_y - neck_overlap)) & (~face_core_m))
     body_box = _bbox_of(body_region, pad=4)
     if body_box:
         body_rgb_comp = np.where(hair_all_m[:, :, None], bald_rgb, base_rgb)
@@ -915,33 +919,34 @@ def slice_and_pack_bcpuppet(
         body_a = np.minimum(body_a, _feather_mask(body_region, 1))
         _add_layer("body", "textures/body.png", body_rgb_comp, body_a, body_box, group="body", depth=0.0)
 
-    # 3. Face (skin + ears + bald scalp ONLY underneath front/side hair so bald_rgb NEVER covers back_hair
-    #    or widens the character's face silhouette! Eyes & mouth are inpainted to clean skin.)
-    front_or_side_hair_m = front_hair_m | side_hair_m
-    scalp_region = (bald_alpha > 20) & (yy < int(neck_y + 8)) & (~body_m) & (~back_hair_m) & front_or_side_hair_m
-    face_full_m = face_skin_m | eyes_all_m | mouth_m | scalp_region
-    face_box_full = _bbox_of(face_full_m, pad=4) or face_box
-    face_rgb_comp = np.where((front_or_side_hair_m | brows_m)[:, :, None], bald_rgb, base_rgb)
-    # Clean skin under eyes and mouth on face.png
-    xx = np.arange(cw)[None, :]
-    for _side_mask in (xx < head_cx, xx >= head_cx):
-        face_rgb_comp = _inpaint_skin_region(face_rgb_comp, eyes_all_m & _side_mask, face_skin_m)
-    clean_mouth_skin_ref = _inpaint_skin_region(face_rgb_comp, mouth_m, face_skin_m)
-    face_rgb_comp = clean_mouth_skin_ref
-    face_a = np.where(front_or_side_hair_m, bald_alpha, fg_alpha)
-    face_a = np.minimum(face_a, _feather_mask(face_full_m, 1))
-    _add_layer("face", "textures/face.png", face_rgb_comp, face_a, face_box_full, group="head", depth=0.0)
+    # 3. Head / Face (`face.png`): built directly from `base_rgb` for ALL head/hair/hat/brow pixels above neck_y!
+    #    Guarantees Invariant #1: at neutral rest, the head, hairline, temples, face width, and bangs are
+    #    100% pixel-identical to `base.png` (never corrupted by `bald.png` artifacts or anti-aliased `partmap` seams).
+    head_full_m = (fg_mask & (yy <= int(neck_y + 6)) & (~body_m) & (~hanging_back_hair_m)) | face_core_m | front_hair_m | side_hair_m
+    face_box_full = _bbox_of(head_full_m, pad=4) or face_box
+    face_a = np.minimum(fg_alpha, _feather_mask(head_full_m, 1))
+    _add_layer("face", "textures/face.png", base_rgb, face_a, face_box_full, group="head", depth=0.0)
 
-    # 4. Left & Right Eyes (split by head_cx)
+    # 4. Left & Right Eyes (locate primarily from Snapback `diff(base, lids)` so anti-aliased partmap never clips eyes!)
+    base_f = base_rgb.astype(np.float32)
+    lids_diff = np.mean(np.abs(lids_rgb.astype(np.float32) - base_f), axis=2)
+    upper_face_gate = face_core_m & (yy >= int(hy - 8)) & (yy <= int(head_cy + head_ry * 0.42))
+    lids_changed_all = (lids_diff > 16.0) & upper_face_gate
+
     for side, side_mask in (("L", xx < head_cx), ("R", xx >= head_cx)):
-        e_m = eyes_all_m & side_mask
-        e_box = _bbox_of(e_m, pad=6)
+        pm_eye_m = eyes_all_m & side_mask
+        diff_eye_m = _largest_component(lids_changed_all & side_mask)
+        # Prefer Snapback diff(base, lids) when substantial; fall back to partmap eyes
+        e_m = diff_eye_m if int(diff_eye_m.sum()) >= 36 else pm_eye_m
+        if not np.any(e_m):
+            continue
+        e_box = _bbox_of(e_m | pm_eye_m, pad=8)
         if not e_box:
             continue
         ex, ey, ew, eh = e_box
         piv = [round(ex + ew * 0.5, 1), round(ey + eh * 0.55, 1)]
-        # Closed eyelid layer from `lids_rgb`
-        lid_a = _feather_mask(_dilate_mask(e_m, 9), 3)
+        # Closed eyelid layer directly from Snapback `lids_rgb` (blends seamlessly onto `base_rgb` skin)
+        lid_a = np.minimum(_feather_mask(_dilate_mask(e_m, 9), 3), fg_alpha)
         _add_layer(
             f"eye_{side}_closed",
             f"textures/eye_{side}_closed.png",
@@ -952,10 +957,9 @@ def slice_and_pack_bcpuppet(
             depth=0.0,
             extra={"role": f"lid_{side}"},
         )
-        # Open eye sclera + lashes (fill iris area with sclera median color so iris can move freely!)
-        scl_m = sclera_m & side_mask
-        ir_m = iris_m & side_mask
-        # Fill bright white catchlight holes inside the iris so catchlights move with the iris
+        # Open eye sclera + lashes + iris (keep base_rgb exact at neutral gaze; fill catchlights inside iris)
+        scl_m = sclera_m & side_mask & _dilate_mask(e_m | pm_eye_m, 7)
+        ir_m = iris_m & side_mask & _dilate_mask(e_m | pm_eye_m, 7)
         try:
             from scipy import ndimage
 
@@ -966,7 +970,7 @@ def slice_and_pack_bcpuppet(
         eye_base_rgb = base_rgb.copy()
         if np.any(ir_m):
             eye_base_rgb[ir_m] = scl_color
-        eye_a = _feather_mask(_dilate_mask(e_m, 5), 2)
+        eye_a = np.minimum(_feather_mask(_dilate_mask(e_m | pm_eye_m, 5), 2), fg_alpha)
         mask_tex = f"textures/eye_{side}_mask.png"
         scl_opening = _feather_mask((scl_m | ir_m) & (~lashes_m), 1)
         textures[mask_tex] = _crop_rgba_png(np.full_like(base_rgb, 255), scl_opening, e_box)
@@ -996,13 +1000,14 @@ def slice_and_pack_bcpuppet(
                     "role": f"iris_{side}",
                     "pivot": piv,
                     "clip": f"eye_{side}",
-                    "range": [round(max(8.0, ew * 0.16), 1), round(max(5.0, eh * 0.11), 1)],
+                    "range": [round(max(6.0, ew * 0.14), 1), round(max(4.0, eh * 0.10), 1)],
                 },
             )
 
     # 5. Mouth frames (closed + half + open + round + wide)
-    # Match real BaoCut `.bcpuppet` spec: tight mouth bounding box around the mouth anchor ONLY
-    # (never expanding onto cheeks/chin), and per-viseme mouth-only transparent cutouts over clean face.png skin.
+    #    Locate from Snapback `diff(base, mouth_edits)` inside the tight lower-center mouth gate.
+    #    Crop all 5 visemes with the exact same soft feathered skin mask: at rest (`closed`), 100% identical
+    #    to `base.png`; when speaking, Snapback's skin-locked edits blend seamlessly with zero double-mouth!
     viseme_order = ["closed", "half", "open", "round", "wide"]
     loaded_mouths: dict[str, np.ndarray] = {"closed": base_rgb}
     for vname in viseme_order[1:]:
@@ -1018,46 +1023,40 @@ def slice_and_pack_bcpuppet(
     m_cx = (seed_box[0] + seed_box[2] * 0.5) if seed_box else head_cx
     m_cy = (seed_box[1] + seed_box[3] * 0.5) if seed_box else (head_cy + head_ry * 0.56)
 
-    # Tight anatomical mouth gate: prevents stray cheek/chin shading differences from blowing up the mouth box.
     mouth_gate = (
-        (face_skin_m | mouth_m)
+        face_core_m
         & (~eyes_all_m)
         & (~hair_all_m)
         & (np.abs(xx - m_cx) <= max(44.0, head_rx * 0.42))
         & (yy >= int(m_cy - max(18.0, head_ry * 0.14)))
         & (yy <= int(min(neck_y - 4.0, m_cy + max(28.0, head_ry * 0.24))))
     )
-    skin_ref_f = clean_mouth_skin_ref.astype(np.float32)
-    base_f = base_rgb.astype(np.float32)
     m_union_m = m_seed_m.copy()
-    per_viseme_masks: dict[str, np.ndarray] = {}
     for vname, m_rgb in loaded_mouths.items():
-        m_f = m_rgb.astype(np.float32)
-        # Pixels that are visibly mouth (differ from clean inpainted skin OR differ from base closed mouth)
-        diff_skin = np.sqrt(np.mean((m_f - skin_ref_f) ** 2, axis=2))
-        diff_base = np.mean(np.abs(m_f - base_f), axis=2) if vname != "closed" else np.zeros((ch, cw), dtype=np.float32)
-        vm = ((diff_skin > 18.0) | (diff_base > 18.0)) & mouth_gate
         if vname == "closed":
-            vm = vm | m_seed_m
-        per_viseme_masks[vname] = vm
-        m_union_m = m_union_m | vm
+            continue
+        diff_base = np.mean(np.abs(m_rgb.astype(np.float32) - base_f), axis=2)
+        m_union_m = m_union_m | ((diff_base > 16.0) & mouth_gate)
 
-    m_box_base = _bbox_of(m_union_m, pad=8)
+    m_box_base = _bbox_of(m_union_m, pad=12)
     if m_box_base:
         mx, my, mw, mh = m_box_base
+        gy, gx = np.ogrid[:mh, :mw]
+        cy_m, cx_m = mh * 0.5, mw * 0.5
+        ell = ((gx - cx_m) / max(1.0, mw * 0.49)) ** 2 + ((gy - cy_m) / max(1.0, mh * 0.49)) ** 2
+        m_alpha_patch = (np.clip((1.0 - ell) / 0.30, 0.0, 1.0) * 255.0).astype(np.uint8)
+        m_alpha_full = np.zeros((ch, cw), dtype=np.uint8)
+        m_alpha_full[my : my + mh, mx : mx + mw] = m_alpha_patch
+        m_alpha_full = np.minimum(m_alpha_full, fg_alpha)
+
         frame_files: list[str] = []
         viseme_names: list[str] = []
         for vname in viseme_order:
             src_rgb = loaded_mouths.get(vname)
             if src_rgb is None:
                 continue
-            vm = per_viseme_masks.get(vname)
-            if vm is None or not np.any(vm):
-                vm = m_seed_m
-            # Mouth-only transparent alpha cutout (just the lips/interior, transparent surrounding skin!)
-            v_alpha = np.minimum(_feather_mask(_dilate_mask(vm, size=3), radius=1), fg_alpha)
             fname = f"textures/mouth_{vname}.png"
-            textures[fname] = _crop_rgba_png(src_rgb, v_alpha, m_box_base)
+            textures[fname] = _crop_rgba_png(src_rgb, m_alpha_full, m_box_base)
             frame_files.append(fname)
             viseme_names.append(vname)
         if frame_files:
@@ -1083,13 +1082,12 @@ def slice_and_pack_bcpuppet(
         if not Path(epath).is_file():
             continue
         er_rgb = _load_aligned(Path(epath))
-        diff = np.mean(np.abs(er_rgb.astype(np.float32) - base_rgb.astype(np.float32)), axis=2)
-        changed = (diff > 14.0) & face_full_m & (~hair_all_m)
+        diff = np.mean(np.abs(er_rgb.astype(np.float32) - base_f), axis=2)
+        changed = (diff > 14.0) & face_core_m & (~hair_all_m)
         ebox = _bbox_of(changed, pad=8) or face_box
-        patch_a = _feather_mask(_dilate_mask(changed, 7), 3)
+        patch_a = np.minimum(_feather_mask(_dilate_mask(changed, 7), 3), fg_alpha)
         tex_main = f"textures/expr_{eid}.png"
         textures[tex_main] = _crop_rgba_png(er_rgb, patch_a, ebox)
-        # Talk variant blanks out mouth area so speaking visemes remain visible
         talk_a = patch_a.copy()
         if m_box_base:
             mx, my, mw, mh = m_box_base
@@ -1111,16 +1109,16 @@ def slice_and_pack_bcpuppet(
         })
         expressions_meta.append({"id": eid, "label": {"en": eid.title()}})
 
-    # 7. Side hair, Front hair, Brows
-    sh_box = _bbox_of(side_hair_m, pad=4)
+    # 7. Front hair / side hair (kept cleanly synced with base_rgb head; no bald scalp exposed underneath)
+    sh_box = _bbox_of(side_hair_m & (~face_core_m), pad=4)
     if sh_box:
-        sh_a = np.minimum(fg_alpha, _feather_mask(side_hair_m, 1))
+        sh_a = np.minimum(fg_alpha, _feather_mask(side_hair_m & (~face_core_m), 1))
         _add_layer("side_hair", "textures/side_hair.png", base_rgb, sh_a, sh_box, group="hair_side", depth=0.06)
 
     fh_box = _bbox_of(front_hair_m, pad=4)
     if fh_box:
         fh_a = np.minimum(fg_alpha, _feather_mask(front_hair_m, 1))
-        _add_layer("front_hair", "textures/front_hair.png", base_rgb, fh_a, fh_box, group="hair_front", depth=0.12)
+        _add_layer("front_hair", "textures/front_hair.png", base_rgb, fh_a, fh_box, group="hair_front", depth=0.03)
 
     br_box = _bbox_of(brows_m, pad=3)
     if br_box:
