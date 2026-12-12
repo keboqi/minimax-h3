@@ -41,7 +41,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
   let draft = null;
   let busy = ""; // "" | "base" | "import" | "build"
   let layersBusy = false;
-  let layersData = null; // { avatar_id, name, has_sources, layers: [...] }
+  let layersData = null; // { avatar_id, name, has_sources, dirty, layers: [...], cuts: [...] }
+  let layersTab = "cuts"; // "cuts" | "sources"
   let layersSelected = new Set();
   let layersRev = 0;
   let sourceMode = "generate"; // "generate" | "import"
@@ -118,7 +119,10 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     }
     if ($("vh-detail-look")) $("vh-detail-look").textContent = item?.look || "";
     if ($("vh-custom-actions")) $("vh-custom-actions").hidden = !(item && item.source === "custom");
-    if ($("btn-vh-edit-layers")) $("btn-vh-edit-layers").hidden = !(item && item.source === "custom" && item.has_sources);
+    if ($("btn-vh-edit-layers")) {
+      $("btn-vh-edit-layers").hidden = !(item && item.source === "custom");
+      $("btn-vh-edit-layers").textContent = item?.has_sources ? "Edit Layers" : "Inspect Cuts";
+    }
     const pv = ensureStage();
     if (pv && item) {
       await pv.setHost({ enabled: true, avatar_id: item.id, flip_x: flipX, forceReload });
@@ -383,7 +387,19 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
 
     const syncLayersUi = (statusOverride = null) => {
       const canGpu = Boolean(isGpu?.());
-      if ($("vh-layers-cpu-note")) $("vh-layers-cpu-note").hidden = canGpu;
+      const hasSrc = Boolean(layersData?.has_sources);
+      const isDirty = Boolean(layersData?.dirty);
+      if ($("vh-layers-cpu-note")) $("vh-layers-cpu-note").hidden = canGpu || !hasSrc;
+      if ($("vh-layers-dirty-pill")) $("vh-layers-dirty-pill").hidden = !isDirty;
+      if ($("vh-layers-regen-bar")) $("vh-layers-regen-bar").hidden = !hasSrc;
+      const rebundleBtn = $("btn-vh-layers-rebundle");
+      if (rebundleBtn) {
+        rebundleBtn.hidden = !hasSrc;
+        rebundleBtn.disabled = layersBusy || !hasSrc;
+        rebundleBtn.textContent = layersBusy
+          ? "Working…"
+          : (isDirty ? "Rebundle .bcpuppet *" : "Rebundle .bcpuppet");
+      }
       const selBtn = $("btn-vh-layers-regen-sel");
       if (selBtn) {
         const cnt = layersSelected.size;
@@ -392,6 +408,15 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       }
       if ($("btn-vh-layers-clear")) $("btn-vh-layers-clear").disabled = layersBusy || layersSelected.size === 0;
       if ($("vh-layers-note")) $("vh-layers-note").disabled = layersBusy;
+      $("vh-layers-tab-seg")?.querySelectorAll("button[data-tab]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.tab === layersTab));
+        if (b.dataset.tab === "sources") b.disabled = !hasSrc;
+      });
+      if ($("vh-layers-hint")) {
+        $("vh-layers-hint").textContent = layersTab === "cuts"
+          ? "Inspect transparent .bcpuppet cuts (checkerboard shows alpha & green edges). Regenerate any bad layer, then click Rebundle .bcpuppet when all look good."
+          : "Raw source edits used to build .bcpuppet. Regenerating updates the raw layer without rebundling—click Rebundle .bcpuppet when ready.";
+      }
       if (statusOverride !== null && $("vh-layers-status")) {
         $("vh-layers-status").textContent = statusOverride;
       }
@@ -402,12 +427,13 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       const avatarId = layersData.avatar_id;
       const customNote = ($("vh-layers-note")?.value || "").trim();
       layersBusy = true;
-      syncLayersUi(`Starting regeneration (${keys.length} layer${keys.length > 1 ? "s" : ""})…`);
+      syncLayersUi(`Regenerating ${keys.length} layer${keys.length > 1 ? "s" : ""}…`);
       renderLayersGrid();
       try {
         const started = await req("POST", `/avatars/${encodeURIComponent(avatarId)}/layers/regenerate`, {
           layers: keys,
           custom_note: customNote,
+          rebundle: false,
         });
         const done = await waitForVhRun(started.run.id, (r) => {
           const st = r?.progress?.stage || r?.status || "Regenerating…";
@@ -419,12 +445,38 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         if (res.layers) layersData = res.layers;
         layersRev = Date.now();
         layersSelected.clear();
-        window.H3PodcastAvatar?.invalidatePuppet?.(avatarId);
-        await selectHost(avatarId, { forceReload: true });
-        syncLayersUi("Updated ✓");
-        toast?.(res.status || "Avatar layers regenerated!");
+        // Switch to Source Edits so the user can immediately inspect the regenerated raw layer(s) before rebundling
+        layersTab = "sources";
+        syncLayersUi("Regenerated · click Rebundle .bcpuppet when ready");
+        toast?.(res.status || "Layer(s) regenerated! Click Rebundle .bcpuppet when ready.");
       } catch (err) {
         syncLayersUi("Failed");
+        throw err;
+      } finally {
+        layersBusy = false;
+        syncLayersUi();
+        renderLayersGrid();
+      }
+    };
+
+    const runRebundle = async () => {
+      if (layersBusy || !layersData?.avatar_id || !layersData?.has_sources) return;
+      const avatarId = layersData.avatar_id;
+      layersBusy = true;
+      syncLayersUi("Re-slicing & rebundling .bcpuppet…");
+      renderLayersGrid();
+      try {
+        const res = await req("POST", `/avatars/${encodeURIComponent(avatarId)}/layers/rebundle`, {});
+        if (Array.isArray(res.avatars)) catalog = res.avatars;
+        if (res.layers) layersData = res.layers;
+        layersRev = Date.now();
+        window.H3PodcastAvatar?.invalidatePuppet?.(avatarId);
+        await selectHost(avatarId, { forceReload: true });
+        layersTab = "cuts";
+        syncLayersUi("Rebundled ✓");
+        toast?.(res.status || "Rebundled .bcpuppet!");
+      } catch (err) {
+        syncLayersUi("Rebundle failed");
         throw err;
       } finally {
         layersBusy = false;
@@ -436,6 +488,51 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     const renderLayersGrid = () => {
       const grid = $("vh-layers-grid");
       if (!grid) return;
+      const canGpu = Boolean(isGpu?.());
+      const hasSrc = Boolean(layersData?.has_sources);
+      const vq = layersRev || Date.now();
+
+      if (layersTab === "cuts") {
+        const cuts = layersData?.cuts || [];
+        if (!cuts.length) {
+          grid.replaceChildren(h("div", {
+            class: "small muted",
+            style: "grid-column:1/-1;padding:24px;text-align:center",
+            text: "No sliced cuts found inside this .bcpuppet package.",
+          }));
+          return;
+        }
+        grid.replaceChildren(...cuts.map((cut) => {
+          const srcKey = cut.source_key || "";
+          const canRegen = Boolean(hasSrc && srcKey);
+          return h("div", { class: "vh-layer-card" }, [
+            h("div", { class: "vh-layer-head" }, [
+              h("span", { text: cut.label, title: `${cut.label} (${cut.texture})` }),
+              h("span", { class: "small muted mono", text: `${cut.w}×${cut.h}` }),
+            ]),
+            h("div", { class: "vh-layer-thumb is-checker" }, [
+              cut.image_url
+                ? h("img", { src: `${cut.image_url}?v=${vq}`, alt: cut.label, loading: "lazy" })
+                : h("span", { class: "small muted", text: "Missing" }),
+            ]),
+            h("div", { class: "vh-layer-actions" }, [
+              h("span", { class: "small muted mono", text: srcKey || cut.id, title: cut.texture }),
+              canRegen
+                ? h("button", {
+                    type: "button",
+                    class: "btn compact",
+                    disabled: layersBusy || !canGpu,
+                    text: `Regen ${srcKey}`,
+                    title: `Regenerate raw '${srcKey}' source layer (does not rebundle until you click Rebundle .bcpuppet)`,
+                    onClick: safely(() => runRegenerateLayers([srcKey])),
+                  })
+                : null,
+            ]),
+          ]);
+        }));
+        return;
+      }
+
       const layers = layersData?.layers || [];
       if (!layers.length) {
         grid.replaceChildren(h("div", {
@@ -445,8 +542,6 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         }));
         return;
       }
-      const canGpu = Boolean(isGpu?.());
-      const vq = layersRev || Date.now();
       grid.replaceChildren(...layers.map((layer) => {
         const isEditable = Boolean(layer.editable);
         const isSel = isEditable && layersSelected.has(layer.key);
@@ -494,11 +589,12 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
 
     const openLayersModal = safely(async () => {
       const cur = catalog.find((a) => a.id === selectedId);
-      if (!cur || cur.source !== "custom" || !cur.has_sources) return;
+      if (!cur || cur.source !== "custom") return;
       if ($("vh-layers-host-pill")) $("vh-layers-host-pill").textContent = cur.name;
       if ($("vh-layers-status")) $("vh-layers-status").textContent = "Loading layers…";
       if ($("vh-layers-modal")) $("vh-layers-modal").hidden = false;
       layersSelected.clear();
+      layersTab = "cuts";
       layersRev = Date.now();
       layersData = await req("GET", `/avatars/${encodeURIComponent(cur.id)}/layers`);
       syncLayersUi("");
@@ -513,6 +609,14 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     $("vh-layers-modal")?.addEventListener("click", (e) => {
       if (e.target === $("vh-layers-modal") && !layersBusy) closeLayersModal();
     });
+    $("vh-layers-tab-seg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-tab]");
+      if (!btn || btn.disabled) return;
+      layersTab = btn.dataset.tab;
+      syncLayersUi();
+      renderLayersGrid();
+    });
+    $("btn-vh-layers-rebundle")?.addEventListener("click", safely(() => runRebundle()));
     $("btn-vh-layers-clear")?.addEventListener("click", () => {
       layersSelected.clear();
       syncLayersUi();

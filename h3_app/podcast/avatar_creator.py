@@ -296,11 +296,11 @@ MOUTH_PROMPTS: dict[str, str] = {
 }
 
 EXPRESSION_PROMPTS: dict[str, str] = {
-    "smile": "warm happy smiling expression with gently upturned smile, bright smiling eyes, slightly raised cheerful eyebrows, and subtle rosy cheeks",
-    "surprised": "surprised expression with widened eyes, raised eyebrows, and a small surprised open mouth",
-    "shy": "shy bashful expression with soft rosy blush across the cheeks, slightly softened eyebrows, and a tiny bashful smile",
-    "angry": "playfully annoyed/angry expression with furrowed angled eyebrows, intense eyes, and a firm frown",
-    "sad": "gentle sad/empathetic expression with slightly upturned inner eyebrows, wistful eyes, and a soft downturned mouth",
+    "smile": "gentle happy smile with subtly upturned mouth corners, slightly softened happy lower eyelids, and light rosy inner-cheek blush (keep face contour, cheeks outline, and jawline 100% unchanged)",
+    "surprised": "surprised expression with raised eyebrows, slightly widened eyes, and a compact oval surprised mouth (keep face contour and jawline 100% unchanged)",
+    "shy": "shy bashful expression with soft rosy blush on the inner cheeks, slightly softened eyebrows, and a small bashful smile (keep face contour and jawline 100% unchanged)",
+    "angry": "playfully annoyed/angry expression with furrowed angled eyebrows and a small firm frown (keep face contour and jawline 100% unchanged)",
+    "sad": "gentle sad/empathetic expression with slightly upturned inner eyebrows and a soft small downturned mouth (keep face contour and jawline 100% unchanged)",
 }
 
 EXPRESSION_PRESETS: dict[str, tuple[str, ...]] = {
@@ -368,10 +368,10 @@ def _mouth_edit_prompt(desc: str) -> str:
 
 def _expression_edit_prompt(desc: str) -> str:
     return (
-        "Edit the attached character image. Change ONLY the facial expression (eyes, eyebrows, cheeks, and mouth). "
-        "Keep everything else pixel-identical: same head position and size, same hair silhouette, clothes, lighting, and solid #00B140 green background. "
-        "Do not move, zoom, crop, or redraw the head outline, hair, or clothing. "
-        f"New expression: {desc}. Match the exact drawing style and shading."
+        "Edit ONLY the inner facial expression (eyebrows, eyelids/eyes, mouth, and optional subtle inner-cheek blush) inside the attached character image. "
+        "Do NOT alter, move, widen, shrink, puff, or reshape the face contour, cheeks outline, chin, jawline, ears, head size, hair, headwear, neck, clothes, "
+        "lighting, or solid #00B140 green background—every pixel along the head outline, jawline, ears, hair, and clothing must stay 100% pixel-identical. "
+        f"New expression: {desc}. Match the exact drawing style, line weight, and shading of the original."
     )
 
 
@@ -800,11 +800,22 @@ def _chroma_key_rgba(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
                 bg_mask[cy, cx + 1] = True
                 q.append((cy, cx + 1))
 
-    # Also key enclosed pure chroma-key green pockets trapped between hair locks and shoulders
-    # (tight tolerance so natural green eyes or green outfits inside the character stay solid).
+    # Also key enclosed chroma-key green pockets trapped between hair locks, ears, jawline, and shoulders.
+    # Match any `cand` component that contains at least one strong chroma-green core pixel so shaded green
+    # edges inside the pocket are removed cleanly while natural green eyes/clothing stay solid.
     if bg_is_green:
-        enclosed_green = (dist < 24.0) & (green_dom > 70.0) & (g > 140.0)
-        bg_mask = bg_mask | enclosed_green
+        enclosed_core = (dist < 28.0) & (green_dom > 85.0) & (g > 145.0) & (r < 22.0)
+        if np.any(enclosed_core):
+            try:
+                from scipy import ndimage
+
+                labeled_c, _ = ndimage.label(cand)
+                pocket_labels = np.unique(labeled_c[enclosed_core])
+                pocket_labels = pocket_labels[pocket_labels > 0]
+                if len(pocket_labels):
+                    bg_mask = bg_mask | np.isin(labeled_c, pocket_labels)
+            except Exception:
+                bg_mask = bg_mask | enclosed_core
 
     # Soft anti-aliased edge ramp on the border around bg_mask + thorough green halo despill.
     fg_mask = ~bg_mask
@@ -1223,14 +1234,28 @@ def slice_and_pack_bcpuppet(
             })
 
     # 6. Expression overlays (optional)
+    #    Inset face_core_m slightly from the outer contour so subtle jawline/cheek shifts in an expression edit
+    #    never paint double-chins or green background slivers along the face outline.
+    expr_face_gate = face_core_m & (~hair_all_m)
+    try:
+        from scipy import ndimage
+
+        eroded_face = ndimage.binary_erosion(face_core_m, iterations=5)
+        if int(eroded_face.sum()) >= 200:
+            expr_face_gate = eroded_face & (~hair_all_m)
+    except Exception:
+        pass
+
     expressions_meta: list[dict[str, Any]] = []
     expr_items = expression_paths or {}
     for eid, epath in expr_items.items():
         if not Path(epath).is_file():
             continue
         er_rgb = _load_aligned(Path(epath))
-        diff = np.mean(np.abs(er_rgb.astype(np.float32) - base_f), axis=2)
-        changed = (diff > 14.0) & face_core_m & (~hair_all_m)
+        er_f = er_rgb.astype(np.float32)
+        er_green_dom = er_f[:, :, 1] - np.maximum(er_f[:, :, 0], er_f[:, :, 2])
+        diff = np.mean(np.abs(er_f - base_f), axis=2)
+        changed = (diff > 14.0) & expr_face_gate & (er_green_dom < 28.0)
         ebox = _bbox_of(changed, pad=8) or face_box
         patch_a = np.minimum(_feather_mask(_dilate_mask(changed, 7), 3), fg_alpha)
         tex_main = f"textures/expr_{eid}.png"
@@ -1545,22 +1570,108 @@ def _save_avatar_sources(
     return sdir
 
 
+def _cut_source_key(layer_id: str, role: str, tex_path: str, expr_id: str = "") -> str:
+    lid = str(layer_id or "").lower()
+    r = str(role or "").lower()
+    tp = str(tex_path or "").lower()
+    if expr_id:
+        return f"expr_{expr_id}"
+    if r in ("lid_l", "lid_r") or "closed" in lid:
+        return "lids"
+    if r == "mouth" or "mouth_" in tp:
+        for mk in MOUTH_PROMPTS:
+            if f"mouth_{mk}." in tp:
+                return f"mouth_{mk}"
+        return "partmap"
+    if lid == "body":
+        return "bald"
+    return "partmap"
+
+
+def _list_bundled_cuts(
+    avatar_store: podcast_avatars.PodcastAvatarStore,
+    avatar_id: str,
+) -> list[dict[str, Any]]:
+    """List every sliced PNG cut currently bundled inside `<avatar_id>.bcpuppet`."""
+    try:
+        model = avatar_store.read_model_json(avatar_id)
+    except Exception:
+        return []
+    cuts: list[dict[str, Any]] = []
+    seen_tex: set[str] = set()
+    for layer in model.get("layers") or []:
+        if not isinstance(layer, dict):
+            continue
+        lid = str(layer.get("id") or "")
+        role = str(layer.get("role") or "")
+        expr_id = str(layer.get("expression") or "")
+        w = int(layer.get("w") or 0)
+        h = int(layer.get("h") or 0)
+        frames = layer.get("frames")
+        visemes = layer.get("visemes") or []
+        if isinstance(frames, list) and frames:
+            for idx, ftex in enumerate(frames):
+                if not isinstance(ftex, str) or not ftex or ftex in seen_tex:
+                    continue
+                seen_tex.add(ftex)
+                vname = str(visemes[idx]) if idx < len(visemes) else Path(ftex).stem
+                cuts.append({
+                    "id": f"{lid}_{vname}",
+                    "label": f"Mouth Cut · {vname}",
+                    "role": role or "mouth",
+                    "texture": ftex,
+                    "w": w,
+                    "h": h,
+                    "source_key": _cut_source_key(lid, role, ftex, expr_id),
+                })
+        else:
+            tex = str(layer.get("texture") or "")
+            if tex and tex not in seen_tex:
+                seen_tex.add(tex)
+                label = lid.replace("_", " ").title()
+                cuts.append({
+                    "id": lid,
+                    "label": label,
+                    "role": role,
+                    "texture": tex,
+                    "w": w,
+                    "h": h,
+                    "source_key": _cut_source_key(lid, role, tex, expr_id),
+                })
+        talk_tex = str(layer.get("talk") or "")
+        if talk_tex and talk_tex not in seen_tex:
+            seen_tex.add(talk_tex)
+            cuts.append({
+                "id": f"{lid}_talk",
+                "label": f"{lid.replace('_', ' ').title()} (Talk)",
+                "role": f"{role}_talk" if role else "expr_talk",
+                "texture": talk_tex,
+                "w": w,
+                "h": h,
+                "source_key": _cut_source_key(lid, role, talk_tex, expr_id),
+            })
+    return cuts
+
+
 def list_avatar_source_layers(
     avatar_store: podcast_avatars.PodcastAvatarStore,
     avatar_id: str,
 ) -> dict[str, Any]:
-    """Return metadata and availability of editable source layers for a custom virtual host."""
+    """Return metadata, editable source layers, and current bundled `.bcpuppet` cuts for a custom virtual host."""
     entry = avatar_store.get_custom_avatar(avatar_id)
     if entry is None:
         raise H3Error(f"Custom virtual host '{avatar_id}' not found.")
     sdir = avatar_store.sources_dir(avatar_id)
     base_png = sdir / "base.png"
+    cuts = _list_bundled_cuts(avatar_store, entry["id"])
     if not base_png.is_file():
         return {
             "avatar_id": entry["id"],
             "name": entry["name"],
             "has_sources": False,
+            "dirty": False,
             "layers": [],
+            "cuts": cuts,
         }
     meta: dict[str, Any] = {}
     meta_path = sdir / "meta.json"
@@ -1596,8 +1707,10 @@ def list_avatar_source_layers(
         "width": int(meta.get("width") or 1024),
         "height": int(meta.get("height") or 1536),
         "has_sources": True,
+        "dirty": bool(meta.get("dirty", False)),
         "updated_at": str(entry.get("updated_at") or ""),
         "layers": layers_out,
+        "cuts": cuts,
     }
 
 
@@ -1621,6 +1734,77 @@ def resolve_avatar_source_layer_image(
     return target
 
 
+def rebundle_avatar_from_sources(
+    *,
+    avatar_store: podcast_avatars.PodcastAvatarStore,
+    avatar_id: str,
+    report: Callable[[str], None] = lambda _m: None,
+) -> dict[str, Any]:
+    """Re-slice all saved source layers in `<avatar_id>.sources/` and repack `.bcpuppet` in-place (pure Python, no GPU)."""
+    entry = avatar_store.get_custom_avatar(avatar_id)
+    if entry is None:
+        raise H3Error(f"Custom virtual host '{avatar_id}' not found.")
+    sdir = avatar_store.sources_dir(avatar_id)
+    base_png = sdir / "base.png"
+    if not base_png.is_file():
+        raise H3Error("This virtual host has no saved edit sources to rebundle.")
+
+    partmap_png = sdir / "partmap.png"
+    bald_png = sdir / "bald.png"
+    lids_png = sdir / "lids.png"
+    for req_name, req_path in (("partmap", partmap_png), ("bald", bald_png), ("lids", lids_png)):
+        if not req_path.is_file():
+            raise H3Error(f"Missing required core source layer '{req_name}.png'; regenerate it before rebundling.")
+
+    meta_path = sdir / "meta.json"
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    with Image.open(base_png) as bim:
+        bw, bh = bim.size
+    style = str(meta.get("style") or entry.get("style") or "anime")
+
+    mouth_paths: dict[str, Path] = {}
+    for mkey in MOUTH_PROMPTS:
+        mp = sdir / f"mouth_{mkey}.png"
+        if mp.is_file():
+            mouth_paths[mkey] = mp
+
+    expr_paths: dict[str, Path] = {}
+    for ek in EXPRESSION_PROMPTS:
+        ep = sdir / f"expr_{ek}.png"
+        if ep.is_file():
+            expr_paths[ek] = ep
+
+    report("Re-slicing layers & repacking .bcpuppet archive…")
+    display_name = str(entry.get("name") or avatar_id)
+    puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+        name=display_name,
+        style=style,
+        base_path=base_png,
+        partmap_path=partmap_png,
+        bald_path=bald_png,
+        lids_path=lids_png,
+        mouth_paths=mouth_paths,
+        expression_paths=expr_paths,
+    )
+    updated = avatar_store.update_custom_bcpuppet(
+        avatar_id,
+        puppet_bytes,
+        thumb_webp=thumb_webp,
+    )
+    meta["expressions"] = list(expr_paths.keys())
+    meta["width"] = int(meta.get("width") or bw)
+    meta["height"] = int(meta.get("height") or bh)
+    meta["style"] = style
+    meta["dirty"] = False
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return updated
+
+
 def regenerate_avatar_layers(
     *,
     avatar_store: podcast_avatars.PodcastAvatarStore,
@@ -1629,12 +1813,13 @@ def regenerate_avatar_layers(
     custom_note: str = "",
     seed: int = -1,
     steps: int = 12,
+    rebundle: bool = False,
     services: Any,
     runtime: RuntimeConfig,
     project: dict[str, Any] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
-    """Regenerate one or more raw edit layers for an existing custom avatar and repack `.bcpuppet` in-place."""
+    """Regenerate one or more raw edit layers for an existing custom avatar (optionally rebundling `.bcpuppet`)."""
     entry = avatar_store.get_custom_avatar(avatar_id)
     if entry is None:
         raise H3Error(f"Custom virtual host '{avatar_id}' not found.")
@@ -1699,47 +1884,12 @@ def regenerate_avatar_layers(
         )
         shutil.copy2(out_p, sdir / spec["filename"])
 
-    # Gather all available source files and re-slice/repack the .bcpuppet in-place
-    partmap_png = sdir / "partmap.png"
-    bald_png = sdir / "bald.png"
-    lids_png = sdir / "lids.png"
-    for req_name, req_path in (("partmap", partmap_png), ("bald", bald_png), ("lids", lids_png)):
-        if not req_path.is_file():
-            raise H3Error(f"Missing required core source layer '{req_name}.png'; include it in regeneration.")
-
-    mouth_paths: dict[str, Path] = {}
-    for mkey in MOUTH_PROMPTS:
-        mp = sdir / f"mouth_{mkey}.png"
-        if mp.is_file():
-            mouth_paths[mkey] = mp
-
-    expr_paths: dict[str, Path] = {}
-    for ek in EXPRESSION_PROMPTS:
-        ep = sdir / f"expr_{ek}.png"
-        if ep.is_file():
-            expr_paths[ek] = ep
-
-    meta["expressions"] = list(expr_paths.keys())
     meta["width"] = cw
     meta["height"] = ch
     meta["style"] = style
+    meta["dirty"] = True
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-    report("Re-slicing layers & repacking .bcpuppet archive…")
-    display_name = str(entry.get("name") or avatar_id)
-    puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
-        name=display_name,
-        style=style,
-        base_path=base_png,
-        partmap_path=partmap_png,
-        bald_path=bald_png,
-        lids_path=lids_png,
-        mouth_paths=mouth_paths,
-        expression_paths=expr_paths,
-    )
-    updated = avatar_store.update_custom_bcpuppet(
-        avatar_id,
-        puppet_bytes,
-        thumb_webp=thumb_webp,
-    )
-    return updated
+    if rebundle:
+        return rebundle_avatar_from_sources(avatar_store=avatar_store, avatar_id=avatar_id, report=report)
+    return entry

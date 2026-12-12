@@ -414,7 +414,7 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
             yield GenerationUpdate([str(paths["lids"])], "done")
         elif "Edit ONLY the mouth" in req.prompt:
             yield GenerationUpdate([str(paths["mouth_open"])], "done")
-        elif "Change ONLY the facial expression" in req.prompt:
+        elif "Edit ONLY the inner facial expression" in req.prompt:
             yield GenerationUpdate([str(paths["smile"])], "done")
         else:
             # Base portrait in I2I mode MUST use QWEN_EDIT_SIZE_MANUAL to respect target 1024x1536 aspect ratio!
@@ -1022,7 +1022,7 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
             yield GenerationUpdate([str(paths["lids"])], "done")
         elif "Edit ONLY the mouth" in req.prompt:
             yield GenerationUpdate([str(paths["mouth_open"])], "done")
-        elif "Change ONLY the facial expression" in req.prompt:
+        elif "Edit ONLY the inner facial expression" in req.prompt:
             yield GenerationUpdate([str(paths["smile"])], "done")
         else:
             yield GenerationUpdate([str(paths["base"])], "done")
@@ -1077,11 +1077,14 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
     aid = built["avatar"]["id"]
     assert built["avatar"]["has_sources"] is True
 
-    # 2. List editable layers
+    # 2. List editable layers + bundled sliced cuts
     layers_resp = client.get(f"/avatar/api/avatars/{aid}/layers")
     assert layers_resp.status_code == 200
     layers_payload = layers_resp.json()
     assert layers_payload["has_sources"] is True
+    assert layers_payload["dirty"] is False
+    assert len(layers_payload["cuts"]) >= 5
+    assert all(c.get("image_url") and c.get("source_key") for c in layers_payload["cuts"])
     by_key = {item["key"]: item for item in layers_payload["layers"]}
     assert by_key["base"]["editable"] is False and by_key["base"]["exists"] is True
     assert by_key["mouth_open"]["editable"] is True and by_key["mouth_open"]["exists"] is True
@@ -1092,7 +1095,7 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
     assert img_resp.headers["content-type"] == "image/png"
     assert "no-cache" in img_resp.headers.get("cache-control", "")
 
-    # 3. Regenerate ONLY mouth_open + generate expr_shy with a custom note
+    # 3. Regenerate ONLY mouth_open + generate expr_shy (deferred rebundle: does NOT repack .bcpuppet yet!)
     recorded_prompts.clear()
     regen_start = client.post(
         f"/avatar/api/avatars/{aid}/layers/regenerate",
@@ -1101,14 +1104,27 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
     assert regen_start.status_code == 200
     regen_res = _poll_vh_run(regen_start.json()["run"]["id"])
     assert regen_res["avatar"]["id"] == aid  # ID preserved in-place!
+    assert regen_res["rebundled"] is False
+    assert regen_res["layers"]["dirty"] is True
     assert len(recorded_prompts) == 2
     assert all("keep mouth neat and centered" in p for p in recorded_prompts)
+    assert any(item["key"] == "expr_shy" and item["exists"] for item in regen_res["layers"]["layers"])
 
-    # Repacked model.json now includes expr_shy!
+    # Before clicking Rebundle, model.json still has the old bundle (no expr_shy yet)
+    model_before_rebundle = client.get(f"/avatar/api/avatars/{aid}/model.json").json()
+    assert "expr_shy" not in {l["id"] for l in model_before_rebundle["layers"]}
+
+    # 3b. Click Rebundle .bcpuppet (fast pure-Python, clears dirty, updates model.json & cuts)
+    rebundle_resp = client.post(f"/avatar/api/avatars/{aid}/layers/rebundle", json={})
+    assert rebundle_resp.status_code == 200
+    rebundle_data = rebundle_resp.json()
+    assert rebundle_data["avatar"]["id"] == aid
+    assert rebundle_data["layers"]["dirty"] is False
+    assert any(c["id"] == "expr_shy" for c in rebundle_data["layers"]["cuts"])
+
     model_after = client.get(f"/avatar/api/avatars/{aid}/model.json").json()
     layer_ids = {l["id"] for l in model_after["layers"]}
     assert "expr_shy" in layer_ids
-    assert any(item["key"] == "expr_shy" and item["exists"] for item in regen_res["layers"]["layers"])
 
     # 4. Persistent Workshop sync exports & imports .sources/ too
     archive_path = tmp_path / "vh_sync.zip"

@@ -366,21 +366,43 @@ def install_avatar_routes(
             headers={"Cache-Control": cache_hdr},
         )
 
-    @app.get(f"{api}/avatars/{{avatar_id}}/layers", include_in_schema=False)
-    @guarded
-    def avatar_layers_route(avatar_id: str):
-        info = podcast_avatar_creator.list_avatar_source_layers(avatar_store(), avatar_id)
+    def _attach_layer_urls(info: dict[str, Any]) -> dict[str, Any]:
         enc_id = info["avatar_id"]
         for layer in info.get("layers") or []:
             if layer.get("exists"):
                 layer["image_url"] = f"{api}/avatars/{enc_id}/layers/{layer['key']}/image"
+        for cut in info.get("cuts") or []:
+            if cut.get("texture"):
+                cut["image_url"] = f"{api}/avatars/{enc_id}/tex/{cut['texture']}"
         return info
+
+    @app.get(f"{api}/avatars/{{avatar_id}}/layers", include_in_schema=False)
+    @guarded
+    def avatar_layers_route(avatar_id: str):
+        info = podcast_avatar_creator.list_avatar_source_layers(avatar_store(), avatar_id)
+        return _attach_layer_urls(info)
 
     @app.get(f"{api}/avatars/{{avatar_id}}/layers/{{layer_key}}/image", include_in_schema=False)
     @guarded
     def avatar_layer_image_route(avatar_id: str, layer_key: str):
         path = podcast_avatar_creator.resolve_avatar_source_layer_image(avatar_store(), avatar_id, layer_key)
         return file_response(path, cache="private, no-cache", media_type="image/png")
+
+    @app.post(f"{api}/avatars/{{avatar_id}}/layers/rebundle", include_in_schema=False)
+    @guarded
+    def rebundle_avatar_layers_route(avatar_id: str):
+        av_store = avatar_store()
+        updated = podcast_avatar_creator.rebundle_avatar_from_sources(
+            avatar_store=av_store,
+            avatar_id=avatar_id,
+        )
+        layers_info = _attach_layer_urls(podcast_avatar_creator.list_avatar_source_layers(av_store, updated["id"]))
+        return {
+            "avatar": updated,
+            "avatars": av_store.list_presets(),
+            "layers": layers_info,
+            "status": f"Rebundled .bcpuppet for '{updated['name']}'!",
+        }
 
     @app.post(f"{api}/avatars/{{avatar_id}}/layers/regenerate", include_in_schema=False)
     @guarded
@@ -400,6 +422,7 @@ def install_avatar_routes(
         if not layer_keys:
             raise H3Error("Select at least one layer to regenerate.")
         custom_note = str(body.get("custom_note") or "").strip()
+        rebundle = bool(body.get("rebundle", False))
         seed = int(body.get("seed") if body.get("seed") is not None else -1)
         steps = int(body.get("steps") if body.get("steps") is not None else 12)
         pid = str(body.get("project_id") or "").strip()
@@ -414,7 +437,7 @@ def install_avatar_routes(
             def _report(msg: str) -> None:
                 if msg.startswith("["):
                     step_counter[0] += 1
-                pct = min(95, int(round((step_counter[0] / max(1, total + 1)) * 100)))
+                pct = min(95, int(round((step_counter[0] / max(1, total + (1 if rebundle else 0))) * 100)))
                 if set_run_progress:
                     set_run_progress(active_run.id, stage=msg, percent=pct)
 
@@ -426,22 +449,25 @@ def install_avatar_routes(
                 custom_note=custom_note,
                 seed=seed,
                 steps=steps,
+                rebundle=rebundle,
                 services=gen_services,
                 runtime=rt,
                 project=proj,
                 report=_report,
             )
-            layers_info = podcast_avatar_creator.list_avatar_source_layers(av_store, updated["id"])
-            for layer in layers_info.get("layers") or []:
-                if layer.get("exists"):
-                    layer["image_url"] = f"{api}/avatars/{updated['id']}/layers/{layer['key']}/image"
+            layers_info = _attach_layer_urls(podcast_avatar_creator.list_avatar_source_layers(av_store, updated["id"]))
             if set_run_progress:
-                set_run_progress(active_run.id, stage="Layers updated", percent=100)
+                set_run_progress(active_run.id, stage="Layers regenerated", percent=100)
             active_run.result = {
                 "avatar": updated,
                 "avatars": av_store.list_presets(),
                 "layers": layers_info,
-                "status": f"Regenerated {total} layer{'s' if total != 1 else ''} for '{updated['name']}'!",
+                "rebundled": rebundle,
+                "status": (
+                    f"Regenerated {total} layer{'s' if total != 1 else ''} & rebundled '{updated['name']}'!"
+                    if rebundle
+                    else f"Regenerated {total} layer{'s' if total != 1 else ''}. Review, then click Rebundle .bcpuppet when ready."
+                ),
             }
             yield active_run.result["status"]
 
