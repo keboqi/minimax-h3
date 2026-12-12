@@ -338,6 +338,10 @@ def generate_base_avatar(
             canvas.paste(rgb_im, (ox, oy))
             rgb_im = canvas
         rgb_im.save(base_png, "PNG")
+    # Save a chroma-keyed transparent RGBA preview so the UI never shows the raw green screen.
+    base_arr = np.asarray(Image.open(base_png).convert("RGB"), dtype=np.uint8)
+    prev_rgb, prev_alpha = _chroma_key_rgba(base_arr)
+    Image.fromarray(np.dstack([prev_rgb, prev_alpha]), mode="RGBA").save(ddir / "base_preview.png", "PNG")
 
     meta = {
         "draft_id": draft_id,
@@ -358,8 +362,14 @@ def generate_base_avatar(
 # ---------------------------------------------------------------------------
 
 
-def _chroma_key_alpha(rgb: np.ndarray) -> np.ndarray:
-    """Compute foreground alpha in [0, 255] by keying against the 4-corner solid background color."""
+def _chroma_key_rgba(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Border-connected green-screen chroma key + edge despill -> (despilled_rgb, alpha_uint8).
+
+    Only keys background pixels reachable from the image borders (so green eyes/clothes inside
+    the character are never punched out), and despills green fringe along the silhouette edge.
+    """
+    from collections import deque
+
     h, w, _ = rgb.shape
     pad = max(4, min(20, w // 40))
     corners = np.concatenate(
@@ -372,11 +382,81 @@ def _chroma_key_alpha(rgb: np.ndarray) -> np.ndarray:
         axis=0,
     )
     bg = np.median(corners, axis=0).astype(np.float32)
-    diff = rgb.astype(np.float32) - bg
+    f = rgb.astype(np.float32)
+    r, g, b = f[:, :, 0], f[:, :, 1], f[:, :, 2]
+    diff = f - bg
     dist = np.sqrt(np.sum(diff * diff, axis=2))
-    # Smooth key ramp between dist 38 (fully transparent) and 78 (fully opaque)
-    alpha = np.clip((dist - 38.0) / 40.0, 0.0, 1.0)
-    return (alpha * 255.0).astype(np.uint8)
+
+    # Candidate background: close to corner color OR clearly green-screen dominant when bg is green.
+    bg_is_green = bool(bg[1] > max(bg[0], bg[2]) + 25.0)
+    green_dom = g - np.maximum(r, b)
+    cand = dist < 82.0
+    if bg_is_green:
+        cand = cand | ((green_dom > 28.0) & (g > 75.0) & (dist < 145.0))
+
+    # Flood-fill connected background starting from all border candidate pixels (C-fast via scipy if available).
+    try:
+        from scipy import ndimage
+
+        labeled, _ = ndimage.label(cand)
+        border_labels = np.unique(
+            np.concatenate([labeled[0, :], labeled[h - 1, :], labeled[:, 0], labeled[:, w - 1]])
+        )
+        border_labels = border_labels[border_labels > 0]
+        bg_mask = np.isin(labeled, border_labels) if len(border_labels) else np.zeros((h, w), dtype=bool)
+    except Exception:
+        bg_mask = np.zeros((h, w), dtype=bool)
+        q: deque[tuple[int, int]] = deque()
+        for x in range(w):
+            if cand[0, x] and not bg_mask[0, x]:
+                bg_mask[0, x] = True
+                q.append((0, x))
+            if cand[h - 1, x] and not bg_mask[h - 1, x]:
+                bg_mask[h - 1, x] = True
+                q.append((h - 1, x))
+        for y in range(1, h - 1):
+            if cand[y, 0] and not bg_mask[y, 0]:
+                bg_mask[y, 0] = True
+                q.append((y, 0))
+            if cand[y, w - 1] and not bg_mask[y, w - 1]:
+                bg_mask[y, w - 1] = True
+                q.append((y, w - 1))
+        while q:
+            cy, cx = q.popleft()
+            if cy > 0 and cand[cy - 1, cx] and not bg_mask[cy - 1, cx]:
+                bg_mask[cy - 1, cx] = True
+                q.append((cy - 1, cx))
+            if cy + 1 < h and cand[cy + 1, cx] and not bg_mask[cy + 1, cx]:
+                bg_mask[cy + 1, cx] = True
+                q.append((cy + 1, cx))
+            if cx > 0 and cand[cy, cx - 1] and not bg_mask[cy, cx - 1]:
+                bg_mask[cy, cx - 1] = True
+                q.append((cy, cx - 1))
+            if cx + 1 < w and cand[cy, cx + 1] and not bg_mask[cy, cx + 1]:
+                bg_mask[cy, cx + 1] = True
+                q.append((cy, cx + 1))
+
+    # Soft anti-aliased edge ramp on the 1-2px border around bg_mask + despill green halo.
+    fg_mask = ~bg_mask
+    alpha_f = fg_mask.astype(np.float32)
+    edge_band = fg_mask & _dilate_mask(bg_mask, size=5)
+    if bg_is_green and np.any(edge_band):
+        spill = np.clip((green_dom - 6.0) / 52.0, 0.0, 1.0)
+        alpha_f[edge_band] = np.clip(1.0 - spill[edge_band] * 0.85, 0.0, 1.0)
+    alpha = (alpha_f * 255.0).astype(np.uint8)
+
+    out_rgb = rgb.copy()
+    if bg_is_green:
+        despill_band = edge_band & (green_dom > 4.0)
+        if np.any(despill_band):
+            rb_cap = np.minimum(255.0, np.maximum(r[despill_band], b[despill_band]) + 4.0)
+            out_rgb[despill_band, 1] = np.minimum(out_rgb[despill_band, 1], rb_cap.astype(np.uint8))
+    return out_rgb, alpha
+
+
+def _chroma_key_alpha(rgb: np.ndarray) -> np.ndarray:
+    """Compute foreground alpha in [0, 255] via border-connected chroma key."""
+    return _chroma_key_rgba(rgb)[1]
 
 
 def _classify_partmap(partmap_rgb: np.ndarray, fg_mask: np.ndarray) -> dict[str, np.ndarray]:
@@ -457,9 +537,9 @@ def slice_and_pack_bcpuppet(
     bald_rgb = _load_aligned(bald_path)
     lids_rgb = _load_aligned(lids_path)
 
-    fg_alpha = _chroma_key_alpha(base_rgb)
+    base_rgb, fg_alpha = _chroma_key_rgba(base_rgb)
     fg_mask = fg_alpha > 20
-    bald_alpha = _chroma_key_alpha(bald_rgb)
+    bald_rgb, bald_alpha = _chroma_key_rgba(bald_rgb)
 
     parts = _classify_partmap(part_rgb, fg_mask)
 

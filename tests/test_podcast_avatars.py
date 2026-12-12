@@ -469,10 +469,14 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
     draft_id = base_done["result"]["draft"]["draft_id"]
     preview_url = base_done["result"]["preview_url"]
 
-    # Verify draft preview image loads cleanly
+    # Verify draft preview image loads cleanly AND has transparent background (green auto-keyed)
     r_prev = client.get(preview_url)
     assert r_prev.status_code == 200
     assert r_prev.content.startswith(b"\x89PNG")
+    from PIL import Image
+    prev_im = Image.open(io.BytesIO(r_prev.content))
+    assert prev_im.mode == "RGBA"
+    assert prev_im.getpixel((0, 0))[3] == 0  # corner green background keyed transparent!
 
     # Step 2: Auto-generate layers & pack .bcpuppet, bound to host_a
     r_build = client.post(

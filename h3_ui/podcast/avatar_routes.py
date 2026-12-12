@@ -69,10 +69,12 @@ def install_avatar_routes(
     @guarded
     def avatar_draft_image_route(draft_id: str):
         ddir = podcast_avatar_creator._draft_dir(avatar_store().root, draft_id)
+        preview_png = ddir / "base_preview.png"
         base_png = ddir / "base.png"
-        if not base_png.is_file():
+        target = preview_png if preview_png.is_file() else base_png
+        if not target.is_file():
             raise HTTPException(status_code=404, detail="Draft portrait not found")
-        return file_response(base_png, cache="private, max-age=3600", media_type="image/png")
+        return file_response(target, cache="private, max-age=3600", media_type="image/png")
 
     @app.post(f"{api}/avatars/create/base", include_in_schema=False)
     @guarded
