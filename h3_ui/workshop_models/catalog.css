@@ -1,0 +1,31 @@
+section { color: var(--body-text-color); font: 14px/1.45 var(--font); }
+fieldset { margin: 0; border: 0; padding: 0; min-width: 0; }
+[hidden] { display: none !important; }
+.toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.toolbar strong, #matches { margin-right: auto; }
+button, select, input[type=search] {
+  border: 1px solid var(--border-color-primary); border-radius: 8px; padding: 7px 11px;
+  color: inherit; background: var(--background-fill-primary); font: inherit; max-width: 100%;
+}
+button, label, select { cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+button:hover:enabled, .entry:hover { background: var(--background-fill-secondary); }
+button.primary:enabled { background: var(--button-primary-background-fill); color: var(--button-primary-text-color); }
+button.danger { background: #b42318; color: white; }
+button.danger:hover:enabled { background: #941d15; }
+#query { flex: 1 1 260px; min-width: 0; }
+#list { overflow: auto; max-height: 58vh; border-radius: 10px; border: 1px solid var(--border-color-primary); }
+.entry { display: grid; align-items: center; grid-template-columns: auto minmax(0,1fr) auto; gap: 12px; padding: 10px 14px; }
+.entry + .entry { border-top: 1px solid var(--border-color-primary); }
+.entry:has(:checked) { background: color-mix(in srgb, var(--color-accent) 10%, transparent); }
+.entry span { overflow-wrap: anywhere; }
+.entry small { display: block; color: var(--body-text-color-subdued); font-size: 12px; }
+.details { text-align: right; font-variant-numeric: tabular-nums; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24vh; overflow: auto; font: inherit; }
+pre:not(:empty), #approval { padding: 10px; margin-bottom: 8px; background: var(--background-fill-secondary); border-radius: 8px; }
+.error { border-left: 3px solid #d97706; }
+@media (max-width: 600px) {
+  .entry { grid-template-columns: auto minmax(0,1fr); gap: 5px 10px; }
+  .details { grid-column: 2; text-align: left; }
+  .details small { display: inline; padding-left: 8px; }
+}

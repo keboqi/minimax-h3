@@ -1,5 +1,6 @@
 """Workshop behavior without downloading models or allocating a GPU."""
 import ast
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -241,6 +242,32 @@ class ModelManagerTests(unittest.TestCase):
         self.assertTrue(self.manager._path(second).is_file())
         self.volume.commit.assert_not_called()
 
+    def test_review_expires_if_file_changes(self):
+        path = self.manager._path("turbo_lora")
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"old")
+        review, _ = self.manager.review_removal(["turbo_lora"])
+        path.write_bytes(b"replacement")
+        result = self.manager.remove(["turbo_lora"], True, reviewed=review)
+        self.assertIn("Review removal again", result.message)
+        self.assertEqual(path.read_bytes(), b"replacement")
+        self.volume.commit.assert_not_called()
+
+    def test_inventory_isolates_file_read_errors(self):
+        original = manager_module.model_file_size
+        bad = self.manager._path("turbo_lora")
+
+        def inspect(path):
+            if path == bad:
+                raise PermissionError("unreadable")
+            return original(path)
+
+        with patch.object(manager_module, "model_file_size", side_effect=inspect) as probe:
+            states = {row[0]: row[3] for row in self.manager.refresh()}
+        self.assertEqual(probe.call_count, len({model_manifest_key(s) for s in MODEL_SPECS.values()}))
+        self.assertEqual(states["turbo_lora"], "Unavailable")
+        self.assertEqual(states["text_encoder"], "Missing")
+
     def test_unknown_keys_rejected_before_mutation(self):
         with self.assertRaises(ValueError):
             self.manager.download(["../anything"])
@@ -300,8 +327,12 @@ class ModelManagerTests(unittest.TestCase):
                           (models_tab._id, "select") in map(tuple, dep["targets"]) and
                           ui.fns[dep["id"]].fn.__name__ == "load")
         load = ui.fns[load_event["id"]].fn
-        rows, _, _, visible, *_ = load(None, [], "", "Soundstage", "Missing")
-        self.assertTrue(rows)
+        payload, approval = load()
+        self.assertIsNone(approval)
+        data = json.loads(payload)
+        visible = [key for key, _, _, state, *_ in data["rows"]
+                   if data["families"][key] == "Soundstage" and state == "Missing"]
+        self.assertEqual(data["canonical"]["singularity_fl2va"], data["canonical"]["singularity_ref2va"])
         self.assertIn("soundstage_sam31", visible)
         self.assertTrue(all(key.startswith("soundstage_") for key in visible))
 
@@ -605,13 +636,7 @@ class ModelManagerTests(unittest.TestCase):
 
         self.assertEqual(ast.unparse(install.args[0]), "*WORKSHOP_REQUIREMENTS")
         self.assertIn("openai>=3.16.2,<4", WORKSHOP_REQUIREMENTS)
-        # Only inspect the CPU image's local file mounts, not the GPU image's mounts.
-        files = next(node for node in ast.walk(tree) if isinstance(node, ast.For)
-                     and isinstance(node.iter, ast.Tuple)
-                     and any(isinstance(item, ast.Constant) and item.value == "h3_workshop.py"
-                             for item in node.iter.elts))
-        self.assertIn("prompts/prompt.txt", [item.value for item in files.iter.elts])
-        self.assertIn("h3_workshop_requirements.py", [item.value for item in files.iter.elts])
+        # Actual CPU file and package mounts are checked in test_workshop_image.
         self.assertTrue((source.parent / "prompts" / "prompt.txt").read_text(encoding="utf-8").strip())
 
 

@@ -1,0 +1,43 @@
+<section aria-label="Model catalog">
+  <div class="toolbar">
+    <strong id="totals">Loading inventory…</strong>
+    <button id="refresh">Refresh inventory</button>
+    <button id="measure" disabled>Measure folder sizes</button>
+  </div>
+  <fieldset disabled>
+    <div class="toolbar">
+      <select id="preset" aria-label="Preset"><option value="">Choose a preset…</option></select>
+      <button id="add">Add preset</button>
+      <button id="retry" hidden>Select failed items</button>
+    </div>
+    <div class="toolbar">
+      <input id="query" type="search" aria-label="Search models" placeholder="Search name, file, repository or preset">
+      <select id="family" aria-label="Family"><option value="">All families</option></select>
+      <select id="state" aria-label="Status"><option value="">Any status</option>
+        <option>Installed</option><option>Missing</option><option>Unverified / incomplete</option><option>Unavailable</option>
+      </select>
+      <label><input type="checkbox" id="only"> Selected only</label>
+      <button id="reset">Reset filters</button>
+    </div>
+    <div class="toolbar">
+      <span id="matches"></span>
+      <button id="installed">Select installed</button>
+      <button id="missing">Select missing</button>
+      <button id="incomplete">Select incomplete</button>
+      <button id="clear">Clear selection</button>
+    </div>
+    <div class="toolbar">
+      <strong id="summary" aria-live="polite"></strong>
+      <button id="download" class="primary">Download / update selected</button>
+      <button id="review">Review removal</button>
+    </div>
+    <div id="approval" hidden>
+      <pre id="preview"></pre>
+      <button id="cancel">Cancel</button>
+      <button id="remove" class="danger">Confirm removal</button>
+    </div>
+  </fieldset>
+  <pre id="message" role="status"></pre>
+  <div id="list" role="group" aria-label="Models"></div>
+  <p id="empty" hidden>No matching models. Change your search or reset filters.</p>
+</section>

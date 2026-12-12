@@ -78,6 +78,9 @@ class WorkshopImageIsolationTests(unittest.TestCase):
         self.assertEqual(len(remote_dirs), len(set(remote_dirs)))
         self.assertTrue(all(call.kwargs["copy"] is False for call in (*file_mounts, *dir_mounts)))
         self.assertIn("/opt/h3/gradio_app.py", remote_files)
+        self.assertIn("/opt/h3/h3_workshop.py", remote_files)
+        self.assertIn("/opt/h3/h3_workshop_requirements.py", remote_files)
+        self.assertIn("/opt/h3/prompts/prompt.txt", remote_files)
         for name in ns["PROMPT_FILES"]:
             self.assertIn(f"/opt/h3/prompts/{name}", remote_files)
         self.assertEqual(set(remote_dirs), {"/opt/h3/h3_app", "/opt/h3/h3_ui"})

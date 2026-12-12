@@ -211,12 +211,26 @@ def model_file_matches_manifest(
 ) -> bool:
     """Return whether a local model matches its recorded source and size."""
     path = Path(root) / spec.folder / spec.local_name
-    if not path.is_file():
-        return False
     try:
-        size = path.stat().st_size
+        size = model_file_size(path)
     except OSError:
         return False
+    return size is not None and model_size_matches_manifest(manifest, spec, size)
+
+
+def model_file_size(path: Path) -> int | None:
+    """Read presence and size from a single filesystem observation."""
+    import stat
+
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return info.st_size if stat.S_ISREG(info.st_mode) else None
+
+
+def model_size_matches_manifest(manifest: dict[str, Any], spec: ModelSpec, size: int) -> bool:
+    """Check an already inspected regular file against its recorded source and size."""
     if size < spec.minimum_size:
         return False
 
