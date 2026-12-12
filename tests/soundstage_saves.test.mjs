@@ -128,3 +128,86 @@ test("reconcile preserves video effects toggles and saveSettings awaits server r
   assert.equal(done, true);
   assert.equal(state.project.settings.temperature, 0.75);
 });
+
+test("video_style patch updates state in-place without tearing down player or header", async () => {
+  const calls = [];
+  const renders = {header: 0, settings: 0, steps: 0, video: [], actions: 0, player: 0, sync: 0};
+  const stillsRef = {shots: [{index: 0, depth_meta: {auto_strength: 0.8, depth_strength: 0.8, parallax_scale: 1.0}}]};
+  const state = {
+    project: {
+      name: "A",
+      video: {
+        style: "Old style",
+        preset: "Digital painting",
+        orientation: "landscape",
+        subtitles: true,
+        subtitle_size: 100,
+        effects_enabled: true,
+        effects_override_reduced_motion: false,
+        export_resolution: "720p",
+        plan: {
+          rows: [{index: 0, status: "drawn"}],
+          subjects: [{key: "mia", kind: "characters", portrait_current: true}],
+          counts: {drawn: 1, changed: 0, todo: 0},
+        },
+        stills: stillsRef,
+      },
+    },
+  };
+  const noop = () => {};
+  const {saves} = createProjects({
+    state,
+    api: async (path, {body}) => {
+      calls.push({path, body});
+      if (path.includes("patch=1")) {
+        return {
+          name: "A",
+          video_patch: {
+            style: body.video_style,
+            preset: "Pixel art",
+            depth_style: {flat: true, parallax_scale: 0.0},
+            row_statuses: ["changed"],
+            counts: {drawn: 0, changed: 1, todo: 0},
+            portrait_current: {mia: false},
+          },
+        };
+      }
+      return {name: "A", video: {...state.project.video, engine: body.video_engine}};
+    },
+    named: (path, name) => `${path}${path.includes("?") ? "&" : "?"}name=${name}`,
+    scope: () => "A:1",
+    renderSaveState: noop,
+    renderHeader: () => { renders.header++; },
+    renderSteps: () => { renders.steps++; },
+    renderSettings: () => { renders.settings++; },
+    renderScript: noop, queueEstimate: noop,
+    renderVideo: (opts) => { renders.video.push(opts); },
+    renderActions: () => { renders.actions++; },
+    renderPlayer: () => { renders.player++; },
+    sync: () => { renders.sync++; },
+    castAnswered: noop, toast: noop,
+  });
+
+  saves.queue("A", "video", {video_style: "Crisp pixel art"}, 0);
+  await saves.flush("A");
+  assert.equal(calls[0].path, "/project/video?patch=1&name=A");
+  assert.equal(state.project.video.preset, "Pixel art");
+  assert.equal(state.project.video.plan.rows[0].status, "changed");
+  assert.deepEqual(state.project.video.plan.counts, {drawn: 0, changed: 1, todo: 0});
+  assert.equal(state.project.video.plan.subjects[0].portrait_current, false);
+  assert.equal(state.project.video.stills, stillsRef);
+  assert.equal(state.project.video.stills.shots[0].depth_meta.depth_strength, 0);
+  assert.equal(state.project.video.stills.shots[0].depth_meta.parallax_scale, 0);
+  assert.equal(renders.player, 0);
+  assert.equal(renders.header, 0);
+  assert.equal(renders.settings, 0);
+  assert.deepEqual(renders.video, [{patch: true}]);
+  assert.equal(renders.sync, 1);
+
+  // Heavy fields like video_engine still use the full endpoint and re-render.
+  saves.queue("A", "video", {video_engine: "flux3"}, 0);
+  await saves.flush("A");
+  assert.equal(calls[1].path, "/project/video?name=A");
+  assert.equal(renders.player, 1);
+  assert.equal(renders.header, 1);
+});

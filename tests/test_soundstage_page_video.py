@@ -2037,6 +2037,30 @@ class SoundstagePageVideoTests(unittest.TestCase):
                                                         {"start": 2.0, "end": 4.0, "fade": 0.4167, "transition": "whip_pan", "effects": []}]}
         self.assertIsNotNone(page_video.effect_scene(only_optical, {"sounds": []}))
 
+    def test_video_style_patch_fast_path_skips_heavy_inventory_and_planning_mix(self):
+        from h3_ui.soundstage import effects_pass, page_video, visuals
+
+        self.ok(self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(PLAN)}))
+        self.ok(self.client.post(f"{API}/project/video/draw", params=NAME))
+        self.assertIsNone(self.wait()["error"])
+
+        with (
+            patch.object(effects_pass, "inventory", side_effect=AssertionError("inventory should not run on style patch")),
+            patch.object(page_video, "planning_mix", side_effect=AssertionError("planning_mix should not run on style patch")),
+            patch.object(visuals, "preview_images", side_effect=AssertionError("preview_images should not run on style patch")),
+        ):
+            res = self.ok(self.client.patch(
+                f"{API}/project/video",
+                params={**NAME, "patch": "1"},
+                json={"video_style": STYLE_PRESETS["Pixel art"]},
+            ))
+        patch_data = res["video_patch"]
+        self.assertEqual(patch_data["preset"], "Pixel art")
+        self.assertEqual(patch_data["depth_style"], {"flat": True, "parallax_scale": 0.0})
+        self.assertEqual(patch_data["row_statuses"], ["changed", "changed"])
+        self.assertEqual(patch_data["counts"], {"drawn": 0, "changed": 2, "todo": 0})
+        self.assertIn("portrait_current", patch_data)
+
 
 if __name__ == "__main__":
     unittest.main()

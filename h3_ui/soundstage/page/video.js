@@ -636,7 +636,12 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
   function pickStyle(name) {
     const style = state.boot.video.styles[name];
     // By text, so a project on a preset's earlier wording moves to the current one.
-    if (style && style !== state.project.video.style) saveVideo({video_style: style});
+    if (style && style !== state.project.video.style) {
+      state.project.video.style = style;
+      state.project.video.preset = name;
+      renderSettings({patch: true});
+      saveVideo({video_style: style});
+    }
   }
 
   const engineLabel = (video) => state.boot.video.engines.find((engine) => engine.id === video.engine)?.label || "this model";
@@ -655,13 +660,59 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
   const minimum = (limit) => `at least ${plural(limit, "shot")}`;
   const FRAMES = {landscape: "Landscape 16:9", portrait: "Portrait 9:16"};
 
+  /** Update the open How it's drawn dialog in-place for lightweight setting changes (style, frame,
+   *  export resolution, continuity) without tearing down the 16+ style cards and preview images. */
+  function updateDrawingInPlace() {
+    const dialog = $("style-dialog");
+    const boot = state.boot.video;
+    const video = state.project?.video;
+    if (!dialog?.open || !video) return false;
+    const cards = dialog.querySelectorAll(".style-card[data-preset]");
+    if (!cards.length) return false;
+    for (const card of cards) {
+      const selected = card.dataset.preset === video.preset;
+      if (selected) card.setAttribute("aria-current", "true");
+      else card.removeAttribute("aria-current");
+      const pick = card.querySelector(".style-pick");
+      if (pick) pick.setAttribute("aria-pressed", String(selected));
+      const label = card.querySelector(".style-name");
+      if (label) {
+        const chip = label.querySelector(".chip");
+        if (selected && !chip) label.append(h("span", {class: "chip"}, "Current"));
+        else if (!selected && chip) chip.remove();
+      }
+    }
+    for (const button of dialog.querySelectorAll("[data-orientation]")) {
+      button.setAttribute("aria-pressed", String(button.dataset.orientation === video.orientation));
+    }
+    for (const button of dialog.querySelectorAll("[data-export-resolution]")) {
+      button.setAttribute("aria-pressed", String(button.dataset.exportResolution === (video.export_resolution || "720p")));
+    }
+    const continuity = dialog.querySelector("[data-continuity]");
+    if (continuity) continuity.checked = Boolean(video.continuity);
+    const artDetails = dialog.querySelector(".art-direction-more");
+    if (artDetails) {
+      const custom = video.preset === boot.custom_style;
+      const summary = artDetails.querySelector("summary");
+      if (summary) summary.textContent = custom ? "Art direction · Custom" : "Art direction";
+      if (custom) artDetails.open = true;
+      const textarea = artDetails.querySelector("textarea");
+      if (textarea && document.activeElement !== textarea && textarea.value !== video.style) {
+        textarea.value = video.style;
+      }
+    }
+    return true;
+  }
+
   /** How it's drawn, at the start of the bottom bar on Illustrate so it's always at hand: the style
    *  with its preview and the other settings in a line. It opens the window with every control. */
-  function renderSettings() {
+  function renderSettings({patch = false} = {}) {
     const chip = $("drawn-chip");
     const boot = state.boot.video;
     const video = state.project.video;
-    if ($("style-dialog").open) renderDrawing();
+    if ($("style-dialog").open) {
+      if (!patch || !updateDrawingInPlace()) renderDrawing();
+    }
     chip.onclick = openDrawing;
     chip.title = `${boot.style_uses[video.preset] || "Your own art direction"}. Characters ${video.continuity ? "kept consistent" : "drawn freely"}. `
       + "Change the style, frame, image model or shots.";
@@ -800,13 +851,23 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
                     : "MoGe-3 surface normals sharpen 3D relighting, reflections, rain wetness, and cast shadows.")) : null,
           h("div", {class: "field"}, h("span", {class: "label"}, "Frame"),
             h("div", {class: "seg", role: "group", "aria-label": "Frame"}, Object.entries(FRAMES).map(([id, label]) => h("button", {
-              type: "button", "aria-pressed": String(video.orientation === id), disabled: busy,
-              onclick: () => video.orientation !== id && saveVideo({video_orientation: id})}, label))),
+              type: "button", "data-orientation": id, "aria-pressed": String(video.orientation === id), disabled: busy,
+              onclick: () => {
+                if (state.project.video.orientation === id) return;
+                state.project.video.orientation = id;
+                renderSettings({patch: true});
+                saveVideo({video_orientation: id});
+              }}, label))),
             h("span", {class: "muted small"}, "Wide for screens and slides, tall for phones. Drawn shots redraw in the new frame.")),
           h("div", {class: "field"}, h("span", {class: "label"}, "Export resolution"),
             h("div", {class: "seg", role: "group", "aria-label": "Export resolution"}, [["720p", "720p (fast)"], ["1080p", "1080p (HD)"]].map(([id, label]) => h("button", {
-              type: "button", "aria-pressed": String((video.export_resolution || "720p") === id), disabled: busy,
-              onclick: () => (video.export_resolution || "720p") !== id && saveVideo({video_export_resolution: id})}, label))),
+              type: "button", "data-export-resolution": id, "aria-pressed": String((video.export_resolution || "720p") === id), disabled: busy,
+              onclick: () => {
+                if ((state.project.video.export_resolution || "720p") === id) return;
+                state.project.video.export_resolution = id;
+                renderSettings({patch: true});
+                saveVideo({video_export_resolution: id});
+              }}, label))),
             h("span", {class: "muted small"}, "Resolution used when clicking Save to Media.")),
           videoField("Minimum shots", h("span", {class: "range-row"},
             h("input", {type: "range", min: boot.limits[0], max: boot.limits[1], step: 1, value: video.limit, disabled: busy,
@@ -814,8 +875,12 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
                         onchange: (event) => saveVideo({video_limit: Number(event.target.value)})}), limitCount),
             "A floor: the planner adds images where the story needs them, up to one per 2 seconds."),
           h("div", {class: "field"}, h("span", {class: "label"}, "Characters"),
-            h("label", {class: "check"}, h("input", {type: "checkbox", checked: video.continuity, disabled: busy,
-              onchange: (event) => saveVideo({video_continuity: event.target.checked})}), "Keep characters consistent"),
+            h("label", {class: "check"}, h("input", {type: "checkbox", "data-continuity": "true", checked: video.continuity, disabled: busy,
+              onchange: (event) => {
+                state.project.video.continuity = event.target.checked;
+                renderSettings({patch: true});
+                saveVideo({video_continuity: event.target.checked});
+              }}), "Keep characters consistent"),
             h("span", {class: "muted small"}, "Draws each character's portrait first and matches every shot to it."))),
         h("section", {class: "style-section", "aria-labelledby": "style-section-title"},
           h("div", {class: "style-section-head"},
@@ -826,13 +891,13 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
                                    onclick: () => drawPreviews("missing")}, `Draw ${plural(missing, "missing preview")}`) : null),
           ...boot.style_groups.map((group) => h("section", {class: "style-group"},
             h("h4", {}, group.name),
-            h("div", {class: "style-grid"}, group.presets.map((name) => h("div", {class: "style-card", "aria-current": name === video.preset ? "true" : null},
+            h("div", {class: "style-grid"}, group.presets.map((name) => h("div", {class: "style-card", "data-preset": name, "aria-current": name === video.preset ? "true" : null},
               h("button", {type: "button", class: "style-pick", disabled: busy, "aria-pressed": String(name === video.preset),
                            onclick: () => pickStyle(name)},
                 h("span", {class: "style-name"}, name, name === video.preset ? h("span", {class: "chip"}, "Current") : null),
                 h("span", {class: "muted small"}, boot.style_uses[name])),
               styleThumb(video, name, {draw: true, busy})))))),
-          h("details", {class: "more", open: video.preset === boot.custom_style || null},
+          h("details", {class: "more art-direction-more", open: video.preset === boot.custom_style || null},
             h("summary", {}, video.preset === boot.custom_style ? "Art direction · Custom" : "Art direction"),
             h("div", {class: "more-body"},
               h("textarea", {rows: 4, value: video.style, "aria-label": "Art direction", disabled: busy, onblur: later,
@@ -858,7 +923,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     dialog.querySelector(".style-body").scrollTop = scroll;
   }
 
-  function renderIllustrate() {
+  function renderIllustrate({patch = false} = {}) {
     const screen = $("screen-illustrate");
     const video = state.project.video;
     if (state.screen !== "illustrate" || !video) return;
@@ -884,7 +949,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
         : rows.length ? h("button", {type: "button", class: "btn btn-small", disabled: videoRunning() || !canDraw() || (!state.project.result && !isApiEngine(video.engine)),
                                      title: "Draw every shot from scratch, with new portraits", onclick: () => drawImages("all")}, "Draw every shot again") : null), body);
     renderInspector(rows);
-    renderSettings();
+    renderSettings({patch});
   }
 
   /** The action bar on the Illustrate step: plan, draw what needs drawing, or interrupt. */
@@ -960,11 +1025,11 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
                  : {text: `${plural(rows.length, "shot")} drawn`, state: "done"};
   }
 
-  function renderVideo() {
+  function renderVideo({patch = false} = {}) {
     if (!state.project) return;
     renderPointer();
-    renderIllustrate();
-    effectPass.render();
+    renderIllustrate({patch});
+    if (!patch) effectPass.render();
   }
 
   return {videoRunning, visualSource, setMediaMode, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,

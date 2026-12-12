@@ -21,6 +21,7 @@ from urllib.parse import quote
 from fastapi import Body, FastAPI, Request
 
 from h3_app.soundstage import effect_enhancement, voice_looks
+from h3_app.soundstage.results import planning_audio, result_settings
 from h3_app.soundstage.visual_effects import CAMERA_IMPULSE_PRESETS, EFFECT_PRESETS, PRESET_ALIASES
 from h3_app.soundstage.visual_plan import (check_plan_reply, edit_shot, edit_subject, full_plan_prompt, mentions,
                                        plan_shots, subjects)
@@ -53,6 +54,8 @@ VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_normal_mod
                 "video_limit": int, "video_continuity": bool, "video_orientation": str, "video_subtitles": bool,
                 "video_subtitle_size": int, "video_effects": bool,
                 "video_effects_override_reduced_motion": bool, "video_export_resolution": str}
+_FULL_VIDEO_PATCH_FIELDS = frozenset({"video_engine", "video_depth_model", "video_normal_model", "video_limit"})
+_PLAN_STATUS_PATCH_FIELDS = frozenset({"video_style", "video_orientation"})
 LIMITS = (1, 64)
 # The subtitles' size on the video, in percent of their usual size: lowest, highest, step.
 SUBTITLE_SIZES = (50, 200, 10)
@@ -342,12 +345,13 @@ def stills_payload(
 _OPTICAL_TRANSITIONS = frozenset({"depth_dissolve", "rack_dissolve", "whip_pan"})
 
 
-def effect_scene(stills, mix_settings):
+def effect_scene(stills, mix_settings, *, timeline=None):
     if stills and any(
         shot["effects"] or shot.get("focus_cues") or shot.get("transition") in _OPTICAL_TRANSITIONS
         for shot in stills["shots"]
     ):
-        return EffectScene(stills["revision"], stills["shots"], timeline_payload(mix_settings)["sounds"])
+        sounds = timeline["sounds"] if timeline is not None else timeline_payload(mix_settings)["sounds"]
+        return EffectScene(stills["revision"], stills["shots"], sounds)
     return None
 
 
@@ -513,7 +517,7 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
                                 timeline=mix_timeline,
                                 depth_names=depth_names,
                                 normal_names=normal_names)
-        scene = effect_scene(stills, mix_settings)
+        scene = effect_scene(stills, mix_settings, timeline=mix_timeline)
         video = project_export(audio, data)
         if video is not None:
             made = (read_snapshot(video) or {}).get("settings") or {}
@@ -530,6 +534,55 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
             "normal_missing": normal_missing,
             "effects_revision": scene.revision if scene else None,
             "effect_enhancement": enhancement}
+
+
+def video_patch_payload(name: str, data: dict, result, export, fields: set[str]) -> dict:
+    """Lightweight patch for video settings that don't change model previews, depth/normal inventories or plan limits."""
+    settings = video_settings(data, export.engines)
+    patch: dict = {**settings}
+    if "video_style" in fields:
+        preset = settings["preset"]
+        if preset in effect_depth.FLAT_DEPTH_STYLES:
+            patch["depth_style"] = {"flat": True, "parallax_scale": 0.0}
+        else:
+            patch["depth_style"] = {
+                "flat": False,
+                "parallax_scale": 0.65 if preset in effect_depth.STYLIZED_DEPTH_STYLES else 1.0,
+            }
+    if (fields & _PLAN_STATUS_PATCH_FIELDS) and (result or data.get("visual_plan")):
+        root = export.deps.runtime_config().output_dir
+        audio = Path(result) if result else planning_audio(name, root)
+        record = visuals.read_stills(audio, root)
+        if record:
+            saved = visuals.read_plan(audio)
+            if saved is not None and visuals.plan_satisfies_limit(saved, settings["limit"]):
+                fps = float(record.get("fps") or visuals.FPS)
+                duration = float(record.get("total_frames") or 0) / fps
+                if duration <= 0 and result:
+                    duration = float(result_settings(audio).get("duration") or 0)
+                if duration > 0:
+                    try:
+                        shots = visuals.plan_shots_for(saved, duration, settings["style"], settings["orientation"])
+                    except H3Error:
+                        shots = None
+                    if shots is not None:
+                        statuses = [
+                            visuals.shot_status(shot, still)
+                            for shot, still in zip(shots, visuals.match_stills(shots, record))
+                        ]
+                        patch["row_statuses"] = statuses
+                        patch["counts"] = {
+                            status: sum(st == status for st in statuses)
+                            for status in ("drawn", "changed", "todo")
+                        }
+                        if "video_style" in fields:
+                            portraits = visuals.kept_portraits(record, root, audio)
+                            current_keys = visuals.portrait_keys(saved, settings["style"])
+                            patch["portrait_current"] = {
+                                key: kept[1] in current_keys.get(key, ())
+                                for key, kept in portraits.items()
+                            }
+    return {"name": name, "video_patch": patch}
 
 
 def preview_url(engine: str, file: str) -> str:
@@ -717,8 +770,9 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
 
     @app.patch(f"{api}/project/video", include_in_schema=False)
     @guarded
-    def save_video_settings(name: str, request: Request, body: dict = Body(...)):
+    def save_video_settings(name: str, request: Request, body: dict = Body(...), patch: bool = False):
         from h3_app.soundstage.visuals import EXPORT_RESOLUTIONS
+        owner_of(request)
         with editing(store, name) as data:
             apply_fields(data, body, VIDEO_FIELDS, VIDEO_RANGES,
                          choices={"video_engine": [key for _, key in export.engines],
@@ -726,7 +780,15 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                                   "video_normal_model": list(SOUNDSTAGE_NORMAL_MODEL_LABELS),
                                   "video_orientation": list(visuals.ORIENTATIONS),
                                   "video_export_resolution": list(EXPORT_RESOLUTIONS)})
-        return payload(owner_of(request), name)
+        data, result = project(name)
+        fields = set(body)
+        if patch and not (fields & _FULL_VIDEO_PATCH_FIELDS):
+            return video_patch_payload(name, data, result, export, fields)
+        mix_settings = result_settings(result) if result else None
+        return {
+            "name": name,
+            "video": video_payload(name, data, result, export, store=store, result_snapshot=mix_settings),
+        }
 
     def start_drawing(request: Request, owner: str, name: str, kind: str, generate, input_names, values,
                       *, depth_context=None, normal_context=None):
