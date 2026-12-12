@@ -549,6 +549,7 @@ class UiContractTests(unittest.TestCase):
             _catalog.LTX25_DECOMPRESSION,
             _catalog.LTX25_DEBLUR,
             _catalog.LTX25_CQ_ENHANCER,
+            _catalog.LTX25_CQ_VIDEO_RANK128,
         ):
             self.assertIn(option, choices)
             updates = callback(option)
@@ -557,12 +558,12 @@ class UiContractTests(unittest.TestCase):
                 [
                     True,
                     False,
-                    option != _catalog.LTX25_CQ_ENHANCER,
+                    option not in _catalog.LTX25_CQ_VIDEO_ENHANCERS,
                     False,
                     True,
                 ],
             )
-            if option != _catalog.LTX25_CQ_ENHANCER:
+            if option not in _catalog.LTX25_CQ_VIDEO_ENHANCERS:
                 self.assertIn("Preserves source resolution", updates[2]["info"])
         self.assertEqual(
             [u["visible"] for u in callback(_catalog.LTX25_UPSCALE)],

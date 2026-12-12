@@ -328,15 +328,17 @@ def add_model_stack(
         sla = graph.add(
             SLA_ATTENTION_NODE,
             model=model_ref,
-            **sla_inputs,
-            # Preserve the audio-safe legacy sparse path and first-step anchor.
-            # Kitchen's sparse engine cannot represent all audio/ref spans.
-            engine="triton",
-            **({"dense_backend": "pytorch"} if uses_pytorch_attention() else {}),
-            use_int8_qk=False,
-            tail_correction=False,
-            dense_steps="0",
-            enabled=True,
+            **{
+                # Preserve the audio-safe legacy sparse path and first-step anchor.
+                # Spark preset opts into PlagueKind v1.7+ compiled Spark-Attn.
+                "engine": "triton",
+                **({"dense_backend": "pytorch"} if uses_pytorch_attention() else {}),
+                "use_int8_qk": False,
+                "tail_correction": False,
+                "dense_steps": "0",
+                "enabled": True,
+                **sla_inputs,
+            },
         )
         model_ref = Graph.out(sla)
 

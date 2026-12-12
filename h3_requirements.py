@@ -1265,7 +1265,7 @@ def amphionlive_install_commands(
     ]
 
 # Basalt local LLM engine (Blackwell sm_120 NVFP4 MoE serving with native sleep/wake).
-BASALT_VERSION = "v0.7.2"
+BASALT_VERSION = "v0.7.3"
 BASALT_REPO = "jesdga95/basalt"
 BASALT_READY_MARKER = "h3-basalt-ready.txt"
 BASALT_PYTHON = "3.12"

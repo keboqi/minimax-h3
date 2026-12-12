@@ -162,6 +162,15 @@ SLA_PRESET_INPUTS = {
         "dense_last_steps": 1,
         "protect_audio": True,
     },
+    "Spark": {
+        "sparsity_ratio": 0.85,
+        "block_size": "64",
+        "min_seq_len": 8192,
+        "dense_last_steps": 0,
+        "protect_audio": True,
+        "engine": "spark",
+        "tail_correction": True,
+    },
 }
 
 
@@ -650,6 +659,8 @@ LTX25_TILED_UPSCALE = "LTX-2.5 Tiled Upscale"
 LTX25_DECOMPRESSION = "LTX-2.5 IC-LoRA Decompression"
 LTX25_DEBLUR = "LTX-2.5 IC-LoRA Deblur"
 LTX25_CQ_ENHANCER = "LTX-2.5 CQ Video Enhancer V2"
+LTX25_CQ_VIDEO_RANK128 = "LTX-2.5 CQ Video Enhancer (Rank 128)"
+LTX25_CQ_VIDEO_ENHANCERS = {LTX25_CQ_ENHANCER, LTX25_CQ_VIDEO_RANK128}
 LTX25_CQ_IMAGE_ENHANCER = "LTX-2.5 CQ Image Enhancer"
 LTX25_REFINE_DETAILS = "LTX-2.5 IC-LoRA Refine Details"
 LTX25_RESTORE = "LTX-2.5 IC-LoRA Restore"
@@ -660,6 +671,7 @@ LTX25_POSTPROCESS_MODELS = {
     LTX25_DECOMPRESSION: "ltx25_decompression",
     LTX25_DEBLUR: "ltx25_deblur",
     LTX25_CQ_ENHANCER: "ltx25_cq_video_enhancer_v2",
+    LTX25_CQ_VIDEO_RANK128: "ltx25_cq_video_enhancer_rank128",
     LTX25_REFINE_DETAILS: "ltx25_refine_details",
     LTX25_RESTORE: "ltx25_restore",
     LTX25_SDR_TO_HDR: "ltx25_sdr_to_hdr",
@@ -668,6 +680,7 @@ LTX25_RESTORATION_OPTIONS = {
     LTX25_DECOMPRESSION,
     LTX25_DEBLUR,
     LTX25_CQ_ENHANCER,
+    LTX25_CQ_VIDEO_RANK128,
     LTX25_REFINE_DETAILS,
     LTX25_RESTORE,
 }
@@ -700,6 +713,7 @@ POSTPROCESS_OPTIONS = [
     LTX25_DECOMPRESSION,
     LTX25_DEBLUR,
     LTX25_CQ_ENHANCER,
+    LTX25_CQ_VIDEO_RANK128,
     LTX25_REFINE_DETAILS,
     LTX25_RESTORE,
     LTX25_SDR_TO_HDR,

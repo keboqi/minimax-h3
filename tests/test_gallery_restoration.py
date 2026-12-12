@@ -12,6 +12,8 @@ from h3_app import model_service
 from h3_app.catalog import (
     GENERATION_POSTPROCESS_OPTIONS,
     LTX25_CQ_ENHANCER,
+    LTX25_CQ_VIDEO_ENHANCERS,
+    LTX25_CQ_VIDEO_RANK128,
     LTX25_DECOMPRESSION,
     LTX25_REFINE_DETAILS,
     LTX25_RESTORE,
@@ -212,7 +214,7 @@ class GalleryRestorationTests(unittest.TestCase):
                             )
                         self.assertEqual(node("CFGGuider")[1]["model"], [adapter_id, 0])
                         text = node("CLIPTextEncode")[1]["text"]
-                        if option == LTX25_CQ_ENHANCER:
+                        if option in LTX25_CQ_VIDEO_ENHANCERS:
                             self.assertEqual(text, "")
                         else:
                             self.assertIn("a rabbit", text)
@@ -243,6 +245,10 @@ class GalleryRestorationTests(unittest.TestCase):
         )
         self.assertEqual(
             cq_spec.local_name, "ltx2.5-CQ-enhancer-lora-V2.safetensors"
+        )
+        cq_r128_spec = MODEL_SPECS[LTX25_POSTPROCESS_MODELS[LTX25_CQ_VIDEO_RANK128]]
+        self.assertEqual(
+            cq_r128_spec.local_name, "ltx2.5-CQ-enhancer-lora-for-videos-rank128.safetensors"
         )
         for option in LTX25_RESTORATION_OPTIONS:
             key = LTX25_POSTPROCESS_MODELS[option]

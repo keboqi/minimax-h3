@@ -530,7 +530,7 @@ def resolve_sla_preset(value: str) -> tuple[str, dict[str, Any]]:
     for name, inputs in SLA_PRESET_INPUTS.items():
         if requested == name.lower():
             return name, dict(inputs)
-    raise H3Error("Unknown SLA preset. Choose Fast, Balanced, or Quality.")
+    raise H3Error("Unknown SLA preset. Choose Fast, Balanced, Quality, or Spark.")
 
 
 def resolve_cache_policy(cache_mode: str, *, use_turbo: bool) -> tuple[str, str | None]:

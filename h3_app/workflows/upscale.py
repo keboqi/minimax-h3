@@ -6,6 +6,7 @@ from typing import Any
 
 from h3_app.catalog import (
     LTX25_CQ_ENHANCER,
+    LTX25_CQ_VIDEO_ENHANCERS,
     LTX25_DEBLUR,
     LTX25_DECOMPRESSION,
     LTX25_REFINE_DETAILS,
@@ -384,9 +385,9 @@ def required_ltx25_upscale_nodes() -> set[str]:
 
 def ltx25_postprocess_prompt(option: str, prompt: str) -> str:
     """Add restoration instructions to the user's source-scene description."""
-    if option == LTX25_CQ_ENHANCER:
-        # CQ's V2 reference workflow intentionally uses empty conditioning; the
-        # adapter performs generative enhancement without a scene prompt.
+    if option in LTX25_CQ_VIDEO_ENHANCERS:
+        # CQ's video enhancer reference workflows intentionally use empty conditioning;
+        # the adapter performs generative enhancement without a scene prompt.
         return ""
     if option == LTX25_REFINE_DETAILS:
         return prompt.strip() or "Natural fine texture, crisp edges, subtle grain, consistent lighting and color."

@@ -6,6 +6,7 @@ from typing import Any
 import gradio as gr
 from h3_app.catalog import (
     LTX25_CQ_ENHANCER,
+    LTX25_CQ_VIDEO_ENHANCERS,
     LTX25_CQ_IMAGE_ENHANCER,
     LTX25_DEBLUR,
     LTX25_RESTORATION_OPTIONS,
@@ -291,7 +292,7 @@ def bind_gallery_view(
             gr.update(visible=value == seedvr_option),
             gr.update(
                 visible=value in ltx_options | set(H3_REGENERATE_MODELS)
-                and value not in {LTX25_CQ_ENHANCER, LTX25_SDR_TO_HDR},
+                and value not in (LTX25_CQ_VIDEO_ENHANCERS | {LTX25_SDR_TO_HDR}),
                 info=(
                     "Uses the current Minimax H3 native upscale settings: method, upscaler precision, "
                     "refinement steps and LoRA. Preserves source timing and audio."

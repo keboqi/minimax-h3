@@ -1,5 +1,54 @@
 # Upstream status
 
+## Component and LoRA audit & upgrades — 2026-12-12
+
+Checked 40 pinned Git sources, 21 PyPI packages, and 45 configured LoRAs across
+37 Hugging Face repositories. Twenty-seven Git pins already matched upstream
+HEAD (including ComfyUI `35415aed`, T8 Audio `v1.110.0`, KJNodes, LTXVideo, and
+all three Spectrum packs). All 45 configured LoRA files resolve at upstream HEAD
+with matching SHA-256 checksums. Evidence is in
+`.cache/upstream-audit-2026-12-12/`.
+
+### Implemented upgrades & adaptations
+
+- **CodecOPSD** now pins `c714689fb1eebf7ebde8302409fc18796b65e312` (`fix: keep
+  ComfyUI layout cache`). Moves `_layouts` caching out of the conditioning dict
+  into an LRU cache in `comfyui/patch.py` so encode outputs are not mutated
+  during sampling. No graph changes needed.
+- **PlagueKind SLA (`ComfyUI-PlagueKind-Nodes`)** now pins **v1.7.4**
+  (`6f143cb7b87cb3e93f4c6006134272cdbbdd5c4a`). Adds compiled **Spark-Attn**
+  (`engine="spark"`, paired with our pinned `comfy-kitchen==0.2.43`), 4096-token
+  streaming QKV chunking on H3 to avoid long-video OOMs, `Heavy / Light / Off`
+  reference protection, and aimdo/staged-weight crash fixes. Added the opt-in
+  **`Spark`** SLA preset (`engine="spark"`, `tail_correction=True`) alongside
+  `Fast`, `Balanced`, and `Quality` (which preserve `engine="triton"`).
+- **Basalt** now pins **`v0.7.3`** (`BASALT_VERSION`), a Qwen4-35B-A3B patch
+  release adding page-locked parked conversations in RAM, tensor-core attention
+  for resident/streamed NVFP4 K/V, and short-prompt decode batching while
+  keeping `.basalt` v2 and config v2 compatibility.
+- **CQdesign LTX-2.5 Video Enhancer (Rank 128)**: added
+  `ltx25_cq_video_enhancer_rank128`
+  (`ltx2.5-CQ-enhancer-lora-for-videos-rank128.safetensors`, SHA-256 verified)
+  as a selectable lazy LTX-2.5 restoration option alongside V2, and recorded
+  SHA-256 checksums for the existing V2 video and rank-128 image enhancers.
+
+### Held / Watch items
+
+- **SGLang-Omni** (+458 commits) added SM120 Blackwell fused Triton sampling and
+  tower kernels for Drama 3 (`#5079`), but remains held pending adaptation of our
+  3-worker CUDA checkpoint/sleep topology.
+- **vLLM-Omni** (+192) & **`vllm`** (`0.35.0`), **AmphionLive** (+4), **FlexGEMM**
+  (+5, lacks our Triton 3.6+ `0xffffffff` sentinel patch), **NeMo Speech**
+  (+191, `v3.0.0`), and **Cohere Transformers** (+102, `v5.27.1`) remain held.
+- **LoRA candidates to evaluate separately:** Kijai **pi-H3 1.5** (2-step &
+  4-step FL2VA, requires `ComfyUI-piFlow`), Kijai compact **Pika H3 Flex**
+  (~530 MB), ModelsLab **Turbo V4 RL Stage 6**, and LightX2V Turbo Fusion
+  `lite_r32`.
+
+Re-run local setup (or rebuild/redeploy Modal) to pick up the updated CodecOPSD,
+PlagueKind SLA v1.7.4, and Basalt v0.7.3 pins. GPU inference and quality for the
+new Spark SLA preset and CQdesign rank-128 video LoRA remain unverified.
+
 ## MiniMax H3 fused Turbo checkpoints — 2026-11-23
 
 **Test Spectrallic's fused DMAD and LightX2V builds first.** They keep the

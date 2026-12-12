@@ -13,7 +13,7 @@ class RefinementAttentionTests(unittest.TestCase):
     def stack(self, preset='Quality'):
         graph = _graph.Graph()
         base = graph.add('ModelLoader')
-        sla = graph.add(_catalog.SLA_ATTENTION_NODE, model=_graph.Graph.out(base), **app.SLA_PRESET_INPUTS[preset], dense_steps='0', engine='triton', enabled=True)
+        sla = graph.add(_catalog.SLA_ATTENTION_NODE, model=_graph.Graph.out(base), **{'engine': 'triton', **app.SLA_PRESET_INPUTS[preset]}, dense_steps='0', enabled=True)
         chunk = graph.add(_catalog.CHUNK_FEED_FORWARD_NODE, model=_graph.Graph.out(sla), chunks=2)
         cache = graph.add('SpectrumApplyMiniMaxH3', model=_graph.Graph.out(chunk), degree=1)
         shift = graph.add(_catalog.H3_SIGMA_SHIFT_NODE, model=_graph.Graph.out(cache), shift_video=6.0, shift_audio=3.0)

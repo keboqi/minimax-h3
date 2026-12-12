@@ -15,7 +15,7 @@ LTXVIDEO_REF = "ced6bad92b82f90028e1e1fd5a37527302550fc5"  # HDR via core color/
 LTXVIDEO_REPO = "https://github.com/Lightricks/ComfyUI-LTXVideo.git"
 SAGE_WHEEL_NAME = "sageattention-2.2.0-cp312-cp312-linux_x86_64.whl"
 SAGE_WHEEL_URL = "https://huggingface.co/JahJedi/sageattention-flashattn-blackwell-cu130-torch211-cp312/resolve/main/sageattention-2.2.0-cp312-cp312-linux_x86_64.whl"
-SLA_REF = "f30339eb697c5d82ff227eac209bda0538122520"  # v1.6.10
+SLA_REF = "6f143cb7b87cb3e93f4c6006134272cdbbdd5c4a"  # v1.7.4: Spark-Attn, streaming QKV & ref protection
 SLA_REPO = "https://github.com/PlagueKind/ComfyUI-PlagueKind-Nodes.git"
 VEDA_REF = "67e4eb5541b648555563144401ebaba832bd73ec"  # v0.3.1
 VEDA_REPO = "https://github.com/veda-sparse/Veda-on-ComfyUI.git"
@@ -42,5 +42,5 @@ UTILS3D_MOGE_REPO = "https://github.com/EasternJournalist/utils3d-moge.git"
 FLEX_GEMM_REF = "b2fadb29d41846c7981ade6801ffc689fae119cf"
 FLEX_GEMM_REPO = "https://github.com/JeffreyXiang/FlexGEMM.git"
 # CodecOPSD (research/non-commercial code license): standalone ComfyUI pack lives under comfyui/.
-CODECOPSD_REF = "436128ba74b67ea8722cb2530fdfb1053736f006"
+CODECOPSD_REF = "c714689fb1eebf7ebde8302409fc18796b65e312"  # fix: keep ComfyUI layout cache
 CODECOPSD_REPO = "https://github.com/Kiteretsu77/CodecOPSD.git"

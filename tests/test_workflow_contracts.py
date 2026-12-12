@@ -277,6 +277,28 @@ class WorkflowContractsTests(unittest.TestCase):
             _policy.resolve_sla_preset("Quality"),
             ("Quality", _catalog.SLA_PRESET_INPUTS["Quality"]),
         )
+        self.assertEqual(
+            _policy.resolve_sla_preset("Spark"),
+            ("Spark", _catalog.SLA_PRESET_INPUTS["Spark"]),
+        )
+        spark_graph = _graph.Graph()
+        model_stack(
+            spark_graph,
+            fake.profile("speed").fl2va,
+            fake,
+            turbo_variant=_catalog.LIGHTX2V_4STEP_TURBO,
+            sol_dense_steps=1,
+            use_sla=True,
+            sla_preset="Spark",
+        )
+        spark_nodes = [
+            node
+            for node in spark_graph.nodes.values()
+            if node["class_type"] == _catalog.SLA_ATTENTION_NODE
+        ]
+        self.assertEqual(len(spark_nodes), 1)
+        self.assertEqual(spark_nodes[0]["inputs"]["engine"], "spark")
+        self.assertTrue(spark_nodes[0]["inputs"]["tail_correction"])
         sla_graph = _graph.Graph()
         model_stack(
             sla_graph,
