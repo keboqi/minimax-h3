@@ -83,13 +83,8 @@ window.H3PodcastMixer = (() => {
         mixer.ctx = new AudioCtx();
       }
       for (const k of BUS_KEYS) {
-        if (mixer.elements[k]) continue;
-        const el = document.createElement("audio");
-        el.preload = "metadata";
-        el.playsInline = true;
-        el.addEventListener("loadedmetadata", _refreshDuration);
-        el.addEventListener("durationchange", _refreshDuration);
-
+        const el = mixer.elements[k];
+        if (mixer.sources[k]) continue;
         const src = mixer.ctx.createMediaElementSource(el);
         const gain = mixer.ctx.createGain();
         const analyser = mixer.ctx.createAnalyser();
@@ -100,7 +95,6 @@ window.H3PodcastMixer = (() => {
         analyser.connect(panner);
         panner.connect(mixer.ctx.destination);
 
-        mixer.elements[k] = el;
         mixer.sources[k] = src;
         mixer.gains[k] = gain;
         mixer.analysers[k] = analyser;
@@ -109,7 +103,7 @@ window.H3PodcastMixer = (() => {
     }
 
     function _waitForReady(el, minReadyState = 2, timeoutMs = 15000) {
-      if (!el || !el.getAttribute("src")) return Promise.resolve(false);
+      if (!el || el.error || !el.getAttribute("src")) return Promise.resolve(false);
       if (el.readyState >= minReadyState) return Promise.resolve(true);
       return new Promise((resolve) => {
         let settled = false;
@@ -297,6 +291,36 @@ window.H3PodcastMixer = (() => {
       if (playBtn) playBtn.textContent = "▶";
     }
 
+    // Prime the same elements Play will use, without creating an AudioContext
+    // before a user gesture or restarting downloads on every UI refresh.
+    function prepareStreams() {
+      const state = getState();
+      const stamp = _currentStamp(state);
+      const key = `${state.project.project_id}:${stamp}`;
+      if (mixer.loadedKey === key) return;
+      if (mixer.playing) stop(true);
+      const id = encodeURIComponent(state.project.project_id);
+      for (const k of BUS_KEYS) {
+        const kind = TRACK_KINDS[k];
+        let el = mixer.elements[k];
+        if (!el) {
+          el = mixer.elements[k] = document.createElement("audio");
+          el.playsInline = true;
+          el.addEventListener("loadedmetadata", _refreshDuration);
+          el.addEventListener("durationchange", _refreshDuration);
+        }
+        mixer.hasTrack[k] = Boolean(state.exports[kind]);
+        el.preload = "auto";
+        if (mixer.hasTrack[k]) {
+          el.src = `/podcast/api/project/audio/${kind}?id=${id}&v=${encodeURIComponent(stamp)}&format=mp3`;
+        } else {
+          el.removeAttribute("src");
+        }
+        el.load();
+      }
+      mixer.loadedKey = key;
+    }
+
     async function ensureBuffers() {
       const state = getState();
       if (!state.project) return false;
@@ -304,44 +328,20 @@ window.H3PodcastMixer = (() => {
         toast("Click 'Build 4-Bus Stems & Master' first to load locked stems.", true);
         return false;
       }
-      const stamp = _currentStamp(state);
-      const key = `${state.project.project_id}:${stamp}`;
+      prepareStreams();
       _ensureAudioGraph();
-
-      if (mixer.loadedKey !== key) {
-        const id = encodeURIComponent(state.project.project_id);
-        const vParam = encodeURIComponent(stamp || String(Date.now()));
-        for (const k of BUS_KEYS) {
-          const el = mixer.elements[k];
-          const kind = TRACK_KINDS[k];
-          const present = k === "sfx"
-            ? Boolean(state.exports.track_3_sfx)
-            : (k === "music" ? Boolean(state.exports.track_4_music) : true);
-          mixer.hasTrack[k] = present;
-          try { el.pause(); } catch { /* noop */ }
-          if (present) {
-            el.src = `/podcast/api/project/audio/${kind}?id=${id}&v=${vParam}`;
-            el.load();
-          } else {
-            el.removeAttribute("src");
-            el.load();
-          }
-        }
-      }
-
+      const gen = mixer._playGen;
       // Stream start: wait only for HAVE_CURRENT_DATA (first frame), never the full file download.
       const [okA, okB] = await Promise.all([
         _waitForReady(mixer.elements.a, 2, 20000),
         _waitForReady(mixer.elements.b, 2, 20000),
-        mixer.hasTrack.sfx ? _waitForReady(mixer.elements.sfx, 2, 1200) : Promise.resolve(false),
-        mixer.hasTrack.music ? _waitForReady(mixer.elements.music, 2, 1200) : Promise.resolve(false),
       ]);
+      if (gen !== mixer._playGen) return false;
       if (!okA || !okB) {
         mixer.loadedKey = "";
         toast("Could not stream episode stems.", true);
         return false;
       }
-      mixer.loadedKey = key;
       _refreshDuration();
       return true;
     }
@@ -518,25 +518,26 @@ window.H3PodcastMixer = (() => {
         _seekElement(mixer.elements.a, mixer.offsetSec),
         _seekElement(mixer.elements.b, mixer.offsetSec),
       ];
-      if (mixer.hasTrack.sfx && mixer.elements.sfx?.readyState >= 1) {
-        seekJobs.push(_seekElement(mixer.elements.sfx, mixer.offsetSec, 1500));
-      }
-      if (mixer.hasTrack.music && mixer.elements.music?.readyState >= 1) {
-        seekJobs.push(_seekElement(mixer.elements.music, mixer.offsetSec, 1500));
-      }
       await Promise.all(seekJobs);
       if (gen !== mixer._playGen) return;
 
       applyBusRouting();
 
-      const startJobs = [mixer.elements.a.play(), mixer.elements.b.play()];
-      if (mixer.hasTrack.sfx && mixer.elements.sfx?.getAttribute("src")) {
-        startJobs.push(mixer.elements.sfx.play().catch(() => {}));
-      }
-      if (mixer.hasTrack.music && mixer.elements.music?.getAttribute("src")) {
-        startJobs.push(mixer.elements.music.play().catch(() => {}));
-      }
+      // Late optional buses join at the current playhead, even after a chapter jump.
+      const pending = new Set(["sfx", "music"].filter((k) => mixer.hasTrack[k]));
+      const joinReadyBuses = (position) => {
+        for (const k of pending) {
+          const el = mixer.elements[k];
+          if (el.readyState < 2) continue;
+          pending.delete(k);
+          if (position >= el.duration) continue;
+          if (Math.abs(el.currentTime - position) > 0.03) el.currentTime = position;
+          el.play().catch(() => {});
+        }
+      };
       try {
+        const startJobs = [mixer.elements.a.play(), mixer.elements.b.play()];
+        joinReadyBuses(mixer.offsetSec);
         await Promise.all(startJobs);
       } catch (err) {
         if (gen !== mixer._playGen) return;
@@ -560,8 +561,8 @@ window.H3PodcastMixer = (() => {
         if (!mixer.playing || gen !== mixer._playGen) return;
         const elA = mixer.elements.a;
         const elB = mixer.elements.b;
-        const elSfx = mixer.hasTrack.sfx ? mixer.elements.sfx : null;
-        const elMusic = mixer.hasTrack.music ? mixer.elements.music : null;
+        const elSfx = mixer.hasTrack.sfx && !pending.has("sfx") ? mixer.elements.sfx : null;
+        const elMusic = mixer.hasTrack.music && !pending.has("music") ? mixer.elements.music : null;
 
         if (elA.ended && elB.ended) {
           stop(true);
@@ -603,6 +604,7 @@ window.H3PodcastMixer = (() => {
 
         const nowSec = Math.max(0, _currentPlayheadSec());
         mixer.offsetSec = nowSec;
+        if (pending.size) joinReadyBuses(nowSec);
 
         // Gentle drift guard across streaming HTMLAudioElements.
         const perfNow = performance.now();
@@ -655,6 +657,7 @@ window.H3PodcastMixer = (() => {
       invalidateCache,
       applyBusRouting,
       stop,
+      prepareStreams,
       ensureBuffers,
       renderTranscriptScene,
       updateKaraokeAt,

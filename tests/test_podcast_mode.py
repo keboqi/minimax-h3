@@ -3483,13 +3483,28 @@ class PodcastRoadmapTests(unittest.TestCase):
         stamp = mix_res.json().get("mix_stamp") or ""
         self.assertTrue(len(stamp) > 0)
 
-        range_res = self.client.get(
-            f"/podcast/api/project/audio/track_1_host_a?id={pid}&v={stamp}",
-            headers={"Range": "bytes=0-1023"},
-        )
-        self.assertEqual(range_res.status_code, 206)
-        self.assertEqual(len(range_res.content), 1024)
-        self.assertIn("max-age=300", range_res.headers.get("cache-control", ""))
+        # Playback files must already exist when Build returns.
+        cached = list((pdir / post.MP3_CACHE_DIR).glob("*.mp3"))
+        for stem in ("track_1_host_a", "track_2_host_b", "track_3_sfx", "podcast_master_stereo"):
+            self.assertTrue(any(stem in path.name and path.stat().st_size for path in cached), stem)
+
+        url = f"/podcast/api/project/audio/track_1_host_a?id={pid}&v={stamp}&format=mp3"
+        with mock.patch.object(post, "run_media_process", side_effect=AssertionError("encoded on replay")):
+            initial = self.client.get(url, headers={"Range": "bytes=0-"})
+            self.assertEqual(initial.status_code, 200)
+            self.assertEqual(initial.headers["accept-ranges"], "bytes")
+            self.assertEqual(initial.headers["content-type"], "audio/mpeg")
+            for start in (0, 2048, 0):
+                response = self.client.get(url, headers={
+                    "Range": f"bytes={start}-{start + 1023}", "Accept-Encoding": "gzip",
+                })
+                self.assertEqual(response.status_code, 206)
+                self.assertEqual(response.headers["content-type"], "audio/mpeg")
+                self.assertEqual(response.headers["content-length"], "1024")
+                self.assertEqual(response.content, initial.content[start:start + 1024])
+                self.assertIn("private, max-age=2592000, immutable", response.headers["cache-control"])
+            stale = self.client.get(url.replace(stamp, "old"), headers={"Range": "bytes=0-1023"})
+            self.assertIn("no-cache", stale.headers["cache-control"])
 
     def test_regenerated_scene_detected_as_needing_realignment(self) -> None:
         self.client.get("/podcast/")

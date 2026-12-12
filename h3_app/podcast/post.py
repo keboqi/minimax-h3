@@ -145,21 +145,23 @@ def ensure_mp3_preview(
         raise H3Error(f"Audio file not found: {src.name}")
     if src.suffix.lower() == ".mp3":
         return src
-    if not shutil.which("ffmpeg"):
-        return src
-
     effective_bitrate = bitrate or (
         MP3_STEREO_BITRATE
         if ("master" in src.stem.lower() or "stereo" in src.stem.lower() or "sfx" in src.stem.lower() or "music" in src.stem.lower())
         else MP3_MONO_BITRATE
     )
-    st = src.stat()
     cache_root = (Path(cache_dir) if cache_dir is not None else (src.parent / MP3_CACHE_DIR)).resolve()
     cache_root.mkdir(parents=True, exist_ok=True)
+    st = src.stat()
     parent_hash = hashlib.sha1(str(src.parent).encode("utf-8")).hexdigest()[:8]
     prefix = f"{parent_hash}_{src.stem}_"
     target = cache_root / f"{prefix}{st.st_size}_{st.st_mtime_ns}_{effective_bitrate}.mp3"
 
+    # Atomic publication lets replay skip both encoder discovery and locking.
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+    if not shutil.which("ffmpeg"):
+        return src
     with path_lock(cache_root / f"{prefix}{effective_bitrate}.lock"):
         if target.is_file() and target.stat().st_size > 0:
             return target

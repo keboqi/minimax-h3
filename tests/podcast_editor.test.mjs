@@ -5,6 +5,65 @@ import vm from "node:vm";
 
 const source = readFileSync(new URL("../h3_ui/podcast/page/app.js", import.meta.url), "utf8");
 
+test("mix starts on host data and late music joins at the live position", async () => {
+  const node = () => ({ connect() {}, gain: {}, pan: {} });
+  const window = { AudioContext: class {
+    createMediaElementSource = node;
+    createGain = node;
+    createAnalyser = node;
+    createStereoPanner = node;
+  } };
+  let tick;
+  let loads = 0;
+  const document = {
+    querySelectorAll: () => [],
+    createElement: () => ({
+      currentTime: 0, duration: 120, paused: true,
+      addEventListener() {},
+      getAttribute(key) { return this[key]; },
+      load() {
+        loads++;
+        assert.equal(this.preload, "auto");
+        this.readyState = this.src.includes("music") ? 1 : 3;
+      },
+      pause() { this.paused = true; },
+      play() {
+        this.paused = false;
+        return this.src.includes("sfx") ? new Promise(() => {}) : Promise.resolve();
+      },
+    }),
+  };
+  vm.runInNewContext(readFileSync(new URL("../h3_ui/podcast/page/mixer.js", import.meta.url), "utf8"), {
+    window, document, performance, cancelAnimationFrame() {}, requestAnimationFrame(fn) { tick = fn; },
+  });
+  const mixer = window.H3PodcastMixer.createMixer({
+    $: (id) => id.startsWith("mix-") ? {} : null, fmtTime: String,
+    getState: () => ({
+      project: { project_id: "episode" }, mixStamp: "1",
+      exports: { track_1_host_a: true, track_2_host_b: true, track_3_sfx: true, track_4_music: true },
+    }),
+  });
+  mixer.prepareStreams();
+  mixer.prepareStreams();
+  assert.equal(loads, 4);
+  assert.equal(mixer.ctx, null);
+  await mixer.startAt(0);
+  const { a, b, music } = mixer.elements;
+  assert.match(a.src, /format=mp3/);
+  assert.match(b.src, /format=mp3/);
+  assert.equal(a.preload, "auto");
+  assert.ok(mixer.playing && !a.paused && !b.paused && music.paused);
+  a.currentTime = b.currentTime = 2.5;
+  music.readyState = 3;
+  tick();
+  assert.equal(music.currentTime, 2.5);
+  assert.equal(music.paused, false);
+  mixer.stop(false);
+  mixer.prepareStreams();
+  await mixer.startAt(mixer.offsetSec);
+  assert.equal(loads, 4);
+});
+
 function editor() {
   const nodes = new Map();
   const element = (id) => {

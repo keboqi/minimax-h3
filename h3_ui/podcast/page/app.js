@@ -3045,6 +3045,7 @@
     const playMixBtn = $("btn-mix-play");
     if (playMixBtn) {
       const hasBuilt = Boolean(state.exports?.track_1_host_a && state.exports?.track_2_host_b);
+      if (hasBuilt) mixer.prepareStreams();
       playMixBtn.disabled = !hasBuilt || isBusy("mix_build");
       playMixBtn.title = hasBuilt ? "Play or pause 4-bus mix" : "Click 'Build 4-Bus Stems & Master' first.";
     }
@@ -5235,7 +5236,7 @@
         ensureOfflineAvatarTracks(true);
         toast(res.status);
       },
-      { bannerStage: "4-Bus Mixdown", bannerText: "Assembling sample-locked stems & mastering stereo output…" },
+      { bannerStage: "4-Bus Mixdown", bannerText: "Building stems, mastering stereo output and preparing MP3 playback…" },
     );
   }));
 

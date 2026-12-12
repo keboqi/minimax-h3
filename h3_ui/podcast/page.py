@@ -6,12 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 import tempfile
-import threading
 import time
 from typing import Any, Callable, Iterator
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 
 from h3_app import audio_tools
 from h3_app.audio import background_music as bgm_store
@@ -49,6 +48,18 @@ from ..page_runs import Runs, guarded
 from .avatar_routes import install_avatar_routes
 from .live_routes import LiveSessionManager, install_live_routes
 from .music_routes import install_music_routes, music_models_catalog
+
+class _MixPreviewResponse(FileResponse):
+    """Let browsers cache a complete MP3 as one entry while retaining seek support."""
+
+    async def __call__(self, scope, receive, send):
+        # Chrome may re-fetch an entire 206 response on replay. Only the open
+        # range starting at zero requests the whole file. Keep all real seeks.
+        headers = scope["headers"]
+        if (b"range", b"bytes=0-") in headers:
+            scope = {**scope, "headers": [(k, v) for k, v in headers if k != b"range"]}
+        await super().__call__(scope, receive, send)
+
 
 STATIC = Path(__file__).with_name("page")
 STATIC_TYPES = {
@@ -334,34 +345,27 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             parts.append(f"{fname}:{st_info.st_size}:{st_info.st_mtime_ns}")
         return "|".join(parts)
 
-    def _prewarm_mix_mp3s_async(pdir: Path) -> None:
-        """Pre-encode Step 5 CBR MP3 stems in the background so the first Play click streams immediately."""
-        export_dir = pdir / "export"
-        cache_dir = pdir / post.MP3_CACHE_DIR
-        targets = [
+    def _mix_targets(pdir: Path) -> list[tuple[Path, str]]:
+        export_dir = pdir.resolve() / "export"
+        return [
             (export_dir / "track_1_host_a.wav", post.MP3_MONO_BITRATE),
             (export_dir / "track_2_host_b.wav", post.MP3_MONO_BITRATE),
             (export_dir / "track_3_sfx.wav", post.MP3_STEREO_BITRATE),
             (export_dir / "track_4_music.wav", post.MP3_STEREO_BITRATE),
             (export_dir / "podcast_master_stereo.wav", post.MP3_STEREO_BITRATE),
         ]
-        existing = [(p, br) for p, br in targets if p.is_file()]
-        if not existing:
-            return
 
-        def _warm() -> None:
-            with ThreadPoolExecutor(max_workers=min(5, len(existing)), thread_name_prefix="podcast-mp3") as pool:
-                futs = [
-                    pool.submit(post.ensure_mp3_preview, src, bitrate=br, cache_dir=cache_dir)
-                    for src, br in existing
-                ]
-                for fut in futs:
-                    try:
-                        fut.result()
-                    except Exception:
-                        pass
-
-        threading.Thread(target=_warm, name="podcast-mp3-warm", daemon=True).start()
+    def _prepare_mix_mp3s(pdir: Path) -> None:
+        """Finish encoding the playback files before reporting a successful build."""
+        cache_dir = pdir / post.MP3_CACHE_DIR
+        with ThreadPoolExecutor(max_workers=5, thread_name_prefix="podcast-mp3") as pool:
+            previews = [
+                pool.submit(post.ensure_mp3_preview, src, bitrate=br, cache_dir=cache_dir)
+                for src, br in _mix_targets(pdir) if src.is_file()
+            ]
+            for preview in previews:
+                if preview.result().suffix.lower() != ".mp3":
+                    raise H3Error("Could not prepare MP3 playback. Check ffmpeg with libmp3lame and rebuild the mix.")
 
     def project_payload(owner: str, project_id: str) -> dict[str, Any]:
         st = store()
@@ -758,6 +762,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         cache_dir: Path | None = None,
         bitrate: str | None = None,
         download_stem: str | None = None,
+        require_mp3: bool = False,
         cache: str = "private, no-cache",
     ):
         audio_fmt = str(fmt or "mp3").strip().lower()
@@ -767,12 +772,20 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             raise HTTPException(status_code=404, detail="Audio file not found")
         if audio_fmt == "mp3":
             served = post.ensure_mp3_preview(source_path, bitrate=bitrate, cache_dir=cache_dir)
+            if require_mp3 and served.suffix.lower() != ".mp3":
+                raise H3Error("MP3 playback unavailable. Check ffmpeg and rebuild the mix.")
         else:
             served = source_path
         is_mp3 = served.suffix.lower() == ".mp3"
         media_type = "audio/mpeg" if is_mp3 else ("audio/wav" if served.suffix.lower() == ".wav" else None)
         filename = f"{download_stem}{'.mp3' if is_mp3 else served.suffix.lower()}" if download_stem else None
-        return file_response(served, cache=cache, media_type=media_type, filename=filename)
+        if require_mp3 and is_mp3:
+            response = _MixPreviewResponse(served, media_type=media_type, headers={"Cache-Control": cache})
+        else:
+            response = file_response(served, cache=cache, media_type=media_type, filename=filename)
+        # Preserve file byte offsets and Content-Length through GZipMiddleware.
+        response.headers["Content-Encoding"] = "identity"
+        return response
 
     @app.get(f"{API}/speakers/audio", include_in_schema=False)
     @guarded
@@ -1781,7 +1794,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         proj = st.edit(id, apply_mix_settings)
         pdir = st.project_dir(id)
         result = post.build_episode_stems_and_master(proj, pdir)
-        _prewarm_mix_mp3s_async(pdir)
+        _prepare_mix_mp3s(pdir)
         durations = {sc["scene_id"]: sc["duration_samples"] for sc in proj["scenes"]}
 
         def sync_durations(latest: dict[str, Any]) -> None:
@@ -1835,14 +1848,16 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 )
             if kind in export_map:
                 src_path, br, dl_stem = export_map[kind]
-                has_version = bool(str(request.query_params.get("v") or "").strip())
+                version = request.query_params.get("v")
+                versioned = bool(version and not download and version == _mix_export_stamp(pdir))
                 return _serve_audio(
                     src_path,
                     fmt=format,
                     cache_dir=mp3_cache,
                     bitrate=br,
                     download_stem=dl_stem if download else None,
-                    cache="private, max-age=300" if (has_version and not download) else "private, no-cache",
+                    require_mp3=bool(version and not download),
+                    cache="private, max-age=2592000, immutable" if versioned else "private, no-cache",
                 )
             if scene_id:
                 sc = next((s for s in proj["scenes"] if s["scene_id"] == scene_id), None)
@@ -2027,7 +2042,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         public_run=_public_run,
         writer_kwargs=_writer_kwargs,
         serve_audio=_serve_audio,
-        prewarm_mix_mp3s=_prewarm_mix_mp3s_async,
+        prewarm_mix_mp3s=_prepare_mix_mp3s,
     )
 
     # --- Virtual Host (`.bcpuppet`) Shared Store & Routes ---
