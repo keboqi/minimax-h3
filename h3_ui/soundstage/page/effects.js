@@ -552,6 +552,7 @@ function isSingleLayerPair(atmospheres, lights, atmoId, lightId) {
 
 export function clearEffectPreview(canvas) {
   if (!canvas) return;
+  if (lastPaintArgs?.[0] === canvas) lastPaintArgs = null;
   destroyWebGPUCanvas(canvas);
 }
 
@@ -894,8 +895,11 @@ function paintEnhancedScene(canvas, scene, t, width, height) {
 
 export function paintEffects(canvas, effects, seconds, showBackend, scene = null) {
   const fading = Boolean(scene?.fading && (scene?.fadeMix ?? 1) < 1);
-  const width = Math.max(1, Math.round(canvas.clientWidth));
-  const height = Math.max(1, Math.round(canvas.clientHeight));
+  // Camera-only frames use the still's CSS transform. Avoid forcing layout after
+  // every transform change when there is no canvas pass to size.
+  const layered = scene?.layers || (fading && scene?.backLayers);
+  const { atmospheres, lights } = splitEffects(effects);
+  const { atmospheres: backAtmospheres, lights: backLights } = splitEffects(fading ? scene?.backEffects : null);
   const t = Math.max(0, seconds);
   const cueT = Math.max(0, scene?.cueElapsed ?? t);
   const depthImage = readyDepthImage(scene?.depthUrl);
@@ -903,7 +907,27 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   const normalImage = readyNormalImage(scene?.normalUrl);
   const backNormalImage = fading ? readyNormalImage(scene?.backNormalUrl) : null;
 
-  if (scene?.layers || (fading && scene?.backLayers)) {
+  const ptrActive = pointerEngaged(scene?.pointer);
+  const transition = scene?.transition || "dissolve";
+  const hasOpticalTransition = Boolean(fading && transition !== "dissolve" && transition !== "cut");
+  const hasDepthCam = Boolean(
+    (depthImage && (scene?.depthMeta?.depth_strength ?? 1) > 0.01 && (scene?.depthMeta?.focus_z || ptrActive || camMoves(scene?.cam, effects))) ||
+    (fading && backDepthImage && (scene?.backDepthMeta?.depth_strength ?? 1) > 0.01 && (scene?.backDepthMeta?.focus_z || ptrActive || camMoves(scene?.backCam, scene?.backEffects))) ||
+    (scene?.pointer && (scene.pointer.active ?? 0) > 0.01 && scene.pointer.mode === 1)
+  );
+
+  if (!layered && !atmospheres.length && !lights.length && !backAtmospheres.length && !backLights.length && !hasDepthCam && !hasOpticalTransition) {
+    lastPaintArgs = null;
+    if (paintedOverlays.delete(canvas)) {
+      clearWebGPU(canvas);
+      canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    showBackend?.(null);
+    return;
+  }
+  const width = Math.max(1, Math.round(canvas.clientWidth));
+  const height = Math.max(1, Math.round(canvas.clientHeight));
+  if (layered) {
     paintedOverlays.add(canvas);
     lastPaintArgs = [canvas, effects, seconds, showBackend, scene];
     if (gpuStatus() !== "unavailable") {
@@ -931,26 +955,6 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     return;
   }
 
-  const { atmospheres, lights } = splitEffects(effects);
-  const { atmospheres: backAtmospheres, lights: backLights } = splitEffects(fading ? scene?.backEffects : null);
-  const ptrActive = pointerEngaged(scene?.pointer);
-  const transition = scene?.transition || "dissolve";
-  const hasOpticalTransition = Boolean(fading && transition !== "dissolve" && transition !== "cut");
-  const hasDepthCam = Boolean(
-    (depthImage && (scene?.depthMeta?.depth_strength ?? 1) > 0.01 && (scene?.depthMeta?.focus_z || ptrActive || camMoves(scene?.cam, effects))) ||
-    (fading && backDepthImage && (scene?.backDepthMeta?.depth_strength ?? 1) > 0.01 && (scene?.backDepthMeta?.focus_z || ptrActive || camMoves(scene?.backCam, scene?.backEffects))) ||
-    (scene?.pointer && (scene.pointer.active ?? 0) > 0.01 && scene.pointer.mode === 1)
-  );
-
-  if (!atmospheres.length && !lights.length && !backAtmospheres.length && !backLights.length && !hasDepthCam && !hasOpticalTransition) {
-    lastPaintArgs = null;
-    if (paintedOverlays.delete(canvas)) {
-      clearWebGPU(canvas);
-      canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
-    }
-    showBackend?.(null);
-    return;
-  }
   paintedOverlays.add(canvas);
   lastPaintArgs = [canvas, effects, seconds, showBackend, scene];
   if (gpuStatus() !== "unavailable") {
@@ -1038,4 +1042,15 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     paintLayer2D(ctx, atmospheres, lights, t, cueT, w, h, shotSeed, cam, lightCueT);
   }
   showBackend?.("Canvas 2D");
+}
+
+// Avoid starting a GPU device and compiling shaders for ordinary stills and CSS moves.
+export function prepareStageEffects(shots, enabled = true) {
+  const layers = enabled && shots.some(shot => shot.effect_layers);
+  if (layers || shots.some(shot => {
+    if (shot.depth_url || (shot.fade && shot.transition && !["cut", "dissolve"].includes(shot.transition))) return true;
+    const {atmospheres, lights} = splitEffects(shot.effects);
+    return enabled && (atmospheres.length || lights.length);
+  })) return probeWebGPU(undefined, {layers});
+  return false;
 }

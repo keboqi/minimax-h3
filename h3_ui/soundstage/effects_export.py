@@ -1,5 +1,6 @@
 """Capture the shared Soundstage stage on the export's frame clock."""
 
+from base64 import b64decode
 from bisect import bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
@@ -213,8 +214,8 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
                             if static_idx >= 0 and static_idx == cached_static_idx and cached_static_jpeg is not None:
                                 frames.write(cached_static_jpeg)
                                 continue
-                            page.evaluate("time => window.paintFrame(time)", frame_time)
-                            jpeg = page.screenshot(type="jpeg", quality=95)
+                            encoded = page.evaluate("time => window.paintFrame(time)", frame_time)
+                            jpeg = b64decode(encoded, validate=True)
                             frames.write(jpeg)
                             if static_idx >= 0:
                                 cached_static_idx = static_idx

@@ -1,3 +1,4 @@
+import {activeSpeech} from "./stage.js";
 import {createScript} from "./script.js";
 import {createScriptView} from "./scriptview.js";
 import {createJump} from "./jump.js";
@@ -835,10 +836,7 @@ export function startWorkspace() {
       }
     }
     // Overlapping speech lights together; during a gap the last line started stays lit.
-    const started = result.lines.map((line, index) => ({line, index})).filter(({line}) => line.start <= time + 0.05);
-    const playing = started.filter(({line}) => line.end > time);
-    const lit = new Set((playing.length ? playing : started.slice(-1)).map(({index}) => index));
-    const active = Math.max(-1, ...lit);
+    const {lit, active} = activeSpeech(result.lines, time);
     for (const clip of document.querySelectorAll("#lanes .clip[data-line], #compact-lanes .clip[data-line]")) {
       clip.classList.toggle("active", lit.has(Number(clip.dataset.line)));
     }

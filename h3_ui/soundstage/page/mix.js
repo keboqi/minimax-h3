@@ -200,6 +200,52 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       fullscreen ? fullscreenButton : null);
   }
 
+  let download = null;
+  function exportButton() {
+    return h("button", {type: "button", class: "btn btn-small", id: "browser-export",
+      title: download ? "Cancel browser export" : "Download the current stage as MP4 in this browser. Save cursor lights first.",
+      onclick: exportVideo}, download ? "Cancel · " + download.progress : "Export MP4");
+  }
+
+  async function exportVideo() {
+    if (download) {
+      download.controller.abort();
+      return;
+    }
+    const refresh = () => $("browser-export")?.replaceWith(exportButton());
+    const controller = new AbortController();
+    download = {controller, progress: "Preparing…"};
+    refresh();
+    try {
+      const {name, video, result} = state.project;
+      const interaction = stageInteraction?.();
+      const options = {
+        video: structuredClone(video), result: structuredClone({sounds: result.sounds, lines: result.lines}),
+        audioUrl: getPlayer().src, signal: controller.signal,
+        enabled: effectsEnabled(video, window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches),
+        interaction: {focus: interaction?.getFocus(), parallax: interaction?.getParallax()},
+        onProgress(percent) {
+          const progress = percent + "%";
+          if (download.progress === progress) return;
+          download.progress = progress;
+          const button = $("browser-export");
+          if (button) button.textContent = "Cancel · " + progress;
+        },
+      };
+      const {renderMP4} = await import("./browser_export.js");
+      const blob = await renderMP4(options);
+      controller.signal.throwIfAborted();
+      const url = URL.createObjectURL(blob);
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      h("a", {href: url, download: name + ".mp4"}).click();
+    } catch (error) {
+      if (!controller.signal.aborted) toast("Browser export failed. " + error.message + " You can use Save to Media.");
+    } finally {
+      download = null;
+      refresh();
+    }
+  }
+
   function renderPlayer() {
     const result = state.project.result;
     const source = result ? visualSource() : null;
@@ -246,6 +292,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
         ["audio", "video"].map((mode) => h("button", {type: "button", "aria-pressed": String(state.mediaMode === mode),
                                                        onclick: () => setMediaMode(mode)}, mode === "audio" ? "Audio" : "Video"))) : null,
       compactButton,
+      showingVideo && source === "stills" ? exportButton() : null,
       showingVideo
         ? videoFileButton()
         : h("a", {class: "btn btn-small", href: `${API}${named(`/audio?v=${encodeURIComponent(result.version)}`)}`, download: result.file}, "Download"),

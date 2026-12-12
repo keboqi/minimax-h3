@@ -7,16 +7,19 @@
 </style>
 <div id="video-stage" class="video-stage"><div class="stills"></div></div>
 <script type="module">
-  import {paintStage, showStageStills, stageFrame, stageLayers, stageTimeline} from "./stage.js";
-  import {probeWebGPU} from "./effects_webgpu.js";
-  import {preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
+  import {compositeStage, showStageStills, stageFrame, stageLayers, stageTimeline} from "./stage.js";
+  import {prepareStageEffects, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
 
   const layers = stageLayers();
+  const output = document.createElement("canvas");
+  output.width = innerWidth;
+  output.height = innerHeight;
+  const ctx = output.getContext("2d", {alpha: false});
   document.querySelector(".stills").append(...Object.values(layers));
   let timeline, lastShot, lastBackground;
   window.prepareStage = async ({shots, sounds}) => {
     timeline = stageTimeline(shots, sounds);
-    await probeWebGPU(undefined, {layers: true});
+    await prepareStageEffects(shots);
   };
   window.paintFrame = async (time) => {
     const frame = stageFrame(timeline, time);
@@ -31,6 +34,7 @@
       lastBackground = frame.background;
     }
     await Promise.all(assets);
-    paintStage(layers, frame, true);
+    compositeStage(ctx, layers, frame, true);
+    return output.toDataURL("image/jpeg", 0.95).split(",")[1];
   };
 </script>

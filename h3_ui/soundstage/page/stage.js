@@ -170,3 +170,58 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
     });
   }
 }
+
+export function activeSpeech(lines, time) {
+  // Preserve script order even when an edit moves a take ahead of another.
+  const lit = new Set();
+  let last = -1, active = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].start <= time + 0.05) {
+      last = i;
+      if (lines[i].end > time) {
+        lit.add(i);
+        active = i;
+      }
+    }
+  }
+  if (active < 0 && last >= 0) {
+    lit.add(last);
+    active = last;
+  }
+  return {lit, active};
+}
+
+// Use the browser's actual object-fit and CSS transform geometry at output resolution.
+function compositeStill(ctx, image, width, height, opacity) {
+  const scale = Math.min(width / image.naturalWidth, height / image.naturalHeight);
+  const w = image.naturalWidth * scale, h = image.naturalHeight * scale;
+  ctx.save();
+  ctx.globalAlpha = opacity;
+  ctx.translate(width / 2, height / 2);
+  if (image.style.transform !== "none") {
+    const m = new DOMMatrix(getComputedStyle(image).transform);
+    ctx.transform(m.a, m.b, m.c, m.d, m.e, m.f);
+  }
+  ctx.filter = image.style.filter || "none";
+  ctx.drawImage(image, -w / 2, -h / 2, w, h);
+  ctx.restore();
+}
+
+// Flatten the same layer stack for both browser MP4 and server JPEG export.
+export function compositeStage(ctx, layers, frame, enabled, interaction = null) {
+  const {width, height} = ctx.canvas;
+  const {fading} = frame;
+  let backend;
+  paintStage(layers, frame, enabled, value => { backend = value; }, enabled ? interaction : null);
+  if (backend === "Unavailable") throw new Error("Cannot render the selected effects.");
+  // WebGPU may present either a complete scene or a transparent effects pass.
+  // Composite in the same task, before the swap chain presents the texture.
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, width, height);
+  compositeStill(ctx, layers.back, width, height, 1);
+  if (fading) compositeStill(ctx, layers.front, width, height, Number(layers.front.style.opacity));
+  if (backend) {
+    const surface = backend === "WebGPU" ? layers.overlay.parentElement.querySelector(".still-effects-gpu") : layers.overlay;
+    ctx.drawImage(surface, 0, 0, width, height);
+  }
+}
