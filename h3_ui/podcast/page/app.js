@@ -3938,18 +3938,35 @@
     toast(res.status || "Imported custom .bcpuppet virtual host.");
   }));
 
-  $("btn-toggle-avatar-creator")?.addEventListener("click", () => {
-    const panel = $("avatar-creator-panel");
-    if (!panel) return;
-    const nextOpen = panel.hidden;
-    panel.hidden = !nextOpen;
-    $("btn-toggle-avatar-creator").setAttribute("aria-expanded", String(nextOpen));
+  const openAvatarCreatorModal = () => {
+    const modal = $("avatar-creator-modal");
+    if (!modal) return;
+    modal.hidden = false;
     const canGpu = Boolean(state.boot?.gpu);
     if ($("av-create-cpu-note")) $("av-create-cpu-note").hidden = canGpu;
     if ($("btn-av-create-base")) $("btn-av-create-base").disabled = !canGpu;
     if ($("btn-av-create-build")) $("btn-av-create-build").disabled = !canGpu || !avatarCreatorDraft;
-    if (nextOpen && state.project && $("av-create-name") && !$("av-create-name").value) {
-      $("av-create-name").value = state.project.speakers[state.hostSlot]?.name || "";
+    if (state.project) {
+      const slotLabel = state.hostSlot === "host_a" ? "Host A" : "Host B";
+      const spkName = state.project.speakers[state.hostSlot]?.name || slotLabel;
+      if ($("av-create-host-badge")) $("av-create-host-badge").textContent = `${slotLabel} · ${spkName}`;
+      if ($("av-create-name") && !$("av-create-name").value) {
+        $("av-create-name").value = spkName;
+      }
+    }
+  };
+  const closeAvatarCreatorModal = () => {
+    const modal = $("avatar-creator-modal");
+    if (modal) modal.hidden = true;
+  };
+  $("btn-toggle-avatar-creator")?.addEventListener("click", openAvatarCreatorModal);
+  $("btn-close-avatar-creator")?.addEventListener("click", closeAvatarCreatorModal);
+  $("avatar-creator-modal")?.addEventListener("click", (e) => {
+    if (e.target === $("avatar-creator-modal")) closeAvatarCreatorModal();
+  });
+  document.addEventListener?.("keydown", (e) => {
+    if (e.key === "Escape" && $("avatar-creator-modal") && !$("avatar-creator-modal").hidden) {
+      closeAvatarCreatorModal();
     }
   });
 
@@ -3983,11 +4000,12 @@
         avatarCreatorDraft = res.draft;
         if ($("av-create-preview-img") && res.preview_url) {
           $("av-create-preview-img").src = `${res.preview_url}?t=${Date.now()}`;
+          $("av-create-preview-img").hidden = false;
         }
+        if ($("av-create-preview-empty")) $("av-create-preview-empty").hidden = true;
         if ($("av-create-name") && !$("av-create-name").value) {
           $("av-create-name").value = state.project.speakers[state.hostSlot]?.name || "AI Host";
         }
-        if ($("av-create-step2")) $("av-create-step2").hidden = false;
         if ($("btn-av-create-build")) $("btn-av-create-build").disabled = false;
         if ($("av-create-status")) $("av-create-status").textContent = "Base ready ✓";
         toast(res.status || "Base portrait generated!");
@@ -4025,6 +4043,7 @@
       syncAvatarStages();
       if ($("av-create-status")) $("av-create-status").textContent = "Packed & bound ✓";
       toast(res.status || `Created virtual host '${name}'!`);
+      closeAvatarCreatorModal();
     } finally {
       $("run-pill").hidden = true;
       showRunProgress("");

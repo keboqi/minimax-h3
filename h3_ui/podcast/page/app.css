@@ -973,27 +973,80 @@ textarea { resize: vertical; line-height: 1.5; }
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 }
 .avatar-upload-btn { cursor: pointer; display: inline-flex; align-items: center; }
-.avatar-creator-panel {
-  padding: 10px 11px;
-  border-radius: 9px;
-  border: 1px solid var(--accent-border);
-  background: var(--surface);
-}
-.avatar-creator-preview {
+
+/* ---- Centered Popup Modal (Virtual Host Creator) ---- */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: rgba(5, 11, 9, 0.72);
+  backdrop-filter: blur(4px);
   display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  padding-top: 6px;
-  border-top: 1px solid var(--line-soft);
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
 }
-.avatar-draft-img {
-  width: 96px;
-  height: 144px;
-  object-fit: cover;
-  border-radius: 8px;
+.modal-backdrop[hidden] { display: none; }
+.modal-dialog {
+  width: min(820px, 94vw);
+  max-height: 90vh;
+  background: var(--surface);
+  border: 1px solid var(--accent-border);
+  border-radius: 14px;
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--raised);
+}
+.modal-body {
+  padding: 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.avatar-creator-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 720px) {
+  .avatar-creator-grid { grid-template-columns: 1fr; }
+}
+.avatar-preview-stage {
+  height: 300px;
+  border-radius: 11px;
   border: 1px solid var(--line);
   background: var(--stage-bg);
-  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 8px;
+}
+.avatar-preview-empty {
+  text-align: center;
+  max-width: 240px;
+  line-height: 1.45;
+}
+.avatar-draft-img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: 100%;
+  object-fit: contain;
+  border-radius: 8px;
+  display: block;
 }
 
 .export-group { padding: 11px 13px; border-radius: 11px; border: 1px solid var(--line-soft); background: var(--raised); display: flex; flex-direction: column; gap: 7px; }
