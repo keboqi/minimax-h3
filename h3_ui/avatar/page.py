@@ -1585,6 +1585,27 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
 
         return vh_runs.start(run, _work)
 
+    @app.post(f"{API}/avatars/compact", include_in_schema=False)
+    @guarded
+    def compact_virtual_hosts(request: Request):
+        owner = owner_of(request)
+        kind = "avatar_compact"
+        run = PageRun(owner=owner, storyboard_id=kind, kind=kind, status="Checking host library…")
+
+        def prepare(active: PageRun) -> None:
+            def report(message: str) -> None:
+                active.status = message
+
+            store = podcast_avatars.VirtualHostStore.for_runtime(services.runtime())
+            active.result = store.prepare_compact_library(download=True, report=report)
+            active.status = "Finished checking compact textures."
+
+        with vh_runs.lock:
+            existing = vh_runs.active(owner, kind, kind)
+            if existing is None:
+                existing = vh_runs.start(run, prepare)
+            return {"run": _vh_public_run(existing, kind)}
+
     @app.get(f"{API}/vh-runs/{{run_id}}", include_in_schema=False)
     @guarded
     def get_vh_run(run_id: str, request: Request):

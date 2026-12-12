@@ -909,16 +909,36 @@
   };
 
   const mixer = window.H3PodcastMixer.createMixer({ $, h, toast, fmtTime, getState: () => state });
+  function showStageLoadState(canvas, id, loading, error) {
+    // Keep the selected portrait visible until the animated layers are ready.
+    canvas.style.backgroundImage = id && (loading || error)
+      ? `url("/podcast/api/avatars/${encodeURIComponent(id)}/thumb")` : "";
+    canvas.setAttribute("aria-busy", String(loading));
+    const slot = canvas.parentElement;
+    slot.querySelector(".avatar-retry")?.remove();
+    if (error) {
+      slot.append(h("button", {
+        type: "button", class: "btn btn-xs avatar-retry", text: "Retry",
+        title: error.message, "aria-label": `Retry avatar animation for ${id}`,
+        onclick: () => {
+          window.H3PodcastAvatar.invalidatePuppet(id);
+          syncAvatarStages();
+        },
+      }));
+    }
+  }
   const mixAvatarStage = (window.H3PodcastAvatar && $("mix-avatar-a") && $("mix-avatar-b"))
     ? window.H3PodcastAvatar.createDualHostStage({
       canvasA: $("mix-avatar-a"),
       canvasB: $("mix-avatar-b"),
+      onLoadState: showStageLoadState,
     })
     : null;
   const liveAvatarStage = (window.H3PodcastAvatar && $("live-avatar-a") && $("live-avatar-b"))
     ? window.H3PodcastAvatar.createDualHostStage({
       canvasA: $("live-avatar-a"),
       canvasB: $("live-avatar-b"),
+      onLoadState: showStageLoadState,
     })
     : null;
   const cardAvatarPreview = (window.H3PodcastAvatar && $("card-avatar-preview"))
@@ -1019,7 +1039,7 @@
       const vq = stamp ? `&v=${encodeURIComponent(stamp)}` : "";
       const tr = await api.request("GET", `${projectUrl("/project/avatar-tracks")}${vq}`);
       if (avatarTrackInflightKey !== key) return;
-      mixAvatarStage.setOfflineTrack(tr);
+      mixAvatarStage.setOfflineTrack(tr, state.timeline?.words);
       avatarTrackLoadedKey = key;
       if ($("mix-avatar-sync-badge")) {
         $("mix-avatar-sync-badge").textContent = wCount > 0 ? "30 Hz Word + Audio Lip-Sync" : "30 Hz Audio Lip-Sync";

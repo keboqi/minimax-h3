@@ -815,6 +815,17 @@ def _install_dubbing_reload(app, queue, volume) -> None:
     app.add_middleware(VolumeRequests)
 
 
+def _warm_host_textures(runtime) -> None:
+    try:
+        from h3_app.podcast.avatars import VirtualHostStore
+
+        result = VirtualHostStore.for_runtime(runtime).prepare_compact_library()
+        for failure in result["failures"]:
+            print(f"[workshop] Compact textures skipped for {failure['id']}: {failure['error']}", flush=True)
+    except Exception as exc:
+        print(f"[workshop] Could not prepare compact host textures: {exc}", flush=True)
+
+
 def _server(ui, runtime, *, host: str, port: int, volume=None):
     """The main application's file routes around ``ui``, without ComfyUI."""
     import uvicorn
@@ -837,6 +848,10 @@ def _server(ui, runtime, *, host: str, port: int, volume=None):
             AUDIO_EXTENSIONS, H3_SETUP_CSS + H3_WORKSPACE_CSS, runtime.gallery_thumbnails_dir,
         ),
     )
+    from threading import Thread
+    from h3_app.workspace_activity import workspace_task
+
+    Thread(target=workspace_task(_warm_host_textures), args=(runtime,), name="workshop-host-textures", daemon=True).start()
     return uvicorn.Server(uvicorn.Config(
         app, host=host, port=port, log_level="warning",
         proxy_headers=True, forwarded_allow_ips="*", **UVICORN_WEBSOCKET_OPTIONS,

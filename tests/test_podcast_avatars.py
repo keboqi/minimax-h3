@@ -132,6 +132,25 @@ def test_preset_download_and_cache_repair(tmp_path: Path, monkeypatch):
     assert store.read_model_json("host-ren")["name"] == "Test Host"
 
 
+def test_workshop_compact_cache_is_local_and_idempotent(tmp_path: Path, monkeypatch):
+    from h3_workshop import _warm_host_textures
+
+    monkeypatch.setenv("H3_WORKSPACE_DIR", str(tmp_path))
+    monkeypatch.setattr(podcast_avatars, "urlopen", lambda *_a, **_kw: pytest.fail("unexpected download"))
+    store = podcast_avatars.VirtualHostStore.for_runtime()
+    (store.baocut_dir / "host-ren.bcpuppet").write_bytes(b"invalid")
+    (store.baocut_dir / "host-rin.bcpuppet").write_bytes(_make_sample_bcpuppet())
+    store.import_custom_bcpuppet("custom.bcpuppet", _make_sample_bcpuppet())
+    _warm_host_textures(None)
+    assert len(list((store.root / ".small").glob("*/*.webp"))) == 8
+    progress = []
+    result = store.prepare_compact_library(report=progress.append)
+    assert len(progress) == result["total"] == 3
+    assert result["ready"] == 2
+    assert result["generated"] == 0 and result["reused"] == 8
+    assert result["failures"][0]["id"] == "host-ren"
+
+
 def test_compact_texture_cache_reuse_repair_and_invalidation(tmp_path: Path, monkeypatch):
     store = podcast_avatars.PodcastAvatarStore(tmp_path)
     raw = _make_sample_bcpuppet()
@@ -915,6 +934,18 @@ def test_virtual_host_shared_avatar_page_and_workshop_sync(tmp_path: Path, monke
     r_list = client.get("/avatar/api/avatars")
     assert r_list.status_code == 200
     assert any(a["id"] == legacy_entry["id"] for a in r_list.json()["avatars"])
+
+    monkeypatch.setattr(podcast_avatars, "urlopen", lambda req, timeout: io.BytesIO(raw_bcp))
+    assert 'id="btn-vh-compact"' in client.get("/avatar/").text
+    compact = client.post("/avatar/api/avatars/compact")
+    assert compact.status_code == 200, compact.text
+    compact_id = compact.json()["run"]["id"]
+    for _ in range(100):
+        batch = client.get(f"/avatar/api/vh-runs/{compact_id}").json()["run"]
+        if not batch["active"]:
+            break
+        time.sleep(0.05)
+    assert batch["result"] == {"total": 20, "ready": 20, "generated": 80, "reused": 0, "failures": []}
 
     r_ren = client.patch(f"/avatar/api/avatars/{legacy_entry['id']}", json={"name": "Migrated Host"})
     assert r_ren.status_code == 200

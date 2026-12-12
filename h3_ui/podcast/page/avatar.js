@@ -51,8 +51,9 @@ window.H3PodcastAvatar = (() => {
         const cur = entries[idx++];
         if (!cur || textures.has(cur.rel)) continue;
         try {
+          // A failed compact conversion must not take the whole host off stage.
           const img = await loadImage(cur.url).catch(() =>
-            loadImage(cur.url + (cur.url.includes("?") ? "&" : "?") + "retry=" + Date.now())
+            loadImage(cur.original + (cur.original.includes("?") ? "&" : "?") + "retry=" + Date.now())
           );
           textures.set(cur.rel, img);
         } catch {
@@ -74,7 +75,7 @@ window.H3PodcastAvatar = (() => {
       const enc = encodeURIComponent(id);
       const rev = puppetRevs.get(id);
       const qs = rev ? `?v=${rev}` : "";
-      const res = await fetch(`${apiBase}/avatars/${enc}/model.json${qs}`, { signal: AbortSignal.timeout(75000) });
+      const res = await fetch(`${apiBase}/avatars/${enc}/model.json${qs}`, { signal: window.AbortSignal?.timeout?.(75000) });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.detail || `Could not load avatar ${id} (${res.status})`);
@@ -83,8 +84,10 @@ window.H3PodcastAvatar = (() => {
       const textureQuery = small ? (qs ? qs + "&size=small" : "?size=small") : qs;
       const corePaths = new Set();
       const exprPaths = new Set();
+      const expressionFiles = new Map();
       for (const layer of model.layers || []) {
-        const targetSet = layer.expression ? exprPaths : corePaths;
+        if (layer.expression && !expressionFiles.has(layer.expression)) expressionFiles.set(layer.expression, new Set());
+        const targetSet = expressionFiles.get(layer.expression) || corePaths;
         for (const k of ["texture", "mask", "talk", "brow_tex"]) {
           if (layer[k]) targetSet.add(layer[k]);
         }
@@ -92,10 +95,13 @@ window.H3PodcastAvatar = (() => {
           for (const f of layer.frames) if (f) targetSet.add(f);
         }
       }
-      const toEntry = (rel) => ({
-        rel,
-        url: `${apiBase}/avatars/${enc}/tex/${rel.split("/").map(encodeURIComponent).join("/")}${textureQuery}`,
-      });
+      for (const files of expressionFiles.values()) {
+        for (const file of files) exprPaths.add(file);
+      }
+      const toEntry = (rel) => {
+        const path = `${apiBase}/avatars/${enc}/tex/${rel.split("/").map(encodeURIComponent).join("/")}`;
+        return { rel, url: path + textureQuery, original: path + qs };
+      };
       const textures = new Map();
       // Load core body/face/eye/mouth layers first with max 3 concurrent requests so audio stem streams never starve.
       if (!corePaths.size) throw new Error("Avatar has no base textures.");
@@ -107,7 +113,7 @@ window.H3PodcastAvatar = (() => {
           loadImagesLimited(bgExpr, textures, 2).catch(() => {});
         }, 400);
       }
-      return { id, model, textures, rev };
+      return { id, model, textures, rev, expressionFiles };
     })();
 
     modelCache.set(id, promise);
@@ -186,13 +192,20 @@ window.H3PodcastAvatar = (() => {
       // Speech & listening prosody tracking
       this.prevMouth = 0;
       this.speechEnergy = 0;
-      this.speechDur = 0;
+      this.lastText = "";
       this.silenceDur = 2.0;
       this.nodImpulse = 0;
       this.tiltImpulse = 0;
       this.exprTarget = "";
       this.exprTimer = 0;
-      this.partnerWasSpeaking = false;
+      this.partnerQuiet = 2;
+      this.partnerTurn = 0;
+      this.beatCooldown = 0;
+      this.listenCooldown = 0;
+      this.lean = 0;
+      this.laughTime = 0;
+      this.mirrored = false;
+      this.motion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ? 0.15 : 1;
     }
 
     _nextBlinkInterval(seedVal) {
@@ -260,52 +273,61 @@ window.H3PodcastAvatar = (() => {
       // Speech & listening state
       const speaking = mRaw > 0.11;
       const partnerSpeaking = partnerOpen > 0.11;
-      const overlap = speaking && partnerSpeaking;
+      const wasQuiet = this.silenceDur > 0.32;
+      const partnerStarted = partnerSpeaking && this.partnerQuiet > 0.32;
+      this.partnerQuiet = partnerSpeaking ? 0 : this.partnerQuiet + dt;
+      if (partnerSpeaking) this.partnerTurn += dt;
+      this.beatCooldown = Math.max(0, this.beatCooldown - dt);
+      this.listenCooldown = Math.max(0, this.listenCooldown - dt);
       this.speechEnergy = lerp(this.speechEnergy, mRaw, 1 - Math.exp(-dt * 6));
-      if (speaking) {
-        this.speechDur += dt;
-        this.silenceDur = 0;
-      } else {
-        this.silenceDur += dt;
-        this.speechDur = Math.max(0, this.speechDur - dt * 2.5);
-      }
+      this.silenceDur = speaking ? 0 : this.silenceDur + dt;
 
-      // Speech onset derivative -> emphasis nod (avoids raw-volume bobbing!)
-      const onset = Math.max(0, mRaw - this.prevMouth);
+      // Keep a pose through consonants. Only accent a fresh phrase or a strong beat.
+      const talking = this.silenceDur < 0.24;
+      const listening = !talking && this.partnerQuiet < 0.48;
+      const onset = mRaw - this.prevMouth;
       this.prevMouth = lerp(this.prevMouth, mRaw, 1 - Math.exp(-dt * 12));
-      if (speaking && onset > 0.18) {
-        this.nodImpulse = clamp(this.nodImpulse - onset * 14.0, -9.5, 6.0);
+      const inward = this.mirrored ? this.seat : -this.seat;
+      if (speaking && this.beatCooldown === 0 && (wasQuiet || onset > 0.32)) {
+        this.nodImpulse = wasQuiet ? -9 : -6;
+        this.tiltImpulse = Math.sin(clockSec * 2.4 + this.seed) * 6;
+        this.beatCooldown = 0.75 + 0.5 * Math.abs(Math.sin(clockSec + this.seed));
+        if (wasQuiet && partnerSpeaking) this.triggerReaction("smile", 0.95);
       }
-
-      // Question text cue -> subtle head tilt
-      if (selfInput.textDelta && /[?？]/.test(selfInput.textDelta)) {
-        this.tiltImpulse = clamp(this.tiltImpulse + (this.seat * -6.5), -9, 9);
+      if (partnerStarted && !talking) {
+        this.gazeMode = "partner";
+        this.gazeHoldTimer = 1.5;
       }
-      if (selfInput.textDelta && /(haha|hehe|lol|笑|哈哈|あは|ふふ)/i.test(selfInput.textDelta)) {
-        this.triggerReaction("smile", 2.0, -4.0);
-      }
-      if (selfInput.textDelta && /[!！]/.test(selfInput.textDelta) && mRaw > 0.35) {
-        this.triggerReaction("surprised", 0.9, 3.0);
-      }
-
-      // Active listening: when partner pauses after speaking, give a subtle listening nod
-      if (!speaking && this.partnerWasSpeaking && !partnerSpeaking) {
-        this.nodImpulse = clamp(this.nodImpulse - 4.8, -8, 4);
-        // Natural blink at conversational beat boundary
-        if (this.blinkPhase < 0 && this.blinkTimer < 2.2) {
-          this.blinkTimer = 0.05;
+      // Acknowledge a completed phrase or a long uninterrupted turn, never each syllable.
+      if (this.partnerQuiet >= 0.22 || this.partnerTurn >= 3.5 + this.seed * 0.25) {
+        if (!talking && this.partnerTurn >= 0.45 && this.listenCooldown === 0) {
+          this.nodImpulse = -10;
+          this.tiltImpulse = inward * 4;
+          this.listenCooldown = 2.1;
+          if (this.blinkPhase < 0 && this.blinkTimer < 2.2) this.blinkTimer = 0.05;
         }
+        this.partnerTurn = 0;
       }
-      // Short backchannel burst while partner talks -> affirming nod + warm smile
-      if (overlap && this.speechDur > 0.08 && this.speechDur < 0.75) {
-        this.nodImpulse = clamp(this.nodImpulse - dt * 14.0, -7.5, 4);
-        if (!this.exprTarget) this.triggerReaction("smile", 1.1, 0);
+
+      const text = selfInput.textDelta || "";
+      if (/[?？]/.test(text)) this.tiltImpulse = inward * 10;
+      const laugh = text && (/\b(?:haha|hehe|lol)\b|\[laughs?\]/i.test(text) || /哈哈|あは|ふふ/.test(this.lastText + text));
+      if (text) this.lastText = text.slice(-1);
+      if (this.silenceDur > 0.6) this.lastText = "";
+      if (laugh && !this.laughTime) {
+        this.triggerReaction("smile", 1.6, -4);
+        this.laughTime = 0.85;
+      } else if (/[!！]/.test(text) && talking) {
+        this.triggerReaction("surprised", 0.85, 7);
       }
-      this.partnerWasSpeaking = partnerSpeaking;
+      this.laughTime = Math.max(0, this.laughTime - dt);
+      const chuckle = Math.sin(this.laughTime * 21) * Math.sin(Math.PI * this.laughTime / 0.85);
+      const posture = this.exprTarget === "surprised" ? -1 : talking ? 1 : listening ? 0.55 : 0;
+      this.lean = lerp(this.lean, posture, 1 - Math.exp(-dt * 3.5));
 
       // Decay impulses
-      this.nodImpulse *= Math.exp(-dt * 4.2);
-      this.tiltImpulse *= Math.exp(-dt * 2.2);
+      this.nodImpulse *= Math.exp(-dt * 3.6);
+      this.tiltImpulse *= Math.exp(-dt * 1.55);
 
       // 1. Autonomic Breathing (out of phase per host)
       const breathFreq = this.seat < 0 ? 0.23 : 0.27;
@@ -346,7 +368,7 @@ window.H3PodcastAvatar = (() => {
 
       // 3. Dyadic Gaze & Head Orientation
       // Partner direction: Host A (seat=-1, left) looks right (+1) toward Host B; Host B (seat=+1) looks left (-1).
-      const partnerDir = -this.seat;
+      const partnerDir = inward;
       this.gazeHoldTimer -= dt;
       if (this.gazeHoldTimer <= 0) {
         const r = Math.abs(Math.sin(clockSec * 4.37 + this.seed * 2.9)) % 1;
@@ -387,20 +409,13 @@ window.H3PodcastAvatar = (() => {
         targetAngleX += partnerDir * 1.8;
       }
 
-      if (speaking) {
-        // Expressive conversational sway while talking
-        targetAngleX += Math.sin(clockSec * 1.35 + this.seed) * 4.5 * this.speechEnergy;
-        targetAngleZ += Math.sin(clockSec * 0.95 + this.seed * 2) * 3.4 * this.speechEnergy;
-        targetAngleY += this.nodImpulse + (this.speechEnergy * 2.2);
-      } else {
-        targetAngleY += this.nodImpulse;
-      }
-      targetAngleZ += this.tiltImpulse;
-
-      // Subtle speech hop / breathing lift
-      const targetMoveY =
-        (this.params.breath - 0.5) * 0.008 +
-        (speaking ? Math.max(0, onset) * 0.018 : 0);
+      // Slow weight shifts are independent of the lip track and out of phase across hosts.
+      const shift = smoothNoise(clockSec * 0.91, this.seed + 2.6);
+      targetAngleX += shift * 4 + Math.sin(clockSec * 1.35 + this.seed) * 6 * this.speechEnergy;
+      targetAngleZ += this.tiltImpulse + shift * 3.4 + (listening ? inward * 3 : 0);
+      targetAngleY += this.nodImpulse + this.speechEnergy * 2.2 + chuckle * 6;
+      const targetMoveY = (this.params.breath - 0.5) * 0.018 + this.nodImpulse * 0.0016 + chuckle * 0.018;
+      const targetBodyX = shift * 4 + (listening ? inward * 3 : 0);
 
       // Fixed 1/120 s spring integration (clamped substeps for tab-background safety)
       const clampedDt = Math.min(dt, 0.06);
@@ -413,9 +428,9 @@ window.H3PodcastAvatar = (() => {
         stepSpring(this.spAngleX, clamp(targetAngleX, -24, 24), h);
         stepSpring(this.spAngleY, clamp(targetAngleY, -20, 20), h);
         stepSpring(this.spAngleZ, clamp(targetAngleZ, -18, 18), h);
-        // Body trails head at ~32% amplitude
-        stepSpring(this.spBodyX, clamp(this.spAngleX.x * 0.32, -10, 10), h);
-        stepSpring(this.spBodyZ, clamp(this.spAngleZ.x * 0.28 + (this.params.breath - 0.5) * 1.2, -10, 10), h);
+        // The shoulders follow the head with a slower spring.
+        stepSpring(this.spBodyX, clamp(targetBodyX + this.spAngleX.x * 0.22, -10, 10), h);
+        stepSpring(this.spBodyZ, clamp(this.spAngleZ.x * 0.4 + shift * 1.6, -10, 10), h);
         // Secondary hair sway driven by head velocity/position
         stepSpring(this.spHairX, this.spAngleX.x + this.spAngleZ.x * 0.5, h);
         stepSpring(this.spHairY, this.spAngleY.x, h);
@@ -424,12 +439,12 @@ window.H3PodcastAvatar = (() => {
 
       this.params.eyeBallX = clamp(this.spEyeX.x, -1, 1);
       this.params.eyeBallY = clamp(this.spEyeY.x, -1, 1);
-      this.params.angleX = clamp(this.spAngleX.x, -30, 30);
-      this.params.angleY = clamp(this.spAngleY.x, -30, 30);
-      this.params.angleZ = clamp(this.spAngleZ.x, -30, 30);
-      this.params.bodyX = clamp(this.spBodyX.x, -10, 10);
-      this.params.bodyZ = clamp(this.spBodyZ.x, -10, 10);
-      this.params.moveY = clamp(this.spMoveY.x, -0.05, 0.05);
+      this.params.angleX = this.motion * clamp(this.spAngleX.x, -30, 30);
+      this.params.angleY = this.motion * clamp(this.spAngleY.x, -30, 30);
+      this.params.angleZ = this.motion * clamp(this.spAngleZ.x, -30, 30);
+      this.params.bodyX = this.motion * clamp(this.spBodyX.x, -10, 10);
+      this.params.bodyZ = this.motion * clamp(this.spBodyZ.x, -10, 10);
+      this.params.moveY = this.motion * clamp(this.spMoveY.x, -0.05, 0.05);
       this.params.browLY = clamp(this.params.angleY * 0.03 + (speaking ? this.speechEnergy * 0.25 : 0), -1, 1);
       this.params.browRY = this.params.browLY;
 
@@ -559,7 +574,7 @@ window.H3PodcastAvatar = (() => {
       ctx.clearRect(0, 0, w, h);
 
       if (!this.puppet) return;
-      const { model, textures } = this.puppet;
+      const { model, textures, expressionFiles } = this.puppet;
       const [cw, ch] = model.canvas || [1024, 1536];
       const anchors = model.anchors || {};
       const head = anchors.head || { cx: cw * 0.5, cy: ch * 0.28, rx: cw * 0.18, ry: ch * 0.16 };
@@ -585,8 +600,8 @@ window.H3PodcastAvatar = (() => {
       const radY = (p.angleY * Math.PI) / 180;
       const radZ = (p.angleZ * Math.PI) / 180;
       const bodyRadZ = (p.bodyZ * Math.PI) / 180;
-      const hairLagX = (rigState.spHairX.x - p.angleX) * 0.9;
-      const hairLagY = (rigState.spHairY.x - p.angleY) * 0.7;
+      const hairLagX = (rigState.spHairX.x * rigState.motion - p.angleX) * 0.9;
+      const hairLagY = (rigState.spHairY.x * rigState.motion - p.angleY) * 0.7;
 
       // Subtle speaking aura behind character
       if (speakingGlow > 0.04) {
@@ -597,18 +612,19 @@ window.H3PodcastAvatar = (() => {
         ctx.fillRect(0, 0, w, h);
       }
 
-      // Find active expression overlay (highest weight above 0.3)
+      // Keep neutral eyes and brows until the entire lazy-loaded expression is usable.
+      const layers = model.layers || [];
       let activeExpr = "";
       let activeExprAlpha = 0;
       for (const [eid, wt] of Object.entries(rigState.expressions)) {
         const a = smoothstep(0.3, 0.7, wt);
-        if (a > activeExprAlpha) {
-          activeExprAlpha = a;
-          activeExpr = eid;
-        }
+        if (a <= activeExprAlpha) continue;
+        const files = expressionFiles.get(eid);
+        if (!files?.size || !Array.from(files).every(file => textures.has(file))) continue;
+        activeExprAlpha = a;
+        activeExpr = eid;
       }
 
-      const layers = model.layers || [];
       const byRole = new Map();
       const exprEyes = new Map();
       for (const l of layers) {
@@ -630,18 +646,23 @@ window.H3PodcastAvatar = (() => {
       // Apply subtle body sway around bottom-center
       const bodyPivotX = cw * 0.5;
       const bodyPivotY = ch * 0.98;
-      ctx.translate(bodyPivotX + p.bodyX * 2.2, bodyPivotY);
-      ctx.rotate(bodyRadZ * 0.45);
+      // Lean toward the microphone around the chest, preserving all layer proportions.
+      const leanScale = 1 + rigState.lean * rigState.motion * (isChibi ? 0.022 : 0.038);
+      ctx.translate(chest.cx, chest.cy);
+      ctx.scale(leanScale, leanScale);
+      ctx.translate(-chest.cx, -chest.cy);
+      ctx.translate(bodyPivotX + p.bodyX * cw * 0.0035, bodyPivotY);
+      ctx.rotate(bodyRadZ * 0.72);
       ctx.translate(-bodyPivotX, -bodyPivotY);
 
       const drawHeadTransformed = (depth, fn) => {
         ctx.save();
         // Pivot cleanly around neck_y without stretching/foreshortening the face
         ctx.translate(head.cx, neckY);
-        ctx.rotate(radZ * 0.55);
+        ctx.rotate(radZ * 0.82);
         // Subtle 2.5D parallax shift by layer depth
-        const parallaxX = Math.sin(radX) * head.rx * (0.04 + depth * 0.28);
-        const parallaxY = -Math.sin(radY) * head.ry * (0.04 + depth * 0.22);
+        const parallaxX = Math.sin(radX) * head.rx * (0.19 + depth * 0.28);
+        const parallaxY = -Math.sin(radY) * head.ry * (0.32 + depth * 0.22);
         ctx.translate(parallaxX, parallaxY);
         ctx.translate(-head.cx, -neckY);
         fn();
@@ -674,7 +695,18 @@ window.H3PodcastAvatar = (() => {
         });
       };
 
-      for (const layer of layers) {
+      // Presets with separate expression eyes paint opaque skin over the neutral
+      // eyes. Composite their eyes and blink lids above that patch, below the hair.
+      let drawLayers = layers;
+      if (exprEyeL || exprEyeR) {
+        const isEye = l => /^(eye|lid)_[LR]$/.test(l.role);
+        const eyes = layers.filter(isEye);
+        drawLayers = layers.filter(l => !isEye(l));
+        const patch = drawLayers.findIndex(l => l.role === "expr" && l.expression === activeExpr);
+        if (patch >= 0) drawLayers.splice(patch + 1, 0, ...eyes);
+        else drawLayers = layers;
+      }
+      for (const layer of drawLayers) {
         const role = layer.role || "";
         const group = layer.group || "";
         const depth = Number(layer.depth || 0);
@@ -808,20 +840,29 @@ window.H3PodcastAvatar = (() => {
       renderer.setPuppet(null);
       update(id, Boolean(id), null);
       if (!id) return;
-      let puppet;
-      try {
-        puppet = await loadPuppet(id, apiBase, small);
-      } catch (error) {
-        if (request === sequence) update(id, false, error);
+      // Rejoin the shared cache after a failed load, even if the user stays on Mix.
+      const delays = small ? [0, 1000, 4000] : [0];
+      for (const [attempt, delay] of delays.entries()) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        if (request !== sequence) return;
+        let puppet;
+        try {
+          puppet = await loadPuppet(id, apiBase, small);
+        } catch (error) {
+          if (request !== sequence) return;
+          if (attempt + 1 < delays.length) continue;
+          update(id, false, error);
+          return;
+        }
+        if (request !== sequence) return;
+        renderer.setPuppet(puppet, options);
+        update(id, false, null);
         return;
       }
-      if (request !== sequence) return;
-      renderer.setPuppet(puppet, options);
-      update(id, false, null);
     };
   }
 
-  function createDualHostStage({ canvasA, canvasB, small = true, apiBase = "/podcast/api" }) {
+  function createDualHostStage({ canvasA, canvasB, small = true, apiBase = "/podcast/api", onLoadState = () => {} }) {
     const rendererA = new PuppetCanvasRenderer(canvasA);
     const rendererB = new PuppetCanvasRenderer(canvasB);
     const rigA = new HostRigState(-1, 1.17);
@@ -847,11 +888,13 @@ window.H3PodcastAvatar = (() => {
       stage.avatarIdA = id;
       stage.loadingA = loading;
       stage.errorA = error;
+      onLoadState(canvasA, id, loading, error);
     });
     const selectB = createHostSelection(rendererB, apiBase, small, (id, loading, error) => {
       stage.avatarIdB = id;
       stage.loadingB = loading;
       stage.errorB = error;
+      onLoadState(canvasB, id, loading, error);
     });
 
     async function setHosts(a, b) {
@@ -860,8 +903,21 @@ window.H3PodcastAvatar = (() => {
       await Promise.all([selectA(stage.enabledA ? a : null), selectB(stage.enabledB ? b : null)]);
     }
 
-    function setOfflineTrack(track) {
+    const wordFrames = new Map();
+    let lastWordFrame = -1;
+    function setOfflineTrack(track, words = []) {
       stage.offlineTrack = track || null;
+      wordFrames.clear();
+      lastWordFrame = -1;
+      if (!track?.fps) return;
+      for (const word of words || []) {
+        const frame = Math.floor(word.global_start_ms * track.fps / 1000);
+        if (!Number.isFinite(frame)) continue;
+        const pair = wordFrames.get(frame) || { a: "", b: "" };
+        if (word.speaker === "host_a") pair.a += word.word || "";
+        if (word.speaker === "host_b") pair.b += word.word || "";
+        wordFrames.set(frame, pair);
+      }
     }
 
     function clearLiveBuffer() {
@@ -905,13 +961,21 @@ window.H3PodcastAvatar = (() => {
       const tr = stage.offlineTrack;
       if (!tr || !tr.fps) return null;
       const idx = Math.max(0, Math.floor(sec * tr.fps));
+      // Consume each cue once, including skipped frames, without replaying a seek gap.
+      let textA = "", textB = "";
+      const start = idx < lastWordFrame || idx - lastWordFrame > tr.fps * 0.25 ? idx : lastWordFrame + 1;
+      for (let i = start; i <= idx; i++) {
+        const pair = wordFrames.get(i);
+        if (pair) { textA += pair.a; textB += pair.b; }
+      }
+      lastWordFrame = idx;
       const maArr = tr.host_a?.mouth || [];
       const vaArr = tr.host_a?.vowel || [];
       const mbArr = tr.host_b?.mouth || [];
       const vbArr = tr.host_b?.vowel || [];
       return {
-        a: { mouthOpen: idx < maArr.length ? maArr[idx] : 0, vowel: idx < vaArr.length ? vaArr[idx] : 0 },
-        b: { mouthOpen: idx < mbArr.length ? mbArr[idx] : 0, vowel: idx < vbArr.length ? vbArr[idx] : 0 },
+        a: { mouthOpen: idx < maArr.length ? maArr[idx] : 0, vowel: idx < vaArr.length ? vaArr[idx] : 0, textDelta: textA },
+        b: { mouthOpen: idx < mbArr.length ? mbArr[idx] : 0, vowel: idx < vbArr.length ? vbArr[idx] : 0, textDelta: textB },
       };
     }
 
@@ -945,10 +1009,13 @@ window.H3PodcastAvatar = (() => {
         else hi = mid - 1;
       }
       const f = buf[lo];
-      const textA = f.ta || "";
-      const textB = f.tb || "";
-      f.ta = "";
-      f.tb = "";
+      let textA = "", textB = "";
+      for (let i = Math.max(0, lo - 6); i <= lo; i++) {
+        textA += buf[i].ta;
+        textB += buf[i].tb;
+        buf[i].ta = "";
+        buf[i].tb = "";
+      }
       return {
         a: { mouthOpen: f.ma, vowel: f.va, textDelta: textA },
         b: { mouthOpen: f.mb, vowel: f.vb, textDelta: textB },
@@ -1000,6 +1067,8 @@ window.H3PodcastAvatar = (() => {
           }
         }
 
+        rigA.mirrored = rendererA.flipX;
+        rigB.mirrored = rendererB.flipX;
         rigA.step(dt, clockSec, inA, inB);
         rigB.step(dt, clockSec, inB, inA);
 
@@ -1187,6 +1256,7 @@ window.H3PodcastAvatar = (() => {
             };
           }
         }
+        rig.mirrored = renderer.flipX;
         rig.step(dt, preview._idleClock, selfIn, dummyPartner);
         renderer.render(rig, { speakingGlow: rig.speechEnergy });
       };

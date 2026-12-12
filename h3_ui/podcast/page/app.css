@@ -859,7 +859,9 @@ textarea { resize: vertical; line-height: 1.5; }
   width: 100%;
   height: 100%;
   display: block;
+  background: center bottom / contain no-repeat;
 }
+.avatar-slot .avatar-retry { position: absolute; top: 4px; right: 4px; }
 .avatar-slot-badge {
   position: absolute;
   left: 8px;

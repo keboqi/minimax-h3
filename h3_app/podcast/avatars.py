@@ -13,7 +13,7 @@ import re
 import shutil
 import tempfile
 import threading
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as UrlRequest, urlopen
 import zipfile
@@ -269,7 +269,7 @@ def validate_bcpuppet_bytes(raw: bytes) -> dict[str, Any]:
     return _read_puppet_model(io.BytesIO(raw))
 
 
-def _read_puppet_model(source: Path | io.BytesIO) -> dict[str, Any]:
+def _read_puppet_model(source: Path | io.BytesIO, *, textures: set[str] | None = None) -> dict[str, Any]:
     try:
         zf = zipfile.ZipFile(source, "r")
     except zipfile.BadZipFile as exc:
@@ -315,6 +315,8 @@ def _read_puppet_model(source: Path | io.BytesIO) -> dict[str, Any]:
                     raise H3Error(f"Unsafe texture path inside .bcpuppet: {ref}")
                 if norm not in names:
                     raise H3Error(f"Missing texture '{norm}' referenced by model.json.")
+                if textures is not None:
+                    textures.add(norm)
         if not has_base:
             raise H3Error("Invalid .bcpuppet file: no base textures.")
         return model
@@ -544,18 +546,23 @@ class PodcastAvatarStore:
             self._download_file(f"{self.base_url}/{aid}.bcpuppet", pkg, timeout=60.0, refresh=True)
             return _read_puppet_model(pkg)
 
-    def _cached_small_texture(self, aid: str, zf: zipfile.ZipFile, clean: str) -> bytes | None:
+    def _cached_small_texture(
+        self, aid: str, zf: zipfile.ZipFile, clean: str, *, stats: dict[str, int] | None = None,
+    ) -> bytes | None:
         # Include the model CRC because a canvas change also changes every cut's scale.
         info = zf.getinfo(clean)
         revision = f"{clean}:{info.CRC}:{info.file_size}:{zf.getinfo('model.json').CRC}:{_SMALL_CANVAS}"
         key = hashlib.sha256(revision.encode()).hexdigest()
         target = self.root / ".small" / aid / f"{key}.webp"
+
         def read_cached() -> bytes | None:
             try:
                 cached = target.read_bytes()
             except FileNotFoundError:
                 return None
             if cached[8:12] == b"WEBP" and int.from_bytes(cached[4:8], "little") + 8 == len(cached):
+                if stats is not None:
+                    stats["reused"] += 1
                 return cached
             return None
 
@@ -583,7 +590,38 @@ class PodcastAvatarStore:
                 temp_path.replace(target)
             finally:
                 temp_path.unlink(missing_ok=True)
+            if stats is not None:
+                stats["generated"] += 1
             return data
+
+    def prepare_compact_library(
+        self, *, download: bool = False, report: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Prepare referenced textures one host at a time. Startup never needs the network."""
+        hosts = [host for host in self.list_presets() if download or host["cached"]]
+        stats = {"generated": 0, "reused": 0}
+        failures = []
+        for index, host in enumerate(hosts, 1):
+            aid = host["id"]
+            if report:
+                report(f"{index}/{len(hosts)} · {host['name']}")
+            try:
+                pkg = self.resolve_package_path(aid, download=download)
+                with path_lock(pkg):
+                    textures: set[str] = set()
+                    model = _read_puppet_model(pkg, textures=textures)
+                    canvas = model.get("canvas", [1024, 1536])
+                    if not isinstance(canvas, list) or len(canvas) != 2 or not all(type(d) is int and d > 0 for d in canvas):
+                        raise H3Error("Invalid canvas dimensions.")
+                    if all(d <= limit for d, limit in zip(canvas, _SMALL_CANVAS)):
+                        continue
+                    with zipfile.ZipFile(pkg) as zf:
+                        for name in sorted(textures):
+                            if self._cached_small_texture(pkg.stem, zf, name, stats=stats) is None:
+                                raise H3Error(f"Cannot resize {name}.")
+            except Exception as exc:
+                failures.append({"id": aid, "name": host["name"], "error": str(exc)})
+        return {**stats, "total": len(hosts), "ready": len(hosts) - len(failures), "failures": failures}
 
     def prepare_small_textures(self, avatar_id: str, puppet_bytes: bytes) -> None:
         """Warm the local cache for a freshly generated package, without changing exports."""

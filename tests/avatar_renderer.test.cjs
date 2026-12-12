@@ -9,18 +9,19 @@ const model = (texture) => ({ ok: true, json: async () => ({
   canvas: [320, 480], layers: [{ group: "body", texture }],
 }) });
 
-function setup(fetch, fails = () => false) {
+function setup(fetch, fails = () => false, schedule = setTimeout) {
   let frame;
   const drawn = [];
+  const composites = [];
   const ctx = new Proxy({
-    drawImage: img => drawn.push(img.url),
+    drawImage: img => { drawn.push(img.url); composites.push(img.url); },
     clearRect: () => { drawn.length = 0; },
     createRadialGradient: () => ({ addColorStop() {} }),
   }, { get: (obj, prop) => obj[prop] || (() => {}) });
   const canvas = { getContext: () => ctx, offsetParent: {} };
   const window = {};
   vm.runInNewContext(source, {
-    window, fetch, performance, AbortSignal, setTimeout, clearTimeout,
+    window, fetch, performance, AbortSignal, setTimeout: schedule, clearTimeout,
     document: { createElement: () => canvas },
     requestAnimationFrame: cb => { frame = cb; return 1; },
     Image: class {
@@ -35,7 +36,7 @@ function setup(fetch, fails = () => false) {
   const preview = api.createSingleHostPreview({ canvas });
   preview.startLoop();
   let now = performance.now();
-  return { api, preview, canvas, draw: () => { frame(now += 80); return drawn; } };
+  return { api, preview, canvas, composites, draw: () => { composites.length = 0; frame(now += 80); return drawn; } };
 }
 
 test("transient texture failure retries once, permanent failure clears the old host and allows retry", async () => {
@@ -101,6 +102,40 @@ test("podcast stages share compact textures while full previews stay independent
   assert.match(fresh.textures.get("face.png").url, /\?v=\d+&size=small$/);
 });
 
+test("paused Mix recovers failed models and uses original images when compact requests fail", async () => {
+  let calls = 0;
+  const states = [];
+  const { api, canvas, draw } = setup(async () => {
+    if (++calls === 1) throw new Error("temporary failure");
+    return model("face.png");
+  }, url => url.includes("size=small"), (fn, ms) => setTimeout(fn, ms === 1000 ? 0 : ms));
+  const stage = api.createDualHostStage({
+    canvasA: canvas, canvasB: { ...canvas },
+    onLoadState: (target, id, loading, error) => {
+      if (target === canvas) states.push([id, loading, error]);
+    },
+  });
+  stage.startLoop(() => ({ mode: "offline", playing: false }));
+  await stage.setHosts({ avatar_id: "a" }, { avatar_id: "a" });
+  assert.equal(calls, 2);
+  assert.deepEqual(states, [["a", true, null], ["a", false, null]]);
+  assert.match(draw()[0], /face.png\?retry=/);
+});
+
+test("a disabled slot cannot be revived by a pending automatic retry", async () => {
+  let resume;
+  const { api, canvas } = setup(async () => { throw new Error("offline"); }, undefined, fn => { resume = fn; });
+  const stage = api.createDualHostStage({ canvasA: canvas, canvasB: canvas });
+  const pending = stage.setHosts({ avatar_id: "a" }, null);
+  await new Promise(resolve => setImmediate(resolve));
+  await stage.setHosts(null, null);
+  resume();
+  await pending;
+  assert.equal(stage.avatarIdA, "");
+  assert.equal(stage.loadingA, false);
+  assert.equal(stage.errorA, null);
+});
+
 test("two-frame mouth uses open for a rounded vowel", async () => {
   const { api, preview, draw } = setup(async () => ({ ok: true, json: async () => ({
     canvas: [320, 480], layers: [{ role: "mouth", frames: ["closed.png", "open.png"], visemes: ["closed", "open"] }],
@@ -109,4 +144,93 @@ test("two-frame mouth uses open for a rounded vowel", async () => {
   assert.match(draw()[0], /closed.png/);
   api.HostRigState.prototype.step = function () { this.mouthViseme = "round"; };
   assert.match(draw()[0], /open.png/);
+});
+
+test("listeners turn inward, ignore syllable gaps and nod once after a phrase", () => {
+  const { api } = setup(() => model("face.png"));
+  for (const seat of [-1, 1]) {
+    const rig = new api.HostRigState(seat, 1.17);
+    let frame = 0;
+    const listen = (frames, level) => {
+      for (let i = 0; i < frames; i++) rig.step(1 / 30, frame++ / 30, {}, { mouthOpen: level });
+    };
+    listen(20, 0.7);
+    assert.equal(rig.gazeMode, "partner");
+    assert.ok(rig.params.angleX * seat < -5);
+    assert.ok(rig.lean > 0.4);
+    listen(4, 0);
+    assert.equal(rig.nodImpulse, 0);
+    listen(5, 0.4);
+    listen(10, 0);
+    assert.ok(rig.nodImpulse < -5);
+    listen(50, 0);
+    assert.ok(Math.abs(rig.nodImpulse) < 0.05);
+    assert.ok(rig.lean < 0.02);
+  }
+});
+
+test("speech shifts posture, laughter moves shoulders and surprise pulls back", () => {
+  const { api } = setup(() => model("face.png"));
+  const rig = new api.HostRigState(-1, 1.17);
+  const positions = [];
+  for (let i = 0; i < 90; i++) {
+    const textDelta = i === 16 || i === 17 ? "哈" : i === 60 ? "!" : "";
+    rig.step(1 / 30, i / 30, { mouthOpen: 0.6, textDelta }, {});
+    if (i === 15) assert.ok(rig.lean > 0.8);
+    if (i === 24) assert.equal(rig.exprTarget, "smile");
+    if (i >= 17 && i < 43) positions.push(rig.params.moveY);
+    if (i === 80) assert.ok(rig.lean < -0.7);
+  }
+  assert.ok(Math.max(...positions) - Math.min(...positions) > 0.005);
+});
+
+test("Mix delivers skipped word cues once to the correct host and skips seek gaps", () => {
+  const { api, canvas, draw } = setup(() => model("face.png"));
+  const stage = api.createDualHostStage({ canvasA: canvas, canvasB: canvas });
+  const cues = [];
+  api.HostRigState.prototype.step = function (dt, sec, input) {
+    if (input.textDelta) cues.push([this.seat, input.textDelta]);
+  };
+  stage.setOfflineTrack({ fps: 30 }, [
+    { speaker: "host_b", word: "？", global_start_ms: 40 },
+    { speaker: "host_a", word: "!", global_start_ms: 600 },
+  ]);
+  let sec = 0;
+  stage.startLoop(() => ({ mode: "offline", playing: true, playheadSec: sec }));
+  draw();
+  sec = 0.1;
+  draw();
+  draw();
+  sec = 2;
+  draw();
+  assert.deepEqual(cues, [[1, "？"]]);
+});
+
+test("a smile keeps neutral brows visible while expression textures are pending", async () => {
+  const { preview, draw } = setup(async () => ({ ok: true, json: async () => ({
+    layers: [
+      { id: "brows", texture: "brows.png" },
+      { role: "expr", expression: "smile", texture: "smile.png" },
+    ],
+  }) }), undefined, (fn, ms) => ms === 400 ? 0 : setTimeout(fn, ms));
+  await preview.setHost({ avatar_id: "a" });
+  preview.triggerReaction("smile");
+  draw();
+  assert.match(draw()[0], /brows.png/);
+});
+
+test("separate expression eyes are composited above the face patch and below hair", async () => {
+  const { preview, draw, composites } = setup(async () => ({ ok: true, json: async () => ({
+    layers: [
+      { role: "eye_L", texture: "eye.png", w: 50, h: 40 },
+      { role: "expr", expression: "smile", texture: "smile.png" },
+      { role: "expr_eye_L", expression: "smile", texture: "happy.png", w: 50, h: 40 },
+      { group: "hair_front", texture: "hair.png" },
+    ],
+  }) }), undefined, (fn, ms) => ms === 400 ? fn() : setTimeout(fn, ms));
+  await preview.setHost({ avatar_id: "a" });
+  preview.triggerReaction("smile");
+  draw();
+  draw();
+  assert.deepEqual(composites.filter(Boolean).map(url => url.split("/").pop()), ["smile.png", "happy.png", "hair.png"]);
 });

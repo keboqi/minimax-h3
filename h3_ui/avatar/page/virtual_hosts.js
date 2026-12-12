@@ -516,6 +516,31 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       syncCreatorButtons();
     }).catch(() => {});
 
+    $("btn-vh-compact")?.addEventListener("click", safely(async (e) => {
+      const button = e.currentTarget;
+      const status = $("vh-compact-status");
+      const errors = $("vh-compact-errors");
+      button.disabled = true;
+      errors.hidden = true;
+      status.textContent = "Checking host library…";
+      try {
+        const { run } = await req("POST", "/avatars/compact");
+        const done = await waitForVhRun(run.id, (current) => {
+          status.textContent = current.status;
+        });
+        const { ready, total, generated, reused, failures } = done.result;
+        status.textContent = `${ready}/${total} hosts ready · ${generated} textures generated · ${reused} reused`;
+        errors.hidden = !failures.length;
+        errors.querySelector("ul").replaceChildren(...failures.map(({ name, error }) =>
+          h("li", { text: `${name} — ${error}` })));
+      } catch (err) {
+        status.textContent = err.message || "Could not check compact textures.";
+        throw err;
+      } finally {
+        button.disabled = false;
+      }
+    }));
+
     $("vh-filter-seg")?.addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-filter]");
       if (!btn) return;
