@@ -1,0 +1,750 @@
+"""Create `.bcpuppet` virtual host packages using Ideogram 4.6 Dev (T2I/I2I base + pixel-aligned edits + slicer)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import shutil
+from typing import Any, Callable
+import uuid
+
+import numpy as np
+from PIL import Image, ImageOps
+
+from h3_app.config import RuntimeConfig
+from h3_app.errors import H3Error
+from h3_app.podcast import haru_serving
+from h3_app.podcast.schema import atomic_write_json
+from . import store as podcast_avatars
+from .prompts import (
+    AVATAR_STYLES as AVATAR_STYLES, BASE_RIG_SYSTEM_PROMPT as BASE_RIG_SYSTEM_PROMPT,
+    BALD_PROMPT, EXPRESSION_PRESETS, EXPRESSION_PROMPTS, LIDS_PROMPT, MOUTH_PROMPTS,
+    PARTMAP_PROMPT, _expression_edit_prompt, _mouth_edit_prompt, build_base_portrait_prompt,
+    resolve_avatar_style,
+)
+from .providers import (
+    BASE_IMAGE_MODELS, DEFAULT_BASE_IMAGE_MODEL, DEFAULT_EDIT_IMAGE_MODEL, EDIT_IMAGE_MODELS,
+    _run_base_image_model, _run_layer_edit, image_model_available as image_model_available,
+)
+from .slicer import _chroma_key_rgba, slice_and_pack_bcpuppet
+
+
+def _draft_dir(avatar_root: Path, draft_id: str) -> Path:
+    clean = str(draft_id or "").strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean:
+        raise H3Error("Invalid avatar draft ID.")
+    return (Path(avatar_root).resolve() / "_drafts" / clean).resolve()
+
+
+def draft_preview(avatar_root: Path, draft_id: str) -> Path | None:
+    directory = _draft_dir(avatar_root, draft_id)
+    for name in ("base_preview.png", "base.png"):
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def generate_base_avatar(
+    *,
+    avatar_root: Path,
+    user_prompt: str,
+    style: str = "anime",
+    custom_style: str = "",
+    custom_aspect: str = "2:3",
+    base_model: str = DEFAULT_BASE_IMAGE_MODEL,
+    reference_image_path: Path | None = None,
+    seed: int = -1,
+    steps: int = 12,
+    services: Any,
+    runtime: RuntimeConfig,
+    project: dict[str, Any] | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> dict[str, Any]:
+    """Generate a front-facing virtual host base portrait with the chosen image model (T2I or I2I)."""
+    style_key, st = resolve_avatar_style(style, custom_style=custom_style, custom_aspect=custom_aspect)
+    model_key = base_model if base_model in BASE_IMAGE_MODELS else DEFAULT_BASE_IMAGE_MODEL
+    if project is not None and BASE_IMAGE_MODELS[model_key].get("requires_gpu", True):
+        haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
+
+    draft_id = f"avd_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    ddir = _draft_dir(avatar_root, draft_id)
+    ddir.mkdir(parents=True, exist_ok=True)
+
+    refs: tuple[str, ...] = ()
+    if reference_image_path is not None and Path(reference_image_path).is_file():
+        ref_copy = ddir / f"ref{Path(reference_image_path).suffix.lower() or '.png'}"
+        shutil.copy2(reference_image_path, ref_copy)
+        refs = (str(ref_copy),)
+
+    full_prompt = build_base_portrait_prompt(
+        user_prompt,
+        style=style_key,
+        custom_style=custom_style,
+        custom_aspect=custom_aspect,
+        has_reference=bool(refs),
+    )
+    model_label = BASE_IMAGE_MODELS[model_key]["label"]
+    report(f"Generating base portrait with {model_label}…")
+    out_path = _run_base_image_model(
+        base_model=model_key,
+        prompt=full_prompt,
+        width=st["width"],
+        height=st["height"],
+        reference_images=refs,
+        seed=seed,
+        steps=max(6, min(30, int(steps or 12))),
+        services=services,
+        runtime=runtime,
+        progress=report,
+    )
+    base_png = ddir / "base.png"
+    with Image.open(out_path) as im:
+        rgb_im = im.convert("RGB")
+        # Never stretch/distort aspect ratio: fit inside target canvas and pad with corner bg color if needed.
+        if rgb_im.size != (st["width"], st["height"]):
+            arr = np.asarray(rgb_im, dtype=np.uint8)
+            corner_bg = tuple(int(v) for v in np.median(arr[:8, :8].reshape(-1, 3), axis=0))
+            canvas = Image.new("RGB", (st["width"], st["height"]), corner_bg)
+            rgb_im = ImageOps.contain(rgb_im, canvas.size, Image.Resampling.LANCZOS)
+            ox = (st["width"] - rgb_im.width) // 2
+            oy = st["height"] - rgb_im.height  # bottom-align bust to canvas bottom edge
+            canvas.paste(rgb_im, (ox, oy))
+            rgb_im = canvas
+        rgb_im.save(base_png, "PNG")
+    # Save a chroma-keyed transparent RGBA preview so the UI never shows the raw green screen.
+    base_arr = np.asarray(Image.open(base_png).convert("RGB"), dtype=np.uint8)
+    prev_rgb, prev_alpha = _chroma_key_rgba(base_arr)
+    Image.fromarray(np.dstack([prev_rgb, prev_alpha]), mode="RGBA").save(ddir / "base_preview.png", "PNG")
+
+    meta = {
+        "draft_id": draft_id,
+        "style": style_key,
+        "base_model": model_key,
+        "width": st["width"],
+        "height": st["height"],
+        "user_prompt": user_prompt,
+        "full_prompt": full_prompt,
+        "has_reference": bool(refs),
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    atomic_write_json(ddir / "draft.json", meta)
+    return meta
+
+
+def import_base_avatar_image(
+    *,
+    avatar_root: Path,
+    image_path: str | Path,
+    style: str = "anime",
+    custom_aspect: str = "2:3",
+    source_label: str = "upload",
+) -> dict[str, Any]:
+    """Import an existing image (uploaded or selected from Media) as a Step 1 base portrait draft.
+
+    Preserves aspect ratio (bottom-aligned, never stretched). If the input already has a transparent
+    background, preserves its alpha for `base_preview.png` and composites it onto solid `#00B140`
+    chroma-key green for `base.png` so Ideogram 4.6 Dev Snapback layer edits stay clean.
+    """
+    src = Path(image_path)
+    if not src.is_file():
+        raise H3Error("Selected base image file was not found.")
+    style_key, st = resolve_avatar_style(style, custom_aspect=custom_aspect)
+    tw, th = st["width"], st["height"]
+
+    draft_id = f"avd_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    ddir = _draft_dir(avatar_root, draft_id)
+    ddir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with Image.open(src) as raw_im:
+            rgba_im = raw_im.convert("RGBA")
+    except Exception as exc:
+        raise H3Error(f"Could not read image file: {exc}") from exc
+
+    # Aspect-preserving fit inside target canvas, bottom-aligned (never stretched).
+    rgba_im = ImageOps.contain(rgba_im, (tw, th), Image.Resampling.LANCZOS)
+    ox = (tw - rgba_im.width) // 2
+    oy = th - rgba_im.height
+
+    alpha_arr = np.asarray(rgba_im.getchannel("A"), dtype=np.uint8)
+    has_transparency = bool(np.mean(alpha_arr < 240) > 0.05)
+
+    base_png = ddir / "base.png"
+    preview_png = ddir / "base_preview.png"
+    if has_transparency:
+        preview_canvas = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        preview_canvas.paste(rgba_im, (ox, oy))
+        preview_canvas.save(preview_png, "PNG")
+
+        green_canvas = Image.new("RGBA", (tw, th), (0, 177, 64, 255))
+        green_canvas.alpha_composite(preview_canvas)
+        green_canvas.convert("RGB").save(base_png, "PNG")
+    else:
+        rgb_im = rgba_im.convert("RGB")
+        if rgb_im.size != (tw, th):
+            arr = np.asarray(rgb_im, dtype=np.uint8)
+            corner_bg = tuple(int(v) for v in np.median(arr[:8, :8].reshape(-1, 3), axis=0))
+            canvas = Image.new("RGB", (tw, th), corner_bg)
+            canvas.paste(rgb_im, (ox, oy))
+            rgb_im = canvas
+        rgb_im.save(base_png, "PNG")
+        base_arr = np.asarray(rgb_im, dtype=np.uint8)
+        prev_rgb, prev_alpha = _chroma_key_rgba(base_arr)
+        Image.fromarray(np.dstack([prev_rgb, prev_alpha]), mode="RGBA").save(preview_png, "PNG")
+
+    meta = {
+        "draft_id": draft_id,
+        "style": style_key,
+        "base_model": source_label,
+        "width": tw,
+        "height": th,
+        "user_prompt": "",
+        "full_prompt": "",
+        "has_reference": False,
+        "source_name": src.name,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    atomic_write_json(ddir / "draft.json", meta)
+    return meta
+
+
+def build_puppet_from_draft(
+    *,
+    avatar_store: podcast_avatars.PodcastAvatarStore,
+    draft_id: str,
+    name: str,
+    expression_preset: str = "standard",
+    edit_model: str = DEFAULT_EDIT_IMAGE_MODEL,
+    snapback: bool = True,
+    seed: int = -1,
+    steps: int = 12,
+    services: Any,
+    runtime: RuntimeConfig,
+    project: dict[str, Any] | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> dict[str, Any]:
+    """Run layer edit sequence on a generated base portrait and pack into `.bcpuppet`."""
+    ddir = _draft_dir(avatar_store.root, draft_id)
+    meta_path = ddir / "draft.json"
+    base_png = ddir / "base.png"
+    if not meta_path.is_file() or not base_png.is_file():
+        raise H3Error("Avatar draft not found. Generate a base portrait first.")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    style = str(meta.get("style") or "anime")
+    cw = int(meta.get("width") or 1024)
+    ch = int(meta.get("height") or 1536)
+    exprs = EXPRESSION_PRESETS.get(expression_preset, EXPRESSION_PRESETS["standard"])
+    edit_key = edit_model if edit_model in EDIT_IMAGE_MODELS else DEFAULT_EDIT_IMAGE_MODEL
+    edit_spec = EDIT_IMAGE_MODELS[edit_key]
+
+    if project is not None and edit_spec.get("requires_gpu", True):
+        haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
+
+    total_edits = 3 + len(MOUTH_PROMPTS) + len(exprs)
+    step_num = 0
+    eff_steps = max(6, min(30, int(steps or 12)))
+
+    def _next_edit(label: str, prompt: str, target_name: str, *, snapback: bool) -> Path:
+        nonlocal step_num
+        step_num += 1
+        report(f"[{step_num}/{total_edits}] {edit_spec['label']}: {label}…")
+        out_p = _run_layer_edit(
+            edit_model=edit_key,
+            prompt=prompt,
+            width=cw,
+            height=ch,
+            reference_images=(str(base_png),),
+            snapback=snapback,
+            seed=seed,
+            steps=eff_steps,
+            services=services,
+            runtime=runtime,
+            progress=lambda _m: None,
+        )
+        dst = ddir / target_name
+        shutil.copy2(out_p, dst)
+        return dst
+
+    use_snapback = bool(snapback)
+    partmap_png = _next_edit("segmentation map (partmap)", PARTMAP_PROMPT, "partmap.png", snapback=False)
+    bald_png = _next_edit("bald head inpaint", BALD_PROMPT, "bald.png", snapback=use_snapback)
+    lids_png = _next_edit("closed eyelids (blink)", LIDS_PROMPT, "lids.png", snapback=use_snapback)
+
+    mouth_paths: dict[str, Path] = {}
+    for mkey, mdesc in MOUTH_PROMPTS.items():
+        mouth_paths[mkey] = _next_edit(f"mouth ({mkey})", _mouth_edit_prompt(mdesc), f"mouth_{mkey}.png", snapback=use_snapback)
+
+    expr_paths: dict[str, Path] = {}
+    for ek in exprs:
+        edesc = EXPRESSION_PROMPTS.get(ek)
+        if edesc:
+            expr_paths[ek] = _next_edit(f"expression ({ek})", _expression_edit_prompt(edesc), f"expr_{ek}.png", snapback=use_snapback)
+
+    report("Slicing layers & packing .bcpuppet archive…")
+    display_name = " ".join(str(name or "AI Host").split())[:60] or "AI Host"
+    puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+        name=display_name,
+        style=style,
+        base_path=base_png,
+        partmap_path=partmap_png,
+        bald_path=bald_png,
+        lids_path=lids_png,
+        mouth_paths=mouth_paths,
+        expression_paths=expr_paths,
+    )
+    entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
+    # Save crisp transparent WebP thumbnail beside custom .bcpuppet
+    (avatar_store.custom_dir / f"{entry['id']}.webp").write_bytes(thumb_webp)
+    # Persist raw edit sources alongside the custom avatar so individual layers can be regenerated later
+    _save_avatar_sources(
+        avatar_store=avatar_store,
+        avatar_id=entry["id"],
+        style=style,
+        width=cw,
+        height=ch,
+        snapback=use_snapback,
+        steps=eff_steps,
+        base_path=base_png,
+        partmap_path=partmap_png,
+        bald_path=bald_png,
+        lids_path=lids_png,
+        mouth_paths=mouth_paths,
+        expression_paths=expr_paths,
+    )
+    entry["has_sources"] = True
+    avatar_store.prepare_small_textures(entry["id"], puppet_bytes)
+    return entry
+
+
+_MOUTH_LAYER_LABELS: dict[str, str] = {
+    "half": "Mouth · Half-open",
+    "open": "Mouth · Open (Ah)",
+    "round": "Mouth · Round (Oh)",
+    "wide": "Mouth · Wide (Ee)",
+}
+
+
+def _editable_layer_specs() -> dict[str, dict[str, Any]]:
+    specs: dict[str, dict[str, Any]] = {
+        "partmap": {
+            "key": "partmap",
+            "label": "Segmentation Map",
+            "group": "core",
+            "filename": "partmap.png",
+            "snapback": False,
+            "prompt": PARTMAP_PROMPT,
+        },
+        "bald": {
+            "key": "bald",
+            "label": "Bald Head Inpaint",
+            "group": "core",
+            "filename": "bald.png",
+            "snapback": True,
+            "prompt": BALD_PROMPT,
+        },
+        "lids": {
+            "key": "lids",
+            "label": "Closed Eyelids (Blink)",
+            "group": "core",
+            "filename": "lids.png",
+            "snapback": True,
+            "prompt": LIDS_PROMPT,
+        },
+    }
+    for mkey, mdesc in MOUTH_PROMPTS.items():
+        specs[f"mouth_{mkey}"] = {
+            "key": f"mouth_{mkey}",
+            "label": _MOUTH_LAYER_LABELS.get(mkey, f"Mouth · {mkey.title()}"),
+            "group": "mouth",
+            "filename": f"mouth_{mkey}.png",
+            "snapback": True,
+            "prompt": _mouth_edit_prompt(mdesc),
+        }
+    for ek, edesc in EXPRESSION_PROMPTS.items():
+        specs[f"expr_{ek}"] = {
+            "key": f"expr_{ek}",
+            "label": f"Expression · {ek.title()}",
+            "group": "expression",
+            "filename": f"expr_{ek}.png",
+            "snapback": True,
+            "prompt": _expression_edit_prompt(edesc),
+        }
+    return specs
+
+
+def _save_avatar_sources(
+    *,
+    avatar_store: podcast_avatars.PodcastAvatarStore,
+    avatar_id: str,
+    style: str,
+    width: int,
+    height: int,
+    snapback: bool,
+    steps: int,
+    base_path: Path,
+    partmap_path: Path,
+    bald_path: Path,
+    lids_path: Path,
+    mouth_paths: dict[str, Path],
+    expression_paths: dict[str, Path],
+) -> Path:
+    sdir = avatar_store.sources_dir(avatar_id)
+    sdir.mkdir(parents=True, exist_ok=True)
+    for src, fname in (
+        (base_path, "base.png"),
+        (partmap_path, "partmap.png"),
+        (bald_path, "bald.png"),
+        (lids_path, "lids.png"),
+    ):
+        if src.is_file():
+            shutil.copy2(src, sdir / fname)
+    for mkey, mp in (mouth_paths or {}).items():
+        if mp.is_file():
+            shutil.copy2(mp, sdir / f"mouth_{mkey}.png")
+    saved_exprs: list[str] = []
+    for ek, ep in (expression_paths or {}).items():
+        if ep.is_file():
+            shutil.copy2(ep, sdir / f"expr_{ek}.png")
+            saved_exprs.append(ek)
+    meta = {
+        "style": style,
+        "width": int(width),
+        "height": int(height),
+        "snapback": bool(snapback),
+        "steps": int(steps),
+        "expressions": saved_exprs,
+    }
+    (sdir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return sdir
+
+
+def _cut_source_key(layer_id: str, role: str, tex_path: str, expr_id: str = "") -> str:
+    lid = str(layer_id or "").lower()
+    r = str(role or "").lower()
+    tp = str(tex_path or "").lower()
+    if expr_id:
+        return f"expr_{expr_id}"
+    if r in ("lid_l", "lid_r") or "closed" in lid:
+        return "lids"
+    if r == "mouth" or "mouth_" in tp:
+        for mk in MOUTH_PROMPTS:
+            if f"mouth_{mk}." in tp:
+                return f"mouth_{mk}"
+        return "partmap"
+    if lid == "body":
+        return "bald"
+    return "partmap"
+
+
+def _list_bundled_cuts(
+    avatar_store: podcast_avatars.PodcastAvatarStore,
+    avatar_id: str,
+) -> list[dict[str, Any]]:
+    """List every sliced PNG cut currently bundled inside `<avatar_id>.bcpuppet`."""
+    try:
+        model = avatar_store.read_model_json(avatar_id)
+    except Exception:
+        return []
+    cuts: list[dict[str, Any]] = []
+    seen_tex: set[str] = set()
+    for layer in model.get("layers") or []:
+        if not isinstance(layer, dict):
+            continue
+        lid = str(layer.get("id") or "")
+        role = str(layer.get("role") or "")
+        expr_id = str(layer.get("expression") or "")
+        w = int(layer.get("w") or 0)
+        h = int(layer.get("h") or 0)
+        frames = layer.get("frames")
+        visemes = layer.get("visemes") or []
+        if isinstance(frames, list) and frames:
+            for idx, ftex in enumerate(frames):
+                if not isinstance(ftex, str) or not ftex or ftex in seen_tex:
+                    continue
+                seen_tex.add(ftex)
+                vname = str(visemes[idx]) if idx < len(visemes) else Path(ftex).stem
+                cuts.append({
+                    "id": f"{lid}_{vname}",
+                    "label": f"Mouth Cut · {vname}",
+                    "role": role or "mouth",
+                    "texture": ftex,
+                    "w": w,
+                    "h": h,
+                    "source_key": _cut_source_key(lid, role, ftex, expr_id),
+                })
+        else:
+            tex = str(layer.get("texture") or "")
+            if tex and tex not in seen_tex:
+                seen_tex.add(tex)
+                label = lid.replace("_", " ").title()
+                cuts.append({
+                    "id": lid,
+                    "label": label,
+                    "role": role,
+                    "texture": tex,
+                    "w": w,
+                    "h": h,
+                    "source_key": _cut_source_key(lid, role, tex, expr_id),
+                })
+        talk_tex = str(layer.get("talk") or "")
+        if talk_tex and talk_tex not in seen_tex:
+            seen_tex.add(talk_tex)
+            cuts.append({
+                "id": f"{lid}_talk",
+                "label": f"{lid.replace('_', ' ').title()} (Talk)",
+                "role": f"{role}_talk" if role else "expr_talk",
+                "texture": talk_tex,
+                "w": w,
+                "h": h,
+                "source_key": _cut_source_key(lid, role, talk_tex, expr_id),
+            })
+    return cuts
+
+
+def list_avatar_source_layers(
+    avatar_store: podcast_avatars.PodcastAvatarStore,
+    avatar_id: str,
+) -> dict[str, Any]:
+    """Return metadata, editable source layers, and current bundled `.bcpuppet` cuts for a custom virtual host."""
+    entry = avatar_store.get_custom_avatar(avatar_id)
+    if entry is None:
+        raise H3Error(f"Custom virtual host '{avatar_id}' not found.")
+    sdir = avatar_store.sources_dir(avatar_id)
+    base_png = sdir / "base.png"
+    cuts = _list_bundled_cuts(avatar_store, entry["id"])
+    if not base_png.is_file():
+        return {
+            "avatar_id": entry["id"],
+            "name": entry["name"],
+            "has_sources": False,
+            "dirty": False,
+            "layers": [],
+            "cuts": cuts,
+        }
+    meta: dict[str, Any] = {}
+    meta_path = sdir / "meta.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    layers_out: list[dict[str, Any]] = [
+        {
+            "key": "base",
+            "label": "Base Portrait (Reference)",
+            "group": "base",
+            "filename": "base.png",
+            "exists": True,
+            "editable": False,
+        }
+    ]
+    for key, spec in _editable_layer_specs().items():
+        fpath = sdir / spec["filename"]
+        layers_out.append({
+            "key": key,
+            "label": spec["label"],
+            "group": spec["group"],
+            "filename": spec["filename"],
+            "exists": fpath.is_file(),
+            "editable": True,
+        })
+    return {
+        "avatar_id": entry["id"],
+        "name": entry["name"],
+        "style": str(meta.get("style") or entry.get("style") or "anime"),
+        "width": int(meta.get("width") or 1024),
+        "height": int(meta.get("height") or 1536),
+        "has_sources": True,
+        "dirty": bool(meta.get("dirty", False)),
+        "updated_at": str(entry.get("updated_at") or ""),
+        "layers": layers_out,
+        "cuts": cuts,
+    }
+
+
+def resolve_avatar_source_layer_image(
+    avatar_store: podcast_avatars.PodcastAvatarStore,
+    avatar_id: str,
+    layer_key: str,
+) -> Path:
+    """Resolve the raw source PNG for `base` or any editable layer key."""
+    sdir = avatar_store.sources_dir(avatar_id)
+    clean_key = str(layer_key or "").strip().lower()
+    if clean_key == "base":
+        target = sdir / "base.png"
+    else:
+        spec = _editable_layer_specs().get(clean_key)
+        if spec is None:
+            raise H3Error(f"Unknown avatar layer '{layer_key}'.")
+        target = sdir / spec["filename"]
+    if not target.is_file():
+        raise H3Error(f"Layer image '{clean_key}' does not exist for '{avatar_id}'.")
+    return target
+
+
+def rebundle_avatar_from_sources(
+    *,
+    avatar_store: podcast_avatars.PodcastAvatarStore,
+    avatar_id: str,
+    report: Callable[[str], None] = lambda _m: None,
+) -> dict[str, Any]:
+    """Re-slice all saved source layers in `<avatar_id>.sources/` and repack `.bcpuppet` in-place (pure Python, no GPU)."""
+    entry = avatar_store.get_custom_avatar(avatar_id)
+    if entry is None:
+        raise H3Error(f"Custom virtual host '{avatar_id}' not found.")
+    sdir = avatar_store.sources_dir(avatar_id)
+    base_png = sdir / "base.png"
+    if not base_png.is_file():
+        raise H3Error("This virtual host has no saved edit sources to rebundle.")
+
+    partmap_png = sdir / "partmap.png"
+    bald_png = sdir / "bald.png"
+    lids_png = sdir / "lids.png"
+    for req_name, req_path in (("partmap", partmap_png), ("bald", bald_png), ("lids", lids_png)):
+        if not req_path.is_file():
+            raise H3Error(f"Missing required core source layer '{req_name}.png'; regenerate it before rebundling.")
+
+    meta_path = sdir / "meta.json"
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    with Image.open(base_png) as bim:
+        bw, bh = bim.size
+    style = str(meta.get("style") or entry.get("style") or "anime")
+
+    mouth_paths: dict[str, Path] = {}
+    for mkey in MOUTH_PROMPTS:
+        mp = sdir / f"mouth_{mkey}.png"
+        if mp.is_file():
+            mouth_paths[mkey] = mp
+
+    expr_paths: dict[str, Path] = {}
+    for ek in EXPRESSION_PROMPTS:
+        ep = sdir / f"expr_{ek}.png"
+        if ep.is_file():
+            expr_paths[ek] = ep
+
+    report("Re-slicing layers & repacking .bcpuppet archive…")
+    display_name = str(entry.get("name") or avatar_id)
+    puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+        name=display_name,
+        style=style,
+        base_path=base_png,
+        partmap_path=partmap_png,
+        bald_path=bald_png,
+        lids_path=lids_png,
+        mouth_paths=mouth_paths,
+        expression_paths=expr_paths,
+    )
+    updated = avatar_store.update_custom_bcpuppet(
+        avatar_id,
+        puppet_bytes,
+        thumb_webp=thumb_webp,
+    )
+    meta["expressions"] = list(expr_paths.keys())
+    meta["width"] = int(meta.get("width") or bw)
+    meta["height"] = int(meta.get("height") or bh)
+    meta["style"] = style
+    meta["dirty"] = False
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    avatar_store.prepare_small_textures(avatar_id, puppet_bytes)
+    return updated
+
+
+def regenerate_avatar_layers(
+    *,
+    avatar_store: podcast_avatars.PodcastAvatarStore,
+    avatar_id: str,
+    layer_keys: list[str] | tuple[str, ...],
+    custom_note: str = "",
+    edit_model: str = DEFAULT_EDIT_IMAGE_MODEL,
+    seed: int = -1,
+    steps: int = 12,
+    rebundle: bool = False,
+    services: Any,
+    runtime: RuntimeConfig,
+    project: dict[str, Any] | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> dict[str, Any]:
+    """Regenerate one or more raw edit layers for an existing custom avatar (optionally rebundling `.bcpuppet`)."""
+    entry = avatar_store.get_custom_avatar(avatar_id)
+    if entry is None:
+        raise H3Error(f"Custom virtual host '{avatar_id}' not found.")
+    sdir = avatar_store.sources_dir(avatar_id)
+    base_png = sdir / "base.png"
+    if not base_png.is_file():
+        raise H3Error(
+            "This virtual host has no saved edit sources (e.g. uploaded .bcpuppet or created before layer editing was enabled)."
+        )
+
+    specs = _editable_layer_specs()
+    clean_keys: list[str] = []
+    seen: set[str] = set()
+    for raw_k in layer_keys or ():
+        k = str(raw_k or "").strip().lower()
+        if not k or k in seen:
+            continue
+        if k not in specs:
+            raise H3Error(f"Unsupported layer key '{raw_k}'.")
+        seen.add(k)
+        clean_keys.append(k)
+    if not clean_keys:
+        raise H3Error("Select at least one layer to regenerate.")
+
+    meta_path = sdir / "meta.json"
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    with Image.open(base_png) as bim:
+        bw, bh = bim.size
+    style = str(meta.get("style") or entry.get("style") or "anime")
+    cw = int(meta.get("width") or bw)
+    ch = int(meta.get("height") or bh)
+    use_snapback = bool(meta.get("snapback", True))
+    eff_steps = max(6, min(30, int(steps or meta.get("steps") or 12)))
+
+    edit_key = edit_model if edit_model in EDIT_IMAGE_MODELS else DEFAULT_EDIT_IMAGE_MODEL
+    edit_spec = EDIT_IMAGE_MODELS[edit_key]
+    if project is not None and edit_spec.get("requires_gpu", True):
+        haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
+
+    note_clean = " ".join(str(custom_note or "").split()).strip()
+    total = len(clean_keys)
+    for idx, key in enumerate(clean_keys, start=1):
+        spec = specs[key]
+        prompt = spec["prompt"]
+        if note_clean:
+            prompt = f"{prompt} Additional adjustment: {note_clean}"
+        report(f"[{idx}/{total}] {edit_spec['label']}: regenerating {spec['label']}…")
+        out_p = _run_layer_edit(
+            edit_model=edit_key,
+            prompt=prompt,
+            width=cw,
+            height=ch,
+            reference_images=(str(base_png),),
+            snapback=bool(spec["snapback"]) and use_snapback,
+            seed=seed,
+            steps=eff_steps,
+            services=services,
+            runtime=runtime,
+            progress=lambda _m: None,
+        )
+        shutil.copy2(out_p, sdir / spec["filename"])
+
+    meta["width"] = cw
+    meta["height"] = ch
+    meta["style"] = style
+    meta["dirty"] = True
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    if rebundle:
+        return rebundle_avatar_from_sources(avatar_store=avatar_store, avatar_id=avatar_id, report=report)
+    return entry

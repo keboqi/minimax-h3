@@ -185,7 +185,7 @@ def _list_podcast(runtime) -> list[dict[str, Any]]:
 
 
 def _list_virtual_hosts(runtime) -> list[dict[str, Any]]:
-    from h3_app.podcast import avatars as podcast_avatars
+    from h3_app.virtual_hosts import store as podcast_avatars
 
     st = podcast_avatars.VirtualHostStore.for_runtime(runtime)
     items: list[dict[str, Any]] = []
@@ -222,8 +222,10 @@ def list_local_projects(store, runtime) -> list[dict[str, Any]]:
     workspace_env = os.getenv("H3_WORKSPACE_DIR")
     podcast_base = Path(workspace_env) if workspace_env else Path(runtime.outputs_dir) / ".h3-workspace"
     podcast_root = podcast_base.resolve() / "podcast_projects"
-    vh_root = podcast_base.resolve() / "virtual_hosts"
-    legacy_vh_root = podcast_root / "_avatars"
+    from h3_app.virtual_hosts.paths import default_virtual_hosts_root, legacy_library
+
+    vh_root = default_virtual_hosts_root(runtime)
+    legacy_vh_root = legacy_library(vh_root)
     fs_tasks: list[Callable[[], list[dict[str, Any]]]] = []
     if dub_root.is_dir():
         fs_tasks.append(lambda: _list_dubbing(runtime))
@@ -357,7 +359,7 @@ def project_export_stamp(
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
 
     if kind == "virtual_host":
-        from h3_app.podcast import avatars as podcast_avatars
+        from h3_app.virtual_hosts import store as podcast_avatars
 
         st = podcast_avatars.VirtualHostStore.for_runtime(runtime)
         entry = st.get_custom_avatar(project_id)
@@ -486,7 +488,7 @@ def rename_local_project(
                 "message": f'Renamed Podcast "{old_title}" to "{new_title}".',
             }
         elif kind == "virtual_host":
-            from h3_app.podcast import avatars as podcast_avatars
+            from h3_app.virtual_hosts import store as podcast_avatars
 
             st = podcast_avatars.VirtualHostStore.for_runtime(runtime)
             existing = st.get_custom_avatar(project_id)
@@ -599,7 +601,7 @@ def delete_local_project(
                 "message": f'Removed Podcast "{old_title}".',
             }
         elif kind == "virtual_host":
-            from h3_app.podcast import avatars as podcast_avatars
+            from h3_app.virtual_hosts import store as podcast_avatars
 
             st = podcast_avatars.VirtualHostStore.for_runtime(runtime)
             existing = st.get_custom_avatar(project_id)
@@ -683,7 +685,7 @@ def _build_local_lookup(
                 podcast_by_id[pid] = pair
                 podcast_by_title.setdefault(title, pair)
         if "virtual_host" in kinds:
-            from h3_app.podcast import avatars as podcast_avatars
+            from h3_app.virtual_hosts import store as podcast_avatars
 
             for item in podcast_avatars.VirtualHostStore.for_runtime(runtime).list_custom_avatars():
                 aid = str(item["id"])
@@ -782,7 +784,7 @@ def find_existing_local_project(
             return None
         return str(match["project_id"]), str(match.get("title") or match["project_id"])
     if kind == "virtual_host":
-        from h3_app.podcast import avatars as podcast_avatars
+        from h3_app.virtual_hosts import store as podcast_avatars
 
         items = podcast_avatars.VirtualHostStore.for_runtime(runtime).list_custom_avatars()
         by_id = {str(item["id"]): item for item in items}

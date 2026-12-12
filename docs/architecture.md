@@ -1,5 +1,7 @@
 # Architecture
 
+See the [system refactor plan](plans/system-refactor.md) for the migration sequence and verification criteria.
+
 The UI describes the **next run**. Each completed output has an independent **settings used** record.
 
 ## User behavior
@@ -40,6 +42,7 @@ The UI describes the **next run**. Each completed output has an independent **se
 | h3_app/media.py, outputs.py, gallery_store.py | Contained discovery, explicit output context and complete managed gallery inventory |
 | h3_app/provenance.py | Atomic sidecars, copied-media provenance and escaped metadata rendering. Listeners in `SNAPSHOT_LISTENERS` hear of each new sidecar; the media catalog registers there, so provenance imports neither the catalog nor the gallery |
 | h3_app/prompt_writers/ | One prompt writer module per engine (h3, ltx, qwen, flux3, moss_image, song, drama3) over `common.py`'s uploaded-media handling and Gemini/OpenAI-compatible request |
+| h3_app/llm/runtime.py | Late-bound runtime and GPU release callbacks provided by Studio. Headless use defaults to environment configuration. Explicit caller arguments take precedence. |
 | h3_app/llm/ | Gemini, Gemini Decision (`decisions.py`), Gemma (`gemma.py`), Basalt local, and OpenAI-compatible clients: session/env key resolution, sliding RPM/TPM rate budgets, short-TTL Files API URI caching, and structured generation |
 | h3_app/media_review.py, take_review.py, audio/decision_qc.py | Shared Gemini Decision quality-control layer: context-safe bounded background review pool, `.review.json` sidecar scores/tags, two-stage semantic library reranking, comparative take ranking, continuity audits, and multi-take Voice Design/SFX/TTS/BGM auditioning |
 | h3_app/workers/ | Isolated uv environments, setup steps with cancellation, resident JSON-line worker processes, and `SingleBundleWorker` VRAM lifecycles (`managed.py`) |
@@ -50,6 +53,10 @@ The UI describes the **next run**. Each completed output has an independent **se
 | h3_app/drama3/ | Soundstage cast, script lint, visual styles/slots/effect regions, stills persistence (`visuals.py`), and Drama 3 on SGLang-Omni in serving/ (environment, planner, takes, mixing, checkpointed sleep). serving/speech.py is the line-speaking interface other features use |
 | h3_app/remake/ | Viggle Remake's run rules in model.py, source trimming, cut detection and joining in media.py, frame alignment in align.py, window planning in windows.py, saved windows in project.py and the window-by-window run in runner.py; `build_remake_graph` lives with the other H3 graphs |
 | h3_app/vidu_s3/ | Single-GPU Vidu S3 integration: GPU/variant policy & layout (`policy.py`), isolated Python 3.14 staged worker (`worker.py`), resident worker client (`client.py`), persistent Avatar projects & handoff inbox (`projects.py`), and Director Recap visual continuity tracker (`recap.py`) |
+| h3_app/virtual_hosts/ | Library paths and legacy migration, shared store, style prompts, provider requests, pixel slicing and package publication. The original Podcast modules forward public imports. |
+| h3_ui/virtual_hosts/ | Common host routes, renderer and generation dependencies for Podcast and Avatar. The two pages retain their existing asset URLs and separate run registries. |
+| h3_ui/podcast/avatar_routes.py | Podcast speaker assignment and episode lip-sync tracks around the shared host routes. |
+| h3_ui/page_progress.py | Podcast and Virtual Host progress and results live on the page run. Submitted work uses the existing job admission path. Compact texture preparation stays local. |
 | h3_ui/avatar/ | Standalone Avatar Studio page at `/avatar/` (`page.py`, `tab.py`, `page/`), available in both GPU Studio and CPU Workshop |
 | h3_app/storyboard/ | Storyboard documents and outdated rules in model.py; shared storage, takes, versions and ffmpeg joining in service.py; hosted story expansion in writer.py and explicit scene separators in text.py |
 | h3_app/audio_tools.py, audio_tools_worker.py, voice_design.py, stable_audio.py | The isolated resident worker for Qwen VoiceDesign and Stable Audio, and its clients |

@@ -23,7 +23,7 @@ _THUMB_EXTS = (".webp", ".png", ".jpg")
 
 
 def _export_virtual_host(plan_out: _ExportPlan, avatar_id: str, *, runtime) -> str:
-    from h3_app.podcast import avatars as podcast_avatars
+    from h3_app.virtual_hosts import store as podcast_avatars
 
     store = podcast_avatars.VirtualHostStore.for_runtime(runtime)
     entry = store.get_custom_avatar(avatar_id)
@@ -81,7 +81,7 @@ def _import_virtual_host(
     source_id: str,
     source_name: str,
 ) -> dict[str, Any]:
-    from h3_app.podcast import avatars as podcast_avatars
+    from h3_app.virtual_hosts import store as podcast_avatars
 
     raw_meta = json.loads(src.read_bytes("virtual_host.json"))
     if not isinstance(raw_meta, dict):

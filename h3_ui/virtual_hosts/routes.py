@@ -1,0 +1,570 @@
+"""Virtual Host (`.bcpuppet`) preset, upload, AI creation (Ideogram 4.6 Dev), texture serving, and layer editing routes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+from typing import Any, Callable, Iterator
+
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse, Response
+
+from h3_app.catalog import IMAGE_EXTENSIONS
+from h3_app.errors import H3Error
+from h3_app.virtual_hosts import creator
+from h3_app.virtual_hosts import store as hosts
+from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+
+from ..page_fields import library_items, library_source
+from ..page_routes import PageRun, file_response, owner_of, session_of
+from ..page_runs import guarded
+
+
+def install_avatar_routes(
+    app: FastAPI,
+    *,
+    api: str,
+    avatar_store: Callable[[], hosts.VirtualHostStore],
+    load_project: Callable[[str], dict[str, Any]] | None = None,
+    assign: Callable[[str, str, str, str], dict[str, Any]] | None = None,
+    services: Any = None,
+    launch_job: Callable[..., PageRun] | None = None,
+    set_run_progress: Callable[..., None] | None = None,
+    public_run: Callable[[PageRun, str], dict[str, Any]] | None = None,
+) -> None:
+    """Register BaoCut `.bcpuppet` catalog, AI creator (Ideogram 4.6 Dev), upload, and layer editing routes."""
+
+    def _gpu_image_services() -> Any | None:
+        if is_cpu_only():
+            return None
+        gen_fn = getattr(services, "generation_services", None) if services is not None else None
+        return gen_fn() if callable(gen_fn) else gen_fn
+
+    def _require_model_services(model_key: str, models_map: dict[str, dict[str, Any]]) -> Any | None:
+        spec = models_map.get(model_key)
+        if spec and not spec.get("requires_gpu", True):
+            return None
+        if is_cpu_only():
+            label = spec["label"] if spec else model_key
+            raise H3Error(
+                f"{label} requires Studio GPU. Switch to a cloud API model (GPT Image / Nano Banana / MAI-Image) or run on GPU. {CPU_ONLY_MESSAGE}"
+            )
+        gen = _gpu_image_services()
+        if gen is None:
+            raise H3Error("Local GPU image generation services are unavailable in this runtime.")
+        return gen
+
+    def _library() -> Any:
+        lib_fn = getattr(services, "library", None) if services is not None else None
+        return lib_fn() if callable(lib_fn) else lib_fn
+
+    @app.get(f"{api}/avatars", include_in_schema=False)
+    @guarded
+    def list_avatars_route():
+        return {"avatars": avatar_store().list_presets()}
+
+    @app.get(f"{api}/avatars/create/config", include_in_schema=False)
+    @guarded
+    def avatar_create_config_route():
+        gpu_ok = _gpu_image_services() is not None
+        base_models = [
+            {
+                "id": mid,
+                "label": spec["label"],
+                "supports_i2i": spec["supports_i2i"],
+                "requires_gpu": bool(spec.get("requires_gpu", True)),
+                "available": creator.image_model_available(mid, gpu_available=gpu_ok),
+            }
+            for mid, spec in creator.BASE_IMAGE_MODELS.items()
+        ]
+        edit_models = [
+            {
+                "id": mid,
+                "label": spec["label"],
+                "requires_gpu": bool(spec.get("requires_gpu", True)),
+                "available": creator.image_model_available(mid, gpu_available=gpu_ok),
+            }
+            for mid, spec in creator.EDIT_IMAGE_MODELS.items()
+        ]
+        default_base = (
+            creator.DEFAULT_BASE_IMAGE_MODEL
+            if gpu_ok
+            else next((m["id"] for m in base_models if m["available"]), creator.DEFAULT_BASE_IMAGE_MODEL)
+        )
+        default_edit = (
+            creator.DEFAULT_EDIT_IMAGE_MODEL
+            if gpu_ok
+            else next((m["id"] for m in edit_models if m["available"]), creator.DEFAULT_EDIT_IMAGE_MODEL)
+        )
+        return {
+            "available": gpu_ok or any(m["available"] for m in base_models) or any(m["available"] for m in edit_models),
+            "gpu_available": gpu_ok,
+            "has_library": _library() is not None,
+            "engine": "Ideogram 4.6 Dev",
+            "base_system_prompt": creator.BASE_RIG_SYSTEM_PROMPT,
+            "base_models": base_models,
+            "default_base_model": default_base,
+            "edit_models": edit_models,
+            "default_edit_model": default_edit,
+            "styles": [
+                {"id": sid, "label": spec["label"], "width": spec["width"], "height": spec["height"]}
+                for sid, spec in creator.AVATAR_STYLES.items()
+            ],
+            "expression_presets": [
+                {"id": "none", "label": "Fast · Core only (7 edits)"},
+                {"id": "standard", "label": "Standard · + Smile & Surprised (9 edits)"},
+                {"id": "full", "label": "Full · All 5 expressions (12 edits)"},
+            ],
+        }
+
+    @app.post(f"{api}/avatars/create/prompt", include_in_schema=False)
+    @guarded
+    def avatar_create_prompt_route(body: dict = Body(...)):
+        prompt = str(body.get("prompt") or "")
+        style = str(body.get("style") or "anime")
+        custom_style = str(body.get("custom_style") or "")
+        custom_aspect = str(body.get("custom_aspect") or "2:3")
+        has_reference = bool(body.get("has_reference", False))
+        full_prompt = creator.build_base_portrait_prompt(
+            prompt,
+            style=style,
+            custom_style=custom_style,
+            custom_aspect=custom_aspect,
+            has_reference=has_reference,
+        )
+        return {"prompt": full_prompt}
+
+    @app.get(f"{api}/avatars/media", include_in_schema=False)
+    @guarded
+    def avatar_media_library_route(request: Request, query: str = "", limit: int = 36):
+        owner_of(request)
+        lib = _library()
+        if lib is None:
+            return {"items": [], "available": False}
+        data = library_items(lib, query, limit, mode="Image")
+        raster_items = [
+            it for it in (data.get("items") or [])
+            if Path(str(it.get("path") or "")).suffix.lower() in IMAGE_EXTENSIONS
+        ]
+        return {"items": raster_items, "available": True}
+
+    @app.post(f"{api}/avatars/create/import-base", include_in_schema=False)
+    @guarded
+    async def import_avatar_base_route(
+        request: Request,
+        style: str = Form("anime"),
+        custom_aspect: str = Form("2:3"),
+        media_path: str = Form(""),
+        file: UploadFile | None = File(None),
+    ):
+        owner_of(request)
+        av_root = avatar_store().root
+        tmp_path: Path | None = None
+        try:
+            if file is not None and file.filename:
+                raw = await file.read(20 * 1024 * 1024 + 1)
+                if len(raw) > 20 * 1024 * 1024:
+                    raise H3Error("Base portrait image exceeds the 20 MB limit.")
+                if not raw:
+                    raise H3Error("Uploaded image file is empty.")
+                suffix = Path(file.filename).suffix.lower() or ".png"
+                if suffix not in IMAGE_EXTENSIONS:
+                    raise H3Error("Choose a PNG, JPG, or WebP image for the base portrait.")
+                tmp_file = tempfile.NamedTemporaryFile(prefix="h3_av_base_", suffix=suffix, delete=False)
+                tmp_file.write(raw)
+                tmp_file.close()
+                tmp_path = Path(tmp_file.name)
+                src_path: str | Path = tmp_path
+                source_label = "upload"
+            elif str(media_path or "").strip():
+                lib = _library()
+                if lib is None:
+                    raise H3Error("Media library is unavailable here.")
+                src_str = library_source(lib, str(media_path).strip())
+                if Path(src_str).suffix.lower() not in IMAGE_EXTENSIONS:
+                    raise H3Error("SVG files cannot be used as a raster base portrait; choose a PNG, JPG, or WebP image.")
+                src_path = src_str
+                source_label = "media"
+            else:
+                raise H3Error("Upload an image file or select an image from Media first.")
+
+            draft = creator.import_base_avatar_image(
+                avatar_root=av_root,
+                image_path=src_path,
+                style=style,
+                custom_aspect=custom_aspect,
+                source_label=source_label,
+            )
+            return {
+                "draft": draft,
+                "preview_url": f"{api}/avatars/draft/{draft['draft_id']}/image",
+                "status": "Base portrait loaded! Review it, then click Auto-Generate Layers & Pack.",
+            }
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    @app.get(f"{api}/avatars/draft/{{draft_id}}/image", include_in_schema=False)
+    @guarded
+    def avatar_draft_image_route(draft_id: str):
+        target = creator.draft_preview(avatar_store().root, draft_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Draft portrait not found")
+        return file_response(target, cache="private, max-age=3600", media_type="image/png")
+
+    @app.post(f"{api}/avatars/create/base", include_in_schema=False)
+    @guarded
+    async def create_avatar_base_route(
+        request: Request,
+        prompt: str = Form(""),
+        style: str = Form("anime"),
+        custom_style: str = Form(""),
+        custom_aspect: str = Form("2:3"),
+        base_model: str = Form(creator.DEFAULT_BASE_IMAGE_MODEL),
+        seed: int = Form(-1),
+        steps: int = Form(12),
+        project_id: str = Form(""),
+        reference_image: UploadFile | None = File(None),
+    ):
+        if launch_job is None or public_run is None:
+            raise H3Error("Background job runner is unavailable.")
+        model_key = base_model if base_model in creator.BASE_IMAGE_MODELS else creator.DEFAULT_BASE_IMAGE_MODEL
+        model_spec = creator.BASE_IMAGE_MODELS[model_key]
+        gen_services = _require_model_services(model_key, creator.BASE_IMAGE_MODELS)
+        owner = owner_of(request)
+        session = session_of(request)
+        pid = str(project_id or "").strip()
+        proj = load_project(pid) if (pid and load_project is not None) else None
+
+        ref_tmp_path: Path | None = None
+        if reference_image is not None and reference_image.filename:
+            raw_ref = await reference_image.read(20 * 1024 * 1024 + 1)
+            if len(raw_ref) > 20 * 1024 * 1024:
+                raise H3Error("Reference image exceeds the 20 MB limit.")
+            if raw_ref:
+                suffix = Path(reference_image.filename).suffix.lower() or ".png"
+                tmp_file = tempfile.NamedTemporaryFile(prefix="h3_av_ref_", suffix=suffix, delete=False)
+                tmp_file.write(raw_ref)
+                tmp_file.close()
+                ref_tmp_path = Path(tmp_file.name)
+
+        rt = services.runtime()
+        av_root = avatar_store().root
+
+        def _work(active_run: PageRun) -> Iterator[str]:
+            try:
+                if set_run_progress:
+                    set_run_progress(active_run.id, stage=f"Base Portrait · {model_spec['label']}", percent=15)
+                yield f"Generating base portrait with {model_spec['label']}…"
+                draft = creator.generate_base_avatar(
+                    avatar_root=av_root,
+                    user_prompt=prompt,
+                    style=style,
+                    custom_style=custom_style,
+                    custom_aspect=custom_aspect,
+                    base_model=model_key,
+                    reference_image_path=ref_tmp_path,
+                    seed=seed,
+                    steps=steps,
+                    services=gen_services,
+                    runtime=rt,
+                    project=proj,
+                    report=lambda m: set_run_progress(active_run.id, stage=m) if set_run_progress else None,
+                )
+                if set_run_progress:
+                    set_run_progress(active_run.id, stage="Base portrait ready", percent=100)
+                active_run.result = {
+                    "draft": draft,
+                    "preview_url": f"{api}/avatars/draft/{draft['draft_id']}/image",
+                    "status": "Base portrait generated! Review it, then click Auto-Generate Layers & Pack.",
+                }
+                yield active_run.result["status"]
+            finally:
+                if ref_tmp_path is not None:
+                    ref_tmp_path.unlink(missing_ok=True)
+
+        run = launch_job(
+            owner=owner,
+            session=session,
+            project_id=pid or "avatar_creator",
+            kind="avatar_base",
+            family=model_spec["family"],
+            values=[],
+            status=f"Generating base portrait with {model_spec['label']}…",
+            work_gen=_work,
+        )
+        return {"run": public_run(run, pid or "avatar_creator")}
+
+    @app.post(f"{api}/avatars/create/build", include_in_schema=False)
+    @guarded
+    def create_avatar_build_route(request: Request, body: dict = Body(...)):
+        if launch_job is None or public_run is None:
+            raise H3Error("Background job runner is unavailable.")
+        raw_edit_model = str(body.get("edit_model") or creator.DEFAULT_EDIT_IMAGE_MODEL).strip()
+        edit_key = raw_edit_model if raw_edit_model in creator.EDIT_IMAGE_MODELS else creator.DEFAULT_EDIT_IMAGE_MODEL
+        edit_spec = creator.EDIT_IMAGE_MODELS[edit_key]
+        gen_services = _require_model_services(edit_key, creator.EDIT_IMAGE_MODELS)
+        owner = owner_of(request)
+        session = session_of(request)
+        draft_id = str(body.get("draft_id") or "").strip()
+        if not draft_id:
+            raise H3Error("Generate a base portrait first.")
+        name = str(body.get("name") or "AI Host").strip()
+        expression_preset = str(body.get("expression_preset") or "standard").strip().lower()
+        snapback = bool(body.get("snapback", True))
+        seed = int(body.get("seed") if body.get("seed") is not None else -1)
+        steps = int(body.get("steps") if body.get("steps") is not None else 12)
+        pid = str(body.get("project_id") or "").strip()
+        target_role = str(body.get("role") or "").strip()
+        proj = load_project(pid) if (pid and load_project is not None) else None
+        rt = services.runtime()
+        av_store = avatar_store()
+
+        def _work(active_run: PageRun) -> Iterator[str]:
+            total_steps = 3 + len(creator.MOUTH_PROMPTS) + len(
+                creator.EXPRESSION_PRESETS.get(expression_preset, creator.EXPRESSION_PRESETS["standard"])
+            )
+            step_counter = [0]
+
+            def _report(msg: str) -> None:
+                if msg.startswith("["):
+                    step_counter[0] += 1
+                pct = min(95, int(round((step_counter[0] / max(1, total_steps + 1)) * 100)))
+                if set_run_progress:
+                    set_run_progress(active_run.id, stage=msg, percent=pct)
+
+            yield f"Building .bcpuppet layers ({total_steps} {edit_spec['label']} edits)…"
+            entry = creator.build_puppet_from_draft(
+                avatar_store=av_store,
+                draft_id=draft_id,
+                name=name,
+                expression_preset=expression_preset,
+                edit_model=edit_key,
+                snapback=snapback,
+                seed=seed,
+                steps=steps,
+                services=gen_services,
+                runtime=rt,
+                project=proj,
+                report=_report,
+            )
+            res_payload: dict[str, Any] = {
+                "avatar": entry,
+                "avatars": av_store.list_presets(),
+                "status": f"Created & bound virtual host '{entry['name']}'!",
+            }
+            if pid and target_role and assign is not None:
+                res_payload.update(assign(owner, pid, target_role, entry["id"]))
+            if set_run_progress:
+                set_run_progress(active_run.id, stage="Virtual host ready", percent=100)
+            active_run.result = res_payload
+            yield res_payload["status"]
+
+        run = launch_job(
+            owner=owner,
+            session=session,
+            project_id=pid or "avatar_creator",
+            kind="avatar_build",
+            family=edit_spec["family"],
+            values=[],
+            status=f"Auto-generating virtual host layers with {edit_spec['label']}…",
+            work_gen=_work,
+        )
+        return {"run": public_run(run, pid or "avatar_creator")}
+
+    @app.get(f"{api}/avatars/{{avatar_id}}/thumb", include_in_schema=False)
+    @guarded
+    def avatar_thumb_route(avatar_id: str):
+        path, mime = avatar_store().resolve_thumbnail_path(avatar_id)
+        cache_hdr = "private, no-cache" if str(avatar_id).startswith("custom-") else "public, max-age=86400"
+        return file_response(path, cache=cache_hdr, media_type=mime)
+
+    @app.get(f"{api}/avatars/{{avatar_id}}/model.json", include_in_schema=False)
+    @guarded
+    def avatar_model_route(avatar_id: str):
+        model = avatar_store().read_model_json(avatar_id)
+        if str(avatar_id).startswith("custom-"):
+            return JSONResponse(content=model, headers={"Cache-Control": "private, no-cache"})
+        return model
+
+    @app.get(f"{api}/avatars/{{avatar_id}}/tex/{{tex_path:path}}", include_in_schema=False)
+    @guarded
+    def avatar_texture_route(avatar_id: str, tex_path: str, size: str = "full"):
+        data, mime = avatar_store().read_texture_bytes(avatar_id, tex_path, small=size == "small")
+        cache_hdr = "private, no-cache" if str(avatar_id).startswith("custom-") else "public, max-age=86400"
+        return Response(
+            content=data,
+            media_type=mime,
+            headers={"Cache-Control": cache_hdr},
+        )
+
+    def _attach_layer_urls(info: dict[str, Any]) -> dict[str, Any]:
+        enc_id = info["avatar_id"]
+        for layer in info.get("layers") or []:
+            if layer.get("exists"):
+                layer["image_url"] = f"{api}/avatars/{enc_id}/layers/{layer['key']}/image"
+        for cut in info.get("cuts") or []:
+            if cut.get("texture"):
+                cut["image_url"] = f"{api}/avatars/{enc_id}/tex/{cut['texture']}"
+        return info
+
+    @app.get(f"{api}/avatars/{{avatar_id}}/layers", include_in_schema=False)
+    @guarded
+    def avatar_layers_route(avatar_id: str):
+        info = creator.list_avatar_source_layers(avatar_store(), avatar_id)
+        return _attach_layer_urls(info)
+
+    @app.get(f"{api}/avatars/{{avatar_id}}/layers/{{layer_key}}/image", include_in_schema=False)
+    @guarded
+    def avatar_layer_image_route(avatar_id: str, layer_key: str):
+        path = creator.resolve_avatar_source_layer_image(avatar_store(), avatar_id, layer_key)
+        return file_response(path, cache="private, no-cache", media_type="image/png")
+
+    @app.post(f"{api}/avatars/{{avatar_id}}/layers/rebundle", include_in_schema=False)
+    @guarded
+    def rebundle_avatar_layers_route(avatar_id: str):
+        av_store = avatar_store()
+        updated = creator.rebundle_avatar_from_sources(
+            avatar_store=av_store,
+            avatar_id=avatar_id,
+        )
+        layers_info = _attach_layer_urls(creator.list_avatar_source_layers(av_store, updated["id"]))
+        return {
+            "avatar": updated,
+            "avatars": av_store.list_presets(),
+            "layers": layers_info,
+            "status": f"Rebundled .bcpuppet for '{updated['name']}'!",
+        }
+
+    @app.post(f"{api}/avatars/{{avatar_id}}/layers/regenerate", include_in_schema=False)
+    @guarded
+    def regenerate_avatar_layers_route(avatar_id: str, request: Request, body: dict = Body(...)):
+        if launch_job is None or public_run is None:
+            raise H3Error("Background job runner is unavailable.")
+        raw_edit_model = str(body.get("edit_model") or creator.DEFAULT_EDIT_IMAGE_MODEL).strip()
+        edit_key = raw_edit_model if raw_edit_model in creator.EDIT_IMAGE_MODELS else creator.DEFAULT_EDIT_IMAGE_MODEL
+        edit_spec = creator.EDIT_IMAGE_MODELS[edit_key]
+        gen_services = _require_model_services(edit_key, creator.EDIT_IMAGE_MODELS)
+        owner = owner_of(request)
+        session = session_of(request)
+        raw_layers = body.get("layers")
+        if isinstance(raw_layers, str):
+            layer_keys = [raw_layers]
+        elif isinstance(raw_layers, list):
+            layer_keys = [str(x) for x in raw_layers if str(x or "").strip()]
+        else:
+            layer_keys = []
+        if not layer_keys:
+            raise H3Error("Select at least one layer to regenerate.")
+        custom_note = str(body.get("custom_note") or "").strip()
+        rebundle = bool(body.get("rebundle", False))
+        seed = int(body.get("seed") if body.get("seed") is not None else -1)
+        steps = int(body.get("steps") if body.get("steps") is not None else 12)
+        pid = str(body.get("project_id") or "").strip()
+        proj = load_project(pid) if (pid and load_project is not None) else None
+        rt = services.runtime()
+        av_store = avatar_store()
+
+        def _work(active_run: PageRun) -> Iterator[str]:
+            total = len(layer_keys)
+            step_counter = [0]
+
+            def _report(msg: str) -> None:
+                if msg.startswith("["):
+                    step_counter[0] += 1
+                pct = min(95, int(round((step_counter[0] / max(1, total + (1 if rebundle else 0))) * 100)))
+                if set_run_progress:
+                    set_run_progress(active_run.id, stage=msg, percent=pct)
+
+            yield f"Regenerating {total} layer{'s' if total != 1 else ''} with {edit_spec['label']}…"
+            updated = creator.regenerate_avatar_layers(
+                avatar_store=av_store,
+                avatar_id=avatar_id,
+                layer_keys=layer_keys,
+                custom_note=custom_note,
+                edit_model=edit_key,
+                seed=seed,
+                steps=steps,
+                rebundle=rebundle,
+                services=gen_services,
+                runtime=rt,
+                project=proj,
+                report=_report,
+            )
+            layers_info = _attach_layer_urls(creator.list_avatar_source_layers(av_store, updated["id"]))
+            if set_run_progress:
+                set_run_progress(active_run.id, stage="Layers regenerated", percent=100)
+            active_run.result = {
+                "avatar": updated,
+                "avatars": av_store.list_presets(),
+                "layers": layers_info,
+                "rebundled": rebundle,
+                "status": (
+                    f"Regenerated {total} layer{'s' if total != 1 else ''} & rebundled '{updated['name']}'!"
+                    if rebundle
+                    else f"Regenerated {total} layer{'s' if total != 1 else ''}. Review, then click Rebundle .bcpuppet when ready."
+                ),
+            }
+            yield active_run.result["status"]
+
+        run = launch_job(
+            owner=owner,
+            session=session,
+            project_id=pid or "avatar_creator",
+            kind="avatar_regen",
+            family=edit_spec["family"],
+            values=[],
+            status=f"Regenerating {len(layer_keys)} avatar layer{'s' if len(layer_keys) != 1 else ''} with {edit_spec['label']}…",
+            work_gen=_work,
+        )
+        return {"run": public_run(run, pid or "avatar_creator")}
+
+    @app.post(f"{api}/avatars/upload", include_in_schema=False)
+    @guarded
+    async def upload_avatar_route(
+        request: Request,
+        file: UploadFile = File(...),
+        name: str = Form(""),
+        project_id: str = Form(""),
+        role: str = Form(""),
+    ):
+        raw = await file.read(hosts.MAX_CUSTOM_PUPPET_BYTES + 1)
+        if len(raw) > hosts.MAX_CUSTOM_PUPPET_BYTES:
+            raise H3Error("Avatar package exceeds the 48 MB size limit.")
+        entry = avatar_store().import_custom_bcpuppet(
+            file.filename or "custom.bcpuppet",
+            raw,
+            display_name=name,
+        )
+        out: dict[str, Any] = {
+            "avatar": entry,
+            "avatars": avatar_store().list_presets(),
+            "status": f"Imported virtual host '{entry['name']}'.",
+        }
+        pid = str(project_id or "").strip()
+        target_role = str(role or "").strip()
+        if pid and target_role and assign is not None:
+            out.update(assign(owner_of(request), pid, target_role, entry["id"]))
+        return out
+
+    @app.patch(f"{api}/avatars/{{avatar_id}}", include_in_schema=False)
+    @guarded
+    def rename_avatar_route(avatar_id: str, body: dict = Body(...)):
+        new_name = str(body.get("name") or "").strip()
+        entry = avatar_store().rename_custom_avatar(avatar_id, new_name)
+        return {
+            "avatar": entry,
+            "avatars": avatar_store().list_presets(),
+            "status": f"Renamed virtual host to '{entry['name']}'.",
+        }
+
+    @app.delete(f"{api}/avatars/{{avatar_id}}", include_in_schema=False)
+    @guarded
+    def delete_avatar_route(avatar_id: str):
+        removed = avatar_store().delete_custom_avatar(avatar_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail="Custom avatar not found")
+        return {
+            "avatars": avatar_store().list_presets(),
+            "status": f"Deleted custom avatar '{avatar_id}'.",
+        }

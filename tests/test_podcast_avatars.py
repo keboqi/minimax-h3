@@ -12,7 +12,7 @@ import pytest
 
 from h3_app.audio import pcm
 from h3_app.errors import H3Error
-from h3_app.podcast import avatars as podcast_avatars
+from h3_app.virtual_hosts import providers, store as podcast_avatars
 from h3_app.podcast import schema as podcast_schema
 
 
@@ -215,7 +215,8 @@ def test_avatar_api_routes_roundtrip(tmp_path: Path, monkeypatch):
 
     from h3_ui.podcast import avatar_routes
 
-    monkeypatch.setattr(avatar_routes, "owner_of", lambda _req: "test-owner")
+    from h3_ui.virtual_hosts import routes
+    monkeypatch.setattr(routes, "owner_of", lambda _req: "test-owner")
     app = FastAPI()
     pstore = podcast_schema.PodcastStore(tmp_path / "podcasts")
     astore = podcast_avatars.PodcastAvatarStore(tmp_path / "podcasts" / "_avatars")
@@ -342,7 +343,7 @@ def _write_synthetic_partmap_and_base(tmp_path: Path):
 
 def test_generated_avatar_quality_checks(tmp_path: Path):
     from PIL import Image
-    from h3_app.podcast import avatar_creator
+    from h3_app.virtual_hosts import creator as avatar_creator
 
     paths = _write_synthetic_partmap_and_base(tmp_path)
     mouths = {v: paths[f"mouth_{v}"] for v in ("half", "open", "round", "wide")}
@@ -381,7 +382,7 @@ def test_generated_avatar_quality_checks(tmp_path: Path):
 
 
 def test_fringe_check_ignores_interior_green():
-    from h3_app.podcast.avatar_creator import _has_green_fringe
+    from h3_app.virtual_hosts.slicer import _has_green_fringe
 
     rgb = np.zeros((80, 80, 3), dtype=np.uint8)
     mask = np.zeros((80, 80), dtype=bool)
@@ -393,7 +394,7 @@ def test_fringe_check_ignores_interior_green():
 
 
 def test_failed_quality_check_keeps_bundled_avatar(tmp_path: Path):
-    from h3_app.podcast import avatar_creator
+    from h3_app.virtual_hosts import creator as avatar_creator
 
     store = podcast_avatars.PodcastAvatarStore(tmp_path / "hosts")
     raw = _make_sample_bcpuppet()
@@ -412,7 +413,7 @@ def test_failed_quality_check_keeps_bundled_avatar(tmp_path: Path):
 
 
 def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch):
-    from h3_app.podcast import avatar_creator
+    from h3_app.virtual_hosts import creator as avatar_creator
 
     t2i_p = avatar_creator.build_base_portrait_prompt("silver hair, blue hoodie", style="anime", has_reference=False)
     assert "#00B140" in t2i_p and "silver hair, blue hoodie" in t2i_p
@@ -471,7 +472,7 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
         else:
             yield _upd([str(paths["mouth_open"])], "done")
 
-    monkeypatch.setattr(avatar_creator, "generate_ideogram46", _fake_ideogram)
+    monkeypatch.setattr(providers, "generate_ideogram46", _fake_ideogram)
     astore = podcast_avatars.PodcastAvatarStore(tmp_path / "store")
     draft = avatar_creator.generate_base_avatar(
         avatar_root=astore.root,
@@ -523,9 +524,10 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
     from h3_app.config import RuntimeConfig
     from h3_app.generation.results import GenerationUpdate
     from h3_app.jobs import JOBS
-    from h3_app.podcast import avatar_creator
+    from h3_app.virtual_hosts import creator as avatar_creator
     from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
-    from h3_ui.podcast import avatar_routes, page as podcast_page
+    from h3_ui.podcast import page as podcast_page
+    from h3_ui.virtual_hosts import routes as avatar_routes
 
     paths = _write_synthetic_partmap_and_base(tmp_path)
     ws_dir = tmp_path / "ws"
@@ -566,7 +568,7 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
             assert req.edit_size == QWEN_EDIT_SIZE_MANUAL
             yield GenerationUpdate([str(paths["base"])], "done")
 
-    monkeypatch.setattr(avatar_creator, "generate_ideogram46", _fake_ideogram)
+    monkeypatch.setattr(providers, "generate_ideogram46", _fake_ideogram)
 
     rt = RuntimeConfig(
         script_dir=Path.cwd(),
@@ -673,7 +675,7 @@ def test_avatar_creator_multi_base_models_with_real_validators(tmp_path: Path, m
     from h3_app.generation.ideogram46 import validate_ideogram46
     from h3_app.generation.moss_image import validate_moss_image
     from h3_app.generation.results import GenerationUpdate
-    from h3_app.podcast import avatar_creator
+    from h3_app.virtual_hosts import creator as avatar_creator
 
     paths = _write_synthetic_partmap_and_base(tmp_path)
     fake_rt = SimpleNamespace(input_dir=tmp_path / "comfy_input")
@@ -689,11 +691,11 @@ def test_avatar_creator_multi_base_models_with_real_validators(tmp_path: Path, m
             yield GenerationUpdate([str(paths["base"])], "done")
         return _fn
 
-    monkeypatch.setattr(avatar_creator, "generate_qwen_image21", _mk_gen("qwen_image21"))
-    monkeypatch.setattr(avatar_creator, "generate_flux3", _mk_gen("flux3", validate_flux3))
-    monkeypatch.setattr(avatar_creator, "generate_fibo2", _mk_gen("fibo2", validate_fibo2))
-    monkeypatch.setattr(avatar_creator, "generate_moss_image", _mk_gen("moss_image", validate_moss_image))
-    monkeypatch.setattr(avatar_creator, "generate_ideogram46", _mk_gen("ideogram46", validate_ideogram46))
+    monkeypatch.setattr(providers, "generate_qwen_image21", _mk_gen("qwen_image21"))
+    monkeypatch.setattr(providers, "generate_flux3", _mk_gen("flux3", validate_flux3))
+    monkeypatch.setattr(providers, "generate_fibo2", _mk_gen("fibo2", validate_fibo2))
+    monkeypatch.setattr(providers, "generate_moss_image", _mk_gen("moss_image", validate_moss_image))
+    monkeypatch.setattr(providers, "generate_ideogram46", _mk_gen("ideogram46", validate_ideogram46))
 
     av_root = tmp_path / "avatars"
     # T2I across all 5 models
@@ -728,7 +730,7 @@ def test_avatar_creator_copy_prompt_and_import_base_routes(tmp_path: Path, monke
 
     from h3_app.config import RuntimeConfig
     from h3_app.jobs import JOBS
-    from h3_app.podcast import avatar_creator
+    from h3_app.virtual_hosts import creator as avatar_creator
     from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
     from h3_ui.podcast import page as podcast_page
 
@@ -905,15 +907,15 @@ def test_virtual_host_shared_avatar_page_and_workshop_sync(tmp_path: Path, monke
     import time
     from types import SimpleNamespace
     from h3_app.generation.results import GenerationUpdate
-    from h3_app.podcast import avatar_creator
-    from h3_ui.podcast import avatar_routes
+    from h3_app.virtual_hosts import creator as avatar_creator
+    from h3_ui.virtual_hosts import routes as avatar_routes
 
     paths = _write_synthetic_partmap_and_base(tmp_path)
     (tmp_path / "ComfyUI" / "input").mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(avatar_routes, "is_cpu_only", lambda: False)
     monkeypatch.setattr(avatar_creator.haru_serving, "evict_haru_server", lambda **_kw: None)
     monkeypatch.setattr(
-        avatar_creator,
+        providers,
         "generate_qwen_image21",
         lambda _req, _svcs, _rt, *, progress=None: iter([GenerationUpdate([str(paths["base"])], "done")]),
     )
@@ -1014,7 +1016,7 @@ def test_virtual_host_shared_avatar_page_and_workshop_sync(tmp_path: Path, monke
 def test_chroma_key_removes_dark_green_glow_and_mouth_diff_union_and_hat_grouping(tmp_path: Path):
     """Verify dark-green outer halo is keyed cleanly, mouth box expands to fit wide visemes, and hats attach to head."""
     from PIL import Image
-    from h3_app.podcast import avatar_creator
+    from h3_app.virtual_hosts import creator as avatar_creator
 
     # 1. Synthetic red circle surrounded by a 14px dark-green ambient glow on #00B140 green screen,
     #    with a green eye safely inside the black outline.
@@ -1078,7 +1080,7 @@ def test_chroma_key_removes_dark_green_glow_and_mouth_diff_union_and_hat_groupin
 def test_rest_pose_matches_base_portrait_even_with_bald_temple_artifacts(tmp_path: Path):
     """Invariant #1 (BaoCut rest-diff): at neutral rest, compositing all layers reproduces base.png cleanly."""
     from PIL import Image
-    from h3_app.podcast import avatar_creator
+    from h3_app.virtual_hosts import creator as avatar_creator
 
     paths = _write_synthetic_partmap_and_base(tmp_path)
     # Inject ugly black temple stripes into bald.png — they must NEVER bleed onto the head at rest!
@@ -1150,11 +1152,11 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
     from h3_app.config import RuntimeConfig
     from h3_app.generation.results import GenerationUpdate
     from h3_app.jobs import JOBS
-    from h3_app.podcast import avatar_creator
+    from h3_app.virtual_hosts import creator as avatar_creator
     from h3_app.project_transfer import export_project_archive, import_project_archive
     from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
     from h3_ui.avatar import AvatarPageServices, install_avatar_page
-    from h3_ui.podcast import avatar_routes
+    from h3_ui.virtual_hosts import routes as avatar_routes
 
     paths = _write_synthetic_partmap_and_base(tmp_path)
     ws_dir = tmp_path / "ws_src"
@@ -1184,7 +1186,7 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
         else:
             yield GenerationUpdate([str(paths["base"])], "done")
 
-    monkeypatch.setattr(avatar_creator, "generate_ideogram46", _fake_ideogram)
+    monkeypatch.setattr(providers, "generate_ideogram46", _fake_ideogram)
 
     rt = RuntimeConfig(
         script_dir=Path.cwd(),
@@ -1310,10 +1312,10 @@ def test_cloud_models_gpt_image_nano_banana_and_mai_image_work_on_cpu(tmp_path: 
     from h3_app.config import RuntimeConfig
     from h3_app.generation.results import GenerationUpdate
     from h3_app.jobs import JOBS
-    from h3_app.podcast import avatar_creator
+    from h3_app.virtual_hosts import creator as avatar_creator
     from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
     from h3_ui.avatar import AvatarPageServices, install_avatar_page
-    from h3_ui.podcast import avatar_routes
+    from h3_ui.virtual_hosts import routes as avatar_routes
 
     paths = _write_synthetic_partmap_and_base(tmp_path)
     ws_dir = tmp_path / "ws_cloud"
@@ -1359,8 +1361,8 @@ def test_cloud_models_gpt_image_nano_banana_and_mai_image_work_on_cpu(tmp_path: 
             out = paths["base"]
         yield GenerationUpdate([str(out)], "done")
 
-    monkeypatch.setattr(avatar_creator, "generate_gpt_image", _fake_gpt)
-    monkeypatch.setattr(avatar_creator, "generate_hosted_image", _fake_hosted)
+    monkeypatch.setattr(providers, "generate_gpt_image", _fake_gpt)
+    monkeypatch.setattr(providers, "generate_hosted_image", _fake_hosted)
 
     app = FastAPI()
     install_owner_cookie(app, ws_store)
@@ -1430,12 +1432,38 @@ def test_cloud_models_gpt_image_nano_banana_and_mai_image_work_on_cpu(tmp_path: 
     assert any(c[0] == "mai_image" and c[2] == 1 for c in calls)
 
 
+def test_draft_preview_resolution_and_legacy_imports(tmp_path):
+    from h3_app.podcast import avatar_creator, avatars
+    from h3_app.virtual_hosts import creator
+    from h3_app.errors import H3Error
+
+    assert avatars.VirtualHostStore is podcast_avatars.VirtualHostStore
+    assert avatar_creator.generate_base_avatar is creator.generate_base_avatar
+    with pytest.raises(H3Error):
+        creator.draft_preview(tmp_path, "../invalid")
+    assert creator.draft_preview(tmp_path, "draft") is None
+    folder = tmp_path / "_drafts" / "draft"
+    folder.mkdir(parents=True)
+    (folder / "base.png").touch()
+    assert creator.draft_preview(tmp_path, "draft") == folder / "base.png"
+    (folder / "base_preview.png").touch()
+    assert creator.draft_preview(tmp_path, "draft") == folder / "base_preview.png"
 
 
+def test_host_pages_follow_runtime_override_and_resolve_token_lazily():
+    from types import SimpleNamespace
+    from h3_ui.avatar import AvatarPageServices
+    from h3_ui.podcast import PodcastPageServices
 
-
-
-
-
-
-
+    runtime = object()
+    token = "first"
+    deps = SimpleNamespace(runtime_config=lambda: runtime,
+                           generation_services=lambda: SimpleNamespace(hf_token=lambda: token))
+    app = SimpleNamespace(engine_deps=deps, interrupt=None)
+    pages = [page.from_bootstrap(app) for page in (PodcastPageServices, AvatarPageServices)]
+    for expected in ("first", "second"):
+        runtime = object()
+        token = expected
+        for page in pages:
+            assert page.runtime() is runtime
+            assert page.hf_token() == expected

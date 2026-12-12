@@ -531,7 +531,8 @@ class ModelManagerTests(unittest.TestCase):
         server = Mock()
         events = []
 
-        def fake_build_ui(manager, media):
+        def fake_build_ui(manager, media, *, commit_workspace_import):
+            self.assertTrue(commit_workspace_import)
             events.append(("build_ui", manager_module.os.environ.get("H3_CPU_ONLY"), manager is not None))
             return Mock()
 

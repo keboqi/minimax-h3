@@ -133,6 +133,7 @@ from h3_app import media_tools
 from h3_app import outputs
 from h3_app.outputs import OutputContext
 from h3_app.config import RuntimeConfig
+from h3_app.llm import runtime as llm_runtime
 from dataclasses import replace
 from h3_app.media_types import VideoMetadata
 from h3_app.generation import (
@@ -681,6 +682,12 @@ def free_comfy_vram(timeout: float = 60.0) -> None:
         time.sleep(1.0)
     raise H3Error(f"ComfyUI VRAM release did not complete within {timeout:g}s: {detail}. "
                   "SGLang startup was not allowed to continue.")
+
+
+llm_runtime.services = llm_runtime.RuntimeServices(
+    runtime=lambda: _runtime_config(),
+    free_gpu=lambda: free_comfy_vram(),
+)
 
 
 @gpu_maintenance("unload")

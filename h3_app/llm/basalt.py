@@ -424,12 +424,9 @@ class ManagedBasaltServer:
         if self.config.is_remote:
             return
         if free_gpu is None:
-            try:
-                from h3_ui.application import free_comfy_vram
+            from .runtime import services
 
-                free_gpu = free_comfy_vram
-            except Exception:
-                free_gpu = lambda: None
+            free_gpu = services.free_gpu
         gpu_runtime.make_vram_room(BASALT_HEADROOM_MIB, free_gpu, evict_servers=True)
 
     def _start_locked(self, *, free_gpu: Callable[[], object] | None = None, report: Callable[[str], None] = lambda _m: None) -> None:

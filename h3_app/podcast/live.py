@@ -24,8 +24,9 @@ import numpy as np
 from h3_app.audio import pcm
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
+from h3_app.virtual_hosts import store as podcast_avatars
 
-from . import amphion_serving, avatars as podcast_avatars, haru_serving
+from . import amphion_serving, haru_serving
 from .live_scenarios import DEFAULT_LIVE_SCENARIOS, LiveScenarioStore, normalize_live_scenario
 from .schema import (
     ANCHOR_SECONDS,

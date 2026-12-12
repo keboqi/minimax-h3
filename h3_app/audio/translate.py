@@ -48,7 +48,7 @@ class TranscriptTranslationResult:
     translated_text: str
 
 
-def _normalize_input_lines(
+def normalize_input_lines(
     lines: Sequence[dict[str, Any]] | None,
     text: str,
 ) -> list[dict[str, Any]]:
@@ -121,7 +121,7 @@ def translate_transcript(
     config = Translation.from_request(options, gpu_available=gpu_available)
     assert config is not None
 
-    items = _normalize_input_lines(lines, text)
+    items = normalize_input_lines(lines, text)
     source_texts = [item["text"] for item in items]
     translated_texts: list[str] = []
     total = len(source_texts)

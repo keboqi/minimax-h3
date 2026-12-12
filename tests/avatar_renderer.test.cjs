@@ -4,7 +4,7 @@ const vm = require("node:vm");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const source = fs.readFileSync(path.join(__dirname, "../h3_ui/podcast/page/avatar.js"), "utf8");
+const source = fs.readFileSync(path.join(__dirname, "../h3_ui/virtual_hosts/avatar.js"), "utf8");
 const model = (texture) => ({ ok: true, json: async () => ({
   canvas: [320, 480], layers: [{ group: "body", texture }],
 }) });

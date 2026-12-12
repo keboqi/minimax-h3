@@ -452,7 +452,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
             },
             gpu_available=gpu_available,
         )
-        normalized_lines = audio_translate._normalize_input_lines(raw_lines, raw_text)
+        normalized_lines = audio_translate.normalize_input_lines(raw_lines, raw_text)
         run = AudioRun(owner, "translate", status=f"Queued translation to {target_language}…")
         runtime = pages.services.runtime()
 

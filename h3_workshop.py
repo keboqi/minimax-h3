@@ -817,7 +817,7 @@ def _install_dubbing_reload(app, queue, volume) -> None:
 
 def _warm_host_textures(runtime) -> None:
     try:
-        from h3_app.podcast.avatars import VirtualHostStore
+        from h3_app.virtual_hosts.store import VirtualHostStore
 
         result = VirtualHostStore.for_runtime(runtime).prepare_compact_library()
         for failure in result["failures"]:

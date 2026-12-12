@@ -1185,5 +1185,14 @@ class TranscriptTranslationTests(unittest.TestCase):
                 self.assertIn("Hello\n你好", payload["layout_exports"]["bilingual"]["srt"])
 
 
+def test_translation_lines_take_precedence_over_fallback_text():
+    from h3_app.audio.translate import normalize_input_lines
+
+    assert normalize_input_lines([{"text": " line ", "speaker": "A"}], "ignored") == [
+        {"text": "line", "speaker": "A"}
+    ]
+    assert normalize_input_lines([{"text": " "}], " one\n two ") == [{"text": "one"}, {"text": "two"}]
+
+
 if __name__ == "__main__":
     unittest.main()

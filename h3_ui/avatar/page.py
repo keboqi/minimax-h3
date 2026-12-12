@@ -102,6 +102,9 @@ from ..page_routes import (
     run_job,
     session_of,
 )
+from ..virtual_hosts import RENDERER
+from ..virtual_hosts.services import HostServices
+from ..page_progress import ProgressRuns
 from ..page_runs import Runs, guarded
 
 STATIC = Path(__file__).with_name("page")
@@ -136,35 +139,17 @@ class AvatarPageServices:
         remake: Callable[..., Any] | None = None,
         storyboard_handlers: Any = None,
     ) -> "AvatarPageServices":
-        runtime_fn = app_services.engine_deps.runtime_config
-        dub_services = getattr(getattr(app_services, "dubbing_actions", None), "services", None)
-        free_gpu_fn = getattr(dub_services, "free_gpu", None) or (lambda: None)
-        gen_services_fn = getattr(app_services.engine_deps, "generation_services", None)
-        gpu = bool(getattr(dub_services, "gpu", not is_cpu_only()))
-
-        def _hf_token() -> str | None:
-            gen = gen_services_fn() if callable(gen_services_fn) else None
-            tok = getattr(gen, "hf_token", None)
-            if callable(tok):
-                resolved = tok()
-                if resolved:
-                    return str(resolved)
-            elif tok:
-                return str(tok)
-            from h3_models import resolve_hf_token
-
-            return resolve_hf_token()
-
+        host = HostServices.from_bootstrap(app_services)
         return cls(
-            runtime=runtime_fn,
-            free_gpu=free_gpu_fn,
-            hf_token=_hf_token,
+            runtime=host.runtime,
+            free_gpu=host.free_gpu,
+            hf_token=host.hf_token,
             interrupt=app_services.interrupt,
             library=library,
             remake=remake,
             storyboard_handlers=storyboard_handlers,
-            generation_services=gen_services_fn,
-            gpu=gpu,
+            generation_services=host.generation_services,
+            gpu=host.gpu,
         )
 
 
@@ -677,13 +662,11 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         JOBS.register_callback("vidu_s3_avatar_refine", avatar_refine_callback)
         JOBS.register_callback("sensenova_realita_avatar", realita_callback)
 
-    puppet_js_path = Path(__file__).resolve().parent.parent / "podcast" / "page" / "avatar.js"
-
     @app.get(f"{ROUTE}/puppet.js", include_in_schema=False)
     def read_puppet_js():
-        if not puppet_js_path.is_file():
+        if not RENDERER.is_file():
             raise HTTPException(status_code=404, detail="Puppet renderer not found")
-        return FileResponse(puppet_js_path, media_type="application/javascript", headers={"Cache-Control": "no-cache"})
+        return FileResponse(RENDERER, media_type="application/javascript", headers={"Cache-Control": "no-cache"})
 
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
     install_agent_capabilities(app, gpu=bool(services.gpu and not is_cpu_only()))
@@ -1524,66 +1507,10 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         return FileResponse(Path(path), headers={"Cache-Control": "private, max-age=3600"})
 
     # --- Shared 2D Virtual Host (`.bcpuppet`) Manager Routes ---
-    from h3_app.podcast import avatars as podcast_avatars
-    from ..podcast.avatar_routes import install_avatar_routes
+    from h3_app.virtual_hosts import store as podcast_avatars
+    from ..virtual_hosts.routes import install_avatar_routes
 
-    vh_runs = Runs(busy="A Virtual Host creation job is already running.")
-    vh_run_meta: dict[str, dict[str, Any]] = {}
-
-    def _vh_set_progress(
-        run_id: str,
-        *,
-        stage: str | None = None,
-        percent: int | None = None,
-        **_kw: Any,
-    ) -> None:
-        with vh_runs.lock:
-            entry = vh_run_meta.setdefault(run_id, {"started_at": time.time()})
-            if stage is not None:
-                entry["stage"] = stage
-            if percent is not None:
-                entry["percent"] = max(0, min(100, int(percent)))
-
-    def _vh_public_run(run: PageRun, project_id: str) -> dict[str, Any]:
-        data = run.public(project_id)
-        with vh_runs.lock:
-            meta = dict(vh_run_meta.get(run.id) or {})
-        if meta:
-            data["progress"] = meta
-        res = getattr(run, "result", None)
-        if res is not None:
-            data["result"] = res
-        return data
-
-    def _vh_launch_job(
-        *,
-        owner: str,
-        session: Any,
-        project_id: str,
-        kind: str,
-        family: str,
-        values: list[Any],
-        status: str,
-        work_gen: Callable[[PageRun], Any],
-    ) -> PageRun:
-        run = PageRun(owner=owner, storyboard_id=project_id, kind=kind, status=status)
-        with vh_runs.lock:
-            live_ids = set(vh_runs.items.keys())
-            for old_id in list(vh_run_meta):
-                if old_id not in live_ids:
-                    vh_run_meta.pop(old_id, None)
-            vh_run_meta[run.id] = {"started_at": time.time(), "stage": kind, "percent": None}
-
-        def _work(active_run: PageRun) -> None:
-            try:
-                with _llm_gemini.owner_context(owner):
-                    for msg in run_job(active_run, owner, session, family, values, lambda *_a: work_gen(active_run)):
-                        active_run.status = str(msg)
-            except Exception as exc:
-                print(f"[avatar:{active_run.kind}] ERROR: {exc}", flush=True)
-                raise
-
-        return vh_runs.start(run, _work)
+    vh_runs = ProgressRuns(busy="A Virtual Host creation job is already running.")
 
     @app.post(f"{API}/avatars/compact", include_in_schema=False)
     @guarded
@@ -1604,7 +1531,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             existing = vh_runs.active(owner, kind, kind)
             if existing is None:
                 existing = vh_runs.start(run, prepare)
-            return {"run": _vh_public_run(existing, kind)}
+            return {"run": vh_runs.public_run(existing, kind)}
 
     @app.get(f"{API}/vh-runs/{{run_id}}", include_in_schema=False)
     @guarded
@@ -1614,7 +1541,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             run = vh_runs.items.get(run_id)
             if run is None or run.owner != owner:
                 raise HTTPException(status_code=404, detail="Run not found")
-            data = _vh_public_run(run, run.storyboard_id)
+            data = vh_runs.public_run(run, run.storyboard_id)
         return {"run": data}
 
     install_avatar_routes(
@@ -1622,7 +1549,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         api=API,
         avatar_store=lambda: podcast_avatars.VirtualHostStore.for_runtime(services.runtime()),
         services=services,
-        launch_job=_vh_launch_job,
-        set_run_progress=_vh_set_progress,
-        public_run=_vh_public_run,
+        launch_job=vh_runs.launch_job,
+        set_run_progress=vh_runs.update,
+        public_run=vh_runs.public_run,
     )

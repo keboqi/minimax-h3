@@ -1,0 +1,730 @@
+"""Transform aligned portrait layers into a puppet archive and thumbnail."""
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from typing import Any
+import zipfile
+
+import numpy as np
+from PIL import Image
+
+from h3_app.errors import H3Error
+from .prompts import AVATAR_STYLES
+
+
+# RGB palette centroids matching PARTMAP_PROMPT
+_PART_PALETTE: list[tuple[str, tuple[int, int, int]]] = [
+    ("front_hair", (255, 0, 0)),
+    ("side_hair", (255, 0, 255)),
+    ("back_hair", (0, 0, 255)),
+    ("face", (255, 255, 0)),
+    ("ears", (255, 128, 192)),
+    ("neck", (255, 128, 0)),
+    ("brows", (128, 0, 255)),
+    ("sclera", (255, 255, 255)),
+    ("iris", (0, 255, 255)),
+    ("lashes", (0, 0, 0)),
+    ("mouth", (128, 0, 0)),
+    ("clothes", (128, 128, 128)),
+    ("bg", (0, 177, 64)),
+]
+_PART_NAMES = [p[0] for p in _PART_PALETTE]
+_PART_RGB = np.array([p[1] for p in _PART_PALETTE], dtype=np.float32)
+
+
+def _chroma_key_rgba(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Border-connected green-screen chroma key + edge despill -> (despilled_rgb, alpha_uint8).
+
+    Only keys background pixels reachable from the image borders (so green eyes/clothes inside
+    the character are never punched out), and despills green fringe along the silhouette edge.
+    """
+    from collections import deque
+
+    h, w, _ = rgb.shape
+    pad = max(4, min(20, w // 40))
+    corners = np.concatenate(
+        [
+            rgb[:pad, :pad].reshape(-1, 3),
+            rgb[:pad, -pad:].reshape(-1, 3),
+            rgb[-pad:, :pad].reshape(-1, 3),
+            rgb[-pad:, -pad:].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    bg = np.median(corners, axis=0).astype(np.float32)
+    f = rgb.astype(np.float32)
+    r, g, b = f[:, :, 0], f[:, :, 1], f[:, :, 2]
+    diff = f - bg
+    dist = np.sqrt(np.sum(diff * diff, axis=2))
+
+    # Candidate background: close to corner color OR green-dominant shadow/glow when bg is green.
+    # Because bg_mask is border-connected flood-fill, catching dark green ambient glow/vignette
+    # outside the character's dark outline never punches out green eyes or clothes inside the character.
+    bg_is_green = bool(bg[1] > max(bg[0], bg[2]) + 25.0)
+    green_dom = g - np.maximum(r, b)
+    cand = dist < 82.0
+    if bg_is_green:
+        cand = cand | ((green_dom > 12.0) & (g > 28.0) & (dist < 195.0))
+
+    # Flood-fill connected background starting from all border candidate pixels (C-fast via scipy if available).
+    try:
+        from scipy import ndimage
+
+        labeled, _ = ndimage.label(cand)
+        border_labels = np.unique(
+            np.concatenate([labeled[0, :], labeled[h - 1, :], labeled[:, 0], labeled[:, w - 1]])
+        )
+        border_labels = border_labels[border_labels > 0]
+        bg_mask = np.isin(labeled, border_labels) if len(border_labels) else np.zeros((h, w), dtype=bool)
+    except Exception:
+        bg_mask = np.zeros((h, w), dtype=bool)
+        q: deque[tuple[int, int]] = deque()
+        for x in range(w):
+            if cand[0, x] and not bg_mask[0, x]:
+                bg_mask[0, x] = True
+                q.append((0, x))
+            if cand[h - 1, x] and not bg_mask[h - 1, x]:
+                bg_mask[h - 1, x] = True
+                q.append((h - 1, x))
+        for y in range(1, h - 1):
+            if cand[y, 0] and not bg_mask[y, 0]:
+                bg_mask[y, 0] = True
+                q.append((y, 0))
+            if cand[y, w - 1] and not bg_mask[y, w - 1]:
+                bg_mask[y, w - 1] = True
+                q.append((y, w - 1))
+        while q:
+            cy, cx = q.popleft()
+            if cy > 0 and cand[cy - 1, cx] and not bg_mask[cy - 1, cx]:
+                bg_mask[cy - 1, cx] = True
+                q.append((cy - 1, cx))
+            if cy + 1 < h and cand[cy + 1, cx] and not bg_mask[cy + 1, cx]:
+                bg_mask[cy + 1, cx] = True
+                q.append((cy + 1, cx))
+            if cx > 0 and cand[cy, cx - 1] and not bg_mask[cy, cx - 1]:
+                bg_mask[cy, cx - 1] = True
+                q.append((cy, cx - 1))
+            if cx + 1 < w and cand[cy, cx + 1] and not bg_mask[cy, cx + 1]:
+                bg_mask[cy, cx + 1] = True
+                q.append((cy, cx + 1))
+
+    # Also key enclosed chroma-key green pockets trapped between hair locks, ears, jawline, and shoulders.
+    # Match any `cand` component that contains at least one strong chroma-green core pixel so shaded green
+    # edges inside the pocket are removed cleanly while natural green eyes/clothing stay solid.
+    if bg_is_green:
+        enclosed_core = (dist < 28.0) & (green_dom > 85.0) & (g > 145.0) & (r < 22.0)
+        if np.any(enclosed_core):
+            try:
+                from scipy import ndimage
+
+                labeled_c, _ = ndimage.label(cand)
+                pocket_labels = np.unique(labeled_c[enclosed_core])
+                pocket_labels = pocket_labels[pocket_labels > 0]
+                if len(pocket_labels):
+                    bg_mask = bg_mask | np.isin(labeled_c, pocket_labels)
+            except Exception:
+                bg_mask = bg_mask | enclosed_core
+
+    # Soft anti-aliased edge ramp on the border around bg_mask + thorough green halo despill.
+    fg_mask = ~bg_mask
+    alpha_f = fg_mask.astype(np.float32)
+    edge_band = fg_mask & _dilate_mask(bg_mask, size=9)
+    if bg_is_green and np.any(edge_band):
+        spill = np.clip((green_dom - 4.0) / 34.0, 0.0, 1.0)
+        alpha_f[edge_band] = np.clip(1.0 - spill[edge_band], 0.0, 1.0)
+        # Drop near-zero wispy green fringe cleanly to 0
+        alpha_f[edge_band & (alpha_f < 0.12)] = 0.0
+    alpha = (alpha_f * 255.0).astype(np.uint8)
+
+    out_rgb = rgb.copy()
+    if bg_is_green:
+        despill_band = _dilate_mask(bg_mask, size=11) & (green_dom > 2.0)
+        if np.any(despill_band):
+            rb_cap = np.maximum(r[despill_band], b[despill_band])
+            out_rgb[despill_band, 1] = np.minimum(out_rgb[despill_band, 1], rb_cap.astype(np.uint8))
+    return out_rgb, alpha
+
+
+def _chroma_key_alpha(rgb: np.ndarray) -> np.ndarray:
+    """Compute foreground alpha in [0, 255] via border-connected chroma key."""
+    return _chroma_key_rgba(rgb)[1]
+
+
+def _classify_partmap(partmap_rgb: np.ndarray, fg_mask: np.ndarray) -> dict[str, np.ndarray]:
+    """Assign each foreground pixel to its nearest color-coded anatomical part."""
+    flat = partmap_rgb.reshape(-1, 3).astype(np.float32)
+    # Squared Euclidean distance to each palette centroid
+    dists = np.sum((flat[:, None, :] - _PART_RGB[None, :, :]) ** 2, axis=2)
+    labels = np.argmin(dists, axis=1).reshape(partmap_rgb.shape[:2])
+    out: dict[str, np.ndarray] = {}
+    for idx, name in enumerate(_PART_NAMES):
+        out[name] = fg_mask & (labels == idx)
+    return out
+
+
+def _bbox_of(mask: np.ndarray, pad: int = 4) -> tuple[int, int, int, int] | None:
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return None
+    h, w = mask.shape
+    x0 = max(0, int(xs.min()) - pad)
+    y0 = max(0, int(ys.min()) - pad)
+    x1 = min(w, int(xs.max()) + 1 + pad)
+    y1 = min(h, int(ys.max()) + 1 + pad)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def _crop_rgba_png(rgb: np.ndarray, alpha: np.ndarray, bbox: tuple[int, int, int, int]) -> bytes:
+    x, y, w, h = bbox
+    rgba = np.dstack([rgb[y : y + h, x : x + w], alpha[y : y + h, x : x + w]])
+    buf = io.BytesIO()
+    Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _feather_mask(mask_bool: np.ndarray, radius: int = 2) -> np.ndarray:
+    """Soften binary mask edges slightly using Pillow box blur."""
+    if radius <= 0:
+        return (mask_bool.astype(np.uint8) * 255)
+    from PIL import ImageFilter
+
+    im = Image.fromarray((mask_bool.astype(np.uint8) * 255), mode="L")
+    return np.asarray(im.filter(ImageFilter.GaussianBlur(radius=radius)), dtype=np.uint8)
+
+
+def _dilate_mask(mask_bool: np.ndarray, size: int = 5) -> np.ndarray:
+    from PIL import ImageFilter
+
+    im = Image.fromarray((mask_bool.astype(np.uint8) * 255), mode="L")
+    return np.asarray(im.filter(ImageFilter.MaxFilter(size=size)), dtype=np.uint8) > 127
+
+
+def _largest_component(mask_bool: np.ndarray) -> np.ndarray:
+    """Keep only the largest connected component of a binary mask (filters stray partmap noise)."""
+    if not np.any(mask_bool):
+        return mask_bool
+    try:
+        from scipy import ndimage
+
+        labeled, count = ndimage.label(mask_bool)
+        if count <= 1:
+            return mask_bool
+        sizes = np.bincount(labeled.ravel())
+        sizes[0] = 0
+        best = int(np.argmax(sizes))
+        return labeled == best
+    except Exception:
+        return mask_bool
+
+
+def _inpaint_skin_region(rgb: np.ndarray, hole_mask: np.ndarray, skin_mask: np.ndarray) -> np.ndarray:
+    """Fill `hole_mask` (e.g. eyes or mouth on face.png) with smooth local skin sampled from its border ring."""
+    if not np.any(hole_mask):
+        return rgb
+    ring = _dilate_mask(hole_mask, size=15) & (~hole_mask) & skin_mask
+    if not np.any(ring):
+        ring = skin_mask & (~hole_mask)
+    if not np.any(ring):
+        return rgb
+    skin_col = np.median(rgb[ring], axis=0).astype(np.float32)
+    blend = _feather_mask(_dilate_mask(hole_mask, size=5), radius=3).astype(np.float32) / 255.0
+    out = rgb.astype(np.float32)
+    out = out * (1.0 - blend[:, :, None]) + skin_col[None, None, :] * blend[:, :, None]
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def _has_green_fringe(rgb: np.ndarray, foreground: np.ndarray) -> bool:
+    """Look only along the keyed silhouette, ignoring green eyes and interior details."""
+    edge = foreground & _dilate_mask(~foreground, size=7)
+    pixels = rgb[edge].astype(np.int16)
+    green = pixels[:, 1] - np.maximum(pixels[:, 0], pixels[:, 2])
+    return np.count_nonzero(green > 32) >= max(12, len(pixels) * 0.04)
+
+
+def slice_and_pack_bcpuppet(
+    *,
+    name: str,
+    style: str,
+    base_path: Path,
+    partmap_path: Path,
+    bald_path: Path,
+    lids_path: Path,
+    mouth_paths: dict[str, Path],
+    expression_paths: dict[str, Path] | None = None,
+) -> tuple[bytes, bytes]:
+    """Slice pixel-aligned base + partmap + edits into a valid `.bcpuppet` ZIP + `.webp` thumbnail."""
+    base_im = Image.open(base_path).convert("RGB")
+    cw, ch = base_im.size
+    base_rgb = np.asarray(base_im, dtype=np.uint8)
+    warnings: list[str] = []
+    stretched: list[str] = []
+
+    def _load_aligned(p: Path, *, categorical: bool = False) -> np.ndarray:
+        with Image.open(p) as im:
+            rgb = im.convert("RGB")
+            if rgb.size != (cw, ch):
+                if abs(rgb.width * ch / (rgb.height * cw) - 1) > 0.03:
+                    stretched.append(p.stem)
+                # Interpolation invents palette labels and can isolate the mouth from the face.
+                rgb = rgb.resize((cw, ch), Image.Resampling.NEAREST if categorical else Image.Resampling.LANCZOS)
+            return np.asarray(rgb, dtype=np.uint8)
+
+    part_rgb = _load_aligned(partmap_path, categorical=True)
+    bald_rgb = _load_aligned(bald_path)
+    lids_rgb = _load_aligned(lids_path)
+
+    base_rgb, fg_alpha = _chroma_key_rgba(base_rgb)
+    fg_mask = fg_alpha > 20
+    if np.count_nonzero(fg_mask) < max(64, cw * ch * 0.001):
+        raise H3Error("No usable foreground remains after background removal. Choose a clearer base portrait.")
+    if _has_green_fringe(base_rgb, fg_mask):
+        warnings.append("Possible green outline. Check the base portrait against a dark background.")
+    bald_rgb, bald_alpha = _chroma_key_rgba(bald_rgb)
+
+    parts = _classify_partmap(part_rgb, fg_mask)
+
+    # Core regions
+    front_hair_m = parts["front_hair"]
+    side_hair_m = parts["side_hair"]
+    back_hair_m = parts["back_hair"]
+    face_skin_m = parts["face"] | parts["ears"]
+    brows_m = parts["brows"]
+    sclera_m = parts["sclera"]
+    iris_m = parts["iris"]
+    lashes_m = parts["lashes"]
+    eyes_all_m = sclera_m | iris_m | lashes_m
+    mouth_m = parts["mouth"]
+
+    # Head & anchor geometry (filter stray single-pixel noise so anchors stay tight & accurate!)
+    face_core_m = _largest_component(face_skin_m | eyes_all_m | mouth_m)
+    face_pixels = int(np.count_nonzero(face_core_m))
+    if np.count_nonzero(face_core_m & parts["face"]) < max(16, cw * ch * 0.0001):
+        raise H3Error("No usable face in the segmentation map. Regenerate the partmap layer.")
+    head_union = face_core_m | brows_m | front_hair_m
+    head_box = _bbox_of(head_union, pad=0) or (int(cw * 0.25), int(ch * 0.1), int(cw * 0.5), int(ch * 0.4))
+    face_box = _bbox_of(face_core_m, pad=4) or head_box
+    hx, hy, hw, hh = face_box
+    head_cx = hx + hw * 0.5
+    head_cy = hy + hh * 0.48
+    head_rx = max(40.0, hw * 0.5)
+    head_ry = max(50.0, hh * 0.52)
+    neck_y = float(hy + hh)
+
+    yy = np.arange(ch)[:, None]
+    xx = np.arange(cw)[None, :]
+    # Hats/caps/headbands classified as `clothes` above neck_y move with the head (`front_hair`).
+    # Also discard anti-aliased red+yellow=orange (`neck`) and white+black=grey (`clothes`) specks
+    # above the chin line (art.md §5: ignore stray orange pixels along the bangs/face boundary).
+    below_chin = yy >= int(neck_y - max(24.0, hh * 0.08))
+    headwear_m = parts["clothes"] & (yy < int(hy + hh * 0.25)) & (~face_core_m)
+    if np.any(headwear_m):
+        front_hair_m = front_hair_m | headwear_m
+    hair_all_m = front_hair_m | side_hair_m | back_hair_m
+    body_m = ((parts["clothes"] & (~headwear_m)) | parts["neck"]) & below_chin
+
+    fg_box = _bbox_of(fg_mask, pad=0) or (0, 0, cw, ch)
+    top_y = float(fg_box[1])
+    bottom_y = float(fg_box[1] + fg_box[3] - 1)
+    chest_box = _bbox_of(body_m, pad=0) or (int(cw * 0.15), int(neck_y), int(cw * 0.7), int(ch - neck_y))
+    chest_cx = chest_box[0] + chest_box[2] * 0.5
+    chest_cy = chest_box[1] + chest_box[3] * 0.45
+
+    textures: dict[str, bytes] = {}
+    layers: list[dict[str, Any]] = []
+
+    def _add_layer(
+        lid: str,
+        tex_name: str,
+        rgb_src: np.ndarray,
+        alpha_src: np.ndarray,
+        bbox: tuple[int, int, int, int],
+        *,
+        group: str,
+        depth: float = 0.0,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        textures[tex_name] = _crop_rgba_png(rgb_src, alpha_src, bbox)
+        entry: dict[str, Any] = {
+            "id": lid,
+            "texture": tex_name,
+            "x": bbox[0],
+            "y": bbox[1],
+            "w": bbox[2],
+            "h": bbox[3],
+            "group": group,
+            "depth": depth,
+        }
+        if extra:
+            entry.update(extra)
+        layers.append(entry)
+
+    # 1. Back hair (hanging hair behind neck/shoulders — never steals temple/crown hair from head!)
+    hanging_back_hair_m = back_hair_m & (yy >= int(head_cy)) & (~face_core_m)
+    bh_box = _bbox_of(hanging_back_hair_m, pad=4)
+    if bh_box:
+        bh_a = np.minimum(fg_alpha, _feather_mask(hanging_back_hair_m, 1))
+        _add_layer("back_hair", "textures/back_hair.png", base_rgb, bh_a, bh_box, group="hair_back", depth=-0.35)
+
+    # 2. Body (below neck_y + overlap behind lower neck; uses bald_rgb ONLY where hanging hair covered shoulders)
+    neck_overlap = max(24, int(head_ry * 0.18))
+    body_region = body_m | ((bald_alpha > 20) & (yy >= int(neck_y - neck_overlap)) & (~face_core_m))
+    body_box = _bbox_of(body_region, pad=4)
+    if body_box:
+        body_rgb_comp = np.where(hair_all_m[:, :, None], bald_rgb, base_rgb)
+        body_a = np.where(hair_all_m, bald_alpha, fg_alpha)
+        body_a = np.minimum(body_a, _feather_mask(body_region, 1))
+        _add_layer("body", "textures/body.png", body_rgb_comp, body_a, body_box, group="body", depth=0.0)
+
+    # 3. Head / Face (`face.png`): built directly from `base_rgb` for ALL head/hair/hat/brow pixels above neck_y!
+    #    Guarantees Invariant #1: at neutral rest, the head, hairline, temples, face width, and bangs are
+    #    100% pixel-identical to `base.png` (never corrupted by `bald.png` artifacts or anti-aliased `partmap` seams).
+    head_full_m = (fg_mask & (yy <= int(neck_y + 6)) & (~body_m) & (~hanging_back_hair_m)) | face_core_m | front_hair_m | side_hair_m
+    face_box_full = _bbox_of(head_full_m, pad=4) or face_box
+    face_a = np.minimum(fg_alpha, _feather_mask(head_full_m, 1))
+    _add_layer("face", "textures/face.png", base_rgb, face_a, face_box_full, group="head", depth=0.0)
+
+    # 4. Left & Right Eyes (strictly anchored to each eye's iris + Snapback diff(base, lids) so stray
+    #    black outline pixels on hair/ears/chin NEVER blow up eye_L/eye_R boxes!)
+    base_f = base_rgb.astype(np.float32)
+    lids_diff = np.mean(np.abs(lids_rgb.astype(np.float32) - base_f), axis=2)
+    upper_face_gate = face_core_m & (yy >= int(hy - 8)) & (yy <= int(head_cy + head_ry * 0.45))
+    lids_changed_all = (lids_diff > 16.0) & upper_face_gate
+    eye_boxes: list[tuple[int, int, int, int]] = []
+    eye_areas: list[int] = []
+
+    for side, side_mask in (("L", xx < head_cx), ("R", xx >= head_cx)):
+        ir_seed = _largest_component(iris_m & side_mask & face_core_m)
+        diff_eye_m = _largest_component(lids_changed_all & side_mask)
+        # Build a tight anatomical search window around this eye's iris (or blink diff)
+        anchor_m = ir_seed if int(ir_seed.sum()) >= 25 else diff_eye_m
+        if not np.any(anchor_m):
+            anchor_m = _largest_component((sclera_m | iris_m) & side_mask & upper_face_gate)
+        if not np.any(anchor_m):
+            continue
+        ab = _bbox_of(anchor_m, pad=0)
+        if not ab:
+            continue
+        ax, ay, aw, ah = ab
+        pad_x = max(24, int(aw * 0.65))
+        pad_y = max(20, int(ah * 0.55))
+        eye_gate = (
+            side_mask
+            & (xx >= max(0, ax - pad_x))
+            & (xx < min(cw, ax + aw + pad_x))
+            & (yy >= max(0, ay - pad_y))
+            & (yy < min(ch, ay + ah + pad_y))
+        )
+        pm_eye_m = (sclera_m | iris_m | lashes_m) & eye_gate
+        e_m = (diff_eye_m & eye_gate) if int((diff_eye_m & eye_gate).sum()) >= 36 else pm_eye_m
+        if not np.any(e_m):
+            e_m = pm_eye_m
+        e_box = _bbox_of(e_m | pm_eye_m, pad=10)
+        if not e_box:
+            continue
+        eye_boxes.append(e_box)
+        ex, ey, ew, eh = e_box
+        piv = [round(ex + ew * 0.5, 1), round(ey + eh * 0.55, 1)]
+        # Closed eyelid layer directly from Snapback `lids_rgb` with smooth elliptical feather covering
+        # the full eye box so no faint open-eye outline ring peeks out when blinking!
+        gy_e, gx_e = np.ogrid[:eh, :ew]
+        ell_e = ((gx_e - ew * 0.5) / max(1.0, ew * 0.49)) ** 2 + ((gy_e - eh * 0.5) / max(1.0, eh * 0.49)) ** 2
+        lid_patch_a = (np.clip((1.0 - ell_e) / 0.25, 0.0, 1.0) * 255.0).astype(np.uint8)
+        lid_a = np.zeros((ch, cw), dtype=np.uint8)
+        lid_a[ey : ey + eh, ex : ex + ew] = lid_patch_a
+        lid_a = np.minimum(lid_a, fg_alpha)
+        _add_layer(
+            f"eye_{side}_closed",
+            f"textures/eye_{side}_closed.png",
+            lids_rgb,
+            lid_a,
+            e_box,
+            group="head",
+            depth=0.0,
+            extra={"role": f"lid_{side}"},
+        )
+        # Open eye sclera + lashes + iris (keep base_rgb exact at neutral gaze; fill catchlights inside iris)
+        scl_m = sclera_m & eye_gate
+        ir_m = ir_seed.copy()
+        try:
+            from scipy import ndimage
+
+            ir_m = ndimage.binary_fill_holes(ir_m) & (~lashes_m) & eye_gate
+        except Exception:
+            pass
+        scl_color = np.median(base_rgb[scl_m], axis=0).astype(np.uint8) if np.any(scl_m) else np.array([248, 248, 250], dtype=np.uint8)
+        eye_base_rgb = base_rgb.copy()
+        if np.any(ir_m):
+            eye_base_rgb[ir_m] = scl_color
+        eye_a = np.minimum(_feather_mask(_dilate_mask(pm_eye_m, 5), 2), fg_alpha)
+        mask_tex = f"textures/eye_{side}_mask.png"
+        scl_opening = _feather_mask((scl_m | ir_m) & (~lashes_m), 1)
+        opening = scl_opening > 127
+        eye_areas.append(int(np.count_nonzero(opening)))
+        if not np.any(opening & lids_changed_all):
+            warnings.append(f"Eye {side} shows no blink change inside its mask. Inspect lids and partmap.")
+        textures[mask_tex] = _crop_rgba_png(np.full_like(base_rgb, 255), scl_opening, e_box)
+        _add_layer(
+            f"eye_{side}",
+            f"textures/eye_{side}.png",
+            eye_base_rgb,
+            eye_a,
+            e_box,
+            group="head",
+            depth=0.0,
+            extra={"role": f"eye_{side}", "mask": mask_tex, "pivot": piv},
+        )
+        # Iris layer
+        ir_box = _bbox_of(ir_m, pad=2)
+        if ir_box:
+            ir_a = _feather_mask(ir_m, 1)
+            _add_layer(
+                f"iris_{side}",
+                f"textures/iris_{side}.png",
+                base_rgb,
+                ir_a,
+                ir_box,
+                group="head",
+                depth=0.0,
+                extra={
+                    "role": f"iris_{side}",
+                    "pivot": piv,
+                    "clip": f"eye_{side}",
+                    "range": [round(max(6.0, ew * 0.14), 1), round(max(4.0, eh * 0.10), 1)],
+                },
+            )
+
+    if len(eye_areas) < 2 or min(eye_areas) < max(4, face_pixels * 0.0005):
+        warnings.append("An eye mask is missing or nearly empty. Inspect the partmap before using eye motion.")
+    elif min(eye_areas) < max(eye_areas) * 0.25:
+        warnings.append("Eye masks differ greatly in size. Check both eyes in the partmap.")
+
+    # 5. Mouth frames (closed + half + open + round + wide)
+    #    Locate from Snapback `diff(base, mouth_edits)` inside the tight lower-center mouth gate.
+    #    Crop all 5 visemes with the exact same soft feathered skin mask: at rest (`closed`), 100% identical
+    #    to `base.png`; when speaking, Snapback's skin-locked edits blend seamlessly with zero double-mouth!
+    viseme_order = ["closed", "half", "open", "round", "wide"]
+    loaded_mouths: dict[str, np.ndarray] = {"closed": base_rgb}
+    for vname in viseme_order[1:]:
+        if vname in mouth_paths and Path(mouth_paths[vname]).is_file():
+            loaded_mouths[vname] = _load_aligned(mouth_paths[vname])
+
+    m_seed_m = _largest_component(mouth_m & face_core_m)
+    if not np.any(m_seed_m):
+        warnings.append("Mouth position was estimated. Check lip alignment and the partmap.")
+        m_seed_m = np.zeros((ch, cw), dtype=bool)
+        m_seed_m[int(head_cy + head_ry * 0.45) : int(head_cy + head_ry * 0.68), int(head_cx - head_rx * 0.20) : int(head_cx + head_rx * 0.20)] = True
+
+    seed_box = _bbox_of(m_seed_m, pad=0)
+    m_cx = (seed_box[0] + seed_box[2] * 0.5) if seed_box else head_cx
+    m_cy = (seed_box[1] + seed_box[3] * 0.5) if seed_box else (head_cy + head_ry * 0.56)
+    if abs(m_cx - head_cx) > hw * 0.28 or not hy + hh * 0.45 < m_cy < hy + hh * 0.97:
+        warnings.append("Mouth appears outside the lower center of the face. Check the partmap.")
+
+    mouth_gate = (
+        face_core_m
+        & (~eyes_all_m)
+        & (~hair_all_m)
+        & (np.abs(xx - m_cx) <= max(44.0, head_rx * 0.42))
+        & (yy >= int(m_cy - max(18.0, head_ry * 0.14)))
+        & (yy <= int(min(neck_y - 4.0, m_cy + max(28.0, head_ry * 0.24))))
+    )
+    m_union_m = m_seed_m.copy()
+    motion: dict[str, int] = {}
+    drifting: list[str] = []
+    for vname, m_rgb in loaded_mouths.items():
+        if vname == "closed":
+            continue
+        diff_base = np.mean(np.abs(m_rgb.astype(np.float32) - base_f), axis=2)
+        changed_mouth = (diff_base > 16.0) & mouth_gate
+        motion[vname] = int(np.count_nonzero(changed_mouth))
+        if np.count_nonzero((diff_base > 32) & face_core_m & ~mouth_gate) > face_pixels * 0.15:
+            drifting.append(vname)
+        m_union_m |= changed_mouth
+
+    min_motion = max(4, face_pixels * 0.0002)
+    if max(motion.values(), default=0) < min_motion:
+        raise H3Error("No visible mouth movement. Check the partmap and regenerate the open mouth layer.")
+    weak = [v for v in viseme_order[1:] if motion.get(v, 0) < min_motion]
+    if weak:
+        warnings.append(f"Missing or nearly static mouth frames ({', '.join(weak)}). Check these speech poses.")
+    if drifting:
+        warnings.append(f"Mouth edits also changed much of the face ({', '.join(drifting)}). Check for visible seams.")
+
+    m_box_base = _bbox_of(m_union_m, pad=12)
+    if m_box_base:
+        mx, my, mw, mh = m_box_base
+        gy, gx = np.ogrid[:mh, :mw]
+        cy_m, cx_m = mh * 0.5, mw * 0.5
+        ell = ((gx - cx_m) / max(1.0, mw * 0.49)) ** 2 + ((gy - cy_m) / max(1.0, mh * 0.49)) ** 2
+        m_alpha_patch = (np.clip((1.0 - ell) / 0.30, 0.0, 1.0) * 255.0).astype(np.uint8)
+        m_alpha_full = np.zeros((ch, cw), dtype=np.uint8)
+        m_alpha_full[my : my + mh, mx : mx + mw] = m_alpha_patch
+        m_alpha_full = np.minimum(m_alpha_full, fg_alpha)
+
+        frame_files: list[str] = []
+        viseme_names: list[str] = []
+        for vname in viseme_order:
+            src_rgb = loaded_mouths.get(vname)
+            if src_rgb is None:
+                continue
+            fname = f"textures/mouth_{vname}.png"
+            textures[fname] = _crop_rgba_png(src_rgb, m_alpha_full, m_box_base)
+            frame_files.append(fname)
+            viseme_names.append(vname)
+        if len(frame_files) > 2 and len({textures[f] for f in frame_files[1:]}) == 1:
+            warnings.append("All speaking poses are identical. Regenerate individual mouth layers for more natural speech.")
+        if frame_files:
+            layers.append({
+                "id": "mouth",
+                "texture": frame_files[0],
+                "frames": frame_files,
+                "visemes": viseme_names,
+                "x": mx,
+                "y": my,
+                "w": mw,
+                "h": mh,
+                "group": "head",
+                "depth": 0.0,
+                "role": "mouth",
+                "pivot": [round(mx + mw * 0.5, 1), round(my + mh * 0.42, 1)],
+            })
+
+    # 6. Expression overlays (optional)
+    #    Inset face_core_m slightly from the outer contour so subtle jawline/cheek shifts in an expression edit
+    #    never paint double-chins or green background slivers along the face outline.
+    expr_face_gate = face_core_m & (~hair_all_m)
+    try:
+        from scipy import ndimage
+
+        eroded_face = ndimage.binary_erosion(face_core_m, iterations=5)
+        if int(eroded_face.sum()) >= 200:
+            expr_face_gate = eroded_face & (~hair_all_m)
+    except Exception:
+        pass
+
+    expressions_meta: list[dict[str, Any]] = []
+    expr_items = expression_paths or {}
+    for eid, epath in expr_items.items():
+        if not Path(epath).is_file():
+            continue
+        er_rgb = _load_aligned(Path(epath))
+        er_f = er_rgb.astype(np.float32)
+        er_green_dom = er_f[:, :, 1] - np.maximum(er_f[:, :, 0], er_f[:, :, 2])
+        diff = np.mean(np.abs(er_f - base_f), axis=2)
+        changed = (diff > 14.0) & expr_face_gate & (er_green_dom < 28.0)
+        if not np.any(changed):
+            warnings.append(f"Expression '{eid}' has no visible facial changes. Regenerate its source layer.")
+        ebox = _bbox_of(changed, pad=8) or face_box
+        patch_a = np.minimum(_feather_mask(_dilate_mask(changed, 7), 3), fg_alpha)
+        tex_main = f"textures/expr_{eid}.png"
+        textures[tex_main] = _crop_rgba_png(er_rgb, patch_a, ebox)
+        # Talk variant blanks out BOTH the neutral mouth box AND any wider expression mouth corners
+        # (per BaoCut puppet-format-spec.md §2.3: when an expression draws a wider mouth than neutral,
+        # the entire expression mouth must be blanked in `talk` so speaking visemes never collide with smile corners).
+        talk_a = patch_a.copy()
+        if m_box_base:
+            mx, my, mw, mh = m_box_base
+            expr_mouth_zone = (
+                (np.abs(xx - m_cx) <= max(mw * 0.95, head_rx * 0.55))
+                & (yy >= int(m_cy - max(mh * 0.65, head_ry * 0.16)))
+                & (yy <= int(min(neck_y - 2.0, m_cy + max(mh * 0.85, head_ry * 0.24))))
+            )
+            blank_mask = np.zeros((ch, cw), dtype=bool)
+            blank_mask[my : my + mh, mx : mx + mw] = True
+            blank_mask = blank_mask | (changed & expr_mouth_zone)
+            blank_a = _feather_mask(_dilate_mask(blank_mask, size=17), radius=3)
+            talk_a = np.round(talk_a.astype(np.float32) * (1.0 - blank_a.astype(np.float32) / 255.0)).astype(np.uint8)
+        tex_talk = f"textures/expr_{eid}_talk.png"
+        textures[tex_talk] = _crop_rgba_png(er_rgb, talk_a, ebox)
+        layers.append({
+            "id": f"expr_{eid}",
+            "texture": tex_main,
+            "talk": tex_talk,
+            "x": ebox[0],
+            "y": ebox[1],
+            "w": ebox[2],
+            "h": ebox[3],
+            "group": "head",
+            "depth": 0.0,
+            "role": "expr",
+            "expression": eid,
+        })
+        expressions_meta.append({"id": eid, "label": {"en": eid.title()}})
+
+    # 7. Front hair / side hair (kept cleanly synced with base_rgb head; no bald scalp exposed underneath)
+    sh_box = _bbox_of(side_hair_m & (~face_core_m), pad=4)
+    if sh_box:
+        sh_a = np.minimum(fg_alpha, _feather_mask(side_hair_m & (~face_core_m), 1))
+        _add_layer("side_hair", "textures/side_hair.png", base_rgb, sh_a, sh_box, group="hair_side", depth=0.06)
+
+    fh_box = _bbox_of(front_hair_m, pad=4)
+    if fh_box:
+        fh_a = np.minimum(fg_alpha, _feather_mask(front_hair_m, 1))
+        _add_layer("front_hair", "textures/front_hair.png", base_rgb, fh_a, fh_box, group="hair_front", depth=0.03)
+
+    # Brows: gate strictly above the eyes so red+blue=purple boundary specks on hair/ears are excluded.
+    if eye_boxes:
+        ey_top = min(b[1] for b in eye_boxes)
+        ey_h = max(b[3] for b in eye_boxes)
+        ex_min = min(b[0] for b in eye_boxes)
+        ex_max = max(b[0] + b[2] for b in eye_boxes)
+        brow_gate = (
+            (yy >= max(0, int(ey_top - ey_h * 0.85)))
+            & (yy <= int(ey_top + 12))
+            & (xx >= max(0, int(ex_min - 24)))
+            & (xx <= min(cw, int(ex_max + 24)))
+        )
+        clean_brows_m = brows_m & brow_gate
+    else:
+        clean_brows_m = brows_m & face_core_m
+    br_box = _bbox_of(clean_brows_m, pad=3)
+    if br_box:
+        br_a = np.minimum(fg_alpha, _feather_mask(clean_brows_m, 1))
+        _add_layer("brows", "textures/brows.png", base_rgb, br_a, br_box, group="head", depth=0.0)
+
+    if stretched:
+        warnings.append(f"Aspect ratio changed during alignment. Inspect {', '.join(stretched)} for distortion.")
+    profile_id = (AVATAR_STYLES.get(style) or AVATAR_STYLES["anime"])["profile_id"]
+    model = {
+        "format": "baocut-puppet",
+        "version": 1,
+        "name": name,
+        "canvas": [cw, ch],
+        "profile": {"id": profile_id, "facing": "front", "glasses": False},
+        "anchors": {
+            "head": {"cx": round(head_cx, 1), "cy": round(head_cy, 1), "rx": round(head_rx, 1), "ry": round(head_ry, 1)},
+            "face": [face_box[0], face_box[1], face_box[0] + face_box[2], face_box[1] + face_box[3]],
+            "neck_y": round(neck_y, 1),
+            "collar_y": round(min(ch - 1, neck_y + head_ry * 0.25), 1),
+            "top_y": round(top_y, 1),
+            "bottom_y": round(bottom_y, 1),
+            "chest": {
+                "cx": round(chest_cx, 1),
+                "cy": round(chest_cy, 1),
+                "rx": round(chest_box[2] * 0.4, 1),
+                "ry": round(chest_box[3] * 0.3, 1),
+            },
+        },
+        "rig": {"neck": {"twist": 0.5}},
+        "quality": {"warnings": warnings, "eye_mask_pixels": eye_areas, "mouth_change_pixels": motion},
+        "expressions": expressions_meta,
+        "layers": layers,
+    }
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("model.json", json.dumps(model, ensure_ascii=False, indent=1))
+        for tname, tbytes in textures.items():
+            zf.writestr(tname, tbytes)
+    puppet_bytes = zbuf.getvalue()
+
+    # Build 256x384 transparent WebP thumbnail from keyed base portrait
+    thumb_rgba = Image.fromarray(np.dstack([base_rgb, fg_alpha]), mode="RGBA")
+    thumb_rgba.thumbnail((256, 384), Image.Resampling.LANCZOS)
+    tbuf = io.BytesIO()
+    thumb_rgba.save(tbuf, format="WEBP", quality=88)
+    return puppet_bytes, tbuf.getvalue()

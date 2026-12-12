@@ -6,8 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 import tempfile
-import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, Response
@@ -21,10 +20,11 @@ from h3_app.audio import voice_design as shared_vd
 from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS, OPENAI_PROMPT_MODELS
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
+from h3_app.virtual_hosts import store as podcast_avatars
 from h3_app.llm import decisions
 from h3_app.llm.gemini import owner_context
 from h3_app.podcast import decision as podcast_decision
-from h3_app.podcast import amphion_serving, avatars as podcast_avatars, haru_serving, live as podcast_live, music as podcast_music, planner, post
+from h3_app.podcast import amphion_serving, haru_serving, live as podcast_live, music as podcast_music, planner, post
 from h3_app.podcast import refine as podcast_refine
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import sfx_policy
@@ -41,10 +41,12 @@ from ..page_routes import (
     install_static_page,
     interrupt_active_run,
     owner_of,
-    run_job,
     session_of,
 )
-from ..page_runs import Runs, guarded
+from ..virtual_hosts import RENDERER
+from ..virtual_hosts.services import HostServices
+from ..page_progress import ProgressRuns
+from ..page_runs import guarded
 from .avatar_routes import install_avatar_routes
 from .live_routes import LiveSessionManager, install_live_routes
 from .music_routes import install_music_routes, music_models_catalog
@@ -64,7 +66,6 @@ class _MixPreviewResponse(FileResponse):
 STATIC = Path(__file__).with_name("page")
 STATIC_TYPES = {
     "app.js": "application/javascript",
-    "avatar.js": "application/javascript",
     "mixer.js": "application/javascript",
     "live.js": "application/javascript",
     "app.css": "text/css",
@@ -93,33 +94,16 @@ class PodcastPageServices:
         *,
         library: Callable[[], Any] = lambda: None,
     ) -> "PodcastPageServices":
-        runtime_fn = app_services.engine_deps.runtime_config
-        dub_services = getattr(getattr(app_services, "dubbing_actions", None), "services", None)
-        free_gpu_fn = getattr(dub_services, "free_gpu", None) or (lambda: None)
-        gen_services_fn = getattr(app_services.engine_deps, "generation_services", None)
-
-        def _hf_token() -> str | None:
-            gen = gen_services_fn() if callable(gen_services_fn) else None
-            tok = getattr(gen, "hf_token", None)
-            if callable(tok):
-                resolved = tok()
-                if resolved:
-                    return str(resolved)
-            elif tok:
-                return str(tok)
-            from h3_models import resolve_hf_token
-
-            return resolve_hf_token()
-
+        host = HostServices.from_bootstrap(app_services)
         handlers = engine_handlers or {}
         return cls(
-            runtime=runtime_fn,
-            free_gpu=free_gpu_fn,
-            hf_token=_hf_token,
+            runtime=host.runtime,
+            free_gpu=host.free_gpu,
+            hf_token=host.hf_token,
             interrupt=app_services.interrupt,
             music_handlers=handlers.get("music"),
             yue2_handlers=handlers.get("yue2"),
-            generation_services=gen_services_fn,
+            generation_services=host.generation_services,
             library=library,
         )
 
@@ -242,43 +226,13 @@ def _build_design_targets(proj_snap: dict[str, Any], body: dict[str, Any], role:
 
 def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None:
     """Mount `/podcast/` static assets and `/podcast/api/*` endpoints on the FastAPI app."""
-    install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
-    runs = Runs(busy="A Podcast job is already running for this project.")
-    run_meta: dict[str, dict[str, Any]] = {}
+    install_static_page(app, ROUTE, STATIC, STATIC_TYPES,
+                        extra_files={"avatar.js": (RENDERER, "application/javascript")})
+    runs = ProgressRuns(busy="A Podcast job is already running for this project.", scenes=True)
     live_manager = LiveSessionManager()
-
-    def _set_run_progress(
-        run_id: str,
-        *,
-        stage: str | None = None,
-        current: int | None = None,
-        total: int | None = None,
-        percent: int | None = None,
-        active_scenes: list[str] | None = None,
-    ) -> None:
-        with runs.lock:
-            entry = run_meta.setdefault(run_id, {"started_at": time.time()})
-            if stage is not None:
-                entry["stage"] = stage
-            if current is not None:
-                entry["current"] = int(current)
-            if total is not None:
-                entry["total"] = int(total)
-            if percent is not None:
-                entry["percent"] = max(0, min(100, int(percent)))
-            if active_scenes is not None:
-                entry["active_scenes"] = list(active_scenes)
-
-    def _public_run(run: PageRun, project_id: str) -> dict[str, Any]:
-        data = run.public(project_id)
-        with runs.lock:
-            meta = dict(run_meta.get(run.id) or {})
-        if meta:
-            data["progress"] = meta
-        res = getattr(run, "result", None)
-        if res is not None:
-            data["result"] = res
-        return data
+    _set_run_progress = runs.update
+    _public_run = runs.public_run
+    launch_job = runs.launch_job
 
     def _podcast_busy_reason(project_id: str) -> str | None:
         with runs.lock:
@@ -295,37 +249,6 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
 
     def scenario_store() -> podcast_live.LiveScenarioStore:
         return podcast_live.LiveScenarioStore.for_runtime(services.runtime())
-
-    def launch_job(
-        *,
-        owner: str,
-        session: Any,
-        project_id: str,
-        kind: str,
-        family: str,
-        values: list[Any],
-        status: str,
-        work_gen: Callable[[PageRun], Iterator[str]],
-    ) -> PageRun:
-        run = PageRun(owner=owner, storyboard_id=project_id, kind=kind, status=status)
-        with runs.lock:
-            # Prune stale progress metadata alongside finished runs.
-            live_ids = set(runs.items.keys())
-            for old_id in list(run_meta):
-                if old_id not in live_ids:
-                    run_meta.pop(old_id, None)
-            run_meta[run.id] = {"started_at": time.time(), "stage": kind, "percent": None, "active_scenes": []}
-
-        def _work(active_run: PageRun) -> None:
-            try:
-                with owner_context(owner):
-                    for msg in run_job(active_run, owner, session, family, values, lambda *_a: work_gen(active_run)):
-                        active_run.status = str(msg)
-            except Exception as exc:
-                print(f"[podcast:{active_run.kind}] ERROR: {exc}", flush=True)
-                raise
-
-        return runs.start(run, _work)
 
     def _mix_export_stamp(pdir: Path) -> str:
         export_dir = pdir / "export"
@@ -2046,8 +1969,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     )
 
     # --- Virtual Host (`.bcpuppet`) Shared Store & Routes ---
-    def avatar_store() -> podcast_avatars.PodcastAvatarStore:
-        return podcast_avatars.PodcastAvatarStore.for_runtime(services.runtime())
+    def avatar_store() -> podcast_avatars.VirtualHostStore:
+        return podcast_avatars.VirtualHostStore.for_runtime(services.runtime())
 
     install_avatar_routes(
         app,

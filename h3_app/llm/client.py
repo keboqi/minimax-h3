@@ -19,6 +19,7 @@ from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 
 from . import basalt, gemini, media_type, openai_compatible, repair_json, strip_code_fence
+from . import runtime as llm_runtime
 from .config import (
     LLMGlobalSettings,
     PROVIDER_BASALT,
@@ -33,12 +34,7 @@ from .config import (
 def _resolve_runtime(runtime: RuntimeConfig | None = None) -> RuntimeConfig:
     if isinstance(runtime, RuntimeConfig):
         return runtime
-    try:
-        from h3_ui.application import _runtime_config
-
-        return _runtime_config()
-    except Exception:
-        return RuntimeConfig.from_environment(Path(__file__).resolve().parents[2])
+    return llm_runtime.services.runtime()
 
 
 @dataclass(frozen=True)

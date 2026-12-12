@@ -547,3 +547,32 @@ def test_h3_prepare_basalt_group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     labels = [label for label, _ in steps]
     assert any("Local LLM (Basalt)" in label for label in labels)
     assert any("Basalt local LLM runtime" in label for label in labels)
+
+
+def test_runtime_and_gpu_defaults_are_late_bound(tmp_path, monkeypatch):
+    from h3_app.llm import runtime
+
+    first, second = _runtime(tmp_path / "first"), _runtime(tmp_path / "second")
+    monkeypatch.setattr(runtime, "services", runtime.RuntimeServices())
+    assert llm_client._resolve_runtime().script_dir == Path(__file__).resolve().parents[1]
+    current = first
+    releases = []
+    monkeypatch.setattr(runtime, "services", runtime.RuntimeServices(
+        runtime=lambda: current, free_gpu=lambda: releases.append("studio"),
+    ))
+    assert llm_client._resolve_runtime() is first
+    current = second
+    assert llm_client._resolve_runtime() is second
+    assert llm_client._resolve_runtime(first) is first
+
+    def make_room(size, release, *, evict_servers):
+        assert size == basalt_runtime.BASALT_HEADROOM_MIB and evict_servers
+        release()
+
+    monkeypatch.setattr(basalt_runtime.gpu_runtime, "make_vram_room", make_room)
+    local = basalt_runtime.ManagedBasaltServer(first, basalt_runtime.BasaltServerConfig())
+    local._free_gpu_for_basalt()
+    local._free_gpu_for_basalt(lambda: releases.append("explicit"))
+    remote = basalt_runtime.BasaltServerConfig(endpoint_url="https://example.invalid")
+    basalt_runtime.ManagedBasaltServer(first, remote)._free_gpu_for_basalt()
+    assert releases == ["studio", "explicit"]
