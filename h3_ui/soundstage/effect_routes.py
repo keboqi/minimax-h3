@@ -152,9 +152,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                 pending_map.setdefault(key, item)
         pending = sorted(pending_map)
         clear_overrides = force_resegment or only_fallback
-        depth_images = missing_depth_for(folder, target_items, depth_model)
-        normal_images = missing_normal_for(folder, target_items, normal_model)
-        if not pending and not depth_images and not normal_images:
+        if not pending:
             return {**payload(owner_of(request), name), "message": "Shot regions are already available."}
         owner, session = owner_of(request), session_of(request)
         runtime = export.deps.runtime_config()
@@ -221,32 +219,6 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                             for shot_item in target_items:
                                 if shot_item["image"] in resegmented_images:
                                     fixes.pop(shot_item["shot_id"], None)
-                if depth_images or normal_images:
-                    depth_label = effect_depth.depth_model_label(depth_model)
-
-                    def on_depth_progress(index, total):
-                        run.status = f"Estimating depth for shot {index}/{total} with {depth_label}…"
-
-                    def on_normal_progress(index, total):
-                        run.status = f"Estimating normals for shot {index}/{total} with MoGe-3…"
-
-                    def on_joint_progress(index, total):
-                        run.status = f"Estimating depth & normals for shot {index}/{total} with MoGe-3…"
-
-                    effect_depth.ensure_stills_depth_and_normal(
-                        folder,
-                        depth_images,
-                        normal_images,
-                        depth_model,
-                        normal_model,
-                        services,
-                        runtime,
-                        on_depth_progress=on_depth_progress,
-                        on_normal_progress=on_normal_progress,
-                        on_joint_progress=on_joint_progress,
-                    )
-                    yield run.status
-
             run_visual_job(run, owner, session, generate)
             if pending and len(failures) == len(pending):
                 raise H3Error(f"SAM 3.1 could not segment these shots. {failures[0]}")
@@ -256,21 +228,8 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                     run.status += f" VLM detected {total_proposed} → SAM caught {total_matched}."
                 if failures:
                     run.status += f" {len(failures)} failed and can be retried."
-            elif depth_images:
-                run.status = "Depth maps ready for visual effects."
-            else:
-                run.status = "Normal maps ready for visual effects."
 
-        depth_label = effect_depth.depth_model_label(depth_model)
-        shared_moge3 = bool(depth_images and normal_images and effect_depth.is_moge3_model(depth_model) and depth_model == normal_model)
-        status = (
-            "Preparing SAM 3.1…" if pending
-            else (
-                "Estimating shot depth & normals with MoGe-3…" if shared_moge3
-                else (f"Estimating shot depth with {depth_label}…" if depth_images else "Estimating shot normals with MoGe-3…")
-            )
-        )
-        return start_effect_job(request, name, SEGMENT, status, work)
+        return start_effect_job(request, name, SEGMENT, "Preparing SAM 3.1…", work)
 
     def current_prompt(name, include_manual, editing_data=None, *, include_shot_prompt=False):
         _, items, sounds = effect_inputs(name, editing_data)
@@ -534,9 +493,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
             if has_gpu() and not run.stop_requested:
                 try:
                     need_sam = cur_item["regions"] is None
-                    need_depth = missing_depth_for(cur_folder, [cur_item], cur_settings["depth_model"])
-                    need_normal = missing_normal_for(cur_folder, [cur_item], cur_settings["normal_model"])
-                    if need_sam or need_depth or need_normal:
+                    if need_sam:
                         def prep_visuals():
                             services = export.deps.generation_services()
                             if need_sam:
@@ -561,25 +518,6 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                                     on_status=_on_shot_vlm_status,
                                 )
                                 yield run.status
-                            if need_depth or need_normal:
-                                depth_label = effect_depth.depth_model_label(cur_settings["depth_model"])
-                                shot_num = cur_item["index"] + 1
-                                if need_depth and need_normal and effect_depth.is_moge3_model(cur_settings["depth_model"]) and cur_settings["depth_model"] == cur_settings["normal_model"]:
-                                    run.status = f"Estimating depth & normals for shot {shot_num} with MoGe-3…"
-                                elif need_depth:
-                                    run.status = f"Estimating depth for shot {shot_num} with {depth_label}…"
-                                else:
-                                    run.status = f"Estimating normals for shot {shot_num} with MoGe-3…"
-                                effect_depth.ensure_stills_depth_and_normal(
-                                    cur_folder,
-                                    need_depth,
-                                    need_normal,
-                                    cur_settings["depth_model"],
-                                    cur_settings["normal_model"],
-                                    services,
-                                    runtime,
-                                )
-                                yield run.status
 
                         run_visual_job(run, owner, session, prep_visuals)
                         cur_folder, cur_items, cur_sounds, cur_settings, cur_art = effect_context(name)
@@ -587,7 +525,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                 except H3Error as exc:
                     if run.stop_requested:
                         raise
-                    prep_warnings.append(f"Skipped GPU depth/segmentation preparation ({exc}).")
+                    prep_warnings.append(f"Skipped GPU segmentation preparation ({exc}).")
 
             if run.stop_requested:
                 return

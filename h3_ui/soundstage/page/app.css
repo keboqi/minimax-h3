@@ -834,7 +834,43 @@ button.link { padding: 0; border: 0; background: none; color: var(--accent); fon
 .pass-chip-x:hover { opacity: 1; }
 .pass-chain-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .pass-anchor-pin.is-chain { pointer-events: none; border-style: dashed; }
-.pass-body, .pass-proposal { display: grid; gap: 12px; min-width: 0; }
+.pass-body, .pass-proposal { display: grid; gap: 14px; min-width: 0; }
+.pass-prep-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 14px; min-width: 0; }
+.pass-stage-card { display: flex; flex-direction: column; gap: 12px; min-width: 0; padding: 15px 17px; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--surface); }
+.pass-stage-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.pass-stage-title { display: flex; align-items: flex-start; gap: 10px; min-width: 0; flex: 1 1 220px; }
+.pass-step-num { flex: none; width: 24px; height: 24px; border-radius: 7px; background: var(--accent-soft); color: var(--accent);
+  font: 700 12px/24px var(--mono); text-align: center; }
+.pass-stage-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.pass-stage-text h3 { margin: 0; font-size: 14.5px; font-weight: 700; }
+.pass-meter { display: flex; flex-direction: column; gap: 5px; }
+.pass-meter-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 12px; }
+.pass-meter-meta strong { color: var(--text); font-weight: 650; }
+.pass-progress { height: 6px; border-radius: 999px; background: var(--lane); overflow: hidden; }
+.pass-progress-fill { height: 100%; border-radius: 999px; background: var(--accent); transition: width .2s ease; }
+.pass-model-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 10px; }
+.pass-model-grid select { width: 100%; min-height: 36px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--raised); color: var(--text); font-size: 13px; }
+.pass-stage-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: auto; }
+.pass-stage-actions { margin-top: auto; }
+.pass-chip-ok { background: var(--ok-bg); color: var(--ok); }
+.pass-chip-warn { background: var(--warn-bg); color: var(--warn); }
+.pass-maps-strip { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
+.pass-maps-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.pass-proposal { border-top: 1px solid var(--line-soft); padding-top: 14px; }
+.pass-proposal-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pass-proposal-bar { justify-content: space-between; }
+.pass-proposal-split { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 14px; align-items: start; min-width: 0; }
+.pass-proposal-stage { display: grid; gap: 10px; min-width: 0; }
+.pass-proposal-card.is-selected { border-color: var(--accent); background: var(--selected); }
+.pass-proposal-pick { border: 0; background: transparent; padding: 0; color: var(--text); font: inherit; font-weight: 700; cursor: pointer; text-align: left; }
+.pass-proposal-pick:hover { color: var(--accent); }
+.pass-modal-head { align-items: center; }
+.pass-modal-title-wrap { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.pass-modal-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+@media (max-width: 860px) { .pass-proposal-split { grid-template-columns: minmax(0, 1fr); } }
 .pass-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .pass-actions select { min-height: 36px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px;
   background: var(--surface); color: var(--text); font-size: 13.5px; }

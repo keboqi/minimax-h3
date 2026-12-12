@@ -242,9 +242,9 @@ export function startWorkspace() {
   /** Draw style previews with the project's image model: "missing" or a list of preset names. */
   const drawPreviews = (presets = "missing") => videoCall("/project/video/preview", {presets});
   /** Estimate missing depth maps for drawn stills with the selected depth model. */
-  const generateDepth = () => videoCall("/project/video/depth", {});
+  const generateDepth = (body = {}) => videoCall("/project/video/depth", body);
   /** Estimate missing MoGe-3 surface normal maps for drawn stills with the selected normal model. */
-  const generateNormal = () => videoCall("/project/video/normal", {});
+  const generateNormal = (body = {}) => videoCall("/project/video/normal", body);
 
   /** Change the plan (a shot's prompt or transition, or how a subject looks); drawn shots it touches show as changed. */
   function editPlan(path, body) {

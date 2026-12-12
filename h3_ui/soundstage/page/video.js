@@ -45,7 +45,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
   };
   const effectPass = createEffectsPass({state, $, h, call: effectCall, copy: copyEffectsPrompt,
     writer: writerService, interrupt: interruptVideo, busy: videoRunning,
-    openQuickPicker: launchQuickPicker});
+    openQuickPicker: launchQuickPicker, saveVideo, generateDepth, generateNormal});
 
   /** What Video shows: the drawn stills, an older mix's rendered video, or nothing yet. */
   function visualSource() {
@@ -778,14 +778,9 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     if (!force && dialog.contains(document.activeElement) && document.activeElement.matches("textarea, input[type=text], input[type=range], select")) return;
     const busy = videoRunning();
     const drawing = videoRunning("preview");
-    const estimatingDepth = videoRunning("depth");
-    const estimatingNormal = videoRunning("normal");
-    const dialogRunning = drawing || estimatingDepth || estimatingNormal;
+    const dialogRunning = drawing;
     const previews = video.previews || {};
     const missing = Object.keys(boot.styles).filter((name) => !previews[name]).length;
-    const depthMissing = Number(video.depth_missing || 0);
-    const normalMissing = Number(video.normal_missing || 0);
-    const normalModel = video.normal_model || boot.default_normal_model || "moge3-vitg";
     const rows = rowsOf();
     const status = dialogRunning ? state.videoRun.status : busy ? "Wait for the current planning, drawing or saving to finish." :
       "Style and frame apply when drawing, to the same shot plan; Minimum shots applies when planning.";
@@ -805,50 +800,6 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
           videoField("Image model", h("select", {disabled: busy, onchange: (event) => saveVideo({video_engine: event.target.value})},
             boot.engines.map((engine) => h("option", {value: engine.id, selected: engine.id === video.engine}, engine.label))),
             "Draws with the Image tab's settings for that model."),
-          boot.depth_models?.length ? h("div", {class: "field"},
-            h("label", {class: "label", for: "video-depth-model"}, "Depth model"),
-            h("div", {class: "depth-row"},
-              h("select", {id: "video-depth-model", disabled: busy, onchange: (event) => saveVideo({video_depth_model: event.target.value})},
-                boot.depth_models.map((item) => h("option", {value: item.id, selected: item.id === (video.depth_model || boot.default_depth_model)}, item.label))),
-              depthMissing || estimatingDepth ? h("button", {
-                type: "button",
-                class: "btn btn-small",
-                disabled: busy || !state.boot.gpu,
-                title: state.boot.gpu
-                  ? `Estimate depth for ${plural(depthMissing, "drawn shot")} missing depth for this model`
-                  : "Open Soundstage in Studio to estimate depth.",
-                onclick: () => generateDepth(),
-              }, estimatingDepth ? "Estimating depth…" : `Generate missing depth (${depthMissing})`) : null),
-            h("span", {class: "muted small"},
-              depthMissing
-                ? `${plural(depthMissing, "drawn shot")} missing depth for this model. Switching models lets you regenerate depth without redrawing.`
-                : (video.depth_model || boot.default_depth_model) === "moge3-vitg"
-                  ? (normalModel === "moge3-vitg"
-                    ? "MoGe-3 Giant estimates both depth and surface normals in a single pass."
-                    : "MoGe-3 Giant runs automatically after drawing to enhance focus, parallax, atmosphere, and lighting.")
-                  : "Depth Pro 2 runs automatically after drawing to enhance focus, parallax, atmosphere, and lighting.")) : null,
-          boot.normal_models?.length ? h("div", {class: "field"},
-            h("label", {class: "label", for: "video-normal-model"}, "Normal model"),
-            h("div", {class: "depth-row"},
-              h("select", {id: "video-normal-model", disabled: busy, onchange: (event) => saveVideo({video_normal_model: event.target.value})},
-                boot.normal_models.map((item) => h("option", {value: item.id, selected: item.id === normalModel}, item.label))),
-              normalModel !== "off" && (normalMissing || estimatingNormal) ? h("button", {
-                type: "button",
-                class: "btn btn-small",
-                disabled: busy || !state.boot.gpu,
-                title: state.boot.gpu
-                  ? `Estimate surface normals for ${plural(normalMissing, "drawn shot")} missing normals for this model`
-                  : "Open Soundstage in Studio to estimate surface normals.",
-                onclick: () => generateNormal?.(),
-              }, estimatingNormal ? "Estimating normals…" : `Generate missing normals (${normalMissing})`) : null),
-            h("span", {class: "muted small"},
-              normalModel === "off"
-                ? "Optional: when off, WebGPU derives surface normals from the depth map."
-                : normalMissing
-                  ? `${plural(normalMissing, "drawn shot")} missing surface normals. Generate once per shot without redrawing.`
-                  : (video.depth_model || boot.default_depth_model) === "moge3-vitg"
-                    ? "Shared with MoGe-3 Giant depth — both depth and surface normals are generated in one pass."
-                    : "MoGe-3 surface normals sharpen 3D relighting, reflections, rain wetness, and cast shadows.")) : null,
           h("div", {class: "field"}, h("span", {class: "label"}, "Frame"),
             h("div", {class: "seg", role: "group", "aria-label": "Frame"}, Object.entries(FRAMES).map(([id, label]) => h("button", {
               type: "button", "data-orientation": id, "aria-pressed": String(video.orientation === id), disabled: busy,

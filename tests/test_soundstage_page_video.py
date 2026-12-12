@@ -1333,7 +1333,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
                                     json={"video_depth_model": "invalid-depth"})
         self.assertEqual(refused.status_code, 400)
 
-    def test_auto_depth_after_draw_and_backfill_on_save_and_segment(self):
+    def test_depth_and_normal_are_on_demand_not_auto_generated(self):
         from PIL import Image
         from h3_ui.soundstage import effect_depth, effect_regions, effects_pass
 
@@ -1341,27 +1341,16 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.ok(self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(PLAN)}))
         self.export.deps.generation_services = lambda: self._depth_services(self.runtime.output_dir)
 
+        # Drawing stills must NOT auto-generate depth or normal maps.
         self.ok(self.client.post(f"{API}/project/video/draw", params=NAME))
         self.assertIsNone(self.wait()["error"])
-
         video = self.project()["video"]
-        shot0 = video["stills"]["shots"][0]
-        self.assertIn("depth_file", shot0)
-        self.assertIn("depth_meta", shot0)
-        self.assertEqual(shot0["depth_meta"]["depth_strength"], 0.9)
-        self.assertEqual(self.client.get(shot0["depth_url"]).status_code, 200)
-        self.assertEqual(
-            self.client.get(f"{API}/video/effect-depth", params={"name": "Night Market", "file": "../bad.png"}).status_code,
-            404,
-        )
+        self.assertEqual(video["depth_missing"], 2)
+        self.assertEqual(video["normal_missing"], 2)
+        self.assertNotIn("depth_file", video["stills"]["shots"][0])
 
-        # Remove .effect-depth sidecars and verify POST /project/video/save backfills them before render_stills.
+        # Save to Media must NOT auto-generate depth or normal maps.
         folder = visuals.stills_dir(self.mix, self.runtime.output_dir)
-        depth_dir = folder / effect_depth.DEPTH_FOLDER
-        for item in depth_dir.iterdir():
-            item.unlink()
-        self.assertIsNone(effect_depth.read_depth(folder, shot0["depth_file"].split(".", 1)[0] + ".jpg", exact=True))
-
         captured_scenes = []
 
         def fake_render_stills(audio, root, *, subtitles=0, scene=None, progress=None, **options):
@@ -1374,16 +1363,10 @@ class SoundstagePageVideoTests(unittest.TestCase):
         with patch.object(visuals, "render_stills", side_effect=fake_render_stills):
             self.ok(self.client.post(f"{API}/project/video/save", params=NAME, json={}))
             self.assertIsNone(self.wait()["error"])
-
         self.assertEqual(len(captured_scenes), 1)
-        self.assertIsNotNone(captured_scenes[0])
-        self.assertIn("depth_file", captured_scenes[0].shots[0])
-        self.assertIn("depth_meta", captured_scenes[0].shots[0])
+        self.assertNotIn("depth_file", captured_scenes[0].shots[0])
 
-        # Delete sidecars again and verify POST /project/video/effects/segment backfills depth alongside SAM.
-        for item in depth_dir.iterdir():
-            item.unlink()
-
+        # SAM segmentation must NOT auto-generate depth or normal maps.
         def fake_segment(path, labels, _services, _runtime):
             manifest = effect_regions.manifest_path(folder, path.name, labels)
             manifest.parent.mkdir(exist_ok=True)
@@ -1396,13 +1379,27 @@ class SoundstagePageVideoTests(unittest.TestCase):
         with patch.object(effect_regions, "prepare"), patch.object(effect_regions, "segment", side_effect=fake_segment):
             self.ok(self.client.post(f"{API}/project/video/effects/segment", params=NAME))
             self.assertIsNone(self.wait()["error"])
+        self.assertEqual(self.project()["video"]["depth_missing"], 2)
+
+        # Explicit on-demand generation via POST /project/video/depth generates joint MoGe-3 depth & normals.
+        self.ok(self.client.post(f"{API}/project/video/depth", params=NAME, json={}))
+        self.assertIsNone(self.wait()["error"])
 
         refreshed = self.project()["video"]
+        shot0 = refreshed["stills"]["shots"][0]
+        self.assertIn("depth_file", shot0)
+        self.assertIn("depth_meta", shot0)
+        self.assertIn("normal_file", shot0)
+        self.assertEqual(shot0["depth_meta"]["depth_strength"], 0.9)
+        self.assertEqual(self.client.get(shot0["depth_url"]).status_code, 200)
+        self.assertEqual(
+            self.client.get(f"{API}/video/effect-depth", params={"name": "Night Market", "file": "../bad.png"}).status_code,
+            404,
+        )
         rev_before = refreshed["effects_revision"]
         # Person SAM region refines subject_z and subject_uv on depth_meta and adds depth_m to prompt_input.
-        refreshed_shot0 = refreshed["stills"]["shots"][0]
-        self.assertLess(refreshed_shot0["depth_meta"]["subject_z"], 3.5)
-        self.assertEqual(refreshed_shot0["depth_meta"]["subject_uv"], [0.2, 0.55])
+        self.assertLess(shot0["depth_meta"]["subject_z"], 3.5)
+        self.assertEqual(shot0["depth_meta"]["subject_uv"], [0.2, 0.55])
 
         data, _ = self.store.soundstage_project("Night Market")
         rows = refreshed["plan"]["rows"]
@@ -1418,6 +1415,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.assertIn("depth_band", shot_input["regions"][0])
 
         # Changing depth artifact updates EffectScene revision.
+        depth_dir = folder / effect_depth.DEPTH_FOLDER
         for item in depth_dir.glob("*.depth.json"):
             payload = json.loads(item.read_text(encoding="utf-8"))
             payload["rack_start_z"] = 9.5

@@ -72,7 +72,7 @@ test("Illustrate reloads untimed project plans and returns from Characters & pla
   }
 });
 
-test("How it's drawn shows Generate missing depth beside Depth model when stills lack depth", () => {
+test("Enhance visual effects hosts Depth & Normal controls (moved out of How it's drawn)", () => {
   const oldWindow = globalThis.window, oldDocument = globalThis.document;
   globalThis.window = {};
   globalThis.document = {activeElement: null};
@@ -81,9 +81,12 @@ test("How it's drawn shows Generate missing depth beside Depth model when stills
       children: children.flat(Infinity).filter((child) => child != null && child !== false)});
     const surfaces = new Map();
     const $ = (id) => {
-      if (!surfaces.has(id)) surfaces.set(id, {children: [], open: id === "style-dialog",
+      if (!surfaces.has(id)) surfaces.set(id, {children: [], open: id === "style-dialog" || id === "effect-pass-dialog",
         contains: () => false,
+        showModal() { this.open = true; },
+        close() { this.open = false; },
         querySelector: (selector) => selector === ".style-body" ? {scrollTop: 0} : null,
+        querySelectorAll: () => [],
         setAttribute(key, value) { this[key] = value; },
         replaceChildren(...nodes) { this.children = nodes; }});
       return surfaces.get(id);
@@ -91,13 +94,17 @@ test("How it's drawn shows Generate missing depth beside Depth model when stills
     const walk = (node) => typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : [];
     const text = (node) => typeof node === "object" ? (node.children || []).map(text).join("") : String(node);
     const calls = [];
+    const saved = [];
     const state = {
       boot: {
         gpu: true,
         video: {
           engines: [{id: "qwen", label: "Qwen Image"}],
-          depth_models: [{id: "depthpro2-s", label: "Depth Pro 2 Small"}, {id: "depthpro2-l", label: "Depth Pro 2 Large"}],
-          default_depth_model: "depthpro2-s",
+          depth_models: [{id: "moge3-vitg", label: "MoGe-3 Giant"}, {id: "depthpro2-s", label: "Depth Pro 2 Small"}],
+          default_depth_model: "moge3-vitg",
+          normal_models: [{id: "off", label: "Off"}, {id: "moge3-vitg", label: "MoGe-3 Giant"}],
+          default_normal_model: "moge3-vitg",
+          enhancement_presets: {},
           styles: {}, style_groups: [], style_uses: {}, custom_style: "Custom", limits: [1, 64],
         },
       },
@@ -105,9 +112,19 @@ test("How it's drawn shows Generate missing depth beside Depth model when stills
         name: "History",
         result: {file: "mix.mp3"},
         video: {
-          engine: "qwen", depth_model: "depthpro2-s", depth_missing: 2,
+          engine: "qwen", depth_model: "moge3-vitg", normal_model: "moge3-vitg", depth_missing: 2, normal_missing: 2,
           preset: "Custom", style: "", orientation: "landscape", limit: 2, continuity: false,
-          previews: {}, plan: {rows: [], subjects: []},
+          previews: {},
+          plan: {rows: [{index: 0, shot_id: "s1", status: "drawn", beat: "A", prompt: "a", subjects: [], transition: "Cut", start: 0, end: 2},
+                        {index: 1, shot_id: "s2", status: "drawn", beat: "B", prompt: "b", subjects: [], transition: "Cut", start: 2, end: 4}],
+                 subjects: []},
+          effect_enhancement: {
+            shots: [
+              {shot_id: "s1", index: 0, image: "a.jpg", segmented: false, regions: [], effects: null, default: [], manual: false},
+              {shot_id: "s2", index: 1, image: "b.jpg", segmented: false, regions: [], effects: null, default: [], manual: false},
+            ],
+            proposal: null,
+          },
         },
       },
       screen: "illustrate",
@@ -115,11 +132,22 @@ test("How it's drawn shows Generate missing depth beside Depth model when stills
       shotPick: 0,
       shotFilter: "all",
     };
-    const video = createVideo({state, $, h, generateDepth: () => calls.push("depth")});
-    const depthButton = () => walk($("style-dialog")).find((node) => node.tag === "button" && text(node).includes("Generate missing depth"));
+    const video = createVideo({
+      state, $, h,
+      clock: (t) => String(t),
+      saveVideo: (body) => saved.push(body),
+      generateDepth: () => calls.push("depth"),
+      generateNormal: () => calls.push("normal"),
+      writerService: () => ({}),
+    });
+    const styleDepthSelect = () => walk($("style-dialog")).find((node) => node.tag === "select" && node.id === "video-depth-model");
+    const enhanceBtn = () => walk($("illustrate-main")).find((node) => node.tag === "button" && text(node) === "Enhance visual effects");
+    const depthButton = () => walk($("effect-pass-dialog")).find((node) => node.tag === "button" && text(node).includes("Generate depth & normals"));
 
     video.renderVideo();
-    assert.equal(text(depthButton()), "Generate missing depth (2)");
+    assert.equal(styleDepthSelect(), undefined);
+    enhanceBtn().onclick();
+    assert.equal(text(depthButton()), "Generate depth & normals (2)");
     assert.equal(depthButton().disabled, false);
     depthButton().onclick();
     assert.deepEqual(calls, ["depth"]);
@@ -130,6 +158,7 @@ test("How it's drawn shows Generate missing depth beside Depth model when stills
 
     state.boot.gpu = true;
     state.project.video.depth_missing = 0;
+    state.project.video.normal_missing = 0;
     video.renderVideo();
     assert.equal(depthButton(), undefined);
   } finally {

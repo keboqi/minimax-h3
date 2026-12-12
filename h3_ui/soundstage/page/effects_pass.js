@@ -273,7 +273,7 @@ function setAccentColor(set, colors, catalog) {
   return "var(--accent)";
 }
 
-export function createEffectsPass({state, $, h, call, copy, writer, interrupt, busy, openQuickPicker = null}) {
+export function createEffectsPass({state, $, h, call, copy, writer, interrupt, busy, openQuickPicker = null, saveVideo = null, generateDepth = null, generateNormal = null}) {
   let project, selected, mode, draftSets, pasted = "", includeManual = false;
   let verifyMasks = false;
   let shotDirection = "", shotPasted = "", appliedProposalId = null, beforeProposalSets = null, showBeforeProposal = false;
@@ -767,10 +767,106 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       h("div", {class: "effect-timeline"}, playBtn, slider, timeReadout));
   }
 
-  function batch() {
+  function renderGeometryStage(shots, locked) {
+    const boot = state.boot.video || {};
+    const video = state.project?.video || {};
+    const total = shots.length;
+    const depthModel = video.depth_model || boot.default_depth_model || "moge3-vitg";
+    const normalModel = video.normal_model || boot.default_normal_model || "moge3-vitg";
+    const depthMissing = Number(video.depth_missing || 0);
+    const normalEnabled = normalModel !== "off";
+    const normalMissing = normalEnabled ? Number(video.normal_missing || 0) : 0;
+    const depthReady = Math.max(0, total - depthMissing);
+    const normalReady = normalEnabled ? Math.max(0, total - normalMissing) : 0;
+    const sharedMoge = depthModel === "moge3-vitg" && normalModel === "moge3-vitg";
+    const missingJoint = sharedMoge ? Math.max(depthMissing, normalMissing) : depthMissing;
+    const missingAny = Math.max(depthMissing, normalMissing);
+    const readyCount = normalEnabled ? Math.min(depthReady, normalReady) : depthReady;
+    const pct = total > 0 ? Math.round((readyCount / total) * 100) : 0;
+    const estimatingDepth = busy("depth");
+    const estimatingNormal = busy("normal");
+    const hasGpu = Boolean(state.boot.gpu);
+    const badgeText = missingAny === 0 ? `All ${total} ready` : `${missingAny} missing`;
+    const badgeClass = missingAny === 0 ? "chip pass-chip-ok" : "chip pass-chip-warn";
+    const hint = sharedMoge
+      ? "MoGe-3 Giant computes depth and surface normals together in one pass."
+      : !normalEnabled
+        ? "Depth only — WebGPU derives surface normals from the depth map."
+        : "Runs depth estimation and MoGe-3 surface normals on missing shots.";
+    return h("section", {class: "pass-stage-card", "aria-label": "3D Geometry"},
+      h("div", {class: "pass-stage-head"},
+        h("div", {class: "pass-stage-title"},
+          h("span", {class: "pass-step-num", "aria-hidden": "true"}, "1"),
+          h("div", {class: "pass-stage-text"},
+            h("h3", {}, "3D Geometry (Depth & Normals)"),
+            h("span", {class: "muted small"}, "On-demand only — never runs automatically while drawing."))),
+        h("span", {class: badgeClass}, badgeText)),
+      h("div", {class: "pass-meter"},
+        h("div", {class: "pass-meter-meta small muted"},
+          h("span", {}, "Depth: ", h("strong", {}, `${depthReady} / ${total}`)),
+          h("span", {}, "Normals: ", h("strong", {}, normalEnabled ? `${normalReady} / ${total}` : "Off"))),
+        h("div", {class: "pass-progress", "aria-hidden": "true"},
+          h("div", {class: "pass-progress-fill", style: {width: `${pct}%`}}))),
+      boot.depth_models?.length || boot.normal_models?.length ? h("div", {class: "pass-model-grid"},
+        boot.depth_models?.length ? h("label", {class: "field"},
+          h("span", {class: "label"}, "Depth model"),
+          h("select", {
+            id: "video-depth-model",
+            disabled: locked || !saveVideo,
+            onchange: (event) => saveVideo?.({video_depth_model: event.target.value}),
+          }, boot.depth_models.map((item) => h("option", {value: item.id, selected: item.id === depthModel}, item.label)))) : null,
+        boot.normal_models?.length ? h("label", {class: "field"},
+          h("span", {class: "label"}, "Normal model"),
+          h("select", {
+            id: "video-normal-model",
+            disabled: locked || !saveVideo,
+            onchange: (event) => saveVideo?.({video_normal_model: event.target.value}),
+          }, boot.normal_models.map((item) => h("option", {value: item.id, selected: item.id === normalModel}, item.label)))) : null) : null,
+      h("div", {class: "pass-stage-foot"},
+        h("span", {class: "muted small"}, hint),
+        h("div", {class: "pass-actions"},
+          sharedMoge
+            ? (missingJoint || estimatingDepth || estimatingNormal
+              ? h("button", {
+                type: "button",
+                class: "btn btn-small btn-primary",
+                disabled: locked || !hasGpu || !generateDepth,
+                title: hasGpu
+                  ? `Estimate depth & surface normals for ${missingJoint} shot${missingJoint === 1 ? "" : "s"} with MoGe-3`
+                  : "Open Soundstage in Studio to estimate depth & normals.",
+                onclick: () => generateDepth?.(),
+              }, (estimatingDepth || estimatingNormal) ? "Estimating depth & normals…" : `Generate depth & normals (${missingJoint})`)
+              : null)
+            : [
+              (depthMissing || estimatingDepth) ? h("button", {
+                type: "button",
+                class: "btn btn-small btn-primary",
+                disabled: locked || !hasGpu || !generateDepth,
+                title: hasGpu
+                  ? `Estimate depth for ${depthMissing} shot${depthMissing === 1 ? "" : "s"}`
+                  : "Open Soundstage in Studio to estimate depth.",
+                onclick: () => generateDepth?.(),
+              }, estimatingDepth ? "Estimating depth…" : `Generate missing depth (${depthMissing})`) : null,
+              normalEnabled && (normalMissing || estimatingNormal) ? h("button", {
+                type: "button",
+                class: "btn btn-small",
+                disabled: locked || !hasGpu || !generateNormal,
+                title: hasGpu
+                  ? `Estimate surface normals for ${normalMissing} shot${normalMissing === 1 ? "" : "s"}`
+                  : "Open Soundstage in Studio to estimate surface normals.",
+                onclick: () => generateNormal?.(),
+              }, estimatingNormal ? "Estimating normals…" : `Generate missing normals (${normalMissing})`) : null,
+            ])));
+  }
+
+  function batch(externalChatOpen = false) {
     const {shots, proposal} = panel();
     const catalog = state.boot.video.enhancement_presets || {};
+    const total = shots.length;
     const segmented = shots.filter((shot) => shot.segmented).length;
+    const segMissing = Math.max(0, total - segmented);
+    const segPct = total > 0 ? Math.round((segmented / total) * 100) : 0;
+    const vlmSegmented = shots.filter((shot) => shot.segmented && shot.grounding_report?.source === "vlm").length;
     const nonVlmSegmented = shots.filter((shot) => shot.segmented && shot.grounding_report?.source !== "vlm").length;
     const eligible = shots.some((shot) => shot.regions.length && (!shot.manual || includeManual));
     const locked = busy();
@@ -782,65 +878,107 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     const previewShot = target && shots.find((shot) => shot.shot_id === target.shot_id);
     const modelName = writerModelName();
     return [
-      h("p", {class: "muted small"}, `${segmented} of ${shots.length} drawn shots segmented.`),
-      h("div", {class: "pass-actions"},
-        button(segmented ? "Segment missing shots" : "Segment shots", () => api("segment", segmentPayload()),
-          locked || segmented === shots.length || !state.boot.gpu),
-        nonVlmSegmented ? button(`Retry non-VLM (${nonVlmSegmented})`, () => api("segment", segmentPayload({only_fallback: true})),
-          locked || !state.boot.gpu) : null,
-        segmented ? button("Re-segment all", () => api("segment", segmentPayload({force: true})),
-          locked || !state.boot.gpu) : null,
-        verifyMasksToggle(locked || !state.boot.gpu)),
-      renderBatchGroundingReport(shots),
-      h("div", {class: "pass-actions"},
-        button(modelName ? `Generate with ${modelName}` : "Generate with selected LLM",
-          () => api("generate", {include_manual: includeManual, writer: selectedWriter()}), locked || !eligible),
-        button("Copy prompt", () => copy("prompt", {include_manual: includeManual}), locked || !eligible)),
-      h("label", {class: "check"}, h("input", {type: "checkbox", checked: includeManual, disabled: locked,
-        onchange: (event) => { includeManual = event.target.checked; render(true); }}), "Include manually edited shots"),
-      h("label", {class: "field"}, h("span", {class: "label"}, "Pasted effects reply"),
-        h("textarea", {rows: 3, value: pasted, disabled: locked || !eligible, oninput: (event) => {
-          pasted = event.target.value;
-          $("check-effect-reply").disabled = !pasted.trim();
-        }})),
-      h("button", {type: "button", class: "btn btn-small", id: "check-effect-reply", disabled: locked || !eligible || !pasted.trim(),
-        onclick: () => api("reply", {include_manual: includeManual, reply: pasted})}, "Preview pasted result"),
-      proposal ? h("section", {class: "pass-proposal"},
-        h("div", {class: "pass-proposal-head"},
-          h("strong", {}, `${changed.length} proposed · ${kept} kept · ${skipped} skipped`),
-          button("Apply all", () => api("apply", {id: proposal.id}), locked || !changed.length, "btn-primary")),
-        previewShot ? h("div", {class: "pass-actions"},
-          h("select", {"aria-label": "Preview shot", onchange: (event) => { selected = event.target.value; frameTime = 0; render(true); }},
-            changed.map((item) => h("option", {value: item.shot_id, selected: item === target},
-              `Shot ${shots.find((shot) => shot.shot_id === item.shot_id).index + 1}`))),
-          button(before ? "Show proposal" : "Show current", () => { before = !before; render(true); }),
-          stillOf(previewShot)?.depth_url ? h("button", {
-            type: "button",
-            class: "btn btn-small pass-seg-toggle",
-            "aria-pressed": String(previewParallax),
-            title: "Move cursor over the preview to inspect 2.5D depth parallax",
-            onclick: () => { previewParallax = !previewParallax; render(true); },
-          }, previewParallax ? "3D Look: On" : "3D Look") : null) : null,
-        previewShot ? preview(previewShot, before ? withMasks(previewShot, previewShot.effects ?? previewShot.default) : target.layers) : null,
-        h("div", {class: "pass-proposal-cards"},
-          ...items.map((item) => {
-            const shot = shots.find((entry) => entry.shot_id === item.shot_id);
-            const current = shot ? (shot.effects ?? shot.default) : [];
-            return h("div", {class: "pass-proposal-card"},
-              h("div", {class: "pass-proposal-card-head"},
-                h("strong", {}, `Shot ${shot ? shot.index + 1 : item.shot_id}`),
-                h("div", {class: "pass-actions"},
-                  h("span", {class: `chip ${item.action === "replace" ? "" : "chip-quiet"}`},
-                    item.action === "replace" ? "Proposed" : "Kept"),
-                  shot ? button("Edit shot", () => open(shot), locked) : null)),
-              h("div", {class: "pass-proposal-row"},
-                h("span", {class: "label"}, "Now"),
-                h("span", {class: "effect-summary-chips"}, ...formatLayers(shot || {regions: []}, current, catalog))),
-              item.action === "replace" ? h("div", {class: "pass-proposal-row"},
-                h("span", {class: "label"}, "Suggest"),
-                h("span", {class: "effect-summary-chips"}, ...formatLayers(shot || {regions: []}, item.layers, catalog))) : null,
-              item.reason ? h("p", {class: "muted small"}, item.reason) : null);
-          }))) : null,
+      h("div", {class: "pass-prep-grid"},
+        renderGeometryStage(shots, locked),
+        h("section", {class: "pass-stage-card", "aria-label": "Scene Segments"},
+          h("div", {class: "pass-stage-head"},
+            h("div", {class: "pass-stage-title"},
+              h("span", {class: "pass-step-num", "aria-hidden": "true"}, "2"),
+              h("div", {class: "pass-stage-text"},
+                h("h3", {}, "Scene Segments (SAM 3.1)"),
+                h("span", {class: "muted small"}, "Detect people, windows, lamps, and surfaces for masked effects."))),
+            h("span", {class: segMissing === 0 ? "chip pass-chip-ok" : "chip"}, `${segmented} / ${total} ready`)),
+          h("div", {class: "pass-meter"},
+            h("div", {class: "pass-meter-meta small muted"},
+              h("span", {}, vlmSegmented || nonVlmSegmented
+                ? ["VLM-grounded: ", h("strong", {}, String(vlmSegmented)), " · Fallback: ", h("strong", {}, String(nonVlmSegmented))]
+                : ["Segmented: ", h("strong", {}, `${segmented} of ${total} drawn shots`)]),
+              segMissing ? h("span", {}, "Missing: ", h("strong", {}, String(segMissing))) : null),
+            h("div", {class: "pass-progress", "aria-hidden": "true"},
+              h("div", {class: "pass-progress-fill", style: {width: `${segPct}%`}}))),
+          verifyMasksToggle(locked || !state.boot.gpu),
+          h("div", {class: "pass-actions pass-stage-actions"},
+            button(segmented ? `Segment missing (${segMissing})` : "Segment shots", () => api("segment", segmentPayload()),
+              locked || segmented === shots.length || !state.boot.gpu, segMissing ? "btn-primary" : ""),
+            nonVlmSegmented ? button(`Retry non-VLM (${nonVlmSegmented})`, () => api("segment", segmentPayload({only_fallback: true})),
+              locked || !state.boot.gpu) : null,
+            segmented ? button("Re-segment all", () => api("segment", segmentPayload({force: true})),
+              locked || !state.boot.gpu) : null),
+          renderBatchGroundingReport(shots))),
+      h("section", {class: "pass-stage-card", "aria-label": "AI Effects Pass"},
+        h("div", {class: "pass-stage-head"},
+          h("div", {class: "pass-stage-title"},
+            h("span", {class: "pass-step-num", "aria-hidden": "true"}, "3"),
+            h("div", {class: "pass-stage-text"},
+              h("h3", {}, "AI Effects Pass"),
+              h("span", {class: "muted small"}, "Design camera, atmosphere, and 3D lighting stacks across segmented shots."))),
+          h("div", {class: "pass-actions"},
+            h("label", {class: "check"}, h("input", {type: "checkbox", checked: includeManual, disabled: locked,
+              onchange: (event) => { includeManual = event.target.checked; render(true); }}), "Include manually edited shots"),
+            button(modelName ? `Generate with ${modelName}` : "Generate with selected LLM",
+              () => api("generate", {include_manual: includeManual, writer: selectedWriter()}), locked || !eligible, "btn-primary"))),
+        h("details", {class: "more pass-external-chat", open: externalChatOpen || Boolean(pasted.trim()) || null},
+          h("summary", {}, "Use another chat model"),
+          h("div", {class: "more-body"},
+            h("div", {class: "pass-actions"},
+              button("Copy prompt", () => copy("prompt", {include_manual: includeManual}), locked || !eligible)),
+            h("label", {class: "field"}, h("span", {class: "label"}, "Pasted effects reply"),
+              h("textarea", {rows: 3, value: pasted, disabled: locked || !eligible, oninput: (event) => {
+                pasted = event.target.value;
+                $("check-effect-reply").disabled = !pasted.trim();
+              }})),
+            h("button", {type: "button", class: "btn btn-small", id: "check-effect-reply", disabled: locked || !eligible || !pasted.trim(),
+              onclick: () => api("reply", {include_manual: includeManual, reply: pasted})}, "Preview pasted result"))),
+        proposal ? h("section", {class: "pass-proposal"},
+          h("div", {class: "pass-proposal-head"},
+            h("div", {class: "pass-proposal-summary"},
+              h("strong", {}, "Proposal review"),
+              h("span", {class: "chip"}, `${changed.length} proposed`),
+              h("span", {class: "chip chip-quiet"}, `${kept} kept · ${skipped} skipped`)),
+            button(`Apply all (${changed.length})`, () => api("apply", {id: proposal.id}), locked || !changed.length, "btn-primary")),
+          h("div", {class: "pass-proposal-split"},
+            previewShot ? h("div", {class: "pass-proposal-stage"},
+              h("div", {class: "pass-actions pass-proposal-bar"},
+                h("select", {"aria-label": "Preview shot", onchange: (event) => { selected = event.target.value; frameTime = 0; render(true); }},
+                  changed.map((item) => h("option", {value: item.shot_id, selected: item === target},
+                    `Shot ${shots.find((shot) => shot.shot_id === item.shot_id).index + 1}`))),
+                h("div", {class: "seg", role: "group", "aria-label": "Compare effects"},
+                  h("button", {type: "button", "aria-pressed": String(!before), onclick: () => { if (before) { before = false; render(true); } }}, "Proposed"),
+                  h("button", {type: "button", "aria-pressed": String(before), onclick: () => { if (!before) { before = true; render(true); } }}, "Current")),
+                stillOf(previewShot)?.depth_url ? h("button", {
+                  type: "button",
+                  class: "btn btn-small pass-seg-toggle",
+                  "aria-pressed": String(previewParallax),
+                  title: "Move cursor over the preview to inspect 2.5D depth parallax",
+                  onclick: () => { previewParallax = !previewParallax; render(true); },
+                }, previewParallax ? "3D Look: On" : "3D Look") : null),
+              preview(previewShot, before ? withMasks(previewShot, previewShot.effects ?? previewShot.default) : target.layers)) : null,
+            h("div", {class: "pass-proposal-cards"},
+              ...items.map((item) => {
+                const shot = shots.find((entry) => entry.shot_id === item.shot_id);
+                const current = shot ? (shot.effects ?? shot.default) : [];
+                const isSelected = Boolean(target && item.shot_id === target.shot_id);
+                return h("div", {class: `pass-proposal-card${isSelected ? " is-selected" : ""}`},
+                  h("div", {class: "pass-proposal-card-head"},
+                    item.action === "replace"
+                      ? h("button", {
+                        type: "button",
+                        class: "pass-proposal-pick",
+                        onclick: () => { selected = item.shot_id; frameTime = 0; render(true); },
+                      }, `Shot ${shot ? shot.index + 1 : item.shot_id}`)
+                      : h("strong", {}, `Shot ${shot ? shot.index + 1 : item.shot_id}`),
+                    h("div", {class: "pass-actions"},
+                      h("span", {class: `chip ${item.action === "replace" ? "" : "chip-quiet"}`},
+                        item.action === "replace" ? "Proposed" : "Kept"),
+                      shot ? button("Edit shot", () => open(shot), locked) : null)),
+                  h("div", {class: "pass-proposal-row"},
+                    h("span", {class: "label"}, "Now"),
+                    h("span", {class: "effect-summary-chips"}, ...formatLayers(shot || {regions: []}, current, catalog))),
+                  item.action === "replace" ? h("div", {class: "pass-proposal-row"},
+                    h("span", {class: "label"}, "Suggest"),
+                    h("span", {class: "effect-summary-chips"}, ...formatLayers(shot || {regions: []}, item.layers, catalog))) : null,
+                  item.reason ? h("p", {class: "muted small"}, item.reason) : null);
+              })))) : null),
     ];
   }
 
@@ -1461,6 +1599,14 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     const countEffects = flatLayers.length;
     const hasDepth = Boolean(stillOf(shot)?.depth_url);
     const hasNormal = Boolean(stillOf(shot)?.normal_url);
+    const boot = state.boot.video || {};
+    const video = state.project?.video || {};
+    const depthModel = video.depth_model || boot.default_depth_model || "moge3-vitg";
+    const normalModel = video.normal_model || boot.default_normal_model || "moge3-vitg";
+    const normalEnabled = normalModel !== "off";
+    const sharedMoge = depthModel === "moge3-vitg" && normalModel === "moge3-vitg";
+    const needDepth = !hasDepth;
+    const needNormal = normalEnabled && !hasNormal;
     return [
       h("div", {class: "effects-picker-body pass-edit-grid"},
         h("section", {class: "effect-preview", "aria-label": "Layer preview"},
@@ -1485,6 +1631,19 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
                 onclick: () => { showSegments = !showSegments; render(true); }},
               showSegments ? `Hide segments (${shot.regions.length})` : `Show segments (${shot.regions.length})`) : null)),
           preview(shot, withMasks(shot, previewLayers), {editableSets: draftSets, catalog}),
+          h("div", {class: "pass-maps-strip"},
+            h("div", {class: "pass-maps-pills"},
+              h("span", {class: "label"}, "3D Maps"),
+              h("span", {class: hasDepth ? "chip pass-chip-ok" : "chip pass-chip-warn"}, hasDepth ? "Depth: Ready" : "Depth: Missing"),
+              h("span", {class: !normalEnabled ? "chip chip-quiet" : hasNormal ? "chip pass-chip-ok" : "chip pass-chip-warn"},
+                !normalEnabled ? "Normals: Off" : hasNormal ? "Normals: Ready" : "Normals: Missing")),
+            canRefine && (needDepth || needNormal) ? h("div", {class: "pass-actions"},
+              sharedMoge && generateDepth
+                ? button("Generate depth & normals", () => generateDepth({image: shot.image}), locked)
+                : [
+                  needDepth && generateDepth ? button("Generate depth", () => generateDepth({image: shot.image}), locked) : null,
+                  needNormal && generateNormal ? button("Generate normals", () => generateNormal({image: shot.image}), locked) : null,
+                ]) : null),
           shot.regions.length || canRefine ? h("div", {class: "pass-segments"},
             h("div", {class: "pass-segments-head"},
               h("span", {class: "label"}, `Segments (${shot.regions.length})`),
@@ -1566,7 +1725,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     if (!force && modal.contains?.(document.activeElement) && document.activeElement.matches("textarea, input[type='text']")) return;
     const shot = panel().shots.find((item) => item.shot_id === selected);
     const run = state.videoRun;
-    const running = run?.active && ["segment_effects", "enhance_effects", "refine_effect_mask"].includes(run.kind);
+    const running = run?.active && ["segment_effects", "enhance_effects", "refine_effect_mask", "depth", "normal"].includes(run.kind);
     if (mode === "edit" && shot) {
       syncShotProposal(shot, state.boot.video.enhancement_presets);
       if (refine?.mode === "add" && refine.pendingFrom) {
@@ -1580,6 +1739,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     }
     const scroll = modal.querySelector(".style-body")?.scrollTop ?? 0;
     const chatOpen = Boolean(modal.querySelector(".pass-shot-chat")?.open);
+    const externalChatOpen = Boolean(modal.querySelector(".pass-external-chat")?.open);
     const releasePreview = () => {
       stopPlayback();
       previewInteractor?.unbind?.();
@@ -1601,8 +1761,13 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       closePresetDialog();
       modal.close();
     };
-    modal.replaceChildren(h("div", {class: "library-head"},
-      mode === "edit" && shot && (panel()?.shots?.length || 0) > 1
+    const totalShots = panel()?.shots?.length || 0;
+    const shotRow = mode === "edit" && shot ? rowOf(shot) : null;
+    const formatSpan = (row) => (row && Number.isFinite(row.start) && Number.isFinite(row.end))
+      ? `${row.start.toFixed(1)}s – ${row.end.toFixed(1)}s`
+      : "";
+    modal.replaceChildren(h("div", {class: "library-head pass-modal-head"},
+      mode === "edit" && shot && totalShots > 1
         ? button("← All shots", () => {
           if (hasDraftChanges() && typeof confirm === "function" && !confirm("Leave this shot and discard unsaved effect changes?")) return;
           stopPlayback();
@@ -1610,8 +1775,16 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
           refine = null;
           render(true);
         }, running) : null,
-      h("h2", {id: "effect-pass-title"}, mode === "edit" && shot ? `Shot ${shot.index + 1} effects` : "Enhance visual effects"),
-      dirty ? h("span", {class: "chip"}, "Unsaved") : null,
+      h("div", {class: "pass-modal-title-wrap"},
+        h("div", {class: "pass-modal-title-row"},
+          h("h2", {id: "effect-pass-title"}, mode === "edit" && shot ? `Shot ${shot.index + 1} effects` : "Enhance visual effects"),
+          mode === "edit" && shotRow && formatSpan(shotRow)
+            ? h("span", {class: "chip num"}, formatSpan(shotRow))
+            : (mode !== "edit" ? h("span", {class: "chip num"}, `${totalShots} drawn ${totalShots === 1 ? "shot" : "shots"}`) : null),
+          dirty ? h("span", {class: "chip pass-chip-warn"}, "Unsaved") : null),
+        mode !== "edit"
+          ? h("span", {class: "muted small"}, "Prepare 3D geometry and scene segments on demand, then generate or review layered effects.")
+          : null),
       h("span", {class: "spacer"}),
       mode === "edit" && shot && openQuickPicker && !running
         ? button("Quick presets…", () => {
@@ -1626,7 +1799,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       button("Close", closeDialog)),
     h("div", {class: "style-body pass-body"},
       running ? h("p", {role: "status"}, run.status) : null,
-      ...(mode === "edit" && shot ? edit(shot, chatOpen) : batch())));
+      ...(mode === "edit" && shot ? edit(shot, chatOpen) : batch(externalChatOpen))));
     modal.oncancel = (event) => {
       event.preventDefault();
       closeDialog();

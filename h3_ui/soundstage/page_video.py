@@ -639,7 +639,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
     def has_gpu() -> bool:
         return bool(gpu and not is_cpu_only())
 
-    def ensure_geometry_for_mix(run, owner, session, audio, depth_model, normal_model=None):
+    def ensure_geometry_for_mix(run, owner, session, audio, depth_model, normal_model=None, *, target_images=None):
         if not has_gpu() or run.stop_requested:
             return 0, 0
         get_services = getattr(export.deps, "generation_services", None)
@@ -652,6 +652,9 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             return 0, 0
         folder = visuals.stills_dir(audio, runtime.output_dir)
         images = [item["image"] for item in record["shots"] if item.get("image")]
+        if target_images is not None:
+            wanted = set(target_images)
+            images = [img for img in images if img in wanted]
         missing_depth = effect_depth.missing_stills(folder, images, depth_model) if depth_model is not None else []
         missing_normal = (
             effect_normal.missing_stills(folder, images, normal_model)
@@ -710,12 +713,12 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             run.status = previous_status
         return depth_count, normal_count
 
-    def ensure_depth_for_mix(run, owner, session, audio, depth_model):
-        depth_count, _ = ensure_geometry_for_mix(run, owner, session, audio, depth_model, None)
+    def ensure_depth_for_mix(run, owner, session, audio, depth_model, *, target_images=None):
+        depth_count, _ = ensure_geometry_for_mix(run, owner, session, audio, depth_model, None, target_images=target_images)
         return depth_count
 
-    def ensure_normal_for_mix(run, owner, session, audio, normal_model):
-        _, normal_count = ensure_geometry_for_mix(run, owner, session, audio, None, normal_model)
+    def ensure_normal_for_mix(run, owner, session, audio, normal_model, *, target_images=None):
+        _, normal_count = ensure_geometry_for_mix(run, owner, session, audio, None, normal_model, target_images=target_images)
         return normal_count
 
     def produce(run, owner, name, session, body):
@@ -751,13 +754,11 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             return
         current = video_payload(name, project(name)[0], str(audio), export, store=store)
         if current["plan"]["rows"] and not any(current["plan"]["counts"].get(k) for k in ("changed", "todo")):
-            ensure_geometry_for_mix(run, owner, session, audio, settings["depth_model"], settings["normal_model"])
             return
         run.stage, run.status, run.job_id = "illustrate", "Drawing illustrations…", None
         values = [audio.name, settings["engine"], settings["style"], settings["limit"], settings["continuity"],
                   settings["orientation"], json.dumps("missing"), *export.values(owner)]
         drawing_job(export, run, owner, session, export.generate, visuals.VIDEO_INPUT_NAMES, values)
-        ensure_geometry_for_mix(run, owner, session, audio, settings["depth_model"], settings["normal_model"])
 
     runs = VideoRuns(produce, busy=busy, lock=admission_lock,
                      blocked=lambda run: blocked(run.owner, run.storyboard_id) if blocked else None,
@@ -950,9 +951,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                   settings["orientation"], json.dumps(only), *export.values(owner)]
         generate = (partial(export.generate, mix=(audio, _mix_settings))
                     if settings["engine"] in API_IMAGE_ENGINES else export.generate)
-        return start_drawing(request, owner, name, DRAW, generate, visuals.VIDEO_INPUT_NAMES, values,
-                             depth_context=(audio, settings["depth_model"]),
-                             normal_context=(audio, settings["normal_model"]))
+        return start_drawing(request, owner, name, DRAW, generate, visuals.VIDEO_INPUT_NAMES, values)
 
     @app.post(f"{api}/project/video/preview", include_in_schema=False)
     @guarded
@@ -980,8 +979,8 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
 
     @app.post(f"{api}/project/video/depth", include_in_schema=False)
     @guarded
-    def generate_depth(name: str, request: Request):
-        """Estimate missing Depth Pro 2 depth maps for the mix's drawn stills using the selected Depth model."""
+    def generate_depth(name: str, request: Request, body: dict = Body(default={})):
+        """Estimate missing depth (and joint MoGe-3 normals when selected) for drawn stills."""
         if not has_gpu():
             raise H3Error("Open Sound Stage on the GPU server to estimate depth.")
         get_services = getattr(export.deps, "generation_services", None)
@@ -990,6 +989,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         owner = owner_of(request)
         session = session_of(request)
         root = export.deps.runtime_config().output_dir
+        single_image = str(body.get("image") or "").strip() if isinstance(body, dict) else ""
         with runs.lock:
             check_available(owner, name)
             _, result, _, settings = mix_of(name)
@@ -998,12 +998,24 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                 raise H3Error("Draw the shots first: depth is estimated from the drawn images.")
             folder = visuals.stills_dir(result, root)
             images = [item["image"] for item in record["shots"] if item.get("image")]
-            missing = effect_depth.missing_stills(folder, images, settings["depth_model"])
-            if not missing:
-                return {**payload(owner, name), "message": "Every drawn shot already has depth for this model."}
+            target_images = None
+            if single_image:
+                if single_image not in images:
+                    raise H3Error("That shot image is not in the current stills.")
+                images = [single_image]
+                target_images = [single_image]
             depth_model = settings["depth_model"]
             normal_model = settings["normal_model"]
             shared_moge3 = effect_depth.is_moge3_model(depth_model) and depth_model == normal_model
+            missing_depth = effect_depth.missing_stills(folder, images, depth_model)
+            missing_normal = effect_normal.missing_stills(folder, images, normal_model) if shared_moge3 else []
+            if not missing_depth and not missing_normal:
+                msg = (
+                    "Every drawn shot already has depth & normals for this model."
+                    if shared_moge3
+                    else "Every drawn shot already has depth for this model."
+                )
+                return {**payload(owner, name), "message": msg}
             run = VideoRun(owner, name, DEPTH)
             run.status = (
                 "Estimating shot depth & normals with MoGe-3…"
@@ -1013,9 +1025,12 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
 
             def work(run):
                 if shared_moge3:
-                    count, _ = ensure_geometry_for_mix(run, owner, session, result, depth_model, normal_model)
+                    d_count, n_count = ensure_geometry_for_mix(
+                        run, owner, session, result, depth_model, normal_model, target_images=target_images
+                    )
+                    count = d_count or n_count
                 else:
-                    count = ensure_depth_for_mix(run, owner, session, result, depth_model)
+                    count = ensure_depth_for_mix(run, owner, session, result, depth_model, target_images=target_images)
                 if not count and not run.stop_requested:
                     run.status = "Every drawn shot already has depth for this model."
 
@@ -1024,7 +1039,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
 
     @app.post(f"{api}/project/video/normal", include_in_schema=False)
     @guarded
-    def generate_normal(name: str, request: Request):
+    def generate_normal(name: str, request: Request, body: dict = Body(default={})):
         """Estimate missing MoGe-3 surface normal maps for the mix's drawn stills using the selected Normal model."""
         if not has_gpu():
             raise H3Error("Open Sound Stage on the GPU server to estimate normals.")
@@ -1034,6 +1049,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         owner = owner_of(request)
         session = session_of(request)
         root = export.deps.runtime_config().output_dir
+        single_image = str(body.get("image") or "").strip() if isinstance(body, dict) else ""
         with runs.lock:
             check_available(owner, name)
             _, result, _, settings = mix_of(name)
@@ -1044,6 +1060,12 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                 raise H3Error("Draw the shots first: normals are estimated from the drawn images.")
             folder = visuals.stills_dir(result, root)
             images = [item["image"] for item in record["shots"] if item.get("image")]
+            target_images = None
+            if single_image:
+                if single_image not in images:
+                    raise H3Error("That shot image is not in the current stills.")
+                images = [single_image]
+                target_images = [single_image]
             missing = effect_normal.missing_stills(folder, images, settings["normal_model"])
             if not missing:
                 return {**payload(owner, name), "message": "Every drawn shot already has normals for this model."}
@@ -1059,9 +1081,11 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
 
             def work(run):
                 if shared_moge3:
-                    _, count = ensure_geometry_for_mix(run, owner, session, result, depth_model, normal_model)
+                    _, count = ensure_geometry_for_mix(
+                        run, owner, session, result, depth_model, normal_model, target_images=target_images
+                    )
                 else:
-                    count = ensure_normal_for_mix(run, owner, session, result, normal_model)
+                    count = ensure_normal_for_mix(run, owner, session, result, normal_model, target_images=target_images)
                 if not count and not run.stop_requested:
                     run.status = "Every drawn shot already has normals for this model."
 
@@ -1110,13 +1134,6 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             )
 
         def work(run):
-            current_scene = scene
-            if has_gpu() and current_scene is not None and plan is not None:
-                added_depth, added_normal = ensure_geometry_for_mix(
-                    run, owner, session, result, settings["depth_model"], settings["normal_model"]
-                )
-                if added_depth > 0 or added_normal > 0:
-                    current_scene = build_scene(plan)
             options = {}
             soundtrack = applied_music(data)
             if music_mix_id(soundtrack):
@@ -1124,7 +1141,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                     options["soundtrack"] = mixed_audio(result, soundtrack, music_clips)
                 options["music"] = soundtrack
             video = visuals.render_stills(
-                result, root, subtitles=subtitles, scene=current_scene, progress=progress,
+                result, root, subtitles=subtitles, scene=scene, progress=progress,
                 resolution=settings["export_resolution"], stopped=lambda: run.stop_requested, **options,
             )
             run.status = f"Saved {video.name} to Media."
