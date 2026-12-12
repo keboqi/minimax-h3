@@ -333,6 +333,12 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
           h("option", { value: m.id, selected: m.id === cfg.default_base_model, text: m.label }),
         ));
       }
+      if (Array.isArray(cfg?.styles) && $("vh-create-style")) {
+        const curStyle = $("vh-create-style").value || "anime";
+        $("vh-create-style").replaceChildren(...cfg.styles.map((s) =>
+          h("option", { value: s.id, selected: s.id === curStyle, text: s.label }),
+        ));
+      }
     }).catch(() => {});
 
     $("vh-filter-seg")?.addEventListener("click", (e) => {

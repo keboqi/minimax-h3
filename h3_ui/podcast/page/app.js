@@ -5235,6 +5235,12 @@
           h("option", { value: m.id, selected: m.id === cfg.default_base_model, text: m.label }),
         ));
       }
+      if (Array.isArray(cfg?.styles) && $("av-create-style")) {
+        const curStyle = $("av-create-style").value || "anime";
+        $("av-create-style").replaceChildren(...cfg.styles.map((s) =>
+          h("option", { value: s.id, selected: s.id === curStyle, text: s.label }),
+        ));
+      }
     }).catch(() => {});
 
     const musicModelSel = $("music-gen-model");

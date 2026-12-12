@@ -70,36 +70,56 @@ AVATAR_STYLES: dict[str, dict[str, Any]] = {
         "width": 1024,
         "height": 1536,
         "i2i_lead": (
-            "Transform the person in the attached reference image into a 100% 2D Japanese anime VTuber / Live2D character illustration "
-            "(completely stylized 2D hand-drawn anime art—NOT a photograph, NO realistic human skin texture, NO 3D render)."
+            "Redraw the exact subject in the attached reference image as a 2D Japanese anime VTuber / Live2D character illustration "
+            "(completely stylized 2D hand-drawn anime art—NOT a photograph). "
+            "Strictly preserve the subject's exact species and character type (if it is an ape, animal, creature, robot, or mascot, keep it that exact species with its fur, snout/muzzle, and ears—NEVER turn a non-human character into a human)."
         ),
         "style_prompt": (
-            "Polished modern Japanese 2D anime Live2D bust illustration: crisp thin dark anime line art, large stylized glossy anime eyes "
-            "with gradient irises and bright white catchlights, small simplified anime nose and mouth, cel-and-soft-shaded anime hair strands "
-            "with bright highlights, smooth anime skin with gentle rosy cheek blush, soft even studio lighting."
+            "Polished modern Japanese 2D anime Live2D bust illustration: crisp thin dark anime line art, large expressive glossy anime eyes "
+            "with gradient irises and bright white catchlights, cel-and-soft-shaded hair/fur strands with clean highlights, soft even studio lighting."
         ),
         "framing_prompt": (
-            "Vertical 2:3 half-body anime portrait from above the top of the head down to the waist, head occupying the upper ~40% of the frame, "
-            "clean anime proportions with generous green margin above the hair/hat."
+            "Vertical 2:3 half-body portrait from above the top of the head down to the chest/waist, head occupying the upper ~40% of the frame, "
+            "generous solid green margin above the head/hair/hat."
         ),
     },
     "chibi": {
-        "label": "Chibi (1024×1536)",
+        "label": "Chibi · Cute Q-Version (1024×1536)",
         "profile_id": "chibi",
         "width": 1024,
         "height": 1536,
         "i2i_lead": (
-            "Transform the person in the attached reference image into a super-deformed 2D Japanese Q-version CHIBI anime character illustration "
-            "(100% cute 2D cartoon chibi drawing—NOT a photograph, NO realistic human proportions, NO realistic face, NO 3D render)."
+            "Redraw the exact subject in the attached reference image as a super-deformed 2D Japanese Q-version CHIBI character illustration "
+            "(100% cute 2D cartoon chibi drawing—NOT a photograph). "
+            "Strictly preserve the subject's exact species and character type (if it is an ape, animal, creature, robot, or mascot, keep it that exact cute chibi species with its fur, snout/muzzle, and ears—NEVER turn a non-human character into a human)."
         ),
         "style_prompt": (
-            "Classic 2D Japanese chibi / Nendoroid-style anime illustration: huge oversized cute round chibi head, giant sparkling round anime eyes, "
-            "tiny simplified nose and cute small mouth, tiny petite chibi shoulders and upper torso (2-head-tall chibi proportions), "
-            "clean dark anime outlines, vibrant cel-and-soft shading."
+            "Classic 2D Japanese chibi / Nendoroid-style illustration: huge oversized cute round chibi head, giant sparkling round eyes, "
+            "tiny simplified nose/snout and small mouth, tiny petite chibi shoulders and upper torso (2-head-tall chibi proportions), "
+            "clean dark outlines, vibrant cel-and-soft shading."
         ),
         "framing_prompt": (
             "Vertical 2:3 cute chibi character portrait: oversized chibi head occupying the upper ~55% of the frame, tiny chibi upper body below, "
-            "generous green margin above the top of the head/hair/hat."
+            "generous solid green margin above the top of the head/hair/hat."
+        ),
+    },
+    "mascot": {
+        "label": "Cartoon Mascot / Street Art (1024×1024)",
+        "profile_id": "mascot",
+        "width": 1024,
+        "height": 1024,
+        "i2i_lead": (
+            "Redraw the exact subject in the attached reference image as a bold 2D Western cartoon / streetwear mascot bust illustration "
+            "(crisp inked cartoon art—NOT a photograph). "
+            "Strictly preserve the subject's exact species and character identity (ape, animal, creature, robot, or human—keep its exact fur, muzzle/snout, ears, accessories, hat, glasses, and outfit intact; NEVER humanize an animal or mascot)."
+        ),
+        "style_prompt": (
+            "Bold 2D cartoon mascot / vinyl-sticker illustration: confident clean dark ink outlines, crisp cel shading with vibrant saturated colours, "
+            "expressive cartoon eyes with clear white sclera, clean graphic shapes, studio-even lighting."
+        ),
+        "framing_prompt": (
+            "Square 1:1 head-and-shoulders mascot bust portrait, head taking about 50% of the image height, cut cleanly below the shoulders, "
+            "generous solid green margin above the head/hat."
         ),
     },
     "flat": {
@@ -108,16 +128,89 @@ AVATAR_STYLES: dict[str, dict[str, Any]] = {
         "width": 1024,
         "height": 1024,
         "i2i_lead": (
-            "Transform the person in the attached reference image into a 100% flat 2D cartoon vector character illustration "
-            "(completely stylized flat vector art—NOT a photograph, NO realistic shading or photo textures)."
+            "Redraw the exact subject in the attached reference image as a 100% flat 2D cartoon vector character illustration "
+            "(completely stylized flat vector art—NOT a photograph, NO realistic shading). "
+            "Strictly preserve the subject's exact species (ape, animal, mascot, robot, or human—NEVER turn a non-human character into a human)."
         ),
         "style_prompt": (
             "Clean flat 2D vector cartoon illustration, thick even dark outlines, flat solid colour blocks with at most one cel shadow shade per colour, "
             "simplified expressive cartoon eyes and features, limited crisp palette."
         ),
         "framing_prompt": (
-            "Square 1:1 head-and-shoulders cartoon bust portrait, face taking about 45% of the image height, cut cleanly below the shoulders, "
-            "generous green margin above the hair/hat."
+            "Square 1:1 head-and-shoulders cartoon bust portrait, head taking about 45% of the image height, cut cleanly below the shoulders, "
+            "generous solid green margin above the head/hair/hat."
+        ),
+    },
+    "cartoon3d": {
+        "label": "3D Vinyl Toy / Animated Film (1024×1536)",
+        "profile_id": "anime_half",
+        "width": 1024,
+        "height": 1536,
+        "i2i_lead": (
+            "Redraw the exact subject in the attached reference image as a stylized 3D designer vinyl toy / modern animated film character bust. "
+            "Strictly preserve the subject's exact species and character identity (ape, animal, mascot, robot, or human—keep fur, snout, ears, hat, and outfit intact; NEVER turn an animal or mascot into a human)."
+        ),
+        "style_prompt": (
+            "Polished stylized 3D animated-film / vinyl-figurine character portrait: smooth matte-satin sculpted surfaces, clean silhouette, "
+            "large glossy expressive eyes with crisp white sclera and bright catchlights, soft rimless studio lighting."
+        ),
+        "framing_prompt": (
+            "Vertical 2:3 half-body portrait from above the top of the head down to the chest/waist, head occupying the upper ~42% of the frame, "
+            "generous solid green margin above the head/hat."
+        ),
+    },
+    "comic": {
+        "label": "Graphic Novel / Cel Comic (1024×1536)",
+        "profile_id": "anime_half",
+        "width": 1024,
+        "height": 1536,
+        "i2i_lead": (
+            "Redraw the exact subject in the attached reference image as a bold inked graphic-novel / comic-book character illustration. "
+            "Strictly preserve the subject's exact species and traits (ape, animal, mascot, robot, or human—NEVER turn a non-human character into a human)."
+        ),
+        "style_prompt": (
+            "Modern graphic-novel / cel-shaded comic illustration: sharp variable-weight black ink linework, crisp two-tone cel shadows, "
+            "vivid balanced colour palette, expressive eyes with clear white sclera, clean studio lighting."
+        ),
+        "framing_prompt": (
+            "Vertical 2:3 half-body portrait from above the top of the head down to the chest, head occupying the upper ~42% of the frame, "
+            "generous solid green margin above the head/hat."
+        ),
+    },
+    "painterly": {
+        "label": "Soft Painterly / Storybook (1024×1536)",
+        "profile_id": "painterly",
+        "width": 1024,
+        "height": 1536,
+        "i2i_lead": (
+            "Redraw the exact subject in the attached reference image as a warm digital-painted storybook / concept-art character portrait. "
+            "Strictly preserve the subject's exact species and character type (ape, animal, mascot, robot, or human—NEVER turn an animal or mascot into a human)."
+        ),
+        "style_prompt": (
+            "Warm stylized digital storybook painting: soft painterly brushwork with clean readable edges, gentle colour gradients, "
+            "expressive luminous eyes with visible white sclera, cohesive inviting studio lighting."
+        ),
+        "framing_prompt": (
+            "Vertical 2:3 half-body portrait from above the top of the head down to the chest, head occupying the upper ~42% of the frame, "
+            "generous solid green margin above the head/hat."
+        ),
+    },
+    "pixel": {
+        "label": "Retro Pixel Art (1024×1024)",
+        "profile_id": "flat_half",
+        "width": 1024,
+        "height": 1024,
+        "i2i_lead": (
+            "Redraw the exact subject in the attached reference image as a crisp 2D retro pixel-art character portrait. "
+            "Strictly preserve the subject's exact species and character traits (ape, animal, mascot, robot, or human—NEVER turn an animal or mascot into a human)."
+        ),
+        "style_prompt": (
+            "Crisp high-bit 16-bit/32-bit retro pixel-art bust illustration: clean deliberate pixel clusters, crisp dark pixel outlines, "
+            "expressive pixel eyes with clear white sclera, vibrant limited palette, zero blur or anti-aliasing haze."
+        ),
+        "framing_prompt": (
+            "Square 1:1 head-and-shoulders pixel-art portrait, head taking about 48% of the image height, cut cleanly below the shoulders, "
+            "generous solid green margin above the head/hat."
         ),
     },
 }
@@ -153,11 +246,11 @@ PARTMAP_PROMPT = (
 )
 
 BALD_PROMPT = (
-    "Edit the attached character image to remove ALL hair completely so the character has a smooth bare bald head. "
-    "Keep the face, eyes, eyebrows, nose, closed mouth, clothing, pose, lighting, and solid #00B140 green background pixel-identical. "
-    "Draw the bare scalp in the exact same skin colour and soft shading as the face, with a natural round skull outline continuing from the temples. "
-    "Cleanly complete the ears, neck, and shoulders/collar where hair used to cover them, and fill everywhere hair stuck out beyond the head with the exact same flat #00B140 green background. "
-    "No hair strands, no stubble, no hat."
+    "Edit the attached character image to remove ALL head hair and bangs (and any hat) so the top of the head is smooth and bare. "
+    "Keep the face, eyes, eyebrows, nose/snout, closed mouth, species/fur, clothing, pose, lighting, and solid #00B140 green background pixel-identical. "
+    "Draw the bare top of the head in the exact same skin or fur colour and shading as the face, with a natural round skull outline continuing from the temples. "
+    "Cleanly complete the ears, neck, and shoulders/collar where long hair used to cover them, and fill everywhere hair stuck out beyond the head with the exact same flat #00B140 green background. "
+    "No head hair strands, no stubble, no hat."
 )
 
 LIDS_PROMPT = (
@@ -235,7 +328,7 @@ def build_base_portrait_prompt(
     if has_reference:
         parts.append(st["i2i_lead"])
         parts.append(
-            "Translate their recognizable hairstyle, hair colour, eye colour, outfit, headwear, and vibe completely into 2D drawn art."
+            "Preserve the reference subject's exact species, recognizable features, fur/skin colour, hairstyle, eye colour, headwear, accessories, outfit, and vibe in the target art style."
         )
     parts.append(st["style_prompt"])
     parts.append(st["framing_prompt"])

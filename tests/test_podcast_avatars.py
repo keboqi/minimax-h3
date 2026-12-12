@@ -323,7 +323,7 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
             return
         if "segmentation map" in req.prompt:
             yield _upd([str(paths["partmap"])], "done")
-        elif "bare bald head" in req.prompt:
+        elif "smooth and bare" in req.prompt:
             yield _upd([str(paths["bald"])], "done")
         elif "blink" in req.prompt:
             yield _upd([str(paths["lids"])], "done")
@@ -408,7 +408,7 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
         if "segmentation map" in req.prompt:
             assert req.edit_size == "Match first image size"
             yield GenerationUpdate([str(paths["partmap"])], "done")
-        elif "bare bald head" in req.prompt:
+        elif "smooth and bare" in req.prompt:
             yield GenerationUpdate([str(paths["bald"])], "done")
         elif "blink" in req.prompt:
             yield GenerationUpdate([str(paths["lids"])], "done")
