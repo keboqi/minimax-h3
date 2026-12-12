@@ -764,6 +764,40 @@ def _dilate_mask(mask_bool: np.ndarray, size: int = 5) -> np.ndarray:
     return np.asarray(im.filter(ImageFilter.MaxFilter(size=size)), dtype=np.uint8) > 127
 
 
+def _largest_component(mask_bool: np.ndarray) -> np.ndarray:
+    """Keep only the largest connected component of a binary mask (filters stray partmap noise)."""
+    if not np.any(mask_bool):
+        return mask_bool
+    try:
+        from scipy import ndimage
+
+        labeled, count = ndimage.label(mask_bool)
+        if count <= 1:
+            return mask_bool
+        sizes = np.bincount(labeled.ravel())
+        sizes[0] = 0
+        best = int(np.argmax(sizes))
+        return labeled == best
+    except Exception:
+        return mask_bool
+
+
+def _inpaint_skin_region(rgb: np.ndarray, hole_mask: np.ndarray, skin_mask: np.ndarray) -> np.ndarray:
+    """Fill `hole_mask` (e.g. eyes or mouth on face.png) with smooth local skin sampled from its border ring."""
+    if not np.any(hole_mask):
+        return rgb
+    ring = _dilate_mask(hole_mask, size=15) & (~hole_mask) & skin_mask
+    if not np.any(ring):
+        ring = skin_mask & (~hole_mask)
+    if not np.any(ring):
+        return rgb
+    skin_col = np.median(rgb[ring], axis=0).astype(np.float32)
+    blend = _feather_mask(_dilate_mask(hole_mask, size=5), radius=3).astype(np.float32) / 255.0
+    out = rgb.astype(np.float32)
+    out = out * (1.0 - blend[:, :, None]) + skin_col[None, None, :] * blend[:, :, None]
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 def slice_and_pack_bcpuppet(
     *,
     name: str,
@@ -809,10 +843,11 @@ def slice_and_pack_bcpuppet(
     eyes_all_m = sclera_m | iris_m | lashes_m
     mouth_m = parts["mouth"]
 
-    # Head & anchor geometry (compute neck_y first so headwear above neck_y attaches to the head, not body!)
-    head_union = face_skin_m | eyes_all_m | brows_m | mouth_m | front_hair_m
+    # Head & anchor geometry (filter stray single-pixel noise so anchors stay tight & accurate!)
+    face_core_m = _largest_component(face_skin_m | eyes_all_m | mouth_m)
+    head_union = face_core_m | brows_m | front_hair_m
     head_box = _bbox_of(head_union, pad=0) or (int(cw * 0.25), int(ch * 0.1), int(cw * 0.5), int(ch * 0.4))
-    face_box = _bbox_of(face_skin_m | eyes_all_m | mouth_m, pad=4) or head_box
+    face_box = _bbox_of(face_core_m, pad=4) or head_box
     hx, hy, hw, hh = face_box
     head_cx = hx + hw * 0.5
     head_cy = hy + hh * 0.48
@@ -870,8 +905,9 @@ def slice_and_pack_bcpuppet(
         bh_a = np.minimum(fg_alpha, _feather_mask(back_hair_m, 1))
         _add_layer("back_hair", "textures/back_hair.png", base_rgb, bh_a, bh_box, group="hair_back", depth=-0.35)
 
-    # 2. Body (below neck_y, using bald_rgb where hair used to cover shoulders/collar)
-    body_region = body_m | ((bald_alpha > 20) & (yy >= int(neck_y - 12)) & (~face_skin_m))
+    # 2. Body (overlap behind lower neck so head nods/tilts never open a gap between chin and collar)
+    neck_overlap = max(24, int(head_ry * 0.18))
+    body_region = body_m | ((bald_alpha > 20) & (yy >= int(neck_y - neck_overlap)) & (~face_skin_m))
     body_box = _bbox_of(body_region, pad=4)
     if body_box:
         body_rgb_comp = np.where(hair_all_m[:, :, None], bald_rgb, base_rgb)
@@ -879,17 +915,23 @@ def slice_and_pack_bcpuppet(
         body_a = np.minimum(body_a, _feather_mask(body_region, 1))
         _add_layer("body", "textures/body.png", body_rgb_comp, body_a, body_box, group="body", depth=0.0)
 
-    # 3. Face (skin + ears + bald scalp under hair above neck_y)
+    # 3. Face (skin + ears + bald scalp under hair above neck_y, with eyes & mouth inpainted to clean skin
+    #    just like real BaoCut `.bcpuppet` so blinks and mouth swaps sit cleanly on skin with zero double-render!)
     scalp_region = (bald_alpha > 20) & (yy < int(neck_y + 8)) & (~body_m)
     face_full_m = face_skin_m | eyes_all_m | mouth_m | scalp_region
     face_box_full = _bbox_of(face_full_m, pad=4) or face_box
     face_rgb_comp = np.where((hair_all_m | brows_m)[:, :, None], bald_rgb, base_rgb)
+    # Clean skin under eyes and mouth on face.png
+    xx = np.arange(cw)[None, :]
+    for _side_mask in (xx < head_cx, xx >= head_cx):
+        face_rgb_comp = _inpaint_skin_region(face_rgb_comp, eyes_all_m & _side_mask, face_skin_m)
+    clean_mouth_skin_ref = _inpaint_skin_region(face_rgb_comp, mouth_m, face_skin_m)
+    face_rgb_comp = clean_mouth_skin_ref
     face_a = np.where(hair_all_m, bald_alpha, fg_alpha)
     face_a = np.minimum(face_a, _feather_mask(face_full_m, 1))
     _add_layer("face", "textures/face.png", face_rgb_comp, face_a, face_box_full, group="head", depth=0.0)
 
     # 4. Left & Right Eyes (split by head_cx)
-    xx = np.arange(cw)[None, :]
     for side, side_mask in (("L", xx < head_cx), ("R", xx >= head_cx)):
         e_m = eyes_all_m & side_mask
         e_box = _bbox_of(e_m, pad=6)
@@ -951,54 +993,63 @@ def slice_and_pack_bcpuppet(
             )
 
     # 5. Mouth frames (closed + half + open + round + wide)
-    # Build the mouth crop box from the UNION of partmap mouth AND the actual changed pixels across all
-    # generated mouth visemes (clamped to the lower face) so wider/taller visemes are never clipped.
+    # Match real BaoCut `.bcpuppet` spec: tight mouth bounding box around the mouth anchor ONLY
+    # (never expanding onto cheeks/chin), and per-viseme mouth-only transparent cutouts over clean face.png skin.
     viseme_order = ["closed", "half", "open", "round", "wide"]
     loaded_mouths: dict[str, np.ndarray] = {"closed": base_rgb}
     for vname in viseme_order[1:]:
         if vname in mouth_paths and Path(mouth_paths[vname]).is_file():
             loaded_mouths[vname] = _load_aligned(mouth_paths[vname])
 
-    m_seed_m = mouth_m.copy()
+    m_seed_m = _largest_component(mouth_m & face_core_m)
     if not np.any(m_seed_m):
         m_seed_m = np.zeros((ch, cw), dtype=bool)
-        m_seed_m[int(head_cy + head_ry * 0.45) : int(head_cy + head_ry * 0.72), int(head_cx - head_rx * 0.25) : int(head_cx + head_rx * 0.25)] = True
+        m_seed_m[int(head_cy + head_ry * 0.45) : int(head_cy + head_ry * 0.68), int(head_cx - head_rx * 0.20) : int(head_cx + head_rx * 0.20)] = True
 
-    lower_face_gate = (
+    seed_box = _bbox_of(m_seed_m, pad=0)
+    m_cx = (seed_box[0] + seed_box[2] * 0.5) if seed_box else head_cx
+    m_cy = (seed_box[1] + seed_box[3] * 0.5) if seed_box else (head_cy + head_ry * 0.56)
+
+    # Tight anatomical mouth gate: prevents stray cheek/chin shading differences from blowing up the mouth box.
+    mouth_gate = (
         (face_skin_m | mouth_m)
         & (~eyes_all_m)
         & (~hair_all_m)
-        & (yy >= int(head_cy + head_ry * 0.12))
-        & (yy <= int(hy + hh + 6))
+        & (np.abs(xx - m_cx) <= max(44.0, head_rx * 0.42))
+        & (yy >= int(m_cy - max(18.0, head_ry * 0.14)))
+        & (yy <= int(min(neck_y - 4.0, m_cy + max(28.0, head_ry * 0.24))))
     )
-    m_union_m = m_seed_m.copy()
+    skin_ref_f = clean_mouth_skin_ref.astype(np.float32)
     base_f = base_rgb.astype(np.float32)
+    m_union_m = m_seed_m.copy()
+    per_viseme_masks: dict[str, np.ndarray] = {}
     for vname, m_rgb in loaded_mouths.items():
+        m_f = m_rgb.astype(np.float32)
+        # Pixels that are visibly mouth (differ from clean inpainted skin OR differ from base closed mouth)
+        diff_skin = np.sqrt(np.mean((m_f - skin_ref_f) ** 2, axis=2))
+        diff_base = np.mean(np.abs(m_f - base_f), axis=2) if vname != "closed" else np.zeros((ch, cw), dtype=np.float32)
+        vm = ((diff_skin > 18.0) | (diff_base > 18.0)) & mouth_gate
         if vname == "closed":
-            continue
-        diff = np.mean(np.abs(m_rgb.astype(np.float32) - base_f), axis=2)
-        m_union_m = m_union_m | ((diff > 14.0) & lower_face_gate)
+            vm = vm | m_seed_m
+        per_viseme_masks[vname] = vm
+        m_union_m = m_union_m | vm
 
-    m_box_base = _bbox_of(m_union_m, pad=max(16, int(head_rx * 0.12)))
+    m_box_base = _bbox_of(m_union_m, pad=8)
     if m_box_base:
         mx, my, mw, mh = m_box_base
-        # Soft elliptical feather alpha (clamped to face skin so mouth never bleeds outside chin outline)
-        gy, gx = np.ogrid[:mh, :mw]
-        cy_m, cx_m = mh * 0.5, mw * 0.5
-        ell = ((gx - cx_m) / max(1.0, mw * 0.49)) ** 2 + ((gy - cy_m) / max(1.0, mh * 0.49)) ** 2
-        m_alpha_patch = (np.clip((1.0 - ell) / 0.28, 0.0, 1.0) * 255.0).astype(np.uint8)
-        m_alpha_full = np.zeros((ch, cw), dtype=np.uint8)
-        m_alpha_full[my : my + mh, mx : mx + mw] = m_alpha_patch
-        m_alpha_full = np.minimum(m_alpha_full, fg_alpha)
-
         frame_files: list[str] = []
         viseme_names: list[str] = []
         for vname in viseme_order:
             src_rgb = loaded_mouths.get(vname)
             if src_rgb is None:
                 continue
+            vm = per_viseme_masks.get(vname)
+            if vm is None or not np.any(vm):
+                vm = m_seed_m
+            # Mouth-only transparent alpha cutout (just the lips/interior, transparent surrounding skin!)
+            v_alpha = np.minimum(_feather_mask(_dilate_mask(vm, size=3), radius=1), fg_alpha)
             fname = f"textures/mouth_{vname}.png"
-            textures[fname] = _crop_rgba_png(src_rgb, m_alpha_full, m_box_base)
+            textures[fname] = _crop_rgba_png(src_rgb, v_alpha, m_box_base)
             frame_files.append(fname)
             viseme_names.append(vname)
         if frame_files:

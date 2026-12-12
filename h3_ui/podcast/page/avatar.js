@@ -451,6 +451,8 @@ window.H3PodcastAvatar = (() => {
       this.ctx = canvas.getContext("2d");
       this.eyeScratch = document.createElement("canvas");
       this.eyeScratchCtx = this.eyeScratch.getContext("2d");
+      this.irisScratch = document.createElement("canvas");
+      this.irisScratchCtx = this.irisScratch.getContext("2d");
       this.puppet = null;
       this.flipX = false;
       this.scale = 1.0;
@@ -504,9 +506,9 @@ window.H3PodcastAvatar = (() => {
       sctx.globalCompositeOperation = "source-over";
       sctx.drawImage(eyeImg, 0, 0, bw, bh);
 
-      // Clip iris + shine inside eye opening mask (or eye alpha)
+      // Clip iris + shine strictly inside `eye_*_mask.png` (sclera opening) when present, else eye alpha
       if (irisLayer || shineLayer) {
-        const drawPupilPart = (part, scaleRange = 1.0) => {
+        const drawPupilPart = (targetCtx, part, scaleRange = 1.0) => {
           if (!part) return;
           const img = textures.get(part.texture);
           if (!img) return;
@@ -514,21 +516,27 @@ window.H3PodcastAvatar = (() => {
           const ry = Array.isArray(part.range) ? Number(part.range[1] || 9) : 9;
           const dx = eyeBallX * rx * scaleRange;
           const dy = -eyeBallY * ry * scaleRange;
-          sctx.drawImage(img, part.x - eyeLayer.x + dx, part.y - eyeLayer.y + dy, part.w, part.h);
+          targetCtx.drawImage(img, part.x - eyeLayer.x + dx, part.y - eyeLayer.y + dy, part.w, part.h);
         };
         if (maskImg) {
-          // Composite iris/shine into a temp clipped pass using destination-in? Simpler: draw onto eye using source-atop
-          // when mask is white-on-transparent; for BaoCut eye_*_mask.png, white pixels define the sclera opening.
-          sctx.save();
-          sctx.globalCompositeOperation = "source-atop";
-          drawPupilPart(irisLayer, 1.0);
-          drawPupilPart(shineLayer, 1.12);
-          sctx.restore();
+          if (this.irisScratch.width !== bw || this.irisScratch.height !== bh) {
+            this.irisScratch.width = bw;
+            this.irisScratch.height = bh;
+          }
+          const ictx = this.irisScratchCtx;
+          ictx.clearRect(0, 0, bw, bh);
+          ictx.globalCompositeOperation = "source-over";
+          drawPupilPart(ictx, irisLayer, 1.0);
+          drawPupilPart(ictx, shineLayer, 1.12);
+          ictx.globalCompositeOperation = "destination-in";
+          ictx.drawImage(maskImg, 0, 0, bw, bh);
+          ictx.globalCompositeOperation = "source-over";
+          sctx.drawImage(this.irisScratch, 0, 0, bw, bh);
         } else {
           sctx.save();
           sctx.globalCompositeOperation = "source-atop";
-          drawPupilPart(irisLayer, 1.0);
-          drawPupilPart(shineLayer, 1.12);
+          drawPupilPart(sctx, irisLayer, 1.0);
+          drawPupilPart(sctx, shineLayer, 1.12);
           sctx.restore();
         }
       }
@@ -626,15 +634,13 @@ window.H3PodcastAvatar = (() => {
 
       const drawHeadTransformed = (depth, fn) => {
         ctx.save();
-        // Pivot around neck so head stays anchored to collar
+        // Pivot cleanly around neck_y without stretching/foreshortening the face
         ctx.translate(head.cx, neckY);
-        ctx.rotate(radZ * 0.85);
-        // 2.5D parallax shift by layer depth
-        const parallaxX = Math.sin(radX) * head.rx * (0.14 + depth * 0.55);
-        const parallaxY = -Math.sin(radY) * head.ry * (0.11 + depth * 0.35);
-        const foreshortenX = 1 - Math.abs(Math.sin(radX)) * 0.055;
+        ctx.rotate(radZ * 0.55);
+        // Subtle 2.5D parallax shift by layer depth
+        const parallaxX = Math.sin(radX) * head.rx * (0.04 + depth * 0.28);
+        const parallaxY = -Math.sin(radY) * head.ry * (0.04 + depth * 0.22);
         ctx.translate(parallaxX, parallaxY);
-        ctx.scale(foreshortenX, 1);
         ctx.translate(-head.cx, -neckY);
         fn();
         ctx.restore();
@@ -655,13 +661,9 @@ window.H3PodcastAvatar = (() => {
         if (group === "body") {
           const img = textures.get(layer.texture);
           if (!img) continue;
-          // Breathing expansion around chest anchor
-          const bScale = 1 + (p.breath - 0.5) * 0.016;
-          ctx.save();
-          ctx.translate(chest.cx, chest.cy);
-          ctx.scale(1 + (bScale - 1) * 0.5, bScale);
-          ctx.drawImage(img, layer.x - chest.cx, layer.y - chest.cy, layer.w, layer.h);
-          ctx.restore();
+          // Subtle breathing lift without stretching the torso
+          const breathLiftY = (p.breath - 0.5) * -3.5;
+          ctx.drawImage(img, layer.x, layer.y + breathLiftY, layer.w, layer.h);
           continue;
         }
 
@@ -716,16 +718,9 @@ window.H3PodcastAvatar = (() => {
           if (idx < 0 || idx >= frames.length) idx = 0;
           const img = textures.get(frames[idx]) || textures.get(layer.texture);
           if (!img) continue;
-          const pivX = Array.isArray(layer.pivot) ? layer.pivot[0] : (layer.x + layer.w * 0.5);
-          const pivY = Array.isArray(layer.pivot) ? layer.pivot[1] : (layer.y + layer.h * 0.5);
-          // Micro squash/stretch so transitions between discrete viseme PNGs look fluid
-          const mStretchY = 1 + (p.mouthOpen > 0.12 ? (p.mouthOpen - 0.3) * 0.16 : 0);
-          drawHeadTransformed(depth + 0.03, () => {
-            ctx.save();
-            ctx.translate(pivX, pivY);
-            ctx.scale(1, clamp(mStretchY, 0.9, 1.16));
-            ctx.drawImage(img, layer.x - pivX, layer.y - pivY, layer.w, layer.h);
-            ctx.restore();
+          // Clean discrete viseme swap at 1:1 scale (no vertical face/mouth stretching)
+          drawHeadTransformed(depth + 0.02, () => {
+            ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
           });
           continue;
         }
