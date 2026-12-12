@@ -1357,7 +1357,7 @@ def estimate_scene_samples(scene: dict[str, Any], sample_rate: int = SAMPLE_RATE
     return frames * FRAME_SAMPLES
 
 
-def _file_signature(path: Path | None) -> str:
+def file_signature(path: Path | None) -> str:
     """Return a size+mtime fingerprint for a single on-disk media file, or empty string if absent."""
     if path is None:
         return ""
@@ -1377,11 +1377,23 @@ def scene_stems_signature(project_dir: Path | None, scene: dict[str, Any]) -> st
     rel_b = str(stems.get("host_b_wav") or "").strip()
     if not rel_a or not rel_b:
         return ""
-    sig_a = _file_signature(project_dir / rel_a)
-    sig_b = _file_signature(project_dir / rel_b)
+    sig_a = file_signature(project_dir / rel_a)
+    sig_b = file_signature(project_dir / rel_b)
     if not sig_a or not sig_b:
         return ""
     return f"{sig_a}|{sig_b}"
+
+
+def mix_sources(project: dict[str, Any], project_dir: Path) -> dict[str, Any]:
+    """Ordered media inputs, independent of live mixer fader adjustments."""
+    from .music import resolve_project_music_file
+
+    music = resolve_project_music_file(project_dir, project) if (project.get("music_bus") or {}).get("enabled") else None
+    return {
+        "scenes": [[sc["scene_id"], scene_stems_signature(project_dir, sc)] for sc in project["scenes"]],
+        "sfx": [file_signature(project_dir / sc["stems"]["sfx_wav"]) for sc in project["scenes"]],
+        "music": file_signature(music),
+    }
 
 
 def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -> dict[str, Any]:
@@ -1457,14 +1469,14 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
                 "local_trigger_ms": local_trigger_ms,
                 "global_trigger_ms": global_trigger_ms,
                 "rendered": cue_file_ready,
-                "file_sig": _file_signature(cue_path) if cue_file_ready else "",
+                "file_sig": file_signature(cue_path) if cue_file_ready else "",
             }
             scene_cues.append(cue_entry)
             global_cues.append(cue_entry)
 
         rendered_stems = rendered_a and rendered_b
         stems_sig = scene_stems_signature(project_dir, scene) if rendered_stems else ""
-        sfx_sig = _file_signature(project_dir / scene["stems"]["sfx_wav"]) if (rendered_sfx and project_dir) else ""
+        sfx_sig = file_signature(project_dir / scene["stems"]["sfx_wav"]) if (rendered_sfx and project_dir) else ""
         aligned_sig = str(scene.get("aligned_stems_sig") or "").strip()
         max_word_end_ms = max((int(w.get("end_ms") or 0) for w in sorted_words), default=0)
         stale_alignment = bool(

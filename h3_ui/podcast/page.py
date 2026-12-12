@@ -295,14 +295,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         proj = st.load(project_id)
         pdir = st.project_dir(project_id)
         tl = podcast_schema.compute_timeline(proj, pdir)
-        export_dir = pdir / "export"
-        exports = {
-            "track_1_host_a": (export_dir / "track_1_host_a.wav").is_file(),
-            "track_2_host_b": (export_dir / "track_2_host_b.wav").is_file(),
-            "track_3_sfx": (export_dir / "track_3_sfx.wav").is_file(),
-            "track_4_music": (export_dir / "track_4_music.wav").is_file(),
-            "podcast_master_stereo": (export_dir / "podcast_master_stereo.wav").is_file(),
-        }
+        current = post.mix_is_current(proj, pdir)
+        exports = {path.stem: current and path.is_file() for path, _ in _mix_targets(pdir)}
         active = runs.active(owner, project_id)
         rt = services.runtime()
         return {
@@ -312,7 +306,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "sfx_resolved": sfx_policy.resolve_sfx_settings(proj),
             "exports": exports,
             "music_ready": podcast_music.resolve_project_music_file(pdir, proj) is not None,
-            "mix_stamp": _mix_export_stamp(pdir),
+            "mix_stamp": _mix_export_stamp(pdir) if current else "",
             "vram": haru_serving.vram_lifecycle_status(proj),
             "script_language": podcast_speakers.resolve_project_language(proj),
             "language_warnings": podcast_speakers.check_language_mismatches(proj, rt),
@@ -1770,6 +1764,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                     download_stem="background_music" if download else None,
                 )
             if kind in export_map:
+                if not post.mix_is_current(proj, pdir):
+                    raise HTTPException(status_code=404, detail="Build the current episode mix first.")
                 src_path, br, dl_stem = export_map[kind]
                 version = request.query_params.get("v")
                 versioned = bool(version and not download and version == _mix_export_stamp(pdir))
@@ -1851,7 +1847,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 "mix": (pdir / "export" / "podcast_master_stereo.wav", "Master Mix"),
             }
             cand, label_suffix = candidates.get(track, candidates["mix"])
-            if cand.is_file():
+            if cand.is_file() and post.mix_is_current(proj, pdir):
                 audio_path = cand
         if audio_path is None or not audio_path.is_file():
             raise H3Error("Render or mix the Podcast audio track first before sending to Avatar.")

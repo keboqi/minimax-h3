@@ -93,7 +93,7 @@ function editor() {
     window: {
       addEventListener() {},
       H3PageCommon: { $: element, createClient: () => api, createToast: () => ({ toast() {}, guard: fn => fn }) },
-      H3PodcastMixer: { createMixer: () => ({}) },
+      H3PodcastMixer: { createMixer: () => ({ stop() {}, invalidateCache() {}, vol: {}, pan: {} }) },
       H3PodcastLive: { createLiveController: () => ({ bindEvents() {} }) },
     },
   });
@@ -108,8 +108,34 @@ function editor() {
   const { state, startPollingRun } = context.editor;
   state.project = structuredClone(server);
   state.savedProject = structuredClone(server);
-  return { state, server, element, startPollingRun, tick: () => tick(), finish() { run = { ...run, active: false }; } };
+  return { state, server, api, element, startPollingRun, tick: () => tick(), finish() { run = { ...run, active: false }; } };
 }
+
+test("mix saves pending edits first and retains changes made during the build", async () => {
+  const { state, element, api, server } = editor();
+  state.project.scenes[0].title = "Before build";
+  state.dirty = true;
+  api.post = async (url) => {
+    assert.match(url, /project\/mix/);
+    assert.equal(server.scenes[0].title, "Before build");
+    state.project.scenes[0].title = "During build";
+    state.dirty = true;
+    return { project: structuredClone(server) };
+  };
+  await element("btn-build-mix").click();
+  assert.equal(state.project.scenes[0].title, "During build");
+  assert.equal(state.savedProject.scenes[0].title, "Before build");
+  assert.ok(state.dirty);
+});
+
+test("replacing a deleted cue allocates a fresh WAV path", async () => {
+  const { state, element } = editor();
+  await element("btn-delete-cue").click();
+  await element("btn-add-sfx-cue").click();
+  const [cue] = state.project.scenes[0].sfx_cues;
+  assert.notEqual(cue.cue_id, "sfx_01");
+  assert.equal(cue.file, `scenes/sc_01/${cue.cue_id}.wav`);
+});
 
 test("a replacement chapter uses a new stem directory even after deleting the last chapter", () => {
   const { element, state } = editor();

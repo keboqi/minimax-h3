@@ -3506,6 +3506,19 @@ class PodcastRoadmapTests(unittest.TestCase):
             stale = self.client.get(url.replace(stamp, "old"), headers={"Range": "bytes=0-1023"})
             self.assertIn("no-cache", stale.headers["cache-control"])
 
+        # Replacing a chapter must invalidate both the UI and direct export URLs.
+        path = schema.resolve_project_file(pdir, proj["scenes"][0]["stems"]["host_a_wav"])
+        pcm.write_wav(tone_a[:sr], sr, path)
+        refreshed = self.client.get(f"/podcast/api/project?id={pid}").json()
+        self.assertFalse(any(refreshed["exports"].values()))
+        self.assertEqual(refreshed["mix_stamp"], "")
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.get(f"/podcast/api/project/audio/master?id={pid}&download=true").status_code, 404)
+        self.assertEqual(self.client.get(f"/podcast/api/project/avatar-tracks?id={pid}").status_code, 404)
+        rebuilt = self.client.post(f"/podcast/api/project/mix?id={pid}", json={}).json()
+        self.assertTrue(rebuilt["exports"]["podcast_master_stereo"])
+        self.assertNotEqual(rebuilt["mix_stamp"], stamp)
+
     def test_regenerated_scene_detected_as_needing_realignment(self) -> None:
         self.client.get("/podcast/")
         created = self.client.post("/podcast/api/projects", json={"title": "Realign Detect Test", "example": True})

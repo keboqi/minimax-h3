@@ -27,8 +27,11 @@ from .schema import (
     EXPORT_SAMPLE_RATES,
     FRAME_SAMPLES,
     SAMPLE_RATE_NATIVE,
+    atomic_write_json,
     compute_timeline,
     estimate_scene_samples,
+    file_signature,
+    mix_sources,
     path_lock,
     resolve_project_file,
     resolve_scene_index,
@@ -762,7 +765,21 @@ def _build_episode_music_track_24k(
     return np.clip(bed, -0.98, 0.98).astype(np.float32)
 
 
+def mix_is_current(project: dict[str, Any], project_dir: Path) -> bool:
+    try:
+        recorded = json.loads((project_dir / "export" / "mix_sources.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return recorded == mix_sources(project, project_dir)
+
+
 def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -> dict[str, Any]:
+    marker = project_dir / "export" / "mix_sources.json"
+    with path_lock(marker):
+        return _build_mix(project, project_dir, marker)
+
+
+def _build_mix(project: dict[str, Any], project_dir: Path, marker: Path) -> dict[str, Any]:
     """Assemble sample-locked Track 1, Track 2, Track 3, optional Track 4 Music, and Stereo Master at 32/48 kHz (0 GB VRAM)."""
     scenes = project.get("scenes") or []
     if not scenes:
@@ -776,6 +793,7 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
     chunks_b: list[np.ndarray] = []
     chunks_sfx: list[np.ndarray] = []
 
+    sources = mix_sources(project, project_dir)
     for idx, sc in enumerate(scenes):
         path_a = resolve_project_file(project_dir, sc["stems"]["host_a_wav"])
         path_b = resolve_project_file(project_dir, sc["stems"]["host_b_wav"])
@@ -794,6 +812,7 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
         sfx_path = resolve_project_file(project_dir, sc["stems"]["sfx_wav"])
         if not sfx_path.is_file():
             sfx_path = composite_scene_sfx(project, project_dir, idx)
+            sources["sfx"][idx] = file_signature(sfx_path)
         ssfx = _load_stereo_24k(sfx_path)
         if len(ssfx) < n:
             ssfx = np.pad(ssfx, ((0, n - len(ssfx)), (0, 0)))
@@ -831,6 +850,7 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
 
     export_dir = project_dir / "export"
     export_dir.mkdir(parents=True, exist_ok=True)
+    marker.unlink(missing_ok=True)
     out_t1 = pcm.write_wav(track_a, export_sr, export_dir / "track_1_host_a.wav")
     out_t2 = pcm.write_wav(track_b, export_sr, export_dir / "track_2_host_b.wav")
     out_t3 = pcm.write_wav(track_sfx, export_sr, export_dir / "track_3_sfx.wav")
@@ -860,6 +880,9 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
         stereo = stereo + _apply_stereo_pan(track_music * gain_music, float(music_bus.get("pan", 0.0)))
     mastered = pcm.master(stereo, export_sr, target_lufs=-16.0)
     out_master = pcm.write_wav(mastered, export_sr, export_dir / "podcast_master_stereo.wav")
+    if mix_sources(project, project_dir) != sources:
+        raise H3Error("Episode audio changed during mixdown. Rebuild the mix.")
+    atomic_write_json(marker, sources)
 
     result_payload: dict[str, Any] = {
         "export_sample_rate": export_sr,

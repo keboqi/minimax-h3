@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from h3_app.podcast import schema as podcast_schema
+from h3_app.podcast import post, schema as podcast_schema
 from h3_app.virtual_hosts import store as podcast_avatars
 from ..page_runs import guarded
 from ..virtual_hosts import routes
@@ -46,6 +46,8 @@ def install_avatar_routes(
             st = store()
             proj = st.load(id)
             pdir = st.project_dir(id)
+            if not post.mix_is_current(proj, pdir):
+                raise HTTPException(status_code=404, detail="Build the current episode mix first.")
             timeline = podcast_schema.compute_timeline(proj, pdir)
             payload = podcast_avatars.build_episode_avatar_tracks(proj, pdir, timeline)
             has_ver = bool(str(request.query_params.get("v") or "").strip())

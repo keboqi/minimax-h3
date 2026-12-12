@@ -83,12 +83,10 @@
     return `${val >= 0 ? "+" : ""}${val.toFixed(1)} dB (${pct}%)`;
   };
 
-  const nextUniqueId = (prefix, existingIds) => {
-    const taken = new Set(existingIds || []);
-    let idx = taken.size + 1;
-    while (taken.has(`${prefix}_${String(idx).padStart(2, "0")}`)) idx += 1;
-    return `${prefix}_${String(idx).padStart(2, "0")}`;
-  };
+  // Deleted chapters and cues can leave their media on disk.
+  const newMediaId = (prefix) => prefix + "_" + Array.from(
+    crypto.getRandomValues(new Uint8Array(8)), (byte) => byte.toString(16).padStart(2, "0"),
+  ).join("");
 
   const bindTabs = (pairs) => {
     const activate = (activeTabId) => {
@@ -1105,7 +1103,15 @@
     }
     if (data.timeline) state.timeline = data.timeline;
     if (data.sfx_resolved) state.sfxResolved = data.sfx_resolved;
-    if (data.exports) state.exports = data.exports;
+    if (data.exports) {
+      if (state.mixStamp && !data.mix_stamp && "mix_stamp" in data) {
+        mixer.stop(true);
+        mixer.invalidateCache();
+        avatarTrackInflightKey = "";
+        avatarTrackLoadedKey = "";
+      }
+      state.exports = data.exports;
+    }
     if ("music_ready" in data) state.musicReady = Boolean(data.music_ready);
     if (Array.isArray(data.music_library)) state.musicLibrary = data.music_library;
     if ("mix_stamp" in data) state.mixStamp = data.mix_stamp || "";
@@ -2651,7 +2657,7 @@
             let anchorId = state.selectedWordId || (words[0]?.id || "");
             if (preset.anchor_hint === "start" && words.length) anchorId = words[0].id;
             else if (preset.anchor_hint === "end" && words.length) anchorId = words[words.length - 1].id;
-            const cid = nextUniqueId("sfx", (sc.sfx_cues || []).map((c) => c.cue_id));
+            const cid = newMediaId("sfx");
             const motifId = String(preset.motif_id || "").trim();
             const newCue = {
               cue_id: cid,
@@ -2972,8 +2978,8 @@
           onclick: guard(async () => {
             c.muted = !c.muted;
             await persistProject();
-            await api.post(projectUrl("/project/sfx/composite"), { scene_id: sc.scene_id });
-            renderStep4Align();
+            const res = await api.post(projectUrl("/project/sfx/composite"), { scene_id: sc.scene_id });
+            setProjectPayload(res, { preserveEdits: true });
           }),
         }),
       );
@@ -3803,8 +3809,7 @@
   const addBlankScene = () => {
     if (!state.project) return;
     const idx = state.project.scenes.length;
-    // The scene ID also names its media directory, which can outlive a deleted chapter.
-    const sid = "sc_" + Array.from(crypto.getRandomValues(new Uint8Array(8)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const sid = newMediaId("sc");
     state.project.scenes.push({
       scene_id: sid,
       order: idx,
@@ -4901,7 +4906,7 @@
   $("btn-add-sfx-cue").addEventListener("click", guard(async () => {
     const sc = activeScene();
     if (!state.project || !sc) return;
-    const cid = nextUniqueId("sfx", (sc.sfx_cues || []).map((c) => c.cue_id));
+    const cid = newMediaId("sfx");
     sc.sfx_cues.push({
       cue_id: cid,
       role: "reveal_accent",
@@ -4975,8 +4980,8 @@
     sc.sfx_cues.splice(state.selectedCueIdx, 1);
     state.selectedCueIdx = Math.max(0, state.selectedCueIdx - 1);
     await persistProject();
-    await api.post(projectUrl("/project/sfx/composite"), { scene_id: sc.scene_id });
-    renderStep4Align();
+    const res = await api.post(projectUrl("/project/sfx/composite"), { scene_id: sc.scene_id });
+    setProjectPayload(res, { preserveEdits: true });
     toast("Deleted SFX cue.");
   }));
 
@@ -5230,12 +5235,15 @@
 
   $("btn-build-mix").addEventListener("click", guard(async () => {
     if (!state.project) return;
+    const projectId = state.project.project_id;
     mixer.stop(true);
     await withBusyOp(
       "mix_build",
       "btn-build-mix",
       "Building 4-Bus Master…",
       async () => {
+        await flushDirty();
+        if (state.project?.project_id !== projectId) return;
         const res = await api.post(projectUrl("/project/mix"), {
           export_sample_rate: state.project.export_sample_rate,
           speakers: {
@@ -5250,9 +5258,10 @@
             gain_db: linearToDb(mixer.vol.music),
           },
         });
+        if (state.project?.project_id !== projectId) return;
         mixer.invalidateCache();
         avatarTrackLoadedKey = "";
-        setProjectPayload(res);
+        setProjectPayload(res, { preserveEdits: true });
         ensureOfflineAvatarTracks(true);
         toast(res.status);
       },
