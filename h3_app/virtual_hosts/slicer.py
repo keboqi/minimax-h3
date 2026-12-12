@@ -31,7 +31,6 @@ _PART_PALETTE: list[tuple[str, tuple[int, int, int]]] = [
     ("bg", (0, 177, 64)),
 ]
 _PART_NAMES = [p[0] for p in _PART_PALETTE]
-_PART_RGB = np.array([p[1] for p in _PART_PALETTE], dtype=np.float32)
 
 
 def _chroma_key_rgba(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -154,10 +153,17 @@ def _chroma_key_alpha(rgb: np.ndarray) -> np.ndarray:
 
 def _classify_partmap(partmap_rgb: np.ndarray, fg_mask: np.ndarray) -> dict[str, np.ndarray]:
     """Assign each foreground pixel to its nearest color-coded anatomical part."""
-    flat = partmap_rgb.reshape(-1, 3).astype(np.float32)
-    # Squared Euclidean distance to each palette centroid
-    dists = np.sum((flat[:, None, :] - _PART_RGB[None, :, :]) ** 2, axis=2)
-    labels = np.argmin(dists, axis=1).reshape(partmap_rgb.shape[:2])
+    # Compare one centroid at a time in cache-sized blocks. Strict comparison
+    # preserves argmin's first-match rule on palette boundaries.
+    labels = np.zeros(fg_mask.shape, dtype=np.uint8)
+    for start in range(0, len(labels), 128):
+        block = labels[start:start + 128]
+        r, g, b = partmap_rgb[start:start + 128].transpose(2, 0, 1).astype(np.int32, order="C")
+        best = np.full(block.shape, 3 * 255**2 + 1, dtype=np.int32)
+        for idx, (_, (cr, cg, cb)) in enumerate(_PART_PALETTE):
+            distance = (r - cr)**2 + (g - cg)**2 + (b - cb)**2
+            np.copyto(block, idx, where=distance < best)
+            np.minimum(best, distance, out=best)
     out: dict[str, np.ndarray] = {}
     for idx, name in enumerate(_PART_NAMES):
         out[name] = fg_mask & (labels == idx)
@@ -165,7 +171,8 @@ def _classify_partmap(partmap_rgb: np.ndarray, fg_mask: np.ndarray) -> dict[str,
 
 
 def _bbox_of(mask: np.ndarray, pad: int = 4) -> tuple[int, int, int, int] | None:
-    ys, xs = np.nonzero(mask)
+    xs = np.flatnonzero(mask.any(axis=0))
+    ys = np.flatnonzero(mask.any(axis=1))
     if len(xs) == 0:
         return None
     h, w = mask.shape
@@ -389,8 +396,13 @@ def slice_and_pack_bcpuppet(
 
     # 4. Left & Right Eyes (strictly anchored to each eye's iris + Snapback diff(base, lids) so stray
     #    black outline pixels on hair/ears/chin NEVER blow up eye_L/eye_R boxes!)
-    base_f = base_rgb.astype(np.float32)
-    lids_diff = np.mean(np.abs(lids_rgb.astype(np.float32) - base_f), axis=2)
+    def _mean_change(rgb: np.ndarray) -> np.ndarray:
+        # Sum channels explicitly to avoid full floating-point RGB copies.
+        delta = np.subtract(rgb, base_rgb, dtype=np.int16)
+        np.abs(delta, out=delta)
+        return (delta[..., 0] + delta[..., 1] + delta[..., 2]).astype(np.float32) / 3
+
+    lids_diff = _mean_change(lids_rgb)
     upper_face_gate = face_core_m & (yy >= int(hy - 8)) & (yy <= int(head_cy + head_ry * 0.45))
     lids_changed_all = (lids_diff > 16.0) & upper_face_gate
     eye_boxes: list[tuple[int, int, int, int]] = []
@@ -538,7 +550,7 @@ def slice_and_pack_bcpuppet(
     for vname, m_rgb in loaded_mouths.items():
         if vname == "closed":
             continue
-        diff_base = np.mean(np.abs(m_rgb.astype(np.float32) - base_f), axis=2)
+        diff_base = _mean_change(m_rgb)
         changed_mouth = (diff_base > 16.0) & mouth_gate
         motion[vname] = int(np.count_nonzero(changed_mouth))
         if np.count_nonzero((diff_base > 32) & face_core_m & ~mouth_gate) > face_pixels * 0.15:
@@ -614,7 +626,7 @@ def slice_and_pack_bcpuppet(
         er_rgb = _load_aligned(Path(epath))
         er_f = er_rgb.astype(np.float32)
         er_green_dom = er_f[:, :, 1] - np.maximum(er_f[:, :, 0], er_f[:, :, 2])
-        diff = np.mean(np.abs(er_f - base_f), axis=2)
+        diff = _mean_change(er_rgb)
         changed = (diff > 14.0) & expr_face_gate & (er_green_dom < 28.0)
         if not np.any(changed):
             warnings.append(f"Expression '{eid}' has no visible facial changes. Regenerate its source layer.")

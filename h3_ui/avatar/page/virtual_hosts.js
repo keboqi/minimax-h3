@@ -32,6 +32,32 @@ async function copyText(text) {
   ta.remove();
 }
 
+// Only status reads are retried. Reposting a generation can incur a second charge.
+export async function pollHostRun(read, onProgress, sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))) {
+  let failures = 0;
+  for (;;) {
+    let run;
+    try {
+      run = (await read())?.run;
+      if (typeof run?.active !== "boolean") throw new Error("Invalid virtual host job response.");
+    } catch (err) {
+      if (err.status && err.status < 500 && ![408, 429].includes(err.status)) throw err;
+      if (++failures > 4) throw new Error("Lost connection. The job may still be running. Check the host library before retrying.");
+      onProgress({ status: `Reconnecting… (${failures}/4)` });
+      await sleep(700 * 2 ** (failures - 1));
+      continue;
+    }
+    failures = 0;
+    onProgress(run);
+    if (!run.active) {
+      if (run.error) throw new Error(run.error);
+      if (!run.result) throw new Error(run.status || "The job stopped without a result.");
+      return run;
+    }
+    await sleep(700);
+  }
+}
+
 export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu }) {
   let catalog = [];
   let filter = "all";
@@ -66,8 +92,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     return canGpu;
   };
 
-  const req = async (method, path, body = null, { form = false } = {}) => {
-    const opts = { method, credentials: "same-origin" };
+  const req = async (method, path, body = null, { form = false, signal } = {}) => {
+    const opts = { method, credentials: "same-origin", signal };
     if (body !== null) {
       if (form) {
         opts.body = body;
@@ -78,7 +104,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     }
     const res = await fetch(`${apiBase}${path}`, opts);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || data.message || `Request failed (${res.status})`);
+    if (!res.ok) throw Object.assign(new Error(data.detail || data.message || `Request failed (${res.status})`), { status: res.status });
     return data;
   };
 
@@ -90,18 +116,10 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     }
   };
 
-  const waitForVhRun = async (runId, onProgress) => {
-    for (;;) {
-      const data = await req("GET", `/vh-runs/${encodeURIComponent(runId)}`);
-      const r = data?.run;
-      if (onProgress) onProgress(r);
-      if (!r?.active) {
-        if (r?.error) throw new Error(r.error);
-        return r;
-      }
-      await new Promise((res) => setTimeout(res, 700));
-    }
-  };
+  const waitForVhRun = (runId, onProgress) =>
+    pollHostRun(() => req("GET", `/vh-runs/${encodeURIComponent(runId)}`, null, {
+      signal: AbortSignal.timeout?.(15000),
+    }), onProgress);
 
   const showQuality = (quality) => {
     const warnings = quality?.warnings;
@@ -407,7 +425,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
             applyDraftPreview(res);
             toast?.(res.status || "Base portrait loaded from Media!");
           } catch (err) {
-            if ($("vh-create-status")) $("vh-create-status").textContent = "Failed";
+            if ($("vh-create-status")) $("vh-create-status").textContent = err.message || "Request failed";
             throw err;
           } finally {
             busy = "";
@@ -589,6 +607,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     const syncLayersUi = (statusOverride = null) => {
       const editModelId = $("vh-layers-edit-model")?.value || "ideogram46";
       const canRegen = isModelUsable(editModelId, "edit_models");
+      if ($("btn-close-vh-layers")) $("btn-close-vh-layers").disabled = layersBusy;
       const hasSrc = Boolean(layersData?.has_sources);
       const isDirty = Boolean(layersData?.dirty);
       if ($("vh-layers-cpu-note")) $("vh-layers-cpu-note").hidden = canRegen || !hasSrc;
@@ -650,12 +669,12 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         if (res.layers) layersData = res.layers;
         layersRev = Date.now();
         layersSelected.clear();
-        // Switch to Source Edits so the user can immediately inspect the regenerated raw layer(s) before rebundling
+        focusedLayerKey = keys[0];
         layersTab = "sources";
         syncLayersUi("Regenerated · click Rebundle .bcpuppet when ready");
         toast?.(res.status || "Layer(s) regenerated! Click Rebundle .bcpuppet when ready.");
       } catch (err) {
-        syncLayersUi("Failed");
+        syncLayersUi(err.message || "Regeneration failed");
         throw err;
       } finally {
         layersBusy = false;
@@ -874,20 +893,38 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       }));
     };
 
+    let layerRequest = 0;
     const openLayersModal = safely(async () => {
+      if (layersBusy) return;
       const cur = catalog.find((a) => a.id === selectedId);
       if (!cur || cur.source !== "custom") return;
       if ($("vh-layers-host-pill")) $("vh-layers-host-pill").textContent = cur.name;
-      if ($("vh-layers-status")) $("vh-layers-status").textContent = "Loading layers…";
       if ($("vh-layers-modal")) $("vh-layers-modal").hidden = false;
       layersSelected.clear();
       layersTab = "cuts";
       layersRev = Date.now();
-      layersData = await req("GET", `/avatars/${encodeURIComponent(cur.id)}/layers`);
-      syncLayersUi("");
+      const request = ++layerRequest;
+      layersData = null;
+      if ($("vh-layers-note")) $("vh-layers-note").value = "";
+      syncLayersUi("Loading layers…");
+      $("vh-layers-grid")?.replaceChildren();
+      updateLoupe(null);
+      try {
+        const data = await req("GET", `/avatars/${encodeURIComponent(cur.id)}/layers`);
+        if (request !== layerRequest) return;
+        layersData = data;
+      } catch (err) {
+        if (request !== layerRequest) return;
+        syncLayersUi(err.message || "Failed to load layers");
+        throw err;
+      }
+      layersTab = layersData.dirty ? "sources" : "cuts";
+      syncLayersUi(layersData.dirty ? "Review edits, then rebundle to apply them." : "");
       renderLayersGrid();
     });
     const closeLayersModal = () => {
+      if (layersBusy) return;
+      layerRequest++;
       if ($("vh-layers-modal")) $("vh-layers-modal").hidden = true;
     };
 
@@ -1001,7 +1038,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         applyDraftPreview(res);
         toast?.(res.status || "Base portrait uploaded!");
       } catch (err) {
-        if ($("vh-create-status")) $("vh-create-status").textContent = "Failed";
+        if ($("vh-create-status")) $("vh-create-status").textContent = err.message || "Request failed";
         throw err;
       } finally {
         busy = "";
@@ -1046,7 +1083,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
           toast?.(res.status || "Base portrait generated!");
         }
       } catch (err) {
-        if ($("vh-create-status")) $("vh-create-status").textContent = "Failed";
+        if ($("vh-create-status")) $("vh-create-status").textContent = err.message || "Request failed";
         throw err;
       } finally {
         busy = "";
@@ -1083,7 +1120,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         toast?.(res.status || `Created virtual host '${name}'!`);
         closeModal();
       } catch (err) {
-        if ($("vh-create-status")) $("vh-create-status").textContent = "Failed";
+        if ($("vh-create-status")) $("vh-create-status").textContent = err.message || "Request failed";
         throw err;
       } finally {
         busy = "";

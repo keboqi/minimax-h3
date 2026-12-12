@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
 from typing import Any, Callable
 import uuid
 
@@ -15,7 +17,7 @@ from PIL import Image, ImageOps
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.podcast import haru_serving
-from h3_app.podcast.schema import atomic_write_json
+from h3_app.podcast.schema import atomic_write_json, path_lock
 from . import store as podcast_avatars
 from .prompts import (
     AVATAR_STYLES as AVATAR_STYLES, BASE_RIG_SYSTEM_PROMPT as BASE_RIG_SYSTEM_PROMPT,
@@ -210,6 +212,73 @@ def import_base_avatar_image(
     return meta
 
 
+def _render_layers(
+    *, keys: list[str], base: Path, output: Path, width: int, height: int,
+    edit_model: str, snapback: bool, seed: int, steps: int, services: Any,
+    runtime: RuntimeConfig, report: Callable[[str], None], note: str = "",
+    resume: bool = False,
+) -> None:
+    """Render sequentially so local GPU jobs and provider output paths never overlap."""
+    specs = _editable_layer_specs()
+    label = EDIT_IMAGE_MODELS[edit_model]["label"]
+    # Only interrupted draft builds can resume. An explicit regeneration always
+    # requests fresh samples, even if the seed and prompt haven't changed.
+    checkpoint = output / "pending.json"
+    completed: dict[str, str] = {}
+    if resume:
+        base_hash = hashlib.sha256(base.read_bytes()).hexdigest()
+        if checkpoint.is_file():
+            try:
+                saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+                if isinstance(saved, dict):
+                    completed = saved
+            except (OSError, ValueError):
+                pass
+
+    for index, key in enumerate(keys, 1):
+        spec = specs[key]
+        target = output / spec["filename"]
+        prompt = spec["prompt"] + (f" Additional adjustment: {note}" if note else "")
+        align = snapback and spec["snapback"]
+        prefix = f"[{index}/{len(keys)}] {label}"
+        if resume:
+            inputs = [base_hash, edit_model, prompt, width, height, align, seed, steps]
+            signature = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+            if completed.get(key) == signature and target.is_file():
+                try:
+                    with Image.open(target) as image:
+                        image.load()
+                except (OSError, ValueError):
+                    pass
+                else:
+                    report(f"{prefix}: reusing {spec['label']}")
+                    continue
+            # Invalidate a previous signature before replacing its image.
+            if key in completed:
+                del completed[key]
+                atomic_write_json(checkpoint, completed)
+
+        report(f"{prefix}: {spec['label']}…")
+        result = _run_layer_edit(
+            edit_model=edit_model, prompt=prompt, width=width, height=height,
+            reference_images=(str(base),), snapback=align, seed=seed, steps=steps,
+            services=services, runtime=runtime, progress=lambda _m: None,
+        )
+        shutil.copyfile(result, target)
+        try:
+            with Image.open(target) as image:
+                image.load()
+        except (OSError, ValueError) as exc:
+            raise H3Error(f"{spec['label']} returned an unreadable image. Retry this layer.") from exc
+        if resume:
+            completed[key] = signature
+            atomic_write_json(checkpoint, completed)
+
+    if resume:
+        # A slicing/quality failure must allow a fresh set of samples on retry.
+        checkpoint.unlink(missing_ok=True)
+
+
 def build_puppet_from_draft(
     *,
     avatar_store: podcast_avatars.PodcastAvatarStore,
@@ -242,77 +311,50 @@ def build_puppet_from_draft(
     if project is not None and edit_spec.get("requires_gpu", True):
         haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
 
-    total_edits = 3 + len(MOUTH_PROMPTS) + len(exprs)
-    step_num = 0
-    eff_steps = max(6, min(30, int(steps or 12)))
+    with path_lock(ddir):
+        eff_steps = max(6, min(30, int(steps or 12)))
+        use_snapback = bool(snapback)
+        mouth_paths = {k: ddir / f"mouth_{k}.png" for k in MOUTH_PROMPTS}
+        expr_paths = {k: ddir / f"expr_{k}.png" for k in exprs}
+        partmap_png, bald_png, lids_png = (ddir / f"{k}.png" for k in ("partmap", "bald", "lids"))
+        keys = ["partmap", "bald", "lids", *(f"mouth_{k}" for k in mouth_paths), *(f"expr_{k}" for k in expr_paths)]
+        _render_layers(
+            keys=keys, base=base_png, output=ddir, width=cw, height=ch, edit_model=edit_key,
+            snapback=use_snapback, seed=seed, steps=eff_steps, services=services,
+            runtime=runtime, report=report, resume=True,
+        )
 
-    def _next_edit(label: str, prompt: str, target_name: str, *, snapback: bool) -> Path:
-        nonlocal step_num
-        step_num += 1
-        report(f"[{step_num}/{total_edits}] {edit_spec['label']}: {label}…")
-        out_p = _run_layer_edit(
-            edit_model=edit_key,
-            prompt=prompt,
+        report("Slicing layers & packing .bcpuppet archive…")
+        display_name = " ".join(str(name or "AI Host").split())[:60] or "AI Host"
+        puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+            name=display_name,
+            style=style,
+            base_path=base_png,
+            partmap_path=partmap_png,
+            bald_path=bald_png,
+            lids_path=lids_png,
+            mouth_paths=mouth_paths,
+            expression_paths=expr_paths,
+        )
+        entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
+        # Save crisp transparent WebP thumbnail beside custom .bcpuppet
+        podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
+        # Persist raw edit sources alongside the custom avatar so individual layers can be regenerated later
+        _save_avatar_sources(
+            avatar_store=avatar_store,
+            avatar_id=entry["id"],
+            style=style,
             width=cw,
             height=ch,
-            reference_images=(str(base_png),),
-            snapback=snapback,
-            seed=seed,
+            snapback=use_snapback,
             steps=eff_steps,
-            services=services,
-            runtime=runtime,
-            progress=lambda _m: None,
+            base_path=base_png,
+            partmap_path=partmap_png,
+            bald_path=bald_png,
+            lids_path=lids_png,
+            mouth_paths=mouth_paths,
+            expression_paths=expr_paths,
         )
-        dst = ddir / target_name
-        shutil.copy2(out_p, dst)
-        return dst
-
-    use_snapback = bool(snapback)
-    partmap_png = _next_edit("segmentation map (partmap)", PARTMAP_PROMPT, "partmap.png", snapback=False)
-    bald_png = _next_edit("bald head inpaint", BALD_PROMPT, "bald.png", snapback=use_snapback)
-    lids_png = _next_edit("closed eyelids (blink)", LIDS_PROMPT, "lids.png", snapback=use_snapback)
-
-    mouth_paths: dict[str, Path] = {}
-    for mkey, mdesc in MOUTH_PROMPTS.items():
-        mouth_paths[mkey] = _next_edit(f"mouth ({mkey})", _mouth_edit_prompt(mdesc), f"mouth_{mkey}.png", snapback=use_snapback)
-
-    expr_paths: dict[str, Path] = {}
-    for ek in exprs:
-        edesc = EXPRESSION_PROMPTS.get(ek)
-        if edesc:
-            expr_paths[ek] = _next_edit(f"expression ({ek})", _expression_edit_prompt(edesc), f"expr_{ek}.png", snapback=use_snapback)
-
-    report("Slicing layers & packing .bcpuppet archive…")
-    display_name = " ".join(str(name or "AI Host").split())[:60] or "AI Host"
-    puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
-        name=display_name,
-        style=style,
-        base_path=base_png,
-        partmap_path=partmap_png,
-        bald_path=bald_png,
-        lids_path=lids_png,
-        mouth_paths=mouth_paths,
-        expression_paths=expr_paths,
-    )
-    entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
-    # Save crisp transparent WebP thumbnail beside custom .bcpuppet
-    (avatar_store.custom_dir / f"{entry['id']}.webp").write_bytes(thumb_webp)
-    # Persist raw edit sources alongside the custom avatar so individual layers can be regenerated later
-    _save_avatar_sources(
-        avatar_store=avatar_store,
-        avatar_id=entry["id"],
-        style=style,
-        width=cw,
-        height=ch,
-        snapback=use_snapback,
-        steps=eff_steps,
-        base_path=base_png,
-        partmap_path=partmap_png,
-        bald_path=bald_png,
-        lids_path=lids_png,
-        mouth_paths=mouth_paths,
-        expression_paths=expr_paths,
-    )
     entry["has_sources"] = True
     avatar_store.prepare_small_textures(entry["id"], puppet_bytes)
     return entry
@@ -416,7 +458,7 @@ def _save_avatar_sources(
         "steps": int(steps),
         "expressions": saved_exprs,
     }
-    (sdir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    atomic_write_json(sdir / "meta.json", meta)
     return sdir
 
 
@@ -503,6 +545,14 @@ def _list_bundled_cuts(
     return cuts
 
 
+def _source_metadata(directory: Path) -> dict[str, Any]:
+    try:
+        data = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def list_avatar_source_layers(
     avatar_store: podcast_avatars.PodcastAvatarStore,
     avatar_id: str,
@@ -523,13 +573,7 @@ def list_avatar_source_layers(
             "layers": [],
             "cuts": cuts,
         }
-    meta: dict[str, Any] = {}
-    meta_path = sdir / "meta.json"
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            meta = {}
+    meta = _source_metadata(sdir)
     layers_out: list[dict[str, Any]] = [
         {
             "key": "base",
@@ -595,64 +639,59 @@ def rebundle_avatar_from_sources(
     if entry is None:
         raise H3Error(f"Custom virtual host '{avatar_id}' not found.")
     sdir = avatar_store.sources_dir(avatar_id)
-    base_png = sdir / "base.png"
-    if not base_png.is_file():
-        raise H3Error("This virtual host has no saved edit sources to rebundle.")
+    with path_lock(sdir):
+        base_png = sdir / "base.png"
+        if not base_png.is_file():
+            raise H3Error("This virtual host has no saved edit sources to rebundle.")
 
-    partmap_png = sdir / "partmap.png"
-    bald_png = sdir / "bald.png"
-    lids_png = sdir / "lids.png"
-    for req_name, req_path in (("partmap", partmap_png), ("bald", bald_png), ("lids", lids_png)):
-        if not req_path.is_file():
-            raise H3Error(f"Missing required core source layer '{req_name}.png'; regenerate it before rebundling.")
+        partmap_png = sdir / "partmap.png"
+        bald_png = sdir / "bald.png"
+        lids_png = sdir / "lids.png"
+        for req_name, req_path in (("partmap", partmap_png), ("bald", bald_png), ("lids", lids_png)):
+            if not req_path.is_file():
+                raise H3Error(f"Missing required core source layer '{req_name}.png'; regenerate it before rebundling.")
 
-    meta_path = sdir / "meta.json"
-    meta: dict[str, Any] = {}
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            meta = {}
-    with Image.open(base_png) as bim:
-        bw, bh = bim.size
-    style = str(meta.get("style") or entry.get("style") or "anime")
+        meta = _source_metadata(sdir)
+        with Image.open(base_png) as bim:
+            bw, bh = bim.size
+        style = str(meta.get("style") or entry.get("style") or "anime")
 
-    mouth_paths: dict[str, Path] = {}
-    for mkey in MOUTH_PROMPTS:
-        mp = sdir / f"mouth_{mkey}.png"
-        if mp.is_file():
-            mouth_paths[mkey] = mp
+        mouth_paths: dict[str, Path] = {}
+        for mkey in MOUTH_PROMPTS:
+            mp = sdir / f"mouth_{mkey}.png"
+            if mp.is_file():
+                mouth_paths[mkey] = mp
 
-    expr_paths: dict[str, Path] = {}
-    for ek in EXPRESSION_PROMPTS:
-        ep = sdir / f"expr_{ek}.png"
-        if ep.is_file():
-            expr_paths[ek] = ep
+        expr_paths: dict[str, Path] = {}
+        for ek in EXPRESSION_PROMPTS:
+            ep = sdir / f"expr_{ek}.png"
+            if ep.is_file():
+                expr_paths[ek] = ep
 
-    report("Re-slicing layers & repacking .bcpuppet archive…")
-    display_name = str(entry.get("name") or avatar_id)
-    puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
-        name=display_name,
-        style=style,
-        base_path=base_png,
-        partmap_path=partmap_png,
-        bald_path=bald_png,
-        lids_path=lids_png,
-        mouth_paths=mouth_paths,
-        expression_paths=expr_paths,
-    )
-    updated = avatar_store.update_custom_bcpuppet(
-        avatar_id,
-        puppet_bytes,
-        thumb_webp=thumb_webp,
-    )
-    meta["expressions"] = list(expr_paths.keys())
-    meta["width"] = int(meta.get("width") or bw)
-    meta["height"] = int(meta.get("height") or bh)
-    meta["style"] = style
-    meta["dirty"] = False
-    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    avatar_store.prepare_small_textures(avatar_id, puppet_bytes)
+        report("Re-slicing layers & repacking .bcpuppet archive…")
+        display_name = str(entry.get("name") or avatar_id)
+        puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+            name=display_name,
+            style=style,
+            base_path=base_png,
+            partmap_path=partmap_png,
+            bald_path=bald_png,
+            lids_path=lids_png,
+            mouth_paths=mouth_paths,
+            expression_paths=expr_paths,
+        )
+        updated = avatar_store.update_custom_bcpuppet(
+            avatar_id,
+            puppet_bytes,
+            thumb_webp=thumb_webp,
+        )
+        meta["expressions"] = list(expr_paths.keys())
+        meta["width"] = int(meta.get("width") or bw)
+        meta["height"] = int(meta.get("height") or bh)
+        meta["style"] = style
+        meta["dirty"] = False
+        atomic_write_json(sdir / "meta.json", meta)
+        avatar_store.prepare_small_textures(avatar_id, puppet_bytes)
     return updated
 
 
@@ -676,75 +715,75 @@ def regenerate_avatar_layers(
     if entry is None:
         raise H3Error(f"Custom virtual host '{avatar_id}' not found.")
     sdir = avatar_store.sources_dir(avatar_id)
-    base_png = sdir / "base.png"
-    if not base_png.is_file():
-        raise H3Error(
-            "This virtual host has no saved edit sources (e.g. uploaded .bcpuppet or created before layer editing was enabled)."
-        )
+    with path_lock(sdir):
+        base_png = sdir / "base.png"
+        if not base_png.is_file():
+            raise H3Error(
+                "This virtual host has no saved edit sources (e.g. uploaded .bcpuppet or created before layer editing was enabled)."
+            )
 
-    specs = _editable_layer_specs()
-    clean_keys: list[str] = []
-    seen: set[str] = set()
-    for raw_k in layer_keys or ():
-        k = str(raw_k or "").strip().lower()
-        if not k or k in seen:
-            continue
-        if k not in specs:
-            raise H3Error(f"Unsupported layer key '{raw_k}'.")
-        seen.add(k)
-        clean_keys.append(k)
-    if not clean_keys:
-        raise H3Error("Select at least one layer to regenerate.")
+        specs = _editable_layer_specs()
+        clean_keys: list[str] = []
+        seen: set[str] = set()
+        for raw_k in layer_keys or ():
+            k = str(raw_k or "").strip().lower()
+            if not k or k in seen:
+                continue
+            if k not in specs:
+                raise H3Error(f"Unsupported layer key '{raw_k}'.")
+            seen.add(k)
+            clean_keys.append(k)
+        if not clean_keys:
+            raise H3Error("Select at least one layer to regenerate.")
 
-    meta_path = sdir / "meta.json"
-    meta: dict[str, Any] = {}
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            meta = {}
-    with Image.open(base_png) as bim:
-        bw, bh = bim.size
-    style = str(meta.get("style") or entry.get("style") or "anime")
-    cw = int(meta.get("width") or bw)
-    ch = int(meta.get("height") or bh)
-    use_snapback = bool(meta.get("snapback", True))
-    eff_steps = max(6, min(30, int(steps or meta.get("steps") or 12)))
+        meta = _source_metadata(sdir)
+        with Image.open(base_png) as bim:
+            bw, bh = bim.size
+        style = str(meta.get("style") or entry.get("style") or "anime")
+        cw = int(meta.get("width") or bw)
+        ch = int(meta.get("height") or bh)
+        use_snapback = bool(meta.get("snapback", True))
+        eff_steps = max(6, min(30, int(steps or meta.get("steps") or 12)))
 
-    edit_key = edit_model if edit_model in EDIT_IMAGE_MODELS else DEFAULT_EDIT_IMAGE_MODEL
-    edit_spec = EDIT_IMAGE_MODELS[edit_key]
-    if project is not None and edit_spec.get("requires_gpu", True):
-        haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
+        edit_key = edit_model if edit_model in EDIT_IMAGE_MODELS else DEFAULT_EDIT_IMAGE_MODEL
+        edit_spec = EDIT_IMAGE_MODELS[edit_key]
+        if project is not None and edit_spec.get("requires_gpu", True):
+            haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
 
-    note_clean = " ".join(str(custom_note or "").split()).strip()
-    total = len(clean_keys)
-    for idx, key in enumerate(clean_keys, start=1):
-        spec = specs[key]
-        prompt = spec["prompt"]
-        if note_clean:
-            prompt = f"{prompt} Additional adjustment: {note_clean}"
-        report(f"[{idx}/{total}] {edit_spec['label']}: regenerating {spec['label']}…")
-        out_p = _run_layer_edit(
-            edit_model=edit_key,
-            prompt=prompt,
-            width=cw,
-            height=ch,
-            reference_images=(str(base_png),),
-            snapback=bool(spec["snapback"]) and use_snapback,
-            seed=seed,
-            steps=eff_steps,
-            services=services,
-            runtime=runtime,
-            progress=lambda _m: None,
-        )
-        shutil.copy2(out_p, sdir / spec["filename"])
+        with TemporaryDirectory(dir=sdir, prefix=".regen-") as temp:
+            staged = Path(temp)
+            _render_layers(
+                keys=clean_keys, base=base_png, output=staged, width=cw, height=ch,
+                edit_model=edit_key, snapback=use_snapback, seed=seed, steps=eff_steps,
+                services=services, runtime=runtime, report=report,
+                note=" ".join(str(custom_note or "").split()),
+            )
+            meta.update(width=cw, height=ch, style=style, dirty=True)
+            atomic_write_json(staged / "meta.json", meta)
+            files = [specs[key]["filename"] for key in clean_keys] + ["meta.json"]
+            _publish_sources(staged, sdir, files)
 
-    meta["width"] = cw
-    meta["height"] = ch
-    meta["style"] = style
-    meta["dirty"] = True
-    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-
-    if rebundle:
-        return rebundle_avatar_from_sources(avatar_store=avatar_store, avatar_id=avatar_id, report=report)
+        if rebundle:
+            return rebundle_avatar_from_sources(avatar_store=avatar_store, avatar_id=avatar_id, report=report)
     return entry
+
+
+def _publish_sources(staged: Path, destination: Path, files: list[str]) -> None:
+    """Replace validated sources, restoring previous files on a failed commit."""
+    backups = staged / "previous"
+    backups.mkdir()
+    published = []
+    try:
+        for name in files:
+            target = destination / name
+            if target.exists():
+                shutil.copyfile(target, backups / name)
+            (staged / name).replace(target)
+            published.append(name)
+    except OSError:
+        for name in reversed(published):
+            if (backups / name).exists():
+                (backups / name).replace(destination / name)
+            else:
+                (destination / name).unlink(missing_ok=True)
+        raise

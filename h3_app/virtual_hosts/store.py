@@ -12,7 +12,6 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
-import threading
 from typing import Any, Callable, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as UrlRequest, urlopen
@@ -371,6 +370,25 @@ def _migrate_legacy_podcast_avatars(target_root: Path) -> None:
                 atomic_write_json(target_idx, cur_entries)
 
 
+def _atomic_write_bytes(target: Path, raw_bytes: bytes) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(raw_bytes)
+        tmp_path.replace(target)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 class PodcastAvatarStore:
     """Manages shared MIT BaoCut host presets and custom `.bcpuppet` Virtual Host packages."""
 
@@ -379,7 +397,7 @@ class PodcastAvatarStore:
         self.baocut_dir = self.root / "baocut"
         self.custom_dir = self.root / "custom"
         self.base_url = base_url.rstrip("/")
-        self._meta_lock = threading.RLock()
+        self._meta_lock = path_lock(self._custom_index_path)
         self.baocut_dir.mkdir(parents=True, exist_ok=True)
         self.custom_dir.mkdir(parents=True, exist_ok=True)
 
@@ -667,7 +685,7 @@ class PodcastAvatarStore:
         aid = f"custom-{slug_base}-{short_hash}"
         target = self.custom_dir / f"{aid}.bcpuppet"
         with path_lock(target):
-            target.write_bytes(raw_bytes)
+            _atomic_write_bytes(target, raw_bytes)
         entry = {
             "id": aid,
             "name": inferred_name,
@@ -676,9 +694,7 @@ class PodcastAvatarStore:
             "look": f"Custom .bcpuppet ({len(model.get('layers') or [])} layers)",
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
-        entries = [e for e in self._load_custom_index() if e.get("id") != aid]
-        entries.append(entry)
-        self._save_custom_index(entries)
+        self.upsert_custom_avatar_entry(entry)
         return {**entry, "zh": "", "age": "", "source": "custom", "license": "Custom", "cached": True}
 
     def sources_dir(self, avatar_id: str) -> Path:
@@ -709,24 +725,9 @@ class PodcastAvatarStore:
         if not target.is_file():
             raise H3Error(f"Custom virtual host '{aid}' not found.")
         with path_lock(target):
-            tmp_path: Path | None = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    mode="wb",
-                    dir=target.parent,
-                    prefix=f".{target.stem}.",
-                    suffix=".tmp",
-                    delete=False,
-                ) as handle:
-                    tmp_path = Path(handle.name)
-                    handle.write(raw_bytes)
-                tmp_path.replace(target)
-            except Exception:
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
-                raise
+            _atomic_write_bytes(target, raw_bytes)
             if thumb_webp:
-                (self.custom_dir / f"{aid}.webp").write_bytes(thumb_webp)
+                _atomic_write_bytes(self.custom_dir / f"{aid}.webp", thumb_webp)
             shutil.rmtree(self.root / ".small" / aid, ignore_errors=True)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._meta_lock:
@@ -828,19 +829,21 @@ class PodcastAvatarStore:
         aid = normalize_avatar_id(avatar_id)
         if not aid or not aid.startswith("custom-"):
             raise H3Error("Only custom uploaded avatars can be deleted.")
-        removed = False
-        for suffix in (".bcpuppet", ".png", ".webp", ".jpg"):
-            p = self.custom_dir / f"{aid}{suffix}"
-            if p.is_file():
-                p.unlink(missing_ok=True)
+        src_dir = self.sources_dir(aid)
+        with path_lock(src_dir), path_lock(self.custom_dir / f"{aid}.bcpuppet"):
+            removed = False
+            for suffix in (".bcpuppet", ".png", ".webp", ".jpg"):
+                p = self.custom_dir / f"{aid}{suffix}"
+                if p.is_file():
+                    p.unlink(missing_ok=True)
+                    removed = True
+            shutil.rmtree(self.root / ".small" / aid, ignore_errors=True)
+            if src_dir.is_dir():
+                shutil.rmtree(src_dir, ignore_errors=True)
                 removed = True
-        src_dir = self.custom_dir / f"{aid}.sources"
-        shutil.rmtree(self.root / ".small" / aid, ignore_errors=True)
-        if src_dir.is_dir():
-            shutil.rmtree(src_dir, ignore_errors=True)
-            removed = True
-        entries = [e for e in self._load_custom_index() if e.get("id") != aid]
-        self._save_custom_index(entries)
+            with self._meta_lock:
+                entries = [e for e in self._load_custom_index() if e.get("id") != aid]
+                self._save_custom_index(entries)
         return removed
 
 

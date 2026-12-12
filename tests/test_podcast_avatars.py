@@ -1467,3 +1467,96 @@ def test_host_pages_follow_runtime_override_and_resolve_token_lazily():
         for page in pages:
             assert page.runtime() is runtime
             assert page.hf_token() == expected
+
+
+def test_partmap_matches_nearest_palette_including_ties():
+    from h3_app.virtual_hosts import slicer
+
+    rng = np.random.default_rng(17)
+    rgb = rng.integers(256, size=(261, 97, 3), dtype=np.uint8)
+    mask = rng.random(rgb.shape[:2]) > 0.3
+    rgb[0, 0] = [64, 0, 0]  # equidistant from lashes and mouth
+    mask[0, 0] = True
+    palette = np.array([color for _, color in slicer._PART_PALETTE], dtype=np.float32)
+    expected = np.sum((rgb[:, :, None, :] - palette) ** 2, axis=-1).argmin(axis=-1)
+    parts = slicer._classify_partmap(rgb, mask)
+    for index, (name, _) in enumerate(slicer._PART_PALETTE):
+        np.testing.assert_array_equal(parts[name], mask & (expected == index))
+
+
+@pytest.mark.parametrize("change", ["none", "seed", "base", "corrupt"])
+def test_interrupted_build_only_reuses_matching_layers(tmp_path, monkeypatch, change):
+    from PIL import Image
+    from h3_app.virtual_hosts import creator
+
+    store = podcast_avatars.PodcastAvatarStore(tmp_path)
+    draft = tmp_path / "_drafts" / "retry"
+    draft.mkdir(parents=True)
+    (draft / "draft.json").write_text("{}")
+    base = draft / "base.png"
+    Image.new("RGB", (16, 24), "red").save(base)
+    calls = []
+
+    def edit(**kwargs):
+        calls.append(kwargs["prompt"])
+        if len(calls) == 3:
+            raise H3Error("provider unavailable")
+        return base
+
+    monkeypatch.setattr(creator, "_run_layer_edit", edit)
+    monkeypatch.setattr(creator, "slice_and_pack_bcpuppet", lambda **kw: (_make_sample_bcpuppet(), b"thumb"))
+    options = dict(avatar_store=store, draft_id="retry", expression_preset="none",
+                   name="Test", services=None, runtime=None)
+    with pytest.raises(H3Error, match="provider unavailable"):
+        creator.build_puppet_from_draft(**options)
+    assert not store.list_custom_avatars()
+    if change == "seed":
+        options["seed"] = 42
+    elif change == "base":
+        Image.new("RGB", (16, 24), "blue").save(base)
+    elif change == "corrupt":
+        (draft / "bald.png").write_bytes(b"broken")
+    creator.build_puppet_from_draft(**options)
+    reused = {"none": 2, "corrupt": 1}.get(change, 0)
+    assert len(calls) == 3 + 3 + len(creator.MOUTH_PROMPTS) - reused
+    assert not (draft / "pending.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["provider", "invalid", "publish"])
+def test_failed_layer_batch_preserves_sources(tmp_path, monkeypatch, failure):
+    from PIL import Image
+    from h3_app.virtual_hosts import creator
+
+    store = podcast_avatars.PodcastAvatarStore(tmp_path)
+    aid = store.import_custom_bcpuppet("test.bcpuppet", _make_sample_bcpuppet())["id"]
+    sources = store.sources_dir(aid)
+    sources.mkdir()
+    Image.new("RGB", (16, 24), "red").save(sources / "base.png")
+    (sources / "bald.png").write_bytes(b"old")
+    (sources / "meta.json").write_text('{"dirty": false}')
+    original = {p.name: p.read_bytes() for p in sources.iterdir()}
+    calls = []
+
+    def edit(**kwargs):
+        calls.append(kwargs["prompt"])
+        if len(calls) == 2:
+            if failure == "provider":
+                raise H3Error("offline")
+            if failure == "invalid":
+                return sources / "bald.png"
+        return sources / "base.png"
+
+    replace = Path.replace
+
+    def fail_publish(path, target):
+        if target == sources / "meta.json":
+            raise PermissionError("busy")
+        return replace(path, target)
+
+    monkeypatch.setattr(creator, "_run_layer_edit", edit)
+    monkeypatch.setattr(Path, "replace", fail_publish)
+    with pytest.raises(PermissionError if failure == "publish" else H3Error):
+        creator.regenerate_avatar_layers(avatar_store=store, avatar_id=aid, layer_keys=["bald", "lids"],
+                                         services=None, runtime=None)
+    assert len(calls) == 2
+    assert {p.name: p.read_bytes() for p in sources.iterdir()} == original

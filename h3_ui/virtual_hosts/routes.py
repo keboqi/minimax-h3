@@ -351,7 +351,7 @@ def install_avatar_routes(
             res_payload: dict[str, Any] = {
                 "avatar": entry,
                 "avatars": av_store.list_presets(),
-                "status": f"Created & bound virtual host '{entry['name']}'!",
+                "status": f"Created virtual host '{entry['name']}'!",
             }
             if pid and target_role and assign is not None:
                 res_payload.update(assign(owner, pid, target_role, entry["id"]))
@@ -454,6 +454,7 @@ def install_avatar_routes(
             layer_keys = [str(x) for x in raw_layers if str(x or "").strip()]
         else:
             layer_keys = []
+        layer_keys = list(dict.fromkeys(key.strip().lower() for key in layer_keys if key.strip()))
         if not layer_keys:
             raise H3Error("Select at least one layer to regenerate.")
         custom_note = str(body.get("custom_note") or "").strip()
