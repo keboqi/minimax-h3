@@ -87,7 +87,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     if (stagePreview || !window.H3PodcastAvatar?.createSingleHostPreview) return stagePreview;
     const canvas = $("vh-stage-canvas");
     if (!canvas) return null;
-    stagePreview = window.H3PodcastAvatar.createSingleHostPreview(canvas, {
+    stagePreview = window.H3PodcastAvatar.createSingleHostPreview({
+      canvas,
       apiBase,
       onStateChange: (playing) => {
         if ($("btn-vh-demo")) {
