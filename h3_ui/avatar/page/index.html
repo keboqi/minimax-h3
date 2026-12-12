@@ -326,6 +326,7 @@
           <div class="small muted" id="vh-detail-meta">Click any portrait on the left to preview live 2D lip-sync &amp; eye/head motion.</div>
         </div>
         <div class="row tight" id="vh-custom-actions" hidden>
+          <button type="button" class="btn compact" id="btn-vh-edit-layers" hidden>Edit Layers</button>
           <button type="button" class="btn quiet compact" id="btn-vh-rename">Rename</button>
           <button type="button" class="btn quiet compact danger-text" id="btn-vh-delete">Delete</button>
         </div>
@@ -477,6 +478,37 @@
           <button type="button" class="btn primary" id="btn-vh-create-build" disabled>2. Auto-Generate Layers &amp; Pack .bcpuppet</button>
         </div>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- Edit / Regenerate Avatar Layers Popup Modal -->
+<div id="vh-layers-modal" class="vh-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="vh-layers-title" hidden>
+  <div class="vh-modal-dialog vh-layers-dialog">
+    <div class="vh-modal-head">
+      <div class="row tight wrap">
+        <strong id="vh-layers-title">Edit &amp; Regenerate Layers</strong>
+        <span class="pill quiet-pill mono" id="vh-layers-host-pill"></span>
+      </div>
+      <button type="button" class="btn icon compact" id="btn-close-vh-layers" aria-label="Close" title="Close (Esc)">✕</button>
+    </div>
+    <div class="vh-modal-body stack" style="gap:12px">
+      <div id="vh-layers-cpu-note" class="pill warn" style="display:inline-flex" hidden>Regenerating layers requires Studio GPU (Ideogram 4.6 Dev). You can still inspect saved layer images here.</div>
+      <div class="vh-layers-toolbar">
+        <label class="stack" style="gap:4px;flex:1;min-width:220px">
+          <span class="small muted">Optional adjustment note (appended to selected layer prompt, or leave blank to re-roll with a new seed)</span>
+          <input type="text" id="vh-layers-note" class="field tight" placeholder="e.g. keep mouth slightly smaller, keep hair bangs identical">
+        </label>
+        <div class="row tight" style="align-self:flex-end">
+          <button type="button" class="btn compact quiet" id="btn-vh-layers-clear">Clear Selection</button>
+          <button type="button" class="btn primary compact" id="btn-vh-layers-regen-sel" disabled>Regenerate Selected (0)</button>
+        </div>
+      </div>
+      <div class="row between tight">
+        <span class="small muted">Click <strong>Regenerate</strong> on any layer, or check multiple layers to re-run them together and repack <code>.bcpuppet</code> in-place.</span>
+        <span class="small muted mono" id="vh-layers-status"></span>
+      </div>
+      <div id="vh-layers-grid" class="vh-layers-grid"></div>
     </div>
   </div>
 </div>

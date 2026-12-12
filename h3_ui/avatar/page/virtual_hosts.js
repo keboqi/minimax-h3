@@ -40,6 +40,10 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
   let stagePreview = null;
   let draft = null;
   let busy = ""; // "" | "base" | "import" | "build"
+  let layersBusy = false;
+  let layersData = null; // { avatar_id, name, has_sources, layers: [...] }
+  let layersSelected = new Set();
+  let layersRev = 0;
   let sourceMode = "generate"; // "generate" | "import"
   let mediaItems = [];
   let mediaLoaded = false;
@@ -100,7 +104,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     return stagePreview;
   };
 
-  const selectHost = async (avatarId) => {
+  const selectHost = async (avatarId, { forceReload = false } = {}) => {
     selectedId = avatarId || "";
     const item = catalog.find((a) => a.id === selectedId) || null;
     renderGallery();
@@ -114,9 +118,10 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     }
     if ($("vh-detail-look")) $("vh-detail-look").textContent = item?.look || "";
     if ($("vh-custom-actions")) $("vh-custom-actions").hidden = !(item && item.source === "custom");
+    if ($("btn-vh-edit-layers")) $("btn-vh-edit-layers").hidden = !(item && item.source === "custom" && item.has_sources);
     const pv = ensureStage();
     if (pv && item) {
-      await pv.setHost({ enabled: true, avatar_id: item.id, flip_x: flipX });
+      await pv.setHost({ enabled: true, avatar_id: item.id, flip_x: flipX, forceReload });
     }
   };
 
@@ -153,7 +158,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         onClick: safely(() => selectHost(item.id)),
       }, [
         h("img", {
-          src: `${apiBase}/avatars/${encodeURIComponent(item.id)}/thumb`,
+          src: `${apiBase}/avatars/${encodeURIComponent(item.id)}/thumb${item.updated_at ? `?v=${encodeURIComponent(item.updated_at)}` : ""}`,
           alt: item.name,
           loading: "lazy",
         }),
@@ -376,6 +381,148 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       toast?.(res.status || "Imported custom .bcpuppet virtual host.");
     }));
 
+    const syncLayersUi = (statusOverride = null) => {
+      const canGpu = Boolean(isGpu?.());
+      if ($("vh-layers-cpu-note")) $("vh-layers-cpu-note").hidden = canGpu;
+      const selBtn = $("btn-vh-layers-regen-sel");
+      if (selBtn) {
+        const cnt = layersSelected.size;
+        selBtn.disabled = !canGpu || layersBusy || cnt === 0;
+        selBtn.textContent = layersBusy ? "Regenerating…" : `Regenerate Selected (${cnt})`;
+      }
+      if ($("btn-vh-layers-clear")) $("btn-vh-layers-clear").disabled = layersBusy || layersSelected.size === 0;
+      if ($("vh-layers-note")) $("vh-layers-note").disabled = layersBusy;
+      if (statusOverride !== null && $("vh-layers-status")) {
+        $("vh-layers-status").textContent = statusOverride;
+      }
+    };
+
+    const runRegenerateLayers = async (keys) => {
+      if (layersBusy || !layersData?.avatar_id || !keys?.length) return;
+      const avatarId = layersData.avatar_id;
+      const customNote = ($("vh-layers-note")?.value || "").trim();
+      layersBusy = true;
+      syncLayersUi(`Starting regeneration (${keys.length} layer${keys.length > 1 ? "s" : ""})…`);
+      renderLayersGrid();
+      try {
+        const started = await req("POST", `/avatars/${encodeURIComponent(avatarId)}/layers/regenerate`, {
+          layers: keys,
+          custom_note: customNote,
+        });
+        const done = await waitForVhRun(started.run.id, (r) => {
+          const st = r?.progress?.stage || r?.status || "Regenerating…";
+          const pct = typeof r?.progress?.percent === "number" ? ` (${r.progress.percent}%)` : "";
+          if ($("vh-layers-status")) $("vh-layers-status").textContent = `${st}${pct}`;
+        });
+        const res = done?.result || {};
+        if (Array.isArray(res.avatars)) catalog = res.avatars;
+        if (res.layers) layersData = res.layers;
+        layersRev = Date.now();
+        layersSelected.clear();
+        window.H3PodcastAvatar?.invalidatePuppet?.(avatarId);
+        await selectHost(avatarId, { forceReload: true });
+        syncLayersUi("Updated ✓");
+        toast?.(res.status || "Avatar layers regenerated!");
+      } catch (err) {
+        syncLayersUi("Failed");
+        throw err;
+      } finally {
+        layersBusy = false;
+        syncLayersUi();
+        renderLayersGrid();
+      }
+    };
+
+    const renderLayersGrid = () => {
+      const grid = $("vh-layers-grid");
+      if (!grid) return;
+      const layers = layersData?.layers || [];
+      if (!layers.length) {
+        grid.replaceChildren(h("div", {
+          class: "small muted",
+          style: "grid-column:1/-1;padding:24px;text-align:center",
+          text: "No saved source layers found for this virtual host.",
+        }));
+        return;
+      }
+      const canGpu = Boolean(isGpu?.());
+      const vq = layersRev || Date.now();
+      grid.replaceChildren(...layers.map((layer) => {
+        const isEditable = Boolean(layer.editable);
+        const isSel = isEditable && layersSelected.has(layer.key);
+        const cb = isEditable ? h("input", {
+          type: "checkbox",
+          checked: isSel,
+          disabled: layersBusy || !canGpu,
+        }) : null;
+        if (cb) {
+          cb.addEventListener("change", () => {
+            if (cb.checked) layersSelected.add(layer.key);
+            else layersSelected.delete(layer.key);
+            syncLayersUi();
+            renderLayersGrid();
+          });
+        }
+        return h("div", {
+          class: `vh-layer-card${isSel ? " is-selected" : ""}${!isEditable ? " is-reference" : ""}`,
+        }, [
+          h("div", { class: "vh-layer-head" }, [
+            isEditable
+              ? h("label", {}, [cb, h("span", { text: layer.label, title: layer.label })])
+              : h("span", { text: layer.label, title: layer.label }),
+          ]),
+          h("div", { class: "vh-layer-thumb" }, [
+            layer.exists && layer.image_url
+              ? h("img", { src: `${layer.image_url}?v=${vq}`, alt: layer.label, loading: "lazy" })
+              : h("span", { class: "small muted", text: "Not generated yet" }),
+          ]),
+          h("div", { class: "vh-layer-actions" }, [
+            h("span", { class: "small muted mono", text: layer.key }),
+            isEditable
+              ? h("button", {
+                  type: "button",
+                  class: "btn compact",
+                  disabled: layersBusy || !canGpu,
+                  text: layer.exists ? "Regenerate" : "+ Generate",
+                  onClick: safely(() => runRegenerateLayers([layer.key])),
+                })
+              : h("span", { class: "pill quiet-pill", text: "Base" }),
+          ]),
+        ]);
+      }));
+    };
+
+    const openLayersModal = safely(async () => {
+      const cur = catalog.find((a) => a.id === selectedId);
+      if (!cur || cur.source !== "custom" || !cur.has_sources) return;
+      if ($("vh-layers-host-pill")) $("vh-layers-host-pill").textContent = cur.name;
+      if ($("vh-layers-status")) $("vh-layers-status").textContent = "Loading layers…";
+      if ($("vh-layers-modal")) $("vh-layers-modal").hidden = false;
+      layersSelected.clear();
+      layersRev = Date.now();
+      layersData = await req("GET", `/avatars/${encodeURIComponent(cur.id)}/layers`);
+      syncLayersUi("");
+      renderLayersGrid();
+    });
+    const closeLayersModal = () => {
+      if ($("vh-layers-modal")) $("vh-layers-modal").hidden = true;
+    };
+
+    $("btn-vh-edit-layers")?.addEventListener("click", openLayersModal);
+    $("btn-close-vh-layers")?.addEventListener("click", closeLayersModal);
+    $("vh-layers-modal")?.addEventListener("click", (e) => {
+      if (e.target === $("vh-layers-modal") && !layersBusy) closeLayersModal();
+    });
+    $("btn-vh-layers-clear")?.addEventListener("click", () => {
+      layersSelected.clear();
+      syncLayersUi();
+      renderLayersGrid();
+    });
+    $("btn-vh-layers-regen-sel")?.addEventListener("click", safely(async () => {
+      if (!layersSelected.size) return;
+      await runRegenerateLayers(Array.from(layersSelected));
+    }));
+
     $("btn-vh-rename")?.addEventListener("click", safely(async () => {
       const cur = catalog.find((a) => a.id === selectedId);
       if (!cur || cur.source !== "custom") return;
@@ -424,6 +571,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && $("vh-creator-modal") && !$("vh-creator-modal").hidden) closeModal();
+      if (e.key === "Escape" && $("vh-layers-modal") && !$("vh-layers-modal").hidden && !layersBusy) closeLayersModal();
     });
 
     $("vh-create-style")?.addEventListener("change", () => syncCreatorButtons());

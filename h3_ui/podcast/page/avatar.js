@@ -21,6 +21,14 @@ window.H3PodcastAvatar = (() => {
 
   // ---- Shared Puppet Asset Cache ----
   const modelCache = new Map(); // avatarId -> Promise<LoadedPuppet>
+  const puppetRevs = new Map(); // avatarId -> cache-busting timestamp
+
+  function invalidatePuppet(avatarId) {
+    const id = String(avatarId || "").trim();
+    if (!id) return;
+    modelCache.delete(id);
+    puppetRevs.set(id, Date.now());
+  }
 
   function loadImage(url) {
     return new Promise((resolve, reject) => {
@@ -71,7 +79,9 @@ window.H3PodcastAvatar = (() => {
 
     const promise = (async () => {
       const enc = encodeURIComponent(id);
-      const res = await fetch(`${apiBase}/avatars/${enc}/model.json`);
+      const rev = puppetRevs.get(id);
+      const qs = rev ? `?v=${rev}` : "";
+      const res = await fetch(`${apiBase}/avatars/${enc}/model.json${qs}`);
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.detail || `Could not load avatar ${id} (${res.status})`);
@@ -93,7 +103,7 @@ window.H3PodcastAvatar = (() => {
       }
       const toEntry = (rel) => ({
         rel,
-        url: `${apiBase}/avatars/${enc}/tex/${rel.split("/").map(encodeURIComponent).join("/")}`,
+        url: `${apiBase}/avatars/${enc}/tex/${rel.split("/").map(encodeURIComponent).join("/")}${qs}`,
       });
       const textures = new Map();
       // Load core body/face/eye/mouth layers first with max 3 concurrent requests so audio stem streams never starve.
@@ -1122,7 +1132,7 @@ window.H3PodcastAvatar = (() => {
         renderer.setPuppet(null);
         return;
       }
-      if (id !== preview.avatarId || !renderer.puppet) {
+      if (id !== preview.avatarId || !renderer.puppet || c.forceReload) {
         preview.avatarId = id;
         try {
           const p = await loadPuppet(id, apiBase);
@@ -1223,6 +1233,7 @@ window.H3PodcastAvatar = (() => {
 
   return {
     loadPuppet,
+    invalidatePuppet,
     createDualHostStage,
     createSingleHostPreview,
     HostRigState,

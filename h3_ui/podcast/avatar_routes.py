@@ -344,23 +344,118 @@ def install_avatar_routes(
     @guarded
     def avatar_thumb_route(avatar_id: str):
         path, mime = avatar_store().resolve_thumbnail_path(avatar_id)
-        return file_response(path, cache="public, max-age=86400", media_type=mime)
+        cache_hdr = "private, no-cache" if str(avatar_id).startswith("custom-") else "public, max-age=86400"
+        return file_response(path, cache=cache_hdr, media_type=mime)
 
     @app.get(f"{api}/avatars/{{avatar_id}}/model.json", include_in_schema=False)
     @guarded
     def avatar_model_route(avatar_id: str):
         model = avatar_store().read_model_json(avatar_id)
+        if str(avatar_id).startswith("custom-"):
+            return JSONResponse(content=model, headers={"Cache-Control": "private, no-cache"})
         return model
 
     @app.get(f"{api}/avatars/{{avatar_id}}/tex/{{tex_path:path}}", include_in_schema=False)
     @guarded
     def avatar_texture_route(avatar_id: str, tex_path: str):
         data, mime = avatar_store().read_texture_bytes(avatar_id, tex_path)
+        cache_hdr = "private, no-cache" if str(avatar_id).startswith("custom-") else "public, max-age=86400"
         return Response(
             content=data,
             media_type=mime,
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": cache_hdr},
         )
+
+    @app.get(f"{api}/avatars/{{avatar_id}}/layers", include_in_schema=False)
+    @guarded
+    def avatar_layers_route(avatar_id: str):
+        info = podcast_avatar_creator.list_avatar_source_layers(avatar_store(), avatar_id)
+        enc_id = info["avatar_id"]
+        for layer in info.get("layers") or []:
+            if layer.get("exists"):
+                layer["image_url"] = f"{api}/avatars/{enc_id}/layers/{layer['key']}/image"
+        return info
+
+    @app.get(f"{api}/avatars/{{avatar_id}}/layers/{{layer_key}}/image", include_in_schema=False)
+    @guarded
+    def avatar_layer_image_route(avatar_id: str, layer_key: str):
+        path = podcast_avatar_creator.resolve_avatar_source_layer_image(avatar_store(), avatar_id, layer_key)
+        return file_response(path, cache="private, no-cache", media_type="image/png")
+
+    @app.post(f"{api}/avatars/{{avatar_id}}/layers/regenerate", include_in_schema=False)
+    @guarded
+    def regenerate_avatar_layers_route(avatar_id: str, request: Request, body: dict = Body(...)):
+        if launch_job is None or public_run is None:
+            raise H3Error("Background job runner is unavailable.")
+        gen_services = _require_ideogram_services()
+        owner = owner_of(request)
+        session = session_of(request)
+        raw_layers = body.get("layers")
+        if isinstance(raw_layers, str):
+            layer_keys = [raw_layers]
+        elif isinstance(raw_layers, list):
+            layer_keys = [str(x) for x in raw_layers if str(x or "").strip()]
+        else:
+            layer_keys = []
+        if not layer_keys:
+            raise H3Error("Select at least one layer to regenerate.")
+        custom_note = str(body.get("custom_note") or "").strip()
+        seed = int(body.get("seed") if body.get("seed") is not None else -1)
+        steps = int(body.get("steps") if body.get("steps") is not None else 12)
+        pid = str(body.get("project_id") or "").strip()
+        proj = store().load(pid) if (pid and store is not None) else None
+        rt = services.runtime()
+        av_store = avatar_store()
+
+        def _work(active_run: PageRun) -> Iterator[str]:
+            total = len(layer_keys)
+            step_counter = [0]
+
+            def _report(msg: str) -> None:
+                if msg.startswith("["):
+                    step_counter[0] += 1
+                pct = min(95, int(round((step_counter[0] / max(1, total + 1)) * 100)))
+                if set_run_progress:
+                    set_run_progress(active_run.id, stage=msg, percent=pct)
+
+            yield f"Regenerating {total} layer{'s' if total != 1 else ''} with Ideogram 4.6 Dev…"
+            updated = podcast_avatar_creator.regenerate_avatar_layers(
+                avatar_store=av_store,
+                avatar_id=avatar_id,
+                layer_keys=layer_keys,
+                custom_note=custom_note,
+                seed=seed,
+                steps=steps,
+                services=gen_services,
+                runtime=rt,
+                project=proj,
+                report=_report,
+            )
+            layers_info = podcast_avatar_creator.list_avatar_source_layers(av_store, updated["id"])
+            for layer in layers_info.get("layers") or []:
+                if layer.get("exists"):
+                    layer["image_url"] = f"{api}/avatars/{updated['id']}/layers/{layer['key']}/image"
+            if set_run_progress:
+                set_run_progress(active_run.id, stage="Layers updated", percent=100)
+            active_run.result = {
+                "avatar": updated,
+                "avatars": av_store.list_presets(),
+                "layers": layers_info,
+                "status": f"Regenerated {total} layer{'s' if total != 1 else ''} for '{updated['name']}'!",
+            }
+            yield active_run.result["status"]
+
+        run = launch_job(
+            owner=owner,
+            session=session,
+            project_id=pid or "avatar_creator",
+            kind="avatar_regen",
+            family="ideogram4",
+            values=[],
+            status=f"Regenerating {len(layer_keys)} avatar layer{'s' if len(layer_keys) != 1 else ''}…",
+            work_gen=_work,
+        )
+        return {"run": public_run(run, pid or "avatar_creator")}
 
     @app.post(f"{api}/avatars/upload", include_in_schema=False)
     @guarded

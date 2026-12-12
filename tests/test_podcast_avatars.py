@@ -983,6 +983,150 @@ def test_rest_pose_matches_base_portrait_even_with_bald_temple_artifacts(tmp_pat
         assert int(talk_im[ly, lx, 3]) == 0
 
 
+def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, monkeypatch):
+    """Creating an avatar persists .sources/, supports regenerating individual layers in-place, and preserves sources across Workshop sync."""
+    from types import SimpleNamespace
+    import time
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from h3_app.config import RuntimeConfig
+    from h3_app.generation.results import GenerationUpdate
+    from h3_app.jobs import JOBS
+    from h3_app.podcast import avatar_creator
+    from h3_app.project_transfer import export_project_archive, import_project_archive
+    from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+    from h3_ui.avatar import AvatarPageServices, install_avatar_page
+    from h3_ui.podcast import avatar_routes
+
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    ws_dir = tmp_path / "ws_src"
+    ws_store = WorkspaceStore(tmp_path / "ws_store_src")
+    comfy_dir = tmp_path / "comfy"
+    (comfy_dir / "input").mkdir(parents=True)
+    monkeypatch.setenv("H3_WORKSPACE_DIR", str(ws_dir))
+    monkeypatch.setattr(JOBS, "store", ws_store)
+    monkeypatch.setattr(avatar_routes, "is_cpu_only", lambda: False)
+    monkeypatch.setattr(avatar_creator.haru_serving, "evict_haru_server", lambda **_kw: None)
+
+    recorded_prompts: list[str] = []
+
+    def _fake_ideogram(req, _services, runtime, *, progress=None):
+        recorded_prompts.append(req.prompt)
+        yield GenerationUpdate(None, "Running Ideogram 4.6 Dev…")
+        if "segmentation map" in req.prompt:
+            yield GenerationUpdate([str(paths["partmap"])], "done")
+        elif "smooth and bare" in req.prompt:
+            yield GenerationUpdate([str(paths["bald"])], "done")
+        elif "blink" in req.prompt:
+            yield GenerationUpdate([str(paths["lids"])], "done")
+        elif "Edit ONLY the mouth" in req.prompt:
+            yield GenerationUpdate([str(paths["mouth_open"])], "done")
+        elif "Change ONLY the facial expression" in req.prompt:
+            yield GenerationUpdate([str(paths["smile"])], "done")
+        else:
+            yield GenerationUpdate([str(paths["base"])], "done")
+
+    monkeypatch.setattr(avatar_creator, "generate_ideogram46", _fake_ideogram)
+
+    rt = RuntimeConfig(
+        script_dir=Path.cwd(),
+        comfy_url="http://127.0.0.1:8188",
+        comfy_dir=comfy_dir,
+        models_config=tmp_path / "models.json",
+        outputs_dir=tmp_path / "outputs",
+    )
+    app = FastAPI()
+    install_owner_cookie(app, ws_store)
+    install_avatar_page(
+        app,
+        services=AvatarPageServices(
+            runtime=lambda: rt,
+            free_gpu=lambda: None,
+            generation_services=lambda: SimpleNamespace(),
+            library=lambda: None,
+        ),
+    )
+
+    client = TestClient(app)
+
+    def _poll_vh_run(run_id: str) -> dict:
+        for _ in range(80):
+            r = client.get(f"/avatar/api/vh-runs/{run_id}").json()["run"]
+            if not r["active"]:
+                assert not r.get("error"), f"VH run failed: {r.get('error')}"
+                return r["result"]
+            time.sleep(0.05)
+        raise AssertionError("VH run timed out")
+
+    # 1. Import base portrait + build custom avatar (fast preset: no expressions yet)
+    imp = client.post(
+        "/avatar/api/avatars/create/import-base",
+        data={"style": "anime"},
+        files={"file": ("base.png", paths["base"].read_bytes(), "image/png")},
+    )
+    assert imp.status_code == 200
+    draft_id = imp.json()["draft"]["draft_id"]
+
+    started = client.post(
+        "/avatar/api/avatars/create/build",
+        json={"draft_id": draft_id, "name": "Regen Host", "expression_preset": "none"},
+    )
+    assert started.status_code == 200
+    built = _poll_vh_run(started.json()["run"]["id"])
+    aid = built["avatar"]["id"]
+    assert built["avatar"]["has_sources"] is True
+
+    # 2. List editable layers
+    layers_resp = client.get(f"/avatar/api/avatars/{aid}/layers")
+    assert layers_resp.status_code == 200
+    layers_payload = layers_resp.json()
+    assert layers_payload["has_sources"] is True
+    by_key = {item["key"]: item for item in layers_payload["layers"]}
+    assert by_key["base"]["editable"] is False and by_key["base"]["exists"] is True
+    assert by_key["mouth_open"]["editable"] is True and by_key["mouth_open"]["exists"] is True
+    assert by_key["expr_shy"]["editable"] is True and by_key["expr_shy"]["exists"] is False
+
+    img_resp = client.get(f"/avatar/api/avatars/{aid}/layers/mouth_open/image")
+    assert img_resp.status_code == 200
+    assert img_resp.headers["content-type"] == "image/png"
+    assert "no-cache" in img_resp.headers.get("cache-control", "")
+
+    # 3. Regenerate ONLY mouth_open + generate expr_shy with a custom note
+    recorded_prompts.clear()
+    regen_start = client.post(
+        f"/avatar/api/avatars/{aid}/layers/regenerate",
+        json={"layers": ["mouth_open", "expr_shy"], "custom_note": "keep mouth neat and centered"},
+    )
+    assert regen_start.status_code == 200
+    regen_res = _poll_vh_run(regen_start.json()["run"]["id"])
+    assert regen_res["avatar"]["id"] == aid  # ID preserved in-place!
+    assert len(recorded_prompts) == 2
+    assert all("keep mouth neat and centered" in p for p in recorded_prompts)
+
+    # Repacked model.json now includes expr_shy!
+    model_after = client.get(f"/avatar/api/avatars/{aid}/model.json").json()
+    layer_ids = {l["id"] for l in model_after["layers"]}
+    assert "expr_shy" in layer_ids
+    assert any(item["key"] == "expr_shy" and item["exists"] for item in regen_res["layers"]["layers"])
+
+    # 4. Persistent Workshop sync exports & imports .sources/ too
+    archive_path = tmp_path / "vh_sync.zip"
+    export_project_archive("virtual_host", aid, archive_path, store=None, runtime=rt)
+
+    ws_dst = tmp_path / "ws_dst"
+    monkeypatch.setenv("H3_WORKSPACE_DIR", str(ws_dst))
+    import_project_archive(archive_path, store=None, runtime=rt, conflict="overwrite")
+    dst_store = podcast_avatars.VirtualHostStore.for_runtime(rt)
+    assert dst_store.has_editable_sources(aid) is True
+    assert (dst_store.sources_dir(aid) / "expr_shy.png").is_file()
+
+    # 5. Deleting custom avatar removes .sources/ cleanly
+    assert dst_store.delete_custom_avatar(aid) is True
+    assert not dst_store.sources_dir(aid).exists()
+
+
+
 
 
 

@@ -451,6 +451,8 @@ class PodcastAvatarStore:
                 "source": "custom",
                 "license": "Custom",
                 "cached": True,
+                "has_sources": self.has_editable_sources(aid),
+                "updated_at": str(entry.get("updated_at") or entry.get("created_at") or ""),
             })
         return out
 
@@ -549,6 +551,84 @@ class PodcastAvatarStore:
         self._save_custom_index(entries)
         return {**entry, "zh": "", "age": "", "source": "custom", "license": "Custom", "cached": True}
 
+    def sources_dir(self, avatar_id: str) -> Path:
+        aid = normalize_avatar_id(avatar_id)
+        if not aid or not aid.startswith("custom-"):
+            raise H3Error("Only custom virtual hosts have editable layer sources.")
+        return self.custom_dir / f"{aid}.sources"
+
+    def has_editable_sources(self, avatar_id: str) -> bool:
+        aid = normalize_avatar_id(avatar_id)
+        if not aid or not aid.startswith("custom-"):
+            return False
+        return (self.custom_dir / f"{aid}.sources" / "base.png").is_file()
+
+    def update_custom_bcpuppet(
+        self,
+        avatar_id: str,
+        raw_bytes: bytes,
+        *,
+        thumb_webp: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Atomically replace an existing custom `.bcpuppet` package in-place, preserving its ID."""
+        aid = normalize_avatar_id(avatar_id)
+        if not aid or not aid.startswith("custom-"):
+            raise H3Error("Only custom virtual hosts can be updated.")
+        model = validate_bcpuppet_bytes(raw_bytes)
+        target = self.custom_dir / f"{aid}.bcpuppet"
+        if not target.is_file():
+            raise H3Error(f"Custom virtual host '{aid}' not found.")
+        with path_lock(target):
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=target.parent,
+                    prefix=f".{target.stem}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    tmp_path = Path(handle.name)
+                    handle.write(raw_bytes)
+                tmp_path.replace(target)
+            except Exception:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+                raise
+            if thumb_webp:
+                (self.custom_dir / f"{aid}.webp").write_bytes(thumb_webp)
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._meta_lock:
+            entries = self._load_custom_index()
+            found: dict[str, Any] | None = None
+            for entry in entries:
+                if entry.get("id") == aid:
+                    entry["look"] = f"Custom .bcpuppet ({len(model.get('layers') or [])} layers)"
+                    entry["updated_at"] = now
+                    found = dict(entry)
+                    break
+            if found is None:
+                found = {
+                    "id": aid,
+                    "name": str(model.get("name") or aid)[:60],
+                    "style": str((model.get("profile") or {}).get("id") or "custom")[:32],
+                    "gender": "",
+                    "look": f"Custom .bcpuppet ({len(model.get('layers') or [])} layers)",
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                entries.append(found)
+            self._save_custom_index(entries)
+        return {
+            **found,
+            "zh": "",
+            "age": "",
+            "source": "custom",
+            "license": "Custom",
+            "cached": True,
+            "has_sources": self.has_editable_sources(aid),
+        }
+
     def list_custom_avatars(self) -> list[dict[str, Any]]:
         """Return only user-created / uploaded custom `.bcpuppet` virtual hosts."""
         out: list[dict[str, Any]] = []
@@ -570,6 +650,7 @@ class PodcastAvatarStore:
                 "source": "custom",
                 "license": "Custom",
                 "cached": True,
+                "has_sources": self.has_editable_sources(aid),
             })
         return out
 
@@ -622,6 +703,10 @@ class PodcastAvatarStore:
             if p.is_file():
                 p.unlink(missing_ok=True)
                 removed = True
+        src_dir = self.custom_dir / f"{aid}.sources"
+        if src_dir.is_dir():
+            shutil.rmtree(src_dir, ignore_errors=True)
+            removed = True
         entries = [e for e in self._load_custom_index() if e.get("id") != aid]
         self._save_custom_index(entries)
         return removed

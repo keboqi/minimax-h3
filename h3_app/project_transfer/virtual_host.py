@@ -42,6 +42,14 @@ def _export_virtual_host(plan_out: _ExportPlan, avatar_id: str, *, runtime) -> s
             thumb_ext = ext
             break
 
+    src_dir = store.custom_dir / f"{entry['id']}.sources"
+    source_files: list[str] = []
+    if src_dir.is_dir():
+        for item in sorted(src_dir.iterdir()):
+            if item.is_file() and item.suffix.lower() in {".png", ".json"}:
+                plan_out.add_file(item, f"sources/{item.name}")
+                source_files.append(item.name)
+
     portable_meta = {
         "id": entry["id"],
         "name": entry["name"],
@@ -49,6 +57,7 @@ def _export_virtual_host(plan_out: _ExportPlan, avatar_id: str, *, runtime) -> s
         "gender": entry.get("gender") or "",
         "look": entry.get("look") or "Custom .bcpuppet package",
         "thumb_ext": thumb_ext,
+        "source_files": source_files,
     }
     plan_out.writestr("virtual_host.json", json.dumps(portable_meta, ensure_ascii=False, indent=2))
     return str(entry.get("name") or avatar_id)
@@ -128,7 +137,7 @@ def _import_virtual_host(
         pkg_dest = _contained_path(store.custom_dir, store.custom_dir / f"{target_id}.bcpuppet")
         thumb_ext = str(raw_meta.get("thumb_ext") or "").strip().lower()
         thumb_bytes: bytes | None = None
-        if thumb_ext in _THUMB_EXTS and f"thumb{thumb_ext}" in src.names:
+        if thumb_ext in _THUMB_EXTS and src.has_entry(f"thumb{thumb_ext}"):
             thumb_bytes = src.read_bytes(f"thumb{thumb_ext}")
 
         with _StagingTransaction() as tx:
@@ -138,6 +147,18 @@ def _import_virtual_host(
                 thumb_dest = _contained_path(store.custom_dir, store.custom_dir / f"{target_id}{thumb_ext}")
                 staged_thumb = tx.stage_file(thumb_dest)
                 staged_thumb.write_bytes(thumb_bytes)
+            # Restore editable layer sources if bundled in the export archive
+            src_names = [n for n in src.prefix_entries("sources/") if "/" not in n[len("sources/"):]]
+            if src_names:
+                src_dest_dir = _contained_path(store.custom_dir, store.custom_dir / f"{target_id}.sources")
+                src_dest_dir.mkdir(parents=True, exist_ok=True)
+                for sname in src_names:
+                    fname = sname[len("sources/"):]
+                    if Path(fname).suffix.lower() not in {".png", ".json"}:
+                        continue
+                    s_dest = _contained_path(src_dest_dir, src_dest_dir / fname)
+                    staged_s = tx.stage_file(s_dest)
+                    staged_s.write_bytes(src.read_bytes(sname))
             tx.commit()
 
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
