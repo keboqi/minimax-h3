@@ -1566,39 +1566,35 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         status: str,
         work_gen: Callable[[PageRun], Any],
     ) -> PageRun:
-        def _runner(active_run: PageRun):
-            def _work(*_args):
-                try:
-                    for msg in work_gen(active_run):
-                        yield (msg,)
-                except Exception as exc:
-                    print(f"[avatar:{kind}] ERROR: {exc}", flush=True)
-                    raise
+        run = PageRun(owner=owner, storyboard_id=project_id, kind=kind, status=status)
+        with vh_runs.lock:
+            live_ids = set(vh_runs.items.keys())
+            for old_id in list(vh_run_meta):
+                if old_id not in live_ids:
+                    vh_run_meta.pop(old_id, None)
+            vh_run_meta[run.id] = {"started_at": time.time(), "stage": kind, "percent": None}
 
-            return owned_generation(
-                _work,
-                family=family,
-                job_id=active_run.id,
-                on_job=lambda job_id: active_run.attach(job_id),
-            )(*values, session)
+        def _work(active_run: PageRun) -> None:
+            try:
+                with _llm_gemini.owner_context(owner):
+                    for msg in run_job(active_run, owner, session, family, values, lambda *_a: work_gen(active_run)):
+                        active_run.status = str(msg)
+            except Exception as exc:
+                print(f"[avatar:{active_run.kind}] ERROR: {exc}", flush=True)
+                raise
 
-        run = vh_runs.start(
-            owner,
-            project_id,
-            kind,
-            status,
-            lambda active_run: run_job(active_run, lambda: _runner(active_run), lambda updates: updates[-1] if updates else None),
-        )
-        return run
+        return vh_runs.start(run, _work)
 
     @app.get(f"{API}/vh-runs/{{run_id}}", include_in_schema=False)
     @guarded
     def get_vh_run(run_id: str, request: Request):
         owner = owner_of(request)
-        run = vh_runs.get(run_id)
-        if run is None or run.owner != owner:
-            raise HTTPException(status_code=404, detail="Run not found")
-        return {"run": _vh_public_run(run, run.project)}
+        with vh_runs.lock:
+            run = vh_runs.items.get(run_id)
+            if run is None or run.owner != owner:
+                raise HTTPException(status_code=404, detail="Run not found")
+            data = _vh_public_run(run, run.storyboard_id)
+        return {"run": data}
 
     install_avatar_routes(
         app,

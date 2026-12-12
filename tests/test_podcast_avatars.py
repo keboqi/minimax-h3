@@ -742,12 +742,33 @@ def test_virtual_host_shared_avatar_page_and_workshop_sync(tmp_path: Path, monke
     shared_a = podcast_avatars.VirtualHostStore.for_runtime(rt_a)
     assert shared_a.get_custom_avatar(legacy_entry["id"]) is not None
 
-    # 2. Mount /avatar/ page and test Virtual Host routes (list, upload, rename, prompt, puppet.js)
+    # 2. Mount /avatar/ page and test Virtual Host routes (list, upload, rename, prompt, puppet.js, create/base + vh-runs)
+    import time
+    from types import SimpleNamespace
+    from h3_app.generation.results import GenerationUpdate
+    from h3_app.podcast import avatar_creator
+    from h3_ui.podcast import avatar_routes
+
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    (tmp_path / "ComfyUI" / "input").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(avatar_routes, "is_cpu_only", lambda: False)
+    monkeypatch.setattr(avatar_creator.haru_serving, "evict_haru_server", lambda **_kw: None)
+    monkeypatch.setattr(
+        avatar_creator,
+        "generate_qwen_image21",
+        lambda _req, _svcs, _rt, *, progress=None: iter([GenerationUpdate([str(paths["base"])], "done")]),
+    )
+
     app = FastAPI()
     install_owner_cookie(app, ws_store_a)
     install_avatar_page(
         app,
-        services=AvatarPageServices(runtime=lambda: rt_a, free_gpu=lambda: None, gpu=False),
+        services=AvatarPageServices(
+            runtime=lambda: rt_a,
+            free_gpu=lambda: None,
+            generation_services=lambda: SimpleNamespace(),
+            gpu=True,
+        ),
     )
     client = TestClient(app)
     assert client.get("/avatar/puppet.js").status_code == 200
@@ -758,6 +779,25 @@ def test_virtual_host_shared_avatar_page_and_workshop_sync(tmp_path: Path, monke
     r_ren = client.patch(f"/avatar/api/avatars/{legacy_entry['id']}", json={"name": "Migrated Host"})
     assert r_ren.status_code == 200
     assert r_ren.json()["avatar"]["name"] == "Migrated Host"
+
+    # Real POST /avatar/api/avatars/create/base + poll /avatar/api/vh-runs/{run_id}
+    r_base = client.post(
+        "/avatar/api/avatars/create/base",
+        data={"prompt": "friendly anime host", "style": "anime", "base_model": "qwen_image21"},
+    )
+    assert r_base.status_code == 200, r_base.text
+    run_id = r_base.json()["run"]["id"]
+    done_run = None
+    for _ in range(100):
+        poll = client.get(f"/avatar/api/vh-runs/{run_id}")
+        assert poll.status_code == 200, poll.text
+        done_run = poll.json()["run"]
+        if not done_run["active"]:
+            break
+        time.sleep(0.05)
+    assert done_run and not done_run["active"] and not done_run.get("error"), done_run
+    assert done_run["result"]["draft"]["draft_id"].startswith("avd_")
+    assert client.get(done_run["result"]["preview_url"]).status_code == 200
 
     # 3. Persistent Workshop Sync: list -> export from Server A -> import into Server B
     local_a = list_local_projects(None, rt_a)
