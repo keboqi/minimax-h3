@@ -382,6 +382,20 @@
             </label>
           </div>
 
+          <div id="vh-custom-style-box" class="vh-grid-2" hidden>
+            <label class="stack" style="gap:4px">
+              <span class="small muted">Custom art style</span>
+              <input type="text" id="vh-create-custom-style" class="field tight" placeholder="e.g. 1990s cel anime, watercolor ink wash, 16-bit pixel art">
+            </label>
+            <label class="stack" style="gap:4px">
+              <span class="small muted">Canvas aspect</span>
+              <select id="vh-create-custom-aspect" class="field tight">
+                <option value="2:3" selected>Portrait 2:3 (1024×1536)</option>
+                <option value="1:1">Square 1:1 (1024×1024)</option>
+              </select>
+            </label>
+          </div>
+
           <div class="seg" role="group" aria-label="Base portrait source" id="vh-create-source-seg">
             <button type="button" class="seg-btn" data-src="generate" aria-pressed="true">Generate Here</button>
             <button type="button" class="seg-btn" data-src="import" aria-pressed="false">Upload / Media</button>

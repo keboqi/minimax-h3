@@ -65,89 +65,88 @@ DEFAULT_BASE_IMAGE_MODEL = "qwen_image21"
 
 AVATAR_STYLES: dict[str, dict[str, Any]] = {
     "anime": {
-        "label": "Soft Anime (1024×1536)",
+        "label": "Soft Anime (2:3 · 1024×1536)",
         "profile_id": "anime_half",
         "width": 1024,
         "height": 1536,
         "i2i_lead": (
-            "Redraw the exact subject from the attached reference image as a 2D Japanese anime VTuber / Live2D illustration "
-            "(stylized 2D hand-drawn art—NOT a photograph), keeping the subject's original identity, anatomy, and traits unchanged."
+            "Redraw the exact subject from the attached reference image in a polished modern 2D Japanese anime / Live2D style "
+            "(hand-drawn 2D illustration—NOT a photograph), keeping the subject's original identity, anatomy, and traits unchanged."
         ),
         "style_prompt": (
-            "Polished modern Japanese 2D anime Live2D bust illustration: crisp thin dark anime line art, large expressive glossy anime eyes "
-            "with gradient irises and bright white catchlights, cel-and-soft shading with clean highlights, soft even studio lighting."
+            "Polished modern 2D Japanese anime Live2D bust illustration: crisp variable-weight dark linework, luminous glossy anime eyes "
+            "with gradient irises and crisp catchlights, smooth cel-and-soft shading with clean highlights, soft even studio lighting."
         ),
         "framing_prompt": (
             "Vertical 2:3 half-body portrait from above the top of the head down to the chest/waist, head occupying the upper ~40% of the frame, "
-            "generous solid green margin above the head/hair/hat."
+            "generous solid green margin above the head/hat."
         ),
     },
     "chibi": {
-        "label": "Chibi · Cute Q-Version (1024×1536)",
+        "label": "Chibi · Q-Version (2:3 · 1024×1536)",
         "profile_id": "chibi",
         "width": 1024,
         "height": 1536,
         "i2i_lead": (
-            "Redraw the exact subject from the attached reference image as a super-deformed 2D Q-version CHIBI illustration "
-            "(cute 2D cartoon chibi art—NOT a photograph), keeping the subject's original identity and traits unchanged."
+            "Redraw the exact subject from the attached reference image in a cute super-deformed 2D Q-version chibi style "
+            "(2D cartoon chibi art—NOT a photograph), keeping the subject's original identity and recognizable traits unchanged."
         ),
         "style_prompt": (
-            "Classic 2D Japanese chibi / Nendoroid-style illustration: huge oversized cute round chibi head, giant sparkling round eyes, "
-            "simplified small facial features, tiny petite chibi shoulders and upper torso (2-head-tall chibi proportions), "
-            "clean dark outlines, vibrant cel-and-soft shading."
+            "Classic 2D chibi / Nendoroid-style illustration: oversized round head, large sparkling eyes, simplified compact facial features, "
+            "petite 2-head-tall shoulders and upper torso, clean dark outlines, vibrant cel-and-soft shading."
         ),
         "framing_prompt": (
-            "Vertical 2:3 cute chibi character portrait: oversized chibi head occupying the upper ~55% of the frame, tiny chibi upper body below, "
-            "generous solid green margin above the top of the head/hair/hat."
+            "Vertical 2:3 cute chibi portrait: oversized head occupying the upper ~55% of the frame, tiny upper torso below, "
+            "generous solid green margin above the top of the head/hat."
         ),
     },
-    "mascot": {
-        "label": "Cartoon / Street Art (1024×1024)",
+    "flat": {
+        "label": "Flat Vector (1:1 · 1024×1024)",
+        "profile_id": "flat_half",
+        "width": 1024,
+        "height": 1024,
+        "i2i_lead": (
+            "Redraw the exact subject from the attached reference image in a clean flat 2D editorial vector illustration style "
+            "(flat vector art—NOT a photograph, NO photorealistic shading), keeping the subject's original identity and traits unchanged."
+        ),
+        "style_prompt": (
+            "Clean flat 2D vector illustration: uniform bold dark outlines, crisp solid colour fills with at most one cel shadow shade per colour, "
+            "simplified expressive eyes and features, cohesive limited palette."
+        ),
+        "framing_prompt": (
+            "Square 1:1 head-and-shoulders bust portrait, head taking about 45% of the image height, cut cleanly below the shoulders, "
+            "generous solid green margin above the head/hat."
+        ),
+    },
+    "cartoon": {
+        "label": "Bold Cartoon / Cel (1:1 · 1024×1024)",
         "profile_id": "mascot",
         "width": 1024,
         "height": 1024,
         "i2i_lead": (
-            "Redraw the exact subject from the attached reference image as a bold 2D Western cartoon / street-art bust illustration "
-            "(crisp inked cartoon art—NOT a photograph), keeping the subject's original identity, anatomy, and traits unchanged."
+            "Redraw the exact subject from the attached reference image in a bold 2D Western animation / cel-shaded cartoon style "
+            "(crisp inked 2D art—NOT a photograph), keeping the subject's original identity, anatomy, and traits unchanged."
         ),
         "style_prompt": (
-            "Bold 2D Western cartoon / vinyl-sticker illustration: confident clean dark ink outlines, crisp cel shading with vibrant saturated colours, "
-            "expressive cartoon eyes with clear white sclera, clean graphic shapes, studio-even lighting."
+            "Bold 2D cel-shaded cartoon illustration: confident tapered black ink outlines, crisp two-tone cel shadows, vibrant saturated colours, "
+            "expressive cartoon eyes with clear white sclera, clean graphic shapes, even studio lighting."
         ),
         "framing_prompt": (
             "Square 1:1 head-and-shoulders bust portrait, head taking about 50% of the image height, cut cleanly below the shoulders, "
             "generous solid green margin above the head/hat."
         ),
     },
-    "flat": {
-        "label": "Flat Vector (1024×1024)",
-        "profile_id": "flat_half",
-        "width": 1024,
-        "height": 1024,
-        "i2i_lead": (
-            "Redraw the exact subject from the attached reference image as a 100% flat 2D cartoon vector illustration "
-            "(flat vector art—NOT a photograph, NO realistic shading), keeping the subject's original identity and traits unchanged."
-        ),
-        "style_prompt": (
-            "Clean flat 2D vector cartoon illustration, thick even dark outlines, flat solid colour blocks with at most one cel shadow shade per colour, "
-            "simplified expressive cartoon eyes and features, limited crisp palette."
-        ),
-        "framing_prompt": (
-            "Square 1:1 head-and-shoulders cartoon bust portrait, head taking about 45% of the image height, cut cleanly below the shoulders, "
-            "generous solid green margin above the head/hair/hat."
-        ),
-    },
     "cartoon3d": {
-        "label": "3D Vinyl Toy / Animated Film (1024×1536)",
+        "label": "3D Stylized Figurine (2:3 · 1024×1536)",
         "profile_id": "anime_half",
         "width": 1024,
         "height": 1536,
         "i2i_lead": (
-            "Redraw the exact subject from the attached reference image as a stylized 3D designer vinyl toy / modern animated film bust, "
+            "Redraw the exact subject from the attached reference image as a stylized 3D matte-satin vinyl figurine / animated-feature bust, "
             "keeping the subject's original identity, anatomy, and traits unchanged."
         ),
         "style_prompt": (
-            "Polished stylized 3D animated-film / vinyl-figurine character portrait: smooth matte-satin sculpted surfaces, clean silhouette, "
+            "Stylized 3D animated-film / designer vinyl figurine portrait: smooth sculpted matte-satin surfaces, clean readable silhouette, "
             "large glossy expressive eyes with crisp white sclera and bright catchlights, soft rimless studio lighting."
         ),
         "framing_prompt": (
@@ -155,61 +154,80 @@ AVATAR_STYLES: dict[str, dict[str, Any]] = {
             "generous solid green margin above the head/hat."
         ),
     },
-    "comic": {
-        "label": "Graphic Novel / Cel Comic (1024×1536)",
-        "profile_id": "anime_half",
-        "width": 1024,
-        "height": 1536,
-        "i2i_lead": (
-            "Redraw the exact subject from the attached reference image as a bold inked graphic-novel / comic-book illustration, "
-            "keeping the subject's original identity, anatomy, and traits unchanged."
-        ),
-        "style_prompt": (
-            "Modern graphic-novel / cel-shaded comic illustration: sharp variable-weight black ink linework, crisp two-tone cel shadows, "
-            "vivid balanced colour palette, expressive eyes with clear white sclera, clean studio lighting."
-        ),
-        "framing_prompt": (
-            "Vertical 2:3 half-body portrait from above the top of the head down to the chest, head occupying the upper ~42% of the frame, "
-            "generous solid green margin above the head/hat."
-        ),
-    },
     "painterly": {
-        "label": "Soft Painterly / Storybook (1024×1536)",
+        "label": "Storybook Painterly (2:3 · 1024×1536)",
         "profile_id": "painterly",
         "width": 1024,
         "height": 1536,
         "i2i_lead": (
-            "Redraw the exact subject from the attached reference image as a warm digital-painted storybook / concept-art portrait, "
+            "Redraw the exact subject from the attached reference image as a hand-painted digital gouache / storybook concept-art portrait, "
             "keeping the subject's original identity, anatomy, and traits unchanged."
         ),
         "style_prompt": (
-            "Warm stylized digital storybook painting: soft painterly brushwork with clean readable edges, gentle colour gradients, "
-            "expressive luminous eyes with visible white sclera, cohesive inviting studio lighting."
+            "Warm hand-painted digital gouache / storybook illustration: soft textured brushwork with clean readable silhouette edges, "
+            "gentle tonal gradients, expressive luminous eyes with visible white sclera, cohesive inviting studio lighting."
         ),
         "framing_prompt": (
-            "Vertical 2:3 half-body portrait from above the top of the head down to the chest, head occupying the upper ~42% of the frame, "
+            "Vertical 2:3 half-body portrait from above the top of the head down to the chest/waist, head occupying the upper ~42% of the frame, "
             "generous solid green margin above the head/hat."
         ),
     },
-    "pixel": {
-        "label": "Retro Pixel Art (1024×1024)",
-        "profile_id": "flat_half",
+    "custom": {
+        "label": "Custom Style…",
+        "profile_id": "anime_half",
         "width": 1024,
-        "height": 1024,
+        "height": 1536,
         "i2i_lead": (
-            "Redraw the exact subject from the attached reference image as a crisp 2D retro pixel-art portrait, "
-            "keeping the subject's original identity, anatomy, and traits unchanged."
+            "Redraw the exact subject from the attached reference image in the requested custom illustration style "
+            "(stylized art—NOT a raw photograph), keeping the subject's original identity, anatomy, and traits unchanged."
         ),
-        "style_prompt": (
-            "Crisp high-bit 16-bit/32-bit retro pixel-art bust illustration: clean deliberate pixel clusters, crisp dark pixel outlines, "
-            "expressive pixel eyes with clear white sclera, vibrant limited palette, zero blur or anti-aliasing haze."
-        ),
+        "style_prompt": "Stylized illustrated bust portrait with clean silhouette, expressive eyes with visible white sclera, and even studio lighting.",
         "framing_prompt": (
-            "Square 1:1 head-and-shoulders pixel-art portrait, head taking about 48% of the image height, cut cleanly below the shoulders, "
-            "generous solid green margin above the head/hat."
+            "Centered head-and-shoulders / half-body bust portrait with generous solid green margin above the head/hat."
         ),
     },
 }
+
+_STYLE_ALIASES: dict[str, str] = {
+    "mascot": "cartoon",
+    "comic": "cartoon",
+    "pixel": "flat",
+}
+
+
+def resolve_avatar_style(style: str = "anime", *, custom_style: str = "", custom_aspect: str = "2:3") -> tuple[str, dict[str, Any]]:
+    """Resolve a style preset (or custom style + aspect ratio) into `(style_key, style_spec)`."""
+    raw = str(style or "anime").strip().lower()
+    key = _STYLE_ALIASES.get(raw, raw)
+    if key not in AVATAR_STYLES:
+        key = "anime"
+    spec = dict(AVATAR_STYLES[key])
+    if key == "custom":
+        aspect = str(custom_aspect or "2:3").strip()
+        if aspect == "1:1":
+            spec["width"] = 1024
+            spec["height"] = 1024
+            spec["profile_id"] = "flat_half"
+            spec["framing_prompt"] = (
+                "Square 1:1 head-and-shoulders bust portrait, head taking about 48% of the image height, cut cleanly below the shoulders, "
+                "generous solid green margin above the head/hat."
+            )
+        else:
+            spec["width"] = 1024
+            spec["height"] = 1536
+            spec["profile_id"] = "anime_half"
+            spec["framing_prompt"] = (
+                "Vertical 2:3 half-body bust portrait from above the top of the head down to the chest/waist, head occupying the upper ~42% of the frame, "
+                "generous solid green margin above the head/hat."
+            )
+        clean_custom = " ".join(str(custom_style or "").split()).strip()
+        if clean_custom:
+            spec["style_prompt"] = f"Art style: {clean_custom}. Clean readable silhouette and even studio lighting."
+            spec["i2i_lead"] = (
+                f"Redraw the exact subject from the attached reference image in this exact art style: {clean_custom} "
+                "(keeping the subject's original identity, anatomy, and traits unchanged)."
+            )
+    return key, spec
 
 BASE_RIG_SYSTEM_PROMPT = (
     "2D virtual podcast host character sheet for Live2D/puppet rigging (NOT a photo). "
@@ -315,10 +333,12 @@ def build_base_portrait_prompt(
     user_prompt: str,
     *,
     style: str = "anime",
+    custom_style: str = "",
+    custom_aspect: str = "2:3",
     has_reference: bool = False,
 ) -> str:
-    """Put target 2D art style FIRST (especially for I2I photo-to-anime/chibi transfer), then rig constraints."""
-    st = AVATAR_STYLES.get(style) or AVATAR_STYLES["anime"]
+    """Put target art style FIRST (especially for I2I style transfer), then framing & rigging constraints."""
+    _key, st = resolve_avatar_style(style, custom_style=custom_style, custom_aspect=custom_aspect)
     desc = " ".join(str(user_prompt or "").split()).strip()
     parts: list[str] = []
     if has_reference:
@@ -332,7 +352,7 @@ def build_base_portrait_prompt(
     if desc:
         parts.append(f"Character details: {desc}")
     elif not has_reference:
-        parts.append("Character details: friendly young adult podcast host in casual studio attire.")
+        parts.append("Character details: friendly podcast host in casual studio attire.")
     return " ".join(parts)
 
 
@@ -540,6 +560,8 @@ def generate_base_avatar(
     avatar_root: Path,
     user_prompt: str,
     style: str = "anime",
+    custom_style: str = "",
+    custom_aspect: str = "2:3",
     base_model: str = DEFAULT_BASE_IMAGE_MODEL,
     reference_image_path: Path | None = None,
     seed: int = -1,
@@ -550,9 +572,8 @@ def generate_base_avatar(
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
     """Generate a front-facing virtual host base portrait with the chosen image model (T2I or I2I)."""
-    style_key = style if style in AVATAR_STYLES else "anime"
+    style_key, st = resolve_avatar_style(style, custom_style=custom_style, custom_aspect=custom_aspect)
     model_key = base_model if base_model in BASE_IMAGE_MODELS else DEFAULT_BASE_IMAGE_MODEL
-    st = AVATAR_STYLES[style_key]
     if project is not None:
         haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
 
@@ -566,7 +587,13 @@ def generate_base_avatar(
         shutil.copy2(reference_image_path, ref_copy)
         refs = (str(ref_copy),)
 
-    full_prompt = build_base_portrait_prompt(user_prompt, style=style_key, has_reference=bool(refs))
+    full_prompt = build_base_portrait_prompt(
+        user_prompt,
+        style=style_key,
+        custom_style=custom_style,
+        custom_aspect=custom_aspect,
+        has_reference=bool(refs),
+    )
     model_label = BASE_IMAGE_MODELS[model_key]["label"]
     report(f"Generating base portrait with {model_label}…")
     out_path = _run_base_image_model(
@@ -620,6 +647,7 @@ def import_base_avatar_image(
     avatar_root: Path,
     image_path: str | Path,
     style: str = "anime",
+    custom_aspect: str = "2:3",
     source_label: str = "upload",
 ) -> dict[str, Any]:
     """Import an existing image (uploaded or selected from Media) as a Step 1 base portrait draft.
@@ -631,8 +659,7 @@ def import_base_avatar_image(
     src = Path(image_path)
     if not src.is_file():
         raise H3Error("Selected base image file was not found.")
-    style_key = style if style in AVATAR_STYLES else "anime"
-    st = AVATAR_STYLES[style_key]
+    style_key, st = resolve_avatar_style(style, custom_aspect=custom_aspect)
     tw, th = st["width"], st["height"]
 
     draft_id = f"avd_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"

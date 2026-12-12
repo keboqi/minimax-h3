@@ -4008,11 +4008,14 @@
         : "2. Auto-Generate Layers & Pack .bcpuppet";
     }
     for (const id of [
-      "av-create-model", "av-create-style", "av-create-expr", "av-create-prompt",
-      "av-create-ref", "av-create-upload-base", "av-create-name",
+      "av-create-model", "av-create-style", "av-create-custom-style", "av-create-custom-aspect",
+      "av-create-expr", "av-create-prompt", "av-create-ref", "av-create-upload-base", "av-create-name",
       "btn-av-copy-prompt", "btn-av-copy-prompt-import", "btn-av-create-media-refresh",
     ]) {
       if ($(id)) $(id).disabled = busy;
+    }
+    if ($("av-custom-style-box")) {
+      $("av-custom-style-box").hidden = ($("av-create-style")?.value || "anime") !== "custom";
     }
     if (statusOverride !== null && $("av-create-status")) {
       $("av-create-status").textContent = statusOverride;
@@ -4045,6 +4048,7 @@
           const form = new FormData();
           form.append("media_path", item.path);
           form.append("style", $("av-create-style")?.value || "anime");
+          form.append("custom_aspect", $("av-create-custom-aspect")?.value || "2:3");
           avatarCreatorBusy = "import";
           syncAvatarCreatorButtons("Loading image from Media…");
           try {
@@ -4117,10 +4121,14 @@
   const copyAvatarBasePrompt = async ({ forceI2i = null } = {}) => {
     const prompt = ($("av-create-prompt")?.value || "").trim();
     const style = $("av-create-style")?.value || "anime";
+    const customStyle = ($("av-create-custom-style")?.value || "").trim();
+    const customAspect = $("av-create-custom-aspect")?.value || "2:3";
     const hasRef = forceI2i !== null ? Boolean(forceI2i) : Boolean($("av-create-ref")?.files?.[0]);
     const res = await api.post("/avatars/create/prompt", {
       prompt,
       style,
+      custom_style: customStyle,
+      custom_aspect: customAspect,
       has_reference: hasRef,
     });
     if (!res?.prompt) throw new Error("Could not assemble base portrait prompt.");
@@ -4146,6 +4154,7 @@
     const modal = $("avatar-creator-modal");
     if (modal) modal.hidden = true;
   };
+  $("av-create-style")?.addEventListener("change", () => syncAvatarCreatorButtons());
   $("av-create-source-seg")?.addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-src]");
     if (!btn || avatarCreatorBusy) return;
@@ -4165,6 +4174,7 @@
     const form = new FormData();
     form.append("file", file);
     form.append("style", $("av-create-style")?.value || "anime");
+    form.append("custom_aspect", $("av-create-custom-aspect")?.value || "2:3");
     avatarCreatorBusy = "import";
     syncAvatarCreatorButtons("Loading uploaded portrait…");
     try {
@@ -4245,6 +4255,8 @@
     const form = new FormData();
     form.append("prompt", prompt);
     form.append("style", $("av-create-style")?.value || "anime");
+    form.append("custom_style", ($("av-create-custom-style")?.value || "").trim());
+    form.append("custom_aspect", $("av-create-custom-aspect")?.value || "2:3");
     form.append("base_model", $("av-create-model")?.value || "qwen_image21");
     form.append("project_id", state.project.project_id);
     if (refFile) form.append("reference_image", refFile);

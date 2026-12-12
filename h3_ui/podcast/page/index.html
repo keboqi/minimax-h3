@@ -1771,6 +1771,20 @@
               </label>
             </div>
 
+            <div id="av-custom-style-box" class="grid-2" hidden>
+              <label class="field">
+                <span class="label">Custom art style</span>
+                <input type="text" id="av-create-custom-style" placeholder="e.g. 1990s cel anime, watercolor ink wash, pixel art">
+              </label>
+              <label class="field">
+                <span class="label">Canvas aspect</span>
+                <select id="av-create-custom-aspect" aria-label="Custom style aspect ratio">
+                  <option value="2:3" selected>Portrait 2:3 (1024×1536)</option>
+                  <option value="1:1">Square 1:1 (1024×1024)</option>
+                </select>
+              </label>
+            </div>
+
             <div class="seg seg-fill" role="group" aria-label="Base portrait source" id="av-create-source-seg">
               <button type="button" data-src="generate" aria-pressed="true">Generate Here</button>
               <button type="button" data-src="import" aria-pressed="false">Upload / Media</button>

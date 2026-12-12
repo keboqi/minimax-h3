@@ -670,6 +670,20 @@ def test_avatar_creator_copy_prompt_and_import_base_routes(tmp_path: Path, monke
     assert p_i2i.status_code == 200
     assert "NOT a photograph" in p_i2i.json()["prompt"]
 
+    p_custom = client.post(
+        "/podcast/api/avatars/create/prompt",
+        json={
+            "prompt": "red scarf",
+            "style": "custom",
+            "custom_style": "1990s cel-shaded OVA anime with warm ink",
+            "custom_aspect": "1:1",
+            "has_reference": True,
+        },
+    )
+    assert p_custom.status_code == 200
+    assert "1990s cel-shaded OVA anime with warm ink" in p_custom.json()["prompt"]
+    assert "Square 1:1" in p_custom.json()["prompt"]
+
     # 3. Upload transparent RGBA PNG -> base_preview.png keeps transparency, base.png has #00B140 green
     up = client.post(
         "/podcast/api/avatars/create/import-base",

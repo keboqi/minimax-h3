@@ -196,11 +196,14 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         : "2. Auto-Generate Layers & Pack .bcpuppet";
     }
     for (const id of [
-      "vh-create-model", "vh-create-style", "vh-create-expr", "vh-create-prompt",
-      "vh-create-ref", "vh-create-upload-base", "vh-create-name",
+      "vh-create-model", "vh-create-style", "vh-create-custom-style", "vh-create-custom-aspect",
+      "vh-create-expr", "vh-create-prompt", "vh-create-ref", "vh-create-upload-base", "vh-create-name",
       "btn-vh-copy-prompt", "btn-vh-copy-prompt-import", "btn-vh-create-media-refresh",
     ]) {
       if ($(id)) $(id).disabled = isBusy;
+    }
+    if ($("vh-custom-style-box")) {
+      $("vh-custom-style-box").hidden = ($("vh-create-style")?.value || "anime") !== "custom";
     }
     if (statusOverride !== null && $("vh-create-status")) {
       $("vh-create-status").textContent = statusOverride;
@@ -244,6 +247,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
           const form = new FormData();
           form.append("media_path", item.path);
           form.append("style", $("vh-create-style")?.value || "anime");
+          form.append("custom_aspect", $("vh-create-custom-aspect")?.value || "2:3");
           busy = "import";
           syncCreatorButtons("Loading image from Media…");
           try {
@@ -313,8 +317,16 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
   const copyPrompt = async ({ forceI2i = null } = {}) => {
     const prompt = ($("vh-create-prompt")?.value || "").trim();
     const style = $("vh-create-style")?.value || "anime";
+    const customStyle = ($("vh-create-custom-style")?.value || "").trim();
+    const customAspect = $("vh-create-custom-aspect")?.value || "2:3";
     const hasRef = forceI2i !== null ? Boolean(forceI2i) : Boolean($("vh-create-ref")?.files?.[0]);
-    const res = await req("POST", "/avatars/create/prompt", { prompt, style, has_reference: hasRef });
+    const res = await req("POST", "/avatars/create/prompt", {
+      prompt,
+      style,
+      custom_style: customStyle,
+      custom_aspect: customAspect,
+      has_reference: hasRef,
+    });
     if (!res?.prompt) throw new Error("Could not assemble base portrait prompt.");
     await copyText(res.prompt);
     toast?.("Base portrait prompt copied! Generate externally, then upload or select from Media.");
@@ -414,6 +426,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       if (e.key === "Escape" && $("vh-creator-modal") && !$("vh-creator-modal").hidden) closeModal();
     });
 
+    $("vh-create-style")?.addEventListener("change", () => syncCreatorButtons());
     $("vh-create-source-seg")?.addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-src]");
       if (!btn || busy) return;
@@ -433,6 +446,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       const form = new FormData();
       form.append("file", file);
       form.append("style", $("vh-create-style")?.value || "anime");
+      form.append("custom_aspect", $("vh-create-custom-aspect")?.value || "2:3");
       busy = "import";
       syncCreatorButtons("Loading uploaded portrait…");
       try {
@@ -467,6 +481,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       const form = new FormData();
       form.append("prompt", prompt);
       form.append("style", $("vh-create-style")?.value || "anime");
+      form.append("custom_style", ($("vh-create-custom-style")?.value || "").trim());
+      form.append("custom_aspect", $("vh-create-custom-aspect")?.value || "2:3");
       form.append("base_model", $("vh-create-model")?.value || "qwen_image21");
       if (refFile) form.append("reference_image", refFile);
       busy = "base";

@@ -82,10 +82,14 @@ def install_avatar_routes(
     def avatar_create_prompt_route(body: dict = Body(...)):
         prompt = str(body.get("prompt") or "")
         style = str(body.get("style") or "anime")
+        custom_style = str(body.get("custom_style") or "")
+        custom_aspect = str(body.get("custom_aspect") or "2:3")
         has_reference = bool(body.get("has_reference", False))
         full_prompt = podcast_avatar_creator.build_base_portrait_prompt(
             prompt,
             style=style,
+            custom_style=custom_style,
+            custom_aspect=custom_aspect,
             has_reference=has_reference,
         )
         return {"prompt": full_prompt}
@@ -109,6 +113,7 @@ def install_avatar_routes(
     async def import_avatar_base_route(
         request: Request,
         style: str = Form("anime"),
+        custom_aspect: str = Form("2:3"),
         media_path: str = Form(""),
         file: UploadFile | None = File(None),
     ):
@@ -147,6 +152,7 @@ def install_avatar_routes(
                 avatar_root=av_root,
                 image_path=src_path,
                 style=style,
+                custom_aspect=custom_aspect,
                 source_label=source_label,
             )
             return {
@@ -175,6 +181,8 @@ def install_avatar_routes(
         request: Request,
         prompt: str = Form(""),
         style: str = Form("anime"),
+        custom_style: str = Form(""),
+        custom_aspect: str = Form("2:3"),
         base_model: str = Form(podcast_avatar_creator.DEFAULT_BASE_IMAGE_MODEL),
         seed: int = Form(-1),
         steps: int = Form(12),
@@ -215,6 +223,8 @@ def install_avatar_routes(
                     avatar_root=av_root,
                     user_prompt=prompt,
                     style=style,
+                    custom_style=custom_style,
+                    custom_aspect=custom_aspect,
                     base_model=model_key,
                     reference_image_path=ref_tmp_path,
                     seed=seed,
