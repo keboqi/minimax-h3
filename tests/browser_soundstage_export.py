@@ -30,13 +30,23 @@ def serve(route):
 
 def main():
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(channel="chrome", args=["--disable-gpu"])
-        page = browser.new_page()
+        browser = pw.chromium.launch(channel="chrome")
+        page = browser.new_page(device_scale_factor=2)
         page.route("**/*", serve)
         page.goto("https://soundstage.invalid/")
-        with page.expect_download() as download:
+        with page.expect_download(timeout=180000) as download:
             elapsed = page.evaluate("""async () => {
               const {renderMP4} = await import("./browser_export.js");
+              const NativeFrame = window.VideoFrame;
+              let gpuFrames = 0, holds = 0;
+              window.VideoFrame = class extends NativeFrame {
+                constructor(source, init) {
+                  if (source instanceof NativeFrame) holds++;
+                  else if (source.getContext("webgpu")) gpuFrames++;
+                  else throw Error("Export used a non-WebGPU frame source");
+                  super(source, init);
+                }
+              };
               const image = document.createElement("canvas");
               image.width = 90;
               image.height = 160;
@@ -60,8 +70,10 @@ def main():
               } catch (error) {
                 if (error.name !== "AbortError") throw error;
               }
+              gpuFrames = holds = 0;
               const start = performance.now();
               const blob = await renderMP4({...options, signal: new AbortController().signal});
+              if (gpuFrames < 36 || !holds) throw Error("Missing WebGPU frames or cached holds");
               if (document.querySelector(".video-stage")) throw Error("Leaked stage");
               const link = document.createElement("a");
               link.download = "test.mp4";
@@ -84,7 +96,24 @@ def main():
                                            "-frames:v", "1", "-vf", "scale=1:1", "-pix_fmt", "rgb24",
                                            "-f", "rawvideo", "-"])
             assert rgb[expected] > 200, rgb
-        print(f"2 s portrait export in {elapsed:.0f} ms")
+        caption = subprocess.check_output(["ffmpeg", "-loglevel", "error", "-ss", "0.25", "-i", path,
+                                           "-frames:v", "1", "-vf", "crop=240:80:240:1150", "-pix_fmt", "gray",
+                                           "-f", "rawvideo", "-"])
+        assert max(caption) > 175 and min(caption) < 50, "Missing caption text or background"
+        print(f"2 s WebGPU portrait export in {elapsed:.0f} ms")
+        page.reload()
+        page.evaluate("""async () => {
+          Object.defineProperty(navigator, "gpu", {value: undefined});
+          const {requireExportGPU} = await import("./effects_webgpu.js");
+          for (const effects of [false, true]) {
+            try {
+              await requireExportGPU(effects);
+              throw Error("Unexpected fallback");
+            } catch (error) {
+              if (!error.message.includes("WebGPU")) throw error;
+            }
+          }
+        }""")
         browser.close()
 
 

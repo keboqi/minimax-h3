@@ -916,7 +916,12 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     (scene?.pointer && (scene.pointer.active ?? 0) > 0.01 && scene.pointer.mode === 1)
   );
 
-  if (!layered && !atmospheres.length && !lights.length && !backAtmospheres.length && !backLights.length && !hasDepthCam && !hasOpticalTransition) {
+  const exportBlur = scene?.exportSize && (scene.cam?.blur || (fading && scene.backCam?.blur));
+  if (!exportBlur && !layered && !atmospheres.length && !lights.length && !backAtmospheres.length && !backLights.length && !hasDepthCam && !hasOpticalTransition) {
+    if (scene?.exportSize) {
+      showBackend?.(null);
+      return;
+    }
     lastPaintArgs = null;
     if (paintedOverlays.delete(canvas)) {
       clearWebGPU(canvas);
@@ -925,13 +930,13 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     showBackend?.(null);
     return;
   }
-  const width = Math.max(1, Math.round(canvas.clientWidth));
-  const height = Math.max(1, Math.round(canvas.clientHeight));
-  if (layered) {
+  const width = scene?.exportSize?.width ?? Math.max(1, Math.round(canvas.clientWidth));
+  const height = scene?.exportSize?.height ?? Math.max(1, Math.round(canvas.clientHeight));
+  if (layered || scene?.exportSize) {
     paintedOverlays.add(canvas);
-    lastPaintArgs = [canvas, effects, seconds, showBackend, scene];
-    if (gpuStatus() !== "unavailable") {
-      probeWebGPU(repaintLast, { layers: true });
+    if (!scene.exportSize) {
+      lastPaintArgs = [canvas, effects, seconds, showBackend, scene];
+      if (gpuStatus() !== "unavailable") probeWebGPU(repaintLast, { layers: true });
     }
     const layerScene = {
       ...scene,
@@ -950,6 +955,7 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
       showBackend?.("WebGPU");
       return;
     }
+    if (scene.exportSize) throw new Error("WebGPU could not render shot " + (scene.shotIndex + 1) + ".");
     const painted = paintEnhancedScene(canvas, layerScene, t, width, height);
     showBackend?.(painted ? "Canvas 2D" : "Unavailable");
     return;
@@ -1044,13 +1050,17 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   showBackend?.("Canvas 2D");
 }
 
-// Avoid starting a GPU device and compiling shaders for ordinary stills and CSS moves.
-export function prepareStageEffects(shots, enabled = true) {
-  const layers = enabled && shots.some(shot => shot.effect_layers);
-  if (layers || shots.some(shot => {
+// Plain stills and CSS moves need no HDR, depth or layer pipelines.
+export function needsStageEffects(shots, enabled = true) {
+  return shots.some(shot => {
     if (shot.depth_url || (shot.fade && shot.transition && !["cut", "dissolve"].includes(shot.transition))) return true;
+    if (!enabled) return false;
+    if (shot.effect_layers || shot.effects?.includes("rack_focus")) return true;
     const {atmospheres, lights} = splitEffects(shot.effects);
-    return enabled && (atmospheres.length || lights.length);
-  })) return probeWebGPU(undefined, {layers});
-  return false;
+    return Boolean(atmospheres.length || lights.length);
+  });
+}
+
+export function prepareStageEffects(shots, enabled = true) {
+  return needsStageEffects(shots, enabled) && probeWebGPU(undefined, {layers: true});
 }

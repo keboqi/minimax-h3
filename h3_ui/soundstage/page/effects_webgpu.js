@@ -1922,7 +1922,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       if ((layers[i].intensity ?? 1) > 0.001 && (ATMO_IDS[preset] || LIGHT_IDS[preset])) activeLayerCount++;
     }
   }
-  [w, h] = scaleTargetDims(w, h, stillBack, stillFront, 1, activeLayerCount);
+  if (!scene.exportSize) [w, h] = scaleTargetDims(w, h, stillBack, stillFront, 1, activeLayerCount);
   const target = prepareContext(hostCanvas, w, h);
   if (!target) return false;
   const { gpuCanvas, ctx } = target;
@@ -2285,4 +2285,27 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     layerPassOps.length = 0;
     resolvedLayers.length = 0;
   }
+}
+
+// Plain shots need a GPU device but none of the HDR or depth pipelines.
+let exportDevice;
+export async function requireExportGPU(needsEffects) {
+  if (needsEffects && !await probeWebGPU(undefined, {layers: true})) {
+    throw new Error("WebGPU effects unavailable. Enable graphics acceleration and use HTTPS or localhost.");
+  }
+  if (!needsEffects && !gpuDevice && !exportDevice) {
+    const adapter = await globalThis.navigator?.gpu?.requestAdapter();
+    if (adapter) {
+      const device = await adapter.requestDevice();
+      exportDevice = device;
+      device.lost.then(() => { if (exportDevice === device) exportDevice = null; });
+    }
+  }
+  const device = gpuDevice || (!needsEffects && exportDevice);
+  if (!device || device.adapterInfo?.isFallbackAdapter) {
+    throw new Error("WebGPU is required for browser export. Enable graphics acceleration and use HTTPS or localhost.");
+  }
+  return {device, format: navigator.gpu.getPreferredCanvasFormat(), check() {
+    if (gpuDevice !== device && exportDevice !== device) throw new Error("The WebGPU device was lost during export.");
+  }};
 }

@@ -203,7 +203,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
   let download = null;
   function exportButton() {
     return h("button", {type: "button", class: "btn btn-small", id: "browser-export",
-      title: download ? "Cancel browser export" : "Download the current stage as MP4 in this browser. Save cursor lights first.",
+      title: download ? "Cancel browser export" : "Export MP4 in this browser using WebGPU. Save cursor lights first.",
       onclick: exportVideo}, download ? "Cancel · " + download.progress : "Export MP4");
   }
 
@@ -214,7 +214,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
     }
     const refresh = () => $("browser-export")?.replaceWith(exportButton());
     const controller = new AbortController();
-    download = {controller, progress: "Preparing…"};
+    download = {controller, progress: "Preparing WebGPU…"};
     refresh();
     try {
       const {name, video, result} = state.project;
@@ -225,7 +225,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
         enabled: effectsEnabled(video, window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches),
         interaction: {focus: interaction?.getFocus(), parallax: interaction?.getParallax()},
         onProgress(percent) {
-          const progress = percent + "%";
+          const progress = "WebGPU · " + percent + "%";
           if (download.progress === progress) return;
           download.progress = progress;
           const button = $("browser-export");

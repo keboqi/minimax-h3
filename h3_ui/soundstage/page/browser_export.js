@@ -1,6 +1,8 @@
 import {Muxer, ArrayBufferTarget} from "./mp4-muxer.js";
-import {activeSpeech, stageLayers, stageTimeline, stageFrame, showStageStills, compositeStage} from "./stage.js";
-import {prepareStageEffects, clearEffectPreview, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
+import {activeSpeech, stageLayers, stageTimeline, stageFrame, showStageStills, paintStage} from "./stage.js";
+import {createCaptionPass, createStillPass} from "./export_gpu.js";
+import {requireExportGPU} from "./effects_webgpu.js";
+import {needsStageEffects, clearEffectPreview, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
 
 const FPS = 24;
 const SAMPLE_RATE = 48000;
@@ -102,9 +104,9 @@ function waitForCapacity(encoder, signal) {
   });
 }
 
-function createRenderer({video, result, enabled, interaction, signal}, width, height) {
+function createRenderer({video, result, enabled, interaction, signal}, width, height, gpu) {
   const timeline = stageTimeline(video.stills.shots, result.sounds);
-  const layers = stageLayers();
+  const layers = {...stageLayers(), exportSize: {width, height}};
   const host = document.createElement("div");
   host.className = "video-stage";
   host.setAttribute("aria-hidden", "true");
@@ -112,21 +114,24 @@ function createRenderer({video, result, enabled, interaction, signal}, width, he
   const caption = document.createElement("p");
   caption.className = "video-caption";
   host.append(...Object.values(layers), caption);
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d", {alpha: false});
+  let captions, stills, cachedFrame;
   document.body.append(host);
   let previous, lastLine, drawCaption, nextWordChange = Infinity;
-  async function render(time) {
+  async function render(time, timing) {
+    gpu.check();
     const frame = stageFrame(timeline, time);
     const {shot, background, fading, index} = frame;
     const line = video.subtitles ? result.lines[activeSpeech(result.lines, time).active] : null;
     const visible = line && line.end + 0.6 > time ? line : null;
-    const held = !fading && previous?.shot === shot && !previous.fading &&
-      !shot.depth_url && (!enabled || (!shot.effects?.length && !shot.effect_layers?.length));
-    if (held && visible === lastLine && time < nextWordChange) return canvas;
-    if (visible !== lastLine || time >= nextWordChange) {
+    const cacheable = !fading && !shot.depth_url && (!enabled || (!shot.effects?.length && !shot.effect_layers?.length));
+    const held = cacheable && previous?.shot === shot && !previous.fading;
+    const changed = visible !== lastLine || time >= nextWordChange;
+    // A WebGPU swap texture expires on presentation. Retain a VideoFrame for
+    // holds so yielding to the encoder cannot turn repeated frames black.
+    if (held && !changed && cachedFrame) return new VideoFrame(cachedFrame, timing);
+    cachedFrame?.close();
+    cachedFrame = null;
+    if (changed) {
       nextWordChange = Infinity;
       for (const word of visible?.words?.items || []) {
         if (word.start > time) nextWordChange = Math.min(nextWordChange, word.start);
@@ -145,15 +150,33 @@ function createRenderer({video, result, enabled, interaction, signal}, width, he
       await abortable(Promise.all(assets), signal);
     }
     previous = frame;
-    compositeStage(ctx, layers, frame, enabled, interaction);
+    if (visible && !captions) captions = await createCaptionPass(gpu, width, height);
+    signal.throwIfAborted();
+    let backend;
+    paintStage(layers, frame, enabled, value => { backend = value; }, enabled ? interaction : null);
+    let surface;
+    if (backend === null) {
+      stills ??= await createStillPass(gpu, width, height);
+      surface = stills.draw(layers, fading);
+    } else if (backend === "WebGPU") {
+      surface = host.querySelector(".still-effects-gpu");
+    }
+    if (!surface || surface.width !== width || surface.height !== height) {
+      throw new Error("WebGPU export surface unavailable.");
+    }
     if (visible !== lastLine) {
       lastLine = visible;
       drawCaption = visible && layoutCaption(host, caption, visible);
     }
-    drawCaption?.(ctx, time);
-    return canvas;
+    if (visible) captions.draw(surface, changed ? ctx => drawCaption(ctx, time) : null);
+    const output = new VideoFrame(surface, timing);
+    if (cacheable) cachedFrame = output.clone();
+    return output;
   }
   return {render, close() {
+    cachedFrame?.close();
+    captions?.close();
+    stills?.close();
     clearEffectPreview(layers.overlay);
     host.remove();
   }};
@@ -177,8 +200,8 @@ export async function renderMP4(options) {
   const config = {codec: "avc1.420028", width, height, framerate: FPS, bitrate: width * height * 5,
     latencyMode: "realtime", avc: {format: "avc"}};
   if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("H.264 encoding unavailable.");
-  const [audio] = await abortable(Promise.all([
-    loadAudio(audioUrl, signal), prepareStageEffects(video.stills.shots, options.enabled), document.fonts.ready,
+  const [audio, gpu] = await abortable(Promise.all([
+    loadAudio(audioUrl, signal), requireExportGPU(needsStageEffects(video.stills.shots, options.enabled)), document.fonts.ready,
   ]), signal);
   const channels = audio.numberOfChannels;
   const aac = {codec: "mp4a.40.2", numberOfChannels: channels, sampleRate: SAMPLE_RATE, bitrate: 160000};
@@ -199,7 +222,7 @@ export async function renderMP4(options) {
   try {
     picture.configure(config);
     sound.configure(aac);
-    renderer = createRenderer(options, width, height);
+    renderer = createRenderer(options, width, height, gpu);
     const count = Math.ceil(audio.length * FPS / SAMPLE_RATE);
     const pcm = new Float32Array(1024 * channels);
     let offset = 0, lastYield = performance.now();
@@ -216,8 +239,7 @@ export async function renderMP4(options) {
         try { sound.encode(data); } finally { data.close(); }
         offset += n;
       }
-      const canvas = await renderer.render(i / FPS);
-      const frame = new VideoFrame(canvas, {timestamp: micros(i), duration: micros(i + 1) - micros(i)});
+      const frame = await renderer.render(i / FPS, {timestamp: micros(i), duration: micros(i + 1) - micros(i)});
       try { picture.encode(frame, {keyFrame: i % (FPS * 2) === 0}); } finally { frame.close(); }
       if (picture.encodeQueueSize >= 8) await waitForCapacity(picture, signal);
       if (sound.encodeQueueSize >= 32) await waitForCapacity(sound, signal);
@@ -230,6 +252,7 @@ export async function renderMP4(options) {
     await abortable(Promise.all([picture.flush(), sound.flush()]), signal);
     if (failure) throw failure;
     signal.throwIfAborted();
+    gpu.check();
     mux.finalize();
     return new Blob([target.buffer], {type: "video/mp4"});
   } finally {

@@ -69,7 +69,7 @@ export function showStageStills({back, front}, {shot, background, fading}) {
   return changed;
 }
 
-export function paintStage({back, front, overlay}, {shot, background, fading, time}, enabled, showBackend, interaction = null) {
+export function paintStage({back, front, overlay, exportSize}, {shot, background, fading, time}, enabled, showBackend, interaction = null) {
   const elapsed = time - shot.start;
   // Playback's Focus toggle: off drops authored focus pulls, rack focus and optical depth-of-field blur.
   const focusOn = interaction?.focus !== false;
@@ -147,7 +147,7 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
         effects.length || backEffects.length || depthMeta?.focus_z || backDepthMeta?.focus_z || pointer || isOpticalTrans
       ));
     }, {
-      shotIndex: shot.index, cam, stillBack: back, stillFront: front, fading, fadeMix, transition,
+      exportSize, shotIndex: shot.index, cam, stillBack: back, stillFront: front, fading, fadeMix, transition,
       progress, backProgress,
       cueElapsed: cueElapsed(shot.cues.flash, time),
       lightningCueElapsed: lightningCueElapsed(shot.cues.lightning, time),
@@ -207,7 +207,7 @@ function compositeStill(ctx, image, width, height, opacity) {
   ctx.restore();
 }
 
-// Flatten the same layer stack for both browser MP4 and server JPEG export.
+// Flatten the preview layers for server JPEG export. Browser MP4 reads the GPU surface directly.
 export function compositeStage(ctx, layers, frame, enabled, interaction = null) {
   const {width, height} = ctx.canvas;
   const {fading} = frame;

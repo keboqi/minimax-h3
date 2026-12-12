@@ -25,3 +25,10 @@ test("camera moves avoid GPU setup and overlay layout reads", () => {
   paintEffects(canvas, ["push_in"], 1, value => { backend = value; });
   assert.equal(backend, null);
 });
+
+test("browser export rejects a failed effects pass before Canvas 2D fallback", () => {
+  const overlay = {getContext() { assert.fail("unexpected Canvas 2D fallback"); }};
+  assert.throws(() => paintEffects(overlay, ["rain"], 0, null, {
+    exportSize: {width: 1280, height: 720}, shotIndex: 2,
+  }), /WebGPU could not render shot 3/);
+});
