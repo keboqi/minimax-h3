@@ -1019,9 +1019,195 @@ window.H3PodcastAvatar = (() => {
     });
   }
 
+  // ---- Single-Host Interactive Audition Preview (Step 2 "Try Avatar") ----
+  function createSingleHostPreview({ canvas, apiBase = "/podcast/api", onStateChange = () => {} }) {
+    const renderer = new PuppetCanvasRenderer(canvas);
+    const rig = new HostRigState(-1, 2.31);
+    const dummyPartner = { mouthOpen: 0, vowel: 0 };
+
+    const preview = {
+      avatarId: "",
+      playing: false,
+      mode: "idle", // "idle" | "audio" | "demo"
+      audioEl: null,
+      ctx: null,
+      srcNode: null,
+      analyser: null,
+      timeData: null,
+      freqData: null,
+      demoEndAt: 0,
+      _raf: 0,
+      _lastPerf: 0,
+      _idleClock: 0,
+    };
+
+    function _ensureAudio() {
+      if (!preview.audioEl) {
+        const el = document.createElement("audio");
+        el.crossOrigin = "anonymous";
+        el.playsInline = true;
+        el.addEventListener("ended", () => stop());
+        el.addEventListener("error", () => stop());
+        preview.audioEl = el;
+      }
+      if (!preview.ctx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        preview.ctx = new AudioCtx();
+        preview.srcNode = preview.ctx.createMediaElementSource(preview.audioEl);
+        preview.analyser = preview.ctx.createAnalyser();
+        preview.analyser.fftSize = 512;
+        preview.srcNode.connect(preview.analyser);
+        preview.analyser.connect(preview.ctx.destination);
+        preview.timeData = new Uint8Array(preview.analyser.fftSize);
+        preview.freqData = new Uint8Array(preview.analyser.frequencyBinCount);
+      }
+      if (preview.ctx.state === "suspended") {
+        preview.ctx.resume().catch(() => {});
+      }
+    }
+
+    function _sampleAudioMouth() {
+      if (!preview.analyser || !preview.timeData || !preview.freqData) {
+        return { mouthOpen: 0, vowel: 0 };
+      }
+      preview.analyser.getByteTimeDomainData(preview.timeData);
+      let sumSq = 0;
+      for (let i = 0; i < preview.timeData.length; i++) {
+        const v = (preview.timeData[i] - 128) / 128;
+        sumSq += v * v;
+      }
+      const rms = Math.sqrt(sumSq / preview.timeData.length);
+      const mouthOpen = rms <= 0.01 ? 0 : clamp(Math.pow((rms - 0.01) / 0.19, 0.72), 0, 1);
+      if (mouthOpen < 0.12) return { mouthOpen, vowel: 0 };
+
+      preview.analyser.getByteFrequencyData(preview.freqData);
+      const sr = preview.ctx?.sampleRate || 48000;
+      const binHz = sr / preview.analyser.fftSize;
+      let eLow = 0, eMid = 0, eHi = 0;
+      for (let i = 1; i < preview.freqData.length; i++) {
+        const hz = i * binHz;
+        const mag = preview.freqData[i] / 255;
+        const pwr = mag * mag;
+        if (hz >= 140 && hz < 700) eLow += pwr;
+        else if (hz >= 700 && hz < 2100) eMid += pwr;
+        else if (hz >= 2100 && hz < 5200) eHi += pwr;
+      }
+      const tot = eLow + eMid + eHi;
+      const vowel = tot > 1e-6 ? clamp(((eHi / tot) * 2.4) - ((eLow / tot) * 1.15), -1, 1) : 0;
+      return { mouthOpen, vowel };
+    }
+
+    async function setHost(cfg) {
+      const c = cfg || {};
+      const id = String(c.avatar_id || "").trim();
+      if (!id) {
+        preview.avatarId = "";
+        renderer.setPuppet(null);
+        return;
+      }
+      if (id !== preview.avatarId || !renderer.puppet) {
+        preview.avatarId = id;
+        try {
+          const p = await loadPuppet(id, apiBase);
+          if (preview.avatarId === id) renderer.setPuppet(p, { flipX: c.flip_x, scale: c.scale });
+        } catch {
+          /* ignore */
+        }
+      } else {
+        renderer.setPuppet(renderer.puppet, { flipX: c.flip_x, scale: c.scale });
+      }
+    }
+
+    function stop() {
+      if (preview.audioEl) {
+        try { preview.audioEl.pause(); preview.audioEl.currentTime = 0; } catch { /* ignore */ }
+      }
+      preview.playing = false;
+      preview.mode = "idle";
+      preview.demoEndAt = 0;
+      onStateChange(false, "idle");
+    }
+
+    async function playAudioUrl(url) {
+      stop();
+      _ensureAudio();
+      preview.audioEl.src = url;
+      preview.playing = true;
+      preview.mode = "audio";
+      onStateChange(true, "audio");
+      rig.triggerReaction("smile", 1.2, -3);
+      try {
+        await preview.audioEl.play();
+      } catch {
+        stop();
+        throw new Error("Audio playback was blocked or failed.");
+      }
+    }
+
+    function playDemoSpeech(durationSec = 5.0) {
+      stop();
+      preview.playing = true;
+      preview.mode = "demo";
+      preview.demoEndAt = preview._idleClock + durationSec;
+      onStateChange(true, "demo");
+      rig.triggerReaction("smile", 1.5, -4);
+    }
+
+    function startLoop() {
+      if (preview._raf) return;
+      preview._lastPerf = performance.now();
+      let lastDrawAt = 0;
+      const frame = (now) => {
+        preview._raf = requestAnimationFrame(frame);
+        if (!canvas.offsetParent) return;
+        const minMs = preview.playing ? 32 : 66;
+        if (now - lastDrawAt < minMs) return;
+        lastDrawAt = now;
+
+        const dt = clamp((now - preview._lastPerf) / 1000, 0.001, 0.1);
+        preview._lastPerf = now;
+        preview._idleClock += dt;
+
+        let selfIn = { mouthOpen: 0, vowel: 0 };
+        if (preview.playing && preview.mode === "audio") {
+          selfIn = _sampleAudioMouth();
+        } else if (preview.playing && preview.mode === "demo") {
+          if (preview._idleClock >= preview.demoEndAt) {
+            stop();
+          } else {
+            const t = preview._idleClock;
+            const syll = Math.max(0, Math.sin(t * 9.5) * 0.6 + Math.sin(t * 4.3) * 0.4);
+            const pause = Math.sin(t * 1.4) > -0.65 ? 1 : 0;
+            selfIn = {
+              mouthOpen: clamp(syll * pause * 0.85, 0, 1),
+              vowel: Math.sin(t * 3.1) * 0.9,
+            };
+          }
+        }
+        rig.step(dt, preview._idleClock, selfIn, dummyPartner);
+        renderer.render(rig, { speakingGlow: rig.speechEnergy });
+      };
+      preview._raf = requestAnimationFrame(frame);
+    }
+
+    function triggerReaction(expr, duration = 1.4, nod = -3) {
+      rig.triggerReaction(expr, duration, nod);
+    }
+
+    return Object.assign(preview, {
+      setHost,
+      playAudioUrl,
+      playDemoSpeech,
+      stop,
+      startLoop,
+      triggerReaction,
+    });
+  }
+
   return {
     loadPuppet,
     createDualHostStage,
+    createSingleHostPreview,
     HostRigState,
   };
 })();

@@ -645,6 +645,19 @@
                     <div class="row-gap-sm wrap-gap" id="card-avatar-filters"></div>
                     <span class="small muted" id="card-avatar-selected-label"></span>
                   </div>
+                  <div class="avatar-audition-box" id="card-avatar-audition">
+                    <div class="avatar-audition-stage">
+                      <canvas id="card-avatar-preview" class="avatar-canvas"></canvas>
+                    </div>
+                    <div class="stack-xs flex-1-min">
+                      <div class="row-gap-sm wrap-gap">
+                        <button type="button" class="btn btn-xs btn-primary" id="btn-try-avatar">▶ Try with Voice</button>
+                        <button type="button" class="btn btn-xs" id="btn-try-avatar-smile" title="Test smile expression">☺ Smile</button>
+                        <button type="button" class="btn btn-xs" id="btn-try-avatar-surprised" title="Test surprised expression">😮 React</button>
+                      </div>
+                      <span class="small muted" id="card-avatar-audition-hint">Speaks using this host's bound voice preset (or a 5 s lip-sync demo if unbound).</span>
+                    </div>
+                  </div>
                   <div class="avatar-gallery" id="card-avatar-gallery" role="listbox" aria-label="Virtual host presets"></div>
                   <span class="small muted" id="card-avatar-look">Click any host portrait to assign. MIT BaoCut presets cache automatically.</span>
                 </div>

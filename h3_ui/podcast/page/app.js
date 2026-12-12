@@ -920,6 +920,22 @@
       canvasB: $("live-avatar-b"),
     })
     : null;
+  const cardAvatarPreview = (window.H3PodcastAvatar && $("card-avatar-preview"))
+    ? window.H3PodcastAvatar.createSingleHostPreview({
+      canvas: $("card-avatar-preview"),
+      onStateChange: (playing, mode) => {
+        const btn = $("btn-try-avatar");
+        if (btn) btn.textContent = playing ? "■ Stop" : "▶ Try with Voice";
+        const hint = $("card-avatar-audition-hint");
+        if (hint && playing) {
+          hint.textContent = mode === "audio"
+            ? "Speaking with host's bound voice preset (real-time lip-sync + eye/head motion)…"
+            : "Running 5 s lip-sync demo (bind a voice preset to hear their real voice)…";
+        }
+      },
+    })
+    : null;
+  cardAvatarPreview?.startLoop();
   const liveSim = window.H3PodcastLive.createLiveController({
     $,
     h,
@@ -1804,6 +1820,20 @@
       lookEl.textContent = avMeta?.look
         ? `${avMeta.look} (${avMeta.license || "MIT"})`
         : "Click any host portrait to assign. MIT BaoCut presets cache automatically.";
+    }
+    const auditionBox = $("card-avatar-audition");
+    if (auditionBox) {
+      auditionBox.hidden = !avCfg.avatar_id;
+    }
+    if (cardAvatarPreview) {
+      cardAvatarPreview.setHost(avCfg);
+      const hintEl = $("card-avatar-audition-hint");
+      if (hintEl && !cardAvatarPreview.playing) {
+        const boundPreset = presets.find((p) => p.key === activeCfg.preset_id);
+        hintEl.textContent = boundPreset
+          ? `Ready to audition with bound voice "${boundPreset.name}".`
+          : "No voice bound yet — clicking Try runs a 5 s lip-sync demo.";
+      }
     }
 
     if (document.activeElement !== $("design-spk-name")) $("design-spk-name").value = activeCfg.name || "";
@@ -3960,6 +3990,34 @@
     if (modal) modal.hidden = true;
   };
   $("btn-toggle-avatar-creator")?.addEventListener("click", openAvatarCreatorModal);
+  $("btn-try-avatar")?.addEventListener("click", guard(async () => {
+    if (!cardAvatarPreview || !state.project) return;
+    if (cardAvatarPreview.playing) {
+      cardAvatarPreview.stop();
+      renderStep2Speakers();
+      return;
+    }
+    const cfg = state.project.speakers[state.hostSlot];
+    const avCfg = ensureHostAvatarCfg(cfg, state.hostSlot);
+    if (!avCfg.avatar_id) {
+      toast("Select a virtual host portrait first.", true);
+      return;
+    }
+    await cardAvatarPreview.setHost(avCfg);
+    const presets = state.boot?.speakers || [];
+    const bound = presets.find((p) => p.key === cfg.preset_id);
+    if (bound) {
+      await cardAvatarPreview.playAudioUrl(`/podcast/api/speakers/audio?key=${encodeURIComponent(bound.key)}`);
+    } else {
+      cardAvatarPreview.playDemoSpeech(5.0);
+    }
+  }));
+  $("btn-try-avatar-smile")?.addEventListener("click", () => {
+    cardAvatarPreview?.triggerReaction("smile", 2.0, -4);
+  });
+  $("btn-try-avatar-surprised")?.addEventListener("click", () => {
+    cardAvatarPreview?.triggerReaction("surprised", 1.6, 3);
+  });
   $("btn-close-avatar-creator")?.addEventListener("click", closeAvatarCreatorModal);
   $("avatar-creator-modal")?.addEventListener("click", (e) => {
     if (e.target === $("avatar-creator-modal")) closeAvatarCreatorModal();

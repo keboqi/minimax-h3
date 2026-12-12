@@ -880,6 +880,24 @@ textarea { resize: vertical; line-height: 1.5; }
   border: 1px solid var(--line);
   background: var(--raised);
 }
+.avatar-audition-box {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--stage-line);
+  background: radial-gradient(circle at 30% 20%, #152520 0%, var(--stage-bg) 78%);
+}
+.avatar-audition-stage {
+  width: 112px;
+  height: 132px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--stage-line);
+  background: rgba(9, 17, 15, 0.92);
+  flex-shrink: 0;
+}
 .avatar-gallery {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
