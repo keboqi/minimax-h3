@@ -1273,29 +1273,42 @@ class SoundstagePageVideoTests(unittest.TestCase):
 
         def submit(graph, client):
             outputs = {}
-            out_dir = root / "h3" / "soundstage_depth" / client
-            out_dir.mkdir(parents=True, exist_ok=True)
+            load_count = sum(1 for spec in graph.values() if spec["class_type"] == "LoadImage") or 1
             for node, spec in graph.items():
-                if spec["class_type"] == "H3EstimateDepthPro2":
-                    out_file = out_dir / "depth_00001_.png"
-                    Image.new("RGB", (64, 36), (120, 40, 0)).save(out_file)
-                    meta = {
-                        "version": 1, "preset": spec["inputs"]["preset"],
-                        "width": 64, "height": 36, "f_px": 96.0,
-                        "inv_min": 0.0, "inv_max": 0.8, "is_metric": True,
-                        "z_p10": 1.6, "z_p25": 2.4, "z_p50": 4.2, "z_p75": 8.0, "z_p90": 18.0,
-                        "sky_fraction": 0.1, "subject_z": 4.0, "subject_uv": [0.5, 0.45],
-                        "rack_start_z": 1.6, "warm_anchor": {"u": 0.5, "v": 0.6, "z": 3.5, "strength": 0.5},
-                        "sky_dir": {"u": 0.3, "v": 0.1}, "auto_strength": 0.9,
-                    }
-                    outputs[node] = {"depth_maps": [{"filename": out_file.name, "meta": meta}]}
+                if spec["class_type"] in ("H3EstimateDepthPro2", "H3EstimateMoGe3"):
+                    prefix = spec["inputs"].get("filename_prefix") or f"h3/soundstage_depth/{client}/depth"
+                    out_dir = (root / prefix).parent
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    depth_maps = []
+                    normal_maps = []
+                    for i in range(1, load_count + 1):
+                        out_file = out_dir / f"depth_{i:05d}_.png"
+                        Image.new("RGB", (64, 36), (120, 40, 0)).save(out_file)
+                        meta = {
+                            "version": 1, "preset": spec["inputs"].get("preset", "moge3-vitg"),
+                            "width": 64, "height": 36, "f_px": 96.0,
+                            "inv_min": 0.0, "inv_max": 0.8, "is_metric": True,
+                            "z_p10": 1.6, "z_p25": 2.4, "z_p50": 4.2, "z_p75": 8.0, "z_p90": 18.0,
+                            "sky_fraction": 0.1, "subject_z": 4.0, "subject_uv": [0.5, 0.45],
+                            "rack_start_z": 1.6, "warm_anchor": {"u": 0.5, "v": 0.6, "z": 3.5, "strength": 0.5},
+                            "sky_dir": {"u": 0.3, "v": 0.1}, "auto_strength": 0.9,
+                        }
+                        depth_maps.append({"filename": out_file.name, "meta": meta})
+                        if spec["class_type"] == "H3EstimateMoGe3":
+                            norm_file = out_dir / f"normal_{i:05d}_.png"
+                            Image.new("RGBA", (64, 36), (128, 128, 255, 255)).save(norm_file)
+                            normal_maps.append({"filename": norm_file.name, "meta": {"preset": "moge3-vitg", "width": 64, "height": 36}})
+                    entry = {"depth_maps": depth_maps}
+                    if normal_maps:
+                        entry["normal_maps"] = normal_maps
+                    outputs[node] = entry
             return {"outputs": outputs}
 
         return SimpleNamespace(
             models=SimpleNamespace(ensure_model_keys=lambda keys: None),
             media=SimpleNamespace(stage_file=lambda path, *args, **kwargs: Path(path).name),
             execution=SimpleNamespace(
-                object_info=lambda: {"H3EstimateDepthPro2": {}},
+                object_info=lambda: {"H3EstimateDepthPro2": {}, "H3EstimateMoGe3": {}},
                 submit_prompt=submit,
                 poll_comfy_progress=lambda *args, **kwargs: [],
                 wait_for_history=lambda prompt: prompt,
@@ -1304,12 +1317,14 @@ class SoundstagePageVideoTests(unittest.TestCase):
 
     def test_depth_model_setting_validation(self):
         boot = self.ok(self.client.get(f"{API}/boot"))["video"]
-        self.assertEqual(boot["default_depth_model"], "depthpro2-s")
+        self.assertEqual(boot["default_depth_model"], "moge3-vitg")
+        self.assertEqual(boot["default_normal_model"], "moge3-vitg")
         self.assertEqual([item["id"] for item in boot["depth_models"]],
                          ["depthpro2-s", "depthpro2-b", "depthpro2-l", "depthpro2-h", "moge3-vitg"])
         self.assertEqual([item["id"] for item in boot["normal_models"]],
                          ["off", "moge3-vitg"])
-        self.assertEqual(self.project()["video"]["depth_model"], "depthpro2-s")
+        self.assertEqual(self.project()["video"]["depth_model"], "moge3-vitg")
+        self.assertEqual(self.project()["video"]["normal_model"], "moge3-vitg")
 
         updated = self.ok(self.client.patch(f"{API}/project/video", params=NAME,
                                             json={"video_depth_model": "depthpro2-l"}))["video"]
@@ -1392,7 +1407,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
         data, _ = self.store.soundstage_project("Night Market")
         rows = refreshed["plan"]["rows"]
         subjects = refreshed["plan"]["subjects"]
-        items = effects_pass.inventory(self.mix, self.runtime.output_dir, rows, subjects, data, depth_model="depthpro2-s")
+        items = effects_pass.inventory(self.mix, self.runtime.output_dir, rows, subjects, data, depth_model="moge3-vitg")
         prompt_shots, _ = effects_pass.prompt_input(items, [])
         self.assertNotIn("depth_summary", prompt_shots[0])
         self.assertNotIn("depth_m", prompt_shots[0]["regions"][0])
@@ -1425,8 +1440,9 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.assertEqual(started["video_run"]["kind"], "depth")
         finished = self.wait()
         self.assertIsNone(finished["error"])
-        self.assertEqual(finished["status"], "Depth maps ready (2).")
+        self.assertEqual(finished["status"], "Depth & normal maps ready (2).")
         self.assertEqual(self.project()["video"]["depth_missing"], 0)
+        self.assertEqual(self.project()["video"]["normal_missing"], 0)
 
         # Calling again when nothing is missing returns immediately with a message.
         noop = self.ok(self.client.post(f"{API}/project/video/depth", params=NAME))

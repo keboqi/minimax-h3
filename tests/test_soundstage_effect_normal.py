@@ -72,13 +72,13 @@ class SoundStageEffectNormalTests(unittest.TestCase):
         # Grazing perspective +X normal [0.96, 0.0, +0.28] projects to (+1, 0, 0) instead of flipping 180 deg to (-1, 0, 0)!
         self.assertEqual(tuple(int(v) for v in arr[18, 4]), (255, 128, 0, 255))
 
-    def test_opt_in_default_off_mode_and_cache_lookup(self):
-        self.assertEqual(DEFAULT_SOUNDSTAGE_NORMAL_MODEL, SOUNDSTAGE_NORMAL_MODEL_OFF)
-        self.assertEqual(effect_normal.normalize_normal_model("unknown"), SOUNDSTAGE_NORMAL_MODEL_OFF)
+    def test_default_moge3_and_off_mode_and_cache_lookup(self):
+        self.assertEqual(DEFAULT_SOUNDSTAGE_NORMAL_MODEL, SOUNDSTAGE_MOGE3_MODEL)
+        self.assertEqual(effect_normal.normalize_normal_model("unknown"), SOUNDSTAGE_MOGE3_MODEL)
         self.assertEqual(effect_normal.normalize_normal_model(SOUNDSTAGE_NORMAL_MODEL_OFF), SOUNDSTAGE_NORMAL_MODEL_OFF)
         self.assertEqual(effect_normal.normalize_normal_model(SOUNDSTAGE_MOGE3_MODEL), SOUNDSTAGE_MOGE3_MODEL)
         self.assertEqual(effect_normal.normalize_normal_model("moge2-vitl"), SOUNDSTAGE_MOGE3_MODEL)
-        self.assertFalse(effect_normal.is_enabled(DEFAULT_SOUNDSTAGE_NORMAL_MODEL))
+        self.assertTrue(effect_normal.is_enabled(DEFAULT_SOUNDSTAGE_NORMAL_MODEL))
         self.assertFalse(effect_normal.is_enabled(SOUNDSTAGE_NORMAL_MODEL_OFF))
         self.assertTrue(effect_normal.is_enabled(SOUNDSTAGE_MOGE3_MODEL))
         self.assertTrue(effect_normal.is_enabled("moge2-vitl"))

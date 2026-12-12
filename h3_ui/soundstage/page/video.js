@@ -785,7 +785,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     const missing = Object.keys(boot.styles).filter((name) => !previews[name]).length;
     const depthMissing = Number(video.depth_missing || 0);
     const normalMissing = Number(video.normal_missing || 0);
-    const normalModel = video.normal_model || boot.default_normal_model || "off";
+    const normalModel = video.normal_model || boot.default_normal_model || "moge3-vitg";
     const rows = rowsOf();
     const status = dialogRunning ? state.videoRun.status : busy ? "Wait for the current planning, drawing or saving to finish." :
       "Style and frame apply when drawing, to the same shot plan; Minimum shots applies when planning.";

@@ -4312,7 +4312,67 @@ class H3EstimateMoGe3:
         return resolved
 
     @staticmethod
+    def _patch_flex_gemm_triton_hashmap() -> bool:
+        """Preserve pointer address space on tl.const keys_ptr casts in flex_gemm's Triton hashmap kernels."""
+        import importlib
+        import importlib.util
+        import sys
+
+        spec = importlib.util.find_spec("flex_gemm")
+        locations = list(getattr(spec, "submodule_search_locations", None) or ()) if spec else []
+        if not locations:
+            return False
+        target = os.path.join(locations[0], "kernels", "triton", "hashmap.py")
+        if not os.path.isfile(target):
+            return False
+        try:
+            source = open(target, "r", encoding="utf-8").read()
+        except OSError:
+            return False
+        old_cast = "    keys_ptr_32 = tl.cast(keys_ptr, tl.pointer_type(tl.int32))"
+        if old_cast not in source or "_H3_PTR_HAS_CONST" in source:
+            return False
+        tl_import = "import triton.language as tl"
+        if tl_import not in source:
+            return False
+        patched = source.replace(
+            tl_import,
+            (
+                f"{tl_import}\n"
+                '_H3_PTR_HAS_CONST = "const" in __import__("inspect").signature(tl.pointer_type.__init__).parameters'
+            ),
+            1,
+        ).replace(
+            old_cast,
+            (
+                "    if keys_ptr.dtype.element_ty == tl.int32:\n"
+                "        keys_ptr_32 = keys_ptr\n"
+                "    elif _H3_PTR_HAS_CONST:\n"
+                "        keys_ptr_32 = tl.cast(keys_ptr, tl.pointer_type(tl.int32, keys_ptr.dtype.address_space, keys_ptr.dtype.const))\n"
+                "    else:\n"
+                "        keys_ptr_32 = tl.cast(keys_ptr, tl.pointer_type(tl.int32))"
+            ),
+        )
+        compile(patched, target, "exec")
+        tmp = f"{target}.h3-patch"
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(patched)
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        mod = sys.modules.get("flex_gemm.kernels.triton.hashmap")
+        if mod is not None:
+            importlib.reload(mod)
+        return True
+
+    @staticmethod
     def _load_model(preset: str, model_path: str):
+        H3EstimateMoGe3._patch_flex_gemm_triton_hashmap()
         from moge.model.v3 import MoGeModel
 
         key = f"{preset}|{model_path}"

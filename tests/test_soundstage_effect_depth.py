@@ -140,15 +140,15 @@ class SoundStageEffectDepthTests(unittest.TestCase):
                 effect_depth, "estimate_still", side_effect=lambda p, m, s, r: seen.append((Path(p).name, m))
             ):
                 done = effect_depth.ensure_stills_depth(
-                    folder, [still_a.name, still_b.name, still_b.name], "depthpro2-s", Mock(), SimpleNamespace(output_dir=folder)
+                    folder, [still_a.name, still_b.name, still_b.name], DEFAULT_SOUNDSTAGE_DEPTH_MODEL, Mock(), SimpleNamespace(output_dir=folder)
                 )
             self.assertEqual(done, 1)
-            self.assertEqual(seen, [("shot_b.jpg", "depthpro2-s")])
+            self.assertEqual(seen, [("shot_b.jpg", DEFAULT_SOUNDSTAGE_DEPTH_MODEL)])
 
             with patch.object(effect_depth, "prepare", side_effect=H3Error("missing node")):
                 self.assertEqual(
                     effect_depth.ensure_stills_depth(
-                        folder, [still_b.name], "depthpro2-s", Mock(), SimpleNamespace(output_dir=folder)
+                        folder, [still_b.name], DEFAULT_SOUNDSTAGE_DEPTH_MODEL, Mock(), SimpleNamespace(output_dir=folder)
                     ),
                     0,
                 )
