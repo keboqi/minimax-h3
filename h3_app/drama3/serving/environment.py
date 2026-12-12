@@ -18,7 +18,7 @@ from h3_requirements import (
 )
 
 from h3_app.errors import H3Error
-from h3_app.workers.env import SCRUBBED_ENV, compiler_env, cuda_toolkit_env, setup_lock, uv_command
+from h3_app.workers.env import SCRUBBED_ENV, compiler_env, cuda_toolkit_env, ensure_venv, uv_command, venv_ready
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 
 __all__ = ["compiler_env", "install_env", "is_ready", "prepare", "uv_command"]
@@ -45,11 +45,7 @@ def executable(venv: Path, name: str) -> Path:
 
 
 def is_ready(venv: Path) -> bool:
-    marker = Path(venv) / READY_MARKER
-    try:
-        return python_path(venv).is_file() and marker.read_text(encoding="utf-8").strip() == fingerprint()
-    except OSError:
-        return False
+    return venv_ready(python_path(venv), Path(venv) / READY_MARKER, fingerprint())
 
 
 def install_commands(venv: Path, uv: str | list[str] = "uv") -> list[list[str]]:
@@ -69,6 +65,22 @@ def install_env(venv: Path) -> dict[str, str]:
     return env
 
 
+def prepare_server_venv(venv: Path, *, name: str, fingerprint: str, ready_marker: str,
+                        commands, run, log, force: bool = False) -> Path:
+    """Run Linux server installs with the host compiler and CUDA toolkit."""
+    def run_steps(steps):
+        env = install_env(venv)
+        for command in steps:
+            if run is None:
+                subprocess.run(command, check=True, env=env)
+            else:
+                run(command, env=env)
+
+    return ensure_venv(venv, python=python_path(venv), name=name, fingerprint=fingerprint,
+                       ready_marker=ready_marker, install_commands=commands, run_steps=run_steps,
+                       force=force, report=log)
+
+
 def prepare(venv: Path, *, force: bool = False, run=None, log=print) -> Path:
     """Create or reuse an environment; publish readiness only after the smoke test."""
     if is_cpu_only():
@@ -77,25 +89,8 @@ def prepare(venv: Path, *, force: bool = False, run=None, log=print) -> Path:
     label = "SGLang-Omni"
     if os.name != "posix":
         raise H3Error(f"Drama 3 runs on {label}, which requires Linux.")
-    run = run or (lambda command, **kwargs: subprocess.run(command, check=True, **kwargs))
-    with setup_lock(venv.parent / f".{venv.name}.lock"):
-        if not force and is_ready(venv):
-            return python_path(venv)
-        uv = uv_command()
-        if not uv:
-            raise H3Error(f"uv is required to set up the {label} Drama 3 backend; run `pip install uv` and retry.")
-        marker = venv / READY_MARKER
-        marker.unlink(missing_ok=True)
-        log(f"[drama3-serving] Preparing the isolated {label} environment (first use takes several minutes).")
-        env = install_env(venv)
-        commands = install_commands(venv, uv)
-        if python_path(venv).is_file():
-            commands = commands[1:]  # keep a usable interpreter; reinstall pins into it
-        for command in commands:
-            run(command, env=env)
-        marker.write_text(fingerprint(), encoding="utf-8")
-        log(f"[drama3-serving] {label} environment ready.")
-    return python_path(venv)
+    return prepare_server_venv(venv, name=label, fingerprint=fingerprint(), ready_marker=READY_MARKER,
+                               commands=install_commands, run=run, log=log, force=force)
 
 
 def main() -> None:

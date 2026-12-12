@@ -16,7 +16,6 @@ import math
 import os
 from pathlib import Path
 import re
-import subprocess
 import threading
 import time
 from typing import Callable
@@ -31,7 +30,7 @@ from h3_app.drama3.serving import checkpoint, environment as sglang_environment
 from h3_app.drama3.serving.server import SglangOmniServer, gpu_memory, reclaim_audio_tools
 from h3_app.errors import H3Error
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only, supports_nvfp4
-from h3_app.workers.env import setup_lock, uv_command
+from h3_app.workers.env import venv_ready
 
 from . import segments as segment_tools
 
@@ -130,11 +129,7 @@ def default_venv(script_dir: Path) -> Path:
 
 
 def is_ready(venv: Path) -> bool:
-    try:
-        return ((Path(venv) / "bin" / "python").is_file()
-                and (Path(venv) / READY_MARKER).read_text(encoding="utf-8").strip() == nemotron_fingerprint())
-    except OSError:
-        return False
+    return venv_ready(sglang_environment.python_path(venv), Path(venv) / READY_MARKER, nemotron_fingerprint())
 
 
 def prepare(venv: Path, *, run=None, log=print) -> None:
@@ -143,20 +138,10 @@ def prepare(venv: Path, *, run=None, log=print) -> None:
         raise H3Error(CPU_ONLY_MESSAGE)
     venv = Path(venv)
     require_supported()
-    run = run or (lambda command, **kwargs: subprocess.run(command, check=True, **kwargs))
-    with setup_lock(venv.parent / f".{venv.name}.lock"):
-        if is_ready(venv):
-            return
-        uv = uv_command()
-        if not uv:
-            raise H3Error("uv is required to set up Nemotron; run `pip install uv` and retry.")
-        (venv / READY_MARKER).unlink(missing_ok=True)
-        log("[nemotron-serving] Preparing the NeMo Speech + vLLM environment (first use takes several minutes).")
-        env = sglang_environment.install_env(venv)
-        for command in nemotron_install_commands(venv, uv):
-            run(command, env=env)
-        (venv / READY_MARKER).write_text(nemotron_fingerprint(), encoding="utf-8")
-        log("[nemotron-serving] Nemotron environment ready.")
+    sglang_environment.prepare_server_venv(
+        venv, name="Nemotron", fingerprint=nemotron_fingerprint(), ready_marker=READY_MARKER,
+        commands=nemotron_install_commands, run=run, log=log,
+    )
 
 
 def ensure_model(settings: NemotronSettings, *, token=None, log=print) -> Path:

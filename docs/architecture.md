@@ -125,6 +125,12 @@ Graph builders accept staged paths and explicit output naming tokens. Importing 
 
 Local and Modal setup consume h3_sources.py. Modal copies that small build dependency into its image and mounts h3_app and h3_ui at runtime, so ordinary application changes do not invalidate expensive image builds.
 
+### Isolated worker environments
+
+Workers, Drama 3 and Nemotron use `ensure_venv` in `h3_app/workers/env.py`. A matching fingerprint and an interpreter file allow immediate reuse, including on read-only images. Setup takes a per-environment file lock on Linux and Windows and checks again after waiting. The lock file can stay on disk after setup. Closing the handle releases the lock.
+
+If setup fails, check the step and log path in the progress output, then retry. A missing or corrupt marker triggers setup again. Ordinary updates keep the interpreter and reinstall the pinned packages. Nemotron requests a clean rebuild. The marker is published atomically after all steps succeed. To rerun setup after manually changing packages, remove the worker's ready marker while the worker is stopped.
+
 ## Validation
 
 Pure policy and ownership tests require only Python:

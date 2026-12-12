@@ -7,15 +7,16 @@ holds the current fingerprint, written after every install step succeeded.
 
 from __future__ import annotations
 
-import contextlib
 import codecs
+import contextlib
+import errno
 import importlib.util
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-import threading
+import tempfile
 import time
 from typing import Callable
 
@@ -25,9 +26,6 @@ from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 
 # Inherited interpreter settings would leak ComfyUI's packages into the venv.
 SCRUBBED_ENV = ("PYTHONPATH", "PYTHONHOME", "PIP_CONSTRAINT", "UV_CONSTRAINT", "VIRTUAL_ENV")
-
-_VENV_LOCKS: dict[Path, threading.Lock] = {}
-_VENV_LOCKS_GUARD = threading.Lock()
 
 
 def uv_command() -> list[str] | None:
@@ -256,15 +254,39 @@ def cuda_toolkit_env(
     return {}
 
 
-@contextlib.contextmanager
-def setup_lock(path: Path):
-    """Serialize setup of one venv across processes (POSIX file lock)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as stream:
-        if os.name == "posix":
-            import fcntl
+def _try_lock(fd: int) -> bool:
+    if os.name == "nt":
+        import msvcrt
 
-            fcntl.flock(stream, fcntl.LOCK_EX)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno != errno.EACCES:
+                raise
+            return False
+    else:
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+@contextlib.contextmanager
+def setup_lock(path: Path, *, on_wait: Callable[[], None] | None = None):
+    """Each caller opens a separate handle. Closing it releases the OS lock."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as stream:
+        stream.seek(0)  # Windows locks the byte at the current position, even past EOF.
+        while not _try_lock(stream.fileno()):
+            check_cancelled()
+            if on_wait is not None:
+                on_wait()
+                on_wait = None
+            time.sleep(0.1)
+        check_cancelled()
         yield
 
 
@@ -285,7 +307,8 @@ def _error_summary(log: Path, offset: int) -> str:
     """Return the last non-empty diagnostic line written to ``log`` after ``offset``."""
     try:
         with log.open("rb") as handle:
-            handle.seek(offset)
+            end = handle.seek(0, os.SEEK_END)
+            handle.seek(max(offset, end - 65536))
             data = handle.read()
     except OSError:
         return ""
@@ -328,6 +351,7 @@ def run_process(command: list[str], log: Path, *, timeout: float, env: dict[str,
     ``label`` names the step in failure messages.
     """
     check_cancelled()
+    log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("ab") as stream:
         reader = log.open("rb") if report is not None else None
         if reader is not None:
@@ -370,9 +394,13 @@ def run_process(command: list[str], log: Path, *, timeout: float, env: dict[str,
             while process.poll() is None:
                 check_cancelled()
                 progress()
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise H3Error(f"{label} timed out. See {log}.")
-                time.sleep(0.25)
+                try:
+                    process.wait(timeout=min(remaining, 0.25))
+                except subprocess.TimeoutExpired:
+                    pass
             progress(final=True)
             check_cancelled()
             if process.returncode:
@@ -387,39 +415,82 @@ def run_process(command: list[str], log: Path, *, timeout: float, env: dict[str,
                 reader.close()
 
 
-def _venv_lock(venv: Path) -> threading.Lock:
-    with _VENV_LOCKS_GUARD:
-        return _VENV_LOCKS.setdefault(venv.resolve(), threading.Lock())
+def venv_ready(python: Path, marker: Path, fingerprint: str) -> bool:
+    """Read the existing plain-text marker, including those baked into images."""
+    try:
+        return python.is_file() and marker.read_text(encoding="utf-8").strip() == fingerprint
+    except (OSError, UnicodeError):
+        return False
+
+
+def _publish_ready(marker: Path, fingerprint: str) -> None:
+    stream = tempfile.NamedTemporaryFile(dir=marker.parent, delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(fingerprint.encode("utf-8"))
+        temp.replace(marker)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def ensure_venv(venv: Path, *, python: Path, name: str, fingerprint: str, ready_marker: str,
+                install_commands: Callable[[Path, list[str]], list[list[str]]],
+                run_steps: Callable[[list[list[str]]], None], force: bool = False,
+                report: Callable[[str], None] | None = None) -> Path:
+    """Share setup across workers and Linux servers, retaining each backend's runner."""
+    marker = venv / ready_marker
+
+    def reuse() -> bool:
+        if force or not venv_ready(python, marker, fingerprint):
+            return False
+        if report is not None:
+            report(f"Using the prepared {name} environment")
+        return True
+
+    check_cancelled()
+    if reuse():
+        return python
+
+    def waiting():
+        if report is not None:
+            report(f"Waiting for another process to finish preparing {name} at {venv}")
+
+    with setup_lock(venv.parent / f".{venv.name}.lock", on_wait=waiting):
+        if reuse():
+            return python
+        uv = uv_command()
+        if not uv:
+            raise H3Error(f"Install uv (`pip install uv`) to prepare the isolated {name} runtime.")
+        commands = install_commands(venv, uv)
+        # Only skip a normal creation step. Nemotron explicitly requests --clear.
+        if (commands and commands[0][:len(uv) + 1] == [*uv, "venv"]
+                and "--clear" not in commands[0] and python.is_file()):
+            commands = commands[1:]
+        if not commands:
+            raise H3Error(f"No setup steps configured for {name} at {venv}.")
+        if report is not None:
+            action = "Updating" if python.is_file() else "Creating"
+            report(f"{action} the {name} environment at {venv}")
+        marker.unlink(missing_ok=True)
+        run_steps(commands)
+        check_cancelled()
+        if not python.is_file():
+            raise H3Error(f"{name} setup finished without creating {python}. Check the environment path.")
+        _publish_ready(marker, fingerprint)
+    if report is not None:
+        report(f"{name} environment ready at {venv}")
+    return python
 
 
 def prepare_venv(venv: Path, log: Path, *, name: str, label: str, fingerprint: str, ready_marker: str,
                  install_commands: Callable[[Path, list[str]], list[list[str]]], timeout: float,
                  env: dict[str, str] | None = None, report: Callable[[str], None] | None = None) -> Path:
-    """Create or reuse ``venv``; its interpreter once every install step has succeeded.
-
-    ``name`` appears in the missing-uv message and ``label`` in step failures. An
-    existing interpreter is kept and the pins are reinstalled into it.
-    """
+    """Prepare a GPU worker with live progress, cancellation and per-step timeouts."""
     if is_cpu_only():
         raise H3Error(CPU_ONLY_MESSAGE)
-    if report is not None:
-        report(f"Checking {label} environment (waiting if another setup is running)")
-        print(f"[{label}] Checking environment: {venv}", flush=True)
-    with _venv_lock(venv), setup_lock(venv.parent / f".{venv.name}.lock"):
-        marker = venv / ready_marker
-        python = python_path(venv)
-        if python.is_file() and marker.is_file() and marker.read_text().strip() == fingerprint:
-            if report is not None:
-                report(f"Using the prepared {label} environment")
-                print(f"[{label}] Environment is ready; skipping installation", flush=True)
-            return python
-        uv = uv_command()
-        if not uv:
-            raise H3Error(f"Install uv (`pip install uv`) to prepare the isolated {name} runtime.")
-        marker.unlink(missing_ok=True)
-        commands = install_commands(venv, uv)
-        if python.is_file():
-            commands = commands[1:]
+
+    def run_steps(commands: list[list[str]]) -> None:
         for index, command in enumerate(commands, 1):
             step = ("Installing Python packages" if "install" in command else
                     "Checking installed package imports" if "-c" in command else "Creating Python environment")
@@ -429,5 +500,7 @@ def prepare_venv(venv: Path, log: Path, *, name: str, label: str, fingerprint: s
                 print(message, flush=True)
             progress_args = {"report": report} if report is not None else {}
             run_process(command, log, timeout=timeout, env=env, label=f"{label} setup", **progress_args)
-        marker.write_text(fingerprint, encoding="utf-8")
-    return python
+
+    return ensure_venv(venv, python=python_path(venv), name=name, fingerprint=fingerprint,
+                       ready_marker=ready_marker, install_commands=install_commands,
+                       run_steps=run_steps, report=report)

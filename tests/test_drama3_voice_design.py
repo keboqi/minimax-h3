@@ -175,6 +175,7 @@ class VoiceDesignTests(unittest.TestCase):
         process = Mock()
         process.poll.return_value = None
         with patch.object(worker_env.subprocess, "Popen", return_value=process), \
+                patch.object(worker_env.subprocess, "run"), \
                 patch.object(worker_env, "check_cancelled", side_effect=[None, JobCancelled("cancelled")]):
             with self.assertRaises(JobCancelled):
                 worker_env.run_process(["python"], self.root / "worker.log", timeout=10, label="Setup")
@@ -217,7 +218,7 @@ class FakeResident:
     def running(self):
         return not self.stopped
 
-    def request(self, payload, timeout):
+    def request(self, payload, timeout, report=None):
         self.requests.append(payload)
         if self.error:
             raise self.error
@@ -243,7 +244,7 @@ class ResidentAudioToolsTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         for name, target in (("persist_caches", "h3_app.gpu_runtime.persist_caches"),
-                             ("release_all", "h3_app.drama3.serving.server.release_all")):
+                             ("release_all", "h3_app.gpu_runtime.release_idle_servers")):
             patcher = patch(target)
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)

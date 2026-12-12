@@ -1,12 +1,14 @@
 """Setup output remains live without losing the persistent log or environment reuse."""
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -109,12 +111,15 @@ class WorkerEnvironmentTests(unittest.TestCase):
             python.touch()
             (root / "venv" / "ready").write_text("current")
             updates = []
-            with patch.object(env, "run_process") as install, contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(env, "run_process") as install, patch.object(env, "setup_lock") as lock, \
+                    patch.object(env, "uv_command") as uv, contextlib.redirect_stdout(io.StringIO()):
                 result = env.prepare_venv(root / "venv", root / "setup.log", name="Tools", label="Tools",
                     fingerprint="current", ready_marker="ready", install_commands=lambda *a: [],
                     timeout=10, report=updates.append)
             self.assertEqual(result, python)
             install.assert_not_called()
+            lock.assert_not_called()
+            uv.assert_not_called()
             self.assertIn("Using the prepared", updates[-1])
 
     def test_setup_reports_install_and_import_steps(self):
@@ -134,6 +139,80 @@ class WorkerEnvironmentTests(unittest.TestCase):
             self.assertTrue(any("Installing Python packages" in text for text in updates))
             self.assertTrue(any("Checking installed package imports" in text for text in updates))
             self.assertTrue(all(call.kwargs["report"] == updates.append for call in install.call_args_list))
+
+
+class ProvisioningTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.venv = Path(directory.name) / "tools"
+        self.python = env.python_path(self.venv)
+        self.python.parent.mkdir(parents=True)
+        self.python.touch()
+        self.marker = self.venv / "ready"
+        self.commands = [["uv", "venv"], ["uv", "pip", "install", "tools"]]
+        uv = patch.object(env, "uv_command", return_value=["uv"])
+        uv.start()
+        self.addCleanup(uv.stop)
+
+    def prepare(self, runner, **kwargs):
+        return env.ensure_venv(
+            self.venv, python=self.python, name="Tools", fingerprint="current", ready_marker="ready",
+            install_commands=lambda *_: self.commands, run_steps=runner, **kwargs,
+        )
+
+    def test_waiter_rechecks_after_another_installer_finishes(self):
+        started, waiting = threading.Event(), threading.Event()
+        calls = []
+
+        def run(steps):
+            calls.append(steps)
+            started.set()
+            self.assertTrue(waiting.wait(5))
+
+        def report(message):
+            if "Waiting" in message:
+                waiting.set()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.prepare, run)
+            self.assertTrue(started.wait(5))
+            second = pool.submit(self.prepare, run, report=report)
+            self.assertEqual(first.result(), self.python)
+            self.assertEqual(second.result(), self.python)
+        self.assertEqual(calls, [self.commands[1:]])
+
+    def test_cancel_wait_does_not_modify_environment(self):
+        self.marker.write_text("old")
+        with env.setup_lock(self.venv.parent / ".tools.lock"), \
+                patch.object(env, "check_cancelled", side_effect=[None, JobCancelled("stop")]), \
+                self.assertRaises(JobCancelled):
+            self.prepare(self.fail)
+        self.assertEqual(self.marker.read_text(), "old")
+
+    def test_corrupt_marker_and_failed_upgrade_are_retryable(self):
+        def fail_setup(steps):
+            self.assertFalse(self.marker.exists())
+            raise H3Error("failed")
+
+        self.marker.write_bytes(b"\xff")
+        with self.assertRaisesRegex(H3Error, "failed"):
+            self.prepare(fail_setup)
+        self.assertFalse(self.marker.exists())
+        self.prepare(lambda steps: self.assertEqual(steps, self.commands[1:]))
+        self.assertEqual(self.marker.read_text(), "current")
+
+    def test_force_preserves_explicit_clear_and_requires_interpreter(self):
+        self.marker.write_text("current")
+        self.commands[0].append("--clear")
+
+        def run(steps):
+            self.assertEqual(steps, self.commands)
+            self.python.unlink()
+
+        with self.assertRaisesRegex(H3Error, "without creating"):
+            self.prepare(run, force=True)
+        self.assertFalse(self.marker.exists())
 
 
 def _make_cuda_toolkit(root: Path, *, targets_arch: str | None = None, shared_bin_python: bool = False) -> Path:
