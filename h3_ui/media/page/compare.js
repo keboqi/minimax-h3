@@ -3,7 +3,7 @@
   const {$, h} = globalThis.H3PageCommon;
   const PAIR_EMPTY = "Choose two images or two videos in the library to compare them side by side.";
 
-  globalThis.createMediaCompare = ({app, guard, toast, request, post, query, renderGrid, renderSelection, syncWorkspaceChrome, queueFit, pausePreview}) => {
+  globalThis.createMediaCompare = ({app, guard, toast, request, query, renderGrid, toggleCardFavorite, syncWorkspaceChrome, queueFit, pausePreview}) => {
     const pairStatus = () => {
       const filled = ["a", "b"].filter((slot) => app.pair[slot]).map((slot) => slot.toUpperCase());
       if (filled.length === 2) return "Slots A and B ready for split comparison.";
@@ -342,24 +342,9 @@
       queueFit();
     };
 
-    const starCompareSlot = (slot) => guard(async () => {
-      const target = app.pair[slot];
-      if (!target) return;
-      const updated = await post("/annotate", {
-        mode: target.mode || app.pair.kind,
-        path: target.path,
-        favorite: !target.favorite,
-      });
-      target.favorite = updated.favorite;
-      const listed = app.items.find((entry) => entry.path === target.path);
-      if (listed) listed.favorite = updated.favorite;
-      if (app.item?.path === target.path) {
-        app.item = updated;
-        renderSelection();
-      }
-      renderGrid();
-      renderCompareDecisions();
-    });
+    const starCompareSlot = (slot) => () => {
+      if (app.pair[slot]) return toggleCardFavorite(app.pair[slot]);
+    };
 
     const bind = () => {
       $("compare-run").addEventListener("click", compare);

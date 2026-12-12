@@ -102,34 +102,18 @@
     app.engine = engine;
   };
 
-  const toggleCardFavorite = guard(async (entry) => {
-    const updated = await post("/annotate", {mode: app.mode, path: entry.path, favorite: !entry.favorite});
-    entry.favorite = updated.favorite;
-    if (app.item?.path === entry.path) {
-      app.item = updated;
-      renderSelection();
-    }
-    for (const slot of ["a", "b"]) {
-      if (app.pair[slot]?.path === entry.path) app.pair[slot].favorite = updated.favorite;
-    }
-    if (app.favorite && !updated.favorite) {
-      await loadItems();
-      return;
-    }
-    renderGrid();
-    renderCompareDecisions();
-  });
+  const toggleCardFavorite = guard((entry) =>
+    saveAnnotation(entry, {favorite: !entry.favorite}));
 
-  const thumbCard = (item) => {
+  const thumbCard = (item, batchOrder) => {
     const isA = app.pair.a?.path === item.path;
     const isB = app.pair.b?.path === item.path;
     const mark = isA ? "Slot A" : isB ? "Slot B" : "";
     const inBatch = Boolean(app.batch);
-    const batchOrder = inBatch ? [...app.batch.keys()].indexOf(item.path) : -1;
     const isSelected = inBatch ? batchOrder >= 0 : item.path === app.selected;
     const {engine, meta} = parseCardMeta(item);
 
-    const thumb = h("div", {class: "thumb"}, h("img", {src: item.thumb, alt: "", loading: "lazy"}));
+    const thumb = h("div", {class: "thumb"}, h("img", {loading: "lazy", decoding: "async", alt: "", src: item.thumb}));
     if (mark) thumb.append(h("span", {class: "mark", text: mark}));
     if (item.layered) thumb.append(h("span", {class: "feature-pill", text: "Layered"}));
     if (inBatch) {
@@ -158,15 +142,21 @@
     const starButton = !inBatch && h("button", {
       type: "button",
       class: "card-star",
-      "aria-pressed": String(Boolean(item.favorite)),
-      "aria-label": `${item.favorite ? "Remove star from" : "Star"} ${item.name}`,
-      title: item.favorite ? "Starred" : "Star output",
       innerHTML: STAR_SVG,
       onclick: (event) => {
         event.stopPropagation();
         toggleCardFavorite(item);
       },
     });
+
+    const setFavorite = (favorite) => {
+      item.favorite = favorite;
+      if (!starButton) return;
+      starButton.setAttribute("aria-pressed", String(Boolean(favorite)));
+      starButton.setAttribute("aria-label", `${favorite ? "Remove star from" : "Star"} ${item.name}`);
+      starButton.title = favorite ? "Starred" : "Star output";
+    };
+    setFavorite(item.favorite);
 
     const canCompare = !inBatch && app.mode !== "Audio";
     const footer = !inBatch && h("div", {class: "card-foot"},
@@ -183,32 +173,100 @@
           onclick: (event) => { event.stopPropagation(); assignEntry("b", item); },
         })));
 
-    return h("article", {class: "card", "data-selected": String(isSelected)}, starButton, mainButton, footer);
+    const node = h("article", {class: "card", "data-selected": String(isSelected)}, starButton, mainButton, footer);
+    const setSelected = (selected) => {
+      node.dataset.selected = String(selected);
+      mainButton.setAttribute("aria-pressed", String(selected));
+    };
+    const setOrder = (order) => {
+      if (batchOrder === order) return;
+      batchOrder = order;
+      setSelected(order >= 0);
+      thumb.querySelector(".batch-check").textContent = order >= 0 ? `#${order + 1}` : "+";
+    };
+    return {node, item, inBatch, isA, isB, setSelected, setOrder, setFavorite};
+  };
+
+  let cards = new Map();
+  const setSelectedPath = (path) => {
+    if (!app.batch) {
+      cards.get(app.selected)?.setSelected(false);
+      cards.get(path)?.setSelected(true);
+    }
+    app.selected = path;
   };
 
   const renderGrid = () => {
-    $("grid").replaceChildren(...app.items.map(thumbCard));
+    const grid = $("grid");
+    const next = new Map();
+    const orders = new Map();
+    app.batch?.forEach((_, path) => orders.set(path, orders.size));
+    for (const item of app.items) {
+      const order = orders.get(item.path) ?? -1;
+      let card = cards.get(item.path);
+      const prev = card?.item;
+      if (!card || card.inBatch !== Boolean(app.batch)
+          || card.isA !== (app.pair.a?.path === item.path) || card.isB !== (app.pair.b?.path === item.path)
+          || prev.caption !== item.caption || prev.thumb !== item.thumb || prev.engine !== item.engine
+          || prev.layered !== item.layered) {
+        card?.node.remove();
+        card = thumbCard(item, order);
+      } else {
+        // Keep the data captured by the existing click handlers current.
+        if (prev.favorite !== item.favorite) card.setFavorite(item.favorite);
+        Object.assign(prev, item);
+        card.setOrder(order);
+      }
+      next.set(item.path, card);
+    }
+    for (const [path, card] of cards) if (!next.has(path)) card.node.remove();
+    let cursor = grid.firstChild;
+    for (const {node} of next.values()) {
+      if (node === cursor) cursor = cursor.nextSibling;
+      else grid.insertBefore(node, cursor);
+    }
+    cards = next;
     $("empty").hidden = app.items.length > 0;
     syncFilterChrome();
   };
 
-  let listing = 0;
-  const loadItems = async ({reset = false} = {}) => {
-    if (reset) app.limit = app.boot.page_size;
-    const ticket = ++listing;
-    const found = await request("GET", `/items?${query({
-      mode: app.mode, query: app.query, favorite: app.favorite, engine: app.engine, sort: app.sort, limit: app.limit,
-    })}`);
-    if (ticket !== listing) return;
-    app.items = found.items;
-    $("status").textContent = found.status;
-    $("more").disabled = !found.more;
-    renderKinds(found.counts);
-    renderEngines(found.engines, found.engine);
-    renderGrid();
-    renderFilmstrip();
-    if (app.selected && !found.items.some((item) => item.path === app.selected)) clearSelection();
-    syncWorkspaceChrome();
+  // A newer read supersedes both the result and any error from the previous read.
+  let listing;
+  let hasMore = false;
+  const loadItems = async ({reset = false, more = false} = {}) => {
+    listing?.abort();
+    const controller = listing = new AbortController();
+    const limit = reset ? app.boot.page_size : app.limit + (more ? app.boot.page_size : 0);
+    $("grid").setAttribute("aria-busy", "true");
+    $("empty").hidden = $("more").disabled = true;
+    $("status").textContent = "Loading media…";
+    try {
+      const found = await request("GET", `/items?${query({
+        mode: app.mode, query: app.query, favorite: app.favorite, engine: app.engine, sort: app.sort, limit,
+      })}`, undefined, {signal: controller.signal});
+      if (controller.signal.aborted) return false;
+      if (!Array.isArray(found?.items)) throw new Error("Invalid media list.");
+      app.limit = limit;
+      app.items = found.items;
+      hasMore = found.more;
+      $("status").textContent = found.status;
+      renderKinds(found.counts);
+      renderEngines(found.engines, found.engine);
+      renderGrid();
+      renderFilmstrip();
+      if (app.selected && !cards.has(app.selected)) clearSelection();
+      syncWorkspaceChrome();
+      return true;
+    } catch (error) {
+      if (controller.signal.aborted) return false;
+      $("status").textContent = "Couldn’t load media. Use Refresh library to retry.";
+      throw error;
+    } finally {
+      if (!controller.signal.aborted) {
+        $("grid").setAttribute("aria-busy", "false");
+        $("more").disabled = !hasMore;
+      }
+    }
   };
 
   const changeMode = (mode) => {
@@ -218,6 +276,9 @@
     app.view = "browse";
     app.batch = null;
     app.items = [];
+    hasMore = false;
+    renderKinds();
+    renderEngines([], "");
     hideUpkeepConfirm();
     clearSelection();
     renderGrid();
@@ -254,27 +315,44 @@
   };
 
   // The selected item ---------------------------------------------------------
+  let picking;
   const clearSelection = () => {
-    picking += 1;
-    app.selected = null;
+    picking?.abort();
+    setSelectedPath(null);
     app.item = null;
+    $("inspector").setAttribute("aria-busy", "false");
+    $("selection-loading").hidden = true;
     hideConfirm();
     renderSelection();
     syncWorkspaceChrome();
   };
 
-  let picking = 0;
   const select = guard(async (path, {mode = null} = {}) => {
     if (mode && mode !== app.mode) {
       changeMode(mode);
-      await loadItems({reset: true});
+      if (!await loadItems({reset: true})) return;
     }
-    app.selected = path;
-    hideConfirm();
-    renderGrid();
-    const ticket = ++picking;
-    const item = await request("GET", `/item?${query({mode: app.mode, path})}`);
-    if (ticket !== picking) return;
+    if (app.selected === path) return;
+    clearSelection();
+    setSelectedPath(path);
+    $("inspector").setAttribute("aria-busy", "true");
+    $("no-selection").hidden = true;
+    $("selection-loading").hidden = false;
+    const controller = picking = new AbortController();
+    let item;
+    try {
+      item = await request("GET", `/item?${query({mode: app.mode, path})}`, undefined, {signal: controller.signal});
+      if (controller.signal.aborted) return;
+      if (!item?.path) throw new Error("Couldn’t load this output. Select it to retry.");
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      clearSelection();
+      throw error;
+    }
+    $("inspector").setAttribute("aria-busy", "false");
+    $("selection-loading").hidden = true;
+    // Job results can use a different spelling of the catalog's resolved path.
+    if (item.path !== path) setSelectedPath(item.path);
     app.item = item;
     app.stage = "audio";
     $("set-as-status").textContent = "Single images replace; references fill the first empty slot or append to the list.";
@@ -444,22 +522,45 @@
     else $("panel-enhance").setAttribute("role", "tabpanel");
   };
 
-  const annotate = guard(async (changes, message) => {
-    if (!app.item) return;
-    app.item = await post("/annotate", {mode: app.item.mode, path: app.item.path, ...changes});
-    const listed = app.items.find((entry) => entry.path === app.item.path);
-    if (listed) listed.favorite = app.item.favorite;
-    for (const slot of ["a", "b"]) {
-      if (app.pair[slot]?.path === app.item.path) app.pair[slot].favorite = app.item.favorite;
+  // Each server write reads the other annotation fields first. Serialize writes
+  // to the same asset while allowing unrelated assets to save independently.
+  const saves = new Map();
+  const saveAnnotation = async (entry, changes, message) => {
+    const {path, mode = app.mode} = entry;
+    const draft = $("tags").value;
+    const previous = saves.get(path);
+    const pending = (previous || Promise.resolve()).catch(() => {}).then(() =>
+      post("/annotate", {mode, path, ...changes}));
+    saves.set(path, pending);
+    let updated;
+    try {
+      updated = await pending;
+    } finally {
+      if (saves.get(path) === pending) saves.delete(path);
     }
-    renderGrid();
-    $("favorite").setAttribute("aria-pressed", String(app.item.favorite));
-    $("favorite-label").textContent = app.item.favorite ? "Starred" : "Favorite";
-    $("tags").value = app.item.tags;
-    renderTagChips(app.item.tags, Boolean(app.item.asset_id));
+    const listed = app.items.find((item) => item.path === path);
+    if (listed) listed.favorite = updated.favorite;
+    cards.get(path)?.setFavorite(updated.favorite);
+    for (const slot of ["a", "b"]) {
+      if (app.pair[slot]?.path === path) app.pair[slot].favorite = updated.favorite;
+    }
+    if (app.item?.path === path) {
+      app.item.favorite = updated.favorite;
+      $("favorite").setAttribute("aria-pressed", String(updated.favorite));
+      $("favorite-label").textContent = updated.favorite ? "Starred" : "Favorite";
+      if (changes.tags !== undefined) {
+        app.item.tags = updated.tags;
+        if ($("tags").value === draft) $("tags").value = updated.tags;
+        renderTagChips(updated.tags, Boolean(updated.asset_id));
+        if (message) $("tags-status").textContent = message;
+      }
+    }
     renderCompareDecisions();
-    if (message) $("tags-status").textContent = message;
-    if (app.favorite && !app.item.favorite) await loadItems();
+    if (app.mode === mode && app.favorite && !updated.favorite) await loadItems();
+  };
+
+  const annotate = guard((changes, message) => {
+    if (app.item) return saveAnnotation(app.item, changes, message);
   });
 
   // Enhance & Batch Queue -----------------------------------------------------
@@ -561,7 +662,10 @@
   const hideUpkeepConfirm = () => { $("upkeep-confirm").hidden = true; $("upkeep-actions").hidden = false; };
 
   const askSelectedDeletion = guard(async () => {
-    const answer = await post("/delete/prepare", {mode: app.mode, path: app.selected, action: "selected"});
+    const item = app.item;
+    if (!item) return;
+    const answer = await post("/delete/prepare", {mode: item.mode, path: item.path, action: "selected"});
+    if (app.item !== item) return;
     $("confirm-text").textContent = answer.message;
     $("confirm").hidden = false;
     $("manage-actions").hidden = true;
@@ -569,10 +673,11 @@
   });
 
   const confirmSelectedDeletion = guard(async () => {
+    const path = app.selected;
     try {
-      const answer = await post("/delete/confirm", {mode: app.mode, path: app.selected});
+      const answer = await post("/delete/confirm", {mode: app.mode, path});
       toast(answer.message);
-      clearSelection();
+      if (app.selected === path) clearSelection();
     } finally {
       hideConfirm();
       await loadItems();
@@ -587,10 +692,11 @@
   });
 
   const confirmLibraryDeletion = guard(async () => {
+    const path = app.selected;
     try {
-      const answer = await post("/delete/confirm", {mode: app.mode, path: app.selected});
+      const answer = await post("/delete/confirm", {mode: app.mode, path});
       toast(answer.message);
-      clearSelection();
+      if (app.selected === path) clearSelection();
       $("add-dialog").close();
     } finally {
       hideUpkeepConfirm();
@@ -689,8 +795,7 @@
     if (run.error) toast(run.error, true);
     if (run.result && run.mode && !app.batch) {
       if (app.mode !== run.mode) changeMode(run.mode);
-      await loadItems({reset: true});
-      await select(run.result);
+      if (await loadItems({reset: true})) await select(run.result);
       if (svgViewer.live && $("svg-viewer-dialog").open && app.item?.svg) {
         openSvgViewer({url: app.item.url, title: app.item.name, live: false, keepOpen: true});
       }
@@ -702,11 +807,22 @@
   const poll = async () => {
     if (app.polling) return;
     app.polling = true;
+    let failures = 0;
     try {
       while (anyActive()) {
         const delay = app.runs.enhance?.active ? 600 : 1200;
-        await new Promise((resolve) => setTimeout(resolve, delay));
-        takeRuns((await request("GET", "/run")).runs);
+        await new Promise((resolve) => setTimeout(resolve, delay * 2 ** failures));
+        let result;
+        try {
+          result = await request("GET", "/run");
+          if (!result?.runs) throw new Error("Missing media job status.");
+        } catch (error) {
+          if (error.status && error.status < 500 && error.status !== 429) throw error;
+          if (++failures > 3) throw error;
+          continue;
+        }
+        failures = 0;
+        takeRuns(result.runs);
       }
     } catch (error) {
       toast(error.message, true);
@@ -975,8 +1091,7 @@
       renderPicked();
       $("import-status").textContent = answer.status;
       changeMode(answer.mode);
-      await loadItems({reset: true});
-      await select(answer.selected);
+      if (await loadItems({reset: true})) await select(answer.selected);
       if (!picked.length) $("add-dialog").close();
     } finally {
       $("import-run").disabled = !picked.length;
@@ -1034,7 +1149,7 @@
 
   const {compare, assign, assignEntry, renderTray, renderFilmstrip, renderCompareDecisions, renderCompareDiff, bindCompare} =
     globalThis.createMediaCompare({
-      app, guard, toast, request, post, query, renderGrid, renderSelection,
+      app, guard, toast, request, query, renderGrid, toggleCardFavorite,
       syncWorkspaceChrome, queueFit, pausePreview,
     });
   const {openDecomposition, bindLayers} = globalThis.createMediaLayers({
@@ -1089,7 +1204,7 @@
       await loadItems({reset: true});
     }));
     $("refresh").addEventListener("click", guard(() => loadItems({reset: true})));
-    $("more").addEventListener("click", guard(async () => { app.limit += app.boot.page_size; await loadItems(); }));
+    $("more").addEventListener("click", guard(async () => { await loadItems({more: true}); }));
 
     // Workspace View Switcher
     $("mode-browse").addEventListener("click", () => setWorkspaceView("browse"));
@@ -1337,8 +1452,8 @@
       renderSelection();
       $("loading").hidden = true;
       $("app").hidden = false;
-      await loadItems({reset: true});
       takeRuns(app.boot.runs);
+      await guard(loadItems)({reset: true});
     } catch (error) {
       $("loading").textContent = `Media couldn't open: ${error.message}`;
     }

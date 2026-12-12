@@ -459,6 +459,9 @@ class MediaPageState:
     def describe(self, mode: str, path: str) -> dict[str, Any]:
         file = self.managed(path, mode)
         row = self.asset_row(file)
+        # Match the grid's catalog path even for job results using a Windows short path.
+        if row is not None:
+            file = Path(row["path"])
         snapshot = read_snapshot(file)
         found: dict[str, Any] = {
             "path": str(file), "name": file.name, "mode": mode,

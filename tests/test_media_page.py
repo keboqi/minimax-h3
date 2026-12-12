@@ -711,7 +711,8 @@ class MediaPageTests(unittest.TestCase):
         self.assertFalse(item["summary"]["protected"])
 
         source_step = next(step for step in item["lineage"] if step["name"] == "start_frame.png")
-        self.assertEqual(source_step["target_path"], str(source))
+        self.assertEqual(item["path"], str(clip.resolve()))
+        self.assertEqual(source_step["target_path"], str(source.resolve()))
         self.assertEqual(source_step["target_mode"], "Image")
 
     def test_import_batch_applies_optional_tags_to_indexed_assets(self):

@@ -49,8 +49,9 @@
   };
 
   const createClient = (apiBase) => {
-    const request = async (method, path, body, {form = false, keepalive = false} = {}) => {
+    const request = async (method, path, body, {form = false, keepalive = false, signal} = {}) => {
       const options = {method, credentials: "same-origin", ...(keepalive ? {keepalive: true} : {})};
+      if (signal) options.signal = signal;
       if (form) options.body = body;
       else if (body !== undefined) {
         options.headers = {"Content-Type": "application/json"};

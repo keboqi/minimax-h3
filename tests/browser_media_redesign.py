@@ -130,8 +130,17 @@ def run():
             page.locator("#reset-filters").click()
             expect(page.locator("#grid .card")).to_have_count(2)
 
+            # A temporary listing error keeps the grid usable and allows a retry.
+            page.route("**/media/api/items?*", lambda req: req.fulfill(status=503), times=1)
+            page.locator("#refresh").click()
+            expect(page.locator("#status")).to_contain_text("retry")
+            expect(page.locator("#grid .card")).to_have_count(2)
+            page.locator("#refresh").click()
+            expect(page.locator("#status")).to_contain_text("2 matching")
+
             # Direct on-card starring without opening inspector first
             star_btn = page.get_by_role("button", name="Star upscaled_pier.png")
+            first_thumbnail = page.locator("#grid .thumb img").first.element_handle()
             star_btn.click()
             expect(page.get_by_role("button", name="Remove star from upscaled_pier.png")).to_have_attribute("aria-pressed", "true")
 
@@ -142,6 +151,16 @@ def run():
             expect(page.locator("#param-grid")).to_contain_text("48109244")
             expect(page.locator("#raw-json-box")).not_to_have_attribute("open", "")
 
+            assert first_thumbnail.evaluate("img => img.isConnected")
+            expect(page.locator("#grid .card-main[aria-pressed=true]")).to_be_focused()
+
+            # Toggling a favorite must preserve unsaved tags and the current preview.
+            page.locator("#tags").fill("unsaved")
+            page.locator("#favorite").click()
+            expect(page.locator("#favorite")).to_have_attribute("aria-pressed", "false")
+            expect(page.locator("#tags")).to_have_value("unsaved")
+            expect(star_btn).to_have_attribute("aria-pressed", "false")
+
             # Add tags & remove one via interactive tag chip
             page.locator("#tags").fill("noir, keeper")
             page.locator("#tags").press("Enter")
@@ -151,8 +170,17 @@ def run():
             expect(page.locator("#tag-chips")).not_to_contain_text("#noir")
             expect(page.locator("#tag-chips")).to_contain_text("#keeper")
 
-            # Clickable lineage jump back to ancestor start frame
+            # Hold a tag response until after the lineage jump to the ancestor.
+            pending_saves = []
+            page.route("**/media/api/annotate", lambda req: pending_saves.append(req), times=1)
+            page.locator("#tags").fill("keeper, late")
+            with page.expect_request("**/media/api/annotate"):
+                page.locator("#tags-save").click()
             page.locator("#lineage").get_by_role("button", name="Inspect →").click()
+            expect(page.locator("#item-name")).to_have_text("draft_pier.png")
+            with page.expect_request_finished(lambda req: req.url.endswith("/media/api/annotate")):
+                route(pending_saves.pop())
+            expect(page.locator("#tags")).not_to_have_value("keeper, late")
             expect(page.locator("#item-name")).to_have_text("draft_pier.png")
 
             # Direct on-card A/B assignment + Sticky Compare Dock -> Full-Stage Compare & Parameter Diff
@@ -193,6 +221,7 @@ def run():
             finished = {**pending, "active": False, "status": "Layers ready.", "mode": "Image", "result": str(img_b)}
             page.route("**/media/api/enhance", lambda req: req.fulfill(json={"runs": {"enhance": pending}}))
             page.route("**/media/api/run", lambda req: req.fulfill(json={"runs": {"enhance": finished}}))
+            page.route("**/media/api/run", lambda req: req.fulfill(status=503), times=1)
             page.locator("#grid .card").filter(has_text="draft_pier.png").locator(".card-main").click()
             page.locator("#tab-enhance").click()
             page.locator("#method").select_option(LAYER_DECOMPOSITION)
