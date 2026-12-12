@@ -474,6 +474,10 @@
       ? `${batch.size} ${NOUN[app.mode]}${batch.size === 1 ? "" : "s"} queued in selection order.`
       : "Click thumbnails in the order they should be processed.";
     $("batch-clear").hidden = !batch?.size;
+    if ($("batch-download")) {
+      $("batch-download").hidden = !batch?.size;
+      $("batch-download").textContent = batch?.size ? `Download ZIP (${batch.size})` : "Download ZIP";
+    }
     $("batch-settings").hidden = !(batch?.size >= 2);
     $("batch-selection").hidden = !batch;
     $("batch-picks").hidden = !batch?.size;
@@ -1168,6 +1172,37 @@
       renderMethod();
       syncWorkspaceChrome();
     });
+    $("batch-download")?.addEventListener("click", guard(async () => {
+      if (!app.batch?.size) return;
+      const btn = $("batch-download");
+      const prevLabel = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Packing ZIP…";
+      try {
+        const res = await fetch(`${API}/download-batch`, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({mode: app.mode, paths: Array.from(app.batch.keys())}),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || err.message || `Download failed (${res.status})`);
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `media-batch-${app.batch.size}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevLabel;
+      }
+    }));
     $("batch-settings").addEventListener("click", () => $("method").focus());
     $("enhance-run").addEventListener("click", enhance);
     const stopEnhancement = guard(async () => {

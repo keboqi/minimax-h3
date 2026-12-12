@@ -10,6 +10,8 @@ import uuid
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response
+from starlette.background import BackgroundTask
+import zipfile
 
 import h3_models as models
 from h3_app import catalog
@@ -164,6 +166,42 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
     @app.get(f"{API}/file", include_in_schema=False)
     def read_file(request: Request, mode: str, path: str, download: bool = False):
         return checked(request, lambda: pages.managed(path, mode), download)
+
+    @app.post(f"{API}/download-batch", include_in_schema=False)
+    @guarded
+    def download_batch(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        mode = str(body.get("mode") or "Image")
+        raw_paths = body.get("paths") or []
+        if not isinstance(raw_paths, list) or not raw_paths:
+            raise H3Error("Select at least one media item to download.")
+        if len(raw_paths) > 100:
+            raise H3Error("Batch download supports up to 100 items at once.")
+        resolved: list[Path] = []
+        for raw in raw_paths:
+            resolved.append(pages.managed(str(raw or ""), mode))
+        tmp = tempfile.NamedTemporaryFile(prefix="h3-media-batch-", suffix=".zip", delete=False)
+        tmp_path = Path(tmp.name)
+        tmp.close()
+        try:
+            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                used: set[str] = set()
+                for idx, fpath in enumerate(resolved, 1):
+                    arc = f"{idx:02d}_{fpath.name}"
+                    if arc in used:
+                        arc = f"{idx:02d}_{uuid.uuid4().hex[:6]}_{fpath.name}"
+                    used.add(arc)
+                    zf.write(fpath, arcname=arc)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return FileResponse(
+            tmp_path,
+            media_type="application/zip",
+            filename=f"media-batch-{len(resolved)}.zip",
+            headers={"Cache-Control": "no-store"},
+            background=BackgroundTask(tmp_path.unlink, missing_ok=True),
+        )
 
     @app.get(f"{API}/track", include_in_schema=False)
     def read_track(request: Request, mode: str, path: str, name: str):
