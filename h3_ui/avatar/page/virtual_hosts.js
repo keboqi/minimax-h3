@@ -96,6 +96,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         }
       },
     });
+    stagePreview.startLoop();
     return stagePreview;
   };
 
