@@ -54,6 +54,11 @@ def install_avatar_routes(
             "available": not is_cpu_only() and getattr(services, "generation_services", None) is not None,
             "engine": "Ideogram 4.6 Dev",
             "base_system_prompt": podcast_avatar_creator.BASE_RIG_SYSTEM_PROMPT,
+            "base_models": [
+                {"id": mid, "label": spec["label"], "supports_i2i": spec["supports_i2i"]}
+                for mid, spec in podcast_avatar_creator.BASE_IMAGE_MODELS.items()
+            ],
+            "default_base_model": podcast_avatar_creator.DEFAULT_BASE_IMAGE_MODEL,
             "styles": [
                 {"id": sid, "label": spec["label"], "width": spec["width"], "height": spec["height"]}
                 for sid, spec in podcast_avatar_creator.AVATAR_STYLES.items()
@@ -82,6 +87,7 @@ def install_avatar_routes(
         request: Request,
         prompt: str = Form(""),
         style: str = Form("anime"),
+        base_model: str = Form(podcast_avatar_creator.DEFAULT_BASE_IMAGE_MODEL),
         seed: int = Form(-1),
         steps: int = Form(12),
         project_id: str = Form(""),
@@ -109,16 +115,19 @@ def install_avatar_routes(
 
         rt = services.runtime()
         av_root = avatar_store().root
+        model_key = base_model if base_model in podcast_avatar_creator.BASE_IMAGE_MODELS else podcast_avatar_creator.DEFAULT_BASE_IMAGE_MODEL
+        model_spec = podcast_avatar_creator.BASE_IMAGE_MODELS[model_key]
 
         def _work(active_run: PageRun) -> Iterator[str]:
             try:
                 if set_run_progress:
-                    set_run_progress(active_run.id, stage="Base Portrait · Ideogram 4.6 Dev", percent=15)
-                yield "Generating front-facing base portrait with Ideogram 4.6 Dev…"
+                    set_run_progress(active_run.id, stage=f"Base Portrait · {model_spec['label']}", percent=15)
+                yield f"Generating base portrait with {model_spec['label']}…"
                 draft = podcast_avatar_creator.generate_base_avatar(
                     avatar_root=av_root,
                     user_prompt=prompt,
                     style=style,
+                    base_model=model_key,
                     reference_image_path=ref_tmp_path,
                     seed=seed,
                     steps=steps,
@@ -144,9 +153,9 @@ def install_avatar_routes(
             session=session,
             project_id=pid or "avatar_creator",
             kind="avatar_base",
-            family="ideogram4",
+            family=model_spec["family"],
             values=[],
-            status="Generating base portrait with Ideogram 4.6 Dev…",
+            status=f"Generating base portrait with {model_spec['label']}…",
             work_gen=_work,
         )
         return {"run": public_run(run, pid or "avatar_creator")}

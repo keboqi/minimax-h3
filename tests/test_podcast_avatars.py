@@ -336,6 +336,7 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
         avatar_root=astore.root,
         user_prompt="friendly host",
         style="anime",
+        base_model="ideogram46",
         services=object(),
         runtime=fake_rt,  # type: ignore[arg-type]
     )
@@ -460,10 +461,10 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
             time.sleep(0.05)
         raise AssertionError(f"Run {run_id} did not finish in time")
 
-    # Step 1: Generate base portrait (I2I with reference image upload)
+    # Step 1: Generate base portrait (I2I with reference image upload, explicit ideogram46)
     r_base = client.post(
         "/podcast/api/avatars/create/base",
-        data={"prompt": "friendly tech host", "style": "anime", "project_id": pid},
+        data={"prompt": "friendly tech host", "style": "anime", "base_model": "ideogram46", "project_id": pid},
         files={"reference_image": ("ref.png", paths["base"].read_bytes(), "image/png")},
     )
     assert r_base.status_code == 200
@@ -517,6 +518,61 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
 
     # Ensure no leaked temp files in ComfyUI/input
     assert list((comfy_dir / "input").glob("h3_av_*")) == []
+
+
+def test_avatar_creator_multi_base_models_with_real_validators(tmp_path: Path, monkeypatch):
+    """Verify Qwen Image 2.1, FLUX 3, Fibo 2.0, MOSS-Image, and Ideogram 4.6 all pass real validators."""
+    from types import SimpleNamespace
+    from h3_app.generation.fibo2 import validate_fibo2
+    from h3_app.generation.flux3 import validate_flux3
+    from h3_app.generation.ideogram46 import validate_ideogram46
+    from h3_app.generation.moss_image import validate_moss_image
+    from h3_app.generation.results import GenerationUpdate
+    from h3_app.podcast import avatar_creator
+
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    fake_rt = SimpleNamespace(input_dir=tmp_path / "comfy_input")
+    seen: list[tuple[str, str, bool]] = []
+
+    def _mk_gen(tag: str, validator=None):
+        def _fn(req, _services, _runtime, *, progress=None):
+            if validator is not None:
+                validator(req)
+            if callable(progress):
+                progress((1, 10), desc=f"{tag} sampling")
+            seen.append((tag, getattr(req, "mode", ""), bool(getattr(req, "reference_images", ()))))
+            yield GenerationUpdate([str(paths["base"])], "done")
+        return _fn
+
+    monkeypatch.setattr(avatar_creator, "generate_qwen_image21", _mk_gen("qwen_image21"))
+    monkeypatch.setattr(avatar_creator, "generate_flux3", _mk_gen("flux3", validate_flux3))
+    monkeypatch.setattr(avatar_creator, "generate_fibo2", _mk_gen("fibo2", validate_fibo2))
+    monkeypatch.setattr(avatar_creator, "generate_moss_image", _mk_gen("moss_image", validate_moss_image))
+    monkeypatch.setattr(avatar_creator, "generate_ideogram46", _mk_gen("ideogram46", validate_ideogram46))
+
+    av_root = tmp_path / "avatars"
+    # T2I across all 5 models
+    for mid in ("qwen_image21", "flux3", "fibo2", "moss_image", "ideogram46"):
+        draft = avatar_creator.generate_base_avatar(
+            avatar_root=av_root, user_prompt="anime host", style="anime", base_model=mid, services=object(), runtime=fake_rt  # type: ignore[arg-type]
+        )
+        assert draft["base_model"] == mid
+
+    # I2I across the 4 I2I-capable models
+    for mid in ("qwen_image21", "flux3", "fibo2", "ideogram46"):
+        draft = avatar_creator.generate_base_avatar(
+            avatar_root=av_root, user_prompt="chibi host", style="chibi", base_model=mid, reference_image_path=paths["base"], services=object(), runtime=fake_rt  # type: ignore[arg-type]
+        )
+        assert draft["has_reference"] is True
+
+    # MOSS-Image cleanly rejects I2I with H3Error
+    with pytest.raises(H3Error, match="does not support reference images"):
+        avatar_creator.generate_base_avatar(
+            avatar_root=av_root, user_prompt="host", style="anime", base_model="moss_image", reference_image_path=paths["base"], services=object(), runtime=fake_rt  # type: ignore[arg-type]
+        )
+    assert ("qwen_image21", "Text to image", False) in seen
+    assert ("qwen_image21", "Image edit", True) in seen
+
 
 
 

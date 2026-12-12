@@ -3989,7 +3989,7 @@
         ? "Auto-Generating Layers & Packing…"
         : "2. Auto-Generate Layers & Pack .bcpuppet";
     }
-    for (const id of ["av-create-style", "av-create-expr", "av-create-prompt", "av-create-ref", "av-create-name"]) {
+    for (const id of ["av-create-model", "av-create-style", "av-create-expr", "av-create-prompt", "av-create-ref", "av-create-name"]) {
       if ($(id)) $(id).disabled = busy;
     }
     if (statusOverride !== null && $("av-create-status")) {
@@ -4070,6 +4070,7 @@
     const form = new FormData();
     form.append("prompt", prompt);
     form.append("style", $("av-create-style")?.value || "anime");
+    form.append("base_model", $("av-create-model")?.value || "qwen_image21");
     form.append("project_id", state.project.project_id);
     if (refFile) form.append("reference_image", refFile);
     avatarCreatorBusy = "base";
@@ -5062,6 +5063,11 @@
     api.request("GET", "/avatars/create/config").then((cfg) => {
       if (cfg?.base_system_prompt && $("av-create-sysprompt")) {
         $("av-create-sysprompt").textContent = cfg.base_system_prompt;
+      }
+      if (Array.isArray(cfg?.base_models) && $("av-create-model")) {
+        $("av-create-model").replaceChildren(...cfg.base_models.map((m) =>
+          h("option", { value: m.id, selected: m.id === cfg.default_base_model, text: m.label }),
+        ));
       }
     }).catch(() => {});
 

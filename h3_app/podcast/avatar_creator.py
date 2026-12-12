@@ -17,11 +17,51 @@ from PIL import Image
 from h3_app.catalog import QWEN_EDIT_SIZE_MANUAL
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
+from h3_app.generation.fibo2 import generate_fibo2
+from h3_app.generation.flux3 import generate_flux3
 from h3_app.generation.ideogram46 import generate_ideogram46
-from h3_app.generation.requests import Ideogram46Request
+from h3_app.generation.moss_image import generate_moss_image
+from h3_app.generation.qwen import generate_qwen_image21
+from h3_app.generation.requests import (
+    Fibo2Request,
+    Flux3Request,
+    Ideogram46Request,
+    MossImageRequest,
+    QwenImage21Request,
+)
 from h3_app.podcast import avatars as podcast_avatars
 from h3_app.podcast import haru_serving
 from h3_app.podcast.schema import atomic_write_json
+from h3_models import QWEN_IMAGE21_MODEL_CHOICES, QWEN_IMAGE21_TEXT_ENCODER_CHOICES
+
+BASE_IMAGE_MODELS: dict[str, dict[str, Any]] = {
+    "qwen_image21": {
+        "label": "Qwen Image 2.1 (T2I & I2I · Anime/Chibi)",
+        "family": "qwen_image21",
+        "supports_i2i": True,
+    },
+    "flux3": {
+        "label": "FLUX 3 Klein (T2I & I2I)",
+        "family": "flux3",
+        "supports_i2i": True,
+    },
+    "ideogram46": {
+        "label": "Ideogram 4.6 Dev (T2I & I2I)",
+        "family": "ideogram4",
+        "supports_i2i": True,
+    },
+    "fibo2": {
+        "label": "Fibo 2.0 (T2I & I2I)",
+        "family": "fibo2",
+        "supports_i2i": True,
+    },
+    "moss_image": {
+        "label": "MOSS-Image (T2I only)",
+        "family": "moss_image",
+        "supports_i2i": False,
+    },
+}
+DEFAULT_BASE_IMAGE_MODEL = "qwen_image21"
 
 AVATAR_STYLES: dict[str, dict[str, Any]] = {
     "anime": {
@@ -230,6 +270,140 @@ def _draft_dir(avatar_root: Path, draft_id: str) -> Path:
     return (Path(avatar_root).resolve() / "_drafts" / clean).resolve()
 
 
+def _consume_image_generator(gen: Any, progress: Callable[[str], None], engine_label: str) -> Path:
+    final_outputs: list[str] = []
+    last_status = ""
+    for update in gen:
+        status = getattr(update, "status", "") or ""
+        if status:
+            last_status = str(status)
+            progress(last_status.splitlines()[0][:140])
+        out_val = getattr(update, "output", None)
+        if isinstance(out_val, (list, tuple)):
+            final_outputs = [str(p) for p in out_val if p]
+        elif isinstance(out_val, str) and out_val:
+            final_outputs = [out_val]
+    if not final_outputs:
+        raise H3Error(last_status or f"{engine_label} did not return an image.")
+    return Path(final_outputs[0]).resolve()
+
+
+def _stage_reference_images(reference_images: tuple[str, ...], runtime: RuntimeConfig) -> tuple[list[str], list[Path]]:
+    staged_names: list[str] = []
+    staged_files: list[Path] = []
+    input_dir = getattr(runtime, "input_dir", None)
+    for ref in reference_images:
+        src = Path(ref)
+        if input_dir is not None and src.is_file():
+            inp = Path(input_dir)
+            inp.mkdir(parents=True, exist_ok=True)
+            ext = src.suffix.lower() if src.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} else ".png"
+            staged_name = f"h3_av_{uuid.uuid4().hex[:12]}{ext}"
+            dst = inp / staged_name
+            shutil.copy2(src, dst)
+            staged_names.append(staged_name)
+            staged_files.append(dst)
+        else:
+            staged_names.append(str(ref))
+    return staged_names, staged_files
+
+
+def _run_base_image_model(
+    *,
+    base_model: str,
+    prompt: str,
+    width: int,
+    height: int,
+    reference_images: tuple[str, ...],
+    seed: int,
+    steps: int,
+    services: Any,
+    runtime: RuntimeConfig,
+    progress: Callable[[str], None],
+) -> Path:
+    model_key = base_model if base_model in BASE_IMAGE_MODELS else DEFAULT_BASE_IMAGE_MODEL
+    spec = BASE_IMAGE_MODELS[model_key]
+    if reference_images and not spec["supports_i2i"]:
+        raise H3Error(f"{spec['label']} does not support reference images (I2I). Clear the reference image or pick Qwen Image 2.1 / FLUX 3 / Ideogram 4.6.")
+
+    staged_names, staged_files = _stage_reference_images(reference_images, runtime)
+    prog_cb = lambda _p=None, desc="", **_kw: progress(str(desc)) if desc else None
+    try:
+        if model_key == "qwen_image21":
+            q_model = next(iter(QWEN_IMAGE21_MODEL_CHOICES.keys()))
+            q_te = next(iter(QWEN_IMAGE21_TEXT_ENCODER_CHOICES.keys()))
+            req = QwenImage21Request(
+                mode="Image edit" if staged_names else "Text to image",
+                model_choice=q_model,
+                text_encoder_choice=q_te,
+                prompt=prompt,
+                negative_prompt="photorealistic, real photo, 3d render, blurry, cropped head, tilted head, text, watermark",
+                reference_images=tuple(staged_names),
+                width=width,
+                height=height,
+                reference_resolution=1024,
+                match_input_size=False,
+                seed=seed,
+                steps=20,
+                cfg=4.0,
+                sampler_name="euler",
+                scheduler="simple",
+                cache_device="cpu",
+                cache_dtype="auto",
+                attention_backend="auto",
+            )
+            gen = generate_qwen_image21(req, services, runtime, progress=prog_cb)
+        elif model_key == "flux3":
+            req = Flux3Request(
+                prompt=prompt,
+                reference_images=tuple(staged_names),
+                width=width,
+                height=height,
+                edit_size=QWEN_EDIT_SIZE_MANUAL,
+                seed=seed,
+                steps=16,
+                expand_prompt=False,
+            )
+            gen = generate_flux3(req, services, runtime, progress=prog_cb)
+        elif model_key == "fibo2":
+            req = Fibo2Request(
+                prompt=prompt,
+                reference_images=tuple(staged_names),
+                width=width,
+                height=height,
+                edit_size=QWEN_EDIT_SIZE_MANUAL,
+                seed=seed,
+                steps=24,
+            )
+            gen = generate_fibo2(req, services, runtime, progress=prog_cb)
+        elif model_key == "moss_image":
+            req = MossImageRequest(
+                prompt=prompt,
+                width=width,
+                height=height,
+                seed=seed,
+                steps=8,
+            )
+            gen = generate_moss_image(req, services, runtime, progress=prog_cb)
+        else:
+            req = Ideogram46Request(
+                prompt=prompt,
+                reference_images=tuple(staged_names),
+                width=width,
+                height=height,
+                edit_size=QWEN_EDIT_SIZE_MANUAL,
+                seed=seed,
+                steps=max(6, min(30, int(steps or 12))),
+                magic_prompt=False,
+                snapback=False,
+            )
+            gen = generate_ideogram46(req, services, runtime, progress=prog_cb)
+        return _consume_image_generator(gen, progress, spec["label"])
+    finally:
+        for f in staged_files:
+            f.unlink(missing_ok=True)
+
+
 def _run_ideogram_edit(
     *,
     prompt: str,
@@ -244,24 +418,8 @@ def _run_ideogram_edit(
     progress: Callable[[str], None],
     force_manual_size: bool = False,
 ) -> Path:
-    staged_names: list[str] = []
-    staged_files: list[Path] = []
-    input_dir = getattr(runtime, "input_dir", None)
+    staged_names, staged_files = _stage_reference_images(reference_images, runtime)
     try:
-        for ref in reference_images:
-            src = Path(ref)
-            if input_dir is not None and src.is_file():
-                inp = Path(input_dir)
-                inp.mkdir(parents=True, exist_ok=True)
-                ext = src.suffix.lower() if src.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} else ".png"
-                staged_name = f"h3_av_{uuid.uuid4().hex[:12]}{ext}"
-                dst = inp / staged_name
-                shutil.copy2(src, dst)
-                staged_names.append(staged_name)
-                staged_files.append(dst)
-            else:
-                staged_names.append(str(ref))
-
         req = Ideogram46Request(
             prompt=prompt,
             reference_images=tuple(staged_names),
@@ -273,27 +431,13 @@ def _run_ideogram_edit(
             magic_prompt=False,
             snapback=snapback,
         )
-        final_outputs: list[str] = []
-        last_status = ""
         gen = generate_ideogram46(
             req,
             services,
             runtime,
             progress=lambda _p=None, desc="", **_kw: progress(str(desc)) if desc else None,
         )
-        for update in gen:
-            status = getattr(update, "status", "") or ""
-            if status:
-                last_status = str(status)
-                progress(last_status.splitlines()[0][:140])
-            out_val = getattr(update, "output", None)
-            if isinstance(out_val, (list, tuple)):
-                final_outputs = [str(p) for p in out_val if p]
-            elif isinstance(out_val, str) and out_val:
-                final_outputs = [out_val]
-        if not final_outputs:
-            raise H3Error(last_status or "Ideogram 4.6 Dev did not return an image.")
-        return Path(final_outputs[0]).resolve()
+        return _consume_image_generator(gen, progress, "Ideogram 4.6 Dev")
     finally:
         for f in staged_files:
             f.unlink(missing_ok=True)
@@ -304,6 +448,7 @@ def generate_base_avatar(
     avatar_root: Path,
     user_prompt: str,
     style: str = "anime",
+    base_model: str = DEFAULT_BASE_IMAGE_MODEL,
     reference_image_path: Path | None = None,
     seed: int = -1,
     steps: int = 12,
@@ -312,8 +457,9 @@ def generate_base_avatar(
     project: dict[str, Any] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
-    """Generate a front-facing virtual host base portrait with Ideogram 4.6 Dev (T2I or I2I)."""
+    """Generate a front-facing virtual host base portrait with the chosen image model (T2I or I2I)."""
     style_key = style if style in AVATAR_STYLES else "anime"
+    model_key = base_model if base_model in BASE_IMAGE_MODELS else DEFAULT_BASE_IMAGE_MODEL
     st = AVATAR_STYLES[style_key]
     if project is not None:
         haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
@@ -329,19 +475,19 @@ def generate_base_avatar(
         refs = (str(ref_copy),)
 
     full_prompt = build_base_portrait_prompt(user_prompt, style=style_key, has_reference=bool(refs))
-    report("Generating front-facing base portrait with Ideogram 4.6 Dev…")
-    out_path = _run_ideogram_edit(
+    model_label = BASE_IMAGE_MODELS[model_key]["label"]
+    report(f"Generating base portrait with {model_label}…")
+    out_path = _run_base_image_model(
+        base_model=model_key,
         prompt=full_prompt,
         width=st["width"],
         height=st["height"],
         reference_images=refs,
-        snapback=False,
         seed=seed,
         steps=max(6, min(30, int(steps or 12))),
         services=services,
         runtime=runtime,
         progress=report,
-        force_manual_size=True,
     )
     base_png = ddir / "base.png"
     with Image.open(out_path) as im:
@@ -365,6 +511,7 @@ def generate_base_avatar(
     meta = {
         "draft_id": draft_id,
         "style": style_key,
+        "base_model": model_key,
         "width": st["width"],
         "height": st["height"],
         "user_prompt": user_prompt,

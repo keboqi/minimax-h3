@@ -1741,7 +1741,7 @@
     <div class="modal-dialog avatar-creator-dialog">
       <div class="modal-head">
         <div class="row-gap-sm wrap-gap">
-          <strong class="section-title" id="av-modal-title">Create Virtual Host · Ideogram 4.6 Dev</strong>
+          <strong class="section-title" id="av-modal-title">Create Virtual Host</strong>
           <span class="chip mono" id="av-create-mode-badge">T2I / I2I</span>
           <span class="chip-outline mono" id="av-create-host-badge">Host A</span>
         </div>
@@ -1752,6 +1752,16 @@
         <div class="avatar-creator-grid">
           <!-- Left Column: Step 1 Base Portrait Setup -->
           <div class="stack-sm">
+            <label class="field">
+              <span class="label">Base portrait model (Step 1)</span>
+              <select id="av-create-model" aria-label="Base portrait image model">
+                <option value="qwen_image21" selected>Qwen Image 2.1 (T2I &amp; I2I · Anime/Chibi)</option>
+                <option value="flux3">FLUX 3 Klein (T2I &amp; I2I)</option>
+                <option value="ideogram46">Ideogram 4.6 Dev (T2I &amp; I2I)</option>
+                <option value="fibo2">Fibo 2.0 (T2I &amp; I2I)</option>
+                <option value="moss_image">MOSS-Image (T2I only)</option>
+              </select>
+            </label>
             <div class="grid-2">
               <label class="field">
                 <span class="label">Art style</span>
@@ -1802,7 +1812,7 @@
                 <span class="label">Virtual host name</span>
                 <input type="text" id="av-create-name" maxlength="60" placeholder="e.g. Alex">
               </label>
-              <p class="small muted" style="margin:0">Auto-generates segmentation map, bald inpaint, blink lids, 4 mouth visemes, and expressions with Snapback On (preserves untouched pixels), then packs &amp; binds `.bcpuppet`.</p>
+              <p class="small muted" style="margin:0">Uses <strong>Ideogram 4.6 Dev (Snapback On)</strong> to auto-generate segmentation map, bald inpaint, blink lids, 4 mouth visemes, and expressions, then packs &amp; binds `.bcpuppet`.</p>
               <button type="button" class="btn btn-primary btn-block" id="btn-av-create-build" disabled>2. Auto-Generate Layers &amp; Pack .bcpuppet</button>
             </div>
           </div>
