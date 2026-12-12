@@ -210,8 +210,16 @@ Marcus: Look at that horizon, [quiet wonder, relieved] <soft>still</soft> burnin
 
 
 def example_story(lang: str = "en") -> tuple[str, str, tuple[dict, ...]]:
-    """(title, script, speakers) of the example story for ``lang``: "en", "zh" or "zh-latest"."""
+    """(title, script, speakers) of the example story for ``lang``: "en", "zh", "zh-latest" or "en-showcase"."""
     lang = str(lang or "en").lower()
+    if lang == "en-showcase":
+        from .example_story_showcase import (
+            EXAMPLE_STORY_SHOWCASE_SCRIPT,
+            EXAMPLE_STORY_SHOWCASE_SPEAKERS,
+            EXAMPLE_STORY_SHOWCASE_TITLE,
+        )
+
+        return EXAMPLE_STORY_SHOWCASE_TITLE, EXAMPLE_STORY_SHOWCASE_SCRIPT, EXAMPLE_STORY_SHOWCASE_SPEAKERS
     if lang == "zh-latest":
         from .example_story_zh_latest import (
             EXAMPLE_STORY_ZH_LATEST_SCRIPT,

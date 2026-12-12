@@ -340,3 +340,7 @@ class WriterHandlers:
         """Load the Chinese example of the latest shared production controls."""
         return self.load_soundstage_example(group, lang="zh-latest")
 
+    def load_soundstage_example_showcase(self, group="Global"):
+        """Load the full-pipeline showcase example story, speakers, and sounds."""
+        return self.load_soundstage_example(group, lang="en-showcase")
+

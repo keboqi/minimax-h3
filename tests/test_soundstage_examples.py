@@ -1,4 +1,4 @@
-"""Verify that all three Soundstage examples are ready, locally staged and executable."""
+"""Verify that all four Soundstage examples are ready, locally staged and executable."""
 
 import re
 import unittest
@@ -99,6 +99,7 @@ class SoundstageExamplesTests(unittest.TestCase):
         ("en", 6, 12, 4),
         ("zh", 6, 12, 4),
         ("zh-latest", 5, 9, 3),
+        ("en-showcase", 8, 16, 5),
     )
 
     def test_all_examples_are_ready_for_generation(self):
@@ -112,7 +113,7 @@ class SoundstageExamplesTests(unittest.TestCase):
                 for entry in cast:
                     preview = entry["preview_text"]
                     self.assertFalse(any(ch in preview for ch in "<>[]{}"), entry["name"])
-                    if lang == "en":
+                    if lang.startswith("en"):
                         self.assertGreaterEqual(len(preview.split()), 30, entry["name"])
                     else:
                         self.assertGreaterEqual(len(_CJK_RE.findall(preview)), 55, entry["name"])
@@ -255,6 +256,57 @@ class SoundstageExamplesTests(unittest.TestCase):
                 sting_start = next(start for start, _, info in sound_spans if info["name"] == sting_name)
                 ignite_take = next(t for t in takes.values() if ignite_phrase in t.chunk.text)
                 self.assertGreater(sting_start, spans[ignite_take.chunk.index][1])
+
+    def test_showcase_example_leaves_visual_effects_for_runtime_enhancement(self):
+        title, raw_script, speakers = example_story("en-showcase")
+        voices = {speaker["name"]: speaker["description"] for speaker in speakers}
+        settings = preview_settings(raw_script, title, voices)
+        plan = bind_plan(anchor_plan(example_visual_plan("en-showcase"), settings), settings)
+        self.assertEqual(len(plan["shots"]), 22)
+        self.assertTrue(all(row["effects"] == [] for row in plan["shots"]))
+        self.assertEqual(
+            {row["transition"] for row in plan["shots"]},
+            {"cut", "dissolve", "depth_dissolve", "rack_dissolve", "whip_pan"},
+        )
+        # Verify all five languages (EN, ZH, JA, KO, ES) and rich overlapping dialogue are present.
+        self.assertRegex(raw_script, r"[\u4e00-\u9fff]")  # Chinese
+        self.assertRegex(raw_script, r"[\u3040-\u30ff]")  # Japanese kana
+        self.assertRegex(raw_script, r"[\uac00-\ud7af]")  # Korean Hangul
+        self.assertIn("Cuarenta inviernos", raw_script)   # Spanish
+        self.assertGreaterEqual(raw_script.count('reaction="true"'), 4)
+        self.assertGreaterEqual(raw_script.count("<#-0.3#>"), 4)
+        shots = compile_plan(plan, settings["duration"], "", len(plan["shots"]))
+        self.assertEqual(len(shots), 22)
+
+    def test_full_mix_showcase_renders_bounded_score_reused_bed_and_stinger(self):
+        rate = 8000
+        _title, raw_script, _speakers = example_story("en-showcase")
+        mixed, spans, takes, sounds = _render_example(raw_script, rate=rate)
+        self.assertEqual(mixed.shape[1], 2)
+        self.assertTrue(np.isfinite(mixed).all())
+        sound_spans = [
+            (start, end, info) for key, (start, end, info) in spans.items() if not isinstance(key, int)
+        ]
+        self.assertEqual({info["name"] for _, _, info in sound_spans}, set(sounds))
+        # Bounded score enters at five meridians and withdraws before the whispered waveform line.
+        score_start, score_end = next(
+            (start, end) for start, end, info in sound_spans if info["name"] == "archive_cello"
+        )
+        entry_take = next(t for t in takes.values() if "Five meridians" in t.chunk.text)
+        after_take = next(t for t in takes.values() if "Look at the waveform" in t.chunk.text)
+        self.assertGreaterEqual(score_start, spans[entry_take.chunk.index][0])
+        self.assertLessEqual(score_end - int(audio.LOOP_TAIL_SECONDS * rate), spans[after_take.chunk.index][0])
+        self.assertLess(score_end, spans[after_take.chunk.index][1])
+        # Reused rain bed appears twice (opening and outdoor epilogue with resume="true").
+        rain_spans = [item for item in sound_spans if item[2]["name"] == "viaduct_rain"]
+        self.assertEqual(len(rain_spans), 2)
+        # Reused iron_gate SFX appears twice in the atrium scene.
+        gate_spans = [item for item in sound_spans if item[2]["name"] == "iron_gate"]
+        self.assertEqual(len(gate_spans), 2)
+        # Finale stinger fires after Vesper's alignment announcement.
+        sting_start = next(start for start, _, info in sound_spans if info["name"] == "meridian_sting")
+        align_take = next(t for t in takes.values() if "Meridian alignment complete" in t.chunk.text)
+        self.assertGreater(sting_start, spans[align_take.chunk.index][1])
 
 
 if __name__ == "__main__":

@@ -52,6 +52,7 @@ EXAMPLES = (
     ("en", "Example 1: The Beacon of Blackthorn Reef"),
     ("zh", "示例二：昆仑墟底的回响"),
     ("zh-latest", "示例三：雨巷里的末班广播"),
+    ("en-showcase", "Example 4: The Meridian Conservatory (Runtime FX)"),
 )
 
 def writer_source(data: dict) -> dict:
@@ -384,7 +385,8 @@ def install_script_routes(app: FastAPI, actions, *, api: str, store, owner_of, p
         from .project_visuals import project_cues
 
         loaders = {"en": actions.load_soundstage_example, "zh": actions.load_soundstage_example_zh,
-                   "zh-latest": actions.load_soundstage_example_zh_latest}
+                   "zh-latest": actions.load_soundstage_example_zh_latest,
+                   "en-showcase": actions.load_soundstage_example_showcase}
         lang = body.get("example")
         loader = loaders.get(lang)
         if loader is None:
@@ -411,7 +413,13 @@ def install_script_routes(app: FastAPI, actions, *, api: str, store, owner_of, p
                     style = visuals.STYLE_PRESETS[visuals.DEFAULT_STYLE]
                 data["video_limit"] = limit
                 data["visual_plan"] = {"style": style, "limit": limit, "plan": plan}
-        return answered(owner, name, before, f"{outputs[1]} Included {limit} shots with visual effects.", False)
+        has_preset_effects = any(row.get("effects") for row in plan["shots"])
+        shot_note = (
+            f"Included {limit} shots with visual effects."
+            if has_preset_effects
+            else f"Included {limit} shots ready for runtime effect enhancement."
+        )
+        return answered(owner, name, before, f"{outputs[1]} {shot_note}", False)
 
     @app.post(f"{api}/preview", include_in_schema=False)
     @guarded

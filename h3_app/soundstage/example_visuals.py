@@ -1,4 +1,4 @@
-"""Illustration beats for the three built-in Soundstage scripts, on their dialogue cues."""
+"""Illustration beats for the four built-in Soundstage scripts, on their dialogue cues."""
 
 BLACKTHORN = {
     "characters": {
@@ -175,10 +175,117 @@ RAIN_ALLEY_SHOTS = (
      "Four people seen from @street just outside @shop. @chen(at the threshold, carrying @clock) stands beside @lin(holding @basket, turning to leave with him). In the warm room behind them, @zhixia(near the counter, watching them go) and @achuan(by the window, raising a farewell hand) remain visible.", "rain", "pull_out", "warm_glow"),
 )
 
+MERIDIAN = {
+    "characters": {
+        "clara": (
+            "Clara, a British woman in her late twenties and a horologist, oval face, dark auburn hair "
+            "pinned in a tidy chignon, slender build, tailored forest-green wool coat with brass "
+            "buttons and a leather satchel strap"
+        ),
+        "lin": (
+            "Lin, a Chinese man in his late fifties and a master clockmaker, broad weathered face, "
+            "close silver-streaked hair, sturdy build, charcoal wool overcoat with a dark burgundy scarf"
+        ),
+        "kenji": (
+            "Kenji, a Japanese man in his mid-thirties and an optical engineer, lean angular face, "
+            "neat black hair and thin-rimmed glasses, medium build, camel trench coat over a dark navy turtleneck"
+        ),
+        "seoyeon": (
+            "Seoyeon, a Korean woman in her early thirties and an acoustic specialist, clear bright features, "
+            "dark hair in a practical low ponytail, athletic build, slate-blue waterproof parka with a yellow ID lanyard"
+        ),
+        "mateo": (
+            "Mateo, a Spanish man in his early forties and an architectural archivist, warm expressive face, "
+            "short wavy dark hair and trimmed beard, broad shoulders, rust-brown leather field jacket over a cream knit sweater"
+        ),
+    },
+    "locations": {
+        "viaduct": (
+            "elevated stone railway viaduct platform at night, iron canopy ending sharply over wet "
+            "flagstones, parallel steel tracks and a low stone bollard"
+        ),
+        "dome": (
+            "tall Victorian glass conservatory dome with dark iron ribs rising behind chestnut trees "
+            "beyond the railway viaduct"
+        ),
+        "signal_box": (
+            "timber railway signal-box workshop, heavy oak desk, glowing cast-iron stove on the left, "
+            "wall instrument rack and a wide multi-pane glass window facing the tracks"
+        ),
+        "atrium": (
+            "vaulted stone and glass conservatory hall, tall carved stone pillars, dark wet flagstones "
+            "with an inlaid brass floor track and a high iron-ribbed skylight overhead"
+        ),
+        "cistern": (
+            "flooded underground stone reflecting cistern beneath the conservatory, drowned stone "
+            "arches, broad mirror-still dark water filling the lower half and high arched openings"
+        ),
+    },
+    "props": {
+        "lantern": "handheld brass meridian storm lantern with faceted clear glass and a steady warm flame",
+        "watch": "round tarnished silver pocket watch with an open hinged lid and fine brass chain",
+        "key": "heavy ornate tarnished brass archive key with a circular bow and notched bit",
+        "stove": "black cast-iron potbelly stove with an open grate showing glowing orange embers",
+        "monitor": "vintage brushed-steel CRT telemetry monitor with a dark green phosphor waveform screen and amber status lamp",
+        "tablet": "rugged dark-grey acoustic analyzer tablet with a glowing teal frequency waveform display",
+        "relay": "tall brass meridian observatory relay with nested engraved bronze rings around a central faceted optical mirror",
+    },
+}
+# Intentionally left without pre-baked playback effects so the runtime
+# segment + depth + normal + auto-enhance pipeline authors the full stack
+# from the generated stills.
+MERIDIAN_SHOTS = (
+    (0, "cut", "Rain settles over the darkened viaduct and distant conservatory dome.",
+     "Wide eye-level exterior of @viaduct under dark evening clouds, with @dome silhouetted against a bright gap in the sky beyond the wet tracks. The iron canopy ends cleanly at midground, separating dry pale stone underneath from dark rain-slicked flagstones and broad puddles in front. No people, faces, hands, or human reflections."),
+    (1, "cut", "The last night freight rolls past as Clara arrives with her lantern.",
+     "Wide three-plane view along @viaduct in cool night light. A low stone bollard enters the near foreground on the lower right. In the midground, one person, @clara(coat shoulders damp, holding @lantern out from her side clear of her face), stands at the edge of the iron canopy. Behind her, a dark freight train glides along the receding wet steel tracks toward @dome."),
+    (2, "cut", "Clara, Mateo, and Lin gather beneath the shelter of the iron canopy.",
+     "Medium three-shot under the dry canopy of @viaduct. @clara(left, lifting @lantern between them with clear space around the glass globe) smiles warmly beside @mateo(center, shaking rain from his leather collar with rolled blueprints tucked under one arm) and @lin(right, holding @watch open in his palm below chest height). Beyond the sharp edge of the canopy roof behind them, dark rain-wet tracks recede into the night."),
+    (6, "cut", "Sheet lightning silhouettes the rotating glass dome above the viaduct.",
+     "Low upward wide view from the exposed wet platform of @viaduct looking past the iron canopy edge toward @dome rising against heavy storm clouds. Three people stand clearly separated in the midground: @kenji(right foreground, pointing up toward the skylight ribs), @clara(left, chin raised), and @mateo(center, hand lifted to shield his eyes from the rain). Keep the sky above the dome bright with cloud contrast and clear iron silhouettes."),
+    (11, "depth_dissolve", "Inside the signal box, Mateo sets the brass key beside the stove.",
+     "Medium two-shot across the oak desk inside @signal_box. In the near foreground, @key rests sharply on the dark wood grain. In the midground, @mateo(center, hand lifting away from the desk) stands beside @clara(left, leaning in over the desk) near @stove(grate open with glowing embers clearly visible on the left). Behind them, the wide multi-pane window of @signal_box frames the dark wet tracks and distant lamps."),
+    (13, "cut", "Clara and Kenji examine the five-meridian engraving on the warm key.",
+     "Medium two-shot across the oak desk inside @signal_box. @clara(left of center, holding @key slightly above the desk well below her chin) angles the bow toward @kenji(right of center, adjusting his glasses as he studies the engraving). Warm side light from @stove illuminates both faces and coats against the dark timber wall."),
+    (15, "cut", "The stamped meridian key stops Master Lin in his tracks.",
+     "Low two-plane medium close-up across the oak desk inside @signal_box, both planes crisp and sharp. @key lies prominently in the lower foreground on the wood surface, well below the faces. Several steps behind the desk, one person, @lin(hand frozen on the chair back, eyes fixed on the key in quiet shock), catches warm side light from @stove against the dark timber wall."),
+    (17, "whip_pan", "The green telemetry screen flickers awake on the wall rack.",
+     "Object-only close-up of @monitor mounted on the timber instrument rack of @signal_box. Its rectangular dark-green phosphor screen sits cleanly framed inside the brushed-steel bezel with a single glowing amber status lamp beside the dial. Coiled black cables hang below the shelf. No people, faces, hands, or human reflections."),
+    (18, "cut", "Clara studies the live waveform while Seoyeon breaks in over the radio.",
+     "Medium two-shot inside @signal_box. @clara(left of center, leaning in profile toward @monitor with the glowing screen clear of her face) traces the panel edge. Behind her on the right, @kenji(holding a coiled black radio handset to his ear, brow furrowed) stands beside the warm glow of @stove. The wide dark window stretches behind them with visible frame mullions."),
+    (21, "cut", "Kenji urges the team toward the atrium as the radio breaks up.",
+     "Medium three-shot inside @signal_box. @kenji(left, pulling his camel coat collar up as he turns toward the door) gestures urgently while @mateo(center, rolling his blueprints) and @lin(right, lifting @lantern from the desk beside @stove) step forward. Keep all three faces and distinct coats separated against the rain-streaked window behind them."),
+    (23, "depth_dissolve", "A cracked optical lens shatters across the conservatory flagstones.",
+     "Object-only floor-level close-up inside @atrium of shattered faceted glass shards scattered across dark wet flagstones in the foreground. Behind the fragments, the carved stone pedestal and lower brass rings of @relay rise between receding stone pillars. No people, faces, hands, or human reflections."),
+    (24, "cut", "Kenji inspects a pristine Kyoto-ground crystal fragment on the wet floor.",
+     "Low solo medium shot inside @atrium. One person, @kenji(kneeling in three-quarter profile on the wet flagstones, holding a clean faceted glass shard between thumb and forefinger clear of his face), examines the edge in cool skylight. Tall carved stone pillars recede into shadow behind him."),
+    (25, "cut", "The vaulted glass atrium opens beneath parting moonlit clouds.",
+     "Symmetrical wide interior of @atrium in cool night light. Two tall carved stone pillars frame the near foreground left and right, leaving a clear central corridor. In the midground, @relay stands centered on its stone plinth with crisp metallic contours. High above, the iron-ribbed skylight of @atrium opens onto a bright patch of moonlit sky. No people, faces, hands, or human reflections."),
+    (26, "cut", "Mateo steps calmly between Clara and Lin beside the brass relay.",
+     "Medium three-shot beside @relay inside @atrium, all figures sharply defined at slightly separated depths. @lin(right, stepped back beside the bronze rings with eyes downcast in regret) faces @clara(left, closer to the camera in three-quarter profile, looking squarely at him), while @mateo(center, one hand raised gently between them) mediates. Carved stone pillars recede cleanly behind them."),
+    (30, "whip_pan", "Seoyeon bursts through the side archway with her glowing acoustic tablet.",
+     "Medium shot at the wrought-iron side archway of @atrium. One person, @seoyeon(striding swiftly into the hall, parka shoulders damp, holding @tablet at waist height clear of her face), looks ahead toward the team. Dark rain-wet stone arches and night mist recede behind the open iron gate."),
+    (31, "cut", "Seoyeon shows Kenji the climbing harmonic resonance on her tablet.",
+     "Medium two-shot beside a carved stone pillar inside @atrium. @seoyeon(left of center, tilting @tablet upward below chest height) points to the teal waveform as @kenji(right of center, leaning closer with his glasses catching the cool screen light) studies the reading. Both faces remain clear and unobstructed."),
+    (33, "cut", "Clara sweeps her lantern along the inlaid brass track toward the central pool.",
+     "Wide deep-perspective view down the colonnade of @atrium. @clara(left of center, extending @lantern forward at waist height) walks beside the inlaid brass floor track curving past three sculpted stone pillars toward the darkened central pool. Several steps behind her, @seoyeon(holding @tablet) and @mateo follow in separate silhouettes. Warm lantern light grazes the nearest carved column."),
+    (37, "rack_dissolve", "Drowned arches mirror themselves in the still reflecting cistern.",
+     "Unoccupied wide eye-level view inside @cistern. A broad mirror-still dark water plane fills the entire lower half of the frame with a clean stone waterline edge. Above the water, sculpted stone arches recede into misty cobalt depth beneath warm luminous high openings. No people, faces, hands, or human reflections."),
+    (40, "dissolve", "Clara and Seoyeon listen at the water's edge to the echo from the cistern.",
+     "Medium two-shot at the wet stone rim of @cistern. @clara(left, kneeling in three-quarter profile with one hand on the stone ledge, eyes wide with awe) and @seoyeon(right, crouched beside her gazing across the dark water) catch cool cyan water-light across their cheeks while the drowned stone arches recede softly behind them."),
+    (42, "cut", "Kenji and Master Lin watch the dome mirrors lock onto the pool.",
+     "Medium two-shot along the carved stone parapet of @cistern. @kenji(left of center, head tilted up in quiet reverence) and @lin(right of center, both hands resting on the wet stone rail, eyes softened with emotion) stand clearly separated against the luminous drowned arches and still water behind them."),
+    (45, "cut", "The meridian relay aligns and floods the atrium with golden light.",
+     "Low wide interior of @atrium as @relay aligns directly beneath the open skylight, its central optical mirror radiating bright white-gold light across the carved stone pillars. Below the plinth, five people stand clearly separated across the floor: @clara(far left), @seoyeon(mid-left), @mateo(center, smiling up), @kenji(mid-right), and @lin(far right, forearm raised against the glare), their five distinct coat colors readable in the warm spill."),
+    (46, "dissolve", "A warm golden arc crowns the conservatory above the quiet viaduct.",
+     "Unoccupied wide exterior from across the wet gardens looking toward @viaduct and @dome under clearing night clouds. @dome glows warmly from within like a golden lantern above the chestnut trees, while broad wet stone paths and rain puddles in the lower foreground catch its reflection. No people, faces, hands, or human reflections."),
+)
+
 EXAMPLE_VISUALS = {
     "en": (BLACKTHORN, BLACKTHORN_SHOTS),
     "zh": (KUNLUN, KUNLUN_SHOTS),
     "zh-latest": (RAIN_ALLEY, RAIN_ALLEY_SHOTS),
+    "en-showcase": (MERIDIAN, MERIDIAN_SHOTS),
 }
 
 

@@ -62,6 +62,7 @@ class SoundstageActions:
     load_soundstage_example: Callable | None = None
     load_soundstage_example_zh: Callable | None = None
     load_soundstage_example_zh_latest: Callable | None = None
+    load_soundstage_example_showcase: Callable | None = None
 
     @classmethod
     def of(cls, handlers, *, interrupt: Callable):

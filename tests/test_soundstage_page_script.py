@@ -66,7 +66,7 @@ class SoundstagePageScriptTests(unittest.TestCase):
         self.assertTrue(all(workflow["note"] for workflow in boot["workflows"]))
         self.assertEqual(boot["advanced"], DRAMA3_SCRIPT_ADVANCED)
         self.assertIn("narrator", boot["narrators"])
-        self.assertEqual([example["id"] for example in boot["examples"]], ["en", "zh", "zh-latest"])
+        self.assertEqual([example["id"] for example in boot["examples"]], ["en", "zh", "zh-latest", "en-showcase"])
 
     def test_a_new_project_starts_as_an_advanced_draft(self):
         project = self.create()
@@ -264,6 +264,20 @@ class SoundstagePageScriptTests(unittest.TestCase):
         self.assertTrue(data["sounds"])
         self.assertIn("Unknown", self.client.post(f"{API}/project/example", params={"name": "Night Market"},
                                                   json={"example": "fr"}).json()["error"])
+
+    def test_showcase_example_loads_shot_plan_without_prebaked_effects(self):
+        self.create()
+        data = self.ok(self.client.post(f"{API}/project/example", params={"name": "Night Market"},
+                                        json={"example": "en-showcase"}))
+        self.assertEqual(data["script"]["script_mode"], DRAMA3_SCRIPT_ADVANCED)
+        self.assertEqual(data["script"]["title"], "The Meridian Conservatory")
+        self.assertEqual(len(data["cast"]), 8)
+        self.assertEqual(len(data["sounds"]), 16)
+        self.assertIn("ready for runtime effect enhancement", data["status"])
+        saved, _ = self.store.soundstage_project("Night Market")
+        plan = (saved.get("visual_plan") or {}).get("plan") or {}
+        self.assertEqual(len(plan.get("shots") or []), 22)
+        self.assertTrue(all(shot.get("effects") == [] for shot in plan["shots"]))
 
     def test_an_example_lets_go_of_the_old_clips_and_saved_answers(self):
         """The example's speakers get voices of their own, not the clips the old cast left in their slots."""
