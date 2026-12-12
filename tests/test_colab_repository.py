@@ -61,7 +61,8 @@ class ColabRepositoryTests(unittest.TestCase):
             ):
                 node.value = ast.Constant(self.upstream.as_uri())
         namespace = {"NOTEBOOK_DIR": self.notebook_dir}
-        with patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()):
+        # Restoring os.environ in place drops empty Git config values on Windows.
+        with patch.object(os, "environ", os.environ.copy()), contextlib.redirect_stdout(io.StringIO()):
             exec(compile(ast.fix_missing_locations(tree), "<colab setup>", "exec"), namespace)
         return namespace
 
@@ -80,6 +81,20 @@ class ColabRepositoryTests(unittest.TestCase):
         with patch.object(subprocess, "run", wraps=subprocess.run) as run:
             self.run_setup()
         self.assertEqual(sum("fetch" in call.args[0] for call in run.call_args_list), 1)
+        self.assertEqual(sum("ls-tree" in call.args[0] for call in run.call_args_list), 1)
+        self.assertFalse(any("merge" in call.args[0] for call in run.call_args_list))
+
+    def test_changed_upstream_fast_forwards_and_verifies_checkout(self):
+        target = Path(self.run_setup()["WORKSPACE_DIR"])
+        (self.upstream / "README.md").write_text("updated", encoding="utf-8")
+        self.git(
+            self.upstream, "-c", "user.name=Notebook Test", "-c", "user.email=test@example.invalid",
+            "commit", "-qam", "Update fixture",
+        )
+        with patch.object(subprocess, "run", wraps=subprocess.run) as run:
+            self.run_setup()
+        self.assertEqual((target / "README.md").read_text(encoding="utf-8"), "updated")
+        self.assertEqual(sum("ls-tree" in call.args[0] for call in run.call_args_list), 2)
 
     def test_partial_files_beside_notebook_are_preserved_and_do_not_count_as_repository(self):
         launcher = self.notebook_dir / "run_h3.sh"
@@ -91,7 +106,9 @@ class ColabRepositoryTests(unittest.TestCase):
 
     def test_complete_repository_beside_notebook_is_reused(self):
         self.clone(self.notebook_dir)
-        namespace = self.run_setup()
+        with patch.object(subprocess, "run", wraps=subprocess.run) as run:
+            namespace = self.run_setup()
+        self.assertEqual(sum("ls-tree" in call.args[0] for call in run.call_args_list), 1)
         self.assertEqual(Path(namespace["WORKSPACE_DIR"]), self.notebook_dir)
         self.assertFalse((self.notebook_dir / "minimax-h3").exists())
 

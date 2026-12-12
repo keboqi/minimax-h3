@@ -266,10 +266,12 @@ class ColabLauncherTests(unittest.TestCase):
 
 
 class ColabLaunchUpdateTests(unittest.TestCase):
-    def run_launch_cell(self, enabled=None, pull_error=None, app=None, g4=True):
+    def run_launch_cell(self, enabled=None, pull_error=None, app=None, g4=True, missing=None):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             for name in ("h3_ui/application.py", "h3_models.py"):
+                if name == missing:
+                    continue
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch()
@@ -306,6 +308,13 @@ class ColabLaunchUpdateTests(unittest.TestCase):
     def test_default_skips_pull_and_starts_service(self):
         events, _ = self.run_launch_cell()
         events.pull.assert_not_called()
+        events.launch.assert_called_once_with("fixture.sh")
+
+    def test_recovery_restores_only_the_missing_module_without_fetching(self):
+        events, workspace = self.run_launch_cell(missing="h3_models.py")
+        events.pull.assert_called_once_with(
+            ["git", "-C", workspace, "restore", "--worktree", "--", "h3_models.py"], check=True,
+        )
         events.launch.assert_called_once_with("fixture.sh")
 
     def test_enabled_pulls_before_starting_service(self):

@@ -54,7 +54,7 @@ class ColabSecretsTests(unittest.TestCase):
             output = self.run_cell()
             expected = {name.upper(): value for name, value in values.items()} if os.name == "nt" else values
             self.assertEqual(dict(os.environ), expected)
-        self.assertEqual([call.args[0] for call in self.get.call_args_list], list(all_names))
+        self.assertCountEqual([call.args[0] for call in self.get.call_args_list], all_names)
         for value in values.values():
             self.assertNotIn(value, output)
 
@@ -62,9 +62,10 @@ class ColabSecretsTests(unittest.TestCase):
         for error in self.errors:
             with self.subTest(error=error.__name__):
                 self.get.side_effect = error("private exception detail")
-                with patch.dict(os.environ, {name: "stale-private-value" for name in self.names}, clear=True):
+                names = (*self.names, "H3_TAILSCALE_WORKSHOP_TAG")
+                with patch.dict(os.environ, {name: "stale-private-value" for name in names}, clear=True):
                     output = self.run_cell()
-                    self.assertTrue(all(name not in os.environ for name in self.names))
+                    self.assertTrue(all(name not in os.environ for name in names))
                 self.assertIn("enable Notebook access", output)
                 self.assertIn("official OpenAI API is used", output)
                 self.assertNotIn("private exception detail", output)
