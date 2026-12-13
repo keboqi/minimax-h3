@@ -43,7 +43,7 @@
       try { localStorage.setItem(REGISTRY_KEY, JSON.stringify(map)); } catch {}
     },
     _key(nameOrPath) {
-      return String(nameOrPath || "").split(/[\\/]/).pop().toLowerCase();
+      return String(nameOrPath || "").split(/[\\/]/).pop().replace(/^[0-9a-f]{12}-/i, "").toLowerCase();
     },
     link(nameOrPath, info) {
       const k = this._key(nameOrPath);
@@ -1337,6 +1337,7 @@
     state.targetSlotIndex = state.autoSlotIndex;
     state.recordedBlob = null;
     state.recordedDirty = true;
+    state.autoUpdatePrompt = true;
     state.playing = true;
 
     refs.hostBadge.textContent = `${opts.contextLabel || (opts.host === "storyboard" ? "Storyboard" : "MiniMax H3")} · ${state.aspect} · ${state.duration.toFixed(1)}s`;

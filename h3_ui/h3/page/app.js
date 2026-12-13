@@ -320,8 +320,9 @@
     const used = tag ? app.s.prompt.includes(tag) : false;
     const chip = !tag ? null : binding?.unresolved ? h("span", {class: "chip warn", text: "replaced · confirm"})
       : h("span", {class: used ? "chip good" : "chip warn", text: used ? "in prompt" : "not in prompt yet"});
+    const itemName = item.name || String(item.path || "").split(/[\\/]/).pop() || String(item.detail || "").split(" · ")[0];
     const guideInfo = slot.startsWith("ref_video_") && window.MotionGuideKit?.registry
-      ? window.MotionGuideKit.registry.get(item.name)
+      ? window.MotionGuideKit.registry.get(itemName)
       : null;
     const videoIndexMatch = slot.match(/^ref_video_(\d+)$/);
     const videoIndex = videoIndexMatch ? Number(videoIndexMatch[1]) : null;
@@ -345,7 +346,10 @@
     const existingVideos = [];
     for (let i = 1; i <= 3; i += 1) {
       const m = app.s?.media?.[`ref_video_${i}`];
-      if (m) existingVideos.push({index: i, slot: `ref_video_${i}`, tag: `<Video ${i}>`, name: m.name});
+      if (m) {
+        const mName = m.name || String(m.path || "").split(/[\\/]/).pop() || String(m.detail || "").split(" · ")[0];
+        existingVideos.push({index: i, slot: `ref_video_${i}`, tag: `<Video ${i}>`, name: mName});
+      }
     }
     window.MotionGuideKit.open({
       host: "h3",
@@ -368,12 +372,18 @@
         form.append("file", file, filename);
         take(await post(`/media/upload?slot=${encodeURIComponent(targetSlot)}`, form, {form: true}));
         if (updatedPrompt) {
+          clearTimeout(promptTimer);
+          promptTimer = null;
+          promptDirty = false;
           app.previous = $("prompt").value;
           $("prompt").value = updatedPrompt;
           syncPromptMirror();
           app.s.prompt = updatedPrompt;
           app.enhanceNote = `3D Motion Guide attached to ${videoTag} and prompt adapted.`;
-          await savePrompt();
+          const answer = await post("/prompt", {prompt: updatedPrompt});
+          app.saved = updatedPrompt;
+          take(answer);
+          toast(`3D Motion Guide attached to ${videoTag} and prompt updated.`);
         } else {
           toast(`3D Motion Guide attached to ${videoTag}.`);
         }
