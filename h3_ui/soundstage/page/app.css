@@ -144,6 +144,21 @@ button.step:hover { background: var(--surface); }
 .play { display: grid; place-items: center; width: 42px; height: 42px; flex: none; border: 0; border-radius: 50%; background: var(--accent); color: var(--accent-ink);
   box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 30%, transparent); }
 .play:hover { background: var(--accent-hover); }
+.mp4-options { position: fixed; inset: auto; margin: 0; width: min(334px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px); overflow: auto; padding: 16px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--surface); color: var(--text); box-shadow: var(--shadow-pop); }
+.mp4-options:popover-open { display: grid; gap: 12px; }
+.mp4-heading { display: flex; align-items: center; justify-content: space-between; font-size: 16px; }
+.mp4-heading button { border: 0; border-radius: 6px; width: 28px; height: 28px; font-size: 20px;
+  background: transparent; color: var(--muted); line-height: 1; }
+.mp4-heading button:hover { background: var(--lane); }
+.mp4-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.mp4-options label { display: grid; gap: 5px; min-width: 0; font-size: 13px; font-weight: 600; }
+.mp4-options :is(select, input) { width: 100%; min-width: 0; border: 1px solid var(--line); background: var(--surface);
+  border-radius: 7px; height: 36px; padding: 0 8px; font-size: 14px; font-weight: 400; }
+.mp4-summary { padding: 10px; background: var(--raised); border-radius: 8px; font-size: 13px; }
+.mp4-summary output { font-weight: 600; }
+.mp4-summary p { margin-top: 3px; font-size: 12px; }
 .player-title { display: flex; flex-direction: column; min-width: 0; }
 .player-title strong { font-size: 15px; letter-spacing: -.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #clock { font-family: var(--mono); }

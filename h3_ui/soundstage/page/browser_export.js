@@ -1,16 +1,16 @@
+import {exportConfig} from "./export_settings.js";
+import {fetchMix} from "./mix_audio.js";
 import {Muxer, ArrayBufferTarget} from "./mp4-muxer.js";
 import {activeSpeech, stageLayers, stageTimeline, stageFrame, showStageStills, paintStage} from "./stage.js";
 import {createCaptionPass, createStillPass} from "./export_gpu.js";
 import {requireExportGPU} from "./effects_webgpu.js";
 import {needsStageEffects, clearEffectPreview, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
 
-const FPS = 24;
 const SAMPLE_RATE = 48000;
-const micros = (frame) => Math.round(frame * 1e6 / FPS);
 
 export function frameSize(video) {
-  const size = video.export_resolution === "1080p" ? [1920, 1080] : [1280, 720];
-  return video.stills.orientation === "portrait" ? size.reverse() : size;
+  const {width, height} = exportConfig(video);
+  return [width, height];
 }
 
 // Let app.css and the browser lay out the caption, including CJK line breaks.
@@ -182,11 +182,11 @@ function createRenderer({video, result, enabled, interaction, signal}, width, he
   }};
 }
 
-async function loadAudio(url, signal) {
-  const response = await fetch(url, {signal});
-  if (!response.ok) throw new Error("Cannot read the mix (" + response.status + ").");
+async function loadAudio(url, signal, status) {
+  const bytes = await fetchMix(url, signal, status);
+  status?.("Preparing WebGPU…");
   const decoder = new OfflineAudioContext(2, 1, SAMPLE_RATE);
-  return decoder.decodeAudioData(await response.arrayBuffer());
+  return decoder.decodeAudioData(bytes);
 }
 
 export async function renderMP4(options) {
@@ -195,21 +195,25 @@ export async function renderMP4(options) {
   if (!globalThis.VideoEncoder || !globalThis.AudioEncoder) {
     throw new Error("WebCodecs requires a supported browser on localhost or HTTPS.");
   }
-  const [width, height] = frameSize(video);
-  // Low-latency encoding prevents frame reordering. Timestamps still advance offline.
-  const config = {codec: "avc1.420028", width, height, framerate: FPS, bitrate: width * height * 5,
-    latencyMode: "realtime", avc: {format: "avc"}};
-  if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error("H.264 encoding unavailable.");
+  const {width, height, bitrate, codec, latencyMode, fps, audioBitrate} = exportConfig(video, options.settings);
+  const micros = frame => Math.round(frame * 1e6 / fps);
+  const config = {codec, width, height, framerate: fps, bitrate, latencyMode, avc: {format: "avc"}};
+  if (!(await VideoEncoder.isConfigSupported(config)).supported) {
+    throw new Error(`H.264 at ${width} × ${height}, ${fps} fps is unavailable. Try a lower resolution or frame rate.`);
+  }
   const [audio, gpu] = await abortable(Promise.all([
-    loadAudio(audioUrl, signal), requireExportGPU(needsStageEffects(video.stills.shots, options.enabled)), document.fonts.ready,
+    loadAudio(audioUrl, signal, options.onStatus), requireExportGPU(needsStageEffects(video.stills.shots, options.enabled)), document.fonts.ready,
   ]), signal);
   const channels = audio.numberOfChannels;
-  const aac = {codec: "mp4a.40.2", numberOfChannels: channels, sampleRate: SAMPLE_RATE, bitrate: 160000};
-  if (!(await AudioEncoder.isConfigSupported(aac)).supported) throw new Error("AAC encoding unavailable.");
+  const aac = {codec: "mp4a.40.2", numberOfChannels: channels, sampleRate: SAMPLE_RATE, bitrate: channels === 1 ? 160000 : audioBitrate};
+  if (!(await AudioEncoder.isConfigSupported(aac)).supported) {
+    aac.bitrate = 160000;
+    if (!(await AudioEncoder.isConfigSupported(aac)).supported) throw new Error("AAC encoding unavailable.");
+  }
   signal.throwIfAborted();
   const target = new ArrayBufferTarget();
   const mux = new Muxer({target, fastStart: "in-memory", firstTimestampBehavior: "offset",
-    video: {codec: "avc", width, height, frameRate: FPS},
+    video: {codec: "avc", width, height, frameRate: fps},
     audio: {codec: "aac", numberOfChannels: channels, sampleRate: SAMPLE_RATE}});
   let failure;
   const error = e => { failure ??= e; };
@@ -223,7 +227,7 @@ export async function renderMP4(options) {
     picture.configure(config);
     sound.configure(aac);
     renderer = createRenderer(options, width, height, gpu);
-    const count = Math.ceil(audio.length * FPS / SAMPLE_RATE);
+    const count = Math.ceil(audio.length * fps / SAMPLE_RATE);
     const pcm = new Float32Array(1024 * channels);
     let offset = 0, lastYield = performance.now();
     // Both tracks advance on the mix's sample clock. Limit queued surfaces and
@@ -231,7 +235,7 @@ export async function renderMP4(options) {
     for (let i = 0; i < count; i++) {
       signal.throwIfAborted();
       if (failure) throw failure;
-      while (offset < Math.min(audio.length, (i + 1) * SAMPLE_RATE / FPS)) {
+      while (offset < Math.min(audio.length, (i + 1) * SAMPLE_RATE / fps)) {
         const n = Math.min(1024, audio.length - offset);
         for (let c = 0; c < channels; c++) audio.copyFromChannel(pcm.subarray(c * n, (c + 1) * n), c, offset);
         const data = new AudioData({format: "f32-planar", sampleRate: SAMPLE_RATE, numberOfChannels: channels,
@@ -239,8 +243,8 @@ export async function renderMP4(options) {
         try { sound.encode(data); } finally { data.close(); }
         offset += n;
       }
-      const frame = await renderer.render(i / FPS, {timestamp: micros(i), duration: micros(i + 1) - micros(i)});
-      try { picture.encode(frame, {keyFrame: i % (FPS * 2) === 0}); } finally { frame.close(); }
+      const frame = await renderer.render(i / fps, {timestamp: micros(i), duration: micros(i + 1) - micros(i)});
+      try { picture.encode(frame, {keyFrame: i % (fps * 2) === 0}); } finally { frame.close(); }
       if (picture.encodeQueueSize >= 8) await waitForCapacity(picture, signal);
       if (sound.encodeQueueSize >= 32) await waitForCapacity(sound, signal);
       if (performance.now() - lastYield > 50) {

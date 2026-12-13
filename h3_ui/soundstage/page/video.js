@@ -16,7 +16,7 @@ const startOf = (shot) => shot.start;
 
 // The Illustrate step: the shot plan and its characters and places, drawn into stills that slide
 // along the mix in the shared player. Save to Media renders them as a video from the player.
-export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, generateNormal, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, show, toneColor, speakerTone, getPlayer, setPlayer}) {
+export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, generateNormal, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, show, toneColor, speakerTone, getPlayer, setPlayer}) {
   const isApiEngine = (id) => Boolean(state.boot.video?.engines?.some((e) => e.id === id && e.api) || id === "gpt_image");
   const canDraw = () => Boolean(state.boot.gpu || isApiEngine(state.project?.video?.engine));
   const STATUS = {drawn: ["Drawn", "status-drawn"], changed: ["Changed", "status-changed"], todo: ["Not drawn", "status-todo"]};
@@ -61,13 +61,13 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     const player = mode === "video" && source === "file" ? mixVideo : mixAudio;
     if (mode === state.mediaMode && player === getPlayer()) return;
     const time = getPlayer().currentTime || 0;
-    const wasPlaying = !getPlayer().paused;
+    const wasPlaying = playback.requested();
     state.mediaMode = mode;
     if (player !== getPlayer()) {
-      getPlayer().pause();
+      playback.pause();
       setPlayer(player);
       try { getPlayer().currentTime = time; } catch { /* Not loaded yet; it starts from the top. */ }
-      if (wasPlaying) getPlayer().play().catch(() => {});
+      if (wasPlaying) playback.play();
     }
     renderPlayer();
     sync();

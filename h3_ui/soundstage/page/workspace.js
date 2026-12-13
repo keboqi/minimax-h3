@@ -1,3 +1,4 @@
+import {createPlayback, mixAudioUrl} from "./mix_audio.js";
 import {activeSpeech} from "./stage.js";
 import {createScript} from "./script.js";
 import {createScriptView} from "./scriptview.js";
@@ -388,7 +389,7 @@ export function startWorkspace() {
     const player = state.mediaMode === "video" && source === "file" ? mixVideo : mixAudio;
     if (player !== mix) {
       const time = mix.currentTime || 0;
-      mix.pause();
+      playback.pause();
       mix = player;
       try { mix.currentTime = time; } catch { /* Not loaded yet. */ }
     }
@@ -756,10 +757,14 @@ export function startWorkspace() {
   }
 
   // -- Playback --------------------------------------------------------------
+  const playback = createPlayback(() => mix, sync, toast);
+  playback.observe(mixAudio);
+  playback.observe(mixVideo);
+
   function seek(time, play = false) {
     if (!state.project?.result) return;
     mix.currentTime = Math.max(0, time);
-    if (play) mix.play();
+    if (play) playback.play();
     sync();
   }
 
@@ -781,12 +786,14 @@ export function startWorkspace() {
   function toggleTake(take) {
     const url = `${API}${named(`/take?key=${encodeURIComponent(take.key)}`)}`;
     if (!takeAudio.paused && takeAudio.dataset.key === take.key) { takeAudio.pause(); return; }
-    mix.pause();
+    playback.pause();
     if (takeAudio.dataset.key !== take.key) {
       takeAudio.src = url;
       takeAudio.dataset.key = take.key;
     }
-    takeAudio.play().catch((error) => toast(`The take could not play: ${error.message}`));
+    takeAudio.play().catch((error) => {
+      if (error.name !== "AbortError") toast(`The take could not play: ${error.message}`);
+    });
   }
 
   let lastActive = -1;
@@ -795,7 +802,7 @@ export function startWorkspace() {
     const pill = $("mini-player");
     if (!pill) return;
     const result = state.project?.result;
-    const playing = Boolean(result && !mix.paused);
+    const playing = Boolean(result && playback.requested());
     const showPill = Boolean(result && !PLAYER_SCREENS.includes(state.screen) && (playing || (mix.currentTime || 0) > 0));
     pill.hidden = !showPill;
     if (!showPill) return;
@@ -805,7 +812,7 @@ export function startWorkspace() {
       btn.setAttribute("aria-label", playing ? "Pause mix" : "Play mix");
     }
     const clk = $("mini-clock");
-    if (clk) clk.textContent = `${clock(mix.currentTime || 0)} / ${clock(result.duration || mix.duration || 0)}`;
+    if (clk) clk.textContent = playback.status() || `${clock(mix.currentTime || 0)} / ${clock(result.duration || mix.duration || 0)}`;
   }
 
   function sync() {
@@ -826,9 +833,15 @@ export function startWorkspace() {
     }
     const clockText = $("clock");
     if (clockText) clockText.textContent = `${clock(time)} / ${clock(duration)}`;
+    const status = $("playback-status");
+    const message = playback.status();
+    if (status && status.textContent !== message) {
+      status.textContent = message;
+      status.hidden = !message;
+    }
     const play = $("play");
     if (play) {
-      const playing = !mix.paused;
+      const playing = playback.requested();
       if (play.dataset.playing !== String(playing)) {
         play.dataset.playing = String(playing);
         play.setAttribute("aria-label", playing ? "Pause" : "Play");
@@ -904,7 +917,7 @@ export function startWorkspace() {
     following = true;
     const frame = () => {
       sync();
-      following = !mixAudio.paused || !mixVideo.paused || !takeAudio.paused;
+      following = (!mix.paused && mix.readyState >= 3) || (!takeAudio.paused && takeAudio.readyState >= 3);
       if (following) requestAnimationFrame(frame);
     };
     requestAnimationFrame(frame);
@@ -913,11 +926,14 @@ export function startWorkspace() {
   for (const element of players) {
     // One thing plays at a time.
     element.addEventListener("play", () => {
-      for (const other of players) if (other !== element) other.pause();
-      if (element !== previewAudio) follow();
+      if (element.paused) return; // Ignore a queued event after the user changed sources.
+      if (element !== mix && playback.requested()) playback.pause();
+      for (const other of players) if (other !== element && other !== mix && !other.paused) other.pause();
     });
     if (element !== previewAudio) {
-      for (const event of ["pause", "seeked", "loadedmetadata", "ended"]) element.addEventListener(event, sync);
+      element.addEventListener("playing", follow);
+      const events = element === takeAudio ? ["pause", "seeked", "loadedmetadata", "ended"] : ["seeked", "loadedmetadata"];
+      for (const event of events) element.addEventListener(event, sync);
     }
   }
 
@@ -927,14 +943,15 @@ export function startWorkspace() {
   let loadedMixVersion;
   function loadMixAudio(name, result) {
     loadedMixVersion = result?.version;
-    mixAudio.pause();
-    mixVideo.pause();
+    playback.pause();
+    if (mix !== mixAudio) mixAudio.pause();
+    if (mix !== mixVideo) mixVideo.pause();
     takeAudio.pause();
     takeAudio.removeAttribute("src");
     delete takeAudio.dataset.key;
     scriptView.stopPreview({clear: true});
     if (result) {
-      mixAudio.src = `${API}${named(`/audio?v=${encodeURIComponent(result.version)}`, name)}`;
+      mixAudio.src = mixAudioUrl(API, name, result.version);
     } else {
       mixAudio.removeAttribute("src");
       mixAudio.load();
@@ -1014,7 +1031,7 @@ export function startWorkspace() {
       state.illustrateView = "shots";
       state.shotFilter = "all";
     }
-    if (changed) loadMixAudio(name, project.result);
+    if (changed) loadMixAudio(project.name, project.result);
     loadVideoSource();
     renderAll();
     if (switched || !library) {
@@ -1038,7 +1055,10 @@ export function startWorkspace() {
       if (replace) history.replaceState(null, "", `#${screen}`);
       else history.pushState(null, "", `#${screen}`);
     }
-    if (!PLAYER_SCREENS.includes(screen)) { mixVideo.pause(); takeAudio.pause(); }
+    if (!PLAYER_SCREENS.includes(screen)) {
+      if (mix === mixVideo) playback.pause();
+      takeAudio.pause();
+    }
     if (screen !== "script") scriptView.stopPreview();
     if (screen !== "cast") flushSlots();
     // Illustrate is about the pictures: show them when there are any.
@@ -1590,7 +1610,7 @@ export function startWorkspace() {
     $("project-rename")?.addEventListener("click", renameProject);
     $("project-duplicate")?.addEventListener("click", duplicateProject);
     $("project-delete")?.addEventListener("click", deleteProject);
-    $("mini-play")?.addEventListener("click", () => { if (mix.paused) mix.play(); else mix.pause(); syncMiniPlayer(); });
+    $("mini-play")?.addEventListener("click", playback.toggle);
     $("mini-open")?.addEventListener("click", () => show("mix"));
     $("new-cancel").addEventListener("click", () => $("new-dialog").close());
     $("new-form").addEventListener("submit", (event) => {
@@ -1729,7 +1749,7 @@ export function startWorkspace() {
         && !event.target.closest(".line, .clip, .shot-row, .shot-clip, #play");
       if (event.key === " " && !onInteractiveButton) {
         event.preventDefault();
-        if (mix.paused) mix.play(); else mix.pause();
+        if (!event.repeat) playback.toggle();
         return;
       }
       if (event.target.closest("button") && !event.target.closest(".line, .clip, .shot-row, .shot-clip")) return;
@@ -1882,6 +1902,7 @@ export function startWorkspace() {
     videoFileButton: (...args) => videoFileButton(...args),
     visualSource: (...args) => visualSource(...args),
     shotLanes: (...args) => shotLanes(...args),
+    playback,
     getPlayer: () => mix,
     toast,
     clearHistoryTakes,
@@ -1896,6 +1917,7 @@ export function startWorkspace() {
     h,
     mixAudio,
     mixVideo,
+    playback,
     clock,
     saveVideo,
     seek,

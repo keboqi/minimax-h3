@@ -1,3 +1,5 @@
+import {exportDropdown} from "./export_settings.js";
+import {mixAudioUrl} from "./mix_audio.js";
 import {stageLayers} from "./stage.js";
 import {effectsEnabled} from "./effects.js";
 import {bindFullscreen} from "./fullscreen.js";
@@ -24,7 +26,7 @@ export function lineTakes(result) {
   return matches;
 }
 
-export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, named, pick, rows, saveSettings, saveVideo, seek, setMediaMode, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, selectMixTab = null, stageInteraction = null}) {
+export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, named, pick, rows, saveSettings, saveVideo, seek, setMediaMode, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, selectMixTab = null, stageInteraction = null}) {
   const box = $("player");
   const COMPACT_KEY = "h3-soundstage-player-compact";
   const RATES = [1, 1.25, 1.5, 0.85];
@@ -202,17 +204,15 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
 
   let download = null;
   function exportButton() {
-    return h("button", {type: "button", class: "btn btn-small", id: "browser-export",
-      title: download ? "Cancel browser export" : "Export MP4 in this browser using WebGPU. Save cursor lights first.",
-      onclick: exportVideo}, download ? "Cancel · " + download.progress : "Export MP4");
+    if (!download) return exportDropdown(h, state.project, exportVideo);
+    return h("div", {id: "browser-export-control"},
+      h("button", {type: "button", class: "btn btn-small", id: "browser-export", title: "Cancel browser export",
+        onclick: () => download?.controller.abort()}, "Cancel · " + download.progress));
   }
 
-  async function exportVideo() {
-    if (download) {
-      download.controller.abort();
-      return;
-    }
-    const refresh = () => $("browser-export")?.replaceWith(exportButton());
+  async function exportVideo(settings) {
+    if (download) return;
+    const refresh = () => $("browser-export-control")?.replaceWith(exportButton());
     const controller = new AbortController();
     download = {controller, progress: "Preparing WebGPU…"};
     refresh();
@@ -220,13 +220,13 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       const {name, video, result} = state.project;
       const interaction = stageInteraction?.();
       const options = {
-        video: structuredClone(video), result: structuredClone({sounds: result.sounds, lines: result.lines}),
-        audioUrl: getPlayer().src, signal: controller.signal,
+        settings, video: structuredClone(video), result: structuredClone({sounds: result.sounds, lines: result.lines}),
+        audioUrl: mixAudioUrl(API, name, result.version), signal: controller.signal,
         enabled: effectsEnabled(video, window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches),
         interaction: {focus: interaction?.getFocus(), parallax: interaction?.getParallax()},
-        onProgress(percent) {
-          const progress = "WebGPU · " + percent + "%";
-          if (download.progress === progress) return;
+        onProgress(percent) { options.onStatus("WebGPU · " + percent + "%"); },
+        onStatus(progress) {
+          if (controller.signal.aborted || download.progress === progress) return;
           download.progress = progress;
           const button = $("browser-export");
           if (button) button.textContent = "Cancel · " + progress;
@@ -241,6 +241,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
     } catch (error) {
       if (!controller.signal.aborted) toast("Browser export failed. " + error.message + " You can use Save to Media.");
     } finally {
+      controller.abort(); // Stop any pending audio retry if GPU setup failed.
       download = null;
       refresh();
     }
@@ -270,7 +271,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
     });
     syncCompact(true);
     const playButton = h("button", {type: "button", class: "play", id: "play", "aria-label": "Play",
-                                    onclick: () => (getPlayer().paused ? getPlayer().play() : getPlayer().pause())}, svg(ICONS.play, 18, true));
+                                    onclick: () => playback.toggle()}, svg(ICONS.play, 18, true));
     const rateButton = h("button", {
       type: "button", class: "btn btn-small player-rate num", id: "player-rate",
       title: "Cycle playback speed",
@@ -285,7 +286,8 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       playButton,
       h("div", {class: "player-title"},
         h("strong", {}, result.title || state.project.title || state.project.name),
-        h("span", {class: "muted small num", id: "clock"}, `0:00 / ${clock(result.duration)}`)),
+        h("span", {class: "muted small num", id: "clock"}, `0:00 / ${clock(result.duration)}`),
+        h("span", {class: "muted small", id: "playback-status", role: "status", hidden: true})),
       h("span", {class: "spacer"}),
       rateButton,
       source ? h("div", {class: "seg", role: "group", "aria-label": "Show"},
@@ -295,7 +297,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       showingVideo && source === "stills" ? exportButton() : null,
       showingVideo
         ? videoFileButton()
-        : h("a", {class: "btn btn-small", href: `${API}${named(`/audio?v=${encodeURIComponent(result.version)}`)}`, download: result.file}, "Download"),
+        : h("a", {class: "btn btn-small", href: mixAudioUrl(API, state.project.name, result.version), download: result.file}, "Download"),
       result.lines?.length
         ? h("a", {class: "btn btn-small", href: `${API}${named("/subtitles?format=srt")}`, title: "Download SRT subtitles"}, "SRT")
         : null,
@@ -309,7 +311,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       }, "Clean takes"));
     let stage = null;
     if (showingVideo) {
-      const playing = () => (getPlayer().paused ? getPlayer().play() : getPlayer().pause());
+      const playing = () => playback.toggle();
       const stills = source === "stills";
       // The stills slide along the mix's audio; an older mix with only a rendered video plays that.
       const onStageClick = (event) => {

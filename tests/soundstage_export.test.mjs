@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {activeSpeech} from "../h3_ui/soundstage/page/stage.js";
 import {paintEffects, prepareStageEffects} from "../h3_ui/soundstage/page/effects.js";
+import {exportConfig} from "../h3_ui/soundstage/page/export_settings.js";
 import {frameSize} from "../h3_ui/soundstage/page/browser_export.js";
 
 test("browser export uses the drawn orientation and selected resolution", () => {
@@ -31,4 +32,32 @@ test("browser export rejects a failed effects pass before Canvas 2D fallback", (
   assert.throws(() => paintEffects(overlay, ["rain"], 0, null, {
     exportSize: {width: 1280, height: 720}, shotIndex: 2,
   }), /WebGPU could not render shot 3/);
+});
+
+test("compact preserves the existing bitrate and higher presets raise it", () => {
+  const video = {stills: {}, export_resolution: "720p"};
+  const settings = {height: 720, quality: "compact", fps: 24};
+  const compact = exportConfig(video, settings);
+  assert.deepEqual(compact, exportConfig(video));
+  assert.equal(compact.bitrate, 1280 * 720 * 5);
+  assert.equal(compact.audioBitrate, 160000);
+  for (const height of [720, 1080, 1440, 2160]) {
+    const high = exportConfig(video, {height, quality: "high", fps: 24});
+    const maximum = exportConfig(video, {height, quality: "maximum", fps: 24});
+    assert.ok(high.bitrate > exportConfig(video, {...settings, height}).bitrate);
+    assert.ok(maximum.bitrate > high.bitrate);
+    assert.equal(high.latencyMode, "quality");
+  }
+  assert.equal(video.export_resolution, "720p");
+});
+
+test("4K portrait at 60 fps and custom bitrate limits", () => {
+  const video = {stills: {orientation: "portrait"}};
+  const settings = {height: 2160, quality: "custom", fps: 60, mbps: 72};
+  const config = exportConfig(video, settings);
+  assert.deepEqual([config.width, config.height, config.fps, config.bitrate], [2160, 3840, 60, 72000000]);
+  assert.equal(config.codec, "avc1.420034");
+  for (const invalid of [{mbps: 0}, {mbps: 101}, {fps: 0}, {quality: "bad"}, {height: 4000}]) {
+    assert.throws(() => exportConfig(video, {...settings, ...invalid}), /valid MP4/);
+  }
 });
