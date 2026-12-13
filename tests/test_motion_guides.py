@@ -139,7 +139,10 @@ def test_motion_guides_fastapi_endpoints(tmp_path: Path):
             "script": "function buildScene({ THREE, scene, camera, helpers }) { return (t, p) => {}; }",
         }
     )
-    with patch("h3_app.motion_guides.llm_client.complete", return_value=fake_llm_json):
+    with patch(
+        "h3_app.motion_guides.llm_client.complete",
+        return_value=(fake_llm_json, "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+    ):
         gen = client.post(
             "/api/motion-guides/generate",
             json={"raw_prompt": "Two robots wave.", "duration": 5.0, "aspect": "16:9", "video_tag": "<Video 2>"},
@@ -149,7 +152,8 @@ def test_motion_guides_fastapi_endpoints(tmp_path: Path):
     assert payload["title"] == "Robots Waving"
     assert payload["video_tag"] == "<Video 2>"
     assert "<Video 2>" in payload["adapted_prompt"]
-    assert "function buildScene" in payload["script"]
+    assert payload["script"].startswith("function buildScene")
+    assert "deepseek-ai/DeepSeek-V4.1-Flash-1017" in payload["llm_source"]
 
 
 def test_build_meta_prompt_detects_h3_format():

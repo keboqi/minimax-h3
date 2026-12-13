@@ -433,7 +433,7 @@ def generate_motion_guide_script(
         "You generate clean, deterministic Three.js low-poly blocking scripts for video motion guidance. "
         "Always output valid JSON matching the requested schema."
     )
-    response_text = llm_client.complete(
+    response_text, completed_model = llm_client.complete(
         system_prompt=system_prompt,
         user_text=meta_prompt,
         backend=backend,
@@ -514,7 +514,7 @@ def generate_motion_guide_script(
         "video_tag": tag,
         "duration": float(duration or 6.0),
         "aspect": str(aspect or "16:9"),
-        "llm_source": f"{target.provider} · {target.model_label}",
+        "llm_source": f"{target.provider} · {completed_model or target.model_label}",
     }
 
 

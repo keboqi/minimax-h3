@@ -181,6 +181,12 @@
       const rightLeg = makeLimb(0.18, 0.78, 0.18, 0.14, 0.8);
 
       group.userData = { head, torso, leftArm, rightArm, leftLeg, rightLeg };
+      group.head = head;
+      group.torso = torso;
+      group.leftArm = leftArm;
+      group.rightArm = rightArm;
+      group.leftLeg = leftLeg;
+      group.rightLeg = rightLeg;
       group.scale.setScalar(scale);
       return group;
     },
@@ -320,6 +326,13 @@
     state.rafId = 0;
   };
 
+  const disposeRenderer = () => {
+    if (state.renderer) {
+      try { state.renderer.dispose(); } catch {}
+      state.renderer = null;
+    }
+  };
+
   const applyOrbitCamera = () => {
     if (!state.orbitCamera) return;
     const r = state.orbitDist;
@@ -392,6 +405,9 @@
       state.height = ch;
 
       if (refs.stageWrap) refs.stageWrap.style.aspectRatio = `${cw} / ${ch}`;
+      if (state.renderer && state.renderer.domElement !== refs.canvas) {
+        disposeRenderer();
+      }
       if (!state.renderer && refs.canvas) {
         state.renderer = new THREE.WebGLRenderer({ canvas: refs.canvas, antialias: true, preserveDrawingBuffer: true });
       }
@@ -1248,11 +1264,12 @@
     if (refs.libCount) refs.libCount.textContent = String(state.scripts.length);
 
     if (state.activeTab === "studio") {
+      disposeRenderer();
       refs.body.replaceChildren(renderStudio());
       if (state.scriptCode) compileAndRunScript();
     } else {
       stopLoop();
-      state.renderer = null;
+      disposeRenderer();
       refs.body.replaceChildren(renderLibrary());
     }
   };
@@ -1297,7 +1314,7 @@
     state.dialog = h("dialog", { className: "mg-dialog", "aria-label": "3D Motion Guide Studio" }, header, refs.body);
     state.dialog.addEventListener("close", () => {
       stopLoop();
-      state.renderer = null;
+      disposeRenderer();
     });
     document.body.appendChild(state.dialog);
     return state.dialog;
@@ -1305,7 +1322,7 @@
 
   const closeModal = () => {
     stopLoop();
-    state.renderer = null;
+    disposeRenderer();
     if (state.dialog?.open) state.dialog.close();
   };
 
