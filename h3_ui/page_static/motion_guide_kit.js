@@ -8,6 +8,10 @@
     "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
     "https://unpkg.com/three@0.169.0/build/three.module.js",
   ];
+  const WEBM_MUXER_CDNS = [
+    "https://cdn.jsdelivr.net/npm/webm-muxer@5.1.3/build/webm-muxer.mjs",
+    "https://unpkg.com/webm-muxer@5.1.3/build/webm-muxer.mjs",
+  ];
 
   let threePromise = null;
   const loadThree = () => {
@@ -29,6 +33,26 @@
       })();
     }
     return threePromise;
+  };
+
+  let muxerPromise = null;
+  const loadWebmMuxer = () => {
+    if (!muxerPromise) {
+      muxerPromise = (async () => {
+        let lastErr = null;
+        for (const url of WEBM_MUXER_CDNS) {
+          try {
+            const mod = await import(/* @vite-ignore */ url);
+            if (mod?.Muxer && mod?.ArrayBufferTarget) return mod;
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        muxerPromise = null;
+        throw lastErr || new Error("Unable to load webm-muxer module.");
+      })();
+    }
+    return muxerPromise;
   };
 
   /* ── Registry: maps attached filename/basename -> { scriptId, title } ── */
@@ -433,7 +457,12 @@
         disposeRenderer();
       }
       if (!state.renderer && refs.canvas) {
-        state.renderer = new THREE.WebGLRenderer({ canvas: refs.canvas, antialias: true, preserveDrawingBuffer: true });
+        state.renderer = new THREE.WebGLRenderer({
+          canvas: refs.canvas,
+          antialias: true,
+          preserveDrawingBuffer: true,
+          powerPreference: "high-performance",
+        });
       }
       if (!state.renderer) return;
       state.renderer.setPixelRatio(1);
@@ -485,16 +514,103 @@
     updateStageStatusUI();
   };
 
+  const pickWebCodecsConfig = async (width, height, fps) => {
+    if (typeof VideoEncoder !== "function" || typeof VideoFrame !== "function") return null;
+    if (!width || !height || width % 2 !== 0 || height % 2 !== 0) return null;
+    const candidates = [
+      { codec: "vp09.00.10.08", muxerCodec: "V_VP9", hardwareAcceleration: "prefer-hardware" },
+      { codec: "vp8", muxerCodec: "V_VP8", hardwareAcceleration: "prefer-hardware" },
+      { codec: "vp09.00.10.08", muxerCodec: "V_VP9", hardwareAcceleration: "no-preference" },
+      { codec: "vp8", muxerCodec: "V_VP8", hardwareAcceleration: "no-preference" },
+    ];
+    for (const c of candidates) {
+      try {
+        const support = await VideoEncoder.isConfigSupported({
+          codec: c.codec,
+          width,
+          height,
+          bitrate: 4_000_000,
+          framerate: fps,
+          hardwareAcceleration: c.hardwareAcceleration,
+        });
+        if (support?.supported) {
+          return {
+            config: support.config,
+            muxerCodec: c.muxerCodec,
+            hardware: c.hardwareAcceleration === "prefer-hardware",
+          };
+        }
+      } catch {}
+    }
+    return null;
+  };
+
+  const encodeGuideWebCodecs = async (fps, frames) => {
+    const width = refs.canvas?.width || state.width;
+    const height = refs.canvas?.height || state.height;
+    const [chosen, muxerMod] = await Promise.all([
+      pickWebCodecsConfig(width, height, fps),
+      loadWebmMuxer().catch(() => null),
+    ]);
+    if (!chosen || !muxerMod) return null;
+
+    const { Muxer, ArrayBufferTarget } = muxerMod;
+    const muxer = new Muxer({
+      target: new ArrayBufferTarget(),
+      video: { codec: chosen.muxerCodec, width, height, frameRate: fps },
+      firstTimestampBehavior: "offset",
+    });
+
+    let encodeError = null;
+    const encoder = new VideoEncoder({
+      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+      error: (err) => { encodeError = err || new Error("WebCodecs encoding failed."); },
+    });
+
+    const label = chosen.hardware ? "GPU" : "fast";
+    try {
+      encoder.configure(chosen.config);
+      const frameDurationUs = Math.round(1_000_000 / fps);
+      for (let i = 0; i < frames; i++) {
+        if (encodeError) throw encodeError;
+        if (state.renderer.getContext().isContextLost()) throw new Error("WebGL context lost. Reopen the studio.");
+        renderFrameAt(i / fps, true);
+        const frame = new VideoFrame(refs.canvas, {
+          timestamp: Math.round((i * 1_000_000) / fps),
+          duration: frameDurationUs,
+        });
+        try {
+          encoder.encode(frame, { keyFrame: i % (fps * 2) === 0 });
+        } finally {
+          frame.close();
+        }
+        if (encoder.encodeQueueSize > 8) {
+          await new Promise((resolve) => {
+            const timer = setTimeout(() => { encoder.ondequeue = null; resolve(); }, 2000);
+            encoder.ondequeue = () => { clearTimeout(timer); encoder.ondequeue = null; resolve(); };
+          });
+        }
+        if (i % 6 === 0 || i === frames - 1) {
+          if (refs.recStatus) refs.recStatus.textContent = `Rendering ${i + 1}/${frames} (${label})…`;
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+      }
+      if (encodeError) throw encodeError;
+      await encoder.flush();
+      if (encodeError) throw encodeError;
+      muxer.finalize();
+      const blob = new Blob([muxer.target.buffer], { type: "video/webm" });
+      if (!blob.size) throw new Error("Encoded WebM was empty.");
+      return blob;
+    } finally {
+      try { if (encoder.state !== "closed") encoder.close(); } catch {}
+    }
+  };
+
   const recordGuideWebM = async () => {
     if (state.recording) throw new Error("Recording already in progress.");
     state.recordedBlob = null;
     state.recordedDirty = true;
-    if (typeof MediaRecorder === "undefined" || !refs.canvas?.captureStream) {
-      throw new Error("This browser cannot record canvas video. Try Chrome or Edge.");
-    }
-    const mimeType = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"]
-      .find((type) => MediaRecorder.isTypeSupported(type));
-    if (!mimeType) throw new Error("WebM recording is unavailable. Try Chrome or Edge.");
 
     const prevPlaying = state.playing;
     const prevTime = state.currentTime;
@@ -507,6 +623,27 @@
       if (state.compileError || !state.updateFn) throw new Error(state.compileError || "Stage is not ready.");
       const fps = 24;
       const frames = Math.round(state.duration * fps);
+
+      // Fast non-real-time GPU-accelerated path via WebCodecs + webm-muxer.
+      try {
+        const fastBlob = await encodeGuideWebCodecs(fps, frames);
+        if (fastBlob) {
+          state.recordedBlob = fastBlob;
+          state.recordedDirty = false;
+          return fastBlob;
+        }
+      } catch (err) {
+        console.warn("WebCodecs fast encode failed, falling back to MediaRecorder:", err);
+      }
+
+      // Real-time fallback via MediaRecorder.
+      if (typeof MediaRecorder === "undefined" || !refs.canvas?.captureStream) {
+        throw new Error("This browser cannot record canvas video. Try Chrome or Edge.");
+      }
+      const mimeType = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"]
+        .find((type) => MediaRecorder.isTypeSupported(type));
+      if (!mimeType) throw new Error("WebM recording is unavailable. Try Chrome or Edge.");
+
       const chunks = [];
       renderFrameAt(0, true);
       stream = refs.canvas.captureStream(fps);
