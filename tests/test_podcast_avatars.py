@@ -287,7 +287,25 @@ def test_avatar_api_routes_roundtrip(tmp_path: Path, monkeypatch):
         assert img.getpixel((0, 0))[3] == 128
     assert Image.open(io.BytesIO(r_tex.content)).size == (32, 24)
 
+    from email.parser import BytesParser
+    from email.policy import default
+
+    preview_url = f"/podcast/api/avatars/{aid}/preview?v={revision}"
+    preview = client.get(preview_url)
+    assert preview.status_code == 200 and "immutable" in preview.headers["cache-control"]
+    message = BytesParser(policy=default).parsebytes(
+        f"Content-Type: {preview.headers['content-type']}\r\n\r\n".encode() + preview.content
+    )
+    cuts = {part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
+            for part in message.iter_parts()}
+    assert json.loads(cuts.pop("@model")) == r_model.json()
+    revalidated = client.get(f"/podcast/api/avatars/{aid}/preview", headers={"If-None-Match": preview.headers["etag"]})
+    assert revalidated.status_code == 304 and not revalidated.content
+    assert set(cuts) == {"textures/body.png", "textures/face.png", "textures/mouth_closed.png", "textures/mouth_open.png"}
+    assert cuts["textures/face.png"] == small.content
+
     astore.resolve_package_path(aid).write_bytes(_make_sample_bcpuppet("Updated Route Host"))
+    assert client.get(preview_url).status_code == 409
     updated = client.get(f"/podcast/api/avatars/{aid}/model.json?v={revision}")
     assert updated.headers["x-avatar-revision"] != revision
     assert "no-cache" in updated.headers["cache-control"]

@@ -679,6 +679,7 @@ button.step:hover { background: var(--surface); }
   background: var(--lane) center / cover no-repeat; overflow: hidden; cursor: pointer; }
 .shot-clip span { position: absolute; left: 3px; top: 3px; padding: 0 4px; border-radius: 3px; background: rgba(23, 33, 30, .78); color: #fff;
   font-family: var(--mono); font-size: 10px; font-weight: 600; line-height: 15px; }
+.shot-clip img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .shot-clip.shot-todo { border: 1.5px dashed var(--line); background-color: var(--surface); }
 .shot-clip.shot-changed { box-shadow: inset 0 -4px 0 var(--warn); }
 .shot-clip.active { border-color: var(--text); }

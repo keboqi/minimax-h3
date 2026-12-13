@@ -20,7 +20,7 @@ window.H3PodcastAvatar = (() => {
   }
 
   // ---- Shared Puppet Asset Cache ----
-  const modelCaches = { full: new Map(), small: new Map() };
+  const modelCaches = { full: new Map(), small: new Map(), stage: new Map() };
   const puppetRevs = new Map(); // Catalog revision or a timestamp for explicit retries.
 
   function invalidatePuppet(avatarId, revision = "") {
@@ -35,8 +35,8 @@ window.H3PodcastAvatar = (() => {
       const img = new Image();
       img.crossOrigin = "anonymous";
       const timer = setTimeout(() => {
+        reject(new DOMException("Texture request timed out", "TimeoutError"));
         img.src = "";
-        reject(new Error("Texture request timed out"));
       }, 15000);
       img.onload = () => { clearTimeout(timer); resolve(img); };
       img.onerror = () => { clearTimeout(timer); reject(new Error("Texture request failed")); };
@@ -52,9 +52,10 @@ window.H3PodcastAvatar = (() => {
         if (!cur || textures.has(cur.rel)) continue;
         try {
           // A failed compact conversion must not take the whole host off stage.
-          const img = await loadImage(cur.url).catch(() =>
-            loadImage(cur.original + (cur.original.includes("?") ? "&" : "?") + "retry=" + Date.now())
-          );
+          const img = await loadImage(cur.url).catch(error => {
+            if (error.name === "TimeoutError") throw error;
+            return loadImage(cur.original + (cur.original.includes("?") ? "&" : "?") + "retry=" + Date.now());
+          });
           textures.set(cur.rel, img);
         } catch {
           if (required) throw new Error(`Could not load avatar texture ${cur.rel}.`);
@@ -65,28 +66,68 @@ window.H3PodcastAvatar = (() => {
     await Promise.all(Array.from({ length: count }, worker));
   }
 
-  async function loadPuppet(avatarId, apiBase = "/podcast/api", small = false) {
-    const modelCache = small ? modelCaches.small : modelCaches.full;
+  async function fetchPreview(url, priority) {
+    const response = await fetch(url, { priority, signal: window.AbortSignal?.timeout?.(120000) });
+    if (!response.ok) {
+      const error = new Error(`Host preview failed (HTTP ${response.status})`);
+      error.status = response.status;
+      throw error;
+    }
+    return { parts: await response.formData(), revision: response.headers.get("X-Avatar-Revision") };
+  }
+
+  async function decodeCuts(parts, entries, textures) {
+    await Promise.all(entries.map(async ({rel}) => {
+      const image = parts.get(rel);
+      if (!image) throw new Error(`Missing preview texture: ${rel}`);
+      if (typeof createImageBitmap === "function") {
+        textures.set(rel, await createImageBitmap(image));
+      } else {
+        const url = URL.createObjectURL(image);
+        try { textures.set(rel, await loadImage(url)); }
+        finally { URL.revokeObjectURL(url); }
+      }
+    }));
+  }
+
+  async function loadPuppet(avatarId, apiBase = "/podcast/api", small = false, { priority = "high", assetRev = "" } = {}) {
+    const stage = small && apiBase === "/soundstage/api";
+    const modelCache = stage ? modelCaches.stage : small ? modelCaches.small : modelCaches.full;
     const id = String(avatarId || "").trim();
     if (!id) return null;
+    if (stage && assetRev && assetRev !== puppetRevs.get(id)) invalidatePuppet(id, assetRev);
     if (modelCache.has(id)) return modelCache.get(id);
 
     const promise = (async () => {
       const enc = encodeURIComponent(id);
       const rev = puppetRevs.get(id);
       const qs = rev ? `?v=${encodeURIComponent(rev)}` : "";
-      const res = await fetch(`${apiBase}/avatars/${enc}/model.json${qs}`, {
-        signal: window.AbortSignal?.timeout?.(75000),
-        cache: typeof rev === "string" ? "force-cache" : "default",
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || `Could not load avatar ${id} (${res.status})`);
+      const base = `${apiBase}/avatars/${enc}`;
+      let model, parts, revision;
+      if (stage) {
+        const url = `${base}/preview`;
+        const versioned = assetRev ? url + "?v=" + encodeURIComponent(assetRev) : url;
+        // A package can be rebuilt after the catalog was read. Resolve its latest revision once.
+        const group = await fetchPreview(versioned, priority).catch(error => {
+          if (error.status === 409 && assetRev) return fetchPreview(url, priority);
+          throw error;
+        });
+        parts = group.parts;
+        revision = group.revision;
+        model = JSON.parse(parts.get("@model"));
+      } else {
+        const res = await fetch(`${base}/model.json${qs}`, {
+          signal: window.AbortSignal?.timeout?.(75000),
+          cache: typeof rev === "string" ? "force-cache" : "default",
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || `Could not load avatar ${id} (${res.status})`);
+        }
+        model = await res.json();
+        revision = res.headers?.get("X-Avatar-Revision") || rev;
       }
-      const model = await res.json();
-      // Stages that don't open the catalog get the same stable texture URLs from the model.
-      const assetRev = res.headers?.get("X-Avatar-Revision") || rev;
-      const version = assetRev ? `?v=${encodeURIComponent(assetRev)}` : "";
+      const version = revision ? `?v=${encodeURIComponent(revision)}` : "";
       const textureQuery = small ? (version ? version + "&size=small" : "?size=small") : version;
       const corePaths = new Set();
       const exprPaths = new Set();
@@ -109,17 +150,23 @@ window.H3PodcastAvatar = (() => {
         return { rel, url: path + textureQuery, original: path + version };
       };
       const textures = new Map();
-      // Load core body/face/eye/mouth layers first with max 3 concurrent requests so audio stem streams never starve.
       if (!corePaths.size) throw new Error("Avatar has no base textures.");
-      await loadImagesLimited(Array.from(corePaths).map(toEntry), textures, 3, true);
-      // Lazy-load expression overlays in the background at low concurrency (2 at a time).
-      const bgExpr = Array.from(exprPaths).filter((p) => !corePaths.has(p)).map(toEntry);
-      if (bgExpr.length) {
-        setTimeout(() => {
-          loadImagesLimited(bgExpr, textures, 2).catch(() => {});
-        }, 400);
+      const core = Array.from(corePaths, toEntry);
+      const extras = Array.from(exprPaths).filter(p => !corePaths.has(p)).map(toEntry);
+      if (stage) await decodeCuts(parts, core, textures);
+      else await loadImagesLimited(core, textures, 3, true);
+
+      let pending;
+      async function loadExpressions() {
+        if (!extras.length) return;
+        if (!stage) return loadImagesLimited(extras, textures, 2);
+        const url = `${base}/preview?expressions=true&v=${encodeURIComponent(revision || "")}`;
+        const group = await fetchPreview(url, "low");
+        await decodeCuts(group.parts, extras, textures);
       }
-      return { id, model, textures, rev, expressionFiles };
+      const ensureExpressions = () => pending ||= loadExpressions().catch(() => {});
+      if (!stage && extras.length) setTimeout(ensureExpressions, 400);
+      return { id, model, textures, rev, expressionFiles, ensureExpressions };
     })();
 
     modelCache.set(id, promise);
@@ -668,6 +715,7 @@ window.H3PodcastAvatar = (() => {
       let activeExpr = "";
       let activeExprAlpha = 0;
       for (const [eid, wt] of Object.entries(rigState.expressions)) {
+        if (wt > 0 && expressionFiles.has(eid)) this.puppet.ensureExpressions?.();
         const a = smoothstep(0.3, 0.7, wt);
         if (a <= activeExprAlpha) continue;
         const files = expressionFiles.get(eid);

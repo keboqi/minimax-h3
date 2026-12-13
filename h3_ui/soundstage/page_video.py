@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
+import io
 import json
 from functools import partial
 from pathlib import Path
@@ -18,7 +19,7 @@ import time
 from typing import Callable
 from urllib.parse import quote
 
-from fastapi import Body, FastAPI, Request
+from fastapi import Body, FastAPI, Request, Response
 
 from h3_app.soundstage import effect_enhancement, voice_looks
 from h3_app.soundstage.results import planning_audio, result_settings
@@ -1201,7 +1202,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         return {"video_run": run.public(None)}
 
     @app.get(f"{api}/video/still", include_in_schema=False)
-    def still(name: str, file: str, request: Request):
+    def still(name: str, file: str, request: Request, thumb: bool = False):
         """One of the mix's stills; only images its stills record names."""
         with found():
             owner_of(request)
@@ -1214,9 +1215,19 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         if file not in names:
             raise not_found()
         # Each drawing names its images afresh, so a still never changes under its name.
+        path = visuals.stills_dir(audio, root) / file
+        cache = "private, max-age=31536000, immutable"
+        if thumb and path.is_file():
+            from PIL import Image
+
+            with Image.open(path) as image:
+                image.draft("RGB", (256, 144))
+                image.thumbnail((256, 144), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                image.convert("RGB").save(buf, "JPEG", quality=78)
+            return Response(buf.getvalue(), media_type="image/jpeg", headers={"Cache-Control": cache})
         media = "image/png" if file.endswith(".png") else "image/jpeg"
-        return file_response(visuals.stills_dir(audio, root) / file, media_type=media,
-                             cache="private, max-age=31536000, immutable")
+        return file_response(path, media_type=media, cache=cache)
 
     @app.post(f"{api}/project/video/interrupt", include_in_schema=False)
     @guarded

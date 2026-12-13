@@ -401,6 +401,14 @@ class SoundstagePageVideoTests(unittest.TestCase):
         still = self.client.get(shots[1]["url"])
         self.assertEqual((still.status_code, still.headers["content-type"]), (200, "image/jpeg"))
         self.assertIn("immutable", still.headers["cache-control"])
+        thumb = self.client.get(shots[1]["url"] + "&thumb=true")
+        self.assertEqual(thumb.status_code, 200)
+        self.assertIn("immutable", thumb.headers["cache-control"])
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(thumb.content)) as image:
+            self.assertLessEqual(image.width, 256)
+            self.assertLessEqual(image.height, 144)
         self.assertEqual(self.client.get(f"{API}/video/still", params={**NAME, "file": "../secret.jpg"}).status_code, 404)
 
     def test_completed_images_are_served_while_the_next_shot_is_generating(self):

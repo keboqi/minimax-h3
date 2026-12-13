@@ -26,7 +26,7 @@ export function lineTakes(result) {
   return matches;
 }
 
-export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, named, pick, rows, saveSettings, saveVideo, seek, setMediaMode, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, selectMixTab = null, stageInteraction = null}) {
+export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, named, pick, rows, saveSettings, saveVideo, seek, setMediaMode, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, selectMixTab = null, stageInteraction = null}) {
   const box = $("player");
   const COMPACT_KEY = "h3-soundstage-player-compact";
   const RATES = [1, 1.25, 1.5, 0.85];
@@ -383,6 +383,8 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
     }, `${playbackRate}×`);
     const head = h("div", {class: "player-head"},
       playButton,
+      h("button", {type: "button", class: "btn btn-small", id: "retry-stage-host", hidden: true,
+        onclick: retryHost}, "Retry host"),
       h("div", {class: "player-title"},
         h("strong", {}, result.title || state.project.title || state.project.name),
         h("span", {class: "muted small num", id: "clock"}, `0:00 / ${clock(result.duration)}`),

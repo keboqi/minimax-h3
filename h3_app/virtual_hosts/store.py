@@ -270,7 +270,9 @@ def validate_bcpuppet_bytes(raw: bytes) -> dict[str, Any]:
     return _read_puppet_model(io.BytesIO(raw))
 
 
-def _read_puppet_model(source: Path | io.BytesIO, *, textures: set[str] | None = None) -> dict[str, Any]:
+def _read_puppet_model(
+    source: Path | io.BytesIO, *, textures: set[str] | None = None, core: set[str] | None = None,
+) -> dict[str, Any]:
     try:
         zf = zipfile.ZipFile(source, "r")
     except zipfile.BadZipFile as exc:
@@ -318,6 +320,8 @@ def _read_puppet_model(source: Path | io.BytesIO, *, textures: set[str] | None =
                     raise H3Error(f"Missing texture '{norm}' referenced by model.json.")
                 if textures is not None:
                     textures.add(norm)
+                if core is not None and not layer.get("expression"):
+                    core.add(norm)
         if not has_base:
             raise H3Error("Invalid .bcpuppet file: no base textures.")
         return model
@@ -657,6 +661,29 @@ class PodcastAvatarStore:
                         self._cached_small_texture(aid, zf, name)
         except (OSError, ValueError, KeyError, ImportError, zipfile.BadZipFile):
             return  # A cache failure must not fail an already completed build.
+
+    def preview_textures(
+        self, avatar_id: str, *, expressions: bool,
+    ) -> tuple[str, dict[str, Any], dict[str, bytes]]:
+        """Read a stage's base or expression textures together from one package revision."""
+        pkg = self.resolve_package_path(avatar_id)
+        textures: set[str] = set()
+        core: set[str] = set()
+        images = {}
+        with path_lock(pkg):
+            revision = self.package_revision(pkg)
+            model = _read_puppet_model(pkg, textures=textures, core=core)
+            remaining = MAX_CUSTOM_PUPPET_BYTES
+            with zipfile.ZipFile(pkg) as zf:
+                for name in sorted(textures - core if expressions else core):
+                    if zf.getinfo(name).file_size > MAX_CUSTOM_PUPPET_BYTES:
+                        raise H3Error("Avatar texture too large for preview.")
+                    data = self._cached_small_texture(pkg.stem, zf, name) or zf.read(name)
+                    remaining -= len(data)
+                    if remaining < 0:
+                        raise H3Error("Avatar preview exceeds the package size limit.")
+                    images[name] = data
+        return revision, model, images
 
     def read_texture_bytes(self, avatar_id: str, rel_path: str, *, small: bool = False) -> tuple[bytes, str]:
         clean = str(rel_path or "").strip().replace("\\", "/").lstrip("/")

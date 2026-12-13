@@ -21,7 +21,8 @@ function setup(fetch, fails = () => false, schedule = setTimeout) {
   const canvas = { getContext: () => ctx, offsetParent: {} };
   const window = {};
   vm.runInNewContext(source, {
-    window, fetch, performance, AbortSignal, setTimeout: schedule, clearTimeout,
+    window, fetch, performance, AbortSignal, DOMException, setTimeout: schedule, clearTimeout,
+    createImageBitmap: async blob => ({ url: await blob.text() }),
     document: { createElement: () => canvas },
     requestAnimationFrame: cb => { frame = cb; return 1; },
     Image: class {
@@ -70,6 +71,32 @@ test("fresh pages reuse versioned URLs and catalog changes replace the cached ho
   assert.deepEqual(requests[1], requests[0]);
   await second.preview.setHost({ ...host, asset_rev: "v2" });
   assert.match(second.draw()[0], /face.png\?v=v2$/);
+});
+
+test("Soundstage loads custom host base cuts together and shares deferred expressions with export", async () => {
+  const calls = [];
+  const { api } = setup(async url => {
+    calls.push(url);
+    const form = new FormData();
+    if (!url.includes("expressions=true")) {
+      form.append("@model", JSON.stringify({layers: [
+        {texture: "body.png"}, {texture: "face.png"},
+        {texture: "smile.png", expression: "smile"},
+      ]}));
+    }
+    for (const name of url.includes("expressions=true") ? ["smile.png"] : ["body.png", "face.png"]) {
+      form.append(name, new Blob([name]), "cut");
+    }
+    return new Response(form, {headers: {"X-Avatar-Revision": "abc"}});
+  });
+  const host = await api.loadPuppet("custom-test", "/soundstage/api", true, {assetRev: "abc"});
+  assert.deepEqual([...host.textures.keys()].sort(), ["body.png", "face.png"]);
+  const base = "/soundstage/api/avatars/custom-test";
+  assert.deepEqual(calls, [base + "/preview?v=abc"]);
+  await Promise.all([host.ensureExpressions(), host.ensureExpressions()]);
+  assert.equal(host.textures.get("smile.png").url, "smile.png");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1], base + "/preview?expressions=true&v=abc");
 });
 
 test("a slow previous revision cannot overwrite a rebundled host", async () => {
