@@ -277,11 +277,24 @@ MOUTH_PROMPTS: dict[str, str] = {
 }
 
 EXPRESSION_PROMPTS: dict[str, str] = {
-    "smile": "gentle happy smile with subtly upturned mouth corners, slightly softened happy lower eyelids, and light rosy inner-cheek blush (keep face contour, cheeks outline, and jawline 100% unchanged)",
-    "surprised": "surprised expression with raised eyebrows, slightly widened eyes, and a compact oval surprised mouth (keep face contour and jawline 100% unchanged)",
-    "shy": "shy bashful expression with soft rosy blush on the inner cheeks, slightly softened eyebrows, and a small bashful smile (keep face contour and jawline 100% unchanged)",
-    "angry": "playfully annoyed/angry expression with furrowed angled eyebrows and a small firm frown (keep face contour and jawline 100% unchanged)",
-    "sad": "gentle sad/empathetic expression with slightly upturned inner eyebrows and a soft small downturned mouth (keep face contour and jawline 100% unchanged)",
+    "smile": (
+        "a gentle happy smile with subtly upturned mouth corners in the exact same mouth position, "
+        "slightly softened happy lower eyelids, and relaxed eyebrows"
+    ),
+    "surprised": (
+        "raised arched eyebrows, slightly wider open eyes, "
+        "and a small compact oval surprised mouth in the exact same mouth position"
+    ),
+    "shy": (
+        "slightly softened eyebrows, a small bashful upturned mouth in the exact same mouth position, "
+        "and a tiny faint rosy blush directly under each eye"
+    ),
+    "angry": (
+        "furrowed downward-angled eyebrows and a small firm frowned mouth in the exact same mouth position"
+    ),
+    "sad": (
+        "slightly upturned inner eyebrows and a small gentle downturned mouth in the exact same mouth position"
+    ),
 }
 
 EXPRESSION_PRESETS: dict[str, tuple[str, ...]] = {
@@ -328,8 +341,9 @@ def _mouth_edit_prompt(desc: str) -> str:
 
 def _expression_edit_prompt(desc: str) -> str:
     return (
-        "Edit ONLY the inner facial expression (eyebrows, eyelids/eyes, mouth, and optional subtle inner-cheek blush) inside the attached character image. "
-        "Do NOT alter, move, widen, shrink, puff, or reshape the face contour, cheeks outline, chin, jawline, ears, head size, hair, headwear, neck, clothes, "
-        "lighting, or solid #00B140 green background—every pixel along the head outline, jawline, ears, hair, and clothing must stay 100% pixel-identical. "
-        f"New expression: {desc}. Match the exact drawing style, line weight, and shading of the original."
+        f"Edit ONLY the eyebrows, eyelids, and mouth inside the attached character image to show {desc}. "
+        "Erase and replace only those inner facial strokes in place, keeping the eye centers and mouth center fixed. "
+        "Return the full original canvas at the exact same scale, head pose, and face outline, matching the original drawing style and line weight. "
+        "Copy all pixels outside these edited features unchanged from the original image, "
+        "including the face shape, chin, jawline, nose, skin shading, ears, hair, clothes, and #00B140 background."
     )

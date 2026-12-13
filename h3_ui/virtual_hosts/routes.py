@@ -393,9 +393,12 @@ def install_avatar_routes(
 
     @app.get(f"{api}/avatars/{{avatar_id}}/tex/{{tex_path:path}}", include_in_schema=False)
     @guarded
-    def avatar_texture_route(avatar_id: str, tex_path: str, size: str = "full"):
+    def avatar_texture_route(avatar_id: str, tex_path: str, size: str = "full", v: str = ""):
         data, mime = avatar_store().read_texture_bytes(avatar_id, tex_path, small=size == "small")
-        cache_hdr = "private, no-cache" if str(avatar_id).startswith("custom-") else "public, max-age=86400"
+        if v:
+            cache_hdr = "private, max-age=31536000, immutable"
+        else:
+            cache_hdr = "private, no-cache" if str(avatar_id).startswith("custom-") else "public, max-age=86400"
         return Response(
             content=data,
             media_type=mime,
@@ -420,9 +423,10 @@ def install_avatar_routes(
 
     @app.get(f"{api}/avatars/{{avatar_id}}/layers/{{layer_key}}/image", include_in_schema=False)
     @guarded
-    def avatar_layer_image_route(avatar_id: str, layer_key: str):
+    def avatar_layer_image_route(avatar_id: str, layer_key: str, v: str = ""):
         path = creator.resolve_avatar_source_layer_image(avatar_store(), avatar_id, layer_key)
-        return file_response(path, cache="private, no-cache", media_type="image/png")
+        cache_hdr = "private, max-age=31536000, immutable" if v else "private, no-cache"
+        return file_response(path, cache=cache_hdr, media_type="image/png")
 
     @app.post(f"{api}/avatars/{{avatar_id}}/layers/rebundle", include_in_schema=False)
     @guarded

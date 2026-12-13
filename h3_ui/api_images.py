@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 import gradio as gr
 
-from h3_app.gpt_image import (DEFAULT_GPT_IMAGE_MODEL, GPT_IMAGE_ENDPOINT_CHOICES, GPT_IMAGE_MODELS, GPT_IMAGE_QUALITIES,
+from h3_app.gpt_image import (DEFAULT_GPT_IMAGE_MODELS, GPT_IMAGE_ENDPOINT_CHOICES, GPT_IMAGE_MODELS, GPT_IMAGE_QUALITIES,
                               GPT_IMAGE_QUALITY, GPT_IMAGE_MAX_CONCURRENCY, GPT_IMAGE_RESOLUTION_PRESETS,
                               gpt_image_credentials)
 from h3_app.jobs import JOBS
@@ -30,7 +30,7 @@ class ApiImageWorkspace(NamedTuple):
 
 def build_api_images(ui, runtime, *, library=None):
     specs = {
-        "models": FieldSpec("choices", "Models", [DEFAULT_GPT_IMAGE_MODEL],
+        "models": FieldSpec("choices", "Models", list(DEFAULT_GPT_IMAGE_MODELS),
                             tuple((model, model) for model in GPT_IMAGE_MODELS)),
         "endpoints": FieldSpec("choices", "Endpoints", list(gpt_image_credentials().default_endpoints),
                                GPT_IMAGE_ENDPOINT_CHOICES),

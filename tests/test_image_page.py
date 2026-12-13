@@ -591,7 +591,7 @@ class ImagePageTests(unittest.TestCase):
             state = self.change("engine", engine="gpt_image")
             self.assertTrue(state["available"])
             self.assertFalse(state["failback_available"])
-            self.assertEqual(state["options"]["gpt_image__models"], ["gpt-image-2.5-flare"])
+            self.assertEqual(state["options"]["gpt_image__models"], ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"])
             self.assertEqual(state["options"]["gpt_image__quality"], "low")
             self.assertIn("$0.00444/image", state["gpt_price_hint"])
             quality = self.field(state, "gpt_image__quality")
@@ -611,7 +611,7 @@ class ImagePageTests(unittest.TestCase):
             self.assertNotIn("gpt_image__seed", {row["name"] for row in state["fields"]})
             self.assertIsNone(state["seed"])
             self.assertEqual((state["width"], state["height"]), (1920, 1088))
-            self.assertEqual((state["batch"]["minimum"], state["batch"]["maximum"]), (1, 2))
+            self.assertEqual((state["batch"]["minimum"], state["batch"]["maximum"]), (1, 4))
 
             state = self.change(gpt_image__models=["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"])
             self.assertEqual(state["batch"]["maximum"], 4)
@@ -657,9 +657,9 @@ class ImagePageTests(unittest.TestCase):
             state = self.change(gpt_image__batch_count=12)
             self.assertEqual(state["batch"]["value"], 12)
             restored = self.change("restore")
-            self.assertEqual(restored["options"]["gpt_image__models"], ["gpt-image-2.5-flare"])
-            self.assertEqual(restored["options"]["gpt_image__endpoints"], ["primary"])
-            self.assertEqual((restored["batch"]["maximum"], restored["batch"]["value"]), (2, 2))
+            self.assertEqual(restored["options"]["gpt_image__models"], ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"])
+            self.assertEqual(restored["options"]["gpt_image__endpoints"], ["primary", "failback"])
+            self.assertEqual((restored["batch"]["maximum"], restored["batch"]["value"]), (8, 8))
             state = self.change(
                 gpt_image__models=["gpt-image-2", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare"],
                 gpt_image__endpoints=["primary", "failback"],

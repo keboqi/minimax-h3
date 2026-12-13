@@ -12,7 +12,7 @@ from h3_app.h3_image import (
     H3_IMAGE_16M_PRESETS,
 )
 from h3_app.gpt_image import (
-    DEFAULT_GPT_IMAGE_MODEL, GPT_IMAGE_ENDPOINT_CHOICES, GPT_IMAGE_MAX_CONCURRENCY,
+    DEFAULT_GPT_IMAGE_MODELS, GPT_IMAGE_ENDPOINT_CHOICES, GPT_IMAGE_MAX_CONCURRENCY,
     GPT_IMAGE_MODELS, GPT_IMAGE_OUTPUT_PRICES, GPT_IMAGE_PRICE_SCOPE,
     GPT_IMAGE_QUALITIES, GPT_IMAGE_QUALITY, GPT_IMAGE_RESOLUTION_PRESETS,
     gpt_image_credentials,
@@ -185,7 +185,7 @@ def _build_model_settings(engine_views, h3, labels, hosted_fields):
                     settings.click(None, js=open_engine_js("Video", "MiniMax H3"), **QUIET)
                 elif engine == "gpt_image":
                     gpt_image_models = gr.CheckboxGroup(
-                        list(GPT_IMAGE_MODELS), value=[DEFAULT_GPT_IMAGE_MODEL],
+                        list(GPT_IMAGE_MODELS), value=list(DEFAULT_GPT_IMAGE_MODELS),
                         label="GPT Image models",
                         info="Select one or more models; 2 requests/min per model on each endpoint.",
                     )

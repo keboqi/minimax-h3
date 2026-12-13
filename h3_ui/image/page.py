@@ -21,7 +21,7 @@ from fastapi import Body, FastAPI, Request
 
 from h3_app.h3_image import H3_IMAGE_OFFICIAL, H3_IMAGE_PRUNA
 from h3_app.gpt_image import (
-    DEFAULT_GPT_IMAGE_MODEL, GPT_IMAGE_OUTPUT_PRICES, GPT_IMAGE_PRICE_SCOPE, GPT_IMAGE_QUALITY, gpt_image_credentials,
+    DEFAULT_GPT_IMAGE_MODELS, GPT_IMAGE_OUTPUT_PRICES, GPT_IMAGE_PRICE_SCOPE, GPT_IMAGE_QUALITY, gpt_image_credentials,
     gpt_image_max_concurrency, gpt_image_quality_choices, normalize_gpt_image_endpoints, validate_gpt_image_quality,
 )
 from h3_app.hosted_image import (
@@ -566,7 +566,7 @@ class ImagePageState(OwnerPageState):
             options.get("qwen__turbo_variant", "Off"), options.get("fibo2__model_choice", "Dev"),
             bool(options.get("qwen__batch_edit_inputs")),
             options.get("image__backend", H3_IMAGE_OFFICIAL),
-            gpt_models=options.get("gpt_image__models", (DEFAULT_GPT_IMAGE_MODEL,)),
+            gpt_models=options.get("gpt_image__models", DEFAULT_GPT_IMAGE_MODELS),
             gpt_endpoints=options.get("gpt_image__endpoints"),
             gpt_quality=options.get("gpt_image__quality", GPT_IMAGE_QUALITY),
             gpt_width=options.get("gpt_image__width", 1920),

@@ -15,6 +15,7 @@ GPT_IMAGE_LABEL = "GPT Image"
 GPT_IMAGE_25_MODELS = ("gpt-image-2.5-sunburst", "gpt-image-2.5-flare")
 GPT_IMAGE_MODELS = ("gpt-image-2", *GPT_IMAGE_25_MODELS)
 DEFAULT_GPT_IMAGE_MODEL = "gpt-image-2.5-flare"
+DEFAULT_GPT_IMAGE_MODELS = GPT_IMAGE_25_MODELS
 GPT_IMAGE_QUALITY = "low"
 GPT_IMAGE_QUALITIES = ("low", "medium")
 GPT_IMAGE_SIZES = ((1920, 1088), (1088, 1920))
@@ -148,6 +149,8 @@ class GptImageCredentials:
 
     @property
     def default_endpoints(self) -> tuple[str, ...]:
+        if self.primary_available and self.failback_available:
+            return GPT_IMAGE_ENDPOINTS
         return ("failback",) if self.failback_available and not self.primary_available else ("primary",)
 
     @property

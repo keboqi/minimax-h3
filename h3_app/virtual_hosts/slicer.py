@@ -376,7 +376,15 @@ def slice_and_pack_bcpuppet(
     mouth_m = parts["mouth"]
 
     # Head & anchor geometry (filter stray single-pixel noise so anchors stay tight & accurate!)
-    face_core_m = _largest_component(face_skin_m | eyes_all_m | mouth_m)
+    # Exclude black outlines (`lashes_m`) from the face connected component so black coat/collar/hair
+    # outlines drawn in a partmap can never bridge `face_core_m` down into the torso and ruin `neck_y`.
+    face_core_m = _largest_component(face_skin_m | sclera_m | iris_m | mouth_m)
+    try:
+        from scipy import ndimage
+
+        face_core_m = ndimage.binary_fill_holes(face_core_m)
+    except Exception:
+        pass
     face_pixels = int(np.count_nonzero(face_core_m))
     if np.count_nonzero(face_core_m & parts["face"]) < max(16, cw * ch * 0.0001):
         raise LayerQualityError("No usable face in the segmentation map. Retry Build to replace the partmap.", "partmap")

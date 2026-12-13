@@ -76,7 +76,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
   let loupeBg = "checker"; // "checker" | "dark"
   let layersSelected = new Set();
   let focusedLayerKey = "";
-  let layersRev = 0;
+  let layersDomAvatarId = "";
+  let layerCardNodes = new Map();
+  let layersEmptyNode = null;
   let creatorStep = 1; // 1 | 2
   let showSafeGuides = true;
   let manageOpen = false;
@@ -738,7 +740,6 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         if ($("btn-vh-upgrade") && selectedId === avatarId && layersData?.dirty) {
           $("btn-vh-upgrade").hidden = true;
         }
-        layersRev = Date.now();
         layersSelected.clear();
         focusedLayerKey = keys[0];
         layersTab = "sources";
@@ -764,7 +765,6 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         const res = await req("POST", `/avatars/${encodeURIComponent(avatarId)}/layers/rebundle`, {});
         if (Array.isArray(res.avatars)) catalog = res.avatars;
         if (res.layers) layersData = res.layers;
-        layersRev = Date.now();
         await selectHost(avatarId, { forceReload: true });
         layersTab = "cuts";
         syncLayersUi("Rebundled ✓");
@@ -813,13 +813,64 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       if ($("vh-loupe-key")) $("vh-loupe-key").textContent = info.key || "—";
       if ($("vh-loupe-tex")) $("vh-loupe-tex").textContent = info.tex || "—";
       if (img && info.imageUrl) {
-        img.src = info.imageUrl;
+        if (img.dataset.url !== info.imageUrl) {
+          img.dataset.url = info.imageUrl;
+          img.src = info.imageUrl;
+        }
         img.alt = info.label || "Focused layer";
         img.hidden = false;
         if (empty) empty.hidden = true;
       } else {
-        if (img) img.hidden = true;
+        if (img) {
+          img.hidden = true;
+          delete img.dataset.url;
+        }
         if (empty) empty.hidden = false;
+      }
+    };
+
+    const layerImgUrl = (url, rev) => (url ? (rev ? `${url}?v=${encodeURIComponent(rev)}` : url) : "");
+
+    const resetLayersGridDom = () => {
+      const grid = $("vh-layers-grid");
+      layerCardNodes.clear();
+      layersEmptyNode = null;
+      layersDomAvatarId = "";
+      grid?.replaceChildren();
+    };
+
+    const ensureLayersEmptyNode = (grid) => {
+      if (!layersEmptyNode) {
+        layersEmptyNode = h("div", {
+          class: "small muted",
+          style: "grid-column:1/-1;padding:24px;text-align:center",
+          hidden: true,
+        });
+        grid.appendChild(layersEmptyNode);
+      }
+      return layersEmptyNode;
+    };
+
+    const syncCardThumb = (entry, url, label, missingText) => {
+      if (url) {
+        if (!entry.img) {
+          entry.img = h("img", { alt: label, loading: "lazy" });
+          entry.thumb.replaceChildren(entry.img);
+          entry.missingSpan = null;
+        }
+        if (entry.img.dataset.url !== url) {
+          entry.img.dataset.url = url;
+          entry.img.src = url;
+        }
+        entry.img.alt = label;
+      } else {
+        if (!entry.missingSpan) {
+          entry.missingSpan = h("span", { class: "small muted", text: missingText });
+          entry.thumb.replaceChildren(entry.missingSpan);
+          entry.img = null;
+        } else {
+          entry.missingSpan.textContent = missingText;
+        }
       }
     };
 
@@ -838,24 +889,179 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       const editModelId = $("vh-layers-edit-model")?.value || "ideogram46";
       const canGpu = isModelUsable(editModelId, "edit_models");
       const hasSrc = Boolean(layersData?.has_sources);
-      const vq = layersRev || Date.now();
       $("vh-layers-cat-seg")?.querySelectorAll("button[data-cat]").forEach((b) => {
         b.setAttribute("aria-pressed", String(b.dataset.cat === layersCat));
       });
+      if (!layersData) {
+        updateLoupe(null);
+        return;
+      }
 
+      if (layersDomAvatarId !== layersData.avatar_id) {
+        resetLayersGridDom();
+        layersDomAvatarId = layersData.avatar_id || "";
+      }
+
+      const allCuts = layersData.cuts || [];
+      const allLayers = layersData.layers || [];
+      const activeKeys = new Set();
+
+      for (const cut of allCuts) {
+        const nodeKey = `cuts:${cut.id}`;
+        activeKeys.add(nodeKey);
+        const srcKey = cut.source_key || "";
+        const cutFocusId = srcKey || cut.id || "";
+        const canRegen = Boolean(hasSrc && srcKey);
+        const imgUrl = layerImgUrl(cut.image_url, cut.rev);
+        let entry = layerCardNodes.get(nodeKey);
+        if (!entry) {
+          const titleEl = h("span");
+          const dimsEl = h("span", { class: "small muted mono" });
+          const thumb = h("button", {
+            type: "button",
+            class: "vh-layer-thumb is-checker",
+            onClick: () => {
+              focusedLayerKey = entry.focusId;
+              renderLayersGrid();
+            },
+          });
+          const keyEl = h("span", { class: "small muted mono" });
+          const regenBtn = h("button", {
+            type: "button",
+            class: "btn compact",
+            onClick: safely(() => entry.srcKey && runRegenerateLayers([entry.srcKey])),
+          });
+          const el = h("div", { class: "vh-layer-card" }, [
+            h("div", { class: "vh-layer-head" }, [titleEl, dimsEl]),
+            thumb,
+            h("div", { class: "vh-layer-actions" }, [keyEl, regenBtn]),
+          ]);
+          entry = {
+            kind: "cuts",
+            el,
+            titleEl,
+            dimsEl,
+            thumb,
+            keyEl,
+            regenBtn,
+            img: null,
+            missingSpan: null,
+            focusId: cutFocusId,
+            srcKey,
+          };
+          layerCardNodes.set(nodeKey, entry);
+          grid.appendChild(el);
+        }
+        entry.focusId = cutFocusId;
+        entry.srcKey = srcKey;
+        entry.titleEl.textContent = cut.label;
+        entry.titleEl.title = `${cut.label} (${cut.texture})`;
+        entry.dimsEl.textContent = `${cut.w}×${cut.h}`;
+        entry.thumb.setAttribute("aria-label", `Inspect ${cut.label}`);
+        syncCardThumb(entry, imgUrl, cut.label, "Missing");
+        entry.keyEl.textContent = srcKey || cut.id;
+        entry.keyEl.title = cut.texture || "";
+        entry.regenBtn.hidden = !canRegen;
+        entry.regenBtn.disabled = layersBusy || !canGpu;
+        entry.regenBtn.textContent = `Regen ${srcKey}`;
+        entry.regenBtn.title = `Regenerate raw '${srcKey}' source layer (does not rebundle until you click Rebundle .bcpuppet)`;
+      }
+
+      for (const layer of allLayers) {
+        const nodeKey = `sources:${layer.key}`;
+        activeKeys.add(nodeKey);
+        const isEditable = Boolean(layer.editable);
+        const imgUrl = layer.exists ? layerImgUrl(layer.image_url, layer.rev) : "";
+        let entry = layerCardNodes.get(nodeKey);
+        if (!entry) {
+          const cb = h("input", { type: "checkbox" });
+          cb.addEventListener("change", () => {
+            if (cb.checked) layersSelected.add(entry.layerKey);
+            else layersSelected.delete(entry.layerKey);
+            focusedLayerKey = entry.layerKey;
+            syncLayersUi();
+            renderLayersGrid();
+          });
+          const labelSpan = h("span");
+          const headEl = h("div", { class: "vh-layer-head" }, [
+            isEditable ? h("label", {}, [cb, labelSpan]) : labelSpan,
+          ]);
+          const thumb = h("button", {
+            type: "button",
+            class: "vh-layer-thumb",
+            onClick: () => {
+              focusedLayerKey = entry.layerKey;
+              renderLayersGrid();
+            },
+          });
+          const keyEl = h("span", { class: "small muted mono" });
+          const regenBtn = isEditable
+            ? h("button", {
+                type: "button",
+                class: "btn compact",
+                onClick: safely(() => runRegenerateLayers([entry.layerKey])),
+              })
+            : null;
+          const basePill = isEditable ? null : h("span", { class: "pill quiet-pill", text: "Base" });
+          const el = h("div", {
+            class: `vh-layer-card${!isEditable ? " is-reference" : ""}`,
+          }, [
+            headEl,
+            thumb,
+            h("div", { class: "vh-layer-actions" }, [keyEl, regenBtn || basePill]),
+          ]);
+          entry = {
+            kind: "sources",
+            el,
+            cb: isEditable ? cb : null,
+            labelSpan,
+            thumb,
+            keyEl,
+            regenBtn,
+            img: null,
+            missingSpan: null,
+            layerKey: layer.key,
+          };
+          layerCardNodes.set(nodeKey, entry);
+          grid.appendChild(el);
+        }
+        entry.layerKey = layer.key;
+        entry.labelSpan.textContent = layer.label;
+        entry.labelSpan.title = layer.label;
+        entry.thumb.setAttribute("aria-label", `Inspect ${layer.label}`);
+        syncCardThumb(entry, imgUrl, layer.label, "Not generated yet");
+        entry.keyEl.textContent = layer.key;
+        if (entry.cb) {
+          entry.cb.checked = layersSelected.has(layer.key);
+          entry.cb.disabled = layersBusy || !canGpu;
+        }
+        if (entry.regenBtn) {
+          entry.regenBtn.disabled = layersBusy || !canGpu;
+          entry.regenBtn.textContent = layer.exists ? "Regenerate" : "+ Generate";
+        }
+      }
+
+      for (const [nodeKey, entry] of layerCardNodes.entries()) {
+        if (!activeKeys.has(nodeKey)) {
+          entry.el.remove();
+          layerCardNodes.delete(nodeKey);
+        }
+      }
+
+      const emptyNode = ensureLayersEmptyNode(grid);
       if (layersTab === "cuts") {
-        const cuts = (layersData?.cuts || []).filter((c) => matchesLayerCat(c.source_key || c.id, c.label));
+        const cuts = allCuts.filter((c) => matchesLayerCat(c.source_key || c.id, c.label));
+        const visibleIds = new Set(cuts.map((c) => `cuts:${c.id}`));
         if (!cuts.length) {
+          for (const entry of layerCardNodes.values()) entry.el.hidden = true;
+          emptyNode.textContent = layersCat === "all"
+            ? "No sliced cuts found inside this .bcpuppet package."
+            : "No sliced cuts match this category filter.";
+          emptyNode.hidden = false;
           updateLoupe(null);
-          grid.replaceChildren(h("div", {
-            class: "small muted",
-            style: "grid-column:1/-1;padding:24px;text-align:center",
-            text: layersCat === "all"
-              ? "No sliced cuts found inside this .bcpuppet package."
-              : "No sliced cuts match this category filter.",
-          }));
           return;
         }
+        emptyNode.hidden = true;
         if (!cuts.some((c) => (c.source_key || c.id) === focusedLayerKey)) {
           focusedLayerKey = cuts[0].source_key || cuts[0].id || "";
         }
@@ -865,61 +1071,30 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
           key: activeCut.source_key || activeCut.id,
           dims: `${activeCut.w}×${activeCut.h}`,
           tex: activeCut.texture || activeCut.id,
-          imageUrl: activeCut.image_url ? `${activeCut.image_url}?v=${vq}` : "",
+          imageUrl: layerImgUrl(activeCut.image_url, activeCut.rev),
         });
-        grid.replaceChildren(...cuts.map((cut) => {
-          const srcKey = cut.source_key || "";
-          const cutFocusId = srcKey || cut.id || "";
-          const isFocused = cutFocusId === focusedLayerKey;
-          const canRegen = Boolean(hasSrc && srcKey);
-          return h("div", { class: `vh-layer-card${isFocused ? " is-focused" : ""}` }, [
-            h("div", { class: "vh-layer-head" }, [
-              h("span", { text: cut.label, title: `${cut.label} (${cut.texture})` }),
-              h("span", { class: "small muted mono", text: `${cut.w}×${cut.h}` }),
-            ]),
-            h("button", {
-              type: "button",
-              class: "vh-layer-thumb is-checker",
-              "aria-label": `Inspect ${cut.label}`,
-              onClick: () => {
-                focusedLayerKey = cutFocusId;
-                renderLayersGrid();
-              },
-            }, [
-              cut.image_url
-                ? h("img", { src: `${cut.image_url}?v=${vq}`, alt: cut.label, loading: "lazy" })
-                : h("span", { class: "small muted", text: "Missing" }),
-            ]),
-            h("div", { class: "vh-layer-actions" }, [
-              h("span", { class: "small muted mono", text: srcKey || cut.id, title: cut.texture }),
-              canRegen
-                ? h("button", {
-                    type: "button",
-                    class: "btn compact",
-                    disabled: layersBusy || !canGpu,
-                    text: `Regen ${srcKey}`,
-                    title: `Regenerate raw '${srcKey}' source layer (does not rebundle until you click Rebundle .bcpuppet)`,
-                    onClick: safely(() => runRegenerateLayers([srcKey])),
-                  })
-                : null,
-            ]),
-          ]);
-        }));
+        for (const [nodeKey, entry] of layerCardNodes.entries()) {
+          const visible = visibleIds.has(nodeKey);
+          entry.el.hidden = !visible;
+          if (visible) {
+            entry.el.classList.toggle("is-focused", entry.focusId === focusedLayerKey);
+          }
+        }
         return;
       }
 
-      const layers = (layersData?.layers || []).filter((l) => matchesLayerCat(l.key, l.label));
+      const layers = allLayers.filter((l) => matchesLayerCat(l.key, l.label));
+      const visibleIds = new Set(layers.map((l) => `sources:${l.key}`));
       if (!layers.length) {
+        for (const entry of layerCardNodes.values()) entry.el.hidden = true;
+        emptyNode.textContent = layersCat === "all"
+          ? "No saved source layers found for this virtual host."
+          : "No source layers match this category filter.";
+        emptyNode.hidden = false;
         updateLoupe(null);
-        grid.replaceChildren(h("div", {
-          class: "small muted",
-          style: "grid-column:1/-1;padding:24px;text-align:center",
-          text: layersCat === "all"
-            ? "No saved source layers found for this virtual host."
-            : "No source layers match this category filter.",
-        }));
         return;
       }
+      emptyNode.hidden = true;
       if (!layers.some((l) => l.key === focusedLayerKey)) {
         focusedLayerKey = layers[0].key || "";
       }
@@ -929,61 +1104,16 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         key: activeLayer.key,
         dims: activeLayer.exists ? "Raw source" : "Pending",
         tex: `${activeLayer.key}.png`,
-        imageUrl: activeLayer.exists && activeLayer.image_url ? `${activeLayer.image_url}?v=${vq}` : "",
+        imageUrl: activeLayer.exists ? layerImgUrl(activeLayer.image_url, activeLayer.rev) : "",
       });
-      grid.replaceChildren(...layers.map((layer) => {
-        const isEditable = Boolean(layer.editable);
-        const isSel = isEditable && layersSelected.has(layer.key);
-        const isFocused = layer.key === focusedLayerKey;
-        const cb = isEditable ? h("input", {
-          type: "checkbox",
-          checked: isSel,
-          disabled: layersBusy || !canGpu,
-        }) : null;
-        if (cb) {
-          cb.addEventListener("change", () => {
-            if (cb.checked) layersSelected.add(layer.key);
-            else layersSelected.delete(layer.key);
-            focusedLayerKey = layer.key;
-            syncLayersUi();
-            renderLayersGrid();
-          });
+      for (const [nodeKey, entry] of layerCardNodes.entries()) {
+        const visible = visibleIds.has(nodeKey);
+        entry.el.hidden = !visible;
+        if (visible) {
+          entry.el.classList.toggle("is-focused", entry.layerKey === focusedLayerKey);
+          entry.el.classList.toggle("is-selected", Boolean(entry.cb && layersSelected.has(entry.layerKey)));
         }
-        return h("div", {
-          class: `vh-layer-card${isSel ? " is-selected" : ""}${isFocused ? " is-focused" : ""}${!isEditable ? " is-reference" : ""}`,
-        }, [
-          h("div", { class: "vh-layer-head" }, [
-            isEditable
-              ? h("label", {}, [cb, h("span", { text: layer.label, title: layer.label })])
-              : h("span", { text: layer.label, title: layer.label }),
-          ]),
-          h("button", {
-            type: "button",
-            class: "vh-layer-thumb",
-            "aria-label": `Inspect ${layer.label}`,
-            onClick: () => {
-              focusedLayerKey = layer.key;
-              renderLayersGrid();
-            },
-          }, [
-            layer.exists && layer.image_url
-              ? h("img", { src: `${layer.image_url}?v=${vq}`, alt: layer.label, loading: "lazy" })
-              : h("span", { class: "small muted", text: "Not generated yet" }),
-          ]),
-          h("div", { class: "vh-layer-actions" }, [
-            h("span", { class: "small muted mono", text: layer.key }),
-            isEditable
-              ? h("button", {
-                  type: "button",
-                  class: "btn compact",
-                  disabled: layersBusy || !canGpu,
-                  text: layer.exists ? "Regenerate" : "+ Generate",
-                  onClick: safely(() => runRegenerateLayers([layer.key])),
-                })
-              : h("span", { class: "pill quiet-pill", text: "Base" }),
-          ]),
-        ]);
-      }));
+      }
     };
 
     let layerRequest = 0;
@@ -994,14 +1124,19 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       if ($("vh-layers-host-pill")) $("vh-layers-host-pill").textContent = cur.name;
       if ($("vh-layers-modal")) $("vh-layers-modal").hidden = false;
       layersSelected.clear();
-      layersTab = "cuts";
-      layersRev = Date.now();
+      const sameAvatar = layersDomAvatarId === cur.id && layersData?.avatar_id === cur.id;
       const request = ++layerRequest;
-      layersData = null;
       if ($("vh-layers-note")) $("vh-layers-note").value = "";
-      syncLayersUi("Loading layers…");
-      $("vh-layers-grid")?.replaceChildren();
-      updateLoupe(null);
+      if (!sameAvatar) {
+        layersTab = "cuts";
+        layersData = null;
+        resetLayersGridDom();
+        updateLoupe(null);
+        syncLayersUi("Loading layers…");
+      } else {
+        syncLayersUi();
+        renderLayersGrid();
+      }
       try {
         const data = await req("GET", `/avatars/${encodeURIComponent(cur.id)}/layers`);
         if (request !== layerRequest) return;
@@ -1011,7 +1146,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         syncLayersUi(err.message || "Failed to load layers");
         throw err;
       }
-      layersTab = layersData.dirty ? "sources" : "cuts";
+      if (!sameAvatar || layersData.dirty) {
+        layersTab = layersData.dirty ? "sources" : "cuts";
+      }
       syncLayersUi(layersData.dirty ? "Review edits, then rebundle to apply them." : "");
       renderLayersGrid();
     });

@@ -28,7 +28,7 @@ from h3_app.generation.requests import (
     MossImageRequest,
     QwenImage21Request,
 )
-from h3_app.gpt_image import DEFAULT_GPT_IMAGE_MODEL, GPT_IMAGE_QUALITY, gpt_image_credentials
+from h3_app.gpt_image import DEFAULT_GPT_IMAGE_MODELS, GPT_IMAGE_QUALITY, gpt_image_credentials
 from h3_app.hosted_image import HOSTED_IMAGE_PROVIDERS, MAI_IMAGE, NANO_BANANA, hosted_image_endpoint
 from h3_models import QWEN_IMAGE21_MODEL_CHOICES, QWEN_IMAGE21_TEXT_ENCODER_CHOICES
 
@@ -117,7 +117,7 @@ def image_model_available(model_key: str, *, gpu_available: bool) -> bool:
     if spec.get("requires_gpu", True):
         return bool(gpu_available)
     if model_key == "gpt_image":
-        return bool(gpt_image_credentials().endpoints())
+        return bool(gpt_image_credentials().available)
     if model_key in (NANO_BANANA, MAI_IMAGE):
         return hosted_image_endpoint(model_key) is not None
     return False
@@ -212,9 +212,11 @@ def _run_cloud_image_model(
                         canvas.save(tmp_padded, "PNG")
                         refs = (str(tmp_padded),)
                         crop_box = (ox, oy, ox + bw, oy + bh)
+            creds = gpt_image_credentials()
             req = GptImageRequest(
                 prompt=prompt,
-                models=(DEFAULT_GPT_IMAGE_MODEL,),
+                models=DEFAULT_GPT_IMAGE_MODELS,
+                endpoints=creds.default_endpoints,
                 quality=GPT_IMAGE_QUALITY,
                 width=gpt_w,
                 height=gpt_h,

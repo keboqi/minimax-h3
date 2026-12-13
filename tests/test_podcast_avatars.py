@@ -632,7 +632,7 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
             yield GenerationUpdate([str(paths["lids"])], "done")
         elif "Edit ONLY the mouth" in req.prompt:
             yield GenerationUpdate([str(paths["mouth_open"])], "done")
-        elif "Edit ONLY the inner facial expression" in req.prompt:
+        elif "Edit ONLY the eyebrows, eyelids, and mouth" in req.prompt:
             yield GenerationUpdate([str(paths["smile"])], "done")
         else:
             # Base portrait in I2I mode MUST use QWEN_EDIT_SIZE_MANUAL to respect target 1024x1536 aspect ratio!
@@ -1252,7 +1252,7 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
             yield GenerationUpdate([str(paths["lids"])], "done")
         elif "Edit ONLY the mouth" in req.prompt:
             yield GenerationUpdate([str(paths["mouth_open"])], "done")
-        elif "Edit ONLY the inner facial expression" in req.prompt:
+        elif "Edit ONLY the eyebrows, eyelids, and mouth" in req.prompt:
             yield GenerationUpdate([str(paths["smile"])], "done")
         else:
             yield GenerationUpdate([str(paths["base"])], "done")
@@ -1338,14 +1338,24 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
     assert len(layers_payload["cuts"]) >= 5
     assert all(c.get("image_url") and c.get("source_key") for c in layers_payload["cuts"])
     by_key = {item["key"]: item for item in layers_payload["layers"]}
-    assert by_key["base"]["editable"] is False and by_key["base"]["exists"] is True
-    assert by_key["mouth_open"]["editable"] is True and by_key["mouth_open"]["exists"] is True
-    assert by_key["expr_shy"]["editable"] is True and by_key["expr_shy"]["exists"] is False
+    assert by_key["base"]["editable"] is False and by_key["base"]["exists"] is True and by_key["base"]["rev"]
+    assert by_key["mouth_open"]["editable"] is True and by_key["mouth_open"]["exists"] is True and by_key["mouth_open"]["rev"]
+    assert by_key["expr_shy"]["editable"] is True and by_key["expr_shy"]["exists"] is False and by_key["expr_shy"]["rev"] == ""
+    assert all(c.get("rev") for c in layers_payload["cuts"])
 
     img_resp = client.get(f"/avatar/api/avatars/{aid}/layers/mouth_open/image")
     assert img_resp.status_code == 200
     assert img_resp.headers["content-type"] == "image/png"
     assert "no-cache" in img_resp.headers.get("cache-control", "")
+
+    cached_img_resp = client.get(f"/avatar/api/avatars/{aid}/layers/mouth_open/image?v={by_key['mouth_open']['rev']}")
+    assert cached_img_resp.status_code == 200
+    assert "immutable" in cached_img_resp.headers.get("cache-control", "")
+
+    first_cut = layers_payload["cuts"][0]
+    cached_cut_resp = client.get(f"{first_cut['image_url']}?v={first_cut['rev']}")
+    assert cached_cut_resp.status_code == 200
+    assert "immutable" in cached_cut_resp.headers.get("cache-control", "")
 
     # 3. Regenerate ONLY mouth_open + generate expr_shy (deferred rebundle: does NOT repack .bcpuppet yet!)
     recorded_prompts.clear()
@@ -1498,7 +1508,7 @@ def test_cloud_models_gpt_image_nano_banana_and_mai_image_work_on_cpu(tmp_path: 
             out = paths["lids"]
         elif "Edit ONLY the mouth" in prompt:
             out = paths["mouth_open"]
-        elif "Edit ONLY the inner facial expression" in prompt:
+        elif "Edit ONLY the eyebrows, eyelids, and mouth" in prompt:
             out = paths["smile"]
         else:
             out = paths["base"]
@@ -1726,4 +1736,36 @@ def test_aspect_9_16_and_model_defaults():
     # Native style aspect is preserved when custom_aspect is omitted
     _, flat_native = creator.resolve_avatar_style("flat")
     assert (flat_native["width"], flat_native["height"]) == (1024, 1024)
+
+
+def test_slicer_ignores_black_coat_outlines_in_partmap(tmp_path: Path):
+    """Black ink outlines drawn on the grey clothes in partmap.png must not drag face_core_m into the torso."""
+    from PIL import Image, ImageDraw
+    from h3_app.virtual_hosts.slicer import slice_and_pack_bcpuppet
+    from h3_app.virtual_hosts.store import validate_bcpuppet_bytes
+
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    # Draw black (#000000) outlines from the chin down through the neck and around the grey coat
+    with Image.open(paths["partmap"]) as pm_im:
+        pm = pm_im.convert("RGB")
+        draw = ImageDraw.Draw(pm)
+        draw.line([(128, 170), (128, 370)], fill=(0, 0, 0), width=4)
+        draw.rectangle([60, 210, 196, 370], outline=(0, 0, 0), width=4)
+        pm.save(paths["partmap"], "PNG")
+
+    puppet_bytes, _thumb = slice_and_pack_bcpuppet(
+        name="Coat Outline Host",
+        style="anime",
+        base_path=paths["base"],
+        partmap_path=paths["partmap"],
+        bald_path=paths["bald"],
+        lids_path=paths["lids"],
+        mouth_paths={"open": paths["mouth_open"]},
+        expression_paths={"smile": paths["smile"]},
+    )
+    model = validate_bcpuppet_bytes(puppet_bytes)
+    layers = {layer["id"]: layer for layer in model["layers"]}
+    assert layers["body"]["h"] >= 140
+    assert layers["face"]["y"] + layers["face"]["h"] < 260
+
 

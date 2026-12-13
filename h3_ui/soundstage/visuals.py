@@ -262,12 +262,12 @@ def _parallel_images(tasks, captured, engine="gpt_image"):
     from contextvars import copy_context
     from queue import Queue, Empty
     from threading import Event
-    from h3_app.gpt_image import (DEFAULT_GPT_IMAGE_MODEL, gpt_image_credentials,
+    from h3_app.gpt_image import (DEFAULT_GPT_IMAGE_MODELS, gpt_image_credentials,
                                   gpt_image_max_concurrency, normalize_gpt_image_models)
     from h3_app.jobs import check_cancelled
 
     if engine == "gpt_image":
-        models = normalize_gpt_image_models(captured.get("gpt_image__models") or (DEFAULT_GPT_IMAGE_MODEL,))
+        models = normalize_gpt_image_models(captured.get("gpt_image__models") or DEFAULT_GPT_IMAGE_MODELS)
         endpoints = captured.get("gpt_image__endpoints")
         if endpoints is None:
             endpoints = bool(captured.get("gpt_image__use_failback"))

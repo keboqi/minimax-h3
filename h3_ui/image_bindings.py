@@ -8,7 +8,7 @@ from h3_app.capabilities import engines_for_task
 from h3_app.catalog import QWEN_EDIT_SIZE_MANUAL
 from h3_app.errors import H3Error
 from h3_app.gpt_image import (
-    DEFAULT_GPT_IMAGE_MODEL, GPT_IMAGE_QUALITY, GPT_IMAGE_RESOLUTION_PRESETS,
+    DEFAULT_GPT_IMAGE_MODELS, GPT_IMAGE_QUALITY, GPT_IMAGE_RESOLUTION_PRESETS,
     gpt_image_credentials, gpt_image_max_concurrency, gpt_image_quality_choices, normalize_gpt_image_models,
 )
 from h3_app.h3_image import H3_IMAGE_OFFICIAL
@@ -133,9 +133,9 @@ def bind_image_workspace(view, app_views, engine_views, handlers, h3, deps, demo
 
     def gpt_batch_limit(models, endpoints, count):
         try:
-            normalized = normalize_gpt_image_models(models or (DEFAULT_GPT_IMAGE_MODEL,))
+            normalized = normalize_gpt_image_models(models or DEFAULT_GPT_IMAGE_MODELS)
         except H3Error:
-            normalized = (DEFAULT_GPT_IMAGE_MODEL,)
+            normalized = DEFAULT_GPT_IMAGE_MODELS
         creds = gpt_image_credentials()
         limit = gpt_image_max_concurrency(normalized, endpoints or creds.default_endpoints, credentials=creds)
         current = int(count) if isinstance(count, (int, float)) and not isinstance(count, bool) else 1

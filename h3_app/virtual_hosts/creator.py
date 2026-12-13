@@ -487,6 +487,17 @@ def _cut_source_key(layer_id: str, role: str, tex_path: str, expr_id: str = "") 
     return "partmap"
 
 
+def _file_rev(path: Path | None) -> str:
+    """Stable cache-busting token derived from file mtime and size."""
+    if path is None:
+        return ""
+    try:
+        st = path.stat()
+        return f"{st.st_mtime_ns:x}-{st.st_size:x}"
+    except OSError:
+        return ""
+
+
 def _list_bundled_cuts(
     avatar_store: podcast_avatars.PodcastAvatarStore,
     avatar_id: str,
@@ -496,6 +507,10 @@ def _list_bundled_cuts(
         model = avatar_store.read_model_json(avatar_id)
     except Exception:
         return []
+    try:
+        pkg_rev = _file_rev(avatar_store.resolve_package_path(avatar_id))
+    except Exception:
+        pkg_rev = ""
     cuts: list[dict[str, Any]] = []
     seen_tex: set[str] = set()
     for layer in model.get("layers") or []:
@@ -522,6 +537,7 @@ def _list_bundled_cuts(
                     "w": w,
                     "h": h,
                     "source_key": _cut_source_key(lid, role, ftex, expr_id),
+                    "rev": pkg_rev,
                 })
         else:
             tex = str(layer.get("texture") or "")
@@ -536,6 +552,7 @@ def _list_bundled_cuts(
                     "w": w,
                     "h": h,
                     "source_key": _cut_source_key(lid, role, tex, expr_id),
+                    "rev": pkg_rev,
                 })
         talk_tex = str(layer.get("talk") or "")
         if talk_tex and talk_tex not in seen_tex:
@@ -548,6 +565,7 @@ def _list_bundled_cuts(
                 "w": w,
                 "h": h,
                 "source_key": _cut_source_key(lid, role, talk_tex, expr_id),
+                "rev": pkg_rev,
             })
     return cuts
 
@@ -623,17 +641,20 @@ def list_avatar_source_layers(
             "filename": "base.png",
             "exists": True,
             "editable": False,
+            "rev": _file_rev(base_png),
         }
     ]
     for key, spec in _editable_layer_specs().items():
         fpath = sdir / spec["filename"]
+        exists = fpath.is_file()
         layers_out.append({
             "key": key,
             "label": spec["label"],
             "group": spec["group"],
             "filename": spec["filename"],
-            "exists": fpath.is_file(),
+            "exists": exists,
             "editable": True,
+            "rev": _file_rev(fpath) if exists else "",
         })
     return {
         "avatar_id": entry["id"],

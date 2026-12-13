@@ -12,7 +12,7 @@ from h3_app.generation.requests import H3Request
 from h3_models import qwen_image21_reference_limit
 from h3_app.h3_image import H3_IMAGE_OFFICIAL, H3_IMAGE_PRUNA, H3_IMAGE_EDIT_SIZE_MAX, H3_IMAGE_MAX_REFERENCES, official_edit_dimensions
 from h3_app.gpt_image import (
-    DEFAULT_GPT_IMAGE_MODEL, GPT_IMAGE_MAX_REFERENCES, GPT_IMAGE_QUALITY, GPT_IMAGE_SIZES,
+    DEFAULT_GPT_IMAGE_MODELS, GPT_IMAGE_MAX_REFERENCES, GPT_IMAGE_QUALITY, GPT_IMAGE_SIZES,
     normalize_gpt_image_endpoints, normalize_gpt_image_models, validate_gpt_image_settings,
 )
 from h3_app.hosted_image import (
@@ -96,7 +96,7 @@ def reference_tag(engine, index, count, separate=False):
 
 
 def draft_issue(engine, mode, prompt, references, variant="Off", fibo_model="Dev", separate=False, h3_backend=H3_IMAGE_OFFICIAL,
-                *, gpt_models=(DEFAULT_GPT_IMAGE_MODEL,), gpt_use_failback=False, gpt_quality=GPT_IMAGE_QUALITY,
+                *, gpt_models=DEFAULT_GPT_IMAGE_MODELS, gpt_use_failback=False, gpt_quality=GPT_IMAGE_QUALITY,
                 gpt_width=1920, gpt_height=1088, gpt_batch_count=1, gpt_endpoints=None, hosted_options=None):
     if engine not in IMAGE_MODELS:
         return "Choose an image model."
@@ -334,7 +334,7 @@ class ImageGenerationController:
             engine, mode, prompt, references, variant=options.get("turbo_variant", "Off"),
             fibo_model=options.get("model_choice", "Dev"),
             separate=options.get("batch_edit_inputs", False), h3_backend=backend,
-            gpt_models=captured.get("gpt_image__models", (DEFAULT_GPT_IMAGE_MODEL,)),
+            gpt_models=captured.get("gpt_image__models", DEFAULT_GPT_IMAGE_MODELS),
             gpt_use_failback=bool(captured.get("gpt_image__use_failback", False)),
             gpt_endpoints=captured.get("gpt_image__endpoints"),
             gpt_quality=captured.get("gpt_image__quality", GPT_IMAGE_QUALITY),
@@ -365,7 +365,7 @@ class ImageGenerationController:
             )
             request = GptImageRequest(
                 prompt=prompt,
-                models=normalize_gpt_image_models(captured.get("gpt_image__models", (DEFAULT_GPT_IMAGE_MODEL,))),
+                models=normalize_gpt_image_models(captured.get("gpt_image__models", DEFAULT_GPT_IMAGE_MODELS)),
                 use_failback=bool(captured.get("gpt_image__use_failback", False)),
                 endpoints=normalize_gpt_image_endpoints(endpoints) if endpoints is not None else None,
                 quality=str(captured.get("gpt_image__quality", GPT_IMAGE_QUALITY)),
