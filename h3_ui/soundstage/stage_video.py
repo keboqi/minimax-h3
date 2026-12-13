@@ -8,11 +8,11 @@ text, so captions light word by word along with the list.
 
 from __future__ import annotations
 
-import glob
 from html import escape
 import re
 from pathlib import Path
 
+from h3_app.soundstage.results import latest_illustrated_video as latest_export  # noqa: F401
 from h3_ui.dubbing.player import file_url
 from h3_ui.player_fullscreen import BIND_FULLSCREEN_JS, FULLSCREEN_BUTTON
 
@@ -23,15 +23,6 @@ ILLUSTRATED_FAMILY = "Sound Stage illustrated video"
 PAUSE_JS = ("(mode) => {{ document.querySelectorAll('{scope} :is(audio, video)')"
             ".forEach((media) => media.pause()); return mode; }}")
 
-
-def latest_export(audio, *, matches=None):
-    """The newest illustrated video made from this mix, if any."""
-    audio = Path(audio)
-    videos = [path for path in audio.parent.glob(f"{glob.escape(audio.stem)}_illustrated_*.mp4") if path.is_file()]
-    if matches is None:
-        return max(videos, key=lambda path: path.stat().st_mtime, default=None)
-    return next((path for path in sorted(videos, key=lambda path: path.stat().st_mtime, reverse=True)
-                 if matches(path)), None)
 
 STAGE_VIDEO_JS = BIND_FULLSCREEN_JS + """
 // Gradio patches a new value into the existing DOM, so each new video rebinds through its revision.

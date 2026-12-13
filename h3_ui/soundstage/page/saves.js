@@ -32,6 +32,7 @@ export function createSaves({send, changed = () => {}, saved = () => {}, failed 
     const group = project(name);
     for (const item of group.channels.values()) { clearTimeout(item.timer); item.timer = null; }
     if (group.running) return group.running;
+    if (status(name) === "saved") return Promise.resolve();
     // Defer execution so running is installed before callbacks or immediate failures.
     group.running = Promise.resolve().then(async () => {
       while (true) {

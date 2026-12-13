@@ -17,7 +17,7 @@ from threading import RLock
 from types import SimpleNamespace
 from typing import Any, Callable
 
-from fastapi import Body, FastAPI, File, Form, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 
 from h3_app.audio import background_music as bgm_store
@@ -38,7 +38,11 @@ from h3_app.audio.breeze_script import (
     resolve_translate_model,
 )
 from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3
-from h3_app.soundstage.results import clips_dir, planning_audio, result_settings
+from h3_app.soundstage.music_state import (
+    MUSIC_FIELD, applied_music, desired_music, music_clip, music_mix_id, music_model,
+    music_settings, music_track, needs_music_clip, remember_applied_music,
+)
+from h3_app.soundstage.results import clips_dir, planning_audio, result_settings, take_keys
 from h3_app.errors import H3Error
 from h3_app.generation import ace_music_flash as ace_music_flash_generation
 from h3_app.generation.requests import AceMusicFlashRequest
@@ -55,9 +59,7 @@ from .page_cast import boot_payload as cast_boot_payload, cast_settings, install
 from .page_common import PageRun, apply_fields, file_response, found, not_found, run_job, speech_value, timeline_payload, value
 from .page_script import boot_payload, install_script_routes, rewrite_project, script_payload
 from .page_library import install_library_routes
-from .page_music import (MUSIC_FIELD, applied_music, attach_music_clip, desired_music, generate_track, mixed_audio,
-                         music_clip, music_mix_id, music_model, music_settings, music_track, needs_music_clip,
-                         publish_mix, remember_applied_music)
+from .page_music import attach_music_clip, generate_track, mixed_audio, publish_mix
 from .page_store import editing, project_lock
 from .page_video import boot_payload as video_boot_payload, install_video_routes, video_payload
 from .result_view import clean_line
@@ -333,10 +335,12 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     def payload(owner, name):
         data, result = project(name)
         mix_settings = result_settings(result) if result else None
-        return {**project_payload(name, data, result, clips, runtime_config, mix_settings=mix_settings),
+        snapshot = project_payload(name, data, result, clips, runtime_config, mix_settings=mix_settings)
+        return {**snapshot,
                 "run": run_payload(owner, name),
                 "cast_run": latest(cast_jobs.runs if cast_jobs is not None else None, owner, name),
-                "video": video_payload(name, data, result, video_export, store=store, result_snapshot=mix_settings)
+                "video": video_payload(name, data, result, video_export, store=store, result_snapshot=mix_settings,
+                                       timeline=snapshot["result"])
                 if video_export else None,
                 "video_run": latest(video_runs, owner, name)}
 
@@ -623,12 +627,16 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 data, result = project(name)
                 if result:
                     soundtrack = applied_music(data)
+                    version = _mix_version(result, music_mix_id(soundtrack))
+                    exporting = request.query_params.get("export") == "1"
+                    if exporting and request.query_params.get("v") != version:
+                        raise HTTPException(409, "The mix changed. Refresh before exporting.")
                     try:
                         path = mixed_audio(result, soundtrack, clips)
-                        version = _mix_version(result, music_mix_id(soundtrack))
                     except H3Error:
-                        if music_clip(clips, soundtrack) is None:
+                        if music_clip(clips, soundtrack) is None and not exporting:
                             path = Path(result)
+                            version = ""
                         else:
                             raise
                 else:
@@ -673,8 +681,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         with found():
             owner_of(request)
             data, result = project(name)
-        keys = {chunk.get("take") for chunk in result_settings(result).get("chunks") or []} if result else set()
-        if not key.isalnum() or key not in keys:
+        if not key.isalnum() or key not in take_keys(result_settings(result)):
             raise not_found()
         version = _mix_version(result, music_mix_id(applied_music(data)))
         return file_response(Path(takes_dir()) / f"{key}.wav", media_type="audio/wav",
@@ -1075,8 +1082,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
             raise H3Error("Open Soundstage in Studio to speak on the GPU.")
         _, result = project(name)
         if action == REGENERATE:
-            keys = {take["key"] for take in (result_payload(result) or {}).get("takes", [])}
-            if body.get("line") not in keys:
+            if body.get("line") not in take_keys(result_settings(result)):
                 raise H3Error("Choose a line of this mix first.")
         elif action == REMIX and result is None:
             raise H3Error("Speak the project once before remixing it.")
@@ -1380,13 +1386,12 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         data, result = project(name)
         if not result:
             return not_found("Speak the project first.")
-        mix_settings = result_settings(result)
-        mix = result_payload(result, mix_settings)
+        lines = timeline_payload(result_settings(result))["lines"]
         soundtrack = applied_music(data)
         audio_path = mixed_audio(result, soundtrack, clips)
         tracks = virtual_host_store.build_soundstage_avatar_tracks(
             Path(audio_path),
-            (mix or {}).get("lines") or (),
+            lines,
         )
         version = _mix_version(result, music_mix_id(soundtrack))
         return JSONResponse(

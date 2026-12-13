@@ -210,15 +210,23 @@ export function startWorkspace() {
   function saveVideo(body, {later = false} = {}) {
     saves.queue(state.project.name, "video", body, later ? 700 : 0);
   }
-  const flushVideo = () => flushEdits();
   let planEdits = Promise.resolve();
+
+  async function flushStage() {
+    const owner = scope();
+    let edits;
+    do {
+      edits = planEdits;
+      await edits;
+      await flushEdits();
+      if (owner !== scope()) throw new StaleResponse("The project changed while saving.");
+    } while (edits !== planEdits);
+  }
 
   async function videoCall(path, body) {
     const owner = scope();
     try {
-      await planEdits;
-      await flushVideo();
-      if (owner !== scope()) return null;
+      await flushStage();
       const data = await api(named(path), {method: "POST", body: body ?? {}});
       if (owner !== scope()) return null;
       if (data.video_run) state.videoRun = data.video_run;
@@ -255,7 +263,7 @@ export function startWorkspace() {
     const pending = planEdits.then(async () => {
       let saved = false;
       try {
-        await flushVideo();
+        await flushEdits();
         const data = await api(url, {method: "PATCH", body, unscoped: true});
         if (owner === scope() && data.video) {
           state.project.video = data.video;
@@ -308,7 +316,7 @@ export function startWorkspace() {
   /** Copy the full planner prompt; true once it's on the clipboard. */
   async function copyPlannerPrompt() {
     try {
-      await flushVideo();
+      await flushEdits();
       const {prompt} = await api(named("/project/video/prompt"), {method: "POST"});
       await copyText(prompt);
       toast("Planner prompt copied. Paste it into any chat model.");
@@ -413,21 +421,34 @@ export function startWorkspace() {
         aligning ? "Aligning…" : timed ? "Repair word timing" : "Time every word"));
   }
 
-  async function repairWords() {
-    if (isRunning()) return;
+  // Guard the save and POST as well as the running job against double clicks.
+  let startingRun = null;
+  async function startRun(path, makeBody, render) {
+    const owner = scope();
+    if (startingRun === owner || isRunning()) return;
+    startingRun = owner;
     try {
-      const data = await api(named("/words"), {method: "POST"});
-      state.run = data.run;
-      renderActions();
-      renderWordRepair();
+      await flushStage();
+      if (owner !== scope() || isRunning()) return;
+      const body = makeBody();
+      if (!body) return;
+      const {run} = await api(named(path), {method: "POST", body});
+      if (owner !== scope()) return;
+      state.run = run;
+      if (run?.auto) autoRevision = run.revision ?? 0;
       poll();
+      renderActions();
+      render();
     } catch (error) {
-      toast(error.message);
+      if (owner === scope()) toast(error.message);
+    } finally {
+      if (startingRun === owner) startingRun = null;
     }
   }
 
-  // -- Voice library ---------------------------------------------------------
-  // -- Auto ------------------------------------------------------------------
+  const repairWords = () => startRun("/words", () => ({}), renderWordRepair);
+  const speak = (action, line) => startRun("/speak", () => ({action, line, writer: writerService()}), renderInspector);
+
   const AUTO_STAGES = {script: "Script", cast: "Voices and sounds", music: "Background music", speak: "Speaking", plan: "Planning shots", illustrate: "Illustrating"};
   function autoRunning() { return Boolean(state.run?.active && state.run.auto); }
 
@@ -445,9 +466,8 @@ export function startWorkspace() {
 
   async function startAuto() {
     $("auto-menu").open = false;
-    if (isRunning() || castRunning()) return;
-    try {
-      await flushEdits();
+    return startRun("/auto", () => {
+      if (castRunning()) return;
       const text = state.project?.script?.text || "";
       const hasNamedLines = text.split("\n").some((line) => NAME.test(line));
       if (!state.project?.script?.prepared && !state.project?.result && hasNamedLines) {
@@ -455,33 +475,19 @@ export function startWorkspace() {
           return;
         }
       }
-      const data = await api(named("/auto"), {method: "POST", body: {writer: writerService()}});
-      state.run = data.run;
-      autoRevision = data.run?.revision ?? 0;
-      renderAuto();
-      renderActions();
-      poll();
-    } catch (error) {
-      toast(error.message);
-    }
+      return {writer: writerService()};
+    }, renderAuto);
   }
 
   function isRunning() { return Boolean(state.run?.active); }
   let autoRevision = 0;
 
-  async function generateBackgroundMusic() {
-    if (isRunning() || videoRunning() || !state.boot.gpu) return;
-    try {
-      await flushEdits();
+  function generateBackgroundMusic() {
+    return startRun("/project/music", () => {
+      if (videoRunning() || !state.boot.gpu) return;
       const model = $("music-model")?.value || state.project?.music_model || "music";
-      const data = await api(named("/project/music"), {method: "POST", body: {writer: writerService(), model}});
-      state.run = data.run;
-      renderBackgroundMusic();
-      renderActions();
-      poll();
-    } catch (error) {
-      toast(error.message);
-    }
+      return {writer: writerService(), model};
+    }, renderBackgroundMusic);
   }
 
   async function uploadBackgroundMusic(file) {
@@ -804,7 +810,8 @@ export function startWorkspace() {
   }
 
   let lastActive = -1;
-  let lastLit = new Set();
+  let lastLit, lastLanes, lastCompact, lastRow;
+  let playingRows = [];
   function syncMiniPlayer() {
     const pill = $("mini-player");
     if (!pill) return;
@@ -820,6 +827,14 @@ export function startWorkspace() {
     }
     const clk = $("mini-clock");
     if (clk) clk.textContent = playback.status() || `${clock(mix.currentTime || 0)} / ${clock(result.duration || mix.duration || 0)}`;
+  }
+
+  function highlightWords(row, time) {
+    for (const word of row.querySelectorAll(".word")) {
+      const start = Number(word.dataset.start), end = Number(word.dataset.end);
+      word.classList.toggle("spoken", start <= time);
+      word.classList.toggle("current", start <= time && time < end + 0.08);
+    }
   }
 
   function sync() {
@@ -877,32 +892,35 @@ export function startWorkspace() {
     }
     // Overlapping speech lights together; during a gap the last line started stays lit.
     const {lit, active} = activeSpeech(result.lines, time);
-    for (const clip of document.querySelectorAll("#lanes .clip[data-line], #compact-lanes .clip[data-line]")) {
-      clip.classList.toggle("active", lit.has(Number(clip.dataset.line)));
+    const lanes = $("lanes"), compact = $("compact-lanes");
+    if (lit !== lastLit || lanes !== lastLanes || compact !== lastCompact) {
+      for (const clip of document.querySelectorAll("#lanes .clip[data-line], #compact-lanes .clip[data-line]")) {
+        clip.classList.toggle("active", lit.has(Number(clip.dataset.line)));
+      }
+      lastLanes = lanes;
+      lastCompact = compact;
     }
     if (state.screen === "mix") {
       const list = $("lines");
-      for (const button of list.querySelectorAll(".line")) {
-        const index = Number(button.dataset.line);
-        const line = result.lines[index];
-        if (!line) continue;
-        const isLit = lit.has(index);
-        const wasLit = lastLit.has(index);
-        button.classList.toggle("playing", isLit);
-        button.classList.toggle("past", line.end <= time && !isLit);
-        if (isLit || wasLit) {
-          for (const word of button.querySelectorAll(".word")) {
-            const start = Number(word.dataset.start), end = Number(word.dataset.end);
-            word.classList.toggle("spoken", isLit && start <= time);
-            word.classList.toggle("current", isLit && start <= time && time < end + 0.08);
-          }
+      if (lit !== lastLit || lastRow !== list.firstChild) {
+        for (const row of playingRows) highlightWords(row, -Infinity);
+        playingRows = [];
+        lastRow = list.firstChild;
+        for (const button of list.querySelectorAll(".line")) {
+          const index = Number(button.dataset.line);
+          const isLit = lit.has(index);
+          button.classList.toggle("playing", isLit);
+          button.classList.toggle("past", result.lines[index]?.end <= time && !isLit);
+          if (isLit) playingRows.push(button);
         }
       }
+      for (const row of playingRows) highlightWords(row, time);
       if (active >= 0 && active !== lastActive && !mix.paused && $("follow").checked) {
         const row = list.querySelector(`.line[data-line="${active}"]`);
         if (row) list.scrollTo({top: row.offsetTop - list.offsetTop - (list.clientHeight - row.offsetHeight) / 2, behavior: "smooth"});
       }
     }
+    if (state.screen !== "mix") lastRow = undefined;
     lastLit = lit;
     lastActive = state.screen === "mix" ? active : -1;
     paintStills(time);
@@ -915,13 +933,7 @@ export function startWorkspace() {
         caption.dataset.line = String(active);
         caption.replaceChildren(h("strong", {}, `${line.speaker}: `), ...wordNodes(line));
       }
-      if (show) {
-        for (const word of caption.querySelectorAll(".word")) {
-          const start = Number(word.dataset.start), end = Number(word.dataset.end);
-          word.classList.toggle("spoken", start <= time);
-          word.classList.toggle("current", start <= time && time < end + 0.08);
-        }
-      }
+      if (show) highlightWords(caption, time);
     }
     const progress = state.screen === "mix" ? $("take-progress") : null;
     if (progress) {
@@ -970,6 +982,10 @@ export function startWorkspace() {
   let loadedMixVersion;
   function loadMixAudio(name, result) {
     loadedMixVersion = result?.version;
+    lastLit = lastLanes = lastCompact = lastRow = undefined;
+    playingRows = [];
+    const caption = $("video-caption");
+    if (caption) delete caption.dataset.line;
     dialogueStage.clearTracks();
     playback.pause();
     if (mix !== mixAudio) mixAudio.pause();
@@ -987,7 +1003,7 @@ export function startWorkspace() {
     lastActive = -1;
   }
 
-  async function loadProject(name, {keepPick = false, background = false} = {}) {
+  async function loadProject(name, {keepPick = false, background = false, snapshot = null} = {}) {
     if (background && openingProject !== null) return;
     const load = ++projectLoad;
     if (!background) {
@@ -995,7 +1011,7 @@ export function startWorkspace() {
       renderProjectSelection();
     }
     try {
-      await readProject(name, load, keepPick);
+      await readProject(name, load, keepPick, snapshot);
     } catch (error) {
       if (load === projectLoad) throw error;
     } finally {
@@ -1006,7 +1022,7 @@ export function startWorkspace() {
     }
   }
 
-  async function readProject(name, load, keepPick) {
+  async function readProject(name, load, keepPick, snapshot) {
     let project, revision, edits;
     do {
       edits = planEdits;
@@ -1014,9 +1030,10 @@ export function startWorkspace() {
       await flushEdits();
       if (load !== projectLoad) return;
       revision = saves.revision(name);
-      project = null;
+      project = snapshot;
+      snapshot = null;
       const preloaded = window.__soundstageProject;
-      if (preloaded && preloaded.name === name) {
+      if (!project && preloaded && preloaded.name === name) {
         delete window.__soundstageProject;
         project = await preloaded.promise;
       }
@@ -1036,6 +1053,8 @@ export function startWorkspace() {
     }
     state.project = project;
     reconcile(project);
+    const entry = state.boot.projects.find((item) => item.name === name);
+    if (entry) entry.generated = Boolean(project.result);
     state.saving = saves.status(name);
     state.run = project.run;
     state.castRun = project.cast_run;
@@ -1088,7 +1107,7 @@ export function startWorkspace() {
       takeAudio.pause();
     }
     if (screen !== "script") scriptView.stopPreview();
-    if (screen !== "cast") flushSlots();
+    if (screen !== "cast") flushEdits().catch(() => {});
     // Illustrate is about the pictures: show them when there are any.
     if (screen === "illustrate" && visualSource()) state.mediaMode = "video";
     loadVideoSource();
@@ -1106,7 +1125,6 @@ export function startWorkspace() {
   function saveScript(body, {now = false} = {}) {
     saves.queue(state.project.name, "script", body, now ? 0 : 800);
   }
-  const flushScript = () => flushEdits();
 
   function writerService() {
     return {prompt_writer_backend: "global"};
@@ -1130,7 +1148,7 @@ export function startWorkspace() {
 
   async function rewrite() {
     if (state.writing) return;
-    try { await flushScript(); } catch (error) { toast(error.message); return; }
+    try { await flushEdits(); } catch (error) { toast(error.message); return; }
     const writingScope = scope();
     state.writing = true;
     const button = $("rewrite");
@@ -1202,7 +1220,7 @@ export function startWorkspace() {
 
   async function copyPrompt() {
     try {
-      await flushScript();
+      await flushEdits();
       const {prompt} = await api(named("/project/writer-prompt"), {method: "POST", body: {}});
       await copyText(prompt);
       toast("Writer prompt copied. Paste it into any chat model.");
@@ -1213,7 +1231,7 @@ export function startWorkspace() {
 
   async function applyReply() {
     try {
-      await flushScript();
+      await flushEdits();
       const data = await api(named("/project/reply"), {method: "POST", body: {reply: $("reply").value}});
       writerAnswered(data, "Reply applied");
       if (!data.failed) $("reply").value = "";
@@ -1230,7 +1248,7 @@ export function startWorkspace() {
         !confirm(`Replace this project's script, cast, sounds, and shot plan with “${example.label}”?`
           + (hasMix ? " The current mix will be detached from the project." : ""))) return;
     try {
-      await flushScript();
+      await flushEdits();
       const data = await api(named("/project/example"), {method: "POST", body: {example: example.id}});
       if (hasMix) loadMixAudio(data.name, data.result);
       const project = state.boot.projects.find(({name}) => name === data.name);
@@ -1277,7 +1295,7 @@ export function startWorkspace() {
       $("app").hidden = false;
       history.replaceState(null, "", "#script");
       state.screen = "script";
-      await loadProject(project.name);
+      await loadProject(project.name, {snapshot: project});
     } catch (error) {
       toast(error.message);
     }
@@ -1290,9 +1308,9 @@ export function startWorkspace() {
     if (!next || !next.trim() || next.trim() === state.project.name) return;
     try {
       await flushEdits();
-      const data = await api(named("/project/rename"), {method: "PATCH", body: {new_name: next.trim()}});
-      if (data.projects) state.boot.projects = data.projects;
-      await loadProject(data.name, {keepPick: true});
+      const {projects, ...data} = await api(named("/project/rename"), {method: "PATCH", body: {new_name: next.trim()}});
+      if (projects) state.boot.projects = projects;
+      await loadProject(data.name, {keepPick: true, snapshot: data});
       toast(`Renamed project to “${data.name}”.`);
     } catch (error) {
       toast(error.message);
@@ -1306,9 +1324,9 @@ export function startWorkspace() {
     if (!next || !next.trim()) return;
     try {
       await flushEdits();
-      const data = await api(named("/project/duplicate"), {method: "POST", body: {new_name: next.trim()}});
-      if (data.projects) state.boot.projects = data.projects;
-      await loadProject(data.name);
+      const {projects, ...data} = await api(named("/project/duplicate"), {method: "POST", body: {new_name: next.trim()}});
+      if (projects) state.boot.projects = projects;
+      await loadProject(data.name, {snapshot: data});
       toast(`Duplicated to “${data.name}”.`);
     } catch (error) {
       toast(error.message);
@@ -1326,6 +1344,9 @@ export function startWorkspace() {
       state.boot.projects = data.projects || [];
       toast(`Deleted “${target}”.`);
       if (!state.boot.projects.length) {
+        projectEpoch++;
+        poll.stop(); pollCast.stop(); pollVideo.stop();
+        loadMixAudio(target, null);
         state.project = null;
         $("app").hidden = true;
         showEmpty();
@@ -1357,7 +1378,6 @@ export function startWorkspace() {
   function saveSlot(kind, slot, body, {now = false} = {}) {
     saves.queue(state.project.name, `slot:${kind}:${slot}`, body, now ? 0 : 700);
   }
-  const flushSlots = () => flushEdits();
 
   /** The project changed on the server: keep the screen, refresh what it shows. */
   function castAnswered(project, {editor = false} = {}) {
@@ -1377,7 +1397,7 @@ export function startWorkspace() {
 
   async function castCall(path, options, {editor = true} = {}) {
     try {
-      await flushSlots();
+      await flushEdits();
       const project = await api(named(path), options);
       castAnswered(project, {editor});
       return project;
@@ -1481,7 +1501,7 @@ export function startWorkspace() {
   async function make(target, slot) {
     if (castRunning()) return;
     try {
-      await flushSlots();
+      await flushEdits();
       const data = await api(named("/project/make"), {method: "POST", body: {target, slot}});
       state.castRun = data.cast_run;
       renderCastLists();
@@ -1526,21 +1546,6 @@ export function startWorkspace() {
     }
   }
 
-  async function speak(action, line) {
-    if (isRunning()) return;
-    try {
-      await flushEdits();
-      if (isRunning()) return;
-      const data = await api(named("/speak"), {method: "POST", body: {action, line, writer: writerService()}});
-      state.run = data.run;
-      renderActions();
-      renderInspector();
-      poll();
-    } catch (error) {
-      toast(error.message);
-    }
-  }
-
   const poll = poller(async (again) => {
     const name = state.project.name;
     const {run} = await api(named("/run", name));
@@ -1551,10 +1556,7 @@ export function startWorkspace() {
     if (run && !run.active) {
       if (interruptedRun(run)) {
         if (before?.active) toast(run.auto ? "Auto interrupted." : "Interrupted.");
-        await loadProject(name, {keepPick: true, background: true});
-        return;
-      }
-      if (run.auto) {
+      } else if (run.auto) {
         if (run.error) toast(`Auto stopped: ${run.error}`);
         else if (before?.active) toast(run.message ? `Auto finished. ${run.message}` : "Auto finished.");
         if (!run.error && before?.active) show("mix");
@@ -1721,7 +1723,7 @@ export function startWorkspace() {
     $("word-timing").addEventListener("change", (event) => saveSettings({word_timing: event.target.checked}));
     const area = $("script-text");
     area.addEventListener("input", () => { paintEditor(); saveScript({text: area.value}); });
-    area.addEventListener("blur", () => flushScript());
+    area.addEventListener("blur", () => flushEdits().catch(() => {}));
     $("syntax-strip")?.addEventListener("click", (event) => {
       const chip = event.target.closest(".syntax-chip[data-insert]");
       if (chip) insertSyntax(chip.dataset.insert);
@@ -1758,7 +1760,7 @@ export function startWorkspace() {
         if (ev.data?.source !== "soundstage" && $("library-dialog")?.open) refreshLibrary();
       });
     } catch { /* BroadcastChannel unavailable */ }
-    const flushOnLeave = () => { flushScript(); flushSlots(); };
+    const flushOnLeave = () => flushEdits().catch(() => {});
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) flushOnLeave();
       else refreshExternalLibrary();
@@ -1912,7 +1914,7 @@ export function startWorkspace() {
     NO_GPU,
     AUTO_STAGES,
     autoRunning,
-    flushSlots,
+    flushSlots: () => flushEdits(),
     saveSlot,
     reviewSlotProposal,
     saveCastSettings,
@@ -1944,7 +1946,6 @@ export function startWorkspace() {
       if (!project) return;
       const {message, outcome, ...rest} = project;
       if (!reconcile(rest)) return;
-      state.project = rest;
       renderAll();
       toast(message || outcome?.message || "Cleared history takes.");
     } catch (error) {
@@ -1966,6 +1967,7 @@ export function startWorkspace() {
     clock,
     isRunning,
     lineTakes,
+    flushStage,
     named,
     pick,
     rows,

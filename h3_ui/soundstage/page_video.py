@@ -22,6 +22,7 @@ from urllib.parse import quote
 from fastapi import Body, FastAPI, Request, Response
 
 from h3_app.soundstage import effect_enhancement, voice_looks
+from h3_app.soundstage.music_state import applied_music, music_mix_id
 from h3_app.soundstage.results import planning_audio, result_settings
 from h3_app.soundstage.visual_effects import CAMERA_IMPULSE_PRESETS, EFFECT_PRESETS, PRESET_ALIASES
 from h3_app.soundstage.visual_plan import (check_plan_reply, edit_shot, edit_subject, full_plan_prompt, mentions,
@@ -29,7 +30,6 @@ from h3_app.soundstage.visual_plan import (check_plan_reply, edit_shot, edit_sub
 from h3_app.soundstage.visual_timing import shot_speech_cues
 from h3_app.errors import H3Error
 from h3_app.hosted_image import API_IMAGE_ENGINES
-from h3_app.provenance import read_snapshot
 from h3_gpu import is_cpu_only
 from h3_models import (
     DEFAULT_SOUNDSTAGE_DEPTH_MODEL,
@@ -45,7 +45,7 @@ from .effect_routes import EFFECT_RUNS, install_effect_routes
 from .effects_export import EffectScene
 from .page_common import (PageRun, apply_fields, file_response, found, not_found, run_job, timeline_payload,
                           value, writer_service)
-from .page_music import applied_music, mixed_audio, music_mix_id
+from .page_music import mixed_audio
 from .page_store import editing, project_lock
 from .stage_video import latest_export
 from . import effect_depth, effect_normal, effects_pass, visuals
@@ -450,14 +450,18 @@ def plan_payload(name: str, current: dict | None, duration: float, record: dict 
 def project_export(audio, data):
     mix_id = music_mix_id(applied_music(data))
 
+    settings = {}
+
     def matches(path):
-        settings = (read_snapshot(path) or {}).get("settings") or {}
+        nonlocal settings
+        settings = result_settings(path)
         return music_mix_id(settings) == mix_id
 
-    return latest_export(audio, matches=matches)
+    video = latest_export(audio, matches=matches)
+    return video, settings if video else {}
 
 
-def video_payload(name: str, data: dict, result, export, *, store=None, result_snapshot=None) -> dict:
+def video_payload(name: str, data: dict, result, export, *, store=None, result_snapshot=None, timeline=None) -> dict:
     """The video settings, the shot plan drawing would use, the mix's stills and its newest saved video."""
     settings = video_settings(data, export.engines)
     root = export.deps.runtime_config().output_dir
@@ -493,7 +497,9 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
                                        speech=shot_speech_cues(mix_settings) if plan["rows"] else (),
                                        depth_model=settings["depth_model"],
                                        normal_model=settings["normal_model"])
-        mix_timeline = timeline_payload(mix_settings) if (items or record) else None
+        mix_timeline = timeline
+        if mix_timeline is None and (items or record):
+            mix_timeline = timeline_payload(mix_settings)
         sounds = mix_timeline["sounds"] if (items and mix_timeline) else []
         enhancement = effects_pass.public_pass(name, items, sounds, data)
         folder = visuals.stills_dir(audio, root)
@@ -543,9 +549,8 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
                                 depth_names=depth_names,
                                 normal_names=normal_names)
         scene = effect_scene(stills, mix_settings, timeline=mix_timeline)
-        video = project_export(audio, data)
+        video, made = project_export(audio, data)
         if video is not None:
-            made = (read_snapshot(video) or {}).get("settings") or {}
             latest = {"url": f"/soundstage/api/video?name={quote(name)}&v={video.stat().st_mtime_ns}",
                       "file": video.name,
                       # The page also compares the selected subtitle size and effects revision.
@@ -1139,7 +1144,6 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
     def save(name: str, request: Request, body: dict = Body(default={})):
         """Render the current stage, mix and chosen subtitles into a video in Media."""
         owner = owner_of(request)
-        session = session_of(request)
         root = export.deps.runtime_config().output_dir
         run = VideoRun(owner, name, SAVE)
         run.status = "Rendering the video for Media…"
@@ -1160,7 +1164,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                                folder=folder, depth_model=settings["depth_model"],
                                normal_model=settings["normal_model"],
                                style_preset=settings["preset"], timeline=mix_timeline),
-                mix_settings,
+                mix_settings, timeline=mix_timeline,
             )
 
         def work(run):
@@ -1259,6 +1263,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         with found():
             owner_of(request)
             data, result = project(name)
-        return file_response(project_export(result, data) if result else None, media_type="video/mp4")
+        video, _ = project_export(result, data) if result else (None, {})
+        return file_response(video, media_type="video/mp4")
 
     return runs

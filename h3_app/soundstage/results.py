@@ -32,6 +32,17 @@ def result_settings(path: str | Path | None) -> dict:
     return (read_snapshot(path) or {}).get("settings") or {}
 
 
+def take_keys(settings: dict) -> set[str]:
+    """A take can be played many times but only needs one file."""
+    return {str(chunk["take"]) for chunk in settings.get("chunks") or ()
+            if isinstance(chunk, dict) and chunk.get("take")}
+
+
+def music_mix_filename(source: Path, mtime_ns: int, mix_id: str) -> str:
+    key = hashlib.sha256(f"{source.resolve()}:{mtime_ns}:{mix_id}".encode()).hexdigest()
+    return f"{key}.mp3"
+
+
 def lossless_master_path(result: str | Path) -> Path:
     """Hidden lossless WAV master stem beside a Soundstage MP3 mix, outside Media gallery discovery."""
     path = Path(result)
@@ -70,7 +81,8 @@ def resolve_result(result: str | Path | None, output_dir: str | Path) -> Path | 
     return None
 
 
-def latest_illustrated_video(audio_path: Path) -> Path | None:
+def latest_illustrated_video(audio_path: str | Path, *, matches=None) -> Path | None:
+    audio_path = Path(audio_path)
     videos: list[tuple[int, Path]] = []
     for candidate in audio_path.parent.glob(f"{glob.escape(audio_path.stem)}_illustrated_*.mp4"):
         try:
@@ -78,4 +90,6 @@ def latest_illustrated_video(audio_path: Path) -> Path | None:
                 videos.append((candidate.stat().st_mtime_ns, candidate))
         except OSError:
             continue
-    return max(videos, key=lambda item: item[0])[1] if videos else None
+    if matches is None:
+        return max(videos, default=(0, None))[1]
+    return next((path for _, path in sorted(videos, reverse=True) if matches(path)), None)

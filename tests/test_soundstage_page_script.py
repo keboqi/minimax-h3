@@ -37,7 +37,7 @@ class SoundstagePageScriptTests(unittest.TestCase):
         system = self.root / "soundstage_system.md"
         system.write_text("You write Drama 3 scripts.", encoding="utf-8")
         self.runtime = SimpleNamespace(outputs_dir=self.root / "outputs", output_dir=self.root / "outputs" / "h3",
-                                       input_dir=self.root / "input", prompt_systems={"Drama 3": system})
+                                       input_dir=self.root / "input", prompt_systems={"Sound Stage": system})
         workspace = patch.dict("os.environ", {"H3_WORKSPACE_DIR": str(self.root / "workspace")})
         workspace.start()
         self.addCleanup(workspace.stop)

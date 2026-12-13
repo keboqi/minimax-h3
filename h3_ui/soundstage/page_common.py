@@ -13,14 +13,14 @@ from h3_app.burned_subtitles import word_pieces
 from h3_app.errors import H3Error
 
 from ..page_routes import (
-    SKIP,
-    PageRun,
-    file_response,
-    found,
-    not_found,
-    run_job,
-    value,
-    writer_service,
+    SKIP as SKIP,
+    PageRun as PageRun,
+    file_response as file_response,
+    found as found,
+    not_found as not_found,
+    run_job as run_job,
+    value as value,
+    writer_service as writer_service,
 )
 from .result_view import timeline_data
 
@@ -79,11 +79,12 @@ def apply_fields(data: dict, body: dict, fields: dict, ranges: dict | None = Non
 
 def timeline_payload(settings: dict) -> dict:
     """A snapshot's timed lines (with their aligned words), speakers and sounds, as the page draws them."""
-    entries, words, tones, sounds = timeline_data(settings)
+    line_takes = []
+    entries, words, tones, sounds = timeline_data(settings, line_takes=line_takes)
     lines = []
-    for (speaker, text, start, end), line_words in zip(entries, words):
+    for (speaker, text, start, end), line_words, take in zip(entries, words, line_takes):
         pieces = word_pieces(text, line_words)
-        lines.append({"speaker": speaker, "text": text, "start": start, "end": end,
+        lines.append({"speaker": speaker, "take": take, "text": text, "start": start, "end": end,
                       "words": None if pieces is None else {
                           "lead": pieces[0], "items": [{"text": piece, "start": s, "end": e}
                                                        for piece, s, e in pieces[1]]}})

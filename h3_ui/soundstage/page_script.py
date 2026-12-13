@@ -16,6 +16,7 @@ from fastapi import Body, FastAPI, Request
 from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS, OPENAI_PROMPT_MODELS
 from h3_app.soundstage.example_visuals import example_visual_plan
 from h3_app.soundstage.guided.budget import AUTO as SMART_BUDGET_AUTO, BUDGET_PROFILES
+from h3_app.soundstage.music_state import clear_project_music
 from h3_app.soundstage.results import NARRATOR_NAMES, result_settings, script_fingerprint
 from h3_app.soundstage.visual_timing import anchor_plan, bind_plan, mix_cues
 from h3_app.errors import H3Error
@@ -24,7 +25,6 @@ from h3_app.prompt_writers import soundstage as writer
 from ..page_runs import guarded
 from .controls import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS, UPLOAD_SOUND
 from .page_common import apply_fields, check_proposal, proposal_token, timeline_payload, value, writer_service
-from .page_music import clear_project_music
 from .page_store import edit_project, editing, project_lock
 from .result_view import clean_line, preview_source_lines, script_preview_settings
 

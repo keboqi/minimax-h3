@@ -171,12 +171,23 @@ export function paintStage({back, front, overlay, exportSize}, {shot, background
   }
 }
 
+// A result replaces its lines array on edit. Between boundaries the same
+// speech selection drives both the live stage and every exported frame.
+const speechWindows = new WeakMap();
+
 export function activeSpeech(lines, time) {
+  const previous = speechWindows.get(lines);
+  if (previous && time >= previous.from && time + 0.05 < previous.start && time < previous.end) {
+    return previous.selection;
+  }
+  let start = Infinity, end = Infinity;
   // Preserve script order even when an edit moves a take ahead of another.
   const lit = new Set();
   let last = -1, active = -1;
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].start <= time + 0.05) {
+    if (lines[i].end > time) end = Math.min(end, lines[i].end);
+    if (lines[i].start > time + 0.05) start = Math.min(start, lines[i].start);
+    else if (lines[i].start <= time + 0.05) {
       last = i;
       if (lines[i].end > time) {
         lit.add(i);
@@ -188,7 +199,9 @@ export function activeSpeech(lines, time) {
     lit.add(last);
     active = last;
   }
-  return {lit, active};
+  const selection = {lit, active};
+  speechWindows.set(lines, {from: time, start, end, selection});
+  return selection;
 }
 
 // Use the browser's actual object-fit and CSS transform geometry at output resolution.

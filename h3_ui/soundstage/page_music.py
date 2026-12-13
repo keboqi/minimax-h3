@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 from shutil import copyfile
 from uuid import uuid4
@@ -14,7 +13,6 @@ from h3_app.audio.music import (
     INSTRUMENTAL_LYRICS,
     MUSIC_MODEL_ACE_MUSIC_FLASH,
     MUSIC_MODEL_MUSIC3,
-    MUSIC_MODEL_STABLE_AUDIO,
     MUSIC_MODEL_YUE2,
     ace_music_flash_job_values,
     clamp_music_duration,
@@ -33,18 +31,13 @@ from h3_app.soundstage.music_state import (
     APPLIED_MUSIC,
     LOOP_SECONDS,
     MUSIC_FIELD,
-    MUSIC_SETTINGS,
-    applied_music,
-    clear_project_music,
     desired_music,
     music_clip,
     music_mix_id,
-    music_model,
     music_settings,
-    music_track,
-    needs_music_clip,
     remember_applied_music,
 )
+from h3_app.soundstage.results import music_mix_filename
 from .page_common import run_job, value, writer_service
 from .page_store import editing, project_lock
 
@@ -83,8 +76,7 @@ def mixed_audio(result, data: dict, clips: Path) -> Path:
     mix_id = music_mix_id(data)
     if not mix_id:
         return source
-    key = hashlib.sha256(f"{source.resolve()}:{source.stat().st_mtime_ns}:{mix_id}".encode()).hexdigest()
-    target = clips.parent / "music-mixes" / f"{key}.mp3"
+    target = clips.parent / "music-mixes" / music_mix_filename(source, source.stat().st_mtime_ns, mix_id)
     if target.is_file():
         return target
 

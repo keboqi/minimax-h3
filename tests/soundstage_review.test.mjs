@@ -12,6 +12,13 @@ test("overlapping dialogue selects only its own speaker's take", () => {
   assert.deepEqual(lineTakes({lines: [{speaker: "C", text: "Reply", start: 1}], takes: [a, b]}), [null]);
 });
 
+test("repeated overlapping lines keep their owning take or explicit absence", () => {
+  const line = {speaker: "A", text: "Again", start: 1};
+  const takes = ["first", "second"].map(key => ({...line, key, end: 3}));
+  const lines = [1, 1, null, 0].map(take => ({...line, take}));
+  assert.deepEqual(lineTakes({lines, takes}), [takes[1], takes[1], null, takes[0]]);
+});
+
 test("interrupted runs are distinct from completion and failure", () => {
   assert.equal(interruptedRun({active: false, status: "Interrupted."}), true);
   assert.equal(interruptedRun({active: false, status: "Auto interrupted."}), true);

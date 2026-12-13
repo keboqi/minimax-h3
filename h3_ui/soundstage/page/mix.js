@@ -11,6 +11,12 @@ const takesByResult = new WeakMap();
 export function lineTakes(result) {
   const cached = takesByResult.get(result);
   if (cached) return cached;
+  // Current snapshots carry the exact owning take, even for repeated or overlapping lines.
+  if (result.lines.every((line) => "take" in line)) {
+    const matches = result.lines.map((line) => result.takes[line.take] ?? null);
+    takesByResult.set(result, matches);
+    return matches;
+  }
   const bySpeaker = new Map();
   for (const take of result.takes) {
     if (!bySpeaker.has(take.speaker)) bySpeaker.set(take.speaker, []);
@@ -26,7 +32,7 @@ export function lineTakes(result) {
   return matches;
 }
 
-export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, named, pick, rows, saveSettings, saveVideo, seek, setMediaMode, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, selectMixTab = null, stageInteraction = null}) {
+export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, setMediaMode, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, selectMixTab = null, stageInteraction = null}) {
   const box = $("player");
   const COMPACT_KEY = "h3-soundstage-player-compact";
   const RATES = [1, 1.25, 1.5, 0.85];
@@ -313,6 +319,8 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     download = {controller, progress: "Preparing WebGPU…"};
     refresh();
     try {
+      await flushStage();
+      controller.signal.throwIfAborted();
       const {name, video, result, speakers} = state.project;
       const interaction = stageInteraction?.();
       const options = {
@@ -320,7 +328,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         speakers: structuredClone(speakers || []),
         projectName: name,
         mixVersion: result.version,
-        audioUrl: mixAudioUrl(API, name, result.version), signal: controller.signal,
+        audioUrl: mixAudioUrl(API, name, result.version) + "&export=1", signal: controller.signal,
         enabled: effectsEnabled(video, window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches),
         interaction: {focus: interaction?.getFocus(), parallax: interaction?.getParallax()},
         onProgress(percent) { options.onStatus("WebGPU · " + percent + "%"); },
@@ -684,7 +692,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     $("filters").replaceChildren(...FILTERS.map(([id, label]) => {
       const total = id === "all" ? takes.length : count(id);
       return h("button", {type: "button", "aria-pressed": String(state.filter === id), disabled: id !== "all" && !total,
-                          onclick: () => { state.filter = id; renderFilters(); renderLines(); }},
+                          onclick: () => { state.filter = id; renderFilters(); renderLines(); sync(); }},
                `${label} ${total}`);
     }));
   }

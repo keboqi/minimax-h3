@@ -283,14 +283,17 @@ def preview_source_lines(script: str, script_mode: str) -> tuple[list[int], list
     return speech, [] if basic else sounds
 
 
-def timeline_data(settings: dict):
+def timeline_data(settings: dict, *, line_takes=None):
     """A result's timed lines, their aligned words, each speaker's (tone, pan) and its timed sounds.
 
     Lines are (speaker, text, start, end) with cues left out; sounds are (name, loop, start, end).
     Results from before line timings were recorded have no lines.
     """
     entries, pans, words = [], {}, []
+    take_index = -1
     for chunk in settings.get("chunks") or []:
+        if chunk.get("take"):
+            take_index += 1
         if chunk.get("start") is None:
             continue
         speaker = str(chunk.get("name") or f"Speaker {chunk.get('speaker', 0)}")
@@ -304,6 +307,8 @@ def timeline_data(settings: dict):
             start = float(line["start"])
             entries.append((speaker, text, start, float(line.get("end", start))))
             words.append(line.get("words"))
+            if line_takes is not None:
+                line_takes.append(take_index if chunk.get("take") else None)
     tones = _stage_tones((speaker for speaker, *_ in entries), pans)
     sounds = [(str(sound.get("name") or "Sound"), bool(sound.get("loop")), float(sound["start"]),
                float(sound.get("end", sound["start"])))

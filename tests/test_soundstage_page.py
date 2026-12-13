@@ -17,7 +17,7 @@ from h3_app.soundstage.results import SOUNDSTAGE_FAMILY, script_fingerprint
 from h3_app.errors import H3Error
 from h3_app.generation.results import GenerationUpdate
 from h3_app.jobs import JOBS
-from h3_app.provenance import write_snapshot
+from h3_app.provenance import read_snapshot, write_snapshot
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
 from h3_ui.soundstage.controls import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS, UPLOAD_VOICE
 from h3_ui.soundstage.handlers import SoundstageHandlers
@@ -511,7 +511,10 @@ class SoundstagePageTests(unittest.TestCase):
             self.assertEqual(response.status_code, 206)
             self.assertEqual(len(response.content), 2)
             self.assertEqual(response.headers["cache-control"], "private, max-age=31536000, immutable")
+        export_params = {**params, "export": "1"}
+        self.assertEqual(self.client.get(f"{API}/audio", params=export_params).status_code, 200)
         self.result.write_bytes(b"ID3new")
+        self.assertEqual(self.client.get(f"{API}/audio", params=export_params).status_code, 409)
         self.assertIn("no-cache", self.client.get(f"{API}/audio", params=params).headers["cache-control"])
         self.assertNotEqual(self.ok(self.client.get(f"{API}/project", params=params))["result"]["version"], version)
 
@@ -580,6 +583,12 @@ class SoundstagePageTests(unittest.TestCase):
 
     def test_clear_history_takes_removes_unused_takes_and_keeps_active_mix_and_media(self):
         self.save_project()
+        snapshot = read_snapshot(self.result)
+        chunks = snapshot["settings"]["chunks"]
+        chunks.append(dict(chunks[0]))
+        write_snapshot(self.result, snapshot)
+        project = self.ok(self.client.get(f"{API}/project", params={"name": "Night Market"}))
+        self.assertEqual([line["take"] for line in project["result"]["lines"]], [0, 1, 2])
         stale_key = "c" * 32
         (self.takes / f"{stale_key}.wav").write_bytes(b"RIFF-stale")
 

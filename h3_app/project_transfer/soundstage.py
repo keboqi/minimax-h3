@@ -9,12 +9,11 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 from typing import Any
-import uuid
 
 from h3_app.soundstage.results import clips_dir as soundstage_clips_dir
 from h3_app.soundstage.results import latest_illustrated_video, planning_audio, resolve_result
 from h3_app.errors import H3Error
-from h3_app.provenance import read_snapshot, snapshot_path
+from h3_app.provenance import snapshot_path
 from h3_models import write_json_atomic
 
 from .archive import (
@@ -105,7 +104,7 @@ def _write_canonical_effect_manifests(
 def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime) -> str:
     from h3_app.audio import sounds as soundstage_sounds
     from h3_app.soundstage import visuals
-    from h3_app.soundstage.results import result_settings
+    from h3_app.soundstage.results import result_settings, take_keys
     from h3_app.drama3.serving.takes import takes_root
     from h3_app.soundstage.slots import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS, UPLOAD_SOUND, UPLOAD_VOICE
 
@@ -218,9 +217,8 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
             payload=payload,
         )
         takes_dir = takes_root(runtime)
-        for chunk in settings.get("chunks") or []:
-            take_key = chunk.get("take")
-            if take_key and re.fullmatch(r"[A-Za-z0-9_-]+", str(take_key)):
+        for take_key in sorted(take_keys(settings)):
+            if re.fullmatch(r"[A-Za-z0-9_-]+", take_key):
                 plan_out.add_file(takes_dir / f"{take_key}.wav", f"takes/{take_key}.wav")
     else:
         plan_audio = planning_audio(project_id, runtime.output_dir)

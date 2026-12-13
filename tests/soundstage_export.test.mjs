@@ -19,6 +19,17 @@ test("stage selects matching captions through early starts, overlaps and gaps", 
   assert.equal(activeSpeech(lines, 4).active, 1);
 });
 
+test("frame selection reuses a gap, handles out-of-order lines and resets on backward seeks", () => {
+  const lines = [{start: 4, end: 5}, {start: 1, end: 4.2}];
+  const gap = activeSpeech(lines, 0);
+  assert.equal(activeSpeech(lines, 0.9), gap);
+  assert.equal(activeSpeech(lines, 0.95).active, 1);
+  assert.deepEqual(activeSpeech(lines, 4).lit, new Set([0, 1]));
+  assert.equal(activeSpeech(lines, 4.2).active, 0);
+  assert.equal(activeSpeech(lines, 5).active, 1);
+  assert.equal(activeSpeech(lines, 0).active, -1);
+});
+
 test("camera moves avoid GPU setup and overlay layout reads", () => {
   assert.equal(prepareStageEffects([{effects: ["push_in"]}]), false);
   const canvas = {get clientWidth() { assert.fail("forced layout"); }};

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import threading
@@ -11,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from weakref import WeakKeyDictionary
 
-from h3_app.soundstage.results import planning_audio, resolve_result
+from h3_app.soundstage.results import music_mix_filename, planning_audio, resolve_result, result_settings, take_keys
 from h3_app.errors import H3Error
 from h3_app.formatting import format_bytes, plural
 
@@ -148,7 +147,6 @@ def _derive_legacy_dubbing_take_keys(
     existing_stems: set[str] | None,
 ) -> set[str]:
     """Derive active Drama 3 take keys for pre-aa76daa or imported sessions without starting servers."""
-    from h3_app.soundstage.results import result_settings
     from h3_app.drama3.serving import generate as d3_generate, takes as take_store
     from h3_app.drama3.serving.speech import LineSpeaker
     from h3_app.audio.speakers import load_speaker
@@ -359,7 +357,6 @@ def _active_drama3_take_keys(
     existing_stems: set[str] | None = None,
 ) -> set[str]:
     """Return every Drama 3 take key still referenced by any Soundstage mix or Dubbing session."""
-    from h3_app.soundstage.results import result_settings
     from h3_app.dubbing import projects as dubbing_projects, session as dub_sessions
 
     protected: set[str] = set()
@@ -370,9 +367,7 @@ def _active_drama3_take_keys(
             res_path = resolve_result(row["result"], runtime.output_dir)
             if res_path is None:
                 continue
-            for chunk in result_settings(res_path).get("chunks") or ():
-                if isinstance(chunk, dict) and chunk.get("take"):
-                    protected.add(str(chunk["take"]))
+            protected.update(take_keys(result_settings(res_path)))
 
     sess_root = dub_sessions.sessions_dir(runtime)
     session_ids: set[str] = set(dubbing_projects.retained_sessions(runtime))
@@ -565,10 +560,7 @@ def _prune_soundstage_music_mixes(store, runtime) -> tuple[int, int]:
         for mcfg in (applied_music(pdata), desired_music(pdata)):
             mid = music_mix_id(mcfg)
             if mid:
-                key = hashlib.sha256(
-                    f"{res_p.resolve()}:{res_stat.st_mtime_ns}:{mid}".encode()
-                ).hexdigest()
-                active_mix_files.add(f"{key}.mp3")
+                active_mix_files.add(music_mix_filename(res_p, res_stat.st_mtime_ns, mid))
 
     removed_files = 0
     freed_bytes = 0
@@ -601,7 +593,6 @@ def _clear_soundstage_history_takes(
 ) -> dict[str, Any]:
     if store is None:
         raise H3Error("Workspace store is unavailable.")
-    from h3_app.soundstage.results import result_settings
 
     try:
         payload, result = store.soundstage_project(project_id)
@@ -609,13 +600,7 @@ def _clear_soundstage_history_takes(
         raise H3Error(f'Soundstage project "{project_id}" no longer exists.') from exc
 
     result_path = resolve_result(result, runtime.output_dir)
-    kept_takes = 0
-    if result_path is not None:
-        kept_takes = sum(
-            1
-            for chunk in result_settings(result_path).get("chunks") or ()
-            if isinstance(chunk, dict) and chunk.get("take")
-        )
+    kept_takes = len(take_keys(result_settings(result_path))) if result_path else 0
 
     do_drama3 = prune_shared if prune_drama3 is None else prune_drama3
     do_music = prune_shared if prune_music is None else prune_music

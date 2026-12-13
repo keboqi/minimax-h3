@@ -119,7 +119,8 @@ def run():
             page.locator("#writer-tab-paste").click()
             expect(page.locator("#apply-reply")).to_be_visible()
             page.locator("#writer-tab-built").click()
-            page.locator("#visual-view .vline", has_text="Only me.").dblclick()
+            page.locator("#visual-view .vline", has_text="Only me.").hover()
+            page.get_by_role("button", name="Edit line 8 in code", exact=True).click()
             expect(page.locator("#code-view")).to_be_visible()
             assert page.evaluate(caret) == 8
             # Rewrapping after columns appear or the window narrows must grow the editor.
@@ -181,6 +182,15 @@ def run():
             expect(page.locator("#player .player-title")).to_be_visible()
             expect(page.get_by_role("heading", name="Illustrated video", exact=True)).to_be_visible()
             assert page.evaluate(no_page_scroll)
+            # Two clicks before the POST answers must only enqueue one remix.
+            starts = []
+            page.route("**/soundstage/api/speak?*", lambda route: starts.append(route))
+            with page.expect_request("**/soundstage/api/speak?*"):
+                page.locator("#remix").evaluate("(button) => { button.click(); button.click(); }")
+            starts[0].fulfill(status=409, json={"error": "Already running"})
+            expect(page.locator("#toast")).to_contain_text("Already running")
+            assert len(starts) == 1
+            page.unroute("**/soundstage/api/speak?*")
             page.locator("#mix-tab-sound").click()
             expect(page.locator("#mix-sound-panel")).to_be_visible()
             expect(page.locator("#inspector")).to_be_hidden()
@@ -270,7 +280,7 @@ def run():
             expect(page.locator("#script-text")).to_have_value("Mia: Keep this unsaved draft.")
             held_library[0].continue_()
             page.locator("#step-cast").click()
-            expect(page.locator("#cast-sounds-card #music-enabled")).to_be_checked()
+            expect(page.locator("#cast-music-card #music-enabled")).to_be_checked()
             volume = page.locator("#music-volume")
             ducking = page.locator("#music-ducking")
             expect(volume).to_have_value("18")
@@ -285,6 +295,20 @@ def run():
             expect(volume).to_be_hidden()
             expect(page.locator("#save-state")).to_have_text("All changes saved")
             assert fixture.store.soundstage_project("Second")[0]["music_enabled"] is False
+            # Project mutations already return the complete snapshot needed to open it.
+            page.unroute("**/soundstage/api/library?*")
+            reads = []
+            page.on("request", lambda request: reads.append(request.url) if "/api/project?name=" in request.url else None)
+            page.locator("#new-project").click()
+            page.locator("#new-name").fill("Studio")
+            page.locator("#new-name").press("Enter")
+            expect(page.locator("#project")).to_have_value("Studio")
+            for action, name in (("rename", "Studio Two"), ("duplicate", "Studio Copy")):
+                page.locator("#project-menu summary").click()
+                page.once("dialog", lambda dialog: dialog.accept(name))
+                page.locator(f"#project-{action}").click()
+                expect(page.locator("#project")).to_have_value(name)
+            assert not reads, reads
             assert not errors, errors
             browser.close()
         print("PASS: modules, all page steps, still playback/subtitles, music controls, save-on-switch, and project loading races")
