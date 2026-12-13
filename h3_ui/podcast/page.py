@@ -83,6 +83,7 @@ class PodcastPageServices:
     interrupt: Callable[..., str] | None = None
     music_handlers: Any = None
     yue2_handlers: Any = None
+    ace_music_flash_handlers: Any = None
     generation_services: Callable[[], Any] | None = None
     library: Callable[[], Any] = lambda: None
 
@@ -103,6 +104,7 @@ class PodcastPageServices:
             interrupt=app_services.interrupt,
             music_handlers=handlers.get("music"),
             yue2_handlers=handlers.get("yue2"),
+            ace_music_flash_handlers=handlers.get("ace_music_flash"),
             generation_services=host.generation_services,
             library=library,
         )
@@ -388,6 +390,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 gpu=not is_cpu_only(),
                 music_handlers=services.music_handlers,
                 yue2_handlers=services.yue2_handlers,
+                ace_music_flash_handlers=services.ace_music_flash_handlers,
+                generation_services=services.generation_services,
             ),
             "music_library": [
                 bgm_store.serialize_background_music(p)

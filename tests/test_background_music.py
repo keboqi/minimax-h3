@@ -1,4 +1,4 @@
-"""Tests for Track 4 Podcast background music, 3-model generation, user uploads, and shared Soundstage/Podcast music library."""
+"""Tests for Track 4 Podcast background music, 4-model generation, user uploads, and shared Soundstage/Podcast music library."""
 
 from __future__ import annotations
 
@@ -104,9 +104,13 @@ class BackgroundMusicLibraryTests(unittest.TestCase):
     def test_model_helpers_and_instrumental_cleaners(self):
         self.assertEqual(audio_music.normalize_music_model("MiniMax Music 3"), "music")
         self.assertEqual(audio_music.normalize_music_model("YuE2"), "yue2")
+        self.assertEqual(audio_music.normalize_music_model("ACE Music V1 Flash"), "ace_music_flash")
+        self.assertEqual(audio_music.normalize_music_model("ace-music-flash"), "ace_music_flash")
         self.assertEqual(audio_music.normalize_music_model("Stable Audio 3 Medium"), "stable_audio")
         self.assertEqual(audio_music.clamp_music_duration("stable_audio", 120), 47)
         self.assertEqual(audio_music.clamp_music_duration("music", 120), 120)
+        self.assertEqual(audio_music.clamp_music_duration("ace_music_flash", 480), 480)
+        self.assertEqual(audio_music.clamp_music_duration("ace_music_flash", 900), 600)
 
         yue_style = audio_music.clean_yue2_instrumental_style("ambient, female vocal, warm piano, choir, 86 bpm")
         self.assertIn("instrumental", yue_style.lower())
@@ -126,6 +130,11 @@ class BackgroundMusicLibraryTests(unittest.TestCase):
         self.assertEqual(vals_yue[1], "instrumental, no vocals, ambient")
         self.assertEqual(vals_yue[5], 45)
 
+        vals_ace = audio_music.ace_music_flash_job_values("Warm felt piano underscore", duration=50)
+        self.assertEqual(vals_ace[1], "Warm felt piano underscore")
+        self.assertEqual(vals_ace[5], 50)
+        self.assertEqual(len(vals_ace), 22)
+
 
 class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
     def setUp(self):
@@ -142,6 +151,7 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
         JOBS.store = self.store
         self.music_out = _write_tone_wav(self.root / "gen_music3.wav", seconds=2.0, freq=220.0)
         self.yue2_out = _write_tone_wav(self.root / "gen_yue2.wav", seconds=2.0, freq=330.0)
+        self.ace_out = _write_tone_wav(self.root / "gen_ace.wav", seconds=2.0, freq=385.0)
         self.sa_out = _write_tone_wav(self.root / "gen_sa.wav", seconds=2.0, freq=440.0)
         self.calls: list[tuple[str, object]] = []
 
@@ -161,6 +171,14 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
             self.calls.append(("gen_yue2", values))
             yield GenerationUpdate(str(self.yue2_out), "YuE2 done.")
 
+        def fake_write_ace(prompt, *args, **kwargs):
+            self.calls.append(("write_ace_music_flash", prompt))
+            return "Subtle ambient marimba and soft pad loop, 92 BPM.", audio_music.INSTRUMENTAL_LYRICS, "Enhanced"
+
+        def fake_gen_ace(*values):
+            self.calls.append(("gen_ace_music_flash", values))
+            yield GenerationUpdate(str(self.ace_out), "ACE Music V1 Flash done.")
+
         self.music_handlers = SimpleNamespace(
             enhance_music3_prompt=fake_write_music3,
             generate_music3=fake_gen_music3,
@@ -168,6 +186,10 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
         self.yue2_handlers = SimpleNamespace(
             enhance_yue2_prompt=fake_write_yue2,
             generate_yue2=fake_gen_yue2,
+        )
+        self.ace_handlers = SimpleNamespace(
+            enhance_ace_music_flash_prompt=fake_write_ace,
+            generate_ace_music_flash=fake_gen_ace,
         )
 
         # Mount BOTH Podcast and Soundstage on the same FastAPI app to verify cross-studio library sharing.
@@ -179,6 +201,7 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
             free_gpu=lambda: None,
             music_handlers=self.music_handlers,
             yue2_handlers=self.yue2_handlers,
+            ace_music_flash_handlers=self.ace_handlers,
         )
         install_podcast_page(self.app, services=self.podcast_services)
 
@@ -199,6 +222,7 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
             gpu=True,
             music=self.music_handlers,
             yue2=self.yue2_handlers,
+            ace_music_flash=self.ace_handlers,
             free_gpu=lambda: None,
         )
         self.client = TestClient(self.app)
@@ -256,7 +280,7 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
         self.assertEqual(initial["project"]["music_bus"]["gain_db"], -6.0)
         boot = self._ok(self.client.get("/podcast/api/boot"))
         model_ids = [m["id"] for m in boot["music_models"]]
-        self.assertEqual(model_ids, ["music", "yue2", "stable_audio"])
+        self.assertEqual(model_ids, ["music", "yue2", "ace_music_flash", "stable_audio"])
         self.assertTrue(all(m["available"] for m in boot["music_models"]))
 
         with (
@@ -288,7 +312,18 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
             self.assertIn("instrumental", proj2["project"]["music_bus"]["prompt"].lower())
             self.assertNotIn("female vocal", proj2["project"]["music_bus"]["prompt"].lower())
 
-            # 3) Stable Audio 3 Medium
+            # 3) ACE Music V1 Flash
+            res_ace = self._ok(self.client.post(
+                f"/podcast/api/project/music/generate?id={pid}",
+                json={"model": "ace_music_flash", "duration_s": 45, "save_to_library": True, "save_name": "Ep14 ACE Bed"},
+            ))
+            self._wait_podcast_run(res_ace["run"]["id"])
+            proj_ace = self._ok(self.client.get(f"/podcast/api/project?id={pid}"))
+            self.assertEqual(proj_ace["project"]["music_bus"]["model"], "ace_music_flash")
+            self.assertEqual(proj_ace["project"]["music_bus"]["preset_name"], "Ep14 ACE Bed")
+            self.assertIn("purely instrumental", proj_ace["project"]["music_bus"]["prompt"].lower())
+
+            # 4) Stable Audio 3 Medium
             res3 = self._ok(self.client.post(
                 f"/podcast/api/project/music/generate?id={pid}",
                 json={"model": "stable_audio", "duration_s": 40, "save_to_library": True, "save_name": "Ep14 SA3 Bed"},
@@ -331,9 +366,9 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
         self.assertIn("track_4_music.wav", names)
         self.assertTrue(any(n.startswith("music/") for n in names))
 
-        # Verify all 3 generated presets are in the shared library.
+        # Verify all 4 generated presets are in the shared library.
         lib = self._ok(self.client.get("/podcast/api/music-library"))["music_library"]
-        self.assertEqual({item["name"] for item in lib}, {"Ep14 Music3 Bed", "Ep14 YuE2 Bed", "Ep14 SA3 Bed"})
+        self.assertEqual({item["name"] for item in lib}, {"Ep14 Music3 Bed", "Ep14 YuE2 Bed", "Ep14 ACE Bed", "Ep14 SA3 Bed"})
 
         # Removing Track 4 clears track_4_music.wav and disables music_bus.
         removed = self._ok(self.client.delete(f"/podcast/api/project/music?id={pid}"))
@@ -412,7 +447,7 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
             "text": "Lin: The lighthouse bell echoed over the empty pier.",
         })
         boot = self._ok(self.client.get("/soundstage/api/boot"))
-        self.assertEqual([m["id"] for m in boot["music_models"]], ["music", "yue2", "stable_audio"])
+        self.assertEqual([m["id"] for m in boot["music_models"]], ["music", "yue2", "ace_music_flash", "stable_audio"])
 
         # YuE2 in Soundstage
         self._ok(self.client.post(
@@ -433,6 +468,18 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
         ))
         self.assertEqual(saved["saved"]["name"], "Harbor Theme")
         self.assertEqual(saved["saved"]["model"], "yue2")
+
+        # ACE Music V1 Flash in Soundstage
+        self._ok(self.client.post(
+            "/soundstage/api/project/music",
+            params={"name": "Harbor Fog"},
+            json={"model": "ace_music_flash", "save_to_library": True, "save_name": "Harbor Fog ACE"},
+        ))
+        self._wait_soundstage_run("Harbor Fog")
+        proj_ace = self._ok(self.client.get("/soundstage/api/project", params={"name": "Harbor Fog"}))
+        self.assertEqual(proj_ace["music_model"], "ace_music_flash")
+        self.assertEqual(proj_ace["music_preset"], "Harbor Fog ACE")
+        self.assertIsNotNone(bgm_store.find_background_music("Harbor Fog ACE", self.runtime))
 
         # Stable Audio 3 Medium in Soundstage
         with (
@@ -476,6 +523,93 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
             imported_dir = dest_store.project_dir(res["target_id"])
             self.assertTrue(imported["music_bus"]["enabled"])
             self.assertTrue((imported_dir / imported["music_bus"]["file"]).is_file())
+
+    def test_ace_music_flash_generation_services_path_in_podcast_and_soundstage(self):
+        """Production bootstrap wires ACE Music V1 Flash via generation_services (no legacy handler)."""
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        seen_requests: list[tuple[object, object]] = []
+
+        def fake_generate_ace(request, services, runtime, **kwargs):
+            seen_requests.append((request, services))
+            yield GenerationUpdate(str(self.ace_out), "ACE Music V1 Flash done.")
+
+        sentinel_services = SimpleNamespace(tag="gen_services")
+        install_podcast_page(
+            app,
+            services=PodcastPageServices(
+                runtime=lambda: self.runtime,
+                free_gpu=lambda: None,
+                music_handlers=self.music_handlers,
+                yue2_handlers=self.yue2_handlers,
+                generation_services=lambda: sentinel_services,
+            ),
+        )
+        install_soundstage_page(
+            app,
+            self.ss_actions,
+            store=self.store,
+            output_dir=self.ss_output,
+            takes_dir=lambda: self.ss_takes,
+            runtime_config=lambda: self.runtime,
+            gpu=True,
+            music=self.music_handlers,
+            yue2=self.yue2_handlers,
+            generation_services=lambda: sentinel_services,
+            free_gpu=lambda: None,
+        )
+        client = TestClient(app)
+
+        pod_boot = client.get("/podcast/api/boot").json()
+        ss_boot = client.get("/soundstage/api/boot").json()
+        self.assertTrue(next(m for m in pod_boot["music_models"] if m["id"] == "ace_music_flash")["available"])
+        self.assertTrue(next(m for m in ss_boot["music_models"] if m["id"] == "ace_music_flash")["available"])
+
+        pid, _ = self._create_rendered_podcast()
+        self.store.create_soundstage_project("Lantern Street", {
+            "title": "Lantern Street",
+            "text": "Ken: Soft rain fell across the paper lanterns.",
+        })
+        with (
+            patch("h3_ui.podcast.music_routes.is_cpu_only", return_value=False),
+            patch("h3_app.podcast.haru_serving.evict_haru_server", return_value=False),
+            patch("h3_app.prompt_writers.song.enhance_ace_music_flash_prompt",
+                  return_value=("Gentle felt piano underscore, 84 BPM.", audio_music.INSTRUMENTAL_LYRICS, "Enhanced")),
+            patch("h3_app.generation.ace_music_flash.generate_ace_music_flash", side_effect=fake_generate_ace),
+        ):
+            res_pod = client.post(
+                f"/podcast/api/project/music/generate?id={pid}",
+                json={"model": "ace_music_flash", "duration_s": 35},
+            )
+            self.assertEqual(res_pod.status_code, 200, res_pod.text)
+            run_id = res_pod.json()["run"]["id"]
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                run = client.get(f"/podcast/api/runs/{run_id}").json()["run"]
+                if not run["active"]:
+                    self.assertIsNone(run.get("error"), run.get("error"))
+                    break
+                time.sleep(0.03)
+
+            res_ss = client.post(
+                "/soundstage/api/project/music",
+                params={"name": "Lantern Street"},
+                json={"model": "ace_music_flash"},
+            )
+            self.assertEqual(res_ss.status_code, 200, res_ss.text)
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                run = client.get("/soundstage/api/run", params={"name": "Lantern Street"}).json()["run"]
+                if run and not run["active"]:
+                    self.assertIsNone(run.get("error"), run.get("error"))
+                    break
+                time.sleep(0.03)
+
+        self.assertEqual(len(seen_requests), 2)
+        for req, svcs in seen_requests:
+            self.assertIs(svcs, sentinel_services)
+            self.assertIn("purely instrumental", req.caption.lower())
+            self.assertEqual(req.max_duration, 35)
 
 
 if __name__ == "__main__":

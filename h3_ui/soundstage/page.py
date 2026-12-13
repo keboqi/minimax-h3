@@ -40,6 +40,8 @@ from h3_app.audio.breeze_script import (
 from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3
 from h3_app.soundstage.results import clips_dir, planning_audio, result_settings
 from h3_app.errors import H3Error
+from h3_app.generation import ace_music_flash as ace_music_flash_generation
+from h3_app.generation.requests import AceMusicFlashRequest
 from h3_app.project_transfer import clear_local_project_history_takes
 from h3_app.take_cleanup import register_project_busy_check
 from h3_app.prompt_writers.soundstage import SOUNDSTAGE_PROMPT_FAILED, DRAMA3_SCRIPT_ADVANCED
@@ -212,6 +214,7 @@ def batch_row(name: str, generated: bool, data: dict, clip, runtime, *, busy: bo
 def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_dir: Callable[[], Path],
                             runtime_config: Callable[[], Any] | None = None, gpu: bool = True,
                             interrupt=None, video_export=None, music=None, yue2=None,
+                            ace_music_flash=None, generation_services=None,
                             free_gpu=None, hf_token=None, library=None) -> None:
     """Serve the page at ``/soundstage/`` and its API under ``/soundstage/api``.
 
@@ -256,6 +259,25 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         root = Path(output_dir)
         return SimpleNamespace(output_dir=root, outputs_dir=root)
 
+    if gpu and ace_music_flash is not None:
+        generate_ace_music_flash = owned_generation(
+            ace_music_flash.generate_ace_music_flash, "ace_music_flash"
+        )
+    elif gpu and generation_services is not None:
+        def _generate_ace_music_flash(*values):
+            request = AceMusicFlashRequest(*values)
+            yield from ace_music_flash_generation.generate_ace_music_flash(
+                request, generation_services(), _resolved_runtime(),
+            )
+
+        generate_ace_music_flash = owned_generation(
+            _generate_ace_music_flash,
+            "ace_music_flash",
+            input_names=tuple(AceMusicFlashRequest.__dataclass_fields__),
+        )
+    else:
+        generate_ace_music_flash = None
+
     def _music_models() -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         gpu_ready = has_gpu()
@@ -265,6 +287,8 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 avail = bool(gpu_ready and generate_music is not None)
             elif mid == audio_music.MUSIC_MODEL_YUE2:
                 avail = bool(gpu_ready and generate_yue2 is not None)
+            elif mid == audio_music.MUSIC_MODEL_ACE_MUSIC_FLASH:
+                avail = bool(gpu_ready and generate_ace_music_flash is not None)
             else:
                 avail = bool(gpu_ready and runtime_config is not None)
             rows.append({**spec, "available": avail})
@@ -726,6 +750,8 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
             raise H3Error("Music 3 is unavailable here.")
         if chosen == audio_music.MUSIC_MODEL_YUE2 and generate_yue2 is None:
             raise H3Error("YuE2 is unavailable here.")
+        if chosen == audio_music.MUSIC_MODEL_ACE_MUSIC_FLASH and generate_ace_music_flash is None:
+            raise H3Error("ACE Music V1 Flash is unavailable here.")
         if chosen == audio_music.MUSIC_MODEL_STABLE_AUDIO and runtime_config is None:
             raise H3Error("Stable Audio 3 Medium is unavailable here.")
         return chosen
@@ -746,6 +772,12 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                        generate=generate_music,
                        write_yue2=getattr(yue2, "enhance_yue2_prompt", None) if yue2 is not None else None,
                        generate_yue2=generate_yue2,
+                       write_ace_music_flash=(
+                           getattr(ace_music_flash, "enhance_ace_music_flash_prompt", None)
+                           if ace_music_flash is not None
+                           else None
+                       ),
+                       generate_ace_music_flash=generate_ace_music_flash,
                        runtime=_resolved_runtime(),
                        free_gpu=free_gpu,
                        hf_token=hf_token,
@@ -916,6 +948,12 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 generate=generate_music,
                 write_yue2=getattr(yue2, "enhance_yue2_prompt", None) if yue2 is not None else None,
                 generate_yue2=generate_yue2,
+                write_ace_music_flash=(
+                    getattr(ace_music_flash, "enhance_ace_music_flash_prompt", None)
+                    if ace_music_flash is not None
+                    else None
+                ),
+                generate_ace_music_flash=generate_ace_music_flash,
                 runtime=_resolved_runtime(),
                 free_gpu=free_gpu,
                 hf_token=hf_token,

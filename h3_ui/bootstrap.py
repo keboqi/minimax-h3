@@ -338,6 +338,7 @@ def build_ui(
                 runtime_config=lambda: services.engine_deps.runtime_config(), interrupt=services.interrupt,
                 music=engine_handlers.get("music"),
                 yue2=engine_handlers.get("yue2"),
+                generation_services=services.engine_deps.generation_services,
                 free_gpu=(getattr(getattr(services.dubbing_actions, "services", None), "free_gpu", None) or (lambda: None)),
                 hf_token=lambda: getattr(services.engine_deps.generation_services(), "hf_token", lambda: None)() if callable(getattr(services.engine_deps.generation_services(), "hf_token", None)) else getattr(services.engine_deps.generation_services(), "hf_token", None),
                 video_export=video_export,

@@ -1,4 +1,4 @@
-"""Track 4 Background Music routes for Podcast Studio (3 models, user upload, shared library)."""
+"""Track 4 Background Music routes for Podcast Studio (4 models, user upload, shared library)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from h3_app.audio import background_music as bgm_store
 from h3_app.audio import music as audio_music
 from h3_app.audio import preset_files
 from h3_app.errors import H3Error
+from h3_app.generation import ace_music_flash as ace_music_flash_generation
+from h3_app.generation.requests import AceMusicFlashRequest
 from h3_app.llm.gemini import owner_context
 from h3_app.podcast import haru_serving, music as podcast_music, post
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
@@ -42,8 +44,15 @@ def _write_upload_temp(upload: UploadFile, target: Path) -> None:
         raise H3Error("Uploaded audio file is empty.")
 
 
-def music_models_catalog(*, gpu: bool, music_handlers: Any, yue2_handlers: Any) -> list[dict[str, Any]]:
-    """Return the 3 background music generation models with current Studio availability."""
+def music_models_catalog(
+    *,
+    gpu: bool,
+    music_handlers: Any,
+    yue2_handlers: Any,
+    ace_music_flash_handlers: Any = None,
+    generation_services: Any = None,
+) -> list[dict[str, Any]]:
+    """Return the 4 background music generation models with current Studio availability."""
     rows: list[dict[str, Any]] = []
     for spec in audio_music.BACKGROUND_MUSIC_MODELS:
         mid = spec["id"]
@@ -51,6 +60,8 @@ def music_models_catalog(*, gpu: bool, music_handlers: Any, yue2_handlers: Any) 
             avail = bool(gpu and music_handlers is not None)
         elif mid == audio_music.MUSIC_MODEL_YUE2:
             avail = bool(gpu and yue2_handlers is not None)
+        elif mid == audio_music.MUSIC_MODEL_ACE_MUSIC_FLASH:
+            avail = bool(gpu and (ace_music_flash_handlers is not None or generation_services is not None))
         else:
             avail = bool(gpu)
         rows.append({**spec, "available": avail})
@@ -91,6 +102,12 @@ def install_music_routes(
         except H3Error:
             return False
 
+    def _ace_music_flash_available() -> bool:
+        return bool(
+            getattr(services, "ace_music_flash_handlers", None) is not None
+            or getattr(services, "generation_services", None) is not None
+        )
+
     def _require_model(model_id: str) -> None:
         if is_cpu_only():
             raise H3Error(f"Background music generation requires Studio (GPU). {CPU_ONLY_MESSAGE}")
@@ -98,6 +115,8 @@ def install_music_routes(
             raise H3Error("MiniMax Music 3 is unavailable here.")
         if model_id == audio_music.MUSIC_MODEL_YUE2 and services.yue2_handlers is None:
             raise H3Error("YuE2 is unavailable here.")
+        if model_id == audio_music.MUSIC_MODEL_ACE_MUSIC_FLASH and not _ace_music_flash_available():
+            raise H3Error("ACE Music V1 Flash is unavailable here.")
 
     # --- Shared Background Music Library CRUD (shared with Soundstage) ---
 
@@ -176,7 +195,7 @@ def install_music_routes(
             "status": f'Deleted saved background music "{name}".',
         }
 
-    # --- Project Track 4 Music: Generate (3 models), Upload, Apply from Library, Save to Library, Remove ---
+    # --- Project Track 4 Music: Generate (4 models), Upload, Apply from Library, Save to Library, Remove ---
 
     @app.post(f"{api}/project/music/generate", include_in_schema=False)
     @guarded
@@ -209,7 +228,15 @@ def install_music_routes(
         family = (
             "music"
             if model_id == audio_music.MUSIC_MODEL_MUSIC3
-            else ("yue2" if model_id == audio_music.MUSIC_MODEL_YUE2 else "podcast_music")
+            else (
+                "yue2"
+                if model_id == audio_music.MUSIC_MODEL_YUE2
+                else (
+                    "ace_music_flash"
+                    if model_id == audio_music.MUSIC_MODEL_ACE_MUSIC_FLASH
+                    else "podcast_music"
+                )
+            )
         )
 
         run = PageRun(
@@ -257,6 +284,11 @@ def install_music_routes(
                         if services.yue2_handlers is not None
                         else None
                     ),
+                    write_ace_music_flash=(
+                        getattr(services.ace_music_flash_handlers, "enhance_ace_music_flash_prompt", None)
+                        if getattr(services, "ace_music_flash_handlers", None) is not None
+                        else None
+                    ),
                     runtime=rt,
                 )
 
@@ -289,6 +321,36 @@ def install_music_routes(
                     gen_cb = owned_generation(services.yue2_handlers.generate_yue2, "yue2")
                     vals = audio_music.yue2_job_values(prompt_text, duration=duration_s, lyrics=lyrics_text)
                     for update in run_job(active_run, owner, session, "yue2", vals, gen_cb, output_indices=(0,)):
+                        status_val = _extract_update_value(update[1]) if len(update) > 1 else None
+                        if isinstance(status_val, str) and status_val:
+                            active_run.status = status_val.splitlines()[0]
+                            if status_val.startswith("Error:"):
+                                raise H3Error(active_run.status.removeprefix("Error:").strip())
+                        out_val = _extract_update_value(update[0]) if update else None
+                        if isinstance(out_val, (str, Path)) and out_val:
+                            out_path = Path(out_val)
+                elif model_id == audio_music.MUSIC_MODEL_ACE_MUSIC_FLASH:
+                    ace_handlers = getattr(services, "ace_music_flash_handlers", None)
+                    if ace_handlers is not None:
+                        gen_cb = owned_generation(ace_handlers.generate_ace_music_flash, "ace_music_flash")
+                    else:
+                        def _generate_ace_music_flash(*values):
+                            request = AceMusicFlashRequest(*values)
+                            yield from ace_music_flash_generation.generate_ace_music_flash(
+                                request, services.generation_services(), rt,
+                            )
+
+                        gen_cb = owned_generation(
+                            _generate_ace_music_flash,
+                            "ace_music_flash",
+                            input_names=tuple(AceMusicFlashRequest.__dataclass_fields__),
+                        )
+                    vals = audio_music.ace_music_flash_job_values(
+                        prompt_text, duration=duration_s, lyrics=lyrics_text
+                    )
+                    for update in run_job(
+                        active_run, owner, session, "ace_music_flash", vals, gen_cb, output_indices=(0,)
+                    ):
                         status_val = _extract_update_value(update[1]) if len(update) > 1 else None
                         if isinstance(status_val, str) and status_val:
                             active_run.status = status_val.splitlines()[0]

@@ -12,9 +12,11 @@ from h3_app.audio import background_music as bgm_store
 from h3_app.audio.music import (
     BACKGROUND_MUSIC_MODEL_LABELS,
     INSTRUMENTAL_LYRICS,
+    MUSIC_MODEL_ACE_MUSIC_FLASH,
     MUSIC_MODEL_MUSIC3,
     MUSIC_MODEL_STABLE_AUDIO,
     MUSIC_MODEL_YUE2,
+    ace_music_flash_job_values,
     clamp_music_duration,
     clean_instrumental_caption,
     music3_job_values,
@@ -197,6 +199,8 @@ def generate_track(
     generate=None,
     write_yue2=None,
     generate_yue2=None,
+    write_ace_music_flash=None,
+    generate_ace_music_flash=None,
     runtime=None,
     free_gpu=None,
     hf_token=None,
@@ -233,6 +237,7 @@ def generate_track(
             openai_base_url=openai_url,
             write_music3=write,
             write_yue2=write_yue2,
+            write_ace_music_flash=write_ace_music_flash,
             runtime=runtime,
         )
 
@@ -250,6 +255,24 @@ def generate_track(
                 path = Path(output)
     elif chosen_model == MUSIC_MODEL_YUE2:
         for update in run_job(run, owner, session, "yue2", yue2_job_values(caption, duration=duration_s, lyrics=lyrics), generate_yue2, output_indices=(0,)):
+            status = value(update[1]) if len(update) > 1 else None
+            if isinstance(status, str):
+                run.status = status.splitlines()[0] if status else run.status
+                if status.startswith("Error:"):
+                    raise H3Error(run.status.removeprefix("Error:").strip())
+            output = value(update[0]) if update else None
+            if isinstance(output, (str, Path)):
+                path = Path(output)
+    elif chosen_model == MUSIC_MODEL_ACE_MUSIC_FLASH:
+        for update in run_job(
+            run,
+            owner,
+            session,
+            "ace_music_flash",
+            ace_music_flash_job_values(caption, duration=duration_s, lyrics=lyrics),
+            generate_ace_music_flash,
+            output_indices=(0,),
+        ):
             status = value(update[1]) if len(update) > 1 else None
             if isinstance(status, str):
                 run.status = status.splitlines()[0] if status else run.status

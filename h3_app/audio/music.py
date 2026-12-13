@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 from h3_app import song_brief
 from h3_app.catalog import (
+    ACE_MUSIC_FLASH_DEFAULTS,
     DEFAULT_GEMINI_PROMPT_MODEL,
     DEFAULT_OPENAI_PROMPT_MODEL,
     MUSIC3_DEFAULTS,
@@ -22,6 +23,7 @@ INSTRUMENTAL_UNDERSCORE_PREFIX = "Purely instrumental background music, no vocal
 
 MUSIC_MODEL_MUSIC3 = "music"
 MUSIC_MODEL_YUE2 = "yue2"
+MUSIC_MODEL_ACE_MUSIC_FLASH = "ace_music_flash"
 MUSIC_MODEL_STABLE_AUDIO = "stable_audio"
 
 DEFAULT_LOOP_SECONDS = 35
@@ -43,6 +45,14 @@ BACKGROUND_MUSIC_MODELS: tuple[dict[str, Any], ...] = (
         "default_duration": DEFAULT_LOOP_SECONDS,
         "min_duration": 10,
         "max_duration": 300,
+    },
+    {
+        "id": MUSIC_MODEL_ACE_MUSIC_FLASH,
+        "label": "ACE Music V1 Flash",
+        "description": "Fast looped-transformer instrumental music via ComfyUI (up to 600 s).",
+        "default_duration": DEFAULT_LOOP_SECONDS,
+        "min_duration": 10,
+        "max_duration": 600,
     },
     {
         "id": MUSIC_MODEL_STABLE_AUDIO,
@@ -79,6 +89,13 @@ def normalize_music_model(raw: Any, *, default: str = MUSIC_MODEL_MUSIC3) -> str
         "minimax music 3": MUSIC_MODEL_MUSIC3,
         "yue2": MUSIC_MODEL_YUE2,
         "yue": MUSIC_MODEL_YUE2,
+        "ace_music_flash": MUSIC_MODEL_ACE_MUSIC_FLASH,
+        "ace-music-flash": MUSIC_MODEL_ACE_MUSIC_FLASH,
+        "ace_music": MUSIC_MODEL_ACE_MUSIC_FLASH,
+        "ace music": MUSIC_MODEL_ACE_MUSIC_FLASH,
+        "ace music flash": MUSIC_MODEL_ACE_MUSIC_FLASH,
+        "ace music v1 flash": MUSIC_MODEL_ACE_MUSIC_FLASH,
+        "ace": MUSIC_MODEL_ACE_MUSIC_FLASH,
         "stable_audio": MUSIC_MODEL_STABLE_AUDIO,
         "stable-audio": MUSIC_MODEL_STABLE_AUDIO,
         "stable_audio3": MUSIC_MODEL_STABLE_AUDIO,
@@ -197,6 +214,40 @@ def yue2_job_values(
     ]
 
 
+def ace_music_flash_job_values(
+    caption: str,
+    *,
+    duration: float | int = DEFAULT_LOOP_SECONDS,
+    lyrics: str = INSTRUMENTAL_LYRICS,
+    abc: str = "",
+) -> list[Any]:
+    defaults = ACE_MUSIC_FLASH_DEFAULTS
+    return [
+        defaults["model"],
+        caption,
+        lyrics,
+        abc,
+        defaults["mode"],
+        clamp_music_duration(MUSIC_MODEL_ACE_MUSIC_FLASH, duration),
+        defaults["seed"],
+        defaults["steps"],
+        defaults["cfg"],
+        defaults["loop_depth"],
+        defaults["temperature"],
+        defaults["top_p"],
+        defaults["top_k"],
+        defaults["repetition_penalty"],
+        defaults["penalty_window"],
+        defaults["max_abc_tokens"],
+        defaults["abc_temperature"],
+        defaults["abc_top_p"],
+        defaults["abc_top_k"],
+        defaults["abc_repetition_penalty"],
+        defaults["abc_penalty_window"],
+        defaults["tiled_decode"],
+    ]
+
+
 def build_content_music_prompt(
     title: str,
     content: str,
@@ -277,6 +328,7 @@ def write_background_music_brief(
     openai_base_url: str | None = None,
     write_music3: Callable[..., tuple[str, str, str]] | None = None,
     write_yue2: Callable[..., tuple[str, str, str]] | None = None,
+    write_ace_music_flash: Callable[..., tuple[str, str, str]] | None = None,
     runtime: Any = None,
 ) -> tuple[str, str]:
     """Write a model-specific instrumental brief `(prompt_or_style, lyrics)` from content or direct prompt."""
@@ -379,6 +431,61 @@ def write_background_music_brief(
             cleaned_tags = str(lyrics).strip() or INSTRUMENTAL_LYRICS
         return clean_yue2_instrumental_style(style), cleaned_tags
 
+    if chosen == MUSIC_MODEL_ACE_MUSIC_FLASH:
+        if write_ace_music_flash is not None:
+            caption, _, status = write_ace_music_flash(
+                request_text,
+                writer_model,
+                gemini_api_key,
+                INSTRUMENTAL_LYRICS,
+                secs,
+                backend=backend,
+                openai_api_key=openai_api_key,
+                openai_model=openai_model,
+                openai_base_url=openai_base_url,
+                vocals=song_brief.INSTRUMENTAL,
+                use=song_brief.BACKGROUND,
+            )
+        elif runtime is not None:
+            from h3_app.prompt_writers import song as song_writer
+
+            caption, _, status = song_writer.enhance_ace_music_flash_prompt(
+                request_text,
+                writer_model,
+                gemini_api_key,
+                INSTRUMENTAL_LYRICS,
+                secs,
+                backend=backend,
+                openai_api_key=openai_api_key,
+                openai_model=openai_model,
+                openai_base_url=openai_base_url,
+                vocals=song_brief.INSTRUMENTAL,
+                use=song_brief.BACKGROUND,
+                runtime=runtime,
+            )
+        elif write_music3 is not None:
+            caption, _, status = write_music3(
+                request_text,
+                writer_model,
+                gemini_api_key,
+                INSTRUMENTAL_LYRICS,
+                None,
+                None,
+                None,
+                backend=backend,
+                openai_api_key=openai_api_key,
+                openai_model=openai_model,
+                openai_base_url=openai_base_url,
+                duration=secs,
+                vocals=song_brief.INSTRUMENTAL,
+                use=song_brief.BACKGROUND,
+            )
+        else:
+            raise H3Error("ACE Music V1 Flash prompt writer is unavailable here.")
+        if str(status).startswith("Prompt enhancement failed:"):
+            raise H3Error(str(status))
+        return clean_instrumental_caption(caption), INSTRUMENTAL_LYRICS
+
     # Stable Audio 3 Medium
     prompt_out, _status = write_stable_audio_music_prompt(
         request_text,
@@ -477,11 +584,13 @@ __all__ = [
     "DEFAULT_LOOP_SECONDS",
     "INSTRUMENTAL_LYRICS",
     "INSTRUMENTAL_UNDERSCORE_PREFIX",
+    "MUSIC_MODEL_ACE_MUSIC_FLASH",
     "MUSIC_MODEL_MUSIC3",
     "MUSIC_MODEL_STABLE_AUDIO",
     "MUSIC_MODEL_YUE2",
     "STABLE_AUDIO_BGM_SYSTEM_PROMPT",
     "STABLE_AUDIO_MAX_SECONDS",
+    "ace_music_flash_job_values",
     "build_content_music_prompt",
     "build_underscore_caption",
     "clamp_music_duration",

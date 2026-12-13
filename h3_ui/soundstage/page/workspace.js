@@ -568,6 +568,7 @@ export function startWorkspace() {
     const models = state.boot.music_models || [
       {id: "music", label: "MiniMax Music 3", available: Boolean(state.boot.background_music)},
       {id: "yue2", label: "YuE2", available: false},
+      {id: "ace_music_flash", label: "ACE Music V1 Flash", available: false},
       {id: "stable_audio", label: "Stable Audio 3 Medium", available: false},
     ];
     const enabled = $("music-enabled");
