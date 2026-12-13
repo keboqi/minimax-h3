@@ -148,10 +148,12 @@ class SoundstagePageVideoTests(unittest.TestCase):
         request = json.loads(copied.split("\n\n")[-1])
         first, second = request["shots"]
         self.assertEqual(first["regions"][0]["position"], "middle left")
-        # Copy prompt includes shot_prompt and omits beat/speech/sounds/effects/depth_summary.
+        # Text-only copy adds the image prompt to the shared shot context.
         self.assertIn("shot_prompt", first)
         self.assertIn("shot_prompt", second)
-        for omitted in ("beat", "speech", "sounds", "effects", "depth_summary"):
+        for field in ("beat", "duration_s", "sounds", "effects", "normal_map"):
+            self.assertIn(field, first)
+        for omitted in ("speech", "depth_summary"):
             self.assertNotIn(omitted, first)
         stack = [{"preset": "rain", "mode": "inside", "region_id": "region_1"},
                  {"preset": "cold_tint", "mode": "inside", "region_id": "region_1"}]
@@ -181,6 +183,8 @@ class SoundstagePageVideoTests(unittest.TestCase):
             self.ok(call("generate"))
             self.assertIsNone(self.wait()["error"])
             self.assertEqual(writer.call_count, 2)
+            next_request = json.loads(writer.call_args.kwargs["request_text"])
+            self.assertEqual(next_request["shots"][0]["previous_shot"]["effects"], stack)
         generated = self.project()["video"]["effect_enhancement"]["proposal"]
         self.assertEqual(pasted["decisions"], generated["decisions"])
         with self.store.edit_soundstage_project(NAME["name"]) as project:
@@ -962,6 +966,25 @@ class SoundstagePageVideoTests(unittest.TestCase):
             refused = self.client.post(f"{API}/project/video/draw", params=NAME, json={"only": only})
             self.assertIn("missing ones", refused.json()["error"])
 
+    def test_batch_effects_allow_unmasked_lighting_and_protect_manual_edits(self):
+        from h3_app.soundstage import effect_enhancement
+        from h3_ui.soundstage import effects_pass
+
+        item = dict(shot_id="a", index=0, start=2, end=7, beat="Moon over wet tiles", regions=None,
+                    default=[], applied=[], manual=False, normal_file="fallback.normal.png")
+        sounds = [dict(name="bell", start=3), dict(name="later", start=7)]
+        shots, token = effects_pass.prompt_input([item, dict(item, shot_id="b", manual=True)], sounds)
+        self.assertEqual([s["shot_id"] for s in shots], ["a"])
+        self.assertEqual(shots[0]["regions"], [])
+        self.assertTrue(shots[0]["normal_map"])
+        self.assertEqual(shots[0]["sounds"], [dict(name="bell", loop=False, onset_s=1)])
+        light = dict(preset="light_3d", mode="full_frame", light_type="directional",
+                     light_motion="breathe", anchor=[0.8, 0.15], color="moonlight")
+        reply = dict(revision=token, shots=[dict(shot_id="a", action="replace", effects=[light])])
+        self.assertEqual(effect_enhancement.check_reply(json.dumps(reply), shots, token)[0]["effects"], [light])
+        light.update(mode="emit", region_id="missing")
+        self.assertEqual(effect_enhancement.check_reply(json.dumps(reply), shots, token)[0]["action"], "skip")
+
     def test_multi_region_effect_enhancement_contract_and_inventory(self):
         from PIL import Image
         from h3_app.soundstage import effect_enhancement
@@ -1406,9 +1429,9 @@ class SoundstagePageVideoTests(unittest.TestCase):
         subjects = refreshed["plan"]["subjects"]
         items = effects_pass.inventory(self.mix, self.runtime.output_dir, rows, subjects, data, depth_model="moge3-vitg")
         prompt_shots, _ = effects_pass.prompt_input(items, [])
-        self.assertNotIn("depth_summary", prompt_shots[0])
-        self.assertNotIn("depth_m", prompt_shots[0]["regions"][0])
-        self.assertNotIn("depth_band", prompt_shots[0]["regions"][0])
+        self.assertIn("depth_summary", prompt_shots[0])
+        self.assertIn("depth_m", prompt_shots[0]["regions"][0])
+        self.assertIn("depth_band", prompt_shots[0]["regions"][0])
         shot_input, _ = effects_pass.shot_prompt_input(items, [], items[0]["shot_id"])
         self.assertIn("depth_summary", shot_input)
         self.assertIn("depth_m", shot_input["regions"][0])
@@ -1520,6 +1543,9 @@ class SoundstagePageVideoTests(unittest.TestCase):
         folder = visuals.stills_dir(self.mix, self.runtime.output_dir)
         self.export.deps.generation_services = lambda: self._depth_services(self.runtime.output_dir)
 
+        # Depth is on demand. Supply it before testing the three visual attachments.
+        self.ok(self.client.post(f"{API}/project/video/depth", params=NAME, json={}))
+        self.assertIsNone(self.wait()["error"])
         shot0_init = self.project()["video"]["effect_enhancement"]["shots"][0]
         shot1_init = self.project()["video"]["effect_enhancement"]["shots"][1]
         self.assertFalse(shot0_init["segmented"])

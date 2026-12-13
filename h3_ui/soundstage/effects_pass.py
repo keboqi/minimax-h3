@@ -27,16 +27,12 @@ def describe_shot_regions(
     *,
     project: str | None = None,
     include_person_flag: bool = False,
-    include_depth: bool = True,
 ) -> list[dict]:
     person_set = set(person_labels or DEFAULT_PERSON_LABELS)
     out = []
     for region in regions or ():
         is_person = region.get("label") in person_set
         described = effect_regions.describe(region, is_person=is_person)
-        if not include_depth:
-            described.pop("depth_m", None)
-            described.pop("depth_band", None)
         if project is not None:
             described["url"] = region_url(project, region["mask"])
         if include_person_flag and is_person:
@@ -151,16 +147,63 @@ def inventory(audio, root, rows, subjects, data, *, speech=(), depth_model=None,
     return items
 
 
+def _shot_context(item, sounds):
+    """Use the same measured geometry and current edit in batch and single-shot planning."""
+    shot_sounds = []
+    for sound in sounds:
+        s_start = sound.get("start")
+        if s_start is None:
+            continue
+        s_end = sound.get("end") if sound.get("end") is not None else s_start
+        is_loop = bool(sound.get("loop"))
+        overlaps = (s_start < item["end"] and s_end > item["start"]) if is_loop else (item["start"] <= s_start < item["end"])
+        if not overlaps:
+            continue
+        cue_entry = {
+            "name": sound["name"],
+            "loop": is_loop,
+            "onset_s": round(max(0.0, float(s_start) - item["start"]), 2),
+        }
+        if sound.get("description"):
+            cue_entry["description"] = sound["description"]
+        shot_sounds.append(cue_entry)
+
+    shot = {
+        "shot_id": item["shot_id"],
+        "shot_number": item["index"] + 1,
+        "duration_s": round(max(0.05, item["end"] - item["start"]), 2),
+        "transition": str(item.get("transition") or "Cut").lower(),
+        "beat": item["beat"],
+        "sounds": shot_sounds,
+        "effects": item["applied"] if item["applied"] is not None else item["default"],
+        "normal_map": bool(item.get("normal_file")),
+        "segmented": item["regions"] is not None,
+        "regions": describe_shot_regions(item["regions"], item.get("person_labels")),
+    }
+    if item.get("depth_meta"):
+        meta = item["depth_meta"]
+        depth_summary = {
+            "subject_m": meta.get("subject_z"),
+            "range_m": [meta.get("z_p10"), meta.get("z_p90")],
+            "sky_fraction": meta.get("sky_fraction"),
+            "auto_strength": meta.get("auto_strength"),
+        }
+        if meta.get("warm_anchor"):
+            depth_summary["warm_anchor"] = meta["warm_anchor"]
+        if meta.get("sky_dir"):
+            depth_summary["sky_dir"] = meta["sky_dir"]
+        shot["depth_summary"] = depth_summary
+    return shot
+
+
 def prompt_input(items, sounds, include_manual=False, *, include_shot_prompt=False):
     shots = []
     for item in items:
-        if not item["regions"] or (item["manual"] and not include_manual):
+        if item["manual"] and not include_manual:
             continue
-        shot = {
-            "shot_id": item["shot_id"],
-            **({"shot_prompt": item.get("prompt", "")} if include_shot_prompt else {}),
-            "regions": describe_shot_regions(item["regions"], item.get("person_labels"), include_depth=False),
-        }
+        shot = _shot_context(item, sounds)
+        if include_shot_prompt:
+            shot["shot_prompt"] = item.get("prompt", "")
         shots.append(shot)
     return shots, revision([items, sounds, include_manual])
 
@@ -218,60 +261,17 @@ def shot_prompt_input(
     if pos is None:
         return None, None
     item = items[pos]
-    current_effects = (
-        draft_effects
-        if draft_effects is not None
-        else (item["applied"] if item["applied"] is not None else item["default"])
-    )
-    shot_sounds = []
-    for sound in sounds:
-        s_start = sound.get("start")
-        if s_start is None:
-            continue
-        s_end = sound.get("end") if sound.get("end") is not None else s_start
-        is_loop = bool(sound.get("loop"))
-        overlaps = (s_start < item["end"] and s_end > item["start"]) if is_loop else (item["start"] <= s_start < item["end"])
-        if not overlaps:
-            continue
-        cue_entry = {
-            "name": sound["name"],
-            "loop": is_loop,
-            "onset_s": round(max(0.0, float(s_start) - item["start"]), 2),
-        }
-        if sound.get("description"):
-            cue_entry["description"] = sound["description"]
-        shot_sounds.append(cue_entry)
-
-    shot = {
-        "shot_id": item["shot_id"],
-        "shot_number": item["index"] + 1,
-        "duration_s": round(max(0.05, item["end"] - item["start"]), 2),
-        "transition": str(item.get("transition") or "Cut").lower(),
+    shot = _shot_context(item, sounds)
+    shot.update({
         "orientation": orientation,
         **({"style_preset": style_preset} if style_preset else {}),
         **({"art_style": art_style} if art_style else {}),
-        "beat": item["beat"],
         "image_prompt": item.get("prompt", ""),
         **({"subjects": item["subjects_info"]} if item.get("subjects_info") else {}),
         "speech": item["speech"],
-        "sounds": shot_sounds,
-        "effects": current_effects,
-        "segmented": item["regions"] is not None,
-        "regions": describe_shot_regions(item["regions"], item.get("person_labels")),
-    }
-    if item.get("depth_meta"):
-        meta = item["depth_meta"]
-        depth_summary = {
-            "subject_m": meta.get("subject_z"),
-            "range_m": [meta.get("z_p10"), meta.get("z_p90")],
-            "sky_fraction": meta.get("sky_fraction"),
-            "auto_strength": meta.get("auto_strength"),
-        }
-        if meta.get("warm_anchor"):
-            depth_summary["warm_anchor"] = meta["warm_anchor"]
-        if meta.get("sky_dir"):
-            depth_summary["sky_dir"] = meta["sky_dir"]
-        shot["depth_summary"] = depth_summary
+    })
+    if draft_effects is not None:
+        shot["effects"] = draft_effects
 
     neighbors = {}
     if pos > 0:

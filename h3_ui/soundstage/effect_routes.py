@@ -235,7 +235,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
         _, items, sounds = effect_inputs(name, editing_data)
         shots, token = effects_pass.prompt_input(items, sounds, include_manual, include_shot_prompt=include_shot_prompt)
         if not shots:
-            raise H3Error("No segmented shots are available for enhancement with these options.")
+            raise H3Error("No eligible shots are available for enhancement with these options.")
         return shots, token
 
     def store_effect_proposal(name, include_manual, *, reply=None, decisions=None, expected=None):
@@ -263,7 +263,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
         folder, items, sounds = effect_inputs(name)
         shots, token = effects_pass.prompt_input(items, sounds, include_manual, include_shot_prompt=False)
         if not shots:
-            raise H3Error("No segmented shots are available for enhancement with these options.")
+            raise H3Error("No eligible shots are available for enhancement with these options.")
         writer = writer_service(body)
         decision_key = str(body.get("gemini_api_key") or (writer[1] if len(writer) > 1 else "") or "")
         runtime = export.deps.runtime_config()
@@ -280,6 +280,13 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                     def _on_batch_status(msg, idx=index, total=len(batches)):
                         run.status = f"Visual effects batch {idx}/{total}: {msg}"
 
+                    if decisions:
+                        previous = batches[index - 2][-1]
+                        if previous["shot_number"] + 1 == batch[0]["shot_number"]:
+                            # Carry the proposed lighting across a writer batch boundary.
+                            prior = {"beat": previous["beat"],
+                                     "effects": decisions[-1].get("effects", previous["effects"])}
+                            batch = [{**batch[0], "previous_shot": prior}, *batch[1:]]
                     with TemporaryDirectory() as scratch:
                         media_values = effects_pass.batch_media_inputs(folder, items, batch, scratch)
                         reply = await_writer_reply(

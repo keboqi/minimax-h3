@@ -3,7 +3,8 @@ Locate visible objects in the finished <Shot Image> for SAM 3.1 masks used by So
 Choose regions in order of usefulness, up to max_regions. Return fewer when the image is sparse. Return {"regions":[]} when nothing can be grounded.
 1. Identify each distinct visible person and the story object they look at or hold. Match a subject key only when the visual anchor supports it. Keep people separate even if touching. Use a descriptive label such as "left traveler" for uncertain identities.
 2. Prioritize targets for planned_effects. For focus, find the near anchor and the subject on another plane. For lighting, locate actual luminous fixtures and bright openings. For rain or snow, find clear panes, shelter edges and exposed ground. For reflections, find water or wet surfaces.
-3. Add other visible practical lights, openings, displays, intervening silhouettes and important props. Skip plain sky, blank walls, entire backgrounds, cast shadows, reflections of people, and haze. Give each object one entry with one physical role.
+3. For a covered platform, choose the open view beyond the shelter for masked rain. Exclude the roof, people and nearby masonry. For lamps, stoves or handheld displays isolate the lit tube, embers or active glass. Exclude hands, housings and glare. Verify that each supposed person has a visible human silhouette, especially in empty rooms with microphones or stands.
+4. Add other visible practical lights, openings, displays, intervening silhouettes and important props. Skip plain sky, blank walls, entire backgrounds, cast shadows, reflections of people, and haze. Give each object one entry with one physical role.
 
 For each entry supply these fields
 - label is a short instance name. prompt is a singular common English noun in 1-3 ASCII words for SAM, such as "person", "desk lamp" or "window". Reuse that noun across instances. Keep names, positions and narrative details out of prompt.

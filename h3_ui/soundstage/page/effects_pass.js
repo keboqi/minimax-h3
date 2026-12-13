@@ -778,6 +778,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     const normalMissing = normalEnabled ? Number(video.normal_missing || 0) : 0;
     const depthReady = Math.max(0, total - depthMissing);
     const normalReady = normalEnabled ? Math.max(0, total - normalMissing) : 0;
+    const activeNormals = (video.stills?.shots || []).filter((shot) => shot.normal_file).length;
+    const fallbackNormals = normalEnabled ? Math.max(0, activeNormals - normalReady) : 0;
     const sharedMoge = depthModel === "moge3-vitg" && normalModel === "moge3-vitg";
     const missingJoint = sharedMoge ? Math.max(depthMissing, normalMissing) : depthMissing;
     const missingAny = Math.max(depthMissing, normalMissing);
@@ -823,7 +825,9 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
             onchange: (event) => saveVideo?.({video_normal_model: event.target.value}),
           }, boot.normal_models.map((item) => h("option", {value: item.id, selected: item.id === normalModel}, item.label)))) : null) : null,
       h("div", {class: "pass-stage-foot"},
-        h("span", {class: "muted small"}, hint),
+        h("span", {class: "muted small"}, hint, fallbackNormals
+          ? ` The selected model is missing maps on ${normalMissing} shots. ${fallbackNormals} use normals from another model.`
+          : ""),
         h("div", {class: "pass-actions"},
           sharedMoge
             ? (missingJoint || estimatingDepth || estimatingNormal
@@ -868,7 +872,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     const segPct = total > 0 ? Math.round((segmented / total) * 100) : 0;
     const vlmSegmented = shots.filter((shot) => shot.segmented && shot.grounding_report?.source === "vlm").length;
     const nonVlmSegmented = shots.filter((shot) => shot.segmented && shot.grounding_report?.source !== "vlm").length;
-    const eligible = shots.some((shot) => shot.regions.length && (!shot.manual || includeManual));
+    const eligible = shots.some((shot) => !shot.manual || includeManual);
     const locked = busy();
     const items = proposal?.decisions || [];
     const changed = items.filter((item) => item.action === "replace");
@@ -911,7 +915,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
             h("span", {class: "pass-step-num", "aria-hidden": "true"}, "3"),
             h("div", {class: "pass-stage-text"},
               h("h3", {}, "AI Effects Pass"),
-              h("span", {class: "muted small"}, "Design camera, atmosphere, and 3D lighting stacks across segmented shots."))),
+              h("span", {class: "muted small"}, "Plan camera, atmosphere and 3D lighting for drawn shots. Masks enable local effects."))),
           h("div", {class: "pass-actions"},
             h("label", {class: "check"}, h("input", {type: "checkbox", checked: includeManual, disabled: locked,
               onchange: (event) => { includeManual = event.target.checked; render(true); }}), "Include manually edited shots"),
