@@ -12,14 +12,14 @@ export async function fetchMix(url, signal, status) {
     status?.(attempt ? `Retrying audio (${attempt}/${delays.length})…` : "Loading audio…");
     let response;
     try {
-      response = await fetch(url, {signal, cache: "no-store"});
-      if (response.ok) return await response.arrayBuffer();
+      response = await fetch(url, {signal, cache: attempt ? "reload" : "default"});
+      if (response.status === 200) return await response.arrayBuffer();
     } catch (error) {
       signal.throwIfAborted();
       if (attempt === delays.length) throw error;
     }
     const code = response?.status;
-    if (attempt === delays.length || (code && code < 500 && ![404, 408, 429].includes(code))) {
+    if (attempt === delays.length || (code && code < 500 && ![206, 404, 408, 429].includes(code))) {
       throw new Error(`Cannot load the project mix (${code}). Refresh the project and check audio playback.`);
     }
     await new Promise((resolve, reject) => {

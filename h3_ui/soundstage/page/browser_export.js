@@ -466,7 +466,7 @@ export async function renderMP4(options) {
     }
     if (options.projectName && uniqueIds.length) {
       const qs = options.mixVersion ? `&v=${encodeURIComponent(options.mixVersion)}` : "";
-      loaders.push(fetch(`/soundstage/api/avatar-tracks?name=${encodeURIComponent(options.projectName)}${qs}`, {cache: "no-store"})
+      loaders.push(fetch(`/soundstage/api/avatar-tracks?name=${encodeURIComponent(options.projectName)}${qs}`)
         .then(r => r.ok ? r.json() : null).then(d => { tracks = d; }).catch(() => {}));
     }
     if (loaders.length) await abortable(Promise.all(loaders), signal);

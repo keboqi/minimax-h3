@@ -585,7 +585,7 @@
                 <input type="text" id="vh-create-name" class="field tight" maxlength="60" placeholder="e.g. Alex">
               </label>
               <label class="stack" style="gap:4px">
-                <span class="small muted">Layer generation model</span>
+                <span class="small muted">Other layers · Partmap uses Nano Banana 3 (Gemini API)</span>
                 <select id="vh-create-edit-model" class="field tight">
                   <option value="ideogram46" selected>Ideogram 4.6 Dev (GPU · Snapback)</option>
                   <option value="nano_banana">Nano Banana (Gemini API)</option>
@@ -697,7 +697,7 @@
       </div>
     </div>
     <div class="vh-modal-body stack" style="gap:12px">
-      <div id="vh-layers-cpu-note" class="pill warn" style="display:inline-flex" hidden>Regenerating source layers requires Studio GPU (or configured API edit models). You can still inspect cuts and click Rebundle .bcpuppet here.</div>
+      <div id="vh-layers-cpu-note" class="pill warn" style="display:inline-flex" hidden>Some layers need a different model. Configure Gemini for automatic partmaps or choose an available model below.</div>
       <details class="vh-quality small" id="vh-layers-quality" hidden></details>
 
       <div class="vh-layers-workbench">
@@ -755,7 +755,8 @@
             <label class="stack" style="gap:4px">
               <span class="small muted">Layer generation model</span>
               <select id="vh-layers-edit-model" class="field tight">
-                <option value="ideogram46" selected>Ideogram 4.6 Dev (GPU · Snapback)</option>
+                <option value="" selected>Auto · Nano Banana 3 for partmap</option>
+                <option value="ideogram46">Ideogram 4.6 Dev (GPU · Snapback)</option>
                 <option value="nano_banana">Nano Banana (Gemini API)</option>
                 <option value="gpt_image">GPT Image (API)</option>
                 <option value="mai_image">MAI-Image (API)</option>

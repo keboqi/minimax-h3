@@ -173,6 +173,24 @@ def test_compact_texture_cache_reuse_repair_and_invalidation(tmp_path: Path, mon
         store.read_texture_bytes(aid, "../secret.png", small=True)
 
 
+def test_source_thumbnail_reused_until_source_changes(tmp_path):
+    from PIL import Image
+
+    store = podcast_avatars.PodcastAvatarStore(tmp_path)
+    aid = "custom-preview"
+    source = store.sources_dir(aid) / "base.png"
+    source.parent.mkdir(parents=True)
+    Image.new("RGBA", (800, 1200), (100, 120, 150, 128)).save(source)
+    preview = store.source_thumbnail(aid, source)
+    with Image.open(preview) as image:
+        assert image.size == (384, 576)
+        assert image.getpixel((0, 0))[3] == 128
+    stamp = preview.stat().st_mtime_ns
+    assert store.source_thumbnail(aid, source).stat().st_mtime_ns == stamp
+    Image.new("RGB", (1200, 800), "red").save(source)
+    assert store.source_thumbnail(aid, source) != preview
+
+
 def test_validate_bcpuppet_rejects_bad_archive():
     with pytest.raises(H3Error, match="not a valid ZIP"):
         podcast_avatars.validate_bcpuppet_bytes(b"not a zip")
@@ -250,6 +268,12 @@ def test_avatar_api_routes_roundtrip(tmp_path: Path, monkeypatch):
     r_model = client.get(f"/podcast/api/avatars/{aid}/model.json")
     assert r_model.status_code == 200
     assert r_model.json()["name"] == "Route Host"
+    revision = r_model.headers["x-avatar-revision"]
+    assert revision and revision == astore.list_presets()[-1]["asset_rev"]
+    for asset in ("model.json", "thumb", "tex/textures/face.png?size=small"):
+        cached = client.get(f"/podcast/api/avatars/{aid}/{asset}" + ("&" if "?" in asset else "?") + f"v={revision}")
+        assert cached.status_code == 200
+        assert cached.headers["cache-control"] == "private, max-age=31536000, immutable"
 
     r_tex = client.get(f"/podcast/api/avatars/{aid}/tex/textures/face.png")
     assert r_tex.status_code == 200
@@ -263,6 +287,10 @@ def test_avatar_api_routes_roundtrip(tmp_path: Path, monkeypatch):
         assert img.getpixel((0, 0))[3] == 128
     assert Image.open(io.BytesIO(r_tex.content)).size == (32, 24)
 
+    astore.resolve_package_path(aid).write_bytes(_make_sample_bcpuppet("Updated Route Host"))
+    updated = client.get(f"/podcast/api/avatars/{aid}/model.json?v={revision}")
+    assert updated.headers["x-avatar-revision"] != revision
+    assert "no-cache" in updated.headers["cache-control"]
     r_del = client.delete(f"/podcast/api/avatars/{aid}")
     assert r_del.status_code == 200
     assert not (astore.root / ".small" / aid).exists()
@@ -473,6 +501,17 @@ def test_failed_quality_check_keeps_bundled_avatar(tmp_path: Path):
     assert json.loads(meta.read_text(encoding="utf-8"))["dirty"]
 
 
+def _mock_partmap(monkeypatch, paths):
+    from h3_app.generation.results import GenerationUpdate
+
+    def generate(engine, model, resolution, batch, prompt, references, runtime, **kwargs):
+        assert (engine, model) == ("nano_banana", "gemini-nano-banana-3")
+        assert "segmentation map" in prompt and len(references) == 1
+        yield GenerationUpdate([str(paths["partmap"])], "done")
+
+    monkeypatch.setattr(providers, "generate_hosted_image", generate)
+
+
 def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch):
     from h3_app.virtual_hosts import creator as avatar_creator
 
@@ -543,6 +582,7 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
         else:
             yield _upd([str(paths["mouth_open"])], "done")
 
+    _mock_partmap(monkeypatch, paths)
     monkeypatch.setattr(providers, "generate_ideogram46", _fake_ideogram)
     astore = podcast_avatars.PodcastAvatarStore(tmp_path / "store")
     draft = avatar_creator.generate_base_avatar(
@@ -567,8 +607,7 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
     assert len(quality["eye_mask_pixels"]) == 2
     assert not any("estimated" in warning for warning in quality["warnings"])
     assert calls[0][:4] == (False, False, 1024, 1536)  # base T2I
-    assert calls[1][0] is False and calls[1][1] is True  # partmap snapback=False
-    assert all(c[0] is True and c[1] is True for c in calls[2:])  # bald/lids/mouths snapback=True
+    assert all(c[0] is True and c[1] is True for c in calls[1:])  # bald/lids/mouths snapback=True
     assert list(fake_input_dir.glob("h3_av_*")) == []  # staged temp files cleaned up
 
     # Verify snapback=False disables Snapback on layer edits too
@@ -639,6 +678,7 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
             assert req.edit_size == QWEN_EDIT_SIZE_MANUAL
             yield GenerationUpdate([str(paths["base"])], "done")
 
+    _mock_partmap(monkeypatch, paths)
     monkeypatch.setattr(providers, "generate_ideogram46", _fake_ideogram)
 
     rt = RuntimeConfig(
@@ -1257,6 +1297,7 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
         else:
             yield GenerationUpdate([str(paths["base"])], "done")
 
+    _mock_partmap(monkeypatch, paths)
     monkeypatch.setattr(providers, "generate_ideogram46", _fake_ideogram)
 
     rt = RuntimeConfig(
@@ -1342,6 +1383,7 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
     assert by_key["mouth_open"]["editable"] is True and by_key["mouth_open"]["exists"] is True and by_key["mouth_open"]["rev"]
     assert by_key["expr_shy"]["editable"] is True and by_key["expr_shy"]["exists"] is False and by_key["expr_shy"]["rev"] == ""
     assert all(c.get("rev") for c in layers_payload["cuts"])
+    assert layers_payload["cuts"][0]["rev"] == library.package_revision(library.resolve_package_path(aid))
 
     img_resp = client.get(f"/avatar/api/avatars/{aid}/layers/mouth_open/image")
     assert img_resp.status_code == 200
@@ -1356,6 +1398,12 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
     cached_cut_resp = client.get(f"{first_cut['image_url']}?v={first_cut['rev']}")
     assert cached_cut_resp.status_code == 200
     assert "immutable" in cached_cut_resp.headers.get("cache-control", "")
+
+    recorded_prompts.clear()
+    override = client.post(f"/avatar/api/avatars/{aid}/layers/regenerate",
+                           json={"layers": ["partmap"], "edit_model": "ideogram46"})
+    _poll_vh_run(override.json()["run"]["id"])
+    assert len(recorded_prompts) == 1 and "segmentation map" in recorded_prompts[0]
 
     # 3. Regenerate ONLY mouth_open + generate expr_shy (deferred rebundle: does NOT repack .bcpuppet yet!)
     recorded_prompts.clear()

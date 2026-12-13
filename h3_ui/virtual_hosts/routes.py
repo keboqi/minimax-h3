@@ -376,27 +376,32 @@ def install_avatar_routes(
         )
         return {"run": public_run(run, pid or "avatar_creator")}
 
+    versioned_cache = "private, max-age=31536000, immutable"
+
     @app.get(f"{api}/avatars/{{avatar_id}}/thumb", include_in_schema=False)
     @guarded
-    def avatar_thumb_route(avatar_id: str):
+    def avatar_thumb_route(avatar_id: str, v: str = ""):
         path, mime = avatar_store().resolve_thumbnail_path(avatar_id)
         cache_hdr = "private, no-cache" if str(avatar_id).startswith("custom-") else "public, max-age=86400"
-        return file_response(path, cache=cache_hdr, media_type=mime)
+        return file_response(path, cache=versioned_cache if v else cache_hdr, media_type=mime)
 
     @app.get(f"{api}/avatars/{{avatar_id}}/model.json", include_in_schema=False)
     @guarded
-    def avatar_model_route(avatar_id: str):
-        model = avatar_store().read_model_json(avatar_id)
-        if str(avatar_id).startswith("custom-"):
-            return JSONResponse(content=model, headers={"Cache-Control": "private, no-cache"})
-        return model
+    def avatar_model_route(avatar_id: str, v: str = ""):
+        store = avatar_store()
+        model = store.read_model_json(avatar_id)
+        revision = store.package_revision(store.resolve_package_path(avatar_id))
+        return JSONResponse(content=model, headers={
+            "Cache-Control": versioned_cache if v and v == revision else "private, no-cache",
+            "X-Avatar-Revision": revision,
+        })
 
     @app.get(f"{api}/avatars/{{avatar_id}}/tex/{{tex_path:path}}", include_in_schema=False)
     @guarded
     def avatar_texture_route(avatar_id: str, tex_path: str, size: str = "full", v: str = ""):
         data, mime = avatar_store().read_texture_bytes(avatar_id, tex_path, small=size == "small")
         if v:
-            cache_hdr = "private, max-age=31536000, immutable"
+            cache_hdr = versioned_cache
         else:
             cache_hdr = "private, no-cache" if str(avatar_id).startswith("custom-") else "public, max-age=86400"
         return Response(
@@ -423,9 +428,17 @@ def install_avatar_routes(
 
     @app.get(f"{api}/avatars/{{avatar_id}}/layers/{{layer_key}}/image", include_in_schema=False)
     @guarded
-    def avatar_layer_image_route(avatar_id: str, layer_key: str, v: str = ""):
-        path = creator.resolve_avatar_source_layer_image(avatar_store(), avatar_id, layer_key)
-        cache_hdr = "private, max-age=31536000, immutable" if v else "private, no-cache"
+    def avatar_layer_image_route(avatar_id: str, layer_key: str, v: str = "", size: str = "full"):
+        store = avatar_store()
+        path = creator.resolve_avatar_source_layer_image(store, avatar_id, layer_key)
+        cache_hdr = versioned_cache if v else "private, no-cache"
+        if size == "small":
+            try:
+                preview = store.source_thumbnail(avatar_id, path)
+            except (OSError, ValueError, ImportError, KeyError):
+                preview = None
+            if preview:
+                return file_response(preview, cache=cache_hdr, media_type="image/webp")
         return file_response(path, cache=cache_hdr, media_type="image/png")
 
     @app.post(f"{api}/avatars/{{avatar_id}}/layers/rebundle", include_in_schema=False)
@@ -452,10 +465,6 @@ def install_avatar_routes(
     def regenerate_avatar_layers_route(avatar_id: str, request: Request, body: dict = Body(...)):
         if launch_job is None or public_run is None:
             raise H3Error("Background job runner is unavailable.")
-        raw_edit_model = str(body.get("edit_model") or creator.DEFAULT_EDIT_IMAGE_MODEL).strip()
-        edit_key = raw_edit_model if raw_edit_model in creator.EDIT_IMAGE_MODELS else creator.DEFAULT_EDIT_IMAGE_MODEL
-        edit_spec = creator.EDIT_IMAGE_MODELS[edit_key]
-        gen_services = _require_model_services(edit_key, creator.EDIT_IMAGE_MODELS)
         owner = owner_of(request)
         session = session_of(request)
         raw_layers = body.get("layers")
@@ -468,6 +477,13 @@ def install_avatar_routes(
         layer_keys = list(dict.fromkeys(key.strip().lower() for key in layer_keys if key.strip()))
         if not layer_keys:
             raise H3Error("Select at least one layer to regenerate.")
+        raw_edit_model = str(body.get("edit_model") or "").strip()
+        auto_partmap = not raw_edit_model or bool(body.get("auto_partmap"))
+        edit_key = raw_edit_model if raw_edit_model in creator.EDIT_IMAGE_MODELS else creator.DEFAULT_EDIT_IMAGE_MODEL
+        if auto_partmap and layer_keys == ["partmap"]:
+            edit_key = creator.DEFAULT_PARTMAP_MODEL
+        edit_spec = creator.EDIT_IMAGE_MODELS[edit_key]
+        gen_services = _require_model_services(edit_key, creator.EDIT_IMAGE_MODELS)
         custom_note = str(body.get("custom_note") or "").strip()
         rebundle = bool(body.get("rebundle", False))
         seed = int(body.get("seed") if body.get("seed") is not None else -1)
@@ -495,6 +511,7 @@ def install_avatar_routes(
                 layer_keys=layer_keys,
                 custom_note=custom_note,
                 edit_model=edit_key,
+                auto_partmap=auto_partmap,
                 seed=seed,
                 steps=steps,
                 rebundle=rebundle,

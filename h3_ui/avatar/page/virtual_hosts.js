@@ -156,6 +156,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     stagePreview = window.H3PodcastAvatar.createSingleHostPreview({
       canvas,
       apiBase,
+      small: true,
       onLoadState: (id, loading, error, quality) => {
         showQuality(quality);
         if ($("vh-load-status")) {
@@ -228,7 +229,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     }
     const pv = ensureStage();
     if (pv) {
-      await pv.setHost({ avatar_id: item?.id, flip_x: flipX, forceReload });
+      await pv.setHost({ avatar_id: item?.id, asset_rev: item?.asset_rev, flip_x: flipX, forceReload });
     }
   };
 
@@ -273,7 +274,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       }, [
         h("div", { class: "vh-card-media" }, [
           h("img", {
-            src: `${apiBase}/avatars/${encodeURIComponent(item.id)}/thumb${item.updated_at ? `?v=${encodeURIComponent(item.updated_at)}` : ""}`,
+            src: `${apiBase}/avatars/${encodeURIComponent(item.id)}/thumb${item.asset_rev ? `?v=${encodeURIComponent(item.asset_rev)}` : ""}`,
             alt: item.name,
             loading: "lazy",
           }),
@@ -297,8 +298,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     const target = preferredId && catalog.some((a) => a.id === preferredId)
       ? preferredId
       : (selectedId && catalog.some((a) => a.id === selectedId) ? selectedId : (catalog[0]?.id || ""));
-    renderGallery();
     if (target) await selectHost(target);
+    else renderGallery();
   };
 
   // --- Creator Modal ---
@@ -589,9 +590,15 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       if (Array.isArray(cfg?.edit_models)) {
         for (const selId of ["vh-create-edit-model", "vh-layers-edit-model"]) {
           if ($(selId)) {
-            $(selId).replaceChildren(...cfg.edit_models.map((m) =>
-              h("option", { value: m.id, selected: m.id === cfg.default_edit_model, text: m.label }),
-            ));
+            const workbench = selId === "vh-layers-edit-model";
+            const selected = workbench ? $(selId).value : cfg.default_edit_model;
+            const options = cfg.edit_models.map((m) =>
+              h("option", { value: m.id, selected: m.id === selected, text: m.label }),
+            );
+            if (workbench) {
+              options.unshift(h("option", { value: "", text: "Auto · Nano Banana 3 for partmap", selected: !selected }));
+            }
+            $(selId).replaceChildren(...options);
           }
         }
       }
@@ -602,6 +609,10 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         ));
       }
       syncCreatorButtons();
+      if (layersData) {
+        syncLayersUi();
+        renderLayersGrid();
+      }
     }).catch(() => {});
 
     $("btn-vh-compact")?.addEventListener("click", safely(async (e) => {
@@ -674,13 +685,15 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       toast?.(res.status || "Imported custom .bcpuppet virtual host.");
     }));
 
+    const layerModel = key => $("vh-layers-edit-model")?.value ||
+      (key === "partmap" ? "nano_banana" : createConfig?.default_edit_model || "ideogram46");
+    const canEditLayer = key => isModelUsable(layerModel(key), "edit_models");
     const syncLayersUi = (statusOverride = null) => {
-      const editModelId = $("vh-layers-edit-model")?.value || "ideogram46";
-      const canRegen = isModelUsable(editModelId, "edit_models");
+      const canRegen = [...layersSelected].every(canEditLayer);
       if ($("btn-close-vh-layers")) $("btn-close-vh-layers").disabled = layersBusy;
       const hasSrc = Boolean(layersData?.has_sources);
       const isDirty = Boolean(layersData?.dirty);
-      if ($("vh-layers-cpu-note")) $("vh-layers-cpu-note").hidden = canRegen || !hasSrc;
+      if ($("vh-layers-cpu-note")) $("vh-layers-cpu-note").hidden = !hasSrc || (canEditLayer("partmap") && canEditLayer(""));
       if ($("vh-layers-dirty-pill")) $("vh-layers-dirty-pill").hidden = !isDirty;
       if ($("vh-layers-regen-bar")) $("vh-layers-regen-bar").hidden = !hasSrc;
       const rebundleBtn = $("btn-vh-layers-rebundle");
@@ -718,7 +731,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       if (layersBusy || !layersData?.avatar_id || !keys?.length) return;
       const avatarId = layersData.avatar_id;
       const customNote = ($("vh-layers-note")?.value || "").trim();
-      const editModel = $("vh-layers-edit-model")?.value || "ideogram46";
+      const editModel = layerModel(keys.length === 1 ? keys[0] : "");
       layersBusy = true;
       syncLayersUi(`Regenerating ${keys.length} layer${keys.length > 1 ? "s" : ""}…`);
       renderLayersGrid();
@@ -727,6 +740,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
           layers: keys,
           custom_note: customNote,
           edit_model: editModel,
+          auto_partmap: !$("vh-layers-edit-model")?.value,
           rebundle: false,
         });
         const done = await waitForVhRun(started.run.id, (r) => {
@@ -784,15 +798,13 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       const stage = $("vh-loupe-stage");
       const img = $("vh-loupe-img");
       const empty = $("vh-loupe-empty");
-      const useChecker = loupeBg === "checker" && layersTab === "cuts";
+      const useChecker = loupeBg === "checker";
       if (stage) stage.classList.toggle("is-checker", useChecker);
       $("vh-loupe-bg-seg")?.querySelectorAll("button[data-loupe-bg]").forEach((b) => {
         b.setAttribute("aria-pressed", String(b.dataset.loupeBg === loupeBg));
       });
       if ($("vh-loupe-tag")) {
-        $("vh-loupe-tag").textContent = layersTab === "cuts"
-          ? (useChecker ? "ALPHA CHECKER · CUT LOUPE" : "DARK STUDIO · CUT LOUPE")
-          : "RAW SOURCE EDIT · LOUPE";
+        $("vh-loupe-tag").textContent = layersTab === "cuts" ? "CUT" : "SOURCE";
       }
       if (!info) {
         if ($("vh-loupe-title")) $("vh-loupe-title").textContent = "Cut Loupe";
@@ -829,7 +841,13 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       }
     };
 
-    const layerImgUrl = (url, rev) => (url ? (rev ? `${url}?v=${encodeURIComponent(rev)}` : url) : "");
+    const layerImgUrl = (url, rev, small = false) => {
+      if (!url) return "";
+      const params = new URLSearchParams();
+      if (rev) params.set("v", rev);
+      if (small) params.set("size", "small");
+      return params.size ? `${url}?${params}` : url;
+    };
 
     const resetLayersGridDom = () => {
       const grid = $("vh-layers-grid");
@@ -854,7 +872,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     const syncCardThumb = (entry, url, label, missingText) => {
       if (url) {
         if (!entry.img) {
-          entry.img = h("img", { alt: label, loading: "lazy" });
+          entry.img = h("img", { alt: label, loading: "lazy", decoding: "async", crossorigin: "anonymous" });
           entry.thumb.replaceChildren(entry.img);
           entry.missingSpan = null;
         }
@@ -886,8 +904,6 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     const renderLayersGrid = () => {
       const grid = $("vh-layers-grid");
       if (!grid) return;
-      const editModelId = $("vh-layers-edit-model")?.value || "ideogram46";
-      const canGpu = isModelUsable(editModelId, "edit_models");
       const hasSrc = Boolean(layersData?.has_sources);
       $("vh-layers-cat-seg")?.querySelectorAll("button[data-cat]").forEach((b) => {
         b.setAttribute("aria-pressed", String(b.dataset.cat === layersCat));
@@ -902,17 +918,21 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         layersDomAvatarId = layersData.avatar_id || "";
       }
 
-      const allCuts = layersData.cuts || [];
-      const allLayers = layersData.layers || [];
+      const cuts = layersTab === "cuts" ? (layersData.cuts || []).filter(
+        c => matchesLayerCat(c.source_key || c.id, c.label)
+      ) : [];
+      const layers = layersTab === "sources" ? (layersData.layers || []).filter(
+        l => matchesLayerCat(l.key, l.label)
+      ) : [];
       const activeKeys = new Set();
 
-      for (const cut of allCuts) {
-        const nodeKey = `cuts:${cut.id}`;
+      for (const cut of cuts) {
+        const nodeKey = `cuts:${cut.texture}`;
         activeKeys.add(nodeKey);
         const srcKey = cut.source_key || "";
-        const cutFocusId = srcKey || cut.id || "";
+        const cutFocusId = cut.texture;
         const canRegen = Boolean(hasSrc && srcKey);
-        const imgUrl = layerImgUrl(cut.image_url, cut.rev);
+        const imgUrl = layerImgUrl(cut.image_url, cut.rev, true);
         let entry = layerCardNodes.get(nodeKey);
         if (!entry) {
           const titleEl = h("span");
@@ -962,16 +982,16 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         entry.keyEl.textContent = srcKey || cut.id;
         entry.keyEl.title = cut.texture || "";
         entry.regenBtn.hidden = !canRegen;
-        entry.regenBtn.disabled = layersBusy || !canGpu;
-        entry.regenBtn.textContent = `Regen ${srcKey}`;
+        entry.regenBtn.disabled = layersBusy || !canEditLayer(srcKey);
+        entry.regenBtn.textContent = "Regen";
         entry.regenBtn.title = `Regenerate raw '${srcKey}' source layer (does not rebundle until you click Rebundle .bcpuppet)`;
       }
 
-      for (const layer of allLayers) {
+      for (const layer of layers) {
         const nodeKey = `sources:${layer.key}`;
         activeKeys.add(nodeKey);
         const isEditable = Boolean(layer.editable);
-        const imgUrl = layer.exists ? layerImgUrl(layer.image_url, layer.rev) : "";
+        const imgUrl = layer.exists ? layerImgUrl(layer.image_url, layer.rev, true) : "";
         let entry = layerCardNodes.get(nodeKey);
         if (!entry) {
           const cb = h("input", { type: "checkbox" });
@@ -1033,10 +1053,10 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         entry.keyEl.textContent = layer.key;
         if (entry.cb) {
           entry.cb.checked = layersSelected.has(layer.key);
-          entry.cb.disabled = layersBusy || !canGpu;
+          entry.cb.disabled = layersBusy || !canEditLayer(layer.key);
         }
         if (entry.regenBtn) {
-          entry.regenBtn.disabled = layersBusy || !canGpu;
+          entry.regenBtn.disabled = layersBusy || !canEditLayer(layer.key);
           entry.regenBtn.textContent = layer.exists ? "Regenerate" : "+ Generate";
         }
       }
@@ -1047,13 +1067,17 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
           layerCardNodes.delete(nodeKey);
         }
       }
+      // Restore catalog order when a filter brings earlier cards back.
+      let index = 0;
+      for (const key of activeKeys) {
+        const card = layerCardNodes.get(key).el;
+        const current = grid.children[index++];
+        if (current !== card) grid.insertBefore(card, current || null);
+      }
 
       const emptyNode = ensureLayersEmptyNode(grid);
       if (layersTab === "cuts") {
-        const cuts = allCuts.filter((c) => matchesLayerCat(c.source_key || c.id, c.label));
-        const visibleIds = new Set(cuts.map((c) => `cuts:${c.id}`));
         if (!cuts.length) {
-          for (const entry of layerCardNodes.values()) entry.el.hidden = true;
           emptyNode.textContent = layersCat === "all"
             ? "No sliced cuts found inside this .bcpuppet package."
             : "No sliced cuts match this category filter.";
@@ -1062,10 +1086,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
           return;
         }
         emptyNode.hidden = true;
-        if (!cuts.some((c) => (c.source_key || c.id) === focusedLayerKey)) {
-          focusedLayerKey = cuts[0].source_key || cuts[0].id || "";
-        }
-        const activeCut = cuts.find((c) => (c.source_key || c.id) === focusedLayerKey) || cuts[0];
+        const activeCut = cuts.find(c => c.texture === focusedLayerKey)
+          || cuts.find(c => c.source_key === focusedLayerKey) || cuts[0];
+        focusedLayerKey = activeCut.texture;
         updateLoupe({
           label: activeCut.label,
           key: activeCut.source_key || activeCut.id,
@@ -1073,20 +1096,13 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
           tex: activeCut.texture || activeCut.id,
           imageUrl: layerImgUrl(activeCut.image_url, activeCut.rev),
         });
-        for (const [nodeKey, entry] of layerCardNodes.entries()) {
-          const visible = visibleIds.has(nodeKey);
-          entry.el.hidden = !visible;
-          if (visible) {
-            entry.el.classList.toggle("is-focused", entry.focusId === focusedLayerKey);
-          }
+        for (const entry of layerCardNodes.values()) {
+          entry.el.classList.toggle("is-focused", entry.focusId === focusedLayerKey);
         }
         return;
       }
 
-      const layers = allLayers.filter((l) => matchesLayerCat(l.key, l.label));
-      const visibleIds = new Set(layers.map((l) => `sources:${l.key}`));
       if (!layers.length) {
-        for (const entry of layerCardNodes.values()) entry.el.hidden = true;
         emptyNode.textContent = layersCat === "all"
           ? "No saved source layers found for this virtual host."
           : "No source layers match this category filter.";
@@ -1106,13 +1122,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         tex: `${activeLayer.key}.png`,
         imageUrl: activeLayer.exists ? layerImgUrl(activeLayer.image_url, activeLayer.rev) : "",
       });
-      for (const [nodeKey, entry] of layerCardNodes.entries()) {
-        const visible = visibleIds.has(nodeKey);
-        entry.el.hidden = !visible;
-        if (visible) {
-          entry.el.classList.toggle("is-focused", entry.layerKey === focusedLayerKey);
-          entry.el.classList.toggle("is-selected", Boolean(entry.cb && layersSelected.has(entry.layerKey)));
-        }
+      for (const entry of layerCardNodes.values()) {
+        entry.el.classList.toggle("is-focused", entry.layerKey === focusedLayerKey);
+        entry.el.classList.toggle("is-selected", Boolean(entry.cb && layersSelected.has(entry.layerKey)));
       }
     };
 
@@ -1185,6 +1197,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     $("vh-layers-tab-seg")?.addEventListener("click", (e) => {
       const btn = e.target.closest("button[data-tab]");
       if (!btn || btn.disabled) return;
+      if (layersTab === "cuts" && btn.dataset.tab === "sources") {
+        focusedLayerKey = layerCardNodes.get(`cuts:${focusedLayerKey}`)?.srcKey || "";
+      }
       layersTab = btn.dataset.tab;
       syncLayersUi();
       renderLayersGrid();

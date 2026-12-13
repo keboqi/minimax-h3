@@ -54,6 +54,24 @@ test("transient texture failure retries once, permanent failure clears the old h
   assert.match(draw()[0], /b.png\?retry/);
 });
 
+test("fresh pages reuse versioned URLs and catalog changes replace the cached host", async () => {
+  const requests = [];
+  const open = () => setup((url, opts) => {
+    requests.push([url, opts.cache]);
+    return model("face.png");
+  });
+  const host = { avatar_id: "custom-a", asset_rev: "v1" };
+  const first = open(), second = open();
+  for (const page of [first, second]) {
+    await page.preview.setHost(host);
+    assert.match(page.draw()[0], /face.png\?v=v1$/);
+  }
+  assert.deepEqual(requests[0], ["/podcast/api/avatars/custom-a/model.json?v=v1", "force-cache"]);
+  assert.deepEqual(requests[1], requests[0]);
+  await second.preview.setHost({ ...host, asset_rev: "v2" });
+  assert.match(second.draw()[0], /face.png\?v=v2$/);
+});
+
 test("a slow previous revision cannot overwrite a rebundled host", async () => {
   let finish;
   const first = new Promise(resolve => { finish = resolve; });

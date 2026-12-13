@@ -501,6 +501,20 @@ class SoundstagePageTests(unittest.TestCase):
             self.assertEqual(self.client.get(f"{API}/take", params={"name": "Night Market", "key": key}).status_code,
                              404, key)
 
+    def test_media_cache_tracks_the_published_mix_and_supports_seeking(self):
+        self.save_project()
+        params = {"name": "Night Market"}
+        version = self.ok(self.client.get(f"{API}/project", params=params))["result"]["version"]
+        params["v"] = version
+        for route, extra in (("audio", {}), ("take", {"key": TAKE_MIA})):
+            response = self.client.get(f"{API}/{route}", params={**params, **extra}, headers={"Range": "bytes=0-1"})
+            self.assertEqual(response.status_code, 206)
+            self.assertEqual(len(response.content), 2)
+            self.assertEqual(response.headers["cache-control"], "private, max-age=31536000, immutable")
+        self.result.write_bytes(b"ID3new")
+        self.assertIn("no-cache", self.client.get(f"{API}/audio", params=params).headers["cache-control"])
+        self.assertNotEqual(self.ok(self.client.get(f"{API}/project", params=params))["result"]["version"], version)
+
     def test_settings_are_saved_with_the_project(self):
         self.save_project()
         project = self.ok(self.client.get(f"{API}/project", params={"name": "Night Market"}))

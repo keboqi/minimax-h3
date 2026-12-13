@@ -607,7 +607,7 @@ window.H3AvatarPicker = (() => {
             el("label", { class: "h3-av-field" }, el("span", { text: "Appearance Prompt" }), promptInput),
             el("label", { class: "h3-av-field" }, el("span", { text: "Art Style" }), styleSelect),
             el("label", { class: "h3-av-field" }, el("span", { text: "Base Portrait Model" }), baseModelSelect),
-            el("label", { class: "h3-av-field" }, el("span", { text: "Layer Edit Model" }), editModelSelect),
+            el("label", { class: "h3-av-field" }, el("span", { text: "Other layers · Partmap uses Nano Banana 3 (Gemini API)" }), editModelSelect),
             el("label", { class: "h3-av-field" }, el("span", { text: "Expressions" }), exprSelect),
             el("div", { class: "h3-av-audition-btns" }, genBaseBtn, baseUploadLabel),
           ),

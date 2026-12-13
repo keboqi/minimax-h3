@@ -217,7 +217,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes 
     tracksLoading = key;
     try {
       const url = `${apiBase}/avatar-tracks?name=${encodeURIComponent(projectName)}&v=${encodeURIComponent(mixVersion)}`;
-      const res = await fetch(url, { cache: "no-store" });
+      const res = await fetch(url);
       if (!res.ok) return;
       const data = await res.json();
       if (tracksLoading !== key) return;

@@ -122,6 +122,21 @@ def _take_status(chunk: dict) -> str:
     return "reused" if chunk.get("reused") else "new"
 
 
+_MEDIA_CACHE = "private, max-age=31536000, immutable"
+
+
+def _mix_version(path, mix_id="") -> str:
+    # Nanosecond timestamps lose precision if passed through a JavaScript number.
+    file = Path(path)
+    stat = file.stat()
+    version = f"{file.name}-{stat.st_mtime_ns}-{stat.st_size}"
+    return f"{version}-{mix_id}" if mix_id else version
+
+
+def _media_cache(request: Request, version: str) -> str:
+    return _MEDIA_CACHE if version and request.query_params.get("v") == version else "private, no-cache"
+
+
 def result_payload(path: str | Path | None, settings: dict | None = None) -> dict | None:
     """What the page draws for a mix: its lines, sounds and takes on the timeline."""
     if not path or not Path(path).is_file():
@@ -140,7 +155,7 @@ def result_payload(path: str | Path | None, settings: dict | None = None) -> dic
                       **({"breeze_instructions": chunk["breeze_instructions"]} if chunk.get("breeze_instructions") else {}),
                       **({"breeze_text": chunk["breeze_text"]} if chunk.get("breeze_text") else {})})
     file = Path(path)
-    return {**timeline_payload(settings), "file": file.name, "version": file.stat().st_mtime_ns,
+    return {**timeline_payload(settings), "file": file.name, "version": _mix_version(file),
             "title": settings.get("title") or "", "word_timing": bool(settings.get("word_timing")),
             **({"tts_engine": settings["tts_engine"]} if settings.get("tts_engine") else {}),
             **({"breeze_translate_mode": settings["breeze_translate_mode"]} if settings.get("breeze_translate_mode") else {}),
@@ -601,6 +616,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     # Files -----------------------------------------------------------------
     @app.get(f"{api}/audio", include_in_schema=False)
     def project_audio(name: str, request: Request):
+        version = ""
         with found():
             owner_of(request)
             with project_lock(name):
@@ -609,6 +625,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                     soundtrack = applied_music(data)
                     try:
                         path = mixed_audio(result, soundtrack, clips)
+                        version = _mix_version(result, music_mix_id(soundtrack))
                     except H3Error:
                         if music_clip(clips, soundtrack) is None:
                             path = Path(result)
@@ -616,7 +633,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                             raise
                 else:
                     path = None
-        return file_response(path, cache="private, no-cache")
+        return file_response(path, cache=_media_cache(request, version))
 
     @app.post(f"{api}/project/send-to-avatar", include_in_schema=False)
     @guarded
@@ -655,11 +672,13 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         """One line's saved take, before staging and effects; only takes of the project's mix."""
         with found():
             owner_of(request)
-            _, result = project(name)
+            data, result = project(name)
         keys = {chunk.get("take") for chunk in result_settings(result).get("chunks") or []} if result else set()
         if not key.isalnum() or key not in keys:
             raise not_found()
-        return file_response(Path(takes_dir()) / f"{key}.wav", media_type="audio/wav")
+        version = _mix_version(result, music_mix_id(applied_music(data)))
+        return file_response(Path(takes_dir()) / f"{key}.wav", media_type="audio/wav",
+                             cache=_media_cache(request, version))
 
     @app.get(f"{api}/project/music/audio", include_in_schema=False)
     def project_music_audio(name: str, request: Request):
@@ -671,7 +690,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 path = music_clip(clips, data)
         if path is None or not path.is_file():
             raise not_found()
-        return file_response(path, cache="private, no-cache")
+        return file_response(path, cache=_media_cache(request, music_track(data)))
 
     @app.get(f"{api}/subtitles", include_in_schema=False)
     def project_subtitles(name: str, request: Request, format: str = "srt"):
@@ -1363,15 +1382,16 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
             return not_found("Speak the project first.")
         mix_settings = result_settings(result)
         mix = result_payload(result, mix_settings)
-        audio_path = mixed_audio(clips, data, result)
+        soundtrack = applied_music(data)
+        audio_path = mixed_audio(result, soundtrack, clips)
         tracks = virtual_host_store.build_soundstage_avatar_tracks(
             Path(audio_path),
             (mix or {}).get("lines") or (),
         )
-        has_ver = bool(str(request.query_params.get("v") or "").strip())
+        version = _mix_version(result, music_mix_id(soundtrack))
         return JSONResponse(
             content=tracks,
-            headers={"Cache-Control": "private, max-age=300" if has_ver else "private, no-cache"},
+            headers={"Cache-Control": _media_cache(request, version)},
         )
 
     register_project_busy_check(app, "soundstage", _is_soundstage_busy)

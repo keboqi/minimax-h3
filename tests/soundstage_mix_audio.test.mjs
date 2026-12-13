@@ -8,7 +8,7 @@ test("export retries the same project and version after a temporary 404", async 
   let calls = 0;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     assert.equal(path, url);
-    assert.equal(options.cache, "no-store");
+    assert.equal(options.cache, calls ? "reload" : "default");
     return ++calls === 1 ? new Response(null, {status: 404}) : new Response("mix");
   });
   const messages = [];

@@ -34,7 +34,7 @@ from h3_app.gpt_image import (
     gpt_image_credentials,
     gpt_image_max_concurrency,
 )
-from h3_app.hosted_image import HOSTED_IMAGE_PROVIDERS, MAI_IMAGE, NANO_BANANA, hosted_image_endpoint
+from h3_app.hosted_image import GEMINI_NANO_BANANA_3, HOSTED_IMAGE_PROVIDERS, MAI_IMAGE, NANO_BANANA, hosted_image_endpoint
 from h3_models import QWEN_IMAGE21_MODEL_CHOICES, QWEN_IMAGE21_TEXT_ENCODER_CHOICES
 
 BASE_IMAGE_MODELS: dict[str, dict[str, Any]] = {
@@ -96,7 +96,7 @@ EDIT_IMAGE_MODELS: dict[str, dict[str, Any]] = {
         "requires_gpu": True,
     },
     "nano_banana": {
-        "label": "Nano Banana (Gemini API)",
+        "label": "Nano Banana 3 (Gemini API)",
         "family": "nano_banana",
         "requires_gpu": False,
     },
@@ -112,6 +112,7 @@ EDIT_IMAGE_MODELS: dict[str, dict[str, Any]] = {
     },
 }
 DEFAULT_EDIT_IMAGE_MODEL = "ideogram46"
+DEFAULT_PARTMAP_MODEL = NANO_BANANA
 
 
 def image_model_available(model_key: str, *, gpu_available: bool) -> bool:
@@ -263,7 +264,7 @@ def _run_cloud_image_model(
             aspect = "3:2"
         gen = generate_hosted_image(
             model_key,
-            provider.default_model,
+            GEMINI_NANO_BANANA_3 if is_edit and model_key == NANO_BANANA else provider.default_model,
             "1K",
             1,
             prompt,

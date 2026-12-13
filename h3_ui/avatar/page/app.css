@@ -1159,7 +1159,22 @@ dialog.library {
 
 /* ---- Split Layer Inspector & Cut Loupe Workbench ---- */
 .vh-layers-dialog {
-  width: min(1180px, 96vw);
+  width: min(1360px, 96vw);
+}
+.vh-layers-main, .vh-layer-loupe, .vh-layer-card { min-width: 0; }
+.vh-layers-dialog .seg { flex-wrap: wrap; }
+.vh-layers-dialog .vh-modal-head { flex-shrink: 0; }
+.vh-layers-dialog .vh-modal-body { overscroll-behavior: contain; }
+#vh-layers-cpu-note {
+  white-space: normal;
+  height: auto;
+  flex-shrink: 0;
+  border-radius: 8px;
+}
+#vh-layers-host-pill {
+  max-width: min(240px, 70vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .vh-layers-workbench {
   display: grid;
@@ -1179,10 +1194,11 @@ dialog.library {
 }
 .vh-layers-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 154px), 1fr));
   gap: 10px;
-  max-height: 58vh;
+  max-height: 62vh;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 2px;
 }
 .vh-layer-card {
@@ -1200,14 +1216,15 @@ dialog.library {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 26%, transparent);
 }
 .vh-layer-card.is-focused {
-  border-color: var(--info-line);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
 }
 .vh-layer-card.is-reference {
   border-style: dashed;
 }
 .vh-layer-thumb {
   width: 100%;
-  aspect-ratio: 4 / 5;
+  height: clamp(112px, 16vh, 168px);
   border-radius: 7px;
   overflow: hidden;
   background: #0e1715;
@@ -1255,6 +1272,14 @@ dialog.library {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.vh-layer-head .mono, .vh-layer-actions .btn { flex-shrink: 0; }
+.vh-layer-actions .mono {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.vh-loupe-meta-box { overflow-wrap: anywhere; }
+.vh-loupe-meta-box .mono { text-align: right; min-width: 0; }
 .vh-layer-actions {
   display: flex;
   align-items: center;
@@ -1278,7 +1303,7 @@ dialog.library {
   gap: 8px;
 }
 .vh-loupe-stage {
-  height: 248px;
+  height: clamp(220px, 32vh, 380px);
   border-radius: 9px;
   border: 1px solid var(--cinema-border);
   background: #0e1715;
@@ -1287,7 +1312,7 @@ dialog.library {
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  padding: 10px;
+  padding: 44px 10px 10px;
 }
 .vh-loupe-stage .vh-stage-tag {
   position: absolute;
@@ -1311,8 +1336,8 @@ dialog.library {
   border: 1px solid var(--border);
 }
 .vh-loupe-stage img {
-  max-width: 100%;
-  max-height: 100%;
+  width: 100%;
+  height: 100%;
   object-fit: contain;
   display: block;
 }
@@ -1327,6 +1352,15 @@ dialog.library {
 }
 
 @media (max-width: 960px) {
+  .vh-layers-grid {
+    max-height: 38vh;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 130px), 1fr));
+  }
+  .vh-layers-dialog .vh-modal-body { padding: 10px; }
+  .vh-layers-dialog .vh-modal-head { padding: 10px; }
+  .vh-layers-dialog .row { min-width: 0; }
+  .vh-layers-dialog .vh-modal-head .seg-btn { white-space: normal; }
+  .vh-layer-actions { flex-wrap: wrap; }
   .vh-workspace,
   .vh-creator-grid,
   .vh-layers-workbench {

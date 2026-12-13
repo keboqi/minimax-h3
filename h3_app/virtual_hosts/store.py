@@ -462,11 +462,22 @@ class PodcastAvatarStore:
                 raise
             return target
 
+    @staticmethod
+    def package_revision(pkg: Path) -> str:
+        try:
+            stat = pkg.stat()
+        except FileNotFoundError:
+            return ""
+        if not stat.st_size:
+            return ""
+        return f"{stat.st_mtime_ns:x}-{stat.st_size:x}-{_SMALL_CANVAS[0]}x{_SMALL_CANVAS[1]}"
+
     def list_presets(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for item in BAOCUT_BUILTIN_HOSTS:
             aid = item["id"]
             pkg = self.baocut_dir / f"{aid}.bcpuppet"
+            revision = self.package_revision(pkg)
             out.append({
                 "id": aid,
                 "name": item["name"],
@@ -477,7 +488,8 @@ class PodcastAvatarStore:
                 "look": item["look"],
                 "source": "baocut",
                 "license": "MIT",
-                "cached": pkg.is_file() and pkg.stat().st_size > 0,
+                "cached": bool(revision),
+                "asset_rev": revision,
             })
         for entry in self._load_custom_index():
             aid = str(entry.get("id") or "").strip()
@@ -497,6 +509,7 @@ class PodcastAvatarStore:
                 "source": "custom",
                 "license": "Custom",
                 "cached": True,
+                "asset_rev": self.package_revision(pkg),
                 "has_sources": self.has_editable_sources(aid),
                 "can_upgrade": self.can_upgrade_rig(aid),
                 "updated_at": str(entry.get("updated_at") or entry.get("created_at") or ""),
@@ -704,6 +717,27 @@ class PodcastAvatarStore:
         if not aid or not aid.startswith("custom-"):
             raise H3Error("Only custom virtual hosts have editable layer sources.")
         return self.custom_dir / f"{aid}.sources"
+
+    def source_thumbnail(self, avatar_id: str, path: Path) -> Path | None:
+        """Cache workbench previews separately from the editable source PNGs."""
+        from PIL import Image
+
+        revision = self.package_revision(path)
+        if not revision:
+            return None
+        target = self.root / ".small" / normalize_avatar_id(avatar_id) / "sources" / f"{path.stem}-{revision}.webp"
+        with path_lock(target):
+            if target.is_file() and target.stat().st_size:
+                return target
+            with Image.open(path) as image:
+                if image.width <= _SMALL_CANVAS[0] and image.height <= _SMALL_CANVAS[1]:
+                    return None
+                image.thumbnail(_SMALL_CANVAS, Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                image.save(buf, "WEBP", lossless=True, method=1)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_bytes(target, buf.getvalue())
+            return target
 
     def has_editable_sources(self, avatar_id: str) -> bool:
         aid = normalize_avatar_id(avatar_id)

@@ -30,7 +30,7 @@ from .prompts import (
     resolve_avatar_style,
 )
 from .providers import (
-    BASE_IMAGE_MODELS, DEFAULT_BASE_IMAGE_MODEL, DEFAULT_EDIT_IMAGE_MODEL, EDIT_IMAGE_MODELS,
+    BASE_IMAGE_MODELS, DEFAULT_BASE_IMAGE_MODEL, DEFAULT_EDIT_IMAGE_MODEL, DEFAULT_PARTMAP_MODEL, EDIT_IMAGE_MODELS,
     _run_base_image_model, _run_layer_edit, image_model_available as image_model_available,
     layer_edit_concurrency, private_image_runtime,
 )
@@ -220,11 +220,10 @@ def _render_layers(
     *, keys: list[str], base: Path, output: Path, width: int, height: int,
     edit_model: str, snapback: bool, seed: int, steps: int, services: Any,
     runtime: RuntimeConfig, report: Callable[[str], None], note: str = "",
-    resume: bool = False,
+    resume: bool = False, partmap_model: str = DEFAULT_PARTMAP_MODEL,
 ) -> None:
     """Render edit layers (sequential for local GPU, parallel for cloud API models)."""
     specs = _editable_layer_specs()
-    label = EDIT_IMAGE_MODELS[edit_model]["label"]
     # Only interrupted draft builds can resume. An explicit regeneration always
     # requests fresh samples, even if the seed and prompt haven't changed.
     checkpoint = output / "pending.json"
@@ -247,12 +246,14 @@ def _render_layers(
     def _run_one(key: str) -> None:
         nonlocal done_count
         spec = specs[key]
+        model = partmap_model if key == "partmap" else edit_model
+        label = EDIT_IMAGE_MODELS[model]["label"]
         target = output / spec["filename"]
         prompt = spec["prompt"] + (f" Additional adjustment: {note}" if note else "")
         align = snapback and spec["snapback"]
         signature = ""
         if resume:
-            inputs = [base_hash, edit_model, prompt, width, height, align, seed, steps]
+            inputs = [base_hash, model, prompt, width, height, align, seed, steps]
             signature = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
             with state_lock:
                 cached = completed.get(key) == signature and target.is_file()
@@ -276,7 +277,7 @@ def _render_layers(
             report(f"[{min(done_count + 1, total)}/{total}] {label}: {spec['label']}…")
         with private_image_runtime(runtime) as private:
             result = _run_layer_edit(
-                edit_model=edit_model, prompt=prompt, width=width, height=height,
+                edit_model=model, prompt=prompt, width=width, height=height,
                 reference_images=(str(base),), snapback=align, seed=seed, steps=steps,
                 services=services, runtime=private, progress=lambda _m: None,
             )
@@ -557,7 +558,7 @@ def _list_bundled_cuts(
     except Exception:
         return []
     try:
-        pkg_rev = _file_rev(avatar_store.resolve_package_path(avatar_id))
+        pkg_rev = avatar_store.package_revision(avatar_store.resolve_package_path(avatar_id))
     except Exception:
         pkg_rev = ""
     cuts: list[dict[str, Any]] = []
@@ -642,6 +643,7 @@ def clean_avatar_sources(avatar_store: podcast_avatars.PodcastAvatarStore, avata
         avatar_store.read_model_json(aid)
         draft_id = str(_source_metadata(sources).get("draft_id") or "")
         shutil.rmtree(sources)
+        shutil.rmtree(avatar_store.root / ".small" / aid / "sources", ignore_errors=True)
 
     # Old imports may carry arbitrary metadata. Only a matching local build
     # can own a draft, and a subsequent build may still be using it.
@@ -826,7 +828,8 @@ def regenerate_avatar_layers(
     avatar_id: str,
     layer_keys: list[str] | tuple[str, ...],
     custom_note: str = "",
-    edit_model: str = DEFAULT_EDIT_IMAGE_MODEL,
+    edit_model: str = "",
+    auto_partmap: bool = False,
     seed: int = -1,
     steps: int = 12,
     rebundle: bool = False,
@@ -870,7 +873,10 @@ def regenerate_avatar_layers(
         use_snapback = bool(meta.get("snapback", True))
         eff_steps = max(6, min(30, int(steps or meta.get("steps") or 12)))
 
+        partmap_model = edit_model if not auto_partmap and edit_model in EDIT_IMAGE_MODELS else DEFAULT_PARTMAP_MODEL
         edit_key = edit_model if edit_model in EDIT_IMAGE_MODELS else DEFAULT_EDIT_IMAGE_MODEL
+        if clean_keys == ["partmap"]:
+            edit_key = partmap_model
         edit_spec = EDIT_IMAGE_MODELS[edit_key]
         if project is not None and edit_spec.get("requires_gpu", True):
             haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
@@ -879,7 +885,7 @@ def regenerate_avatar_layers(
             staged = Path(temp)
             _render_layers(
                 keys=clean_keys, base=base_png, output=staged, width=cw, height=ch,
-                edit_model=edit_key, snapback=use_snapback, seed=seed, steps=eff_steps,
+                edit_model=edit_key, partmap_model=partmap_model, snapback=use_snapback, seed=seed, steps=eff_steps,
                 services=services, runtime=runtime, report=report,
                 note=" ".join(str(custom_note or "").split()),
             )

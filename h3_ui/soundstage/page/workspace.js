@@ -785,8 +785,13 @@ export function startWorkspace() {
     if (andSeek) seek(result.lines[index].start);
   }
 
+  function takeUrl(take) {
+    const version = state.project.result?.version || "";
+    return `${API}${named(`/take?key=${encodeURIComponent(take.key)}&v=${encodeURIComponent(version)}`)}`;
+  }
+
   function toggleTake(take) {
-    const url = `${API}${named(`/take?key=${encodeURIComponent(take.key)}`)}`;
+    const url = takeUrl(take);
     if (!takeAudio.paused && takeAudio.dataset.key === take.key) { takeAudio.pause(); return; }
     playback.pause();
     if (takeAudio.dataset.key !== take.key) {
@@ -1839,7 +1844,7 @@ export function startWorkspace() {
   const scriptView = createScriptView({
     state, $: (...args) => $(...args), h, svg, toneColor, scriptSpeakers, paintEditor, NAME, clock, rows,
     previewAudio,
-    takeUrl: (take) => `${API}${named(`/take?key=${encodeURIComponent(take.key)}`)}`,
+    takeUrl,
     toast,
     onEstimate: () => layout.renderScriptOverview(state.project, state.estimate),
     onJumpToTimeline: (info) => jump.jumpToTimeline(info),

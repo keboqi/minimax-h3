@@ -21,13 +21,13 @@ window.H3PodcastAvatar = (() => {
 
   // ---- Shared Puppet Asset Cache ----
   const modelCaches = { full: new Map(), small: new Map() };
-  const puppetRevs = new Map(); // avatarId -> cache-busting timestamp
+  const puppetRevs = new Map(); // Catalog revision or a timestamp for explicit retries.
 
-  function invalidatePuppet(avatarId) {
+  function invalidatePuppet(avatarId, revision = "") {
     const id = String(avatarId || "").trim();
     if (!id) return;
     for (const cache of Object.values(modelCaches)) cache.delete(id);
-    puppetRevs.set(id, Math.max(Date.now(), (puppetRevs.get(id) || 0) + 1));
+    puppetRevs.set(id, revision || Math.max(Date.now(), (Number(puppetRevs.get(id)) || 0) + 1));
   }
 
   function loadImage(url) {
@@ -74,14 +74,20 @@ window.H3PodcastAvatar = (() => {
     const promise = (async () => {
       const enc = encodeURIComponent(id);
       const rev = puppetRevs.get(id);
-      const qs = rev ? `?v=${rev}` : "";
-      const res = await fetch(`${apiBase}/avatars/${enc}/model.json${qs}`, { signal: window.AbortSignal?.timeout?.(75000) });
+      const qs = rev ? `?v=${encodeURIComponent(rev)}` : "";
+      const res = await fetch(`${apiBase}/avatars/${enc}/model.json${qs}`, {
+        signal: window.AbortSignal?.timeout?.(75000),
+        cache: typeof rev === "string" ? "force-cache" : "default",
+      });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.detail || `Could not load avatar ${id} (${res.status})`);
       }
       const model = await res.json();
-      const textureQuery = small ? (qs ? qs + "&size=small" : "?size=small") : qs;
+      // Stages that don't open the catalog get the same stable texture URLs from the model.
+      const assetRev = res.headers?.get("X-Avatar-Revision") || rev;
+      const version = assetRev ? `?v=${encodeURIComponent(assetRev)}` : "";
+      const textureQuery = small ? (version ? version + "&size=small" : "?size=small") : version;
       const corePaths = new Set();
       const exprPaths = new Set();
       const expressionFiles = new Map();
@@ -100,7 +106,7 @@ window.H3PodcastAvatar = (() => {
       }
       const toEntry = (rel) => {
         const path = `${apiBase}/avatars/${enc}/tex/${rel.split("/").map(encodeURIComponent).join("/")}`;
-        return { rel, url: path + textureQuery, original: path + qs };
+        return { rel, url: path + textureQuery, original: path + version };
       };
       const textures = new Map();
       // Load core body/face/eye/mouth layers first with max 3 concurrent requests so audio stem streams never starve.
@@ -900,6 +906,9 @@ window.H3PodcastAvatar = (() => {
       const id = String(cfg?.avatar_id || "").trim();
       const options = { flipX: cfg?.flip_x, scale: cfg?.scale };
       if (cfg?.forceReload) invalidatePuppet(id);
+      else if (id && cfg?.asset_rev && cfg.asset_rev !== puppetRevs.get(id)) {
+        invalidatePuppet(id, cfg.asset_rev);
+      }
       if (id && renderer.puppet?.id === id && renderer.puppet.rev === puppetRevs.get(id)) {
         renderer.setPuppet(renderer.puppet, options);
         update(id, false, null);
