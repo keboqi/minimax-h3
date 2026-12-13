@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+import secrets
 import tempfile
 from typing import Any, Callable, Iterator
 
@@ -395,6 +397,43 @@ def install_avatar_routes(
             "Cache-Control": versioned_cache if v and v == revision else "private, no-cache",
             "X-Avatar-Revision": revision,
         })
+
+    @app.get(f"{api}/avatars/{{avatar_id}}/preview", include_in_schema=False)
+    @guarded
+    def avatar_preview_route(avatar_id: str, request: Request, v: str = "", expressions: bool = False):
+        store = avatar_store()
+        revision = store.package_revision(store.resolve_package_path(avatar_id))
+        # Revalidate a stage opened without a catalog without reading any texture files.
+        def preview_headers(rev: str) -> dict[str, str]:
+            return {
+                "Cache-Control": versioned_cache if v else "private, no-cache",
+                "ETag": f'W/"preview-1-{int(expressions)}-{rev}"',
+                "X-Avatar-Revision": rev,
+            }
+
+        headers = preview_headers(revision)
+        if (not v or v == revision) and request.headers.get("if-none-match") == headers["ETag"]:
+            return Response(status_code=304, headers=headers)
+        revision, model, images = store.preview_textures(avatar_id, expressions=expressions)
+        if v and v != revision:
+            return Response(status_code=409, headers={"Cache-Control": "no-store"})
+        # Use the browser's native multipart parser. Names have passed the package path allowlist.
+        boundary = secrets.token_hex(16)
+        parts = []
+        if not expressions:
+            parts.extend((
+                f'--{boundary}\r\nContent-Disposition: form-data; name="@model"\r\n\r\n'.encode("ascii"),
+                json.dumps(model, separators=(",", ":")).encode(), b"\r\n",
+            ))
+        for name, data in images.items():
+            parts.extend((
+                (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; filename="cut"\r\n'
+                 'Content-Type: application/octet-stream\r\n\r\n').encode("ascii"),
+                data, b"\r\n",
+            ))
+        parts.append(f"--{boundary}--\r\n".encode("ascii"))
+        return Response(b"".join(parts), media_type=f"multipart/form-data; boundary={boundary}",
+                        headers=preview_headers(revision))
 
     @app.get(f"{api}/avatars/{{avatar_id}}/tex/{{tex_path:path}}", include_in_schema=False)
     @guarded

@@ -461,7 +461,11 @@ export async function renderMP4(options) {
     if (globalThis.H3PodcastAvatar && uniqueIds.length) {
       const useSmall = width < 1920;
       for (const id of uniqueIds) {
-        loaders.push(globalThis.H3PodcastAvatar.loadPuppet(id, "/soundstage/api", useSmall).then(p => { if (p) puppets.set(id, p); }).catch(() => {}));
+        loaders.push(globalThis.H3PodcastAvatar.loadPuppet(id, "/soundstage/api", useSmall).then(async p => {
+          if (!p) return;
+          await p.ensureExpressions?.();
+          puppets.set(id, p);
+        }).catch(() => {}));
       }
     }
     if (options.projectName && uniqueIds.length) {

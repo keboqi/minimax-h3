@@ -120,7 +120,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
   const preloaded = new Set();
   const warmedShots = new WeakSet();
   let timeline = null;
-  let lastMaskShot = null, lastMaskBackground = null;
+  let lastMaskShot = null, lastMaskBackground = null, lastPlaying;
   let activeShot = -1, lanes = null, list = null;
   let observedOverlay = null;
   let currentFrame = null;
@@ -361,6 +361,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     const engine = $("effects-engine");
     const layers = {back, front, overlay};
     const frame = stageFrame(shots, time);
+    showStageStills(layers, frame);
     currentFrame = frame;
     const stillsEl = back.parentElement;
     if (stillsEl !== boundStillsEl) {
@@ -368,10 +369,12 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
       stageInteractor.bind(stillsEl);
       updateStageInteractUi();
     }
-    if (frame.shot !== lastMaskShot || frame.background !== lastMaskBackground) {
+    const playing = !getPlayer?.()?.paused;
+    if (frame.shot !== lastMaskShot || frame.background !== lastMaskBackground || playing !== lastPlaying) {
+      lastPlaying = playing;
       lastMaskShot = frame.shot;
       lastMaskBackground = frame.background;
-      const relevant = [frame.background, ...shots.slice(frame.index, frame.index + 2)];
+      const relevant = [frame.background, ...shots.slice(frame.index, frame.index + (playing ? 2 : 1))];
       const assetLoads = [];
       if (relevant.some((shot) => shot.effect_layers?.some((layer) => layer.mask_url || layer.mask_urls?.length))) {
         assetLoads.push(preloadEffectMasks(relevant));
@@ -390,7 +393,6 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
       }
       updateStageInteractUi();
     }
-    showStageStills(layers, frame);
     paintStage(layers, frame, enabled, (backend, hasEffects) => {
       if (!engine) return;
       const inactive = video.effects_enabled === false ? "Off" : !enabled ? "Paused"
@@ -398,6 +400,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
       const label = `Effects engine · ${backend ?? inactive}`;
       if (engine.textContent !== label) engine.textContent = label;
     }, enabled ? stageInteractor.getState(frame.shot) : null);
+    if (!playing) return;
     // Fetch the next images before they are due, so a cut never waits on the network.
     for (let i = frame.index + 1; i < Math.min(shots.length, frame.index + 3); i++) {
       const {url} = shots[i];
@@ -419,9 +422,9 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
         "aria-pressed": String(row.index === state.shotPick),
         "aria-label": `Shot ${row.index + 1}, ${clock(row.start)}: ${row.beat} (${STATUS[row.status][0]})`,
         title: `Shot ${row.index + 1} · ${row.beat}`,
-        style: {...place(row.start, row.end), ...(row.image ? {backgroundImage: `url("${row.image}")`} : {})},
+        style: place(row.start, row.end),
         onclick: (event) => { event.stopPropagation(); pickShot(row.index); },
-      }, h("span", {"aria-hidden": "true"}, row.index + 1))));
+      }, shotThumbnail(row), h("span", {"aria-hidden": "true"}, row.index + 1))));
       lanes.push({name: h("span", {class: "lane-name shot-lane-name"}, "Images"), lane});
     }
     const applied = new Map((state.project.video?.effect_enhancement?.shots || [])
@@ -444,9 +447,14 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     return h("span", {class: `status ${name}`}, label);
   }
 
+  function shotThumbnail(row) {
+    return row.image ? h("img", {loading: "lazy", decoding: "async", fetchpriority: "low",
+      src: `${row.image}&thumb=true`, alt: ""}) : null;
+  }
+
   function thumb(row) {
     return h("span", {class: "shot-thumb"},
-      row.image ? h("img", {src: row.image, alt: "", loading: "lazy"}) : h("span", {class: "shot-empty"}, "Not drawn"),
+      shotThumbnail(row) || h("span", {class: "shot-empty"}, "Not drawn"),
       h("span", {class: "shot-number"}, row.index + 1));
   }
 

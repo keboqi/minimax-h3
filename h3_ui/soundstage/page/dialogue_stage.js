@@ -1,6 +1,8 @@
 // Sound Stage enhanced game-dialogue subtitle & multi-character virtual host stage.
 // Supports 4 styles: classic, vn (Visual Novel), rpg (RPG Portrait Box), cinema (Cinematic Letterbox).
 
+import {createHostLoader} from "./host_loader.js";
+
 const NARRATOR_RE = /^(narrator|旁白|storyteller|story teller)$/i;
 const CONVERSATION_WINDOW_SEC = 18;
 
@@ -176,8 +178,15 @@ export function sampleSpeakerLip(speakerKey, time, activeLines, tracks) {
  * Live interactive Sound Stage game-dialogue overlay controller.
  * Manages multi-character animated canvases + styled dialogue box inside `#video-stage`.
  */
-export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes }) {
-  const rigs = new Map();      // speakerKey -> { rig, renderer, canvas, slotEl, avatarId, lastLineIdx }
+export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes, onHostChange, loadHost }) {
+  const rigs = new Map();
+  const loader = createHostLoader({
+    load: loadHost || ((id, priority) => window.H3PodcastAvatar.loadPuppet(id, apiBase, true, {priority})),
+    changed: onHostChange,
+  });
+  let roster = null;
+  let stageKey = "";
+  let status = null;
   let rootEl = null;
   let charsEl = null;
   let boxEl = null;
@@ -214,6 +223,8 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes 
     if (!projectName || !mixVersion) return;
     const key = `${projectName}:${mixVersion}`;
     if (tracksKey === key || tracksLoading === key) return;
+    tracks = null;
+    tracksKey = "";
     tracksLoading = key;
     try {
       const url = `${apiBase}/avatar-tracks?name=${encodeURIComponent(projectName)}&v=${encodeURIComponent(mixVersion)}`;
@@ -222,11 +233,14 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes 
       const data = await res.json();
       if (tracksLoading !== key) return;
       tracks = data;
-      tracksKey = key;
     } catch {
       // Fallback lip-sync stays active
     } finally {
-      if (tracksLoading === key) tracksLoading = "";
+      // Keep fallback lip-sync for this mix instead of retrying on every playback tick.
+      if (tracksLoading === key) {
+        tracksKey = key;
+        tracksLoading = "";
+      }
     }
   }
 
@@ -234,6 +248,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes 
     tracks = null;
     tracksKey = "";
     tracksLoading = "";
+    roster = null;
   }
 
   function getOrCreateRig(entry) {
@@ -249,7 +264,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes 
       const seed = (entry.key.charCodeAt(0) || 1) * 0.73 + rigs.size * 1.41;
       const rig = new Avatar.HostRigState(seat, seed);
       const renderer = new Avatar.PuppetCanvasRenderer(canvas);
-      rec = { rig, renderer, canvas, slotEl, nameplate, avatarId: "", loadingId: "", lastLineIdx: -1 };
+      rec = { rig, renderer, canvas, slotEl, nameplate, lastLineIdx: -1 };
       rigs.set(entry.key, rec);
       charsEl?.append(slotEl);
     }
@@ -259,17 +274,10 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes 
     rec.renderer.flipX = autoFlip;
     rec.rig.seat = entry.slot === "right" ? 1 : -1;
 
-    if (rec.avatarId !== entry.avatarId && rec.loadingId !== entry.avatarId) {
-      rec.loadingId = entry.avatarId;
-      Avatar.loadPuppet(entry.avatarId, apiBase, true)
-        .then((puppet) => {
-          if (rec.loadingId !== entry.avatarId) return;
-          rec.avatarId = entry.avatarId;
-          rec.renderer.setPuppet(puppet, { flipX: rec.renderer.flipX });
-        })
-        .catch(() => {
-          if (rec.loadingId === entry.avatarId) rec.loadingId = "";
-        });
+    const puppet = loader.get(entry.avatarId)?.puppet;
+    if (rec.renderer.puppet !== puppet) {
+      rec.renderer.setPuppet(puppet, { flipX: autoFlip });
+      rec.lastLineIdx = -1;
     }
     return rec;
   }
@@ -324,23 +332,14 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes 
 
   function stepFrame(dt, nowPlaying) {
     if (!stateRef || !rootEl || rootEl.hidden) return;
-    const { style, time, lines, speakers, portrait } = stateRef;
-    const avatarMap = buildSpeakerAvatarMap(speakers);
-    const { cast, activeLines, primaryLine } = computeStageCast(lines, avatarMap, time, style, { portrait });
-
-    const activeKeys = new Set(cast.map((c) => c.key));
-    for (const [key, rec] of rigs.entries()) {
-      if (!activeKeys.has(key)) {
-        rec.slotEl.classList.add("is-leaving");
-        rec.slotEl.hidden = true;
-      }
-    }
+    const { style, time, avatarMap, cast, activeLines, primaryLine } = stateRef;
 
     // Check if anyone else is speaking (for listening reactions).
     const anySpeaking = activeLines.length > 0;
     const anyMouth = anySpeaking ? 0.45 : 0;
 
     for (const entry of cast) {
+      if (!loader.get(entry.avatarId)?.puppet) continue;
       const rec = getOrCreateRig(entry);
       if (!rec) continue;
       rec.slotEl.hidden = false;
@@ -372,6 +371,43 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes 
     renderDialogueBox(style, activeLines, primaryLine, time, avatarMap);
     rootEl.classList.toggle("has-left-char", cast.some((c) => c.slot === "left"));
     rootEl.classList.toggle("has-right-char", cast.some((c) => c.slot === "right"));
+
+  }
+
+  function updateCast(style, time, lines, speakers, portrait, playing) {
+    const newRoster = roster?.lines !== lines || roster?.speakers !== speakers;
+    if (newRoster) {
+      const avatarMap = buildSpeakerAvatarMap(speakers);
+      const ids = new Set();
+      for (const line of lines) {
+        const speaker = avatarMap.get(String(line.speaker || "").trim().toLowerCase());
+        if (speaker) ids.add(speaker.avatarId);
+      }
+      roster = { lines, speakers, avatarMap, ids };
+    }
+    const { avatarMap, ids } = roster;
+    const scene = computeStageCast(lines, avatarMap, time, style, { portrait });
+    stateRef = { style, time, playing, avatarMap, ...scene };
+    const onStage = scene.cast.map(entry => entry.avatarId);
+    const key = onStage.join("|");
+    if (newRoster || stageKey !== key) {
+      stageKey = key;
+      loader.schedule(onStage, ids);
+    }
+    // A late result must never put an earlier speaker back into a reused slot.
+    for (const [speaker, rec] of rigs) {
+      const entry = scene.cast.find(item => item.key === speaker);
+      rec.slotEl.hidden = !entry || !loader.get(entry.avatarId)?.puppet;
+    }
+    status = null;
+    for (const entry of scene.cast) {
+      const host = loader.get(entry.avatarId);
+      if (host?.state === "failed") {
+        status = {message: `Couldn't load ${entry.name}`, error: host.error?.message, retryId: entry.avatarId};
+        break;
+      }
+      if (host?.state !== "ready") status ||= {message: `Loading host · ${entry.name}…`};
+    }
   }
 
   function ensureLoop() {
@@ -397,14 +433,15 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes 
     const active = Boolean(subtitles && normStyle !== "classic" && stageEl && lines?.length);
     if (!active) {
       if (rootEl) rootEl.hidden = true;
+      status = null;
       return false;
     }
     ensureElements(stageEl);
     rootEl.hidden = false;
     rootEl.dataset.style = normStyle;
     rootEl.classList.toggle("is-portrait", Boolean(portrait));
-    stateRef = { style: normStyle, time, playing, lines, speakers, portrait, subtitles };
-    if (buildSpeakerAvatarMap(speakers).size > 0) {
+    updateCast(normStyle, time, lines, speakers, portrait, playing);
+    if (roster.ids.size > 0) {
       ensureTracks(projectName, mixVersion);
     }
     ensureLoop();
@@ -422,7 +459,9 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes 
     charsEl = null;
     boxEl = null;
     rigs.clear();
+    roster = null;
+    loader.clear();
   }
 
-  return { sync, clearTracks, destroy };
+  return { sync, clearTracks, destroy, status: () => status, retry: () => loader.retry(status?.retryId) };
 }

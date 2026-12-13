@@ -827,6 +827,21 @@ export function startWorkspace() {
     syncMiniPlayer();
     if (!result) return;
     const time = mix.currentTime || 0;
+    const stageEl = PLAYER_SCREENS.includes(state.screen) ? $("video-stage") : null;
+    const videoCfg = state.project.video || {};
+    const dialogueActive = dialogueStage.sync({
+      stageEl,
+      style: videoCfg.subtitle_style || "classic",
+      subtitles: Boolean(videoCfg.subtitles),
+      time,
+      playing: !mix.paused,
+      lines: result.lines,
+      speakers: state.project.speakers || [],
+      portrait: (videoCfg.stills?.orientation || videoCfg.orientation) === "portrait",
+      projectName: state.project.name,
+      mixVersion: result.version,
+    });
+    const hostStatus = dialogueActive && dialogueStage.status();
     const duration = result.duration || mix.duration || 0;
     const playhead = $("playhead");
     if (playhead && duration > 0) {
@@ -841,10 +856,15 @@ export function startWorkspace() {
     const clockText = $("clock");
     if (clockText) clockText.textContent = `${clock(time)} / ${clock(duration)}`;
     const status = $("playback-status");
-    const message = playback.status();
+    const message = playback.status() || hostStatus?.message || "";
     if (status && status.textContent !== message) {
       status.textContent = message;
       status.hidden = !message;
+    }
+    const retry = $("retry-stage-host");
+    if (retry) {
+      retry.hidden = !hostStatus?.retryId;
+      retry.title = hostStatus?.error || "";
     }
     const play = $("play");
     if (play) {
@@ -886,20 +906,6 @@ export function startWorkspace() {
     lastLit = lit;
     lastActive = state.screen === "mix" ? active : -1;
     paintStills(time);
-    const stageEl = $("video-stage");
-    const videoCfg = state.project.video || {};
-    const dialogueActive = dialogueStage.sync({
-      stageEl,
-      style: videoCfg.subtitle_style || "classic",
-      subtitles: Boolean(videoCfg.subtitles),
-      time,
-      playing: !mix.paused,
-      lines: result.lines,
-      speakers: state.project.speakers || [],
-      portrait: (videoCfg.stills?.orientation || videoCfg.orientation) === "portrait",
-      projectName: state.project.name,
-      mixVersion: result.version,
-    });
     const caption = $("video-caption");
     if (caption) {
       const line = active >= 0 ? result.lines[active] : null;
@@ -1852,6 +1858,12 @@ export function startWorkspace() {
   const {renderEstimate} = scriptView;
   const dialogueStage = createDialogueStage({
     apiBase: API,
+    onHostChange: sync,
+    async loadHost(id, priority) {
+      await initialCatalog;
+      const assetRev = avatarPicker?.findAvatar(id)?.asset_rev;
+      return window.H3PodcastAvatar.loadPuppet(id, API, true, {priority, assetRev});
+    },
     h,
     wordNodes: (line) => wordNodes(line),
   });
@@ -1861,7 +1873,11 @@ export function startWorkspace() {
       if (state.project && state.screen === "cast") renderCast();
     },
   });
-  avatarPicker?.loadCatalog().catch(() => {});
+  // Revisions enable immutable caching. If the catalog stalls, previews can still revalidate by ETag.
+  const initialCatalog = Promise.race([
+    avatarPicker?.loadCatalog().catch(() => {}),
+    new Promise(resolve => setTimeout(resolve, 2000)),
+  ]);
 
   function openSpeakerAvatarPicker(speaker) {
     if (!avatarPicker || !state.project || !speaker) return;
@@ -1954,6 +1970,7 @@ export function startWorkspace() {
   }
 
   const {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, wordNodes, renderFilters, renderLines, renderInspector, renderSettings} = createMix({
+    retryHost: dialogueStage.retry,
     state,
     $: (...args) => $(...args),
     h,
