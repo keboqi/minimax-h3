@@ -294,11 +294,14 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes 
 
       if (single) {
         const nameText = style === "vn" ? `【${primary.speaker}】` : style === "cinema" ? `${primary.speaker}：` : primary.speaker;
-        boxEl.replaceChildren(
+        const children = [
           h("div", { class: "gd-speaker-name" }, nameText),
           h("div", { class: "gd-dialogue-text" }, ...wordNodes(primary)),
-          style === "cinema" || style === "vn" ? h("span", { class: "gd-continue-arrow", "aria-hidden": "true" }, "▾") : null,
-        );
+        ];
+        if (style === "cinema" || style === "vn") {
+          children.push(h("span", { class: "gd-continue-arrow", "aria-hidden": "true" }, "▾"));
+        }
+        boxEl.replaceChildren(...children);
       } else {
         boxEl.replaceChildren(
           h("div", { class: "gd-multi-lines" },

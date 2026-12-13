@@ -52,13 +52,17 @@ from .project_visuals import planning_mix, save_project_plan
 
 VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_normal_model": str, "video_style": str,
                 "video_limit": int, "video_continuity": bool, "video_orientation": str, "video_subtitles": bool,
-                "video_subtitle_size": int, "video_subtitle_style": str, "video_effects": bool,
+                "video_subtitle_size": int, "video_subtitle_style": str,
+                "video_avatar_size": int, "video_dialogue_opacity": int,
+                "video_effects": bool,
                 "video_effects_override_reduced_motion": bool, "video_export_resolution": str}
 _FULL_VIDEO_PATCH_FIELDS = frozenset({"video_engine", "video_depth_model", "video_normal_model", "video_limit"})
 _PLAN_STATUS_PATCH_FIELDS = frozenset({"video_style", "video_orientation"})
 LIMITS = (1, 64)
 # The subtitles' size on the video, in percent of their usual size: lowest, highest, step.
 SUBTITLE_SIZES = (50, 200, 10)
+AVATAR_SIZES = (50, 160, 10)
+DIALOGUE_OPACITIES = (0, 100, 5)
 SUBTITLE_STYLES = (
     ("classic", "Classic"),
     ("vn", "Visual Novel"),
@@ -66,7 +70,12 @@ SUBTITLE_STYLES = (
     ("cinema", "Cinematic"),
 )
 SUBTITLE_STYLE_IDS = tuple(key for key, _ in SUBTITLE_STYLES)
-VIDEO_RANGES = {"video_limit": LIMITS, "video_subtitle_size": SUBTITLE_SIZES}
+VIDEO_RANGES = {
+    "video_limit": LIMITS,
+    "video_subtitle_size": SUBTITLE_SIZES,
+    "video_avatar_size": AVATAR_SIZES,
+    "video_dialogue_opacity": DIALOGUE_OPACITIES,
+}
 PLAN, DRAW, SAVE, PREVIEW, DEPTH, NORMAL = "plan", "draw", "save", "preview", "depth", "normal"
 VideoRun = PageRun
 
@@ -102,6 +111,8 @@ def video_settings(data: dict, engines: list) -> dict:
     subtitle_style = str(data.get("video_subtitle_style") or "classic").strip().lower()
     if subtitle_style not in SUBTITLE_STYLE_IDS:
         subtitle_style = "classic"
+    avatar_size = data.get("video_avatar_size")
+    dialogue_opacity = data.get("video_dialogue_opacity")
     return {"engine": engine, "depth_model": effect_depth.normalize_depth_model(data.get("video_depth_model")),
             "normal_model": effect_normal.normalize_normal_model(data.get("video_normal_model")),
             "style": style, "preset": visuals.preset_for(style), "limit": limit,
@@ -112,7 +123,9 @@ def video_settings(data: dict, engines: list) -> dict:
             "effects_enabled": data.get("video_effects") is not False,
             "effects_override_reduced_motion": data.get("video_effects_override_reduced_motion") is True,
             "subtitle_size": int(data.get("video_subtitle_size") or 100),
-            "subtitle_style": subtitle_style}
+            "subtitle_style": subtitle_style,
+            "avatar_size": int(100 if avatar_size is None else avatar_size),
+            "dialogue_opacity": int(88 if dialogue_opacity is None else dialogue_opacity)}
 
 
 _WARM_SOURCE_PRIORITY = {"fire": 0, "candle": 1, "lamp": 2}
@@ -626,6 +639,8 @@ def boot_payload(engines: list) -> dict:
             "style_uses": visuals.STYLE_USES, "default_style": visuals.DEFAULT_STYLE,
             "custom_style": visuals.CUSTOM_STYLE, "limits": list(LIMITS),
             "subtitle_sizes": list(SUBTITLE_SIZES),
+            "avatar_sizes": list(AVATAR_SIZES),
+            "dialogue_opacities": list(DIALOGUE_OPACITIES),
             "subtitle_styles": [{"id": key, "label": label} for key, label in SUBTITLE_STYLES],
             "plan_timeout": visuals.PLAN_TIMEOUT}
 

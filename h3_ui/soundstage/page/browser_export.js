@@ -78,6 +78,9 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
   const style = normalizeDialogueStyle(video.subtitle_style);
   const portrait = height > width;
   const scale = (video.subtitle_size || 100) / 100;
+  const avatarScale = (video.avatar_size ?? 100) / 100;
+  const boxScale = Math.max(0.75, Math.min(1.35, 0.5 + 0.5 * avatarScale));
+  const boxAlpha = Math.max(0, Math.min(1, (video.dialogue_opacity ?? 88) / 100));
   const avatarMap = buildSpeakerAvatarMap(speakers || []);
   const rigs = new Map();
   const Avatar = globalThis.H3PodcastAvatar;
@@ -131,18 +134,19 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
 
     let sw, sh, sx, sy;
     if (style === "vn") {
-      sw = width * (portrait ? 0.48 : 0.34);
-      sh = height * (portrait ? 0.46 : 0.76);
-      sy = height * (portrait ? 0.32 : 0.04);
+      sw = width * (portrait ? 0.48 : 0.34) * avatarScale;
+      sh = height * (portrait ? 0.46 : 0.76) * avatarScale;
+      const vnBottom = Math.max(0.14, Math.min(0.32, (portrait ? 0.22 : 0.20) * boxScale));
+      sy = height * (1 - vnBottom) - sh;
       sx = entry.slot === "left" ? width * 0.03 : entry.slot === "right" ? width - sw - width * 0.03 : (width - sw) * 0.5;
     } else if (style === "rpg") {
-      sw = width * (portrait ? 0.30 : 0.22);
-      sh = height * (portrait ? 0.34 : 0.54);
+      sw = width * (portrait ? 0.30 : 0.22) * avatarScale;
+      sh = height * (portrait ? 0.34 : 0.54) * avatarScale;
       sy = height - sh - height * 0.05;
       sx = entry.slot === "left" ? width * 0.035 : width - sw - width * 0.035;
     } else {
-      sw = width * (portrait ? 0.32 : 0.24);
-      sh = height * (portrait ? 0.34 : 0.52);
+      sw = width * (portrait ? 0.32 : 0.24) * avatarScale;
+      sh = height * (portrait ? 0.34 : 0.52) * avatarScale;
       sy = height - sh;
       sx = entry.slot === "right" ? width - sw - width * 0.015 : width * 0.015;
     }
@@ -184,8 +188,8 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
     if (!cast.length && !linesToShow.length) return false;
 
     if (style === "cinema") {
-      ctx.fillStyle = "#000";
-      ctx.fillRect(0, 0, width, height * 0.11);
+      ctx.fillStyle = `rgba(0, 0, 0, ${boxAlpha.toFixed(3)})`;
+      ctx.fillRect(0, 0, width, height * Math.max(0.08, Math.min(0.16, 0.11 * boxScale)));
     }
 
     if (style === "vn") {
@@ -198,41 +202,49 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
       const fontPx = Math.round(Math.max(14, Math.min(40, width * 0.021 * scale)));
       let bx, by, bw, bh, padL, padR;
       if (style === "vn") {
-        bx = width * 0.04; bw = width * 0.92; bh = height * 0.24; by = height - bh - height * 0.03;
+        bx = width * 0.04; bw = width * 0.92; bh = height * Math.max(0.16, Math.min(0.34, 0.24 * boxScale)); by = height - bh - height * 0.03;
         padL = fontPx * 1.1; padR = fontPx * 1.1;
-        const grad = ctx.createLinearGradient(0, by, 0, by + bh);
-        grad.addColorStop(0, "rgba(14, 34, 48, 0.88)");
-        grad.addColorStop(1, "rgba(10, 22, 34, 0.92)");
-        ctx.fillStyle = grad;
-        ctx.strokeStyle = "rgba(165, 224, 240, 0.55)";
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.roundRect(bx, by, bw, bh, 8);
-        ctx.fill();
-        ctx.stroke();
+        if (boxAlpha > 0) {
+          const grad = ctx.createLinearGradient(0, by, 0, by + bh);
+          grad.addColorStop(0, `rgba(14, 34, 48, ${boxAlpha.toFixed(3)})`);
+          grad.addColorStop(1, `rgba(10, 22, 34, ${Math.min(1, boxAlpha * 1.05).toFixed(3)})`);
+          ctx.fillStyle = grad;
+          ctx.strokeStyle = `rgba(165, 224, 240, ${(boxAlpha * 0.62).toFixed(3)})`;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, bw, bh, 8);
+          ctx.fill();
+          ctx.stroke();
+        }
       } else if (style === "rpg") {
-        bx = width * 0.03; bw = width * 0.94; bh = height * 0.25; by = height - bh - height * 0.04;
-        padL = hasLeft ? width * (portrait ? 0.32 : 0.25) : fontPx * 1.2;
-        padR = hasRight ? width * (portrait ? 0.32 : 0.25) : fontPx * 1.2;
-        ctx.fillStyle = "rgba(20, 15, 11, 0.90)";
-        ctx.strokeStyle = "rgba(217, 173, 98, 0.6)";
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.roundRect(bx, by, bw, bh, 12);
-        ctx.fill();
-        ctx.stroke();
+        bx = width * 0.03; bw = width * 0.94; bh = height * Math.max(0.18, Math.min(0.36, 0.25 * boxScale)); by = height - bh - height * 0.04;
+        const sidePad = Math.min(width * 0.46, width * (0.04 + (portrait ? 0.28 : 0.21) * avatarScale));
+        padL = hasLeft ? sidePad : fontPx * 1.2;
+        padR = hasRight ? sidePad : fontPx * 1.2;
+        if (boxAlpha > 0) {
+          ctx.fillStyle = `rgba(20, 15, 11, ${boxAlpha.toFixed(3)})`;
+          ctx.strokeStyle = `rgba(217, 173, 98, ${(boxAlpha * 0.62).toFixed(3)})`;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, bw, bh, 12);
+          ctx.fill();
+          ctx.stroke();
+        }
       } else {
-        bx = 0; bw = width; bh = height * 0.25; by = height - bh;
-        padL = hasLeft ? width * (portrait ? 0.34 : 0.26) : width * 0.04;
-        padR = hasRight ? width * (portrait ? 0.34 : 0.26) : width * 0.04;
-        ctx.fillStyle = "#000";
-        ctx.fillRect(bx, by, bw, bh);
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(0, by);
-        ctx.lineTo(width, by);
-        ctx.stroke();
+        bx = 0; bw = width; bh = height * Math.max(0.18, Math.min(0.36, 0.25 * boxScale)); by = height - bh;
+        const sidePad = Math.min(width * 0.46, width * (0.03 + (portrait ? 0.31 : 0.23) * avatarScale));
+        padL = hasLeft ? sidePad : width * 0.04;
+        padR = hasRight ? sidePad : width * 0.04;
+        if (boxAlpha > 0) {
+          ctx.fillStyle = `rgba(0, 0, 0, ${boxAlpha.toFixed(3)})`;
+          ctx.fillRect(bx, by, bw, bh);
+          ctx.strokeStyle = `rgba(255, 255, 255, ${(boxAlpha * 0.14).toFixed(3)})`;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(0, by);
+          ctx.lineTo(width, by);
+          ctx.stroke();
+        }
       }
 
       const textX = bx + padL;

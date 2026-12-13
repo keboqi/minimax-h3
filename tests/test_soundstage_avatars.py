@@ -137,6 +137,16 @@ class SoundstageAvatarsTests(unittest.TestCase):
         )
         self.assertEqual(bad.status_code, 400)
 
+        # Avatar size & dialogue box opacity persist and clamp/validate cleanly
+        r_tune = self.client.patch(
+            "/soundstage/api/project/video",
+            params={"name": "Demo"},
+            json={"video_avatar_size": 130, "video_dialogue_opacity": 45},
+        )
+        self.assertEqual(r_tune.status_code, 200)
+        self.assertEqual(r_tune.json()["video"]["avatar_size"], 130)
+        self.assertEqual(r_tune.json()["video"]["dialogue_opacity"], 45)
+
     def test_build_soundstage_avatar_tracks_gates_by_speaker_lines(self):
         wav_path = self.root / "mix.wav"
         sr = 24000

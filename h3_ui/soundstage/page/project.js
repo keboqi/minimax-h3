@@ -59,6 +59,8 @@ export function createProjects({state, api, named, scope, renderSaveState, rende
         subtitles: state.project.video?.subtitles,
         subtitle_size: state.project.video?.subtitle_size,
         subtitle_style: state.project.video?.subtitle_style,
+        avatar_size: state.project.video?.avatar_size,
+        dialogue_opacity: state.project.video?.dialogue_opacity,
         effects_enabled: state.project.video?.effects_enabled,
         effects_override_reduced_motion: state.project.video?.effects_override_reduced_motion,
         export_resolution: state.project.video?.export_resolution,
@@ -74,6 +76,8 @@ export function createProjects({state, api, named, scope, renderSaveState, rende
           prevVideo.subtitles !== nextVideo?.subtitles
           || prevVideo.subtitle_size !== nextVideo?.subtitle_size
           || prevVideo.subtitle_style !== nextVideo?.subtitle_style
+          || prevVideo.avatar_size !== nextVideo?.avatar_size
+          || prevVideo.dialogue_opacity !== nextVideo?.dialogue_opacity
           || prevVideo.effects_enabled !== nextVideo?.effects_enabled
           || prevVideo.effects_override_reduced_motion !== nextVideo?.effects_override_reduced_motion
           || prevVideo.export_resolution !== nextVideo?.export_resolution

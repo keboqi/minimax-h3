@@ -64,6 +64,10 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
     for (const button of document.querySelectorAll("#subtitle-size button")) button.disabled = !on || sizeLimit(button);
     const styleSel = $("subtitle-style");
     if (styleSel) styleSel.disabled = !on;
+    const avRange = $("dialogue-avatar-size");
+    if (avRange) avRange.disabled = !on;
+    const opRange = $("dialogue-box-opacity");
+    if (opRange) opRange.disabled = !on;
     refreshVideoFile();
     sync();
   }
@@ -71,9 +75,33 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
   function setSubtitleStyle(style) {
     const video = state.project.video;
     video.subtitle_style = style || "classic";
+    const tune = $("dialogue-tune-controls");
+    if (tune) tune.hidden = video.subtitle_style === "classic";
     saveVideo({video_subtitle_style: video.subtitle_style});
     refreshVideoFile();
     sync();
+  }
+
+  function setAvatarSize(val) {
+    const [low, high] = state.boot.video?.avatar_sizes || [50, 160];
+    const video = state.project.video;
+    video.avatar_size = Math.min(high, Math.max(low, Math.round(Number(val) || 100)));
+    $("video-stage")?.style.setProperty("--gd-avatar-scale", String(video.avatar_size / 100));
+    const out = $("dialogue-avatar-size-value");
+    if (out) out.textContent = `${video.avatar_size}%`;
+    refreshVideoFile();
+    saveVideo({video_avatar_size: video.avatar_size}, {later: true});
+  }
+
+  function setDialogueOpacity(val) {
+    const [low, high] = state.boot.video?.dialogue_opacities || [0, 100];
+    const video = state.project.video;
+    video.dialogue_opacity = Math.min(high, Math.max(low, Math.round(Number(val))));
+    $("video-stage")?.style.setProperty("--gd-box-alpha", String(video.dialogue_opacity / 100));
+    const out = $("dialogue-box-opacity-value");
+    if (out) out.textContent = `${video.dialogue_opacity}%`;
+    refreshVideoFile();
+    saveVideo({video_dialogue_opacity: video.dialogue_opacity}, {later: true});
   }
 
   // The saved video has its subtitles burned in, so changing them asks for a new one.
@@ -133,6 +161,46 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
           value: curStyle,
           onchange: (event) => setSubtitleStyle(event.target.value),
         }, styles.map((item) => h("option", {value: item.id, selected: item.id === curStyle}, item.label)));
+      })(),
+      (() => {
+        const curStyle = video.subtitle_style || "classic";
+        const [avLow, avHigh, avStep] = state.boot.video?.avatar_sizes || [50, 160, 10];
+        const [opLow, opHigh, opStep] = state.boot.video?.dialogue_opacities || [0, 100, 5];
+        const avVal = video.avatar_size ?? 100;
+        const opVal = video.dialogue_opacity ?? 88;
+        return h("div", {
+          class: "dialogue-tune-controls",
+          id: "dialogue-tune-controls",
+          hidden: curStyle === "classic",
+          role: "group",
+          "aria-label": "Dialogue avatar size and box opacity",
+        },
+          h("label", {class: "dialogue-slider", title: "Adjust character avatar size"},
+            h("span", {class: "muted small"}, "Avatar"),
+            h("input", {
+              id: "dialogue-avatar-size",
+              type: "range",
+              min: String(avLow),
+              max: String(avHigh),
+              step: String(avStep),
+              disabled: !video.subtitles,
+              value: String(avVal),
+              oninput: (event) => setAvatarSize(event.target.value),
+            }),
+            h("span", {id: "dialogue-avatar-size-value", class: "num small muted"}, `${avVal}%`)),
+          h("label", {class: "dialogue-slider", title: "Adjust dialogue box opacity (0% = transparent, 100% = solid)"},
+            h("span", {class: "muted small"}, "Box"),
+            h("input", {
+              id: "dialogue-box-opacity",
+              type: "range",
+              min: String(opLow),
+              max: String(opHigh),
+              step: String(opStep),
+              disabled: !video.subtitles,
+              value: String(opVal),
+              oninput: (event) => setDialogueOpacity(event.target.value),
+            }),
+            h("span", {id: "dialogue-box-opacity-value", class: "num small muted"}, `${opVal}%`)));
       })(),
       visualSource() === "stills" ? h("label", {class: "check", title: motionPaused
         ? "Your system requests reduced motion. Turn this on to play effects for this project."
@@ -362,7 +430,11 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       stage = h("div", {class: tall ? "video-area is-portrait" : "video-area"},
         h("div", {class: tall ? "video-stage portrait" : "video-stage", id: "video-stage",
                   "data-interact-mode": curMode,
-                  style: {"--caption-scale": String(state.project.video.subtitle_size / 100)}},
+                  style: {
+                    "--caption-scale": String(state.project.video.subtitle_size / 100),
+                    "--gd-avatar-scale": String((state.project.video.avatar_size ?? 100) / 100),
+                    "--gd-box-alpha": String((state.project.video.dialogue_opacity ?? 88) / 100),
+                  }},
           picture,
           stills ? h("div", {class: "stage-hover-mask", id: "stage-hover-mask", "aria-hidden": "true"}) : null,
           stills ? h("span", {class: "stage-interact-hud", id: "stage-interact-hud", "aria-live": "off", hidden: true}) : null,
