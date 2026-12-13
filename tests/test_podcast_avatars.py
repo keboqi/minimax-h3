@@ -1826,4 +1826,25 @@ def test_cloud_layer_edits_run_in_parallel_after_partmap(tmp_path: Path, monkeyp
     assert creator.layer_edit_concurrency("gpt_image") == 8
 
 
+def test_chroma_key_preserves_dark_green_coat_touching_bottom_edge():
+    """Dark/forest green clothing touching the bottom frame edge must not be keyed out with #00B140 background."""
+    import numpy as np
+    from h3_app.virtual_hosts.slicer import _chroma_key_rgba
+
+    h, w = 240, 180
+    img = np.full((h, w, 3), (0, 177, 64), dtype=np.uint8)
+    # Dark green coat touching the bottom border (like forest-green jacket in a bust portrait)
+    img[140:, 40:140] = (42, 77, 45)
+    # Dark outline separating coat from chroma green sides
+    img[140:, 38:40] = (15, 18, 15)
+    img[140:, 140:142] = (15, 18, 15)
+    img[138:140, 38:142] = (15, 18, 15)
+
+    _rgb, alpha = _chroma_key_rgba(img)
+    assert alpha[10, 10] == 0
+    assert alpha[220, 10] == 0
+    assert (alpha[150:, 50:130] > 200).all()
+
+
+
 

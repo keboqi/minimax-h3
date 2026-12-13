@@ -58,40 +58,48 @@ def _chroma_key_rgba(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     diff = f - bg
     dist = np.sqrt(np.sum(diff * diff, axis=2))
 
-    # Candidate background: close to corner color OR green-dominant shadow/glow when bg is green.
-    # Because bg_mask is border-connected flood-fill, catching dark green ambient glow/vignette
-    # outside the character's dark outline never punches out green eyes or clothes inside the character.
+    # Candidate background: close to corner color OR strong chroma-green vignette/shadow when bg is green.
+    # Keep thresholds tight enough that dark/forest/olive green clothing touching the bottom border
+    # is never misclassified as background, and seed the border flood-fill only from true background pixels.
     bg_is_green = bool(bg[1] > max(bg[0], bg[2]) + 25.0)
     green_dom = g - np.maximum(r, b)
-    cand = dist < 82.0
+    cand = dist < (62.0 if bg_is_green else 82.0)
     if bg_is_green:
-        cand = cand | ((green_dom > 12.0) & (g > 28.0) & (dist < 195.0))
+        cand = cand | ((green_dom > 35.0) & (g > 45.0) & (dist < 140.0))
+    border_seed = cand & (dist < 48.0) if bg_is_green else cand
 
-    # Flood-fill connected background starting from all border candidate pixels (C-fast via scipy if available).
+    # Flood-fill connected background starting from border seed pixels (C-fast via scipy if available).
     try:
         from scipy import ndimage
 
         labeled, _ = ndimage.label(cand)
-        border_labels = np.unique(
-            np.concatenate([labeled[0, :], labeled[h - 1, :], labeled[:, 0], labeled[:, w - 1]])
-        )
+        b_top = labeled[0, :][border_seed[0, :]]
+        b_bot = labeled[h - 1, :][border_seed[h - 1, :]]
+        b_left = labeled[:, 0][border_seed[:, 0]]
+        b_right = labeled[:, w - 1][border_seed[:, w - 1]]
+        border_labels = np.unique(np.concatenate([b_top, b_bot, b_left, b_right]))
         border_labels = border_labels[border_labels > 0]
+        if not len(border_labels):
+            border_labels = np.unique(
+                np.concatenate([labeled[0, :], labeled[h - 1, :], labeled[:, 0], labeled[:, w - 1]])
+            )
+            border_labels = border_labels[border_labels > 0]
         bg_mask = np.isin(labeled, border_labels) if len(border_labels) else np.zeros((h, w), dtype=bool)
     except Exception:
         bg_mask = np.zeros((h, w), dtype=bool)
         q: deque[tuple[int, int]] = deque()
         for x in range(w):
-            if cand[0, x] and not bg_mask[0, x]:
+            if border_seed[0, x] and not bg_mask[0, x]:
                 bg_mask[0, x] = True
                 q.append((0, x))
-            if cand[h - 1, x] and not bg_mask[h - 1, x]:
+            if border_seed[h - 1, x] and not bg_mask[h - 1, x]:
                 bg_mask[h - 1, x] = True
                 q.append((h - 1, x))
         for y in range(1, h - 1):
-            if cand[y, 0] and not bg_mask[y, 0]:
+            if border_seed[y, 0] and not bg_mask[y, 0]:
                 bg_mask[y, 0] = True
                 q.append((y, 0))
-            if cand[y, w - 1] and not bg_mask[y, w - 1]:
+            if border_seed[y, w - 1] and not bg_mask[y, w - 1]:
                 bg_mask[y, w - 1] = True
                 q.append((y, w - 1))
         while q:
