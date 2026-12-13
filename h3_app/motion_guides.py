@@ -27,7 +27,19 @@ from h3_app.llm import repair_json, strip_code_fence
 
 
 _H3_HEADER_RE = re.compile(
-    r"(?:^|\n)\s*(integrated_multimodal_description|overall_soundscape|non_diegetic_music)\s*:",
+    r"(?:^|\n)\s*(integrated_multimodal_description|detailed_description|retention_analysis|subject_definitions|overall_soundscape|non_diegetic_music)\s*:",
+    re.IGNORECASE,
+)
+_DETAILED_DESC_RE = re.compile(
+    r"(?:^|\n)\s*(detailed_description|integrated_multimodal_description)\s*:",
+    re.IGNORECASE,
+)
+_RETENTION_SECTION_RE = re.compile(
+    r"(?:^|\n)\s*retention_analysis\s*:",
+    re.IGNORECASE,
+)
+_NEXT_SECTION_RE = re.compile(
+    r"\n\s*(?:detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music|summary|subject_definitions)\s*:",
     re.IGNORECASE,
 )
 _SHOT_TAG_RE = re.compile(r"\[Shot\s+1\]", re.IGNORECASE)
@@ -309,12 +321,46 @@ def adapt_prompt_for_guide(
         visual = visual.replace(line, "", 1)
     else:
         visual = re.sub(re.escape(standard) + r"(?: \([^\n]*?\))?\.", "", visual, count=1, flags=re.I)
+    # Remove any prior auto-added `<Video N>: motion_and_camera_reference ...` line in retention_analysis.
+    visual = re.sub(
+        rf"(?:^|\n){re.escape(tag)}\s*:\s*motion_and_camera_reference[^\n]*",
+        "",
+        visual,
+        flags=re.I,
+    )
     visual = visual.strip()
+
+    # In H3 reference-generation prompts, add a clean `<Video N>:` retention entry if retention_analysis exists.
+    if prompt_format == "h3":
+        ret_match = _RETENTION_SECTION_RE.search(visual)
+        if ret_match:
+            next_sec = _NEXT_SECTION_RE.search(visual, ret_match.end())
+            ret_end = next_sec.start() if next_sec else len(visual)
+            ret_block = visual[ret_match.end():ret_end]
+            if not re.search(rf"(?:^|\n)\s*{re.escape(tag)}\s*:", ret_block, re.I):
+                ret_line = (
+                    f"{tag}: motion_and_camera_reference - follow the camera trajectory, framing, timing, "
+                    "and character blocking poses while replacing the low-poly color-coded blockout with "
+                    "the target visual style and subjects."
+                )
+                before_ret = visual[:ret_end].rstrip()
+                after_ret = visual[ret_end:]
+                visual = f"{before_ret}\n{ret_line}{after_ret}"
+
     anchor = None
     if prompt_format == "h3":
-        anchor = _SHOT_TAG_RE.search(visual) or re.search(r"integrated_multimodal_description\s*:", visual, re.I)
+        # Prefer `[Shot 1]` inside `detailed_description:` / `integrated_multimodal_description:` so we never
+        # inject into `(appears in [Shot 1])` inside `retention_analysis:`.
+        desc = _DETAILED_DESC_RE.search(visual)
+        if desc:
+            anchor = _SHOT_TAG_RE.search(visual, desc.end()) or desc
+        else:
+            anchor = _SHOT_TAG_RE.search(visual)
     cut = anchor.end() if anchor else 0
-    updated = " ".join(part for part in (visual[:cut], line, visual[cut:].lstrip()) if part)
+    if anchor and visual[cut:cut + 1] == "\n":
+        updated = f"{visual[:cut]}\n{line} {visual[cut:].lstrip()}".rstrip()
+    else:
+        updated = " ".join(part for part in (visual[:cut], line, visual[cut:].lstrip()) if part)
     return {"prompt": updated + suffix, "format": prompt_format, "video_tag": tag, "directive": line}
 
 

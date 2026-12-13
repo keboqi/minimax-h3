@@ -26,3 +26,26 @@ test("default guide legend and empty H3 visual fields preserve the audio boundar
   const updated = adaptPrompt(first.prompt, "<Video 1>", "Track {VIDEO_TAG}");
   assert.equal(updated.prompt, "integrated_multimodal_description: Track <Video 1>.\n" + audio);
 });
+
+test("H3 reference format injects into detailed_description [Shot 1] and adds retention_analysis entry", () => {
+  const raw = [
+    "subject_definitions:",
+    "<Subject 1> is Mike Fox in <Picture 1>.",
+    "",
+    "retention_analysis:",
+    "<Subject 1> (appears in [Shot 1]): fully_preserved - fur and pajamas retained.",
+    "",
+    "detailed_description:",
+    "3D animated cartoon style.",
+    "[Shot 1] A wide shot opens on a hillside.",
+    "overall_soundscape:",
+    "Birds chirp.",
+  ].join("\n");
+  const adapted = adaptPrompt(raw, "<Video 1>", "Follow the camera push-in and poses in <Video 1>.");
+  assert.match(adapted.prompt, /<Subject 1> \(appears in \[Shot 1\]\): fully_preserved/);
+  assert.match(adapted.prompt, /<Video 1>: motion_and_camera_reference - follow the camera trajectory/);
+  assert.match(adapted.prompt, /\[Shot 1\] Follow the camera push-in and poses in <Video 1>\. A wide shot opens/);
+  // Re-adapting stays idempotent without duplicating the retention line or directive.
+  const again = adaptPrompt(adapted.prompt, "<Video 1>", "Follow the camera push-in and poses in <Video 1>.", [], adapted.directive);
+  assert.equal(again.prompt, adapted.prompt);
+});

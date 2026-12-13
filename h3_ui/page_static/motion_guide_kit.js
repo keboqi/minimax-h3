@@ -117,7 +117,10 @@
   };
 
   /* ── Prompt format detection & <Video N> adaptation (mirrors backend) ── */
-  const H3_HEADER_RE = /(?:^|\n)\s*(integrated_multimodal_description|overall_soundscape|non_diegetic_music)\s*:/i;
+  const H3_HEADER_RE = /(?:^|\n)\s*(integrated_multimodal_description|detailed_description|retention_analysis|subject_definitions|overall_soundscape|non_diegetic_music)\s*:/i;
+  const DETAILED_DESC_RE = /(?:^|\n)\s*(detailed_description|integrated_multimodal_description)\s*:/i;
+  const RETENTION_SECTION_RE = /(?:^|\n)\s*retention_analysis\s*:/i;
+  const NEXT_SECTION_RE = /\n\s*(?:detailed_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music|summary|subject_definitions)\s*:/i;
   const SHOT_TAG_RE = /\[Shot\s+1\]/i;
 
   const detectPromptFormat = (prompt) => {
@@ -167,15 +170,43 @@
     const suffix = audio ? "\n" + text.slice(audio.index) : "";
     const known = visual.includes(prior) ? prior : line;
     const standard = "Follow the character poses, movement trajectories, and camera motion in " + tag;
-    const cleaned = (visual.includes(known)
+    const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    let cleaned = (visual.includes(known)
       ? visual.replace(known, "")
       : visual.replace(new RegExp(standard + "(?: \\([^\\n]*?\\))?\\.", "i"), "")
-    ).trim();
-    const anchor = format === "h3"
-      ? cleaned.match(SHOT_TAG_RE) || cleaned.match(/integrated_multimodal_description\s*:/i)
-      : null;
-    const cut = anchor ? anchor.index + anchor[0].length : 0;
-    const prompt = [cleaned.slice(0, cut), line, cleaned.slice(cut).trimStart()].filter(Boolean).join(" ") + suffix;
+    );
+    cleaned = cleaned.replace(new RegExp(`(?:^|\\n)${escapedTag}\\s*:\\s*motion_and_camera_reference[^\\n]*`, "i"), "").trim();
+
+    if (format === "h3") {
+      const retMatch = RETENTION_SECTION_RE.exec(cleaned);
+      if (retMatch) {
+        const afterRetStart = retMatch.index + retMatch[0].length;
+        const nextMatch = NEXT_SECTION_RE.exec(cleaned.slice(afterRetStart));
+        const retEnd = nextMatch ? afterRetStart + nextMatch.index : cleaned.length;
+        const retBlock = cleaned.slice(afterRetStart, retEnd);
+        if (!new RegExp(`(?:^|\\n)\\s*${escapedTag}\\s*:`, "i").test(retBlock)) {
+          const retLine = `${tag}: motion_and_camera_reference - follow the camera trajectory, framing, timing, and character blocking poses while replacing the low-poly color-coded blockout with the target visual style and subjects.`;
+          cleaned = `${cleaned.slice(0, retEnd).trimEnd()}\n${retLine}${cleaned.slice(retEnd)}`;
+        }
+      }
+    }
+
+    let anchorEnd = 0;
+    if (format === "h3") {
+      const desc = DETAILED_DESC_RE.exec(cleaned);
+      if (desc) {
+        const descEnd = desc.index + desc[0].length;
+        const shotInDesc = SHOT_TAG_RE.exec(cleaned.slice(descEnd));
+        anchorEnd = shotInDesc ? descEnd + shotInDesc.index + shotInDesc[0].length : descEnd;
+      } else {
+        const shot = SHOT_TAG_RE.exec(cleaned);
+        anchorEnd = shot ? shot.index + shot[0].length : 0;
+      }
+    }
+    const prompt = (anchorEnd > 0 && cleaned[anchorEnd] === "\n"
+      ? `${cleaned.slice(0, anchorEnd)}\n${line} ${cleaned.slice(anchorEnd).trimStart()}`.trimEnd()
+      : [cleaned.slice(0, anchorEnd), line, cleaned.slice(anchorEnd).trimStart()].filter(Boolean).join(" ")
+    ) + suffix;
     return { prompt, format, videoTag: tag, directive: line };
   };
 

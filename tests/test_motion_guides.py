@@ -291,3 +291,33 @@ def test_media_links_and_finetune_endpoints(tmp_path: Path):
     assert "const radius = 4.2;" in body["script"]
     assert "camera.position.set(Math.sin(t) * radius, 3.5, Math.cos(t) * radius);" in body["script"]
     assert body["summary"] == "Tightened camera orbit radius and raised camera height."
+
+
+def test_adapt_prompt_handles_h3_reference_detailed_description_format():
+    raw = (
+        "subject_definitions:\n"
+        "<Subject 1> is Mike Fox in <Picture 1>.\n\n"
+        "retention_analysis:\n"
+        "<Subject 1> (appears in [Shot 1]): fully_preserved - white fur and pajamas.\n\n"
+        "detailed_description:\n"
+        "3D animated cartoon style.\n"
+        "[Shot 1] A wide shot opens on a sunlit hillside.\n"
+        "overall_soundscape:\n"
+        "Morning birds chirp."
+    )
+    res = adapt_prompt_for_guide(
+        raw,
+        "<Video 1>",
+        directive="Follow the exact camera push-in and poses in <Video 1>.",
+    )
+    assert res["format"] == "h3"
+    assert "<Subject 1> (appears in [Shot 1]): fully_preserved" in res["prompt"]
+    assert "<Video 1>: motion_and_camera_reference" in res["prompt"]
+    assert "[Shot 1] Follow the exact camera push-in and poses in <Video 1>. A wide shot opens" in res["prompt"]
+    # Repeated adaptation does not duplicate retention line or directive.
+    res2 = adapt_prompt_for_guide(
+        res["prompt"],
+        "<Video 1>",
+        directive="Follow the exact camera push-in and poses in <Video 1>.",
+    )
+    assert res2["prompt"] == res["prompt"]
