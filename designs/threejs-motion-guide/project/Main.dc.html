@@ -41,7 +41,8 @@
           <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
             <h1 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 16px; font-weight: 700; letter-spacing: -0.015em; color: {{textColor}};">3D Motion Guide</h1>
             <span style="padding: 2px 9px; border-radius: 999px; background: {{softBg}}; color: {{inkColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">{{hostBadge}}</span>
-            <span style="padding: 2px 8px; border-radius: 999px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; color: {{mutedColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 500;">Three.js r169 · Client WebM</span>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; color: {{mutedColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 500;">Three.js r169 · WebCodecs GPU WebM</span>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{refBg}}; color: {{refInk}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">Linked · {{videoTag}}</span>
           </div>
           <span style="font-size: 12.5px; color: {{mutedColor}};">Prototype blocking &amp; camera movement with color-coded low-poly actors, render client-side, and auto-attach to the active &lt;Video N&gt; slot.</span>
         </div>
@@ -185,7 +186,7 @@
               <span style="padding: 3px 8px; border-radius: 6px; background: rgba(12, 20, 18, 0.78); color: #d5e3dd; font-family: 'JetBrains Mono', monospace; font-size: 11px;">{{timecode}} / 00:06.00</span>
             </div>
             <sc-if value="{{ isRendered }}" hint-placeholder-val="{{ true }}">
-              <span style="padding: 3px 9px; border-radius: 6px; background: rgba(8, 127, 108, 0.9); color: #ffffff; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">GUIDE READY · WEBM</span>
+              <span style="padding: 3px 9px; border-radius: 6px; background: rgba(8, 127, 108, 0.9); color: #ffffff; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">WEBM READY · GPU 0.8s</span>
             </sc-if>
           </div>
 
@@ -245,7 +246,7 @@
                 <span>Rooftops (Slate)</span>
               </span>
             </div>
-            <span style="font-size: 11.5px; color: {{mutedColor}};">Distinct flat hues improve H3 pose &amp; motion lock</span>
+            <span style="font-size: 11.5px; color: {{mutedColor}};">Tip: toggle Grid Off before export to avoid floor wireframe artifacts</span>
           </div>
         </div>
 
@@ -352,6 +353,26 @@ non_diegetic_music: Tense percussive synth pulse.</textarea>
           </div>
         </sc-if>
 
+        <!-- Finetune Current Script (Surgical Patch) -->
+        <div style="background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 12px; padding: 11px 13px; display: flex; flex-direction: column; gap: 8px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 7px;">
+              <strong style="font-size: 12.5px; color: {{textColor}};">Finetune Current Script</strong>
+              <span style="padding: 2px 8px; border-radius: 999px; background: {{softBg}}; color: {{inkColor}}; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600;">Surgical Patch</span>
+            </div>
+            <sc-if value="{{ hasPatch }}" hint-placeholder-val="{{ true }}">
+              <button type="button" onClick="{{ undoTweak }}" class="mg-btn" style="min-height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid {{borderColor}}; background: {{raisedBg}}; color: {{textColor}}; font-size: 11.5px; font-weight: 600;">Undo Patch</button>
+            </sc-if>
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <input type="text" aria-label="Natural language script tweak" value="Raise camera height and speed up the mid-air orbit" style="flex: 1; min-width: 0; min-height: 32px; padding: 5px 10px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{pageBg}}; color: {{textColor}}; font-size: 12.5px;" />
+            <button type="button" onClick="{{ applyTweak }}" class="mg-btn" style="min-height: 32px; padding: 0 12px; border-radius: 7px; border: 1px solid {{accent}}; background: {{softBg}}; color: {{inkColor}}; font-size: 12.5px; font-weight: 700; white-space: nowrap;">Apply Tweak</button>
+          </div>
+          <sc-if value="{{ hasPatch }}" hint-placeholder-val="{{ true }}">
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{inkColor}};">Patched · 2 edits — Raised camera Y (+0.6) and tightened orbit arc without regenerating untouched code.</span>
+          </sc-if>
+        </div>
+
         <!-- Three.js Script Editor -->
         <div style="background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; flex: 1; min-height: 240px;">
           <div style="padding: 9px 12px; border-bottom: 1px solid {{borderColor}}; background: {{raisedBg}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
@@ -396,12 +417,19 @@ export function buildScene({ THREE, scene, camera, duration }) {
             </div>
           </div>
           <sc-if value="{{ isFmtH3 }}" hint-placeholder-val="{{ true }}">
-            <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 11.3px; line-height: 1.55; color: {{mutedColor}};">
-              <span style="color: {{textColor}}; font-weight: 600;">integrated_multimodal_description: [Shot 1] </span>
-              <span style="padding: 1px 5px; border-radius: 4px; background: {{refBg}}; color: {{refInk}}; font-weight: 600;">Follow the character poses, leap timing, and side-dolly camera path in {{videoTag}}</span>
-              <span> (cyan = runner wearing &lt;Picture 1&gt;, coral = pursuit drone, amber = HVAC), keeping rain mood from &lt;Video 1&gt;… </span>
-              <span style="color: {{textColor}};">overall_soundscape &amp; non_diegetic_music preserved intact.</span>
-            </p>
+            <div style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 11.2px; line-height: 1.55; color: {{mutedColor}}; display: flex; flex-direction: column; gap: 4px;">
+              <div>
+                <span style="color: {{textColor}}; font-weight: 600;">retention_analysis: </span>
+                <span>&lt;Subject 1&gt; (appears in [Shot 1]): fully_preserved · </span>
+                <span style="padding: 1px 5px; border-radius: 4px; background: {{refBg}}; color: {{refInk}}; font-weight: 600;">{{videoTag}}: motion_and_camera_reference</span>
+              </div>
+              <div>
+                <span style="color: {{textColor}}; font-weight: 600;">detailed_description: [Shot 1] </span>
+                <span style="padding: 1px 5px; border-radius: 4px; background: {{refBg}}; color: {{refInk}}; font-weight: 600;">Follow the character poses, leap timing, and side-dolly camera path in {{videoTag}}</span>
+                <span> (cyan = runner wearing &lt;Picture 1&gt;, coral = pursuit drone, amber = HVAC)… </span>
+                <span style="color: {{textColor}};">audio sections preserved intact.</span>
+              </div>
+            </div>
           </sc-if>
           <sc-if value="{{ isFmtPlain }}" hint-placeholder-val="{{ false }}">
             <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; line-height: 1.55; color: {{mutedColor}};">
@@ -416,7 +444,7 @@ export function buildScene({ THREE, scene, camera, duration }) {
   </div>
 </div>
 </x-dc>
-<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light"},"hostSpace":{"editor":"enum","options":["MiniMax H3","Storyboard"],"default":"MiniMax H3"},"$preview":{"width":1440,"height":940}}'>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light"},"hostSpace":{"editor":"enum","options":["MiniMax H3","Storyboard"],"default":"MiniMax H3"},"$preview":{"width":1440,"height":1040}}'>
 class Component extends DCLogic {
   constructor(props) {
     super(props);
@@ -425,13 +453,14 @@ class Component extends DCLogic {
       promptFormat: 'h3',
       targetSlot: 'auto2',
       camMode: 'shot',
-      showGrid: true,
+      showGrid: false,
       beatIdx: 1,
       playing: false,
       rendered: true,
       saved: false,
       applied: false,
       copied: false,
+      hasPatch: true,
       autoUpdatePrompt: true
     };
   }
@@ -532,7 +561,8 @@ class Component extends DCLogic {
       playLabel: this.state.playing ? 'Pause' : 'Play',
       beats,
       isRendered: this.state.rendered,
-      captureStatus: this.state.rendered ? 'Recorded · 144 frames' : 'Ready to record',
+      hasPatch: this.state.hasPatch,
+      captureStatus: this.state.rendered ? 'WebCodecs GPU · 144 frames (0.8s)' : 'Will auto-render on Apply',
       captureBadgeBg: this.state.rendered ? softBg : (dark ? '#4a3a14' : '#fbf1dc'),
       captureBadgeColor: this.state.rendered ? inkColor : (dark ? '#fde7b0' : '#7a4f00'),
       saveBtnLabel: this.state.saved ? 'Saved in Library' : 'Save to Library',
@@ -568,7 +598,9 @@ class Component extends DCLogic {
       setModeLLM: () => this.setState({ sourceMode: 'llm' }),
       setModeCopy: () => this.setState({ sourceMode: 'copy' }),
       copyMetaPrompt: () => this.setState({ copied: true }),
-      generateScript: () => this.setState({ rendered: false, applied: false }),
+      applyTweak: () => this.setState({ hasPatch: true, rendered: false }),
+      undoTweak: () => this.setState({ hasPatch: false }),
+      generateScript: () => this.setState({ rendered: false, applied: false, hasPatch: false }),
       runScript: () => this.setState({ rendered: true })
     };
   }

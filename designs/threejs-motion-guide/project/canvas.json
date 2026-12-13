@@ -14,7 +14,7 @@
       "x": 0,
       "y": 0,
       "w": 1440,
-      "h": 940,
+      "h": 1040,
       "title": "Shared 3D Motion Guide Modal — Studio & Live Preview",
       "expand": "fill",
       "is_interactive": true
@@ -30,16 +30,16 @@
     },
     "HostIntegrations.dc.html": {
       "x": 0,
-      "y": 1060,
+      "y": 1160,
       "w": 1440,
-      "h": 920,
+      "h": 980,
       "title": "MiniMax H3 & Storyboard Integration Entry Points",
       "expand": "fill",
       "is_interactive": true
     },
     "MobileStudio.dc.html": {
       "x": 1520,
-      "y": 1060,
+      "y": 1160,
       "w": 390,
       "h": 844,
       "title": "Compact / Mobile 3D Motion Guide Sheet",
@@ -63,9 +63,9 @@
     },
     "note_workflow": {
       "x": 1990,
-      "y": 1060,
+      "y": 1160,
       "w": 420,
-      "text": "End-to-End Flow:\n1. Open 3D Motion Guide from MiniMax H3 or Storyboard shot\n2. Auto-detect prompt format (Plain language or MiniMax H3 structured) & next available <Video N> slot\n3. Generate Three.js blocking script via Built-in LLM (Gemini / Basalt / OpenAI) OR copy meta-prompt & paste external script\n4. Preview low-poly color-coded characters & camera motion live in browser\n5. Capture WebM guide video client-side (canvas.captureStream + MediaRecorder)\n6. Attach to assigned <Video N> slot & merge motion-follow directive preserving H3 sections/tags\n7. Save & reuse scripts in shared Script Library",
+      "text": "Refined End-to-End Flow:\n1. Open 3D Motion Guide from MiniMax H3 or Storyboard (or Edit 3D on any attached video to reload its exact persisted script)\n2. Auto-detect prompt format (Plain or MiniMax H3 structured) & next free <Video N> slot\n3. Generate via Built-in LLM or Copy/Paste External; finetune with Surgical Patch diffs + Undo without regenerating the whole script\n4. Export non-real-time WebM via WebCodecs GPU encoding (with MediaRecorder fallback)\n5. Attach to <Video N>, persist video-to-script link server-side, and inject cleanly into retention_analysis + detailed_description [Shot 1]\n6. Click any video or image thumbnail in H3 / Storyboard Media tab for an on-page preview popup",
       "fill": "teal"
     }
   },

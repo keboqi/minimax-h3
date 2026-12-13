@@ -77,6 +77,10 @@ dialog.mg-dialog[open] {
   color: var(--text, #202e2b); font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
 }
 .mg-btn:hover:not(:disabled) { background: var(--raised, #edf4f1); }
+.mg-btn:focus-visible, .mg-seg button:focus-visible, .mg-quick-chip:focus-visible, .mg-input:focus-visible, .mg-textarea:focus-visible, .mg-select:focus-visible {
+  outline: 2px solid var(--accent, #087f6c);
+  outline-offset: 1px;
+}
 .mg-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .mg-btn.primary {
   background: var(--accent, #087f6c); border-color: var(--accent, #087f6c);
@@ -128,6 +132,32 @@ dialog.mg-dialog[open] {
 .mg-finetune-card {
   padding: 10px 12px;
   gap: 7px;
+  border-color: color-mix(in srgb, var(--accent, #087f6c) 35%, var(--line, #dbe3df));
+}
+.mg-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.mg-quick-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #dbe3df);
+  background: var(--bg, #f2f5f3);
+  color: var(--muted, #596963);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mg-quick-chip:hover {
+  border-color: var(--accent, #087f6c);
+  color: var(--ink, #065f51);
+  background: var(--soft, #e3f1ec);
+}
+.mg-finetune-note {
+  font-size: 11.5px;
+  color: var(--ink, #065f51);
+  font-weight: 500;
 }
 .mg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .mg-between { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }

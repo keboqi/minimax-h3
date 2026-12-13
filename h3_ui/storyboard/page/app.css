@@ -735,6 +735,7 @@ span.link-toggle { cursor: default; }
 .drop { border: 1px dashed var(--dash); border-radius: 9px; background: var(--control); padding: 10px; }
 .drop.over { border-color: var(--accent); background: var(--accent-soft); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px; margin-bottom: 7px; }
+.tiles:has(.video-tile) { grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); }
 .tile { position: relative; min-width: 0; }
 .tile img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 6px; background: var(--raised); cursor: pointer; border: 1px solid var(--line); }
 .tile.video-tile video { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; background: #070b0a; }

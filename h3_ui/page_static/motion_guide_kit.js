@@ -305,13 +305,15 @@
     activeTab: "studio",
     sourceMode: "llm",
     camMode: "shot",
-    showGrid: true,
+    showGrid: false,
     playing: true,
     recording: false,
     generating: false,
     finetuning: false,
     applying: false,
     autoUpdatePrompt: true,
+    lastRenderMs: 0,
+    lastRenderEngine: "",
 
     // Finetune (surgical patch) state
     finetuneInstruction: "",
@@ -690,10 +692,13 @@
 
       // Fast non-real-time GPU-accelerated path via WebCodecs + webm-muxer.
       try {
+        const t0 = performance.now();
         const fastBlob = await encodeGuideWebCodecs(fps, frames);
         if (fastBlob) {
           state.recordedBlob = fastBlob;
           state.recordedDirty = false;
+          state.lastRenderMs = Math.max(1, Math.round(performance.now() - t0));
+          state.lastRenderEngine = "WebCodecs GPU";
           return fastBlob;
         }
       } catch (err) {
@@ -744,6 +749,8 @@
       if (!blob.size) throw new Error("Recording was empty. Retry rendering.");
       state.recordedBlob = blob;
       state.recordedDirty = false;
+      state.lastRenderMs = Math.max(1, Math.round(performance.now() - start));
+      state.lastRenderEngine = "WebM";
       return blob;
     } finally {
       clearTimeout(timeout);
@@ -759,6 +766,14 @@
   const updateHostBadge = () => {
     const opts = state.hostOpts;
     refs.hostBadge.textContent = `${opts.contextLabel || (opts.host === "storyboard" ? "Storyboard" : "MiniMax H3")} · ${state.aspect} · ${state.duration.toFixed(1)}s`;
+    if (refs.linkedBadge) {
+      if (opts?.editSlotIndex) {
+        refs.linkedBadge.hidden = false;
+        refs.linkedBadge.textContent = `Editing <Video ${opts.editSlotIndex}>`;
+      } else {
+        refs.linkedBadge.hidden = true;
+      }
+    }
   };
 
   const updateStageStatusUI = () => {
@@ -787,11 +802,12 @@
     }
     if (refs.recBadge) {
       if (state.recording) {
-        refs.recBadge.textContent = "RECORDING WEBM…";
+        refs.recBadge.textContent = "RENDERING WEBM…";
         refs.recBadge.className = "mg-hud-badge mg-mono rec";
       } else if (state.recordedBlob && !state.recordedDirty) {
         const kb = Math.max(1, Math.round(state.recordedBlob.size / 1024));
-        refs.recBadge.textContent = `WEBM READY · ${kb} KB`;
+        const sec = state.lastRenderMs ? ` · ${(state.lastRenderMs / 1000).toFixed(1)}s` : "";
+        refs.recBadge.textContent = `WEBM READY · ${kb} KB${sec}`;
         refs.recBadge.className = "mg-hud-badge mg-mono ready";
       } else {
         refs.recBadge.textContent = "LIVE PREVIEW";
@@ -801,10 +817,12 @@
     if (refs.recStatus && !state.recording) {
       if (state.recordedBlob && !state.recordedDirty) {
         const kb = Math.max(1, Math.round(state.recordedBlob.size / 1024));
-        refs.recStatus.textContent = `Recorded · ${kb} KB WebM`;
+        const eng = state.lastRenderEngine ? `${state.lastRenderEngine} · ` : "";
+        const sec = state.lastRenderMs ? ` (${(state.lastRenderMs / 1000).toFixed(1)}s)` : "";
+        refs.recStatus.textContent = `${eng}${kb} KB${sec}`;
         refs.recStatus.className = "mg-pill mg-mono good";
       } else {
-        refs.recStatus.textContent = state.review ? "Run in Stage to enable recording" : "Apply records the shot camera";
+        refs.recStatus.textContent = state.review ? "Run in Stage to enable recording" : "Apply renders the shot camera";
         refs.recStatus.className = "mg-pill mg-mono warn";
       }
     }
@@ -1403,6 +1421,28 @@
         })
       : null;
 
+    const quickTweaks = [
+      ["Camera closer", "Bring the camera 25% closer to the main subject while keeping full-body framing."],
+      ["Orbit faster", "Make the camera orbit slightly faster and more dynamic without changing the shot cuts."],
+      ["Raise framing", "Raise the camera height slightly so more of the environment and character poses are clearly visible."],
+      ["Slower motion", "Slow down the character movement slightly for clearer, more readable pose beats."],
+    ];
+    const quickChipRow = h("div", { className: "mg-chip-row" },
+      quickTweaks.map(([label, prompt]) =>
+        h("button", {
+          type: "button",
+          className: "mg-quick-chip",
+          text: label,
+          title: prompt,
+          onclick: () => {
+            state.finetuneInstruction = prompt;
+            finetuneInput.value = prompt;
+            finetuneInput.focus();
+          },
+        })
+      )
+    );
+
     right.append(
       h("div", { className: "mg-card mg-finetune-card" },
         h("div", { className: "mg-between" },
@@ -1413,8 +1453,9 @@
           undoFinetuneBtn
         ),
         h("div", { className: "mg-row", style: "flex-wrap:nowrap;" }, finetuneInput, finetuneBtn),
+        quickChipRow,
         state.finetuneNote
-          ? h("span", { className: "mg-muted", style: "font-size:11.5px;", text: state.finetuneNote })
+          ? h("span", { className: "mg-finetune-note", text: state.finetuneNote })
           : null
       )
     );
@@ -1434,8 +1475,25 @@
         state.recordedDirty = true;
         updateStageStatusUI();
       },
+      onkeydown: (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          runBtn.click();
+        }
+      },
     });
     codeArea.value = state.scriptCode;
+
+    const copyCodeBtn = h("button", {
+      type: "button", className: "mg-btn", text: "Copy JS",
+      onclick: async () => {
+        try {
+          await navigator.clipboard.writeText(state.scriptCode || "");
+          copyCodeBtn.textContent = "Copied ✓";
+          setTimeout(() => { copyCodeBtn.textContent = "Copy JS"; }, 1600);
+        } catch {}
+      },
+    });
 
     const runBtn = h("button", {
       type: "button", className: "mg-btn soft", text: "Run in Stage",
@@ -1468,7 +1526,7 @@
             h("span", { className: "mg-mono", style: "font-size:12px; font-weight:600;", text: state.filename }),
             refs.compilePill
           ),
-          runBtn
+          h("div", { className: "mg-row" }, copyCodeBtn, runBtn)
         ),
         codeArea
       )
@@ -1731,6 +1789,7 @@
   const ensureDialog = () => {
     if (state.dialog) return state.dialog;
     refs.hostBadge = h("span", { className: "mg-pill mg-mono good" });
+    refs.linkedBadge = h("span", { className: "mg-pill mg-mono", hidden: true });
     refs.tabStudio = h("button", {
       type: "button", text: "Studio", "aria-pressed": "true",
       onclick: () => { state.activeTab = "studio"; renderBody(); },
@@ -1753,7 +1812,8 @@
           h("div", { className: "mg-title-row" },
             h("h2", { className: "mg-title", text: "3D Motion Guide" }),
             refs.hostBadge,
-            h("span", { className: "mg-pill mg-mono", text: "Three.js · Client WebM" })
+            refs.linkedBadge,
+            h("span", { className: "mg-pill mg-mono", text: "Three.js · WebCodecs GPU" })
           ),
           h("span", { className: "mg-sub", text: "Prototype blocking & camera moves with color-coded low-poly actors, capture client-side WebM, and auto-adapt your prompt." })
         )
