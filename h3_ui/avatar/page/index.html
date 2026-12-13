@@ -318,9 +318,9 @@
       <div class="row between tight wrap vh-filter-row">
         <div class="seg" role="group" aria-label="Filter virtual hosts" id="vh-filter-seg">
           <button type="button" class="seg-btn" data-filter="all" aria-pressed="true">All</button>
+          <button type="button" class="seg-btn" data-filter="custom" aria-pressed="false">Custom</button>
           <button type="button" class="seg-btn" data-filter="anime" aria-pressed="false">Anime</button>
           <button type="button" class="seg-btn" data-filter="chibi" aria-pressed="false">Chibi</button>
-          <button type="button" class="seg-btn" data-filter="custom" aria-pressed="false">Custom</button>
         </div>
         <label class="vh-search-wrap">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -328,18 +328,23 @@
         </label>
       </div>
 
-      <div class="row tight wrap">
-        <button type="button" class="btn compact" id="btn-vh-compact">Generate Compact Textures</button>
-        <span class="small muted" id="vh-compact-status" role="status">All hosts · Downloads missing presets and reuses cached textures</span>
+      <div id="vh-gallery" class="vh-gallery" role="listbox" aria-label="Virtual host presets"></div>
+
+      <!-- Quiet Maintenance Utility Footer -->
+      <div class="vh-library-footer">
+        <div class="row tight wrap" style="min-width:0;flex:1">
+          <span class="vh-status-dot" aria-hidden="true"></span>
+          <span class="small muted" id="vh-compact-status" role="status">Compact textures · Reuses cached textures &amp; downloads missing presets</span>
+        </div>
+        <button type="button" class="btn compact" id="btn-vh-compact">Refresh Compact Textures</button>
       </div>
-      <details class="small" id="vh-compact-errors" hidden>
+      <details class="small vh-compact-errors" id="vh-compact-errors" hidden>
         <summary>Hosts that need attention</summary>
         <ul></ul>
       </details>
-      <div id="vh-gallery" class="vh-gallery" role="listbox" aria-label="Virtual host presets"></div>
     </div>
 
-    <!-- RIGHT COLUMN: Cinema Live 2D Puppet Stage & Inspector -->
+    <!-- RIGHT COLUMN: Cinema Live 2D Puppet Stage & Clean Inspector -->
     <aside class="vh-col-right card vh-stage-card">
       <div class="vh-stage-head">
         <div class="stack" style="gap:2px;min-width:0">
@@ -350,18 +355,30 @@
           <div class="small muted mono" id="vh-detail-meta">Click any portrait on the left to preview live 2D lip-sync &amp; eye/head motion.</div>
         </div>
         <div class="row tight" id="vh-custom-actions" hidden>
-          <button type="button" class="btn primary compact" id="btn-vh-upgrade" hidden
-                  title="Rebuild facial motion from saved layers. Keeps this host’s ID and uses no generation credits.">Upgrade motion</button>
           <button type="button" class="btn compact vh-layers-trigger" id="btn-vh-edit-layers">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
-            <span id="btn-vh-edit-layers-text">Edit Layers</span>
+            <span id="btn-vh-edit-layers-text">Inspect Layers</span>
           </button>
-          <button type="button" class="btn quiet compact" id="btn-vh-rename">Rename</button>
-          <button type="button" class="btn quiet compact" id="btn-vh-clean" hidden
-                  title="Remove local generation files after reviewing the finished host.">Clean up sources</button>
-          <button type="button" class="btn quiet compact danger-text" id="btn-vh-delete">Delete</button>
+          <button type="button" class="btn compact quiet" id="btn-vh-manage-toggle" aria-expanded="false" aria-controls="vh-manage-drawer">
+            <span>Manage</span>
+            <svg class="chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
         </div>
       </div>
+
+      <!-- Collapsible Host Maintenance Drawer -->
+      <div id="vh-manage-drawer" class="vh-manage-drawer" hidden>
+        <div class="row tight wrap">
+          <button type="button" class="btn primary compact" id="btn-vh-upgrade" hidden
+                  title="Rebuild facial motion from saved layers. Keeps this host’s ID and uses no generation credits.">Upgrade motion (free)</button>
+          <button type="button" class="btn compact" id="btn-vh-rename">Rename</button>
+          <button type="button" class="btn compact quiet" id="btn-vh-clean" hidden
+                  title="Remove local generation files after reviewing the finished host.">Clean up sources</button>
+        </div>
+        <button type="button" class="btn compact danger-outline" id="btn-vh-delete">Delete Host</button>
+      </div>
+
+      <details class="vh-quality small" id="vh-quality" hidden></details>
 
       <!-- Dark Cinema Puppet Stage -->
       <div class="vh-cinema-stage">
@@ -414,150 +431,153 @@
           <span class="track-label">Appearance &amp; Rig Notes</span>
           <p class="small" id="vh-detail-look"></p>
         </div>
-
-        <details class="vh-quality small" id="vh-quality" hidden></details>
       </div>
     </aside>
   </section>
 </div>
 
-<!-- Guided 2-Step Create Virtual Host Studio Modal -->
-<div id="vh-creator-modal" class="vh-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="vh-modal-title" hidden>
-  <div class="vh-modal-dialog vh-creator-dialog">
+<!-- Guided 2-Step Create Virtual Host Studio Overlay -->
+<div id="vh-creator-modal" class="vh-modal-backdrop vh-studio-backdrop" role="dialog" aria-modal="true" aria-labelledby="vh-modal-title" hidden>
+  <div class="vh-modal-dialog vh-creator-dialog vh-studio-dialog">
     <div class="vh-modal-head">
       <div class="row tight wrap">
+        <button type="button" class="btn compact" id="btn-close-vh-creator" title="Back to Host Library (Esc)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+          <span>Host Library</span>
+        </button>
+        <span class="topbar-divider" aria-hidden="true"></span>
         <strong id="vh-modal-title">Create Virtual Host</strong>
         <span class="pill quiet-pill mono" id="vh-create-mode-badge">T2I</span>
       </div>
       <div class="row tight wrap">
-        <div class="vh-stepper" aria-label="Creation steps">
-          <span class="vh-step is-active" id="vh-step-1"><span class="vh-step-num">1</span>Base Portrait</span>
+        <div class="vh-stepper" role="tablist" aria-label="Creation steps">
+          <button type="button" class="vh-step is-active" id="vh-step-1" data-creator-step="1" aria-current="step"><span class="vh-step-num">1</span>Base Portrait</button>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
-          <span class="vh-step" id="vh-step-2"><span class="vh-step-num">2</span>Auto-Rig &amp; Pack</span>
+          <button type="button" class="vh-step" id="vh-step-2" data-creator-step="2"><span class="vh-step-num">2</span>Auto-Rig &amp; Pack .bcpuppet</button>
         </div>
-        <button type="button" class="btn icon compact" id="btn-close-vh-creator" aria-label="Close" title="Close (Esc)">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-        </button>
       </div>
     </div>
     <div class="vh-modal-body">
       <div id="vh-create-cpu-note" class="pill warn" style="margin-bottom:12px;display:inline-flex" hidden>AI generation &amp; layer packing require Studio GPU (or configured API edit models). You can still copy prompts, upload/preview a base portrait, or import .bcpuppet files in CPU Workshop.</div>
       <div class="vh-creator-grid">
-        <div class="stack" style="gap:14px">
-          <div class="row between tight wrap">
-            <div class="stack" style="gap:1px">
-              <strong class="small">Step 1 · Base Portrait Source</strong>
-              <span class="small muted">Generate a clean front-facing bust or import an existing portrait.</span>
-            </div>
-            <div class="seg" role="group" aria-label="Base portrait source" id="vh-create-source-seg">
-              <button type="button" class="seg-btn" data-src="generate" aria-pressed="true">Generate Here</button>
-              <button type="button" class="seg-btn" data-src="import" aria-pressed="false">Upload / Media</button>
-            </div>
-          </div>
-
-          <!-- Visual Art Style Cards (synced with #vh-create-style) -->
-          <div class="stack" style="gap:6px">
-            <span class="track-label">Art Style &amp; Rig Aspect</span>
-            <div class="vh-style-cards" id="vh-style-cards" role="radiogroup" aria-label="Art style"></div>
-            <select id="vh-create-style" class="field tight" aria-label="Art style" hidden>
-              <option value="anime">Soft Anime (1024×1536)</option>
-              <option value="chibi">Chibi (1024×1536)</option>
-              <option value="flat">Flat Vector (1024×1024)</option>
-              <option value="custom">Custom Style…</option>
-            </select>
-          </div>
-
-          <div id="vh-custom-style-box" class="vh-grid-2" hidden>
-            <label class="stack" style="gap:4px">
-              <span class="small muted">Custom art style</span>
-              <input type="text" id="vh-create-custom-style" class="field tight" placeholder="e.g. 1990s cel anime, watercolor ink wash, 16-bit pixel art">
-            </label>
-            <label class="stack" style="gap:4px">
-              <span class="small muted">Canvas aspect</span>
-              <select id="vh-create-custom-aspect" class="field tight">
-                <option value="2:3" selected>Portrait 2:3 (1024×1536)</option>
-                <option value="1:1">Square 1:1 (1024×1024)</option>
-              </select>
-            </label>
-          </div>
-
-          <div id="vh-create-panel-generate" class="stack" style="gap:11px">
-            <label class="stack" style="gap:4px">
-              <span class="small muted">Base portrait model</span>
-              <select id="vh-create-model" class="field tight">
-                <option value="qwen_image21" selected>Qwen Image 2.1 (T2I &amp; I2I · Anime/Chibi)</option>
-                <option value="flux3">FLUX 3 Klein (T2I &amp; I2I)</option>
-                <option value="ideogram46">Ideogram 4.6 Dev (T2I &amp; I2I)</option>
-                <option value="fibo2">Fibo 2.0 (T2I &amp; I2I)</option>
-                <option value="moss_image">MOSS-Image (T2I only)</option>
-              </select>
-            </label>
-            <label class="stack" style="gap:4px">
-              <span class="small muted">Character description (hair, eyes, outfit, vibe)</span>
-              <textarea id="vh-create-prompt" class="field" rows="3" placeholder="e.g. Friendly late-20s tech host with wavy dark hair, glasses, warm brown eyes, olive overshirt over a white tee"></textarea>
-            </label>
-            <label class="vh-dropzone">
-              <span class="small strong">Optional reference photo (I2I style transfer)</span>
-              <span class="small muted">Leave empty for pure Text-to-Image generation</span>
-              <input type="file" id="vh-create-ref" accept=".png,.jpg,.jpeg,.webp">
-            </label>
-            <details class="vh-sysprompt-box small muted">
-              <summary>Base rigging system prompt (auto-applied)</summary>
-              <p id="vh-create-sysprompt" class="small muted" style="margin:6px 0 0"></p>
-            </details>
-            <div class="row tight">
-              <button type="button" class="btn primary" style="flex:1" id="btn-vh-create-base">1. Generate Base Portrait</button>
-              <button type="button" class="btn" id="btn-vh-copy-prompt">Copy Prompt</button>
-            </div>
-          </div>
-
-          <div id="vh-create-panel-import" class="stack" style="gap:11px" hidden>
-            <div class="vh-copy-bar">
-              <div class="row between tight wrap">
-                <span class="small muted">Generate elsewhere? Copy the exact rigging prompt:</span>
-                <button type="button" class="btn compact" id="btn-vh-copy-prompt-import">Copy Prompt</button>
+        <!-- LEFT COLUMN: Focused Step 1 or Step 2 Pane -->
+        <div class="vh-creator-left card">
+          <!-- STEP 1 PANE -->
+          <div id="vh-creator-step1-pane" class="stack" style="gap:15px">
+            <div class="row between tight wrap">
+              <div class="stack" style="gap:2px">
+                <strong class="vh-section-title">Step 1 · Base Portrait Source</strong>
+                <span class="small muted">Generate a clean front-facing bust or import an existing portrait.</span>
               </div>
-              <label class="inline small muted">
-                <input type="checkbox" id="vh-create-copy-i2i">
-                <span>Include photo-to-avatar (I2I) style-transfer instructions</span>
-              </label>
+              <div class="seg" role="group" aria-label="Base portrait source" id="vh-create-source-seg">
+                <button type="button" class="seg-btn" data-src="generate" aria-pressed="true">AI Generate</button>
+                <button type="button" class="seg-btn" data-src="import" aria-pressed="false">Upload / Media</button>
+              </div>
             </div>
-            <label class="vh-dropzone">
-              <span class="small strong">Upload base portrait image (PNG / JPG / WebP)</span>
-              <span class="small muted">Best results: shoulders-up portrait facing camera with neutral closed mouth</span>
-              <input type="file" id="vh-create-upload-base" accept=".png,.jpg,.jpeg,.webp">
-            </label>
-            <div class="stack" style="gap:6px">
+
+            <!-- Visual Art Style Cards + Canvas Aspect Selector -->
+            <div class="stack" style="gap:8px">
               <div class="row between tight wrap">
-                <span class="small muted">Or select from Media library</span>
-                <div class="row tight">
-                  <input type="search" id="vh-create-media-search" class="field tight" style="width:150px" placeholder="Filter media…">
-                  <button type="button" class="btn compact" id="btn-vh-create-media-refresh">Refresh</button>
+                <span class="track-label">Art Style &amp; Canvas Aspect</span>
+                <div class="seg vh-aspect-seg" role="radiogroup" aria-label="Canvas aspect ratio" id="vh-aspect-seg">
+                  <button type="button" class="seg-btn mono" data-aspect="2:3" role="radio" aria-checked="true">2:3</button>
+                  <button type="button" class="seg-btn mono" data-aspect="9:16" role="radio" aria-checked="false">9:16</button>
+                  <button type="button" class="seg-btn mono" data-aspect="1:1" role="radio" aria-checked="false">1:1</button>
                 </div>
               </div>
-              <div id="vh-create-media-grid" class="vh-media-grid" role="listbox" aria-label="Media library images"></div>
+              <div class="vh-style-cards" id="vh-style-cards" role="radiogroup" aria-label="Art style"></div>
+              <select id="vh-create-style" class="field tight" aria-label="Art style" hidden>
+                <option value="anime">Soft Anime (1024×1536)</option>
+                <option value="chibi">Chibi (1024×1536)</option>
+                <option value="flat">Flat Vector (1024×1024)</option>
+                <option value="custom">Custom Style…</option>
+              </select>
+              <select id="vh-create-custom-aspect" class="field tight" aria-label="Canvas aspect" hidden>
+                <option value="2:3" selected>Portrait 2:3 (1024×1536)</option>
+                <option value="9:16">Vertical 9:16 (896×1600)</option>
+                <option value="1:1">Square 1:1 (1024×1024)</option>
+              </select>
             </div>
-          </div>
-        </div>
 
-        <!-- RIGHT COLUMN: Framing Preview Stage + Step 2 Auto-Rig Pipeline -->
-        <div class="vh-creator-right">
-          <div class="vh-preview-wrap">
-            <div class="row between tight">
-              <span class="pane-tag mono vh-stage-tag">BASE PORTRAIT DRAFT</span>
-              <span class="small mono vh-preview-status" id="vh-create-status" role="status">Waiting for base</span>
+            <div id="vh-custom-style-box" hidden>
+              <label class="stack" style="gap:4px">
+                <span class="small muted">Custom art style direction</span>
+                <input type="text" id="vh-create-custom-style" class="field tight" placeholder="e.g. 1990s cel anime, watercolor ink wash, 16-bit pixel art">
+              </label>
             </div>
-            <div class="vh-preview-stage">
-              <div class="vh-safezone" aria-hidden="true"></div>
-              <div id="vh-create-preview-empty" class="small vh-preview-empty">
-                Generate, upload, or select a base portrait on the left to preview framing before auto-generating puppet layers.
+
+            <div id="vh-create-panel-generate" class="stack" style="gap:12px">
+              <div class="vh-grid-2">
+                <label class="stack" style="gap:4px">
+                  <span class="small muted">Base portrait model</span>
+                  <select id="vh-create-model" class="field tight">
+                    <option value="gpt_image" selected>GPT Image (API · T2I &amp; I2I)</option>
+                    <option value="qwen_image21">Qwen Image 2.1 (GPU · T2I &amp; I2I)</option>
+                    <option value="flux3">FLUX 3 Klein (GPU · T2I &amp; I2I)</option>
+                    <option value="ideogram46">Ideogram 4.6 Dev (GPU · T2I &amp; I2I)</option>
+                    <option value="fibo2">Fibo 2.0 (GPU · T2I &amp; I2I)</option>
+                    <option value="moss_image">MOSS-Image (GPU · T2I only)</option>
+                  </select>
+                </label>
+                <label class="vh-dropzone vh-dropzone-compact">
+                  <span class="small strong">Optional I2I reference photo</span>
+                  <input type="file" id="vh-create-ref" accept=".png,.jpg,.jpeg,.webp">
+                </label>
               </div>
-              <img id="vh-create-preview-img" class="vh-draft-img" alt="Base portrait preview" hidden>
+              <label class="stack" style="gap:4px">
+                <span class="small muted">Character description (hair, eyes, outfit, vibe)</span>
+                <textarea id="vh-create-prompt" class="field" rows="3" placeholder="e.g. Friendly late-20s tech host with wavy dark hair, glasses, warm brown eyes, olive overshirt over a white tee"></textarea>
+              </label>
+              <details class="vh-sysprompt-box small muted">
+                <summary>Base rigging system prompt (auto-applied)</summary>
+                <p id="vh-create-sysprompt" class="small muted" style="margin:6px 0 0"></p>
+              </details>
+              <div class="row tight wrap">
+                <button type="button" class="btn primary" style="flex:1" id="btn-vh-create-base">1. Generate Base Portrait</button>
+                <button type="button" class="btn" id="btn-vh-copy-prompt">Copy Prompt</button>
+                <button type="button" class="btn vh-layers-trigger" id="btn-vh-next-step2">Step 2: Rig &amp; Pack &rarr;</button>
+              </div>
+            </div>
+
+            <div id="vh-create-panel-import" class="stack" style="gap:12px" hidden>
+              <div class="vh-copy-bar">
+                <div class="row between tight wrap">
+                  <span class="small muted">Generate elsewhere? Copy the exact rigging prompt:</span>
+                  <button type="button" class="btn compact" id="btn-vh-copy-prompt-import">Copy Prompt</button>
+                </div>
+                <label class="inline small muted">
+                  <input type="checkbox" id="vh-create-copy-i2i">
+                  <span>Include photo-to-avatar (I2I) style-transfer instructions</span>
+                </label>
+              </div>
+              <label class="vh-dropzone">
+                <span class="small strong">Upload base portrait image (PNG / JPG / WebP)</span>
+                <span class="small muted">Best results: shoulders-up portrait facing camera with neutral closed mouth</span>
+                <input type="file" id="vh-create-upload-base" accept=".png,.jpg,.jpeg,.webp">
+              </label>
+              <div class="stack" style="gap:6px">
+                <div class="row between tight wrap">
+                  <span class="small muted">Or select from Media library</span>
+                  <div class="row tight">
+                    <input type="search" id="vh-create-media-search" class="field tight" style="width:150px" placeholder="Filter media…">
+                    <button type="button" class="btn compact" id="btn-vh-create-media-refresh">Refresh</button>
+                  </div>
+                </div>
+                <div id="vh-create-media-grid" class="vh-media-grid" role="listbox" aria-label="Media library images"></div>
+              </div>
+              <div class="row between tight">
+                <span class="small muted">Load a base portrait, then proceed to Step 2.</span>
+                <button type="button" class="btn vh-layers-trigger" id="btn-vh-import-next-step2">Step 2: Rig &amp; Pack &rarr;</button>
+              </div>
             </div>
           </div>
 
-          <div class="vh-creator-step2 stack" style="gap:11px">
-            <strong class="small">Step 2 · Auto-Rig &amp; Pack .bcpuppet</strong>
+          <!-- STEP 2 PANE -->
+          <div id="vh-creator-step2-pane" class="stack" style="gap:15px" hidden>
+            <div class="stack" style="gap:2px">
+              <strong class="vh-section-title">Step 2 · Auto-Rig &amp; Pack .bcpuppet</strong>
+              <span class="small muted">Choose your layer generation engine and expression pack. Raw source edits are retained for selective repair.</span>
+            </div>
 
             <div class="vh-grid-2">
               <label class="stack" style="gap:4px">
@@ -565,7 +585,7 @@
                 <input type="text" id="vh-create-name" class="field tight" maxlength="60" placeholder="e.g. Alex">
               </label>
               <label class="stack" style="gap:4px">
-                <span class="small muted">Layer edit model</span>
+                <span class="small muted">Layer generation model</span>
                 <select id="vh-create-edit-model" class="field tight">
                   <option value="ideogram46" selected>Ideogram 4.6 Dev (GPU · Snapback)</option>
                   <option value="nano_banana">Nano Banana (Gemini API)</option>
@@ -577,7 +597,7 @@
 
             <!-- Expression Pack Cards (synced with #vh-create-expr) -->
             <div class="stack" style="gap:6px">
-              <span class="small muted">Expression &amp; viseme pack</span>
+              <span class="track-label">Expression &amp; Viseme Pack</span>
               <div class="vh-expr-cards" id="vh-expr-cards" role="radiogroup" aria-label="Auto-edit layers">
                 <button type="button" class="vh-choice-card" data-expr="none" aria-checked="false" role="radio">
                   <strong>Fast</strong>
@@ -600,28 +620,71 @@
             </div>
 
             <div class="vh-rig-pipeline" aria-label="Automated rigging pipeline">
-              <span class="track-label">Automated Slicing &amp; Rig Pipeline</span>
-              <div class="vh-rig-steps">
-                <span>1. Seg + Bald</span>
-                <span>2. Blink + 4 Mouths</span>
-                <span>3. Pack .bcpuppet</span>
+              <div class="row between tight">
+                <span class="track-label">Automated Slicing &amp; Rig Pipeline</span>
+                <span class="small mono muted" id="vh-rig-pct-label">Ready</span>
+              </div>
+              <div class="vh-rig-steps" id="vh-rig-steps">
+                <span data-pipe-stage="1">1. Seg + Bald</span>
+                <span data-pipe-stage="2">2. Blink + Mouths</span>
+                <span data-pipe-stage="3">3. Expressions</span>
+                <span data-pipe-stage="4">4. Pack .bcpuppet</span>
               </div>
             </div>
 
-            <button type="button" class="btn primary" id="btn-vh-create-build" disabled>2. Auto-Generate Layers &amp; Pack .bcpuppet</button>
+            <div class="row tight wrap">
+              <button type="button" class="btn" id="btn-vh-back-step1">&larr; Base Portrait</button>
+              <button type="button" class="btn primary" style="flex:1" id="btn-vh-create-build" disabled>2. Auto-Generate Layers &amp; Pack .bcpuppet</button>
+            </div>
           </div>
         </div>
+
+        <!-- RIGHT COLUMN: Framing & Rig Safe-Zone Stage -->
+        <aside class="vh-creator-right">
+          <div class="vh-preview-wrap">
+            <div class="row between tight wrap">
+              <span class="pane-tag mono vh-stage-tag" id="vh-preview-aspect-tag">BASE PORTRAIT DRAFT · 2:3 (1024×1536)</span>
+              <div class="row tight">
+                <button type="button" class="vh-bd-btn" id="btn-vh-toggle-guides" aria-pressed="true">Safe-Zone</button>
+                <span class="small mono vh-preview-status" id="vh-create-status" role="status">Waiting for base</span>
+              </div>
+            </div>
+            <div class="vh-preview-stage" id="vh-preview-stage">
+              <div class="vh-safezone" id="vh-safezone" aria-hidden="true">
+                <span class="vh-guide-line vh-guide-eye"><em>EYE LINE</em></span>
+                <span class="vh-guide-line vh-guide-mouth"><em>MOUTH ZONE</em></span>
+              </div>
+              <div id="vh-create-preview-empty" class="small vh-preview-empty">
+                Generate, upload, or select a base portrait on the left to preview framing before auto-generating puppet layers.
+              </div>
+              <img id="vh-create-preview-img" class="vh-draft-img" alt="Base portrait preview" hidden>
+            </div>
+          </div>
+          <div class="vh-creator-checklist">
+            <span class="track-label">Pre-Rig Framing Checklist</span>
+            <div class="row tight wrap small muted">
+              <span>&#10003; Eyes on safe line</span>
+              <span>&#10003; Neutral closed mouth</span>
+              <span>&#10003; Clean silhouette edges</span>
+            </div>
+          </div>
+        </aside>
       </div>
     </div>
   </div>
 </div>
 
-<!-- Split Layer Inspector & Selective Regeneration Workbench Modal -->
-<div id="vh-layers-modal" class="vh-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="vh-layers-title" hidden>
-  <div class="vh-modal-dialog vh-layers-dialog">
+<!-- Split Layer Inspector & Selective Regeneration Workbench -->
+<div id="vh-layers-modal" class="vh-modal-backdrop vh-studio-backdrop" role="dialog" aria-modal="true" aria-labelledby="vh-layers-title" hidden>
+  <div class="vh-modal-dialog vh-layers-dialog vh-studio-dialog">
     <div class="vh-modal-head">
       <div class="row tight wrap">
-        <strong id="vh-layers-title">Layer Inspector &amp; Regeneration</strong>
+        <button type="button" class="btn compact" id="btn-close-vh-layers" title="Back to Host Library (Esc)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+          <span>Host Library</span>
+        </button>
+        <span class="topbar-divider" aria-hidden="true"></span>
+        <strong id="vh-layers-title">Layer Workbench</strong>
         <span class="pill quiet-pill mono" id="vh-layers-host-pill"></span>
         <span class="pill warn" id="vh-layers-dirty-pill" hidden>Unbundled changes</span>
       </div>
@@ -631,9 +694,6 @@
           <button type="button" class="seg-btn" data-tab="sources" aria-pressed="false">Source Edits (Raw)</button>
         </div>
         <button type="button" class="btn primary compact" id="btn-vh-layers-rebundle">Rebundle .bcpuppet</button>
-        <button type="button" class="btn icon compact" id="btn-close-vh-layers" aria-label="Close" title="Close (Esc)">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-        </button>
       </div>
     </div>
     <div class="vh-modal-body stack" style="gap:12px">
@@ -642,35 +702,22 @@
 
       <div class="vh-layers-workbench">
         <div class="vh-layers-main stack" style="gap:10px">
-          <div class="vh-layers-toolbar" id="vh-layers-regen-bar">
-            <label class="stack" style="gap:4px;min-width:190px">
-              <span class="small muted">Edit model</span>
-              <select id="vh-layers-edit-model" class="field tight">
-                <option value="ideogram46" selected>Ideogram 4.6 Dev (GPU · Snapback)</option>
-                <option value="nano_banana">Nano Banana (Gemini API)</option>
-                <option value="gpt_image">GPT Image (API)</option>
-                <option value="mai_image">MAI-Image (API)</option>
-              </select>
-            </label>
-            <label class="stack" style="gap:4px;flex:1;min-width:190px">
-              <span class="small muted">Optional adjustment note (or leave blank to re-roll seed)</span>
-              <input type="text" id="vh-layers-note" class="field tight" placeholder="e.g. keep mouth slightly smaller, zero green edge spill">
-            </label>
-            <div class="row tight" style="align-self:flex-end">
-              <button type="button" class="btn compact quiet" id="btn-vh-layers-clear">Clear</button>
-              <button type="button" class="btn compact" id="btn-vh-layers-regen-sel" disabled>Regenerate Selected (0)</button>
-            </div>
-          </div>
-
           <div class="row between tight wrap">
-            <span class="small muted" id="vh-layers-hint">Inspect transparent cuts to spot bad layers, regenerate only the bad ones, then click <strong>Rebundle .bcpuppet</strong> once all look good.</span>
+            <div class="seg" role="group" aria-label="Filter layers" id="vh-layers-cat-seg">
+              <button type="button" class="seg-btn" data-cat="all" aria-pressed="true">All</button>
+              <button type="button" class="seg-btn" data-cat="mouths" aria-pressed="false">Mouths</button>
+              <button type="button" class="seg-btn" data-cat="eyes" aria-pressed="false">Eyes</button>
+              <button type="button" class="seg-btn" data-cat="expr" aria-pressed="false">Expressions</button>
+            </div>
             <span class="small muted mono" id="vh-layers-status" role="status"></span>
           </div>
+
+          <span class="small muted" id="vh-layers-hint">Inspect transparent cuts to spot bad layers, regenerate only the bad ones, then click <strong>Rebundle .bcpuppet</strong> once all look good.</span>
 
           <div id="vh-layers-grid" class="vh-layers-grid"></div>
         </div>
 
-        <!-- Sticky Cut Loupe & Metadata Sidebar -->
+        <!-- Sticky Cut Loupe & Selective Regen Sidebar -->
         <aside class="vh-layer-loupe" id="vh-layer-loupe" aria-label="Focused layer inspection">
           <div class="vh-loupe-head">
             <div class="stack" style="gap:2px;min-width:0">
@@ -681,6 +728,10 @@
           </div>
           <div class="vh-loupe-stage is-checker" id="vh-loupe-stage">
             <span class="pane-tag mono vh-stage-tag" id="vh-loupe-tag">ALPHA CHECKER · LOUPE</span>
+            <div class="vh-loupe-bg-seg" role="group" aria-label="Loupe background" id="vh-loupe-bg-seg">
+              <button type="button" class="vh-bd-btn" data-loupe-bg="checker" aria-pressed="true">Alpha</button>
+              <button type="button" class="vh-bd-btn" data-loupe-bg="dark" aria-pressed="false">Dark</button>
+            </div>
             <img id="vh-loupe-img" alt="Focused layer preview" hidden>
             <span class="small muted" id="vh-loupe-empty">Select a cut or source layer on the left</span>
           </div>
@@ -694,7 +745,30 @@
               <span class="small mono" id="vh-loupe-tex">—</span>
             </div>
           </div>
-          <p class="small muted" style="margin:0;line-height:1.45">Regenerating updates the raw source edit without overwriting your live puppet. Click <strong>Rebundle .bcpuppet</strong> above when ready.</p>
+
+          <!-- Selective Regeneration Dock -->
+          <div class="vh-layers-regen-dock stack" id="vh-layers-regen-bar" style="gap:9px">
+            <div class="row between tight">
+              <strong class="small">Selective Regeneration</strong>
+              <button type="button" class="btn compact quiet" id="btn-vh-layers-clear">Clear</button>
+            </div>
+            <label class="stack" style="gap:4px">
+              <span class="small muted">Layer generation model</span>
+              <select id="vh-layers-edit-model" class="field tight">
+                <option value="ideogram46" selected>Ideogram 4.6 Dev (GPU · Snapback)</option>
+                <option value="nano_banana">Nano Banana (Gemini API)</option>
+                <option value="gpt_image">GPT Image (API)</option>
+                <option value="mai_image">MAI-Image (API)</option>
+              </select>
+            </label>
+            <label class="stack" style="gap:4px">
+              <span class="small muted">Adjustment note (optional · blank re-rolls seed)</span>
+              <input type="text" id="vh-layers-note" class="field tight" placeholder="e.g. keep mouth slightly smaller, zero green edge spill">
+            </label>
+            <button type="button" class="btn primary compact" id="btn-vh-layers-regen-sel" disabled>Regenerate Selected (0)</button>
+          </div>
+
+          <p class="small muted" style="margin:0;line-height:1.45">Regenerating updates raw source edits without overwriting your live puppet until you click <strong>Rebundle .bcpuppet</strong>.</p>
         </aside>
       </div>
     </div>

@@ -782,6 +782,53 @@ dialog.library {
   flex-direction: column;
   gap: 4px;
 }
+.vh-library-footer {
+  margin-top: auto;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.vh-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex: none;
+}
+.vh-compact-errors {
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-line);
+  color: var(--warn-fg);
+}
+.vh-manage-drawer {
+  margin: 0 15px 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.btn.danger-outline {
+  border-color: var(--danger-line);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-weight: 700;
+}
+.vh-stage-card > .vh-quality {
+  margin: 0 15px 10px;
+}
 .vh-quality {
   padding: 9px 12px;
   border-radius: 9px;
@@ -811,9 +858,9 @@ dialog.library {
 }
 .vh-modal-backdrop[hidden] { display: none; }
 .vh-modal-dialog {
-  width: min(1040px, 95vw);
-  max-height: 92vh;
-  background: var(--panel);
+  width: min(1240px, 96vw);
+  max-height: 94vh;
+  background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 14px;
   display: flex;
@@ -827,10 +874,20 @@ dialog.library {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 16px;
+  padding: 12px 18px;
+  background: var(--panel);
   border-bottom: 1px solid var(--border);
 }
-.vh-modal-body { padding: 16px; overflow-y: auto; }
+.vh-modal-body { padding: 18px; overflow-y: auto; }
+.vh-creator-left {
+  padding: 18px;
+}
+.vh-section-title {
+  font-family: "Space Grotesk", "Source Sans 3", system-ui, sans-serif;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+}
 .vh-stepper {
   display: inline-flex;
   align-items: center;
@@ -841,14 +898,16 @@ dialog.library {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
+  padding: 5px 11px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--raised);
   color: var(--muted);
   font-size: 12px;
   font-weight: 600;
+  cursor: pointer;
 }
+.vh-step:hover { border-color: var(--dash); color: var(--text); }
 .vh-step.is-active {
   background: var(--panel);
   border-color: var(--accent);
@@ -954,11 +1013,15 @@ dialog.library {
   gap: 8px;
 }
 .vh-preview-status { color: #7ce6ca; }
+.vh-dropzone-compact {
+  padding: 7px 10px;
+  justify-content: center;
+}
 .vh-preview-stage {
-  height: 278px;
+  height: 390px;
   border-radius: 10px;
   border: 1px solid var(--cinema-border);
-  background: var(--cinema-pane);
+  background: radial-gradient(circle at 50% 35%, #1c322b 0%, #0b1310 78%);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -968,10 +1031,43 @@ dialog.library {
 }
 .vh-safezone {
   position: absolute;
-  inset: 16px 76px;
-  border: 1px dashed rgba(124, 230, 202, 0.28);
-  border-radius: 8px;
+  inset: 20px 64px;
+  border: 1px dashed rgba(124, 230, 202, 0.35);
+  border-radius: 12px;
   pointer-events: none;
+}
+.vh-guide-line {
+  position: absolute;
+  left: -24px;
+  right: -24px;
+  border-top: 1px dashed rgba(102, 216, 187, 0.72);
+  display: flex;
+  justify-content: flex-end;
+}
+.vh-guide-line em {
+  font-style: normal;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: #7ce6ca;
+  margin-top: -14px;
+  padding: 0 4px;
+  background: rgba(11, 19, 16, 0.78);
+  border-radius: 4px;
+}
+.vh-guide-eye { top: 41%; }
+.vh-guide-mouth {
+  top: 54%;
+  border-top-color: rgba(252, 227, 161, 0.72);
+}
+.vh-guide-mouth em { color: #fce3a1; }
+.vh-creator-checklist {
+  padding: 12px 14px;
+  background: var(--raised);
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
 }
 .vh-preview-empty {
   text-align: center;
@@ -999,17 +1095,29 @@ dialog.library {
 }
 .vh-rig-steps {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px;
 }
 .vh-rig-steps span {
-  padding: 5px 7px;
-  border-radius: 6px;
+  padding: 6px 7px;
+  border-radius: 7px;
   background: var(--panel);
   border: 1px solid var(--border);
   font-size: 11px;
   font-weight: 600;
   text-align: center;
+  color: var(--muted);
+}
+.vh-rig-steps span.is-done {
+  background: var(--soft);
+  border-color: var(--accent);
+  color: var(--ink);
+}
+.vh-rig-steps span.is-active {
+  background: var(--panel);
+  border-color: var(--accent);
+  color: var(--text);
+  font-weight: 700;
 }
 
 .vh-copy-bar {
@@ -1183,6 +1291,22 @@ dialog.library {
   position: absolute;
   top: 8px;
   left: 8px;
+}
+.vh-loupe-bg-seg {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  padding: 2px;
+  border-radius: 6px;
+  background: rgba(11, 19, 16, 0.85);
+  border: 1px solid var(--cinema-border);
+}
+.vh-layers-regen-dock {
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
 }
 .vh-loupe-stage img {
   max-width: 100%;

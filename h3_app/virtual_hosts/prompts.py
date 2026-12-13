@@ -136,31 +136,66 @@ _STYLE_ALIASES: dict[str, str] = {
 }
 
 
-def resolve_avatar_style(style: str = "anime", *, custom_style: str = "", custom_aspect: str = "2:3") -> tuple[str, dict[str, Any]]:
+AVATAR_ASPECTS: dict[str, dict[str, Any]] = {
+    "2:3": {
+        "label": "2:3",
+        "width": 1024,
+        "height": 1536,
+        "profile_id": "anime_half",
+        "framing_prompt": (
+            "Vertical 2:3 half-body bust portrait from above the top of the head down to the chest/waist, head occupying the upper ~42% of the frame, "
+            "generous solid green margin above the head/hat."
+        ),
+    },
+    "9:16": {
+        "label": "9:16",
+        "width": 896,
+        "height": 1600,
+        "profile_id": "anime_half",
+        "framing_prompt": (
+            "Tall vertical 9:16 half-body portrait from above the top of the head down to the waist, head occupying the upper ~36% of the frame, "
+            "generous solid green margin above the head/hat."
+        ),
+    },
+    "1:1": {
+        "label": "1:1",
+        "width": 1024,
+        "height": 1024,
+        "profile_id": "flat_half",
+        "framing_prompt": (
+            "Square 1:1 head-and-shoulders bust portrait, head taking about 48% of the image height, cut cleanly below the shoulders, "
+            "generous solid green margin above the head/hat."
+        ),
+    },
+}
+
+
+def resolve_avatar_style(style: str = "anime", *, custom_style: str = "", custom_aspect: str = "") -> tuple[str, dict[str, Any]]:
     """Resolve a style preset (or custom style + aspect ratio) into `(style_key, style_spec)`."""
     raw = str(style or "anime").strip().lower()
     key = _STYLE_ALIASES.get(raw, raw)
     if key not in AVATAR_STYLES:
         key = "anime"
     spec = dict(AVATAR_STYLES[key])
+    aspect = str(custom_aspect or "").strip()
+    if aspect in AVATAR_ASPECTS:
+        ar = AVATAR_ASPECTS[aspect]
+        spec["width"] = ar["width"]
+        spec["height"] = ar["height"]
+        if key == "custom":
+            spec["profile_id"] = ar["profile_id"]
+            spec["framing_prompt"] = ar["framing_prompt"]
+        elif aspect == "9:16":
+            spec["framing_prompt"] = ar["framing_prompt"]
+        elif aspect == "1:1" and spec["width"] != AVATAR_STYLES[key]["width"]:
+            spec["framing_prompt"] = ar["framing_prompt"]
+    elif key == "custom":
+        ar = AVATAR_ASPECTS["2:3"]
+        spec["width"] = ar["width"]
+        spec["height"] = ar["height"]
+        spec["profile_id"] = ar["profile_id"]
+        spec["framing_prompt"] = ar["framing_prompt"]
     if key == "custom":
-        aspect = str(custom_aspect or "2:3").strip()
-        if aspect == "1:1":
-            spec["width"] = 1024
-            spec["height"] = 1024
-            spec["profile_id"] = "flat_half"
-            spec["framing_prompt"] = (
-                "Square 1:1 head-and-shoulders bust portrait, head taking about 48% of the image height, cut cleanly below the shoulders, "
-                "generous solid green margin above the head/hat."
-            )
-        else:
-            spec["width"] = 1024
-            spec["height"] = 1536
-            spec["profile_id"] = "anime_half"
-            spec["framing_prompt"] = (
-                "Vertical 2:3 half-body bust portrait from above the top of the head down to the chest/waist, head occupying the upper ~42% of the frame, "
-                "generous solid green margin above the head/hat."
-            )
         clean_custom = " ".join(str(custom_style or "").split()).strip()
         if clean_custom:
             spec["style_prompt"] = f"Art style: {clean_custom}. Clean readable silhouette and even studio lighting."

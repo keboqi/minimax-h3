@@ -33,6 +33,12 @@ from h3_app.hosted_image import HOSTED_IMAGE_PROVIDERS, MAI_IMAGE, NANO_BANANA, 
 from h3_models import QWEN_IMAGE21_MODEL_CHOICES, QWEN_IMAGE21_TEXT_ENCODER_CHOICES
 
 BASE_IMAGE_MODELS: dict[str, dict[str, Any]] = {
+    "gpt_image": {
+        "label": "GPT Image (API · T2I & I2I)",
+        "family": "gpt_image",
+        "supports_i2i": True,
+        "requires_gpu": False,
+    },
     "qwen_image21": {
         "label": "Qwen Image 2.1 (GPU · T2I & I2I)",
         "family": "qwen_image21",
@@ -63,12 +69,6 @@ BASE_IMAGE_MODELS: dict[str, dict[str, Any]] = {
         "supports_i2i": False,
         "requires_gpu": True,
     },
-    "gpt_image": {
-        "label": "GPT Image (API · T2I & I2I)",
-        "family": "gpt_image",
-        "supports_i2i": True,
-        "requires_gpu": False,
-    },
     "nano_banana": {
         "label": "Nano Banana (Gemini API · T2I & I2I)",
         "family": "nano_banana",
@@ -82,7 +82,7 @@ BASE_IMAGE_MODELS: dict[str, dict[str, Any]] = {
         "requires_gpu": False,
     },
 }
-DEFAULT_BASE_IMAGE_MODEL = "qwen_image21"
+DEFAULT_BASE_IMAGE_MODEL = "gpt_image"
 
 EDIT_IMAGE_MODELS: dict[str, dict[str, Any]] = {
     "ideogram46": {
@@ -236,7 +236,12 @@ def _run_cloud_image_model(
 
     if model_key in (NANO_BANANA, MAI_IMAGE):
         provider = HOSTED_IMAGE_PROVIDERS[model_key]
-        aspect = "1:1" if width == height else ("2:3" if height > width else "3:2")
+        if width == height:
+            aspect = "1:1"
+        elif height > width:
+            aspect = "9:16" if (height / max(1, width)) >= 1.65 else "2:3"
+        else:
+            aspect = "3:2"
         gen = generate_hosted_image(
             model_key,
             provider.default_model,

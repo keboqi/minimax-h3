@@ -20,7 +20,8 @@ from h3_app.podcast import haru_serving
 from h3_app.podcast.schema import atomic_write_json, path_lock
 from . import store as podcast_avatars
 from .prompts import (
-    AVATAR_STYLES as AVATAR_STYLES, BASE_RIG_SYSTEM_PROMPT as BASE_RIG_SYSTEM_PROMPT,
+    AVATAR_ASPECTS as AVATAR_ASPECTS, AVATAR_STYLES as AVATAR_STYLES,
+    BASE_RIG_SYSTEM_PROMPT as BASE_RIG_SYSTEM_PROMPT,
     BALD_PROMPT, EXPRESSION_PRESETS, EXPRESSION_PROMPTS, LIDS_PROMPT, MOUTH_PROMPTS,
     PARTMAP_PROMPT, _expression_edit_prompt, _mouth_edit_prompt, build_base_portrait_prompt,
     resolve_avatar_style,
@@ -95,7 +96,7 @@ def generate_base_avatar(
     user_prompt: str,
     style: str = "anime",
     custom_style: str = "",
-    custom_aspect: str = "2:3",
+    custom_aspect: str = "",
     base_model: str = DEFAULT_BASE_IMAGE_MODEL,
     reference_image_path: Path | None = None,
     seed: int = -1,
@@ -165,7 +166,7 @@ def import_base_avatar_image(
     avatar_root: Path,
     image_path: str | Path,
     style: str = "anime",
-    custom_aspect: str = "2:3",
+    custom_aspect: str = "",
     source_label: str = "upload",
 ) -> dict[str, Any]:
     """Import an existing image (uploaded or selected from Media) as a Step 1 base portrait draft.

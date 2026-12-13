@@ -72,9 +72,14 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
   let layersBusy = false;
   let layersData = null; // { avatar_id, name, has_sources, dirty, layers: [...], cuts: [...] }
   let layersTab = "cuts"; // "cuts" | "sources"
+  let layersCat = "all"; // "all" | "mouths" | "eyes" | "expr"
+  let loupeBg = "checker"; // "checker" | "dark"
   let layersSelected = new Set();
   let focusedLayerKey = "";
   let layersRev = 0;
+  let creatorStep = 1; // 1 | 2
+  let showSafeGuides = true;
+  let manageOpen = false;
   let sourceMode = "generate"; // "generate" | "import"
   let mediaItems = [];
   let mediaLoaded = false;
@@ -206,12 +211,17 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     if ($("vh-custom-actions")) $("vh-custom-actions").hidden = !(item && item.source === "custom");
     if ($("btn-vh-upgrade")) $("btn-vh-upgrade").hidden = !item?.can_upgrade;
     if ($("btn-vh-clean")) $("btn-vh-clean").hidden = !item?.has_sources;
+    if (!(item && item.source === "custom")) {
+      manageOpen = false;
+      if ($("vh-manage-drawer")) $("vh-manage-drawer").hidden = true;
+      if ($("btn-vh-manage-toggle")) $("btn-vh-manage-toggle").setAttribute("aria-expanded", "false");
+    }
     if ($("btn-vh-edit-layers")) {
       $("btn-vh-edit-layers").hidden = !(item && item.source === "custom");
       if ($("btn-vh-edit-layers-text")) {
-        $("btn-vh-edit-layers-text").textContent = item?.has_sources ? "Edit Layers" : "Inspect Cuts";
+        $("btn-vh-edit-layers-text").textContent = item?.has_sources ? "Inspect Layers" : "Inspect Cuts";
       } else {
-        $("btn-vh-edit-layers").textContent = item?.has_sources ? "Edit Layers" : "Inspect Cuts";
+        $("btn-vh-edit-layers").textContent = item?.has_sources ? "Inspect Layers" : "Inspect Cuts";
       }
     }
     const pv = ensureStage();
@@ -337,21 +347,69 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     });
   };
 
+  const ASPECT_META = {
+    "2:3": { label: "2:3", dims: "1024×1536" },
+    "9:16": { label: "9:16", dims: "896×1600" },
+    "1:1": { label: "1:1", dims: "1024×1024" },
+  };
+
+  const syncAspectUi = () => {
+    const sel = $("vh-create-custom-aspect");
+    const val = sel?.value || "2:3";
+    const meta = ASPECT_META[val] || ASPECT_META["2:3"];
+    $("vh-aspect-seg")?.querySelectorAll("button[data-aspect]").forEach((btn) => {
+      const active = btn.dataset.aspect === val;
+      btn.setAttribute("aria-checked", String(active));
+      btn.setAttribute("aria-pressed", String(active));
+      btn.disabled = Boolean(busy);
+    });
+    if ($("vh-preview-aspect-tag")) {
+      $("vh-preview-aspect-tag").textContent = `BASE PORTRAIT DRAFT · ${meta.label} (${meta.dims})`;
+    }
+    if ($("vh-preview-stage")) {
+      $("vh-preview-stage").dataset.aspect = val;
+    }
+  };
+
+  const setCreatorStep = (step) => {
+    creatorStep = step === 2 ? 2 : 1;
+    if ($("vh-creator-step1-pane")) $("vh-creator-step1-pane").hidden = creatorStep !== 1;
+    if ($("vh-creator-step2-pane")) $("vh-creator-step2-pane").hidden = creatorStep !== 2;
+    if ($("vh-step-1")) {
+      $("vh-step-1").classList.toggle("is-active", creatorStep === 1);
+      $("vh-step-1").classList.toggle("is-done", Boolean(draft) && creatorStep === 2);
+      $("vh-step-1").setAttribute("aria-current", creatorStep === 1 ? "step" : "false");
+    }
+    if ($("vh-step-2")) {
+      $("vh-step-2").classList.toggle("is-active", creatorStep === 2);
+      $("vh-step-2").setAttribute("aria-current", creatorStep === 2 ? "step" : "false");
+    }
+  };
+
+  const updateRigPipeline = (percent = null, stageText = "") => {
+    const label = $("vh-rig-pct-label");
+    if (label) {
+      label.textContent = typeof percent === "number" ? `${percent}%` : (stageText || (draft ? "Ready" : "Waiting for base"));
+    }
+    const activeStage = typeof percent === "number"
+      ? (percent >= 95 ? 4 : (percent >= 65 ? 3 : (percent >= 25 ? 2 : 1)))
+      : 0;
+    $("vh-rig-steps")?.querySelectorAll("[data-pipe-stage]").forEach((el) => {
+      const idx = Number(el.dataset.pipeStage || 0);
+      el.classList.toggle("is-done", activeStage > 0 && idx < activeStage);
+      el.classList.toggle("is-active", activeStage > 0 && idx === activeStage);
+    });
+  };
+
   const syncCreatorButtons = (statusOverride = null) => {
     const canGpu = Boolean(isGpu?.());
-    const baseModelId = $("vh-create-model")?.value || "qwen_image21";
+    const baseModelId = $("vh-create-model")?.value || "gpt_image";
     const editModelId = $("vh-create-edit-model")?.value || "ideogram46";
     const canBase = isModelUsable(baseModelId, "base_models");
     const canEdit = isModelUsable(editModelId, "edit_models");
     const isBusy = Boolean(busy);
     if ($("vh-create-cpu-note")) $("vh-create-cpu-note").hidden = canGpu || (canBase && canEdit);
-    if ($("vh-step-1")) {
-      $("vh-step-1").classList.toggle("is-done", Boolean(draft));
-      $("vh-step-1").classList.toggle("is-active", !draft);
-    }
-    if ($("vh-step-2")) {
-      $("vh-step-2").classList.toggle("is-active", Boolean(draft));
-    }
+    setCreatorStep(creatorStep);
     const baseBtn = $("btn-vh-create-base");
     if (baseBtn) {
       baseBtn.disabled = !canBase || isBusy;
@@ -378,8 +436,12 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     if ($("vh-custom-style-box")) {
       $("vh-custom-style-box").hidden = ($("vh-create-style")?.value || "anime") !== "custom";
     }
+    if ($("vh-safezone")) $("vh-safezone").hidden = !showSafeGuides;
+    if ($("btn-vh-toggle-guides")) $("btn-vh-toggle-guides").setAttribute("aria-pressed", String(showSafeGuides));
     renderStyleCards();
+    syncAspectUi();
     syncExprCards();
+    if (!isBusy) updateRigPipeline(null);
     if (statusOverride !== null && $("vh-create-status")) {
       $("vh-create-status").textContent = statusOverride;
     }
@@ -722,9 +784,15 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       const stage = $("vh-loupe-stage");
       const img = $("vh-loupe-img");
       const empty = $("vh-loupe-empty");
-      if (stage) stage.classList.toggle("is-checker", layersTab === "cuts");
+      const useChecker = loupeBg === "checker" && layersTab === "cuts";
+      if (stage) stage.classList.toggle("is-checker", useChecker);
+      $("vh-loupe-bg-seg")?.querySelectorAll("button[data-loupe-bg]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.loupeBg === loupeBg));
+      });
       if ($("vh-loupe-tag")) {
-        $("vh-loupe-tag").textContent = layersTab === "cuts" ? "ALPHA CHECKER · CUT LOUPE" : "RAW SOURCE EDIT · LOUPE";
+        $("vh-loupe-tag").textContent = layersTab === "cuts"
+          ? (useChecker ? "ALPHA CHECKER · CUT LOUPE" : "DARK STUDIO · CUT LOUPE")
+          : "RAW SOURCE EDIT · LOUPE";
       }
       if (!info) {
         if ($("vh-loupe-title")) $("vh-loupe-title").textContent = "Cut Loupe";
@@ -755,6 +823,15 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       }
     };
 
+    const matchesLayerCat = (keyOrId, label = "") => {
+      if (layersCat === "all") return true;
+      const hay = `${keyOrId || ""} ${label || ""}`.toLowerCase();
+      if (layersCat === "mouths") return hay.includes("mouth") || hay.includes("lip") || hay.includes("viseme");
+      if (layersCat === "eyes") return hay.includes("eye") || hay.includes("lid") || hay.includes("blink") || hay.includes("brow");
+      if (layersCat === "expr") return hay.includes("expr") || hay.includes("smile") || hay.includes("surpris") || hay.includes("shy") || hay.includes("angry") || hay.includes("sad");
+      return true;
+    };
+
     const renderLayersGrid = () => {
       const grid = $("vh-layers-grid");
       if (!grid) return;
@@ -762,15 +839,20 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       const canGpu = isModelUsable(editModelId, "edit_models");
       const hasSrc = Boolean(layersData?.has_sources);
       const vq = layersRev || Date.now();
+      $("vh-layers-cat-seg")?.querySelectorAll("button[data-cat]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.cat === layersCat));
+      });
 
       if (layersTab === "cuts") {
-        const cuts = layersData?.cuts || [];
+        const cuts = (layersData?.cuts || []).filter((c) => matchesLayerCat(c.source_key || c.id, c.label));
         if (!cuts.length) {
           updateLoupe(null);
           grid.replaceChildren(h("div", {
             class: "small muted",
             style: "grid-column:1/-1;padding:24px;text-align:center",
-            text: "No sliced cuts found inside this .bcpuppet package.",
+            text: layersCat === "all"
+              ? "No sliced cuts found inside this .bcpuppet package."
+              : "No sliced cuts match this category filter.",
           }));
           return;
         }
@@ -826,13 +908,15 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         return;
       }
 
-      const layers = layersData?.layers || [];
+      const layers = (layersData?.layers || []).filter((l) => matchesLayerCat(l.key, l.label));
       if (!layers.length) {
         updateLoupe(null);
         grid.replaceChildren(h("div", {
           class: "small muted",
           style: "grid-column:1/-1;padding:24px;text-align:center",
-          text: "No saved source layers found for this virtual host.",
+          text: layersCat === "all"
+            ? "No saved source layers found for this virtual host."
+            : "No source layers match this category filter.",
         }));
         return;
       }
@@ -1043,7 +1127,42 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       if (selectedId) selectHost(selectedId);
     });
 
+    $("btn-vh-manage-toggle")?.addEventListener("click", () => {
+      manageOpen = !manageOpen;
+      if ($("vh-manage-drawer")) $("vh-manage-drawer").hidden = !manageOpen;
+      if ($("btn-vh-manage-toggle")) $("btn-vh-manage-toggle").setAttribute("aria-expanded", String(manageOpen));
+    });
+    $("vh-layers-cat-seg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-cat]");
+      if (!btn) return;
+      layersCat = btn.dataset.cat || "all";
+      renderLayersGrid();
+    });
+    $("vh-loupe-bg-seg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-loupe-bg]");
+      if (!btn) return;
+      loupeBg = btn.dataset.loupeBg === "dark" ? "dark" : "checker";
+      renderLayersGrid();
+    });
+    $("vh-step-1")?.addEventListener("click", () => { if (!busy) setCreatorStep(1); });
+    $("vh-step-2")?.addEventListener("click", () => { if (!busy) setCreatorStep(2); });
+    $("btn-vh-next-step2")?.addEventListener("click", () => { if (!busy) setCreatorStep(2); });
+    $("btn-vh-import-next-step2")?.addEventListener("click", () => { if (!busy) setCreatorStep(2); });
+    $("btn-vh-back-step1")?.addEventListener("click", () => { if (!busy) setCreatorStep(1); });
+    $("btn-vh-toggle-guides")?.addEventListener("click", () => {
+      showSafeGuides = !showSafeGuides;
+      if ($("vh-safezone")) $("vh-safezone").hidden = !showSafeGuides;
+      if ($("btn-vh-toggle-guides")) $("btn-vh-toggle-guides").setAttribute("aria-pressed", String(showSafeGuides));
+    });
+    $("vh-aspect-seg")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-aspect]");
+      if (!btn || busy) return;
+      if ($("vh-create-custom-aspect")) $("vh-create-custom-aspect").value = btn.dataset.aspect;
+      syncAspectUi();
+    });
+
     const openModal = () => {
+      creatorStep = 1;
       if ($("vh-creator-modal")) $("vh-creator-modal").hidden = false;
       syncCreatorButtons();
     };
@@ -1119,7 +1238,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       form.append("style", $("vh-create-style")?.value || "anime");
       form.append("custom_style", ($("vh-create-custom-style")?.value || "").trim());
       form.append("custom_aspect", $("vh-create-custom-aspect")?.value || "2:3");
-      form.append("base_model", $("vh-create-model")?.value || "qwen_image21");
+      form.append("base_model", $("vh-create-model")?.value || "gpt_image");
       if (refFile) form.append("reference_image", refFile);
       busy = "base";
       syncCreatorButtons("Generating base portrait…");
@@ -1162,9 +1281,11 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         });
         const done = await waitForVhRun(started.run.id, (r) => {
           const st = r?.progress?.stage || r?.status || "Building layers…";
-          const pct = typeof r?.progress?.percent === "number" ? ` (${r.progress.percent}%)` : "";
-          if ($("vh-create-status")) $("vh-create-status").textContent = `${st}${pct}`;
+          const pct = typeof r?.progress?.percent === "number" ? r.progress.percent : null;
+          if ($("vh-create-status")) $("vh-create-status").textContent = pct !== null ? `${st} (${pct}%)` : st;
+          updateRigPipeline(pct, st);
         });
+        updateRigPipeline(100, "Packed");
         const res = done?.result || {};
         if (Array.isArray(res.avatars)) catalog = res.avatars;
         await selectHost(res.avatar?.id || catalog[0]?.id || "");

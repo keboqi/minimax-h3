@@ -88,12 +88,12 @@ def install_avatar_routes(
         ]
         default_base = (
             creator.DEFAULT_BASE_IMAGE_MODEL
-            if gpu_ok
+            if creator.image_model_available(creator.DEFAULT_BASE_IMAGE_MODEL, gpu_available=gpu_ok)
             else next((m["id"] for m in base_models if m["available"]), creator.DEFAULT_BASE_IMAGE_MODEL)
         )
         default_edit = (
             creator.DEFAULT_EDIT_IMAGE_MODEL
-            if gpu_ok
+            if creator.image_model_available(creator.DEFAULT_EDIT_IMAGE_MODEL, gpu_available=gpu_ok)
             else next((m["id"] for m in edit_models if m["available"]), creator.DEFAULT_EDIT_IMAGE_MODEL)
         )
         return {
@@ -106,6 +106,10 @@ def install_avatar_routes(
             "default_base_model": default_base,
             "edit_models": edit_models,
             "default_edit_model": default_edit,
+            "aspects": [
+                {"id": aid, "label": spec["label"], "width": spec["width"], "height": spec["height"]}
+                for aid, spec in creator.AVATAR_ASPECTS.items()
+            ],
             "styles": [
                 {"id": sid, "label": spec["label"], "width": spec["width"], "height": spec["height"]}
                 for sid, spec in creator.AVATAR_STYLES.items()
@@ -123,7 +127,7 @@ def install_avatar_routes(
         prompt = str(body.get("prompt") or "")
         style = str(body.get("style") or "anime")
         custom_style = str(body.get("custom_style") or "")
-        custom_aspect = str(body.get("custom_aspect") or "2:3")
+        custom_aspect = str(body.get("custom_aspect") or "")
         has_reference = bool(body.get("has_reference", False))
         full_prompt = creator.build_base_portrait_prompt(
             prompt,
@@ -153,7 +157,7 @@ def install_avatar_routes(
     async def import_avatar_base_route(
         request: Request,
         style: str = Form("anime"),
-        custom_aspect: str = Form("2:3"),
+        custom_aspect: str = Form(""),
         media_path: str = Form(""),
         file: UploadFile | None = File(None),
     ):
@@ -219,7 +223,7 @@ def install_avatar_routes(
         prompt: str = Form(""),
         style: str = Form("anime"),
         custom_style: str = Form(""),
-        custom_aspect: str = Form("2:3"),
+        custom_aspect: str = Form(""),
         base_model: str = Form(creator.DEFAULT_BASE_IMAGE_MODEL),
         seed: int = Form(-1),
         steps: int = Form(12),

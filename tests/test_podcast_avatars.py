@@ -1707,3 +1707,23 @@ def test_failed_layer_batch_preserves_sources(tmp_path, monkeypatch, failure):
                                          services=None, runtime=None)
     assert len(calls) == 2
     assert {p.name: p.read_bytes() for p in sources.iterdir()} == original
+
+
+def test_aspect_9_16_and_model_defaults():
+    from h3_app.virtual_hosts import creator
+
+    assert creator.DEFAULT_BASE_IMAGE_MODEL == "gpt_image"
+    assert creator.DEFAULT_EDIT_IMAGE_MODEL == "ideogram46"
+    assert "9:16" in creator.AVATAR_ASPECTS
+
+    _, anime_916 = creator.resolve_avatar_style("anime", custom_aspect="9:16")
+    assert (anime_916["width"], anime_916["height"]) == (896, 1600)
+    assert "9:16" in anime_916["framing_prompt"]
+
+    _, custom_916 = creator.resolve_avatar_style("custom", custom_style="cel anime", custom_aspect="9:16")
+    assert (custom_916["width"], custom_916["height"]) == (896, 1600)
+
+    # Native style aspect is preserved when custom_aspect is omitted
+    _, flat_native = creator.resolve_avatar_style("flat")
+    assert (flat_native["width"], flat_native["height"]) == (1024, 1024)
+

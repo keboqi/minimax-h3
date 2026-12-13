@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Virtual Hosts — Mobile Companion</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+<style>
+  body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: #077664; text-decoration: none; }
+  * { box-sizing: border-box; }
+  button { font-family: inherit; cursor: pointer; }
+</style>
+</helmet>
+
+<div style="background: {{pageBg}}; color: {{textColor}}; display: flex; flex-direction: column; min-height: 844px;">
+  <!-- Compact Mobile Header -->
+  <header style="background: {{panelBg}}; border-bottom: 1px solid {{borderColor}}; padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+    <div style="display: flex; align-items: center; gap: 9px;">
+      <div style="width: 32px; height: 32px; border-radius: 8px; background: {{softBg}}; border: 1px solid {{accent}}; color: {{inkColor}}; font-family: 'Space Grotesk', system-ui, sans-serif; font-weight: 700; font-size: 12px; display: flex; align-items: center; justify-content: center;">2D</div>
+      <div style="display: flex; flex-direction: column;">
+        <h1 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; font-weight: 700; color: {{textColor}};">Virtual Hosts</h1>
+        <span style="font-size: 11px; color: {{mutedColor}};">6 synced · .bcpuppet</span>
+      </div>
+    </div>
+    <a href="CreatorStudio.dc.html" style="min-height: 44px; padding: 0 14px; border-radius: 10px; background: {{accent}}; color: #ffffff; font-size: 13px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">
+      <span>+ New</span>
+    </a>
+  </header>
+
+  <!-- Mobile Content Stack -->
+  <main style="padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 14px; flex: 1;">
+    <!-- Compact Live Puppet Stage -->
+    <section aria-label="Active host live stage" style="border-radius: 14px; background: #0b1310; border: 1px solid #274037; overflow: hidden; display: flex; flex-direction: column;">
+      <div style="padding: 9px 12px; background: #121f1b; border-bottom: 1px solid #274037; display: flex; align-items: center; justify-content: space-between;">
+        <strong style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 14px; color: #ecf3ef;">{{ active.name }}</strong>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 10px; color: #7ce6ca;">30 HZ LIVE</span>
+      </div>
+
+      <div style="height: 220px; background: radial-gradient(circle at 50% 35%, #1c322b 0%, #0b1310 76%); display: flex; align-items: flex-end; justify-content: center; position: relative;">
+        <svg width="175" height="200" viewBox="0 0 260 295" role="img" aria-label="Selected virtual host preview">
+          <ellipse cx="130" cy="292" rx="96" ry="70" fill="{{ active.shirt }}" />
+          <path d="M76 232 Q130 266 184 232 L198 295 L62 295 Z" fill="#e8ece9" />
+          <rect x="112" y="182" width="36" height="48" rx="16" fill="{{ active.skin }}" />
+          <path d="M58 118 C58 50, 202 50, 202 118 L206 164 C206 186, 188 200, 178 200 L82 200 C72 200, 54 186, 54 164 Z" fill="{{ active.hair }}" />
+          <ellipse cx="130" cy="132" rx="54" ry="62" fill="{{ active.skin }}" />
+          <path d="M73 114 C80 68, 180 68, 187 114 C168 94, 144 90, 130 96 C110 87, 88 95, 73 114 Z" fill="{{ active.hair }}" />
+          <circle cx="107" cy="132" r="7" fill="#162421" />
+          <circle cx="153" cy="132" r="7" fill="#162421" />
+          <path d="{{ mouthPath }}" fill="{{ mouthFill }}" stroke="#7a3e30" stroke-width="3.2" stroke-linecap="round" />
+        </svg>
+      </div>
+
+      <!-- Touch-Friendly Stage Controls -->
+      <div style="padding: 10px 12px; background: #121f1b; border-top: 1px solid #274037; display: flex; align-items: center; gap: 8px;">
+        <button type="button" onClick="{{ toggleDemo }}" style="flex: 1; min-height: 44px; padding: 0 12px; border-radius: 9px; border: none; background: {{ demoBg }}; color: #ffffff; font-size: 13px; font-weight: 700;">{{ demoLabel }}</button>
+        <a href="LayerWorkbench.dc.html" style="min-height: 44px; padding: 0 13px; border-radius: 9px; border: 1px solid #35564c; background: #19352d; color: #b8f2e3; font-size: 13px; font-weight: 700; display: inline-flex; align-items: center;">Layers</a>
+      </div>
+    </section>
+
+    <!-- Warning Callout (if active host has warnings) -->
+    <sc-if value="{{ active.hasWarn }}" hint-placeholder-val="{{ true }}">
+      <div style="padding: 10px 12px; border-radius: 10px; background: #fbf0d8; border: 1px solid #b88424; color: #633d00; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+        <span style="font-size: 12px; font-weight: 600;">2 rig warnings on {{ active.name }}</span>
+        <a href="LayerWorkbench.dc.html" style="min-height: 36px; padding: 0 10px; border-radius: 7px; background: #633d00; color: #ffffff; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center;">Fix</a>
+      </div>
+    </sc-if>
+
+    <!-- Host Roster List -->
+    <section aria-label="Host roster" style="display: flex; flex-direction: column; gap: 10px;">
+      <div style="display: flex; align-items: center; justify-content: space-between;">
+        <h2 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; font-weight: 700; color: {{textColor}};">Saved Hosts</h2>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{mutedColor}};">Tap to audition</span>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <sc-for list="{{hosts}}" as="item" hint-placeholder-count="4">
+          <button type="button" onClick="{{ item.pick }}" aria-pressed="{{ item.selected }}" style="min-height: 62px; padding: 10px 12px; border-radius: 12px; border: 2px solid {{ item.border }}; background: {{ item.bg }}; display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left;">
+            <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+              <div style="width: 40px; height: 40px; border-radius: 10px; background: {{ item.swatch }}; display: flex; align-items: center; justify-content: center; color: #ffffff; font-family: 'Space Grotesk', system-ui, sans-serif; font-weight: 700; font-size: 14px; flex: none;">{{ item.initials }}</div>
+              <div style="display: flex; flex-direction: column; gap: 2px; min-width: 0;">
+                <strong style="font-size: 13.5px; color: {{textColor}};">{{ item.name }}</strong>
+                <span style="font-size: 11.5px; color: {{mutedColor}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{ item.meta }}</span>
+              </div>
+            </div>
+            <span style="padding: 3px 8px; border-radius: 999px; background: {{ item.badgeBg }}; color: {{ item.badgeColor }}; font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 700; flex: none;">{{ item.badge }}</span>
+          </button>
+        </sc-for>
+      </div>
+    </section>
+  </main>
+</div>
+</x-dc>
+
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light","section":"Appearance"},"accent":{"editor":"color","options":["#077664","#0e6ba8","#9a4d1e","#5b3ea8"],"default":"#077664","section":"Appearance"},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      selectedId: 'alex',
+      demoPlaying: false
+    };
+  }
+
+  renderVals() {
+    const isDark = (this.props.theme ?? 'light') === 'dark';
+    const accent = this.props.accent ?? '#077664';
+    const pageBg = isDark ? '#0b1310' : '#f2f5f3';
+    const panelBg = isDark ? '#121e1a' : '#ffffff';
+    const borderColor = isDark ? '#273d35' : '#cfdcd6';
+    const textColor = isDark ? '#ecf3ef' : '#162421';
+    const mutedColor = isDark ? '#a3bdb2' : '#425650';
+    const softBg = isDark ? '#15352d' : '#dff0ea';
+    const inkColor = isDark ? '#7ce6ca' : '#044f43';
+
+    const list = [
+      { id: 'alex', initials: 'AC', name: 'Alex Chen', meta: 'Custom · Anime · 9 edits', badge: '2 WARN', hasWarn: true, swatch: '#355447', shirt: '#4a5d4e', skin: '#ecc5a8', hair: '#231f20' },
+      { id: 'mira', initials: 'MS', name: 'Mira Sato', meta: 'Custom · Chibi · 12 edits', badge: 'RIG OK', hasWarn: false, swatch: '#1f5e66', shirt: '#1f7a72', skin: '#f3d2bc', hair: '#293252' },
+      { id: 'lin', initials: 'LX', name: 'Lin Xiaoyu', meta: 'MIT Preset · Anime · 9 edits', badge: 'RIG OK', hasWarn: false, swatch: '#2c3340', shirt: '#2c3340', skin: '#f0cdb6', hair: '#1e1b24' },
+      { id: 'kenji', initials: 'KP', name: 'Kenji Park', meta: 'Custom · Flat · 7 edits', badge: '1 WARN', hasWarn: true, swatch: '#8c4227', shirt: '#a64b2a', skin: '#e7be9e', hair: '#2b211c' }
+    ];
+
+    const active = list.find((x) => x.id === this.state.selectedId) || list[0];
+    const hosts = list.map((item) => {
+      const selected = item.id === this.state.selectedId;
+      return {
+        ...item,
+        selected,
+        border: selected ? accent : borderColor,
+        bg: selected ? softBg : panelBg,
+        badgeBg: item.hasWarn ? '#fbf0d8' : softBg,
+        badgeColor: item.hasWarn ? '#633d00' : inkColor,
+        pick: () => this.setState({ selectedId: item.id })
+      };
+    });
+
+    return {
+      pageBg, panelBg, borderColor, textColor, mutedColor, softBg, inkColor, accent,
+      active,
+      hosts,
+      demoLabel: this.state.demoPlaying ? 'Stop Demo Speech' : 'Try Demo Speech',
+      demoBg: this.state.demoPlaying ? '#941818' : accent,
+      toggleDemo: () => this.setState({ demoPlaying: !this.state.demoPlaying }),
+      mouthPath: this.state.demoPlaying ? 'M115 162 Q130 180 145 162 Q130 158 115 162 Z' : 'M116 164 Q130 172 144 164',
+      mouthFill: this.state.demoPlaying ? '#6b2a24' : 'none'
+    };
+  }
+}
+</script>
+</body>
+</html>

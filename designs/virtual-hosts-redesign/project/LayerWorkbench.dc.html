@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Layer Inspector &amp; Selective Regeneration Workbench</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+<style>
+  body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: #077664; text-decoration: none; }
+  a:hover { color: #05584b; }
+  * { box-sizing: border-box; }
+  button, input, select { font-family: inherit; }
+  button { cursor: pointer; }
+</style>
+</helmet>
+
+<div style="min-height: 100vh; background: {{pageBg}}; color: {{textColor}}; display: flex; flex-direction: column;">
+  <!-- Top Workbench Header -->
+  <header style="background: {{panelBg}}; border-bottom: 1px solid {{borderColor}}; padding: 12px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px;">
+      <a href="Main.dc.html" style="min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{raisedBg}}; color: {{textColor}}; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+        <span>Host Library</span>
+      </a>
+      <div style="width: 1px; height: 22px; background: {{borderColor}};" aria-hidden="true"></div>
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+        <h1 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 16.5px; font-weight: 700; color: {{textColor}};">Layer Workbench</h1>
+        <span style="padding: 2px 9px; border-radius: 999px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; color: {{mutedColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">Alex Chen · custom-alex</span>
+        <sc-if value="{{ isDirty }}" hint-placeholder-val="{{ true }}">
+          <span style="padding: 2px 9px; border-radius: 999px; background: #fbf0d8; border: 1px solid #b88424; color: #633d00; font-size: 11.5px; font-weight: 700;">Unbundled changes</span>
+        </sc-if>
+      </div>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+      <div role="group" aria-label="Layer view mode" style="display: flex; padding: 3px; border-radius: 10px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; gap: 2px;">
+        <button type="button" onClick="{{ setTabCuts }}" aria-pressed="{{ isCutsTab }}" style="padding: 5px 11px; border-radius: 7px; border: 1px solid {{ cutsBorder }}; background: {{ cutsBg }}; color: {{ cutsColor }}; font-size: 12px; font-weight: 700;">Sliced Cuts (.bcpuppet)</button>
+        <button type="button" onClick="{{ setTabSources }}" aria-pressed="{{ isSourcesTab }}" style="padding: 5px 11px; border-radius: 7px; border: 1px solid {{ srcBorder }}; background: {{ srcBg }}; color: {{ srcColor }}; font-size: 12px; font-weight: 700;">Source Edits (Raw)</button>
+      </div>
+
+      <button type="button" onClick="{{ rebundleNow }}" style="min-height: 36px; padding: 0 15px; border-radius: 9px; border: 1px solid {{accent}}; background: {{accent}}; color: #ffffff; font-size: 13px; font-weight: 700;">Rebundle .bcpuppet</button>
+    </div>
+  </header>
+
+  <!-- Main Split Workbench -->
+  <main style="max-width: 1440px; width: 100%; margin: 0 auto; padding: 18px 24px 28px; display: flex; flex-wrap: wrap; gap: 18px; align-items: flex-start; flex: 1;">
+
+    <!-- LEFT / CENTER: Filterable Layer Card Grid -->
+    <section aria-label="Host layers" style="flex: 1 1 680px; min-width: 0; background: {{panelBg}}; border: 1px solid {{borderColor}}; border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 14px; box-shadow: 0 1px 3px rgba(14,23,20,0.05);">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+        <div role="group" aria-label="Filter layers" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+          <sc-for list="{{catFilters}}" as="cf" hint-placeholder-count="5">
+            <button type="button" onClick="{{ cf.pick }}" aria-pressed="{{ cf.active }}" style="padding: 5px 11px; border-radius: 8px; border: 1px solid {{ cf.border }}; background: {{ cf.bg }}; color: {{ cf.color }}; font-size: 12px; font-weight: {{ cf.weight }}; display: inline-flex; align-items: center; gap: 6px;">
+              <span>{{ cf.label }}</span>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; opacity: 0.85;">{{ cf.count }}</span>
+            </button>
+          </sc-for>
+        </div>
+
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <button type="button" onClick="{{ selectAllWarnings }}" style="padding: 5px 10px; border-radius: 7px; border: 1px solid #b88424; background: #fbf0d8; color: #633d00; font-size: 12px; font-weight: 700;">Select Warnings (2)</button>
+          <button type="button" onClick="{{ clearSelection }}" style="padding: 5px 10px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{raisedBg}}; color: {{mutedColor}}; font-size: 12px; font-weight: 600;">Clear</button>
+        </div>
+      </div>
+
+      <!-- Layer Cards Grid -->
+      <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(min(182px, 100%), 1fr)); gap: 12px;">
+        <sc-for list="{{visibleLayers}}" as="ly" hint-placeholder-count="8">
+          <div style="border-radius: 12px; border: 2px solid {{ ly.cardBorder }}; background: {{ ly.cardBg }}; overflow: hidden; display: flex; flex-direction: column;">
+            <!-- Alpha Checkerboard Preview -->
+            <button type="button" onClick="{{ ly.focus }}" aria-label="Inspect {{ ly.key }}" style="position: relative; height: 122px; border: none; padding: 0; background: repeating-conic-gradient(#1f2926 0% 25%, #141c19 0% 50%) 50% / 16px 16px; display: flex; align-items: center; justify-content: center; width: 100%;">
+              <sc-if value="{{ ly.hasWarn }}" hint-placeholder-val="{{ false }}">
+                <span style="position: absolute; top: 7px; right: 7px; padding: 2px 6px; border-radius: 5px; background: #fbf0d8; border: 1px solid #b88424; color: #633d00; font-family: 'JetBrains Mono', monospace; font-size: 9.5px; font-weight: 700;">WARN</span>
+              </sc-if>
+              <sc-if value="{{ ly.isRegened }}" hint-placeholder-val="{{ false }}">
+                <span style="position: absolute; top: 7px; right: 7px; padding: 2px 6px; border-radius: 5px; background: #dff0ea; border: 1px solid #077664; color: #044f43; font-family: 'JetBrains Mono', monospace; font-size: 9.5px; font-weight: 700;">UPDATED</span>
+              </sc-if>
+              <!-- Layer Cut Graphic -->
+              <svg width="84" height="64" viewBox="0 0 84 64" aria-hidden="true">
+                <rect x="8" y="8" width="68" height="48" rx="12" fill="rgba(236,197,168,0.22)" stroke="{{ ly.glyphStroke }}" stroke-width="1.5" stroke-dasharray="3 3" />
+                <path d="{{ ly.glyphPath }}" fill="{{ ly.glyphFill }}" stroke="{{ ly.glyphStroke }}" stroke-width="2.6" stroke-linecap="round" />
+              </svg>
+            </button>
+
+            <!-- Footer Row: Key + Checkbox -->
+            <div style="padding: 9px 10px; display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+              <button type="button" onClick="{{ ly.focus }}" style="border: none; background: transparent; padding: 0; text-align: left; display: flex; flex-direction: column; gap: 2px; min-width: 0;">
+                <strong style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{textColor}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{ ly.key }}</strong>
+                <span style="font-size: 11px; color: {{mutedColor}};">{{ ly.dims }}</span>
+              </button>
+
+              <button type="button" onClick="{{ ly.toggleSelect }}" aria-pressed="{{ ly.selected }}" aria-label="Select {{ ly.key }} for regeneration" style="width: 24px; height: 24px; border-radius: 6px; border: 1.5px solid {{ ly.checkBorder }}; background: {{ ly.checkBg }}; color: #ffffff; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; flex: none;">{{ ly.checkMark }}</button>
+            </div>
+          </div>
+        </sc-for>
+      </div>
+    </section>
+
+    <!-- RIGHT COLUMN: Sticky Alpha Loupe + Selective Regen Controls -->
+    <aside aria-label="Focused layer loupe and regeneration" style="flex: 1 1 390px; max-width: 460px; min-width: 0; background: {{panelBg}}; border: 1px solid {{borderColor}}; border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 14px; box-shadow: 0 1px 3px rgba(14,23,20,0.05);">
+      <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;">
+        <div style="display: flex; flex-direction: column; gap: 2px;">
+          <strong style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 16px; color: {{textColor}};">Cut Loupe · {{ focusedLayer.key }}</strong>
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{mutedColor}};">{{ focusedLayer.texFile }}</span>
+        </div>
+        <span style="padding: 3px 8px; border-radius: 6px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; color: {{mutedColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">{{ focusedLayer.dims }}</span>
+      </div>
+
+      <!-- High-Contrast Alpha Loupe Stage -->
+      <div style="position: relative; height: 230px; border-radius: 12px; background: {{ loupeBg }}; border: 1px solid #274037; display: flex; align-items: center; justify-content: center; overflow: hidden;">
+        <span style="position: absolute; top: 10px; left: 10px; padding: 3px 8px; border-radius: 5px; background: rgba(11,19,16,0.82); color: #9fb8ad; font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 600;">{{ loupeTag }}</span>
+        <div role="group" aria-label="Loupe background" style="position: absolute; top: 10px; right: 10px; display: flex; padding: 2px; border-radius: 6px; background: rgba(11,19,16,0.85); border: 1px solid #274037;">
+          <button type="button" onClick="{{ setLoupeAlpha }}" style="padding: 2px 7px; border-radius: 4px; border: none; background: {{ loupeAlphaBg }}; color: {{ loupeAlphaColor }}; font-size: 10.5px; font-weight: 600;">Alpha</button>
+          <button type="button" onClick="{{ setLoupeDark }}" style="padding: 2px 7px; border-radius: 4px; border: none; background: {{ loupeDarkBg }}; color: {{ loupeDarkColor }}; font-size: 10.5px; font-weight: 600;">Dark</button>
+        </div>
+
+        <svg width="170" height="130" viewBox="0 0 84 64" role="img" aria-label="Zoomed cut preview">
+          <rect x="6" y="6" width="72" height="52" rx="14" fill="rgba(236,197,168,0.28)" stroke="{{ focusedLayer.glyphStroke }}" stroke-width="1.5" stroke-dasharray="3 3" />
+          <path d="{{ focusedLayer.glyphPath }}" fill="{{ focusedLayer.glyphFill }}" stroke="{{ focusedLayer.glyphStroke }}" stroke-width="2.8" stroke-linecap="round" />
+        </svg>
+      </div>
+
+      <!-- Diagnostic Warning Box (if focused layer has a warning) -->
+      <sc-if value="{{ focusedLayer.hasWarn }}" hint-placeholder-val="{{ true }}">
+        <div style="padding: 10px 12px; border-radius: 10px; background: #fbf0d8; border: 1px solid #b88424; color: #633d00; display: flex; flex-direction: column; gap: 4px;">
+          <strong style="font-size: 12.5px;">Quality check warning</strong>
+          <span style="font-size: 12px; line-height: 1.4;">{{ focusedLayer.warnText }}</span>
+        </div>
+      </sc-if>
+
+      <!-- Selective Regeneration Panel -->
+      <div style="padding: 13px; border-radius: 12px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; display: flex; flex-direction: column; gap: 11px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <strong style="font-size: 13.5px; color: {{textColor}};">Selective Regeneration</strong>
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{inkColor}}; font-weight: 700;">{{ selectedCountLabel }}</span>
+        </div>
+
+        <label style="display: flex; flex-direction: column; gap: 4px;">
+          <span style="font-size: 12px; font-weight: 600; color: {{mutedColor}};">Layer generation model</span>
+          <select value="{{editModel}}" onChange="{{ onEditModelChange }}" style="min-height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{panelBg}}; color: {{textColor}}; font-size: 12.5px;">
+            <option value="ideogram46">Ideogram 4.6 Dev (Default · GPU Snapback)</option>
+            <option value="nano_banana">Nano Banana (Gemini API)</option>
+            <option value="gpt_image">GPT Image (API)</option>
+            <option value="mai_image">MAI-Image (API)</option>
+          </select>
+        </label>
+
+        <label style="display: flex; flex-direction: column; gap: 4px;">
+          <span style="font-size: 12px; font-weight: 600; color: {{mutedColor}};">Adjustment note (optional · blank re-rolls seed)</span>
+          <input type="text" value="{{regenNote}}" onInput="{{ onNoteInput }}" placeholder="e.g. keep mouth slightly smaller, zero green edge spill" style="min-height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{panelBg}}; color: {{textColor}}; font-size: 12.5px;" />
+        </label>
+
+        <button type="button" onClick="{{ runRegen }}" style="min-height: 40px; padding: 0 14px; border-radius: 9px; border: 1px solid {{ regenBtnBorder }}; background: {{ regenBtnBg }}; color: {{ regenBtnColor }}; font-size: 13px; font-weight: 700;">{{ regenBtnLabel }}</button>
+
+        <p style="margin: 0; font-size: 11.5px; line-height: 1.45; color: {{mutedColor}};">Regenerating updates raw source edits without overwriting your live puppet until you click <strong>Rebundle .bcpuppet</strong>.</p>
+      </div>
+
+      <sc-if value="{{ hasStatus }}" hint-placeholder-val="{{ false }}">
+        <div role="status" style="padding: 9px 12px; border-radius: 9px; background: {{softBg}}; border: 1px solid {{accent}}; color: {{inkColor}}; font-size: 12.5px; font-weight: 600;">{{ statusMsg }}</div>
+      </sc-if>
+    </aside>
+  </main>
+</div>
+</x-dc>
+
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light","section":"Appearance"},"accent":{"editor":"color","options":["#077664","#0e6ba8","#9a4d1e","#5b3ea8"],"default":"#077664","section":"Appearance"},"$preview":{"width":1440,"height":960}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      tab: 'cuts',
+      cat: 'all',
+      focusedKey: 'mouth_open',
+      selectedKeys: ['mouth_open', 'eye_blink'],
+      regenedKeys: [],
+      dirty: true,
+      loupeMode: 'alpha',
+      editModel: 'ideogram46',
+      regenNote: 'keep mouth slightly smaller, zero green edge spill',
+      statusMsg: ''
+    };
+  }
+
+  renderVals() {
+    const isDark = (this.props.theme ?? 'light') === 'dark';
+    const accent = this.props.accent ?? '#077664';
+    const pageBg = isDark ? '#0b1310' : '#f2f5f3';
+    const panelBg = isDark ? '#121e1a' : '#ffffff';
+    const raisedBg = isDark ? '#192923' : '#eaf2ee';
+    const borderColor = isDark ? '#273d35' : '#cfdcd6';
+    const textColor = isDark ? '#ecf3ef' : '#162421';
+    const mutedColor = isDark ? '#a3bdb2' : '#425650';
+    const softBg = isDark ? '#15352d' : '#dff0ea';
+    const inkColor = isDark ? '#7ce6ca' : '#044f43';
+
+    const rawLayers = [
+      { key: 'mouth_open', cat: 'mouths', dims: '220×140 px', texFile: 'tex/mouth_open.png', warn: 'Detected 4 px green edge spill along lower lip alpha matte.', glyphPath: 'M22 30 Q42 50 62 30 Q42 24 22 30 Z', glyphFill: '#7a2e28', glyphStroke: '#f5b99e' },
+      { key: 'eye_blink', cat: 'eyes', dims: '310×110 px', texFile: 'tex/eye_blink.png', warn: 'Right eyelid alpha mask clips 3 px into eyebrow region.', glyphPath: 'M18 34 Q30 40 40 34 M46 34 Q56 40 68 34', glyphFill: 'none', glyphStroke: '#7ce6ca' },
+      { key: 'mouth_closed', cat: 'mouths', dims: '220×140 px', texFile: 'tex/mouth_closed.png', warn: '', glyphPath: 'M24 34 Q42 38 60 34', glyphFill: 'none', glyphStroke: '#f5b99e' },
+      { key: 'mouth_small', cat: 'mouths', dims: '220×140 px', texFile: 'tex/mouth_small.png', warn: '', glyphPath: 'M32 32 Q42 40 52 32 Q42 29 32 32 Z', glyphFill: '#7a2e28', glyphStroke: '#f5b99e' },
+      { key: 'mouth_wide', cat: 'mouths', dims: '220×140 px', texFile: 'tex/mouth_wide.png', warn: '', glyphPath: 'M20 30 Q42 46 64 30 Q42 26 20 30 Z', glyphFill: '#7a2e28', glyphStroke: '#f5b99e' },
+      { key: 'eye_open', cat: 'eyes', dims: '310×110 px', texFile: 'tex/eye_open.png', warn: '', glyphPath: 'M24 32 A6 6 0 1 0 36 32 A6 6 0 1 0 24 32 M48 32 A6 6 0 1 0 60 32 A6 6 0 1 0 48 32', glyphFill: '#ffffff', glyphStroke: '#7ce6ca' },
+      { key: 'expr_smile', cat: 'expr', dims: '480×360 px', texFile: 'tex/expr_smile.png', warn: '', glyphPath: 'M22 30 Q42 48 62 30', glyphFill: 'none', glyphStroke: '#66d8bb' },
+      { key: 'expr_surprised', cat: 'expr', dims: '480×360 px', texFile: 'tex/expr_surprised.png', warn: '', glyphPath: 'M34 34 A8 9 0 1 0 50 34 A8 9 0 1 0 34 34 Z', glyphFill: '#7a2e28', glyphStroke: '#fce3a1' }
+    ];
+
+    const isRegened = (k) => this.state.regenedKeys.indexOf(k) !== -1;
+    const isSelected = (k) => this.state.selectedKeys.indexOf(k) !== -1;
+
+    const filterLayer = (ly) => {
+      if (this.state.cat === 'warn') return Boolean(ly.warn) && !isRegened(ly.key);
+      if (this.state.cat === 'mouths') return ly.cat === 'mouths';
+      if (this.state.cat === 'eyes') return ly.cat === 'eyes';
+      if (this.state.cat === 'expr') return ly.cat === 'expr';
+      return true;
+    };
+
+    const visibleLayers = rawLayers.filter(filterLayer).map((ly) => {
+      const focused = ly.key === this.state.focusedKey;
+      const sel = isSelected(ly.key);
+      const reg = isRegened(ly.key);
+      const hasWarn = Boolean(ly.warn) && !reg;
+      return {
+        ...ly,
+        hasWarn,
+        isRegened: reg,
+        selected: sel,
+        cardBorder: focused ? accent : (hasWarn ? '#b88424' : borderColor),
+        cardBg: focused ? softBg : panelBg,
+        checkBorder: sel ? accent : borderColor,
+        checkBg: sel ? accent : raisedBg,
+        checkMark: sel ? '✓' : '',
+        focus: () => this.setState({ focusedKey: ly.key }),
+        toggleSelect: () => {
+          const next = sel
+            ? this.state.selectedKeys.filter((x) => x !== ly.key)
+            : this.state.selectedKeys.concat([ly.key]);
+          this.setState({ selectedKeys: next });
+        }
+      };
+    });
+
+    const focusedRaw = rawLayers.find((x) => x.key === this.state.focusedKey) || rawLayers[0];
+    const focusedReg = isRegened(focusedRaw.key);
+    const focusedLayer = {
+      ...focusedRaw,
+      hasWarn: Boolean(focusedRaw.warn) && !focusedReg,
+      warnText: focusedRaw.warn
+    };
+
+    const warnCount = rawLayers.filter((x) => Boolean(x.warn) && !isRegened(x.key)).length;
+    const catDefs = [
+      { id: 'all', label: 'All Layers', count: rawLayers.length },
+      { id: 'warn', label: 'Warnings', count: warnCount },
+      { id: 'mouths', label: 'Mouths', count: 4 },
+      { id: 'eyes', label: 'Eyes', count: 2 },
+      { id: 'expr', label: 'Expressions', count: 2 }
+    ];
+    const catFilters = catDefs.map((cf) => {
+      const active = this.state.cat === cf.id;
+      return {
+        ...cf,
+        active,
+        bg: active ? accent : raisedBg,
+        border: active ? accent : borderColor,
+        color: active ? '#ffffff' : textColor,
+        weight: active ? '700' : '600',
+        pick: () => this.setState({ cat: cf.id })
+      };
+    });
+
+    const selCount = this.state.selectedKeys.length;
+    const isCutsTab = this.state.tab === 'cuts';
+    const isAlphaLoupe = this.state.loupeMode === 'alpha';
+
+    return {
+      pageBg, panelBg, raisedBg, borderColor, textColor, mutedColor, softBg, inkColor, accent,
+      isDirty: this.state.dirty,
+      isCutsTab,
+      isSourcesTab: !isCutsTab,
+      cutsBg: isCutsTab ? panelBg : 'transparent',
+      cutsBorder: isCutsTab ? borderColor : 'transparent',
+      cutsColor: isCutsTab ? textColor : mutedColor,
+      srcBg: !isCutsTab ? panelBg : 'transparent',
+      srcBorder: !isCutsTab ? borderColor : 'transparent',
+      srcColor: !isCutsTab ? textColor : mutedColor,
+      setTabCuts: () => this.setState({ tab: 'cuts' }),
+      setTabSources: () => this.setState({ tab: 'sources' }),
+      catFilters,
+      visibleLayers,
+      focusedLayer,
+      selectAllWarnings: () => this.setState({ selectedKeys: ['mouth_open', 'eye_blink'] }),
+      clearSelection: () => this.setState({ selectedKeys: [] }),
+      loupeBg: isAlphaLoupe ? 'repeating-conic-gradient(#1f2926 0% 25%, #141c19 0% 50%) 50% / 20px 20px' : '#0b1310',
+      loupeTag: isAlphaLoupe ? 'ALPHA CHECKER · LOUPE' : 'DARK STUDIO · LOUPE',
+      loupeAlphaBg: isAlphaLoupe ? '#274037' : 'transparent',
+      loupeAlphaColor: isAlphaLoupe ? '#ffffff' : '#9fb8ad',
+      loupeDarkBg: !isAlphaLoupe ? '#274037' : 'transparent',
+      loupeDarkColor: !isAlphaLoupe ? '#ffffff' : '#9fb8ad',
+      setLoupeAlpha: () => this.setState({ loupeMode: 'alpha' }),
+      setLoupeDark: () => this.setState({ loupeMode: 'dark' }),
+      selectedCountLabel: selCount + ' selected',
+      editModel: this.state.editModel,
+      onEditModelChange: (e) => this.setState({ editModel: e.target.value }),
+      regenNote: this.state.regenNote,
+      onNoteInput: (e) => this.setState({ regenNote: e.target.value }),
+      regenBtnLabel: selCount > 0 ? 'Regenerate Selected (' + selCount + ')' : 'Select layers to regenerate',
+      regenBtnBg: selCount > 0 ? accent : raisedBg,
+      regenBtnBorder: selCount > 0 ? accent : borderColor,
+      regenBtnColor: selCount > 0 ? '#ffffff' : mutedColor,
+      runRegen: () => {
+        if (selCount === 0) return;
+        const merged = Array.from(new Set(this.state.regenedKeys.concat(this.state.selectedKeys)));
+        this.setState({
+          regenedKeys: merged,
+          dirty: true,
+          statusMsg: 'Regenerated ' + selCount + ' layer(s) with ' + this.state.editModel + '. Review, then click Rebundle .bcpuppet.'
+        });
+      },
+      rebundleNow: () => this.setState({
+        dirty: false,
+        statusMsg: 'Rebundled Alex Chen (.bcpuppet)! All rig checks passed — live preview updated.'
+      }),
+      hasStatus: Boolean(this.state.statusMsg),
+      statusMsg: this.state.statusMsg
+    };
+  }
+}
+</script>
+</body>
+</html>
