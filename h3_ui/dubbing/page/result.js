@@ -175,7 +175,7 @@ function wordsCard(app, result) {
 
 function shareCard(app) {
   if (app.boot.gpu) {
-    const needsSave = !app.project || app.isDirty?.();
+    const needsSave = Boolean(app.needsSave?.());
     return `
       <section class="card card-pad stack-8"><h2>Share</h2>
         <p class="muted small">Share links are made and served by Workshop. ${needsSave ? "Save this project first, then open it in Workshop to create a view-only link." : "Open this project there to create a view-only link."}</p>

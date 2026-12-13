@@ -1153,6 +1153,7 @@ export function bindReview(app) {
       app.settings.tts_engine = (app.settings.tts_engine || "drama3") === "breeze_tts2" ? "drama3" : "breeze_tts2";
       app.saveSettings();
       app.render();
+      app.settingsChanged?.({immediate: true});
     } else if (action === "toggle-all-enhance") {
       app.showAllEnhance = !app.showAllEnhance;
       app.render();
@@ -1189,6 +1190,8 @@ export function bindReview(app) {
       app.render();
     } else if (action === "combine-context") {
       app.settings.combine_context = target.checked;
+      app.saveSettings();
+      app.settingsChanged?.({immediate: true});
     } else if (action === "detect-combine") {
       app.detecting = true;
       app.render();

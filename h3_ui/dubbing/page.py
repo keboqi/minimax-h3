@@ -383,6 +383,16 @@ def install_dubbing_page(
                 "settings": settings,
                 "session": payload(request, session)}
 
+    @app.patch(f"{API}/project/settings", include_in_schema=False)
+    @guarded
+    def save_project_settings(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        name = str(body.get("name") or "").strip()
+        settings = {key: value for key, value in (body.get("settings") or {}).items() if key in PROJECT_KEYS}
+        project, saved = projects.save_settings(runtime(), name, settings,
+                                                expected_session=body.get("expected_session"))
+        return {"project": project, "settings": saved}
+
     @app.post(f"{API}/project/rename", include_in_schema=False)
     @guarded
     def rename_project(request: Request, body: dict = Body(...)):

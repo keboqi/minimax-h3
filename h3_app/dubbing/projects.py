@@ -257,6 +257,19 @@ def save(runtime, name, session_id, source, settings, *, expected_session=None):
         return session
 
 
+def save_settings(runtime, name, settings, *, expected_session=None):
+    """Update only the saved settings of an existing named project without touching its source or session."""
+    target = _path(runtime, name)
+    with _LOCK:
+        previous = _read_project(target)
+        current = _current_session(target, previous)
+        if expected_session is not None and current != expected_session:
+            raise H3Error("This dubbing project changed. Load it again before saving.")
+        updated = dict(settings or {})
+        write_json_atomic(target, {**previous, "settings": updated})
+        return {"name": previous["name"], "session": current}, updated
+
+
 def attach(runtime, name, session_id, *, expected_session=None, expected_generation=None):
     """Attach completed analysis to the project captured when the job started.
 

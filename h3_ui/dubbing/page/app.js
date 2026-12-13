@@ -59,6 +59,9 @@ export const app = {
   flushEdits: null,
   hasPendingInput: null,
   isDirty: isProjectDirty,
+  needsSave: needsExplicitSave,
+  settingsChanged: scheduleSettingsSave,
+  flushSettings: flushSettingsSave,
   promptSaveProject: () => { if (app.project?.name) saveProject(app.project.name); else askName(); },
   render,
   refresh,
@@ -209,25 +212,125 @@ function renderTop() {
   document.getElementById("auto-dub").disabled = !app.boot.gpu || !!app.runs.auto?.active;
 }
 
+const SETTINGS_AUTOSAVE_MS = 350;
+let settingsSaveTimer = null;
+let settingsSaveInFlight = null;
+let settingsSaveQueued = false;
+let settingsSaveError = false;
+
 function savedProjectSettings() {
   return {...defaults(app.boot), ...JSON.parse(app.project ? app.projectSettings : null)};
 }
 
-function isProjectDirty() {
+function isSourceDirty() {
   if (!app.boot) return false;
   const source = app.source?.path;
-  const sourceChanged = app.project
+  return Boolean(app.project
     ? source && source !== app.projectSource && source !== app.session?.source?.path
-    : source || app.sessionId;
+    : source || app.sessionId);
+}
+
+function areSettingsDirty() {
+  if (!app.boot) return false;
   const saved = savedProjectSettings();
-  const settingsChanged = app.boot.project_keys.some((key) => app.settings[key] !== saved[key]);
-  return Boolean(sourceChanged || settingsChanged);
+  return app.boot.project_keys.some((key) => app.settings[key] !== saved[key]);
+}
+
+function isProjectDirty() {
+  return isSourceDirty() || areSettingsDirty();
+}
+
+function needsExplicitSave() {
+  return !app.project || isSourceDirty() || settingsSaveError;
+}
+
+function cancelSettingsAutoSave() {
+  clearTimeout(settingsSaveTimer);
+  settingsSaveTimer = null;
+  settingsSaveQueued = false;
+  settingsSaveError = false;
+}
+
+function canAutoSaveSettings() {
+  return Boolean(app.boot && app.project?.name && !isSourceDirty() && areSettingsDirty());
+}
+
+function scheduleSettingsSave({immediate = false} = {}) {
+  settingsSaveError = false;
+  renderProjectSave();
+  if (!canAutoSaveSettings()) {
+    clearTimeout(settingsSaveTimer);
+    settingsSaveTimer = null;
+    return;
+  }
+  clearTimeout(settingsSaveTimer);
+  if (immediate) {
+    settingsSaveTimer = null;
+    void flushSettingsSave();
+  } else {
+    settingsSaveTimer = setTimeout(() => {
+      settingsSaveTimer = null;
+      void flushSettingsSave();
+    }, SETTINGS_AUTOSAVE_MS);
+  }
+}
+
+async function flushSettingsSave() {
+  if (settingsSaveTimer) {
+    clearTimeout(settingsSaveTimer);
+    settingsSaveTimer = null;
+  }
+  if (settingsSaveInFlight) {
+    if (canAutoSaveSettings()) settingsSaveQueued = true;
+    await settingsSaveInFlight;
+    return;
+  }
+  if (!canAutoSaveSettings()) return;
+  const targetName = app.project.name;
+  const targetSession = app.project.session;
+  const snapshot = {...app.settings};
+  const run = (async () => {
+    try {
+      const data = await api.patch("project/settings", {
+        name: targetName,
+        settings: snapshot,
+        expected_session: targetSession,
+      });
+      if (app.project?.name === targetName && app.project?.session === targetSession) {
+        app.projectSettings = projectSettingsKey(data.settings);
+        settingsSaveError = false;
+        saveSettings();
+        renderProjectSave();
+      }
+    } catch (error) {
+      if (app.project?.name === targetName && app.project?.session === targetSession) {
+        settingsSaveError = true;
+        renderProjectSave();
+        toast(`Settings not saved: ${error.message}`, {error: true});
+      }
+    }
+  })();
+  settingsSaveInFlight = run;
+  try {
+    await run;
+  } finally {
+    settingsSaveInFlight = null;
+  }
+  if (settingsSaveQueued) {
+    settingsSaveQueued = false;
+    if (canAutoSaveSettings() && !settingsSaveError) await flushSettingsSave();
+  }
 }
 
 function renderProjectSave() {
   const dirty = isProjectDirty();
-  document.getElementById("project-unsaved").hidden = !dirty;
-  document.getElementById("project-save").classList.toggle("is-dirty", dirty);
+  const sourceDirty = isSourceDirty();
+  const showSaveButton = needsExplicitSave();
+  const showUnsaved = app.project ? (sourceDirty || settingsSaveError) : dirty;
+  const saveBtn = document.getElementById("project-save");
+  saveBtn.hidden = !showSaveButton;
+  saveBtn.classList.toggle("is-dirty", showSaveButton && (app.project ? (sourceDirty || settingsSaveError) : dirty));
+  document.getElementById("project-unsaved").hidden = !showUnsaved;
 }
 
 function captureFocusedEditor(screen) {
@@ -586,6 +689,7 @@ export async function startRun(path, body) {
     if (app.screen === "review" && app.flushEdits) {
       await app.flushEdits();
     }
+    await flushSettingsSave();
     if (path === "preview") {
       app.previewLine = typeof body?.line === "number" ? body.line : app.focus;
     }
@@ -609,6 +713,7 @@ function projectSettingsKey(settings) {
 }
 
 function applyProject(data, {keepSettings = false} = {}) {
+  cancelSettingsAutoSave();
   app.project = data.project;
   app.projectSettings = projectSettingsKey(data.settings);
   app.projectSource = data.session.source?.path || null;
@@ -624,6 +729,7 @@ async function loadProject(name = document.getElementById("project-list").value)
     renderTop();
     return;
   }
+  await flushSettingsSave();
   if (isProjectDirty() && (app.source || app.sessionId)
       && !window.confirm(`Discard unsaved changes and open "${name}"?`)) {
     renderTop();
@@ -645,6 +751,7 @@ async function loadProject(name = document.getElementById("project-list").value)
 
 async function renameProject() {
   if (!app.project?.name) return;
+  await flushSettingsSave();
   const oldName = app.project.name;
   const next = window.prompt("Rename project:", oldName)?.trim();
   if (!next || next === oldName) return;
@@ -664,6 +771,7 @@ async function deleteProject() {
   const name = app.project.name;
   if (!window.confirm(`Delete saved project "${name}"? Its generated media files in Media are kept.`)) return;
   try {
+    cancelSettingsAutoSave();
     const data = await api.post("project/delete", {name});
     app.projects = data.projects;
     app.project = null;
@@ -678,13 +786,14 @@ async function deleteProject() {
 
 async function saveProject(name) {
   try {
+    cancelSettingsAutoSave();
     const data = await api.post("project/save", {
       name, session: app.sessionId, source: app.source?.path || null, settings: app.settings,
       expected_session: app.project?.name === name ? app.project.session : undefined,
     });
     app.projects = data.projects;
     applyProject(data, {keepSettings: true});
-    toast(`Saved ${name}. Line edits save automatically.`);
+    toast(`Saved ${name}. Settings, line, and speaker edits save automatically.`);
     render();
   } catch (error) {
     toast(error.message, {error: true});
@@ -802,7 +911,8 @@ function bindChrome() {
     if (name === app.project?.name) return;
     loadProject(name);
   });
-  document.getElementById("project-new").addEventListener("click", () => {
+  document.getElementById("project-new").addEventListener("click", async () => {
+    await flushSettingsSave();
     if (!app.project && (app.source || app.sessionId || app.manualReply)
         && !window.confirm("Leave this unsaved draft and start a new project?")) return;
     try {
@@ -855,6 +965,7 @@ function bindChrome() {
     app.settings[button.dataset.seg] = typeof current === "boolean" ? raw === "true"
       : typeof current === "number" ? Number(raw) : raw;
     render();
+    scheduleSettingsSave({immediate: true});
   });
   // Setting fields: [data-setting] inputs save as they change, without drawing the screen again.
   document.getElementById("screen").addEventListener("input", (event) => {
@@ -871,12 +982,14 @@ function bindChrome() {
     const out = document.querySelector(`[data-output="${key}"]`);
     if (out) out.textContent = field.dataset.format === "x" ? `${Number(field.value).toFixed(2)}×`
       : field.dataset.format === "%" ? `${field.value}%` : field.dataset.format === "s" ? `${Number(field.value).toFixed(2)} s` : field.value;
-    renderProjectSave();
     saveSettings();
+    scheduleSettingsSave({immediate: field.tagName === "SELECT" || field.type === "checkbox"});
   });
   document.getElementById("screen").addEventListener("change", (event) => {
-    const field = event.target.closest("[data-setting][data-redraw]");
-    if (field) render();
+    const field = event.target.closest("[data-setting]");
+    if (!field) return;
+    if (field.hasAttribute("data-redraw")) render();
+    scheduleSettingsSave({immediate: true});
   });
   bindSource(app);
   bindReview(app);

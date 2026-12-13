@@ -191,6 +191,7 @@ details.sub > summary { cursor: pointer; min-height: 28px; display: flex; align-
 .auto-pill #auto-stop { min-height: 26px; padding: 0 9px; font-size: 12px; background: var(--chrome); }
 .project-save-split { position: relative; display: inline-flex; align-items: stretch; }
 .project-save-split #project-save { border-radius: 8px 0 0 8px; border-right: 0; }
+.project-save-split #project-save[hidden] + .chrome-menu summary { border-radius: 8px; }
 .chrome-menu { position: relative; display: flex; }
 .chrome-menu summary { list-style: none; width: 32px; min-height: 36px; padding: 0; border-radius: 0 8px 8px 0; background: var(--chrome-raised); }
 .chrome-menu summary::-webkit-details-marker { display: none; }

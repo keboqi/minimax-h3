@@ -26,7 +26,7 @@ export function bindBatch(app) {
     if (dirtyNote) {
       const hasDirtyOpen = app.project?.name && !document.getElementById("project-unsaved")?.hidden;
       dirtyNote.hidden = !hasDirtyOpen;
-      dirtyNote.textContent = hasDirtyOpen ? `Save "${app.project.name}" first to include your latest settings.` : "";
+      dirtyNote.textContent = hasDirtyOpen ? `Save "${app.project.name}" first to include your unsaved changes.` : "";
     }
     // Leave the picker mounted between polls so keyboard focus stays on its checkbox.
     const key = JSON.stringify([projects, summaries, !!batch?.active]);
@@ -85,7 +85,11 @@ export function bindBatch(app) {
     }
   }
 
-  $("batch-open").addEventListener("click", () => { $("batch-dialog").showModal(); refresh({manual: true}); });
+  $("batch-open").addEventListener("click", async () => {
+    await app.flushSettings?.();
+    $("batch-dialog").showModal();
+    refresh({manual: true});
+  });
   $("batch-close").addEventListener("click", () => $("batch-dialog").close());
   $("batch-select-all")?.addEventListener("click", () => {
     lastProjects.forEach((name) => selected.add(name));

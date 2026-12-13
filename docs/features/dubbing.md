@@ -39,8 +39,9 @@ and processing settings, then click **Save project** and enter a new name.
 The saved source survives the upload cache;
 named projects and their sessions are kept beyond the usual 14-day session cleanup.
 API keys are never saved in projects.
-**Unsaved changes** next to **Save project** marks source or settings changes that
-still need to be saved before switching apps. Line and speaker edits save automatically.
+**Unsaved changes** and **Save project** appear for an unnamed draft or when you
+replace a named project's source. Once a project is named, settings, line, and
+speaker edits save automatically.
 
 Workshop can also analyze and translate, because **Gemini (cloud)**, **Gemini by
 hand** and translating with Gemini need no GPU here. It leaves vocal separation to
@@ -54,7 +55,7 @@ generate the dub or align words. Studio publishes each completed analysis as a
 revision of the project it started from. Workshop opens the current revision
 with its analyzed lines and latest finished dub. If someone replaces the
 project's source during analysis, the completed analysis stays available under
-**Earlier session**. **Save project** keeps changes to processing and mix settings.
+**Earlier session**. Processing and mix settings save automatically on a named project.
 After generation finishes, stop Studio and reopen Workshop. Load that same project
 to edit lines, assign speaker voices,
 listen to the original, review the latest completed dub, download audio/video and

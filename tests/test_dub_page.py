@@ -323,6 +323,32 @@ class WorkshopPageTests(PageTests):
         self.assertEqual(loaded["session"]["id"], analyzed.id)
         self.assertEqual(loaded["session"]["board"]["lines"][0]["translation"], "Bonjour")
 
+    def test_patch_project_settings_updates_only_settings_and_checks_session(self):
+        saved = self.client.post(f"{API}/project/save", json={
+            "name": "SettingsTest", "source": str(self.media), "settings": {"target_language": "French"},
+        }).json()
+        session_id = saved["session"]["id"]
+        res = self.client.patch(f"{API}/project/settings", json={
+            "name": "SettingsTest",
+            "expected_session": session_id,
+            "settings": {"target_language": "Japanese", "notes": "Keep names", "unknown_key": "ignored"},
+        })
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["project"], {"name": "SettingsTest", "session": session_id})
+        self.assertEqual(body["settings"], {"target_language": "Japanese", "notes": "Keep names"})
+        loaded = self.client.post(f"{API}/project/load", json={"name": "SettingsTest"}).json()
+        self.assertEqual(loaded["session"]["id"], session_id)
+        self.assertEqual(loaded["settings"]["target_language"], "Japanese")
+        self.assertEqual(loaded["settings"]["notes"], "Keep names")
+        stale = self.client.patch(f"{API}/project/settings", json={
+            "name": "SettingsTest",
+            "expected_session": "wrong-session",
+            "settings": {"target_language": "German"},
+        })
+        self.assertEqual(stale.status_code, 400)
+        self.assertIn("changed", stale.json()["error"])
+
     def test_prepared_audio_download_with_unicode_filename(self):
         speech = self.root / "日本語-speech.mp3"
         speech.write_bytes(b"vocals")

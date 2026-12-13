@@ -202,8 +202,8 @@ function readiness(app) {
           </div>
           <p class="muted small">Only changed lines are voiced; every other line reuses its saved take. Every dub is also saved to Media.</p>`
         : `<div class="alert alert-info stack-8">
-            <span>Voices are generated in Studio. Save the project, then load it in Studio to dub.</span>
-            ${(!app.project || app.isDirty?.()) ? '<button type="button" class="btn btn-small btn-primary" data-action="save-project-inline">Save project now</button>' : ""}
+            <span>${app.needsSave?.() ? "Voices are generated in Studio. Save the project, then load it in Studio to dub." : "Voices are generated in Studio. Open this project in Studio to dub."}</span>
+            ${app.needsSave?.() ? '<button type="button" class="btn btn-small btn-primary" data-action="save-project-inline">Save project now</button>' : ""}
           </div>`}
       </section>
       ${latest(app)}
@@ -251,6 +251,7 @@ export function bindDub(app) {
       s.timing = target.dataset.key;
       app.timingTouched = true;
       app.render();
+      app.settingsChanged?.({immediate: true});
     } else if (action === "save-project-inline") {
       app.promptSaveProject?.();
     } else if (action === "audition-speaker") {

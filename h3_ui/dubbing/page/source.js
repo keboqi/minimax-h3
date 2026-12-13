@@ -613,6 +613,7 @@ export function bindSource(app) {
       app.media = [];
       app.render();
     } else if (action === "open-session") {
+      await app.flushSettings?.();
       if (app.isDirty?.() && (app.source || app.sessionId)
           && !window.confirm("Discard unsaved project changes and open this earlier session?")) return;
       app.sessionId = target.dataset.id;
@@ -629,18 +630,22 @@ export function bindSource(app) {
       if (s.target_language && s.target_language !== app.boot.same) app.lastTargetLanguage = s.target_language;
       s.target_language = app.boot.same;
       app.render();
+      app.settingsChanged?.({immediate: true});
     } else if (action === "translate-mode") {
       if (s.target_language === app.boot.same) {
         s.target_language = app.lastTargetLanguage || app.boot.target_languages[0] || "English";
         app.render();
+        app.settingsChanged?.({immediate: true});
       }
     } else if (action === "pipeline") {
       s.pipeline = target.dataset.key;
       app.render();
+      app.settingsChanged?.({immediate: true});
     } else if (action === "rewriter") {
       s.rewrite_by_hand = target.dataset.key === "hand";
       if (!s.rewrite_by_hand) s.translator = target.dataset.key;
       app.render();
+      app.settingsChanged?.({immediate: true});
     } else if (action === "toggle-options") {
       app.optionsOpen = !app.optionsOpen;
       app.render();
@@ -691,6 +696,7 @@ export function bindSource(app) {
     if (button.dataset.value === CUSTOM) {
       app.settings[key] = "";
       app.render();
+      app.settingsChanged?.();
       setTimeout(() => document.querySelector(`[data-setting="${key}"]`)?.focus(), 0);
     }
   }, true);
@@ -717,6 +723,7 @@ export function bindSource(app) {
       const target = event.target.value;
       app.settings.target_language = target;
       app.render();
+      app.settingsChanged?.({immediate: true});
       document.getElementById(target ? "dub-into" : "custom-target")?.focus();
     }
     if (event.target.id === "custom-target" && (isSame(app) || app.boot.target_languages.includes(event.target.value))) {
