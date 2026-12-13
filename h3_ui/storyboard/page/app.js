@@ -2634,6 +2634,36 @@
   };
   const removeButton = (field, path) => h("button", {type: "button", className: "remove", "aria-label": "Remove", onclick: () => removeMedia(field, path)}, "×");
 
+  const openMediaPreview = (media, {kind = "image", label = ""} = {}) => {
+    const dialog = $("media-preview");
+    const src = media?.url || media?.thumb || media?.poster;
+    if (!dialog || !src) return;
+    if (!dialog.dataset.wired) {
+      dialog.dataset.wired = "1";
+      dialog.addEventListener("click", (event) => {
+        if (event.target === dialog) dialog.close();
+      });
+      dialog.addEventListener("close", () => {
+        const vid = dialog.querySelector("video");
+        if (vid) { vid.pause(); vid.removeAttribute("src"); vid.load(); }
+        dialog.replaceChildren();
+      });
+    }
+    const title = label || media.name || (kind === "video" ? "Video preview" : "Image preview");
+    const node = kind === "video"
+      ? h("video", {src, poster: media.poster, controls: true, autoplay: true, loop: true, playsInline: true, "aria-label": title})
+      : h("img", {src, alt: title});
+    dialog.replaceChildren(
+      h("div", {className: "media-preview-head"},
+        h("div", {className: "row"},
+          h("strong", {}, title),
+          media.name && media.name !== title ? h("span", {className: "muted", style: "font-size:12px;"}, media.name) : null),
+        button("Close", () => dialog.close(), "btn sm")),
+      h("div", {className: "media-preview-stage"}, node)
+    );
+    dialog.showModal();
+  };
+
   const mediaSlot = (label, field, {multiple = false, optional = false} = {}) => {
     const item = scene();
     const value = item[field];
@@ -2652,20 +2682,31 @@
       }
       if (field === "ref_videos") {
         const videoTag = `<Video ${index + 1}>`;
-        const guideInfo = window.MotionGuideKit?.registry?.get(media.name);
+        const guideInfo = window.MotionGuideKit?.registry?.get(media.name || media.path);
+        const videoSrc = media.poster ? media.url : `${media.url}#t=0.1`;
         return h("div", {className: "tile video-tile"},
-          h("video", {src: media.url, poster: media.poster, preload: "none", controls: true, muted: true, "aria-label": media.name}),
+          h("button", {
+            type: "button",
+            className: "video-thumb-btn",
+            title: `Preview ${videoTag}`,
+            onclick: () => openMediaPreview(media, {kind: "video", label: videoTag}),
+          },
+            h("video", {src: videoSrc, poster: media.poster, preload: "metadata", muted: true, playsInline: true, "aria-hidden": "true"}),
+            h("span", {className: "video-thumb-play", "aria-hidden": "true"}, "▶")),
           removeButton(field, media.path),
-          guideInfo ? h("span", {className: "mg-guide-badge", style: "position:absolute;top:6px;left:6px;z-index:2;"}, "3D GUIDE") : null,
-          guideInfo ? button("Edit 3D", () => openMotionGuide({editSlotIndex: index + 1, scriptId: guideInfo.scriptId}), "btn sm",
-            {style: "position:absolute;bottom:28px;right:6px;z-index:2;"}) : null,
-          button(videoTag, () => insertIntoPrompt(videoTag), "tag", {title: `Insert ${videoTag} into prompt`}));
+          guideInfo ? h("span", {className: "mg-guide-badge video-guide-badge"}, "3D GUIDE") : null,
+          h("div", {className: "video-tile-foot"},
+            button(videoTag, () => insertIntoPrompt(videoTag), "tag", {title: `Insert ${videoTag} into prompt`}),
+            button("Edit 3D", () => openMotionGuide({editSlotIndex: index + 1, scriptId: guideInfo?.scriptId || null}), "btn sm video-edit-3d",
+              {title: guideInfo ? `Edit linked 3D script (${guideInfo.title})` : `Open 3D Motion Guide for ${videoTag}`})));
       }
       const picTag = field === "ref_images" ? `<Picture ${castOffset + index + 1}>` : null;
+      const picLabel = picTag || label;
       return h("div", {className: "tile"},
         h("img", {
           src: media.thumb || media.poster, alt: media.name, loading: "lazy",
-          ...(picTag ? {title: `Click to insert ${picTag} into prompt`, onclick: () => insertIntoPrompt(picTag)} : {}),
+          title: `Click to preview ${picLabel}`,
+          onclick: () => openMediaPreview(media, {kind: "image", label: picLabel}),
         }),
         removeButton(field, media.path),
         picTag ? button(picTag, () => insertIntoPrompt(picTag), "tag", {title: `Insert ${picTag} into prompt`}) : null);
@@ -3461,6 +3502,9 @@
       toast(error.message, true);
     }
     $("loading").hidden = true;
+    window.MotionGuideKit?.registry?.sync?.().then((changed) => {
+      if (changed && state.board) renderInspector();
+    });
   };
   const {
     castPanel, versionsPanel, autoSummary, autoPanel, writerSettings,

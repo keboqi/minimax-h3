@@ -205,6 +205,10 @@ def install_motion_guides_api(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"link": linked}
 
+    @app.get(f"{API}/links")
+    def list_media_links_endpoint() -> dict[str, Any]:
+        return {"links": store().list_media_links()}
+
     @app.get(f"{API}/links/{{media_name:path}}")
     def get_media_link_endpoint(media_name: str) -> dict[str, Any]:
         linked = store().get_media_link(media_name)

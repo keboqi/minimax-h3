@@ -1021,6 +1021,19 @@ class MotionGuideStore:
             self._save_links_unlocked(links)
         return dict(record)
 
+    def list_media_links(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            links = self._load_links_unlocked()
+        return {
+            key: {
+                "script_id": rec.get("script_id") or rec.get("id"),
+                "title": rec.get("title") or "3D Motion Guide",
+                "directive": rec.get("directive") or rec.get("prompt_directive") or "",
+                "updated_at": rec.get("updated_at") or 0,
+            }
+            for key, rec in links.items()
+        }
+
     def get_media_link(self, media_name: str) -> dict[str, Any] | None:
         key = _media_link_key(media_name)
         if not key:

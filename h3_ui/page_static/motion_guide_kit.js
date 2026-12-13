@@ -87,6 +87,33 @@
       }
       return null;
     },
+    async sync() {
+      try {
+        const data = await apiJson("/links");
+        const serverLinks = data?.links;
+        if (!serverLinks || typeof serverLinks !== "object") return false;
+        const map = this._read();
+        let changed = false;
+        for (const [k, info] of Object.entries(serverLinks)) {
+          if (!k || !info) continue;
+          const prev = map[k];
+          const next = {
+            directive: info.directive || prev?.directive || "",
+            scriptId: info.script_id || prev?.scriptId || null,
+            title: info.title || prev?.title || "3D Motion Guide",
+            updatedAt: Number(info.updated_at || 0) * 1000 || prev?.updatedAt || Date.now(),
+          };
+          if (!prev || prev.scriptId !== next.scriptId || prev.title !== next.title || prev.directive !== next.directive) {
+            map[k] = next;
+            changed = true;
+          }
+        }
+        if (changed) this._write(map);
+        return changed;
+      } catch {
+        return false;
+      }
+    },
   };
 
   /* ── Prompt format detection & <Video N> adaptation (mirrors backend) ── */
