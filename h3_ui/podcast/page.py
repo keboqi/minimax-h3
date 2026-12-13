@@ -261,33 +261,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def scenario_store() -> podcast_live.LiveScenarioStore:
         return podcast_live.LiveScenarioStore.for_runtime(services.runtime())
 
-    def _mix_export_stamp(pdir: Path) -> str:
-        export_dir = pdir / "export"
-        parts: list[str] = []
-        for fname in (
-            "track_1_host_a.wav",
-            "track_2_host_b.wav",
-            "track_3_sfx.wav",
-            "track_4_music.wav",
-            "podcast_master_stereo.wav",
-        ):
-            p = export_dir / fname
-            try:
-                st_info = p.stat()
-            except OSError:
-                continue
-            parts.append(f"{fname}:{st_info.st_size}:{st_info.st_mtime_ns}")
-        return "|".join(parts)
-
-    def _mix_targets(pdir: Path) -> list[tuple[Path, str]]:
-        export_dir = pdir.resolve() / "export"
-        return [
-            (export_dir / "track_1_host_a.wav", post.MP3_MONO_BITRATE),
-            (export_dir / "track_2_host_b.wav", post.MP3_MONO_BITRATE),
-            (export_dir / "track_3_sfx.wav", post.MP3_STEREO_BITRATE),
-            (export_dir / "track_4_music.wav", post.MP3_STEREO_BITRATE),
-            (export_dir / "podcast_master_stereo.wav", post.MP3_STEREO_BITRATE),
-        ]
+    def _mix_export_stamp(outputs: dict[str, str]) -> str:
+        # Faders can invalidate the master without changing any playback stream.
+        return "|".join(f"{name}:{sig}" for name, sig in outputs.items() if name != post.MASTER)
 
     def _prepare_mix_mp3s(pdir: Path) -> None:
         """Finish encoding the playback files before reporting a successful build."""
@@ -295,7 +271,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         with ThreadPoolExecutor(max_workers=5, thread_name_prefix="podcast-mp3") as pool:
             previews = [
                 pool.submit(post.ensure_mp3_preview, src, bitrate=br, cache_dir=cache_dir)
-                for src, br in _mix_targets(pdir) if src.is_file()
+                for name, br in post.MIX_TRACKS.items()
+                if (src := pdir / "export" / f"{name}.wav").is_file()
             ]
             for preview in previews:
                 if preview.result().suffix.lower() != ".mp3":
@@ -306,8 +283,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         proj = st.load(project_id)
         pdir = st.project_dir(project_id)
         tl = podcast_schema.compute_timeline(proj, pdir)
-        current = post.mix_is_current(proj, pdir)
-        exports = {path.stem: current and path.is_file() for path, _ in _mix_targets(pdir)}
+        outputs = post.current_mix(proj, pdir)
+        exports = {name: name in outputs for name in post.MIX_TRACKS}
         active = runs.active(owner, project_id)
         rt = services.runtime()
         return {
@@ -317,7 +294,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "sfx_resolved": sfx_policy.resolve_sfx_settings(proj),
             "exports": exports,
             "music_ready": podcast_music.resolve_project_music_file(pdir, proj) is not None,
-            "mix_stamp": _mix_export_stamp(pdir) if current else "",
+            "mix_stamp": _mix_export_stamp(outputs),
             "vram": haru_serving.vram_lifecycle_status(proj),
             "script_language": podcast_speakers.resolve_project_language(proj),
             "language_warnings": podcast_speakers.check_language_mismatches(proj, rt),
@@ -494,6 +471,10 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         # clobber newly rendered/restored take state.
                         inc["take_history"] = list(prev.get("take_history") or [])
                         inc["take_pinned"] = bool(prev.get("take_pinned", False))
+                        if "last_refine" in prev:
+                            inc["last_refine"] = prev["last_refine"]
+                        else:
+                            inc.pop("last_refine", None)
                         inc["render_transcript"] = dict(prev.get("render_transcript") or {"host_a": "", "host_b": ""})
                         inc["duration_samples"] = int(prev.get("duration_samples") or 0)
                         if "decision" in prev:
@@ -990,10 +971,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         target["target_duration_s"] = res.get("target_duration_s", fallback_sc["target_duration_s"])
                         target["guidance_scale"] = res.get("guidance_scale", fallback_sc["guidance_scale"])
                         target["director_tweak"] = res.get("director_tweak", fallback_sc["director_tweak"])
+                        podcast_schema.reset_take_analysis(target)
                         target["needs_retake"] = bool(res.get("needs_retake", False))
-                        # Clear stale word alignment from previous takes so Step 4 Align Missing re-aligns this chapter.
-                        target["words"] = []
-                        target["aligned_stems_sig"] = ""
                         if isinstance(res.get("decision"), dict):
                             target["decision"] = res["decision"]
                         if isinstance(res.get("take_history"), list):
@@ -1723,19 +1702,26 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
 
         proj = st.edit(id, apply_mix_settings)
         pdir = st.project_dir(id)
+        previous = {sc["scene_id"]: sc["duration_samples"] for sc in proj["scenes"]}
         result = post.build_episode_stems_and_master(proj, pdir)
         _prepare_mix_mp3s(pdir)
         durations = {sc["scene_id"]: sc["duration_samples"] for sc in proj["scenes"]}
 
         def sync_durations(latest: dict[str, Any]) -> None:
+            if post.MASTER not in post.current_mix(latest, pdir):
+                raise H3Error("Episode changed while preparing playback. Rebuild the mix.")
             for sc in latest["scenes"]:
                 if sc["scene_id"] in durations:
                     sc["duration_samples"] = durations[sc["scene_id"]]
 
-        st.edit(id, sync_durations)
+        if previous != durations:
+            st.edit(id, sync_durations)
+        payload = project_payload(owner, id)
+        if not payload["exports"][post.MASTER]:
+            raise H3Error("Episode changed while preparing playback. Rebuild the mix.")
         bus_count = 4 if result.get("track_4_music") else 3
         return {
-            **project_payload(owner, id),
+            **payload,
             "mix": result,
             "status": f"Built {bus_count}-bus stems + stereo master at {result['export_sample_rate'] // 1000} kHz ({result['duration_seconds']:.2f}s).",
         }
@@ -1758,13 +1744,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         pdir = st.project_dir(id)
         mp3_cache = pdir / post.MP3_CACHE_DIR
         with found():
-            export_map = {
-                "track_1_host_a": (pdir / "export" / "track_1_host_a.wav", post.MP3_MONO_BITRATE, "track_1_host_a"),
-                "track_2_host_b": (pdir / "export" / "track_2_host_b.wav", post.MP3_MONO_BITRATE, "track_2_host_b"),
-                "track_3_sfx": (pdir / "export" / "track_3_sfx.wav", post.MP3_STEREO_BITRATE, "track_3_sfx"),
-                "track_4_music": (pdir / "export" / "track_4_music.wav", post.MP3_STEREO_BITRATE, "track_4_music"),
-                "master": (pdir / "export" / "podcast_master_stereo.wav", post.MP3_STEREO_BITRATE, "podcast_master_stereo"),
-            }
+            track = post.MASTER if kind == "master" else kind
             if kind == "music_source":
                 src_path = podcast_music.resolve_project_music_file(pdir, proj)
                 if src_path is None:
@@ -1776,18 +1756,19 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                     bitrate=post.MP3_STEREO_BITRATE,
                     download_stem="background_music" if download else None,
                 )
-            if kind in export_map:
-                if not post.mix_is_current(proj, pdir):
+            if track in post.MIX_TRACKS:
+                outputs = post.current_mix(proj, pdir)
+                if track not in outputs:
                     raise HTTPException(status_code=404, detail="Build the current episode mix first.")
-                src_path, br, dl_stem = export_map[kind]
+                src_path = pdir / "export" / f"{track}.wav"
                 version = request.query_params.get("v")
-                versioned = bool(version and not download and version == _mix_export_stamp(pdir))
+                versioned = bool(version and not download and version == _mix_export_stamp(outputs))
                 return _serve_audio(
                     src_path,
                     fmt=format,
                     cache_dir=mp3_cache,
-                    bitrate=br,
-                    download_stem=dl_stem if download else None,
+                    bitrate=post.MIX_TRACKS[track],
+                    download_stem=track if download else None,
                     require_mp3=bool(version and not download),
                     cache="private, max-age=2592000, immutable" if versioned else "private, no-cache",
                 )
@@ -1860,7 +1841,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 "mix": (pdir / "export" / "podcast_master_stereo.wav", "Master Mix"),
             }
             cand, label_suffix = candidates.get(track, candidates["mix"])
-            if cand.is_file() and post.mix_is_current(proj, pdir):
+            if cand.stem in post.current_mix(proj, pdir):
                 audio_path = cand
         if audio_path is None or not audio_path.is_file():
             raise H3Error("Render or mix the Podcast audio track first before sending to Avatar.")

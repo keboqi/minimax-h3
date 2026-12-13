@@ -302,17 +302,19 @@ def install_live_routes(
     @guarded
     def live_save_route(id: str, request: Request, body: dict = Body(default={})):
         owner = owner_of(request)
-        sid, snapshot = live_manager.snapshot_take(owner, id, expected_session_id=body.get("session_id"))
         st = store()
-        target_scene_id = str(body.get("target_scene_id") or "").strip()
-        saved = podcast_live.save_live_take_to_project(
-            st,
-            id,
-            snapshot,
-            chapter_title=str(body.get("title") or "").strip(),
-            target_scene_id=target_scene_id,
-        )
-        live_manager.consume_take(owner, id, sid)
+        # A second request must see the first save consume the recording.
+        with podcast_schema.path_lock(st.project_dir(id) / "live-save"):
+            sid, snapshot = live_manager.snapshot_take(owner, id, expected_session_id=body.get("session_id"))
+            target_scene_id = str(body.get("target_scene_id") or "").strip()
+            saved = podcast_live.save_live_take_to_project(
+                st,
+                id,
+                snapshot,
+                chapter_title=str(body.get("title") or "").strip(),
+                target_scene_id=target_scene_id,
+            )
+            live_manager.consume_take(owner, id, sid)
         if saved.get("mode") == "take":
             arch = str(saved.get("archived_take_id") or "")
             arch_note = f"; previous take archived as {arch}" if arch else ""

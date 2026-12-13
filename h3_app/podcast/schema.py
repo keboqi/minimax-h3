@@ -27,7 +27,6 @@ from h3_app.errors import H3Error
 from h3_gpu import HARU_DEFAULT_CONTEXT_TOKENS, normalize_haru_context_tokens
 
 from .sfx_policy import (
-    PODCAST_SFX_PRESETS,
     SFX_END_ANCHOR_ROLES,
     SFX_ROLES,
     normalize_sfx_level,
@@ -954,6 +953,50 @@ def parse_beat_at_s(value: Any) -> int | float | None:
     return int(clamped) if clamped.is_integer() else clamped
 
 
+def _unique_takes(history: list) -> list[dict[str, Any]]:
+    """Keep the newest metadata per take ID, honoring pins on older duplicates."""
+    unique = {}
+    for item in history:
+        if not isinstance(item, dict):
+            continue
+        tid = str(item.get("take_id") or "").strip()
+        if not _TAKE_ID_RE.fullmatch(tid):
+            continue
+        if tid not in unique:
+            unique[tid] = {**item, "take_id": tid}
+        elif item.get("pinned"):
+            unique[tid]["pinned"] = True
+    return list(unique.values())
+
+
+def _take_metadata(scene_id: str, tk: dict[str, Any]) -> dict[str, Any]:
+    tid = tk["take_id"]
+    tk_samples = max(0, int(tk.get("duration_samples") or 0))
+    tk_tx = tk.get("render_transcript") if isinstance(tk.get("render_transcript"), dict) else {}
+    tk_entry: dict[str, Any] = {
+        "take_id": tid,
+        "created_at": str(tk.get("created_at") or ""),
+        "duration_samples": tk_samples,
+        "duration_s": round(tk_samples / float(SAMPLE_RATE_NATIVE), 2) if tk_samples > 0 else 0.0,
+        "guidance_scale": round(_clamp(float(tk.get("guidance_scale") or DEFAULT_GUIDANCE_SCALE), *GUIDANCE_RANGE), 2),
+        "director_tweak": str(tk.get("director_tweak") or "").strip()[:500],
+        "render_transcript": {
+            "host_a": str(tk_tx.get("host_a") or "").strip()[:4000],
+            "host_b": str(tk_tx.get("host_b") or "").strip()[:4000],
+        },
+        "host_a_wav": f"scenes/{scene_id}/takes/{tid}/host_a.wav",
+        "host_b_wav": f"scenes/{scene_id}/takes/{tid}/host_b.wav",
+    }
+    tk_label = " ".join(str(tk.get("label") or "").split())[:40]
+    if tk_label:
+        tk_entry["label"] = tk_label
+    if tk.get("pinned"):
+        tk_entry["pinned"] = True
+    if isinstance(tk.get("decision"), dict) and tk["decision"].get("status"):
+        tk_entry["decision"] = deepcopy(tk["decision"])
+    return tk_entry
+
+
 def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
     scene_id = str(raw.get("scene_id") or f"sc_{index + 1:02d}").strip()
     if not _SCENE_ID_RE.match(scene_id):
@@ -1087,44 +1130,14 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
     }
 
     take_history: list[dict[str, Any]] = []
-    seen_takes: set[str] = set()
     unpinned_kept = 0
-    for tk in raw.get("take_history") or []:
-        if not isinstance(tk, dict):
-            continue
-        tid = str(tk.get("take_id") or "").strip()
-        if not tid or not _TAKE_ID_RE.match(tid) or tid in seen_takes:
-            continue
+    for tk in _unique_takes(raw.get("take_history") or []):
         is_pinned = bool(tk.get("pinned", False))
         if not is_pinned:
             if unpinned_kept >= MAX_ARCHIVED_TAKES:
                 continue
             unpinned_kept += 1
-        seen_takes.add(tid)
-        tk_samples = max(0, int(tk.get("duration_samples") or 0))
-        tk_tx = tk.get("render_transcript") if isinstance(tk.get("render_transcript"), dict) else {}
-        tk_entry: dict[str, Any] = {
-            "take_id": tid,
-            "created_at": str(tk.get("created_at") or ""),
-            "duration_samples": tk_samples,
-            "duration_s": round(tk_samples / float(SAMPLE_RATE_NATIVE), 2) if tk_samples > 0 else 0.0,
-            "guidance_scale": round(_clamp(float(tk.get("guidance_scale") or DEFAULT_GUIDANCE_SCALE), *GUIDANCE_RANGE), 2),
-            "director_tweak": str(tk.get("director_tweak") or "").strip()[:500],
-            "render_transcript": {
-                "host_a": str(tk_tx.get("host_a") or "").strip()[:4000],
-                "host_b": str(tk_tx.get("host_b") or "").strip()[:4000],
-            },
-            "host_a_wav": f"scenes/{scene_id}/takes/{tid}/host_a.wav",
-            "host_b_wav": f"scenes/{scene_id}/takes/{tid}/host_b.wav",
-        }
-        tk_label = " ".join(str(tk.get("label") or "").split())[:40]
-        if tk_label:
-            tk_entry["label"] = tk_label
-        if is_pinned:
-            tk_entry["pinned"] = True
-        if isinstance(tk.get("decision"), dict) and tk["decision"].get("status"):
-            tk_entry["decision"] = dict(tk["decision"])
-        take_history.append(tk_entry)
+        take_history.append(_take_metadata(scene_id, tk))
 
     out_scene: dict[str, Any] = {
         "scene_id": scene_id,
@@ -1388,11 +1401,15 @@ def mix_sources(project: dict[str, Any], project_dir: Path) -> dict[str, Any]:
     """Ordered media inputs, independent of live mixer fader adjustments."""
     from .music import resolve_project_music_file
 
-    music = resolve_project_music_file(project_dir, project) if (project.get("music_bus") or {}).get("enabled") else None
+    bus = project.get("music_bus") or {}
+    music = resolve_project_music_file(project_dir, project) if bus.get("enabled") else None
     return {
         "scenes": [[sc["scene_id"], scene_stems_signature(project_dir, sc)] for sc in project["scenes"]],
         "sfx": [file_signature(project_dir / sc["stems"]["sfx_wav"]) for sc in project["scenes"]],
         "music": file_signature(music),
+        "music_path": bus.get("file") if music else "",
+        "duck_depth_db": bus.get("duck_depth_db", 7.5) if music and bus.get("ducking") else None,
+        "export_sample_rate": int(project.get("export_sample_rate") or 32000),
     }
 
 
@@ -1580,38 +1597,40 @@ def archive_current_scene_take(
     if not (cur_a.is_file() and cur_b.is_file()):
         return None
 
-    existing = [dict(item) for item in (scene.get("take_history") or []) if isinstance(item, dict)]
-    existing_ids = {str(item.get("take_id") or "") for item in existing}
-    take_id = _next_take_id(existing_ids)
-    rel_a = f"scenes/{sid}/takes/{take_id}/host_a.wav"
-    rel_b = f"scenes/{sid}/takes/{take_id}/host_b.wav"
-    dst_a = resolve_project_file(project_dir, rel_a)
-    dst_b = resolve_project_file(project_dir, rel_b)
-    dst_a.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(cur_a, dst_a)
-    shutil.copy2(cur_b, dst_b)
+    return _archive_take(project_dir, scene, {
+        "duration_samples": scene.get("duration_samples"),
+        "guidance_scale": scene.get("guidance_scale"),
+        "director_tweak": scene.get("director_tweak"),
+        "render_transcript": scene.get("render_transcript"),
+        "pinned": scene.get("take_pinned"),
+        "decision": scene.get("decision"),
+        "label": label,
+    }, (cur_a, cur_b), shutil.copy2, max_takes)
 
-    dur_samples = int(scene.get("duration_samples") or 0)
-    entry: dict[str, Any] = {
-        "take_id": take_id,
+
+def _archive_take(
+    project_dir: Path,
+    scene: dict[str, Any],
+    metadata: dict[str, Any],
+    stems: tuple[Any, Any],
+    write: Callable[[Any, Path], Any],
+    max_takes: int,
+) -> dict[str, Any]:
+    history = _unique_takes(scene.get("take_history") or [])
+    entry = _take_metadata(scene["scene_id"], {
+        **metadata,
+        "take_id": _next_take_id({item["take_id"] for item in history}),
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "duration_samples": dur_samples,
-        "duration_s": round(dur_samples / float(SAMPLE_RATE_NATIVE), 2) if dur_samples > 0 else 0.0,
-        "guidance_scale": round(float(scene.get("guidance_scale") or DEFAULT_GUIDANCE_SCALE), 2),
-        "director_tweak": str(scene.get("director_tweak") or "").strip()[:500],
-        "render_transcript": deepcopy(scene.get("render_transcript") or {"host_a": "", "host_b": ""}),
-        "host_a_wav": rel_a,
-        "host_b_wav": rel_b,
-    }
-    clean_label = " ".join(str(label or "").split())[:40]
-    if clean_label:
-        entry["label"] = clean_label
-    if bool(scene.get("take_pinned", False)):
-        entry["pinned"] = True
-    if isinstance(scene.get("decision"), dict) and scene["decision"].get("status"):
-        entry["decision"] = deepcopy(scene["decision"])
-
-    _trim_scene_take_history(project_dir, scene, [entry, *existing], max_takes=max_takes)
+    })
+    paths = [resolve_project_file(project_dir, entry[key]) for key in ("host_a_wav", "host_b_wav")]
+    paths[0].parent.mkdir(parents=True, exist_ok=False)
+    try:
+        for stem, path in zip(stems, paths):
+            write(stem, path)
+    except Exception:
+        shutil.rmtree(paths[0].parent, ignore_errors=True)
+        raise
+    _trim_scene_take_history(project_dir, scene, [entry, *history], max_takes=max_takes)
     return entry
 
 
@@ -1634,41 +1653,23 @@ def save_archived_scene_take(
     sid = str(scene.get("scene_id") or "").strip()
     if not sid:
         raise H3Error("Cannot archive take for scene without scene_id.")
-    existing = [dict(item) for item in (scene.get("take_history") or []) if isinstance(item, dict)]
-    existing_ids = {str(item.get("take_id") or "") for item in existing}
-    take_id = _next_take_id(existing_ids)
-    rel_a = f"scenes/{sid}/takes/{take_id}/host_a.wav"
-    rel_b = f"scenes/{sid}/takes/{take_id}/host_b.wav"
-    dst_a = resolve_project_file(project_dir, rel_a)
-    dst_b = resolve_project_file(project_dir, rel_b)
-    dst_a.parent.mkdir(parents=True, exist_ok=True)
-    pcm.write_wav(stem_a, SAMPLE_RATE_NATIVE, dst_a)
-    pcm.write_wav(stem_b, SAMPLE_RATE_NATIVE, dst_b)
+    return _archive_take(project_dir, scene, {
+        "duration_samples": len(stem_a),
+        "guidance_scale": guidance_scale,
+        "director_tweak": director_tweak,
+        "render_transcript": render_transcript,
+        "decision": decision,
+        "label": label,
+    }, (stem_a, stem_b), lambda stem, path: pcm.write_wav(stem, SAMPLE_RATE_NATIVE, path), max_takes)
 
-    dur_samples = int(len(stem_a))
-    tx = render_transcript if isinstance(render_transcript, dict) else {"host_a": "", "host_b": ""}
-    entry: dict[str, Any] = {
-        "take_id": take_id,
-        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "duration_samples": dur_samples,
-        "duration_s": round(dur_samples / float(SAMPLE_RATE_NATIVE), 2) if dur_samples > 0 else 0.0,
-        "guidance_scale": round(_clamp(float(guidance_scale), *GUIDANCE_RANGE), 2),
-        "director_tweak": str(director_tweak or "").strip()[:500],
-        "render_transcript": {
-            "host_a": str(tx.get("host_a") or "").strip()[:4000],
-            "host_b": str(tx.get("host_b") or "").strip()[:4000],
-        },
-        "host_a_wav": rel_a,
-        "host_b_wav": rel_b,
-    }
-    clean_label = " ".join(str(label or "").split())[:40]
-    if clean_label:
-        entry["label"] = clean_label
-    if isinstance(decision, dict) and decision.get("status"):
-        entry["decision"] = deepcopy(decision)
 
-    _trim_scene_take_history(project_dir, scene, [entry, *existing], max_takes=max_takes)
-    return entry
+def reset_take_analysis(scene: dict[str, Any]) -> None:
+    """Discard analysis tied to the previous active audio."""
+    scene["words"] = []
+    scene["aligned_stems_sig"] = ""
+    scene["needs_retake"] = False
+    scene.pop("decision", None)
+    scene.pop("last_refine", None)
 
 
 def restore_scene_take(
@@ -1715,15 +1716,10 @@ def restore_scene_take(
     scene["director_tweak"] = str(target.get("director_tweak") or "")
     scene["render_transcript"] = deepcopy(target.get("render_transcript") or {"host_a": "", "host_b": ""})
     scene["take_pinned"] = bool(target.get("pinned", False))
+    reset_take_analysis(scene)
     if isinstance(target.get("decision"), dict) and target["decision"].get("status"):
         scene["decision"] = deepcopy(target["decision"])
         scene["needs_retake"] = not bool(scene["decision"].get("pass", True))
-    else:
-        scene.pop("decision", None)
-        scene["needs_retake"] = False
-    scene["words"] = []
-    scene["aligned_stems_sig"] = ""
-    scene.pop("last_refine", None)
     return target
 
 
@@ -1793,14 +1789,16 @@ class PodcastStore:
                     data = normalize_project(json.loads(meta_file.read_text(encoding="utf-8")))
                 except (OSError, ValueError, H3Error):
                     continue
-                tl = compute_timeline(data, folder)
-                rendered = sum(1 for sc in tl["scenes"] if sc["rendered_stems"])
+                # The picker needs counts and duration only, never word/cue timelines.
+                sr = data["sample_rate_native"]
+                samples = sum(sc["duration_samples"] or estimate_scene_samples(sc, sr) for sc in data["scenes"])
+                rendered = sum(bool(scene_stems_signature(folder, sc)) for sc in data["scenes"])
                 items.append({
                     "project_id": data["project_id"],
                     "title": data["title"],
                     "scene_count": len(data["scenes"]),
                     "rendered_scenes": rendered,
-                    "total_seconds": tl["total_seconds"],
+                    "total_seconds": round(samples / sr, 3),
                     "updated_at": data["updated_at"],
                 })
             items.sort(key=lambda item: item["updated_at"], reverse=True)
@@ -1872,7 +1870,8 @@ class PodcastStore:
             copy_data["project_id"] = new_id
             copy_data["title"] = (new_title or f"{src['title']} (Copy)").strip()[:160]
             dst_dir = self.project_dir(new_id)
-            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+            # Cached previews include the old source path. ZIPs embed the old project ID.
+            shutil.copytree(src_dir, dst_dir, ignore=shutil.ignore_patterns(".mp3_cache", "*_production_bundle.zip"))
             return self.save(copy_data)
 
     def delete(self, project_id: str) -> None:

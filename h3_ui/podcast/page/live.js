@@ -23,6 +23,7 @@ window.H3PodcastLive = (() => {
       currentWriterPayload,
       bindTabs,
       waitForRun,
+      flushDirty = async () => {},
       avatarStage = null,
     } = deps;
 
@@ -31,6 +32,7 @@ window.H3PodcastLive = (() => {
       active: false,
       takeId: null,
       preparing: null,
+      saving: null,
       scenarios: [],
       selectedScenarioId: "project",
       drawerOpen: false,
@@ -770,7 +772,7 @@ window.H3PodcastLive = (() => {
       if (stepBtn) stepBtn.classList.toggle("is-live", liveSim.active);
       $("step-sub-live").textContent = liveSim.active ? "ON AIR" : (canLive ? "Real-time sim" : "Scenarios (CPU)");
       const startBtn = $("btn-live-start");
-      startBtn.disabled = !canLive || liveSim.active || Boolean(liveSim.preparing);
+      startBtn.disabled = !canLive || liveSim.active || Boolean(liveSim.preparing || liveSim.saving);
       startBtn.title = canLive ? "" : "Requires Studio (GPU) or a remote Haru Server URL. Scenarios and AI generator work here in Workshop.";
       $("btn-live-stop").disabled = !liveSim.active;
       $("btn-live-pivot").disabled = !liveSim.active;
@@ -779,7 +781,7 @@ window.H3PodcastLive = (() => {
       renderLiveBeatsUI();
       const saveBtn = $("btn-live-save");
       if (saveBtn) {
-        saveBtn.disabled = !liveSim.takeId;
+        saveBtn.disabled = !liveSim.takeId || Boolean(liveSim.saving || liveSim.preparing);
         const targetSid = liveSim.takeId ? (liveSim.takeSceneId || "") : selectedSceneIdFromDropdown();
         if (targetSid) {
           saveBtn.textContent = `Save Take → ${targetSid}`;
@@ -900,6 +902,8 @@ window.H3PodcastLive = (() => {
     function resetForProjectSwitch() {
       stopSession();
       liveSim.preparing = null;
+      liveSim.saving = null;
+      liveSim.takeId = null;
       liveSim.seededProjectId = "";
       liveSim.seededSceneId = "";
       liveSim.seededSceneFingerprint = "";
@@ -940,6 +944,7 @@ window.H3PodcastLive = (() => {
       updateButtons();
 
       ws.onopen = () => {
+        if (liveSim.ws !== ws) return;
         ws.send(JSON.stringify({
           type: "start",
           audio_transport: liveSim.transport,
@@ -1056,9 +1061,7 @@ window.H3PodcastLive = (() => {
       ws.onclose = () => {
         if (liveSim.ws === ws) {
           liveSim.ws = null;
-          liveSim.active = false;
-          teardownMp3Player();
-          updateButtons();
+          stopSession();
         }
       };
     }
@@ -1292,13 +1295,15 @@ window.H3PodcastLive = (() => {
 
       $("btn-live-start").addEventListener("click", guard(async () => {
         const state = getState();
-        if (!state.project || liveSim.active || liveSim.preparing) return;
+        if (!state.project || liveSim.active || liveSim.preparing || liveSim.saving) return;
         const projectId = state.project.project_id;
         const attempt = {};
         liveSim.preparing = attempt;
         updateButtons();
         showRunError("");
         try {
+          await flushDirty();
+          if (liveSim.preparing !== attempt) return;
           const prep = await api.post(`/live/prepare?id=${encodeURIComponent(projectId)}`, {});
           if (liveSim.preparing !== attempt) return;
           if (!prep.ready) {
@@ -1339,19 +1344,30 @@ window.H3PodcastLive = (() => {
 
       $("btn-live-save").addEventListener("click", guard(async () => {
         const state = getState();
-        if (!state.project || !liveSim.takeId) return;
+        if (!state.project || !liveSim.takeId || liveSim.preparing || liveSim.saving) return;
         const projectId = state.project.project_id;
-        const targetSceneId = liveSim.takeSceneId || "";
-        const res = await api.post(`/live/save?id=${encodeURIComponent(projectId)}`, {
+        const take = {
           session_id: liveSim.takeId,
           title: $("live-topic").value.trim(),
-          target_scene_id: targetSceneId,
-        });
-        if (getState().project?.project_id !== projectId) return;
-        liveSim.takeId = null;
-        liveSim.takeSceneId = "";
-        setProjectPayload(res);
-        toast(res.status || (targetSceneId ? `Saved live take to ${targetSceneId}.` : "Saved live recording as a chapter."));
+          target_scene_id: liveSim.takeSceneId || "",
+        };
+        liveSim.saving = take;
+        updateButtons();
+        try {
+          await flushDirty();
+          if (liveSim.saving !== take) return;
+          const res = await api.post(`/live/save?id=${encodeURIComponent(projectId)}`, take);
+          if (liveSim.saving !== take || getState().project?.project_id !== projectId) return;
+          liveSim.takeId = null;
+          liveSim.takeSceneId = "";
+          setProjectPayload(res, { preserveEdits: true });
+          toast(res.status || "Saved live recording.");
+        } finally {
+          if (liveSim.saving === take) {
+            liveSim.saving = null;
+            updateButtons();
+          }
+        }
       }));
     }
 

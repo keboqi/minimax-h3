@@ -598,9 +598,11 @@
   }
 
   async function flushDirty() {
-    if (state.dirty && state.project) {
-      await persistProject();
-    }
+    const id = state.project?.project_id;
+    if (pendingSave) await pendingSave;
+    if (state.project?.project_id !== id) throw new Error("Episode changed during save.");
+    if (state.dirty && state.project) await persistProject();
+    if (state.project?.project_id !== id || state.dirty) throw new Error("Episode changed during save. Please retry.");
   }
 
   function fmtElapsed(sec) {
@@ -749,13 +751,13 @@
       await new Promise((resolve) => setTimeout(resolve, 900));
       if (isCancelled()) return null;
       const res = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
+      if (isCancelled()) return null;
       const run = res.run;
       if (res.vram) {
         state.vram = res.vram;
         renderVramPill();
       }
       state.activeRun = run;
-      if (isCancelled()) return null;
       if (run.error) {
         showRunError(run.error);
         renderAll();
@@ -773,6 +775,24 @@
     return null;
   }
 
+  async function startProjectRun(path, body) {
+    const projectId = state.project.project_id;
+    const key = `launch:${projectId}`;
+    if (isJobActive() || state.busyOps.has(key)) return false;
+    state.busyOps.add(key);
+    try {
+      await flushDirty();
+      if (isJobActive() || state.project?.project_id !== projectId) return false;
+      const { run } = await api.post(projectUrl(path), body);
+      if (state.project?.project_id !== projectId) return false;
+      state.activeRun = run;
+      startPollingRun(run.id);
+      return true;
+    } finally {
+      state.busyOps.delete(key);
+    }
+  }
+
   function startPollingRun(runId) {
     stopPollingRun();
     showRunError("");
@@ -781,9 +801,12 @@
     $("run-pill").hidden = false;
     showRunProgress(state.activeRun?.status || "Starting job…", "", "", _progressOptsFromRun(state.activeRun));
     renderAll();
-    let refreshing = false;
+    let polling = false;
+    let failures = 0;
     const projectId = state.project?.project_id;
     const timer = setInterval(async () => {
+      if (polling || state.pollTimer !== timer) return;
+      polling = true;
       try {
         const res = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
         if (state.pollTimer !== timer) return;
@@ -800,24 +823,23 @@
           showRunProgress(statusText, run.log || "", "", _progressOptsFromRun(run));
           const nextActiveScenes = JSON.stringify(run.progress?.active_scenes || []);
           const revChanged = typeof run.revision === "number" && run.revision > state.lastRunRevision;
-          if (revChanged && state.project && !refreshing) {
+          if (revChanged && state.project) {
+            const fresh = await api.request("GET", projectUrl("/project"));
+            if (state.pollTimer !== timer || state.project?.project_id !== projectId) return;
             state.lastRunRevision = run.revision;
-            refreshing = true;
-            api.request("GET", projectUrl("/project"))
-              .then((fresh) => {
-                if (state.pollTimer === timer && state.project?.project_id === fresh.project?.project_id) {
-                  setProjectPayload(fresh, { keepPolling: true, preserveEdits: true });
-                }
-              })
-              .catch(() => {})
-              .finally(() => { refreshing = false; });
+            setProjectPayload(fresh, { keepPolling: true, preserveEdits: true });
           } else if (prevActiveScenes !== nextActiveScenes) {
             if (state.step === "render") renderStep3Render();
             if (state.step === "align") renderStep4Align();
           }
         } else {
+          const [fresh, spk, lib] = await Promise.all([
+            api.request("GET", projectUrl("/project")),
+            run.kind === "voice_design" ? api.request("GET", "/speakers").catch(() => null) : null,
+            run.kind === "music" ? api.request("GET", "/music-library").catch(() => null) : null,
+          ]);
+          if (state.pollTimer !== timer || state.project?.project_id !== projectId) return;
           stopPollingRun();
-          state.activeRun = run;
           $("run-pill").hidden = true;
           showRunProgress("");
           if (run.error) {
@@ -827,28 +849,22 @@
             showRunError("");
             toast(run.message);
           }
-          if (state.project) {
-            const [fresh, spk, lib] = await Promise.all([
-              api.request("GET", projectUrl("/project")),
-              api.request("GET", "/speakers"),
-              api.request("GET", "/music-library").catch(() => null),
-            ]);
-            if (state.project?.project_id !== projectId || state.activeRun?.id !== runId) return;
-            if (state.boot) state.boot.speakers = spk.speakers;
-            if (lib && Array.isArray(lib.music_library)) state.musicLibrary = lib.music_library;
-            setProjectPayload(fresh, { preserveEdits: true });
-            if (run.kind === "music") notifyMusicLibraryChanged();
-          } else {
-            renderAll();
-          }
+          if (state.boot && spk) state.boot.speakers = spk.speakers;
+          if (Array.isArray(lib?.music_library)) state.musicLibrary = lib.music_library;
+          setProjectPayload(fresh, { preserveEdits: true });
+          if (run.kind === "music") notifyMusicLibraryChanged();
         }
-      } catch {
-        if (state.pollTimer !== timer) return;
+        failures = 0;
+      } catch (err) {
+        if (state.pollTimer !== timer || ++failures < 3) return;
         stopPollingRun();
+        showRunError(err.message || "Unable to refresh generation progress.");
         state.activeRun = null;
         $("run-pill").hidden = true;
         showRunProgress("");
         renderAll();
+      } finally {
+        polling = false;
       }
     }, 900);
     state.pollTimer = timer;
@@ -964,6 +980,7 @@
     currentWriterPayload,
     bindTabs,
     waitForRun,
+    flushDirty,
     avatarStage: liveAvatarStage,
   });
 
@@ -1104,7 +1121,7 @@
     if ("script_language" in data) state.scriptLanguage = data.script_language || "en";
     if ("language_warnings" in data) state.languageWarnings = data.language_warnings || [];
     if ("active_run" in data) state.activeRun = data.active_run;
-    if (state.activeRun?.active && !keepPolling && !state.pollTimer) startPollingRun(state.activeRun.id);
+    if (state.activeRun?.active && !keepPolling && !state.pollTimer) return startPollingRun(state.activeRun.id);
     renderAll();
   }
 
@@ -1150,13 +1167,27 @@
     return structuredClone(merged);
   }
 
+  let pendingSave = null;
+
   function persistProject(patch = null) {
+    const id = state.project?.project_id;
+    const write = () => {
+      if (state.project?.project_id === id) return saveProjectNow(patch);
+    };
+    const task = pendingSave ? pendingSave.then(write, write) : write();
+    pendingSave = task;
+    const release = () => { if (pendingSave === task) pendingSave = null; };
+    task.then(release, release);
+    return task;
+  }
+
+  function saveProjectNow(patch) {
     if (!state.project) return Promise.resolve();
     $("save-state").textContent = "Saving…";
     const body = patch || Object.fromEntries(PERSISTED_KEYS.map((k) => [k, state.project[k]]));
     const submitted = structuredClone(state.project);
     return api.request("PATCH", `/project?id=${encodeURIComponent(submitted.project_id)}`, body).then((data) => {
-      if (state.project.project_id !== submitted.project_id) return;
+      if (state.project?.project_id !== submitted.project_id) return;
       const base = { ...state.savedProject };
       for (const key of Object.keys(body)) base[key] = submitted[key];
       const merged = mergeProjectEdits(base, state.project, data.project);
@@ -1616,17 +1647,20 @@
     }
   }
 
+  let previewRevision = 0;
   async function refreshCardPreview() {
     const sc = activeScene();
     if (!state.project || !sc) return;
     $("haru-card-preview-a").textContent = "Compiling Host A card…";
     $("haru-card-preview-b").textContent = "Compiling Host B card…";
+    const revision = ++previewRevision;
     const res = await api.post(projectUrl("/project/cards/preview"), {
       scene_id: sc.scene_id,
       language: state.project.language,
       speakers: state.project.speakers,
       scene: sc,
     });
+    if (revision !== previewRevision || activeScene() !== sc) return;
     $("haru-card-preview-a").textContent = res.card_a || "";
     $("haru-card-preview-b").textContent = res.card_b || "";
   }
@@ -2942,7 +2976,20 @@
     }
   }
 
-  async function renderStep5Mix() {
+  async function loadSubtitlePreview(pid, fmt, reqId) {
+    const box = $("sub-code-box");
+    box.textContent = "Loading subtitles…";
+    try {
+      const resp = await fetch(`/podcast/api/project/subtitles/${fmt}?id=${pid}`, { credentials: "same-origin" });
+      if (!resp.ok) throw new Error();
+      const text = await resp.text();
+      if (state.subViewReqId === reqId) box.textContent = text;
+    } catch {
+      if (state.subViewReqId === reqId) box.textContent = "Unable to load subtitle preview.";
+    }
+  }
+
+  function renderStep5Mix() {
     if (!state.project) return;
     const pid = encodeURIComponent(state.project.project_id);
     const rate = state.project.export_sample_rate || 32000;
@@ -3061,18 +3108,7 @@
       if (txDrawer) txDrawer.hidden = true;
       txBox.hidden = true;
       codeBox.hidden = false;
-      const requestedFmt = state.subView;
-      try {
-        const resp = await fetch(`/podcast/api/project/subtitles/${requestedFmt}?id=${pid}`, { credentials: "same-origin" });
-        const text = await resp.text();
-        if (state.subViewReqId === reqId && state.subView === requestedFmt) {
-          codeBox.textContent = text;
-        }
-      } catch {
-        if (state.subViewReqId === reqId) {
-          codeBox.textContent = "Unable to load subtitle preview.";
-        }
-      }
+      loadSubtitlePreview(pid, state.subView, reqId);
     }
 
     const audioLinks = [
@@ -3100,7 +3136,7 @@
       h("a", { class: "btn btn-xs mono", href: `/podcast/api/project/subtitles/${fmt}?id=${pid}`, download: true, text: label }),
     ));
     const bundle = $("btn-download-bundle");
-    const ready = tlScenes.length > 0 && tlScenes.every((scene) => scene.rendered_stems);
+    const ready = allRendered;
     const readyStems = $("export-ready-stems");
     if (readyStems) {
       const doneStems = tlScenes.filter((s) => s.rendered_stems).length;
@@ -3121,10 +3157,11 @@
     for (const [btnId, track] of [["btn-avatar-host-a", "host_a"], ["btn-avatar-host-b", "host_b"], ["btn-avatar-mix", "mix"]]) {
       const btn = $(btnId);
       if (!btn) continue;
-      btn.disabled = !ready;
+      const output = { host_a: "track_1_host_a", host_b: "track_2_host_b", mix: "podcast_master_stereo" }[track];
+      btn.disabled = !state.exports[output];
       btn.onclick = async () => {
         try {
-          await api.post("/project/send-to-avatar", { id: state.project?.id, track });
+          await api.post("/project/send-to-avatar", { id: state.project.project_id, track });
           toast("Sent Podcast track to Avatar Studio.");
           try {
             const pick = [...window.parent.document.querySelectorAll(".h3-task-picker label")]
@@ -3484,9 +3521,15 @@
   $("btn-toggle-planner").addEventListener("click", togglePlanner);
   $("btn-close-planner").addEventListener("click", togglePlanner);
 
+  let selectionRevision = 0;
   $("project-select").addEventListener("change", guard(async (e) => {
     mixer.stop(true);
-    const data = await api.request("GET", `/project?id=${encodeURIComponent(e.target.value)}`);
+    const revision = ++selectionRevision;
+    const id = e.target.value;
+    await flushDirty();
+    if (revision !== selectionRevision) return;
+    const data = await api.request("GET", `/project?id=${encodeURIComponent(id)}`);
+    if (revision !== selectionRevision) return;
     state.sceneIdx = 0;
     setProjectPayload(data);
   }));
@@ -3495,6 +3538,8 @@
     const title = prompt("New podcast episode title:", "New Episode");
     if (!title) return;
     mixer.stop(true);
+    ++selectionRevision;
+    await flushDirty();
     const data = await api.post("/projects", { title, example: false });
     state.sceneIdx = 0;
     setProjectPayload(data);
@@ -3505,6 +3550,8 @@
     mixer.stop(true);
     const menu = $("example-menu");
     if (menu) menu.open = false;
+    ++selectionRevision;
+    await flushDirty();
     const data = await api.post("/projects", { example: true, example_language: lang });
     state.sceneIdx = 0;
     setProjectPayload(data);
@@ -3548,6 +3595,8 @@
 
   $("btn-duplicate-project").addEventListener("click", guard(async () => {
     if (!state.project) return;
+    ++selectionRevision;
+    await flushDirty();
     const data = await api.post(projectUrl("/project/duplicate"), {});
     $("project-menu").open = false;
     setProjectPayload(data);
@@ -3789,16 +3838,18 @@
   $("btn-parse-script-reply").addEventListener("click", guard(async () => {
     if (!state.project) return;
     await withBusyOp("script_parse", "btn-parse-script-reply", "Parsing Chapters…", async () => {
+      await flushDirty();
+      const projectId = state.project.project_id;
       const res = await api.post(projectUrl("/project/script/parse"), {
         reply: $("script-paste-reply").value,
         topic_or_draft: $("topic-or-draft").value,
         input_mode: state.project.input_mode,
       });
+      if (state.project?.project_id !== projectId) return;
       $("script-paste-reply").value = "";
       state.sceneIdx = 0;
       if ((res.project?.scenes || []).length > 0) state.plannerOpen = false;
-      clearDirty();
-      setProjectPayload(res);
+      setProjectPayload(res, { preserveEdits: true });
       const warn = (res.warnings || []).join(" ");
       toast(warn ? `${res.status || "Parsed pasted scenes."} Note: ${warn}` : (res.status || "Parsed pasted scenes."));
     });
@@ -3814,6 +3865,8 @@
       "btn-generate-script",
       `Generating ${count} Chapters…`,
       async () => {
+        await flushDirty();
+        const projectId = state.project.project_id;
         const res = await api.post(projectUrl("/project/script/generate"), {
           topic_or_draft: $("topic-or-draft").value,
           input_mode: state.project.input_mode,
@@ -3822,10 +3875,10 @@
           target_seconds: $("plan-target-sec").value,
           writer: currentWriterPayload(),
         });
+        if (state.project?.project_id !== projectId) return;
         state.sceneIdx = 0;
         if ((res.project?.scenes || []).length > 0) state.plannerOpen = false;
-        clearDirty();
-        setProjectPayload(res);
+        setProjectPayload(res, { preserveEdits: true });
         const warn = (res.warnings || []).join(" ");
         toast(warn ? `${res.status || "Generated scene plan."} Note: ${warn}` : (res.status || "Generated scene plan."));
       },
@@ -4049,28 +4102,25 @@
 
   $("btn-design-speaker").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(projectUrl("/project/speakers/design"), {
+    if (!await startProjectRun("/project/speakers/design", {
       role: state.hostSlot,
       name: $("design-spk-name").value.trim() || state.project.speakers[state.hostSlot].name,
       engine: $("design-spk-engine").value,
       language: $("design-spk-lang").value || "Auto",
       description: $("design-spk-desc").value.trim(),
       preview_text: $("design-spk-text").value.trim(),
-    });
-    startPollingRun(res.run.id);
+    })) return;
     toast("Synthesizing voice preset (worker will auto-unload after caching WAV)…");
   }));
 
   $("btn-design-both").addEventListener("click", guard(async () => {
     if (!state.project) return;
     await persistProject({ speakers: state.project.speakers });
-    const res = await api.post(projectUrl("/project/speakers/design"), {
+    if (!await startProjectRun("/project/speakers/design", {
       role: "both",
       only_missing: true,
       engine: $("design-spk-engine").value,
-    });
-    state.activeRun = res.run;
-    startPollingRun(res.run.id);
+    })) return;
     toast("Synthesizing missing host voices (worker will auto-unload once all WAVs are cached)…");
   }));
 
@@ -4223,38 +4273,27 @@
     toast("Applied Gemini Decision retake tweak to director notes.");
   });
 
-  $("btn-render-pending")?.addEventListener("click", guard(async () => {
+  const renderChapters = (onlyPending) => guard(async () => {
     if (!state.project) return;
-    await flushDirty();
-    const par = Number($("render-parallel-select")?.value || state.project.serving?.parallel_scenes || 1);
-    const autoQc = $("render-auto-qc") ? Boolean($("render-auto-qc").checked) : true;
-    const res = await api.post(projectUrl("/project/render"), { parallel_scenes: par, only_pending: true, auto_qc: autoQc });
-    state.activeRun = res.run;
-    startPollingRun(res.run.id);
-    toast("Started rendering pending & flagged chapters.");
-  }));
-
-  $("btn-render-all").addEventListener("click", guard(async () => {
-    if (!state.project) return;
-    await flushDirty();
-    const par = Number($("render-parallel-select")?.value || state.project.serving?.parallel_scenes || 1);
-    const autoQc = $("render-auto-qc") ? Boolean($("render-auto-qc").checked) : true;
-    const res = await api.post(projectUrl("/project/render"), { parallel_scenes: par, auto_qc: autoQc });
-    state.activeRun = res.run;
-    startPollingRun(res.run.id);
-    const sessLbl = isAmphionBackend() ? "AmphionLive" : "vLLM-Omni";
-    toast(par > 1 ? `Started ${par}× parallel ${sessLbl} batch render (${par * 2} duplex sessions).` : `Started sequential batch dual-stem ${engineDisplayName()} render.`);
-  }));
+    const parallel = Number($("render-parallel-select")?.value || state.project.serving?.parallel_scenes || 1);
+    if (!await startProjectRun("/project/render", {
+      parallel_scenes: parallel,
+      only_pending: onlyPending,
+      auto_qc: $("render-auto-qc")?.checked ?? true,
+    })) return;
+    toast(onlyPending ? "Rendering pending and flagged chapters." : `Rendering all chapters with ${engineDisplayName()} (${parallel} at a time).`);
+  });
+  $("btn-render-pending")?.addEventListener("click", renderChapters(true));
+  $("btn-render-all").addEventListener("click", renderChapters(false));
 
   $("btn-render-one").addEventListener("click", guard(async () => {
     const sc = activeScene();
     if (!state.project || !sc) return;
     stopTakePreview();
-    await flushDirty();
     const autoQc = $("render-auto-qc") ? Boolean($("render-auto-qc").checked) : true;
     const takes = Math.max(1, Math.min(4, Math.round(Number($("retry-takes")?.value || state.retryTakes || 1))));
     state.retryTakes = takes;
-    const res = await api.post(projectUrl("/project/render"), {
+    if (!await startProjectRun("/project/render", {
       scene_id: sc.scene_id,
       language: $("retry-scene-language")?.value ?? (sc.language || ""),
       target_duration_s: Math.max(20, Math.min(300, Math.round(Number($("retry-duration-s").value || sc.target_duration_s || 60)))),
@@ -4262,9 +4301,7 @@
       director_tweak: $("retry-tweak").value.trim(),
       auto_qc: autoQc,
       takes,
-    });
-    state.activeRun = res.run;
-    startPollingRun(res.run.id);
+    })) return;
     const durS = $("retry-duration-s").value || 60;
     const isVllm = (state.project.serving?.backend || "haru_vllm") === "haru_vllm";
     if (takes > 1) {
@@ -4334,9 +4371,7 @@
 
   const runAlignMissing = guard(async () => {
     if (!state.project) return;
-    const res = await api.post(projectUrl("/project/align"), { engine: $("asr-engine").value, only_missing: true });
-    state.activeRun = res.run;
-    startPollingRun(res.run.id);
+    if (!await startProjectRun("/project/align", { engine: $("asr-engine").value, only_missing: true })) return;
     toast("Aligning unaligned or regenerated chapters…");
   });
   $("btn-align-missing")?.addEventListener("click", runAlignMissing);
@@ -4345,20 +4380,16 @@
   $("btn-align-one")?.addEventListener("click", guard(async () => {
     const sc = activeScene();
     if (!state.project || !sc) return;
-    const res = await api.post(projectUrl("/project/align"), {
+    if (!await startProjectRun("/project/align", {
       engine: $("asr-engine").value,
       scene_id: sc.scene_id,
-    });
-    state.activeRun = res.run;
-    startPollingRun(res.run.id);
+    })) return;
     toast(`Aligning isolated stems for ${sc.scene_id}…`);
   }));
 
   $("btn-align-all").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(projectUrl("/project/align"), { engine: $("asr-engine").value });
-    state.activeRun = res.run;
-    startPollingRun(res.run.id);
+    if (!await startProjectRun("/project/align", { engine: $("asr-engine").value })) return;
     toast("Evicting Haru & aligning isolated Host A / Host B stems…");
   }));
 
@@ -4389,11 +4420,9 @@
     if (!state.project) return;
     stopRefinePreview();
     state.refineProposals = {};
-    const res = await api.post(projectUrl("/project/refine/auto_all"), {
+    if (!await startProjectRun("/project/refine/auto_all", {
       writer: currentWriterPayload(),
-    });
-    state.activeRun = res.run;
-    startPollingRun(res.run.id);
+    })) return;
     toast("Running AI Auto-Cut across aligned chapters (raw takes archived automatically)…");
   }));
 
@@ -4504,9 +4533,7 @@
     if (!state.project || !sc || !cue) return;
     applyCueEditorTo(cue, sc);
     await persistProject();
-    const res = await api.post(projectUrl("/project/sfx/render"), { scene_id: sc.scene_id, cue_id: cue.cue_id });
-    state.activeRun = res.run;
-    startPollingRun(res.run.id);
+    if (!await startProjectRun("/project/sfx/render", { scene_id: sc.scene_id, cue_id: cue.cue_id })) return;
     toast(`Synthesizing ${sc.scene_id}/${cue.cue_id}…`);
   }));
 
@@ -4537,17 +4564,13 @@
 
   $("btn-render-sfx-missing")?.addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(projectUrl("/project/sfx/render"), { only_missing: true });
-    state.activeRun = res.run;
-    startPollingRun(res.run.id);
+    if (!await startProjectRun("/project/sfx/render", { only_missing: true })) return;
     toast("Synthesizing missing Track 3 SFX cues…");
   }));
 
   $("btn-render-sfx-all").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(projectUrl("/project/sfx/render"), {});
-    state.activeRun = res.run;
-    startPollingRun(res.run.id);
+    if (!await startProjectRun("/project/sfx/render", {})) return;
     toast("Synthesizing Track 3 SFX cues…");
   }));
 
@@ -4603,14 +4626,21 @@
       }
       mixer.applyBusRouting();
     });
-    if (k === "music") {
-      $(`bus-vol-${k}`).addEventListener("change", guard(async () => {
-        if (!state.project) return;
-        const dbVal = linearToDb(mixer.vol.music);
-        state.project.music_bus = { ...(state.project.music_bus || {}), gain_db: dbVal };
-        await persistProject({ music_bus: state.project.music_bus });
-      }));
-    }
+    const saveBus = guard(async () => {
+      if (!state.project) return;
+      const gain = linearToDb(mixer.vol[k]);
+      const pan = mixer.pan[k];
+      if (k === "a" || k === "b") {
+        Object.assign(state.project.speakers[`host_${k}`], { pan, volume_db: gain });
+        await persistProject({ speakers: state.project.speakers });
+      } else {
+        const key = `${k}_bus`;
+        Object.assign(state.project[key], { pan, gain_db: gain });
+        await persistProject({ [key]: state.project[key] });
+      }
+    });
+    $(`bus-vol-${k}`).addEventListener("change", saveBus);
+    $(`bus-pan-${k}`).addEventListener("change", saveBus);
     $(`bus-pan-${k}`).addEventListener("input", (e) => {
       mixer.pan[k] = Number(e.target.value);
       $(`bus-pan-label-${k}`).textContent = fmtPan(mixer.pan[k]);
@@ -4670,22 +4700,19 @@
 
   $("btn-music-generate")?.addEventListener("click", guard(async () => {
     if (!state.project) return;
-    if (state.dirty) await persistProject();
     const model = $("music-gen-model")?.value || "music";
     const duration_s = Number($("music-gen-duration")?.value || 35);
     const notes = $("music-gen-notes")?.value || "";
     const save_to_library = Boolean($("music-gen-save-lib")?.checked);
     const save_name = $("music-gen-save-name")?.value || "";
-    const res = await api.post(projectUrl("/project/music/generate"), {
+    if (!await startProjectRun("/project/music/generate", {
       model,
       duration_s,
       notes,
       save_to_library,
       save_name,
       writer: currentWriterPayload(),
-    });
-    state.activeRun = res.run;
-    startPollingRun(res.run.id);
+    })) return;
     toast(`Generating Track 4 background music with ${musicModelLabel(model)}…`);
   }));
 
@@ -4782,6 +4809,14 @@
     if (!Number.isFinite(n) || n <= 0.01) return -24.0;
     return Math.max(-24.0, Math.min(6.0, Number((20 * Math.log10(n)).toFixed(1))));
   };
+
+  $("btn-download-bundle").addEventListener("click", guard(async (event) => {
+    if (!state.dirty && !pendingSave) return;
+    event.preventDefault();
+    const link = event.currentTarget;
+    await flushDirty();
+    if (link.hasAttribute("href")) link.click();
+  }));
 
   $("btn-build-mix").addEventListener("click", guard(async () => {
     if (!state.project) return;

@@ -40,6 +40,7 @@ from .schema import (
     PodcastStore,
     SAMPLE_RATE_NATIVE,
     archive_current_scene_take,
+    reset_take_analysis,
     clamp,
     next_scene_id,
     normalize_language_code,
@@ -2153,11 +2154,8 @@ def save_live_take_to_project(
                 "host_a": a_text[:4000],
                 "host_b": b_text[:4000],
             }
-            target["needs_retake"] = False
             target["take_pinned"] = False
-            target["words"] = []
-            target["aligned_stems_sig"] = ""
-            target.pop("decision", None)
+            reset_take_analysis(target)
             saved_scene_id = req_scene_id
             saved_mode = "take"
             return

@@ -98,7 +98,7 @@ function editor() {
     },
   });
   vm.runInContext(source.replace("  init();", `
-    globalThis.editor = {state, startPollingRun};
+    globalThis.editor = {state, startPollingRun, persistProject};
     showRunProgress = () => {};
     renderAll = () => {
       const cue = activeScene()?.sfx_cues?.[0];
@@ -108,7 +108,7 @@ function editor() {
   const { state, startPollingRun } = context.editor;
   state.project = structuredClone(server);
   state.savedProject = structuredClone(server);
-  return { state, server, api, element, startPollingRun, tick: () => tick(), finish() { run = { ...run, active: false }; } };
+  return { state, server, api, element, startPollingRun, persistProject: context.editor.persistProject, tick: () => tick(), finish() { run = { ...run, active: false }; } };
 }
 
 test("mix saves pending edits first and retains changes made during the build", async () => {
@@ -502,7 +502,8 @@ test("Live Studio auto-updates to the selected scene and saves recordings as a t
   live.render();
   assert.equal(element("btn-live-save").disabled, false);
   assert.equal(element("btn-live-save").textContent, "Save Take → sc_02");
-  await element("btn-live-save")._on_click();
+  await Promise.all([element("btn-live-save")._on_click(), element("btn-live-save")._on_click()]);
+  assert.equal(posts.length, 1);
   assert.equal(posts.length, 1);
   assert.equal(posts[0].path, "/live/save?id=ep_live");
   assert.equal(posts[0].body.session_id, "sess_abc");
@@ -607,4 +608,89 @@ test("switching serving backend to amphion_live updates defaults and persists cl
   assert.equal(server.serving.backend, "amphion_live");
   assert.equal(server.serving.model_path, "AmphionLive/AmphionLive-1.0-4B");
   assert.equal(server.serving.max_model_len, 32768);
+});
+
+test("slow run polls never overlap and retry a failed project refresh", async () => {
+  const p = editor();
+  let release;
+  let polls = 0, reads = 0;
+  p.api.request = async (_, path) => {
+    if (path.startsWith("/runs/")) {
+      if (++polls === 1) await new Promise(resolve => { release = resolve; });
+      return { run: { id: "render", active: true, revision: 2 } };
+    }
+    if (++reads === 1) throw new Error("temporary failure");
+    return { project: { ...p.server, title: "Refreshed" } };
+  };
+  p.startPollingRun("render");
+  const first = p.tick();
+  await p.tick();
+  assert.equal(polls, 1);
+  release();
+  await first;
+  await p.tick();
+  assert.equal(p.state.project.title, "Refreshed");
+  assert.equal(reads, 2);
+});
+
+test("queued saves commit edits in order even when the first response is slow", async () => {
+  const p = editor();
+  const writes = [];
+  let release;
+  p.api.request = async (method, path, body) => {
+    assert.equal(method, "PATCH");
+    const snapshot = structuredClone(body);
+    writes.push(snapshot.title);
+    if (writes.length === 1) await new Promise(resolve => { release = resolve; });
+    return { project: { ...p.server, ...snapshot } };
+  };
+  p.state.project.title = "First";
+  const first = p.persistProject();
+  p.state.project.title = "Second";
+  const second = p.persistProject();
+  assert.deepEqual(writes, ["First"]);
+  release();
+  await Promise.all([first, second]);
+  assert.deepEqual(writes, ["First", "Second"]);
+  assert.equal(p.state.project.title, "Second");
+  assert.equal(p.state.dirty, false);
+});
+
+test("a render launch response cannot start polling on a different episode", async () => {
+  const p = editor();
+  p.api.post = async (path, body) => {
+    assert.match(path, /project\/render/);
+    assert.equal(body.only_pending, true);
+    p.state.project = { project_id: "other" };
+    return { run: { id: "old", active: true } };
+  };
+  await p.element("btn-render-pending").click();
+  assert.equal(p.state.project.project_id, "other");
+  assert.equal(p.state.pollTimer, null);
+});
+
+test("transcript follows overlapping voices and backward seeks", () => {
+  const window = {};
+  vm.runInNewContext(readFileSync(new URL("../h3_ui/podcast/page/mixer.js", import.meta.url), "utf8"), { window });
+  const buttons = [];
+  const nodes = {
+    "mix-clock": {}, "mix-transcript-body": { hidden: false },
+    "live-transcript-box": { replaceChildren() {} },
+  };
+  const timeline = { scenes: [{ scene_id: "s", start_ms: 0, end_ms: 2000 }], words: [
+    { scene_id: "s", speaker: "host_a", word: "hello", global_start_ms: 100, global_end_ms: 500 },
+    { scene_id: "s", speaker: "host_b", word: "hi", global_start_ms: 400, global_end_ms: 800 },
+  ] };
+  const mixer = window.H3PodcastMixer.createMixer({
+    $: id => nodes[id], fmtTime: String, getState: () => ({ timeline }),
+    h(tag) {
+      const el = { active: false, classList: { add() { el.active = true; }, remove() { el.active = false; } } };
+      if (tag === "button") buttons.push(el);
+      return el;
+    },
+  });
+  for (const [sec, expected] of [[0.45, [true, true]], [0.7, [false, true]], [0.2, [true, false]], [0, [false, false]]]) {
+    mixer.updateKaraokeAt(sec);
+    assert.deepEqual(buttons.map(b => b.active), expected);
+  }
 });

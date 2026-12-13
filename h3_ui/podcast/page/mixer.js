@@ -36,7 +36,7 @@ window.H3PodcastMixer = (() => {
       _lastResyncAt: 0,
       _wordsSource: null,
       _wordsByRole: { host_a: [], host_b: [] },
-      _lastActiveWord: { host_a: -2, host_b: -2 },
+      _lastActiveWord: { host_a: null, host_b: null },
       _renderedSceneId: "",
       _renderedWordsSource: null,
       _activeSceneId: "",
@@ -196,7 +196,7 @@ window.H3PodcastMixer = (() => {
         mixer.hasTrack[k] = false;
       }
       mixer._wordsSource = null;
-      mixer._lastActiveWord = { host_a: -2, host_b: -2 };
+      mixer._lastActiveWord = { host_a: null, host_b: null };
       mixer._renderedSceneId = "";
       mixer._renderedWordsSource = null;
       mixer._activeSceneId = "";
@@ -354,7 +354,7 @@ window.H3PodcastMixer = (() => {
           host_a: words.filter((w) => w.speaker === "host_a"),
           host_b: words.filter((w) => w.speaker === "host_b"),
         };
-        mixer._lastActiveWord = { host_a: -2, host_b: -2 };
+        mixer._lastActiveWord = { host_a: null, host_b: null };
       }
       return mixer._wordsByRole;
     }
@@ -400,6 +400,8 @@ window.H3PodcastMixer = (() => {
       mixer._renderedWordsSource = words;
       _syncChapterHighlights(targetId);
       const sceneWords = targetId ? words.filter((w) => w.scene_id === targetId) : words;
+      mixer._txActive = new Set();
+      mixer._txCursor = 0;
       if (!sceneWords.length) {
         mixer._txWordNodes = [];
         txBox.replaceChildren(h("span", {
@@ -436,7 +438,7 @@ window.H3PodcastMixer = (() => {
             onclick: () => startAt(w.global_start_ms / 1000),
             text: w.word,
           });
-          wordNodes.push(btn);
+          wordNodes.push({ btn, start: w.global_start_ms, end: w.global_end_ms });
           return btn;
         });
         return h("div", { class: `tx-turn ${isA ? "is-a" : "is-b"}` },
@@ -467,9 +469,21 @@ window.H3PodcastMixer = (() => {
       const byRole = _wordsByRole();
       for (const [role, elId] of [["host_a", "k-text-a"], ["host_b", "k-text-b"]]) {
         const spkWords = byRole[role];
-        const activeIdx = spkWords.findIndex((w) => ms >= w.global_start_ms && ms <= w.global_end_ms + 300);
+        // Locate the latest word directly, including after a backwards seek.
+        let lo = 0, hi = spkWords.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (spkWords[mid].global_start_ms <= ms) lo = mid + 1;
+          else hi = mid;
+        }
+        const activeIdx = lo - 1;
         const el = $(elId);
-        if (!el || activeIdx < 0) continue;
+        if (!el) continue;
+        if (activeIdx < 0 || ms > spkWords[activeIdx].global_end_ms + 300) {
+          if (mixer._lastActiveWord[role] !== null) el.replaceChildren();
+          mixer._lastActiveWord[role] = null;
+          continue;
+        }
         // Skip DOM rebuild when the exact same word highlight is still active.
         const nowWord = spkWords[activeIdx];
         const isExact = ms >= nowWord.global_start_ms && ms <= nowWord.global_end_ms;
@@ -486,12 +500,20 @@ window.H3PodcastMixer = (() => {
       const txBody = $("mix-transcript-body");
       const txNodes = mixer._txWordNodes || [];
       if (txBody && !txBody.hidden && txNodes.length) {
-        for (const node of txNodes) {
-          const s0 = Number(node.dataset.startMs);
-          const s1 = Number(node.dataset.endMs);
-          const active = ms >= s0 && ms <= s1;
-          if (node.classList.contains("is-active-word") !== active) {
-            node.classList.toggle("is-active-word", active);
+        // Visit only newly reached words and overlapping active words on each frame.
+        const active = mixer._txActive;
+        if (mixer._txCursor && txNodes[mixer._txCursor - 1].start > ms) mixer._txCursor = 0;
+        for (const word of active) {
+          if (ms < word.start || ms > word.end) {
+            word.btn.classList.remove("is-active-word");
+            active.delete(word);
+          }
+        }
+        while (mixer._txCursor < txNodes.length && txNodes[mixer._txCursor].start <= ms) {
+          const word = txNodes[mixer._txCursor++];
+          if (word.end >= ms) {
+            word.btn.classList.add("is-active-word");
+            active.add(word);
           }
         }
       }
@@ -545,12 +567,8 @@ window.H3PodcastMixer = (() => {
         toast(`Audio playback blocked: ${err?.message || err}`, true);
         return;
       }
-      if (gen !== mixer._playGen) {
-        for (const k of BUS_KEYS) {
-          try { mixer.elements[k]?.pause(); } catch { /* noop */ }
-        }
-        return;
-      }
+      // stop() already paused the old attempt. A newer seek owns these elements now.
+      if (gen !== mixer._playGen) return;
 
       mixer.playing = true;
       mixer.buffering = false;

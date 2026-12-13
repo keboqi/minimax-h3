@@ -46,11 +46,9 @@ from h3_gpu import (
     normalize_haru_context_tokens,
 )
 from h3_requirements import (
-    TORCH_INDEX,
     VLLM_OMNI_PYTHON,
     VLLM_OMNI_READY_MARKER,
     VLLM_OMNI_REF as _DEFAULT_VLLM_OMNI_REF,
-    VLLM_OMNI_REPO,
     VLLM_OMNI_SMOKE,
     VLLM_OMNI_VERSION,
     vllm_omni_fingerprint,
@@ -60,7 +58,6 @@ from h3_requirements import (
 
 from . import amphion_serving
 from .schema import (
-    AMPHION_BEAT_MODES,
     AMPHION_DEFAULT_BEAT_MODE,
     DEFAULT_GUIDANCE_SCALE,
     DEFAULT_PARALLEL_SCENES,
@@ -77,6 +74,7 @@ from .schema import (
     SCENE_DURATION_RANGE_S,
     SERVING_BACKENDS,
     archive_current_scene_take,
+    reset_take_analysis,
     clamp,
     default_beat_mode_for_backend,
     default_model_for_backend,
@@ -2915,9 +2913,7 @@ def render_dual_stem_scene(
     scene["director_tweak"] = eff_tweak
     scene["render_transcript"] = captured_tx
     scene["take_pinned"] = False
-    # Invalidate stale alignment from any prior take of this chapter.
-    scene["words"] = []
-    scene["aligned_stems_sig"] = ""
+    reset_take_analysis(scene)
     if decision_verdict is not None:
         scene["decision"] = decision_verdict
     needs_retake = bool(decision_verdict is not None and not decision_verdict.get("pass", True))

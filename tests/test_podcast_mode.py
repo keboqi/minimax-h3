@@ -64,6 +64,35 @@ class PodcastCoreTests(unittest.TestCase):
         self._env_patch.stop()
         self._tmp.cleanup()
 
+    def test_project_copy_preserves_sources_and_skips_derived_downloads(self) -> None:
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        project = store.create(example=True)
+        pid = project["project_id"]
+        folder = store.project_dir(pid)
+        for rel in ("scenes/sc_01/host_a.wav", "export/track_1_host_a.wav",
+                    "export/old_production_bundle.zip", ".mp3_cache/preview.mp3"):
+            path = folder / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"source")
+        copied = store.project_dir(store.duplicate(pid)["project_id"])
+        self.assertTrue((copied / "scenes/sc_01/host_a.wav").is_file())
+        self.assertTrue((copied / "export/track_1_host_a.wav").is_file())
+        self.assertFalse((copied / ".mp3_cache").exists())
+        self.assertFalse((copied / "export/old_production_bundle.zip").exists())
+        with mock.patch.object(schema, "compute_timeline", side_effect=AssertionError("unnecessary timeline")):
+            self.assertEqual(len(store.list_projects()), 2)
+
+    def test_duplicate_history_keeps_newest_metadata_and_any_pin(self) -> None:
+        scene = schema.normalize_scene({"scene_id": "sc_01", "take_history": [
+            {"take_id": "tk_01", "label": "Newest"},
+            {"take_id": "tk_02"},
+            {"take_id": "tk_01", "label": "Older", "pinned": True},
+        ]}, 0)
+        history = scene["take_history"]
+        self.assertEqual([tk["take_id"] for tk in history], ["tk_01", "tk_02"])
+        self.assertTrue(history[0]["pinned"])
+        self.assertEqual(history[0]["label"], "Newest")
+
     def test_replacing_script_invalidates_scene_audio_and_exports(self) -> None:
         store = schema.PodcastStore.for_runtime(self.runtime)
         project = store.create(example=True)
@@ -598,7 +627,8 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertIn("Dialogue: 0,", ass_text)
         self.assertIn("Dialogue: 1,", ass_text)
 
-        bundle = post.build_export_bundle_zip(proj, pdir)
+        with mock.patch.object(post, "_build_mix", side_effect=AssertionError("redundant remix")):
+            bundle = post.build_export_bundle_zip(proj, pdir)
         with zipfile.ZipFile(bundle, "r") as zf:
             names = set(zf.namelist())
         for expected in (
@@ -616,6 +646,18 @@ class PodcastCoreTests(unittest.TestCase):
             "podcast_project.json",
         ):
             self.assertIn(expected, names)
+
+        proj["speakers"]["host_a"]["pan"] = 0.77
+        outputs = post.current_mix(proj, pdir)
+        self.assertNotIn(post.MASTER, outputs)
+        self.assertIn("track_1_host_a", outputs)
+        post.build_export_bundle_zip(proj, pdir)
+        self.assertIn(post.MASTER, post.current_mix(proj, pdir))
+        proj["export_sample_rate"] = 48000
+        self.assertFalse(post.current_mix(proj, pdir))
+        proj["export_sample_rate"] = 32000
+        Path(mix_info["track_2_host_b"]).unlink()
+        self.assertFalse(post.current_mix(proj, pdir))
 
 
 class PodcastFastApiTests(unittest.TestCase):
@@ -5180,6 +5222,7 @@ class PodcastRoadmapTests(unittest.TestCase):
             t["duration_samples"] = len(old_a)
             t["words"] = [{"id": "w1", "speaker": "host_a", "word": "old", "start_ms": 0, "end_ms": 200}]
             t["aligned_stems_sig"] = "stale_sig"
+            t["last_refine"] = {"applied_at": "previous"}
             t["decision"] = {"status": "done", "score": 60, "pass": False}
             t["needs_retake"] = True
 
@@ -5211,6 +5254,7 @@ class PodcastRoadmapTests(unittest.TestCase):
         # Must NOT append a duplicate chapter when saving to an existing scene.
         self.assertEqual(len(updated["scenes"]), len(proj["scenes"]))
         sc2_after = updated["scenes"][1]
+        self.assertNotIn("last_refine", sc2_after)
         self.assertEqual(len(sc2_after["take_history"]), 1)
         self.assertEqual(sc2_after["take_history"][0]["take_id"], saved["archived_take_id"])
         self.assertEqual(sc2_after["take_history"][0]["duration_samples"], len(old_a))

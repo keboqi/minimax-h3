@@ -41,6 +41,14 @@ from .speakers import _highpass_speech, equal_power_gains, load_mono_24k, resolv
 MP3_CACHE_DIR = ".mp3_cache"
 MP3_MONO_BITRATE = "128k"
 MP3_STEREO_BITRATE = "192k"
+MASTER = "podcast_master_stereo"
+MIX_TRACKS = {
+    "track_1_host_a": MP3_MONO_BITRATE,
+    "track_2_host_b": MP3_MONO_BITRATE,
+    "track_3_sfx": MP3_STEREO_BITRATE,
+    "track_4_music": MP3_STEREO_BITRATE,
+    MASTER: MP3_STEREO_BITRATE,
+}
 
 _CJK_TOKEN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 _FALLBACK_WORD_RE = re.compile(
@@ -765,12 +773,38 @@ def _build_episode_music_track_24k(
     return np.clip(bed, -0.98, 0.98).astype(np.float32)
 
 
-def mix_is_current(project: dict[str, Any], project_dir: Path) -> bool:
+def _master_levels(project: dict[str, Any]) -> list:
+    speakers = project["speakers"]
+    return [
+        [bus.get("pan"), bus.get("volume_db" if idx < 2 else "gain_db")]
+        for idx, bus in enumerate((speakers["host_a"], speakers["host_b"],
+                                   project.get("sfx_bus") or {}, project.get("music_bus") or {}))
+    ]
+
+
+def _mix_outputs(folder: Path) -> dict[str, str]:
+    return {name: file_signature(folder / f"{name}.wav") for name in MIX_TRACKS}
+
+
+def current_mix(project: dict[str, Any], project_dir: Path) -> dict[str, str]:
+    """Return verified output signatures. Fader edits only invalidate the master."""
+    folder = project_dir / "export"
     try:
-        recorded = json.loads((project_dir / "export" / "mix_sources.json").read_text(encoding="utf-8"))
+        recorded = json.loads((folder / "mix_sources.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
-    return recorded == mix_sources(project, project_dir)
+        return {}
+    if not isinstance(recorded, dict) or recorded.get("sources") != mix_sources(project, project_dir):
+        return {}
+    outputs = _mix_outputs(folder)
+    if recorded.get("outputs") != outputs:
+        return {}
+    if recorded.get("levels") != _master_levels(project):
+        outputs.pop(MASTER)
+    return {name: sig for name, sig in outputs.items() if sig}
+
+
+def mix_is_current(project: dict[str, Any], project_dir: Path) -> bool:
+    return bool(current_mix(project, project_dir))
 
 
 def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -> dict[str, Any]:
@@ -826,6 +860,7 @@ def _build_mix(project: dict[str, Any], project_dir: Path, marker: Path) -> dict
     full_a_24 = np.concatenate(chunks_a)
     full_b_24 = np.concatenate(chunks_b)
     full_sfx_24 = np.concatenate(chunks_sfx, axis=0)
+    del chunks_a, chunks_b, chunks_sfx
     full_music_24 = _build_episode_music_track_24k(project, project_dir, full_a_24, full_b_24)
 
     # Resample all tracks identically from 24 kHz native -> export_sr (32 kHz or 48 kHz).
@@ -838,6 +873,8 @@ def _build_mix(project: dict[str, Any], project_dir: Path, marker: Path) -> dict
         else None
     )
 
+    native_samples = len(full_a_24)
+    del full_a_24, full_b_24, full_sfx_24, full_music_24
     lengths = [len(track_a), len(track_b), len(track_sfx)]
     if track_music is not None:
         lengths.append(len(track_music))
@@ -882,11 +919,15 @@ def _build_mix(project: dict[str, Any], project_dir: Path, marker: Path) -> dict
     out_master = pcm.write_wav(mastered, export_sr, export_dir / "podcast_master_stereo.wav")
     if mix_sources(project, project_dir) != sources:
         raise H3Error("Episode audio changed during mixdown. Rebuild the mix.")
-    atomic_write_json(marker, sources)
+    atomic_write_json(marker, {
+        "sources": sources,
+        "outputs": _mix_outputs(export_dir),
+        "levels": _master_levels(project),
+    })
 
     result_payload: dict[str, Any] = {
         "export_sample_rate": export_sr,
-        "duration_samples_native": int(len(full_a_24)),
+        "duration_samples_native": native_samples,
         "duration_samples_export": int(common_len),
         "duration_seconds": round(common_len / float(export_sr), 3),
         "track_1_host_a": str(out_t1),
@@ -1087,9 +1128,16 @@ def build_export_bundle_zip(project: dict[str, Any], project_dir: Path) -> Path:
     export_dir = project_dir / "export"
     export_dir.mkdir(parents=True, exist_ok=True)
 
-    # A production bundle must contain a master built from the current chapters.
-    build_episode_stems_and_master(project, project_dir)
+    marker = export_dir / "mix_sources.json"
+    with path_lock(marker):
+        if MASTER not in current_mix(project, project_dir) or any(
+            not sc.get("duration_samples") for sc in project["scenes"]
+        ):
+            _build_mix(project, project_dir, marker)
+        return _write_bundle(project, project_dir, export_dir)
 
+
+def _write_bundle(project: dict[str, Any], project_dir: Path, export_dir: Path) -> Path:
     tl = compute_timeline(project, project_dir)
     ass_text = format_overlap_ass(project, project_dir, timeline=tl)
     srt_text = format_podcast_srt(project, project_dir, timeline=tl)
@@ -1108,13 +1156,8 @@ def build_export_bundle_zip(project: dict[str, Any], project_dir: Path) -> Path:
         ) as handle:
             tmp_zip = Path(handle.name)
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for fname in (
-                "track_1_host_a.wav",
-                "track_2_host_b.wav",
-                "track_3_sfx.wav",
-                "track_4_music.wav",
-                "podcast_master_stereo.wav",
-            ):
+            for name in MIX_TRACKS:
+                fname = f"{name}.wav"
                 fpath = export_dir / fname
                 if fpath.is_file():
                     zf.write(fpath, arcname=fname)
@@ -1142,6 +1185,8 @@ def build_export_bundle_zip(project: dict[str, Any], project_dir: Path) -> Path:
             zf.writestr("episode.vtt", vtt_text)
             zf.writestr("words_aligned.json", words_json)
             zf.writestr("podcast_project.json", project_json)
+        if MASTER not in current_mix(project, project_dir):
+            raise H3Error("Episode audio changed during export. Retry the download.")
         tmp_zip.replace(zip_path)
     except Exception:
         if tmp_zip is not None:
