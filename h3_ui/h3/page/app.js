@@ -306,9 +306,47 @@
     });
     return node;
   };
-  const thumb = (item, label) => item?.kind === "Picture"
-    ? h("img", {class: "thumb", src: item.url, alt: label})
-    : h("span", {class: "thumb", "aria-hidden": "true", text: item?.kind || label});
+  const openMediaPreview = (item, label) => {
+    const dialog = $("media-preview");
+    if (!dialog || !item?.url) return;
+    if (!dialog.dataset.wired) {
+      dialog.dataset.wired = "1";
+      dialog.addEventListener("click", (event) => {
+        if (event.target === dialog) dialog.close();
+      });
+      dialog.addEventListener("close", () => {
+        const vid = dialog.querySelector("video");
+        if (vid) { vid.pause(); vid.removeAttribute("src"); vid.load(); }
+        dialog.replaceChildren();
+      });
+    }
+    const mediaNode = item.kind === "Video"
+      ? h("video", {src: item.url, controls: true, autoplay: true, loop: true, playsInline: true, "aria-label": label})
+      : h("img", {src: item.url, alt: label});
+    dialog.replaceChildren(
+      h("div", {class: "row between"},
+        h("div", {class: "row tightrow"},
+          h("strong", {text: label}),
+          item.detail ? h("span", {class: "small muted", text: item.detail}) : null),
+        h("button", {type: "button", class: "btn compact", text: "Close", onclick: () => dialog.close()})),
+      h("div", {class: "media-preview-stage"}, mediaNode)
+    );
+    dialog.showModal();
+  };
+  const thumb = (item, label) => {
+    if (item?.kind === "Picture") {
+      return h("button", {type: "button", class: "thumb thumb-btn", title: `Preview ${label}`, onclick: () => openMediaPreview(item, label)},
+        h("img", {src: item.url, alt: label}));
+    }
+    if (item?.kind === "Video") {
+      const video = h("video", {src: `${item.url}#t=0.1`, muted: true, playsInline: true, preload: "metadata", "aria-hidden": "true"});
+      video.muted = true;
+      return h("button", {type: "button", class: "thumb thumb-btn", title: `Preview ${label}`, onclick: () => openMediaPreview(item, label)},
+        video,
+        h("span", {class: "thumb-play", "aria-hidden": "true", text: "▶"}));
+    }
+    return h("span", {class: "thumb", "aria-hidden": "true", text: item?.kind || label});
+  };
   const nextSlot = (prefix, limit) => {
     for (let index = 1; index <= limit; index += 1) if (!app.s.media[`${prefix}_${index}`]) return `${prefix}_${index}`;
     return null;
