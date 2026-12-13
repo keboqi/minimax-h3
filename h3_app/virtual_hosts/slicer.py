@@ -384,9 +384,20 @@ def slice_and_pack_bcpuppet(
     mouth_m = parts["mouth"]
 
     # Head & anchor geometry (filter stray single-pixel noise so anchors stay tight & accurate!)
-    # Exclude black outlines (`lashes_m`) from the face connected component so black coat/collar/hair
-    # outlines drawn in a partmap can never bridge `face_core_m` down into the torso and ruin `neck_y`.
-    face_core_m = _largest_component(face_skin_m | sclera_m | iris_m | mouth_m)
+    # Exclude black outlines (`lashes_m`) so black coat/collar/hair outlines never bridge into the torso,
+    # while bridging across thin glasses frames that can split the forehead, eyes, and cheeks into
+    # separate yellow/white/cyan islands.
+    face_parts = face_skin_m | sclera_m | iris_m | mouth_m
+    bridge_size = max(19, (cw // 36) | 1)
+    face_bridge = _largest_component(_dilate_mask(face_parts, size=bridge_size))
+    face_core_m = face_parts & face_bridge
+    seed_box = _bbox_of(face_core_m, pad=0)
+    if seed_box:
+        sx, sy, sw, sh = seed_box
+        yy_s = np.arange(ch)[:, None]
+        xx_s = np.arange(cw)[None, :]
+        in_face_box = (xx_s >= sx) & (xx_s < sx + sw) & (yy_s >= sy) & (yy_s < sy + sh)
+        face_core_m = face_core_m | (parts["clothes"] & in_face_box & (yy_s < int(sy + sh * 0.78)))
     try:
         from scipy import ndimage
 

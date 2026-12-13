@@ -1846,5 +1846,43 @@ def test_chroma_key_preserves_dark_green_coat_touching_bottom_edge():
     assert (alpha[150:, 50:130] > 200).all()
 
 
+def test_slicer_handles_glasses_encircling_eyes_in_partmap(tmp_path: Path):
+    """Grey glasses frames encircling both eyes and touching the ears must not isolate eyes from face_core_m."""
+    from PIL import Image, ImageDraw
+    from h3_app.virtual_hosts.slicer import slice_and_pack_bcpuppet
+    from h3_app.virtual_hosts.store import validate_bcpuppet_bytes
+
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    # Draw grey (#808080 = clothes) glasses rims around both eyes (at x=104, y=132 and x=152, y=132)
+    # plus bridge and temple arms reaching all the way outside the face edges.
+    with Image.open(paths["partmap"]) as pm_im:
+        pm = pm_im.convert("RGB")
+        draw = ImageDraw.Draw(pm)
+        draw.rectangle([86, 118, 122, 146], outline=(128, 128, 128), width=4)
+        draw.rectangle([134, 118, 170, 146], outline=(128, 128, 128), width=4)
+        draw.line([(122, 130), (134, 130)], fill=(128, 128, 128), width=4)
+        draw.line([(60, 130), (86, 130)], fill=(128, 128, 128), width=4)
+        draw.line([(170, 130), (196, 130)], fill=(128, 128, 128), width=4)
+        pm.save(paths["partmap"], "PNG")
+
+    puppet_bytes, _thumb = slice_and_pack_bcpuppet(
+        name="Glasses Host",
+        style="anime",
+        base_path=paths["base"],
+        partmap_path=paths["partmap"],
+        bald_path=paths["bald"],
+        lids_path=paths["lids"],
+        mouth_paths={"open": paths["mouth_open"]},
+        expression_paths={"smile": paths["smile"]},
+    )
+    model = validate_bcpuppet_bytes(puppet_bytes)
+    layers = {layer["id"]: layer for layer in model["layers"]}
+    for lid in ("eye_L", "eye_R", "iris_L", "iris_R", "eye_L_closed", "eye_R_closed"):
+        assert lid in layers
+    warnings = (model.get("quality") or {}).get("warnings") or []
+    assert not any("eye" in w.lower() or "blink" in w.lower() for w in warnings), warnings
+
+
+
 
 
