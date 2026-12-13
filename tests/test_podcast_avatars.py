@@ -116,6 +116,26 @@ def test_avatar_store_catalog_and_custom_bcpuppet_roundtrip(tmp_path: Path):
     assert all(p["id"] != entry["id"] for p in store.list_presets())
 
 
+def test_legacy_migration_does_not_restore_deleted_hosts(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("H3_WORKSPACE_DIR", str(tmp_path))
+    legacy = podcast_avatars.PodcastAvatarStore(tmp_path / "podcast_projects" / "_avatars")
+    entry = legacy.import_custom_bcpuppet("host.bcpuppet", _make_sample_bcpuppet())
+    store = podcast_avatars.VirtualHostStore.for_runtime()
+    assert store.delete_custom_avatar(entry["id"])
+    assert podcast_avatars.VirtualHostStore.for_runtime().list_custom_avatars() == []
+    assert legacy.get_custom_avatar(entry["id"]) is not None
+
+
+def test_custom_catalog_uses_last_valid_record_per_package(tmp_path: Path):
+    store = podcast_avatars.PodcastAvatarStore(tmp_path)
+    entry = store.import_custom_bcpuppet("host.bcpuppet", _make_sample_bcpuppet())
+    store._save_custom_index([entry, None, {"id": "../bad"}, {**entry, "name": "Updated"}])
+    custom = store.list_custom_avatars()
+    assert len(custom) == 1 and custom[0]["name"] == "Updated"
+    assert store.get_custom_avatar(entry["id"]) == custom[0]
+    assert [row["name"] for row in store.list_presets() if row["source"] == "custom"] == ["Updated"]
+
+
 def test_preset_download_and_cache_repair(tmp_path: Path, monkeypatch):
     store = podcast_avatars.PodcastAvatarStore(tmp_path)
     target = store.baocut_dir / "host-ren.bcpuppet"

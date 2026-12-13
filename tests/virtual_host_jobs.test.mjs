@@ -1,6 +1,12 @@
 import test from "node:test";
+import vm from "node:vm";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { initVirtualHostsManager, pollHostRun } from "../h3_ui/avatar/page/virtual_hosts.js";
+
+const browser = { window: {}, fetch: (...args) => fetch(...args) };
+vm.runInNewContext(readFileSync(new URL("../h3_ui/virtual_hosts/avatar.js", import.meta.url), "utf8"), browser);
+const { createCatalog } = browser.window.H3PodcastAvatar;
 
 test("one click upgrades the selected host and reloads the preview", async t => {
   const original = globalThis.fetch;
@@ -13,7 +19,7 @@ test("one click upgrades the selected host and reloads the preview", async t => 
   const elements = { "btn-vh-upgrade": button, "vh-stage-canvas": {} };
   globalThis.document = { getElementById: id => elements[id], addEventListener() {} };
   const previews = [], calls = [];
-  globalThis.window = { H3PodcastAvatar: { createSingleHostPreview: () => ({
+  globalThis.window = { H3PodcastAvatar: { createCatalog, createSingleHostPreview: () => ({
     startLoop() {}, setHost(host) { previews.push(host); },
   }) } };
   globalThis.fetch = async (url, { method }) => {
@@ -40,7 +46,7 @@ test("cleaning requires confirmation and leaves the host available for inspectio
   const edit = { addEventListener() {} };
   const controls = { "btn-vh-clean": clean, "btn-vh-edit-layers": edit };
   globalThis.document = { getElementById: id => controls[id], addEventListener() {} };
-  globalThis.window = { confirm: () => false };
+  globalThis.window = { H3PodcastAvatar: { createCatalog }, confirm: () => false };
   const deletes = [];
   globalThis.fetch = async (url, { method }) => {
     if (method === "DELETE") deletes.push(url);
@@ -68,9 +74,11 @@ test("failed generation keeps the draft available for a one-click retry", async 
   const upload = control(), build = control(), status = {};
   const elements = { "vh-create-upload-base": upload, "btn-vh-create-build": build, "vh-create-status": status };
   globalThis.document = { getElementById: id => elements[id], addEventListener() {} };
+  globalThis.window = { H3PodcastAvatar: { createCatalog } };
+  t.after(() => { delete globalThis.window; });
   const builds = [];
   globalThis.fetch = async (url, { body }) => {
-    let data = {};
+    let data = { avatars: [] };
     if (url.endsWith("/import-base")) data = { draft: { draft_id: "saved" } };
     if (url.endsWith("/build")) {
       builds.push(JSON.parse(body));
@@ -117,4 +125,83 @@ test("polling gives up after four retries", async () => {
   await assert.rejects(pollHostRun(async () => { attempts++; return {}; }, () => {}, () => {}),
     /may still be running/);
   assert.equal(attempts, 5);
+});
+
+test("both workspaces open the Studio creator without starting a local job or video project", async t => {
+  const links = [];
+  const context = {
+    window: { H3PodcastAvatar: { createCatalog }, open: (...args) => links.push(args) },
+    document: { addEventListener() {} },
+  };
+  vm.runInNewContext(readFileSync(new URL("../h3_ui/virtual_hosts/avatar_picker.js", import.meta.url), "utf8"), context);
+  for (const apiBase of ["/podcast/api", "/soundstage/api"]) {
+    context.window.H3AvatarPicker.createPicker({ apiBase }).openCreator();
+  }
+  assert.deepEqual(links, Array(2).fill(["/avatar/?tab=virtual_hosts&create=1", "_blank", "noopener"]));
+
+  const original = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+    delete globalThis.document;
+    delete globalThis.window;
+  });
+  const modal = { hidden: true, addEventListener() {} };
+  globalThis.document = { getElementById: id => id === "vh-creator-modal" ? modal : null, addEventListener() {} };
+  globalThis.window = context.window;
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ avatars: [] }) });
+  const requests = [], errors = [];
+  const element = { addEventListener() {}, replaceChildren() {} };
+  const app = readFileSync(new URL("../h3_ui/avatar/page/app.js", import.meta.url), "utf8");
+  vm.runInNewContext(app.slice(app.indexOf("(() =>")), {
+    initVirtualHostsManager, URLSearchParams,
+    window: { location: new URL(links[0][0], "https://studio.test"), matchMedia: () => ({}) },
+    document: { documentElement: { dataset: {} }, querySelectorAll: () => [] },
+    H3PageCommon: {
+      $: () => element, activeLlmBanner() {}, watchGlobalLlm() {},
+      createToast: () => ({ toast: msg => errors.push(msg), guard: fn => fn }),
+      createClient: () => ({ request: async (method, path) => { requests.push(path); return {}; } }),
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(errors, []);
+  assert.deepEqual(requests, ["/boot"]);
+  assert.equal(modal.hidden, false);
+});
+
+test("returning from Studio refreshes the picker and shows custom hosts without assigning one", async () => {
+  const elements = [];
+  class Element {
+    constructor() { elements.push(this); }
+    append() {}
+    focus() {}
+    replaceChildren(...children) { this.children = children; }
+    setAttribute(key, value) { this[key] = value; }
+    addEventListener(type, fn) { this[type] = fn; }
+  }
+  const preset = { id: "preset", name: "Preset", style: "anime" };
+  const created = { id: "new", name: "New", source: "custom", style: "chibi" };
+  let reads = 0;
+  const context = {
+    Node: Element,
+    document: { addEventListener() {}, body: new Element(), createElement: () => new Element(), createTextNode: String },
+    window: { open() {} },
+    fetch: async () => ({ ok: true, json: async () => ({ avatars: ++reads === 1 ? [preset] : [preset, created] }) }),
+  };
+  for (const script of ["avatar", "avatar_picker"]) {
+    vm.runInNewContext(readFileSync(new URL(`../h3_ui/virtual_hosts/${script}.js`, import.meta.url), "utf8"), context);
+  }
+  context.window.H3PodcastAvatar.createSingleHostPreview = () => ({ startLoop() {}, stop() {}, setHost() {} });
+  const picker = context.window.H3AvatarPicker.createPicker();
+  const selections = [];
+  const opts = { onSelect: cfg => selections.push(cfg.avatar_id) };
+  await picker.open(opts);
+  elements.find(el => el.textContent === "Anime").click();
+  elements.find(el => el.textContent === "Create Virtual Host").click();
+  await picker.open(opts);
+  assert.equal(reads, 2);
+  assert.deepEqual(selections, []);
+  const grid = elements.find(el => el.className === "h3-av-grid");
+  assert.equal(grid.children.length, 2); // None and the newly created host.
+  grid.children[1].click();
+  assert.deepEqual(selections, ["new"]);
 });

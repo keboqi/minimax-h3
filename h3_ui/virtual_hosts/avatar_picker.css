@@ -1,4 +1,4 @@
-/* Shared in-page Virtual Host Avatar Selector & AI Creator popup (Podcast + Soundstage) */
+/* Shared in-page Virtual Host Avatar Selector (Podcast + Soundstage) */
 
 .h3-av-backdrop {
   position: fixed;
@@ -413,90 +413,6 @@
   gap: 6px;
 }
 
-/* Built-in AI Avatar Creator modal (for Soundstage) */
-.h3-av-creator-dialog {
-  width: min(760px, 95vw);
-  max-height: min(88vh, 760px);
-}
-
-.h3-av-creator-body {
-  display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(220px, 0.85fr);
-  gap: 16px;
-  padding: 16px 18px;
-  overflow-y: auto;
-}
-
-.h3-av-form {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.h3-av-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 12px;
-}
-
-.h3-av-field span {
-  font-weight: 600;
-  opacity: 0.82;
-}
-
-.h3-av-field input,
-.h3-av-field textarea,
-.h3-av-field select {
-  padding: 7px 9px;
-  border-radius: 8px;
-  border: 1px solid var(--border, var(--line, rgba(255, 255, 255, 0.16)));
-  background: var(--surface-2, var(--bg, rgba(0, 0, 0, 0.15)));
-  color: inherit;
-  font: inherit;
-  font-size: 13px;
-}
-
-.h3-av-creator-preview {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.h3-av-draft-box {
-  width: 100%;
-  aspect-ratio: 2 / 3;
-  max-height: 320px;
-  border-radius: 10px;
-  overflow: hidden;
-  border: 1px solid var(--border, var(--line, rgba(255, 255, 255, 0.14)));
-  background: rgba(12, 14, 22, 0.7);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  text-align: center;
-  font-size: 12px;
-  color: rgba(255, 255, 255, 0.6);
-}
-
-.h3-av-draft-box img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-}
-
-.h3-av-progress {
-  font-size: 12px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--accent, #2563eb) 14%, transparent);
-  color: inherit;
-}
-.h3-av-progress.is-error {
-  background: rgba(220, 38, 38, 0.18);
-  color: #fca5a5;
-}
-
 @media (max-width: 720px) {
   .h3-av-body {
     grid-template-columns: 1fr;
@@ -504,8 +420,5 @@
   .h3-av-side {
     border-left: none;
     border-top: 1px solid var(--border, var(--line, rgba(255, 255, 255, 0.1)));
-  }
-  .h3-av-creator-body {
-    grid-template-columns: 1fr;
   }
 }

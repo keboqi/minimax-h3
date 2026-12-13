@@ -9,6 +9,13 @@ const model = (texture) => ({ ok: true, json: async () => ({
   canvas: [320, 480], layers: [{ group: "body", texture }],
 }) });
 
+function compactModel(texture, revision = "abc") {
+  const form = new FormData();
+  form.append("@model", JSON.stringify({ canvas: [320, 480], layers: [{ texture }] }));
+  form.append(texture, new Blob([texture]), "cut");
+  return new Response(form, { headers: { "X-Avatar-Revision": revision } });
+}
+
 function setup(fetch, fails = () => false, schedule = setTimeout) {
   let frame;
   const drawn = [];
@@ -120,7 +127,7 @@ test("disabling one host during a shared request leaves the other host active", 
   assert.equal(stage.loadingA, false);
   assert.equal(stage.loadingB, true);
   assert.equal(calls, 1);
-  finish(model("a.png"));
+  finish(compactModel("a.png"));
   await Promise.all([both, single]);
   assert.equal(stage.avatarIdA, "");
   assert.equal(stage.avatarIdB, "a");
@@ -129,13 +136,16 @@ test("disabling one host during a shared request leaves the other host active", 
 
 test("podcast stages share compact textures while full previews stay independent across reloads", async () => {
   let calls = 0;
-  const { api, canvas, preview, draw } = setup(() => { calls++; return model("face.png"); });
+  const { api, canvas, preview, draw } = setup(url => {
+    calls++;
+    return url.includes("/preview") ? compactModel("face.png") : model("face.png");
+  });
   const stage = api.createDualHostStage({ canvasA: canvas, canvasB: canvas });
   const host = { avatar_id: "host" };
   await stage.setHosts(host, host);
   const compact = await api.loadPuppet("host", "/podcast/api", true);
   assert.equal(calls, 1);
-  assert.match(compact.textures.get("face.png").url, /face.png\?size=small$/);
+  assert.equal(compact.textures.get("face.png").url, "face.png");
   await preview.setHost(host);
   assert.match(draw()[0], /face.png$/);
   assert.equal(calls, 2);
@@ -144,7 +154,8 @@ test("podcast stages share compact textures while full previews stay independent
   await preview.setHost(host);
   assert.equal(calls, 4);
   const fresh = await api.loadPuppet("host", "/podcast/api", true);
-  assert.match(fresh.textures.get("face.png").url, /\?v=\d+&size=small$/);
+  assert.notEqual(fresh, compact);
+  assert.equal(fresh.textures.get("face.png").url, "face.png");
 });
 
 test("paused Mix recovers failed models and uses original images when compact requests fail", async () => {
@@ -152,6 +163,7 @@ test("paused Mix recovers failed models and uses original images when compact re
   const states = [];
   const { api, canvas, draw } = setup(async () => {
     if (++calls === 1) throw new Error("temporary failure");
+    if (calls === 2) return new Response(null, { status: 404 });
     return model("face.png");
   }, url => url.includes("size=small"), (fn, ms) => setTimeout(fn, ms === 1000 ? 0 : ms));
   const stage = api.createDualHostStage({
@@ -162,7 +174,7 @@ test("paused Mix recovers failed models and uses original images when compact re
   });
   stage.startLoop(() => ({ mode: "offline", playing: false }));
   await stage.setHosts({ avatar_id: "a" }, { avatar_id: "a" });
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
   assert.deepEqual(states, [["a", true, null], ["a", false, null]]);
   assert.match(draw()[0], /face.png\?retry=/);
 });
@@ -334,4 +346,34 @@ test("separate expression eyes are composited above the face patch and below hai
   draw();
   draw();
   assert.deepEqual(composites.filter(Boolean).map(url => url.split("/").pop()), ["smile.png", "happy.png", "hair.png"]);
+});
+
+test("catalog merges concurrent reads and keeps a newer mutation over a late list", async () => {
+  let finish, calls = 0;
+  const { api } = setup(() => new Promise(resolve => { calls++; finish = resolve; }));
+  const hosts = api.createCatalog("/avatar/api");
+  const first = hosts.loadCatalog(), second = hosts.loadCatalog(true);
+  const custom = { id: "custom-cat", name: "Nori", source: "custom", style: "anime", asset_rev: "v2" };
+  hosts.setCatalog([custom]);
+  finish({ ok: true, json: async () => ({ avatars: [] }) });
+  await Promise.all([first, second]);
+  assert.equal(calls, 1);
+  assert.equal(hosts.findAvatar(custom.id), custom);
+  assert.equal(hosts.filterHosts("custom", "NOR")[0], custom);
+  assert.equal(hosts.filterHosts("chibi", "").length, 0);
+  assert.equal(hosts.thumbUrl(custom.id), "/avatar/api/avatars/custom-cat/thumb?v=v2");
+});
+
+test("compact previews share a request per API and recover a stale revision once", async () => {
+  const urls = [];
+  const { api } = setup(url => {
+    urls.push(url);
+    return url.endsWith("?v=old") ? new Response(null, {status: 409}) : compactModel("face.png");
+  });
+  const load = base => api.loadPuppet("abc", base, true, { assetRev: "old" });
+  const [a, b] = await Promise.all([load("/avatar/api"), load("/avatar/api")]);
+  assert.equal(a, b);
+  assert.notEqual(await load("/podcast/api"), a);
+  assert.deepEqual(urls, ["/avatar/api/avatars/abc/preview?v=old", "/avatar/api/avatars/abc/preview",
+    "/podcast/api/avatars/abc/preview?v=old", "/podcast/api/avatars/abc/preview"]);
 });

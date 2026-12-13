@@ -1,6 +1,6 @@
 "use strict";
 
-// Shared in-page Virtual Host Avatar Selector Popup + AI Avatar Creator for Podcast & Sound Stage.
+// Shared virtual host selector for Podcast and Soundstage.
 window.H3AvatarPicker = (() => {
   function el(tag, attrs = {}, ...children) {
     const node = document.createElement(tag);
@@ -24,49 +24,25 @@ window.H3AvatarPicker = (() => {
   }
 
   function createPicker({ apiBase = "/soundstage/api", onCatalogChange = () => {} } = {}) {
-    let catalog = [];
-    let catalogLoaded = false;
-    let catalogPromise = null;
+    const hosts = window.H3PodcastAvatar.createCatalog(apiBase, onCatalogChange);
+    const { loadCatalog, setCatalog, findAvatar, thumbUrl } = hosts;
     let filter = "all";
+    // The library may have changed in Avatar Studio while this tab was in the background.
+    let refreshOnOpen = false;
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) refreshOnOpen = true;
+    });
     let search = "";
     let activeOpts = null;
     let currentCfg = { avatar_id: "", enabled: true, flip_x: false };
     let preview = null;
     let modal = null;
-    let creatorModal = null;
-    let creatorDraft = null;
-    let creatorConfig = null;
-    let creatorBusy = false;
 
-    async function loadCatalog(force = false) {
-      if (catalogLoaded && !force) return catalog;
-      if (catalogPromise && !force) return catalogPromise;
-      catalogPromise = (async () => {
-        const res = await fetch(`${apiBase}/avatars`, { cache: "no-store" });
-        if (!res.ok) throw new Error(`Failed to load avatars (${res.status})`);
-        const data = await res.json();
-        catalog = Array.isArray(data.avatars) ? data.avatars : [];
-        catalogLoaded = true;
-        onCatalogChange(catalog);
-        return catalog;
-      })();
-      try {
-        return await catalogPromise;
-      } finally {
-        catalogPromise = null;
-      }
-    }
-
-    function getCatalog() {
-      return catalog;
-    }
-
-    function findAvatar(id) {
-      return catalog.find((a) => a.id === id) || null;
-    }
-
-    function thumbUrl(id) {
-      return id ? `${apiBase}/avatars/${encodeURIComponent(id)}/thumb` : "";
+    function openCreator() {
+      close();
+      filter = "custom";
+      refreshOnOpen = true;
+      window.open("/avatar/?tab=virtual_hosts&create=1", "_blank", "noopener");
     }
 
     function ensureModal() {
@@ -112,16 +88,9 @@ window.H3AvatarPicker = (() => {
       const createBtn = el("button", {
         type: "button",
         class: "h3-av-btn h3-av-btn-primary",
-        text: "✨ Create AI Avatar",
-        onclick: () => {
-          if (typeof activeOpts?.onCreateAI === "function") {
-            const cb = activeOpts.onCreateAI;
-            close();
-            cb();
-          } else {
-            openCreator();
-          }
-        },
+        text: "Create Virtual Host",
+        title: "Create in Avatar Studio (opens in a new tab)",
+        onclick: openCreator,
       });
 
       const gridEl = el("div", { class: "h3-av-grid", role: "listbox", "aria-label": "Virtual host avatars" });
@@ -203,19 +172,14 @@ window.H3AvatarPicker = (() => {
         if (e.target === backdrop) close();
       });
       document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape") {
-          if (creatorModal && !creatorModal.backdrop.hidden) {
-            closeCreator();
-          } else if (!backdrop.hidden) {
-            close();
-          }
-        }
+        if (e.key === "Escape" && !backdrop.hidden) close();
       });
       document.body.append(backdrop);
 
       if (window.H3PodcastAvatar) {
         preview = window.H3PodcastAvatar.createSingleHostPreview({
           canvas: previewCanvas,
+          small: true,
           apiBase,
           onStateChange(playing, mode) {
             tryBtn.textContent = playing ? "■ Stop" : "▶ Try with Voice";
@@ -262,7 +226,7 @@ window.H3AvatarPicker = (() => {
     }
 
     function syncPreview() {
-      if (!modal) return;
+      if (!modal || modal.backdrop.hidden) return;
       const hasId = Boolean(currentCfg.avatar_id);
       modal.stageEmpty.hidden = hasId;
       modal.auditionBtns.hidden = !hasId;
@@ -281,7 +245,7 @@ window.H3AvatarPicker = (() => {
       }
       updateAuditionHint();
       if (preview) {
-        preview.setHost(hasId ? currentCfg : { avatar_id: "" });
+        preview.setHost({ ...currentCfg, asset_rev: meta?.asset_rev });
       }
     }
 
@@ -293,6 +257,7 @@ window.H3AvatarPicker = (() => {
 
     function renderFilters() {
       if (!modal) return;
+      const catalog = hosts.getCatalog();
       const hasCustom = catalog.some((a) => a.source === "custom");
       const styles = new Set(catalog.map((a) => a.style).filter(Boolean));
       const defs = [
@@ -321,14 +286,7 @@ window.H3AvatarPicker = (() => {
 
     function renderGrid() {
       if (!modal) return;
-      const q = search.trim().toLowerCase();
-      const filtered = catalog.filter((a) => {
-        if (filter === "custom" && a.source !== "custom") return false;
-        if (filter !== "all" && filter !== "custom" && a.style !== filter) return false;
-        if (!q) return true;
-        const hay = `${a.name || ""} ${a.zh || ""} ${a.id || ""} ${a.style || ""} ${a.look || ""}`.toLowerCase();
-        return hay.includes(q);
-      });
+      const filtered = hosts.filterHosts(filter, search);
 
       const selectId = (id) => {
         currentCfg.avatar_id = id || "";
@@ -398,18 +356,29 @@ window.H3AvatarPicker = (() => {
       preview.playDemoSpeech(5.0);
     }
 
+    async function acceptUpload(data, owner) {
+      if (data.avatars) setCatalog(data.avatars);
+      else await loadCatalog(true);
+      if (activeOpts !== owner) return;
+      if (!data.avatar?.id) throw new Error("No avatar returned.");
+      currentCfg.avatar_id = data.avatar.id;
+      currentCfg.enabled = true;
+      emitSelection();
+      filter = "all";
+      search = "";
+      if (modal && !modal.backdrop.hidden) {
+        modal.searchInput.value = "";
+        renderFilters();
+        renderGrid();
+        syncPreview();
+      }
+    }
+
     async function handleUpload(e) {
       const file = e.target.files?.[0];
       e.target.value = "";
       if (!file) return;
-      if (typeof activeOpts?.onUpload === "function") {
-        await activeOpts.onUpload(file);
-        await loadCatalog(true);
-        renderFilters();
-        renderGrid();
-        syncPreview();
-        return;
-      }
+      const owner = activeOpts;
       modal.footStatus.textContent = "Uploading .bcpuppet…";
       const fd = new FormData();
       fd.append("file", file);
@@ -419,251 +388,9 @@ window.H3AvatarPicker = (() => {
         const res = await fetch(`${apiBase}/avatars/upload`, { method: "POST", body: fd });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || `Upload failed (${res.status})`);
-        if (Array.isArray(data.avatars)) {
-          catalog = data.avatars;
-          catalogLoaded = true;
-          onCatalogChange(catalog);
-        } else {
-          await loadCatalog(true);
-        }
-        const newId = data.avatar?.id;
-        if (newId) {
-          currentCfg.avatar_id = newId;
-          currentCfg.enabled = true;
-          emitSelection();
-        }
-        renderFilters();
-        renderGrid();
-        syncPreview();
+        await acceptUpload(data, owner);
       } catch (err) {
-        modal.footStatus.textContent = err.message || "Upload failed.";
-      }
-    }
-
-    // ---- Built-in AI Avatar Creator Modal (used by Sound Stage) ----
-    async function pollRun(runId, onProgress) {
-      let delay = 900;
-      for (let i = 0; i < 600; i++) {
-        await new Promise((r) => setTimeout(r, delay));
-        const res = await fetch(`${apiBase}/runs/${encodeURIComponent(runId)}`, { cache: "no-store" });
-        if (!res.ok) throw new Error(`Job status failed (${res.status})`);
-        const data = await res.json();
-        const run = data.run || data;
-        if (onProgress) onProgress(run);
-        if (!run.active) {
-          if (run.error) throw new Error(run.error);
-          return run;
-        }
-        delay = Math.min(2000, delay + 100);
-      }
-      throw new Error("Timed out waiting for avatar generation.");
-    }
-
-    function ensureCreatorModal() {
-      if (creatorModal) return creatorModal;
-      const backdrop = el("div", {
-        class: "h3-av-backdrop",
-        id: "h3-avatar-creator-modal",
-        role: "dialog",
-        "aria-modal": "true",
-        "aria-labelledby": "h3-av-creator-title",
-        hidden: true,
-      });
-
-      const nameInput = el("input", { type: "text", placeholder: "Character name (e.g. Elena)" });
-      const promptInput = el("textarea", { rows: 4, placeholder: "Describe appearance: hair, eyes, outfit, vibe…" });
-      const styleSelect = el("select", {});
-      const baseModelSelect = el("select", {});
-      const editModelSelect = el("select", {});
-      const exprSelect = el("select", {});
-      const baseUploadInput = el("input", { type: "file", accept: "image/png,image/jpeg,image/webp", hidden: true });
-      const baseUploadLabel = el("label", { class: "h3-av-btn" }, "Import Base Image", baseUploadInput);
-
-      const genBaseBtn = el("button", { type: "button", class: "h3-av-btn h3-av-btn-primary", text: "1. Generate Base Portrait" });
-      const buildBtn = el("button", { type: "button", class: "h3-av-btn h3-av-btn-primary", text: "2. Build Animated Avatar", disabled: true });
-      const draftBox = el("div", { class: "h3-av-draft-box", text: "Generate or import a base portrait first." });
-      const progressBox = el("div", { class: "h3-av-progress", hidden: true });
-
-      const setProgress = (msg, isError = false) => {
-        progressBox.hidden = !msg;
-        progressBox.textContent = msg || "";
-        progressBox.classList.toggle("is-error", Boolean(isError));
-      };
-
-      const setBusy = (busy) => {
-        creatorBusy = busy;
-        genBaseBtn.disabled = busy;
-        buildBtn.disabled = busy || !creatorDraft;
-      };
-
-      baseUploadInput.addEventListener("change", async (e) => {
-        const file = e.target.files?.[0];
-        e.target.value = "";
-        if (!file || creatorBusy) return;
-        setBusy(true);
-        setProgress("Importing base portrait…");
-        try {
-          const fd = new FormData();
-          fd.append("file", file);
-          fd.append("style", styleSelect.value || "anime");
-          const res = await fetch(`${apiBase}/avatars/create/import-base`, { method: "POST", body: fd });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(data.detail || "Could not import base portrait.");
-          creatorDraft = data.draft;
-          draftBox.replaceChildren(el("img", { src: `${data.preview_url}?t=${Date.now()}`, alt: "Base portrait" }));
-          setProgress("Base portrait imported! Now click Build Animated Avatar.");
-        } catch (err) {
-          setProgress(err.message || "Import failed.", true);
-        } finally {
-          setBusy(false);
-        }
-      });
-
-      genBaseBtn.addEventListener("click", async () => {
-        if (creatorBusy) return;
-        const prompt = promptInput.value.trim();
-        if (!prompt) {
-          setProgress("Enter a character appearance description first.", true);
-          return;
-        }
-        setBusy(true);
-        setProgress("Starting base portrait generation…");
-        try {
-          const fd = new FormData();
-          fd.append("prompt", prompt);
-          fd.append("style", styleSelect.value || "anime");
-          fd.append("base_model", baseModelSelect.value || "");
-          fd.append("project_id", activeOpts?.projectId || "soundstage");
-          const res = await fetch(`${apiBase}/avatars/create/base`, { method: "POST", body: fd });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(data.detail || "Could not start base generation.");
-          const run = await pollRun(data.run.id, (r) => setProgress(r.stage || r.status || "Generating base portrait…"));
-          if (!run.result?.draft) throw new Error("No draft returned.");
-          creatorDraft = run.result.draft;
-          draftBox.replaceChildren(el("img", { src: `${run.result.preview_url}?t=${Date.now()}`, alt: "Base portrait" }));
-          setProgress(run.result.status || "Base portrait ready! Click Build Animated Avatar.");
-        } catch (err) {
-          setProgress(err.message || "Base portrait generation failed.", true);
-        } finally {
-          setBusy(false);
-        }
-      });
-
-      buildBtn.addEventListener("click", async () => {
-        if (creatorBusy || !creatorDraft) return;
-        setBusy(true);
-        setProgress("Building animated avatar layers…");
-        try {
-          const res = await fetch(`${apiBase}/avatars/create/build`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              draft_id: creatorDraft.draft_id,
-              name: nameInput.value.trim() || activeOpts?.speakerName || "Character",
-              expression_preset: exprSelect.value || "standard",
-              edit_model: editModelSelect.value || "",
-              project_id: activeOpts?.projectId || "",
-              role: activeOpts?.role || "",
-            }),
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(data.detail || "Could not start avatar build.");
-          const run = await pollRun(data.run.id, (r) => {
-            const pct = Number.isFinite(r.percent) ? ` (${r.percent}%)` : "";
-            setProgress(`${r.stage || r.status || "Building layers…"}${pct}`);
-          });
-          const created = run.result?.avatar;
-          if (Array.isArray(run.result?.avatars)) {
-            catalog = run.result.avatars;
-            catalogLoaded = true;
-            onCatalogChange(catalog);
-          } else {
-            await loadCatalog(true);
-          }
-          if (created?.id) {
-            currentCfg.avatar_id = created.id;
-            currentCfg.enabled = true;
-            emitSelection();
-          }
-          closeCreator();
-          renderFilters();
-          renderGrid();
-          syncPreview();
-        } catch (err) {
-          setProgress(err.message || "Avatar build failed.", true);
-        } finally {
-          setBusy(false);
-        }
-      });
-
-      const dialog = el("div", { class: "h3-av-dialog h3-av-creator-dialog" },
-        el("div", { class: "h3-av-head" },
-          el("div", { class: "h3-av-head-title" }, el("strong", { id: "h3-av-creator-title", text: "✨ Create AI Character Avatar" })),
-          el("button", { type: "button", class: "h3-av-close", "aria-label": "Close AI creator", text: "✕", onclick: () => closeCreator() }),
-        ),
-        el("div", { class: "h3-av-creator-body" },
-          el("div", { class: "h3-av-form" },
-            el("label", { class: "h3-av-field" }, el("span", { text: "Character Name" }), nameInput),
-            el("label", { class: "h3-av-field" }, el("span", { text: "Appearance Prompt" }), promptInput),
-            el("label", { class: "h3-av-field" }, el("span", { text: "Art Style" }), styleSelect),
-            el("label", { class: "h3-av-field" }, el("span", { text: "Base Portrait Model" }), baseModelSelect),
-            el("label", { class: "h3-av-field" }, el("span", { text: "Other layers · Partmap uses Nano Banana 3 (Gemini API)" }), editModelSelect),
-            el("label", { class: "h3-av-field" }, el("span", { text: "Expressions" }), exprSelect),
-            el("div", { class: "h3-av-audition-btns" }, genBaseBtn, baseUploadLabel),
-          ),
-          el("div", { class: "h3-av-creator-preview" },
-            draftBox,
-            progressBox,
-            buildBtn,
-          ),
-        ),
-      );
-      backdrop.append(dialog);
-      backdrop.addEventListener("click", (e) => {
-        if (e.target === backdrop && !creatorBusy) closeCreator();
-      });
-      document.body.append(backdrop);
-      creatorModal = {
-        backdrop, nameInput, promptInput, styleSelect, baseModelSelect, editModelSelect, exprSelect, draftBox, progressBox, buildBtn, setProgress,
-      };
-      return creatorModal;
-    }
-
-    async function openCreator(prefillOpts = null) {
-      const m = ensureCreatorModal();
-      const opts = prefillOpts || activeOpts || {};
-      m.nameInput.value = opts.speakerName || "";
-      m.promptInput.value = opts.description || "";
-      creatorDraft = null;
-      m.draftBox.textContent = "Generate or import a base portrait first.";
-      m.buildBtn.disabled = true;
-      m.setProgress("");
-      m.backdrop.hidden = false;
-      try {
-        if (!creatorConfig) {
-          const res = await fetch(`${apiBase}/avatars/create/config`, { cache: "no-store" });
-          if (res.ok) creatorConfig = await res.json();
-        }
-        if (creatorConfig) {
-          m.styleSelect.replaceChildren(...(creatorConfig.styles || []).map((s) => el("option", { value: s.id, text: s.label })));
-          m.baseModelSelect.replaceChildren(...(creatorConfig.base_models || []).map((bm) =>
-            el("option", { value: bm.id, selected: bm.id === creatorConfig.default_base_model, disabled: !bm.available, text: bm.available ? bm.label : `${bm.label} (unavailable)` }),
-          ));
-          m.editModelSelect.replaceChildren(...(creatorConfig.edit_models || []).map((em) =>
-            el("option", { value: em.id, selected: em.id === creatorConfig.default_edit_model, disabled: !em.available, text: em.available ? em.label : `${em.label} (unavailable)` }),
-          ));
-          m.exprSelect.replaceChildren(...(creatorConfig.expression_presets || []).map((ep) =>
-            el("option", { value: ep.id, selected: ep.id === "standard", text: ep.label }),
-          ));
-        }
-      } catch (err) {
-        m.setProgress(err.message || "Could not load creator config.", true);
-      }
-    }
-
-    function closeCreator() {
-      if (creatorModal && !creatorBusy) {
-        creatorModal.backdrop.hidden = true;
+        if (activeOpts === owner) modal.footStatus.textContent = err.message || "Upload failed.";
       }
     }
 
@@ -674,6 +401,7 @@ window.H3AvatarPicker = (() => {
         enabled: opts.enabled !== false,
         flip_x: Boolean(opts.flipX),
       };
+
       const m = ensureModal();
       m.speakerPill.textContent = opts.speakerName || "Speaker";
       m.speakerPill.hidden = !opts.speakerName;
@@ -681,14 +409,18 @@ window.H3AvatarPicker = (() => {
       search = "";
       m.backdrop.hidden = false;
       m.footStatus.textContent = "Loading avatars…";
+      let failure;
       try {
-        await loadCatalog(Boolean(opts.refresh));
+        await loadCatalog(refreshOnOpen || Boolean(opts.refresh));
+        refreshOnOpen = false;
       } catch (err) {
-        m.footStatus.textContent = err.message || "Could not load avatars.";
+        failure = err;
       }
+      if (activeOpts !== opts || m.backdrop.hidden) return;
       renderFilters();
       renderGrid();
       syncPreview();
+      if (failure) m.footStatus.textContent = failure.message || "Could not load avatars.";
       m.searchInput.focus();
     }
 
@@ -701,10 +433,7 @@ window.H3AvatarPicker = (() => {
       open,
       close,
       openCreator,
-      loadCatalog,
-      getCatalog,
-      findAvatar,
-      thumbUrl,
+      ...hosts,
     };
   }
 

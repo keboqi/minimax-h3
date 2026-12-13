@@ -1879,7 +1879,7 @@ export function startWorkspace() {
     new Promise(resolve => setTimeout(resolve, 2000)),
   ]);
 
-  function openSpeakerAvatarPicker(speaker) {
+  function openSpeakerAvatar(speaker) {
     if (!avatarPicker || !state.project || !speaker) return;
     const av = speaker.avatar || {avatar_id: "", enabled: true, flip_x: false};
     avatarPicker.open({
@@ -1887,30 +1887,12 @@ export function startWorkspace() {
       avatarId: av.avatar_id || "",
       enabled: av.enabled !== false,
       flipX: Boolean(av.flip_x),
-      description: speaker.description || "",
       projectId: state.project.name,
       role: `voice:${speaker.slot}`,
       previewAudioUrl: speaker.clip || "",
       previewHint: speaker.clip
         ? `Ready to audition with ${speaker.name}'s voice clip.`
         : "No voice clip yet — clicking Try runs a 5 s lip-sync demo.",
-      onSelect: (nextCfg) => {
-        saveSlot("voice", speaker.slot, {
-          avatar_id: nextCfg.avatar_id || "",
-          avatar_enabled: nextCfg.enabled !== false,
-          avatar_flip: Boolean(nextCfg.flip_x),
-        }, {now: true});
-      },
-    });
-  }
-
-  function openSpeakerAvatarCreator(speaker) {
-    if (!avatarPicker || !state.project || !speaker) return;
-    avatarPicker.openCreator({
-      speakerName: speaker.name,
-      description: speaker.description || "",
-      projectId: state.project.name,
-      role: `voice:${speaker.slot}`,
       onSelect: (nextCfg) => {
         saveSlot("voice", speaker.slot, {
           avatar_id: nextCfg.avatar_id || "",
@@ -1948,9 +1930,10 @@ export function startWorkspace() {
     previewAudio,
     ICONS,
     onCastRendered: () => layout.renderCastOverview(state.project),
-    openAvatarPicker: avatarPicker ? openSpeakerAvatarPicker : null,
-    openAvatarCreator: avatarPicker ? openSpeakerAvatarCreator : null,
-    avatarMeta: avatarPicker ? (id) => avatarPicker.findAvatar(id) : null,
+    openAvatarPicker: avatarPicker ? openSpeakerAvatar : null,
+    openAvatarCreator: avatarPicker?.openCreator,
+    avatarMeta: avatarPicker?.findAvatar,
+    avatarThumb: avatarPicker?.thumbUrl,
   });
   async function clearHistoryTakes() {
     if (!state.project || isRunning()) return;

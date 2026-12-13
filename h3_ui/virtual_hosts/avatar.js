@@ -19,14 +19,74 @@ window.H3PodcastAvatar = (() => {
     );
   }
 
+  function createCatalog(apiBase, onCatalogChange = () => {}) {
+    let catalog = [];
+    let byId = null;
+    let catalogPromise = null;
+
+    function setCatalog(items) {
+      if (!Array.isArray(items)) throw new Error("Invalid avatar catalog.");
+      const next = new Map(items.map(item => [item.id, item]));
+      for (const item of catalog) {
+        if (!next.has(item.id)) invalidatePuppet(item.id);
+      }
+      catalogPromise = null;
+      catalog = items;
+      byId = next;
+      onCatalogChange(catalog);
+      return catalog;
+    }
+
+    function loadCatalog(force = false) {
+      if (catalogPromise) return catalogPromise;
+      if (byId && !force) return Promise.resolve(catalog);
+      const request = fetch(`${apiBase}/avatars`, { method: "GET", cache: "no-store", signal: window.AbortSignal?.timeout?.(15000) })
+        .then(async res => {
+          if (!res.ok) throw new Error(`Failed to load avatars (${res.status})`);
+          const data = await res.json();
+          // A completed upload or build supersedes an older in-flight list.
+          return catalogPromise === request ? setCatalog(data.avatars) : catalog;
+        }).finally(() => {
+          if (catalogPromise === request) catalogPromise = null;
+        });
+      catalogPromise = request;
+      return request;
+    }
+
+    function getCatalog() {
+      return catalog;
+    }
+
+    function findAvatar(id) {
+      return byId?.get(id) || null;
+    }
+
+    function thumbUrl(id) {
+      const rev = findAvatar(id)?.asset_rev;
+      const query = rev ? `?v=${encodeURIComponent(rev)}` : "";
+      return id ? `${apiBase}/avatars/${encodeURIComponent(id)}/thumb${query}` : "";
+    }
+
+    function filterHosts(filter, search) {
+      const q = search.trim().toLowerCase();
+      return catalog.filter(item => {
+        if (filter === "custom" && item.source !== "custom") return false;
+        if (filter !== "all" && filter !== "custom" && item.style !== filter) return false;
+        return !q || [item.name, item.zh, item.id, item.style, item.look].join(" ").toLowerCase().includes(q);
+      });
+    }
+
+    return { loadCatalog, setCatalog, getCatalog, findAvatar, thumbUrl, filterHosts };
+  }
+
   // ---- Shared Puppet Asset Cache ----
-  const modelCaches = { full: new Map(), small: new Map(), stage: new Map() };
+  const modelCaches = new Map();
   const puppetRevs = new Map(); // Catalog revision or a timestamp for explicit retries.
 
   function invalidatePuppet(avatarId, revision = "") {
     const id = String(avatarId || "").trim();
     if (!id) return;
-    for (const cache of Object.values(modelCaches)) cache.delete(id);
+    for (const cache of modelCaches.values()) cache.delete(id);
     puppetRevs.set(id, revision || Math.max(Date.now(), (Number(puppetRevs.get(id)) || 0) + 1));
   }
 
@@ -91,11 +151,12 @@ window.H3PodcastAvatar = (() => {
   }
 
   async function loadPuppet(avatarId, apiBase = "/podcast/api", small = false, { priority = "high", assetRev = "" } = {}) {
-    const stage = small && apiBase === "/soundstage/api";
-    const modelCache = stage ? modelCaches.stage : small ? modelCaches.small : modelCaches.full;
+    const scope = `${apiBase}/${small ? "preview" : "full"}`;
+    if (!modelCaches.has(scope)) modelCaches.set(scope, new Map());
+    const modelCache = modelCaches.get(scope);
     const id = String(avatarId || "").trim();
     if (!id) return null;
-    if (stage && assetRev && assetRev !== puppetRevs.get(id)) invalidatePuppet(id, assetRev);
+    if (assetRev && assetRev !== puppetRevs.get(id)) invalidatePuppet(id, assetRev);
     if (modelCache.has(id)) return modelCache.get(id);
 
     const promise = (async () => {
@@ -104,18 +165,22 @@ window.H3PodcastAvatar = (() => {
       const qs = rev ? `?v=${encodeURIComponent(rev)}` : "";
       const base = `${apiBase}/avatars/${enc}`;
       let model, parts, revision;
-      if (stage) {
+      if (small) {
         const url = `${base}/preview`;
-        const versioned = assetRev ? url + "?v=" + encodeURIComponent(assetRev) : url;
-        // A package can be rebuilt after the catalog was read. Resolve its latest revision once.
+        // A numeric cache buster is not a package revision.
+        const versioned = typeof rev === "string" ? url + qs : url;
         const group = await fetchPreview(versioned, priority).catch(error => {
-          if (error.status === 409 && assetRev) return fetchPreview(url, priority);
+          if (error.status === 409 && versioned !== url) return fetchPreview(url, priority);
+          if (error.status === 404 || error.status === 405) return null;
           throw error;
         });
-        parts = group.parts;
-        revision = group.revision;
-        model = JSON.parse(parts.get("@model"));
-      } else {
+        if (group) {
+          parts = group.parts;
+          revision = group.revision;
+          model = JSON.parse(parts.get("@model"));
+        }
+      }
+      if (!parts) {
         const res = await fetch(`${base}/model.json${qs}`, {
           signal: window.AbortSignal?.timeout?.(75000),
           cache: typeof rev === "string" ? "force-cache" : "default",
@@ -153,19 +218,29 @@ window.H3PodcastAvatar = (() => {
       if (!corePaths.size) throw new Error("Avatar has no base textures.");
       const core = Array.from(corePaths, toEntry);
       const extras = Array.from(exprPaths).filter(p => !corePaths.has(p)).map(toEntry);
-      if (stage) await decodeCuts(parts, core, textures);
+      if (parts) await decodeCuts(parts, core, textures);
       else await loadImagesLimited(core, textures, 3, true);
 
+      // Release multipart blobs once the base images have been decoded.
+      const bundled = Boolean(parts);
+      parts = null;
       let pending;
       async function loadExpressions() {
         if (!extras.length) return;
-        if (!stage) return loadImagesLimited(extras, textures, 2);
+        if (!bundled) return loadImagesLimited(extras, textures, 2);
         const url = `${base}/preview?expressions=true&v=${encodeURIComponent(revision || "")}`;
         const group = await fetchPreview(url, "low");
         await decodeCuts(group.parts, extras, textures);
       }
-      const ensureExpressions = () => pending ||= loadExpressions().catch(() => {});
-      if (!stage && extras.length) setTimeout(ensureExpressions, 400);
+      let retryAt = 0;
+      const ensureExpressions = () => {
+        if (Date.now() < retryAt) return;
+        return pending ||= loadExpressions().catch(() => {
+          retryAt = Date.now() + 5000;
+          pending = null;
+        });
+      };
+      if (!bundled && extras.length) setTimeout(ensureExpressions, 400);
       return { id, model, textures, rev, expressionFiles, ensureExpressions };
     })();
 
@@ -953,8 +1028,7 @@ window.H3PodcastAvatar = (() => {
       const request = ++sequence;
       const id = String(cfg?.avatar_id || "").trim();
       const options = { flipX: cfg?.flip_x, scale: cfg?.scale };
-      if (cfg?.forceReload) invalidatePuppet(id);
-      else if (id && cfg?.asset_rev && cfg.asset_rev !== puppetRevs.get(id)) {
+      if (cfg?.forceReload || (cfg?.asset_rev && cfg.asset_rev !== puppetRevs.get(id))) {
         invalidatePuppet(id, cfg.asset_rev);
       }
       if (id && renderer.puppet?.id === id && renderer.puppet.rev === puppetRevs.get(id)) {
@@ -1403,6 +1477,7 @@ window.H3PodcastAvatar = (() => {
   }
 
   return {
+    createCatalog,
     loadPuppet,
     invalidatePuppet,
     createDualHostStage,

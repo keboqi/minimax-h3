@@ -327,52 +327,56 @@ def _read_puppet_model(
         return model
 
 
+def _read_custom_index(path: Path) -> dict[str, dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, list):
+        raise ValueError("Invalid virtual host index.")
+    # Upserts append. Keep the last record for each package in older indexes.
+    entries = {}
+    for entry in data:
+        if isinstance(entry, dict):
+            aid = normalize_avatar_id(entry.get("id"))
+            if aid and aid not in BUILTIN_BY_ID:
+                entries[aid] = {**entry, "id": aid}
+    return entries
+
+
 def _migrate_legacy_podcast_avatars(target_root: Path) -> None:
-    """One-time non-destructive copy of legacy `<workspace>/podcast_projects/_avatars` into `<workspace>/virtual_hosts`."""
+    """Import once so later requests cannot restore a deleted host from the old library."""
+    marker = target_root / ".podcast-migrated"
     legacy = legacy_library(target_root)
-    if not legacy.is_dir() or legacy.resolve() == target_root.resolve():
+    if marker.exists() or not legacy.is_dir() or legacy.resolve() == target_root.resolve():
         return
-    for sub in ("baocut", "custom"):
-        src_sub = legacy / sub
-        if not src_sub.is_dir():
-            continue
-        dst_sub = target_root / sub
-        dst_sub.mkdir(parents=True, exist_ok=True)
-        for item in src_sub.iterdir():
-            if not item.is_file():
-                continue
-            dst_file = dst_sub / item.name
-            if not dst_file.exists():
-                try:
-                    shutil.copy2(item, dst_file)
-                except OSError:
-                    pass
-    legacy_idx = legacy / "custom" / "index.json"
-    target_idx = target_root / "custom" / "index.json"
-    if legacy_idx.is_file():
+    index = target_root / "custom" / "index.json"
+    with path_lock(index):
+        if marker.exists():
+            return
         try:
-            old_entries = json.loads(legacy_idx.read_text(encoding="utf-8"))
-        except Exception:
-            old_entries = []
-        if isinstance(old_entries, list) and old_entries:
-            cur_entries: list[dict[str, Any]] = []
-            if target_idx.is_file():
-                try:
-                    parsed = json.loads(target_idx.read_text(encoding="utf-8"))
-                    if isinstance(parsed, list):
-                        cur_entries = parsed
-                except Exception:
-                    cur_entries = []
-            cur_ids = {str(e.get("id") or "") for e in cur_entries}
-            added = False
-            for entry in old_entries:
-                aid = str(entry.get("id") or "").strip()
-                if aid and aid not in cur_ids and (target_root / "custom" / f"{aid}.bcpuppet").is_file():
-                    cur_entries.append(entry)
-                    cur_ids.add(aid)
-                    added = True
-            if added or not target_idx.is_file():
-                atomic_write_json(target_idx, cur_entries)
+            current = _read_custom_index(index)
+            previous = _read_custom_index(legacy / "custom" / "index.json")
+            for sub in ("baocut", "custom"):
+                source = legacy / sub
+                if not source.is_dir():
+                    continue
+                destination = target_root / sub
+                destination.mkdir(parents=True, exist_ok=True)
+                for item in source.iterdir():
+                    target = destination / item.name
+                    if item.name != "index.json" and item.is_file() and not target.exists():
+                        shutil.copy2(item, target)
+            additions = [
+                entry for aid, entry in previous.items()
+                if aid not in current and (index.parent / f"{aid}.bcpuppet").is_file()
+            ]
+            if additions:
+                atomic_write_json(index, [*current.values(), *additions])
+            marker.touch()
+        except (OSError, ValueError):
+            # Keep the current library available and retry an incomplete migration later.
+            return
 
 
 def _atomic_write_bytes(target: Path, raw_bytes: bytes) -> None:
@@ -418,12 +422,9 @@ class PodcastAvatarStore:
 
     def _load_custom_index(self) -> list[dict[str, Any]]:
         with self._meta_lock:
-            if not self._custom_index_path.is_file():
-                return []
             try:
-                data = json.loads(self._custom_index_path.read_text(encoding="utf-8"))
-                return data if isinstance(data, list) else []
-            except Exception:
+                return list(_read_custom_index(self._custom_index_path).values())
+            except (OSError, ValueError):
                 return []
 
     def _save_custom_index(self, entries: list[dict[str, Any]]) -> None:
@@ -495,29 +496,7 @@ class PodcastAvatarStore:
                 "cached": bool(revision),
                 "asset_rev": revision,
             })
-        for entry in self._load_custom_index():
-            aid = str(entry.get("id") or "").strip()
-            if not aid:
-                continue
-            pkg = self.custom_dir / f"{aid}.bcpuppet"
-            if not pkg.is_file():
-                continue
-            out.append({
-                "id": aid,
-                "name": str(entry.get("name") or aid),
-                "zh": "",
-                "style": str(entry.get("style") or "custom"),
-                "gender": str(entry.get("gender") or ""),
-                "age": "",
-                "look": str(entry.get("look") or "Custom .bcpuppet package"),
-                "source": "custom",
-                "license": "Custom",
-                "cached": True,
-                "asset_rev": self.package_revision(pkg),
-                "has_sources": self.has_editable_sources(aid),
-                "can_upgrade": self.can_upgrade_rig(aid),
-                "updated_at": str(entry.get("updated_at") or entry.get("created_at") or ""),
-            })
+        out.extend(self._custom_catalog(include_rig=True))
         return out
 
     def resolve_package_path(self, avatar_id: str, *, download: bool = True) -> Path:
@@ -775,7 +754,10 @@ class PodcastAvatarStore:
     def can_upgrade_rig(self, avatar_id: str) -> bool:
         if not self.has_editable_sources(avatar_id):
             return False
-        directory = self.sources_dir(avatar_id)
+        return self._can_upgrade_sources(self.sources_dir(avatar_id))
+
+    @staticmethod
+    def _can_upgrade_sources(directory: Path) -> bool:
         try:
             meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -844,14 +826,18 @@ class PodcastAvatarStore:
 
     def list_custom_avatars(self) -> list[dict[str, Any]]:
         """Return only user-created / uploaded custom `.bcpuppet` virtual hosts."""
-        out: list[dict[str, Any]] = []
+        return self._custom_catalog()
+
+    def _custom_catalog(self, *, include_rig: bool = False, only_id: str = "") -> list[dict[str, Any]]:
+        out = []
         for entry in self._load_custom_index():
-            aid = str(entry.get("id") or "").strip()
-            if not aid:
+            aid = entry["id"]
+            if only_id and aid != only_id:
                 continue
-            pkg = self.custom_dir / f"{aid}.bcpuppet"
-            if not pkg.is_file():
+            revision = self.package_revision(self.custom_dir / f"{aid}.bcpuppet")
+            if not revision:
                 continue
+            has_sources = self.has_editable_sources(aid)
             out.append({
                 "id": aid,
                 "name": str(entry.get("name") or aid),
@@ -863,18 +849,21 @@ class PodcastAvatarStore:
                 "source": "custom",
                 "license": "Custom",
                 "cached": True,
-                "has_sources": self.has_editable_sources(aid),
+                "has_sources": has_sources,
             })
+            if include_rig:
+                out[-1].update(
+                    zh="", age="", asset_rev=revision,
+                    can_upgrade=has_sources and self._can_upgrade_sources(self.sources_dir(aid)),
+                )
         return out
 
     def get_custom_avatar(self, avatar_id: str) -> dict[str, Any] | None:
         aid = normalize_avatar_id(avatar_id)
         if not aid:
             return None
-        for entry in self.list_custom_avatars():
-            if entry["id"] == aid:
-                return entry
-        return None
+        matches = self._custom_catalog(only_id=aid)
+        return matches[0] if matches else None
 
     def upsert_custom_avatar_entry(self, entry: dict[str, Any]) -> None:
         aid = normalize_avatar_id(entry.get("id"))

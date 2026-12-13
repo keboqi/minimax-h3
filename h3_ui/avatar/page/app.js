@@ -3,6 +3,7 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
 (() => {
   const {$, h, createToast, createClient, activeLlmBanner, watchGlobalLlm} = globalThis.H3PageCommon;
   const API = "/avatar/api";
+  const params = new URLSearchParams(window.location.search);
   const {request, post} = createClient(API);
   const {toast, guard: safely} = createToast();
 
@@ -30,12 +31,15 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
     cacheStats: {files: 0, mb: 0},
     pollTimer: null,
     pulseTimer: null,
-    virtualHostsMode: false,
+    virtualHostsMode: params.get("tab") === "virtual_hosts",
   };
 
   const fileUrl = (path) => `${API}/file?path=${encodeURIComponent(path)}`;
   const gpu = () => state.boot?.gpu !== false;
-  const vhManager = initVirtualHostsManager({ apiBase: API, toast, isGpu: gpu });
+  const vhManager = initVirtualHostsManager({
+    apiBase: API, toast, isGpu: gpu,
+    createOnOpen: state.virtualHostsMode && params.get("create") === "1",
+  });
   const running = () => Boolean(state.run?.active);
   const sectionNames = () => (state.boot?.sections?.length ? state.boot.sections : DEFAULT_SECTIONS);
   const currentEngine = () => (state.project?.engine === "sensenova_realita" ? "sensenova_realita" : "vidu_s3");
@@ -1293,14 +1297,20 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
     }));
     $("save-project").addEventListener("click", safely(() => saveCurrent()));
     for (const btn of document.querySelectorAll("#engine-seg [data-engine]")) {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", safely(async () => {
         if (btn.dataset.engine === "virtual_hosts") {
           state.virtualHostsMode = true;
           applyEngineUi();
           return;
         }
+        if (!state.project) {
+          await loadVideoProject();
+          state.virtualHostsMode = false;
+          state.project.engine = btn.dataset.engine;
+          renderProject();
+          return;
+        }
         state.virtualHostsMode = false;
-        if (!state.project) return;
         state.project.engine = btn.dataset.engine;
         applyEngineUi();
         renderVariantNote();
@@ -1309,7 +1319,7 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
         renderUnifiedTimeline();
         renderReadinessRail();
         renderRun();
-      });
+      }));
     }
     $("realita-mode")?.addEventListener("change", () => {
       if (state.project) state.project.realita_mode = $("realita-mode").value;
@@ -1510,6 +1520,23 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
     }));
   };
 
+  // A direct link to the host library should not create an empty video project.
+  const loadVideoProject = async () => {
+    const requested = params.get("project");
+    const project = state.projects.find(p => p.id === requested) || state.projects[0];
+    if (state.boot.incoming_project) {
+      state.project = state.boot.incoming_project;
+    } else if (project) {
+      state.project = (await request("GET", `/projects/${project.id}`)).project;
+    } else {
+      const created = await post("/projects", {name: "Untitled Avatar"});
+      state.project = created.project;
+      state.projects = created.projects;
+    }
+    if (state.run?.active) pollRun();
+    startPulse();
+  };
+
   const boot = async () => {
     applyTheme();
     try {
@@ -1544,26 +1571,14 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
     renderLlm(data.global_llm);
     watchGlobalLlm(renderLlm);
 
-    const urlProject = new URLSearchParams(window.location.search).get("project");
-    if (data.incoming_project) {
-      state.project = data.incoming_project;
-    } else if (urlProject && state.projects.some((p) => p.id === urlProject)) {
-      const opened = await request("GET", `/projects/${urlProject}`);
-      state.project = opened.project;
-    } else if (state.projects.length) {
-      const opened = await request("GET", `/projects/${state.projects[0].id}`);
-      state.project = opened.project;
-    } else {
-      const created = await post("/projects", {name: "Untitled Avatar"});
-      state.project = created.project;
-      state.projects = created.projects;
+    if (state.virtualHostsMode) {
+      bind();
+      applyEngineUi();
+      return;
     }
-    const urlTab = new URLSearchParams(window.location.search).get("tab");
-    if (urlTab === "virtual_hosts") state.virtualHostsMode = true;
+    await loadVideoProject();
     bind();
     renderProject();
-    if (state.run?.active) pollRun();
-    startPulse();
   };
 
   boot().catch((err) => toast(err.message || "Could not open Avatar Studio.", true));

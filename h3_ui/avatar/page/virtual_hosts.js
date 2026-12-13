@@ -58,8 +58,8 @@ export async function pollHostRun(read, onProgress, sleep = (ms) => new Promise(
   }
 }
 
-export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu }) {
-  let catalog = [];
+export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu, createOnOpen = false }) {
+  const hosts = window.H3PodcastAvatar.createCatalog(apiBase);
   let filter = "all";
   let searchQuery = "";
   let selectedId = "";
@@ -192,7 +192,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
 
   const selectHost = async (avatarId, { forceReload = false } = {}) => {
     selectedId = avatarId || "";
-    const item = catalog.find((a) => a.id === selectedId) || null;
+    const item = hosts.findAvatar(selectedId);
     renderGallery();
     if ($("vh-detail-name")) {
       $("vh-detail-name").textContent = item ? `${item.name}${item.zh ? ` · ${item.zh}` : ""}` : "Select a Virtual Host";
@@ -237,16 +237,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     const grid = $("vh-gallery");
     if (!grid) return;
     const q = searchQuery.trim().toLowerCase();
-    const filtered = catalog.filter((item) => {
-      if (filter === "custom" && item.source !== "custom") return false;
-      if (filter !== "all" && filter !== "custom" && item.style !== filter) return false;
-      if (q) {
-        const hay = `${item.name || ""} ${item.zh || ""} ${item.style || ""} ${item.look || ""} ${item.id || ""}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    const filtered = hosts.filterHosts(filter, q);
     if ($("vh-count-pill")) {
+      const catalog = hosts.getCatalog();
       const customCount = catalog.filter((a) => a.source === "custom").length;
       $("vh-count-pill").textContent = `${catalog.length} hosts (${customCount} custom)`;
     }
@@ -274,7 +267,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       }, [
         h("div", { class: "vh-card-media" }, [
           h("img", {
-            src: `${apiBase}/avatars/${encodeURIComponent(item.id)}/thumb${item.asset_rev ? `?v=${encodeURIComponent(item.asset_rev)}` : ""}`,
+            src: hosts.thumbUrl(item.id),
             alt: item.name,
             loading: "lazy",
           }),
@@ -293,13 +286,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
   };
 
   const refresh = async (preferredId = "") => {
-    const data = await req("GET", "/avatars");
-    catalog = Array.isArray(data?.avatars) ? data.avatars : [];
-    const target = preferredId && catalog.some((a) => a.id === preferredId)
-      ? preferredId
-      : (selectedId && catalog.some((a) => a.id === selectedId) ? selectedId : (catalog[0]?.id || ""));
-    if (target) await selectHost(target);
-    else renderGallery();
+    await hosts.loadCatalog(true);
+    const target = hosts.findAvatar(preferredId) || hosts.findAvatar(selectedId) || hosts.getCatalog()[0];
+    await selectHost(target?.id);
   };
 
   // --- Creator Modal ---
@@ -680,8 +669,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       const form = new FormData();
       form.append("file", file);
       const res = await req("POST", "/avatars/upload", form, { form: true });
-      if (Array.isArray(res.avatars)) catalog = res.avatars;
-      await selectHost(res.avatar?.id || catalog[0]?.id || "");
+      hosts.setCatalog(res.avatars);
+      await selectHost(res.avatar?.id || hosts.getCatalog()[0]?.id || "");
       toast?.(res.status || "Imported custom .bcpuppet virtual host.");
     }));
 
@@ -749,7 +738,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
           if ($("vh-layers-status")) $("vh-layers-status").textContent = `${st}${pct}`;
         });
         const res = done?.result || {};
-        if (Array.isArray(res.avatars)) catalog = res.avatars;
+        hosts.setCatalog(res.avatars);
         if (res.layers) layersData = res.layers;
         if ($("btn-vh-upgrade") && selectedId === avatarId && layersData?.dirty) {
           $("btn-vh-upgrade").hidden = true;
@@ -777,7 +766,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       renderLayersGrid();
       try {
         const res = await req("POST", `/avatars/${encodeURIComponent(avatarId)}/layers/rebundle`, {});
-        if (Array.isArray(res.avatars)) catalog = res.avatars;
+        hosts.setCatalog(res.avatars);
         if (res.layers) layersData = res.layers;
         await selectHost(avatarId, { forceReload: true });
         layersTab = "cuts";
@@ -1131,7 +1120,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     let layerRequest = 0;
     const openLayersModal = safely(async () => {
       if (layersBusy) return;
-      const cur = catalog.find((a) => a.id === selectedId);
+      const cur = hosts.findAvatar(selectedId);
       if (!cur || cur.source !== "custom") return;
       if ($("vh-layers-host-pill")) $("vh-layers-host-pill").textContent = cur.name;
       if ($("vh-layers-modal")) $("vh-layers-modal").hidden = false;
@@ -1173,14 +1162,14 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     $("btn-vh-edit-layers")?.addEventListener("click", openLayersModal);
     $("btn-vh-upgrade")?.addEventListener("click", safely(async (event) => {
       const avatarId = selectedId;
-      if (layersBusy || !catalog.some(item => item.id === avatarId && item.can_upgrade)) return;
+      if (layersBusy || !hosts.findAvatar(avatarId)?.can_upgrade) return;
       const button = event.currentTarget;
       layersBusy = true;
       button.disabled = true;
       button.textContent = "Upgrading…";
       try {
         const res = await req("POST", `/avatars/${encodeURIComponent(avatarId)}/layers/rebundle?upgrade=true`);
-        catalog = res.avatars;
+        hosts.setCatalog(res.avatars);
         if (selectedId === avatarId) await selectHost(avatarId, { forceReload: true });
         else window.H3PodcastAvatar?.invalidatePuppet(avatarId);
         toast?.(`Upgraded motion for ${res.avatar.name}.`);
@@ -1220,25 +1209,25 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     }));
 
     $("btn-vh-rename")?.addEventListener("click", safely(async () => {
-      const cur = catalog.find((a) => a.id === selectedId);
+      const cur = hosts.findAvatar(selectedId);
       if (!cur || cur.source !== "custom") return;
       const next = window.prompt("Rename virtual host:", cur.name);
       if (!next || !next.trim() || next.trim() === cur.name) return;
       const res = await req("PATCH", `/avatars/${encodeURIComponent(cur.id)}`, { name: next.trim() });
-      if (Array.isArray(res.avatars)) catalog = res.avatars;
+      hosts.setCatalog(res.avatars);
       await selectHost(cur.id);
       toast?.(res.status || "Renamed virtual host.");
     }));
 
     $("btn-vh-clean")?.addEventListener("click", safely(async (event) => {
-      const cur = catalog.find(a => a.id === selectedId);
+      const cur = hosts.findAvatar(selectedId);
       if (!cur?.has_sources || layersBusy || busy) return;
       if (!window.confirm(`Finished reviewing "${cur.name}"? Permanently remove its local draft, source images and unpublished edits?\n\nThe finished host and thumbnail stay available. You can still play it and inspect cuts. Layer editing and source-based upgrades will no longer be available.`)) return;
       const button = event.currentTarget;
       button.disabled = layersBusy = true;
       try {
         const res = await req("DELETE", `/avatars/${encodeURIComponent(cur.id)}/sources`);
-        catalog = res.avatars;
+        hosts.setCatalog(res.avatars);
         if (res.removed_draft_id && draft?.draft_id === res.removed_draft_id) {
           draft = null;
           failedBuildModel = "";
@@ -1255,12 +1244,12 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     }));
 
     $("btn-vh-delete")?.addEventListener("click", safely(async () => {
-      const cur = catalog.find((a) => a.id === selectedId);
+      const cur = hosts.findAvatar(selectedId);
       if (!cur || cur.source !== "custom") return;
       if (!window.confirm(`Delete custom virtual host "${cur.name}"?`)) return;
       const res = await req("DELETE", `/avatars/${encodeURIComponent(cur.id)}`);
-      if (Array.isArray(res.avatars)) catalog = res.avatars;
-      await selectHost(catalog[0]?.id || "");
+      hosts.setCatalog(res.avatars);
+      await selectHost(hosts.getCatalog()[0]?.id || "");
       toast?.(res.status || "Deleted virtual host.");
     }));
 
@@ -1322,6 +1311,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       if ($("vh-creator-modal")) $("vh-creator-modal").hidden = true;
     };
     $("btn-vh-open-creator")?.addEventListener("click", openModal);
+    if (createOnOpen) openModal();
     $("btn-close-vh-creator")?.addEventListener("click", closeModal);
     $("vh-creator-modal")?.addEventListener("click", (e) => {
       if (e.target === $("vh-creator-modal")) closeModal();
@@ -1439,8 +1429,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         });
         updateRigPipeline(100, "Packed");
         const res = done?.result || {};
-        if (Array.isArray(res.avatars)) catalog = res.avatars;
-        await selectHost(res.avatar?.id || catalog[0]?.id || "");
+        hosts.setCatalog(res.avatars);
+        await selectHost(res.avatar?.id || hosts.getCatalog()[0]?.id || "");
         if ($("vh-create-status")) $("vh-create-status").textContent = "Packed ✓";
         failedBuildModel = "";
         toast?.(res.status || `Created virtual host '${name}'!`);

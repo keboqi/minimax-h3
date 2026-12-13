@@ -907,10 +907,11 @@
   };
 
   const mixer = window.H3PodcastMixer.createMixer({ $, h, toast, fmtTime, getState: () => state });
+  const podcastAvatarPicker = window.H3AvatarPicker?.createPicker({ apiBase: "/podcast/api" });
   function showStageLoadState(canvas, id, loading, error) {
     // Keep the selected portrait visible until the animated layers are ready.
-    canvas.style.backgroundImage = id && (loading || error)
-      ? `url("/podcast/api/avatars/${encodeURIComponent(id)}/thumb")` : "";
+    canvas.style.backgroundImage = podcastAvatarPicker && id && (loading || error)
+      ? `url("${podcastAvatarPicker?.thumbUrl(id)}")` : "";
     canvas.setAttribute("aria-busy", String(loading));
     const slot = canvas.parentElement;
     slot.querySelector(".avatar-retry")?.remove();
@@ -939,23 +940,6 @@
       onLoadState: showStageLoadState,
     })
     : null;
-  const cardAvatarPreview = (window.H3PodcastAvatar && $("card-avatar-preview"))
-    ? window.H3PodcastAvatar.createSingleHostPreview({
-      canvas: $("card-avatar-preview"),
-      small: true,
-      onStateChange: (playing, mode) => {
-        const btn = $("btn-try-avatar");
-        if (btn) btn.textContent = playing ? "■ Stop" : "▶ Try with Voice";
-        const hint = $("card-avatar-audition-hint");
-        if (hint && playing) {
-          hint.textContent = mode === "audio"
-            ? "Speaking with host's bound voice preset (real-time lip-sync + eye/head motion)…"
-            : "Running 5 s lip-sync demo (bind a voice preset to hear their real voice)…";
-        }
-      },
-    })
-    : null;
-  cardAvatarPreview?.startLoop();
   const liveSim = window.H3PodcastLive.createLiveController({
     $,
     h,
@@ -983,9 +967,6 @@
     avatarStage: liveAvatarStage,
   });
 
-  let avatarCatalog = [];
-  let avatarFilter = "all";
-  let avatarCreatorDraft = null;
   let avatarTrackLoadedKey = "";
   let avatarTrackInflightKey = "";
 
@@ -1009,8 +990,12 @@
     if (!state.project) return;
     const spkA = state.project.speakers.host_a;
     const spkB = state.project.speakers.host_b;
-    const avA = ensureHostAvatarCfg(spkA, "host_a");
-    const avB = ensureHostAvatarCfg(spkB, "host_b");
+    const stageHost = (speaker, role) => {
+      const cfg = ensureHostAvatarCfg(speaker, role);
+      return { ...cfg, asset_rev: podcastAvatarPicker?.findAvatar(cfg.avatar_id)?.asset_rev };
+    };
+    const avA = stageHost(spkA, "host_a");
+    const avB = stageHost(spkB, "host_b");
     if ($("mix-avatar-label-a")) $("mix-avatar-label-a").textContent = spkA.name || "Host A";
     if ($("mix-avatar-label-b")) $("mix-avatar-label-b").textContent = spkB.name || "Host B";
     if ($("live-avatar-label-a")) $("live-avatar-label-a").textContent = spkA.name || "Host A";
@@ -1759,7 +1744,7 @@
     const avCfg = ensureHostAvatarCfg(activeCfg, state.hostSlot);
     if ($("card-avatar-enabled")) $("card-avatar-enabled").checked = avCfg.enabled !== false;
     if ($("card-avatar-flip")) $("card-avatar-flip").checked = Boolean(avCfg.flip_x);
-    const avMeta = avatarCatalog.find((a) => a.id === avCfg.avatar_id);
+    const avMeta = podcastAvatarPicker?.findAvatar(avCfg.avatar_id);
     if ($("card-avatar-selected-label")) {
       $("card-avatar-selected-label").textContent = avMeta
         ? `${avMeta.name}${avMeta.zh ? ` · ${avMeta.zh}` : ""}`
@@ -1768,8 +1753,8 @@
     const avThumb = $("card-avatar-thumb");
     const avThumbNone = $("card-avatar-thumb-none");
     if (avThumb && avThumbNone) {
-      if (avCfg.avatar_id) {
-        avThumb.src = `/podcast/api/avatars/${encodeURIComponent(avCfg.avatar_id)}/thumb`;
+      if (avCfg.avatar_id && podcastAvatarPicker) {
+        avThumb.src = podcastAvatarPicker?.thumbUrl(avCfg.avatar_id);
         avThumb.alt = avMeta?.name || avCfg.avatar_id;
         avThumb.hidden = false;
         avThumbNone.hidden = true;
@@ -1778,105 +1763,6 @@
         avThumbNone.hidden = false;
       }
     }
-    const avFiltersEl = $("card-avatar-filters");
-    if (avFiltersEl) {
-      const hasCustom = avatarCatalog.some((a) => a.source === "custom");
-      const filterDefs = [
-        ["all", "All"],
-        ["anime", "Anime"],
-        ["chibi", "Chibi"],
-        ...(hasCustom ? [["custom", "Custom"]] : []),
-      ];
-      if (!filterDefs.some(([k]) => k === avatarFilter)) avatarFilter = "all";
-      avFiltersEl.replaceChildren(...filterDefs.map(([key, label]) =>
-        h("button", {
-          type: "button",
-          class: "btn btn-xs",
-          "aria-pressed": String(avatarFilter === key),
-          text: label,
-          onclick: () => { avatarFilter = key; renderStep2Speakers(); },
-        }),
-      ));
-    }
-    const avGallery = $("card-avatar-gallery");
-    if (avGallery) {
-      const selectAvatarId = guard(async (nextId) => {
-        if (!state.project) return;
-        const cfg = state.project.speakers[state.hostSlot];
-        const cur = ensureHostAvatarCfg(cfg, state.hostSlot);
-        cur.avatar_id = nextId || "";
-        if (nextId) cur.enabled = true;
-        renderStep2Speakers();
-        syncAvatarStages();
-        await persistProject({ speakers: { [state.hostSlot]: { avatar: cur } } });
-      });
-      const filteredAvs = avatarCatalog.filter((a) => {
-        if (avatarFilter === "all") return true;
-        if (avatarFilter === "custom") return a.source === "custom";
-        return a.style === avatarFilter;
-      });
-      const cards = [
-        h("button", {
-          type: "button",
-          role: "option",
-          "aria-selected": String(!avCfg.avatar_id),
-          class: `avatar-card ${!avCfg.avatar_id ? "is-selected" : ""}`,
-          title: "Hide virtual host for this speaker",
-          onclick: () => selectAvatarId(""),
-        },
-          h("div", { class: "avatar-card-none", text: "None" }),
-          h("div", { class: "avatar-card-meta" },
-            h("span", { class: "avatar-card-name", text: "Off" }),
-          ),
-          !avCfg.avatar_id ? h("span", { class: "avatar-card-check", text: "✓", "aria-hidden": "true" }) : null,
-        ),
-        ...filteredAvs.map((a) => {
-          const isSel = avCfg.avatar_id === a.id;
-          return h("button", {
-            type: "button",
-            role: "option",
-            "aria-selected": String(isSel),
-            class: `avatar-card ${isSel ? "is-selected" : ""}`,
-            title: `${a.name}${a.zh ? ` · ${a.zh}` : ""} — ${a.look || a.style}`,
-            onclick: () => selectAvatarId(a.id),
-          },
-            h("img", {
-              class: "avatar-card-img",
-              src: `/podcast/api/avatars/${encodeURIComponent(a.id)}/thumb`,
-              alt: a.name,
-              loading: "lazy",
-            }),
-            h("div", { class: "avatar-card-meta" },
-              h("span", { class: "avatar-card-name", text: a.name }),
-              h("span", { class: "avatar-card-tag", text: a.style === "chibi" ? "Q" : (a.source === "custom" ? "★" : (a.zh || "")) }),
-            ),
-            isSel ? h("span", { class: "avatar-card-check", text: "✓", "aria-hidden": "true" }) : null,
-          );
-        }),
-      ];
-      avGallery.replaceChildren(...cards);
-    }
-    const lookEl = $("card-avatar-look");
-    if (lookEl) {
-      lookEl.textContent = avMeta?.look
-        ? `${avMeta.look} (${avMeta.license || "MIT"})`
-        : "Click any host portrait to assign. MIT BaoCut presets cache automatically.";
-    }
-    const auditionBox = $("card-avatar-audition");
-    if (auditionBox) {
-      auditionBox.hidden = !avCfg.avatar_id;
-    }
-    if (cardAvatarPreview) {
-      cardAvatarPreview.setHost(avCfg);
-      const hintEl = $("card-avatar-audition-hint");
-      if (hintEl && !cardAvatarPreview.playing) {
-        const boundPreset = presets.find((p) => p.key === activeCfg.preset_id);
-        hintEl.textContent = boundPreset
-          ? `Ready to audition with bound voice "${boundPreset.name}".`
-          : "No voice bound yet — clicking Try runs a 5 s lip-sync demo.";
-      }
-    }
-
     if (document.activeElement !== $("design-spk-name")) $("design-spk-name").value = activeCfg.name || "";
     if (document.activeElement !== $("design-spk-desc")) $("design-spk-desc").value = activeCfg.voice_description || "";
     if (document.activeElement !== $("design-spk-text")) $("design-spk-text").value = activeCfg.preview_text || "";
@@ -4003,279 +3889,24 @@
     form.append("project_id", state.project.project_id);
     form.append("role", state.hostSlot);
     const res = await api.post("/avatars/upload", form, { form: true });
-    if (Array.isArray(res.avatars)) avatarCatalog = res.avatars;
+    podcastAvatarPicker?.setCatalog(res.avatars);
     setProjectPayload(res);
     syncAvatarStages();
     toast(res.status || "Imported custom .bcpuppet virtual host.");
   }));
 
-  let avatarCreatorBusy = ""; // "" | "base" | "import" | "build"
-  let avatarCreatorSource = "generate"; // "generate" | "import"
-  let avatarMediaItems = [];
-  let avatarMediaLoaded = false;
-  let avatarSelectedMediaPath = "";
-
-  const applyAvatarDraftPreview = (res) => {
-    if (!res?.draft) return;
-    avatarCreatorDraft = res.draft;
-    if ($("av-create-preview-img") && res.preview_url) {
-      $("av-create-preview-img").src = `${res.preview_url}?t=${Date.now()}`;
-      $("av-create-preview-img").hidden = false;
-    }
-    if ($("av-create-preview-empty")) $("av-create-preview-empty").hidden = true;
-    if ($("av-create-name") && !$("av-create-name").value) {
-      $("av-create-name").value = state.project?.speakers?.[state.hostSlot]?.name || "AI Host";
-    }
-    if ($("av-create-status")) $("av-create-status").textContent = "Base ready ✓";
-  };
-
-  let avatarCreateConfig = null;
-  const isAvatarModelUsable = (modelId, listKey = "base_models") => {
-    const canGpu = Boolean(state.boot?.gpu);
-    const list = avatarCreateConfig?.[listKey];
-    if (Array.isArray(list)) {
-      const hit = list.find((m) => m.id === modelId);
-      if (hit) return hit.requires_gpu ? canGpu : Boolean(hit.available);
-    }
-    if (modelId === "gpt_image" || modelId === "nano_banana" || modelId === "mai_image") return true;
-    return canGpu;
-  };
-
-  const syncAvatarCreatorButtons = (statusOverride = null) => {
-    const canGpu = Boolean(state.boot?.gpu);
-    const baseModelId = $("av-create-model")?.value || "qwen_image21";
-    const editModelId = $("av-create-edit-model")?.value || "ideogram46";
-    const canBase = isAvatarModelUsable(baseModelId, "base_models");
-    const canEdit = isAvatarModelUsable(editModelId, "edit_models");
-    const busy = Boolean(avatarCreatorBusy);
-    if ($("av-create-cpu-note")) $("av-create-cpu-note").hidden = canGpu || (canBase && canEdit);
-    const baseBtn = $("btn-av-create-base");
-    if (baseBtn) {
-      baseBtn.disabled = !canBase || busy;
-      baseBtn.textContent = avatarCreatorBusy === "base"
-        ? "Generating Base Portrait…"
-        : (avatarCreatorDraft ? "1. Regenerate Base Portrait" : "1. Generate Base Portrait");
-    }
-    const buildBtn = $("btn-av-create-build");
-    if (buildBtn) {
-      buildBtn.disabled = !canEdit || busy || !avatarCreatorDraft;
-      buildBtn.textContent = avatarCreatorBusy === "build"
-        ? "Auto-Generating Layers & Packing…"
-        : "2. Auto-Generate Layers & Pack .bcpuppet";
-    }
-    for (const id of [
-      "av-create-model", "av-create-edit-model", "av-create-style", "av-create-custom-style", "av-create-custom-aspect",
-      "av-create-expr", "av-create-prompt", "av-create-ref", "av-create-upload-base", "av-create-name",
-      "btn-av-copy-prompt", "btn-av-copy-prompt-import", "btn-av-create-media-refresh",
-    ]) {
-      if ($(id)) $(id).disabled = busy;
-    }
-    if ($("av-custom-style-box")) {
-      $("av-custom-style-box").hidden = ($("av-create-style")?.value || "anime") !== "custom";
-    }
-    if (statusOverride !== null && $("av-create-status")) {
-      $("av-create-status").textContent = statusOverride;
-    }
-  };
-
-  const renderAvatarMediaGrid = () => {
-    const grid = $("av-create-media-grid");
-    if (!grid) return;
-    if (!avatarMediaItems.length) {
-      grid.replaceChildren(h("div", {
-        class: "small muted",
-        style: "grid-column:1/-1;padding:10px 4px;text-align:center",
-        text: "No raster images found in Media library.",
-      }));
-      return;
-    }
-    grid.replaceChildren(...avatarMediaItems.map((item) => {
-      const selected = item.path === avatarSelectedMediaPath;
-      const btn = h("button", {
-        type: "button",
-        class: `av-media-tile${selected ? " is-selected" : ""}`,
-        role: "option",
-        "aria-selected": String(selected),
-        title: item.caption || item.path,
-        onClick: guard(async () => {
-          if (avatarCreatorBusy) return;
-          avatarSelectedMediaPath = item.path;
-          renderAvatarMediaGrid();
-          const form = new FormData();
-          form.append("media_path", item.path);
-          form.append("style", $("av-create-style")?.value || "anime");
-          form.append("custom_aspect", $("av-create-custom-aspect")?.value || "2:3");
-          avatarCreatorBusy = "import";
-          syncAvatarCreatorButtons("Loading image from Media…");
-          try {
-            const res = await api.post("/avatars/create/import-base", form, { form: true });
-            applyAvatarDraftPreview(res);
-            toast(res.status || "Base portrait loaded from Media!");
-          } catch (err) {
-            if ($("av-create-status")) $("av-create-status").textContent = "Failed";
-            throw err;
-          } finally {
-            avatarCreatorBusy = "";
-            syncAvatarCreatorButtons();
-          }
-        }),
-      }, [
-        h("img", { src: item.thumb, alt: item.caption || "Media image", loading: "lazy" }),
-        h("span", { class: "av-media-tile-cap", text: item.caption || item.path.split(/[\\/]/).pop() || "Image" }),
-      ]);
-      return btn;
-    }));
-  };
-
-  const loadAvatarMediaLibrary = async (query = "") => {
-    const grid = $("av-create-media-grid");
-    if (grid) {
-      grid.replaceChildren(h("div", {
-        class: "small muted",
-        style: "grid-column:1/-1;padding:10px 4px;text-align:center",
-        text: "Loading Media images…",
-      }));
-    }
-    try {
-      const q = encodeURIComponent((query || "").trim());
-      const res = await api.request("GET", `/avatars/media?query=${q}&limit=36`);
-      avatarMediaItems = Array.isArray(res?.items) ? res.items : [];
-      avatarMediaLoaded = true;
-      renderAvatarMediaGrid();
-    } catch {
-      avatarMediaItems = [];
-      if (grid) {
-        grid.replaceChildren(h("div", {
-          class: "small muted",
-          style: "grid-column:1/-1;padding:10px 4px;text-align:center",
-          text: "Media library unavailable here. Use Upload above instead.",
-        }));
-      }
-    }
-  };
-
-  const setAvatarCreatorSource = (src) => {
-    avatarCreatorSource = src === "import" ? "import" : "generate";
-    $("av-create-source-seg")?.querySelectorAll("button").forEach((b) => {
-      b.setAttribute("aria-pressed", String(b.dataset.src === avatarCreatorSource));
-    });
-    if ($("av-create-panel-generate")) $("av-create-panel-generate").hidden = avatarCreatorSource !== "generate";
-    if ($("av-create-panel-import")) $("av-create-panel-import").hidden = avatarCreatorSource !== "import";
-    if ($("av-create-mode-badge")) {
-      if (avatarCreatorSource === "import") {
-        $("av-create-mode-badge").textContent = "Upload / Media";
-      } else {
-        const hasRef = Boolean($("av-create-ref")?.files?.[0]);
-        $("av-create-mode-badge").textContent = hasRef ? "I2I Reference" : "T2I";
-      }
-    }
-    if (avatarCreatorSource === "import" && !avatarMediaLoaded) {
-      loadAvatarMediaLibrary($("av-create-media-search")?.value || "");
-    }
-  };
-
-  const copyAvatarBasePrompt = async ({ forceI2i = null } = {}) => {
-    const prompt = ($("av-create-prompt")?.value || "").trim();
-    const style = $("av-create-style")?.value || "anime";
-    const customStyle = ($("av-create-custom-style")?.value || "").trim();
-    const customAspect = $("av-create-custom-aspect")?.value || "2:3";
-    const hasRef = forceI2i !== null ? Boolean(forceI2i) : Boolean($("av-create-ref")?.files?.[0]);
-    const res = await api.post("/avatars/create/prompt", {
-      prompt,
-      style,
-      custom_style: customStyle,
-      custom_aspect: customAspect,
-      has_reference: hasRef,
-    });
-    if (!res?.prompt) throw new Error("Could not assemble base portrait prompt.");
-    await copyText(res.prompt);
-    toast("Base portrait prompt copied! Generate externally, then upload or pick from Media.");
-  };
-
-  const openAvatarCreatorModal = () => {
-    const modal = $("avatar-creator-modal");
-    if (!modal) return;
-    modal.hidden = false;
-    syncAvatarCreatorButtons();
-    if (state.project) {
-      const slotLabel = state.hostSlot === "host_a" ? "Host A" : "Host B";
-      const spkName = state.project.speakers[state.hostSlot]?.name || slotLabel;
-      if ($("av-create-host-badge")) $("av-create-host-badge").textContent = `${slotLabel} · ${spkName}`;
-      if ($("av-create-name") && !$("av-create-name").value) {
-        $("av-create-name").value = spkName;
-      }
-    }
-  };
-  const closeAvatarCreatorModal = () => {
-    const modal = $("avatar-creator-modal");
-    if (modal) modal.hidden = true;
-  };
-  $("av-create-style")?.addEventListener("change", () => syncAvatarCreatorButtons());
-  $("av-create-model")?.addEventListener("change", () => syncAvatarCreatorButtons());
-  $("av-create-edit-model")?.addEventListener("change", () => syncAvatarCreatorButtons());
-  $("av-create-source-seg")?.addEventListener("click", (e) => {
-    const btn = e.target.closest("button[data-src]");
-    if (!btn || avatarCreatorBusy) return;
-    setAvatarCreatorSource(btn.dataset.src);
-  });
-  $("btn-av-copy-prompt")?.addEventListener("click", guard(async () => {
-    await copyAvatarBasePrompt();
-  }));
-  $("btn-av-copy-prompt-import")?.addEventListener("click", guard(async () => {
-    await copyAvatarBasePrompt({ forceI2i: Boolean($("av-create-copy-i2i")?.checked) });
-  }));
-  $("av-create-upload-base")?.addEventListener("change", guard(async (e) => {
-    const file = e.target.files?.[0];
-    if (!file || avatarCreatorBusy) return;
-    avatarSelectedMediaPath = "";
-    renderAvatarMediaGrid();
-    const form = new FormData();
-    form.append("file", file);
-    form.append("style", $("av-create-style")?.value || "anime");
-    form.append("custom_aspect", $("av-create-custom-aspect")?.value || "2:3");
-    avatarCreatorBusy = "import";
-    syncAvatarCreatorButtons("Loading uploaded portrait…");
-    try {
-      const res = await api.post("/avatars/create/import-base", form, { form: true });
-      applyAvatarDraftPreview(res);
-      toast(res.status || "Base portrait uploaded!");
-    } catch (err) {
-      if ($("av-create-status")) $("av-create-status").textContent = "Failed";
-      throw err;
-    } finally {
-      avatarCreatorBusy = "";
-      syncAvatarCreatorButtons();
-    }
-  }));
-  $("btn-av-create-media-refresh")?.addEventListener("click", guard(async () => {
-    await loadAvatarMediaLibrary($("av-create-media-search")?.value || "");
-  }));
-  let avatarMediaSearchTimer = null;
-  $("av-create-media-search")?.addEventListener("input", (e) => {
-    if (avatarMediaSearchTimer) clearTimeout(avatarMediaSearchTimer);
-    const val = e.target.value || "";
-    avatarMediaSearchTimer = setTimeout(() => {
-      loadAvatarMediaLibrary(val);
-    }, 220);
-  });
-  $("btn-toggle-avatar-creator")?.addEventListener("click", openAvatarCreatorModal);
-  const podcastAvatarPicker = window.H3AvatarPicker?.createPicker({
-    apiBase: "/podcast/api",
-    onCatalogChange(list) {
-      if (Array.isArray(list)) avatarCatalog = list;
-    },
-  });
+  $("btn-open-host-creator")?.addEventListener("click", podcastAvatarPicker?.openCreator);
   $("btn-open-avatar-picker")?.addEventListener("click", () => {
-    if (!podcastAvatarPicker || !state.project) return;
+    if (!state.project) return;
     const role = state.hostSlot;
     const activeCfg = state.project.speakers[role];
     const avCfg = ensureHostAvatarCfg(activeCfg, role);
     const presets = state.boot?.speakers || [];
     const boundPreset = presets.find((p) => p.key === activeCfg.preset_id);
     const previewAudioUrl = activeCfg.preset_id
-      ? `/podcast/api/speaker/audio?key=${encodeURIComponent(activeCfg.preset_id)}`
+      ? `/podcast/api/speakers/audio?key=${encodeURIComponent(activeCfg.preset_id)}`
       : "";
-    podcastAvatarPicker.open({
+    podcastAvatarPicker?.open({
       speakerName: activeCfg.name || (role === "host_a" ? "Host A" : "Host B"),
       avatarId: avCfg.avatar_id || "",
       enabled: avCfg.enabled !== false,
@@ -4286,7 +3917,6 @@
       previewHint: boundPreset
         ? `Ready to audition with bound voice "${boundPreset.name}".`
         : "No voice bound yet — clicking Try runs a 5 s lip-sync demo.",
-      onCreateAI: () => openAvatarCreatorModal(),
       onSelect: guard(async (nextCfg) => {
         if (!state.project) return;
         const cfg = state.project.speakers[role];
@@ -4300,140 +3930,6 @@
       }),
     });
   });
-  $("btn-try-avatar")?.addEventListener("click", guard(async () => {
-    if (!cardAvatarPreview || !state.project) return;
-    if (cardAvatarPreview.playing) {
-      cardAvatarPreview.stop();
-      renderStep2Speakers();
-      return;
-    }
-    const cfg = state.project.speakers[state.hostSlot];
-    const avCfg = ensureHostAvatarCfg(cfg, state.hostSlot);
-    if (!avCfg.avatar_id) {
-      toast("Select a virtual host portrait first.", true);
-      return;
-    }
-    await cardAvatarPreview.setHost(avCfg);
-    const presets = state.boot?.speakers || [];
-    const bound = presets.find((p) => p.key === cfg.preset_id);
-    if (bound) {
-      await cardAvatarPreview.playAudioUrl(`/podcast/api/speakers/audio?key=${encodeURIComponent(bound.key)}`);
-    } else {
-      cardAvatarPreview.playDemoSpeech(5.0);
-    }
-  }));
-  $("btn-try-avatar-smile")?.addEventListener("click", () => {
-    cardAvatarPreview?.triggerReaction("smile", 2.0, -4);
-  });
-  $("btn-try-avatar-surprised")?.addEventListener("click", () => {
-    cardAvatarPreview?.triggerReaction("surprised", 1.6, 3);
-  });
-  $("btn-close-avatar-creator")?.addEventListener("click", closeAvatarCreatorModal);
-  $("avatar-creator-modal")?.addEventListener("click", (e) => {
-    if (e.target === $("avatar-creator-modal")) closeAvatarCreatorModal();
-  });
-  document.addEventListener?.("keydown", (e) => {
-    if (e.key === "Escape" && $("avatar-creator-modal") && !$("avatar-creator-modal").hidden) {
-      closeAvatarCreatorModal();
-    }
-  });
-
-  $("av-create-ref")?.addEventListener("change", (e) => {
-    const hasFile = Boolean(e.target.files?.[0]);
-    if ($("av-create-mode-badge")) $("av-create-mode-badge").textContent = hasFile ? "I2I Reference" : "T2I";
-  });
-
-  $("btn-av-create-base")?.addEventListener("click", guard(async () => {
-    if (!state.project || avatarCreatorBusy) return;
-    const prompt = ($("av-create-prompt")?.value || "").trim();
-    const refFile = $("av-create-ref")?.files?.[0] || null;
-    if (!prompt && !refFile) {
-      toast("Enter a character description or choose a reference image first.", true);
-      return;
-    }
-    const form = new FormData();
-    form.append("prompt", prompt);
-    form.append("style", $("av-create-style")?.value || "anime");
-    form.append("custom_style", ($("av-create-custom-style")?.value || "").trim());
-    form.append("custom_aspect", $("av-create-custom-aspect")?.value || "2:3");
-    form.append("base_model", $("av-create-model")?.value || "qwen_image21");
-    form.append("project_id", state.project.project_id);
-    if (refFile) form.append("reference_image", refFile);
-    avatarCreatorBusy = "base";
-    syncAvatarCreatorButtons("Generating base portrait…");
-    try {
-      const started = await api.post("/avatars/create/base", form, { form: true });
-      const done = await waitForRun(started.run.id, {
-        initialStatus: "Generating base virtual host portrait (Ideogram 4.6 Dev)…",
-        metaLabel: "stage · avatar base",
-        onProgress: (r) => {
-          const st = r?.progress?.stage || r?.status || "Generating…";
-          if ($("av-create-status")) $("av-create-status").textContent = st;
-        },
-      });
-      const res = done?.result || {};
-      if (res.draft) {
-        applyAvatarDraftPreview(res);
-        toast(res.status || "Base portrait generated!");
-      }
-    } catch (err) {
-      if ($("av-create-status")) $("av-create-status").textContent = "Failed";
-      throw err;
-    } finally {
-      avatarCreatorBusy = "";
-      syncAvatarCreatorButtons();
-      $("run-pill").hidden = true;
-      showRunProgress("");
-    }
-  }));
-
-  $("btn-av-create-build")?.addEventListener("click", guard(async () => {
-    if (!state.project || avatarCreatorBusy || !avatarCreatorDraft?.draft_id) {
-      if (!avatarCreatorDraft?.draft_id) toast("Generate a base portrait first.", true);
-      return;
-    }
-    const name = ($("av-create-name")?.value || state.project.speakers[state.hostSlot]?.name || "AI Host").trim();
-    const expr = $("av-create-expr")?.value || "standard";
-    const editModel = $("av-create-edit-model")?.value || "ideogram46";
-    avatarCreatorBusy = "build";
-    syncAvatarCreatorButtons("Starting layer edits…");
-    try {
-      const started = await api.post("/avatars/create/build", {
-        draft_id: avatarCreatorDraft.draft_id,
-        name,
-        expression_preset: expr,
-        edit_model: editModel,
-        project_id: state.project.project_id,
-        role: state.hostSlot,
-      });
-      const done = await waitForRun(started.run.id, {
-        initialStatus: "Auto-generating .bcpuppet layers with Ideogram 4.6 Dev…",
-        metaLabel: "stage · avatar build",
-        onProgress: (r) => {
-          const st = r?.progress?.stage || r?.status || "Building layers…";
-          const pct = typeof r?.progress?.percent === "number" ? ` (${r.progress.percent}%)` : "";
-          if ($("av-create-status")) $("av-create-status").textContent = `${st}${pct}`;
-        },
-      });
-      const res = done?.result || {};
-      if (Array.isArray(res.avatars)) avatarCatalog = res.avatars;
-      if (res.project) setProjectPayload(res);
-      else renderStep2Speakers();
-      syncAvatarStages();
-      if ($("av-create-status")) $("av-create-status").textContent = "Packed & bound ✓";
-      toast(res.status || `Created virtual host '${name}'!`);
-      closeAvatarCreatorModal();
-    } catch (err) {
-      if ($("av-create-status")) $("av-create-status").textContent = "Failed";
-      throw err;
-    } finally {
-      avatarCreatorBusy = "";
-      syncAvatarCreatorButtons();
-      $("run-pill").hidden = true;
-      showRunProgress("");
-    }
-  }));
-
   const bindStageToggle = (btnId, gridId) => {
     $(btnId)?.addEventListener("click", (e) => {
       const grid = $(gridId);
@@ -5336,35 +4832,11 @@
     state.musicLibrary = boot.music_library || [];
     state.vram = boot.vram;
     liveSim.scenarios = boot.live_scenarios || [];
-    api.request("GET", "/avatars").then((res) => {
-      avatarCatalog = Array.isArray(res?.avatars) ? res.avatars : [];
+    podcastAvatarPicker?.loadCatalog().then(() => {
       if (state.project) {
         renderStep2Speakers();
         syncAvatarStages();
       }
-    }).catch(() => {});
-    api.request("GET", "/avatars/create/config").then((cfg) => {
-      avatarCreateConfig = cfg || null;
-      if (cfg?.base_system_prompt && $("av-create-sysprompt")) {
-        $("av-create-sysprompt").textContent = cfg.base_system_prompt;
-      }
-      if (Array.isArray(cfg?.base_models) && $("av-create-model")) {
-        $("av-create-model").replaceChildren(...cfg.base_models.map((m) =>
-          h("option", { value: m.id, selected: m.id === cfg.default_base_model, text: m.label }),
-        ));
-      }
-      if (Array.isArray(cfg?.edit_models) && $("av-create-edit-model")) {
-        $("av-create-edit-model").replaceChildren(...cfg.edit_models.map((m) =>
-          h("option", { value: m.id, selected: m.id === cfg.default_edit_model, text: m.label }),
-        ));
-      }
-      if (Array.isArray(cfg?.styles) && $("av-create-style")) {
-        const curStyle = $("av-create-style").value || "anime";
-        $("av-create-style").replaceChildren(...cfg.styles.map((s) =>
-          h("option", { value: s.id, selected: s.id === curStyle, text: s.label }),
-        ));
-      }
-      syncAvatarCreatorButtons();
     }).catch(() => {});
 
     const musicModelSel = $("music-gen-model");

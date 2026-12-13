@@ -412,7 +412,9 @@ def install_avatar_routes(
             }
 
         headers = preview_headers(revision)
-        if (not v or v == revision) and request.headers.get("if-none-match") == headers["ETag"]:
+        if v and v != revision:
+            return Response(status_code=409, headers={"Cache-Control": "no-store"})
+        if request.headers.get("if-none-match") == headers["ETag"]:
             return Response(status_code=304, headers=headers)
         revision, model, images = store.preview_textures(avatar_id, expressions=expressions)
         if v and v != revision:
@@ -599,14 +601,15 @@ def install_avatar_routes(
         raw = await file.read(hosts.MAX_CUSTOM_PUPPET_BYTES + 1)
         if len(raw) > hosts.MAX_CUSTOM_PUPPET_BYTES:
             raise H3Error("Avatar package exceeds the 48 MB size limit.")
-        entry = avatar_store().import_custom_bcpuppet(
+        store = avatar_store()
+        entry = store.import_custom_bcpuppet(
             file.filename or "custom.bcpuppet",
             raw,
             display_name=name,
         )
         out: dict[str, Any] = {
             "avatar": entry,
-            "avatars": avatar_store().list_presets(),
+            "avatars": store.list_presets(),
             "status": f"Imported virtual host '{entry['name']}'.",
         }
         pid = str(project_id or "").strip()
@@ -619,10 +622,11 @@ def install_avatar_routes(
     @guarded
     def rename_avatar_route(avatar_id: str, body: dict = Body(...)):
         new_name = str(body.get("name") or "").strip()
-        entry = avatar_store().rename_custom_avatar(avatar_id, new_name)
+        store = avatar_store()
+        entry = store.rename_custom_avatar(avatar_id, new_name)
         return {
             "avatar": entry,
-            "avatars": avatar_store().list_presets(),
+            "avatars": store.list_presets(),
             "status": f"Renamed virtual host to '{entry['name']}'.",
         }
 
@@ -636,10 +640,11 @@ def install_avatar_routes(
     @app.delete(f"{api}/avatars/{{avatar_id}}", include_in_schema=False)
     @guarded
     def delete_avatar_route(avatar_id: str):
-        removed = avatar_store().delete_custom_avatar(avatar_id)
+        store = avatar_store()
+        removed = store.delete_custom_avatar(avatar_id)
         if not removed:
             raise HTTPException(status_code=404, detail="Custom avatar not found")
         return {
-            "avatars": avatar_store().list_presets(),
+            "avatars": store.list_presets(),
             "status": f"Deleted custom avatar '{avatar_id}'.",
         }

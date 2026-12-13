@@ -1,5 +1,5 @@
 // Cast view and local controls for Soundstage.
-export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAvatarCreator = null, avatarMeta = null}) {
+export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAvatarCreator = null, avatarMeta = null, avatarThumb = null}) {
   let playingUrl = null;
   function toggleInlinePreview(event, url) {
     event.stopPropagation();
@@ -108,7 +108,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       const avEnabled = speaker.avatar?.enabled !== false;
       const avatarBadge = avId
         ? h("span", {class: `cast-avatar has-img${avEnabled ? "" : " is-muted"}`, "aria-hidden": "true"},
-            h("img", {src: `/soundstage/api/avatars/${encodeURIComponent(avId)}/thumb`, alt: "", loading: "lazy"}))
+            h("img", {src: avatarThumb?.(avId), alt: "", loading: "lazy"}))
         : h("span", {class: "cast-avatar", "aria-hidden": "true"}, [...speaker.name.trim()][0] || "?");
       return h("div", {
         class: `cast-card${working ? " working" : ""}${speaker.ready ? " has-voice" : ""}${speaker.needs_transcript ? " needs-transcript" : ""}`,
@@ -255,7 +255,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
           ),
           h("div", {class: "h3-av-summary"},
             av.avatar_id
-              ? h("img", {class: "h3-av-summary-thumb", src: `/soundstage/api/avatars/${encodeURIComponent(av.avatar_id)}/thumb`, alt: label})
+              ? h("img", {class: "h3-av-summary-thumb", src: avatarThumb?.(av.avatar_id), alt: label})
               : h("div", {class: "h3-av-summary-thumb"}, "Off"),
             h("div", {class: "h3-av-summary-body"},
               h("span", {class: "h3-av-summary-name"}, label),
@@ -263,7 +263,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
             ),
             h("div", {class: "h3-av-summary-actions"},
               h("button", {type: "button", class: "btn btn-small", onclick: () => openAvatarPicker(speaker)}, "Choose Avatar…"),
-              openAvatarCreator ? h("button", {type: "button", class: "btn btn-small btn-primary", onclick: () => openAvatarCreator(speaker)}, "✨ Create") : null,
+              openAvatarCreator ? h("button", {type: "button", class: "btn btn-small btn-primary", title: "Create in Avatar Studio (opens in a new tab)", onclick: openAvatarCreator}, "✨ Create") : null,
             ),
           ),
         );
