@@ -191,8 +191,11 @@ function renderSteps() {
 function renderTop() {
   const list = document.getElementById("project-list");
   const current = app.project?.name || "";
-  list.innerHTML = `<option value="">${app.projects.length ? "Choose a project…" : "No saved projects"}</option>`
-    + app.projects.map((name) => `<option ${name === current ? "selected" : ""}>${esc(name)}</option>`).join("");
+  const showPlaceholder = !current || !app.projects.includes(current);
+  list.innerHTML = (showPlaceholder
+    ? `<option value="">${app.projects.length ? "Choose a project…" : "No saved projects"}</option>`
+    : "")
+    + app.projects.map((name) => `<option value="${esc(name)}" ${name === current ? "selected" : ""}>${esc(name)}</option>`).join("");
   document.getElementById("project-status").textContent = current ? `Project: ${current}` : "Unsaved draft";
   const renameBtn = document.getElementById("project-rename");
   const deleteBtn = document.getElementById("project-delete");
@@ -614,9 +617,11 @@ function applyProject(data, {keepSettings = false} = {}) {
   setSession(data.session, {keepSettings: true});
 }
 
+let projectLoadSeq = 0;
+
 async function loadProject(name = document.getElementById("project-list").value) {
   if (!name) {
-    toast("Choose a saved project first.", {error: true});
+    renderTop();
     return;
   }
   if (isProjectDirty() && (app.source || app.sessionId)
@@ -624,12 +629,16 @@ async function loadProject(name = document.getElementById("project-list").value)
     renderTop();
     return;
   }
+  const seq = ++projectLoadSeq;
   try {
     const data = await api.post("project/load", {name, include_player: false});
+    if (seq !== projectLoadSeq) return;
     applyProject(data);
     toast(`Opened ${name}.`);
     go(data.session.board.lines.length ? "review" : "source");
   } catch (error) {
+    if (seq !== projectLoadSeq) return;
+    renderTop();
     toast(error.message, {error: true});
   }
 }
@@ -784,7 +793,15 @@ function bindChrome() {
     const step = event.target.closest("[data-screen]");
     if (step && !step.disabled) go(step.dataset.screen);
   });
-  document.getElementById("project-load").addEventListener("click", () => loadProject());
+  document.getElementById("project-list").addEventListener("change", (event) => {
+    const name = event.target.value;
+    if (!name) {
+      renderTop();
+      return;
+    }
+    if (name === app.project?.name) return;
+    loadProject(name);
+  });
   document.getElementById("project-new").addEventListener("click", () => {
     if (!app.project && (app.source || app.sessionId || app.manualReply)
         && !window.confirm("Leave this unsaved draft and start a new project?")) return;
