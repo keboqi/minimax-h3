@@ -1769,3 +1769,61 @@ def test_slicer_ignores_black_coat_outlines_in_partmap(tmp_path: Path):
     assert layers["face"]["y"] + layers["face"]["h"] < 260
 
 
+def test_cloud_layer_edits_run_in_parallel_after_partmap(tmp_path: Path, monkeypatch):
+    """Cloud edit models run partmap first, then fan out remaining layers concurrently."""
+    import threading
+    from h3_app.virtual_hosts import creator
+
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setenv("GPT_IMAGE_API_URL", "https://primary.example.test/v1")
+    monkeypatch.setenv("GPT_IMAGE_API_KEY", "k1")
+    monkeypatch.setenv("GPT_IMAGE_API_FAILBACK_URL", "https://failback.example.test/v1")
+    monkeypatch.setenv("GPT_IMAGE_API_FAILBACK_KEY", "k2")
+
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    order: list[str] = []
+    barrier = threading.Barrier(3, timeout=5)
+
+    def _fake_edit(*, prompt, **_kw):
+        nonlocal active, peak
+        if "segmentation map" in prompt:
+            order.append("partmap")
+            return paths["partmap"]
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            order.append("other")
+        try:
+            barrier.wait()
+        finally:
+            with lock:
+                active -= 1
+        return paths["bald"]
+
+    monkeypatch.setattr(creator, "_run_layer_edit", _fake_edit)
+    creator._render_layers(
+        keys=["partmap", "bald", "lids", "mouth_open"],
+        base=paths["base"],
+        output=out,
+        width=256,
+        height=384,
+        edit_model="gpt_image",
+        snapback=True,
+        seed=-1,
+        steps=12,
+        services=None,
+        runtime=None,
+        report=lambda _m: None,
+        resume=True,
+    )
+    assert order[0] == "partmap"
+    assert peak == 3
+    assert creator.layer_edit_concurrency("ideogram46") == 1
+    assert creator.layer_edit_concurrency("gpt_image") == 8
+
+
+

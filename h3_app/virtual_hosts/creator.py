@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextvars
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
+from threading import Lock
 from typing import Any, Callable
 import uuid
 
@@ -29,7 +32,7 @@ from .prompts import (
 from .providers import (
     BASE_IMAGE_MODELS, DEFAULT_BASE_IMAGE_MODEL, DEFAULT_EDIT_IMAGE_MODEL, EDIT_IMAGE_MODELS,
     _run_base_image_model, _run_layer_edit, image_model_available as image_model_available,
-    private_image_runtime,
+    layer_edit_concurrency, private_image_runtime,
 )
 from .slicer import LayerQualityError, _chroma_key_rgba, slice_and_pack_bcpuppet, validate_partmap
 
@@ -219,13 +222,14 @@ def _render_layers(
     runtime: RuntimeConfig, report: Callable[[str], None], note: str = "",
     resume: bool = False,
 ) -> None:
-    """Render sequentially so local GPU jobs and provider output paths never overlap."""
+    """Render edit layers (sequential for local GPU, parallel for cloud API models)."""
     specs = _editable_layer_specs()
     label = EDIT_IMAGE_MODELS[edit_model]["label"]
     # Only interrupted draft builds can resume. An explicit regeneration always
     # requests fresh samples, even if the seed and prompt haven't changed.
     checkpoint = output / "pending.json"
     completed: dict[str, str] = {}
+    base_hash = ""
     if resume:
         base_hash = hashlib.sha256(base.read_bytes()).hexdigest()
         if checkpoint.is_file():
@@ -236,29 +240,40 @@ def _render_layers(
             except (OSError, ValueError):
                 pass
 
-    for index, key in enumerate(keys, 1):
+    total = len(keys)
+    state_lock = Lock()
+    done_count = 0
+
+    def _run_one(key: str) -> None:
+        nonlocal done_count
         spec = specs[key]
         target = output / spec["filename"]
         prompt = spec["prompt"] + (f" Additional adjustment: {note}" if note else "")
         align = snapback and spec["snapback"]
-        prefix = f"[{index}/{len(keys)}] {label}"
+        signature = ""
         if resume:
             inputs = [base_hash, edit_model, prompt, width, height, align, seed, steps]
             signature = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
-            if completed.get(key) == signature and target.is_file():
+            with state_lock:
+                cached = completed.get(key) == signature and target.is_file()
+            if cached:
                 try:
                     _check_layer(target, key, spec["label"])
                 except H3Error:
                     pass
                 else:
-                    report(f"{prefix}: reusing {spec['label']}")
-                    continue
+                    with state_lock:
+                        done_count += 1
+                        report(f"[{done_count}/{total}] {label}: reusing {spec['label']}")
+                    return
             # Invalidate a previous signature before replacing its image.
-            if key in completed:
-                del completed[key]
-                atomic_write_json(checkpoint, completed)
+            with state_lock:
+                if key in completed:
+                    del completed[key]
+                    atomic_write_json(checkpoint, completed)
 
-        report(f"{prefix}: {spec['label']}…")
+        with state_lock:
+            report(f"[{min(done_count + 1, total)}/{total}] {label}: {spec['label']}…")
         with private_image_runtime(runtime) as private:
             result = _run_layer_edit(
                 edit_model=edit_model, prompt=prompt, width=width, height=height,
@@ -267,9 +282,43 @@ def _render_layers(
             )
             shutil.copyfile(result, target)
         _check_layer(target, key, spec["label"])
-        if resume:
-            completed[key] = signature
-            atomic_write_json(checkpoint, completed)
+        with state_lock:
+            if resume:
+                completed[key] = signature
+                atomic_write_json(checkpoint, completed)
+            done_count += 1
+            report(f"[{done_count}/{total}] {label}: {spec['label']} ✓")
+
+    max_workers = layer_edit_concurrency(edit_model)
+    if max_workers <= 1 or total <= 1:
+        for key in keys:
+            _run_one(key)
+        return
+
+    # Always run and validate partmap first so a bad segmentation map fails fast
+    # before fanning out the remaining cloud layer edits in parallel.
+    remaining = list(keys)
+    if "partmap" in remaining:
+        remaining.remove("partmap")
+        _run_one("partmap")
+
+    if not remaining:
+        return
+    workers = min(max_workers, len(remaining))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(contextvars.copy_context().run, _run_one, key)
+            for key in remaining
+        ]
+        first_err: BaseException | None = None
+        for fut in as_completed(futures):
+            err = fut.exception()
+            if err is not None and first_err is None:
+                first_err = err
+                for pending in futures:
+                    pending.cancel()
+        if first_err is not None:
+            raise first_err
 
 
 def build_puppet_from_draft(

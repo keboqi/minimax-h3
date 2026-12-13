@@ -28,7 +28,12 @@ from h3_app.generation.requests import (
     MossImageRequest,
     QwenImage21Request,
 )
-from h3_app.gpt_image import DEFAULT_GPT_IMAGE_MODELS, GPT_IMAGE_QUALITY, gpt_image_credentials
+from h3_app.gpt_image import (
+    DEFAULT_GPT_IMAGE_MODELS,
+    GPT_IMAGE_QUALITY,
+    gpt_image_credentials,
+    gpt_image_max_concurrency,
+)
 from h3_app.hosted_image import HOSTED_IMAGE_PROVIDERS, MAI_IMAGE, NANO_BANANA, hosted_image_endpoint
 from h3_models import QWEN_IMAGE21_MODEL_CHOICES, QWEN_IMAGE21_TEXT_ENCODER_CHOICES
 
@@ -121,6 +126,18 @@ def image_model_available(model_key: str, *, gpu_available: bool) -> bool:
     if model_key in (NANO_BANANA, MAI_IMAGE):
         return hosted_image_endpoint(model_key) is not None
     return False
+
+
+def layer_edit_concurrency(edit_model: str) -> int:
+    """Maximum parallel layer edits for an edit model (1 for local GPU, up to API concurrency for cloud)."""
+    model_key = edit_model if edit_model in EDIT_IMAGE_MODELS else DEFAULT_EDIT_IMAGE_MODEL
+    spec = EDIT_IMAGE_MODELS[model_key]
+    if spec.get("requires_gpu", True):
+        return 1
+    if model_key == "gpt_image":
+        creds = gpt_image_credentials()
+        return max(1, gpt_image_max_concurrency(DEFAULT_GPT_IMAGE_MODELS, creds.default_endpoints, credentials=creds))
+    return 4
 
 
 @contextmanager
