@@ -251,8 +251,14 @@
     playing: true,
     recording: false,
     generating: false,
+    finetuning: false,
     applying: false,
     autoUpdatePrompt: true,
+
+    // Finetune (surgical patch) state
+    finetuneInstruction: "",
+    finetuneNote: "",
+    prevFinetuneSnapshot: null,
 
     // Script & prompt state
     scriptId: null,
@@ -698,7 +704,7 @@
   };
 
   const updateStageStatusUI = () => {
-    const busy = state.recording || state.applying || state.generating;
+    const busy = state.recording || state.applying || state.generating || state.finetuning;
     refs.body.inert = busy;
     refs.tabStudio.disabled = refs.tabLibrary.disabled = busy;
     if (refs.stageMsg) {
@@ -1047,16 +1053,30 @@
           const videoTag = `<Video ${state.targetSlotIndex}>`;
           const adapted = adaptedForSlot(videoTag);
           const linkMedia = (name) => {
-            // The storyboard stores a generated basename. Keep unsaved edits local to this tab.
+            // The storyboard stores a generated basename. Persist server-side so Edit 3D reloads the exact script across reloads/devices.
+            const snapshot = scriptSnapshot();
+            const directive = state.autoUpdatePrompt ? adapted.directive : registry.get(existing?.name)?.directive;
             const key = REGISTRY_KEY + ":" + registry._key(name);
             try {
               if (state.builtin) sessionStorage.removeItem(key);
-              else sessionStorage.setItem(key, JSON.stringify(scriptSnapshot()));
+              else sessionStorage.setItem(key, JSON.stringify(snapshot));
             } catch {}
             registry.link(name, {
               scriptId: state.scriptId, title: state.title,
-              directive: state.autoUpdatePrompt ? adapted.directive : registry.get(existing?.name)?.directive,
+              directive,
             });
+            apiJson("/links", {
+              method: "POST",
+              body: JSON.stringify({
+                media_name: name,
+                ...snapshot,
+                id: state.scriptId,
+                script_id: state.scriptId,
+                builtin: state.builtin,
+                raw_prompt: state.rawPrompt,
+                directive: directive || "",
+              }),
+            }).catch(() => {});
           };
           if (typeof state.hostOpts?.onApply === "function") {
             await state.hostOpts.onApply({
@@ -1227,6 +1247,119 @@
         )
       );
     }
+
+    // Finetune Current Script (surgical search-and-replace patch via built-in LLM)
+    const finetuneInput = h("input", {
+      type: "text",
+      className: "mg-input",
+      style: "flex:1 1 200px;",
+      value: state.finetuneInstruction,
+      placeholder: "Tweak without regenerating (e.g. orbit faster, raise camera, brighter flash)…",
+      "aria-label": "Natural language script tweak",
+      oninput: (e) => { state.finetuneInstruction = e.target.value; },
+      onkeydown: (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          finetuneBtn.click();
+        }
+      },
+    });
+    const runFinetune = async () => {
+      const instruction = String(state.finetuneInstruction || "").trim();
+      if (!instruction) { finetuneInput.focus(); return; }
+      if (!String(state.scriptCode || "").trim()) {
+        alert("Generate, paste, or load a Three.js script before finetuning.");
+        return;
+      }
+      const host = state.hostOpts;
+      const beforeSnapshot = {
+        ...scriptSnapshot(),
+        id: state.scriptId,
+        builtin: state.builtin,
+      };
+      state.finetuning = true;
+      updateStageStatusUI();
+      finetuneBtn.disabled = true;
+      finetuneBtn.textContent = "Patching…";
+      try {
+        const data = await apiJson("/finetune", {
+          method: "POST",
+          body: JSON.stringify({
+            current_script: state.scriptCode,
+            instruction,
+            raw_prompt: state.rawPrompt,
+            duration: state.duration,
+            aspect: state.aspect,
+            video_tag: `<Video ${state.targetSlotIndex}>`,
+            color_map: state.colorMap,
+            prompt_directive: state.promptDirective,
+            backend: state.selectedProvider,
+          }),
+        });
+        if (state.hostOpts !== host || !state.dialog.open) return;
+        state.prevFinetuneSnapshot = beforeSnapshot;
+        state.finetuneInstruction = "";
+        const badge = data.patch_mode === "diff"
+          ? `Patched · ${data.edits_applied} ${data.edits_applied === 1 ? "edit" : "edits"}`
+          : "Updated script";
+        state.finetuneNote = data.summary ? `${badge} — ${data.summary}` : badge;
+        state.finetuning = false;
+        state.builtin = false;
+        state.review = false;
+        state.scriptCode = data.script || state.scriptCode;
+        state.colorMap = normalizeColors(data.color_map);
+        if (data.prompt_directive) state.promptDirective = data.prompt_directive;
+        state.llmSource = data.llm_source || state.llmSource;
+        state.recordedBlob = null;
+        state.recordedDirty = true;
+        renderBody();
+      } catch (err) {
+        if (state.hostOpts === host && state.dialog.open) alert(err.message || String(err));
+      } finally {
+        if (state.hostOpts !== host) return;
+        state.finetuning = false;
+        updateStageStatusUI();
+        finetuneBtn.disabled = false;
+        finetuneBtn.textContent = "Apply Tweak";
+      }
+    };
+    const finetuneBtn = h("button", {
+      type: "button",
+      className: "mg-btn soft",
+      disabled: state.finetuning || !state.scriptCode,
+      text: state.finetuning ? "Patching…" : "Apply Tweak",
+      onclick: runFinetune,
+    });
+    const undoFinetuneBtn = state.prevFinetuneSnapshot
+      ? h("button", {
+          type: "button",
+          className: "mg-btn",
+          text: "Undo",
+          title: "Revert the last script tweak",
+          onclick: () => {
+            const snap = state.prevFinetuneSnapshot;
+            state.prevFinetuneSnapshot = null;
+            state.finetuneNote = "Reverted last tweak.";
+            loadScriptIntoStudio(snap, { switchTab: false, seedPrompt: false });
+          },
+        })
+      : null;
+
+    right.append(
+      h("div", { className: "mg-card mg-finetune-card" },
+        h("div", { className: "mg-between" },
+          h("div", { className: "mg-row" },
+            h("strong", { style: "font-size:12px;", text: "Finetune Current Script" }),
+            h("span", { className: "mg-pill mg-mono good", text: "Surgical Patch" })
+          ),
+          undoFinetuneBtn
+        ),
+        h("div", { className: "mg-row", style: "flex-wrap:nowrap;" }, finetuneInput, finetuneBtn),
+        state.finetuneNote
+          ? h("span", { className: "mg-muted", style: "font-size:11.5px;", text: state.finetuneNote })
+          : null
+      )
+    );
 
     // Code editor box
     refs.compilePill = h("span", { className: "mg-pill mg-mono good", text: "OK · 0 errors" });
@@ -1599,6 +1732,10 @@
     if (state.dialog.open) return;
     state.hostOpts = opts;
     state.generating = false;
+    state.finetuning = false;
+    state.finetuneInstruction = "";
+    state.finetuneNote = "";
+    state.prevFinetuneSnapshot = null;
     state.camMode = "shot";
     refs.body.inert = false;
     refs.body.textContent = "Loading motion guides...";
@@ -1618,7 +1755,15 @@
     updateHostBadge();
     state.dialog.showModal();
 
-    const [cfg, lib] = await Promise.allSettled([apiJson("/config"), apiJson("/scripts")]);
+    const editMedia = opts.editSlotIndex
+      ? opts.existingVideos?.find((item) => item.index === opts.editSlotIndex)
+      : null;
+    const editMediaRef = editMedia ? (editMedia.path || editMedia.name || "") : "";
+    const [cfg, lib, linkRes] = await Promise.allSettled([
+      apiJson("/config"),
+      apiJson("/scripts"),
+      editMediaRef ? apiJson("/links/" + encodeURIComponent(editMediaRef)) : Promise.resolve({ link: null }),
+    ]);
     if (state.hostOpts !== opts || !state.dialog.open) return;
     refs.tabStudio.disabled = refs.tabLibrary.disabled = false;
     state.providers = cfg.value?.providers || [{id: "global", label: "Global default"}];
@@ -1628,11 +1773,19 @@
       : state.scripts.find((item) => item.builtin);
     let source = target;
     if (opts.editSlotIndex) {
-      const media = opts.existingVideos?.find((item) => item.index === opts.editSlotIndex);
-      try {
-        const snapshot = JSON.parse(sessionStorage.getItem(REGISTRY_KEY + ":" + registry._key(media?.name)));
-        if (snapshot?.script) source = {...snapshot, id: target?.id, builtin: false};
-      } catch {}
+      const serverLink = linkRes.status === "fulfilled" ? linkRes.value?.link : null;
+      if (serverLink?.script) {
+        source = {
+          ...serverLink,
+          id: serverLink.script_id || target?.id || null,
+          builtin: Boolean(serverLink.builtin && !serverLink.script),
+        };
+      } else {
+        try {
+          const snapshot = JSON.parse(sessionStorage.getItem(REGISTRY_KEY + ":" + registry._key(editMedia?.name)));
+          if (snapshot?.script) source = {...snapshot, id: target?.id, builtin: false};
+        } catch {}
+      }
     }
     loadScriptIntoStudio(source || {}, {switchTab: false, seedPrompt: false});
     if (lib.status === "rejected") alert("Unable to load the guide library. " + lib.reason.message);

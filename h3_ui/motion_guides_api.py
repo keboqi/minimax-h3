@@ -21,6 +21,7 @@ from h3_app.motion_guides import (
     MotionGuideStore,
     adapt_prompt_for_guide,
     build_meta_prompt,
+    finetune_motion_guide_script,
     generate_motion_guide_script,
 )
 
@@ -163,3 +164,48 @@ def install_motion_guides_api(
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Script generation failed: {exc}") from exc
         return result
+
+    @app.post(f"{API}/finetune")
+    def finetune_endpoint(request: Request, body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            owner = owner_of(request)
+        except ValueError:
+            owner = ""
+        backend = str(body.get("backend") or "global").strip() or "global"
+        gemini_model = str(body.get("gemini_model") or "").strip() or None
+        openai_model = str(body.get("openai_model") or "").strip() or None
+        rt = runtime() if callable(runtime) else None
+        try:
+            with _llm_gemini.owner_context(owner):
+                result = finetune_motion_guide_script(
+                    str(body.get("current_script") or ""),
+                    str(body.get("instruction") or ""),
+                    raw_prompt=str(body.get("raw_prompt") or ""),
+                    duration=float(body.get("duration") or 6.0),
+                    aspect=str(body.get("aspect") or "16:9"),
+                    video_tag=str(body.get("video_tag") or "<Video 1>"),
+                    color_map=body.get("color_map") if isinstance(body.get("color_map"), list) else None,
+                    prompt_directive=str(body.get("prompt_directive") or ""),
+                    backend=backend,
+                    gemini_model=gemini_model,
+                    openai_model=openai_model,
+                    runtime=rt,
+                )
+        except H3Error as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Script finetuning failed: {exc}") from exc
+        return result
+
+    @app.post(f"{API}/links")
+    def link_media_endpoint(body: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+        try:
+            linked = store().link_media(str(body.get("media_name") or ""), body)
+        except H3Error as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"link": linked}
+
+    @app.get(f"{API}/links/{{media_name:path}}")
+    def get_media_link_endpoint(media_name: str) -> dict[str, Any]:
+        linked = store().get_media_link(media_name)
+        return {"link": linked}

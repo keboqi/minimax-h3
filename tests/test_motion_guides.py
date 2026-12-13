@@ -14,6 +14,7 @@ from h3_app.errors import H3Error
 from h3_app.motion_guides import (
     MotionGuideStore,
     adapt_prompt_for_guide,
+    apply_script_edits,
     build_meta_prompt,
     detect_prompt_format,
 )
@@ -192,3 +193,101 @@ def test_build_meta_prompt_detects_h3_format():
     )
     assert "Input prompt format detected: H3" in text
     assert "Target reference slot: <Video 2>" in text
+
+
+def test_apply_script_edits_exact_and_whitespace_fallback():
+    base = (
+        "function buildScene({ THREE, scene, camera }) {\n"
+        "  const speed = 1.0;\n"
+        "  const height = 2.0;\n"
+        "  return (t, p) => {\n"
+        "    camera.position.set(0, height, 8);\n"
+        "  };\n"
+        "}"
+    )
+    updated, applied, failed = apply_script_edits(
+        base,
+        [
+            {"find": "const speed = 1.0;", "replace": "const speed = 2.5;"},
+            {"find": "    const height = 2.0;", "replace": "const height = 4.2;"},
+            {"find": "nonexistent_line();", "replace": "noop();"},
+        ],
+    )
+    assert applied == 2
+    assert len(failed) == 1
+    assert "const speed = 2.5;" in updated
+    assert "  const height = 4.2;" in updated
+    assert "camera.position.set(0, height, 8);" in updated
+
+
+def test_media_links_and_finetune_endpoints(tmp_path: Path):
+    app = FastAPI()
+    install_motion_guides_api(app, root=lambda: tmp_path)
+    client = TestClient(app)
+
+    base_script = (
+        "function buildScene({ THREE, scene, camera }) {\n"
+        "  const radius = 6.0;\n"
+        "  return (t, p) => {\n"
+        "    camera.position.set(Math.sin(t) * radius, 2, Math.cos(t) * radius);\n"
+        "  };\n"
+        "}"
+    )
+    # Persist a media link under a server-prefixed upload path and fetch by clean or prefixed name.
+    linked = client.post(
+        "/api/motion-guides/links",
+        json={
+            "media_name": "/data/uploads/a1b2c3d4e5f6-motion_guide_blade_clash.webm",
+            "title": "Blade Clash",
+            "script": base_script,
+            "duration": 10.0,
+            "aspect": "16:9",
+            "color_map": [{"name": "Crimson", "color": "#ef4444", "label": "Red"}],
+        },
+    )
+    assert linked.status_code == 200, linked.text
+    assert linked.json()["link"]["media_key"] == "motion_guide_blade_clash.webm"
+
+    fetched = client.get("/api/motion-guides/links/motion_guide_blade_clash.webm")
+    assert fetched.status_code == 200
+    assert fetched.json()["link"]["title"] == "Blade Clash"
+    assert fetched.json()["link"]["script"] == base_script
+
+    # Surgical search-and-replace finetuning via built-in LLM.
+    patch_json = json.dumps(
+        {
+            "summary": "Tightened camera orbit radius and raised camera height.",
+            "edits": [
+                {"find": "const radius = 6.0;", "replace": "const radius = 4.2;"},
+                {
+                    "find": "camera.position.set(Math.sin(t) * radius, 2, Math.cos(t) * radius);",
+                    "replace": "camera.position.set(Math.sin(t) * radius, 3.5, Math.cos(t) * radius);",
+                },
+            ],
+            "color_map": None,
+            "prompt_directive": None,
+        }
+    )
+    with patch(
+        "h3_app.motion_guides.llm_client.complete",
+        return_value=(patch_json, "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+    ):
+        res = client.post(
+            "/api/motion-guides/finetune",
+            json={
+                "current_script": base_script,
+                "instruction": "Pull the camera closer and higher.",
+                "raw_prompt": "Two swordsmen clash.",
+                "duration": 10.0,
+                "aspect": "16:9",
+                "video_tag": "<Video 1>",
+                "color_map": [{"name": "Crimson", "color": "#ef4444", "label": "Red"}],
+            },
+        )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["patch_mode"] == "diff"
+    assert body["edits_applied"] == 2
+    assert "const radius = 4.2;" in body["script"]
+    assert "camera.position.set(Math.sin(t) * radius, 3.5, Math.cos(t) * radius);" in body["script"]
+    assert body["summary"] == "Tightened camera orbit radius and raised camera height."

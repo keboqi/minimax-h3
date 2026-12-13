@@ -125,6 +125,10 @@ dialog.mg-dialog[open] {
   flex-direction: column;
   gap: 9px;
 }
+.mg-finetune-card {
+  padding: 10px 12px;
+  gap: 7px;
+}
 .mg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .mg-between { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 

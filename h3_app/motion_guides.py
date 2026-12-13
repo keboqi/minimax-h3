@@ -504,6 +504,249 @@ def generate_motion_guide_script(
     }
 
 
+def _media_link_key(name_or_path: str) -> str:
+    """Normalize an uploaded video filename/path (stripping any 12-hex upload prefix) into a lookup key."""
+    base = re.split(r"[\\/]", str(name_or_path or "").strip())[-1]
+    base = re.sub(r"^[0-9a-f]{12}-", "", base, flags=re.IGNORECASE)
+    return base.lower()
+
+
+def apply_script_edits(current_script: str, edits: list[dict[str, Any]]) -> tuple[str, int, list[str]]:
+    """Apply surgical search-and-replace edits to a Three.js script.
+
+    Each edit item supports ``find``/``replace`` (or ``target``/``replacement`` / ``old``/``new``).
+    Falls back to line-trimmed matching when indentation differs slightly.
+    """
+    updated = str(current_script or "").replace("\r\n", "\n")
+    applied = 0
+    failed: list[str] = []
+
+    for edit in edits:
+        if not isinstance(edit, dict):
+            continue
+        find = edit.get("find")
+        if find is None:
+            find = edit.get("target") if edit.get("target") is not None else edit.get("old")
+        replace = edit.get("replace")
+        if replace is None:
+            replace = edit.get("replacement") if edit.get("replacement") is not None else edit.get("new")
+        if not isinstance(find, str) or not find or not isinstance(replace, str):
+            continue
+        find_norm = find.replace("\r\n", "\n")
+        replace_norm = replace.replace("\r\n", "\n")
+
+        if find_norm in updated:
+            updated = updated.replace(find_norm, replace_norm, 1)
+            applied += 1
+            continue
+
+        # Whitespace-tolerant line-block fallback (handles slight indentation drift from LLMs).
+        find_lines = [ln.strip() for ln in find_norm.strip("\n").split("\n")]
+        if find_lines and any(find_lines):
+            src_lines = updated.split("\n")
+            n = len(find_lines)
+            matched_idx = -1
+            for idx in range(len(src_lines) - n + 1):
+                if all(src_lines[idx + j].strip() == find_lines[j] for j in range(n)):
+                    matched_idx = idx
+                    break
+            if matched_idx >= 0:
+                indent = re.match(r"^[ \t]*", src_lines[matched_idx]).group(0)
+                rep_raw_lines = replace_norm.strip("\n").split("\n")
+                min_rep_indent = min(
+                    (len(re.match(r"^[ \t]*", ln).group(0)) for ln in rep_raw_lines if ln.strip()),
+                    default=0,
+                )
+                reindented = [
+                    (indent + ln[min_rep_indent:]) if ln.strip() else ""
+                    for ln in rep_raw_lines
+                ]
+                src_lines[matched_idx : matched_idx + n] = reindented
+                updated = "\n".join(src_lines)
+                applied += 1
+                continue
+
+        failed.append(find_norm[:80])
+
+    return updated, applied, failed
+
+
+def build_finetune_prompt(
+    current_script: str,
+    instruction: str,
+    *,
+    raw_prompt: str = "",
+    duration: float = 6.0,
+    aspect: str = "16:9",
+    video_tag: str = "<Video 1>",
+    color_map: list[dict[str, Any]] | None = None,
+) -> str:
+    """Build a compact coding-agent style patch prompt for surgical Three.js script finetuning."""
+    sec = max(1.0, min(60.0, float(duration or 6.0)))
+    tag = normalize_video_tag(video_tag)
+    color_summary = json.dumps(color_map or [], ensure_ascii=False)
+    scene_context = f"\nOriginal scene prompt:\n\"\"\"\n{raw_prompt.strip()}\n\"\"\"\n" if str(raw_prompt or "").strip() else ""
+    return f"""You are a precise Three.js pre-visualization editor applying a small, targeted change to an existing low-poly blocking script for MiniMax H3 ({tag}, {sec:.1f}s, {aspect}).
+
+User tweak request:
+\"\"\"
+{instruction.strip()}
+\"\"\"
+{scene_context}
+Current color_map: {color_summary}
+
+Current Three.js script:
+```javascript
+{current_script.strip()}
+```
+
+Editing rules (CRITICAL):
+1. Do NOT rewrite or restyle the whole script. Preserve the existing scene, actors, helpers, colors, and shot structure unless the user explicitly asked to change them.
+2. Output minimal surgical search-and-replace edits in `edits`. Each `find` string MUST be copied VERBATIM from the current script above with enough surrounding context (1-4 lines) to match uniquely.
+3. Keep `replace` valid plain JavaScript (no imports/exports, no external URLs/textures).
+4. Only include `color_map` or `prompt_directive` if the tweak changed actor colors, added/removed subjects, or changed the main blocking/camera description.
+
+Return ONLY valid JSON with this exact schema (no markdown fences outside the JSON):
+{{
+  "summary": "1 concise sentence describing what changed",
+  "edits": [
+    {{
+      "find": "exact verbatim lines from current script",
+      "replace": "updated lines"
+    }}
+  ],
+  "color_map": null,
+  "prompt_directive": null
+}}"""
+
+
+def finetune_motion_guide_script(
+    current_script: str,
+    instruction: str,
+    *,
+    raw_prompt: str = "",
+    duration: float = 6.0,
+    aspect: str = "16:9",
+    video_tag: str = "<Video 1>",
+    color_map: list[dict[str, Any]] | None = None,
+    prompt_directive: str = "",
+    backend: str | None = None,
+    gemini_model: str | None = None,
+    openai_model: str | None = None,
+    runtime: Any = None,
+) -> dict[str, Any]:
+    """Apply a natural-language tweak to an existing Three.js script via surgical LLM search-and-replace edits."""
+    base_script = str(current_script or "").strip()
+    if not base_script:
+        raise H3Error("Load or generate a Three.js script before finetuning.")
+    tweak = str(instruction or "").strip()
+    if not tweak:
+        raise H3Error("Describe what you want to adjust in the 3D script.")
+
+    tag = normalize_video_tag(video_tag)
+    meta_prompt = build_finetune_prompt(
+        base_script,
+        tweak,
+        raw_prompt=raw_prompt,
+        duration=duration,
+        aspect=aspect,
+        video_tag=tag,
+        color_map=color_map,
+    )
+    system_prompt = (
+        "You are a surgical code editor for Three.js pre-visualization scripts. "
+        "Make minimal, exact search-and-replace edits in valid JSON without rewriting untouched parts."
+    )
+    response_text, completed_model = llm_client.complete(
+        system_prompt=system_prompt,
+        user_text=meta_prompt,
+        backend=backend,
+        gemini_model=gemini_model,
+        openai_model=openai_model,
+        runtime=runtime,
+    )
+    target = llm_client.resolve_target(
+        backend=backend,
+        gemini_model=gemini_model,
+        openai_model=openai_model,
+    )
+
+    parsed: dict[str, Any] = {}
+    cleaned_resp = strip_code_fence(response_text or "").strip()
+    try:
+        candidate = json.loads(cleaned_resp)
+        if isinstance(candidate, dict):
+            parsed = candidate
+    except Exception:
+        try:
+            repaired = repair_json(cleaned_resp)
+            candidate = repaired if isinstance(repaired, dict) else json.loads(str(repaired))
+            if isinstance(candidate, dict):
+                parsed = candidate
+        except Exception:
+            parsed = {}
+
+    raw_edits = parsed.get("edits")
+    edits_total = len(raw_edits) if isinstance(raw_edits, list) else 0
+    edits_applied = 0
+    failed_edits: list[str] = []
+    patch_mode = "diff"
+    updated_script = ""
+
+    if isinstance(raw_edits, list) and raw_edits:
+        updated_script, edits_applied, failed_edits = apply_script_edits(base_script, raw_edits)
+
+    if edits_applied == 0:
+        fallback_full = str(parsed.get("script") or "").strip()
+        if not fallback_full:
+            fallback_full = _extract_js_fallback(response_text)
+        if fallback_full:
+            updated_script = strip_code_fence(fallback_full).strip()
+            patch_mode = "full"
+        else:
+            raise H3Error(
+                "Could not match the LLM's patch against the current script. "
+                "Try rephrasing the tweak or being slightly more specific."
+            )
+
+    raw_colors = parsed.get("color_map")
+    next_colors = (
+        [
+            {
+                "name": str(item.get("name") or "Subject").strip()[:48],
+                "color": str(item.get("color") or "#0ea5e9").strip()[:20],
+                "label": str(item.get("label") or "").strip()[:24],
+            }
+            for item in raw_colors
+            if isinstance(item, dict) and item.get("name")
+        ][:8]
+        if isinstance(raw_colors, list) and raw_colors
+        else list(color_map or DEFAULT_COLOR_MAP)
+    )
+    next_directive = str(parsed.get("prompt_directive") or prompt_directive or "").strip()
+    adapted = adapt_prompt_for_guide(
+        raw_prompt,
+        tag,
+        directive=next_directive,
+        color_map=next_colors,
+    )
+    summary = str(parsed.get("summary") or f"Applied tweak: {tweak}").strip()[:240]
+
+    return {
+        "script": updated_script,
+        "summary": summary,
+        "patch_mode": patch_mode,
+        "edits_applied": edits_applied,
+        "edits_total": edits_total,
+        "failed_edits": failed_edits,
+        "color_map": next_colors,
+        "prompt_directive": next_directive,
+        "adapted_prompt": adapted["prompt"],
+        "video_tag": tag,
+        "llm_source": f"{target.provider} · {completed_model or target.model_label}",
+    }
+
+
 @dataclass
 class MotionGuideScript:
     id: str
@@ -539,6 +782,7 @@ class MotionGuideStore:
     def __init__(self, root: Path):
         self.root = Path(root)
         self.file_path = self.root / "scripts.json"
+        self.links_path = self.root / "media_links.json"
 
     def _load_unlocked(self) -> list[dict[str, Any]]:
         if not self.file_path.is_file():
@@ -710,3 +954,85 @@ class MotionGuideStore:
                 return False
             self._save_unlocked(next_items)
             return True
+
+    def _load_links_unlocked(self) -> dict[str, dict[str, Any]]:
+        if not self.links_path.is_file():
+            return {}
+        try:
+            data = json.loads(self.links_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+        except (OSError, json.JSONDecodeError):
+            pass
+        return {}
+
+    def _save_links_unlocked(self, links: dict[str, dict[str, Any]]) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        # Keep the 200 most recently updated links so media_links.json stays compact.
+        if len(links) > 200:
+            ordered = sorted(links.items(), key=lambda kv: float(kv[1].get("updated_at") or 0), reverse=True)[:200]
+            links = dict(ordered)
+        tmp = self.links_path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        tmp.write_text(json.dumps(links, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.links_path)
+
+    def link_media(self, media_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        key = _media_link_key(media_name)
+        if not key:
+            raise H3Error("Media filename is required to link a 3D script.")
+        script_code = str(payload.get("script") or "").strip()
+        script_id = str(payload.get("script_id") or payload.get("id") or "").strip() or None
+        if not script_code and not script_id:
+            raise H3Error("Provide script code or a script_id to link.")
+        now = time.time()
+        raw_tags = payload.get("tags")
+        tags = (
+            [str(t).strip().lstrip("#")[:24] for t in raw_tags if str(t).strip()][:6]
+            if isinstance(raw_tags, list)
+            else []
+        )
+        color_map = payload.get("color_map")
+        if not isinstance(color_map, list):
+            color_map = []
+        record: dict[str, Any] = {
+            "media_key": key,
+            "id": script_id,
+            "script_id": script_id,
+            "title": str(payload.get("title") or "3D Motion Guide").strip()[:100],
+            "filename": str(payload.get("filename") or _slugify_filename(str(payload.get("title") or "motion_guide"))),
+            "script": script_code,
+            "raw_prompt": str(payload.get("raw_prompt") or "").strip(),
+            "summary": str(payload.get("summary") or "").strip()[:240],
+            "category": str(payload.get("category") or "action").strip().lower(),
+            "duration": max(1.0, min(60.0, float(payload.get("duration") or 6.0))),
+            "aspect": str(payload.get("aspect") or "16:9"),
+            "color_map": color_map,
+            "prompt_directive": str(payload.get("prompt_directive") or "").strip(),
+            "directive": str(payload.get("directive") or payload.get("prompt_directive") or "").strip(),
+            "tags": tags,
+            "origin": str(payload.get("origin") or "h3"),
+            "llm_source": str(payload.get("llm_source") or "Studio"),
+            "builtin": bool(payload.get("builtin", False)),
+            "updated_at": now,
+        }
+        with self._lock:
+            links = self._load_links_unlocked()
+            links[key] = record
+            self._save_links_unlocked(links)
+        return dict(record)
+
+    def get_media_link(self, media_name: str) -> dict[str, Any] | None:
+        key = _media_link_key(media_name)
+        if not key:
+            return None
+        with self._lock:
+            links = self._load_links_unlocked()
+            record = links.get(key)
+        if not record:
+            return None
+        result = dict(record)
+        if not result.get("script") and result.get("script_id"):
+            saved = self.get_script(str(result["script_id"]))
+            if saved:
+                result = {**saved, **result, "script": saved.get("script", "")}
+        return result
