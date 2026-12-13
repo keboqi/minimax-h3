@@ -43,6 +43,7 @@ class MediaCatalog:
         if (
             kind is None
             or ".processing" in path.parts
+            or ".virtual-hosts" in path.parts
             # Storyboard takes stay in their storyboard; only exports reach Media.
             or ".storyboard" in path.parts
             # A long Remake's windows stay in its project; only the joined video reaches Media.

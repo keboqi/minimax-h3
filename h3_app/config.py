@@ -61,6 +61,7 @@ class RuntimeConfig:
     input_root: Path | None = None
     output_root: Path | None = None
     thumbnail_root: Path | None = None
+    image_staging_subdir: str = ""
 
     @property
     def input_dir(self):

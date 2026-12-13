@@ -145,6 +145,7 @@ def managed_image_path(
     if (
         resolved.suffix.lower() not in MEDIA_IMAGE_EXTENSIONS
         or ".processing" in resolved.parts
+        or ".virtual-hosts" in resolved.parts
         or resolved.parent.name == LAYER_STAGING
         or resolved.is_relative_to(thumbnail_root)
         or not any(resolved.is_relative_to(root) for root in roots)
@@ -212,7 +213,7 @@ def _gallery_paths(extensions, *, limit, runtime, exclude_thumbnails=False, stri
                         candidate = directory / entry.name
                         if entry.is_dir(follow_symlinks=False):
                             # Work, preview and staging folders; .dub-player holds a dub's player tracks.
-                            if entry.name not in {".processing", ".remake", ".gallery_thumbnails", ".gallery-thumbnails", ".h3-workspace", ".dub-player", ".storyboard", ".soundstage", LAYER_STAGING} and not candidate.is_relative_to(thumbnail_root):
+                            if entry.name not in {".processing", ".virtual-hosts", ".remake", ".gallery_thumbnails", ".gallery-thumbnails", ".h3-workspace", ".dub-player", ".storyboard", ".soundstage", LAYER_STAGING} and not candidate.is_relative_to(thumbnail_root):
                                 directories.append(candidate)
                             continue
                         if candidate.suffix.lower() not in extensions:

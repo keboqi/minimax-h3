@@ -42,14 +42,6 @@ def _export_virtual_host(plan_out: _ExportPlan, avatar_id: str, *, runtime) -> s
             thumb_ext = ext
             break
 
-    src_dir = store.custom_dir / f"{entry['id']}.sources"
-    source_files: list[str] = []
-    if src_dir.is_dir():
-        for item in sorted(src_dir.iterdir()):
-            if item.is_file() and item.suffix.lower() in {".png", ".json"}:
-                plan_out.add_file(item, f"sources/{item.name}")
-                source_files.append(item.name)
-
     portable_meta = {
         "id": entry["id"],
         "name": entry["name"],
@@ -57,7 +49,6 @@ def _export_virtual_host(plan_out: _ExportPlan, avatar_id: str, *, runtime) -> s
         "gender": entry.get("gender") or "",
         "look": entry.get("look") or "Custom .bcpuppet package",
         "thumb_ext": thumb_ext,
-        "source_files": source_files,
     }
     plan_out.writestr("virtual_host.json", json.dumps(portable_meta, ensure_ascii=False, indent=2))
     return str(entry.get("name") or avatar_id)

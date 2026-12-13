@@ -188,6 +188,10 @@ window.H3PodcastAvatar = (() => {
       this.gazeMode = "camera"; // "camera" | "partner" | "glance"
       this.gazeOffsetX = 0;
       this.gazeOffsetY = 0;
+      this.fixationTimer = 0.4 + seed % 0.45;
+      this.fixationX = 0;
+      this.fixationY = 0;
+      this.questionLift = 0;
 
       // Speech & listening prosody tracking
       this.prevMouth = 0;
@@ -310,7 +314,10 @@ window.H3PodcastAvatar = (() => {
       }
 
       const text = selfInput.textDelta || "";
-      if (/[?？]/.test(text)) this.tiltImpulse = inward * 10;
+      if (/[?？]/.test(text)) {
+        this.tiltImpulse = inward * 10;
+        this.questionLift = 1;
+      }
       const laugh = text && (/\b(?:haha|hehe|lol)\b|\[laughs?\]/i.test(text) || /哈哈|あは|ふふ/.test(this.lastText + text));
       if (text) this.lastText = text.slice(-1);
       if (this.silenceDur > 0.6) this.lastText = "";
@@ -331,8 +338,9 @@ window.H3PodcastAvatar = (() => {
 
       // 1. Autonomic Breathing (out of phase per host)
       const breathFreq = this.seat < 0 ? 0.23 : 0.27;
-      const breathPhase = clockSec * Math.PI * 2 * breathFreq + this.seed;
-      const breathBase = 0.5 + 0.5 * Math.sin(breathPhase);
+      const breathPhase = (clockSec * breathFreq + this.seed / (2 * Math.PI)) % 1;
+      // Quick inhale, brief hold, longer release and a quiet pause.
+      const breathBase = smoothstep(0, 0.32, breathPhase) - smoothstep(0.4, 0.9, breathPhase);
       this.params.breath = clamp(breathBase + (speaking ? 0.12 : 0), 0, 1);
 
       // 2. Natural Blinking (asymmetric close 65ms, hold 30ms, open 120ms)
@@ -389,6 +397,14 @@ window.H3PodcastAvatar = (() => {
         this.gazeOffsetY = (Math.cos(clockSec * 6.7 + this.seed) * 0.12);
       }
 
+      // Small refixations within the current gaze target, independent of head turns.
+      this.fixationTimer -= dt;
+      if (this.fixationTimer <= 0 && eyeOpen > 0.9) {
+        const phase = clockSec * 9.7 + this.seed;
+        this.fixationX = Math.sin(phase) * 0.105;
+        this.fixationY = Math.cos(phase * 1.7) * 0.075;
+        this.fixationTimer = 0.42 + 0.86 * Math.abs(Math.sin(phase * 0.61));
+      }
       let targetEyeX = this.gazeOffsetX;
       let targetEyeY = this.gazeOffsetY;
       let targetAngleX = smoothNoise(clockSec * 0.55, this.seed) * 2.6;
@@ -409,6 +425,8 @@ window.H3PodcastAvatar = (() => {
         targetAngleX += partnerDir * 1.8;
       }
 
+      targetEyeX += this.motion * this.fixationX;
+      targetEyeY += this.motion * this.fixationY;
       // Slow weight shifts are independent of the lip track and out of phase across hosts.
       const shift = smoothNoise(clockSec * 0.91, this.seed + 2.6);
       targetAngleX += shift * 4 + Math.sin(clockSec * 1.35 + this.seed) * 6 * this.speechEnergy;
@@ -445,8 +463,6 @@ window.H3PodcastAvatar = (() => {
       this.params.bodyX = this.motion * clamp(this.spBodyX.x, -10, 10);
       this.params.bodyZ = this.motion * clamp(this.spBodyZ.x, -10, 10);
       this.params.moveY = this.motion * clamp(this.spMoveY.x, -0.05, 0.05);
-      this.params.browLY = clamp(this.params.angleY * 0.03 + (speaking ? this.speechEnergy * 0.25 : 0), -1, 1);
-      this.params.browRY = this.params.browLY;
 
       // Expression blending
       if (this.exprTimer > 0) {
@@ -458,6 +474,19 @@ window.H3PodcastAvatar = (() => {
         this.expressions[k] = lerp(this.expressions[k], tgt, 1 - Math.exp(-dt * 8));
       }
       this.params.smile = this.expressions.smile;
+      // A questioning brow leads on the partner side. Ease through syllable gaps.
+      const { surprised, smile, angry, sad, shy } = this.expressions;
+      const lift = this.spAngleY.x * 0.025 + this.speechEnergy * 0.32
+        + surprised * 0.85 + smile * 0.22 - angry * 0.65 + sad * 0.3 - shy * 0.18;
+      const ease = 1 - Math.exp(-dt * 14);
+      for (const side of [-1, 1]) {
+        const key = side < 0 ? "browLY" : "browRY";
+        const target = lift + this.questionLift * (side === inward ? 0.95 : 0.18);
+        this.params[key] = lerp(this.params[key], this.motion * clamp(target, -1, 1), ease);
+      }
+      this.questionLift *= Math.exp(-dt * 2.4);
+      this.params.irisScale = 1 + this.motion * (0.035 * smile - 0.09 * surprised
+        - 0.04 * angry + 0.018 * this.questionLift);
     }
   }
 
@@ -489,6 +518,17 @@ window.H3PodcastAvatar = (() => {
     }
 
     setPuppet(puppet, { flipX = false, scale = 1.0 } = {}) {
+      if (puppet && puppet !== this.puppet) {
+        this.byRole = new Map();
+        this.exprEyes = new Map();
+        this.expressionOrders = new Map();
+        for (const layer of puppet.model.layers || []) {
+          if (layer.role && !layer.expression) this.byRole.set(layer.role, layer);
+          if (layer.expression && /^expr_eye_[LR]$/.test(layer.role)) {
+            this.exprEyes.set(`${layer.expression}:${layer.role}`, layer);
+          }
+        }
+      }
       this.puppet = puppet;
       this.flipX = Boolean(flipX);
       this.scale = clamp(Number(scale || 1.0), 0.5, 1.8);
@@ -507,7 +547,7 @@ window.H3PodcastAvatar = (() => {
       return { w, h };
     }
 
-    _drawMaskedEye(ctx, eyeLayer, maskImg, irisLayer, shineLayer, textures, eyeBallX, eyeBallY, eyeOpen) {
+    _drawMaskedEye(ctx, eyeLayer, maskImg, irisLayer, shineLayer, textures, eyeBallX, eyeBallY, eyeOpen, irisScale = 1) {
       const eyeImg = textures.get(eyeLayer.texture);
       if (!eyeImg) return;
       const bw = Math.max(1, Math.ceil(eyeLayer.w));
@@ -533,7 +573,9 @@ window.H3PodcastAvatar = (() => {
           const ry = Array.isArray(part.range) ? Number(part.range[1] || 9) : 9;
           const dx = eyeBallX * rx * scaleRange;
           const dy = -eyeBallY * ry * scaleRange;
-          targetCtx.drawImage(img, part.x - eyeLayer.x + dx, part.y - eyeLayer.y + dy, part.w, part.h);
+          const scale = part === irisLayer ? irisScale : 1;
+          targetCtx.drawImage(img, part.x - eyeLayer.x + dx + part.w * (1 - scale) / 2,
+            part.y - eyeLayer.y + dy + part.h * (1 - scale) / 2, part.w * scale, part.h * scale);
         };
         if (maskImg) {
           if (this.irisScratch.width !== bw || this.irisScratch.height !== bh) {
@@ -625,14 +667,7 @@ window.H3PodcastAvatar = (() => {
         activeExpr = eid;
       }
 
-      const byRole = new Map();
-      const exprEyes = new Map();
-      for (const l of layers) {
-        if (l.role && !l.expression) byRole.set(l.role, l);
-        if (l.expression && (l.role === "expr_eye_L" || l.role === "expr_eye_R")) {
-          exprEyes.set(`${l.expression}:${l.role}`, l);
-        }
-      }
+      const { byRole, exprEyes } = this;
 
       ctx.save();
       // Mirror horizontally if requested
@@ -679,10 +714,12 @@ window.H3PodcastAvatar = (() => {
         const frames = Array.isArray(layer.frames) && layer.frames.length ? layer.frames : [layer.texture];
         let idx = visemes.indexOf(rigState.mouthViseme);
         if (idx < 0 || idx >= frames.length) {
-          // Two-frame rigs should stay open through rounded and wide vowels.
+          // A quality-filtered rig may have only a round or wide speech pose.
           if (rigState.mouthViseme !== "closed") {
-            idx = visemes.indexOf("open");
-            if (idx < 0 || idx >= frames.length) idx = visemes.indexOf("half");
+            for (const candidate of ["open", "half", "round", "wide"]) {
+              idx = visemes.indexOf(candidate);
+              if (idx >= 0 && idx < frames.length) break;
+            }
           }
           if (idx < 0 || idx >= frames.length) idx = 0;
         }
@@ -695,16 +732,20 @@ window.H3PodcastAvatar = (() => {
         });
       };
 
-      // Presets with separate expression eyes paint opaque skin over the neutral
-      // eyes. Composite their eyes and blink lids above that patch, below the hair.
+      // Opaque patches can paint over blinks. Move lids above the patch, and
+      // only move an open eye when the preset provides a replacement for it.
       let drawLayers = layers;
-      if (exprEyeL || exprEyeR) {
-        const isEye = l => /^(eye|lid)_[LR]$/.test(l.role);
-        const eyes = layers.filter(isEye);
-        drawLayers = layers.filter(l => !isEye(l));
-        const patch = drawLayers.findIndex(l => l.role === "expr" && l.expression === activeExpr);
-        if (patch >= 0) drawLayers.splice(patch + 1, 0, ...eyes);
-        else drawLayers = layers;
+      if (activeExpr) {
+        const key = `${activeExpr}:${activeExprAlpha > 0.5}`;
+        if (!this.expressionOrders.has(key)) {
+          const above = l => l.role === "lid_L" || l.role === "lid_R" ||
+            (exprEyeL && l.role === "eye_L") || (exprEyeR && l.role === "eye_R");
+          const ordered = layers.filter(l => !above(l));
+          const patch = ordered.findIndex(l => l.role === "expr" && l.expression === activeExpr);
+          if (patch >= 0) ordered.splice(patch + 1, 0, ...layers.filter(above));
+          this.expressionOrders.set(key, patch >= 0 ? ordered : layers);
+        }
+        drawLayers = this.expressionOrders.get(key);
       }
       for (const layer of drawLayers) {
         const role = layer.role || "";
@@ -731,10 +772,15 @@ window.H3PodcastAvatar = (() => {
           // only hanging back/side hair locks sway gently.
           const effDepth = group === "hair_front" ? Math.min(depth, 0.03) : depth;
           drawHeadTransformed(effDepth, () => {
-            const swayFactor = group === "hair_back" ? 0.35 : (group === "hair_side" ? 0.2 : 0.0);
-            const sx = -hairLagX * swayFactor;
-            const sy = hairLagY * swayFactor * 0.5;
-            ctx.drawImage(img, layer.x + sx, layer.y + sy, layer.w, layer.h);
+            if (group !== "hair_front" && layer.h > 0) {
+              // Shear about the top edge. Displacement grows with lock length.
+              const sway = group === "hair_back" ? 0.0045 : 0.002;
+              ctx.translate(0, layer.y);
+              ctx.transform(1, 0, clamp(-hairLagX * sway, -0.065, 0.065),
+                1 + clamp(hairLagY * sway * 0.35, -0.02, 0.02), 0, 0);
+              ctx.translate(0, -layer.y);
+            }
+            ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
           });
           continue;
         }
@@ -765,7 +811,7 @@ window.H3PodcastAvatar = (() => {
           drawHeadTransformed(depth + 0.02, () => {
             ctx.save();
             ctx.globalAlpha = smoothstep(0.12, 0.34, openVal);
-            this._drawMaskedEye(ctx, activeEye, maskImg, iris, shine, textures, p.eyeBallX, p.eyeBallY, openVal);
+            this._drawMaskedEye(ctx, activeEye, maskImg, iris, shine, textures, p.eyeBallX, p.eyeBallY, openVal, p.irisScale);
             ctx.restore();
           });
           continue;
@@ -803,6 +849,25 @@ window.H3PodcastAvatar = (() => {
         }
 
         // Standard head layers (`face`, `brows`, etc.)
+        if (layer.id === "brows" && Number.isFinite(layer.split_x)) {
+          const img = textures.get(layer.texture);
+          if (!img) continue;
+          const split = clamp(layer.split_x, layer.x, layer.x + layer.w);
+          const travel = head.ry * 0.055 * (1 - activeExprAlpha);
+          const drawBrow = (x, width, lift) => {
+            if (width <= 0) return;
+            drawHeadTransformed(depth, () => {
+              ctx.translate(0, -lift * travel);
+              ctx.beginPath();
+              ctx.rect(x, layer.y, width, layer.h);
+              ctx.clip();
+              ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
+            });
+          };
+          drawBrow(layer.x, split - layer.x, p.browLY);
+          drawBrow(split, layer.x + layer.w - split, p.browRY);
+          continue;
+        }
         if (layer.id === "brows" && activeExpr && activeExprAlpha > 0.55) {
           // Expression patch already redraws brows
           continue;

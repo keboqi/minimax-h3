@@ -31,6 +31,7 @@ BAOCUT_HOSTS_BASE_URL = (
 )
 
 AVATAR_LIP_FPS = 30
+HOST_RIG_VERSION = 2  # Saved source metadata, independent of the BaoCut file format.
 LIVE_SUBFRAMES_PER_TICK = 4  # 7.5 Hz * 4 = 30 Hz sub-frame lip-sync
 MAX_CUSTOM_PUPPET_BYTES = 48 * 1024 * 1024  # 48 MB upload cap
 
@@ -497,6 +498,7 @@ class PodcastAvatarStore:
                 "license": "Custom",
                 "cached": True,
                 "has_sources": self.has_editable_sources(aid),
+                "can_upgrade": self.can_upgrade_rig(aid),
                 "updated_at": str(entry.get("updated_at") or entry.get("created_at") or ""),
             })
         return out
@@ -708,6 +710,24 @@ class PodcastAvatarStore:
         if not aid or not aid.startswith("custom-"):
             return False
         return (self.custom_dir / f"{aid}.sources" / "base.png").is_file()
+
+    def can_upgrade_rig(self, avatar_id: str) -> bool:
+        if not self.has_editable_sources(avatar_id):
+            return False
+        directory = self.sources_dir(avatar_id)
+        try:
+            meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            meta = {}
+        except (OSError, ValueError):
+            return False
+        if not isinstance(meta, dict) or meta.get("dirty"):
+            return False
+        version = meta.get("rig_version", 1)
+        if not isinstance(version, int) or version >= HOST_RIG_VERSION:
+            return False
+        required = ("partmap", "bald", "lids", "mouth_open")
+        return all((directory / f"{key}.png").is_file() for key in required)
 
     def update_custom_bcpuppet(
         self,

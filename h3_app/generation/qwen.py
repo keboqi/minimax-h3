@@ -24,6 +24,7 @@ from h3_models import (
 
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
+from .image_jobs import route_image_staging
 from h3_app.progress import ProgressCallback, no_progress
 from h3_app.provenance import write_snapshot
 from h3_app.status import StageTimings, progress_status
@@ -324,6 +325,7 @@ def generate_qwen_image21(
                 prompt_enhancer=request.prompt_enhancer,
                 lightning_strength=request.lightning_strength,
             )
+            route_image_staging(graph, runtime)
             client_id = str(uuid.uuid4())
             prompt_id = services.execution.submit_prompt(graph, client_id)
             timings.label = f"Qwen Image 2.1 job {prompt_id}"

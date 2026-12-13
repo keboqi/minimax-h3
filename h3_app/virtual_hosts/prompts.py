@@ -171,17 +171,22 @@ def resolve_avatar_style(style: str = "anime", *, custom_style: str = "", custom
     return key, spec
 
 BASE_RIG_SYSTEM_PROMPT = (
-    "2D virtual podcast host character sheet for Live2D/puppet rigging (NOT a photo). "
+    "One finished 2D portrait of a single podcast host filling the canvas. One view only. "
+    "No character sheet, alternate poses, panels, labels, swatches or inset faces. "
     "Strictly facing the camera straight on, head centered and upright (zero head tilt or 3/4 turn). "
     "Leave clean background margin above the top of the head, hair, or hat so nothing is cropped. "
     "Both eyes fully open looking directly at the viewer with clear white sclera visible around the irises. "
-    "Both eyebrows clearly visible with bangs ending at or above the eyebrows—nothing covering the eyes, face, or neck. "
+    "Separate the brows from the upper lashes with a visible strip of skin. Keep bangs above the brows, "
+    "side locks outside the eyes, hands below the frame and the jaw distinct from the collar. "
     "Neutral relaxed expression with a small, short closed horizontal mouth line (no wide grin or upturned smile corners). "
-    "Plain uniform solid chroma-key green (#00B140) background with zero gradients, zero shadows on the background, no text, no microphone, no props."
+    "Use solid chroma green (#00B140) only for the background. Keep a crisp silhouette, no green rim light, "
+    "cast shadows, text, microphone or props. Use a distinct shade for any green clothing."
 )
 
 PARTMAP_PROMPT = (
     "Turn the attached character image into a flat colour-coded segmentation map of its parts, for a puppet rig. "
+    "Return one full-canvas mask alone, without a legend, labels, panel borders or original portrait. "
+    "Trace both eyes separately, retaining a white area beside each cyan iris. Keep the mouth line continuous. "
     "Keep every part in the exact same pixel position, outline, and size: same head position, same hair silhouette, every hair strand and bang tip in place. "
     "Do not move, zoom, crop, simplify, or redraw any shapes. Only replace the colours. "
     "Paint each part in one flat solid colour, with no shading, no gradients, no outlines, no texture, no anti-aliasing halos: "
@@ -268,22 +273,21 @@ def build_base_portrait_prompt(
             "Preserve the reference subject's original identity, recognizable features, colours, headwear, accessories, outfit, and vibe in the target art style."
         )
     parts.append(st["style_prompt"])
-    parts.append(st["framing_prompt"])
-    parts.append(BASE_RIG_SYSTEM_PROMPT)
     if desc:
         parts.append(f"Character details: {desc}")
     elif not has_reference:
         parts.append("Character details: friendly podcast host in casual studio attire.")
+    parts.append(st["framing_prompt"])
+    parts.append(BASE_RIG_SYSTEM_PROMPT)
     return " ".join(parts)
 
 
 def _mouth_edit_prompt(desc: str) -> str:
     return (
-        "Edit ONLY the mouth inside the attached character image. "
-        "Do NOT alter, move, reshape, or re-shade the face, cheeks, chin, jawline, nose, eyes, eyebrows, hair, headwear, clothes, "
-        "skin colour, outlines, lighting, or solid #00B140 green background—every pixel outside the mouth itself must stay 100% pixel-identical. "
-        "Keep the mouth centered on the exact same spot as the original closed mouth. "
-        f"New mouth: {desc}. Match the exact drawing style, line weight, and shading of the original."
+        f"Edit ONLY the mouth inside the attached character image. Replace the closed line with {desc}. "
+        "Erase the original line completely. Keep the lip center fixed and open the gap mostly downward. "
+        "Return the full original canvas at the same scale and position, matching the original line weight. "
+        "Copy all pixels outside the lips unchanged, including the chin, eyes and #00B140 background."
     )
 
 

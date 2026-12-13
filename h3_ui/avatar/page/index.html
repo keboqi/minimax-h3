@@ -350,11 +350,15 @@
           <div class="small muted mono" id="vh-detail-meta">Click any portrait on the left to preview live 2D lip-sync &amp; eye/head motion.</div>
         </div>
         <div class="row tight" id="vh-custom-actions" hidden>
+          <button type="button" class="btn primary compact" id="btn-vh-upgrade" hidden
+                  title="Rebuild facial motion from saved layers. Keeps this host’s ID and uses no generation credits.">Upgrade motion</button>
           <button type="button" class="btn compact vh-layers-trigger" id="btn-vh-edit-layers">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
             <span id="btn-vh-edit-layers-text">Edit Layers</span>
           </button>
           <button type="button" class="btn quiet compact" id="btn-vh-rename">Rename</button>
+          <button type="button" class="btn quiet compact" id="btn-vh-clean" hidden
+                  title="Remove local generation files after reviewing the finished host.">Clean up sources</button>
           <button type="button" class="btn quiet compact danger-text" id="btn-vh-delete">Delete</button>
         </div>
       </div>

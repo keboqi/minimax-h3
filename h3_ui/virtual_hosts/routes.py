@@ -422,12 +422,15 @@ def install_avatar_routes(
 
     @app.post(f"{api}/avatars/{{avatar_id}}/layers/rebundle", include_in_schema=False)
     @guarded
-    def rebundle_avatar_layers_route(avatar_id: str):
+    def rebundle_avatar_layers_route(avatar_id: str, upgrade: bool = False):
         av_store = avatar_store()
         updated = creator.rebundle_avatar_from_sources(
             avatar_store=av_store,
             avatar_id=avatar_id,
+            upgrade=upgrade,
         )
+        if upgrade:
+            return {"avatar": updated, "avatars": av_store.list_presets()}
         layers_info = _attach_layer_urls(creator.list_avatar_source_layers(av_store, updated["id"]))
         return {
             "avatar": updated,
@@ -558,6 +561,13 @@ def install_avatar_routes(
             "avatars": avatar_store().list_presets(),
             "status": f"Renamed virtual host to '{entry['name']}'.",
         }
+
+    @app.delete(f"{api}/avatars/{{avatar_id}}/sources", include_in_schema=False)
+    @guarded
+    def clean_avatar_sources_route(avatar_id: str):
+        store = avatar_store()
+        draft_id = creator.clean_avatar_sources(store, avatar_id)
+        return {"avatars": store.list_presets(), "removed_draft_id": draft_id}
 
     @app.delete(f"{api}/avatars/{{avatar_id}}", include_in_schema=False)
     @guarded

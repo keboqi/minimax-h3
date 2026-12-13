@@ -67,6 +67,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
   let stageBackdrop = "studio";
   let stagePreview = null;
   let draft = null;
+  let failedBuildModel = "";
   let busy = ""; // "" | "base" | "import" | "build"
   let layersBusy = false;
   let layersData = null; // { avatar_id, name, has_sources, dirty, layers: [...], cuts: [...] }
@@ -203,6 +204,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     if ($("vh-detail-look")) $("vh-detail-look").textContent = item?.look || "";
     if ($("vh-look-box")) $("vh-look-box").hidden = !item?.look;
     if ($("vh-custom-actions")) $("vh-custom-actions").hidden = !(item && item.source === "custom");
+    if ($("btn-vh-upgrade")) $("btn-vh-upgrade").hidden = !item?.can_upgrade;
+    if ($("btn-vh-clean")) $("btn-vh-clean").hidden = !item?.has_sources;
     if ($("btn-vh-edit-layers")) {
       $("btn-vh-edit-layers").hidden = !(item && item.source === "custom");
       if ($("btn-vh-edit-layers-text")) {
@@ -361,7 +364,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       buildBtn.disabled = !canEdit || isBusy || !draft;
       buildBtn.textContent = busy === "build"
         ? "Auto-Generating Layers & Packing…"
-        : "2. Auto-Generate Layers & Pack .bcpuppet";
+        : (failedBuildModel === editModelId ? "2. Retry Build" : "2. Auto-Generate Layers & Pack .bcpuppet");
+      buildBtn.title = failedBuildModel === editModelId
+        ? "Reuse matching saved layers and regenerate failed or missing ones." : "";
     }
     for (const id of [
       "vh-create-model", "vh-create-edit-model", "vh-create-style", "vh-create-custom-style", "vh-create-custom-aspect",
@@ -383,6 +388,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
   const applyDraftPreview = (res) => {
     if (!res?.draft) return;
     draft = res.draft;
+    failedBuildModel = "";
     if ($("vh-create-preview-img") && res.preview_url) {
       $("vh-create-preview-img").src = `${res.preview_url}?t=${Date.now()}`;
       $("vh-create-preview-img").hidden = false;
@@ -667,6 +673,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         const res = done?.result || {};
         if (Array.isArray(res.avatars)) catalog = res.avatars;
         if (res.layers) layersData = res.layers;
+        if ($("btn-vh-upgrade") && selectedId === avatarId && layersData?.dirty) {
+          $("btn-vh-upgrade").hidden = true;
+        }
         layersRev = Date.now();
         layersSelected.clear();
         focusedLayerKey = keys[0];
@@ -929,6 +938,25 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
     };
 
     $("btn-vh-edit-layers")?.addEventListener("click", openLayersModal);
+    $("btn-vh-upgrade")?.addEventListener("click", safely(async (event) => {
+      const avatarId = selectedId;
+      if (layersBusy || !catalog.some(item => item.id === avatarId && item.can_upgrade)) return;
+      const button = event.currentTarget;
+      layersBusy = true;
+      button.disabled = true;
+      button.textContent = "Upgrading…";
+      try {
+        const res = await req("POST", `/avatars/${encodeURIComponent(avatarId)}/layers/rebundle?upgrade=true`);
+        catalog = res.avatars;
+        if (selectedId === avatarId) await selectHost(avatarId, { forceReload: true });
+        else window.H3PodcastAvatar?.invalidatePuppet(avatarId);
+        toast?.(`Upgraded motion for ${res.avatar.name}.`);
+      } finally {
+        layersBusy = false;
+        button.disabled = false;
+        button.textContent = "Upgrade motion";
+      }
+    }));
     $("btn-close-vh-layers")?.addEventListener("click", closeLayersModal);
     $("vh-layers-modal")?.addEventListener("click", (e) => {
       if (e.target === $("vh-layers-modal") && !layersBusy) closeLayersModal();
@@ -964,6 +992,30 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
       if (Array.isArray(res.avatars)) catalog = res.avatars;
       await selectHost(cur.id);
       toast?.(res.status || "Renamed virtual host.");
+    }));
+
+    $("btn-vh-clean")?.addEventListener("click", safely(async (event) => {
+      const cur = catalog.find(a => a.id === selectedId);
+      if (!cur?.has_sources || layersBusy || busy) return;
+      if (!window.confirm(`Finished reviewing "${cur.name}"? Permanently remove its local draft, source images and unpublished edits?\n\nThe finished host and thumbnail stay available. You can still play it and inspect cuts. Layer editing and source-based upgrades will no longer be available.`)) return;
+      const button = event.currentTarget;
+      button.disabled = layersBusy = true;
+      try {
+        const res = await req("DELETE", `/avatars/${encodeURIComponent(cur.id)}/sources`);
+        catalog = res.avatars;
+        if (res.removed_draft_id && draft?.draft_id === res.removed_draft_id) {
+          draft = null;
+          failedBuildModel = "";
+          if ($("vh-create-preview-img")) $("vh-create-preview-img").hidden = true;
+          if ($("vh-create-preview-empty")) $("vh-create-preview-empty").hidden = false;
+          syncCreatorButtons("Choose a base portrait to start.");
+        }
+        if (layersData?.avatar_id === cur.id) layersData = null;
+        if (selectedId === cur.id) await selectHost(cur.id);
+        toast?.(`Cleaned up sources for ${cur.name}. The finished host is ready to use.`);
+      } finally {
+        button.disabled = layersBusy = false;
+      }
     }));
 
     $("btn-vh-delete")?.addEventListener("click", safely(async () => {
@@ -1117,9 +1169,11 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu 
         if (Array.isArray(res.avatars)) catalog = res.avatars;
         await selectHost(res.avatar?.id || catalog[0]?.id || "");
         if ($("vh-create-status")) $("vh-create-status").textContent = "Packed ✓";
+        failedBuildModel = "";
         toast?.(res.status || `Created virtual host '${name}'!`);
         closeModal();
       } catch (err) {
+        failedBuildModel = editModel;
         if ($("vh-create-status")) $("vh-create-status").textContent = err.message || "Request failed";
         throw err;
       } finally {

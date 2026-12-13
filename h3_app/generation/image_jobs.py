@@ -6,6 +6,7 @@ before any download, retains retry seeds, and resolves only this job's output.
 
 from dataclasses import asdict, dataclass
 import math
+from pathlib import PurePosixPath
 import random
 import time
 from typing import Any, Callable, Generator
@@ -45,6 +46,18 @@ class ImageEngine:
 
 def output_naming() -> dict[str, str]:
     return {"output_stamp": str(int(time.time())), "output_nonce": uuid.uuid4().hex[:8]}
+
+
+def route_image_staging(graph, runtime):
+    """Keep ComfyUI's image resolver and token naming while isolating internal jobs."""
+    subdir = getattr(runtime, "image_staging_subdir", "")
+    if not subdir:
+        return
+    for node in graph.values():
+        if node.get("class_type") == "SaveImage":
+            inputs = node["inputs"]
+            name = PurePosixPath(inputs["filename_prefix"]).name
+            inputs["filename_prefix"] = f"h3/image_staging/{subdir}/{name}"
 
 
 def aspect_edit_dimensions(source_width, source_height, *, maximize, max_pixels, min_side, max_side, grid,
@@ -95,6 +108,7 @@ def run_image_job(engine: ImageEngine, request, services, runtime, *, progress=n
         if not isinstance(prepared, PreparedImage):
             prepared = yield from prepared
         graph = prepared.graph
+        route_image_staging(graph, runtime)
         missing = {node["class_type"] for node in graph.values()} - set(info)
         if missing:
             raise H3Error(f"Update setup and restart ComfyUI (the pinned Core nodes are required). Missing nodes: {', '.join(sorted(missing))}")

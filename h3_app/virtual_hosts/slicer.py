@@ -151,6 +151,30 @@ def _chroma_key_alpha(rgb: np.ndarray) -> np.ndarray:
     return _chroma_key_rgba(rgb)[1]
 
 
+class LayerQualityError(H3Error):
+    """Identify the source edits that need fresh samples on the next build."""
+
+    def __init__(self, message: str, *layers: str):
+        super().__init__(message)
+        self.layers = layers
+
+
+def validate_partmap(image: Image.Image) -> None:
+    """Reject blank maps and ordinary portraits before spending more generation calls."""
+    image.thumbnail((384, 384), Image.Resampling.NEAREST)
+    r, g, b = np.asarray(image.convert("RGB")).transpose(2, 0, 1)
+    # Check actual palette proximity. Nearest-label classification alone assigns
+    # every pixel a body part even when the provider returned the original art.
+    skin = (r >= 190) & (g >= 190) & (b <= 70)
+    iris = (r <= 70) & (g >= 180) & (b >= 180)
+    mouth = (r >= 75) & (r <= 180) & (g <= 55) & (b <= 55)
+    if skin.sum() < max(8, skin.size * 0.0001) or not np.any(iris | mouth):
+        raise LayerQualityError(
+            "The partmap lacks a yellow face or recognizable eye and lip labels. "
+            "Retry Build with the same portrait or choose a different edit model.", "partmap",
+        )
+
+
 def _classify_partmap(partmap_rgb: np.ndarray, fg_mask: np.ndarray) -> dict[str, np.ndarray]:
     """Assign each foreground pixel to its nearest color-coded anatomical part."""
     # Compare one centroid at a time in cache-sized blocks. Strict comparison
@@ -252,6 +276,52 @@ def _has_green_fringe(rgb: np.ndarray, foreground: np.ndarray) -> bool:
     return np.count_nonzero(green > 32) >= max(12, len(pixels) * 0.04)
 
 
+def _edit_aligner(base: np.ndarray, face: np.ndarray):
+    """Measure small translations using stationary edges outside the edited face."""
+    height, width = face.shape
+    radius = min(12, max(3, min(width, height) // 80))
+    gray = np.asarray(Image.fromarray(base).convert("L"), dtype=np.int16)
+    # Sample both sides of every edge so a shift into a flat area cannot tie
+    # with a genuinely aligned contour.
+    edges = np.zeros_like(face)
+    for axis in (0, 1):
+        boundary = np.abs(gray - np.roll(gray, 1, axis=axis)) > 16
+        edges |= boundary | np.roll(boundary, -1, axis=axis)
+    edges &= ~_dilate_mask(face, 9)
+    edges[:radius] = edges[-radius:] = False
+    edges[:, :radius] = edges[:, -radius:] = False
+    y, x = np.nonzero(edges)
+    stride = max(1, len(x) // 2048)
+    y, x = y[::stride], x[::stride]
+    reference = gray[y, x]
+
+    def align(edit: np.ndarray) -> np.ndarray:
+        if len(x) < 64:
+            return edit
+        sample = np.asarray(Image.fromarray(edit).convert("L"))
+
+        def error(dx: int, dy: int) -> float:
+            return float(np.minimum(np.abs(sample[y + dy, x + dx] - reference), 80).mean())
+
+        initial = error(0, 0)
+        if initial < 4:
+            return edit
+        # Only accept a clear improvement. Keep centered edits untouched on ties.
+        score, _, dx, dy = min(
+            (error(i, j), abs(i) + abs(j), i, j)
+            for i in range(-radius, radius + 1) for j in range(-radius, radius + 1)
+        )
+        if score > initial * 0.55:
+            return edit
+        aligned = base.copy()
+        x0, x1 = max(0, -dx), min(width, width - dx)
+        y0, y1 = max(0, -dy), min(height, height - dy)
+        aligned[y0:y1, x0:x1] = edit[y0 + dy:y1 + dy, x0 + dx:x1 + dx]
+        return aligned
+
+    return align
+
+
 def slice_and_pack_bcpuppet(
     *,
     name: str,
@@ -264,9 +334,9 @@ def slice_and_pack_bcpuppet(
     expression_paths: dict[str, Path] | None = None,
 ) -> tuple[bytes, bytes]:
     """Slice pixel-aligned base + partmap + edits into a valid `.bcpuppet` ZIP + `.webp` thumbnail."""
-    base_im = Image.open(base_path).convert("RGB")
-    cw, ch = base_im.size
-    base_rgb = np.asarray(base_im, dtype=np.uint8)
+    with Image.open(base_path) as base_im:
+        cw, ch = base_im.size
+        raw_portrait = np.asarray(base_im.convert("RGB"), dtype=np.uint8)
     warnings: list[str] = []
     stretched: list[str] = []
 
@@ -282,9 +352,8 @@ def slice_and_pack_bcpuppet(
 
     part_rgb = _load_aligned(partmap_path, categorical=True)
     bald_rgb = _load_aligned(bald_path)
-    lids_rgb = _load_aligned(lids_path)
 
-    base_rgb, fg_alpha = _chroma_key_rgba(base_rgb)
+    base_rgb, fg_alpha = _chroma_key_rgba(raw_portrait)
     fg_mask = fg_alpha > 20
     if np.count_nonzero(fg_mask) < max(64, cw * ch * 0.001):
         raise H3Error("No usable foreground remains after background removal. Choose a clearer base portrait.")
@@ -310,7 +379,7 @@ def slice_and_pack_bcpuppet(
     face_core_m = _largest_component(face_skin_m | eyes_all_m | mouth_m)
     face_pixels = int(np.count_nonzero(face_core_m))
     if np.count_nonzero(face_core_m & parts["face"]) < max(16, cw * ch * 0.0001):
-        raise H3Error("No usable face in the segmentation map. Regenerate the partmap layer.")
+        raise LayerQualityError("No usable face in the segmentation map. Retry Build to replace the partmap.", "partmap")
     head_union = face_core_m | brows_m | front_hair_m
     head_box = _bbox_of(head_union, pad=0) or (int(cw * 0.25), int(ch * 0.1), int(cw * 0.5), int(ch * 0.4))
     face_box = _bbox_of(face_core_m, pad=4) or head_box
@@ -386,13 +455,29 @@ def slice_and_pack_bcpuppet(
         body_a = np.minimum(body_a, _feather_mask(body_region, 1))
         _add_layer("body", "textures/body.png", body_rgb_comp, body_a, body_box, group="body", depth=0.0)
 
-    # 3. Head / Face (`face.png`): built directly from `base_rgb` for ALL head/hair/hat/brow pixels above neck_y!
-    #    Guarantees Invariant #1: at neutral rest, the head, hairline, temples, face width, and bangs are
-    #    100% pixel-identical to `base.png` (never corrupted by `bald.png` artifacts or anti-aliased `partmap` seams).
+    # 3. Keep the portrait intact except under independently animated brow pixels.
+    # Fill only the pixels restored by the opaque brow cut at rest.
     head_full_m = (fg_mask & (yy <= int(neck_y + 6)) & (~body_m) & (~hanging_back_hair_m)) | face_core_m | front_hair_m | side_hair_m
     face_box_full = _bbox_of(head_full_m, pad=4) or face_box
     face_a = np.minimum(fg_alpha, _feather_mask(head_full_m, 1))
-    _add_layer("face", "textures/face.png", base_rgb, face_a, face_box_full, group="head", depth=0.0)
+    face_rgb = base_rgb.copy()
+    moving_brows = np.zeros_like(brows_m)
+    brow_split = int(round(head_cx))
+    for half in (xx < brow_split, xx >= brow_split):
+        eye = _bbox_of(eyes_all_m & face_core_m & half, pad=0)
+        if not eye:
+            continue
+        x, y, w, h = eye
+        gate = half & (xx >= x - w * 0.4) & (xx < x + w * 1.4) & (yy < y) & (yy >= y - w)
+        brow = _largest_component(brows_m & gate & head_full_m)
+        box = _bbox_of(brow, pad=0)
+        if not box or box[2] < w * 0.25 or box[3] > w * 0.6:
+            continue
+        ring = _dilate_mask(brow, 9) & face_skin_m & face_core_m
+        if np.any(ring):
+            face_rgb[brow] = np.median(base_rgb[ring], axis=0)
+            moving_brows |= brow
+    _add_layer("face", "textures/face.png", face_rgb, face_a, face_box_full, group="head", depth=0.0)
 
     # 4. Left & Right Eyes (strictly anchored to each eye's iris + Snapback diff(base, lids) so stray
     #    black outline pixels on hair/ears/chin NEVER blow up eye_L/eye_R boxes!)
@@ -402,10 +487,13 @@ def slice_and_pack_bcpuppet(
         np.abs(delta, out=delta)
         return (delta[..., 0] + delta[..., 1] + delta[..., 2]).astype(np.float32) / 3
 
+    # Provider edits still contain the green screen. Match against the raw
+    # portrait before despill, which changes even stationary silhouette edges.
+    align_edit = _edit_aligner(raw_portrait, face_core_m | brows_m)
+    lids_rgb = align_edit(_load_aligned(lids_path))
     lids_diff = _mean_change(lids_rgb)
     upper_face_gate = face_core_m & (yy >= int(hy - 8)) & (yy <= int(head_cy + head_ry * 0.45))
     lids_changed_all = (lids_diff > 16.0) & upper_face_gate
-    eye_boxes: list[tuple[int, int, int, int]] = []
     eye_areas: list[int] = []
 
     for side, side_mask in (("L", xx < head_cx), ("R", xx >= head_cx)):
@@ -437,7 +525,6 @@ def slice_and_pack_bcpuppet(
         e_box = _bbox_of(e_m | pm_eye_m, pad=10)
         if not e_box:
             continue
-        eye_boxes.append(e_box)
         ex, ey, ew, eh = e_box
         piv = [round(ex + ew * 0.5, 1), round(ey + eh * 0.55, 1)]
         # Closed eyelid layer directly from Snapback `lids_rgb` with smooth elliptical feather covering
@@ -493,6 +580,11 @@ def slice_and_pack_bcpuppet(
         ir_box = _bbox_of(ir_m, pad=2)
         if ir_box:
             ir_a = _feather_mask(ir_m, 1)
+            # Measure the opening, excluding texture padding and blink-edit spill.
+            aperture = _bbox_of(opening & eye_gate, pad=0) or ir_box
+            iris_bounds = _bbox_of(ir_m, pad=0) or ir_box
+            travel = [round(min(aperture[i] * factor, iris_bounds[i] * 0.45), 2)
+                      for i, factor in ((2, 0.18), (3, 0.12))]
             _add_layer(
                 f"iris_{side}",
                 f"textures/iris_{side}.png",
@@ -505,7 +597,7 @@ def slice_and_pack_bcpuppet(
                     "role": f"iris_{side}",
                     "pivot": piv,
                     "clip": f"eye_{side}",
-                    "range": [round(max(6.0, ew * 0.14), 1), round(max(4.0, eh * 0.10), 1)],
+                    "range": travel,
                 },
             )
 
@@ -522,7 +614,7 @@ def slice_and_pack_bcpuppet(
     loaded_mouths: dict[str, np.ndarray] = {"closed": base_rgb}
     for vname in viseme_order[1:]:
         if vname in mouth_paths and Path(mouth_paths[vname]).is_file():
-            loaded_mouths[vname] = _load_aligned(mouth_paths[vname])
+            loaded_mouths[vname] = align_edit(_load_aligned(mouth_paths[vname]))
 
     m_seed_m = _largest_component(mouth_m & face_core_m)
     if not np.any(m_seed_m):
@@ -546,23 +638,32 @@ def slice_and_pack_bcpuppet(
     )
     m_union_m = m_seed_m.copy()
     motion: dict[str, int] = {}
+    min_motion = max(4, face_pixels * 0.0002)
     drifting: list[str] = []
+    surrounding_face = face_core_m & ~mouth_gate
     for vname, m_rgb in loaded_mouths.items():
         if vname == "closed":
             continue
         diff_base = _mean_change(m_rgb)
-        changed_mouth = (diff_base > 16.0) & mouth_gate
+        # A whole-image exposure shift is not lip motion. Compare against
+        # the surrounding face before including pixels in the shared crop.
+        surroundings = diff_base[surrounding_face]
+        noise = float(np.median(surroundings)) if surroundings.size else 0.0
+        changed_mouth = (diff_base > max(16.0, noise + 12.0)) & mouth_gate
         motion[vname] = int(np.count_nonzero(changed_mouth))
-        if np.count_nonzero((diff_base > 32) & face_core_m & ~mouth_gate) > face_pixels * 0.15:
+        if np.count_nonzero(surroundings > 32) > face_pixels * 0.15:
             drifting.append(vname)
-        m_union_m |= changed_mouth
+        if motion[vname] >= min_motion:
+            m_union_m |= changed_mouth
 
-    min_motion = max(4, face_pixels * 0.0002)
     if max(motion.values(), default=0) < min_motion:
-        raise H3Error("No visible mouth movement. Check the partmap and regenerate the open mouth layer.")
+        raise LayerQualityError(
+            "No visible mouth movement. Retry Build to replace only the speech poses.",
+            *(f"mouth_{name}" for name in motion),
+        )
     weak = [v for v in viseme_order[1:] if motion.get(v, 0) < min_motion]
     if weak:
-        warnings.append(f"Missing or nearly static mouth frames ({', '.join(weak)}). Check these speech poses.")
+        warnings.append(f"Missing or nearly static mouth frames ({', '.join(weak)}). Using other speech poses.")
     if drifting:
         warnings.append(f"Mouth edits also changed much of the face ({', '.join(drifting)}). Check for visible seams.")
 
@@ -581,7 +682,7 @@ def slice_and_pack_bcpuppet(
         viseme_names: list[str] = []
         for vname in viseme_order:
             src_rgb = loaded_mouths.get(vname)
-            if src_rgb is None:
+            if src_rgb is None or vname in weak:
                 continue
             fname = f"textures/mouth_{vname}.png"
             textures[fname] = _crop_rgba_png(src_rgb, m_alpha_full, m_box_base)
@@ -608,11 +709,17 @@ def slice_and_pack_bcpuppet(
     # 6. Expression overlays (optional)
     #    Inset face_core_m slightly from the outer contour so subtle jawline/cheek shifts in an expression edit
     #    never paint double-chins or green background slivers along the face outline.
-    expr_face_gate = face_core_m & (~hair_all_m)
+    # Keep brows below expression patches so unchanged brows remain visible.
+    br_box = _bbox_of(moving_brows, pad=3)
+    if br_box:
+        _add_layer("brows", "textures/brows.png", base_rgb, np.where(moving_brows, fg_alpha, 0),
+                   br_box, group="head", extra={"split_x": brow_split})
+    expression_face = face_core_m | moving_brows
+    expr_face_gate = expression_face & (~hair_all_m)
     try:
         from scipy import ndimage
 
-        eroded_face = ndimage.binary_erosion(face_core_m, iterations=5)
+        eroded_face = ndimage.binary_erosion(expression_face, iterations=5)
         if int(eroded_face.sum()) >= 200:
             expr_face_gate = eroded_face & (~hair_all_m)
     except Exception:
@@ -623,13 +730,14 @@ def slice_and_pack_bcpuppet(
     for eid, epath in expr_items.items():
         if not Path(epath).is_file():
             continue
-        er_rgb = _load_aligned(Path(epath))
+        er_rgb = align_edit(_load_aligned(Path(epath)))
         er_f = er_rgb.astype(np.float32)
         er_green_dom = er_f[:, :, 1] - np.maximum(er_f[:, :, 0], er_f[:, :, 2])
         diff = _mean_change(er_rgb)
         changed = (diff > 14.0) & expr_face_gate & (er_green_dom < 28.0)
         if not np.any(changed):
             warnings.append(f"Expression '{eid}' has no visible facial changes. Regenerate its source layer.")
+            continue
         ebox = _bbox_of(changed, pad=8) or face_box
         patch_a = np.minimum(_feather_mask(_dilate_mask(changed, 7), 3), fg_alpha)
         tex_main = f"textures/expr_{eid}.png"
@@ -677,26 +785,6 @@ def slice_and_pack_bcpuppet(
     if fh_box:
         fh_a = np.minimum(fg_alpha, _feather_mask(front_hair_m, 1))
         _add_layer("front_hair", "textures/front_hair.png", base_rgb, fh_a, fh_box, group="hair_front", depth=0.03)
-
-    # Brows: gate strictly above the eyes so red+blue=purple boundary specks on hair/ears are excluded.
-    if eye_boxes:
-        ey_top = min(b[1] for b in eye_boxes)
-        ey_h = max(b[3] for b in eye_boxes)
-        ex_min = min(b[0] for b in eye_boxes)
-        ex_max = max(b[0] + b[2] for b in eye_boxes)
-        brow_gate = (
-            (yy >= max(0, int(ey_top - ey_h * 0.85)))
-            & (yy <= int(ey_top + 12))
-            & (xx >= max(0, int(ex_min - 24)))
-            & (xx <= min(cw, int(ex_max + 24)))
-        )
-        clean_brows_m = brows_m & brow_gate
-    else:
-        clean_brows_m = brows_m & face_core_m
-    br_box = _bbox_of(clean_brows_m, pad=3)
-    if br_box:
-        br_a = np.minimum(fg_alpha, _feather_mask(clean_brows_m, 1))
-        _add_layer("brows", "textures/brows.png", base_rgb, br_a, br_box, group="head", depth=0.0)
 
     if stretched:
         warnings.append(f"Aspect ratio changed during alignment. Inspect {', '.join(stretched)} for distortion.")

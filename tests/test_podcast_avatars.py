@@ -381,6 +381,67 @@ def test_generated_avatar_quality_checks(tmp_path: Path):
         pack()
 
 
+def test_bad_map_stops_early_and_static_lips_retry_only_speech(tmp_path, monkeypatch):
+    from h3_app.virtual_hosts import creator
+
+    draft = tmp_path / "_drafts" / "quality"
+    draft.mkdir(parents=True)
+    (draft / "draft.json").write_text('{"width":256,"height":384}')
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    (draft / "base.png").write_bytes(paths["base"].read_bytes())
+    store = podcast_avatars.VirtualHostStore(tmp_path)
+    calls = []
+    outputs = {"partmap": "base", "mouth": "base", "bald": "bald", "lids": "lids"}
+
+    def edit(prompt, **kwargs):
+        key = ("partmap" if "segmentation map" in prompt else "bald" if "smooth and bare" in prompt
+               else "lids" if "blink" in prompt else "mouth")
+        calls.append(key)
+        return paths[outputs[key]]
+
+    monkeypatch.setattr(creator, "_run_layer_edit", edit)
+    options = dict(avatar_store=store, draft_id="quality", name="Retry", expression_preset="none",
+                   services=None, runtime=None)
+    with pytest.raises(H3Error, match="partmap"):
+        creator.build_puppet_from_draft(**options)
+    assert calls == ["partmap"]
+    outputs["partmap"] = "partmap"
+    with pytest.raises(H3Error, match="mouth movement"):
+        creator.build_puppet_from_draft(**options)
+    assert not store.list_custom_avatars()
+    outputs["mouth"] = "mouth_open"
+    calls.clear()
+    creator.build_puppet_from_draft(**options)
+    assert calls == ["mouth"] * 4
+    assert not (draft / "pending.json").exists()
+
+
+def test_shifted_edits_and_static_frames_are_repaired_locally(tmp_path):
+    from PIL import Image
+    from h3_app.virtual_hosts import slicer
+
+    paths = _write_synthetic_partmap_and_base(tmp_path)
+    original = np.array(Image.open(paths["mouth_round"]))
+    shifted = np.roll(original, (2, -3), axis=(0, 1))
+    Image.fromarray(shifted).save(paths["mouth_round"])
+    exposure = np.clip(np.array(Image.open(paths["base"]), dtype=np.int16) + 24, 0, 255)
+    Image.fromarray(exposure.astype(np.uint8)).save(paths["mouth_open"])
+    raw, _ = slicer.slice_and_pack_bcpuppet(
+        name="Shift", style="anime", base_path=paths["base"], partmap_path=paths["partmap"],
+        bald_path=paths["bald"], lids_path=paths["lids"],
+        mouth_paths={"half": paths["base"], "open": paths["mouth_open"], "round": paths["mouth_round"]},
+        expression_paths={"smile": paths["base"]},
+    )
+    model = podcast_avatars.validate_bcpuppet_bytes(raw)
+    mouth = next(layer for layer in model["layers"] if layer.get("role") == "mouth")
+    assert mouth["visemes"] == ["closed", "round"]
+    assert model["expressions"] == []
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        frame = np.array(Image.open(io.BytesIO(archive.read(mouth["frames"][1]))))
+        x, y = mouth["x"], mouth["y"]
+        np.testing.assert_array_equal(frame[:, :, :3], original[y:y + mouth["h"], x:x + mouth["w"]])
+
+
 def test_fringe_check_ignores_interior_green():
     from h3_app.virtual_hosts.slicer import _has_green_fringe
 
@@ -434,11 +495,21 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
     assert thumb_webp[:4] == b"RIFF"
     model = podcast_avatars.validate_bcpuppet_bytes(puppet_bytes)
     assert model["format"] == "baocut-puppet"
-    layer_ids = {l["id"] for l in model["layers"]}
+    layer_ids = {layer["id"] for layer in model["layers"]}
     for expected in ("back_hair", "body", "face", "eye_L", "eye_R", "eye_L_closed", "eye_R_closed", "mouth", "expr_smile", "side_hair", "front_hair", "brows"):
         assert expected in layer_ids
-    mouth_layer = next(l for l in model["layers"] if l["id"] == "mouth")
+    mouth_layer = next(layer for layer in model["layers"] if layer["id"] == "mouth")
     assert mouth_layer["visemes"] == ["closed", "half", "open", "round", "wide"]
+    layers = {layer["id"]: layer for layer in model["layers"]}
+    assert 122 <= layers["brows"]["split_x"] <= 134  # Gap between the two cuts
+    assert layers["iris_L"]["range"] == [4.5, 2.4]
+    assert list(layers).index("brows") < list(layers).index("expr_smile")
+    from PIL import Image
+    with zipfile.ZipFile(io.BytesIO(puppet_bytes)) as archive:
+        for key, expected in (("face", (242, 206, 182)), ("brows", (40, 30, 30))):
+            layer = layers[key]
+            texture = Image.open(io.BytesIO(archive.read(layer["texture"])))
+            assert texture.getpixel((105 - layer["x"], 99 - layer["y"])) == (*expected, 255)
 
     # End-to-end 2-step Ideogram 4.6 Dev orchestration with mocked generator + input_dir staging
     from types import SimpleNamespace
@@ -1069,11 +1140,11 @@ def test_chroma_key_removes_dark_green_glow_and_mouth_diff_union_and_hat_groupin
         mouth_paths={"half": paths["mouth_open"], "open": paths["mouth_open"], "round": paths["mouth_open"], "wide": wide_path},
     )
     model = podcast_avatars.validate_bcpuppet_bytes(bcp)
-    mouth_layer = next(l for l in model["layers"] if l["id"] == "mouth")
+    mouth_layer = next(layer for layer in model["layers"] if layer["id"] == "mouth")
     # Mouth box must enclose the 72px-wide mouth (x=92..164)
     assert mouth_layer["x"] <= 92 and (mouth_layer["x"] + mouth_layer["w"]) >= 164
     # Front hair layer must enclose the top of the red cap (y=18)
-    fh_layer = next(l for l in model["layers"] if l["id"] == "front_hair")
+    fh_layer = next(layer for layer in model["layers"] if layer["id"] == "front_hair")
     assert fh_layer["y"] <= 20
 
 
@@ -1133,7 +1204,7 @@ def test_rest_pose_matches_base_portrait_even_with_bald_temple_artifacts(tmp_pat
         expression_paths={"smile": wide_smile_p},
     )
     m2 = podcast_avatars.validate_bcpuppet_bytes(bcp2)
-    ex_layer = next(l for l in m2["layers"] if l["id"] == "expr_smile")
+    ex_layer = next(layer for layer in m2["layers"] if layer["id"] == "expr_smile")
     with zipfile.ZipFile(io.BytesIO(bcp2), "r") as zf2:
         talk_im = np.asarray(Image.open(io.BytesIO(zf2.read(ex_layer["talk"]))).convert("RGBA"))
     # Wide smile corner at x=90, y=150 must be blanked (alpha == 0) in expr_smile_talk.png!
@@ -1143,7 +1214,7 @@ def test_rest_pose_matches_base_portrait_even_with_bald_temple_artifacts(tmp_pat
 
 
 def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, monkeypatch):
-    """Creating an avatar persists .sources/, supports regenerating individual layers in-place, and preserves sources across Workshop sync."""
+    """Keep local edits private, export playable hosts and clean up only after review."""
     from types import SimpleNamespace
     import time
     from fastapi import FastAPI
@@ -1236,6 +1307,28 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
     aid = built["avatar"]["id"]
     assert built["avatar"]["has_sources"] is True
 
+    # A legacy host upgrades in place without any additional provider calls.
+    library = podcast_avatars.VirtualHostStore.for_runtime(rt)
+    meta_path = library.sources_dir(aid) / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta.pop("rig_version") == podcast_avatars.HOST_RIG_VERSION
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    avatars = client.get("/avatar/api/avatars").json()["avatars"]
+    assert next(a for a in avatars if a["id"] == aid)["can_upgrade"]
+    recorded_prompts.clear()
+    upgrade_url = f"/avatar/api/avatars/{aid}/layers/rebundle?upgrade=true"
+    wide = library.sources_dir(aid) / "mouth_wide.png"
+    saved = wide.rename(tmp_path / "saved_wide.png")
+    original = library.resolve_package_path(aid).read_bytes()
+    assert client.post(upgrade_url).status_code == 400
+    assert library.resolve_package_path(aid).read_bytes() == original
+    saved.rename(wide)
+    upgraded = client.post(upgrade_url)
+    assert upgraded.status_code == 200, upgraded.text
+    assert upgraded.json()["avatar"]["id"] == aid
+    assert not next(a for a in upgraded.json()["avatars"] if a["id"] == aid)["can_upgrade"]
+    assert not recorded_prompts
+
     # 2. List editable layers + bundled sliced cuts
     layers_resp = client.get(f"/avatar/api/avatars/{aid}/layers")
     assert layers_resp.status_code == 200
@@ -1264,6 +1357,7 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
     regen_res = _poll_vh_run(regen_start.json()["run"]["id"])
     assert regen_res["avatar"]["id"] == aid  # ID preserved in-place!
     assert regen_res["rebundled"] is False
+    assert client.post(upgrade_url).status_code == 400
     assert regen_res["layers"]["dirty"] is True
     assert len(recorded_prompts) == 2
     assert all("keep mouth neat and centered" in p for p in recorded_prompts)
@@ -1271,7 +1365,7 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
 
     # Before clicking Rebundle, model.json still has the old bundle (no expr_shy yet)
     model_before_rebundle = client.get(f"/avatar/api/avatars/{aid}/model.json").json()
-    assert "expr_shy" not in {l["id"] for l in model_before_rebundle["layers"]}
+    assert "expr_shy" not in {layer["id"] for layer in model_before_rebundle["layers"]}
 
     # 3b. Click Rebundle .bcpuppet (fast pure-Python, clears dirty, updates model.json & cuts)
     rebundle_resp = client.post(f"/avatar/api/avatars/{aid}/layers/rebundle", json={})
@@ -1283,23 +1377,71 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
 
     model_after = client.get(f"/avatar/api/avatars/{aid}/model.json").json()
     assert model_after["quality"]["mouth_change_pixels"]["open"] > 0
-    layer_ids = {l["id"] for l in model_after["layers"]}
+    layer_ids = {layer["id"] for layer in model_after["layers"]}
     assert "expr_shy" in layer_ids
 
-    # 4. Persistent Workshop sync exports & imports .sources/ too
+    # 4. Export a playable host even before the user cleans up local sources.
     archive_path = tmp_path / "vh_sync.zip"
     export_project_archive("virtual_host", aid, archive_path, store=None, runtime=rt)
+    with zipfile.ZipFile(archive_path) as archive:
+        assert not any("sources/" in name for name in archive.namelist())
+    assert library.has_editable_sources(aid)
+    original = library.resolve_package_path(aid).read_bytes()
+    cleanup = client.delete(f"/avatar/api/avatars/{aid}/sources")
+    assert cleanup.status_code == 200, cleanup.text
+    assert cleanup.json()["removed_draft_id"] == draft_id
+    assert not (library.root / "_drafts" / draft_id).exists()
+    assert not library.sources_dir(aid).exists()
+    assert library.resolve_package_path(aid).read_bytes() == original
+    assert library.resolve_thumbnail_path(aid)[0].is_file()
+    cuts = client.get(f"/avatar/api/avatars/{aid}/layers").json()
+    assert cuts["cuts"] and not cuts["has_sources"]
+    assert client.delete(f"/avatar/api/avatars/{aid}/sources").status_code == 200
 
     ws_dst = tmp_path / "ws_dst"
     monkeypatch.setenv("H3_WORKSPACE_DIR", str(ws_dst))
     import_project_archive(archive_path, store=None, runtime=rt, conflict="overwrite")
     dst_store = podcast_avatars.VirtualHostStore.for_runtime(rt)
-    assert dst_store.has_editable_sources(aid) is True
-    assert (dst_store.sources_dir(aid) / "expr_shy.png").is_file()
+    assert not dst_store.has_editable_sources(aid)
+    assert dst_store.resolve_package_path(aid).read_bytes() == original
 
-    # 5. Deleting custom avatar removes .sources/ cleanly
+    # 5. A transferred host remains deletable without editable sources.
     assert dst_store.delete_custom_avatar(aid) is True
     assert not dst_store.sources_dir(aid).exists()
+
+
+def test_host_staging_resolves_for_comfy_but_never_enters_media(tmp_path):
+    from h3_app.config import RuntimeConfig
+    from h3_app.gallery_store import gallery_image_paths, managed_image_path
+    from h3_app.generation.image_jobs import route_image_staging
+    from h3_app.media_catalog import MediaCatalog
+    from h3_app.outputs import OutputContext, resolve_image_outputs
+    from h3_app.provenance import write_snapshot
+
+    runtime = RuntimeConfig(tmp_path, "http://localhost", tmp_path / "comfy", tmp_path / "models", tmp_path / "outputs")
+    runtime.output_dir.mkdir(parents=True)
+    ordinary = runtime.output_dir / "portrait.png"
+    ordinary.write_bytes(b"original")
+    prefix = "h3/image_staging/ideogram46_test"
+    graph = {"1": {"class_type": "SaveImage", "inputs": {"filename_prefix": prefix}}}
+    route_image_staging(graph, runtime)
+    assert graph["1"]["inputs"]["filename_prefix"] == prefix
+    with pytest.raises(H3Error, match="interrupted"):
+        with providers.private_image_runtime(runtime) as private:
+            route_image_staging(graph, private)
+            target = runtime.output_dir / (graph["1"]["inputs"]["filename_prefix"] + "_00001.png")
+            assert target.parent == private.output_dir
+            target.write_bytes(b"private")
+            write_snapshot(target, {"family": "Ideogram"})
+            ref = {"filename": target.name, "subfolder": target.parent.relative_to(runtime.output_dir).as_posix()}
+            assert resolve_image_outputs({"outputs": [ref]}, 0, 1, context=OutputContext(runtime)) == [target]
+            assert MediaCatalog(None, lambda: runtime).prepare(target, {}) is None
+            assert gallery_image_paths(runtime=runtime) == [ordinary]
+            with pytest.raises(H3Error, match="managed"):
+                managed_image_path(target, runtime=runtime)
+            raise H3Error("interrupted")
+    assert not target.parent.exists()
+    assert ordinary.read_bytes() == b"original"
 
 
 def test_cloud_models_gpt_image_nano_banana_and_mai_image_work_on_cpu(tmp_path: Path, monkeypatch):
@@ -1312,7 +1454,6 @@ def test_cloud_models_gpt_image_nano_banana_and_mai_image_work_on_cpu(tmp_path: 
     from h3_app.config import RuntimeConfig
     from h3_app.generation.results import GenerationUpdate
     from h3_app.jobs import JOBS
-    from h3_app.virtual_hosts import creator as avatar_creator
     from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
     from h3_ui.avatar import AvatarPageServices, install_avatar_page
     from h3_ui.virtual_hosts import routes as avatar_routes
@@ -1338,7 +1479,8 @@ def test_cloud_models_gpt_image_nano_banana_and_mai_image_work_on_cpu(tmp_path: 
     def _fake_gpt(req, _rt):
         calls.append(("gpt_image", (req.width, req.height), len(req.reference_images)))
         # Return a 1088x1920 image so we also exercise the exact pad+crop path on edits
-        out = tmp_path / f"gpt_out_{len(calls)}.png"
+        assert ".virtual-hosts" in _rt.output_dir.parts
+        out = _rt.output_dir / f"gpt_out_{len(calls)}.png"
         im = Image.new("RGB", (req.width, req.height), (0, 177, 64))
         with Image.open(paths["mouth_open"]) as src:
             im.paste(src.convert("RGB"), ((req.width - src.width) // 2, req.height - src.height))
@@ -1346,6 +1488,7 @@ def test_cloud_models_gpt_image_nano_banana_and_mai_image_work_on_cpu(tmp_path: 
         yield GenerationUpdate([str(out)], "done")
 
     def _fake_hosted(engine, model, resolution, batch_count, prompt, references, _rt, **kw):
+        assert ".virtual-hosts" in _rt.output_dir.parts
         calls.append((engine, kw.get("aspect_ratio", ""), len(references)))
         if "segmentation map" in prompt:
             out = paths["partmap"]
@@ -1359,7 +1502,9 @@ def test_cloud_models_gpt_image_nano_banana_and_mai_image_work_on_cpu(tmp_path: 
             out = paths["smile"]
         else:
             out = paths["base"]
-        yield GenerationUpdate([str(out)], "done")
+        private = _rt.output_dir / "hosted.png"
+        private.write_bytes(out.read_bytes())
+        yield GenerationUpdate([str(private)], "done")
 
     monkeypatch.setattr(providers, "generate_gpt_image", _fake_gpt)
     monkeypatch.setattr(providers, "generate_hosted_image", _fake_hosted)
@@ -1430,6 +1575,7 @@ def test_cloud_models_gpt_image_nano_banana_and_mai_image_work_on_cpu(tmp_path: 
     assert any(c[0] == "gpt_image" and c[2] == 1 for c in calls)
     assert any(c[0] == "nano_banana" and c[2] == 1 for c in calls)
     assert any(c[0] == "mai_image" and c[2] == 1 for c in calls)
+    assert not list(rt.output_dir.rglob("*.png"))
 
 
 def test_draft_preview_resolution_and_legacy_imports(tmp_path):
@@ -1493,6 +1639,7 @@ def test_interrupted_build_only_reuses_matching_layers(tmp_path, monkeypatch, ch
     draft = tmp_path / "_drafts" / "retry"
     draft.mkdir(parents=True)
     (draft / "draft.json").write_text("{}")
+    partmap = _write_synthetic_partmap_and_base(tmp_path)["partmap"]
     base = draft / "base.png"
     Image.new("RGB", (16, 24), "red").save(base)
     calls = []
@@ -1501,7 +1648,7 @@ def test_interrupted_build_only_reuses_matching_layers(tmp_path, monkeypatch, ch
         calls.append(kwargs["prompt"])
         if len(calls) == 3:
             raise H3Error("provider unavailable")
-        return base
+        return partmap if "segmentation map" in kwargs["prompt"] else base
 
     monkeypatch.setattr(creator, "_run_layer_edit", edit)
     monkeypatch.setattr(creator, "slice_and_pack_bcpuppet", lambda **kw: (_make_sample_bcpuppet(), b"thumb"))

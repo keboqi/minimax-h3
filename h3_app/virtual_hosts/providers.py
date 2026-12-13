@@ -1,8 +1,11 @@
 """Image model selection, input staging and generation adapters."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
 from typing import Any, Callable
 import uuid
 
@@ -118,6 +121,20 @@ def image_model_available(model_key: str, *, gpu_available: bool) -> bool:
     if model_key in (NANO_BANANA, MAI_IMAGE):
         return hosted_image_endpoint(model_key) is not None
     return False
+
+
+@contextmanager
+def private_image_runtime(runtime: RuntimeConfig):
+    """Stage a single provider call privately, including its provenance and extra outputs."""
+    if not getattr(runtime, "output_dir", None):
+        # In-memory providers have no managed output directory.
+        yield runtime
+        return
+    staging = runtime.output_dir / "h3" / "image_staging" / ".virtual-hosts"
+    staging.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=staging, prefix="job-") as temp:
+        # Hosted models write directly. Local models use a ComfyUI-relative SaveImage prefix.
+        yield replace(runtime, output_root=Path(temp), image_staging_subdir=f".virtual-hosts/{Path(temp).name}")
 
 
 def _consume_image_generator(gen: Any, progress: Callable[[str], None], engine_label: str) -> Path:
@@ -266,7 +283,11 @@ def _run_base_image_model(
         )
 
     staged_names, staged_files = _stage_reference_images(reference_images, runtime)
-    prog_cb = lambda _p=None, desc="", **_kw: progress(str(desc)) if desc else None
+
+    def prog_cb(_p=None, desc="", **_kw):
+        if desc:
+            progress(str(desc))
+
     try:
         if model_key == "qwen_image21":
             q_model = next(iter(QWEN_IMAGE21_MODEL_CHOICES.keys()))

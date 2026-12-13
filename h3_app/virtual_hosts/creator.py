@@ -28,8 +28,9 @@ from .prompts import (
 from .providers import (
     BASE_IMAGE_MODELS, DEFAULT_BASE_IMAGE_MODEL, DEFAULT_EDIT_IMAGE_MODEL, EDIT_IMAGE_MODELS,
     _run_base_image_model, _run_layer_edit, image_model_available as image_model_available,
+    private_image_runtime,
 )
-from .slicer import _chroma_key_rgba, slice_and_pack_bcpuppet
+from .slicer import LayerQualityError, _chroma_key_rgba, slice_and_pack_bcpuppet, validate_partmap
 
 
 def _draft_dir(avatar_root: Path, draft_id: str) -> Path:
@@ -46,6 +47,46 @@ def draft_preview(avatar_root: Path, draft_id: str) -> Path | None:
         if candidate.is_file():
             return candidate
     return None
+
+
+def _prepare_portrait(src: Path, ddir: Path, tw: int, th: int) -> None:
+    """Use the same orientation, framing and transparency for uploads and generated images."""
+    try:
+        with Image.open(src) as raw_im:
+            rgba_im = ImageOps.exif_transpose(raw_im).convert("RGBA")
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise H3Error(f"Could not read image file: {exc}") from exc
+
+    # Aspect-preserving fit inside target canvas, bottom-aligned (never stretched).
+    rgba_im = ImageOps.contain(rgba_im, (tw, th), Image.Resampling.LANCZOS)
+    ox = (tw - rgba_im.width) // 2
+    oy = th - rgba_im.height
+
+    alpha_arr = np.asarray(rgba_im.getchannel("A"), dtype=np.uint8)
+    has_transparency = bool(np.mean(alpha_arr < 240) > 0.05)
+
+    base_png = ddir / "base.png"
+    preview_png = ddir / "base_preview.png"
+    if has_transparency:
+        preview_canvas = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        preview_canvas.paste(rgba_im, (ox, oy))
+        preview_canvas.save(preview_png, "PNG")
+
+        green_canvas = Image.new("RGBA", (tw, th), (0, 177, 64, 255))
+        green_canvas.alpha_composite(preview_canvas)
+        green_canvas.convert("RGB").save(base_png, "PNG")
+    else:
+        rgb_im = rgba_im.convert("RGB")
+        if rgb_im.size != (tw, th):
+            arr = np.asarray(rgb_im, dtype=np.uint8)
+            corner_bg = tuple(int(v) for v in np.median(arr[:8, :8].reshape(-1, 3), axis=0))
+            canvas = Image.new("RGB", (tw, th), corner_bg)
+            canvas.paste(rgb_im, (ox, oy))
+            rgb_im = canvas
+        rgb_im.save(base_png, "PNG")
+        base_arr = np.asarray(rgb_im, dtype=np.uint8)
+        prev_rgb, prev_alpha = _chroma_key_rgba(base_arr)
+        Image.fromarray(np.dstack([prev_rgb, prev_alpha]), mode="RGBA").save(preview_png, "PNG")
 
 
 def generate_base_avatar(
@@ -89,36 +130,20 @@ def generate_base_avatar(
     )
     model_label = BASE_IMAGE_MODELS[model_key]["label"]
     report(f"Generating base portrait with {model_label}…")
-    out_path = _run_base_image_model(
-        base_model=model_key,
-        prompt=full_prompt,
-        width=st["width"],
-        height=st["height"],
-        reference_images=refs,
-        seed=seed,
-        steps=max(6, min(30, int(steps or 12))),
-        services=services,
-        runtime=runtime,
-        progress=report,
-    )
-    base_png = ddir / "base.png"
-    with Image.open(out_path) as im:
-        rgb_im = im.convert("RGB")
-        # Never stretch/distort aspect ratio: fit inside target canvas and pad with corner bg color if needed.
-        if rgb_im.size != (st["width"], st["height"]):
-            arr = np.asarray(rgb_im, dtype=np.uint8)
-            corner_bg = tuple(int(v) for v in np.median(arr[:8, :8].reshape(-1, 3), axis=0))
-            canvas = Image.new("RGB", (st["width"], st["height"]), corner_bg)
-            rgb_im = ImageOps.contain(rgb_im, canvas.size, Image.Resampling.LANCZOS)
-            ox = (st["width"] - rgb_im.width) // 2
-            oy = st["height"] - rgb_im.height  # bottom-align bust to canvas bottom edge
-            canvas.paste(rgb_im, (ox, oy))
-            rgb_im = canvas
-        rgb_im.save(base_png, "PNG")
-    # Save a chroma-keyed transparent RGBA preview so the UI never shows the raw green screen.
-    base_arr = np.asarray(Image.open(base_png).convert("RGB"), dtype=np.uint8)
-    prev_rgb, prev_alpha = _chroma_key_rgba(base_arr)
-    Image.fromarray(np.dstack([prev_rgb, prev_alpha]), mode="RGBA").save(ddir / "base_preview.png", "PNG")
+    with private_image_runtime(runtime) as private:
+        out_path = _run_base_image_model(
+            base_model=model_key,
+            prompt=full_prompt,
+            width=st["width"],
+            height=st["height"],
+            reference_images=refs,
+            seed=seed,
+            steps=max(6, min(30, int(steps or 12))),
+            services=services,
+            runtime=private,
+            progress=report,
+        )
+        _prepare_portrait(Path(out_path), ddir, st["width"], st["height"])
 
     meta = {
         "draft_id": draft_id,
@@ -159,42 +184,7 @@ def import_base_avatar_image(
     ddir = _draft_dir(avatar_root, draft_id)
     ddir.mkdir(parents=True, exist_ok=True)
 
-    try:
-        with Image.open(src) as raw_im:
-            rgba_im = raw_im.convert("RGBA")
-    except Exception as exc:
-        raise H3Error(f"Could not read image file: {exc}") from exc
-
-    # Aspect-preserving fit inside target canvas, bottom-aligned (never stretched).
-    rgba_im = ImageOps.contain(rgba_im, (tw, th), Image.Resampling.LANCZOS)
-    ox = (tw - rgba_im.width) // 2
-    oy = th - rgba_im.height
-
-    alpha_arr = np.asarray(rgba_im.getchannel("A"), dtype=np.uint8)
-    has_transparency = bool(np.mean(alpha_arr < 240) > 0.05)
-
-    base_png = ddir / "base.png"
-    preview_png = ddir / "base_preview.png"
-    if has_transparency:
-        preview_canvas = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
-        preview_canvas.paste(rgba_im, (ox, oy))
-        preview_canvas.save(preview_png, "PNG")
-
-        green_canvas = Image.new("RGBA", (tw, th), (0, 177, 64, 255))
-        green_canvas.alpha_composite(preview_canvas)
-        green_canvas.convert("RGB").save(base_png, "PNG")
-    else:
-        rgb_im = rgba_im.convert("RGB")
-        if rgb_im.size != (tw, th):
-            arr = np.asarray(rgb_im, dtype=np.uint8)
-            corner_bg = tuple(int(v) for v in np.median(arr[:8, :8].reshape(-1, 3), axis=0))
-            canvas = Image.new("RGB", (tw, th), corner_bg)
-            canvas.paste(rgb_im, (ox, oy))
-            rgb_im = canvas
-        rgb_im.save(base_png, "PNG")
-        base_arr = np.asarray(rgb_im, dtype=np.uint8)
-        prev_rgb, prev_alpha = _chroma_key_rgba(base_arr)
-        Image.fromarray(np.dstack([prev_rgb, prev_alpha]), mode="RGBA").save(preview_png, "PNG")
+    _prepare_portrait(src, ddir, tw, th)
 
     meta = {
         "draft_id": draft_id,
@@ -210,6 +200,16 @@ def import_base_avatar_image(
     }
     atomic_write_json(ddir / "draft.json", meta)
     return meta
+
+
+def _check_layer(path: Path, key: str, label: str) -> None:
+    try:
+        with Image.open(path) as image:
+            image.load()
+            if key == "partmap":
+                validate_partmap(image)
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise H3Error(f"{label} returned an unreadable image. Retry this layer.") from exc
 
 
 def _render_layers(
@@ -246,9 +246,8 @@ def _render_layers(
             signature = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
             if completed.get(key) == signature and target.is_file():
                 try:
-                    with Image.open(target) as image:
-                        image.load()
-                except (OSError, ValueError):
+                    _check_layer(target, key, spec["label"])
+                except H3Error:
                     pass
                 else:
                     report(f"{prefix}: reusing {spec['label']}")
@@ -259,24 +258,17 @@ def _render_layers(
                 atomic_write_json(checkpoint, completed)
 
         report(f"{prefix}: {spec['label']}…")
-        result = _run_layer_edit(
-            edit_model=edit_model, prompt=prompt, width=width, height=height,
-            reference_images=(str(base),), snapback=align, seed=seed, steps=steps,
-            services=services, runtime=runtime, progress=lambda _m: None,
-        )
-        shutil.copyfile(result, target)
-        try:
-            with Image.open(target) as image:
-                image.load()
-        except (OSError, ValueError) as exc:
-            raise H3Error(f"{spec['label']} returned an unreadable image. Retry this layer.") from exc
+        with private_image_runtime(runtime) as private:
+            result = _run_layer_edit(
+                edit_model=edit_model, prompt=prompt, width=width, height=height,
+                reference_images=(str(base),), snapback=align, seed=seed, steps=steps,
+                services=services, runtime=private, progress=lambda _m: None,
+            )
+            shutil.copyfile(result, target)
+        _check_layer(target, key, spec["label"])
         if resume:
             completed[key] = signature
             atomic_write_json(checkpoint, completed)
-
-    if resume:
-        # A slicing/quality failure must allow a fresh set of samples on retry.
-        checkpoint.unlink(missing_ok=True)
 
 
 def build_puppet_from_draft(
@@ -326,16 +318,25 @@ def build_puppet_from_draft(
 
         report("Slicing layers & packing .bcpuppet archive…")
         display_name = " ".join(str(name or "AI Host").split())[:60] or "AI Host"
-        puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
-            name=display_name,
-            style=style,
-            base_path=base_png,
-            partmap_path=partmap_png,
-            bald_path=bald_png,
-            lids_path=lids_png,
-            mouth_paths=mouth_paths,
-            expression_paths=expr_paths,
-        )
+        checkpoint = ddir / "pending.json"
+        try:
+            puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+                name=display_name,
+                style=style,
+                base_path=base_png,
+                partmap_path=partmap_png,
+                bald_path=bald_png,
+                lids_path=lids_png,
+                mouth_paths=mouth_paths,
+                expression_paths=expr_paths,
+            )
+        except LayerQualityError as exc:
+            # Keep successful provider work even when the final quality check fails.
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            for key in exc.layers:
+                saved.pop(key, None)
+            atomic_write_json(checkpoint, saved)
+            raise
         entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
         # Save crisp transparent WebP thumbnail beside custom .bcpuppet
         podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
@@ -355,6 +356,9 @@ def build_puppet_from_draft(
             mouth_paths=mouth_paths,
             expression_paths=expr_paths,
         )
+        meta["built_avatar_id"] = entry["id"]
+        atomic_write_json(meta_path, meta)
+        checkpoint.unlink(missing_ok=True)
     entry["has_sources"] = True
     avatar_store.prepare_small_textures(entry["id"], puppet_bytes)
     return entry
@@ -457,6 +461,8 @@ def _save_avatar_sources(
         "snapback": bool(snapback),
         "steps": int(steps),
         "expressions": saved_exprs,
+        "rig_version": podcast_avatars.HOST_RIG_VERSION,
+        "draft_id": base_path.parent.name,
     }
     atomic_write_json(sdir / "meta.json", meta)
     return sdir
@@ -553,6 +559,40 @@ def _source_metadata(directory: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def clean_avatar_sources(avatar_store: podcast_avatars.PodcastAvatarStore, avatar_id: str) -> str:
+    """Discard local authoring files only after verifying the playable package."""
+    entry = avatar_store.get_custom_avatar(avatar_id)
+    if entry is None:
+        raise H3Error("Custom virtual host not found.")
+    aid = entry["id"]
+    sources = avatar_store.sources_dir(aid)
+    with path_lock(sources):
+        if sources.resolve() != avatar_store.root / "custom" / f"{aid}.sources":
+            raise H3Error("Invalid virtual host source directory.")
+        if not sources.is_dir():
+            return ""
+        avatar_store.read_model_json(aid)
+        draft_id = str(_source_metadata(sources).get("draft_id") or "")
+        shutil.rmtree(sources)
+
+    # Old imports may carry arbitrary metadata. Only a matching local build
+    # can own a draft, and a subsequent build may still be using it.
+    if not draft_id.startswith("avd_") or not draft_id.replace("_", "").isalnum():
+        return ""
+    draft = avatar_store.root / "_drafts" / draft_id
+    with path_lock(draft):
+        if draft.resolve() != draft or (draft / "pending.json").exists():
+            return ""
+        try:
+            built = json.loads((draft / "draft.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        if isinstance(built, dict) and built.get("built_avatar_id") == aid:
+            shutil.rmtree(draft)
+            return draft_id
+    return ""
+
+
 def list_avatar_source_layers(
     avatar_store: podcast_avatars.PodcastAvatarStore,
     avatar_id: str,
@@ -632,6 +672,7 @@ def rebundle_avatar_from_sources(
     *,
     avatar_store: podcast_avatars.PodcastAvatarStore,
     avatar_id: str,
+    upgrade: bool = False,
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
     """Re-slice all saved source layers in `<avatar_id>.sources/` and repack `.bcpuppet` in-place (pure Python, no GPU)."""
@@ -640,6 +681,8 @@ def rebundle_avatar_from_sources(
         raise H3Error(f"Custom virtual host '{avatar_id}' not found.")
     sdir = avatar_store.sources_dir(avatar_id)
     with path_lock(sdir):
+        if upgrade and not avatar_store.can_upgrade_rig(avatar_id):
+            raise H3Error("Upgrade unavailable. Refresh the library or review pending layer edits.")
         base_png = sdir / "base.png"
         if not base_png.is_file():
             raise H3Error("This virtual host has no saved edit sources to rebundle.")
@@ -668,6 +711,16 @@ def rebundle_avatar_from_sources(
             if ep.is_file():
                 expr_paths[ek] = ep
 
+        if upgrade:
+            current = avatar_store.read_model_json(avatar_id)
+            for layer in current["layers"]:
+                if layer.get("expression") and layer["expression"] not in expr_paths:
+                    raise H3Error("Missing expression source. The current host was kept.")
+                if layer.get("role") == "mouth":
+                    missing = set(layer.get("visemes") or []) - {"closed"} - mouth_paths.keys()
+                    if missing:
+                        raise H3Error("Missing mouth source. The current host was kept.")
+
         report("Re-slicing layers & repacking .bcpuppet archive…")
         display_name = str(entry.get("name") or avatar_id)
         puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
@@ -690,6 +743,7 @@ def rebundle_avatar_from_sources(
         meta["height"] = int(meta.get("height") or bh)
         meta["style"] = style
         meta["dirty"] = False
+        meta["rig_version"] = podcast_avatars.HOST_RIG_VERSION
         atomic_write_json(sdir / "meta.json", meta)
         avatar_store.prepare_small_textures(avatar_id, puppet_bytes)
     return updated

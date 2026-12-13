@@ -146,6 +146,31 @@ test("two-frame mouth uses open for a rounded vowel", async () => {
   assert.match(draw()[0], /open.png/);
 });
 
+test("a single surviving vowel stays visible during speech", async () => {
+  const { api, preview, draw } = setup(async () => ({ ok: true, json: async () => ({
+    layers: [{ role: "mouth", frames: ["closed.png", "round.png"], visemes: ["closed", "round"] }],
+  }) }));
+  await preview.setHost({ avatar_id: "a" });
+  api.HostRigState.prototype.step = function () { this.mouthViseme = "half"; };
+  assert.match(draw()[0], /round.png/);
+});
+
+test("opaque expressions cannot cover blink lids", async () => {
+  const { api, preview, draw } = setup(async () => ({ ok: true, json: async () => ({
+    layers: [
+      { role: "lid_L", texture: "lid.png" },
+      { role: "expr", expression: "smile", texture: "smile.png" },
+      { group: "hair_front", texture: "hair.png" },
+    ],
+  }) }), undefined, (fn, ms) => ms === 400 ? fn() : setTimeout(fn, ms));
+  await preview.setHost({ avatar_id: "a" });
+  api.HostRigState.prototype.step = function () {
+    this.params.eyeLOpen = 0;
+    this.expressions.smile = 1;
+  };
+  assert.deepEqual(draw().map(url => url.split("/").pop()), ["smile.png", "lid.png", "hair.png"]);
+});
+
 test("listeners turn inward, ignore syllable gaps and nod once after a phrase", () => {
   const { api } = setup(() => model("face.png"));
   for (const seat of [-1, 1]) {
@@ -204,6 +229,37 @@ test("Mix delivers skipped word cues once to the correct host and skips seek gap
   sec = 2;
   draw();
   assert.deepEqual(cues, [[1, "？"]]);
+});
+
+test("questions lift the inward brow and surprise contracts irises independently of speech", () => {
+  const { api } = setup(() => model("face.png"));
+  for (const mirrored of [false, true]) {
+    const rig = new api.HostRigState(-1, 1.17);
+    rig.mirrored = mirrored;
+    rig.step(1 / 30, 0, { textDelta: "？" }, {});
+    assert.equal(rig.params.browLY > rig.params.browRY, mirrored);
+    rig.triggerReaction("surprised", 0.6);
+    for (let i = 1; i < 90; i++) {
+      rig.step(1 / 30, i / 30, {}, {});
+      if (i === 10) assert.ok(rig.params.irisScale < 0.94);
+      assert.equal(rig.mouthViseme, "closed");
+    }
+    assert.ok(Math.abs(rig.params.irisScale - 1) < 0.001);
+    assert.ok(Math.abs(rig.params.browLY - rig.params.browRY) < 0.002);
+  }
+});
+
+test("new brow cuts use both halves under expression patches", async () => {
+  const { preview, draw } = setup(async () => ({ ok: true, json: async () => ({
+    layers: [
+      { id: "brows", texture: "brows.png", x: 10, y: 10, w: 60, h: 8, split_x: 40 },
+      { role: "expr", expression: "smile", texture: "smile.png" },
+    ],
+  }) }), undefined, (fn, ms) => ms === 400 ? fn() : setTimeout(fn, ms));
+  await preview.setHost({ avatar_id: "a" });
+  preview.triggerReaction("smile");
+  draw();
+  assert.deepEqual(draw().map(url => url.split("/").pop()), ["brows.png", "brows.png", "smile.png"]);
 });
 
 test("a smile keeps neutral brows visible while expression textures are pending", async () => {
