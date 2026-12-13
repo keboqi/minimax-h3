@@ -281,6 +281,23 @@ class H3PageTests(unittest.TestCase):
                     finally:
                         release.set()
 
+    def test_motion_guide_updates_mode_video_and_prompt_together(self):
+        url = f"{API}/media/upload?slot=ref_video_1"
+        files = {"file": ("guide.webm", b"guide", "video/webm")}
+        self.ok(self.client.post(f"{API}/prompt", json={"prompt": "One\nTwo"}))
+        data = {"guide": "true", "prompt": "Follow <Video 1>.\r\nTwo", "expected_prompt": "stale"}
+        self.assertEqual(self.client.post(url, data=data, files=files).status_code, 400)
+        data["expected_prompt"] = "One\r\nTwo"
+        state = self.ok(self.client.post(url, data=data, files=files))["state"]
+        self.assertEqual(state["values"]["mode"], "Reference media")
+        self.assertIn("ref_video_1", state["media"])
+        self.assertEqual(state["prompt"], "Follow <Video 1>.\nTwo")
+
+        self.assertEqual(self.client.post(url, data={"guide": "true"}, files=files).status_code, 400)
+        path = state["media"]["ref_video_1"]["path"]
+        updated = self.ok(self.client.post(url, data={"guide": "true", "expected_path": path}, files=files))
+        self.assertEqual(updated["state"]["prompt"], state["prompt"])
+
     def test_wrong_files_and_foreign_paths_are_refused(self):
         path = self.root / "notes.txt"
         path.write_text("x")

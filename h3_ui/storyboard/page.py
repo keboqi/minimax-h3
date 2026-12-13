@@ -546,6 +546,24 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             return library_source(source, kind)
         raise H3Error("Choose from the Project Media Library or Global Media Library.")
 
+    @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/motion-guide", include_in_schema=False)
+    @guarded
+    def attach_guide(storyboard_id: str, scene_id: str, request: Request, file: UploadFile = File(...),
+                     slot: int = Form(...), expected_path: str = Form(""), prompt: str | None = Form(None),
+                     expected_prompt: str = Form("")):
+        owner = owner_of(request)
+        # Browsers serialize multipart text fields with CRLF.
+        expected_prompt = expected_prompt.replace("\r\n", "\n")
+        if prompt is not None:
+            prompt = prompt.replace("\r\n", "\n")
+        with TemporaryDirectory(prefix="h3-guide-") as directory:
+            added = spool([file], directory, VIDEO_EXTENSIONS)
+            handlers.service.set_scene_media(
+                owner, storyboard_id, scene_id, "ref_videos", added, guide_slot=slot,
+                expected_path=expected_path, guide_prompt=prompt, expected_prompt=expected_prompt,
+            )
+        return payload(owner, storyboard_id)
+
     @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/media/{{field_name}}", include_in_schema=False)
     @guarded
     def upload_media(storyboard_id: str, scene_id: str, field_name: str, request: Request,

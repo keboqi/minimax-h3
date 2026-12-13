@@ -6,9 +6,11 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from h3_app.errors import H3Error
 from h3_app.motion_guides import (
     MotionGuideStore,
     adapt_prompt_for_guide,
@@ -65,6 +67,31 @@ def test_detect_and_adapt_h3_structured_prompt_preserves_sections_and_existing_r
     assert "<d>[English] Watch out!</d>" in res["prompt"]
     assert "overall_soundscape: Heavy rain and wet footsteps." in res["prompt"]
     assert "non_diegetic_music: Tense percussive synth pulse." in res["prompt"]
+
+
+def test_motion_guide_preserves_same_slot_prose_and_audio_on_repeat():
+    dialogue = "<d>Follow the footsteps in <Video 2>.</d>"
+    audio = "overall_soundscape: Follow the sound in <Video 2>.\nnon_diegetic_music: None"
+    raw = f"integrated_multimodal_description: [Shot 1] {dialogue}\n{audio}"
+    directive = "Match {VIDEO_TAG} from 1.5 seconds. Keep <Picture 1>."
+    result = adapt_prompt_for_guide(raw, "<Video 2>", directive=directive)
+    assert dialogue in result["prompt"]
+    assert result["prompt"].endswith(audio)
+    assert adapt_prompt_for_guide(result["prompt"], "<Video 2>", directive=directive) == result
+    empty = adapt_prompt_for_guide("integrated_multimodal_description:\n" + audio)
+    assert empty["prompt"].endswith("\n" + audio)
+
+
+def test_motion_guide_store_does_not_trust_modified_starters_or_overwrite_invalid_json(tmp_path):
+    store = MotionGuideStore(tmp_path)
+    starter = store.list_scripts()[0]
+    assert starter["builtin"]
+    store.save_script({**starter, "script": "function buildScene() { return () => {}; }"})
+    assert not store.list_scripts()[0]["builtin"]
+    store.file_path.write_text("{broken", encoding="utf8")
+    with pytest.raises(H3Error):
+        store.save_script({"script": "function buildScene() {}"})
+    assert store.file_path.read_text(encoding="utf8") == "{broken"
 
 
 def test_motion_guide_store_crud(tmp_path: Path):

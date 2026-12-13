@@ -482,12 +482,17 @@ class StoryboardService:
 
         def edit(board):
             scene = board["scenes"][self.scene_index(board, scene_id)]
-            if scene.get("mode", model.TEXT) != mode and mode == model.REFERENCES and not scene["cast"]:
-                scene["cast"] = [member["name"] for member in board["cast"]]
-            scene["mode"] = mode
+            self._apply_mode(board, scene, mode)
         return self.change(owner, storyboard_id, edit)[0]
 
-    def set_scene_media(self, owner, storyboard_id, scene_id, field, value):
+    @staticmethod
+    def _apply_mode(board, scene, mode):
+        if scene.get("mode", model.TEXT) != mode and mode == model.REFERENCES and not scene["cast"]:
+            scene["cast"] = [member["name"] for member in board["cast"]]
+        scene["mode"] = mode
+
+    def set_scene_media(self, owner, storyboard_id, scene_id, field, value, *, guide_slot=None,
+                        expected_path="", guide_prompt=None, expected_prompt=None):
         """Replace one of a scene's frames or reference lists, copying new files in.
 
         The editor hands back Gradio's cached copies of files it already shows; their
@@ -503,9 +508,25 @@ class StoryboardService:
             files = SceneFiles(self.media_dir(storyboard_id), board)
             before = self._scene_files(board)
             try:
-                stored = files.value(field, value)
                 scene = board["scenes"][self.scene_index(board, scene_id)]
-                if model.scene_media(scene)[field] == stored:
+                if guide_slot is not None:
+                    # Replace in place so every other <Video N> keeps its meaning.
+                    current = list(model.scene_media(scene)["ref_videos"])
+                    if (model.is_media(scene) or field != "ref_videos" or len(value) != 1
+                            or not 1 <= guide_slot <= min(len(current) + 1, model.MAX_REFERENCE_VIDEOS)):
+                        raise H3Error("Choose an existing video slot or the next free slot.")
+                    index = guide_slot - 1
+                    if (current[index] if index < len(current) else "") != expected_path:
+                        raise H3Error("Video references changed. Reopen the guide and choose a slot.")
+                    if guide_prompt is not None and scene["prompt"].replace("\r\n", "\n") != expected_prompt:
+                        raise H3Error("The scene prompt changed. Reopen the guide to review it.")
+                    current[index:index + 1] = value
+                    value = current
+                    self._apply_mode(board, scene, model.REFERENCES)
+                    if guide_prompt is not None:
+                        scene["prompt"] = guide_prompt
+                stored = files.value(field, value)
+                if guide_slot is None and model.scene_media(scene)[field] == stored:
                     return False
                 scene[field] = stored
                 self.save(owner, storyboard_id, board)

@@ -145,6 +145,29 @@ class StoryboardPageTests(unittest.TestCase):
         refused = self.client.post(url, files=[("files", ("a.exe", b"x", "application/octet-stream"))])
         self.assertEqual(refused.status_code, 400)
 
+    def test_motion_guide_replaces_in_place_and_refuses_stale_edits(self):
+        board = self.create()
+        url = self.scene_url(board, 0, "/motion-guide")
+
+        def attach(slot, content, **fields):
+            return self.client.post(url, data={"slot": slot, **fields},
+                                    files={"file": ("guide.webm", content, "video/webm")})
+
+        self.assertEqual(attach(2, b"gap").status_code, 400)
+        first = attach(1, b"first").json()["scenes"][0]
+        self.assertEqual(first["mode"], "Reference media")
+        second = attach(2, b"second").json()["scenes"][0]
+        path = first["ref_videos"][0]["path"]
+        self.assertEqual(attach(1, b"stale").status_code, 400)
+        self.assertEqual(attach(1, b"bad", expected_path=path, prompt="bad",
+                                expected_prompt="stale").status_code, 400)
+        self.assertEqual(Path(path).read_bytes(), b"first")
+        result = attach(1, b"new", expected_path=path, prompt="Guide <Video 1>.\r\nKeep <Video 2>.",
+                        expected_prompt=first["prompt"]).json()["scenes"][0]
+        self.assertEqual(result["prompt"], "Guide <Video 1>.\nKeep <Video 2>.")
+        self.assertEqual(result["ref_videos"][1], second["ref_videos"][1])
+        self.assertEqual(Path(result["ref_videos"][0]["path"]).read_bytes(), b"new")
+
     def test_only_this_storyboards_files_are_served(self):
         board = self.create()
         with self.picture().open("rb") as handle:

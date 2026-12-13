@@ -129,7 +129,9 @@ dialog.mg-dialog[open] {
 .mg-between { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 
 /* 3D Stage */
+.mg-dialog [hidden] { display: none !important; }
 .mg-stage-wrap {
+  max-height: 56vh;
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
@@ -142,6 +144,8 @@ dialog.mg-dialog[open] {
   justify-content: center;
 }
 .mg-stage-wrap canvas {
+  object-fit: contain;
+  touch-action: none;
   width: 100%;
   height: 100%;
   display: block;

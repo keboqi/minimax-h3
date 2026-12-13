@@ -18,7 +18,7 @@ import shutil
 from typing import Any, Callable
 import uuid
 
-from fastapi import Body, FastAPI, File, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, Request, UploadFile
 
 from h3_app import catalog, media_review, take_review
 from h3_app.capabilities import engines_for_task
@@ -703,8 +703,18 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
         if state["values"]["mode"] == "Reference media" and not any(state["media"].get(slot) for slot in REFERENCE_SLOTS):
             pages.apply(state, "mode", {"mode": "Text to video"})
 
-    def place(request: Request, slot: str, path: str | None) -> dict[str, Any]:
+    def place(request: Request, slot: str, path: str | None,
+              *, guide=False, prompt=None, expected_prompt="", expected_path="") -> dict[str, Any]:
         def change(state):
+            if guide:
+                if (state["media"].get(slot) or "") != expected_path:
+                    raise H3Error("Video references changed. Reopen the guide and choose a slot.")
+                if prompt is not None and state["prompt"].replace("\r\n", "\n") != expected_prompt:
+                    raise H3Error("The prompt changed. Reopen the guide to review it.")
+                if state["values"]["mode"] != "Reference media":
+                    pages.apply(state, "mode", {"mode": "Reference media"})
+                if prompt is not None:
+                    state["prompt"] = prompt
             if path:
                 state["media"][slot] = path
             else:
@@ -719,10 +729,19 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
 
     @app.post(f"{API}/media/upload", include_in_schema=False)
     @guarded
-    def upload_media(request: Request, slot: str, file: UploadFile = File(...)):
+    def upload_media(request: Request, slot: str, file: UploadFile = File(...), guide: bool = Form(False),
+                     prompt: str | None = Form(None), expected_prompt: str = Form(""),
+                     expected_path: str = Form("")):
         owner = owner_of(request)
         name = slot_of(slot)
-        return place(request, name, str(_spool(file, pages.uploads(owner), allowed(name))))
+        # Browsers serialize multipart text fields with CRLF.
+        expected_prompt = expected_prompt.replace("\r\n", "\n")
+        if prompt is not None:
+            prompt = prompt.replace("\r\n", "\n")
+        if guide and not name.startswith("ref_video_"):
+            raise H3Error("Choose a video reference for the motion guide.")
+        return place(request, name, str(_spool(file, pages.uploads(owner), allowed(name))),
+                     guide=guide, prompt=prompt, expected_prompt=expected_prompt, expected_path=expected_path)
 
     @app.post(f"{API}/media/library", include_in_schema=False)
     @guarded

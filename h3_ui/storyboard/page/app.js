@@ -2700,46 +2700,39 @@
       name: m.name,
       path: m.path,
     }));
+    const url = sceneUrl("/motion-guide");
+    const originalPrompt = item.prompt || "";
     window.MotionGuideKit.open({
       host: "storyboard",
       contextLabel: `Scene ${item.number}${item.title ? ` · ${item.title}` : ""}`,
       prompt: item.prompt || "",
       duration: Number(item.seconds) || 6.0,
-      width: Number(state.board?.width) || 832,
-      height: Number(state.board?.height) || 480,
+      width: Number(state.board?.canvas?.[0]) || 832,
+      height: Number(state.board?.canvas?.[1]) || 480,
       mode: item.mode,
       existingVideos,
       editSlotIndex,
       scriptId,
       initialTab,
-      onApply: async ({videoBlob, filename, targetSlotIndex, videoTag, updatedPrompt, switchMode}) => {
-        const sceneId = item.id;
-        if (switchMode) {
-          await choose({mode: "Reference media"});
+      onApply: async ({videoBlob, filename, targetSlotIndex, videoTag, updatedPrompt, linkMedia}) => {
+        await flush();
+        if (sceneUrl("/motion-guide") !== url || dirty.has(sceneUrl())) {
+          throw new Error("Scene changed or has unsaved edits. Reopen the guide after saving.");
         }
-        const currentVideos = scene()?.ref_videos || [];
-        const existingAtTarget = currentVideos[targetSlotIndex - 1];
-        if (existingAtTarget && existingAtTarget.path) {
-          const removed = await act(() => request("DELETE", `${sceneUrl("/media/ref_videos")}?path=${encodeURIComponent(existingAtTarget.path)}`));
-          if (removed) applyBoard(removed, {keepInspector: true});
-        }
-        const file = new File([videoBlob], filename, {type: videoBlob.type || "video/webm"});
-        await uploadMedia("ref_videos", [file]);
+        const form = new FormData();
+        form.append("file", videoBlob, filename);
+        form.append("slot", String(targetSlotIndex));
+        form.append("expected_path", existingVideos[targetSlotIndex - 1]?.path || "");
         if (updatedPrompt) {
-          const latest = scene();
-          const finalVideos = latest?.ref_videos || [];
-          const actualIdx = Math.max(1, finalVideos.findIndex((m) => String(m.name || "").toLowerCase().includes(filename.toLowerCase().replace(".webm", ""))) + 1 || finalVideos.length || targetSlotIndex);
-          const finalTag = `<Video ${actualIdx}>`;
-          const finalPrompt = finalTag === videoTag
-            ? updatedPrompt
-            : updatedPrompt.replace(new RegExp(videoTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"), finalTag);
-          state.previousPrompts.set(sceneId, latest?.prompt || item.prompt || "");
-          edit("prompt", finalPrompt);
-          renderInspector();
-          toast(`3D Motion Guide attached to ${finalTag} and Scene ${item.number} prompt adapted.`);
-        } else {
-          toast(`3D Motion Guide attached to Scene ${item.number}.`);
+          form.append("expected_prompt", originalPrompt);
+          form.append("prompt", updatedPrompt);
         }
+        const data = await request("POST", url, form, {form: true});
+        const saved = data.scenes.find((s) => s.id === item.id);
+        linkMedia(saved.ref_videos[targetSlotIndex - 1].name);
+        if (updatedPrompt) state.previousPrompts.set(item.id, originalPrompt);
+        if (state.board?.id === data.id) applyBoard(data, {keepInspector: state.sceneId !== item.id});
+        toast(`Attached ${videoTag} to Scene ${item.number}${updatedPrompt ? " and updated its prompt" : ""}.`);
       },
     });
   };

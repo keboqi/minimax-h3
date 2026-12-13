@@ -386,13 +386,14 @@
       const m = app.s?.media?.[`ref_video_${i}`];
       if (m) {
         const mName = m.name || String(m.path || "").split(/[\\/]/).pop() || String(m.detail || "").split(" · ")[0];
-        existingVideos.push({index: i, slot: `ref_video_${i}`, tag: `<Video ${i}>`, name: mName});
+        existingVideos.push({index: i, slot: `ref_video_${i}`, tag: `<Video ${i}>`, name: mName, path: m.path});
       }
     }
+    const originalPrompt = $("prompt").value;
     window.MotionGuideKit.open({
       host: "h3",
       contextLabel: "MiniMax H3",
-      prompt: $("prompt")?.value ?? app.s?.prompt ?? "",
+      prompt: originalPrompt,
       duration: Number(v("duration")) || 6.0,
       width: Number(v("width")) || 832,
       height: Number(v("height")) || 480,
@@ -401,30 +402,26 @@
       editSlotIndex,
       scriptId,
       initialTab,
-      onApply: async ({videoBlob, filename, targetSlot, videoTag, updatedPrompt, switchMode}) => {
-        if (switchMode) {
-          await change("mode", {mode: "Reference media"});
-        }
-        const file = new File([videoBlob], filename, {type: videoBlob.type || "video/webm"});
+      onApply: async ({videoBlob, filename, targetSlot, videoTag, updatedPrompt, linkMedia}) => {
+        await savePrompt();
         const form = new FormData();
-        form.append("file", file, filename);
-        take(await post(`/media/upload?slot=${encodeURIComponent(targetSlot)}`, form, {form: true}));
+        form.append("file", videoBlob, filename);
+        form.append("guide", "true");
+        form.append("expected_path", existingVideos.find((v) => v.slot === targetSlot)?.path || "");
         if (updatedPrompt) {
-          clearTimeout(promptTimer);
-          promptTimer = null;
-          promptDirty = false;
-          app.previous = $("prompt").value;
+          form.append("expected_prompt", originalPrompt);
+          form.append("prompt", updatedPrompt);
+        }
+        const answer = await post(`/media/upload?slot=${encodeURIComponent(targetSlot)}`, form, {form: true});
+        linkMedia(answer.state.media[targetSlot]?.path || filename);
+        if (updatedPrompt) {
+          app.previous = originalPrompt;
           $("prompt").value = updatedPrompt;
           syncPromptMirror();
-          app.s.prompt = updatedPrompt;
           app.enhanceNote = `3D Motion Guide attached to ${videoTag} and prompt adapted.`;
-          const answer = await post("/prompt", {prompt: updatedPrompt});
-          app.saved = updatedPrompt;
-          take(answer);
-          toast(`3D Motion Guide attached to ${videoTag} and prompt updated.`);
-        } else {
-          toast(`3D Motion Guide attached to ${videoTag}.`);
         }
+        take(answer);
+        toast(`3D Motion Guide attached to ${videoTag}${updatedPrompt ? " and prompt updated" : ""}.`);
       },
     });
   };

@@ -16,12 +16,13 @@ function page(send = async () => ({})) {
     return nodes.get(id);
   };
   const context = vm.createContext({
-    document: {getElementById: node, addEventListener() {}},
-    window: {frameElement: null}, innerHeight: 900,
+    FormData,
+    document: {getElementById: node, querySelectorAll: () => [], addEventListener() {}},
+    window: {frameElement: null, addEventListener() {}}, innerHeight: 900,
     setTimeout() {}, clearTimeout() {},
     fetch: async (url, options) => {
       const path = url.replace("/h3/api", "");
-      const body = options.body && JSON.parse(options.body);
+      const body = options.body instanceof FormData ? options.body : options.body && JSON.parse(options.body);
       calls.push({path, body});
       const answer = await send(path, body);
       return {ok: true, json: async () => answer};
@@ -31,7 +32,7 @@ function page(send = async () => ({})) {
   const script = source.replace("  const render = () => {", "  let render = () => {")
     .replace("\n  start();\n", `
   render = () => {};
-  globalThis.page = {app, take, startRun, savePrompt};
+  globalThis.page = {app, take, startRun, savePrompt, openMotionGuide, window};
   bind();
 `);
   assert.notEqual(script, source);
@@ -111,4 +112,26 @@ test("reopening a completed run does not resurrect a suggestion without its draf
   p.app.enhanceContext = "new inputs";
   p.take({runs: {enhance: completed}});
   assert.equal(p.app.suggestion, null);
+});
+
+test("applying a guide sends one upload after pending prompt edits and updates the mirror", async () => {
+  const updatedPrompt = "Track <Video 1>. A new prompt";
+  const path = "/media/recorded.webm";
+  const p = page(async (url) => url === "/prompt" ? {} : {
+    state: {media: {ref_video_1: {path}}, prompt: updatedPrompt},
+  });
+  let options, linked;
+  p.window.MotionGuideKit = {open(opts) { options = opts; }};
+  p.openMotionGuide();
+  await options.onApply({
+    videoBlob: new Blob(["video"]), filename: "guide.webm", targetSlot: "ref_video_1",
+    videoTag: "<Video 1>", updatedPrompt, linkMedia(name) { linked = name; },
+  });
+  assert.deepEqual(p.calls.map((call) => call.path), ["/prompt", "/media/upload?slot=ref_video_1"]);
+  assert.equal(p.calls[1].body.get("expected_prompt"), "A new prompt");
+  assert.equal(p.calls[1].body.get("prompt"), updatedPrompt);
+  assert.equal(p.app.previous, "A new prompt");
+  assert.equal(p.node("prompt").value, updatedPrompt);
+  assert.match(p.node("prompt-mirror").innerHTML, /Video 1/);
+  assert.equal(linked, path);
 });

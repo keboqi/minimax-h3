@@ -24,6 +24,7 @@
             lastErr = err;
           }
         }
+        threePromise = null;
         throw lastErr || new Error("Unable to load Three.js module.");
       })();
     }
@@ -49,7 +50,7 @@
       const k = this._key(nameOrPath);
       if (!k) return;
       const map = this._read();
-      map[k] = { scriptId: info.scriptId || null, title: info.title || "3D Motion Guide", updatedAt: Date.now() };
+      map[k] = { directive: info.directive || "", scriptId: info.scriptId || null, title: info.title || "3D Motion Guide", updatedAt: Date.now() };
       this._write(map);
     },
     get(nameOrPath) {
@@ -96,48 +97,37 @@
     const legend = (colorMap || [])
       .filter((c) => c && c.name)
       .slice(0, 6)
-      .map((c) => (c.label ? `${String(c.label).toLowerCase()} = ${c.name}` : c.name))
+      .map((c) => ((c.label || c.color) ? `${String(c.label || c.color).toLowerCase()} = ${c.name}` : c.name))
       .join(", ");
     return legend
       ? `Follow the character poses, movement trajectories, and camera motion in ${tag} (${legend}).`
       : `Follow the character poses, movement trajectories, and camera motion in ${tag}.`;
   };
 
-  const adaptPrompt = (rawPrompt, videoTag, directive, colorMap) => {
+  const adaptPrompt = (rawPrompt, videoTag, directive, colorMap, previous = "") => {
     const tag = normalizeVideoTag(videoTag);
     const text = String(rawPrompt || "").trim();
     const format = detectPromptFormat(text);
     const line = buildDirective(tag, directive, colorMap);
-    const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const cleaned = text.replace(new RegExp(`Follow the [^.\\n]*${escaped}[^.\\n]*\\.\\s*`, "gi"), "").trim();
-    if (!cleaned) return { prompt: line, format, videoTag: tag, directive: line };
-
-    if (format === "h3") {
-      const shotMatch = cleaned.match(SHOT_TAG_RE);
-      if (shotMatch && shotMatch.index !== undefined) {
-        const end = shotMatch.index + shotMatch[0].length;
-        return {
-          prompt: `${cleaned.slice(0, end)} ${line} ${cleaned.slice(end).trimStart()}`.trimEnd(),
-          format: "h3",
-          videoTag: tag,
-          directive: line,
-        };
-      }
-      const descMatch = cleaned.match(/(integrated_multimodal_description\s*:\s*)/i);
-      if (descMatch && descMatch.index !== undefined) {
-        const end = descMatch.index + descMatch[0].length;
-        return {
-          prompt: `${cleaned.slice(0, end)}${line} ${cleaned.slice(end).trimStart()}`.trimEnd(),
-          format: "h3",
-          videoTag: tag,
-          directive: line,
-        };
-      }
-    }
-    return { prompt: `${line} ${cleaned}`.trim(), format, videoTag: tag, directive: line };
+    // Only replace a known guide. Free-form "Follow the ..." can be dialogue or sound design.
+    const prior = previous && previous.includes(tag) ? previous : line;
+    const audio = /^[ \t]*(?:overall_soundscape|non_diegetic_music)\s*:/im.exec(text);
+    const visual = audio ? text.slice(0, audio.index).trimEnd() : text;
+    const suffix = audio ? "\n" + text.slice(audio.index) : "";
+    const known = visual.includes(prior) ? prior : line;
+    const standard = "Follow the character poses, movement trajectories, and camera motion in " + tag;
+    const cleaned = (visual.includes(known)
+      ? visual.replace(known, "")
+      : visual.replace(new RegExp(standard + "(?: \\([^\\n]*?\\))?\\.", "i"), "")
+    ).trim();
+    const anchor = format === "h3"
+      ? cleaned.match(SHOT_TAG_RE) || cleaned.match(/integrated_multimodal_description\s*:/i)
+      : null;
+    const cut = anchor ? anchor.index + anchor[0].length : 0;
+    const prompt = [cleaned.slice(0, cut), line, cleaned.slice(cut).trimStart()].filter(Boolean).join(" ") + suffix;
+    return { prompt, format, videoTag: tag, directive: line };
   };
 
-  /* ── Three.js helpers injected into user/LLM scripts ── */
   const createHelpers = (THREE) => ({
     lerp: (a, b, t) => a + (b - a) * t,
     easeInOut: (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2),
@@ -222,7 +212,8 @@
 
   const slugFilename = (title) => {
     const slug = String(title || "motion_guide").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
-    return `motion_guide_${slug || "scene"}.webm`;
+    const stamp = Date.now().toString(36);
+    return `motion_guide_${slug || "scene"}_${stamp}.webm`;
   };
 
   /* ── Main Singleton Modal Controller ── */
@@ -321,12 +312,34 @@
     }
   };
 
+  const guideDimensions = ({width, height}, aspect) => {
+    if (!(width > 0 && height > 0)) return canvasDimsForAspect(aspect);
+    // Keep the host framing and limit the cost of 24 fps real-time capture.
+    const scale = Math.min(1, 960 / Math.max(width, height), Math.sqrt(460800 / (width * height)));
+    return [width, height].map((size) => Math.max(2, 2 * Math.round(size * scale / 2)));
+  };
+
   const stopLoop = () => {
     if (state.rafId) cancelAnimationFrame(state.rafId);
     state.rafId = 0;
   };
 
+  const disposeScene = () => {
+    state.scene?.traverse((object) => {
+      object.geometry?.dispose();
+      for (const material of [object.material].flat()) {
+        if (!material) continue;
+        for (const value of Object.values(material)) if (value?.isTexture) value.dispose();
+        material.dispose();
+      }
+    });
+    state.scene = null;
+  };
+
   const disposeRenderer = () => {
+    stopLoop();
+    state.updateFn = null;
+    disposeScene();
     if (state.renderer) {
       try { state.renderer.dispose(); } catch {}
       state.renderer = null;
@@ -359,8 +372,11 @@
       try {
         state.updateFn(clamped, p);
       } catch (err) {
+        state.playing = false;
+        state.updateFn = null;
         state.compileError = `Runtime error: ${err.message || err}`;
         updateStageStatusUI();
+        if (state.recording) throw err;
         return;
       }
     }
@@ -392,6 +408,13 @@
   };
 
   const compileAndRunScript = async () => {
+    if (state.review || !state.scriptCode) return;
+    const canvas = refs.canvas;
+    const script = state.scriptCode;
+    const isCurrent = () => canvas === refs.canvas && canvas.isConnected && state.dialog.open &&
+      !state.review && script === state.scriptCode;
+    stopLoop();
+    state.updateFn = null;
     state.compileError = "";
     state.recordedDirty = true;
     state.recordedBlob = null;
@@ -399,8 +422,9 @@
 
     try {
       const THREE = await loadThree();
+      if (!isCurrent()) return;
       state.THREE = THREE;
-      const [cw, ch] = canvasDimsForAspect(state.aspect);
+      const [cw, ch] = guideDimensions(state.hostOpts, state.aspect);
       state.width = cw;
       state.height = ch;
 
@@ -415,7 +439,9 @@
       state.renderer.setPixelRatio(1);
       state.renderer.setSize(cw, ch, false);
 
+      disposeScene();
       const scene = new THREE.Scene();
+      state.scene = scene;
       scene.background = new THREE.Color(0x141f1c);
       const ambient = new THREE.AmbientLight(0xffffff, 0.78);
       const key = new THREE.DirectionalLight(0xffffff, 0.95);
@@ -431,7 +457,7 @@
       const orbitCamera = new THREE.PerspectiveCamera(44, cw / ch, 0.1, 200);
 
       // Normalize optional ESM export keywords so pasted code works seamlessly.
-      const normalized = String(state.scriptCode || "")
+      const normalized = String(script)
         .replace(/export\s+default\s+function\s+buildScene/g, "function buildScene")
         .replace(/export\s+function\s+buildScene/g, "function buildScene");
 
@@ -445,7 +471,6 @@
         throw new Error("buildScene() must return an update(t, p) function.");
       }
 
-      state.scene = scene;
       state.shotCamera = shotCamera;
       state.orbitCamera = orbitCamera;
       state.updateFn = updateFn;
@@ -453,6 +478,7 @@
       renderFrameAt(0);
       startLoop();
     } catch (err) {
+      if (!isCurrent()) return;
       state.compileError = err?.message || String(err);
       state.updateFn = null;
     }
@@ -460,66 +486,91 @@
   };
 
   const recordGuideWebM = async () => {
-    if (!state.renderer || !state.updateFn) {
-      await compileAndRunScript();
-      if (state.compileError || !state.updateFn) throw new Error(state.compileError || "Stage is not ready.");
-    }
+    if (state.recording) throw new Error("Recording already in progress.");
+    state.recordedBlob = null;
+    state.recordedDirty = true;
     if (typeof MediaRecorder === "undefined" || !refs.canvas?.captureStream) {
-      throw new Error("This browser does not support client-side canvas MediaRecorder capture.");
+      throw new Error("This browser cannot record canvas video. Try Chrome or Edge.");
     }
+    const mimeType = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"]
+      .find((type) => MediaRecorder.isTypeSupported(type));
+    if (!mimeType) throw new Error("WebM recording is unavailable. Try Chrome or Edge.");
 
-    const mimeCandidates = [
-      "video/webm;codecs=vp9",
-      "video/webm;codecs=vp8",
-      "video/webm",
-    ];
-    const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
-
-    state.recording = true;
     const prevPlaying = state.playing;
+    const prevTime = state.currentTime;
+    state.recording = true;
     state.playing = false;
     updateStageStatusUI();
-
-    const fps = 24;
-    const dur = Math.max(1.0, Number(state.duration) || 6.0);
-    const totalFrames = Math.max(12, Math.round(dur * fps));
-    const stream = refs.canvas.captureStream(fps);
-    const chunks = [];
-    const recorder = new MediaRecorder(stream, mimeType ? { mimeType, videoBitsPerSecond: 2_500_000 } : undefined);
-    recorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
-
-    const done = new Promise((resolve, reject) => {
-      recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType || "video/webm" }));
-      recorder.onerror = (e) => reject(e.error || new Error("Recording failed."));
-    });
-
-    recorder.start(100);
-    const frameMs = 1000 / fps;
-    const startPerf = performance.now();
-    for (let i = 0; i <= totalFrames; i += 1) {
-      const t = (i / totalFrames) * dur;
-      renderFrameAt(t, true);
-      if (refs.recStatus) refs.recStatus.textContent = `Recording ${i}/${totalFrames}…`;
-      const targetPerf = startPerf + (i + 1) * frameMs;
-      const wait = Math.max(4, targetPerf - performance.now());
-      await new Promise((r) => setTimeout(r, wait));
+    let stream, recorder, timeout;
+    try {
+      if (!state.renderer || !state.updateFn) await compileAndRunScript();
+      if (state.compileError || !state.updateFn) throw new Error(state.compileError || "Stage is not ready.");
+      const fps = 24;
+      const frames = Math.round(state.duration * fps);
+      const chunks = [];
+      renderFrameAt(0, true);
+      stream = refs.canvas.captureStream(fps);
+      recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 4_000_000 });
+      let failure;
+      recorder.ondataavailable = ({data}) => { if (data?.size) chunks.push(data); };
+      const done = new Promise((resolve) => {
+        recorder.onstop = resolve;
+        recorder.onerror = (event) => {
+          failure = event.error || new Error("Recording failed.");
+          resolve();
+        };
+      });
+      recorder.start();
+      const start = performance.now();
+      for (let i = 0; i < frames; i++) {
+        if (failure) throw failure;
+        if (document.hidden || recorder.state !== "recording" ||
+            performance.now() - start - i * 1000 / fps > 500) {
+          throw new Error("Recording interrupted. Keep this tab visible and retry.");
+        }
+        if (state.renderer.getContext().isContextLost()) throw new Error("WebGL context lost. Reopen the studio.");
+        renderFrameAt(i / fps, true);
+        refs.recStatus.textContent = "Recording " + (i + 1) + "/" + frames + "...";
+        const wait = start + (i + 1) * 1000 / fps - performance.now();
+        await new Promise((resolve) => setTimeout(resolve, Math.max(0, wait)));
+      }
+      recorder.stop();
+      await Promise.race([done, new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("Recording timed out. Retry rendering.")), 10000);
+      })]);
+      if (failure) throw failure;
+      const blob = new Blob(chunks, {type: "video/webm"});
+      if (!blob.size) throw new Error("Recording was empty. Retry rendering.");
+      state.recordedBlob = blob;
+      state.recordedDirty = false;
+      return blob;
+    } finally {
+      clearTimeout(timeout);
+      if (recorder?.state === "recording") recorder.stop();
+      stream?.getTracks().forEach((track) => track.stop());
+      state.recording = false;
+      state.playing = prevPlaying && !state.compileError;
+      updateStageStatusUI();
+      if (state.updateFn) renderFrameAt(prevTime);
     }
-    recorder.stop();
-    const blob = await done;
-    stream.getTracks().forEach((tr) => tr.stop());
-
-    state.recordedBlob = blob;
-    state.recordedDirty = false;
-    state.recording = false;
-    state.playing = prevPlaying;
-    updateStageStatusUI();
-    return blob;
   };
 
-  /* ── UI Synchronization Helpers ── */
+  const updateHostBadge = () => {
+    const opts = state.hostOpts;
+    refs.hostBadge.textContent = `${opts.contextLabel || (opts.host === "storyboard" ? "Storyboard" : "MiniMax H3")} · ${state.aspect} · ${state.duration.toFixed(1)}s`;
+  };
+
   const updateStageStatusUI = () => {
+    const busy = state.recording || state.applying || state.generating;
+    refs.body.inert = busy;
+    refs.tabStudio.disabled = refs.tabLibrary.disabled = busy;
     if (refs.stageMsg) {
-      if (state.compileError) {
+      if (state.review || !state.scriptCode) {
+        refs.stageMsg.hidden = false;
+        refs.stageMsg.textContent = state.review
+          ? "Review the JavaScript, then choose Run in Stage. Only run code you trust. It runs with access to this page."
+          : "Generate a script, paste code, or choose a guide from the library.";
+      } else if (state.compileError) {
         refs.stageMsg.hidden = false;
         refs.stageMsg.textContent = state.compileError;
       } else if (!state.THREE) {
@@ -530,7 +581,7 @@
       }
     }
     if (refs.compilePill) {
-      refs.compilePill.textContent = state.compileError ? "Compile error" : "OK · 0 errors";
+      refs.compilePill.textContent = state.compileError ? "Script error" : !state.updateFn ? "Not running" : "OK · 0 errors";
       refs.compilePill.className = `mg-pill mg-mono ${state.compileError ? "err" : "good"}`;
     }
     if (refs.recBadge) {
@@ -552,16 +603,20 @@
         refs.recStatus.textContent = `Recorded · ${kb} KB WebM`;
         refs.recStatus.className = "mg-pill mg-mono good";
       } else {
-        refs.recStatus.textContent = "Will auto-render on Apply";
+        refs.recStatus.textContent = state.review ? "Run in Stage to enable recording" : "Apply records the shot camera";
         refs.recStatus.className = "mg-pill mg-mono warn";
       }
     }
-    if (refs.playBtn) refs.playBtn.textContent = state.playing ? "Pause" : "Play";
+    if (refs.playBtn) {
+      refs.playBtn.disabled = refs.scrubber.disabled = !state.updateFn;
+      refs.playBtn.textContent = state.playing ? "Pause" : "Play";
+    }
     if (refs.gridBtn) refs.gridBtn.textContent = `Grid: ${state.showGrid ? "On" : "Off"}`;
-    if (refs.camHud) refs.camHud.textContent = state.camMode === "orbit" ? "ORBIT INSPECT · DRAG" : `SHOT CAM · ${state.aspect}`;
+    if (refs.camHud) refs.camHud.textContent = !state.recording && state.camMode === "orbit" ? "ORBIT INSPECT · DRAG" : `SHOT CAM · ${state.aspect}`;
     if (refs.applyBtn) {
       const tag = `<Video ${state.targetSlotIndex}>`;
-      refs.applyBtn.disabled = state.recording || state.applying || Boolean(state.compileError);
+      refs.applyBtn.disabled = busy || !state.updateFn || Boolean(state.compileError);
+      refs.recordBtn.disabled = refs.applyBtn.disabled;
       refs.applyBtn.textContent = state.applying
         ? "Attaching…"
         : state.recording
@@ -570,9 +625,14 @@
     }
   };
 
+  const adaptedForSlot = (tag) => {
+    const media = state.hostOpts.existingVideos?.find((v) => v.index === state.targetSlotIndex);
+    return adaptPrompt(state.rawPrompt, tag, state.promptDirective, state.colorMap, registry.get(media?.name)?.directive);
+  };
+
   const updatePromptPreviewUI = () => {
     const tag = `<Video ${state.targetSlotIndex}>`;
-    const adapted = adaptPrompt(state.rawPrompt, tag, state.promptDirective, state.colorMap);
+    const adapted = adaptedForSlot(tag);
     const fmtLabel = adapted.format === "h3" ? "MiniMax H3 Format" : "Plain Language";
     if (refs.formatBadge) refs.formatBadge.textContent = `Auto: ${fmtLabel}`;
     if (refs.previewFmtBadge) refs.previewFmtBadge.textContent = `${fmtLabel} preserved`;
@@ -581,6 +641,7 @@
       refs.autoCheckLabel.textContent = `Auto-adapt prompt (${fmtLabel}) to follow ${tag} poses, trajectories & camera while preserving existing refs & audio sections.`;
     }
     if (refs.previewBox) {
+      refs.previewBox.parentElement.hidden = !state.autoUpdatePrompt;
       refs.previewBox.replaceChildren();
       const idx = adapted.prompt.indexOf(adapted.directive);
       if (idx >= 0) {
@@ -618,24 +679,47 @@
     updateStageStatusUI();
   };
 
-  const loadScriptIntoStudio = (item, { switchTab = true } = {}) => {
+  const normalizeColors = (colors) => Array.isArray(colors)
+    ? colors.filter((color) => color && typeof color.name === "string").slice(0, 8)
+    : [];
+
+  const scriptSnapshot = () => ({
+    title: state.title,
+    filename: state.filename,
+    script: state.scriptCode,
+    summary: state.summary,
+    category: state.category,
+    duration: state.duration,
+    aspect: state.aspect,
+    color_map: state.colorMap,
+    prompt_directive: state.promptDirective,
+    tags: state.tags,
+    origin: state.hostOpts?.host || "h3",
+    llm_source: state.llmSource,
+  });
+
+  const loadScriptIntoStudio = (item, { switchTab = true, seedPrompt = true } = {}) => {
     if (!item) return;
     state.scriptId = item.id || null;
+    state.builtin = Boolean(item.builtin);
     state.title = item.title || "Untitled 3D Guide";
     state.filename = item.filename || "motion_guide.js";
     state.summary = item.summary || "";
     state.category = item.category || "action";
     state.tags = Array.isArray(item.tags) ? [...item.tags] : [];
     state.llmSource = item.llm_source || "Library";
-    state.colorMap = Array.isArray(item.color_map) ? item.color_map : [];
+    state.colorMap = normalizeColors(item.color_map);
     state.promptDirective = item.prompt_directive || "";
     state.scriptCode = item.script || "";
-    if (!state.rawPrompt && item.raw_prompt) state.rawPrompt = item.raw_prompt;
+    state.review = Boolean(state.scriptCode && !item.builtin);
+    state.playing = true;
+    state.currentTime = 0;
+    state.compileError = "";
+    if (seedPrompt && !state.rawPrompt && item.raw_prompt) state.rawPrompt = item.raw_prompt;
     state.recordedBlob = null;
     state.recordedDirty = true;
     if (switchTab) state.activeTab = "studio";
     renderBody();
-    compileAndRunScript();
   };
 
   /* ── Render Studio Tab ── */
@@ -644,17 +728,24 @@
     const right = h("section", { className: "mg-col", "aria-label": "Script Generator and Editor" });
 
     // Stage top controls
+    const selectCamera = (mode) => {
+      state.camMode = mode;
+      camShotBtn.setAttribute("aria-pressed", String(mode === "shot"));
+      camOrbitBtn.setAttribute("aria-pressed", String(mode === "orbit"));
+      renderFrameAt(state.currentTime);
+      updateStageStatusUI();
+    };
     const camShotBtn = h("button", {
       type: "button", text: "Shot Camera", "aria-pressed": String(state.camMode === "shot"),
-      onclick: () => { state.camMode = "shot"; renderBody(); renderFrameAt(state.currentTime); },
+      onclick: () => selectCamera("shot"),
     });
     const camOrbitBtn = h("button", {
       type: "button", text: "Orbit Inspect", "aria-pressed": String(state.camMode === "orbit"),
-      onclick: () => { state.camMode = "orbit"; renderBody(); renderFrameAt(state.currentTime); },
+      onclick: () => selectCamera("orbit"),
     });
     refs.gridBtn = h("button", {
       type: "button", className: "mg-btn", text: `Grid: ${state.showGrid ? "On" : "Off"}`,
-      onclick: () => { state.showGrid = !state.showGrid; renderFrameAt(state.currentTime); updateStageStatusUI(); },
+      onclick: () => { state.showGrid = !state.showGrid; state.recordedDirty = true; renderFrameAt(state.currentTime); updateStageStatusUI(); },
     });
 
     left.append(
@@ -674,7 +765,7 @@
     refs.canvas = h("canvas", { width: state.width, height: state.height });
     let dragging = false, lastX = 0, lastY = 0;
     refs.canvas.addEventListener("pointerdown", (e) => {
-      if (state.camMode !== "orbit") { state.camMode = "orbit"; updateStageStatusUI(); }
+      if (state.camMode !== "orbit") selectCamera("orbit");
       dragging = true; lastX = e.clientX; lastY = e.clientY;
       refs.canvas.setPointerCapture(e.pointerId);
     });
@@ -723,6 +814,8 @@
       className: "mg-input mg-mono", style: "width:74px;", "aria-label": "Duration seconds",
       onchange: (e) => {
         state.duration = Math.max(1, Math.min(60, Number(e.target.value) || 6));
+        e.target.value = String(state.duration);
+        updateHostBadge();
         refs.scrubber.max = String(state.duration);
         compileAndRunScript();
       },
@@ -741,7 +834,7 @@
 
     // Client-side capture & apply card
     refs.recStatus = h("span", { className: "mg-pill mg-mono warn", text: "Will auto-render on Apply" });
-    const recordBtn = h("button", {
+    const recordBtn = refs.recordBtn = h("button", {
       type: "button", className: "mg-btn", text: "Render WebM",
       onclick: async () => {
         try { await recordGuideWebM(); }
@@ -758,22 +851,13 @@
           const data = await apiJson("/scripts", {
             method: "POST",
             body: JSON.stringify({
-              id: state.scriptId,
-              title: state.title,
-              filename: state.filename,
-              script: state.scriptCode,
+              ...scriptSnapshot(),
+              id: state.builtin ? null : state.scriptId,
               raw_prompt: state.rawPrompt,
-              summary: state.summary,
-              category: state.category,
-              duration: state.duration,
-              aspect: state.aspect,
-              color_map: state.colorMap,
-              prompt_directive: state.promptDirective,
-              tags: state.tags,
-              origin: state.hostOpts?.host || "h3",
-              llm_source: state.llmSource,
             }),
           });
+          if (!saveLibBtn.isConnected) return;
+          state.builtin = false;
           state.scriptId = data.script?.id || state.scriptId;
           state.scripts = data.scripts || state.scripts;
           saveLibBtn.textContent = "Saved ✓";
@@ -799,7 +883,12 @@
           className: "mg-mono",
           "aria-pressed": String(state.targetSlotIndex === idx),
           text: idx === state.autoSlotIndex ? `Auto · <Video ${idx}>` : `<Video ${idx}>`,
-          onclick: () => { state.targetSlotIndex = idx; renderBody(); },
+          disabled: state.hostOpts.host === "storyboard" && idx > state.hostOpts.existingVideos.length + 1,
+          onclick: () => {
+            state.targetSlotIndex = idx;
+            Array.from(slotSeg.children).forEach((button, i) => button.setAttribute("aria-pressed", String(i + 1 === idx)));
+            updatePromptPreviewUI();
+          },
         })
       )
     );
@@ -807,7 +896,10 @@
     refs.applyBtn = h("button", {
       type: "button", className: "mg-btn primary", style: "min-height:38px; padding:0 16px;",
       onclick: async () => {
-        if (state.applying || state.recording) return;
+        if (state.applying || state.recording || !state.updateFn) return;
+        const existing = state.hostOpts.existingVideos?.find((video) => video.index === state.targetSlotIndex);
+        if (existing && state.hostOpts.editSlotIndex !== existing.index &&
+            !confirm("Replace <Video " + existing.index + "> (" + existing.name + ")?")) return;
         state.applying = true;
         updateStageStatusUI();
         try {
@@ -816,13 +908,22 @@
             : await recordGuideWebM();
           const filename = slugFilename(state.title);
           const videoTag = `<Video ${state.targetSlotIndex}>`;
-          const adapted = adaptPrompt(state.rawPrompt, videoTag, state.promptDirective, state.colorMap);
-          if (state.scriptId) {
-            apiJson(`/scripts/${encodeURIComponent(state.scriptId)}/use`, { method: "POST" }).catch(() => {});
-          }
-          registry.link(filename, { scriptId: state.scriptId, title: state.title });
+          const adapted = adaptedForSlot(videoTag);
+          const linkMedia = (name) => {
+            // The storyboard stores a generated basename. Keep unsaved edits local to this tab.
+            const key = REGISTRY_KEY + ":" + registry._key(name);
+            try {
+              if (state.builtin) sessionStorage.removeItem(key);
+              else sessionStorage.setItem(key, JSON.stringify(scriptSnapshot()));
+            } catch {}
+            registry.link(name, {
+              scriptId: state.scriptId, title: state.title,
+              directive: state.autoUpdatePrompt ? adapted.directive : registry.get(existing?.name)?.directive,
+            });
+          };
           if (typeof state.hostOpts?.onApply === "function") {
             await state.hostOpts.onApply({
+              linkMedia,
               videoBlob: blob,
               filename,
               targetSlotIndex: state.targetSlotIndex,
@@ -835,7 +936,10 @@
               switchMode: state.hostOpts?.mode !== "Reference media",
             });
           }
-          closeModal();
+          if (state.scriptId) {
+            apiJson(`/scripts/${encodeURIComponent(state.scriptId)}/use`, { method: "POST" }).catch(() => {});
+          }
+          closeModal(true);
         } catch (err) {
           alert(err.message || String(err));
         } finally {
@@ -902,7 +1006,9 @@
         disabled: state.generating,
         text: state.generating ? "Generating Three.js…" : "Generate Three.js Script",
         onclick: async () => {
+          const host = state.hostOpts;
           state.generating = true;
+          updateStageStatusUI();
           genBtn.disabled = true;
           genBtn.textContent = "Generating Three.js…";
           try {
@@ -916,22 +1022,15 @@
                 backend: state.selectedProvider,
               }),
             });
-            state.scriptId = null;
-            state.title = data.title || "Generated 3D Blocking";
-            state.filename = data.filename || "motion_guide.js";
-            state.summary = data.summary || "";
-            state.category = data.category || "action";
-            state.tags = data.tags || [];
-            state.colorMap = data.color_map || [];
-            state.promptDirective = data.prompt_directive || "";
-            state.scriptCode = data.script || "";
-            state.llmSource = data.llm_source || state.selectedProvider;
-            renderBody();
-            await compileAndRunScript();
-          } catch (err) {
-            alert(err.message || String(err));
-          } finally {
+            if (state.hostOpts !== host || !state.dialog.open) return;
             state.generating = false;
+            loadScriptIntoStudio({...data, builtin: false});
+          } catch (err) {
+            if (state.hostOpts === host && state.dialog.open) alert(err.message || String(err));
+          } finally {
+            if (state.hostOpts !== host) return;
+            state.generating = false;
+            updateStageStatusUI();
             genBtn.disabled = false;
             genBtn.textContent = "Generate Three.js Script";
           }
@@ -997,7 +1096,13 @@
     const codeArea = h("textarea", {
       className: "mg-code-area", spellcheck: "false",
       oninput: (e) => {
+        state.review = true;
+        if (state.builtin) state.scriptId = null;
+        state.builtin = false;
         state.scriptCode = e.target.value;
+        state.compileError = "";
+        state.updateFn = null;
+        stopLoop();
         state.recordedDirty = true;
         updateStageStatusUI();
       },
@@ -1007,6 +1112,8 @@
     const runBtn = h("button", {
       type: "button", className: "mg-btn soft", text: "Run in Stage",
       onclick: () => {
+        state.review = false;
+        if (state.compileError || !state.updateFn) state.playing = true;
         // Also gracefully accept pasted JSON payloads from external LLMs!
         const raw = state.scriptCode.trim();
         if (raw.startsWith("{") && raw.includes('"script"')) {
@@ -1016,8 +1123,9 @@
               state.scriptCode = obj.script;
               codeArea.value = obj.script;
               if (obj.title) state.title = obj.title;
-              if (Array.isArray(obj.color_map)) state.colorMap = obj.color_map;
-              if (obj.prompt_directive) state.promptDirective = obj.prompt_directive;
+              state.colorMap = normalizeColors(obj.color_map);
+              state.promptDirective = obj.prompt_directive || "";
+              refs.directiveInput.value = state.promptDirective;
               updatePromptPreviewUI();
             }
           } catch {}
@@ -1041,6 +1149,17 @@
     // Auto-adapted prompt preview
     refs.previewFmtBadge = h("span", { className: "mg-pill mg-mono" });
     refs.previewTagBadge = h("span", { className: "mg-pill mg-mono good" });
+    refs.directiveInput = h("textarea", {
+      className: "mg-input", rows: "2", "aria-label": "Motion instruction",
+      placeholder: "Optional motion instruction. Use {VIDEO_TAG} for the selected reference.",
+      oninput: (event) => {
+        state.promptDirective = event.target.value;
+        if (state.builtin) state.scriptId = null;
+        state.builtin = false;
+        updatePromptPreviewUI();
+      },
+    });
+    refs.directiveInput.value = state.promptDirective;
     refs.previewBox = h("div", { className: "mg-preview-box" });
     right.append(
       h("div", { className: "mg-card" },
@@ -1048,6 +1167,7 @@
           h("strong", { style: "font-size:12.5px;", text: "Auto-Adapted Prompt Preview" }),
           h("div", { className: "mg-row" }, refs.previewFmtBadge, refs.previewTagBadge)
         ),
+        refs.directiveInput,
         refs.previewBox
       )
     );
@@ -1067,13 +1187,19 @@
       const hay = `${s.title || ""} ${s.summary || ""} ${(s.tags || []).join(" ")} ${s.raw_prompt || ""}`.toLowerCase();
       return hay.includes(q);
     });
-    const selected = filtered.find((s) => s.id === state.libSelectedId) || filtered[0] || state.scripts[0] || null;
+    const selected = filtered.find((s) => s.id === state.libSelectedId) || filtered[0] || null;
     if (selected) state.libSelectedId = selected.id;
 
-    const searchInput = h("input", {
+    const searchInput = refs.searchInput = h("input", {
       type: "search", className: "mg-input", style: "max-width:300px;",
       placeholder: "Search scripts, tags, or prompts…", value: state.libQuery,
-      oninput: (e) => { state.libQuery = e.target.value; renderBody(); },
+      oninput: (e) => {
+        const {value, selectionStart} = e.target;
+        state.libQuery = value;
+        renderBody();
+        refs.searchInput.focus();
+        refs.searchInput.setSelectionRange(selectionStart, selectionStart);
+      },
     });
 
     const cats = [
@@ -1203,7 +1329,7 @@
         h("div", { className: "mg-card", style: "background:var(--bg);" },
           h("span", { className: "mg-muted", style: "font-size:11px; font-weight:700;", text: "ACTOR & PROP COLOR MAP" }),
           h("div", { className: "mg-legend" },
-            ...(selected.color_map || []).map((c) =>
+            ...normalizeColors(selected.color_map).map((c) =>
               h("span", { className: "mg-swatch" },
                 h("i", { style: `background:${c.color || "#0ea5e9"}` }),
                 h("span", { text: c.label ? `${c.name} (${c.label})` : c.name })
@@ -1312,7 +1438,11 @@
 
     refs.body = h("div", { className: "mg-body" });
     state.dialog = h("dialog", { className: "mg-dialog", "aria-label": "3D Motion Guide Studio" }, header, refs.body);
+    state.dialog.addEventListener("cancel", (event) => {
+      if (state.recording || state.applying) event.preventDefault();
+    });
     state.dialog.addEventListener("close", () => {
+      if (state.dialog.open) return;
       stopLoop();
       disposeRenderer();
     });
@@ -1320,7 +1450,8 @@
     return state.dialog;
   };
 
-  const closeModal = () => {
+  const closeModal = (completed = false) => {
+    if (state.recording || (state.applying && completed !== true)) return;
     stopLoop();
     disposeRenderer();
     if (state.dialog?.open) state.dialog.close();
@@ -1328,7 +1459,13 @@
 
   const open = async (opts = {}) => {
     ensureDialog();
+    if (state.dialog.open) return;
     state.hostOpts = opts;
+    state.generating = false;
+    state.camMode = "shot";
+    refs.body.inert = false;
+    refs.body.textContent = "Loading motion guides...";
+    refs.tabStudio.disabled = refs.tabLibrary.disabled = true;
     state.activeTab = opts.initialTab === "library" ? "library" : "studio";
     state.rawPrompt = String(opts.prompt || "");
     state.duration = Math.max(1, Math.min(60, Number(opts.duration) || 6.0));
@@ -1339,36 +1476,29 @@
     state.recordedDirty = true;
     state.autoUpdatePrompt = true;
     state.playing = true;
+    state.currentTime = 0;
 
-    refs.hostBadge.textContent = `${opts.contextLabel || (opts.host === "storyboard" ? "Storyboard" : "MiniMax H3")} · ${state.aspect} · ${state.duration.toFixed(1)}s`;
+    updateHostBadge();
     state.dialog.showModal();
 
-    // Load config + saved scripts from backend
-    try {
-      const [cfg, lib] = await Promise.all([apiJson("/config"), apiJson("/scripts")]);
-      state.providers = cfg.providers || [];
-      state.scripts = lib.scripts || [];
-    } catch (err) {
-      console.warn("MotionGuideKit load warning:", err);
+    const [cfg, lib] = await Promise.allSettled([apiJson("/config"), apiJson("/scripts")]);
+    if (state.hostOpts !== opts || !state.dialog.open) return;
+    refs.tabStudio.disabled = refs.tabLibrary.disabled = false;
+    state.providers = cfg.value?.providers || [{id: "global", label: "Global default"}];
+    state.scripts = lib.value?.scripts || [];
+    const target = opts.editSlotIndex
+      ? state.scripts.find((item) => item.id === opts.scriptId)
+      : state.scripts.find((item) => item.builtin);
+    let source = target;
+    if (opts.editSlotIndex) {
+      const media = opts.existingVideos?.find((item) => item.index === opts.editSlotIndex);
+      try {
+        const snapshot = JSON.parse(sessionStorage.getItem(REGISTRY_KEY + ":" + registry._key(media?.name)));
+        if (snapshot?.script) source = {...snapshot, id: target?.id, builtin: false};
+      } catch {}
     }
-
-    // If opening to edit an existing scriptId, load it; else seed with starter if code is empty
-    const targetScript = opts.scriptId
-      ? state.scripts.find((s) => s.id === opts.scriptId)
-      : (!state.scriptCode && state.scripts[0] ? state.scripts[0] : null);
-    if (targetScript) {
-      state.scriptId = targetScript.id;
-      state.title = targetScript.title;
-      state.filename = targetScript.filename;
-      state.summary = targetScript.summary || "";
-      state.category = targetScript.category || "action";
-      state.tags = targetScript.tags || [];
-      state.colorMap = targetScript.color_map || [];
-      state.promptDirective = targetScript.prompt_directive || "";
-      state.scriptCode = targetScript.script || "";
-      state.llmSource = targetScript.llm_source || "Library";
-    }
-    renderBody();
+    loadScriptIntoStudio(source || {}, {switchTab: false, seedPrompt: false});
+    if (lib.status === "rejected") alert("Unable to load the guide library. " + lib.reason.message);
   };
 
   window.MotionGuideKit = {

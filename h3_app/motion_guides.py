@@ -31,10 +31,8 @@ _H3_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _SHOT_TAG_RE = re.compile(r"\[Shot\s+1\]", re.IGNORECASE)
-_EXISTING_GUIDE_RE = re.compile(
-    r"Follow the character poses, movement trajectories, and camera motion in <Video \d+>[^.\n]*\.\s*",
-    re.IGNORECASE,
-)
+_AUDIO_SECTION_RE = re.compile(r"(?im)^[ \t]*(?:overall_soundscape|non_diegetic_music)\s*:")
+
 
 DEFAULT_COLOR_MAP: list[dict[str, str]] = [
     {"name": "Primary Subject", "color": "#0ea5e9", "label": "Cyan"},
@@ -302,36 +300,22 @@ def adapt_prompt_for_guide(
     prompt_format = detect_prompt_format(text)
     line = build_motion_directive(tag, directive=directive, color_map=color_map)
 
-    # Remove any prior auto-inserted guide directive for the same <Video N> tag to avoid duplication.
-    same_tag_re = re.compile(
-        rf"Follow the [^.\n]*{re.escape(tag)}[^.\n]*\.\s*",
-        re.IGNORECASE,
-    )
-    cleaned = same_tag_re.sub("", text).strip()
-
-    if not cleaned:
-        return {"prompt": line, "format": prompt_format, "video_tag": tag, "directive": line}
-
+    # Audio sections and quoted user directions must survive repeated guide edits.
+    audio = _AUDIO_SECTION_RE.search(text)
+    visual = text[:audio.start()].rstrip() if audio else text
+    suffix = "\n" + text[audio.start():] if audio else ""
+    standard = f"Follow the character poses, movement trajectories, and camera motion in {tag}"
+    if line in visual:
+        visual = visual.replace(line, "", 1)
+    else:
+        visual = re.sub(re.escape(standard) + r"(?: \([^\n]*?\))?\.", "", visual, count=1, flags=re.I)
+    visual = visual.strip()
+    anchor = None
     if prompt_format == "h3":
-        # Prefer injecting right after `[Shot 1]` inside `integrated_multimodal_description:`.
-        shot_match = _SHOT_TAG_RE.search(cleaned)
-        if shot_match:
-            end = shot_match.end()
-            before = cleaned[:end]
-            after = cleaned[end:].lstrip()
-            updated = f"{before} {line} {after}".rstrip()
-            return {"prompt": updated, "format": "h3", "video_tag": tag, "directive": line}
-
-        desc_match = re.search(r"(integrated_multimodal_description\s*:\s*)", cleaned, re.IGNORECASE)
-        if desc_match:
-            end = desc_match.end()
-            before = cleaned[:end]
-            after = cleaned[end:].lstrip()
-            updated = f"{before}{line} {after}".rstrip()
-            return {"prompt": updated, "format": "h3", "video_tag": tag, "directive": line}
-
-    updated = f"{line} {cleaned}".strip()
-    return {"prompt": updated, "format": prompt_format, "video_tag": tag, "directive": line}
+        anchor = _SHOT_TAG_RE.search(visual) or re.search(r"integrated_multimodal_description\s*:", visual, re.I)
+    cut = anchor.end() if anchor else 0
+    updated = " ".join(part for part in (visual[:cut], line, visual[cut:].lstrip()) if part)
+    return {"prompt": updated + suffix, "format": prompt_format, "video_tag": tag, "directive": line}
 
 
 def build_meta_prompt(
@@ -376,7 +360,9 @@ Requirements for the Three.js script:
    - `helpers.lerp(a, b, t)` and `helpers.easeInOut(t)`
 3. Use DISTINCT, high-contrast flat/lambert colors for each actor, prop, and environment surface (e.g. Cyan 0x0ea5e9, Coral 0xf97316, Amber 0xeab308, Violet 0xa855f7, Slate 0x475569) on a dark studio background (0x141f1c).
 4. If the source prompt is in MiniMax H3 format with `[Shot 1]`, `[Shot 2] At 00:03.500`, etc., match the shot timing and camera cuts/moves inside `update(t, p)`. Ignore audio-only descriptions (`overall_soundscape`, `non_diegetic_music`).
-5. Animate both the characters/props AND the `camera.position` / `camera.lookAt` smoothly over `duration`.
+5. Respect locked cameras, pauses, screen direction, and subject identity. Frame the key action for camera.aspect, including portrait crops. Keep feet grounded, show anticipation, contact and recovery. Avoid unintended occlusion.
+6. Make update seekable. Compute absolute transforms from t or p on every call, including camera position and lookAt. Never accumulate transforms, use random motion, create geometry per frame, or start a render loop. Build all objects once.
+7. Use only the supplied scene, camera, helpers and THREE. No DOM, storage, timers, renderer, imports or network. Use only the target video tag in prompt_directive. Describe motion and framing only, preserving the original subject appearance and style.
 
 Return ONLY valid JSON with this exact schema (no markdown fences outside the JSON):
 {{
@@ -394,7 +380,7 @@ Return ONLY valid JSON with this exact schema (no markdown fences outside the JS
 
 def _extract_js_fallback(raw_text: str) -> str:
     text = strip_code_fence(raw_text or "").strip()
-    if "function buildScene" in text or "buildScene" in text:
+    if not text.startswith(("{", "[")) and "buildScene" in text:
         return text
     return ""
 
@@ -465,7 +451,7 @@ def generate_motion_guide_script(
     script_code = str(parsed.get("script") or "").strip()
     if not script_code:
         script_code = _extract_js_fallback(response_text)
-    if not script_code:
+    if not re.search(r"\b(?:function\s+buildScene\s*\(|(?:const|let|var)\s+buildScene\s*=)", script_code):
         raise H3Error("The LLM did not return a valid Three.js buildScene() script. Try again or use Copy / Paste.")
 
     # Strip any accidental markdown fences inside the script field.
@@ -489,7 +475,7 @@ def generate_motion_guide_script(
             if isinstance(item, dict) and item.get("name")
         ][:8]
         if isinstance(raw_colors, list) and raw_colors
-        else list(DEFAULT_COLOR_MAP)
+        else []
     )
     directive = str(parsed.get("prompt_directive") or "").strip()
     adapted = adapt_prompt_for_guide(
@@ -547,10 +533,12 @@ class MotionGuideScript:
 class MotionGuideStore:
     """Thread-safe JSON persistence for reusable Three.js motion-guide scripts."""
 
+    # API handlers construct a store per request. Serialize read-modify-write across instances.
+    _lock = threading.Lock()
+
     def __init__(self, root: Path):
         self.root = Path(root)
         self.file_path = self.root / "scripts.json"
-        self._lock = threading.Lock()
 
     def _load_unlocked(self) -> list[dict[str, Any]]:
         if not self.file_path.is_file():
@@ -571,9 +559,9 @@ class MotionGuideStore:
             data = json.loads(self.file_path.read_text(encoding="utf-8"))
             if isinstance(data, list):
                 return [item for item in data if isinstance(item, dict) and item.get("id")]
-        except (OSError, json.JSONDecodeError):
-            pass
-        return []
+        except (OSError, json.JSONDecodeError) as exc:
+            raise H3Error("Cannot read the motion guide library. Check scripts.json before saving.") from exc
+        raise H3Error("Invalid motion guide library. Expected a list in scripts.json.")
 
     def _save_unlocked(self, items: list[dict[str, Any]]) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -584,6 +572,9 @@ class MotionGuideStore:
     def list_scripts(self) -> list[dict[str, Any]]:
         with self._lock:
             items = self._load_unlocked()
+        starters = {item["id"]: item["script"] for item in STARTER_SCRIPTS}
+        for item in items:
+            item["builtin"] = item["id"] in starters and item.get("script") == starters[item["id"]]
         return sorted(items, key=lambda x: float(x.get("updated_at") or 0), reverse=True)
 
     def get_script(self, script_id: str) -> dict[str, Any] | None:
@@ -608,9 +599,11 @@ class MotionGuideStore:
         else:
             tags = []
 
-        color_map = payload.get("color_map")
-        if not isinstance(color_map, list) or not color_map:
-            color_map = list(DEFAULT_COLOR_MAP)
+        raw_colors = payload.get("color_map")
+        color_map = (
+            [item for item in raw_colors if isinstance(item, dict) and item.get("name")][:8]
+            if isinstance(raw_colors, list) else []
+        )
 
         category = str(payload.get("category") or "action").strip().lower()
         if category not in {"action", "camera", "dialogue", "product"}:
@@ -633,7 +626,7 @@ class MotionGuideStore:
                         "duration": max(1.0, min(60.0, float(payload.get("duration") or existing.get("duration") or 6.0))),
                         "aspect": str(payload.get("aspect") or existing.get("aspect") or "16:9"),
                         "color_map": color_map,
-                        "prompt_directive": str(payload.get("prompt_directive") or existing.get("prompt_directive") or "").strip(),
+                        "prompt_directive": str(payload.get("prompt_directive", existing.get("prompt_directive")) or "").strip(),
                         "tags": tags,
                         "origin": str(payload.get("origin") or existing.get("origin") or "h3"),
                         "llm_source": str(payload.get("llm_source") or existing.get("llm_source") or "Manual"),

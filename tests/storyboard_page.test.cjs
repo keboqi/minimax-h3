@@ -28,7 +28,7 @@ function pageContext(options) {
   return context;
 }
 
-for (const kind of ["picture", "video", "upload-take", "library-take"]) {
+for (const kind of ["picture", "video", "upload-take", "library-take", "motion-guide"]) {
   test(`a delayed ${kind} upload leaves the newly opened storyboard selected`, async () => {
     let finishUpload;
     let uploadUrl;
@@ -48,13 +48,19 @@ for (const kind of ["picture", "video", "upload-take", "library-take"]) {
     // Expose the actual page actions without starting its DOM-dependent boot sequence.
     vm.runInContext(commonSource, context);
     vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
-      "  globalThis.page = {state, uploadMedia, uploadVideo, uploadTake, libraryTake};\n})();"), context);
+      "  globalThis.page = {state, uploadMedia, uploadVideo, uploadTake, libraryTake, openMotionGuide};\n})();"), context);
     const page = context.page;
     page.state.boot = {gpu: false, library: true, writer: {gemini_models: []}};
     page.state.board = {id: "board-A", scenes: [{id: "scene-A", kind: "generated", takes: [], in_use: null, overlap: 39}]};
     page.state.sceneId = "scene-A";
     const file = new Blob(["media"]);
-    const pending = kind === "picture" ? page.uploadMedia("ref_images", [file])
+    let guide, linked;
+    context.window.MotionGuideKit = {open(opts) { guide = opts; }};
+    if (kind === "motion-guide") page.openMotionGuide();
+    const pending = guide ? guide.onApply({
+      videoBlob: file, filename: "guide.webm", targetSlotIndex: 1, videoTag: "<Video 1>",
+      updatedPrompt: "Track <Video 1>.", linkMedia(name) { linked = name; },
+    }) : kind === "picture" ? page.uploadMedia("ref_images", [file])
       : kind === "video" ? page.uploadVideo(file)
       : kind === "upload-take" ? page.uploadTake(file)
       : page.libraryTake("/media/clip.mp4");
@@ -64,8 +70,12 @@ for (const kind of ["picture", "video", "upload-take", "library-take"]) {
     const newlyOpened = {id: "board-B", scenes: [{id: "scene-B", prompt: "Keep my edits"}]};
     page.state.board = newlyOpened;
     page.state.sceneId = "scene-B";
-    finishUpload({ok: true, json: async () => ({id: "board-A", scenes: [{id: "scene-A"}]})});
+    finishUpload({ok: true, json: async () => ({id: "board-A", scenes: [{id: "scene-A", ref_videos: [{name: "stored.webm"}]}]})});
     await pending;
+    if (guide) {
+      assert.match(uploadUrl, /motion-guide$/);
+      assert.equal(linked, "stored.webm");
+    }
 
     assert.equal(page.state.board, newlyOpened);
     assert.equal(page.state.sceneId, "scene-B");
