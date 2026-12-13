@@ -86,21 +86,27 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
   const Avatar = globalThis.H3PodcastAvatar;
   const dt = 1 / Math.max(1, fps || 30);
 
-  function getRig(entry) {
+  function getRig(entry, sw, sh) {
     if (!Avatar?.HostRigState || !Avatar?.PuppetCanvasRenderer) return null;
     const puppet = puppets.get(entry.avatarId);
     if (!puppet) return null;
+    const targetW = Math.max(120, Math.round(sw));
+    const targetH = Math.max(120, Math.round(sh));
     let rec = rigs.get(entry.key);
     if (!rec) {
       const canvas = document.createElement("canvas");
-      canvas.width = Math.round(width * 0.36);
-      canvas.height = Math.round(height * 0.78);
+      canvas.width = targetW;
+      canvas.height = targetH;
       const seat = entry.slot === "right" ? 1 : -1;
       const rig = new Avatar.HostRigState(seat, (entry.key.charCodeAt(0) || 1) * 0.73 + rigs.size * 1.41);
       const renderer = new Avatar.PuppetCanvasRenderer(canvas);
       renderer.setPuppet(puppet, {flipX: entry.slot === "right" ? !entry.flipX : Boolean(entry.flipX)});
       rec = {rig, renderer, canvas};
       rigs.set(entry.key, rec);
+    }
+    if (rec.canvas.width !== targetW || rec.canvas.height !== targetH) {
+      rec.canvas.width = targetW;
+      rec.canvas.height = targetH;
     }
     rec.renderer.flipX = entry.slot === "right" ? !entry.flipX : Boolean(entry.flipX);
     rec.rig.seat = entry.slot === "right" ? 1 : -1;
@@ -124,14 +130,6 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
   }
 
   function drawCharSlot(ctx, entry, time, activeLines) {
-    const rec = getRig(entry);
-    if (!rec) return;
-    const selfIn = entry.speaking ? sampleSpeakerLip(entry.key, time, activeLines, tracks) : {mouthOpen: 0, vowel: 0};
-    const partnerIn = (!entry.speaking && activeLines.length > 0) ? {mouthOpen: 0.45, vowel: 0} : {mouthOpen: 0, vowel: 0};
-    rec.rig.mirrored = rec.renderer.flipX;
-    rec.rig.step(dt, time, selfIn, partnerIn);
-    rec.renderer.render(rec.rig, {speakingGlow: entry.speaking ? rec.rig.speechEnergy : 0});
-
     let sw, sh, sx, sy;
     if (style === "vn") {
       sw = width * (portrait ? 0.48 : 0.34) * avatarScale;
@@ -150,6 +148,14 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
       sy = height - sh;
       sx = entry.slot === "right" ? width - sw - width * 0.015 : width * 0.015;
     }
+    const rec = getRig(entry, sw, sh);
+    if (!rec) return;
+    const selfIn = entry.speaking ? sampleSpeakerLip(entry.key, time, activeLines, tracks) : {mouthOpen: 0, vowel: 0};
+    const partnerIn = (!entry.speaking && activeLines.length > 0) ? {mouthOpen: 0.45, vowel: 0} : {mouthOpen: 0, vowel: 0};
+    rec.rig.mirrored = rec.renderer.flipX;
+    rec.rig.step(dt, time, selfIn, partnerIn);
+    rec.renderer.render(rec.rig, {speakingGlow: entry.speaking ? rec.rig.speechEnergy : 0});
+
     ctx.save();
     if (!entry.highlighted) {
       ctx.filter = "brightness(0.62) saturate(0.82)";
@@ -159,25 +165,30 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
     ctx.restore();
 
     if (style === "rpg") {
-      const fontPx = Math.round(Math.max(12, Math.min(26, width * 0.018 * scale)));
+      const baseFontPx = Math.round(Math.min(width * 0.046, Math.max(width * 0.012, width * 0.0205 * scale)));
+      const fontPx = Math.round(baseFontPx * 0.82);
+      const padX = Math.round(fontPx * 0.85);
+      const padY = Math.round(fontPx * 0.42);
+      const strokeW = Math.max(1.5, width * 0.0012);
+      const radius = Math.max(4, Math.round(width * 0.004));
       ctx.save();
       ctx.font = `700 ${fontPx}px system-ui, sans-serif`;
       const tw = ctx.measureText(entry.name).width;
-      const bw = Math.min(sw, tw + 24);
-      const bh = fontPx + 10;
+      const bw = Math.min(sw, tw + padX * 2);
+      const bh = fontPx + padY * 2;
       const bx = sx + (sw - bw) * 0.5;
       const by = sy + sh - bh;
       ctx.fillStyle = "rgba(86, 52, 24, 0.94)";
       ctx.strokeStyle = "rgba(245, 208, 128, 0.7)";
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = strokeW;
       ctx.beginPath();
-      ctx.roundRect(bx, by, bw, bh, 4);
+      ctx.roundRect(bx, by, bw, bh, radius);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = "#fef3c7";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(entry.name, bx + bw * 0.5, by + bh * 0.5, bw - 8);
+      ctx.fillText(entry.name, bx + bw * 0.5, by + bh * 0.5, bw - padX);
       ctx.restore();
     }
   }
@@ -199,20 +210,23 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
     if (linesToShow.length) {
       const hasLeft = cast.some(c => c.slot === "left");
       const hasRight = cast.some(c => c.slot === "right");
-      const fontPx = Math.round(Math.max(14, Math.min(40, width * 0.021 * scale)));
+      const fontPx = Math.round(Math.min(width * 0.046, Math.max(width * 0.012, width * 0.0205 * scale)));
+      const strokeW = Math.max(1.5, width * 0.0014);
+      const vnRadius = Math.max(6, Math.round(width * 0.0065));
+      const rpgRadius = Math.max(8, Math.round(width * 0.0095));
       let bx, by, bw, bh, padL, padR;
       if (style === "vn") {
         bx = width * 0.04; bw = width * 0.92; bh = height * Math.max(0.16, Math.min(0.34, 0.24 * boxScale)); by = height - bh - height * 0.03;
-        padL = fontPx * 1.1; padR = fontPx * 1.1;
+        padL = fontPx * 1.15; padR = fontPx * 1.15;
         if (boxAlpha > 0) {
           const grad = ctx.createLinearGradient(0, by, 0, by + bh);
           grad.addColorStop(0, `rgba(14, 34, 48, ${boxAlpha.toFixed(3)})`);
           grad.addColorStop(1, `rgba(10, 22, 34, ${Math.min(1, boxAlpha * 1.05).toFixed(3)})`);
           ctx.fillStyle = grad;
           ctx.strokeStyle = `rgba(165, 224, 240, ${(boxAlpha * 0.62).toFixed(3)})`;
-          ctx.lineWidth = 2;
+          ctx.lineWidth = strokeW;
           ctx.beginPath();
-          ctx.roundRect(bx, by, bw, bh, 8);
+          ctx.roundRect(bx, by, bw, bh, vnRadius);
           ctx.fill();
           ctx.stroke();
         }
@@ -224,9 +238,9 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
         if (boxAlpha > 0) {
           ctx.fillStyle = `rgba(20, 15, 11, ${boxAlpha.toFixed(3)})`;
           ctx.strokeStyle = `rgba(217, 173, 98, ${(boxAlpha * 0.62).toFixed(3)})`;
-          ctx.lineWidth = 2;
+          ctx.lineWidth = strokeW;
           ctx.beginPath();
-          ctx.roundRect(bx, by, bw, bh, 12);
+          ctx.roundRect(bx, by, bw, bh, rpgRadius);
           ctx.fill();
           ctx.stroke();
         }
@@ -239,7 +253,7 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
           ctx.fillStyle = `rgba(0, 0, 0, ${boxAlpha.toFixed(3)})`;
           ctx.fillRect(bx, by, bw, bh);
           ctx.strokeStyle = `rgba(255, 255, 255, ${(boxAlpha * 0.14).toFixed(3)})`;
-          ctx.lineWidth = 1;
+          ctx.lineWidth = Math.max(1, width * 0.0008);
           ctx.beginPath();
           ctx.moveTo(0, by);
           ctx.lineTo(width, by);
@@ -445,8 +459,9 @@ export async function renderMP4(options) {
     const uniqueIds = [...new Set([...avatarMap.values()].map(v => v.avatarId))];
     const loaders = [];
     if (globalThis.H3PodcastAvatar && uniqueIds.length) {
+      const useSmall = width < 1920;
       for (const id of uniqueIds) {
-        loaders.push(globalThis.H3PodcastAvatar.loadPuppet(id, "/soundstage/api", true).then(p => { if (p) puppets.set(id, p); }).catch(() => {}));
+        loaders.push(globalThis.H3PodcastAvatar.loadPuppet(id, "/soundstage/api", useSmall).then(p => { if (p) puppets.set(id, p); }).catch(() => {}));
       }
     }
     if (options.projectName && uniqueIds.length) {

@@ -535,6 +535,9 @@ window.H3PodcastAvatar = (() => {
     }
 
     _syncSize() {
+      if (!this.canvas.isConnected && this.canvas.width > 0 && this.canvas.height > 0) {
+        return { w: this.canvas.width, h: this.canvas.height };
+      }
       const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       const cw = this._cssW || this.canvas.clientWidth || 240;
       const ch = this._cssH || this.canvas.clientHeight || 240;

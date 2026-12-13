@@ -1249,7 +1249,7 @@ label.batch-row:hover { background: var(--raised); }
   z-index: 6;
   pointer-events: none;
   overflow: hidden;
-  --gd-font: min(calc(clamp(11px, 2.05cqw, 34px) * var(--caption-scale, 1)), 4.6cqw);
+  --gd-font: min(calc(max(11px, 2.05cqw) * var(--caption-scale, 1)), 4.6cqw);
 }
 .gd-overlay[hidden] { display: none !important; }
 
