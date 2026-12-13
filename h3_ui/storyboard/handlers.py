@@ -20,7 +20,7 @@ from h3_app.catalog import (
 from h3_app.errors import H3Error
 from h3_app.generation.construct_graph import StoryboardGraph
 from h3_app.jobs import CURRENT_JOB, JobCancelled
-from h3_app.llm import decisions, gemini
+from h3_app.llm import decisions
 from h3_app.staging import stage_file
 from h3_app.storyboard import clip, subtitles
 from h3_app.storyboard.text import parse_scenes
@@ -197,7 +197,7 @@ class StoryboardHandlers(StoryboardApiHandlers):
         return self._profile_for(owner)
 
     def apply_profile(self, owner, storyboard_id, *, skip_resolution: bool = False):
-        self.service.apply_profile(
+        return self.service.apply_profile(
             owner,
             storyboard_id,
             self.current_h3_profile(owner),
@@ -621,38 +621,52 @@ class StoryboardHandlers(StoryboardApiHandlers):
         self.service.save_subtitles(owner, storyboard_id, take_id, lines, error=error)
         return error is None
 
+    def resolve_subtitle_targets(
+        self,
+        board: dict[str, Any],
+        *,
+        scene_id: str | None = None,
+        take_id: str | None = None,
+    ) -> list[tuple[int, str, dict[str, Any]]]:
+        """Validate and return ``(scene_number, scene_id, take)`` targets for subtitle transcription."""
+        if scene_id is not None:
+            if not isinstance(scene_id, str) or not scene_id:
+                raise H3Error("Choose a valid scene to transcribe.")
+            index = self.service.scene_index(board, scene_id)
+            scene = board["scenes"][index]
+            target_take_id = take_id or scene.get("in_use")
+            if take_id is not None and take_id not in scene.get("takes", ()):
+                raise H3Error("That take belongs to another scene.")
+            take = board["takes"].get(target_take_id) if target_take_id else None
+            if take is None or not take.get("video") or not Path(take["video"]).is_file():
+                if sb.is_media(scene):
+                    raise H3Error("Prepare this video clip first to transcribe its subtitles.")
+                raise H3Error("Generate or upload a take for this scene first.")
+            return [(index + 1, scene["id"], take)]
+        if take_id is not None:
+            if not isinstance(take_id, str) or take_id not in board["takes"]:
+                raise H3Error("That take is no longer available in this storyboard.")
+            take = board["takes"][take_id]
+            if not take.get("video") or not Path(take["video"]).is_file():
+                raise H3Error("This take's video isn't available on disk.")
+            owner_scene = next(
+                ((i, s) for i, s in enumerate(board["scenes"], 1) if take_id in s.get("takes", ())),
+                None,
+            )
+            number = owner_scene[0] if owner_scene else 1
+            sid = owner_scene[1]["id"] if owner_scene else take.get("scene", "")
+            return [(number, sid, take)]
+        return [
+            (index, scene["id"], take)
+            for index, scene in enumerate(board["scenes"], 1)
+            if (take := board["takes"].get(scene["in_use"]))
+            and take.get("video") and Path(take["video"]).is_file()
+        ]
+
     def generate_subtitles(self, owner, storyboard_id, *, force: bool = False,
                            scene_id: str | None = None, take_id: str | None = None):
         board = self.service.load(owner, storyboard_id)
-        takes: list[tuple[int, str, dict[str, Any]]] = []
-        if scene_id is not None or take_id is not None:
-            if scene_id is not None:
-                index = self.service.scene_index(board, scene_id)
-                scene = board["scenes"][index]
-                target_take_id = take_id or scene.get("in_use")
-                if take_id is not None and take_id not in scene.get("takes", ()):
-                    raise H3Error("That take belongs to another scene.")
-                take = board["takes"].get(target_take_id) if target_take_id else None
-                if take is None or not take.get("video") or not Path(take["video"]).is_file():
-                    if sb.is_media(scene):
-                        raise H3Error("Prepare this video clip first to transcribe its subtitles.")
-                    raise H3Error("Generate or upload a take for this scene first.")
-                takes.append((index + 1, scene["id"], take))
-            else:
-                take = board["takes"].get(take_id)
-                if take is None or not take.get("video") or not Path(take["video"]).is_file():
-                    raise H3Error("This take's video isn't available on disk.")
-                owner_scene = next(
-                    ((i, s) for i, s in enumerate(board["scenes"], 1) if take_id in s.get("takes", ())),
-                    None,
-                )
-                number = owner_scene[0] if owner_scene else 1
-                sid = owner_scene[1]["id"] if owner_scene else take.get("scene", "")
-                takes.append((number, sid, take))
-        else:
-            takes = [(index, scene["id"], take) for index, scene in enumerate(board["scenes"], 1)
-                     if (take := board["takes"].get(scene["in_use"]))
-                     and take.get("video") and Path(take["video"]).is_file()]
+        takes = self.resolve_subtitle_targets(board, scene_id=scene_id, take_id=take_id)
         if not takes:
             raise H3Error("Generate or prepare at least one scene to create audio subtitles.")
         pending = takes if force else [

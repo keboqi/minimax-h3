@@ -159,11 +159,12 @@ def _scene(storyboard_id, board, index, states, continuations, *, start_seconds:
             "review": media_review.public(video) if has_video else None,
             "llm_review": media_review.public_llm(video) if has_video else None,
         })
+    tags = sb.picture_tags(board, scene)
     pictures = []
     if media["mode"] == sb.REFERENCES:
         _, cast_images = sb.model.cast_prompt(board, scene)
         pictures = [{"tag": tag, **_media(storyboard_id, path, picture=True)}
-                    for path, tag in zip([*cast_images, *media["ref_images"]], sb.picture_tags(board, scene))]
+                    for path, tag in zip([*cast_images, *media["ref_images"]], tags)]
     previous_ending = None
     previous_video = None
     if index > 0:
@@ -188,7 +189,7 @@ def _scene(storyboard_id, board, index, states, continuations, *, start_seconds:
         "end_seconds": round(start_seconds + added_raw, 2),
         "previous_ending": previous_ending,
         "previous_video": previous_video,
-        "tags": sb.picture_tags(board, scene), "pictures": pictures,
+        "tags": tags, "pictures": pictures,
         "first_image": _media(storyboard_id, media["first_image"], picture=True) if media["first_image"] else None,
         "last_image": _media(storyboard_id, media["last_image"], picture=True) if media["last_image"] else None,
         "ref_images": [_media(storyboard_id, path, picture=True) for path in media["ref_images"]],

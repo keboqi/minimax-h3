@@ -928,6 +928,83 @@ class StoryboardRunnerTests(unittest.TestCase):
         self.assertEqual(prompt.count("<Picture 1>"), 1)
         self.assertTrue(prompt.startswith("subject_definitions:"))
 
+    def test_branch_prunes_unreferenced_history_takes(self):
+        storyboard_id = self.make("cut")
+        doc = self.service.load("a", storyboard_id)
+        s0, s1 = doc["scenes"][0]["id"], doc["scenes"][1]["id"]
+        self.service.record_take("a", storyboard_id, s0, "t_s0", video="v0.mp4",
+                                 latents={"latent": "l0"}, seed=1, inputs=sb.scene_inputs(doc, 0))
+        _, ver = self.service.save_version("a", storyboard_id, "Before scene 2 take")
+        self.service.record_take("a", storyboard_id, s1, "t_s1_only_later", video="v1.mp4",
+                                 latents={"latent": "l1"}, seed=2, inputs=sb.scene_inputs(doc, 1))
+        branch_id = self.service.branch("a", storyboard_id, ver)
+        branched = self.service.load("a", branch_id)
+        self.assertEqual(set(branched["takes"]), {"t_s0"})
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
+    def test_render_handles_silent_takes_batched_cuts_and_fast_preview(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            silent_clip = root / "silent.mp4"
+            audio_clip = root / "audio.mp4"
+            subprocess.run([
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=blue:size=64x64:rate=24", "-t", "0.5",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                "-color_trc", "bt709", "-color_primaries", "bt709", "-color_range", "tv",
+                str(silent_clip),
+            ], check=True)
+            subprocess.run([
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=green:size=64x64:rate=24",
+                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "0.5",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                "-color_trc", "bt709", "-color_primaries", "bt709", "-color_range", "tv",
+                "-c:a", "aac", "-b:a", "128k", str(audio_clip),
+            ], check=True)
+
+            # 1) Multi-cut storyboard with a silent take renders cleanly and batches cut audio concat.
+            doc = sb.model.new_storyboard(
+                "SilentCut",
+                {**profile(), "width": 64, "height": 64},
+                scenes=[
+                    sb.new_scene("One", "one", seconds=5, link=sb.CUT),
+                    sb.new_scene("Two", "two", seconds=5, link=sb.CUT),
+                    sb.new_scene("Three", "three", seconds=5, link=sb.CUT),
+                ],
+            )
+            for idx, (tid, path) in enumerate((("t0", silent_clip), ("t1", audio_clip), ("t2", silent_clip))):
+                doc["scenes"][idx]["takes"] = [tid]
+                doc["scenes"][idx]["in_use"] = tid
+                doc["takes"][tid] = {
+                    "id": tid, "scene": doc["scenes"][idx]["id"], "video": str(path),
+                    "latent": f"l{idx}", "prefix_frames": 0, "inputs": sb.scene_inputs(doc, idx),
+                }
+            out_preview = root / "preview.mp4"
+            self.service.render(doc, out_preview, fast_preview=True)
+            self.assertTrue(out_preview.is_file() and out_preview.stat().st_size > 0)
+            frames, _, has_audio = sb.clip.take_probe(out_preview)
+            self.assertEqual(frames, 36)
+            self.assertTrue(has_audio)
+
+            # 2) Single-scene conforming clip uses fast lossless remux path.
+            single = sb.model.new_storyboard(
+                "Single", {**profile(), "width": 64, "height": 64},
+                scenes=[sb.new_scene("Solo", "solo", seconds=5, link=sb.CUT)],
+            )
+            single["scenes"][0]["takes"] = ["t0"]
+            single["scenes"][0]["in_use"] = "t0"
+            single["takes"]["t0"] = {
+                "id": "t0", "scene": single["scenes"][0]["id"], "video": str(audio_clip),
+                "latent": "l0", "prefix_frames": 0, "inputs": sb.scene_inputs(single, 0),
+            }
+            out_single = root / "single.mp4"
+            self.service.render(single, out_single)
+            self.assertTrue(out_single.is_file() and out_single.stat().st_size > 0)
+            s_frames, _, s_audio = sb.clip.take_probe(out_single)
+            self.assertEqual(s_frames, 12)
+            self.assertTrue(s_audio)
+
 
 if __name__ == "__main__":
     unittest.main()

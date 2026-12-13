@@ -23,7 +23,6 @@ from h3_app.dubbing.tools_worker import ASR_RATE
 from h3_app.errors import H3Error
 from h3_app.llm import client as llm_client, gemini
 from h3_app.llm.config import PROVIDER_GEMINI, load_llm_settings
-from h3_app.processes import run_media_process
 
 from .model import FPS
 
@@ -384,3 +383,37 @@ def subtitle_text(lines: list[dict], *, web: bool, translation_size: tuple[int, 
         timing = f"{_timestamp(start, sep)} --> {_timestamp(end, sep)}"
         cues.append(f"{len(cues) + 1}\n{timing}\n{body}")
     return ("WEBVTT\n\n" if web else "") + ("\n\n".join(cues) + "\n" if cues else "")
+
+
+def render_ass(
+    captions: list[dict],
+    *,
+    width: int,
+    height: int,
+    options: SubtitleExportOptions | None = None,
+) -> str:
+    """Render timeline-shifted storyboard captions into a styled ASS subtitle script."""
+    from h3_app.burned_subtitles import Line, ass_subtitles
+
+    opts = options or SubtitleExportOptions()
+    has_translations = any(line.get("translation") for line in captions)
+    if opts.layout == "translated" and has_translations:
+        lines = [Line(None, line.get("translation") or line["text"], line["start"], line["end"])
+                 for line in captions]
+        below = None
+    else:
+        lines = [Line(None, line["text"], line["start"], line["end"],
+                      word_pieces(line["text"], line.get("words"))) for line in captions]
+        below = ([Line(None, line["translation"], line["start"], line["end"])
+                  for line in captions if line.get("translation")]
+                 if opts.layout == "bilingual" else None)
+    return ass_subtitles(
+        lines,
+        width=width,
+        height=height,
+        size=opts.size,
+        below=below,
+        linger=0,
+        karaoke=opts.karaoke,
+        backdrop=opts.backdrop,
+    )

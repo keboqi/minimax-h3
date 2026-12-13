@@ -391,74 +391,32 @@
 
     const writerSettings = () => ({prompt_writer_backend: "global"});
     const SubtitleKit = window.H3SubtitleKit;
-    const TRANSLATION_MODEL_KEY = "h3-storyboard-subtitle-model";
-    const TRANSLATOR_KEY = "h3-storyboard-subtitle-translator";
-    const HYMT_CONTEXT_KEY = "h3-storyboard-hymt-context";
     const subtitleLanguage = () => {
       const language = state.board.subtitle_language;
       const supported = state.boot.subtitle_languages || ["English"];
       return supported.includes(language) ? language : supported[0];
     };
-    const subtitleTranslator = () => {
-      if (SubtitleKit) {
-        return SubtitleKit.resolveTranslator({
-          translators: state.boot?.subtitle_translators || [],
-          gpu: Boolean(state.boot?.gpu),
-          saved: state.subtitleTranslator || "",
-        });
-      }
-      const saved = state.subtitleTranslator || stored.get(TRANSLATOR_KEY);
-      if (saved === "hymt" && state.boot?.gpu) return "hymt";
-      if (saved === "gemini") return "gemini";
-      if (saved === "llm") return "llm";
-      const supported = (state.boot?.subtitle_translators || []).map((t) => t.key);
-      if (supported.includes("llm")) return "llm";
-      if (supported.includes("gemini")) return "gemini";
-      return state.boot?.gpu && supported.includes("hymt") ? "hymt" : "llm";
-    };
-    const setSubtitleTranslator = (value) => {
-      const next = value === "hymt" && state.boot?.gpu
-        ? "hymt"
-        : value === "gemini" ? "gemini" : "llm";
-      state.subtitleTranslator = next;
-      if (SubtitleKit) SubtitleKit.savePref("translator", next);
-      else stored.set(TRANSLATOR_KEY, next);
-      if (state.panel === "subtitles") renderInspector();
-    };
+    const subtitleTranslator = () => SubtitleKit
+      ? SubtitleKit.resolveTranslator({
+        translators: state.boot?.subtitle_translators || [],
+        gpu: Boolean(state.boot?.gpu),
+        saved: state.subtitleTranslator || "",
+      })
+      : (state.subtitleTranslator || "llm");
     const subtitleModel = () => {
       const models = state.boot?.subtitle_models || [];
-      if (SubtitleKit) return SubtitleKit.resolveModel({models});
-      const saved = stored.get(TRANSLATION_MODEL_KEY);
-      return models.includes(saved) ? saved : (models[0] || "");
+      return SubtitleKit ? SubtitleKit.resolveModel({models}) : (models[0] || "");
     };
     const translationOptions = () => {
       const translator = subtitleTranslator();
-      if (SubtitleKit) {
-        return SubtitleKit.buildTranslationOptions({
+      return SubtitleKit
+        ? SubtitleKit.buildTranslationOptions({
           language: subtitleLanguage(),
           translator,
           model: subtitleModel(),
           includeContext: Boolean(state.hymtContext),
-        });
-      }
-      if (translator === "hymt") {
-        return {
-          language: subtitleLanguage(),
-          translator: "hymt",
-          include_context: Boolean(state.hymtContext),
-        };
-      }
-      if (translator === "gemini") {
-        return {
-          language: subtitleLanguage(),
-          translator: "gemini",
-          model: subtitleModel(),
-        };
-      }
-      return {
-        language: subtitleLanguage(),
-        translator: "llm",
-      };
+        })
+        : {language: subtitleLanguage(), translator};
     };
 
     const formatCueTime = (seconds) => {

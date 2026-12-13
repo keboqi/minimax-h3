@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +16,7 @@ from threading import RLock
 from typing import Any, Callable, Iterable
 from weakref import WeakValueDictionary
 
-from h3_app.burned_subtitles import Line, ass_subtitles, font_size, word_pieces
+from h3_app.burned_subtitles import font_size, word_pieces
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.gallery_store import gallery_thumbnail_path
@@ -60,6 +61,7 @@ def _bt709_video_meta(path: str | Path, *, frames: int, width: int, height: int)
     return {
         "sig": sig,
         "frames": int(frames),
+        "audio": True,
         "color": {
             "width": int(width),
             "height": int(height),
@@ -173,6 +175,18 @@ class StoryboardService:
     # Documents -------------------------------------------------------------
     def list(self, owner: str) -> list[dict[str, Any]]:
         return self.store.storyboards(owner)
+
+    def list_with_payloads(self, owner: str) -> list[tuple[str, str, dict[str, Any]]]:
+        """Return ``(id, name, board_dict)`` for all storyboards in a single SQL query."""
+        with self.store.connect() as db:
+            rows = db.execute("SELECT id, name, payload FROM storyboards ORDER BY updated DESC").fetchall()
+        results: list[tuple[str, str, dict[str, Any]]] = []
+        for row in rows:
+            try:
+                results.append((str(row["id"]), str(row["name"]), json.loads(row["payload"])))
+            except (ValueError, TypeError, KeyError):
+                continue
+        return results
 
     def load(self, owner: str, storyboard_id: str) -> dict[str, Any]:
         return self.store.storyboard(owner, storyboard_id)
@@ -316,10 +330,13 @@ class StoryboardService:
 
     def update_scene(self, owner, storyboard_id, scene_id, **fields):
         allowed = {"title", "prompt", "seconds", "link", "cast", "overlap", "seed", "takes_per_run",
-                   *model.VIDEO_FIELDS}
+                   "mode", *model.VIDEO_FIELDS}
         unknown = set(fields) - allowed
         if unknown:
             raise ValueError(f"Unknown scene fields: {sorted(unknown)}")
+        mode = fields.pop("mode", None)
+        if mode is not None and mode not in model.MODES:
+            raise H3Error(f"Unknown scene mode {mode!r}.")
 
         def edit(board):
             scene = board["scenes"][self.scene_index(board, scene_id)]
@@ -329,6 +346,8 @@ class StoryboardService:
                 if name in fields and fields[name] is not None:
                     fields[name] = round(max(0.0, float(fields[name])), 3)
             scene.update(fields)
+            if mode is not None:
+                self._apply_mode(board, scene, mode)
             names = {member["name"] for member in board["cast"]}
             scene["cast"] = [name for name in scene["cast"] if name in names]
         return self.change(owner, storyboard_id, edit)[0]
@@ -421,8 +440,13 @@ class StoryboardService:
         frames = clip.video_frame_total(video)
         if frames < 1:
             raise H3Error("Couldn't read any video frames from this clip.")
-        tail_path = clip.cut_tail(video, tail, frames=frames) if cut_tail and frames >= model.TAIL_FRAMES else None
         meta = _bt709_video_meta(video, frames=frames, width=width, height=height)
+        tail_color = meta["color"] if meta else None
+        tail_path = (
+            clip.cut_tail(video, tail, frames=frames, color=tail_color)
+            if cut_tail and frames >= model.TAIL_FRAMES
+            else None
+        )
         return {
             "id": take_id, "scene": scene_id, "video": str(video), "frames": frames,
             "latent": None, "stage_latent": None, "tail": str(tail_path) if tail_path else None,
@@ -535,6 +559,54 @@ class StoryboardService:
                 raise
             self._collect_media(before - self._scene_files(board))
             return True
+
+    def mutate_scene_media(
+        self, owner, storyboard_id, scene_id, field, *, add=(), remove=None, single: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically append to or remove from a scene's media field in one lock/save, returning ``board``."""
+        if field not in model.MEDIA_FIELDS:
+            raise ValueError(f"Unknown scene media {field!r}.")
+        with self.lock:
+            board = self.load(owner, storyboard_id)
+            files = SceneFiles(self.media_dir(storyboard_id), board)
+            before = self._scene_files(board)
+            try:
+                scene = board["scenes"][self.scene_index(board, scene_id)]
+                current_raw = model.scene_media(scene)[field]
+                current = [current_raw] if isinstance(current_raw, str) else list(current_raw or [])
+                if remove is not None:
+                    kept = [item for item in current if item != remove]
+                    value = (kept[0] if kept else None) if single else kept
+                else:
+                    value = add[-1] if single else [*current, *add]
+                stored = files.value(field, value)
+                if model.scene_media(scene)[field] != stored:
+                    scene[field] = stored
+                    self.save(owner, storyboard_id, board)
+            except Exception:
+                files.discard()
+                raise
+            self._collect_media(before - self._scene_files(board))
+            return board
+
+    def use_previous_frame_image(self, owner, storyboard_id, scene_id, image_path: str) -> dict[str, Any]:
+        """Atomically switch a scene to Start fresh (First / last frame) with ``image_path`` as first_image."""
+        with self.lock:
+            board = self.load(owner, storyboard_id)
+            files = SceneFiles(self.media_dir(storyboard_id), board)
+            before = self._scene_files(board)
+            try:
+                scene = board["scenes"][self.scene_index(board, scene_id)]
+                stored = files.value("first_image", image_path)
+                scene["link"] = model.CUT
+                self._apply_mode(board, scene, model.FRAMES)
+                scene["first_image"] = stored
+                self.save(owner, storyboard_id, board)
+            except Exception:
+                files.discard()
+                raise
+            self._collect_media(before - self._scene_files(board))
+            return board
 
     def toggle_link(self, owner, storyboard_id, scene_id):
         def edit(board):
@@ -847,6 +919,9 @@ class StoryboardService:
                 raise H3Error("That take is no longer available.")
             if take.get("omitted"):
                 raise H3Error("This take's video isn't available on disk.")
+            video = take.get("video")
+            if not video or not Path(video).is_file():
+                raise H3Error("This take's video isn't available on disk.")
             states = model.scene_states(board)
             if model.flows_from_previous(board, index) and states[index - 1] != model.DONE:
                 raise H3Error(f"Scene {index} isn't done yet. Mark or generate scene {index} first.")
@@ -1101,7 +1176,14 @@ class StoryboardService:
             if changed:
                 self.save(sb_owner, storyboard_id, board)
 
-            used = self._used_take_files()
+            take_dir = self.output_path(f"{TAKE_FOLDER}/{storyboard_id}")
+            try:
+                dir_entries = list(take_dir.iterdir()) if take_dir.is_dir() else []
+            except OSError:
+                dir_entries = []
+            candidates = {path for take in dropped_takes for path in take_files(take)}
+            candidates.update(str(entry) for entry in dir_entries if not entry.is_dir() and not entry.is_symlink())
+            used = self._used_take_files(candidates) if candidates else set()
             used_resolved = self._resolved_take_paths(used)
             rt = self.runtime()
             has_thumbs = getattr(rt, "gallery_thumbnails_dir", None) is not None
@@ -1121,8 +1203,7 @@ class StoryboardService:
                         removed_files += count
                         freed_bytes += size
 
-            take_dir = self.output_path(f"{TAKE_FOLDER}/{storyboard_id}")
-            if take_dir.is_dir():
+            if dir_entries:
                 keep_resolved = set(used_resolved)
                 take_dir_resolved = take_dir.resolve()
                 for p in used_resolved:
@@ -1131,11 +1212,7 @@ class StoryboardService:
                         keep_resolved.add(review_path(p).resolve())
                 keep_resolved.add((take_dir / "preview.mp4").resolve())
                 keep_resolved.add((take_dir / "preview.vtt").resolve())
-                try:
-                    entries = list(take_dir.iterdir())
-                except OSError:
-                    entries = []
-                for entry in entries:
+                for entry in dir_entries:
                     try:
                         if not entry.is_dir() and not entry.is_symlink() and entry.resolve() not in keep_resolved:
                             count, size = self._unlink_file(entry)
@@ -1242,7 +1319,18 @@ class StoryboardService:
         branch_id = model.new_id()
         branched = model.new_storyboard(name or f"{board['name']} (copy)", copy.deepcopy(board["profile"]),
                                         copy.deepcopy(source["scenes"]))
-        branched["takes"] = copy.deepcopy(board["takes"])
+        # Copy only takes actually referenced by the branched scenes, avoiding orphaned history duplicates.
+        referenced = {
+            str(tid)
+            for scene in branched["scenes"]
+            for tid in (*(scene.get("takes") or ()), scene.get("in_use"))
+            if tid
+        }
+        branched["takes"] = {
+            tid: copy.deepcopy(take)
+            for tid, take in board["takes"].items()
+            if str(tid) in referenced
+        }
         branched["auto_subtitles"] = board.get("auto_subtitles", False)
         branched["auto_score"] = bool(board.get("auto_score", False))
         if "subtitle_language" in board:
@@ -1272,16 +1360,22 @@ class StoryboardService:
         seen_all: set[Path] = set()
         media_bytes = 0
         cast_bytes = 0
+        output_root = self.runtime().output_dir.resolve()
 
         def file_size(raw: str | Path) -> int:
             try:
                 p = Path(raw)
-                resolved = (p if p.is_absolute() else self.output_path(str(p))).resolve()
+                if p.is_absolute():
+                    resolved = p.resolve()
+                else:
+                    resolved = (output_root / str(p)).resolve()
+                    if not resolved.is_relative_to(output_root):
+                        return 0
                 if resolved in seen_all or not resolved.is_file() or resolved.is_symlink():
                     return 0
                 seen_all.add(resolved)
                 return int(resolved.stat().st_size)
-            except (OSError, H3Error):
+            except OSError:
                 return 0
 
         def take_size(take):
@@ -1329,8 +1423,7 @@ class StoryboardService:
             if media.is_dir():
                 candidates.update(str(p) for p in media.iterdir() if p.is_file())
             used = set().union(*self._export_media.values())
-            for other_owner, other_id in self._matching_ids(candidates):
-                other = self.store.storyboard(other_owner, other_id)
+            for other in self._matching_boards(candidates):
                 for take in other["takes"].values():
                     used |= take_files(take)
                 used.update(self._scene_files(other))
@@ -1357,8 +1450,8 @@ class StoryboardService:
         if not dropped:
             return
         used = set().union(*self._export_media.values())
-        for other_owner, other_id in self._matching_ids(dropped):
-            used.update(self._scene_files(self.store.storyboard(other_owner, other_id)))
+        for other in self._matching_boards(dropped):
+            used.update(self._scene_files(other))
         for value in dropped - used:
             path = Path(value).resolve()
             # Only files this feature stored; anything else was never ours to remove.
@@ -1367,9 +1460,8 @@ class StoryboardService:
 
     def _used_take_files(self, candidates: Iterable[str] | None = None) -> set[str]:
         used = set()
-        ids = self._matching_ids(candidates) if candidates is not None else self._all_ids()
-        for other_owner, other_id in ids:
-            other = self.store.storyboard(other_owner, other_id)
+        boards = self._matching_boards(candidates) if candidates is not None else self._all_boards()
+        for other in boards:
             for take in other["takes"].values():
                 used |= take_files(take)
         return used
@@ -1389,21 +1481,23 @@ class StoryboardService:
                 Path(str(path) + ".settings.json").unlink(missing_ok=True)
                 review_path(path).unlink(missing_ok=True)
 
-    def _all_ids(self):
+    def _all_boards(self) -> list[dict[str, Any]]:
         with self.store.connect() as db:
-            return [(row["owner"], row["id"]) for row in db.execute("SELECT owner, id FROM storyboards")]
+            rows = db.execute("SELECT payload FROM storyboards").fetchall()
+        return [json.loads(row["payload"]) for row in rows]
 
-    def _matching_ids(self, candidates: Iterable[str]):
-        """Return storyboards whose JSON payload mentions any candidate filename."""
+    def _matching_boards(self, candidates: Iterable[str]) -> list[dict[str, Any]]:
+        """Return storyboard dicts whose JSON payload mentions any candidate filename, in one SQL query."""
         names = sorted({Path(str(value)).name for value in candidates if value})
         if not names:
             return []
         # Non-ASCII names may be \uXXXX-escaped in json.dumps; fall back to full scan for those or large batches.
         if len(names) > 40 or not all(name.isascii() for name in names):
-            return self._all_ids()
+            return self._all_boards()
         clause = " OR ".join("instr(payload, ?) > 0" for _ in names)
         with self.store.connect() as db:
-            return [(row["owner"], row["id"]) for row in db.execute(f"SELECT owner, id FROM storyboards WHERE {clause}", names)]
+            rows = db.execute(f"SELECT payload FROM storyboards WHERE {clause}", names).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
 
     # Export ----------------------------------------------------------------
     def clips(self, board, *, include_outdated=True) -> list[dict[str, Any]]:
@@ -1477,10 +1571,87 @@ class StoryboardService:
             elapsed_frames += total_frames - trim_frames
         return captions
 
+    def _probe_render_clips(self, board) -> tuple[list[int], list[dict[str, Any]], list[bool]]:
+        """Collect ``(frames, color, has_audio)`` per scene in parallel for any uncached clips."""
+        scenes_list = board["scenes"]
+        totals: list[int] = [0] * len(scenes_list)
+        colors: list[dict[str, Any]] = [{}] * len(scenes_list)
+        has_audios: list[bool] = [True] * len(scenes_list)
+        uncached: list[tuple[int, int, str]] = []
+        for idx, scene in enumerate(scenes_list):
+            take = board["takes"][scene["in_use"]]
+            meta = _current_video_meta(take)
+            if (
+                isinstance(meta.get("color"), dict)
+                and int(meta.get("frames") or 0) > 0
+                and isinstance(meta.get("audio"), bool)
+            ):
+                totals[idx] = int(meta["frames"])
+                colors[idx] = meta["color"]
+                has_audios[idx] = bool(meta["audio"])
+            else:
+                uncached.append((idx, idx + 1, take["video"]))
+
+        def probe_one(item: tuple[int, int, str]):
+            idx, number, video = item
+            try:
+                return idx, clip.take_probe(video)
+            except H3Error as exc:
+                raise H3Error(f"Scene {number}: {exc}") from exc
+
+        if len(uncached) == 1:
+            idx, (frames, color, has_audio) = probe_one(uncached[0])
+            totals[idx], colors[idx], has_audios[idx] = frames, color, has_audio
+        elif len(uncached) > 1:
+            workers = min(6, len(uncached))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="storyboard-probe") as pool:
+                for idx, (frames, color, has_audio) in pool.map(probe_one, uncached):
+                    totals[idx], colors[idx], has_audios[idx] = frames, color, has_audio
+        return totals, colors, has_audios
+
+    @staticmethod
+    def _write_soft_subtitles(
+        temporary: ExitStack,
+        *,
+        clips_count: int,
+        captions: list[dict],
+        srt_text: str,
+        has_translations: bool,
+        opts: subtitles.SubtitleExportOptions,
+        translation_language: str,
+        width: int,
+    ) -> tuple[list[str], list[str]]:
+        """Write temporary SRT track file(s) and return ``(ffmpeg_inputs, map_and_codec_args)``."""
+        folder = temporary.enter_context(TemporaryDirectory(prefix="h3-storyboard-captions-"))
+        srt = Path(folder) / "storyboard.srt"
+        srt.write_text(srt_text, encoding="utf-8")
+        extra_inputs = ["-i", str(srt)]
+        tracks = ["-map", f"{clips_count}:s:0", "-c:s", "mov_text", "-disposition:s:0", "0"]
+        if has_translations and opts.layout != "original":
+            bilingual = Path(folder) / "bilingual.srt"
+            size = font_size(opts.size, width)
+            bilingual.write_text(
+                subtitles.subtitle_text(
+                    captions, web=False,
+                    translation_size=(size, round(size * 0.75)) if opts.layout == "bilingual" else None,
+                    layout=opts.layout,
+                ),
+                encoding="utf-8",
+            )
+            extra_inputs += ["-i", str(bilingual)]
+            label = translation_language if opts.layout == "translated" else f"Original + {translation_language}"
+            tracks += [
+                "-map", f"{clips_count + 1}:s:0", "-disposition:s:1", "0",
+                "-metadata:s:s:0", "handler_name=Original subtitles",
+                "-metadata:s:s:1", f"handler_name={label}",
+            ]
+        return extra_inputs, tracks
+
     def render(self, board, destination: Path, *, include_outdated=True, timeout=3600,
                subtitle_preview: Path | None = None, burn_subtitles: bool = False,
                translations: dict[str, list[str]] | None = None, translation_language: str = "",
-               subtitle_options: subtitles.SubtitleExportOptions | None = None) -> Path:
+               subtitle_options: subtitles.SubtitleExportOptions | None = None,
+               fast_preview: bool | None = None) -> Path:
         """Join the takes, trimming repeated overlap and optionally burning captions into the picture."""
         clips = self.clips(board, include_outdated=include_outdated)
         # Media and experimental takes can have different dimensions from regular generated takes.
@@ -1489,181 +1660,205 @@ class StoryboardService:
             model.is_media(scene) or ((take := model.active_take(board, scene)) and not take.get("latent"))
             for scene in board["scenes"]
         )
-        # An outdated regular take can still be selected after the board changes size.
-        colors, totals = [], []
-        for number, scene in enumerate(board["scenes"], 1):
-            take = board["takes"][scene["in_use"]]
-            meta = _current_video_meta(take)
-            if isinstance(meta.get("color"), dict) and int(meta.get("frames") or 0) > 0:
-                frames, color = int(meta["frames"]), meta["color"]
-            else:
-                try:
-                    frames, color = clip.take_metadata(take["video"])
-                except H3Error as exc:
-                    raise H3Error(f"Scene {number}: {exc}") from exc
-            totals.append(frames)
-            colors.append(color)
+        totals, colors, has_audios = self._probe_render_clips(board)
         generation_size = model.generation_canvas(board["profile"])
         resize = mixed or any(
             (color.get("width"), color.get("height")) != generation_size for color in colors
         )
-        audio_norm = (
-            f"aresample={clip.AUDIO_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            if mixed
-            else "aformat=sample_fmts=fltp:channel_layouts=stereo,"
-        )
-        # Real audio (48 kHz) into H3's BigVGAN overlap (32 kHz) has uncorrelated waveform phase, so a
-        # 250 ms equal-power crossfade (qsin) smooths the timbre/bandwidth shift without a volume dip or
-        # extended phasing. Latent-to-latent joins share the same decoder and only need a 50 ms de-click.
-        # Hard cuts use a zero-shift 8 ms edge micro-fade so cuts never click or drift A/V sync.
-        blend_audio_fade = 6 / model.FPS
-        flow_audio_fade = 0.05
-        cut_audio_declick = 0.008
-        arguments, chains, videos = [], [], ""
-        joined_audio = None
-        prev_kept_frames = 0
         translations = translations or {}
         take_lines = [subtitles.with_translation(subtitles.take_lines(board["takes"][scene["in_use"]]),
                                                  translations.get(scene["in_use"]))
                       for scene in board["scenes"]]
         with_subtitles = any(take_lines)
-        captions = []
-        elapsed_frames = 0
-
-        def cut(label, output, start, end=None, *, norm=",format=yuv420p"):
-            until = f":end_frame={end}" if end is not None else ""
-            return f"{label}trim=start_frame={start}{until},setpts=PTS-STARTPTS{norm}[{output}]"
-
-        for index, (item, color, total) in enumerate(zip(clips, colors, totals)):
-            video = Path(item["video"]).resolve() if burn_subtitles else item["video"]
-            arguments += ["-i", str(video)]
-            clip_norm = (
-                f",{bt709_normalize_filter(**color, target_size=f'{width}:{height}')},setsar=1"
-                if resize
-                else f",{bt709_normalize_filter(**color)}"
-            )
-            start = int(item["trim_frames"])
-            following = clips[index + 1] if index + 1 < len(clips) else None
-            hand_off = int(following["trim_frames"]) if following and following.get("blend") else 0
-            if start and total <= start:
-                raise H3Error(f"Scene {index + 1}'s clip is shorter than its overlap.")
-            if hand_off and (total <= hand_off or total - start < hand_off):
-                raise H3Error(f"Scene {index + 1}'s clip is shorter than the overlap the next scene continues.")
-            body_end = total - hand_off if hand_off else None
-            has_body = body_end is None or start < body_end
-            parts = ([f"b{index}"] if has_body else []) + ([f"h{index}"] if item.get("blend") else []) + ([f"t{index}"] if hand_off else [])
-            source = f"[{index}:v]"
-            if len(parts) > 1:
-                chains.append(source + f"split={len(parts)}" + "".join(f"[s{part}]" for part in parts))
-                source = None
-            if has_body:
-                chains.append(cut(
-                    source or f"[sb{index}]", f"b{index}", start, body_end, norm=clip_norm,
+        captions: list[dict] = []
+        if with_subtitles:
+            elapsed_frames = 0
+            for index, (item, total) in enumerate(zip(clips, totals)):
+                start = int(item["trim_frames"])
+                captions.extend(subtitles.shifted_lines(
+                    take_lines[index], start / model.FPS, total / model.FPS, (elapsed_frames - start) / model.FPS,
                 ))
-            if item.get("blend"):
-                chains.append(cut(source or f"[sh{index}]", f"h{index}", 0, start, norm=clip_norm))
-                # Ease from the real frames (A) into the redrawn overlap (B); the frame after it is all new.
-                d = start + 1
-                chains.append(f"[t{index - 1}][h{index}]blend=all_expr=A+(B-A)*(N+1)*(N+1)*({3 * d}-2*(N+1))/{d ** 3}"
-                              f"[x{index}]")
-                videos += f"[x{index}]"
-            if hand_off:
-                chains.append(cut(source or f"[st{index}]", f"t{index}", total - hand_off, norm=clip_norm))
-            if has_body:
-                videos += f"[b{index}]"
-            fade = 0.0
-            if index > 0 and start > 0 and prev_kept_frames > 0:
-                target_fade = blend_audio_fade if item.get("blend") else flow_audio_fade
-                fade = min(target_fade, start / model.FPS, prev_kept_frames / model.FPS)
-            audio_start = max(0.0, start / model.FPS - fade)
-            audio_end = total / model.FPS
-            audio_dur = max(0.0, audio_end - audio_start)
-            cut_fades = []
-            if index > 0 and fade == 0.0 and audio_dur >= cut_audio_declick * 4:
-                cut_fades.append(f"afade=t=in:d={cut_audio_declick:.6f}")
-            next_is_cut = following is not None and int(following["trim_frames"]) == 0
-            if next_is_cut and audio_dur >= cut_audio_declick * 4:
-                cut_fades.append(f"afade=t=out:st={audio_dur - cut_audio_declick:.6f}:d={cut_audio_declick:.6f}")
-            declick = ("," + ",".join(cut_fades)) if cut_fades else ""
-            # Trim every clip's audio to its exact video span (discarding AAC trailing padding)
-            # and crossfade continuing scenes across the end of their shared overlap.
-            chains.append(
-                f"[{index}:a]{audio_norm}apad,atrim=start={audio_start:.6f}:end={audio_end:.6f},"
-                f"asetpts=PTS-STARTPTS{declick}[a{index}]"
-            )
-            if joined_audio is None:
-                joined_audio = f"a{index}"
-            elif fade > 0:
-                curve = "qsin" if item.get("blend") else "hsin"
-                chains.append(f"[{joined_audio}][a{index}]acrossfade=d={fade:.6f}:c1={curve}:c2={curve}[aj{index}]")
-                joined_audio = f"aj{index}"
-            else:
-                chains.append(f"[{joined_audio}][a{index}]concat=n=2:v=0:a=1[aj{index}]")
-                joined_audio = f"aj{index}"
-            prev_kept_frames = max(0, total - start)
-            if with_subtitles:
-                captions.extend(subtitles.shifted_lines(take_lines[index], start / model.FPS, total / model.FPS,
-                                                        (elapsed_frames - start) / model.FPS))
                 elapsed_frames += total - start
-        count = videos.count("[")
-        graph = ";".join(chains) + f";{videos}concat=n={count}:v=1:a=0[v]"
         opts = subtitle_options or subtitles.SubtitleExportOptions()
         srt_text = subtitles.subtitle_text(captions, web=False, layout="original")
         has_translations = any(line.get("translation") for line in captions)
         if burn_subtitles and not srt_text:
             raise H3Error("The takes in use have no subtitles to burn in.")
+
         destination.parent.mkdir(parents=True, exist_ok=True)
         partial = destination.with_name(f"{destination.stem}.{model.new_id()[:8]}.partial{destination.suffix}")
+
+        # Fast lossless remux when a single clip needs no trimming, scaling, color conversion, or burn-in.
+        single_copy_size = (width, height) if mixed else generation_size
+        can_copy_single = (
+            len(clips) == 1
+            and int(clips[0]["trim_frames"]) == 0
+            and not burn_subtitles
+            and not resize
+            and has_audios[0]
+            and clip.can_stream_copy(clips[0]["video"], width=single_copy_size[0], height=single_copy_size[1])
+        )
+
         with ExitStack() as temporary:
-            tracks = []
             cwd = None
-            if burn_subtitles:
-                # A relative filter path works on Windows as well as Unix.
-                cwd = temporary.enter_context(TemporaryDirectory(prefix="h3-storyboard-captions-"))
-                if opts.layout == "translated" and has_translations:
-                    lines = [Line(None, line.get("translation") or line["text"], line["start"], line["end"])
-                             for line in captions]
-                    below = None
+            if can_copy_single:
+                arguments = ["-i", str(clips[0]["video"])]
+                tracks: list[str] = []
+                if srt_text:
+                    sub_inputs, tracks = self._write_soft_subtitles(
+                        temporary, clips_count=1, captions=captions, srt_text=srt_text,
+                        has_translations=has_translations, opts=opts,
+                        translation_language=translation_language, width=width,
+                    )
+                    arguments += sub_inputs
+                cmd = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *arguments,
+                    "-map", "0:v:0", "-map", "0:a:0", *tracks,
+                    "-c:v", "copy", "-c:a", "copy", "-movflags", "+faststart", str(partial.resolve()),
+                ]
+            else:
+                audio_norm = (
+                    f"aresample={clip.AUDIO_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                    if mixed
+                    else "aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                )
+                # Real audio (48 kHz) into H3's BigVGAN overlap (32 kHz) has uncorrelated waveform phase, so a
+                # 250 ms equal-power crossfade (qsin) smooths the timbre/bandwidth shift without a volume dip or
+                # extended phasing. Latent-to-latent joins share the same decoder and only need a 50 ms de-click.
+                # Hard cuts use a zero-shift 8 ms edge micro-fade so cuts never click or drift A/V sync.
+                blend_audio_fade = 6 / model.FPS
+                flow_audio_fade = 0.05
+                cut_audio_declick = 0.008
+                arguments, chains, videos = [], [], ""
+                audio_run: list[str] = []
+                prev_kept_frames = 0
+
+                def cut(label, output, start_f, end_f=None, *, norm=",format=yuv420p"):
+                    until = f":end_frame={end_f}" if end_f is not None else ""
+                    return f"{label}trim=start_frame={start_f}{until},setpts=PTS-STARTPTS{norm}[{output}]"
+
+                for index, (item, color, total, has_audio) in enumerate(zip(clips, colors, totals, has_audios)):
+                    video = Path(item["video"]).resolve() if burn_subtitles else item["video"]
+                    arguments += ["-i", str(video)]
+                    clip_norm = (
+                        f",{bt709_normalize_filter(**color, target_size=f'{width}:{height}')},setsar=1"
+                        if resize
+                        else f",{bt709_normalize_filter(**color)}"
+                    )
+                    start = int(item["trim_frames"])
+                    following = clips[index + 1] if index + 1 < len(clips) else None
+                    hand_off = int(following["trim_frames"]) if following and following.get("blend") else 0
+                    if start and total <= start:
+                        raise H3Error(f"Scene {index + 1}'s clip is shorter than its overlap.")
+                    if hand_off and (total <= hand_off or total - start < hand_off):
+                        raise H3Error(f"Scene {index + 1}'s clip is shorter than the overlap the next scene continues.")
+                    body_end = total - hand_off if hand_off else None
+                    has_body = body_end is None or start < body_end
+                    parts = (
+                        ([f"b{index}"] if has_body else [])
+                        + ([f"h{index}"] if item.get("blend") else [])
+                        + ([f"t{index}"] if hand_off else [])
+                    )
+                    source = f"[{index}:v]"
+                    if len(parts) > 1:
+                        chains.append(source + f"split={len(parts)}" + "".join(f"[s{part}]" for part in parts))
+                        source = None
+                    if has_body:
+                        chains.append(cut(source or f"[sb{index}]", f"b{index}", start, body_end, norm=clip_norm))
+                    if item.get("blend"):
+                        chains.append(cut(source or f"[sh{index}]", f"h{index}", 0, start, norm=clip_norm))
+                        # Ease from the real frames (A) into the redrawn overlap (B); the frame after it is all new.
+                        d = start + 1
+                        chains.append(
+                            f"[t{index - 1}][h{index}]blend=all_expr=A+(B-A)*(N+1)*(N+1)*({3 * d}-2*(N+1))/{d ** 3}"
+                            f"[x{index}]"
+                        )
+                        videos += f"[x{index}]"
+                    if hand_off:
+                        chains.append(cut(source or f"[st{index}]", f"t{index}", total - hand_off, norm=clip_norm))
+                    if has_body:
+                        videos += f"[b{index}]"
+                    fade = 0.0
+                    if index > 0 and start > 0 and prev_kept_frames > 0:
+                        target_fade = blend_audio_fade if item.get("blend") else flow_audio_fade
+                        fade = min(target_fade, start / model.FPS, prev_kept_frames / model.FPS)
+                    audio_start = max(0.0, start / model.FPS - fade)
+                    audio_end = total / model.FPS
+                    audio_dur = max(0.0, audio_end - audio_start)
+                    cut_fades = []
+                    if index > 0 and fade == 0.0 and audio_dur >= cut_audio_declick * 4:
+                        cut_fades.append(f"afade=t=in:d={cut_audio_declick:.6f}")
+                    next_is_cut = following is not None and int(following["trim_frames"]) == 0
+                    if next_is_cut and audio_dur >= cut_audio_declick * 4:
+                        cut_fades.append(f"afade=t=out:st={audio_dur - cut_audio_declick:.6f}:d={cut_audio_declick:.6f}")
+                    declick = ("," + ",".join(cut_fades)) if cut_fades else ""
+                    if has_audio:
+                        # Trim every clip's audio to its exact video span (discarding AAC trailing padding).
+                        chains.append(
+                            f"[{index}:a]{audio_norm}apad,atrim=start={audio_start:.6f}:end={audio_end:.6f},"
+                            f"asetpts=PTS-STARTPTS{declick}[a{index}]"
+                        )
+                    else:
+                        # Resilient silent fallback when a take lacks an audio stream.
+                        chains.append(
+                            f"anullsrc=r={clip.AUDIO_RATE}:cl=stereo,"
+                            f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                            f"atrim=duration={audio_dur:.6f},asetpts=PTS-STARTPTS[a{index}]"
+                        )
+                    if not audio_run:
+                        audio_run = [f"a{index}"]
+                    elif fade > 0:
+                        if len(audio_run) == 1:
+                            prev_audio = audio_run[0]
+                        else:
+                            prev_audio = f"ac{index}"
+                            chains.append(
+                                "".join(f"[{lbl}]" for lbl in audio_run)
+                                + f"concat=n={len(audio_run)}:v=0:a=1[{prev_audio}]"
+                            )
+                        curve = "qsin" if item.get("blend") else "hsin"
+                        chains.append(f"[{prev_audio}][a{index}]acrossfade=d={fade:.6f}:c1={curve}:c2={curve}[aj{index}]")
+                        audio_run = [f"aj{index}"]
+                    else:
+                        audio_run.append(f"a{index}")
+                    prev_kept_frames = max(0, total - start)
+
+                if len(audio_run) == 1:
+                    joined_audio = audio_run[0]
                 else:
-                    lines = [Line(None, line["text"], line["start"], line["end"],
-                                  word_pieces(line["text"], line.get("words"))) for line in captions]
-                    below = ([Line(None, line["translation"], line["start"], line["end"])
-                              for line in captions if line.get("translation")]
-                             if opts.layout == "bilingual" else None)
-                script = ass_subtitles(
-                    lines, width=width, height=height, size=opts.size,
-                    below=below, linger=0, karaoke=opts.karaoke, backdrop=opts.backdrop,
-                )
-                (Path(cwd) / "subtitles.ass").write_text(script, encoding="utf-8")
-                graph += ";[v]ass=subtitles.ass[burned]"
-            elif srt_text:
-                folder = temporary.enter_context(TemporaryDirectory(prefix="h3-storyboard-captions-"))
-                srt = Path(folder) / "storyboard.srt"
-                srt.write_text(srt_text, encoding="utf-8")
-                arguments += ["-i", str(srt)]
-                tracks = ["-map", f"{len(clips)}:s:0", "-c:s", "mov_text", "-disposition:s:0", "0"]
-                if has_translations and opts.layout != "original":
-                    bilingual = Path(folder) / "bilingual.srt"
-                    size = font_size(opts.size, width)
-                    bilingual.write_text(subtitles.subtitle_text(
-                        captions, web=False,
-                        translation_size=(size, round(size * 0.75)) if opts.layout == "bilingual" else None,
-                        layout=opts.layout),
-                        encoding="utf-8")
-                    arguments += ["-i", str(bilingual)]
-                    label = translation_language if opts.layout == "translated" else f"Original + {translation_language}"
-                    tracks += ["-map", f"{len(clips) + 1}:s:0", "-disposition:s:1", "0",
-                               "-metadata:s:s:0", "handler_name=Original subtitles",
-                               "-metadata:s:s:1", f"handler_name={label}"]
+                    joined_audio = "aj_end"
+                    chains.append(
+                        "".join(f"[{lbl}]" for lbl in audio_run)
+                        + f"concat=n={len(audio_run)}:v=0:a=1[{joined_audio}]"
+                    )
+                count = videos.count("[")
+                graph = ";".join(chains) + f";{videos}concat=n={count}:v=1:a=0[v]"
+                tracks = []
+                if burn_subtitles:
+                    # A relative filter path works on Windows as well as Unix.
+                    cwd = temporary.enter_context(TemporaryDirectory(prefix="h3-storyboard-captions-"))
+                    script = subtitles.render_ass(captions, width=width, height=height, options=opts)
+                    (Path(cwd) / "subtitles.ass").write_text(script, encoding="utf-8")
+                    graph += ";[v]ass=subtitles.ass[burned]"
+                elif srt_text:
+                    sub_inputs, tracks = self._write_soft_subtitles(
+                        temporary, clips_count=len(clips), captions=captions, srt_text=srt_text,
+                        has_translations=has_translations, opts=opts,
+                        translation_language=translation_language, width=width,
+                    )
+                    arguments += sub_inputs
+                use_fast = fast_preview if fast_preview is not None else (subtitle_preview is not None)
+                preset, crf = ("veryfast", "20") if use_fast else ("medium", "18")
+                cmd = [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *arguments,
+                    "-filter_complex", graph, "-map", "[burned]" if burn_subtitles else "[v]",
+                    "-map", f"[{joined_audio}]", *tracks,
+                    "-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p",
+                    *BT709_VUI_ARGS,
+                    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(partial.resolve()),
+                ]
             try:
-                process = run_media_process(
-                    ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *arguments,
-                     "-filter_complex", graph, "-map", "[burned]" if burn_subtitles else "[v]", "-map", f"[{joined_audio}]", *tracks,
-                     "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
-                     *BT709_VUI_ARGS,
-                     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(partial.resolve())],
-                    timeout=timeout, partial_outputs=(partial,), cwd=cwd,
-                )
+                process = run_media_process(cmd, timeout=timeout, partial_outputs=(partial,), cwd=cwd)
             except FileNotFoundError as exc:
                 partial.unlink(missing_ok=True)
                 raise H3Error("FFmpeg isn't installed in this environment.") from exc

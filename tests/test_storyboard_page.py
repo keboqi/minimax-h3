@@ -1832,3 +1832,44 @@ class StoryboardPageTests(unittest.TestCase):
         # Because no continuing scene follows this Media scene, prepare skips cutting _tail.mp4.
         stored_take = self.service.load(owner, board_id)["takes"][reprepared["in_use"]]
         self.assertIsNone(stored_take.get("tail"))
+
+    def test_send_scene_to_avatar_resolves_cast_portrait_and_audio_refs(self):
+        created = self.create("Mei speaks softly.")
+        board_id = created["id"]
+        scene_id = created["scenes"][0]["id"]
+        url = f"{API}/boards/{board_id}"
+
+        # Add a cast member + reference audio + switch mode in one atomic scene PATCH.
+        cast_res = self.client.post(
+            f"{url}/cast",
+            data={"name": "Mei"},
+            files={"file": ("mei.png", b"png-portrait", "image/png")},
+        )
+        self.assertEqual(cast_res.status_code, 200, cast_res.text)
+        edit_res = self.client.patch(
+            f"{url}/scenes/{scene_id}",
+            json={"title": "Intro Beat", "mode": sb.REFERENCES, "cast": ["Mei"]},
+        )
+        self.assertEqual(edit_res.status_code, 200, edit_res.text)
+        self.assertEqual(edit_res.json()["scenes"][0]["title"], "Intro Beat")
+        self.assertEqual(edit_res.json()["scenes"][0]["mode"], sb.REFERENCES)
+
+        audio_res = self.client.post(
+            f"{url}/scenes/{scene_id}/media/ref_audios",
+            files=[("files", ("voice.wav", b"RIFFfakewav", "audio/wav"))],
+        )
+        self.assertEqual(audio_res.status_code, 200, audio_res.text)
+
+        captured = {}
+
+        def fake_handoff(owner, **kwargs):
+            captured["owner"] = owner
+            captured.update(kwargs)
+
+        with patch("h3_app.vidu_s3.receive_handoff", side_effect=fake_handoff):
+            res = self.client.post(f"{url}/scenes/{scene_id}/send-to-avatar")
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertTrue(captured["portrait"] and Path(captured["portrait"]).is_file())
+        self.assertTrue(captured["audio"] and Path(captured["audio"]).is_file())
+        self.assertEqual(captured["direction_brief"], "Mei speaks softly.")
+        self.assertEqual(captured["return_storyboard"], {"storyboard_id": board_id, "scene_id": scene_id})

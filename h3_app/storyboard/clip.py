@@ -64,30 +64,6 @@ def _stream_end(stream: dict[str, Any] | None, format_start: float, *, clamp_sta
     return max(0.0, offset + duration)
 
 
-def _probe_stream_ends(path: str | Path) -> tuple[float | None, float | None]:
-    """Return ``(video_end, audio_end)`` relative to the container's non-negative start time."""
-    process = _run_media(
-        ["ffprobe", "-v", "error", "-show_entries",
-         "stream=codec_type,start_time,duration:format=start_time,duration", "-of", "json", str(path)],
-        timeout=60,
-    )
-    if process.returncode != 0:
-        return None, None
-    try:
-        data = json.loads(process.stdout or "{}")
-    except ValueError:
-        return None, None
-    streams = data.get("streams") or []
-    fmt = data.get("format") or {}
-    format_start = max(0.0, _optional_float(fmt.get("start_time")) or 0.0)
-    video = next((s for s in streams if s.get("codec_type") == "video"), None)
-    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
-    return (
-        _stream_end(video, format_start, clamp_start=False),
-        _stream_end(audio, format_start, clamp_start=False),
-    )
-
-
 def probe(path: str | Path) -> dict[str, Any]:
     """Width, height, length in seconds and whether the file has a soundtrack."""
     process = _run_media(
@@ -177,27 +153,67 @@ def _parse_fps(value: str | None) -> float | None:
         return None
 
 
-def _can_stream_copy(source: str | Path, *, start: float, end: float, width: int, height: int, has_audio: bool) -> bool:
+def _probe_conform_info(path: str | Path) -> dict[str, Any] | None:
+    """Single-pass ffprobe returning stream/format/color details needed by ``conform()``."""
+    process = _run_media(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "stream=codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,r_frame_rate,channels,"
+         "color_transfer,color_primaries,color_space,color_range,start_time,duration"
+         ":stream_side_data=rotation:format=start_time,duration",
+         "-of", "json", str(path)],
+        timeout=60,
+    )
+    if process.returncode != 0:
+        return None
+    try:
+        data = json.loads(process.stdout or "{}")
+    except ValueError:
+        return None
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not isinstance(video, dict):
+        return None
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    format_start = max(0.0, _optional_float(fmt.get("start_time")) or 0.0)
+    return {
+        "video": video,
+        "audio": audio if isinstance(audio, dict) else None,
+        "format": fmt,
+        "format_start": format_start,
+        "video_end": _stream_end(video, format_start, clamp_start=False),
+        "audio_end": _stream_end(audio, format_start, clamp_start=False),
+        "color": video_color_fields(video),
+    }
+
+
+def _probe_stream_ends(path: str | Path) -> tuple[float | None, float | None]:
+    """Return ``(video_end, audio_end)`` relative to the container's non-negative start time."""
+    info = _probe_conform_info(path)
+    if not info:
+        return None, None
+    return info["video_end"], info["audio_end"]
+
+
+def can_stream_copy(
+    source: str | Path,
+    *,
+    width: int,
+    height: int,
+    start: float = 0.0,
+    end: float | None = None,
+    has_audio: bool = True,
+    info: dict[str, Any] | None = None,
+) -> bool:
     """True when ``source`` already matches the 24 fps H.264/AAC canvas with no trim or color conversion needed."""
     if not has_audio or float(start) > 0.01:
         return False
-    process = _run_media(
-        ["ffprobe", "-v", "error", "-show_entries",
-         "stream=codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,r_frame_rate,channels,color_transfer,color_primaries,color_space,color_range,start_time,duration"
-         ":stream_side_data=rotation:format=start_time,duration",
-         "-of", "json", str(source)],
-        timeout=30,
-    )
-    if process.returncode != 0:
+    probed = info if info is not None else _probe_conform_info(source)
+    if not probed or not probed.get("audio"):
         return False
-    try:
-        data = json.loads(process.stdout or "{}")
-        streams = data.get("streams") or []
-        fmt = data.get("format") or {}
-        video = next(s for s in streams if s.get("codec_type") == "video")
-        audio = next(s for s in streams if s.get("codec_type") == "audio")
-    except (ValueError, StopIteration, TypeError):
-        return False
+    video = probed["video"]
+    audio = probed["audio"]
+    fmt = probed["format"]
     rotation = next((int(side.get("rotation", 0)) for side in video.get("side_data_list") or []
                      if "rotation" in side), 0)
     if abs(rotation) % 180 != 0:
@@ -215,10 +231,11 @@ def _can_stream_copy(source: str | Path, *, start: float, end: float, width: int
         return False
     if audio.get("codec_name") != "aac" or int(audio.get("channels") or 0) != 2:
         return False
-    format_start = max(0.0, _optional_float(fmt.get("start_time")) or 0.0)
-    duration = _stream_end(video, format_start) or _optional_float(fmt.get("duration")) or 0.0
-    if duration <= 0 or abs(float(end) - duration) > 0.05:
-        return False
+    if end is not None:
+        format_start = probed["format_start"]
+        duration = _stream_end(video, format_start) or _optional_float(fmt.get("duration")) or 0.0
+        if duration <= 0 or abs(float(end) - duration) > 0.05:
+            return False
     return True
 
 
@@ -228,7 +245,8 @@ def conform(source: str | Path, output: Path, *, start: float, end: float, fit: 
 
     Joining takes maps every clip's video and audio, so a silent source gets a silent track.
     """
-    if _can_stream_copy(source, start=start, end=end, width=width, height=height, has_audio=has_audio):
+    info = _probe_conform_info(source)
+    if can_stream_copy(source, start=start, end=end, width=width, height=height, has_audio=has_audio, info=info):
         return _ffmpeg(
             ["-i", str(source), "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-movflags", "+faststart"],
             output, "Couldn't prepare the clip", timeout=600,
@@ -238,7 +256,8 @@ def conform(source: str | Path, output: Path, *, start: float, end: float, fit: 
     # append digital silence at the end of the clip and its continuation tail; floor to the
     # last complete frame covered by both streams without dropping a qualifying clip below TAIL_FRAMES.
     min_frames = TAIL_FRAMES if frames >= TAIL_FRAMES else 1
-    video_end, audio_end = _probe_stream_ends(source)
+    video_end = info["video_end"] if info else None
+    audio_end = info["audio_end"] if info else None
     for stream_end, max_overhang in (
         (audio_end if has_audio else None, 0.10),
         (video_end, 0.05),
@@ -257,9 +276,10 @@ def conform(source: str | Path, output: Path, *, start: float, end: float, fit: 
     else:
         inputs += ["-f", "lavfi", "-i", f"anullsrc=r={AUDIO_RATE}:cl=stereo"]
         audio = ["-map", "1:a:0"]
+    color = info["color"] if info else probe_video_color(source)
     return _ffmpeg(
         [*inputs, "-map", "0:v:0",
-         "-vf", f"fps={FPS},{fit_filter(fit, width, height, color=probe_video_color(source))},format=yuv420p,{BT709_SETPARAMS}",
+         "-vf", f"fps={FPS},{fit_filter(fit, width, height, color=color)},format=yuv420p,{BT709_SETPARAMS}",
          *audio, "-frames:v", str(frames), "-t", f"{frames / FPS:.6f}",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
          *BT709_VUI_ARGS, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"],
@@ -267,12 +287,12 @@ def conform(source: str | Path, output: Path, *, start: float, end: float, fit: 
     )
 
 
-def cut_tail(conformed: str | Path, output: Path, *, frames: int) -> Path:
+def cut_tail(conformed: str | Path, output: Path, *, frames: int, color: dict[str, Any] | None = None) -> Path:
     """The conformed clip's last ``TAIL_FRAMES`` frames and their sound, losslessly, for the next scene."""
     if frames < TAIL_FRAMES:
         raise H3Error(f"The clip needs at least {TAIL_FRAMES} frames for a scene to continue it.")
     first = frames - TAIL_FRAMES
-    norm = bt709_normalize_filter(**probe_video_color(conformed))
+    norm = bt709_normalize_filter(**(color if color is not None else probe_video_color(conformed)))
     # Fresh timestamps at 24 fps: keeping the trimmed ones leaves the last frame without a duration.
     return _ffmpeg(
         ["-i", str(conformed),
@@ -284,37 +304,46 @@ def cut_tail(conformed: str | Path, output: Path, *, frames: int) -> Path:
 
 
 @lru_cache(maxsize=512)
-def _probe_take(path: Path, signature: tuple[int, ...]) -> tuple[int, dict[str, Any]]:
-    """Count packets and read color in one pass. The file signature invalidates replaced takes."""
+def _probe_take(path: Path, signature: tuple[int, ...]) -> tuple[int, dict[str, Any], bool]:
+    """Count video packets, read color, and check for audio in one pass. Signature invalidates replaced takes."""
     process = _run_media(
-        ["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
-         "-show_entries", "stream=nb_read_packets,width,height,pix_fmt,color_space,color_transfer,color_primaries,color_range",
+        ["ffprobe", "-v", "error", "-count_packets",
+         "-show_entries", "stream=codec_type,nb_read_packets,width,height,pix_fmt,color_space,color_transfer,color_primaries,color_range",
          "-of", "json", str(path)],
         timeout=120,
     )
     try:
-        stream = json.loads(process.stdout)["streams"][0]
-        frames = int(stream["nb_read_packets"])
+        streams = json.loads(process.stdout)["streams"]
+        video = next((s for s in streams if s.get("codec_type") == "video"), streams[0])
+        has_codec_types = any("codec_type" in s for s in streams)
+        has_audio = any(s.get("codec_type") == "audio" for s in streams) if has_codec_types else True
+        frames = int(video["nb_read_packets"])
         if process.returncode or frames <= 0:
             raise ValueError
-        return frames, video_color_fields(stream)
-    except (ValueError, TypeError, KeyError, IndexError) as exc:
+        return frames, video_color_fields(video), has_audio
+    except (ValueError, TypeError, KeyError, IndexError, StopIteration) as exc:
         raise H3Error(f"Couldn't count the frames of {path.name}.") from exc
 
 
-def take_metadata(path: str | Path) -> tuple[int, dict[str, Any]]:
+def take_probe(path: str | Path) -> tuple[int, dict[str, Any], bool]:
+    """Return ``(frame_count, color_fields, has_audio)`` for a take video, cached by file signature."""
     source = Path(path).absolute()
     try:
         stat = source.stat()
     except OSError as exc:
         raise H3Error(f"Couldn't read {source.name}.") from exc
-    frames, color = _probe_take(source, (stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_ctime_ns))
-    return frames, color.copy()
+    frames, color, has_audio = _probe_take(source, (stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_ctime_ns))
+    return frames, color.copy(), has_audio
+
+
+def take_metadata(path: str | Path) -> tuple[int, dict[str, Any]]:
+    frames, color, _ = take_probe(path)
+    return frames, color
 
 
 def video_frame_total(path: str | Path) -> int:
     """The exact number of video frames in a file (packets, so no decoding)."""
-    return take_metadata(path)[0]
+    return take_probe(path)[0]
 
 
 def still(source: str | Path, seconds: float | None, output: Path, *, width: int = 640) -> Path:
@@ -322,15 +351,22 @@ def still(source: str | Path, seconds: float | None, output: Path, *, width: int
     color = probe_video_color(source)
     target = f"'min({width},iw)':-2"
     scaled = still_scale_filter(target, jpeg=True, **color) if color else f"scale={target}"
-    seek = [] if seconds is None else ["-ss", f"{max(0.0, float(seconds)):.3f}"]
-    # Overwrite the same JPEG for each frame so the result follows the video end,
-    # even when the audio runs longer or the frame rate varies.
-    frames = ["-fps_mode", "passthrough", "-update", "1"] if seconds is None else ["-frames:v", "1"]
-    failure = (
-        "Couldn't read the final frame of the clip" if seconds is None
-        else f"No frame at {seconds:.2f} seconds of the clip"
-    )
+    if seconds is None:
+        # Seek near EOF first so long clips decode only ~1.5 s instead of every frame from 0.
+        try:
+            return _ffmpeg(
+                ["-sseof", "-1.5", "-i", str(source), "-map", "0:v:0",
+                 "-fps_mode", "passthrough", "-update", "1", "-vf", scaled, "-q:v", "3"],
+                output, "Couldn't read the final frame of the clip", timeout=60,
+            )
+        except H3Error:
+            return _ffmpeg(
+                ["-i", str(source), "-map", "0:v:0",
+                 "-fps_mode", "passthrough", "-update", "1", "-vf", scaled, "-q:v", "3"],
+                output, "Couldn't read the final frame of the clip", timeout=60,
+            )
     return _ffmpeg(
-        [*seek, "-i", str(source), "-map", "0:v:0", *frames, "-vf", scaled, "-q:v", "3"],
-        output, failure, timeout=60,
+        ["-ss", f"{max(0.0, float(seconds)):.3f}", "-i", str(source), "-map", "0:v:0",
+         "-frames:v", "1", "-vf", scaled, "-q:v", "3"],
+        output, f"No frame at {seconds:.2f} seconds of the clip", timeout=60,
     )

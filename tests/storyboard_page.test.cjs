@@ -1993,3 +1993,139 @@ test("Settings Use my current MiniMax H3 settings defaults Skip resolution on an
   assert.equal(requests.length, 2);
   assert.deepEqual(requests[1].body, {skip_resolution: false});
 });
+
+test("playFullVideo seeks past overlap before play, reuses preloaded standby on Next, and shows seamless preview on join finish", async () => {
+  const find = (root, matches) => matches(root) ? root
+    : root?.children?.map((child) => find(child, matches)).find(Boolean);
+  const findAll = (root, matches, out = []) => {
+    if (!root) return out;
+    if (matches(root)) out.push(root);
+    for (const child of root.children || []) findAll(child, matches, out);
+    return out;
+  };
+  const h = (tag, props = {}, ...children) => {
+    const el = {
+      tag, props: {...props}, ...props, style: {}, dataset: {},
+      className: props.className || "",
+      classList: {
+        _set: new Set((props.className || "").split(/\s+/).filter(Boolean)),
+        add(...cls) { cls.forEach((c) => this._set.add(c)); },
+        remove(...cls) { cls.forEach((c) => this._set.delete(c)); },
+        contains(c) { return this._set.has(c); },
+        toggle(c, on) { if (on) this._set.add(c); else this._set.delete(c); },
+      },
+      isConnected: true,
+      readyState: 0,
+      currentTime: 0,
+      playCalls: [],
+      paused: true,
+      textTracks: {addEventListener() {}},
+      addEventListener() {},
+      pause() { this.paused = true; },
+      load() {},
+      removeAttribute(name) { delete this[name]; delete this.props[name]; },
+      getAttribute(name) { return this[name] ?? this.props[name] ?? null; },
+      setAttribute(name, value) { this[name] = value; this.props[name] = value; },
+      play() { this.paused = false; this.playCalls.push(this.currentTime); return Promise.resolve(); },
+      textContent: children.filter((c) => typeof c === "string").join(""),
+      children: children.flat(Infinity).filter(Boolean),
+      replaceChildren(...nodes) { this.children = nodes.filter(Boolean); },
+      append(...nodes) { this.children.push(...nodes); },
+      querySelector(sel) {
+        if (sel === "track") return find(this, (n) => n?.tag === "track") || null;
+        if (sel === ".full-video-viewport") return find(this, (n) => n?.className?.includes("full-video-viewport")) || null;
+        if (sel === "video") return find(this, (n) => n?.tag === "video") || null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === "video") return findAll(this, (n) => n?.tag === "video");
+        return [];
+      },
+    };
+    return el;
+  };
+  const nodes = {
+    "full-video": h("div", {id: "full-video"}),
+    preview: h("div", {id: "preview"}),
+    "strip-actions": h("div", {id: "strip-actions"}),
+    inspector: h("aside", {id: "inspector"}),
+    editor: h("div", {id: "editor", hidden: false}),
+  };
+  const $ = (id) => nodes[id] || (nodes[id] = h("div", {id}));
+  let llmWatcher = null;
+  const context = pageContext({
+    H3PageCommon: {
+      $, h,
+      visibleArea: () => ({top: 0, bottom: 800}),
+      createToast: () => ({toast() {}}),
+      scoreTone: () => "",
+      scoreLevel: () => "",
+      decisionScoreChips: () => [],
+      llmReviewNodes: () => [],
+      copyToClipboard() {},
+      watchGlobalLlm(fn) { llmWatcher = fn; },
+    },
+    document: {
+      fullscreenEnabled: false,
+      addEventListener() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElementNS: () => h("svg"),
+    },
+    setTimeout() {}, clearTimeout() {},
+    fetch: async () => ({ok: true, json: async () => ({run: {id: "join-1", kind: "join", active: true, revision: 0, status: "Joining…"}})}),
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, playFullVideo, joinPreview, followRun, renderInspector};\n})();"), context);
+  const page = context.page;
+  page.state.boot = {
+    gpu: true, seconds: [5, 15], overlaps: [39], max_takes: 4,
+    boards: [{id: "b1", name: "Demo", generated: true}],
+    subtitle_languages: ["Spanish"], subtitle_models: ["gemma"],
+    global_llm: {summary: "Old LLM"},
+  };
+  page.state.board = {
+    id: "b1", name: "Demo", total: "0:08", done: 2, pending: 0, queue: [],
+    scenes: [
+      {
+        id: "s1", number: 1, title: "Open", seconds: 5, added_seconds: 5, start_seconds: 0, end_seconds: 5,
+        state: "done", issues: [], in_use: "t1", takes: [{id: "t1", number: 1, video: "/v1.mp4", preview_start: 0, missing: false}],
+      },
+      {
+        id: "s2", number: 2, title: "Next", seconds: 5, added_seconds: 3.4, start_seconds: 5, end_seconds: 8.4,
+        state: "done", issues: [], in_use: "t2", takes: [{id: "t2", number: 1, video: "/v2.mp4", preview_start: 1.625, missing: false}],
+      },
+    ],
+    cast: [], versions: [],
+  };
+  page.state.sceneId = "s1";
+
+  await page.playFullVideo();
+  const [v1, v2] = nodes["full-video"].querySelectorAll("video");
+  assert.equal(v1.src, "/v1.mp4");
+  assert.equal(v2.src, "/v2.mp4");
+  assert.equal(v1.playCalls.length, 1);
+
+  // Jump to scene 2 BEFORE standby metadata loads -> must NOT call play() until loadedmetadata + seeked!
+  const nextBtn = find(nodes["full-video"], (n) => n?.tag === "button" && n.textContent === "Next →");
+  assert.ok(nextBtn);
+  nextBtn.onclick();
+  assert.equal(v2.playCalls.length, 0, "must wait for overlap seek before playing");
+  v2.readyState = 4;
+  v2.onloadedmetadata();
+  assert.equal(v2.currentTime, 1.625);
+  assert.equal(v2.playCalls.length, 0, "must wait for seeked event before playing");
+  v2.onseeked();
+  assert.equal(v2.playCalls.length, 1);
+  assert.equal(v2.playCalls[0], 1.625);
+
+  // Trigger "Render seamless preview" while .full-video-viewport is open, then finish the join run:
+  // showJoinedVideo MUST replace the viewport with the rendered preview MP4.
+  await page.joinPreview();
+  page.followRun({
+    id: "join-1", kind: "join", active: false, revision: 1,
+    status: "Done.", message: "Full video ready.", result_url: "/preview.mp4",
+  });
+  const joinedVideo = find(nodes["full-video"], (n) => n?.tag === "video" && n.src === "/preview.mp4");
+  assert.ok(joinedVideo, "seamless preview video should appear even when playlist viewport was open");
+});

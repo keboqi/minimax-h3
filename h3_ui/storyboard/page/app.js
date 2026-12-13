@@ -41,6 +41,7 @@
     autoBurnSubtitles: false, autoTranslateSubtitles: false,
     saveLabel: "All changes saved",
     run: null, seenRevision: null, pollTimer: null, reviewTimer: null, previewKey: null,
+    stripKey: null, topbarKey: null, pendingJoinPreview: false,
     auto: null, autoBoards: null, autoSelected: new Set(), autoTimer: null,
     reviewAdvice: new Map(), reviewBusy: new Map(), reviewError: new Map(),
     reviewModel: stored.get("h3-storyboard-review-model") || "", takeReviewKey: null,
@@ -48,6 +49,31 @@
   };
   const scenes = () => state.board.scenes;
   const scene = () => scenes().find((item) => item.id === state.sceneId) || scenes()[0];
+  const findTake = (takeId, matchSubtitles = undefined) => {
+    for (const item of scenes()) {
+      const found = (item.takes || []).find((take) => take.id === takeId
+        && (matchSubtitles === undefined || take.subtitles === matchSubtitles));
+      if (found) return found;
+    }
+    return null;
+  };
+  const clearPanelState = () => {
+    state.confirmProfile = false;
+    state.confirmClearTakes = false;
+    state.confirmDeleteBoard = false;
+    state.editingCast = null;
+    state.confirmVersionAction = null;
+  };
+  const resetSceneViewState = () => {
+    state.previewTake = null;
+    state.compareTakeId = null;
+    state.pendingSeekTime = null;
+    state.question = null;
+    state.deletingTake = null;
+    state.confirmDeleteScene = false;
+    state.pendingMove = null;
+    state.batchScoreBusy = null;
+  };
   const boardUrl = (path = "") => `${API}/boards/${state.board.id}${path}`;
   const sceneUrl = (path = "") => boardUrl(`/scenes/${state.sceneId}${path}`);
 
@@ -177,10 +203,49 @@
   };
 
   // Rendering -------------------------------------------------------------
+  const computeTopbarKey = () => JSON.stringify([
+    state.board.id,
+    state.board.name,
+    scenes().length,
+    state.board.total,
+    state.board.done,
+    state.saveLabel,
+    state.panel,
+    state.auto?.active ? autoSummary() : "",
+    (state.boot?.boards || []).map((row) => [row.id, row.name, Boolean(row.generated)]),
+  ]);
+
+  const computeStripKey = () => {
+    const lang = subtitleLanguage();
+    return JSON.stringify([
+      state.sceneId,
+      activeGenerate()?.scene_id || "",
+      lang,
+      scenes().map((item) => {
+        const inUse = (item.takes || []).find((take) => take.id === item.in_use) || null;
+        const badge = takeBadgeInfo(item.kind === "media" || !inUse || inUse.missing ? null : inUse);
+        return [
+          item.id, item.number, item.title, item.kind, item.flow, item.seconds,
+          item.added_seconds, item.start_seconds, item.end_seconds, item.state, item.state_label,
+          item.mode, item.thumb, item.cast?.length || 0, item.ref_images?.length || 0,
+          inUse?.id || "", inUse?.missing || false, inUse?.subtitle_source || "",
+          Boolean(inUse?.subtitles && savedTranslation(inUse, lang)),
+          badge.score, badge.pending,
+        ];
+      }),
+    ]);
+  };
+
   const render = ({keepInspector = false} = {}) => {
-    renderTopbar();
+    const nextTopbarKey = keepInspector ? computeTopbarKey() : null;
+    if (!keepInspector || nextTopbarKey !== state.topbarKey) {
+      renderTopbar();
+    }
     renderStage();
-    renderStrip();
+    const nextStripKey = keepInspector ? computeStripKey() : null;
+    if (!keepInspector || nextStripKey !== state.stripKey) {
+      renderStrip();
+    }
     renderStripActions();
     if (!keepInspector) renderInspector();
     else renderInspectorDerived();
@@ -189,11 +254,7 @@
   const closePanel = () => {
     if (!state.panel) return;
     state.panel = null;
-    state.confirmProfile = false;
-    state.confirmClearTakes = false;
-    state.confirmDeleteBoard = false;
-    state.editingCast = null;
-    state.confirmVersionAction = null;
+    clearPanelState();
     renderTopbar();
     renderInspector();
   };
@@ -209,13 +270,10 @@
   };
 
   const renderTopbar = () => {
+    state.topbarKey = computeTopbarKey();
     const panelButton = (name, label) => chip(label, state.panel === name, () => {
       state.panel = state.panel === name ? null : name;
-      state.confirmProfile = false;
-      state.confirmClearTakes = false;
-      state.confirmDeleteBoard = false;
-      state.editingCast = null;
-      state.confirmVersionAction = null;
+      clearPanelState();
       renderTopbar();
       renderInspector();
       if (state.panel === "auto" && state.boot.gpu) loadAuto();
@@ -223,7 +281,7 @@
     });
     const directorButton = chip("Director", state.panel === null, () => {
       state.panel = null;
-      state.confirmProfile = false;
+      clearPanelState();
       renderTopbar();
       renderInspector();
     });
@@ -352,8 +410,7 @@
       if (!track) throw new Error("This take has no subtitles to translate.");
       (take.subtitle_translations ??= {})[language] = track;
       if (state.board?.id === boardId) {
-        const latest = scenes().flatMap((item) => item.takes)
-          .find((item) => item.id === take.id && item.subtitles === take.subtitles);
+        const latest = findTake(take.id, take.subtitles);
         if (latest) (latest.subtitle_translations ??= {})[language] = track;
       }
       return track;
@@ -472,7 +529,8 @@
     if (state.compareTakeId && !compareTake) state.compareTakeId = null;
     const key = compareTake
       ? `compare:${take?.id || ""}:${compareTake.id}`
-      : take ? take.id : `empty:${item.id}:${item.flow ? (item.previous_ending || "") : ""}`;
+      : take ? (take.missing ? `missing:${take.id}:${Boolean(take.omitted)}` : take.id)
+        : `empty:${item.id}:${item.flow ? (item.previous_ending || "") : ""}`;
     const node = $("preview");
     if (key === state.previewKey) {
       if (!compareTake) updatePreviewSubtitles(node.querySelector("video"), take);
@@ -1437,6 +1495,7 @@
   const LINK_CLIP_ICON = "M4 6h16v12H4z M8 6v12 M16 6v12";
 
   const renderStrip = () => {
+    state.stripKey = computeStripKey();
     $("strip-heading").textContent = `Timeline · ${scenes().length} scenes`;
     const ruler = $("filmstrip-ruler");
     if (ruler) {
@@ -1699,6 +1758,7 @@
     const videos = [active, standby];
     const takesByVideo = new Map();
     let index = 0;
+    let playSeq = 0;
     const position = h("span", {className: "small muted", role: "status"});
     const totalTimelineSec = playlistScenes.reduce((sum, s) => sum + Math.max(0.5, Number(s.added_seconds || s.seconds || 0)), 0);
     const prevBtn = button("← Prev", () => jumpToScene(Math.max(0, index - 1)), "btn sm");
@@ -1724,8 +1784,7 @@
     };
     const updateSubtitles = (video) => {
       const take = takesByVideo.get(video);
-      const current = take && scenes().flatMap((item) => item.takes).find((item) => item.id === take.id);
-      const source = current || take;
+      const source = (take && findTake(take.id)) || take;
       const translated = state.showTranslation && savedTranslation(source, subtitleLanguage());
       setSubtitleTrack(video, translated || source?.subtitles || null, state.showSubtitles);
     };
@@ -1735,19 +1794,59 @@
         updateSubtitles(video);
         video.onloadedmetadata = null;
         video.onseeking = null;
+        video.onseeked = null;
         releaseVideo(video);
         return;
       }
       video.onloadedmetadata = () => {
-        if (take.preview_start) video.currentTime = take.preview_start;
+        if (take.preview_start && (video.currentTime || 0) < take.preview_start - 0.01) {
+          video.currentTime = take.preview_start;
+        }
       };
       video.onseeking = () => {
-        if (video.currentTime < take.preview_start - 0.01) video.currentTime = take.preview_start;
+        if (take.preview_start && video.currentTime < take.preview_start - 0.01) {
+          video.currentTime = take.preview_start;
+        }
       };
+      video.onseeked = null;
       video.src = take.video;
       updateSubtitles(video);
     };
+    const startWhenReady = (video, take, seq) => {
+      const triggerPlay = () => {
+        if (seq !== playSeq || video !== active || !video.isConnected) return;
+        video.play().catch(() => {
+          if (seq === playSeq && video === active && video.isConnected && video.error) {
+            position.textContent = `Scene ${index + 1} could not be played.`;
+          }
+        });
+      };
+      const startAt = Number(take?.preview_start || 0);
+      if (!startAt) {
+        triggerPlay();
+        return;
+      }
+      if ((video.readyState || 0) >= 1) {
+        if ((video.currentTime || 0) < startAt - 0.01) {
+          video.onseeked = () => { video.onseeked = null; triggerPlay(); };
+          video.currentTime = startAt;
+        } else {
+          triggerPlay();
+        }
+        return;
+      }
+      video.onloadedmetadata = () => {
+        if (seq !== playSeq || video !== active || !video.isConnected) return;
+        if ((video.currentTime || 0) < startAt - 0.01) {
+          video.onseeked = () => { video.onseeked = null; triggerPlay(); };
+          video.currentTime = startAt;
+        } else {
+          triggerPlay();
+        }
+      };
+    };
     const playScene = () => {
+      const seq = ++playSeq;
       const current = active;
       current.classList.remove("standby");
       current.controls = true;
@@ -1756,11 +1855,7 @@
       standby.controls = false;
       position.textContent = `Scene ${index + 1} of ${playlist.length}`;
       updateTimelineUi();
-      current.play().catch(() => {
-        if (current === active && current.isConnected && current.error) {
-          position.textContent = `Scene ${index + 1} could not be played.`;
-        }
-      });
+      startWhenReady(current, playlist[index], seq);
       loadClip(standby, playlist[index + 1]);
     };
     const jumpToScene = (targetIndex) => {
@@ -1769,8 +1864,14 @@
       const prevVol = active.volume;
       const prevRate = active.playbackRate;
       active.pause();
-      index = targetIndex;
-      loadClip(active, playlist[index]);
+      // Reuse already-preloaded standby video when stepping forward by one scene.
+      if (targetIndex === index + 1 && takesByVideo.get(standby)?.id === playlist[targetIndex]?.id && standby.src) {
+        index = targetIndex;
+        [active, standby] = [standby, active];
+      } else {
+        index = targetIndex;
+        loadClip(active, playlist[index]);
+      }
       active.muted = prevMuted;
       active.volume = prevVol;
       active.playbackRate = prevRate;
@@ -1811,25 +1912,23 @@
     }, "btn sm");
     const hasAnySubs = playlist.some((t) => t.subtitles);
     const hasAnyTrans = playlist.some((t) => savedTranslation(t, subtitleLanguage()));
-    const fullShowSubs = hasAnySubs ? h("label", {className: "check-label small"},
-      h("input", {
-        type: "checkbox",
-        checked: state.showSubtitles,
-        onchange: (event) => syncSubtitleVisibility(event.target.checked),
-      }),
-      "Subtitles") : null;
-    const fullShowTrans = hasAnyTrans ? h("label", {className: "check-label small"},
-      h("input", {
-        type: "checkbox",
-        checked: state.showSubtitles && state.showTranslation,
-        disabled: !state.showSubtitles,
-        onchange: (event) => {
-          state.showTranslation = event.target.checked;
-          renderPreview();
-          if (state.panel === "subtitles") renderInspector();
-        },
-      }),
-      subtitleLanguage()) : null;
+    const fullShowSubsInput = hasAnySubs ? h("input", {
+      type: "checkbox",
+      checked: state.showSubtitles,
+      onchange: (event) => syncSubtitleVisibility(event.target.checked),
+    }) : null;
+    const fullShowSubs = fullShowSubsInput ? h("label", {className: "check-label small"}, fullShowSubsInput, "Subtitles") : null;
+    const fullShowTransInput = hasAnyTrans ? h("input", {
+      type: "checkbox",
+      checked: state.showSubtitles && state.showTranslation,
+      disabled: !state.showSubtitles,
+      onchange: (event) => {
+        state.showTranslation = event.target.checked;
+        renderPreview();
+        if (state.panel === "subtitles") renderInspector();
+      },
+    }) : null;
+    const fullShowTrans = fullShowTransInput ? h("label", {className: "check-label small"}, fullShowTransInput, subtitleLanguage()) : null;
     const panel = h("div", {className: "full-video-panel", onfullscreenchange: () => {
       const expanded = document.fullscreenElement === panel;
       fullscreen.textContent = expanded ? "Exit fullscreen" : "Fullscreen";
@@ -1849,13 +1948,36 @@
         nextBtn,
         clockNode));
     $("full-video").replaceChildren(panel);
-    refreshFullSubtitles = () => videos.forEach(updateSubtitles);
+    refreshFullSubtitles = () => {
+      if (fullShowSubsInput) fullShowSubsInput.checked = state.showSubtitles;
+      if (fullShowTransInput) {
+        fullShowTransInput.checked = state.showSubtitles && state.showTranslation;
+        fullShowTransInput.disabled = !state.showSubtitles;
+      }
+      videos.forEach(updateSubtitles);
+    };
     loadClip(active, playlist[0]);
     playScene();
   };
 
   const showJoinedVideo = (run) => {
     closeFullVideo();
+    const video = h("video", {
+      src: run.result_url,
+      controls: true,
+      preload: "metadata",
+      "aria-label": "Full video",
+      onplay: () => $("preview").querySelector("video")?.pause(),
+    });
+    if (run.subtitles_url) {
+      setSubtitleTrack(video, run.subtitles_url, state.showSubtitles);
+      video.textTracks.addEventListener("change", () => {
+        if (!video.isConnected) return;
+        const track = video.querySelector("track");
+        if (track) syncSubtitleVisibility(track.track.mode === "showing");
+      });
+      refreshFullSubtitles = () => setSubtitleTrack(video, run.subtitles_url, state.showSubtitles);
+    }
     $("full-video").replaceChildren(h("div", {className: "full-video-panel"},
       h("div", {className: "full-video-head"},
         h("strong", {className: "small"}, "Full storyboard video"),
@@ -1865,8 +1987,7 @@
           download: `${state.board.name || "storyboard"}.vtt`}, "Download subtitles"),
         h("a", {className: "btn sm", href: run.result_url, download: `${state.board.name || "storyboard"}.mp4`}, "Download"),
         button("Close", closeFullVideo, "btn sm")),
-      h("video", {src: run.result_url, controls: true, preload: "metadata", "aria-label": "Full video"},
-        subtitleTrack(run.subtitles_url))));
+      video));
   };
 
   // Moving between scenes -------------------------------------------------
@@ -1874,20 +1995,9 @@
     if (sceneId === state.sceneId && !state.panel) return;
     flush();
     state.sceneId = sceneId;
-    state.previewTake = null;
-    state.compareTakeId = null;
-    state.pendingSeekTime = null;
-    state.question = null;
-    state.deletingTake = null;
-    state.confirmDeleteScene = false;
-    state.pendingMove = null;
-    state.batchScoreBusy = null;
+    resetSceneViewState();
     state.panel = null;
-    state.confirmProfile = false;
-    state.confirmClearTakes = false;
-    state.confirmDeleteBoard = false;
-    state.editingCast = null;
-    state.confirmVersionAction = null;
+    clearPanelState();
     const actions = $("scene-actions");
     if (actions) actions.open = false;
     stored.set("h3-storyboard-scene", sceneId);
@@ -2116,7 +2226,7 @@
 
   const timingMeterSummary = (item) => {
     const activeTake = item.takes.find((take) => take.id === item.in_use);
-    const imported = activeTake?.duration != null && ["upload", "library", "h3_edit"].includes(activeTake.source);
+    const imported = activeTake?.duration != null && isImportedTake(activeTake);
     const overlapFrames = item.flow ? (imported ? activeTake.prefix_frames : item.overlap) : 0;
     const overlapSec = overlapFrames / 24;
     const duration = imported ? activeTake.duration : item.seconds;
@@ -2645,7 +2755,7 @@
       });
       dialog.addEventListener("close", () => {
         const vid = dialog.querySelector("video");
-        if (vid) { vid.pause(); vid.removeAttribute("src"); vid.load(); }
+        if (vid) releaseVideo(vid);
         dialog.replaceChildren();
       });
     }
@@ -3035,7 +3145,10 @@
       include_outdated: state.includeOutdated,
       export: false,
     }), "Rendering seamless preview…");
-    if (data) followRun(data.run, {started: true});
+    if (data) {
+      state.pendingJoinPreview = true;
+      followRun(data.run, {started: true});
+    }
     renderStripActions();
   };
   const exportToMedia = async () => {
@@ -3197,7 +3310,11 @@
     stored.set(ANNOUNCED_KEY, JSON.stringify([...announced].slice(-50)));
     if (run.error) toast(run.error, true);
     else if (run.message || run.status) toast(run.message || run.status);
-    if (run.result_url && !$("full-video").querySelector(".full-video-viewport")) showJoinedVideo(run);
+    const requestedPreview = state.pendingJoinPreview && run.kind === "join";
+    if (run.kind === "join") state.pendingJoinPreview = false;
+    if (run.result_url && (requestedPreview || !$("full-video").querySelector(".full-video-viewport"))) {
+      showJoinedVideo(run);
+    }
   };
   const poll = async () => {
     state.pollTimer = null;
@@ -3392,22 +3509,14 @@
     state.run = null;
     state.board = data;
     state.previewKey = null;
-    state.previewTake = null;
-    state.compareTakeId = null;
-    state.pendingSeekTime = null;
-    state.question = null;
-    state.deletingTake = null;
-    state.confirmDeleteScene = false;
-    state.pendingMove = null;
+    state.stripKey = null;
+    state.topbarKey = null;
+    state.pendingJoinPreview = false;
+    resetSceneViewState();
     state.storage = null;
-    state.batchScoreBusy = null;
     // Auto render follows the queue from board to board, so its panel stays open.
     state.panel = state.panel === "auto" ? "auto" : null;
-    state.confirmProfile = false;
-    state.confirmClearTakes = false;
-    state.confirmDeleteBoard = false;
-    state.editingCast = null;
-    state.confirmVersionAction = null;
+    clearPanelState();
     stored.set("h3-storyboard-board", data.id);
     const saved = preferredScene || stored.get("h3-storyboard-scene");
     state.sceneId = data.scenes.some((item) => item.id === saved) ? saved : data.scenes[0].id;
@@ -3479,8 +3588,8 @@
     try {
       state.boot = await request("GET", `${API}/boot`);
       watchGlobalLlm?.((llm) => {
-        if (state.boot) state.boot.llm = llm;
-        if (state.panel === "settings" || state.panel === "subtitles") renderPanel();
+        if (state.boot) state.boot.global_llm = llm;
+        if (state.panel === "settings" || state.panel === "subtitles") renderInspector();
       });
       $("gpu-note").hidden = state.boot.gpu;
       state.auto = state.boot.auto ?? null;
