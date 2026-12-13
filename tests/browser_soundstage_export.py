@@ -71,6 +71,11 @@ def main():
                 if (error.name !== "AbortError") throw error;
               }
               gpuFrames = holds = 0;
+              const dialogue = {...options.video, subtitle_style: "vn",
+                stills: {orientation: "portrait", shots: [{...shots[0], effects: [], end: 2}]}};
+              await renderMP4({...options, video: dialogue, signal: new AbortController().signal});
+              if (gpuFrames !== 2 || !holds) throw Error("Expected held dialogue and a clean frame after the caption");
+              gpuFrames = holds = 0;
               const start = performance.now();
               const blob = await renderMP4({...options, signal: new AbortController().signal});
               if (gpuFrames < 36 || !holds) throw Error("Missing WebGPU frames or cached holds");

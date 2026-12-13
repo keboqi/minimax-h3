@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import {
   buildSpeakerAvatarMap,
   computeStageCast,
+  createDialogueStage,
+  dialogueRoster,
   normalizeDialogueStyle,
   sampleSpeakerLip,
 } from "../h3_ui/soundstage/page/dialogue_stage.js";
@@ -23,6 +25,57 @@ const LINES = [
   { speaker: "Narrator", start: 7.0, end: 9.0, text: "The rain grew heavier." },
   { speaker: "Kenji", start: 9.5, end: 12.0, text: "We should move inside." },
 ];
+
+test("dialogue shares a scene until a speech, caption hold or conversation boundary", () => {
+  const lines = [LINES[4], LINES[0]];
+  const {avatarMap, ids} = dialogueRoster(lines, SPEAKERS);
+  assert.deepEqual(ids, new Set(["host-kenji", "host-rin"]));
+  const at = time => computeStageCast(lines, avatarMap, time, "vn");
+  const first = at(0);
+  assert.equal(first.cast[0].name, "Mia");
+  assert.equal(at(2), first);
+  assert.equal(at(2.5).activeLines.length, 0);
+  assert.equal(at(3).primaryLine.index, 1);
+  assert.equal(at(3.1).primaryLine, null);
+  assert.equal(at(20.5).cast.length, 2);
+  assert.deepEqual(at(20.51).cast.map(c => c.name), ["Kenji"]);
+  assert.equal(at(1).primaryLine.index, 1);
+});
+
+test("dialogue subtitles still appear without assigned avatars", () => {
+  const scene = computeStageCast(LINES, new Map(), 4.8, "cinema");
+  assert.deepEqual(scene.cast, []);
+  assert.deepEqual(scene.activeLines.map(entry => entry.index), [1, 2]);
+});
+
+test("only paused hosts own an animation loop and switching away cancels it", () => {
+  const queued = new Map();
+  let id = 0;
+  globalThis.requestAnimationFrame = fn => { queued.set(++id, fn); return id; };
+  globalThis.cancelAnimationFrame = key => queued.delete(key);
+  const h = () => ({
+    dataset: {}, classList: {toggle() {}}, querySelectorAll: () => [],
+    append(child) { child.parentElement = this; }, replaceChildren() {}, remove() {},
+  });
+  const stage = createDialogueStage({h, wordNodes: line => [line.text], loadHost: async () => ({})});
+  const args = {stageEl: h(), style: "vn", subtitles: true, lines: LINES, speakers: SPEAKERS, time: 1};
+  try {
+    stage.sync({...args, playing: true});
+    assert.equal(queued.size, 0);
+    stage.sync({...args, playing: false});
+    stage.sync({...args, playing: false});
+    assert.equal(queued.size, 1);
+    stage.sync({...args, playing: true});
+    assert.equal(queued.size, 0);
+    stage.sync({...args, playing: false});
+    stage.sync({...args, style: "classic"});
+    assert.equal(queued.size, 0);
+  } finally {
+    stage.destroy();
+    delete globalThis.requestAnimationFrame;
+    delete globalThis.cancelAnimationFrame;
+  }
+});
 
 test("normalizeDialogueStyle falls back to classic for unknown values", () => {
   assert.equal(normalizeDialogueStyle("vn"), "vn");

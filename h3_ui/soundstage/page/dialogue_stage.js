@@ -2,6 +2,7 @@
 // Supports 4 styles: classic, vn (Visual Novel), rpg (RPG Portrait Box), cinema (Cinematic Letterbox).
 
 import {createHostLoader} from "./host_loader.js";
+import {activeSpeech, highlightWords, recentSpeech} from "./stage.js";
 
 const NARRATOR_RE = /^(narrator|旁白|storyteller|story teller)$/i;
 const CONVERSATION_WINDOW_SEC = 18;
@@ -46,28 +47,42 @@ export function buildSpeakerAvatarMap(speakers) {
   return map;
 }
 
+export function dialogueRoster(lines, speakers) {
+  const avatarMap = buildSpeakerAvatarMap(speakers);
+  const ids = new Set();
+  for (const line of lines) {
+    const speaker = avatarMap.get(String(line.speaker || "").trim().toLowerCase());
+    if (speaker) ids.add(speaker.avatarId);
+  }
+  return {lines, speakers, avatarMap, ids};
+}
+
+const scenes = new WeakMap();
+
 /**
  * Determine which characters are on stage at `time` and which side/slot each occupies.
  * Keeps conversing characters in stable left/right slots instead of jumping every line.
  */
 export function computeStageCast(lines, avatarMap, time, style, { portrait = false } = {}) {
-  if (!lines?.length || !avatarMap?.size || style === "classic") {
+  if (!lines?.length || !avatarMap || style === "classic") {
     return { cast: [], activeLines: [], primaryLine: null };
   }
+  const selection = activeSpeech(lines, time);
+  const cached = scenes.get(avatarMap);
+  if (cached && cached.selection === selection && cached.style === style && cached.portrait === portrait &&
+      time >= cached.from && time < cached.holdEnd && time - CONVERSATION_WINDOW_SEC <= cached.oldestEnd) {
+    return cached.scene;
+  }
   const activeLines = [];
-  let lastStartedIdx = -1;
-  for (let i = 0; i < lines.length; i++) {
-    const ln = lines[i];
-    if (ln.start <= time + 0.05) {
-      lastStartedIdx = i;
-      if (ln.end > time) activeLines.push({ index: i, line: ln });
-    }
+  for (const index of selection.lit) {
+    if (lines[index].end > time) activeLines.push({index, line: lines[index]});
   }
-  // Brief hold (0.6s) after line ends so dialogue doesn't flicker between sentences.
-  let primaryLine = activeLines.length ? activeLines[activeLines.length - 1] : null;
-  if (!primaryLine && lastStartedIdx >= 0 && lines[lastStartedIdx].end + 0.6 > time) {
-    primaryLine = { index: lastStartedIdx, line: lines[lastStartedIdx] };
-  }
+  // During gaps the timeline stays lit, but the dialogue box only holds for 0.6s.
+  const index = selection.active;
+  const held = !activeLines.length && index >= 0 && lines[index].end + 0.6 > time;
+  const holdEnd = held ? lines[index].end + 0.6 : Infinity;
+  const primaryLine = activeLines.at(-1) ?? (held ? {index, line: lines[index]} : null);
+  let oldestEnd = Infinity;
 
   const speakingSet = new Set(activeLines.map(({ line }) => String(line.speaker || "").trim().toLowerCase()));
   const maxSlots = (style === "vn" && !portrait) ? 3 : 2;
@@ -76,19 +91,13 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
   // preserving their first-seen order in the window for stable left/right placement.
   const recentOrder = [];
   const lastSpokenAt = new Map();
-  const windowStart = Math.max(0, time - CONVERSATION_WINDOW_SEC);
-  for (let i = 0; i < lines.length; i++) {
+  for (const i of recentSpeech(lines, time, CONVERSATION_WINDOW_SEC)) {
     const ln = lines[i];
-    if (ln.start > time + 0.05) break;
-    if (ln.end < windowStart) continue;
     const key = String(ln.speaker || "").trim().toLowerCase();
     if (!avatarMap.has(key)) continue;
+    oldestEnd = Math.min(oldestEnd, ln.end);
     if (!lastSpokenAt.has(key)) recentOrder.push(key);
     lastSpokenAt.set(key, ln.end);
-  }
-
-  if (!recentOrder.length) {
-    return { cast: [], activeLines, primaryLine };
   }
 
   // Pick up to maxSlots speakers: always include anyone currently speaking, then most-recently-spoken.
@@ -138,7 +147,9 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
     };
   });
 
-  return { cast, activeLines, primaryLine };
+  const scene = {cast, activeLines, primaryLine};
+  scenes.set(avatarMap, {selection, style, portrait, from: time, holdEnd, oldestEnd, scene});
+  return scene;
 }
 
 /** Sample lip-sync `(mouthOpen, vowel)` for a speaker at `time` from 30Hz tracks or word/syllable fallback. */
@@ -196,8 +207,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
   let rafId = 0;
   let lastPerf = 0;
   let idleClock = 0;
-  let lastDrawAt = 0;
-  let stateRef = null;         // { style, time, playing, lines, speakers, portrait, subtitles }
+  let stateRef = null;
   let lastBoxSig = "";
 
   function ensureElements(stageEl) {
@@ -205,6 +215,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
     if (rootEl && rootEl.parentElement === stageEl) return true;
     rootEl?.remove();
     rigs.clear();
+    stateRef = null;
     lastBoxSig = "";
 
     const topBar = h("div", { class: "gd-letterbox-top", "aria-hidden": "true" });
@@ -268,7 +279,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
       rigs.set(entry.key, rec);
       charsEl?.append(slotEl);
     }
-    rec.nameplate.textContent = entry.name;
+    if (rec.nameplate.textContent !== entry.name) rec.nameplate.textContent = entry.name;
     // Right-side characters naturally face left toward left-side speakers unless flipped.
     const autoFlip = entry.slot === "right" ? !entry.flipX : Boolean(entry.flipX);
     rec.renderer.flipX = autoFlip;
@@ -323,16 +334,12 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
         );
       }
     }
-    for (const word of boxEl.querySelectorAll(".word")) {
-      const start = Number(word.dataset.start), end = Number(word.dataset.end);
-      word.classList.toggle("spoken", start <= time);
-      word.classList.toggle("current", start <= time && time < end + 0.08);
-    }
+    highlightWords(boxEl, time);
   }
 
   function stepFrame(dt, nowPlaying) {
     if (!stateRef || !rootEl || rootEl.hidden) return;
-    const { style, time, avatarMap, cast, activeLines, primaryLine } = stateRef;
+    const {time, scene: {cast, activeLines}} = stateRef;
 
     // Check if anyone else is speaking (for listening reactions).
     const anySpeaking = activeLines.length > 0;
@@ -344,7 +351,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
       if (!rec) continue;
       rec.slotEl.hidden = false;
       rec.slotEl.classList.remove("is-leaving");
-      rec.slotEl.dataset.slot = entry.slot;
+      if (rec.slotEl.dataset.slot !== entry.slot) rec.slotEl.dataset.slot = entry.slot;
       rec.slotEl.classList.toggle("is-speaking", entry.speaking);
       rec.slotEl.classList.toggle("is-dimmed", !entry.highlighted);
 
@@ -367,27 +374,21 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
       rec.rig.step(dt, nowPlaying ? time : idleClock, selfIn, partnerIn);
       rec.renderer.render(rec.rig, { speakingGlow: entry.speaking ? rec.rig.speechEnergy : 0 });
     }
-
-    renderDialogueBox(style, activeLines, primaryLine, time, avatarMap);
-    rootEl.classList.toggle("has-left-char", cast.some((c) => c.slot === "left"));
-    rootEl.classList.toggle("has-right-char", cast.some((c) => c.slot === "right"));
-
   }
 
   function updateCast(style, time, lines, speakers, portrait, playing) {
     const newRoster = roster?.lines !== lines || roster?.speakers !== speakers;
     if (newRoster) {
-      const avatarMap = buildSpeakerAvatarMap(speakers);
-      const ids = new Set();
-      for (const line of lines) {
-        const speaker = avatarMap.get(String(line.speaker || "").trim().toLowerCase());
-        if (speaker) ids.add(speaker.avatarId);
-      }
-      roster = { lines, speakers, avatarMap, ids };
+      roster = dialogueRoster(lines, speakers);
+      lastBoxSig = "";
     }
     const { avatarMap, ids } = roster;
     const scene = computeStageCast(lines, avatarMap, time, style, { portrait });
-    stateRef = { style, time, playing, avatarMap, ...scene };
+    const unchanged = stateRef?.scene === scene;
+    stateRef = {time, playing, avatarMap, scene};
+    if (unchanged && !status) return;
+    rootEl.classList.toggle("has-left-char", scene.cast.some(c => c.slot === "left"));
+    rootEl.classList.toggle("has-right-char", scene.cast.some(c => c.slot === "right"));
     const onStage = scene.cast.map(entry => entry.avatarId);
     const key = onStage.join("|");
     if (newRoster || stageKey !== key) {
@@ -410,55 +411,61 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
     }
   }
 
-  function ensureLoop() {
-    if (rafId) return;
-    lastPerf = performance.now();
-    const tick = (now) => {
-      rafId = requestAnimationFrame(tick);
-      if (!rootEl || rootEl.hidden || !rootEl.offsetParent) return;
-      const playing = Boolean(stateRef?.playing);
-      const minMs = playing ? 32 : 66;
-      if (now - lastDrawAt < minMs) return;
-      lastDrawAt = now;
-      const dt = Math.max(0.001, Math.min(0.1, (now - lastPerf) / 1000));
+  function stopIdle() {
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = 0;
+  }
+
+  // Playback follows the media clock in workspace.sync. Only paused hosts
+  // need their own animation callback for breathing and blinking.
+  function idle(now) {
+    rafId = 0;
+    if (!rootEl?.isConnected || rootEl.hidden || stateRef?.playing) return;
+    if (now - lastPerf >= 66) {
+      const dt = Math.min(0.1, (now - lastPerf) / 1000);
       lastPerf = now;
       idleClock += dt;
-      stepFrame(dt, playing);
-    };
-    rafId = requestAnimationFrame(tick);
+      stepFrame(dt, false);
+    }
+    rafId = requestAnimationFrame(idle);
   }
 
   function sync({ stageEl, style, subtitles, time, playing, lines, speakers, portrait, projectName, mixVersion }) {
     const normStyle = normalizeDialogueStyle(style);
     const active = Boolean(subtitles && normStyle !== "classic" && stageEl && lines?.length);
     if (!active) {
+      stopIdle();
+      stateRef = null;
       if (rootEl) rootEl.hidden = true;
       status = null;
       return false;
     }
     ensureElements(stageEl);
     rootEl.hidden = false;
-    rootEl.dataset.style = normStyle;
+    if (rootEl.dataset.style !== normStyle) rootEl.dataset.style = normStyle;
     rootEl.classList.toggle("is-portrait", Boolean(portrait));
     updateCast(normStyle, time, lines, speakers, portrait, playing);
     if (roster.ids.size > 0) {
       ensureTracks(projectName, mixVersion);
     }
-    ensureLoop();
-    stepFrame(0.016, playing);
+    const now = performance.now();
+    const dt = lastPerf ? Math.max(0.001, Math.min(0.1, (now - lastPerf) / 1000)) : 0.016;
+    lastPerf = now;
+    stepFrame(dt, playing);
+    renderDialogueBox(normStyle, stateRef.scene.activeLines, stateRef.scene.primaryLine, time, stateRef.avatarMap);
+    if (playing || !stateRef.scene.cast.length) stopIdle();
+    else if (!rafId) rafId = requestAnimationFrame(idle);
     return true;
   }
 
   function destroy() {
-    if (rafId) {
-      cancelAnimationFrame(rafId);
-      rafId = 0;
-    }
+    stopIdle();
     rootEl?.remove();
     rootEl = null;
     charsEl = null;
     boxEl = null;
     rigs.clear();
+    stateRef = null;
     roster = null;
     loader.clear();
   }

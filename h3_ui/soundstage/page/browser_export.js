@@ -2,7 +2,7 @@ import {exportConfig} from "./export_settings.js";
 import {fetchMix} from "./mix_audio.js";
 import {Muxer, ArrayBufferTarget} from "./mp4-muxer.js";
 import {activeSpeech, stageLayers, stageTimeline, stageFrame, showStageStills, paintStage} from "./stage.js";
-import {buildSpeakerAvatarMap, computeStageCast, normalizeDialogueStyle, sampleSpeakerLip} from "./dialogue_stage.js";
+import {dialogueRoster, computeStageCast, normalizeDialogueStyle, sampleSpeakerLip} from "./dialogue_stage.js";
 import {createCaptionPass, createStillPass} from "./export_gpu.js";
 import {requireExportGPU} from "./effects_webgpu.js";
 import {needsStageEffects, clearEffectPreview, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
@@ -74,14 +74,13 @@ function layoutCaption(host, caption, line) {
   };
 }
 
-function createDialogueExportRenderer({video, result, speakers, tracks, puppets, width, height, fps}) {
+function createDialogueExportRenderer({video, tracks, puppets, width, height, fps}) {
   const style = normalizeDialogueStyle(video.subtitle_style);
   const portrait = height > width;
   const scale = (video.subtitle_size || 100) / 100;
   const avatarScale = (video.avatar_size ?? 100) / 100;
   const boxScale = Math.max(0.75, Math.min(1.35, 0.5 + 0.5 * avatarScale));
   const boxAlpha = Math.max(0, Math.min(1, (video.dialogue_opacity ?? 88) / 100));
-  const avatarMap = buildSpeakerAvatarMap(speakers || []);
   const rigs = new Map();
   const Avatar = globalThis.H3PodcastAvatar;
   const dt = 1 / Math.max(1, fps || 30);
@@ -113,19 +112,26 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
     return rec;
   }
 
-  function wrapLines(ctx, text, maxW) {
+  // Font and output size are fixed for the job. Side portraits can change the available width.
+  const wrapped = new WeakMap();
+  function wrapLines(ctx, line, maxW) {
+    const cached = wrapped.get(line);
+    if (cached?.maxW === maxW) return cached.rows;
+    const text = line.text || "";
     const out = [];
     let cur = "";
     for (const ch of text) {
       const next = cur + ch;
       if (ctx.measureText(next).width > maxW && cur) {
         out.push(cur);
+        if (out.length === 3) break;
         cur = ch === " " ? "" : ch;
       } else {
         cur = next;
       }
     }
-    if (cur) out.push(cur);
+    if (cur && out.length < 3) out.push(cur);
+    wrapped.set(line, {maxW, rows: out});
     return out;
   }
 
@@ -193,8 +199,7 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
     }
   }
 
-  return function draw(ctx, time) {
-    const {cast, activeLines, primaryLine} = computeStageCast(result.lines, avatarMap, time, style, {portrait});
+  return function draw(ctx, time, {cast, activeLines, primaryLine}) {
     const linesToShow = activeLines.length ? activeLines : (primaryLine ? [primaryLine] : []);
     if (!cast.length && !linesToShow.length) return false;
 
@@ -277,7 +282,7 @@ function createDialogueExportRenderer({video, result, speakers, tracks, puppets,
         ctx.fillStyle = "#ffffff";
         const bodyX = style === "cinema" ? textX + fontPx * 1.3 : textX;
         const bodyW = Math.max(60, textMaxW - (bodyX - textX));
-        for (const row of wrapLines(ctx, line.text || "", bodyW).slice(0, 3)) {
+        for (const row of wrapLines(ctx, line, bodyW)) {
           ctx.fillText(row, bodyX, cursorY, bodyW);
           cursorY += fontPx * 1.38;
         }
@@ -323,7 +328,7 @@ function waitForCapacity(encoder, signal) {
   });
 }
 
-function createRenderer({video, result, speakers, tracks, puppets, enabled, interaction, signal, fps}, width, height, gpu) {
+function createRenderer({video, result, avatarMap, tracks, puppets, enabled, interaction, signal, fps}, width, height, gpu) {
   const timeline = stageTimeline(video.stills.shots, result.sounds);
   const layers = {...stageLayers(), exportSize: {width, height}};
   const host = document.createElement("div");
@@ -338,18 +343,26 @@ function createRenderer({video, result, speakers, tracks, puppets, enabled, inte
   const dialogueStyle = normalizeDialogueStyle(video.subtitle_style);
   const useGameDialogue = Boolean(video.subtitles && dialogueStyle !== "classic");
   const drawGameDialogue = useGameDialogue
-    ? createDialogueExportRenderer({video, result, speakers, tracks, puppets, width, height, fps})
+    ? createDialogueExportRenderer({video, tracks, puppets, width, height, fps})
     : null;
-  let previous, lastLine, drawCaption, nextWordChange = Infinity;
+  let previous, lastScene, lastLine, drawCaption, nextWordChange = Infinity;
   async function render(time, timing) {
     gpu.check();
     const frame = stageFrame(timeline, time);
     const {shot, background, fading, index} = frame;
-    const line = video.subtitles ? result.lines[activeSpeech(result.lines, time).active] : null;
+    const scene = useGameDialogue
+      ? computeStageCast(result.lines, avatarMap, time, dialogueStyle, {portrait: height > width})
+      : null;
+    const animated = scene?.cast.some(entry => puppets.has(entry.avatarId));
+    const line = video.subtitles && !useGameDialogue ? result.lines[activeSpeech(result.lines, time).active] : null;
     const visible = line && line.end + 0.6 > time ? line : null;
-    const cacheable = !useGameDialogue && !fading && !shot.depth_url && (!enabled || (!shot.effects?.length && !shot.effect_layers?.length));
+    const cacheable = !animated && !fading && !shot.depth_url && (!enabled || (!shot.effects?.length && !shot.effect_layers?.length));
     const held = cacheable && previous?.shot === shot && !previous.fading;
-    const changed = useGameDialogue || visible !== lastLine || time >= nextWordChange;
+    // A lone subtitle without hosts looks identical during its post-speech hold.
+    const dialogueKey = scene && !scene.cast.length && scene.activeLines.length <= 1
+      ? scene.primaryLine?.line : scene;
+    const changed = useGameDialogue ? animated || dialogueKey !== lastScene : visible !== lastLine || time >= nextWordChange;
+    lastScene = dialogueKey;
     // A WebGPU swap texture expires on presentation. Retain a VideoFrame for
     // holds so yielding to the encoder cannot turn repeated frames black.
     if (held && !changed && cachedFrame) return new VideoFrame(cachedFrame, timing);
@@ -374,7 +387,8 @@ function createRenderer({video, result, speakers, tracks, puppets, enabled, inte
       await abortable(Promise.all(assets), signal);
     }
     previous = frame;
-    if ((useGameDialogue || visible) && !captions) captions = await createCaptionPass(gpu, width, height);
+    const showDialogue = scene && (scene.cast.length || scene.primaryLine);
+    if ((showDialogue || visible) && !captions) captions = await createCaptionPass(gpu, width, height);
     signal.throwIfAborted();
     let backend;
     paintStage(layers, frame, enabled, value => { backend = value; }, enabled ? interaction : null);
@@ -389,7 +403,7 @@ function createRenderer({video, result, speakers, tracks, puppets, enabled, inte
       throw new Error("WebGPU export surface unavailable.");
     }
     if (useGameDialogue) {
-      captions.draw(surface, ctx => drawGameDialogue(ctx, time));
+      if (showDialogue) captions.draw(surface, changed ? ctx => drawGameDialogue(ctx, time, scene) : null);
     } else {
       if (visible !== lastLine) {
         lastLine = visible;
@@ -439,6 +453,33 @@ export async function renderMP4(options) {
     if (!(await AudioEncoder.isConfigSupported(aac)).supported) throw new Error("AAC encoding unavailable.");
   }
   signal.throwIfAborted();
+  const dialogueStyle = normalizeDialogueStyle(video.subtitle_style);
+  let tracks = null, avatarMap;
+  const puppets = new Map();
+  if (video.subtitles && dialogueStyle !== "classic") {
+    const roster = dialogueRoster(options.result.lines, options.speakers);
+    avatarMap = roster.avatarMap;
+    const uniqueIds = roster.ids;
+    const loaders = [];
+    if (globalThis.H3PodcastAvatar && uniqueIds.size) {
+      const useSmall = width < 1920;
+      for (const id of uniqueIds) {
+        loaders.push(globalThis.H3PodcastAvatar.loadPuppet(id, "/soundstage/api", useSmall).then(async p => {
+          if (!p) return;
+          await p.ensureExpressions?.();
+          puppets.set(id, p);
+        }).catch(() => {}));
+      }
+    }
+    if (options.projectName && uniqueIds.size) {
+      const qs = options.mixVersion ? `&v=${encodeURIComponent(options.mixVersion)}` : "";
+      loaders.push(fetch(`/soundstage/api/avatar-tracks?name=${encodeURIComponent(options.projectName)}${qs}`, {signal})
+        .then(r => r.ok ? r.json() : null).then(d => { tracks = d; }).catch(() => {}));
+    }
+    if (loaders.length) await abortable(Promise.all(loaders), signal);
+  }
+
+  signal.throwIfAborted();
   const target = new ArrayBufferTarget();
   const mux = new Muxer({target, fastStart: "in-memory", firstTimestampBehavior: "offset",
     video: {codec: "avc", width, height, frameRate: fps},
@@ -451,39 +492,15 @@ export async function renderMP4(options) {
   const picture = new VideoEncoder({output: output(mux.addVideoChunk), error});
   const sound = new AudioEncoder({output: output(mux.addAudioChunk), error});
 
-  const dialogueStyle = normalizeDialogueStyle(video.subtitle_style);
-  let tracks = null;
-  const puppets = new Map();
-  if (video.subtitles && dialogueStyle !== "classic") {
-    const avatarMap = buildSpeakerAvatarMap(options.speakers || []);
-    const uniqueIds = [...new Set([...avatarMap.values()].map(v => v.avatarId))];
-    const loaders = [];
-    if (globalThis.H3PodcastAvatar && uniqueIds.length) {
-      const useSmall = width < 1920;
-      for (const id of uniqueIds) {
-        loaders.push(globalThis.H3PodcastAvatar.loadPuppet(id, "/soundstage/api", useSmall).then(async p => {
-          if (!p) return;
-          await p.ensureExpressions?.();
-          puppets.set(id, p);
-        }).catch(() => {}));
-      }
-    }
-    if (options.projectName && uniqueIds.length) {
-      const qs = options.mixVersion ? `&v=${encodeURIComponent(options.mixVersion)}` : "";
-      loaders.push(fetch(`/soundstage/api/avatar-tracks?name=${encodeURIComponent(options.projectName)}${qs}`)
-        .then(r => r.ok ? r.json() : null).then(d => { tracks = d; }).catch(() => {}));
-    }
-    if (loaders.length) await abortable(Promise.all(loaders), signal);
-  }
-
   let renderer;
   try {
     picture.configure(config);
     sound.configure(aac);
-    renderer = createRenderer({...options, tracks, puppets, fps}, width, height, gpu);
+    renderer = createRenderer({...options, avatarMap, tracks, puppets, fps}, width, height, gpu);
     const count = Math.ceil(audio.length * fps / SAMPLE_RATE);
     const pcm = new Float32Array(1024 * channels);
-    let offset = 0, lastYield = performance.now();
+    const planes = Array.from({length: channels}, (_, c) => pcm.subarray(c * 1024, (c + 1) * 1024));
+    let lastProgress = -1, offset = 0, lastYield = performance.now();
     // Both tracks advance on the mix's sample clock. Limit queued surfaces and
     // yield to input without waiting for playback, display refresh or timers per frame.
     for (let i = 0; i < count; i++) {
@@ -491,9 +508,12 @@ export async function renderMP4(options) {
       if (failure) throw failure;
       while (offset < Math.min(audio.length, (i + 1) * SAMPLE_RATE / fps)) {
         const n = Math.min(1024, audio.length - offset);
-        for (let c = 0; c < channels; c++) audio.copyFromChannel(pcm.subarray(c * n, (c + 1) * n), c, offset);
+        // Only the final partial packet needs a different planar stride.
+        for (let c = 0; c < channels; c++) {
+          audio.copyFromChannel(n === 1024 ? planes[c] : pcm.subarray(c * n, (c + 1) * n), c, offset);
+        }
         const data = new AudioData({format: "f32-planar", sampleRate: SAMPLE_RATE, numberOfChannels: channels,
-          numberOfFrames: n, timestamp: Math.round(offset * 1e6 / SAMPLE_RATE), data: pcm.subarray(0, n * channels)});
+          numberOfFrames: n, timestamp: Math.round(offset * 1e6 / SAMPLE_RATE), data: n === 1024 ? pcm : pcm.subarray(0, n * channels)});
         try { sound.encode(data); } finally { data.close(); }
         offset += n;
       }
@@ -505,7 +525,9 @@ export async function renderMP4(options) {
         await new Promise(resolve => setTimeout(resolve, 0));
         lastYield = performance.now();
       }
-      onProgress?.(Math.floor((i + 1) * 100 / count));
+      const progress = Math.floor((i + 1) * 100 / count);
+      if (progress !== lastProgress) onProgress?.(progress);
+      lastProgress = progress;
     }
     await abortable(Promise.all([picture.flush(), sound.flush()]), signal);
     if (failure) throw failure;

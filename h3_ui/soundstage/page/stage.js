@@ -171,36 +171,76 @@ export function paintStage({back, front, overlay, exportSize}, {shot, background
   }
 }
 
+// Captions, dialogue boxes and transcript rows replace their children on edit.
+// Revisit word classes only on a seek, a rebuild, or a highlight boundary.
+const wordWindows = new WeakMap();
+
+export function highlightWords(row, time) {
+  const cached = wordWindows.get(row);
+  if (cached && cached.first === row.firstChild && time >= cached.from && time < cached.until) return;
+  let until = Infinity;
+  for (const word of row.querySelectorAll(".word")) {
+    const start = Number(word.dataset.start), end = Number(word.dataset.end) + 0.08;
+    word.classList.toggle("spoken", start <= time);
+    word.classList.toggle("current", start <= time && time < end);
+    if (start > time) until = Math.min(until, start);
+    if (end > time) until = Math.min(until, end);
+  }
+  wordWindows.set(row, {first: row.firstChild, from: time, until});
+}
+
 // A result replaces its lines array on edit. Between boundaries the same
 // speech selection drives both the live stage and every exported frame.
-const speechWindows = new WeakMap();
+const speechIndexes = new WeakMap();
+
+function speechIndex(lines) {
+  let index = speechIndexes.get(lines);
+  if (!index) {
+    const entries = lines.map(({start, end}, i) => ({start, end, i})).sort((a, b) => a.start - b.start);
+    // Prefix maxima let a seek skip finished lines without missing a long overlap.
+    let through = -Infinity, last = -1;
+    for (const entry of entries) {
+      entry.through = through = Math.max(through, entry.end);
+      entry.last = last = Math.max(last, entry.i);
+    }
+    index = {entries};
+    speechIndexes.set(lines, index);
+  }
+  return index;
+}
+
+export function recentSpeech(lines, time, seconds) {
+  const {entries} = speechIndex(lines);
+  const first = Math.max(0, time - seconds);
+  const recent = [];
+  for (let j = lastAtOrBefore(entries, time + 0.05, startOf); j >= 0 && entries[j].through >= first; j--) {
+    if (entries[j].end >= first) recent.push(entries[j].i);
+  }
+  return recent.sort((a, b) => a - b);
+}
 
 export function activeSpeech(lines, time) {
-  const previous = speechWindows.get(lines);
+  const index = speechIndex(lines);
+  const {entries, previous} = index;
   if (previous && time >= previous.from && time + 0.05 < previous.start && time < previous.end) {
     return previous.selection;
   }
-  let start = Infinity, end = Infinity;
-  // Preserve script order even when an edit moves a take ahead of another.
-  const lit = new Set();
-  let last = -1, active = -1;
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].end > time) end = Math.min(end, lines[i].end);
-    if (lines[i].start > time + 0.05) start = Math.min(start, lines[i].start);
-    else if (lines[i].start <= time + 0.05) {
-      last = i;
-      if (lines[i].end > time) {
-        lit.add(i);
-        active = i;
-      }
+  const pos = lastAtOrBefore(entries, time + 0.05, startOf);
+  const start = entries[pos + 1]?.start ?? Infinity;
+  let end = Infinity;
+  const speaking = [];
+  for (let j = pos; j >= 0 && entries[j].through > time; j--) {
+    const entry = entries[j];
+    if (entry.end > time) {
+      speaking.push(entry.i);
+      end = Math.min(end, entry.end);
     }
   }
-  if (active < 0 && last >= 0) {
-    lit.add(last);
-    active = last;
-  }
-  const selection = {lit, active};
-  speechWindows.set(lines, {from: time, start, end, selection});
+  // Preserve script order even when an edit moves a take ahead of another.
+  speaking.sort((a, b) => a - b);
+  if (!speaking.length && pos >= 0) speaking.push(entries[pos].last);
+  const selection = {lit: new Set(speaking), active: speaking.at(-1) ?? -1};
+  index.previous = {from: time, start, end, selection};
   return selection;
 }
 

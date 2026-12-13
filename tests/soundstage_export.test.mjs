@@ -1,9 +1,41 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {activeSpeech} from "../h3_ui/soundstage/page/stage.js";
+import {activeSpeech, highlightWords} from "../h3_ui/soundstage/page/stage.js";
 import {paintEffects, prepareStageEffects} from "../h3_ui/soundstage/page/effects.js";
 import {exportConfig} from "../h3_ui/soundstage/page/export_settings.js";
 import {frameSize} from "../h3_ui/soundstage/page/browser_export.js";
+
+test("indexed selection matches script order through overlaps, ties, gaps and seeks", () => {
+  const lines = Array.from({length: 200}, (_, i) => {
+    const start = (i * 43) % 97;
+    return {start, end: start + (i % 11 ? 0.4 : 8)};
+  });
+  for (const time of [...Array.from({length: 1100}, (_, i) => i / 10), 22, 0, 99, 7.95]) {
+    const started = lines.map((_, i) => i).filter(i => lines[i].start <= time + 0.05);
+    const lit = started.filter(i => lines[i].end > time);
+    if (!lit.length && started.length) lit.push(started.at(-1));
+    const actual = activeSpeech(lines, time);
+    assert.deepEqual([...actual.lit], lit);
+    assert.equal(actual.active, lit.at(-1) ?? -1);
+  }
+});
+
+test("word highlighting skips stable frames and resets after seeks and DOM replacement", () => {
+  let reads = 0;
+  const classes = {};
+  const word = {dataset: {start: "1", end: "2"}, classList: {toggle(k, v) { classes[k] = v; }}};
+  const row = {firstChild: {}, querySelectorAll() { reads++; return [word]; }};
+  for (const time of [0, 0.8, 1, 2]) highlightWords(row, time);
+  assert.equal(reads, 2);
+  assert.equal(classes.current, true);
+  highlightWords(row, 2.08);
+  assert.equal(classes.current, false);
+  highlightWords(row, 0);
+  assert.equal(classes.spoken, false);
+  row.firstChild = {};
+  highlightWords(row, 0);
+  assert.equal(reads, 5);
+});
 
 test("browser export uses the drawn orientation and selected resolution", () => {
   assert.deepEqual(frameSize({stills: {}}), [1280, 720]);

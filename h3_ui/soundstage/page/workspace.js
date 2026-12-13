@@ -1,5 +1,5 @@
 import {createPlayback, mixAudioUrl} from "./mix_audio.js";
-import {activeSpeech} from "./stage.js";
+import {activeSpeech, highlightWords} from "./stage.js";
 import {createDialogueStage} from "./dialogue_stage.js";
 import {createScript} from "./script.js";
 import {createScriptView} from "./scriptview.js";
@@ -827,14 +827,6 @@ export function startWorkspace() {
     }
     const clk = $("mini-clock");
     if (clk) clk.textContent = playback.status() || `${clock(mix.currentTime || 0)} / ${clock(result.duration || mix.duration || 0)}`;
-  }
-
-  function highlightWords(row, time) {
-    for (const word of row.querySelectorAll(".word")) {
-      const start = Number(word.dataset.start), end = Number(word.dataset.end);
-      word.classList.toggle("spoken", start <= time);
-      word.classList.toggle("current", start <= time && time < end + 0.08);
-    }
   }
 
   function sync() {
