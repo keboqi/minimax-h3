@@ -1,0 +1,73 @@
+{
+  "v": 3,
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-12-13T03:45:00Z"
+  },
+  "title": "3D Motion Guide Studio (Three.js)",
+  "launch": {
+    "view": "canvas"
+  },
+  "pages": [],
+  "boards": {
+    "Main.dc.html": {
+      "x": 0,
+      "y": 0,
+      "w": 1440,
+      "h": 940,
+      "title": "Shared 3D Motion Guide Modal — Studio & Live Preview",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "ScriptLibrary.dc.html": {
+      "x": 1520,
+      "y": 0,
+      "w": 1440,
+      "h": 880,
+      "title": "Saved Three.js Script Library & Manager",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "HostIntegrations.dc.html": {
+      "x": 0,
+      "y": 1060,
+      "w": 1440,
+      "h": 920,
+      "title": "MiniMax H3 & Storyboard Integration Entry Points",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "MobileStudio.dc.html": {
+      "x": 1520,
+      "y": 1060,
+      "w": 390,
+      "h": 844,
+      "title": "Compact / Mobile 3D Motion Guide Sheet",
+      "is_interactive": true
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "ScriptLibrary.dc.html",
+    "HostIntegrations.dc.html",
+    "MobileStudio.dc.html"
+  ],
+  "notes": {
+    "row_core": {
+      "x": 0,
+      "y": -250,
+      "text": "Shared Three.js Motion Guide Component",
+      "kind": "title1",
+      "maxW": 2960,
+      "color": "teal"
+    },
+    "note_workflow": {
+      "x": 1990,
+      "y": 1060,
+      "w": 420,
+      "text": "End-to-End Flow:\n1. Open 3D Motion Guide from MiniMax H3 or Storyboard shot\n2. Auto-detect prompt format (Plain language or MiniMax H3 structured) & next available <Video N> slot\n3. Generate Three.js blocking script via Built-in LLM (Gemini / Basalt / OpenAI) OR copy meta-prompt & paste external script\n4. Preview low-poly color-coded characters & camera motion live in browser\n5. Capture WebM guide video client-side (canvas.captureStream + MediaRecorder)\n6. Attach to assigned <Video N> slot & merge motion-follow directive preserving H3 sections/tags\n7. Save & reuse scripts in shared Script Library",
+      "fill": "teal"
+    }
+  },
+  "designSystems": []
+}

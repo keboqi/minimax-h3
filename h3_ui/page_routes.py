@@ -116,6 +116,8 @@ COMMON_STATIC_TYPES = {
     "audio_kit.js": "application/javascript",
     "audio_kit.css": "text/css",
     "subtitle_kit.js": "application/javascript",
+    "motion_guide_kit.js": "application/javascript",
+    "motion_guide_kit.css": "text/css",
 }
 
 

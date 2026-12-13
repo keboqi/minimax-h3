@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MiniMax H3 &amp; Storyboard Integration Entry Points</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+<style>
+  body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: #065f51; text-decoration: none; }
+  a:hover { color: #087f6c; }
+  * { box-sizing: border-box; }
+  button { font-family: inherit; cursor: pointer; }
+  .hi-btn:hover { filter: brightness(0.97); }
+  .hi-primary:hover { filter: brightness(1.07); }
+</style>
+</helmet>
+
+<div style="min-height: 100vh; background: {{pageBg}}; color: {{textColor}}; display: flex; flex-direction: column;">
+  <!-- Integration Context Switcher Bar -->
+  <header style="padding: 12px 24px; background: {{surfaceBg}}; border-bottom: 1px solid {{borderColor}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 14px;">
+      <div style="display: flex; align-items: center; gap: 8px;">
+        <span style="padding: 3px 9px; border-radius: 7px; background: {{softBg}}; border: 1px solid {{accent}}; color: {{inkColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700;">SHARED ENTRY POINTS</span>
+        <h1 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15.5px; font-weight: 700; color: {{textColor}};">Host Space Integration</h1>
+      </div>
+
+      <div role="group" aria-label="Switch host workspace" style="display: inline-flex; gap: 2px; padding: 3px; border-radius: 9px; background: {{raisedBg}}; border: 1px solid {{borderColor}};">
+        <button type="button" onClick="{{ showH3 }}" aria-pressed="{{ isH3 }}" style="min-height: 32px; padding: 4px 13px; border-radius: 6px; border: none; background: {{ h3TabBg }}; color: {{ h3TabColor }}; font-size: 13px; font-weight: 600;">MiniMax H3 (/h3)</button>
+        <button type="button" onClick="{{ showSB }}" aria-pressed="{{ isSB }}" style="min-height: 32px; padding: 4px 13px; border-radius: 6px; border: none; background: {{ sbTabBg }}; color: {{ sbTabColor }}; font-size: 13px; font-weight: 600;">Storyboard (/storyboard)</button>
+      </div>
+    </div>
+
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <a href="Main.dc.html" class="hi-primary" style="min-height: 34px; padding: 0 13px; border-radius: 8px; border: 1px solid {{accent}}; background: {{accent}}; color: {{accentInk}}; font-size: 12.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">
+        <span>Open Shared 3D Modal</span>
+      </a>
+      <a href="ScriptLibrary.dc.html" class="hi-btn" style="min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{surfaceBg}}; color: {{textColor}}; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center;">Script Library</a>
+    </div>
+  </header>
+
+  <!-- VIEW 1: MINIMAX H3 WORKSPACE -->
+  <sc-if value="{{ isH3 }}" hint-placeholder-val="{{ true }}">
+    <main style="max-width: 1400px; width: 100%; margin: 0 auto; padding: 18px 24px 28px; display: flex; flex-direction: column; gap: 16px;">
+      <!-- H3 Top Run Bar -->
+      <section aria-label="MiniMax H3 run controls" style="background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 12px; padding: 10px 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+          <div style="display: inline-flex; gap: 2px; padding: 3px; border-radius: 8px; background: {{raisedBg}}; border: 1px solid {{borderColor}};">
+            <span style="padding: 4px 10px; border-radius: 6px; font-size: 12.5px; color: {{mutedColor}};">Text / Frames</span>
+            <span style="padding: 4px 10px; border-radius: 6px; background: {{softBg}}; color: {{inkColor}}; font-size: 12.5px; font-weight: 700;">Subject &amp; Video Ref</span>
+          </div>
+          <span style="font-size: 12.5px; color: {{mutedColor}};">MiniMax H3 · 832×480 · 6.0s · GPU Ready</span>
+        </div>
+        <button type="button" class="hi-primary" style="min-height: 40px; padding: 0 18px; border-radius: 9px; border: 1px solid {{accent}}; background: {{accent}}; color: {{accentInk}}; font-size: 13.5px; font-weight: 700;">Generate video</button>
+      </section>
+
+      <!-- H3 Two-Column Workarea -->
+      <div style="display: flex; flex-wrap: wrap; gap: 18px; align-items: flex-start;">
+        <!-- H3 Left Viewer -->
+        <section aria-label="H3 Output Viewer" style="flex: 1.15 1 560px; min-width: 0; background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 12px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <strong style="font-size: 14px; color: {{textColor}};">Output Viewer</strong>
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{mutedColor}};">Guided by &lt;Video 2&gt; (Auto Slot · 3D Guide)</span>
+          </div>
+          <div style="width: 100%; aspect-ratio: 16 / 9; border-radius: 10px; background: #141f1c; border: 1px solid {{borderColor}}; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; text-align: center;">
+            <span style="padding: 3px 10px; border-radius: 999px; background: rgba(102, 216, 187, 0.16); color: #8ee6cf; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">MOTION GUIDE ATTACHED · &lt;VIDEO 2&gt;</span>
+            <strong style="color: #e9f1ed; font-size: 15px;">Ready to render MiniMax H3 from 3D blocking</strong>
+            <span style="color: #a9bdb3; font-size: 13px; max-width: 440px;">&lt;Video 1&gt; stays reserved for your rain lighting reference; MiniMax H3 follows the 3D runner leap &amp; camera path from &lt;Video 2&gt;.</span>
+          </div>
+        </section>
+
+        <!-- H3 Right Compose Inspector -->
+        <aside aria-label="H3 Compose Inspector" style="flex: 1 1 480px; min-width: 0; background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 16px;">
+          <!-- Reference Media Block -->
+          <div style="display: flex; flex-direction: column; gap: 10px; padding-bottom: 14px; border-bottom: 1px solid {{borderColor}};">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+              <h2 style="margin: 0; font-size: 14px; font-weight: 700; color: {{textColor}};">Reference media <span style="font-weight: 500; color: {{mutedColor}};">1 image · 2 videos</span></h2>
+              <a href="Main.dc.html" style="padding: 4px 10px; border-radius: 7px; border: 1px solid {{accent}}; background: {{softBg}}; color: {{inkColor}}; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 5px;">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5"/><path d="M12 12v9"/><path d="M12 12L4 7.5"/></svg>
+                <span>+ 3D Motion Guide</span>
+              </a>
+            </div>
+
+            <!-- Attached Ref Cards -->
+            <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;">
+              <!-- Picture 1 -->
+              <div style="border-radius: 10px; border: 1px solid {{borderColor}}; background: {{pageBg}}; padding: 9px; display: flex; flex-direction: column; gap: 6px;">
+                <div style="display: flex; align-items: center; justify-content: space-between;">
+                  <span style="padding: 1px 6px; border-radius: 4px; background: {{refBg}}; color: {{refInk}}; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600;">&lt;Picture 1&gt;</span>
+                  <span style="font-size: 10.5px; color: {{mutedColor}};">Look</span>
+                </div>
+                <div style="height: 64px; border-radius: 7px; background: #22302d; display: flex; align-items: center; justify-content: center; color: #b7ccc2; font-size: 11px; text-align: center; padding: 4px;">runner_jacket.png</div>
+              </div>
+
+              <!-- Video 1: Existing User Video Ref -->
+              <div style="border-radius: 10px; border: 1px solid {{borderColor}}; background: {{pageBg}}; padding: 9px; display: flex; flex-direction: column; gap: 6px;">
+                <div style="display: flex; align-items: center; justify-content: space-between;">
+                  <span style="padding: 1px 6px; border-radius: 4px; background: {{refBg}}; color: {{refInk}}; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600;">&lt;Video 1&gt;</span>
+                  <span style="font-size: 10.5px; color: {{mutedColor}};">Mood</span>
+                </div>
+                <div style="height: 64px; border-radius: 7px; background: #1e2a32; display: flex; align-items: center; justify-content: center; color: #b7ccc2; font-size: 11px; text-align: center; padding: 4px;">rain_mood_ref.mp4</div>
+              </div>
+
+              <!-- Video 2: Auto-assigned 3D Motion Guide Card -->
+              <div style="border-radius: 10px; border: 2px solid {{accent}}; background: {{softBg}}; padding: 9px; display: flex; flex-direction: column; gap: 6px;">
+                <div style="display: flex; align-items: center; justify-content: space-between;">
+                  <span style="padding: 1px 6px; border-radius: 4px; background: {{accent}}; color: {{accentInk}}; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 700;">&lt;Video 2&gt;</span>
+                  <span style="padding: 1px 5px; border-radius: 4px; background: {{surfaceBg}}; color: {{inkColor}}; font-family: 'JetBrains Mono', monospace; font-size: 9.5px; font-weight: 700;">3D GUIDE</span>
+                </div>
+                <div style="height: 64px; border-radius: 7px; background: #141f1c; padding: 6px 7px; display: flex; flex-direction: column; justify-content: space-between;">
+                  <span style="font-family: 'JetBrains Mono', monospace; font-size: 10px; color: #8ee6cf; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">rooftop_leap.js</span>
+                  <div style="display: flex; align-items: center; justify-content: space-between;">
+                    <span style="font-family: 'JetBrains Mono', monospace; font-size: 9.5px; color: #b8ccc3;">6.0s · WebM</span>
+                    <a href="Main.dc.html" style="padding: 2px 6px; border-radius: 4px; background: rgba(102,216,187,0.2); color: #8ee6cf; font-size: 10px; font-weight: 700;">Edit</a>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Prompt Block -->
+          <div style="display: flex; flex-direction: column; gap: 9px;">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+              <strong style="font-size: 14px; color: {{textColor}};">Prompt</strong>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{inkColor}};">H3 Format · &lt;Video 2&gt; Auto-Merged</span>
+            </div>
+            <div style="padding: 11px 12px; border-radius: 9px; border: 1px solid {{borderColor}}; background: {{pageBg}}; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; line-height: 1.6; color: {{textColor}};">
+              <div><strong>integrated_multimodal_description:</strong> [Shot 1] <span style="padding: 1px 5px; border-radius: 4px; background: {{refBg}}; color: {{refInk}}; font-weight: 600;">Follow poses, leap timing &amp; side-dolly camera from &lt;Video 2&gt;</span> (cyan = runner in &lt;Picture 1&gt;, coral = drone, amber = HVAC), keeping rain mood from &lt;Video 1&gt;.</div>
+              <div style="color: {{mutedColor}}; margin-top: 4px;">overall_soundscape: Heavy rain on concrete, wet footsteps, distant rotor hum.</div>
+              <div style="color: {{mutedColor}};">non_diegetic_music: Tense percussive synth pulse.</div>
+            </div>
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+              <button type="button" class="hi-btn" style="min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{surfaceBg}}; color: {{textColor}}; font-size: 12.5px; font-weight: 600;">Generate / enhance prompt</button>
+              <a href="Main.dc.html" class="hi-btn" style="min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{accent}}; background: {{softBg}}; color: {{inkColor}}; font-size: 12.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">
+                <span>3D Motion Guide</span>
+              </a>
+              <a href="ScriptLibrary.dc.html" style="font-size: 12.5px; font-weight: 600; color: {{inkColor}}; text-decoration: underline; margin-left: auto;">Saved scripts (6)</a>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </main>
+  </sc-if>
+
+  <!-- VIEW 2: STORYBOARD WORKSPACE -->
+  <sc-if value="{{ isSB }}" hint-placeholder-val="{{ false }}">
+    <main style="max-width: 1400px; width: 100%; margin: 0 auto; padding: 18px 24px 28px; display: flex; flex-direction: column; gap: 16px;">
+      <!-- Storyboard Filmstrip Timeline -->
+      <section aria-label="Storyboard Filmstrip" style="background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 14px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <strong style="font-size: 14px; color: {{textColor}};">Timeline · Rooftop Pursuit Sequence</strong>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{softBg}}; color: {{inkColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">1 shot with 3D Guide</span>
+          </div>
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{mutedColor}};">4 shots · 21.0s total</span>
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px;">
+          <div style="padding: 10px; border-radius: 10px; border: 1px solid {{borderColor}}; background: {{pageBg}}; display: flex; flex-direction: column; gap: 4px;">
+            <div style="display: flex; justify-content: space-between; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{mutedColor}};"><span>SHOT 01</span><span>4.0s</span></div>
+            <strong style="font-size: 13px;">Rainy Skyline Establish</strong>
+            <span style="font-size: 11.5px; color: {{mutedColor}};">Text-to-Video</span>
+          </div>
+          <div style="padding: 10px; border-radius: 10px; border: 1px solid {{borderColor}}; background: {{pageBg}}; display: flex; flex-direction: column; gap: 4px;">
+            <div style="display: flex; justify-content: space-between; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{mutedColor}};"><span>SHOT 02</span><span>5.0s</span></div>
+            <strong style="font-size: 13px;">Runner Checks Watch</strong>
+            <span style="font-size: 11.5px; color: {{mutedColor}};">First Frame Ref</span>
+          </div>
+          <div style="padding: 10px; border-radius: 10px; border: 2px solid {{accent}}; background: {{softBg}}; display: flex; flex-direction: column; gap: 4px;">
+            <div style="display: flex; justify-content: space-between; align-items: center;">
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; color: {{inkColor}};">SHOT 03 · ACTIVE</span>
+              <span style="padding: 1px 6px; border-radius: 4px; background: {{accent}}; color: {{accentInk}}; font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 700;">3D GUIDE</span>
+            </div>
+            <strong style="font-size: 13px; color: {{textColor}};">Alley Rooftop Leap</strong>
+            <span style="font-size: 11.5px; color: {{inkColor}};">6.0s · &lt;Video 1&gt; attached</span>
+          </div>
+          <div style="padding: 10px; border-radius: 10px; border: 1px solid {{borderColor}}; background: {{pageBg}}; display: flex; flex-direction: column; gap: 4px;">
+            <div style="display: flex; justify-content: space-between; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{mutedColor}};"><span>SHOT 04</span><span>6.0s</span></div>
+            <strong style="font-size: 13px;">Fire Escape Descent</strong>
+            <span style="font-size: 11.5px; color: {{mutedColor}};">Linked to Shot 03</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Storyboard Stage + Shot Inspector -->
+      <div style="display: flex; flex-wrap: wrap; gap: 18px; align-items: flex-start;">
+        <!-- Shot Stage -->
+        <section aria-label="Storyboard Shot Stage" style="flex: 1.15 1 560px; min-width: 0; background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 12px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <strong style="font-size: 14px;">Shot 03 · Alley Rooftop Leap</strong>
+            <button type="button" class="hi-primary" style="min-height: 34px; padding: 0 14px; border-radius: 8px; border: 1px solid {{accent}}; background: {{accent}}; color: {{accentInk}}; font-size: 12.5px; font-weight: 700;">Generate Shot 03</button>
+          </div>
+          <div style="width: 100%; aspect-ratio: 16 / 9; border-radius: 10px; background: #141f1c; border: 1px solid {{borderColor}}; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; text-align: center;">
+            <span style="padding: 3px 10px; border-radius: 999px; background: rgba(102, 216, 187, 0.16); color: #8ee6cf; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">STORYBOARD SHOT 03 · 3D BLOCKING READY</span>
+            <strong style="color: #e9f1ed; font-size: 15px;">Guide video synced to Shot 03 duration (6.0s)</strong>
+            <span style="color: #a9bdb3; font-size: 13px; max-width: 440px;">Opening the 3D Motion Guide from Storyboard pre-loads this shot's prompt, duration, and project aspect ratio automatically.</span>
+          </div>
+        </section>
+
+        <!-- Shot Inspector -->
+        <aside aria-label="Storyboard Shot Inspector" style="flex: 1 1 480px; min-width: 0; background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 14px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <h2 style="margin: 0; font-size: 14px; font-weight: 700;">Shot 03 Reference Videos</h2>
+            <div style="display: flex; gap: 6px;">
+              <a href="ScriptLibrary.dc.html" class="hi-btn" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{surfaceBg}}; color: {{textColor}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">From Library</a>
+              <a href="Main.dc.html" class="hi-btn" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{accent}}; background: {{softBg}}; color: {{inkColor}}; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center;">+ 3D Guide</a>
+            </div>
+          </div>
+
+          <!-- Attached Guide Video Row -->
+          <div style="padding: 12px; border-radius: 10px; border: 1.5px solid {{accent}}; background: {{softBg}}; display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+            <div style="display: flex; flex-direction: column; gap: 3px;">
+              <div style="display: flex; align-items: center; gap: 6px;">
+                <span style="padding: 1px 6px; border-radius: 4px; background: {{accent}}; color: {{accentInk}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700;">&lt;Video 1&gt;</span>
+                <strong style="font-size: 13px; color: {{textColor}};">Rooftop Parkour Leap</strong>
+              </div>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{inkColor}};">rooftop_leap_blocking.js · 6.0s · synced</span>
+            </div>
+            <a href="Main.dc.html" style="min-height: 30px; padding: 0 11px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{surfaceBg}}; color: {{textColor}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Edit Script</a>
+          </div>
+
+          <!-- Shot Prompt -->
+          <div style="display: flex; flex-direction: column; gap: 7px;">
+            <strong style="font-size: 13.5px;">Shot Prompt</strong>
+            <div style="padding: 10px 12px; border-radius: 9px; border: 1px solid {{borderColor}}; background: {{pageBg}}; font-family: 'JetBrains Mono', monospace; font-size: 12px; line-height: 1.55; color: {{textColor}};">
+              <span style="padding: 1px 5px; border-radius: 4px; background: {{refBg}}; color: {{refInk}}; font-weight: 600;">Follow &lt;Video 1&gt; blocking and side-dolly camera</span>
+              <span> as the runner leaps the alley gap while the pursuit drone tracks from upper-left. Continuous rain, neon rooftop reflections.</span>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </main>
+  </sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light"},"initialSpace":{"editor":"enum","options":["h3","storyboard"],"default":"h3"},"$preview":{"width":1440,"height":920}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      space: props.initialSpace || 'h3'
+    };
+  }
+
+  renderVals() {
+    const dark = (this.props.theme ?? 'light') === 'dark';
+    const isH3 = this.state.space === 'h3';
+    const surfaceBg = dark ? '#192522' : '#ffffff';
+    const pageBg = dark ? '#111b18' : '#f2f5f3';
+    const raisedBg = dark ? '#20362f' : '#edf4f1';
+    const borderColor = dark ? '#34463e' : '#dbe3df';
+    const textColor = dark ? '#e9f1ed' : '#202e2b';
+    const mutedColor = dark ? '#a9bdb3' : '#596963';
+    const accent = dark ? '#66d8bb' : '#087f6c';
+    const accentInk = dark ? '#0b2a23' : '#ffffff';
+    const softBg = dark ? '#1f3d35' : '#e3f1ec';
+    const inkColor = dark ? '#8ee6cf' : '#065f51';
+
+    return {
+      surfaceBg,
+      pageBg,
+      raisedBg,
+      borderColor,
+      textColor,
+      mutedColor,
+      accent,
+      accentInk,
+      softBg,
+      inkColor,
+      refBg: dark ? 'rgba(45, 212, 191, 0.16)' : '#dff2ec',
+      refInk: dark ? '#5eead4' : '#065f51',
+      isH3,
+      isSB: !isH3,
+      h3TabBg: isH3 ? surfaceBg : 'transparent',
+      h3TabColor: isH3 ? textColor : mutedColor,
+      sbTabBg: !isH3 ? surfaceBg : 'transparent',
+      sbTabColor: !isH3 ? textColor : mutedColor,
+      showH3: () => this.setState({ space: 'h3' }),
+      showSB: () => this.setState({ space: 'storyboard' })
+    };
+  }
+}
+</script>
+</body>
+</html>

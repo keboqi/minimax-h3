@@ -6,6 +6,7 @@
 <title>MiniMax H3</title>
 <link rel="stylesheet" href="app.css?v=3">
 <link rel="stylesheet" href="score_radar.css?v=1">
+<link rel="stylesheet" href="motion_guide_kit.css?v=1">
 </head>
 <body>
 <div id="editor" class="editor" hidden>
@@ -134,6 +135,7 @@
         </div>
         <div class="row">
           <button type="button" class="btn" id="enhance">Generate / enhance prompt</button>
+          <button type="button" class="btn" id="motion-guide" title="Prototype low-poly 3D blocking with Three.js and attach as reference video">3D Motion Guide</button>
           <span class="small muted grow" id="writer-line"></span>
           <button type="button" class="link" id="open-writer">Writer service &amp; keys</button>
         </div>
@@ -181,6 +183,7 @@
 <dialog id="library" class="library" aria-label="Media library"></dialog>
 <input id="file-input" type="file" hidden>
 <script src="common.js?v=3"></script>
-<script src="app.js?v=6"></script>
+<script src="motion_guide_kit.js?v=1"></script>
+<script src="app.js?v=7"></script>
 </body>
 </html>

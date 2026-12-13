@@ -1,0 +1,719 @@
+"""Three.js 3D Motion Guide generation, prompt auto-adaptation, and shared script library.
+
+MiniMax H3 follows character poses, blocking trajectories, and camera moves reliably even from
+rough low-polygon prototype videos with flat color-coded subjects. This module provides:
+- Prompt format auto-detection (Plain language vs. MiniMax H3 structured multimodal format)
+  and format-preserving `<Video N>` motion-follow prompt adaptation.
+- Built-in LLM Three.js script generation (via ``h3_app.llm.client.complete``) and matching
+  external copy/paste meta-prompt construction.
+- A thread-safe persistent script library shared across MiniMax H3 and Storyboard.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any
+import uuid
+
+from h3_app.errors import H3Error
+from h3_app.llm import client as llm_client
+from h3_app.llm import repair_json, strip_code_fence
+
+
+_H3_HEADER_RE = re.compile(
+    r"(?:^|\n)\s*(integrated_multimodal_description|overall_soundscape|non_diegetic_music)\s*:",
+    re.IGNORECASE,
+)
+_SHOT_TAG_RE = re.compile(r"\[Shot\s+1\]", re.IGNORECASE)
+_EXISTING_GUIDE_RE = re.compile(
+    r"Follow the character poses, movement trajectories, and camera motion in <Video \d+>[^.\n]*\.\s*",
+    re.IGNORECASE,
+)
+
+DEFAULT_COLOR_MAP: list[dict[str, str]] = [
+    {"name": "Primary Subject", "color": "#0ea5e9", "label": "Cyan"},
+    {"name": "Secondary Subject", "color": "#f97316", "label": "Coral"},
+    {"name": "Key Prop", "color": "#eab308", "label": "Amber"},
+    {"name": "Environment / Ground", "color": "#475569", "label": "Slate"},
+]
+
+STARTER_SCRIPTS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "starter-rooftop-leap",
+        "title": "Rooftop Parkour Leap",
+        "filename": "rooftop_leap_blocking.js",
+        "category": "action",
+        "duration": 6.0,
+        "aspect": "16:9",
+        "origin": "template",
+        "llm_source": "Built-in Starter",
+        "tags": ["parkour", "dolly", "drone"],
+        "starred": True,
+        "summary": "Cyan runner sprints and leaps across two rooftop decks over an amber HVAC crate while a coral drone tracks from upper-left.",
+        "raw_prompt": (
+            "A parkour runner in a neon rain jacket sprints across a wet concrete rooftop, "
+            "leaps across a narrow alley gap over an amber HVAC unit, and lands in a roll "
+            "while a small pursuit drone tracks overhead. Smooth side-dolly camera."
+        ),
+        "color_map": [
+            {"name": "Parkour Runner", "color": "#0ea5e9", "label": "Cyan"},
+            {"name": "Pursuit Drone", "color": "#f97316", "label": "Coral"},
+            {"name": "HVAC Crate", "color": "#eab308", "label": "Amber"},
+            {"name": "Rooftop Decks", "color": "#475569", "label": "Slate"},
+        ],
+        "prompt_directive": (
+            "Follow the character poses, leap timing, and side-dolly camera motion in {VIDEO_TAG} "
+            "(cyan figure = parkour runner, coral rig = pursuit drone, amber block = rooftop HVAC)."
+        ),
+        "script": """function buildScene({ THREE, scene, camera, duration, helpers }) {
+  scene.background = new THREE.Color(0x15201d);
+  scene.add(helpers.createGroundGrid(28, 0x263b35));
+
+  const roofMat = new THREE.MeshLambertMaterial({ color: 0x475569 });
+  const leftRoof = new THREE.Mesh(new THREE.BoxGeometry(7.5, 2.2, 5.5), roofMat);
+  leftRoof.position.set(-5.2, -1.1, 0);
+  const rightRoof = new THREE.Mesh(new THREE.BoxGeometry(7.5, 2.2, 5.5), roofMat);
+  rightRoof.position.set(5.2, -1.1, 0);
+  scene.add(leftRoof, rightRoof);
+
+  const crate = helpers.createBoxProp(1.4, 0.9, 1.2, 0xeab308);
+  crate.position.set(3.2, 0.45, -0.3);
+  scene.add(crate);
+
+  const runner = helpers.createHumanoid(0x0ea5e9, 1.0);
+  const drone = helpers.createBoxProp(0.7, 0.25, 0.7, 0xf97316);
+  scene.add(runner, drone);
+
+  return function update(t, p) {
+    const x = -6.2 + p * 12.2;
+    let y = 0;
+    let lean = 0.22;
+    if (p > 0.34 && p < 0.72) {
+      const lp = (p - 0.34) / 0.38;
+      y = Math.sin(lp * Math.PI) * 2.2;
+      lean = 0.45 - lp * 0.2;
+    }
+    runner.position.set(x, y, 0);
+    runner.rotation.y = Math.PI / 2;
+    runner.rotation.z = -lean;
+    if (runner.userData.leftLeg) {
+      const stride = Math.sin(t * 11) * (y > 0.1 ? 0.65 : 0.8);
+      runner.userData.leftLeg.rotation.x = stride;
+      runner.userData.rightLeg.rotation.x = -stride;
+      runner.userData.leftArm.rotation.x = -stride * 0.85;
+      runner.userData.rightArm.rotation.x = stride * 0.85;
+    }
+
+    drone.position.set(x - 1.5, 3.1 + Math.sin(t * 4.5) * 0.18, -1.3);
+    drone.rotation.y = t * 2.2;
+
+    camera.position.set(x * 0.72, 2.35, 8.8);
+    camera.lookAt(x + 0.4, 1.15 + y * 0.25, 0);
+  };
+}""",
+    },
+    {
+        "id": "starter-cafe-twoshot",
+        "title": "Cafe Over-Shoulder Two-Shot",
+        "filename": "cafe_twoshot_pan.js",
+        "category": "dialogue",
+        "duration": 6.0,
+        "aspect": "16:9",
+        "origin": "template",
+        "llm_source": "Built-in Starter",
+        "tags": ["dialogue", "arc", "table"],
+        "starred": False,
+        "summary": "Two seated color-coded figures face each other across a wooden table as the camera executes a smooth 22° push-in arc.",
+        "raw_prompt": (
+            "Two detectives sit across a cafe table. The speaker on the left leans forward "
+            "and slides an amber folder across the table as the camera slowly arcs around the listener."
+        ),
+        "color_map": [
+            {"name": "Speaker A (Left)", "color": "#0ea5e9", "label": "Cyan"},
+            {"name": "Listener B (Right)", "color": "#a855f7", "label": "Violet"},
+            {"name": "Table & Folder", "color": "#eab308", "label": "Amber"},
+            {"name": "Cafe Floor", "color": "#475569", "label": "Slate"},
+        ],
+        "prompt_directive": (
+            "Follow the seated poses, lean-in gesture, folder slide, and slow arc camera move in {VIDEO_TAG} "
+            "(cyan = speaker on left, violet = listener on right, amber = table folder)."
+        ),
+        "script": """function buildScene({ THREE, scene, camera, duration, helpers }) {
+  scene.background = new THREE.Color(0x161f1d);
+  scene.add(helpers.createGroundGrid(20, 0x263b35));
+
+  const table = helpers.createBoxProp(2.2, 0.85, 1.4, 0x64748b);
+  table.position.set(0, 0.425, 0);
+  const folder = helpers.createBoxProp(0.45, 0.04, 0.32, 0xeab308);
+  folder.position.set(-0.55, 0.88, 0);
+  scene.add(table, folder);
+
+  const speaker = helpers.createHumanoid(0x0ea5e9, 0.95);
+  speaker.position.set(-1.35, -0.35, 0);
+  speaker.rotation.y = Math.PI / 2;
+
+  const listener = helpers.createHumanoid(0xa855f7, 0.95);
+  listener.position.set(1.35, -0.35, 0);
+  listener.rotation.y = -Math.PI / 2;
+  scene.add(speaker, listener);
+
+  return function update(t, p) {
+    const ease = helpers.easeInOut(p);
+    speaker.position.x = -1.35 + ease * 0.25;
+    if (speaker.userData.rightArm) {
+      speaker.userData.rightArm.rotation.x = -0.35 - ease * 0.65;
+    }
+    folder.position.x = -0.55 + ease * 0.95;
+
+    const angle = -0.45 + ease * 0.42;
+    const radius = 5.4 - ease * 1.1;
+    camera.position.set(Math.sin(angle) * radius + 0.6, 1.85, Math.cos(angle) * radius);
+    camera.lookAt(-0.2, 1.15, 0);
+  };
+}""",
+    },
+    {
+        "id": "starter-hero-orbit",
+        "title": "360° Turntable Hero Orbit",
+        "filename": "hero_orbit_360.js",
+        "category": "camera",
+        "duration": 5.0,
+        "aspect": "1:1",
+        "origin": "template",
+        "llm_source": "Built-in Starter",
+        "tags": ["orbit", "product", "turntable"],
+        "starred": True,
+        "summary": "Smooth 360-degree elevated camera orbit around a centered hero prop on a plinth with rising rim-light sweep.",
+        "raw_prompt": (
+            "Commercial product showcase of a sculpted hero object centered on a stone plinth. "
+            "Smooth 360-degree elevated camera orbit with gentle vertical rise."
+        ),
+        "color_map": [
+            {"name": "Hero Object", "color": "#14b8a6", "label": "Teal"},
+            {"name": "Accent Marker", "color": "#f97316", "label": "Coral"},
+            {"name": "Display Plinth", "color": "#64748b", "label": "Slate"},
+        ],
+        "prompt_directive": (
+            "Follow the smooth 360-degree elevated turntable camera orbit and centered framing in {VIDEO_TAG} "
+            "(teal volume = hero product on slate plinth)."
+        ),
+        "script": """function buildScene({ THREE, scene, camera, duration, helpers }) {
+  scene.background = new THREE.Color(0x131c1a);
+  scene.add(helpers.createGroundGrid(18, 0x263b35));
+
+  const plinth = new THREE.Mesh(
+    new THREE.CylinderGeometry(1.5, 1.7, 0.8, 24),
+    new THREE.MeshLambertMaterial({ color: 0x64748b })
+  );
+  plinth.position.set(0, 0.4, 0);
+  const hero = new THREE.Mesh(
+    new THREE.OctahedronGeometry(0.95, 0),
+    new THREE.MeshLambertMaterial({ color: 0x14b8a6 })
+  );
+  hero.position.set(0, 1.75, 0);
+  const marker = helpers.createBoxProp(0.28, 0.28, 0.28, 0xf97316);
+  marker.position.set(0.85, 1.75, 0);
+  scene.add(plinth, hero, marker);
+
+  return function update(t, p) {
+    const theta = p * Math.PI * 2;
+    const radius = 5.2;
+    camera.position.set(Math.cos(theta) * radius, 2.2 + Math.sin(p * Math.PI) * 0.9, Math.sin(theta) * radius);
+    camera.lookAt(0, 1.5, 0);
+  };
+}""",
+    },
+)
+
+
+def detect_prompt_format(prompt: str | None) -> str:
+    """Return ``'h3'`` when ``prompt`` uses MiniMax H3 structured multimodal fields, else ``'plain'``."""
+    text = str(prompt or "").strip()
+    if not text:
+        return "plain"
+    if _H3_HEADER_RE.search(text):
+        return "h3"
+    if _SHOT_TAG_RE.search(text) and ("overall_soundscape" in text.lower() or "non_diegetic_music" in text.lower()):
+        return "h3"
+    return "plain"
+
+
+def normalize_video_tag(video_tag: str | None, *, fallback_slot: int = 1) -> str:
+    """Normalize a video reference tag to ``<Video N>`` where N is 1..3."""
+    raw = str(video_tag or "").strip()
+    match = re.search(r"(\d+)", raw)
+    index = int(match.group(1)) if match else int(fallback_slot or 1)
+    index = max(1, min(3, index))
+    return f"<Video {index}>"
+
+
+def format_color_legend(color_map: list[dict[str, Any]] | None) -> str:
+    parts: list[str] = []
+    for entry in color_map or ():
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        label = str(entry.get("label") or entry.get("color") or "").strip()
+        if name and label:
+            parts.append(f"{label.lower()} = {name}")
+        elif name:
+            parts.append(name)
+    return ", ".join(parts[:6])
+
+
+def build_motion_directive(
+    video_tag: str,
+    *,
+    directive: str = "",
+    color_map: list[dict[str, Any]] | None = None,
+) -> str:
+    """Build a concise motion-follow instruction referencing ``video_tag``."""
+    tag = normalize_video_tag(video_tag)
+    cleaned = str(directive or "").strip()
+    if cleaned:
+        cleaned = re.sub(r"\{VIDEO_TAG\}|<Video\s+\d+>", tag, cleaned, flags=re.IGNORECASE)
+        if tag not in cleaned:
+            cleaned = f"Follow the character poses, movement trajectories, and camera motion in {tag}. {cleaned}"
+        if not cleaned.endswith((".", "!", "?")):
+            cleaned += "."
+        return cleaned
+    legend = format_color_legend(color_map)
+    if legend:
+        return f"Follow the character poses, movement trajectories, and camera motion in {tag} ({legend})."
+    return f"Follow the character poses, movement trajectories, and camera motion in {tag}."
+
+
+def adapt_prompt_for_guide(
+    raw_prompt: str | None,
+    video_tag: str = "<Video 1>",
+    *,
+    directive: str = "",
+    color_map: list[dict[str, Any]] | None = None,
+) -> dict[str, str]:
+    """Merge a 3D motion-guide directive into ``raw_prompt`` while preserving plain or H3 format."""
+    tag = normalize_video_tag(video_tag)
+    text = str(raw_prompt or "").strip()
+    prompt_format = detect_prompt_format(text)
+    line = build_motion_directive(tag, directive=directive, color_map=color_map)
+
+    # Remove any prior auto-inserted guide directive for the same <Video N> tag to avoid duplication.
+    same_tag_re = re.compile(
+        rf"Follow the [^.\n]*{re.escape(tag)}[^.\n]*\.\s*",
+        re.IGNORECASE,
+    )
+    cleaned = same_tag_re.sub("", text).strip()
+
+    if not cleaned:
+        return {"prompt": line, "format": prompt_format, "video_tag": tag, "directive": line}
+
+    if prompt_format == "h3":
+        # Prefer injecting right after `[Shot 1]` inside `integrated_multimodal_description:`.
+        shot_match = _SHOT_TAG_RE.search(cleaned)
+        if shot_match:
+            end = shot_match.end()
+            before = cleaned[:end]
+            after = cleaned[end:].lstrip()
+            updated = f"{before} {line} {after}".rstrip()
+            return {"prompt": updated, "format": "h3", "video_tag": tag, "directive": line}
+
+        desc_match = re.search(r"(integrated_multimodal_description\s*:\s*)", cleaned, re.IGNORECASE)
+        if desc_match:
+            end = desc_match.end()
+            before = cleaned[:end]
+            after = cleaned[end:].lstrip()
+            updated = f"{before}{line} {after}".rstrip()
+            return {"prompt": updated, "format": "h3", "video_tag": tag, "directive": line}
+
+    updated = f"{line} {cleaned}".strip()
+    return {"prompt": updated, "format": prompt_format, "video_tag": tag, "directive": line}
+
+
+def build_meta_prompt(
+    raw_prompt: str,
+    *,
+    duration: float = 6.0,
+    aspect: str = "16:9",
+    video_tag: str = "<Video 1>",
+    prompt_format: str | None = None,
+) -> str:
+    """Build the structured LLM prompt used both by built-in LLMs and external Copy/Paste."""
+    cleaned = str(raw_prompt or "").strip() or "A figure walks across a minimalist stage while the camera pans smoothly."
+    detected = prompt_format or detect_prompt_format(cleaned)
+    tag = normalize_video_tag(video_tag)
+    sec = max(1.0, min(60.0, float(duration or 6.0)))
+    return f"""You are a 3D pre-visualization director creating a Three.js low-polygon blocking script for MiniMax H3 video generation.
+
+MiniMax H3 excels at following character poses, blocking trajectories, spatial layout, and camera movement from a rough low-poly color-coded prototype video ({tag}).
+
+Input prompt format detected: {detected.upper()}
+Target duration: {sec:.1f} seconds
+Target aspect ratio: {aspect}
+Target reference slot: {tag}
+
+Source scene prompt:
+\"\"\"
+{cleaned}
+\"\"\"
+
+Requirements for the Three.js script:
+1. Define a single plain JavaScript function with this exact signature (NO import/export statements, NO external textures or network calls):
+   function buildScene({{ THREE, scene, camera, duration, helpers }}) {{
+     // build scene ...
+     return function update(t, p) {{
+       // t is elapsed seconds in [0, duration], p = t / duration in [0, 1]
+     }};
+   }}
+2. Available helpers passed in `helpers`:
+   - `helpers.createHumanoid(hexColor, scale)` -> THREE.Group with `.userData.head`, `.leftArm`, `.rightArm`, `.leftLeg`, `.rightLeg` so you can animate walking, running, waving, jumping, or leaning poses cleanly.
+   - `helpers.createBoxProp(w, h, d, hexColor)` -> THREE.Mesh
+   - `helpers.createGroundGrid(size, hexColor)` -> THREE.GridHelper
+   - `helpers.lerp(a, b, t)` and `helpers.easeInOut(t)`
+3. Use DISTINCT, high-contrast flat/lambert colors for each actor, prop, and environment surface (e.g. Cyan 0x0ea5e9, Coral 0xf97316, Amber 0xeab308, Violet 0xa855f7, Slate 0x475569) on a dark studio background (0x141f1c).
+4. If the source prompt is in MiniMax H3 format with `[Shot 1]`, `[Shot 2] At 00:03.500`, etc., match the shot timing and camera cuts/moves inside `update(t, p)`. Ignore audio-only descriptions (`overall_soundscape`, `non_diegetic_music`).
+5. Animate both the characters/props AND the `camera.position` / `camera.lookAt` smoothly over `duration`.
+
+Return ONLY valid JSON with this exact schema (no markdown fences outside the JSON):
+{{
+  "title": "Short 2-5 word title",
+  "summary": "1-sentence description of the 3D blocking and camera move",
+  "category": "action" | "camera" | "dialogue" | "product",
+  "tags": ["tag1", "tag2", "tag3"],
+  "color_map": [
+    {{"name": "Actor or prop name", "color": "#0ea5e9", "label": "Cyan"}}
+  ],
+  "prompt_directive": "One concise sentence instructing MiniMax H3 to follow poses, trajectories, and camera motion in {tag}, mapping each color back to the real subject.",
+  "script": "function buildScene({{ THREE, scene, camera, duration, helpers }}) {{ ... }}"
+}}"""
+
+
+def _extract_js_fallback(raw_text: str) -> str:
+    text = strip_code_fence(raw_text or "").strip()
+    if "function buildScene" in text or "buildScene" in text:
+        return text
+    return ""
+
+
+def _slugify_filename(title: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", str(title or "motion_guide").lower()).strip("_")
+    return f"{slug or 'motion_guide'}.js"
+
+
+def generate_motion_guide_script(
+    raw_prompt: str,
+    *,
+    duration: float = 6.0,
+    aspect: str = "16:9",
+    video_tag: str = "<Video 1>",
+    backend: str | None = None,
+    gemini_model: str | None = None,
+    openai_model: str | None = None,
+    runtime: Any = None,
+) -> dict[str, Any]:
+    """Generate a Three.js blocking script and adapted prompt via the selected built-in LLM."""
+    cleaned_prompt = str(raw_prompt or "").strip()
+    if not cleaned_prompt:
+        raise H3Error("Enter a scene prompt before generating a 3D motion guide script.")
+
+    tag = normalize_video_tag(video_tag)
+    detected_format = detect_prompt_format(cleaned_prompt)
+    meta_prompt = build_meta_prompt(
+        cleaned_prompt,
+        duration=duration,
+        aspect=aspect,
+        video_tag=tag,
+        prompt_format=detected_format,
+    )
+    system_prompt = (
+        "You generate clean, deterministic Three.js low-poly blocking scripts for video motion guidance. "
+        "Always output valid JSON matching the requested schema."
+    )
+    response_text = llm_client.complete(
+        system_prompt=system_prompt,
+        user_text=meta_prompt,
+        backend=backend,
+        gemini_model=gemini_model,
+        openai_model=openai_model,
+        runtime=runtime,
+    )
+    target = llm_client.resolve_target(
+        backend=backend,
+        gemini_model=gemini_model,
+        openai_model=openai_model,
+    )
+
+    parsed: dict[str, Any] = {}
+    cleaned_resp = strip_code_fence(response_text or "").strip()
+    try:
+        candidate = json.loads(cleaned_resp)
+        if isinstance(candidate, dict):
+            parsed = candidate
+    except Exception:
+        try:
+            repaired = repair_json(cleaned_resp)
+            candidate = repaired if isinstance(repaired, dict) else json.loads(str(repaired))
+            if isinstance(candidate, dict):
+                parsed = candidate
+        except Exception:
+            parsed = {}
+
+    script_code = str(parsed.get("script") or "").strip()
+    if not script_code:
+        script_code = _extract_js_fallback(response_text)
+    if not script_code:
+        raise H3Error("The LLM did not return a valid Three.js buildScene() script. Try again or use Copy / Paste.")
+
+    # Strip any accidental markdown fences inside the script field.
+    script_code = strip_code_fence(script_code).strip()
+    title = str(parsed.get("title") or "Generated 3D Blocking").strip()[:80]
+    summary = str(parsed.get("summary") or "Low-poly 3D blocking prototype generated from prompt.").strip()[:240]
+    category = str(parsed.get("category") or "action").strip().lower()
+    if category not in {"action", "camera", "dialogue", "product"}:
+        category = "action"
+    raw_tags = parsed.get("tags")
+    tags = [str(t).strip().lstrip("#")[:24] for t in raw_tags if str(t).strip()][:5] if isinstance(raw_tags, list) else []
+    raw_colors = parsed.get("color_map")
+    color_map = (
+        [
+            {
+                "name": str(item.get("name") or "Subject").strip()[:48],
+                "color": str(item.get("color") or "#0ea5e9").strip()[:20],
+                "label": str(item.get("label") or "").strip()[:24],
+            }
+            for item in raw_colors
+            if isinstance(item, dict) and item.get("name")
+        ][:8]
+        if isinstance(raw_colors, list) and raw_colors
+        else list(DEFAULT_COLOR_MAP)
+    )
+    directive = str(parsed.get("prompt_directive") or "").strip()
+    adapted = adapt_prompt_for_guide(
+        cleaned_prompt,
+        tag,
+        directive=directive,
+        color_map=color_map,
+    )
+
+    return {
+        "title": title,
+        "filename": _slugify_filename(title),
+        "summary": summary,
+        "category": category,
+        "tags": tags,
+        "color_map": color_map,
+        "prompt_directive": adapted["directive"],
+        "script": script_code,
+        "raw_prompt": cleaned_prompt,
+        "prompt_format": detected_format,
+        "adapted_prompt": adapted["prompt"],
+        "video_tag": tag,
+        "duration": float(duration or 6.0),
+        "aspect": str(aspect or "16:9"),
+        "llm_source": f"{target.provider} · {target.model_label}",
+    }
+
+
+@dataclass
+class MotionGuideScript:
+    id: str
+    title: str
+    filename: str
+    script: str
+    raw_prompt: str = ""
+    prompt_format: str = "plain"
+    summary: str = ""
+    category: str = "action"
+    duration: float = 6.0
+    aspect: str = "16:9"
+    color_map: list[dict[str, str]] = field(default_factory=lambda: list(DEFAULT_COLOR_MAP))
+    prompt_directive: str = ""
+    tags: list[str] = field(default_factory=list)
+    origin: str = "h3"
+    llm_source: str = "Manual"
+    starred: bool = False
+    uses: int = 0
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class MotionGuideStore:
+    """Thread-safe JSON persistence for reusable Three.js motion-guide scripts."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.file_path = self.root / "scripts.json"
+        self._lock = threading.Lock()
+
+    def _load_unlocked(self) -> list[dict[str, Any]]:
+        if not self.file_path.is_file():
+            now = time.time()
+            seeded = [
+                {
+                    **item,
+                    "prompt_format": detect_prompt_format(item.get("raw_prompt", "")),
+                    "uses": 0,
+                    "created_at": now - (idx * 60),
+                    "updated_at": now - (idx * 60),
+                }
+                for idx, item in enumerate(STARTER_SCRIPTS)
+            ]
+            self._save_unlocked(seeded)
+            return seeded
+        try:
+            data = json.loads(self.file_path.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [item for item in data if isinstance(item, dict) and item.get("id")]
+        except (OSError, json.JSONDecodeError):
+            pass
+        return []
+
+    def _save_unlocked(self, items: list[dict[str, Any]]) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp = self.file_path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        tmp.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.file_path)
+
+    def list_scripts(self) -> list[dict[str, Any]]:
+        with self._lock:
+            items = self._load_unlocked()
+        return sorted(items, key=lambda x: float(x.get("updated_at") or 0), reverse=True)
+
+    def get_script(self, script_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            for item in self._load_unlocked():
+                if item.get("id") == script_id:
+                    return dict(item)
+        return None
+
+    def save_script(self, payload: dict[str, Any]) -> dict[str, Any]:
+        script_code = str(payload.get("script") or "").strip()
+        if not script_code:
+            raise H3Error("Three.js script code cannot be empty.")
+        title = str(payload.get("title") or "Untitled 3D Guide").strip()[:100]
+        raw_prompt = str(payload.get("raw_prompt") or "").strip()
+        now = time.time()
+        raw_tags = payload.get("tags")
+        if isinstance(raw_tags, str):
+            tags = [t.strip().lstrip("#")[:24] for t in re.split(r"[,\s]+", raw_tags) if t.strip()][:6]
+        elif isinstance(raw_tags, list):
+            tags = [str(t).strip().lstrip("#")[:24] for t in raw_tags if str(t).strip()][:6]
+        else:
+            tags = []
+
+        color_map = payload.get("color_map")
+        if not isinstance(color_map, list) or not color_map:
+            color_map = list(DEFAULT_COLOR_MAP)
+
+        category = str(payload.get("category") or "action").strip().lower()
+        if category not in {"action", "camera", "dialogue", "product"}:
+            category = "action"
+
+        with self._lock:
+            items = self._load_unlocked()
+            req_id = str(payload.get("id") or "").strip()
+            existing = next((x for x in items if x.get("id") == req_id), None) if req_id else None
+            if existing is not None:
+                existing.update(
+                    {
+                        "title": title,
+                        "filename": str(payload.get("filename") or existing.get("filename") or _slugify_filename(title)),
+                        "script": script_code,
+                        "raw_prompt": raw_prompt,
+                        "prompt_format": detect_prompt_format(raw_prompt),
+                        "summary": str(payload.get("summary") or existing.get("summary") or "").strip()[:240],
+                        "category": category,
+                        "duration": max(1.0, min(60.0, float(payload.get("duration") or existing.get("duration") or 6.0))),
+                        "aspect": str(payload.get("aspect") or existing.get("aspect") or "16:9"),
+                        "color_map": color_map,
+                        "prompt_directive": str(payload.get("prompt_directive") or existing.get("prompt_directive") or "").strip(),
+                        "tags": tags,
+                        "origin": str(payload.get("origin") or existing.get("origin") or "h3"),
+                        "llm_source": str(payload.get("llm_source") or existing.get("llm_source") or "Manual"),
+                        "starred": bool(payload.get("starred")) if "starred" in payload else bool(existing.get("starred")),
+                        "updated_at": now,
+                    }
+                )
+                saved = dict(existing)
+            else:
+                record = MotionGuideScript(
+                    id=f"mg-{uuid.uuid4().hex[:10]}",
+                    title=title,
+                    filename=str(payload.get("filename") or _slugify_filename(title)),
+                    script=script_code,
+                    raw_prompt=raw_prompt,
+                    prompt_format=detect_prompt_format(raw_prompt),
+                    summary=str(payload.get("summary") or "").strip()[:240],
+                    category=category,
+                    duration=max(1.0, min(60.0, float(payload.get("duration") or 6.0))),
+                    aspect=str(payload.get("aspect") or "16:9"),
+                    color_map=color_map,
+                    prompt_directive=str(payload.get("prompt_directive") or "").strip(),
+                    tags=tags,
+                    origin=str(payload.get("origin") or "h3"),
+                    llm_source=str(payload.get("llm_source") or "Manual"),
+                    starred=bool(payload.get("starred", False)),
+                    uses=int(payload.get("uses") or 0),
+                    created_at=now,
+                    updated_at=now,
+                ).to_dict()
+                items.insert(0, record)
+                saved = dict(record)
+            self._save_unlocked(items)
+            return saved
+
+    def duplicate_script(self, script_id: str) -> dict[str, Any]:
+        with self._lock:
+            items = self._load_unlocked()
+            source = next((x for x in items if x.get("id") == script_id), None)
+            if source is None:
+                raise H3Error("Saved script not found.")
+            now = time.time()
+            copy = dict(source)
+            copy["id"] = f"mg-{uuid.uuid4().hex[:10]}"
+            copy["title"] = f"{source.get('title', 'Script')} (Copy)"[:100]
+            copy["filename"] = _slugify_filename(copy["title"])
+            copy["uses"] = 0
+            copy["created_at"] = now
+            copy["updated_at"] = now
+            items.insert(0, copy)
+            self._save_unlocked(items)
+            return dict(copy)
+
+    def toggle_star(self, script_id: str) -> dict[str, Any]:
+        with self._lock:
+            items = self._load_unlocked()
+            target = next((x for x in items if x.get("id") == script_id), None)
+            if target is None:
+                raise H3Error("Saved script not found.")
+            target["starred"] = not bool(target.get("starred"))
+            target["updated_at"] = time.time()
+            self._save_unlocked(items)
+            return dict(target)
+
+    def record_use(self, script_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            items = self._load_unlocked()
+            target = next((x for x in items if x.get("id") == script_id), None)
+            if target is None:
+                return None
+            target["uses"] = int(target.get("uses") or 0) + 1
+            target["updated_at"] = time.time()
+            self._save_unlocked(items)
+            return dict(target)
+
+    def delete_script(self, script_id: str) -> bool:
+        with self._lock:
+            items = self._load_unlocked()
+            next_items = [x for x in items if x.get("id") != script_id]
+            if len(next_items) == len(items):
+                return False
+            self._save_unlocked(next_items)
+            return True

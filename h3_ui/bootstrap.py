@@ -352,7 +352,16 @@ def build_ui(
             catalog, services, library=remake_library, followers=followers,
         )
         h3_saved = H3PageState(h3_page_services)
-        demo.h3_routes = (*demo.h3_routes, partial(install_h3_page, services=h3_page_services, pages=h3_saved))
+        from .motion_guides_api import install_motion_guides_api
+        demo.h3_routes = (
+            *demo.h3_routes,
+            partial(install_h3_page, services=h3_page_services, pages=h3_saved),
+            partial(
+                install_motion_guides_api,
+                root=lambda: services.engine_deps.runtime_config().outputs_dir,
+                runtime=services.engine_deps.runtime_config,
+            ),
+        )
         if app_views.storyboard is not None and services.storyboard_handlers is not None:
             from h3_ui.storyboard.tab import build_storyboard_tab
 

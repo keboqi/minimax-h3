@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Compact / Mobile 3D Motion Guide Sheet</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+<style>
+  body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: #065f51; text-decoration: none; }
+  * { box-sizing: border-box; }
+  button, select, textarea { font-family: inherit; }
+  button { cursor: pointer; }
+</style>
+</helmet>
+
+<div style="background: {{pageBg}}; color: {{textColor}}; display: flex; flex-direction: column; min-height: 844px;">
+  <!-- Compact Top Header -->
+  <header style="padding: 12px 14px; background: {{surfaceBg}}; border-bottom: 1px solid {{borderColor}}; display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+    <div style="display: flex; align-items: center; gap: 9px; min-width: 0;">
+      <div style="width: 32px; height: 32px; border-radius: 8px; background: {{softBg}}; border: 1px solid {{accent}}; color: {{inkColor}}; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5"/><path d="M12 12v9"/><path d="M12 12L4 7.5"/></svg>
+      </div>
+      <div style="display: flex; flex-direction: column;">
+        <h1 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; font-weight: 700; color: {{textColor}};">3D Motion Guide</h1>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{mutedColor}};">H3 Format · Auto &lt;Video 2&gt; · 6.0s</span>
+      </div>
+    </div>
+    <a href="Main.dc.html" aria-label="Close mobile sheet" style="min-width: 44px; min-height: 44px; border-radius: 9px; border: 1px solid {{borderColor}}; background: {{surfaceBg}}; color: {{textColor}}; display: inline-flex; align-items: center; justify-content: center;">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </a>
+  </header>
+
+  <!-- Pinned 16:9 Low-Poly Stage Preview -->
+  <section aria-label="3D Stage Preview" style="padding: 12px 14px 10px; background: {{surfaceBg}}; border-bottom: 1px solid {{borderColor}}; display: flex; flex-direction: column; gap: 10px;">
+    <div style="position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: 10px; background: #141f1c; border: 1px solid #2b3c37; overflow: hidden;">
+      <svg viewBox="0 0 360 202" role="img" aria-label="Compact 3D stage preview" style="width: 100%; height: 100%; display: block;">
+        <rect x="0" y="0" width="360" height="202" fill="#15201d"/>
+        <line x1="0" y1="138" x2="360" y2="138" stroke="#293d37" stroke-width="1"/>
+        <polygon points="36,154 146,154 162,132 62,132" fill="#475569" stroke="#94a3b8" stroke-width="1"/>
+        <polygon points="204,154 324,154 338,132 222,132" fill="#475569" stroke="#94a3b8" stroke-width="1"/>
+        <path d="M 105 124 Q 178 64 236 122" fill="none" stroke="#38bdf8" stroke-width="2" stroke-dasharray="5 5"/>
+        <rect x="165" y="72" width="18" height="28" rx="3" fill="#0ea5e9" stroke="#e0f2fe" stroke-width="1.2"/>
+        <circle cx="136" cy="54" r="9" fill="#f97316" stroke="#ffedd5" stroke-width="1.2"/>
+        <rect x="248" y="128" width="28" height="18" fill="#eab308" stroke="#fef08a" stroke-width="1"/>
+      </svg>
+      <span style="position: absolute; top: 8px; left: 8px; padding: 2px 7px; border-radius: 5px; background: rgba(11,19,17,0.82); color: #8ee6cf; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600;">00:02.40 / 00:06.00</span>
+      <span style="position: absolute; top: 8px; right: 8px; padding: 2px 7px; border-radius: 5px; background: rgba(8,127,108,0.92); color: #ffffff; font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 600;">WEBM READY</span>
+    </div>
+
+    <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+      <button type="button" onClick="{{ togglePlay }}" style="min-height: 44px; padding: 0 14px; border-radius: 9px; border: 1px solid {{accent}}; background: {{softBg}}; color: {{inkColor}}; font-size: 13px; font-weight: 700;">{{playLabel}}</button>
+      <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{mutedColor}};">Cyan Runner · Coral Drone · Amber HVAC</span>
+    </div>
+  </section>
+
+  <!-- Segmented Section Tabs -->
+  <div style="padding: 12px 14px 0;">
+    <div role="tablist" aria-label="Mobile studio panels" style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; padding: 3px; border-radius: 10px; background: {{raisedBg}}; border: 1px solid {{borderColor}};">
+      <button type="button" onClick="{{ tabGen }}" aria-selected="{{ isGen }}" style="min-height: 44px; border-radius: 7px; border: none; background: {{ genBg }}; color: {{ genColor }}; font-size: 13px; font-weight: 600;">Generate</button>
+      <button type="button" onClick="{{ tabCode }}" aria-selected="{{ isCode }}" style="min-height: 44px; border-radius: 7px; border: none; background: {{ codeTabBg }}; color: {{ codeTabColor }}; font-size: 13px; font-weight: 600;">Script</button>
+      <button type="button" onClick="{{ tabLib }}" aria-selected="{{ isLib }}" style="min-height: 44px; border-radius: 7px; border: none; background: {{ libBg }}; color: {{ libColor }}; font-size: 13px; font-weight: 600;">Library (6)</button>
+    </div>
+  </div>
+
+  <!-- Tab Body -->
+  <main style="padding: 12px 14px 18px; display: flex; flex-direction: column; gap: 12px; flex: 1;">
+    <sc-if value="{{ isGen }}" hint-placeholder-val="{{ true }}">
+      <div style="background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 10px;">
+        <label style="display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; font-weight: 600;">
+          <span>Script Source</span>
+          <select aria-label="Mobile script source" style="min-height: 44px; padding: 0 10px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{pageBg}}; color: {{textColor}}; font-size: 13px;">
+            <option selected="selected">Gemini · gemini-2.5-pro</option>
+            <option>Local (Basalt) · Qwen4-35B</option>
+            <option>OpenAI-compatible · gpt-4.1</option>
+            <option>Copy / Paste External LLM</option>
+          </select>
+        </label>
+
+        <label style="display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; font-weight: 600;">
+          <span>Raw Scene Prompt</span>
+          <textarea rows="3" style="width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{pageBg}}; color: {{textColor}}; font-size: 13px; line-height: 1.4;">Parkour runner sprints across wet rooftop, leaps alley gap over amber HVAC unit while pursuit drone tracks overhead.</textarea>
+        </label>
+
+        <button type="button" style="min-height: 44px; border-radius: 9px; border: 1px solid {{accent}}; background: {{softBg}}; color: {{inkColor}}; font-size: 13.5px; font-weight: 700;">Generate Three.js Script</button>
+      </div>
+    </sc-if>
+
+    <sc-if value="{{ isCode }}" hint-placeholder-val="{{ false }}">
+      <div style="background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column;">
+        <div style="padding: 9px 12px; border-bottom: 1px solid {{borderColor}}; background: {{raisedBg}}; display: flex; align-items: center; justify-content: space-between;">
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; font-weight: 600;">rooftop_leap_blocking.js</span>
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{inkColor}};">OK · 0 errors</span>
+        </div>
+        <pre style="margin: 0; padding: 12px; background: #182421; color: #d9ebe4; font-family: 'JetBrains Mono', monospace; font-size: 11px; line-height: 1.5; overflow-x: auto;">export function buildScene({ THREE, scene, camera, duration }) {
+  const runner = createLowPolyHumanoid(THREE, 0x0ea5e9);
+  const drone = createDroneRig(THREE, 0xf97316);
+  scene.add(runner, drone);
+  return (t) =&gt; {
+    const p = t / duration;
+    runner.position.x = -4.2 + p * 8.4;
+  };
+}</pre>
+      </div>
+    </sc-if>
+
+    <sc-if value="{{ isLib }}" hint-placeholder-val="{{ false }}">
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <div style="padding: 12px; border-radius: 10px; border: 1.5px solid {{accent}}; background: {{softBg}}; display: flex; justify-content: space-between; align-items: center;">
+          <div style="display: flex; flex-direction: column; gap: 2px;">
+            <strong style="font-size: 13.5px;">Rooftop Parkour Leap</strong>
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{inkColor}};">6.0s · 16:9 · H3</span>
+          </div>
+          <span style="font-size: 12px; font-weight: 700; color: {{inkColor}};">Active</span>
+        </div>
+        <div style="padding: 12px; border-radius: 10px; border: 1px solid {{borderColor}}; background: {{surfaceBg}}; display: flex; justify-content: space-between; align-items: center;">
+          <div style="display: flex; flex-direction: column; gap: 2px;">
+            <strong style="font-size: 13.5px;">Cafe Over-Shoulder Two-Shot</strong>
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{mutedColor}};">8.0s · 16:9 · Storyboard</span>
+          </div>
+          <span style="font-size: 12px; font-weight: 600; color: {{inkColor}};">Load</span>
+        </div>
+        <div style="padding: 12px; border-radius: 10px; border: 1px solid {{borderColor}}; background: {{surfaceBg}}; display: flex; justify-content: space-between; align-items: center;">
+          <div style="display: flex; flex-direction: column; gap: 2px;">
+            <strong style="font-size: 13.5px;">360° Turntable Hero Orbit</strong>
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{mutedColor}};">5.0s · 1:1 · H3</span>
+          </div>
+          <span style="font-size: 12px; font-weight: 600; color: {{inkColor}};">Load</span>
+        </div>
+      </div>
+    </sc-if>
+  </main>
+
+  <!-- Sticky Bottom Action Bar -->
+  <footer style="padding: 12px 14px; background: {{surfaceBg}}; border-top: 1px solid {{borderColor}}; display: flex; flex-direction: column; gap: 8px;">
+    <button type="button" onClick="{{ applyGuide }}" style="min-height: 46px; width: 100%; border-radius: 10px; border: 1px solid {{accent}}; background: {{accent}}; color: {{accentInk}}; font-size: 14px; font-weight: 700;">{{applyLabel}}</button>
+  </footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light"},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      tab: 'gen',
+      playing: false,
+      applied: false
+    };
+  }
+
+  renderVals() {
+    const dark = (this.props.theme ?? 'light') === 'dark';
+    const surfaceBg = dark ? '#192522' : '#ffffff';
+    const pageBg = dark ? '#111b18' : '#f2f5f3';
+    const raisedBg = dark ? '#20362f' : '#edf4f1';
+    const borderColor = dark ? '#34463e' : '#dbe3df';
+    const textColor = dark ? '#e9f1ed' : '#202e2b';
+    const mutedColor = dark ? '#a9bdb3' : '#596963';
+    const accent = dark ? '#66d8bb' : '#087f6c';
+    const accentInk = dark ? '#0b2a23' : '#ffffff';
+    const softBg = dark ? '#1f3d35' : '#e3f1ec';
+    const inkColor = dark ? '#8ee6cf' : '#065f51';
+
+    const t = this.state.tab;
+    return {
+      surfaceBg,
+      pageBg,
+      raisedBg,
+      borderColor,
+      textColor,
+      mutedColor,
+      accent,
+      accentInk,
+      softBg,
+      inkColor,
+      playLabel: this.state.playing ? 'Pause' : 'Play',
+      applyLabel: this.state.applied ? 'Attached to <Video 2>' : 'Record & Apply to <Video 2>',
+      isGen: t === 'gen',
+      isCode: t === 'code',
+      isLib: t === 'lib',
+      genBg: t === 'gen' ? surfaceBg : 'transparent',
+      genColor: t === 'gen' ? textColor : mutedColor,
+      codeTabBg: t === 'code' ? surfaceBg : 'transparent',
+      codeTabColor: t === 'code' ? textColor : mutedColor,
+      libBg: t === 'lib' ? surfaceBg : 'transparent',
+      libColor: t === 'lib' ? textColor : mutedColor,
+      togglePlay: () => this.setState({ playing: !this.state.playing }),
+      applyGuide: () => this.setState({ applied: true }),
+      tabGen: () => this.setState({ tab: 'gen' }),
+      tabCode: () => this.setState({ tab: 'code' }),
+      tabLib: () => this.setState({ tab: 'lib' })
+    };
+  }
+}
+</script>
+</body>
+</html>

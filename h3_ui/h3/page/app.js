@@ -320,17 +320,65 @@
     const used = tag ? app.s.prompt.includes(tag) : false;
     const chip = !tag ? null : binding?.unresolved ? h("span", {class: "chip warn", text: "replaced · confirm"})
       : h("span", {class: used ? "chip good" : "chip warn", text: used ? "in prompt" : "not in prompt yet"});
+    const guideInfo = slot.startsWith("ref_video_") && window.MotionGuideKit?.registry
+      ? window.MotionGuideKit.registry.get(item.name)
+      : null;
+    const videoIndexMatch = slot.match(/^ref_video_(\d+)$/);
+    const videoIndex = videoIndexMatch ? Number(videoIndexMatch[1]) : null;
     return dropTarget(h("div", {class: "pic"}, thumb(item, title),
       h("div", {class: "body"},
         h("div", {class: "row tightrow"}, h("strong", {class: "small", text: title}), chip,
+          guideInfo ? h("span", {class: "mg-guide-badge", text: "3D GUIDE"}) : null,
           binding ? h("span", {class: "small muted mono", text: `engine ${binding.engine}`}) : null),
         h("span", {class: "small muted detail", text: item.detail}),
         h("div", {class: "row tightrow"},
           tag ? h("button", {type: "button", class: "btn compact tag", text: `+ ${tag}`, title: "Add this tag to the prompt", disabled: Boolean(binding?.unresolved), onclick: () => insertTag(tag)}) : null,
+          guideInfo ? h("button", {type: "button", class: "btn compact", text: "Edit 3D", onclick: () => openMotionGuide({editSlotIndex: videoIndex, scriptId: guideInfo.scriptId})}) : null,
           h("button", {type: "button", class: "btn compact", text: "Replace", onclick: () => pickFile(slot)}),
           library ? h("button", {type: "button", class: "btn compact", text: "Media library", onclick: () => openLibrary(slot)}) : null,
           h("button", {type: "button", class: "btn compact quiet", text: "Remove", onclick: () => clearSlot(slot)})))),
       () => slot);
+  };
+
+  const openMotionGuide = ({editSlotIndex = null, scriptId = null, initialTab = "studio"} = {}) => {
+    if (!window.MotionGuideKit) return toast("3D Motion Guide kit is not loaded.", true);
+    const existingVideos = [];
+    for (let i = 1; i <= 3; i += 1) {
+      const m = app.s?.media?.[`ref_video_${i}`];
+      if (m) existingVideos.push({index: i, slot: `ref_video_${i}`, tag: `<Video ${i}>`, name: m.name});
+    }
+    window.MotionGuideKit.open({
+      host: "h3",
+      contextLabel: "MiniMax H3",
+      prompt: $("prompt")?.value ?? app.s?.prompt ?? "",
+      duration: Number(v("duration")) || 6.0,
+      width: Number(v("width")) || 832,
+      height: Number(v("height")) || 480,
+      mode: v("mode"),
+      existingVideos,
+      editSlotIndex,
+      scriptId,
+      initialTab,
+      onApply: async ({videoBlob, filename, targetSlot, videoTag, updatedPrompt, switchMode}) => {
+        if (switchMode) {
+          await change("mode", {mode: "Reference media"});
+        }
+        const file = new File([videoBlob], filename, {type: videoBlob.type || "video/webm"});
+        const form = new FormData();
+        form.append("file", file, filename);
+        take(await post(`/media/upload?slot=${encodeURIComponent(targetSlot)}`, form, {form: true}));
+        if (updatedPrompt) {
+          app.previous = $("prompt").value;
+          $("prompt").value = updatedPrompt;
+          syncPromptMirror();
+          app.s.prompt = updatedPrompt;
+          app.enhanceNote = `3D Motion Guide attached to ${videoTag} and prompt adapted.`;
+          await savePrompt();
+        } else {
+          toast(`3D Motion Guide attached to ${videoTag}.`);
+        }
+      },
+    });
   };
 
   const renderReferences = () => {
@@ -348,6 +396,7 @@
       const free = nextSlot(prefix, limit);
       adders.push(h("button", {type: "button", class: "empty-slot", disabled: !free, text: `+ ${kind} · ${filled} of ${limit}`, onclick: () => pickFile(free)}));
       if (kind === "Picture") adders.push(h("button", {type: "button", class: "empty-slot", disabled: !free, text: "+ From Media library", onclick: () => openLibrary(free)}));
+      if (kind === "Video") adders.push(h("button", {type: "button", class: "empty-slot", text: "+ 3D Motion Guide", onclick: () => openMotionGuide()}));
     }
     $("reference-count").textContent = count ? `${count} added` : "";
     $("reference-list").replaceChildren(...cards);
@@ -910,6 +959,7 @@
       app.enhanceContext = promptContext();
       take(await post("/enhance"));
     }));
+    $("motion-guide")?.addEventListener("click", () => openMotionGuide());
     $("accept").addEventListener("click", guard(async () => {
       const proposal = app.suggestion;
       app.suggestion = null;

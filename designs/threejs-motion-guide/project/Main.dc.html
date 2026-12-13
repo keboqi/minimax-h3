@@ -1,0 +1,578 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shared 3D Motion Guide Modal — Studio &amp; Live Preview</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+<style>
+  body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: #065f51; text-decoration: none; }
+  a:hover { color: #087f6c; }
+  * { box-sizing: border-box; }
+  button, input, textarea, select { font-family: inherit; }
+  button { cursor: pointer; }
+  .mg-btn:hover { filter: brightness(0.97); }
+  .mg-primary:hover { filter: brightness(1.07); }
+  .mg-tab:hover { opacity: 0.92; }
+</style>
+</helmet>
+
+<div style="min-height: 100vh; background: {{backdropBg}}; color: {{textColor}}; padding: 20px; display: flex; align-items: stretch; justify-content: center;">
+  <!-- Shared Dialog Container -->
+  <div role="dialog" aria-label="3D Motion Guide Studio" style="width: 100%; max-width: 1380px; background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 16px; box-shadow: 0 20px 50px rgba(10, 22, 19, 0.16); display: flex; flex-direction: column; overflow: hidden;">
+
+    <!-- Dialog Header -->
+    <header style="padding: 14px 20px; border-bottom: 1px solid {{borderColor}}; background: {{surfaceBg}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; min-width: 0;">
+        <div style="width: 36px; height: 36px; border-radius: 10px; background: {{softBg}}; border: 1px solid {{accent}}; color: {{inkColor}}; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/>
+            <path d="M12 12l8-4.5"/>
+            <path d="M12 12v9"/>
+            <path d="M12 12L4 7.5"/>
+          </svg>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 1px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+            <h1 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 16px; font-weight: 700; letter-spacing: -0.015em; color: {{textColor}};">3D Motion Guide</h1>
+            <span style="padding: 2px 9px; border-radius: 999px; background: {{softBg}}; color: {{inkColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">{{hostBadge}}</span>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; color: {{mutedColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 500;">Three.js r169 · Client WebM</span>
+          </div>
+          <span style="font-size: 12.5px; color: {{mutedColor}};">Prototype blocking &amp; camera movement with color-coded low-poly actors, render client-side, and auto-attach to the active &lt;Video N&gt; slot.</span>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+        <!-- Shared Component Mode Switch -->
+        <nav aria-label="Motion guide sections" style="display: inline-flex; gap: 2px; padding: 3px; border-radius: 9px; background: {{raisedBg}}; border: 1px solid {{borderColor}};">
+          <button type="button" aria-pressed="true" style="min-height: 32px; padding: 4px 12px; border-radius: 6px; border: 1px solid {{borderColor}}; background: {{surfaceBg}}; color: {{textColor}}; font-size: 13px; font-weight: 600;">Studio</button>
+          <a href="ScriptLibrary.dc.html" style="min-height: 32px; padding: 4px 12px; border-radius: 6px; background: transparent; color: {{mutedColor}}; font-size: 13px; font-weight: 500; display: inline-flex; align-items: center; gap: 6px;">
+            <span>Script Library</span>
+            <span style="padding: 1px 6px; border-radius: 999px; background: {{softBg}}; color: {{inkColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">6</span>
+          </a>
+        </nav>
+
+        <a href="HostIntegrations.dc.html" class="mg-btn" style="min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{surfaceBg}}; color: {{textColor}}; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px;">
+          <span>Host Context</span>
+        </a>
+
+        <button type="button" aria-label="Close 3D Motion Guide" style="width: 34px; height: 34px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{surfaceBg}}; color: {{mutedColor}}; display: inline-flex; align-items: center; justify-content: center;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 2-Column Workspace -->
+    <div style="display: flex; flex-wrap: wrap; flex: 1; min-height: 0; background: {{pageBg}};">
+
+      <!-- LEFT COLUMN: 3D Stage Preview, Timeline & Client-Side Video Capture -->
+      <section aria-label="3D Stage and Video Capture" style="flex: 1.15 1 600px; min-width: 0; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; border-right: 1px solid {{borderColor}};">
+
+        <!-- Stage Top Bar -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 14px; font-weight: 700; color: {{textColor}};">Live Three.js Stage</span>
+            <span style="padding: 2px 8px; border-radius: 6px; background: {{softBg}}; color: {{inkColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">16:9 · 832×480 · 24fps</span>
+          </div>
+
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+            <div role="group" aria-label="Camera mode" style="display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: {{raisedBg}}; border: 1px solid {{borderColor}};">
+              <button type="button" onClick="{{ setCamShot }}" aria-pressed="{{ isCamShot }}" style="min-height: 28px; padding: 0 10px; border-radius: 6px; border: none; background: {{ camShotBg }}; color: {{ camShotColor }}; font-size: 12px; font-weight: 600;">Shot Camera</button>
+              <button type="button" onClick="{{ setCamOrbit }}" aria-pressed="{{ isCamOrbit }}" style="min-height: 28px; padding: 0 10px; border-radius: 6px; border: none; background: {{ camOrbitBg }}; color: {{ camOrbitColor }}; font-size: 12px; font-weight: 600;">Orbit Inspect</button>
+            </div>
+            <button type="button" onClick="{{ toggleGrid }}" aria-pressed="{{ showGrid }}" style="min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{surfaceBg}}; color: {{textColor}}; font-size: 12px; font-weight: 500;">Grid: {{gridLabel}}</button>
+          </div>
+        </div>
+
+        <!-- 16:9 Interactive Low-Poly Viewport Mockup -->
+        <div style="position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: 12px; border: 1px solid #2b3c37; background: #131c1a; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between;">
+          <!-- Viewport SVG representing Three.js Low-Poly Blocking Scene -->
+          <svg viewBox="0 0 800 450" role="img" aria-label="Low-poly Three.js prototype stage showing Cyan Runner leaping across rooftops, Coral Pursuit Drone tracking from above, and camera path arc" style="position: absolute; inset: 0; width: 100%; height: 100%;">
+            <!-- Sky / studio backdrop -->
+            <rect x="0" y="0" width="800" height="450" fill="#15201d"/>
+            <!-- Horizon subtle band -->
+            <rect x="0" y="210" width="800" height="240" fill="#101917"/>
+            <!-- Perspective Grid -->
+            <sc-if value="{{ showGrid }}" hint-placeholder-val="{{ true }}">
+              <g stroke="#293d37" stroke-width="1">
+                <line x1="0" y1="260" x2="800" y2="260"/>
+                <line x1="0" y1="305" x2="800" y2="305"/>
+                <line x1="0" y1="360" x2="800" y2="360"/>
+                <line x1="0" y1="425" x2="800" y2="425"/>
+                <line x1="400" y1="210" x2="40" y2="450"/>
+                <line x1="400" y1="210" x2="180" y2="450"/>
+                <line x1="400" y1="210" x2="310" y2="450"/>
+                <line x1="400" y1="210" x2="400" y2="450"/>
+                <line x1="400" y1="210" x2="490" y2="450"/>
+                <line x1="400" y1="210" x2="620" y2="450"/>
+                <line x1="400" y1="210" x2="760" y2="450"/>
+              </g>
+            </sc-if>
+
+            <!-- Background low-poly buildings (Slate #475569 / #334155) -->
+            <polygon points="40,245 145,245 145,120 40,135" fill="#2c3a44" stroke="#475569" stroke-width="1.2"/>
+            <polygon points="145,245 190,235 190,135 145,120" fill="#1f2a32" stroke="#475569" stroke-width="1.2"/>
+            <polygon points="610,255 745,255 745,110 610,128" fill="#2c3a44" stroke="#475569" stroke-width="1.2"/>
+            <polygon points="565,245 610,255 610,128 565,140" fill="#1f2a32" stroke="#475569" stroke-width="1.2"/>
+
+            <!-- Left Rooftop Platform (Slate Blue) -->
+            <polygon points="90,340 325,340 365,295 155,295" fill="#475569" stroke="#94a3b8" stroke-width="1.5"/>
+            <polygon points="90,340 325,340 325,430 90,430" fill="#334155" stroke="#64748b" stroke-width="1.2"/>
+            <polygon points="325,340 365,295 365,380 325,430" fill="#1e293b" stroke="#64748b" stroke-width="1.2"/>
+
+            <!-- Right Rooftop Platform (Slate Blue) -->
+            <polygon points="455,340 705,340 735,295 495,295" fill="#475569" stroke="#94a3b8" stroke-width="1.5"/>
+            <polygon points="455,340 705,340 705,430 455,430" fill="#334155" stroke="#64748b" stroke-width="1.2"/>
+            <polygon points="455,340 495,295 495,380 455,430" fill="#1e293b" stroke="#64748b" stroke-width="1.2"/>
+
+            <!-- Amber HVAC Crate Prop (#eab308 / #ca8a04) -->
+            <polygon points="545,315 615,315 632,298 562,298" fill="#facc15" stroke="#fef08a" stroke-width="1.2"/>
+            <polygon points="545,315 615,315 615,355 545,355" fill="#eab308" stroke="#ca8a04" stroke-width="1.2"/>
+            <polygon points="615,315 632,298 632,336 615,355" fill="#a16207" stroke="#ca8a04" stroke-width="1.2"/>
+
+            <!-- Motion Arc Trajectory (Cyan dashed) -->
+            <path d="M 245 275 Q 390 155 515 268" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-dasharray="6 6" opacity="0.9"/>
+            <circle cx="245" cy="275" r="4" fill="#38bdf8"/>
+            <circle cx="515" cy="268" r="4" fill="#38bdf8"/>
+
+            <!-- Actor A: Low-Poly Cyan Runner (#0ea5e9) positioned by timeline step -->
+            <g transform="{{ actorTransform }}">
+              <!-- Shadow on rooftop -->
+              <ellipse cx="0" cy="68" rx="22" ry="6" fill="rgba(0,0,0,0.4)"/>
+              <!-- Head (octahedron/box) -->
+              <rect x="-11" y="-58" width="22" height="22" rx="4" fill="#38bdf8" stroke="#e0f2fe" stroke-width="1.5"/>
+              <!-- Torso -->
+              <polygon points="-16,-32 16,-32 12,12 -12,12" fill="#0ea5e9" stroke="#bae6fd" stroke-width="1.5"/>
+              <!-- Arms (dynamic sprint/leap pose) -->
+              <line x1="-14" y1="-24" x2="-36" y2="-4" stroke="#7dd3fc" stroke-width="8" stroke-linecap="round"/>
+              <line x1="14" y1="-24" x2="36" y2="-36" stroke="#7dd3fc" stroke-width="8" stroke-linecap="round"/>
+              <!-- Legs -->
+              <line x1="-7" y1="12" x2="-24" y2="48" stroke="#0284c7" stroke-width="9" stroke-linecap="round"/>
+              <line x1="7" y1="12" x2="26" y2="38" stroke="#0284c7" stroke-width="9" stroke-linecap="round"/>
+              <!-- Joint pins -->
+              <circle cx="0" cy="-12" r="3" fill="#ffffff"/>
+            </g>
+
+            <!-- Actor B: Low-Poly Coral Pursuit Drone (#f97316) -->
+            <g transform="{{ droneTransform }}">
+              <polygon points="-24,0 0,-12 24,0 0,12" fill="#f97316" stroke="#ffedd5" stroke-width="1.5"/>
+              <circle cx="0" cy="0" r="5" fill="#fff7ed"/>
+              <line x1="-30" y1="-10" x2="-14" y2="-4" stroke="#fdba74" stroke-width="3"/>
+              <line x1="30" y1="-10" x2="14" y2="-4" stroke="#fdba74" stroke-width="3"/>
+              <!-- Search cone -->
+              <polygon points="0,10 -28,72 28,72" fill="rgba(249, 115, 22, 0.16)"/>
+            </g>
+
+            <!-- Camera Path Indicator (in Orbit Inspect mode) -->
+            <sc-if value="{{ isCamOrbit }}" hint-placeholder-val="{{ false }}">
+              <g>
+                <path d="M 160 390 Q 380 355 595 370" fill="none" stroke="#66d8bb" stroke-width="2" stroke-dasharray="4 4"/>
+                <polygon points="365,368 388,358 388,378" fill="#66d8bb"/>
+                <rect x="388" y="360" width="22" height="16" rx="2" fill="#087f6c" stroke="#66d8bb" stroke-width="1.5"/>
+              </g>
+            </sc-if>
+          </svg>
+
+          <!-- Top Viewport Overlay HUD -->
+          <div style="position: relative; z-index: 2; padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; pointer-events: none;">
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <span style="padding: 3px 8px; border-radius: 6px; background: rgba(12, 20, 18, 0.78); border: 1px solid rgba(102, 216, 187, 0.35); color: #8ee6cf; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">{{camHudLabel}}</span>
+              <span style="padding: 3px 8px; border-radius: 6px; background: rgba(12, 20, 18, 0.78); color: #d5e3dd; font-family: 'JetBrains Mono', monospace; font-size: 11px;">{{timecode}} / 00:06.00</span>
+            </div>
+            <sc-if value="{{ isRendered }}" hint-placeholder-val="{{ true }}">
+              <span style="padding: 3px 9px; border-radius: 6px; background: rgba(8, 127, 108, 0.9); color: #ffffff; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">GUIDE READY · WEBM</span>
+            </sc-if>
+          </div>
+
+          <!-- Bottom Viewport Safe-Frame Hint -->
+          <div style="position: relative; z-index: 2; padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; background: linear-gradient(to top, rgba(10,16,15,0.82), rgba(10,16,15,0));">
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #b8ccc3;">{{beatCaption}}</span>
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #8ee6cf;">FOV 42° · Dolly Right + Pan</span>
+          </div>
+        </div>
+
+        <!-- Playback & Keyframe Scrub Bar -->
+        <div style="background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 10px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+            <button type="button" onClick="{{ togglePlay }}" style="min-height: 32px; padding: 0 12px; border-radius: 7px; border: 1px solid {{accent}}; background: {{softBg}}; color: {{inkColor}}; font-size: 12.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              <span>{{playLabel}}</span>
+            </button>
+
+            <!-- Interactive Keyframe Beat Selector -->
+            <div role="group" aria-label="Timeline beat scrub" style="display: flex; flex: 1; min-width: 220px; gap: 4px;">
+              <sc-for list="{{beats}}" as="b" hint-placeholder-count="4">
+                <button type="button" onClick="{{ b.pick }}" aria-pressed="{{ b.active }}" style="flex: 1; min-height: 30px; padding: 3px 6px; border-radius: 6px; border: 1px solid {{ b.border }}; background: {{ b.bg }}; color: {{ b.color }}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600; text-align: center;">
+                  {{ b.label }}
+                </button>
+              </sc-for>
+            </div>
+
+            <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: {{mutedColor}};">
+              <span>Duration</span>
+              <select aria-label="Guide duration" style="min-height: 30px; padding: 2px 8px; border-radius: 6px; border: 1px solid {{borderColor}}; background: {{pageBg}}; color: {{textColor}}; font-family: 'JetBrains Mono', monospace; font-size: 12px;">
+                <option value="5">5.0s</option>
+                <option value="6" selected="selected">6.0s (Synced)</option>
+                <option value="8">8.0s</option>
+                <option value="10">10.0s</option>
+              </select>
+            </label>
+          </div>
+
+          <!-- Color-Coded Entity Legend -->
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; border-top: 1px solid {{borderColor}};">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+              <span style="font-size: 11.5px; font-weight: 600; color: {{mutedColor}};">Color Map:</span>
+              <span style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: {{textColor}};">
+                <span style="width: 10px; height: 10px; border-radius: 3px; background: #0ea5e9; display: inline-block;"></span>
+                <span>Runner (Cyan)</span>
+              </span>
+              <span style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: {{textColor}};">
+                <span style="width: 10px; height: 10px; border-radius: 3px; background: #f97316; display: inline-block;"></span>
+                <span>Drone (Coral)</span>
+              </span>
+              <span style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: {{textColor}};">
+                <span style="width: 10px; height: 10px; border-radius: 3px; background: #eab308; display: inline-block;"></span>
+                <span>HVAC Crate (Amber)</span>
+              </span>
+              <span style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: {{textColor}};">
+                <span style="width: 10px; height: 10px; border-radius: 3px; background: #475569; display: inline-block;"></span>
+                <span>Rooftops (Slate)</span>
+              </span>
+            </div>
+            <span style="font-size: 11.5px; color: {{mutedColor}};">Distinct flat hues improve H3 pose &amp; motion lock</span>
+          </div>
+        </div>
+
+        <!-- Client-Side Capture & Apply Card -->
+        <div style="background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <strong style="font-size: 13.5px; color: {{textColor}};">Client-Side Guide Video</strong>
+              <span style="padding: 2px 8px; border-radius: 999px; background: {{captureBadgeBg}}; color: {{captureBadgeColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">{{captureStatus}}</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <button type="button" onClick="{{ triggerRender }}" class="mg-btn" style="min-height: 32px; padding: 0 11px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{raisedBg}}; color: {{textColor}}; font-size: 12.5px; font-weight: 600;">Re-render WebM</button>
+              <button type="button" onClick="{{ toggleSaved }}" class="mg-btn" style="min-height: 32px; padding: 0 11px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{surfaceBg}}; color: {{textColor}}; font-size: 12.5px; font-weight: 600;">{{saveBtnLabel}}</button>
+            </div>
+          </div>
+
+          <label style="display: flex; align-items: flex-start; gap: 9px; font-size: 12.5px; color: {{textColor}}; cursor: pointer;">
+            <input type="checkbox" checked="{{ autoUpdatePrompt }}" onChange="{{ toggleAutoUpdate }}" style="margin-top: 2px; accent-color: #087f6c;" />
+            <span>Auto-adapt prompt (<strong>{{promptFormatLabel}}</strong>) to follow <strong>{{videoTag}}</strong> poses, trajectories &amp; camera while preserving existing refs &amp; audio sections.</span>
+          </label>
+
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-top: 4px;">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+              <span style="font-size: 12px; font-weight: 600; color: {{mutedColor}};">Target slot:</span>
+              <div role="group" aria-label="Target video reference slot" style="display: inline-flex; gap: 2px; padding: 2px; border-radius: 7px; background: {{raisedBg}}; border: 1px solid {{borderColor}};">
+                <sc-for list="{{slotOptions}}" as="sl" hint-placeholder-count="3">
+                  <button type="button" onClick="{{ sl.pick }}" aria-pressed="{{ sl.active }}" style="min-height: 26px; padding: 0 8px; border-radius: 5px; border: none; background: {{ sl.bg }}; color: {{ sl.color }}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">{{ sl.label }}</button>
+                </sc-for>
+              </div>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{mutedColor}};">{{slotNote}}</span>
+            </div>
+            <button type="button" onClick="{{ applyGuide }}" class="mg-primary" style="min-height: 40px; padding: 0 18px; border-radius: 9px; border: 1px solid {{accent}}; background: {{accent}}; color: {{accentInk}}; font-size: 13.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 8px;">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+              <span>{{applyBtnLabel}}</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN: Script Generator (Built-in LLM / Copy-Paste), Code Editor & Prompt Diff -->
+      <section aria-label="Script Generator and Editor" style="flex: 1 1 520px; min-width: 0; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px;">
+
+        <!-- Generation Source Tabs -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+          <div role="group" aria-label="Script source" style="display: inline-flex; gap: 2px; padding: 3px; border-radius: 9px; background: {{raisedBg}}; border: 1px solid {{borderColor}};">
+            <button type="button" onClick="{{ setModeLLM }}" aria-pressed="{{ isModeLLM }}" style="min-height: 32px; padding: 4px 12px; border-radius: 6px; border: none; background: {{ llmTabBg }}; color: {{ llmTabColor }}; font-size: 12.5px; font-weight: 600;">Built-in LLM</button>
+            <button type="button" onClick="{{ setModeCopy }}" aria-pressed="{{ isModeCopy }}" style="min-height: 32px; padding: 4px 12px; border-radius: 6px; border: none; background: {{ copyTabBg }}; color: {{ copyTabColor }}; font-size: 12.5px; font-weight: 600;">Copy / Paste External</button>
+          </div>
+
+          <a href="ScriptLibrary.dc.html" style="font-size: 12.5px; font-weight: 600; color: {{inkColor}}; text-decoration: underline;">Load saved script</a>
+        </div>
+
+        <!-- Panel A: Built-in LLM Generator -->
+        <sc-if value="{{ isModeLLM }}" hint-placeholder-val="{{ true }}">
+          <div style="background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 10px;">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+              <label for="mg-llm-select" style="font-size: 12.5px; font-weight: 600; color: {{textColor}};">LLM Provider &amp; Model</label>
+              <select id="mg-llm-select" style="min-height: 32px; padding: 4px 10px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{pageBg}}; color: {{textColor}}; font-size: 12.5px; min-width: 240px;">
+                <option value="gemini" selected="selected">Gemini · gemini-2.5-pro (Global)</option>
+                <option value="basalt">Local (Basalt) · Qwen4-35B-A3B NVFP4</option>
+                <option value="openai">OpenAI-compatible · gpt-4.1</option>
+              </select>
+            </div>
+
+            <div style="display: flex; flex-direction: column; gap: 6px;">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;">
+                <div style="display: flex; align-items: center; gap: 7px;">
+                  <label for="mg-raw-prompt" style="font-size: 12.5px; font-weight: 600; color: {{textColor}};">Source Prompt <span style="font-weight: 400; color: {{mutedColor}};">({{hostName}})</span></label>
+                  <span style="padding: 1px 7px; border-radius: 999px; background: {{softBg}}; color: {{inkColor}}; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600;">Auto: {{promptFormatLabel}}</span>
+                </div>
+                <div role="group" aria-label="Preview input prompt format" style="display: inline-flex; gap: 2px; padding: 2px; border-radius: 7px; background: {{raisedBg}}; border: 1px solid {{borderColor}};">
+                  <button type="button" onClick="{{ setFmtH3 }}" aria-pressed="{{ isFmtH3 }}" style="min-height: 24px; padding: 0 8px; border-radius: 5px; border: none; background: {{ fmtH3Bg }}; color: {{ fmtH3Color }}; font-size: 11px; font-weight: 600;">H3 Format</button>
+                  <button type="button" onClick="{{ setFmtPlain }}" aria-pressed="{{ isFmtPlain }}" style="min-height: 24px; padding: 0 8px; border-radius: 5px; border: none; background: {{ fmtPlainBg }}; color: {{ fmtPlainColor }}; font-size: 11px; font-weight: 600;">Plain Text</button>
+                </div>
+              </div>
+              <sc-if value="{{ isFmtH3 }}" hint-placeholder-val="{{ true }}">
+                <textarea id="mg-raw-prompt" rows="3" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{pageBg}}; color: {{textColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; line-height: 1.45; resize: vertical;">integrated_multimodal_description: [Shot 1] Wide tracking shot matching the rain mood of &lt;Video 1&gt;. A runner wearing &lt;Picture 1&gt; sprints across a wet rooftop and leaps over an amber HVAC unit while a pursuit drone tracks overhead.
+overall_soundscape: Heavy rain on concrete, wet footsteps, distant rotor hum.
+non_diegetic_music: Tense percussive synth pulse.</textarea>
+              </sc-if>
+              <sc-if value="{{ isFmtPlain }}" hint-placeholder-val="{{ false }}">
+                <textarea id="mg-raw-prompt-plain" rows="3" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{pageBg}}; color: {{textColor}}; font-size: 13px; line-height: 1.45; resize: vertical;">A parkour runner in a neon rain jacket sprints across a wet concrete rooftop, leaps across a narrow alley gap over an amber HVAC unit, and lands in a roll while a small pursuit drone tracks overhead. Smooth side-dolly camera.</textarea>
+              </sc-if>
+            </div>
+
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+              <div style="display: flex; flex-wrap: wrap; gap: 5px;">
+                <span style="padding: 3px 8px; border-radius: 6px; background: {{softBg}}; color: {{inkColor}}; font-size: 11.5px; font-weight: 600;">Low-Poly Mannequins</span>
+                <span style="padding: 3px 8px; border-radius: 6px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; color: {{mutedColor}}; font-size: 11.5px; font-weight: 500;">Distinct Actor Colors</span>
+              </div>
+              <button type="button" onClick="{{ generateScript }}" class="mg-primary" style="min-height: 34px; padding: 0 14px; border-radius: 8px; border: 1px solid {{accent}}; background: {{accent}}; color: {{accentInk}}; font-size: 13px; font-weight: 600;">Generate Three.js Script</button>
+            </div>
+          </div>
+        </sc-if>
+
+        <!-- Panel B: Copy / Paste External LLM Mode -->
+        <sc-if value="{{ isModeCopy }}" hint-placeholder-val="{{ false }}">
+          <div style="background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 10px;">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+              <strong style="font-size: 13px; color: {{textColor}};">Use any external LLM (Claude, ChatGPT, DeepSeek)</strong>
+              <button type="button" onClick="{{ copyMetaPrompt }}" class="mg-btn" style="min-height: 32px; padding: 0 12px; border-radius: 7px; border: 1px solid {{accent}}; background: {{softBg}}; color: {{inkColor}}; font-size: 12.5px; font-weight: 600;">{{copyPromptLabel}}</button>
+            </div>
+            <p style="margin: 0; font-size: 12.5px; color: {{mutedColor}}; line-height: 1.45;">Step 1: Copy the structured Three.js contract prompt (includes your raw prompt, 6.0s duration, 16:9 aspect, and color-coding rules). Step 2: Paste the returned JavaScript into the editor below and press <strong>Run in Stage</strong>.</p>
+          </div>
+        </sc-if>
+
+        <!-- Three.js Script Editor -->
+        <div style="background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; flex: 1; min-height: 240px;">
+          <div style="padding: 9px 12px; border-bottom: 1px solid {{borderColor}}; background: {{raisedBg}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 600; color: {{textColor}};">rooftop_leap_blocking.js</span>
+              <span style="padding: 2px 7px; border-radius: 999px; background: {{softBg}}; color: {{inkColor}}; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600;">OK · 0 errors</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <button type="button" onClick="{{ runScript }}" class="mg-btn" style="min-height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid {{borderColor}}; background: {{surfaceBg}}; color: {{textColor}}; font-size: 12px; font-weight: 600;">Run in Stage</button>
+            </div>
+          </div>
+
+          <pre style="margin: 0; padding: 12px 14px; background: {{codeBg}}; color: {{codeText}}; font-family: 'JetBrains Mono', monospace; font-size: 11.8px; line-height: 1.55; overflow: auto; flex: 1;">// Contract: export function buildScene({ THREE, scene, camera, duration })
+export function buildScene({ THREE, scene, camera, duration }) {
+  scene.background = new THREE.Color(0x15201d);
+  const slate = new THREE.MeshLambertMaterial({ color: 0x475569 });
+  const cyan  = new THREE.MeshLambertMaterial({ color: 0x0ea5e9 }); // Runner
+  const coral = new THREE.MeshLambertMaterial({ color: 0xf97316 }); // Drone
+  const amber = new THREE.MeshLambertMaterial({ color: 0xeab308 }); // HVAC
+
+  const runner = createLowPolyHumanoid(THREE, cyan);
+  const drone  = createDroneRig(THREE, coral);
+  scene.add(buildRooftops(THREE, slate), buildCrate(THREE, amber), runner, drone);
+
+  return function update(t) { // t in [0, duration]
+    const p = Math.min(1, t / duration);
+    runner.position.set(-4.2 + p * 8.4, p &gt; 0.35 &amp;&amp; p &lt; 0.72 ? Math.sin((p - 0.35) / 0.37 * Math.PI) * 2.1 : 0, 0);
+    drone.position.set(-5.0 + p * 8.8, 3.1 + Math.sin(t * 4) * 0.15, -1.2);
+    camera.position.set(-2.5 + p * 5.2, 2.2, 8.6);
+    camera.lookAt(runner.position.x, 1.1, 0);
+  };
+}</pre>
+        </div>
+
+        <!-- Prompt Update Preview -->
+        <div style="background: {{surfaceBg}}; border: 1px solid {{borderColor}}; border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 7px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+            <strong style="font-size: 12.5px; color: {{textColor}};">Auto-Adapted Prompt Preview</strong>
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <span style="padding: 2px 7px; border-radius: 5px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; color: {{mutedColor}}; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600;">{{promptFormatLabel}} preserved</span>
+              <span style="padding: 2px 7px; border-radius: 5px; background: {{refBg}}; color: {{refInk}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">{{videoTag}} linked</span>
+            </div>
+          </div>
+          <sc-if value="{{ isFmtH3 }}" hint-placeholder-val="{{ true }}">
+            <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 11.3px; line-height: 1.55; color: {{mutedColor}};">
+              <span style="color: {{textColor}}; font-weight: 600;">integrated_multimodal_description: [Shot 1] </span>
+              <span style="padding: 1px 5px; border-radius: 4px; background: {{refBg}}; color: {{refInk}}; font-weight: 600;">Follow the character poses, leap timing, and side-dolly camera path in {{videoTag}}</span>
+              <span> (cyan = runner wearing &lt;Picture 1&gt;, coral = pursuit drone, amber = HVAC), keeping rain mood from &lt;Video 1&gt;… </span>
+              <span style="color: {{textColor}};">overall_soundscape &amp; non_diegetic_music preserved intact.</span>
+            </p>
+          </sc-if>
+          <sc-if value="{{ isFmtPlain }}" hint-placeholder-val="{{ false }}">
+            <p style="margin: 0; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; line-height: 1.55; color: {{mutedColor}};">
+              <span style="padding: 1px 5px; border-radius: 4px; background: {{refBg}}; color: {{refInk}}; font-weight: 600;">Follow the character poses, leap timing, and side-dolly camera path in {{videoTag}}</span>
+              <span> (cyan figure = parkour runner in neon rain jacket, coral drone = pursuit quadcopter, amber block = rusted rooftop HVAC). Render photorealistic wet concrete, rain mist, and cinematic night lighting…</span>
+            </p>
+          </sc-if>
+        </div>
+
+      </section>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light"},"hostSpace":{"editor":"enum","options":["MiniMax H3","Storyboard"],"default":"MiniMax H3"},"$preview":{"width":1440,"height":940}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      sourceMode: 'llm',
+      promptFormat: 'h3',
+      targetSlot: 'auto2',
+      camMode: 'shot',
+      showGrid: true,
+      beatIdx: 1,
+      playing: false,
+      rendered: true,
+      saved: false,
+      applied: false,
+      copied: false,
+      autoUpdatePrompt: true
+    };
+  }
+
+  renderVals() {
+    const dark = (this.props.theme ?? 'light') === 'dark';
+    const host = this.props.hostSpace ?? 'MiniMax H3';
+    const isSB = host === 'Storyboard';
+
+    const beatsData = [
+      { label: '0.0s Start', time: '00:00.00', actor: 'translate(225, 250)', drone: 'translate(175, 130)', caption: 'Beat 1 · Runner sprints toward rooftop ledge' },
+      { label: '2.4s Leap', time: '00:02.40', actor: 'translate(385, 175) rotate(8)', drone: 'translate(310, 115)', caption: 'Beat 2 · Mid-air leap over gap & amber HVAC crate' },
+      { label: '4.2s Land', time: '00:04.20', actor: 'translate(515, 248) rotate(16)', drone: 'translate(460, 128)', caption: 'Beat 3 · Impact roll on far rooftop deck' },
+      { label: '6.0s End', time: '00:06.00', actor: 'translate(610, 252)', drone: 'translate(565, 120)', caption: 'Beat 4 · Runner clears HVAC, drone locks overhead' }
+    ];
+    const current = beatsData[this.state.beatIdx] || beatsData[1];
+
+    const surfaceBg = dark ? '#192522' : '#ffffff';
+    const pageBg = dark ? '#111b18' : '#f2f5f3';
+    const raisedBg = dark ? '#20362f' : '#edf4f1';
+    const borderColor = dark ? '#34463e' : '#dbe3df';
+    const textColor = dark ? '#e9f1ed' : '#202e2b';
+    const mutedColor = dark ? '#a9bdb3' : '#596963';
+    const accent = dark ? '#66d8bb' : '#087f6c';
+    const accentInk = dark ? '#0b2a23' : '#ffffff';
+    const softBg = dark ? '#1f3d35' : '#e3f1ec';
+    const inkColor = dark ? '#8ee6cf' : '#065f51';
+
+    const beats = beatsData.map((b, idx) => {
+      const active = idx === this.state.beatIdx;
+      return {
+        label: b.label,
+        active: active ? 'true' : 'false',
+        bg: active ? softBg : pageBg,
+        border: active ? accent : borderColor,
+        color: active ? inkColor : mutedColor,
+        pick: () => this.setState({ beatIdx: idx })
+      };
+    });
+
+    const isModeLLM = this.state.sourceMode === 'llm';
+    const isCamShot = this.state.camMode === 'shot';
+    const isFmtH3 = this.state.promptFormat === 'h3';
+
+    const slotMap = {
+      v1: { tag: '<Video 1>', note: 'Replaces existing Video 1 · 1.4 MB' },
+      auto2: { tag: '<Video 2>', note: 'Auto next free slot (Video 1 occupied)' },
+      v3: { tag: '<Video 3>', note: 'Slot 3 · 1.4 MB' }
+    };
+    const activeSlot = slotMap[this.state.targetSlot] || slotMap.auto2;
+    const slotDefs = [
+      { id: 'v1', label: '<Video 1>' },
+      { id: 'auto2', label: 'Auto · <Video 2>' },
+      { id: 'v3', label: '<Video 3>' }
+    ];
+    const slotOptions = slotDefs.map((s) => {
+      const act = s.id === this.state.targetSlot;
+      return {
+        label: s.label,
+        active: act ? 'true' : 'false',
+        bg: act ? surfaceBg : 'transparent',
+        color: act ? inkColor : mutedColor,
+        pick: () => this.setState({ targetSlot: s.id, applied: false })
+      };
+    });
+
+    return {
+      backdropBg: dark ? '#0a110f' : '#dfe7e3',
+      surfaceBg,
+      pageBg,
+      raisedBg,
+      borderColor,
+      textColor,
+      mutedColor,
+      accent,
+      accentInk,
+      softBg,
+      inkColor,
+      codeBg: dark ? '#101816' : '#182421',
+      codeText: '#d9ebe4',
+      refBg: dark ? 'rgba(45, 212, 191, 0.16)' : '#dff2ec',
+      refInk: dark ? '#5eead4' : '#065f51',
+      hostName: host,
+      hostBadge: isSB ? 'Storyboard · Shot 03 · 6.0s' : 'MiniMax H3 · 16:9 · 6.0s',
+      isCamShot,
+      isCamOrbit: !isCamShot,
+      camShotBg: isCamShot ? surfaceBg : 'transparent',
+      camShotColor: isCamShot ? textColor : mutedColor,
+      camOrbitBg: !isCamShot ? surfaceBg : 'transparent',
+      camOrbitColor: !isCamShot ? textColor : mutedColor,
+      camHudLabel: isCamShot ? 'SHOT CAM · 16:9' : 'ORBIT INSPECT · FREE',
+      showGrid: this.state.showGrid,
+      gridLabel: this.state.showGrid ? 'On' : 'Off',
+      timecode: current.time,
+      actorTransform: current.actor,
+      droneTransform: current.drone,
+      beatCaption: current.caption,
+      playLabel: this.state.playing ? 'Pause' : 'Play',
+      beats,
+      isRendered: this.state.rendered,
+      captureStatus: this.state.rendered ? 'Recorded · 144 frames' : 'Ready to record',
+      captureBadgeBg: this.state.rendered ? softBg : (dark ? '#4a3a14' : '#fbf1dc'),
+      captureBadgeColor: this.state.rendered ? inkColor : (dark ? '#fde7b0' : '#7a4f00'),
+      saveBtnLabel: this.state.saved ? 'Saved in Library' : 'Save to Library',
+      videoTag: activeSlot.tag,
+      slotNote: activeSlot.note,
+      slotOptions,
+      promptFormatLabel: isFmtH3 ? 'MiniMax H3 Format' : 'Plain Language',
+      isFmtH3,
+      isFmtPlain: !isFmtH3,
+      fmtH3Bg: isFmtH3 ? surfaceBg : 'transparent',
+      fmtH3Color: isFmtH3 ? textColor : mutedColor,
+      fmtPlainBg: !isFmtH3 ? surfaceBg : 'transparent',
+      fmtPlainColor: !isFmtH3 ? textColor : mutedColor,
+      applyBtnLabel: this.state.applied ? ('Attached to ' + activeSlot.tag) : ('Apply to ' + activeSlot.tag + ' & Update Prompt'),
+      autoUpdatePrompt: this.state.autoUpdatePrompt,
+      isModeLLM,
+      isModeCopy: !isModeLLM,
+      llmTabBg: isModeLLM ? surfaceBg : 'transparent',
+      llmTabColor: isModeLLM ? textColor : mutedColor,
+      copyTabBg: !isModeLLM ? surfaceBg : 'transparent',
+      copyTabColor: !isModeLLM ? textColor : mutedColor,
+      copyPromptLabel: this.state.copied ? 'Copied Meta-Prompt' : 'Copy LLM Meta-Prompt',
+      setCamShot: () => this.setState({ camMode: 'shot' }),
+      setCamOrbit: () => this.setState({ camMode: 'orbit' }),
+      setFmtH3: () => this.setState({ promptFormat: 'h3' }),
+      setFmtPlain: () => this.setState({ promptFormat: 'plain' }),
+      toggleGrid: () => this.setState({ showGrid: !this.state.showGrid }),
+      togglePlay: () => this.setState({ playing: !this.state.playing, beatIdx: (this.state.beatIdx + 1) % 4 }),
+      triggerRender: () => this.setState({ rendered: true }),
+      toggleSaved: () => this.setState({ saved: !this.state.saved }),
+      toggleAutoUpdate: () => this.setState({ autoUpdatePrompt: !this.state.autoUpdatePrompt }),
+      applyGuide: () => this.setState({ applied: true, rendered: true }),
+      setModeLLM: () => this.setState({ sourceMode: 'llm' }),
+      setModeCopy: () => this.setState({ sourceMode: 'copy' }),
+      copyMetaPrompt: () => this.setState({ copied: true }),
+      generateScript: () => this.setState({ rendered: false, applied: false }),
+      runScript: () => this.setState({ rendered: true })
+    };
+  }
+}
+</script>
+</body>
+</html>
