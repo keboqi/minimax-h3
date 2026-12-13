@@ -1348,5 +1348,6 @@ window.H3PodcastAvatar = (() => {
     createDualHostStage,
     createSingleHostPreview,
     HostRigState,
+    PuppetCanvasRenderer,
   };
 })();

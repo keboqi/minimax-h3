@@ -52,13 +52,20 @@ from .project_visuals import planning_mix, save_project_plan
 
 VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_normal_model": str, "video_style": str,
                 "video_limit": int, "video_continuity": bool, "video_orientation": str, "video_subtitles": bool,
-                "video_subtitle_size": int, "video_effects": bool,
+                "video_subtitle_size": int, "video_subtitle_style": str, "video_effects": bool,
                 "video_effects_override_reduced_motion": bool, "video_export_resolution": str}
 _FULL_VIDEO_PATCH_FIELDS = frozenset({"video_engine", "video_depth_model", "video_normal_model", "video_limit"})
 _PLAN_STATUS_PATCH_FIELDS = frozenset({"video_style", "video_orientation"})
 LIMITS = (1, 64)
 # The subtitles' size on the video, in percent of their usual size: lowest, highest, step.
 SUBTITLE_SIZES = (50, 200, 10)
+SUBTITLE_STYLES = (
+    ("classic", "Classic"),
+    ("vn", "Visual Novel"),
+    ("rpg", "RPG Box"),
+    ("cinema", "Cinematic"),
+)
+SUBTITLE_STYLE_IDS = tuple(key for key, _ in SUBTITLE_STYLES)
 VIDEO_RANGES = {"video_limit": LIMITS, "video_subtitle_size": SUBTITLE_SIZES}
 PLAN, DRAW, SAVE, PREVIEW, DEPTH, NORMAL = "plan", "draw", "save", "preview", "depth", "normal"
 VideoRun = PageRun
@@ -92,6 +99,9 @@ def video_settings(data: dict, engines: list) -> dict:
         engine = "gpt_image" if "gpt_image" in engine_ids else (engine_ids[0] if engine_ids else None)
     from h3_app.soundstage.visuals import resolution_of
     limit = int(data.get("video_limit") or 16)
+    subtitle_style = str(data.get("video_subtitle_style") or "classic").strip().lower()
+    if subtitle_style not in SUBTITLE_STYLE_IDS:
+        subtitle_style = "classic"
     return {"engine": engine, "depth_model": effect_depth.normalize_depth_model(data.get("video_depth_model")),
             "normal_model": effect_normal.normalize_normal_model(data.get("video_normal_model")),
             "style": style, "preset": visuals.preset_for(style), "limit": limit,
@@ -101,7 +111,8 @@ def video_settings(data: dict, engines: list) -> dict:
             "subtitles": data.get("video_subtitles") is not False,
             "effects_enabled": data.get("video_effects") is not False,
             "effects_override_reduced_motion": data.get("video_effects_override_reduced_motion") is True,
-            "subtitle_size": int(data.get("video_subtitle_size") or 100)}
+            "subtitle_size": int(data.get("video_subtitle_size") or 100),
+            "subtitle_style": subtitle_style}
 
 
 _WARM_SOURCE_PRIORITY = {"fire": 0, "candle": 1, "lamp": 2}
@@ -614,7 +625,9 @@ def boot_payload(engines: list) -> dict:
             "styles": visuals.STYLE_PRESETS, "style_groups": visuals.STYLE_GROUPS,
             "style_uses": visuals.STYLE_USES, "default_style": visuals.DEFAULT_STYLE,
             "custom_style": visuals.CUSTOM_STYLE, "limits": list(LIMITS),
-            "subtitle_sizes": list(SUBTITLE_SIZES), "plan_timeout": visuals.PLAN_TIMEOUT}
+            "subtitle_sizes": list(SUBTITLE_SIZES),
+            "subtitle_styles": [{"id": key, "label": label} for key, label in SUBTITLE_STYLES],
+            "plan_timeout": visuals.PLAN_TIMEOUT}
 
 
 def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, session_of, payload,
@@ -780,7 +793,8 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                                   "video_depth_model": list(SOUNDSTAGE_DEPTH_MODEL_KEYS),
                                   "video_normal_model": list(SOUNDSTAGE_NORMAL_MODEL_LABELS),
                                   "video_orientation": list(visuals.ORIENTATIONS),
-                                  "video_export_resolution": list(EXPORT_RESOLUTIONS)})
+                                  "video_export_resolution": list(EXPORT_RESOLUTIONS),
+                                  "video_subtitle_style": list(SUBTITLE_STYLE_IDS)})
         data, result = project(name)
         fields = set(body)
         if patch and not (fields & _FULL_VIDEO_PATCH_FIELDS):

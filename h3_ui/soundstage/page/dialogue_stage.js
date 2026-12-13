@@ -1,0 +1,425 @@
+// Sound Stage enhanced game-dialogue subtitle & multi-character virtual host stage.
+// Supports 4 styles: classic, vn (Visual Novel), rpg (RPG Portrait Box), cinema (Cinematic Letterbox).
+
+const NARRATOR_RE = /^(narrator|旁白|storyteller|story teller)$/i;
+const CONVERSATION_WINDOW_SEC = 18;
+
+export const DIALOGUE_STYLES = ["classic", "vn", "rpg", "cinema"];
+
+export function normalizeDialogueStyle(style) {
+  const key = String(style || "classic").trim().toLowerCase();
+  return DIALOGUE_STYLES.includes(key) ? key : "classic";
+}
+
+function detectCueReaction(text) {
+  const s = String(text || "");
+  if (/\[(?:laughs?|chuckles?|giggles?|smiles?|happily|warmly|cheerfully)\]/i.test(s)) return "smile";
+  if (/\[(?:angry|angrily|shouts?|yells?|furious|growls?)\]/i.test(s)) return "angry";
+  if (/\[(?:sad|sadly|sighs?|cries?|weeps?|softly|sorrowfully)\]/i.test(s)) return "sad";
+  if (/\[(?:surprised|gasps?|shocked|startled|amazed)\]/i.test(s) || /[!！]{2,}/.test(s)) return "surprised";
+  if (/\[(?:shy|shyly|blushes?|embarrassed)\]/i.test(s)) return "shy";
+  return "";
+}
+
+/** Build a case-insensitive lookup map from speaker name -> speaker avatar config. */
+export function buildSpeakerAvatarMap(speakers) {
+  const map = new Map();
+  for (const spk of speakers || []) {
+    const av = spk?.avatar;
+    const avatarId = String(av?.avatar_id || "").trim();
+    if (!avatarId || av?.enabled === false) continue;
+    const names = [spk.name, spk.save_name, spk.saved_name].filter(Boolean);
+    for (const nm of names) {
+      const key = String(nm).trim().toLowerCase();
+      if (key && !map.has(key)) {
+        map.set(key, {
+          name: spk.name || nm,
+          avatarId,
+          flipX: Boolean(av?.flip_x),
+          slotIndex: Number(spk.slot || 0),
+        });
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Determine which characters are on stage at `time` and which side/slot each occupies.
+ * Keeps conversing characters in stable left/right slots instead of jumping every line.
+ */
+export function computeStageCast(lines, avatarMap, time, style, { portrait = false } = {}) {
+  if (!lines?.length || !avatarMap?.size || style === "classic") {
+    return { cast: [], activeLines: [], primaryLine: null };
+  }
+  const activeLines = [];
+  let lastStartedIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (ln.start <= time + 0.05) {
+      lastStartedIdx = i;
+      if (ln.end > time) activeLines.push({ index: i, line: ln });
+    }
+  }
+  // Brief hold (0.6s) after line ends so dialogue doesn't flicker between sentences.
+  let primaryLine = activeLines.length ? activeLines[activeLines.length - 1] : null;
+  if (!primaryLine && lastStartedIdx >= 0 && lines[lastStartedIdx].end + 0.6 > time) {
+    primaryLine = { index: lastStartedIdx, line: lines[lastStartedIdx] };
+  }
+
+  const speakingSet = new Set(activeLines.map(({ line }) => String(line.speaker || "").trim().toLowerCase()));
+  const maxSlots = (style === "vn" && !portrait) ? 3 : 2;
+
+  // Gather avatar-backed speakers active now or recently in the conversation window,
+  // preserving their first-seen order in the window for stable left/right placement.
+  const recentOrder = [];
+  const lastSpokenAt = new Map();
+  const windowStart = Math.max(0, time - CONVERSATION_WINDOW_SEC);
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (ln.start > time + 0.05) break;
+    if (ln.end < windowStart) continue;
+    const key = String(ln.speaker || "").trim().toLowerCase();
+    if (!avatarMap.has(key)) continue;
+    if (!lastSpokenAt.has(key)) recentOrder.push(key);
+    lastSpokenAt.set(key, ln.end);
+  }
+
+  if (!recentOrder.length) {
+    return { cast: [], activeLines, primaryLine };
+  }
+
+  // Pick up to maxSlots speakers: always include anyone currently speaking, then most-recently-spoken.
+  let chosenKeys = [];
+  for (const key of recentOrder) {
+    if (speakingSet.has(key)) chosenKeys.push(key);
+  }
+  const others = recentOrder
+    .filter((k) => !speakingSet.has(k))
+    .sort((a, b) => (lastSpokenAt.get(b) || 0) - (lastSpokenAt.get(a) || 0));
+  for (const key of others) {
+    if (chosenKeys.length >= maxSlots) break;
+    chosenKeys.push(key);
+  }
+  chosenKeys = chosenKeys.slice(0, maxSlots);
+
+  // Restore stable conversation order so characters don't swap sides when taking turns.
+  chosenKeys.sort((a, b) => recentOrder.indexOf(a) - recentOrder.indexOf(b));
+
+  // Assign visual slots based on style and count.
+  const slotNames = (() => {
+    if (style === "cinema") {
+      return chosenKeys.length === 1 ? ["right"] : ["right", "left"];
+    }
+    if (chosenKeys.length === 1) {
+      return style === "rpg" ? ["left"] : ["left"];
+    }
+    if (chosenKeys.length === 2) {
+      return ["left", "right"];
+    }
+    return ["left", "center", "right"];
+  })();
+
+  const cast = chosenKeys.map((key, idx) => {
+    const info = avatarMap.get(key);
+    const slot = slotNames[idx] || "left";
+    const speaking = speakingSet.has(key);
+    const isPrimary = primaryLine && String(primaryLine.line.speaker || "").trim().toLowerCase() === key;
+    return {
+      key,
+      name: info.name,
+      avatarId: info.avatarId,
+      flipX: info.flipX,
+      slot,
+      speaking,
+      highlighted: speaking || Boolean(isPrimary && !activeLines.length),
+    };
+  });
+
+  return { cast, activeLines, primaryLine };
+}
+
+/** Sample lip-sync `(mouthOpen, vowel)` for a speaker at `time` from 30Hz tracks or word/syllable fallback. */
+export function sampleSpeakerLip(speakerKey, time, activeLines, tracks) {
+  const spkTrack = tracks?.speakers?.[speakerKey];
+  if (spkTrack && Array.isArray(spkTrack.mouth) && spkTrack.mouth.length) {
+    const fps = Number(tracks.fps || 30);
+    const idx = Math.max(0, Math.min(spkTrack.mouth.length - 1, Math.floor(time * fps)));
+    return {
+      mouthOpen: Number(spkTrack.mouth[idx] || 0),
+      vowel: Number(spkTrack.vowel?.[idx] || 0),
+    };
+  }
+  // Fallback: drive smooth natural syllables from active line + word timings while track loads.
+  const lineEntry = activeLines.find(({ line }) => String(line.speaker || "").trim().toLowerCase() === speakerKey);
+  if (!lineEntry) return { mouthOpen: 0, vowel: 0 };
+  const ln = lineEntry.line;
+  const words = ln.words?.items;
+  if (Array.isArray(words) && words.length) {
+    const w = words.find((item) => item.start <= time && time <= item.end + 0.05);
+    if (!w) return { mouthOpen: 0.05, vowel: 0 };
+    const dur = Math.max(0.06, (w.end || w.start + 0.15) - w.start);
+    const phase = ((time - w.start) / dur) * Math.PI;
+    return {
+      mouthOpen: Math.max(0.18, Math.min(0.88, Math.sin(phase) * 0.85 + 0.15)),
+      vowel: Math.sin(time * 4.2 + w.start * 3.1) * 0.7,
+    };
+  }
+  const syll = Math.max(0, Math.sin(time * 10.5) * 0.55 + Math.sin(time * 5.1) * 0.45);
+  return {
+    mouthOpen: Math.min(0.85, 0.14 + syll * 0.72),
+    vowel: Math.sin(time * 3.7) * 0.75,
+  };
+}
+
+/**
+ * Live interactive Sound Stage game-dialogue overlay controller.
+ * Manages multi-character animated canvases + styled dialogue box inside `#video-stage`.
+ */
+export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes }) {
+  const rigs = new Map();      // speakerKey -> { rig, renderer, canvas, slotEl, avatarId, lastLineIdx }
+  let rootEl = null;
+  let charsEl = null;
+  let boxEl = null;
+  let tracks = null;
+  let tracksKey = "";
+  let tracksLoading = "";
+  let rafId = 0;
+  let lastPerf = 0;
+  let idleClock = 0;
+  let lastDrawAt = 0;
+  let stateRef = null;         // { style, time, playing, lines, speakers, portrait, subtitles }
+  let lastBoxSig = "";
+
+  function ensureElements(stageEl) {
+    if (!stageEl) return false;
+    if (rootEl && rootEl.parentElement === stageEl) return true;
+    rootEl?.remove();
+    rigs.clear();
+    lastBoxSig = "";
+
+    const topBar = h("div", { class: "gd-letterbox-top", "aria-hidden": "true" });
+    charsEl = h("div", { class: "gd-chars", "aria-hidden": "true" });
+    boxEl = h("div", { class: "gd-box", "aria-live": "off" });
+    rootEl = h("div", { class: "gd-overlay", id: "gd-overlay", "data-style": "classic", hidden: true },
+      topBar,
+      charsEl,
+      boxEl,
+    );
+    stageEl.append(rootEl);
+    return true;
+  }
+
+  async function ensureTracks(projectName, mixVersion) {
+    if (!projectName || !mixVersion) return;
+    const key = `${projectName}:${mixVersion}`;
+    if (tracksKey === key || tracksLoading === key) return;
+    tracksLoading = key;
+    try {
+      const url = `${apiBase}/avatar-tracks?name=${encodeURIComponent(projectName)}&v=${encodeURIComponent(mixVersion)}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (tracksLoading !== key) return;
+      tracks = data;
+      tracksKey = key;
+    } catch {
+      // Fallback lip-sync stays active
+    } finally {
+      if (tracksLoading === key) tracksLoading = "";
+    }
+  }
+
+  function clearTracks() {
+    tracks = null;
+    tracksKey = "";
+    tracksLoading = "";
+  }
+
+  function getOrCreateRig(entry) {
+    const Avatar = window.H3PodcastAvatar;
+    if (!Avatar?.HostRigState || !Avatar?.PuppetCanvasRenderer) return null;
+    let rec = rigs.get(entry.key);
+    if (!rec) {
+      const canvas = document.createElement("canvas");
+      canvas.className = "gd-char-canvas";
+      const nameplate = h("span", { class: "gd-char-nameplate" }, entry.name);
+      const slotEl = h("div", { class: "gd-char-slot", "data-slot": entry.slot }, canvas, nameplate);
+      const seat = entry.slot === "right" ? 1 : -1;
+      const seed = (entry.key.charCodeAt(0) || 1) * 0.73 + rigs.size * 1.41;
+      const rig = new Avatar.HostRigState(seat, seed);
+      const renderer = new Avatar.PuppetCanvasRenderer(canvas);
+      rec = { rig, renderer, canvas, slotEl, nameplate, avatarId: "", loadingId: "", lastLineIdx: -1 };
+      rigs.set(entry.key, rec);
+      charsEl?.append(slotEl);
+    }
+    rec.nameplate.textContent = entry.name;
+    // Right-side characters naturally face left toward left-side speakers unless flipped.
+    const autoFlip = entry.slot === "right" ? !entry.flipX : Boolean(entry.flipX);
+    rec.renderer.flipX = autoFlip;
+    rec.rig.seat = entry.slot === "right" ? 1 : -1;
+
+    if (rec.avatarId !== entry.avatarId && rec.loadingId !== entry.avatarId) {
+      rec.loadingId = entry.avatarId;
+      Avatar.loadPuppet(entry.avatarId, apiBase, true)
+        .then((puppet) => {
+          if (rec.loadingId !== entry.avatarId) return;
+          rec.avatarId = entry.avatarId;
+          rec.renderer.setPuppet(puppet, { flipX: rec.renderer.flipX });
+        })
+        .catch(() => {
+          if (rec.loadingId === entry.avatarId) rec.loadingId = "";
+        });
+    }
+    return rec;
+  }
+
+  function renderDialogueBox(style, activeLines, primaryLine, time, avatarMap) {
+    const linesToShow = activeLines.length ? activeLines : (primaryLine ? [primaryLine] : []);
+    if (!linesToShow.length) {
+      boxEl.hidden = true;
+      lastBoxSig = "";
+      return;
+    }
+    boxEl.hidden = false;
+    const sig = `${style}|${linesToShow.map((x) => x.index).join(",")}`;
+    if (sig !== lastBoxSig) {
+      lastBoxSig = sig;
+      const single = linesToShow.length === 1;
+      const primary = linesToShow[0].line;
+      const spkKey = String(primary.speaker || "").trim().toLowerCase();
+      const isNarrator = NARRATOR_RE.test(spkKey) || !avatarMap.has(spkKey);
+      boxEl.classList.toggle("is-narrator", single && isNarrator);
+      boxEl.classList.toggle("is-multi", !single);
+
+      if (single) {
+        const nameText = style === "vn" ? `【${primary.speaker}】` : style === "cinema" ? `${primary.speaker}：` : primary.speaker;
+        boxEl.replaceChildren(
+          h("div", { class: "gd-speaker-name" }, nameText),
+          h("div", { class: "gd-dialogue-text" }, ...wordNodes(primary)),
+          style === "cinema" || style === "vn" ? h("span", { class: "gd-continue-arrow", "aria-hidden": "true" }, "▾") : null,
+        );
+      } else {
+        boxEl.replaceChildren(
+          h("div", { class: "gd-multi-lines" },
+            linesToShow.map(({ line }) =>
+              h("div", { class: "gd-multi-row" },
+                h("strong", { class: "gd-multi-speaker" }, `${line.speaker}: `),
+                h("span", { class: "gd-multi-text" }, ...wordNodes(line)),
+              ),
+            ),
+          ),
+        );
+      }
+    }
+    for (const word of boxEl.querySelectorAll(".word")) {
+      const start = Number(word.dataset.start), end = Number(word.dataset.end);
+      word.classList.toggle("spoken", start <= time);
+      word.classList.toggle("current", start <= time && time < end + 0.08);
+    }
+  }
+
+  function stepFrame(dt, nowPlaying) {
+    if (!stateRef || !rootEl || rootEl.hidden) return;
+    const { style, time, lines, speakers, portrait } = stateRef;
+    const avatarMap = buildSpeakerAvatarMap(speakers);
+    const { cast, activeLines, primaryLine } = computeStageCast(lines, avatarMap, time, style, { portrait });
+
+    const activeKeys = new Set(cast.map((c) => c.key));
+    for (const [key, rec] of rigs.entries()) {
+      if (!activeKeys.has(key)) {
+        rec.slotEl.classList.add("is-leaving");
+        rec.slotEl.hidden = true;
+      }
+    }
+
+    // Check if anyone else is speaking (for listening reactions).
+    const anySpeaking = activeLines.length > 0;
+    const anyMouth = anySpeaking ? 0.45 : 0;
+
+    for (const entry of cast) {
+      const rec = getOrCreateRig(entry);
+      if (!rec) continue;
+      rec.slotEl.hidden = false;
+      rec.slotEl.classList.remove("is-leaving");
+      rec.slotEl.dataset.slot = entry.slot;
+      rec.slotEl.classList.toggle("is-speaking", entry.speaking);
+      rec.slotEl.classList.toggle("is-dimmed", !entry.highlighted);
+
+      // Trigger expression reaction on new line start
+      const spkLine = activeLines.find(({ line }) => String(line.speaker || "").trim().toLowerCase() === entry.key);
+      if (spkLine && rec.lastLineIdx !== spkLine.index) {
+        rec.lastLineIdx = spkLine.index;
+        const expr = detectCueReaction(spkLine.line.text);
+        if (expr) rec.rig.triggerReaction(expr, 1.8, expr === "surprised" ? 3 : -4);
+      }
+
+      const selfIn = (nowPlaying && entry.speaking)
+        ? sampleSpeakerLip(entry.key, time, activeLines, tracks)
+        : { mouthOpen: 0, vowel: 0 };
+      const partnerIn = (!entry.speaking && nowPlaying && anySpeaking)
+        ? { mouthOpen: anyMouth, vowel: 0 }
+        : { mouthOpen: 0, vowel: 0 };
+
+      rec.rig.mirrored = rec.renderer.flipX;
+      rec.rig.step(dt, nowPlaying ? time : idleClock, selfIn, partnerIn);
+      rec.renderer.render(rec.rig, { speakingGlow: entry.speaking ? rec.rig.speechEnergy : 0 });
+    }
+
+    renderDialogueBox(style, activeLines, primaryLine, time, avatarMap);
+    rootEl.classList.toggle("has-left-char", cast.some((c) => c.slot === "left"));
+    rootEl.classList.toggle("has-right-char", cast.some((c) => c.slot === "right"));
+  }
+
+  function ensureLoop() {
+    if (rafId) return;
+    lastPerf = performance.now();
+    const tick = (now) => {
+      rafId = requestAnimationFrame(tick);
+      if (!rootEl || rootEl.hidden || !rootEl.offsetParent) return;
+      const playing = Boolean(stateRef?.playing);
+      const minMs = playing ? 32 : 66;
+      if (now - lastDrawAt < minMs) return;
+      lastDrawAt = now;
+      const dt = Math.max(0.001, Math.min(0.1, (now - lastPerf) / 1000));
+      lastPerf = now;
+      idleClock += dt;
+      stepFrame(dt, playing);
+    };
+    rafId = requestAnimationFrame(tick);
+  }
+
+  function sync({ stageEl, style, subtitles, time, playing, lines, speakers, portrait, projectName, mixVersion }) {
+    const normStyle = normalizeDialogueStyle(style);
+    const active = Boolean(subtitles && normStyle !== "classic" && stageEl && lines?.length);
+    if (!active) {
+      if (rootEl) rootEl.hidden = true;
+      return false;
+    }
+    ensureElements(stageEl);
+    rootEl.hidden = false;
+    rootEl.dataset.style = normStyle;
+    rootEl.classList.toggle("is-portrait", Boolean(portrait));
+    stateRef = { style: normStyle, time, playing, lines, speakers, portrait, subtitles };
+    if (buildSpeakerAvatarMap(speakers).size > 0) {
+      ensureTracks(projectName, mixVersion);
+    }
+    ensureLoop();
+    stepFrame(0.016, playing);
+    return true;
+  }
+
+  function destroy() {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    rootEl?.remove();
+    rootEl = null;
+    charsEl = null;
+    boxEl = null;
+    rigs.clear();
+  }
+
+  return { sync, clearTracks, destroy };
+}

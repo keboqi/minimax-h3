@@ -1762,8 +1762,21 @@
     const avMeta = avatarCatalog.find((a) => a.id === avCfg.avatar_id);
     if ($("card-avatar-selected-label")) {
       $("card-avatar-selected-label").textContent = avMeta
-        ? `Selected: ${avMeta.name}${avMeta.zh ? ` · ${avMeta.zh}` : ""}`
-        : (avCfg.avatar_id ? `Selected: ${avCfg.avatar_id}` : "Selected: None");
+        ? `${avMeta.name}${avMeta.zh ? ` · ${avMeta.zh}` : ""}`
+        : (avCfg.avatar_id || "No avatar");
+    }
+    const avThumb = $("card-avatar-thumb");
+    const avThumbNone = $("card-avatar-thumb-none");
+    if (avThumb && avThumbNone) {
+      if (avCfg.avatar_id) {
+        avThumb.src = `/podcast/api/avatars/${encodeURIComponent(avCfg.avatar_id)}/thumb`;
+        avThumb.alt = avMeta?.name || avCfg.avatar_id;
+        avThumb.hidden = false;
+        avThumbNone.hidden = true;
+      } else {
+        avThumb.hidden = true;
+        avThumbNone.hidden = false;
+      }
     }
     const avFiltersEl = $("card-avatar-filters");
     if (avFiltersEl) {
@@ -4246,6 +4259,47 @@
     }, 220);
   });
   $("btn-toggle-avatar-creator")?.addEventListener("click", openAvatarCreatorModal);
+  const podcastAvatarPicker = window.H3AvatarPicker?.createPicker({
+    apiBase: "/podcast/api",
+    onCatalogChange(list) {
+      if (Array.isArray(list)) avatarCatalog = list;
+    },
+  });
+  $("btn-open-avatar-picker")?.addEventListener("click", () => {
+    if (!podcastAvatarPicker || !state.project) return;
+    const role = state.hostSlot;
+    const activeCfg = state.project.speakers[role];
+    const avCfg = ensureHostAvatarCfg(activeCfg, role);
+    const presets = state.boot?.speakers || [];
+    const boundPreset = presets.find((p) => p.key === activeCfg.preset_id);
+    const previewAudioUrl = activeCfg.preset_id
+      ? `/podcast/api/speaker/audio?key=${encodeURIComponent(activeCfg.preset_id)}`
+      : "";
+    podcastAvatarPicker.open({
+      speakerName: activeCfg.name || (role === "host_a" ? "Host A" : "Host B"),
+      avatarId: avCfg.avatar_id || "",
+      enabled: avCfg.enabled !== false,
+      flipX: Boolean(avCfg.flip_x),
+      projectId: state.project.project_id,
+      role,
+      previewAudioUrl,
+      previewHint: boundPreset
+        ? `Ready to audition with bound voice "${boundPreset.name}".`
+        : "No voice bound yet — clicking Try runs a 5 s lip-sync demo.",
+      onCreateAI: () => openAvatarCreatorModal(),
+      onSelect: guard(async (nextCfg) => {
+        if (!state.project) return;
+        const cfg = state.project.speakers[role];
+        const cur = ensureHostAvatarCfg(cfg, role);
+        cur.avatar_id = nextCfg.avatar_id || "";
+        cur.enabled = nextCfg.enabled !== false;
+        cur.flip_x = Boolean(nextCfg.flip_x);
+        renderStep2Speakers();
+        syncAvatarStages();
+        await persistProject({ speakers: { [role]: { avatar: cur } } });
+      }),
+    });
+  });
   $("btn-try-avatar")?.addEventListener("click", guard(async () => {
     if (!cardAvatarPreview || !state.project) return;
     if (cardAvatarPreview.playing) {

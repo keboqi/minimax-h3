@@ -52,7 +52,8 @@ def _keep_clip(path, directory: Path) -> str:
     return target.name
 
 
-VOICE_FIELDS = {"save_name": str, "description": str, "preview_text": str, "language": str, "transcript": str}
+VOICE_FIELDS = {"save_name": str, "description": str, "preview_text": str, "language": str, "transcript": str,
+                "avatar_id": str, "avatar_enabled": bool, "avatar_flip": bool}
 SOUND_FIELDS = {"save_name": str, "description": str, "duration": int}
 SOUND_RANGES = {"duration": (1, 47)}
 CAST_SETTINGS = {"voice_engine": str, "asr_model": str, "skip_existing": bool, "skip_existing_sounds": bool,
@@ -113,7 +114,14 @@ def speakers_payload(name: str, data: dict, clip: Callable[[Any], str | None], r
     for slot in range(min(int(data.get("shown_slots") or 1), SOUNDSTAGE_VOICE_SLOTS)):
         preset = data.get(f"voice_{slot}_preset")
         entry = {"slot": slot, "preset": None, "source": "describe", "clip": None, "saved_name": None,
-                 **{key: data.get(f"voice_{slot}_{key}") or "" for key in VOICE_FIELDS}}
+                 **{key: data.get(f"voice_{slot}_{key}") or "" for key in ("save_name", "description", "preview_text", "language", "transcript")}}
+        avatar_id = str(data.get(f"voice_{slot}_avatar_id") or "").strip()
+        avatar_enabled = data.get(f"voice_{slot}_avatar_enabled")
+        entry["avatar"] = {
+            "avatar_id": avatar_id,
+            "enabled": True if avatar_enabled is None else bool(avatar_enabled),
+            "flip_x": bool(data.get(f"voice_{slot}_avatar_flip")),
+        }
         entry["language"] = entry["language"] or "Auto"
         if _is_saved(preset, UPLOAD_VOICE):
             entry.update(preset=preset, source="saved")

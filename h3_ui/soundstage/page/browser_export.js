@@ -2,6 +2,7 @@ import {exportConfig} from "./export_settings.js";
 import {fetchMix} from "./mix_audio.js";
 import {Muxer, ArrayBufferTarget} from "./mp4-muxer.js";
 import {activeSpeech, stageLayers, stageTimeline, stageFrame, showStageStills, paintStage} from "./stage.js";
+import {buildSpeakerAvatarMap, computeStageCast, normalizeDialogueStyle, sampleSpeakerLip} from "./dialogue_stage.js";
 import {createCaptionPass, createStillPass} from "./export_gpu.js";
 import {requireExportGPU} from "./effects_webgpu.js";
 import {needsStageEffects, clearEffectPreview, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
@@ -73,6 +74,198 @@ function layoutCaption(host, caption, line) {
   };
 }
 
+function createDialogueExportRenderer({video, result, speakers, tracks, puppets, width, height, fps}) {
+  const style = normalizeDialogueStyle(video.subtitle_style);
+  const portrait = height > width;
+  const scale = (video.subtitle_size || 100) / 100;
+  const avatarMap = buildSpeakerAvatarMap(speakers || []);
+  const rigs = new Map();
+  const Avatar = globalThis.H3PodcastAvatar;
+  const dt = 1 / Math.max(1, fps || 30);
+
+  function getRig(entry) {
+    if (!Avatar?.HostRigState || !Avatar?.PuppetCanvasRenderer) return null;
+    const puppet = puppets.get(entry.avatarId);
+    if (!puppet) return null;
+    let rec = rigs.get(entry.key);
+    if (!rec) {
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(width * 0.36);
+      canvas.height = Math.round(height * 0.78);
+      const seat = entry.slot === "right" ? 1 : -1;
+      const rig = new Avatar.HostRigState(seat, (entry.key.charCodeAt(0) || 1) * 0.73 + rigs.size * 1.41);
+      const renderer = new Avatar.PuppetCanvasRenderer(canvas);
+      renderer.setPuppet(puppet, {flipX: entry.slot === "right" ? !entry.flipX : Boolean(entry.flipX)});
+      rec = {rig, renderer, canvas};
+      rigs.set(entry.key, rec);
+    }
+    rec.renderer.flipX = entry.slot === "right" ? !entry.flipX : Boolean(entry.flipX);
+    rec.rig.seat = entry.slot === "right" ? 1 : -1;
+    return rec;
+  }
+
+  function wrapLines(ctx, text, maxW) {
+    const out = [];
+    let cur = "";
+    for (const ch of text) {
+      const next = cur + ch;
+      if (ctx.measureText(next).width > maxW && cur) {
+        out.push(cur);
+        cur = ch === " " ? "" : ch;
+      } else {
+        cur = next;
+      }
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  function drawCharSlot(ctx, entry, time, activeLines) {
+    const rec = getRig(entry);
+    if (!rec) return;
+    const selfIn = entry.speaking ? sampleSpeakerLip(entry.key, time, activeLines, tracks) : {mouthOpen: 0, vowel: 0};
+    const partnerIn = (!entry.speaking && activeLines.length > 0) ? {mouthOpen: 0.45, vowel: 0} : {mouthOpen: 0, vowel: 0};
+    rec.rig.mirrored = rec.renderer.flipX;
+    rec.rig.step(dt, time, selfIn, partnerIn);
+    rec.renderer.render(rec.rig, {speakingGlow: entry.speaking ? rec.rig.speechEnergy : 0});
+
+    let sw, sh, sx, sy;
+    if (style === "vn") {
+      sw = width * (portrait ? 0.48 : 0.34);
+      sh = height * (portrait ? 0.46 : 0.76);
+      sy = height * (portrait ? 0.32 : 0.04);
+      sx = entry.slot === "left" ? width * 0.03 : entry.slot === "right" ? width - sw - width * 0.03 : (width - sw) * 0.5;
+    } else if (style === "rpg") {
+      sw = width * (portrait ? 0.30 : 0.22);
+      sh = height * (portrait ? 0.34 : 0.54);
+      sy = height - sh - height * 0.05;
+      sx = entry.slot === "left" ? width * 0.035 : width - sw - width * 0.035;
+    } else {
+      sw = width * (portrait ? 0.32 : 0.24);
+      sh = height * (portrait ? 0.34 : 0.52);
+      sy = height - sh;
+      sx = entry.slot === "right" ? width - sw - width * 0.015 : width * 0.015;
+    }
+    ctx.save();
+    if (!entry.highlighted) {
+      ctx.filter = "brightness(0.62) saturate(0.82)";
+      ctx.globalAlpha = 0.92;
+    }
+    ctx.drawImage(rec.canvas, sx, sy, sw, sh);
+    ctx.restore();
+
+    if (style === "rpg") {
+      const fontPx = Math.round(Math.max(12, Math.min(26, width * 0.018 * scale)));
+      ctx.save();
+      ctx.font = `700 ${fontPx}px system-ui, sans-serif`;
+      const tw = ctx.measureText(entry.name).width;
+      const bw = Math.min(sw, tw + 24);
+      const bh = fontPx + 10;
+      const bx = sx + (sw - bw) * 0.5;
+      const by = sy + sh - bh;
+      ctx.fillStyle = "rgba(86, 52, 24, 0.94)";
+      ctx.strokeStyle = "rgba(245, 208, 128, 0.7)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#fef3c7";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(entry.name, bx + bw * 0.5, by + bh * 0.5, bw - 8);
+      ctx.restore();
+    }
+  }
+
+  return function draw(ctx, time) {
+    const {cast, activeLines, primaryLine} = computeStageCast(result.lines, avatarMap, time, style, {portrait});
+    const linesToShow = activeLines.length ? activeLines : (primaryLine ? [primaryLine] : []);
+    if (!cast.length && !linesToShow.length) return false;
+
+    if (style === "cinema") {
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, width, height * 0.11);
+    }
+
+    if (style === "vn") {
+      for (const entry of cast) drawCharSlot(ctx, entry, time, activeLines);
+    }
+
+    if (linesToShow.length) {
+      const hasLeft = cast.some(c => c.slot === "left");
+      const hasRight = cast.some(c => c.slot === "right");
+      const fontPx = Math.round(Math.max(14, Math.min(40, width * 0.021 * scale)));
+      let bx, by, bw, bh, padL, padR;
+      if (style === "vn") {
+        bx = width * 0.04; bw = width * 0.92; bh = height * 0.24; by = height - bh - height * 0.03;
+        padL = fontPx * 1.1; padR = fontPx * 1.1;
+        const grad = ctx.createLinearGradient(0, by, 0, by + bh);
+        grad.addColorStop(0, "rgba(14, 34, 48, 0.88)");
+        grad.addColorStop(1, "rgba(10, 22, 34, 0.92)");
+        ctx.fillStyle = grad;
+        ctx.strokeStyle = "rgba(165, 224, 240, 0.55)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, bw, bh, 8);
+        ctx.fill();
+        ctx.stroke();
+      } else if (style === "rpg") {
+        bx = width * 0.03; bw = width * 0.94; bh = height * 0.25; by = height - bh - height * 0.04;
+        padL = hasLeft ? width * (portrait ? 0.32 : 0.25) : fontPx * 1.2;
+        padR = hasRight ? width * (portrait ? 0.32 : 0.25) : fontPx * 1.2;
+        ctx.fillStyle = "rgba(20, 15, 11, 0.90)";
+        ctx.strokeStyle = "rgba(217, 173, 98, 0.6)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, bw, bh, 12);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        bx = 0; bw = width; bh = height * 0.25; by = height - bh;
+        padL = hasLeft ? width * (portrait ? 0.34 : 0.26) : width * 0.04;
+        padR = hasRight ? width * (portrait ? 0.34 : 0.26) : width * 0.04;
+        ctx.fillStyle = "#000";
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, by);
+        ctx.lineTo(width, by);
+        ctx.stroke();
+      }
+
+      const textX = bx + padL;
+      const textMaxW = Math.max(80, bw - padL - padR);
+      let cursorY = by + fontPx * 0.8;
+      ctx.save();
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      for (const {line} of linesToShow) {
+        const speakerLabel = style === "vn" ? `【${line.speaker}】` : style === "cinema" ? `${line.speaker}：` : line.speaker;
+        ctx.font = `700 ${fontPx}px system-ui, sans-serif`;
+        ctx.fillStyle = style === "vn" ? "#fde047" : "#fbbf24";
+        ctx.fillText(speakerLabel, textX, cursorY, textMaxW);
+        cursorY += fontPx * 1.32;
+        ctx.font = `500 ${fontPx}px system-ui, sans-serif`;
+        ctx.fillStyle = "#ffffff";
+        const bodyX = style === "cinema" ? textX + fontPx * 1.3 : textX;
+        const bodyW = Math.max(60, textMaxW - (bodyX - textX));
+        for (const row of wrapLines(ctx, line.text || "", bodyW).slice(0, 3)) {
+          ctx.fillText(row, bodyX, cursorY, bodyW);
+          cursorY += fontPx * 1.38;
+        }
+      }
+      ctx.restore();
+    }
+
+    if (style !== "vn") {
+      for (const entry of cast) drawCharSlot(ctx, entry, time, activeLines);
+    }
+    return true;
+  };
+}
+
 // Image decoding and GPU pipeline compilation may outlive a cancelled job.
 async function abortable(promise, signal) {
   signal.throwIfAborted();
@@ -104,7 +297,7 @@ function waitForCapacity(encoder, signal) {
   });
 }
 
-function createRenderer({video, result, enabled, interaction, signal}, width, height, gpu) {
+function createRenderer({video, result, speakers, tracks, puppets, enabled, interaction, signal, fps}, width, height, gpu) {
   const timeline = stageTimeline(video.stills.shots, result.sounds);
   const layers = {...stageLayers(), exportSize: {width, height}};
   const host = document.createElement("div");
@@ -116,6 +309,11 @@ function createRenderer({video, result, enabled, interaction, signal}, width, he
   host.append(...Object.values(layers), caption);
   let captions, stills, cachedFrame;
   document.body.append(host);
+  const dialogueStyle = normalizeDialogueStyle(video.subtitle_style);
+  const useGameDialogue = Boolean(video.subtitles && dialogueStyle !== "classic");
+  const drawGameDialogue = useGameDialogue
+    ? createDialogueExportRenderer({video, result, speakers, tracks, puppets, width, height, fps})
+    : null;
   let previous, lastLine, drawCaption, nextWordChange = Infinity;
   async function render(time, timing) {
     gpu.check();
@@ -123,15 +321,15 @@ function createRenderer({video, result, enabled, interaction, signal}, width, he
     const {shot, background, fading, index} = frame;
     const line = video.subtitles ? result.lines[activeSpeech(result.lines, time).active] : null;
     const visible = line && line.end + 0.6 > time ? line : null;
-    const cacheable = !fading && !shot.depth_url && (!enabled || (!shot.effects?.length && !shot.effect_layers?.length));
+    const cacheable = !useGameDialogue && !fading && !shot.depth_url && (!enabled || (!shot.effects?.length && !shot.effect_layers?.length));
     const held = cacheable && previous?.shot === shot && !previous.fading;
-    const changed = visible !== lastLine || time >= nextWordChange;
+    const changed = useGameDialogue || visible !== lastLine || time >= nextWordChange;
     // A WebGPU swap texture expires on presentation. Retain a VideoFrame for
     // holds so yielding to the encoder cannot turn repeated frames black.
     if (held && !changed && cachedFrame) return new VideoFrame(cachedFrame, timing);
     cachedFrame?.close();
     cachedFrame = null;
-    if (changed) {
+    if (!useGameDialogue && changed) {
       nextWordChange = Infinity;
       for (const word of visible?.words?.items || []) {
         if (word.start > time) nextWordChange = Math.min(nextWordChange, word.start);
@@ -150,7 +348,7 @@ function createRenderer({video, result, enabled, interaction, signal}, width, he
       await abortable(Promise.all(assets), signal);
     }
     previous = frame;
-    if (visible && !captions) captions = await createCaptionPass(gpu, width, height);
+    if ((useGameDialogue || visible) && !captions) captions = await createCaptionPass(gpu, width, height);
     signal.throwIfAborted();
     let backend;
     paintStage(layers, frame, enabled, value => { backend = value; }, enabled ? interaction : null);
@@ -164,11 +362,15 @@ function createRenderer({video, result, enabled, interaction, signal}, width, he
     if (!surface || surface.width !== width || surface.height !== height) {
       throw new Error("WebGPU export surface unavailable.");
     }
-    if (visible !== lastLine) {
-      lastLine = visible;
-      drawCaption = visible && layoutCaption(host, caption, visible);
+    if (useGameDialogue) {
+      captions.draw(surface, ctx => drawGameDialogue(ctx, time));
+    } else {
+      if (visible !== lastLine) {
+        lastLine = visible;
+        drawCaption = visible && layoutCaption(host, caption, visible);
+      }
+      if (visible) captions.draw(surface, changed ? ctx => drawCaption(ctx, time) : null);
     }
-    if (visible) captions.draw(surface, changed ? ctx => drawCaption(ctx, time) : null);
     const output = new VideoFrame(surface, timing);
     if (cacheable) cachedFrame = output.clone();
     return output;
@@ -222,11 +424,32 @@ export async function renderMP4(options) {
   };
   const picture = new VideoEncoder({output: output(mux.addVideoChunk), error});
   const sound = new AudioEncoder({output: output(mux.addAudioChunk), error});
+
+  const dialogueStyle = normalizeDialogueStyle(video.subtitle_style);
+  let tracks = null;
+  const puppets = new Map();
+  if (video.subtitles && dialogueStyle !== "classic") {
+    const avatarMap = buildSpeakerAvatarMap(options.speakers || []);
+    const uniqueIds = [...new Set([...avatarMap.values()].map(v => v.avatarId))];
+    const loaders = [];
+    if (globalThis.H3PodcastAvatar && uniqueIds.length) {
+      for (const id of uniqueIds) {
+        loaders.push(globalThis.H3PodcastAvatar.loadPuppet(id, "/soundstage/api", true).then(p => { if (p) puppets.set(id, p); }).catch(() => {}));
+      }
+    }
+    if (options.projectName && uniqueIds.length) {
+      const qs = options.mixVersion ? `&v=${encodeURIComponent(options.mixVersion)}` : "";
+      loaders.push(fetch(`/soundstage/api/avatar-tracks?name=${encodeURIComponent(options.projectName)}${qs}`, {cache: "no-store"})
+        .then(r => r.ok ? r.json() : null).then(d => { tracks = d; }).catch(() => {}));
+    }
+    if (loaders.length) await abortable(Promise.all(loaders), signal);
+  }
+
   let renderer;
   try {
     picture.configure(config);
     sound.configure(aac);
-    renderer = createRenderer(options, width, height, gpu);
+    renderer = createRenderer({...options, tracks, puppets, fps}, width, height, gpu);
     const count = Math.ceil(audio.length * fps / SAMPLE_RATE);
     const pcm = new Float32Array(1024 * channels);
     let offset = 0, lastYield = performance.now();

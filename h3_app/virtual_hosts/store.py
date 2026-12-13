@@ -1097,3 +1097,95 @@ def build_episode_avatar_tracks(
         }
         atomic_write_json(cache_path, payload)
         return payload
+
+
+def build_soundstage_avatar_tracks(
+    audio_path: Path,
+    lines: Sequence[dict[str, Any]],
+    *,
+    fps: int = AVATAR_LIP_FPS,
+) -> dict[str, Any]:
+    """Build or return cached 30 Hz per-speaker lip-sync tracks for a Sound Stage mix."""
+    audio_path = Path(audio_path)
+    if not audio_path.is_file():
+        raise H3Error("Mix audio file not found.")
+
+    st = audio_path.stat()
+    line_sig_parts = [f"{st.st_size}:{st.st_mtime_ns}:{fps}"]
+    speakers_order: list[str] = []
+    seen_fold: set[str] = set()
+    for line in lines or ():
+        spk = str(line.get("speaker") or "").strip()
+        if not spk:
+            continue
+        fold = spk.casefold()
+        if fold not in seen_fold:
+            seen_fold.add(fold)
+            speakers_order.append(spk)
+        line_sig_parts.append(f"{fold}:{line.get('start', 0)}:{line.get('end', 0)}")
+    sig = hashlib.sha1("|".join(line_sig_parts).encode("utf-8")).hexdigest()[:16]
+    cache_path = audio_path.with_name(f"{audio_path.stem}_avatar_tracks.json")
+
+    with path_lock(cache_path):
+        if cache_path.is_file():
+            try:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and cached.get("sig") == sig:
+                    return cached
+            except Exception:
+                pass
+
+        # Extract base 30 Hz lip-sync from the full mix once, then gate per speaker by their line intervals
+        # and blend each speaker's word-aligned vowel hints when available.
+        base_mouth, base_vowel, dur_s = extract_offline_lip_track(audio_path, fps=fps)
+        n_frames = len(base_mouth)
+        tracks: dict[str, dict[str, list[float]]] = {}
+        if n_frames > 0:
+            bm = np.asarray(base_mouth, dtype=np.float32)
+            bv = np.asarray(base_vowel, dtype=np.float32)
+            for spk in speakers_order:
+                fold = spk.casefold()
+                mask = np.zeros(n_frames, dtype=bool)
+                spk_vowel = bv.copy()
+                for line in lines or ():
+                    if str(line.get("speaker") or "").strip().casefold() != fold:
+                        continue
+                    s_sec = float(line.get("start") or 0.0)
+                    e_sec = float(line.get("end") or s_sec)
+                    if e_sec <= s_sec:
+                        continue
+                    f0 = max(0, int(math.floor(s_sec * fps)))
+                    f1 = min(n_frames, max(f0 + 1, int(math.ceil(e_sec * fps))))
+                    mask[f0:f1] = True
+                    words_obj = line.get("words")
+                    word_items = words_obj.get("items") if isinstance(words_obj, dict) else ()
+                    for w in word_items or ():
+                        hint = _word_vowel_hint(str(w.get("text") or w.get("word") or ""))
+                        if hint is None:
+                            continue
+                        ws = float(w.get("start") if w.get("start") is not None else s_sec)
+                        we = float(w.get("end") if w.get("end") is not None else ws + 0.08)
+                        wf0 = max(f0, int(math.floor(ws * fps)))
+                        wf1 = min(f1, max(wf0 + 1, int(math.ceil(we * fps))))
+                        sl_m = bm[wf0:wf1]
+                        active_w = sl_m > 0.12
+                        if np.any(active_w):
+                            sl_v = spk_vowel[wf0:wf1]
+                            sl_v[active_w] = np.clip(0.40 * sl_v[active_w] + 0.60 * hint, -1.0, 1.0)
+                m_out = np.where(mask, bm, 0.0)
+                v_out = np.where(mask, spk_vowel, 0.0)
+                tracks[fold] = {
+                    "name": spk,
+                    "mouth": np.round(m_out, 2).tolist(),
+                    "vowel": np.round(v_out, 2).tolist(),
+                }
+        payload = {
+            "format": "baocut-soundstage-track-lite",
+            "version": 1,
+            "sig": sig,
+            "fps": fps,
+            "duration_s": dur_s,
+            "speakers": tracks,
+        }
+        atomic_write_json(cache_path, payload)
+        return payload

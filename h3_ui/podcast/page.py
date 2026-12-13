@@ -226,8 +226,17 @@ def _build_design_targets(proj_snap: dict[str, Any], body: dict[str, Any], role:
 
 def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None:
     """Mount `/podcast/` static assets and `/podcast/api/*` endpoints on the FastAPI app."""
-    install_static_page(app, ROUTE, STATIC, STATIC_TYPES,
-                        extra_files={"avatar.js": (RENDERER, "application/javascript")})
+    install_static_page(
+        app,
+        ROUTE,
+        STATIC,
+        STATIC_TYPES,
+        extra_files={
+            "avatar.js": (RENDERER, "application/javascript"),
+            "avatar_picker.js": (RENDERER.with_name("avatar_picker.js"), "application/javascript"),
+            "avatar_picker.css": (RENDERER.with_name("avatar_picker.css"), "text/css"),
+        },
+    )
     runs = ProgressRuns(busy="A Podcast job is already running for this project.", scenes=True)
     live_manager = LiveSessionManager()
     _set_run_progress = runs.update

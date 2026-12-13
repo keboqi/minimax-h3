@@ -1,5 +1,5 @@
 // Cast view and local controls for Soundstage.
-export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}}) {
+export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAvatarCreator = null, avatarMeta = null}) {
   let playingUrl = null;
   function toggleInlinePreview(event, url) {
     event.stopPropagation();
@@ -104,6 +104,12 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       const statusClass = working ? "" : speaker.needs_transcript ? "needs-transcript" : speaker.ready ? "ready" : "missing";
       const statusText = working ? "Working…" : speaker.needs_transcript ? "Needs transcript" : speaker.ready ? "Voice ready" : "No voice yet";
       const selected = pick?.kind === "voice" && pick.slot === speaker.slot;
+      const avId = speaker.avatar?.avatar_id || "";
+      const avEnabled = speaker.avatar?.enabled !== false;
+      const avatarBadge = avId
+        ? h("span", {class: `cast-avatar has-img${avEnabled ? "" : " is-muted"}`, "aria-hidden": "true"},
+            h("img", {src: `/soundstage/api/avatars/${encodeURIComponent(avId)}/thumb`, alt: "", loading: "lazy"}))
+        : h("span", {class: "cast-avatar", "aria-hidden": "true"}, [...speaker.name.trim()][0] || "?");
       return h("div", {
         class: `cast-card${working ? " working" : ""}${speaker.ready ? " has-voice" : ""}${speaker.needs_transcript ? " needs-transcript" : ""}`,
         style: {"--tone": toneColor(tone)},
@@ -115,7 +121,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         "aria-label": `Select speaker ${speaker.name} (${statusText})`,
         onclick: () => pickSlot("voice", speaker.slot),
       }),
-      h("span", {class: "cast-card-head"}, h("span", {class: "cast-avatar", "aria-hidden": "true"}, [...speaker.name.trim()][0] || "?"),
+      h("span", {class: "cast-card-head"}, avatarBadge,
         h("strong", {}, speaker.name),
         h("span", {}, count ? `${count} line${count > 1 ? "s" : ""}` : "no lines"),
         speaker.clip && previewAudio ? h("button", {
@@ -228,6 +234,40 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       speaker.source !== "saved" && (lines.get(key)?.length ?? 0) > 0
         ? h("label", {class: "check small muted"}, renameSync, "Keep script speaker names in sync when renaming") : null,
       speaker.clip ? h("audio", {controls: true, preload: "metadata", src: speaker.clip}) : null,
+      openAvatarPicker ? (() => {
+        const av = speaker.avatar || {avatar_id: "", enabled: true, flip_x: false};
+        const meta = av.avatar_id && avatarMeta ? avatarMeta(av.avatar_id) : null;
+        const label = meta ? `${meta.name}${meta.zh ? ` · ${meta.zh}` : ""}` : (av.avatar_id || "No avatar assigned");
+        const sub = meta?.look || (av.avatar_id ? "Virtual host avatar" : "Optional — assign an avatar for game-style dialogue subtitles");
+        return h("div", {class: "slot-avatar-box"},
+          h("div", {class: "slot-avatar-head"},
+            h("span", {class: "label"}, "Virtual Host Avatar"),
+            av.avatar_id ? h("div", {class: "slot-avatar-toggles"},
+              h("label", {class: "check small"},
+                h("input", {type: "checkbox", checked: av.enabled !== false,
+                  onchange: (event) => saveSlot("voice", slot, {avatar_enabled: event.target.checked}, {now: true})}),
+                "Show"),
+              h("label", {class: "check small"},
+                h("input", {type: "checkbox", checked: Boolean(av.flip_x),
+                  onchange: (event) => saveSlot("voice", slot, {avatar_flip: event.target.checked}, {now: true})}),
+                "Flip"),
+            ) : null,
+          ),
+          h("div", {class: "h3-av-summary"},
+            av.avatar_id
+              ? h("img", {class: "h3-av-summary-thumb", src: `/soundstage/api/avatars/${encodeURIComponent(av.avatar_id)}/thumb`, alt: label})
+              : h("div", {class: "h3-av-summary-thumb"}, "Off"),
+            h("div", {class: "h3-av-summary-body"},
+              h("span", {class: "h3-av-summary-name"}, label),
+              h("span", {class: "h3-av-summary-sub"}, sub),
+            ),
+            h("div", {class: "h3-av-summary-actions"},
+              h("button", {type: "button", class: "btn btn-small", onclick: () => openAvatarPicker(speaker)}, "Choose Avatar…"),
+              openAvatarCreator ? h("button", {type: "button", class: "btn btn-small btn-primary", onclick: () => openAvatarCreator(speaker)}, "✨ Create") : null,
+            ),
+          ),
+        );
+      })() : null,
       sourceSwitch("voice", slot, chosen, [["describe", "Describe"], ["upload", "Upload clip"], ["saved", "Saved voice"]]),
     ];
     if (chosen === "describe") {

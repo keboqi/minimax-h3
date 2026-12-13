@@ -62,6 +62,16 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
     const box = $("subtitles-on");
     if (box) box.checked = on;
     for (const button of document.querySelectorAll("#subtitle-size button")) button.disabled = !on || sizeLimit(button);
+    const styleSel = $("subtitle-style");
+    if (styleSel) styleSel.disabled = !on;
+    refreshVideoFile();
+    sync();
+  }
+
+  function setSubtitleStyle(style) {
+    const video = state.project.video;
+    video.subtitle_style = style || "classic";
+    saveVideo({video_subtitle_style: video.subtitle_style});
     refreshVideoFile();
     sync();
   }
@@ -106,6 +116,24 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
         sizeButton(-1, "Smaller subtitles", "A−"),
         h("span", {class: "num small", id: "subtitle-size-value", "aria-live": "polite"}, `${video.subtitle_size}%`),
         sizeButton(1, "Larger subtitles", "A+")),
+      (() => {
+        const styles = state.boot.video?.subtitle_styles || [
+          {id: "classic", label: "Classic"},
+          {id: "vn", label: "Visual Novel"},
+          {id: "rpg", label: "RPG Box"},
+          {id: "cinema", label: "Cinematic"},
+        ];
+        const curStyle = video.subtitle_style || "classic";
+        return h("select", {
+          id: "subtitle-style",
+          class: "subtitle-style-select",
+          "aria-label": "Dialogue subtitle style",
+          title: "Choose subtitle & virtual host dialogue style",
+          disabled: !video.subtitles,
+          value: curStyle,
+          onchange: (event) => setSubtitleStyle(event.target.value),
+        }, styles.map((item) => h("option", {value: item.id, selected: item.id === curStyle}, item.label)));
+      })(),
       visualSource() === "stills" ? h("label", {class: "check", title: motionPaused
         ? "Your system requests reduced motion. Turn this on to play effects for this project."
         : "Include visual effects in playback and saved videos"},
@@ -217,10 +245,13 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
     download = {controller, progress: "Preparing WebGPU…"};
     refresh();
     try {
-      const {name, video, result} = state.project;
+      const {name, video, result, speakers} = state.project;
       const interaction = stageInteraction?.();
       const options = {
         settings, video: structuredClone(video), result: structuredClone({sounds: result.sounds, lines: result.lines}),
+        speakers: structuredClone(speakers || []),
+        projectName: name,
+        mixVersion: result.version,
         audioUrl: mixAudioUrl(API, name, result.version), signal: controller.signal,
         enabled: effectsEnabled(video, window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches),
         interaction: {focus: interaction?.getFocus(), parallax: interaction?.getParallax()},

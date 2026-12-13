@@ -58,6 +58,7 @@ export function createProjects({state, api, named, scope, renderSaveState, rende
       const prevVideo = isVideoPatch ? {
         subtitles: state.project.video?.subtitles,
         subtitle_size: state.project.video?.subtitle_size,
+        subtitle_style: state.project.video?.subtitle_style,
         effects_enabled: state.project.video?.effects_enabled,
         effects_override_reduced_motion: state.project.video?.effects_override_reduced_motion,
         export_resolution: state.project.video?.export_resolution,
@@ -72,6 +73,7 @@ export function createProjects({state, api, named, scope, renderSaveState, rende
         const playerControlsChanged = prevVideo && (
           prevVideo.subtitles !== nextVideo?.subtitles
           || prevVideo.subtitle_size !== nextVideo?.subtitle_size
+          || prevVideo.subtitle_style !== nextVideo?.subtitle_style
           || prevVideo.effects_enabled !== nextVideo?.effects_enabled
           || prevVideo.effects_override_reduced_motion !== nextVideo?.effects_override_reduced_motion
           || prevVideo.export_resolution !== nextVideo?.export_resolution

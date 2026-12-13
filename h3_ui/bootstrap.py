@@ -331,6 +331,7 @@ def build_ui(
             from .soundstage.page import install_soundstage_page
 
             store, output_dir = services.soundstage_workspace
+            _remake_lib = lambda: engine_handlers["remake"].library if "remake" in engine_handlers else None
             demo.h3_routes = (*demo.h3_routes, partial(
                 install_soundstage_page, actions=engine_actions, store=store, output_dir=output_dir,
                 takes_dir=lambda: takes_root(services.engine_deps.runtime_config()),
@@ -339,7 +340,8 @@ def build_ui(
                 yue2=engine_handlers.get("yue2"),
                 free_gpu=(getattr(getattr(services.dubbing_actions, "services", None), "free_gpu", None) or (lambda: None)),
                 hf_token=lambda: getattr(services.engine_deps.generation_services(), "hf_token", lambda: None)() if callable(getattr(services.engine_deps.generation_services(), "hf_token", None)) else getattr(services.engine_deps.generation_services(), "hf_token", None),
-                video_export=video_export))
+                video_export=video_export,
+                library=_remake_lib))
         from .h3.page import H3PageServices, H3PageState, install_h3_page
         from .image.page import ImagePageState, install_image_page
         from .ltx.page import LtxPageState, install_ltx_page, media_targets as ltx_media_targets

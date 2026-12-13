@@ -1,5 +1,6 @@
 import {createPlayback, mixAudioUrl} from "./mix_audio.js";
 import {activeSpeech} from "./stage.js";
+import {createDialogueStage} from "./dialogue_stage.js";
 import {createScript} from "./script.js";
 import {createScriptView} from "./scriptview.js";
 import {createJump} from "./jump.js";
@@ -879,10 +880,24 @@ export function startWorkspace() {
     lastLit = lit;
     lastActive = state.screen === "mix" ? active : -1;
     paintStills(time);
+    const stageEl = $("video-stage");
+    const videoCfg = state.project.video || {};
+    const dialogueActive = dialogueStage.sync({
+      stageEl,
+      style: videoCfg.subtitle_style || "classic",
+      subtitles: Boolean(videoCfg.subtitles),
+      time,
+      playing: !mix.paused,
+      lines: result.lines,
+      speakers: state.project.speakers || [],
+      portrait: (videoCfg.stills?.orientation || videoCfg.orientation) === "portrait",
+      projectName: state.project.name,
+      mixVersion: result.version,
+    });
     const caption = $("video-caption");
     if (caption) {
       const line = active >= 0 ? result.lines[active] : null;
-      const show = state.project.video?.subtitles && line && line.end + 0.6 > time;
+      const show = !dialogueActive && state.project.video?.subtitles && line && line.end + 0.6 > time;
       caption.hidden = !show;
       if (show && caption.dataset.line !== String(active)) {
         caption.dataset.line = String(active);
@@ -943,6 +958,7 @@ export function startWorkspace() {
   let loadedMixVersion;
   function loadMixAudio(name, result) {
     loadedMixVersion = result?.version;
+    dialogueStage.clearTracks();
     playback.pause();
     if (mix !== mixAudio) mixAudio.pause();
     if (mix !== mixVideo) mixVideo.pause();
@@ -1828,6 +1844,61 @@ export function startWorkspace() {
     onJumpToTimeline: (info) => jump.jumpToTimeline(info),
   });
   const {renderEstimate} = scriptView;
+  const dialogueStage = createDialogueStage({
+    apiBase: API,
+    h,
+    wordNodes: (line) => wordNodes(line),
+  });
+  const avatarPicker = window.H3AvatarPicker?.createPicker({
+    apiBase: API,
+    onCatalogChange: () => {
+      if (state.project && state.screen === "cast") renderCast();
+    },
+  });
+  avatarPicker?.loadCatalog().catch(() => {});
+
+  function openSpeakerAvatarPicker(speaker) {
+    if (!avatarPicker || !state.project || !speaker) return;
+    const av = speaker.avatar || {avatar_id: "", enabled: true, flip_x: false};
+    avatarPicker.open({
+      speakerName: speaker.name,
+      avatarId: av.avatar_id || "",
+      enabled: av.enabled !== false,
+      flipX: Boolean(av.flip_x),
+      description: speaker.description || "",
+      projectId: state.project.name,
+      role: `voice:${speaker.slot}`,
+      previewAudioUrl: speaker.clip || "",
+      previewHint: speaker.clip
+        ? `Ready to audition with ${speaker.name}'s voice clip.`
+        : "No voice clip yet — clicking Try runs a 5 s lip-sync demo.",
+      onSelect: (nextCfg) => {
+        saveSlot("voice", speaker.slot, {
+          avatar_id: nextCfg.avatar_id || "",
+          avatar_enabled: nextCfg.enabled !== false,
+          avatar_flip: Boolean(nextCfg.flip_x),
+        }, {now: true});
+      },
+    });
+  }
+
+  function openSpeakerAvatarCreator(speaker) {
+    if (!avatarPicker || !state.project || !speaker) return;
+    avatarPicker.openCreator({
+      speakerName: speaker.name,
+      description: speaker.description || "",
+      projectId: state.project.name,
+      role: `voice:${speaker.slot}`,
+      onSelect: (nextCfg) => {
+        saveSlot("voice", speaker.slot, {
+          avatar_id: nextCfg.avatar_id || "",
+          avatar_enabled: nextCfg.enabled !== false,
+          avatar_flip: Boolean(nextCfg.flip_x),
+        }, {now: true});
+      },
+    });
+  }
+
   const {castRunning, castJob, slotNote, slotWorking, speakerLines, missingItems, pickSlot, ensurePick, renderCast, renderCastLists, field, renderSlotEditor, noteBox, sourceSwitch, voiceEditor, soundEditor, renderGeneratorSettings, renderCastActions} = createCast({
     state,
     $: (...args) => $(...args),
@@ -1855,6 +1926,9 @@ export function startWorkspace() {
     previewAudio,
     ICONS,
     onCastRendered: () => layout.renderCastOverview(state.project),
+    openAvatarPicker: avatarPicker ? openSpeakerAvatarPicker : null,
+    openAvatarCreator: avatarPicker ? openSpeakerAvatarCreator : null,
+    avatarMeta: avatarPicker ? (id) => avatarPicker.findAvatar(id) : null,
   });
   async function clearHistoryTakes() {
     if (!state.project || isRunning()) return;

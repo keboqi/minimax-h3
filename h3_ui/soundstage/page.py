@@ -64,13 +64,20 @@ from .page_batch import Batches
 from .project_visuals import can_reuse_script, carry_project_stills, planning_mix
 
 STATIC = Path(__file__).with_name("page")
+VIRTUAL_HOSTS_DIR = Path(__file__).resolve().parent.parent / "virtual_hosts"
 STATIC_TYPES = {name: "application/javascript" for name in ("app.js", "workspace.js", "saves.js", "transport.js",
                   "script.js", "scriptview.js", "jump.js", "cast.js", "mix.js", "mix_audio.js", "browser_export.js", "export_settings.js", "export_gpu.js", "mp4-muxer.js", "video.js", "effects.js",
                   "effects_canvas2d.js", "effects_shaders.js", "effects_webgpu.js",
                   "effects_picker.js", "effects_pass.js",
-                  "library.js", "project.js", "batch.js", "fullscreen.js", "layout.js", "stage.js", "stage_interact.js")}
+                  "library.js", "project.js", "batch.js", "fullscreen.js", "layout.js", "stage.js", "stage_interact.js",
+                  "dialogue_stage.js")}
 STATIC_TYPES["app.css"] = "text/css"
 STATIC_TYPES.update({f"effect-demo-{kind}.webp": "image/webp" for kind in ("camera", "atmosphere", "lighting")})
+EXTRA_STATIC = {
+    "avatar.js": (VIRTUAL_HOSTS_DIR / "avatar.js", "application/javascript"),
+    "avatar_picker.js": (VIRTUAL_HOSTS_DIR / "avatar_picker.js", "application/javascript"),
+    "avatar_picker.css": (VIRTUAL_HOSTS_DIR / "avatar_picker.css", "text/css"),
+}
 GENERATE, REMIX, REGENERATE = "generate", "remix", "regenerate"
 SETTING_FIELDS = {"temperature": float, "top_p": float, "top_k": int, "word_timing": bool, "parallel": int,
                   "retries": int, "max_frames": int, "auto_save_speakers": bool, "auto_illustrate": bool,
@@ -205,7 +212,7 @@ def batch_row(name: str, generated: bool, data: dict, clip, runtime, *, busy: bo
 def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_dir: Callable[[], Path],
                             runtime_config: Callable[[], Any] | None = None, gpu: bool = True,
                             interrupt=None, video_export=None, music=None, yue2=None,
-                            free_gpu=None, hf_token=None) -> None:
+                            free_gpu=None, hf_token=None, library=None) -> None:
     """Serve the page at ``/soundstage/`` and its API under ``/soundstage/api``.
 
     ``actions`` holds Soundstage's speech actions; ``store`` keeps the saved projects and
@@ -309,7 +316,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     video_runs = None
 
     # The page --------------------------------------------------------------
-    install_static_page(app, "/soundstage", STATIC, STATIC_TYPES)
+    install_static_page(app, "/soundstage", STATIC, STATIC_TYPES, extra_files=EXTRA_STATIC)
 
     @app.get(f"{api}/boot", include_in_schema=False)
     @guarded
@@ -1211,5 +1218,122 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         ):
             return "Wait for voice and sound generation to finish before clearing history takes."
         return None
+
+    # --- Virtual Host (`.bcpuppet`) Shared Store, Routes & Lip-Sync Tracks ---
+    from h3_app.virtual_hosts import store as virtual_host_store
+    from ..virtual_hosts import routes as virtual_host_routes
+
+    avatar_runs = Runs(busy="An avatar creation job is already running.", shared=True)
+    avatar_run_progress: dict[str, dict[str, Any]] = {}
+
+    def _avatar_store() -> virtual_host_store.VirtualHostStore:
+        return virtual_host_store.VirtualHostStore.for_runtime(_resolved_runtime())
+
+    def _set_avatar_run_progress(run_id: str, *, stage: str | None = None, percent: int | None = None) -> None:
+        with avatar_runs.lock:
+            entry = avatar_run_progress.setdefault(run_id, {})
+            if stage is not None:
+                entry["stage"] = stage
+                run = avatar_runs.items.get(run_id)
+                if run is not None:
+                    run.status = stage
+            if percent is not None:
+                entry["percent"] = max(0, min(100, int(percent)))
+
+    def _public_avatar_run(run: PageRun, project_id: str) -> dict[str, Any]:
+        prog = avatar_run_progress.get(run.id) or {}
+        return {
+            **run.public(project_id),
+            "stage": prog.get("stage") or run.status,
+            "percent": prog.get("percent"),
+            "result": getattr(run, "result", None),
+        }
+
+    def _launch_avatar_job(*, owner: str, session: Any, project_id: str, kind: str,
+                           family: str, values: list[Any], status: str, work_gen: Callable) -> PageRun:
+        run = PageRun(owner, project_id, kind)
+        run.family = family
+        run.status = status
+        run.result = None
+
+        def _work(active_run: PageRun) -> None:
+            for msg in work_gen(active_run):
+                if isinstance(msg, str) and msg:
+                    active_run.status = msg
+            active_run.revision += 1
+
+        avatar_runs.start(run, _work)
+        return run
+
+    def _assign_avatar(owner: str, pid: str, role: str, avatar_id: str) -> dict[str, Any]:
+        if not pid or not role:
+            return {}
+        raw_slot = role.split(":", 1)[1] if ":" in role else role
+        try:
+            slot = int(raw_slot)
+        except ValueError:
+            return {}
+        if slot < 0:
+            return {}
+
+        def _bind(data: dict) -> None:
+            data[f"voice_{slot}_avatar_id"] = str(avatar_id or "").strip()
+            if avatar_id:
+                data[f"voice_{slot}_avatar_enabled"] = True
+
+        with editing(store, pid) as data:
+            _bind(data)
+        return payload(owner, pid)
+
+    _gen_services_fn = getattr(getattr(video_export, "deps", None), "generation_services", None)
+    _avatar_services = SimpleNamespace(
+        runtime=_resolved_runtime,
+        generation_services=_gen_services_fn,
+        library=library,
+        free_gpu=free_gpu or (lambda: None),
+    )
+
+    virtual_host_routes.install_avatar_routes(
+        app,
+        api=api,
+        avatar_store=_avatar_store,
+        assign=_assign_avatar,
+        services=_avatar_services,
+        launch_job=_launch_avatar_job,
+        set_run_progress=_set_avatar_run_progress,
+        public_run=_public_avatar_run,
+    )
+
+    @app.get(f"{api}/runs/{{run_id}}", include_in_schema=False)
+    @guarded
+    def read_avatar_run(run_id: str, request: Request):
+        owner = owner_of(request)
+        with avatar_runs.lock:
+            run = avatar_runs.items.get(run_id)
+            if run is None or run.owner != owner:
+                return not_found("Run not found.")
+            return {"run": _public_avatar_run(run, run.storyboard_id)}
+
+    @app.get(f"{api}/avatar-tracks", include_in_schema=False)
+    @guarded
+    def soundstage_avatar_tracks(name: str, request: Request):
+        from fastapi.responses import JSONResponse
+
+        owner_of(request)
+        data, result = project(name)
+        if not result:
+            return not_found("Speak the project first.")
+        mix_settings = result_settings(result)
+        mix = result_payload(result, mix_settings)
+        audio_path = mixed_audio(clips, data, result)
+        tracks = virtual_host_store.build_soundstage_avatar_tracks(
+            Path(audio_path),
+            (mix or {}).get("lines") or (),
+        )
+        has_ver = bool(str(request.query_params.get("v") or "").strip())
+        return JSONResponse(
+            content=tracks,
+            headers={"Cache-Control": "private, max-age=300" if has_ver else "private, no-cache"},
+        )
 
     register_project_busy_check(app, "soundstage", _is_soundstage_busy)
