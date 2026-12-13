@@ -313,10 +313,13 @@ class _TransferProgressTracker:
         detail: str = "",
         single_desc: str | None = None,
         force: bool = False,
+        only_if_no_bytes: bool = False,
     ) -> None:
         with self._lock:
             it = self._items[idx]
             if it["state"] in _TERMINAL_STATES:
+                return
+            if only_if_no_bytes and self._max_bytes[idx] > 0:
                 return
             it["state"] = "active"
             it["phase"] = phase
@@ -1183,6 +1186,7 @@ def _stream_archive_with_resume(
     on_bytes: Callable[[int, int], None] | None = None,
     allow_delta_responses: bool = False,
     max_range_workers: int | None = None,
+    prepared_etag: str | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> tuple[str, Path | dict[str, Any] | None]:
     """Stream an exported or delta archive with transient retry and HTTP Range resume."""
@@ -1201,6 +1205,8 @@ def _stream_archive_with_resume(
         split_tail = False
         if first_range:
             req_headers["Range"] = f"bytes=0-{_pkg._ARCHIVE_FIRST_RANGE_BYTES - 1}"
+            if prepared_etag:
+                req_headers["If-Range"] = prepared_etag
         if downloaded > 0 and etag and archive_path.is_file():
             req_headers["Range"] = f"bytes={downloaded}-"
             req_headers["If-Range"] = etag
@@ -1350,6 +1356,131 @@ def _stream_archive_with_resume(
     raise H3Error(f"Could not {verb} {_kind_phrase(kind)} {project_id!r}.")
 
 
+def _prepare_remote_export(
+    client: httpx.Client,
+    normalized_url: str,
+    kind: str,
+    project_id: str,
+    *,
+    headers: dict[str, str] | None = None,
+    storyboard_takes: str = "all",
+    on_update: Callable[[dict[str, Any], float], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> tuple[str, str | None]:
+    """Ask the remote server to package the archive asynchronously, polling progress until ready.
+
+    Returns ``('ready', etag)`` when prepared or ``('unsupported', None)`` for older servers.
+    """
+    req_body: dict[str, Any] = {"kind": kind, "id": project_id}
+    if kind == "storyboard" and storyboard_takes != "all":
+        req_body["storyboard_takes"] = storyboard_takes
+    req_headers = dict(headers or {})
+    poll_timeout = httpx.Timeout(connect=30.0, read=30.0, write=30.0, pool=30.0)
+    started_at = time.monotonic()
+
+    response: httpx.Response | None = None
+    for attempt in range(_HTTP_MAX_ATTEMPTS):
+        if cancel_check is not None:
+            cancel_check()
+        try:
+            response = client.post(
+                f"{normalized_url}/api/projects/transfer/export/prepare",
+                json=req_body,
+                headers=req_headers,
+                timeout=poll_timeout,
+            )
+        except httpx.RequestError as exc:
+            if cancel_check is not None:
+                cancel_check()
+            if attempt + 1 < _HTTP_MAX_ATTEMPTS:
+                time.sleep(_pkg._retry_sleep_seconds(attempt))
+                continue
+            raise H3Error(f"Transfer connection error from {normalized_url}: {exc}") from exc
+        if response.status_code in (404, 405) and TRANSFER_HEADER.lower() not in response.headers:
+            return "unsupported", None
+        if response.status_code in _TRANSIENT_HTTP_STATUSES and attempt + 1 < _HTTP_MAX_ATTEMPTS:
+            if cancel_check is not None:
+                cancel_check()
+            time.sleep(_pkg._retry_sleep_seconds(attempt, response))
+            continue
+        if response.status_code >= 400:
+            raise _translate_http_error(response, normalized_url)
+        break
+
+    assert response is not None
+    try:
+        payload = response.json()
+    except (TypeError, ValueError):
+        return "unsupported", None
+    if not isinstance(payload, dict):
+        return "unsupported", None
+
+    def check_payload(data: dict[str, Any]) -> tuple[bool, str | None]:
+        status = str(data.get("status") or "")
+        if status == "ready":
+            return True, (str(data.get("etag") or "") or None)
+        if status == "failed":
+            raise H3Error(str(data.get("error") or "Remote server failed to prepare project archive."))
+        if on_update is not None:
+            on_update(data, max(0.0, time.monotonic() - started_at))
+        return False, None
+
+    done, etag = check_payload(payload)
+    if done:
+        return "ready", etag
+    job_id = str(payload.get("job_id") or "")
+    if not job_id:
+        return "unsupported", None
+
+    polls = 0
+    consecutive_errors = 0
+    while True:
+        if cancel_check is not None:
+            cancel_check()
+        sleep_s = 0.15 if polls < 4 else 0.5
+        time.sleep(sleep_s)
+        polls += 1
+        if cancel_check is not None:
+            cancel_check()
+        try:
+            poll_resp = client.get(
+                f"{normalized_url}/api/projects/transfer/export/prepare/{job_id}",
+                headers=req_headers,
+                timeout=poll_timeout,
+            )
+        except httpx.RequestError as exc:
+            if cancel_check is not None:
+                cancel_check()
+            consecutive_errors += 1
+            if consecutive_errors < _HTTP_MAX_ATTEMPTS:
+                time.sleep(_pkg._retry_sleep_seconds(consecutive_errors - 1))
+                continue
+            raise H3Error(f"Transfer connection error from {normalized_url}: {exc}") from exc
+
+        if poll_resp.status_code == 404:
+            # Job expired or server restarted mid-prepare; fall back to direct download.
+            return "unsupported", None
+        if poll_resp.status_code in _TRANSIENT_HTTP_STATUSES:
+            consecutive_errors += 1
+            if consecutive_errors < _HTTP_MAX_ATTEMPTS:
+                time.sleep(_pkg._retry_sleep_seconds(consecutive_errors - 1, poll_resp))
+                continue
+            raise _translate_http_error(poll_resp, normalized_url)
+        if poll_resp.status_code >= 400:
+            raise _translate_http_error(poll_resp, normalized_url)
+
+        consecutive_errors = 0
+        try:
+            poll_data = poll_resp.json()
+        except (TypeError, ValueError):
+            return "unsupported", None
+        if not isinstance(poll_data, dict):
+            return "unsupported", None
+        done, etag = check_payload(poll_data)
+        if done:
+            return "ready", etag
+
+
 def _download_project_archive(
     client: httpx.Client,
     normalized_url: str,
@@ -1361,6 +1492,7 @@ def _download_project_archive(
     on_bytes: Callable[[int, int], None] | None = None,
     storyboard_takes: str = "all",
     max_range_workers: int | None = None,
+    prepared_etag: str | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> Path:
     """Stream one exported project archive with transient retry and HTTP Range resume."""
@@ -1379,6 +1511,7 @@ def _download_project_archive(
         headers=headers,
         on_bytes=on_bytes,
         max_range_workers=max_range_workers,
+        prepared_etag=prepared_etag,
         cancel_check=cancel_check,
     )
     assert isinstance(payload, Path)
@@ -1498,6 +1631,7 @@ def import_remote_projects(
         return [res for res in ordered_results if res is not None]
 
     delta_supported = True
+    prepare_supported = True
     changed = False
     deferred_media: list[tuple[Path, dict[str, Any] | None]] = []
     http_timeout = httpx.Timeout(connect=30.0, read=max(float(timeout), 600.0), write=60.0, pool=30.0)
@@ -1515,15 +1649,19 @@ def import_remote_projects(
             tmp_root = Path(tmp_dir)
 
             def download_task(item_idx: int) -> _DownloadedItem:
-                nonlocal delta_supported
+                nonlocal delta_supported, prepare_supported
                 check_item_cancel(item_idx)
                 kind, project_id, remote_name = items[item_idx]
                 kind_desc = _kind_phrase(kind)
                 display = remote_name or project_id
                 archive_path = tmp_root / f"transfer_{item_idx}.zip"
                 item_cancel = lambda: check_item_cancel(item_idx)
+                dl_base_progress = 0.0
+                dl_span_progress = 1.0
+                first_byte_received = threading.Event()
 
                 def on_bytes(done_bytes: int, expected_bytes: int, *, verb: str = "Downloading") -> None:
+                    first_byte_received.set()
                     mb_done = done_bytes / (1 << 20)
                     size_note = (
                         f"{mb_done:.1f} / {expected_bytes / (1 << 20):.1f} MB"
@@ -1535,8 +1673,8 @@ def import_remote_projects(
                         phase=verb,
                         done_bytes=done_bytes,
                         total_bytes=expected_bytes,
-                        base_progress=0.0,
-                        span_progress=1.0,
+                        base_progress=dl_base_progress,
+                        span_progress=dl_span_progress,
                         single_desc=f"{verb} {kind_desc} {display}… ({size_note})",
                     )
 
@@ -1606,26 +1744,106 @@ def import_remote_projects(
                     delta_supported = False
 
                 check_item_cancel(item_idx)
+                prepared_etag: str | None = None
+                if prepare_supported:
+                    tracker.update_item(
+                        item_idx,
+                        phase="Preparing",
+                        progress=0.01,
+                        detail="Preparing on remote…",
+                        single_desc=f"Preparing {kind_desc} {display} on remote…",
+                        force=True,
+                    )
+
+                    def on_prepare_update(info: dict[str, Any], elapsed_s: float) -> None:
+                        phase_name = str(info.get("phase") or "scanning")
+                        done_b = int(info.get("done_bytes") or 0)
+                        total_b = int(info.get("total_bytes") or 0)
+                        if phase_name == "packaging" and total_b > 0:
+                            ratio = min(1.0, max(0.0, done_b / total_b))
+                            prog = 0.02 + 0.13 * ratio
+                            detail = f"Packaging on remote · {format_bytes(done_b)} / {format_bytes(total_b)}"
+                        else:
+                            prog = 0.02
+                            detail = (
+                                f"Preparing on remote… ({int(elapsed_s)}s)"
+                                if elapsed_s >= 5.0
+                                else "Preparing on remote…"
+                            )
+                        tracker.update_item(
+                            item_idx,
+                            phase="Preparing",
+                            progress=prog,
+                            detail=detail,
+                            single_desc=f"Preparing {kind_desc} {display}… ({detail})",
+                        )
+
+                    prep_outcome, prep_etag = _prepare_remote_export(
+                        client,
+                        normalized,
+                        kind,
+                        project_id,
+                        headers=headers,
+                        storyboard_takes=takes_mode,
+                        on_update=on_prepare_update,
+                        cancel_check=item_cancel,
+                    )
+                    if prep_outcome == "ready":
+                        prepared_etag = prep_etag
+                        dl_base_progress = 0.15
+                        dl_span_progress = 0.81
+                    else:
+                        prepare_supported = False
+
+                check_item_cancel(item_idx)
                 tracker.update_item(
                     item_idx,
                     phase="Downloading",
-                    progress=0.01,
-                    detail="Connecting…",
+                    progress=dl_base_progress if prepared_etag else 0.01,
+                    detail="Starting download…" if prepared_etag else "Connecting…",
                     single_desc=f"Downloading {kind_desc} {display}…",
                     force=True,
                 )
-                full_path = _download_project_archive(
-                    client,
-                    normalized,
-                    kind,
-                    project_id,
-                    archive_path,
-                    headers=headers,
-                    on_bytes=on_bytes,
-                    storyboard_takes=takes_mode,
-                    max_range_workers=per_item_range_cap,
-                    cancel_check=item_cancel,
-                )
+                stop_wait_heartbeat = threading.Event()
+                if not prepared_etag:
+                    wait_started = time.monotonic()
+
+                    def wait_heartbeat() -> None:
+                        while not stop_wait_heartbeat.wait(2.0):
+                            if first_byte_received.is_set() or (cancel is not None and cancel.is_cancelled(item_idx)):
+                                return
+                            elapsed = int(time.monotonic() - wait_started)
+                            if elapsed >= 3:
+                                tracker.update_item(
+                                    item_idx,
+                                    phase="Preparing",
+                                    progress=0.01,
+                                    detail=f"Waiting for remote to package… ({elapsed}s)",
+                                    single_desc=f"Waiting for remote to package {kind_desc} {display}… ({elapsed}s)",
+                                    only_if_no_bytes=True,
+                                )
+
+                    threading.Thread(
+                        target=wait_heartbeat,
+                        name=f"h3-transfer-wait-{item_idx}",
+                        daemon=True,
+                    ).start()
+                try:
+                    full_path = _download_project_archive(
+                        client,
+                        normalized,
+                        kind,
+                        project_id,
+                        archive_path,
+                        headers=headers,
+                        on_bytes=on_bytes,
+                        storyboard_takes=takes_mode,
+                        max_range_workers=per_item_range_cap,
+                        prepared_etag=prepared_etag,
+                        cancel_check=item_cancel,
+                    )
+                finally:
+                    stop_wait_heartbeat.set()
                 check_item_cancel(item_idx)
                 if total_items > 1:
                     tracker.update_item(

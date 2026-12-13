@@ -103,6 +103,41 @@ class _CachedArchive:
     last_access: float
 
 
+@dataclass
+class _PrepareJob:
+    job_id: str
+    cache_key: tuple[str, ...]
+    status: str = "preparing"
+    phase: str = "scanning"
+    done_bytes: int = 0
+    total_bytes: int = 0
+    done_files: int = 0
+    total_files: int = 0
+    etag: str = ""
+    size: int = 0
+    error: str = ""
+    status_code: int = 200
+    updated_at: float = 0.0
+
+    def public(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "job_id": self.job_id,
+            "status": self.status,
+            "phase": self.phase,
+            "done_bytes": self.done_bytes,
+            "total_bytes": self.total_bytes,
+            "done_files": self.done_files,
+            "total_files": self.total_files,
+        }
+        if self.status == "ready":
+            payload["etag"] = self.etag
+            payload["size"] = self.size
+        elif self.status == "failed":
+            payload["error"] = self.error
+            payload["status_code"] = self.status_code
+        return payload
+
+
 def _effective_storyboard_takes(kind: str, storyboard_takes: str) -> str:
     return normalize_storyboard_takes(storyboard_takes) if kind == "storyboard" else "all"
 
@@ -116,6 +151,8 @@ class _ExportArchiveCache:
         self._entries: dict[tuple[str, ...], _CachedArchive] = {}
         self._root: Path | None = None
         self._readers: dict[Path, int] = {}
+        self._prepare_jobs: dict[str, _PrepareJob] = {}
+        self._prepare_by_key: dict[tuple[str, ...], str] = {}
 
     def _ensure_root(self) -> Path:
         if self._root is None or not self._root.is_dir():
@@ -169,6 +206,16 @@ class _ExportArchiveCache:
         return None
 
     def _evict_locked(self, now: float) -> None:
+        expired_jobs = [
+            jid
+            for jid, job in self._prepare_jobs.items()
+            if job.status != "preparing" and now - job.updated_at > _EXPORT_CACHE_TTL_SECONDS
+        ]
+        for jid in expired_jobs:
+            job = self._prepare_jobs.pop(jid)
+            if self._prepare_by_key.get(job.cache_key) == jid:
+                self._prepare_by_key.pop(job.cache_key, None)
+
         expired = [
             key
             for key, entry in self._entries.items()
@@ -285,6 +332,121 @@ class _ExportArchiveCache:
             ),
         )
 
+    def start_prepare(
+        self,
+        kind: str,
+        project_id: str,
+        *,
+        store,
+        runtime,
+        storyboard_takes: str = "all",
+    ) -> dict[str, Any]:
+        takes_mode = _effective_storyboard_takes(kind, storyboard_takes)
+        stamp = project_export_stamp(
+            kind, project_id, store=store, runtime=runtime, storyboard_takes=takes_mode
+        )
+        cache_key = (
+            str(Path(runtime.output_dir).resolve()),
+            str(Path(runtime.outputs_dir).resolve()),
+            kind,
+            project_id,
+            f"full:{takes_mode}",
+            stamp,
+        )
+        now = time.monotonic()
+        with self._lock:
+            self._evict_locked(now)
+            hit = self._entries.get(cache_key)
+            if hit is not None and hit.path.is_file():
+                hit.last_access = now
+                return {
+                    "status": "ready",
+                    "phase": "ready",
+                    "etag": f'"{hit.path.stem}"',
+                    "size": hit.size,
+                }
+            existing_id = self._prepare_by_key.get(cache_key)
+            existing_job = self._prepare_jobs.get(existing_id) if existing_id else None
+            if existing_job is not None and existing_job.status == "preparing":
+                existing_job.updated_at = now
+                return existing_job.public()
+            job_id = uuid.uuid4().hex
+            job = _PrepareJob(
+                job_id=job_id,
+                cache_key=cache_key,
+                status="preparing",
+                phase="scanning",
+                updated_at=now,
+            )
+            self._prepare_jobs[job_id] = job
+            self._prepare_by_key[cache_key] = job_id
+            initial_snapshot = job.public()
+
+        def on_progress(phase: str, done_bytes: int, total_bytes: int, done_files: int, total_files: int) -> None:
+            with self._lock:
+                job.phase = phase
+                job.done_bytes = done_bytes
+                job.total_bytes = total_bytes
+                job.done_files = done_files
+                job.total_files = total_files
+                job.updated_at = time.monotonic()
+
+        def run() -> None:
+            try:
+                built = self._build_cached(
+                    cache_key,
+                    stale_predicate=lambda k: k[:5] == cache_key[:5],
+                    builder=lambda dest: export_project_archive(
+                        kind,
+                        project_id,
+                        dest,
+                        store=store,
+                        runtime=runtime,
+                        storyboard_takes=takes_mode,
+                        on_progress=on_progress,
+                    ),
+                )
+                size = built.stat().st_size
+                with self._lock:
+                    job.status = "ready"
+                    job.phase = "ready"
+                    job.etag = f'"{built.stem}"'
+                    job.size = size
+                    job.updated_at = time.monotonic()
+            except (H3Error, ValueError) as exc:
+                with self._lock:
+                    job.status = "failed"
+                    job.error = str(exc)
+                    job.status_code = 404 if _is_not_found_error(exc) else 400
+                    job.updated_at = time.monotonic()
+                    if self._prepare_by_key.get(cache_key) == job_id:
+                        self._prepare_by_key.pop(cache_key, None)
+            except Exception as exc:
+                with self._lock:
+                    job.status = "failed"
+                    job.error = str(exc) or "Could not prepare project archive."
+                    job.status_code = 500
+                    job.updated_at = time.monotonic()
+                    if self._prepare_by_key.get(cache_key) == job_id:
+                        self._prepare_by_key.pop(cache_key, None)
+
+        threading.Thread(target=run, name=f"h3-export-prep-{job_id[:8]}", daemon=True).start()
+        return initial_snapshot
+
+    def get_prepare(self, job_id: str) -> dict[str, Any] | None:
+        now = time.monotonic()
+        with self._lock:
+            self._evict_locked(now)
+            job = self._prepare_jobs.get(job_id)
+            if job is None:
+                return None
+            job.updated_at = now
+            if job.status == "ready":
+                entry = self._entries.get(job.cache_key)
+                if entry is not None and entry.path.is_file():
+                    entry.last_access = now
+            return job.public()
+
     def get_or_build_delta(
         self,
         kind: str,
@@ -360,6 +522,8 @@ class _ExportArchiveCache:
             root = self._root
             self._root = None
             self._entries.clear()
+            self._prepare_jobs.clear()
+            self._prepare_by_key.clear()
         if root is not None:
             shutil.rmtree(root, ignore_errors=True)
 
@@ -447,6 +611,53 @@ def install_project_transfer_routes(
             "projects": list_local_projects(store, runtime_config()),
             **({"private_workshop": True} if private_workshop else {}),
         }
+
+    @app.post("/api/projects/transfer/export/prepare", include_in_schema=False)
+    def transfer_export_prepare(
+        kind: str = "",
+        id: str = "",
+        storyboard_takes: str = "all",
+        body: dict | None = Body(default=None),
+    ):
+        if isinstance(body, dict):
+            kind = str(body.get("kind") or kind or "")
+            id = str(body.get("id") or id or "")
+            storyboard_takes = str(body.get("storyboard_takes") or storyboard_takes or "all")
+        if not kind or not id:
+            raise HTTPException(
+                status_code=400,
+                detail="Specify project kind and id.",
+                headers={TRANSFER_HEADER: "1"},
+            )
+        try:
+            takes_mode = _effective_storyboard_takes(kind, storyboard_takes)
+            runtime = runtime_config()
+            payload = _EXPORT_CACHE.start_prepare(
+                kind,
+                id,
+                store=store,
+                runtime=runtime,
+                storyboard_takes=takes_mode,
+            )
+        except (H3Error, ValueError) as exc:
+            status_code = 404 if _is_not_found_error(exc) else 400
+            raise HTTPException(
+                status_code=status_code,
+                detail=str(exc),
+                headers={TRANSFER_HEADER: "1"},
+            ) from exc
+        return JSONResponse(payload, headers={TRANSFER_HEADER: "1"})
+
+    @app.get("/api/projects/transfer/export/prepare/{job_id}", include_in_schema=False)
+    def transfer_export_prepare_status(job_id: str):
+        payload = _EXPORT_CACHE.get_prepare(job_id)
+        if payload is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Export preparation job not found or expired.",
+                headers={TRANSFER_HEADER: "1"},
+            )
+        return JSONResponse(payload, headers={TRANSFER_HEADER: "1"})
 
     @app.get("/api/projects/transfer/export", include_in_schema=False)
     def transfer_export(request: Request, kind: str, id: str, storyboard_takes: str = "all"):

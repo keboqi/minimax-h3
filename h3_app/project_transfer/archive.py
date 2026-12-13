@@ -288,6 +288,7 @@ def _add_zip_file(
     added: set[str],
     *,
     copy_buffer: memoryview | None = None,
+    on_bytes: Callable[[int], None] | None = None,
 ) -> bool:
     if arc_name in added or not source.is_file() or source.is_symlink():
         return False
@@ -304,11 +305,18 @@ def _add_zip_file(
         ) as writer:
             while n_read := reader.readinto(copy_buffer):
                 writer.write(copy_buffer[:n_read])
+                if on_bytes is not None:
+                    on_bytes(n_read)
     else:
         with source.open("rb") as reader, archive.open(
             zinfo, "w", force_zip64=zinfo.file_size >= (1 << 31)
         ) as writer:
-            shutil.copyfileobj(reader, writer, length=IO_CHUNK_BYTES)
+            if on_bytes is not None:
+                while chunk := reader.read(IO_CHUNK_BYTES):
+                    writer.write(chunk)
+                    on_bytes(len(chunk))
+            else:
+                shutil.copyfileobj(reader, writer, length=IO_CHUNK_BYTES)
     added.add(arc_name)
     return True
 
@@ -1342,6 +1350,7 @@ def _write_planned_archive(
     *,
     delta: bool = False,
     known_digests: set[str] | None = None,
+    on_progress: Callable[[str, int, int, int, int], None] | None = None,
 ) -> Path:
     destination = Path(destination).resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1358,6 +1367,34 @@ def _write_planned_archive(
     if plan.kind == "storyboard" and plan.storyboard_takes != "all":
         manifest["storyboard_takes"] = plan.storyboard_takes
     try:
+        packed_entries = [
+            entry
+            for entry in plan.files
+            if not (
+                delta
+                and known_digests
+                and _ArchiveSource._is_content_asset(entry.arc_name, entry.size)
+                and entry.sha256 in known_digests
+            )
+        ]
+        total_files = len(packed_entries)
+        total_bytes = sum(entry.size for entry in packed_entries)
+        done_files = 0
+        done_bytes = 0
+        last_report = 0.0
+        if on_progress is not None:
+            on_progress("packaging", 0, total_bytes, 0, total_files)
+            last_report = time.monotonic()
+
+        def on_chunk_bytes(n_bytes: int) -> None:
+            nonlocal done_bytes, last_report
+            done_bytes += n_bytes
+            if on_progress is not None:
+                now = time.monotonic()
+                if now - last_report >= 0.2:
+                    last_report = now
+                    on_progress("packaging", min(done_bytes, total_bytes), total_bytes, done_files, total_files)
+
         copy_buffer = (
             memoryview(bytearray(min(IO_CHUNK_BYTES, max(entry.size for entry in plan.files))))
             if any(entry.size > 0 for entry in plan.files)
@@ -1375,7 +1412,20 @@ def _write_planned_archive(
                 ):
                     reused_files[entry.arc_name] = {"sha256": entry.sha256, "size": entry.size}
                 else:
-                    _add_zip_file(archive, entry.source, entry.arc_name, added, copy_buffer=copy_buffer)
+                    _add_zip_file(
+                        archive,
+                        entry.source,
+                        entry.arc_name,
+                        added,
+                        copy_buffer=copy_buffer,
+                        on_bytes=on_chunk_bytes if on_progress is not None else None,
+                    )
+                    done_files += 1
+                    if on_progress is not None:
+                        now = time.monotonic()
+                        if now - last_report >= 0.2 or done_files >= total_files:
+                            last_report = now
+                            on_progress("packaging", min(done_bytes, total_bytes), total_bytes, done_files, total_files)
             for inline_entry in plan.inline:
                 archive.writestr(inline_entry.arc_name, inline_entry.data)
             if delta:
@@ -1384,6 +1434,8 @@ def _write_planned_archive(
                 manifest["reused_files"] = reused_files
             archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         temporary.replace(destination)
+        if on_progress is not None:
+            on_progress("packaging", total_bytes, total_bytes, total_files, total_files)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise

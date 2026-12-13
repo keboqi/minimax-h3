@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 import zipfile
 
 from h3_app.errors import H3Error
@@ -79,13 +79,16 @@ def export_project_archive(
     runtime,
     storyboard_takes: str = "all",
     plan: _ExportPlan | None = None,
+    on_progress: Callable[[str, int, int, int, int], None] | None = None,
 ) -> Path:
     """Export one project and all of its media, sidecars, and presets into a portable zip archive."""
     if plan is None:
+        if on_progress is not None:
+            on_progress("scanning", 0, 0, 0, 0)
         plan = build_project_export_plan(
             kind, project_id, store=store, runtime=runtime, compute_digests=False, storyboard_takes=storyboard_takes
         )
-    return _write_planned_archive(plan, destination)
+    return _write_planned_archive(plan, destination, on_progress=on_progress)
 
 
 def export_project_delta_archive(

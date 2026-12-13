@@ -467,3 +467,144 @@ def test_waiting_upload_complete_does_not_block_other_requests(tmp_path: Path, m
         first.join(15)
         second.join(15)
         assert replies == {upload_ids[0]: 200, upload_ids[1]: 200}
+
+
+def test_async_export_prepare_reports_live_packaging_progress_and_resumes_cache(tmp_path: Path, monkeypatch):
+    src_runtime, src_store = _make_workspace(tmp_path / "src")
+    dst_runtime, dst_store = _make_workspace(tmp_path / "dst")
+    service = StoryboardService(src_store, lambda: src_runtime)
+    board_id, scene_id = _new_storyboard(service, tmp_path, "remote-ep01")
+    _record_take(service, board_id, scene_id, b"video-bytes" * 100)
+
+    ui_transfer._EXPORT_CACHE.cleanup()
+    orig_export = ui_transfer.export_project_archive
+    packaging_seen = threading.Event()
+    release_packaging = threading.Event()
+
+    def slow_export(*args, **kwargs):
+        on_progress = kwargs.get("on_progress")
+        if on_progress is not None:
+            on_progress("packaging", 512 << 10, 2 << 20, 1, 2)
+            packaging_seen.set()
+            release_packaging.wait(5)
+        return orig_export(*args, **kwargs)
+
+    monkeypatch.setattr(ui_transfer, "export_project_archive", slow_export)
+    app = FastAPI()
+    seen_export_if_range: list[str | None] = []
+
+    @app.middleware("http")
+    async def record_headers(request, call_next):
+        if request.url.path == "/api/projects/transfer/export":
+            seen_export_if_range.append(request.headers.get("if-range"))
+        return await call_next(request)
+
+    install_project_transfer_routes(app, store=src_store, runtime_config=lambda: src_runtime)
+
+    snapshots: list[dict] = []
+
+    def on_snapshot(snap: dict) -> None:
+        snapshots.append(snap)
+        items = snap.get("items") or []
+        if items and "Packaging on remote" in str(items[0].get("detail") or ""):
+            release_packaging.set()
+
+    with _serve_fastapi(app) as base:
+        results = remote.import_remote_projects(
+            base,
+            [("storyboard", board_id, "remote-ep01")],
+            store=dst_store,
+            runtime=dst_runtime,
+            conflict="rename",
+            on_progress_update=on_snapshot,
+        )
+
+    assert len(results) == 1
+    assert results[0]["status"] == "imported"
+    assert packaging_seen.is_set()
+    assert any(
+        (snap.get("items") or [{}])[0].get("phase") == "Preparing"
+        and "Packaging on remote" in str((snap.get("items") or [{}])[0].get("detail") or "")
+        for snap in snapshots
+    )
+    assert seen_export_if_range and seen_export_if_range[0] is not None
+
+
+def test_async_export_prepare_abort_is_immediate(tmp_path: Path, monkeypatch):
+    src_runtime, src_store = _make_workspace(tmp_path / "src")
+    dst_runtime, dst_store = _make_workspace(tmp_path / "dst")
+    service = StoryboardService(src_store, lambda: src_runtime)
+    board_id, scene_id = _new_storyboard(service, tmp_path, "abort-ep01")
+    _record_take(service, board_id, scene_id, b"video-bytes")
+
+    ui_transfer._EXPORT_CACHE.cleanup()
+    orig_export = ui_transfer.export_project_archive
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocked_export(*args, **kwargs):
+        started.set()
+        release.wait(10)
+        return orig_export(*args, **kwargs)
+
+    monkeypatch.setattr(ui_transfer, "export_project_archive", blocked_export)
+    app = FastAPI()
+    install_project_transfer_routes(app, store=src_store, runtime_config=lambda: src_runtime)
+
+    cancel = remote.TransferCancelToken()
+    holder: dict[str, object] = {}
+
+    with _serve_fastapi(app) as base:
+        def worker() -> None:
+            holder["results"] = remote.import_remote_projects(
+                base,
+                [("storyboard", board_id, "abort-ep01")],
+                store=dst_store,
+                runtime=dst_runtime,
+                conflict="rename",
+                cancel=cancel,
+            )
+
+        t = threading.Thread(target=worker)
+        t.start()
+        assert started.wait(5)
+        began_abort = time.monotonic()
+        cancel.cancel_all()
+        t.join(5)
+        elapsed = time.monotonic() - began_abort
+        release.set()
+
+    assert not t.is_alive()
+    assert elapsed < 3.0
+    results = holder["results"]
+    assert isinstance(results, list) and results[0]["status"] == "cancelled"
+
+
+def test_import_falls_back_cleanly_when_remote_lacks_prepare_endpoint(tmp_path: Path):
+    src_runtime, src_store = _make_workspace(tmp_path / "src")
+    dst_runtime, dst_store = _make_workspace(tmp_path / "dst")
+    service = StoryboardService(src_store, lambda: src_runtime)
+    board_id, scene_id = _new_storyboard(service, tmp_path, "legacy-ep01")
+    _record_take(service, board_id, scene_id, b"legacy-video")
+
+    archive_file = export_project_archive("storyboard", board_id, tmp_path / "legacy.zip", store=src_store, runtime=src_runtime)
+    archive_bytes = archive_file.read_bytes()
+
+    legacy_app = FastAPI()
+
+    @legacy_app.get("/api/projects/transfer/export")
+    def legacy_export():
+        from fastapi.responses import Response
+        return Response(content=archive_bytes, media_type="application/zip", headers={"etag": '"legacy"'})
+
+    with _serve_fastapi(legacy_app) as base:
+        results = remote.import_remote_projects(
+            base,
+            [("storyboard", board_id, "legacy-ep01")],
+            store=dst_store,
+            runtime=dst_runtime,
+            conflict="rename",
+        )
+
+    assert len(results) == 1
+    assert results[0]["status"] == "imported"

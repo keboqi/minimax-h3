@@ -2393,7 +2393,11 @@ def test_delta_range_resume_legacy_server_fallback_and_missing_donor_recovery(tm
         def poisoned_inspect(*args, **kwargs):
             state = orig_inspect(*args, **kwargs)
             assert state is not None
-            # Point every known sha256 to a vanished path so _ArchiveSource raises _MissingReusedFileError
+            # Mutate the local donor after inspection and point sha256 to a vanished path so
+            # _ArchiveSource raises _MissingReusedFileError and triggers full-export recovery.
+            for paths in state.files_by_sha256.values():
+                for p in paths:
+                    p.unlink(missing_ok=True)
             state.files_by_sha256 = {sha: [tmp_path / "vanished.bin"] for sha in state.files_by_sha256}
             state.portable_digest = "0" * 64
             return state
