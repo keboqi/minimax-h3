@@ -29,7 +29,10 @@ from h3_app.workflows.ming_layers import (
 )
 
 from ..page_fields import plain
-from ..page_routes import install_static_page, owner_of, session_of as build_session
+from ..page_routes import (
+    conditional_response, file_response, file_version,
+    install_static_page, owner_of, session_of as build_session,
+)
 from ..page_runs import Runs, guarded
 from .enhance_routes import install_media_work_routes
 from .state import (
@@ -79,38 +82,44 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
             found[kind] = run.public() if run else None
         return found
 
-    def serve(file: Path, download: bool) -> FileResponse:
-        headers = {"Cache-Control": "private, max-age=3600"}
-        if file.suffix.lower() == ".svg" and not download:
-            headers["Content-Security-Policy"] = "sandbox"
-        return FileResponse(file, filename=file.name if download else None, headers=headers)
+    def serve(file: Path, download: bool, request: Request) -> Response:
+        extra_headers = {"Content-Security-Policy": "sandbox"} if file.suffix.lower() == ".svg" and not download else None
+        return file_response(
+            file,
+            request=request,
+            filename=file.name if download else None,
+            version=file_version(file),
+            unversioned_cache="private, max-age=3600",
+            headers=extra_headers,
+        )
 
-    def checked(request: Request, action: Callable[[], Path], download: bool = False) -> FileResponse:
+    def checked(request: Request, action: Callable[[], Path], download: bool = False) -> Response:
         try:
             owner_of(request)
-            return serve(action(), download)
+            return serve(action(), download, request)
         except (H3Error, ValueError, OSError) as exc:
             raise HTTPException(status_code=404, detail="File not found") from exc
 
     # The page --------------------------------------------------------------------
     @app.get(f"{ROUTE}/results.css", include_in_schema=False)
-    def media_result_css():
-        return Response(css, media_type="text/css", headers={"Cache-Control": "no-cache"})
+    def media_result_css(request: Request):
+        return conditional_response(request, css, media_type="text/css", cache_control="no-cache")
 
     @app.get(f"{ROUTE}/results.js", include_in_schema=False)
-    def media_result_js():
+    def media_result_js(request: Request):
         """The result views' scripts, as a module the page calls on each view it shows."""
         from h3_ui.soundstage.result_view import SOUNDSTAGE_SUBTITLES_JS
         from h3_ui.soundstage.stage_video import STAGE_VIDEO_JS
         from h3_ui.dubbing.player import PLAYER_JS
         from h3_ui.player_fullscreen import BIND_FULLSCREEN_JS
 
-        return Response(
+        body = (
             f"export const followSubtitles = {SOUNDSTAGE_SUBTITLES_JS.strip()};\n"
             f"export {BIND_FULLSCREEN_JS.strip()}\n"
             f"export function bindPlayer(element) {{\n{PLAYER_JS}\n}}\n"
-            f"export function bindStage(element) {{\n{STAGE_VIDEO_JS}\n}}\n",
-            media_type="application/javascript", headers={"Cache-Control": "no-cache"})
+            f"export function bindStage(element) {{\n{STAGE_VIDEO_JS}\n}}\n"
+        )
+        return conditional_response(request, body, media_type="application/javascript", cache_control="no-cache")
 
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
 

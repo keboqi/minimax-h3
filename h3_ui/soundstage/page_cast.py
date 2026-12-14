@@ -28,7 +28,7 @@ from ..job_bindings import owned_generation
 from ..page_runs import Runs, guarded
 from .controls import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS, UPLOAD_SOUND, UPLOAD_VOICE
 from .page_common import (SKIP, PageRun, apply_fields, check_proposal, proposal_token,
-                          file_response, found, run_job, speech_value)
+                          file_response, file_version, found, run_job, speech_value)
 from .page_adapter import CastProgress
 from .page_store import edit_project, editing, slot_contents
 
@@ -106,6 +106,13 @@ def clip_url(name: str, kind: str, slot: int, version) -> str:
     return f"/soundstage/api/clip?name={quote(name)}&kind={kind}&slot={slot}&v={quote(str(version))}"
 
 
+def library_clip_url(kind: str, key: str, version: str = "") -> str:
+    from urllib.parse import quote
+
+    base = f"/soundstage/api/library/clip?kind={quote(kind)}&key={quote(key)}"
+    return f"{base}&v={quote(str(version))}" if version else base
+
+
 def speakers_payload(name: str, data: dict, clip: Callable[[Any], str | None], runtime) -> list[dict]:
     """Every shown speaker slot: who it is, where its voice comes from and whether it has one."""
     from h3_app.soundstage import speakers as soundstage_speakers
@@ -127,9 +134,10 @@ def speakers_payload(name: str, data: dict, clip: Callable[[Any], str | None], r
             entry.update(preset=preset, source="saved")
             try:
                 saved = soundstage_speakers.load_speaker(preset, runtime())
+                saved_audio = getattr(saved, "audio", None)
                 entry.update(saved_name=saved.name, transcript=saved.transcript,
                              description=saved.description or entry["description"],
-                             clip=clip_url(name, "voice", slot, preset))
+                             clip=library_clip_url("voice", preset, file_version(saved_audio) if saved_audio else ""))
             except (H3Error, AttributeError, TypeError):
                 entry["missing"] = True
         else:
@@ -172,11 +180,13 @@ def sounds_payload(name: str, data: dict, clip: Callable[[Any], str | None], run
         if _is_saved(preset, UPLOAD_SOUND):
             entry.update(preset=preset, source="saved")
             if runtime is None:
-                entry["clip"] = clip_url(name, "sound", slot, preset)
+                entry["clip"] = library_clip_url("sound", preset)
             else:
                 from h3_app.soundstage.sounds import find_sound
-                if find_sound(preset, runtime()) is not None:
-                    entry["clip"] = clip_url(name, "sound", slot, preset)
+                saved_sound = find_sound(preset, runtime())
+                if saved_sound is not None:
+                    saved_audio = getattr(saved_sound, "audio", None)
+                    entry["clip"] = library_clip_url("sound", preset, file_version(saved_audio) if saved_audio else "")
                 else:
                     entry["missing"] = True
         else:
@@ -566,7 +576,8 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
                 file = saved.audio
             else:
                 file = clip(data.get(f"{prefix}_audio"))
-        return file_response(file)
+        accepted = (Path(file).name,) if file else ()
+        return file_response(file, request=request, version=file_version(file), accepted_versions=accepted)
 
     # Making voices, sounds and transcripts ---------------------------------
     def voice_values(data: dict) -> list[Any]:
@@ -738,7 +749,14 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
             proposal = (data.get("_cast_proposals") or {}).get(f"{kind}:{slot}", {})
             check_proposal(proposal, id)
             patch = proposal.get("patch", proposal)
-            return file_response(clip(patch.get(f"{kind}_{slot}_audio")), cache="no-cache")
+            audio = clip(patch.get(f"{kind}_{slot}_audio"))
+            return file_response(
+                audio,
+                request=request,
+                version=id,
+                accepted_versions=(file_version(audio),),
+                cache="private, no-cache",
+            )
 
     @app.post(f"{api}/project/slot/proposal", include_in_schema=False)
     @guarded

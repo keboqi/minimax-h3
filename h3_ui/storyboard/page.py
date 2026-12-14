@@ -18,7 +18,7 @@ from typing import Any
 import uuid
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import JSONResponse, Response
 
 from h3_app import storyboard as sb, take_review
 from h3_app.catalog import (
@@ -36,7 +36,11 @@ from h3_app.storyboard.model import MAX_TAKES_PER_RUN, OVERLAP_FRAMES
 
 from ..job_admission import execute_accepted
 from ..page_fields import global_llm_summary, spool_upload
-from ..page_routes import install_static_page, interrupt_active_run, owner_of, session_of
+from ..page_routes import (
+    IMMUTABLE_MEDIA_CACHE, REVALIDATE_MEDIA_CACHE, conditional_response,
+    file_response, file_version, install_static_page, interrupt_active_run,
+    owner_of, session_of,
+)
 # Compatibility exports for existing callers.
 from ..page_runs import Run as Run, Runs as Runs, guarded as guarded
 from .auto import WAITING, AutoRenders
@@ -651,7 +655,14 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             still = _still(Path(video), which, start, end, handlers.service.runtime().gallery_thumbnails_dir)
         except H3Error as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return FileResponse(still, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+        video_matched = request.query_params.get("video") == Path(video).name
+        return file_response(
+            still,
+            request=request,
+            media_type="image/jpeg",
+            immutable=video_matched,
+            cache="private, max-age=86400",
+        )
 
     @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/match-shape", include_in_schema=False)
     @guarded
@@ -695,7 +706,8 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         version = index.versions.get(mode, 0)
         return {
             "total": page.total, "more": page.next_cursor is not None,
-            "items": [{"path": str(path), "caption": caption, "thumb": f"/media-previews/{Path(thumb).name}?v={version}"}
+            "items": [{"path": str(path), "caption": caption,
+                       "thumb": f"/media-previews/{Path(thumb).name}?v={file_version(thumb) or version}"}
                       for path, (thumb, caption) in zip(page.paths, page.items)],
         }
 
@@ -709,7 +721,8 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             raise HTTPException(status_code=404, detail="File not found") from exc
         if index <= 0:
             raise HTTPException(status_code=404, detail="File not found")
-        prev_take = sb.active_take(board, board["scenes"][index - 1])
+        prev_scene = board["scenes"][index - 1]
+        prev_take = sb.active_take(board, prev_scene)
         video = prev_take.get("video") if isinstance(prev_take, dict) else None
         if not video or not Path(video).is_file():
             raise HTTPException(status_code=404, detail="File not found")
@@ -717,7 +730,15 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             still = _last_frame_still(Path(video), handlers.service.runtime().gallery_thumbnails_dir)
         except H3Error as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return FileResponse(still, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+        prev_take_id = prev_scene.get("in_use")
+        take_matched = bool(prev_take_id) and request.query_params.get("take") == prev_take_id
+        return file_response(
+            still,
+            request=request,
+            media_type="image/jpeg",
+            immutable=take_matched,
+            cache="private, max-age=86400",
+        )
 
     @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/use-previous-frame", include_in_schema=False)
     @guarded
@@ -1154,8 +1175,13 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
     @app.get(f"{api}/boards/{{storyboard_id}}/file", include_in_schema=False)
     def storyboard_file(storyboard_id: str, path: str, request: Request):
         file = owned_file(request, storyboard_id, path)
-        return FileResponse(file, media_type="text/vtt" if file.suffix == ".vtt" else None,
-                            headers={"Cache-Control": "private, max-age=3600"})
+        return file_response(
+            file,
+            request=request,
+            media_type="text/vtt" if file.suffix == ".vtt" else None,
+            version=file_version(file),
+            unversioned_cache="private, max-age=3600",
+        )
 
     @app.get(f"{api}/boards/{{storyboard_id}}/takes/{{take_id}}/subtitles.vtt", include_in_schema=False)
     def take_subtitles(storyboard_id: str, take_id: str, request: Request, translation: str = ""):
@@ -1165,10 +1191,19 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         except (H3Error, ValueError, KeyError) as exc:
             raise HTTPException(status_code=404, detail="Take not found") from exc
         lines = subtitles.take_lines(take)
+        expected = str(take.get("subtitle_revision", 0))
         if translation:
-            lines = subtitles.with_translation(lines, subtitles.cached_translation(take, translation, lines))
-        return Response(subtitles.subtitle_text(lines, web=True), media_type="text/vtt",
-                        headers={"Cache-Control": "private, no-cache"})
+            cached = subtitles.cached_translation(take, translation, lines)
+            lines = subtitles.with_translation(lines, cached)
+            expected = f"{expected}-{subtitles.translation_revision(cached)}" if cached else ""
+        requested = request.query_params.get("v", "")
+        cache = IMMUTABLE_MEDIA_CACHE if (expected and requested == expected) else REVALIDATE_MEDIA_CACHE
+        return conditional_response(
+            request,
+            subtitles.subtitle_text(lines, web=True),
+            media_type="text/vtt",
+            cache_control=cache,
+        )
 
     @app.get(f"{api}/boards/{{storyboard_id}}/takes/{{take_id}}/subtitles.json", include_in_schema=False)
     @guarded
@@ -1283,7 +1318,14 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
     def storyboard_thumb(storyboard_id: str, path: str, request: Request):
         file = owned_file(request, storyboard_id, path)
         thumbnail = _image_thumbnail(file, handlers.service.runtime().gallery_thumbnails_dir)
-        return FileResponse(thumbnail or file, headers={"Cache-Control": "private, max-age=86400"})
+        target = thumbnail or file
+        return file_response(
+            target,
+            request=request,
+            version=file_version(file),
+            accepted_versions=(file_version(target),),
+            unversioned_cache="private, max-age=86400",
+        )
 
     # Long work -------------------------------------------------------------
     @app.get(f"{api}/boards/{{storyboard_id}}/run", include_in_schema=False)

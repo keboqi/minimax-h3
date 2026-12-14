@@ -792,8 +792,7 @@ export function startWorkspace() {
   }
 
   function takeUrl(take) {
-    const version = state.project.result?.version || "";
-    return `${API}${named(`/take?key=${encodeURIComponent(take.key)}&v=${encodeURIComponent(version)}`)}`;
+    return `${API}${named(`/take?key=${encodeURIComponent(take.key)}&v=${encodeURIComponent(take.key)}`)}`;
   }
 
   function toggleTake(take) {
@@ -970,6 +969,7 @@ export function startWorkspace() {
 
   // -- Projects and runs -----------------------------------------------------
   let projectLoad = 0;
+  let projectFetchController = null;
   let openingProject = null;
   let loadedMixVersion;
   function loadMixAudio(name, result) {
@@ -986,10 +986,15 @@ export function startWorkspace() {
     takeAudio.removeAttribute("src");
     delete takeAudio.dataset.key;
     scriptView.stopPreview({clear: true});
-    if (result) {
-      mixAudio.src = mixAudioUrl(API, name, result.version);
-    } else {
+    const nextUrl = result ? mixAudioUrl(API, name, result.version) : "";
+    if (nextUrl) {
+      if (mixAudio.dataset.url !== nextUrl) {
+        mixAudio.src = nextUrl;
+        mixAudio.dataset.url = nextUrl;
+      }
+    } else if (mixAudio.dataset.url || mixAudio.getAttribute("src")) {
       mixAudio.removeAttribute("src");
+      delete mixAudio.dataset.url;
       mixAudio.load();
     }
     lastActive = -1;
@@ -999,13 +1004,15 @@ export function startWorkspace() {
     if (background && openingProject !== null) return;
     const load = ++projectLoad;
     if (!background) {
+      projectFetchController?.abort();
+      projectFetchController = null;
       openingProject = name;
       renderProjectSelection();
     }
     try {
       await readProject(name, load, keepPick, snapshot);
     } catch (error) {
-      if (load === projectLoad) throw error;
+      if (load === projectLoad && error?.name !== "AbortError") throw error;
     } finally {
       if (!background && load === projectLoad) {
         openingProject = null;
@@ -1030,7 +1037,13 @@ export function startWorkspace() {
         project = await preloaded.promise;
       }
       if (!project) {
-        project = await api(named("/project", name), {unscoped: true});
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        projectFetchController = controller;
+        try {
+          project = await api(named("/project", name), {unscoped: true, ...(controller ? {signal: controller.signal} : {})});
+        } finally {
+          if (projectFetchController === controller) projectFetchController = null;
+        }
       }
       if (load !== projectLoad) return;
       // A save during this read makes its snapshot obsolete, even once edits are clean.
@@ -1054,7 +1067,6 @@ export function startWorkspace() {
     if (switched) {
       state.castPick = null;
       state.castSource = null;
-      library = null;
       state.writerResult = null;
       state.writing = false;
       state.estimate = null;
@@ -1073,8 +1085,9 @@ export function startWorkspace() {
     if (changed) loadMixAudio(project.name, project.result);
     loadVideoSource();
     renderAll();
-    if (switched || !library) {
-      loadLibrary(project.cast_settings.speaker_group).then((loaded) => {
+    const targetGroup = project.cast_settings.speaker_group || "Global";
+    if (!library || libraryGroup !== targetGroup) {
+      loadLibrary(targetGroup).then((loaded) => {
         if (loaded && state.screen === "cast") renderCast();
       });
     }
@@ -1352,18 +1365,21 @@ export function startWorkspace() {
 
   // -- Cast & sounds ---------------------------------------------------------
   let library = null;
+  let libraryGroup = null;
   let libraryLoad = 0;
   async function loadLibrary(group) {
+    const target = group || "Global";
     const load = ++libraryLoad;
     const owner = scope();
     let data;
     try {
-      data = await api(`/library?group=${encodeURIComponent(group || "Global")}`);
+      data = await api(`/library?group=${encodeURIComponent(target)}`);
     } catch (error) {
       data = {groups: ["Global"], speakers: [], sounds: [], error: error.message};
     }
     if (load !== libraryLoad || owner !== scope()) return;
     library = data;
+    libraryGroup = target;
     return library;
   }
 

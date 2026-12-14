@@ -20,7 +20,7 @@ from h3_app.podcast import haru_serving, music as podcast_music, post
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 
 from ..job_bindings import owned_generation
-from ..page_routes import PageRun, found, owner_of, run_job, session_of
+from ..page_routes import PageRun, file_version, found, owner_of, run_job, session_of
 from ..page_runs import guarded
 
 MAX_MUSIC_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB cap for music track uploads
@@ -135,9 +135,11 @@ def install_music_routes(
             preset = bgm_store.load_background_music(name, services.runtime())
             return serve_audio(
                 preset.audio,
+                request=request,
                 fmt=format,
                 cache_dir=preset.audio.parent / post.MP3_CACHE_DIR,
                 bitrate=post.MP3_STEREO_BITRATE,
+                version=file_version(preset.audio),
             )
 
     @app.post(f"{api}/music-library/upload", include_in_schema=False)

@@ -8,8 +8,11 @@ the page polls it, so it outlives the page that started it.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import wraps
+import hashlib
+import json
 import re
 from pathlib import Path
 import tempfile
@@ -56,7 +59,20 @@ from ..page_routes import install_static_page, owner_of, session_of
 from ..page_runs import Runs, guarded
 from .controls import DRAMA3_SAMPLING_PRESETS
 from .page_cast import boot_payload as cast_boot_payload, cast_settings, install_cast_routes, sounds_payload, speakers_payload
-from .page_common import PageRun, apply_fields, file_response, found, not_found, run_job, speech_value, timeline_payload, value
+from .page_common import (
+    IMMUTABLE_MEDIA_CACHE,
+    PageRun,
+    apply_fields,
+    conditional_response,
+    file_response,
+    file_version,
+    found,
+    not_found,
+    run_job,
+    speech_value,
+    timeline_payload,
+    value,
+)
 from .page_script import boot_payload, install_script_routes, rewrite_project, script_payload
 from .page_library import install_library_routes
 from .page_music import attach_music_clip, generate_track, mixed_audio, publish_mix
@@ -124,7 +140,7 @@ def _take_status(chunk: dict) -> str:
     return "reused" if chunk.get("reused") else "new"
 
 
-_MEDIA_CACHE = "private, max-age=31536000, immutable"
+_MEDIA_CACHE = IMMUTABLE_MEDIA_CACHE
 
 
 def _mix_version(path, mix_id="") -> str:
@@ -641,7 +657,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                             raise
                 else:
                     path = None
-        return file_response(path, cache=_media_cache(request, version))
+        return file_response(path, request=request, cache=_media_cache(request, version))
 
     @app.post(f"{api}/project/send-to-avatar", include_in_schema=False)
     @guarded
@@ -683,9 +699,15 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
             data, result = project(name)
         if not key.isalnum() or key not in take_keys(result_settings(result)):
             raise not_found()
-        version = _mix_version(result, music_mix_id(applied_music(data)))
-        return file_response(Path(takes_dir()) / f"{key}.wav", media_type="audio/wav",
-                             cache=_media_cache(request, version))
+        take_path = Path(takes_dir()) / f"{key}.wav"
+        mix_version = _mix_version(result, music_mix_id(applied_music(data)))
+        return file_response(
+            take_path,
+            request=request,
+            media_type="audio/wav",
+            version=key,
+            accepted_versions=(file_version(take_path), mix_version),
+        )
 
     @app.get(f"{api}/project/music/audio", include_in_schema=False)
     def project_music_audio(name: str, request: Request):
@@ -697,7 +719,12 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 path = music_clip(clips, data)
         if path is None or not path.is_file():
             raise not_found()
-        return file_response(path, cache=_media_cache(request, music_track(data)))
+        return file_response(
+            path,
+            request=request,
+            version=music_track(data),
+            accepted_versions=(file_version(path),),
+        )
 
     @app.get(f"{api}/subtitles", include_in_schema=False)
     def project_subtitles(name: str, request: Request, format: str = "srt"):
@@ -1377,26 +1404,42 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 return not_found("Run not found.")
             return {"run": _public_avatar_run(run, run.storyboard_id)}
 
+    avatar_tracks_cache: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
+    avatar_tracks_lock = RLock()
+
     @app.get(f"{api}/avatar-tracks", include_in_schema=False)
     @guarded
     def soundstage_avatar_tracks(name: str, request: Request):
-        from fastapi.responses import JSONResponse
-
         owner_of(request)
         data, result = project(name)
         if not result:
             return not_found("Speak the project first.")
-        lines = timeline_payload(result_settings(result))["lines"]
         soundtrack = applied_music(data)
-        audio_path = mixed_audio(result, soundtrack, clips)
-        tracks = virtual_host_store.build_soundstage_avatar_tracks(
-            Path(audio_path),
-            lines,
-        )
+        audio_path = Path(mixed_audio(result, soundtrack, clips))
         version = _mix_version(result, music_mix_id(soundtrack))
-        return JSONResponse(
-            content=tracks,
-            headers={"Cache-Control": _media_cache(request, version)},
+        cache_hdr = _media_cache(request, version)
+        audio_ver = file_version(audio_path)
+        cache_key = (str(audio_path), audio_ver, version)
+        etag = f'"{hashlib.sha256(f"ss-tracks:{version}:{audio_ver}".encode()).hexdigest()[:24]}"'
+        with avatar_tracks_lock:
+            cached = avatar_tracks_cache.get(cache_key)
+            if cached is not None:
+                avatar_tracks_cache.move_to_end(cache_key)
+        if cached is None:
+            lines = timeline_payload(result_settings(result))["lines"]
+            tracks = virtual_host_store.build_soundstage_avatar_tracks(audio_path, lines)
+            cached = json.dumps(tracks, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            with avatar_tracks_lock:
+                avatar_tracks_cache[cache_key] = cached
+                avatar_tracks_cache.move_to_end(cache_key)
+                while len(avatar_tracks_cache) > 24:
+                    avatar_tracks_cache.popitem(last=False)
+        return conditional_response(
+            request,
+            cached,
+            media_type="application/json",
+            etag=etag,
+            cache=cache_hdr,
         )
 
     register_project_busy_check(app, "soundstage", _is_soundstage_busy)

@@ -404,7 +404,11 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     // Fetch the next images before they are due, so a cut never waits on the network.
     for (let i = frame.index + 1; i < Math.min(shots.length, frame.index + 3); i++) {
       const {url} = shots[i];
-      if (!preloaded.has(url)) { preloaded.add(url); new Image().src = url; }
+      if (!preloaded.has(url)) {
+        preloaded.add(url);
+        while (preloaded.size > 128) preloaded.delete(preloaded.values().next().value);
+        new Image().src = url;
+      }
     }
     const nextShot = shots[frame.index + 1];
     if (enabled && overlay?.ownerDocument && nextShot?.effect_layers?.length && !warmedShots.has(nextShot) && nextShot.start - time <= 1.5) {

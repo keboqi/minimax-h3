@@ -259,11 +259,13 @@ def library_items(library, query: str, limit: int, *, mode: str = "Image") -> di
     """One page of Media library items, with their thumbnails."""
     if library is None:
         raise H3Error("The media library isn't available here.")
+    from h3_app.http_cache import file_version
+
     limit = max(1, min(limit, 240))
     page = library.refresh_page(mode, limit, paths=library.index.inventory(mode, query, limit=limit))
     version = library.index.versions.get(mode, 0)
     return {"items": [{"path": str(path), "caption": caption,
-                       "thumb": f"/media-previews/{Path(thumb).name}?v={version}"}
+                       "thumb": f"/media-previews/{Path(thumb).name}?v={file_version(thumb) or version}"}
                       for path, (thumb, caption) in zip(page.paths, page.items)]}
 
 

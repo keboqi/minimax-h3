@@ -40,7 +40,7 @@ from ..page_fields import (
 )
 from ..page_routes import (
     install_media_routes, install_reference_routes, install_static_page, interrupt_active_run,
-    owner_of, session_of, validate_ui_patch,
+    media_file_url, owner_of, session_of, validate_ui_patch,
 )
 from ..page_runs import Run, Runs, guarded
 from ..page_state import OwnerPageState, private_page_root
@@ -529,14 +529,14 @@ class SongPageState(OwnerPageState):
                     "time": _clock(take["seconds"]) if take.get("seconds") else "",
                     "seed": take.get("seed"), "has_score": bool(take.get("score")),
                     "note": first[0] if first else "", "name": Path(path).name, "path": path,
-                    "url": f"{API}/file?path={_quote(path)}", "review": media_review.public(path)}
+                    "url": media_file_url(API, path), "review": media_review.public(path)}
 
         count = len(takes)
         return {
             "engine": engine, "label": self.labels.get(engine, engine), "ui": state["ui"],
             "draft": {"description": draft["description"], "lyrics": draft["lyrics"], "abc": draft["abc"],
                       "notes": draft["notes"],
-                      "references": [{"path": path, "url": f"{API}/file?path={_quote(path)}",
+                      "references": [{"path": path, "url": media_file_url(API, path),
                                       "detail": re.sub(r"^[0-9a-f]{12}-", "", describe_reference(path, "Picture"))}
                                      for path in draft["references"]]},
             "undo": draft["previous"] is not None,

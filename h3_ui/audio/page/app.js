@@ -1931,7 +1931,11 @@
           switchMode("tts");
         },
         onSelectSound: (s) => {
-          setStageAudio(`/audio/api/sounds/audio?name=${encodeURIComponent(s.name)}`, `${s.duration}s · Sound Library`, [], {
+          setStageAudio(
+            `/audio/api/sounds/audio?name=${encodeURIComponent(s.name)}${s.audio_version ? `&v=${encodeURIComponent(s.audio_version)}` : ""}`,
+            `${s.duration}s · Sound Library`,
+            [],
+            {
             title: s.name, pathHint: s.audio_path,
           });
         },

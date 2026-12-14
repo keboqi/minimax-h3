@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from h3_app.config import RuntimeConfig
+from h3_app.http_cache import file_version
 from h3_app.audio import background_music as bgm_store
 from h3_app.audio import sounds as sound_store
 from h3_app.audio import speakers as speaker_store
@@ -90,6 +91,7 @@ def serialize_voice(preset: SpeakerPreset) -> dict[str, Any]:
         "transcript": preset.transcript,
         "description": preset.description,
         "suffix": preset.audio.suffix.lower(),
+        "audio_version": file_version(preset.audio),
     }
 
 
@@ -125,6 +127,7 @@ def serialize_sound(preset: SoundPreset) -> dict[str, Any]:
         "description": preset.description,
         "duration": preset.duration,
         "suffix": preset.audio.suffix.lower(),
+        "audio_version": file_version(preset.audio),
     }
 
 

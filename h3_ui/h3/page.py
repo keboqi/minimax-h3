@@ -47,7 +47,7 @@ from ..page_fields import (
 )
 from ..page_routes import (
     install_media_routes, install_static_page, interrupt_active_run,
-    owner_of, session_of, validate_ui_patch,
+    media_file_url, owner_of, session_of, validate_ui_patch,
 )
 from ..page_runs import Run, Runs, guarded
 from ..page_state import OwnerPageState, private_page_root
@@ -304,7 +304,7 @@ class H3PageState(OwnerPageState):
         with self.lock:
             state = self.load(owner)
             return [
-                {**item, "url": f"{API}/file?path={_quote(self.grant(owner, item['path']))}"}
+                {**item, "url": media_file_url(API, self.grant(owner, item["path"]))}
                 for item in state["storyboard_edits"].get(storyboard_id, {}).get(scene_id, [])
                 if Path(item["path"]).is_file()
             ]
@@ -452,7 +452,7 @@ class H3PageState(OwnerPageState):
         # Uploads are kept under a random prefix; people see the name they chose.
         detail = re.sub(r"^[0-9a-f]{12}-", "", describe_reference(path, kind))
         return {"path": path, "kind": kind, "detail": detail,
-                "url": f"{API}/file?path={_quote(path)}"}
+                "url": media_file_url(API, path)}
 
     def capture_result_context(self, state: dict[str, Any]) -> dict[str, Any]:
         """Snapshot the active prompt, mode, timing, and references that produced a generation batch."""
@@ -514,7 +514,7 @@ class H3PageState(OwnerPageState):
             videos.append({
                 "path": path,
                 "name": Path(path).name,
-                "url": f"{API}/file?path={_quote(path)}",
+                "url": media_file_url(API, path),
                 "review": media_review.public(path),
                 "llm_review": media_review.public_llm(path),
                 "ref_count": len(take_input.references),
@@ -1081,11 +1081,11 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
         generation = runs[GENERATE].latest(owner, RUN_KEY)
         if generation is not None:
             found["progress"] = [{"index": index, "path": path, "name": Path(path).name,
-                                  "url": f"{API}/file?path={_quote(pages.grant(owner, path))}"}
+                                  "url": media_file_url(API, pages.grant(owner, path))}
                                  for index, path in sorted(generation.results.items())]
         upscaled = runs[UPSCALE].latest(owner, RUN_KEY)
         if upscaled is not None:
-            found["files"] = [{"name": Path(path).name, "url": f"{API}/file?path={_quote(path)}&download=true"}
+            found["files"] = [{"name": Path(path).name, "url": media_file_url(API, path, download=True)}
                               for path in upscaled.files]
         if state:
             with pages.lock:

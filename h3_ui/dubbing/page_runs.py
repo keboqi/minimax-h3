@@ -15,7 +15,7 @@ from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled, cancel_scope
 from h3_app.take_cleanup import register_project_busy_check
 
-from ..page_routes import SKIP, file_response, found, not_found, owner_of, session_of, value
+from ..page_routes import SKIP, file_response, file_version, found, not_found, owner_of, session_of, value
 from ..page_runs import guarded
 from .page_batch import Batches
 from .page_payloads import (
@@ -37,6 +37,7 @@ from .page_payloads import (
     _result_player_html,
     _status,
     _step,
+    _version,
 )
 
 
@@ -559,7 +560,13 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
             owner_of(request)
             player = latest_result(session).player
         path = getattr(player, name, None) if player is not None and name in TRACKS else None
-        return file_response(path)
+        return file_response(
+            path,
+            request=request,
+            version=_version(path) if path else "",
+            accepted_versions=(file_version(path),) if path else (),
+            unversioned_cache="private, max-age=3600",
+        )
 
     @app.get(f"{API}/output", include_in_schema=False)
     def output(session: str, name: str, request: Request, inline: bool = False):
@@ -570,7 +577,15 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         files = {path.name: path for path in candidates if path is not None}
         if name not in files:
             raise not_found()
-        return file_response(files[name], filename=None if inline else name)
+        target = files[name]
+        return file_response(
+            target,
+            request=request,
+            version=_version(target),
+            accepted_versions=(file_version(target),),
+            unversioned_cache="private, max-age=3600",
+            filename=None if inline else name,
+        )
 
     def _is_dubbing_busy(project_id: str) -> str | None:
         try:

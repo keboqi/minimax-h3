@@ -36,9 +36,13 @@ from h3_app.errors import H3Error
 from ..job_bindings import owned_generation
 from ..page_fields import global_llm_summary
 from ..page_routes import (
+    IMMUTABLE_MEDIA_CACHE,
+    REVALIDATE_MEDIA_CACHE,
     SKIP,
     PageRun,
+    conditional_response,
     file_response,
+    file_version,
     found,
     install_static_page,
     not_found,
@@ -588,11 +592,32 @@ def install_dubbing_page(
 
     @app.get(f"{API}/original", include_in_schema=False)
     def original_audio(session: str, line: int, request: Request):
+        import hashlib
+
         with found():
             owner_of(request)
-            clip = pipeline.original_line(session, int(line), runtime=runtime())
-        return Response(encode_wav(clip.samples, clip.rate), media_type="audio/wav",
-                        headers={"Cache-Control": "no-store"})
+            loaded = load(session)
+            idx = int(line)
+            if not 0 <= idx < len(loaded.segments):
+                raise not_found()
+            seg = loaded.segments[idx]
+            src_ver = file_version(loaded.path("source"))
+            span_ver = f"{src_ver}:{seg.get('start')}:{seg.get('end')}"
+            etag = f'"{hashlib.sha256(f"dub-orig:{session}:{span_ver}".encode()).hexdigest()[:24]}"'
+            provided = (request.query_params.get("v") or "").strip()
+            cache_hdr = (
+                IMMUTABLE_MEDIA_CACHE
+                if (provided and provided in {span_ver, f"{seg.get('start')}-{seg.get('end')}"})
+                else "private, max-age=3600"
+            )
+            clip = pipeline.original_line(session, idx, runtime=runtime())
+        return conditional_response(
+            request,
+            encode_wav(clip.samples, clip.rate),
+            media_type="audio/wav",
+            etag=etag,
+            cache=cache_hdr,
+        )
 
     @app.get(f"{API}/source-media", include_in_schema=False)
     def source_media(request: Request, session: str = "", path: str = ""):
@@ -608,10 +633,17 @@ def install_dubbing_page(
                 resolved = checked_source(path)
                 if not resolved:
                     raise not_found()
-        return file_response(resolved, cache="no-store")
+        return file_response(
+            resolved,
+            request=request,
+            version=file_version(resolved),
+            unversioned_cache="private, max-age=3600",
+        )
 
     @app.get(f"{API}/speaker-sample", include_in_schema=False)
     def speaker_sample(session: str, speaker: int, request: Request, voice: str = ""):
+        import hashlib
+
         with found():
             owner_of(request)
             rt = runtime()
@@ -626,7 +658,12 @@ def install_dubbing_page(
                 from h3_app.soundstage.speakers import load_speaker
 
                 preset = load_speaker(chosen_voice, rt)
-                return file_response(str(preset.audio), cache="no-store")
+                return file_response(
+                    str(preset.audio),
+                    request=request,
+                    version=file_version(preset.audio),
+                    unversioned_cache=REVALIDATE_MEDIA_CACHE,
+                )
             best_idx = pipeline.speaker_reference(
                 loaded.segments,
                 names[int(speaker)],
@@ -634,9 +671,20 @@ def install_dubbing_page(
             )
             if best_idx is None:
                 raise not_found()
+            src_ver = file_version(loaded.path("source"))
+            seg = loaded.segments[best_idx]
+            sig_basis = f"dub-spk:{session}:{speaker}:{best_idx}:{src_ver}:{seg.get('start')}:{seg.get('end')}"
+            etag = f'"{hashlib.sha256(sig_basis.encode()).hexdigest()[:24]}"'
+            provided = (request.query_params.get("v") or "").strip()
+            cache_hdr = IMMUTABLE_MEDIA_CACHE if (provided and src_ver and provided == src_ver) else "private, max-age=3600"
             clip = pipeline.original_line(session, best_idx, runtime=rt)
-        return Response(encode_wav(clip.samples, clip.rate), media_type="audio/wav",
-                        headers={"Cache-Control": "no-store"})
+        return conditional_response(
+            request,
+            encode_wav(clip.samples, clip.rate),
+            media_type="audio/wav",
+            etag=etag,
+            cache=cache_hdr,
+        )
 
     # By hand in a chat model ------------------------------------------------
     def gradio_errors(call: Callable):

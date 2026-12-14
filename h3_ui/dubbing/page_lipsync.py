@@ -32,7 +32,7 @@ from h3_app.dubbing.results import load_result, player_folder
 from h3_app.errors import H3Error
 from h3_app.llm import decisions
 
-from ..page_routes import file_response, found, not_found, owner_of
+from ..page_routes import file_response, file_version, found, not_found, owner_of
 from ..page_runs import guarded
 from . import presenters
 from .page_payloads import API, LIP_SYNC, LIP_SYNC_DETECT, STUDIO_ONLY, _version
@@ -280,7 +280,13 @@ def install_lipsync_routes(app: FastAPI, ctx) -> None:
                 preview = lip_sync_take_preview_path(dub, shot_key, take_id, build_missing=not lip_sync_busy(dub.name))
         if preview is None:
             raise not_found()
-        return file_response(preview)
+        return file_response(
+            preview,
+            request=request,
+            version=preview.name,
+            accepted_versions=(file_version(preview),),
+            unversioned_cache="private, max-age=3600",
+        )
 
     @app.post(f"{API}/lip-sync-take-select", include_in_schema=False)
     @guarded

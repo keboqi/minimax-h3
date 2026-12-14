@@ -7,14 +7,24 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 import uuid
 
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response
 
 from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, OPENAI_PROMPT_MODELS
 from h3_app.errors import H3Error
+from h3_app.http_cache import (
+    IMMUTABLE_MEDIA_CACHE as IMMUTABLE_MEDIA_CACHE,
+    REVALIDATE_MEDIA_CACHE as REVALIDATE_MEDIA_CACHE,
+    cache_control_for as cache_control_for,
+    cached_file_response,
+    conditional_response as conditional_response,
+    etag_for_stat as etag_for_stat,
+    file_version as file_version,
+    is_not_modified as is_not_modified,
+)
 from h3_app.jobs import JOBS, JobCancelled
 from h3_app.workspace_store import request_owner
 
@@ -97,17 +107,29 @@ def found() -> Iterator[None]:
 def file_response(
     path,
     *,
+    request: Request | None = None,
     cache: str = "private, max-age=3600",
     media_type: str | None = None,
     filename: str | None = None,
-) -> FileResponse:
-    """Serve ``path``, or 404 when it is no file."""
-    if not path or not Path(path).is_file():
-        raise not_found()
-    headers = {"Cache-Control": cache}
-    if Path(path).suffix.lower() == ".svg" and filename is None:
-        headers["Content-Security-Policy"] = "sandbox"
-    return FileResponse(path, media_type=media_type, filename=filename, headers=headers)
+    version: str | None = None,
+    accepted_versions: Iterable[str] = (),
+    immutable: bool = False,
+    unversioned_cache: str | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> Response:
+    """Serve ``path`` with ETag/Last-Modified 304 support and version-aware caching, or 404 when missing."""
+    return cached_file_response(
+        path,
+        request=request,
+        cache=cache,
+        media_type=media_type,
+        filename=filename,
+        version=version,
+        accepted_versions=accepted_versions,
+        immutable=immutable,
+        unversioned_cache=unversioned_cache,
+        headers=headers,
+    )
 
 COMMON_STATIC = Path(__file__).with_name("page_static")
 COMMON_STATIC_TYPES = {
@@ -128,13 +150,14 @@ def install_common_static(app: FastAPI) -> None:
     app.state.h3_common_static_installed = True
 
     @app.get("/page-common/{name}", include_in_schema=False)
-    def common_page_asset(name: str):
+    def common_page_asset(name: str, request: Request):
         if name not in COMMON_STATIC_TYPES or not (COMMON_STATIC / name).is_file():
             raise HTTPException(status_code=404)
-        return FileResponse(
+        return file_response(
             COMMON_STATIC / name,
+            request=request,
             media_type=COMMON_STATIC_TYPES[name],
-            headers={"Cache-Control": "no-cache"},
+            cache="no-cache",
         )
 
 
@@ -155,32 +178,52 @@ def install_static_page(
         return RedirectResponse(f"{prefix}/")
 
     @app.get(f"{prefix}/", include_in_schema=False)
-    def page_index():
-        return FileResponse(static_dir / "index.html", media_type="text/html", headers={"Cache-Control": "no-cache"})
+    def page_index(request: Request):
+        return file_response(static_dir / "index.html", request=request, media_type="text/html", cache="no-cache")
 
     for asset_name, (asset_path, media_type) in (extra_files or {}).items():
         def register_extra(name: str, path: Path, mime: str) -> None:
             @app.get(f"{prefix}/{name}", include_in_schema=False)
-            def page_extra_asset():
-                return FileResponse(path, media_type=mime, headers={"Cache-Control": "no-cache"})
+            def page_extra_asset(request: Request):
+                return file_response(path, request=request, media_type=mime, cache="no-cache")
 
         register_extra(asset_name, asset_path, media_type)
 
     @app.get(f"{prefix}/{{name}}", include_in_schema=False)
-    def page_asset(name: str):
+    def page_asset(name: str, request: Request):
         if name in static_types:
-            return FileResponse(static_dir / name, media_type=static_types[name], headers={"Cache-Control": "no-cache"})
+            return file_response(
+                static_dir / name,
+                request=request,
+                media_type=static_types[name],
+                cache="no-cache",
+            )
         if name in COMMON_STATIC_TYPES and (COMMON_STATIC / name).is_file():
-            return FileResponse(
+            return file_response(
                 COMMON_STATIC / name,
+                request=request,
                 media_type=COMMON_STATIC_TYPES[name],
-                headers={"Cache-Control": "no-cache"},
+                cache="no-cache",
             )
         raise HTTPException(status_code=404)
 
 
 def owner_of(request: Request) -> str:
     return request_owner(request, JOBS.store)
+
+
+def media_file_url(api: str, path: str | Path, *, download: bool = False) -> str:
+    """Build a versioned ``{api}/file?path=...&v=...`` URL for ``install_media_routes``."""
+    from urllib.parse import quote
+
+    target = str(path)
+    ver = file_version(target)
+    url = f"{api}/file?path={quote(target, safe='')}"
+    if ver:
+        url += f"&v={ver}"
+    if download:
+        url += "&download=true"
+    return url
 
 
 def install_media_routes(app: FastAPI, api: str, pages) -> None:
@@ -196,7 +239,13 @@ def install_media_routes(app: FastAPI, api: str, pages) -> None:
             owner = owner_of(request)
         if not pages.may_read(owner, path):
             raise not_found()
-        return file_response(path, filename=Path(path).name if download else None)
+        return file_response(
+            path,
+            request=request,
+            version=file_version(path),
+            unversioned_cache="private, max-age=3600",
+            filename=Path(path).name if download else None,
+        )
 
 
 def install_reference_routes(app: FastAPI, api: str, pages, add, answer) -> None:

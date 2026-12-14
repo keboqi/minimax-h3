@@ -8,15 +8,23 @@
     } = ctx;
     let lastLibrarySyncAt = 0;
 
-    const refreshVoicePreview = (bustCache = false) => {
+    const voiceAudioUrl = (key, version = "") =>
+      `/audio/api/voices/audio?key=${encodeURIComponent(key)}${version ? `&v=${encodeURIComponent(version)}` : ""}`;
+    const soundAudioUrl = (name, version = "") =>
+      `/audio/api/sounds/audio?name=${encodeURIComponent(name)}${version ? `&v=${encodeURIComponent(version)}` : ""}`;
+
+    const refreshVoicePreview = () => {
       const boot = getBoot();
       const key = $("tts-voice-select").value;
       const prev = $("tts-voice-preview");
       const metaEl = $("tts-voice-meta");
       const voice = (boot?.voices || []).find((v) => v.key === key);
       if (key) {
-        const nextSrc = `/audio/api/voices/audio?key=${encodeURIComponent(key)}${bustCache ? `&t=${Date.now()}` : ""}`;
-        if (bustCache || !prev.src.includes(encodeURIComponent(key))) prev.src = nextSrc;
+        const nextSrc = voiceAudioUrl(key, voice?.audio_version || "");
+        if (prev.dataset.src !== nextSrc) {
+          prev.src = nextSrc;
+          prev.dataset.src = nextSrc;
+        }
         prev.hidden = false;
         if (metaEl && voice) {
           const detail = voice.description || (voice.transcript ? `"${voice.transcript}"` : "");
@@ -106,9 +114,8 @@
       }
       select.replaceChildren(...options);
       if (!select.value && visibleVoices.length) select.value = visibleVoices[0].key;
-      refreshVoicePreview(bustCache);
+      refreshVoicePreview();
 
-      const stamp = Date.now();
       $("voices-count-label").textContent = `${voices.length} saved · Shared with Soundstage`;
       const grid = $("saved-voices-grid");
       if (!voices.length) {
@@ -124,7 +131,7 @@
           h("span", {class: "badge soft", text: v.group || "Global"}),
         ),
         h("span", {class: "small muted", text: v.description || v.transcript || ""}),
-        h("audio", {controls: true, preload: "none", src: `/audio/api/voices/audio?key=${encodeURIComponent(v.key)}&t=${stamp}`, class: "mini-audio"}),
+        h("audio", {controls: true, preload: "none", src: voiceAudioUrl(v.key, v.audio_version || ""), class: "mini-audio"}),
         h("div", {class: "row between"},
           h("button", {
             type: "button", class: "btn compact", text: "Use in TTS",
@@ -170,12 +177,12 @@
           h("span", {class: "badge soft mono", text: `${s.duration}s`}),
         ),
         h("span", {class: "small muted", text: s.description || ""}),
-        h("audio", {controls: true, preload: "none", src: `/audio/api/sounds/audio?name=${encodeURIComponent(s.name)}`, class: "mini-audio"}),
+        h("audio", {controls: true, preload: "none", src: soundAudioUrl(s.name, s.audio_version || ""), class: "mini-audio"}),
         h("div", {class: "row between"},
           h("button", {
             type: "button", class: "btn compact", text: "Play on Stage",
             onclick: () => setStageAudio(
-              `/audio/api/sounds/audio?name=${encodeURIComponent(s.name)}`,
+              soundAudioUrl(s.name, s.audio_version || ""),
               `${s.duration}s · Saved Sound`,
               [],
               {title: s.name, pathHint: s.audio_path},

@@ -23,7 +23,7 @@ from h3_app.errors import H3Error
 from ..job_bindings import owned_generation
 from ..page_runs import Runs, guarded
 from .controls import SOUNDSTAGE_VOICE_SLOTS, UPLOAD_VOICE
-from .page_common import SKIP, PageRun, file_response, found, not_found, run_job, value
+from .page_common import SKIP, PageRun, file_response, file_version, found, not_found, run_job, value
 from .page_store import editing
 
 MAX_TAKES = 4
@@ -69,7 +69,7 @@ def install_library_routes(app: FastAPI, actions, *, api: str, store, owner_of, 
 
     def speaker_row(preset) -> dict:
         return {"key": preset.key, "name": preset.name, "group": preset.group, "description": preset.description,
-                "transcript": preset.transcript}
+                "transcript": preset.transcript, "audio_version": file_version(preset.audio)}
 
     @app.get(f"{api}/library/manage", include_in_schema=False)
     @guarded
@@ -79,7 +79,8 @@ def install_library_routes(app: FastAPI, actions, *, api: str, store, owner_of, 
         config = runtime()
         return {"groups": soundstage_speakers.list_groups(config),
                 "speakers": [speaker_row(preset) for preset in soundstage_speakers.list_speakers(config, group or "Global")],
-                "sounds": [{"name": preset.name, "description": preset.description, "duration": preset.duration}
+                "sounds": [{"name": preset.name, "description": preset.description, "duration": preset.duration,
+                            "audio_version": file_version(preset.audio)}
                            for preset in soundstage_sounds.list_sounds(config)],
                 "music": [bgm_store.serialize_background_music(preset)
                           for preset in bgm_store.list_background_music(config)]}
@@ -94,7 +95,7 @@ def install_library_routes(app: FastAPI, actions, *, api: str, store, owner_of, 
                 saved = bgm_store.load_background_music(key, runtime())
             else:
                 saved = soundstage_sounds.load_sound(key, runtime())
-        return file_response(saved.audio, cache="no-cache")
+        return file_response(saved.audio, request=request, version=file_version(saved.audio))
 
     @app.post(f"{api}/library/speaker/update", include_in_schema=False)
     @guarded
@@ -274,7 +275,7 @@ def install_library_routes(app: FastAPI, actions, *, api: str, store, owner_of, 
             raise not_found()
         with found():
             file = owned_run(request, run).takes[index]
-        return file_response(file)
+        return file_response(file, request=request, immutable=True)
 
     @app.post(f"{api}/library/speaker/use-take", include_in_schema=False)
     @guarded

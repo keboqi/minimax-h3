@@ -317,7 +317,7 @@
         const model = await request("GET", `/layers?${query({path})}`);
         const images = await Promise.all(model.layers.map(async ({id}) => {
           const image = new Image();
-          image.src = layerURL(path, {layer: id});
+          image.src = layerURL(path, model.revision ? {layer: id, v: model.revision} : {layer: id});
           await image.decode();
           return [id, image];
         }));

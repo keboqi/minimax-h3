@@ -18,7 +18,6 @@ from typing import Any, Callable
 import uuid
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
 
 from h3_app.catalog import (
     AUDIO_EXTENSIONS,
@@ -95,6 +94,8 @@ from ..page_routes import (
     PageRun,
     commit_shared_volume,
     decode_inline_upload,
+    file_response,
+    file_version,
     install_agent_capabilities,
     install_static_page,
     interrupt_active_run,
@@ -663,10 +664,10 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         JOBS.register_callback("sensenova_realita_avatar", realita_callback)
 
     @app.get(f"{ROUTE}/puppet.js", include_in_schema=False)
-    def read_puppet_js():
+    def read_puppet_js(request: Request):
         if not RENDERER.is_file():
             raise HTTPException(status_code=404, detail="Puppet renderer not found")
-        return FileResponse(RENDERER, media_type="application/javascript", headers={"Cache-Control": "no-cache"})
+        return file_response(RENDERER, request=request, media_type="application/javascript", cache="no-cache")
 
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
     install_agent_capabilities(app, gpu=bool(services.gpu and not is_cpu_only()))
@@ -753,6 +754,28 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         ws = _workspace_root(services.runtime())
         return {"projects": list_projects(ws, owner)}
 
+    def _with_file_versions(proj: dict[str, Any]) -> dict[str, Any]:
+        versions: dict[str, str] = {}
+        for key in ("portrait", "audio"):
+            p = proj.get(key)
+            if p:
+                ver = file_version(p)
+                if ver:
+                    versions[str(p)] = ver
+        for take in proj.get("takes") or ():
+            video = take.get("video")
+            if video:
+                ver = file_version(video)
+                if ver:
+                    versions[str(video)] = ver
+        for ev in proj.get("reference_timeline") or ():
+            for img in (ev.get("images") or () if isinstance(ev, dict) else ()):
+                if img:
+                    ver = file_version(img)
+                    if ver:
+                        versions[str(img)] = ver
+        return {**proj, "file_versions": versions}
+
     @app.post(f"{API}/projects", include_in_schema=False)
     @guarded
     def create_or_save_project(request: Request, body: dict = Body(...)):
@@ -765,7 +788,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         else:
             saved = save_project(ws, owner, body)
         commit_shared_volume(app)
-        return {"project": saved, "projects": list_projects(ws, owner)}
+        return {"project": _with_file_versions(saved), "projects": list_projects(ws, owner)}
 
     @app.get(f"{API}/projects/{{project_id}}", include_in_schema=False)
     @guarded
@@ -777,7 +800,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             if take.get("video") and Path(take["video"]).is_file():
                 grant(owner, take["video"])
             take["review"] = media_review.public(take.get("video"))
-        return {"project": proj}
+        return {"project": _with_file_versions(proj)}
 
     @app.patch(f"{API}/projects/{{project_id}}", include_in_schema=False)
     @guarded
@@ -834,7 +857,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
                 proj["duration"] = normalize_avatar_duration(min(dur, MAX_AVATAR_DURATION_S))
             proj = save_project(ws, owner, proj)
         commit_shared_volume(app)
-        return {"path": path_str, "project": proj}
+        return {"path": path_str, "version": file_version(path_str), "project": _with_file_versions(proj)}
 
     @app.get(f"{API}/library", include_in_schema=False)
     @guarded
@@ -870,7 +893,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
                 proj["duration"] = normalize_avatar_duration(min(dur, MAX_AVATAR_DURATION_S))
             proj = save_project(ws, owner, proj)
         commit_shared_volume(app)
-        return {"path": path_str, "project": proj}
+        return {"path": path_str, "version": file_version(path_str), "project": _with_file_versions(proj)}
 
     @app.post(f"{API}/projects/{{project_id}}/plan-segments", include_in_schema=False)
     @guarded
@@ -1504,7 +1527,13 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             raise HTTPException(status_code=404, detail="File not found") from exc
         if not may_read(owner, path):
             raise HTTPException(status_code=404, detail="File not found")
-        return FileResponse(Path(path), headers={"Cache-Control": "private, max-age=3600"})
+        target = Path(path)
+        return file_response(
+            target,
+            request=request,
+            version=file_version(target),
+            unversioned_cache="private, max-age=3600",
+        )
 
     # --- Shared 2D Virtual Host (`.bcpuppet`) Manager Routes ---
     from h3_app.virtual_hosts import store as podcast_avatars

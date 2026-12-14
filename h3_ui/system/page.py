@@ -61,7 +61,7 @@ from h3_app.project_transfer.remote import (
 
 from ..job_admission import execute_accepted
 from ..page_fields import plain
-from ..page_routes import file_response, install_static_page, not_found, owner_of, session_of
+from ..page_routes import file_response, file_version, install_static_page, not_found, owner_of, session_of
 from ..page_runs import Run, Runs, guarded
 
 STATIC = Path(__file__).with_name("page")
@@ -1756,7 +1756,13 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         if index < 0 or index >= len(job.outputs):
             raise not_found()
         path = job.outputs[index]
-        return file_response(path, filename=Path(path).name)
+        return file_response(
+            path,
+            request=request,
+            version=file_version(path),
+            unversioned_cache="private, max-age=3600",
+            filename=Path(path).name,
+        )
 
     @app.post(f"{API}/jobs/{{job_id}}/cancel", include_in_schema=False)
     @guarded

@@ -261,8 +261,16 @@ export function bindDub(app) {
       screen.querySelectorAll(".speaker-card").forEach((c) => c.classList.remove("is-auditioning"));
       target.closest(".speaker-card")?.classList.add("is-auditioning");
       if (audioEl) {
+        const chosenVoice = voiceSel?.value || "";
+        const params = {session: app.session.id, speaker: idx, voice: chosenVoice};
+        if (!chosenVoice && app.session.source?.version) params.v = app.session.source.version;
+        const nextSrc = api.url("speaker-sample", params);
         audioEl.hidden = false;
-        audioEl.src = api.url("speaker-sample", {session: app.session.id, speaker: idx, voice: voiceSel?.value || "", t: Date.now()});
+        if (audioEl.dataset.src !== nextSrc) {
+          audioEl.src = nextSrc;
+          audioEl.dataset.src = nextSrc;
+        }
+        audioEl.currentTime = 0;
         audioEl.play().catch(() => {});
       }
     } else if (action === "browse-voices") {

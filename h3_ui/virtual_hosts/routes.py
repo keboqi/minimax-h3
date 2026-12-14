@@ -9,7 +9,7 @@ import tempfile
 from typing import Any, Callable, Iterator
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import Response
 
 from h3_app.catalog import IMAGE_EXTENSIONS
 from h3_app.errors import H3Error
@@ -18,7 +18,9 @@ from h3_app.virtual_hosts import store as hosts
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 
 from ..page_fields import library_items, library_source
-from ..page_routes import PageRun, file_response, owner_of, session_of
+from ..page_routes import (
+    PageRun, conditional_response, file_response, file_version, owner_of, session_of,
+)
 from ..page_runs import guarded
 
 
@@ -213,9 +215,14 @@ def install_avatar_routes(
                 custom_aspect=custom_aspect,
                 source_label=source_label,
             )
+            preview_target = creator.draft_preview(av_root, draft["draft_id"])
+            preview_ver = file_version(preview_target) if preview_target is not None else ""
+            preview_url = f"{api}/avatars/draft/{draft['draft_id']}/image"
+            if preview_ver:
+                preview_url = f"{preview_url}?v={preview_ver}"
             return {
                 "draft": draft,
-                "preview_url": f"{api}/avatars/draft/{draft['draft_id']}/image",
+                "preview_url": preview_url,
                 "status": "Base portrait loaded! Review it, then click Auto-Generate Layers & Pack.",
             }
         finally:
@@ -224,11 +231,17 @@ def install_avatar_routes(
 
     @app.get(f"{api}/avatars/draft/{{draft_id}}/image", include_in_schema=False)
     @guarded
-    def avatar_draft_image_route(draft_id: str):
+    def avatar_draft_image_route(draft_id: str, request: Request):
         target = creator.draft_preview(avatar_store().root, draft_id)
         if target is None:
             raise HTTPException(status_code=404, detail="Draft portrait not found")
-        return file_response(target, cache="private, max-age=3600", media_type="image/png")
+        return file_response(
+            target,
+            request=request,
+            media_type="image/png",
+            version=file_version(target),
+            unversioned_cache="private, max-age=3600",
+        )
 
     @app.post(f"{api}/avatars/create/base", include_in_schema=False)
     @guarded
@@ -291,9 +304,14 @@ def install_avatar_routes(
                 )
                 if set_run_progress:
                     set_run_progress(active_run.id, stage="Base portrait ready", percent=100)
+                preview_target = creator.draft_preview(av_root, draft["draft_id"])
+                preview_ver = file_version(preview_target) if preview_target is not None else ""
+                preview_url = f"{api}/avatars/draft/{draft['draft_id']}/image"
+                if preview_ver:
+                    preview_url = f"{preview_url}?v={preview_ver}"
                 active_run.result = {
                     "draft": draft,
-                    "preview_url": f"{api}/avatars/draft/{draft['draft_id']}/image",
+                    "preview_url": preview_url,
                     "status": "Base portrait generated! Review it, then click Auto-Generate Layers & Pack.",
                 }
                 yield active_run.result["status"]
@@ -402,21 +420,25 @@ def install_avatar_routes(
 
     @app.get(f"{api}/avatars/{{avatar_id}}/thumb", include_in_schema=False)
     @guarded
-    def avatar_thumb_route(avatar_id: str, v: str = ""):
+    def avatar_thumb_route(avatar_id: str, request: Request, v: str = ""):
         path, mime = avatar_store().resolve_thumbnail_path(avatar_id)
         cache_hdr = "private, no-cache" if str(avatar_id).startswith("custom-") else "public, max-age=86400"
-        return file_response(path, cache=versioned_cache if v else cache_hdr, media_type=mime)
+        return file_response(path, request=request, cache=versioned_cache if v else cache_hdr, media_type=mime)
 
     @app.get(f"{api}/avatars/{{avatar_id}}/model.json", include_in_schema=False)
     @guarded
-    def avatar_model_route(avatar_id: str, v: str = ""):
+    def avatar_model_route(avatar_id: str, request: Request, v: str = ""):
         store = avatar_store()
         model = store.read_model_json(avatar_id)
         revision = store.package_revision(store.resolve_package_path(avatar_id))
-        return JSONResponse(content=model, headers={
-            "Cache-Control": versioned_cache if v and v == revision else "private, no-cache",
-            "X-Avatar-Revision": revision,
-        })
+        return conditional_response(
+            request,
+            json.dumps(model, separators=(",", ":")),
+            media_type="application/json",
+            cache_control=versioned_cache if v and v == revision else "private, no-cache",
+            etag=f'"model-{revision}"',
+            headers={"X-Avatar-Revision": revision},
+        )
 
     @app.get(f"{api}/avatars/{{avatar_id}}/preview", include_in_schema=False)
     @guarded
@@ -459,16 +481,17 @@ def install_avatar_routes(
 
     @app.get(f"{api}/avatars/{{avatar_id}}/tex/{{tex_path:path}}", include_in_schema=False)
     @guarded
-    def avatar_texture_route(avatar_id: str, tex_path: str, size: str = "full", v: str = ""):
+    def avatar_texture_route(avatar_id: str, tex_path: str, request: Request, size: str = "full", v: str = ""):
         data, mime = avatar_store().read_texture_bytes(avatar_id, tex_path, small=size == "small")
         if v:
             cache_hdr = versioned_cache
         else:
             cache_hdr = "private, no-cache" if str(avatar_id).startswith("custom-") else "public, max-age=86400"
-        return Response(
-            content=data,
+        return conditional_response(
+            request,
+            data,
             media_type=mime,
-            headers={"Cache-Control": cache_hdr},
+            cache_control=cache_hdr,
         )
 
     def _attach_layer_urls(info: dict[str, Any]) -> dict[str, Any]:
@@ -489,7 +512,7 @@ def install_avatar_routes(
 
     @app.get(f"{api}/avatars/{{avatar_id}}/layers/{{layer_key}}/image", include_in_schema=False)
     @guarded
-    def avatar_layer_image_route(avatar_id: str, layer_key: str, v: str = "", size: str = "full"):
+    def avatar_layer_image_route(avatar_id: str, layer_key: str, request: Request, v: str = "", size: str = "full"):
         store = avatar_store()
         path = creator.resolve_avatar_source_layer_image(store, avatar_id, layer_key)
         cache_hdr = versioned_cache if v else "private, no-cache"
@@ -499,8 +522,8 @@ def install_avatar_routes(
             except (OSError, ValueError, ImportError, KeyError):
                 preview = None
             if preview:
-                return file_response(preview, cache=cache_hdr, media_type="image/webp")
-        return file_response(path, cache=cache_hdr, media_type="image/png")
+                return file_response(preview, request=request, cache=cache_hdr, media_type="image/webp")
+        return file_response(path, request=request, cache=cache_hdr, media_type="image/png")
 
     @app.post(f"{api}/avatars/{{avatar_id}}/layers/rebundle", include_in_schema=False)
     @guarded

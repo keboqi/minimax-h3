@@ -34,7 +34,11 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
     virtualHostsMode: params.get("tab") === "virtual_hosts",
   };
 
-  const fileUrl = (path) => `${API}/file?path=${encodeURIComponent(path)}`;
+  const fileUrl = (path) => {
+    const ver = state.project?.file_versions?.[path] || "";
+    const qs = `path=${encodeURIComponent(path)}${ver ? `&v=${encodeURIComponent(ver)}` : ""}`;
+    return `${API}/file?${qs}`;
+  };
   const gpu = () => state.boot?.gpu !== false;
   const vhManager = initVirtualHostsManager({
     apiBase: API, toast, isGpu: gpu,
@@ -524,15 +528,28 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
     const hasPortrait = Boolean(proj.portrait);
     $("portrait-preview").hidden = !hasPortrait;
     $("portrait-empty").hidden = hasPortrait;
-    if (hasPortrait) $("portrait-preview").src = fileUrl(proj.portrait);
+    if (hasPortrait) {
+      const portraitSrc = fileUrl(proj.portrait);
+      if ($("portrait-preview").dataset.src !== portraitSrc) {
+        $("portrait-preview").dataset.src = portraitSrc;
+        $("portrait-preview").src = portraitSrc;
+      }
+    } else {
+      delete $("portrait-preview").dataset.src;
+    }
 
     const hasAudio = Boolean(proj.audio);
     $("audio-player").hidden = !hasAudio;
     if (hasAudio) {
-      $("audio-player").src = fileUrl(proj.audio);
+      const audioSrc = fileUrl(proj.audio);
+      if ($("audio-player").dataset.src !== audioSrc) {
+        $("audio-player").dataset.src = audioSrc;
+        $("audio-player").src = audioSrc;
+      }
       const durText = proj.audio_duration ? ` · ${Number(proj.audio_duration).toFixed(1)} s detected` : "";
       $("audio-meta").textContent = `${proj.source_label || "Driving audio ready"}${durText}`;
     } else {
+      delete $("audio-player").dataset.src;
       $("audio-meta").textContent = "No driving audio selected yet. Accepts WAV, MP3, FLAC, or handoffs from Soundstage, Podcast, and Song.";
     }
     $("isolate-vocals").checked = Boolean(proj.isolate_vocals);
@@ -566,11 +583,14 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
           : `2× HD · ${active.variant.toUpperCase()} · ${active.resolution}`;
       }
     }
-    if (active && $("result-video").dataset.videoPath !== active.video) {
-      $("result-video").dataset.videoPath = active.video;
-      $("result-video").src = fileUrl(active.video);
-    } else if (!active) {
-      delete $("result-video").dataset.videoPath;
+    if (active) {
+      const videoSrc = fileUrl(active.video);
+      if ($("result-video").dataset.videoUrl !== videoSrc) {
+        $("result-video").dataset.videoUrl = videoSrc;
+        $("result-video").src = videoSrc;
+      }
+    } else {
+      delete $("result-video").dataset.videoUrl;
     }
 
     const activeCanRefine = Boolean(active && active.engine !== "sensenova_realita" && active.draft && active.draft_latent);

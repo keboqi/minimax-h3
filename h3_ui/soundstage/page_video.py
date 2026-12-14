@@ -11,15 +11,16 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
-import io
 import json
 from functools import partial
+import os
 from pathlib import Path
 import time
 from typing import Callable
 from urllib.parse import quote
+import uuid
 
-from fastapi import Body, FastAPI, Request, Response
+from fastapi import Body, FastAPI, Request
 
 from h3_app.soundstage import effect_enhancement, voice_looks
 from h3_app.soundstage.music_state import applied_music, music_mix_id
@@ -43,7 +44,7 @@ from ..job_bindings import owned_generation
 from ..page_runs import Runs, guarded
 from .effect_routes import EFFECT_RUNS, install_effect_routes
 from .effects_export import EffectScene
-from .page_common import (PageRun, apply_fields, file_response, found, not_found, run_job, timeline_payload,
+from .page_common import (PageRun, apply_fields, file_response, file_version, found, not_found, run_job, timeline_payload,
                           value, writer_service)
 from .page_music import mixed_audio
 from .page_store import editing, project_lock
@@ -1136,8 +1137,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         if path is None:
             raise not_found()
         # Each preview gets a new name when drawn again, so a file never changes under its name.
-        return file_response(path, media_type="image/jpeg",
-                             cache="private, max-age=31536000, immutable")
+        return file_response(path, request=request, media_type="image/jpeg", immutable=True)
 
     @app.post(f"{api}/project/video/save", include_in_schema=False)
     @guarded
@@ -1205,6 +1205,25 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             runs.start(run, work)
         return {"video_run": run.public(None)}
 
+    def _cached_still_thumb(folder: Path, file_name: str, source: Path) -> Path:
+        thumbs_dir = folder / ".thumbs"
+        target = thumbs_dir / f"{file_name}.thumb.jpg"
+        if target.is_file():
+            return target
+        from PIL import Image
+
+        thumbs_dir.mkdir(parents=True, exist_ok=True)
+        tmp = thumbs_dir / f".{uuid.uuid4().hex}.jpg"
+        try:
+            with Image.open(source) as image:
+                image.draft("RGB", (256, 144))
+                image.thumbnail((256, 144), Image.Resampling.LANCZOS)
+                image.convert("RGB").save(tmp, "JPEG", quality=78)
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return target
+
     @app.get(f"{api}/video/still", include_in_schema=False)
     def still(name: str, file: str, request: Request, thumb: bool = False):
         """One of the mix's stills; only images its stills record names."""
@@ -1219,19 +1238,17 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         if file not in names:
             raise not_found()
         # Each drawing names its images afresh, so a still never changes under its name.
-        path = visuals.stills_dir(audio, root) / file
-        cache = "private, max-age=31536000, immutable"
+        folder = visuals.stills_dir(audio, root)
+        path = folder / file
         if thumb and path.is_file():
-            from PIL import Image
-
-            with Image.open(path) as image:
-                image.draft("RGB", (256, 144))
-                image.thumbnail((256, 144), Image.Resampling.LANCZOS)
-                buf = io.BytesIO()
-                image.convert("RGB").save(buf, "JPEG", quality=78)
-            return Response(buf.getvalue(), media_type="image/jpeg", headers={"Cache-Control": cache})
+            return file_response(
+                _cached_still_thumb(folder, file, path),
+                request=request,
+                media_type="image/jpeg",
+                immutable=True,
+            )
         media = "image/png" if file.endswith(".png") else "image/jpeg"
-        return file_response(path, media_type=media, cache=cache)
+        return file_response(path, request=request, media_type=media, immutable=True)
 
     @app.post(f"{api}/project/video/interrupt", include_in_schema=False)
     @guarded
@@ -1264,6 +1281,13 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             owner_of(request)
             data, result = project(name)
         video, _ = project_export(result, data) if result else (None, {})
-        return file_response(video, media_type="video/mp4")
+        ver = str(video.stat().st_mtime_ns) if video and Path(video).is_file() else ""
+        return file_response(
+            video,
+            request=request,
+            media_type="video/mp4",
+            version=ver,
+            accepted_versions=(file_version(video),) if video else (),
+        )
 
     return runs

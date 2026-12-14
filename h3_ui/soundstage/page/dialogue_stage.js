@@ -244,6 +244,8 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
   let tracks = null;
   let tracksKey = "";
   let tracksLoading = "";
+  const tracksCache = new Map();
+  let tracksController = null;
   let rafId = 0;
   let lastPerf = 0;
   let idleClock = 0;
@@ -253,7 +255,10 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
   function ensureElements(stageEl) {
     if (!stageEl) return false;
     if (rootEl && rootEl.parentElement === stageEl) return true;
-    rootEl?.remove();
+    if (rootEl) {
+      stageEl.append(rootEl);
+      return true;
+    }
     rigs.clear();
     stateRef = null;
     lastBoxSig = "";
@@ -274,19 +279,34 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
     if (!projectName || !mixVersion) return;
     const key = `${projectName}:${mixVersion}`;
     if (tracksKey === key || tracksLoading === key) return;
+    if (tracksCache.has(key)) {
+      const cached = tracksCache.get(key);
+      tracksCache.delete(key);
+      tracksCache.set(key, cached);
+      tracks = cached;
+      tracksKey = key;
+      tracksLoading = "";
+      return;
+    }
+    tracksController?.abort();
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    tracksController = controller;
     tracks = null;
     tracksKey = "";
     tracksLoading = key;
     try {
       const url = `${apiBase}/avatar-tracks?name=${encodeURIComponent(projectName)}&v=${encodeURIComponent(mixVersion)}`;
-      const res = await fetch(url);
+      const res = await fetch(url, controller ? { signal: controller.signal } : undefined);
       if (!res.ok) return;
       const data = await res.json();
       if (tracksLoading !== key) return;
       tracks = data;
+      tracksCache.set(key, data);
+      while (tracksCache.size > 16) tracksCache.delete(tracksCache.keys().next().value);
     } catch {
       // Fallback lip-sync stays active
     } finally {
+      if (tracksController === controller) tracksController = null;
       // Keep fallback lip-sync for this mix instead of retrying on every playback tick.
       if (tracksLoading === key) {
         tracksKey = key;
@@ -296,6 +316,8 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
   }
 
   function clearTracks() {
+    tracksController?.abort();
+    tracksController = null;
     tracks = null;
     tracksKey = "";
     tracksLoading = "";

@@ -12,7 +12,7 @@ from urllib.parse import quote
 import uuid
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
 
 import h3_models as models
 from h3_app import catalog, media_review
@@ -43,7 +43,10 @@ from h3_app.workflows.ming_layers import (
 
 from ..job_admission import execute_accepted
 from ..page_fields import plain
-from ..page_routes import interrupt_active_run, owner_of
+from ..page_routes import (
+    IMMUTABLE_MEDIA_CACHE, REVALIDATE_MEDIA_CACHE, conditional_response,
+    file_response, file_version, interrupt_active_run, owner_of,
+)
 from ..page_runs import Runs, guarded
 from .state import API, DOWNLOAD, ENHANCE, IMAGE_METHODS, MediaPageState, MediaRun, SCAN, choice
 
@@ -90,14 +93,30 @@ def install_media_work_routes(
     @guarded
     def layer_png(request: Request, path: str, layer: int | None = None, download: bool = False):
         owner_of(request)
+        requested = request.query_params.get("v", "")
         with project_lock:
-            pixels = read_layer_png(project_for(path), layer)
-        headers = {"Cache-Control": "no-store"}
+            project = project_for(path)
+            proj_ver = file_version(project)
+            matched = bool(requested and proj_ver and requested == proj_ver)
+            if requested and not matched:
+                try:
+                    matched = requested == read_layer_project(project).get("revision")
+                except H3Error:
+                    matched = False
+            pixels = read_layer_png(project, layer)
+        extra_headers: dict[str, str] = {}
         if download:
             name = Path(path).stem
             name = f"{name}-composite.png" if layer is None else f"{name}-layer-{layer:02d}.png"
-            headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(name, safe='')}"
-        return Response(pixels, media_type="image/png", headers=headers)
+            extra_headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(name, safe='')}"
+        cache = IMMUTABLE_MEDIA_CACHE if matched else REVALIDATE_MEDIA_CACHE
+        return conditional_response(
+            request,
+            pixels,
+            media_type="image/png",
+            cache_control=cache,
+            headers=extra_headers or None,
+        )
 
     @app.get(f"{API}/layers/ora", include_in_schema=False)
     @guarded
@@ -394,18 +413,19 @@ def install_media_work_routes(
         with enhancements.lock:
             run = enhancements.active(owner, ENHANCE)
             preview = run.preview_path if run is not None else None
+            preview_rev = str(run.preview_rev) if run is not None else ""
         if not preview:
             raise HTTPException(status_code=404, detail="Preview not available")
         file = Path(preview)
         if not file.is_file():
             raise HTTPException(status_code=404, detail="Preview not available")
-        return FileResponse(
+        return file_response(
             file,
+            request=request,
             media_type="image/svg+xml",
-            headers={
-                "Cache-Control": "no-store",
-                "Content-Security-Policy": "sandbox",
-            },
+            version=preview_rev,
+            unversioned_cache="private, no-cache",
+            headers={"Content-Security-Policy": "sandbox"},
         )
 
     @app.post(f"{API}/layers/plan", include_in_schema=False)

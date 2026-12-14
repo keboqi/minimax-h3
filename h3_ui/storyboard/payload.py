@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 from h3_app import media_review, storyboard as sb, take_review
+from h3_app.http_cache import file_version
 from h3_app.storyboard import subtitles
 
 MODE_NAMES = {sb.TEXT: "text only", sb.FRAMES: "picture frames", sb.REFERENCES: "references"}
@@ -23,15 +24,28 @@ def clock(value: float) -> str:
 
 
 def file_url(storyboard_id: str, path: str, **extra) -> str:
-    return f"/storyboard/api/boards/{storyboard_id}/file?" + urlencode({"path": path, **extra})
+    params = {"path": path, **extra}
+    if "v" not in params:
+        ver = file_version(path)
+        if ver:
+            params["v"] = ver
+    return f"/storyboard/api/boards/{storyboard_id}/file?" + urlencode(params)
 
 
 def thumb_url(storyboard_id: str, path: str) -> str:
-    return f"/storyboard/api/boards/{storyboard_id}/thumb?" + urlencode({"path": path})
+    params = {"path": path}
+    ver = file_version(path)
+    if ver:
+        params["v"] = ver
+    return f"/storyboard/api/boards/{storyboard_id}/thumb?" + urlencode(params)
 
 
 def poster_url(path: str) -> str:
-    return "/video-posters?" + urlencode({"path": path})
+    params = {"path": path}
+    ver = file_version(path)
+    if ver:
+        params["v"] = ver
+    return "/video-posters?" + urlencode(params)
 
 
 def referenced_paths(board: dict[str, Any]) -> set[str]:

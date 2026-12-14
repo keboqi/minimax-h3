@@ -304,6 +304,8 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
       fullscreen ? fullscreenButton : null);
   }
 
+  let persistentStills = null;
+  let stillsClickHandler = null;
   let download = null;
   function exportButton() {
     if (!download) return exportDropdown(h, state.project, exportVideo);
@@ -428,8 +430,14 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         playing();
       };
       const picture = stills
-        ? h("div", {class: "stills", onclick: onStageClick},
-            Object.values(stageLayers(sync)))
+        ? (() => {
+            stillsClickHandler = onStageClick;
+            if (!persistentStills) {
+              persistentStills = h("div", {class: "stills", onclick: (event) => stillsClickHandler?.(event)},
+                Object.values(stageLayers(sync)));
+            }
+            return persistentStills;
+          })()
         : mixVideo;
       mixVideo.hidden = stills;
       if (stills) document.body.append(mixVideo);

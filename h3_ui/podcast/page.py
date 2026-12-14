@@ -36,11 +36,15 @@ from h3_gpu import CPU_ONLY_MESSAGE, gpu_profile, haru_context_options, is_cpu_o
 from ..page_fields import global_llm_summary
 from ..page_routes import (
     PageRun,
+    cache_control_for,
     commit_shared_volume,
+    etag_for_stat,
     file_response,
+    file_version,
     found,
     install_static_page,
     interrupt_active_run,
+    is_not_modified,
     owner_of,
     session_of,
 )
@@ -680,12 +684,16 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def _serve_audio(
         source_path: Path,
         *,
+        request: Request | None = None,
         fmt: str = "mp3",
         cache_dir: Path | None = None,
         bitrate: str | None = None,
         download_stem: str | None = None,
         require_mp3: bool = False,
         cache: str = "private, no-cache",
+        version: str | None = None,
+        accepted_versions: tuple[str, ...] = (),
+        immutable: bool = False,
     ):
         audio_fmt = str(fmt or "mp3").strip().lower()
         if audio_fmt not in {"mp3", "wav"}:
@@ -702,9 +710,37 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         media_type = "audio/mpeg" if is_mp3 else ("audio/wav" if served.suffix.lower() == ".wav" else None)
         filename = f"{download_stem}{'.mp3' if is_mp3 else served.suffix.lower()}" if download_stem else None
         if require_mp3 and is_mp3:
-            response = _MixPreviewResponse(served, media_type=media_type, headers={"Cache-Control": cache})
-        else:
-            response = file_response(served, cache=cache, media_type=media_type, filename=filename)
+            from email.utils import formatdate
+
+            st = served.stat()
+            etag = etag_for_stat(st)
+            resolved_cache = cache_control_for(
+                request,
+                version=version,
+                accepted_versions=accepted_versions,
+                immutable=immutable,
+                download=filename is not None,
+                default=cache,
+            )
+            headers = {
+                "Cache-Control": resolved_cache,
+                "ETag": etag,
+                "Last-Modified": formatdate(st.st_mtime, usegmt=True),
+                "Content-Encoding": "identity",
+            }
+            if request is not None and "no-store" not in resolved_cache.lower() and is_not_modified(request, etag, mtime=st.st_mtime):
+                return Response(status_code=304, headers=headers)
+            return _MixPreviewResponse(served, media_type=media_type, stat_result=st, headers=headers)
+        response = file_response(
+            served,
+            request=request,
+            cache=cache,
+            media_type=media_type,
+            filename=filename,
+            version=version,
+            accepted_versions=accepted_versions,
+            immutable=immutable,
+        )
         # Preserve file byte offsets and Content-Length through GZipMiddleware.
         response.headers["Content-Encoding"] = "identity"
         return response
@@ -717,9 +753,11 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             preset = shared_speakers.load_speaker(key, services.runtime())
             return _serve_audio(
                 preset.audio,
+                request=request,
                 fmt=format,
                 cache_dir=preset.audio.parent / post.MP3_CACHE_DIR,
                 bitrate=post.MP3_MONO_BITRATE,
+                version=file_version(preset.audio),
             )
 
     @app.post(f"{API}/project/speakers/upload", include_in_schema=False)
@@ -1768,12 +1806,16 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 src_path = podcast_music.resolve_project_music_file(pdir, proj)
                 if src_path is None:
                     raise HTTPException(status_code=404, detail="Background music track not found")
+                bus_file = str((proj.get("music_bus") or {}).get("file") or "")
                 return _serve_audio(
                     src_path,
+                    request=request,
                     fmt=format,
                     cache_dir=mp3_cache,
                     bitrate=post.MP3_STEREO_BITRATE,
                     download_stem="background_music" if download else None,
+                    version=bus_file or file_version(src_path),
+                    accepted_versions=(podcast_schema.file_signature(src_path), file_version(src_path)),
                 )
             if track in post.MIX_TRACKS:
                 outputs = post.current_mix(proj, pdir)
@@ -1784,6 +1826,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 versioned = bool(version and not download and version == _mix_export_stamp(outputs))
                 return _serve_audio(
                     src_path,
+                    request=request,
                     fmt=format,
                     cache_dir=mp3_cache,
                     bitrate=post.MIX_TRACKS[track],
@@ -1795,8 +1838,6 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 sc = next((s for s in proj["scenes"] if s["scene_id"] == scene_id), None)
                 if sc is None:
                     raise HTTPException(status_code=404, detail="Scene not found")
-                has_version = bool(str(request.query_params.get("v") or "").strip())
-                cache_hdr = "private, max-age=300" if (has_version and not download) else "private, no-cache"
                 stem_key = {"scene_a": "host_a_wav", "scene_b": "host_b_wav", "scene_sfx": "sfx_wav"}.get(kind)
                 if stem_key:
                     if take_id and stem_key in {"host_a_wav", "host_b_wav"}:
@@ -1804,15 +1845,34 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         if tk is None:
                             raise HTTPException(status_code=404, detail="Archived take not found")
                         src_path = podcast_schema.resolve_project_file(pdir, tk[stem_key])
-                    else:
-                        src_path = podcast_schema.resolve_project_file(pdir, sc["stems"][stem_key])
+                        return _serve_audio(
+                            src_path,
+                            request=request,
+                            fmt=format,
+                            cache_dir=mp3_cache,
+                            bitrate=post.MP3_MONO_BITRATE,
+                            download_stem=f"{sc['scene_id']}_{kind}" if download else None,
+                            immutable=not download,
+                        )
+                    src_path = podcast_schema.resolve_project_file(pdir, sc["stems"][stem_key])
+                    expected_ver = (
+                        podcast_schema.scene_stems_signature(pdir, sc)
+                        if stem_key in {"host_a_wav", "host_b_wav"}
+                        else podcast_schema.file_signature(src_path)
+                    )
                     return _serve_audio(
                         src_path,
+                        request=request,
                         fmt=format,
                         cache_dir=mp3_cache,
                         bitrate=post.MP3_MONO_BITRATE,
                         download_stem=f"{sc['scene_id']}_{kind}" if download else None,
-                        cache=cache_hdr,
+                        version=expected_ver or file_version(src_path),
+                        accepted_versions=(
+                            podcast_schema.file_signature(src_path),
+                            file_version(src_path),
+                            str(sc.get("duration_samples") or ""),
+                        ),
                     )
                 if kind == "cue" and cue_id:
                     cue = next((c for c in sc["sfx_cues"] if c["cue_id"] == cue_id), None)
@@ -1820,11 +1880,13 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         src_path = podcast_schema.resolve_project_file(pdir, cue["file"])
                         return _serve_audio(
                             src_path,
+                            request=request,
                             fmt=format,
                             cache_dir=mp3_cache,
                             bitrate=post.MP3_MONO_BITRATE,
                             download_stem=f"{sc['scene_id']}_{cue['cue_id']}" if download else None,
-                            cache=cache_hdr,
+                            version=podcast_schema.file_signature(src_path) or file_version(src_path),
+                            accepted_versions=(file_version(src_path), str(cue.get("file") or "")),
                         )
             raise HTTPException(status_code=404, detail="Audio stem not found")
 

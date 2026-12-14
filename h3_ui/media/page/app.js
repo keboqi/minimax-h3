@@ -727,7 +727,7 @@
     pendingLivePreviewUrl = null;
     livePreviewInFlight = true;
     try {
-      const response = await fetch(targetUrl, {cache: "no-store", credentials: "same-origin"});
+      const response = await fetch(targetUrl, {credentials: "same-origin"});
       if (!response.ok) return;
       const blob = await response.blob();
       if (!lastLivePreviewUrl) return; // Run finished while fetching.

@@ -37,6 +37,7 @@ from h3_app.catalog import (
     VIDEO_EXTENSIONS,
 )
 from h3_app.errors import H3Error
+from h3_app.http_cache import file_version
 from h3_app.jobs import JOBS, JobCancelled
 from h3_app.layered_images import (
     layer_project_path, project_lock, read_layer_png, read_layer_project, save_layer_project,
@@ -208,7 +209,12 @@ class MediaRun(Run):
 
 
 def media_url(path, mode: str, *, download: bool = False) -> str:
-    return f"{API}/file?mode={mode}&path={quote(str(path), safe='')}" + ("&download=1" if download else "")
+    ver = file_version(path)
+    return (
+        f"{API}/file?mode={mode}&path={quote(str(path), safe='')}"
+        + (f"&v={ver}" if ver else "")
+        + ("&download=1" if download else "")
+    )
 
 
 class MediaPageState:
@@ -397,7 +403,7 @@ class MediaPageState:
                 "tags": [str(tag).strip() for tag in parsed_tags if str(tag).strip()],
                 "layered": is_layered,
                 "svg": mode == "Image" and resolved.suffix.lower() == ".svg",
-                "thumb": f"/media-previews/{Path(thumb).name}?v={version}",
+                "thumb": f"/media-previews/{Path(thumb).name}?v={file_version(thumb) or version}",
                 "review": rev,
                 "review_score": rev_score,
             })
@@ -508,7 +514,11 @@ class MediaPageState:
         is_layered = mode == "Image" and project.is_file() and not project.is_symlink()
         if is_layered:
             found["layered"] = True
-            found["url"] = f"{API}/layers/png?path={quote(str(file), safe='')}"
+            proj_ver = file_version(project)
+            found["url"] = (
+                f"{API}/layers/png?path={quote(str(file), safe='')}"
+                + (f"&v={proj_ver}" if proj_ver else "")
+            )
             found["download"] = f"{found['url']}&download=1"
             for source, _ in sources:
                 try:
@@ -578,9 +588,10 @@ class MediaPageState:
         family = (snapshot or {}).get("family")
         item_query = f"mode={mode}&path={quote(str(item), safe='')}"
 
-        def stage_url(_path) -> str:
+        def stage_url(stage_path) -> str:
             # The item names its illustrated video, so one address serves it.
-            return f"{API}/stage?{item_query}"
+            ver = file_version(stage_path) if stage_path else ""
+            return f"{API}/stage?{item_query}" + (f"&v={ver}" if ver else "")
 
         try:
             if family == SOUNDSTAGE_FAMILY:
@@ -593,8 +604,12 @@ class MediaPageState:
                 found.update(soundstage=soundstage_html(mix) if mix.name and mix.is_file() else "",
                              stage=stage_video_html(item, url=stage_url))
             elif family == DUB_FAMILY and (player := load_player(item)) is not None:
-                urls = {getattr(player, track): f"{API}/track?{item_query}&name={track}"
-                        for track in TRACKS if getattr(player, track, None)}
+                urls = {}
+                for track in TRACKS:
+                    track_path = getattr(player, track, None)
+                    if track_path:
+                        ver = file_version(track_path)
+                        urls[track_path] = f"{API}/track?{item_query}&name={track}" + (f"&v={ver}" if ver else "")
                 found["dub"] = player_html(player, key=f"media-{player.original.parent.name}", url=urls.__getitem__)
         except (OSError, TypeError, ValueError, KeyError):
             return {"soundstage": "", "dub": "", "stage": "", "switch": False}

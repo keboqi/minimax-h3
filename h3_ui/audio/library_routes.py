@@ -7,14 +7,13 @@ from typing import Any, TYPE_CHECKING
 import uuid
 
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
 
 from h3_app.audio import library as audio_library
 from h3_app.audio import pcm as audio_pcm
 from h3_app.audio import transcribe as audio_transcribe
 from h3_app.errors import H3Error
 
-from ..page_routes import owner_of
+from ..page_routes import file_response, file_version, owner_of
 from ..page_runs import guarded
 
 if TYPE_CHECKING:
@@ -33,12 +32,17 @@ def install_library_routes(app: FastAPI, pages: AudioPageState, api: str) -> Non
         }
 
     @app.get(f"{api}/voices/audio")
-    def stream_voice_audio(key: str):
+    def stream_voice_audio(key: str, request: Request):
         try:
             preset = audio_library.load_voice(key, pages.services.runtime())
         except H3Error as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return FileResponse(preset.audio, headers={"Cache-Control": "no-cache"})
+        return file_response(
+            preset.audio,
+            request=request,
+            version=file_version(preset.audio),
+            unversioned_cache="no-cache",
+        )
 
     @app.post(f"{api}/voices/save")
     @guarded
@@ -157,12 +161,17 @@ def install_library_routes(app: FastAPI, pages: AudioPageState, api: str) -> Non
         return {"sounds": pages.sound_library(owner, runtime)}
 
     @app.get(f"{api}/sounds/audio")
-    def stream_sound_audio(name: str):
+    def stream_sound_audio(name: str, request: Request):
         try:
             preset = audio_library.load_sound_preset(name, pages.services.runtime())
         except H3Error as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return FileResponse(preset.audio, headers={"Cache-Control": "no-cache"})
+        return file_response(
+            preset.audio,
+            request=request,
+            version=file_version(preset.audio),
+            unversioned_cache="no-cache",
+        )
 
     @app.post(f"{api}/sounds/save")
     @guarded

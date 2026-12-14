@@ -114,7 +114,6 @@
     musicLibrary: [],
     musicLibQuery: "",
     musicLibEditing: "",
-    musicLibVersion: 1,
     vram: null,
     step: "script",
     lastEpisodeStep: "script",
@@ -197,9 +196,8 @@
     const pid = encodeURIComponent(state.project.project_id);
     const sid = encodeURIComponent(sceneId);
     const tid = encodeURIComponent(takeId);
-    const stamp = Date.now();
-    const audioA = new Audio(`/podcast/api/project/audio/scene_a?id=${pid}&scene_id=${sid}&take_id=${tid}&t=${stamp}`);
-    const audioB = new Audio(`/podcast/api/project/audio/scene_b?id=${pid}&scene_id=${sid}&take_id=${tid}&t=${stamp}`);
+    const audioA = new Audio(`/podcast/api/project/audio/scene_a?id=${pid}&scene_id=${sid}&take_id=${tid}`);
+    const audioB = new Audio(`/podcast/api/project/audio/scene_b?id=${pid}&scene_id=${sid}&take_id=${tid}`);
     state.takePreview = { sceneId, takeId, a: audioA, b: audioB };
     const onEnd = () => {
       if (state.takePreview.takeId !== takeId) return;
@@ -245,11 +243,12 @@
     const pid = encodeURIComponent(state.project.project_id);
     const sid = encodeURIComponent(sceneId);
     const row = (state.timeline?.scenes || []).find((r) => r.scene_id === sceneId);
-    const sig = encodeURIComponent(String(row?.stems_sig || Date.now()));
+    const sig = String(row?.stems_sig || "");
+    const verQs = sig ? `&v=${encodeURIComponent(sig)}` : "";
     const startSec = Math.max(0, Number(cut.start_ms || 0) / 1000 - 0.8);
     const endSec = Math.max(startSec + 0.5, Number(cut.end_ms || 0) / 1000 + 0.8);
-    const audioA = new Audio(`/podcast/api/project/audio/scene_a?id=${pid}&scene_id=${sid}&v=${sig}`);
-    const audioB = new Audio(`/podcast/api/project/audio/scene_b?id=${pid}&scene_id=${sid}&v=${sig}`);
+    const audioA = new Audio(`/podcast/api/project/audio/scene_a?id=${pid}&scene_id=${sid}${verQs}`);
+    const audioB = new Audio(`/podcast/api/project/audio/scene_b?id=${pid}&scene_id=${sid}${verQs}`);
     const playFrom = () => {
       try { audioA.currentTime = startSec; } catch { /* ignore */ }
       try { audioB.currentTime = startSec; } catch { /* ignore */ }
@@ -1744,7 +1743,12 @@
         ),
         preset
           ? h("div", { class: "host-stage-bar" },
-            h("audio", { controls: true, class: "audio-bar audio-bar-dark", src: `/podcast/api/speakers/audio?key=${encodeURIComponent(preset.key)}` }),
+            h("audio", {
+              controls: true,
+              preload: "none",
+              class: "audio-bar audio-bar-dark",
+              src: `/podcast/api/speakers/audio?key=${encodeURIComponent(preset.key)}${preset.audio_version ? `&v=${encodeURIComponent(preset.audio_version)}` : ""}`,
+            }),
           )
           : h("span", {
             class: "small muted",
@@ -3224,7 +3228,6 @@
     try {
       const res = await api.request("GET", "/music-library");
       state.musicLibrary = res.music_library || [];
-      state.musicLibVersion += 1;
       if (state.step === "mix") renderTrack4Music();
     } catch { /* ignore */ }
   }
@@ -3417,7 +3420,7 @@
           controls: true,
           preload: "none",
           class: "audio-bar",
-          src: `/podcast/api/music-library/audio?name=${encodeURIComponent(item.name)}&v=${state.musicLibVersion}`,
+          src: `/podcast/api/music-library/audio?name=${encodeURIComponent(item.name)}${item.audio_version ? `&v=${encodeURIComponent(item.audio_version)}` : ""}`,
         }),
       ];
 
@@ -3440,7 +3443,6 @@
                 });
                 state.musicLibrary = res.music_library || [];
                 state.musicLibEditing = "";
-                state.musicLibVersion += 1;
                 notifyMusicLibraryChanged();
                 renderTrack4Music();
                 toast(res.status);
@@ -3975,7 +3977,7 @@
     const presets = state.boot?.speakers || [];
     const boundPreset = presets.find((p) => p.key === activeCfg.preset_id);
     const previewAudioUrl = activeCfg.preset_id
-      ? `/podcast/api/speakers/audio?key=${encodeURIComponent(activeCfg.preset_id)}`
+      ? `/podcast/api/speakers/audio?key=${encodeURIComponent(activeCfg.preset_id)}${boundPreset?.audio_version ? `&v=${encodeURIComponent(boundPreset.audio_version)}` : ""}`
       : "";
     podcastAvatarPicker?.open({
       speakerName: activeCfg.name || (role === "host_a" ? "Host A" : "Host B"),

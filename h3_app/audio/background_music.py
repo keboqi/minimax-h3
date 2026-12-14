@@ -26,6 +26,7 @@ from h3_app.audio.preset_files import (
 )
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
+from h3_app.http_cache import file_version
 from h3_app.media_tools import probe_audio_seconds
 
 _LOCK = threading.Lock()
@@ -228,6 +229,7 @@ def serialize_background_music(preset: MusicPreset) -> dict[str, Any]:
         "source": preset.source,
         "suffix": preset.audio.suffix.lower(),
         "saved": preset.saved or time.time(),
+        "audio_version": file_version(preset.audio),
     }
 
 

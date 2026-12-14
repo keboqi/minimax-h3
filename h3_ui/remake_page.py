@@ -17,7 +17,6 @@ from typing import Any
 import uuid
 
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
 
 from h3_app.catalog import (
     DEFAULT_GEMINI_PROMPT_MODEL, DEFAULT_OPENAI_PROMPT_MODEL, GEMINI_PROMPT_MODELS, IMAGE_EXTENSIONS,
@@ -51,8 +50,9 @@ from .engines.remake import (
 from .job_bindings import owned_generation
 from .page_fields import global_llm_summary, library_items, library_source, spool_upload as _spool
 from .page_routes import (
-    PageRun, commit_shared_volume, decode_inline_upload, install_agent_capabilities,
-    install_static_page, interrupt_active_run, owner_of, run_job, session_of,
+    PageRun, commit_shared_volume, decode_inline_upload, file_response, file_version,
+    install_agent_capabilities, install_static_page, interrupt_active_run, owner_of,
+    run_job, session_of,
 )
 from .page_runs import Run, Runs, guarded
 from .player_fullscreen import FULLSCREEN_SCRIPT
@@ -692,15 +692,27 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     # Files -----------------------------------------------------------------
     @app.get(f"{api}/file", include_in_schema=False)
     def read_file(path: str, request: Request):
-        return FileResponse(readable(request, path)[1], headers={"Cache-Control": "private, max-age=3600"})
+        target = readable(request, path)[1]
+        return file_response(
+            target,
+            request=request,
+            version=file_version(target),
+            unversioned_cache="private, max-age=3600",
+        )
 
     @app.get(f"{api}/frame", include_in_schema=False)
     def read_frame(path: str, base: float, frame: int, request: Request):
         """One frame, for a source the browser can't play."""
         owner, file = readable(request, path)
         try:
-            return FileResponse(handlers.frame_preview_cached(owner, file, base, frame),
-                                headers={"Cache-Control": "private, max-age=3600"})
+            frame_file = handlers.frame_preview_cached(owner, file, base, frame)
+            return file_response(
+                frame_file,
+                request=request,
+                version=file_version(file),
+                accepted_versions=(file_version(frame_file),),
+                unversioned_cache="private, max-age=3600",
+            )
         except H3Error as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -708,8 +720,14 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     def read_strip(path: str, start: float, seconds: float, request: Request):
         owner, file = readable(request, path)
         try:
-            return FileResponse(handlers.strip(owner, file, start, seconds),
-                                headers={"Cache-Control": "private, max-age=86400"})
+            strip_file = handlers.strip(owner, file, start, seconds)
+            return file_response(
+                strip_file,
+                request=request,
+                version=file_version(file),
+                accepted_versions=(file_version(strip_file),),
+                unversioned_cache="private, max-age=86400",
+            )
         except H3Error as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

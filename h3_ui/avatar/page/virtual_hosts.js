@@ -545,7 +545,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     draft = res.draft;
     failedBuildModel = "";
     if ($("vh-create-preview-img") && res.preview_url) {
-      $("vh-create-preview-img").src = `${res.preview_url}?t=${Date.now()}`;
+      $("vh-create-preview-img").src = res.preview_url;
       $("vh-create-preview-img").hidden = false;
     }
     if ($("vh-create-preview-empty")) $("vh-create-preview-empty").hidden = true;

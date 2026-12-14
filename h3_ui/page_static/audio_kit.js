@@ -427,7 +427,6 @@
     let voices = voicesData?.voices || [];
     let rawGroups = voicesData?.groups || ["Global"];
     let sounds = soundsData?.sounds || [];
-    const stamp = Date.now();
 
     const groupsList = () => ["All", ...rawGroups.filter((g) => g !== "All")];
 
@@ -542,7 +541,7 @@
           const previewAudio = makeEl("audio", {
             controls: true,
             preload: "none",
-            src: `${apiBase}/voices/audio?key=${encodeURIComponent(v.key)}&t=${stamp}`,
+            src: `${apiBase}/voices/audio?key=${encodeURIComponent(v.key)}${v.audio_version ? `&v=${encodeURIComponent(v.audio_version)}` : ""}`,
             style: "height:32px;max-width:200px;",
           });
           const isEditing = editingKey === v.key;
@@ -667,7 +666,7 @@
           const previewAudio = makeEl("audio", {
             controls: true,
             preload: "none",
-            src: `${apiBase}/sounds/audio?name=${encodeURIComponent(s.name)}&t=${stamp}`,
+            src: `${apiBase}/sounds/audio?name=${encodeURIComponent(s.name)}${s.audio_version ? `&v=${encodeURIComponent(s.audio_version)}` : ""}`,
             style: "height:32px;max-width:200px;",
           });
           listWrap.append(makeEl("div", {class: "h3-ak-modal-row"}, [

@@ -237,8 +237,10 @@ def build_server(
     for install in routes if isinstance(routes, tuple) else ():
         install(app)
 
+    from .http_cache import cached_file_response, file_version
+
     @app.get("/media-previews/{filename}", include_in_schema=False)
-    def media_preview(filename: str) -> FileResponse:
+    def media_preview(filename: str, request: Request):
         root = config.thumbnail_dir
         if root is None or not re.fullmatch(r"[a-zA-Z0-9_-]+\.(jpg|png|svg)", filename):
             raise HTTPException(status_code=404, detail="Preview not found")
@@ -246,13 +248,19 @@ def build_server(
         candidate = (root / filename).resolve()
         if not candidate.is_relative_to(root) or not candidate.is_file():
             raise HTTPException(status_code=404, detail="Preview not found")
-        headers = {"Cache-Control": "private, max-age=60"}
-        if candidate.suffix.lower() == ".svg":
-            headers["Content-Security-Policy"] = "sandbox"
-        return FileResponse(candidate, headers=headers)
+        # Gallery thumbnails are keyed by source path hash; versioned requests can cache long-term
+        # and conditional ETag/304 avoids re-sending bytes on revalidation.
+        ver = file_version(candidate)
+        return cached_file_response(
+            candidate,
+            request=request,
+            version=ver,
+            cache="private, max-age=3600",
+            unversioned_cache="private, max-age=3600",
+        )
 
     @app.get("/video-posters", include_in_schema=False)
-    def video_poster(path: str) -> FileResponse:
+    def video_poster(path: str, request: Request):
         """An output video's first frame, so a player shows a picture before loading the video."""
         from types import SimpleNamespace
 
@@ -270,7 +278,14 @@ def build_server(
             poster = gallery_thumbnail(video, runtime=SimpleNamespace(gallery_thumbnails_dir=config.thumbnail_dir))
         if poster is None:
             raise HTTPException(status_code=404, detail="Poster not found")
-        return FileResponse(poster, headers={"Cache-Control": "private, max-age=3600"})
+        return cached_file_response(
+            poster,
+            request=request,
+            version=file_version(poster),
+            accepted_versions=(file_version(video),),
+            cache="private, max-age=86400",
+            unversioned_cache="private, max-age=86400",
+        )
 
     @app.get(
         "/ltx25-workflows/{workflow_id}.json",

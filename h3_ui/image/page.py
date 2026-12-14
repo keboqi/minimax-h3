@@ -53,7 +53,7 @@ from ..page_fields import (
 )
 from ..page_routes import (
     install_media_routes, install_reference_routes, install_static_page, interrupt_active_run,
-    owner_of, session_of, validate_ui_patch,
+    media_file_url, owner_of, session_of, validate_ui_patch,
 )
 from ..page_runs import Run, Runs, guarded
 from ..page_state import OwnerPageState, private_page_root
@@ -703,7 +703,7 @@ class ImagePageState(OwnerPageState):
             "primary_available": creds.primary_available,
             "failback_available": creds.failback_available,
             "prompt": state["prompt"], "ui": state["ui"], "options": options,
-            "references": [{"path": path, "url": f"{API}/file?path={_quote(path)}",
+            "references": [{"path": path, "url": media_file_url(API, path),
                             "detail": re.sub(r"^[0-9a-f]{12}-", "", describe_reference(path, "Picture")),
                             "tag": reference_tag(engine, index, count, separate)}
                            for index, path in enumerate(state["references"], 1)],
@@ -721,7 +721,7 @@ class ImagePageState(OwnerPageState):
             "can_enhance": engine in WRITER_ENGINES,
             "writer": state["writer"]["backend"],
             "global_llm": global_llm_summary(owner),
-            "results": {"images": [{"path": path, "name": Path(path).name, "url": f"{API}/file?path={_quote(path)}",
+            "results": {"images": [{"path": path, "name": Path(path).name, "url": media_file_url(API, path),
                                     "svg": Path(path).suffix.lower() == ".svg",
                                     "review": media_review.public(path)} for path in paths],
                         "settings": render_snapshot(paths) if paths else ""},
@@ -994,7 +994,7 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
         if generation is not None:
             found["progress"] = [{"path": path, "name": Path(path).name,
                                   "svg": Path(path).suffix.lower() == ".svg",
-                                  "url": f"{API}/file?path={_quote(pages.grant(owner, path))}"}
+                                  "url": media_file_url(API, pages.grant(owner, path))}
                                  for path in generation.results]
         if state:
             with pages.lock:

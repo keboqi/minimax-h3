@@ -18,6 +18,7 @@ from h3_app.audio import speakers as shared_speakers
 from h3_app.audio import voice_design as shared_voice_design
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
+from h3_app.http_cache import file_version
 
 from .schema import (
     ANCHOR_SECONDS,
@@ -824,6 +825,7 @@ def list_shared_presets(runtime: RuntimeConfig) -> list[dict[str, Any]]:
                 "language": _preset_language_code(preset.transcript),
                 "duration_s": round(dur, 2) if dur is not None else None,
                 "valid_for_haru": dur is not None and MIN_REFERENCE_SECONDS <= dur <= MAX_REFERENCE_SECONDS,
+                "audio_version": file_version(preset.audio),
             })
     return out
 

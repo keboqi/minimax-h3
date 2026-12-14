@@ -33,7 +33,7 @@ from ..page_fields import (
 )
 from ..page_routes import (
     install_media_routes, install_static_page, interrupt_active_run,
-    owner_of, session_of, validate_ui_patch,
+    media_file_url, owner_of, session_of, validate_ui_patch,
 )
 from ..page_runs import Run, Runs, guarded
 from ..page_state import OwnerPageState, private_page_root
@@ -247,7 +247,7 @@ class LtxPageState(OwnerPageState):
     def picture(self, owner: str, path: str | None, label: str) -> dict[str, Any] | None:
         if not path:
             return None
-        return {"path": path, "url": f"{API}/file?path={_quote(self.grant(owner, path))}",
+        return {"path": path, "url": media_file_url(API, self.grant(owner, path)),
                 "detail": re.sub(r"^[0-9a-f]{12}-", "", describe_reference(path, label))}
 
     def fine(self, options: Mapping[str, Any], writer: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -286,7 +286,7 @@ class LtxPageState(OwnerPageState):
             "readiness": {"ready": not issue, "message": issue or "Ready to generate with LTX 2.5."},
             "writer": state["writer"]["backend"],
             "global_llm": global_llm_summary(owner),
-            "results": {"videos": [{"path": path, "name": Path(path).name, "url": f"{API}/file?path={_quote(path)}",
+            "results": {"videos": [{"path": path, "name": Path(path).name, "url": media_file_url(API, path),
                                     "review": media_review.public(path)} for path in reversed(paths)],
                         "settings": render_snapshot(paths[-1:]) if paths else ""},
         }

@@ -134,6 +134,7 @@ def source_info(path) -> dict | None:
     except OSError:
         return info
     info["size"] = stat.st_size
+    info["version"] = f"{stat.st_mtime_ns}-{stat.st_size}"
     try:
         info["seconds"] = _source_duration(source, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     except Exception:

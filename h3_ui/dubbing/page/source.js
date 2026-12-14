@@ -20,7 +20,7 @@ const gemini = (app) => app.boot.translators[1].key;
 function fileCard(source, {replace = true, audition = false} = {}) {
   if (!source) return "";
   const length = source.seconds ? clock(source.seconds, false) : "";
-  const mediaUrl = source.path ? api.url("source-media", {path: source.path}) : "";
+  const mediaUrl = source.path ? api.url("source-media", {path: source.path, ...(source.version ? {v: source.version} : {})}) : "";
   const isVideo = source.kind === "Video";
   return `
     <div class="stack-10">

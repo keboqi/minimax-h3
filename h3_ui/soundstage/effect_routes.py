@@ -774,8 +774,9 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
             raise not_found()
         return file_response(
             visuals.stills_dir(audio, root) / folder_name / file,
+            request=request,
             media_type="image/png",
-            cache="private, max-age=31536000, immutable",
+            immutable=True,
         )
 
     @app.get(f"{api}/video/effect-mask", include_in_schema=False)

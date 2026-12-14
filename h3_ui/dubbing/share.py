@@ -8,11 +8,13 @@ from __future__ import annotations
 
 from html import escape
 
-from fastapi import FastAPI, HTTPException, Response
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse
 
 from h3_app.dubbing import shares
 from h3_app.dubbing.results import TRACKS
+
+from ..page_routes import file_response
 
 from ..player_fullscreen import PLAYER_FULLSCREEN_CSS
 from .player import PLAYER_JS, player_html
@@ -158,9 +160,14 @@ def install_share_routes(app: FastAPI, *, runtime) -> None:
         return HTMLResponse(page_html(share, token), headers={**_HEADERS, "Content-Security-Policy": _POLICY})
 
     @app.api_route(ROUTE + "/{token}/{track}", methods=["GET", "HEAD"], include_in_schema=False)
-    def share_track(token: str, track: str) -> FileResponse:
+    def share_track(token: str, track: str, request: Request) -> Response:
         share = shares.load(runtime, token)
         path = getattr(share.player, track, None) if share is not None and track in TRACKS else None
         if path is None:
             raise HTTPException(status_code=404)
-        return FileResponse(path, headers=_HEADERS)
+        return file_response(
+            path,
+            request=request,
+            cache=_HEADERS["Cache-Control"],
+            headers={k: v for k, v in _HEADERS.items() if k != "Cache-Control"},
+        )

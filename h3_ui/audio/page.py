@@ -267,10 +267,13 @@ class AudioPageState(OwnerPageState):
         return target
 
     def media_url_for(self, path: Path | str, owner: str | None = None) -> str:
+        from ..page_routes import file_version
+
         resolved = Path(path).resolve()
         if owner:
             self.grant(owner, resolved)
-        return f"{API}/file?path={quote(str(resolved))}"
+        ver = file_version(resolved)
+        return f"{API}/file?path={quote(str(resolved))}" + (f"&v={quote(ver)}" if ver else "")
 
     def serialize_takes(self, owner: str, takes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
@@ -478,6 +481,8 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
 
     @app.get(f"{API}/file")
     def stream_audio_file(request: Request, path: str, download: bool = False):
+        from ..page_routes import file_response, file_version
+
         try:
             owner = owner_of(request)
         except ValueError as exc:
@@ -485,7 +490,13 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         target = Path(path).resolve()
         if not pages.may_read_media(owner, target) or not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
-        return FileResponse(target, filename=target.name if download else None)
+        return file_response(
+            target,
+            request=request,
+            version=file_version(target),
+            unversioned_cache="private, max-age=3600",
+            filename=target.name if download else None,
+        )
 
     @app.get(f"{API}/boot")
     @guarded

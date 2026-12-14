@@ -436,7 +436,7 @@ def keep_stills(audio, root, shots, images, details, *, extras=None, total_frame
     from .effect_cache import SIDECAR_FOLDERS
 
     active_prefixes = tuple(f"{name}." for name in keep)
-    for sub_name in SIDECAR_FOLDERS:
+    for sub_name in (*SIDECAR_FOLDERS, ".thumbs"):
         directory = folder / sub_name
         if directory.is_dir() and not directory.is_symlink():
             for artifact in directory.iterdir():
@@ -504,7 +504,7 @@ def rebind_stills(audio, root, shots, *, previous_audio=None, previous_shots=Non
         destination = stills_dir(audio, root)
         destination.mkdir(parents=True, exist_ok=True)
         sidecar_entries = []
-        for sub_name in SIDECAR_FOLDERS:
+        for sub_name in (*SIDECAR_FOLDERS, ".thumbs"):
             src_sub = folder / sub_name
             files = (
                 [entry for entry in src_sub.iterdir() if not entry.is_symlink() and entry.is_file()]

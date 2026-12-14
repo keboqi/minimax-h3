@@ -482,9 +482,11 @@ function inspector(app) {
   const speakers = [...new Set(lines.map((item) => item.speakerId))];
   const hasMatchingPreview = app.previewRun && (app.previewLine === null || app.previewLine === undefined || app.previewLine === app.focus);
   const previewSrc = hasMatchingPreview ? api.url("run-audio", {id: app.previewRun}) : "";
-  const originalSrc = api.url("original", {session: app.session.id, line: app.focus, rev: app.session.board.rev});
+  const sourceVer = app.session.source?.version || "";
+  const origVer = sourceVer ? `${sourceVer}:${line.start}:${line.end}` : `${line.start}-${line.end}`;
+  const originalSrc = api.url("original", {session: app.session.id, line: app.focus, v: origVer});
   const isVideo = app.session.source?.kind === "Video";
-  const videoSrc = isVideo ? api.url("source-media", {session: app.session.id}) : "";
+  const videoSrc = isVideo ? api.url("source-media", {session: app.session.id, ...(sourceVer ? {v: sourceVer} : {})}) : "";
   const activeEngine = app.settings.tts_engine || "drama3";
   const showDrama3 = activeEngine !== "breeze_tts2" || !!app.showAllEnhance || !!line.drama3_text;
   const showBreeze = activeEngine === "breeze_tts2" || !!app.showAllEnhance || !!(line.breeze_text || line.breeze_instructions);
