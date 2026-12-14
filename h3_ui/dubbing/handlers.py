@@ -43,6 +43,7 @@ from .share import share_path
 from ..result_views import dub_html, panel_update
 
 LIBRARY_LIMIT = 200
+_UNSET = object()
 _DOWNLOAD_STOPS: dict[str, set[threading.Event]] = {}
 _DOWNLOAD_LOCK = threading.Lock()
 
@@ -129,8 +130,11 @@ def _merged(group: list[dict]) -> dict:
         "translation": _join_text(line["translation"] for line in group),
         "dub": any(line.get("dub", True) for line in group),
     }
-    for key in ("drama3_text", "breeze_text", "breeze_instructions"):
+    for key in ("drama3_text", "breeze_text", "breeze_instructions", "voice"):
         merged.pop(key, None)
+    voices = [line.get("voice") for line in group if isinstance(line.get("voice"), dict)]
+    if voices and all(v == voices[0] for v in voices):
+        merged["voice"] = dict(voices[0])
     if any(line.get("drama3_text") for line in group):
         merged["drama3_text"] = _join_text(line.get("drama3_text") or line["translation"] for line in group)
     if any(line.get("breeze_text") for line in group):
@@ -295,40 +299,62 @@ class DubbingHandlers:
         focus = presenters.board_focus(board)
         return presenters.line_numbers(picks or ([focus] if focus is not None else []))
 
-    def _change_lines(self, session_id, board, change):
-        """Apply ``change(lines)`` to the saved lines under the session lock; returns focus target or None."""
-        session = self._session(session_id)
-        if session is None:
-            return None, None, "Analyze a source first; edits apply to an analyzed session."
-        target_holder = [None]
+    def _mutate_lines(self, session_id, board, change, *, with_session: bool = False):
+        """Apply ``change`` to the saved lines in one disk read under the session lock.
+
+        Returns ``(session, focus, error_status, meta)``.
+        """
+        if not str(session_id or "").strip():
+            return None, None, "Analyze a source first; edits apply to an analyzed session.", {}
+        target_holder: list[Any] = [None]
+        meta: dict[str, Any] = {}
         try:
             def mutate(latest: sessions.Session) -> None:
-                lines = [dict(line) for line in latest.segments]
-                target_holder[0] = change(lines)
+                prev_segments = latest.segments
+                meta["prev_count"] = len(prev_segments)
+                meta["prev_speakers"] = list(dict.fromkeys(s["speaker"] for s in prev_segments))
+                lines = [dict(line) for line in prev_segments]
+                target_holder[0] = change(lines, latest, meta) if with_session else change(lines)
                 pipeline.apply_same_language_rule(latest, lines)
                 latest.segments = lines
+                meta["new_speakers"] = list(dict.fromkeys(s["speaker"] for s in latest.segments))
 
-            session = sessions.modify(session, mutate)
-        except (H3Error, ValueError) as exc:
-            return None, None, f"**Not saved:** {exc}"
+            session = sessions.modify_by_id(self._runtime(), str(session_id), mutate)
+        except H3Error as exc:
+            msg = str(exc)
+            if "Analyze a source first" in msg or "no longer available" in msg:
+                return None, None, "Analyze a source first; edits apply to an analyzed session.", {}
+            return None, None, f"**Not saved:** {exc}", {}
+        except ValueError as exc:
+            return None, None, f"**Not saved:** {exc}", {}
         target = target_holder[0]
         # Saving sorts the lines by time: follow the changed line to its new place.
-        focus = presenters.board_focus(board) if target is None else _find_line(session.segments, target)
+        raw_focus = presenters.board_focus(board) if target is None else _find_line(session.segments, target)
+        count = len(session.segments)
+        if count:
+            focus = min(max(int(raw_focus), 0), count - 1) if isinstance(raw_focus, (int, float)) else 0
+        else:
+            focus = None
+        return session, focus, "", meta
+
+    def _change_lines(self, session_id, board, change, *, with_session: bool = False):
+        """Apply ``change(lines)`` to the saved lines under the session lock; returns focus target or None."""
+        session, focus, status, _meta = self._mutate_lines(session_id, board, change, with_session=with_session)
+        if session is None:
+            return None, None, status
         return session, presenters.board_value(session, board, focus=focus), ""
 
     def save_focused(self, session_id, key, board, start, end, speaker, original, translation, dub,
-                     drama3_text=None, breeze_text=None, breeze_instructions=None):
+                     drama3_text=None, breeze_text=None, breeze_instructions=None, *,
+                     voice=_UNSET, _fast: bool = False):
         """Save the inspector's fields to the line it shows, found by ``key``.
 
         Outputs: board, table rows, inspector heading, fit, status, key.
         """
-        from h3_app.dubbing import enhance as dub_enhance
-
         begin, finish = segment_tools.parse_time(start), segment_tools.parse_time(end)
-        current_session = self._session(session_id)
-        lang_hint = pipeline.dub_language(current_session) if current_session is not None else ""
+        needs_enhance = drama3_text is not None or breeze_text is not None or breeze_instructions is not None
 
-        def change(lines):
+        def change(lines, latest, meta):
             index = _find_line(lines, key)
             if index is None:
                 raise H3Error("That line has changed; click it on the board again.")
@@ -336,15 +362,21 @@ class DubbingHandlers:
                 raise H3Error("Start and end need times such as 01:13.5.")
             if not str(original or "").strip() and not str(translation or "").strip():
                 raise H3Error("A line needs its original text or a translation.")
+            old_speaker = lines[index]["speaker"]
+            new_speaker = segment_tools.speaker_id(speaker)
+            meta["old_index"] = index
+            meta["speaker_changed"] = new_speaker != old_speaker
             new_translation = str(translation or "").strip()
             translation_changed = new_translation != lines[index]["translation"]
             lines[index].update(start=begin, end=max(finish, begin + segment_tools.MIN_SEGMENT_SECONDS),
-                                speaker=segment_tools.speaker_id(speaker), source=str(original or "").strip(),
+                                speaker=new_speaker, source=str(original or "").strip(),
                                 translation=new_translation, dub=bool(dub))
-            if translation_changed and drama3_text is None and breeze_text is None and breeze_instructions is None:
+            if translation_changed and not needs_enhance:
                 for enhanced_key in ("drama3_text", "breeze_text", "breeze_instructions"):
                     lines[index].pop(enhanced_key, None)
-            else:
+            elif needs_enhance:
+                from h3_app.dubbing import enhance as dub_enhance
+
                 if drama3_text is not None:
                     cleaned_d3 = dub_enhance.clean_drama3_text(drama3_text, plain_fallback=new_translation)
                     if cleaned_d3:
@@ -352,6 +384,7 @@ class DubbingHandlers:
                     else:
                         lines[index].pop("drama3_text", None)
                 if breeze_text is not None or breeze_instructions is not None:
+                    lang_hint = pipeline.dub_language(latest)
                     raw_bt = lines[index].get("breeze_text", "") if breeze_text is None else breeze_text
                     raw_bi = (lines[index].get("breeze_instructions", "")
                               if breeze_instructions is None else breeze_instructions)
@@ -364,9 +397,15 @@ class DubbingHandlers:
                         lines[index]["breeze_instructions"] = norm_bi
                     else:
                         lines[index].pop("breeze_instructions", None)
+            if voice is not _UNSET:
+                self._apply_line_voice(lines[index], latest, voice)
             return lines[index]
 
-        session, value, status = self._change_lines(session_id, board, change)
+        if _fast:
+            session, focus, status, meta = self._mutate_lines(session_id, board, change, with_session=True)
+            return session, focus, status, meta
+
+        session, value, status = self._change_lines(session_id, board, change, with_session=True)
         if session is None:
             return gr.skip(), gr.skip(), gr.skip(), gr.skip(), status, gr.skip()
         focus = value["focus"]
@@ -377,33 +416,99 @@ class DubbingHandlers:
         return (value, segment_tools.to_rows(session.segments), presenters.inspector_heading(session, focus),
                 presenters.fit_note(line), "", _line_key(focus, line))
 
-    def _edit_lines(self, session_id, board, change, done: str):
+    def _apply_line_voice(self, segment: dict, latest: sessions.Session, voice: Any) -> None:
+        if not voice:
+            segment.pop("voice", None)
+            return
+        norm_voice = segment_tools.normalize_line_voice(voice)
+        if norm_voice is None:
+            raise H3Error("Choose a valid voice from the Voice Library or upload an audio clip.")
+        if norm_voice["kind"] == "library":
+            from h3_app.audio.speakers import load_speaker
+
+            preset = load_speaker(norm_voice["key"], self._runtime())
+            norm_voice["label"] = (
+                f"{preset.group} / {preset.name}" if preset.group != "Global" else preset.name
+            )
+        elif norm_voice["kind"] == "upload":
+            allowed_root = (latest.root / segment_tools.LINE_VOICE_DIR).resolve()
+            candidate = (latest.root / norm_voice["file"]).resolve()
+            if not candidate.is_relative_to(allowed_root) or not candidate.is_file():
+                raise H3Error("That uploaded voice clip is no longer available; upload it again.")
+        segment["voice"] = norm_voice
+
+    def set_line_voice(self, session_id, key, voice, *, _fast: bool = True):
+        """Set or clear a line's priority voice override without modifying its text or timestamps."""
+        board = {"session": session_id, "focus": key.get("index") if isinstance(key, dict) else None}
+
+        def change(lines, latest, meta):
+            index = _find_line(lines, key)
+            if index is None:
+                raise H3Error("That line has changed; click it on the board again.")
+            meta["old_index"] = index
+            meta["speaker_changed"] = False
+            self._apply_line_voice(lines[index], latest, voice)
+            return lines[index]
+
+        return self._edit_lines(session_id, board, change, "", _fast=_fast, with_session=True)
+
+    def _edit_lines(self, session_id, board, change, done: str, *, _fast: bool = False, with_session: bool = False):
         """Outputs: board, table rows, status. The inspector follows the board's focus afterwards."""
-        session, value, status = self._change_lines(session_id, board, change)
+        if _fast:
+            session, focus, status, meta = self._mutate_lines(session_id, board, change, with_session=with_session)
+            return session, focus, (status or done), meta
+        session, value, status = self._change_lines(session_id, board, change, with_session=with_session)
         if session is None:
             return gr.skip(), gr.skip(), status
         return value, segment_tools.to_rows(session.segments), done
 
-    def toggle_dub(self, session_id, board):
+    def toggle_dub(self, session_id, board, *, _fast: bool = False):
         """A Dub switch on the board; it focuses that line. Outputs: board, table rows, status."""
         changed = board.get("changed") if isinstance(board, dict) else None
         index = changed.get("line") if isinstance(changed, dict) else None
 
-        def change(lines):
+        def change(lines, _latest, meta):
             _require_revision(board, lines)
             if not isinstance(index, int) or not 0 <= index < len(lines):
                 raise H3Error("That line is no longer there.")
+            meta["old_index"] = index
+            meta["speaker_changed"] = False
             lines[index]["dub"] = bool(changed.get("dub"))
             return lines[index]
 
-        return self._edit_lines(session_id, board, change, "")
+        return self._edit_lines(session_id, board, change, "", _fast=_fast, with_session=True)
 
-    def add_line(self, session_id, board):
+    def add_line(self, session_id, board, *, _fast: bool = False, custom: dict | None = None):
         """A new line after the focused one, filling the gap before the next line. Outputs: board, rows, status."""
         focus = presenters.board_focus(board)
 
         def change(lines):
             _require_revision(board, lines)
+            if custom is not None:
+                begin = segment_tools.parse_time(custom.get("start"))
+                finish = segment_tools.parse_time(custom.get("end"))
+                source = str(custom.get("original") or "").strip()
+                translation = str(custom.get("translation") or "").strip()
+                if begin is None or finish is None:
+                    raise H3Error("Start and end need times such as 01:13.5.")
+                if not source and not translation:
+                    raise H3Error("A line needs its original text or a translation.")
+                line = {
+                    "start": round(begin, 3),
+                    "end": round(max(finish, begin + segment_tools.MIN_SEGMENT_SECONDS), 3),
+                    "speaker": segment_tools.speaker_id(custom.get("speaker")),
+                    "source": source,
+                    "translation": translation,
+                    "dub": bool(custom.get("dub", True)),
+                }
+                if custom.get("drama3_text"):
+                    from h3_app.dubbing import enhance as dub_enhance
+
+                    cleaned_d3 = dub_enhance.clean_drama3_text(custom["drama3_text"], plain_fallback=translation)
+                    if cleaned_d3:
+                        line["drama3_text"] = cleaned_d3
+                lines.append(line)
+                return line
             after = lines[focus] if focus is not None and 0 <= focus < len(lines) else None
             start = round(after["end"] + 0.05, 3) if after else 0.0
             later = [line["start"] for line in lines if line["start"] > start]
@@ -413,9 +518,10 @@ class DubbingHandlers:
             lines.append(line)
             return line
 
-        return self._edit_lines(session_id, board, change, "Added a line: type its original text and translation.")
+        done = "" if custom is not None else "Added a line: type its original text and translation."
+        return self._edit_lines(session_id, board, change, done, _fast=_fast)
 
-    def delete_line(self, session_id, board):
+    def delete_line(self, session_id, board, *, _fast: bool = False):
         """Remove the focused line. Outputs: board, table rows, status."""
         focus = presenters.board_focus(board)
 
@@ -428,9 +534,9 @@ class DubbingHandlers:
             lines.pop(focus)
             return None
 
-        return self._edit_lines(session_id, board, change, "Line deleted.")
+        return self._edit_lines(session_id, board, change, "Line deleted.", _fast=_fast)
 
-    def merge_lines(self, session_id, board, picked, *, relabel=False):
+    def merge_lines(self, session_id, board, picked, *, relabel=False, _fast: bool = False):
         """Combine consecutive picked lines into one. Outputs: board, rows, status.
 
         When ``relabel`` is True (manual combine across mislabelled speakers), lines with
@@ -455,9 +561,9 @@ class DubbingHandlers:
             lines[numbers[0]:numbers[-1] + 1] = [merged]
             return merged
 
-        return self._edit_lines(session_id, board, change, f"Combined {len(numbers)} lines into one.")
+        return self._edit_lines(session_id, board, change, f"Combined {len(numbers)} lines into one.", _fast=_fast)
 
-    def merge_groups(self, session_id, board, groups, relabel=False):
+    def merge_groups(self, session_id, board, groups, relabel=False, *, _fast: bool = False):
         """Combine several runs of neighbouring lines at once. Outputs: board, rows, status.
 
         Each group is a list of line numbers next to each other; groups may not overlap. They
@@ -497,10 +603,10 @@ class DubbingHandlers:
 
         count = sum(len(numbers) for numbers in runs)
         return self._edit_lines(session_id, board, change,
-                                f"Combined {count} lines into {len(runs)}." if runs else "")
+                                f"Combined {count} lines into {len(runs)}." if runs else "", _fast=_fast)
 
     def split_line(self, session_id, board, *, translation_split: int | None = None,
-                   original_split: int | None = None):
+                   original_split: int | None = None, _fast: bool = False):
         """Split the focused line into two consecutive lines. Outputs: board, rows, status."""
         focus = presenters.board_focus(board)
 
@@ -549,17 +655,19 @@ class DubbingHandlers:
             first = {
                 "start": line["start"], "end": cut, "speaker": line["speaker"],
                 "source": src_a or line.get("source", ""), "translation": trn_a, "dub": bool(line.get("dub", True)),
+                **({"voice": dict(line["voice"])} if isinstance(line.get("voice"), dict) else {}),
             }
             second = {
                 "start": cut, "end": line["end"], "speaker": line["speaker"],
                 "source": src_b or "…", "translation": trn_b, "dub": bool(line.get("dub", True)),
+                **({"voice": dict(line["voice"])} if isinstance(line.get("voice"), dict) else {}),
             }
             lines[focus:focus + 1] = [first, second]
             return first
 
-        return self._edit_lines(session_id, board, change, "Split line into two.")
+        return self._edit_lines(session_id, board, change, "Split line into two.", _fast=_fast)
 
-    def restore_lines(self, session_id, board, snapshot_lines: list[dict]):
+    def restore_lines(self, session_id, board, snapshot_lines: list[dict], *, _fast: bool = False):
         """Restore a saved line snapshot under revision check for Undo / Redo."""
         if not isinstance(snapshot_lines, list) or not snapshot_lines:
             raise H3Error("Nothing to restore.")
@@ -572,9 +680,9 @@ class DubbingHandlers:
             lines[:] = normalized
             return None
 
-        return self._edit_lines(session_id, board, change, "")
+        return self._edit_lines(session_id, board, change, "", _fast=_fast)
 
-    def save_lines(self, session_id, rows):
+    def save_lines(self, session_id, rows, *, _fast: bool = False):
         """Save the table's rows as the session's lines (runs on every edit).
 
         Outputs: line rows, status. Saving sorts lines by time and drops empty ones; when
@@ -583,27 +691,37 @@ class DubbingHandlers:
         filled in (no times or text yet) stays in the editor until it is complete.
         """
         if not str(session_id or "").strip():
-            return gr.skip(), "Analyze a source first; edits apply to an analyzed session."
+            msg = "Analyze a source first; edits apply to an analyzed session."
+            return (None, msg, [], {}) if _fast else (gr.skip(), msg)
         rows = segment_tools.table_rows(rows)
-        try:
-            current = self._session(session_id)
-            if current is None:
-                return gr.skip(), "Analyze a source first; edits apply to an analyzed session."
-            parsed_pairs: list[tuple[int | None, dict, str | None]] = []
-            for row in rows:
-                seg = segment_tools.row_segment(row)
-                if seg is not None:
-                    orig_num = row[0] if row and isinstance(row[0], int) and not isinstance(row[0], bool) else None
-                    raw_d3 = str(row[7] or "") if isinstance(row, (list, tuple)) and len(row) > 7 else None
-                    parsed_pairs.append((orig_num - 1 if orig_num and orig_num >= 1 else None, seg, raw_d3))
+        parsed_pairs: list[tuple[int | None, dict, str | None]] = []
+        unfinished_rows: list = []
+        finished_rows: list = []
+        has_d3 = False
+        for row in rows:
+            seg = segment_tools.row_segment(row)
+            if seg is not None:
+                finished_rows.append(row)
+                orig_num = row[0] if row and isinstance(row[0], int) and not isinstance(row[0], bool) else None
+                raw_d3 = str(row[7] or "") if isinstance(row, (list, tuple)) and len(row) > 7 else None
+                if raw_d3 is not None:
+                    has_d3 = True
+                parsed_pairs.append((orig_num - 1 if orig_num and orig_num >= 1 else None, seg, raw_d3))
+            elif row and row[0] is None:
+                unfinished_rows.append(row)
 
+        meta: dict[str, Any] = {}
+        try:
             def mutate(latest: sessions.Session) -> None:
-                from h3_app.dubbing import enhance as dub_enhance
+                dub_enhance = None
+                if has_d3:
+                    from h3_app.dubbing import enhance as dub_enhance
 
                 prev_segs = latest.segments
+                meta["prev_speakers"] = list(dict.fromkeys(s["speaker"] for s in prev_segs))
                 existing_by_sig = {
                     (round(float(seg["start"]), 3), seg["speaker"], seg["source"], seg["translation"]): {
-                        k: seg[k] for k in ("drama3_text", "breeze_text", "breeze_instructions") if seg.get(k)
+                        k: seg[k] for k in ("drama3_text", "breeze_text", "breeze_instructions", "voice") if seg.get(k)
                     }
                     for seg in prev_segs
                 }
@@ -615,12 +733,15 @@ class DubbingHandlers:
                     if enh is None and prev_idx is not None and 0 <= prev_idx < len(prev_segs):
                         old = prev_segs[prev_idx]
                         if old.get("translation") == item["translation"]:
-                            enh = {k: old[k] for k in ("drama3_text", "breeze_text", "breeze_instructions") if old.get(k)}
-                        elif raw_d3 == old.get("drama3_text"):
-                            raw_d3 = None
+                            enh = {k: old[k] for k in ("drama3_text", "breeze_text", "breeze_instructions", "voice") if old.get(k)}
+                        else:
+                            if old.get("voice"):
+                                enh = {"voice": old["voice"]}
+                            if raw_d3 == old.get("drama3_text"):
+                                raw_d3 = None
                     if enh:
                         item.update(enh)
-                    if raw_d3 is not None:
+                    if raw_d3 is not None and dub_enhance is not None:
                         cleaned_d3 = dub_enhance.clean_drama3_text(raw_d3, plain_fallback=item["translation"])
                         if cleaned_d3:
                             item["drama3_text"] = cleaned_d3
@@ -629,19 +750,30 @@ class DubbingHandlers:
                     next_lines.append(item)
                 pipeline.apply_same_language_rule(latest, next_lines)
                 latest.segments = next_lines
+                meta["new_speakers"] = list(dict.fromkeys(s["speaker"] for s in latest.segments))
 
-            session = sessions.modify(current, mutate)
-        except (H3Error, ValueError) as exc:
-            return gr.skip(), f"**Not saved:** {exc}"
+            session = sessions.modify_by_id(self._runtime(), str(session_id), mutate)
+        except H3Error as exc:
+            msg = str(exc)
+            err = "Analyze a source first; edits apply to an analyzed session." if ("Analyze a source first" in msg or "no longer available" in msg) else f"**Not saved:** {exc}"
+            return (None, err, [], {}) if _fast else (gr.skip(), err)
+        except ValueError as exc:
+            err = f"**Not saved:** {exc}"
+            return (None, err, [], {}) if _fast else (gr.skip(), err)
+
+        if _fast:
+            note = (f" · {len(unfinished_rows)} unfinished row(s) not saved yet: each needs a start, an end and text"
+                    if unfinished_rows else "")
+            return session, note, unfinished_rows, meta
+
         saved = segment_tools.to_rows(session.segments)
-        finished = [row for row in rows if segment_tools.row_segment(row) is not None]
 
         def layout(table):
             return [(row[0] if row else None, segment_tools.parse_time(row[1]) if len(row) > 1 else None)
                     for row in table]
 
-        redraw = layout(finished) != layout(saved)
-        unfinished = 0 if redraw else len(rows) - len(finished)
+        redraw = layout(finished_rows) != layout(saved)
+        unfinished = 0 if redraw else len(rows) - len(finished_rows)
         note = (f" · {unfinished} unfinished row(s) not saved yet: each needs a start, an end and text"
                 if unfinished else "")
         return (saved if redraw else gr.skip()), self.summary(session) + note

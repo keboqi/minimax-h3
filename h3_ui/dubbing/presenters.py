@@ -75,56 +75,103 @@ def summary_html(session: sessions.Session, long: set[int] | None = None) -> str
     return " · ".join(parts)
 
 
-def board_value(session: sessions.Session, previous=None, *, focus: int | None = None,
-                picked: list[int] | None = None, keep_focus: bool = False, plain_text: bool = False) -> dict:
-    """The line board, with plain text and fit details for the page or escaped text for Gradio.
+def _line_voice_payload(line: dict) -> tuple[dict | None, str]:
+    voice = line.get("voice")
+    if not isinstance(voice, dict):
+        return None, ""
+    kind = voice.get("kind")
+    if kind == "library":
+        label = str(voice.get("label") or "").strip()
+        if not label and voice.get("key"):
+            from h3_app.audio.speakers import split_key
 
-    The focus, picks and filter carry over from ``previous`` while it shows the same session.
-    With ``keep_focus`` the browser keeps whatever line the viewer has focused since
-    ``previous`` was sent, so a save that arrives after a click does not move the focus back.
-    """
+            group, name = split_key(voice["key"])
+            label = f"{group} / {name}" if group != "Global" else str(name)
+        return dict(voice), label or str(voice.get("key") or "")
+    if kind == "upload":
+        label = str(voice.get("name") or "").strip() or str(voice.get("file") or "").rsplit("/", 1)[-1]
+        return dict(voice), label
+    return None, ""
+
+
+def _build_board_and_readiness(
+    session: sessions.Session,
+    previous=None,
+    *,
+    focus: int | None = None,
+    picked: list[int] | None = None,
+    keep_focus: bool = False,
+    plain_text: bool = False,
+) -> tuple[dict, dict]:
+    """Compute the line board and readiness summary in a single pass over ``session.segments``."""
+    from h3_app.drama3.serving.planner import expected_seconds
+    from h3_app.dubbing.text import spoken_estimate_text
+
     lines = session.segments
     previous = previous if isinstance(previous, dict) and previous.get("session") == session.id else {}
     display = str if plain_text else escape
     counts = Counter(s["speaker"] for s in lines)
     index = {speaker: number for number, speaker in enumerate(counts)}
-    long = set(pipeline.long_lines(lines))
     failed = pipeline.take_problems(session)
     rushed = pipeline.timing_problems(session)
-    items = []
     checks = review_checks.translation_checks(session)
     suspect = set(pipeline.translation_issues(lines))
     issues = suspect | set(checks)
+    tempo_hi = pipeline.TEMPO_WARNING[1]
+    long_list: list[int] = []
+    voiced = kept = untranslated = drama3_enhanced = breeze_enhanced = voice_overrides = 0
+    items = []
     for number, line in enumerate(lines):
+        dub = bool(line.get("dub", True))
+        translation = line["translation"]
         flags = []
-        if not line.get("dub", True):
+        speed: float | None = None
+        if not dub:
+            kept += 1
             flags.append("off")
-        elif not line["translation"]:
+        elif not translation:
+            untranslated += 1
             flags.append("empty")
         else:
+            voiced += 1
+            if line.get("drama3_text"):
+                drama3_enhanced += 1
+            if line.get("breeze_text") or line.get("breeze_instructions"):
+                breeze_enhanced += 1
+            if line.get("voice"):
+                voice_overrides += 1
             if number in issues:
                 flags.append("translation")
             if number in failed:
                 flags.append("failed")
             if number in rushed:
                 flags.append("rushed")
-            if number in long:
+            exp = expected_seconds(spoken_estimate_text(line))
+            span = float(line["end"]) - float(line["start"])
+            if exp > span * tempo_hi:
+                long_list.append(number)
                 flags.append("long")
+            if plain_text:
+                speed = round(exp / max(0.05, span), 3)
+        spk = line["speaker"]
+        spk_idx = index[spk]
+        line_voice, voice_label = _line_voice_payload(line)
         item = {
             "s": line["start"], "e": line["end"], "time": f"{clock(line['start'])} – {clock(line['end'])}",
-            "speaker": index[line["speaker"]], "label": display(speaker_label(line["speaker"])),
-            "tone": index[line["speaker"]] % TONES, "source": display(line["source"]),
-            "translation": display(line["translation"]), "dub": bool(line.get("dub", True)), "flags": flags,
+            "speaker": spk_idx, "label": display(speaker_label(spk)),
+            "tone": spk_idx % TONES, "source": display(line["source"]),
+            "translation": display(translation), "dub": dub, "flags": flags,
             "drama3_text": display(line.get("drama3_text", "")),
             "breeze_text": display(line.get("breeze_text", "")),
             "breeze_instructions": display(line.get("breeze_instructions", "")),
+            "voice": line_voice,
+            "voice_label": display(voice_label),
             "problem": display(failed.get(number, "")),
             "check": display(checks.get(number, "")),
             "timing": display(rushed.get(number, "")),
         }
         if plain_text:
-            speed = fit_speed(line)
-            item.update(speakerId=line["speaker"], edited=not pipeline.unchanged(line),
+            item.update(speakerId=spk, edited=not pipeline.unchanged(line),
                         fit_speed=speed, fit=_fit_note(line, speed, suspect=number in suspect))
         items.append(item)
     count = len(items)
@@ -139,10 +186,103 @@ def board_value(session: sessions.Session, previous=None, *, focus: int | None =
                  "count": counts[speaker]} for number, speaker in enumerate(counts)]
     duration = float(session.data.get("duration") or 0.0)
     board = {"session": session.id, "rev": lines_revision(lines), "lines": items, "speakers": speakers,
-            "duration": max([duration] + [line["end"] for line in lines]),
-            "focus": focus, "picked": picked, "filter": previous.get("filter") or "all", "keepFocus": keep_focus}
+             "duration": max([duration] + [line["end"] for line in lines]),
+             "focus": focus, "picked": picked, "filter": previous.get("filter") or "all", "keepFocus": keep_focus}
     if not plain_text:
-        board["summary"] = summary_html(session, long)
+        board["summary"] = summary_html(session, set(long_list))
+    readiness = {
+        "voiced": voiced,
+        "kept": kept,
+        "untranslated": untranslated,
+        "speakers": len(counts),
+        "drama3_enhanced": drama3_enhanced,
+        "breeze_enhanced": breeze_enhanced,
+        "voice_overrides": voice_overrides,
+        "failed": sorted(failed),
+        "rushed": sorted(rushed),
+        "long": long_list,
+        "issues": sorted(issues),
+    }
+    return board, readiness
+
+
+def board_and_readiness(session: sessions.Session, *, plain_text: bool = True) -> tuple[dict, dict]:
+    """The board and readiness payloads computed together in one pass."""
+    return _build_board_and_readiness(session, plain_text=plain_text)
+
+
+def single_line_item(session: sessions.Session, index: int, *, speaker_order: list[str]) -> dict:
+    """Build one plain-text board line item in O(1) without scanning every other line."""
+    from h3_app.drama3.serving.planner import expected_seconds
+    from h3_app.dubbing import text as dub_text, tools_worker
+
+    line = session.segments[index]
+    spk = line["speaker"]
+    spk_idx = speaker_order.index(spk)
+    dub = bool(line.get("dub", True))
+    translation = line["translation"]
+    flags: list[str] = []
+    speed: float | None = None
+    problem = ""
+    check = ""
+    timing = ""
+    suspect = False
+    if not dub:
+        flags.append("off")
+    elif not translation:
+        flags.append("empty")
+    else:
+        suspect = tools_worker.invalid_translation(translation, line["source"])
+        check = review_checks._stored_checks(session).get(review_checks._check_mark(line), "")
+        mark = dub_text._take_mark(line)
+        start_s, _spk_s, tr_s = mark
+        fail_marks = dub_text._stored_marks(session, dub_text.TAKE_PROBLEMS)
+        problem = fail_marks.get(mark) or fail_marks.get((start_s, "", tr_s)) or ""
+        rush_marks = dub_text._stored_marks(session, dub_text.TIMING_PROBLEMS)
+        timing = rush_marks.get(mark) or rush_marks.get((start_s, "", tr_s)) or ""
+        if suspect or check:
+            flags.append("translation")
+        if problem:
+            flags.append("failed")
+        if timing:
+            flags.append("rushed")
+        exp = expected_seconds(dub_text.spoken_estimate_text(line))
+        span = float(line["end"]) - float(line["start"])
+        if exp > span * pipeline.TEMPO_WARNING[1]:
+            flags.append("long")
+        speed = round(exp / max(0.05, span), 3)
+    line_voice, voice_label = _line_voice_payload(line)
+    return {
+        "s": line["start"], "e": line["end"], "time": f"{clock(line['start'])} – {clock(line['end'])}",
+        "speaker": spk_idx, "label": speaker_label(spk),
+        "tone": spk_idx % TONES, "source": line["source"],
+        "translation": translation, "dub": dub, "flags": flags,
+        "drama3_text": line.get("drama3_text", ""),
+        "breeze_text": line.get("breeze_text", ""),
+        "breeze_instructions": line.get("breeze_instructions", ""),
+        "voice": line_voice,
+        "voice_label": voice_label,
+        "problem": problem,
+        "check": check,
+        "timing": timing,
+        "speakerId": spk,
+        "edited": not pipeline.unchanged(line),
+        "fit_speed": speed,
+        "fit": _fit_note(line, speed, suspect=suspect),
+    }
+
+
+def board_value(session: sessions.Session, previous=None, *, focus: int | None = None,
+                picked: list[int] | None = None, keep_focus: bool = False, plain_text: bool = False) -> dict:
+    """The line board, with plain text and fit details for the page or escaped text for Gradio.
+
+    The focus, picks and filter carry over from ``previous`` while it shows the same session.
+    With ``keep_focus`` the browser keeps whatever line the viewer has focused since
+    ``previous`` was sent, so a save that arrives after a click does not move the focus back.
+    """
+    board, _readiness = _build_board_and_readiness(
+        session, previous, focus=focus, picked=picked, keep_focus=keep_focus, plain_text=plain_text,
+    )
     return board
 
 

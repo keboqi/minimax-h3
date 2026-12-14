@@ -21,6 +21,38 @@ SAME_LANGUAGE = "Same as spoken"
 TARGET_LANGUAGES = ("English", "Chinese", "Japanese", "Korean", "Spanish", "French", "German", "Portuguese",
                     "Italian", "Russian", "Arabic", "Indonesian", "Vietnamese", "Thai", "Cantonese")
 MIN_SEGMENT_SECONDS = 0.05
+LINE_VOICE_DIR = "line_voices"
+LINE_VOICE_AUDIO_SUFFIXES = frozenset({".wav", ".flac", ".mp3", ".ogg", ".m4a", ".aac", ".opus", ".webm"})
+_LINE_VOICE_FILE_RE = re.compile(
+    r"^line_voices/[0-9a-f]{12,64}\.(?:wav|flac|mp3|ogg|m4a|aac|opus|webm)$"
+)
+
+
+def normalize_line_voice(value: Any) -> dict | None:
+    """Validate an optional per-line voice override (``library`` preset or session-owned ``upload``)."""
+    if not isinstance(value, dict):
+        return None
+    kind = str(value.get("kind") or "").strip().lower()
+    if kind == "library":
+        key = str(value.get("key") or "").strip()
+        if not key or len(key) > 256:
+            return None
+        out: dict[str, str] = {"kind": "library", "key": key}
+        label = " ".join(str(value.get("label") or "").split()).strip()[:160]
+        if label:
+            out["label"] = label
+        return out
+    if kind == "upload":
+        rel = str(value.get("file") or "").strip().replace("\\", "/")
+        if not _LINE_VOICE_FILE_RE.fullmatch(rel):
+            return None
+        name = " ".join(str(value.get("name") or "").split()).strip()[:160] or rel.rsplit("/", 1)[-1]
+        out = {"kind": "upload", "file": rel, "name": name}
+        transcript = " ".join(str(value.get("transcript") or "").splitlines()).strip()[:1000]
+        if transcript:
+            out["transcript"] = transcript
+        return out
+    return None
 
 
 def matching_updates(lines, updates, identity):
@@ -142,6 +174,9 @@ def normalize(segments: Iterable[dict]) -> list[dict]:
         breeze_instructions = " ".join(str(raw.get("breeze_instructions") or "").split()).strip()
         if breeze_instructions:
             segment["breeze_instructions"] = breeze_instructions
+        voice = normalize_line_voice(raw.get("voice"))
+        if voice is not None:
+            segment["voice"] = voice
         cleaned.append(segment)
     cleaned.sort(key=lambda segment: (segment["start"], segment["end"]))
     return cleaned

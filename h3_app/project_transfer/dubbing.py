@@ -64,6 +64,10 @@ def _export_dubbing(plan_out: _ExportPlan, project_id: str, *, runtime) -> str:
         for entry in (session.data.get("speaker_settings") or {}).values()
         if isinstance(entry, dict) and entry.get("voice")
     ]
+    for seg in session.segments:
+        lv = seg.get("voice")
+        if isinstance(lv, dict) and lv.get("kind") == "library" and lv.get("key"):
+            speaker_keys.append(lv["key"])
     referenced_speakers, speaker_files = _collect_referenced_speakers(speaker_keys, runtime)
     for src, arc in speaker_files:
         plan_out.add_file(src, arc)

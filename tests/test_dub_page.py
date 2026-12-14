@@ -238,6 +238,148 @@ class WorkshopPageTests(PageTests):
         table = self.client.put(f"{API}/lines", json={"session": created.id, "rows": rows}).json()
         self.assertEqual(table["session"]["board"]["lines"][0]["translation"], "Bonjour")
 
+    def test_lite_line_and_board_patches(self):
+        created = self.session([
+            {"start": 1, "end": 2, "speaker": "speaker1", "source": "Hi", "translation": "Salut"},
+            {"start": 3, "end": 4, "speaker": "speaker2", "source": "Bye", "translation": "Au revoir"},
+        ])
+        key = {"index": 0, "start": 1, "speaker": "speaker1", "source": "Hi"}
+        # In-place single-line edit returns a lightweight single-line patch without full session.
+        patched = self.client.patch(f"{API}/line", json={
+            "session": created.id, "key": key, "start": "0:01.0", "end": "0:02.0",
+            "speaker": "speaker1", "original": "Hi", "translation": "Bonjour", "dub": True, "lite": True,
+        }).json()
+        self.assertTrue(patched["lite"])
+        self.assertEqual(patched["patch"], "line")
+        self.assertEqual(patched["index"], 0)
+        self.assertEqual(patched["line"]["translation"], "Bonjour")
+        self.assertNotIn("session", patched)
+
+        # Toggling dub also returns a single-line patch.
+        toggled = self.client.post(f"{API}/line/dub", json={
+            "session": created.id, "rev": patched["rev"], "line": 0, "dub": False, "lite": True,
+        }).json()
+        self.assertEqual(toggled["patch"], "line")
+        self.assertFalse(toggled["line"]["dub"])
+        self.assertIn("off", toggled["line"]["flags"])
+
+        # Reordering across another line returns a board patch with updated focus.
+        moved = self.client.patch(f"{API}/line", json={
+            "session": created.id, "key": key, "start": "0:05.0", "end": "0:06.0",
+            "speaker": "speaker1", "original": "Hi", "translation": "Bonjour", "dub": True, "lite": True,
+        }).json()
+        self.assertEqual(moved["patch"], "board")
+        self.assertEqual(moved["focus"], 1)
+        self.assertEqual(len(moved["board"]["lines"]), 2)
+
+        # Custom table row addition inserts one line via line/add without uploading the whole table.
+        added = self.client.post(f"{API}/line/add", json={
+            "session": created.id, "rev": moved["board"]["rev"], "lite": True,
+            "line": {"start": "0:04.0", "end": "0:04.8", "speaker": "speaker2",
+                     "original": "Wait", "translation": "Attends", "dub": True},
+        }).json()
+        self.assertEqual(added["patch"], "board")
+        self.assertEqual(added["focus"], 1)
+        self.assertEqual(added["board"]["lines"][1]["translation"], "Attends")
+
+    def test_line_voice_override_library_upload_and_priority(self):
+        from h3_app.audio import speakers as voice_library
+
+        speaker_clip = self.root / "speaker_preset.wav"
+        speaker_clip.write_bytes(b"RIFFspeaker")
+        line_clip = self.root / "line_preset.wav"
+        line_clip.write_bytes(b"RIFFlinepreset")
+        speaker_preset = voice_library.save_speaker(
+            "SpeakerVoice", speaker_clip, "Default speaker voice text.", self.runtime,
+        )
+        line_preset = voice_library.save_speaker(
+            "LineLibVoice", line_clip, "Line override voice text.", self.runtime,
+        )
+        created = self.session([
+            {"start": 0.0, "end": 2.0, "speaker": "speaker1", "source": "One", "translation": "Un"},
+            {"start": 2.5, "end": 4.5, "speaker": "speaker1", "source": "Two", "translation": "Deux"},
+            {"start": 5.0, "end": 7.0, "speaker": "speaker1", "source": "Three", "translation": "Trois"},
+        ], pipeline=pipeline.PIPELINE_NEMOTRON)
+        # Set speaker-level voice setting for speaker1.
+        pipeline.set_speaker(self.runtime, created.id, "speaker1", voice=speaker_preset.key, volume=100.0)
+
+        # 1. Assign a Voice Library override to line 0.
+        key0 = {"index": 0, "start": 0.0, "speaker": "speaker1", "source": "One"}
+        res0 = self.client.patch(f"{API}/line", json={
+            "session": created.id, "key": key0, "start": "0:00.0", "end": "0:02.0",
+            "speaker": "speaker1", "original": "One", "translation": "Un", "dub": True,
+            "voice": {"kind": "library", "key": line_preset.key}, "lite": True,
+        }).json()
+        self.assertEqual(res0["patch"], "line")
+        self.assertEqual(res0["line"]["voice"]["kind"], "library")
+        self.assertEqual(res0["line"]["voice_label"], "LineLibVoice")
+        # Audition endpoint serves the library voice clip.
+        sample0 = self.client.get(f"{API}/line-voice", params={"session": created.id, "line": 0})
+        self.assertEqual(sample0.status_code, 200)
+        self.assertEqual(sample0.content, b"RIFFlinepreset")
+
+        # 2. Upload a custom audio clip for line 1.
+        key1 = {"index": 1, "start": 2.5, "speaker": "speaker1", "source": "Two"}
+        bad_upload = self.client.post(
+            f"{API}/line/voice-upload",
+            data={"session": created.id, "key": json.dumps(key1), "lite": "true"},
+            files={"file": ("not_audio.txt", b"hello")},
+        )
+        self.assertEqual(bad_upload.status_code, 400)
+
+        up1 = self.client.post(
+            f"{API}/line/voice-upload",
+            data={"session": created.id, "key": json.dumps(key1), "transcript": "Custom ref words", "lite": "true"},
+            files={"file": ("my_actor.wav", b"RIFFcustomupload")},
+        )
+        self.assertEqual(up1.status_code, 200, up1.text)
+        up1_data = up1.json()
+        self.assertEqual(up1_data["patch"], "line")
+        self.assertEqual(up1_data["line"]["voice"]["kind"], "upload")
+        self.assertEqual(up1_data["line"]["voice"]["name"], "my_actor.wav")
+        self.assertEqual(up1_data["line"]["voice"]["transcript"], "Custom ref words")
+        sample1 = self.client.get(f"{API}/line-voice", params={"session": created.id, "line": 1})
+        self.assertEqual(sample1.status_code, 200)
+        self.assertEqual(sample1.content, b"RIFFcustomupload")
+
+        # Path traversal in upload voice field is rejected.
+        bad_path = self.client.patch(f"{API}/line", json={
+            "session": created.id, "key": key1, "start": "0:02.5", "end": "0:04.5",
+            "speaker": "speaker1", "original": "Two", "translation": "Deux", "dub": True,
+            "voice": {"kind": "upload", "file": "../session.json", "name": "evil.wav"},
+        })
+        self.assertEqual(bad_path.status_code, 400)
+
+        # 3. Verify priority in pipeline._plan across voice modes:
+        # line 0 -> LineLibVoice, line 1 -> uploaded clip, line 2 -> SpeakerVoice.
+        from h3_app.dubbing import voices as dub_voices
+
+        loaded = sessions.load(self.runtime, created.id)
+        for mode in (dub_voices.VOICE_LINE, dub_voices.VOICE_SPEAKER, dub_voices.VOICE_NEAREST):
+            planned = pipeline._plan(loaded, [0, 1, 2], mode, self.runtime)
+            self.assertEqual(planned[0].reference, line_preset.audio)
+            self.assertEqual(planned[0].transcript, "Line override voice text.")
+            self.assertEqual(planned[1].reference.read_bytes(), b"RIFFcustomupload")
+            self.assertEqual(planned[1].transcript, "Custom ref words")
+            self.assertFalse(pipeline._is_session_reference(loaded, planned[1].reference))
+            self.assertEqual(planned[2].reference, speaker_preset.audio)
+            self.assertEqual(planned[2].transcript, "Default speaker voice text.")
+
+        # 4. Readiness reports 2 voice overrides; clearing line 0 reverts it to speaker settings.
+        sess_payload = self.client.get(f"{API}/session", params={"id": created.id}).json()["session"]
+        self.assertEqual(sess_payload["readiness"]["voice_overrides"], 2)
+        self.assertTrue(any(k == line_preset.key for _lbl, k in sess_payload["voices"]))
+
+        cleared = self.client.patch(f"{API}/line", json={
+            "session": created.id, "key": key0, "start": "0:00.0", "end": "0:02.0",
+            "speaker": "speaker1", "original": "One", "translation": "Un", "dub": True,
+            "voice": None, "lite": True,
+        }).json()
+        self.assertIsNone(cleared["line"]["voice"])
+        reloaded = sessions.load(self.runtime, created.id)
+        planned_after = pipeline._plan(reloaded, [0], dub_voices.VOICE_SPEAKER, self.runtime)
+        self.assertEqual(planned_after[0].reference, speaker_preset.audio)
+
     def test_combining_picked_lines(self):
         created = self.session([
             {"start": 1, "end": 2, "speaker": "speaker1", "source": "赫恩篇", "translation": "Horn story"},

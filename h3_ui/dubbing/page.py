@@ -5,6 +5,7 @@ from __future__ import annotations
 from h3_app.llm import gemini as _llm_gemini
 
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 import shutil
 from threading import RLock
@@ -12,7 +13,7 @@ import time
 from typing import Any, Callable
 import uuid
 
-from fastapi import Body, FastAPI, File, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import Response
 
 from h3_app.audio import speakers as voice_library
@@ -223,15 +224,17 @@ def install_dubbing_page(
         return origin(request) + share_path(token) if token else None
 
     def payload(request: Request, session: sessions.Session, *, include_player: bool = True) -> dict:
+        voice_choices = handlers._voice_choices()
         speakers = None
         if pipeline.speaker_settings_available(session):
-            cards = presenters.speakers_value(session, handlers._voice_choices(), plain_text=True)
+            cards = presenters.speakers_value(session, voice_choices, plain_text=True)
             speakers = {"cards": cards["speakers"], "voices": cards["voices"]}
         data = session.data
         source = source_info(session.path("source"))
         if source and data.get("name"):
             # A session keeps its copy as "source.<ext>"; show the name it was analyzed under.
             source["name"] = str(data["name"]) + Path(source["name"]).suffix
+        board, readiness = presenters.board_and_readiness(session, plain_text=True)
         return {"id": session.id, "name": data.get("name") or "", "target_language": data.get("target_language") or "",
                 "source_language": data.get("source_language") or "", "spoken": pipeline.spoken_language(session),
                 "same": pipeline.same_language(session), "rewrite": bool(data.get("rewrite")),
@@ -242,13 +245,16 @@ def install_dubbing_page(
                 ),
                 "voice_modes": [mode for mode in pipeline.VOICE_MODES
                                 if mode != pipeline.VOICE_OVERLAP or pipeline.overlap_references_available(session)],
-                "source": source, "board": lines_payload(session),
-                "speakers": speakers, "readiness": readiness_payload(session),
+                "voices": [[str(label), str(key)] for label, key in voice_choices if key],
+                "source": source, "board": board,
+                "speakers": speakers, "readiness": readiness,
                 "result": result_payload(session, include_player=include_player),
                 "share": share_url(request, session), "label": pipeline.dub_label(session)}
 
-    def session_answer(request: Request, session_id, *, include_player: bool = True, **extra) -> dict:
-        return {"session": payload(request, load(session_id), include_player=include_player), **extra}
+    def session_answer(request: Request, session_id, *, include_player: bool = True,
+                       loaded: sessions.Session | None = None, **extra) -> dict:
+        session = loaded if loaded is not None else load(session_id)
+        return {"session": payload(request, session, include_player=include_player), **extra}
 
     # The page --------------------------------------------------------------
     @app.get(f"{ROUTE}/player.js", include_in_schema=False)
@@ -431,19 +437,143 @@ def install_dubbing_page(
         focus = board.get("focus") if isinstance(board, dict) else None
         return session_answer(request, session_id, include_player=False, focus=focus, status=status)
 
+    def edited_fast(
+        request: Request,
+        session: sessions.Session | None,
+        focus: int | None,
+        status: str,
+        meta: dict,
+        *,
+        lite: bool = False,
+        allow_single: bool = False,
+        extra: dict | None = None,
+    ) -> dict:
+        problem = _error(status)
+        if problem:
+            raise H3Error(problem)
+        if session is None:
+            raise H3Error(status or "Analyze a source first.")
+        tail = extra or {}
+        if not lite:
+            return session_answer(request, session.id, include_player=False, loaded=session,
+                                  focus=focus, status=status, **tail)
+        new_speakers = meta.get("new_speakers") or []
+        prev_speakers = meta.get("prev_speakers") or []
+        speakers_changed = bool(meta.get("speaker_changed")) or new_speakers != prev_speakers
+        if (
+            allow_single
+            and focus is not None
+            and meta.get("old_index") == focus
+            and len(session.segments) == meta.get("prev_count")
+            and not speakers_changed
+        ):
+            item = presenters.single_line_item(session, focus, speaker_order=new_speakers)
+            duration = float(session.data.get("duration") or 0.0)
+            max_end = max([duration] + [line["end"] for line in session.segments])
+            return {
+                "lite": True,
+                "patch": "line",
+                "index": focus,
+                "focus": focus,
+                "rev": presenters.lines_revision(session.segments),
+                "duration": max_end,
+                "line": item,
+                "status": status,
+                **tail,
+            }
+        board, readiness = presenters.board_and_readiness(session, plain_text=True)
+        resp: dict[str, Any] = {
+            "lite": True,
+            "patch": "board",
+            "focus": focus,
+            "board": board,
+            "readiness": readiness,
+            "status": status,
+            **tail,
+        }
+        if speakers_changed and pipeline.speaker_settings_available(session):
+            cards = presenters.speakers_value(session, handlers._voice_choices(), plain_text=True)
+            resp["speakers"] = {"cards": cards["speakers"], "voices": cards["voices"]}
+        return resp
+
     @app.patch(f"{API}/line", include_in_schema=False)
     @guarded
     def save_line(request: Request, body: dict = Body(...)):
         owner_of(request)
         session_id, key = body.get("session"), body.get("key") or {}
         board = {"session": session_id, "focus": key.get("index")}
-        answer = handlers.save_focused(session_id, key, board, body.get("start"), body.get("end"),
-                                       body.get("speaker"), body.get("original"), body.get("translation"),
-                                       bool(body.get("dub", True)),
-                                       drama3_text=body.get("drama3_text"),
-                                       breeze_text=body.get("breeze_text"),
-                                       breeze_instructions=body.get("breeze_instructions"))
-        return edited(request, session_id, answer, status_index=4)
+        extra_kwargs: dict[str, Any] = {}
+        if "voice" in body:
+            extra_kwargs["voice"] = body.get("voice")
+        session, focus, status, meta = handlers.save_focused(
+            session_id, key, board, body.get("start"), body.get("end"),
+            body.get("speaker"), body.get("original"), body.get("translation"),
+            bool(body.get("dub", True)),
+            drama3_text=body.get("drama3_text"),
+            breeze_text=body.get("breeze_text"),
+            breeze_instructions=body.get("breeze_instructions"),
+            _fast=True,
+            **extra_kwargs,
+        )
+        return edited_fast(request, session, focus, status, meta,
+                           lite=bool(body.get("lite")), allow_single=True)
+
+    @app.post(f"{API}/line/voice-upload", include_in_schema=False)
+    @guarded
+    def upload_line_voice(
+        request: Request,
+        file: UploadFile = File(...),
+        session: str = Form(...),
+        key: str = Form(...),
+        transcript: str = Form(""),
+        lite: str = Form("true"),
+    ):
+        owner_of(request)
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in segment_tools.LINE_VOICE_AUDIO_SUFFIXES:
+            raise H3Error("Upload a WAV, FLAC, MP3, OGG, M4A, AAC, Opus or WebM audio clip.")
+        try:
+            parsed_key = json.loads(key)
+        except ValueError as exc:
+            raise H3Error("Invalid line reference.") from exc
+        if not isinstance(parsed_key, dict):
+            raise H3Error("Invalid line reference.")
+        loaded = load(session)
+        voice_dir = loaded.root / segment_tools.LINE_VOICE_DIR
+        voice_dir.mkdir(parents=True, exist_ok=True)
+        filename = f"{uuid.uuid4().hex[:16]}{suffix}"
+        target = voice_dir / filename
+        max_bytes = 50 * 1024 * 1024
+        written = 0
+        try:
+            with target.open("wb") as handle:
+                while True:
+                    chunk = file.file.read(1 << 20)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise H3Error("Voice clip exceeds the 50 MB limit.")
+                    handle.write(chunk)
+            if written == 0:
+                raise H3Error("The uploaded audio clip is empty.")
+            rel = f"{segment_tools.LINE_VOICE_DIR}/{filename}"
+            display_name = Path(file.filename or filename).name
+            voice_spec = {
+                "kind": "upload",
+                "file": rel,
+                "name": display_name,
+                "transcript": str(transcript or "").strip(),
+            }
+            updated, focus, status, meta = handlers.set_line_voice(session, parsed_key, voice_spec, _fast=True)
+            return edited_fast(
+                request, updated, focus, status, meta,
+                lite=str(lite).strip().lower() not in {"", "0", "false", "no"},
+                allow_single=True,
+            )
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
 
     @app.post(f"{API}/line/dub", include_in_schema=False)
     @guarded
@@ -451,7 +581,9 @@ def install_dubbing_page(
         owner_of(request)
         session_id, line = body.get("session"), body.get("line")
         board = {"session": session_id, "rev": body.get("rev"), "focus": line, "changed": {"line": line, "dub": bool(body.get("dub"))}}
-        return edited(request, session_id, handlers.toggle_dub(session_id, board), status_index=2)
+        session, focus, status, meta = handlers.toggle_dub(session_id, board, _fast=True)
+        return edited_fast(request, session, focus, status, meta,
+                           lite=bool(body.get("lite")), allow_single=True)
 
     @app.post(f"{API}/line/add", include_in_schema=False)
     @guarded
@@ -459,7 +591,9 @@ def install_dubbing_page(
         owner_of(request)
         session_id = body.get("session")
         board = {"session": session_id, "rev": body.get("rev"), "focus": body.get("focus")}
-        return edited(request, session_id, handlers.add_line(session_id, board), status_index=2)
+        custom = body.get("line") if isinstance(body.get("line"), dict) else None
+        session, focus, status, meta = handlers.add_line(session_id, board, _fast=True, custom=custom)
+        return edited_fast(request, session, focus, status, meta, lite=bool(body.get("lite")))
 
     @app.post(f"{API}/line/delete", include_in_schema=False)
     @guarded
@@ -467,7 +601,8 @@ def install_dubbing_page(
         owner_of(request)
         session_id = body.get("session")
         board = {"session": session_id, "rev": body.get("rev"), "focus": body.get("focus")}
-        return edited(request, session_id, handlers.delete_line(session_id, board), status_index=2)
+        session, focus, status, meta = handlers.delete_line(session_id, board, _fast=True)
+        return edited_fast(request, session, focus, status, meta, lite=bool(body.get("lite")))
 
     @app.post(f"{API}/line/merge", include_in_schema=False)
     @guarded
@@ -477,9 +612,10 @@ def install_dubbing_page(
         picked = body.get("picked") or []
         board = {"session": session_id, "rev": body.get("rev"), "focus": min(picked) if picked and all(isinstance(n, int) for n in picked)
                  else None}
-        return edited(request, session_id,
-                      handlers.merge_lines(session_id, board, picked, relabel=bool(body.get("relabel", False))),
-                      status_index=2)
+        session, focus, status, meta = handlers.merge_lines(
+            session_id, board, picked, relabel=bool(body.get("relabel", False)), _fast=True,
+        )
+        return edited_fast(request, session, focus, status, meta, lite=bool(body.get("lite")))
 
     @app.post(f"{API}/line/merge-groups", include_in_schema=False)
     @guarded
@@ -488,8 +624,10 @@ def install_dubbing_page(
         session_id = body.get("session")
         groups = body.get("groups") or []
         board = {"session": session_id, "rev": body.get("rev"), "focus": None}
-        answer = handlers.merge_groups(session_id, board, groups, relabel=bool(body.get("relabel")))
-        return edited(request, session_id, answer, status_index=2)
+        session, focus, status, meta = handlers.merge_groups(
+            session_id, board, groups, relabel=bool(body.get("relabel")), _fast=True,
+        )
+        return edited_fast(request, session, focus, status, meta, lite=bool(body.get("lite")))
 
     @app.post(f"{API}/line/split", include_in_schema=False)
     @guarded
@@ -499,12 +637,13 @@ def install_dubbing_page(
         board = {"session": session_id, "rev": body.get("rev"), "focus": body.get("focus")}
         t_split = body.get("translation_split")
         o_split = body.get("original_split")
-        answer = handlers.split_line(
+        session, focus, status, meta = handlers.split_line(
             session_id, board,
             translation_split=t_split if isinstance(t_split, int) and not isinstance(t_split, bool) else None,
             original_split=o_split if isinstance(o_split, int) and not isinstance(o_split, bool) else None,
+            _fast=True,
         )
-        return edited(request, session_id, answer, status_index=2)
+        return edited_fast(request, session, focus, status, meta, lite=bool(body.get("lite")))
 
     @app.post(f"{API}/lines/restore", include_in_schema=False)
     @guarded
@@ -512,8 +651,8 @@ def install_dubbing_page(
         owner_of(request)
         session_id = body.get("session")
         board = {"session": session_id, "rev": body.get("rev"), "focus": body.get("focus")}
-        answer = handlers.restore_lines(session_id, board, body.get("segments") or [])
-        return edited(request, session_id, answer, status_index=2)
+        session, focus, status, meta = handlers.restore_lines(session_id, board, body.get("segments") or [], _fast=True)
+        return edited_fast(request, session, focus, status, meta, lite=bool(body.get("lite")))
 
     @app.post(f"{API}/combine-suggestions", include_in_schema=False)
     @guarded
@@ -569,12 +708,18 @@ def install_dubbing_page(
         owner_of(request)
         session_id = body.get("session")
         rows = body.get("rows") or []
-        _rows, status = handlers.save_lines(session_id, rows)
-        problem = _error(status)
+        session, note, unfinished, meta = handlers.save_lines(session_id, rows, _fast=True)
+        problem = _error(note)
         if problem:
             raise H3Error(problem)
-        unfinished = [row for row in rows if row and row[0] is None and segment_tools.row_segment(row) is None]
-        return session_answer(request, session_id, include_player=False, status=_plain(status), unfinished=unfinished)
+        if session is None:
+            raise H3Error(note or "Analyze a source first.")
+        if body.get("lite"):
+            return edited_fast(request, session, None, _plain(note.lstrip(" ·")), meta,
+                               lite=True, extra={"unfinished": unfinished})
+        status = _plain(handlers.summary(session) + note)
+        return session_answer(request, session_id, include_player=False, loaded=session,
+                              status=status, unfinished=unfinished)
 
     @app.post(f"{API}/speaker", include_in_schema=False)
     @guarded
@@ -639,6 +784,46 @@ def install_dubbing_page(
             version=file_version(resolved),
             unversioned_cache="private, max-age=3600",
         )
+
+    @app.get(f"{API}/line-voice", include_in_schema=False)
+    def line_voice_sample(session: str, line: int, request: Request):
+        with found():
+            owner_of(request)
+            rt = runtime()
+            loaded = load(session)
+            idx = int(line)
+            if not 0 <= idx < len(loaded.segments):
+                raise not_found()
+            voice = loaded.segments[idx].get("voice")
+            if not isinstance(voice, dict):
+                raise not_found()
+            kind = voice.get("kind")
+            if kind == "library":
+                key = str(voice.get("key") or "").strip()
+                if not key:
+                    raise not_found()
+                from h3_app.audio.speakers import load_speaker
+
+                preset = load_speaker(key, rt)
+                return file_response(
+                    str(preset.audio),
+                    request=request,
+                    version=file_version(preset.audio),
+                    unversioned_cache=REVALIDATE_MEDIA_CACHE,
+                )
+            if kind == "upload":
+                rel = str(voice.get("file") or "").strip()
+                allowed_root = (loaded.root / segment_tools.LINE_VOICE_DIR).resolve()
+                target = (loaded.root / rel).resolve() if rel else None
+                if target is None or not target.is_relative_to(allowed_root) or not target.is_file():
+                    raise not_found()
+                return file_response(
+                    str(target),
+                    request=request,
+                    version=file_version(target),
+                    unversioned_cache="private, max-age=3600",
+                )
+            raise not_found()
 
     @app.get(f"{API}/speaker-sample", include_in_schema=False)
     def speaker_sample(session: str, speaker: int, request: Request, voice: str = ""):

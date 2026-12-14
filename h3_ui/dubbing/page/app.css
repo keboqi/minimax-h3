@@ -96,6 +96,9 @@ a { color: var(--accent); }
 .btn-fail { background: var(--flag); border-color: var(--flag); color: var(--surface); }
 .btn-fail:hover:not(:disabled) { background: var(--flag); opacity: .9; }
 .chip { font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); white-space: nowrap; }
+.chip-voice { display: inline-flex; align-items: center; gap: 4px; background: var(--info-bg); color: var(--info); max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.line-voice-box .line-voice-select { min-height: 36px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: 13.5px; min-width: 160px; }
+.line-voice-box .field input { min-height: 36px; font-size: 13.5px; }
 .chip-quiet { background: var(--quiet-bg); color: var(--quiet); }
 .chip-warn { background: var(--warn-bg); color: var(--warn); }
 .chip-fail { background: var(--flag-bg); color: var(--flag); }
@@ -284,6 +287,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .35); }
 .review-video-box video { display: block; width: 100%; max-height: 210px; object-fit: contain; background: var(--screen); }
 .review-video-bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--raised); border-top: 1px solid var(--line-soft); }
 .mobile-meta { display: none; }
+.line-list { contain: layout style; }
 .line-row:not(.head) { content-visibility: auto; contain-intrinsic-size: auto 64px; }
 .session-row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); text-align: left; }
 .session-row:hover { background: var(--raised); }
@@ -351,6 +355,8 @@ dialog::backdrop { background: rgba(0, 0, 0, .35); }
 .flag-ok { background: var(--accent-soft); color: var(--accent); }
 .flag-info { background: var(--info-bg); color: var(--info); }
 /* Lists grow with their lines and the page scrolls; only a table too wide for the screen scrolls sideways. */
+.table-pager { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 8px 16px; background: var(--raised); border-bottom: 1px solid var(--line-soft); }
+.table-pager:last-child { border-bottom: 0; border-top: 1px solid var(--line-soft); }
 .table-wrap { overflow-x: auto; }
 .lines-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .lines-table th { position: sticky; top: var(--chrome-h, 100px); z-index: 5; background: var(--raised); text-align: left; padding: 8px; font-size: 12px; color: var(--muted); }

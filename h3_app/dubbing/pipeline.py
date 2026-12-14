@@ -1359,11 +1359,51 @@ def _reference_clip(session: sessions.Session, segment: dict) -> Path:
     return target
 
 
+def _resolve_line_voice_override(
+    session: sessions.Session,
+    index: int,
+    segment: dict,
+    runtime,
+    saved_refs: dict[str, tuple[Path, str]],
+) -> tuple[Path, str] | None:
+    """Resolve an explicit per-line voice override (takes priority over all speaker settings)."""
+    voice = segment.get("voice")
+    if not isinstance(voice, dict):
+        return None
+    kind = voice.get("kind")
+    if kind == "library":
+        key = str(voice.get("key") or "").strip()
+        if not key:
+            return None
+        if key not in saved_refs:
+            from h3_app.audio.speakers import load_speaker
+
+            try:
+                preset = load_speaker(key, runtime)
+            except H3Error as exc:
+                raise H3Error(f"{exc} Choose another voice for line {index + 1} in Review lines.") from exc
+            saved_refs[key] = (preset.audio, preset.transcript)
+        return saved_refs[key]
+    if kind == "upload":
+        rel = str(voice.get("file") or "").strip()
+        if not rel:
+            return None
+        allowed_root = (session.root / segment_tools.LINE_VOICE_DIR).resolve()
+        candidate = (session.root / rel).resolve()
+        if not candidate.is_relative_to(allowed_root) or not candidate.is_file():
+            raise H3Error(
+                f"The uploaded voice clip for line {index + 1} is no longer available; "
+                "upload it again or clear it in Review lines."
+            )
+        return candidate, str(voice.get("transcript") or "")
+    return None
+
+
 def _plan(session: sessions.Session, indices: list[int], voice_mode: str, runtime=None, *,
           isolated: dict[int, tuple[Path, str]] | None = None,
           clean: set[int] | None = None,
           chosen_voices: dict[str, str] | None = None) -> list[_Line]:
-    """Each line to voice with its reference: a saved voice chosen for its speaker, else a clip of the source."""
+    """Each line to voice with its reference: per-line override first, then speaker preset, else a source clip."""
     from h3_app.audio.speakers import load_speaker
 
     lines = session.segments
@@ -1385,8 +1425,11 @@ def _plan(session: sessions.Session, indices: list[int], voice_mode: str, runtim
         if not segment["translation"]:
             continue
         own_length = segment["end"] - segment["start"]
+        line_override = _resolve_line_voice_override(session, index, segment, runtime, saved_refs)
         voice = chosen_voices.get(segment["speaker"])
-        if voice:
+        if line_override is not None:
+            reference = line_override
+        elif voice:
             if voice not in saved_refs:
                 try:
                     preset = load_speaker(voice, runtime)
@@ -1465,10 +1508,10 @@ def _is_denoised_skipped(ref_path: Path, dst: Path) -> bool:
 
 
 def _is_session_reference(session: sessions.Session, ref_path: Path) -> bool:
-    """True when ``ref_path`` is an extracted clip inside the session (not a saved Voice Library preset)."""
+    """True when ``ref_path`` is an extracted clip inside the session (not a Voice Library preset or uploaded line voice)."""
     try:
-        ref_path.resolve().relative_to(session.root.resolve())
-        return True
+        rel = ref_path.resolve().relative_to(session.root.resolve())
+        return not (rel.parts and rel.parts[0] == segment_tools.LINE_VOICE_DIR)
     except ValueError:
         return False
 
@@ -1556,6 +1599,7 @@ def _prepare_plan(session, indices, voice_mode, *, runtime, free_gpu, hf_token,
     clean = clean_lines(lines, speaker_activity(session))
     candidates = {index: lines[index] for index in indices
                   if index not in clean and lines[index]["source"] and lines[index]["translation"]
+                  and not lines[index].get("voice")
                   and lines[index]["speaker"] not in chosen_voices}
     if not candidates or not overlap.has_overlap_candidates(session, candidates):
         planned = _plan(session, indices, voice_mode, runtime, clean=clean, chosen_voices=chosen_voices)
@@ -1926,7 +1970,7 @@ def _drama3_fallback_retries(
     if has_audio and lines:
         for line in failed:
             sp = line.segment["speaker"]
-            if sp in chosen_voices:
+            if sp in chosen_voices or line.segment.get("voice"):
                 continue
             best = speaker_reference(lines, sp, clean=solo_clean)
             if best is None:

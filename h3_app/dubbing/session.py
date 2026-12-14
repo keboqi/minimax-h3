@@ -78,7 +78,7 @@ class Session:
             target = self.root / MANIFEST
             temporary = target.with_name(f"{MANIFEST}.{uuid.uuid4().hex}.tmp")
             try:
-                temporary.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+                temporary.write_text(json.dumps(self.data, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
                 os.replace(temporary, target)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -172,16 +172,29 @@ def same_source(session: Session) -> list[Session]:
     return found
 
 
-def load(runtime, session_id: str) -> Session:
+def _session_root(runtime, session_id: str) -> Path:
     session_id = str(session_id or "").strip()
     if not re.fullmatch(r"[0-9a-f]{32}", session_id):
         raise H3Error("Analyze a source first.")
-    root = sessions_dir(runtime) / session_id
+    return sessions_dir(runtime) / session_id
+
+
+def load(runtime, session_id: str) -> Session:
+    root = _session_root(runtime, session_id)
     try:
         data = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise H3Error("This dubbing session is no longer available; analyze the source again.") from exc
     return Session(root, data)
+
+
+def modify_by_id(runtime, session_id: str, change: Callable[[Session], None]) -> Session:
+    """Load, mutate, and save a session manifest in one disk read under the lock."""
+    with _LOCK:
+        latest = load(runtime, session_id)
+        change(latest)
+        latest.save()
+        return latest
 
 
 def modify(session: Session, change: Callable[[Session], None]) -> Session:

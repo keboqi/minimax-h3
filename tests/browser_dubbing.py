@@ -325,8 +325,9 @@ class DubbingBrowserTests(PageTests):
         request = route.request
         url = urlsplit(request.url)
         path = url.path + ("?" + url.query if url.query else "")
-        response = self.client.request(request.method, path, content=request.post_data,
-                                       headers={"content-type": "application/json"})
+        content_type = request.headers.get("content-type") or "application/json"
+        response = self.client.request(request.method, path, content=request.post_data_buffer,
+                                       headers={"content-type": content_type})
         route.fulfill(status=response.status_code, content_type=response.headers.get("content-type"),
                       body=response.content)
 
@@ -926,6 +927,51 @@ class DubbingBrowserTests(PageTests):
                 finally:
                     finish_first.set()
                     finish_second.set()
+            browser.close()
+
+    def test_review_line_voice_library_and_upload_override(self):
+        from h3_app.audio import speakers as voice_library
+
+        ref_clip = self.root / "alice.wav"
+        ref_clip.write_bytes(b"RIFFalice")
+        preset = voice_library.save_speaker("Alice", ref_clip, "Hello from Alice.", self.runtime)
+        session = self.session([
+            {"start": 0.0, "end": 2.0, "speaker": "speaker1", "source": "Hello", "translation": "Bonjour"},
+            {"start": 2.5, "end": 4.5, "speaker": "speaker1", "source": "World", "translation": "Monde"},
+        ])
+        upload_clip = self.root / "guest_voice.wav"
+        upload_clip.write_bytes(b"RIFFguest")
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=os.environ.get("H3_BROWSER_CHANNEL"))
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            page.route("http://dubbing.test/**", self.serve)
+            state = {"screen": "review", "sessionId": session.id}
+            page.add_init_script(f"localStorage.setItem('h3-dubbing-page', {json.dumps(json.dumps(state))})")
+            page.goto("http://dubbing.test/dubbing/")
+
+            # Select Voice Library preset for Line 1.
+            select = page.locator('[data-action="line-voice-select"]')
+            select.select_option(preset.key)
+            expect(page.locator('.line-row[data-line-row="0"] .chip-voice')).to_contain_text("Alice")
+
+            # Upload a custom audio clip for Line 1 and add an optional transcript.
+            page.locator('[data-line-voice-file]').set_input_files(str(upload_clip))
+            expect(page.locator('.line-row[data-line-row="0"] .chip-voice')).to_contain_text("guest_voice.wav")
+            tr_input = page.locator('[data-line-voice-transcript]')
+            expect(tr_input).to_be_visible()
+            tr_input.fill("Guest speaking")
+            tr_input.blur()
+            page.wait_for_function("() => document.querySelector('[data-save-indicator]')?.textContent === 'Saved'")
+
+            saved = self.client.get("/dubbing/api/session", params={"id": session.id}).json()["session"]
+            self.assertEqual(saved["board"]["lines"][0]["voice"]["kind"], "upload")
+            self.assertEqual(saved["board"]["lines"][0]["voice"]["name"], "guest_voice.wav")
+            self.assertEqual(saved["board"]["lines"][0]["voice"]["transcript"], "Guest speaking")
+
+            # Reset reverts to speaker settings and removes the chip.
+            page.locator('[data-action="clear-line-voice"]').click()
+            expect(page.locator('.line-row[data-line-row="0"] .chip-voice')).to_have_count(0)
             browser.close()
 
 

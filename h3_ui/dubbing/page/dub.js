@@ -25,7 +25,7 @@ function speakers(app) {
   return `
     <section class="card card-pad stack-14" aria-labelledby="cast-h">
       <div class="card-title"><h2 id="cast-h">Speakers</h2>
-        <span class="muted small">Cloned from the original audio with ${esc(engineName)}. Give a speaker a saved voice instead, audition their voice, or adjust volume. Changes save at once.</span></div>
+        <span class="muted small">Cloned from the original audio with ${esc(engineName)}. Give a speaker a saved voice instead, audition their voice, or adjust volume. Changes save at once.${app.session.readiness?.voice_overrides ? ` ${plural(app.session.readiness.voice_overrides, "line")} with a per-line voice in Review lines override these settings.` : ""}</span></div>
       <div class="speaker-grid">${panel.cards.map((card, index) => `
         <div class="speaker-card">
           <div class="row align-center">
@@ -189,7 +189,7 @@ function readiness(app) {
           <li class="${kind}">${icon("warn", 18)}<span class="grow">${text}</span>
             ${fix ? '<button type="button" class="linkish" data-action="to-review">Fix</button>' : ""}</li>`).join("")}</ul>` : ""}
         <div class="recap small">
-          <span><strong>${esc(s.voice_mode)}</strong> · ${esc(s.preset)} delivery${s.denoise_references ? " · denoised references" : ""}</span>
+          <span><strong>${esc(s.voice_mode)}</strong> · ${esc(s.preset)} delivery${s.denoise_references ? " · denoised references" : ""}${r.voice_overrides ? ` · ${plural(r.voice_overrides, "custom line voice")}` : ""}</span>
           <span>${esc(timing?.label || "")}${timing?.key !== matchKey(app) ? ` · up to ${Number(s.max_speed).toFixed(2)}×` : ""} · mix ${s.speech_volume}% / ${s.background_volume}%</span>
           <span>${s.keep_original ? "Original audio kept as a second track" : "No original track"} · word subtitles ${s.word_timing ? "on" : "off"}${s.fill_empty_with_original ? " · original gaps kept" : ""}</span>
         </div>

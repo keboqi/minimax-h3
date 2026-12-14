@@ -178,7 +178,25 @@ function readiness(app) {
     </section>`;
 }
 
-function timeline(app) {
+function computeOverlaps(lines) {
+  const overlapped = new Uint8Array(lines.length);
+  let maxEnd = -Infinity;
+  let maxIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (maxIdx >= 0 && line.s < maxEnd - 0.02) {
+      overlapped[i] = 1;
+      overlapped[maxIdx] = 1;
+    }
+    if (line.e > maxEnd) {
+      maxEnd = line.e;
+      maxIdx = i;
+    }
+  }
+  return overlapped;
+}
+
+function timelineWindow(app) {
   const board = app.session.board;
   const fullDuration = Math.max(1, board.duration);
   const focused = board.lines[app.focus];
@@ -190,12 +208,48 @@ function timeline(app) {
     winStart = Math.max(0, Math.min(fullDuration - span, center - span / 2));
     winEnd = winStart + span;
   }
-  const winDur = Math.max(0.5, winEnd - winStart);
+  return {winStart, winEnd, winDur: Math.max(0.5, winEnd - winStart), fullDuration, span};
+}
+
+function timeline(app) {
+  const board = app.session.board;
+  const lines = board.lines;
+  const focused = lines[app.focus];
+  const {winStart, winEnd, winDur, fullDuration, span} = timelineWindow(app);
   const ticks = 5;
-  const hasOverlap = (line, idx) => board.lines.some((other, j) => j !== idx && other.s < line.e - 0.02 && other.e > line.s + 0.02);
   const collapsed = !!app.timelineCollapsed;
+  let lanesHtml = "";
+  if (!collapsed) {
+    const overlapped = computeOverlaps(lines);
+    const bySpeaker = new Map(board.speakers.map((s) => [s.k, []]));
+    for (let index = 0; index < lines.length; index++) {
+      const line = lines[index];
+      if (line.e < winStart || line.s > winEnd) continue;
+      const bucket = bySpeaker.get(line.speaker);
+      if (bucket) bucket.push(index);
+    }
+    lanesHtml = board.speakers.map((speaker) => {
+      const indices = bySpeaker.get(speaker.k) || [];
+      const blocks = indices.map((index) => {
+        const line = lines[index];
+        const clampedStart = Math.max(winStart, line.s);
+        const clampedEnd = Math.min(winEnd, line.e);
+        const leftPct = (clampedStart - winStart) / winDur * 100;
+        const widthPct = Math.max(0.35, (clampedEnd - clampedStart) / winDur * 100);
+        const isOver = overlapped[index] === 1;
+        const label = `Line ${index + 1} (${speaker.label}, ${clock(line.s)}–${clock(line.e)})${isOver ? " · overlaps another line" : ""}`;
+        return `<button type="button" class="block ${needsAttention(line) ? "stripe" : ""} ${line.dub ? "" : "faded"} ${isOver ? "overlap" : ""} ${index === app.focus ? "focused" : ""}"
+          style="left:${leftPct}%;width:${widthPct}%;background-color:${TONES[speaker.tone]}"
+          title="${esc(label)}" aria-pressed="${index === app.focus}"
+          data-action="focus" data-line="${index}" aria-label="${esc(label)}"></button>`;
+      }).join("");
+      return `
+          <span class="lane-name"><span class="swatch" style="background:${TONES[speaker.tone]}"></span>${esc(speaker.label)}</span>
+          <div class="lane">${blocks}</div>`;
+    }).join("");
+  }
   return `
-    <section class="card timeline" aria-label="Speaker timeline">
+    <section class="card timeline" aria-label="Speaker timeline" data-win-start="${winStart}" data-win-end="${winEnd}">
       <div class="timeline-head">
         <button type="button" class="timeline-toggle" data-action="toggle-timeline" aria-expanded="${!collapsed}">
           ${icon("chevron", 14)}<span>Speaker timeline</span>
@@ -206,32 +260,26 @@ function timeline(app) {
           ${[[0, "All"], [120, "±60s"], [30, "±15s"]].map(([val, lbl]) => `
             <button type="button" data-action="timeline-zoom" data-span="${val}" aria-pressed="${span === val}">${lbl}</button>`).join("")}
         </div>` : ""}
-        ${focused ? `<span class="mono muted">Line ${app.focus + 1} · ${clock(focused.s)} – ${clock(focused.e)}</span>` : ""}</div>
+        ${focused ? `<span class="mono muted" data-timeline-focus>Line ${app.focus + 1} · ${clock(focused.s)} – ${clock(focused.e)}</span>` : ""}</div>
       ${collapsed ? "" : `<div class="lane-grid">
         <span></span>
         <div class="ticks mono">${Array.from({length: ticks}, (_, i) => `<span>${clock(winStart + winDur * i / (ticks - 1), false)}</span>`).join("")}</div>
-        ${board.speakers.map((speaker) => `
-          <span class="lane-name"><span class="swatch" style="background:${TONES[speaker.tone]}"></span>${esc(speaker.label)}</span>
-          <div class="lane">${board.lines.map((line, index) => {
-            if (line.speaker !== speaker.k || line.e < winStart || line.s > winEnd) return "";
-            const clampedStart = Math.max(winStart, line.s);
-            const clampedEnd = Math.min(winEnd, line.e);
-            const leftPct = (clampedStart - winStart) / winDur * 100;
-            const widthPct = Math.max(0.35, (clampedEnd - clampedStart) / winDur * 100);
-            const overlapped = hasOverlap(line, index);
-            const label = `Line ${index + 1} (${speaker.label}, ${clock(line.s)}–${clock(line.e)})${overlapped ? " · overlaps another line" : ""}`;
-            return `<button type="button" class="block ${needsAttention(line) ? "stripe" : ""} ${line.dub ? "" : "faded"} ${overlapped ? "overlap" : ""} ${index === app.focus ? "focused" : ""}"
-              style="left:${leftPct}%;width:${widthPct}%;background-color:${TONES[speaker.tone]}"
-              title="${esc(label)}" aria-pressed="${index === app.focus}"
-              data-action="focus" data-line="${index}" aria-label="${esc(label)}"></button>`;
-          }).join("")}
-          </div>`).join("")}
+        ${lanesHtml}
         ${focused && focused.s >= winStart && focused.s <= winEnd ? `<span></span><div class="playhead-track" aria-hidden="true"><span class="playhead" style="left:${(focused.s - winStart) / winDur * 100}%"></span></div>` : ""}
       </div>`}
     </section>`;
 }
 
 // The detected group (its position in app.mergeGroups) a line belongs to, or null.
+function buildGroupMap(app) {
+  const map = new Map();
+  const groups = app.mergeGroups || [];
+  for (let g = 0; g < groups.length; g++) {
+    for (const index of groups[g]) map.set(index, g);
+  }
+  return map;
+}
+
 function groupOf(app, index) {
   const found = (app.mergeGroups || []).findIndex((group) => group.includes(index));
   return found < 0 ? null : found;
@@ -292,25 +340,13 @@ function fitCell(line) {
     <span class="mono muted small">${speed.toFixed(1)}×</span></span>`;
 }
 
-function board(app) {
-  const lines = app.session.board.lines;
+function picksBarHtml(app) {
+  const picksCount = app.picks.size;
+  if (!picksCount) return "";
   const same = app.session.same;
-  const picks = [...app.picks];
-  const shown = lines.map((line, index) => [line, index]).filter(([line, index]) => visible(app, line, index));
   return `
-    <section class="card board" aria-label="Lines">
-      <div class="board-head">
-        <div class="seg" role="group" aria-label="Show">${filters(app).map(([key, label]) => `
-          <button type="button" data-action="filter" data-filter="${esc(key)}" aria-pressed="${app.filter === key}">${esc(label)}</button>`).join("")}</div>
-        <span class="spacer"></span>
-        <div class="row align-center">
-          <button type="button" class="btn btn-small" data-action="undo" ${canUndo(app) ? "" : "disabled"} title="Undo line change (Ctrl+Z)">${icon("undo", 14)} Undo</button>
-          <button type="button" class="btn btn-small" data-action="redo" ${canRedo(app) ? "" : "disabled"} title="Redo line change (Ctrl+Shift+Z)">${icon("redo", 14)} Redo</button>
-        </div>
-      </div>
-      ${picks.length ? `
         <div class="picks-bar">
-          <strong>${picks.length} picked</strong>
+          <strong>${picksCount} picked</strong>
           <span class="muted small">Line actions use these; Listen and Preview play the first.</span>
           <span class="spacer"></span>
           ${(() => {
@@ -339,21 +375,20 @@ function board(app) {
           ${app.boot.gpu ? '<button type="button" class="btn btn-small" data-action="take" data-busy="lines">New takes</button>' : ""}
           <button type="button" class="btn btn-small" data-action="copy-lines-prompt">${manualCopyLabel(app)}</button>
           <button type="button" class="btn btn-small" data-action="clear-picks">Clear</button>
-        </div>` : ""}
-      <div class="line-row head">
-        <span><input type="checkbox" data-action="pick-all" aria-label="Pick every shown line" ${shown.length && shown.every(([, i]) => app.picks.has(i)) ? "checked" : ""}></span>
-        <span>#</span><span>Time</span><span>${same ? "What was said → new text" : `Original → ${esc(app.session.target_language || "translation")}`}</span><span>Fit</span><span>Status</span><span>Dub</span>
-      </div>
-      <div class="line-list">${shown.length ? shown.map(([line, index]) => {
-        const flag = flagOf(line, same);
-        const group = groupOf(app, index);
-        return `
-        <div class="line-row ${index === app.focus ? "selected" : ""} ${app.picks.has(index) ? "picked" : ""} ${group !== null ? `combine-group combine-${group % 2}` : ""}">
-          <span><input type="checkbox" data-action="pick" data-line="${index}" ${app.picks.has(index) ? "checked" : ""} aria-label="Pick line ${index + 1}"></span>
+        </div>`;
+}
+
+function renderLineRow(app, line, index, same, group) {
+  const flag = flagOf(line, same);
+  const picked = app.picks.has(index);
+  return `
+        <div class="line-row ${index === app.focus ? "selected" : ""} ${picked ? "picked" : ""} ${group !== null ? `combine-group combine-${group % 2}` : ""}" data-line-row="${index}">
+          <span><input type="checkbox" data-action="pick" data-line="${index}" ${picked ? "checked" : ""} aria-label="Pick line ${index + 1}"></span>
           <span class="mono muted">${index + 1}</span>
           <span class="mono muted small">${clock(line.s)}<br>${(line.e - line.s).toFixed(1)} s</span>
           <button type="button" class="line-text" data-action="focus" data-line="${index}" aria-label="Edit line ${index + 1}">
             <span class="line-meta"><span class="speaker" style="color:${TONES[line.tone]}">${esc(line.label)}</span>
+              ${line.voice ? `<span class="chip chip-voice" title="Line voice override (priority over speaker settings)">${icon("speaker", 11)} ${esc(line.voice_label || line.voice.name || line.voice.key || "Custom voice")}</span>` : ""}
               <span class="mobile-meta mono muted small">#${index + 1} · ${clock(line.s)}${flag ? ` · ${esc(flag[0])}` : ""}</span>
               <span class="muted small ellipsis">${esc(line.source)}</span></span>
             <span class="line-new ${line.translation ? (line.dub ? "" : "muted") : "missing"}">${esc(line.translation || (same ? "No new text" : "Not translated yet"))}</span>
@@ -375,13 +410,64 @@ function board(app) {
           <button type="button" class="switch" role="switch" aria-checked="${line.dub}" aria-label="Dub line ${index + 1}"
             data-action="dub" data-line="${index}"></button>
         </div>`;
-      }).join("") : '<p class="empty muted">No line matches this filter.</p>'}</div>
+}
+
+function board(app) {
+  const lines = app.session.board.lines;
+  const same = app.session.same;
+  const groupMap = buildGroupMap(app);
+  const shown = [];
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    if (visible(app, line, index)) shown.push([line, index]);
+  }
+  return `
+    <section class="card board" aria-label="Lines">
+      <div class="board-head">
+        <div class="seg" role="group" aria-label="Show">${filters(app).map(([key, label]) => `
+          <button type="button" data-action="filter" data-filter="${esc(key)}" aria-pressed="${app.filter === key}">${esc(label)}</button>`).join("")}</div>
+        <span class="spacer"></span>
+        <div class="row align-center">
+          <button type="button" class="btn btn-small" data-action="undo" ${canUndo(app) ? "" : "disabled"} title="Undo line change (Ctrl+Z)">${icon("undo", 14)} Undo</button>
+          <button type="button" class="btn btn-small" data-action="redo" ${canRedo(app) ? "" : "disabled"} title="Redo line change (Ctrl+Shift+Z)">${icon("redo", 14)} Redo</button>
+        </div>
+      </div>
+      ${picksBarHtml(app)}
+      <div class="line-row head">
+        <span><input type="checkbox" data-action="pick-all" aria-label="Pick every shown line" ${shown.length && shown.every(([, i]) => app.picks.has(i)) ? "checked" : ""}></span>
+        <span>#</span><span>Time</span><span>${same ? "What was said → new text" : `Original → ${esc(app.session.target_language || "translation")}`}</span><span>Fit</span><span>Status</span><span>Dub</span>
+      </div>
+      <div class="line-list">${shown.length ? shown.map(([line, index]) => renderLineRow(app, line, index, same, groupMap.has(index) ? groupMap.get(index) : null)).join("") : '<p class="empty muted">No line matches this filter.</p>'}</div>
     </section>`;
+}
+
+const TABLE_PAGE_SIZE = 100;
+
+function tablePager(page, totalPages, startIdx, endIdx, totalLines, focusLine) {
+  if (totalPages <= 1) return "";
+  const focusPage = Math.floor(focusLine / TABLE_PAGE_SIZE);
+  return `
+      <div class="table-pager">
+        <span class="muted small">Showing lines <b>${startIdx + 1}–${endIdx}</b> of ${totalLines}</span>
+        <span class="spacer"></span>
+        ${focusPage !== page ? `<button type="button" class="btn btn-small" data-action="table-page" data-page="${focusPage}">Jump to Line ${focusLine + 1}</button>` : ""}
+        <button type="button" class="btn btn-small" data-action="table-page" data-page="${page - 1}" ${page <= 0 ? "disabled" : ""}>Previous</button>
+        <span class="mono small muted">Page ${page + 1} / ${totalPages}</span>
+        <button type="button" class="btn btn-small" data-action="table-page" data-page="${page + 1}" ${page >= totalPages - 1 ? "disabled" : ""}>Next</button>
+      </div>`;
 }
 
 function table(app) {
   const same = app.session.same;
-  const showDrama3 = app.session.board.lines.some((line) => line.drama3_text);
+  const lines = app.session.board.lines;
+  const showDrama3 = lines.some((line) => line.drama3_text);
+  const totalPages = Math.max(1, Math.ceil(lines.length / TABLE_PAGE_SIZE));
+  const page = Math.min(Math.max(0, Number(app.tablePage) || 0), totalPages - 1);
+  app.tablePage = page;
+  const startIdx = page * TABLE_PAGE_SIZE;
+  const endIdx = Math.min(lines.length, startIdx + TABLE_PAGE_SIZE);
+  const slice = lines.slice(startIdx, endIdx);
+  const pager = tablePager(page, totalPages, startIdx, endIdx, lines.length, app.focus || 0);
   return `
     <section class="card board" aria-label="Every line as a table">
       <div class="card-head"><h2>Edit as a table</h2>
@@ -389,10 +475,13 @@ function table(app) {
         <span class="spacer"></span>
         <button type="button" class="btn btn-small" data-action="table-add">Add row</button>
         <button type="button" class="btn btn-small" data-action="table-close">Back to the board</button></div>
+      ${pager}
       <div class="table-wrap"><table class="lines-table">
         <thead><tr><th>#</th><th>Start</th><th>End</th><th>Speaker</th><th>${same ? "What was said" : "Original"}</th>
           <th>${same ? "New text" : "Translation"}</th>${showDrama3 ? "<th>Drama 3 enhanced</th>" : ""}<th>Dub</th></tr></thead>
-        <tbody>${app.session.board.lines.map((line, index) => `
+        <tbody>${slice.map((line, offset) => {
+          const index = startIdx + offset;
+          return `
           <tr data-row="${index}">
             <td class="mono">${index + 1}</td>
             <td><input class="mono" data-cell="1" value="${esc(editTime(line.s))}" aria-label="Start of line ${index + 1}"></td>
@@ -402,7 +491,8 @@ function table(app) {
             <td><textarea data-cell="5" rows="2" aria-label="New text of line ${index + 1}">${esc(line.translation)}</textarea></td>
             ${showDrama3 ? `<td><textarea data-cell="7" rows="2" placeholder="Uses plain translation when empty" aria-label="Drama 3 enhanced of line ${index + 1}">${esc(line.drama3_text || "")}</textarea></td>` : ""}
             <td><input type="checkbox" data-cell="6" ${line.dub ? "checked" : ""} aria-label="Dub line ${index + 1}"></td>
-          </tr>`).join("")}
+          </tr>`;
+        }).join("")}
           ${(app.newRows || []).map((row, n) => `
           <tr data-new="${n}">
             <td class="mono muted">new</td>
@@ -415,6 +505,7 @@ function table(app) {
             <td><input type="checkbox" data-cell="6" ${row[6] ? "checked" : ""} aria-label="Dub"></td>
           </tr>`).join("")}
         </tbody></table></div>
+      ${pager}
     </section>`;
 }
 
@@ -452,6 +543,48 @@ function manualReplyPlaceholder(app) {
     return '[{"translation": "First line", "drama3_text": "First [warm] line"}]';
   }
   return '["First line", "Second line"]';
+}
+
+function availableLibraryVoices(app) {
+  if (Array.isArray(app.session?.voices)) return app.session.voices;
+  const fromSpeakers = app.session?.speakers?.voices;
+  if (Array.isArray(fromSpeakers)) return fromSpeakers.filter(([, key]) => Boolean(key));
+  return [];
+}
+
+function lineVoiceSection(app, line) {
+  const voice = line.voice && typeof line.voice === "object" ? line.voice : null;
+  const voiceLabel = line.voice_label || voice?.label || voice?.name || voice?.key || "";
+  const voices = availableLibraryVoices(app);
+  const hasVoiceModal = Boolean(app.boot.gpu && window.H3AudioKit?.openVoicePickerModal);
+  const missingLibraryKey = voice?.kind === "library" && voice.key && !voices.some(([, k]) => k === voice.key);
+  return `
+          <div class="sub stack-8 line-voice-box">
+            <div class="row row-wrap align-center">
+              <div class="grow">
+                <strong class="small">Line voice</strong>
+                <span class="muted small"> · priority over speaker settings</span>
+              </div>
+              ${voice ? `<button type="button" class="linkish small" data-action="audition-line-voice" title="Listen to this line's override voice">${icon("speaker", 13)} Sample</button>` : ""}
+              ${voice ? '<button type="button" class="linkish small" data-action="clear-line-voice">Reset</button>' : ""}
+            </div>
+            <div class="row row-wrap align-center">
+              <select class="grow line-voice-select" data-action="line-voice-select" aria-label="Line voice override">
+                <option value="" ${!voice ? "selected" : ""}>Default (follow speaker settings)</option>
+                ${voice?.kind === "upload" ? `<option value="__upload__" selected>Uploaded: ${esc(voiceLabel)}</option>` : ""}
+                ${voices.map(([label, key]) => `<option value="${esc(key)}" ${voice?.kind === "library" && voice.key === key ? "selected" : ""}>${esc(label)}</option>`).join("")}
+                ${missingLibraryKey ? `<option value="${esc(voice.key)}" selected>${esc(voiceLabel)} (saved)</option>` : ""}
+              </select>
+              ${hasVoiceModal ? '<button type="button" class="btn btn-small" data-action="browse-line-voice" title="Pick a voice from the Voice Library">Library…</button>' : ""}
+              <button type="button" class="btn btn-small" data-action="upload-line-voice" title="Upload an audio clip to clone for this line">${icon("upload", 14)} ${voice?.kind === "upload" ? "Replace" : "Upload"}</button>
+              <input type="file" data-line-voice-file accept=".wav,.flac,.mp3,.ogg,.m4a,.aac,.opus,.webm,audio/*" hidden>
+            </div>
+            ${voice?.kind === "upload" ? `
+              <label class="field small-label"><span>Reference transcript <span class="muted">(optional · improves cloning)</span></span>
+                <input data-line-voice-transcript value="${esc(voice.transcript || "")}" placeholder="What is spoken in the uploaded clip…">
+              </label>` : ""}
+            <audio data-line-voice-audio controls preload="none" class="speaker-audio" hidden></audio>
+          </div>`;
 }
 
 // The original slot against the take it needs: a take longer than its slot runs past the mark.
@@ -561,6 +694,7 @@ function inspector(app) {
             <button type="button" class="switch" role="switch" aria-checked="${line.dub}" data-action="dub" data-line="${app.focus}" aria-label="Dub this line"></button>
             <span>Dub this line <span class="muted">· off keeps the original ${same ? "audio" : "voice"}</span></span>
           </label>
+          ${lineVoiceSection(app, line)}
         </div>` : `
         <div class="sub stack-10 enhance-panel">
           <div class="row row-wrap align-center">
@@ -676,7 +810,7 @@ let saveQueue = Promise.resolve();
 let editVersion = 0;
 let dirtyInputEl = null;
 let pointerDownOnScreen = false;
-let deferredSaveRender = false;
+let deferredSavePatch = null;
 let mountedReviewVideo = {src: "", node: null, start: 0, end: 0};
 let lastPickedIndex = null;
 let lastSplitSelection = {field: null, pos: null};
@@ -684,33 +818,51 @@ const undoStack = [];
 const redoStack = [];
 const MAX_HISTORY = 30;
 const savedInspectorLines = new WeakMap();
+const savedTableRows = new WeakMap();
+
+const TABLE_CELL_FIELDS = {
+  1: "start",
+  2: "end",
+  3: "speaker",
+  4: "original",
+  5: "translation",
+  6: "dub",
+  7: "drama3_text",
+};
 
 function snapshotSegments(app) {
   if (!app.session) return null;
-  return {
-    focus: app.focus,
-    segments: app.session.board.lines.map((line) => ({
-      start: line.s,
-      end: line.e,
-      speaker: line.speakerId,
-      source: line.source,
-      translation: line.translation,
-      dub: Boolean(line.dub),
-      ...(line.drama3_text ? {drama3_text: line.drama3_text} : {}),
-      ...(line.breeze_text ? {breeze_text: line.breeze_text} : {}),
-      ...(line.breeze_instructions ? {breeze_instructions: line.breeze_instructions} : {}),
-    })),
-  };
+  const segments = app.session.board.lines.map((line) => ({
+    start: line.s,
+    end: line.e,
+    speaker: line.speakerId,
+    source: line.source,
+    translation: line.translation,
+    dub: Boolean(line.dub),
+    ...(line.drama3_text ? {drama3_text: line.drama3_text} : {}),
+    ...(line.breeze_text ? {breeze_text: line.breeze_text} : {}),
+    ...(line.breeze_instructions ? {breeze_instructions: line.breeze_instructions} : {}),
+    ...(line.voice ? {voice: line.voice} : {}),
+  }));
+  return {focus: app.focus, segments, key: JSON.stringify(segments)};
+}
+
+function syncHistoryButtons() {
+  const undoBtn = document.querySelector('[data-action="undo"]');
+  if (undoBtn) undoBtn.disabled = !canUndo();
+  const redoBtn = document.querySelector('[data-action="redo"]');
+  if (redoBtn) redoBtn.disabled = !canRedo();
 }
 
 function pushUndo(app) {
   const snap = snapshotSegments(app);
   if (!snap) return;
   const last = undoStack.at(-1);
-  if (last && JSON.stringify(last.segments) === JSON.stringify(snap.segments)) return;
+  if (last && last.key === snap.key) return;
   undoStack.push(snap);
   if (undoStack.length > MAX_HISTORY) undoStack.shift();
   redoStack.length = 0;
+  syncHistoryButtons();
 }
 
 const canUndo = () => undoStack.length > 0;
@@ -719,6 +871,208 @@ const canRedo = () => redoStack.length > 0;
 function setSaveIndicator(text) {
   const el = document.querySelector("[data-save-indicator]");
   if (el) el.textContent = text;
+}
+
+function replaceInspector(app, {restoreFocus = false} = {}) {
+  const screen = document.getElementById("screen");
+  const current = screen?.querySelector(".inspector");
+  if (!current) {
+    app.render();
+    return false;
+  }
+  const active = restoreFocus ? document.activeElement : null;
+  const fieldName = active && current.contains(active) ? active.dataset?.lineField : null;
+  const caretStart = fieldName ? active.selectionStart : null;
+  const caretEnd = fieldName ? active.selectionEnd : null;
+  for (const media of current.querySelectorAll("audio, video")) {
+    if (media === mountedReviewVideo.node) continue;
+    try { media.pause(); } catch (_) { /* ignore */ }
+  }
+  current.outerHTML = inspector(app);
+  mountReviewEnhancements(app);
+  const mounted = screen.querySelector(".inspector");
+  if (mounted) app.updateRunViews?.(mounted);
+  if (fieldName) {
+    const field = screen.querySelector(`.inspector [data-line-field="${fieldName}"]`);
+    if (field) {
+      field.focus({preventScroll: true});
+      if (typeof caretStart === "number" && typeof field.setSelectionRange === "function") {
+        try { field.setSelectionRange(caretStart, caretEnd ?? caretStart); } catch (_) { /* ignore */ }
+      }
+    }
+  }
+  return true;
+}
+
+function patchTimelineFocus(app, prevFocus, nextFocus) {
+  const screen = document.getElementById("screen");
+  const tl = screen?.querySelector(".timeline");
+  if (!tl) return;
+  const board = app.session.board;
+  const focused = board.lines[nextFocus];
+  const {winStart, winEnd, winDur, span} = timelineWindow(app);
+  const oldStart = Number(tl.dataset.winStart);
+  const oldEnd = Number(tl.dataset.winEnd);
+  if (!app.timelineCollapsed && span > 0 && (Math.abs(oldStart - winStart) > 0.01 || Math.abs(oldEnd - winEnd) > 0.01)) {
+    tl.outerHTML = timeline(app);
+    return;
+  }
+  const prevBlock = tl.querySelector(`.block[data-line="${prevFocus}"]`);
+  if (prevBlock) {
+    prevBlock.classList.remove("focused");
+    prevBlock.setAttribute("aria-pressed", "false");
+  }
+  const nextBlock = tl.querySelector(`.block[data-line="${nextFocus}"]`);
+  if (nextBlock) {
+    nextBlock.classList.add("focused");
+    nextBlock.setAttribute("aria-pressed", "true");
+  }
+  const headInfo = tl.querySelector("[data-timeline-focus]");
+  if (headInfo && focused) {
+    headInfo.textContent = `Line ${nextFocus + 1} · ${clock(focused.s)} – ${clock(focused.e)}`;
+  }
+  const playhead = tl.querySelector(".playhead");
+  if (playhead && focused && focused.s >= winStart && focused.s <= winEnd) {
+    playhead.style.left = `${(focused.s - winStart) / winDur * 100}%`;
+  }
+}
+
+function patchFocus(app, prevFocus, nextFocus) {
+  const screen = document.getElementById("screen");
+  if (app.screen !== "review" || !screen?.querySelector(".inspector")) {
+    app.render();
+    return;
+  }
+  if (!app.table) {
+    screen.querySelector(`.line-row[data-line-row="${prevFocus}"]`)?.classList.remove("selected");
+    screen.querySelector(`.line-row[data-line-row="${nextFocus}"]`)?.classList.add("selected");
+  }
+  patchTimelineFocus(app, prevFocus, nextFocus);
+  replaceInspector(app, {restoreFocus: false});
+}
+
+function patchTimelineLine(app, index, timeChanged) {
+  const screen = document.getElementById("screen");
+  const tl = screen?.querySelector(".timeline");
+  if (!tl || app.timelineCollapsed) return;
+  const board = app.session.board;
+  const line = board.lines[index];
+  if (!line) return;
+  const {winStart, winEnd, winDur} = timelineWindow(app);
+  const oldStart = Number(tl.dataset.winStart);
+  const oldEnd = Number(tl.dataset.winEnd);
+  if (Math.abs(oldStart - winStart) > 0.01 || Math.abs(oldEnd - winEnd) > 0.01) {
+    tl.outerHTML = timeline(app);
+    return;
+  }
+  const block = tl.querySelector(`.block[data-line="${index}"]`);
+  if (!block) {
+    if (line.e >= winStart && line.s <= winEnd) tl.outerHTML = timeline(app);
+    return;
+  }
+  block.classList.toggle("stripe", needsAttention(line));
+  block.classList.toggle("faded", !line.dub);
+  if (timeChanged) {
+    const clampedStart = Math.max(winStart, line.s);
+    const clampedEnd = Math.min(winEnd, line.e);
+    block.style.left = `${(clampedStart - winStart) / winDur * 100}%`;
+    block.style.width = `${Math.max(0.35, (clampedEnd - clampedStart) / winDur * 100)}%`;
+    const overlapped = computeOverlaps(board.lines);
+    for (const el of tl.querySelectorAll(".block[data-line]")) {
+      const i = Number(el.dataset.line);
+      const isOver = overlapped[i] === 1;
+      if (el.classList.contains("overlap") !== isOver) el.classList.toggle("overlap", isOver);
+    }
+    const isOver = overlapped[index] === 1;
+    const label = `Line ${index + 1} (${line.label}, ${clock(line.s)}–${clock(line.e)})${isOver ? " · overlaps another line" : ""}`;
+    block.title = label;
+    block.setAttribute("aria-label", label);
+    if (index === app.focus) patchTimelineFocus(app, index, index);
+  }
+}
+
+function patchTableRowInPlace(tr, line) {
+  if (!tr || !line) return;
+  const active = document.activeElement;
+  const setVal = (n, val) => {
+    const el = tr.querySelector(`[data-cell="${n}"]`);
+    if (!el || el === active) return;
+    if (el.type === "checkbox") el.checked = Boolean(val);
+    else if (el.value !== val) el.value = val;
+  };
+  setVal(1, editTime(line.s));
+  setVal(2, editTime(line.e));
+  setVal(3, line.speakerId);
+  setVal(4, line.source);
+  setVal(5, line.translation);
+  setVal(6, line.dub);
+  setVal(7, line.drama3_text || "");
+}
+
+function patchSingleLine(app, index, {updateInspector = true, timeChanged = false, picksCleared = false} = {}) {
+  const screen = document.getElementById("screen");
+  if (app.screen !== "review" || picksCleared || !screen?.querySelector(".readiness")) {
+    app.render();
+    return;
+  }
+  app.renderSteps?.();
+  const readinessEl = screen.querySelector(".readiness");
+  if (readinessEl) readinessEl.outerHTML = readiness(app);
+  patchTimelineLine(app, index, timeChanged);
+  const line = app.session.board.lines[index];
+  if (line) {
+    if (app.table) {
+      const tr = screen.querySelector(`.lines-table tr[data-row="${index}"]`);
+      patchTableRowInPlace(tr, line);
+    } else {
+      const shouldShow = visible(app, line, index);
+      const rowEl = screen.querySelector(`.line-row[data-line-row="${index}"]`);
+      if (shouldShow && rowEl) {
+        rowEl.outerHTML = renderLineRow(app, line, index, app.session.same, groupOf(app, index));
+      } else if (shouldShow !== Boolean(rowEl)) {
+        const mainCol = screen.querySelector(".main-col");
+        if (mainCol) mainCol.innerHTML = board(app);
+      }
+    }
+  }
+  syncHistoryButtons();
+  if (updateInspector && index === app.focus) {
+    replaceInspector(app, {restoreFocus: true});
+  } else {
+    app.updateRunViews?.();
+  }
+}
+
+function patchPicks(app, changedIndices) {
+  const screen = document.getElementById("screen");
+  if (app.screen !== "review" || app.table || !screen?.querySelector(".board")) {
+    app.render();
+    return;
+  }
+  for (const idx of changedIndices) {
+    const rowEl = screen.querySelector(`.line-row[data-line-row="${idx}"]`);
+    if (!rowEl) continue;
+    const picked = app.picks.has(idx);
+    rowEl.classList.toggle("picked", picked);
+    const cb = rowEl.querySelector('[data-action="pick"]');
+    if (cb) cb.checked = picked;
+  }
+  const pickAll = screen.querySelector('[data-action="pick-all"]');
+  if (pickAll) {
+    const shown = visibleIndices(app);
+    pickAll.checked = shown.length > 0 && shown.every((i) => app.picks.has(i));
+  }
+  const existingBar = screen.querySelector(".picks-bar");
+  const nextHtml = picksBarHtml(app);
+  if (nextHtml) {
+    if (existingBar) existingBar.outerHTML = nextHtml;
+    else screen.querySelector(".board-head")?.insertAdjacentHTML("afterend", nextHtml);
+  } else if (existingBar) {
+    existingBar.remove();
+  }
+  const readinessEl = screen.querySelector(".readiness");
+  if (readinessEl) readinessEl.outerHTML = readiness(app);
+  app.updateRunViews?.();
 }
 
 function enqueueSave(save) {
@@ -733,14 +1087,35 @@ function enqueueSave(save) {
   return saveQueue;
 }
 
+function cellFieldEdit(el) {
+  const field = TABLE_CELL_FIELDS[el.dataset.cell];
+  if (!field) return null;
+  return {[field]: el.type === "checkbox" ? el.checked : el.value};
+}
+
 function queueDirtyReviewEdit(app) {
   if (dirtyInputEl && dirtyInputEl.isConnected) {
     const el = dirtyInputEl;
     dirtyInputEl = null;
     if (el.dataset.lineField) {
       saveLine(app, {[el.dataset.lineField]: el.value});
+    } else if (el.matches("[data-line-voice-transcript]")) {
+      const box = document.querySelector("[data-inspector]");
+      const idx = box ? Number(box.dataset.inspector) : app.focus;
+      const curVoice = app.session?.board.lines[idx]?.voice;
+      if (curVoice?.kind === "upload") {
+        saveLine(app, {voice: {...curVoice, transcript: el.value.trim()}});
+      }
     } else if (el.matches(".lines-table [data-cell]")) {
-      saveTable(app);
+      const tr = el.closest("tr");
+      if (tr?.dataset.row !== undefined) {
+        const fields = cellFieldEdit(el);
+        if (fields) saveTableRow(app, tr, fields);
+      } else if (tr?.dataset.new !== undefined) {
+        saveNewTableRow(app, tr);
+      } else {
+        saveTable(app);
+      }
     }
   }
 }
@@ -763,9 +1138,14 @@ function applyOptimisticLineFields(line, fields) {
       line.breeze_instructions = "";
     }
   }
+  if ("dub" in fields) line.dub = Boolean(fields.dub);
   if ("drama3_text" in fields) line.drama3_text = String(fields.drama3_text ?? "").trim();
   if ("breeze_text" in fields) line.breeze_text = String(fields.breeze_text ?? "").trim();
   if ("breeze_instructions" in fields) line.breeze_instructions = String(fields.breeze_instructions ?? "").trim();
+  if ("voice" in fields) {
+    line.voice = fields.voice || null;
+    line.voice_label = fields.voice ? (fields.voice.label || fields.voice.name || fields.voice.key || "") : "";
+  }
 }
 
 function saveLine(app, fields) {
@@ -776,6 +1156,7 @@ function saveLine(app, fields) {
   const currentLine = app.session.board.lines[index];
   if (!currentLine) return;
   const initial = {line: {...currentLine}, index};
+  const timeChanged = "start" in fields || "end" in fields;
   pushUndo(app);
   applyOptimisticLineFields(currentLine, fields);
   dirtyInputEl = null;
@@ -789,20 +1170,27 @@ function saveLine(app, fields) {
     const matchedIndex = matches(lines[saved.index]) ? saved.index : lines.findIndex(matches);
     const key = keyOf(line, matchedIndex < 0 ? saved.index : matchedIndex);
     const data = await api.patch("line", {session, key, start: line.s, end: line.e, speaker: line.speakerId,
-      original: line.source, translation: line.translation, dub: line.dub, ...fields});
-    savedInspectorLines.set(box, {index: data.focus, line: data.session.board.lines[data.focus]});
+      original: line.source, translation: line.translation, dub: line.dub, ...fields, lite: true});
+    const updatedLine = data.patch === "line" ? data.line : (data.board || data.session?.board)?.lines?.[data.focus];
+    if (updatedLine) savedInspectorLines.set(box, {index: data.focus, line: updatedLine});
     if (app.sessionId !== session) return;
     // Saving changes one line and can move it across the selected line in time order.
     let focus = app.focus;
     if (focus === key.index) focus = data.focus;
     else if (key.index < focus && focus <= data.focus) focus--;
     else if (data.focus <= focus && focus < key.index) focus++;
-    app.setSession(data.session, {focus});
-    const inspector = document.querySelector("[data-inspector]");
-    if (inspector) inspector.dataset.inspector = String(focus);
+    const applied = app.applyEditResponse(data, {focus, prevLine: line});
+    const inspectorEl = document.querySelector("[data-inspector]");
+    if (inspectorEl) inspectorEl.dataset.inspector = String(focus);
     if (!canRedraw()) return;
     if (pointerDownOnScreen || (dirtyInputEl && dirtyInputEl.isConnected)) {
-      deferredSaveRender = true;
+      deferredSavePatch = applied.patch === "line" && !applied.picksCleared
+        ? {kind: "line", index: applied.index, timeChanged}
+        : {kind: "full"};
+      return;
+    }
+    if (applied.patch === "line") {
+      patchSingleLine(app, applied.index, {updateInspector: true, timeChanged, picksCleared: applied.picksCleared});
       return;
     }
     const next = document.activeElement?.dataset?.lineField;
@@ -816,19 +1204,151 @@ function saveLine(app, fields) {
   });
 }
 
+async function uploadLineVoice(app, file) {
+  const box = document.querySelector("[data-inspector]");
+  if (!box || !file) return;
+  const index = Number(box.dataset.inspector);
+  const session = app.session.id;
+  const currentLine = app.session.board.lines[index];
+  if (!currentLine) return;
+  const initial = {line: {...currentLine}, index};
+  const payloadFile = new File([await file.arrayBuffer()], file.name, {type: file.type || "application/octet-stream"});
+  pushUndo(app);
+  dirtyInputEl = null;
+  enqueueSave(async (canRedraw) => {
+    const saved = savedInspectorLines.get(box) || initial;
+    const {line} = saved;
+    const matches = candidate => candidate && candidate.s === line.s &&
+      candidate.source === line.source && candidate.speakerId === line.speakerId;
+    const lines = app.session.board.lines;
+    const matchedIndex = matches(lines[saved.index]) ? saved.index : lines.findIndex(matches);
+    const key = keyOf(line, matchedIndex < 0 ? saved.index : matchedIndex);
+    const form = new FormData();
+    form.append("file", payloadFile, payloadFile.name);
+    form.append("session", session);
+    form.append("key", JSON.stringify(key));
+    form.append("transcript", "");
+    form.append("lite", "true");
+    const data = await api.post("line/voice-upload", form);
+    const updatedLine = data.patch === "line" ? data.line : (data.board || data.session?.board)?.lines?.[data.focus];
+    if (updatedLine) savedInspectorLines.set(box, {index: data.focus, line: updatedLine});
+    if (app.sessionId !== session) return;
+    const applied = app.applyEditResponse(data, {focus: app.focus, prevLine: line});
+    toast(`Line ${data.focus + 1} now uses uploaded voice "${file.name}".`);
+    if (!canRedraw()) return;
+    if (applied.patch === "line") {
+      patchSingleLine(app, applied.index, {updateInspector: true, picksCleared: applied.picksCleared});
+    } else {
+      app.render();
+    }
+  });
+}
+
+function saveTableRow(app, tr, fields) {
+  const index = Number(tr.dataset.row);
+  const session = app.session.id;
+  const currentLine = app.session.board.lines[index];
+  if (!currentLine) return;
+  const initial = {line: {...currentLine}, index};
+  const timeChanged = "start" in fields || "end" in fields;
+  pushUndo(app);
+  applyOptimisticLineFields(currentLine, fields);
+  dirtyInputEl = null;
+  enqueueSave(async (canRedraw) => {
+    const saved = savedTableRows.get(tr) || initial;
+    const {line} = saved;
+    const matches = candidate => candidate && candidate.s === line.s &&
+      candidate.source === line.source && candidate.speakerId === line.speakerId;
+    const lines = app.session.board.lines;
+    const matchedIndex = matches(lines[saved.index]) ? saved.index : lines.findIndex(matches);
+    const key = keyOf(line, matchedIndex < 0 ? saved.index : matchedIndex);
+    const data = await api.patch("line", {session, key, start: line.s, end: line.e, speaker: line.speakerId,
+      original: line.source, translation: line.translation, dub: line.dub, ...fields, lite: true});
+    const updatedLine = data.patch === "line" ? data.line : (data.board || data.session?.board)?.lines?.[data.focus];
+    if (updatedLine) savedTableRows.set(tr, {index: data.focus, line: updatedLine});
+    if (app.sessionId !== session) return;
+    let focus = app.focus;
+    if (focus === key.index) focus = data.focus;
+    else if (key.index < focus && focus <= data.focus) focus--;
+    else if (data.focus <= focus && focus < key.index) focus++;
+    const applied = app.applyEditResponse(data, {focus, prevLine: line});
+    if (!canRedraw()) return;
+    if (applied.patch === "line") {
+      patchSingleLine(app, applied.index, {updateInspector: true, timeChanged, picksCleared: applied.picksCleared});
+      return;
+    }
+    const next = document.activeElement?.closest(".lines-table [data-cell]");
+    const row = next?.closest("tr")?.dataset;
+    app.tablePage = Math.floor((data.focus ?? app.focus) / TABLE_PAGE_SIZE);
+    app.render();
+    if (next && row) {
+      const selector = row.row !== undefined ? `[data-row="${row.row}"]` : `[data-new="${row.new}"]`;
+      document.querySelector(`.lines-table tr${selector} [data-cell="${next.dataset.cell}"]`)?.focus();
+    }
+  });
+}
+
+function saveNewTableRow(app, tr) {
+  const n = Number(tr.dataset.new);
+  if (!app.newRows || !app.newRows[n]) return;
+  const cell = (k) => tr.querySelector(`[data-cell="${k}"]`);
+  const start = cell(1)?.value ?? "";
+  const end = cell(2)?.value ?? "";
+  const speaker = cell(3)?.value ?? "";
+  const original = cell(4)?.value ?? "";
+  const translation = cell(5)?.value ?? "";
+  const dub = Boolean(cell(6)?.checked);
+  const drama3Cell = cell(7);
+  const drama3Text = drama3Cell ? drama3Cell.value : "";
+  const updated = [null, start, end, speaker, original, translation, dub];
+  if (drama3Cell) updated.push(drama3Text);
+  app.newRows[n] = updated;
+  dirtyInputEl = null;
+  if (!start.trim() || !end.trim() || (!original.trim() && !translation.trim())) {
+    setSaveIndicator("");
+    return;
+  }
+  const session = app.session.id;
+  pushUndo(app);
+  enqueueSave(async (canRedraw) => {
+    const data = await api.post("line/add", {
+      session,
+      rev: app.session.board.rev,
+      lite: true,
+      line: {
+        start, end, speaker, original, translation, dub,
+        ...(drama3Text.trim() ? {drama3_text: drama3Text} : {}),
+      },
+    });
+    if (app.sessionId !== session) return;
+    app.newRows.splice(n, 1);
+    app.applyEditResponse(data, {focus: data.focus});
+    app.tablePage = Math.floor((data.focus ?? app.focus) / TABLE_PAGE_SIZE);
+    if (!canRedraw()) return;
+    app.render();
+  });
+}
+
 // Returns whether the edit was saved; a refusal is reported and leaves the page as it was.
 async function edit(app, path, body, {recordUndo = true} = {}) {
   await flushPendingReviewEdits(app);
   if (recordUndo) pushUndo(app);
   try {
     // The revision names the lines these positions were drawn from; the server refuses stale ones.
-    const data = await api.post(path, {session: app.session.id, rev: app.session.board.rev, ...body});
-    app.setSession(data.session, {focus: data.focus});
+    const data = await api.post(path, {session: app.session.id, rev: app.session.board.rev, lite: true, ...body});
+    const applied = app.applyEditResponse(data, {focus: data.focus});
     if (data.status) toast(data.status.replace(/\*\*/g, ""));
-    app.render();
+    if (applied.patch === "line") {
+      patchSingleLine(app, applied.index, {updateInspector: true, picksCleared: applied.picksCleared});
+    } else {
+      app.render();
+    }
     return true;
   } catch (error) {
-    if (recordUndo) undoStack.pop();
+    if (recordUndo) {
+      undoStack.pop();
+      syncHistoryButtons();
+    }
     toast(error.message, {error: true});
     // Show the lines as saved now, so a refused action can be retried on what is really there.
     await app.refresh();
@@ -848,15 +1368,18 @@ async function applyHistoryStep(app, fromStack, toStack, label) {
 }
 
 function visibleIndices(app) {
-  return app.session.board.lines
-    .map((line, i) => [line, i])
-    .filter(([line, i]) => visible(app, line, i))
-    .map(([, i]) => i);
+  const lines = app.session.board.lines;
+  const indices = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (visible(app, lines[i], i)) indices.push(i);
+  }
+  return indices;
 }
 
 function stepVisibleFocus(app, delta) {
   const shown = visibleIndices(app);
   if (!shown.length) return;
+  const prevFocus = app.focus;
   const pos = shown.indexOf(app.focus);
   if (pos >= 0) {
     app.focus = shown[Math.min(Math.max(0, pos + delta), shown.length - 1)];
@@ -864,8 +1387,16 @@ function stepVisibleFocus(app, delta) {
     const next = delta > 0 ? shown.find((i) => i > app.focus) : [...shown].reverse().find((i) => i < app.focus);
     app.focus = next ?? (delta > 0 ? shown[0] : shown[shown.length - 1]);
   }
-  app.render();
-  document.querySelector(".line-row.selected")?.scrollIntoView({block: "nearest"});
+  if (app.table) {
+    const targetPage = Math.floor(app.focus / TABLE_PAGE_SIZE);
+    if (targetPage !== (app.tablePage || 0)) {
+      app.tablePage = targetPage;
+      const mainCol = document.querySelector("#screen .main-col");
+      if (mainCol) mainCol.innerHTML = table(app);
+    }
+  }
+  patchFocus(app, prevFocus, app.focus);
+  document.querySelector(app.table ? `.lines-table tr[data-row="${app.focus}"]` : ".line-row.selected")?.scrollIntoView({block: "nearest"});
 }
 
 function lineNumbers(app) {
@@ -958,9 +1489,9 @@ function saveTable(app) {
   pushUndo(app);
   dirtyInputEl = null;
   enqueueSave(async (canRedraw) => {
-    const data = await api.put("lines", {session, rows});
+    const data = await api.put("lines", {session, rows, lite: true});
     if (app.sessionId !== session) return;
-    app.setSession(data.session);
+    app.applyEditResponse(data);
     app.newRows = data.unfinished;
     if (data.status) toast(data.status.replace(/\*\*/g, ""));
     if (!canRedraw()) return;
@@ -1058,6 +1589,11 @@ function mountReviewEnhancements(app) {
 }
 
 export function bindReview(app) {
+  window.H3AudioKit?.onLibraryChanged?.(async () => {
+    if (app.sessionId && app.screen === "review") {
+      try { await app.refresh({includePlayer: false}); } catch (_) { /* ignore */ }
+    }
+  });
   app.flushEdits = () => flushPendingReviewEdits(app);
   app.hasPendingInput = () => Boolean(dirtyInputEl && dirtyInputEl.isConnected);
   app.afterReview = mountReviewEnhancements;
@@ -1065,6 +1601,8 @@ export function bindReview(app) {
     undoStack.length = 0;
     redoStack.length = 0;
     dirtyInputEl = null;
+    deferredSavePatch = null;
+    app.tablePage = 0;
     lastPickedIndex = null;
     if (mountedReviewVideo.node) {
       try { mountedReviewVideo.node.pause(); } catch (_) { /* ignore */ }
@@ -1078,11 +1616,16 @@ export function bindReview(app) {
   const releasePointer = () => {
     if (!pointerDownOnScreen) return;
     pointerDownOnScreen = false;
-    if (deferredSaveRender && app.screen === "review" && !(dirtyInputEl && dirtyInputEl.isConnected)) {
-      deferredSaveRender = false;
+    if (deferredSavePatch && app.screen === "review" && !(dirtyInputEl && dirtyInputEl.isConnected)) {
+      const patch = deferredSavePatch;
+      deferredSavePatch = null;
       setTimeout(() => {
         if (app.screen === "review" && !pointerDownOnScreen && !(dirtyInputEl && dirtyInputEl.isConnected)) {
-          app.render();
+          if (patch.kind === "line") {
+            patchSingleLine(app, patch.index, {updateInspector: true, timeChanged: patch.timeChanged});
+          } else {
+            app.render();
+          }
         }
       }, 0);
     }
@@ -1122,29 +1665,50 @@ export function bindReview(app) {
     const index = Number(target.dataset.line);
     if (action === "focus") {
       queueDirtyReviewEdit(app);
-      deferredSaveRender = false;
+      deferredSavePatch = null;
+      const prevFocus = app.focus;
       app.focus = index;
       const fromTimeline = target.classList.contains("block");
-      if (fromTimeline && !visible(app, app.session.board.lines[index], index)) app.filter = "all";
-      app.render();
+      let filterReset = false;
+      if (fromTimeline && !app.table && !visible(app, app.session.board.lines[index], index)) {
+        app.filter = "all";
+        filterReset = true;
+      }
+      if (filterReset) {
+        app.render();
+      } else {
+        if (app.table) {
+          const targetPage = Math.floor(index / TABLE_PAGE_SIZE);
+          if (targetPage !== (app.tablePage || 0)) {
+            app.tablePage = targetPage;
+            const mainCol = screen.querySelector(".main-col");
+            if (mainCol) mainCol.innerHTML = table(app);
+          }
+        }
+        patchFocus(app, prevFocus, index);
+      }
       if (fromTimeline) {
         const row = screen.querySelector(app.table ? `.lines-table tr[data-row="${index}"]` : ".line-row.selected");
         row?.scrollIntoView({block: "center", inline: "nearest"});
       }
     } else if (action === "timeline-zoom") {
       app.timelineSpan = Number(target.dataset.span) || 0;
-      app.render();
+      const tl = screen.querySelector(".timeline");
+      if (tl) tl.outerHTML = timeline(app);
+      else app.render();
     } else if (action === "toggle-timeline") {
       app.timelineCollapsed = !app.timelineCollapsed;
-      app.render();
+      const tl = screen.querySelector(".timeline");
+      if (tl) tl.outerHTML = timeline(app);
+      else app.render();
     } else if (action === "inspector-tab") {
       queueDirtyReviewEdit(app);
-      deferredSaveRender = false;
+      deferredSavePatch = null;
       app.inspectorTab = target.dataset.tab === "enhance" ? "enhance" : "edit";
-      app.render();
+      replaceInspector(app, {restoreFocus: false});
     } else if (action === "toggle-video") {
       app.videoOpen = !app.videoOpen;
-      app.render();
+      replaceInspector(app, {restoreFocus: false});
     } else if (action === "play-video-span") {
       const vid = screen.querySelector("[data-review-video]");
       if (vid) {
@@ -1158,12 +1722,13 @@ export function bindReview(app) {
       app.settingsChanged?.({immediate: true});
     } else if (action === "toggle-all-enhance") {
       app.showAllEnhance = !app.showAllEnhance;
-      app.render();
+      replaceInspector(app, {restoreFocus: false});
     } else if (action === "undo") {
       await applyHistoryStep(app, undoStack, redoStack, "Undid line change.");
     } else if (action === "redo") {
       await applyHistoryStep(app, redoStack, undoStack, "Redid line change.");
     } else if (action === "pick") {
+      const changed = [];
       if (event.shiftKey && lastPickedIndex !== null && lastPickedIndex !== index) {
         const shown = visibleIndices(app);
         const a = shown.indexOf(lastPickedIndex);
@@ -1172,24 +1737,30 @@ export function bindReview(app) {
           const [lo, hi] = a < b ? [a, b] : [b, a];
           for (let k = lo; k <= hi; k++) {
             if (target.checked) app.picks.add(shown[k]); else app.picks.delete(shown[k]);
+            changed.push(shown[k]);
           }
         } else {
           if (target.checked) app.picks.add(index); else app.picks.delete(index);
+          changed.push(index);
         }
       } else {
         if (target.checked) app.picks.add(index); else app.picks.delete(index);
+        changed.push(index);
       }
       lastPickedIndex = index;
-      app.render();
+      patchPicks(app, changed);
     } else if (action === "pick-all") {
-      const shown = app.session.board.lines.map((line, i) => [line, i]).filter(([line, i]) => visible(app, line, i)).map(([, i]) => i);
+      const shown = visibleIndices(app);
       if (target.checked) shown.forEach((i) => app.picks.add(i)); else shown.forEach((i) => app.picks.delete(i));
-      app.render();
+      patchPicks(app, shown);
     } else if (action === "clear-picks") {
+      const prevPicks = [...app.picks];
+      const hadCombine = app.mergeGroups.length > 0 || app.filter === "combine";
       app.picks.clear();
       app.mergeGroups = [];
       if (app.filter === "combine") app.filter = "all";
-      app.render();
+      if (hadCombine) app.render();
+      else patchPicks(app, prevPicks);
     } else if (action === "combine-context") {
       app.settings.combine_context = target.checked;
       app.saveSettings();
@@ -1243,14 +1814,15 @@ export function bindReview(app) {
       edit(app, "line/dub", {line: index, dub: target.getAttribute("aria-checked") !== "true"});
     } else if (action === "step") {
       queueDirtyReviewEdit(app);
-      deferredSaveRender = false;
+      deferredSavePatch = null;
       stepVisibleFocus(app, Number(target.dataset.step));
     } else if (action === "revert") {
       saveLine(app, {translation: app.session.board.lines[app.focus].source});
     } else if (action === "listen") {
+      const prevFocus = app.focus;
       app.originalLine = lineNumbers(app)[0];
       app.focus = app.originalLine;
-      app.render();
+      if (prevFocus !== app.focus) patchFocus(app, prevFocus, app.focus);
       document.querySelector('[data-player="original"]')?.play().catch(() => {});
     } else if (action === "preview" || action === "take") {
       const s = app.settings;
@@ -1339,26 +1911,120 @@ export function bindReview(app) {
     } else if (action === "table-open") {
       await flushPendingReviewEdits(app);
       app.table = true;
-      app.render();
+      app.tablePage = Math.floor((app.focus || 0) / TABLE_PAGE_SIZE);
+      const mainCol = screen.querySelector(".main-col");
+      const readinessEl = screen.querySelector(".readiness");
+      if (mainCol && readinessEl) {
+        readinessEl.outerHTML = readiness(app);
+        mainCol.innerHTML = table(app);
+      } else {
+        app.render();
+      }
     } else if (action === "table-close") {
       const hasTypedNew = (app.newRows || []).some((row) => row && (row[1] || row[2] || row[4] || row[5]));
       if (hasTypedNew && !window.confirm("Discard unfinished new table rows?")) return;
       await flushPendingReviewEdits(app);
       app.table = false;
       app.newRows = [];
-      app.render();
+      const mainCol = screen.querySelector(".main-col");
+      const readinessEl = screen.querySelector(".readiness");
+      if (mainCol && readinessEl) {
+        readinessEl.outerHTML = readiness(app);
+        mainCol.innerHTML = board(app);
+      } else {
+        app.render();
+      }
+    } else if (action === "table-page") {
+      await flushPendingReviewEdits(app);
+      app.tablePage = Math.max(0, Number(target.dataset.page) || 0);
+      const mainCol = screen.querySelector(".main-col");
+      if (mainCol) mainCol.innerHTML = table(app);
+      else app.render();
     } else if (action === "table-add") {
       app.newRows = [...(app.newRows || []), [null, "", "", app.session.board.lines.at(-1)?.speakerId || "speaker1", "", "", true]];
-      app.render();
+      const mainCol = screen.querySelector(".main-col");
+      if (mainCol) mainCol.innerHTML = table(app);
+      else app.render();
+      const addedRow = screen.querySelector(`.lines-table tr[data-new="${app.newRows.length - 1}"] [data-cell="1"]`);
+      addedRow?.scrollIntoView({block: "nearest"});
+      addedRow?.focus();
+    } else if (action === "browse-line-voice") {
+      window.H3AudioKit?.openVoicePickerModal?.({
+        callerLabel: "Dubbing line",
+        onSelect: (voice) => {
+          if (!voice?.key) return;
+          const label = voice.group && voice.group !== "Global" ? `${voice.group} / ${voice.name}` : (voice.name || voice.key);
+          if (Array.isArray(app.session?.voices) && !app.session.voices.some(([, k]) => k === voice.key)) {
+            app.session.voices = [...app.session.voices, [label, voice.key]];
+          }
+          saveLine(app, {voice: {kind: "library", key: voice.key, label}});
+        },
+        onDesignNew: () => window.H3PageCommon?.openStudio?.("audio"),
+      });
+    } else if (action === "upload-line-voice") {
+      screen.querySelector(".inspector [data-line-voice-file]")?.click();
+    } else if (action === "clear-line-voice") {
+      saveLine(app, {voice: null});
+    } else if (action === "audition-line-voice") {
+      const audioEl = screen.querySelector(".inspector [data-line-voice-audio]");
+      const line = app.session.board.lines[app.focus];
+      if (audioEl && line?.voice) {
+        const ver = line.voice.kind === "upload" ? line.voice.file : line.voice.key;
+        const nextSrc = api.url("line-voice", {session: app.session.id, line: app.focus, v: ver || "1"});
+        audioEl.hidden = false;
+        if (audioEl.dataset.src !== nextSrc) {
+          audioEl.src = nextSrc;
+          audioEl.dataset.src = nextSrc;
+        }
+        audioEl.currentTime = 0;
+        audioEl.play().catch(() => {});
+      }
     } else if (action === "to-dub") {
       app.go("dub");
     }
   });
   screen.addEventListener("change", (event) => {
     if (app.screen !== "review" || !app.session) return;
+    if (event.target.matches("[data-line-voice-file]")) {
+      const file = event.target.files?.[0];
+      if (file) {
+        uploadLineVoice(app, file).finally(() => { event.target.value = ""; });
+      }
+      return;
+    }
+    if (event.target.matches('[data-action="line-voice-select"]')) {
+      const val = event.target.value;
+      if (!val) {
+        saveLine(app, {voice: null});
+      } else if (val !== "__upload__") {
+        const label = event.target.selectedOptions?.[0]?.textContent || val;
+        saveLine(app, {voice: {kind: "library", key: val, label}});
+      }
+      return;
+    }
+    if (event.target.matches("[data-line-voice-transcript]")) {
+      const box = document.querySelector("[data-inspector]");
+      const idx = box ? Number(box.dataset.inspector) : app.focus;
+      const curVoice = app.session.board.lines[idx]?.voice;
+      if (curVoice?.kind === "upload") {
+        saveLine(app, {voice: {...curVoice, transcript: event.target.value.trim()}});
+      }
+      return;
+    }
     const field = event.target.dataset.lineField;
-    if (field) saveLine(app, {[field]: event.target.value});
-    else if (event.target.matches(".lines-table [data-cell]")) saveTable(app);
+    if (field) {
+      saveLine(app, {[field]: event.target.value});
+    } else if (event.target.matches(".lines-table [data-cell]")) {
+      const tr = event.target.closest("tr");
+      if (tr?.dataset.row !== undefined) {
+        const fields = cellFieldEdit(event.target);
+        if (fields) saveTableRow(app, tr, fields);
+      } else if (tr?.dataset.new !== undefined) {
+        saveNewTableRow(app, tr);
+      } else {
+        saveTable(app);
+      }
+    }
   });
   screen.addEventListener("keydown", async (event) => {
     if (app.screen !== "review" || !app.session) return;
@@ -1379,7 +2045,7 @@ export function bindReview(app) {
       event.preventDefault();
       const activeField = event.target.dataset?.lineField;
       queueDirtyReviewEdit(app);
-      deferredSaveRender = false;
+      deferredSavePatch = null;
       stepVisibleFocus(app, event.key === "ArrowDown" ? 1 : -1);
       if (activeField) document.querySelector(`[data-line-field="${activeField}"]`)?.focus();
       return;
@@ -1398,7 +2064,7 @@ export function bindReview(app) {
     if (isMod && event.key === "Enter" && field) {
       event.preventDefault();
       saveLine(app, {[field]: event.target.value});
-      deferredSaveRender = false;
+      deferredSavePatch = null;
       stepVisibleFocus(app, 1);
       (document.querySelector(`[data-line-field="${field}"]`)
         || document.querySelector('[data-line-field="translation"]'))?.focus();
@@ -1415,7 +2081,7 @@ export function bindReview(app) {
     }
   }, true);
   screen.addEventListener("input", (event) => {
-    if (event.target.matches("[data-line-field], [data-cell]")) {
+    if (event.target.matches("[data-line-field], [data-cell], [data-line-voice-transcript]")) {
       dirtyInputEl = event.target;
       editVersion++;
       setSaveIndicator("Edited");

@@ -158,6 +158,7 @@ def readiness_payload(session: sessions.Session) -> dict:
         "breeze_enhanced": sum(
             bool(s.get("breeze_text") or s.get("breeze_instructions")) and s.get("dub", True) for s in lines
         ),
+        "voice_overrides": sum(bool(s.get("voice")) and s.get("dub", True) for s in lines),
         "failed": sorted(pipeline.take_problems(session)),
         "rushed": sorted(pipeline.timing_problems(session)),
         "long": pipeline.long_lines(lines),

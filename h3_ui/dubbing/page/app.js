@@ -64,6 +64,9 @@ export const app = {
   flushSettings: flushSettingsSave,
   promptSaveProject: () => { if (app.project?.name) saveProject(app.project.name); else askName(); },
   render,
+  renderSteps,
+  updateRunViews,
+  applyEditResponse,
   refresh,
   go,
   startRun,
@@ -131,7 +134,11 @@ export function saveSettings() {
 
 function attention(session) {
   if (!session) return 0;
-  return session.board.lines.filter((line) => line.flags.some((flag) => flag !== "off")).length;
+  let count = 0;
+  for (const line of session.board.lines) {
+    if (line.flags.some((flag) => flag !== "off")) count++;
+  }
+  return count;
 }
 
 function renderSteps() {
@@ -139,11 +146,12 @@ function renderSteps() {
   const result = session?.result;
   const hasLipSync = !!result?.lip_sync?.video;
   const hasLipSyncOut = !!result?.lip_sync?.output;
-  const reviewReady = !!session && (!!result || (attention(session) === 0 && (session.readiness?.voiced || 0) > 0));
+  const att = attention(session);
+  const reviewReady = !!session && (!!result || (att === 0 && (session.readiness?.voiced || 0) > 0));
   const done = {source: !!session, review: reviewReady, dub: !!result, lipsync: hasLipSyncOut, result: false};
   const notes = {
     source: app.source?.name || session?.source?.name || "",
-    review: session ? (attention(session) ? `<span class="chip chip-warn">${attention(session)} need attention</span>` : "") : "",
+    review: session ? (att ? `<span class="chip chip-warn">${att} need attention</span>` : "") : "",
     dub: "",
     lipsync: hasLipSync && !hasLipSyncOut ? '<span class="muted small">Optional</span>' : "",
     result: "",
@@ -425,6 +433,74 @@ export function lineSignature(session) {
   return JSON.stringify((session?.board.lines || []).map((line) => [line.s, line.speakerId, line.source]));
 }
 
+function computeReadiness(board) {
+  const lines = board?.lines || [];
+  let voiced = 0, kept = 0, untranslated = 0, drama3_enhanced = 0, breeze_enhanced = 0, voice_overrides = 0;
+  const failed = [], rushed = [], long = [], issues = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.dub) { kept++; continue; }
+    if (!line.translation) { untranslated++; continue; }
+    voiced++;
+    if (line.drama3_text) drama3_enhanced++;
+    if (line.breeze_text || line.breeze_instructions) breeze_enhanced++;
+    if (line.voice) voice_overrides++;
+    const flags = line.flags || [];
+    if (flags.includes("failed")) failed.push(i);
+    if (flags.includes("rushed")) rushed.push(i);
+    if (flags.includes("long")) long.push(i);
+    if (flags.includes("translation")) issues.push(i);
+  }
+  return {
+    voiced, kept, untranslated,
+    speakers: (board?.speakers || []).length,
+    drama3_enhanced, breeze_enhanced, voice_overrides,
+    failed, rushed, long, issues,
+  };
+}
+
+export function applyEditResponse(data, {focus, prevLine} = {}) {
+  if (!data?.lite || !app.session) {
+    if (data?.session) setSession(data.session, {focus});
+    return {patch: "session", picksCleared: false};
+  }
+  if (data.patch === "line" && typeof data.index === "number" && data.line) {
+    const board = app.session.board;
+    const before = prevLine || board.lines[data.index];
+    board.lines[data.index] = data.line;
+    if (data.rev !== undefined) board.rev = data.rev;
+    if (typeof data.duration === "number") board.duration = data.duration;
+    app.session.readiness = computeReadiness(board);
+    const identityChanged = !before
+      || before.s !== data.line.s
+      || before.speakerId !== data.line.speakerId
+      || before.source !== data.line.source;
+    let picksCleared = false;
+    if (identityChanged) {
+      app.linesSignature = lineSignature(app.session);
+      if (app.picks.size || app.mergeGroups.length || app.filter === "combine") {
+        app.picks = new Set();
+        app.mergeGroups = [];
+        if (app.filter === "combine") app.filter = "all";
+        picksCleared = true;
+      }
+    }
+    if (typeof focus === "number") app.focus = focus;
+    const count = board.lines.length;
+    app.focus = count ? Math.min(Math.max(0, app.focus), count - 1) : 0;
+    return {patch: "line", index: data.index, picksCleared};
+  }
+  if (data.patch === "board" && data.board) {
+    app.session.board = data.board;
+    if (data.readiness) app.session.readiness = data.readiness;
+    if ("speakers" in data) app.session.speakers = data.speakers;
+    setSession(app.session, {focus, keepSettings: true});
+    return {patch: "board", picksCleared: false};
+  }
+  if (data.session) setSession(data.session, {focus});
+  return {patch: "session", picksCleared: false};
+}
+
 export function setSession(session, {focus, keepSettings = false} = {}) {
   const previousId = app.session?.id;
   const changed = !app.session || app.session.id !== session?.id;
@@ -640,18 +716,20 @@ async function finished(kind, run) {
 }
 
 // The run cards update their status in place, so typing elsewhere on the screen is never interrupted.
-function updateRunViews() {
+function updateRunViews(root = document) {
   const auto = app.runs.auto;
-  const status = document.getElementById("auto-status");
-  status.hidden = !auto?.active && !auto?.error;
-  status.classList.toggle("active", !!auto?.active);
-  status.classList.toggle("error", !!auto?.error);
-  document.getElementById("auto-message").textContent = auto ? `Auto · ${auto.error || auto.status}` : "";
-  document.getElementById("auto-stop").disabled = !auto?.active;
-  const autoDub = document.getElementById("auto-dub");
-  autoDub.disabled = !app.boot.gpu || !!auto?.active;
-  autoDub.hidden = !!auto?.active;
-  for (const box of document.querySelectorAll("[data-run]")) {
+  if (root === document) {
+    const status = document.getElementById("auto-status");
+    status.hidden = !auto?.active && !auto?.error;
+    status.classList.toggle("active", !!auto?.active);
+    status.classList.toggle("error", !!auto?.error);
+    document.getElementById("auto-message").textContent = auto ? `Auto · ${auto.error || auto.status}` : "";
+    document.getElementById("auto-stop").disabled = !auto?.active;
+    const autoDub = document.getElementById("auto-dub");
+    autoDub.disabled = !app.boot.gpu || !!auto?.active;
+    autoDub.hidden = !!auto?.active;
+  }
+  for (const box of root.querySelectorAll("[data-run]")) {
     const run = app.runs[box.dataset.run];
     const task = box.dataset.task;
     const show = run && (!task || task.split(",").includes(run.task))
@@ -662,17 +740,17 @@ function updateRunViews() {
     box.classList.toggle("error", !!run.error);
     box.classList.toggle("active", !!run.active);
   }
-  for (const button of document.querySelectorAll("[data-busy]")) {
+  for (const button of root.querySelectorAll("[data-busy]")) {
     const run = app.runs[button.dataset.busy];
     const lipSyncBusy = ["lip-sync", "lip-sync-detect"].includes(button.dataset.busy)
       && (app.runs["lip-sync"]?.active || app.runs["lip-sync-detect"]?.active);
     button.disabled = !!auto?.active || !!run?.active || !!lipSyncBusy || button.dataset.locked === "true";
   }
-  for (const button of document.querySelectorAll("[data-stop]")) {
+  for (const button of root.querySelectorAll("[data-stop]")) {
     const run = app.runs[button.dataset.stop];
     button.disabled = !(run && run.active);
   }
-  if (app.screen === "source") {
+  if (root === document && app.screen === "source") {
     const run = app.runs.analyze;
     const active = run?.active && run.task === "analyze" ? run.step : null;
     for (const item of document.querySelectorAll("[data-plan-step]")) {
