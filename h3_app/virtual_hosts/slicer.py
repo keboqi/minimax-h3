@@ -931,7 +931,34 @@ def slice_and_pack_bcpuppet(
         if vname in mouth_paths and Path(mouth_paths[vname]).is_file():
             loaded_mouths[vname] = align_edit(_load_aligned(mouth_paths[vname]))
 
-    m_seed_m = _largest_component(mouth_m & face_core_m)
+    # Locate the mouth strictly inside the lower-center face (excluding ears, eyes, and red-hair
+    # anti-aliasing along the temple/ear boundary which can otherwise classify as dark-red `mouth`).
+    lower_center_face = (
+        face_core_m
+        & (~parts["ears"])
+        & (~eyes_all_m)
+        & (~_dilate_mask(hair_all_m, size=5))
+        & (np.abs(xx - head_cx) <= hw * 0.28)
+        & (yy > int(hy + hh * 0.45))
+        & (yy < int(hy + hh * 0.97))
+    )
+    m_seed_m = _largest_component(mouth_m & lower_center_face)
+    if not np.any(m_seed_m):
+        # Tiny chibi closed mouths can be missed by the partmap; recover exact mouth location
+        # from the actual speaking edits (`open`, `round`, `wide`, `half`) inside lower_center_face.
+        edit_union = np.zeros((ch, cw), dtype=bool)
+        for vname, m_rgb in loaded_mouths.items():
+            if vname == "closed":
+                continue
+            d_edit = _mean_change(m_rgb)
+            lc_vals = d_edit[lower_center_face]
+            lc_noise = float(np.median(lc_vals)) if lc_vals.size else 0.0
+            edit_union |= (d_edit > max(20.0, lc_noise + 14.0)) & lower_center_face
+        recovered = _largest_component(edit_union)
+        if int(np.count_nonzero(recovered)) >= max(4, face_pixels * 0.00015):
+            m_seed_m = recovered
+    if not np.any(m_seed_m):
+        m_seed_m = _largest_component(mouth_m & face_core_m & (~parts["ears"]))
     if not np.any(m_seed_m):
         warnings.append("Mouth position was estimated. Check lip alignment and the partmap.")
         m_seed_m = np.zeros((ch, cw), dtype=bool)

@@ -570,3 +570,69 @@ def test_compact_full_defaults_and_nano_banana_3_partmap(tmp_path: Path, monkeyp
     model = store.read_model_json(entry["id"])
     assert {e["id"] for e in model["expressions"]} == {"smile", "surprised", "shy", "angry", "sad"}
 
+
+def test_mouth_localization_ignores_ear_hair_dark_red_noise_and_recovers_from_edits(tmp_path: Path):
+    base_im, pm_im, bald_im = _make_portrait_and_partmap()
+    base = np.array(base_im)
+    part = np.array(pm_im)
+    # Remove the tiny closed mouth from partmap and inject a large dark-red (#800000) ear/hair anti-aliasing
+    # artifact on the left temple/ear at eye height — replicating chibi partmap edge noise.
+    part[170:180, 114:142] = (255, 255, 0)
+    part[124:152, 74:86] = (255, 128, 192)  # left ear
+    part[126:150, 82:90] = (128, 0, 0)  # stray dark-red blob along ear/hair boundary
+
+    base_p = tmp_path / "base.png"
+    pm_p = tmp_path / "partmap.png"
+    bald_p = tmp_path / "bald.png"
+    lids_p = tmp_path / "lids.png"
+    open_p = tmp_path / "open.png"
+    round_p = tmp_path / "round.png"
+    wide_p = tmp_path / "wide.png"
+    Image.fromarray(base, mode="RGB").save(base_p)
+    Image.fromarray(part, mode="RGB").save(pm_p)
+    bald_im.save(bald_p)
+
+    lids = base.copy()
+    for ex0 in (94, 140):
+        lids[128:147, ex0:ex0 + 23] = (248, 214, 192)
+        lids[138:141, ex0:ex0 + 23] = (30, 22, 28)
+    lids[170:183, 117:139] = (175, 58, 72)  # mux_lids_open
+    Image.fromarray(lids, mode="RGB").save(lids_p)
+    Image.fromarray(lids, mode="RGB").save(open_p)
+
+    round_m = base.copy()
+    round_m[171:182, 121:135] = (155, 52, 66)
+    round_m[110:115, 92:118] = (50, 34, 62)
+    round_m[110:115, 138:164] = (50, 34, 62)
+    Image.fromarray(round_m, mode="RGB").save(round_p)
+
+    wide_m = base.copy()
+    wide_m[172:179, 112:144] = (190, 72, 82)
+    Image.fromarray(wide_m, mode="RGB").save(wide_p)
+
+    raw, _ = slicer.slice_and_pack_bcpuppet(
+        name="Chibi Ear Noise",
+        style="chibi",
+        base_path=base_p,
+        partmap_path=pm_p,
+        bald_path=bald_p,
+        lids_path=lids_p,
+        mouth_paths={"open": open_p, "round": round_p, "wide": wide_p},
+        expression_paths={"surprised": round_p},
+        mux_expressions={"surprised"},
+        synthesize_half_mouth=True,
+        pipeline="compact",
+    )
+    model = vh_store.validate_bcpuppet_bytes(raw)
+    assert not any("outside the lower center" in w for w in model["quality"]["warnings"])
+    layers = {layer["id"]: layer for layer in model["layers"]}
+    mouth = layers["mouth"]
+    # Mouth cut must center on the true mouth (~x=128, y=176), NOT the left ear (~x=86, y=138)!
+    m_cx = mouth["x"] + mouth["w"] * 0.5
+    m_cy = mouth["y"] + mouth["h"] * 0.5
+    assert 115 <= m_cx <= 141
+    assert 166 <= m_cy <= 186
+    assert set(mouth["visemes"]) == {"closed", "half", "open", "round", "wide"}
+    # Surprised expression upper cut must also stay below the eyes (not sliced at ear height)
+    assert layers["expr_surprised"]["h"] >= 16
+
