@@ -24,6 +24,7 @@ function setup(fetch, fails = () => false, schedule = setTimeout) {
     drawImage: img => { drawn.push(img.url); composites.push(img.url); },
     clearRect: () => { drawn.length = 0; },
     createRadialGradient: () => ({ addColorStop() {} }),
+    createLinearGradient: () => ({ addColorStop() {} }),
   }, { get: (obj, prop) => obj[prop] || (() => {}) });
   const canvas = { getContext: () => ctx, offsetParent: {} };
   const window = {};
@@ -429,6 +430,28 @@ test("procedural expressions drive cheek blush, brow angle and multi-stage hair 
   assert.ok(rig.params.browLAngle < -0.35);
   assert.ok(rig.params.browRAngle < -0.35);
   assert.ok(rig.params.mouthFunnel > 0.4);
+  assert.ok(rig.params.eyeLOpen < 0.9);
+});
+
+test("procedural angry/sad/shy draw visible brows-over-bangs and face effects on Canvas2D", async () => {
+  const { preview, draw } = setup(async () => ({ ok: true, json: async () => ({
+    canvas: [320, 480],
+    anchors: { head: { cx: 160, cy: 140, rx: 70, ry: 85 } },
+    layers: [
+      { id: "face", texture: "face.png", x: 90, y: 60, w: 140, h: 160 },
+      { id: "eye_L", role: "eye_L", texture: "eyeL.png", x: 110, y: 120, w: 32, h: 24 },
+      { id: "eye_R", role: "eye_R", texture: "eyeR.png", x: 178, y: 120, w: 32, h: 24 },
+      { id: "brows", texture: "brows.png", x: 108, y: 100, w: 104, h: 14, split_x: 160 },
+      { id: "front_hair", group: "hair_front", texture: "hair.png", x: 80, y: 40, w: 160, h: 120 },
+    ],
+  }) }));
+  await preview.setHost({ avatar_id: "compact-host" });
+  preview.triggerReaction("angry", 2.0);
+  let last = [];
+  for (let i = 0; i < 6; i++) last = draw();
+  const names = last.filter(Boolean).map(u => u.split("/").pop());
+  // Brows must draw both underneath AND as a translucent over-bangs pass after front_hair
+  assert.ok(names.lastIndexOf("brows.png") > names.indexOf("hair.png"));
 });
 
 test("detectTextReaction and HostRigState auto-drive all 5 emotions from stage cues and dialogue", () => {

@@ -704,8 +704,10 @@ window.H3PodcastAvatar = (() => {
           this.blinkPhase = 0;
         }
       }
-      this.params.eyeLOpen = eyeOpen;
-      this.params.eyeROpen = eyeOpen;
+      const { angry: curAngry, sad: curSad, shy: curShy } = this.expressions;
+      const exprEyeMod = clamp(1 - 0.14 * curShy - 0.22 * curAngry - 0.26 * curSad, 0.55, 1);
+      this.params.eyeLOpen = eyeOpen * exprEyeMod;
+      this.params.eyeROpen = eyeOpen * exprEyeMod;
 
       // 3. Dyadic Gaze & Head Orientation
       // Partner direction: Host A (seat=-1, left) looks right (+1) toward Host B; Host B (seat=+1) looks left (-1).
@@ -758,13 +760,15 @@ window.H3PodcastAvatar = (() => {
         targetAngleX += partnerDir * 1.8;
       }
 
-      targetEyeX += this.motion * this.fixationX;
-      targetEyeY += this.motion * this.fixationY;
+      targetEyeX += this.motion * (this.fixationX + inward * 0.42 * curShy);
+      targetEyeY += this.motion * (this.fixationY - 0.16 * curShy - 0.36 * curSad);
       // Slow weight shifts are independent of the lip track and out of phase across hosts.
       const shift = smoothNoise(clockSec * 0.91, this.seed + 2.6);
       targetAngleX += shift * 4 + Math.sin(clockSec * 1.35 + this.seed) * 6 * this.speechEnergy;
-      targetAngleZ += this.tiltImpulse + shift * 3.4 + (listening ? inward * 3 : 0);
-      targetAngleY += this.nodImpulse + this.speechEnergy * 2.2 + chuckle * 6;
+      targetAngleZ += this.tiltImpulse + shift * 3.4 + (listening ? inward * 3 : 0)
+        + inward * 7.5 * curShy - inward * 2.5 * curAngry - inward * 3.5 * curSad;
+      targetAngleY += this.nodImpulse + this.speechEnergy * 2.2 + chuckle * 6
+        - 4.0 * curAngry - 6.5 * curSad;
       const targetMoveY = (this.params.breath - 0.5) * 0.018 + this.nodImpulse * 0.0016 + chuckle * 0.018;
       const targetBodyX = shift * 4 + (listening ? inward * 3 : 0);
 
@@ -947,12 +951,12 @@ void main() {
   }
   vec3 rgb = c.rgb / max(c.a, 0.0001);
   if (u_cheekBlush > 0.005) {
-    vec2 lCheek = vec2(0.25, 0.64);
-    vec2 rCheek = vec2(0.75, 0.64);
-    float dL = length((v_uv - lCheek) * vec2(1.0, 1.6));
-    float dR = length((v_uv - rCheek) * vec2(1.0, 1.6));
-    float blush = (smoothstep(0.24, 0.03, dL) + smoothstep(0.24, 0.03, dR)) * u_cheekBlush * 0.36;
-    rgb = mix(rgb, vec3(1.0, 0.45, 0.55), clamp(blush, 0.0, 0.45));
+    vec2 lCheek = vec2(0.24, 0.66);
+    vec2 rCheek = vec2(0.76, 0.66);
+    float dL = length((v_uv - lCheek) * vec2(1.0, 1.45));
+    float dR = length((v_uv - rCheek) * vec2(1.0, 1.45));
+    float blush = (smoothstep(0.28, 0.03, dL) + smoothstep(0.28, 0.03, dR)) * u_cheekBlush * 0.54;
+    rgb = mix(rgb, vec3(1.0, 0.36, 0.49), clamp(blush, 0.0, 0.58));
   }
   if (u_faceShading > 0.5 && (abs(u_headAngles.x) > 0.02 || abs(u_headAngles.y) > 0.02)) {
     float fx = (v_uv.x - 0.5) * 2.0;
@@ -1222,13 +1226,14 @@ void main() {
       this._cheekDx.fill(0);
       this._cheekDy.fill(0);
       if (p.cheekPuff > 0.005) {
-        const puff = p.cheekPuff * head.rx * 0.09;
+        const puff = p.cheekPuff * head.rx * 0.12;
         this._cheekDx[8] = -puff; this._cheekDx[11] = puff;
         this._cheekDx[12] = -puff * 0.65; this._cheekDx[15] = puff * 0.65;
-        this._cheekDy[13] = puff * 0.22; this._cheekDy[14] = puff * 0.22;
+        this._cheekDy[13] = puff * 0.24; this._cheekDy[14] = puff * 0.24;
       }
 
       const tmp = new Float32Array(2);
+      const { angry: exprAngry = 0, sad: exprSad = 0, shy: exprShy = 0 } = rigState.expressions || {};
       const openAmt = clamp(p.mouthOpen, 0, 1);
       const poutWeight = clamp((p.mouthFunnel * 0.65 + p.mouthPucker * 0.75) * smoothstep(0.08, 0.32, openAmt), 0, 1);
       const openWeight = smoothstep(0.06, 0.22, openAmt) * (1 - poutWeight * 0.75);
@@ -1311,8 +1316,17 @@ void main() {
             const eyeCy = by + bh * 0.56;
             const lidScaleY = 0.06 + Math.max(0.04, eyeOpen) * 0.94;
             y = eyeCy + (y - eyeCy) * lidScaleY;
-            if (eyeSmile > 0.01 && v > 0.5) {
-              y -= eyeSmile * Math.max(3.5, bh * 0.18) * evalBezier1D(u, 0, 1, 1, 0) * ((v - 0.5) / 0.5);
+            const innerW = isL ? (1 - u) : u;
+            const outerW = 1 - innerW;
+            // Angry inner-top glare slant & Sad outer-top droop directly deform the eye opening stencil
+            if (v < 0.55) {
+              const topF = (0.55 - v) / 0.55;
+              if (exprAngry > 0.01) y += exprAngry * Math.max(6, bh * 0.28) * innerW * topF;
+              if (exprSad > 0.01) y += exprSad * Math.max(5, bh * 0.24) * outerW * topF;
+            }
+            if ((eyeSmile > 0.01 || exprSad > 0.01) && v > 0.5) {
+              const lift = (eyeSmile * 0.18 + exprSad * 0.12) * bh;
+              y -= Math.max(3.5, lift) * evalBezier1D(u, 0, 1, 1, 0) * ((v - 0.5) / 0.5);
             }
             applyHead(x, y, 0.78, 0.74, 0.05, tmp);
             x = tmp[0]; y = tmp[1];
@@ -1336,6 +1350,10 @@ void main() {
             const closeAmt = Math.max(0, 1 - eyeOpen);
             const dropCurve = evalBezier1D(u, 0.52, 1.12, 1.12, 0.52);
             y += closeAmt * Math.max(10, bh * 0.62) * dropCurve;
+            const innerW = isL ? (1 - u) : u;
+            const outerW = 1 - innerW;
+            if (exprAngry > 0.01) y += exprAngry * Math.max(7, bh * 0.34) * innerW;
+            if (exprSad > 0.01) y += exprSad * Math.max(6, bh * 0.30) * outerW;
             if (eyeSmile > 0.01) y += eyeSmile * 3.0 * evalBezier1D(u, 0.15, -0.45, -0.45, 0.15);
             const wingW = isL ? Math.pow(u, 2.2) : Math.pow(1 - u, 2.2);
             y += p.lashWiggle * 2.8 * wingW;
@@ -1344,7 +1362,7 @@ void main() {
             x = tmp[0]; y = tmp[1];
           } else if (role === "eye_L_lashes_lower" || role === "eye_R_lashes_lower") {
             const arch = evalBezier1D(u, 0.1, 1.0, 1.0, 0.1);
-            y -= eyeSmile * Math.max(3.5, bh * 0.35) * arch;
+            y -= (eyeSmile * Math.max(3.5, bh * 0.35) + exprSad * Math.max(2.5, bh * 0.22)) * arch;
             applyHead(x, y, 0.78, 0.74, 0.05, tmp);
             x = tmp[0]; y = tmp[1];
           } else if (role === "eye_L_closed" || role === "eye_R_closed") {
@@ -1353,20 +1371,20 @@ void main() {
             applyHead(x, y, 0.80, 0.76, 0.05, tmp);
             x = tmp[0]; y = tmp[1];
           } else if (role === "brow_L" || role === "brow_R") {
-            const archCurve = evalBezier1D(u, -0.3, 1.0, 1.0, -0.3);
-            y -= browForm * Math.max(3.2, head.ry * 0.028) * archCurve;
-            const ang = browAngle * 0.24 * (isL ? -1 : 1);
+            const archCurve = evalBezier1D(u, -0.35, 1.0, 1.0, -0.35);
+            y -= browForm * Math.max(4.5, head.ry * 0.045) * archCurve;
+            const ang = browAngle * 0.38 * (isL ? -1 : 1);
             const ca = Math.cos(ang), sa = Math.sin(ang);
             const dx = x - boxCx, dy = y - boxCy;
             x = boxCx + dx * ca - dy * sa;
-            y = boxCy + dx * sa + dy * ca - browY * Math.max(7.5, head.ry * 0.06);
+            y = boxCy + dx * sa + dy * ca - browY * Math.max(9.5, head.ry * 0.085);
             applyHead(x, y, 0.82, 0.78, 0.05, tmp);
             x = tmp[0]; y = tmp[1];
           } else if (role === "mouth_closed") {
-            const corner = evalBezier1D(u, 1.0, -0.15, -0.15, 1.0);
-            const wScale = clamp(0.92 + p.mouthForm * 0.20 - p.mouthPucker * 0.30, 0.5, 1.25);
+            const corner = evalBezier1D(u, 1.0, -0.25, -0.25, 1.0);
+            const wScale = clamp(0.92 + p.mouthForm * 0.22 - p.mouthPucker * 0.32 - exprShy * 0.10, 0.48, 1.28);
             x = boxCx + (x - boxCx) * wScale;
-            y -= p.mouthForm * Math.max(4.0, bh * 0.35) * corner;
+            y -= p.mouthForm * Math.max(8.5, bh * 0.62) * corner;
             applyHead(x, y, 0.84, 0.76, 0.05, tmp);
             x = tmp[0]; y = tmp[1];
           } else if (role === "mouth_cavity" || role === "mouth_lip_open") {
@@ -1721,6 +1739,107 @@ void main() {
           w, h, offsetX, offsetY, baseScale, flipX: this.flipX,
         })) {
           ctx.drawImage(this.glRenderer.canvas, 0, 0, w, h);
+          const { angry: glAngry = 0, sad: glSad = 0, shy: glShy = 0 } = rigState.expressions || {};
+          if (glAngry > 0.04 || glSad > 0.04 || glShy > 0.10) {
+            const scR = this.glRenderer.partMap.get("eye_R_sclera");
+            const scL = this.glRenderer.partMap.get("eye_L_sclera");
+            const eyeBoxes = (scR && scL)
+              ? [
+                  { x: scR.x + scR.w * 0.5, y: scR.y + scR.h * 0.5, w: scR.w, h: scR.h, side: -1 },
+                  { x: scL.x + scL.w * 0.5, y: scL.y + scL.h * 0.5, w: scL.w, h: scL.h, side: 1 },
+                ]
+              : [
+                  { x: head.cx - head.rx * 0.36, y: head.cy, w: head.rx * 0.4, h: head.ry * 0.22, side: -1 },
+                  { x: head.cx + head.rx * 0.36, y: head.cy, w: head.rx * 0.4, h: head.ry * 0.22, side: 1 },
+                ];
+            ctx.save();
+            if (this.flipX) { ctx.translate(w, 0); ctx.scale(-1, 1); }
+            ctx.translate(offsetX, offsetY);
+            ctx.scale(baseScale, baseScale);
+            ctx.translate(head.cx, neckY);
+            ctx.rotate(radZ * 0.85);
+            ctx.translate(clamp(p.angleX / 30, -1, 1) * head.rx * 0.24, -clamp(p.angleY / 30, -1, 1) * head.ry * 0.24);
+            ctx.translate(-head.cx, -neckY);
+            if (glShy > 0.10) {
+              for (const e of eyeBoxes) {
+                const cx = e.x + e.side * e.w * 0.16;
+                const cy = e.y + e.h * 0.72;
+                const rx = Math.max(14, e.w * 0.44);
+                const ry = Math.max(8, e.h * 0.24);
+                ctx.save();
+                ctx.strokeStyle = `rgba(235, 64, 106, ${(glShy * 0.65).toFixed(3)})`;
+                ctx.lineWidth = Math.max(1.8, rx * 0.055);
+                ctx.lineCap = "round";
+                const step = rx * 0.34;
+                const lh = ry * 0.60;
+                for (const k of [-1, 0, 1]) {
+                  const lx = cx + k * step;
+                  ctx.beginPath();
+                  ctx.moveTo(lx + lh * 0.35, cy - lh * 0.5);
+                  ctx.lineTo(lx - lh * 0.35, cy + lh * 0.5);
+                  ctx.stroke();
+                }
+                ctx.restore();
+              }
+            }
+            if (glSad > 0.04) {
+              const gTop = head.cy - head.ry * 0.78;
+              const gBot = Math.max(...eyeBoxes.map(e => e.y + e.h * 0.4));
+              const lg = ctx.createLinearGradient?.(head.cx, gTop, head.cx, gBot);
+              if (lg) {
+                lg.addColorStop(0, `rgba(50, 68, 132, ${(glSad * 0.32).toFixed(3)})`);
+                lg.addColorStop(1, "rgba(50, 68, 132, 0)");
+                ctx.save();
+                ctx.fillStyle = lg;
+                ctx.beginPath();
+                ctx.ellipse(head.cx, (gTop + gBot) * 0.5, head.rx * 0.9, Math.max(20, (gBot - gTop) * 0.55), 0, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.restore();
+              }
+              for (const e of eyeBoxes) {
+                const tearY = e.y + e.h * 0.36;
+                const rx = Math.max(8, e.w * 0.36);
+                const ry = Math.max(4, e.h * 0.13);
+                ctx.save();
+                ctx.translate(e.x, tearY);
+                ctx.scale(1, ry / rx);
+                const tg = ctx.createRadialGradient?.(0, 0, rx * 0.1, 0, 0, rx);
+                if (tg) {
+                  tg.addColorStop(0, `rgba(225, 246, 255, ${(glSad * 0.88).toFixed(3)})`);
+                  tg.addColorStop(1, "rgba(170, 220, 255, 0)");
+                  ctx.fillStyle = tg;
+                  ctx.beginPath();
+                  ctx.arc(0, 0, rx, 0, Math.PI * 2);
+                  ctx.fill();
+                }
+                ctx.restore();
+                ctx.save();
+                ctx.fillStyle = `rgba(242, 252, 255, ${(glSad * 0.92).toFixed(3)})`;
+                ctx.beginPath();
+                ctx.arc(e.x + e.side * e.w * 0.24, e.y + e.h * 0.38, Math.max(2.4, e.w * 0.05), 0, Math.PI * 2);
+                ctx.fill();
+                ctx.restore();
+              }
+            }
+            if (glAngry > 0.04) {
+              const mx = head.cx + head.rx * 0.56;
+              const my = Math.min(...eyeBoxes.map(e => e.y - e.h * 0.78));
+              const r = Math.max(7, head.rx * 0.10);
+              ctx.save();
+              ctx.translate(mx, my);
+              ctx.strokeStyle = `rgba(224, 46, 62, ${(glAngry * 0.86).toFixed(3)})`;
+              ctx.lineWidth = Math.max(2.2, r * 0.22);
+              ctx.lineCap = "round";
+              for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+                ctx.beginPath();
+                ctx.moveTo(sx * r * 0.35, sy * r);
+                ctx.quadraticCurveTo(sx * r * 0.35, sy * r * 0.35, sx * r, sy * r * 0.35);
+                ctx.stroke();
+              }
+              ctx.restore();
+            }
+            ctx.restore();
+          }
           return;
         }
         this._renderMeshFallback2D(ctx, rigState, {
@@ -1784,6 +1903,157 @@ void main() {
       const exprEyeR = activeExpr && activeExprAlpha > 0.5 ? exprEyes.get(`${activeExpr}:expr_eye_R`) : null;
       const deferMouthAfterExpr = Boolean(activeExpr && activeExprAlpha > 0.02 && p.mouthOpen > 0.12);
       let deferredMouthLayer = null;
+      const procShy = expressionFiles.has("shy") ? 0 : clamp(rigState.expressions.shy || 0, 0, 1);
+      const procAngry = expressionFiles.has("angry") ? 0 : clamp(rigState.expressions.angry || 0, 0, 1);
+      const procSad = expressionFiles.has("sad") ? 0 : clamp(rigState.expressions.sad || 0, 0, 1);
+      let drawBrowsPass = null;
+      let proceduralOverlayDrawn = false;
+
+      const drawProceduralFaceOverlay = () => {
+        if (proceduralOverlayDrawn) return;
+        proceduralOverlayDrawn = true;
+        const blushStrength = expressionFiles.has("shy") ? 0 : Math.max(procShy, p.cheekBlush * 0.65);
+        if (blushStrength <= 0.06 && procAngry <= 0.04 && procSad <= 0.04) return;
+        const eyeL = byRole.get("eye_L");
+        const eyeR = byRole.get("eye_R");
+        const eyeCenters = [];
+        if (eyeL && eyeR) {
+          eyeCenters.push(
+            { x: eyeL.x + eyeL.w * 0.5, y: eyeL.y + eyeL.h * 0.5, w: eyeL.w, h: eyeL.h, side: -1 },
+            { x: eyeR.x + eyeR.w * 0.5, y: eyeR.y + eyeR.h * 0.5, w: eyeR.w, h: eyeR.h, side: 1 },
+          );
+        } else {
+          const ew = Math.max(24, head.rx * 0.42);
+          const eh = Math.max(18, head.ry * 0.24);
+          eyeCenters.push(
+            { x: head.cx - head.rx * 0.36, y: head.cy + head.ry * 0.04, w: ew, h: eh, side: -1 },
+            { x: head.cx + head.rx * 0.36, y: head.cy + head.ry * 0.04, w: ew, h: eh, side: 1 },
+          );
+        }
+        drawHeadTransformed(0.02, () => {
+          // 1. Sad cool upper-face gloom shade + glistening tear sheen along lower rims
+          if (procSad > 0.04) {
+            const topY = head.cy - head.ry * 0.72;
+            const botY = Math.max(...eyeCenters.map(e => e.y + e.h * 0.45));
+            const lg = ctx.createLinearGradient?.(head.cx, topY, head.cx, botY);
+            if (lg) {
+              lg.addColorStop(0, `rgba(54, 72, 134, ${(procSad * 0.34).toFixed(3)})`);
+              lg.addColorStop(0.7, `rgba(68, 86, 148, ${(procSad * 0.16).toFixed(3)})`);
+              lg.addColorStop(1, "rgba(68, 86, 148, 0)");
+              ctx.save();
+              ctx.fillStyle = lg;
+              ctx.beginPath();
+              ctx.ellipse(head.cx, (topY + botY) * 0.5, head.rx * 0.92, Math.max(20, (botY - topY) * 0.58), 0, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.restore();
+            }
+            for (const e of eyeCenters) {
+              ctx.save();
+              const tearY = e.y + e.h * 0.32;
+              const rx = Math.max(8, e.w * 0.34);
+              const ry = Math.max(4, e.h * 0.12);
+              const tg = ctx.createRadialGradient?.(e.x, tearY, rx * 0.1, e.x, tearY, rx);
+              if (tg) {
+                tg.addColorStop(0, `rgba(225, 246, 255, ${(procSad * 0.85).toFixed(3)})`);
+                tg.addColorStop(0.65, `rgba(170, 220, 255, ${(procSad * 0.45).toFixed(3)})`);
+                tg.addColorStop(1, "rgba(170, 220, 255, 0)");
+                ctx.translate(e.x, tearY);
+                ctx.scale(1, ry / rx);
+                ctx.fillStyle = tg;
+                ctx.beginPath();
+                ctx.arc(0, 0, rx, 0, Math.PI * 2);
+                ctx.fill();
+              }
+              ctx.restore();
+              // Tiny glistening tear highlight dot at lower outer rim
+              ctx.save();
+              ctx.fillStyle = `rgba(240, 250, 255, ${(procSad * 0.9).toFixed(3)})`;
+              ctx.beginPath();
+              ctx.arc(e.x + e.side * e.w * 0.22, e.y + e.h * 0.34, Math.max(2.2, e.w * 0.045), 0, Math.PI * 2);
+              ctx.fill();
+              ctx.restore();
+            }
+          }
+
+          // 2. Angry upper-eye V-glare shadow + subtle temple anger cross mark
+          if (procAngry > 0.04) {
+            for (const e of eyeCenters) {
+              ctx.save();
+              ctx.translate(e.x, e.y - e.h * 0.22);
+              ctx.rotate(e.side * -0.24 * procAngry);
+              const sw = e.w * 0.58;
+              const sh = Math.max(6, e.h * 0.24);
+              const ag = ctx.createLinearGradient?.(0, -sh, 0, sh);
+              if (ag) {
+                ag.addColorStop(0, `rgba(46, 22, 30, ${(procAngry * 0.48).toFixed(3)})`);
+                ag.addColorStop(1, "rgba(46, 22, 30, 0)");
+                ctx.fillStyle = ag;
+                ctx.beginPath();
+                ctx.ellipse(0, 0, sw, sh, 0, 0, Math.PI * 2);
+                ctx.fill();
+              }
+              ctx.restore();
+            }
+            // Subtle anime anger mark near upper-right temple
+            const mx = head.cx + head.rx * 0.56;
+            const my = Math.min(...eyeCenters.map(e => e.y - e.h * 0.72));
+            const r = Math.max(7, head.rx * 0.095);
+            ctx.save();
+            ctx.translate(mx, my);
+            ctx.strokeStyle = `rgba(220, 48, 62, ${(procAngry * 0.82).toFixed(3)})`;
+            ctx.lineWidth = Math.max(2.2, r * 0.22);
+            ctx.lineCap = "round";
+            for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+              ctx.beginPath();
+              ctx.moveTo(sx * r * 0.35, sy * r);
+              ctx.quadraticCurveTo(sx * r * 0.35, sy * r * 0.35, sx * r, sy * r * 0.35);
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+
+          // 3. Shy / Smile rosy cheek blush anchored directly below the actual eye bounds + anime hatch lines
+          if (blushStrength > 0.06 && activeExpr !== "shy") {
+            const blushAlpha = clamp(procShy * 0.56 + (1 - procShy) * p.cheekBlush * 0.34, 0, 0.62);
+            for (const e of eyeCenters) {
+              const cx = e.x + e.side * e.w * 0.16;
+              const cy = e.y + e.h * 0.64;
+              const rx = Math.max(16, e.w * 0.46);
+              const ry = Math.max(9, e.h * 0.26);
+              ctx.save();
+              ctx.translate(cx, cy);
+              ctx.scale(1, ry / rx);
+              const g = ctx.createRadialGradient?.(0, 0, rx * 0.08, 0, 0, rx);
+              if (g) {
+                g.addColorStop(0, `rgba(255, 92, 126, ${blushAlpha.toFixed(3)})`);
+                g.addColorStop(0.6, `rgba(255, 110, 140, ${(blushAlpha * 0.55).toFixed(3)})`);
+                g.addColorStop(1, "rgba(255, 110, 140, 0)");
+                ctx.fillStyle = g;
+                ctx.beginPath();
+                ctx.arc(0, 0, rx, 0, Math.PI * 2);
+                ctx.fill();
+              }
+              ctx.restore();
+              if (procShy > 0.14) {
+                ctx.save();
+                ctx.strokeStyle = `rgba(235, 68, 108, ${(procShy * 0.62).toFixed(3)})`;
+                ctx.lineWidth = Math.max(1.8, rx * 0.055);
+                ctx.lineCap = "round";
+                const step = rx * 0.34;
+                const lh = ry * 0.58;
+                for (const k of [-1, 0, 1]) {
+                  const lx = cx + k * step;
+                  ctx.beginPath();
+                  ctx.moveTo(lx + lh * 0.35, cy - lh * 0.5);
+                  ctx.lineTo(lx - lh * 0.35, cy + lh * 0.5);
+                  ctx.stroke();
+                }
+                ctx.restore();
+              }
+            }
+          }
+        });
+      };
 
       const drawMouthLayer = (layer) => {
         const visemes = Array.isArray(layer.visemes) ? layer.visemes : ["closed", "half", "open", "round", "wide"];
@@ -1802,8 +2072,17 @@ void main() {
         const img = textures.get(frames[idx]) || textures.get(layer.texture);
         if (!img) return;
         const depth = Number(layer.depth || 0);
-        // Clean discrete viseme swap at 1:1 scale (no vertical face/mouth stretching)
+        // Clean discrete viseme swap at 1:1 scale (subtle tightening on procedural angry/sad/shy when closed)
         drawHeadTransformed(depth + 0.02, () => {
+          if (rigState.mouthViseme === "closed" && (procAngry > 0.08 || procSad > 0.08 || procShy > 0.08)) {
+            const pivX = Array.isArray(layer.pivot) ? layer.pivot[0] : (layer.x + layer.w * 0.5);
+            const pivY = Array.isArray(layer.pivot) ? layer.pivot[1] : (layer.y + layer.h * 0.5);
+            const sx = 1 - 0.10 * procShy - 0.08 * procAngry - 0.09 * procSad;
+            const sy = 1 - 0.14 * procAngry;
+            ctx.translate(pivX, pivY);
+            ctx.scale(sx, sy);
+            ctx.translate(-pivX, -pivY);
+          }
           ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
         });
       };
@@ -1842,6 +2121,7 @@ void main() {
         }
 
         if (group === "hair_back" || group === "hair_side" || group === "hair_front") {
+          if (group === "hair_front") drawProceduralFaceOverlay();
           const img = textures.get(layer.texture);
           if (!img) continue;
           // Keep front_hair locked cleanly to the skull/hairline so it never detaches and exposes scalp;
@@ -1858,6 +2138,11 @@ void main() {
             }
             ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
           });
+          // Anime translucent brows-over-bangs pass when procedural angry/sad/shy moves the brows
+          if (group === "hair_front" && drawBrowsPass) {
+            const overA = clamp(Math.max(procAngry, procSad, procShy * 0.5) * 0.72, 0, 0.72);
+            if (overA > 0.03) drawBrowsPass(overA);
+          }
           continue;
         }
 
@@ -1941,26 +2226,33 @@ void main() {
           if (browAlpha <= 0.02) continue;
           const split = clamp(layer.split_x, layer.x, layer.x + layer.w);
           const damp = exprReplacesBrows ? browAlpha : (1 - activeExprAlpha);
-          const travel = head.ry * 0.055 * damp;
-          const angleGain = 0.22 * damp;
-          const drawBrow = (x, width, lift, angle, sign) => {
-            if (width <= 0) return;
-            drawHeadTransformed(depth, () => {
-              const cx = x + width * 0.5;
-              const midY = layer.y + layer.h * 0.5;
-              const shiftY = -lift * travel;
-              if (browAlpha < 0.999) ctx.globalAlpha = browAlpha;
-              ctx.translate(cx, midY + shiftY);
-              if (Math.abs(angle * angleGain) > 0.002) ctx.rotate(angle * angleGain * sign);
-              ctx.translate(-cx, -midY);
-              ctx.beginPath();
-              ctx.rect(x, layer.y, width, layer.h);
-              ctx.clip();
-              ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
-            });
+          const procBoost = Math.max(procAngry, procSad, procShy);
+          const travel = head.ry * (0.055 + 0.03 * procBoost) * damp;
+          const angleGain = (0.24 + 0.16 * procBoost) * damp;
+          const renderSplitBrows = (alphaMult = 1) => {
+            const effAlpha = browAlpha * alphaMult;
+            if (effAlpha <= 0.02) return;
+            const drawBrow = (x, width, lift, angle, sign) => {
+              if (width <= 0) return;
+              drawHeadTransformed(depth, () => {
+                const cx = x + width * 0.5;
+                const midY = layer.y + layer.h * 0.5;
+                const shiftY = -lift * travel;
+                if (effAlpha < 0.999) ctx.globalAlpha = effAlpha;
+                ctx.translate(cx, midY + shiftY);
+                if (Math.abs(angle * angleGain) > 0.002) ctx.rotate(angle * angleGain * sign);
+                ctx.translate(-cx, -midY);
+                ctx.beginPath();
+                ctx.rect(x, layer.y, width, layer.h);
+                ctx.clip();
+                ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
+              });
+            };
+            drawBrow(layer.x, split - layer.x, p.browLY, p.browLAngle, -1);
+            drawBrow(split, layer.x + layer.w - split, p.browRY, p.browRAngle, 1);
           };
-          drawBrow(layer.x, split - layer.x, p.browLY, p.browLAngle, -1);
-          drawBrow(split, layer.x + layer.w - split, p.browRY, p.browRAngle, 1);
+          drawBrowsPass = renderSplitBrows;
+          renderSplitBrows(1);
           continue;
         }
         if (layer.id === "brows" && activeExpr && activeExprAlpha > 0.55) {
@@ -1972,30 +2264,9 @@ void main() {
         drawHeadTransformed(depth, () => {
           const browShiftY = layer.id === "brows" ? -p.browLY * 6.0 : 0;
           ctx.drawImage(img, layer.x, layer.y + browShiftY, layer.w, layer.h);
-          // Procedural rosy cheek blush for compact/procedural shy & smile expressions
-          if (layer.id === "face" && p.cheekBlush > 0.06 && activeExpr !== "shy") {
-            const blushAlpha = clamp(p.cheekBlush * 0.34, 0, 0.36);
-            const cheekY = head.cy + head.ry * 0.16;
-            const cheekDx = head.rx * 0.42;
-            const cheekRx = Math.max(12, head.rx * 0.22);
-            const cheekRy = Math.max(8, head.ry * 0.11);
-            for (const sx of [-1, 1]) {
-              const cx = head.cx + sx * cheekDx;
-              ctx.save();
-              ctx.translate(cx, cheekY);
-              ctx.scale(1, cheekRy / cheekRx);
-              const g = ctx.createRadialGradient(0, 0, cheekRx * 0.1, 0, 0, cheekRx);
-              g.addColorStop(0, `rgba(255, 112, 138, ${blushAlpha.toFixed(3)})`);
-              g.addColorStop(1, "rgba(255, 112, 138, 0)");
-              ctx.fillStyle = g;
-              ctx.beginPath();
-              ctx.arc(0, 0, cheekRx, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.restore();
-            }
-          }
         });
       }
+      drawProceduralFaceOverlay();
       if (deferredMouthLayer) {
         drawMouthLayer(deferredMouthLayer);
         deferredMouthLayer = null;
