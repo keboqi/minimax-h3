@@ -269,7 +269,8 @@ MOUTH_PROMPTS: dict[str, str] = {
     ),
     "round": (
         "a neat compact rounded 'oh / oo' vowel mouth (pursed small circular-oval opening with dark interior, "
-        "about 0.65x as wide as the original closed mouth and about as tall as it is wide)"
+        "about 0.65x as wide as the original closed mouth and about as tall as it is wide, "
+        "completely erasing the original horizontal closed-mouth line and outer corners so no side ticks remain)"
     ),
     "wide": (
         "a natural 'ee / eh' speaking mouth (slightly wider than the original closed mouth at about 1.1x width, "
@@ -358,7 +359,7 @@ MUX_SURPRISED_ROUND_PROMPT = (
     "(same head position, scale, nose, jawline, chin, cheeks, hair, clothes, lighting, and solid #00B140 green background). "
     "Do not move, zoom, crop, or redraw anything outside those features. "
     "1) Eyes & Eyebrows: show surprise with raised arched eyebrows and slightly wider open eyes (keep eye centers fixed). "
-    f"2) Mouth: replace the closed line completely with {MOUTH_PROMPTS['round']}. "
+    f"2) Mouth: completely erase the original horizontal closed-mouth line and corners, replacing it with {MOUTH_PROMPTS['round']}. "
     "Keep the lip center fixed, matching the original drawing style and line weight."
 )
 

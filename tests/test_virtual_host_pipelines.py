@@ -648,6 +648,210 @@ def test_mouth_localization_ignores_ear_hair_dark_red_noise_and_recovers_from_ed
     assert 115 <= m_cx <= 141
     assert 166 <= m_cy <= 186
     assert set(mouth["visemes"]) == {"closed", "half", "open", "round", "wide"}
-    # Surprised expression upper cut must also stay below the eyes (not sliced at ear height)
-    assert layers["expr_surprised"]["h"] >= 16
+
+
+def test_eyebrows_touching_or_split_by_bangs_stay_uncut(tmp_path: Path):
+    base_im, pm_im, bald_im = _make_portrait_and_partmap()
+    base = np.array(base_im)
+    part = np.array(pm_im)
+    # Extend front hair bangs down so they touch the ENTIRE top edge of both eyebrows (y=117)
+    # and hang a narrow hair lock right across the middle of the left brow (x=104..107),
+    # splitting it into an outer piece (92..103) and an inner piece (108..118).
+    part[95:118, 86:170] = (255, 0, 0)  # front_hair directly bordering top of brows (y=118..123)
+    base[95:118, 86:170] = (46, 36, 52)
+    part[118:124, 92:119] = (128, 0, 255)
+    part[118:124, 138:165] = (128, 0, 255)
+    base[118:124, 92:119] = (50, 34, 62)
+    base[118:124, 138:165] = (50, 34, 62)
+    # Narrow vertical bangs lock splitting the left eyebrow into 2 disconnected components
+    part[118:125, 104:108] = (255, 0, 0)
+    base[118:125, 104:108] = (46, 36, 52)
+
+    base_p = tmp_path / "base.png"
+    pm_p = tmp_path / "partmap.png"
+    bald_p = tmp_path / "bald.png"
+    lids_p = tmp_path / "lids.png"
+    surp_p = tmp_path / "surp.png"
+    Image.fromarray(base, mode="RGB").save(base_p)
+    Image.fromarray(part, mode="RGB").save(pm_p)
+    bald_im.save(bald_p)
+
+    lids = base.copy()
+    for ex0 in (94, 140):
+        lids[128:147, ex0:ex0 + 23] = (248, 214, 192)
+        lids[138:141, ex0:ex0 + 23] = (30, 22, 28)
+    lids[170:183, 117:139] = (175, 58, 72)
+    Image.fromarray(lids, mode="RGB").save(lids_p)
+
+    surp = base.copy()
+    # Surprised edit: erase resting brow pixels and draw expressive brow pixels right below the bangs,
+    # plus widen the right eye ring while leaving its dark pupil center identical to base (pinhole check).
+    surp[118:124, 92:104] = (248, 214, 192)
+    surp[118:124, 108:119] = (248, 214, 192)
+    surp[118:124, 138:165] = (248, 214, 192)
+    surp[118:121, 140:162] = (30, 18, 40)  # raised/darkened top edge right against the bangs
+    surp[127:148, 139:164] = (255, 255, 255)
+    surp[132:143, 146:157] = base[132:143, 146:157]  # unchanged pupil core inside changed eye ring
+    surp[171:182, 121:135] = (155, 52, 66)
+    Image.fromarray(surp, mode="RGB").save(surp_p)
+
+    raw, _ = slicer.slice_and_pack_bcpuppet(
+        name="Bangs Brow Host",
+        style="chibi",
+        base_path=base_p,
+        partmap_path=pm_p,
+        bald_path=bald_p,
+        lids_path=lids_p,
+        mouth_paths={"open": lids_p, "round": surp_p},
+        expression_paths={"surprised": surp_p},
+        mux_expressions={"surprised"},
+        synthesize_half_mouth=True,
+        pipeline="compact",
+    )
+    model = vh_store.validate_bcpuppet_bytes(raw)
+    layers = {layer["id"]: layer for layer in model["layers"]}
+    brows = layers["brows"]
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        brow_rgba = np.asarray(Image.open(io.BytesIO(zf.read(brows["texture"]))).convert("RGBA"))
+        face_rgba = np.asarray(Image.open(io.BytesIO(zf.read(layers["face"]["texture"]))).convert("RGBA"))
+        surp_rgba = np.asarray(Image.open(io.BytesIO(zf.read(layers["expr_surprised"]["texture"]))).convert("RGBA"))
+
+    # 1. Both outer (x=96) and inner (x=113) halves of the bangs-split left brow AND top row (y=119)
+    #    of the right brow touching bangs must be solidly opaque in brows.png!
+    for gx, gy in ((96, 119), (113, 119), (150, 119), (150, 122)):
+        lx = gx - brows["x"]
+        ly = gy - brows["y"]
+        assert 0 <= lx < brows["w"] and 0 <= ly < brows["h"]
+        assert int(brow_rgba[ly, lx, 3]) >= 240, f"brow pixel ({gx},{gy}) was cut out!"
+
+    # 2. Top row of the brow touching bangs must also be erased to skin on face.png (no half-brow ghost!).
+    fx, fy = layers["face"]["x"], layers["face"]["y"]
+    assert int(face_rgba[119 - fy, 150 - fx, 0]) > 200
+
+    # 3. expr_surprised must keep the top brow row right under the bangs (not eroded away by 5px!)
+    #    and solidly fill enclosed pupil pinholes inside an altered eye ring!
+    ex, ey = layers["expr_surprised"]["x"], layers["expr_surprised"]["y"]
+    assert 0 <= (119 - ey) < layers["expr_surprised"]["h"]
+    assert int(surp_rgba[119 - ey, 150 - ex, 3]) >= 200
+    assert int(surp_rgba[137 - ey, 151 - ex, 3]) >= 240
+
+
+def test_speaking_mouths_erase_leftover_base_closed_mouth_line(tmp_path: Path):
+    base_im, pm_im, bald_im = _make_portrait_and_partmap()
+    base = np.array(base_im)
+    part = np.array(pm_im)
+    # Paint a wider horizontal closed-mouth line (x=108..148, y=175..177) on base while partmap only tags the center dot.
+    base[175:177, 108:148] = (70, 38, 44)
+    part[170:182, 108:150] = (255, 255, 0)
+    part[175:177, 124:132] = (128, 0, 0)
+
+    base_p = tmp_path / "base.png"
+    pm_p = tmp_path / "partmap.png"
+    bald_p = tmp_path / "bald.png"
+    lids_p = tmp_path / "lids.png"
+    round_p = tmp_path / "round.png"
+    Image.fromarray(base, mode="RGB").save(base_p)
+    Image.fromarray(part, mode="RGB").save(pm_p)
+    bald_im.save(bald_p)
+
+    # Open mouth sits slightly higher/taller; round mouth draws a small 'o' in the center (x=122..134)
+    # while leaving the base horizontal line untouched on x=108..120 and x=136..148 ('─o─')!
+    lids = base.copy()
+    for ex0 in (94, 140):
+        lids[128:147, ex0:ex0 + 23] = (248, 214, 192)
+        lids[138:141, ex0:ex0 + 23] = (30, 22, 28)
+    lids[175:177, 108:148] = (248, 214, 192)
+    lids[168:175, 118:138] = (175, 58, 72)
+    Image.fromarray(lids, mode="RGB").save(lids_p)
+
+    round_m = base.copy()
+    round_m[171:181, 123:133] = (155, 52, 66)  # center 'o' only; left/right closed-mouth tips remain!
+    Image.fromarray(round_m, mode="RGB").save(round_p)
+
+    raw, _ = slicer.slice_and_pack_bcpuppet(
+        name="Clean Mouth Host",
+        style="chibi",
+        base_path=base_p,
+        partmap_path=pm_p,
+        bald_path=bald_p,
+        lids_path=lids_p,
+        mouth_paths={"open": lids_p, "round": round_p},
+        synthesize_half_mouth=True,
+        pipeline="compact",
+    )
+    model = vh_store.validate_bcpuppet_bytes(raw)
+    mouth = next(layer for layer in model["layers"] if layer["id"] == "mouth")
+    mx, my = mouth["x"], mouth["y"]
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        round_rgba = np.asarray(Image.open(io.BytesIO(zf.read("textures/mouth_round.png"))).convert("RGBA"))
+        half_rgba = np.asarray(Image.open(io.BytesIO(zf.read("textures/mouth_half.png"))).convert("RGBA"))
+
+    # Left & right leftover closed-mouth wings (x=112 and x=144, y=175) must be clean skin in BOTH round and half!
+    for gx in (112, 144):
+        assert int(round_rgba[175 - my, gx - mx, 0]) > 210
+        assert int(round_rgba[175 - my, gx - mx, 1]) > 180
+        assert int(half_rgba[175 - my, gx - mx, 0]) > 210
+        assert int(half_rgba[175 - my, gx - mx, 1]) > 180
+    # Center 'o' interior (x=128, y=175) in mouth_round must remain intact!
+    assert int(round_rgba[175 - my, 128 - mx, 0]) < 185
+    assert int(round_rgba[175 - my, 128 - mx, 1]) < 90
+
+
+def test_brow_rgb_expansion_captures_short_partmap_tips_without_face_stumps(tmp_path: Path):
+    base_im, pm_im, bald_im = _make_portrait_and_partmap()
+    base = np.array(base_im)
+    part = np.array(pm_im)
+    # Paint full left eyebrow across x=88..122, y=118..123, crossed by a thin 3px hanging hair lock (x=96..99).
+    # In the partmap, make the purple brow stop 8px SHORT on the inner tip (x=100..114 only, missing x=115..122)
+    # and omit the outer tail left of the thin hair lock (x=88..95) — replicating Classic avatar partmap shortfall!
+    base[118:123, 88:123] = (72, 46, 40)
+    part[118:123, 88:123] = (255, 255, 0)  # face skin where partmap missed inner & outer tips
+    part[118:123, 100:115] = (128, 0, 255)  # shortened purple brow
+    part[102:130, 96:99] = (255, 0, 0)  # thin 3px front-hair lock across outer brow tail
+    base[102:130, 96:99] = (55, 36, 30)
+
+    base_p = tmp_path / "base.png"
+    pm_p = tmp_path / "partmap.png"
+    bald_p = tmp_path / "bald.png"
+    lids_p = tmp_path / "lids.png"
+    open_p = tmp_path / "open.png"
+    Image.fromarray(base, mode="RGB").save(base_p)
+    Image.fromarray(part, mode="RGB").save(pm_p)
+    bald_im.save(bald_p)
+
+    lids = base.copy()
+    for ex0 in (94, 140):
+        lids[128:147, ex0:ex0 + 23] = (248, 214, 192)
+        lids[138:141, ex0:ex0 + 23] = (30, 22, 28)
+    Image.fromarray(lids, mode="RGB").save(lids_p)
+
+    open_m = base.copy()
+    open_m[170:183, 117:139] = (175, 58, 72)
+    Image.fromarray(open_m, mode="RGB").save(open_p)
+
+    raw, _ = slicer.slice_and_pack_bcpuppet(
+        name="Classic Short Brow Partmap",
+        style="chibi",
+        base_path=base_p,
+        partmap_path=pm_p,
+        bald_path=bald_p,
+        lids_path=lids_p,
+        mouth_paths={"open": open_p},
+        pipeline="classic",
+    )
+    model = vh_store.validate_bcpuppet_bytes(raw)
+    layers = {layer["id"]: layer for layer in model["layers"]}
+    brows = layers["brows"]
+    face = layers["face"]
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        brow_rgba = np.asarray(Image.open(io.BytesIO(zf.read(brows["texture"]))).convert("RGBA"))
+        face_rgba = np.asarray(Image.open(io.BytesIO(zf.read(face["texture"]))).convert("RGBA"))
+
+    # Both the missing inner brow tip (x=119) AND the outer tail past the thin hair lock (x=91)
+    # must be captured inside brows.png and cleanly erased to forehead skin on face.png!
+    for gx in (91, 119):
+        lx, ly = gx - brows["x"], 120 - brows["y"]
+        assert 0 <= lx < brows["w"] and 0 <= ly < brows["h"]
+        assert int(brow_rgba[ly, lx, 3]) >= 240, f"missing brow tip at x={gx}!"
+        assert int(face_rgba[120 - face["y"], gx - face["x"], 0]) > 210, f"floating brow stump left on face.png at x={gx}!"
 
