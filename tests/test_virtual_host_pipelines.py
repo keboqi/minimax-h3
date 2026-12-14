@@ -962,3 +962,49 @@ def test_asymmetric_ear_does_not_slice_inner_brow_tip_at_head_cx(tmp_path: Path)
     assert int(brow_rgba[120 - brows["y"], 119 - brows["x"], 3]) >= 240
     assert int(face_rgba[120 - face["y"], 119 - face["x"], 0]) > 210
 
+
+def test_eye_closed_cut_does_not_expand_into_nose_or_muzzle_motion(tmp_path: Path):
+    base_im, pm_im, bald_im = _make_portrait_and_partmap()
+    base = np.array(base_im)
+    part = np.array(pm_im)
+    # Add cartoon black nose/muzzle line right below the eyes (y=156..164) in base & partmap (`lashes` black)
+    # and shift it in `mux_lids_open` — replicating cartoon characters (e.g. monkey muzzle) where blink+open
+    # subtly moves nose wrinkles below the eyes.
+    base[156:162, 108:148] = (20, 16, 14)
+    part[156:162, 108:148] = (0, 0, 0)
+
+    base_p = tmp_path / "base.png"
+    pm_p = tmp_path / "partmap.png"
+    bald_p = tmp_path / "bald.png"
+    lids_p = tmp_path / "lids.png"
+    Image.fromarray(base, mode="RGB").save(base_p)
+    Image.fromarray(part, mode="RGB").save(pm_p)
+    bald_im.save(bald_p)
+
+    lids = base.copy()
+    for ex0 in (94, 140):
+        lids[128:147, ex0:ex0 + 23] = (248, 214, 192)
+        lids[138:141, ex0:ex0 + 23] = (30, 22, 28)
+    # Shifted nose/muzzle wrinkle connected to eye diff zone + open mouth
+    lids[147:165, 108:148] = (220, 170, 145)
+    lids[170:183, 117:139] = (175, 58, 72)
+    Image.fromarray(lids, mode="RGB").save(lids_p)
+
+    raw, _ = slicer.slice_and_pack_bcpuppet(
+        name="Cartoon Muzzle Host",
+        style="cartoon",
+        base_path=base_p,
+        partmap_path=pm_p,
+        bald_path=bald_p,
+        lids_path=lids_p,
+        mouth_paths={"open": lids_p},
+        synthesize_half_mouth=True,
+        pipeline="compact",
+    )
+    model = vh_store.validate_bcpuppet_bytes(raw)
+    layers = {layer["id"]: layer for layer in model["layers"]}
+    for lid_id in ("eye_L_closed", "eye_R_closed"):
+        lid = layers[lid_id]
+        # Eye ends at y=147; closed lid box must stay tightly around the eye and NOT swallow the nose at y=162!
+        assert lid["y"] + lid["h"] <= 161, f"{lid_id} expanded down into nose: {lid}"
+

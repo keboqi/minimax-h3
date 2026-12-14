@@ -990,11 +990,46 @@ def slice_and_pack_bcpuppet(
             & (yy >= max(0, ay - pad_y))
             & (yy < min(ch, ay + ah + pad_y))
         )
-        pm_eye_m = (sclera_m | iris_m | lashes_m) & eye_gate
-        e_m = (diff_eye_m & eye_gate) if int((diff_eye_m & eye_gate).sum()) >= 36 else pm_eye_m
+        eye_core = _largest_component((sclera_m | iris_m) & eye_gate)
+        if not np.any(eye_core):
+            eye_core = (sclera_m | iris_m) & eye_gate
+        if np.any(eye_core):
+            # Keep only lash/eyelid outlines directly attached to this eye's sclera/iris within a tight margin
+            # so disconnected cartoon nose-bridge, nostril, or muzzle lines never inflate the eye cut.
+            eye_lashes = _components_touching_seed(lashes_m & eye_gate, _dilate_mask(eye_core, 5), bridge_size=3)
+            ec_box = _bbox_of(eye_core, pad=0)
+            if ec_box:
+                ecx, ecy, ecw, ech = ec_box
+                tight_lash_win = (
+                    (xx >= ecx - max(6, int(ecw * 0.24)))
+                    & (xx < ecx + ecw + max(6, int(ecw * 0.24)))
+                    & (yy >= ecy - max(6, int(ech * 0.24)))
+                    & (yy < ecy + ech + max(3, int(ech * 0.12)))
+                )
+                eye_lashes &= tight_lash_win
+            pm_eye_m = eye_core | eye_lashes
+        else:
+            pm_eye_m = (sclera_m | iris_m | lashes_m) & eye_gate
+        # Clip blink diff to a tight window around pm_eye_m (upper lid closes down to the lower rim,
+        # never below it!) so muzzle/nose/cheek motion in multiplexed edits never inflates eye_closed downward.
+        pm_box = _bbox_of(pm_eye_m, pad=0)
+        if pm_box:
+            px0, py0, pw0, ph0 = pm_box
+            tight_lid_win = (
+                side_mask
+                & (xx >= max(0, px0 - max(4, int(pw0 * 0.16))))
+                & (xx < min(cw, px0 + pw0 + max(4, int(pw0 * 0.16))))
+                & (yy >= max(0, py0 - max(4, int(ph0 * 0.16))))
+                & (yy < min(ch, py0 + ph0 + max(2, int(ph0 * 0.06))))
+            )
+            e_m = (diff_eye_m & tight_lid_win) if int((diff_eye_m & tight_lid_win).sum()) >= 36 else pm_eye_m
+            eye_pad = max(5, min(10, int(round(min(pw0, ph0) * 0.12))))
+        else:
+            e_m = (diff_eye_m & eye_gate) if int((diff_eye_m & eye_gate).sum()) >= 36 else pm_eye_m
+            eye_pad = 10
         if not np.any(e_m):
             e_m = pm_eye_m
-        e_box = _bbox_of(e_m | pm_eye_m, pad=10)
+        e_box = _bbox_of(e_m | pm_eye_m, pad=eye_pad)
         if not e_box:
             continue
         ex, ey, ew, eh = e_box
