@@ -694,3 +694,111 @@ test("transcript follows overlapping voices and backward seeks", () => {
     assert.deepEqual(buttons.map(b => b.active), expected);
   }
 });
+
+test("Mix & Export auto-builds missing stems once, skips rebuild when current, and Play builds on demand", async () => {
+  const nodes = new Map();
+  const makeNode = (id = "") => ({
+    id, value: "", textContent: "", title: "", disabled: false, hidden: false,
+    dataset: {}, style: {}, attrs: {}, children: [], options: [], listeners: {},
+    classList: { toggle() {}, add() {}, remove() {} },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    removeAttribute(k) { delete this.attrs[k]; },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    replaceChildren(...items) { this.children = items; },
+    async click() { for (const fn of this.listeners.click || []) await fn({ currentTarget: this, preventDefault() {} }); },
+  });
+  const $ = (id) => { if (!nodes.has(id)) nodes.set(id, makeNode(id)); return nodes.get(id); };
+  const server = {
+    project_id: "pod_mix", title: "Mix UX", language: "en", input_mode: "topic", export_sample_rate: 32000,
+    serving: { backend: "haru_vllm", port: 8098, model_path: "m", sleep_mode: "auto", parallel_scenes: 1, max_model_len: 32768 },
+    speakers: { host_a: { name: "Alex", pan: -0.2, volume_db: -0.5 }, host_b: { name: "Maya", pan: 0.2, volume_db: -0.5 } },
+    sfx_bus: { pan: 0, gain_db: 0 },
+    music_bus: { enabled: false, file: "", ducking: false, duck_depth_db: 7.5, pan: 0, gain_db: -6.0 },
+    scenes: [{ scene_id: "sc_01", title: "Opening", duration_samples: 24000, stems: { host_a_wav: "scenes/sc_01/host_a.wav", host_b_wav: "scenes/sc_01/host_b.wav", sfx_wav: "scenes/sc_01/sfx.wav" }, sfx_cues: [], words: [] }],
+  };
+  let mixCalls = 0;
+  let startedAt = null;
+  let unlocked = 0;
+  const api = {
+    request: async () => ({ project: structuredClone(server) }),
+    post: async (url) => {
+      assert.match(url, /project\/mix/);
+      mixCalls += 1;
+      return {
+        project: structuredClone(server),
+        timeline: { total_ms: 1000, total_seconds: 1, scenes: [{ scene_id: "sc_01", start_ms: 0, rendered_stems: true, stems_sig: "100:b2_aa", sfx_sig: "" }], words: [], sfx_cues: [] },
+        exports: { track_1_host_a: true, track_2_host_b: true, track_3_sfx: true, track_4_music: false, podcast_master_stereo: true },
+        mix_stamp: "track_1_host_a:100:b2_aa",
+        status: "Built 3-bus stems + stereo master",
+      };
+    },
+  };
+  const fakeMixer = {
+    pan: { a: -0.2, b: 0.2, sfx: 0, music: 0 },
+    vol: { a: 0.95, b: 0.95, sfx: 1, music: 0.5 },
+    playing: false, offsetSec: 0, durationSec: 1,
+    stop() {}, syncFromProject() {}, invalidateCache() {}, applyBusRouting() {},
+    prepareStreams() {}, renderTranscriptScene() {}, updateKaraokeAt() {},
+    unlockAudio() { unlocked += 1; },
+    async startAt(sec) { startedAt = sec; },
+  };
+  const toasts = [];
+  const context = {
+    crypto,
+    window: {
+      H3PageCommon: {
+        $: $, h: (tag, attrs = {}) => ({ tag, ...attrs }), fmtTime: String,
+        createToast: () => ({ toast(msg, err) { toasts.push({ msg, err }); }, guard: (fn) => fn }),
+        createClient: () => api,
+        renderGlobalLlmBanner: () => {}, watchGlobalLlm: () => {},
+        confirmModal: async () => true,
+      },
+      H3PodcastMixer: { createMixer: () => fakeMixer },
+      H3PodcastLive: { createLiveController: () => ({ bindEvents() {}, resetForProjectSwitch() {}, render() {}, getHeardAudioClockSec: () => 0 }) },
+      H3AvatarRenderer: null, H3AvatarPicker: null,
+      addEventListener() {},
+    },
+    document: { documentElement: $("html"), querySelectorAll: () => [], addEventListener() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    queueMicrotask, setTimeout, clearTimeout, setInterval, clearInterval, structuredClone, URLSearchParams, console,
+  };
+  const source = readFileSync(new URL("../h3_ui/podcast/page/app.js", import.meta.url), "utf8");
+  vm.runInNewContext(source.replace("  init();", `
+    globalThis.harness = { state, renderStep5Mix, setProjectPayload };
+    showRunProgress = () => {};
+    ensureOfflineAvatarTracks = async () => {};
+  `), context);
+  const { state, renderStep5Mix } = context.harness;
+  state.step = "mix";
+  state.project = structuredClone(server);
+  state.savedProject = structuredClone(server);
+  state.timeline = {
+    total_ms: 1000, total_seconds: 1,
+    scenes: [{ scene_id: "sc_01", start_ms: 0, rendered_stems: true, stems_sig: "100:b2_aa", sfx_sig: "" }],
+    words: [], sfx_cues: [],
+  };
+
+  // 1) When stems are already built on reopen, entering Mix & Export does NOT rebuild.
+  state.exports = { track_1_host_a: true, track_2_host_b: true, track_3_sfx: true, podcast_master_stereo: true };
+  state.mixStamp = "track_1_host_a:100:b2_aa";
+  renderStep5Mix();
+  assert.equal(mixCalls, 0);
+  assert.equal($("btn-mix-play").disabled, false);
+
+  // 2) When stems are rendered but unbuilt, entering Mix & Export auto-builds once.
+  state.exports = { track_1_host_a: false, track_2_host_b: false, track_3_sfx: false, podcast_master_stereo: false };
+  state.mixStamp = "";
+  renderStep5Mix();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(mixCalls, 1);
+  assert.equal(state.exports.track_1_host_a, true);
+  assert.equal($("btn-mix-play").disabled, false);
+
+  // 3) Clicking Play while unbuilt unlocks audio, builds on demand, and starts playback.
+  state.exports = { track_1_host_a: false, track_2_host_b: false, track_3_sfx: false, podcast_master_stereo: false };
+  state.mixStamp = "";
+  await $("btn-mix-play").click();
+  assert.equal(unlocked, 1);
+  assert.equal(mixCalls, 2);
+  assert.equal(startedAt, 0);
+});

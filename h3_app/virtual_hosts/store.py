@@ -1160,9 +1160,11 @@ def build_episode_avatar_tracks(
     words_a = [w for w in all_words if w.get("speaker") == "host_a"]
     words_b = [w for w in all_words if w.get("speaker") == "host_b"]
 
+    from h3_app.podcast.schema import file_signature
+
     sig_parts = [
-        f"{t1.stat().st_size}:{t1.stat().st_mtime_ns}",
-        f"{t2.stat().st_size}:{t2.stat().st_mtime_ns}",
+        file_signature(t1),
+        file_signature(t2),
         f"w:{len(words_a)}:{len(words_b)}",
     ]
     sig = hashlib.sha1("|".join(sig_parts).encode("utf-8")).hexdigest()[:16]

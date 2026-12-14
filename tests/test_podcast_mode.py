@@ -3561,6 +3561,152 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertTrue(rebuilt["exports"]["podcast_master_stereo"])
         self.assertNotEqual(rebuilt["mix_stamp"], stamp)
 
+    def test_mix_mp3_cache_and_alignment_survive_mtime_drift_and_volume_remount(self) -> None:
+        self.client.get("/podcast/")
+        created = self.client.post("/podcast/api/projects", json={"title": "Remount Persist Test", "example": True})
+        self.assertEqual(created.status_code, 200)
+        proj = created.json()["project"]
+        pid = proj["project_id"]
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        pdir = store.project_dir(pid)
+
+        sr = schema.SAMPLE_RATE_NATIVE
+        tone_a = (0.15 * np.sin(2.0 * np.pi * 220.0 * np.arange(sr * 2) / sr)).astype(np.float32)
+        tone_b = (0.15 * np.sin(2.0 * np.pi * 330.0 * np.arange(sr * 2) / sr)).astype(np.float32)
+        for sc in proj["scenes"]:
+            pcm.write_wav(tone_a, sr, schema.resolve_project_file(pdir, sc["stems"]["host_a_wav"]))
+            pcm.write_wav(tone_b, sr, schema.resolve_project_file(pdir, sc["stems"]["host_b_wav"]))
+
+        def _mark_aligned(p):
+            for sc in p["scenes"]:
+                sc["duration_samples"] = len(tone_a)
+                sc["words"] = [{"id": f"{sc['scene_id']}_w0", "speaker": "host_a", "word": "hello", "start_ms": 0, "end_ms": 400}]
+                sc["aligned_stems_sig"] = schema.scene_stems_signature(pdir, sc)
+
+        store.edit(pid, _mark_aligned)
+
+        with mock.patch("h3_app.gpu_runtime.persist_caches") as persist_mock:
+            mix_res = self.client.post(f"/podcast/api/project/mix?id={pid}", json={})
+            self.assertEqual(mix_res.status_code, 200, mix_res.text)
+            persist_mock.assert_called_once()
+        stamp = mix_res.json()["mix_stamp"]
+        self.assertTrue(stamp)
+
+        # Warm avatar lip-sync track cache once.
+        av1 = self.client.get(f"/podcast/api/project/avatar-tracks?id={pid}&v={stamp}")
+        self.assertEqual(av1.status_code, 200, av1.text)
+
+        # Simulate a Modal container redeploy / volume remount: truncate & shift mtime_ns on every
+        # WAV file AND clear the in-memory signature cache.
+        for wav in pdir.rglob("*.wav"):
+            st = wav.stat()
+            shifted_s = (st.st_mtime_ns // 1_000_000_000) + 120
+            os.utime(wav, ns=(shifted_s * 1_000_000_000, shifted_s * 1_000_000_000))
+        with schema._FILE_SIG_CACHE_LOCK:
+            schema._FILE_SIG_CACHE.clear()
+
+        reopened = self.client.get(f"/podcast/api/project?id={pid}").json()
+        self.assertTrue(reopened["exports"]["track_1_host_a"])
+        self.assertTrue(reopened["exports"]["track_2_host_b"])
+        self.assertTrue(reopened["exports"]["track_3_sfx"])
+        self.assertTrue(reopened["exports"]["podcast_master_stereo"])
+        self.assertEqual(reopened["mix_stamp"], stamp)
+        for row in reopened["timeline"]["scenes"]:
+            self.assertFalse(row["stale_alignment"])
+            self.assertFalse(row["needs_align"])
+
+        # Cached MP3 playback must still hit without re-running ffmpeg.
+        url = f"/podcast/api/project/audio/track_1_host_a?id={pid}&v={stamp}&format=mp3"
+        with mock.patch.object(post, "run_media_process", side_effect=AssertionError("re-encoded after remount")):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers["content-type"], "audio/mpeg")
+
+        # Avatar lip-sync tracks must also hit disk cache after mtime drift.
+        from h3_app.virtual_hosts import store as vh_store
+        with mock.patch.object(vh_store, "extract_offline_lip_track", side_effect=AssertionError("re-analyzed avatar tracks")):
+            av2 = self.client.get(f"/podcast/api/project/avatar-tracks?id={pid}&v={stamp}")
+            self.assertEqual(av2.status_code, 200)
+
+        # A real content edit of the exact same byte length and same mtime MUST still invalidate.
+        p0 = schema.resolve_project_file(pdir, proj["scenes"][0]["stems"]["host_a_wav"])
+        before_st = p0.stat()
+        alt_tone = (0.15 * np.sin(2.0 * np.pi * 440.0 * np.arange(sr * 2) / sr)).astype(np.float32)
+        pcm.write_wav(alt_tone, sr, p0)
+        os.utime(p0, ns=(before_st.st_atime_ns, before_st.st_mtime_ns))
+        with schema._FILE_SIG_CACHE_LOCK:
+            schema._FILE_SIG_CACHE.clear()
+        invalidated = self.client.get(f"/podcast/api/project?id={pid}").json()
+        self.assertFalse(any(invalidated["exports"].values()))
+        self.assertEqual(invalidated["mix_stamp"], "")
+
+    def test_legacy_mtime_mix_and_alignment_markers_survive_second_truncation(self) -> None:
+        self.client.get("/podcast/")
+        created = self.client.post("/podcast/api/projects", json={"title": "Legacy Marker Test", "example": True})
+        self.assertEqual(created.status_code, 200)
+        proj = created.json()["project"]
+        pid = proj["project_id"]
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        pdir = store.project_dir(pid)
+
+        sr = schema.SAMPLE_RATE_NATIVE
+        tone_a = (0.15 * np.sin(2.0 * np.pi * 220.0 * np.arange(sr) / sr)).astype(np.float32)
+        tone_b = (0.15 * np.sin(2.0 * np.pi * 330.0 * np.arange(sr) / sr)).astype(np.float32)
+        for sc in proj["scenes"]:
+            pcm.write_wav(tone_a, sr, schema.resolve_project_file(pdir, sc["stems"]["host_a_wav"]))
+            pcm.write_wav(tone_b, sr, schema.resolve_project_file(pdir, sc["stems"]["host_b_wav"]))
+
+        mix_res = self.client.post(f"/podcast/api/project/mix?id={pid}", json={})
+        self.assertEqual(mix_res.status_code, 200, mix_res.text)
+        proj = store.load(pid)
+
+        # Rewrite mix_sources.json and aligned_stems_sig using legacy nanosecond mtime signatures,
+        # then truncate on-disk mtimes to whole seconds (as Modal Volume v1 does on remount).
+        def _legacy_sig(path: Path) -> str:
+            if not path.is_file():
+                return ""
+            st = path.stat()
+            return f"{st.st_size}:{(st.st_mtime_ns // 1_000_000_000) * 1_000_000_000 + 654321987}"
+
+        legacy_sources = {
+            "scenes": [
+                [sc["scene_id"], f"{_legacy_sig(pdir / sc['stems']['host_a_wav'])}|{_legacy_sig(pdir / sc['stems']['host_b_wav'])}"]
+                for sc in proj["scenes"]
+            ],
+            "sfx": [_legacy_sig(pdir / sc["stems"]["sfx_wav"]) for sc in proj["scenes"]],
+            "music": "",
+            "music_path": "",
+            "duck_depth_db": None,
+            "export_sample_rate": int(proj["export_sample_rate"]),
+        }
+        legacy_outputs = {name: _legacy_sig(pdir / "export" / f"{name}.wav") for name in post.MIX_TRACKS}
+        schema.atomic_write_json(pdir / "export" / "mix_sources.json", {
+            "sources": legacy_sources,
+            "outputs": legacy_outputs,
+            "levels": post._master_levels(proj),
+        })
+
+        def _set_legacy_align(p):
+            for idx, sc in enumerate(p["scenes"]):
+                sc["words"] = [{"id": f"{sc['scene_id']}_w0", "speaker": "host_a", "word": "ok", "start_ms": 0, "end_ms": 200}]
+                sc["aligned_stems_sig"] = legacy_sources["scenes"][idx][1]
+
+        store.edit(pid, _set_legacy_align)
+
+        for wav in pdir.rglob("*.wav"):
+            st = wav.stat()
+            sec = st.st_mtime_ns // 1_000_000_000
+            os.utime(wav, ns=(sec * 1_000_000_000, sec * 1_000_000_000))
+
+        reopened = self.client.get(f"/podcast/api/project?id={pid}").json()
+        self.assertTrue(reopened["exports"]["track_1_host_a"])
+        self.assertTrue(reopened["exports"]["track_2_host_b"])
+        self.assertTrue(reopened["exports"]["podcast_master_stereo"])
+        self.assertTrue(reopened["mix_stamp"])
+        for row in reopened["timeline"]["scenes"]:
+            self.assertFalse(row["stale_alignment"])
+            self.assertFalse(row["needs_align"])
+
     def test_regenerated_scene_detected_as_needing_realignment(self) -> None:
         self.client.get("/podcast/")
         created = self.client.post("/podcast/api/projects", json={"title": "Realign Detect Test", "example": True})

@@ -11,7 +11,7 @@ from typing import Any, Callable
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 
-from h3_app import audio_tools
+from h3_app import audio_tools, gpu_runtime
 from h3_app.audio import background_music as bgm_store
 from h3_app.audio import preset_files
 from h3_app.audio import speakers as shared_speakers
@@ -36,6 +36,7 @@ from h3_gpu import CPU_ONLY_MESSAGE, gpu_profile, haru_context_options, is_cpu_o
 from ..page_fields import global_llm_summary
 from ..page_routes import (
     PageRun,
+    commit_shared_volume,
     file_response,
     found,
     install_static_page,
@@ -261,6 +262,12 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def scenario_store() -> podcast_live.LiveScenarioStore:
         return podcast_live.LiveScenarioStore.for_runtime(services.runtime())
 
+    def _persist_podcast_volume() -> None:
+        if callable(getattr(app.state, "commit_volume", None)):
+            commit_shared_volume(app)
+        else:
+            gpu_runtime.persist_caches()
+
     def _mix_export_stamp(outputs: dict[str, str]) -> str:
         # Faders can invalidate the master without changing any playback stream.
         return "|".join(f"{name}:{sig}" for name, sig in outputs.items() if name != post.MASTER)
@@ -457,7 +464,11 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         # Never let a stale browser auto-save resurrect old word timestamps
                         # after a chapter's stems were regenerated or restored on the server.
                         if (
-                            (inc_sig and disk_sig and inc_sig != disk_sig)
+                            (
+                                inc_sig
+                                and disk_sig
+                                and not podcast_schema.scene_stems_signature_matches(inc_sig, pdir, prev, current=disk_sig)
+                            )
                             or (
                                 not (prev.get("words") or [])
                                 and int(prev.get("duration_samples") or 0) != int(inc.get("duration_samples") or 0)
@@ -1013,6 +1024,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 report=lambda m: setattr(active_run, "status", m),
             )
             _set_run_progress(active_run.id, stage="Render complete", current=len(indices), total=len(indices), percent=100, active_scenes=[])
+            _persist_podcast_volume()
             if takes_count > 1 and len(indices) == 1:
                 done_sid = cur["scenes"][indices[0]]["scene_id"]
                 active_run.message = (
@@ -1155,6 +1167,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 post.composite_scene_sfx(proj, pdir, idx)
 
         st.edit(id, _restore)
+        _persist_podcast_volume()
         return {
             **project_payload(owner, id),
             "restored_take_id": take_id,
@@ -1289,6 +1302,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                     active_scenes=[],
                 )
             active_run.message = f"Aligned {total_words} words across {total_scenes} isolated dual-stem scene(s)."
+            _persist_podcast_volume()
             active_run.status = "Done."
             yield active_run.status
 
@@ -1358,6 +1372,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             refine_meta.update(meta)
 
         st.edit(id, _apply)
+        _persist_podcast_volume()
         return {
             **project_payload(owner, id),
             "refine": refine_meta,
@@ -1458,6 +1473,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                     active_scenes=[],
                 )
             if refined_scenes > 0:
+                _persist_podcast_volume()
                 active_run.message = (
                     f"AI Auto-Cut refined {refined_scenes}/{total_scenes} chapter(s): "
                     f"{total_cuts} edit(s), -{total_removed_s:.1f}s removed (raw takes archived)."
@@ -1645,6 +1661,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 )
                 active_run.revision += 1
             _set_run_progress(active_run.id, stage="SFX complete", current=total_cues, total=max(1, total_cues), percent=100, active_scenes=[])
+            _persist_podcast_volume()
             active_run.message = "Track 3 SFX stem(s) synthesized and composited."
             active_run.status = "Done."
             yield active_run.status
@@ -1671,6 +1688,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         pdir = st.project_dir(id)
         for idx in _resolve_scene_indices(proj, body.get("scene_id")):
             post.composite_scene_sfx(proj, pdir, idx)
+        _persist_podcast_volume()
         return {**project_payload(owner, id), "status": "Recomposited isolated Track 3 SFX stem (0 GB VRAM)."}
 
     # --- Step 5: 3-Bus Mixdown, Audio Streaming, Subtitles & Export Bundle ---
@@ -1716,6 +1734,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
 
         if previous != durations:
             st.edit(id, sync_durations)
+        _persist_podcast_volume()
         payload = project_payload(owner, id)
         if not payload["exports"][post.MASTER]:
             raise H3Error("Episode changed while preparing playback. Rebuild the mix.")
@@ -1898,6 +1917,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         proj = st.load(id)
         pdir = st.project_dir(id)
         zip_path = post.build_export_bundle_zip(proj, pdir)
+        _persist_podcast_volume()
         return file_response(
             zip_path,
             cache="no-store",
@@ -1956,6 +1976,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         writer_kwargs=_writer_kwargs,
         serve_audio=_serve_audio,
         prewarm_mix_mp3s=_prepare_mix_mp3s,
+        persist_volume=_persist_podcast_volume,
     )
 
     # --- Virtual Host (`.bcpuppet`) Shared Store & Routes ---

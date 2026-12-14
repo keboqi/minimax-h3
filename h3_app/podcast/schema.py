@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 import threading
 from typing import Any, Callable
@@ -1370,19 +1373,98 @@ def estimate_scene_samples(scene: dict[str, Any], sample_rate: int = SAMPLE_RATE
     return frames * FRAME_SAMPLES
 
 
+_FILE_SIG_CACHE_LOCK = threading.Lock()
+_FILE_SIG_CACHE: OrderedDict[tuple[str, int, int], str] = OrderedDict()
+_FILE_SIG_CACHE_MAX = 4096
+_LEGACY_FILE_SIG_RE = re.compile(r"^(\d+):(\d+)$")
+
+
 def file_signature(path: Path | None) -> str:
-    """Return a size+mtime fingerprint for a single on-disk media file, or empty string if absent."""
+    """Return a content-based size+blake2b fingerprint for a media file, or empty string if absent.
+
+    Cached in memory by `(resolved_path, size, mtime_ns)` so repeat checks cost a single stat(),
+    while persisted markers stay valid across Modal volume commits/remounts, redeploys, and copies
+    where filesystem mtime precision changes.
+    """
     if path is None:
         return ""
     try:
-        st = path.stat()
+        resolved = path.resolve()
+        st = resolved.stat()
     except OSError:
         return ""
-    return f"{st.st_size}:{st.st_mtime_ns}"
+    if not stat.S_ISREG(st.st_mode):
+        return ""
+    cache_key = (str(resolved), st.st_size, st.st_mtime_ns)
+    with _FILE_SIG_CACHE_LOCK:
+        cached = _FILE_SIG_CACHE.get(cache_key)
+        if cached is not None:
+            _FILE_SIG_CACHE.move_to_end(cache_key)
+            return cached
+    try:
+        digest = hashlib.blake2b(digest_size=12)
+        with resolved.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        after = resolved.stat()
+    except OSError:
+        return ""
+    sig = f"{after.st_size}:b2_{digest.hexdigest()}"
+    if after.st_size == st.st_size and after.st_mtime_ns == st.st_mtime_ns:
+        with _FILE_SIG_CACHE_LOCK:
+            _FILE_SIG_CACHE[cache_key] = sig
+            _FILE_SIG_CACHE.move_to_end(cache_key)
+            while len(_FILE_SIG_CACHE) > _FILE_SIG_CACHE_MAX:
+                _FILE_SIG_CACHE.popitem(last=False)
+    return sig
+
+
+def file_signature_matches(recorded: str, path: Path | None, *, current: str | None = None) -> bool:
+    """Compare a recorded file signature against ``path``, supporting legacy `size:mtime_ns` markers."""
+    rec = str(recorded or "").strip()
+    cur = file_signature(path) if current is None else str(current or "").strip()
+    if not rec and not cur:
+        return True
+    if not rec or not cur:
+        return False
+    if rec == cur:
+        return True
+    if path is None:
+        return False
+    m = _LEGACY_FILE_SIG_RE.match(rec)
+    if not m:
+        return False
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    rec_size, rec_ns = int(m.group(1)), int(m.group(2))
+    if st.st_size != rec_size:
+        return False
+    if st.st_mtime_ns == rec_ns:
+        return True
+    # Modal Volumes may truncate mtime_ns to whole seconds across container remounts.
+    return st.st_mtime_ns % 1_000_000_000 == 0 and (st.st_mtime_ns // 1_000_000_000) == (rec_ns // 1_000_000_000)
+
+
+def _scene_has_stems(project_dir: Path | None, scene: dict[str, Any]) -> bool:
+    if project_dir is None:
+        return False
+    stems = scene.get("stems") if isinstance(scene.get("stems"), dict) else {}
+    rel_a = str(stems.get("host_a_wav") or "").strip()
+    rel_b = str(stems.get("host_b_wav") or "").strip()
+    if not rel_a or not rel_b:
+        return False
+    return (project_dir / rel_a).is_file() and (project_dir / rel_b).is_file()
 
 
 def scene_stems_signature(project_dir: Path | None, scene: dict[str, Any]) -> str:
-    """Return a size+mtime fingerprint of a scene's on-disk Host A / Host B WAV stems."""
+    """Return a content-based fingerprint of a scene's on-disk Host A / Host B WAV stems."""
     if project_dir is None:
         return ""
     stems = scene.get("stems") if isinstance(scene.get("stems"), dict) else {}
@@ -1395,6 +1477,33 @@ def scene_stems_signature(project_dir: Path | None, scene: dict[str, Any]) -> st
     if not sig_a or not sig_b:
         return ""
     return f"{sig_a}|{sig_b}"
+
+
+def scene_stems_signature_matches(
+    recorded: str,
+    project_dir: Path | None,
+    scene: dict[str, Any],
+    *,
+    current: str | None = None,
+) -> bool:
+    """Compare a recorded `host_a|host_b` stem signature against disk, supporting legacy mtime markers."""
+    rec = str(recorded or "").strip()
+    cur = scene_stems_signature(project_dir, scene) if current is None else str(current or "").strip()
+    if not rec and not cur:
+        return True
+    if not rec or not cur:
+        return False
+    if rec == cur:
+        return True
+    if project_dir is None or "|" not in rec:
+        return False
+    rec_a, rec_b = rec.split("|", 1)
+    stems = scene.get("stems") if isinstance(scene.get("stems"), dict) else {}
+    rel_a = str(stems.get("host_a_wav") or "").strip()
+    rel_b = str(stems.get("host_b_wav") or "").strip()
+    if not rel_a or not rel_b:
+        return False
+    return file_signature_matches(rec_a, project_dir / rel_a) and file_signature_matches(rec_b, project_dir / rel_b)
 
 
 def mix_sources(project: dict[str, Any], project_dir: Path) -> dict[str, Any]:
@@ -1500,7 +1609,7 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
             rendered_stems
             and sorted_words
             and (
-                (aligned_sig and stems_sig and aligned_sig != stems_sig)
+                (aligned_sig and stems_sig and not scene_stems_signature_matches(aligned_sig, project_dir, scene, current=stems_sig))
                 or (not is_estimated and dur_ms > 0 and max_word_end_ms > dur_ms + 750)
             )
         )
@@ -1792,7 +1901,7 @@ class PodcastStore:
                 # The picker needs counts and duration only, never word/cue timelines.
                 sr = data["sample_rate_native"]
                 samples = sum(sc["duration_samples"] or estimate_scene_samples(sc, sr) for sc in data["scenes"])
-                rendered = sum(bool(scene_stems_signature(folder, sc)) for sc in data["scenes"])
+                rendered = sum(bool(_scene_has_stems(folder, sc)) for sc in data["scenes"])
                 items.append({
                     "project_id": data["project_id"],
                     "title": data["title"],

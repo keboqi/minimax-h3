@@ -139,6 +139,7 @@
     refineProposals: {},
     refinePreview: { sceneId: "", cutId: "", a: null, b: null, timer: null },
     dirty: false,
+    autoMixAttemptKey: "",
     busyOps: new Set(),
     activeRun: null,
     lastRunRevision: -1,
@@ -1086,6 +1087,7 @@
       stopTakePreview();
       stopRefinePreview();
       state.refineProposals = {};
+      state.autoMixAttemptKey = "";
       syncAudioSrc($("audio-scene-a"), "", "");
       syncAudioSrc($("audio-scene-b"), "", "");
       syncAudioSrc($("audio-scene-sfx"), "", "");
@@ -3017,9 +3019,25 @@
     const playMixBtn = $("btn-mix-play");
     if (playMixBtn) {
       const hasBuilt = Boolean(state.exports?.track_1_host_a && state.exports?.track_2_host_b);
+      const canBuild = allRendered && !isJobActive();
       if (hasBuilt) mixer.prepareStreams();
-      playMixBtn.disabled = !hasBuilt || isBusy("mix_build");
-      playMixBtn.title = hasBuilt ? "Play or pause 4-bus mix" : "Click 'Build 4-Bus Stems & Master' first.";
+      playMixBtn.disabled = (!hasBuilt && !canBuild) || isBusy("mix_build");
+      playMixBtn.title = isBusy("mix_build")
+        ? "Preparing 4-bus stems for playback…"
+        : (hasBuilt
+          ? "Play or pause 4-bus mix"
+          : (canBuild ? "Build 4-bus stems and play" : "Render all chapters in Step 3 before playing."));
+      if (!hasBuilt && canBuild && !isBusy("mix_build")) {
+        const autoKey = mixAutoBuildKey();
+        if (autoKey && state.autoMixAttemptKey !== autoKey) {
+          state.autoMixAttemptKey = autoKey;
+          const schedule = typeof queueMicrotask === "function" ? queueMicrotask : (fn) => Promise.resolve().then(fn);
+          schedule(() => {
+            if (state.step !== "mix" || state.autoMixAttemptKey !== autoKey || isBusy("mix_build") || isJobActive()) return;
+            void buildMixStems({ silentToast: true }).catch((err) => toast(err?.message || String(err), true));
+          });
+        }
+      }
     }
     const activeSceneId = mixer._renderedSceneId || tlScenes[0]?.scene_id || "";
     $("mix-chapter-markers").replaceChildren(...(state.project.scenes || []).map((sc, idx) => {
@@ -4585,8 +4603,17 @@
 
   // Step 5 Mix & Export controls
   $("btn-mix-play").addEventListener("click", guard(async () => {
-    if (mixer.playing) mixer.stop(false);
-    else await mixer.startAt(mixer.offsetSec);
+    if (mixer.playing) {
+      mixer.stop(false);
+      return;
+    }
+    const hasBuilt = Boolean(state.exports?.track_1_host_a && state.exports?.track_2_host_b);
+    if (!hasBuilt) {
+      mixer.unlockAudio?.();
+      const built = await buildMixStems({ silentToast: false });
+      if (!built) return;
+    }
+    await mixer.startAt(mixer.offsetSec);
   }));
 
   $("mix-scrub").addEventListener("input", (e) => {
@@ -4818,40 +4845,77 @@
     if (link.hasAttribute("href")) link.click();
   }));
 
-  $("btn-build-mix").addEventListener("click", guard(async () => {
-    if (!state.project) return;
+  function mixAutoBuildKey() {
+    if (!state.project) return "";
+    const tlScenes = state.timeline?.scenes || [];
+    const bus = state.project.music_bus || {};
+    return JSON.stringify([
+      state.project.project_id,
+      state.project.export_sample_rate || 32000,
+      Boolean(bus.enabled),
+      bus.file || "",
+      Boolean(bus.ducking),
+      bus.duck_depth_db ?? 7.5,
+      tlScenes.map((s) => [s.scene_id, s.stems_sig || "", s.sfx_sig || ""]),
+    ]);
+  }
+
+  let inflightMixBuild = null;
+  async function buildMixStems({ silentToast = false } = {}) {
+    if (!state.project) return false;
     const projectId = state.project.project_id;
+    if (inflightMixBuild && inflightMixBuild.projectId === projectId) {
+      return inflightMixBuild.promise;
+    }
     mixer.stop(true);
-    await withBusyOp(
-      "mix_build",
-      "btn-build-mix",
-      "Building 4-Bus Master…",
-      async () => {
-        await flushDirty();
-        if (state.project?.project_id !== projectId) return;
-        const res = await api.post(projectUrl("/project/mix"), {
-          export_sample_rate: state.project.export_sample_rate,
-          speakers: {
-            host_a: { pan: mixer.pan.a, volume_db: linearToDb(mixer.vol.a) },
-            host_b: { pan: mixer.pan.b, volume_db: linearToDb(mixer.vol.b) },
-          },
-          sfx_bus: { pan: mixer.pan.sfx, gain_db: linearToDb(mixer.vol.sfx) },
-          music_bus: {
-            enabled: Boolean(state.project.music_bus?.enabled),
-            ducking: Boolean(state.project.music_bus?.ducking),
-            pan: mixer.pan.music,
-            gain_db: linearToDb(mixer.vol.music),
-          },
-        });
-        if (state.project?.project_id !== projectId) return;
-        mixer.invalidateCache();
-        avatarTrackLoadedKey = "";
-        setProjectPayload(res, { preserveEdits: true });
-        ensureOfflineAvatarTracks(true);
-        toast(res.status);
-      },
-      { bannerStage: "4-Bus Mixdown", bannerText: "Building stems, mastering stereo output and preparing MP3 playback…" },
-    );
+    const promise = (async () => {
+      await withBusyOp(
+        "mix_build",
+        "btn-build-mix",
+        "Building 4-Bus Master…",
+        async () => {
+          await flushDirty();
+          if (state.project?.project_id !== projectId) return;
+          const res = await api.post(projectUrl("/project/mix"), {
+            export_sample_rate: state.project.export_sample_rate,
+            speakers: {
+              host_a: { pan: mixer.pan.a, volume_db: linearToDb(mixer.vol.a) },
+              host_b: { pan: mixer.pan.b, volume_db: linearToDb(mixer.vol.b) },
+            },
+            sfx_bus: { pan: mixer.pan.sfx, gain_db: linearToDb(mixer.vol.sfx) },
+            music_bus: {
+              enabled: Boolean(state.project.music_bus?.enabled),
+              ducking: Boolean(state.project.music_bus?.ducking),
+              pan: mixer.pan.music,
+              gain_db: linearToDb(mixer.vol.music),
+            },
+          });
+          if (state.project?.project_id !== projectId) return;
+          mixer.invalidateCache();
+          avatarTrackLoadedKey = "";
+          setProjectPayload(res, { preserveEdits: true });
+          ensureOfflineAvatarTracks(true);
+          if (!silentToast && res.status) toast(res.status);
+        },
+        { bannerStage: "4-Bus Mixdown", bannerText: "Building stems, mastering stereo output and preparing MP3 playback…" },
+      );
+      return Boolean(
+        state.project?.project_id === projectId
+        && state.exports?.track_1_host_a
+        && state.exports?.track_2_host_b,
+      );
+    })();
+    inflightMixBuild = { projectId, promise };
+    try {
+      return await promise;
+    } finally {
+      if (inflightMixBuild?.promise === promise) inflightMixBuild = null;
+    }
+  }
+
+  $("btn-build-mix").addEventListener("click", guard(async () => {
+    state.autoMixAttemptKey = mixAutoBuildKey();
+    await buildMixStems({ silentToast: false });
   }));
 
   // Live Studio event bindings (delegated to live.js)

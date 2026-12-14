@@ -1304,6 +1304,13 @@ class H3Service:
     def serve(self):
         """Expose the servers initialized by the snapshot lifecycle hooks."""
 
+    @modal.exit()
+    def stop(self):
+        try:
+            volume.commit()
+        except Exception as exc:
+            print(f"[modal-h3] Could not commit volume on exit: {exc}", flush=True)
+
 
 # Preloaded endpoints: the snapshot also holds a workflow's default models on the
 # GPU, so a restored container serves its first request without loading them.

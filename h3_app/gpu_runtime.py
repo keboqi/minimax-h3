@@ -8,24 +8,53 @@ import threading
 from typing import Callable
 
 
+_COMMIT_LOCK = threading.Lock()
+_COMMIT_RUNNING = False
+_COMMIT_PENDING = False
+
+
 def persist_caches() -> None:
-    """Commit the Modal volume in the background so compile/model caches outlive the container.
+    """Commit the Modal volume in the background so compile/model caches and exports outlive the container.
 
     Writes to a Modal volume are only kept once committed; without this, every
-    container restart or redeploy recompiles from scratch. No-op elsewhere.
+    container restart or redeploy loses uncommitted writes. Concurrent calls coalesce
+    so back-to-back saves commit cleanly in order without overlapping volume commits.
+    No-op elsewhere.
     """
+    global _COMMIT_RUNNING, _COMMIT_PENDING
     name = os.getenv("H3_MODAL_COMMIT_VOLUME")
     if not name:
         return
 
-    def commit():
-        try:
-            import modal
+    with _COMMIT_LOCK:
+        _COMMIT_PENDING = True
+        if _COMMIT_RUNNING:
+            return
+        _COMMIT_RUNNING = True
 
-            modal.Volume.from_name(name).commit()
-            print("[h3-gpu] Committed caches to the Modal volume.", flush=True)
-        except Exception as exc:  # never fail a job over cache persistence
-            print(f"[h3-gpu] Could not commit caches: {exc}", flush=True)
+    def commit():
+        global _COMMIT_RUNNING, _COMMIT_PENDING
+        try:
+            while True:
+                with _COMMIT_LOCK:
+                    if not _COMMIT_PENDING:
+                        _COMMIT_RUNNING = False
+                        return
+                    _COMMIT_PENDING = False
+                vol_name = os.getenv("H3_MODAL_COMMIT_VOLUME") or name
+                if not vol_name:
+                    continue
+                try:
+                    import modal
+
+                    modal.Volume.from_name(vol_name).commit()
+                    print("[h3-gpu] Committed caches to the Modal volume.", flush=True)
+                except Exception as exc:  # never fail a job over cache persistence
+                    print(f"[h3-gpu] Could not commit caches: {exc}", flush=True)
+        except BaseException:
+            with _COMMIT_LOCK:
+                _COMMIT_RUNNING = False
+            raise
 
     threading.Thread(target=commit, name="h3-cache-commit", daemon=True).start()
 

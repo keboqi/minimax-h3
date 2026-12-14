@@ -81,6 +81,7 @@ def install_music_routes(
     writer_kwargs: Callable[[dict[str, Any]], dict[str, Any]],
     serve_audio: Callable[..., Any],
     prewarm_mix_mp3s: Callable[[Path], None],
+    persist_volume: Callable[[], None] = lambda: None,
 ) -> None:
     """Mount Track 4 Background Music and Shared Music Library routes under `/podcast/api`."""
 
@@ -415,6 +416,7 @@ def install_music_routes(
 
                 updated_proj = st.edit(id, _apply_music)
                 rebuilt = _maybe_rebuild_mix(updated_proj, pdir)
+                persist_volume()
                 set_run_progress(active_run.id, stage="Track 4 ready", percent=100)
                 saved_note = f' Saved to shared library as "{saved_preset_name}".' if saved_preset_name else ""
                 mix_note = " 4-bus mix updated." if rebuilt else ""
@@ -476,6 +478,7 @@ def install_music_routes(
 
         updated = st.edit(id, _apply)
         rebuilt = _maybe_rebuild_mix(updated, pdir)
+        persist_volume()
         saved_note = f' & saved to shared library as "{saved_preset_name}"' if saved_preset_name else ""
         mix_note = " 4-bus mix updated." if rebuilt else ""
         return {
@@ -508,6 +511,7 @@ def install_music_routes(
 
         updated = st.edit(id, _apply)
         rebuilt = _maybe_rebuild_mix(updated, pdir)
+        persist_volume()
         mix_note = " 4-bus mix updated." if rebuilt else ""
         return {
             **project_payload(owner, id),
@@ -577,6 +581,7 @@ def install_music_routes(
 
         updated = st.edit(id, _clear)
         _maybe_rebuild_mix(updated, pdir)
+        persist_volume()
         return {
             **project_payload(owner, id),
             "status": "Removed background music from Track 4.",

@@ -77,6 +77,18 @@ window.H3PodcastMixer = (() => {
       }
     }
 
+    function unlockAudio() {
+      try {
+        if (!mixer.ctx) {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (AudioCtx) mixer.ctx = new AudioCtx();
+        }
+        if (mixer.ctx && mixer.ctx.state === "suspended") {
+          mixer.ctx.resume().catch(() => {});
+        }
+      } catch { /* noop */ }
+    }
+
     function _ensureAudioGraph() {
       if (!mixer.ctx) {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -676,6 +688,7 @@ window.H3PodcastMixer = (() => {
       applyBusRouting,
       stop,
       prepareStreams,
+      unlockAudio,
       ensureBuffers,
       renderTranscriptScene,
       updateKaraokeAt,

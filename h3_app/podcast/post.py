@@ -31,10 +31,12 @@ from .schema import (
     compute_timeline,
     estimate_scene_samples,
     file_signature,
+    file_signature_matches,
     mix_sources,
     path_lock,
     resolve_project_file,
     resolve_scene_index,
+    scene_stems_signature_matches,
 )
 from .speakers import _highpass_speech, equal_power_gains, load_mono_24k, resolve_scene_language, rms
 
@@ -163,10 +165,13 @@ def ensure_mp3_preview(
     )
     cache_root = (Path(cache_dir) if cache_dir is not None else (src.parent / MP3_CACHE_DIR)).resolve()
     cache_root.mkdir(parents=True, exist_ok=True)
-    st = src.stat()
     parent_hash = hashlib.sha1(str(src.parent).encode("utf-8")).hexdigest()[:8]
     prefix = f"{parent_hash}_{src.stem}_"
-    target = cache_root / f"{prefix}{st.st_size}_{st.st_mtime_ns}_{effective_bitrate}.mp3"
+    sig = file_signature(src).replace(":", "_")
+    if not sig:
+        st = src.stat()
+        sig = f"{st.st_size}_{st.st_mtime_ns}"
+    target = cache_root / f"{prefix}{sig}_{effective_bitrate}.mp3"
 
     # Atomic publication lets replay skip both encoder discovery and locking.
     if target.is_file() and target.stat().st_size > 0:
@@ -786,6 +791,52 @@ def _mix_outputs(folder: Path) -> dict[str, str]:
     return {name: file_signature(folder / f"{name}.wav") for name in MIX_TRACKS}
 
 
+def _mix_sources_match(
+    recorded: Any,
+    project: dict[str, Any],
+    project_dir: Path,
+    current: dict[str, Any],
+) -> bool:
+    if recorded == current:
+        return True
+    if not isinstance(recorded, dict):
+        return False
+    for key in ("music_path", "duck_depth_db", "export_sample_rate"):
+        if recorded.get(key) != current.get(key):
+            return False
+    scenes = project.get("scenes") or []
+    rec_scenes = recorded.get("scenes")
+    rec_sfx = recorded.get("sfx")
+    if not isinstance(rec_scenes, list) or not isinstance(rec_sfx, list):
+        return False
+    if len(rec_scenes) != len(scenes) or len(rec_sfx) != len(scenes):
+        return False
+    for idx, sc in enumerate(scenes):
+        entry = rec_scenes[idx]
+        if not isinstance(entry, list) or len(entry) != 2 or entry[0] != sc["scene_id"]:
+            return False
+        if not scene_stems_signature_matches(entry[1], project_dir, sc, current=current["scenes"][idx][1]):
+            return False
+        if not file_signature_matches(rec_sfx[idx], project_dir / sc["stems"]["sfx_wav"], current=current["sfx"][idx]):
+            return False
+    from .music import resolve_project_music_file
+
+    bus = project.get("music_bus") or {}
+    music = resolve_project_music_file(project_dir, project) if bus.get("enabled") else None
+    return file_signature_matches(str(recorded.get("music") or ""), music, current=current["music"])
+
+
+def _mix_outputs_match(recorded: Any, folder: Path, current: dict[str, str]) -> bool:
+    if recorded == current:
+        return True
+    if not isinstance(recorded, dict) or set(recorded.keys()) != set(current.keys()):
+        return False
+    return all(
+        file_signature_matches(str(recorded.get(name) or ""), folder / f"{name}.wav", current=sig)
+        for name, sig in current.items()
+    )
+
+
 def current_mix(project: dict[str, Any], project_dir: Path) -> dict[str, str]:
     """Return verified output signatures. Fader edits only invalidate the master."""
     folder = project_dir / "export"
@@ -793,13 +844,25 @@ def current_mix(project: dict[str, Any], project_dir: Path) -> dict[str, str]:
         recorded = json.loads((folder / "mix_sources.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    if not isinstance(recorded, dict) or recorded.get("sources") != mix_sources(project, project_dir):
+    if not isinstance(recorded, dict):
         return {}
+    current_sources = mix_sources(project, project_dir)
     outputs = _mix_outputs(folder)
-    if recorded.get("outputs") != outputs:
-        return {}
-    if recorded.get("levels") != _master_levels(project):
-        outputs.pop(MASTER)
+    if "sources" in recorded:
+        if not _mix_sources_match(recorded.get("sources"), project, project_dir, current_sources):
+            return {}
+        if not _mix_outputs_match(recorded.get("outputs"), folder, outputs):
+            return {}
+        if recorded.get("levels") != _master_levels(project):
+            outputs.pop(MASTER)
+    else:
+        # Backward compatibility for pre-output-manifest mix_sources.json written on existing volumes.
+        if not _mix_sources_match(recorded, project, project_dir, current_sources):
+            return {}
+        if not (outputs.get("track_1_host_a") and outputs.get("track_2_host_b") and outputs.get("track_3_sfx")):
+            return {}
+        if bool(current_sources.get("music")) != bool(outputs.get("track_4_music")):
+            return {}
     return {name: sig for name, sig in outputs.items() if sig}
 
 
