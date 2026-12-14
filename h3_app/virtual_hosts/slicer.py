@@ -970,10 +970,12 @@ def slice_and_pack_bcpuppet(
     if abs(m_cx - head_cx) > hw * 0.28 or not hy + hh * 0.45 < m_cy < hy + hh * 0.97:
         warnings.append("Mouth appears outside the lower center of the face. Check the partmap.")
 
+    face_interior = face_core_m & (~body_m) & (~hair_all_m) & (~parts["ears"])
+    safe_mouth_interior = face_interior & (~_dilate_mask(~face_interior, size=7))
+    mouth_surface = safe_mouth_interior if np.any(safe_mouth_interior & _dilate_mask(m_seed_m, size=9)) else face_interior
     mouth_gate = (
-        face_core_m
+        mouth_surface
         & (~eyes_all_m)
-        & (~hair_all_m)
         & (np.abs(xx - m_cx) <= max(44.0, head_rx * 0.42))
         & (yy >= int(m_cy - max(18.0, head_ry * 0.14)))
         & (yy <= int(min(neck_y - 4.0, m_cy + max(28.0, head_ry * 0.24))))
@@ -986,6 +988,7 @@ def slice_and_pack_bcpuppet(
     # Exclude eye/brow zones when measuring surrounding face drift so multiplexed eye+mouth edits
     # do not trigger false drift warnings on the mouth pass.
     surrounding_face = face_core_m & ~mouth_gate & ~_dilate_mask(eyes_all_m | moving_brows | brows_m, size=15)
+    mouth_seed_zone = _dilate_mask(m_seed_m, size=max(21, int(round(head_rx * 0.25)) | 1))
     for vname, m_rgb in list(loaded_mouths.items()):
         if vname == "closed":
             continue
@@ -994,7 +997,27 @@ def slice_and_pack_bcpuppet(
         # the surrounding face before including pixels in the shared crop.
         surroundings = diff_base[surrounding_face]
         noise = float(np.median(surroundings)) if surroundings.size else 0.0
-        changed_mouth = (diff_base > max(16.0, noise + 12.0)) & mouth_gate
+        raw_changed = (diff_base > max(16.0, noise + 12.0)) & mouth_gate
+        # Keep only lip motion clustered around the mouth so stray cheek/chin jitter cannot bloat the crop.
+        if np.any(raw_changed):
+            bridged = _dilate_mask(raw_changed, size=9)
+            try:
+                from scipy import ndimage
+
+                labeled, count = ndimage.label(bridged)
+                if count > 1:
+                    touched = set(np.unique(labeled[mouth_seed_zone & (labeled > 0)]).tolist())
+                    if touched:
+                        keep = np.isin(labeled, list(touched))
+                        changed_mouth = raw_changed & keep
+                    else:
+                        changed_mouth = _largest_component(bridged) & raw_changed
+                else:
+                    changed_mouth = raw_changed
+            except Exception:
+                changed_mouth = raw_changed
+        else:
+            changed_mouth = raw_changed
         changed_by_viseme[vname] = changed_mouth
         motion[vname] = int(np.count_nonzero(changed_mouth))
         if np.count_nonzero(surroundings > 32) > face_pixels * 0.15:
@@ -1043,7 +1066,9 @@ def slice_and_pack_bcpuppet(
         m_alpha_patch = (np.clip((1.0 - ell) / 0.30, 0.0, 1.0) * 255.0).astype(np.uint8)
         m_alpha_full = np.zeros((ch, cw), dtype=np.uint8)
         m_alpha_full[my : my + mh, mx : mx + mw] = m_alpha_patch
-        m_alpha_full = np.minimum(m_alpha_full, fg_alpha)
+        # Clip strictly inside the face interior so chibi mouth cuts never spill across the chin onto the neck.
+        mouth_clip_a = _feather_mask(face_interior, radius=2)
+        m_alpha_full = np.minimum(m_alpha_full, np.minimum(fg_alpha, mouth_clip_a))
 
         frame_files: list[str] = []
         viseme_names: list[str] = []

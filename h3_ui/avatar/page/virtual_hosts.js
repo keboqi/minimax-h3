@@ -1092,7 +1092,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       }
 
       const cuts = layersTab === "cuts" ? (layersData.cuts || []).filter(
-        c => matchesLayerCat(c.source_key || c.id, c.label)
+        c => matchesLayerCat(c.id || c.role, c.label)
       ) : [];
       const layers = layersTab === "sources" ? (layersData.layers || []).filter(
         l => matchesLayerCat(l.key, l.label)

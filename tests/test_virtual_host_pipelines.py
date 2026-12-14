@@ -371,6 +371,9 @@ def test_compact_half_mouth_keeps_chin_outline_stationary(tmp_path: Path):
 
     open_m = base.copy()
     open_m[171:184, 115:141] = (175, 58, 72)
+    # Simulate slight chin-outline + outer-cheek jitter inside the wide gate that must NOT bloat the mouth cut
+    open_m[198:202, 102:154] = (55, 42, 42)
+    open_m[182:186, 86:92] = (210, 170, 160)
     Image.fromarray(open_m, mode="RGB").save(open_p)
     round_m = base.copy()
     round_m[171:182, 121:135] = (155, 52, 66)
@@ -435,6 +438,9 @@ def test_surprised_expression_covers_both_resting_brows_and_drops_speckles(tmp_p
 
     open_m = base.copy()
     open_m[171:184, 115:141] = (175, 58, 72)
+    # Simulate slight chin-outline + outer-cheek jitter inside the wide gate that must NOT bloat the mouth cut
+    open_m[198:202, 102:154] = (55, 42, 42)
+    open_m[182:186, 86:92] = (210, 170, 160)
     Image.fromarray(open_m, mode="RGB").save(open_p)
     wide_m = base.copy()
     wide_m[172:179, 111:145] = (190, 72, 82)
