@@ -1,29 +1,27 @@
 import {
-  ATMO_IDS,
-  LIGHT_IDS,
-  camMoves,
   clearWebGPU,
   destroyWebGPUCanvas,
   gpuStatus,
-  pointerEngaged,
   probeWebGPU,
   renderWebGPU,
   renderWebGPULayers,
   warmWebGPUAssets,
 } from "./effects_webgpu.js";
+import {
+  ATMO_IDS,
+  LIGHT_IDS,
+  camMoves,
+  clamp01,
+  diopterLerp,
+  pointerEngaged,
+  round3,
+  round6,
+  smootherstep,
+} from "./effects_presets.js";
 import {blendLayer2D, paintLayer2D, paintTransition2D, withComposite} from "./effects_canvas2d.js";
 
 // Animation derives from media time: pausing freezes it; seeking reconstructs it.
-const clamp01 = (value) => Math.max(0, Math.min(1, value));
 const easeInOut = (p) => 0.5 - 0.5 * Math.cos(Math.PI * clamp01(p));
-// C2-continuous quintic smootherstep (zero velocity kink AND zero acceleration jerk at both endpoints).
-const smootherstep = (p) => {
-  const u = clamp01(p);
-  return u * u * u * (u * (u * 6 - 15) + 10);
-};
-const round3 = (value) => (Math.round(value * 1000) / 1000) || 0;
-// Sub-micron float precision for GPU camera/focus uniforms eliminates 1e-3 scale/focus quantization ticks at 60fps.
-const round6 = (value) => (Math.round(value * 1000000) / 1000000) || 0;
 
 const IDENTITY_CAMERA = Object.freeze({ tx: 0, ty: 0, scale: 1, shake: 0, angle: 0, blur: 0 });
 const STATIC_FRAME = Object.freeze({...IDENTITY_CAMERA, orbitX: 0, orbitY: 0, css: "none", filter: "none"});
@@ -372,15 +370,6 @@ export function lightningCueElapsed(cues, time) {
   const leadTime = time + 0.06;
   const index = lastAtOrBefore(cues, leadTime, timestamp);
   return index < 0 ? 99 : leadTime - cues[index];
-}
-
-function diopterLerp(zA, zB, mixAmt) {
-  const m = clamp01(mixAmt);
-  if (m <= 0) return round6(zA);
-  if (m >= 1) return round6(zB);
-  const invA = 1 / Math.max(0.2, zA);
-  const invB = 1 / Math.max(0.2, zB);
-  return round6(1 / Math.max(1e-4, invA + (invB - invA) * m));
 }
 
 /**
@@ -822,7 +811,25 @@ function drawInShot(ctx, image, cam, w, h) {
   ctx.drawImage(image, -width / 2, -height / 2, width, height);
 }
 
-const fullFrame = (presets) => (presets || []).map((preset) => ({ preset, mode: "full_frame" }));
+const fullFrameMemo = new WeakMap();
+const EMPTY_FULL_FRAME = Object.freeze([]);
+function fullFrame(presets) {
+  if (!Array.isArray(presets) || !presets.length) return EMPTY_FULL_FRAME;
+  const cached = fullFrameMemo.get(presets);
+  if (cached && cached.length === presets.length) {
+    let same = true;
+    for (let i = 0; i < presets.length; i++) {
+      if (cached[i].preset !== presets[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return cached;
+  }
+  const built = presets.map((preset) => ({ preset, mode: "full_frame" }));
+  fullFrameMemo.set(presets, built);
+  return built;
+}
 
 function paintShotStack(target, scratch, matte, image, layers, seconds, cue, seed, cam, lightCue = -1) {
   const {width: w, height: h} = target.canvas;

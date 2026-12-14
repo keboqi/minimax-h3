@@ -1753,3 +1753,319 @@ test("light_track and light_regions evaluate smooth 3D trajectories and round-tr
   assert.equal(sets.length, 2);
   assert.deepEqual(setsToLayers(sets, catalog), layers);
 });
+
+test("effects_presets decouples Canvas 2D and memoizes light styles, region chains, and track splines", async () => {
+  const {readFileSync} = await import("node:fs");
+  const canvas2dSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_canvas2d.js", import.meta.url), "utf8");
+  assert.ok(canvas2dSrc.includes('./effects_presets.js'));
+  assert.ok(!canvas2dSrc.includes('./effects_webgpu.js'));
+
+  const {
+    evaluateLightTrack,
+    parseLightColor,
+    resolveLayerLightStyle,
+    resolveRegionChainPoints,
+  } = await import("../h3_ui/soundstage/page/effects_presets.js");
+
+  // Hex colors cache and return identical RGB array
+  const c1 = parseLightColor("#336699");
+  const c2 = parseLightColor("#336699");
+  assert.equal(c1, c2);
+  assert.deepEqual(c1, [0x33 / 255, 0x66 / 255, 0x99 / 255]);
+
+  // Light style memoizes on stable layer and updates if layer mutates
+  const layer = {preset: "light_3d", light_level: "dramatic", light_motion: "orbit", light_type: "spot"};
+  const s1 = resolveLayerLightStyle(layer);
+  const s2 = resolveLayerLightStyle(layer);
+  assert.equal(s1, s2);
+  layer.light_level = "subtle";
+  const s3 = resolveLayerLightStyle(layer);
+  assert.notEqual(s3, s1);
+  assert.equal(s3.levelId, 1);
+
+  // Region chain memoizes for stable (regionIds, shotRegions)
+  const regionIds = ["a", "b"];
+  const shotRegions = [
+    {id: "a", box: [0.1, 0.2, 0.3, 0.4], depth_m: 2.0},
+    {id: "b", box: [0.6, 0.4, 0.8, 0.6], depth_m: 6.0},
+  ];
+  const chain1 = resolveRegionChainPoints(regionIds, shotRegions);
+  const chain2 = resolveRegionChainPoints(regionIds, shotRegions);
+  assert.equal(chain1, chain2);
+
+  // Track spline memoizes arc-length LUT and reacts to in-place waypoint edits
+  const pts = [[0.1, 0.2, 2.0], [0.9, 0.8, 6.0]];
+  const pA = evaluateLightTrack(pts, 0.5, 1.0);
+  const pB = evaluateLightTrack(pts, 0.5, 1.0);
+  assert.deepEqual(pA, pB);
+  pts[1][0] = 0.5;
+  const pC = evaluateLightTrack(pts, 0.5, 1.0);
+  assert.ok(pC.u < pA.u, "mutated waypoint should invalidate spline cache");
+
+  // Zero-alpha Canvas 2D lightning skips composite save/fillRect/restore
+  const ops = [];
+  const ctx = {
+    clearRect() {},
+    save() { ops.push("save"); },
+    restore() { ops.push("restore"); },
+    fillRect() { ops.push("fillRect"); },
+  };
+  paintEffects({clientWidth: 320, clientHeight: 180, getContext: () => ctx}, ["lightning"], 0.6);
+  assert.equal(ctx.fillStyle, "rgba(225,237,255,0)");
+  assert.deepEqual(ops, []);
+});
+
+test("WebGPU engine compiles pipelines in one parallel wave, caches multi-layer base/lens passes, and reuses paused temporal frames", async (t) => {
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const prevBufUsage = Object.getOwnPropertyDescriptor(globalThis, "GPUBufferUsage");
+  const prevTexUsage = Object.getOwnPropertyDescriptor(globalThis, "GPUTextureUsage");
+  const prevStage = Object.getOwnPropertyDescriptor(globalThis, "GPUShaderStage");
+  const prevDpr = Object.getOwnPropertyDescriptor(globalThis, "devicePixelRatio");
+
+  globalThis.GPUBufferUsage = {UNIFORM: 1, COPY_DST: 2};
+  globalThis.GPUTextureUsage = {TEXTURE_BINDING: 1, COPY_DST: 2, RENDER_ATTACHMENT: 4, COPY_SRC: 8};
+  globalThis.GPUShaderStage = {FRAGMENT: 2};
+  Object.defineProperty(globalThis, "devicePixelRatio", {value: 1, configurable: true});
+
+  let pendingResolvers = [];
+  let pipelinesStartedBeforeResolve = 0;
+  let pipelinesResolved = 0;
+  const executedFrames = [];
+  let writeBufferCount = 0;
+
+  const mockDevice = {
+    limits: {maxTextureDimension2D: 8192},
+    lost: new Promise(() => {}),
+    createShaderModule: ({code}) => ({code}),
+    createBindGroupLayout: (desc) => ({desc}),
+    createPipelineLayout: (desc) => ({desc}),
+    createSampler: (desc) => ({desc}),
+    createBuffer: (desc) => ({desc, destroy() {}}),
+    createBindGroup: (desc) => ({desc}),
+    createTexture: (desc) => ({
+      desc,
+      createView: () => ({texDesc: desc}),
+      destroy() {},
+    }),
+    createRenderPipelineAsync: (desc) => {
+      if (pipelinesResolved === 0) pipelinesStartedBeforeResolve++;
+      return new Promise((resolve) => {
+        pendingResolvers.push(() => {
+          pipelinesResolved++;
+          resolve({entryPoint: desc.fragment.entryPoint, formats: desc.fragment.targets.map((x) => x.format)});
+        });
+      });
+    },
+    createCommandEncoder: () => {
+      const passes = [];
+      return {
+        beginRenderPass: (desc) => {
+          const rec = {entryPoint: null, attachments: desc.colorAttachments.length};
+          passes.push(rec);
+          return {
+            setPipeline(p) { rec.entryPoint = p.entryPoint; },
+            setBindGroup() {},
+            draw() {},
+            end() {},
+          };
+        },
+        finish: () => ({passes}),
+      };
+    },
+    queue: {
+      writeBuffer: () => { writeBufferCount++; },
+      writeTexture: () => {},
+      copyExternalImageToTexture: () => {},
+      submit: (cmds) => {
+        for (const cmd of cmds) executedFrames.push(cmd.passes.map((p) => p.entryPoint));
+      },
+    },
+  };
+
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      gpu: {
+        getPreferredCanvasFormat: () => "bgra8unorm",
+        requestAdapter: async () => ({requestDevice: async () => mockDevice}),
+      },
+    },
+    configurable: true,
+  });
+
+  t.after(() => {
+    prevNav ? Object.defineProperty(globalThis, "navigator", prevNav) : delete globalThis.navigator;
+    prevBufUsage ? Object.defineProperty(globalThis, "GPUBufferUsage", prevBufUsage) : delete globalThis.GPUBufferUsage;
+    prevTexUsage ? Object.defineProperty(globalThis, "GPUTextureUsage", prevTexUsage) : delete globalThis.GPUTextureUsage;
+    prevStage ? Object.defineProperty(globalThis, "GPUShaderStage", prevStage) : delete globalThis.GPUShaderStage;
+    prevDpr ? Object.defineProperty(globalThis, "devicePixelRatio", prevDpr) : delete globalThis.devicePixelRatio;
+  });
+
+  const webgpu = await import(`../h3_ui/soundstage/page/effects_webgpu.js?mock=${Date.now()}`);
+  const probe = webgpu.probeWebGPU(null, {layers: true});
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(pipelinesStartedBeforeResolve, 16, "all 16 WebGPU pipelines should compile in one parallel Promise.all wave");
+  for (const resolve of pendingResolvers) resolve();
+  pendingResolvers = [];
+  assert.equal(await probe, true);
+
+  const gpuCtx = {
+    configure() {},
+    getCurrentTexture: () => ({createView: () => ({swap: true})}),
+  };
+  let gpuCanvas = null;
+  const parent = {
+    querySelector: (sel) => (sel === ".still-effects-gpu" ? gpuCanvas : null),
+  };
+  const ownerDocument = {
+    createElement: () => ({
+      className: "",
+      style: {},
+      width: 0,
+      height: 0,
+      parentElement: parent,
+      setAttribute() {},
+      getContext: (kind) => (kind === "webgpu" ? gpuCtx : null),
+    }),
+  };
+  const hostCanvas = {
+    parentElement: parent,
+    ownerDocument,
+    style: {visibility: "visible"},
+    after(el) { gpuCanvas = el; },
+  };
+  const still = {complete: true, naturalWidth: 640, naturalHeight: 360, currentSrc: "/still/a.jpg", src: "/still/a.jpg"};
+  const depth = {complete: true, naturalWidth: 320, naturalHeight: 180, currentSrc: "/depth/a.png", src: "/depth/a.png"};
+  const depthMeta = {inv_min: 0.01, inv_max: 0.8, subject_z: 2.5, focus_z: 2.5, depth_strength: 1, parallax_scale: 1};
+
+  // Two uncoalesced layers (differing intensities) with optical DoF lensPass enabled.
+  const twoLayers = [
+    {preset: "rain", mode: "full_frame", intensity: 0.8},
+    {preset: "vignette", mode: "full_frame", intensity: 0.5},
+  ];
+  const baseScene = {stillBack: still, depthImage: depth, depthMeta, cam: {tx: 0, ty: 0, scale: 1, angle: 0, blur: 0, shake: 0}};
+
+  // Frame 1: runs prep + fsBase + fsLens + 2x fsLayer + fsPostPresent
+  assert.equal(webgpu.renderWebGPULayers(hostCanvas, twoLayers, 0.5, 640, 360, baseScene), true);
+  assert.ok(executedFrames[0].includes("fsBase"));
+  assert.ok(executedFrames[0].includes("fsLens"));
+  assert.equal(executedFrames[0].filter((p) => p === "fsLayer").length, 2);
+
+  // Frame 2 (same camera/focus, new time): skips BOTH fsBase and fsLens on multi-layer shot!
+  assert.equal(webgpu.renderWebGPULayers(hostCanvas, twoLayers, 0.533, 640, 360, baseScene), true);
+  assert.ok(!executedFrames[1].includes("fsBase"), `expected multi-layer base cache hit, got ${JSON.stringify(executedFrames[1])}`);
+  assert.ok(!executedFrames[1].includes("fsLens"), `expected multi-layer lens cache hit, got ${JSON.stringify(executedFrames[1])}`);
+  assert.equal(executedFrames[1].filter((p) => p === "fsLayer").length, 2);
+
+  // Frame 3 (camera moved): invalidates cached base and re-runs fsBase + fsLens.
+  const movedScene = {...baseScene, cam: {tx: 1.5, ty: 0, scale: 1, angle: 0, blur: 0, shake: 0}};
+  assert.equal(webgpu.renderWebGPULayers(hostCanvas, twoLayers, 0.566, 640, 360, movedScene), true);
+  assert.ok(executedFrames[2].includes("fsBase"));
+  assert.ok(executedFrames[2].includes("fsLens"));
+
+  // Temporal-eligible fog shot: paused repaint (dt === 0) skips fsVolume and fsLayer completely.
+  const fogLayers = [{preset: "fog", mode: "full_frame", intensity: 0.9}];
+  assert.equal(webgpu.renderWebGPULayers(hostCanvas, fogLayers, 1.0, 640, 360, {...baseScene, progress: 0.25}), true);
+  assert.ok(executedFrames[3].includes("fsVolume"));
+  assert.ok(executedFrames[3].includes("fsVolumeResolve"));
+
+  const writesBeforePaused = writeBufferCount;
+  assert.equal(webgpu.renderWebGPULayers(hostCanvas, fogLayers, 1.0, 640, 360, {...baseScene, progress: 0.25}), true);
+  assert.deepEqual(executedFrames[4], ["fsPostPresent"], `expected paused temporal reuse, got ${JSON.stringify(executedFrames[4])}`);
+  assert.equal(writeBufferCount, writesBeforePaused, "paused temporal reuse should skip uniform upload");
+
+  // Advancing frame (dt = 0.033) blends with fsTemporal.
+  assert.equal(webgpu.renderWebGPULayers(hostCanvas, fogLayers, 1.033, 640, 360, {...baseScene, progress: 0.26}), true);
+  assert.ok(executedFrames[5].includes("fsVolume"));
+  assert.ok(executedFrames[5].includes("fsVolumeResolve"));
+  assert.ok(executedFrames[5].includes("fsTemporal"));
+});
+
+test("export_gpu createStillPass caches CSS transform matrices and skips redundant uniform uploads", async (t) => {
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const prevComputed = Object.getOwnPropertyDescriptor(globalThis, "getComputedStyle");
+  const prevMatrix = Object.getOwnPropertyDescriptor(globalThis, "DOMMatrix");
+  const prevBufUsage = Object.getOwnPropertyDescriptor(globalThis, "GPUBufferUsage");
+  const prevTexUsage = Object.getOwnPropertyDescriptor(globalThis, "GPUTextureUsage");
+
+  globalThis.GPUBufferUsage = {UNIFORM: 1, COPY_DST: 2};
+  globalThis.GPUTextureUsage = {TEXTURE_BINDING: 1, COPY_DST: 2, RENDER_ATTACHMENT: 4, COPY_SRC: 8};
+
+  let computedStyleCalls = 0;
+  let uniformWrites = 0;
+  Object.defineProperty(globalThis, "getComputedStyle", {
+    value: () => {
+      computedStyleCalls++;
+      return {transform: "matrix(1.04, 0, 0, 1.04, 0, 0)"};
+    },
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "DOMMatrix", {
+    value: class FakeMatrix {
+      constructor() { this.a = 1; this.b = 0; this.c = 0; this.d = 1; this.e = 0; this.f = 0; }
+      inverse() { return this; }
+      translateSelf(dx, dy) { this.e += dx; this.f += dy; return this; }
+    },
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "document", {
+    value: {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          configure() {},
+          unconfigure() {},
+          getCurrentTexture: () => ({createView: () => ({})}),
+        }),
+      }),
+    },
+    configurable: true,
+  });
+
+  t.after(() => {
+    prevDoc ? Object.defineProperty(globalThis, "document", prevDoc) : delete globalThis.document;
+    prevComputed ? Object.defineProperty(globalThis, "getComputedStyle", prevComputed) : delete globalThis.getComputedStyle;
+    prevMatrix ? Object.defineProperty(globalThis, "DOMMatrix", prevMatrix) : delete globalThis.DOMMatrix;
+    prevBufUsage ? Object.defineProperty(globalThis, "GPUBufferUsage", prevBufUsage) : delete globalThis.GPUBufferUsage;
+    prevTexUsage ? Object.defineProperty(globalThis, "GPUTextureUsage", prevTexUsage) : delete globalThis.GPUTextureUsage;
+  });
+
+  const device = {
+    createShaderModule: () => ({}),
+    createRenderPipelineAsync: async () => ({getBindGroupLayout: () => ({})}),
+    createSampler: () => ({}),
+    createBuffer: () => ({destroy() {}}),
+    createTexture: () => ({createView: () => ({}), destroy() {}}),
+    createBindGroup: () => ({}),
+    createCommandEncoder: () => ({
+      beginRenderPass: () => ({setPipeline() {}, setBindGroup() {}, draw() {}, end() {}}),
+      finish: () => ({}),
+    }),
+    queue: {
+      copyExternalImageToTexture() {},
+      writeBuffer() { uniformWrites++; },
+      submit() {},
+    },
+  };
+
+  const {createStillPass} = await import("../h3_ui/soundstage/page/export_gpu.js");
+  const pass = await createStillPass({device, format: "bgra8unorm"}, 1280, 720);
+  const back = {naturalWidth: 1280, naturalHeight: 720, src: "a.jpg", style: {transform: "scale(1.04)", opacity: "1"}};
+  const front = {naturalWidth: 1280, naturalHeight: 720, src: "b.jpg", style: {transform: "none", opacity: "0.5"}};
+
+  pass.draw({back, front}, false);
+  assert.equal(computedStyleCalls, 1);
+  assert.equal(uniformWrites, 1);
+
+  // Identical transform & opacity on next frame skips both getComputedStyle and writeBuffer!
+  pass.draw({back, front}, false);
+  assert.equal(computedStyleCalls, 1);
+  assert.equal(uniformWrites, 1);
+
+  // Changing transform recomputes matrix and updates uniform buffer.
+  back.style.transform = "scale(1.06)";
+  pass.draw({back, front}, false);
+  assert.equal(computedStyleCalls, 2);
+  assert.equal(uniformWrites, 2);
+  pass.close();
+});

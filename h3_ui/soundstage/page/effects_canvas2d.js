@@ -1,11 +1,9 @@
 // Deterministic Canvas 2D fallback renderer for Sound Stage visual effects.
 // Used for card thumbnails, environments without WebGPU, and Canvas 2D masked stacks.
 
-import {parseLightColor} from "./effects_webgpu.js";
+import {clamp01, parseLightColor, round3, smootherstep} from "./effects_presets.js";
 
 const fraction = (value) => value - Math.floor(value);
-const clamp01 = (value) => Math.max(0, Math.min(1, value));
-const round3 = (value) => (Math.round(value * 1000) / 1000) || 0;
 
 // Precomputed Float32Array seed tables for deterministic, zero-hash particle loops.
 const MAX_PARTICLES = 120;
@@ -270,8 +268,12 @@ function paintSurgeFlash(effect, ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, l
     const echo = Math.max(0, 1 - Math.abs(phase - 0.30) / 0.08) * 0.14;
     alpha = Math.max(primary, echo);
   }
+  if (alpha <= 0) {
+    ctx.fillStyle = "rgba(225,237,255,0)";
+    return;
+  }
   withComposite(ctx, "screen", () => {
-    if (effect === "lightning" && alpha > 0 && ctx.createRadialGradient) {
+    if (effect === "lightning" && ctx.createRadialGradient) {
       const bx = w * boltX + shiftX;
       const by = h * 0.15 + shiftY;
       const bloom = ctx.createRadialGradient(bx, by, 0, bx, h * 0.2 + shiftY, Math.max(w, h) * 0.75);
@@ -782,7 +784,7 @@ export function paintLayer2D(ctx, atmospheres, lights, t, cueT, w, h, shotSeed, 
 
 export function paintTransition2D(ctx, frontCanvas, fadeMix, transitionMode, shotIndex, w, h, matteCtx = null) {
   const p = clamp01(fadeMix);
-  const s = p * p * p * (p * (p * 6 - 15) + 10);
+  const s = smootherstep(p);
   if (transitionMode === "whip_pan") {
     const dir = (shotIndex & 1) ? 1 : -1;
     const vel = Math.sin(p * Math.PI);

@@ -71,7 +71,7 @@ STATIC = Path(__file__).with_name("page")
 VIRTUAL_HOSTS_DIR = Path(__file__).resolve().parent.parent / "virtual_hosts"
 STATIC_TYPES = {name: "application/javascript" for name in ("app.js", "workspace.js", "saves.js", "transport.js",
                   "script.js", "scriptview.js", "jump.js", "cast.js", "mix.js", "mix_audio.js", "browser_export.js", "export_settings.js", "export_gpu.js", "mp4-muxer.js", "video.js", "effects.js",
-                  "effects_canvas2d.js", "effects_shaders.js", "effects_webgpu.js",
+                  "effects_presets.js", "effects_canvas2d.js", "effects_shaders.js", "effects_webgpu.js",
                   "effects_picker.js", "effects_pass.js",
                   "library.js", "project.js", "batch.js", "fullscreen.js", "layout.js", "stage.js", "stage_interact.js",
                   "dialogue_stage.js", "host_loader.js")}

@@ -79,6 +79,11 @@ export async function createStillPass({device, format}, width, height) {
   const sampler = device.createSampler({minFilter: "linear", magFilter: "linear"});
   const slots = Array.from({length: 2}, () => ({
     buffer: device.createBuffer({size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST}),
+    uniform: new Float32Array(8),
+    lastTransform: null,
+    lastW: 0,
+    lastH: 0,
+    lastOpacity: -1,
   }));
   function bind(slot, image, opacity) {
     const w = image.naturalWidth, h = image.naturalHeight;
@@ -93,13 +98,25 @@ export async function createStillPass({device, format}, width, height) {
       ]});
       slot.src = image.src;
     }
-    const scale = Math.min(width / w, height / h);
-    const m = image.style.transform === "none" ? new DOMMatrix() : new DOMMatrix(getComputedStyle(image).transform).inverse();
-    m.translateSelf(-width / 2, -height / 2);
-    device.queue.writeBuffer(slot.buffer, 0, new Float32Array([
-      m.a / (w * scale), m.c / (w * scale), 0.5 + m.e / (w * scale), opacity,
-      m.b / (h * scale), m.d / (h * scale), 0.5 + m.f / (h * scale), 0,
-    ]));
+    const transform = image.style.transform || "none";
+    const geomChanged = slot.lastTransform !== transform || slot.lastW !== w || slot.lastH !== h;
+    if (geomChanged) {
+      const scale = Math.min(width / w, height / h);
+      const invW = 1 / (w * scale), invH = 1 / (h * scale);
+      const m = transform === "none" ? new DOMMatrix() : new DOMMatrix(getComputedStyle(image).transform).inverse();
+      m.translateSelf(-width / 2, -height / 2);
+      const u = slot.uniform;
+      u[0] = m.a * invW; u[1] = m.c * invW; u[2] = 0.5 + m.e * invW;
+      u[4] = m.b * invH; u[5] = m.d * invH; u[6] = 0.5 + m.f * invH; u[7] = 0;
+      slot.lastTransform = transform;
+      slot.lastW = w;
+      slot.lastH = h;
+    }
+    if (geomChanged || slot.lastOpacity !== opacity) {
+      slot.uniform[3] = opacity;
+      slot.lastOpacity = opacity;
+      device.queue.writeBuffer(slot.buffer, 0, slot.uniform);
+    }
     return slot.group;
   }
   return {
