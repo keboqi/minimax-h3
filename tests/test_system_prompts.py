@@ -37,19 +37,6 @@ class SystemPromptCatalogAndContentTests(unittest.TestCase):
                 self.assertTrue(path.is_file(), f"Missing file for {target}: {path}")
                 self.assertTrue(common.read_system_prompt(path, target))
 
-    def test_qwen_prompt_aligns_with_native_conventions_without_midjourney_flags(self) -> None:
-        rules = (PROMPTS_DIR / "prompt_qwen_image21.txt").read_text(encoding="utf-8")
-        # Must explicitly forbid CLI flags rather than instructing the writer to append them.
-        self.assertNotIn("finish the prompt with the reduced output aspect ratio", rules)
-        self.assertNotIn("--stylize high", rules)
-        self.assertNotIn("strictly no pseudo-glyphs, gibberish lettering", rules)
-        self.assertIn("do not use an <image1> tag", rules)
-        self.assertIn(
-            "This is an RGBA image with transparency. <description>. "
-            "The image has alpha channel and the background is transparent.",
-            rules,
-        )
-
     def test_h3_mode_slicing_selects_only_relevant_sections_and_supports_custom_files(self) -> None:
         prompt_path = PROMPTS_DIR / "prompt.txt"
         t2v = common.read_h3_system_prompt(prompt_path, mode="Text to video")

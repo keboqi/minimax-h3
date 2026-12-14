@@ -265,5 +265,56 @@ class Flux3WriterTests(unittest.TestCase):
             self.assertNotEqual(handlers.enhance_flux3_prompt("fox", [], 1024, 1024, "m", "")[2], False)
 
 
+class Flux3SelectionAndLayoutTests(unittest.TestCase):
+    def test_flux_base_defaults_use_true_empty_conditioning_and_cfg_four(self):
+        from h3_app.workflows.flux3 import flux3_model_keys
+
+        graph = build_flux3_graph(model_choice="Base INT8 ConvRot", prompt="a fox", expand_prompt=False)
+        sampler = next(n["inputs"] for n in graph.values() if n["class_type"] == "KSampler")
+        self.assertEqual((sampler["steps"], sampler["cfg"]), (50, 4.0))
+        negative = graph[sampler["negative"][0]]
+        self.assertEqual(negative["class_type"], "CLIPTextEncode")
+        self.assertEqual(negative["inputs"]["text"], "")
+        self.assertIn("flux3_base_int8", flux3_model_keys("Base INT8 ConvRot", False))
+        with self.assertRaisesRegex(ValueError, "CFG 1"):
+            build_flux3_graph(model_choice="BF16", prompt="a fox", cfg=4)
+
+    def test_flux_small_upsampler_is_optional_and_matches_graph(self):
+        from h3_app.workflows.flux3 import flux3_model_keys
+
+        choice = "W4A8 (lower VRAM)"
+        self.assertEqual(flux3_model_keys("BF16", True, choice)[-1], "flux3_upsampler_w4a8")
+        self.assertNotIn("flux3_upsampler_w4a8", flux3_model_keys("BF16", False, choice))
+        graph = build_flux3_graph(model_choice="BF16", prompt="a fox", upsampler_choice=choice)
+        captions = [n["inputs"]["clip_name"] for n in graph.values() if n["class_type"] == "CLIPLoader"]
+        self.assertIn(MODEL_SPECS["flux3_upsampler_w4a8"].local_name, captions)
+        self.assertNotIn(MODEL_SPECS["flux3_upsampler"].local_name, captions)
+
+    def test_layout_reaches_native_node_after_generation_or_edit_caption_expansion(self):
+        import json
+        from h3_app.workflows.flux3_layout import parse_flux3_layout
+
+        layout = '[{"bbox": [100, 200, 600, 700], "desc": "red bicycle"}]'
+        for refs in ((), ("ref.png",)):
+            graph = build_flux3_graph(model_choice="BF16", prompt="a bicycle", reference_images=refs, layout=layout)
+            layout_id, node = next((i, n) for i, n in graph.items() if n["class_type"] == "Flux3LayoutPrompt")
+            self.assertEqual(graph[node["inputs"]["prompt"][0]]["class_type"],
+                             "H3Flux3EditPrompt" if refs else "TextGenerate")
+            elements = graph[node["inputs"]["element"][0]]
+            self.assertEqual(elements["class_type"], "H3Flux3LayoutElements")
+            self.assertEqual(json.loads(elements["inputs"]["layout"]), parse_flux3_layout(layout))
+            encoded = next(n["inputs"] for n in graph.values() if n["class_type"] == "CLIPTextEncode")
+            self.assertEqual(encoded["text"], [layout_id, 0])
+
+    def test_invalid_layout_is_rejected_before_generation(self):
+        invalid = ("{}", "not json", '[{"bbox":[0,0,0,10],"desc":"x"}]',
+                   '[{"bbox":[0,0,10,1001],"desc":"x"}]', '[{"bbox":[0,0,10,10]}]',
+                   '[{"bbox":[0,0,NaN,10],"desc":"x"}]', '[{"bbox":[false,0,10,10],"desc":"x"}]',
+                   '[{"bbox":[10,20,5,30],"desc":"x"}]', '[{"bbox":[0,0,10,10],"desc":"x","id":"bad"}]')
+        for layout in invalid:
+            with self.subTest(layout=layout), self.assertRaises(ValueError):
+                validate_request(Flux3Request("a fox", layout=layout))
+
+
 if __name__ == "__main__":
     unittest.main()

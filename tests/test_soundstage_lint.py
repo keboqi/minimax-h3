@@ -385,6 +385,18 @@ class PromptBasicExampleTests(unittest.TestCase):
                 directed, total = direction_share(tagged)
                 self.assertGreaterEqual(directed, total - 1)
 
+    def test_audible_sound_events_are_preserved_at_line_ends_and_excluded_from_delivery(self):
+        from h3_app.drama3.serving.planner import delivery_cues
+
+        for event in ("[small laugh]", "[chuckles]", "[shaky breath]", "[coughs]"):
+            with self.subTest(event=event):
+                script, _notes = lint_drama3_script(f"<|speaker:0|> I'm fine, [softly] really. {event}")
+                self.assertTrue(script.endswith(event), script)
+                self.assertEqual(delivery_cues(f"Well, {event} fine."), [])
+        script, _notes = lint_drama3_script("<|speaker:0|> Get back to class! [angry]")
+        self.assertNotIn("[angry]", script)
+        self.assertNotIn("[breath]", lint_drama3_script("<|speaker:0|> Fine, really. [breath]")[0])
+
 
 if __name__ == "__main__":
     unittest.main()

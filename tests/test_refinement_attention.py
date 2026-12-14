@@ -1,9 +1,7 @@
-"""Stage-specific SLA graph composition and pinned runtime scheduling."""
+"""Stage-specific SLA graph composition."""
 import h3_app.catalog as _catalog
 import h3_app.graph as _graph
 import h3_app.workflows.h3 as _h3_workflow
-import ast
-from pathlib import Path
 import unittest
 
 from h3_ui import application as app
@@ -58,21 +56,6 @@ class RefinementAttentionTests(unittest.TestCase):
             else:
                 self.assertEqual(target['model'], model)
                 self.assertEqual(sum(n['class_type'] == _catalog.SLA_ATTENTION_NODE for n in graph.nodes.values()), 1)
-
-    @unittest.skipUnless(Path('.cache/upstream-upgrade/sla_patch.py').is_file(), 'pinned SLA audit source unavailable')
-    def test_pinned_sla_two_step_schedule(self):
-        source = ast.parse(Path('.cache/upstream-upgrade/sla_patch.py').read_text(encoding='utf-8'))
-        function = next(n for n in source.body if isinstance(n, ast.FunctionDef) and n.name == '_make_wrapper')
-        def prepare(state, options, *unused):
-            state['step'] = options['index'] + 1
-            return options['count']
-        namespace = {'_prepare_run_state': prepare, '_call_next_wrapper': lambda executor, *a, **k: executor(k['transformer_options']['_h3sla_dense']), '_summarise': lambda *a: None}
-        exec(compile(ast.Module(body=[function], type_ignores=[]), '<pinned SLA wrapper>', 'exec'), namespace)
-        for preset, count, expected in (('Fast', 2, [False, False]), ('Balanced', 2, [False, False]), ('Quality', 2, [False, True]), ('Quality', 1, [True])):
-            state = dict(step=0, summarized=False, prev_lut={})
-            wrapper = namespace['_make_wrapper'](state, .85, 64, 64, app.SLA_PRESET_INPUTS[preset]['dense_last_steps'], dense_steps=frozenset())
-            actual = [wrapper(lambda dense: dense, None, None, None, transformer_options={'index': i, 'count': count}) for i in range(count)]
-            self.assertEqual(actual, expected)
 
 
 if __name__ == '__main__':

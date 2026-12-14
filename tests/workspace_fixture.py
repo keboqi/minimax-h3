@@ -1,4 +1,4 @@
-"""Local backend-free server used only by browser_workspace.py."""
+"""Local backend-free server used by browser acceptance tests."""
 
 import uvicorn
 from starlette.routing import Mount

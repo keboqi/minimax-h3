@@ -411,6 +411,125 @@ class LightVAETests(unittest.TestCase):
         self.assertEqual(preset["video_encoder"], "LightVAE Lite")
         self.assertFalse(preset["use_lynnreal_vae"])
 
+    def test_lightvae_component_pruning_quantization_and_original_fallback(self):
+        import ast
+
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "custom_nodes/H3LightVAE/h3_vae.py").read_text(encoding="utf-8")
+        cls_node = next(
+            n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "LightVAE"
+        )
+        for encoder, decoder, quantized in (
+            (True, False, False),
+            (False, True, False),
+            (True, True, False),
+            (False, True, True),
+            (True, True, True),
+        ):
+            with self.subTest(encoder=encoder, decoder=decoder, quantized=quantized):
+                constructed = []
+                kept = [0, 3, 8, 11]
+
+                class Native:
+                    def __init__(self, **kwargs):
+                        self.options = kwargs
+                        self.latents_mean, self.latents_std = object(), object()
+                        constructed.append(self)
+
+                    def load_state_dict(self, state, strict, assign):
+                        self.state = state
+                        self.strict, self.assign = strict, assign
+
+                    def eval(self):
+                        return self
+
+                    def requires_grad_(self, value):
+                        return self
+
+                    def to(self, **kwargs):
+                        return self
+
+                class VAE:
+                    def model_size(self):
+                        return 0
+
+                    def encode(self, value):
+                        return ("lite encode", value)
+
+                    def encode_tiled(self, value, **kwargs):
+                        return ("lite tiled encode", value, kwargs)
+
+                    def decode(self, value, options):
+                        return ("lite decode", value, options)
+
+                    def decode_tiled(self, value, **kwargs):
+                        return ("lite tiled decode", value, kwargs)
+
+                class Patcher:
+                    def __init__(self, model, **kwargs):
+                        self.model = model
+                        self.__dict__.update(kwargs)
+
+                base = Mock(
+                    first_stage_model=Native(),
+                    vae_dtype="bf16",
+                    device="cuda",
+                    patcher=Patcher(None, offload_device="cpu"),
+                )
+                quantization = object() if quantized else None
+                detect = Mock(return_value=quantization)
+                mixed = Mock(return_value=object())
+                plain = object()
+                comfy = SimpleNamespace(
+                    sd=SimpleNamespace(VAE=VAE),
+                    ops=SimpleNamespace(mixed_precision_ops=mixed, disable_weight_init=plain),
+                    utils=SimpleNamespace(detect_layer_quantization=detect),
+                )
+
+                def load(path, component):
+                    return {component + ".weight": path}, kept
+
+                namespace = {
+                    "comfy": comfy,
+                    "MiniMaxH3VideoVAE": Native,
+                    "model_management": SimpleNamespace(archive_model_dtypes=Mock()),
+                    "load_component": load,
+                }
+                exec(compile(ast.Module(body=[cls_node], type_ignores=[]), "<lightvae>", "exec"), namespace)
+                vae = namespace["LightVAE"](base, "decoder" if decoder else None, "encoder" if encoder else None)
+                model = constructed[-1]
+                self.assertEqual(model.options["encoder"], encoder)
+                self.assertEqual(model.options["decoder"], decoder)
+                self.assertEqual(
+                    model.options["encoder_kept_blocks"],
+                    {(0, 0), (1, 1), (4, 0), (5, 1)} if encoder else None,
+                )
+                self.assertEqual(model.options["num_layers"], len(kept) if decoder else 36)
+                self.assertIs(model.options["operations"], mixed.return_value if quantized else plain)
+                self.assertEqual(
+                    set(model.state),
+                    {"latents_mean", "latents_std"}
+                    | ({"encoder.weight"} if encoder else set())
+                    | ({"decoder.weight"} if decoder else set()),
+                )
+                self.assertTrue(model.strict and model.assign)
+                self.assertIs(vae.patcher.model, model)
+                self.assertEqual(vae.patcher.offload_device, "cpu")
+                for use, method, args, kwargs in (
+                    (encoder, "encode", ("pixels",), {}),
+                    (encoder, "encode_tiled", ("pixels",), {"tile_x": 128}),
+                    (decoder, "decode", ("latents", {"option": True}), {}),
+                    (decoder, "decode_tiled", ("latents",), {"tile_x": 128}),
+                ):
+                    result = getattr(vae, method)(*args, **kwargs)
+                    if use:
+                        self.assertTrue(result[0].startswith("lite"))
+                    else:
+                        getattr(base, method).assert_called_once_with(*args, **kwargs)
+                        self.assertIs(result, getattr(base, method).return_value)
+                self.assertIsInstance(base.first_stage_model, Native)
+                self.assertIsNot(base.first_stage_model, model)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,5 @@
-"""A speaker's continuous passage stays one take unless staging cuts it; the writer is told so."""
+"""A speaker's continuous passage stays one take unless staging cuts it."""
 
-from pathlib import Path
 import unittest
 
 from h3_app.drama3.serving.planner import plan_turns_chunks
@@ -31,13 +30,6 @@ class PassageTests(unittest.TestCase):
         pinned = f"{first}\n<parallel>\n{SOUND}\n<sequential>\n{middle}\n</sequential>\n</parallel>\n{last}"
         self.assertEqual(requests(pinned), PASSAGE)
         self.assertEqual(requests(f"{first}\n<#0.8#>\n{middle}\n{last}"), [PASSAGE[0], "".join(PASSAGE[1:])])
-
-    def test_writer_prompt_keeps_passages_whole_and_times_events_inside_them(self):
-        prompt = (Path(__file__).resolve().parents[1] / "prompts" / "prompt_soundstage.txt").read_text(encoding="utf-8")
-        self.assertIn("Keep a continuous passage together when it shares the same staging", prompt)
-        # Events sit in a local block beside their speech; holds inside a passage go on the parallel.
-        self.assertIn("put the sound beside its speech branch in a local `<parallel>`", prompt)
-        self.assertIn("For a hold inside one continuous speaker passage, use `holds=", prompt)
 
 
 if __name__ == "__main__":

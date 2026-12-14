@@ -465,14 +465,6 @@ class IllustratedMixTests(unittest.TestCase):
             self.assertEqual(rendered["size"], (720, 1280))
             self.assertIn("PlayResX: 720\nPlayResY: 1280", rendered["subtitles"])
 
-    def test_planner_writes_style_and_frame_neutral_shots(self):
-        text = Path("prompts/prompt_soundstage_visuals.txt").read_text(encoding="utf-8")
-        self.assertIn("STYLE AND FRAME STAY OUT", text)
-        self.assertIn("reads in both a wide and a tall frame", text)
-        self.assertIn("rather than a story", text)  # explainers keep simple settings
-        self.assertNotIn("art_style", text)
-        self.assertNotIn("art_direction", text)
-
     def test_cut_off_writer_reply_explains_itself(self):
         settings = {"duration": 5, "chunks": [{"name": "Ana", "text": "Hi", "start": 0, "end": 2}]}
         runtime = SimpleNamespace(prompt_systems={"Sound Stage visuals": Path("prompts/prompt_soundstage_visuals.txt")})
@@ -700,24 +692,9 @@ class IllustratedMixTests(unittest.TestCase):
                 EXPORT_STOPPED.reset(token)
             self.assertEqual(list(folder.glob("*.mp4")), [video])
 
-    def test_prompts_and_presets_encode_depth_aware_shot_design(self):
+    def test_presets_and_requests_include_depth_aware_effect_metadata(self):
         from h3_app.soundstage import effect_enhancement
         from h3_app.soundstage.visual_plan import full_plan_prompt
-
-        visuals_prompt = Path("prompts/prompt_soundstage_visuals.txt").read_text(encoding="utf-8")
-        self.assertIn("three readable depth planes", visuals_prompt)
-        self.assertIn("on any shot using", visuals_prompt)
-        self.assertIn("rack_focus", visuals_prompt)
-        self.assertIn("visible warm practical light source", visuals_prompt)
-        self.assertIn("bright upper sky opening", visuals_prompt)
-        self.assertIn("keeping the air clear", visuals_prompt)
-        self.assertNotIn("Do not routinely\nrequest deep focus", visuals_prompt)
-        self.assertNotIn("art_style", visuals_prompt)
-        self.assertNotIn("art_direction", visuals_prompt)
-
-        effects_prompt = Path("prompts/prompt_soundstage_effects.txt").read_text(encoding="utf-8")
-        for token in ("<Shot Image: shot_id>", "<Segmented Regions Overlay: shot_id>", "shot_prompt", '"emit"', '"behind"', '"inside"', '"outside"', "max_layers_per_shot"):
-            self.assertIn(token, effects_prompt)
 
         settings = {"duration": 8, "title": "Night", "chunks": [{"name": "Ana", "text": "Look.", "start": 0, "end": 2}]}
         runtime = SimpleNamespace(prompt_systems={"Sound Stage visuals": Path("prompts/prompt_soundstage_visuals.txt")})

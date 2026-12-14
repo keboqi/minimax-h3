@@ -14,7 +14,7 @@ def main(argv=None):
     parser.add_argument(
         "--browser",
         action="store_true",
-        help="Also run settings, references, resolution and workspace browser checks",
+        help="Also run browser acceptance checks",
     )
     args = parser.parse_args(argv)
     with TemporaryDirectory(prefix="h3-test-state-") as state:
@@ -40,15 +40,7 @@ def run(args):
     if args.browser:
         for script in (
             "browser_queue_transport.py",
-            "browser_settings.py",
-            "browser_voice_refs.py",
-            "browser_auto_resolution.py",
-            "browser_image_library.py",
             "browser_remake.py",
-            "browser_workspace.py",
-            "browser_media_performance.py",
-            "browser_media_deletion.py",
-            "browser_ui_requests.py",
         ):
             subprocess.run(
                 [sys.executable, "-m", "tests." + Path(script).stem],

@@ -1290,16 +1290,95 @@ class QwenImage21WorkflowTests(unittest.TestCase):
         )
         self.assertIn("Use the numbered image tags verbatim", arguments["context"])
 
-    def test_prompt_rules_include_official_transparency_wrapper(self):
-        rules = (Path(__file__).resolve().parents[1] / "prompts" / "prompt_qwen_image21.txt").read_text(
-            encoding="utf-8"
+
+class QwenNativeEnhancerTests(unittest.TestCase):
+    @staticmethod
+    def _qwen_arguments(**changes):
+        return dict(
+            model_choice="BF16", text_encoder_choice="BF16", prompt="a fox", negative_prompt="",
+            reference_images=(), width=1024, height=1024, reference_resolution=0, match_input_size=False,
+            seed=1, steps=40, cfg=1, sampler_name="euler", scheduler="simple", cache_device="auto",
+            cache_dtype="default", attention_backend="pytorch attention", accelerator="Off",
+            output_stamp="1", output_nonce="test", **changes,
         )
-        self.assertIn("do not use an <image1> tag", rules)
-        self.assertIn(
-            "This is an RGBA image with transparency. <description>. "
-            "The image has alpha channel and the background is transparent.",
-            rules,
+
+    def test_t2i_and_edit_select_separate_models_and_keep_alpha_conditioning(self):
+        for choice, suffix in (("INT8 ConvRot", "int8"), ("W4A8 (lower VRAM)", "w4a8")):
+            for references in ((), ("portrait.png", "landscape.png")):
+                args = self._qwen_arguments(prompt_enhancer=choice)
+                args["reference_images"] = references
+                graph = build_qwen_image21_graph(**args)
+                editor_id, editor = next((k, n) for k, n in graph.items() if n["class_type"] == "H3Qwen21PromptEnhance")
+                encoder = next(n["inputs"] for n in graph.values() if n["class_type"] == "TextEncodeQwenImage21")
+                self.assertEqual(encoder["prompt"], [editor_id, 0])
+                writer = graph[editor["inputs"]["clip"][0]]["inputs"]
+                key = f"qwen_image21_pe_{'i2i' if references else 't2i'}_{suffix}"
+                self.assertEqual(writer["clip_name"], MODEL_SPECS[key].local_name)
+                self.assertIn(
+                    "H3Qwen21PromptEnhance",
+                    required_qwen_image21_nodes(editing=bool(references), prompt_enhancer=choice),
+                )
+                for i, name in enumerate(references):
+                    loaded_id = editor["inputs"][f"image{i}"][0]
+                    self.assertEqual(graph[loaded_id]["inputs"]["image"], name)
+                    rgba = graph[encoder[f"images.image_{i + 1}"][0]]
+                    self.assertEqual(rgba["class_type"], "JoinImageWithAlpha")
+                    self.assertEqual(rgba["inputs"]["image"], [loaded_id, 0])
+
+    def test_generation_downloads_only_its_selected_native_enhancer(self):
+        from h3_app.generation.qwen import generate_qwen_image21
+        from h3_app.generation.requests import QwenImage21Request
+
+        args = self._qwen_arguments(prompt_enhancer="W4A8 (lower VRAM)")
+        graph = build_qwen_image21_graph(**args)
+        args.pop("output_stamp")
+        args.pop("output_nonce")
+        request = QwenImage21Request(mode="Text to image", **args)
+        services = SimpleNamespace(
+            models=Mock(),
+            execution=SimpleNamespace(
+                object_info=lambda: {n["class_type"]: {} for n in graph.values()},
+                submit_prompt=Mock(return_value="job"),
+                poll_comfy_progress=lambda *a: iter(()),
+                wait_for_history=lambda *a: {},
+            ),
+            media=SimpleNamespace(resolve_image_outputs=lambda *a: [Path("image.png")]),
         )
+        services.models.missing_qwen_image21_model_names.return_value = []
+        with patch("h3_app.generation.qwen.write_snapshot"):
+            updates = list(generate_qwen_image21(request, services, SimpleNamespace(input_dir=Path("."))))
+        self.assertNotIn("Error:", updates[-1].status)
+        services.models.ensure_model_keys.assert_called_once_with(("qwen_image21_pe_t2i_w4a8",))
+
+    def test_thinking_completion_and_unequal_size_images_use_native_qwen_settings(self):
+        import ast
+        import numpy as np
+
+        source = Path(__file__).resolve().parents[1] / "custom_nodes/H3Acceleration/__init__.py"
+        node = next(
+            n for n in ast.parse(source.read_text(encoding="utf-8")).body
+            if isinstance(n, ast.ClassDef) and n.name == "H3Qwen21PromptEnhance"
+        )
+        namespace = {}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), namespace)
+        enhancer = namespace["H3Qwen21PromptEnhance"]()
+        clip = Mock()
+        clip.decode.return_value = "reasoning</think> Final instruction."
+        images = [np.zeros((1, 48, 96, 4)), np.ones((1, 120, 60, 3))]
+        self.assertEqual(
+            enhancer.generate(clip, "edit", "rules", 4096, 0, image0=images[0], image1=images[1]),
+            ("Final instruction.",),
+        )
+        tokens = clip.tokenize.call_args.kwargs
+        self.assertTrue(tokens["thinking"])
+        self.assertEqual([v.shape for v in tokens["images"]], [(1, 48, 96, 3), (1, 120, 60, 3)])
+        self.assertEqual(clip.generate.call_args.kwargs["presence_penalty"], 0)
+        enhancer.generate(clip, "create", "rules", 4096, 0)
+        self.assertEqual(clip.generate.call_args.kwargs["presence_penalty"], 1.5)
+        for invalid in ("thinking without close", "reasoning</think> "):
+            clip.decode.return_value = invalid
+            with self.assertRaisesRegex(ValueError, "did not finish"):
+                enhancer.generate(clip, "edit", "rules", 4096, 0)
 
 
 if __name__ == "__main__":

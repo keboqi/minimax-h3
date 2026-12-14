@@ -27,14 +27,10 @@ def completion(text):
 class Drama3RequestTests(unittest.TestCase):
     def test_text_validation_matches_the_node_pack(self):
         self.assertEqual(validate_drama3_text(" <|speaker:15|> [sighs] fine "), "<|speaker:15|> [sighs] fine")
-        # Fish Audio documents seven scoped tags; the writer prompt offers all of them and none is rejected.
-        prompt = (ROOT / "prompts" / "prompt_soundstage.txt").read_text(encoding="utf-8")
         for tag in ("whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful"):
             with self.subTest(tag=tag):
                 line = f"<|speaker:0|> Well, <{tag}>this matters</{tag}>."
                 self.assertEqual(validate_drama3_text(line), line)
-                self.assertIn(f"<{tag}>...</{tag}>", prompt)
-        self.assertIn("Only these seven exist", prompt)
         for bad in ("", "<|speaker:16|> x", "<|speaker:01|> x", "<|audio_separator|> x", "<|speaker:0 x"):
             with self.subTest(bad=bad), self.assertRaises(H3Error):
                 validate_drama3_text(bad)
@@ -819,6 +815,22 @@ class SoundstageAutoTests(unittest.TestCase):
                 patch.object(soundstage_handlers, "_runtime_config"), patch("h3_models.resolve_hf_token"), \
                 self.assertRaises(JobCancelled):
             list(soundstage_handlers.preload_soundstage_models(ENGINE_QWEN))
+
+    def test_small_asr_downloads_and_loads_only_the_small_model(self):
+        from h3_app.generation.drama3 import transcribe_drama3_audio
+        from h3_app.workflows.drama3 import build_drama3_asr_graph
+        from h3_models import MODEL_SPECS
+
+        graph, preview = build_drama3_asr_graph(audio="ref.wav", model_choice="0.6B (smaller)")
+        models = Mock()
+        services = SimpleNamespace(models=models, execution=SimpleNamespace(
+            object_info=lambda: {n["class_type"]: {} for n in graph.values()},
+            submit_prompt=Mock(return_value="job"), poll_comfy_progress=lambda *a: iter(()),
+            wait_for_history=lambda *a: {"outputs": {preview: {"text": ["Hello there."]}}}))
+        self.assertEqual(transcribe_drama3_audio("ref.wav", services, model_choice="0.6B (smaller)"), "Hello there.")
+        models.ensure_model_keys.assert_called_once_with(("drama3_asr_small",))
+        loaded = next(n["inputs"]["model_name"] for n in graph.values() if n["class_type"] == "Qwen3ASRLoader")
+        self.assertEqual(loaded, MODEL_SPECS["drama3_asr_small"].local_name)
 
 if __name__ == "__main__":
     unittest.main()

@@ -314,6 +314,54 @@ class JobTests(unittest.TestCase):
             self.assertEqual(read_snapshot(path)["settings"]["seed"], 42)
             self.assertIsNone(read_snapshot(Path(d) / "old.mp4"))
 
+    def test_unknown_saved_config_and_preferences_fall_back_to_supported_defaults(self):
+        import json
+        from types import SimpleNamespace
+        import h3_models
+        from h3_app.catalog import DEFAULT_TURBO, MODEL_PROFILE_CHOICES, REFINEMENT_LORA_CHOICES, TURBO_SETTINGS
+        from h3_app.errors import H3Error
+        from h3_app.generation.preparation import _validate_sampling_steps
+        from h3_app.model_service import load_model_config
+        from h3_app.policy import normalize_turbo_variant
+        from h3_ui.persistence import restore_preferences
+
+        config = h3_models._build_config("manifest.json")
+        config["default_profile"] = "unknown_removed_profile"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "models.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            models = load_model_config(runtime=SimpleNamespace(models_config=path))
+        self.assertEqual(models.default_profile, "singularity")
+
+        components = {
+            "h3.model_profile": SimpleNamespace(value="Singularity", choices=MODEL_PROFILE_CHOICES),
+            "h3.turbo_variant": SimpleNamespace(value=DEFAULT_TURBO, choices=list(TURBO_SETTINGS)),
+            "h3.latent_upscale_refine_lora": SimpleNamespace(value="Same as generation", choices=REFINEMENT_LORA_CHOICES),
+            "h3.steps": SimpleNamespace(value=4, minimum=4, maximum=30),
+        }
+        saved = {
+            "values": {
+                "h3.model_profile": "Unknown Profile",
+                "h3.turbo_variant": "Unknown / 2-step",
+                "h3.latent_upscale_refine_lora": "Unknown / 2-step",
+                "h3.steps": 2,
+            },
+            "mode_memory": {"modes": {"Turbo": {"turbo_variant": "Unknown / 2-step", "steps": 2}}},
+        }
+        restored, memory = restore_preferences(saved, components)
+        self.assertEqual(restored["h3.model_profile"], "Singularity")
+        self.assertEqual(restored["h3.turbo_variant"], DEFAULT_TURBO)
+        self.assertEqual(restored["h3.latent_upscale_refine_lora"], "Same as generation")
+        self.assertEqual(restored["h3.steps"], 4)
+        self.assertEqual(memory["modes"]["Turbo"]["turbo_variant"], DEFAULT_TURBO)
+        self.assertEqual(memory["modes"]["Turbo"]["steps"], 4)
+        self.assertEqual(normalize_turbo_variant("Unknown / 2-step"), DEFAULT_TURBO)
+        with self.assertRaisesRegex(H3Error, "at least 4 steps"):
+            _validate_sampling_steps("speed", True, "Unknown / 2-step", 2)
+        for profile in h3_models.PROFILE_MODEL_KEYS:
+            with self.subTest(profile=profile), self.assertRaisesRegex(H3Error, "at least 10 steps"):
+                _validate_sampling_steps(profile, False, DEFAULT_TURBO, 8)
+
 
 if __name__ == "__main__":
     unittest.main()

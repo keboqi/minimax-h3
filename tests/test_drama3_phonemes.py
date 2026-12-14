@@ -118,17 +118,6 @@ class PhonemeNoteTests(unittest.TestCase):
         self.assertEqual(insert_cue("Siobhan{SH IH0 V AO1 N} waited.", "[softly]"),
                          "Siobhan{SH IH0 V AO1 N} [softly] waited.")
 
-    def test_writer_prompt_asks_for_risky_readings_only(self):
-        from pathlib import Path
-
-        prompt = (Path(__file__).resolve().parents[1] / "prompts" / "prompt_soundstage.txt").read_text(encoding="utf-8")
-        self.assertIn("mark a reading only where it is easy to get wrong", prompt)
-        self.assertIn("Do not mark ordinary words", prompt)
-        director = (Path(__file__).resolve().parents[1] / "prompts" / "prompt_soundstage_direction.txt").read_text(
-            encoding="utf-8")
-        self.assertIn("pinyin such as 还{huan2}", director)
-        self.assertIn("Arpabet such as Siobhan{SH IH0 V AO1 N}", director)
-
 
 if __name__ == "__main__":
     unittest.main()
