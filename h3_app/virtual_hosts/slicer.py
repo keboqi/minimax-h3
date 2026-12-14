@@ -531,36 +531,63 @@ def _edit_aligner(base: np.ndarray, face: np.ndarray, *, use_sift: bool = True):
 def _synthesize_half_mouth(
     base_rgb: np.ndarray,
     open_rgb: np.ndarray,
-    mouth_gate: np.ndarray,
-    m_cy: float,
+    open_mouth_mask: np.ndarray,
+    closed_mouth_mask: np.ndarray,
+    face_skin_mask: np.ndarray,
+    face_core_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Synthesize a smooth half-open mouth frame by compressing `open_rgb` vertically toward `m_cy`."""
-    ys, xs = np.nonzero(mouth_gate)
-    if len(xs) == 0:
+    """Synthesize a smooth half-open mouth by compressing ONLY the open-mouth mask onto clean skin.
+
+    Warping strictly within the tight open-mouth mask inside the eroded face interior keeps
+    chin/jawline contours 100% stationary.
+    """
+    lip_mask = _largest_component(_dilate_mask(open_mouth_mask, size=5)) & open_mouth_mask
+    if not np.any(lip_mask):
+        lip_mask = _largest_component(open_mouth_mask)
+    if not np.any(lip_mask):
         return open_rgb
-    y0, y1 = int(ys.min()), int(ys.max()) + 1
-    x0, x1 = int(xs.min()), int(xs.max()) + 1
-    h, w = y1 - y0, x1 - x0
+    # Slightly pad the lip contour so lip shading blends smoothly, without reaching chin/jawline edges.
+    lip_padded = _dilate_mask(lip_mask, size=5)
+    if face_core_mask is not None and np.any(face_core_mask):
+        safe_interior = face_core_mask & (~_dilate_mask(~face_core_mask, size=7))
+        if np.any(lip_padded & safe_interior):
+            lip_padded = lip_padded & safe_interior
+    box = _bbox_of(lip_padded, pad=2)
+    if not box:
+        return open_rgb
+    x0, y0, w, h = box
+    x1, y1 = x0 + w, y0 + h
     if h < 4 or w < 4:
         return open_rgb
-    # Anchor near upper lip so the jaw compresses halfway back toward closed.
-    anchor_y = min(max(m_cy - h * 0.12, float(y0)), float(y1 - 1))
+
+    # Erase only the thin closed-mouth line on base_rgb so it never ghosts beneath the compressed lip.
+    clean_bg = _inpaint_skin_region(base_rgb, closed_mouth_mask, face_skin_mask)
+
+    scale_y = 0.58
+    anchor_y = float(y0)
     yy = np.arange(y0, y1, dtype=np.float32)
-    src_y = anchor_y + (yy - anchor_y) / 0.58
+    src_y = anchor_y + (yy - anchor_y) / scale_y
     in_bounds = (src_y >= y0) & (src_y <= y1 - 1)
     src_y_clamped = np.clip(src_y, y0, y1 - 1)
     y_lo = np.floor(src_y_clamped).astype(np.int32)
     y_hi = np.minimum(y_lo + 1, y1 - 1)
-    frac = (src_y_clamped - y_lo)[:, None, None]
-    sampled = (
-        open_rgb[y_lo, x0:x1].astype(np.float32) * (1.0 - frac)
-        + open_rgb[y_hi, x0:x1].astype(np.float32) * frac
+    frac = (src_y_clamped - y_lo)[:, None]
+
+    # Warp both open_rgb and the feathered lip alpha together so only mouth pixels move.
+    src_alpha = _feather_mask(lip_padded, radius=2).astype(np.float32) / 255.0
+    warped_rgb = (
+        open_rgb[y_lo, x0:x1].astype(np.float32) * (1.0 - frac[:, :, None])
+        + open_rgb[y_hi, x0:x1].astype(np.float32) * frac[:, :, None]
     )
-    out = base_rgb.copy()
-    patch = base_rgb[y0:y1, x0:x1].astype(np.float32)
-    gate_local = mouth_gate[y0:y1, x0:x1] & in_bounds[:, None]
-    feather = _feather_mask(gate_local, radius=2).astype(np.float32) / 255.0
-    blended = patch * (1.0 - feather[:, :, None]) + sampled * feather[:, :, None]
+    warped_a = (
+        src_alpha[y_lo, x0:x1] * (1.0 - frac)
+        + src_alpha[y_hi, x0:x1] * frac
+    )
+    warped_a = np.where(in_bounds[:, None], warped_a, 0.0)
+
+    out = clean_bg.copy()
+    bg_patch = clean_bg[y0:y1, x0:x1].astype(np.float32)
+    blended = bg_patch * (1.0 - warped_a[:, :, None]) + warped_rgb * warped_a[:, :, None]
     out[y0:y1, x0:x1] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
     return out
 
@@ -728,21 +755,43 @@ def slice_and_pack_bcpuppet(
     face_a = np.minimum(fg_alpha, _feather_mask(head_full_m, 1))
     face_rgb = base_rgb.copy()
     moving_brows = np.zeros_like(brows_m)
+    moving_brows_cut = np.zeros_like(brows_m)
     brow_split = int(round(head_cx))
     for half in (xx < brow_split, xx >= brow_split):
-        eye = _bbox_of(eyes_all_m & face_core_m & half, pad=0)
+        # Anchor on sclera+iris (ignoring stray black lash/hair outline specks inside face_core_m).
+        eye_seed = _largest_component((sclera_m | iris_m) & face_core_m & half)
+        if not np.any(eye_seed):
+            eye_seed = _largest_component(eyes_all_m & face_core_m & half)
+        eye = _bbox_of(eye_seed, pad=0)
         if not eye:
             continue
         x, y, w, h = eye
-        gate = half & (xx >= x - w * 0.4) & (xx < x + w * 1.4) & (yy < y) & (yy >= y - w)
+        gate = (
+            half
+            & (xx >= x - w * 0.45)
+            & (xx < x + w * 1.45)
+            & (yy < y + max(2, int(h * 0.1)))
+            & (yy >= y - max(w * 1.15, h * 1.4))
+        )
         brow = _largest_component(brows_m & gate & head_full_m)
         box = _bbox_of(brow, pad=0)
-        if not box or box[2] < w * 0.25 or box[3] > w * 0.6:
+        if not box or box[2] < w * 0.25 or box[3] > max(w * 0.65, h * 0.85):
             continue
-        ring = _dilate_mask(brow, 9) & face_skin_m & face_core_m
+        # Dilate slightly into safe adjacent forehead skin so anti-aliased brow shadows are erased
+        # cleanly from face.png and carried intact inside brows.png (preventing double-brow ghosts).
+        brow_pad = (brow | (_dilate_mask(brow, 5) & face_skin_m)) & face_core_m & (~eyes_all_m) & (~hair_all_m)
+        ring = _dilate_mask(brow_pad, 13) & (~brow_pad) & face_skin_m & face_core_m
+        if not np.any(ring):
+            ring = _dilate_mask(brow, 9) & face_skin_m & face_core_m
         if np.any(ring):
-            face_rgb[brow] = np.median(base_rgb[ring], axis=0)
+            skin_col = np.median(base_rgb[ring], axis=0).astype(np.float32)
+            erase_a = _feather_mask(brow_pad, radius=1).astype(np.float32) / 255.0
+            erase_a = np.where(brow, 1.0, erase_a)
+            erase_a = np.where((~eyes_all_m) & (~hair_all_m), erase_a, 0.0)
+            blended = face_rgb.astype(np.float32) * (1.0 - erase_a[:, :, None]) + skin_col[None, None, :] * erase_a[:, :, None]
+            face_rgb = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
             moving_brows |= brow
+            moving_brows_cut |= brow_pad
     _add_layer("face", "textures/face.png", face_rgb, face_a, face_box_full, group="head", depth=0.0)
 
     # 4. Left & Right Eyes (strictly anchored to each eye's iris + Snapback diff(base, lids) so stray
@@ -902,16 +951,15 @@ def slice_and_pack_bcpuppet(
         & (yy >= int(m_cy - max(18.0, head_ry * 0.14)))
         & (yy <= int(min(neck_y - 4.0, m_cy + max(28.0, head_ry * 0.24))))
     )
-    if synthesize_half_mouth and "half" not in loaded_mouths and "open" in loaded_mouths:
-        loaded_mouths["half"] = _synthesize_half_mouth(base_rgb, loaded_mouths["open"], mouth_gate, m_cy)
     m_union_m = m_seed_m.copy()
     motion: dict[str, int] = {}
+    changed_by_viseme: dict[str, np.ndarray] = {}
     min_motion = max(4, face_pixels * 0.0002)
     drifting: list[str] = []
     # Exclude eye/brow zones when measuring surrounding face drift so multiplexed eye+mouth edits
     # do not trigger false drift warnings on the mouth pass.
     surrounding_face = face_core_m & ~mouth_gate & ~_dilate_mask(eyes_all_m | moving_brows | brows_m, size=15)
-    for vname, m_rgb in loaded_mouths.items():
+    for vname, m_rgb in list(loaded_mouths.items()):
         if vname == "closed":
             continue
         diff_base = _mean_change(m_rgb)
@@ -920,11 +968,33 @@ def slice_and_pack_bcpuppet(
         surroundings = diff_base[surrounding_face]
         noise = float(np.median(surroundings)) if surroundings.size else 0.0
         changed_mouth = (diff_base > max(16.0, noise + 12.0)) & mouth_gate
+        changed_by_viseme[vname] = changed_mouth
         motion[vname] = int(np.count_nonzero(changed_mouth))
         if np.count_nonzero(surroundings > 32) > face_pixels * 0.15:
             drifting.append(vname)
         if motion[vname] >= min_motion:
             m_union_m |= changed_mouth
+
+    if (
+        synthesize_half_mouth
+        and "half" not in loaded_mouths
+        and "open" in loaded_mouths
+        and motion.get("open", 0) >= min_motion
+    ):
+        half_rgb = _synthesize_half_mouth(
+            base_rgb,
+            loaded_mouths["open"],
+            changed_by_viseme["open"],
+            m_seed_m,
+            face_skin_m & face_core_m,
+            face_core_m,
+        )
+        loaded_mouths["half"] = half_rgb
+        diff_half = _mean_change(half_rgb)
+        changed_half = (diff_half > 16.0) & mouth_gate
+        motion["half"] = int(np.count_nonzero(changed_half))
+        if motion["half"] >= min_motion:
+            m_union_m |= changed_half
 
     if max(motion.values(), default=0) < min_motion:
         raise LayerQualityError(
@@ -980,9 +1050,11 @@ def slice_and_pack_bcpuppet(
     #    Inset face_core_m slightly from the outer contour so subtle jawline/cheek shifts in an expression edit
     #    never paint double-chins or green background slivers along the face outline.
     # Keep brows below expression patches so unchanged brows remain visible.
-    br_box = _bbox_of(moving_brows, pad=3)
+    brow_cut_mask = moving_brows_cut if np.any(moving_brows_cut) else moving_brows
+    br_box = _bbox_of(brow_cut_mask, pad=3)
     if br_box:
-        _add_layer("brows", "textures/brows.png", base_rgb, np.where(moving_brows, fg_alpha, 0),
+        brow_a = np.where(moving_brows, fg_alpha, np.minimum(_feather_mask(_dilate_mask(brow_cut_mask, 3), radius=1), fg_alpha))
+        _add_layer("brows", "textures/brows.png", base_rgb, brow_a,
                    br_box, group="head", extra={"split_x": brow_split})
     expression_face = face_core_m | moving_brows
     expr_face_gate = expression_face & (~hair_all_m)
@@ -995,10 +1067,29 @@ def slice_and_pack_bcpuppet(
     except Exception:
         pass
 
+    def _filter_small_components(mask_bool: np.ndarray, min_area: int) -> np.ndarray:
+        if min_area <= 1 or not np.any(mask_bool):
+            return mask_bool
+        try:
+            from scipy import ndimage
+
+            labeled, count = ndimage.label(mask_bool)
+            if count <= 1:
+                return mask_bool
+            sizes = np.bincount(labeled.ravel())
+            sizes[0] = 0
+            keep = sizes >= min_area
+            if not np.any(keep):
+                return mask_bool
+            return keep[labeled]
+        except Exception:
+            return mask_bool
+
     expressions_meta: list[dict[str, Any]] = []
     mux_expr_set = set(mux_expressions or ())
     expr_items = expression_paths or {}
     upper_expr_cut = int(m_cy - max(14.0, head_ry * 0.14))
+    min_expr_blob = max(16, int(face_pixels * 0.00015))
     for eid, epath in expr_items.items():
         if not Path(epath).is_file():
             continue
@@ -1011,6 +1102,15 @@ def slice_and_pack_bcpuppet(
         if not np.any(changed):
             warnings.append(f"Expression '{eid}' has no visible facial changes. Regenerate its source layer.")
             continue
+        changed = _filter_small_components(changed, min_expr_blob)
+        # If an expression altered a brow region, cover the entire resting brow footprint solidly
+        # so the resting brow (from brows.png or face.png) can never peek underneath the raised brow.
+        covers_brows = False
+        for half in (xx < brow_split, xx >= brow_split):
+            side_brow = (brow_cut_mask | brows_m) & half & gate
+            if np.any(side_brow) and np.any(changed & _dilate_mask(side_brow, 21)):
+                changed |= _dilate_mask(side_brow, 7) & gate
+                covers_brows = True
         ebox = _bbox_of(changed, pad=8) or face_box
         patch_a = np.minimum(_feather_mask(_dilate_mask(changed, 7), 3), fg_alpha)
         tex_main = f"textures/expr_{eid}.png"
@@ -1033,7 +1133,7 @@ def slice_and_pack_bcpuppet(
             talk_a = np.round(talk_a.astype(np.float32) * (1.0 - blank_a.astype(np.float32) / 255.0)).astype(np.uint8)
         tex_talk = f"textures/expr_{eid}_talk.png"
         textures[tex_talk] = _crop_rgba_png(er_rgb, talk_a, ebox)
-        layers.append({
+        expr_entry: dict[str, Any] = {
             "id": f"expr_{eid}",
             "texture": tex_main,
             "talk": tex_talk,
@@ -1045,7 +1145,10 @@ def slice_and_pack_bcpuppet(
             "depth": 0.0,
             "role": "expr",
             "expression": eid,
-        })
+        }
+        if covers_brows:
+            expr_entry["covers_brows"] = True
+        layers.append(expr_entry)
         expressions_meta.append({"id": eid, "label": {"en": eid.title()}})
 
     existing_expr_ids = {item["id"] for item in expressions_meta}

@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
+import zipfile
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 import pytest
 
-from h3_app.virtual_hosts import creator, nextgen, slicer, store as vh_store
+from h3_app.virtual_hosts import creator, nextgen, prompts, slicer, store as vh_store
 
 
 def _make_portrait_and_partmap(size: tuple[int, int] = (256, 384)):
@@ -343,3 +345,150 @@ def test_nextgen_nb3_multilayer_pipeline_and_unified_store_roundtrip(tmp_path: P
     catalog = store.list_presets()
     match = next(item for item in catalog if item["id"] == entry["id"])
     assert match["rig_type"] == "mesh_webgl2"
+
+
+def test_compact_half_mouth_keeps_chin_outline_stationary(tmp_path: Path):
+    base_im, pm_im, bald_im = _make_portrait_and_partmap()
+    base = np.array(base_im)
+    # Paint a crisp dark chin/jawline outline right at the bottom edge of the face (y=198..202)
+    base[198:202, 92:164] = (30, 22, 22)
+    base_p = tmp_path / "base.png"
+    pm_p = tmp_path / "partmap.png"
+    bald_p = tmp_path / "bald.png"
+    lids_p = tmp_path / "lids.png"
+    open_p = tmp_path / "open.png"
+    round_p = tmp_path / "round.png"
+    wide_p = tmp_path / "wide.png"
+    Image.fromarray(base, mode="RGB").save(base_p)
+    pm_im.save(pm_p)
+    bald_im.save(bald_p)
+
+    lids = base.copy()
+    for ex0 in (94, 140):
+        lids[128:147, ex0:ex0 + 23] = (248, 214, 192)
+        lids[138:141, ex0:ex0 + 23] = (30, 22, 28)
+    Image.fromarray(lids, mode="RGB").save(lids_p)
+
+    open_m = base.copy()
+    open_m[171:184, 115:141] = (175, 58, 72)
+    Image.fromarray(open_m, mode="RGB").save(open_p)
+    round_m = base.copy()
+    round_m[171:182, 121:135] = (155, 52, 66)
+    Image.fromarray(round_m, mode="RGB").save(round_p)
+    wide_m = base.copy()
+    wide_m[172:179, 111:145] = (190, 72, 82)
+    Image.fromarray(wide_m, mode="RGB").save(wide_p)
+
+    raw, _ = slicer.slice_and_pack_bcpuppet(
+        name="Chibi Chin",
+        style="chibi",
+        base_path=base_p,
+        partmap_path=pm_p,
+        bald_path=bald_p,
+        lids_path=lids_p,
+        mouth_paths={"open": open_p, "round": round_p, "wide": wide_p},
+        synthesize_half_mouth=True,
+        pipeline="compact",
+    )
+    model = vh_store.validate_bcpuppet_bytes(raw)
+    mouth = next(layer for layer in model["layers"] if layer["id"] == "mouth")
+    assert "half" in mouth["visemes"]
+    # Mouth crop should stay tight around the mouth, not expand down into the chin contour
+    assert mouth["y"] + mouth["h"] <= 200
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        half_rgba = np.array(Image.open(io.BytesIO(zf.read("textures/mouth_half.png"))))
+        open_rgba = np.array(Image.open(io.BytesIO(zf.read("textures/mouth_open.png"))))
+    # Below the open mouth (between lip bottom y=185 and chin y=198), no dark chin band should be pulled up
+    check_y0 = max(0, 186 - mouth["y"])
+    check_y1 = min(half_rgba.shape[0], 196 - mouth["y"])
+    if check_y1 > check_y0:
+        visible = half_rgba[check_y0:check_y1, :, 3] > 16
+        assert np.any(visible)
+        strip_half = half_rgba[check_y0:check_y1, :, :3][visible]
+        strip_open = open_rgba[check_y0:check_y1, :, :3][visible]
+        assert int(strip_half.min()) > 140
+        assert float(np.abs(strip_half.astype(np.float32) - strip_open.astype(np.float32)).mean()) < 8.0
+
+
+def test_surprised_expression_covers_both_resting_brows_and_drops_speckles(tmp_path: Path):
+    base_im, pm_im, bald_im = _make_portrait_and_partmap()
+    base = np.array(base_im)
+    part = np.array(pm_im)
+    # Add stray black outline pixels inside the left upper forehead (lashes_m noise) that previously broke left brow detection
+    part[102:104, 96:98] = (0, 0, 0)
+    base_p = tmp_path / "base.png"
+    pm_p = tmp_path / "partmap.png"
+    bald_p = tmp_path / "bald.png"
+    lids_p = tmp_path / "lids.png"
+    open_p = tmp_path / "open.png"
+    wide_p = tmp_path / "wide.png"
+    mux_surp = tmp_path / "mux_surprised_round.png"
+    Image.fromarray(base, mode="RGB").save(base_p)
+    Image.fromarray(part, mode="RGB").save(pm_p)
+    bald_im.save(bald_p)
+
+    lids = base.copy()
+    for ex0 in (94, 140):
+        lids[128:147, ex0:ex0 + 23] = (248, 214, 192)
+        lids[138:141, ex0:ex0 + 23] = (30, 22, 28)
+    Image.fromarray(lids, mode="RGB").save(lids_p)
+
+    open_m = base.copy()
+    open_m[171:184, 115:141] = (175, 58, 72)
+    Image.fromarray(open_m, mode="RGB").save(open_p)
+    wide_m = base.copy()
+    wide_m[172:179, 111:145] = (190, 72, 82)
+    Image.fromarray(wide_m, mode="RGB").save(wide_p)
+
+    # Surprised edit: erase old brows to skin, draw raised brows 6px higher, plus a tiny 2x2 forehead noise speckle
+    surp = base.copy()
+    surp[116:122, 92:119] = (248, 214, 192)
+    surp[116:122, 138:165] = (248, 214, 192)
+    surp[109:114, 92:119] = (50, 34, 62)
+    surp[109:114, 138:165] = (50, 34, 62)
+    surp[156:158, 126:128] = (120, 90, 90)  # tiny 4-px nose/cheek noise speckle
+    surp[171:182, 121:135] = (155, 52, 66)  # multiplexed round mouth
+    Image.fromarray(surp, mode="RGB").save(mux_surp)
+
+    raw, _ = slicer.slice_and_pack_bcpuppet(
+        name="Surp Host",
+        style="anime",
+        base_path=base_p,
+        partmap_path=pm_p,
+        bald_path=bald_p,
+        lids_path=lids_p,
+        mouth_paths={"open": open_p, "round": mux_surp, "wide": wide_p},
+        expression_paths={"surprised": mux_surp},
+        mux_expressions={"surprised"},
+        synthesize_half_mouth=True,
+        pipeline="compact",
+    )
+    model = vh_store.validate_bcpuppet_bytes(raw)
+    layers = {layer["id"]: layer for layer in model["layers"]}
+    brows = layers["brows"]
+    # Both left and right brows must be captured across split_x even with stray lashes noise
+    assert brows["x"] < brows["split_x"] < brows["x"] + brows["w"]
+    assert brows["w"] > 50
+
+    expr = layers["expr_surprised"]
+    assert expr.get("covers_brows") is True
+    # Tiny speckle at y=156 should have been filtered out so expr bbox stays tight around brows
+    assert expr["y"] + expr["h"] < 150
+
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        expr_rgba = np.array(Image.open(io.BytesIO(zf.read(expr["texture"]))))
+    # Resting brow centers on both sides must be solidly opaque skin inside expr_surprised.png
+    for bx in (105, 151):
+        px = expr_rgba[119 - expr["y"], bx - expr["x"]]
+        assert px[3] == 255
+        assert px[0] > 200 and px[1] > 180
+
+
+def test_base_portrait_prompt_enforces_straight_level_front_view():
+    t2i = prompts.build_base_portrait_prompt("bob hair", style="chibi", has_reference=False)
+    i2i = prompts.build_base_portrait_prompt("", style="chibi", has_reference=True)
+    for text in (t2i, i2i):
+        assert "ZERO head tilt" in text
+        assert "horizontally level" in text
+    assert "remove any head tilt" in i2i.lower()
+

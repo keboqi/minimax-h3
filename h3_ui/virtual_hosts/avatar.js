@@ -141,7 +141,10 @@ window.H3PodcastAvatar = (() => {
       const image = parts.get(rel);
       if (!image) throw new Error(`Missing preview texture: ${rel}`);
       if (typeof createImageBitmap === "function") {
-        textures.set(rel, await createImageBitmap(image));
+        let bmp;
+        try { bmp = await createImageBitmap(image, { premultiplyAlpha: "premultiply" }); }
+        catch { bmp = await createImageBitmap(image); }
+        textures.set(rel, bmp);
       } else {
         const url = URL.createObjectURL(image);
         try { textures.set(rel, await loadImage(url)); }
@@ -850,7 +853,13 @@ void main() {
     outColor = vec4(shCol * sa, sa);
     return;
   }
-  vec3 rgb = c.rgb;
+  // Textures are uploaded premultiplied (c.rgb == straightRgb * c.a) so hardware linear filtering
+  // never introduces dark/gray fringes on translucent edges (nose, lips, soft hair).
+  if (u_cheekBlush <= 0.005 && u_faceShading <= 0.5) {
+    outColor = c * u_opacity;
+    return;
+  }
+  vec3 rgb = c.rgb / max(c.a, 0.0001);
   if (u_cheekBlush > 0.005) {
     vec2 lCheek = vec2(0.25, 0.64);
     vec2 rCheek = vec2(0.75, 0.64);
@@ -1003,6 +1012,7 @@ void main() {
         }
         const tex = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei?.(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -1832,17 +1842,31 @@ void main() {
         if (layer.id === "brows" && Number.isFinite(layer.split_x)) {
           const img = textures.get(layer.texture);
           if (!img) continue;
+          const activeExprLayer = activeExpr
+            ? layers.find(l => l.role === "expr" && l.expression === activeExpr && textures.has(l.texture))
+            : null;
+          const exprReplacesBrows = Boolean(
+            activeExprLayer && (
+              activeExprLayer.covers_brows ||
+              (activeExpr === "surprised" && Number.isFinite(activeExprLayer.y) && activeExprLayer.y <= layer.y + 4)
+            )
+          );
+          const browAlpha = exprReplacesBrows ? clamp(1 - activeExprAlpha, 0, 1) : 1;
+          if (browAlpha <= 0.02) continue;
           const split = clamp(layer.split_x, layer.x, layer.x + layer.w);
-          const travel = head.ry * 0.055 * (1 - activeExprAlpha);
-          const angleGain = 0.22 * (1 - activeExprAlpha);
+          const damp = exprReplacesBrows ? browAlpha : (1 - activeExprAlpha);
+          const travel = head.ry * 0.055 * damp;
+          const angleGain = 0.22 * damp;
           const drawBrow = (x, width, lift, angle, sign) => {
             if (width <= 0) return;
             drawHeadTransformed(depth, () => {
               const cx = x + width * 0.5;
-              const cy = layer.y + layer.h * 0.5 - lift * travel;
-              ctx.translate(cx, cy);
+              const midY = layer.y + layer.h * 0.5;
+              const shiftY = -lift * travel;
+              if (browAlpha < 0.999) ctx.globalAlpha = browAlpha;
+              ctx.translate(cx, midY + shiftY);
               if (Math.abs(angle * angleGain) > 0.002) ctx.rotate(angle * angleGain * sign);
-              ctx.translate(-cx, -cy + (-lift * travel));
+              ctx.translate(-cx, -midY);
               ctx.beginPath();
               ctx.rect(x, layer.y, width, layer.h);
               ctx.clip();

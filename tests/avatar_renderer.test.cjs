@@ -319,6 +319,21 @@ test("new brow cuts use both halves under expression patches", async () => {
   assert.deepEqual(draw().map(url => url.split("/").pop()), ["brows.png", "brows.png", "smile.png"]);
 });
 
+test("brow cuts fade out cleanly under expressions that redraw brows", async () => {
+  const { preview, draw } = setup(async () => ({ ok: true, json: async () => ({
+    layers: [
+      { id: "brows", texture: "brows.png", x: 10, y: 40, w: 60, h: 12, split_x: 40 },
+      { role: "expr", expression: "surprised", texture: "surprised.png", x: 5, y: 30, w: 80, h: 60, covers_brows: true },
+    ],
+  }) }), undefined, (fn, ms) => ms === 400 ? fn() : setTimeout(fn, ms));
+  await preview.setHost({ avatar_id: "a" });
+  preview.triggerReaction("surprised", 3.0);
+  let last = [];
+  for (let i = 0; i < 12; i++) last = draw();
+  // Once surprised reaches peak alpha, resting brows.png is hidden so no double eyebrow appears
+  assert.deepEqual(last.map(url => url.split("/").pop()), ["surprised.png"]);
+});
+
 test("a smile keeps neutral brows visible while expression textures are pending", async () => {
   const { preview, draw } = setup(async () => ({ ok: true, json: async () => ({
     layers: [
@@ -448,17 +463,21 @@ test("Next-Gen WebGL2 mesh puppet uses hardware stencil + bangs shadow and falls
   let glDrawCalls = 0;
   let stencilUses = 0;
   let shadowModes = 0;
+  let premulUploads = 0;
+  let fragSrc = "";
   let blitted = false;
   const glMock = new Proxy({
     VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
-    STENCIL_TEST: 5, EQUAL: 6, ALWAYS: 7,
-    createShader: () => ({}),
+    STENCIL_TEST: 5, EQUAL: 6, ALWAYS: 7, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 8,
+    createShader: (type) => ({ type }),
+    shaderSource: (sh, src) => { if (sh.type === 2) fragSrc = src; },
     getShaderParameter: () => true,
     createProgram: () => ({}),
     getProgramParameter: () => true,
     getAttribLocation: () => 0,
     getUniformLocation: (_, name) => name,
     createTexture: () => ({}),
+    pixelStorei: (pname, val) => { if (pname === 8 && val === true) premulUploads++; },
     createBuffer: () => ({}),
     createVertexArray: () => ({}),
     uniform1i: (loc, v) => { if (loc === "u_mode" && v === 3) shadowModes++; },
@@ -498,5 +517,7 @@ test("Next-Gen WebGL2 mesh puppet uses hardware stencil + bangs shadow and falls
   assert.ok(glDrawCalls >= 8);
   assert.ok(stencilUses >= 2);
   assert.ok(shadowModes >= 1);
+  assert.ok(premulUploads >= 8);
+  assert.match(fragSrc, /outColor\s*=\s*c\s*\*\s*u_opacity/);
   assert.equal(blitted, true);
 });

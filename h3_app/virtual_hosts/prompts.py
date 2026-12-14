@@ -208,7 +208,8 @@ def resolve_avatar_style(style: str = "anime", *, custom_style: str = "", custom
 BASE_RIG_SYSTEM_PROMPT = (
     "One finished 2D portrait of a single podcast host filling the canvas. One view only. "
     "No character sheet, alternate poses, panels, labels, swatches or inset faces. "
-    "Strictly facing the camera straight on, head centered and upright (zero head tilt or 3/4 turn). "
+    "Strictly straight-on symmetrical front-facing view directly facing the camera: head perfectly centered, level, and upright "
+    "with ZERO head tilt, ZERO neck roll, and ZERO 3/4 turn; both eyes and both shoulders horizontally level on the same axis. "
     "Leave clean background margin above the top of the head, hair, or hat so nothing is cropped. "
     "Both eyes fully open looking directly at the viewer with clear white sclera visible around the irises. "
     "Separate the brows from the upper lashes with a visible strip of skin. Keep bangs above the brows, "
@@ -324,9 +325,9 @@ BUILD_PIPELINES: dict[str, dict[str, Any]] = {
     },
     "nextgen": {
         "id": "nextgen",
-        "label": "Next-Gen WebGL2 Rig (NB3 · 5 multi-layer passes)",
+        "label": "Next-Gen WebGL2 Rig (NB3 · 5 passes / 25 × 2K layers)",
         "short_label": "Next-Gen WebGL2 (NB3)",
-        "description": "Nano Banana 3 native-RGBA multi-layer split (~25 parts) with Bézier ArtMesh, Stencil masking, MultiPendulum physics, and zero raster expression patches.",
+        "description": "Nano Banana 3 native-RGBA multi-layer split (5 calls emitting 25 × 2K layers—slower & higher API cost) with Bézier ArtMesh, Stencil masking, and MultiPendulum physics.",
         "rig_type": "mesh_webgl2",
         "requires_nano_banana": True,
     },
@@ -376,7 +377,8 @@ def build_base_portrait_prompt(
     if has_reference:
         parts.append(st["i2i_lead"])
         parts.append(
-            "Preserve the reference subject's original identity, recognizable features, colours, headwear, accessories, outfit, and vibe in the target art style."
+            "Preserve the reference subject's original identity, recognizable features, colours, headwear, accessories, outfit, and vibe in the target art style, "
+            "but re-pose the head and shoulders into a strictly straight-on front-facing view with a perfectly level, upright head (remove any head tilt, chin angle, or 3/4 turn from the reference)."
         )
     parts.append(st["style_prompt"])
     if desc:
