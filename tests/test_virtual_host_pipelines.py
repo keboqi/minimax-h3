@@ -419,6 +419,11 @@ def test_surprised_expression_covers_both_resting_brows_and_drops_speckles(tmp_p
     part = np.array(pm_im)
     # Add stray black outline pixels inside the left upper forehead (lashes_m noise) that previously broke left brow detection
     part[102:104, 96:98] = (0, 0, 0)
+    # Paint ears on both sides of the face; ear-contour shift in surprised edit must NOT leak into expr_surprised
+    part[124:152, 70:82] = (255, 128, 192)
+    part[124:152, 174:186] = (255, 128, 192)
+    base[124:152, 70:82] = (242, 206, 182)
+    base[124:152, 174:186] = (242, 206, 182)
     base_p = tmp_path / "base.png"
     pm_p = tmp_path / "partmap.png"
     bald_p = tmp_path / "bald.png"
@@ -453,6 +458,8 @@ def test_surprised_expression_covers_both_resting_brows_and_drops_speckles(tmp_p
     surp[109:114, 92:119] = (50, 34, 62)
     surp[109:114, 138:165] = (50, 34, 62)
     surp[156:158, 126:128] = (120, 90, 90)  # tiny 4-px nose/cheek noise speckle
+    surp[128:148, 72:80] = (190, 140, 130)  # ear contour drift that must be excluded from expr_surprised
+    surp[128:148, 176:184] = (190, 140, 130)
     surp[171:182, 121:135] = (155, 52, 66)  # multiplexed round mouth
     Image.fromarray(surp, mode="RGB").save(mux_surp)
 
@@ -478,8 +485,10 @@ def test_surprised_expression_covers_both_resting_brows_and_drops_speckles(tmp_p
 
     expr = layers["expr_surprised"]
     assert expr.get("covers_brows") is True
-    # Tiny speckle at y=156 should have been filtered out so expr bbox stays tight around brows
-    assert expr["y"] + expr["h"] < 150
+    # Tiny speckle at y=156 and ear contour drift at x=72..80 / 176..184 (y=128..148) must be excluded
+    assert expr["y"] + expr["h"] < 140
+    assert expr["x"] >= 76
+    assert expr["x"] + expr["w"] <= 180
 
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
         expr_rgba = np.array(Image.open(io.BytesIO(zf.read(expr["texture"]))))

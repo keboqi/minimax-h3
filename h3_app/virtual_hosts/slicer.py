@@ -1108,14 +1108,16 @@ def slice_and_pack_bcpuppet(
         brow_a = np.where(moving_brows, fg_alpha, np.minimum(_feather_mask(_dilate_mask(brow_cut_mask, 3), radius=1), fg_alpha))
         _add_layer("brows", "textures/brows.png", base_rgb, brow_a,
                    br_box, group="head", extra={"split_x": brow_split})
-    expression_face = face_core_m | moving_brows
-    expr_face_gate = expression_face & (~hair_all_m)
+    # Exclude ears from expression patches so subtle ear-contour shifts never leak into smile/surprised cuts.
+    ears_guard = _dilate_mask(parts["ears"], size=5)
+    expression_face = (face_core_m & (~parts["ears"])) | moving_brows
+    expr_face_gate = expression_face & (~hair_all_m) & (~ears_guard)
     try:
         from scipy import ndimage
 
         eroded_face = ndimage.binary_erosion(expression_face, iterations=5)
         if int(eroded_face.sum()) >= 200:
-            expr_face_gate = eroded_face & (~hair_all_m)
+            expr_face_gate = eroded_face & (~hair_all_m) & (~ears_guard)
     except Exception:
         pass
 
