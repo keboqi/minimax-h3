@@ -339,6 +339,34 @@ def pipeline_step_count(pipeline: str, expression_preset: str = "standard") -> i
     return 3 + len(MOUTH_PROMPTS) + len(EXPRESSION_PRESETS.get(expression_preset, EXPRESSION_PRESETS["standard"]))
 
 
+def _compact_layer_paths(
+    directory: Path, *, use_mux_expr: bool, existing_only: bool = False
+) -> tuple[Path, dict[str, Path], dict[str, Path]]:
+    """Resolve multiplexed `(lids_path, mouth_paths, expr_paths)` inside `directory`."""
+    lids_png = directory / "mux_lids_open.png"
+    smile_mux = directory / "mux_smile_wide.png"
+    surp_mux = directory / "mux_surprised_round.png"
+    mouth_paths: dict[str, Path] = {"open": lids_png}
+    if existing_only:
+        if smile_mux.is_file():
+            mouth_paths["wide"] = smile_mux
+        elif (directory / "mouth_wide.png").is_file():
+            mouth_paths["wide"] = directory / "mouth_wide.png"
+        if surp_mux.is_file():
+            mouth_paths["round"] = surp_mux
+        elif (directory / "mouth_round.png").is_file():
+            mouth_paths["round"] = directory / "mouth_round.png"
+        expr_paths = {
+            **({"smile": smile_mux} if smile_mux.is_file() else {}),
+            **({"surprised": surp_mux} if surp_mux.is_file() else {}),
+        }
+        return lids_png, mouth_paths, expr_paths
+    mouth_paths["wide"] = smile_mux if use_mux_expr else (directory / "mouth_wide.png")
+    mouth_paths["round"] = surp_mux if use_mux_expr else (directory / "mouth_round.png")
+    expr_paths = {"smile": smile_mux, "surprised": surp_mux} if use_mux_expr else {}
+    return lids_png, mouth_paths, expr_paths
+
+
 def _compact_build_keys(expression_preset: str) -> list[str]:
     if expression_preset == "none":
         return ["partmap", "bald", "mux_lids_open", "mouth_wide", "mouth_round"]
@@ -459,120 +487,76 @@ def build_puppet_from_draft(
         partmap_png, bald_png = ddir / "partmap.png", ddir / "bald.png"
         checkpoint = ddir / "pending.json"
 
-        if pipe == "compact":
-            keys = _compact_build_keys(expression_preset)
-            _render_layers(
-                keys=keys, base=base_png, output=ddir, width=cw, height=ch, edit_model=edit_key,
-                snapback=use_snapback, seed=seed, steps=eff_steps, services=services,
-                runtime=runtime, report=report, resume=True,
-            )
-            report("Slicing multiplexed layers & packing .bcpuppet archive…")
+        is_compact = pipe == "compact"
+        if is_compact:
             use_mux_expr = expression_preset != "none"
-            lids_png = ddir / "mux_lids_open.png"
-            mouth_paths = {
-                "open": ddir / "mux_lids_open.png",
-                "wide": ddir / ("mux_smile_wide.png" if use_mux_expr else "mouth_wide.png"),
-                "round": ddir / ("mux_surprised_round.png" if use_mux_expr else "mouth_round.png"),
+            keys = _compact_build_keys(expression_preset)
+            lids_png, mouth_paths, expr_paths = _compact_layer_paths(ddir, use_mux_expr=use_mux_expr)
+            slice_kwargs: dict[str, Any] = {
+                "mux_expressions": {"smile", "surprised"} if use_mux_expr else set(),
+                "procedural_expressions": PROCEDURAL_EXPRESSIONS if use_mux_expr else (),
+                "synthesize_half_mouth": True,
+                "pipeline": "compact",
             }
-            expr_paths = (
-                {"smile": ddir / "mux_smile_wide.png", "surprised": ddir / "mux_surprised_round.png"}
-                if use_mux_expr else {}
-            )
-            proc_exprs = PROCEDURAL_EXPRESSIONS if use_mux_expr else ()
-            try:
-                puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
-                    name=display_name,
-                    style=style,
-                    base_path=base_png,
-                    partmap_path=partmap_png,
-                    bald_path=bald_png,
-                    lids_path=lids_png,
-                    mouth_paths=mouth_paths,
-                    expression_paths=expr_paths,
-                    mux_expressions={"smile", "surprised"} if use_mux_expr else set(),
-                    procedural_expressions=proc_exprs,
-                    synthesize_half_mouth=True,
-                    pipeline="compact",
-                )
-            except LayerQualityError as exc:
-                saved = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.is_file() else {}
-                mux_map = {
-                    "mouth_open": "mux_lids_open",
-                    "mouth_wide": "mux_smile_wide" if use_mux_expr else "mouth_wide",
-                    "mouth_round": "mux_surprised_round" if use_mux_expr else "mouth_round",
-                }
-                for key in exc.layers:
-                    saved.pop(mux_map.get(key, key), None)
-                atomic_write_json(checkpoint, saved)
-                raise
-            entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
-            podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
-            _save_avatar_sources(
-                avatar_store=avatar_store,
-                avatar_id=entry["id"],
-                style=style,
-                width=cw,
-                height=ch,
-                snapback=use_snapback,
-                steps=eff_steps,
-                base_path=base_png,
-                partmap_path=partmap_png,
-                bald_path=bald_png,
-                lids_path=lids_png,
-                mouth_paths=mouth_paths,
-                expression_paths=expr_paths,
-                pipeline="compact",
-                extra_source_keys=keys,
-                expression_preset=expression_preset,
-            )
+            evict_map = {
+                "mouth_open": "mux_lids_open",
+                "mouth_wide": "mux_smile_wide" if use_mux_expr else "mouth_wide",
+                "mouth_round": "mux_surprised_round" if use_mux_expr else "mouth_round",
+            }
+            extra_source_keys: list[str] | None = keys
         else:
             mouth_paths = {k: ddir / f"mouth_{k}.png" for k in MOUTH_PROMPTS}
             expr_paths = {k: ddir / f"expr_{k}.png" for k in exprs}
             lids_png = ddir / "lids.png"
             keys = ["partmap", "bald", "lids", *(f"mouth_{k}" for k in mouth_paths), *(f"expr_{k}" for k in expr_paths)]
-            _render_layers(
-                keys=keys, base=base_png, output=ddir, width=cw, height=ch, edit_model=edit_key,
-                snapback=use_snapback, seed=seed, steps=eff_steps, services=services,
-                runtime=runtime, report=report, resume=True,
-            )
-            report("Slicing layers & packing .bcpuppet archive…")
-            try:
-                puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
-                    name=display_name,
-                    style=style,
-                    base_path=base_png,
-                    partmap_path=partmap_png,
-                    bald_path=bald_png,
-                    lids_path=lids_png,
-                    mouth_paths=mouth_paths,
-                    expression_paths=expr_paths,
-                    pipeline="classic",
-                )
-            except LayerQualityError as exc:
-                saved = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.is_file() else {}
-                for key in exc.layers:
-                    saved.pop(key, None)
-                atomic_write_json(checkpoint, saved)
-                raise
-            entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
-            podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
-            _save_avatar_sources(
-                avatar_store=avatar_store,
-                avatar_id=entry["id"],
+            slice_kwargs = {"pipeline": "classic"}
+            evict_map = {}
+            extra_source_keys = None
+
+        _render_layers(
+            keys=keys, base=base_png, output=ddir, width=cw, height=ch, edit_model=edit_key,
+            snapback=use_snapback, seed=seed, steps=eff_steps, services=services,
+            runtime=runtime, report=report, resume=True,
+        )
+        report("Slicing multiplexed layers & packing .bcpuppet archive…" if is_compact else "Slicing layers & packing .bcpuppet archive…")
+        try:
+            puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+                name=display_name,
                 style=style,
-                width=cw,
-                height=ch,
-                snapback=use_snapback,
-                steps=eff_steps,
                 base_path=base_png,
                 partmap_path=partmap_png,
                 bald_path=bald_png,
                 lids_path=lids_png,
                 mouth_paths=mouth_paths,
                 expression_paths=expr_paths,
-                pipeline="classic",
-                expression_preset=expression_preset,
+                **slice_kwargs,
             )
+        except LayerQualityError as exc:
+            saved = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.is_file() else {}
+            for key in exc.layers:
+                saved.pop(evict_map.get(key, key), None)
+            atomic_write_json(checkpoint, saved)
+            raise
+        entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
+        podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
+        _save_avatar_sources(
+            avatar_store=avatar_store,
+            avatar_id=entry["id"],
+            style=style,
+            width=cw,
+            height=ch,
+            snapback=use_snapback,
+            steps=eff_steps,
+            base_path=base_png,
+            partmap_path=partmap_png,
+            bald_path=bald_png,
+            lids_path=lids_png,
+            mouth_paths=mouth_paths,
+            expression_paths=expr_paths,
+            pipeline=pipe,
+            extra_source_keys=extra_source_keys,
+            expression_preset=expression_preset,
+        )
         meta["built_avatar_id"] = entry["id"]
         atomic_write_json(meta_path, meta)
         checkpoint.unlink(missing_ok=True)
@@ -1054,25 +1038,11 @@ def rebundle_avatar_from_sources(
         partmap_png = sdir / "partmap.png"
         bald_png = sdir / "bald.png"
         if pipeline == "compact" and (sdir / "mux_lids_open.png").is_file():
-            lids_png = sdir / "mux_lids_open.png"
+            lids_png, mouth_paths, expr_paths = _compact_layer_paths(sdir, use_mux_expr=True, existing_only=True)
             for req_name, req_path in (("partmap", partmap_png), ("bald", bald_png), ("mux_lids_open", lids_png)):
                 if not req_path.is_file():
                     raise H3Error(f"Missing required source layer '{req_name}.png'; regenerate it before rebundling.")
-            use_mux_expr = (sdir / "mux_smile_wide.png").is_file() or (sdir / "mux_surprised_round.png").is_file()
-            mouth_paths: dict[str, Path] = {"open": lids_png}
-            if (sdir / "mux_smile_wide.png").is_file():
-                mouth_paths["wide"] = sdir / "mux_smile_wide.png"
-            elif (sdir / "mouth_wide.png").is_file():
-                mouth_paths["wide"] = sdir / "mouth_wide.png"
-            if (sdir / "mux_surprised_round.png").is_file():
-                mouth_paths["round"] = sdir / "mux_surprised_round.png"
-            elif (sdir / "mouth_round.png").is_file():
-                mouth_paths["round"] = sdir / "mouth_round.png"
-            expr_paths: dict[str, Path] = {}
-            if (sdir / "mux_smile_wide.png").is_file():
-                expr_paths["smile"] = sdir / "mux_smile_wide.png"
-            if (sdir / "mux_surprised_round.png").is_file():
-                expr_paths["surprised"] = sdir / "mux_surprised_round.png"
+            use_mux_expr = bool(expr_paths)
             report("Re-slicing multiplexed layers & repacking .bcpuppet archive…")
             puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
                 name=display_name,

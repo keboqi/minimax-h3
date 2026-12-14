@@ -606,17 +606,29 @@ def pack_nextgen_bcpuppet(
     cw, ch = canvas_size
     warn_list = list(warnings or [])
 
-    def _sheet_arr(part_id: str) -> np.ndarray | None:
-        im = part_sheets.get(part_id)
+    sheet_cache: dict[str, tuple[Image.Image, np.ndarray] | None] = {}
+
+    def _sheet(part_id: str, sheets: dict[str, Image.Image] = part_sheets) -> tuple[Image.Image, np.ndarray] | None:
+        if part_id in sheet_cache:
+            return sheet_cache[part_id]
+        im = sheets.get(part_id)
         if im is None:
+            sheet_cache[part_id] = None
             return None
         rgba = im.convert("RGBA")
         if rgba.size != (cw, ch):
             rgba = rgba.resize((cw, ch), Image.Resampling.LANCZOS)
         arr = np.asarray(rgba, dtype=np.uint8)
         if int(arr[..., 3].max()) < 16:
+            sheet_cache[part_id] = None
             return None
-        return arr
+        entry = (rgba, arr)
+        sheet_cache[part_id] = entry
+        return entry
+
+    def _sheet_arr(part_id: str) -> np.ndarray | None:
+        entry = _sheet(part_id)
+        return entry[1] if entry is not None else None
 
     # Compute anatomical anchors from face_base, body_inner, eyes, and mouth.
     face_arr = _sheet_arr("face_base")
@@ -652,6 +664,7 @@ def pack_nextgen_bcpuppet(
         sheets_all["neck_shadow"] = synthesize_neck_shadow(
             Image.fromarray(body_arr, mode="RGBA"), head_cx, neck_y, head_rx, head_ry
         )
+        sheet_cache.pop("neck_shadow", None)
 
     # Overall silhouette bounds
     fg_union = np.zeros((ch, cw), dtype=bool)
@@ -672,15 +685,10 @@ def pack_nextgen_bcpuppet(
     layers: list[dict[str, Any]] = []
     z_index = 0
     for pid, (role, group, (mcols, mrows), clip_by) in _PART_RIG_SPEC.items():
-        im = sheets_all.get(pid)
-        if im is None:
+        cached = _sheet(pid, sheets_all)
+        if cached is None:
             continue
-        rgba = im.convert("RGBA")
-        if rgba.size != (cw, ch):
-            rgba = rgba.resize((cw, ch), Image.Resampling.LANCZOS)
-        arr = np.asarray(rgba, dtype=np.uint8)
-        if int(arr[..., 3].max()) < 16:
-            continue
+        arr = cached[1]
         pad = 6 if group in ("face", "hair") else 8
         box = _bbox_of(arr[..., 3] >= 12, pad=pad)
         if not box:
@@ -786,7 +794,7 @@ def pack_nextgen_bcpuppet(
         for tname, tbytes in textures.items():
             zf.writestr(tname, tbytes)
 
-    # Thumbnail: composite native-RGBA stack (or preview_base) into 256x384 transparent WebP.
+    # Thumbnail: composite cached native-RGBA stack (or preview_base) into 256x384 transparent WebP.
     thumb_canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
     for pid in (
         "back_hair", "body_inner", "neck_shadow", "face_base", "nose",
@@ -794,9 +802,9 @@ def pack_nextgen_bcpuppet(
         "eye_L_sclera", "eye_L_iris", "eye_L_highlight_main", "eye_L_lashes_lower", "eye_L_lashes_upper",
         "mouth_closed", "brow_R", "brow_L", "hair_side_R", "hair_side_L", "hair_bangs", "headwear",
     ):
-        im = sheets_all.get(pid)
-        if im is not None:
-            thumb_canvas.alpha_composite(im.convert("RGBA").resize((cw, ch), Image.Resampling.LANCZOS))
+        cached = _sheet(pid, sheets_all)
+        if cached is not None:
+            thumb_canvas.alpha_composite(cached[0])
     if int(np.asarray(thumb_canvas)[..., 3].max()) < 16:
         base_rgb = np.asarray(preview_base.convert("RGB"), dtype=np.uint8)
         keyed_rgb, keyed_a = _chroma_key_rgba(base_rgb)
@@ -860,23 +868,26 @@ def run_nextgen_split(
     head_side = max(hw, hh) * 1.18
     head_in, head_box = _crop_square(src, (hx0 + hx1) * 0.5, hy0 + hh * 0.5, head_side, 1536, fill)
 
+    def _run_nb3_pair(first: tuple[Image.Image, str], second: tuple[Image.Image, str]) -> tuple[list[Image.Image], list[Image.Image]]:
+        (img_a, tag_a), (img_b, tag_b) = first, second
+        na, prompt_a = NEXTGEN_PASS_PROMPTS[tag_a]
+        nb, prompt_b = NEXTGEN_PASS_PROMPTS[tag_b]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fa = pool.submit(
+                contextvars.copy_context().run,
+                call_nb3_interactions_layers,
+                img_a, pass_tag=tag_a, prompt=prompt_a, n_layers=na, aspect_ratio="1:1", cache_dir=cache_dir, report=report,
+            )
+            fb = pool.submit(
+                contextvars.copy_context().run,
+                call_nb3_interactions_layers,
+                img_b, pass_tag=tag_b, prompt=prompt_b, n_layers=nb, aspect_ratio="1:1", cache_dir=cache_dir, report=report,
+            )
+            return fa.result(), fb.result()
+
     # Passes 2 & 3 in parallel on the head crop
     report("[2/5] Nano Banana 3: Splitting face & front/side hair in parallel…")
-    n2, p2_prompt = NEXTGEN_PASS_PROMPTS["p2_face"]
-    n3, p3_prompt = NEXTGEN_PASS_PROMPTS["p3_hair"]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f2 = pool.submit(
-            contextvars.copy_context().run,
-            call_nb3_interactions_layers,
-            head_in, pass_tag="p2_face", prompt=p2_prompt, n_layers=n2, aspect_ratio="1:1", cache_dir=cache_dir, report=report,
-        )
-        f3 = pool.submit(
-            contextvars.copy_context().run,
-            call_nb3_interactions_layers,
-            head_in, pass_tag="p3_hair", prompt=p3_prompt, n_layers=n3, aspect_ratio="1:1", cache_dir=cache_dir, report=report,
-        )
-        p2_raw = f2.result()
-        p3_raw = f3.result()
+    p2_raw, p3_raw = _run_nb3_pair((head_in, "p2_face"), (head_in, "p3_hair"))
     report("[3/5] Registering face/hair layers & checking rear-hair coverage…")
     p2_reg, p2_rep = register_pass_layers(p2_raw, head_in, use_layer0=True)
     p3_reg, p3_rep = register_pass_layers(p3_raw, head_in, use_layer0=True)
@@ -925,21 +936,7 @@ def run_nextgen_split(
 
     # Passes 4 & 5 in parallel: eye sub-layers + blink/open/pout mouth
     report("[4/5] Nano Banana 3: Splitting eye sub-layers & blink/mouth kit…")
-    n4, p4_prompt = NEXTGEN_PASS_PROMPTS["p4_eyes"]
-    n5, p5_prompt = NEXTGEN_PASS_PROMPTS["p5_expr_mouth"]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f4 = pool.submit(
-            contextvars.copy_context().run,
-            call_nb3_interactions_layers,
-            eyes_in, pass_tag="p4_eyes", prompt=p4_prompt, n_layers=n4, aspect_ratio="1:1", cache_dir=cache_dir, report=report,
-        )
-        f5 = pool.submit(
-            contextvars.copy_context().run,
-            call_nb3_interactions_layers,
-            head_in, pass_tag="p5_expr_mouth", prompt=p5_prompt, n_layers=n5, aspect_ratio="1:1", cache_dir=cache_dir, report=report,
-        )
-        p4_raw = f4.result()
-        p5_raw = f5.result()
+    p4_raw, p5_raw = _run_nb3_pair((eyes_in, "p4_eyes"), (head_in, "p5_expr_mouth"))
 
     report("[5/5] Registering eyes/mouth, splitting sub-parts & packing WebGL2 rig…")
     p4_reg, p4_rep = register_pass_layers(p4_raw, eyes_in, use_layer0=True)

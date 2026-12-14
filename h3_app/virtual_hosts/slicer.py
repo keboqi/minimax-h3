@@ -236,10 +236,27 @@ def _feather_mask(mask_bool: np.ndarray, radius: int = 2) -> np.ndarray:
 
 
 def _dilate_mask(mask_bool: np.ndarray, size: int = 5) -> np.ndarray:
-    from PIL import ImageFilter
+    k = max(1, int(size) | 1)
+    if k <= 1 or not np.any(mask_bool):
+        return mask_bool.copy()
+    try:
+        import cv2
 
-    im = Image.fromarray((mask_bool.astype(np.uint8) * 255), mode="L")
-    return np.asarray(im.filter(ImageFilter.MaxFilter(size=size)), dtype=np.uint8) > 127
+        # Separable SIMD rectangular dilation is bit-identical to PIL MaxFilter(k) and ~10,000x faster for large k.
+        kernel = np.ones((k, k), dtype=np.uint8)
+        return cv2.dilate(mask_bool.astype(np.uint8), kernel, borderType=cv2.BORDER_REPLICATE) > 0
+    except Exception:
+        pass
+    try:
+        from scipy import ndimage
+
+        tmp = ndimage.maximum_filter1d(mask_bool, size=k, axis=1, mode="nearest")
+        return ndimage.maximum_filter1d(tmp, size=k, axis=0, mode="nearest")
+    except Exception:
+        from PIL import ImageFilter
+
+        im = Image.fromarray((mask_bool.astype(np.uint8) * 255), mode="L")
+        return np.asarray(im.filter(ImageFilter.MaxFilter(size=k)), dtype=np.uint8) > 127
 
 
 def _largest_component(mask_bool: np.ndarray) -> np.ndarray:
@@ -258,6 +275,43 @@ def _largest_component(mask_bool: np.ndarray) -> np.ndarray:
         return labeled == best
     except Exception:
         return mask_bool
+
+
+def _filter_small_components(mask_bool: np.ndarray, min_area: int) -> np.ndarray:
+    """Drop isolated components smaller than `min_area`, falling back if all would be dropped."""
+    if min_area <= 1 or not np.any(mask_bool):
+        return mask_bool
+    try:
+        from scipy import ndimage
+
+        labeled, count = ndimage.label(mask_bool)
+        if count <= 1:
+            return mask_bool
+        sizes = np.bincount(labeled.ravel())
+        sizes[0] = 0
+        keep = sizes >= min_area
+        return keep[labeled] if np.any(keep) else mask_bool
+    except Exception:
+        return mask_bool
+
+
+def _components_touching_seed(raw_mask: np.ndarray, seed_mask: np.ndarray, *, bridge_size: int = 9) -> np.ndarray:
+    """Keep components of `raw_mask` (after bridging small gaps) that overlap `seed_mask`."""
+    if not np.any(raw_mask):
+        return raw_mask
+    bridged = _dilate_mask(raw_mask, size=bridge_size)
+    try:
+        from scipy import ndimage
+
+        labeled, count = ndimage.label(bridged)
+        if count <= 1:
+            return raw_mask
+        touched = np.unique(labeled[seed_mask & (labeled > 0)])
+        if touched.size:
+            return raw_mask & np.isin(labeled, touched)
+        return raw_mask & _largest_component(bridged)
+    except Exception:
+        return raw_mask
 
 
 def _inpaint_skin_region(rgb: np.ndarray, hole_mask: np.ndarray, skin_mask: np.ndarray) -> np.ndarray:
@@ -785,27 +839,52 @@ def slice_and_pack_bcpuppet(
             ring = _dilate_mask(brow, 9) & face_skin_m & face_core_m
         if np.any(ring):
             skin_col = np.median(base_rgb[ring], axis=0).astype(np.float32)
-            erase_a = _feather_mask(brow_pad, radius=1).astype(np.float32) / 255.0
-            erase_a = np.where(brow, 1.0, erase_a)
-            erase_a = np.where((~eyes_all_m) & (~hair_all_m), erase_a, 0.0)
-            blended = face_rgb.astype(np.float32) * (1.0 - erase_a[:, :, None]) + skin_col[None, None, :] * erase_a[:, :, None]
-            face_rgb = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+            # Blend strictly inside the tight brow bbox instead of copying the full canvas to float32.
+            pad_box = _bbox_of(brow_pad, pad=4)
+            if pad_box:
+                bx, by, bw, bh = pad_box
+                sub_pad = brow_pad[by : by + bh, bx : bx + bw]
+                sub_brow = brow[by : by + bh, bx : bx + bw]
+                sub_safe = (~eyes_all_m[by : by + bh, bx : bx + bw]) & (~hair_all_m[by : by + bh, bx : bx + bw])
+                erase_a = _feather_mask(sub_pad, radius=1).astype(np.float32) / 255.0
+                erase_a = np.where(sub_brow, 1.0, erase_a)
+                erase_a = np.where(sub_safe, erase_a, 0.0)
+                sub_face = face_rgb[by : by + bh, bx : bx + bw].astype(np.float32)
+                blended = sub_face * (1.0 - erase_a[:, :, None]) + skin_col[None, None, :] * erase_a[:, :, None]
+                face_rgb[by : by + bh, bx : bx + bw] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
             moving_brows |= brow
             moving_brows_cut |= brow_pad
     _add_layer("face", "textures/face.png", face_rgb, face_a, face_box_full, group="head", depth=0.0)
 
     # 4. Left & Right Eyes (strictly anchored to each eye's iris + Snapback diff(base, lids) so stray
     #    black outline pixels on hair/ears/chin NEVER blow up eye_L/eye_R boxes!)
-    def _mean_change(rgb: np.ndarray) -> np.ndarray:
-        # Sum channels explicitly to avoid full floating-point RGB copies.
-        delta = np.subtract(rgb, base_rgb, dtype=np.int16)
-        np.abs(delta, out=delta)
-        return (delta[..., 0] + delta[..., 1] + delta[..., 2]).astype(np.float32) / 3
-
     # Provider edits still contain the green screen. Match against the raw
     # portrait before despill, which changes even stationary silhouette edges.
     align_edit = _edit_aligner(raw_portrait, face_core_m | brows_m)
-    lids_rgb = align_edit(_load_aligned(lids_path))
+    aligned_edit_cache: dict[Path, np.ndarray] = {}
+    diff_edit_cache: dict[int, np.ndarray] = {}
+
+    def _get_aligned_edit(path: Path) -> np.ndarray:
+        key = Path(path).resolve()
+        cached = aligned_edit_cache.get(key)
+        if cached is None:
+            cached = align_edit(_load_aligned(key))
+            aligned_edit_cache[key] = cached
+        return cached
+
+    def _mean_change(rgb: np.ndarray) -> np.ndarray:
+        obj_id = id(rgb)
+        cached = diff_edit_cache.get(obj_id)
+        if cached is not None:
+            return cached
+        # Sum channels explicitly to avoid full floating-point RGB copies.
+        delta = np.subtract(rgb, base_rgb, dtype=np.int16)
+        np.abs(delta, out=delta)
+        res = (delta[..., 0] + delta[..., 1] + delta[..., 2]).astype(np.float32) / 3
+        diff_edit_cache[obj_id] = res
+        return res
+
+    lids_rgb = _get_aligned_edit(lids_path)
     lids_diff = _mean_change(lids_rgb)
     upper_face_gate = face_core_m & (yy >= int(hy - 8)) & (yy <= int(head_cy + head_ry * 0.45))
     lids_changed_all = (lids_diff > 16.0) & upper_face_gate
@@ -929,7 +1008,7 @@ def slice_and_pack_bcpuppet(
     loaded_mouths: dict[str, np.ndarray] = {"closed": base_rgb}
     for vname in viseme_order[1:]:
         if vname in mouth_paths and Path(mouth_paths[vname]).is_file():
-            loaded_mouths[vname] = align_edit(_load_aligned(mouth_paths[vname]))
+            loaded_mouths[vname] = _get_aligned_edit(Path(mouth_paths[vname]))
 
     # Locate the mouth strictly inside the lower-center face (excluding ears, eyes, and red-hair
     # anti-aliasing along the temple/ear boundary which can otherwise classify as dark-red `mouth`).
@@ -999,25 +1078,7 @@ def slice_and_pack_bcpuppet(
         noise = float(np.median(surroundings)) if surroundings.size else 0.0
         raw_changed = (diff_base > max(16.0, noise + 12.0)) & mouth_gate
         # Keep only lip motion clustered around the mouth so stray cheek/chin jitter cannot bloat the crop.
-        if np.any(raw_changed):
-            bridged = _dilate_mask(raw_changed, size=9)
-            try:
-                from scipy import ndimage
-
-                labeled, count = ndimage.label(bridged)
-                if count > 1:
-                    touched = set(np.unique(labeled[mouth_seed_zone & (labeled > 0)]).tolist())
-                    if touched:
-                        keep = np.isin(labeled, list(touched))
-                        changed_mouth = raw_changed & keep
-                    else:
-                        changed_mouth = _largest_component(bridged) & raw_changed
-                else:
-                    changed_mouth = raw_changed
-            except Exception:
-                changed_mouth = raw_changed
-        else:
-            changed_mouth = raw_changed
+        changed_mouth = _components_touching_seed(raw_changed, mouth_seed_zone, bridge_size=9)
         changed_by_viseme[vname] = changed_mouth
         motion[vname] = int(np.count_nonzero(changed_mouth))
         if np.count_nonzero(surroundings > 32) > face_pixels * 0.15:
@@ -1121,24 +1182,6 @@ def slice_and_pack_bcpuppet(
     except Exception:
         pass
 
-    def _filter_small_components(mask_bool: np.ndarray, min_area: int) -> np.ndarray:
-        if min_area <= 1 or not np.any(mask_bool):
-            return mask_bool
-        try:
-            from scipy import ndimage
-
-            labeled, count = ndimage.label(mask_bool)
-            if count <= 1:
-                return mask_bool
-            sizes = np.bincount(labeled.ravel())
-            sizes[0] = 0
-            keep = sizes >= min_area
-            if not np.any(keep):
-                return mask_bool
-            return keep[labeled]
-        except Exception:
-            return mask_bool
-
     expressions_meta: list[dict[str, Any]] = []
     mux_expr_set = set(mux_expressions or ())
     expr_items = expression_paths or {}
@@ -1147,12 +1190,11 @@ def slice_and_pack_bcpuppet(
     for eid, epath in expr_items.items():
         if not Path(epath).is_file():
             continue
-        er_rgb = align_edit(_load_aligned(Path(epath)))
-        er_f = er_rgb.astype(np.float32)
-        er_green_dom = er_f[:, :, 1] - np.maximum(er_f[:, :, 0], er_f[:, :, 2])
+        er_rgb = _get_aligned_edit(Path(epath))
+        er_green_dom = er_rgb[:, :, 1].astype(np.int16) - np.maximum(er_rgb[:, :, 0], er_rgb[:, :, 2]).astype(np.int16)
         diff = _mean_change(er_rgb)
         gate = expr_face_gate & (yy < upper_expr_cut) if eid in mux_expr_set else expr_face_gate
-        changed = (diff > 14.0) & gate & (er_green_dom < 28.0)
+        changed = (diff > 14.0) & gate & (er_green_dom < 28)
         if not np.any(changed):
             warnings.append(f"Expression '{eid}' has no visible facial changes. Regenerate its source layer.")
             continue
