@@ -284,18 +284,155 @@ def _has_green_fringe(rgb: np.ndarray, foreground: np.ndarray) -> bool:
     return np.count_nonzero(green > 32) >= max(12, len(pixels) * 0.04)
 
 
-def _edit_aligner(base: np.ndarray, face: np.ndarray):
-    """Measure small translations using stationary edges outside the edited face."""
+def _warp_rgba_premultiplied(rgba: np.ndarray, matrix: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """Warp an RGBA uint8 array using premultiplied float32 alpha to avoid dark edge halos."""
+    import cv2
+
+    arr = rgba.astype(np.float32)
+    alpha = arr[..., 3:4] / 255.0
+    premul = np.empty_like(arr)
+    premul[..., :3] = arr[..., :3] * alpha
+    premul[..., 3:4] = arr[..., 3:4]
+    warped = cv2.warpAffine(
+        premul,
+        matrix,
+        size,
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0.0, 0.0, 0.0, 0.0),
+    )
+    out_a = np.clip(warped[..., 3:4], 0.0, 255.0)
+    out_a_u8 = np.rint(out_a).astype(np.uint8)
+    valid = out_a_u8 > 0
+    scale = np.where(valid, 255.0 / np.maximum(out_a, 0.5), 0.0)
+    out_rgb_u8 = np.rint(np.clip(warped[..., :3] * scale, 0.0, 255.0)).astype(np.uint8)
+    return np.concatenate([out_rgb_u8, out_a_u8], axis=-1)
+
+
+def estimate_sift_similarity(
+    src_gray: np.ndarray,
+    ref_gray: np.ndarray,
+    *,
+    src_mask: np.ndarray | None = None,
+    ref_mask: np.ndarray | None = None,
+    min_inliers: int = 10,
+    scale_bounds: tuple[float, float] = (0.25, 4.0),
+    nfeatures: int = 4000,
+) -> tuple[np.ndarray | None, int, float]:
+    """Estimate a 2x3 similarity transform (src -> ref) via SIFT + Lowe ratio + RANSAC."""
+    try:
+        import cv2
+    except Exception:
+        return None, 0, 1.0
+    try:
+        sift = cv2.SIFT_create(nfeatures=nfeatures)
+    except Exception:
+        return None, 0, 1.0
+    kp1, des1 = sift.detectAndCompute(src_gray, src_mask)
+    kp2, des2 = sift.detectAndCompute(ref_gray, ref_mask)
+    if des1 is None or des2 is None or len(kp1) < min_inliers or len(kp2) < min_inliers:
+        return None, 0, 1.0
+    pairs = cv2.BFMatcher().knnMatch(des1, des2, k=2)
+    good = [m for pair in pairs if len(pair) == 2 for m, n in (pair,) if m.distance < 0.75 * n.distance]
+    if len(good) < min_inliers:
+        return None, len(good), 1.0
+    src_pts = np.float32([kp1[m.queryIdx].pt for m in good])
+    dst_pts = np.float32([kp2[m.trainIdx].pt for m in good])
+    matrix, inliers = cv2.estimateAffinePartial2D(
+        src_pts,
+        dst_pts,
+        method=cv2.RANSAC,
+        ransacReprojThreshold=3.0,
+        maxIters=4000,
+    )
+    n_inliers = int(inliers.sum()) if inliers is not None else 0
+    if matrix is None or n_inliers < min_inliers:
+        return None, n_inliers, 1.0
+    scale = float(np.hypot(matrix[0, 0], matrix[1, 0]))
+    if not (scale_bounds[0] < scale < scale_bounds[1]):
+        return None, n_inliers, scale
+    return matrix, n_inliers, scale
+
+
+def register_rgba_similarity(
+    layer_rgba: np.ndarray,
+    ref_rgb: np.ndarray,
+    *,
+    fallback_matrix: np.ndarray | None = None,
+    scale_bounds: tuple[float, float] = (0.25, 4.0),
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Register a transparent RGBA layer onto `ref_rgb` using SIFT + RANSAC premultiplied warp."""
+    h, w = ref_rgb.shape[:2]
+    if layer_rgba.shape[:2] != (h, w):
+        layer_rgba = np.asarray(
+            Image.fromarray(layer_rgba, mode="RGBA").resize((w, h), Image.Resampling.LANCZOS),
+            dtype=np.uint8,
+        )
+    alpha = layer_rgba[..., 3]
+    if int(np.count_nonzero(alpha > 128)) < 250:
+        matrix = fallback_matrix
+        used = "fallback" if matrix is not None else "none"
+        inliers = 0
+        scale = float(np.hypot(matrix[0, 0], matrix[1, 0])) if matrix is not None else 1.0
+    else:
+        try:
+            import cv2
+
+            src_gray = cv2.cvtColor(np.ascontiguousarray(layer_rgba[..., :3]), cv2.COLOR_RGB2GRAY)
+            ref_gray = cv2.cvtColor(np.ascontiguousarray(ref_rgb), cv2.COLOR_RGB2GRAY)
+            src_mask = cv2.erode((alpha > 128).astype(np.uint8) * 255, np.ones((5, 5), np.uint8))
+            matrix, inliers, scale = estimate_sift_similarity(
+                src_gray,
+                ref_gray,
+                src_mask=src_mask,
+                scale_bounds=scale_bounds,
+            )
+            used = "sift"
+            if matrix is None and fallback_matrix is not None:
+                matrix = fallback_matrix
+                scale = float(np.hypot(matrix[0, 0], matrix[1, 0]))
+                used = "fallback"
+        except Exception:
+            matrix = fallback_matrix
+            inliers = 0
+            scale = float(np.hypot(matrix[0, 0], matrix[1, 0])) if matrix is not None else 1.0
+            used = "fallback" if matrix is not None else "none"
+
+    if matrix is None:
+        return layer_rgba, {"fix": "none", "inliers": inliers}
+    dx = float(matrix[0, 2])
+    dy = float(matrix[1, 2])
+    if abs(scale - 1.0) < 0.006 and abs(dx) < 2.0 and abs(dy) < 2.0:
+        return layer_rgba, {"fix": "aligned", "inliers": inliers}
+    warped = _warp_rgba_premultiplied(layer_rgba, matrix, (w, h))
+    return warped, {
+        "fix": used,
+        "scale": round(scale, 4),
+        "dx": round(dx, 1),
+        "dy": round(dy, 1),
+        "inliers": inliers,
+    }
+
+
+def _edit_aligner(base: np.ndarray, face: np.ndarray, *, use_sift: bool = True):
+    """Measure translation/scale/rotation drift using stationary features outside the edited face.
+
+    Uses SIFT + RANSAC similarity registration when OpenCV is available and finds enough stationary
+    keypoints, falling back seamlessly to integer edge translation matching on simple/flat artwork.
+    """
     height, width = face.shape
     radius = min(12, max(3, min(width, height) // 80))
-    gray = np.asarray(Image.fromarray(base).convert("L"), dtype=np.int16)
+    gray_u8 = np.asarray(Image.fromarray(base).convert("L"), dtype=np.uint8)
+    gray = gray_u8.astype(np.int16)
+    stationary_mask = (~_dilate_mask(face, 9)).astype(np.uint8) * 255
+
     # Sample both sides of every edge so a shift into a flat area cannot tie
     # with a genuinely aligned contour.
     edges = np.zeros_like(face)
     for axis in (0, 1):
         boundary = np.abs(gray - np.roll(gray, 1, axis=axis)) > 16
         edges |= boundary | np.roll(boundary, -1, axis=axis)
-    edges &= ~_dilate_mask(face, 9)
+    edges &= stationary_mask > 0
     edges[:radius] = edges[-radius:] = False
     edges[:, :radius] = edges[:, -radius:] = False
     y, x = np.nonzero(edges)
@@ -303,31 +440,129 @@ def _edit_aligner(base: np.ndarray, face: np.ndarray):
     y, x = y[::stride], x[::stride]
     reference = gray[y, x]
 
+    sift_ref = None
+    if use_sift:
+        try:
+            import cv2
+
+            sift = cv2.SIFT_create(nfeatures=3000)
+            rkp, rdes = sift.detectAndCompute(gray_u8, stationary_mask)
+            if rdes is not None and len(rkp) >= 12:
+                sift_ref = (cv2, sift, rkp, rdes)
+        except Exception:
+            sift_ref = None
+
     def align(edit: np.ndarray) -> np.ndarray:
-        if len(x) < 64:
-            return edit
-        sample = np.asarray(Image.fromarray(edit).convert("L"))
+        sample_u8 = np.asarray(Image.fromarray(edit).convert("L"), dtype=np.uint8)
+        sample = sample_u8.astype(np.int16)
 
-        def error(dx: int, dy: int) -> float:
-            return float(np.minimum(np.abs(sample[y + dy, x + dx] - reference), 80).mean())
+        int_candidate: np.ndarray | None = None
+        int_score = float("inf")
+        initial = float("inf")
+        if len(x) >= 64:
+            def error(dx: int, dy: int) -> float:
+                return float(np.minimum(np.abs(sample[y + dy, x + dx] - reference), 80).mean())
 
-        initial = error(0, 0)
-        if initial < 4:
-            return edit
-        # Only accept a clear improvement. Keep centered edits untouched on ties.
-        score, _, dx, dy = min(
-            (error(i, j), abs(i) + abs(j), i, j)
-            for i in range(-radius, radius + 1) for j in range(-radius, radius + 1)
-        )
-        if score > initial * 0.55:
-            return edit
-        aligned = base.copy()
-        x0, x1 = max(0, -dx), min(width, width - dx)
-        y0, y1 = max(0, -dy), min(height, height - dy)
-        aligned[y0:y1, x0:x1] = edit[y0 + dy:y1 + dy, x0 + dx:x1 + dx]
-        return aligned
+            initial = error(0, 0)
+            if initial < 4:
+                return edit
+            score, _, dx_i, dy_i = min(
+                (error(i, j), abs(i) + abs(j), i, j)
+                for i in range(-radius, radius + 1) for j in range(-radius, radius + 1)
+            )
+            if score <= initial * 0.55:
+                int_score = score
+                aligned = base.copy()
+                x0, x1 = max(0, -dx_i), min(width, width - dx_i)
+                y0, y1 = max(0, -dy_i), min(height, height - dy_i)
+                aligned[y0:y1, x0:x1] = edit[y0 + dy_i:y1 + dy_i, x0 + dx_i:x1 + dx_i]
+                int_candidate = aligned
+                # Exact/near-exact integer translation: keep crisp un-resampled pixels.
+                if int_score < 2.5:
+                    return int_candidate
+
+        # Run SIFT + RANSAC similarity registration for zoom, rotation, or larger shifts.
+        if sift_ref is not None:
+            cv2, sift, rkp, rdes = sift_ref
+            kp, des = sift.detectAndCompute(sample_u8, stationary_mask)
+            if des is not None and len(kp) >= 12:
+                pairs = cv2.BFMatcher().knnMatch(des, rdes, k=2)
+                good = [m for pair in pairs if len(pair) == 2 for m, n in (pair,) if m.distance < 0.75 * n.distance]
+                if len(good) >= 10:
+                    src_pts = np.float32([kp[m.queryIdx].pt for m in good])
+                    dst_pts = np.float32([rkp[m.trainIdx].pt for m in good])
+                    matrix, inliers = cv2.estimateAffinePartial2D(
+                        src_pts,
+                        dst_pts,
+                        method=cv2.RANSAC,
+                        ransacReprojThreshold=3.0,
+                        maxIters=3000,
+                    )
+                    n_inl = int(inliers.sum()) if inliers is not None else 0
+                    if matrix is not None and n_inl >= 10:
+                        scale = float(np.hypot(matrix[0, 0], matrix[1, 0]))
+                        rot = abs(float(np.degrees(np.arctan2(matrix[1, 0], matrix[0, 0]))))
+                        dx = float(matrix[0, 2])
+                        dy = float(matrix[1, 2])
+                        if 0.65 < scale < 1.5 and rot < 12.0:
+                            if abs(scale - 1.0) < 0.004 and rot < 0.3 and abs(dx) < 1.2 and abs(dy) < 1.2:
+                                return int_candidate if int_candidate is not None else edit
+                            warped = cv2.warpAffine(
+                                edit,
+                                matrix,
+                                (width, height),
+                                flags=cv2.INTER_CUBIC,
+                                borderMode=cv2.BORDER_REPLICATE,
+                            )
+                            if len(x) >= 64:
+                                w_gray = np.asarray(Image.fromarray(warped).convert("L"), dtype=np.int16)
+                                after_err = float(np.minimum(np.abs(w_gray[y, x] - reference), 80).mean())
+                                best_prev = min(initial, int_score)
+                                if after_err < best_prev * 0.85:
+                                    return warped
+                            else:
+                                return warped
+
+        return int_candidate if int_candidate is not None else edit
 
     return align
+
+
+def _synthesize_half_mouth(
+    base_rgb: np.ndarray,
+    open_rgb: np.ndarray,
+    mouth_gate: np.ndarray,
+    m_cy: float,
+) -> np.ndarray:
+    """Synthesize a smooth half-open mouth frame by compressing `open_rgb` vertically toward `m_cy`."""
+    ys, xs = np.nonzero(mouth_gate)
+    if len(xs) == 0:
+        return open_rgb
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    h, w = y1 - y0, x1 - x0
+    if h < 4 or w < 4:
+        return open_rgb
+    # Anchor near upper lip so the jaw compresses halfway back toward closed.
+    anchor_y = min(max(m_cy - h * 0.12, float(y0)), float(y1 - 1))
+    yy = np.arange(y0, y1, dtype=np.float32)
+    src_y = anchor_y + (yy - anchor_y) / 0.58
+    in_bounds = (src_y >= y0) & (src_y <= y1 - 1)
+    src_y_clamped = np.clip(src_y, y0, y1 - 1)
+    y_lo = np.floor(src_y_clamped).astype(np.int32)
+    y_hi = np.minimum(y_lo + 1, y1 - 1)
+    frac = (src_y_clamped - y_lo)[:, None, None]
+    sampled = (
+        open_rgb[y_lo, x0:x1].astype(np.float32) * (1.0 - frac)
+        + open_rgb[y_hi, x0:x1].astype(np.float32) * frac
+    )
+    out = base_rgb.copy()
+    patch = base_rgb[y0:y1, x0:x1].astype(np.float32)
+    gate_local = mouth_gate[y0:y1, x0:x1] & in_bounds[:, None]
+    feather = _feather_mask(gate_local, radius=2).astype(np.float32) / 255.0
+    blended = patch * (1.0 - feather[:, :, None]) + sampled * feather[:, :, None]
+    out[y0:y1, x0:x1] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+    return out
 
 
 def slice_and_pack_bcpuppet(
@@ -340,6 +575,10 @@ def slice_and_pack_bcpuppet(
     lids_path: Path,
     mouth_paths: dict[str, Path],
     expression_paths: dict[str, Path] | None = None,
+    mux_expressions: set[str] | frozenset[str] | None = None,
+    procedural_expressions: tuple[str, ...] = (),
+    synthesize_half_mouth: bool = False,
+    pipeline: str = "classic",
 ) -> tuple[bytes, bytes]:
     """Slice pixel-aligned base + partmap + edits into a valid `.bcpuppet` ZIP + `.webp` thumbnail."""
     with Image.open(base_path) as base_im:
@@ -663,11 +902,15 @@ def slice_and_pack_bcpuppet(
         & (yy >= int(m_cy - max(18.0, head_ry * 0.14)))
         & (yy <= int(min(neck_y - 4.0, m_cy + max(28.0, head_ry * 0.24))))
     )
+    if synthesize_half_mouth and "half" not in loaded_mouths and "open" in loaded_mouths:
+        loaded_mouths["half"] = _synthesize_half_mouth(base_rgb, loaded_mouths["open"], mouth_gate, m_cy)
     m_union_m = m_seed_m.copy()
     motion: dict[str, int] = {}
     min_motion = max(4, face_pixels * 0.0002)
     drifting: list[str] = []
-    surrounding_face = face_core_m & ~mouth_gate
+    # Exclude eye/brow zones when measuring surrounding face drift so multiplexed eye+mouth edits
+    # do not trigger false drift warnings on the mouth pass.
+    surrounding_face = face_core_m & ~mouth_gate & ~_dilate_mask(eyes_all_m | moving_brows | brows_m, size=15)
     for vname, m_rgb in loaded_mouths.items():
         if vname == "closed":
             continue
@@ -753,7 +996,9 @@ def slice_and_pack_bcpuppet(
         pass
 
     expressions_meta: list[dict[str, Any]] = []
+    mux_expr_set = set(mux_expressions or ())
     expr_items = expression_paths or {}
+    upper_expr_cut = int(m_cy - max(14.0, head_ry * 0.14))
     for eid, epath in expr_items.items():
         if not Path(epath).is_file():
             continue
@@ -761,7 +1006,8 @@ def slice_and_pack_bcpuppet(
         er_f = er_rgb.astype(np.float32)
         er_green_dom = er_f[:, :, 1] - np.maximum(er_f[:, :, 0], er_f[:, :, 2])
         diff = _mean_change(er_rgb)
-        changed = (diff > 14.0) & expr_face_gate & (er_green_dom < 28.0)
+        gate = expr_face_gate & (yy < upper_expr_cut) if eid in mux_expr_set else expr_face_gate
+        changed = (diff > 14.0) & gate & (er_green_dom < 28.0)
         if not np.any(changed):
             warnings.append(f"Expression '{eid}' has no visible facial changes. Regenerate its source layer.")
             continue
@@ -773,7 +1019,7 @@ def slice_and_pack_bcpuppet(
         # (per BaoCut puppet-format-spec.md §2.3: when an expression draws a wider mouth than neutral,
         # the entire expression mouth must be blanked in `talk` so speaking visemes never collide with smile corners).
         talk_a = patch_a.copy()
-        if m_box_base:
+        if m_box_base and eid not in mux_expr_set:
             mx, my, mw, mh = m_box_base
             expr_mouth_zone = (
                 (np.abs(xx - m_cx) <= max(mw * 0.95, head_rx * 0.55))
@@ -801,6 +1047,14 @@ def slice_and_pack_bcpuppet(
             "expression": eid,
         })
         expressions_meta.append({"id": eid, "label": {"en": eid.title()}})
+
+    existing_expr_ids = {item["id"] for item in expressions_meta}
+    proc_list: list[str] = []
+    for peid in procedural_expressions or ():
+        clean_p = str(peid or "").strip().lower()
+        if clean_p and clean_p not in existing_expr_ids and clean_p not in proc_list:
+            proc_list.append(clean_p)
+            expressions_meta.append({"id": clean_p, "label": {"en": clean_p.title()}, "mode": "procedural"})
 
     # 7. Front hair / side hair (kept cleanly synced with base_rgb head; no bald scalp exposed underneath)
     sh_box = _bbox_of(side_hair_m & (~face_core_m), pad=4)
@@ -836,7 +1090,11 @@ def slice_and_pack_bcpuppet(
                 "ry": round(chest_box[3] * 0.3, 1),
             },
         },
-        "rig": {"neck": {"twist": 0.5}},
+        "rig": {
+            "neck": {"twist": 0.5},
+            "pipeline": pipeline,
+            **({"procedural_expressions": proc_list} if proc_list else {}),
+        },
         "quality": {"warnings": warnings, "eye_mask_pixels": eye_areas, "mouth_change_pixels": motion},
         "expressions": expressions_meta,
         "layers": layers,

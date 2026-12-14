@@ -98,8 +98,17 @@ def install_avatar_routes(
             if creator.image_model_available(creator.DEFAULT_EDIT_IMAGE_MODEL, gpu_available=gpu_ok)
             else next((m["id"] for m in edit_models if m["available"]), creator.DEFAULT_EDIT_IMAGE_MODEL)
         )
+        nb3_ok = creator.image_model_available("nano_banana", gpu_available=gpu_ok)
+        any_edit_ok = any(m["available"] for m in edit_models)
+        pipelines = [
+            {
+                **spec,
+                "available": nb3_ok if spec.get("requires_nano_banana") else any_edit_ok,
+            }
+            for spec in creator.BUILD_PIPELINES.values()
+        ]
         return {
-            "available": gpu_ok or any(m["available"] for m in base_models) or any(m["available"] for m in edit_models),
+            "available": gpu_ok or any(m["available"] for m in base_models) or any_edit_ok,
             "gpu_available": gpu_ok,
             "has_library": _library() is not None,
             "engine": "Ideogram 4.6 Dev",
@@ -108,6 +117,8 @@ def install_avatar_routes(
             "default_base_model": default_base,
             "edit_models": edit_models,
             "default_edit_model": default_edit,
+            "pipelines": pipelines,
+            "default_pipeline": "compact",
             "aspects": [
                 {"id": aid, "label": spec["label"], "width": spec["width"], "height": spec["height"]}
                 for aid, spec in creator.AVATAR_ASPECTS.items()
@@ -117,9 +128,9 @@ def install_avatar_routes(
                 for sid, spec in creator.AVATAR_STYLES.items()
             ],
             "expression_presets": [
-                {"id": "none", "label": "Fast · Core only (7 edits)"},
-                {"id": "standard", "label": "Standard · + Smile & Surprised (9 edits)"},
-                {"id": "full", "label": "Full · All 5 expressions (12 edits)"},
+                {"id": "none", "label": "Fast · Core only (7 edits / 5 mux)"},
+                {"id": "standard", "label": "Standard · + Smile & Surprised (9 edits / 5 mux)"},
+                {"id": "full", "label": "Full · All 5 expressions (12 edits / 5 mux)"},
             ],
         }
 
@@ -306,10 +317,18 @@ def install_avatar_routes(
     def create_avatar_build_route(request: Request, body: dict = Body(...)):
         if launch_job is None or public_run is None:
             raise H3Error("Background job runner is unavailable.")
-        raw_edit_model = str(body.get("edit_model") or creator.DEFAULT_EDIT_IMAGE_MODEL).strip()
-        edit_key = raw_edit_model if raw_edit_model in creator.EDIT_IMAGE_MODELS else creator.DEFAULT_EDIT_IMAGE_MODEL
-        edit_spec = creator.EDIT_IMAGE_MODELS[edit_key]
-        gen_services = _require_model_services(edit_key, creator.EDIT_IMAGE_MODELS)
+        pipeline = creator.normalize_pipeline(body.get("pipeline"))
+        if pipeline == "nextgen":
+            edit_key = "nano_banana"
+            if not creator.image_model_available("nano_banana", gpu_available=_gpu_image_services() is not None):
+                raise H3Error("Next-Gen WebGL2 rig requires Nano Banana 3 (configure GEMINI_API_KEY in System).")
+            edit_spec = creator.EDIT_IMAGE_MODELS[edit_key]
+            gen_services = None
+        else:
+            raw_edit_model = str(body.get("edit_model") or creator.DEFAULT_EDIT_IMAGE_MODEL).strip()
+            edit_key = raw_edit_model if raw_edit_model in creator.EDIT_IMAGE_MODELS else creator.DEFAULT_EDIT_IMAGE_MODEL
+            edit_spec = creator.EDIT_IMAGE_MODELS[edit_key]
+            gen_services = _require_model_services(edit_key, creator.EDIT_IMAGE_MODELS)
         owner = owner_of(request)
         session = session_of(request)
         draft_id = str(body.get("draft_id") or "").strip()
@@ -327,9 +346,7 @@ def install_avatar_routes(
         av_store = avatar_store()
 
         def _work(active_run: PageRun) -> Iterator[str]:
-            total_steps = 3 + len(creator.MOUTH_PROMPTS) + len(
-                creator.EXPRESSION_PRESETS.get(expression_preset, creator.EXPRESSION_PRESETS["standard"])
-            )
+            total_steps = creator.pipeline_step_count(pipeline, expression_preset)
             step_counter = [0]
 
             def _report(msg: str) -> None:
@@ -339,13 +356,15 @@ def install_avatar_routes(
                 if set_run_progress:
                     set_run_progress(active_run.id, stage=msg, percent=pct)
 
-            yield f"Building .bcpuppet layers ({total_steps} {edit_spec['label']} edits)…"
+            pipe_label = creator.BUILD_PIPELINES[pipeline]["short_label"]
+            yield f"Building {pipe_label} ({total_steps} {edit_spec['label']} passes)…"
             entry = creator.build_puppet_from_draft(
                 avatar_store=av_store,
                 draft_id=draft_id,
                 name=name,
                 expression_preset=expression_preset,
                 edit_model=edit_key,
+                pipeline=pipeline,
                 snapback=snapback,
                 seed=seed,
                 steps=steps,

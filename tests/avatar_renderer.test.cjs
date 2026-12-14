@@ -377,3 +377,126 @@ test("compact previews share a request per API and recover a stale revision once
   assert.deepEqual(urls, ["/avatar/api/avatars/abc/preview?v=old", "/avatar/api/avatars/abc/preview",
     "/podcast/api/avatars/abc/preview?v=old", "/podcast/api/avatars/abc/preview"]);
 });
+
+test("MultiPendulumChain and Bezier primitives produce smooth coupled lag and boundary accuracy", () => {
+  const { api } = setup(() => model("face.png"));
+  assert.equal(api.evalBezier1D(0, 2, 5, 8, 11), 2);
+  assert.equal(api.evalBezier1D(1, 2, 5, 8, 11), 11);
+  assert.ok(Math.abs(api.evalBezier1D(0.5, 0, 1, 1, 0) - 0.75) < 1e-6);
+
+  const dx = new Float32Array(16).fill(4);
+  const dy = new Float32Array(16).fill(-3);
+  const out = new Float32Array(2);
+  api.evalCubicWarpDeltaInto(0.35, 0.7, dx, dy, out);
+  assert.ok(Math.abs(out[0] - 4) < 1e-5);
+  assert.ok(Math.abs(out[1] - (-3)) < 1e-5);
+
+  const chain = new api.MultiPendulumChain([
+    { length: 0.9, reaction: 1.0, damping: 5.0, stiffness: 45, scale: 1.0 },
+    { length: 1.3, reaction: 1.2, damping: 4.0, stiffness: 32, scale: 1.1 },
+  ]);
+  const res = new Float32Array(2);
+  for (let i = 0; i < 12; i++) chain.stepInto(1 / 60, 0.4, 2.5, res);
+  assert.ok(Math.abs(res[0]) > 0.05);
+  assert.ok(Math.abs(res[1]) > 0.05);
+});
+
+test("procedural expressions drive cheek blush, brow angle and multi-stage hair physics", () => {
+  const { api } = setup(() => model("face.png"));
+  const rig = new api.HostRigState(-1, 1.5);
+  rig.triggerReaction("shy", 1.5);
+  for (let i = 0; i < 20; i++) rig.step(1 / 30, i / 30, {}, {});
+  assert.ok(rig.params.cheekBlush > 0.6);
+  assert.ok(rig.params.cheekPuff > 0.2);
+
+  rig.triggerReaction("angry", 1.5);
+  for (let i = 20; i < 50; i++) rig.step(1 / 30, i / 30, { mouthOpen: 0.5, vowel: -0.8 }, {});
+  assert.ok(rig.params.browLAngle < -0.35);
+  assert.ok(rig.params.browRAngle < -0.35);
+  assert.ok(rig.params.mouthFunnel > 0.4);
+});
+
+test("Next-Gen WebGL2 mesh puppet uses hardware stencil + bangs shadow and falls back cleanly on Canvas2D", async () => {
+  const meshModel = {
+    format: "baocut-puppet",
+    version: 2,
+    rig_type: "mesh_webgl2",
+    canvas: [512, 768],
+    anchors: { head: { cx: 256, cy: 200, rx: 90, ry: 110 }, neck_y: 310, chest: { cx: 256, cy: 520, rx: 120, ry: 80 } },
+    rig: { pipeline: "nextgen", bangs_shadow: { alpha: 0.14, offset_y: 7 } },
+    layers: [
+      { id: "back_hair", role: "back_hair", group: "hair", texture: "textures/back_hair.png", x: 100, y: 60, w: 312, h: 420, mesh: [8, 8] },
+      { id: "body_inner", role: "body_inner", group: "body", texture: "textures/body_inner.png", x: 110, y: 280, w: 292, h: 480, mesh: [8, 16] },
+      { id: "face_base", role: "face_base", group: "head", texture: "textures/face_base.png", x: 166, y: 90, w: 180, h: 220, mesh: [8, 8] },
+      { id: "eye_L_sclera", role: "eye_L_sclera", group: "face", texture: "textures/eye_L_sclera.png", x: 270, y: 170, w: 36, h: 22, mesh: [4, 2] },
+      { id: "eye_L_iris", role: "eye_L_iris", group: "face", texture: "textures/eye_L_iris.png", x: 278, y: 171, w: 20, h: 20, mesh: [4, 4], clip_by: "eye_L_sclera" },
+      { id: "mouth_closed", role: "mouth_closed", group: "face", texture: "textures/mouth_closed.png", x: 236, y: 256, w: 40, h: 12, mesh: [4, 2] },
+      { id: "brow_L", role: "brow_L", group: "face", texture: "textures/brow_L.png", x: 268, y: 152, w: 40, h: 10, mesh: [4, 2] },
+      { id: "hair_bangs", role: "hair_bangs", group: "hair", texture: "textures/hair_bangs.png", x: 150, y: 70, w: 212, h: 110, mesh: [6, 6] },
+    ],
+  };
+
+  // 1) Canvas2D graceful fallback when WebGL2 context is unavailable (standard test harness)
+  const { api, preview, draw } = setup(async () => ({ ok: true, json: async () => meshModel }));
+  await preview.setHost({ avatar_id: "custom-nextgen" });
+  const drawn2d = draw().map(u => u.split("/").pop());
+  assert.ok(drawn2d.includes("face_base.png"));
+  assert.ok(drawn2d.includes("hair_bangs.png"));
+  assert.ok(api.isMeshPuppet(await api.loadPuppet("custom-nextgen", "/podcast/api", false)));
+
+  // 2) WebGL2 hardware path with mock GL2 context verifying stencil masking + shadow mode (u_mode == 3)
+  let glDrawCalls = 0;
+  let stencilUses = 0;
+  let shadowModes = 0;
+  let blitted = false;
+  const glMock = new Proxy({
+    VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+    STENCIL_TEST: 5, EQUAL: 6, ALWAYS: 7,
+    createShader: () => ({}),
+    getShaderParameter: () => true,
+    createProgram: () => ({}),
+    getProgramParameter: () => true,
+    getAttribLocation: () => 0,
+    getUniformLocation: (_, name) => name,
+    createTexture: () => ({}),
+    createBuffer: () => ({}),
+    createVertexArray: () => ({}),
+    uniform1i: (loc, v) => { if (loc === "u_mode" && v === 3) shadowModes++; },
+    stencilFunc: (fn) => { if (fn === 6) stencilUses++; },
+    drawElements: () => { glDrawCalls++; },
+  }, { get: (o, k) => (k in o ? o[k] : () => {}) });
+
+  const ctx2d = new Proxy({
+    drawImage: (src) => { if (src && src._isGlCanvas) blitted = true; },
+    createRadialGradient: () => ({ addColorStop() {} }),
+  }, { get: (o, k) => (k in o ? o[k] : () => {}) });
+
+  const stageCanvas = { getContext: (type) => (type === "2d" ? ctx2d : null), offsetParent: {} };
+  const windowObj = {};
+  vm.runInNewContext(source, {
+    window: windowObj,
+    fetch: async () => ({ ok: true, json: async () => meshModel }),
+    performance, AbortSignal, DOMException, setTimeout, clearTimeout,
+    document: {
+      createElement: () => ({
+        _isGlCanvas: true,
+        width: 0,
+        height: 0,
+        getContext: (type) => (type === "webgl2" ? glMock : ctx2d),
+      }),
+    },
+    requestAnimationFrame: () => 1,
+    Image: class { set src(u) { this.url = u; this.onload(); } },
+  });
+  const glApi = windowObj.H3PodcastAvatar;
+  const puppet = await glApi.loadPuppet("custom-ng-gl", "/podcast/api", false);
+  const renderer = new glApi.PuppetCanvasRenderer(stageCanvas);
+  const rig = new glApi.HostRigState(-1, 1.0);
+  rig.step(1 / 30, 0.1, {}, {});
+  renderer.setPuppet(puppet);
+  renderer.render(rig);
+  assert.ok(glDrawCalls >= 8);
+  assert.ok(stencilUses >= 2);
+  assert.ok(shadowModes >= 1);
+  assert.equal(blitted, true);
+});

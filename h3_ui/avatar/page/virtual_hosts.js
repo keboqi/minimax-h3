@@ -165,7 +165,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
             : (error?.message || "Idle · Natural blink & subtle head breath");
         }
         if ($("btn-vh-retry")) $("btn-vh-retry").hidden = !error;
-        for (const action of ["demo", "smile", "surprised", "nod"]) {
+        for (const action of ["demo", "smile", "surprised", "shy", "angry", "sad", "nod"]) {
           if ($("btn-vh-" + action)) $("btn-vh-" + action).disabled = !id || loading || Boolean(error);
         }
       },
@@ -200,7 +200,10 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     if ($("vh-detail-source")) {
       $("vh-detail-source").hidden = !item;
       if (item) {
-        $("vh-detail-source").textContent = item.source === "custom" ? "Custom .bcpuppet" : "BaoCut MIT Preset";
+        const isNextGen = item.rig_type === "mesh_webgl2";
+        $("vh-detail-source").textContent = item.source === "custom"
+          ? (isNextGen ? "Next-Gen WebGL2" : (item.pipeline === "compact" ? "Multiplexed .bcpuppet" : "Custom .bcpuppet"))
+          : "BaoCut MIT Preset";
         $("vh-detail-source").className = `pill ${item.source === "custom" ? "good" : "quiet-pill"}`;
       }
     }
@@ -272,7 +275,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
             loading: "lazy",
           }),
           item.style ? h("span", { class: "vh-style-tag", text: item.style }) : null,
-          item.source === "custom" ? h("span", { class: "vh-badge", text: "Custom" }) : null,
+          item.source === "custom"
+            ? h("span", { class: "vh-badge", text: item.rig_type === "mesh_webgl2" ? "WebGL2" : "Custom" })
+            : null,
         ]),
         h("div", { class: "vh-card-body" }, [
           h("div", { class: "vh-card-label" }, [
@@ -326,16 +331,67 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     }));
   };
 
+  const PIPELINE_DESC = {
+    compact: "5 edits · Spatially multiplexed Blink+Open & Expr+Mouth passes, procedural blush & brow-angle expressions, and SIFT/RANSAC alignment.",
+    nextgen: "5 NB3 multi-layer passes · Native-RGBA Bézier ArtMesh (~25 parts), Hardware Stencil masking, MultiPendulum physics & parametric expressions (requires Gemini API key).",
+    classic: "7–12 edits · Original per-part edit pipeline kept as the safe baseline for legacy compatibility.",
+  };
+
+  const syncPipelineUi = () => {
+    const sel = $("vh-create-pipeline");
+    const wrap = $("vh-pipeline-cards");
+    const pipe = sel?.value || "compact";
+    if (wrap) {
+      wrap.querySelectorAll("button[data-pipeline]").forEach((btn) => {
+        const isSel = btn.dataset.pipeline === pipe;
+        btn.classList.toggle("is-selected", isSel);
+        btn.setAttribute("aria-checked", String(isSel));
+        btn.disabled = Boolean(busy);
+      });
+    }
+    if ($("vh-pipeline-desc")) {
+      const cfgMatch = createConfig?.pipelines?.find((p) => p.id === pipe);
+      $("vh-pipeline-desc").textContent = cfgMatch?.description || PIPELINE_DESC[pipe] || "";
+    }
+    const isNextGen = pipe === "nextgen";
+    if ($("vh-expr-section")) $("vh-expr-section").hidden = isNextGen;
+    if ($("vh-edit-model-label")) {
+      $("vh-edit-model-label").textContent = isNextGen
+        ? "Multi-layer engine · Uses Nano Banana 3 (Gemini API)"
+        : "Other layers · Partmap uses Nano Banana 3 (Gemini API)";
+    }
+    if ($("vh-create-edit-model")) {
+      $("vh-create-edit-model").disabled = Boolean(busy) || isNextGen;
+    }
+    const stepsEl = $("vh-rig-steps");
+    if (stepsEl) {
+      const labels = isNextGen
+        ? ["1. P1 Body/Rear", "2. P2+P3 Face/Hair", "3. P4+P5 Eyes/Mouth", "4. Pack WebGL2 Rig"]
+        : (pipe === "compact"
+          ? ["1. Seg + Bald", "2. Mux Blink+Open", "3. Mux Expr+Mouth", "4. SIFT & Pack"]
+          : ["1. Seg + Bald", "2. Blink + Mouths", "3. Expressions", "4. Pack .bcpuppet"]);
+      stepsEl.querySelectorAll("[data-pipe-stage]").forEach((el, idx) => {
+        if (labels[idx]) el.textContent = labels[idx];
+      });
+    }
+  };
+
   const syncExprCards = () => {
     const sel = $("vh-create-expr");
     const wrap = $("vh-expr-cards");
     if (!sel || !wrap) return;
     const cur = sel.value || "standard";
+    const pipe = $("vh-create-pipeline")?.value || "compact";
+    const subLabels = pipe === "compact"
+      ? { none: "5 mux edits", standard: "5 mux + 3 proc", full: "5 mux · All 5 expr" }
+      : { none: "Core 7 edits", standard: "+ Smile & Surp (9)", full: "All 5 expr (12)" };
     wrap.querySelectorAll("button[data-expr]").forEach((btn) => {
       const isSel = btn.dataset.expr === cur;
       btn.classList.toggle("is-selected", isSel);
       btn.setAttribute("aria-checked", String(isSel));
       btn.disabled = Boolean(busy);
+      const span = btn.querySelector("span");
+      if (span && subLabels[btn.dataset.expr]) span.textContent = subLabels[btn.dataset.expr];
     });
   };
 
@@ -396,7 +452,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
   const syncCreatorButtons = (statusOverride = null) => {
     const canGpu = Boolean(isGpu?.());
     const baseModelId = $("vh-create-model")?.value || "gpt_image";
-    const editModelId = $("vh-create-edit-model")?.value || "ideogram46";
+    const pipeline = $("vh-create-pipeline")?.value || "compact";
+    const editModelId = pipeline === "nextgen" ? "nano_banana" : ($("vh-create-edit-model")?.value || "ideogram46");
     const canBase = isModelUsable(baseModelId, "base_models");
     const canEdit = isModelUsable(editModelId, "edit_models");
     const isBusy = Boolean(busy);
@@ -413,13 +470,19 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     if (buildBtn) {
       buildBtn.disabled = !canEdit || isBusy || !draft;
       buildBtn.textContent = busy === "build"
-        ? "Auto-Generating Layers & Packing…"
-        : (failedBuildModel === editModelId ? "2. Retry Build" : "2. Auto-Generate Layers & Pack .bcpuppet");
-      buildBtn.title = failedBuildModel === editModelId
+        ? (pipeline === "nextgen" ? "Splitting Multi-Layer WebGL2 Rig…" : "Auto-Generating Layers & Packing…")
+        : (failedBuildModel === `${pipeline}:${editModelId}`
+          ? "2. Retry Build"
+          : (pipeline === "nextgen"
+            ? "2. Build Next-Gen WebGL2 Rig (.bcpuppet)"
+            : (pipeline === "compact"
+              ? "2. Build Multiplexed .bcpuppet (5 Edits)"
+              : "2. Auto-Generate Layers & Pack .bcpuppet")));
+      buildBtn.title = failedBuildModel === `${pipeline}:${editModelId}`
         ? "Reuse matching saved layers and regenerate failed or missing ones." : "";
     }
     for (const id of [
-      "vh-create-model", "vh-create-edit-model", "vh-create-style", "vh-create-custom-style", "vh-create-custom-aspect",
+      "vh-create-model", "vh-create-edit-model", "vh-create-pipeline", "vh-create-style", "vh-create-custom-style", "vh-create-custom-aspect",
       "vh-create-expr", "vh-create-prompt", "vh-create-ref", "vh-create-upload-base", "vh-create-name",
       "btn-vh-copy-prompt", "btn-vh-copy-prompt-import", "btn-vh-create-media-refresh",
     ]) {
@@ -432,6 +495,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     if ($("btn-vh-toggle-guides")) $("btn-vh-toggle-guides").setAttribute("aria-pressed", String(showSafeGuides));
     renderStyleCards();
     syncAspectUi();
+    syncPipelineUi();
     syncExprCards();
     if (!isBusy) updateRigPipeline(null);
     if (statusOverride !== null && $("vh-create-status")) {
@@ -652,6 +716,13 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         b.setAttribute("aria-pressed", String(b.dataset.backdrop === stageBackdrop));
       });
       if ($("vh-stage-box")) $("vh-stage-box").dataset.backdrop = stageBackdrop;
+    });
+
+    $("vh-pipeline-cards")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-pipeline]");
+      if (!btn || busy) return;
+      if ($("vh-create-pipeline")) $("vh-create-pipeline").value = btn.dataset.pipeline;
+      syncCreatorButtons();
     });
 
     $("vh-expr-cards")?.addEventListener("click", (e) => {
@@ -1262,6 +1333,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     });
     $("btn-vh-smile")?.addEventListener("click", () => ensureStage()?.triggerReaction("smile", 2.0, -4));
     $("btn-vh-surprised")?.addEventListener("click", () => ensureStage()?.triggerReaction("surprised", 1.6, 3));
+    $("btn-vh-shy")?.addEventListener("click", () => ensureStage()?.triggerReaction("shy", 2.0, -2));
+    $("btn-vh-angry")?.addEventListener("click", () => ensureStage()?.triggerReaction("angry", 1.8, -3));
+    $("btn-vh-sad")?.addEventListener("click", () => ensureStage()?.triggerReaction("sad", 2.0, -2));
     $("btn-vh-nod")?.addEventListener("click", () => ensureStage()?.triggerReaction("", 0, -6));
     $("vh-flip-x")?.addEventListener("change", (e) => {
       flipX = Boolean(e.target.checked);
@@ -1410,14 +1484,16 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         return;
       }
       const name = ($("vh-create-name")?.value || "AI Host").trim();
+      const pipeline = $("vh-create-pipeline")?.value || "compact";
       const expr = $("vh-create-expr")?.value || "standard";
-      const editModel = $("vh-create-edit-model")?.value || "ideogram46";
+      const editModel = pipeline === "nextgen" ? "nano_banana" : ($("vh-create-edit-model")?.value || "ideogram46");
       busy = "build";
-      syncCreatorButtons("Starting layer edits…");
+      syncCreatorButtons(pipeline === "nextgen" ? "Starting Next-Gen NB3 multi-layer split…" : "Starting layer edits…");
       try {
         const started = await req("POST", "/avatars/create/build", {
           draft_id: draft.draft_id,
           name,
+          pipeline,
           expression_preset: expr,
           edit_model: editModel,
         });
@@ -1436,7 +1512,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         toast?.(res.status || `Created virtual host '${name}'!`);
         closeModal();
       } catch (err) {
-        failedBuildModel = editModel;
+        failedBuildModel = `${pipeline}:${editModel}`;
         if ($("vh-create-status")) $("vh-create-status").textContent = err.message || "Request failed";
         throw err;
       } finally {

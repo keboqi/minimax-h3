@@ -423,6 +423,9 @@
           <div class="row tight wrap" role="group" aria-label="Expression triggers">
             <button type="button" class="btn compact" id="btn-vh-smile">Smile</button>
             <button type="button" class="btn compact" id="btn-vh-surprised">Surprised</button>
+            <button type="button" class="btn compact" id="btn-vh-shy">Shy</button>
+            <button type="button" class="btn compact" id="btn-vh-angry">Angry</button>
+            <button type="button" class="btn compact" id="btn-vh-sad">Sad</button>
             <button type="button" class="btn compact" id="btn-vh-nod">Warm Nod</button>
           </div>
         </div>
@@ -579,13 +582,38 @@
               <span class="small muted">Choose your layer generation engine and expression pack. Raw source edits are retained for selective repair.</span>
             </div>
 
+            <!-- Rigging Pipeline Selector (3 pipelines: Multiplexed, Next-Gen WebGL2, Classic Safe Base) -->
+            <div class="stack" style="gap:6px">
+              <span class="track-label">Generation &amp; Rig Pipeline</span>
+              <div class="vh-expr-cards" id="vh-pipeline-cards" role="radiogroup" aria-label="Generation pipeline">
+                <button type="button" class="vh-choice-card is-selected" data-pipeline="compact" aria-checked="true" role="radio">
+                  <strong>Multiplexed</strong>
+                  <span>5 edits · SIFT + Blush</span>
+                </button>
+                <button type="button" class="vh-choice-card" data-pipeline="nextgen" aria-checked="false" role="radio">
+                  <strong>Next-Gen WebGL2</strong>
+                  <span>NB3 5-pass ArtMesh</span>
+                </button>
+                <button type="button" class="vh-choice-card" data-pipeline="classic" aria-checked="false" role="radio">
+                  <strong>Classic Base</strong>
+                  <span>7–12 edits · Safe</span>
+                </button>
+              </div>
+              <select id="vh-create-pipeline" class="field tight" aria-label="Generation pipeline" hidden>
+                <option value="compact" selected>Fast Multiplexed (.bcpuppet · 5 edits)</option>
+                <option value="nextgen">Next-Gen WebGL2 Rig (NB3 · 5 multi-layer passes)</option>
+                <option value="classic">Classic Safe Base (.bcpuppet · 7–12 edits)</option>
+              </select>
+              <span class="small muted" id="vh-pipeline-desc">Cuts builds from 12 to 5 edits via spatially multiplexed eye+mouth passes, procedural blush &amp; brow-angle expressions, and SIFT/RANSAC alignment.</span>
+            </div>
+
             <div class="vh-grid-2">
               <label class="stack" style="gap:4px">
                 <span class="small muted">Virtual host name</span>
                 <input type="text" id="vh-create-name" class="field tight" maxlength="60" placeholder="e.g. Alex">
               </label>
-              <label class="stack" style="gap:4px">
-                <span class="small muted">Other layers · Partmap uses Nano Banana 3 (Gemini API)</span>
+              <label class="stack" style="gap:4px" id="vh-edit-model-wrap">
+                <span class="small muted" id="vh-edit-model-label">Other layers · Partmap uses Nano Banana 3 (Gemini API)</span>
                 <select id="vh-create-edit-model" class="field tight">
                   <option value="ideogram46" selected>Ideogram 4.6 Dev (GPU · Snapback)</option>
                   <option value="nano_banana">Nano Banana (Gemini API)</option>
@@ -596,26 +624,26 @@
             </div>
 
             <!-- Expression Pack Cards (synced with #vh-create-expr) -->
-            <div class="stack" style="gap:6px">
+            <div class="stack" style="gap:6px" id="vh-expr-section">
               <span class="track-label">Expression &amp; Viseme Pack</span>
               <div class="vh-expr-cards" id="vh-expr-cards" role="radiogroup" aria-label="Auto-edit layers">
                 <button type="button" class="vh-choice-card" data-expr="none" aria-checked="false" role="radio">
                   <strong>Fast</strong>
-                  <span>Core 7 edits</span>
+                  <span>Core edits only</span>
                 </button>
                 <button type="button" class="vh-choice-card is-selected" data-expr="standard" aria-checked="true" role="radio">
                   <strong>Standard</strong>
-                  <span>+ Smile &amp; Surp (9)</span>
+                  <span>+ Smile &amp; Surp</span>
                 </button>
                 <button type="button" class="vh-choice-card" data-expr="full" aria-checked="false" role="radio">
                   <strong>Full</strong>
-                  <span>All 5 expr (12)</span>
+                  <span>All 5 expressions</span>
                 </button>
               </div>
               <select id="vh-create-expr" class="field tight" aria-label="Auto-edit layers" hidden>
-                <option value="standard" selected>Standard · + Smile &amp; Surprised (9 edits)</option>
-                <option value="none">Fast · Core mouth/blink only (7 edits)</option>
-                <option value="full">Full · All 5 expressions (12 edits)</option>
+                <option value="standard" selected>Standard · + Smile &amp; Surprised</option>
+                <option value="none">Fast · Core mouth/blink only</option>
+                <option value="full">Full · All 5 expressions</option>
               </select>
             </div>
 

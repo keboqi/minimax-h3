@@ -234,8 +234,11 @@ window.H3AvatarPicker = (() => {
       modal.flipInput.checked = Boolean(currentCfg.flip_x);
       const meta = findAvatar(currentCfg.avatar_id);
       if (meta) {
+        const kindTag = meta.rig_type === "mesh_webgl2"
+          ? "Next-Gen WebGL2"
+          : (meta.source === "custom" ? "Custom" : (meta.style || "preset"));
         modal.infoEl.textContent = `${meta.name}${meta.zh ? ` · ${meta.zh}` : ""}${meta.look ? ` — ${meta.look}` : ""}`;
-        modal.footStatus.textContent = `Selected: ${meta.name}${meta.zh ? ` · ${meta.zh}` : ""} (${meta.source === "custom" ? "Custom" : meta.style || "preset"})`;
+        modal.footStatus.textContent = `Selected: ${meta.name}${meta.zh ? ` · ${meta.zh}` : ""} (${kindTag})`;
       } else if (currentCfg.avatar_id) {
         modal.infoEl.textContent = currentCfg.avatar_id;
         modal.footStatus.textContent = `Selected: ${currentCfg.avatar_id}`;
@@ -327,7 +330,10 @@ window.H3AvatarPicker = (() => {
             }),
             el("div", { class: "h3-av-tile-meta" },
               el("span", { class: "h3-av-tile-name", text: a.name || a.id }),
-              el("span", { class: "h3-av-tile-tag", text: a.source === "custom" ? "★" : a.style === "chibi" ? "Q" : (a.zh || "") }),
+              el("span", {
+                class: "h3-av-tile-tag",
+                text: a.rig_type === "mesh_webgl2" ? "GL2" : a.source === "custom" ? "★" : a.style === "chibi" ? "Q" : (a.zh || ""),
+              }),
             ),
             isSel ? el("span", { class: "h3-av-tile-check", text: "✓", "aria-hidden": "true" }) : null,
           );

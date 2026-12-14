@@ -303,6 +303,64 @@ EXPRESSION_PRESETS: dict[str, tuple[str, ...]] = {
     "full": ("smile", "surprised", "shy", "angry", "sad"),
 }
 
+PROCEDURAL_EXPRESSIONS: tuple[str, ...] = ("shy", "angry", "sad")
+
+BUILD_PIPELINES: dict[str, dict[str, Any]] = {
+    "compact": {
+        "id": "compact",
+        "label": "Fast Multiplexed (.bcpuppet · 5 edits)",
+        "short_label": "Multiplexed (5 edits)",
+        "description": "Cuts builds from 12 to 5 edits via spatially multiplexed eye+mouth passes, procedural blush & brow-angle expressions, and SIFT/RANSAC alignment.",
+        "rig_type": "baocut_v1",
+        "requires_nano_banana": False,
+    },
+    "classic": {
+        "id": "classic",
+        "label": "Classic Safe Base (.bcpuppet · 7–12 edits)",
+        "short_label": "Classic (7–12 edits)",
+        "description": "Original per-part edit pipeline kept as the safe baseline for maximum compatibility.",
+        "rig_type": "baocut_v1",
+        "requires_nano_banana": False,
+    },
+    "nextgen": {
+        "id": "nextgen",
+        "label": "Next-Gen WebGL2 Rig (NB3 · 5 multi-layer passes)",
+        "short_label": "Next-Gen WebGL2 (NB3)",
+        "description": "Nano Banana 3 native-RGBA multi-layer split (~25 parts) with Bézier ArtMesh, Stencil masking, MultiPendulum physics, and zero raster expression patches.",
+        "rig_type": "mesh_webgl2",
+        "requires_nano_banana": True,
+    },
+}
+DEFAULT_BUILD_PIPELINE = "classic"
+
+MUX_LIDS_OPEN_PROMPT = (
+    "Edit ONLY two separate regions of the attached character image—the EYES and the MOUTH—while keeping every other pixel identical "
+    "(same head position and scale, same eyebrows, nose, face outline, cheeks, hair, clothes, lighting, and solid #00B140 green background). "
+    "Do not move, zoom, crop, or redraw anything outside the eyes and lips. "
+    "1) Eyes: both eyes fully closed in a relaxed blink—each eye becomes a single lowered upper eyelid line curving gently downward "
+    "like a shallow 'u' where the lower half of the open eye was (not upward smiling '^ ^' arcs). "
+    f"2) Mouth: replace the closed line completely with {MOUTH_PROMPTS['open']}. "
+    "Keep the lip center fixed and open the gap mostly downward, matching the original line weight and art style."
+)
+
+MUX_SMILE_WIDE_PROMPT = (
+    "Edit ONLY two separate regions of the attached character image—the UPPER EYES/EYEBROWS and the MOUTH—while keeping every other pixel identical "
+    "(same head position, scale, nose, jawline, chin, cheeks, hair, clothes, lighting, and solid #00B140 green background). "
+    "Do not move, zoom, crop, or redraw anything outside those features. "
+    "1) Eyes & Eyebrows: show a warm gentle smile with softly raised lower eyelids and relaxed slightly lifted eyebrows (keep eye centers fixed). "
+    f"2) Mouth: replace the closed line completely with {MOUTH_PROMPTS['wide']}. "
+    "Keep the lip center fixed, matching the original drawing style and line weight."
+)
+
+MUX_SURPRISED_ROUND_PROMPT = (
+    "Edit ONLY two separate regions of the attached character image—the UPPER EYES/EYEBROWS and the MOUTH—while keeping every other pixel identical "
+    "(same head position, scale, nose, jawline, chin, cheeks, hair, clothes, lighting, and solid #00B140 green background). "
+    "Do not move, zoom, crop, or redraw anything outside those features. "
+    "1) Eyes & Eyebrows: show surprise with raised arched eyebrows and slightly wider open eyes (keep eye centers fixed). "
+    f"2) Mouth: replace the closed line completely with {MOUTH_PROMPTS['round']}. "
+    "Keep the lip center fixed, matching the original drawing style and line weight."
+)
+
 def build_base_portrait_prompt(
     user_prompt: str,
     *,

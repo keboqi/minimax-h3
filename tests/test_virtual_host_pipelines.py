@@ -1,0 +1,345 @@
+"""Tests for compact multiplexed pipeline, SIFT/RANSAC alignment, and Next-Gen NB3 WebGL2 rig."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw
+import pytest
+
+from h3_app.virtual_hosts import creator, nextgen, slicer, store as vh_store
+
+
+def _make_portrait_and_partmap(size: tuple[int, int] = (256, 384)):
+    """Create a synthetic green-screen portrait and matching 13-color partmap."""
+    w, h = size
+    base = Image.new("RGB", (w, h), (0, 177, 64))
+    pm = Image.new("RGB", (w, h), (0, 177, 64))
+    bd = ImageDraw.Draw(base)
+    pd = ImageDraw.Draw(pm)
+
+    # Back hair behind neck/shoulders
+    bd.rectangle([60, 80, 196, 260], fill=(45, 35, 70))
+    pd.rectangle([60, 80, 196, 260], fill=(0, 0, 255))
+
+    # Body/clothing + neck
+    bd.rectangle([52, 230, 204, 383], fill=(90, 110, 140))
+    pd.rectangle([52, 230, 204, 383], fill=(128, 128, 128))
+    # Subtle textured lapel/stripes for SIFT keypoints
+    for sx in range(60, 200, 12):
+        bd.line([(sx, 240), (sx + 6, 375)], fill=(140, 165, 195), width=2)
+    bd.rectangle([108, 195, 148, 245], fill=(242, 206, 184))
+    pd.rectangle([108, 195, 148, 245], fill=(255, 128, 0))
+
+    # Face oval
+    bd.ellipse([78, 70, 178, 206], fill=(248, 214, 192))
+    pd.ellipse([78, 70, 178, 206], fill=(255, 255, 0))
+
+    # Front bangs
+    bd.polygon([(74, 70), (182, 70), (176, 108), (140, 96), (112, 110), (80, 104)], fill=(58, 42, 86))
+    pd.polygon([(74, 70), (182, 70), (176, 108), (140, 96), (112, 110), (80, 104)], fill=(255, 0, 0))
+
+    # Brows
+    bd.rectangle([92, 116, 118, 121], fill=(50, 34, 62))
+    bd.rectangle([138, 116, 164, 121], fill=(50, 34, 62))
+    pd.rectangle([92, 116, 118, 121], fill=(128, 0, 255))
+    pd.rectangle([138, 116, 164, 121], fill=(128, 0, 255))
+
+    # Eyes (sclera + iris + lashes)
+    for ex0 in (94, 140):
+        bd.ellipse([ex0, 128, ex0 + 22, 146], fill=(250, 250, 252))
+        pd.ellipse([ex0, 128, ex0 + 22, 146], fill=(255, 255, 255))
+        bd.ellipse([ex0 + 5, 130, ex0 + 17, 144], fill=(42, 110, 196))
+        pd.ellipse([ex0 + 5, 130, ex0 + 17, 144], fill=(0, 255, 255))
+        bd.line([(ex0, 128), (ex0 + 22, 128)], fill=(22, 18, 28), width=2)
+        pd.line([(ex0, 128), (ex0 + 22, 128)], fill=(0, 0, 0), width=2)
+
+    # Closed mouth
+    bd.line([(116, 174), (140, 174)], fill=(120, 58, 64), width=2)
+    pd.rectangle([116, 172, 140, 177], fill=(128, 0, 0))
+
+    # Bald image (hair removed, shoulders completed)
+    bald = base.copy()
+    dd = ImageDraw.Draw(bald)
+    dd.rectangle([52, 60, 204, 112], fill=(0, 177, 64))
+    dd.ellipse([78, 70, 178, 206], fill=(248, 214, 192))
+
+    return base, pm, bald
+
+
+def test_sift_similarity_registration_recovers_zoom_and_shift():
+    base, _, _ = _make_portrait_and_partmap((320, 480))
+    # Add rich textured pattern so SIFT has plenty of keypoints
+    rng = np.random.default_rng(7)
+    arr = np.asarray(base, dtype=np.uint8).copy()
+    tex = rng.integers(80, 210, size=(120, 120, 3), dtype=np.uint8)
+    arr[280:400, 100:220] = tex
+    rgba = np.dstack([arr, np.full((480, 320), 255, dtype=np.uint8)])
+    rgba[:40, :, 3] = 0
+
+    # Apply a 1.12x zoom + (11, -9) shift drift
+    M_drift = np.array([[1.12, 0.0, 11.0], [0.0, 1.12, -9.0]], dtype=np.float32)
+    drifted = slicer._warp_rgba_premultiplied(rgba, M_drift, (320, 480))
+    before_err = float(np.abs(drifted[290:390, 110:210, :3].astype(np.float32) - arr[290:390, 110:210].astype(np.float32)).mean())
+
+    registered, info = slicer.register_rgba_similarity(drifted, arr)
+    after_err = float(np.abs(registered[290:390, 110:210, :3].astype(np.float32) - arr[290:390, 110:210].astype(np.float32)).mean())
+
+    assert info["fix"] == "sift"
+    assert info["inliers"] >= 10
+    assert after_err < before_err * 0.25
+
+
+def test_compact_pipeline_cuts_full_build_to_five_edits_with_mux_and_procedural_expressions(tmp_path: Path, monkeypatch):
+    store = vh_store.PodcastAvatarStore(tmp_path / "hosts")
+    base, pm, bald = _make_portrait_and_partmap()
+    base_src = tmp_path / "src_base.png"
+    base.save(base_src, "PNG")
+    draft = creator.import_base_avatar_image(avatar_root=store.root, image_path=base_src, style="anime")
+
+    calls: list[str] = []
+
+    def fake_run_layer_edit(*, prompt: str, width: int, height: int, **_kw) -> Path:
+        out = tmp_path / f"gen_{len(calls)}.png"
+        if "colour-coded segmentation map" in prompt:
+            calls.append("partmap")
+            pm.resize((width, height), Image.Resampling.NEAREST).save(out, "PNG")
+        elif "remove ALL head hair" in prompt:
+            calls.append("bald")
+            bald.resize((width, height), Image.Resampling.LANCZOS).save(out, "PNG")
+        elif "both eyes fully closed" in prompt and "medium-open 'ah'" in prompt:
+            calls.append("mux_lids_open")
+            im = base.copy()
+            d = ImageDraw.Draw(im)
+            # Closed eyelids over eye boxes
+            for ex0 in (94, 140):
+                d.ellipse([ex0 - 2, 126, ex0 + 24, 148], fill=(248, 214, 192))
+                d.arc([ex0, 134, ex0 + 22, 144], start=10, end=170, fill=(30, 22, 36), width=3)
+            # Open 'ah' mouth
+            d.ellipse([116, 168, 140, 188], fill=(130, 42, 58), outline=(55, 22, 30), width=2)
+            im.resize((width, height), Image.Resampling.LANCZOS).save(out, "PNG")
+        elif "warm gentle smile" in prompt and "'ee / eh'" in prompt:
+            calls.append("mux_smile_wide")
+            im = base.copy()
+            d = ImageDraw.Draw(im)
+            # Lifted brows + soft happy eye lines
+            d.rectangle([92, 112, 118, 118], fill=(50, 34, 62))
+            d.rectangle([138, 112, 164, 118], fill=(50, 34, 62))
+            for ex0 in (94, 140):
+                d.line([(ex0, 144), (ex0 + 22, 142)], fill=(90, 50, 62), width=3)
+            # Wide 'ee' mouth
+            d.ellipse([110, 170, 146, 181], fill=(240, 236, 238), outline=(60, 26, 32), width=2)
+            im.resize((width, height), Image.Resampling.LANCZOS).save(out, "PNG")
+        elif "raised arched eyebrows" in prompt and "'oh / oo'" in prompt:
+            calls.append("mux_surprised_round")
+            im = base.copy()
+            d = ImageDraw.Draw(im)
+            # High brows
+            d.rectangle([92, 108, 118, 115], fill=(50, 34, 62))
+            d.rectangle([138, 108, 164, 115], fill=(50, 34, 62))
+            # Round 'oh' mouth
+            d.ellipse([120, 169, 136, 185], fill=(120, 38, 52), outline=(55, 22, 30), width=2)
+            im.resize((width, height), Image.Resampling.LANCZOS).save(out, "PNG")
+        else:
+            raise AssertionError(f"Unexpected edit prompt: {prompt[:120]}")
+        return out
+
+    monkeypatch.setattr(creator, "_run_layer_edit", fake_run_layer_edit)
+    entry = creator.build_puppet_from_draft(
+        avatar_store=store,
+        draft_id=draft["draft_id"],
+        name="Compact Host",
+        expression_preset="full",
+        edit_model="ideogram46",
+        pipeline="compact",
+        services=None,
+        runtime=type("RT", (), {"output_dir": None})(),
+    )
+
+    assert len(calls) == 5
+    assert set(calls) == {"partmap", "bald", "mux_lids_open", "mux_smile_wide", "mux_surprised_round"}
+    assert entry["pipeline"] == "compact"
+    assert entry["rig_type"] == "baocut_v1"
+
+    model = store.read_model_json(entry["id"])
+    assert model["rig"]["pipeline"] == "compact"
+    assert set(model["rig"]["procedural_expressions"]) == {"shy", "angry", "sad"}
+    expr_ids = {e["id"]: e.get("mode", "raster") for e in model["expressions"]}
+    assert expr_ids["smile"] == "raster"
+    assert expr_ids["surprised"] == "raster"
+    assert expr_ids["shy"] == "procedural"
+    assert expr_ids["angry"] == "procedural"
+    assert expr_ids["sad"] == "procedural"
+
+    mouth_layer = next(l for l in model["layers"] if l.get("role") == "mouth")
+    # Half mouth was synthesized automatically alongside closed/open/round/wide
+    assert set(mouth_layer["visemes"]) == {"closed", "half", "open", "round", "wide"}
+
+    # Multiplexed expression patches must stay strictly above the mouth zone (no mouth bleed!)
+    mouth_top = mouth_layer["y"]
+    for elayer in model["layers"]:
+        if elayer.get("role") == "expr":
+            assert elayer["y"] + elayer["h"] <= mouth_top + 18
+
+    # Sources & rebundling work cleanly on compact hosts
+    src_info = creator.list_avatar_source_layers(store, entry["id"])
+    assert src_info["pipeline"] == "compact"
+    assert any(l["key"] == "mux_lids_open" and l["exists"] for l in src_info["layers"])
+    rebundled = creator.rebundle_avatar_from_sources(avatar_store=store, avatar_id=entry["id"])
+    assert rebundled["id"] == entry["id"]
+
+
+def test_nextgen_nb3_multilayer_pipeline_and_unified_store_roundtrip(tmp_path: Path, monkeypatch):
+    store = vh_store.PodcastAvatarStore(tmp_path / "hosts")
+    base, _, _ = _make_portrait_and_partmap((256, 384))
+    base_src = tmp_path / "ng_base.png"
+    base.save(base_src, "PNG")
+    draft = creator.import_base_avatar_image(avatar_root=store.root, image_path=base_src, style="anime")
+
+    pass_calls: list[str] = []
+
+    def _rgba(size, draw_fn):
+        im = Image.new("RGBA", size, (0, 0, 0, 0))
+        draw_fn(ImageDraw.Draw(im), size)
+        return im
+
+    def fake_nb3(img: Image.Image, *, pass_tag: str, n_layers: int, **_kw):
+        pass_calls.append(pass_tag)
+        w, h = img.size
+        ctx = img.convert("RGBA")
+        if pass_tag == "p1_body":
+            assert n_layers == 5
+            # Deliberately punch a transparent hole inside back_hair behind the face so rear-hair patching is tested!
+            def draw_back(d, sz):
+                d.rectangle([int(sz[0]*0.20), int(sz[1]*0.15), int(sz[0]*0.80), int(sz[1]*0.72)], fill=(45, 35, 70, 255))
+                d.ellipse([int(sz[0]*0.36), int(sz[1]*0.22), int(sz[0]*0.64), int(sz[1]*0.46)], fill=(0, 0, 0, 0))
+            return [
+                ctx,
+                _rgba((w, h), draw_back),
+                _rgba((w, h), lambda d, sz: d.rectangle([int(sz[0]*0.22), int(sz[1]*0.45), int(sz[0]*0.78), sz[1]-1], fill=(100, 120, 150, 255))),
+                _rgba((w, h), lambda d, sz: d.ellipse([int(sz[0]*0.28), int(sz[1]*0.16), int(sz[0]*0.72), int(sz[1]*0.54)], fill=(248, 214, 192, 255))),
+                _rgba((w, h), lambda d, sz: d.ellipse([int(sz[0]*0.30), int(sz[1]*0.10), int(sz[0]*0.70), int(sz[1]*0.18)], fill=(220, 80, 110, 255))),
+            ]
+        if pass_tag == "p2_face":
+            assert n_layers == 5
+            return [
+                ctx,
+                _rgba((w, h), lambda d, sz: d.ellipse([int(sz[0]*0.20), int(sz[1]*0.18), int(sz[0]*0.80), int(sz[1]*0.82)], fill=(248, 214, 192, 255))),
+                _rgba((w, h), lambda d, sz: (
+                    d.rectangle([int(sz[0]*0.26), int(sz[1]*0.34), int(sz[0]*0.42), int(sz[1]*0.38)], fill=(45, 30, 55, 255)),
+                    d.rectangle([int(sz[0]*0.58), int(sz[1]*0.34), int(sz[0]*0.74), int(sz[1]*0.38)], fill=(45, 30, 55, 255)),
+                )),
+                _rgba((w, h), lambda d, sz: (
+                    d.ellipse([int(sz[0]*0.27), int(sz[1]*0.42), int(sz[0]*0.43), int(sz[1]*0.54)], fill=(40, 100, 190, 255)),
+                    d.ellipse([int(sz[0]*0.57), int(sz[1]*0.42), int(sz[0]*0.73), int(sz[1]*0.54)], fill=(40, 100, 190, 255)),
+                )),
+                _rgba((w, h), lambda d, sz: (
+                    d.rectangle([int(sz[0]*0.48), int(sz[1]*0.54), int(sz[0]*0.52), int(sz[1]*0.60)], fill=(180, 120, 100, 255)),
+                    d.rectangle([int(sz[0]*0.42), int(sz[1]*0.68), int(sz[0]*0.58), int(sz[1]*0.71)], fill=(120, 50, 60, 255)),
+                )),
+            ]
+        if pass_tag == "p3_hair":
+            assert n_layers == 5
+            return [
+                ctx,
+                _rgba((w, h), lambda d, sz: d.rectangle([int(sz[0]*0.20), int(sz[1]*0.12), int(sz[0]*0.80), int(sz[1]*0.36)], fill=(60, 44, 90, 255))),
+                _rgba((w, h), lambda d, sz: d.rectangle([int(sz[0]*0.14), int(sz[1]*0.22), int(sz[0]*0.28), int(sz[1]*0.88)], fill=(55, 40, 82, 255))),
+                _rgba((w, h), lambda d, sz: d.rectangle([int(sz[0]*0.72), int(sz[1]*0.22), int(sz[0]*0.86), int(sz[1]*0.88)], fill=(55, 40, 82, 255))),
+                # Opaque matte rear-hair underlay covering the whole face region
+                _rgba((w, h), lambda d, sz: d.ellipse([int(sz[0]*0.12), int(sz[1]*0.10), int(sz[0]*0.88), int(sz[1]*0.90)], fill=(38, 28, 58, 255))),
+            ]
+        if pass_tag == "p4_eyes":
+            assert n_layers == 6
+            return [
+                ctx,
+                _rgba((w, h), lambda d, sz: (
+                    d.ellipse([int(sz[0]*0.12), int(sz[1]*0.36), int(sz[0]*0.38), int(sz[1]*0.64)], fill=(252, 252, 254, 255)),
+                    d.ellipse([int(sz[0]*0.62), int(sz[1]*0.36), int(sz[0]*0.88), int(sz[1]*0.64)], fill=(252, 252, 254, 255)),
+                )),
+                _rgba((w, h), lambda d, sz: (
+                    d.ellipse([int(sz[0]*0.18), int(sz[1]*0.38), int(sz[0]*0.32), int(sz[1]*0.62)], fill=(42, 112, 198, 255)),
+                    d.ellipse([int(sz[0]*0.68), int(sz[1]*0.38), int(sz[0]*0.82), int(sz[1]*0.62)], fill=(42, 112, 198, 255)),
+                )),
+                _rgba((w, h), lambda d, sz: (
+                    d.ellipse([int(sz[0]*0.20), int(sz[1]*0.42), int(sz[0]*0.24), int(sz[1]*0.47)], fill=(255, 255, 255, 255)),
+                    d.ellipse([int(sz[0]*0.70), int(sz[1]*0.42), int(sz[0]*0.74), int(sz[1]*0.47)], fill=(255, 255, 255, 255)),
+                )),
+                _rgba((w, h), lambda d, sz: (
+                    d.rectangle([int(sz[0]*0.10), int(sz[1]*0.34), int(sz[0]*0.40), int(sz[1]*0.40)], fill=(24, 18, 30, 255)),
+                    d.rectangle([int(sz[0]*0.60), int(sz[1]*0.34), int(sz[0]*0.90), int(sz[1]*0.40)], fill=(24, 18, 30, 255)),
+                )),
+                _rgba((w, h), lambda d, sz: (
+                    d.rectangle([int(sz[0]*0.14), int(sz[1]*0.62), int(sz[0]*0.36), int(sz[1]*0.66)], fill=(44, 34, 48, 255)),
+                    d.rectangle([int(sz[0]*0.64), int(sz[1]*0.62), int(sz[0]*0.86), int(sz[1]*0.66)], fill=(44, 34, 48, 255)),
+                )),
+            ]
+        if pass_tag == "p5_expr_mouth":
+            assert n_layers == 4
+            def draw_open_mouth(d, sz):
+                # Dark outline, bright teeth on top, warm tongue on bottom
+                d.ellipse([int(sz[0]*0.40), int(sz[1]*0.64), int(sz[0]*0.60), int(sz[1]*0.78)], fill=(120, 42, 58, 255), outline=(40, 16, 22, 255), width=6)
+                d.rectangle([int(sz[0]*0.44), int(sz[1]*0.66), int(sz[0]*0.56), int(sz[1]*0.69)], fill=(245, 244, 246, 255))
+                d.ellipse([int(sz[0]*0.44), int(sz[1]*0.71), int(sz[0]*0.56), int(sz[1]*0.76)], fill=(224, 128, 138, 255))
+            return [
+                ctx,
+                _rgba((w, h), lambda d, sz: (
+                    d.rectangle([int(sz[0]*0.26), int(sz[1]*0.48), int(sz[0]*0.44), int(sz[1]*0.52)], fill=(30, 22, 34, 255)),
+                    d.rectangle([int(sz[0]*0.56), int(sz[1]*0.48), int(sz[0]*0.74), int(sz[1]*0.52)], fill=(30, 22, 34, 255)),
+                )),
+                _rgba((w, h), draw_open_mouth),
+                _rgba((w, h), lambda d, sz: d.ellipse([int(sz[0]*0.45), int(sz[1]*0.67), int(sz[0]*0.55), int(sz[1]*0.75)], fill=(128, 44, 60, 255), outline=(42, 18, 24, 255), width=4)),
+            ]
+        raise AssertionError(f"Unexpected pass {pass_tag}")
+
+    monkeypatch.setattr(nextgen, "call_nb3_interactions_layers", fake_nb3)
+
+    entry = creator.build_puppet_from_draft(
+        avatar_store=store,
+        draft_id=draft["draft_id"],
+        name="NextGen Host",
+        pipeline="nextgen",
+        services=None,
+        runtime=type("RT", (), {"output_dir": None})(),
+    )
+
+    assert len(pass_calls) == 5
+    assert set(pass_calls) == {"p1_body", "p2_face", "p3_hair", "p4_eyes", "p5_expr_mouth"}
+    assert entry["rig_type"] == "mesh_webgl2"
+    assert entry["pipeline"] == "nextgen"
+
+    # Unified store & preview bundler accept v2 mesh_webgl2 packages seamlessly
+    model = store.read_model_json(entry["id"])
+    assert model["format"] == "baocut-puppet"
+    assert model["version"] == 2
+    assert model["rig_type"] == "mesh_webgl2"
+    assert model["quality"]["rear_hair"]["missing_before"] > 0
+    assert model["quality"]["rear_hair"]["missing_after"] == 0
+
+    layers_by_id = {layer["id"]: layer for layer in model["layers"]}
+    for expected in (
+        "back_hair", "body_inner", "neck_shadow", "face_base", "nose",
+        "eye_R_sclera", "eye_R_iris", "eye_R_highlight_main", "eye_R_lashes_upper", "eye_R_closed",
+        "eye_L_sclera", "eye_L_iris", "eye_L_highlight_main", "eye_L_lashes_upper", "eye_L_closed",
+        "mouth_cavity", "mouth_teeth", "mouth_tongue", "mouth_lip_open", "mouth_pout", "mouth_closed",
+        "brow_R", "brow_L", "hair_side_R", "hair_side_L", "hair_bangs",
+    ):
+        assert expected in layers_by_id, f"Missing part {expected}"
+    assert layers_by_id["eye_L_iris"]["clip_by"] == "eye_L_sclera"
+    assert layers_by_id["mouth_teeth"]["clip_by"] == "mouth_cavity"
+    assert layers_by_id["neck_shadow"]["clip_by"] == "body_inner"
+    assert layers_by_id["body_inner"]["mesh"] == [16, 36]
+
+    rev, prev_model, prev_imgs = store.preview_textures(entry["id"], expressions=False)
+    assert rev
+    assert prev_model["rig_type"] == "mesh_webgl2"
+    assert "textures/face_base.png" in prev_imgs
+
+    # Rebundling from saved native-RGBA sources works without any API calls
+    rebundled = creator.rebundle_avatar_from_sources(avatar_store=store, avatar_id=entry["id"])
+    assert rebundled["rig_type"] == "mesh_webgl2"
+    catalog = store.list_presets()
+    match = next(item for item in catalog if item["id"] == entry["id"])
+    assert match["rig_type"] == "mesh_webgl2"

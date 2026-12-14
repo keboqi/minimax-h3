@@ -21,13 +21,16 @@ from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.podcast import haru_serving
 from h3_app.podcast.schema import atomic_write_json, path_lock
+from . import nextgen
 from . import store as podcast_avatars
 from .prompts import (
     AVATAR_ASPECTS as AVATAR_ASPECTS, AVATAR_STYLES as AVATAR_STYLES,
     BASE_RIG_SYSTEM_PROMPT as BASE_RIG_SYSTEM_PROMPT,
-    BALD_PROMPT, EXPRESSION_PRESETS, EXPRESSION_PROMPTS, LIDS_PROMPT, MOUTH_PROMPTS,
-    PARTMAP_PROMPT, _expression_edit_prompt, _mouth_edit_prompt, build_base_portrait_prompt,
-    resolve_avatar_style,
+    BALD_PROMPT, BUILD_PIPELINES as BUILD_PIPELINES, DEFAULT_BUILD_PIPELINE as DEFAULT_BUILD_PIPELINE,
+    EXPRESSION_PRESETS, EXPRESSION_PROMPTS, LIDS_PROMPT, MOUTH_PROMPTS,
+    MUX_LIDS_OPEN_PROMPT, MUX_SMILE_WIDE_PROMPT, MUX_SURPRISED_ROUND_PROMPT,
+    PARTMAP_PROMPT, PROCEDURAL_EXPRESSIONS, _expression_edit_prompt, _mouth_edit_prompt,
+    build_base_portrait_prompt, resolve_avatar_style,
 )
 from .providers import (
     BASE_IMAGE_MODELS, DEFAULT_BASE_IMAGE_MODEL, DEFAULT_EDIT_IMAGE_MODEL, DEFAULT_PARTMAP_MODEL, EDIT_IMAGE_MODELS,
@@ -322,6 +325,64 @@ def _render_layers(
             raise first_err
 
 
+def normalize_pipeline(raw: str | None) -> str:
+    clean = str(raw or "").strip().lower()
+    return clean if clean in BUILD_PIPELINES else DEFAULT_BUILD_PIPELINE
+
+
+def pipeline_step_count(pipeline: str, expression_preset: str = "standard") -> int:
+    pipe = normalize_pipeline(pipeline)
+    if pipe == "nextgen":
+        return 5
+    if pipe == "compact":
+        return 5
+    return 3 + len(MOUTH_PROMPTS) + len(EXPRESSION_PRESETS.get(expression_preset, EXPRESSION_PRESETS["standard"]))
+
+
+def _compact_build_keys(expression_preset: str) -> list[str]:
+    if expression_preset == "none":
+        return ["partmap", "bald", "mux_lids_open", "mouth_wide", "mouth_round"]
+    return ["partmap", "bald", "mux_lids_open", "mux_smile_wide", "mux_surprised_round"]
+
+
+def _save_nextgen_sources(
+    *,
+    avatar_store: podcast_avatars.PodcastAvatarStore,
+    avatar_id: str,
+    style: str,
+    width: int,
+    height: int,
+    base_path: Path,
+    sheets: dict[str, Image.Image],
+) -> Path:
+    sdir = avatar_store.sources_dir(avatar_id)
+    sdir.mkdir(parents=True, exist_ok=True)
+    if base_path.is_file():
+        shutil.copy2(base_path, sdir / "base.png")
+    saved_parts: list[str] = []
+    for pid, im in sheets.items():
+        if im is None:
+            continue
+        arr = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+        if int(arr[..., 3].max()) < 16:
+            continue
+        im.convert("RGBA").save(sdir / f"{pid}.png", format="PNG")
+        saved_parts.append(pid)
+    meta = {
+        "pipeline": "nextgen",
+        "rig_type": "mesh_webgl2",
+        "style": style,
+        "width": int(width),
+        "height": int(height),
+        "parts": saved_parts,
+        "expressions": ["smile", "surprised", "shy", "angry", "sad"],
+        "rig_version": podcast_avatars.HOST_RIG_VERSION,
+        "draft_id": base_path.parent.name,
+    }
+    atomic_write_json(sdir / "meta.json", meta)
+    return sdir
+
+
 def build_puppet_from_draft(
     *,
     avatar_store: podcast_avatars.PodcastAvatarStore,
@@ -329,6 +390,7 @@ def build_puppet_from_draft(
     name: str,
     expression_preset: str = "standard",
     edit_model: str = DEFAULT_EDIT_IMAGE_MODEL,
+    pipeline: str = DEFAULT_BUILD_PIPELINE,
     snapback: bool = True,
     seed: int = -1,
     steps: int = 12,
@@ -347,9 +409,46 @@ def build_puppet_from_draft(
     style = str(meta.get("style") or "anime")
     cw = int(meta.get("width") or 1024)
     ch = int(meta.get("height") or 1536)
+    pipe = normalize_pipeline(pipeline)
     exprs = EXPRESSION_PRESETS.get(expression_preset, EXPRESSION_PRESETS["standard"])
     edit_key = edit_model if edit_model in EDIT_IMAGE_MODELS else DEFAULT_EDIT_IMAGE_MODEL
     edit_spec = EDIT_IMAGE_MODELS[edit_key]
+    display_name = " ".join(str(name or "AI Host").split())[:60] or "AI Host"
+
+    if pipe == "nextgen":
+        with path_lock(ddir):
+            source_base = ddir / "base_preview.png" if (ddir / "base_preview.png").is_file() else base_png
+            sheets, canvas_size, ng_warnings, qa_info = nextgen.run_nextgen_split(
+                source_base,
+                cache_dir=ddir / "nb3_cache",
+                report=report,
+            )
+            with Image.open(source_base) as preview_im:
+                puppet_bytes, thumb_webp = nextgen.pack_nextgen_bcpuppet(
+                    name=display_name,
+                    style=style,
+                    canvas_size=canvas_size,
+                    part_sheets=sheets,
+                    preview_base=preview_im.copy(),
+                    warnings=ng_warnings,
+                    qa_info=qa_info,
+                )
+            entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
+            podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
+            _save_nextgen_sources(
+                avatar_store=avatar_store,
+                avatar_id=entry["id"],
+                style=style,
+                width=canvas_size[0],
+                height=canvas_size[1],
+                base_path=source_base,
+                sheets=sheets,
+            )
+            meta["built_avatar_id"] = entry["id"]
+            atomic_write_json(meta_path, meta)
+        entry["has_sources"] = True
+        avatar_store.prepare_small_textures(entry["id"], puppet_bytes)
+        return entry
 
     if project is not None and edit_spec.get("requires_gpu", True):
         haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
@@ -357,56 +456,123 @@ def build_puppet_from_draft(
     with path_lock(ddir):
         eff_steps = max(6, min(30, int(steps or 12)))
         use_snapback = bool(snapback)
-        mouth_paths = {k: ddir / f"mouth_{k}.png" for k in MOUTH_PROMPTS}
-        expr_paths = {k: ddir / f"expr_{k}.png" for k in exprs}
-        partmap_png, bald_png, lids_png = (ddir / f"{k}.png" for k in ("partmap", "bald", "lids"))
-        keys = ["partmap", "bald", "lids", *(f"mouth_{k}" for k in mouth_paths), *(f"expr_{k}" for k in expr_paths)]
-        _render_layers(
-            keys=keys, base=base_png, output=ddir, width=cw, height=ch, edit_model=edit_key,
-            snapback=use_snapback, seed=seed, steps=eff_steps, services=services,
-            runtime=runtime, report=report, resume=True,
-        )
-
-        report("Slicing layers & packing .bcpuppet archive…")
-        display_name = " ".join(str(name or "AI Host").split())[:60] or "AI Host"
+        partmap_png, bald_png = ddir / "partmap.png", ddir / "bald.png"
         checkpoint = ddir / "pending.json"
-        try:
-            puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
-                name=display_name,
+
+        if pipe == "compact":
+            keys = _compact_build_keys(expression_preset)
+            _render_layers(
+                keys=keys, base=base_png, output=ddir, width=cw, height=ch, edit_model=edit_key,
+                snapback=use_snapback, seed=seed, steps=eff_steps, services=services,
+                runtime=runtime, report=report, resume=True,
+            )
+            report("Slicing multiplexed layers & packing .bcpuppet archive…")
+            use_mux_expr = expression_preset != "none"
+            lids_png = ddir / "mux_lids_open.png"
+            mouth_paths = {
+                "open": ddir / "mux_lids_open.png",
+                "wide": ddir / ("mux_smile_wide.png" if use_mux_expr else "mouth_wide.png"),
+                "round": ddir / ("mux_surprised_round.png" if use_mux_expr else "mouth_round.png"),
+            }
+            expr_paths = (
+                {"smile": ddir / "mux_smile_wide.png", "surprised": ddir / "mux_surprised_round.png"}
+                if use_mux_expr else {}
+            )
+            proc_exprs = PROCEDURAL_EXPRESSIONS if use_mux_expr else ()
+            try:
+                puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+                    name=display_name,
+                    style=style,
+                    base_path=base_png,
+                    partmap_path=partmap_png,
+                    bald_path=bald_png,
+                    lids_path=lids_png,
+                    mouth_paths=mouth_paths,
+                    expression_paths=expr_paths,
+                    mux_expressions={"smile", "surprised"} if use_mux_expr else set(),
+                    procedural_expressions=proc_exprs,
+                    synthesize_half_mouth=True,
+                    pipeline="compact",
+                )
+            except LayerQualityError as exc:
+                saved = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.is_file() else {}
+                mux_map = {
+                    "mouth_open": "mux_lids_open",
+                    "mouth_wide": "mux_smile_wide" if use_mux_expr else "mouth_wide",
+                    "mouth_round": "mux_surprised_round" if use_mux_expr else "mouth_round",
+                }
+                for key in exc.layers:
+                    saved.pop(mux_map.get(key, key), None)
+                atomic_write_json(checkpoint, saved)
+                raise
+            entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
+            podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
+            _save_avatar_sources(
+                avatar_store=avatar_store,
+                avatar_id=entry["id"],
                 style=style,
+                width=cw,
+                height=ch,
+                snapback=use_snapback,
+                steps=eff_steps,
                 base_path=base_png,
                 partmap_path=partmap_png,
                 bald_path=bald_png,
                 lids_path=lids_png,
                 mouth_paths=mouth_paths,
                 expression_paths=expr_paths,
+                pipeline="compact",
+                extra_source_keys=keys,
+                expression_preset=expression_preset,
             )
-        except LayerQualityError as exc:
-            # Keep successful provider work even when the final quality check fails.
-            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
-            for key in exc.layers:
-                saved.pop(key, None)
-            atomic_write_json(checkpoint, saved)
-            raise
-        entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
-        # Save crisp transparent WebP thumbnail beside custom .bcpuppet
-        podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
-        # Persist raw edit sources alongside the custom avatar so individual layers can be regenerated later
-        _save_avatar_sources(
-            avatar_store=avatar_store,
-            avatar_id=entry["id"],
-            style=style,
-            width=cw,
-            height=ch,
-            snapback=use_snapback,
-            steps=eff_steps,
-            base_path=base_png,
-            partmap_path=partmap_png,
-            bald_path=bald_png,
-            lids_path=lids_png,
-            mouth_paths=mouth_paths,
-            expression_paths=expr_paths,
-        )
+        else:
+            mouth_paths = {k: ddir / f"mouth_{k}.png" for k in MOUTH_PROMPTS}
+            expr_paths = {k: ddir / f"expr_{k}.png" for k in exprs}
+            lids_png = ddir / "lids.png"
+            keys = ["partmap", "bald", "lids", *(f"mouth_{k}" for k in mouth_paths), *(f"expr_{k}" for k in expr_paths)]
+            _render_layers(
+                keys=keys, base=base_png, output=ddir, width=cw, height=ch, edit_model=edit_key,
+                snapback=use_snapback, seed=seed, steps=eff_steps, services=services,
+                runtime=runtime, report=report, resume=True,
+            )
+            report("Slicing layers & packing .bcpuppet archive…")
+            try:
+                puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+                    name=display_name,
+                    style=style,
+                    base_path=base_png,
+                    partmap_path=partmap_png,
+                    bald_path=bald_png,
+                    lids_path=lids_png,
+                    mouth_paths=mouth_paths,
+                    expression_paths=expr_paths,
+                    pipeline="classic",
+                )
+            except LayerQualityError as exc:
+                saved = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.is_file() else {}
+                for key in exc.layers:
+                    saved.pop(key, None)
+                atomic_write_json(checkpoint, saved)
+                raise
+            entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
+            podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
+            _save_avatar_sources(
+                avatar_store=avatar_store,
+                avatar_id=entry["id"],
+                style=style,
+                width=cw,
+                height=ch,
+                snapback=use_snapback,
+                steps=eff_steps,
+                base_path=base_png,
+                partmap_path=partmap_png,
+                bald_path=bald_png,
+                lids_path=lids_png,
+                mouth_paths=mouth_paths,
+                expression_paths=expr_paths,
+                pipeline="classic",
+                expression_preset=expression_preset,
+            )
         meta["built_avatar_id"] = entry["id"]
         atomic_write_json(meta_path, meta)
         checkpoint.unlink(missing_ok=True)
@@ -449,6 +615,30 @@ def _editable_layer_specs() -> dict[str, dict[str, Any]]:
             "snapback": True,
             "prompt": LIDS_PROMPT,
         },
+        "mux_lids_open": {
+            "key": "mux_lids_open",
+            "label": "Multiplexed · Blink + Open (Ah)",
+            "group": "core",
+            "filename": "mux_lids_open.png",
+            "snapback": True,
+            "prompt": MUX_LIDS_OPEN_PROMPT,
+        },
+        "mux_smile_wide": {
+            "key": "mux_smile_wide",
+            "label": "Multiplexed · Smile + Wide (Ee)",
+            "group": "expression",
+            "filename": "mux_smile_wide.png",
+            "snapback": True,
+            "prompt": MUX_SMILE_WIDE_PROMPT,
+        },
+        "mux_surprised_round": {
+            "key": "mux_surprised_round",
+            "label": "Multiplexed · Surprised + Round (Oh)",
+            "group": "expression",
+            "filename": "mux_surprised_round.png",
+            "snapback": True,
+            "prompt": MUX_SURPRISED_ROUND_PROMPT,
+        },
     }
     for mkey, mdesc in MOUTH_PROMPTS.items():
         specs[f"mouth_{mkey}"] = {
@@ -486,26 +676,44 @@ def _save_avatar_sources(
     lids_path: Path,
     mouth_paths: dict[str, Path],
     expression_paths: dict[str, Path],
+    pipeline: str = "classic",
+    extra_source_keys: list[str] | None = None,
+    expression_preset: str = "standard",
 ) -> Path:
     sdir = avatar_store.sources_dir(avatar_id)
     sdir.mkdir(parents=True, exist_ok=True)
-    for src, fname in (
-        (base_path, "base.png"),
-        (partmap_path, "partmap.png"),
-        (bald_path, "bald.png"),
-        (lids_path, "lids.png"),
-    ):
-        if src.is_file():
-            shutil.copy2(src, sdir / fname)
-    for mkey, mp in (mouth_paths or {}).items():
-        if mp.is_file():
-            shutil.copy2(mp, sdir / f"mouth_{mkey}.png")
-    saved_exprs: list[str] = []
-    for ek, ep in (expression_paths or {}).items():
-        if ep.is_file():
-            shutil.copy2(ep, sdir / f"expr_{ek}.png")
-            saved_exprs.append(ek)
+    specs = _editable_layer_specs()
+    if pipeline == "compact" and extra_source_keys:
+        if base_path.is_file():
+            shutil.copy2(base_path, sdir / "base.png")
+        for key in extra_source_keys:
+            spec = specs.get(key)
+            if not spec:
+                continue
+            src = base_path.parent / spec["filename"]
+            if src.is_file():
+                shutil.copy2(src, sdir / spec["filename"])
+        saved_exprs = list((expression_paths or {}).keys())
+    else:
+        for src, fname in (
+            (base_path, "base.png"),
+            (partmap_path, "partmap.png"),
+            (bald_path, "bald.png"),
+            (lids_path, "lids.png"),
+        ):
+            if src.is_file():
+                shutil.copy2(src, sdir / fname)
+        for mkey, mp in (mouth_paths or {}).items():
+            if mp.is_file():
+                shutil.copy2(mp, sdir / f"mouth_{mkey}.png")
+        saved_exprs = []
+        for ek, ep in (expression_paths or {}).items():
+            if ep.is_file():
+                shutil.copy2(ep, sdir / f"expr_{ek}.png")
+                saved_exprs.append(ek)
     meta = {
+        "pipeline": pipeline,
+        "expression_preset": expression_preset,
         "style": style,
         "width": int(width),
         "height": int(height),
@@ -519,10 +727,30 @@ def _save_avatar_sources(
     return sdir
 
 
-def _cut_source_key(layer_id: str, role: str, tex_path: str, expr_id: str = "") -> str:
+def _cut_source_key(layer_id: str, role: str, tex_path: str, expr_id: str = "", *, pipeline: str = "classic") -> str:
     lid = str(layer_id or "").lower()
     r = str(role or "").lower()
     tp = str(tex_path or "").lower()
+    if pipeline == "nextgen":
+        return lid
+    if pipeline == "compact":
+        if expr_id == "smile":
+            return "mux_smile_wide"
+        if expr_id == "surprised":
+            return "mux_surprised_round"
+        if r in ("lid_l", "lid_r") or "closed" in lid:
+            return "mux_lids_open"
+        if r == "mouth" or "mouth_" in tp:
+            if "mouth_open." in tp or "mouth_half." in tp:
+                return "mux_lids_open"
+            if "mouth_wide." in tp:
+                return "mux_smile_wide"
+            if "mouth_round." in tp:
+                return "mux_surprised_round"
+            return "partmap"
+        if lid == "body":
+            return "bald"
+        return "partmap"
     if expr_id:
         return f"expr_{expr_id}"
     if r in ("lid_l", "lid_r") or "closed" in lid:
@@ -561,6 +789,7 @@ def _list_bundled_cuts(
         pkg_rev = avatar_store.package_revision(avatar_store.resolve_package_path(avatar_id))
     except Exception:
         pkg_rev = ""
+    pipeline = str((model.get("rig") or {}).get("pipeline") or "classic")
     cuts: list[dict[str, Any]] = []
     seen_tex: set[str] = set()
     for layer in model.get("layers") or []:
@@ -586,7 +815,7 @@ def _list_bundled_cuts(
                     "texture": ftex,
                     "w": w,
                     "h": h,
-                    "source_key": _cut_source_key(lid, role, ftex, expr_id),
+                    "source_key": _cut_source_key(lid, role, ftex, expr_id, pipeline=pipeline),
                     "rev": pkg_rev,
                 })
         else:
@@ -601,7 +830,7 @@ def _list_bundled_cuts(
                     "texture": tex,
                     "w": w,
                     "h": h,
-                    "source_key": _cut_source_key(lid, role, tex, expr_id),
+                    "source_key": _cut_source_key(lid, role, tex, expr_id, pipeline=pipeline),
                     "rev": pkg_rev,
                 })
         talk_tex = str(layer.get("talk") or "")
@@ -614,7 +843,7 @@ def _list_bundled_cuts(
                 "texture": talk_tex,
                 "w": w,
                 "h": h,
-                "source_key": _cut_source_key(lid, role, talk_tex, expr_id),
+                "source_key": _cut_source_key(lid, role, talk_tex, expr_id, pipeline=pipeline),
                 "rev": pkg_rev,
             })
     return cuts
@@ -684,6 +913,7 @@ def list_avatar_source_layers(
             "cuts": cuts,
         }
     meta = _source_metadata(sdir)
+    pipeline = str(meta.get("pipeline") or "classic")
     layers_out: list[dict[str, Any]] = [
         {
             "key": "base",
@@ -695,21 +925,48 @@ def list_avatar_source_layers(
             "rev": _file_rev(base_png),
         }
     ]
-    for key, spec in _editable_layer_specs().items():
-        fpath = sdir / spec["filename"]
-        exists = fpath.is_file()
-        layers_out.append({
-            "key": key,
-            "label": spec["label"],
-            "group": spec["group"],
-            "filename": spec["filename"],
-            "exists": exists,
-            "editable": True,
-            "rev": _file_rev(fpath) if exists else "",
-        })
+    if pipeline == "nextgen":
+        for pid, plabel in nextgen.NEXTGEN_SOURCE_PARTS:
+            fpath = sdir / f"{pid}.png"
+            exists = fpath.is_file()
+            if not exists:
+                continue
+            layers_out.append({
+                "key": pid,
+                "label": plabel,
+                "group": "nextgen",
+                "filename": f"{pid}.png",
+                "exists": True,
+                "editable": False,
+                "rev": _file_rev(fpath),
+            })
+    else:
+        specs = _editable_layer_specs()
+        if pipeline == "compact":
+            show_keys = _compact_build_keys(str(meta.get("expression_preset") or "standard"))
+            # Also show any extra manually generated classic keys if present on disk.
+            for k, spec in specs.items():
+                if k not in show_keys and (sdir / spec["filename"]).is_file():
+                    show_keys.append(k)
+        else:
+            show_keys = [k for k in specs if not k.startswith("mux_")]
+        for key in show_keys:
+            spec = specs[key]
+            fpath = sdir / spec["filename"]
+            exists = fpath.is_file()
+            layers_out.append({
+                "key": key,
+                "label": spec["label"],
+                "group": spec["group"],
+                "filename": spec["filename"],
+                "exists": exists,
+                "editable": True,
+                "rev": _file_rev(fpath) if exists else "",
+            })
     return {
         "avatar_id": entry["id"],
         "name": entry["name"],
+        "pipeline": pipeline,
         "style": str(meta.get("style") or entry.get("style") or "anime"),
         "width": int(meta.get("width") or 1024),
         "height": int(meta.get("height") or 1536),
@@ -726,16 +983,20 @@ def resolve_avatar_source_layer_image(
     avatar_id: str,
     layer_key: str,
 ) -> Path:
-    """Resolve the raw source PNG for `base` or any editable layer key."""
+    """Resolve the raw source PNG for `base` or any editable/nextgen layer key."""
     sdir = avatar_store.sources_dir(avatar_id)
-    clean_key = str(layer_key or "").strip().lower()
-    if clean_key == "base":
+    clean_key = str(layer_key or "").strip()
+    low_key = clean_key.lower()
+    if low_key == "base":
         target = sdir / "base.png"
+    elif low_key in _editable_layer_specs():
+        target = sdir / _editable_layer_specs()[low_key]["filename"]
     else:
-        spec = _editable_layer_specs().get(clean_key)
-        if spec is None:
+        ng_map = {pid.lower(): pid for pid, _ in nextgen.NEXTGEN_SOURCE_PARTS}
+        if low_key in ng_map:
+            target = sdir / f"{ng_map[low_key]}.png"
+        else:
             raise H3Error(f"Unknown avatar layer '{layer_key}'.")
-        target = sdir / spec["filename"]
     if not target.is_file():
         raise H3Error(f"Layer image '{clean_key}' does not exist for '{avatar_id}'.")
     return target
@@ -760,52 +1021,113 @@ def rebundle_avatar_from_sources(
         if not base_png.is_file():
             raise H3Error("This virtual host has no saved edit sources to rebundle.")
 
-        partmap_png = sdir / "partmap.png"
-        bald_png = sdir / "bald.png"
-        lids_png = sdir / "lids.png"
-        for req_name, req_path in (("partmap", partmap_png), ("bald", bald_png), ("lids", lids_png)):
-            if not req_path.is_file():
-                raise H3Error(f"Missing required core source layer '{req_name}.png'; regenerate it before rebundling.")
-
         meta = _source_metadata(sdir)
+        pipeline = str(meta.get("pipeline") or "classic")
         with Image.open(base_png) as bim:
             bw, bh = bim.size
         style = str(meta.get("style") or entry.get("style") or "anime")
-
-        mouth_paths: dict[str, Path] = {}
-        for mkey in MOUTH_PROMPTS:
-            mp = sdir / f"mouth_{mkey}.png"
-            if mp.is_file():
-                mouth_paths[mkey] = mp
-
-        expr_paths: dict[str, Path] = {}
-        for ek in EXPRESSION_PROMPTS:
-            ep = sdir / f"expr_{ek}.png"
-            if ep.is_file():
-                expr_paths[ek] = ep
-
-        if upgrade:
-            current = avatar_store.read_model_json(avatar_id)
-            for layer in current["layers"]:
-                if layer.get("expression") and layer["expression"] not in expr_paths:
-                    raise H3Error("Missing expression source. The current host was kept.")
-                if layer.get("role") == "mouth":
-                    missing = set(layer.get("visemes") or []) - {"closed"} - mouth_paths.keys()
-                    if missing:
-                        raise H3Error("Missing mouth source. The current host was kept.")
-
-        report("Re-slicing layers & repacking .bcpuppet archive…")
         display_name = str(entry.get("name") or avatar_id)
-        puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
-            name=display_name,
-            style=style,
-            base_path=base_png,
-            partmap_path=partmap_png,
-            bald_path=bald_png,
-            lids_path=lids_png,
-            mouth_paths=mouth_paths,
-            expression_paths=expr_paths,
-        )
+
+        if pipeline == "nextgen":
+            report("Re-packing Next-Gen WebGL2 .bcpuppet archive…")
+            sheets: dict[str, Image.Image] = {}
+            for pid, _ in nextgen.NEXTGEN_SOURCE_PARTS:
+                p = sdir / f"{pid}.png"
+                if p.is_file():
+                    with Image.open(p) as im:
+                        sheets[pid] = im.convert("RGBA")
+            with Image.open(base_png) as preview_im:
+                puppet_bytes, thumb_webp = nextgen.pack_nextgen_bcpuppet(
+                    name=display_name,
+                    style=style,
+                    canvas_size=(int(meta.get("width") or bw), int(meta.get("height") or bh)),
+                    part_sheets=sheets,
+                    preview_base=preview_im.copy(),
+                )
+            updated = avatar_store.update_custom_bcpuppet(avatar_id, puppet_bytes, thumb_webp=thumb_webp)
+            meta["dirty"] = False
+            meta["rig_version"] = podcast_avatars.HOST_RIG_VERSION
+            atomic_write_json(sdir / "meta.json", meta)
+            avatar_store.prepare_small_textures(avatar_id, puppet_bytes)
+            return updated
+
+        partmap_png = sdir / "partmap.png"
+        bald_png = sdir / "bald.png"
+        if pipeline == "compact" and (sdir / "mux_lids_open.png").is_file():
+            lids_png = sdir / "mux_lids_open.png"
+            for req_name, req_path in (("partmap", partmap_png), ("bald", bald_png), ("mux_lids_open", lids_png)):
+                if not req_path.is_file():
+                    raise H3Error(f"Missing required source layer '{req_name}.png'; regenerate it before rebundling.")
+            use_mux_expr = (sdir / "mux_smile_wide.png").is_file() or (sdir / "mux_surprised_round.png").is_file()
+            mouth_paths: dict[str, Path] = {"open": lids_png}
+            if (sdir / "mux_smile_wide.png").is_file():
+                mouth_paths["wide"] = sdir / "mux_smile_wide.png"
+            elif (sdir / "mouth_wide.png").is_file():
+                mouth_paths["wide"] = sdir / "mouth_wide.png"
+            if (sdir / "mux_surprised_round.png").is_file():
+                mouth_paths["round"] = sdir / "mux_surprised_round.png"
+            elif (sdir / "mouth_round.png").is_file():
+                mouth_paths["round"] = sdir / "mouth_round.png"
+            expr_paths: dict[str, Path] = {}
+            if (sdir / "mux_smile_wide.png").is_file():
+                expr_paths["smile"] = sdir / "mux_smile_wide.png"
+            if (sdir / "mux_surprised_round.png").is_file():
+                expr_paths["surprised"] = sdir / "mux_surprised_round.png"
+            report("Re-slicing multiplexed layers & repacking .bcpuppet archive…")
+            puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+                name=display_name,
+                style=style,
+                base_path=base_png,
+                partmap_path=partmap_png,
+                bald_path=bald_png,
+                lids_path=lids_png,
+                mouth_paths=mouth_paths,
+                expression_paths=expr_paths,
+                mux_expressions=set(expr_paths.keys()),
+                procedural_expressions=PROCEDURAL_EXPRESSIONS if use_mux_expr else (),
+                synthesize_half_mouth=True,
+                pipeline="compact",
+            )
+        else:
+            lids_png = sdir / "lids.png"
+            for req_name, req_path in (("partmap", partmap_png), ("bald", bald_png), ("lids", lids_png)):
+                if not req_path.is_file():
+                    raise H3Error(f"Missing required core source layer '{req_name}.png'; regenerate it before rebundling.")
+
+            mouth_paths = {}
+            for mkey in MOUTH_PROMPTS:
+                mp = sdir / f"mouth_{mkey}.png"
+                if mp.is_file():
+                    mouth_paths[mkey] = mp
+
+            expr_paths = {}
+            for ek in EXPRESSION_PROMPTS:
+                ep = sdir / f"expr_{ek}.png"
+                if ep.is_file():
+                    expr_paths[ek] = ep
+
+            if upgrade:
+                current = avatar_store.read_model_json(avatar_id)
+                for layer in current["layers"]:
+                    if layer.get("expression") and layer["expression"] not in expr_paths:
+                        raise H3Error("Missing expression source. The current host was kept.")
+                    if layer.get("role") == "mouth":
+                        missing = set(layer.get("visemes") or []) - {"closed"} - mouth_paths.keys()
+                        if missing:
+                            raise H3Error("Missing mouth source. The current host was kept.")
+
+            report("Re-slicing layers & repacking .bcpuppet archive…")
+            puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+                name=display_name,
+                style=style,
+                base_path=base_png,
+                partmap_path=partmap_png,
+                bald_path=bald_png,
+                lids_path=lids_png,
+                mouth_paths=mouth_paths,
+                expression_paths=expr_paths,
+                pipeline="classic",
+            )
         updated = avatar_store.update_custom_bcpuppet(
             avatar_id,
             puppet_bytes,

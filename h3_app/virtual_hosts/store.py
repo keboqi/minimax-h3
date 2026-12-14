@@ -287,8 +287,8 @@ def _read_puppet_model(
             raise H3Error(f"Invalid model.json inside .bcpuppet: {exc}") from exc
         if not isinstance(model, dict):
             raise H3Error("Invalid model.json: root must be a JSON object.")
-        if model.get("format") != "baocut-puppet" or model.get("version") not in (1, "1"):
-            raise H3Error("Unsupported puppet format: expected format='baocut-puppet' version=1.")
+        if model.get("format") != "baocut-puppet" or model.get("version") not in (1, "1", 2, "2"):
+            raise H3Error("Unsupported puppet format: expected format='baocut-puppet' version=1 or 2.")
         layers = model.get("layers")
         if not isinstance(layers, list) or not layers:
             raise H3Error("Invalid .bcpuppet file: model.json contains no layers.")
@@ -493,6 +493,7 @@ class PodcastAvatarStore:
                 "look": item["look"],
                 "source": "baocut",
                 "license": "MIT",
+                "rig_type": "baocut_v1",
                 "cached": bool(revision),
                 "asset_rev": revision,
             })
@@ -531,7 +532,7 @@ class PodcastAvatarStore:
         # Fallback: extract face.png or body.png from the custom .bcpuppet
         pkg = self.resolve_package_path(aid, download=False)
         with zipfile.ZipFile(pkg, "r") as zf:
-            for candidate in ("textures/face.png", "textures/body.png"):
+            for candidate in ("textures/face.png", "textures/face_base.png", "textures/body.png", "textures/body_inner.png"):
                 if candidate in zf.namelist():
                     out_thumb = self.custom_dir / f"{aid}.png"
                     out_thumb.write_bytes(zf.read(candidate))
@@ -707,12 +708,30 @@ class PodcastAvatarStore:
         target = self.custom_dir / f"{aid}.bcpuppet"
         with path_lock(target):
             _atomic_write_bytes(target, raw_bytes)
+        rig_type = (
+            "mesh_webgl2"
+            if (model.get("rig_type") == "mesh_webgl2" or model.get("version") in (2, "2"))
+            else "baocut_v1"
+        )
+        pipeline = str((model.get("rig") or {}).get("pipeline") or ("nextgen" if rig_type == "mesh_webgl2" else "classic"))
+        layer_count = len(model.get("layers") or [])
+        look_label = (
+            f"Next-Gen WebGL2 rig ({layer_count} mesh parts)"
+            if rig_type == "mesh_webgl2"
+            else (
+                f"Multiplexed .bcpuppet ({layer_count} layers)"
+                if pipeline == "compact"
+                else f"Custom .bcpuppet ({layer_count} layers)"
+            )
+        )
         entry = {
             "id": aid,
             "name": inferred_name,
             "style": str((model.get("profile") or {}).get("id") or "custom")[:32],
             "gender": "",
-            "look": f"Custom .bcpuppet ({len(model.get('layers') or [])} layers)",
+            "look": look_label,
+            "rig_type": rig_type,
+            "pipeline": pipeline,
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         self.upsert_custom_avatar_entry(entry)
@@ -792,13 +811,31 @@ class PodcastAvatarStore:
             if thumb_webp:
                 _atomic_write_bytes(self.custom_dir / f"{aid}.webp", thumb_webp)
             shutil.rmtree(self.root / ".small" / aid, ignore_errors=True)
+        rig_type = (
+            "mesh_webgl2"
+            if (model.get("rig_type") == "mesh_webgl2" or model.get("version") in (2, "2"))
+            else "baocut_v1"
+        )
+        pipeline = str((model.get("rig") or {}).get("pipeline") or ("nextgen" if rig_type == "mesh_webgl2" else "classic"))
+        layer_count = len(model.get("layers") or [])
+        look_label = (
+            f"Next-Gen WebGL2 rig ({layer_count} mesh parts)"
+            if rig_type == "mesh_webgl2"
+            else (
+                f"Multiplexed .bcpuppet ({layer_count} layers)"
+                if pipeline == "compact"
+                else f"Custom .bcpuppet ({layer_count} layers)"
+            )
+        )
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self._meta_lock:
             entries = self._load_custom_index()
             found: dict[str, Any] | None = None
             for entry in entries:
                 if entry.get("id") == aid:
-                    entry["look"] = f"Custom .bcpuppet ({len(model.get('layers') or [])} layers)"
+                    entry["look"] = look_label
+                    entry["rig_type"] = rig_type
+                    entry["pipeline"] = pipeline
                     entry["updated_at"] = now
                     found = dict(entry)
                     break
@@ -808,7 +845,9 @@ class PodcastAvatarStore:
                     "name": str(model.get("name") or aid)[:60],
                     "style": str((model.get("profile") or {}).get("id") or "custom")[:32],
                     "gender": "",
-                    "look": f"Custom .bcpuppet ({len(model.get('layers') or [])} layers)",
+                    "look": look_label,
+                    "rig_type": rig_type,
+                    "pipeline": pipeline,
                     "created_at": now,
                     "updated_at": now,
                 }
@@ -844,6 +883,8 @@ class PodcastAvatarStore:
                 "style": str(entry.get("style") or "custom"),
                 "gender": str(entry.get("gender") or ""),
                 "look": str(entry.get("look") or "Custom .bcpuppet package"),
+                "rig_type": str(entry.get("rig_type") or "baocut_v1"),
+                "pipeline": str(entry.get("pipeline") or "classic"),
                 "created_at": str(entry.get("created_at") or ""),
                 "updated_at": str(entry.get("updated_at") or entry.get("created_at") or ""),
                 "source": "custom",

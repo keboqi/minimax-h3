@@ -251,7 +251,7 @@ window.H3PodcastAvatar = (() => {
     return promise;
   }
 
-  // ---- Second-Order Spring (1/120 s fixed step) ----
+  // ---- Second-Order Spring & Coupled Multi-Stage Pendulum Chain ----
   function createSpring(initial = 0, stiffness = 95, damping = 13) {
     return { x: initial, v: 0, k: stiffness, d: damping };
   }
@@ -261,6 +261,68 @@ window.H3PodcastAvatar = (() => {
     s.v += a * dt;
     s.x += s.v * dt;
     return s.x;
+  }
+
+  // 1D Cubic Bezier path displacement along u in [0, 1]
+  function evalBezier1D(u, p0, p1, p2, p3) {
+    const s = 1 - u;
+    const s2 = s * s;
+    const u2 = u * u;
+    return s2 * s * p0 + 3 * s2 * u * p1 + 3 * s * u2 * p2 + u2 * u * p3;
+  }
+
+  // 4x4 Cubic Bezier surface FFD (16 control point deltas, zero allocation)
+  function evalCubicWarpDeltaInto(u, v, gridDx, gridDy, out) {
+    const su = 1 - u, su2 = su * su, u2 = u * u;
+    const bu0 = su2 * su, bu1 = 3 * su2 * u, bu2 = 3 * su * u2, bu3 = u2 * u;
+    const sv = 1 - v, sv2 = sv * sv, v2 = v * v;
+    const bv0 = sv2 * sv, bv1 = 3 * sv2 * v, bv2 = 3 * sv * v2, bv3 = v2 * v;
+    out[0] =
+      bv0 * (bu0 * gridDx[0] + bu1 * gridDx[1] + bu2 * gridDx[2] + bu3 * gridDx[3]) +
+      bv1 * (bu0 * gridDx[4] + bu1 * gridDx[5] + bu2 * gridDx[6] + bu3 * gridDx[7]) +
+      bv2 * (bu0 * gridDx[8] + bu1 * gridDx[9] + bu2 * gridDx[10] + bu3 * gridDx[11]) +
+      bv3 * (bu0 * gridDx[12] + bu1 * gridDx[13] + bu2 * gridDx[14] + bu3 * gridDx[15]);
+    out[1] =
+      bv0 * (bu0 * gridDy[0] + bu1 * gridDy[1] + bu2 * gridDy[2] + bu3 * gridDy[3]) +
+      bv1 * (bu0 * gridDy[4] + bu1 * gridDy[5] + bu2 * gridDy[6] + bu3 * gridDy[7]) +
+      bv2 * (bu0 * gridDy[8] + bu1 * gridDy[9] + bu2 * gridDy[10] + bu3 * gridDy[11]) +
+      bv3 * (bu0 * gridDy[12] + bu1 * gridDy[13] + bu2 * gridDy[14] + bu3 * gridDy[15]);
+  }
+
+  // Coupled N-stage damped angular pendulum ODE chain (root -> mid -> tip lag)
+  class MultiPendulumChain {
+    constructor(configs) {
+      this.configs = configs;
+      this.nodes = configs.map(() => ({ angle: 0, vel: 0, prevAngle: 0 }));
+    }
+    reset() {
+      for (const n of this.nodes) { n.angle = 0; n.vel = 0; n.prevAngle = 0; }
+    }
+    stepInto(dt, targetAngle, rootImpulse, out) {
+      let parentAccel = rootImpulse;
+      let parentAngle = targetAngle;
+      const safeDt = Math.max(0.001, dt);
+      for (let i = 0; i < this.nodes.length; i++) {
+        const cfg = this.configs[i];
+        const st = this.nodes[i];
+        st.prevAngle = st.angle;
+        const k = cfg.stiffness / Math.max(0.35, cfg.length);
+        const force = (parentAngle - st.angle) * k + parentAccel * cfg.reaction;
+        st.vel = (st.vel + force * safeDt) * Math.exp(-cfg.damping * safeDt);
+        st.angle += st.vel * safeDt;
+        if (st.angle > 1.35) { st.angle = 1.35; st.vel *= -0.2; }
+        else if (st.angle < -1.35) { st.angle = -1.35; st.vel *= -0.2; }
+        const segVel = (st.angle - st.prevAngle) / safeDt;
+        parentAccel = parentAccel * 0.45 + segVel * 0.92;
+        parentAngle = st.angle * 0.85 + targetAngle * 0.15;
+        out[i] = clamp(st.angle * cfg.scale, -1.25, 1.25);
+      }
+    }
+  }
+
+  function isMeshPuppet(puppet) {
+    const model = puppet?.model;
+    return Boolean(model && (model.rig_type === "mesh_webgl2" || Number(model.version) >= 2));
   }
 
   // ---- Per-Host Autonomous & Dyadic Behavior State ----
@@ -279,14 +341,34 @@ window.H3PodcastAvatar = (() => {
         eyeBallY: 0,
         browLY: 0,
         browRY: 0,
+        browLAngle: 0,
+        browRAngle: 0,
+        browLForm: 0,
+        browRForm: 0,
+        eyeLSmile: 0,
+        eyeRSmile: 0,
         mouthOpen: 0,
+        mouthForm: 0.2,
+        mouthFunnel: 0,
+        mouthPucker: 0,
         vowel: 0,
         smile: 0,
+        cheekBlush: 0,
+        cheekPuff: 0,
         bodyX: 0,
         bodyZ: 0,
         breath: 0.5,
         moveX: 0,
         moveY: 0,
+        hairFront: 0,
+        hairSide1: 0,
+        hairSide2: 0,
+        hairBack1: 0,
+        hairBack2: 0,
+        headwearBounce: 0,
+        eyeJellyX: 0,
+        eyeJellyY: 0,
+        lashWiggle: 0,
       };
       this.expressions = { smile: 0, shy: 0, angry: 0, sad: 0, surprised: 0 };
 
@@ -305,6 +387,40 @@ window.H3PodcastAvatar = (() => {
       this.spHairX = createSpring(0, 38, 6.5); // bouncy secondary hair sway
       this.spHairY = createSpring(0, 44, 7.2);
       this.spMoveY = createSpring(0, 68, 13);
+
+      // Multi-stage coupled pendulum chains for Next-Gen mesh physics (hair, accessories, eye jelly, lashes)
+      this.chainHairFront = new MultiPendulumChain([
+        { length: 0.8, reaction: 0.95, damping: 6.4, stiffness: 52, scale: 1.0 },
+      ]);
+      this.chainHairSide = new MultiPendulumChain([
+        { length: 0.95, reaction: 1.0, damping: 5.5, stiffness: 46, scale: 0.85 },
+        { length: 1.25, reaction: 1.15, damping: 4.4, stiffness: 36, scale: 1.15 },
+      ]);
+      this.chainHairBack = new MultiPendulumChain([
+        { length: 1.15, reaction: 0.92, damping: 5.0, stiffness: 38, scale: 0.85 },
+        { length: 1.45, reaction: 1.1, damping: 4.0, stiffness: 30, scale: 1.15 },
+      ]);
+      this.chainHeadwear = new MultiPendulumChain([
+        { length: 0.62, reaction: 1.32, damping: 4.8, stiffness: 78, scale: 1.05 },
+      ]);
+      this.chainEyeJellyX = new MultiPendulumChain([
+        { length: 0.55, reaction: 1.35, damping: 4.2, stiffness: 95, scale: 1.0 },
+      ]);
+      this.chainEyeJellyY = new MultiPendulumChain([
+        { length: 0.55, reaction: 1.45, damping: 4.0, stiffness: 98, scale: 1.0 },
+      ]);
+      this.chainLashWiggle = new MultiPendulumChain([
+        { length: 0.45, reaction: 1.5, damping: 5.8, stiffness: 120, scale: 1.0 },
+      ]);
+      this._chainOut = new Float32Array(3);
+      this._prevPhysAngleX = 0;
+      this._prevPhysAngleY = 0;
+      this._prevPhysAngleZ = 0;
+      this._prevPhysBodyZ = 0;
+      this._prevPhysEyeX = 0;
+      this._prevPhysEyeY = 0;
+      this._prevPhysEyeOpen = 1;
+      this._physElapsed = seed;
 
       // Blink state machine
       this.blinkTimer = 1.4 + (seed % 2.1);
@@ -615,6 +731,718 @@ window.H3PodcastAvatar = (() => {
       this.questionLift *= Math.exp(-dt * 2.4);
       this.params.irisScale = 1 + this.motion * (0.035 * smile - 0.09 * surprised
         - 0.04 * angry + 0.018 * this.questionLift);
+
+      // Extended procedural expression & continuous AIUEO mouth parameters
+      const browAngleTarget = smile * 0.18 + surprised * 0.25 + sad * 0.58 + shy * 0.35 - angry * 0.72;
+      const browFormTarget = smile * 0.30 + surprised * 0.65 + shy * 0.28 - angry * 0.52 - sad * 0.18;
+      this.params.browLAngle = lerp(this.params.browLAngle, this.motion * clamp(browAngleTarget + this.questionLift * (inward < 0 ? 0.28 : 0), -1, 1), ease);
+      this.params.browRAngle = lerp(this.params.browRAngle, this.motion * clamp(browAngleTarget + this.questionLift * (inward > 0 ? 0.28 : 0), -1, 1), ease);
+      this.params.browLForm = lerp(this.params.browLForm, this.motion * clamp(browFormTarget, -1, 1), ease);
+      this.params.browRForm = lerp(this.params.browRForm, this.motion * clamp(browFormTarget, -1, 1), ease);
+
+      const eyeSmileTarget = clamp(smile * 0.78 + shy * 0.25 + (this.laughTime > 0 ? 0.45 : 0), 0, 1);
+      this.params.eyeLSmile = lerp(this.params.eyeLSmile, this.motion * eyeSmileTarget, ease);
+      this.params.eyeRSmile = lerp(this.params.eyeRSmile, this.motion * eyeSmileTarget, ease);
+      this.params.cheekBlush = lerp(this.params.cheekBlush, clamp(shy * 0.95 + smile * 0.35 + (this.laughTime > 0 ? 0.3 : 0), 0, 1), ease);
+      this.params.cheekPuff = lerp(this.params.cheekPuff, clamp(shy * 0.38, 0, 1), ease);
+
+      // Continuous mouth shaping (bridges vowel [-1..+1] & emotions to Live2D form/funnel/pucker)
+      const vw = this.params.vowel;
+      const roundAmt = clamp(-vw, 0, 1);
+      const wideAmt = clamp(vw, 0, 1);
+      const formTarget = clamp(0.18 + smile * 0.72 - angry * 0.62 - sad * 0.52 - shy * 0.22 + wideAmt * 0.55 - roundAmt * 0.45, -1, 1);
+      const funnelTarget = clamp(roundAmt * 0.88 + surprised * 0.55 * (1 - this.params.mouthOpen * 0.5), 0, 1);
+      const puckerTarget = clamp(roundAmt * 0.62 + shy * 0.35 * (1 - this.params.mouthOpen), 0, 1);
+      this.params.mouthForm = lerp(this.params.mouthForm, formTarget, ease);
+      this.params.mouthFunnel = lerp(this.params.mouthFunnel, funnelTarget, ease);
+      this.params.mouthPucker = lerp(this.params.mouthPucker, puckerTarget, ease);
+
+      // Coupled multi-stage pendulum chains (hair, accessories, 2D eye jelly, lash wiggle)
+      const pdt = clamp(dt, 0.001, 0.05);
+      this._physElapsed += pdt;
+      const vx = (this.params.angleX - this._prevPhysAngleX) / pdt;
+      const vy = (this.params.angleY - this._prevPhysAngleY) / pdt;
+      const vz = (this.params.angleZ - this._prevPhysAngleZ) / pdt;
+      const vbz = (this.params.bodyZ - this._prevPhysBodyZ) / pdt;
+      const vgx = (this.params.eyeBallX - this._prevPhysEyeX) / pdt;
+      const vgy = (this.params.eyeBallY - this._prevPhysEyeY) / pdt;
+      const avgOpen = (this.params.eyeLOpen + this.params.eyeROpen) * 0.5;
+      const vEyeOpen = (avgOpen - this._prevPhysEyeOpen) / pdt;
+
+      const breeze1 = (Math.sin(this._physElapsed * 1.45) * 0.042 + Math.sin(this._physElapsed * 2.7) * 0.014) * this.motion;
+      const breeze2 = Math.sin(this._physElapsed * 1.2 + 0.8) * 0.05 * this.motion;
+      const gravTilt = (this.params.angleZ / 30) * 0.72 + (this.params.bodyZ / 15) * 0.35;
+      const hairImp = (-vx * 0.017 - vz * 0.025 - vbz * 0.032) * 16;
+
+      this.chainHairFront.stepInto(pdt, gravTilt * 0.68 + breeze1 * 0.75, hairImp * 0.85, this._chainOut);
+      this.params.hairFront = this._chainOut[0] * this.motion;
+
+      this.chainHairSide.stepInto(pdt, gravTilt + breeze1, hairImp * 1.15, this._chainOut);
+      this.params.hairSide1 = this._chainOut[0] * this.motion;
+      this.params.hairSide2 = this._chainOut[1] * this.motion;
+
+      this.chainHairBack.stepInto(pdt, gravTilt * 0.92 - (this.params.angleX / 30) * 0.25 + breeze2, hairImp * 0.95, this._chainOut);
+      this.params.hairBack1 = this._chainOut[0] * this.motion;
+      this.params.hairBack2 = this._chainOut[1] * this.motion;
+
+      const earImp = (-vy * 0.036 + Math.abs(vz) * 0.014) * 18;
+      this.chainHeadwear.stepInto(pdt, (this.params.breath - 0.5) * 0.14 + smile * 0.22, earImp, this._chainOut);
+      this.params.headwearBounce = this._chainOut[0] * this.motion;
+
+      this.chainEyeJellyX.stepInto(pdt, 0, (-vgx * 0.95 - vx * 0.016 - vz * 0.018) * 18, this._chainOut);
+      this.params.eyeJellyX = this._chainOut[0] * this.motion;
+      this.chainEyeJellyY.stepInto(pdt, 0, (-vgy * 0.95 + vy * 0.018 + vEyeOpen * 0.55) * 18, this._chainOut);
+      this.params.eyeJellyY = this._chainOut[0] * this.motion;
+      this.chainLashWiggle.stepInto(pdt, 0, (vEyeOpen * 0.72 - vz * 0.018) * 16, this._chainOut);
+      this.params.lashWiggle = this._chainOut[0] * this.motion;
+
+      this._prevPhysAngleX = this.params.angleX;
+      this._prevPhysAngleY = this.params.angleY;
+      this._prevPhysAngleZ = this.params.angleZ;
+      this._prevPhysBodyZ = this.params.bodyZ;
+      this._prevPhysEyeX = this.params.eyeBallX;
+      this._prevPhysEyeY = this.params.eyeBallY;
+      this._prevPhysEyeOpen = avgOpen;
+    }
+  }
+
+  // ---- Zero-SDK WebGL2 Bézier ArtMesh + Hardware Stencil Renderer (Next-Gen `.bcpuppet` v2) ----
+  const MESH_VERT_SRC = `#version 300 es
+precision highp float;
+in vec2 a_pos;
+in vec2 a_uv;
+uniform vec2 u_viewport;
+uniform vec2 u_offset;
+uniform float u_scale;
+uniform float u_flipX;
+out vec2 v_uv;
+void main() {
+  float px = u_offset.x + a_pos.x * u_scale;
+  float py = u_offset.y + a_pos.y * u_scale;
+  if (u_flipX > 0.5) px = u_viewport.x - px;
+  float nx = (px / max(1.0, u_viewport.x)) * 2.0 - 1.0;
+  float ny = 1.0 - (py / max(1.0, u_viewport.y)) * 2.0;
+  gl_Position = vec4(nx, ny, 0.0, 1.0);
+  v_uv = a_uv;
+}`;
+
+  const MESH_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform float u_opacity;
+uniform int u_mode; // 0 = normal, 2 = stencil mask, 3 = cast shadow
+uniform float u_cheekBlush;
+uniform vec2 u_headAngles; // normalized (-1..1) yaw, pitch
+uniform float u_faceShading;
+out vec4 outColor;
+void main() {
+  vec4 c = texture(u_tex, v_uv);
+  if (u_mode == 2) {
+    if (c.a <= 0.08) discard;
+    outColor = vec4(1.0);
+    return;
+  }
+  if (c.a <= 0.003) discard;
+  if (u_mode == 3) {
+    float sa = c.a * u_opacity;
+    vec3 shCol = vec3(0.24, 0.19, 0.42);
+    outColor = vec4(shCol * sa, sa);
+    return;
+  }
+  vec3 rgb = c.rgb;
+  if (u_cheekBlush > 0.005) {
+    vec2 lCheek = vec2(0.25, 0.64);
+    vec2 rCheek = vec2(0.75, 0.64);
+    float dL = length((v_uv - lCheek) * vec2(1.0, 1.6));
+    float dR = length((v_uv - rCheek) * vec2(1.0, 1.6));
+    float blush = (smoothstep(0.24, 0.03, dL) + smoothstep(0.24, 0.03, dR)) * u_cheekBlush * 0.36;
+    rgb = mix(rgb, vec3(1.0, 0.45, 0.55), clamp(blush, 0.0, 0.45));
+  }
+  if (u_faceShading > 0.5 && (abs(u_headAngles.x) > 0.02 || abs(u_headAngles.y) > 0.02)) {
+    float fx = (v_uv.x - 0.5) * 2.0;
+    float down = max(0.0, -u_headAngles.y);
+    float sideShade = smoothstep(0.2, 0.95, -fx * u_headAngles.x) * 0.085;
+    float pitchShade = down * smoothstep(0.15, 0.85, v_uv.y) * 0.045;
+    rgb *= (1.0 - sideShade - pitchShade);
+  }
+  float a = c.a * u_opacity;
+  outColor = vec4(rgb * a, a);
+}`;
+
+  class MeshWebGLRenderer {
+    constructor() {
+      this.canvas = document.createElement("canvas");
+      this.gl = null;
+      this.program = null;
+      this.locs = null;
+      this.puppetKey = null;
+      this.parts = [];
+      this.partMap = new Map();
+      this._warpOut = new Float32Array(2);
+      this._cheekDx = new Float32Array(16);
+      this._cheekDy = new Float32Array(16);
+      this._initGL();
+    }
+
+    _initGL() {
+      let gl = null;
+      try {
+        gl = this.canvas.getContext?.("webgl2", {
+          alpha: true,
+          antialias: true,
+          stencil: true,
+          premultipliedAlpha: true,
+          preserveDrawingBuffer: true,
+        });
+      } catch { gl = null; }
+      if (!gl || typeof gl.createShader !== "function") return;
+      const compile = (type, src) => {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          gl.deleteShader(sh);
+          return null;
+        }
+        return sh;
+      };
+      const vs = compile(gl.VERTEX_SHADER, MESH_VERT_SRC);
+      const fs = compile(gl.FRAGMENT_SHADER, MESH_FRAG_SRC);
+      if (!vs || !fs) return;
+      const prog = gl.createProgram();
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        gl.deleteProgram(prog);
+        return;
+      }
+      this.gl = gl;
+      this.program = prog;
+      this.locs = {
+        a_pos: gl.getAttribLocation(prog, "a_pos"),
+        a_uv: gl.getAttribLocation(prog, "a_uv"),
+        u_viewport: gl.getUniformLocation(prog, "u_viewport"),
+        u_offset: gl.getUniformLocation(prog, "u_offset"),
+        u_scale: gl.getUniformLocation(prog, "u_scale"),
+        u_flipX: gl.getUniformLocation(prog, "u_flipX"),
+        u_tex: gl.getUniformLocation(prog, "u_tex"),
+        u_opacity: gl.getUniformLocation(prog, "u_opacity"),
+        u_mode: gl.getUniformLocation(prog, "u_mode"),
+        u_cheekBlush: gl.getUniformLocation(prog, "u_cheekBlush"),
+        u_headAngles: gl.getUniformLocation(prog, "u_headAngles"),
+        u_faceShading: gl.getUniformLocation(prog, "u_faceShading"),
+      };
+    }
+
+    get available() {
+      return Boolean(this.gl && this.program);
+    }
+
+    _disposeParts() {
+      const gl = this.gl;
+      if (!gl) return;
+      for (const p of this.parts) {
+        if (p.tex) gl.deleteTexture(p.tex);
+        if (p.posBuf) gl.deleteBuffer(p.posBuf);
+        if (p.uvBuf) gl.deleteBuffer(p.uvBuf);
+        if (p.idxBuf) gl.deleteBuffer(p.idxBuf);
+        if (p.vao) gl.deleteVertexArray(p.vao);
+      }
+      this.parts = [];
+      this.partMap.clear();
+      this.puppetKey = null;
+    }
+
+    syncPuppet(puppet) {
+      if (!this.available || !puppet) return;
+      if (this.puppetKey === puppet) return;
+      this._disposeParts();
+      this.puppetKey = puppet;
+      const gl = this.gl;
+      const layers = puppet.model.layers || [];
+      for (const layer of layers) {
+        const img = puppet.textures.get(layer.texture);
+        if (!img) continue;
+        const cols = clamp(Number(layer.mesh?.[0] || 8), 2, 24);
+        const rows = clamp(Number(layer.mesh?.[1] || 8), 2, 40);
+        const vCount = (cols + 1) * (rows + 1);
+        const basePos = new Float32Array(vCount * 2);
+        const defPos = new Float32Array(vCount * 2);
+        const uvs = new Float32Array(vCount * 2);
+        let vi = 0;
+        for (let r = 0; r <= rows; r++) {
+          const v = r / rows;
+          const py = layer.y + v * layer.h;
+          for (let c = 0; c <= cols; c++) {
+            const u = c / cols;
+            const px = layer.x + u * layer.w;
+            basePos[vi] = px;
+            basePos[vi + 1] = py;
+            defPos[vi] = px;
+            defPos[vi + 1] = py;
+            uvs[vi] = u;
+            uvs[vi + 1] = v;
+            vi += 2;
+          }
+        }
+        const indices = new Uint16Array(cols * rows * 6);
+        let ii = 0;
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const i0 = r * (cols + 1) + c;
+            const i1 = i0 + 1;
+            const i2 = i0 + (cols + 1);
+            const i3 = i2 + 1;
+            indices[ii++] = i0; indices[ii++] = i1; indices[ii++] = i2;
+            indices[ii++] = i1; indices[ii++] = i3; indices[ii++] = i2;
+          }
+        }
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        const posBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, defPos, gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(this.locs.a_pos);
+        gl.vertexAttribPointer(this.locs.a_pos, 2, gl.FLOAT, false, 0, 0);
+
+        const uvBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, uvs, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(this.locs.a_uv);
+        gl.vertexAttribPointer(this.locs.a_uv, 2, gl.FLOAT, false, 0, 0);
+
+        const idxBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+        gl.bindVertexArray(null);
+
+        const rec = {
+          id: layer.id || "",
+          role: layer.role || layer.id || "",
+          group: layer.group || "",
+          clipBy: layer.clip_by || "",
+          x: layer.x, y: layer.y, w: layer.w, h: layer.h,
+          pivotX: Number(layer.pivot?.[0] ?? (layer.x + layer.w * 0.5)),
+          pivotY: Number(layer.pivot?.[1] ?? (layer.y + layer.h * 0.5)),
+          cols, rows, basePos, defPos, uvs, indexCount: indices.length,
+          tex, vao, posBuf, uvBuf, idxBuf,
+        };
+        this.parts.push(rec);
+        this.partMap.set(rec.id, rec);
+      }
+    }
+
+    render(puppet, rigState, viewport) {
+      if (!this.available) return false;
+      this.syncPuppet(puppet);
+      const gl = this.gl;
+      const { w, h, offsetX, offsetY, baseScale, flipX } = viewport;
+      if (this.canvas.width !== w || this.canvas.height !== h) {
+        this.canvas.width = w;
+        this.canvas.height = h;
+      }
+
+      const model = puppet.model;
+      const [cw, ch] = model.canvas || [1024, 1536];
+      const anchors = model.anchors || {};
+      const head = anchors.head || { cx: cw * 0.5, cy: ch * 0.28, rx: cw * 0.18, ry: ch * 0.16 };
+      const headPivX = Number(anchors.head_pivot?.[0] ?? head.cx);
+      const headPivY = Number(anchors.head_pivot?.[1] ?? anchors.neck_y ?? (head.cy + head.ry * 0.92));
+      const neckPivX = Number(anchors.neck_pivot?.[0] ?? head.cx);
+      const neckPivY = Number(anchors.neck_pivot?.[1] ?? (headPivY + head.ry * 0.24));
+      const bodyPivX = cw * 0.5;
+      const bodyPivY = ch * 0.96;
+      const upperSpan = Math.max(120, bodyPivY - headPivY);
+      const focusY = neckPivY + upperSpan * 0.12;
+
+      const p = rigState.params;
+      const axNorm = clamp(p.angleX / 30, -1, 1);
+      const ayNorm = clamp(p.angleY / 30, -1, 1);
+      const radZ = (p.angleZ * Math.PI) / 180;
+      const bodyRadZ = (p.bodyZ * Math.PI) / 180;
+      const leanZ = clamp(rigState.lean * rigState.motion, -1, 1);
+      const breathLift = (p.breath - 0.5) * -4.2;
+
+      // Unified Body -> Neck -> Head Forward Kinematics + height-graded 6DoF perspective lean
+      const evalBody = (x, y, out) => {
+        const dx = x - bodyPivX;
+        const dy = y - bodyPivY;
+        const cosB = Math.cos(bodyRadZ * 0.72), sinB = Math.sin(bodyRadZ * 0.72);
+        let rx = bodyPivX + dx * cosB - dy * sinB + p.bodyX * cw * 0.0035;
+        let ry = bodyPivY + dx * sinB + dy * cosB + breathLift * clamp((bodyPivY - y) / upperSpan, 0, 1);
+        const t = clamp((bodyPivY - ry) / (upperSpan * 1.15), 0, 1);
+        const s = t * t * (3 - 2 * t);
+        const scX = 1 + leanZ * (0.018 + 0.028 * s);
+        const scY = 1 + leanZ * (0.018 + 0.025 * s);
+        rx = bodyPivX + (rx - bodyPivX) * scX;
+        ry = focusY + (ry - focusY) * scY + leanZ * 0.008 * upperSpan * s;
+        out[0] = rx;
+        out[1] = ry;
+      };
+
+      const bodyHead = new Float32Array(2);
+      const bodyNeck = new Float32Array(2);
+      evalBody(headPivX, headPivY, bodyHead);
+      evalBody(neckPivX, neckPivY, bodyNeck);
+
+      const applyNeckBend = (x, y, blend, out) => {
+        const dx = x - bodyNeck[0];
+        const dy = y - bodyNeck[1];
+        const ang = radZ * 0.75 * blend;
+        const c = Math.cos(ang), s = Math.sin(ang);
+        out[0] = bodyNeck[0] + dx * c - dy * s + axNorm * head.rx * 0.09 * blend;
+        out[1] = bodyNeck[1] + dx * s + dy * c - ayNorm * head.ry * 0.11 * blend;
+      };
+
+      const liveHead = new Float32Array(2);
+      applyNeckBend(bodyHead[0], bodyHead[1], 1.0, liveHead);
+      const cosH = Math.cos(radZ * 0.85), sinH = Math.sin(radZ * 0.85);
+      const headDx = liveHead[0] - headPivX;
+      const headDy = liveHead[1] - headPivY;
+
+      const applyHead = (x, y, pxScale, pyScale, foreshorten, out) => {
+        // Horizontal 2.5D foreshortening around head center without diagonal shear
+        let lx = headPivX + (x - headPivX) * (1 - Math.abs(axNorm) * foreshorten);
+        let ly = y;
+        const dx = lx - headPivX;
+        const dy = ly - headPivY;
+        out[0] = liveHead[0] + dx * cosH - dy * sinH + axNorm * head.rx * 0.22 * pxScale;
+        out[1] = liveHead[1] + dx * sinH + dy * cosH - ayNorm * head.ry * 0.24 * pyScale;
+      };
+
+      // Populate 4x4 cheek-puff Bézier warp lattice once per frame
+      this._cheekDx.fill(0);
+      this._cheekDy.fill(0);
+      if (p.cheekPuff > 0.005) {
+        const puff = p.cheekPuff * head.rx * 0.09;
+        this._cheekDx[8] = -puff; this._cheekDx[11] = puff;
+        this._cheekDx[12] = -puff * 0.65; this._cheekDx[15] = puff * 0.65;
+        this._cheekDy[13] = puff * 0.22; this._cheekDy[14] = puff * 0.22;
+      }
+
+      const tmp = new Float32Array(2);
+      const openAmt = clamp(p.mouthOpen, 0, 1);
+      const poutWeight = clamp((p.mouthFunnel * 0.65 + p.mouthPucker * 0.75) * smoothstep(0.08, 0.32, openAmt), 0, 1);
+      const openWeight = smoothstep(0.06, 0.22, openAmt) * (1 - poutWeight * 0.75);
+      const closedMouthAlpha = 1 - smoothstep(0.05, 0.20, openAmt);
+      const hasMouthPout = this.partMap.has("mouth_pout");
+      const effOpenWeight = hasMouthPout ? openWeight : smoothstep(0.06, 0.22, openAmt);
+
+      const deformPart = (part, extraOffsetX = 0, extraOffsetY = 0) => {
+        const { basePos, defPos, uvs, role, x: bx, y: by, w: bw, h: bh, pivotX, pivotY } = part;
+        const isL = role.includes("_L") || part.id.includes("_L");
+        const eyeOpen = isL ? p.eyeLOpen : p.eyeROpen;
+        const eyeSmile = isL ? p.eyeLSmile : p.eyeRSmile;
+        const browY = isL ? p.browLY : p.browRY;
+        const browAngle = isL ? p.browLAngle : p.browRAngle;
+        const browForm = isL ? p.browLForm : p.browRForm;
+        const boxCx = bx + bw * 0.5;
+        const boxCy = by + bh * 0.5;
+        const sideSign = isL ? 1 : -1;
+
+        for (let i = 0; i < basePos.length; i += 2) {
+          let x = basePos[i];
+          let y = basePos[i + 1];
+          const u = uvs[i];
+          const v = uvs[i + 1];
+
+          if (role === "body_inner") {
+            evalBody(x, y, tmp);
+            x = tmp[0]; y = tmp[1];
+            // 3-tier smooth neck bend from neckPivY up to headPivY
+            const neckSpan = Math.max(18, neckPivY - headPivY);
+            if (basePos[i + 1] < neckPivY) {
+              const tN = clamp((neckPivY - basePos[i + 1]) / neckSpan, 0, 1);
+              const blend = tN * tN * (3 - 2 * tN);
+              applyNeckBend(x, y, blend, tmp);
+              x = tmp[0]; y = tmp[1];
+            }
+          } else if (role === "neck_shadow") {
+            evalBody(x, y, tmp);
+            applyNeckBend(tmp[0], tmp[1], 0.55, tmp);
+            x = tmp[0] + axNorm * head.rx * 0.08;
+            y = tmp[1] - ayNorm * head.ry * 0.06;
+          } else if (role === "back_hair") {
+            const midW = Math.sin(v * Math.PI * 0.85);
+            const tipW = Math.pow(v, 1.75);
+            x += p.hairBack1 * 16 * midW + p.hairBack2 * 32 * tipW;
+            y -= Math.abs(p.hairBack2) * 5.0 * tipW;
+            applyHead(x, y, -0.32, -0.18, 0.02, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "hair_side_L" || role === "hair_side_R") {
+            const midW = Math.sin(v * Math.PI * 0.85);
+            const tipW = Math.pow(v, 1.75);
+            x += (p.hairSide1 * 15 * midW + p.hairSide2 * 28 * tipW) * (isL ? 1.05 : 0.95);
+            y -= Math.abs(p.hairSide2) * 5.0 * tipW;
+            applyHead(x, y, 0.82 + axNorm * sideSign * 0.14, 0.78, 0.04, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "hair_bangs") {
+            const tipW = Math.pow(Math.max(0, (v - 0.16) / 0.84), 1.65);
+            x += p.hairFront * 14 * tipW + extraOffsetX;
+            y += -Math.abs(p.hairFront) * 2.5 * tipW + extraOffsetY;
+            applyHead(x, y, 0.92, 0.86, 0.05, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "headwear") {
+            const tipFlex = 1 - v;
+            y = pivotY + (y - pivotY) * (1 + p.headwearBounce * 0.06);
+            x += p.headwearBounce * 8 * tipFlex * tipFlex;
+            applyHead(x, y, 0.86, 0.90, 0.04, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "face_base") {
+            if (p.cheekPuff > 0.005) {
+              evalCubicWarpDeltaInto(u, v, this._cheekDx, this._cheekDy, this._warpOut);
+              x += this._warpOut[0];
+              y += this._warpOut[1];
+            }
+            applyHead(x, y, 0.62, 0.58, 0.06, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "nose") {
+            applyHead(x, y, 1.24, 0.88, 0.02, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "eye_L_sclera" || role === "eye_R_sclera") {
+            const eyeCy = by + bh * 0.56;
+            const lidScaleY = 0.06 + Math.max(0.04, eyeOpen) * 0.94;
+            y = eyeCy + (y - eyeCy) * lidScaleY;
+            if (eyeSmile > 0.01 && v > 0.5) {
+              y -= eyeSmile * Math.max(3.5, bh * 0.18) * evalBezier1D(u, 0, 1, 1, 0) * ((v - 0.5) / 0.5);
+            }
+            applyHead(x, y, 0.78, 0.74, 0.05, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "eye_L_iris" || role === "eye_R_iris") {
+            const sc = this.partMap.get(isL ? "eye_L_sclera" : "eye_R_sclera");
+            const travelX = sc ? Math.min(sc.w * 0.18, bw * 0.42) : 10;
+            const travelY = sc ? Math.min(sc.h * 0.14, bh * 0.38) : 6;
+            x = boxCx + (x - boxCx) * p.irisScale + p.eyeBallX * travelX + p.eyeJellyX * 1.4;
+            y = boxCy + (y - boxCy) * p.irisScale - p.eyeBallY * travelY + p.eyeJellyY * 1.4;
+            applyHead(x, y, 0.78, 0.74, 0.05, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "eye_L_highlight" || role === "eye_R_highlight") {
+            const sc = this.partMap.get(isL ? "eye_L_sclera" : "eye_R_sclera");
+            const travelX = sc ? Math.min(sc.w * 0.20, bw * 0.55) : 11;
+            const travelY = sc ? Math.min(sc.h * 0.16, bh * 0.45) : 7;
+            x += p.eyeBallX * travelX + p.eyeJellyX * 3.2;
+            y += -p.eyeBallY * travelY + p.eyeJellyY * 3.2;
+            applyHead(x, y, 0.79, 0.75, 0.05, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "eye_L_lashes_upper" || role === "eye_R_lashes_upper") {
+            const closeAmt = Math.max(0, 1 - eyeOpen);
+            const dropCurve = evalBezier1D(u, 0.52, 1.12, 1.12, 0.52);
+            y += closeAmt * Math.max(10, bh * 0.62) * dropCurve;
+            if (eyeSmile > 0.01) y += eyeSmile * 3.0 * evalBezier1D(u, 0.15, -0.45, -0.45, 0.15);
+            const wingW = isL ? Math.pow(u, 2.2) : Math.pow(1 - u, 2.2);
+            y += p.lashWiggle * 2.8 * wingW;
+            x += p.lashWiggle * 1.0 * wingW * sideSign;
+            applyHead(x, y, 0.80, 0.76, 0.05, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "eye_L_lashes_lower" || role === "eye_R_lashes_lower") {
+            const arch = evalBezier1D(u, 0.1, 1.0, 1.0, 0.1);
+            y -= eyeSmile * Math.max(3.5, bh * 0.35) * arch;
+            applyHead(x, y, 0.78, 0.74, 0.05, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "eye_L_closed" || role === "eye_R_closed") {
+            const arch = evalBezier1D(u, 0.1, 1.1, 1.1, 0.1);
+            y += (0.45 - eyeSmile) * 5.2 * arch;
+            applyHead(x, y, 0.80, 0.76, 0.05, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "brow_L" || role === "brow_R") {
+            const archCurve = evalBezier1D(u, -0.3, 1.0, 1.0, -0.3);
+            y -= browForm * Math.max(3.2, head.ry * 0.028) * archCurve;
+            const ang = browAngle * 0.24 * (isL ? -1 : 1);
+            const ca = Math.cos(ang), sa = Math.sin(ang);
+            const dx = x - boxCx, dy = y - boxCy;
+            x = boxCx + dx * ca - dy * sa;
+            y = boxCy + dx * sa + dy * ca - browY * Math.max(7.5, head.ry * 0.06);
+            applyHead(x, y, 0.82, 0.78, 0.05, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "mouth_closed") {
+            const corner = evalBezier1D(u, 1.0, -0.15, -0.15, 1.0);
+            const wScale = clamp(0.92 + p.mouthForm * 0.20 - p.mouthPucker * 0.30, 0.5, 1.25);
+            x = boxCx + (x - boxCx) * wScale;
+            y -= p.mouthForm * Math.max(4.0, bh * 0.35) * corner;
+            applyHead(x, y, 0.84, 0.76, 0.05, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "mouth_cavity" || role === "mouth_lip_open") {
+            const scaleX = clamp(0.84 + p.mouthForm * 0.24 - p.mouthFunnel * 0.28 - p.mouthPucker * 0.24, 0.52, 1.28);
+            const scaleY = clamp(0.24 + openAmt * 0.92 + p.mouthFunnel * 0.22 - p.mouthPucker * 0.14, 0.18, 1.32);
+            const corner = evalBezier1D(u, 1.0, -0.1, -0.1, 1.0);
+            x = pivotX + (x - pivotX) * scaleX;
+            y = pivotY + (y - pivotY) * scaleY - p.mouthForm * 3.2 * corner * (1 - v * 0.5);
+            applyHead(x, y, 0.84, 0.76, 0.05, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "mouth_teeth") {
+            const topY = by + bh * 0.22;
+            const scaleX = clamp(0.82 + p.mouthForm * 0.20 - p.mouthFunnel * 0.22, 0.55, 1.22);
+            const scaleY = clamp(0.55 + openAmt * 0.45, 0.4, 1.1);
+            x = pivotX + (x - pivotX) * scaleX;
+            y = topY + (y - topY) * scaleY - p.mouthForm * 1.4;
+            applyHead(x, y, 0.84, 0.76, 0.05, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "mouth_tongue") {
+            const scaleX = clamp(0.86 + p.mouthForm * 0.16 - p.mouthPucker * 0.20, 0.55, 1.2);
+            const scaleY = clamp(0.50 + openAmt * 0.58, 0.35, 1.2);
+            x = pivotX + (x - pivotX) * scaleX;
+            y = pivotY + (y - pivotY) * scaleY + (1 - openAmt) * 2.5;
+            applyHead(x, y, 0.84, 0.76, 0.05, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else if (role === "mouth_pout") {
+            const scaleX = clamp(0.86 - p.mouthPucker * 0.14 + openAmt * 0.16, 0.62, 1.18);
+            const scaleY = clamp(0.45 + openAmt * 0.72 + p.mouthFunnel * 0.22, 0.35, 1.3);
+            x = pivotX + (x - pivotX) * scaleX;
+            y = pivotY + (y - pivotY) * scaleY;
+            applyHead(x, y, 0.85, 0.77, 0.05, tmp);
+            x = tmp[0]; y = tmp[1];
+          } else {
+            applyHead(x, y, 0.72, 0.68, 0.04, tmp);
+            x = tmp[0]; y = tmp[1];
+          }
+          defPos[i] = x;
+          defPos[i + 1] = y;
+        }
+        gl.bindBuffer(gl.ARRAY_BUFFER, part.posBuf);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, defPos);
+      };
+
+      const drawMesh = (part, { opacity = 1, mode = 0, blush = 0, faceShade = 0 } = {}) => {
+        if (opacity <= 0.005) return;
+        gl.uniform1f(this.locs.u_opacity, opacity);
+        gl.uniform1i(this.locs.u_mode, mode);
+        gl.uniform1f(this.locs.u_cheekBlush, blush);
+        gl.uniform1f(this.locs.u_faceShading, faceShade);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, part.tex);
+        gl.bindVertexArray(part.vao);
+        gl.drawElements(gl.TRIANGLES, part.indexCount, gl.UNSIGNED_SHORT, 0);
+      };
+
+      gl.viewport(0, 0, w, h);
+      gl.stencilMask(0xff);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clearStencil(0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+      gl.disable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.useProgram(this.program);
+      gl.uniform2f(this.locs.u_viewport, w, h);
+      gl.uniform2f(this.locs.u_offset, offsetX, offsetY);
+      gl.uniform1f(this.locs.u_scale, baseScale);
+      gl.uniform1f(this.locs.u_flipX, flipX ? 1 : 0);
+      gl.uniform1i(this.locs.u_tex, 0);
+      gl.uniform2f(this.locs.u_headAngles, axNorm, ayNorm);
+
+      const stencilRefFor = {
+        eye_R_sclera: 1,
+        eye_L_sclera: 2,
+        mouth_cavity: 3,
+        body_inner: 4,
+        face_base: 5,
+      };
+      const stencilWritten = new Set();
+      const bangsPart = this.partMap.get("hair_bangs");
+      const rigHints = model.rig || {};
+      const bangsShadowAlpha = Number(rigHints.bangs_shadow?.alpha ?? 0.14);
+      const bangsShadowOffY = Number(rigHints.bangs_shadow?.offset_y ?? 7);
+      const browOverAlpha = Number(rigHints.brow_over_bangs_alpha ?? 0.68);
+      const lashOverAlpha = Number(rigHints.lash_over_bangs_alpha ?? 0.28);
+
+      for (const part of this.parts) {
+        const role = part.role;
+        const isL = role.includes("_L") || part.id.includes("_L");
+        const eyeOpen = isL ? p.eyeLOpen : p.eyeROpen;
+
+        let alpha = 1.0;
+        if (role === "eye_L_closed" || role === "eye_R_closed") {
+          alpha = 1 - smoothstep(0.08, 0.34, eyeOpen);
+        } else if (role.startsWith("eye_")) {
+          alpha = smoothstep(0.10, 0.30, eyeOpen);
+        } else if (role === "mouth_closed") {
+          alpha = closedMouthAlpha;
+        } else if (role === "mouth_pout") {
+          alpha = poutWeight;
+        } else if (role === "mouth_cavity" || role === "mouth_lip_open" || role === "mouth_teeth" || role === "mouth_tongue") {
+          alpha = effOpenWeight;
+          if (role === "mouth_teeth") alpha *= clamp(1 - p.mouthPucker * 0.6 - p.mouthFunnel * 0.3, 0.2, 1);
+        }
+        if (alpha <= 0.005) continue;
+
+        deformPart(part);
+
+        const writeRef = stencilRefFor[part.id];
+        if (writeRef) {
+          gl.enable(gl.STENCIL_TEST);
+          gl.stencilMask(0xff);
+          gl.stencilFunc(gl.ALWAYS, writeRef, 0xff);
+          gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
+          gl.colorMask(false, false, false, false);
+          drawMesh(part, { opacity: 1, mode: 2 });
+          gl.colorMask(true, true, true, true);
+          gl.disable(gl.STENCIL_TEST);
+          stencilWritten.add(part.id);
+        }
+
+        const clipRef = part.clipBy ? stencilRefFor[part.clipBy] : 0;
+        if (clipRef && stencilWritten.has(part.clipBy)) {
+          gl.enable(gl.STENCIL_TEST);
+          gl.stencilMask(0x00);
+          gl.stencilFunc(gl.EQUAL, clipRef, 0xff);
+          gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+        } else {
+          gl.disable(gl.STENCIL_TEST);
+        }
+
+        const isFace = role === "face_base";
+        drawMesh(part, {
+          opacity: alpha,
+          mode: 0,
+          blush: isFace ? p.cheekBlush : 0,
+          faceShade: isFace ? 1 : 0,
+        });
+        gl.disable(gl.STENCIL_TEST);
+
+        // Dynamic anime bangs cast shadow right after face_base (clipped to face stencil)
+        if (isFace && bangsPart && bangsShadowAlpha > 0.005 && stencilWritten.has("face_base")) {
+          deformPart(bangsPart, axNorm * 4.5, bangsShadowOffY - ayNorm * 3.0);
+          gl.enable(gl.STENCIL_TEST);
+          gl.stencilMask(0x00);
+          gl.stencilFunc(gl.EQUAL, stencilRefFor.face_base, 0xff);
+          gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+          drawMesh(bangsPart, { opacity: bangsShadowAlpha, mode: 3 });
+          gl.disable(gl.STENCIL_TEST);
+        }
+      }
+
+      // Authentic anime rendering pass: translucent brows & upper lashes over bangs
+      if (bangsPart) {
+        for (const id of ["brow_R", "brow_L"]) {
+          const bp = this.partMap.get(id);
+          if (bp && browOverAlpha > 0.01) {
+            drawMesh(bp, { opacity: browOverAlpha, mode: 0 });
+          }
+        }
+        for (const id of ["eye_R_lashes_upper", "eye_L_lashes_upper"]) {
+          const lp = this.partMap.get(id);
+          const open = id.includes("_L") ? p.eyeLOpen : p.eyeROpen;
+          const a = smoothstep(0.10, 0.30, open) * lashOverAlpha;
+          if (lp && a > 0.01) {
+            drawMesh(lp, { opacity: a, mode: 0 });
+          }
+        }
+      }
+
+      gl.bindVertexArray(null);
+      return true;
     }
   }
 
@@ -627,6 +1455,7 @@ window.H3PodcastAvatar = (() => {
       this.eyeScratchCtx = this.eyeScratch.getContext("2d");
       this.irisScratch = document.createElement("canvas");
       this.irisScratchCtx = this.irisScratch.getContext("2d");
+      this.glRenderer = null;
       this.puppet = null;
       this.flipX = false;
       this.scale = 1.0;
@@ -783,6 +1612,25 @@ window.H3PodcastAvatar = (() => {
         grad.addColorStop(1, "rgba(99, 179, 237, 0)");
         ctx.fillStyle = grad;
         ctx.fillRect(0, 0, w, h);
+      }
+
+      // Next-Gen WebGL2 Bézier ArtMesh + Stencil path (graceful Canvas2D fallback if WebGL2 unavailable)
+      if (isMeshPuppet(this.puppet)) {
+        if (this.glRenderer === null) {
+          this.glRenderer = new MeshWebGLRenderer();
+        }
+        const offsetX = (w - drawW) * 0.5;
+        const offsetY = topPad - p.moveY * ch * baseScale;
+        if (this.glRenderer.available && this.glRenderer.render(this.puppet, rigState, {
+          w, h, offsetX, offsetY, baseScale, flipX: this.flipX,
+        })) {
+          ctx.drawImage(this.glRenderer.canvas, 0, 0, w, h);
+          return;
+        }
+        this._renderMeshFallback2D(ctx, rigState, {
+          w, h, cw, ch, head, neckY, chest, isChibi, drawW, topPad, baseScale,
+        });
+        return;
       }
 
       // Keep neutral eyes and brows until the entire lazy-loaded expression is usable.
@@ -986,18 +1834,23 @@ window.H3PodcastAvatar = (() => {
           if (!img) continue;
           const split = clamp(layer.split_x, layer.x, layer.x + layer.w);
           const travel = head.ry * 0.055 * (1 - activeExprAlpha);
-          const drawBrow = (x, width, lift) => {
+          const angleGain = 0.22 * (1 - activeExprAlpha);
+          const drawBrow = (x, width, lift, angle, sign) => {
             if (width <= 0) return;
             drawHeadTransformed(depth, () => {
-              ctx.translate(0, -lift * travel);
+              const cx = x + width * 0.5;
+              const cy = layer.y + layer.h * 0.5 - lift * travel;
+              ctx.translate(cx, cy);
+              if (Math.abs(angle * angleGain) > 0.002) ctx.rotate(angle * angleGain * sign);
+              ctx.translate(-cx, -cy + (-lift * travel));
               ctx.beginPath();
               ctx.rect(x, layer.y, width, layer.h);
               ctx.clip();
               ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
             });
           };
-          drawBrow(layer.x, split - layer.x, p.browLY);
-          drawBrow(split, layer.x + layer.w - split, p.browRY);
+          drawBrow(layer.x, split - layer.x, p.browLY, p.browLAngle, -1);
+          drawBrow(split, layer.x + layer.w - split, p.browRY, p.browRAngle, 1);
           continue;
         }
         if (layer.id === "brows" && activeExpr && activeExprAlpha > 0.55) {
@@ -1009,6 +1862,28 @@ window.H3PodcastAvatar = (() => {
         drawHeadTransformed(depth, () => {
           const browShiftY = layer.id === "brows" ? -p.browLY * 6.0 : 0;
           ctx.drawImage(img, layer.x, layer.y + browShiftY, layer.w, layer.h);
+          // Procedural rosy cheek blush for compact/procedural shy & smile expressions
+          if (layer.id === "face" && p.cheekBlush > 0.06 && activeExpr !== "shy") {
+            const blushAlpha = clamp(p.cheekBlush * 0.34, 0, 0.36);
+            const cheekY = head.cy + head.ry * 0.16;
+            const cheekDx = head.rx * 0.42;
+            const cheekRx = Math.max(12, head.rx * 0.22);
+            const cheekRy = Math.max(8, head.ry * 0.11);
+            for (const sx of [-1, 1]) {
+              const cx = head.cx + sx * cheekDx;
+              ctx.save();
+              ctx.translate(cx, cheekY);
+              ctx.scale(1, cheekRy / cheekRx);
+              const g = ctx.createRadialGradient(0, 0, cheekRx * 0.1, 0, 0, cheekRx);
+              g.addColorStop(0, `rgba(255, 112, 138, ${blushAlpha.toFixed(3)})`);
+              g.addColorStop(1, "rgba(255, 112, 138, 0)");
+              ctx.fillStyle = g;
+              ctx.beginPath();
+              ctx.arc(0, 0, cheekRx, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.restore();
+            }
+          }
         });
       }
       if (deferredMouthLayer) {
@@ -1016,6 +1891,111 @@ window.H3PodcastAvatar = (() => {
         deferredMouthLayer = null;
       }
 
+      ctx.restore();
+    }
+
+    _renderMeshFallback2D(ctx, rigState, frame) {
+      const { w, cw, ch, head, neckY, chest, isChibi, drawW, topPad, baseScale } = frame;
+      const { model, textures } = this.puppet;
+      const p = rigState.params;
+      const radX = (p.angleX * Math.PI) / 180;
+      const radY = (p.angleY * Math.PI) / 180;
+      const radZ = (p.angleZ * Math.PI) / 180;
+      const bodyRadZ = (p.bodyZ * Math.PI) / 180;
+      const openAmt = clamp(p.mouthOpen, 0, 1);
+      const poutW = clamp((p.mouthFunnel * 0.65 + p.mouthPucker * 0.75) * smoothstep(0.08, 0.32, openAmt), 0, 1);
+      const closedMouthA = 1 - smoothstep(0.05, 0.20, openAmt);
+      const openMouthA = smoothstep(0.06, 0.22, openAmt) * (1 - poutW * 0.7);
+
+      ctx.save();
+      if (this.flipX) {
+        ctx.translate(w, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.translate((w - drawW) * 0.5, topPad - p.moveY * ch * baseScale);
+      ctx.scale(baseScale, baseScale);
+
+      const leanScale = 1 + rigState.lean * rigState.motion * (isChibi ? 0.022 : 0.038);
+      ctx.translate(chest.cx, chest.cy);
+      ctx.scale(leanScale, leanScale);
+      ctx.translate(-chest.cx, -chest.cy);
+      ctx.translate(cw * 0.5 + p.bodyX * cw * 0.0035, ch * 0.98);
+      ctx.rotate(bodyRadZ * 0.72);
+      ctx.translate(-cw * 0.5, -ch * 0.98);
+
+      const drawHead = (pxScale, pyScale, fn) => {
+        ctx.save();
+        ctx.translate(head.cx, neckY);
+        ctx.rotate(radZ * 0.82);
+        ctx.translate(Math.sin(radX) * head.rx * 0.2 * pxScale, -Math.sin(radY) * head.ry * 0.24 * pyScale);
+        ctx.translate(-head.cx, -neckY);
+        fn();
+        ctx.restore();
+      };
+
+      for (const layer of model.layers || []) {
+        const img = textures.get(layer.texture);
+        if (!img) continue;
+        const role = layer.role || layer.id || "";
+        const isL = role.includes("_L") || (layer.id || "").includes("_L");
+        const eyeOpen = isL ? p.eyeLOpen : p.eyeROpen;
+
+        if (role === "body_inner" || role === "neck_shadow") {
+          const lift = (p.breath - 0.5) * -3.5;
+          ctx.drawImage(img, layer.x, layer.y + lift, layer.w, layer.h);
+          continue;
+        }
+        if (role === "eye_L_closed" || role === "eye_R_closed") {
+          const a = 1 - smoothstep(0.08, 0.34, eyeOpen);
+          if (a <= 0.01) continue;
+          drawHead(0.8, 0.76, () => { ctx.save(); ctx.globalAlpha = a; ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h); ctx.restore(); });
+          continue;
+        }
+        if (role.startsWith("eye_")) {
+          const a = smoothstep(0.10, 0.30, eyeOpen);
+          if (a <= 0.01) continue;
+          const dx = (role.includes("iris") || role.includes("highlight")) ? p.eyeBallX * 10 : 0;
+          const dy = (role.includes("iris") || role.includes("highlight")) ? -p.eyeBallY * 6 : 0;
+          drawHead(0.78, 0.74, () => { ctx.save(); ctx.globalAlpha = a; ctx.drawImage(img, layer.x + dx, layer.y + dy, layer.w, layer.h); ctx.restore(); });
+          continue;
+        }
+        if (role === "mouth_closed") {
+          if (closedMouthA <= 0.01) continue;
+          drawHead(0.84, 0.76, () => { ctx.save(); ctx.globalAlpha = closedMouthA; ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h); ctx.restore(); });
+          continue;
+        }
+        if (role === "mouth_pout") {
+          if (poutW <= 0.01) continue;
+          drawHead(0.84, 0.76, () => { ctx.save(); ctx.globalAlpha = poutW; ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h); ctx.restore(); });
+          continue;
+        }
+        if (role.startsWith("mouth_")) {
+          if (openMouthA <= 0.01) continue;
+          drawHead(0.84, 0.76, () => { ctx.save(); ctx.globalAlpha = openMouthA; ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h); ctx.restore(); });
+          continue;
+        }
+        if (role === "brow_L" || role === "brow_R") {
+          const lift = (isL ? p.browLY : p.browRY) * head.ry * 0.055;
+          const ang = (isL ? p.browLAngle : p.browRAngle) * 0.22 * (isL ? -1 : 1);
+          drawHead(0.82, 0.78, () => {
+            const cx = layer.x + layer.w * 0.5, cy = layer.y + layer.h * 0.5 - lift;
+            ctx.translate(cx, cy);
+            ctx.rotate(ang);
+            ctx.drawImage(img, -layer.w * 0.5, -layer.h * 0.5, layer.w, layer.h);
+          });
+          continue;
+        }
+        const px = role === "nose" ? 1.24 : role === "back_hair" ? -0.32 : role === "hair_bangs" ? 0.92 : 0.72;
+        drawHead(px, 0.72, () => {
+          if (role === "back_hair" || role === "hair_side_L" || role === "hair_side_R") {
+            const sway = role === "back_hair" ? p.hairBack2 * 0.045 : p.hairSide2 * 0.032;
+            ctx.translate(0, layer.y);
+            ctx.transform(1, 0, clamp(sway, -0.07, 0.07), 1, 0, 0);
+            ctx.translate(0, -layer.y);
+          }
+          ctx.drawImage(img, layer.x, layer.y, layer.w, layer.h);
+        });
+      }
       ctx.restore();
     }
   }
@@ -1484,5 +2464,9 @@ window.H3PodcastAvatar = (() => {
     createSingleHostPreview,
     HostRigState,
     PuppetCanvasRenderer,
+    MultiPendulumChain,
+    evalBezier1D,
+    evalCubicWarpDeltaInto,
+    isMeshPuppet,
   };
 })();
