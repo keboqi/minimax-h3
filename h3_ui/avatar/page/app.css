@@ -1017,6 +1017,25 @@ dialog.library {
   padding: 7px 10px;
   justify-content: center;
 }
+.vh-prefill-ref-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--raised);
+}
+.vh-prefill-ref-bar[hidden] { display: none; }
+.vh-prefill-ref-thumb {
+  width: 44px;
+  height: 54px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+  background: var(--bg);
+}
 .vh-preview-stage {
   height: 390px;
   border-radius: 10px;

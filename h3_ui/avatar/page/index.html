@@ -527,6 +527,14 @@
                   <input type="file" id="vh-create-ref" accept=".png,.jpg,.jpeg,.webp">
                 </label>
               </div>
+              <div id="vh-prefill-ref-bar" class="vh-prefill-ref-bar" hidden>
+                <img id="vh-prefill-ref-img" class="vh-prefill-ref-thumb" alt="Character reference">
+                <div class="stack" style="gap:2px;min-width:0;flex:1">
+                  <span class="small strong" id="vh-prefill-ref-label">Reference image loaded</span>
+                  <span class="small muted">Used automatically as the I2I reference photo</span>
+                </div>
+                <button type="button" class="btn compact" id="btn-vh-clear-prefill-ref">Remove</button>
+              </div>
               <label class="stack" style="gap:4px">
                 <span class="small muted">Character description (hair, eyes, outfit, vibe)</span>
                 <textarea id="vh-create-prompt" class="field" rows="3" placeholder="e.g. Friendly late-20s tech host with wavy dark hair, glasses, warm brown eyes, olive overshirt over a white tee"></textarea>

@@ -58,8 +58,42 @@ export async function pollHostRun(read, onProgress, sleep = (ms) => new Promise(
   }
 }
 
-export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu, createOnOpen = false }) {
+const VH_PREFILL_PREFIX = "h3_vh_prefill_";
+
+function isSafeSameOriginPath(url) {
+  const s = String(url || "").trim();
+  return Boolean(s && s.startsWith("/") && !s.startsWith("//") && !/[\r\n]/.test(s));
+}
+
+export function resolveCreatePrefill(params, storage = null) {
+  if (!params) return null;
+  let data = null;
+  const token = String(params.get("prefill") || "").trim();
+  if (token && storage && typeof storage.getItem === "function") {
+    const key = VH_PREFILL_PREFIX + token;
+    try {
+      const raw = storage.getItem(key);
+      if (raw) {
+        data = JSON.parse(raw);
+        storage.removeItem?.(key);
+      }
+    } catch { data = null; }
+  }
+  const name = String(data?.name ?? params.get("name") ?? "").trim();
+  const prompt = String(data?.prompt ?? params.get("prompt") ?? "").trim();
+  const rawRef = String(data?.refUrl ?? params.get("ref_url") ?? "").trim();
+  const refUrl = isSafeSameOriginPath(rawRef) ? rawRef : "";
+  const style = String(data?.style ?? params.get("style") ?? "").trim().toLowerCase();
+  const source = String(data?.source ?? (token || rawRef ? "Soundstage" : "")).trim();
+  if (!name && !prompt && !refUrl && !style) return null;
+  return { name, prompt, refUrl, style, source };
+}
+
+export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu, createOnOpen = false, createPrefill = null, createParams = null }) {
   const hosts = window.H3PodcastAvatar.createCatalog(apiBase);
+  const resolvedPrefill = createPrefill || (
+    createParams ? resolveCreatePrefill(createParams, typeof localStorage !== "undefined" ? localStorage : null) : null
+  );
   let filter = "all";
   let searchQuery = "";
   let selectedId = "";
@@ -88,6 +122,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
   let selectedMediaPath = "";
   let createConfig = null;
   let initialized = false;
+  let prefillRefFile = null;
+  let prefillApplied = false;
+  let pendingPrefillStyle = "";
 
   const isModelUsable = (modelId, listKey = "base_models") => {
     const canGpu = Boolean(isGpu?.());
@@ -589,6 +626,70 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     }
   };
 
+  const activeRefFile = () => $("vh-create-ref")?.files?.[0] || prefillRefFile || null;
+
+  const clearPrefillRef = () => {
+    prefillRefFile = null;
+    if ($("vh-prefill-ref-bar")) $("vh-prefill-ref-bar").hidden = true;
+    if ($("vh-prefill-ref-img")) $("vh-prefill-ref-img").removeAttribute("src");
+    if ($("vh-create-mode-badge") && sourceMode === "generate") {
+      $("vh-create-mode-badge").textContent = activeRefFile() ? "I2I Reference" : "T2I";
+    }
+  };
+
+  const applyCreatePrefill = async (prefill) => {
+    if (!prefill || prefillApplied) return;
+    prefillApplied = true;
+    if (prefill.name && $("vh-create-name") && !$("vh-create-name").value.trim()) {
+      $("vh-create-name").value = prefill.name.slice(0, 60);
+    }
+    if (prefill.prompt && $("vh-create-prompt") && !$("vh-create-prompt").value.trim()) {
+      $("vh-create-prompt").value = prefill.prompt;
+    }
+    if (prefill.style) {
+      pendingPrefillStyle = prefill.style;
+      const sel = $("vh-create-style");
+      if (sel && Array.from(sel.options).some((o) => o.value === prefill.style)) {
+        sel.value = prefill.style;
+        renderStyleCards();
+      }
+    }
+    if (prefill.refUrl && isSafeSameOriginPath(prefill.refUrl)) {
+      const bar = $("vh-prefill-ref-bar");
+      const thumb = $("vh-prefill-ref-img");
+      const label = $("vh-prefill-ref-label");
+      const srcTag = prefill.source ? ` from ${prefill.source}` : "";
+      const nameTag = prefill.name ? ` · ${prefill.name}` : "";
+      if (thumb) thumb.src = prefill.refUrl;
+      if (label) label.textContent = `Loading reference${srcTag}${nameTag}…`;
+      if (bar) bar.hidden = false;
+      try {
+        const res = await fetch(prefill.refUrl, { credentials: "same-origin" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const mime = blob.type || "image/png";
+        const ext = mime.includes("jpeg") ? "jpg" : (mime.includes("webp") ? "webp" : "png");
+        const safeName = (prefill.name || "character").replace(/[^\w\u4e00-\u9fff-]+/g, "_").slice(0, 40) || "character";
+        const file = new File([blob], `${safeName}_ref.${ext}`, { type: mime });
+        prefillRefFile = file;
+        try {
+          if (typeof DataTransfer === "function" && $("vh-create-ref")) {
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            $("vh-create-ref").files = dt.files;
+          }
+        } catch { /* fallback uses prefillRefFile directly */ }
+        if (label) label.textContent = `Reference image${srcTag}${nameTag}`;
+        if ($("vh-create-mode-badge") && sourceMode === "generate") {
+          $("vh-create-mode-badge").textContent = "I2I Reference";
+        }
+      } catch {
+        clearPrefillRef();
+      }
+    }
+    syncCreatorButtons();
+  };
+
   const setSourceMode = (mode) => {
     sourceMode = mode === "import" ? "import" : "generate";
     $("vh-create-source-seg")?.querySelectorAll("button").forEach((b) => {
@@ -600,7 +701,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       if (sourceMode === "import") {
         $("vh-create-mode-badge").textContent = "Upload / Media";
       } else {
-        $("vh-create-mode-badge").textContent = $("vh-create-ref")?.files?.[0] ? "I2I Reference" : "T2I";
+        $("vh-create-mode-badge").textContent = activeRefFile() ? "I2I Reference" : "T2I";
       }
     }
     if (sourceMode === "import" && !mediaLoaded) {
@@ -613,7 +714,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     const style = $("vh-create-style")?.value || "anime";
     const customStyle = ($("vh-create-custom-style")?.value || "").trim();
     const customAspect = $("vh-create-custom-aspect")?.value || "2:3";
-    const hasRef = forceI2i !== null ? Boolean(forceI2i) : Boolean($("vh-create-ref")?.files?.[0]);
+    const hasRef = forceI2i !== null ? Boolean(forceI2i) : Boolean(activeRefFile());
     const res = await req("POST", "/avatars/create/prompt", {
       prompt,
       style,
@@ -656,10 +757,14 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         }
       }
       if (Array.isArray(cfg?.styles) && $("vh-create-style")) {
-        const curStyle = $("vh-create-style").value || "anime";
+        const curStyle = (pendingPrefillStyle && cfg.styles.some((s) => s.id === pendingPrefillStyle))
+          ? pendingPrefillStyle
+          : ($("vh-create-style").value || "anime");
+        pendingPrefillStyle = "";
         $("vh-create-style").replaceChildren(...cfg.styles.map((s) =>
           h("option", { value: s.id, selected: s.id === curStyle, text: s.label }),
         ));
+        renderStyleCards();
       }
       if (cfg?.default_pipeline && $("vh-create-pipeline")) {
         $("vh-create-pipeline").value = cfg.default_pipeline;
@@ -1393,7 +1498,14 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       if ($("vh-creator-modal")) $("vh-creator-modal").hidden = true;
     };
     $("btn-vh-open-creator")?.addEventListener("click", openModal);
-    if (createOnOpen) openModal();
+    if (createOnOpen) {
+      openModal();
+      if (resolvedPrefill) applyCreatePrefill(resolvedPrefill);
+    }
+    $("btn-vh-clear-prefill-ref")?.addEventListener("click", () => {
+      if ($("vh-create-ref")) $("vh-create-ref").value = "";
+      clearPrefillRef();
+    });
     $("btn-close-vh-creator")?.addEventListener("click", closeModal);
     $("vh-creator-modal")?.addEventListener("click", (e) => {
       if (e.target === $("vh-creator-modal")) closeModal();
@@ -1412,7 +1524,12 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       setSourceMode(btn.dataset.src);
     });
     $("vh-create-ref")?.addEventListener("change", (e) => {
-      if ($("vh-create-mode-badge")) $("vh-create-mode-badge").textContent = e.target.files?.[0] ? "I2I Reference" : "T2I";
+      const picked = e.target.files?.[0] || null;
+      if (picked) {
+        prefillRefFile = null;
+        if ($("vh-prefill-ref-bar")) $("vh-prefill-ref-bar").hidden = true;
+      }
+      if ($("vh-create-mode-badge")) $("vh-create-mode-badge").textContent = activeRefFile() ? "I2I Reference" : "T2I";
     });
     $("btn-vh-copy-prompt")?.addEventListener("click", safely(() => copyPrompt()));
     $("btn-vh-copy-prompt-import")?.addEventListener("click", safely(() => copyPrompt({ forceI2i: Boolean($("vh-create-copy-i2i")?.checked) })));
@@ -1452,7 +1569,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     $("btn-vh-create-base")?.addEventListener("click", safely(async () => {
       if (busy) return;
       const prompt = ($("vh-create-prompt")?.value || "").trim();
-      const refFile = $("vh-create-ref")?.files?.[0] || null;
+      const refFile = activeRefFile();
       if (!prompt && !refFile) {
         toast?.("Enter a character description or choose a reference image first.", true);
         return;

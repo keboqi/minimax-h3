@@ -39,6 +39,7 @@ import { initVirtualHostsManager } from "./virtual_hosts.js";
   const vhManager = initVirtualHostsManager({
     apiBase: API, toast, isGpu: gpu,
     createOnOpen: state.virtualHostsMode && params.get("create") === "1",
+    createParams: state.virtualHostsMode ? params : null,
   });
   const running = () => Boolean(state.run?.active);
   const sectionNames = () => (state.boot?.sections?.length ? state.boot.sections : DEFAULT_SECTIONS);

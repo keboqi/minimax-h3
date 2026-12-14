@@ -2,7 +2,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { initVirtualHostsManager, pollHostRun } from "../h3_ui/avatar/page/virtual_hosts.js";
+import { initVirtualHostsManager, pollHostRun, resolveCreatePrefill } from "../h3_ui/avatar/page/virtual_hosts.js";
 
 const browser = { window: {}, fetch: (...args) => fetch(...args) };
 vm.runInNewContext(readFileSync(new URL("../h3_ui/virtual_hosts/avatar.js", import.meta.url), "utf8"), browser);
@@ -204,4 +204,97 @@ test("returning from Studio refreshes the picker and shows custom hosts without 
   assert.equal(grid.children.length, 2); // None and the newly created host.
   grid.children[1].click();
   assert.deepEqual(selections, ["new"]);
+});
+
+test("Soundstage character prefill transfers name, looks description, and same-origin ref portrait directly to create form", async t => {
+  const original = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+    delete globalThis.document;
+    delete globalThis.window;
+  });
+
+  // 1) resolveCreatePrefill consumes localStorage handoff and rejects unsafe external ref URLs
+  const store = new Map();
+  const mockStorage = {
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, v),
+    removeItem: k => store.delete(k),
+  };
+  mockStorage.setItem("h3_vh_prefill_tok1", JSON.stringify({
+    name: "林小满",
+    prompt: "14-year-old girl, high black ponytail, navy sailor uniform",
+    refUrl: "/soundstage/api/projects/demo/still/lin_xiaoman.png",
+    style: "anime",
+    source: "Soundstage",
+  }));
+  const prefill = resolveCreatePrefill(new URLSearchParams("tab=virtual_hosts&create=1&prefill=tok1"), mockStorage);
+  assert.deepEqual(prefill, {
+    name: "林小满",
+    prompt: "14-year-old girl, high black ponytail, navy sailor uniform",
+    refUrl: "/soundstage/api/projects/demo/still/lin_xiaoman.png",
+    style: "anime",
+    source: "Soundstage",
+  });
+  assert.equal(store.has("h3_vh_prefill_tok1"), false);
+
+  const unsafe = resolveCreatePrefill(new URLSearchParams("name=A&ref_url=https://evil.example/a.png"));
+  assert.equal(unsafe.refUrl, "");
+
+  // 2) Opening Virtual Hosts manager with createPrefill auto-fills inputs and submits the fetched ref image
+  const makeEl = (extra = {}) => ({
+    value: "", hidden: false, textContent: "", files: [],
+    addEventListener(type, fn) { this[type] = fn; },
+    removeAttribute(attr) { delete this[attr]; },
+    ...extra,
+  });
+  const baseBtn = makeEl();
+  const clearBtn = makeEl();
+  const elements = {
+    "vh-creator-modal": makeEl({ hidden: true }),
+    "vh-create-name": makeEl(),
+    "vh-create-prompt": makeEl(),
+    "vh-create-ref": makeEl(),
+    "vh-create-mode-badge": makeEl(),
+    "vh-prefill-ref-bar": makeEl({ hidden: true }),
+    "vh-prefill-ref-img": makeEl(),
+    "vh-prefill-ref-label": makeEl(),
+    "btn-vh-clear-prefill-ref": clearBtn,
+    "btn-vh-create-base": baseBtn,
+  };
+  globalThis.document = { getElementById: id => elements[id], addEventListener() {} };
+  globalThis.window = { H3PodcastAvatar: { createCatalog } };
+
+  let sentForm = null;
+  globalThis.fetch = async (url, opts = {}) => {
+    if (url === prefill.refUrl) {
+      return { ok: true, blob: async () => new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" }) };
+    }
+    if (String(url).endsWith("/create/base")) {
+      sentForm = opts.body;
+      return { ok: true, json: async () => ({ run: { id: "r1" } }) };
+    }
+    if (String(url).endsWith("/vh-runs/r1")) {
+      return { ok: true, json: async () => ({ run: { active: false, result: { draft: { draft_id: "d1" } } } }) };
+    }
+    return { ok: true, json: async () => ({ avatars: [] }) };
+  };
+
+  await initVirtualHostsManager({ isGpu: () => true, createOnOpen: true, createPrefill: prefill }).show();
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(elements["vh-create-name"].value, "林小满");
+  assert.equal(elements["vh-create-prompt"].value, prefill.prompt);
+  assert.equal(elements["vh-prefill-ref-bar"].hidden, false);
+  assert.equal(elements["vh-create-mode-badge"].textContent, "I2I Reference");
+
+  await baseBtn.click();
+  assert.ok(sentForm instanceof FormData);
+  assert.equal(sentForm.get("prompt"), prefill.prompt);
+  assert.ok(sentForm.get("reference_image") instanceof File);
+  assert.match(sentForm.get("reference_image").name, /_ref\.png$/);
+
+  clearBtn.click();
+  assert.equal(elements["vh-prefill-ref-bar"].hidden, true);
+  assert.equal(elements["vh-create-mode-badge"].textContent, "T2I");
 });

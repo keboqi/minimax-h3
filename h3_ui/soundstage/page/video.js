@@ -519,6 +519,59 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     return [head, list];
   }
 
+  const PREFILL_PREFIX = "h3_vh_prefill_";
+
+  function inferAvatarStyle(preset, styleText) {
+    const raw = `${preset || ""} ${styleText || ""}`.toLowerCase();
+    if (!raw.trim()) return "";
+    if (/chibi|q-?version|nendoroid/.test(raw)) return "chibi";
+    if (/flat|vector|minimal|editorial/.test(raw)) return "flat";
+    if (/3d|figurine|pixar|vinyl|clay/.test(raw)) return "cartoon3d";
+    if (/watercolor|gouache|storybook|painterly|oil|ink wash/.test(raw)) return "painterly";
+    if (/cartoon|comic|cel[- ]?shad|western animation/.test(raw)) return "cartoon";
+    if (/anime|manga|ghibli|shinkai|cel/.test(raw)) return "anime";
+    return "";
+  }
+
+  function openCreateVirtualHost(item, liveAnchor) {
+    const video = state.project?.video || {};
+    const useRef = Boolean(video.continuity && item.portrait);
+    const name = String(item.speaker || item.key || "").trim();
+    const prompt = String(liveAnchor ?? item.anchor ?? "").trim();
+    const payload = {
+      name,
+      prompt,
+      refUrl: useRef ? String(item.portrait) : "",
+      style: inferAvatarStyle(video.preset, video.style),
+      source: "Soundstage",
+      createdAt: Date.now(),
+    };
+    let token = "";
+    try {
+      const now = Date.now();
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (!k || !k.startsWith(PREFILL_PREFIX)) continue;
+        try {
+          const old = JSON.parse(localStorage.getItem(k) || "{}");
+          if (!old.createdAt || now - old.createdAt > 10 * 60 * 1000) localStorage.removeItem(k);
+        } catch { localStorage.removeItem(k); }
+      }
+      token = `${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      localStorage.setItem(PREFILL_PREFIX + token, JSON.stringify(payload));
+    } catch { token = ""; }
+    const q = new URLSearchParams({tab: "virtual_hosts", create: "1"});
+    if (token) {
+      q.set("prefill", token);
+    } else {
+      if (name) q.set("name", name);
+      if (prompt) q.set("prompt", prompt.slice(0, 1200));
+      if (payload.refUrl) q.set("ref_url", payload.refUrl);
+      if (payload.style) q.set("style", payload.style);
+    }
+    window.open(`/avatar/?${q.toString()}`, "_blank", "noopener");
+  }
+
   function renderLooks() {
     const plan = state.project.video.plan;
     if (!plan.subjects.length) {
@@ -526,6 +579,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
         h("p", {class: "muted"}, plan.rows.length ? "The planner found nothing that recurs across shots." : "Plan shots first: the planner writes how each character, prop and place looks."));
     }
     const busy = videoRunning();
+    const keepConsistent = Boolean(state.project.video.continuity);
     return h("div", {class: "looks"}, KINDS.map(([kind, title]) => {
       const items = plan.subjects.filter((item) => item.kind === kind);
       if (!items.length) return null;
@@ -541,6 +595,17 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
           const art = kind === "characters"
             ? h("span", {class: "look-portrait"}, item.portrait ? h("img", {src: item.portrait, alt: `Portrait of ${item.key}`}) : h("span", {class: "shot-empty"}, "Drawn with its first shot"))
             : null;
+          const anchorInput = h("textarea", {rows: 3, value: item.anchor, disabled: busy,
+            onchange: (event) => editSubject({kind, key: item.key, anchor: event.target.value})});
+          const hasConsistentPortrait = kind === "characters" && keepConsistent && Boolean(item.portrait);
+          const createAvatarBtn = kind === "characters" ? h("button", {
+            type: "button",
+            class: "btn btn-small look-avatar-btn",
+            title: hasConsistentPortrait
+              ? "Open Virtual Host Creator pre-filled with this character's reference portrait and description"
+              : "Open Virtual Host Creator pre-filled with this character's looks description",
+            onclick: () => openCreateVirtualHost(item, anchorInput.value),
+          }, "Create avatar ↗") : null;
           return h("article", {
             class: `look-card${item.conflicts?.length ? " look-warn" : ""}${state.focusSubject === item.key ? " look-highlight" : ""}`,
             "data-subject": item.key,
@@ -550,11 +615,10 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
               h("div", {class: "look-head"},
                 h("strong", {style: kind === "characters" && item.speaker ? {color: toneColor(speakerTone(item.speaker))} : {}}, item.key),
                 h("span", {class: "muted small"}, `In ${plural(item.uses, "shot")}`),
-                item.portrait && item.portrait_current === false ? h("span", {class: "status status-changed"}, "Looks changed") : null),
+                item.portrait && item.portrait_current === false ? h("span", {class: "status status-changed"}, "Looks changed") : null,
+                createAvatarBtn),
               voice,
-              h("label", {class: "field"}, h("span", {class: "label"}, "Looks in every shot"),
-                h("textarea", {rows: 3, value: item.anchor, disabled: busy,
-                               onchange: (event) => editSubject({kind, key: item.key, anchor: event.target.value})}))));
+              h("label", {class: "field"}, h("span", {class: "label"}, "Looks in every shot"), anchorInput)));
         })));
     }));
   }
