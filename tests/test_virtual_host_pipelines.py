@@ -797,6 +797,59 @@ def test_speaking_mouths_erase_leftover_base_closed_mouth_line(tmp_path: Path):
     assert int(round_rgba[175 - my, 128 - mx, 1]) < 90
 
 
+def test_wide_mouth_preserves_full_lower_lip_matching_base_lip_color(tmp_path: Path):
+    base_im, pm_im, bald_im = _make_portrait_and_partmap()
+    base = np.array(base_im)
+    part = np.array(pm_im)
+    # Full glossy pink upper + lower lips (y=170..180, x=112..144) like painterly/semi-realistic portraits.
+    base[170:180, 112:144] = (212, 118, 112)
+    base[174:176, 112:144] = (145, 62, 66)
+    part[170:180, 112:144] = (128, 0, 0)
+
+    base_p = tmp_path / "base.png"
+    pm_p = tmp_path / "partmap.png"
+    bald_p = tmp_path / "bald.png"
+    lids_p = tmp_path / "lids.png"
+    wide_p = tmp_path / "wide.png"
+    Image.fromarray(base, mode="RGB").save(base_p)
+    Image.fromarray(part, mode="RGB").save(pm_p)
+    bald_im.save(bald_p)
+
+    lids = base.copy()
+    for ex0 in (94, 140):
+        lids[128:147, ex0:ex0 + 23] = (248, 214, 192)
+        lids[138:141, ex0:ex0 + 23] = (30, 22, 28)
+    lids[172:182, 116:140] = (165, 52, 64)
+    Image.fromarray(lids, mode="RGB").save(lids_p)
+
+    # Wide smile shows bright teeth along y=172..176 across x=110..146 while the full glossy lower lip
+    # (y=177..180) keeps the EXACT same pink color (212, 118, 112) as base — must NOT be erased to skin!
+    wide_m = base.copy()
+    wide_m[172:176, 110:146] = (246, 240, 238)  # bright teeth
+    wide_m[176:180, 112:144] = (212, 118, 112)  # unchanged glossy pink lower lip
+    Image.fromarray(wide_m, mode="RGB").save(wide_p)
+
+    raw, _ = slicer.slice_and_pack_bcpuppet(
+        name="Glossy Lips Host",
+        style="painterly",
+        base_path=base_p,
+        partmap_path=pm_p,
+        bald_path=bald_p,
+        lids_path=lids_p,
+        mouth_paths={"open": lids_p, "wide": wide_p},
+        synthesize_half_mouth=True,
+        pipeline="compact",
+    )
+    model = vh_store.validate_bcpuppet_bytes(raw)
+    mouth = next(layer for layer in model["layers"] if layer["id"] == "mouth")
+    mx, my = mouth["x"], mouth["y"]
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        wide_rgba = np.asarray(Image.open(io.BytesIO(zf.read("textures/mouth_wide.png"))).convert("RGBA"))
+    # Glossy pink lower lip center (x=128, y=178) must stay pink (~212, 118, 112), NOT skin (~248, 214, 192)!
+    px = wide_rgba[178 - my, 128 - mx]
+    assert int(px[1]) < 150 and int(px[2]) < 145
+
+
 def test_brow_rgb_expansion_captures_short_partmap_tips_without_face_stumps(tmp_path: Path):
     base_im, pm_im, bald_im = _make_portrait_and_partmap()
     base = np.array(base_im)

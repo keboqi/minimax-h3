@@ -619,7 +619,11 @@ def _synthesize_half_mouth(
     clean_bg = _inpaint_skin_region(base_rgb, erase_closed, face_skin_mask)
 
     scale_y = 0.58
-    anchor_y = float(y0)
+    cbox = _bbox_of(closed_mouth_mask, pad=0)
+    anchor_y = (
+        float(np.clip(cbox[1] + cbox[3] * 0.5, y0 + h * 0.20, y0 + h * 0.55))
+        if cbox else float(y0 + h * 0.35)
+    )
     yy = np.arange(y0, y1, dtype=np.float32)
     src_y = anchor_y + (yy - anchor_y) / scale_y
     in_bounds = (src_y >= y0) & (src_y <= y1 - 1)
@@ -1162,10 +1166,14 @@ def slice_and_pack_bcpuppet(
             sub_rgb = base_rgb[cy0 : cy0 + ch0, cx0 : cx0 + cw0].astype(np.float32)
             sub_luma = 0.299 * sub_rgb[..., 0] + 0.587 * sub_rgb[..., 1] + 0.114 * sub_rgb[..., 2]
             sub_dist = np.abs(sub_rgb - skin_med[None, None, :]).mean(axis=2)
-            stroke = ((skin_luma - sub_luma > 10.0) | (sub_dist > 14.0)) & closed_search[cy0 : cy0 + ch0, cx0 : cx0 + cw0]
+            stroke = ((skin_luma - sub_luma > 8.0) | (sub_dist > 12.0)) & closed_search[cy0 : cy0 + ch0, cx0 : cx0 + cw0]
             if np.any(stroke):
-                sub_seed = _dilate_mask(m_seed_m[cy0 : cy0 + ch0, cx0 : cx0 + cw0], size=7)
-                base_mouth_stroke[cy0 : cy0 + ch0, cx0 : cx0 + cw0] = _components_touching_seed(stroke, sub_seed, bridge_size=7)
+                # Bridge across the center skin gap of anime broken-line closed mouths ('-   -').
+                mouth_bridge = max(19, int(round(head_rx * 0.22)) | 1)
+                sub_seed = _dilate_mask(m_seed_m[cy0 : cy0 + ch0, cx0 : cx0 + cw0], size=mouth_bridge)
+                base_mouth_stroke[cy0 : cy0 + ch0, cx0 : cx0 + cw0] = _components_touching_seed(
+                    stroke, sub_seed, bridge_size=mouth_bridge
+                )
 
     m_union_m = m_seed_m | base_mouth_stroke
     motion: dict[str, int] = {}
@@ -1187,23 +1195,28 @@ def slice_and_pack_bcpuppet(
         raw_changed = (diff_base > max(16.0, noise + 12.0)) & mouth_gate
         # Keep only lip motion clustered around the mouth so stray cheek/chin jitter cannot bloat the crop.
         changed_mouth = _components_touching_seed(raw_changed, mouth_seed_zone, bridge_size=9)
-        # Erase unchanged horizontal corners of the base closed mouth ('─o─') sticking outside the new mouth shape.
-        # Fill interior holes of `changed_mouth` first so overlapping pixels inside a new dark mouth interior are never touched.
+        # Erase unchanged horizontal corners of the base closed mouth ('─o─') sticking strictly OUTSIDE the
+        # horizontal span [nx0, nx0 + nw) of a narrower new mouth shape (so full upper/lower lips on wide/open
+        # mouths whose lip color matches base_rgb are NEVER erased!).
         if np.any(base_mouth_stroke) and np.any(changed_mouth):
-            new_lip_guard = _dilate_mask(changed_mouth, size=3)
-            try:
-                from scipy import ndimage
+            nbox = _bbox_of(changed_mouth, pad=0)
+            if nbox:
+                nx0, _ny0, nw, _nh = nbox
+                outside_new_x = (xx < nx0) | (xx >= nx0 + nw)
+                new_lip_guard = _dilate_mask(changed_mouth, size=3)
+                try:
+                    from scipy import ndimage
 
-                new_lip_guard = ndimage.binary_fill_holes(new_lip_guard)
-            except Exception:
-                pass
-            leftover_raw = base_mouth_stroke & (diff_base <= max(20.0, noise + 14.0)) & (~new_lip_guard)
-            if np.any(leftover_raw):
-                erase_leftover = _dilate_mask(leftover_raw, size=5) & (~new_lip_guard) & mouth_gate
-                if np.any(erase_leftover):
-                    clean_skin = face_skin_m & face_core_m & (~base_mouth_stroke) & (~changed_mouth) & (~erase_leftover)
-                    m_rgb = _inpaint_skin_region(m_rgb, erase_leftover, clean_skin)
-                    loaded_mouths[vname] = m_rgb
+                    new_lip_guard = ndimage.binary_fill_holes(new_lip_guard)
+                except Exception:
+                    pass
+                leftover_raw = base_mouth_stroke & outside_new_x & (diff_base <= max(20.0, noise + 14.0)) & (~new_lip_guard)
+                if np.any(leftover_raw):
+                    erase_leftover = _dilate_mask(leftover_raw, size=5) & outside_new_x & (~new_lip_guard) & mouth_gate
+                    if np.any(erase_leftover):
+                        clean_skin = face_skin_m & face_core_m & (~base_mouth_stroke) & (~changed_mouth) & (~erase_leftover)
+                        m_rgb = _inpaint_skin_region(m_rgb, erase_leftover, clean_skin)
+                        loaded_mouths[vname] = m_rgb
         changed_by_viseme[vname] = changed_mouth
         motion[vname] = int(np.count_nonzero(changed_mouth))
         if np.count_nonzero(surroundings > 32) > face_pixels * 0.15:
