@@ -80,14 +80,20 @@ def apply_fields(data: dict, body: dict, fields: dict, ranges: dict | None = Non
 def timeline_payload(settings: dict) -> dict:
     """A snapshot's timed lines (with their aligned words), speakers and sounds, as the page draws them."""
     line_takes = []
-    entries, words, tones, sounds = timeline_data(settings, line_takes=line_takes)
+    line_cues = []
+    entries, words, tones, sounds = timeline_data(settings, line_takes=line_takes, line_cues=line_cues)
     lines = []
-    for (speaker, text, start, end), line_words, take in zip(entries, words, line_takes):
+    for (speaker, text, start, end), line_words, take, cues in zip(entries, words, line_takes, line_cues):
         pieces = word_pieces(text, line_words)
-        lines.append({"speaker": speaker, "take": take, "text": text, "start": start, "end": end,
-                      "words": None if pieces is None else {
-                          "lead": pieces[0], "items": [{"text": piece, "start": s, "end": e}
-                                                       for piece, s, e in pieces[1]]}})
+        item: dict[str, Any] = {
+            "speaker": speaker, "take": take, "text": text, "start": start, "end": end,
+            "words": None if pieces is None else {
+                "lead": pieces[0], "items": [{"text": piece, "start": s, "end": e}
+                                             for piece, s, e in pieces[1]]},
+        }
+        if cues:
+            item["cues"] = cues
+        lines.append(item)
     raw_sounds = [s for s in (settings.get("sounds") or ()) if isinstance(s, dict) and s.get("start") is not None]
     sound_items = []
     for index, (name, loop, start, end) in enumerate(sounds):

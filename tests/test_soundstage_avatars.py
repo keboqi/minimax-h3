@@ -176,6 +176,40 @@ class SoundstageAvatarsTests(unittest.TestCase):
         self.assertEqual(leo_m[12], 0.0)
         self.assertGreater(leo_m[45], 0.1)
 
+    def test_timeline_payload_preserves_bracket_cues_without_polluting_subtitles(self):
+        from h3_ui.soundstage.page_common import timeline_payload
+
+        settings = {
+            "duration": 6.0,
+            "chunks": [
+                {
+                    "name": "Elena",
+                    "start": 0.0,
+                    "end": 3.0,
+                    "lines": [
+                        {"text": "Wait, [turning on him, accusing] you <emphasis>knew</emphasis>?", "start": 0.0, "end": 1.8},
+                        {"text": "Plain line with no cues.", "start": 1.9, "end": 3.0},
+                    ],
+                },
+                {
+                    "name": "Marcus",
+                    "start": 3.1,
+                    "end": 5.5,
+                    "lines": [
+                        {"text": "We had no choice, [heavy with regret] Elena. [sighs]", "start": 3.1, "end": 5.5},
+                    ],
+                },
+            ],
+        }
+        tl = timeline_payload(settings)
+        self.assertEqual(len(tl["lines"]), 3)
+        self.assertNotIn("[", tl["lines"][0]["text"])
+        self.assertIn("knew", tl["lines"][0]["text"])
+        self.assertEqual(tl["lines"][0]["cues"], "[turning on him, accusing]")
+        self.assertNotIn("cues", tl["lines"][1])
+        self.assertEqual(tl["lines"][2]["text"], "We had no choice, Elena.")
+        self.assertEqual(tl["lines"][2]["cues"], "[heavy with regret] [sighs]")
+
 
 if __name__ == "__main__":
     unittest.main()

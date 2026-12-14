@@ -2,7 +2,7 @@ import {exportConfig} from "./export_settings.js";
 import {fetchMix} from "./mix_audio.js";
 import {Muxer, ArrayBufferTarget} from "./mp4-muxer.js";
 import {activeSpeech, stageLayers, stageTimeline, stageFrame, showStageStills, paintStage} from "./stage.js";
-import {dialogueRoster, computeStageCast, normalizeDialogueStyle, sampleSpeakerLip} from "./dialogue_stage.js";
+import {dialogueRoster, computeStageCast, normalizeDialogueStyle, sampleSpeakerLip, applyLineReaction} from "./dialogue_stage.js";
 import {createCaptionPass, createStillPass} from "./export_gpu.js";
 import {requireExportGPU} from "./effects_webgpu.js";
 import {needsStageEffects, clearEffectPreview, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
@@ -100,7 +100,7 @@ function createDialogueExportRenderer({video, tracks, puppets, width, height, fp
       const rig = new Avatar.HostRigState(seat, (entry.key.charCodeAt(0) || 1) * 0.73 + rigs.size * 1.41);
       const renderer = new Avatar.PuppetCanvasRenderer(canvas);
       renderer.setPuppet(puppet, {flipX: entry.slot === "right" ? !entry.flipX : Boolean(entry.flipX)});
-      rec = {rig, renderer, canvas};
+      rec = {rig, renderer, canvas, lastLineIdx: -1};
       rigs.set(entry.key, rec);
     }
     if (rec.canvas.width !== targetW || rec.canvas.height !== targetH) {
@@ -156,6 +156,11 @@ function createDialogueExportRenderer({video, tracks, puppets, width, height, fp
     }
     const rec = getRig(entry, sw, sh);
     if (!rec) return;
+    const spkLine = activeLines.find(({line}) => String(line.speaker || "").trim().toLowerCase() === entry.key);
+    if (spkLine && rec.lastLineIdx !== spkLine.index) {
+      rec.lastLineIdx = spkLine.index;
+      applyLineReaction(rec.rig, spkLine.line);
+    }
     const selfIn = entry.speaking ? sampleSpeakerLip(entry.key, time, activeLines, tracks) : {mouthOpen: 0, vowel: 0};
     const partnerIn = (!entry.speaking && activeLines.length > 0) ? {mouthOpen: 0.45, vowel: 0} : {mouthOpen: 0, vowel: 0};
     rec.rig.mirrored = rec.renderer.flipX;

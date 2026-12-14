@@ -14,14 +14,54 @@ export function normalizeDialogueStyle(style) {
   return DIALOGUE_STYLES.includes(key) ? key : "classic";
 }
 
-function detectCueReaction(text) {
-  const s = String(text || "");
-  if (/\[(?:laughs?|chuckles?|giggles?|smiles?|happily|warmly|cheerfully)\]/i.test(s)) return "smile";
-  if (/\[(?:angry|angrily|shouts?|yells?|furious|growls?)\]/i.test(s)) return "angry";
-  if (/\[(?:sad|sadly|sighs?|cries?|weeps?|softly|sorrowfully)\]/i.test(s)) return "sad";
-  if (/\[(?:surprised|gasps?|shocked|startled|amazed)\]/i.test(s) || /[!！]{2,}/.test(s)) return "surprised";
-  if (/\[(?:shy|shyly|blushes?|embarrassed)\]/i.test(s)) return "shy";
-  return "";
+export function detectCueReaction(text, cues = "") {
+  const shared = globalThis.H3PodcastAvatar?.detectTextReaction;
+  if (typeof shared === "function") {
+    return shared(text, { cues, allowSingleBang: true });
+  }
+  const combined = `${cues || ""} ${text || ""}`;
+  const question = /[?？]/.test(String(text || ""));
+  if (/surpris|gasp|shock|startl|amaz|stun|disbelie|panic|震惊|惊讶|天哪|[!！]{2,}/i.test(combined)) {
+    return { expr: "surprised", laugh: false, question, nod: 6 };
+  }
+  if (/angr|furi|shout|yell|growl|accus|生气|愤怒|气死|可恶/i.test(combined)) {
+    return { expr: "angry", laugh: false, question, nod: -2 };
+  }
+  if (/\bshy|blush|embarrass|bashful|害羞|脸红|不好意思/i.test(combined)) {
+    return { expr: "shy", laugh: false, question, nod: -2 };
+  }
+  if (/\bsad|sigh|regret|sorrow|crie|cry|weep|vulnerab|难过|伤心|遗憾|舍不得/i.test(combined)) {
+    return { expr: "sad", laugh: false, question, nod: -3 };
+  }
+  if (/laugh|chuckl|giggl|smil|happ|warm|cheer|fond|tender|reliev|哈哈|笑|开心/i.test(combined)) {
+    return { expr: "smile", laugh: /laugh|chuckl|giggl|哈哈/i.test(combined), question, nod: -4 };
+  }
+  if (/[!！]/.test(String(text || ""))) {
+    return { expr: "surprised", laugh: false, question, nod: 5 };
+  }
+  return question ? { expr: "", laugh: false, question: true, nod: 0 } : null;
+}
+
+export function applyLineReaction(rig, line) {
+  if (!rig || !line) return null;
+  const reaction = detectCueReaction(line.text, line.cues || "");
+  if (!reaction) return null;
+  const lineDur = Number.isFinite(line.end) && Number.isFinite(line.start) ? (line.end - line.start) : 1.8;
+  const dur = Math.max(1.3, Math.min(3.2, lineDur * 0.85 || 1.8));
+  if (reaction.question) {
+    const inward = rig.mirrored ? rig.seat : -rig.seat;
+    rig.tiltImpulse = inward * 8;
+    rig.questionLift = 1;
+  }
+  if (reaction.expr) {
+    rig.triggerReaction(reaction.expr, dur, reaction.nod || 0);
+    if (reaction.laugh) rig.laughTime = Math.max(rig.laughTime || 0, 0.85);
+    if (reaction.expr === "shy") {
+      const inward = rig.mirrored ? rig.seat : -rig.seat;
+      rig.tiltImpulse = inward * 5.5;
+    }
+  }
+  return reaction;
 }
 
 /** Build a case-insensitive lookup map from speaker name -> speaker avatar config. */
@@ -355,12 +395,11 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
       rec.slotEl.classList.toggle("is-speaking", entry.speaking);
       rec.slotEl.classList.toggle("is-dimmed", !entry.highlighted);
 
-      // Trigger expression reaction on new line start
+      // Trigger expression & performance cue reaction on new line start
       const spkLine = activeLines.find(({ line }) => String(line.speaker || "").trim().toLowerCase() === entry.key);
       if (spkLine && rec.lastLineIdx !== spkLine.index) {
         rec.lastLineIdx = spkLine.index;
-        const expr = detectCueReaction(spkLine.line.text);
-        if (expr) rec.rig.triggerReaction(expr, 1.8, expr === "surprised" ? 3 : -4);
+        applyLineReaction(rec.rig, spkLine.line);
       }
 
       const selfIn = (nowPlaying && entry.speaking)

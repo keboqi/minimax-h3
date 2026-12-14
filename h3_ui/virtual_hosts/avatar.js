@@ -19,6 +19,71 @@ window.H3PodcastAvatar = (() => {
     );
   }
 
+  // Detect facial expression & performance cues from stage brackets ([quietly amazed], [sighs],
+  // [heavy with regret], [blushes], [turning on him, accusing]) and spoken dialogue (EN / ZH / JA).
+  const _BRACKET_CUE_RE = /\[([^\]]+)\]|\(([^)]{1,48})\)/g;
+  const _CUE_SURPRISED_RE = /surpris|gasp|shock|startl|amaz|stun|disbelie|panic|astonish|wide[- ]?eyed|震惊|惊讶|吃惊|惊呼|倒吸/i;
+  const _CUE_ANGRY_RE = /angr|furi|shout|yell|growl|snarl|accus|glar|scowl|rage|fierc|snap|irritat|annoy|stern|forceful|生气|愤怒|大喊|气愤|质问/i;
+  const _CUE_SAD_RE = /\bsad(?:ly)?\b|sigh|regret|sorrow|crie|cry|weep|sob|tear|vulnerab|grief|mourn|melanchol|heartbr|apolog|heavy|exhale|难过|伤心|叹气|委屈|遗憾|失落|抱歉/i;
+  const _CUE_SHY_RE = /\bshy(?:ly)?\b|blush|embarrass|bashful|fluster|sheepish|timid|flirt|coy|hesitant|害羞|脸红|不好意思|羞涩|腼腆/i;
+  const _CUE_SMILE_RE = /laugh|chuckl|giggl|smil|happ|warm|cheer|fond|tender|reliev|grin|amuse|delight|playful|joy|笑|开心|高兴|温柔|欣慰|愉快/i;
+  const _LAUGH_TEXT_RE = /\b(?:haha+|hehe+|hahaha+|lol|lmao)\b|哈哈|呵呵|嘿嘿|嘻嘻|あは|ふふ/i;
+  const _SURPRISED_TEXT_RE = /[!！]{2,}|\b(?:what!|whoa|woah|no way!|wait what|oh my god)\b|天哪|不会吧|什么[！!]|居然|竟然|えっ[！!]/i;
+  const _SHY_TEXT_RE = /\b(?:blush(?:ing|es)?|embarrass(?:ed|ing)|i'?m shy|aww stop|flattered)\b|不好意思|害羞|脸红|哪有啦|えへへ|恥ずかし/i;
+  const _ANGRY_TEXT_RE = /\b(?:ridiculous!|outrageous|furious|unbelievable!|stop it!|shut up|how dare)\b|气死|可恶|太过分|岂有此理|胡说|别闹了/i;
+  const _SAD_TEXT_RE = /\b(?:so sorry|heartbreaking|tragic|unfortunately|i miss (?:him|her|them|you)|i regret)\b|好难过|太伤心|好遗憾|太可惜|对不起|真可惜|舍不得/i;
+
+  function _matchCueExpression(cueBody) {
+    if (!cueBody) return "";
+    if (_CUE_SURPRISED_RE.test(cueBody)) return "surprised";
+    if (_CUE_ANGRY_RE.test(cueBody)) return "angry";
+    if (_CUE_SHY_RE.test(cueBody)) return "shy";
+    if (_CUE_SAD_RE.test(cueBody)) return "sad";
+    if (_CUE_SMILE_RE.test(cueBody)) return "smile";
+    return "";
+  }
+
+  function detectTextReaction(text, { cues = "", allowSingleBang = false } = {}) {
+    const raw = String(text || "");
+    const cueStr = String(cues || "");
+    const question = /[?？]/.test(raw);
+
+    // 1. Check explicit performance/stage cues first (e.g. Soundstage `[heavy with regret]` or `[laughs]`)
+    let bracketBodies = cueStr ? cueStr.replace(/[\[\]()]/g, " ") : "";
+    let m;
+    _BRACKET_CUE_RE.lastIndex = 0;
+    while ((m = _BRACKET_CUE_RE.exec(raw)) !== null) {
+      bracketBodies += " " + (m[1] || m[2] || "");
+    }
+    const bracketExpr = _matchCueExpression(bracketBodies.trim());
+    if (bracketExpr) {
+      const laugh = bracketExpr === "smile" && /laugh|chuckl|giggl|哈哈|笑/i.test(bracketBodies);
+      const nod = bracketExpr === "surprised" ? 6 : bracketExpr === "sad" ? -3 : bracketExpr === "angry" ? -2 : -4;
+      return { expr: bracketExpr, laugh, question, nod, explicit: true };
+    }
+
+    // 2. Spoken text emotional & punctuation cues
+    if (_LAUGH_TEXT_RE.test(raw)) {
+      return { expr: "smile", laugh: true, question, nod: -4, explicit: false };
+    }
+    if (_SHY_TEXT_RE.test(raw)) {
+      return { expr: "shy", laugh: false, question, nod: -2, explicit: false };
+    }
+    if (_ANGRY_TEXT_RE.test(raw)) {
+      return { expr: "angry", laugh: false, question, nod: -2, explicit: false };
+    }
+    if (_SAD_TEXT_RE.test(raw)) {
+      return { expr: "sad", laugh: false, question, nod: -3, explicit: false };
+    }
+    if (_SURPRISED_TEXT_RE.test(raw) || (allowSingleBang && /[!！]/.test(raw))) {
+      return { expr: "surprised", laugh: false, question, nod: 7, explicit: false };
+    }
+    if (question) {
+      return { expr: "", laugh: false, question: true, nod: 0, explicit: false };
+    }
+    return null;
+  }
+
   function createCatalog(apiBase, onCatalogChange = () => {}) {
     let catalog = [];
     let byId = null;
@@ -444,6 +509,8 @@ window.H3PodcastAvatar = (() => {
       this.prevMouth = 0;
       this.speechEnergy = 0;
       this.lastText = "";
+      this.recentText = "";
+      this.cueCooldown = 0;
       this.silenceDur = 2.0;
       this.nodImpulse = 0;
       this.tiltImpulse = 0;
@@ -560,23 +627,42 @@ window.H3PodcastAvatar = (() => {
         this.partnerTurn = 0;
       }
 
+      this.cueCooldown = Math.max(0, this.cueCooldown - dt);
       const text = selfInput.textDelta || "";
-      if (/[?？]/.test(text)) {
-        this.tiltImpulse = inward * 10;
-        this.questionLift = 1;
-      }
-      const laugh = text && (/\b(?:haha|hehe|lol)\b|\[laughs?\]/i.test(text) || /哈哈|あは|ふふ/.test(this.lastText + text));
-      if (text) this.lastText = text.slice(-1);
-      if (this.silenceDur > 0.6) this.lastText = "";
-      if (laugh && !this.laughTime) {
-        this.triggerReaction("smile", 1.6, -4);
-        this.laughTime = 0.85;
-      } else if (/[!！]/.test(text) && talking) {
-        this.triggerReaction("surprised", 0.85, 7);
+      if (text) {
+        this.recentText = (this.recentText + text).slice(-36);
+        this.lastText = text.slice(-1);
+        const cue = detectTextReaction(this.recentText, { allowSingleBang: talking && /[!！]/.test(text) });
+        if (cue?.question && /[?？]/.test(text)) {
+          this.tiltImpulse = inward * 10;
+          this.questionLift = 1;
+        }
+        if (cue?.expr) {
+          if (cue.laugh && !this.laughTime) {
+            this.triggerReaction("smile", 1.6, -4);
+            this.laughTime = 0.85;
+            this.recentText = "";
+          } else if (cue.expr === "surprised" && /[!！]/.test(text) && talking) {
+            this.triggerReaction("surprised", 0.85, 7);
+            this.recentText = "";
+          } else if (cue.explicit || this.cueCooldown <= 0) {
+            const dur = cue.explicit ? 1.8 : 1.5;
+            this.triggerReaction(cue.expr, dur, cue.nod || 0);
+            if (cue.expr === "shy") this.tiltImpulse = inward * 5.5;
+            this.cueCooldown = cue.explicit ? 0.35 : 1.2;
+            this.recentText = "";
+          }
+        }
+      } else if (this.silenceDur > 0.6) {
+        this.lastText = "";
+        this.recentText = "";
       }
       this.laughTime = Math.max(0, this.laughTime - dt);
       const chuckle = Math.sin(this.laughTime * 21) * Math.sin(Math.PI * this.laughTime / 0.85);
-      const posture = this.exprTarget === "surprised" ? -1 : talking ? 1 : listening ? 0.55 : 0;
+      const posture = this.exprTarget === "surprised" ? -1
+        : this.exprTarget === "shy" ? -0.35
+        : this.exprTarget === "angry" ? 0.9
+        : talking ? 1 : listening ? 0.55 : 0;
       this.lean = lerp(this.lean, posture, 1 - Math.exp(-dt * 3.5));
 
       // Decay impulses
@@ -2492,5 +2578,6 @@ void main() {
     evalBezier1D,
     evalCubicWarpDeltaInto,
     isMeshPuppet,
+    detectTextReaction,
   };
 })();

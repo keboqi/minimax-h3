@@ -431,6 +431,30 @@ test("procedural expressions drive cheek blush, brow angle and multi-stage hair 
   assert.ok(rig.params.mouthFunnel > 0.4);
 });
 
+test("detectTextReaction and HostRigState auto-drive all 5 emotions from stage cues and dialogue", () => {
+  const { api } = setup(() => model("face.png"));
+  assert.equal(api.detectTextReaction("Look at the voltmeter", { cues: "[quietly amazed]" }).expr, "surprised");
+  assert.equal(api.detectTextReaction("You knew?", { cues: "[turning on him, accusing]" }).expr, "angry");
+  assert.equal(api.detectTextReaction("You knew?", { cues: "[turning on him, accusing]" }).question, true);
+  assert.equal(api.detectTextReaction("We had no choice.", { cues: "[heavy with regret] [sighs]" }).expr, "sad");
+  assert.equal(api.detectTextReaction("这回走得正好。", { cues: "[softly, smiling to him]" }).expr, "smile");
+  assert.equal(api.detectTextReaction("真不好意思啦").expr, "shy");
+
+  // Streaming text chunks into HostRigState drives shy, angry, and sad automatically during speech
+  const rig = new api.HostRigState(-1, 1.5);
+  rig.step(1 / 30, 0.0, { mouthOpen: 0.5, textDelta: "真不好" }, {});
+  rig.step(1 / 30, 0.04, { mouthOpen: 0.5, textDelta: "意思" }, {});
+  assert.equal(rig.exprTarget, "shy");
+  for (let i = 2; i < 16; i++) rig.step(1 / 30, i / 30, { mouthOpen: 0.4 }, {});
+  assert.ok(rig.params.cheekBlush > 0.4);
+  assert.ok(rig.params.cheekPuff > 0.15);
+
+  rig.step(1 / 30, 1.6, { mouthOpen: 0.6, textDelta: "[furious] Stop!" }, {});
+  assert.equal(rig.exprTarget, "angry");
+  rig.step(1 / 30, 2.2, { mouthOpen: 0.3, textDelta: "[sighs] I'm so sorry." }, {});
+  assert.equal(rig.exprTarget, "sad");
+});
+
 test("Next-Gen WebGL2 mesh puppet uses hardware stencil + bangs shadow and falls back cleanly on Canvas2D", async () => {
   const meshModel = {
     format: "baocut-puppet",

@@ -492,3 +492,81 @@ def test_base_portrait_prompt_enforces_straight_level_front_view():
         assert "horizontally level" in text
     assert "remove any head tilt" in i2i.lower()
 
+
+def test_compact_full_defaults_and_nano_banana_3_partmap(tmp_path: Path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from h3_ui.virtual_hosts import routes
+
+    store = vh_store.PodcastAvatarStore(tmp_path / "hosts")
+    app = FastAPI()
+    routes.install_avatar_routes(
+        app,
+        api="/avatar/api",
+        avatar_store=lambda: store,
+        services=type("S", (), {"runtime": lambda self: None})(),
+    )
+    cfg = TestClient(app).get("/avatar/api/avatars/create/config").json()
+    assert cfg["default_pipeline"] == "compact"
+    assert cfg["default_expression_preset"] == "full"
+
+    # Verify compact+full always routes partmap to Nano Banana 3 while routing other layers to edit_model
+    base, pm, bald = _make_portrait_and_partmap()
+    base_src = tmp_path / "base.png"
+    base.save(base_src, "PNG")
+    draft = creator.import_base_avatar_image(avatar_root=store.root, image_path=base_src, style="anime")
+
+    routed: list[tuple[str, str]] = []
+
+    def fake_run_layer_edit(*, prompt: str, edit_model: str, width: int, height: int, **_kw) -> Path:
+        out = tmp_path / f"layer_{len(routed)}.png"
+        if "colour-coded segmentation map" in prompt:
+            routed.append(("partmap", edit_model))
+            pm.resize((width, height), Image.Resampling.NEAREST).save(out, "PNG")
+        elif "remove ALL head hair" in prompt:
+            routed.append(("bald", edit_model))
+            bald.resize((width, height), Image.Resampling.LANCZOS).save(out, "PNG")
+        elif "both eyes fully closed" in prompt:
+            routed.append(("mux_lids_open", edit_model))
+            im = base.copy()
+            d = ImageDraw.Draw(im)
+            for ex0 in (94, 140):
+                d.ellipse([ex0, 128, ex0 + 22, 146], fill=(248, 214, 192))
+                d.line([(ex0 + 2, 138), (ex0 + 20, 138)], fill=(30, 20, 34), width=3)
+            d.ellipse([116, 170, 140, 184], fill=(168, 52, 68))
+            im.resize((width, height), Image.Resampling.LANCZOS).save(out, "PNG")
+        elif "warm gentle smile" in prompt:
+            routed.append(("mux_smile_wide", edit_model))
+            im = base.copy()
+            d = ImageDraw.Draw(im)
+            d.ellipse([110, 171, 146, 179], fill=(182, 66, 78))
+            d.rectangle([92, 113, 118, 118], fill=(50, 34, 62))
+            im.resize((width, height), Image.Resampling.LANCZOS).save(out, "PNG")
+        else:
+            routed.append(("mux_surprised_round", edit_model))
+            im = base.copy()
+            d = ImageDraw.Draw(im)
+            d.ellipse([121, 170, 135, 183], fill=(154, 48, 64))
+            d.rectangle([92, 111, 118, 116], fill=(50, 34, 62))
+            im.resize((width, height), Image.Resampling.LANCZOS).save(out, "PNG")
+        return out
+
+    monkeypatch.setattr(creator, "_run_layer_edit", fake_run_layer_edit)
+    entry = creator.build_puppet_from_draft(
+        avatar_store=store,
+        draft_id=draft["draft_id"],
+        name="Default Compact Host",
+        expression_preset="full",
+        edit_model="gpt_image",
+        pipeline="compact",
+        services=None,
+        runtime=None,
+    )
+    by_key = dict(routed)
+    assert len(routed) == 5
+    assert by_key["partmap"] == creator.DEFAULT_PARTMAP_MODEL == "nano_banana"
+    for key in ("bald", "mux_lids_open", "mux_smile_wide", "mux_surprised_round"):
+        assert by_key[key] == "gpt_image"
+    model = store.read_model_json(entry["id"])
+    assert {e["id"] for e in model["expressions"]} == {"smile", "surprised", "shy", "angry", "sad"}
+

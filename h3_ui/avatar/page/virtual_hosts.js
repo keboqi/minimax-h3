@@ -380,7 +380,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     const sel = $("vh-create-expr");
     const wrap = $("vh-expr-cards");
     if (!sel || !wrap) return;
-    const cur = sel.value || "standard";
+    const cur = sel.value || "full";
     const pipe = $("vh-create-pipeline")?.value || "compact";
     const subLabels = pipe === "compact"
       ? { none: "5 mux edits", standard: "5 mux + 3 proc", full: "5 mux · All 5 expr" }
@@ -661,6 +661,14 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
           h("option", { value: s.id, selected: s.id === curStyle, text: s.label }),
         ));
       }
+      if (cfg?.default_pipeline && $("vh-create-pipeline")) {
+        $("vh-create-pipeline").value = cfg.default_pipeline;
+      }
+      if (cfg?.default_expression_preset && $("vh-create-expr")) {
+        $("vh-create-expr").value = cfg.default_expression_preset;
+      }
+      syncPipelineCards();
+      syncExprCards();
       syncCreatorButtons();
       if (layersData) {
         syncLayersUi();
@@ -1485,7 +1493,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       }
       const name = ($("vh-create-name")?.value || "AI Host").trim();
       const pipeline = $("vh-create-pipeline")?.value || "compact";
-      const expr = $("vh-create-expr")?.value || "standard";
+      const expr = $("vh-create-expr")?.value || "full";
       const editModel = pipeline === "nextgen" ? "nano_banana" : ($("vh-create-edit-model")?.value || "ideogram46");
       busy = "build";
       syncCreatorButtons(pipeline === "nextgen" ? "Starting Next-Gen NB3 multi-layer split…" : "Starting layer edits…");

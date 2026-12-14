@@ -14,6 +14,7 @@ from h3_app.soundstage.results import CHARACTER_POSITIONS, NARRATOR_NAMES
 from h3_ui.subtitle_words import word_spans_html
 
 _CUE = re.compile(r"<\|[^|]*\|>|<[^>]*>|\[[^\]]*\]|\{[^{}\n]*\}")
+_BRACKET_CUE = re.compile(r"\[[^\]]+\]")
 # The script box's name colors: the narrator has its own, characters take eight in turn.
 _NAME_TONES = 8
 
@@ -283,7 +284,7 @@ def preview_source_lines(script: str, script_mode: str) -> tuple[list[int], list
     return speech, [] if basic else sounds
 
 
-def timeline_data(settings: dict, *, line_takes=None):
+def timeline_data(settings: dict, *, line_takes=None, line_cues=None):
     """A result's timed lines, their aligned words, each speaker's (tone, pan) and its timed sounds.
 
     Lines are (speaker, text, start, end) with cues left out; sounds are (name, loop, start, end).
@@ -301,7 +302,8 @@ def timeline_data(settings: dict, *, line_takes=None):
             pans.setdefault(speaker, chunk["pan"])
         # A take can hold several script lines; results from before line timings show it whole.
         for line in chunk.get("lines") or [chunk]:
-            text = clean_line(line.get("text", ""))
+            raw_text = line.get("text", "")
+            text = clean_line(raw_text)
             if not text or line.get("start") is None:
                 continue
             start = float(line["start"])
@@ -309,11 +311,18 @@ def timeline_data(settings: dict, *, line_takes=None):
             words.append(line.get("words"))
             if line_takes is not None:
                 line_takes.append(take_index if chunk.get("take") else None)
+            if line_cues is not None:
+                line_cues.append(extract_line_cues(raw_text))
     tones = _stage_tones((speaker for speaker, *_ in entries), pans)
     sounds = [(str(sound.get("name") or "Sound"), bool(sound.get("loop")), float(sound["start"]),
                float(sound.get("end", sound["start"])))
               for sound in settings.get("sounds") or [] if sound.get("start") is not None]
     return entries, words, tones, sounds
+
+
+def extract_line_cues(text) -> str:
+    """Return bracketed performance cues (e.g. ``[heavy with regret] [sighs]``) from a raw script line."""
+    return " ".join(m.group(0).strip() for m in _BRACKET_CUE.finditer(str(text or "")))
 
 
 def clean_line(text) -> str:

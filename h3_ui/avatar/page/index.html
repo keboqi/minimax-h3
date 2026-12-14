@@ -629,21 +629,21 @@
               <div class="vh-expr-cards" id="vh-expr-cards" role="radiogroup" aria-label="Auto-edit layers">
                 <button type="button" class="vh-choice-card" data-expr="none" aria-checked="false" role="radio">
                   <strong>Fast</strong>
-                  <span>Core edits only</span>
+                  <span>5 mux edits</span>
                 </button>
-                <button type="button" class="vh-choice-card is-selected" data-expr="standard" aria-checked="true" role="radio">
+                <button type="button" class="vh-choice-card" data-expr="standard" aria-checked="false" role="radio">
                   <strong>Standard</strong>
-                  <span>+ Smile &amp; Surp</span>
+                  <span>5 mux + 3 proc</span>
                 </button>
-                <button type="button" class="vh-choice-card" data-expr="full" aria-checked="false" role="radio">
+                <button type="button" class="vh-choice-card is-selected" data-expr="full" aria-checked="true" role="radio">
                   <strong>Full</strong>
-                  <span>All 5 expressions</span>
+                  <span>5 mux · All 5 expr</span>
                 </button>
               </div>
               <select id="vh-create-expr" class="field tight" aria-label="Auto-edit layers" hidden>
-                <option value="standard" selected>Standard · + Smile &amp; Surprised</option>
+                <option value="full" selected>Full · All 5 expressions</option>
+                <option value="standard">Standard · + Smile &amp; Surprised</option>
                 <option value="none">Fast · Core mouth/blink only</option>
-                <option value="full">Full · All 5 expressions</option>
               </select>
             </div>
 
