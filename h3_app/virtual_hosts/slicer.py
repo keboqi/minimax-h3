@@ -811,7 +811,30 @@ def slice_and_pack_bcpuppet(
     face_rgb = base_rgb.copy()
     moving_brows = np.zeros_like(brows_m)
     moving_brows_cut = np.zeros_like(brows_m)
+    # Derive the left/right face midline from the true midpoint between both eyes (not `head_cx`,
+    # which includes ears and shifts sideways whenever one ear is hidden behind hair or the head turns slightly,
+    # otherwise slicing the inner tip of one eyebrow off onto face.png!).
     brow_split = int(round(head_cx))
+    try:
+        from scipy import ndimage
+
+        eye_blobs = (sclera_m | iris_m) & face_core_m
+        if np.any(eye_blobs):
+            labeled_e, n_e = ndimage.label(_dilate_mask(eye_blobs, size=5))
+            if n_e >= 2:
+                sizes_e = np.bincount(labeled_e.ravel())
+                sizes_e[0] = 0
+                top2 = np.argsort(sizes_e)[-2:]
+                if sizes_e[top2[0]] >= max(16, int(sizes_e[top2[1]] * 0.18)):
+                    b0 = _bbox_of((labeled_e == top2[0]) & eye_blobs, pad=0)
+                    b1 = _bbox_of((labeled_e == top2[1]) & eye_blobs, pad=0)
+                    if b0 and b1:
+                        c0 = b0[0] + b0[2] * 0.5
+                        c1 = b1[0] + b1[2] * 0.5
+                        if abs(c1 - c0) >= hw * 0.12:
+                            brow_split = int(round((c0 + c1) * 0.5))
+    except Exception:
+        pass
     for half in (xx < brow_split, xx >= brow_split):
         # Anchor on sclera+iris (ignoring stray black lash/hair outline specks inside face_core_m).
         eye_seed = _largest_component((sclera_m | iris_m) & face_core_m & half)
@@ -941,7 +964,7 @@ def slice_and_pack_bcpuppet(
     lids_changed_all = (lids_diff > 16.0) & upper_face_gate
     eye_areas: list[int] = []
 
-    for side, side_mask in (("L", xx < head_cx), ("R", xx >= head_cx)):
+    for side, side_mask in (("L", xx < brow_split), ("R", xx >= brow_split)):
         ir_seed = _largest_component(iris_m & side_mask & face_core_m)
         diff_eye_m = _largest_component(lids_changed_all & side_mask)
         # Build a tight anatomical search window around this eye's iris (or blink diff)

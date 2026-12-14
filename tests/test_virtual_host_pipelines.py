@@ -855,3 +855,57 @@ def test_brow_rgb_expansion_captures_short_partmap_tips_without_face_stumps(tmp_
         assert int(brow_rgba[ly, lx, 3]) >= 240, f"missing brow tip at x={gx}!"
         assert int(face_rgba[120 - face["y"], gx - face["x"], 0]) > 210, f"floating brow stump left on face.png at x={gx}!"
 
+
+def test_asymmetric_ear_does_not_slice_inner_brow_tip_at_head_cx(tmp_path: Path):
+    base_im, pm_im, bald_im = _make_portrait_and_partmap()
+    base = np.array(base_im)
+    part = np.array(pm_im)
+    # Add a wide visible left ear (x=54..84) with no right ear, shifting `head_cx` far left (~115)
+    # right across the inner tip of the left eyebrow (x=92..120)!
+    part[126:162, 54:85] = (255, 128, 192)
+    base[126:162, 54:85] = (244, 206, 184)
+    part[118:123, 92:121] = (128, 0, 255)
+    base[118:123, 92:121] = (68, 42, 36)
+
+    base_p = tmp_path / "base.png"
+    pm_p = tmp_path / "partmap.png"
+    bald_p = tmp_path / "bald.png"
+    lids_p = tmp_path / "lids.png"
+    open_p = tmp_path / "open.png"
+    Image.fromarray(base, mode="RGB").save(base_p)
+    Image.fromarray(part, mode="RGB").save(pm_p)
+    bald_im.save(bald_p)
+
+    lids = base.copy()
+    for ex0 in (94, 140):
+        lids[128:147, ex0:ex0 + 23] = (248, 214, 192)
+        lids[138:141, ex0:ex0 + 23] = (30, 22, 28)
+    Image.fromarray(lids, mode="RGB").save(lids_p)
+
+    open_m = base.copy()
+    open_m[170:183, 117:139] = (175, 58, 72)
+    Image.fromarray(open_m, mode="RGB").save(open_p)
+
+    raw, _ = slicer.slice_and_pack_bcpuppet(
+        name="Asymmetric Ear Host",
+        style="chibi",
+        base_path=base_p,
+        partmap_path=pm_p,
+        bald_path=bald_p,
+        lids_path=lids_p,
+        mouth_paths={"open": open_p},
+        pipeline="classic",
+    )
+    model = vh_store.validate_bcpuppet_bytes(raw)
+    layers = {layer["id"]: layer for layer in model["layers"]}
+    brows = layers["brows"]
+    face = layers["face"]
+    # split_x must sit at the true eye midpoint (~128), NOT shifted left onto the inner brow tip (~115)!
+    assert 124 <= brows["split_x"] <= 132
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        brow_rgba = np.asarray(Image.open(io.BytesIO(zf.read(brows["texture"]))).convert("RGBA"))
+        face_rgba = np.asarray(Image.open(io.BytesIO(zf.read(face["texture"]))).convert("RGBA"))
+    # Inner tip of left eyebrow (x=119) must be fully in brows.png and cleanly erased on face.png!
+    assert int(brow_rgba[120 - brows["y"], 119 - brows["x"], 3]) >= 240
+    assert int(face_rgba[120 - face["y"], 119 - face["x"], 0]) > 210
+
