@@ -407,9 +407,8 @@ Secret by default (matching `modal_h3.py`; override with `H3_MODAL_HF_SECRET`
 or set `H3_MODAL_HF_SECRET=""` to omit it), and `H3_MODAL_WORKSHOP_APP_NAME`,
 `H3_MODAL_WORKSHOP_LABEL`, and `H3_MODAL_VOLUME` override the defaults.
 
-Deployment exposes four independent URLs: `workshop` for the CPU-only
-**Prism Workshop**, and three GPU endpoints that serve Prism Studio (`h3`,
-`h3-video`, and `h3-soundstage`; see **Preloaded endpoints** below). Open the **workshop** URL
+Deployment exposes two independent URLs: `workshop` for the CPU-only
+**Prism Workshop**, and `h3` for the GPU **Prism Studio** endpoint. Open the **workshop** URL
 printed by Modal first. Workshop uses a separate lightweight CPU image with
 Modal's default CPU and RAM; opening it does not start an expensive GPU
 endpoint or ComfyUI. It serves the full Prism Studio UI/UX plus a **Models**
@@ -433,34 +432,8 @@ Containers tab to confirm snapshot restoration and measure cold-start latency.
 Changes to the shared volume do not invalidate snapshots, so redeploy after
 changing the installed model inventory to capture fresh startup state.
 
-### Preloaded endpoints
-
-`h3-video` and `h3-soundstage` also hold a workflow's default models on the GPU
-in their snapshot, so a restored container's first job skips loading them:
-
-- `h3-video` runs the MiniMax H3 tab's default Video request once (the
-  `/generate_video` defaults: Singularity, Turbo, 5 s at 1376×768 with latent
-  upscale) and keeps ComfyUI's models loaded. The warmup clip is deleted.
-- `h3-soundstage` loads what Soundstage's Auto uses by default: Qwen
-  VoiceDesign, Stable Audio 3 Medium (Advanced scripts), then Drama 3 on
-  SGLang-Omni. The snapshot is refused if any of them does not load.
-
-The models load in the Gradio process before it opens the workspace; after each
-restore it builds the UI against the current volume, as `h3` does. The first
-snapshot downloads any missing default models, so it takes longer than `h3`'s.
-On `h3-soundstage`, SGLang-Omni's kernel caches and logs and the VoiceDesign/Stable
-Audio worker log stay in the container while it runs (open files must not be on
-the volume when a snapshot is taken); they are copied to the volume when the
-snapshot is taken and when the container stops. The captured SGLang-Omni server
-passes tensors between its stages through host shared memory rather than CUDA
-IPC, which Modal's snapshot cannot capture outside a driver checkpoint job, and
-stops instead of sleeping when another engine needs the GPU; a server started
-after that sleeps as usual. Other engines still work on both endpoints, loading
-their models on demand.
-
-All endpoints (`h3`, `h3-video`, `h3-soundstage`, and `workshop`) share
-the volume and its workspace database, so use one at a time, as noted below.
-`H3_MODAL_MIN_CONTAINERS` applies to each of the GPU endpoints.
+Both endpoints (`h3` and `workshop`) share the volume and its workspace
+database, so use one at a time, as noted below.
 
 The **Media library** tab browses videos, images and audio from the shared
 volume with the same search, favorites, tags, lineage, settings, A/B
