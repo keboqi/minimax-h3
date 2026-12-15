@@ -2,6 +2,7 @@ import {exportConfig} from "./export_settings.js";
 import {fetchMix} from "./mix_audio.js";
 import {Muxer, ArrayBufferTarget} from "./mp4-muxer.js";
 import {activeSpeech, stageLayers, stageTimeline, stageFrame, showStageStills, paintStage} from "./stage.js";
+import {shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
 import {dialogueRoster, computeStageCast, normalizeDialogueStyle, sampleSpeakerLip, applyLineReaction} from "./dialogue_stage.js";
 import {createCaptionPass, createStillPass} from "./export_gpu.js";
 import {requireExportGPU} from "./effects_webgpu.js";
@@ -333,6 +334,156 @@ function waitForCapacity(encoder, signal) {
   });
 }
 
+// Rasterize same-origin HyperFrame HTML/SVG + embedded <video> layers onto an offscreen 2D canvas
+// for WebGPU browser export without tainting the canvas.
+function drawVideoInRect(ctx, videoEl, rect, width, height, {framed = true} = {}) {
+  const vw = videoEl?.videoWidth || 0, vh = videoEl?.videoHeight || 0;
+  if (!vw || !vh) return;
+  const rx = Number(rect?.x) || 0;
+  const ry = Number(rect?.y) || 0;
+  const rw = Number(rect?.w) || 100;
+  const rh = Number(rect?.h) || 100;
+  const dx = (rx / 100) * width;
+  const dy = (ry / 100) * height;
+  const dw = (rw / 100) * width;
+  const dh = (rh / 100) * height;
+  if (dw <= 0 || dh <= 0) return;
+  const isFull = rw >= 95 && rh >= 95;
+  const radius = isFull ? 0 : Math.max(0, Number(rect?.radius) || 0);
+  const fit = rect?.fit || "cover";
+
+  let sx = 0, sy = 0, sw = vw, sh = vh;
+  let ox = dx, oy = dy, ow = dw, oh = dh;
+  const srcRatio = vw / vh, dstRatio = dw / dh;
+  if (fit === "contain") {
+    if (srcRatio > dstRatio) {
+      oh = dw / srcRatio;
+      oy = dy + (dh - oh) * 0.5;
+    } else {
+      ow = dh * srcRatio;
+      ox = dx + (dw - ow) * 0.5;
+    }
+  } else {
+    if (srcRatio > dstRatio) {
+      sw = vh * dstRatio;
+      sx = (vw - sw) * 0.5;
+    } else {
+      sh = vw / dstRatio;
+      sy = (vh - sh) * 0.5;
+    }
+  }
+
+  ctx.save();
+  if (framed && !isFull) {
+    ctx.shadowColor = "rgba(0, 0, 0, 0.38)";
+    ctx.shadowBlur = 24;
+    ctx.shadowOffsetY = 8;
+    ctx.fillStyle = "#000";
+    ctx.beginPath();
+    ctx.roundRect(dx, dy, dw, dh, radius);
+    ctx.fill();
+    ctx.shadowColor = "transparent";
+  }
+  ctx.beginPath();
+  ctx.roundRect(dx, dy, dw, dh, radius);
+  ctx.clip();
+  if (fit === "contain") {
+    ctx.fillStyle = "#000";
+    ctx.fillRect(dx, dy, dw, dh);
+  }
+  ctx.drawImage(videoEl, sx, sy, sw, sh, ox, oy, ow, oh);
+  ctx.restore();
+
+  if (framed && !isFull) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+    ctx.lineWidth = Math.max(1, width / 1280);
+    ctx.beginPath();
+    ctx.roundRect(dx + 0.5, dy + 0.5, dw - 1, dh - 1, radius);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function createDynamicCompositor(width, height) {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  const serializer = new XMLSerializer();
+  const scratchImg = new Image();
+
+  async function drawHyperframeDom(iframe, {transparentStage = false} = {}) {
+    const doc = iframe?.contentDocument;
+    if (!doc?.documentElement) return;
+    const clone = doc.documentElement.cloneNode(true);
+    for (const s of clone.querySelectorAll("script")) s.remove();
+    const override = doc.createElement("style");
+    override.textContent = [
+      `html, body { width: ${width}px !important; height: ${height}px !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; background: transparent !important; }`,
+      ".hf-video-wrap { visibility: hidden !important; }",
+      transparentStage ? "#stage, [data-composition-id] { background: transparent !important; }" : "",
+    ].join("\n");
+    (clone.querySelector("head") || clone).appendChild(override);
+    const xhtml = serializer.serializeToString(clone);
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`
+      + `<foreignObject x="0" y="0" width="100%" height="100%">${xhtml}</foreignObject></svg>`;
+    const url = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    await new Promise((resolve) => {
+      scratchImg.onload = () => resolve();
+      scratchImg.onerror = () => resolve();
+      scratchImg.src = url;
+    });
+    if (scratchImg.naturalWidth > 0) {
+      ctx.drawImage(scratchImg, 0, 0, width, height);
+    }
+  }
+
+  return {
+    async render(layers, shot) {
+      ctx.clearRect(0, 0, width, height);
+      const mode = shot?.mode || "image";
+      if (mode === "motion" || mode === "hybrid") {
+        const iframe = layers.hyperframe;
+        const doc = iframe?.contentDocument;
+        const stage = doc?.getElementById("stage") || doc?.querySelector("[data-composition-id]");
+        const wrap = stage?.querySelector(".hf-video-wrap");
+        const hfVideo = wrap?.querySelector("video.hf-video");
+        const hasVisibleVideo = Boolean(
+          stage?.dataset.hasVideo === "true"
+          && wrap
+          && wrap.style.display !== "none"
+          && hfVideo
+          && hfVideo.readyState >= 2
+          && hfVideo.videoWidth > 0,
+        );
+        const rect = shot?.video?.rect || {
+          x: parseFloat(wrap?.style.left) || 0,
+          y: parseFloat(wrap?.style.top) || 0,
+          w: parseFloat(wrap?.style.width) || 100,
+          h: parseFloat(wrap?.style.height) || 100,
+          radius: parseFloat(wrap?.style.borderRadius) || 0,
+          fit: hfVideo?.style.objectFit || "cover",
+        };
+        const isFullBg = hasVisibleVideo && (wrap.dataset.full === "true" || ((Number(rect.w) || 0) >= 90 && (Number(rect.h) || 0) >= 90));
+        if (isFullBg) {
+          drawVideoInRect(ctx, hfVideo, rect, width, height, {framed: false});
+        }
+        await drawHyperframeDom(iframe, {transparentStage: isFullBg});
+        if (hasVisibleVideo && !isFullBg) {
+          drawVideoInRect(ctx, hfVideo, rect, width, height, {framed: true});
+        }
+      } else if (videoSlotReady(shot) && layers.videoWrap && !layers.videoWrap.hidden) {
+        const stillVideo = layers.videoWrap.querySelector?.("video") || layers.videoWrap._video;
+        if (stillVideo && stillVideo.readyState >= 2 && stillVideo.videoWidth > 0) {
+          drawVideoInRect(ctx, stillVideo, shot.video.rect, width, height, {framed: true});
+        }
+      }
+      return canvas;
+    },
+  };
+}
+
 function createRenderer({video, result, avatarMap, tracks, puppets, enabled, interaction, signal, fps}, width, height, gpu) {
   const timeline = stageTimeline(video.stills.shots, result.sounds);
   const layers = {...stageLayers(), exportSize: {width, height}};
@@ -343,7 +494,7 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
   const caption = document.createElement("p");
   caption.className = "video-caption";
   host.append(...Object.values(layers), caption);
-  let captions, stills, cachedFrame;
+  let captions, dynamicPass, dynamicComp, stills, cachedFrame;
   document.body.append(host);
   const dialogueStyle = normalizeDialogueStyle(video.subtitle_style);
   const useGameDialogue = Boolean(video.subtitles && dialogueStyle !== "classic");
@@ -355,13 +506,14 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     gpu.check();
     const frame = stageFrame(timeline, time);
     const {shot, background, fading, index} = frame;
+    const dynamic = shotNeedsDynamicCompositor(shot);
     const scene = useGameDialogue
       ? computeStageCast(result.lines, avatarMap, time, dialogueStyle, {portrait: height > width})
       : null;
     const animated = scene?.cast.some(entry => puppets.has(entry.avatarId));
     const line = video.subtitles && !useGameDialogue ? result.lines[activeSpeech(result.lines, time).active] : null;
     const visible = line && line.end + 0.6 > time ? line : null;
-    const cacheable = !animated && !fading && !shot.depth_url && (!enabled || (!shot.effects?.length && !shot.effect_layers?.length));
+    const cacheable = !dynamic && !animated && !fading && !shot.depth_url && (!enabled || (!shot.effects?.length && !shot.effect_layers?.length));
     const held = cacheable && previous?.shot === shot && !previous.fading;
     // A lone subtitle without hosts looks identical during its post-speech hold.
     const dialogueKey = scene && !scene.cast.length && scene.activeLines.length <= 1
@@ -382,11 +534,11 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     }
 
     if (previous?.shot !== shot || previous.background !== background) {
-      const assets = showStageStills(layers, frame).map(image => image.decode());
+      const assets = showStageStills(layers, frame).map(image => image.decode().catch(() => {}));
       const shots = fading ? [background, shot] : [shot];
       if (enabled || shot.depth_url || background.depth_url) assets.push(preloadEffectMasks(shots), preloadRegionMasks(shots.flatMap(s => s.regions || [])),
         preloadEffectDepths(shots), preloadEffectNormals(shots));
-      if (timeline[index + 1] && previous?.index !== index) {
+      if (timeline[index + 1]?.url && previous?.index !== index) {
         new Image().src = timeline[index + 1].url;
       }
       await abortable(Promise.all(assets), signal);
@@ -394,18 +546,29 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     previous = frame;
     const showDialogue = scene && (scene.cast.length || scene.primaryLine);
     if ((showDialogue || visible) && !captions) captions = await createCaptionPass(gpu, width, height);
+    if (dynamic && !dynamicPass) {
+      dynamicPass = await createCaptionPass(gpu, width, height);
+      dynamicComp = createDynamicCompositor(width, height);
+    }
     signal.throwIfAborted();
     let backend;
     paintStage(layers, frame, enabled, value => { backend = value; }, enabled ? interaction : null);
+    if (dynamic) {
+      await abortable(syncStageHyperframe(layers, frame, {playing: false, exact: true, settle: false}), signal);
+    }
     let surface;
-    if (backend === null) {
+    if (shot.mode === "motion" || backend === null) {
       stills ??= await createStillPass(gpu, width, height);
-      surface = stills.draw(layers, fading);
+      surface = stills.draw(shot.mode === "motion" ? {back: null, front: null} : layers, shot.mode === "motion" ? false : fading);
     } else if (backend === "WebGPU") {
       surface = host.querySelector(".still-effects-gpu");
     }
     if (!surface || surface.width !== width || surface.height !== height) {
       throw new Error("WebGPU export surface unavailable.");
+    }
+    if (dynamic) {
+      const dynCanvas = await abortable(dynamicComp.render(layers, shot), signal);
+      dynamicPass.composite(surface, dynCanvas);
     }
     if (useGameDialogue) {
       if (showDialogue) captions.draw(surface, changed ? ctx => drawGameDialogue(ctx, time, scene) : null);
@@ -423,6 +586,7 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
   return {render, close() {
     cachedFrame?.close();
     captions?.close();
+    dynamicPass?.close();
     stills?.close();
     clearEffectPreview(layers.overlay);
     host.remove();

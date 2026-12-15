@@ -122,20 +122,25 @@ function twoAnimationFrames() {
 }
 
 function seekVideoElement(videoEl, targetTime, {playing = false, exact = false} = {}) {
-  const clamped = Math.max(0, Number(targetTime) || 0);
+  const raw = Math.max(0, Number(targetTime) || 0);
+  const wrapTarget = (val) => {
+    const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0.05 ? videoEl.duration : Infinity;
+    if (!Number.isFinite(dur)) return val;
+    const wrapped = (videoEl.loop || val >= dur) ? (val % dur) : val;
+    return Math.min(wrapped, Math.max(0, dur - 0.04));
+  };
   if (exact) {
     if (!videoEl.paused) videoEl.pause();
-    const waitMeta = videoEl.readyState >= 1
+    const waitMeta = videoEl.readyState >= 2
       ? Promise.resolve()
       : new Promise((resolve) => {
           const done = () => resolve();
           videoEl.addEventListener("loadeddata", done, {once: true});
-          videoEl.addEventListener("loadedmetadata", done, {once: true});
-          setTimeout(done, 1500);
+          videoEl.addEventListener("canplay", done, {once: true});
+          setTimeout(done, 2500);
         });
     return waitMeta.then(() => {
-      const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : Infinity;
-      const safeTarget = Math.min(clamped, Math.max(0, dur - 0.04));
+      const safeTarget = wrapTarget(raw);
       if (Math.abs((videoEl.currentTime || 0) - safeTarget) <= 0.015) return;
       return new Promise((resolve) => {
         let done = false;
@@ -146,6 +151,7 @@ function seekVideoElement(videoEl, targetTime, {playing = false, exact = false} 
       });
     });
   }
+  const clamped = wrapTarget(raw);
   if (playing) {
     if (videoEl.readyState >= 1 && Math.abs((videoEl.currentTime || 0) - clamped) > 0.28) {
       try { videoEl.currentTime = clamped; } catch { /* ignore */ }
@@ -168,7 +174,7 @@ function seekVideoElement(videoEl, targetTime, {playing = false, exact = false} 
  * When ``exact`` is true (headless export), awaits iframe readiness, deterministic seeking,
  * and two animation frames so DOM/SVG/video pixels are fully settled before screenshot capture.
  */
-export function syncStageHyperframe(layers, frame, {playing = false, exact = false} = {}) {
+export function syncStageHyperframe(layers, frame, {playing = false, exact = false, settle = true} = {}) {
   const {hyperframe, videoWrap, back, front} = layers || {};
   const shot = frame?.shot;
   if (!hyperframe || !videoWrap || !shot) return Promise.resolve();
@@ -194,9 +200,9 @@ export function syncStageHyperframe(layers, frame, {playing = false, exact = fal
     hyperframe.hidden = false;
     if (hyperframe.dataset.src !== url) {
       if (exact) {
-        return waitIframeLoad(hyperframe, url)
-          .then(() => seekIframeTimeline(hyperframe, localTime, {playing: false, exact: true}))
-          .then(twoAnimationFrames);
+        const p = waitIframeLoad(hyperframe, url)
+          .then(() => seekIframeTimeline(hyperframe, localTime, {playing: false, exact: true}));
+        return settle ? p.then(twoAnimationFrames) : p;
       }
       hyperframe.dataset.src = url;
       hyperframe.dataset.loaded = "false";
@@ -208,9 +214,9 @@ export function syncStageHyperframe(layers, frame, {playing = false, exact = fal
       return Promise.resolve();
     }
     if (exact) {
-      return waitIframeLoad(hyperframe, url)
-        .then(() => seekIframeTimeline(hyperframe, localTime, {playing: false, exact: true}))
-        .then(twoAnimationFrames);
+      const p = waitIframeLoad(hyperframe, url)
+        .then(() => seekIframeTimeline(hyperframe, localTime, {playing: false, exact: true}));
+      return settle ? p.then(twoAnimationFrames) : p;
     }
     if (hyperframe.dataset.loaded === "true") {
       seekIframeTimeline(hyperframe, localTime, {playing, exact: false});
@@ -244,7 +250,7 @@ export function syncStageHyperframe(layers, frame, {playing = false, exact = fal
     return Promise.resolve();
   }
 
-  const rect = slot.rect || {x: 66, y: 60, w: 30, h: 34, radius: 14, fit: "cover"};
+  const rect = slot.rect || {x: 66, y: 32, w: 30, h: 32, radius: 14, fit: "cover"};
   videoWrap.style.left = `${rect.x ?? 0}%`;
   videoWrap.style.top = `${rect.y ?? 0}%`;
   videoWrap.style.width = `${rect.w ?? 100}%`;
@@ -253,6 +259,7 @@ export function syncStageHyperframe(layers, frame, {playing = false, exact = fal
   videoEl.style.objectFit = rect.fit || "cover";
   videoEl.style.borderRadius = `${rect.radius ?? 0}px`;
   videoEl.muted = win.muted !== false;
+  videoEl.loop = true;
   if (videoEl.dataset.src !== shot.video_url) {
     videoEl.dataset.src = shot.video_url;
     videoEl.src = shot.video_url;
@@ -260,5 +267,5 @@ export function syncStageHyperframe(layers, frame, {playing = false, exact = fal
   videoWrap.hidden = false;
   const targetTime = Math.max(0, localTime - vStart + (Number(win.trim_start) || 0));
   const seekPromise = seekVideoElement(videoEl, targetTime, {playing, exact});
-  return exact ? seekPromise.then(twoAnimationFrames) : seekPromise;
+  return exact && settle ? seekPromise.then(twoAnimationFrames) : seekPromise;
 }

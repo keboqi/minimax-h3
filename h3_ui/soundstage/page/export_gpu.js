@@ -40,6 +40,18 @@ export async function createCaptionPass({device, format}, width, height) {
       pass.end();
       device.queue.submit([encoder.finish()]);
     },
+    composite(surface, source) {
+      if (!source) return;
+      device.queue.copyExternalImageToTexture({source}, {texture, premultipliedAlpha: true}, [width, height]);
+      const encoder = device.createCommandEncoder();
+      const view = surface.getContext("webgpu").getCurrentTexture().createView();
+      const pass = encoder.beginRenderPass({colorAttachments: [{view, loadOp: "load", storeOp: "store"}]});
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, group);
+      pass.draw(3);
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+    },
     close() { texture.destroy(); },
   };
 }
@@ -86,7 +98,8 @@ export async function createStillPass({device, format}, width, height) {
     lastOpacity: -1,
   }));
   function bind(slot, image, opacity) {
-    const w = image.naturalWidth, h = image.naturalHeight;
+    const w = image?.naturalWidth || 0, h = image?.naturalHeight || 0;
+    if (!image?.src || !w || !h) return null;
     if (slot.src !== image.src) {
       slot.texture?.destroy();
       const texture = slot.texture = device.createTexture({size: [w, h], format: "rgba8unorm",
@@ -125,11 +138,17 @@ export async function createStillPass({device, format}, width, height) {
       const pass = encoder.beginRenderPass({colorAttachments: [{view: ctx.getCurrentTexture().createView(),
         loadOp: "clear", clearValue: [0, 0, 0, 1], storeOp: "store"}]});
       pass.setPipeline(pipeline);
-      pass.setBindGroup(0, bind(slots[0], back, 1));
-      pass.draw(3);
-      if (fading) {
-        pass.setBindGroup(0, bind(slots[1], front, Number(front.style.opacity)));
+      const backGroup = bind(slots[0], back, 1);
+      if (backGroup) {
+        pass.setBindGroup(0, backGroup);
         pass.draw(3);
+      }
+      if (fading) {
+        const frontGroup = bind(slots[1], front, Number(front?.style?.opacity));
+        if (frontGroup) {
+          pass.setBindGroup(0, frontGroup);
+          pass.draw(3);
+        }
       }
       pass.end();
       device.queue.submit([encoder.finish()]);

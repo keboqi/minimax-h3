@@ -6,6 +6,7 @@ import {
   videoSlotReady,
 } from "../h3_ui/soundstage/page/hyperframe_host.js";
 import {createVideo} from "../h3_ui/soundstage/page/video.js";
+import {stageFrame} from "../h3_ui/soundstage/page/stage.js";
 
 function makeFakeLayers() {
   const videoEl = {
@@ -251,4 +252,18 @@ test("video.js renders mode switcher, Video slots lane, and non-blocking Auto-ge
     if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
     if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
   }
+});
+
+test("stageFrame skips still-to-still fading across motion HyperFrame shots", () => {
+  const shots = [
+    {shot_id: "shot_1", mode: "motion", start: 0, end: 4, fade: 0, url: ""},
+    {shot_id: "shot_2", mode: "image", start: 4, end: 8, fade: 0.5, url: "/still/2.jpg"},
+    {shot_id: "shot_3", mode: "hybrid", start: 8, end: 12, fade: 0.5, url: "/still/3.jpg"},
+  ];
+  const f1 = stageFrame(shots, 4.1);
+  assert.equal(f1.fading, false);
+  assert.equal(f1.background.shot_id, "shot_2");
+  const f2 = stageFrame(shots, 8.1);
+  assert.equal(f2.fading, true);
+  assert.equal(f2.background.shot_id, "shot_2");
 });

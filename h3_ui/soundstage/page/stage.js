@@ -66,8 +66,10 @@ function showStill(image, url) {
 export function stageFrame(shots, time) {
   const index = Math.max(0, lastAtOrBefore(shots, time, startOf));
   const shot = shots[index];
-  const fading = index > 0 && shot.fade > 0 && time < shot.start + shot.fade;
-  const background = fading ? shots[index - 1] : shot;
+  const prev = index > 0 ? shots[index - 1] : null;
+  const canFade = Boolean(prev && shot.mode !== "motion" && prev.mode !== "motion" && shot.url && prev.url);
+  const fading = canFade && shot.fade > 0 && time < shot.start + shot.fade;
+  const background = fading ? prev : shot;
   return {index, shot, background, fading, time};
 }
 
