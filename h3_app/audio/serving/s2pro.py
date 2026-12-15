@@ -204,16 +204,32 @@ class S2ProSettings:
             return self.endpoint_url.rstrip("/")
         return f"http://127.0.0.1:{int(self.port)}"
 
-    def mem_fraction(self, total_mib: float | None) -> float:
-        """Compute SGLang `--tts_engine.engine.mem_fraction_static` sized to the active GPU."""
+    def mem_fraction(self, total_mib: float | None, *, free_mib: float | None = None) -> float:
+        """Compute SGLang `--tts_engine.engine.mem_fraction_static` from free VRAM.
+
+        SGLang budgets its static pool (weights + KV cache) as a fraction of
+        ``pre_model_load_memory`` (free GPU memory at stage start), not total GPU
+        VRAM. When co-located beside Fish Realtime1-Mini Thinker on a 96 GiB GPU
+        (~28 GiB free), sizing against total VRAM under-allocates below S2-Pro's
+        ~9.2 GiB weights.
+        """
         if self.mem_fraction_static is not None:
             return round(max(0.10, min(0.90, float(self.mem_fraction_static))), 3)
         total_gib = (total_mib / 1024.0) if total_mib else FALLBACK_GPU_GIB
+        if free_mib is not None and free_mib > 0:
+            avail_gib = free_mib / 1024.0
+        elif self.colocated:
+            avail_gib = max(18.0, total_gib - 70.0)
+        else:
+            avail_gib = total_gib
+
         if self.colocated:
-            # Co-located with Fish Realtime1-Mini Thinker on one GPU (e.g. 141 GB H200 -> ~0.18).
-            return round(max(0.14, min(0.28, 25.0 / total_gib)), 3)
+            # S2-Pro weights (~9.2 GiB) + KV cache (~5–10 GiB), leaving room in
+            # `(1 - frac) * avail_gib` for the DAC vocoder (~3 GiB) & decode graphs (~2 GiB).
+            target_gib = max(14.5, min(20.0, avail_gib * 0.55))
+            return round(max(0.22, min(0.78, target_gib / avail_gib)), 3)
         # Standalone S2-Pro: ~9.2 GiB weights + ~12 GiB KV/graph headroom (~22 GiB total).
-        return round(max(0.18, min(0.80, 22.0 / total_gib)), 3)
+        return round(max(0.18, min(0.80, 22.0 / avail_gib)), 3)
 
     def use_cpu_preprocessing(self, total_mib: float | None) -> bool:
         """Offload reference DAC encoding to CPU on tight VRAM or co-located deployments (saves 6 GiB)."""
@@ -226,9 +242,37 @@ class S2ProSettings:
         return (total_mib / 1024.0) < 44.0
 
     def footprint_mib(self, total_mib: float) -> float:
-        base = self.mem_fraction(total_mib) * total_mib
+        total_gib = total_mib / 1024.0
+        avail_mib = max(18.0, total_gib - 70.0) * 1024.0 if self.colocated else total_mib
+        base = self.mem_fraction(total_mib) * avail_mib
         pre_mib = 0.0 if self.use_cpu_preprocessing(total_mib) else (6.0 * 1024.0)
         return base + pre_mib + 1024.0
+
+
+def _device_gpu_memory(cuda_device: int | None) -> tuple[float, float] | None:
+    """Return ``(free_mib, total_mib)`` for the target GPU (defaults to GPU 0)."""
+    if cuda_device is not None and int(cuda_device) > 0:
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "-i",
+                    str(int(cuda_device)),
+                    "--query-gpu=memory.free,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+            )
+            parts = [p.strip() for p in out.strip().splitlines()[0].split(",")]
+            if len(parts) >= 2:
+                return float(parts[0]), float(parts[1])
+        except Exception:
+            return None
+    mem = gpu_runtime.gpu_memory()
+    return (float(mem[0]), float(mem[1])) if mem is not None else None
 
 
 def ensure_s2pro_model(
@@ -342,9 +386,9 @@ class S2ProServer:
             env["CUDA_VISIBLE_DEVICES"] = str(int(self.settings.cuda_device))
         return env
 
-    def command(self, *, total_mib: float | None = None) -> list[str]:
+    def command(self, *, total_mib: float | None = None, free_mib: float | None = None) -> list[str]:
         settings = self.settings
-        mem_frac = settings.mem_fraction(total_mib)
+        mem_frac = settings.mem_fraction(total_mib, free_mib=free_mib)
         cmd = [
             str(sglang_env.executable(settings.venv, "sgl-omni")),
             "serve",
@@ -443,9 +487,10 @@ class S2ProServer:
             self.log_path = logs_dir / f"s2pro-{time.strftime('%Y%m%d-%H%M%S')}.log"
             self._log = self.log_path.open("ab", buffering=0)
 
-            memory = gpu_runtime.gpu_memory()
+            memory = _device_gpu_memory(self.settings.cuda_device)
+            free_mib = memory[0] if memory else None
             total_mib = memory[1] if memory else None
-            cmd = self.command(total_mib=total_mib)
+            cmd = self.command(total_mib=total_mib, free_mib=free_mib)
             env = self.server_env()
             print(f"[s2pro-serving] Starting {self.label}: {' '.join(cmd)}", flush=True)
             progress(f"Starting {self.label} on :{self.settings.port}…")

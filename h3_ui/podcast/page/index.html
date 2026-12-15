@@ -365,8 +365,11 @@
                 <div class="layer-box" id="layer-talking-points">
                   <div class="row-between wrap-gap">
                     <div>
-                      <span class="eyebrow">Layer 1 · Ordered Beats</span>
-                      <div class="small muted">Compiled in sequence into Haru&apos;s [Situation] to steer both hosts</div>
+                      <div class="row-gap-sm">
+                        <span class="eyebrow">Layer 1 · Ordered Beats</span>
+                        <span class="chip mono" id="beats-mode-badge">Embedded beats</span>
+                      </div>
+                      <div class="small muted" id="beats-mode-desc">Compiled in sequence into Haru&apos;s [Situation] to steer both hosts</div>
                     </div>
                     <button type="button" class="btn btn-xs" id="btn-add-turn">+ Add beat</button>
                   </div>
@@ -1676,6 +1679,7 @@
                       <div class="row-gap-sm">
                         <span class="label">Guided Speaker Beats</span>
                         <span class="chip mono" id="live-beats-count">0 beats</span>
+                        <span class="chip mono" id="live-beats-mode-badge">Embedded</span>
                       </div>
                       <div class="row-gap-sm">
                         <button type="button" class="btn btn-xs" id="btn-live-beat-add">+ Add Beat</button>

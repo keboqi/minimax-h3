@@ -87,8 +87,17 @@ class S2ProServingTests(unittest.TestCase):
 
             colocated = s2pro_serving.S2ProSettings.from_environment(rt, colocated=True)
             self.assertTrue(colocated.use_cpu_preprocessing(141 * 1024))
-            self.assertLessEqual(colocated.mem_fraction(141 * 1024), 0.20)
-            self.assertIn("--tts_engine.engine.cuda_graph_max_bs", s2pro_serving.S2ProServer(colocated).command(total_mib=141 * 1024))
+            # Co-located on 96 GiB RTX PRO 6000 with ~28 GiB free after Thinker loads:
+            # SGLang applies mem_fraction_static to FREE memory, so it must stay well
+            # above S2-Pro's ~9.2 GiB weights (min viable ~0.33) while leaving vocoder headroom.
+            frac_96 = colocated.mem_fraction(96 * 1024, free_mib=28 * 1024)
+            self.assertGreaterEqual(frac_96, 0.50)
+            self.assertLessEqual(frac_96, 0.65)
+            # Co-located on 141 GiB H200 with ~68 GiB free -> ~0.29 (~20 GiB static pool).
+            frac_141 = colocated.mem_fraction(141 * 1024, free_mib=68 * 1024)
+            self.assertGreaterEqual(frac_141, 0.25)
+            self.assertLessEqual(frac_141, 0.35)
+            self.assertIn("--tts_engine.engine.cuda_graph_max_bs", s2pro_serving.S2ProServer(colocated).command(total_mib=141 * 1024, free_mib=68 * 1024))
 
             # A100 40G caps graph capture & injects SM80/Ampere compatibility shim via PYTHONPATH.
             srv_40 = s2pro_serving.S2ProServer(standalone)
@@ -491,16 +500,19 @@ class FishRealtimePodcastTests(unittest.TestCase):
                     freq = 210.0 if "host_a" in payload["reference"] else 360.0
                     return _tone_wav_bytes(0.45, rate=44100, freq=freq)
 
-            replies = iter([
-                "<think>opening</think>Welcome back to the studio, Maya!",
-                "<think>replying</think>Thanks Alex, [chuckle] excited to dive in!",
-                "Let's jump straight into the benchmark numbers.",
-            ])
-
             def fake_post(url, json=None, timeout=None):
                 del url, timeout
                 thinker_calls.append(json)
-                text = next(replies, "Sounds great!")
+                last_msg = (json or {}).get("messages", [{}])[-1]
+                content = last_msg.get("content")
+                if isinstance(content, list):
+                    cue_texts = [p.get("text", "") for p in content if p.get("type") == "text"]
+                    if any("35B MoE" in t for t in cue_texts):
+                        text = "<think>cue</think>Thanks Alex, [chuckle] those 35B MoE active parameters are wild!"
+                    else:
+                        text = "<think>stale</think>Stale prefetch reply before cue arrived."
+                else:
+                    text = "<think>opening</think>Welcome back to the studio, Maya!"
                 resp = MagicMock()
                 resp.ok = True
                 resp.status_code = 200
@@ -557,18 +569,30 @@ class FishRealtimePodcastTests(unittest.TestCase):
                             heard_b = True
                             break
                     self.assertTrue(heard_b)
-                    self.assertTrue(any("excited to dive in" in t for t in texts_b))
+                    # Prefetch invalidation: Host B immediately adopts the mid-playout injected cue
+                    # on their very next turn without polluting history with the stale prefetch.
+                    self.assertTrue(any("35B MoE active parameters" in t for t in texts_b), msg=str(texts_b))
+                    self.assertEqual(len(pair._hosts["host_b"].history), 1)
+                    self.assertEqual(len(pair._hosts["host_b"].pending_cues), 0)
 
-            # Verify Host B's Thinker call received Host A's spoken audio directly as `input_audio`.
-            self.assertGreaterEqual(len(thinker_calls), 2)
-            host_b_user_msg = thinker_calls[1]["messages"][-1]
-            self.assertIsInstance(host_b_user_msg["content"], list)
-            part_types = [p["type"] for p in host_b_user_msg["content"]]
+            # Verify Host B's committed Thinker call received Host A's spoken audio AND the injected cue.
+            cued_calls = [
+                c["messages"][-1]
+                for c in thinker_calls
+                if isinstance(c["messages"][-1].get("content"), list)
+                and any(
+                    p.get("type") == "text" and "35B MoE" in p.get("text", "")
+                    for p in c["messages"][-1]["content"]
+                )
+            ]
+            self.assertEqual(len(cued_calls), 1)
+            part_types = [p["type"] for p in cued_calls[0]["content"]]
             self.assertIn("input_audio", part_types)
+            self.assertIn("text", part_types)
             # Verify S2-Pro received per-host voice references and transcripts.
             self.assertGreaterEqual(len(tts_calls), 2)
             self.assertEqual(tts_calls[0]["transcript"], "Alex voice reference.")
-            self.assertEqual(tts_calls[1]["transcript"], "Maya voice reference.")
+            self.assertTrue(any(c["transcript"] == "Maya voice reference." and "35B MoE" in c["input"] for c in tts_calls))
 
     def test_h3_prepare_plans_fish_realtime_backend(self):
         import h3_prepare

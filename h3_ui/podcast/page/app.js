@@ -598,8 +598,8 @@
     const rateEl = $("serving-engine-rate");
     if (rateEl) {
       rateEl.textContent = amp
-        ? "12.5 Hz full-duplex"
-        : (fish ? "Audio Thinker + S2-Pro (SGLang-Omni)" : "7.5 Hz full-duplex");
+        ? "12.5 Hz full-duplex · Timed beats"
+        : (fish ? "Audio Thinker + S2-Pro · Timed beats" : "7.5 Hz full-duplex · Embedded beats");
     }
     const urlLabel = $("serving-url-label");
     if (urlLabel) {
@@ -1618,6 +1618,23 @@
     if (previewBox) previewBox.hidden = !state.showCardPreview;
 
     const showBeatTime = isTimedBeatBackend();
+    const beatBadge = $("beats-mode-badge");
+    const beatDesc = $("beats-mode-desc");
+    if (beatBadge) {
+      beatBadge.textContent = isFishRealtimeBackend()
+        ? "Timed beats · Fish Realtime"
+        : (isAmphionBackend() ? "Timed beats · AmphionLive" : "Embedded beats · Haru");
+      beatBadge.title = showBeatTime
+        ? "Beat 1 seeds the opening turn; beats 2..N inject live at their @s trigger time (or auto-spaced evenly across the chapter)."
+        : "All beats are compiled in order into Haru's opening [Situation] card.";
+    }
+    if (beatDesc) {
+      beatDesc.textContent = isFishRealtimeBackend()
+        ? "Beat 1 kicks off the chapter; remaining beats inject live as director cues on schedule (blank @ = auto-spaced)"
+        : (isAmphionBackend()
+          ? "Beat 1 kicks off the chapter; remaining beats inject live via input.text on schedule (blank @ = auto-spaced)"
+          : "Compiled in sequence into Haru's [Situation] to steer both hosts");
+    }
     $("display-turns").replaceChildren(...sc.display_script.map((turn, tIdx) => {
       const sel = h("select", {
         "aria-label": "Turn speaker",
@@ -1629,7 +1646,7 @@
       const atWrap = showBeatTime
         ? h("label", {
             class: "beat-time-wrap mono",
-            title: "Optional AmphionLive timed beat trigger second (leave blank to auto-space evenly across chapter duration)",
+            title: "Optional timed beat trigger second (leave blank to auto-space evenly across chapter duration)",
           },
             h("span", { text: "@" }),
             h("input", {

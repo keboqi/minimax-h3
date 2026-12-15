@@ -498,6 +498,9 @@ class _TurnOutput:
     text: str
     audio_24k: np.ndarray
     audio_16k_wav_b64: str
+    user_msg: dict[str, Any] | None = None
+    used_cue_count: int = 0
+    gen: int = 0
 
 
 class _FishHostState:
@@ -527,9 +530,17 @@ class _FishHostState:
         self.history: deque[tuple[dict[str, Any], str]] = deque(maxlen=max(2, int(max_history_turns)))
         self.pending_cues: deque[str] = deque()
 
-    def build_messages(self, *, partner_wav_b64: str = "", kickoff_text: str = "") -> list[dict[str, Any]]:
+    def build_messages(
+        self,
+        *,
+        partner_wav_b64: str = "",
+        kickoff_text: str = "",
+        cues: tuple[str, ...] = (),
+        history_snapshot: list[tuple[dict[str, Any], str]] | None = None,
+    ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
-        for user_msg, asst_reply in self.history:
+        history_items = self.history if history_snapshot is None else history_snapshot
+        for user_msg, asst_reply in history_items:
             messages.append(user_msg)
             if asst_reply:
                 messages.append({"role": "assistant", "content": asst_reply})
@@ -537,8 +548,7 @@ class _FishHostState:
         cue_parts: list[str] = []
         if kickoff_text:
             cue_parts.append(kickoff_text)
-        while self.pending_cues:
-            cue_parts.append(self.pending_cues.popleft())
+        cue_parts.extend(cues)
         cue_text = " ".join(part.strip() for part in cue_parts if part.strip()).replace("<|", "").replace("|>", "")
 
         parts: list[dict[str, Any]] = []
@@ -595,7 +605,7 @@ class FishRealtimeDuplexPair:
         adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
         self._http.mount("http://", adapter)
         self._http.mount("https://", adapter)
-        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fish-rt-turn")
+        self._pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="fish-rt-turn")
         self._lock = threading.Lock()
         self._closed = False
         self._buffers: dict[str, deque[np.ndarray]] = {"host_a": deque(), "host_b": deque()}
@@ -604,12 +614,37 @@ class FishRealtimeDuplexPair:
         self._active_role: str | None = None
         self._next_future: Future[_TurnOutput] | None = None
         self._next_role: str | None = None
+        self._next_partner_wav_b64: str = ""
+        self._prefetch_gen: int = 0
         self._gap_ticks_left = 0
         self._next_step_wall = time.monotonic()
 
-    def _generate_turn(self, role: str, *, partner_wav_b64: str = "", kickoff_text: str = "") -> _TurnOutput:
+    def _is_stale_prefetch(self, gen: int | None) -> bool:
+        if gen is None:
+            return False
+        with self._lock:
+            return self._closed or gen != self._prefetch_gen
+
+    def _generate_turn(
+        self,
+        role: str,
+        *,
+        partner_wav_b64: str = "",
+        kickoff_text: str = "",
+        gen: int | None = None,
+    ) -> _TurnOutput:
         host = self._hosts[role]
-        messages = host.build_messages(partner_wav_b64=partner_wav_b64, kickoff_text=kickoff_text)
+        with self._lock:
+            if gen is not None and (self._closed or gen != self._prefetch_gen):
+                return _TurnOutput(role=role, text="", audio_24k=np.zeros(0, dtype=np.float32), audio_16k_wav_b64="", gen=gen)
+            cues = tuple(host.pending_cues)
+            history_snapshot = list(host.history)
+        messages = host.build_messages(
+            partner_wav_b64=partner_wav_b64,
+            kickoff_text=kickoff_text,
+            cues=cues,
+            history_snapshot=history_snapshot,
+        )
         user_msg = messages[-1]
 
         resp = self._http.post(
@@ -625,6 +660,8 @@ class FishRealtimeDuplexPair:
         )
         if not resp.ok:
             raise H3Error(f"Fish Realtime1-Mini Thinker failed (HTTP {resp.status_code}): {resp.text[:400]}")
+        if self._is_stale_prefetch(gen):
+            return _TurnOutput(role=role, text="", audio_24k=np.zeros(0, dtype=np.float32), audio_16k_wav_b64="", gen=int(gen or 0))
         data = resp.json()
         choice = (data.get("choices") or [{}])[0]
         raw_content = str((choice.get("message") or {}).get("content") or "")
@@ -646,10 +683,9 @@ class FishRealtimeDuplexPair:
             if resp2.ok:
                 choice2 = (resp2.json().get("choices") or [{}])[0]
                 spoken = sanitize_fish_thinker_reply(str((choice2.get("message") or {}).get("content") or ""))
-        if not spoken:
-            return _TurnOutput(role=role, text="", audio_24k=np.zeros(0, dtype=np.float32), audio_16k_wav_b64="")
+        if not spoken or self._is_stale_prefetch(gen):
+            return _TurnOutput(role=role, text="", audio_24k=np.zeros(0, dtype=np.float32), audio_16k_wav_b64="", gen=int(gen or 0))
 
-        host.record_turn(user_msg, spoken)
         tts_payload = self.s2pro.payload(
             text=spoken,
             reference=host.ref_path,
@@ -658,6 +694,8 @@ class FishRealtimeDuplexPair:
             sampling=self.tts_sampling,
         )
         wav_bytes = self.s2pro.speech(tts_payload)
+        if self._is_stale_prefetch(gen):
+            return _TurnOutput(role=role, text="", audio_24k=np.zeros(0, dtype=np.float32), audio_16k_wav_b64="", gen=int(gen or 0))
         samples, rate = pcm.decode_wav(wav_bytes, keep_channels=False)
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
         if int(rate) != SAMPLE_RATE_NATIVE and arr.size > 0:
@@ -665,24 +703,49 @@ class FishRealtimeDuplexPair:
         if arr.size > 0:
             arr = pcm.apply_edge_fade(arr, SAMPLE_RATE_NATIVE, seconds=0.008, head=True, tail=True)
         wav_16k_b64 = pcm24k_to_wav16k_b64(arr) if arr.size > 0 else ""
-        return _TurnOutput(role=role, text=spoken, audio_24k=arr, audio_16k_wav_b64=wav_16k_b64)
+        return _TurnOutput(
+            role=role,
+            text=spoken,
+            audio_24k=arr,
+            audio_16k_wav_b64=wav_16k_b64,
+            user_msg=user_msg,
+            used_cue_count=len(cues),
+            gen=int(gen or 0),
+        )
+
+    def _submit_prefetch_locked(self, role: str, partner_wav_b64: str) -> None:
+        """Start or replace the background prefetch for `role` (caller holds `self._lock`)."""
+        if self._closed:
+            return
+        if self._next_future is not None:
+            self._next_future.cancel()
+        self._prefetch_gen += 1
+        gen = self._prefetch_gen
+        self._next_role = role
+        self._next_partner_wav_b64 = partner_wav_b64
+        self._next_future = self._pool.submit(
+            self._generate_turn,
+            role,
+            partner_wav_b64=partner_wav_b64,
+            gen=gen,
+        )
 
     def _enqueue_turn_output(self, out: _TurnOutput) -> None:
-        if out.audio_24k.size > 0:
-            self._buffers[out.role].append(out.audio_24k)
-            self._buffered_samples[out.role] += int(out.audio_24k.size)
-        if out.text:
-            self._pending_text[out.role].append(out.text)
-        self._active_role = out.role
-        # Immediately prefetch the partner's reply in the background while `out.role` plays out.
         other = "host_b" if out.role == "host_a" else "host_a"
-        if not self._closed:
-            self._next_role = other
-            self._next_future = self._pool.submit(
-                self._generate_turn,
-                other,
-                partner_wav_b64=out.audio_16k_wav_b64,
-            )
+        with self._lock:
+            host = self._hosts[out.role]
+            if out.user_msg is not None and out.text:
+                host.record_turn(out.user_msg, out.text)
+            for _ in range(min(out.used_cue_count, len(host.pending_cues))):
+                host.pending_cues.popleft()
+            if out.audio_24k.size > 0:
+                self._buffers[out.role].append(out.audio_24k)
+                self._buffered_samples[out.role] += int(out.audio_24k.size)
+            if out.text:
+                self._pending_text[out.role].append(out.text)
+            self._active_role = out.role
+            # Immediately prefetch the partner's reply in the background while `out.role` plays out.
+            self._submit_prefetch_locked(other, out.audio_16k_wav_b64)
 
     def _gap_ticks_for(self, role: str) -> int:
         lvl = str(self._hosts[role].backchannel_level or "mid").strip().lower()
@@ -820,7 +883,12 @@ class FishRealtimeDuplexPair:
             raise
 
     def inject_text(self, role: str, text: str, *, respond: bool = False) -> None:
-        """Queue a live beat or director cue for `role` on their next Thinker turn."""
+        """Queue a live beat or director cue for `role` on their next Thinker turn.
+
+        If `role`'s upcoming turn is already prefetched in the background while their
+        partner is speaking, invalidate that stale prefetch and regenerate it with the
+        new cue so timed beats and live director nudges take effect immediately.
+        """
         del respond
         clean = str(text or "").strip()
         if not clean:
@@ -828,6 +896,8 @@ class FishRealtimeDuplexPair:
         key = "host_b" if role == "host_b" else "host_a"
         with self._lock:
             self._hosts[key].pending_cues.append(clean)
+            if not self._closed and self._next_role == key and self._next_future is not None:
+                self._submit_prefetch_locked(key, self._next_partner_wav_b64)
 
     def is_in_reply(self, role: str) -> bool:
         key = "host_b" if role == "host_b" else "host_a"
@@ -853,20 +923,34 @@ class FishRealtimeDuplexPair:
                     break
                 time.sleep(min(0.025, rem))
 
-        # When both buffers are drained, wait for the prefetched next host turn (after a brief natural gap).
+        # When both buffers are drained, wait for the latest prefetched host turn (after a brief natural gap).
         if self._buffered_samples["host_a"] == 0 and self._buffered_samples["host_b"] == 0:
             if self._gap_ticks_left > 0:
                 self._gap_ticks_left -= 1
-            elif self._next_future is not None:
-                fut = self._next_future
-                self._next_future = None
-                while not fut.done():
-                    check_cancelled()
-                    time.sleep(0.02)
-                turn_out = fut.result()
-                if turn_out.audio_24k.size > 0 or turn_out.text:
-                    self._enqueue_turn_output(turn_out)
-                    self._gap_ticks_left = self._gap_ticks_for(turn_out.role)
+            else:
+                while True:
+                    with self._lock:
+                        fut = self._next_future
+                        expected_gen = self._prefetch_gen
+                    if fut is None:
+                        break
+                    while not fut.done():
+                        check_cancelled()
+                        with self._lock:
+                            if self._next_future is not fut:
+                                break
+                        time.sleep(0.02)
+                    with self._lock:
+                        if self._next_future is not fut:
+                            continue
+                        self._next_future = None
+                    turn_out = fut.result()
+                    if turn_out.gen != expected_gen:
+                        continue
+                    if turn_out.audio_24k.size > 0 or turn_out.text:
+                        self._enqueue_turn_output(turn_out)
+                        self._gap_ticks_left = self._gap_ticks_for(turn_out.role)
+                    break
 
         frame_a, pad_a = self._pop_frame("host_a", FRAME_SAMPLES)
         frame_b, pad_b = self._pop_frame("host_b", FRAME_SAMPLES)
@@ -880,10 +964,12 @@ class FishRealtimeDuplexPair:
         return DuplexTick(frame_a=frame_a, frame_b=frame_b, text_a=txt_a, text_b=txt_b, msg_a=msg_a, msg_b=msg_b)
 
     def close(self) -> None:
-        self._closed = True
-        if self._next_future is not None:
-            self._next_future.cancel()
-            self._next_future = None
+        with self._lock:
+            self._closed = True
+            self._prefetch_gen += 1
+            if self._next_future is not None:
+                self._next_future.cancel()
+                self._next_future = None
         self._pool.shutdown(wait=False, cancel_futures=True)
         try:
             self._http.close()

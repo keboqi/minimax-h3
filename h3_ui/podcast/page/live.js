@@ -182,9 +182,18 @@ window.H3PodcastLive = (() => {
     function renderLiveBeatsUI() {
       const listEl = $("live-beats-list");
       const countEl = $("live-beats-count");
+      const modeBadgeEl = $("live-beats-mode-badge");
       const clearBtn = $("btn-live-beats-clear");
       if (!listEl) return;
       const state = getState();
+      const curBackend = state.project?.serving?.backend;
+      const isTimedBackend = curBackend === "amphion_live" || curBackend === "fish_realtime1_mini";
+      if (modeBadgeEl) {
+        modeBadgeEl.textContent = isTimedBackend ? "Timed · Live inject" : "Embedded";
+        modeBadgeEl.title = isTimedBackend
+          ? "Beats fire automatically at their @s trigger time (or every ~22 s) and can be triggered immediately mid-call."
+          : "Beats are embedded into Haru's [Situation] card on start or live pivot.";
+      }
       const nameA = state.project?.speakers?.host_a?.name || "Host A";
       const nameB = state.project?.speakers?.host_b?.name || "Host B";
       const beats = liveSim.beats || [];
@@ -195,7 +204,9 @@ window.H3PodcastLive = (() => {
         listEl.replaceChildren(
           h("p", {
             class: "small muted live-beats-empty",
-            text: "Optional: queue ordered speaker beats (who says what next + delivery cue), then click Apply Live Pivot so hosts react right on cue.",
+            text: isTimedBackend
+              ? "Optional: queue timed speaker beats (auto-injected on schedule or immediately via Trigger — zero session teardown)."
+              : "Optional: queue ordered speaker beats (who says what next + delivery cue), then click Apply Live Pivot so hosts react right on cue.",
           }),
         );
         return;
