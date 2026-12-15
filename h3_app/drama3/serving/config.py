@@ -8,7 +8,7 @@ import os
 
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
-from h3_gpu import default_drama3_checkpoint, is_a100
+from h3_gpu import default_drama3_checkpoint, is_a100, is_l4
 from h3_models import DEFAULT_DRAMA3_COMFY_MODEL, DRAMA3_COMFY_MODELS
 
 BACKEND_SGLANG = "sglang"
@@ -104,12 +104,16 @@ def _normalize_comfy_experts(raw: str | None) -> str:
 def default_drama3_settings() -> Drama3GlobalSettings:
     """Resolve Drama 3 global defaults from environment variables and GPU profile."""
     env = os.environ
-    backend = _normalize_backend(env.get("H3_DRAMA3_BACKEND") or BACKEND_SGLANG)
+    l4 = is_l4()
+    default_backend = BACKEND_COMFYUI if l4 else BACKEND_SGLANG
+    default_comfy_model = "drama3_comfy_w4a8" if l4 else DEFAULT_DRAMA3_COMFY_MODEL
+    default_comfy_experts = "in RAM" if l4 else "in VRAM"
+    backend = _normalize_backend(env.get("H3_DRAMA3_BACKEND") or default_backend)
     sglang_checkpoint = _normalize_sglang_checkpoint(
         env.get("H3_DRAMA3_SGLANG_CHECKPOINT") or default_drama3_checkpoint()
     )
-    comfy_model = _normalize_comfy_model(env.get("H3_DRAMA3_COMFY_MODEL") or DEFAULT_DRAMA3_COMFY_MODEL)
-    comfy_experts = _normalize_comfy_experts(env.get("H3_DRAMA3_COMFY_EXPERTS") or "in VRAM")
+    comfy_model = _normalize_comfy_model(env.get("H3_DRAMA3_COMFY_MODEL") or default_comfy_model)
+    comfy_experts = _normalize_comfy_experts(env.get("H3_DRAMA3_COMFY_EXPERTS") or default_comfy_experts)
     return Drama3GlobalSettings(
         backend=backend,
         sglang_checkpoint=sglang_checkpoint,

@@ -77,6 +77,25 @@ class ViduS3PolicyAndProvisioningTests(unittest.TestCase):
         self.assertFalse(pro_rtx.recommended)
         self.assertTrue(pro_rtx.supported)
 
+        mini_l4_edit, pro_l4_edit = vidu_s3.vram_guidance("editing", env={"H3_GPU_PROFILE": "l4"})
+        self.assertTrue(mini_l4_edit.recommended)
+        self.assertTrue(mini_l4_edit.supported)
+        self.assertIn("24 GB L4", mini_l4_edit.note)
+        self.assertFalse(pro_l4_edit.recommended)
+        self.assertIn("24 GB L4", pro_l4_edit.note)
+
+        mini_l4_av, _ = vidu_s3.vram_guidance("avatar", env={"H3_GPU_PROFILE": "l4"})
+        self.assertFalse(mini_l4_av.recommended)
+        self.assertFalse(mini_l4_av.supported)
+        self.assertIn("24 GB L4", mini_l4_av.note)
+
+        mini_l40s_av, pro_l40s_av = vidu_s3.vram_guidance("avatar", env={"H3_GPU_PROFILE": "l40s"})
+        self.assertTrue(mini_l40s_av.recommended)
+        self.assertTrue(mini_l40s_av.supported)
+        self.assertIn("48 GB L40S", mini_l40s_av.note)
+        self.assertFalse(pro_l40s_av.recommended)
+        self.assertIn("48 GB L40S", pro_l40s_av.note)
+
         for large in ("h200", "b200", "b300"):
             mini_lg, pro_lg = vidu_s3.vram_guidance("avatar", env={"H3_GPU_PROFILE": large})
             self.assertTrue(mini_lg.recommended)

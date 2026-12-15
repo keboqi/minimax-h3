@@ -194,10 +194,31 @@ def vram_guidance(
     pro_gb = 76.1 if task == TASK_EDITING else 82.8
     refiner_gb = 7.9 if task == TASK_EDITING else 15.6
 
-    mini_note = (
-        f"Default single-GPU model (~{mini_gb:.1f} GB backbone + {refiner_gb:.1f} GB refiner, staged). "
-        + ("Auto-uses BF16 backbone on B300 to avoid INT8 dispatch." if b300 else "Fits all supported GPUs (80–288 GB).")
-    )
+    mini_recommended = True
+    mini_supported = True
+    if profile == "l4":
+        if task == TASK_AVATAR:
+            mini_recommended = False
+            mini_supported = False
+            mini_note = (
+                f"Avatar Mini (~{mini_gb:.1f} GB backbone + {refiner_gb:.1f} GB refiner, staged) "
+                "exceeds 24 GB L4 VRAM; deploy on L40S (48 GB) or larger."
+            )
+        else:
+            mini_note = (
+                f"Default single-GPU model (~{mini_gb:.1f} GB backbone + {refiner_gb:.1f} GB refiner, staged). "
+                "Fits tight on 24 GB L4; use Fast draft (1×) for short clips."
+            )
+    elif profile == "l40s":
+        mini_note = (
+            f"Default single-GPU model (~{mini_gb:.1f} GB backbone + {refiner_gb:.1f} GB refiner, staged). "
+            "Fits 48 GB L40S."
+        )
+    else:
+        mini_note = (
+            f"Default single-GPU model (~{mini_gb:.1f} GB backbone + {refiner_gb:.1f} GB refiner, staged). "
+            + ("Auto-uses BF16 backbone on B300 to avoid INT8 dispatch." if b300 else "Fits all supported GPUs (48–288 GB).")
+        )
     if large:
         pro_note = (
             f"125B–133B MoE W4A8 (~{pro_gb:.1f} GB backbone + {refiner_gb:.1f} GB refiner, staged). "
@@ -209,8 +230,9 @@ def vram_guidance(
             "H200 (141 GB), B200 (192 GB), or B300 (288 GB) is recommended."
         )
     else:
+        vram_label = {"l4": "24 GB", "l40s": "48 GB"}.get(profile, "80 GB")
         pro_note = (
-            f"MoE W4A8 (~{pro_gb:.1f} GB backbone). Too large for 80 GB {profile.upper()} without OOM risk; "
+            f"MoE W4A8 (~{pro_gb:.1f} GB backbone). Too large for {vram_label} {profile.upper()} without OOM risk; "
             "use Mini here or deploy on H200 / B200 / B300."
         )
 
@@ -218,8 +240,8 @@ def vram_guidance(
         VariantGuidance(
             variant=VARIANT_MINI,
             label="Mini (Dense · Default)",
-            recommended=True,
-            supported=True,
+            recommended=mini_recommended,
+            supported=mini_supported,
             gemm_backend="bf16" if b300 else "int8",
             approx_backbone_gb=mini_gb,
             approx_refiner_gb=refiner_gb,

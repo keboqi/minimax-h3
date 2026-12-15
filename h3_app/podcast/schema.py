@@ -27,7 +27,7 @@ from h3_app.audio.music import (
 )
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
-from h3_gpu import HARU_DEFAULT_CONTEXT_TOKENS, normalize_haru_context_tokens
+from h3_gpu import HARU_DEFAULT_CONTEXT_TOKENS, gpu_profile, haru_max_context_tokens, normalize_haru_context_tokens
 
 from .sfx_policy import (
     SFX_END_ANCHOR_ROLES,
@@ -324,11 +324,12 @@ def default_port_for_backend(backend: str) -> int:
 
 
 def default_model_for_backend(backend: str) -> str:
+    profile = gpu_profile()
     if backend == "amphion_live":
-        return AMPHION_DEFAULT_MODEL
+        return _AMPHION_MODEL_ALIASES["4b"] if profile == "l4" else AMPHION_DEFAULT_MODEL
     if backend == "fish_realtime1_mini":
         return FISH_REALTIME_DEFAULT_MODEL
-    return _HARU_MODEL_ALIASES["nvfp4"]
+    return _HARU_MODEL_ALIASES["4b"] if profile in {"l4", "l40s"} else _HARU_MODEL_ALIASES["nvfp4"]
 
 
 def default_serving() -> dict[str, Any]:
@@ -341,24 +342,25 @@ def default_serving() -> dict[str, Any]:
         par = max(1, min(MAX_PARALLEL_SCENES, int(raw_par)))
     except ValueError:
         par = default_par
+    default_model = default_model_for_backend(backend)
     if backend == "amphion_live":
-        raw_model = os.getenv("H3_PODCAST_AMPHION_MODEL", os.getenv("H3_PODCAST_HARU_MODEL", AMPHION_DEFAULT_MODEL)).strip()
-        model_path = _AMPHION_MODEL_ALIASES.get(raw_model.lower(), raw_model) or AMPHION_DEFAULT_MODEL
+        raw_model = os.getenv("H3_PODCAST_AMPHION_MODEL", os.getenv("H3_PODCAST_HARU_MODEL", default_model)).strip()
+        model_path = _AMPHION_MODEL_ALIASES.get(raw_model.lower(), raw_model) or default_model
         default_port = int(os.getenv("H3_PODCAST_AMPHION_PORT", os.getenv("H3_PODCAST_HARU_PORT", str(AMPHION_DEFAULT_PORT))))
         endpoint_url = os.getenv("H3_PODCAST_AMPHION_URL", os.getenv("H3_PODCAST_HARU_URL", ""))
         default_ctx = 16384
     elif backend == "fish_realtime1_mini":
-        raw_model = os.getenv("H3_PODCAST_FISH_MODEL", os.getenv("H3_PODCAST_HARU_MODEL", FISH_REALTIME_DEFAULT_MODEL)).strip()
-        model_path = _FISH_REALTIME_MODEL_ALIASES.get(raw_model.lower(), raw_model) or FISH_REALTIME_DEFAULT_MODEL
+        raw_model = os.getenv("H3_PODCAST_FISH_MODEL", os.getenv("H3_PODCAST_HARU_MODEL", default_model)).strip()
+        model_path = _FISH_REALTIME_MODEL_ALIASES.get(raw_model.lower(), raw_model) or default_model
         default_port = int(os.getenv("H3_PODCAST_FISH_PORT", os.getenv("H3_PODCAST_HARU_PORT", str(FISH_REALTIME_DEFAULT_PORT))))
         endpoint_url = os.getenv("H3_PODCAST_FISH_URL", os.getenv("H3_PODCAST_HARU_URL", ""))
         default_ctx = 8192
     else:
-        raw_model = os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-122B-A10B-Preview-NVFP4").strip()
-        model_path = _HARU_MODEL_ALIASES.get(raw_model.lower(), raw_model) or _HARU_MODEL_ALIASES["nvfp4"]
+        raw_model = os.getenv("H3_PODCAST_HARU_MODEL", default_model).strip()
+        model_path = _HARU_MODEL_ALIASES.get(raw_model.lower(), raw_model) or default_model
         default_port = int(os.getenv("H3_PODCAST_HARU_PORT", str(default_port_for_backend(backend))))
         endpoint_url = os.getenv("H3_PODCAST_HARU_URL", "")
-        default_ctx = HARU_DEFAULT_CONTEXT_TOKENS
+        default_ctx = min(HARU_DEFAULT_CONTEXT_TOKENS, haru_max_context_tokens())
     raw_ctx = os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip()
     if backend == "fish_realtime1_mini":
         try:

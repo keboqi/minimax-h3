@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from h3_gpu import DATACENTER_PROFILES, gpu_profile
+from h3_gpu import NO_NVENC_PROFILES, gpu_profile
 
 from h3_app.catalog import COMFY_UPSCALE_OPTIONS
 from h3_app.config import RuntimeConfig
@@ -366,9 +366,10 @@ def libx264_preset(default: str = "fast") -> str:
 
 def has_encoder(name: str) -> bool:
     # A listed NVENC codec can still fail to open on GPUs without encoder
-    # hardware (such as H100/H200/B200/B300), or when the container lacks driver access.
+    # hardware (such as A100/H100/H200/B200/B300), or when the container lacks driver access.
+    # L4 and L40S include Ada NVENC hardware and are probed normally.
     profile = gpu_profile()
-    if name.lower().endswith("_nvenc") and profile in DATACENTER_PROFILES:
+    if name.lower().endswith("_nvenc") and profile in NO_NVENC_PROFILES:
         return False
     cache_key = (name, profile)
     if cache_key in _ENCODER_CACHE:

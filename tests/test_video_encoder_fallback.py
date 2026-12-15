@@ -88,6 +88,14 @@ class EncoderSelectionTests(unittest.TestCase):
             self.assertEqual(encoder, "libx264")
             self.assertEqual(options, {"preset": "fast", "crf": "23"})
             module.CodecContext.create.assert_called_once_with("libx264", "w")
+        for profile in ("l4", "l40s"):
+            hardware = Mock()
+            module = SimpleNamespace(CodecContext=SimpleNamespace(create=Mock(return_value=hardware)))
+            node, _ = load_saver(module)
+            with patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False):
+                encoder, _ = node._select_encoder(1280, 720, Fraction(24), "p4", 23)
+            self.assertEqual(encoder, "h264_nvenc", profile)
+            module.CodecContext.create.assert_called_once_with("h264_nvenc", "w")
 
     def test_missing_both_encoders_reports_both_errors(self):
         module = SimpleNamespace(CodecContext=SimpleNamespace(create=Mock(side_effect=ValueError("codec missing"))))
@@ -113,13 +121,21 @@ class EncoderSelectionTests(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs["timeout"], 15)
 
     def test_ffmpeg_nvenc_probe_skipped_on_datacenter_profiles_and_preset_defaults_fast(self):
-        for profile in ("h100", "h200", "b200", "b300"):
+        for profile in ("a100", "h100", "h200", "b200", "b300"):
             clear_encoder_cache()
             with patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False), patch(
                 "h3_app.media_tools.run_media_process"
             ) as run:
                 self.assertFalse(has_encoder("h264_nvenc"))
                 run.assert_not_called()
+        for profile in ("l4", "l40s"):
+            clear_encoder_cache()
+            with patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False), patch(
+                "h3_app.media_tools.run_media_process",
+                return_value=subprocess.CompletedProcess([], 0, "", ""),
+            ) as run:
+                self.assertTrue(has_encoder("h264_nvenc"), profile)
+                run.assert_called_once()
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("H3_LIBX264_PRESET", None)
             self.assertEqual(libx264_preset(), "fast")

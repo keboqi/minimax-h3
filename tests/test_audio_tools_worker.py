@@ -181,7 +181,7 @@ class WorkerTests(unittest.TestCase):
             self.assertFalse(worker.flash_attention())
 
     def test_datacenter_profiles_use_sdpa_and_kernel_probe_failures_fall_back(self):
-        for profile in ("h100", "h200", "b200", "b300"):
+        for profile in ("l4", "l40s", "h100", "h200", "b200", "b300"):
             worker = worker_module.Worker(self.root)
             with patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False), patch("builtins.print"):
                 self.assertFalse(worker.flash_attention(), profile)

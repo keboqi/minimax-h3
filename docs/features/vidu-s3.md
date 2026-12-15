@@ -13,7 +13,7 @@ Upstream Vidu S3 CLI scripts launch across 4 GPUs with `torchrun`. Prism Studio'
 
 | Variant | Editing Backbone + Refiner | Avatar Backbone + Refiner | Recommended GPUs |
 | --- | --- | --- | --- |
-| **Mini (Default)** | `16.8 GB` + `7.9 GB` (INT8; BF16 auto on B300) | `24.5 GB` + `15.6 GB` (INT8; BF16 auto on B300) | All supported GPUs: A100 80 GB, H100, RTX PRO 6000, H200, B200, B300 |
+| **Mini (Default)** | `16.8 GB` + `7.9 GB` (INT8; BF16 auto on B300) | `24.5 GB` + `15.6 GB` (INT8; BF16 auto on B300) | Editing: L4 (24 GB, tight / Fast draft), L40S (48 GB), A100 80 GB, H100, RTX PRO 6000, H200, B200, B300 · Avatar: L40S (48 GB) and larger |
 | **Pro (Optional)** | `76.1 GB` + `7.9 GB` (W4A8 MoE) | `82.8 GB` + `15.6 GB` (W4A8 MoE) | **H200 (141 GB), B200 (192 GB), B300 (288 GB)** (tight on 96 GB) |
 
 Checkpoints download lazily on first use into `ComfyUI/models/vidu_s3/` (or can be pre-downloaded in Workshop's **Models** tab under the **Vidu S3** group). Requires Hugging Face access (`HF_TOKEN`) to `GensPI/Vidu-S3` and accepted terms on `google/t5gemma-9b-9b-prefixlm-it`.

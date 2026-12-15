@@ -1,7 +1,7 @@
 # Prism Studio
 
 A creative workspace for video, images, music, and audio production, with a
-standalone Gradio interface and deployment toolkit for RTX PRO 6000, A100 80 GB, H100, H200, B200, and B300 GPUs.
+standalone Gradio interface and deployment toolkit for RTX PRO 6000, L4, L40S, A100 80 GB, H100, H200, B200, and B300 GPUs.
 Prism Studio brings multiple generation engines together with shared media
 and jobs. It provisions ComfyUI, the required models, and acceleration
 tools for local and Modal deployments.
@@ -201,26 +201,29 @@ backends; GPU inference and deployment are validated separately.
 
 - Linux or WSL2 with Bash
 - Python 3.12
-- An RTX PRO 6000, A100 80 GB, H100, H200, B200, or B300, with a compatible CUDA 13 driver (580.65.06+ on Linux)
+- An RTX PRO 6000, L4, L40S, A100 80 GB, H100, H200, B200, or B300, with a compatible CUDA 13 driver (580.65.06+ on Linux)
 - Git, FFmpeg, and enough disk space for ComfyUI and the model set
 - An NVIDIA driver/GPU for generation; NVENC is optional for faster video encoding
 - Hugging Face access to every configured model repository
 
 The Terminal and Colab launchers detect the GPU before setup and model downloads.
-On Modal, set `H3_MODAL_GPU` at deploy time to `H100`, `H200`, `B200`, `B300`, or
+On Modal, set `H3_MODAL_GPU` at deploy time to `L4`, `L40S`, `H100`, `H200`, `B200`, `B300`, or
 `A100-80GB`. The default is `RTX-PRO-6000`.
 
 | GPU | FLUX 3 and profile-specific text encoder | Stage offload | Attention choices | Drama 3 default |
 | --- | --- | --- | --- | --- |
 | RTX PRO 6000 | NVFP4 | Off | Sage 2, Kitchen, SLA, Veda, Sol-Attn, Auto | FP8 |
+| L4 (24 GB) | INT8 ConvRot | On | PyTorch, SLA, Auto | ComfyUI W4A8 (experts in RAM) |
+| L40S (48 GB) | INT8 ConvRot | On | PyTorch, SLA, Auto | INT4 |
 | A100 80 GB | INT8 ConvRot | On | PyTorch, SLA, Auto | INT4, eager prefill |
 | H100 | INT8 ConvRot | On | PyTorch, SLA, Auto | FP8 |
 | H200 | INT8 ConvRot | Off | PyTorch, SLA, Auto | FP8 |
 | B200 | NVFP4 | Off | PyTorch, SLA, Auto | FP8 |
 | B300 | NVFP4 | Off | PyTorch, SLA, Auto | FP8 |
 
-The Studio starts with the INT8 ConvRot text encoder on RTX PRO 6000, A100, H100, H200, and B200; on B300 it automatically defaults to non-INT8 (BF16 / FP16 / NVFP4) models across H3, ReCaVSR, SeedVR2, LTX-2.5, Music 3, YuE 2, MOSS-Image, and Qwen Image 2.1.
+The Studio starts with the INT8 ConvRot text encoder on RTX PRO 6000, L4, L40S, A100, H100, H200, and B200; on B300 it automatically defaults to non-INT8 (BF16 / FP16 / NVFP4) models across H3, ReCaVSR, SeedVR2, LTX-2.5, Music 3, YuE 2, MOSS-Image, and Qwen Image 2.1.
 The pinned SageAttention wheel targets the RTX PRO 6000's SM120 architecture.
+L4 and L40S retain hardware NVENC probing for H.264 output and default Podcast to Haru-4B (plus AmphionLive 4B on L4).
 B200 and B300 support NVFP4 and use PyTorch for dense attention. Nemotron NVFP4 is
 available on Linux with any Blackwell profile. Video encoding falls back to
 CPU libx264 when NVENC is unavailable.
@@ -378,7 +381,7 @@ modal deploy modal_h3.py
 ```
 
 By default `modal_h3.py` provisions `RTX-PRO-6000`. Set `H3_MODAL_GPU` to
-`A100-80GB`, `H100`, `H200`, `B200`, or `B300` before `modal deploy` to target another
+`L4`, `L40S`, `A100-80GB`, `H100`, `H200`, `B200`, or `B300` before `modal deploy` to target another
 supported GPU profile.
 
 Keep `h3_modal_image.py` and `h3_modal_sources.py` beside the deploy scripts.

@@ -56,6 +56,8 @@ class ModalImageSetupTests(unittest.TestCase):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         expected = {
             "RTX-PRO-6000": "default",
+            "L4": "l4",
+            "L40S": "l40s",
             "A100-40GB": "a100",
             "A100-80GB": "a100",
             "A100": "a100",
@@ -67,6 +69,8 @@ class ModalImageSetupTests(unittest.TestCase):
         self.assertEqual(self.namespace["GPU_PROFILES"], expected)
         for gpu_arg, expected_profile in (
             ("rtx-pro-6000", "default"),
+            ("l4", "l4"),
+            ("l40s", "l40s"),
             ("a100-40gb", "a100"),
             ("a100-80gb", "a100"),
             ("a100", "a100"),
@@ -309,6 +313,8 @@ class ModalLifecycleTests(unittest.TestCase):
     def test_start_comfy_attention_flag_and_log_follow_dense_backend(self):
         for profile, dense, expected_flag, expected_label in (
             ("default", "comfy-kitchen", "--use-ck-attention", "Comfy Kitchen"),
+            ("l4", "pytorch", "--use-pytorch-cross-attention", "PyTorch"),
+            ("l40s", "pytorch", "--use-pytorch-cross-attention", "PyTorch"),
             ("a100", "pytorch", "--use-pytorch-cross-attention", "PyTorch"),
             ("h100", "pytorch", "--use-pytorch-cross-attention", "PyTorch"),
             ("h200", "pytorch", "--use-pytorch-cross-attention", "PyTorch"),
@@ -367,7 +373,7 @@ class ModalLifecycleTests(unittest.TestCase):
             "GPT_IMAGE_SECRET_ENVS": (),
         }
         exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), ns)
-        for profile in ("default", "", "unknown", "a100", "h100", "h200", "b200", "b300"):
+        for profile in ("default", "", "unknown", "l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             with patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False):
                 env = ns["service_env"]()
             if profile in {"default", "", "unknown"}:

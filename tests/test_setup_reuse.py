@@ -72,6 +72,7 @@ class SetupReuseTests(unittest.TestCase):
 
     def test_gpu_reassignment_invalidates_across_flavors_and_reuses_within_datacenter(self):
         invalidating = (
+            ("default", "l4"), ("l40s", "default"),
             ("default", "a100"), ("a100", "default"),
             ("default", "h100"), ("b300", "default"),
         )
@@ -83,7 +84,7 @@ class SetupReuseTests(unittest.TestCase):
                 self.assertFalse(setup.setup_is_current(self.install), (source, target))
 
         reusable = (
-            ("h100", "h200"), ("h200", "b200"), ("b200", "b300"), ("b300", "a100"),
+            ("l4", "l40s"), ("l40s", "a100"), ("h100", "h200"), ("h200", "b200"), ("b200", "b300"), ("b300", "a100"),
         )
         for source, target in reusable:
             with patch.dict(os.environ, H3_GPU_PROFILE=source):
@@ -96,6 +97,8 @@ class SetupReuseTests(unittest.TestCase):
         arguments = ["setup_h3.py", "--install-dir", str(self.install), "--refresh", "--skip-cjk-font"]
         for profile, override, expect_trt in (
             ("default", None, True),
+            ("l4", None, False),
+            ("l40s", None, False),
             ("h100", None, False),
             ("b200", None, False),
             ("b300", None, False),

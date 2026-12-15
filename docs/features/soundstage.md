@@ -669,18 +669,18 @@ and `h3_requirements.py` rather than in this guide.
 
 Drama 3 supports two global serving backends configured under **System → Drama 3 serving** (persisted server-side for Soundstage, Voice Design, and Dubbing):
 
-- **SGLang-Omni (parallel)**: Best for parallel batch throughput; supports `fp8` (`fishaudio/drama-3`, SM89+: RTX PRO 6000, H100, H200, B200, and B300) and `int4` (`fishaudio/drama-3-int4`, default on A100). Requires Linux and a CUDA GPU.
-- **ComfyUI (sequential, fast start)**: Uses [`PedroMarinhoDev/Drama-3-ComfyUI`](https://huggingface.co/PedroMarinhoDev/Drama-3-ComfyUI) (`FP8`, `INT8`, `W6A8`, and `W4A8` expert quantizations + `drama3_codec.safetensors`) via the `ComfyUI-Drama3` custom nodes. Generates chunks sequentially one by one, trading parallel batching for fast startup across all supported GPUs (RTX PRO 6000, A100, H100, H200, B200, and B300).
+- **SGLang-Omni (parallel)**: Best for parallel batch throughput; supports `fp8` (`fishaudio/drama-3`, SM89+: RTX PRO 6000, H100, H200, B200, and B300) and `int4` (`fishaudio/drama-3-int4`, default on L40S and A100). Requires Linux and a CUDA GPU.
+- **ComfyUI (sequential, fast start)**: Uses [`PedroMarinhoDev/Drama-3-ComfyUI`](https://huggingface.co/PedroMarinhoDev/Drama-3-ComfyUI) (`FP8`, `INT8`, `W6A8`, and `W4A8` expert quantizations + `drama3_codec.safetensors`) via the `ComfyUI-Drama3` custom nodes. Generates chunks sequentially one by one, trading parallel batching for fast startup across all supported GPUs (default on L4 with `W4A8` + experts in RAM; also supported on L40S, RTX PRO 6000, A100, H100, H200, B200, and B300).
 
 SGLang configuration uses these environment variables:
 
 | Variable | Default |
 | --- | --- |
-| `H3_DRAMA3_BACKEND` | `sglang` (`sglang` or `comfyui`) |
-| `H3_DRAMA3_SGLANG_CHECKPOINT` | `fp8` (official `fishaudio/drama-3` on RTX PRO 6000, H100, H200, B200, B300); `int4` for official `fishaudio/drama-3-int4` (default on A100) |
-| `H3_DRAMA3_SGLANG_PREFILL_GRAPH` | `disabled` on A100 (eager prefill); `breakable` on RTX PRO 6000, H100, H200, B200, and B300 |
-| `H3_DRAMA3_COMFY_MODEL` | `drama3_comfy_fp8` (`drama3_comfy_fp8`, `drama3_comfy_int8`, `drama3_comfy_w6a8`, `drama3_comfy_w4a8`) |
-| `H3_DRAMA3_COMFY_EXPERTS` | `in VRAM` (`in VRAM` or `in RAM`) |
+| `H3_DRAMA3_BACKEND` | `comfyui` on L4; `sglang` elsewhere (`sglang` or `comfyui`) |
+| `H3_DRAMA3_SGLANG_CHECKPOINT` | `fp8` (official `fishaudio/drama-3` on RTX PRO 6000, H100, H200, B200, B300); `int4` for official `fishaudio/drama-3-int4` (default on L4, L40S, and A100) |
+| `H3_DRAMA3_SGLANG_PREFILL_GRAPH` | `disabled` on A100 (eager prefill); `breakable` on RTX PRO 6000, L4, L40S, H100, H200, B200, and B300 |
+| `H3_DRAMA3_COMFY_MODEL` | `drama3_comfy_w4a8` on L4; `drama3_comfy_fp8` elsewhere (`drama3_comfy_fp8`, `drama3_comfy_int8`, `drama3_comfy_w6a8`, `drama3_comfy_w4a8`) |
+| `H3_DRAMA3_COMFY_EXPERTS` | `in RAM` on L4; `in VRAM` elsewhere (`in VRAM` or `in RAM`) |
 | `H3_DRAMA3_SGLANG_ENGINE_MEMORY` | the checkpoint's weights plus 12 GiB, as a share of GPU memory |
 | `H3_DRAMA3_SGLANG_CODEC_MEMORY` | `0.08` of GPU memory |
 | `H3_DRAMA3_SGLANG_MAX_SEQS` | `32` |

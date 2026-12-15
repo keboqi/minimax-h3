@@ -124,7 +124,7 @@ class Worker:
         torch = self.torch()
         return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
-    _DATACENTER_PROFILES = frozenset({"a100", "h100", "h200", "b200", "b300"})
+    _DATACENTER_PROFILES = frozenset({"l4", "l40s", "a100", "h100", "h200", "b200", "b300"})
 
     def flash_attention(self) -> bool:
         if self._flash is None:

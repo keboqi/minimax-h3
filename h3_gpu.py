@@ -23,7 +23,8 @@ def is_cpu_only() -> bool:
     return os.environ.get(CPU_ONLY_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-DATACENTER_PROFILES = frozenset({"a100", "h100", "h200", "b200", "b300"})
+DATACENTER_PROFILES = frozenset({"l4", "l40s", "a100", "h100", "h200", "b200", "b300"})
+NO_NVENC_PROFILES = frozenset({"a100", "h100", "h200", "b200", "b300"})
 LARGE_VRAM_PROFILES = frozenset({"h200", "b200", "b300"})
 
 HARU_DEFAULT_CONTEXT_TOKENS = 32768
@@ -43,6 +44,14 @@ def gpu_profile(env: Mapping[str, str] | None = None) -> str:
     source = os.environ if env is None else env
     profile = str(source.get("H3_GPU_PROFILE", "")).strip().lower()
     return profile if profile in DATACENTER_PROFILES else "default"
+
+
+def is_l4() -> bool:
+    return gpu_profile() == "l4"
+
+
+def is_l40s() -> bool:
+    return gpu_profile() == "l40s"
 
 
 def is_a100() -> bool:
@@ -68,7 +77,7 @@ def uses_pytorch_attention(env: Mapping[str, str] | None = None) -> bool:
 
 
 def default_stage_model_offload() -> bool:
-    return gpu_profile() in {"a100", "h100"}
+    return gpu_profile() in {"l4", "l40s", "a100", "h100"}
 
 
 def requires_bf16_stage_offload() -> bool:
@@ -84,7 +93,7 @@ def default_flux3_model() -> str:
 
 
 def default_drama3_checkpoint() -> str:
-    return "int4" if is_a100() else "fp8"
+    return "int4" if gpu_profile() in {"l4", "l40s", "a100"} else "fp8"
 
 
 def haru_max_context_tokens(
@@ -94,8 +103,8 @@ def haru_max_context_tokens(
 ) -> int:
     """Maximum safe Haru ``max_model_len`` for the active GPU profile or VRAM tier.
 
-    RTX PRO 6000 (96 GB, ``default``) and 80 GB A100/H100 peak at 32K so Haru-122B NVFP4
-    stays within its ~86 GiB footprint. H200 (141 GB) peaks at 128K; B200/B300 (180–288 GB)
+    L4 (24 GB) peaks at 16K (for Haru-4B). L40S (48 GB), RTX PRO 6000 (96 GB, ``default``),
+    and 80 GB A100/H100 peak at 32K. H200 (141 GB) peaks at 128K; B200/B300 (180–288 GB)
     unlock the full 256K (262,144) architectural limit.
     """
     profile = gpu_profile(env)
@@ -103,13 +112,17 @@ def haru_max_context_tokens(
         return 262144
     if profile == "h200":
         return 131072
-    if profile in {"a100", "h100"}:
+    if profile == "l4":
+        return 16384
+    if profile in {"l40s", "a100", "h100"}:
         return 32768
     if gpu_total_gib is not None:
         if gpu_total_gib >= 175.0:
             return 262144
         if gpu_total_gib >= 130.0:
             return 131072
+        if gpu_total_gib < 30.0:
+            return 16384
     return HARU_DEFAULT_CONTEXT_TOKENS
 
 
@@ -218,12 +231,12 @@ def detect_profile(*, colab: bool = False) -> str:
                 enough_memory = False
             if enough_memory or not colab:
                 return "a100"
-        elif match := re.search(r"\b(H100|H200|B200|B300)\b", name.upper()):
+        elif match := re.search(r"\b(L4|L40S|H100|H200|B200|B300)\b", name.upper()):
             return match.group(1).lower()
         elif "RTX PRO 6000" in name.upper():
             return "default"
     if colab:
-        raise ValueError("The Studio needs RTX PRO 6000, A100 (40 GB or 80 GB), H100, H200, B200 or B300. Select a supported GPU or use Workshop.")
+        raise ValueError("The Studio needs RTX PRO 6000, L4, L40S, A100 (40 GB or 80 GB), H100, H200, B200 or B300. Select a supported GPU or use Workshop.")
     return "default"
 
 

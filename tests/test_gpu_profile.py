@@ -15,7 +15,7 @@ import h3_gpu
 
 class GpuProfileTests(unittest.TestCase):
     def test_datacenter_drivers_require_cuda13_compatible_release(self):
-        for profile in ("a100", "h100", "h200", "b200", "b300"):
+        for profile in ("l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             for driver in ("580.65.06", "580.126.16", "590.10.1"):
                 with patch.object(subprocess, "check_output", return_value=driver):
                     h3_gpu.verify_cuda13_driver(profile)
@@ -38,6 +38,9 @@ class GpuProfileTests(unittest.TestCase):
             ('NVIDIA A100 80GB PCIe, 81159 MiB, 580.126.16', True, True, ''),
             ('NVIDIA A100-SXM4-40GB, 40960 MiB, 580.126.16', True, True, ''),
             ('NVIDIA RTX PRO 6000, 97887 MiB, 580.126.16', True, False, ''),
+            ('NVIDIA L4, 23034 MiB, 580.126.16', True, False, 'L4'),
+            ('NVIDIA L40S, 46068 MiB, 580.126.16', True, False, 'L40S'),
+            ('NVIDIA L40, 46068 MiB, 580.126.16', False, False, ''),
             ('NVIDIA H100 80GB HBM3, 81559 MiB, 580.126.16', True, False, 'H100'),
             ('NVIDIA H200 NVL, 143771 MiB, 580.126.16', True, False, 'H200'),
             ('NVIDIA B200, 183359 MiB, 580.126.16', True, False, 'B200'),
@@ -58,6 +61,9 @@ class GpuProfileTests(unittest.TestCase):
 
     def test_detection_handles_missing_or_multiple_gpus(self):
         for output, expected in (
+            ("NVIDIA L4\n", "l4"),
+            ("NVIDIA L40S\n", "l40s"),
+            ("NVIDIA L40\n", "default"),
             ("NVIDIA A100-SXM4-80GB\n", "a100"),
             ("NVIDIA H100 80GB HBM3\n", "h100"),
             ("NVIDIA H100 NVL\n", "h100"),
@@ -77,15 +83,18 @@ class GpuProfileTests(unittest.TestCase):
             self.assertEqual(h3_gpu.detect_profile(), "default")
 
     def test_colab_detection_rejects_small_unknown_missing_and_multiple_gpus(self):
-        for gpu in ("", "NVIDIA T4, 15360",
+        for gpu in ("", "NVIDIA T4, 15360", "NVIDIA L40, 46068",
                     "NVIDIA A100, unknown", "NVIDIA RTX A1000, 81920",
                     "NVIDIA GH200, 97887", "NVIDIA GB200, 192000", "NVIDIA GB300, 294912",
+                    "NVIDIA L4, 23034\nNVIDIA L4, 23034",
                     "NVIDIA A100, 81920\nNVIDIA A100, 81920",
                     "NVIDIA H100 80GB HBM3, 81559\nNVIDIA H100 80GB HBM3, 81559"):
             with patch.object(subprocess, "check_output", return_value=gpu):
                 with self.assertRaisesRegex(ValueError, 'Studio needs'):
                     h3_gpu.detect_profile(colab=True)
-        for gpu, profile in (("NVIDIA A100-SXM4-40GB, 40960", "a100"),
+        for gpu, profile in (("NVIDIA L4, 23034", "l4"),
+                             ("NVIDIA L40S, 46068", "l40s"),
+                             ("NVIDIA A100-SXM4-40GB, 40960", "a100"),
                              ("NVIDIA A100-SXM4-80GB, 81920", "a100"),
                              ("NVIDIA A100 80GB PCIe, 81159", "a100"),
                              ("NVIDIA H100 80GB HBM3, 81559", "h100"),
@@ -100,7 +109,7 @@ class GpuProfileTests(unittest.TestCase):
     def test_datacenter_attention_aliases_resolve_and_deactivate_sol_controls(self):
         from h3_app.settings import GenerationRequest, SamplingSettings, resolve_settings
         sol_fields = {"sol_tau", "sol_thresh_type", "sol_exact_mode", "sol_dense_steps"}
-        for profile in ("a100", "h100", "h200", "b200", "b300"):
+        for profile in ("l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             with patch.dict(os.environ, H3_GPU_PROFILE=profile):
                 for mode, expected in (("sla", "SLA"), (" sparse-linear ", "SLA"),
                                        ("Auto", "Auto"), ("dense", "PyTorch"),
@@ -122,7 +131,9 @@ from h3_app.catalog import DEFAULT_MOSS_IMAGE_PRESET, DEFAULT_RECAVSR_OPTION, QW
 from h3_app.settings import DEFAULT_PRESET, preset_settings
 from h3_app.generation.requests import Flux3Request
 from h3_app.audio.serving import default_breeze_settings
+from h3_app.drama3.serving.config import default_drama3_settings
 from h3_app.drama3.serving.server import ServerSettings
+from h3_app.podcast.schema import default_model_for_backend, default_serving
 from h3_prepare import h3_model_keys
 from h3_models import (
     DEFAULT_BREEZE_TTS2_COMFY_MODEL, DEFAULT_LTX25_MODEL, DEFAULT_MOSS_IMAGE_MODEL,
@@ -140,7 +151,13 @@ print(json.dumps(dict(
     preset=preset_settings('Singularity','Turbo').text_encoder,
     preset_offload=preset_settings('Fast','Turbo').stage_model_offload,
     flux=Flux3Request('test').model_choice, drama=ServerSettings.from_environment(runtime).checkpoint,
+    drama_backend=default_drama3_settings().backend,
+    drama_comfy_model=default_drama3_settings().comfy_model,
+    drama_comfy_experts=default_drama3_settings().comfy_experts,
     drama_prefill=ServerSettings.from_environment(runtime).prefill_cuda_graph,
+    haru_model=default_model_for_backend('haru_vllm'),
+    amphion_model=default_model_for_backend('amphion_live'),
+    haru_ctx=default_serving()['max_model_len'],
     seedvr2=DEFAULT_SEEDVR2_MODEL, ltx25=DEFAULT_LTX25_MODEL,
     music3=DEFAULT_MUSIC3_MODEL, yue2=DEFAULT_YUE2_MODEL,
     moss_preset=DEFAULT_MOSS_IMAGE_PRESET, moss_model=DEFAULT_MOSS_IMAGE_MODEL,
@@ -150,19 +167,28 @@ print(json.dumps(dict(
     preload=PRELOAD_MODEL_KEYS, prepare=h3_model_keys(), attention=attention_choices(),
 )))
 """
-        for profile in ("default", "a100", "h100", "h200", "b200", "b300"):
+        for profile in ("default", "l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             env = dict(os.environ, H3_GPU_PROFILE=profile)
+            env.pop("H3_DRAMA3_BACKEND", None)
+            env.pop("H3_DRAMA3_COMFY_MODEL", None)
+            env.pop("H3_DRAMA3_COMFY_EXPERTS", None)
             env.pop("H3_DRAMA3_SGLANG_CHECKPOINT", None)
             env.pop("H3_DRAMA3_SGLANG_PREFILL_GRAPH", None)
             env.pop("H3_BREEZE_BACKEND", None)
             env.pop("H3_BREEZE_COMFY_MODEL", None)
+            env.pop("H3_PODCAST_HARU_BACKEND", None)
+            env.pop("H3_PODCAST_HARU_MODEL", None)
+            env.pop("H3_PODCAST_HARU_MAX_MODEL_LEN", None)
+            env.pop("H3_PODCAST_AMPHION_MODEL", None)
             result = subprocess.run([sys.executable, "-c", code], env=env, check=True,
                                     capture_output=True, text=True)
             data = json.loads(result.stdout)
+            l4 = profile == "l4"
+            l40s = profile == "l40s"
             a100 = profile == "a100"
             b300 = profile == "b300"
-            use_int8 = profile in {"a100", "h100", "h200"}
-            offload = profile in {"a100", "h100"}
+            use_int8 = profile in {"l4", "l40s", "a100", "h100", "h200"}
+            offload = profile in {"l4", "l40s", "a100", "h100"}
             encoder = "INT8 ConvRot" if use_int8 else "NVFP4 / AWQ"
             self.assertEqual(data['default_preset'], "Quality" if b300 else "Balanced")
             self.assertEqual(data['model_profile'], "Original" if b300 else "Quality")
@@ -173,8 +199,14 @@ print(json.dumps(dict(
             self.assertEqual(data['offload'], offload)
             self.assertEqual(data['preset_offload'], offload)
             self.assertEqual(data['flux'], "INT8 ConvRot (lower VRAM)" if use_int8 else "NVFP4 (Blackwell)")
-            self.assertEqual(data['drama'], "int4" if a100 else "fp8")
+            self.assertEqual(data['drama'], "int4" if (l4 or l40s or a100) else "fp8")
+            self.assertEqual(data['drama_backend'], "comfyui" if l4 else "sglang")
+            self.assertEqual(data['drama_comfy_model'], "drama3_comfy_w4a8" if l4 else "drama3_comfy_fp8")
+            self.assertEqual(data['drama_comfy_experts'], "in RAM" if l4 else "in VRAM")
             self.assertEqual(data['drama_prefill'], "disabled" if a100 else "breakable")
+            self.assertEqual(data['haru_model'], "higurashi-ai/Haru-4B" if (l4 or l40s) else "higurashi-ai/Haru-122B-A10B-Preview-NVFP4")
+            self.assertEqual(data['amphion_model'], "AmphionLive/AmphionLive-1.0-4B" if l4 else "AmphionLive/AmphionLive-1.0-9B")
+            self.assertEqual(data['haru_ctx'], 16384 if l4 else 32768)
             self.assertEqual(data['seedvr2'], "7B NVFP4" if b300 else "7B INT8")
             self.assertEqual(data['ltx25'], "BF16" if b300 else "INT8 ConvRot")
             self.assertEqual(data['music3'], "FP16" if b300 else "INT8 ConvRot (lower VRAM)")
@@ -197,7 +229,7 @@ print(json.dumps(dict(
     def test_datacenter_profiles_skip_sm120_wheel_and_gate_nemotron(self):
         import setup_h3
         from h3_app.dubbing import nemotron
-        for profile in ("a100", "h100", "h200", "b200", "b300"):
+        for profile in ("l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             with patch.dict(os.environ, H3_GPU_PROFILE=profile), patch.object(setup_h3, "run") as run:
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertFalse(setup_h3.ensure_sageattention(Path("unused")))
@@ -210,7 +242,7 @@ print(json.dumps(dict(
         from h3_app.workflows import h3
         from h3_app.errors import H3Error
         from tests.workflow_cases import H3_DEFAULTS, AVAILABLE_NODES
-        for profile in ("a100", "h100", "h200", "b200", "b300"):
+        for profile in ("l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             with patch.dict(os.environ, H3_GPU_PROFILE=profile):
                 selected, _, _ = policy.resolve_sol_policy(
                     "Auto", "Reference media", 1376, 768, 10, None, None)
@@ -235,7 +267,7 @@ print(json.dumps(dict(
                       for key, values in choices.items()}
         saved = {'h3.text_encoder': 'NVFP4 / AWQ', 'h3.attention_mode': 'Sol-Attn',
                  'flux3.model': 'NVFP4 (Blackwell)'}
-        for profile in ("a100", "h100", "h200", "b200", "b300"):
+        for profile in ("l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             with patch.dict(os.environ, H3_GPU_PROFILE=profile):
                 restored, _ = restore_preferences(saved, components)
             self.assertEqual(restored['h3.attention_mode'], 'SLA')
@@ -249,7 +281,7 @@ print(json.dumps(dict(
     def test_runtime_config_defaults_follow_gpu_profile(self):
         from h3_app.config import RuntimeConfig
         root = Path.cwd()
-        for profile in ("default", "a100", "h100", "h200", "b200", "b300"):
+        for profile in ("default", "l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             cfg = RuntimeConfig.from_environment(root, {"H3_GPU_PROFILE": profile})
             if profile == "default":
                 self.assertEqual(cfg.attention_backend, "sol")
@@ -262,7 +294,7 @@ print(json.dumps(dict(
         from h3_app.drama3.serving import config as drama3_config
         from h3_app.errors import H3Error
         fp8 = drama3_config.Drama3GlobalSettings(backend=drama3_config.BACKEND_SGLANG, sglang_checkpoint="fp8")
-        for profile in ("default", "a100", "h100", "h200", "b200", "b300"):
+        for profile in ("default", "l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             with patch.dict(os.environ, H3_GPU_PROFILE=profile):
                 choices = [value for _label, value in drama3_config.sglang_model_choices()]
                 if profile == "a100":
@@ -282,7 +314,7 @@ print(json.dumps(dict(
         from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
         from h3_ui.h3 import page as h3_page
 
-        for profile in ("default", "a100", "h100", "h200", "b200", "b300"):
+        for profile in ("default", "l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             backend = "sol" if profile == "default" else "sla"
             with patch.dict(os.environ, H3_GPU_PROFILE=profile), TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -351,7 +383,7 @@ print(json.dumps(dict(
             kind="choice", label="Image model",
             default="NVFP4 (Blackwell)", choices=tuple((k, k) for k in FLUX3_MODEL_CHOICES),
         )
-        for profile in ("default", "a100", "h100", "h200", "b200", "b300"):
+        for profile in ("default", "l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             with patch.dict(os.environ, H3_GPU_PROFILE=profile), TemporaryDirectory() as directory:
                 root = Path(directory)
                 state = ImagePageState(ImagePageServices(
@@ -377,7 +409,7 @@ print(json.dumps(dict(
         from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
         from h3_ui.h3 import page as h3_page
 
-        for profile in ("default", "a100", "h100", "h200", "b200", "b300"):
+        for profile in ("default", "l4", "l40s", "a100", "h100", "h200", "b200", "b300"):
             requires_offload = profile not in {"h200", "b200", "b300"}
             with patch.dict(os.environ, H3_GPU_PROFILE=profile), TemporaryDirectory() as directory:
                 self.assertEqual(h3_gpu.requires_bf16_stage_offload(), requires_offload, profile)
@@ -414,6 +446,8 @@ print(json.dumps(dict(
     def test_haru_context_window_policy_peaked_by_gpu(self):
         expected_peaks = {
             "default": 32768,
+            "l4": 16384,
+            "l40s": 32768,
             "a100": 32768,
             "h100": 32768,
             "h200": 131072,
