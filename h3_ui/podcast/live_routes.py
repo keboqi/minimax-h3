@@ -274,7 +274,11 @@ def install_live_routes(
         if srv.healthy(timeout=1.0) and not srv.sleeping:
             return {"ready": True, "vram": haru_serving.vram_lifecycle_status(proj)}
 
-        engine_name = "AmphionLive" if cfg.backend == "amphion_live" else "Haru"
+        engine_name = (
+            "AmphionLive"
+            if cfg.backend == "amphion_live"
+            else ("Fish Realtime1-Mini" if cfg.backend == "fish_realtime1_mini" else "Haru")
+        )
 
         def _do(active_run: PageRun):
             srv.ensure_ready(

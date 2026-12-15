@@ -1802,7 +1802,8 @@ def _timing_cache(session: sessions.Session) -> Path:
 def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Session, *, runtime, free_gpu,
                 hf_token=None):
     """Fill each line's ``take`` (mono at RATE), reusing saved takes unless regeneration was asked."""
-    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, create_line_speaker, normalize_speech_engine
+    from h3_app.audio.serving import clamp_s2pro_top_k
+    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_S2_PRO, create_line_speaker, normalize_speech_engine
     from h3_app.drama3.serving import audio, takes as take_store
     from h3_app.drama3.serving.generate import FRAMES_PER_SECOND
     from h3_app.drama3.serving.planner import expected_seconds
@@ -1812,13 +1813,16 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     sampling = {"temperature": temperature, "top_p": top_p, "top_k": top_k}
     resolved_tts = normalize_speech_engine(request.tts_engine)
     is_breeze = resolved_tts == ENGINE_BREEZE_TTS2
-    speaker = create_line_speaker(runtime, resolved_tts) if is_breeze else LineSpeaker(runtime)
-    serving = getattr(speaker, "settings" if is_breeze else "global_settings", None)
+    is_s2pro = resolved_tts == ENGINE_S2_PRO
+    speaker = create_line_speaker(runtime, resolved_tts) if (is_breeze or is_s2pro) else LineSpeaker(runtime)
+    serving = getattr(speaker, "settings" if (is_breeze or is_s2pro) else "global_settings", None)
     from .enhance import breeze_line_for_segment, clean_drama3_text
 
     lang_hint = dub_language(session) if is_breeze else ""
     if is_breeze:
         sampling.update(temperature=min(1.5, temperature), top_k=top_k or 50)
+    elif is_s2pro:
+        sampling.update(temperature=min(1.5, temperature), top_k=clamp_s2pro_top_k(top_k))
     store = take_store.takes_root(runtime)
     forced = set(request.regenerate)
     previous_problems = take_problems(session)
@@ -2557,10 +2561,14 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
         denoise_references=request.denoise_references)
     serving = yield from _synthesize(planned, request, session, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
 
-    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, normalize_speech_engine
+    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_S2_PRO, normalize_speech_engine
 
     resolved_tts = normalize_speech_engine(request.tts_engine)
-    engine_label = "Breeze-TTS-2" if resolved_tts == ENGINE_BREEZE_TTS2 else "Drama 3"
+    engine_label = (
+        "Breeze-TTS-2"
+        if resolved_tts == ENGINE_BREEZE_TTS2
+        else ("S2 Pro" if resolved_tts == ENGINE_S2_PRO else "Drama 3")
+    )
     # Lines the TTS engine cannot voice keep their original voice; other failures stop the dub
     # unless ``fallback_failed_takes`` was requested and at least one line succeeded.
     kept = [line for line in planned if line.note == KEPT_ORIGINAL]
@@ -2662,6 +2670,11 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
 
         backend = serving.backend_label if serving else None
         model = (serving.comfy_model if serving and serving.backend == BACKEND_COMFYUI else BREEZE_TTS2_HF_REPO)
+    elif resolved_tts == ENGINE_S2_PRO:
+        from h3_requirements import S2_PRO_HF_REPO
+
+        backend = "SGLang-Omni"
+        model = S2_PRO_HF_REPO
     else:
         from h3_app.drama3.serving.config import load_drama3_settings
 

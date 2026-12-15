@@ -57,10 +57,13 @@ PREV_TAIL_SECONDS = 3.5
 BACKCHANNEL_LEVELS = ("", "low", "mid", "high")
 
 DEFAULT_SERVING_BACKEND = "haru_vllm"
-SERVING_BACKENDS = ("haru_vllm", "haru_llama", "amphion_live")
-PARALLEL_SERVING_BACKENDS = frozenset({"haru_vllm", "amphion_live"})
+SERVING_BACKENDS = ("haru_vllm", "haru_llama", "amphion_live", "fish_realtime1_mini")
+PARALLEL_SERVING_BACKENDS = frozenset({"haru_vllm", "amphion_live", "fish_realtime1_mini"})
+TIMED_BEAT_BACKENDS = frozenset({"amphion_live", "fish_realtime1_mini"})
 AMPHION_DEFAULT_PORT = 8765
 AMPHION_DEFAULT_MODEL = "AmphionLive/AmphionLive-1.0-9B"
+FISH_REALTIME_DEFAULT_PORT = 8093
+FISH_REALTIME_DEFAULT_MODEL = "fishaudio/realtime1-mini-thinker"
 AMPHION_BEAT_MODES: tuple[str, ...] = ("timed", "embed")
 PODCAST_BEAT_MODES: tuple[str, ...] = AMPHION_BEAT_MODES
 AMPHION_DEFAULT_BEAT_MODE = "timed"
@@ -68,8 +71,8 @@ HARU_DEFAULT_BEAT_MODE = "embed"
 
 
 def default_beat_mode_for_backend(backend: str | None) -> str:
-    """Default beat trigger mode per serving backend (`timed` for AmphionLive, `embed` for Haru)."""
-    return AMPHION_DEFAULT_BEAT_MODE if str(backend or "").strip() == "amphion_live" else HARU_DEFAULT_BEAT_MODE
+    """Default beat trigger mode per serving backend (`timed` for AmphionLive & Fish Realtime1-Mini, `embed` for Haru)."""
+    return AMPHION_DEFAULT_BEAT_MODE if str(backend or "").strip() in TIMED_BEAT_BACKENDS else HARU_DEFAULT_BEAT_MODE
 DEFAULT_PARALLEL_SCENES = 1
 MAX_PARALLEL_SCENES = 4
 MAX_PARALLEL_TAKES = MAX_PARALLEL_SCENES
@@ -301,9 +304,20 @@ _AMPHION_MODEL_ALIASES = {
 }
 
 
+_FISH_REALTIME_MODEL_ALIASES = {
+    "realtime1-mini": FISH_REALTIME_DEFAULT_MODEL,
+    "realtime1-mini-thinker": FISH_REALTIME_DEFAULT_MODEL,
+    "fish-realtime1-mini": FISH_REALTIME_DEFAULT_MODEL,
+    "fishaudio/realtime1-mini": FISH_REALTIME_DEFAULT_MODEL,
+    "fishaudio/realtime1-mini-thinker": FISH_REALTIME_DEFAULT_MODEL,
+}
+
+
 def default_port_for_backend(backend: str) -> int:
     if backend == "amphion_live":
         return AMPHION_DEFAULT_PORT
+    if backend == "fish_realtime1_mini":
+        return FISH_REALTIME_DEFAULT_PORT
     if backend == "haru_llama":
         return 8097
     return 8098
@@ -312,6 +326,8 @@ def default_port_for_backend(backend: str) -> int:
 def default_model_for_backend(backend: str) -> str:
     if backend == "amphion_live":
         return AMPHION_DEFAULT_MODEL
+    if backend == "fish_realtime1_mini":
+        return FISH_REALTIME_DEFAULT_MODEL
     return _HARU_MODEL_ALIASES["nvfp4"]
 
 
@@ -331,6 +347,12 @@ def default_serving() -> dict[str, Any]:
         default_port = int(os.getenv("H3_PODCAST_AMPHION_PORT", os.getenv("H3_PODCAST_HARU_PORT", str(AMPHION_DEFAULT_PORT))))
         endpoint_url = os.getenv("H3_PODCAST_AMPHION_URL", os.getenv("H3_PODCAST_HARU_URL", ""))
         default_ctx = 16384
+    elif backend == "fish_realtime1_mini":
+        raw_model = os.getenv("H3_PODCAST_FISH_MODEL", os.getenv("H3_PODCAST_HARU_MODEL", FISH_REALTIME_DEFAULT_MODEL)).strip()
+        model_path = _FISH_REALTIME_MODEL_ALIASES.get(raw_model.lower(), raw_model) or FISH_REALTIME_DEFAULT_MODEL
+        default_port = int(os.getenv("H3_PODCAST_FISH_PORT", os.getenv("H3_PODCAST_HARU_PORT", str(FISH_REALTIME_DEFAULT_PORT))))
+        endpoint_url = os.getenv("H3_PODCAST_FISH_URL", os.getenv("H3_PODCAST_HARU_URL", ""))
+        default_ctx = 8192
     else:
         raw_model = os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-122B-A10B-Preview-NVFP4").strip()
         model_path = _HARU_MODEL_ALIASES.get(raw_model.lower(), raw_model) or _HARU_MODEL_ALIASES["nvfp4"]
@@ -338,7 +360,13 @@ def default_serving() -> dict[str, Any]:
         endpoint_url = os.getenv("H3_PODCAST_HARU_URL", "")
         default_ctx = HARU_DEFAULT_CONTEXT_TOKENS
     raw_ctx = os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip()
-    max_model_len = normalize_haru_context_tokens(raw_ctx, default=default_ctx)
+    if backend == "fish_realtime1_mini":
+        try:
+            max_model_len = max(4096, min(16384, int(raw_ctx or default_ctx)))
+        except ValueError:
+            max_model_len = default_ctx
+    else:
+        max_model_len = normalize_haru_context_tokens(raw_ctx, default=default_ctx)
     return {
         "backend": backend,
         "endpoint_url": endpoint_url,
@@ -1259,10 +1287,17 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         par_val = DEFAULT_PARALLEL_SCENES
     serving["parallel_scenes"] = max(1, min(MAX_PARALLEL_SCENES, par_val))
-    serving["max_model_len"] = normalize_haru_context_tokens(
-        serving.get("max_model_len"),
-        default=base_serving["max_model_len"],
-    )
+    if serving["backend"] == "fish_realtime1_mini":
+        try:
+            fish_ctx = int(serving.get("max_model_len") or 8192)
+        except (TypeError, ValueError):
+            fish_ctx = 8192
+        serving["max_model_len"] = max(4096, min(16384, fish_ctx))
+    else:
+        serving["max_model_len"] = normalize_haru_context_tokens(
+            serving.get("max_model_len"),
+            default=base_serving["max_model_len"],
+        )
     serving["beat_mode"] = default_beat_mode_for_backend(serving["backend"])
 
     raw_sfx_bus = raw.get("sfx_bus") if isinstance(raw.get("sfx_bus"), dict) else {}

@@ -264,8 +264,10 @@ def _ready_backend(cfg, settings, server, label, free_gpu, hf_token,
                    *, evict=True, warmup=False) -> Iterator[GenerationUpdate]:
     if evict:
         from h3_app.audio.serving.omni_client import release_breeze_for_job
+        from h3_app.audio.serving.s2pro import release_s2pro_for_job
 
         release_breeze_for_job("drama3_switch")
+        release_s2pro_for_job("drama3_switch")
     if cfg.backend == BACKEND_COMFYUI:
         yield from _with_heartbeat(
             f"Preparing {label} Drama 3",
@@ -925,17 +927,27 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         resolve_translate_model,
         strip_drama3_tags_for_breeze,
     )
-    from h3_app.audio.serving import load_breeze_settings, resolve_breeze_server
-    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3, normalize_speech_engine
+    from h3_app.audio.serving import (
+        clamp_s2pro_top_k,
+        load_breeze_settings,
+        resolve_breeze_server,
+        shared_s2pro_server,
+    )
+    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3, ENGINE_S2_PRO, normalize_speech_engine
 
     resolved_tts_engine = normalize_speech_engine(getattr(request, "tts_engine", ENGINE_DRAMA3), default=ENGINE_DRAMA3)
     using_breeze = resolved_tts_engine == ENGINE_BREEZE_TTS2
+    using_s2pro = resolved_tts_engine == ENGINE_S2_PRO
     breeze_cfg = None
     if using_breeze:
         cfg, settings = None, None
         breeze_cfg = load_breeze_settings()
         server = resolve_breeze_server(runtime, breeze_cfg)
         label = f"Breeze-TTS-2 ({server.label})"
+    elif using_s2pro:
+        cfg, settings = None, None
+        server = shared_s2pro_server(runtime)
+        label = f"S2 Pro ({server.label})"
     else:
         cfg, settings, server, label = _resolve_backend(runtime, default_label=LABEL)
     started = time.monotonic()
@@ -1010,10 +1022,10 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         if missing:
             raise H3Error("No clip for sound(s): " + ", ".join(f'"{name}"' for name in dict.fromkeys(missing)) + ".")
 
-    engine_id = server.take_engine_id if using_breeze else _take_engine(server)
+    engine_id = server.take_engine_id if (using_breeze or using_s2pro) else _take_engine(server)
     stage_ref = (
         server.stage_reference
-        if using_breeze or cfg.backend == BACKEND_COMFYUI
+        if using_breeze or using_s2pro or cfg.backend == BACKEND_COMFYUI
         else lambda path: _staged_reference(path, settings.media_dir)
     )
     # Each request is only the line's text and its speaker's clip with that clip's transcript.
@@ -1021,8 +1033,11 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         speaker: (stage_ref(path), SPEAKER_TAG.sub("", transcript).strip())
         for speaker, (path, transcript) in references.items()
     }
-    sampling = {"temperature": float(request.temperature), "top_p": float(request.top_p),
-                "top_k": int(request.top_k)}
+    sampling = {
+        "temperature": float(request.temperature),
+        "top_p": float(request.top_p),
+        "top_k": clamp_s2pro_top_k(request.top_k) if using_s2pro else int(request.top_k),
+    }
 
     breeze_adapted: dict[int, tuple[str, str]] = {}
     breeze_translate_mode = normalize_translate_mode(getattr(request, "breeze_translate_mode", "single"))
@@ -1236,6 +1251,15 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
                 f"Preparing {label}",
                 lambda report: server.ensure_ready(free_gpu, progress=report, hf_token=hf_token),
             )
+        elif using_s2pro:
+            print(
+                f"[s2pro-serving] Generating {len(pending_chunks)} chunk(s) on {label} ({reused} reused)",
+                flush=True,
+            )
+            yield from _with_heartbeat(
+                f"Preparing {label}",
+                lambda report: server.ensure_ready(free_gpu, progress=report, hf_token=hf_token),
+            )
         else:
             yield from _ready_backend(cfg, settings, server, label, free_gpu, hf_token)
         # The server stays loaded after the job; release_all() frees it for other engines.
@@ -1243,7 +1267,9 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         done_count = 0
         workers = _worker_count(request.parallel, total, server)
         pool_prefix = "breeze-tts2" if using_breeze else (
-            "drama3-comfy" if cfg.backend == BACKEND_COMFYUI else "drama3-sglang"
+            "s2pro-sglang" if using_s2pro else (
+                "drama3-comfy" if cfg.backend == BACKEND_COMFYUI else "drama3-sglang"
+            )
         )
         mode_note = " (sequential)" if workers == 1 and getattr(server, "max_workers", 16) == 1 else ""
         with _request_pool(workers, pool_prefix) as (pool, stopped):
@@ -1369,7 +1395,11 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
             "title": title,
             "backend": label,
             "tts_engine": resolved_tts_engine,
-            "drama3_model": (breeze_cfg.active_model_label if using_breeze and breeze_cfg is not None else cfg.active_model_key),
+            "drama3_model": (
+                breeze_cfg.active_model_label
+                if using_breeze and breeze_cfg is not None
+                else ("fishaudio/s2-pro" if using_s2pro else cfg.active_model_key)
+            ),
             **({"breeze_translate_mode": breeze_translate_mode,
                 **({"breeze_translate_model": breeze_translate_model}
                    if breeze_translate_mode != TRANSLATE_MODE_SKIP else {}),
@@ -1432,6 +1462,6 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         if word_timing:
             note += ". Use Generate / repair word alignment to retry missing timings."
     reuse_note = f" ({reused} reused)" if reused else ""
-    done_prefix = label if using_breeze else f"Drama 3 ({label})"
+    done_prefix = label if (using_breeze or using_s2pro) else f"Drama 3 ({label})"
     yield GenerationUpdate(fresh_audio(result), f"{done_prefix} complete · {len(chunks)} chunks{reuse_note} · "
                                         f"{len(joined) / rate:.1f}s in {time.monotonic() - started:.0f}s{note}")

@@ -93,9 +93,12 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                         report=lambda m: setattr(run, "status", m),
                     )
                 seed_val = int(body["seed"]) if body.get("seed") not in (None, "") else -1
-                default_temp = 1.0 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 0.9
-                default_top_p = 0.9 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 0.95
-                default_top_k = 0 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 50
+                if resolved_engine == audio_tts.ENGINE_DRAMA3:
+                    default_temp, default_top_p, default_top_k = 1.0, 0.9, 0
+                elif resolved_engine == audio_tts.ENGINE_S2_PRO:
+                    default_temp, default_top_p, default_top_k = 0.8, 0.8, 30
+                else:
+                    default_temp, default_top_p, default_top_k = 0.9, 0.95, 50
                 guidance_val = float(body["guidance_scale"]) if body.get("guidance_scale") not in (None, "") else 2.5
                 temp_val = float(body["temperature"]) if body.get("temperature") not in (None, "") else default_temp
                 top_p_val = float(body["top_p"]) if body.get("top_p") not in (None, "") else default_top_p

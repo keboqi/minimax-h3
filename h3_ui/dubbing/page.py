@@ -316,7 +316,11 @@ def install_dubbing_page(
             "gemini_models": list(GEMINI_PROMPT_MODELS), "default_gemini_model": DEFAULT_GEMINI_PROMPT_MODEL,
             "global_llm": global_llm_summary(owner),
             "voice_modes": list(pipeline.VOICE_MODES), "presets": list(pipeline.VOICE_PRESETS),
-            "tts_engines": [{"key": "drama3", "label": "Drama 3"}, {"key": "breeze_tts2", "label": "Breeze-TTS-2"}],
+            "tts_engines": [
+                {"key": "drama3", "label": "Drama 3"},
+                {"key": "s2_pro", "label": "S2 Pro"},
+                {"key": "breeze_tts2", "label": "Breeze-TTS-2"},
+            ],
             "default_tts_engine": "drama3",
             "enhance_targets": [
                 {"key": "drama3", "label": "Drama 3"},

@@ -284,11 +284,12 @@ window.H3PodcastLive = (() => {
             renderLiveBeatsUI();
           },
         });
-        const isAmphion = state.project?.serving?.backend === "amphion_live";
-        const atWrap = isAmphion
+        const curBackend = state.project?.serving?.backend;
+        const isTimedBackend = curBackend === "amphion_live" || curBackend === "fish_realtime1_mini";
+        const atWrap = isTimedBackend
           ? h("label", {
               class: "beat-time-wrap mono",
-              title: "Optional AmphionLive timed beat trigger second (leave blank to auto-space every 22 s)",
+              title: "Optional timed beat trigger second (leave blank to auto-space every 22 s)",
             },
               h("span", { text: "@" }),
               h("input", {
@@ -315,14 +316,14 @@ window.H3PodcastLive = (() => {
               h("span", { text: "s" }),
             )
           : null;
-        const triggerBtn = isAmphion
+        const triggerBtn = isTimedBackend
           ? h("button", {
               type: "button",
               class: "btn btn-xs",
               text: "▶",
               title: liveSim.active
-                ? "Inject this beat live via AmphionLive input.text (no reconnect)"
-                : "Go Live to trigger this beat mid-call via AmphionLive input.text",
+                ? "Inject this beat live without reconnecting"
+                : "Go Live to trigger this beat mid-call",
               disabled: !liveSim.active || !String(beat.text || beat.cue || "").trim(),
               onclick: () => {
                 if (!liveSim.active || !liveSim.ws || liveSim.ws.readyState !== WebSocket.OPEN) return;

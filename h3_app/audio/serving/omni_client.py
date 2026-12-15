@@ -212,9 +212,11 @@ class OmniBreezeServer:
 
             if evict:
                 free_gpu()
+                from h3_app.audio.serving import s2pro as s2pro_serving
                 from h3_app.drama3.serving import server as drama_server
 
                 drama_server.release_all()
+                s2pro_serving.release_s2pro_for_job("breeze_switch")
 
             log_path = self.data_dir / f"vllm_omni_{time.strftime('%Y%m%d-%H%M%S')}.log"
             progress("Preparing vLLM-Omni Breeze-TTS-2 environment")

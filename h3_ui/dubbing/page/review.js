@@ -1716,7 +1716,10 @@ export function bindReview(app) {
         vid.play().catch(() => {});
       }
     } else if (action === "switch-tts-engine") {
-      app.settings.tts_engine = (app.settings.tts_engine || "drama3") === "breeze_tts2" ? "drama3" : "breeze_tts2";
+      const order = (app.boot.tts_engines || []).map((e) => e.key);
+      const engines = order.length ? order : ["drama3", "s2_pro", "breeze_tts2"];
+      const idx = engines.indexOf(app.settings.tts_engine || "drama3");
+      app.settings.tts_engine = engines[(idx + 1) % engines.length];
       app.saveSettings();
       app.render();
       app.settingsChanged?.({immediate: true});

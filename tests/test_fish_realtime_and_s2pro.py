@@ -1,0 +1,436 @@
+"""Tests for Fish Audio S2-Pro TTS (Soundstage, Audio Studio, Dubbing) and Fish Audio Realtime1-Mini Podcast backend."""
+
+from __future__ import annotations
+
+import base64
+import io
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+import wave
+
+import numpy as np
+import yaml
+
+from h3_app.audio import pcm
+from h3_app.audio.serving import s2pro as s2pro_serving
+from h3_app.audio.tts import (
+    DUBBING_SPEECH_ENGINES,
+    ENGINE_BREEZE_TTS2,
+    ENGINE_DRAMA3,
+    ENGINE_S2_PRO,
+    SPEECH_ENGINE_CHOICES,
+    S2ProLineSpeaker,
+    create_line_speaker,
+    normalize_speech_engine,
+    synthesize_single_speech,
+)
+from h3_app.config import RuntimeConfig
+from h3_app.drama3.serving.generate import generate_drama3_served
+from h3_app.generation.requests import Drama3Request
+from h3_app.podcast import fish_realtime_serving, haru_serving, schema as podcast_schema
+from h3_requirements import (
+    DRAMA3_SGLANG_OMNI_REF,
+    FISH_REALTIME_ATD_HF_REPO,
+    FISH_REALTIME_THINKER_HF_REPO,
+    S2_PRO_HF_REPO,
+)
+
+
+def _tone_wav_bytes(seconds: float = 1.2, rate: int = 24000, freq: float = 220.0) -> bytes:
+    n = int(round(seconds * rate))
+    t = np.arange(n, dtype=np.float32) / float(rate)
+    samples = (0.25 * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
+    return pcm.encode_wav(samples, rate)
+
+
+class S2ProServingTests(unittest.TestCase):
+    def test_top_k_clamping(self):
+        self.assertEqual(s2pro_serving.clamp_s2pro_top_k(None), 30)
+        self.assertEqual(s2pro_serving.clamp_s2pro_top_k(""), 30)
+        self.assertEqual(s2pro_serving.clamp_s2pro_top_k(0), -1)
+        self.assertEqual(s2pro_serving.clamp_s2pro_top_k(-5), -1)
+        self.assertEqual(s2pro_serving.clamp_s2pro_top_k(15), 15)
+        self.assertEqual(s2pro_serving.clamp_s2pro_top_k(50), 30)
+        self.assertEqual(s2pro_serving.clamp_s2pro_top_k(4096), 30)
+
+    def test_format_s2pro_text_preserves_drama3_tags_converts_scoped_and_phonemes(self):
+        raw = "Listen, [hushed, uneasy] it's <whisper>breathing</whisper> by the 银行{yin2 hang2} <emphasis>now</emphasis>!"
+        formatted = s2pro_serving.format_s2pro_text(raw)
+        self.assertIn("[hushed, uneasy]", formatted)
+        self.assertIn("[whisper] breathing", formatted)
+        self.assertIn("[emphasis] now", formatted)
+        self.assertNotIn("<whisper>", formatted)
+        self.assertNotIn("</whisper>", formatted)
+        self.assertNotIn("<emphasis>", formatted)
+        self.assertIn("<|phoneme_start|>yin2<|phoneme_end|>", formatted)
+        self.assertIn("<|phoneme_start|>hang2<|phoneme_end|>", formatted)
+
+    def test_settings_memory_and_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = RuntimeConfig.from_environment(root, {"COMFY_DIR": str(root / "ComfyUI")})
+            standalone = s2pro_serving.S2ProSettings.from_environment(rt)
+            self.assertEqual(standalone.port, 8095)
+            # 24 GB GPU -> CPU preprocessing automatically enabled
+            self.assertTrue(standalone.use_cpu_preprocessing(24 * 1024))
+            # 96 GB GPU -> GPU preprocessing enabled
+            self.assertFalse(standalone.use_cpu_preprocessing(96 * 1024))
+            cmd_24 = s2pro_serving.S2ProServer(standalone).command(total_mib=24 * 1024)
+            self.assertIn("--model-name", cmd_24)
+            self.assertIn(S2_PRO_HF_REPO, cmd_24)
+            self.assertIn("--preprocessing.gpu", cmd_24)
+            self.assertIn("null", cmd_24)
+
+            colocated = s2pro_serving.S2ProSettings.from_environment(rt, colocated=True)
+            self.assertTrue(colocated.use_cpu_preprocessing(141 * 1024))
+            self.assertLessEqual(colocated.mem_fraction(141 * 1024), 0.20)
+
+    def test_payload_and_engine_registration(self):
+        self.assertEqual(normalize_speech_engine("s2_pro"), ENGINE_S2_PRO)
+        self.assertEqual(normalize_speech_engine("S2-Pro"), ENGINE_S2_PRO)
+        self.assertEqual(normalize_speech_engine("fishaudio/s2-pro"), ENGINE_S2_PRO)
+        self.assertIn(("S2 Pro", ENGINE_S2_PRO), SPEECH_ENGINE_CHOICES)
+        self.assertIn(("S2 Pro", ENGINE_S2_PRO), DUBBING_SPEECH_ENGINES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = RuntimeConfig.from_environment(root, {"COMFY_DIR": str(root / "ComfyUI")})
+            speaker = create_line_speaker(rt, "s2_pro")
+            self.assertIsInstance(speaker, S2ProLineSpeaker)
+            self.assertEqual(speaker.take_engine_id, "sglang:s2_pro")
+
+            ref = root / "ref.wav"
+            ref.write_bytes(_tone_wav_bytes(1.0))
+            payload = speaker.server.payload(
+                text="Hello [chuckle] <soft>friend</soft>.",
+                reference=ref,
+                transcript="Reference transcript.",
+                max_new_tokens=9999,
+                sampling={"temperature": 0.8, "top_p": 0.8, "top_k": 0, "seed": 42},
+            )
+            self.assertEqual(payload["model"], S2_PRO_HF_REPO)
+            self.assertEqual(payload["top_k"], -1)
+            self.assertEqual(payload["max_new_tokens"], 2048)
+            self.assertEqual(payload["seed"], 42)
+            self.assertEqual(payload["input"], "Hello [chuckle] [soft voice] friend.")
+            self.assertEqual(payload["references"][0]["text"], "Reference transcript.")
+
+    def test_soundstage_generate_with_s2_pro_uses_drama3_tags_directly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "ComfyUI" / "output"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            rt = RuntimeConfig.from_environment(root, {"COMFY_DIR": str(root / "ComfyUI")})
+            ref_wav = root / "alice.wav"
+            ref_wav.write_bytes(_tone_wav_bytes(1.5, rate=24000))
+
+            captured_payloads: list[dict] = []
+            wav_44k = _tone_wav_bytes(1.8, rate=44100, freq=260.0)
+
+            class FakeS2ProServer:
+                label = "SGLang-Omni S2-Pro"
+                take_engine_id = "sglang:s2_pro"
+                max_workers = 4
+
+                def stage_reference(self, path):
+                    return Path(path)
+
+                def ensure_ready(self, free_gpu, progress=lambda _m: None, *, hf_token=None, evict=True):
+                    del free_gpu, progress, hf_token, evict
+
+                def payload(self, *, text, reference, transcript, max_new_tokens, sampling):
+                    body = {
+                        "input": s2pro_serving.format_s2pro_text(text),
+                        "reference": str(reference),
+                        "transcript": transcript,
+                        "max_new_tokens": max_new_tokens,
+                        "top_k": s2pro_serving.clamp_s2pro_top_k(sampling.get("top_k")),
+                    }
+                    captured_payloads.append(body)
+                    return body
+
+                def speech(self, payload):
+                    del payload
+                    return wav_44k
+
+            req = Drama3Request(
+                text="Alice: Hold on, [whisper] did you hear that <emphasis>sound</emphasis>?",
+                voices=((0, str(ref_wav), "Hello from Alice."),),
+                voice_names=((0, "Alice"),),
+                title="S2 Pro Soundstage Test",
+                script_mode="Basic",
+                temperature=0.8,
+                top_p=0.8,
+                top_k=0,
+                parallel=1,
+                retries=0,
+                word_timing=False,
+                tts_engine=ENGINE_S2_PRO,
+            )
+
+            with (
+                patch("h3_app.audio.serving.shared_s2pro_server", return_value=FakeS2ProServer()),
+                patch("h3_app.drama3.serving.audio.save_mp3", side_effect=lambda s, r, p: Path(p).write_bytes(b"MP3")),
+            ):
+                updates = list(generate_drama3_served(req, runtime=rt, free_gpu=lambda: None))
+
+            self.assertTrue(captured_payloads)
+            self.assertIn("[whisper]", captured_payloads[0]["input"])
+            self.assertIn("[emphasis] sound", captured_payloads[0]["input"])
+            self.assertNotIn("<emphasis>", captured_payloads[0]["input"])
+            self.assertEqual(captured_payloads[0]["top_k"], -1)
+            final_status = updates[-1].status
+            self.assertIn("S2 Pro", final_status)
+
+    def test_synthesize_single_speech_s2_pro(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = RuntimeConfig.from_environment(root, {"COMFY_DIR": str(root / "ComfyUI")})
+            wav_44k = _tone_wav_bytes(1.1, rate=44100)
+
+            class FakeSpeaker:
+                label = "S2 Pro (SGLang-Omni S2-Pro)"
+                settings = SimpleNamespace()
+
+                def ready(self, free_gpu, hf_token=None):
+                    del free_gpu, hf_token
+                    return iter(())
+
+                def reference(self, path):
+                    return Path(path)
+
+                def speak(self, lines, *, sampling, parallel, keep_going=False):
+                    del lines, parallel, keep_going
+                    self.last_sampling = sampling
+                    samples, rate = pcm.decode_wav(wav_44k)
+                    from h3_app.drama3.serving.speech import SpokenLine
+
+                    yield [SpokenLine("single", wav_44k, samples, rate, "")]
+
+            fake = FakeSpeaker()
+            with patch("h3_app.audio.tts.create_line_speaker", return_value=fake):
+                res = synthesize_single_speech(
+                    "Hello [chuckle] world!",
+                    rt,
+                    engine=ENGINE_S2_PRO,
+                    temperature=0.8,
+                    top_p=0.8,
+                    top_k=50,
+                    seed=7,
+                    align_output=False,
+                    free_gpu=lambda: None,
+                )
+            self.assertEqual(res.engine, ENGINE_S2_PRO)
+            self.assertEqual(fake.last_sampling["top_k"], 30)
+            self.assertEqual(fake.last_sampling["seed"], 7)
+            self.assertTrue(res.audio_path.is_file())
+
+
+class FishRealtimePodcastTests(unittest.TestCase):
+    def test_schema_supports_fish_realtime1_mini(self):
+        self.assertIn("fish_realtime1_mini", podcast_schema.SERVING_BACKENDS)
+        self.assertIn("fish_realtime1_mini", podcast_schema.PARALLEL_SERVING_BACKENDS)
+        self.assertIn("fish_realtime1_mini", podcast_schema.TIMED_BEAT_BACKENDS)
+        self.assertEqual(podcast_schema.default_port_for_backend("fish_realtime1_mini"), 8093)
+        self.assertEqual(
+            podcast_schema.default_model_for_backend("fish_realtime1_mini"),
+            FISH_REALTIME_THINKER_HF_REPO,
+        )
+        self.assertEqual(podcast_schema.default_beat_mode_for_backend("fish_realtime1_mini"), "timed")
+
+        proj = podcast_schema.new_project_payload("Fish RT Test")
+        proj["serving"]["backend"] = "fish_realtime1_mini"
+        proj["serving"]["port"] = 8093
+        proj["serving"]["model_path"] = FISH_REALTIME_THINKER_HF_REPO
+        proj["serving"]["max_model_len"] = 4096
+        norm = podcast_schema.normalize_project(proj)
+        self.assertEqual(norm["serving"]["backend"], "fish_realtime1_mini")
+        self.assertEqual(norm["serving"]["max_model_len"], 4096)
+        self.assertEqual(norm["serving"]["beat_mode"], "timed")
+
+    def test_gpu_layout_single_and_multi_gpu(self):
+        opt_a = fish_realtime_serving.select_fish_gpu_layout([141.0])
+        self.assertTrue(opt_a["colocated"])
+        self.assertEqual(opt_a["thinker_gpu"], 0)
+        self.assertEqual(opt_a["tts_gpu"], 0)
+        self.assertAlmostEqual(opt_a["thinker_mem_fraction"], 0.553, places=2)
+
+        opt_b = fish_realtime_serving.select_fish_gpu_layout([80.0, 80.0])
+        self.assertFalse(opt_b["colocated"])
+        self.assertEqual(opt_b["thinker_gpu"], 0)
+        self.assertEqual(opt_b["tts_gpu"], 1)
+        self.assertGreaterEqual(opt_b["thinker_mem_fraction"], 0.85)
+
+    def test_thinker_yaml_and_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            yaml_path = fish_realtime_serving.write_fish_thinker_yaml(
+                root / "thinker.yaml",
+                thinker_dir=root / "thinker",
+                atd_dir=root / "atd",
+                mem_fraction_static=0.55,
+                context_length=8192,
+                max_running_requests=4,
+            )
+            parsed = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["config_cls"], "FishThinkerPipelineConfig")
+            stage = parsed["stages"]["thinker"]
+            self.assertFalse(stage["factory"]["enable_thinking"])
+            self.assertTrue(stage["factory"]["trust_checkpoint_code"])
+            self.assertEqual(stage["engine"]["context_length"], 8192)
+            self.assertEqual(stage["engine"]["max_running_requests"], 4)
+
+            cmd = fish_realtime_serving.fish_thinker_serve_command(
+                "/opt/venv/bin/sgl-omni", config_yaml=yaml_path, port=8093
+            )
+            self.assertIn("--thinker.factory.trust_checkpoint_code", cmd)
+            self.assertIn("8093", cmd)
+
+    def test_sanitize_thinker_reply_and_pcm_encoding(self):
+        self.assertEqual(
+            fish_realtime_serving.sanitize_fish_thinker_reply("<think>plan it</think>Host A: **Hey there!** [chuckle]"),
+            "Hey there! [chuckle]",
+        )
+        self.assertEqual(fish_realtime_serving.sanitize_fish_thinker_reply("<think>cut off mid thought"), "")
+        self.assertEqual(fish_realtime_serving.sanitize_fish_thinker_reply("<tool_call>foo</tool_call>"), "")
+
+        samples = 0.2 * np.sin(2.0 * np.pi * 240.0 * np.arange(24000, dtype=np.float32) / 24000.0)
+        b64 = fish_realtime_serving.pcm24k_to_wav16k_b64(samples)
+        raw = base64.b64decode(b64)
+        with wave.open(io.BytesIO(raw), "rb") as wf:
+            self.assertEqual(wf.getframerate(), 16000)
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertEqual(wf.getsampwidth(), 2)
+            self.assertGreater(wf.getnframes(), 8000)
+
+    def test_fish_realtime_duplex_pair_cross_wires_audio_and_injects_beats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media_dir = root / "media"
+            media_dir.mkdir(parents=True, exist_ok=True)
+            ref_a_b64 = base64.b64encode(_tone_wav_bytes(1.0, rate=24000, freq=180.0)).decode("ascii")
+            ref_b_b64 = base64.b64encode(_tone_wav_bytes(1.0, rate=24000, freq=320.0)).decode("ascii")
+
+            thinker_calls: list[dict] = []
+            tts_calls: list[dict] = []
+
+            class FakeS2Pro:
+                settings = SimpleNamespace(media_dir=media_dir)
+
+                def payload(self, *, text, reference, transcript, max_new_tokens, sampling):
+                    body = {
+                        "input": text,
+                        "reference": str(reference),
+                        "transcript": transcript,
+                        "max_new_tokens": max_new_tokens,
+                        "sampling": sampling,
+                    }
+                    tts_calls.append(body)
+                    return body
+
+                def speech(self, payload):
+                    freq = 210.0 if "host_a" in payload["reference"] else 360.0
+                    return _tone_wav_bytes(0.45, rate=44100, freq=freq)
+
+            replies = iter([
+                "<think>opening</think>Welcome back to the studio, Maya!",
+                "<think>replying</think>Thanks Alex, [chuckle] excited to dive in!",
+                "Let's jump straight into the benchmark numbers.",
+            ])
+
+            def fake_post(url, json=None, timeout=None):
+                del url, timeout
+                thinker_calls.append(json)
+                text = next(replies, "Sounds great!")
+                resp = MagicMock()
+                resp.ok = True
+                resp.status_code = 200
+                resp.json.return_value = {"choices": [{"message": {"role": "assistant", "content": text}}]}
+                return resp
+
+            cfg = haru_serving.HaruServerConfig(
+                backend="fish_realtime1_mini",
+                port=8093,
+                model_path=FISH_REALTIME_THINKER_HF_REPO,
+                max_model_len=8192,
+            )
+            card_a = {
+                "name": "Alex",
+                "partner": "Maya",
+                "language": "en",
+                "instructions": "Alex is host A.",
+                "reference_transcript": "Alex voice reference.",
+                "backchannel_level": "mid",
+            }
+            card_b = {
+                "name": "Maya",
+                "partner": "Alex",
+                "language": "en",
+                "instructions": "Maya is host B.",
+                "reference_transcript": "Maya voice reference.",
+                "backchannel_level": "mid",
+            }
+
+            with patch("requests.Session.post", side_effect=fake_post):
+                pair, tick0 = fish_realtime_serving.FishRealtimeDuplexPair.open(
+                    cfg,
+                    card_a=card_a,
+                    card_b=card_b,
+                    ref_a_b64=ref_a_b64,
+                    ref_b_b64=ref_b_b64,
+                    speak_first_a=True,
+                    s2pro_server=FakeS2Pro(),
+                )
+                with pair:
+                    self.assertIn("Welcome back", tick0.text_a)
+                    self.assertGreater(float(np.max(np.abs(tick0.frame_a))), 0.01)
+
+                    # Inject a live director beat for Host B and advance ticks through turn handoff.
+                    pair.inject_text("host_b", "Bring up the 35B MoE active parameters!", respond=True)
+                    heard_b = False
+                    texts_b: list[str] = []
+                    zeros = np.zeros(podcast_schema.FRAME_SAMPLES, dtype=np.float32)
+                    for _ in range(12):
+                        tk = pair.step(zeros, zeros)
+                        if tk.text_b:
+                            texts_b.append(tk.text_b)
+                        if float(np.max(np.abs(tk.frame_b))) > 0.01:
+                            heard_b = True
+                            break
+                    self.assertTrue(heard_b)
+                    self.assertTrue(any("excited to dive in" in t for t in texts_b))
+
+            # Verify Host B's Thinker call received Host A's spoken audio directly as `input_audio`.
+            self.assertGreaterEqual(len(thinker_calls), 2)
+            host_b_user_msg = thinker_calls[1]["messages"][-1]
+            self.assertIsInstance(host_b_user_msg["content"], list)
+            part_types = [p["type"] for p in host_b_user_msg["content"]]
+            self.assertIn("input_audio", part_types)
+            # Verify S2-Pro received per-host voice references and transcripts.
+            self.assertGreaterEqual(len(tts_calls), 2)
+            self.assertEqual(tts_calls[0]["transcript"], "Alex voice reference.")
+            self.assertEqual(tts_calls[1]["transcript"], "Maya voice reference.")
+
+    def test_h3_prepare_plans_fish_realtime_backend(self):
+        import h3_prepare
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = RuntimeConfig.from_environment(root, {"COMFY_DIR": str(root / "ComfyUI")})
+            with patch.dict(os.environ, {"H3_PODCAST_HARU_BACKEND": "fish_realtime1_mini"}, clear=False):
+                steps = h3_prepare.plan(("haru",), rt, root / "logs", files=False, others=True)
+            labels = [lbl for lbl, _ in steps]
+            self.assertIn("SGLang-Omni environment", labels)
+            self.assertIn("Fish Realtime1-Mini + S2-Pro checkpoints", labels)
+
+    def test_sglang_omni_pin_includes_fish_realtime(self):
+        self.assertTrue(DRAMA3_SGLANG_OMNI_REF.startswith("9563428e"))
+        self.assertEqual(FISH_REALTIME_ATD_HF_REPO, "fishaudio/realtime1-mini-atd")
+
+
+if __name__ == "__main__":
+    unittest.main()

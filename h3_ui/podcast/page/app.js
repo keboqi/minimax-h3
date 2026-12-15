@@ -283,6 +283,15 @@
     { id: "AmphionLive/AmphionLive-1.0-1.7B", label: "AmphionLive-1.0 1.7B (1 GPU · ~15 GiB BF16 / ~13 GiB NF4)" },
     { id: "AmphionLive/AmphionLive-1.0-0.6B", label: "AmphionLive-1.0 0.6B (1 GPU · ~13 GiB · lightweight)" },
   ];
+  const DEFAULT_FISH_REALTIME_MODELS = [
+    { id: "fishaudio/realtime1-mini-thinker", label: "Fish Audio Realtime1-Mini (Thinker 35B-A3B + S2-Pro + ATD · ~107 GiB BF16)" },
+  ];
+  const FISH_REALTIME_CONTEXT_OPTIONS = [
+    { tokens: 4096, label: "4K (compact · lower KV VRAM)" },
+    { tokens: 8192, label: "8K (default · balanced)" },
+    { tokens: 12288, label: "12K (extended audio history)" },
+    { tokens: 16384, label: "16K (native Fish Thinker peak)" },
+  ];
   const AMPHION_CONTEXT_OPTIONS = [
     { tokens: 8192, minutes: 10.9, label: "8K slots (~11 min · low VRAM)" },
     { tokens: 16384, minutes: 21.8, label: "16K slots (~22 min · default)" },
@@ -307,42 +316,59 @@
     return Math.min(modelCap, gpuCap);
   };
   const isAmphionBackend = (backend = state.project?.serving?.backend) => backend === "amphion_live";
+  const isFishRealtimeBackend = (backend = state.project?.serving?.backend) => backend === "fish_realtime1_mini";
+  const isTimedBeatBackend = (backend = state.project?.serving?.backend) => (
+    backend === "amphion_live" || backend === "fish_realtime1_mini"
+  );
   const supportsParallelBackend = (backend = state.project?.serving?.backend) => (
-    backend === "haru_vllm" || backend === "amphion_live"
+    backend === "haru_vllm" || backend === "amphion_live" || backend === "fish_realtime1_mini"
   );
   const engineDisplayName = (backend = state.project?.serving?.backend) => (
-    isAmphionBackend(backend) ? "AmphionLive" : "Haru"
+    isAmphionBackend(backend)
+      ? "AmphionLive"
+      : (isFishRealtimeBackend(backend) ? "Fish Realtime1-Mini" : "Haru")
+  );
+  const defaultContextForBackend = (backend = state.project?.serving?.backend) => (
+    isAmphionBackend(backend) ? 16384 : (isFishRealtimeBackend(backend) ? 8192 : 32768)
   );
   const defaultPortForBackend = (backend) => {
     const fromBoot = (state.boot?.serving_backends || []).find((b) => b.id === backend)?.default_port;
     if (fromBoot) return Number(fromBoot);
     if (backend === "amphion_live") return 8765;
+    if (backend === "fish_realtime1_mini") return 8093;
     if (backend === "haru_llama") return 8097;
     return 8098;
   };
   const modelsForBackend = (backend = state.project?.serving?.backend) => (
     isAmphionBackend(backend)
       ? [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)]
-      : [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)]
+      : (isFishRealtimeBackend(backend)
+        ? [...(state.boot?.fish_realtime_models || DEFAULT_FISH_REALTIME_MODELS)]
+        : [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)])
   );
   const defaultModelForBackend = (backend = state.project?.serving?.backend) => (
     modelsForBackend(backend)[0]?.id || (isAmphionBackend(backend)
       ? "AmphionLive/AmphionLive-1.0-9B"
-      : "higurashi-ai/Haru-122B-A10B-Preview-NVFP4")
+      : (isFishRealtimeBackend(backend)
+        ? "fishaudio/realtime1-mini-thinker"
+        : "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"))
   );
   const isKnownModelForOtherBackend = (modelId, targetBackend) => {
     const clean = String(modelId || "").trim();
     if (!clean) return true;
-    const otherList = isAmphionBackend(targetBackend)
-      ? [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)]
-      : [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)];
-    return otherList.some((m) => m.id === clean);
+    const allOther = [
+      ...(isAmphionBackend(targetBackend) ? [] : [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)]),
+      ...(isFishRealtimeBackend(targetBackend) ? [] : [...(state.boot?.fish_realtime_models || DEFAULT_FISH_REALTIME_MODELS)]),
+      ...((!isAmphionBackend(targetBackend) && !isFishRealtimeBackend(targetBackend)) ? [] : [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)]),
+    ];
+    return allOther.some((m) => m.id === clean);
   };
 
   const DEFAULT_SERVING_BACKENDS = [
     { id: "haru_vllm", label: "vLLM-Omni / haru_vllm (Managed Full-Duplex)", default_port: 8098 },
     { id: "haru_llama", label: "haru_llama (GGUF CPU-Split · ~18 GiB)", default_port: 8097 },
     { id: "amphion_live", label: "AmphionLive-1.0 (Full-Duplex · 13–29 GiB)", default_port: 8765 },
+    { id: "fish_realtime1_mini", label: "Fish Audio Realtime1-Mini (Thinker + S2-Pro + ATD · SGLang-Omni)", default_port: 8093 },
   ];
   const servingBackendsList = () => [...(state.boot?.serving_backends || DEFAULT_SERVING_BACKENDS)];
   const inferBackendForModel = (modelId, currentBackend = "haru_vllm") => {
@@ -352,8 +378,12 @@
     if (ampList.some((m) => m.id === clean) || /^amphionlive\//i.test(clean)) {
       return "amphion_live";
     }
+    const fishList = [...(state.boot?.fish_realtime_models || DEFAULT_FISH_REALTIME_MODELS)];
+    if (fishList.some((m) => m.id === clean) || /^fishaudio\/realtime1-mini/i.test(clean)) {
+      return "fish_realtime1_mini";
+    }
     const haruList = [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)];
-    if ((haruList.some((m) => m.id === clean) || /^higurashi-ai\/haru/i.test(clean)) && isAmphionBackend(currentBackend)) {
+    if ((haruList.some((m) => m.id === clean) || /^higurashi-ai\/haru/i.test(clean)) && isTimedBeatBackend(currentBackend)) {
       return "haru_vllm";
     }
     return currentBackend;
@@ -362,7 +392,7 @@
     if (!state.project) return;
     const prev = state.project.serving || {};
     const curPort = Number(prev.port || 0);
-    const nextPort = (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765)
+    const nextPort = (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765 || curPort === 8093)
       ? defaultPortForBackend(nextBackend)
       : curPort;
     const resolvedModel = nextModel
@@ -370,18 +400,21 @@
       : (isKnownModelForOtherBackend(prev.model_path, nextBackend)
         ? defaultModelForBackend(nextBackend)
         : (prev.model_path || defaultModelForBackend(nextBackend)));
-    const curCtx = Number(prev.max_model_len || (isAmphionBackend(nextBackend) ? 16384 : 32768));
-    const ampModelCap = amphionModelMaxSlots(resolvedModel);
-    const nextCtx = isAmphionBackend(nextBackend)
-      ? Math.max(8192, Math.min(ampModelCap, curCtx))
-      : curCtx;
+    const curCtx = Number(prev.max_model_len || defaultContextForBackend(nextBackend));
+    let nextCtx = curCtx;
+    if (isAmphionBackend(nextBackend)) {
+      const ampModelCap = amphionModelMaxSlots(resolvedModel);
+      nextCtx = Math.max(8192, Math.min(ampModelCap, curCtx));
+    } else if (isFishRealtimeBackend(nextBackend)) {
+      nextCtx = Math.max(4096, Math.min(16384, curCtx <= 16384 ? curCtx : 8192));
+    }
     state.project.serving = {
       ...prev,
       backend: nextBackend,
       port: nextPort,
       model_path: resolvedModel,
       max_model_len: nextCtx,
-      beat_mode: isAmphionBackend(nextBackend) ? "timed" : "embed",
+      beat_mode: isTimedBeatBackend(nextBackend) ? "timed" : "embed",
     };
     const sb = $("serving-backend");
     if (sb) sb.value = nextBackend;
@@ -400,7 +433,9 @@
     state.retryTakes = n;
     const backend = state.project?.serving?.backend || "haru_vllm";
     const canPar = supportsParallelBackend(backend);
-    const sessLbl = isAmphionBackend(backend) ? "AmphionLive" : "vLLM";
+    const sessLbl = isAmphionBackend(backend)
+      ? "AmphionLive"
+      : (isFishRealtimeBackend(backend) ? "Fish Realtime1-Mini" : "vLLM");
     const sel = $("retry-takes");
     if (sel) sel.value = String(n);
     const hint = $("retry-takes-hint");
@@ -433,6 +468,24 @@
     if (!sel) return;
     const backend = backendOverride || state.project?.serving?.backend || "haru_vllm";
     const allowAll = !hasGpu() || (remoteOverride !== null ? Boolean(remoteOverride) : hasRemoteHaru());
+    if (isFishRealtimeBackend(backend)) {
+      const baseFish = state.boot?.fish_realtime_context_options || FISH_REALTIME_CONTEXT_OPTIONS;
+      const cur = Math.max(4096, Math.min(16384, Number(rawTokens || 8192)));
+      const opts = baseFish.map((o) => ({ ...o, supported: true }));
+      if (!opts.some((o) => Number(o.tokens) === cur)) {
+        opts.unshift({ tokens: cur, label: `${formatCtxK(cur)} tokens`, supported: true });
+      }
+      sel.replaceChildren?.(...opts.map((o) => {
+        const label = compact ? `Ctx ${formatCtxK(o.tokens)}` : o.label;
+        return h("option", {
+          value: String(o.tokens),
+          selected: Number(o.tokens) === cur,
+          text: label,
+        });
+      }));
+      sel.value = String(cur);
+      return;
+    }
     if (isAmphionBackend(backend)) {
       const modelId = modelOverride || state.project?.serving?.model_path || "AmphionLive/AmphionLive-1.0-9B";
       const modelCap = amphionModelMaxSlots(modelId);
@@ -500,6 +553,12 @@
     if (!hint) return;
     const backend = backendOverride || state.project?.serving?.backend || "haru_vllm";
     const isRemote = remoteOverride !== null ? Boolean(remoteOverride) : hasRemoteHaru();
+    if (isFishRealtimeBackend(backend)) {
+      hint.textContent = isRemote || !hasGpu()
+        ? "Fish Realtime1-Mini Thinker context (4K–16K tokens, paired with S2-Pro TTS)."
+        : "Fish Realtime1-Mini Thinker context (4K–16K tokens; ~107 GiB BF16 on 1× H200/B200 or 2× 80 GB GPUs).";
+      return;
+    }
     if (isAmphionBackend(backend)) {
       const modelId = modelOverride || $("serving-model")?.value || state.project?.serving?.model_path || "AmphionLive/AmphionLive-1.0-9B";
       const modelCap = amphionModelMaxSlots(modelId);
@@ -529,18 +588,33 @@
 
   function syncServingPopoverForBackend(backend, { switchDefaults = false } = {}) {
     const amp = isAmphionBackend(backend);
+    const fish = isFishRealtimeBackend(backend);
     const titleEl = $("serving-engine-title");
-    if (titleEl) titleEl.textContent = amp ? "AmphionLive-1.0 Serving Engine" : "Haru-122B Serving Engine";
+    if (titleEl) {
+      titleEl.textContent = amp
+        ? "AmphionLive-1.0 Serving Engine"
+        : (fish ? "Fish Audio Realtime1-Mini Serving Engine" : "Haru-122B Serving Engine");
+    }
     const rateEl = $("serving-engine-rate");
-    if (rateEl) rateEl.textContent = amp ? "12.5 Hz full-duplex" : "7.5 Hz full-duplex";
+    if (rateEl) {
+      rateEl.textContent = amp
+        ? "12.5 Hz full-duplex"
+        : (fish ? "Audio Thinker + S2-Pro (SGLang-Omni)" : "7.5 Hz full-duplex");
+    }
     const urlLabel = $("serving-url-label");
     if (urlLabel) {
       urlLabel.textContent = amp
         ? "Endpoint URL (blank = local managed amphion_live)"
-        : "Endpoint URL (blank = local managed haru_vllm)";
+        : (fish
+          ? "Thinker Endpoint URL (blank = local managed fish_realtime1_mini)"
+          : "Endpoint URL (blank = local managed haru_vllm)");
     }
     const urlInput = $("serving-url");
-    if (urlInput) urlInput.placeholder = amp ? "ws://127.0.0.1:8765" : "http://127.0.0.1:8098";
+    if (urlInput) {
+      urlInput.placeholder = amp
+        ? "ws://127.0.0.1:8765"
+        : (fish ? "http://127.0.0.1:8093" : "http://127.0.0.1:8098");
+    }
     const modelInput = $("serving-model");
     if (modelInput) modelInput.placeholder = defaultModelForBackend(backend);
     const presetsEl = $("haru-model-presets");
@@ -552,7 +626,7 @@
     if (switchDefaults) {
       const portEl = $("serving-port");
       const curPort = Number(portEl?.value || 0);
-      if (portEl && (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765)) {
+      if (portEl && (!curPort || curPort === 8098 || curPort === 8097 || curPort === 8765 || curPort === 8093)) {
         portEl.value = String(defaultPortForBackend(backend));
       }
       if (modelInput && isKnownModelForOtherBackend(modelInput.value, backend)) {
@@ -561,7 +635,7 @@
     }
     const remote = Boolean(($("serving-url")?.value || "").trim());
     const curModel = modelInput?.value || state.project?.serving?.model_path || defaultModelForBackend(backend);
-    const curCtx = Number($("serving-context-window")?.value || state.project?.serving?.max_model_len || (amp ? 16384 : 32768));
+    const curCtx = Number($("serving-context-window")?.value || state.project?.serving?.max_model_len || defaultContextForBackend(backend));
     syncContextWindowSelect($("serving-context-window"), curCtx, { remoteOverride: remote, backendOverride: backend, modelOverride: curModel });
     updateContextWindowHint(curCtx, { remoteOverride: remote, backendOverride: backend, modelOverride: curModel });
   }
@@ -1222,7 +1296,11 @@
     const btnLbl = $("serving-btn-label");
     if (btnLbl) btnLbl.textContent = `${engName} Server`;
     const evictBtn = $("btn-evict-haru");
-    if (evictBtn) evictBtn.textContent = isAmphionBackend(backend) ? "Stop / Evict AmphionLive" : "Sleep / Evict Haru";
+    if (evictBtn) {
+      evictBtn.textContent = isAmphionBackend(backend)
+        ? "Stop / Evict AmphionLive"
+        : (isFishRealtimeBackend(backend) ? "Stop / Evict Fish Realtime1-Mini" : "Sleep / Evict Haru");
+    }
     const vramUsage = v.total_gib ? `${v.used_gib}/${v.total_gib} GiB` : (gpuAvail ? "Ready" : "CPU mode");
     if (!gpuAvail) {
       $("vram-label").textContent = hasRemoteHaru()
@@ -1231,7 +1309,7 @@
       $("vram-usage-detail").textContent = "CPU Workshop";
       $("vram-haru-state").textContent = hasRemoteHaru() ? `remote (${v.haru_state || "ready"})` : "Studio GPU only";
     } else {
-      const reqCtxK = Math.round((v.context_tokens || (isAmphionBackend(backend) ? 16384 : 32768)) / 1024);
+      const reqCtxK = Math.round((v.context_tokens || defaultContextForBackend(backend)) / 1024);
       const runCtxK = v.running_context_tokens ? Math.round(v.running_context_tokens / 1024) : null;
       const needsRestart = Boolean(v.restart_needed);
       if (isStarting) {
@@ -1278,8 +1356,8 @@
       $("serving-sleep").value = s.sleep_mode || "auto";
       $("serving-model").value = s.model_path || defaultModelForBackend(s.backend);
       syncServingPopoverForBackend(s.backend, { switchDefaults: false });
-      syncContextWindowSelect($("serving-context-window"), s.max_model_len || (isAmphionBackend(s.backend) ? 16384 : 32768), { backendOverride: s.backend });
-      updateContextWindowHint(s.max_model_len || (isAmphionBackend(s.backend) ? 16384 : 32768), { backendOverride: s.backend });
+      syncContextWindowSelect($("serving-context-window"), s.max_model_len || defaultContextForBackend(s.backend), { backendOverride: s.backend });
+      updateContextWindowHint(s.max_model_len || defaultContextForBackend(s.backend), { backendOverride: s.backend });
     }
 
     const scenes = state.project?.scenes || [];
@@ -1539,7 +1617,7 @@
     if (previewBtn) previewBtn.setAttribute("aria-pressed", String(state.showCardPreview));
     if (previewBox) previewBox.hidden = !state.showCardPreview;
 
-    const showBeatTime = isAmphionBackend();
+    const showBeatTime = isTimedBeatBackend();
     $("display-turns").replaceChildren(...sc.display_script.map((turn, tIdx) => {
       const sel = h("select", {
         "aria-label": "Turn speaker",
@@ -1903,7 +1981,8 @@
       const curModel = state.project.serving?.model_path || defaultModelForBackend(activeBackend);
       const haruOpts = [...(state.boot?.haru_models || DEFAULT_HARU_MODELS)];
       const ampOpts = [...(state.boot?.amphion_models || DEFAULT_AMPHION_MODELS)];
-      const known = new Set([...haruOpts.map((m) => m.id), ...ampOpts.map((m) => m.id)]);
+      const fishOpts = [...(state.boot?.fish_realtime_models || DEFAULT_FISH_REALTIME_MODELS)];
+      const known = new Set([...haruOpts.map((m) => m.id), ...ampOpts.map((m) => m.id), ...fishOpts.map((m) => m.id)]);
       const groups = [];
       if (curModel && !known.has(curModel)) {
         groups.push(h("option", { value: curModel, selected: true, text: curModel }));
@@ -1918,6 +1997,11 @@
           ...ampOpts.map((m) => h("option", { value: m.id, selected: m.id === curModel, text: m.label })),
         ),
       );
+      groups.push(
+        h("optgroup", { label: "Fish Audio Realtime1-Mini (SGLang-Omni)" },
+          ...fishOpts.map((m) => h("option", { value: m.id, selected: m.id === curModel, text: m.label })),
+        ),
+      );
       modelSel.replaceChildren(...groups);
       modelSel.value = curModel;
     }
@@ -1926,7 +2010,7 @@
     const ctxSel = $("render-context-select");
     if (ctxSel) {
       const curModel = state.project.serving?.model_path || defaultModelForBackend(activeBackend);
-      syncContextWindowSelect(ctxSel, state.project.serving?.max_model_len || (isAmphionBackend(activeBackend) ? 16384 : 32768), {
+      syncContextWindowSelect(ctxSel, state.project.serving?.max_model_len || defaultContextForBackend(activeBackend), {
         compact: true,
         backendOverride: activeBackend,
         modelOverride: curModel,
@@ -1935,9 +2019,11 @@
       const peak = isAmphionBackend(activeBackend) ? amphionGpuPeakSlots(curModel) : gpuPeakContextTokens();
       ctxSel.title = isAmphionBackend(activeBackend)
         ? `AmphionLive Thinker cache (--max-slots up to ${formatCtxK(amphionModelMaxSlots(curModel))} native; peak ${formatCtxK(peak)} on this GPU)`
-        : (allowAllContextOptions()
-          ? "Haru context window (max_model_len)"
-          : `Haru context window (peaked at ${formatCtxK(peak)} on this GPU; H200: 128K, B200/B300: 256K)`);
+        : (isFishRealtimeBackend(activeBackend)
+          ? "Fish Realtime1-Mini Thinker context window (4K–16K tokens)"
+          : (allowAllContextOptions()
+            ? "Haru context window (max_model_len)"
+            : `Haru context window (peaked at ${formatCtxK(peak)} on this GPU; H200: 128K, B200/B300: 256K)`));
     }
     const parSel = $("render-parallel-select");
     if (parSel) {
@@ -2292,7 +2378,7 @@
       if (!beats.length) {
         beatsEl.replaceChildren(h("span", { class: "muted", text: "No beats defined for this chapter." }));
       } else {
-        const showAtTag = isAmphionBackend();
+        const showAtTag = isTimedBeatBackend();
         beatsEl.replaceChildren(...beats.map((b, i) => {
           const isB = b.speaker === "host_b";
           const atTag = showAtTag && b.at_s !== undefined && b.at_s !== null && b.at_s !== "" ? ` @${b.at_s}s` : "";
@@ -3690,7 +3776,7 @@
   $("serving-url")?.addEventListener("input", (e) => {
     const remote = Boolean((e.target.value || "").trim());
     const backend = $("serving-backend")?.value || state.project?.serving?.backend || "haru_vllm";
-    const curVal = Number($("serving-context-window")?.value || state.project?.serving?.max_model_len || (isAmphionBackend(backend) ? 16384 : 32768));
+    const curVal = Number($("serving-context-window")?.value || state.project?.serving?.max_model_len || defaultContextForBackend(backend));
     syncContextWindowSelect($("serving-context-window"), curVal, { remoteOverride: remote, backendOverride: backend });
     updateContextWindowHint(curVal, { remoteOverride: remote, backendOverride: backend });
   });
@@ -3698,7 +3784,7 @@
   $("btn-save-serving").addEventListener("click", guard(async () => {
     if (!state.project) return;
     const nextBackend = $("serving-backend").value || "haru_vllm";
-    const chosenCtx = Number($("serving-context-window")?.value || state.project.serving?.max_model_len || (isAmphionBackend(nextBackend) ? 16384 : 32768));
+    const chosenCtx = Number($("serving-context-window")?.value || state.project.serving?.max_model_len || defaultContextForBackend(nextBackend));
     const nextModel = $("serving-model").value.trim() || defaultModelForBackend(nextBackend);
     state.project.serving = {
       ...state.project.serving,
@@ -3708,7 +3794,7 @@
       sleep_mode: $("serving-sleep").value,
       model_path: nextModel,
       max_model_len: chosenCtx,
-      beat_mode: isAmphionBackend(nextBackend) ? "timed" : "embed",
+      beat_mode: isTimedBeatBackend(nextBackend) ? "timed" : "embed",
     };
     await persistProject();
     $("serving-menu").open = false;
@@ -4189,7 +4275,9 @@
     state.project.serving.parallel_scenes = Math.max(1, Math.min(4, Number(e.target.value || 2)));
     renderStep3Render();
     await persistProject({ serving: state.project.serving });
-    const sessLbl = isAmphionBackend() ? "AmphionLive" : "vLLM";
+    const sessLbl = isAmphionBackend()
+      ? "AmphionLive"
+      : (isFishRealtimeBackend() ? "Fish Realtime1-Mini" : "vLLM");
     toast(`Batch concurrency set to ${state.project.serving.parallel_scenes}× chapter(s) (${state.project.serving.parallel_scenes * 2} ${sessLbl} sessions).`);
   }));
 

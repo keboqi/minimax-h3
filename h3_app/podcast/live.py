@@ -39,6 +39,7 @@ from .schema import (
     PREV_TAIL_SECONDS,
     PodcastStore,
     SAMPLE_RATE_NATIVE,
+    TIMED_BEAT_BACKENDS,
     archive_current_scene_take,
     reset_take_analysis,
     clamp,
@@ -54,6 +55,7 @@ from .speakers import (
     detect_language_code,
     equal_power_gains,
     resolve_preset_audio,
+    resolve_preset_transcript,
     resolve_project_language,
     rms,
 )
@@ -1215,7 +1217,7 @@ class LiveSimulatorRunner:
         next_lang = self._resolve_direction_language(direction)
         lang_changed = bool(is_pivot and self._active_lang and next_lang != self._active_lang)
         use_amphion_timed = bool(
-            self.config.backend == "amphion_live"
+            self.config.backend in TIMED_BEAT_BACKENDS
             and not is_pivot
             and direction.beats
         )
@@ -1245,6 +1247,16 @@ class LiveSimulatorRunner:
             anti_loop_reason=anti_loop_reason,
             prev_direction=prev_direction,
         )
+        tx_a_ref = resolve_preset_transcript(
+            self.host_a_cfg.get("preset_id") or "", self.runtime, fallback=str(self.host_a_cfg.get("preview_text") or "")
+        )
+        tx_b_ref = resolve_preset_transcript(
+            self.host_b_cfg.get("preset_id") or "", self.runtime, fallback=str(self.host_b_cfg.get("preview_text") or "")
+        )
+        if tx_a_ref:
+            card_a["reference_transcript"] = tx_a_ref
+        if tx_b_ref:
+            card_b["reference_transcript"] = tx_b_ref
         self._active_lang = resolved_lang
         # Only drop the 3.5 s audio tail on language switches or actual repetition loops.
         # Keep the live audio tail on monologue handoffs, rollovers, and manual pivots for seamless continuity!
@@ -1290,7 +1302,7 @@ class LiveSimulatorRunner:
             timeout=90.0,
             label_prefix="live",
         )
-        if self.config.backend == "amphion_live":
+        if self.config.backend in TIMED_BEAT_BACKENDS:
             open_kwargs["pace_realtime"] = bool(self._pace_realtime)
             if not self._pace_realtime:
                 open_kwargs["step_pace_s"] = 0.0
@@ -1451,7 +1463,11 @@ class LiveSimulatorRunner:
             return elapsed, ra, rb
 
         try:
-            engine_lbl = "AmphionLive" if self.config.backend == "amphion_live" else "Haru"
+            engine_lbl = (
+                "AmphionLive"
+                if self.config.backend == "amphion_live"
+                else ("Fish Realtime1-Mini" if self.config.backend == "fish_realtime1_mini" else "Haru")
+            )
             self.on_event({"type": "status", "status": f"Connecting live dual {engine_lbl} sessions…"})
             last_a, last_b, txt_a, txt_b = self._open_pair(self.direction, is_pivot=False)
             self.on_event({
@@ -1693,7 +1709,7 @@ class LiveSimulatorRunner:
                 last_swap_tick = tick
                 next_wall = time.monotonic()
 
-            is_amphion_live = self.config.backend == "amphion_live"
+            is_amphion_live = self.config.backend in TIMED_BEAT_BACKENDS
             timed_live_schedule: list[tuple[float, int, dict[str, Any]]] = (
                 amphion_serving.schedule_amphion_live_beats(
                     self.direction.beats,

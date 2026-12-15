@@ -805,6 +805,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     const settings = state.project.settings;
     const activeEngine = settings.tts_engine || "drama3";
     const isBreeze = activeEngine === "breeze_tts2";
+    const isS2Pro = activeEngine === "s2_pro";
     const engineControls = $("speech-engine-controls");
     if (engineControls && state.boot.tts_engines) {
       const translateCfg = state.boot.breeze_translate;
@@ -821,15 +822,16 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         const currentTuple = [Number(settings.temperature), Number(settings.top_p), Number(settings.top_k)];
         const same = (a, b) => a && b && Math.abs(a[0] - b[0]) < 0.001 && Math.abs(a[1] - b[1]) < 0.001 && a[2] === b[2];
         const dramaDefault = state.boot.presets?.Expressive || [2.0, 1.0, 30];
+        const s2proDefault = state.boot.s2pro_presets?.Natural || [0.8, 0.8, 30];
         const breezeDefault = state.boot.breeze_presets?.Natural || [0.9, 0.95, 50];
-        if (engineId === "breeze_tts2" && same(currentTuple, dramaDefault)) {
-          patch.temperature = breezeDefault[0];
-          patch.top_p = breezeDefault[1];
-          patch.top_k = breezeDefault[2];
-        } else if (engineId === "drama3" && same(currentTuple, breezeDefault)) {
-          patch.temperature = dramaDefault[0];
-          patch.top_p = dramaDefault[1];
-          patch.top_k = dramaDefault[2];
+        const wasKnownDefault = same(currentTuple, dramaDefault) || same(currentTuple, s2proDefault) || same(currentTuple, breezeDefault);
+        if (wasKnownDefault) {
+          const nextDefault = engineId === "breeze_tts2"
+            ? breezeDefault
+            : (engineId === "s2_pro" ? s2proDefault : dramaDefault);
+          patch.temperature = nextDefault[0];
+          patch.top_p = nextDefault[1];
+          patch.top_k = nextDefault[2];
         }
         saveSettings(patch);
       };
@@ -856,7 +858,9 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
             ? (isSkip
               ? "Script stays Drama 3 for view & edit. Speaking strips Drama 3 audio tags and sends raw script lines to Breeze-TTS-2."
               : "Script stays Drama 3 for view & edit. Speaking auto-translates to Breeze-TTS-2 (clone + direction + official EN/ZH audio tags).")
-            : "Drama 3: native multi-speaker bracket cues and phoneme overrides.")),
+            : (isS2Pro
+              ? "Fish Audio S2 Pro (4.5B · lightweight): compatible with Drama 3 [cues] and {phonemes} directly without script translation."
+              : "Drama 3: native multi-speaker bracket cues and phoneme overrides."))),
         ...(isBreeze && translateCfg ? [h("div", {class: "breeze-translate-box"},
           h("div", {class: "field"},
             h("span", {class: "label"}, "Auto-translate before speaking"),
@@ -882,7 +886,9 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
               : "Translates all lines in one request for fast, consistent pacing (uses session/server GEMINI_API_KEY for Gemma/Gemini)."))] : []),
       );
     }
-    const presetTable = (isBreeze && state.boot.breeze_presets) ? state.boot.breeze_presets : state.boot.presets;
+    const presetTable = (isBreeze && state.boot.breeze_presets)
+      ? state.boot.breeze_presets
+      : ((isS2Pro && state.boot.s2pro_presets) ? state.boot.s2pro_presets : state.boot.presets);
     const names = Object.keys(presetTable);
     const buttons = names.map((name) => h("button", {
       type: "button", "aria-pressed": String(settings.preset === name),
@@ -900,9 +906,9 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
       ...(isBreeze && state.boot.ranges.breeze_guidance_scale
         ? [["breeze_guidance_scale", "Direction strength (CFG)", "How strongly Breeze-TTS-2 follows the auto-translated Voice Direction. 2.5 is balanced."]]
         : []),
-      ["temperature", "Temperature", isBreeze ? "0.9 is recommended for Breeze-TTS-2." : ""],
-      ["top_p", "Top-p", ""],
-      ["top_k", "Top-k", isBreeze ? "50 is recommended for Breeze-TTS-2." : "0 keeps all candidates. Small caps can make speech stall at pauses."],
+      ["temperature", "Temperature", isBreeze ? "0.9 is recommended for Breeze-TTS-2." : (isS2Pro ? "0.8 is recommended for S2 Pro." : "")],
+      ["top_p", "Top-p", isS2Pro ? "0.8 is recommended for S2 Pro." : ""],
+      ["top_k", "Top-k", isBreeze ? "50 is recommended for Breeze-TTS-2." : (isS2Pro ? "1–30 for S2 Pro (30 recommended; 0 = uncapped)." : "0 keeps all candidates. Small caps can make speech stall at pauses.")],
       ["parallel", "Parallel requests", "Lines go out in parallel with their speaker's clip."],
       ["retries", "Retries per chunk", "0 keeps the first take. Retries only near-silent audio."],
       ["max_frames", "Maximum audio frames per take", "21.5 frames a second; 8192 is about 6.3 minutes. Only limits a take that runs on."],

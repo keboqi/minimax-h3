@@ -690,7 +690,7 @@ class SoundstagePageBreezeApiTests(unittest.TestCase):
     def test_boot_cast_settings_and_speak_forward_breeze_options(self):
         boot = self.client.get(f"{API}/boot").json()
         self.assertIn("Breeze-TTS-2", boot["voice_engines"])
-        self.assertEqual([e["id"] for e in boot["tts_engines"]], ["drama3", "breeze_tts2"])
+        self.assertEqual([e["id"] for e in boot["tts_engines"]], ["drama3", "s2_pro", "breeze_tts2"])
         self.assertEqual([m["id"] for m in boot["breeze_translate"]["modes"]], ["single", "line_by_line", "skip"])
         self.assertEqual(boot["breeze_translate"]["default_mode"], "single")
         self.assertEqual(boot["breeze_translate"]["default_model"], "gemma-4-26b-a4b-it")

@@ -231,6 +231,25 @@ def prepare_amphionlive_checkpoint(runtime) -> None:
     )
 
 
+def prepare_fish_realtime_checkpoint(runtime) -> None:
+    from h3_app.audio.serving.s2pro import S2ProSettings, ensure_s2pro_model
+    from h3_app.podcast import fish_realtime_serving
+    from h3_app.podcast.schema import default_serving
+    from h3_models import resolve_hf_token
+
+    token = resolve_hf_token()
+    model_ref = default_serving()["model_path"]
+    log(f"Fish Realtime1-Mini checkpoints ({model_ref} + ATD + S2-Pro): checking")
+    fish_realtime_serving.ensure_fish_realtime_assets_local(
+        model_ref,
+        runtime.comfy_dir / "models",
+        token=token,
+        log=log,
+        ram=True,
+    )
+    ensure_s2pro_model(S2ProSettings.from_environment(runtime), token=token, log=log, ram=True)
+
+
 def prepare_basalt(runtime) -> None:
     from h3_app.llm import basalt as basalt_runtime
     from h3_app.llm.config import load_llm_settings
@@ -284,6 +303,11 @@ def plan(groups: tuple[str, ...], runtime, log_dir: Path, *, files: bool = True,
                 amp_log = log_dir / f"amphionlive_{time.strftime('%Y%m%d-%H%M%S')}.log"
                 steps.append(("AmphionLive environment", lambda: prepare_amphionlive_env(runtime, amp_log)))
             steps.append(("AmphionLive checkpoint & Talker", lambda: prepare_amphionlive_checkpoint(runtime)))
+        elif serving["backend"] == "fish_realtime1_mini":
+            if not serving["endpoint_url"]:
+                sglang_log = log_dir / f"sglang_{time.strftime('%Y%m%d-%H%M%S')}.log"
+                steps.append(("SGLang-Omni environment", lambda: prepare_sglang(runtime, sglang_log)))
+            steps.append(("Fish Realtime1-Mini + S2-Pro checkpoints", lambda: prepare_fish_realtime_checkpoint(runtime)))
         else:
             if serving["backend"] == "haru_vllm" and not serving["endpoint_url"]:
                 haru_log = log_dir / f"haru_vllm_{time.strftime('%Y%m%d-%H%M%S')}.log"

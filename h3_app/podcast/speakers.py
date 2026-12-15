@@ -974,6 +974,18 @@ def resolve_preset_audio(preset_key: str, runtime: RuntimeConfig) -> Path:
     return preset.audio
 
 
+def resolve_preset_transcript(preset_key: str, runtime: RuntimeConfig, *, fallback: str = "") -> str:
+    """Resolve a shared preset key to its exact saved transcript (or fallback preview text)."""
+    if str(preset_key or "").strip():
+        try:
+            preset = shared_speakers.load_speaker(preset_key, runtime)
+            if str(getattr(preset, "transcript", "") or "").strip():
+                return str(preset.transcript).strip()
+        except Exception:
+            pass
+    return str(fallback or "").strip()
+
+
 def _infer_haru_gender_key(host_cfg: dict[str, Any]) -> str:
     # Check explicit voice_description lead / gender tag first so pronouns about the co-host in speaking_style don't flip gender.
     for field in (host_cfg.get("gender"), host_cfg.get("voice_description"), host_cfg.get("speaking_style")):
@@ -1227,6 +1239,7 @@ def compile_render_card(
         "is_first_speaker": is_first_speaker,
         "backchannels": backchannels,
         "backchannel_level": bc_key,
+        "reference_transcript": str(host_cfg.get("preview_text") or "").strip(),
     }
 
 

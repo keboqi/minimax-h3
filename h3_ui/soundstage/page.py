@@ -40,7 +40,7 @@ from h3_app.audio.breeze_script import (
     TRANSLATE_MODE_SKIP,
     resolve_translate_model,
 )
-from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3
+from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3, ENGINE_S2_PRO
 from h3_app.soundstage.music_state import (
     MUSIC_FIELD, applied_music, desired_music, music_clip, music_mix_id, music_model,
     music_settings, music_track, needs_music_clip, remember_applied_music,
@@ -108,9 +108,14 @@ SETTING_RANGES = {"temperature": (0.0, 2.0, 0.05), "top_p": (0.05, 1.0, 0.05), "
                   "parallel": (1, 32, 1), "retries": (0, 4, 1), "max_frames": (1, 8192, 1),
                   "breeze_guidance_scale": (0.5, 6.0, 0.1)}
 SETTING_CHOICES = {
-    "tts_engine": (ENGINE_DRAMA3, ENGINE_BREEZE_TTS2),
+    "tts_engine": (ENGINE_DRAMA3, ENGINE_S2_PRO, ENGINE_BREEZE_TTS2),
     "breeze_translate_mode": BREEZE_TRANSLATE_MODES,
     "breeze_translate_model": BREEZE_TRANSLATE_MODELS,
+}
+S2PRO_SAMPLING_PRESETS = {
+    "Calm": (0.7, 0.75, 20),
+    "Natural": (0.8, 0.8, 30),
+    "Expressive": (0.95, 0.9, 30),
 }
 BREEZE_SAMPLING_PRESETS = {
     "Calm": (0.7, 0.9, 50),
@@ -183,7 +188,13 @@ def result_payload(path: str | Path | None, settings: dict | None = None) -> dic
 
 def _preset(data: dict) -> str | None:
     current = tuple(float(speech_value(data, key)) for key in ("temperature", "top_p", "top_k"))
-    table = BREEZE_SAMPLING_PRESETS if speech_value(data, "tts_engine") == ENGINE_BREEZE_TTS2 else DRAMA3_SAMPLING_PRESETS
+    engine = speech_value(data, "tts_engine")
+    if engine == ENGINE_BREEZE_TTS2:
+        table = BREEZE_SAMPLING_PRESETS
+    elif engine == ENGINE_S2_PRO:
+        table = S2PRO_SAMPLING_PRESETS
+    else:
+        table = DRAMA3_SAMPLING_PRESETS
     return next((name for name, values in table.items()
                  if tuple(float(value) for value in values) == current), None)
 
@@ -386,6 +397,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 "background_music": any(m["available"] for m in music_models),
                 "music_models": music_models,
                 "tts_engines": [{"id": ENGINE_DRAMA3, "label": "Drama 3"},
+                                {"id": ENGINE_S2_PRO, "label": "S2 Pro"},
                                 {"id": ENGINE_BREEZE_TTS2, "label": "Breeze-TTS-2"}],
                 "breeze_translate": {
                     "modes": [
@@ -400,9 +412,10 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                     "default_model": DEFAULT_BREEZE_TRANSLATE_MODEL,
                     "default_model_by_mode": dict(DEFAULT_BREEZE_MODEL_BY_MODE),
                 },
-                "capabilities": {"prepare": True, "library_upload": True, "batch_resume": True, "breeze_tts2": True},
+                "capabilities": {"prepare": True, "library_upload": True, "batch_resume": True, "breeze_tts2": True, "s2_pro": True},
                 "projects": [{"name": name, "generated": generated} for name, generated in store.soundstage_projects()],
                 "presets": {name: list(values) for name, values in DRAMA3_SAMPLING_PRESETS.items()},
+                "s2pro_presets": {name: list(values) for name, values in S2PRO_SAMPLING_PRESETS.items()},
                 "breeze_presets": {name: list(values) for name, values in BREEZE_SAMPLING_PRESETS.items()},
                 "ranges": {key: list(bounds) for key, bounds in SETTING_RANGES.items()},
                 "video": video_boot_payload(video_export.engines) if video_export else None,

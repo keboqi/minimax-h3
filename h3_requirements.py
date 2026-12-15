@@ -165,11 +165,11 @@ VIDU_S3_SMOKE = (
 # Drama 3 backend, isolated from ComfyUI's Torch stack.
 DRAMA3_SGLANG_TORCH_BACKEND = "cu130"
 DRAMA3_SGLANG_PYTHON = "3.12"
-# SGLang-Omni main after v0.2.0 (2026-11-14, no newer release): Drama 3 kernel
-# fusion + chunk decode (#3630), CUDA-graph reference encodes (#3647) and tensor
-# parallelism (#3717) on SGLang 0.5.23. Reference sampling stays off (its default).
+# SGLang-Omni main (2026-12-14): Drama 3 kernel fusion + chunk decode (#3630),
+# CUDA-graph reference encodes (#3647), tensor parallelism (#3717), Fish Audio S2-Pro
+# TTS, and Fish Audio Realtime1-Mini Thinker + ATD (#5261, #5264, #5265, #5268).
 DRAMA3_SGLANG_OMNI_REPO = "https://github.com/sgl-project/sglang-omni.git"
-DRAMA3_SGLANG_OMNI_REF = "e560005fc7e2f3d7152651fe81704377962118dd"
+DRAMA3_SGLANG_OMNI_REF = "9563428e5a9c427ead98cf0372fe7184d3908bf9"
 DRAMA3_HF_REPO = "fishaudio/drama-3"
 # October 29 FP8 repack; revision-specific directories invalidate older caches.
 DRAMA3_HF_REVISION = "78e5ab79e49aa9a25abe8799eff2c4d73a1c3216"
@@ -178,6 +178,16 @@ DRAMA3_HF_REVISION = "78e5ab79e49aa9a25abe8799eff2c4d73a1c3216"
 # 8% slower per request at the same WER (SGLang-Omni's Drama 3 cookbook).
 DRAMA3_INT4_HF_REPO = "fishaudio/drama-3-int4"
 DRAMA3_INT4_HF_REVISION = "a6f588691a13b6607cb09f9800556487ab7aa0fe"
+# Fish Audio S2-Pro (4.5B Dual-AR TTS): lightweight Drama 3-tag-compatible alternative
+# served through the shared SGLang-Omni environment (~9.1 GB weights).
+S2_PRO_HF_REPO = "fishaudio/s2-pro"
+S2_PRO_HF_REVISION = "1de9996b6be38b745688de084d87a5633f714e4e"
+# Fish Audio Realtime1-Mini (35B-A3B Thinker + 4.86B ATD): speech-in audio reasoning
+# paired with S2-Pro TTS for Podcast Studio.
+FISH_REALTIME_THINKER_HF_REPO = "fishaudio/realtime1-mini-thinker"
+FISH_REALTIME_THINKER_HF_REVISION = "ef956067ef3ec89fc59d9391719b5472854d8a59"
+FISH_REALTIME_ATD_HF_REPO = "fishaudio/realtime1-mini-atd"
+FISH_REALTIME_ATD_HF_REVISION = "86d58f08907d3c9f304eff936109f586516fb2d2"
 # Shared vLLM-Omni serving stack for Breeze-TTS-2 and Haru full-duplex Podcast Studio.
 # vLLM-Omni main after v0.34.0 on vLLM 0.34.0: adds native Haru-122B / Haru-122B-NVFP4
 # + Haru-4B Model Runner V2 support (#11069, #11685) and resolved_gpu_memory_utilization
@@ -443,7 +453,7 @@ DRAMA3_SGLANG_SMOKE = (
 
 
 # Mirrors sglang-omni's [tool.uv] override-dependencies for Linux.
-DRAMA3_SGLANG_OVERRIDES = "protobuf>=6.31.1,<7.0.0\n"
+DRAMA3_SGLANG_OVERRIDES = "protobuf>=6.33.5,<7.0.0\n"
 # Bytecode compiled at install time; otherwise each fresh container (Modal bakes the
 # venv into its image) compiles torch, sglang and transformers in every stage process.
 DRAMA3_SGLANG_PIP_FLAGS = ("--prerelease=allow", "--compile-bytecode")

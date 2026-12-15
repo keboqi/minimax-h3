@@ -68,10 +68,14 @@ def validate_drama3(request):
 
 def generate_drama3(request, services, runtime, *, progress=no_progress, free_gpu=None):
     """``free_gpu`` releases ComfyUI's VRAM before Drama 3 starts or wakes SGLang-Omni."""
-    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3, normalize_speech_engine
+    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3, ENGINE_S2_PRO, normalize_speech_engine
 
     resolved_engine = normalize_speech_engine(getattr(request, "tts_engine", ENGINE_DRAMA3), default=ENGINE_DRAMA3)
-    stage_title = "Breeze-TTS-2" if resolved_engine == ENGINE_BREEZE_TTS2 else "Drama 3"
+    stage_title = (
+        "Breeze-TTS-2"
+        if resolved_engine == ENGINE_BREEZE_TTS2
+        else ("S2 Pro" if resolved_engine == ENGINE_S2_PRO else "Drama 3")
+    )
     timings = StageTimings(stage_title, time.monotonic(), "Validating request")
     try:
         validate_drama3(request)
@@ -83,6 +87,8 @@ def generate_drama3(request, services, runtime, *, progress=no_progress, free_gp
             from h3_app.audio.serving import load_breeze_settings
 
             timings.transition(f"{load_breeze_settings().backend_label} Breeze-TTS-2")
+        elif resolved_engine == ENGINE_S2_PRO:
+            timings.transition("SGLang-Omni S2 Pro")
         else:
             from h3_app.drama3.serving.config import load_drama3_settings
 

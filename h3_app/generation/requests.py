@@ -126,7 +126,7 @@ class Drama3Request:
     title: str = ""
     # Previous project mix, for migrating older merged takes to line-sized cached takes.
     previous_result: str = ""
-    # Speech synthesis engine ("drama3" or "breeze_tts2") and Breeze auto-translation options.
+    # Speech synthesis engine ("drama3", "s2_pro", or "breeze_tts2") and Breeze auto-translation options.
     tts_engine: str = "drama3"
     writer_config: dict | None = None
     breeze_translate_mode: str = "single"

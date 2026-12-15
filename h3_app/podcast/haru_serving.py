@@ -56,7 +56,7 @@ from h3_requirements import (
     vllm_omni_ref,
 )
 
-from . import amphion_serving
+from . import amphion_serving, fish_realtime_serving
 from .schema import (
     AMPHION_DEFAULT_BEAT_MODE,
     DEFAULT_GUIDANCE_SCALE,
@@ -73,6 +73,7 @@ from .schema import (
     SAMPLE_RATE_NATIVE,
     SCENE_DURATION_RANGE_S,
     SERVING_BACKENDS,
+    TIMED_BEAT_BACKENDS,
     archive_current_scene_take,
     reset_take_analysis,
     clamp,
@@ -91,6 +92,7 @@ from .speakers import (
     compile_scene_cards,
     load_mono_24k,
     resolve_preset_audio,
+    resolve_preset_transcript,
     rms,
 )
 
@@ -747,7 +749,7 @@ COEXISTING_FAMILIES = frozenset({"podcast_render", "podcast_haru"})
 
 @dataclass(frozen=True)
 class HaruServerConfig:
-    backend: str = DEFAULT_SERVING_BACKEND  # "haru_vllm" | "haru_llama" | "amphion_live"
+    backend: str = DEFAULT_SERVING_BACKEND  # "haru_vllm" | "haru_llama" | "amphion_live" | "fish_realtime1_mini"
     endpoint_url: str = ""
     port: int = HARU_DEFAULT_PORT
     model_path: str = HARU_DEFAULT_MODEL
@@ -774,6 +776,15 @@ class HaruServerConfig:
                 gpu_total_gib=current_gpu_total_gib(),
                 remote=bool(endpoint_url),
             )
+        elif backend == "fish_realtime1_mini":
+            default_port = base["port"] if backend == base["backend"] else default_port_for_backend(backend)
+            default_model = base["model_path"] if backend == base["backend"] else default_model_for_backend(backend)
+            resolved_model = str(serving.get("model_path") or default_model).strip() or default_model
+            ctx_tokens = fish_realtime_serving.effective_fish_context_tokens(
+                raw_ctx if raw_ctx is not None else fish_realtime_serving.FISH_THINKER_DEFAULT_CONTEXT,
+                gpu_total_gib=current_gpu_total_gib(),
+                remote=bool(endpoint_url),
+            )
         else:
             ctx_tokens = effective_haru_max_model_len(
                 raw_ctx if raw_ctx is not None else base["max_model_len"],
@@ -797,6 +808,8 @@ class HaruServerConfig:
     def base_url(self) -> str:
         if self.backend == "amphion_live":
             return amphion_serving.amphion_http_base_url(self.endpoint_url, self.port)
+        if self.backend == "fish_realtime1_mini":
+            return fish_realtime_serving.fish_http_base_url(self.endpoint_url, self.port)
         if self.endpoint_url:
             parsed = urlsplit(self.endpoint_url)
             if parsed.scheme in {"ws", "wss"}:
@@ -809,6 +822,8 @@ class HaruServerConfig:
     def realtime_ws_urls(self) -> tuple[str, ...]:
         if self.backend == "amphion_live":
             return amphion_serving.amphion_ws_urls(self.endpoint_url, self.port)
+        if self.backend == "fish_realtime1_mini":
+            return (f"{self.base_url}/v1/chat/completions",)
         parsed = urlsplit(self.base_url)
         ws_scheme = "wss" if parsed.scheme == "https" else "ws"
         root = urlunsplit((ws_scheme, parsed.netloc, "", "", ""))
@@ -1247,14 +1262,14 @@ def _server_satisfies_config(
     return False
 
 
-_HARU_SERVER: ManagedHaruServer | amphion_serving.ManagedAmphionServer | None = None
+_HARU_SERVER: ManagedHaruServer | amphion_serving.ManagedAmphionServer | fish_realtime_serving.ManagedFishRealtimeServer | None = None
 _HARU_LOCK = threading.Lock()
 
 
 def shared_haru_server(
     runtime: RuntimeConfig,
     config: HaruServerConfig,
-) -> ManagedHaruServer | amphion_serving.ManagedAmphionServer:
+) -> ManagedHaruServer | amphion_serving.ManagedAmphionServer | fish_realtime_serving.ManagedFishRealtimeServer:
     global _HARU_SERVER
     JOBS.add_gpu_claim_hook(_release_for_job)
     with _HARU_LOCK:
@@ -1263,6 +1278,8 @@ def shared_haru_server(
                 _HARU_SERVER.stop()
             if config.backend == "amphion_live":
                 _HARU_SERVER = amphion_serving.ManagedAmphionServer(runtime, config)
+            elif config.backend == "fish_realtime1_mini":
+                _HARU_SERVER = fish_realtime_serving.ManagedFishRealtimeServer(runtime, config)
             else:
                 _HARU_SERVER = ManagedHaruServer(runtime, config)
         return _HARU_SERVER
@@ -1316,7 +1333,7 @@ def evict_haru_server(
             if _HARU_SERVER.sleep(report=report):
                 _invalidate_health_cache(_HARU_SERVER.config.base_url)
                 return True
-    if config is not None and config.endpoint_url and config.sleep_mode != "off" and config.backend != "amphion_live":
+    if config is not None and config.endpoint_url and config.sleep_mode != "off" and config.backend not in TIMED_BEAT_BACKENDS:
         if omni_worker.sleep_vllm_omni(
             config.base_url,
             stage_ids=(0,),
@@ -1373,7 +1390,12 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
         endpoint_healthy = srv.healthy(timeout=0.5)
         _HEALTH_CACHE[cfg.base_url] = (now, endpoint_healthy)
     elif cfg.endpoint_url:
-        probe_paths = ("/healthz", "/status", "/health") if cfg.backend == "amphion_live" else ("/health",)
+        if cfg.backend == "amphion_live":
+            probe_paths = ("/healthz", "/status", "/health")
+        elif cfg.backend == "fish_realtime1_mini":
+            probe_paths = ("/v1/models", "/health")
+        else:
+            probe_paths = ("/health",)
         endpoint_healthy = False
         for probe_path in probe_paths:
             try:
@@ -1406,6 +1428,17 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
             gpu_total_gib=total_gib,
             remote=bool(cfg.endpoint_url),
         )
+    elif cfg.backend == "fish_realtime1_mini":
+        gpu_peak_ctx = fish_realtime_serving.effective_fish_context_tokens(
+            fish_realtime_serving.FISH_THINKER_CONTEXT_RANGE[1],
+            gpu_total_gib=total_gib,
+            remote=bool(cfg.endpoint_url),
+        )
+        eff_ctx = fish_realtime_serving.effective_fish_context_tokens(
+            cfg.max_model_len,
+            gpu_total_gib=total_gib,
+            remote=bool(cfg.endpoint_url),
+        )
     else:
         gpu_peak_ctx = haru_max_context_tokens(gpu_total_gib=total_gib)
         eff_ctx = effective_haru_max_model_len(
@@ -1422,6 +1455,8 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
 
     if cfg.backend == "amphion_live":
         est_gib = amphion_serving.estimated_amphion_vram_gib(cfg.model_path, max_slots=active_ctx_for_est)
+    elif cfg.backend == "fish_realtime1_mini":
+        est_gib = fish_realtime_serving.estimated_fish_vram_gib(context_tokens=active_ctx_for_est)
     elif cfg.backend == "haru_llama":
         est_gib = 18.0
     elif "4b" in cfg.model_path.lower():
@@ -1855,10 +1890,12 @@ class HaruDuplexPair:
 def open_duplex_pair(
     config: HaruServerConfig,
     **kwargs: Any,
-) -> tuple[HaruDuplexPair | amphion_serving.AmphionDuplexPair, DuplexTick]:
+) -> tuple[HaruDuplexPair | amphion_serving.AmphionDuplexPair | fish_realtime_serving.FishRealtimeDuplexPair, DuplexTick]:
     """Open a cross-wired dual-host full-duplex pair using the backend configured on ``config``."""
     if config.backend == "amphion_live":
         return amphion_serving.AmphionDuplexPair.open(config, **kwargs)
+    if config.backend == "fish_realtime1_mini":
+        return fish_realtime_serving.FishRealtimeDuplexPair.open(config, **kwargs)
     return HaruDuplexPair.open(config, **kwargs)
 
 
@@ -2041,7 +2078,7 @@ def _run_crosswired_websocket_scene(
     floor_frames = min(MIN_SCENE_FRAMES, max(12, int(round(target_frames * 0.45))))
     min_stop_frames = min(eff_max_frames, max(floor_frames, int(round(target_frames * clamp(min_stop_ratio, 0.3, 0.95)))))
 
-    use_timed_beats = bool(config.backend == "amphion_live" and timed_beats)
+    use_timed_beats = bool(config.backend in TIMED_BEAT_BACKENDS and timed_beats)
     valid_timed = (
         [b for b in (timed_beats or []) if isinstance(b, dict) and str(b.get("text") or b.get("cue") or "").strip()]
         if use_timed_beats
@@ -2088,7 +2125,7 @@ def _run_crosswired_websocket_scene(
         timeout=120.0,
         label_prefix="host",
     )
-    if config.backend == "amphion_live" and kickoff_override:
+    if config.backend in TIMED_BEAT_BACKENDS and kickoff_override:
         open_kwargs["kickoff_text_override"] = kickoff_override
     pair, tick0 = open_duplex_pair(config, **open_kwargs)
     with pair:
@@ -2175,7 +2212,12 @@ def _run_crosswired_websocket_scene(
                 shown_total_s = float(report_total_s) if report_total_s is not None else eff_target_s
                 if on_frame_progress is not None:
                     on_frame_progress(shown_elapsed_s, shown_total_s)
-                rate_lbl = "12.5 Hz AmphionLive" if config.backend == "amphion_live" else "7.5 Hz"
+                if config.backend == "amphion_live":
+                    rate_lbl = "12.5 Hz AmphionLive"
+                elif config.backend == "fish_realtime1_mini":
+                    rate_lbl = "Fish Realtime1-Mini"
+                else:
+                    rate_lbl = "7.5 Hz"
                 report(
                     f"Streaming {rate_lbl} dual stems · {shown_elapsed_s:.1f}s / {shown_total_s:.0f}s "
                     f"(A:{a_spoke_frames}f B:{b_spoke_frames}f)"
@@ -2344,6 +2386,12 @@ def render_dual_stem_scene(
     host_b_cfg = project["speakers"]["host_b"]
     preset_a_path = resolve_preset_audio(host_a_cfg.get("preset_id") or "", runtime)
     preset_b_path = resolve_preset_audio(host_b_cfg.get("preset_id") or "", runtime)
+    preset_a_transcript = resolve_preset_transcript(
+        host_a_cfg.get("preset_id") or "", runtime, fallback=str(host_a_cfg.get("preview_text") or "")
+    )
+    preset_b_transcript = resolve_preset_transcript(
+        host_b_cfg.get("preset_id") or "", runtime, fallback=str(host_b_cfg.get("preview_text") or "")
+    )
 
     prev_scene_ok = scene_index > 0 and not bool(scenes[scene_index - 1].get("needs_retake"))
     prev_a = (
@@ -2408,7 +2456,7 @@ def render_dual_stem_scene(
         # Native beat delivery per backend:
         # - AmphionLive: always timed runtime beats via mid-call `input.text(..., respond=True)`.
         # - Haru: always single-session embedded beats in the opening card (preserves DeltaNet + DRY state).
-        use_amphion_timed = bool(cfg.backend == "amphion_live" and beats)
+        use_amphion_timed = bool(cfg.backend in TIMED_BEAT_BACKENDS and beats)
         if use_prev_chain:
             use_ref_a, use_ref_b = ref_a_b64, ref_b_b64
         else:
@@ -2433,6 +2481,10 @@ def render_dual_stem_scene(
             backchannel_level_a=attempt_bc_a,
             backchannel_level_b=attempt_bc_b,
         )
+        if preset_a_transcript:
+            card_a["reference_transcript"] = preset_a_transcript
+        if preset_b_transcript:
+            card_b["reference_transcript"] = preset_b_transcript
 
         if take_tag:
             prefix = f"Rendering {sid} {take_tag} [{lang_code.upper()}]"
@@ -2781,7 +2833,11 @@ def render_dual_stem_scene(
                 "decision": None,
             }
 
-        backend_session_lbl = "AmphionLive" if cfg.backend == "amphion_live" else "vLLM-Omni"
+        backend_session_lbl = (
+            "AmphionLive"
+            if cfg.backend == "amphion_live"
+            else ("Fish Realtime1-Mini" if cfg.backend == "fish_realtime1_mini" else "vLLM-Omni")
+        )
         report(
             f"Launching {eff_takes} takes for {sid} ({mode_lbl}"
             + (f" · {take_workers * 2} {backend_session_lbl} duplex sessions" if take_workers > 1 else "")
@@ -3035,7 +3091,11 @@ def render_dual_stem_scenes_batch(
         return results
 
     # Warm the shared full-duplex server ONCE before launching concurrent duplex chapter workers.
-    engine_label = "AmphionLive" if cfg.backend == "amphion_live" else "Haru"
+    engine_label = (
+        "AmphionLive"
+        if cfg.backend == "amphion_live"
+        else ("Fish Realtime1-Mini" if cfg.backend == "fish_realtime1_mini" else "Haru")
+    )
     _push_progress(0, {}, stage=f"Warming {engine_label} server")
     server = shared_haru_server(runtime, cfg)
     server.ensure_ready(free_gpu, hf_token=hf_token, report=report)
@@ -3057,7 +3117,11 @@ def render_dual_stem_scenes_batch(
     done_count = 0
     results_by_idx: dict[int, dict[str, Any]] = {}
 
-    backend_par_lbl = "AmphionLive" if cfg.backend == "amphion_live" else "vLLM-Omni"
+    backend_par_lbl = (
+        "AmphionLive"
+        if cfg.backend == "amphion_live"
+        else ("Fish Realtime1-Mini" if cfg.backend == "fish_realtime1_mini" else "vLLM-Omni")
+    )
 
     def _emit_batch_status() -> None:
         running_bits = [f"{sid}: {st}" for sid, st in sorted(active_status.items())]

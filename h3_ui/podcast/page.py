@@ -24,7 +24,7 @@ from h3_app.virtual_hosts import store as podcast_avatars
 from h3_app.llm import decisions
 from h3_app.llm.gemini import owner_context
 from h3_app.podcast import decision as podcast_decision
-from h3_app.podcast import amphion_serving, haru_serving, live as podcast_live, music as podcast_music, planner, post
+from h3_app.podcast import amphion_serving, fish_realtime_serving, haru_serving, live as podcast_live, music as podcast_music, planner, post
 from h3_app.podcast import refine as podcast_refine
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import sfx_policy
@@ -353,6 +353,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 {"id": "haru_vllm", "label": "vLLM-Omni / haru_vllm (Managed Full-Duplex)", "default_port": 8098},
                 {"id": "haru_llama", "label": "haru_llama (GGUF CPU-Split · ~18 GiB)", "default_port": 8097},
                 {"id": "amphion_live", "label": "AmphionLive-1.0 (Full-Duplex · 13–29 GiB)", "default_port": 8765},
+                {"id": "fish_realtime1_mini", "label": "Fish Audio Realtime1-Mini (Thinker + S2-Pro + ATD · SGLang-Omni)", "default_port": 8093},
             ],
             "haru_models": [
                 {"id": "higurashi-ai/Haru-122B-A10B-Preview-NVFP4", "label": "Haru-122B NVFP4 (1 Blackwell 96 GB GPU · haru_vllm)"},
@@ -360,6 +361,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 {"id": "higurashi-ai/Haru-122B-A10B-Preview", "label": "Haru-122B BF16 (4×80 GB GPUs · haru_vllm)"},
             ],
             "amphion_models": list(amphion_serving.AMPHION_MODEL_PRESETS),
+            "fish_realtime_models": list(fish_realtime_serving.FISH_REALTIME_MODEL_PRESETS),
+            "fish_realtime_context_options": list(fish_realtime_serving.FISH_REALTIME_CONTEXT_OPTIONS),
             "export_rates": list(podcast_schema.EXPORT_SAMPLE_RATES),
             "languages": [{"code": c, "label": label} for c, label in podcast_schema.PODCAST_LANGUAGES],
             "max_parallel_scenes": podcast_schema.MAX_PARALLEL_SCENES,

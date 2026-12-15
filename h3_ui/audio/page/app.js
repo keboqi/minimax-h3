@@ -64,6 +64,10 @@
       tagline: "EN & ZH · Expressive",
       summary: "Natural direction steering, zero-shot voice cloning, voice design, and 34 inline vocal cues.",
     },
+    s2_pro: {
+      tagline: "80+ Languages · Lightweight 4.5B",
+      summary: "Fast Fish Audio S2 Pro on SGLang-Omni with Drama 3 [delivery cues], {phonemes}, and 44.1 kHz voice cloning.",
+    },
     drama3: {
       tagline: "Dialogue & Cast",
       summary: "Expressive character dialogue with inline [delivery cues], <scoped> tags, and voice cloning.",
@@ -418,6 +422,8 @@
     const speechEng = activeSpeechEngine();
     if (speechEng === "breeze_tts2") {
       pillLabel.textContent = `Breeze-TTS-2 · ${boot.breeze_serving.backend_label}`;
+    } else if (speechEng === "s2_pro") {
+      pillLabel.textContent = "S2 Pro · SGLang-Omni";
     } else if (speechEng === "drama3") {
       pillLabel.textContent = `Drama 3 · ${boot.drama3_serving.backend_label}`;
     } else if (speechEng === "qwen3_tts") {
@@ -513,6 +519,10 @@
       $("drama3-experts-select").replaceChildren(...experts.map((ex) => h("option", {
         value: ex.id, selected: ex.id === d.comfy_experts, text: ex.label,
       })));
+    } else if (speechEng === "s2_pro") {
+      titleEl.textContent = "Fish Audio S2 Pro runtime";
+      $("runtime-info-badge").textContent = "SGLang-Omni · 4.5B";
+      $("runtime-info-desc").textContent = "fishaudio/s2-pro (~9.2 GB weights) served on the shared SGLang-Omni environment · Compatible with Drama 3 [cues] and {phonemes}, auto-unloads for other GPU jobs.";
     } else if (speechEng === "qwen3_tts") {
       titleEl.textContent = "Qwen3-TTS runtime";
       $("runtime-info-badge").textContent = boot.qwen_serving?.backend_label || "Resident Worker";
@@ -563,7 +573,7 @@
   const refreshTtsSourceTabs = () => {
     const eng = boot?.state?.tts?.engine || "breeze_tts2";
     const isQwen = eng === "qwen3_tts";
-    const isDrama = eng === "drama3";
+    const isFish = eng === "drama3" || eng === "s2_pro";
 
     $("tts-source-seg").hidden = isQwen;
     $("tts-source-qwen").hidden = !isQwen;
@@ -577,7 +587,7 @@
 
     seg(
       $("tts-source-seg"),
-      [["Saved Voice", "saved"], ["Clone Audio", "clone"], [isDrama ? "Auto Voice" : "Preset", "preset"]],
+      [["Saved Voice", "saved"], ["Clone Audio", "clone"], [isFish ? "Auto Voice" : "Preset", "preset"]],
       ttsSourceTab,
       (val) => {
         ttsSourceTab = val;
@@ -586,9 +596,11 @@
         queueFit();
       },
     );
-    $("tts-preset-desc").textContent = isDrama
-      ? "No reference clip — Drama 3 invents a voice matching your delivery direction and inline [cues]."
-      : "Designs a voice from your direction below, or uses a clear default voice if blank.";
+    $("tts-preset-desc").textContent = eng === "s2_pro"
+      ? "No reference clip — Fish Audio S2 Pro speaks with its default voice and inline [cues]."
+      : (eng === "drama3"
+        ? "No reference clip — Drama 3 invents a voice matching your delivery direction and inline [cues]."
+        : "Designs a voice from your direction below, or uses a clear default voice if blank.");
     $("tts-source-saved").hidden = ttsSourceTab !== "saved";
     $("tts-source-clone").hidden = ttsSourceTab !== "clone";
     $("tts-source-preset").hidden = ttsSourceTab !== "preset";
@@ -619,15 +631,15 @@
       const g = $("tts-guidance").value || "2.5";
       const s = Number($("tts-seed").value ?? -1);
       $("tts-finetune-summary").textContent = `CFG ${g} · ${s < 0 ? "Auto seed" : `Seed ${s}`} · ${syncLabel}`;
-    } else if (eng === "drama3") {
+    } else if (eng === "drama3" || eng === "s2_pro") {
       const preset = activeDrama3Preset();
-      const t = $("tts-drama3-temp").value || "1.0";
-      const p = $("tts-drama3-top-p").value || "0.9";
-      const k = $("tts-drama3-top-k").value || "0";
-      const isComfy = boot?.drama3_serving?.backend === "comfyui";
+      const t = $("tts-drama3-temp").value || (eng === "s2_pro" ? "0.8" : "1.0");
+      const p = $("tts-drama3-top-p").value || (eng === "s2_pro" ? "0.8" : "0.9");
+      const k = $("tts-drama3-top-k").value || (eng === "s2_pro" ? "30" : "0");
+      const allowSeed = eng === "s2_pro" || boot?.drama3_serving?.backend === "comfyui";
       const s = Number($("tts-drama3-seed").value ?? -1);
       const base = preset || `${t} / ${p} / k${k}`;
-      const seedPart = isComfy && s >= 0 ? ` · Seed ${s}` : "";
+      const seedPart = allowSeed && s >= 0 ? ` · Seed ${s}` : "";
       $("tts-finetune-summary").textContent = `${base}${seedPart} · ${syncLabel}`;
     } else {
       $("tts-finetune-summary").textContent = `Default sampling · ${syncLabel}`;
@@ -637,17 +649,17 @@
   const refreshTtsFinetune = () => {
     const eng = boot?.state?.tts?.engine || "breeze_tts2";
     const isBreeze = eng === "breeze_tts2";
-    const isDrama = eng === "drama3";
+    const isFish = eng === "drama3" || eng === "s2_pro";
     const isQwen = eng === "qwen3_tts";
 
     $("tts-breeze-params").hidden = !isBreeze;
-    $("tts-drama3-params").hidden = !isDrama;
+    $("tts-drama3-params").hidden = !isFish;
     $("tts-qwen-params-note").hidden = !isQwen;
 
-    if (isDrama) {
-      const isComfy = boot?.drama3_serving?.backend === "comfyui";
-      $("tts-drama3-seed-wrap").hidden = !isComfy;
-      $("tts-drama3-sglang-seed-note").hidden = isComfy;
+    if (isFish) {
+      const allowSeed = eng === "s2_pro" || boot?.drama3_serving?.backend === "comfyui";
+      $("tts-drama3-seed-wrap").hidden = !allowSeed;
+      $("tts-drama3-sglang-seed-note").hidden = allowSeed;
       seg(
         $("tts-drama3-preset-seg"),
         Object.keys(DRAMA3_SAMPLING_PRESETS).map((name) => [name, name]),
@@ -668,12 +680,12 @@
   const refreshLanguageAndCues = () => {
     const eng = boot?.state?.tts?.engine || "breeze_tts2";
     const isBreeze = eng === "breeze_tts2";
-    const isDrama = eng === "drama3";
+    const isFish = eng === "drama3" || eng === "s2_pro";
     const isQwen = eng === "qwen3_tts";
 
     $("tts-lang-seg").hidden = !isBreeze;
     $("tts-lang-select").hidden = !isQwen;
-    $("tts-lang-auto-badge").hidden = !isDrama;
+    $("tts-lang-auto-badge").hidden = !isFish;
 
     const dirLabel = $("tts-direction-label");
     const dirNote = $("tts-direction-note");
@@ -750,7 +762,7 @@
           refreshScriptStats();
         },
       });
-    } else if (isDrama) {
+    } else if (isFish) {
       dirLabel.textContent = "Opening delivery cue";
       dirNote.textContent = "Optional · used if script has no [...]";
       dirInput.placeholder = "e.g. hushed, uneasy, speaking close to the mic";
@@ -770,7 +782,9 @@
 
       tagbar.hidden = false;
       qwenTip.hidden = true;
-      scriptSub.textContent = "Drama 3 · Inline [cues], <scoped> tags & {phonemes}";
+      scriptSub.textContent = eng === "s2_pro"
+        ? "Fish Audio S2 Pro · Inline [cues] & {phonemes} (4.5B · Drama 3 compatible)"
+        : "Drama 3 · Inline [cues], <scoped> tags & {phonemes}";
       scriptBox.placeholder = "We thought the signal faded in nineteen ninety-eight, [hushed, uneasy] yet every winter solstice [sighs] <whisper>channel four wakes up.</whisper>";
       scriptHint.textContent = "Insert [cues] inline · Select text + <tag> to wrap · {pinyin/Arpabet} fixes reading.";
 
@@ -1360,7 +1374,7 @@
     if (activeMode === "tts") {
       const eng = boot.state.tts.engine || "breeze_tts2";
       const isQwen = eng === "qwen3_tts";
-      const isDrama = eng === "drama3";
+      const isFish = eng === "drama3" || eng === "s2_pro";
       const voiceKey = !isQwen && ttsSourceTab === "saved" ? $("tts-voice-select").value : "";
       const refPath = !isQwen && ttsSourceTab === "clone" ? $("tts-ref-path").value.trim() : "";
       const refTranscript = !isQwen && ttsSourceTab === "clone" ? $("tts-ref-transcript").value.trim() : "";
@@ -1372,18 +1386,18 @@
         instructions: $("tts-instructions").value.trim(),
         language: isQwen
           ? (boot.state.tts.qwen_language || "Auto")
-          : isDrama
+          : isFish
             ? "Auto"
             : (boot.state.tts.language || "en"),
         align_output: $("tts-align-check").checked,
         text: $("tts-text").value,
       };
-      if (isDrama) {
-        const isComfy = boot?.drama3_serving?.backend === "comfyui";
-        payload.temperature = Number($("tts-drama3-temp").value === "" ? 1.0 : $("tts-drama3-temp").value);
-        payload.top_p = Number($("tts-drama3-top-p").value === "" ? 0.9 : $("tts-drama3-top-p").value);
-        payload.top_k = Number($("tts-drama3-top-k").value === "" ? 0 : $("tts-drama3-top-k").value);
-        payload.seed = isComfy ? Number($("tts-drama3-seed").value === "" ? -1 : $("tts-drama3-seed").value) : -1;
+      if (isFish) {
+        const allowSeed = eng === "s2_pro" || boot?.drama3_serving?.backend === "comfyui";
+        payload.temperature = Number($("tts-drama3-temp").value === "" ? (eng === "s2_pro" ? 0.8 : 1.0) : $("tts-drama3-temp").value);
+        payload.top_p = Number($("tts-drama3-top-p").value === "" ? (eng === "s2_pro" ? 0.8 : 0.9) : $("tts-drama3-top-p").value);
+        payload.top_k = Number($("tts-drama3-top-k").value === "" ? (eng === "s2_pro" ? 30 : 0) : $("tts-drama3-top-k").value);
+        payload.seed = allowSeed ? Number($("tts-drama3-seed").value === "" ? -1 : $("tts-drama3-seed").value) : -1;
       } else if (!isQwen) {
         payload.guidance_scale = Number($("tts-guidance").value === "" ? 2.5 : $("tts-guidance").value);
         payload.temperature = Number($("tts-temperature").value === "" ? 0.9 : $("tts-temperature").value);
