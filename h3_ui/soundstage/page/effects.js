@@ -1074,6 +1074,6 @@ export function needsStageEffects(shots, enabled = true) {
   });
 }
 
-export function prepareStageEffects(shots, enabled = true) {
-  return needsStageEffects(shots, enabled) && probeWebGPU(undefined, {layers: true});
+export function prepareStageEffects(shots, enabled = true, onReady = undefined) {
+  return needsStageEffects(shots, enabled) && probeWebGPU(onReady, {layers: true});
 }

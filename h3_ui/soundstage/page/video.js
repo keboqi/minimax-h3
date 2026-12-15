@@ -1,4 +1,4 @@
-import {effectsEnabled, effectTrack, lastAtOrBefore, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks, warmUpcomingShot} from "./effects.js";
+import {effectsEnabled, effectTrack, lastAtOrBefore, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks, prepareStageEffects, warmUpcomingShot} from "./effects.js";
 import {openEffectsPicker} from "./effects_picker.js";
 import {createEffectsPass, layerRegionIds, maskCssUrl} from "./effects_pass.js";
 import {readPref, writePref} from "./layout.js";
@@ -360,6 +360,17 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     }
   }
 
+  let warmedWebGPUStills = null;
+  function warmStageWebGPU() {
+    const video = state.project?.video;
+    const stills = video?.stills?.shots;
+    if (!stills?.length || warmedWebGPUStills === stills) return;
+    const enabled = effectsEnabled(video, reducedMotion?.matches);
+    if (prepareStageEffects(stills, enabled, () => sync?.())) {
+      warmedWebGPUStills = stills;
+    }
+  }
+
   function playbackShots(stills, sounds) {
     if (timeline?.stills === stills && timeline.sounds === sounds) return timeline.shots;
     const shots = stageTimeline(stills, sounds);
@@ -380,6 +391,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     }
     const video = state.project.video, stills = video?.stills?.shots;
     if (!back || !front || !stills?.length) return;
+    warmStageWebGPU();
     const shots = playbackShots(stills, state.project.result?.sounds);
     const enabled = effectsEnabled(video, reducedMotion?.matches);
     const engine = $("effects-engine");
@@ -398,7 +410,8 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
       lastPlaying = playing;
       lastMaskShot = frame.shot;
       lastMaskBackground = frame.background;
-      const relevant = [frame.background, ...shots.slice(frame.index, frame.index + (playing ? 2 : 1))];
+      const lookahead = playing || frame.shot?.mode === "motion" ? 2 : 1;
+      const relevant = [frame.background, ...shots.slice(frame.index, frame.index + lookahead)];
       const assetLoads = [];
       if (relevant.some((shot) => shot.effect_layers?.some((layer) => layer.mask_url || layer.mask_urls?.length))) {
         assetLoads.push(preloadEffectMasks(relevant));
@@ -1474,6 +1487,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
 
   function renderVideo({patch = false} = {}) {
     if (!state.project) return;
+    warmStageWebGPU();
     renderPointer();
     renderIllustrate({patch});
     if (!patch) effectPass.render();
