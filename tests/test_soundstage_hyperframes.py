@@ -17,6 +17,7 @@ from h3_app.jobs import JOBS
 from h3_app.provenance import write_snapshot
 from h3_app.soundstage.hyperframes import (
     HYPERFRAME_TEMPLATES,
+    inject_runtime_video_state,
     normalize_hyperframe,
     normalize_video_slot,
     read_hyperframe_bundle,
@@ -131,6 +132,19 @@ class HyperframeUnitTests(unittest.TestCase):
             self.assertEqual(latest, doc2)
             older, _ = read_hyperframe_bundle(folder, "shot_1", revision=1)
             self.assertEqual(older, doc1)
+
+    def test_inject_runtime_video_state_never_mutates_css_selectors(self):
+        doc = render_hyperframe_template("split_chart_video", comp_id="shot_8", duration=6.0)
+        patched_auth = inject_runtime_video_state(doc, duration=6.0, has_video=False, authoring=True)
+        # CSS selector inside <style> must remain untouched!
+        self.assertIn('#stage[data-has-video="false"][data-authoring="false"] .panel', patched_auth)
+        self.assertIn('#stage[data-has-video="false"][data-authoring="false"] .hf-video-wrap[data-optional="true"]', patched_auth)
+        # Only the #stage element tag receives data-authoring="true".
+        self.assertIn('<div id="stage" data-composition-id="shot_8" data-duration="6.000" data-alpha="false" data-has-video="false" data-authoring="true">', patched_auth)
+
+        patched_ready = inject_runtime_video_state(doc, duration=6.0, has_video=True, video_url="/clip.mp4", authoring=False)
+        self.assertIn('#stage[data-has-video="false"][data-authoring="false"] .panel', patched_ready)
+        self.assertIn('<div id="stage" data-composition-id="shot_8" data-duration="6.000" data-alpha="false" data-has-video="true" data-authoring="false">', patched_ready)
 
     def test_carry_shot_assets_preserves_hyperframes_when_draft_is_spoken(self):
         from h3_app.soundstage.visuals import carry_shot_assets, stills_dir

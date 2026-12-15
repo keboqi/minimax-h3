@@ -104,7 +104,7 @@ VIDEO_LAYOUT_PRESETS: dict[str, dict[str, Any]] = {
     "full": {"id": "full", "label": "Full frame", "x": 0.0, "y": 0.0, "w": 100.0, "h": 100.0, "radius": 0, "fit": "cover"},
     "split": {"id": "split", "label": "Split right", "x": 50.0, "y": 8.0, "w": 46.0, "h": 84.0, "radius": 14, "fit": "cover"},
     "pip": {"id": "pip", "label": "Corner PiP", "x": 66.0, "y": 60.0, "w": 30.0, "h": 34.0, "radius": 14, "fit": "cover"},
-    "inset": {"id": "inset", "label": "Center inset", "x": 22.0, "y": 14.0, "w": 56.0, "h": 72.0, "radius": 16, "fit": "cover"},
+    "inset": {"id": "inset", "label": "Upper inset", "x": 54.0, "y": 8.0, "w": 40.0, "h": 42.0, "radius": 14, "fit": "cover"},
 }
 
 HYPERFRAME_TEMPLATES: dict[str, dict[str, Any]] = {
@@ -555,8 +555,9 @@ def _video_slot_markup(video: dict[str, Any] | None, *, video_url: str, duration
     )
     src_attr = f' src="{_esc(video_url)}"' if video_url else ""
     muted_attr = " muted" if win.get("muted", True) else ""
+    is_full = "true" if (rect["w"] >= 90.0 and rect["h"] >= 90.0) else "false"
     markup = f"""
-    <div class="hf-video-wrap" data-optional="true" data-start="{v_start}" data-duration="{v_dur}" data-trim="{v_trim}" style="{style}">
+    <div class="hf-video-wrap" data-optional="true" data-full="{is_full}" data-start="{v_start}" data-duration="{v_dur}" data-trim="{v_trim}" style="{style}">
       <video class="hf-video" data-optional="true" data-start="{v_start}" data-duration="{v_dur}" data-trim="{v_trim}"{src_attr}{muted_attr} playsinline preload="auto" style="width:100%;height:100%;object-fit:{rect['fit']};border-radius:{rect['radius']}px;"></video>
       <div class="hf-video-placeholder" aria-hidden="true">
         <span class="hf-vp-tag">PLANNED VIDEO SLOT · HIDDEN AT RUNTIME</span>
@@ -603,24 +604,49 @@ _COMMON_STYLE = """
     flex-direction: column;
     justify-content: center;
     align-items: center;
-    gap: 8px;
-    padding: 18px;
+    gap: 6px;
+    padding: clamp(8px, 1.8vw, 18px);
     text-align: center;
-    background: rgba(245, 158, 11, 0.11);
-    border: 2px dashed rgba(245, 158, 11, 0.78);
+    background: rgba(15, 20, 32, 0.72);
+    border: 2px dashed rgba(245, 158, 11, 0.8);
+    box-shadow: inset 0 0 0 9999px rgba(245, 158, 11, 0.08);
+  }
+  /* Full-bleed planned video slots show a sleek corner badge so they never collide with title/credits text. */
+  #stage[data-has-video="false"][data-authoring="true"] .hf-video-wrap[data-optional="true"][data-full="true"] {
+    justify-content: flex-start;
+    align-items: flex-end;
+    padding: 4% 4.5%;
+    background: rgba(245, 158, 11, 0.04);
     box-shadow: none;
+  }
+  #stage[data-has-video="false"][data-authoring="true"] .hf-video-wrap[data-full="true"] .hf-video-placeholder {
+    max-width: 42%;
+    align-items: flex-end;
+    text-align: right;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: rgba(10, 14, 24, 0.84);
+    border: 1px dashed rgba(245, 158, 11, 0.72);
   }
   #stage[data-has-video="false"][data-authoring="true"] .hf-video { display: none; }
   #stage[data-has-video="false"][data-authoring="true"] .hf-video-placeholder {
-    display: flex; flex-direction: column; align-items: center; gap: 6px;
+    display: flex; flex-direction: column; align-items: center; gap: 5px;
+    max-width: 100%; overflow: hidden;
   }
   .hf-vp-tag {
-    font-size: 11px; font-weight: 700; letter-spacing: 0.08em;
-    color: #fbbf24; background: rgba(15, 23, 42, 0.72);
-    padding: 3px 8px; border-radius: 999px;
+    font-size: clamp(8px, 0.85vw, 11px); font-weight: 700; letter-spacing: 0.07em;
+    color: #fbbf24; background: rgba(15, 23, 42, 0.84);
+    padding: 3px 8px; border-radius: 999px; white-space: nowrap;
   }
-  .hf-vp-desc { font-size: 15px; font-weight: 600; color: #fffbeb; max-width: 90%; }
-  .hf-vp-meta { font-size: 12px; color: rgba(254, 243, 199, 0.8); font-variant-numeric: tabular-nums; }
+  .hf-vp-desc {
+    font-size: clamp(10px, 1.15vw, 14px); font-weight: 600; color: #fffbeb;
+    max-width: 96%; line-height: 1.3;
+    display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .hf-vp-meta {
+    font-size: clamp(9px, 0.9vw, 12px); color: rgba(254, 243, 199, 0.82);
+    font-variant-numeric: tabular-nums;
+  }
   .hf-eyebrow {
     font-size: clamp(11px, 1.2vw, 15px);
     letter-spacing: 0.16em;
@@ -728,6 +754,7 @@ _COMMON_RUNTIME_SCRIPT = """
           wrap.style.top = msg.rect.y + "%";
           wrap.style.width = msg.rect.w + "%";
           wrap.style.height = msg.rect.h + "%";
+          wrap.dataset.full = (Number(msg.rect.w) >= 90 && Number(msg.rect.h) >= 90) ? "true" : "false";
           wrap.style.borderRadius = (msg.rect.radius ?? 0) + "px";
           if (video) {
             video.style.objectFit = msg.rect.fit || "cover";
@@ -810,10 +837,12 @@ def _render_split_chart_video(comp_id: str, duration: float, params: dict[str, A
   .panel {{
     position: absolute; left: 4.5%; top: 8%; bottom: 8%; width: 42%;
     display: flex; flex-direction: column; justify-content: space-between;
-    padding: 4% 3.5%; border-radius: 20px;
+    gap: clamp(6px, 1.4vh, 14px);
+    padding: clamp(12px, 2.8%, 28px) clamp(12px, 2.6%, 26px); border-radius: 20px;
     background: rgba(15, 23, 42, 0.72);
     border: 1px solid rgba(255,255,255,0.11);
     backdrop-filter: blur(12px);
+    overflow: hidden;
     z-index: 2;
   }}
   /* Graceful layout expansion when video is hidden at runtime/export */
@@ -1136,8 +1165,9 @@ def _render_kinetic_quote(comp_id: str, duration: float, params: dict[str, Any],
   .wrap {{
     position: absolute; inset: 10% 8%; z-index: 2;
     display: flex; flex-direction: column; justify-content: center; gap: 22px;
-    max-width: 78%;
+    max-width: 56%;
   }}
+  #stage[data-has-video="false"][data-authoring="false"] .wrap {{ max-width: 82%; }}
   .mark {{ font-size: clamp(44px, 6vw, 88px); line-height: 0.6; color: var(--hf-accent); font-family: Georgia, serif; opacity: 0.7; }}
   .quote {{ font-size: clamp(24px, 3.6vw, 52px); font-weight: 700; line-height: 1.24; letter-spacing: -0.015em; }}
   .q-word {{ display: inline-block; opacity: 0; transform: translateY(14px); }}
@@ -1208,10 +1238,11 @@ def _render_timeline_strip(comp_id: str, duration: float, params: dict[str, Any]
     --hf-accent: {accent};
     background: radial-gradient(circle at 80% 20%, rgba(96,165,250,0.16), transparent 52%), {bg};
   }}
-  .top {{ position: absolute; left: 6%; top: 9%; z-index: 2; display: flex; flex-direction: column; gap: 8px; }}
-  .top h1 {{ font-size: clamp(22px, 3.2vw, 44px); font-weight: 800; }}
+  .top {{ position: absolute; left: 6%; top: 8%; max-width: 45%; z-index: 2; display: flex; flex-direction: column; gap: 8px; }}
+  #stage[data-has-video="false"][data-authoring="false"] .top {{ max-width: 86%; }}
+  .top h1 {{ font-size: clamp(20px, 2.9vw, 42px); font-weight: 800; line-height: 1.08; }}
   .strip {{
-    position: absolute; left: 6%; right: 6%; bottom: 14%; z-index: 2;
+    position: absolute; left: 6%; right: 6%; bottom: 9%; z-index: 2;
     padding-top: 26px;
   }}
   .rail {{ position: absolute; left: 0; right: 0; top: 34px; height: 4px; background: rgba(255,255,255,0.14); border-radius: 99px; overflow: hidden; }}
@@ -1309,9 +1340,26 @@ def inject_runtime_video_state(
             count=1,
             flags=re.IGNORECASE,
         )
-    out = re.sub(r'data-has-video="(?:true|false)"', f'data-has-video="{"true" if (has_video and video_url) else "false"}"', out)
-    out = re.sub(r'data-authoring="(?:true|false)"', f'data-authoring="{"true" if authoring else "false"}"', out)
-    out = re.sub(r'data-duration="[0-9.]+"', f'data-duration="{max(0.2, float(duration or 4.0)):.3f}"', out)
+    has_val = "true" if (has_video and video_url) else "false"
+    auth_val = "true" if authoring else "false"
+    dur_val = f"{max(0.2, float(duration or 4.0)):.3f}"
+
+    def _patch_stage_tag(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        if 'data-has-video="' in tag:
+            tag = re.sub(r'data-has-video="(?:true|false)"', f'data-has-video="{has_val}"', tag, count=1)
+        else:
+            tag = tag[:-1] + f' data-has-video="{has_val}">'
+        if 'data-authoring="' in tag:
+            tag = re.sub(r'data-authoring="(?:true|false)"', f'data-authoring="{auth_val}"', tag, count=1)
+        else:
+            tag = tag[:-1] + f' data-authoring="{auth_val}">'
+        if 'data-duration="' in tag:
+            tag = re.sub(r'data-duration="[0-9.]+"', f'data-duration="{dur_val}"', tag, count=1)
+        return tag
+
+    # Patch ONLY the opening #stage / data-composition-id tag so CSS selectors inside <style> are never mutated.
+    out = re.sub(r'<div\b[^>]*\b(?:id="stage"|data-composition-id="[^"]+")[^>]*>', _patch_stage_tag, out, count=1)
     if has_video and video_url:
         escaped_url = _esc(video_url)
         if 'class="hf-video"' in out:
@@ -1342,12 +1390,17 @@ def inject_runtime_video_state(
             f"left:{rect['x']}%;top:{rect['y']}%;width:{rect['w']}%;height:{rect['h']}%;"
             f"border-radius:{rect['radius']}px;object-fit:{rect['fit']};"
         )
+        is_full = "true" if (rect["w"] >= 90.0 and rect["h"] >= 90.0) else "false"
         out = re.sub(
             r'(<div class="hf-video-wrap"[^>]*style=")[^"]*(")',
             rf"\g<1>{new_style}\2",
             out,
             count=1,
         )
+        if 'data-full="' in out:
+            out = re.sub(r'(<div class="hf-video-wrap"[^>]*data-full=")(?:true|false)(")', rf"\g<1>{is_full}\2", out, count=1)
+        else:
+            out = re.sub(r'(<div class="hf-video-wrap")', rf'\1 data-full="{is_full}"', out, count=1)
         out = re.sub(r'(<div class="hf-video-wrap"[^>]*data-start=")[^"]*(")', rf"\g<1>{v_start}\2", out, count=1)
         out = re.sub(r'(<div class="hf-video-wrap"[^>]*data-duration=")[^"]*(")', rf"\g<1>{v_dur}\2", out, count=1)
         out = re.sub(r'(<div class="hf-video-wrap"[^>]*data-trim=")[^"]*(")', rf"\g<1>{v_trim}\2", out, count=1)
@@ -1417,8 +1470,10 @@ def hyperframe_ai_prompt(
             f"height:{rect['h']}%;border-radius:{rect['radius']}px;object-fit:{rect['fit']};\">` containing "
             f"`<video class=\"hf-video\" data-optional=\"true\" muted playsinline preload=\"auto\"></video>`.\n"
             f"Video clip description: {video.get('description') or 'B-roll footage'}.\n"
-            f"CRITICAL: When `#stage` has `data-has-video=\"false\"` and `data-authoring=\"false\"`, hide `.hf-video-wrap` "
-            f"completely and expand/balance the graphics so there is no empty gap."
+            f"CRITICAL: Reserve non-overlapping screen space for `.hf-video-wrap` whenever `data-has-video=\"true\"` "
+            f"OR `data-authoring=\"true\"` (unless the video is a full-bleed `100% × 100%` background behind a scrim). "
+            f"ONLY expand graphics into the video region when `#stage[data-has-video=\"false\"][data-authoring=\"false\"]` "
+            f"so unfilled videos hide cleanly at runtime without causing overlaps in authoring or when filled."
         )
     parts = [
         "Return ONLY a single self-contained HTML5 document (`<!doctype html> ... </html>`) with no markdown fences or explanation.",

@@ -32,7 +32,7 @@ export function createMotionStudio({
     {id: "full", label: "Full frame", x: 0, y: 0, w: 100, h: 100, radius: 0, fit: "cover"},
     {id: "split", label: "Split right", x: 50, y: 8, w: 46, h: 84, radius: 14, fit: "cover"},
     {id: "pip", label: "Corner PiP", x: 66, y: 60, w: 30, h: 34, radius: 14, fit: "cover"},
-    {id: "inset", label: "Center inset", x: 22, y: 14, w: 56, h: 72, radius: 16, fit: "cover"},
+    {id: "inset", label: "Upper inset", x: 54, y: 8, w: 40, h: 42, radius: 14, fit: "cover"},
   ];
 
   function shotDuration(row) {
