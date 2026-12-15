@@ -1492,12 +1492,17 @@
 
     const pacingBar = $("episode-pacing-bar");
     if (pacingBar) {
+      pacingBar.removeAttribute?.("aria-hidden");
       pacingBar.replaceChildren(...scenes.map((sc, idx) => {
         const dur = Math.max(15, Number(sc.target_duration_s || 60));
-        return h("span", {
+        return h("button", {
+          type: "button",
           class: `pacing-seg ${idx === state.sceneIdx ? "is-active" : ""}`,
           style: `flex:${dur} 1 0`,
           title: `${sc.scene_id} · ${sc.title} (${dur}s)`,
+          "aria-label": `Jump to ${sc.scene_id} ${sc.title} (${dur}s)`,
+          "aria-current": idx === state.sceneIdx ? "true" : "false",
+          onclick: () => { state.sceneIdx = idx; renderAll(); },
         });
       }));
     }

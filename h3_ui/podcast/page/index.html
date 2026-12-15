@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Podcast Studio — 4-Track Audio Workstation</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
 <link rel="stylesheet" href="app.css">
 <link rel="stylesheet" href="avatar_picker.css">
 </head>
@@ -21,7 +24,10 @@
             <path d="M8 22h8"></path>
           </svg>
         </span>
-        <span class="brand-title">Podcast Studio</span>
+        <span class="brand-stack">
+          <span class="brand-title">Podcast Studio</span>
+          <span class="brand-sub">4-Track Full-Duplex</span>
+        </span>
       </div>
 
       <span class="divider" aria-hidden="true"></span>
@@ -657,8 +663,8 @@
                     </div>
                   </div>
                 </div>
-                <div class="info-callout small stack-xs">
-                  <span class="eyebrow">How Voice Continuity Stays Locked</span>
+                <div class="continuity-chain-dark small stack-xs">
+                  <span class="eyebrow">Cross-Chapter Voice Continuity Lock</span>
                   <div class="flow-chain mono small">
                     <span class="flow-pill is-accent">12 s Bound Anchor</span>
                     <span aria-hidden="true">+</span>
@@ -1104,7 +1110,7 @@
             <button type="button" class="btn btn-xs" id="btn-mix-goto-render">Go to Step 3 · Render</button>
           </div>
           <!-- Locked 4-Bus WebAudio Mastering Console -->
-          <section class="card card-pad stack-sm">
+          <section class="mix-console-housing" aria-label="Synchronized 4-Bus WebAudio Console">
             <!-- Unified Dark Master Transport & Scrubber Deck -->
             <div class="mix-master-deck">
               <div class="row-between wrap-gap">
@@ -1269,7 +1275,7 @@
               <div id="music-current-prompt" class="small muted" hidden></div>
             </div>
 
-            <div class="tabs-bar" role="tablist" aria-label="Track 4 background music source">
+            <div class="tabs-bar tabs-3" role="tablist" aria-label="Track 4 background music source">
               <button type="button" role="tab" id="tab-music-gen" aria-selected="true">Generate from Content</button>
               <button type="button" role="tab" id="tab-music-upload" aria-selected="false">Upload Track</button>
               <button type="button" role="tab" id="tab-music-library" aria-selected="false">Saved Music Library (<span id="music-lib-tab-count">0</span>)</button>
@@ -1569,55 +1575,58 @@
               <div class="card-body stack-md scroll-y">
                 <audio id="live-audio-player" class="audio-bar" controls playsinline hidden></audio>
 
-                <!-- Virtual Host Stage (Live Studio · Compact) -->
-                <div class="avatar-stage live-avatar-stage" id="live-avatar-stage">
-                  <div class="row-between avatar-stage-bar">
-                    <span class="mono small stage-muted">Live Virtual Hosts · <strong class="stage-mint">30 Hz Clock-Locked</strong></span>
-                    <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-toggle-live-avatars" aria-pressed="true">Hide Hosts</button>
-                  </div>
-                  <div class="avatar-stage-grid" id="live-avatar-grid">
-                    <div class="avatar-slot is-a">
-                      <canvas id="live-avatar-a" class="avatar-canvas"></canvas>
-                      <span class="avatar-slot-badge is-a" id="live-avatar-label-a">Alex</span>
+                <!-- Combined Virtual Host & Broadcast VU Monitor Pod -->
+                <div class="live-monitor-pod">
+                  <!-- Virtual Host Stage (Live Studio · Compact) -->
+                  <div class="avatar-stage live-avatar-stage" id="live-avatar-stage">
+                    <div class="row-between avatar-stage-bar">
+                      <span class="mono small stage-muted">Live Virtual Hosts · <strong class="stage-mint">30 Hz Clock-Locked</strong></span>
+                      <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-toggle-live-avatars" aria-pressed="true">Hide Hosts</button>
                     </div>
-                    <div class="avatar-slot is-b">
-                      <canvas id="live-avatar-b" class="avatar-canvas"></canvas>
-                      <span class="avatar-slot-badge is-b" id="live-avatar-label-b">Maya</span>
+                    <div class="avatar-stage-grid" id="live-avatar-grid">
+                      <div class="avatar-slot is-a">
+                        <canvas id="live-avatar-a" class="avatar-canvas"></canvas>
+                        <span class="avatar-slot-badge is-a" id="live-avatar-label-a">Alex</span>
+                      </div>
+                      <div class="avatar-slot is-b">
+                        <canvas id="live-avatar-b" class="avatar-canvas"></canvas>
+                        <span class="avatar-slot-badge is-b" id="live-avatar-label-b">Maya</span>
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <!-- Dark Broadcast VU Meter Deck -->
-                <div class="broadcast-stage live-vu-deck">
-                  <div class="live-host-box is-a">
-                    <div class="row-between">
-                      <span class="row-gap-sm">
-                        <span class="host-dot is-a" aria-hidden="true"></span>
-                        <strong class="stage-host-a" id="live-name-a">Host A</strong>
-                        <span class="mono small stage-muted">L20%</span>
-                      </span>
-                      <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-live-mute-a" aria-pressed="false">Mute</button>
+                  <!-- Dark Broadcast VU Meter Deck -->
+                  <div class="broadcast-stage live-vu-deck">
+                    <div class="live-host-box is-a">
+                      <div class="row-between">
+                        <span class="row-gap-sm">
+                          <span class="host-dot is-a" aria-hidden="true"></span>
+                          <strong class="stage-host-a" id="live-name-a">Host A</strong>
+                          <span class="mono small stage-muted">L20%</span>
+                        </span>
+                        <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-live-mute-a" aria-pressed="false">Mute</button>
+                      </div>
+                      <div class="meter-track"><div class="meter-fill is-a" id="live-meter-a"></div></div>
+                      <label class="row-between small stage-muted">
+                        <span>Monitor gain</span>
+                        <input type="range" id="live-vol-a" min="0" max="1.5" step="0.05" value="1.0">
+                      </label>
                     </div>
-                    <div class="meter-track"><div class="meter-fill is-a" id="live-meter-a"></div></div>
-                    <label class="row-between small stage-muted">
-                      <span>Monitor gain</span>
-                      <input type="range" id="live-vol-a" min="0" max="1.5" step="0.05" value="1.0">
-                    </label>
-                  </div>
-                  <div class="live-host-box is-b">
-                    <div class="row-between">
-                      <span class="row-gap-sm">
-                        <span class="host-dot is-b" aria-hidden="true"></span>
-                        <strong class="stage-host-b" id="live-name-b">Host B</strong>
-                        <span class="mono small stage-muted">R20%</span>
-                      </span>
-                      <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-live-mute-b" aria-pressed="false">Mute</button>
+                    <div class="live-host-box is-b">
+                      <div class="row-between">
+                        <span class="row-gap-sm">
+                          <span class="host-dot is-b" aria-hidden="true"></span>
+                          <strong class="stage-host-b" id="live-name-b">Host B</strong>
+                          <span class="mono small stage-muted">R20%</span>
+                        </span>
+                        <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-live-mute-b" aria-pressed="false">Mute</button>
+                      </div>
+                      <div class="meter-track"><div class="meter-fill is-b" id="live-meter-b"></div></div>
+                      <label class="row-between small stage-muted">
+                        <span>Monitor gain</span>
+                        <input type="range" id="live-vol-b" min="0" max="1.5" step="0.05" value="1.0">
+                      </label>
                     </div>
-                    <div class="meter-track"><div class="meter-fill is-b" id="live-meter-b"></div></div>
-                    <label class="row-between small stage-muted">
-                      <span>Monitor gain</span>
-                      <input type="range" id="live-vol-b" min="0" max="1.5" step="0.05" value="1.0">
-                    </label>
                   </div>
                 </div>
 

@@ -1,0 +1,749 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Podcast Studio — Script &amp; Direction Workbench</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+<style>
+  body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: #0b5e57; text-decoration: none; }
+  a:hover { color: #084842; }
+  * { box-sizing: border-box; }
+  button, input, select, textarea { font-family: inherit; }
+  button { cursor: pointer; }
+  .ps-btn-hover:hover { filter: brightness(0.97); }
+  .ps-chapter-btn:hover { border-color: #0d6e66 !important; }
+</style>
+</helmet>
+
+<div style="min-height: 100vh; background: {{pageBg}}; color: {{textColor}}; display: flex; flex-direction: column;">
+  <!-- Unified Single-Row Broadcast Command Header -->
+  <header style="background: {{panelBg}}; border-bottom: 1px solid {{borderColor}}; padding: 10px 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; min-width: 0;">
+      <!-- Brand Identity -->
+      <div style="display: flex; align-items: center; gap: 9px;">
+        <div style="width: 32px; height: 32px; border-radius: 9px; background: #0f1715; border: 1px solid #2a3e37; color: #5eead4; display: flex; align-items: center; justify-content: center; flex: none;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"></path>
+            <path d="M19 10v1a7 7 0 0 1-14 0v-1"></path>
+            <path d="M12 18v4"></path>
+            <path d="M8 22h8"></path>
+          </svg>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 0;">
+          <span style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; font-weight: 700; letter-spacing: -0.02em; color: {{textColor}}; line-height: 1.15;">Podcast Studio</span>
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: {{mutedColor}};">4-TRACK FULL-DUPLEX</span>
+        </div>
+      </div>
+
+      <div style="width: 1px; height: 22px; background: {{borderColor}};" aria-hidden="true"></div>
+
+      <!-- Mode Switch: Episode Studio vs Live On-Air -->
+      <nav aria-label="Studio mode" style="display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 10px; background: {{raisedBg}}; border: 1px solid {{borderColor}};">
+        <a href="Main.dc.html" aria-current="page" style="padding: 5px 11px; border-radius: 7px; background: {{panelBg}}; border: 1px solid {{borderColor}}; color: {{textColor}}; font-size: 12.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M7 9h10M7 13h6"></path></svg>
+          <span>Episode</span>
+        </a>
+        <a href="LiveStudio.dc.html" style="padding: 5px 11px; border-radius: 7px; background: transparent; color: {{mutedColor}}; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px;">
+          <span style="width: 7px; height: 7px; border-radius: 999px; background: #dc2626;" aria-hidden="true"></span>
+          <span>Live On-Air</span>
+        </a>
+      </nav>
+
+      <!-- Active Episode Selector -->
+      <div style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 9px; background: {{raisedBg}}; border: 1px solid {{borderColor}};">
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600; color: {{accentText}}; padding: 1px 6px; border-radius: 5px; background: {{accentSoft}};">EP 04</span>
+        <span style="font-size: 13px; font-weight: 600; color: {{textColor}};">122B MoE on a Single Workstation</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{mutedColor}};">· Saved</span>
+      </div>
+    </div>
+
+    <!-- Right: Compact Hardware Health + Inline Cast Pills + Stage Navigation -->
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+      <!-- Hardware & Serving Telemetry Pill -->
+      <button type="button" onClick="{{ toggleEnginePopover }}" aria-expanded="{{ engineOpen }}" style="min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{raisedBg}}; color: {{textColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; gap: 7px;">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: #16a34a;" aria-hidden="true"></span>
+        <span>Haru-122B NVFP4 · 7.5 Hz</span>
+        <span style="color: {{mutedColor}};">| 18/96 GB</span>
+      </button>
+
+      <!-- Bound Cast Quick-Link Pills -->
+      <a href="CastVoices.dc.html" style="min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{panelBg}}; color: {{textColor}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px;">
+        <span style="display: inline-flex; align-items: center; gap: 5px;">
+          <span style="width: 7px; height: 7px; border-radius: 999px; background: {{hostADot}};" aria-hidden="true"></span>
+          <span style="color: {{hostAText}}; font-weight: 700;">Alex</span>
+        </span>
+        <span style="color: {{mutedColor}};">×</span>
+        <span style="display: inline-flex; align-items: center; gap: 5px;">
+          <span style="width: 7px; height: 7px; border-radius: 999px; background: {{hostBDot}};" aria-hidden="true"></span>
+          <span style="color: {{hostBText}}; font-weight: 700;">Maya</span>
+        </span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: {{okText}}; padding: 1px 6px; border-radius: 5px; background: {{okBg}};">2/2</span>
+      </a>
+
+      <a href="CastVoices.dc.html" style="min-height: 32px; padding: 0 13px; border-radius: 8px; border: 1px solid {{accent}}; background: {{accent}}; color: #ffffff; font-size: 12.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">
+        <span>Next: Cast &amp; Voices</span>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"></path></svg>
+      </a>
+    </div>
+  </header>
+
+  <!-- Streamlined 4-Stage Production Strip -->
+  <nav aria-label="Production stages" style="background: {{panelBg}}; border-bottom: 1px solid {{borderColor}}; padding: 6px 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+      <a href="Main.dc.html" aria-current="step" style="padding: 6px 12px; border-radius: 8px; background: {{accentSoft}}; border: 1px solid {{accentBorder}}; color: {{accentText}}; font-size: 12.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 8px;">
+        <span style="width: 18px; height: 18px; border-radius: 999px; background: {{accent}}; color: #ffffff; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">1</span>
+        <span>Script &amp; Direction</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; opacity: 0.9;">4 ch · 4:30</span>
+      </a>
+      <span style="color: {{mutedColor}}; font-size: 13px;" aria-hidden="true">›</span>
+      <a href="CastVoices.dc.html" style="padding: 6px 12px; border-radius: 8px; background: transparent; border: 1px solid transparent; color: {{mutedColor}}; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px;">
+        <span style="width: 18px; height: 18px; border-radius: 999px; background: {{okBg}}; border: 1px solid {{okBorder}}; color: {{okText}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">2</span>
+        <span>Cast &amp; Voices</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px;">2/2 bound</span>
+      </a>
+      <span style="color: {{mutedColor}}; font-size: 13px;" aria-hidden="true">›</span>
+      <a href="StudioTimeline.dc.html" style="padding: 6px 12px; border-radius: 8px; background: transparent; border: 1px solid transparent; color: {{mutedColor}}; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px;">
+        <span style="width: 18px; height: 18px; border-radius: 999px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; color: {{mutedColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">3</span>
+        <span>Render, Align &amp; SFX</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px;">3/4 stems · 5 SFX</span>
+      </a>
+      <span style="color: {{mutedColor}}; font-size: 13px;" aria-hidden="true">›</span>
+      <a href="MasterConsole.dc.html" style="padding: 6px 12px; border-radius: 8px; background: transparent; border: 1px solid transparent; color: {{mutedColor}}; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px;">
+        <span style="width: 18px; height: 18px; border-radius: 999px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; color: {{mutedColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">4</span>
+        <span>4-Bus Mix &amp; Export</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px;">32 kHz WAV</span>
+      </a>
+    </div>
+
+    <!-- Right utility triggers -->
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+      <button type="button" onClick="{{ toggleQcCheck }}" aria-pressed="{{ qcOpen }}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{raisedBg}}; color: {{textColor}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px;">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="{{accentText}}" stroke-width="2.2" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+        <span>Check Script (Gemini Decision)</span>
+      </button>
+      <button type="button" onClick="{{ togglePlanner }}" aria-pressed="{{ plannerOpen }}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid {{plannerBtnBorder}}; background: {{plannerBtnBg}}; color: {{plannerBtnColor}}; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"></path></svg>
+        <span>AI Episode Planner</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- Optional Inline Hardware Status Drawer -->
+  <sc-if value="{{ engineOpen }}" hint-placeholder-val="{{ false }}">
+    <div style="background: #0f1715; border-bottom: 1px solid #283a34; padding: 10px 20px; color: #ecf3f0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 16px;">
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #5eead4; font-weight: 600;">SINGLE-GPU VRAM LIFECYCLE</span>
+        <span style="font-size: 12px; color: #9db4aa;">Step 1–2 LLM/Voice: <strong style="color: #ecf3f0;">auto-unloaded</strong></span>
+        <span style="font-size: 12px; color: #9db4aa;">Step 3 Haru (haru_vllm): <strong style="color: #5eead4;">warm · 18.4 GB</strong></span>
+        <span style="font-size: 12px; color: #9db4aa;">Context: <strong style="color: #ecf3f0;">32K tokens</strong></span>
+      </div>
+      <div style="display: flex; align-items: center; gap: 8px;">
+        <button type="button" onClick="{{ toggleEnginePopover }}" style="min-height: 26px; padding: 0 10px; border-radius: 6px; border: 1px solid #2d443c; background: #182722; color: #ecf3f0; font-size: 11.5px; font-weight: 600;">Sleep / Evict Haru</button>
+        <button type="button" onClick="{{ toggleEnginePopover }}" aria-label="Close engine bar" style="min-height: 26px; padding: 0 8px; border-radius: 6px; border: 1px solid #2d443c; background: transparent; color: #9db4aa; font-size: 11.5px;">Close</button>
+      </div>
+    </div>
+  </sc-if>
+
+  <!-- Main 3-Zone Script & Direction Workbench -->
+  <main style="max-width: 1440px; width: 100%; margin: 0 auto; padding: 16px 20px 24px; display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; flex: 1;">
+
+    <!-- LEFT RAIL: Episode Pacing & Ripple-Safe Chapters -->
+    <aside aria-label="Episode pacing and chapter sequence" style="flex: 1 1 268px; max-width: 100%; min-width: 248px; background: {{panelBg}}; border: 1px solid {{borderColor}}; border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 14px;">
+      <!-- Pacing Summary & Proportional Bar -->
+      <div style="display: flex; flex-direction: column; gap: 10px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; color: {{mutedColor}}; text-transform: uppercase;">Episode Pacing</span>
+          <span style="padding: 2px 8px; border-radius: 999px; background: {{okBg}}; border: 1px solid {{okBorder}}; color: {{okText}}; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600;">Ripple-Safe</span>
+        </div>
+
+        <!-- Proportional Chapter Ribbon -->
+        <div style="display: flex; gap: 3px; height: 10px; border-radius: 999px; overflow: hidden; background: {{raisedBg}}; padding: 2px;" aria-label="Chapter pacing proportions" role="img">
+          <div style="flex: 55; border-radius: 999px; background: #0d6e66;"></div>
+          <div style="flex: 75; border-radius: 999px; background: #2563eb;"></div>
+          <div style="flex: 80; border-radius: 999px; background: #ea580c;"></div>
+          <div style="flex: 60; border-radius: 999px; background: #6d28d9;"></div>
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;">
+          <div style="padding: 8px; border-radius: 9px; background: {{raisedBg}}; border: 1px solid {{borderSoft}}; display: flex; flex-direction: column; gap: 2px;">
+            <strong style="font-family: 'JetBrains Mono', monospace; font-size: 15px; color: {{textColor}};">4:30</strong>
+            <span style="font-size: 11px; color: {{mutedColor}};">Total window</span>
+          </div>
+          <div style="padding: 8px; border-radius: 9px; background: {{raisedBg}}; border: 1px solid {{borderSoft}}; display: flex; flex-direction: column; gap: 2px;">
+            <strong style="font-family: 'JetBrains Mono', monospace; font-size: 15px; color: {{textColor}};">4</strong>
+            <span style="font-size: 11px; color: {{mutedColor}};">Chapters</span>
+          </div>
+          <div style="padding: 8px; border-radius: 9px; background: {{raisedBg}}; border: 1px solid {{borderSoft}}; display: flex; flex-direction: column; gap: 2px;">
+            <strong style="font-family: 'JetBrains Mono', monospace; font-size: 15px; color: {{textColor}};">68s</strong>
+            <span style="font-size: 11px; color: {{mutedColor}};">Avg window</span>
+          </div>
+        </div>
+      </div>
+
+      <div style="height: 1px; background: {{borderSoft}};" aria-hidden="true"></div>
+
+      <!-- Chapter Sequence List -->
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; color: {{mutedColor}}; text-transform: uppercase;">Chapters</span>
+          <button type="button" onClick="{{ addChapter }}" style="min-height: 26px; padding: 0 9px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{panelBg}}; color: {{textColor}}; font-size: 11.5px; font-weight: 600;">+ Chapter</button>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 7px;">
+          <sc-for list="{{chapterItems}}" as="ch" hint-placeholder-count="4">
+            <button type="button" class="ps-chapter-btn" onClick="{{ ch.pick }}" aria-current="{{ ch.ariaCurrent }}" style="text-align: left; width: 100%; padding: 10px 11px; border-radius: 10px; border: 1.5px solid {{ ch.border }}; background: {{ ch.bg }}; display: flex; flex-direction: column; gap: 6px; transition: border-color 0.14s ease;">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600; color: {{ ch.idColor }};">{{ ch.id }} · {{ ch.duration }}s</span>
+                <span style="padding: 1px 7px; border-radius: 999px; background: {{ ch.statusBg }}; color: {{ ch.statusColor }}; font-family: 'JetBrains Mono', monospace; font-size: 10px; font-weight: 600;">{{ ch.status }}</span>
+              </div>
+              <span style="font-size: 13.5px; font-weight: 700; color: {{textColor}}; line-height: 1.25;">{{ ch.title }}</span>
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                <span style="display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: {{mutedColor}};">
+                  <span style="width: 6px; height: 6px; border-radius: 999px; background: {{ ch.openerDot }};" aria-hidden="true"></span>
+                  <span>{{ ch.openerLabel }}</span>
+                </span>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{mutedColor}};">{{ ch.beatCount }} beats</span>
+              </div>
+            </button>
+          </sc-for>
+        </div>
+      </div>
+
+      <!-- Compact Episode Chemistry Anchor -->
+      <div style="padding: 10px 11px; border-radius: 10px; background: {{raisedBg}}; border: 1px solid {{borderSoft}}; display: flex; flex-direction: column; gap: 6px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600; color: {{mutedColor}}; text-transform: uppercase;">Host Chemistry</span>
+          <a href="CastVoices.dc.html" style="font-size: 11.5px; font-weight: 600; color: {{accentText}};">Edit</a>
+        </div>
+        <p style="margin: 0; font-size: 12px; line-height: 1.45; color: {{textColor}};">Longtime systems-engineering co-hosts who tease each other over benchmarks while staying sharply practical.</p>
+      </div>
+    </aside>
+
+    <!-- CENTER STAGE: Dual-Layer Chapter Script & Direction Editor -->
+    <section aria-label="Chapter script and direction editor" style="flex: 999 1 640px; min-width: 0; background: {{panelBg}}; border: 1px solid {{borderColor}}; border-radius: 14px; display: flex; flex-direction: column; overflow: hidden;">
+      <!-- Chapter Control Strip -->
+      <div style="padding: 14px 18px; border-bottom: 1px solid {{borderSoft}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; flex: 1 1 300px;">
+          <span style="padding: 3px 8px; border-radius: 7px; background: {{accentSoft}}; border: 1px solid {{accentBorder}}; color: {{accentText}}; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; font-weight: 700;">{{activeChapter.id}}</span>
+          <h1 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 18px; font-weight: 700; letter-spacing: -0.02em; color: {{textColor}};">{{activeChapter.title}}</h1>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+          <!-- View Layout Segmented Control -->
+          <div role="group" aria-label="Editor layout" style="display: inline-flex; padding: 3px; border-radius: 9px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; gap: 2px;">
+            <sc-for list="{{layoutModes}}" as="m" hint-placeholder-count="3">
+              <button type="button" onClick="{{ m.pick }}" aria-pressed="{{ m.active }}" style="padding: 4px 10px; border-radius: 6px; border: 1px solid {{ m.border }}; background: {{ m.bg }}; color: {{ m.color }}; font-size: 12px; font-weight: {{ m.weight }};">{{ m.label }}</button>
+            </sc-for>
+          </div>
+
+          <!-- Opener Lock -->
+          <div role="group" aria-label="Chapter opening host" style="display: inline-flex; padding: 3px; border-radius: 9px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; gap: 2px;">
+            <button type="button" onClick="{{ pickOpenerA }}" aria-pressed="{{ openerIsA }}" style="padding: 4px 9px; border-radius: 6px; border: 1px solid {{ openerABorder }}; background: {{ openerABg }}; color: {{ openerAColor }}; font-size: 12px; font-weight: 700;">Alex opens</button>
+            <button type="button" onClick="{{ pickOpenerB }}" aria-pressed="{{ openerIsB }}" style="padding: 4px 9px; border-radius: 6px; border: 1px solid {{ openerBBorder }}; background: {{ openerBBg }}; color: {{ openerBColor }}; font-size: 12px; font-weight: 700;">Maya opens</button>
+          </div>
+
+          <div style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 8px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{textColor}};">
+            <span>{{activeChapter.duration}}s</span>
+            <span style="color: {{mutedColor}};">· EN</span>
+          </div>
+
+          <a href="LiveStudio.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{panelBg}}; color: {{accentText}}; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 5px;">
+            <span>Audition Live</span>
+            <span aria-hidden="true">→</span>
+          </a>
+        </div>
+      </div>
+
+      <!-- Optional Gemini Decision Script QC Strip -->
+      <sc-if value="{{ qcOpen }}" hint-placeholder-val="{{ false }}">
+        <div style="padding: 10px 18px; background: {{okBg}}; border-bottom: 1px solid {{okBorder}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; color: {{okText}}; padding: 2px 7px; border-radius: 6px; background: {{panelBg}}; border: 1px solid {{okBorder}};">GEMINI DECISION · 9.2/10</span>
+            <span style="font-size: 12.5px; color: {{textColor}};">Beat cadence fits {{activeChapter.duration}}s window cleanly. Clear speaker contrast with zero fact contradiction across Ch 1–4.</span>
+          </div>
+          <button type="button" onClick="{{ toggleQcCheck }}" style="min-height: 24px; padding: 0 8px; border-radius: 6px; border: 1px solid {{okBorder}}; background: {{panelBg}}; color: {{okText}}; font-size: 11.5px; font-weight: 600;">Dismiss</button>
+        </div>
+      </sc-if>
+
+      <!-- Dual-Layer Body: Ordered Beats + Haru Direction Briefs -->
+      <div style="padding: 16px 18px 20px; display: grid; grid-template-columns: {{ editorGridCols }}; gap: 16px; align-items: start;">
+
+        <!-- LAYER 1: Ordered Conversational Beats -->
+        <sc-if value="{{ showBeats }}" hint-placeholder-val="{{ true }}">
+          <div style="display: flex; flex-direction: column; gap: 12px; min-width: 0;">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+              <div style="display: flex; flex-direction: column; gap: 2px;">
+                <div style="display: flex; align-items: center; gap: 7px;">
+                  <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; color: {{mutedColor}}; text-transform: uppercase;">Layer 1 · Ordered Beats</span>
+                  <span style="padding: 1px 7px; border-radius: 5px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: {{mutedColor}};">Embedded in [Situation]</span>
+                </div>
+                <span style="font-size: 12px; color: {{mutedColor}};">Steers topic arc and turn timing without forcing stiff verbatim reads</span>
+              </div>
+              <button type="button" onClick="{{ addBeat }}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{raisedBg}}; color: {{textColor}}; font-size: 12px; font-weight: 600;">+ Add Beat</button>
+            </div>
+
+            <!-- Beat Cards -->
+            <div style="display: flex; flex-direction: column; gap: 10px;">
+              <sc-for list="{{activeBeats}}" as="beat" hint-placeholder-count="3">
+                <div style="padding: 12px 13px; border-radius: 11px; background: {{raisedBg}}; border: 1px solid {{ beat.cardBorder }}; display: flex; flex-direction: column; gap: 8px;">
+                  <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+                    <div style="display: flex; align-items: center; gap: 8px;">
+                      <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; color: {{mutedColor}};">#{{ beat.num }}</span>
+                      <span style="padding: 2px 8px; border-radius: 999px; background: {{ beat.spkBg }}; border: 1px solid {{ beat.spkBorder }}; color: {{ beat.spkText }}; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 5px;">
+                        <span style="width: 6px; height: 6px; border-radius: 999px; background: {{ beat.spkDot }};" aria-hidden="true"></span>
+                        <span>{{ beat.spkName }}</span>
+                      </span>
+                      <span style="padding: 2px 8px; border-radius: 6px; background: {{panelBg}}; border: 1px solid {{borderSoft}}; font-size: 11.5px; font-weight: 600; color: {{textColor}};">{{ beat.cue }}</span>
+                    </div>
+                    <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{mutedColor}};">@{{ beat.atS }}s</span>
+                  </div>
+                  <p style="margin: 0; font-size: 13.5px; line-height: 1.5; color: {{textColor}};">{{ beat.text }}</p>
+                </div>
+              </sc-for>
+            </div>
+          </div>
+        </sc-if>
+
+        <!-- LAYER 2: Shared Facts & Host Stance Briefs -->
+        <sc-if value="{{ showBriefs }}" hint-placeholder-val="{{ true }}">
+          <div style="display: flex; flex-direction: column; gap: 12px; min-width: 0;">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+              <div style="display: flex; flex-direction: column; gap: 2px;">
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; color: {{mutedColor}}; text-transform: uppercase;">Layer 2 · Direction Briefs</span>
+                <span style="font-size: 12px; color: {{mutedColor}};">Shared ground truth + contrasting stances compiled into Haru</span>
+              </div>
+              <button type="button" onClick="{{ toggleCardPreview }}" aria-pressed="{{ cardPreviewOpen }}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{raisedBg}}; color: {{textColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;">{{ cardPreviewLabel }}</button>
+            </div>
+
+            <!-- Collapsible Compiled Haru Card Preview -->
+            <sc-if value="{{ cardPreviewOpen }}" hint-placeholder-val="{{ false }}">
+              <div style="padding: 12px; border-radius: 10px; background: #0f1715; border: 1px solid #283a34; color: #ecf3f0; font-family: 'JetBrains Mono', monospace; font-size: 11px; line-height: 1.55; display: flex; flex-direction: column; gap: 6px;">
+                <span style="color: #5eead4; font-weight: 600;">[Situation · Compiled for Host A &amp; Host B]</span>
+                <span style="color: #c7d9d1;">Topic: {{activeChapter.title}} · Window: {{activeChapter.duration}}s · First: {{activeChapter.openerLabel}}</span>
+                <span style="color: #9db4aa;">Facts: {{activeChapter.facts}}</span>
+              </div>
+            </sc-if>
+
+            <!-- Shared Ground Truth Box -->
+            <div style="padding: 12px 13px; border-radius: 11px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; display: flex; flex-direction: column; gap: 6px;">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                <span style="font-size: 12px; font-weight: 700; color: {{textColor}};">Shared Chapter Facts &amp; Stakes</span>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: {{mutedColor}};">Single source of truth</span>
+              </div>
+              <p style="margin: 0; font-size: 13px; line-height: 1.5; color: {{textColor}};">{{activeChapter.facts}}</p>
+            </div>
+
+            <!-- Host A Stance Card -->
+            <div style="padding: 12px 13px; border-radius: 11px; background: {{hostASoft}}; border: 1px solid {{hostALine}}; display: flex; flex-direction: column; gap: 6px;">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 700; color: {{hostAText}};">
+                  <span style="width: 7px; height: 7px; border-radius: 999px; background: {{hostADot}};" aria-hidden="true"></span>
+                  <span>Host A · Alex</span>
+                </span>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600; color: {{hostAText}};">{{activeChapter.roleA}}</span>
+              </div>
+              <p style="margin: 0; font-size: 13px; line-height: 1.5; color: {{textColor}};">{{activeChapter.stanceA}}</p>
+            </div>
+
+            <!-- Host B Stance Card -->
+            <div style="padding: 12px 13px; border-radius: 11px; background: {{hostBSoft}}; border: 1px solid {{hostBLine}}; display: flex; flex-direction: column; gap: 6px;">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 700; color: {{hostBText}};">
+                  <span style="width: 7px; height: 7px; border-radius: 999px; background: {{hostBDot}};" aria-hidden="true"></span>
+                  <span>Host B · Maya</span>
+                </span>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600; color: {{hostBText}};">{{activeChapter.roleB}}</span>
+              </div>
+              <p style="margin: 0; font-size: 13px; line-height: 1.5; color: {{textColor}};">{{activeChapter.stanceB}}</p>
+            </div>
+
+            <!-- Continuity & Action Footer -->
+            <div style="padding: 10px 12px; border-radius: 10px; background: {{raisedBg}}; border: 1px solid {{borderSoft}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+              <span style="font-size: 12px; color: {{mutedColor}};">Embed prev summary: <strong style="color: {{textColor}};">Off</strong> (clean chapter cold-open)</span>
+              <a href="StudioTimeline.dc.html" style="font-size: 12px; font-weight: 700; color: {{accentText}};">Render Chapter Stem →</a>
+            </div>
+          </div>
+        </sc-if>
+      </div>
+    </section>
+
+    <!-- RIGHT COLLAPSIBLE RAIL: AI Episode Planner -->
+    <sc-if value="{{ plannerOpen }}" hint-placeholder-val="{{ true }}">
+      <aside aria-label="AI Episode Planner" style="flex: 1 1 300px; max-width: 100%; min-width: 270px; background: {{panelBg}}; border: 1px solid {{borderColor}}; border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 12px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <span style="display: inline-flex; align-items: center; gap: 7px; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 14.5px; font-weight: 700; color: {{textColor}};">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="{{accentText}}" stroke-width="2.1" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"></path></svg>
+            <span>AI Episode Planner</span>
+          </span>
+          <button type="button" onClick="{{ togglePlanner }}" aria-label="Close AI planner" style="width: 26px; height: 26px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{raisedBg}}; color: {{mutedColor}}; display: inline-flex; align-items: center; justify-content: center;">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"></path></svg>
+          </button>
+        </div>
+
+        <!-- Topic Brief vs Draft Script -->
+        <div role="group" aria-label="Planner source mode" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 3px; border-radius: 9px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; gap: 2px;">
+          <button type="button" onClick="{{ setPlannerTopic }}" aria-pressed="{{ isTopicMode }}" style="padding: 5px 8px; border-radius: 6px; border: 1px solid {{ topicBtnBorder }}; background: {{ topicBtnBg }}; color: {{ topicBtnColor }}; font-size: 12px; font-weight: 700;">Topic Brief</button>
+          <button type="button" onClick="{{ setPlannerDraft }}" aria-pressed="{{ isDraftMode }}" style="padding: 5px 8px; border-radius: 6px; border: 1px solid {{ draftBtnBorder }}; background: {{ draftBtnBg }}; color: {{ draftBtnColor }}; font-size: 12px; font-weight: 700;">Draft Script</button>
+        </div>
+
+        <label style="display: flex; flex-direction: column; gap: 5px;">
+          <span style="font-size: 12px; font-weight: 600; color: {{mutedColor}};">{{ plannerInputLabel }}</span>
+          <textarea rows="5" value="{{ plannerNotes }}" onInput="{{ onPlannerNotes }}" style="width: 100%; padding: 9px 10px; border-radius: 9px; border: 1px solid {{borderColor}}; background: {{raisedBg}}; color: {{textColor}}; font-size: 12.5px; line-height: 1.45; resize: vertical;"></textarea>
+        </label>
+
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;">
+          <div style="padding: 8px 10px; border-radius: 9px; background: {{raisedBg}}; border: 1px solid {{borderSoft}}; display: flex; flex-direction: column; gap: 2px;">
+            <span style="font-size: 11px; color: {{mutedColor}};">Chapters</span>
+            <strong style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px; color: {{textColor}};">4 chapters</strong>
+          </div>
+          <div style="padding: 8px 10px; border-radius: 9px; background: {{raisedBg}}; border: 1px solid {{borderSoft}}; display: flex; flex-direction: column; gap: 2px;">
+            <span style="font-size: 11px; color: {{mutedColor}};">Window / ch</span>
+            <strong style="font-family: 'JetBrains Mono', monospace; font-size: 13.5px; color: {{textColor}};">60–90 s</strong>
+          </div>
+        </div>
+
+        <!-- Writer Mode Tabs -->
+        <div role="tablist" aria-label="Planner execution mode" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; border-bottom: 1px solid {{borderSoft}}; padding-bottom: 8px;">
+          <button type="button" role="tab" onClick="{{ setWriterBuilt }}" aria-selected="{{ isWriterBuilt }}" style="padding: 6px 8px; border-radius: 7px; border: 1px solid {{ builtBorder }}; background: {{ builtBg }}; color: {{ builtColor }}; font-size: 12px; font-weight: 700;">Built-in LLM</button>
+          <button type="button" role="tab" onClick="{{ setWriterPaste }}" aria-selected="{{ isWriterPaste }}" style="padding: 6px 8px; border-radius: 7px; border: 1px solid {{ pasteBorder }}; background: {{ pasteBg }}; color: {{ pasteColor }}; font-size: 12px; font-weight: 700;">Copy &amp; Parse</button>
+        </div>
+
+        <sc-if value="{{ isWriterBuilt }}" hint-placeholder-val="{{ true }}">
+          <div style="display: flex; flex-direction: column; gap: 8px;">
+            <div style="padding: 8px 10px; border-radius: 8px; background: {{raisedBg}}; border: 1px solid {{borderSoft}}; font-size: 11.5px; color: {{mutedColor}};">
+              Active writer: <strong style="color: {{textColor}};">Gemini 2.5 Pro</strong> · Auto-fills voice design briefs &amp; dual-layer cues
+            </div>
+            <button type="button" onClick="{{ triggerGenerate }}" style="min-height: 36px; padding: 0 14px; border-radius: 9px; border: 1px solid {{accent}}; background: {{accent}}; color: #ffffff; font-size: 13px; font-weight: 700;">{{ generateBtnLabel }}</button>
+          </div>
+        </sc-if>
+
+        <sc-if value="{{ isWriterPaste }}" hint-placeholder-val="{{ false }}">
+          <div style="display: flex; flex-direction: column; gap: 8px;">
+            <p style="margin: 0; font-size: 12px; line-height: 1.45; color: {{mutedColor}};">Copy the full dual-layer planner prompt (with Soundstage voice design briefs) to any external chat model, then paste JSON below.</p>
+            <button type="button" style="min-height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{raisedBg}}; color: {{textColor}}; font-size: 12px; font-weight: 600;">Copy Full Planner Prompt</button>
+            <button type="button" style="min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{accent}}; background: {{accent}}; color: #ffffff; font-size: 12.5px; font-weight: 700;">Parse &amp; Apply JSON</button>
+          </div>
+        </sc-if>
+      </aside>
+    </sc-if>
+  </main>
+</div>
+</x-dc>
+
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["studio-light","dark-booth"],"default":"studio-light","section":"Appearance"},"accent":{"editor":"color","options":["#0d6e66","#1d4ed8","#b45309","#6d28d9"],"default":"#0d6e66","section":"Appearance"},"$preview":{"width":1440,"height":960}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      selectedIdx: 1,
+      layout: 'split',
+      plannerOpen: true,
+      plannerMode: 'topic',
+      writerTab: 'built',
+      engineOpen: false,
+      qcOpen: false,
+      cardPreviewOpen: false,
+      genCount: 0,
+      plannerNotes: 'Unpack how a 122B MoE model quantized to NVFP4 runs full-duplex 7.5 Hz podcast synthesis on a single 96 GB Blackwell workstation without acoustic bleed.',
+      chapters: [
+        {
+          id: 'sc_01',
+          title: 'Cold Open: Why Full-Duplex Changes Banter',
+          duration: 55,
+          opener: 'host_a',
+          status: 'Rendered · 9.4',
+          facts: 'Traditional turn-based TTS inserts 400-800 ms robotic turn gaps. Full-duplex 7.5 Hz acoustic streams let both hosts breathe, laugh, and overlap naturally.',
+          stanceA: 'Open with the aha moment of hearing two AI hosts interrupt each other on a punchline without sounding stitched together.',
+          stanceB: 'Push back playfully: listeners notice unnatural overlaps immediately if room tone or pacing drifts.',
+          beats: [
+            { num: 1, spk: 'host_a', cue: 'Hook & contrast', atS: 0, text: 'Contrast robotic turn-taking podcasts with the first time you heard genuine overlapping banter.' },
+            { num: 2, spk: 'host_b', cue: 'Playful skepticism', atS: 19, text: 'Challenge whether overlap is actually good or just noisy chaos when two voices collide.' },
+            { num: 3, spk: 'host_a', cue: 'Tease architecture', atS: 38, text: 'Introduce isolated dual-stem synthesis as the reason overlaps stay clean in post.' }
+          ]
+        },
+        {
+          id: 'sc_02',
+          title: 'Fitting 122B MoE into One 96 GB GPU',
+          duration: 75,
+          opener: 'host_a',
+          status: 'Rendered · 9.1',
+          facts: 'Haru-122B activates 10B parameters per step. NVFP4 quantization trims weights from ~244 GB BF16 down to ~64 GB, leaving room for 32K KV cache on one 96 GB Blackwell workstation.',
+          stanceA: 'Walk through the memory math with crisp engineering enthusiasm — emphasize active 10B parameters and why NVFP4 preserves vocal prosody.',
+          stanceB: 'Play the skeptical hardware realist — ask about KV-cache pressure, VRAM offloading between steps, and whether 4B models are already good enough.',
+          beats: [
+            { num: 1, spk: 'host_a', cue: 'Hardware disbelief', atS: 0, text: 'Frame the headline: a 122-billion-parameter model running live on one deskside GPU, not a four-node rack.' },
+            { num: 2, spk: 'host_b', cue: 'Press on quantization', atS: 24, text: 'Ask what breaks when you squeeze BF16 down to 4-bit NVFP4 — does voice warmth flatten out?' },
+            { num: 3, spk: 'host_a', cue: 'Explain MoE + VRAM offload', atS: 48, text: 'Explain 10B active experts per token and stage-based VRAM eviction before ASR alignment and SFX.' }
+          ]
+        },
+        {
+          id: 'sc_03',
+          title: 'Zero-Bleed Stems & Ripple-Safe Retakes',
+          duration: 80,
+          opener: 'host_b',
+          status: 'Needs Retake',
+          facts: 'Each chapter outputs sample-locked host_a.wav and host_b.wav at 24 kHz mono. Regenerating Chapter 3 uses a 12 s bound voice anchor plus 3.5 s tail from Chapter 2 and ripple-shifts downstream offsets.',
+          stanceA: 'Explain how word-level alignment runs pre-mix on each isolated stem so SFX anchors survive retakes.',
+          stanceB: 'Lead with the producer pain point: fixing one flubbed stat used to wreck an entire 40-minute mix.',
+          beats: [
+            { num: 1, spk: 'host_b', cue: 'Producer horror story', atS: 0, text: 'Open with the nightmare of catching one wrong benchmark number after mastering an episode.' },
+            { num: 2, spk: 'host_a', cue: 'Continuity chain', atS: 28, text: 'Break down the 12 s anchor + 3.5 s previous-tail handoff that keeps voice timbre locked.' },
+            { num: 3, spk: 'host_b', cue: 'SFX anchor win', atS: 54, text: 'Highlight how pinned Track 3 SFX cues automatically follow their word timestamps after a retake.' }
+          ]
+        },
+        {
+          id: 'sc_04',
+          title: 'Live Hot-Pivots & Sign-Off',
+          duration: 60,
+          opener: 'host_b',
+          status: 'Draft',
+          facts: 'Live Studio streams 24 kHz audio with zero-restart producer twists and optional human co-host takeover via open mic or push-to-talk.',
+          stanceA: 'Tie it back to creators: you can audition a chemistry pairing live, then save the best take straight into Chapter 4.',
+          stanceB: 'Deliver a punchy sign-off inviting listeners to try swapping roles as Host B.',
+          beats: [
+            { num: 1, spk: 'host_b', cue: 'Live producer twist', atS: 0, text: 'Describe nudging the hosts into a plot twist mid-sentence without killing the stream.' },
+            { num: 2, spk: 'host_a', cue: 'Takeaway & wrap', atS: 30, text: 'Summarize the studio workflow from raw brief to 4-bus WAV export and sign off warmly.' }
+          ]
+        }
+      ]
+    };
+  }
+
+  renderVals() {
+    const dark = (this.props.theme ?? 'studio-light') === 'dark-booth';
+    const accent = this.props.accent ?? '#0d6e66';
+    const pal = dark ? {
+      pageBg: '#0c1210',
+      panelBg: '#141d1a',
+      raisedBg: '#1b2723',
+      textColor: '#edf3f0',
+      mutedColor: '#9fb3aa',
+      borderColor: '#2a3b35',
+      borderSoft: '#202f2a',
+      accentSoft: '#16352e',
+      accentBorder: '#2d6357',
+      accentText: '#5eead4',
+      okBg: '#143322',
+      okBorder: '#255c3d',
+      okText: '#86efac',
+      warnBg: '#362310',
+      warnText: '#fdba74',
+      hostADot: '#60a5fa',
+      hostAText: '#93c5fd',
+      hostASoft: '#132338',
+      hostALine: '#244269',
+      hostBDot: '#fb923c',
+      hostBText: '#fdba74',
+      hostBSoft: '#2f1b10',
+      hostBLine: '#5c341c'
+    } : {
+      pageBg: '#f4f3ee',
+      panelBg: '#ffffff',
+      raisedBg: '#f8f7f4',
+      textColor: '#121917',
+      mutedColor: '#4a5652',
+      borderColor: '#d8dbd5',
+      borderSoft: '#e8eae5',
+      accentSoft: '#e7f5f3',
+      accentBorder: '#97d2ca',
+      accentText: '#0b5e57',
+      okBg: '#eaf7ef',
+      okBorder: '#a5dfc0',
+      okText: '#166534',
+      warnBg: '#fef3c7',
+      warnText: '#92400e',
+      hostADot: '#2563eb',
+      hostAText: '#1e40af',
+      hostASoft: '#eff6ff',
+      hostALine: '#bfdbfe',
+      hostBDot: '#ea580c',
+      hostBText: '#9a3412',
+      hostBSoft: '#fff7ed',
+      hostBLine: '#fed7aa'
+    };
+
+    const chapters = this.state.chapters;
+    const active = chapters[this.state.selectedIdx] || chapters[0];
+    const openerIsA = active.opener === 'host_a';
+
+    const chapterItems = chapters.map((ch, idx) => {
+      const sel = idx === this.state.selectedIdx;
+      const isWarn = ch.status.indexOf('Retake') >= 0;
+      const isDone = ch.status.indexOf('Rendered') >= 0;
+      return {
+        id: ch.id,
+        title: ch.title,
+        duration: ch.duration,
+        status: ch.status,
+        beatCount: ch.beats.length,
+        openerLabel: ch.opener === 'host_a' ? 'Alex opens' : 'Maya opens',
+        openerDot: ch.opener === 'host_a' ? pal.hostADot : pal.hostBDot,
+        ariaCurrent: sel ? 'true' : 'false',
+        border: sel ? accent : pal.borderSoft,
+        bg: sel ? pal.accentSoft : pal.raisedBg,
+        idColor: sel ? pal.accentText : pal.mutedColor,
+        statusBg: isDone ? pal.okBg : (isWarn ? pal.warnBg : pal.panelBg),
+        statusColor: isDone ? pal.okText : (isWarn ? pal.warnText : pal.mutedColor),
+        pick: () => this.setState({ selectedIdx: idx })
+      };
+    });
+
+    const activeBeats = active.beats.map((b) => {
+      const isA = b.spk === 'host_a';
+      return {
+        num: b.num,
+        cue: b.cue,
+        atS: b.atS,
+        text: b.text,
+        spkName: isA ? 'Alex' : 'Maya',
+        spkDot: isA ? pal.hostADot : pal.hostBDot,
+        spkText: isA ? pal.hostAText : pal.hostBText,
+        spkBg: isA ? pal.hostASoft : pal.hostBSoft,
+        spkBorder: isA ? pal.hostALine : pal.hostBLine,
+        cardBorder: pal.borderSoft
+      };
+    });
+
+    const layout = this.state.layout;
+    const layoutModes = [
+      { id: 'split', label: 'Split' },
+      { id: 'beats', label: 'Beats' },
+      { id: 'briefs', label: 'Briefs' }
+    ].map((m) => {
+      const isAct = layout === m.id;
+      return {
+        label: m.label,
+        active: isAct ? 'true' : 'false',
+        bg: isAct ? pal.panelBg : 'transparent',
+        border: isAct ? pal.borderColor : 'transparent',
+        color: isAct ? pal.textColor : pal.mutedColor,
+        weight: isAct ? '700' : '600',
+        pick: () => this.setState({ layout: m.id })
+      };
+    });
+
+    const showBeats = layout === 'split' || layout === 'beats';
+    const showBriefs = layout === 'split' || layout === 'briefs';
+    const editorGridCols = layout === 'split' ? 'repeat(auto-fit, minmax(min(300px, 100%), 1fr))' : 'minmax(0, 1fr)';
+
+    const setOpener = (who) => {
+      const next = chapters.map((c, i) => (i === this.state.selectedIdx ? { ...c, opener: who } : c));
+      this.setState({ chapters: next });
+    };
+
+    const addBeat = () => {
+      const next = chapters.map((c, i) => {
+        if (i !== this.state.selectedIdx) return c;
+        const n = c.beats.length + 1;
+        const spk = n % 2 === 1 ? 'host_a' : 'host_b';
+        return {
+          ...c,
+          beats: [...c.beats, { num: n, spk, cue: 'Follow-up beat', atS: Math.min(c.duration - 10, n * 18), text: 'Add a concrete counter-example or sharp transition into the next chapter.' }]
+        };
+      });
+      this.setState({ chapters: next });
+    };
+
+    const addChapter = () => {
+      const num = chapters.length + 1;
+      const id = 'sc_0' + num;
+      const newCh = {
+        id,
+        title: 'Chapter ' + num + ': Listener Q&A',
+        duration: 60,
+        opener: 'host_a',
+        status: 'Draft',
+        facts: 'Address top community benchmarks and single-GPU setup questions.',
+        stanceA: 'Keep answers grounded in reproducible settings and clear latency numbers.',
+        stanceB: 'Highlight practical shortcuts for solo podcast creators.',
+        beats: [
+          { num: 1, spk: 'host_a', cue: 'Open question', atS: 0, text: 'Read the first listener question about running 4B vs 122B locally.' }
+        ]
+      };
+      this.setState({ chapters: [...chapters, newCh], selectedIdx: chapters.length });
+    };
+
+    const isTopic = this.state.plannerMode === 'topic';
+    const isBuilt = this.state.writerTab === 'built';
+
+    return {
+      ...pal,
+      accent,
+      chapterItems,
+      activeChapter: {
+        id: active.id,
+        title: active.title,
+        duration: active.duration,
+        facts: active.facts,
+        stanceA: active.stanceA,
+        stanceB: active.stanceB,
+        openerLabel: openerIsA ? 'Alex (Host A)' : 'Maya (Host B)',
+        roleA: openerIsA ? 'Opens chapter' : 'Listens & counters',
+        roleB: openerIsA ? 'Listens & counters' : 'Opens chapter'
+      },
+      activeBeats,
+      layoutModes,
+      showBeats,
+      showBriefs,
+      editorGridCols,
+      openerIsA: openerIsA ? 'true' : 'false',
+      openerIsB: openerIsA ? 'false' : 'true',
+      openerABg: openerIsA ? pal.hostASoft : 'transparent',
+      openerABorder: openerIsA ? pal.hostALine : 'transparent',
+      openerAColor: openerIsA ? pal.hostAText : pal.mutedColor,
+      openerBBg: openerIsA ? 'transparent' : pal.hostBSoft,
+      openerBBorder: openerIsA ? 'transparent' : pal.hostBLine,
+      openerBColor: openerIsA ? pal.mutedColor : pal.hostBText,
+      pickOpenerA: () => setOpener('host_a'),
+      pickOpenerB: () => setOpener('host_b'),
+      addBeat,
+      addChapter,
+      engineOpen: this.state.engineOpen,
+      toggleEnginePopover: () => this.setState({ engineOpen: !this.state.engineOpen }),
+      qcOpen: this.state.qcOpen,
+      toggleQcCheck: () => this.setState({ qcOpen: !this.state.qcOpen }),
+      cardPreviewOpen: this.state.cardPreviewOpen,
+      cardPreviewLabel: this.state.cardPreviewOpen ? 'Hide Haru Card' : 'Preview [Situation]',
+      toggleCardPreview: () => this.setState({ cardPreviewOpen: !this.state.cardPreviewOpen }),
+      plannerOpen: this.state.plannerOpen,
+      plannerBtnBg: this.state.plannerOpen ? pal.accentSoft : pal.raisedBg,
+      plannerBtnBorder: this.state.plannerOpen ? pal.accentBorder : pal.borderColor,
+      plannerBtnColor: this.state.plannerOpen ? pal.accentText : pal.textColor,
+      togglePlanner: () => this.setState({ plannerOpen: !this.state.plannerOpen }),
+      isTopicMode: isTopic ? 'true' : 'false',
+      isDraftMode: isTopic ? 'false' : 'true',
+      topicBtnBg: isTopic ? pal.panelBg : 'transparent',
+      topicBtnBorder: isTopic ? pal.borderColor : 'transparent',
+      topicBtnColor: isTopic ? pal.textColor : pal.mutedColor,
+      draftBtnBg: isTopic ? 'transparent' : pal.panelBg,
+      draftBtnBorder: isTopic ? 'transparent' : pal.borderColor,
+      draftBtnColor: isTopic ? pal.mutedColor : pal.textColor,
+      plannerInputLabel: isTopic ? 'Episode topic & key angles' : 'Paste draft manuscript to structure',
+      setPlannerTopic: () => this.setState({ plannerMode: 'topic' }),
+      setPlannerDraft: () => this.setState({ plannerMode: 'draft' }),
+      plannerNotes: this.state.plannerNotes,
+      onPlannerNotes: (e) => this.setState({ plannerNotes: e.target.value }),
+      isWriterBuilt: isBuilt,
+      isWriterPaste: !isBuilt,
+      builtBg: isBuilt ? pal.accentSoft : 'transparent',
+      builtBorder: isBuilt ? pal.accentBorder : 'transparent',
+      builtColor: isBuilt ? pal.accentText : pal.mutedColor,
+      pasteBg: isBuilt ? 'transparent' : pal.accentSoft,
+      pasteBorder: isBuilt ? 'transparent' : pal.accentBorder,
+      pasteColor: isBuilt ? pal.mutedColor : pal.accentText,
+      setWriterBuilt: () => this.setState({ writerTab: 'built' }),
+      setWriterPaste: () => this.setState({ writerTab: 'paste' }),
+      generateBtnLabel: this.state.genCount > 0 ? 'Regenerate Plan (' + this.state.genCount + ' run)' : 'Generate Chapter Plan',
+      triggerGenerate: () => this.setState({ genCount: this.state.genCount + 1 })
+    };
+  }
+}
+</script>
+</body>
+</html>

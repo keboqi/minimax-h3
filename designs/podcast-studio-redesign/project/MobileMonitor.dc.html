@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Podcast Studio — Mobile Producer Companion</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+<style>
+  body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: #0b5e57; text-decoration: none; }
+  a:hover { color: #084842; }
+  * { box-sizing: border-box; }
+  button, input { font-family: inherit; }
+  button { cursor: pointer; }
+</style>
+</helmet>
+
+<div style="min-height: 100%; background: {{pageBg}}; color: {{textColor}}; display: flex; flex-direction: column;">
+  <!-- Compact Mobile Studio Bar (No Fake OS Status Bar) -->
+  <header style="padding: 14px 16px 12px; background: {{panelBg}}; border-bottom: 1px solid {{borderColor}}; display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+    <div style="display: flex; align-items: center; gap: 9px;">
+      <div style="width: 32px; height: 32px; border-radius: 9px; background: #0f1715; border: 1px solid #2a3e37; color: #5eead4; display: flex; align-items: center; justify-content: center; flex: none;">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+          <path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"></path>
+          <path d="M19 10v1a7 7 0 0 1-14 0v-1"></path>
+          <path d="M12 18v4"></path>
+        </svg>
+      </div>
+      <div style="display: flex; flex-direction: column;">
+        <strong style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; color: {{textColor}}; line-height: 1.15;">Podcast Studio</strong>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: {{mutedColor}};">EP 04 · 122B MoE</span>
+      </div>
+    </div>
+
+    <span style="padding: 4px 9px; border-radius: 999px; background: #b91c1c; color: #ffffff; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 700;">ON AIR · 02:14</span>
+  </header>
+
+  <!-- Touch-Sized 3-Tab Switcher (min-height 44px) -->
+  <nav aria-label="Mobile sections" style="padding: 10px 16px 6px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;">
+    <sc-for list="{{tabs}}" as="tb" hint-placeholder-count="3">
+      <button type="button" onClick="{{ tb.pick }}" aria-pressed="{{ tb.active }}" style="min-height: 44px; padding: 0 8px; border-radius: 10px; border: 1.5px solid {{ tb.border }}; background: {{ tb.bg }}; color: {{ tb.color }}; font-size: 13px; font-weight: 700;">{{ tb.label }}</button>
+    </sc-for>
+  </nav>
+
+  <!-- Main Scrollable Content -->
+  <main style="padding: 10px 16px 24px; display: flex; flex-direction: column; gap: 14px;">
+
+    <!-- TAB 1: MONITOR & QUICK TRANSPORT -->
+    <sc-if value="{{ isMonitor }}" hint-placeholder-val="{{ true }}">
+      <div style="display: flex; flex-direction: column; gap: 14px;">
+        <!-- Recessed Dark Broadcast Monitor Deck -->
+        <section aria-label="Broadcast monitor" style="padding: 14px; border-radius: 14px; background: #0f1715; border: 1px solid #283a34; color: #ecf3f0; display: flex; flex-direction: column; gap: 12px;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+            <div style="display: flex; flex-direction: column; gap: 2px;">
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: #5eead4; font-weight: 700;">4-BUS MASTER PREVIEW</span>
+              <strong style="font-family: 'JetBrains Mono', monospace; font-size: 20px; color: #ffffff;">{{ clockLabel }} <span style="font-size: 12px; color: #9db4aa;">/ 4:30</span></strong>
+            </div>
+            <button type="button" onClick="{{ togglePlay }}" aria-label="Play or pause preview" style="width: 48px; height: 48px; border-radius: 999px; border: 1px solid #2dd4bf; background: {{accent}}; color: #ffffff; display: inline-flex; align-items: center; justify-content: center; flex: none;">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7,4 20,12 7,20"></polygon></svg>
+            </button>
+          </div>
+
+          <!-- Dual Host Meters -->
+          <div style="display: flex; flex-direction: column; gap: 8px;">
+            <div style="display: flex; flex-direction: column; gap: 4px;">
+              <div style="display: flex; justify-content: space-between; font-size: 12px;">
+                <span style="color: #93c5fd; font-weight: 700;">Alex · L20%</span>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #9db4aa;">−16.2 LUFS</span>
+              </div>
+              <div style="height: 7px; border-radius: 999px; background: #22342e; overflow: hidden;" aria-hidden="true">
+                <div style="width: {{ meterA }}; height: 7px; border-radius: 999px; background: #60a5fa;"></div>
+              </div>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 4px;">
+              <div style="display: flex; justify-content: space-between; font-size: 12px;">
+                <span style="color: #fdba74; font-weight: 700;">Maya · R20%</span>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #9db4aa;">−15.9 LUFS</span>
+              </div>
+              <div style="height: 7px; border-radius: 999px; background: #22342e; overflow: hidden;" aria-hidden="true">
+                <div style="width: {{ meterB }}; height: 7px; border-radius: 999px; background: #fb923c;"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Workstation GPU & Batch Status -->
+        <section aria-label="Workstation status" style="padding: 14px; border-radius: 14px; background: {{panelBg}}; border: 1px solid {{borderColor}}; display: flex; flex-direction: column; gap: 10px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <strong style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 14.5px; color: {{textColor}};">Single-GPU Health</strong>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{okBg}}; color: {{okText}}; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 700;">18 / 96 GB</span>
+          </div>
+          <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;">
+            <div style="padding: 10px; border-radius: 10px; background: {{raisedBg}}; border: 1px solid {{borderSoft}}; display: flex; flex-direction: column; gap: 2px;">
+              <span style="font-size: 11.5px; color: {{mutedColor}};">Stems Ready</span>
+              <strong style="font-family: 'JetBrains Mono', monospace; font-size: 16px; color: {{textColor}};">3 / 4</strong>
+            </div>
+            <div style="padding: 10px; border-radius: 10px; background: {{raisedBg}}; border: 1px solid {{borderSoft}}; display: flex; flex-direction: column; gap: 2px;">
+              <span style="font-size: 11.5px; color: {{mutedColor}};">Track 3 SFX</span>
+              <strong style="font-family: 'JetBrains Mono', monospace; font-size: 16px; color: {{textColor}};">5 pinned</strong>
+            </div>
+          </div>
+          <div style="padding: 10px 12px; border-radius: 10px; background: {{warnBg}}; display: flex; flex-direction: column; gap: 4px;">
+            <strong style="font-size: 12.5px; color: {{warnText}};">sc_03 flagged by Gemini Decision (6.8)</strong>
+            <span style="font-size: 12px; color: {{warnText}};">Host A rushed the continuity stat. Ready for ripple-safe retake (~4 s).</span>
+          </div>
+          <button type="button" onClick="{{ queueRetake }}" style="min-height: 46px; padding: 0 14px; border-radius: 11px; border: 1px solid {{accent}}; background: {{accent}}; color: #ffffff; font-size: 14px; font-weight: 700;">{{ retakeLabel }}</button>
+        </section>
+
+        <!-- Quick Jump Links -->
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;">
+          <a href="StudioTimeline.dc.html" style="min-height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid {{borderColor}}; background: {{panelBg}}; color: {{textColor}}; font-size: 13px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">Open DAW</a>
+          <a href="MasterConsole.dc.html" style="min-height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid {{borderColor}}; background: {{panelBg}}; color: {{textColor}}; font-size: 13px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">4-Bus Export</a>
+        </div>
+      </div>
+    </sc-if>
+
+    <!-- TAB 2: ONE-TAP LIVE PRODUCER CUES -->
+    <sc-if value="{{ isLiveCue }}" hint-placeholder-val="{{ false }}">
+      <div style="display: flex; flex-direction: column; gap: 12px;">
+        <div style="padding: 14px; border-radius: 14px; background: {{panelBg}}; border: 1px solid {{borderColor}}; display: flex; flex-direction: column; gap: 10px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <strong style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; color: {{textColor}};">One-Tap Producer Twists</strong>
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: {{accentText}};">Zero restart</span>
+          </div>
+          <p style="margin: 0; font-size: 12.5px; color: {{mutedColor}};">Tap any cue to steer Alex &amp; Maya on the next natural pause.</p>
+
+          <div style="display: flex; flex-direction: column; gap: 8px;">
+            <sc-for list="{{quickTwists}}" as="qt" hint-placeholder-count="4">
+              <button type="button" onClick="{{ qt.pick }}" aria-pressed="{{ qt.active }}" style="min-height: 48px; padding: 10px 13px; border-radius: 11px; border: 1.5px solid {{ qt.border }}; background: {{ qt.bg }}; color: {{ qt.color }}; text-align: left; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13.5px; font-weight: 700;">
+                <span>{{ qt.label }}</span>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; opacity: 0.85;">{{ qt.tag }}</span>
+              </button>
+            </sc-for>
+          </div>
+
+          <button type="button" onClick="{{ fireMobilePivot }}" style="min-height: 48px; padding: 0 14px; border-radius: 11px; border: 1px solid {{accent}}; background: {{accent}}; color: #ffffff; font-size: 14px; font-weight: 700;">{{ pivotStatusLabel }}</button>
+        </div>
+      </div>
+    </sc-if>
+
+    <!-- TAB 3: CHAPTERS & QC -->
+    <sc-if value="{{ isChapters }}" hint-placeholder-val="{{ false }}">
+      <div style="display: flex; flex-direction: column; gap: 9px;">
+        <sc-for list="{{mobileChapters}}" as="mc" hint-placeholder-count="4">
+          <div style="padding: 13px; border-radius: 12px; background: {{panelBg}}; border: 1px solid {{borderColor}}; display: flex; flex-direction: column; gap: 6px;">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; color: {{mutedColor}};">{{ mc.id }} · {{ mc.dur }}</span>
+              <span style="padding: 2px 8px; border-radius: 999px; background: {{ mc.badgeBg }}; color: {{ mc.badgeColor }}; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 700;">{{ mc.qc }}</span>
+            </div>
+            <strong style="font-size: 14px; color: {{textColor}};">{{ mc.title }}</strong>
+            <span style="font-size: 12px; color: {{mutedColor}};">{{ mc.meta }}</span>
+          </div>
+        </sc-for>
+      </div>
+    </sc-if>
+  </main>
+</div>
+</x-dc>
+
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["studio-light","dark-booth"],"default":"studio-light","section":"Appearance"},"accent":{"editor":"color","options":["#0d6e66","#1d4ed8","#b45309","#6d28d9"],"default":"#0d6e66","section":"Appearance"},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      tab: 'monitor',
+      playing: true,
+      retakeQueued: false,
+      selectedTwist: 0,
+      pivotsSent: 0
+    };
+  }
+
+  renderVals() {
+    const dark = (this.props.theme ?? 'studio-light') === 'dark-booth';
+    const accent = this.props.accent ?? '#0d6e66';
+    const pal = dark ? {
+      pageBg: '#0c1210',
+      panelBg: '#141d1a',
+      raisedBg: '#1b2723',
+      textColor: '#edf3f0',
+      mutedColor: '#9fb3aa',
+      borderColor: '#2a3b35',
+      borderSoft: '#202f2a',
+      accentSoft: '#16352e',
+      accentBorder: '#2d6357',
+      accentText: '#5eead4',
+      okBg: '#143322',
+      okText: '#86efac',
+      warnBg: '#362310',
+      warnText: '#fdba74'
+    } : {
+      pageBg: '#f4f3ee',
+      panelBg: '#ffffff',
+      raisedBg: '#f8f7f4',
+      textColor: '#121917',
+      mutedColor: '#4a5652',
+      borderColor: '#d8dbd5',
+      borderSoft: '#e8eae5',
+      accentSoft: '#e7f5f3',
+      accentBorder: '#97d2ca',
+      accentText: '#0b5e57',
+      okBg: '#eaf7ef',
+      okText: '#166534',
+      warnBg: '#fef3c7',
+      warnText: '#92400e'
+    };
+
+    const tabs = [
+      { id: 'monitor', label: 'Monitor' },
+      { id: 'cue', label: 'Live Cue' },
+      { id: 'chapters', label: 'Chapters' }
+    ].map((t) => {
+      const act = this.state.tab === t.id;
+      return {
+        label: t.label,
+        active: act ? 'true' : 'false',
+        bg: act ? pal.accentSoft : pal.panelBg,
+        border: act ? accent : pal.borderColor,
+        color: act ? pal.accentText : pal.mutedColor,
+        pick: () => this.setState({ tab: t.id })
+      };
+    });
+
+    const twists = [
+      { label: 'Fresh Angle', tag: 'Pivot' },
+      { label: 'Playful Disagreement', tag: 'Debate' },
+      { label: 'Drop Plot Twist', tag: 'Surprise' },
+      { label: 'Warm Sign-Off', tag: 'Wrap' }
+    ].map((tw, idx) => {
+      const act = this.state.selectedTwist === idx;
+      return {
+        label: tw.label,
+        tag: tw.tag,
+        active: act ? 'true' : 'false',
+        bg: act ? pal.accentSoft : pal.raisedBg,
+        border: act ? accent : pal.borderSoft,
+        color: act ? pal.accentText : pal.textColor,
+        pick: () => this.setState({ selectedTwist: idx })
+      };
+    });
+
+    const mobileChapters = [
+      { id: 'sc_01', dur: '0:56', title: 'Cold Open: Full-Duplex Banter', qc: '9.4 Pass', ok: true, meta: '124 words aligned · 2 SFX cues' },
+      { id: 'sc_02', dur: '1:15', title: 'Fitting 122B MoE into One GPU', qc: '9.1 Pass', ok: true, meta: '168 words aligned · 2 SFX cues' },
+      { id: 'sc_03', dur: '1:19', title: 'Zero-Bleed Stems & Retakes', qc: '6.8 Retake', ok: false, meta: '90 words · 1 SFX · Flagged for retake' },
+      { id: 'sc_04', dur: '1:00', title: 'Live Hot-Pivots & Sign-Off', qc: 'Pending', ok: false, meta: '2 beats ready · Awaiting render' }
+    ].map((mc) => ({
+      ...mc,
+      badgeBg: mc.ok ? pal.okBg : (mc.qc.indexOf('Retake') >= 0 ? pal.warnBg : pal.raisedBg),
+      badgeColor: mc.ok ? pal.okText : (mc.qc.indexOf('Retake') >= 0 ? pal.warnText : pal.mutedColor)
+    }));
+
+    return {
+      ...pal,
+      accent,
+      tabs,
+      isMonitor: this.state.tab === 'monitor',
+      isLiveCue: this.state.tab === 'cue',
+      isChapters: this.state.tab === 'chapters',
+      clockLabel: this.state.playing ? '1:42' : '0:00',
+      meterA: this.state.playing ? '76%' : '8%',
+      meterB: this.state.playing ? '54%' : '8%',
+      togglePlay: () => this.setState({ playing: !this.state.playing }),
+      retakeLabel: this.state.retakeQueued ? 'Retake Queued (sc_03)' : 'Retake sc_03 (Ripple-Safe)',
+      queueRetake: () => this.setState({ retakeQueued: true }),
+      quickTwists: twists,
+      pivotStatusLabel: this.state.pivotsSent > 0 ? 'Live Pivot Sent (' + this.state.pivotsSent + ')' : 'Apply Live Pivot Now',
+      fireMobilePivot: () => this.setState({ pivotsSent: this.state.pivotsSent + 1 }),
+      mobileChapters
+    };
+  }
+}
+</script>
+</body>
+</html>
