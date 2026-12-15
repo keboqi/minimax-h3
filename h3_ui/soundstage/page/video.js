@@ -31,7 +31,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
   function generateVideos(which = "missing") {
     return effectCall("/project/video/slot-video/generate", {
       which,
-      enhance_prompt: Boolean(state.project.video?.enhance_video_prompt),
+      enhance_prompt: state.project.video?.enhance_video_prompt !== false,
       ...(typeof writerService === "function" ? writerService() : {}),
     });
   }
@@ -1272,7 +1272,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
               h("input", {
                 type: "checkbox",
                 "data-enhance-video-prompt": "true",
-                checked: Boolean(video.enhance_video_prompt),
+                checked: video.enhance_video_prompt !== false,
                 disabled: busy,
                 onchange: (event) => {
                   state.project.video.enhance_video_prompt = event.target.checked;

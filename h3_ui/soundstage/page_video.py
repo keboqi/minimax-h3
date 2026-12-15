@@ -150,7 +150,7 @@ def video_settings(data: dict, engines: list) -> dict:
             "dialogue_opacity": int(88 if dialogue_opacity is None else dialogue_opacity),
             "story_profile": normalize_story_profile(data.get("video_story_profile")),
             "planned_video_policy": normalize_planned_video_policy(data.get("video_planned_policy")),
-            "enhance_video_prompt": data.get("video_enhance_prompt") is True}
+            "enhance_video_prompt": data.get("video_enhance_prompt") is not False}
 
 
 _WARM_SOURCE_PRIORITY = {"fire": 0, "candle": 1, "lamp": 2}

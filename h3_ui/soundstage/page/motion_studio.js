@@ -197,7 +197,7 @@ export function createMotionStudio({
   }
 
   async function generateShotVideo(index) {
-    const enhance = Boolean(state.project?.video?.enhance_video_prompt);
+    const enhance = state.project?.video?.enhance_video_prompt !== false;
     const writer = typeof writerService === "function" ? writerService() : {};
     await videoCall("/project/video/slot-video/generate", {
       index,
@@ -297,7 +297,7 @@ export function createMotionStudio({
                 h("label", {class: "check"},
                   h("input", {
                     type: "checkbox",
-                    checked: Boolean(state.project?.video?.enhance_video_prompt),
+                    checked: state.project?.video?.enhance_video_prompt !== false,
                     onchange: (e) => {
                       if (state.project?.video) state.project.video.enhance_video_prompt = e.target.checked;
                       saveVideo?.({video_enhance_prompt: e.target.checked});

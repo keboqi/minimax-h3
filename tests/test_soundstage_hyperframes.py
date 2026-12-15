@@ -565,6 +565,7 @@ class HyperframeRouteTests(unittest.TestCase):
                 time.sleep(0.05)
 
         self.assertEqual(len(captured_reqs), 2)
+        self.assertTrue(proj["video"]["enhance_video_prompt"])
         self.assertEqual(captured_reqs[0].sampling.model_profile, "Singularity")
         self.assertEqual(captured_reqs[0].sampling.steps, 6)
         self.assertNotIn("gouache", captured_reqs[0].media.prompt.lower())
