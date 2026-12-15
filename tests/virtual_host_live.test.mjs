@@ -400,3 +400,92 @@ test("Podcast Live Studio controller supports Play Host A / B interactive co-hos
   assert.equal(stoppedTracks, 1);
   resumeMic();
 });
+
+test("Virtual Host Live 3-zone view toggles transcript column and 3-tab director console", (t) => {
+  const makeNode = (id, extra = {}) => ({
+    id,
+    hidden: false,
+    textContent: "",
+    dataset: {},
+    attrs: {},
+    children: [],
+    listeners: {},
+    classList: {
+      set: new Set(),
+      toggle(c, v) { if (v) this.set.add(c); else this.set.delete(c); },
+    },
+    setAttribute(k, v) { this.attrs[k] = v; },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    click() { (this.listeners.click || []).forEach((fn) => fn({ currentTarget: this })); },
+    replaceChildren(...ch) { this.children = ch; },
+    append(...ch) { this.children.push(...ch); },
+    ...extra,
+  });
+
+  const nodes = new Map();
+  const get = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeNode(id));
+    return nodes.get(id);
+  };
+  const tabBtns = ["cues", "persona", "engine"].map((name) =>
+    makeNode(`tab-${name}`, { dataset: { consoleTab: name } }),
+  );
+  nodes.set("vh-live-console-tabs", makeNode("vh-live-console-tabs", {
+    querySelectorAll: () => tabBtns,
+  }));
+
+  const stored = new Map();
+  for (const [key, value] of Object.entries({
+    document: {
+      getElementById: (id) => get(id),
+      querySelectorAll: () => [],
+      createElement: (tag) => makeNode(tag),
+      addEventListener() {},
+    },
+    localStorage: {
+      getItem: (k) => stored.get(k) ?? null,
+      setItem: (k, v) => stored.set(k, v),
+    },
+  })) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (old) Object.defineProperty(globalThis, key, old);
+      else delete globalThis[key];
+    });
+  }
+
+  const ctrl = initVirtualHostLive({
+    req: async () => ({ backends: [], models_by_backend: {}, speakers: [], personas: [], languages: [] }),
+    getSelectedHost: () => ({ id: "host-rin", name: "Rin", style: "anime" }),
+    getCatalog: () => [{ id: "host-rin", name: "Rin", style: "anime" }],
+    isGpu: () => true,
+  });
+  ctrl.init();
+
+  ctrl.setViewMode("live");
+  assert.equal(get("vh-library-col").hidden, true);
+  assert.equal(get("vh-live-transcript-col").hidden, false);
+  assert.equal(get("vh-live-console-col").hidden, false);
+  assert.equal(get("vh-console-panel-cues").hidden, false);
+  assert.equal(get("vh-console-panel-persona").hidden, true);
+  assert.equal(get("vh-console-panel-engine").hidden, true);
+
+  tabBtns[1].click();
+  assert.equal(get("vh-console-panel-cues").hidden, true);
+  assert.equal(get("vh-console-panel-persona").hidden, false);
+  assert.equal(tabBtns[1].attrs["aria-selected"], "true");
+
+  tabBtns[2].click();
+  assert.equal(get("vh-console-panel-persona").hidden, true);
+  assert.equal(get("vh-console-panel-engine").hidden, false);
+
+  get("btn-vh-live-clear-transcript").click();
+  assert.equal(get("vh-live-turn-count").textContent, "0 turns");
+
+  ctrl.setViewMode("library");
+  assert.equal(get("vh-library-col").hidden, false);
+  assert.equal(get("vh-live-transcript-col").hidden, true);
+  assert.equal(get("vh-live-console-col").hidden, true);
+});

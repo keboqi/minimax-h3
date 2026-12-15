@@ -275,6 +275,9 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         $("btn-vh-edit-layers").textContent = item?.has_sources ? "Inspect Layers" : "Inspect Cuts";
       }
     }
+    if ($("btn-vh-rail-layers")) {
+      $("btn-vh-rail-layers").hidden = !(item && item.source === "custom");
+    }
     const pv = ensureStage();
     if (pv) {
       await pv.setHost({ avatar_id: item?.id, asset_rev: item?.asset_rev, flip_x: flipX, forceReload });
@@ -291,6 +294,20 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       const catalog = hosts.getCatalog();
       const customCount = catalog.filter((a) => a.source === "custom").length;
       $("vh-count-pill").textContent = `${catalog.length} hosts (${customCount} custom)`;
+    }
+    const filterSeg = $("vh-filter-seg");
+    if (filterSeg?.querySelectorAll) {
+      const catalog = hosts.getCatalog();
+      const counts = {
+        all: catalog.length,
+        custom: catalog.filter((a) => a.source === "custom").length,
+        anime: catalog.filter((a) => (a.style || "").toLowerCase() === "anime").length,
+        chibi: catalog.filter((a) => (a.style || "").toLowerCase() === "chibi").length,
+      };
+      filterSeg.querySelectorAll("[data-filter-count]").forEach((el) => {
+        const key = el.dataset.filterCount;
+        if (key in counts) el.textContent = String(counts[key]);
+      });
     }
     if (!filtered.length) {
       grid.replaceChildren(h("div", {
@@ -1531,6 +1548,8 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       if ($("vh-creator-modal")) $("vh-creator-modal").hidden = true;
     };
     $("btn-vh-open-creator")?.addEventListener("click", openModal);
+    $("btn-vh-rail-creator")?.addEventListener("click", openModal);
+    $("btn-vh-rail-layers")?.addEventListener("click", () => $("btn-vh-edit-layers")?.click());
     if (createOnOpen) {
       openModal();
       if (resolvedPrefill) applyCreatePrefill(resolvedPrefill);

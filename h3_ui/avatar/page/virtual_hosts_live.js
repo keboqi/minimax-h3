@@ -147,6 +147,7 @@ export function initVirtualHostLive({
     initialized: false,
     loaded: false,
     viewMode: "library", // "library" | "live"
+    consoleTab: ["cues", "persona", "engine"].includes(prefs.consoleTab) ? prefs.consoleTab : "cues",
     config: null,
     backends: [],
     modelsByBackend: {},
@@ -210,6 +211,7 @@ export function initVirtualHostLive({
     // Transcript state
     lastBubbleKind: "",
     lastHostBubbleEl: null,
+    turnCount: 0,
   };
 
   const safely = (fn) => async (...args) => {
@@ -263,6 +265,42 @@ export function initVirtualHostLive({
     };
   }
 
+  function setConsoleTab(tab) {
+    const next = ["cues", "persona", "engine"].includes(tab) ? tab : "cues";
+    state.consoleTab = next;
+    savePrefs({ consoleTab: next });
+    $("vh-live-console-tabs")?.querySelectorAll?.("button[data-console-tab]")?.forEach((btn) => {
+      btn.setAttribute("aria-selected", String(btn.dataset.consoleTab === next));
+    });
+    if ($("vh-console-panel-cues")) $("vh-console-panel-cues").hidden = next !== "cues";
+    if ($("vh-console-panel-persona")) $("vh-console-panel-persona").hidden = next !== "persona";
+    if ($("vh-console-panel-engine")) $("vh-console-panel-engine").hidden = next !== "engine";
+  }
+
+  function syncRailSummary() {
+    const enginePill = $("vh-rail-engine-pill");
+    const summary = $("vh-rail-summary");
+    if (enginePill) {
+      const bk = currentBackendMeta()?.short || currentBackendMeta()?.label || state.backend || "";
+      const vramSt = state.vram?.haru_state || "idle";
+      enginePill.hidden = !bk;
+      if (bk) enginePill.textContent = `${bk} · ${vramSt}`;
+    }
+    if (summary && state.viewMode === "live") {
+      const hostName = getSelectedHost?.()?.name || "No host";
+      const bk = currentBackendMeta()?.short || state.backend || "Backend";
+      summary.replaceChildren(
+        h("span", { class: "vh-status-dot", "aria-hidden": "true" }),
+        h("span", { text: `Live Desk · ${hostName} · ${bk}` }),
+      );
+    } else if (summary) {
+      summary.replaceChildren(
+        h("span", { class: "vh-status-dot", "aria-hidden": "true" }),
+        h("span", { text: "Synced with Podcast Studio & Soundstage" }),
+      );
+    }
+  }
+
   function setViewMode(mode) {
     state.viewMode = mode === "live" ? "live" : "library";
     const wsEl = $("virtual-hosts-workspace");
@@ -271,15 +309,18 @@ export function initVirtualHostLive({
       btn.setAttribute("aria-pressed", String(btn.dataset.vhView === state.viewMode));
     });
     if ($("vh-library-col")) $("vh-library-col").hidden = state.viewMode === "live";
+    if ($("vh-live-transcript-col")) $("vh-live-transcript-col").hidden = state.viewMode !== "live";
     if ($("vh-live-console-col")) $("vh-live-console-col").hidden = state.viewMode !== "live";
     if ($("vh-preview-footer")) $("vh-preview-footer").hidden = state.viewMode === "live";
     if ($("vh-live-stage-dock")) $("vh-live-stage-dock").hidden = state.viewMode !== "live";
     if ($("vh-live-host-bar")) $("vh-live-host-bar").hidden = state.viewMode !== "live";
 
     if (state.viewMode === "live") {
+      setConsoleTab(state.consoleTab);
       loadConfig().catch((err) => toast?.(err?.message || "Could not load Live Talk config.", true));
       syncHostSwitcher();
     }
+    syncRailSummary();
   }
 
   function syncHostSwitcher() {
@@ -306,6 +347,7 @@ export function initVirtualHostLive({
         ? `Type a message to ${host.name}… (Enter to send)`
         : "Type a message to the virtual host…";
     }
+    syncRailSummary();
   }
 
   async function loadConfig({ refreshVramOnly = false } = {}) {
@@ -396,6 +438,7 @@ export function initVirtualHostLive({
     if ($("btn-vh-live-evict")) {
       $("btn-vh-live-evict").disabled = state.active || state.preparing || st === "evicted";
     }
+    syncRailSummary();
   }
 
   function renderBackendControls() {
@@ -573,6 +616,11 @@ export function initVirtualHostLive({
       if (cat.some((a) => a.id === preset.default_avatar_id) && getSelectedHost?.()?.id !== preset.default_avatar_id) {
         selectHostById?.(preset.default_avatar_id).catch(() => {});
       }
+    }
+    if ($("vh-live-pivot-persona-name")) {
+      $("vh-live-pivot-persona-name").textContent = preset.name
+        ? `Active: ${preset.name} — push edits on air without reconnecting.`
+        : "Push persona, context, or language changes without reconnecting.";
     }
     renderPersonasUI();
     renderBeatsUI();
@@ -1129,6 +1177,13 @@ export function initVirtualHostLive({
 
   // ---- Transcript Helpers ----
 
+  function syncTurnCount() {
+    if ($("vh-live-turn-count")) {
+      const n = state.turnCount || 0;
+      $("vh-live-turn-count").textContent = `${n} ${n === 1 ? "turn" : "turns"}`;
+    }
+  }
+
   function appendMarker(text) {
     const feed = $("vh-live-transcript");
     if (!feed) return;
@@ -1143,6 +1198,8 @@ export function initVirtualHostLive({
     if (!feed || !text) return;
     state.lastBubbleKind = "user";
     state.lastHostBubbleEl = null;
+    state.turnCount += 1;
+    syncTurnCount();
     feed.append(
       h("div", { class: "vh-bubble is-user" }, [
         h("span", { class: "vh-bubble-who", text: state.userName || "You" }),
@@ -1170,6 +1227,8 @@ export function initVirtualHostLive({
     ]);
     state.lastBubbleKind = "host";
     state.lastHostBubbleEl = bubble;
+    state.turnCount += 1;
+    syncTurnCount();
     feed.append(bubble);
     feed.scrollTop = feed.scrollHeight;
   }
@@ -1206,6 +1265,13 @@ export function initVirtualHostLive({
       if ($(id)) $(id).disabled = busy;
     }
     if ($("vh-mode-live-dot")) $("vh-mode-live-dot").hidden = !state.active;
+    if ($("vh-rail-live-badge")) {
+      $("vh-rail-live-badge").textContent = state.active ? "ON AIR" : "READY";
+      $("vh-rail-live-badge").classList?.toggle("is-live", state.active);
+    }
+    if ($("vh-live-clock")) {
+      $("vh-live-clock").classList?.toggle("is-live", state.active);
+    }
     renderBeatsUI();
   }
 
@@ -1245,6 +1311,8 @@ export function initVirtualHostLive({
     if (feed) feed.replaceChildren();
     state.lastBubbleKind = "";
     state.lastHostBubbleEl = null;
+    state.turnCount = 0;
+    syncTurnCount();
     state.callElapsedS = 0;
 
     appendMarker(`Connecting to ${currentBackendMeta()?.short || state.backend} for ${host.name}…`);
@@ -1428,12 +1496,29 @@ export function initVirtualHostLive({
     if (state.initialized) return;
     state.initialized = true;
 
-    // Workspace mode switcher (Library & Rig | Talk Live)
-    $("vh-mode-seg")?.querySelectorAll("button[data-vh-view]").forEach((btn) => {
+    // Workspace mode switcher (Cast & Rig | Talk Live)
+    $("vh-mode-seg")?.querySelectorAll?.("button[data-vh-view]")?.forEach((btn) => {
       btn.addEventListener("click", () => setViewMode(btn.dataset.vhView));
     });
     $("btn-vh-open-live")?.addEventListener("click", () => setViewMode("live"));
     $("btn-vh-back-library")?.addEventListener("click", () => setViewMode("library"));
+
+    // Director Console 3-tab switcher (Live Cues | Persona | Voice & Engine)
+    $("vh-live-console-tabs")?.querySelectorAll?.("button[data-console-tab]")?.forEach((btn) => {
+      btn.addEventListener("click", () => setConsoleTab(btn.dataset.consoleTab));
+    });
+    setConsoleTab(state.consoleTab);
+
+    // Clear live transcript
+    $("btn-vh-live-clear-transcript")?.addEventListener("click", () => {
+      const feed = $("vh-live-transcript");
+      if (feed) feed.replaceChildren();
+      state.lastBubbleKind = "";
+      state.lastHostBubbleEl = null;
+      state.turnCount = 0;
+      syncTurnCount();
+      appendMarker("Transcript cleared");
+    });
 
     // Quick host switcher inside Talk Live
     $("vh-live-host-select")?.addEventListener("change", safely(async (e) => {

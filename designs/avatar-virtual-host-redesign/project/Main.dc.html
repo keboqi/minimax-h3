@@ -1,0 +1,737 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cast &amp; Audition Stage — Avatar Virtual Hosts</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+<style>
+  body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: #077664; text-decoration: none; }
+  a:hover { color: #05584b; }
+  * { box-sizing: border-box; }
+  button, input, select { font-family: inherit; }
+  button { cursor: pointer; }
+  @keyframes vhEqPulse {
+    0%, 100% { transform: scaleY(0.28); }
+    50% { transform: scaleY(1); }
+  }
+  .vh-eq-active span { animation: vhEqPulse 0.62s ease-in-out infinite; transform-origin: bottom; }
+  .vh-eq-active span:nth-child(2) { animation-delay: 0.11s; }
+  .vh-eq-active span:nth-child(3) { animation-delay: 0.22s; }
+  .vh-eq-active span:nth-child(4) { animation-delay: 0.33s; }
+  .vh-eq-active span:nth-child(5) { animation-delay: 0.16s; }
+  .vh-stage-checker {
+    background-color: #161d1b;
+    background-image:
+      linear-gradient(45deg, #242f2c 25%, transparent 25%),
+      linear-gradient(-45deg, #242f2c 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #242f2c 75%),
+      linear-gradient(-45deg, transparent 75%, #242f2c 75%);
+    background-size: 18px 18px;
+    background-position: 0 0, 0 9px, 9px -9px, -9px 0;
+  }
+</style>
+</helmet>
+
+<div style="min-height: 100vh; background: {{pageBg}}; color: {{textColor}}; display: flex; flex-direction: column;">
+  <!-- Tier 1: Slim Avatar Studio Topbar -->
+  <header style="background: {{panelBg}}; border-bottom: 1px solid {{borderColor}}; padding: 11px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 14px; min-width: 0;">
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <div style="width: 34px; height: 34px; border-radius: 9px; background: {{softBg}}; border: 1px solid {{accent}}; color: {{inkColor}}; font-family: 'Space Grotesk', system-ui, sans-serif; font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center;">2D</div>
+        <div style="display: flex; flex-direction: column; gap: 1px;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <h1 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 16px; font-weight: 700; letter-spacing: -0.015em; color: {{textColor}};">Avatar Studio</h1>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; color: {{mutedColor}}; font-size: 11px; font-weight: 600;">Virtual Hosts (2D)</span>
+          </div>
+          <span style="font-size: 12px; color: {{mutedColor}};">Shared .bcpuppet cast, 30 Hz viseme rig &amp; full-duplex live talk</span>
+        </div>
+      </div>
+
+      <div style="width: 1px; height: 24px; background: {{borderColor}};" aria-hidden="true"></div>
+
+      <nav aria-label="Avatar engine" style="display: flex; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; background: {{raisedBg}}; border: 1px solid {{borderColor}};">
+        <button type="button" style="min-height: 28px; padding: 0 11px; border-radius: 6px; border: none; background: transparent; color: {{mutedColor}}; font-size: 12px; font-weight: 600;">Vidu S3</button>
+        <button type="button" style="min-height: 28px; padding: 0 11px; border-radius: 6px; border: none; background: transparent; color: {{mutedColor}}; font-size: 12px; font-weight: 600;">SenseNova-Realita</button>
+        <button type="button" aria-pressed="true" style="min-height: 28px; padding: 0 11px; border-radius: 6px; border: 1px solid {{borderColor}}; background: {{panelBg}}; color: {{textColor}}; font-size: 12px; font-weight: 700;">Virtual Hosts (2D)</button>
+      </nav>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+      <button type="button" onClick="{{ triggerImport }}" style="min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{panelBg}}; color: {{textColor}}; font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        <span>Import .bcpuppet</span>
+      </button>
+      <a href="HostCreator.dc.html" style="min-height: 34px; padding: 0 14px; border-radius: 8px; border: 1px solid {{accent}}; background: {{accent}}; color: {{accentInk}}; font-size: 12.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        <span>Create Virtual Host</span>
+      </a>
+    </div>
+  </header>
+
+  <!-- Tier 2: Dedicated Virtual Host Workspace Rail -->
+  <div style="background: {{panelBg}}; border-bottom: 1px solid {{borderColor}}; padding: 0 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+    <nav aria-label="Virtual Hosts workspace" style="display: flex; align-items: center; gap: 4px;">
+      <a href="Main.dc.html" aria-current="page" style="padding: 11px 14px; border-bottom: 2px solid {{accent}}; color: {{inkColor}}; font-size: 13px; font-weight: 700; display: inline-flex; align-items: center; gap: 7px;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>Cast &amp; Rig</span>
+      </a>
+      <a href="LiveTalkStudio.dc.html" style="padding: 11px 14px; border-bottom: 2px solid transparent; color: {{mutedColor}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 7px;">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{accent}};" aria-hidden="true"></span>
+        <span>Talk Live</span>
+        <span style="padding: 1px 6px; border-radius: 999px; background: {{softBg}}; color: {{inkColor}}; font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 600;">READY</span>
+      </a>
+      <a href="HostCreator.dc.html" style="padding: 11px 14px; border-bottom: 2px solid transparent; color: {{mutedColor}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 7px;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+        <span>Host Creator</span>
+      </a>
+      <a href="LayerWorkbench.dc.html" style="padding: 11px 14px; border-bottom: 2px solid transparent; color: {{mutedColor}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 7px;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+        <span>Layer Workbench</span>
+      </a>
+    </nav>
+
+    <div style="display: flex; align-items: center; gap: 10px; padding: 8px 0;">
+      <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: {{mutedColor}};">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{accent}};" aria-hidden="true"></span>
+        <span>Synced with Podcast Studio &amp; Soundstage</span>
+      </span>
+      <span style="padding: 2px 8px; border-radius: 6px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: {{mutedColor}};">AmphionLive · Idle</span>
+    </div>
+  </div>
+
+  <!-- Main 2-Column Cast & Audition Stage Workspace -->
+  <main style="max-width: 1440px; width: 100%; margin: 0 auto; padding: 18px 24px 28px; display: flex; flex-wrap: wrap; gap: 18px; align-items: flex-start; flex: 1;">
+
+    <!-- LEFT COLUMN: Cast Roster -->
+    <section aria-label="Host Library" style="flex: 999 1 620px; min-width: 0; background: {{panelBg}}; border: 1px solid {{borderColor}}; border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 14px;">
+      <!-- Roster Header & Search -->
+      <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+        <div style="display: flex; align-items: center; gap: 9px;">
+          <h2 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 16px; font-weight: 700; color: {{textColor}};">Host Cast</h2>
+          <span style="padding: 2px 8px; border-radius: 999px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; color: {{mutedColor}}; font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 600;">{{visibleCountLabel}}</span>
+        </div>
+
+        <label style="display: flex; align-items: center; gap: 7px; padding: 0 10px; height: 34px; border-radius: 8px; border: 1px solid {{borderColor}}; background: {{pageBg}}; min-width: 220px; flex: 0 1 270px;">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="{{mutedColor}}" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="search" value="{{query}}" onInput="{{ onSearch }}" placeholder="Search name, style, or look…" aria-label="Search virtual hosts" style="border: none; background: transparent; outline: none; color: {{textColor}}; font-size: 13px; width: 100%;" />
+        </label>
+      </div>
+
+      <!-- Filter Pills -->
+      <div role="group" aria-label="Filter virtual hosts" style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+          <sc-for list="{{filterOptions}}" as="f" hint-placeholder-count="4">
+            <button type="button" onClick="{{ f.pick }}" aria-pressed="{{ f.active }}" style="min-height: 30px; padding: 0 11px; border-radius: 8px; border: 1px solid {{ f.border }}; background: {{ f.bg }}; color: {{ f.color }}; font-size: 12.5px; font-weight: {{ f.weight }}; display: inline-flex; align-items: center; gap: 6px;">
+              <span>{{ f.label }}</span>
+              <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; opacity: 0.85;">{{ f.count }}</span>
+            </button>
+          </sc-for>
+        </div>
+        <span style="font-size: 12px; color: {{mutedColor}};">Click a host to audition rig &amp; launch Talk Live</span>
+      </div>
+
+      <!-- Host Portrait Cards Grid -->
+      <div role="listbox" aria-label="Virtual host presets" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(min(172px, 100%), 1fr)); gap: 12px;">
+        <sc-for list="{{visibleHosts}}" as="host" hint-placeholder-count="6">
+          <button type="button" onClick="{{ host.select }}" aria-selected="{{ host.isSelected }}" style="text-align: left; padding: 0; border-radius: 11px; border: 1.5px solid {{ host.cardBorder }}; background: {{ host.cardBg }}; overflow: hidden; display: flex; flex-direction: column; box-shadow: {{ host.cardShadow }};">
+            <div style="position: relative; height: 152px; background: {{ host.backdrop }}; display: flex; align-items: flex-end; justify-content: center; overflow: hidden; padding-top: 12px;">
+              <span style="position: absolute; top: 8px; left: 8px; padding: 2px 6px; border-radius: 5px; background: rgba(11, 19, 16, 0.8); color: #ecf3ef; font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 600; text-transform: uppercase;">{{ host.styleLabel }}</span>
+              <sc-if value="{{ host.isCustom }}" hint-placeholder-val="{{ false }}">
+                <span style="position: absolute; top: 8px; right: 8px; padding: 2px 7px; border-radius: 999px; background: {{accent}}; color: {{accentInk}}; font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 700;">CUSTOM</span>
+              </sc-if>
+              <sc-if value="{{ host.hasWarn }}" hint-placeholder-val="{{ false }}">
+                <span style="position: absolute; bottom: 8px; right: 8px; padding: 2px 6px; border-radius: 5px; background: {{warnBg}}; border: 1px solid {{warnLine}}; color: {{warnFg}}; font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 700;">2 cuts</span>
+              </sc-if>
+
+              <!-- Stylized 2D Bust Portrait -->
+              <svg width="114" height="128" viewBox="0 0 120 134" aria-hidden="true">
+                <ellipse cx="60" cy="134" rx="46" ry="34" fill="{{ host.shirtColor }}" />
+                <path d="M36 106 Q60 122 84 106 L90 134 L30 134 Z" fill="{{ host.collarColor }}" />
+                <rect x="51" y="84" width="18" height="22" rx="8" fill="{{ host.skinColor }}" />
+                <path d="M28 54 C28 24, 92 24, 92 54 L94 74 C94 84, 86 90, 82 90 L38 90 C34 90, 26 84, 26 74 Z" fill="{{ host.hairColor }}" />
+                <ellipse cx="60" cy="60" rx="25" ry="28" fill="{{ host.skinColor }}" />
+                <path d="M34 52 C37 31, 83 31, 86 52 C77 43, 66 41, 60 44 C51 40, 41 44, 34 52 Z" fill="{{ host.hairColor }}" />
+                <circle cx="50" cy="61" r="3.4" fill="{{ host.eyeColor }}" />
+                <circle cx="70" cy="61" r="3.4" fill="{{ host.eyeColor }}" />
+                <circle cx="51" cy="59.8" r="1.1" fill="#ffffff" />
+                <circle cx="71" cy="59.8" r="1.1" fill="#ffffff" />
+                <path d="M54 74 Q60 78 66 74" fill="none" stroke="#8a4f45" stroke-width="2.1" stroke-linecap="round" />
+              </svg>
+            </div>
+
+            <div style="padding: 9px 10px; border-top: 1px solid {{borderColor}}; display: flex; flex-direction: column; gap: 3px; background: {{panelBg}};">
+              <div style="display: flex; align-items: baseline; justify-content: space-between; gap: 6px;">
+                <span style="font-size: 13px; font-weight: 700; color: {{textColor}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{ host.name }}</span>
+                <span style="font-size: 11px; color: {{mutedColor}}; flex-shrink: 0;">{{ host.zh }}</span>
+              </div>
+              <span style="font-size: 11.5px; color: {{mutedColor}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{ host.shortLook }}</span>
+              <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 2px;">
+                <span style="font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; color: {{ host.rigColor }}; font-weight: 600;">{{ host.rigTag }}</span>
+                <span style="font-size: 10.5px; color: {{mutedColor}};">{{ host.voiceLabel }}</span>
+              </div>
+            </div>
+          </button>
+        </sc-for>
+      </div>
+
+      <!-- Quiet Compact Textures Utility Bar -->
+      <div style="margin-top: auto; padding: 10px 12px; border-radius: 10px; background: {{raisedBg}}; border: 1px solid {{borderColor}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+        <div style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1;">
+          <span style="width: 8px; height: 8px; border-radius: 999px; background: {{accent}}; flex-shrink: 0;" aria-hidden="true"></span>
+          <span style="font-size: 12px; color: {{mutedColor}};">{{compactStatus}}</span>
+        </div>
+        <button type="button" onClick="{{ refreshCompact }}" style="min-height: 30px; padding: 0 11px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{panelBg}}; color: {{textColor}}; font-size: 12px; font-weight: 600;">Refresh Compact Textures</button>
+      </div>
+    </section>
+
+    <!-- RIGHT COLUMN: Audition Stage & Host Inspector -->
+    <aside aria-label="Selected Virtual Host Stage" style="flex: 1 1 470px; min-width: 0; background: {{panelBg}}; border: 1px solid {{borderColor}}; border-radius: 14px; overflow: hidden; display: flex; flex-direction: column;">
+      <!-- Host Identity Header -->
+      <div style="padding: 14px 16px; border-bottom: 1px solid {{borderColor}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+        <div style="display: flex; flex-direction: column; gap: 3px; min-width: 0;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <h2 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 17px; font-weight: 700; color: {{textColor}};">{{activeHost.fullName}}</h2>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{softBg}}; color: {{inkColor}}; font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; font-weight: 600;">{{activeHost.sourceTag}}</span>
+          </div>
+          <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; color: {{mutedColor}};">{{activeHost.metaLine}}</span>
+        </div>
+
+        <div style="display: flex; align-items: center; gap: 6px;">
+          <sc-if value="{{ activeHost.isCustom }}" hint-placeholder-val="{{ false }}">
+            <a href="LayerWorkbench.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{accent}}; background: {{softBg}}; color: {{inkColor}}; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 5px;">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              <span>Inspect Layers</span>
+            </a>
+          </sc-if>
+          <button type="button" onClick="{{ toggleManage }}" aria-expanded="{{ manageOpen }}" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{raisedBg}}; color: {{textColor}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px;">
+            <span>Manage</span>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Collapsible Manage Drawer -->
+      <sc-if value="{{ manageOpen }}" hint-placeholder-val="{{ false }}">
+        <div style="padding: 10px 16px; background: {{raisedBg}}; border-bottom: 1px solid {{borderColor}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+            <button type="button" onClick="{{ triggerUpgrade }}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid {{accent}}; background: {{accent}}; color: {{accentInk}}; font-size: 12px; font-weight: 700;">Upgrade Motion (Free)</button>
+            <button type="button" onClick="{{ triggerRename }}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid {{borderColor}}; background: {{panelBg}}; color: {{textColor}}; font-size: 12px; font-weight: 600;">Rename</button>
+            <button type="button" onClick="{{ triggerCleanup }}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid transparent; background: transparent; color: {{mutedColor}}; font-size: 12px; font-weight: 600;">Clean up sources</button>
+          </div>
+          <button type="button" onClick="{{ triggerDelete }}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid {{dangerLine}}; background: {{dangerBg}}; color: {{dangerColor}}; font-size: 12px; font-weight: 700;">Delete Host</button>
+        </div>
+      </sc-if>
+
+      <!-- Dark Cinema 2D Puppet Stage -->
+      <div style="background: {{cinemaBg}}; padding: 13px 15px; display: flex; flex-direction: column; gap: 10px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+          <span style="padding: 3px 8px; border-radius: 5px; background: rgba(7, 13, 11, 0.88); border: 1px solid rgba(124, 230, 202, 0.25); color: #c5ded4; font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; font-weight: 600;">LIVE STAGE · 30 HZ RIG</span>
+
+          <div style="display: flex; align-items: center; gap: 7px;">
+            <div role="group" aria-label="Stage backdrop" style="display: inline-flex; gap: 2px; padding: 2px; border-radius: 7px; background: rgba(7, 13, 11, 0.82); border: 1px solid rgba(124, 230, 202, 0.22);">
+              <sc-for list="{{backdropOptions}}" as="bd" hint-placeholder-count="3">
+                <button type="button" onClick="{{ bd.pick }}" aria-pressed="{{ bd.active }}" style="min-height: 24px; padding: 0 8px; border-radius: 5px; border: none; background: {{ bd.bg }}; color: {{ bd.color }}; font-size: 11px; font-weight: 600;">{{ bd.label }}</button>
+              </sc-for>
+            </div>
+            <button type="button" onClick="{{ toggleFlip }}" aria-pressed="{{ flipX }}" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{flipBorder}}; background: {{flipBg}}; color: {{flipColor}}; font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px;">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="8 3 4 7 8 11"/><line x1="4" y1="7" x2="20" y2="7"/><polyline points="16 13 20 17 16 21"/><line x1="20" y1="17" x2="4" y2="17"/></svg>
+              <span>Flip X</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Puppet Viewport -->
+        <div class="{{stageClass}}" style="height: 382px; border-radius: 10px; border: 1px solid {{cinemaBorder}}; background-color: {{stageBg}}; position: relative; display: flex; align-items: flex-end; justify-content: center; overflow: hidden;">
+          <!-- Interactive Character Rig SVG -->
+          <svg width="290" height="334" viewBox="0 0 240 280" role="img" aria-label="Live 2D virtual host preview" style="transform: {{puppetTransform}}; transition: transform 0.22s ease;">
+            <!-- Shoulders / Outfit -->
+            <ellipse cx="120" cy="278" rx="92" ry="66" fill="{{activeHost.shirtColor}}" />
+            <path d="M74 224 Q120 252 166 224 L178 280 L62 280 Z" fill="{{activeHost.collarColor}}" />
+            <!-- Neck -->
+            <rect x="103" y="176" width="34" height="44" rx="14" fill="{{activeHost.skinColor}}" />
+            <!-- Hair Back -->
+            <path d="M54 114 C54 48, 186 48, 186 114 L190 162 C190 180, 174 192, 164 192 L76 192 C66 192, 50 180, 50 162 Z" fill="{{activeHost.hairColor}}" />
+            <!-- Face -->
+            <ellipse cx="120" cy="126" rx="50" ry="56" fill="{{activeHost.skinColor}}" />
+            <!-- Subtle Blush -->
+            <ellipse cx="88" cy="140" rx="10" ry="5" fill="#e87979" opacity="{{blushOpacity}}" />
+            <ellipse cx="152" cy="140" rx="10" ry="5" fill="#e87979" opacity="{{blushOpacity}}" />
+            <!-- Hair Fringe -->
+            <path d="M68 112 C74 68, 166 68, 172 112 C154 92, 132 88, 120 96 C102 86, 82 94, 68 112 Z" fill="{{activeHost.hairColor}}" />
+            <!-- Eyebrows -->
+            <path d="{{leftBrowPath}}" fill="none" stroke="{{activeHost.hairColor}}" stroke-width="3.5" stroke-linecap="round" />
+            <path d="{{rightBrowPath}}" fill="none" stroke="{{activeHost.hairColor}}" stroke-width="3.5" stroke-linecap="round" />
+            <!-- Eyes -->
+            <ellipse cx="99" cy="128" rx="7" ry="{{eyeRy}}" fill="{{activeHost.eyeColor}}" />
+            <ellipse cx="141" cy="128" rx="7" ry="{{eyeRy}}" fill="{{activeHost.eyeColor}}" />
+            <circle cx="101" cy="125" r="2.3" fill="#ffffff" />
+            <circle cx="143" cy="125" r="2.3" fill="#ffffff" />
+            <!-- Reactive Mouth / Viseme -->
+            <path d="{{mouthPath}}" fill="{{mouthFill}}" stroke="#8a4f45" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+
+          <!-- Floating Expression Tag -->
+          <div style="position: absolute; top: 12px; right: 12px; padding: 4px 9px; border-radius: 999px; background: rgba(7, 13, 11, 0.78); border: 1px solid rgba(124, 230, 202, 0.25); color: #7ce6ca; font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; font-weight: 600;">{{exprStatusTag}}</div>
+
+          <!-- Viseme Telemetry HUD -->
+          <div style="position: absolute; left: 10px; right: 10px; bottom: 10px; padding: 8px 12px; border-radius: 8px; background: rgba(7, 13, 11, 0.86); border: 1px solid rgba(124, 230, 202, 0.22); display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+            <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
+              <span style="width: 8px; height: 8px; border-radius: 999px; background: {{liveDotBg}}; box-shadow: {{liveDotShadow}}; flex-shrink: 0;" aria-hidden="true"></span>
+              <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #d4ebe2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{stageTelemetry}}</span>
+            </div>
+            <div class="{{eqClass}}" aria-hidden="true" style="display: flex; align-items: flex-end; gap: 3px; height: 14px;">
+              <span style="width: 3px; height: 12px; border-radius: 2px; background: #22b595;"></span>
+              <span style="width: 3px; height: 14px; border-radius: 2px; background: #22b595;"></span>
+              <span style="width: 3px; height: 10px; border-radius: 2px; background: #22b595;"></span>
+              <span style="width: 3px; height: 13px; border-radius: 2px; background: #22b595;"></span>
+              <span style="width: 3px; height: 9px; border-radius: 2px; background: #22b595;"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Primary Launch & Expression Audition Console -->
+      <div style="padding: 15px 16px; display: flex; flex-direction: column; gap: 13px;">
+        <!-- Primary Action Row -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+          <a href="LiveTalkStudio.dc.html" style="flex: 1 1 180px; min-height: 38px; padding: 0 14px; border-radius: 9px; border: 1px solid {{accent}}; background: {{accent}}; color: {{accentInk}}; font-size: 13px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; gap: 7px;">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+            <span>Talk Live with {{activeHost.name}}</span>
+          </a>
+          <button type="button" onClick="{{ toggleDemoSpeech }}" aria-pressed="{{ demoPlaying }}" style="min-height: 38px; padding: 0 14px; border-radius: 9px; border: 1px solid {{demoBtnBorder}}; background: {{demoBtnBg}}; color: {{demoBtnColor}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 7px;">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            <span>{{demoBtnLabel}}</span>
+          </button>
+        </div>
+
+        <!-- Expression Trigger Strip -->
+        <div style="display: flex; flex-direction: column; gap: 6px;">
+          <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{mutedColor}};">Expression &amp; Motion Triggers</span>
+          <div role="group" aria-label="Expression triggers" style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;">
+            <sc-for list="{{exprButtons}}" as="eb" hint-placeholder-count="6">
+              <button type="button" onClick="{{ eb.trigger }}" aria-pressed="{{ eb.active }}" style="min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid {{ eb.border }}; background: {{ eb.bg }}; color: {{ eb.color }}; font-size: 12px; font-weight: 600;">{{ eb.label }}</button>
+            </sc-for>
+          </div>
+        </div>
+
+        <!-- Look & Default Voice Summary -->
+        <div style="padding: 11px 12px; border-radius: 10px; background: {{pageBg}}; border: 1px solid {{borderColor}}; display: flex; flex-direction: column; gap: 5px;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{mutedColor}};">Appearance &amp; Rig Notes</span>
+            <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: {{inkColor}}; font-weight: 600;">{{activeHost.rigSummary}}</span>
+          </div>
+          <p style="margin: 0; font-size: 12.5px; line-height: 1.45; color: {{textColor}};">{{activeHost.look}}</p>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Toast Notice -->
+  <sc-if value="{{ hasNotice }}" hint-placeholder-val="{{ false }}">
+    <div role="status" style="position: fixed; right: 20px; bottom: 20px; padding: 9px 14px; border-radius: 9px; background: {{textColor}}; color: {{panelBg}}; font-size: 12.5px; font-weight: 600;">{{noticeText}}</div>
+  </sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light"},"accent":{"editor":"color","options":["#077664","#22b595","#0e6b8a","#b45309"],"default":"#077664"},"$preview":{"width":1440,"height":960}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      filter: 'all',
+      query: '',
+      selectedId: 'host-rin',
+      backdrop: 'studio',
+      flipX: false,
+      demoPlaying: false,
+      activeExpr: 'neutral',
+      manageOpen: false,
+      noticeText: '',
+      compactStatus: 'Compact textures · All 6 host rigs cached (384×576 lossless WebP)'
+    };
+  }
+
+  renderVals() {
+    const isDark = (this.props.theme ?? 'light') === 'dark';
+    const rawAccent = this.props.accent ?? '#077664';
+    const accent = isDark && rawAccent === '#077664' ? '#22b595' : rawAccent;
+
+    const palette = isDark
+      ? {
+          pageBg: '#0b1310',
+          panelBg: '#121e1a',
+          raisedBg: '#192923',
+          borderColor: '#273d35',
+          textColor: '#ecf3ef',
+          mutedColor: '#a3bdb2',
+          softBg: '#15352d',
+          inkColor: '#7ce6ca',
+          accentInk: '#041a15',
+          warnBg: '#35280d',
+          warnFg: '#fce3a1',
+          warnLine: '#c99635',
+          dangerBg: '#3f191d',
+          dangerColor: '#fecaca',
+          dangerLine: '#d96b6b',
+          cinemaBg: '#070d0b',
+          cinemaPane: '#0f1b17',
+          cinemaBorder: '#253d34'
+        }
+      : {
+          pageBg: '#f2f5f3',
+          panelBg: '#ffffff',
+          raisedBg: '#eaf2ee',
+          borderColor: '#cfdcd6',
+          textColor: '#162421',
+          mutedColor: '#425650',
+          softBg: '#dff0ea',
+          inkColor: '#044f43',
+          accentInk: '#ffffff',
+          warnBg: '#fbf0d8',
+          warnFg: '#633d00',
+          warnLine: '#b88424',
+          dangerBg: '#fde9e9',
+          dangerColor: '#941818',
+          dangerLine: '#cf5454',
+          cinemaBg: '#0b1310',
+          cinemaPane: '#121f1b',
+          cinemaBorder: '#274037'
+        };
+
+    const hosts = [
+      {
+        id: 'host-rin',
+        name: 'Rin',
+        zh: '凛',
+        style: 'anime',
+        isCustom: false,
+        hasWarn: false,
+        sourceTag: 'BaoCut Built-in',
+        metaLine: 'Anime · 30 Hz viseme rig · 24 cuts',
+        rigTag: 'RIG OK',
+        rigSummary: '24 cuts · SIFT aligned',
+        voiceLabel: 'Voice: Clara Warm',
+        shortLook: 'Brown hair, cream cardigan',
+        look: 'Shoulder-length brown hair, warm brown eyes; cream knit cardigan over a light blue blouse.',
+        backdrop: '#1a2d27',
+        skinColor: '#f6d5c0',
+        hairColor: '#5c3c2e',
+        eyeColor: '#4a2e1f',
+        shirtColor: '#e9e1d2',
+        collarColor: '#8eb6cf'
+      },
+      {
+        id: 'host-ren',
+        name: 'Ren',
+        zh: '莲',
+        style: 'anime',
+        isCustom: false,
+        hasWarn: false,
+        sourceTag: 'BaoCut Built-in',
+        metaLine: 'Anime · 30 Hz viseme rig · 24 cuts',
+        rigTag: 'RIG OK',
+        rigSummary: '24 cuts · SIFT aligned',
+        voiceLabel: 'Voice: Theo Calm',
+        shortLook: 'Messy navy hair, grey hoodie',
+        look: 'Messy navy blue hair, amber eyes; relaxed grey hoodie layered over a crisp white T-shirt.',
+        backdrop: '#16242e',
+        skinColor: '#f5d4be',
+        hairColor: '#233252',
+        eyeColor: '#b56e22',
+        shirtColor: '#6d7780',
+        collarColor: '#f1f5f9'
+      },
+      {
+        id: 'host-mina',
+        name: 'Mina',
+        zh: '美奈',
+        style: 'anime',
+        isCustom: true,
+        hasWarn: true,
+        sourceTag: 'Custom · WebGL2',
+        metaLine: 'Next-Gen WebGL2 · 25×2K layers · 2 cuts need review',
+        rigTag: '2 WARNINGS',
+        rigSummary: '25×2K · 2 cuts flagged',
+        voiceLabel: 'Voice: Studio Host',
+        shortLook: 'Wavy dark bob, olive overshirt',
+        look: 'Wavy dark espresso bob, warm hazel eyes, thin glasses; olive studio overshirt over a white tee.',
+        backdrop: '#23271d',
+        skinColor: '#f4d3be',
+        hairColor: '#292226',
+        eyeColor: '#6b4f2b',
+        shirtColor: '#4b5d44',
+        collarColor: '#f8fafc'
+      },
+      {
+        id: 'host-haru',
+        name: 'Haru',
+        zh: '阿春',
+        style: 'anime',
+        isCustom: false,
+        hasWarn: false,
+        sourceTag: 'BaoCut Built-in',
+        metaLine: 'Anime · 30 Hz viseme rig · 24 cuts',
+        rigTag: 'RIG OK',
+        rigSummary: '24 cuts · SIFT aligned',
+        voiceLabel: 'Voice: Kenji Low',
+        shortLook: 'Wavy light brown hair, brown vest',
+        look: 'Wavy light brown hair, bright green eyes; structured brown knit vest over a cream Oxford shirt.',
+        backdrop: '#232018',
+        skinColor: '#f7d8c4',
+        hairColor: '#7b5438',
+        eyeColor: '#2f6f4f',
+        shirtColor: '#6b4b38',
+        collarColor: '#efe6d5'
+      },
+      {
+        id: 'host-akane',
+        name: 'Akane',
+        zh: '茜',
+        style: 'anime',
+        isCustom: false,
+        hasWarn: false,
+        sourceTag: 'BaoCut Built-in',
+        metaLine: 'Anime · 30 Hz viseme rig · 24 cuts',
+        rigTag: 'RIG OK',
+        rigSummary: '24 cuts · SIFT aligned',
+        voiceLabel: 'Voice: Sora Bright',
+        shortLook: 'Red side ponytail, track jacket',
+        look: 'Red hair in a side ponytail, bright amber eyes; crimson and white studio track jacket.',
+        backdrop: '#2c1b1d',
+        skinColor: '#f8d8c6',
+        hairColor: '#a82c2c',
+        eyeColor: '#c4781f',
+        shirtColor: '#b92d34',
+        collarColor: '#f5f5f5'
+      },
+      {
+        id: 'host-mochi',
+        name: 'Mochi',
+        zh: '麻薯',
+        style: 'chibi',
+        isCustom: true,
+        hasWarn: false,
+        sourceTag: 'Custom · Multiplexed',
+        metaLine: 'Chibi · 5-edit Multiplexed rig · 20 cuts',
+        rigTag: 'RIG OK',
+        rigSummary: '20 cuts · Multiplexed',
+        voiceLabel: 'Voice: Mimi Playful',
+        shortLook: 'Pastel teal twin-buns, studio apron',
+        look: 'Chibi proportion mascot with pastel teal twin-buns, bright eyes, and a charcoal studio apron.',
+        backdrop: '#16282a',
+        skinColor: '#fae0cf',
+        hairColor: '#2c8a82',
+        eyeColor: '#1f4e5f',
+        shirtColor: '#374151',
+        collarColor: '#7ce6ca'
+      }
+    ];
+
+    const q = (this.state.query || '').trim().toLowerCase();
+    const filter = this.state.filter;
+    const filtered = hosts.filter((h) => {
+      if (filter === 'custom' && !h.isCustom) return false;
+      if (filter === 'anime' && h.style !== 'anime') return false;
+      if (filter === 'chibi' && h.style !== 'chibi') return false;
+      if (q && !(h.name.toLowerCase().includes(q) || h.look.toLowerCase().includes(q) || h.zh.includes(q))) return false;
+      return true;
+    });
+
+    const activeRaw = hosts.find((h) => h.id === this.state.selectedId) || hosts[0];
+    const activeHost = {
+      ...activeRaw,
+      fullName: activeRaw.name + ' · ' + activeRaw.zh
+    };
+
+    const filterDefs = [
+      { id: 'all', label: 'All', count: hosts.length },
+      { id: 'custom', label: 'Custom', count: hosts.filter((h) => h.isCustom).length },
+      { id: 'anime', label: 'Anime', count: hosts.filter((h) => h.style === 'anime').length },
+      { id: 'chibi', label: 'Chibi', count: hosts.filter((h) => h.style === 'chibi').length }
+    ];
+
+    const filterOptions = filterDefs.map((f) => {
+      const active = filter === f.id;
+      return {
+        ...f,
+        active,
+        bg: active ? palette.softBg : palette.raisedBg,
+        border: active ? accent : palette.borderColor,
+        color: active ? palette.inkColor : palette.mutedColor,
+        weight: active ? '700' : '600',
+        pick: () => this.setState({ filter: f.id })
+      };
+    });
+
+    const visibleHosts = filtered.map((h) => {
+      const isSelected = h.id === activeRaw.id;
+      return {
+        ...h,
+        styleLabel: h.style,
+        isSelected,
+        cardBorder: isSelected ? accent : palette.borderColor,
+        cardBg: isSelected ? palette.softBg : palette.pageBg,
+        cardShadow: isSelected ? '0 0 0 2px ' + palette.softBg : 'none',
+        rigColor: h.hasWarn ? palette.warnFg : palette.inkColor,
+        select: () => this.setState({ selectedId: h.id, activeExpr: 'neutral', demoPlaying: false })
+      };
+    });
+
+    const backdropDefs = [
+      { id: 'studio', label: 'Studio' },
+      { id: 'checker', label: 'Alpha' },
+      { id: 'chroma', label: 'Chroma' }
+    ];
+    const backdropOptions = backdropDefs.map((b) => {
+      const active = this.state.backdrop === b.id;
+      return {
+        ...b,
+        active,
+        bg: active ? '#1b3d34' : 'transparent',
+        color: active ? '#7ce6ca' : '#a3bdb2',
+        pick: () => this.setState({ backdrop: b.id })
+      };
+    });
+
+    const exprDefs = [
+      { id: 'smile', label: 'Smile' },
+      { id: 'surprised', label: 'Surprised' },
+      { id: 'shy', label: 'Shy' },
+      { id: 'angry', label: 'Angry' },
+      { id: 'sad', label: 'Sad' },
+      { id: 'nod', label: 'Warm Nod' }
+    ];
+    const exprButtons = exprDefs.map((e) => {
+      const active = this.state.activeExpr === e.id;
+      return {
+        ...e,
+        active,
+        bg: active ? palette.softBg : palette.pageBg,
+        border: active ? accent : palette.borderColor,
+        color: active ? palette.inkColor : palette.textColor,
+        trigger: () => this.setState({ activeExpr: active ? 'neutral' : e.id })
+      };
+    });
+
+    // Puppet facial geometry based on active expression & demo speech
+    const expr = this.state.activeExpr;
+    const talking = this.state.demoPlaying;
+    let mouthPath = 'M108 156 Q120 163 132 156';
+    let mouthFill = 'none';
+    let leftBrowPath = 'M86 112 Q99 107 111 112';
+    let rightBrowPath = 'M129 112 Q141 107 154 112';
+    let eyeRy = '7.5';
+    let blushOpacity = '0.22';
+    let tilt = '0deg';
+
+    if (talking) {
+      mouthPath = 'M107 152 Q120 172 133 152 Q120 156 107 152 Z';
+      mouthFill = '#7c3430';
+    } else if (expr === 'smile') {
+      mouthPath = 'M104 152 Q120 168 136 152';
+      eyeRy = '5.2';
+      blushOpacity = '0.35';
+    } else if (expr === 'surprised') {
+      mouthPath = 'M113 154 A7 9 0 1 0 127 154 A7 9 0 1 0 113 154 Z';
+      mouthFill = '#7c3430';
+      leftBrowPath = 'M86 104 Q99 98 111 105';
+      rightBrowPath = 'M129 105 Q141 98 154 104';
+      eyeRy = '9.2';
+    } else if (expr === 'shy') {
+      mouthPath = 'M112 158 Q120 162 128 158';
+      blushOpacity = '0.68';
+      tilt = '-3deg';
+    } else if (expr === 'angry') {
+      mouthPath = 'M108 161 Q120 154 132 161';
+      leftBrowPath = 'M86 108 L111 116';
+      rightBrowPath = 'M154 108 L129 116';
+    } else if (expr === 'sad') {
+      mouthPath = 'M109 162 Q120 155 131 162';
+      leftBrowPath = 'M86 116 Q99 108 111 110';
+      rightBrowPath = 'M129 110 Q141 108 154 116';
+    } else if (expr === 'nod') {
+      mouthPath = 'M105 153 Q120 166 135 153';
+      tilt = '4deg';
+    }
+
+    const scaleX = this.state.flipX ? '-1' : '1';
+    const puppetTransform = 'scaleX(' + scaleX + ') rotate(' + tilt + ')';
+
+    const stageClass = this.state.backdrop === 'checker' ? 'vh-stage-checker' : '';
+    const stageBg = this.state.backdrop === 'chroma' ? '#0f7a3e' : (this.state.backdrop === 'checker' ? '#161d1b' : palette.cinemaPane);
+
+    const isLiveViseme = talking || expr !== 'neutral';
+    const exprLabelMap = {
+      neutral: 'EXPR: NEUTRAL',
+      smile: 'EXPR: SMILE',
+      surprised: 'EXPR: SURPRISED',
+      shy: 'EXPR: SHY + BLUSH',
+      angry: 'EXPR: ANGRY',
+      sad: 'EXPR: SAD',
+      nod: 'EXPR: WARM NOD'
+    };
+
+    const showToast = (msg) => {
+      this.setState({ noticeText: msg });
+    };
+
+    return {
+      ...palette,
+      accent,
+      query: this.state.query,
+      visibleCountLabel: filtered.length + ' hosts',
+      filterOptions,
+      visibleHosts,
+      activeHost,
+      backdropOptions,
+      exprButtons,
+      manageOpen: this.state.manageOpen,
+      flipX: this.state.flipX,
+      flipBg: this.state.flipX ? '#15352d' : 'rgba(7, 13, 11, 0.82)',
+      flipBorder: this.state.flipX ? '#22b595' : 'rgba(124, 230, 202, 0.22)',
+      flipColor: this.state.flipX ? '#7ce6ca' : '#d4ebe2',
+      stageClass,
+      stageBg,
+      puppetTransform,
+      mouthPath,
+      mouthFill,
+      leftBrowPath,
+      rightBrowPath,
+      eyeRy,
+      blushOpacity,
+      exprStatusTag: talking ? 'VISEME: AA / OH · 30 HZ' : exprLabelMap[expr],
+      stageTelemetry: talking
+        ? 'Demo speech · Real-time 30 Hz lip-sync & micro-head sway'
+        : 'Idle · Natural blink & subtle breathing cycle',
+      liveDotBg: isLiveViseme ? '#22b595' : '#64748b',
+      liveDotShadow: isLiveViseme ? '0 0 0 3px rgba(34, 181, 149, 0.28)' : 'none',
+      eqClass: talking ? 'vh-eq-active' : '',
+      demoPlaying: talking,
+      demoBtnLabel: talking ? 'Stop Demo Speech' : 'Try Demo Speech',
+      demoBtnBg: talking ? palette.softBg : palette.panelBg,
+      demoBtnBorder: talking ? accent : palette.borderColor,
+      demoBtnColor: talking ? palette.inkColor : palette.textColor,
+      compactStatus: this.state.compactStatus,
+      hasNotice: Boolean(this.state.noticeText),
+      noticeText: this.state.noticeText,
+      onSearch: (e) => this.setState({ query: e.target.value }),
+      toggleFlip: () => this.setState({ flipX: !this.state.flipX }),
+      toggleDemoSpeech: () => this.setState({ demoPlaying: !this.state.demoPlaying }),
+      toggleManage: () => this.setState({ manageOpen: !this.state.manageOpen }),
+      refreshCompact: () => this.setState({ compactStatus: 'Compact textures · Verified 6/6 presets (0 missing, 0 errors)' }),
+      triggerImport: () => showToast('Import .bcpuppet file picker ready (max 48 MB archive)'),
+      triggerUpgrade: () => showToast('Rebuilt motion rig from saved layers — zero generation credits used'),
+      triggerRename: () => showToast('Rename dialog opened for ' + activeRaw.name),
+      triggerCleanup: () => showToast('Raw source edits queued for cleanup'),
+      triggerDelete: () => showToast('Confirm delete requested for ' + activeRaw.name)
+    };
+  }
+}
+</script>
+</body>
+</html>
