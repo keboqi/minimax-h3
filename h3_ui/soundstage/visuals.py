@@ -828,6 +828,8 @@ class VideoExport:
     engines: list
     settings: dict = field(default_factory=dict)
     preview: Callable | None = None  # Draws style previews: (engine, presets JSON, *Image tab values).
+    h3_settings: Callable[[str], dict[str, Any]] | None = None  # Live MiniMax H3 tab settings per owner.
+    h3_writer: Callable[[str], dict[str, Any]] | None = None  # Live MiniMax H3 prompt-writer settings per owner.
 
     def values(self, owner):
         captured = self.settings.get(owner) or {}

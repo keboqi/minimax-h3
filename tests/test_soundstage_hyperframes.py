@@ -432,6 +432,163 @@ class HyperframeRouteTests(unittest.TestCase):
         self.assertEqual(row1["video"]["origin"], "project")
         self.assertTrue(row1["video_url"])
 
+    def test_slot_video_generation_uses_minimax_h3_current_settings_and_target_resolution(self):
+        from unittest.mock import patch
+        import time
+        from h3_app.generation.results import GenerationUpdate
+        from h3_ui.soundstage.hyperframe_routes import _h3_slot_request, _slot_target_resolution
+
+        # Verify target resolution calculation across presets & orientations.
+        self.assertEqual(_slot_target_resolution({"export_resolution": "1080p", "orientation": "landscape"}, {"w": 100, "h": 100}), (1920, 1088))
+        self.assertEqual(_slot_target_resolution({"export_resolution": "720p", "orientation": "landscape"}, {"w": 100, "h": 100}), (1280, 704))
+        self.assertEqual(_slot_target_resolution({"export_resolution": "1080p", "orientation": "landscape"}, {"w": 46, "h": 84}), (896, 896))
+        self.assertEqual(_slot_target_resolution({"export_resolution": "1080p", "orientation": "portrait"}, {"w": 100, "h": 100}), (1088, 1920))
+
+        # Wire live MiniMax H3 settings and a fake GPU generation service.
+        self.export.h3_settings = lambda _owner: {
+            "model_profile": "Singularity",
+            "steps": 6,
+            "generation_mode": "Turbo",
+            "turbo_variant": "LightX2V Turbo Fusion v1.0 / 4-step Full",
+            "postprocess": "None",
+            "first_image": "/stale/img.png",
+        }
+        req = _h3_slot_request("owner", self.export, prompt="Storm over cliffs", duration=4.5, width=896, height=896)
+        self.assertEqual(req.media.mode, "Text to video")
+        self.assertEqual(req.media.prompt, "Storm over cliffs")
+        self.assertIsNone(req.media.first_image)
+        self.assertEqual(req.sampling.model_profile, "Singularity")
+        self.assertEqual(req.sampling.steps, 6)
+        self.assertEqual(req.output.width, 896)
+        self.assertEqual(req.output.height, 896)
+        self.assertEqual(req.output.duration, 4.5)
+        self.assertEqual(req.output.result_format, "Video")
+
+        # End-to-end route test with GPU enabled + mocked h3_generation.generate.
+        self.export.deps.generation_services = lambda: SimpleNamespace()
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        handlers = SoundstageHandlers(
+            SoundstageServices(
+                runtime_config=lambda: self.runtime,
+                stage_file=lambda *args: "",
+                generation_services=lambda: SimpleNamespace(),
+                free_gpu=lambda: None,
+            )
+        )
+        install_soundstage_page(
+            app,
+            SoundstageActions.of(handlers, interrupt=lambda *args, **kwargs: ""),
+            store=self.store,
+            output_dir=self.root / "outputs",
+            takes_dir=lambda: self.root / "takes",
+            runtime_config=lambda: self.runtime,
+            video_export=self.export,
+            gpu=True,
+        )
+        gpu_client = TestClient(app)
+        gpu_client.get(f"{API}/boot")
+        self.store.mark_soundstage_generated("Doc Episode", str(self.mix))
+        self.store.save_soundstage_project("Doc Episode", {
+            "text": "Mara: The harbor signal crossed the ridge.",
+            "shown_slots": 1,
+            "video_limit": 2,
+            "video_style": "Warm gouache storybook illustration with soft brushwork",
+            "video_export_resolution": "1080p",
+            "video_orientation": "landscape",
+        })
+        self.assertEqual(
+            gpu_client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(LEGACY_PLAN)}).status_code,
+            200,
+        )
+        # Shot 1: enabled with match_style=False; Shot 2: enabled with match_style=True (default).
+        self.assertEqual(
+            gpu_client.patch(
+                f"{API}/project/video/shot",
+                params=NAME,
+                json={
+                    "index": 0,
+                    "video": {
+                        "enabled": True,
+                        "state": "planned",
+                        "description": "Archival monochrome oscilloscope screen",
+                        "match_style": False,
+                        "rect": {"preset": "pip", "x": 66, "y": 60, "w": 30, "h": 34},
+                        "window": {"start": 0.0, "end": 3.0},
+                    },
+                },
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            gpu_client.patch(
+                f"{API}/project/video/shot",
+                params=NAME,
+                json={
+                    "index": 1,
+                    "mode": "motion",
+                    "video": {
+                        "enabled": True,
+                        "state": "planned",
+                        "description": "Harbor radar sweep at night",
+                        "match_style": True,
+                        "rect": {"preset": "split", "x": 50, "y": 8, "w": 46, "h": 84},
+                        "window": {"start": 0.5, "end": 3.5},
+                    },
+                },
+            ).status_code,
+            200,
+        )
+
+        captured_reqs = []
+        enhanced_inputs = []
+        fake_mp4 = self.output_dir / "generated_h3_clip.mp4"
+        fake_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x22" * 64)
+
+        def fake_generate(h3_req, _services, _runtime):
+            captured_reqs.append(h3_req)
+            yield GenerationUpdate(str(fake_mp4), "Done.")
+
+        def fake_enhance(**kwargs):
+            enhanced_inputs.append(kwargs["prompt"])
+            return f"ENHANCED: {kwargs['prompt']}", "Enhanced."
+
+        # 1) Generate missing with enhance_prompt=False: check match_style=False vs match_style=True.
+        with patch("h3_app.generation.h3.generate", side_effect=fake_generate):
+            gen_res = gpu_client.post(f"{API}/project/video/slot-video/generate", params=NAME, json={"which": "missing", "enhance_prompt": False})
+            self.assertEqual(gen_res.status_code, 200, gen_res.text)
+            for _ in range(60):
+                proj = gpu_client.get(f"{API}/project", params=NAME).json()
+                rows = proj["video"]["plan"]["rows"]
+                if all(r["video"]["state"] == "ready" for r in rows):
+                    break
+                time.sleep(0.05)
+
+        self.assertEqual(len(captured_reqs), 2)
+        self.assertEqual(captured_reqs[0].sampling.model_profile, "Singularity")
+        self.assertEqual(captured_reqs[0].sampling.steps, 6)
+        self.assertNotIn("gouache", captured_reqs[0].media.prompt.lower())
+        self.assertIn("gouache", captured_reqs[1].media.prompt.lower())
+        self.assertEqual((captured_reqs[1].output.width, captured_reqs[1].output.height), (896, 896))
+        self.assertEqual(captured_reqs[1].output.duration, 3.0)
+
+        # 2) Generate ALL again with enhance_prompt=True: regenerates both already-ready slots via enhance_h3_prompt!
+        captured_reqs.clear()
+        with patch("h3_app.generation.h3.generate", side_effect=fake_generate), \
+                patch("h3_app.prompt_writers.h3.enhance_h3_prompt", side_effect=fake_enhance):
+            gen_all = gpu_client.post(f"{API}/project/video/slot-video/generate", params=NAME, json={"which": "all", "enhance_prompt": True})
+            self.assertEqual(gen_all.status_code, 200, gen_all.text)
+            for _ in range(60):
+                if len(captured_reqs) == 2:
+                    break
+                time.sleep(0.05)
+
+        self.assertEqual(len(enhanced_inputs), 2)
+        self.assertEqual(len(captured_reqs), 2)
+        self.assertTrue(captured_reqs[0].media.prompt.startswith("ENHANCED: "))
+        self.assertNotIn("gouache", enhanced_inputs[0].lower())
+        self.assertIn("gouache", enhanced_inputs[1].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

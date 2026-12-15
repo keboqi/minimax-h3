@@ -26,6 +26,15 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
   const isVideoReady = (row) => Boolean(row?.video?.enabled && row.video.state === "ready" && row.video_url);
   const isVideoPlanned = (row) => Boolean(row?.video?.enabled && !isVideoReady(row));
   const plannedVideoCount = (rows) => rows.filter(isVideoPlanned).length;
+  const enabledVideoCount = (rows) => rows.filter((row) => Boolean(row?.video?.enabled)).length;
+
+  function generateVideos(which = "missing") {
+    return effectCall("/project/video/slot-video/generate", {
+      which,
+      enhance_prompt: Boolean(state.project.video?.enhance_video_prompt),
+      ...(typeof writerService === "function" ? writerService() : {}),
+    });
+  }
 
   const motionStudio = createMotionStudio({
     state,
@@ -37,6 +46,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     clock,
     editShot,
     videoCall: effectCall,
+    saveVideo,
     writerService,
     toast,
     onUpdated: () => {
@@ -829,6 +839,16 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
                 placeholder: "What should this video clip show?",
                 onchange: (e) => editShot({index: row.index, video: {description: e.target.value}}),
               })),
+            h("div", {class: "field"},
+              h("label", {class: "check"},
+                h("input", {
+                  type: "checkbox",
+                  checked: v.match_style !== false,
+                  disabled: busy,
+                  onchange: (e) => editShot({index: row.index, video: {match_style: e.target.checked}}),
+                }),
+                `Match project image style (${state.project.video?.preset || "current"})`),
+              h("span", {class: "muted small"}, "Turn off for archival, telemetry, or contrasting live-action clips.")),
             h("div", {class: "shot-slot-placement"},
               h("div", {class: "mini-stage-box", title: `x:${Math.round(rect.x)}% y:${Math.round(rect.y)}% w:${Math.round(rect.w)}% h:${Math.round(rect.h)}%`},
                 h("div", {
@@ -1246,6 +1266,21 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
             }, pol.label))),
             "Unfilled video placeholders always hide cleanly in runtime playback and video export.",
           ) : null,
+          h("div", {class: "field"},
+            h("span", {class: "label"}, "Video clip generation"),
+            h("label", {class: "check"},
+              h("input", {
+                type: "checkbox",
+                "data-enhance-video-prompt": "true",
+                checked: Boolean(video.enhance_video_prompt),
+                disabled: busy,
+                onchange: (event) => {
+                  state.project.video.enhance_video_prompt = event.target.checked;
+                  saveVideo({video_enhance_prompt: event.target.checked});
+                },
+              }),
+              "Enhance video prompts before generating"),
+            h("span", {class: "muted small"}, "Uses MiniMax H3's current settings at each slot's target resolution. Optional prompt enhancement expands each slot brief with the MiniMax H3 prompt writer first.")),
           boot.hyperframe_templates?.length ? h("details", {class: "more"},
             h("summary", {}, `HyperFrame templates (${boot.hyperframe_templates.length})`),
             h("div", {class: "hf-template-grid"},
@@ -1332,8 +1367,18 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
         "aria-haspopup": "dialog", "aria-controls": "effect-pass-dialog",
         onclick: () => effectPass.open()}, "Enhance visual effects") : null,
       looks ? h("span", {class: "muted small"}, "Drawn once as references; shots that mention one match it.")
-        : rows.length ? h("button", {type: "button", class: "btn btn-small", disabled: videoRunning() || !canDraw() || (!state.project.result && !isApiEngine(video.engine)),
-                                     title: "Draw every shot from scratch, with new portraits", onclick: () => drawImages("all")}, "Draw every shot again") : null), body);
+        : [
+            enabledVideoCount(rows) ? h("button", {
+              type: "button", class: "btn btn-small",
+              disabled: videoRunning() || !state.boot?.gpu,
+              title: state.boot?.gpu
+                ? "Generate every enabled shot video slot from scratch with MiniMax H3"
+                : "Video generation needs Studio GPU",
+              onclick: () => generateVideos("all"),
+            }, "Generate every video again") : null,
+            rows.length ? h("button", {type: "button", class: "btn btn-small", disabled: videoRunning() || !canDraw() || (!state.project.result && !isApiEngine(video.engine)),
+                                         title: "Draw every shot from scratch, with new portraits", onclick: () => drawImages("all")}, "Draw every shot again") : null,
+          ]), body);
     renderInspector(rows);
     renderSettings({patch});
   }
@@ -1361,11 +1406,11 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     if (autoVidButton) {
       autoVidButton.hidden = !rows.length || !plannedVids;
       autoVidButton.disabled = busy || !state.boot?.gpu;
-      autoVidButton.textContent = `Auto-generate videos (${plannedVids})`;
+      autoVidButton.textContent = `Generate ${plural(plannedVids, "video")}`;
       autoVidButton.title = state.boot?.gpu
-        ? `Generate all ${plannedVids} planned video placeholder${plannedVids === 1 ? "" : "s"} (optional — unfilled slots hide cleanly at runtime & export)`
+        ? `Generate ${plural(plannedVids, "missing video slot")} with MiniMax H3's current settings at each slot's target resolution`
         : NO_GPU;
-      autoVidButton.onclick = () => effectCall("/project/video/slot-video/generate", {all_planned: true});
+      autoVidButton.onclick = () => generateVideos("missing");
     }
     drawButton.hidden = !rows.length || !needs || (!state.project.result && !isApiEngine(video.engine));
     drawButton.disabled = busy || !canDraw();

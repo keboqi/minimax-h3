@@ -76,7 +76,8 @@ VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_normal_mod
                 "video_avatar_size": int, "video_dialogue_opacity": int,
                 "video_effects": bool,
                 "video_effects_override_reduced_motion": bool, "video_export_resolution": str,
-                "video_story_profile": str, "video_planned_policy": str}
+                "video_story_profile": str, "video_planned_policy": str,
+                "video_enhance_prompt": bool}
 _FULL_VIDEO_PATCH_FIELDS = frozenset({"video_engine", "video_depth_model", "video_normal_model", "video_limit"})
 _PLAN_STATUS_PATCH_FIELDS = frozenset({"video_style", "video_orientation"})
 LIMITS = (1, 64)
@@ -148,7 +149,8 @@ def video_settings(data: dict, engines: list) -> dict:
             "avatar_size": int(100 if avatar_size is None else avatar_size),
             "dialogue_opacity": int(88 if dialogue_opacity is None else dialogue_opacity),
             "story_profile": normalize_story_profile(data.get("video_story_profile")),
-            "planned_video_policy": normalize_planned_video_policy(data.get("video_planned_policy"))}
+            "planned_video_policy": normalize_planned_video_policy(data.get("video_planned_policy")),
+            "enhance_video_prompt": data.get("video_enhance_prompt") is True}
 
 
 _WARM_SOURCE_PRIORITY = {"fire": 0, "candle": 1, "lamp": 2}

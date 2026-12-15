@@ -12,6 +12,7 @@ export function createMotionStudio({
   clock,
   editShot,
   videoCall,
+  saveVideo,
   writerService,
   toast,
   onUpdated,
@@ -196,7 +197,13 @@ export function createMotionStudio({
   }
 
   async function generateShotVideo(index) {
-    await videoCall("/project/video/slot-video/generate", {index});
+    const enhance = Boolean(state.project?.video?.enhance_video_prompt);
+    const writer = typeof writerService === "function" ? writerService() : {};
+    await videoCall("/project/video/slot-video/generate", {
+      index,
+      enhance_prompt: enhance,
+      ...writer,
+    });
     onUpdated?.();
   }
 
@@ -278,6 +285,25 @@ export function createMotionStudio({
                   placeholder: "Describe what the optional video clip should show…",
                   onchange: (e) => saveVideoSlotPatch({description: e.target.value}),
                 })),
+              h("div", {class: "ms-field"},
+                h("label", {class: "check"},
+                  h("input", {
+                    type: "checkbox",
+                    checked: v.match_style !== false,
+                    onchange: (e) => saveVideoSlotPatch({match_style: e.target.checked}),
+                  }),
+                  `Match project image style (${state.project?.video?.preset || "current"})`),
+                h("span", {class: "muted small"}, "Uncheck for archival, screen, or contrasting footage that should ignore the project's illustration style."),
+                h("label", {class: "check"},
+                  h("input", {
+                    type: "checkbox",
+                    checked: Boolean(state.project?.video?.enhance_video_prompt),
+                    onchange: (e) => {
+                      if (state.project?.video) state.project.video.enhance_video_prompt = e.target.checked;
+                      saveVideo?.({video_enhance_prompt: e.target.checked});
+                    },
+                  }),
+                  "Enhance prompt before generating (MiniMax H3 writer)")),
               h("div", {class: "ms-field"},
                 h("span", {class: "small muted"}, "Screen placement & size"),
                 h("div", {class: "ms-preset-row"},

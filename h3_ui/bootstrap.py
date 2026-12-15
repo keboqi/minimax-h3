@@ -355,6 +355,8 @@ def build_ui(
             catalog, services, library=remake_library, followers=followers,
         )
         h3_saved = H3PageState(h3_page_services)
+        video_export.h3_settings = lambda owner: h3_saved.request_values(h3_saved.load(owner))
+        video_export.h3_writer = lambda owner: h3_saved.load(owner).get("writer") or {}
         from .motion_guides_api import install_motion_guides_api
         demo.h3_routes = (
             *demo.h3_routes,

@@ -147,6 +147,173 @@ def _find_shot_in_plan(plan: dict, shot_id: str | None = None, index: int | None
     raise H3Error("That shot is not in the current shot plan. Reload the page and try again.")
 
 
+def _slot_target_resolution(settings: dict[str, Any], rect: dict[str, Any] | None) -> tuple[int, int]:
+    """Compute a 32px-aligned MiniMax H3 target resolution matching the shot's video slot and canvas."""
+    from h3_app.policy import validate_resolution
+    from h3_app.soundstage.visuals import video_size_for
+
+    canvas_w, canvas_h = video_size_for(settings.get("orientation"), settings.get("export_resolution"))
+    r = rect if isinstance(rect, dict) else {}
+    w_pct = max(5.0, min(100.0, float(r.get("w") or 100.0)))
+    h_pct = max(5.0, min(100.0, float(r.get("h") or 100.0)))
+    raw_w = canvas_w * (w_pct / 100.0)
+    raw_h = canvas_h * (h_pct / 100.0)
+    min_short = min(768.0, float(min(canvas_w, canvas_h)))
+    short_side = min(raw_w, raw_h)
+    if short_side < min_short:
+        scale = min_short / max(1.0, short_side)
+        raw_w *= scale
+        raw_h *= scale
+    max_pixels = float(canvas_w * canvas_h)
+    if raw_w * raw_h > max_pixels:
+        scale = (max_pixels / (raw_w * raw_h)) ** 0.5
+        raw_w *= scale
+        raw_h *= scale
+    return validate_resolution(raw_w, raw_h)
+
+
+def _h3_slot_request(
+    owner: str,
+    export,
+    *,
+    prompt: str,
+    duration: float,
+    width: int,
+    height: int,
+):
+    """Build an H3Request from the owner's current MiniMax H3 settings, overriding only target size/duration/prompt."""
+    from h3_app.generation.requests import H3Request
+    from h3_app.settings import H3_MIN_DURATION_SECONDS, H3_SINGLE_WINDOW_MAX_SECONDS
+    from h3_app.storyboard import request_defaults as storyboard_defaults
+
+    deps_defaults = getattr(export.deps, "h3_defaults", None)
+    values = dict(deps_defaults() if callable(deps_defaults) else storyboard_defaults())
+    if not values:
+        values = dict(storyboard_defaults())
+    live_h3 = getattr(export, "h3_settings", None)
+    if callable(live_h3):
+        try:
+            current = live_h3(owner)
+            if isinstance(current, dict):
+                values.update(current)
+        except Exception:
+            pass
+    elif isinstance(getattr(export, "settings", None), dict):
+        captured = export.settings.get(owner) or {}
+        for key, val in captured.items():
+            if isinstance(key, str) and key.startswith("h3__"):
+                values[key.removeprefix("h3__")] = val
+    clip_dur = round(
+        max(float(H3_MIN_DURATION_SECONDS), min(float(H3_SINGLE_WINDOW_MAX_SECONDS), float(duration))),
+        2,
+    )
+    values.update(
+        mode="Text to video",
+        prompt=prompt,
+        first_image=None,
+        last_image=None,
+        duration=clip_dur,
+        width=int(width),
+        height=int(height),
+        seed=-1,
+        result_format="Video",
+        **{f"ref_image_{i}": None for i in range(1, 10)},
+        **{f"ref_video_{i}": None for i in range(1, 4)},
+        **{f"ref_audio_{i}": None for i in range(1, 4)},
+        **{f"fl2va_audio_{i}": None for i in range(1, 4)},
+    )
+    return H3Request.from_values(values)
+
+
+def _compose_slot_video_prompt(
+    v_slot: dict[str, Any],
+    row: dict[str, Any],
+    settings: dict[str, Any],
+    target_idx: int,
+    *,
+    enhance_prompt: bool,
+    owner: str,
+    export,
+    body: dict[str, Any],
+    runtime,
+    duration: float,
+    width: int,
+    height: int,
+) -> str:
+    """Build a shot video prompt, optionally folding in project image style and enhancing via H3's prompt writer."""
+    base = str(v_slot.get("description") or row.get("beat") or row.get("prompt") or "").strip()
+    if not base:
+        base = f"B-roll clip for shot {target_idx + 1}"
+    match_style = True if v_slot.get("match_style") is None else bool(v_slot.get("match_style"))
+    style_text = str(settings.get("style") or "").strip() if match_style else ""
+    if style_text and style_text.casefold() not in base.casefold():
+        if enhance_prompt:
+            prompt = f"{base}\n\nVisual style (match the project's illustrated frames): {style_text}"
+        else:
+            sep = "" if base.endswith((".", "!", "?")) else "."
+            prompt = f"{base}{sep} Visual style: {style_text}"
+    else:
+        prompt = base
+
+    if not enhance_prompt:
+        return prompt
+
+    from h3_app.prompt_writers.h3 import enhance_h3_prompt
+    from h3_ui.h3.page import writer_defaults
+
+    writer_cfg = dict(writer_defaults())
+    live_writer = getattr(export, "h3_writer", None)
+    if callable(live_writer):
+        try:
+            saved_writer = live_writer(owner)
+            if isinstance(saved_writer, dict):
+                writer_cfg.update({k: v for k, v in saved_writer.items() if v not in (None, "")})
+        except Exception:
+            pass
+    model, temp_key, backend, oai_key, oai_model, oai_base = writer_service(body)
+    if backend:
+        writer_cfg["prompt_writer_backend"] = backend
+    if model:
+        writer_cfg["gemini_prompt_model"] = model
+    if temp_key:
+        writer_cfg["gemini_api_key"] = temp_key
+    if oai_key:
+        writer_cfg["openai_api_key"] = oai_key
+    if oai_model:
+        writer_cfg["openai_model"] = oai_model
+    if oai_base:
+        writer_cfg["openai_base_url"] = oai_base
+
+    enhanced, status = enhance_h3_prompt(
+        prompt=prompt,
+        backend=writer_cfg["prompt_writer_backend"],
+        local_base_model=writer_cfg["local_prompt_base_model"],
+        local_max_new_tokens=int(writer_cfg["local_prompt_max_tokens"]),
+        local_temperature=float(writer_cfg["local_prompt_temperature"]),
+        local_top_p=float(writer_cfg["local_prompt_top_p"]),
+        local_greedy=bool(writer_cfg["local_prompt_greedy"]),
+        local_seed=int(writer_cfg["local_prompt_seed"]),
+        gemini_model=writer_cfg["gemini_prompt_model"],
+        gemini_api_key=writer_cfg["gemini_api_key"],
+        openai_api_key=writer_cfg["openai_api_key"],
+        mode="Text to video",
+        first_image=None,
+        last_image=None,
+        **{f"ref_image_{i}": None for i in range(1, 10)},
+        **{f"ref_video_{i}": None for i in range(1, 4)},
+        **{f"ref_audio_{i}": None for i in range(1, 4)},
+        duration=float(duration),
+        width=int(width),
+        height=int(height),
+        openai_model=writer_cfg["openai_model"],
+        openai_base_url=writer_cfg["openai_base_url"] or None,
+        runtime=runtime,
+    )
+    if str(status or "").lower().startswith("prompt enhancement failed") or not str(enhanced or "").strip():
+        raise H3Error(f"Shot {target_idx + 1} video prompt enhancement failed: {status or 'empty reply'}")
+    return str(enhanced).strip()
+
+
 def _shot_duration(saved: dict, mix_settings: dict, settings: dict, index: int) -> float:
     if mix_settings.get("untimed"):
         return 6.0
@@ -517,7 +684,10 @@ def install_hyperframe_routes(
             raise H3Error(
                 "No local video generator service is configured here. Select a clip from Media or Upload one."
             )
-        all_planned = bool(body.get("all_planned"))
+        which = str(body.get("which") or "").strip().lower()
+        all_planned = bool(body.get("all_planned")) or which == "missing"
+        all_enabled = bool(body.get("all_enabled")) or which == "all"
+        only = body.get("only")
         single_index = body.get("index")
         with runs.lock:
             check_available(owner, name)
@@ -526,24 +696,34 @@ def install_hyperframe_routes(
             if saved is None:
                 raise H3Error("Plan shots first.")
             rows = saved["plan"].get("shots") or []
-            if all_planned:
+            if all_enabled:
+                targets = [
+                    i for i, r in enumerate(rows)
+                    if isinstance(r.get("video"), dict) and r["video"].get("enabled")
+                ]
+                if not targets:
+                    raise H3Error("Enable at least one shot video slot before generating videos.")
+            elif all_planned:
                 targets = [i for i, r in enumerate(rows) if video_slot_is_planned(r.get("video"))]
                 if not targets:
                     raise H3Error("Every enabled video slot already has a clip attached.")
+            elif isinstance(only, list) and only:
+                targets = [_find_shot_in_plan(saved["plan"], index=int(item))[0] for item in only]
             else:
-                idx, row = _find_shot_in_plan(saved["plan"], index=single_index)
+                idx, _row = _find_shot_in_plan(saved["plan"], index=single_index)
                 targets = [idx]
+            enhance_prompt = (
+                bool(body["enhance_prompt"])
+                if "enhance_prompt" in body and body["enhance_prompt"] is not None
+                else bool(settings.get("enhance_video_prompt"))
+            )
             runtime = export.deps.runtime_config()
             folder = visuals.stills_dir(audio, runtime.output_dir)
             videos_dir = folder / "videos"
             videos_dir.mkdir(parents=True, exist_ok=True)
-            portrait = settings["orientation"] == "portrait"
-            width, height = (720, 1280) if portrait else (1280, 720)
 
             def work(run: PageRun):
-                from h3_app.generation.ltx import generate_ltx25
-                from h3_app.generation.requests import LtxRequest
-                from h3_models import DEFAULT_LTX25_MODEL
+                from h3_app.generation import h3 as h3_generation
 
                 done = 0
                 for pos, target_idx in enumerate(targets, 1):
@@ -558,39 +738,48 @@ def install_hyperframe_routes(
                     dur = _shot_duration(cur_saved, mix_settings, settings, target_idx)
                     v_slot = normalize_video_slot(row.get("video"), shot_duration=dur) or {}
                     win = v_slot.get("window") or {}
-                    clip_dur = max(2.0, min(10.0, float((win.get("end") or dur) - (win.get("start") or 0.0))))
-                    prompt = (v_slot.get("description") or row.get("beat") or row.get("prompt") or "").strip()
-                    if not prompt:
-                        prompt = f"Cinematic B-roll clip for shot {target_idx + 1}"
-                    run.status = f"Generating video {pos}/{len(targets)} · Shot {target_idx + 1}…"
-                    req = LtxRequest(
-                        mode="Text to video",
-                        model_choice=DEFAULT_LTX25_MODEL,
-                        prompt=prompt,
-                        negative_prompt="text, watermark, blurry, low quality, distorted",
-                        first_image=None,
+                    clip_dur = float((win.get("end") or dur) - (win.get("start") or 0.0))
+                    width, height = _slot_target_resolution(settings, v_slot.get("rect"))
+                    if enhance_prompt:
+                        run.status = f"Enhancing video prompt {pos}/{len(targets)} · Shot {target_idx + 1}…"
+                    prompt = _compose_slot_video_prompt(
+                        v_slot,
+                        row,
+                        settings,
+                        target_idx,
+                        enhance_prompt=enhance_prompt,
+                        owner=owner,
+                        export=export,
+                        body=body,
+                        runtime=runtime,
                         duration=clip_dur,
-                        fps=24.0,
                         width=width,
                         height=height,
-                        seed=-1,
-                        cfg=3.0,
-                        sampler_name="euler",
-                        image_strength=1.0,
-                        middle_image=None,
-                        middle_time=0.5,
-                        middle_strength=0.0,
-                        end_image=None,
-                        end_strength=0.0,
+                    )
+                    if run.stop_requested:
+                        return
+                    run.status = f"Generating video {pos}/{len(targets)} · Shot {target_idx + 1} ({width}×{height})…"
+                    req = _h3_slot_request(
+                        owner,
+                        export,
+                        prompt=prompt,
+                        duration=clip_dur,
+                        width=width,
+                        height=height,
                     )
                     output_path = None
-                    for update in generate_ltx25(req, services, runtime):
+                    for update in h3_generation.generate(req, services, runtime):
                         if run.stop_requested:
                             return
                         if update.status:
                             run.status = f"Video {pos}/{len(targets)} (Shot {target_idx + 1}) · {update.status.splitlines()[0]}"
-                        if update.result:
-                            output_path = Path(update.result)
+                        raw_out = getattr(update, "output", None)
+                        if isinstance(raw_out, list) and raw_out:
+                            raw_out = raw_out[0]
+                        elif isinstance(raw_out, dict):
+                            raw_out = raw_out.get("value") or raw_out.get("path")
+                        if raw_out:
+                            output_path = Path(str(raw_out))
                     if not output_path or not output_path.is_file():
                         raise H3Error(f"Video generation did not produce a clip for Shot {target_idx + 1}.")
                     safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", shot_id).strip("-") or f"shot-{target_idx + 1}"

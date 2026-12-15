@@ -314,6 +314,7 @@ def normalize_video_slot(raw: Any, *, shot_duration: float | None = None, defaul
     state = "ready" if media_file and str(raw.get("state") or "ready").strip().lower() != "planned" else "planned"
     if not media_file:
         state = "planned"
+    match_style = True if raw.get("match_style") is None else bool(raw.get("match_style"))
     return {
         "enabled": enabled,
         "state": state,
@@ -321,6 +322,7 @@ def normalize_video_slot(raw: Any, *, shot_duration: float | None = None, defaul
         "source": source,
         "media_file": media_file,
         "origin": origin,
+        "match_style": match_style,
         "rect": normalize_video_rect(raw.get("rect"), default_preset=default_preset),
         "window": normalize_video_window(raw.get("window"), shot_duration=shot_duration),
     }

@@ -231,6 +231,10 @@ test("video.js renders mode switcher, Video slots lane, and non-blocking Auto-ge
     assert.ok(inspectorText.includes("HyperFrame"));
     assert.ok(inspectorText.includes("Optional video slot"));
     assert.ok(inspectorText.includes("Planned placeholder"));
+    assert.ok(inspectorText.includes("Match project image style"));
+
+    const mainText = text($("illustrate-main"));
+    assert.ok(mainText.includes("Generate every video again"));
 
     const lanes = video.shotLanes((s, e) => ({left: `${s * 10}%`, width: `${(e - s) * 10}%`}));
     const videoLane = lanes.find((l) => text(l.name) === "Video slots");
@@ -241,7 +245,7 @@ test("video.js renders mode switcher, Video slots lane, and non-blocking Auto-ge
 
     const autoBtn = $("auto-generate-videos");
     assert.equal(autoBtn.hidden, false);
-    assert.equal(autoBtn.textContent, "Auto-generate videos (1)");
+    assert.equal(autoBtn.textContent, "Generate 1 video");
     assert.ok($("action-detail").textContent.includes("stay hidden"));
   } finally {
     if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
