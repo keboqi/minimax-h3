@@ -54,7 +54,7 @@ export function bindTablist($, tabIds) {
 }
 
 /** Create the Soundstage shell layout controller for column toggles, tabs, cast filter and overviews. */
-export function createLayout({$, shortMode, clock}) {
+export function createLayout({$, clock}) {
   let mixTablist = null;
 
   function bindScriptColumns() {
@@ -124,8 +124,6 @@ export function createLayout({$, shortMode, clock}) {
 
   function renderScriptOverview(project, estimate) {
     if (!project) return;
-    const mode = $("overview-mode");
-    if (mode) mode.textContent = shortMode(project.script.script_mode);
     const lines = $("overview-lines");
     if (lines) lines.textContent = String(project.lines || 0);
     const assets = $("overview-assets");

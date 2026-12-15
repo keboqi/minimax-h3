@@ -79,7 +79,6 @@ try {
         <button type="button" class="btn btn-small" id="mini-open" title="Jump to Mix &amp; review">Mix</button>
       </div>
       <span class="spacer"></span>
-      <div class="seg" role="group" aria-label="Script mode" id="mode"></div>
       <span id="gpu" class="gpu"></span>
       <div class="auto-status" id="auto-status" role="status" hidden>
         <span class="auto-dot" aria-hidden="true"></span>
@@ -101,7 +100,7 @@ try {
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
           </summary>
           <div class="menu-items auto-options">
-            <p class="small">Auto rewrites the script unless the writer already did, makes every missing voice and (in Advanced) every missing sound, then speaks.</p>
+            <p class="small">Auto rewrites the script unless the writer already did, makes every missing voice and sound, then speaks.</p>
             <label class="check"><input type="checkbox" id="auto-illustrate"> Generate illustrations after speech (reuse the saved shot plan)</label>
             <label class="check"><input type="checkbox" id="auto-save"> Save the voices it makes to the speaker group</label>
           </div>
@@ -141,7 +140,6 @@ try {
         <section class="card overview-card" id="script-overview" aria-label="Project overview">
           <div class="overview-head">
             <h2 class="rail-title">Overview</h2>
-            <span class="chip" id="overview-mode"></span>
           </div>
           <div class="overview-stats">
             <div class="overview-stat"><strong class="num" id="overview-duration">—</strong><span id="overview-duration-label">Est. time</span></div>
@@ -178,7 +176,6 @@ try {
             </button>
           </div>
         </div>
-        <div class="code-mode-warn small" id="code-sound-warn" role="note" hidden>Basic mode ignores &lt;sound&gt; tags. Switch to Advanced in the top bar to hear them.</div>
         <div class="script-scroll" id="script-scroll">
           <div class="editor" id="code-view">
             <div class="editor-body">
@@ -194,7 +191,7 @@ try {
           <button type="button" class="syntax-chip" data-insert="Speaker: " title="Insert speaker line prefix"><code class="tok-name" style="color: var(--tone-0)">Mia:</code> starts a line</button>
           <button type="button" class="syntax-chip" data-insert="[softly] " title="Insert delivery cue"><code class="tok-cue">[softly]</code> delivery cue</button>
           <button type="button" class="syntax-chip" data-insert="<#0.6#> " title="Insert timed pause"><code class="tok-tag">&lt;#0.6#&gt;</code> pause</button>
-          <button type="button" class="syntax-chip" data-insert='<sound name="ambience" loop="true">Soft room tone</sound>' title="Insert Advanced sound tag"><code class="tok-sound">&lt;sound&gt;</code> Advanced only</button>
+          <button type="button" class="syntax-chip" data-insert='<sound name="ambience" loop="true">Soft room tone</sound>' title="Insert sound tag"><code class="tok-sound">&lt;sound&gt;</code> sound</button>
           <span class="spacer"></span>
           <span id="code-hint">Or paste any text and let the writer script it.</span>
           <span id="visual-hint" hidden>Click to find on the timeline; double-click a line or sound to open it on the mix timeline; use the pencil to edit in Code.</span>
@@ -209,7 +206,7 @@ try {
             </span>
             <div>
               <h2>Rewrite with the writer</h2>
-              <p class="muted small">Turns any text into a Drama 3 script: names the speakers, adds cues and, in Advanced, stages sounds and music. It fills the cast for you.</p>
+              <p class="muted small">Turns any text into a Drama 3 script: names the speakers, adds cues, and stages sounds and music. It fills the cast for you.</p>
             </div>
           </div>
           <div class="tabs" role="tablist" aria-label="Writer">

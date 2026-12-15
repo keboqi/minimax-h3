@@ -113,7 +113,7 @@ export function createJump({state, $, show, pick, seek, toast, showTimeline, vis
   }
 
   function clearTimelinePick() {
-    for (const clip of document.querySelectorAll("#lanes .clip.picked")) clip.classList.remove("picked");
+    for (const clip of document.querySelectorAll("#lanes .clip.picked, #lanes .shot-clip.picked")) clip.classList.remove("picked");
   }
 
   function focusTimelineClip(selector) {

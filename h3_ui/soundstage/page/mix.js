@@ -3,7 +3,6 @@ import {mixAudioUrl} from "./mix_audio.js";
 import {stageLayers} from "./stage.js";
 import {effectsEnabled} from "./effects.js";
 import {bindFullscreen} from "./fullscreen.js";
-import {readPref, writePref} from "./layout.js";
 
 // Mix view and local controls for Soundstage.
 const takesByResult = new WeakMap();
@@ -32,33 +31,65 @@ export function lineTakes(result) {
   return matches;
 }
 
-export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, setMediaMode, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, selectMixTab = null, stageInteraction = null}) {
+export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, selectMixTab = null, stageInteraction = null}) {
   const box = $("player");
-  const COMPACT_KEY = "h3-soundstage-player-compact";
   const RATES = [1, 1.25, 1.5, 0.85];
-  let compactPlayer = readPref(COMPACT_KEY) === "true";
-  let compactButton = null;
+  const stageViews = {mix: "timeline", illustrate: "timeline"};
+  const currentStageScreen = () => (state.screen === "illustrate" ? "illustrate" : "mix");
+  let viewSwitch = null;
   let timelineZoom = 1;
   let playbackRate = 1;
   let pickedSound = null;
-  const syncCompact = (enabled = Boolean(state.project?.result)) => {
-    box.classList.toggle("is-compact", enabled && compactPlayer && document.fullscreenElement !== box);
-    if (compactButton) {
-      compactButton.textContent = compactPlayer ? "Expand timeline" : "Compact timeline";
-      compactButton.setAttribute("aria-expanded", String(!compactPlayer));
+  const syncStageView = (enabled = Boolean(state.project?.result)) => {
+    const screen = currentStageScreen();
+    const detail = enabled && stageViews[screen] === "detail";
+    const timelineOnly = enabled && !detail;
+    const fullscreenActive = document.fullscreenElement === box;
+    box.classList.toggle("is-compact", detail && !fullscreenActive);
+    for (const name of ["mix", "illustrate"]) {
+      const screenEl = $(`screen-${name}`);
+      if (!screenEl) continue;
+      const activeTimeline = name === screen && timelineOnly;
+      screenEl.classList?.toggle?.("is-timeline-view", activeTimeline);
+      const cols = screenEl.querySelector?.(`.${name}-columns`);
+      if (cols) cols.hidden = activeTimeline;
+    }
+    if (viewSwitch) {
+      for (const button of viewSwitch.querySelectorAll?.("button[data-stage-view]") || []) {
+        const pressed = (button.dataset?.stageView === "detail") === detail;
+        button.setAttribute("aria-pressed", String(pressed));
+      }
     }
   };
-  const showTimeline = () => {
-    if (!compactPlayer) return;
-    compactPlayer = false;
-    writePref(COMPACT_KEY, false);
-    syncCompact(Boolean(state.project?.result));
+  const setStageView = (view, {screen = currentStageScreen()} = {}) => {
+    const next = view === "detail" ? "detail" : "timeline";
+    const changed = stageViews[screen] !== next;
+    stageViews[screen] = next;
+    syncStageView(Boolean(state.project?.result));
+    if (changed && next === "timeline" && typeof requestAnimationFrame === "function") requestAnimationFrame(sync);
+  };
+  const showTimeline = (screen = currentStageScreen()) => setStageView("timeline", {screen});
+  const showDetail = (screen = currentStageScreen()) => setStageView("detail", {screen});
+  const resetStageViews = () => {
+    stageViews.mix = "timeline";
+    stageViews.illustrate = "timeline";
+  };
+  const focusTimelineClip = (selector) => {
+    showTimeline();
+    for (const clip of document.querySelectorAll?.("#lanes .clip.picked, #lanes .shot-clip.picked") || []) {
+      clip.classList.remove("picked");
+    }
+    const clip = $("lanes")?.querySelector?.(selector);
+    if (!clip) return;
+    clip.classList.add("picked");
+    clip.focus?.({preventScroll: true});
+    clip.scrollIntoView?.({block: "nearest", inline: "center", behavior: "smooth"});
   };
   const fullscreenButton = h("button", {type: "button", class: "btn btn-small", id: "player-fullscreen", hidden: true}, "Fullscreen");
   const fullscreen = bindFullscreen(box, fullscreenButton, toast);
   // Repaint the effects canvas at the new size even while playback is paused.
   box.addEventListener("fullscreenchange", () => {
-    syncCompact();
+    syncStageView();
     requestAnimationFrame(sync);
   });
 
@@ -359,26 +390,39 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
   function renderPlayer() {
     const result = state.project.result;
     const source = result ? visualSource() : null;
-    const showingVideo = source && state.mediaMode === "video";
+    const showingVideo = Boolean(source);
     if (!showingVideo || box.parentElement.hidden) fullscreen?.exit();
     if (!result) {
-      compactButton = null;
-      syncCompact(false);
+      viewSwitch = null;
+      syncStageView(false);
       box.replaceChildren(h("div", {class: "not-spoken"},
         h("strong", {}, "Not spoken yet"),
         h("p", {class: "muted"}, "Speak renders the project as last saved in the Soundstage tab. "
           + "Its timeline, lines and takes appear here.")));
       return;
     }
-    compactButton = h("button", {
-      type: "button", class: "btn btn-small", id: "player-compact-toggle",
-      onclick: () => {
-        compactPlayer = !compactPlayer;
-        writePref(COMPACT_KEY, compactPlayer);
-        syncCompact(true);
-      },
-    });
-    syncCompact(true);
+    const screen = currentStageScreen();
+    const detail = stageViews[screen] === "detail";
+    const detailLabel = screen === "illustrate" ? "Shots" : "Lines";
+    viewSwitch = h("div", {
+      class: "seg player-view-switch",
+      id: "player-view-switch",
+      role: "group",
+      "aria-label": screen === "illustrate" ? "Illustrate view" : "Mix view",
+    },
+      h("button", {
+        type: "button",
+        "data-stage-view": "timeline",
+        "aria-pressed": String(!detail),
+        onclick: () => setStageView("timeline"),
+      }, "Timeline"),
+      h("button", {
+        type: "button",
+        "data-stage-view": "detail",
+        "aria-pressed": String(detail),
+        onclick: () => setStageView("detail"),
+      }, detailLabel));
+    syncStageView(true);
     const playButton = h("button", {type: "button", class: "play", id: "play", "aria-label": "Play",
                                     onclick: () => playback.toggle()}, svg(ICONS.play, 18, true));
     const rateButton = h("button", {
@@ -401,14 +445,11 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         h("span", {class: "muted small", id: "playback-status", role: "status", hidden: true})),
       h("span", {class: "spacer"}),
       rateButton,
-      source ? h("div", {class: "seg", role: "group", "aria-label": "Show"},
-        ["audio", "video"].map((mode) => h("button", {type: "button", "aria-pressed": String(state.mediaMode === mode),
-                                                       onclick: () => setMediaMode(mode)}, mode === "audio" ? "Audio" : "Video"))) : null,
-      compactButton,
+      viewSwitch,
       showingVideo && source === "stills" ? exportButton() : null,
-      showingVideo
-        ? videoFileButton()
-        : h("a", {class: "btn btn-small", href: mixAudioUrl(API, state.project.name, result.version), download: result.file}, "Download"),
+      showingVideo ? videoFileButton() : null,
+      h("a", {class: "btn btn-small", href: mixAudioUrl(API, state.project.name, result.version), download: result.file,
+              title: "Download mix audio"}, showingVideo ? "Download audio" : "Download"),
       result.lines?.length
         ? h("a", {class: "btn btn-small", href: `${API}${named("/subtitles?format=srt")}`, title: "Download SRT subtitles"}, "SRT")
         : null,
@@ -489,7 +530,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         const line = result.lines[index];
         return h("button", {
           type: "button", class: "clip", "data-line": index,
-          title: `${line.speaker}: ${line.text} · double-click to view in script`,
+          title: `${line.speaker}: ${line.text} · double-click to view in Lines`,
           "aria-label": `Play from ${line.speaker}: ${line.text}`,
           style: {...place(line.start, line.end), "--row": placed.placed[at], background: color},
           onclick: (event) => { event.stopPropagation(); pickedSound = null; pick(index, {seek: true}); },
@@ -497,7 +538,8 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
             event.stopPropagation();
             event.preventDefault();
             window.getSelection()?.removeAllRanges();
-            jumpToScript("line", index);
+            pickedSound = null;
+            openLine(index);
           },
         });
       })));
@@ -511,12 +553,12 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
       tracks.push(h("div", {class: "lane", style: {"--rows": soundRows.count}},
         result.sounds.map((sound, index) => h("button", {
           type: "button", class: `clip ${sound.loop ? "bed" : "cue"}`, "data-sound": index,
-          title: `${sound.name} (${sound.loop ? "looped" : "one-shot"}) · double-click to view in script`,
+          title: `${sound.name} (${sound.loop ? "looped" : "one-shot"}) · double-click to inspect`,
           "aria-label": `Play from sound: ${sound.name}`,
           style: {...place(sound.start, sound.end), "--row": soundRows.placed[index]},
           onclick: (event) => {
             event.stopPropagation();
-            for (const clip of document.querySelectorAll("#lanes .clip.picked")) clip.classList.remove("picked");
+            for (const clip of document.querySelectorAll("#lanes .clip.picked, #lanes .shot-clip.picked")) clip.classList.remove("picked");
             event.currentTarget.classList.add("picked");
             pickedSound = sound;
             selectMixTab?.("mix-tab-line");
@@ -527,7 +569,8 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
             event.stopPropagation();
             event.preventDefault();
             window.getSelection()?.removeAllRanges();
-            jumpToScript("sound", index);
+            pickedSound = sound;
+            openSound(index);
           },
         }, h("span", {"aria-hidden": "true"}, sound.name)))));
     }
@@ -557,7 +600,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     const bindScrub = (el) => {
       let dragging = false;
       el.addEventListener("pointerdown", (event) => {
-        if (event.button !== 0 || event.target.closest(".clip")) return;
+        if (event.button !== 0 || event.target.closest(".clip, .shot-clip")) return;
         dragging = true;
         el.setPointerCapture?.(event.pointerId);
         seekFromEvent(event, el);
@@ -570,7 +613,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     bindScrub(ruler);
     bindScrub(lanesBox);
     lanesBox.addEventListener("click", (event) => {
-      if (event.target.closest(".clip")) return;
+      if (event.target.closest(".clip, .shot-clip")) return;
       seekFromEvent(event, lanesBox);
     });
     const timeline = h("div", {
@@ -610,12 +653,12 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
       stereoStage,
       h("span", {class: "spacer"}),
       zoomControls,
-      h("span", {}, "Drag ruler to scrub · double-click clip to view in Script"));
+      h("span", {}, "Drag ruler to scrub · double-click clip to jump to Lines/Shots"));
     const compactVoices = rows(result.lines);
     const compactLanes = [
       h("div", {class: "lane", style: {"--rows": compactVoices.count}}, result.lines.map((line, index) => h("button", {
         type: "button", class: "clip", "data-line": index,
-        title: `${line.speaker}: ${line.text} · click to seek, double-click to view in script`,
+        title: `${line.speaker}: ${line.text} · click to seek, double-click to view on timeline`,
         "aria-label": `Play from ${line.speaker}: ${line.text}`,
         style: {...place(line.start, line.end), "--row": compactVoices.placed[index], background: toneColor(speakerTone(line.speaker))},
         onclick: (event) => { event.stopPropagation(); pickedSound = null; pick(index, {seek: true}); },
@@ -623,7 +666,9 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
           event.stopPropagation();
           event.preventDefault();
           window.getSelection()?.removeAllRanges();
-          jumpToScript("line", index);
+          pickedSound = null;
+          pick(index, {seek: true});
+          focusTimelineClip(`.clip[data-line="${index}"]`);
         },
       }))),
     ];
@@ -721,7 +766,16 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
       const timing = line.start != null && line.end != null ? `${clock(line.start)}–${clock(line.end)}` : "";
       return h("li", {},
         h("button", {type: "button", class: "line", "data-line": index, "aria-pressed": String(index === state.picked),
-                     onclick: () => { pickedSound = null; pick(index, {seek: true}); }},
+                     title: "Double-click to view on timeline",
+                     onclick: () => { pickedSound = null; pick(index, {seek: true}); },
+                     ondblclick: (event) => {
+                       event.stopPropagation();
+                       event.preventDefault();
+                       window.getSelection()?.removeAllRanges();
+                       pickedSound = null;
+                       pick(index, {seek: true});
+                       focusTimelineClip(`.clip[data-line="${index}"]`);
+                     }},
           h("span", {class: "line-number num"}, index + 1),
           h("span", {class: "line-speaker", style: {color: toneColor(speakerTone(line.speaker))}}, line.speaker),
           h("span", {class: "line-time num"}, timing),
@@ -787,7 +841,8 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
       h("div", {class: "inspector-actions"},
         h("button", {type: "button", class: "btn btn-primary", id: "regenerate", "data-gpu": true, disabled: !take || !state.boot.gpu || isRunning(),
                      onclick: () => speak("regenerate", take.key)}, "Regenerate line"),
-        h("button", {type: "button", class: "btn", onclick: () => seek(line.start, true)}, "Play in mix")),
+        h("button", {type: "button", class: "btn", onclick: () => seek(line.start, true)}, "Play in mix"),
+        h("button", {type: "button", class: "btn", onclick: () => jumpToScript("line", state.picked)}, "View in Script")),
       h("p", {class: "muted small"}, "Regenerate makes a new take of this line, then remixes.")].filter(Boolean));
   }
 
@@ -935,5 +990,5 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
   }
 
   // -- Illustrated video -----------------------------------------------------
-  return {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, wordNodes, renderFilters, renderLines, renderInspector, renderSettings};
+  return {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, showDetail, setStageView, resetStageViews, focusTimelineClip, wordNodes, renderFilters, renderLines, renderInspector, renderSettings};
 }

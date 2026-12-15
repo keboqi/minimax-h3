@@ -242,8 +242,8 @@ test("renderPlayer places Fullscreen below video and renders Exact timeline clip
   try {
     const $ = (id) => (id === "player" ? box : null);
     const state = {
+      screen: "mix",
       boot: {video: {subtitle_sizes: [80, 120, 10]}},
-      mediaMode: "video",
       project: {
         name: "Beacon",
         title: "The Beacon",
@@ -267,7 +267,7 @@ test("renderPlayer places Fullscreen below video and renders Exact timeline clip
       state, $, h, API: "/api", STATUS_LABELS: {}, FILTERS: [], ICONS: {play: ""},
       mixVideo, clock: (s) => `0:0${Math.floor(s)}`, isRunning: () => false, lineTakes,
       named: (p) => p, pick: () => {}, rows: (items) => ({placed: items.map(() => 0), count: 1}),
-      seek: () => {}, setMediaMode: () => {}, speakerTone: () => "0", svg: () => null, sync: () => {},
+      seek: () => {}, speakerTone: () => "0", svg: () => null, sync: () => {},
       toneColor: () => "#4ecdc4", videoFileButton: () => h("button", {id: "video-file"}, "Save to Media"),
       visualSource: () => "stills", shotLanes: () => [], getPlayer: () => ({paused: true}), toast: () => {},
     });
@@ -284,8 +284,153 @@ test("renderPlayer places Fullscreen below video and renders Exact timeline clip
     const compactLanes = walk(compact).find((n) => n.id === "compact-lanes");
     assert.equal(walk(compactLanes).filter((n) => n.class === "clip").length, 2);
     assert.ok(walk(compactLanes).find((n) => n.id === "compact-playhead"));
+    // No Audio/Video toggle: video appears automatically when visualSource() is present.
+    assert.equal(walk(head).find((n) => n.tag === "button" && n.children.join("") === "Video"), undefined);
+    assert.equal(walk(head).find((n) => n.tag === "button" && n.children.join("") === "Audio"), undefined);
+    const viewSwitch = walk(head).find((n) => n.id === "player-view-switch");
+    assert.ok(viewSwitch);
+    assert.deepEqual(walk(viewSwitch).filter((n) => n.tag === "button").map((n) => n.children.join("")), ["Timeline", "Lines"]);
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
+  }
+});
+
+test("Mix timeline/lines split defaults to timeline, switches to compact lines, and wires double-click quick jump", () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.window = {matchMedia: () => ({matches: false}), getSelection: () => ({removeAllRanges() {}})};
+  globalThis.requestAnimationFrame = (fn) => fn();
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      add(c) { set.add(c); },
+      remove(c) { set.delete(c); },
+      toggle(c, force) { if (force === undefined) set.has(c) ? set.delete(c) : set.add(c); else if (force) set.add(c); else set.delete(c); },
+      has(c) { return set.has(c); },
+    };
+  };
+  const h = (tag, attrs = {}, ...children) => {
+    const dataset = {};
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        dataset[camel] = String(v);
+      }
+    }
+    const node = {
+      tag, ...attrs, dataset,
+      classList: makeClassList(),
+      children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false),
+      addEventListener() {},
+      setAttribute(k, v) { this[k] = String(v); },
+      replaceChildren(...nodes) { this.children = nodes; },
+      querySelectorAll(sel) {
+        const all = walk(this);
+        if (sel === "button[data-stage-view]") return all.filter((n) => n.tag === "button" && n.dataset?.stageView);
+        return [];
+      },
+      querySelector(sel) {
+        const m = sel.match(/^\.clip\[data-line="(\d+)"\]$/);
+        if (m) return walk(this).find((n) => String(n.class || "").includes("clip") && n.dataset?.line === m[1]) || null;
+        return null;
+      },
+      focus() { this.focused = true; },
+      scrollIntoView() { this.scrolled = true; },
+      cloneNode() { return {tag, ...attrs, dataset, children: []}; },
+    };
+    return node;
+  };
+  const walk = (node) => (node && typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : []);
+  const mixCols = {hidden: false};
+  const screenMix = {classList: makeClassList(), querySelector: (sel) => sel === ".mix-columns" ? mixCols : null};
+  const linesList = {children: [], replaceChildren(...nodes) { this.children = nodes; }};
+  const box = {
+    children: [],
+    parentElement: {hidden: false},
+    classList: makeClassList(),
+    addEventListener() {},
+    replaceChildren(...nodes) { this.children = nodes; },
+  };
+  const mixVideo = {hidden: false};
+  globalThis.document = {
+    fullscreenEnabled: false,
+    fullscreenElement: null,
+    body: {append() {}},
+    querySelectorAll: () => [],
+  };
+  try {
+    const $ = (id) => {
+      if (id === "player") return box;
+      if (id === "screen-mix") return screenMix;
+      if (id === "lines") return linesList;
+      if (id === "lanes") return walk(box).find((n) => n.id === "lanes") || null;
+      return null;
+    };
+    const opened = [];
+    const picked = [];
+    const state = {
+      screen: "mix",
+      filter: "all",
+      picked: 0,
+      boot: {video: {subtitle_sizes: [80, 120, 10]}},
+      project: {
+        name: "Beacon",
+        title: "The Beacon",
+        result: {
+          title: "The Beacon", version: "1", file: "mix.mp3", duration: 10,
+          speakers: [{name: "Elena", tone: "0"}],
+          lines: [
+            {speaker: "Elena", text: "Line one.", start: 0, end: 4},
+            {speaker: "Elena", text: "Line two.", start: 5, end: 9},
+          ],
+          sounds: [],
+          takes: [],
+        },
+      },
+    };
+    const mix = createMix({
+      state, $, h, API: "/api", STATUS_LABELS: {}, FILTERS: [], ICONS: {play: ""},
+      mixVideo, clock: (s) => `0:0${Math.floor(s)}`, isRunning: () => false, lineTakes,
+      named: (p) => p, pick: (i, o) => { state.picked = i; picked.push([i, o]); },
+      rows: (items) => ({placed: items.map(() => 0), count: 1}),
+      seek: () => {}, speakerTone: () => "0", svg: () => null, sync: () => {},
+      toneColor: () => "#4ecdc4", videoFileButton: () => h("button", {}, "Save"),
+      visualSource: () => null, shotLanes: () => [], getPlayer: () => ({paused: true}), toast: () => {},
+      openLine: (index) => opened.push(index),
+    });
+    mix.renderPlayer();
+    mix.renderLines();
+    // Default is Timeline view: player is expanded, mix columns are hidden.
+    assert.equal(box.classList.has("is-compact"), false);
+    assert.equal(screenMix.classList.has("is-timeline-view"), true);
+    assert.equal(mixCols.hidden, true);
+
+    // Double-click line clip in timeline triggers openLine.
+    const clip1 = walk($("lanes")).find((n) => n.dataset?.line === "1");
+    clip1.ondblclick({stopPropagation() {}, preventDefault() {}});
+    assert.deepEqual(opened, [1]);
+
+    // Switch to Lines view: player becomes compact, mix columns show.
+    const linesBtn = walk(box).find((n) => n.dataset?.stageView === "detail");
+    linesBtn.onclick();
+    assert.equal(box.classList.has("is-compact"), true);
+    assert.equal(screenMix.classList.has("is-timeline-view"), false);
+    assert.equal(mixCols.hidden, false);
+
+    // Double-click a line row jumps back to Timeline view and focuses that clip.
+    const row1 = walk(linesList).find((n) => n.class === "line" && n.dataset?.line === "1");
+    row1.ondblclick({stopPropagation() {}, preventDefault() {}});
+    assert.equal(box.classList.has("is-compact"), false);
+    assert.equal(screenMix.classList.has("is-timeline-view"), true);
+    assert.equal(mixCols.hidden, true);
+    assert.equal(clip1.classList.has("picked"), true);
+    assert.equal(clip1.focused, true);
+    assert.deepEqual(picked.at(-1), [1, {seek: true}]);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRaf;
   }
 });

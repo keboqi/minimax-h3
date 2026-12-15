@@ -58,11 +58,6 @@ export function createScript({state, $, h, toneColor, saveScript, writerService,
     const area = $("script-text");
     const speakers = scriptSpeakers(area.value);
     $("script-mirror").innerHTML = highlight(area.value, speakers);
-    const soundWarn = $("code-sound-warn");
-    if (soundWarn) {
-      const basic = state.project?.script?.script_mode !== state.boot?.advanced;
-      soundWarn.hidden = !(basic && /<sound\b/i.test(area.value));
-    }
     // The editor grows with the script and the page scrolls. Holding the box's height while the
     // textarea is measured keeps the page from shrinking under the reader and jumping.
     const body = area.parentElement;

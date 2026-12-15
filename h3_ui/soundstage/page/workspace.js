@@ -33,11 +33,10 @@ export function startWorkspace() {
   const state = {boot: null, project: null, picked: 0, filter: "all", run: null, busy: false,
                  screen: "script", saving: null, writing: false, writerResult: null,
                  estimate: null, estimateTimer: null, castRun: null, castPick: null, castSource: null,
-                 videoRun: null, mediaMode: "audio", shotPick: 0, illustrateView: "shots", shotFilter: "all", planReply: ""};
+                 videoRun: null, shotPick: 0, illustrateView: "shots", shotFilter: "all", planReply: ""};
   const SCREENS = ["script", "cast", "mix", "illustrate"];
   // The steps that show the mix player; it moves to whichever of them is open.
   const PLAYER_SCREENS = ["mix", "illustrate"];
-  const shortMode = (mode) => (mode === state.boot.advanced ? "Advanced" : "Basic");
 
   // -- Helpers ---------------------------------------------------------------
   const NO_GPU = "This needs the GPU: open the project in Studio to run it.";
@@ -154,13 +153,6 @@ export function startWorkspace() {
       h("option", {value: project.name},
         project.name + (project.generated ? "" : " · Draft"))));
     renderProjectSelection();
-    const mode = state.project.script.script_mode;
-    $("mode").replaceChildren(...state.boot.script_modes.map((option) => h("button", {
-      type: "button", "aria-pressed": String(option === mode),
-      title: option === state.boot.advanced ? "Dialogue plus sound effects, music and vocal effects"
-                                            : "Dialogue with expression cues; sound tags are kept but ignored",
-      onclick: () => option !== mode && saveScript({script_mode: option}, {now: true}),
-    }, shortMode(option))));
     const gpu = $("gpu");
     gpu.dataset.ready = String(state.boot.gpu);
     gpu.textContent = state.boot.gpu ? "GPU ready" : "Prepare only";
@@ -357,7 +349,6 @@ export function startWorkspace() {
     reconcile(project);
     if (project.video?.stills?.revision !== hadStills && project.video?.stills?.shots?.length) {
       loadVideoSource();
-      if (before?.kind === "draw") setMediaMode("video");
       renderSteps();
       renderPlayer();
       sync();
@@ -366,7 +357,6 @@ export function startWorkspace() {
     if (before?.active) {
       toastEnded(project.video_run);
       if (before.kind === "draw" && !project.video_run?.error && project.video?.stills?.revision !== hadStills) {
-        setMediaMode("video");
         window.scrollTo({top: 0, behavior: "smooth"});
       }
     }
@@ -394,8 +384,7 @@ export function startWorkspace() {
       mixVideo.load();
     }
     // Keep the player on what can show now: the stills play on the mix's audio.
-    if (state.mediaMode === "video" && !source) state.mediaMode = "audio";
-    const player = state.mediaMode === "video" && source === "file" ? mixVideo : mixAudio;
+    const player = source === "file" ? mixVideo : mixAudio;
     if (player !== mix) {
       const time = mix.currentTime || 0;
       playback.pause();
@@ -1075,12 +1064,11 @@ export function startWorkspace() {
     writePref(LAST_PROJECT, name);
     state.videoRun = project.video_run;
     if (switched) {
-      // Illustrate is about the pictures: a project opened there shows them when it has any.
-      state.mediaMode = state.screen === "illustrate" && project.video?.stills?.shots?.length ? "video" : "audio";
       mix = mixAudio;
       state.shotPick = 0;
       state.illustrateView = "shots";
       state.shotFilter = "all";
+      resetStageViews();
     }
     if (changed) loadMixAudio(project.name, project.result);
     loadVideoSource();
@@ -1113,8 +1101,6 @@ export function startWorkspace() {
     }
     if (screen !== "script") scriptView.stopPreview();
     if (screen !== "cast") flushEdits().catch(() => {});
-    // Illustrate is about the pictures: show them when there are any.
-    if (screen === "illustrate" && visualSource()) state.mediaMode = "video";
     loadVideoSource();
     renderAll();
     if (screen === "script") queueEstimate(0);
@@ -1128,7 +1114,10 @@ export function startWorkspace() {
 
   // Script edits save on their own, a moment after typing stops.
   function saveScript(body, {now = false} = {}) {
-    saves.queue(state.project.name, "script", body, now ? 0 : 800);
+    const patch = state.boot?.advanced && state.project?.script?.script_mode !== state.boot.advanced
+      ? {script_mode: state.boot.advanced, ...body}
+      : body;
+    saves.queue(state.project.name, "script", patch, now ? 0 : 800);
   }
 
   function writerService() {
@@ -1278,7 +1267,7 @@ export function startWorkspace() {
       const name = state.project.name;
       try {
         const estimate = await api(named("/preview", name), {method: "POST", body: {text: $("script-text").value,
-                                                                         script_mode: state.project.script.script_mode}});
+                                                                         script_mode: state.boot?.advanced || state.project.script.script_mode}});
         if (state.project.name !== name) return;
         state.estimate = estimate;
         renderEstimate();
@@ -1792,7 +1781,7 @@ export function startWorkspace() {
       }
       if (event.target.closest("button") && !event.target.closest(".line, .clip, .shot-row, .shot-clip")) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
-      if ((event.key === "c" || event.key === "C") && state.mediaMode === "video" && state.project.video) {
+      if ((event.key === "c" || event.key === "C") && visualSource() && state.project.video) {
         setSubtitles(!state.project.video.subtitles);
       } else if (event.key === "ArrowLeft") {
         event.preventDefault();
@@ -1840,7 +1829,7 @@ export function startWorkspace() {
   }
 
 
-  const layout = createLayout({$: (...args) => $(...args), shortMode, clock});
+  const layout = createLayout({$: (...args) => $(...args), clock});
   const {scriptSpeakers, highlight, paintEditor, insertSyntax, renderWriter, renderWriterResult, renderScript, NAME, TOKEN} = createScript({
     state,
     $: (...args) => $(...args),
@@ -1961,7 +1950,58 @@ export function startWorkspace() {
     }
   }
 
-  const {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, wordNodes, renderFilters, renderLines, renderInspector, renderSettings} = createMix({
+  function openLine(index) {
+    const result = state.project?.result;
+    if (!result || !result.lines[index]) return;
+    if (state.screen !== "mix") show("mix");
+    showDetail("mix");
+    if (state.filter !== "all") {
+      const take = lineTakes(result)[index];
+      if (take?.status !== state.filter) {
+        state.filter = "all";
+        renderFilters();
+        renderLines();
+      }
+    }
+    pick(index, {seek: true});
+    const list = $("lines");
+    const row = list?.querySelector?.(`.line[data-line="${index}"]`);
+    if (row) {
+      list.scrollTo?.({top: Math.max(0, row.offsetTop - list.offsetTop - (list.clientHeight - row.offsetHeight) / 2), behavior: "smooth"});
+      row.focus?.({preventScroll: true});
+    }
+  }
+
+  function openSound(index) {
+    const sound = state.project?.result?.sounds?.[index];
+    if (!sound) return;
+    if (state.screen !== "mix") show("mix");
+    showDetail("mix");
+    layout.selectMixTab("mix-tab-line");
+    renderInspector();
+    seek(sound.start);
+  }
+
+  function openShot(index) {
+    const planRows = state.project?.video?.plan?.rows || [];
+    if (!planRows[index]) return;
+    if (state.screen !== "illustrate") show("illustrate");
+    state.illustrateView = "shots";
+    if (state.shotFilter === "needs" && planRows[index].status === "drawn") {
+      state.shotFilter = "all";
+    }
+    showDetail("illustrate");
+    renderIllustrate();
+    pickShot(index);
+    const list = $("shot-list");
+    const item = list?.querySelector?.(`.shot-row[data-shot="${index}"]`);
+    if (item) {
+      list.scrollTo?.({top: Math.max(0, item.offsetTop - list.offsetTop - (list.clientHeight - item.offsetHeight) / 2), behavior: "smooth"});
+      item.focus?.({preventScroll: true});
+    }
+  }
+
+  const {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, showDetail, resetStageViews, focusTimelineClip, wordNodes, renderFilters, renderLines, renderInspector, renderSettings} = createMix({
     retryHost: dialogueStage.retry,
     state,
     $: (...args) => $(...args),
@@ -1982,7 +2022,6 @@ export function startWorkspace() {
     saveSettings: (...args) => saveSettings(...args),
     saveVideo,
     seek,
-    setMediaMode: (...args) => setMediaMode(...args),
     speak,
     speakerTone,
     svg,
@@ -1997,11 +2036,13 @@ export function startWorkspace() {
     toast,
     clearHistoryTakes,
     jumpToScript: (kind, index) => jump.jumpToScript(kind, index),
+    openLine,
+    openSound,
     selectMixTab: (tabId) => layout.selectMixTab(tabId),
     stageInteraction: () => stageInteraction,
   });
-  const {videoRunning, visualSource, setMediaMode, videoFileButton, paintStills, videoField, renderVideo,
-         renderIllustrateActions, illustrateSummary, shotLanes, stageInteraction} = createVideo({
+  const {videoRunning, visualSource, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,
+         renderIllustrateActions, illustrateSummary, shotLanes, pickShot, stageInteraction} = createVideo({
     state,
     $: (...args) => $(...args),
     h,
@@ -2031,7 +2072,10 @@ export function startWorkspace() {
     toneColor: (...args) => toneColor(...args),
     speakerTone: (...args) => speakerTone(...args),
     getPlayer: () => mix,
-    setPlayer: (player) => { mix = player; }
+    setPlayer: (player) => { mix = player; },
+    toast,
+    openShot,
+    focusTimelineShot: (index) => focusTimelineClip(`.shot-clip[data-shot="${index}"]`),
   });
   const jump = createJump({
     state, $: (...args) => $(...args), show, pick, seek, toast, showTimeline, visualSource, scriptView,

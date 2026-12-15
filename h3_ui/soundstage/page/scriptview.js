@@ -483,12 +483,7 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
       },
     };
     const scenes = parts.filter((part) => part.scene).length;
-    const anySound = /<sound\b/i.test(text);
-    const basic = state.project.script.script_mode !== state.boot.advanced;
     const out = [];
-    if (basic && anySound) {
-      out.push(h("p", {class: "visual-note small"}, "Basic mode speaks the lines only: these sounds and scenes are left out until you switch to Advanced."));
-    }
     let sceneNumber = 0;
     parts.forEach((part, index) => {
       if (!part.scene) {

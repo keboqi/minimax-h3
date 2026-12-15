@@ -53,8 +53,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
   function missingItems() {
     const project = state.project;
     const voices = project.speakers.filter((speaker) => !speaker.ready && (speaker.save_name || speaker.description));
-    const advanced = project.script.script_mode === state.boot.advanced;
-    const sounds = advanced ? project.sounds.filter((sound) => !sound.ready) : [];
+    const sounds = project.sounds.filter((sound) => !sound.ready);
     return {voices, sounds};
   }
 
@@ -138,16 +137,13 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     $("cast-grid").replaceChildren(...cards, canAdd ? h("button", {type: "button", class: "cast-add", onclick: () => resizeSlots("voice", true)},
       svg("M12 5v14M5 12h14"), "Add speaker") : null);
 
-    const advanced = project.script.script_mode === state.boot.advanced;
     const sounds = project.sounds;
     $("sounds-count").textContent = sounds.length ? `${sounds.filter((sound) => sound.ready).length} of ${sounds.length} ready` : "";
-    $("sounds-note").textContent = advanced ? "Missing sounds are also made while speaking."
-                                            : "Basic scripts don't use sounds; switch to Advanced to hear them.";
+    $("sounds-note").textContent = "Missing sounds are also made while speaking.";
     const table = $("sound-table");
     if (!sounds.length) {
       table.replaceChildren(h("tbody", {}, h("tr", {}, h("td", {class: "sounds-empty"},
-        advanced ? "No sounds yet. Sound tags in an Advanced script get a slot here, or add one."
-                 : "No sounds. An Advanced script's sound tags get a slot here."))));
+        "No sounds yet. Sound tags in the script get a slot here, or add one."))));
     } else {
       table.replaceChildren(
         h("thead", {}, h("tr", {}, ["Sound", "Kind", "Length", "Clip"].map((label) => h("th", {scope: "col"}, label)))),

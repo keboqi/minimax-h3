@@ -140,7 +140,6 @@ test("createLayout switches cast views, restores split when adding a hidden kind
     "cast-view-filter": filter,
     "cast-voices-card": makeElement({hidden: false}),
     "cast-sounds-card": makeElement({hidden: false}),
-    "overview-mode": makeElement(),
     "overview-lines": makeElement(),
     "overview-assets": makeElement(),
     "overview-duration": makeElement(),
@@ -149,7 +148,7 @@ test("createLayout switches cast views, restores split when adding a hidden kind
   };
   const $ = (id) => els[id] || null;
   const clock = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
-  const layout = createLayout({$, shortMode: (m) => m, clock});
+  const layout = createLayout({$, clock});
 
   withStorage({
     getItem: (key) => (store.has(key) ? store.get(key) : null),
@@ -177,7 +176,6 @@ test("createLayout switches cast views, restores split when adding a hidden kind
   };
 
   layout.renderScriptOverview(project, {lines: [{end: 62}], duration: 62, actual: false});
-  assert.equal(els["overview-mode"].textContent, "Advanced");
   assert.equal(els["overview-lines"].textContent, "12");
   assert.equal(els["overview-assets"].textContent, "1/2");
   assert.equal(els["overview-assets"].dataset.state, "needs");

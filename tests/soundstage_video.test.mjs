@@ -166,3 +166,92 @@ test("Enhance visual effects hosts Depth & Normal controls (moved out of How it'
     if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
   }
 });
+
+test("shotLanes show automatically when shots exist and double-clicking shot clip or row quick-jumps", () => {
+  const oldWindow = globalThis.window, oldDocument = globalThis.document;
+  globalThis.window = {getSelection: () => ({removeAllRanges() {}})};
+  globalThis.document = {activeElement: null, querySelectorAll: () => []};
+  try {
+    const h = (tag, attrs = {}, ...children) => {
+      const dataset = {};
+      for (const [k, v] of Object.entries(attrs || {})) {
+        if (k.startsWith("data-")) dataset[k.slice(5)] = String(v);
+      }
+      return {
+        tag, ...attrs, dataset,
+        children: children.flat(Infinity).filter((c) => c != null && c !== false),
+        setAttribute(k, v) { this[k] = String(v); },
+        querySelectorAll(sel) { return sel === ".shot-row" ? walk(this).filter((n) => n.class === "shot-row") : []; },
+        querySelector(sel) {
+          const m = sel.match(/data-shot="(\d+)"/);
+          return m ? walk(this).find((n) => n.class === "shot-row" && n.dataset?.shot === m[1]) || null : null;
+        },
+        scrollTo() {},
+      };
+    };
+    const walk = (node) => (node && typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : []);
+    const surfaces = new Map();
+    const $ = (id) => {
+      if (id === "shot-list") return walk(surfaces.get("illustrate-main")).find((n) => n.id === "shot-list") || null;
+      if (!surfaces.has(id)) surfaces.set(id, {
+        children: [], open: false, contains: () => false,
+        setAttribute(k, v) { this[k] = v; },
+        replaceChildren(...nodes) { this.children = nodes; },
+      });
+      return surfaces.get(id);
+    };
+    const openedShots = [];
+    const timelineShots = [];
+    const sought = [];
+    const state = {
+      screen: "mix",
+      illustrateView: "shots",
+      shotPick: 0,
+      shotFilter: "all",
+      boot: {gpu: true, video: {styles: {}, style_uses: {}, engines: [], effect_presets: {rain: {label: "Rain"}}}},
+      project: {
+        name: "Night",
+        result: {duration: 8},
+        video: {
+          engine: "qwen", preset: "Custom", orientation: "landscape", limit: 2,
+          plan: {
+            subjects: [],
+            rows: [
+              {index: 0, status: "drawn", beat: "Start", prompt: "p0", transition: "Cut", subjects: [], start: 0, end: 4, effects: ["rain"]},
+              {index: 1, status: "drawn", beat: "End", prompt: "p1", transition: "Cut", subjects: [], start: 4, end: 8, effects: []},
+            ],
+          },
+        },
+      },
+    };
+    const video = createVideo({
+      state, $, h, clock: (t) => `0:0${t}`, seek: (t) => sought.push(t),
+      openShot: (index) => openedShots.push(index),
+      focusTimelineShot: (index) => timelineShots.push(index),
+    });
+    // Even on Mix screen without any manual mediaMode, shotLanes renders Images + Visual effects when shots exist.
+    const lanes = video.shotLanes((s, e) => ({left: `${s}`, width: `${e - s}`}));
+    assert.equal(lanes.length, 2);
+    const shotClip1 = walk(lanes[0].lane).find((n) => n.dataset?.shot === "1");
+    shotClip1.ondblclick({stopPropagation() {}, preventDefault() {}});
+    const effectClip0 = walk(lanes[1].lane).find((n) => n.dataset?.shot === "0");
+    effectClip0.ondblclick({stopPropagation() {}, preventDefault() {}});
+    assert.deepEqual(openedShots, [1, 0]);
+
+    // On Illustrate, clicking a shot row updates aria-pressed in place without tearing down #shot-list,
+    // and double-clicking jumps back to the timeline on that shot.
+    state.screen = "illustrate";
+    video.renderVideo();
+    const listBefore = $("shot-list");
+    const row1 = walk(listBefore).find((n) => n.class === "shot-row" && n.dataset?.shot === "1");
+    row1.onclick();
+    assert.equal($("shot-list"), listBefore);
+    assert.equal(row1["aria-pressed"], "true");
+    row1.ondblclick({stopPropagation() {}, preventDefault() {}});
+    assert.deepEqual(timelineShots, [1]);
+    assert.equal(sought.at(-1), 4);
+  } finally {
+    if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
+    if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
+  }
+});

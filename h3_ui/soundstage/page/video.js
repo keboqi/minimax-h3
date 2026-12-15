@@ -16,7 +16,7 @@ const startOf = (shot) => shot.start;
 
 // The Illustrate step: the shot plan and its characters and places, drawn into stills that slide
 // along the mix in the shared player. Save to Media renders them as a video from the player.
-export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, generateNormal, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, show, toneColor, speakerTone, getPlayer, setPlayer}) {
+export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, generateNormal, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, show, toneColor, speakerTone, getPlayer, setPlayer, toast = () => {}, openShot = () => {}, focusTimelineShot = () => {}}) {
   const isApiEngine = (id) => Boolean(state.boot.video?.engines?.some((e) => e.id === id && e.api) || id === "gpt_image");
   const canDraw = () => Boolean(state.boot.gpu || isApiEngine(state.project?.video?.engine));
   const STATUS = {drawn: ["Drawn", "status-drawn"], changed: ["Changed", "status-changed"], todo: ["Not drawn", "status-todo"]};
@@ -54,25 +54,6 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     return video?.latest ? "file" : null;
   }
 
-  /** Audio or Video in the player. The stills slide along the mix's own audio; a rendered video carries it. */
-  function setMediaMode(mode) {
-    const source = visualSource();
-    mode = mode === "video" && source ? "video" : "audio";
-    const player = mode === "video" && source === "file" ? mixVideo : mixAudio;
-    if (mode === state.mediaMode && player === getPlayer()) return;
-    const time = getPlayer().currentTime || 0;
-    const wasPlaying = playback.requested();
-    state.mediaMode = mode;
-    if (player !== getPlayer()) {
-      playback.pause();
-      setPlayer(player);
-      try { getPlayer().currentTime = time; } catch { /* Not loaded yet; it starts from the top. */ }
-      if (wasPlaying) playback.play();
-    }
-    renderPlayer();
-    sync();
-  }
-
   /** The header's video file reflects the current stills, subtitles and visual effects. */
   function videoFileButton() {
     const video = state.project.video;
@@ -103,12 +84,20 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     state.shotPick = index;
     if (jump && state.project.result) seek(row.start);
     if (state.screen === "illustrate") {
-      renderIllustrate();
-      // Bring the picked row into the list's view without moving the page.
       const list = $("shot-list");
-      const item = list?.querySelector(`.shot-row[data-shot="${index}"]`);
-      if (item && (item.offsetTop < list.scrollTop || item.offsetTop + item.offsetHeight > list.scrollTop + list.clientHeight)) {
-        list.scrollTo({top: item.offsetTop - list.offsetTop - 8, behavior: "smooth"});
+      if (list && state.illustrateView === "shots") {
+        for (const item of list.querySelectorAll(".shot-row")) {
+          item.setAttribute("aria-pressed", String(Number(item.dataset.shot) === index));
+        }
+        renderInspector(rowsOf());
+      } else {
+        renderIllustrate();
+      }
+      // Bring the picked row into the list's view without moving the page.
+      const activeList = $("shot-list");
+      const item = activeList?.querySelector(`.shot-row[data-shot="${index}"]`);
+      if (item && (item.offsetTop < activeList.scrollTop || item.offsetTop + item.offsetHeight > activeList.scrollTop + activeList.clientHeight)) {
+        activeList.scrollTo({top: item.offsetTop - activeList.offsetTop - 8, behavior: "smooth"});
       }
     }
     for (const clip of document.querySelectorAll("#lanes [data-shot]")) {
@@ -420,14 +409,20 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
   function shotLanes(place) {
     const rows = rowsOf();
     const lanes = [];
-    if (rows.length && (state.screen === "illustrate" || state.mediaMode === "video")) {
+    if (rows.length) {
       const lane = h("div", {class: "lane shot-lane"}, rows.map((row) => h("button", {
         type: "button", class: `shot-clip shot-${row.status}`, "data-shot": row.index,
         "aria-pressed": String(row.index === state.shotPick),
         "aria-label": `Shot ${row.index + 1}, ${clock(row.start)}: ${row.beat} (${STATUS[row.status][0]})`,
-        title: `Shot ${row.index + 1} · ${row.beat}`,
+        title: `Shot ${row.index + 1} · ${row.beat} · double-click to view in Shots`,
         style: place(row.start, row.end),
         onclick: (event) => { event.stopPropagation(); pickShot(row.index); },
+        ondblclick: (event) => {
+          event.stopPropagation();
+          event.preventDefault();
+          window.getSelection()?.removeAllRanges();
+          openShot(row.index);
+        },
       }, shotThumbnail(row), h("span", {"aria-hidden": "true"}, row.index + 1))));
       lanes.push({name: h("span", {class: "lane-name shot-lane-name"}, "Images"), lane});
     }
@@ -436,7 +431,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     const effectRows = applied.size ? rows.map((row) => applied.has(row.index) ?
       {...row, effects: applied.get(row.index)} : row) : rows;
     const effects = effectTrack(h, {shots: effectRows, presets: state.boot.video?.effect_presets, place,
-      picked: state.shotPick, pick: (shot) => pickShot(shot.index)});
+      picked: state.shotPick, pick: (shot) => pickShot(shot.index), onDoubleClick: (shot) => openShot(shot.index)});
     if (effects) lanes.push(effects);
     return lanes;
   }
@@ -473,9 +468,9 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     box.replaceChildren(
       h("div", {class: "video-pointer-text"},
         h("h2", {}, "Illustrated video"),
-        h("span", {class: "muted small"}, !rows.length ? "Plan shots and draw them in the Illustrate step; they play in this player's Video view."
-          : needs ? `${plural(rows.length, "shot")} planned, ${needs} still to draw. Video shows the drawn ones here.`
-          : `${plural(rows.length, "shot")} drawn. Switch the player to Video to watch, or Save to Media.`)),
+        h("span", {class: "muted small"}, !rows.length ? "Plan shots and draw them in the Illustrate step; drawn shots play automatically in the timeline."
+          : needs ? `${plural(rows.length, "shot")} planned, ${needs} still to draw. Drawn shots play automatically in the timeline.`
+          : `${plural(rows.length, "shot")} drawn. Watch them in the timeline or Save to Media.`)),
       h("button", {type: "button", class: "btn btn-small", onclick: () => show("illustrate")}, "Open Illustrate"));
   }
 
@@ -511,7 +506,19 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     }
     const list = h("ol", {class: "shot-list", id: "shot-list"}, shown.map((row) => h("li", {},
       h("button", {type: "button", class: "shot-row", "data-shot": row.index, "aria-pressed": String(row.index === state.shotPick),
-                   onclick: () => pickShot(row.index)},
+                   title: "Double-click to view on timeline",
+                   onclick: () => pickShot(row.index),
+                   ondblclick: (event) => {
+                     event.stopPropagation();
+                     event.preventDefault();
+                     window.getSelection()?.removeAllRanges();
+                     if (!state.project.result) {
+                       toast("Speak the project first to view it on the timeline.");
+                       return;
+                     }
+                     pickShot(row.index);
+                     focusTimelineShot(row.index);
+                   }},
         thumb(row),
         h("span", {class: "shot-body"},
           h("span", {class: "shot-meta"},
@@ -1038,7 +1045,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
         + (counts.drawn ? `. The other ${counts.drawn} keep their images.` : ".");
     } else {
       title.textContent = `Every shot is drawn (${rows.length})`;
-      detail.textContent = "Watch them in the player's Video view, or Save to Media to render the video.";
+      detail.textContent = "Watch them in the timeline player, or Save to Media to render the video.";
     }
   }
 
@@ -1059,6 +1066,6 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     if (!patch) effectPass.render();
   }
 
-  return {videoRunning, visualSource, setMediaMode, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,
+  return {videoRunning, visualSource, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,
           renderIllustrateActions, illustrateSummary, shotLanes, pickShot, stageInteraction};
 }

@@ -259,15 +259,21 @@ export function cameraMotion(effects, progress, seconds, cueSeconds = seconds) {
 const atmosphereEffects = new Set(Object.keys(ATMO_IDS));
 const lightEffects = new Set(Object.keys(LIGHT_IDS));
 
-export function effectTrack(h, {shots, presets, place, pick, picked}) {
+export function effectTrack(h, {shots, presets, place, pick, picked, onDoubleClick = null}) {
   const clips = shots.filter((shot) => shot.effects?.length).map((shot) => {
     const label = shot.effects.map((id) => presets?.[id]?.label || id).join(" · ");
-    const title = `Shot ${shot.index + 1} · ${label}`;
+    const title = onDoubleClick ? `Shot ${shot.index + 1} · ${label} · double-click to view in Shots` : `Shot ${shot.index + 1} · ${label}`;
     return h("button", {
       type: "button", class: "clip effect-clip", "data-shot": shot.index,
       "aria-label": title, "aria-pressed": picked == null ? null : String(shot.index === picked),
       title, style: place(shot.start, shot.end),
       onclick: (event) => { event.stopPropagation(); pick(shot); },
+      ondblclick: onDoubleClick ? (event) => {
+        event.stopPropagation();
+        event.preventDefault();
+        window.getSelection()?.removeAllRanges();
+        onDoubleClick(shot);
+      } : null,
     }, h("span", {}, label));
   });
   return clips.length ? {
