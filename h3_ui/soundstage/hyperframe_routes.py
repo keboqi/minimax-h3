@@ -768,11 +768,13 @@ def install_hyperframe_routes(
                         height=height,
                     )
                     output_path = None
-                    for update in h3_generation.generate(req, services, runtime):
+                    last_status = ""
+                    for update in h3_generation.generate(req, services, runtime, run_context={}):
                         if run.stop_requested:
                             return
                         if update.status:
-                            run.status = f"Video {pos}/{len(targets)} (Shot {target_idx + 1}) · {update.status.splitlines()[0]}"
+                            last_status = str(update.status)
+                            run.status = f"Video {pos}/{len(targets)} (Shot {target_idx + 1}) · {last_status.splitlines()[0]}"
                         raw_out = getattr(update, "output", None)
                         if isinstance(raw_out, list) and raw_out:
                             raw_out = raw_out[0]
@@ -781,7 +783,8 @@ def install_hyperframe_routes(
                         if raw_out:
                             output_path = Path(str(raw_out))
                     if not output_path or not output_path.is_file():
-                        raise H3Error(f"Video generation did not produce a clip for Shot {target_idx + 1}.")
+                        detail = f": {last_status.splitlines()[0]}" if last_status else ""
+                        raise H3Error(f"Video generation did not produce a clip for Shot {target_idx + 1}{detail}")
                     safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", shot_id).strip("-") or f"shot-{target_idx + 1}"
                     stored_name = f"{safe_id}-{uuid.uuid4().hex[:8]}{output_path.suffix.lower() or '.mp4'}"
                     copyfile(output_path, videos_dir / stored_name)

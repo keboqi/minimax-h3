@@ -545,7 +545,8 @@ class HyperframeRouteTests(unittest.TestCase):
         fake_mp4 = self.output_dir / "generated_h3_clip.mp4"
         fake_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x22" * 64)
 
-        def fake_generate(h3_req, _services, _runtime):
+        def fake_generate(h3_req, _services, _runtime, *, run_context):
+            self.assertIsInstance(run_context, dict)
             captured_reqs.append(h3_req)
             yield GenerationUpdate(str(fake_mp4), "Done.")
 
