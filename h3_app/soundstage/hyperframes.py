@@ -102,9 +102,9 @@ DEFAULT_PLANNED_VIDEO_POLICY = "placeholders"
 
 VIDEO_LAYOUT_PRESETS: dict[str, dict[str, Any]] = {
     "full": {"id": "full", "label": "Full frame", "x": 0.0, "y": 0.0, "w": 100.0, "h": 100.0, "radius": 0, "fit": "cover"},
-    "split": {"id": "split", "label": "Split right", "x": 50.0, "y": 10.0, "w": 46.0, "h": 58.0, "radius": 14, "fit": "cover"},
-    "pip": {"id": "pip", "label": "Corner PiP", "x": 66.0, "y": 36.0, "w": 30.0, "h": 32.0, "radius": 14, "fit": "cover"},
-    "inset": {"id": "inset", "label": "Upper inset", "x": 54.0, "y": 10.0, "w": 40.0, "h": 36.0, "radius": 14, "fit": "cover"},
+    "split": {"id": "split", "label": "Split right", "x": 50.0, "y": 10.0, "w": 46.0, "h": 54.0, "radius": 14, "fit": "cover"},
+    "pip": {"id": "pip", "label": "Corner PiP", "x": 66.0, "y": 32.0, "w": 30.0, "h": 32.0, "radius": 14, "fit": "cover"},
+    "inset": {"id": "inset", "label": "Upper inset", "x": 54.0, "y": 10.0, "w": 40.0, "h": 34.0, "radius": 14, "fit": "cover"},
 }
 
 HYPERFRAME_TEMPLATES: dict[str, dict[str, Any]] = {
@@ -841,7 +841,7 @@ def _render_split_chart_video(comp_id: str, duration: float, params: dict[str, A
     background-size: 48px 48px;
   }}
   .panel {{
-    position: absolute; left: 4.5%; top: 10%; bottom: 32%; width: 42%;
+    position: absolute; left: 4.5%; top: 10%; bottom: 36%; width: 42%;
     display: flex; flex-direction: column; justify-content: space-between;
     gap: clamp(6px, 1.4vh, 14px);
     padding: clamp(12px, 2.8%, 28px) clamp(12px, 2.6%, 26px); border-radius: 20px;
@@ -1490,7 +1490,7 @@ def hyperframe_ai_prompt(
         "- ZERO external network URLs, CDNs, fonts, fetch(), or XMLHttpRequest. Use pure HTML, CSS, SVG, and vanilla JS.",
         "- Drive ALL motion purely as a deterministic function of `time` (seconds) via `window.__timelines[id] = { seek(t), pause(), duration() }` and `window.renderHyperframe = (t) => ...`.",
         "- Do NOT use Math.random(), Date.now(), or setInterval.",
-        "- SUBTITLE SAFE ZONE: Keep all foreground graphics, titles, callout cards, lower-thirds, timelines, diagrams, and non-full-bleed video slots within the middle safe band (top >= 10%, bottom >= 32%, i.e. y = 10%..68%) so they stay clear of Cinematic top letterbox bars as well as RPG Box / Cinematic / Classic subtitles and character avatars at the bottom of the frame.",
+        "- SUBTITLE SAFE ZONE: Keep all foreground graphics, titles, callout cards, lower-thirds, timelines, diagrams, and non-full-bleed video slots within the safe middle band (top >= 10%, bottom >= 36%, i.e. y = 10%..64%) so they stay clear of Cinematic top letterbox bars as well as RPG Box / Cinematic / Classic subtitles and character avatars at the bottom of the frame.",
         f"- Shot beat / narration context: {beat or '(none)'}",
         f"- Creative direction: {brief or beat or 'Clean animated storytelling card'}",
         f"- {video_note}",

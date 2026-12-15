@@ -31,9 +31,9 @@ export function createMotionStudio({
   const templates = () => state.boot?.video?.hyperframe_templates || [];
   const presets = () => state.boot?.video?.video_layout_presets || [
     {id: "full", label: "Full frame", x: 0, y: 0, w: 100, h: 100, radius: 0, fit: "cover"},
-    {id: "split", label: "Split right", x: 50, y: 10, w: 46, h: 58, radius: 14, fit: "cover"},
-    {id: "pip", label: "Corner PiP", x: 66, y: 36, w: 30, h: 32, radius: 14, fit: "cover"},
-    {id: "inset", label: "Upper inset", x: 54, y: 10, w: 40, h: 36, radius: 14, fit: "cover"},
+    {id: "split", label: "Split right", x: 50, y: 10, w: 46, h: 54, radius: 14, fit: "cover"},
+    {id: "pip", label: "Corner PiP", x: 66, y: 32, w: 30, h: 32, radius: 14, fit: "cover"},
+    {id: "inset", label: "Upper inset", x: 54, y: 10, w: 40, h: 34, radius: 14, fit: "cover"},
   ];
 
   function shotDuration(row) {
