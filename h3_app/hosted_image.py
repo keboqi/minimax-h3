@@ -5,7 +5,7 @@ import os
 
 from .catalog import GEMINI_API_ROOT
 from .errors import H3Error
-from .gpt_image import GptImageEndpoint, gpt_image_credentials
+from .gpt_image import GptImageEndpoint, gpt_image_credentials, gpt_image_env
 from .llm.gemini import session_key
 
 RESOLUTION_PIXELS = {"1K": 1024, "2K": 2048, "4K": 4096, "8K": 8192}
@@ -161,7 +161,7 @@ API_IMAGE_ENGINES = ("gpt_image", *HOSTED_IMAGE_PROVIDERS)
 
 def hosted_image_endpoint(engine: str) -> GptImageEndpoint | None:
     if engine == NANO_BANANA:
-        key = session_key() or os.getenv("GEMINI_API_KEY", "").strip()
+        key = session_key() or gpt_image_env("GEMINI_API_KEY")
         return GptImageEndpoint("Gemini", GEMINI_API_ROOT, key) if key else None
     endpoint = next(iter(gpt_image_credentials().endpoints()), None)
     if (endpoint and engine == MAI_IMAGE
