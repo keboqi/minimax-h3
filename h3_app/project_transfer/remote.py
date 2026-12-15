@@ -1123,7 +1123,10 @@ def _download_archive_tail(
         max_range_workers,
         (remaining + _pkg._ARCHIVE_FIRST_RANGE_BYTES - 1) // _pkg._ARCHIVE_FIRST_RANGE_BYTES,
     )
-    span = (total - start + workers - 1) // workers
+    # Cap each range slice at 4 MiB so fast workers keep claiming chunks via
+    # _transfer_ranges instead of sitting idle behind a single slow tail stream.
+    max_slice = max(4 << 20, _pkg._ARCHIVE_FIRST_RANGE_BYTES)
+    span = min(max_slice, (total - start + workers - 1) // workers)
     done = start
     lock = threading.Lock()
 

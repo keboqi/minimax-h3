@@ -560,7 +560,7 @@ def _video_slot_markup(video: dict[str, Any] | None, *, video_url: str, duration
     is_full = "true" if (rect["w"] >= 90.0 and rect["h"] >= 90.0) else "false"
     markup = f"""
     <div class="hf-video-wrap" data-optional="true" data-full="{is_full}" data-start="{v_start}" data-duration="{v_dur}" data-trim="{v_trim}" style="{style}">
-      <video class="hf-video" data-optional="true" data-start="{v_start}" data-duration="{v_dur}" data-trim="{v_trim}"{src_attr}{muted_attr} playsinline preload="auto" style="width:100%;height:100%;object-fit:{rect['fit']};border-radius:{rect['radius']}px;"></video>
+      <video class="hf-video" data-optional="true" data-start="{v_start}" data-duration="{v_dur}" data-trim="{v_trim}"{src_attr}{muted_attr} loop playsinline preload="auto" style="width:100%;height:100%;object-fit:{rect['fit']};border-radius:{rect['radius']}px;"></video>
       <div class="hf-video-placeholder" aria-hidden="true">
         <span class="hf-vp-tag">PLANNED VIDEO SLOT · HIDDEN AT RUNTIME</span>
         <strong class="hf-vp-desc">{desc}</strong>
@@ -689,7 +689,11 @@ _COMMON_RUNTIME_SCRIPT = """
         if (!video.paused) video.pause();
         return Promise.resolve();
       }
-      const target = Math.max(0, localTime - start + trim);
+      let target = Math.max(0, localTime - start + trim);
+      const vDur = Number.isFinite(video.duration) && video.duration > 0.2 ? video.duration : 0;
+      if (vDur > 0 && target > vDur - 0.05) {
+        target = video.loop ? (target % Math.max(0.2, vDur - 0.05)) : Math.max(0, vDur - 0.05);
+      }
       const exact = Boolean(opts && opts.exact);
       if (exact) {
         if (!video.paused) video.pause();
