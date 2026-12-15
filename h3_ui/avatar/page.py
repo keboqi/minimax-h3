@@ -112,6 +112,7 @@ STATIC = Path(__file__).with_name("page")
 STATIC_TYPES = {
     "app.js": "application/javascript",
     "virtual_hosts.js": "application/javascript",
+    "virtual_hosts_live.js": "application/javascript",
     "app.css": "text/css",
 }
 ROUTE = "/avatar"
@@ -1535,11 +1536,12 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             unversioned_cache="private, max-age=3600",
         )
 
-    # --- Shared 2D Virtual Host (`.bcpuppet`) Manager Routes ---
+    # --- Shared 2D Virtual Host (`.bcpuppet`) Manager & Live Interactive Routes ---
     from h3_app.virtual_hosts import store as podcast_avatars
+    from ..virtual_hosts.live_routes import install_virtual_host_live_routes
     from ..virtual_hosts.routes import install_avatar_routes
 
-    vh_runs = ProgressRuns(busy="A Virtual Host creation job is already running.")
+    vh_runs = ProgressRuns(busy="A Virtual Host job is already running.")
 
     @app.post(f"{API}/avatars/compact", include_in_schema=False)
     @guarded
@@ -1580,5 +1582,13 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         services=services,
         launch_job=vh_runs.launch_job,
         set_run_progress=vh_runs.update,
+        public_run=vh_runs.public_run,
+    )
+    install_virtual_host_live_routes(
+        app,
+        api=API,
+        services=services,
+        avatar_store=lambda: podcast_avatars.VirtualHostStore.for_runtime(services.runtime()),
+        launch_job=vh_runs.launch_job,
         public_run=vh_runs.public_run,
     )

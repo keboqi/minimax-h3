@@ -2600,7 +2600,7 @@ void main() {
     });
   }
 
-  // ---- Single-Host Interactive Audition Preview (Step 2 "Try Avatar") ----
+  // ---- Single-Host Interactive Audition & Live Conversation Preview ----
   function createSingleHostPreview({ canvas, small = false, apiBase = "/podcast/api", onStateChange = () => {}, onLoadState = () => {} }) {
     const renderer = new PuppetCanvasRenderer(canvas);
     const rig = new HostRigState(-1, 2.31);
@@ -2609,7 +2609,7 @@ void main() {
     const preview = {
       avatarId: "",
       playing: false,
-      mode: "idle", // "idle" | "audio" | "demo"
+      mode: "idle", // "idle" | "audio" | "demo" | "live"
       audioEl: null,
       ctx: null,
       srcNode: null,
@@ -2617,6 +2617,9 @@ void main() {
       timeData: null,
       freqData: null,
       demoEndAt: 0,
+      liveBuf: [],
+      liveClockProvider: null,
+      livePartnerOpen: 0,
       _raf: 0,
       _lastPerf: 0,
       _idleClock: 0,
@@ -2679,12 +2682,74 @@ void main() {
     }
 
     const setHost = createHostSelection(renderer, apiBase, small, (id, loading, error) => {
-      if (preview.playing && preview.avatarId !== id) stop();
+      if (preview.playing && preview.mode !== "live" && preview.avatarId !== id) stop();
       preview.avatarId = id;
       preview.loading = loading;
       preview.error = error;
       onLoadState(id, loading, error, renderer.puppet?.model.quality);
     });
+
+    function clearLiveBuffer() {
+      preview.liveBuf.length = 0;
+    }
+
+    function pushLiveFrame(msg) {
+      if (!msg) return;
+      const tEnd = Number(msg.elapsed_s || 0);
+      const tickDur = 3200 / 24000;
+      const tStart = Math.max(0, tEnd - tickDur);
+      const env = Array.isArray(msg.env) && msg.env.length ? msg.env : [clamp((msg.rms || 0) * 6, 0, 1)];
+      const vis = Array.isArray(msg.vis) && msg.vis.length ? msg.vis : [0];
+      const userRms = Number(msg.user_rms || 0);
+      const partnerOpen = userRms <= 0.01 ? 0 : clamp(Math.pow((userRms - 0.01) / 0.14, 0.72), 0, 1);
+      const n = env.length;
+      const subDur = tickDur / n;
+      for (let i = 0; i < n; i++) {
+        preview.liveBuf.push({
+          t: tStart + i * subDur,
+          m: Number(env[i] || 0),
+          v: Number(vis[Math.min(i, vis.length - 1)] || 0),
+          p: partnerOpen,
+          txt: i === 0 ? String(msg.text || "") : "",
+        });
+      }
+      if (preview.liveBuf.length > 320) {
+        preview.liveBuf.splice(0, preview.liveBuf.length - 320);
+      }
+    }
+
+    function _sampleLive(clockSec) {
+      const buf = preview.liveBuf;
+      if (!buf.length) {
+        return {
+          selfIn: { mouthOpen: 0, vowel: 0, textDelta: "" },
+          partnerIn: { mouthOpen: preview.livePartnerOpen, vowel: 0 },
+        };
+      }
+      const latestT = buf[buf.length - 1].t;
+      const targetT = (Number.isFinite(clockSec) && clockSec > 0 && clockSec <= latestT + 0.35)
+        ? clockSec
+        : latestT;
+      let lo = 0;
+      let hi = buf.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (buf[mid].t <= targetT) lo = mid;
+        else hi = mid - 1;
+      }
+      const f = buf[lo];
+      let textDelta = "";
+      for (let i = Math.max(0, lo - 6); i <= lo; i++) {
+        if (buf[i].txt) {
+          textDelta += buf[i].txt;
+          buf[i].txt = "";
+        }
+      }
+      return {
+        selfIn: { mouthOpen: f.m, vowel: f.v, textDelta },
+        partnerIn: { mouthOpen: Math.max(f.p, preview.livePartnerOpen), vowel: 0 },
+      };
+    }
 
     function stop() {
       if (preview.audioEl) {
@@ -2693,7 +2758,28 @@ void main() {
       preview.playing = false;
       preview.mode = "idle";
       preview.demoEndAt = 0;
+      preview.liveClockProvider = null;
+      preview.livePartnerOpen = 0;
+      clearLiveBuffer();
       onStateChange(false, "idle");
+    }
+
+    function startLive(clockProvider = null) {
+      stop();
+      preview.playing = true;
+      preview.mode = "live";
+      preview.liveClockProvider = typeof clockProvider === "function" ? clockProvider : null;
+      onStateChange(true, "live");
+      rig.triggerReaction("smile", 1.2, -3);
+    }
+
+    function stopLive() {
+      if (preview.mode === "live") stop();
+    }
+
+    function setLivePartnerLevel(rmsVal) {
+      const r = Number(rmsVal || 0);
+      preview.livePartnerOpen = r <= 0.01 ? 0 : clamp(Math.pow((r - 0.01) / 0.14, 0.72), 0, 1);
     }
 
     async function playAudioUrl(url) {
@@ -2737,7 +2823,15 @@ void main() {
         preview._idleClock += dt;
 
         let selfIn = { mouthOpen: 0, vowel: 0 };
-        if (preview.playing && preview.mode === "audio") {
+        let partnerIn = dummyPartner;
+        let clockSec = preview._idleClock;
+        if (preview.playing && preview.mode === "live") {
+          const audioClock = preview.liveClockProvider ? preview.liveClockProvider() : 0;
+          const sampled = _sampleLive(audioClock);
+          selfIn = sampled.selfIn;
+          partnerIn = sampled.partnerIn;
+          if (Number.isFinite(audioClock) && audioClock > 0) clockSec = audioClock;
+        } else if (preview.playing && preview.mode === "audio") {
           selfIn = _sampleAudioMouth();
         } else if (preview.playing && preview.mode === "demo") {
           if (preview._idleClock >= preview.demoEndAt) {
@@ -2753,7 +2847,7 @@ void main() {
           }
         }
         rig.mirrored = renderer.flipX;
-        rig.step(dt, preview._idleClock, selfIn, dummyPartner);
+        rig.step(dt, clockSec, selfIn, partnerIn);
         renderer.render(rig, { speakingGlow: rig.speechEnergy });
       };
       preview._raf = requestAnimationFrame(frame);
@@ -2767,6 +2861,11 @@ void main() {
       setHost,
       playAudioUrl,
       playDemoSpeech,
+      startLive,
+      stopLive,
+      pushLiveFrame,
+      clearLiveBuffer,
+      setLivePartnerLevel,
       stop,
       startLoop,
       triggerReaction,

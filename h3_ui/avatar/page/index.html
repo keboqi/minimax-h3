@@ -53,6 +53,13 @@
         </button>
         <button type="button" class="btn danger" id="interrupt-btn" hidden>Interrupt</button>
         <button type="button" class="btn primary h3-primary-action" id="generate-btn" data-video-mode>Generate Avatar</button>
+        <div class="seg" role="group" aria-label="Virtual Hosts view" id="vh-mode-seg" data-vh-mode hidden>
+          <button type="button" class="seg-btn" data-vh-view="library" aria-pressed="true">Library &amp; Rig</button>
+          <button type="button" class="seg-btn" data-vh-view="live" aria-pressed="false">
+            <span class="vh-mode-dot" id="vh-mode-live-dot" hidden aria-hidden="true"></span>
+            <span>Talk Live</span>
+          </button>
+        </div>
         <button type="button" class="btn" id="btn-vh-upload" data-vh-mode hidden>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           <span>Import .bcpuppet</span>
@@ -301,12 +308,13 @@
 
   </main>
 
-  <!-- Shared 2D Virtual Hosts (.bcpuppet) Manager Workspace -->
-  <section id="virtual-hosts-workspace" class="vh-workspace" aria-label="Virtual Hosts library" hidden>
+  <!-- Shared 2D Virtual Hosts (.bcpuppet) Manager & Live Talk Workspace -->
+  <section id="virtual-hosts-workspace" class="vh-workspace" data-vh-view="library" aria-label="Virtual Hosts library" hidden>
     <input type="file" id="vh-upload-input" accept=".bcpuppet,.zip" hidden>
+    <input type="file" id="vh-live-voice-file" accept=".wav,.mp3,.flac,.ogg,.m4a,.aac,.opus,.webm" hidden>
 
-    <!-- LEFT COLUMN: Virtual Host Library -->
-    <div class="vh-col-left card">
+    <!-- LEFT COLUMN (Library mode): Virtual Host Library -->
+    <div class="vh-col-left card" id="vh-library-col">
       <div class="row between tight wrap">
         <div class="row tight wrap">
           <h2>Host Library</h2>
@@ -353,6 +361,10 @@
             <span class="pill quiet-pill" id="vh-detail-source" hidden></span>
           </div>
           <div class="small muted mono" id="vh-detail-meta">Click any portrait on the left to preview live 2D lip-sync &amp; eye/head motion.</div>
+        </div>
+        <div class="row tight" id="vh-live-host-bar" hidden>
+          <select id="vh-live-host-select" class="field tight" aria-label="Switch virtual host"></select>
+          <button type="button" class="btn compact quiet" id="btn-vh-back-library">Library</button>
         </div>
         <div class="row tight" id="vh-custom-actions" hidden>
           <button type="button" class="btn compact vh-layers-trigger" id="btn-vh-edit-layers">
@@ -413,13 +425,19 @@
         </div>
       </div>
 
-      <!-- Expression & Demo Speech Console -->
-      <div class="vh-stage-footer">
+      <!-- Expression & Demo Speech Console (Library & Rig Mode) -->
+      <div class="vh-stage-footer" id="vh-preview-footer">
         <div class="vh-expr-row">
-          <button type="button" class="btn primary" id="btn-vh-demo">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-            <span id="btn-vh-demo-text">Try Demo Speech</span>
-          </button>
+          <div class="row tight wrap">
+            <button type="button" class="btn primary" id="btn-vh-open-live">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+              <span id="btn-vh-open-live-label">Talk Live</span>
+            </button>
+            <button type="button" class="btn" id="btn-vh-demo">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              <span id="btn-vh-demo-text">Try Demo Speech</span>
+            </button>
+          </div>
           <div class="row tight wrap" role="group" aria-label="Expression triggers">
             <button type="button" class="btn compact" id="btn-vh-smile">Smile</button>
             <button type="button" class="btn compact" id="btn-vh-surprised">Surprised</button>
@@ -435,7 +453,289 @@
           <p class="small" id="vh-detail-look"></p>
         </div>
       </div>
+
+      <!-- Live Talk Call Controls, Meters & Transcript (Talk Live Mode) -->
+      <div class="vh-stage-footer vh-live-dock" id="vh-live-stage-dock" hidden>
+        <div class="row between tight wrap">
+          <div class="row tight wrap">
+            <button type="button" class="btn primary h3-primary-action" id="btn-vh-live-start">Go Live &amp; Talk</button>
+            <button type="button" class="btn danger" id="btn-vh-live-stop" hidden>End Call</button>
+            <span class="pill quiet-pill mono" id="vh-live-clock">00:00</span>
+          </div>
+          <div class="row tight wrap">
+            <div class="seg" role="group" aria-label="Microphone mode" id="vh-live-vad-seg">
+              <button type="button" class="seg-btn" data-vad="auto" aria-pressed="true">Open Mic</button>
+              <button type="button" class="seg-btn" data-vad="ptt" aria-pressed="false">Push-to-Talk</button>
+            </div>
+            <button type="button" class="btn compact" id="btn-vh-live-mic-mute" aria-pressed="false" disabled>Mic Live</button>
+          </div>
+        </div>
+
+        <button type="button" class="btn vh-ptt-btn" id="btn-vh-live-ptt" hidden disabled>Hold to Talk (Space)</button>
+
+        <div class="vh-meters-row">
+          <div class="vh-meter-item">
+            <span class="small muted mono">MIC</span>
+            <div class="vh-meter-track"><div class="vh-meter-fill is-user" id="vh-live-mic-meter"></div></div>
+          </div>
+          <div class="vh-meter-item">
+            <span class="small muted mono">HOST</span>
+            <div class="vh-meter-track"><div class="vh-meter-fill is-host" id="vh-live-host-meter"></div></div>
+          </div>
+          <div class="row tight">
+            <button type="button" class="btn compact quiet" id="btn-vh-live-speaker-mute" aria-pressed="false">Speaker</button>
+            <input type="range" id="vh-live-vol" min="0" max="1.8" step="0.05" value="1" class="vh-vol-slider" aria-label="Host volume">
+          </div>
+        </div>
+
+        <div class="row tight wrap" role="group" aria-label="Live expression nudges">
+          <span class="small muted">React:</span>
+          <button type="button" class="btn compact quiet" data-vh-expr="smile">Smile</button>
+          <button type="button" class="btn compact quiet" data-vh-expr="surprised">Surprised</button>
+          <button type="button" class="btn compact quiet" data-vh-expr="shy">Shy</button>
+          <button type="button" class="btn compact quiet" data-vh-expr="angry">Angry</button>
+          <button type="button" class="btn compact quiet" data-vh-expr="sad">Sad</button>
+          <button type="button" class="btn compact quiet" data-vh-expr="nod">Nod</button>
+        </div>
+
+        <div class="vh-transcript" id="vh-live-transcript" aria-live="polite">
+          <div class="vh-live-marker mono">Choose a voice, backend &amp; persona on the right, then click Go Live &amp; Talk.</div>
+        </div>
+
+        <div class="row tight">
+          <input type="text" id="vh-live-chat-input" class="field tight" style="flex:1" placeholder="Type a message to the virtual host… (Enter to send)" disabled>
+          <button type="button" class="btn primary compact" id="btn-vh-live-send" disabled>Send</button>
+        </div>
+      </div>
     </aside>
+
+    <!-- RIGHT COLUMN (Talk Live mode): Voice, Realtime Backend, Persona Presets & Runtime Beats -->
+    <div class="vh-live-console stack" id="vh-live-console-col" hidden>
+
+      <!-- Card 1: Voice & Realtime Backend -->
+      <div class="card vh-live-card">
+        <div class="row between tight wrap">
+          <div class="row tight wrap">
+            <h2>Voice &amp; Realtime Backend</h2>
+            <span class="pill quiet-pill mono" id="vh-live-vram-pill">Server: idle</span>
+          </div>
+          <div class="row tight">
+            <button type="button" class="btn compact quiet" id="btn-vh-live-serving-toggle" aria-expanded="false" aria-controls="vh-live-serving-adv">Serving Settings</button>
+            <button type="button" class="btn compact quiet" id="btn-vh-live-evict" title="Unload active realtime backend from GPU VRAM" disabled>Free VRAM</button>
+          </div>
+        </div>
+
+        <div class="vh-grid-2">
+          <label class="stack" style="gap:4px">
+            <span class="small muted">Realtime Backend</span>
+            <select id="vh-live-backend" class="field tight" aria-label="Realtime backend"></select>
+          </label>
+          <label class="stack" style="gap:4px">
+            <span class="small muted">Model Checkpoint</span>
+            <select id="vh-live-model" class="field tight" aria-label="Model checkpoint"></select>
+          </label>
+        </div>
+
+        <div class="row tight wrap" id="vh-live-backend-caps"></div>
+
+        <div class="stack" style="gap:4px">
+          <div class="row between tight">
+            <span class="small muted">Host Voice Preset (shared with Podcast &amp; Soundstage)</span>
+            <div class="row tight">
+              <button type="button" class="btn compact quiet" id="btn-vh-live-voice-preview" disabled title="Audition voice on puppet stage">▶ Preview</button>
+              <button type="button" class="btn compact quiet" id="btn-vh-live-voice-upload" title="Upload a 3s–3m voice reference clip">Upload Clip</button>
+              <button type="button" class="btn compact quiet" id="btn-vh-live-voice-refresh" title="Refresh shared voices">Refresh</button>
+            </div>
+          </div>
+          <select id="vh-live-voice" class="field tight" aria-label="Host voice preset"></select>
+        </div>
+
+        <div id="vh-live-serving-adv" class="vh-adv-drawer stack" hidden>
+          <div class="vh-grid-2">
+            <label class="stack" style="gap:4px">
+              <span class="small muted">Context Window / Slots</span>
+              <select id="vh-live-ctx" class="field tight"></select>
+            </label>
+            <label class="stack" style="gap:4px">
+              <span class="small muted">Your Display Name</span>
+              <input type="text" id="vh-live-user-name" class="field tight" maxlength="40" value="You" placeholder="You">
+            </label>
+          </div>
+          <div class="vh-grid-2">
+            <label class="stack" style="gap:4px">
+              <span class="small muted">Remote Server URL (optional · overrides local GPU)</span>
+              <input type="url" id="vh-live-endpoint" class="field tight mono" placeholder="e.g. ws://host:8765 or http://host:8098">
+            </label>
+            <label class="stack" style="gap:4px">
+              <span class="small muted">Local Port Override</span>
+              <input type="number" id="vh-live-port" class="field tight mono" min="1024" max="65535" placeholder="8765">
+            </label>
+          </div>
+          <label class="inline small">
+            <input type="checkbox" id="vh-live-greet-start" checked>
+            <span>Have the virtual host greet me automatically when going live</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Card 2: Persona Presets & Live Direction -->
+      <div class="card vh-live-card">
+        <div class="row between tight wrap">
+          <div class="row tight wrap">
+            <h2>Persona Presets &amp; Direction</h2>
+          </div>
+          <div class="row tight wrap">
+            <button type="button" class="btn primary compact" id="btn-vh-live-pivot" disabled title="Apply updated persona, context, or language on air">Apply Live Pivot</button>
+            <button type="button" class="btn compact vh-layers-trigger" id="btn-vh-persona-drawer-toggle" aria-expanded="false" aria-controls="vh-persona-drawer">Generate &amp; Manage</button>
+          </div>
+        </div>
+
+        <div class="row tight wrap">
+          <select id="vh-live-persona-select" class="field tight" style="flex:1;min-width:190px" aria-label="Persona preset"></select>
+          <button type="button" class="btn compact" id="btn-vh-persona-save">Save</button>
+          <button type="button" class="btn compact quiet" id="btn-vh-persona-save-as">Save As</button>
+          <button type="button" class="btn compact quiet" id="btn-vh-persona-new">+ New</button>
+        </div>
+
+        <!-- Collapsible Persona Generator & Manager Drawer -->
+        <div id="vh-persona-drawer" class="vh-persona-drawer stack" hidden>
+          <div class="row between tight wrap">
+            <div class="seg" role="group" aria-label="Persona drawer mode" id="vh-persona-drawer-tabs">
+              <button type="button" class="seg-btn" data-pdrawer-tab="generate" aria-pressed="true">AI Generate New</button>
+              <button type="button" class="seg-btn" data-pdrawer-tab="manage" aria-pressed="false">Manage Existing</button>
+            </div>
+            <button type="button" class="btn compact quiet" id="btn-vh-persona-reset">Restore Built-ins</button>
+          </div>
+
+          <!-- Generate Tab -->
+          <div id="vh-pdrawer-generate" class="stack" style="gap:9px">
+            <div id="vh-persona-llm-banner"></div>
+            <div class="vh-grid-2">
+              <label class="stack" style="gap:4px">
+                <span class="small muted">Language</span>
+                <select id="vh-persona-llm-lang" class="field tight"></select>
+              </label>
+              <label class="stack" style="gap:4px">
+                <span class="small muted">Tone / Relationship Hint (optional)</span>
+                <input type="text" id="vh-persona-llm-tone" class="field tight" placeholder="e.g. witty mentor, playful best friend, deadpan detective">
+              </label>
+            </div>
+            <label class="stack" style="gap:4px">
+              <span class="small muted">Persona Concept / Role Idea</span>
+              <textarea id="vh-persona-llm-idea" class="field" rows="2" placeholder="e.g. A cozy midnight ramen chef in Neo-Tokyo who gives surprisingly wise life and creative advice"></textarea>
+            </label>
+            <label class="stack" style="gap:4px">
+              <span class="small muted">Setting / Lore / Topics Hint (optional)</span>
+              <input type="text" id="vh-persona-llm-ctx" class="field tight" placeholder="e.g. Rainy alley counter at 2 AM, jazz playing softly, talks film &amp; storytelling">
+            </label>
+            <div class="seg" role="group" aria-label="LLM mode" id="vh-persona-llm-tabs">
+              <button type="button" class="seg-btn" data-pllm-tab="built" aria-pressed="true">Built-in LLM</button>
+              <button type="button" class="seg-btn" data-pllm-tab="paste" aria-pressed="false">Copy Prompt / Paste JSON</button>
+            </div>
+            <div id="vh-pllm-built" class="row tight">
+              <button type="button" class="btn primary compact" id="btn-vh-persona-llm-generate">Generate &amp; Save Persona</button>
+              <span class="small muted">Uses the selected virtual host’s name &amp; appearance automatically.</span>
+            </div>
+            <div id="vh-pllm-paste" class="stack" style="gap:7px" hidden>
+              <div class="row tight">
+                <button type="button" class="btn compact" id="btn-vh-persona-llm-copy">Copy Generator Prompt</button>
+                <span class="small muted">Paste into any LLM, then paste the JSON reply below:</span>
+              </div>
+              <textarea id="vh-persona-llm-paste" class="field mono" rows="3" placeholder="{ &quot;name&quot;: &quot;...&quot;, &quot;persona&quot;: &quot;...&quot;, &quot;beats&quot;: [...] }"></textarea>
+              <button type="button" class="btn primary compact" id="btn-vh-persona-llm-parse">Parse &amp; Save Persona</button>
+            </div>
+          </div>
+
+          <!-- Manage Existing Tab -->
+          <div id="vh-pdrawer-manage" class="stack" style="gap:7px" hidden>
+            <div id="vh-persona-manage-list" class="vh-persona-manage-list stack"></div>
+          </div>
+        </div>
+
+        <!-- Editable Active Persona Fields -->
+        <div class="vh-grid-3">
+          <label class="stack" style="gap:4px">
+            <span class="small muted">Role / Vibe</span>
+            <input type="text" id="vh-live-role" class="field tight" placeholder="e.g. Late-Night Creative Partner">
+          </label>
+          <label class="stack" style="gap:4px">
+            <span class="small muted">Language</span>
+            <select id="vh-live-lang" class="field tight"></select>
+          </label>
+          <label class="stack" style="gap:4px">
+            <span class="small muted">Reactivity / Backchannels</span>
+            <select id="vh-live-backchannel" class="field tight">
+              <option value="low">Low (calm listener)</option>
+              <option value="mid" selected>Medium (balanced)</option>
+              <option value="high">High (lively interjections)</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="stack" style="gap:4px">
+          <span class="small muted">Persona &amp; Speaking Style</span>
+          <textarea id="vh-live-persona-text" class="field" rows="3" placeholder="Personality, speaking rhythm, humor, and how this host engages with you…"></textarea>
+        </label>
+
+        <div class="vh-grid-2">
+          <label class="stack" style="gap:4px">
+            <span class="small muted">Relationship to You</span>
+            <textarea id="vh-live-relationship" class="field" rows="2" placeholder="How the host relates to you…"></textarea>
+          </label>
+          <label class="stack" style="gap:4px">
+            <span class="small muted">Setting &amp; Shared Context</span>
+            <textarea id="vh-live-context" class="field" rows="2" placeholder="Shared setting, lore, or topic context…"></textarea>
+          </label>
+        </div>
+
+        <div class="vh-grid-2">
+          <label class="stack" style="gap:4px">
+            <span class="small muted">Opening Greeting Direction</span>
+            <input type="text" id="vh-live-greeting" class="field tight" placeholder="How the host welcomes you on air…">
+          </label>
+          <label class="stack" style="gap:4px">
+            <div class="row between tight">
+              <span class="small muted">Guidance Scale</span>
+              <span class="small mono muted" id="vh-live-cfg-val">1.70</span>
+            </div>
+            <input type="range" id="vh-live-cfg" min="1.5" max="1.9" step="0.05" value="1.7">
+          </label>
+        </div>
+      </div>
+
+      <!-- Card 3: Runtime Beats (Backend-Aware) -->
+      <div class="card vh-live-card" id="vh-live-beats-card">
+        <div class="row between tight wrap">
+          <div class="row tight wrap">
+            <h2>Runtime Beats</h2>
+            <span class="pill good mono" id="vh-live-beats-badge">Live Inject · Zero Reconnect</span>
+            <span class="small muted mono" id="vh-live-beats-count">0 beats</span>
+          </div>
+          <div class="row tight">
+            <button type="button" class="btn compact" id="btn-vh-live-beat-add">+ Add Beat</button>
+            <button type="button" class="btn compact quiet" id="btn-vh-live-beats-clear" hidden>Clear</button>
+          </div>
+        </div>
+
+        <!-- Shown when Haru is selected -->
+        <div id="vh-live-beats-unsupported" class="vh-beats-notice" hidden>
+          <div class="stack" style="gap:3px;flex:1">
+            <strong class="small">Runtime Beats require AmphionLive-1.0 or Fish Audio Realtime1-Mini</strong>
+            <span class="small muted">Haru does not support inline mid-call beat injection — use <strong>Apply Live Pivot</strong> above to shift persona/context on Haru, or switch backend for instant zero-reconnect beats.</span>
+          </div>
+          <button type="button" class="btn compact" id="btn-vh-switch-amphion">Switch to AmphionLive</button>
+        </div>
+
+        <!-- Shown when AmphionLive or Fish Realtime1-Mini is selected -->
+        <div id="vh-live-beats-editor" class="stack" style="gap:9px">
+          <div class="row tight">
+            <input type="text" id="vh-live-quick-beat-input" class="field tight" style="flex:1" placeholder="Improvise a live director beat right now (e.g. Suddenly reveal a secret plot twist)…">
+            <button type="button" class="btn primary compact" id="btn-vh-live-quick-beat" disabled>▶ Inject Beat</button>
+          </div>
+          <div id="vh-live-beats-list" class="stack" style="gap:8px"></div>
+        </div>
+      </div>
+    </div>
   </section>
 </div>
 

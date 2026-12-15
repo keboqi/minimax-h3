@@ -1,4 +1,5 @@
 // Shared 2D Virtual Host (.bcpuppet) Library & Creator Manager for Avatar Studio (/avatar/)
+import { initVirtualHostLive } from "./virtual_hosts_live.js";
 
 const $ = (id) => document.getElementById(id);
 const h = (tag, attrs = {}, children = []) => {
@@ -125,6 +126,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
   let prefillRefFile = null;
   let prefillApplied = false;
   let pendingPrefillStyle = "";
+  let liveTalk = null;
 
   const isModelUsable = (modelId, listKey = "base_models") => {
     const canGpu = Boolean(isGpu?.());
@@ -206,17 +208,23 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
           if ($("btn-vh-" + action)) $("btn-vh-" + action).disabled = !id || loading || Boolean(error);
         }
       },
-      onStateChange: (playing) => {
+      onStateChange: (playing, mode) => {
+        const isDemo = Boolean(playing && mode === "demo");
+        const isLive = Boolean(playing && mode === "live");
         if ($("btn-vh-demo-text")) {
-          $("btn-vh-demo-text").textContent = playing ? "Stop Demo" : "Try Demo Speech";
+          $("btn-vh-demo-text").textContent = isDemo ? "Stop Demo" : "Try Demo Speech";
         } else if ($("btn-vh-demo")) {
-          $("btn-vh-demo").textContent = playing ? "Stop Demo" : "Try Demo Speech";
+          $("btn-vh-demo").textContent = isDemo ? "Stop Demo" : "Try Demo Speech";
         }
         if ($("vh-viseme-bar")) $("vh-viseme-bar").classList.toggle("is-live", Boolean(playing));
         if ($("vh-stage-tag")) {
-          $("vh-stage-tag").textContent = playing ? "LIVE DEMO · 30 HZ VISEME SYNC" : "LIVE STAGE · 30 HZ RIG";
+          $("vh-stage-tag").textContent = isLive
+            ? "ON AIR · LIVE CONVERSATION"
+            : (playing ? "LIVE DEMO · 30 HZ VISEME SYNC" : "LIVE STAGE · 30 HZ RIG");
         }
-        if ($("vh-load-status") && playing) {
+        if ($("vh-load-status") && isLive) {
+          $("vh-load-status").textContent = "On Air · Real-time 30 Hz lip-sync & listening active";
+        } else if ($("vh-load-status") && playing) {
           $("vh-load-status").textContent = "Speaking · Live 30 Hz viseme sync active";
         } else if ($("vh-load-status") && !playing) {
           $("vh-load-status").textContent = "Idle · Natural blink & subtle head breath";
@@ -271,6 +279,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     if (pv) {
       await pv.setHost({ avatar_id: item?.id, asset_rev: item?.asset_rev, flip_x: flipX, forceReload });
     }
+    liveTalk?.onHostChanged();
   };
 
   const renderGallery = () => {
@@ -331,6 +340,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     await hosts.loadCatalog(true);
     const target = hosts.findAvatar(preferredId) || hosts.findAvatar(selectedId) || hosts.getCatalog()[0];
     await selectHost(target?.id);
+    liveTalk?.onCatalogChanged();
   };
 
   // --- Creator Modal ---
@@ -730,6 +740,29 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
   const bindOnce = () => {
     if (initialized) return;
     initialized = true;
+
+    liveTalk = initVirtualHostLive({
+      apiBase,
+      req,
+      waitForVhRun,
+      toast,
+      isGpu,
+      getSelectedHost: () => hosts.findAvatar(selectedId),
+      getCatalog: () => hosts.getCatalog(),
+      selectHostById: (id) => selectHost(id),
+      getStagePreview: () => ensureStage(),
+    });
+    liveTalk.init();
+
+    document.querySelectorAll?.("[data-vh-expr]")?.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const expr = btn.dataset.vhExpr;
+        const pv = ensureStage();
+        if (!pv) return;
+        if (expr === "nod") pv.triggerReaction("", 0.6, -9);
+        else pv.triggerReaction(expr, 1.8, expr === "surprised" ? 6 : -3);
+      });
+    });
 
     req("GET", "/avatars/create/config").then((cfg) => {
       createConfig = cfg || null;
@@ -1655,6 +1688,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     },
     hide() {
       if ($("virtual-hosts-workspace")) $("virtual-hosts-workspace").hidden = true;
+      liveTalk?.stopCall(true);
       stagePreview?.stop();
     },
     refresh,
