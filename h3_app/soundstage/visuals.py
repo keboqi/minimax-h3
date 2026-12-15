@@ -3,12 +3,12 @@
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 from itertools import count
 import json
 from pathlib import Path
-from shutil import copyfile
+from shutil import copyfile, copytree
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -82,6 +82,9 @@ class Shot:
     tagged: str = ""
     id: str = ""  # Stable across timing changes and wording corrections.
     transition: str = ""  # Canonical transition ID ("cut", "dissolve", "depth_dissolve", "rack_dissolve", "whip_pan").
+    mode: str = "image"  # Visual mode: "image" (Image + VFX), "motion" (HyperFrame), or "hybrid".
+    hyperframe: dict | None = field(default=None, hash=False)
+    video: dict | None = field(default=None, hash=False)
 
 
 def shot_transition(shot: Shot) -> str:
@@ -470,9 +473,24 @@ def match_stills(shots, record):
             else by_time.get((shot.first, shot.frames)) for shot in shots]
 
 
+def carry_shot_assets(previous_audio, audio, root):
+    """Carry HyperFrame bundles and attached shot videos when a mix moves to a new audio file."""
+    if not previous_audio or not audio or Path(previous_audio) == Path(audio):
+        return
+    src_folder = stills_dir(previous_audio, root)
+    dst_folder = stills_dir(audio, root)
+    for sub in ("hyperframes", "videos"):
+        src_sub = src_folder / sub
+        if src_sub.is_dir():
+            dst_sub = dst_folder / sub
+            dst_sub.parent.mkdir(parents=True, exist_ok=True)
+            copytree(src_sub, dst_sub, dirs_exist_ok=True)
+
+
 def rebind_stills(audio, root, shots, *, previous_audio=None, previous_shots=None):
     """Move existing drawings to a new clock, including a regenerated mix's new file."""
     previous_audio = previous_audio or audio
+    carry_shot_assets(previous_audio, audio, root)
     record = read_stills(previous_audio, root)
     if record is None:
         return
@@ -550,7 +568,12 @@ def retime_stills(audio, root, shots):
 
 
 def shot_status(shot, still):
-    """``drawn``, ``changed`` (drawn from another prompt) or ``todo`` (nothing drawn for its time)."""
+    """``drawn``, ``changed`` (drawn from another prompt) or ``todo`` (nothing drawn for its time).
+
+    Pure ``motion`` (HyperFrame) shots do not require a drawn still image and are ready immediately.
+    """
+    if getattr(shot, "mode", "image") == "motion":
+        return "drawn"
     if still is None:
         return "todo"
     return "drawn" if still.get("prompt") == shot.prompt and not still.get("portrait_stale") else "changed"
@@ -629,11 +652,16 @@ def portrait_keys(saved, style):
 
 
 def chosen_shots(shots, stills, only):
-    """The shot indexes a drawing draws: ``all``, ``missing``, or a list of indexes."""
+    """The shot indexes a drawing draws: ``all``, ``missing``, or a list of indexes.
+
+    Pure ``motion`` (HyperFrame) shots need no illustrated still image, so ``all`` and ``missing``
+    skip them automatically.
+    """
     if only in (None, "all"):
-        return list(range(len(shots)))
+        return [i for i, shot in enumerate(shots) if getattr(shot, "mode", "image") != "motion"]
     if only == "missing":
-        return [i for i, (shot, still) in enumerate(zip(shots, stills)) if shot_status(shot, still) != "drawn"]
+        return [i for i, (shot, still) in enumerate(zip(shots, stills))
+                if getattr(shot, "mode", "image") != "motion" and shot_status(shot, still) != "drawn"]
     if not isinstance(only, list) or not only or not all(type(i) is int and 0 <= i < len(shots) for i in only):
         raise H3Error("Those shots are not in the current shot plan. Reload the page and try again.")
-    return sorted(set(only))
+    return sorted({i for i in only if getattr(shots[i], "mode", "image") != "motion"})

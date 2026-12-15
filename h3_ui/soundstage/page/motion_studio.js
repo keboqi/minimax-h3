@@ -1,0 +1,734 @@
+/**
+ * HyperFrame Motion Studio dialog & Media Library Video Picker dialog for Soundstage.
+ */
+
+export function createMotionStudio({
+  state,
+  $,
+  h,
+  API,
+  api,
+  named,
+  clock,
+  editShot,
+  videoCall,
+  writerService,
+  toast,
+  onUpdated,
+}) {
+  let activeShotIndex = 0;
+  let activeTab = "video";
+  let previewMode = "authoring"; // "authoring" | "runtime"
+  let studioTime = 0;
+  let playing = false;
+  let rafId = 0;
+  let lastTick = 0;
+  let sourceState = {loading: false, html: "", revisions: [], warnings: [], shotId: ""};
+  let aiBusy = false;
+
+  const currentRow = () => state.project?.video?.plan?.rows?.[activeShotIndex] || null;
+  const templates = () => state.boot?.video?.hyperframe_templates || [];
+  const presets = () => state.boot?.video?.video_layout_presets || [
+    {id: "full", label: "Full frame", x: 0, y: 0, w: 100, h: 100, radius: 0, fit: "cover"},
+    {id: "split", label: "Split right", x: 50, y: 8, w: 46, h: 84, radius: 14, fit: "cover"},
+    {id: "pip", label: "Corner PiP", x: 66, y: 60, w: 30, h: 34, radius: 14, fit: "cover"},
+    {id: "inset", label: "Center inset", x: 22, y: 14, w: 56, h: 72, radius: 16, fit: "cover"},
+  ];
+
+  function shotDuration(row) {
+    return Math.max(0.4, (Number(row?.end) || 4) - (Number(row?.start) || 0));
+  }
+
+  function stopPlayback() {
+    playing = false;
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    const iframe = $("ms-iframe");
+    try {
+      iframe?.contentWindow?.postMessage({type: "hf:pause"}, "*");
+    } catch { /* ignore */ }
+    const playBtn = $("ms-play");
+    if (playBtn) playBtn.textContent = "Play";
+  }
+
+  function sendSeek(t, isPlaying = playing) {
+    const row = currentRow();
+    const dur = shotDuration(row);
+    studioTime = Math.max(0, Math.min(dur, Number(t) || 0));
+    const iframe = $("ms-iframe");
+    try {
+      const win = iframe?.contentWindow;
+      if (win) {
+        const tl = win.__timelines && Object.values(win.__timelines)[0];
+        if (tl && typeof tl.seek === "function") tl.seek(studioTime, {playing: isPlaying, exact: false});
+        else win.postMessage({type: "hf:seek", time: studioTime, playing: isPlaying, exact: false}, "*");
+      }
+    } catch { /* ignore */ }
+    const slider = $("ms-scrubber");
+    if (slider) slider.value = String(studioTime);
+    const readout = $("ms-clock");
+    if (readout) readout.textContent = `${studioTime.toFixed(2)}s / ${dur.toFixed(2)}s`;
+  }
+
+  function togglePlayback() {
+    if (playing) {
+      stopPlayback();
+      return;
+    }
+    const row = currentRow();
+    const dur = shotDuration(row);
+    if (studioTime >= dur - 0.04) studioTime = 0;
+    playing = true;
+    lastTick = performance.now();
+    const playBtn = $("ms-play");
+    if (playBtn) playBtn.textContent = "Pause";
+    const step = (now) => {
+      if (!playing) return;
+      const dt = Math.min(0.1, Math.max(0, (now - lastTick) / 1000));
+      lastTick = now;
+      studioTime += dt;
+      if (studioTime >= dur) {
+        sendSeek(dur, false);
+        stopPlayback();
+        return;
+      }
+      sendSeek(studioTime, true);
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+  }
+
+  function applyPreviewMode(mode) {
+    previewMode = mode;
+    const iframe = $("ms-iframe");
+    const row = currentRow();
+    const hasVideo = Boolean(row?.video?.enabled && row.video.state === "ready" && row.video_url);
+    try {
+      iframe?.contentWindow?.postMessage({
+        type: "hf:config",
+        authoring: previewMode === "authoring",
+        hasVideo,
+      }, "*");
+    } catch { /* ignore */ }
+    const badge = $("ms-preview-note");
+    if (badge) {
+      badge.textContent = previewMode === "authoring"
+        ? "Authoring preview: planned video slots show dashed placement guides."
+        : "Runtime / Export preview: unfilled video slots are hidden and layouts adapt.";
+    }
+    for (const btn of document.querySelectorAll("#ms-preview-toggle button")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.mode === previewMode));
+    }
+  }
+
+  async function loadSource(row, rev = null) {
+    if (!row) return;
+    sourceState = {...sourceState, loading: true, shotId: row.shot_id};
+    renderWorkbench();
+    try {
+      const q = rev ? `&rev=${encodeURIComponent(rev)}` : "";
+      const data = await api(named(`/video/hyperframe/source?shot_id=${encodeURIComponent(row.shot_id)}${q}`));
+      if (currentRow()?.shot_id !== row.shot_id) return;
+      sourceState = {
+        loading: false,
+        html: data.html || "",
+        revisions: data.revisions || [],
+        warnings: data.warnings || [],
+        shotId: row.shot_id,
+      };
+    } catch (error) {
+      sourceState = {loading: false, html: "", revisions: [], warnings: [error.message], shotId: row.shot_id};
+    }
+    renderWorkbench();
+  }
+
+  function iframeSrcFor(row) {
+    if (!row?.hyperframe_url) return "";
+    const sep = row.hyperframe_url.includes("?") ? "&" : "?";
+    return `${row.hyperframe_url}${sep}authoring=${previewMode === "authoring" ? "1" : "0"}&_t=${Date.now()}`;
+  }
+
+  function reloadIframe() {
+    const row = currentRow();
+    const iframe = $("ms-iframe");
+    if (!iframe || !row) return;
+    const url = iframeSrcFor(row);
+    iframe.onload = () => {
+      applyPreviewMode(previewMode);
+      sendSeek(studioTime, false);
+    };
+    iframe.src = url;
+  }
+
+  async function saveVideoSlotPatch(patch) {
+    const row = currentRow();
+    if (!row) return;
+    await editShot({index: row.index, video: patch});
+    renderStudio();
+    onUpdated?.();
+  }
+
+  async function uploadLocalVideo(index, file) {
+    if (!file) return;
+    try {
+      const form = new FormData();
+      form.append("index", String(index));
+      form.append("file", file);
+      const response = await fetch(`${API}${named("/project/video/slot-video/upload")}`, {
+        method: "POST",
+        credentials: "same-origin",
+        body: form,
+      });
+      const data = await response.json();
+      if (!response.ok || data.error) throw new Error(data.error || data.detail || "Video upload failed.");
+      if (data.video) state.project.video = data.video;
+      if (data.message) toast(data.message);
+      onUpdated?.();
+      if ($("motion-studio-dialog")?.open) renderStudio();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function generateShotVideo(index) {
+    await videoCall("/project/video/slot-video/generate", {index});
+    onUpdated?.();
+  }
+
+  function renderVideoTab(row) {
+    const dur = shotDuration(row);
+    const v = row.video;
+    const enabled = Boolean(v?.enabled);
+    const ready = Boolean(enabled && v.state === "ready" && row.video_url);
+    const rect = v?.rect || {preset: "split", x: 50, y: 8, w: 46, h: 84, radius: 14, fit: "cover"};
+    const win = v?.window || {start: 0, end: dur, trim_start: 0, muted: true};
+    const fileInput = h("input", {
+      type: "file",
+      accept: "video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov",
+      hidden: true,
+      onchange: (e) => {
+        const f = e.target.files?.[0];
+        if (f) uploadLocalVideo(row.index, f);
+        e.target.value = "";
+      },
+    });
+    return h("div", {class: "ms-tab-body"},
+      fileInput,
+      h("div", {class: "ms-card"},
+        h("div", {class: "ms-row-between"},
+          h("label", {class: "check"},
+            h("input", {
+              type: "checkbox",
+              checked: enabled,
+              onchange: (e) => {
+                if (e.target.checked) {
+                  saveVideoSlotPatch({
+                    enabled: true,
+                    state: ready ? "ready" : "planned",
+                    description: v?.description || row.beat || "",
+                    rect,
+                    window: {start: 0, end: dur, trim_start: 0, muted: true},
+                  });
+                } else {
+                  saveVideoSlotPatch({enabled: false});
+                }
+              },
+            }),
+            h("strong", {}, "Enable optional video slot")),
+          enabled ? h("span", {class: `shot-pill ${ready ? "is-video-ready" : "is-video-planned"}`},
+            ready ? "Ready · Attached" : "Planned · Hidden at runtime") : null),
+        !enabled
+          ? h("p", {class: "muted small"}, "Turn this on to pre-plan a video clip (description, placement, time window) or attach one from Media.")
+          : [
+              h("div", {class: `ms-slot-banner ${ready ? "is-ready" : "is-planned"}`},
+                h("div", {},
+                  h("strong", {}, ready ? `Clip attached: ${v.media_file}` : "Pre-planned placeholder (no file yet)"),
+                  h("p", {class: "muted small"}, ready
+                    ? `Source: ${v.source || "media"} · Plays natively inside this HyperFrame during ${Number(win.start).toFixed(1)}s–${Number(win.end ?? dur).toFixed(1)}s.`
+                    : "Plays and exports cleanly with this slot hidden until you generate, select from Media, or upload a clip.")),
+                h("div", {class: "ms-btn-row"},
+                  h("button", {
+                    type: "button", class: "btn btn-small btn-primary",
+                    disabled: !state.boot?.gpu,
+                    title: state.boot?.gpu ? "Generate this planned video clip on GPU" : "Video generation needs Studio GPU",
+                    onclick: () => generateShotVideo(row.index),
+                  }, ready ? "Regenerate" : "Generate now"),
+                  h("button", {
+                    type: "button", class: "btn btn-small",
+                    onclick: () => openMediaVideoPicker(row.index),
+                  }, "Select from Media"),
+                  h("button", {
+                    type: "button", class: "btn btn-small",
+                    onclick: () => fileInput.click(),
+                  }, "Upload"),
+                  ready ? h("button", {
+                    type: "button", class: "btn btn-small",
+                    onclick: () => saveVideoSlotPatch({state: "planned", media_file: "", origin: ""}),
+                  }, "Unassign") : null)),
+              h("label", {class: "ms-field"},
+                h("span", {class: "small muted"}, "Video description / generation brief"),
+                h("textarea", {
+                  rows: 2,
+                  value: v.description || "",
+                  placeholder: "Describe what the optional video clip should show…",
+                  onchange: (e) => saveVideoSlotPatch({description: e.target.value}),
+                })),
+              h("div", {class: "ms-field"},
+                h("span", {class: "small muted"}, "Screen placement & size"),
+                h("div", {class: "ms-preset-row"},
+                  presets().map((p) => h("button", {
+                    type: "button",
+                    class: "btn btn-small",
+                    "aria-pressed": String(rect.preset === p.id),
+                    onclick: () => saveVideoSlotPatch({
+                      rect: {preset: p.id, x: p.x, y: p.y, w: p.w, h: p.h, radius: p.radius, fit: p.fit},
+                    }),
+                  }, p.label))),
+                h("div", {class: "ms-grid-4"},
+                  [["X %", "x", 0, 95], ["Y %", "y", 0, 95], ["W %", "w", 10, 100], ["H %", "h", 10, 100]].map(([lbl, key, min, max]) =>
+                    h("label", {class: "ms-num-field"},
+                      h("span", {class: "small muted"}, lbl),
+                      h("input", {
+                        type: "number", min: String(min), max: String(max), step: "1",
+                        value: String(Math.round(rect[key] ?? 0)),
+                        onchange: (e) => saveVideoSlotPatch({rect: {...rect, preset: "custom", [key]: Number(e.target.value)}}),
+                      })))),
+                h("div", {class: "ms-grid-2"},
+                  h("label", {class: "ms-num-field"},
+                    h("span", {class: "small muted"}, "Corner radius (px)"),
+                    h("input", {
+                      type: "number", min: "0", max: "48", step: "2",
+                      value: String(rect.radius ?? 14),
+                      onchange: (e) => saveVideoSlotPatch({rect: {...rect, radius: Number(e.target.value)}}),
+                    })),
+                  h("label", {class: "ms-num-field"},
+                    h("span", {class: "small muted"}, "Fit"),
+                    h("select", {
+                      value: rect.fit || "cover",
+                      onchange: (e) => saveVideoSlotPatch({rect: {...rect, fit: e.target.value}}),
+                    }, h("option", {value: "cover"}, "Fill (cover)"), h("option", {value: "contain"}, "Fit (contain)"))))),
+              h("div", {class: "ms-field"},
+                h("span", {class: "small muted"}, `In-shot time frame (shot length ${dur.toFixed(2)}s)`),
+                h("div", {class: "ms-grid-3"},
+                  h("label", {class: "ms-num-field"},
+                    h("span", {class: "small muted"}, "In (s)"),
+                    h("input", {
+                      type: "number", min: "0", max: String(dur), step: "0.1",
+                      value: String(Number(win.start ?? 0).toFixed(1)),
+                      onchange: (e) => saveVideoSlotPatch({window: {...win, start: Number(e.target.value)}}),
+                    })),
+                  h("label", {class: "ms-num-field"},
+                    h("span", {class: "small muted"}, "Out (s)"),
+                    h("input", {
+                      type: "number", min: "0.2", max: String(dur), step: "0.1",
+                      value: String(Number(win.end ?? dur).toFixed(1)),
+                      onchange: (e) => saveVideoSlotPatch({window: {...win, end: Number(e.target.value)}}),
+                    })),
+                  h("label", {class: "ms-num-field"},
+                    h("span", {class: "small muted"}, "Trim start (s)"),
+                    h("input", {
+                      type: "number", min: "0", max: "600", step: "0.1",
+                      value: String(Number(win.trim_start ?? 0).toFixed(1)),
+                      onchange: (e) => saveVideoSlotPatch({window: {...win, trim_start: Number(e.target.value)}}),
+                    }))),
+                h("label", {class: "check small"},
+                  h("input", {
+                    type: "checkbox",
+                    checked: win.muted !== false,
+                    onchange: (e) => saveVideoSlotPatch({window: {...win, muted: e.target.checked}}),
+                  }), "Mute video audio (keep Soundstage voice mix)")),
+            ]));
+  }
+
+  function renderParamsTab(row) {
+    const hf = row.hyperframe || {};
+    const tplList = templates();
+    const params = hf.params || {};
+    return h("div", {class: "ms-tab-body"},
+      h("div", {class: "ms-card"},
+        h("label", {class: "ms-field"},
+          h("span", {class: "small muted"}, "HyperFrame template"),
+          h("select", {
+            value: hf.template_id || "split_chart_video",
+            onchange: async (e) => {
+              const tpl = tplList.find((t) => t.id === e.target.value);
+              if (!tpl) return;
+              await editShot({
+                index: row.index,
+                hyperframe: {
+                  template_id: tpl.id,
+                  custom: false,
+                  content_hash: "",
+                  alpha: row.mode === "hybrid" ? true : tpl.alpha,
+                  params: {...tpl.default_params},
+                },
+              });
+              renderStudio();
+              onUpdated?.();
+            },
+          }, tplList.map((t) => h("option", {value: t.id, selected: t.id === hf.template_id},
+            `${t.name}${t.alpha ? " (Alpha)" : ""}`)))),
+        hf.custom ? h("div", {class: "ms-slot-banner is-planned"},
+          h("div", {},
+            h("strong", {}, `Using custom HTML revision v${hf.revision || 1}`),
+            h("p", {class: "muted small"}, "Editing template params resets custom HTML back to the selected template.")),
+          h("button", {
+            type: "button", class: "btn btn-small",
+            onclick: async () => {
+              await videoCall("/project/video/hyperframe/save", {
+                index: row.index, shot_id: row.shot_id, reset_template: true, template_id: hf.template_id,
+              });
+              renderStudio();
+              onUpdated?.();
+            },
+          }, "Reset to template")) : null,
+        Object.entries(params).map(([key, val]) => {
+          const isColor = typeof val === "string" && /^#[0-9a-fA-F]{3,8}$/.test(val.trim());
+          return h("label", {class: "ms-field"},
+            h("span", {class: "small muted"}, key.replace(/_/g, " ")),
+            h("input", {
+              type: isColor ? "color" : "text",
+              value: String(val ?? ""),
+              onchange: async (e) => {
+                await editShot({
+                  index: row.index,
+                  hyperframe: {custom: false, content_hash: "", params: {[key]: e.target.value}},
+                });
+                renderStudio();
+                onUpdated?.();
+              },
+            }));
+        })));
+  }
+
+  function renderAiTab(row) {
+    const hf = row.hyperframe || {};
+    const briefInput = h("textarea", {
+      id: "ms-ai-brief",
+      rows: 5,
+      value: hf.brief || row.beat || "",
+      placeholder: "Describe the motion graphic layout, kinetic typography, data visualization, or animation change…",
+    });
+    const runAi = async (revise) => {
+      if (aiBusy) return;
+      const brief = briefInput.value.trim();
+      if (!brief) { toast("Describe what you want the HyperFrame to animate."); return; }
+      aiBusy = true;
+      renderWorkbench();
+      try {
+        const data = await videoCall("/project/video/hyperframe/generate", {
+          index: row.index,
+          shot_id: row.shot_id,
+          brief,
+          revise,
+          mode: row.mode,
+          writer: writerService(),
+        });
+        if (data) {
+          await loadSource(currentRow());
+          reloadIframe();
+          onUpdated?.();
+        }
+      } finally {
+        aiBusy = false;
+        renderWorkbench();
+      }
+    };
+    return h("div", {class: "ms-tab-body"},
+      h("div", {class: "ms-card"},
+        h("p", {class: "muted small"}, "Direct the global AI writer to author or revise an offline, seekable HyperFrame HTML/CSS/SVG composition for this shot."),
+        h("label", {class: "ms-field"},
+          h("span", {class: "small muted"}, "Animation direction"),
+          briefInput),
+        h("div", {class: "ms-btn-row"},
+          h("button", {
+            type: "button", class: "btn btn-primary",
+            disabled: aiBusy,
+            onclick: () => runAi(false),
+          }, aiBusy ? "Generating…" : "Generate HyperFrame"),
+          h("button", {
+            type: "button", class: "btn",
+            disabled: aiBusy,
+            onclick: () => runAi(true),
+          }, "Revise current"))));
+  }
+
+  function renderSourceTab(row) {
+    if (sourceState.loading && sourceState.shotId === row.shot_id) {
+      return h("div", {class: "ms-tab-body"}, h("p", {class: "muted small"}, "Loading HyperFrame HTML source…"));
+    }
+    const editor = h("textarea", {
+      id: "ms-source-code",
+      class: "ms-code",
+      rows: 16,
+      spellcheck: false,
+      value: sourceState.html || "",
+    });
+    return h("div", {class: "ms-tab-body"},
+      h("div", {class: "ms-card"},
+        sourceState.warnings?.length
+          ? h("div", {class: "ms-slot-banner is-planned"},
+              h("span", {class: "small"}, sourceState.warnings.join(" ")))
+          : null,
+        editor,
+        h("div", {class: "ms-btn-row"},
+          h("button", {
+            type: "button", class: "btn btn-primary btn-small",
+            onclick: async () => {
+              const data = await videoCall("/project/video/hyperframe/save", {
+                index: row.index,
+                shot_id: row.shot_id,
+                html: editor.value,
+              });
+              if (data) {
+                await loadSource(currentRow());
+                reloadIframe();
+                onUpdated?.();
+              }
+            },
+          }, "Validate & Save revision"),
+          h("button", {
+            type: "button", class: "btn btn-small",
+            onclick: () => loadSource(row),
+          }, "Reload")),
+        sourceState.revisions?.length
+          ? h("div", {class: "ms-revisions"},
+              h("span", {class: "small muted"}, "Saved revisions"),
+              h("div", {class: "ms-btn-row"},
+                sourceState.revisions.map((rev) => h("button", {
+                  type: "button", class: "btn btn-small",
+                  "aria-pressed": String(rev.revision === row.hyperframe?.revision && row.hyperframe?.custom),
+                  onclick: async () => {
+                    await videoCall("/project/video/hyperframe/save", {
+                      index: row.index, shot_id: row.shot_id, restore_revision: rev.revision,
+                    });
+                    await loadSource(currentRow(), rev.revision);
+                    reloadIframe();
+                    onUpdated?.();
+                  },
+                }, `v${rev.revision}${rev.origin ? ` · ${rev.origin}` : ""}`))))
+          : null));
+  }
+
+  function renderWorkbench() {
+    const host = $("ms-workbench");
+    const row = currentRow();
+    if (!host || !row) return;
+    const tabs = [
+      ["video", "Video"],
+      ["params", "Params"],
+      ["ai", "AI Direct"],
+      ["source", "Source"],
+    ];
+    host.replaceChildren(
+      h("div", {class: "seg ms-tabs", role: "tablist"},
+        tabs.map(([id, label]) => h("button", {
+          type: "button", role: "tab",
+          "aria-selected": String(activeTab === id),
+          "aria-pressed": String(activeTab === id),
+          onclick: () => {
+            activeTab = id;
+            if (id === "source" && sourceState.shotId !== row.shot_id) loadSource(row);
+            else renderWorkbench();
+          },
+        }, label))),
+      activeTab === "video" ? renderVideoTab(row)
+        : activeTab === "params" ? renderParamsTab(row)
+        : activeTab === "ai" ? renderAiTab(row)
+        : renderSourceTab(row));
+  }
+
+  function renderStudio() {
+    const dialog = $("motion-studio-dialog");
+    const row = currentRow();
+    if (!dialog || !row) return;
+    const dur = shotDuration(row);
+    const portrait = state.project?.video?.orientation === "portrait";
+    const lines = (state.project?.result?.lines || []).filter(
+      (line) => line.end > row.start && line.start < row.end,
+    );
+    const head = $("ms-head");
+    if (head) {
+      head.replaceChildren(
+        h("div", {class: "ms-head-title"},
+          h("strong", {}, `Shot ${row.index + 1} · HyperFrame Studio`),
+          h("span", {class: `shot-pill is-mode-${row.mode || "motion"}`},
+            row.mode === "hybrid" ? "Hybrid (Alpha Overlay)" : "HyperFrame"),
+          h("span", {class: "muted small num"}, `${clock(row.start)}–${clock(row.end)} (${dur.toFixed(1)}s)`)),
+        h("div", {class: "ms-head-controls"},
+          h("div", {class: "seg", id: "ms-preview-toggle", role: "group", "aria-label": "Preview mode"},
+            h("button", {
+              type: "button", "data-mode": "authoring",
+              "aria-pressed": String(previewMode === "authoring"),
+              onclick: () => applyPreviewMode("authoring"),
+            }, "Authoring (show placeholders)"),
+            h("button", {
+              type: "button", "data-mode": "runtime",
+              "aria-pressed": String(previewMode === "runtime"),
+              onclick: () => applyPreviewMode("runtime"),
+            }, "Runtime / Export (hide empty)")),
+          h("button", {
+            type: "button", class: "btn btn-small",
+            onclick: () => { stopPlayback(); dialog.close(); },
+          }, "Close")));
+    }
+
+    const stageBox = $("ms-stage-col");
+    if (stageBox) {
+      const iframe = h("iframe", {
+        id: "ms-iframe",
+        class: "ms-iframe",
+        sandbox: "allow-scripts allow-same-origin",
+        allow: "autoplay",
+      });
+      stageBox.replaceChildren(
+        h("div", {class: `ms-stage-frame${portrait ? " is-portrait" : ""}`},
+          row.mode === "hybrid" && row.image
+            ? h("img", {class: "ms-hybrid-still", src: row.image, alt: ""})
+            : null,
+          iframe),
+        h("div", {class: "ms-transport"},
+          h("button", {type: "button", id: "ms-play", class: "btn btn-small btn-primary", onclick: togglePlayback},
+            playing ? "Pause" : "Play"),
+          h("input", {
+            id: "ms-scrubber",
+            type: "range", min: "0", max: String(dur), step: "0.02",
+            value: String(Math.min(studioTime, dur)),
+            oninput: (e) => { stopPlayback(); sendSeek(Number(e.target.value), false); },
+          }),
+          h("span", {id: "ms-clock", class: "num small muted"}, `${Math.min(studioTime, dur).toFixed(2)}s / ${dur.toFixed(2)}s`)),
+        h("p", {id: "ms-preview-note", class: "muted small"},
+          previewMode === "authoring"
+            ? "Authoring preview: planned video slots show dashed placement guides."
+            : "Runtime / Export preview: unfilled video slots are hidden and layouts adapt."),
+        lines.length ? h("div", {class: "ms-cues"},
+          h("span", {class: "small muted"}, "Narration during this shot:"),
+          lines.slice(0, 4).map((line) => h("p", {class: "small"},
+            h("strong", {}, `${line.speaker}: `), line.text))) : null);
+      reloadIframe();
+    }
+    renderWorkbench();
+  }
+
+  function openMotionStudio(shotIndex, {tab = "video"} = {}) {
+    activeShotIndex = shotIndex;
+    activeTab = tab;
+    studioTime = 0;
+    stopPlayback();
+    const row = currentRow();
+    if (!row) return;
+    if (tab === "source") loadSource(row);
+    const dialog = $("motion-studio-dialog");
+    if (!dialog) return;
+    dialog.addEventListener("close", stopPlayback, {once: true});
+    renderStudio();
+    if (!dialog.open) dialog.showModal();
+  }
+
+  // -- Media Library Video Picker -------------------------------------------
+  let pickerShotIndex = 0;
+  let pickerItems = [];
+  let pickerQuery = "";
+
+  async function refreshMediaList() {
+    const body = $("media-video-list");
+    if (!body) return;
+    body.replaceChildren(h("p", {class: "muted small"}, "Scanning Media Library videos…"));
+    try {
+      const q = pickerQuery ? `&q=${encodeURIComponent(pickerQuery)}` : "";
+      const data = await api(named(`/video/media-library?limit=80${q}`));
+      pickerItems = data.items || [];
+      renderMediaList();
+    } catch (error) {
+      body.replaceChildren(h("p", {class: "small error"}, error.message));
+    }
+  }
+
+  function renderMediaList() {
+    const body = $("media-video-list");
+    if (!body) return;
+    if (!pickerItems.length) {
+      body.replaceChildren(h("p", {class: "muted small"},
+        pickerQuery ? `No videos match "${pickerQuery}".` : "No MP4, WebM, or MOV videos found in Media yet. Upload a clip below."));
+      return;
+    }
+    body.replaceChildren(
+      h("div", {class: "media-video-grid"},
+        pickerItems.map((item) => h("div", {class: "media-video-card"},
+          h("video", {
+            src: item.url,
+            muted: true,
+            playsInline: true,
+            preload: "metadata",
+            onmouseenter: (e) => e.currentTarget.play().catch(() => {}),
+            onmouseleave: (e) => { e.currentTarget.pause(); e.currentTarget.currentTime = 0; },
+          }),
+          h("div", {class: "media-video-meta"},
+            h("strong", {title: item.rel_path}, item.name),
+            h("span", {class: "muted small"}, `${(item.size / (1024 * 1024)).toFixed(1)} MB · ${item.ext.toUpperCase()}`)),
+          h("button", {
+            type: "button", class: "btn btn-small btn-primary",
+            onclick: async () => {
+              await editShot({
+                index: pickerShotIndex,
+                video: {
+                  enabled: true,
+                  state: "ready",
+                  source: "media",
+                  media_file: item.rel_path,
+                  origin: "media",
+                },
+              });
+              $("media-video-dialog")?.close();
+              if ($("motion-studio-dialog")?.open) renderStudio();
+              onUpdated?.();
+              toast(`Attached ${item.name} to Shot ${pickerShotIndex + 1}.`);
+            },
+          }, `Attach to Shot ${pickerShotIndex + 1}`)))));
+  }
+
+  function openMediaVideoPicker(shotIndex) {
+    pickerShotIndex = shotIndex;
+    pickerQuery = "";
+    const dialog = $("media-video-dialog");
+    if (!dialog) return;
+    const uploadInput = h("input", {
+      type: "file",
+      accept: "video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov",
+      hidden: true,
+      onchange: async (e) => {
+        const f = e.target.files?.[0];
+        if (f) {
+          await uploadLocalVideo(pickerShotIndex, f);
+          dialog.close();
+        }
+        e.target.value = "";
+      },
+    });
+    dialog.replaceChildren(
+      uploadInput,
+      h("div", {class: "dialog-head"},
+        h("h2", {}, `Select video for Shot ${shotIndex + 1}`),
+        h("button", {type: "button", class: "btn btn-small", onclick: () => dialog.close()}, "Close")),
+      h("div", {class: "media-video-toolbar"},
+        h("input", {
+          type: "search",
+          placeholder: "Filter Media videos by name…",
+          value: pickerQuery,
+          oninput: (e) => { pickerQuery = e.target.value; refreshMediaList(); },
+        }),
+        h("button", {type: "button", class: "btn btn-small", onclick: () => uploadInput.click()}, "Upload local video")),
+      h("div", {id: "media-video-list", class: "media-video-list"}));
+    if (!dialog.open) dialog.showModal();
+    refreshMediaList();
+  }
+
+  return {
+    openMotionStudio,
+    openMediaVideoPicker,
+    uploadLocalVideo,
+    generateShotVideo,
+  };
+}

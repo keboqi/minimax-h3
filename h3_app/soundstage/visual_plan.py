@@ -10,6 +10,17 @@ from h3_app.llm import repair_json
 from h3_app.prompt_writers.common import read_system_prompt, write_prompt
 from .visuals import FPS, TRANSITIONS, Shot, normalize_transition
 from .visual_effects import CAMERA_IMPULSE_PRESETS, EFFECT_PRESETS, check_effects
+from .hyperframes import (
+    HYPERFRAME_TEMPLATES,
+    PLANNED_VIDEO_POLICIES,
+    STORY_PROFILES,
+    default_video_preset_for,
+    normalize_hyperframe,
+    normalize_mode,
+    normalize_planned_video_policy,
+    normalize_story_profile,
+    normalize_video_slot,
+)
 
 
 # The planner selects bare preset IDs before any masks or light tracks exist.
@@ -187,18 +198,26 @@ def compile_plan(plan, duration, art_direction, limit, *, orientation="landscape
     for i, (row, (first, end)) in enumerate(zip(rows, intervals, strict=True), 1):
         raw_effects = row.get("effects")
         check_effects([] if raw_effects is None else raw_effects)
-        if not all(_text(row.get(key)) for key in ("prompt", "beat")):
+        mode = normalize_mode(row.get("mode"))
+        if not _text(row.get("beat")):
             raise H3Error(f"Shot {i} is missing its beat or image prompt.")
+        raw_prompt = str(row.get("prompt") or "").strip()
+        if not raw_prompt:
+            if mode == "motion":
+                hf_raw = row.get("hyperframe") if isinstance(row.get("hyperframe"), dict) else {}
+                raw_prompt = str(hf_raw.get("brief") or row["beat"]).strip()
+            else:
+                raise H3Error(f"Shot {i} is missing its beat or image prompt.")
         transition = normalize_transition(row.get("transition"))
         if transition is None:
             raise H3Error(f"Shot {i} has an unknown transition.")
-        scene, mentioned = expand_prompt(row["prompt"].strip(), known)
+        scene, mentioned = expand_prompt(raw_prompt, known)
         # Older plans listed references separately instead of mentioning them.
         listed = row.get("references") or []
         if not isinstance(listed, list):
             raise H3Error(f"Shot {i} has an invalid references list.")
         references = tuple(dict.fromkeys([*mentioned, *(k for k in listed if isinstance(k, str) and k in known)]))
-        tagged, _ = expand_prompt(row["prompt"].strip(), known, slots=True)
+        tagged, _ = expand_prompt(raw_prompt, known, slots=True)
         if not mentioned:
             scene = "\n".join([scene, *(f"{key} ({known[key][1]})" for key in references)])
             tagged = "\n".join([tagged, *(f"{key}⟦{key}⟧ ({known[key][1]})" for key in references)])
@@ -208,14 +227,37 @@ def compile_plan(plan, duration, art_direction, limit, *, orientation="landscape
                                           f"Art style: {art_style}" if art_style else None, art_direction,
                                           scene]))
         frames = end - first
+        shot_dur = frames / FPS
         dissolve = first > 0 and frames > 1 and transition != "cut"
         eff_transition = transition if dissolve else "cut"
-        shots.append(Shot(first, frames, dissolve, prompt, row["beat"], references, tagged, row.get("id", ""), eff_transition))
+        hyperframe = normalize_hyperframe(row.get("hyperframe"), mode=mode, beat=row["beat"], prompt=raw_prompt)
+        video = normalize_video_slot(
+            row.get("video"),
+            shot_duration=shot_dur,
+            default_preset=default_video_preset_for(hyperframe, mode),
+        )
+        shots.append(Shot(
+            first, frames, dissolve, prompt, row["beat"], references, tagged,
+            row.get("id", ""), eff_transition, mode=mode, hyperframe=hyperframe, video=video,
+        ))
     return shots
 
 
-def edit_shot(plan, index, *, prompt=None, transition=None, effects=None, effect_kind=None, effect=None):
-    """Copy a plan with one shot's image prompt, transition or playback effects changed."""
+def edit_shot(
+    plan,
+    index,
+    *,
+    prompt=None,
+    transition=None,
+    effects=None,
+    effect_kind=None,
+    effect=None,
+    mode=None,
+    hyperframe=None,
+    video=None,
+    clear_video=False,
+):
+    """Copy a plan with one shot's prompt, transition, effects, mode, hyperframe or video slot changed."""
     rows = plan.get("shots") if isinstance(plan, dict) else None
     if not isinstance(rows, list) or not isinstance(index, int) or not 0 <= index < len(rows):
         raise H3Error("That shot is not in the current shot plan. Reload the page and try again.")
@@ -267,6 +309,45 @@ def edit_shot(plan, index, *, prompt=None, transition=None, effects=None, effect
         if norm_transition is None:
             raise H3Error("A shot comes in with a cut or a dissolve (dissolve, depth_dissolve, rack_dissolve, or whip_pan).")
         row["transition"] = norm_transition
+    if mode is not None:
+        next_mode = normalize_mode(mode)
+        row["mode"] = next_mode
+        if next_mode in ("motion", "hybrid"):
+            existing_hf = row.get("hyperframe") if isinstance(row.get("hyperframe"), dict) else {}
+            merged_hf = {**existing_hf, **(hyperframe if isinstance(hyperframe, dict) else {})}
+            row["hyperframe"] = normalize_hyperframe(
+                merged_hf, mode=next_mode, beat=str(row.get("beat") or ""), prompt=str(row.get("prompt") or "")
+            )
+    elif hyperframe is not None:
+        cur_mode = normalize_mode(row.get("mode"))
+        if isinstance(hyperframe, dict):
+            existing_hf = row.get("hyperframe") if isinstance(row.get("hyperframe"), dict) else {}
+            merged = {**existing_hf, **hyperframe}
+            if isinstance(existing_hf.get("params"), dict) and isinstance(hyperframe.get("params"), dict):
+                merged["params"] = {**existing_hf["params"], **hyperframe["params"]}
+            row["hyperframe"] = normalize_hyperframe(
+                merged, mode=cur_mode if cur_mode != "image" else "motion",
+                beat=str(row.get("beat") or ""), prompt=str(row.get("prompt") or ""),
+            )
+    if clear_video:
+        row.pop("video", None)
+    elif video is not None:
+        if video is False or video == {}:
+            row.pop("video", None)
+        elif isinstance(video, dict):
+            existing_v = row.get("video") if isinstance(row.get("video"), dict) else {}
+            merged_v = {**existing_v, **video}
+            if isinstance(existing_v.get("rect"), dict) and isinstance(video.get("rect"), dict):
+                merged_v["rect"] = {**existing_v["rect"], **video["rect"]}
+            if isinstance(existing_v.get("window"), dict) and isinstance(video.get("window"), dict):
+                merged_v["window"] = {**existing_v["window"], **video["window"]}
+            cur_mode = normalize_mode(row.get("mode"))
+            preset = default_video_preset_for(row.get("hyperframe"), cur_mode)
+            normalized_v = normalize_video_slot(merged_v, default_preset=preset)
+            if normalized_v is None:
+                row.pop("video", None)
+            else:
+                row["video"] = normalized_v
     return {**plan, "shots": [*rows[:index], row, *rows[index + 1:]]}
 
 
@@ -315,7 +396,7 @@ def _speakers(settings, cues):
     return [dict(name=name, voice=voices[name.casefold()]) for name in names if name.casefold() in voices]
 
 
-def plan_request(settings, minimum):
+def plan_request(settings, minimum, *, story_profile=None, planned_video_policy=None):
     """The JSON request the planner answers: the timed mix, its speakers' voices and the shot range.
     The art direction and frame stay out, so they can change without planning again."""
     duration = _duration(settings)
@@ -328,19 +409,37 @@ def plan_request(settings, minimum):
         name: {**spec, "description": _PLAN_DESCRIPTIONS.get(name, spec["description"])}
         for name, spec in EFFECT_PRESETS.items()
     }
+    profile_key = normalize_story_profile(story_profile or settings.get("video_story_profile"))
+    policy_key = normalize_planned_video_policy(planned_video_policy or settings.get("video_planned_policy"))
+    extra = {}
+    if profile_key != "story" or policy_key != "off":
+        extra["story_profile"] = {
+            "id": profile_key,
+            "label": STORY_PROFILES[profile_key]["label"],
+            "guidance": STORY_PROFILES[profile_key]["planner_hint"],
+        }
+        extra["planned_video_policy"] = {
+            "id": policy_key,
+            "description": PLANNED_VIDEO_POLICIES[policy_key]["description"],
+        }
+        if profile_key != "story":
+            extra["hyperframe_templates"] = [
+                {"id": tid, "name": t["name"], "default_mode": t["default_mode"], "alpha": t["alpha"], "description": t["description"]}
+                for tid, t in HYPERFRAME_TEMPLATES.items()
+            ]
     return json.dumps(dict(title=settings.get("title"), duration=None if settings.get("untimed") else duration,
                            timing="untimed" if settings.get("untimed") else "anchored", script=settings.get("script", ""),
                            anchor_format="cue (zero-based dialogue index), offset (fraction 0 <= offset < 1)",
                            min_shots=int(minimum), max_shots=MAX_SHOTS if settings.get("untimed") else shot_cap(duration, minimum),
                            **({"speakers": speakers} if speakers else {}), cues=cues,
-                           sounds=settings.get("sounds") or [], effect_presets=presets), ensure_ascii=False)
+                           sounds=settings.get("sounds") or [], effect_presets=presets, **extra), ensure_ascii=False)
 
 
-def full_plan_prompt(settings, minimum, *, runtime):
+def full_plan_prompt(settings, minimum, *, runtime, story_profile=None, planned_video_policy=None):
     """The exact system prompt and request the built-in planner sends, for use in another chat model."""
     system_path = runtime.prompt_systems["Sound Stage visuals"]
     system_prompt = read_system_prompt(system_path, "Sound Stage shot plan")
-    return f"{system_prompt}\n\n----- USER REQUEST -----\n\n{plan_request(settings, minimum)}\n"
+    return f"{system_prompt}\n\n----- USER REQUEST -----\n\n{plan_request(settings, minimum, story_profile=story_profile, planned_video_policy=planned_video_policy)}\n"
 
 
 def _reply_json(reply):
@@ -383,9 +482,9 @@ def check_plan_reply(reply, settings, minimum):
 
 
 def plan_shots(settings, minimum, model, temporary_api_key, backend, openai_api_key, openai_model,
-               openai_base_url, *, runtime):
+               openai_base_url, *, runtime, story_profile=None, planned_video_policy=None):
     """Plan at least ``minimum`` shots; the writer adds more wherever the story needs them."""
-    request = plan_request(settings, minimum)
+    request = plan_request(settings, minimum, story_profile=story_profile, planned_video_policy=planned_video_policy)
     context = ""
     for attempt in range(2):
         reply, status = write_prompt(prompt=request, request_text=request, model=model,

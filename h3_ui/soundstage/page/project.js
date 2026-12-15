@@ -117,7 +117,8 @@ export function createProjects({state, api, named, scope, renderSaveState, rende
           video_style: "style", video_limit: "limit", video_orientation: "orientation",
           video_export_resolution: "export_resolution", video_continuity: "continuity",
           video_subtitles: "subtitles", video_subtitle_size: "subtitle_size",
-          video_effects: "effects_enabled", video_effects_override_reduced_motion: "effects_override_reduced_motion"};
+          video_effects: "effects_enabled", video_effects_override_reduced_motion: "effects_override_reduced_motion",
+          video_story_profile: "story_profile", video_planned_policy: "planned_video_policy"};
         for (const [field, value] of Object.entries(body)) {
           if (names[field]) state.project.video[names[field]] = value;
         }

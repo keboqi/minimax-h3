@@ -644,7 +644,10 @@ export function startWorkspace() {
     $("action-text").hidden = onScript;
     for (const id of ["speak", "remix", "interrupt", "send-to-avatar"]) if (state.screen !== "mix") $(id).hidden = true;
     for (const id of ["to-script", "cast-interrupt", "make-missing"]) $(id).hidden = !onCast;
-    for (const id of ["plan-shots", "draw-shots", "video-interrupt", "drawn-chip"]) $(id).hidden = true;
+    for (const id of ["plan-shots", "draw-shots", "video-interrupt", "drawn-chip", "auto-generate-videos"]) {
+      const el = $(id);
+      if (el) el.hidden = true;
+    }
     $("to-mix").hidden = PLAYER_SCREENS.includes(state.screen);
     if (state.screen === "illustrate") { renderIllustrateActions(NO_GPU); return; }
     $("to-cast").hidden = !onScript;
@@ -2046,6 +2049,9 @@ export function startWorkspace() {
     state,
     $: (...args) => $(...args),
     h,
+    API,
+    api,
+    named,
     mixAudio,
     mixVideo,
     playback,

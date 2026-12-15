@@ -2,6 +2,7 @@ import {effectsEnabled, effectTrack, lastAtOrBefore, preloadEffectDepths, preloa
 import {openEffectsPicker} from "./effects_picker.js";
 import {createEffectsPass, layerRegionIds, maskCssUrl} from "./effects_pass.js";
 import {readPref, writePref} from "./layout.js";
+import {createMotionStudio} from "./motion_studio.js";
 import {paintStage, showStageStills, stageFrame, stageTimeline} from "./stage.js";
 import {
   CURSOR_LIGHT_TYPES,
@@ -16,11 +17,34 @@ const startOf = (shot) => shot.start;
 
 // The Illustrate step: the shot plan and its characters and places, drawn into stills that slide
 // along the mix in the shared player. Save to Media renders them as a video from the player.
-export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, generateNormal, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, show, toneColor, speakerTone, getPlayer, setPlayer, toast = () => {}, openShot = () => {}, focusTimelineShot = () => {}}) {
+export function createVideo({state, $, h, API = "/soundstage/api", api = null, named = (p) => p, mixAudio, mixVideo, playback, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, generateNormal, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, show, toneColor, speakerTone, getPlayer, setPlayer, toast = () => {}, openShot = () => {}, focusTimelineShot = () => {}}) {
   const isApiEngine = (id) => Boolean(state.boot.video?.engines?.some((e) => e.id === id && e.api) || id === "gpt_image");
   const canDraw = () => Boolean(state.boot.gpu || isApiEngine(state.project?.video?.engine));
   const STATUS = {drawn: ["Drawn", "status-drawn"], changed: ["Changed", "status-changed"], todo: ["Not drawn", "status-todo"]};
+  const MODE_BADGES = {image: ["Image + VFX", "is-mode-image"], motion: ["HyperFrame", "is-mode-motion"], hybrid: ["Hybrid", "is-mode-hybrid"]};
   const KINDS = [["characters", "Characters"], ["locations", "Places"], ["props", "Props"]];
+  const isVideoReady = (row) => Boolean(row?.video?.enabled && row.video.state === "ready" && row.video_url);
+  const isVideoPlanned = (row) => Boolean(row?.video?.enabled && !isVideoReady(row));
+  const plannedVideoCount = (rows) => rows.filter(isVideoPlanned).length;
+
+  const motionStudio = createMotionStudio({
+    state,
+    $,
+    h,
+    API,
+    api,
+    named,
+    clock,
+    editShot,
+    videoCall: effectCall,
+    writerService,
+    toast,
+    onUpdated: () => {
+      renderVideo();
+      renderPlayer();
+      sync();
+    },
+  });
 
   function videoRunning(kind) {
     const run = state.videoRun;
@@ -338,6 +362,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     const row = rows[lastAtOrBefore(rows, time + 0.01, startOf)];
     updateShotHighlights(row?.index ?? -1);
     const back = $("still-back"), front = $("still-front"), overlay = $("still-effects");
+    const hyperframe = $("still-hyperframe"), videoWrap = $("still-video-wrap");
     if (observedOverlay !== overlay) {
       stageResize?.disconnect();
       if (overlay) stageResize?.observe(overlay);
@@ -348,7 +373,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     const shots = playbackShots(stills, state.project.result?.sounds);
     const enabled = effectsEnabled(video, reducedMotion?.matches);
     const engine = $("effects-engine");
-    const layers = {back, front, overlay};
+    const layers = {back, front, overlay, hyperframe, videoWrap};
     const frame = stageFrame(shots, time);
     showStageStills(layers, frame);
     currentFrame = frame;
@@ -382,18 +407,20 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
       }
       updateStageInteractUi();
     }
+    const interactArg = enabled ? {...(stageInteractor.getState(frame.shot) || {}), playing} : {playing};
     paintStage(layers, frame, enabled, (backend, hasEffects) => {
       if (!engine) return;
-      const inactive = video.effects_enabled === false ? "Off" : !enabled ? "Paused"
+      const inactive = frame.shot?.mode === "motion" ? "HyperFrame"
+        : video.effects_enabled === false ? "Off" : !enabled ? "Paused"
         : hasEffects ? "Camera only" : "Idle";
       const label = `Effects engine · ${backend ?? inactive}`;
       if (engine.textContent !== label) engine.textContent = label;
-    }, enabled ? stageInteractor.getState(frame.shot) : null);
+    }, interactArg);
     if (!playing) return;
     // Fetch the next images before they are due, so a cut never waits on the network.
     for (let i = frame.index + 1; i < Math.min(shots.length, frame.index + 3); i++) {
       const {url} = shots[i];
-      if (!preloaded.has(url)) {
+      if (url && !preloaded.has(url)) {
         preloaded.add(url);
         while (preloaded.size > 128) preloaded.delete(preloaded.values().next().value);
         new Image().src = url;
@@ -410,21 +437,54 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     const rows = rowsOf();
     const lanes = [];
     if (rows.length) {
-      const lane = h("div", {class: "lane shot-lane"}, rows.map((row) => h("button", {
-        type: "button", class: `shot-clip shot-${row.status}`, "data-shot": row.index,
-        "aria-pressed": String(row.index === state.shotPick),
-        "aria-label": `Shot ${row.index + 1}, ${clock(row.start)}: ${row.beat} (${STATUS[row.status][0]})`,
-        title: `Shot ${row.index + 1} · ${row.beat} · double-click to view in Shots`,
-        style: place(row.start, row.end),
-        onclick: (event) => { event.stopPropagation(); pickShot(row.index); },
-        ondblclick: (event) => {
-          event.stopPropagation();
-          event.preventDefault();
-          window.getSelection()?.removeAllRanges();
-          openShot(row.index);
-        },
-      }, shotThumbnail(row), h("span", {"aria-hidden": "true"}, row.index + 1))));
-      lanes.push({name: h("span", {class: "lane-name shot-lane-name"}, "Images"), lane});
+      const lane = h("div", {class: "lane shot-lane"}, rows.map((row) => {
+        const mode = row.mode || "image";
+        const modeTag = mode === "motion" ? "HF" : mode === "hybrid" ? "HYB" : "";
+        return h("button", {
+          type: "button", class: `shot-clip shot-${row.status} shot-mode-${mode}`, "data-shot": row.index,
+          "aria-pressed": String(row.index === state.shotPick),
+          "aria-label": `Shot ${row.index + 1}, ${clock(row.start)}: ${row.beat} (${MODE_BADGES[mode]?.[0] || "Image + VFX"})`,
+          title: `Shot ${row.index + 1} · ${MODE_BADGES[mode]?.[0] || "Image + VFX"} · ${row.beat} · double-click to view in Shots`,
+          style: place(row.start, row.end),
+          onclick: (event) => { event.stopPropagation(); pickShot(row.index); },
+          ondblclick: (event) => {
+            event.stopPropagation();
+            event.preventDefault();
+            window.getSelection()?.removeAllRanges();
+            openShot(row.index);
+          },
+        }, shotThumbnail(row), h("span", {"aria-hidden": "true"}, modeTag ? `${row.index + 1} · ${modeTag}` : row.index + 1));
+      }));
+      lanes.push({name: h("span", {class: "lane-name shot-lane-name"}, "Visuals"), lane});
+
+      const videoSlots = rows.filter((row) => row.video?.enabled);
+      if (videoSlots.length) {
+        const vLane = h("div", {class: "lane video-slot-lane"}, videoSlots.map((row) => {
+          const ready = isVideoReady(row);
+          const dur = Math.max(0.2, row.end - row.start);
+          const win = row.video.window || {};
+          const vStart = Math.max(0, Math.min(dur, Number(win.start) || 0));
+          const vEnd = Math.max(vStart + 0.1, Math.min(dur, win.end != null ? Number(win.end) : dur));
+          return h("button", {
+            type: "button",
+            class: `video-slot-clip ${ready ? "is-ready" : "is-planned"}`,
+            "data-shot": row.index,
+            "aria-pressed": String(row.index === state.shotPick),
+            title: ready
+              ? `Shot ${row.index + 1} video: ${row.video.media_file} (${vStart.toFixed(1)}s–${vEnd.toFixed(1)}s)`
+              : `Shot ${row.index + 1} planned video (hidden at runtime/export): ${row.video.description || "No clip attached"}`,
+            style: place(row.start + vStart, row.start + vEnd),
+            onclick: (event) => { event.stopPropagation(); pickShot(row.index); },
+            ondblclick: (event) => {
+              event.stopPropagation();
+              event.preventDefault();
+              window.getSelection()?.removeAllRanges();
+              openShot(row.index);
+            },
+          }, h("span", {"aria-hidden": "true"}, ready ? "Video ✓" : "Planned (hidden)"));
+        }));
+        lanes.push({name: h("span", {class: "lane-name video-slot-lane-name"}, "Video slots"), lane: vLane});
+      }
     }
     const applied = new Map((state.project.video?.effect_enhancement?.shots || [])
       .filter((shot) => shot.effects !== null).map((shot) => [shot.index, shot.effects.map((layer) => layer.preset)]));
@@ -452,9 +512,33 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
   }
 
   function thumb(row) {
+    const mode = row.mode || "image";
+    if (mode === "motion") {
+      const tpl = (state.boot.video?.hyperframe_templates || []).find((t) => t.id === row.hyperframe?.template_id);
+      return h("span", {class: "shot-thumb shot-thumb-motion", style: tpl?.accent ? {"--hf-accent": tpl.accent} : null},
+        h("span", {class: "shot-hf-badge"}, "HF"),
+        h("span", {class: "shot-hf-label"}, tpl?.name || "HyperFrame"),
+        h("span", {class: "shot-number"}, row.index + 1));
+    }
     return h("span", {class: "shot-thumb"},
       shotThumbnail(row) || h("span", {class: "shot-empty"}, "Not drawn"),
+      mode === "hybrid" ? h("span", {class: "shot-hf-overlay-tag"}, "+HF") : null,
       h("span", {class: "shot-number"}, row.index + 1));
+  }
+
+  function modeChip(row) {
+    const mode = row.mode || "image";
+    const [label, cls] = MODE_BADGES[mode] || MODE_BADGES.image;
+    return h("span", {class: `shot-pill ${cls}`}, label);
+  }
+
+  function videoSlotChip(row) {
+    if (!row.video?.enabled) return null;
+    const ready = isVideoReady(row);
+    return h("span", {
+      class: `shot-pill ${ready ? "is-video-ready" : "is-video-planned"}`,
+      title: ready ? `Attached video: ${row.video.media_file}` : "Planned video slot (hidden at runtime & export until filled)",
+    }, ready ? "Video ✓" : "Video slot");
   }
 
   // -- The Mix & review pointer ----------------------------------------------
@@ -478,11 +562,34 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
   function renderShotList(rows) {
     const video = state.project.video;
     const needs = needsDrawing(rows);
+    const motionCount = rows.filter((r) => (r.mode || "image") === "motion").length;
+    const hybridCount = rows.filter((r) => (r.mode || "image") === "hybrid").length;
+    const videoCount = rows.filter((r) => r.video?.enabled).length;
     if (state.shotFilter === "needs" && !needs) state.shotFilter = "all";
-    const shown = state.shotFilter === "needs" ? rows.filter((row) => row.status !== "drawn") : rows;
+    if (state.shotFilter === "motion" && !motionCount) state.shotFilter = "all";
+    if (state.shotFilter === "hybrid" && !hybridCount) state.shotFilter = "all";
+    if (state.shotFilter === "video" && !videoCount) state.shotFilter = "all";
+    const shown = rows.filter((row) => {
+      if (state.shotFilter === "needs") return row.status !== "drawn";
+      if (state.shotFilter === "image") return (row.mode || "image") === "image";
+      if (state.shotFilter === "motion") return row.mode === "motion";
+      if (state.shotFilter === "hybrid") return row.mode === "hybrid";
+      if (state.shotFilter === "video") return Boolean(row.video?.enabled);
+      return true;
+    });
+    const filterButtons = [
+      ["all", `All ${rows.length}`, false],
+      ["needs", `Needs drawing ${needs}`, !needs],
+      ...(motionCount || hybridCount ? [
+        ["image", `Image ${rows.filter((r) => (r.mode || "image") === "image").length}`, false],
+        ["motion", `HyperFrame ${motionCount}`, !motionCount],
+        ["hybrid", `Hybrid ${hybridCount}`, !hybridCount],
+      ] : []),
+      ...(videoCount ? [["video", `Video ${videoCount}`, false]] : []),
+    ];
     const head = h("div", {class: "seg", role: "group", "aria-label": "Show shots"},
-      [["all", `All ${rows.length}`], ["needs", `Needs drawing ${needs}`]].map(([id, label]) => h("button", {
-        type: "button", "aria-pressed": String(state.shotFilter === id), disabled: id === "needs" && !needs,
+      filterButtons.map(([id, label, disabled]) => h("button", {
+        type: "button", "aria-pressed": String(state.shotFilter === id), disabled,
         onclick: () => { state.shotFilter = id; renderIllustrate(); }}, label)));
     if (!rows.length) {
       const saved = video.plan.saved_settings;
@@ -523,10 +630,12 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
         h("span", {class: "shot-body"},
           h("span", {class: "shot-meta"},
             h("span", {class: "num shot-time"}, video.timing_pending ? "Timing after speech" : `${clock(row.start)}–${clock(row.end)}`),
+            modeChip(row),
+            videoSlotChip(row),
             h("span", {class: `kind ${row.transition === "Cut" ? "kind-shot" : "kind-loop"}`}, row.transition),
-            statusChip(row.status)),
+            row.mode === "motion" ? null : statusChip(row.status)),
           h("span", {class: "shot-beat"}, row.beat),
-          h("span", {class: "shot-prompt muted"}, row.prompt))))));
+          h("span", {class: "shot-prompt muted"}, row.mode === "motion" ? (row.hyperframe?.brief || row.prompt) : row.prompt))))));
     return [head, list];
   }
 
@@ -634,6 +743,132 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     }));
   }
 
+  function renderVideoSlotCard(row, busy) {
+    const dur = Math.max(0.4, (Number(row.end) || 4) - (Number(row.start) || 0));
+    const v = row.video;
+    const enabled = Boolean(v?.enabled);
+    const ready = isVideoReady(row);
+    const rect = v?.rect || {preset: row.mode === "image" ? "pip" : "split", x: 50, y: 8, w: 46, h: 84, radius: 14, fit: "cover"};
+    const win = v?.window || {start: 0, end: dur, trim_start: 0, muted: true};
+    const presets = state.boot.video?.video_layout_presets || [
+      {id: "full", label: "Full", x: 0, y: 0, w: 100, h: 100, radius: 0, fit: "cover"},
+      {id: "split", label: "Split", x: 50, y: 8, w: 46, h: 84, radius: 14, fit: "cover"},
+      {id: "pip", label: "PiP", x: 66, y: 60, w: 30, h: 34, radius: 14, fit: "cover"},
+      {id: "inset", label: "Inset", x: 22, y: 14, w: 56, h: 72, radius: 16, fit: "cover"},
+    ];
+    const uploadInput = h("input", {
+      type: "file",
+      accept: "video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov",
+      hidden: true,
+      onchange: (e) => {
+        const f = e.target.files?.[0];
+        if (f) motionStudio.uploadLocalVideo(row.index, f);
+        e.target.value = "";
+      },
+    });
+    const vStart = Math.max(0, Math.min(dur, Number(win.start) || 0));
+    const vEnd = Math.max(vStart + 0.1, Math.min(dur, win.end != null ? Number(win.end) : dur));
+    return h("div", {class: "shot-slot-card"},
+      uploadInput,
+      h("div", {class: "shot-slot-head"},
+        h("label", {class: "check"},
+          h("input", {
+            type: "checkbox",
+            checked: enabled,
+            disabled: busy,
+            onchange: (e) => {
+              if (e.target.checked) {
+                editShot({
+                  index: row.index,
+                  video: {
+                    enabled: true,
+                    state: ready ? "ready" : "planned",
+                    description: v?.description || row.beat || "",
+                    rect,
+                    window: {start: 0, end: dur, trim_start: 0, muted: true},
+                  },
+                });
+              } else {
+                editShot({index: row.index, video: {enabled: false}});
+              }
+            },
+          }),
+          h("strong", {}, "Optional video slot")),
+        videoSlotChip(row)),
+      !enabled
+        ? h("p", {class: "muted small"}, "Pre-plan a video clip (description, screen box, time window) or attach from Media. Empty slots stay hidden at runtime & export.")
+        : [
+            h("div", {class: `shot-slot-banner ${ready ? "is-ready" : "is-planned"}`},
+              h("span", {class: "small"}, ready
+                ? `Attached: ${v.media_file} (${v.source || "media"})`
+                : "Planned placeholder · hides cleanly in playback & export until filled."),
+              h("div", {class: "shot-slot-actions"},
+                h("button", {
+                  type: "button", class: "btn btn-small btn-primary",
+                  disabled: busy || !state.boot?.gpu,
+                  title: state.boot?.gpu ? "Generate video clip on GPU" : "Video generation needs Studio GPU",
+                  onclick: () => motionStudio.generateShotVideo(row.index),
+                }, ready ? "Regenerate" : "Generate now"),
+                h("button", {
+                  type: "button", class: "btn btn-small", disabled: busy,
+                  onclick: () => motionStudio.openMediaVideoPicker(row.index),
+                }, "Select from Media"),
+                h("button", {
+                  type: "button", class: "btn btn-small", disabled: busy,
+                  onclick: () => uploadInput.click(),
+                }, "Upload"),
+                ready ? h("button", {
+                  type: "button", class: "btn btn-small", disabled: busy,
+                  onclick: () => editShot({index: row.index, video: {state: "planned", media_file: "", origin: ""}}),
+                }, "Unassign") : null)),
+            h("label", {class: "field"},
+              h("span", {class: "label"}, "Video description"),
+              h("textarea", {
+                rows: 2, value: v.description || "", disabled: busy,
+                placeholder: "What should this video clip show?",
+                onchange: (e) => editShot({index: row.index, video: {description: e.target.value}}),
+              })),
+            h("div", {class: "shot-slot-placement"},
+              h("div", {class: "mini-stage-box", title: `x:${Math.round(rect.x)}% y:${Math.round(rect.y)}% w:${Math.round(rect.w)}% h:${Math.round(rect.h)}%`},
+                h("div", {
+                  class: `mini-stage-rect ${ready ? "is-ready" : "is-planned"}`,
+                  style: {left: `${rect.x}%`, top: `${rect.y}%`, width: `${rect.w}%`, height: `${rect.h}%`, borderRadius: `${Math.min(8, Math.round((rect.radius || 0) / 3))}px`},
+                }, ready ? "VID" : "SLOT")),
+              h("div", {class: "shot-slot-presets"},
+                h("span", {class: "label"}, "Position & size"),
+                h("div", {class: "seg"}, presets.map((p) => h("button", {
+                  type: "button", disabled: busy, "aria-pressed": String(rect.preset === p.id),
+                  onclick: () => editShot({index: row.index, video: {rect: {preset: p.id, x: p.x, y: p.y, w: p.w, h: p.h, radius: p.radius, fit: p.fit}}}),
+                }, p.label.split(" ")[0]))),
+                h("div", {class: "shot-slot-xywh"},
+                  [["X", "x"], ["Y", "y"], ["W", "w"], ["H", "h"]].map(([lbl, k]) => h("label", {class: "small muted"},
+                    lbl,
+                    h("input", {
+                      type: "number", min: "0", max: "100", step: "2", value: String(Math.round(rect[k] ?? 0)), disabled: busy,
+                      onchange: (e) => editShot({index: row.index, video: {rect: {...rect, preset: "custom", [k]: Number(e.target.value)}}}),
+                    })))))),
+            h("div", {class: "shot-slot-window"},
+              h("div", {class: "shot-slot-win-head"},
+                h("span", {class: "label"}, "In-shot time frame"),
+                h("span", {class: "num small muted"}, `${vStart.toFixed(1)}s – ${vEnd.toFixed(1)}s of ${dur.toFixed(1)}s`)),
+              h("div", {class: "shot-slot-win-bar"},
+                h("span", {
+                  class: `shot-slot-win-fill ${ready ? "is-ready" : "is-planned"}`,
+                  style: {left: `${(vStart / dur) * 100}%`, width: `${Math.max(4, ((vEnd - vStart) / dur) * 100)}%`},
+                })),
+              h("div", {class: "shot-slot-win-inputs"},
+                h("label", {class: "small muted"}, "In (s)",
+                  h("input", {
+                    type: "number", min: "0", max: String(dur), step: "0.1", value: vStart.toFixed(1), disabled: busy,
+                    onchange: (e) => editShot({index: row.index, video: {window: {...win, start: Number(e.target.value)}}}),
+                  })),
+                h("label", {class: "small muted"}, "Out (s)",
+                  h("input", {
+                    type: "number", min: "0.2", max: String(dur), step: "0.1", value: vEnd.toFixed(1), disabled: busy,
+                    onchange: (e) => editShot({index: row.index, video: {window: {...win, end: Number(e.target.value)}}}),
+                  }))))]);
+  }
+
   function renderInspector(rows) {
     const video = state.project.video;
     const box = $("shot-inspector");
@@ -641,8 +876,10 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     if (box.hidden) return;
     if (!rows[state.shotPick]) state.shotPick = 0;
     const row = rows[state.shotPick];
+    const mode = row.mode || "image";
     const busy = videoRunning();
     const presets = state.boot.video.effect_presets || {};
+    const hfTemplates = state.boot.video?.hyperframe_templates || [];
     const enhancement = video.effect_enhancement?.shots.find((item) => item.index === row.index);
     const regionsById = new Map((enhancement?.regions || []).map((r) => [r.id, r.label]));
     const effectLayers = enhancement?.effects ?? (row.effects || []).map((id) => ({preset: id, mode: "full_frame"}));
@@ -659,30 +896,84 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     const subjects = new Map(state.project.video.plan.subjects.map((item) => [item.key, item]));
     const step = (by) => pickShot(Math.min(rows.length - 1, Math.max(0, row.index + by)));
     const draw = {drawn: "Draw this shot again", changed: "Redraw with the new prompt", todo: "Draw this shot"}[row.status];
+    const modeChoices = state.boot.video?.shot_modes || [
+      {id: "image", label: "Image + VFX"},
+      {id: "motion", label: "HyperFrame"},
+      {id: "hybrid", label: "Hybrid"},
+    ];
+    const hfCard = (mode === "motion" || mode === "hybrid") ? h("div", {class: "shot-hf-card"},
+      h("div", {class: "shot-slot-head"},
+        h("strong", {}, mode === "hybrid" ? "HyperFrame Overlay (Alpha)" : "HyperFrame Composition"),
+        h("span", {class: "muted small"}, `v${row.hyperframe?.revision || 1}${row.hyperframe?.custom ? " · custom" : ""}`)),
+      h("label", {class: "field"},
+        h("span", {class: "label"}, "Template"),
+        h("select", {
+          disabled: busy,
+          value: row.hyperframe?.template_id || (mode === "hybrid" ? "callout_lower_third" : "split_chart_video"),
+          onchange: (e) => {
+            const tpl = hfTemplates.find((t) => t.id === e.target.value);
+            if (!tpl) return;
+            editShot({
+              index: row.index,
+              hyperframe: {
+                template_id: tpl.id,
+                custom: false,
+                content_hash: "",
+                alpha: mode === "hybrid" ? true : tpl.alpha,
+                params: {...tpl.default_params},
+              },
+            });
+          },
+        }, hfTemplates.map((t) => h("option", {value: t.id, selected: t.id === row.hyperframe?.template_id}, t.name)))),
+      h("label", {class: "field"},
+        h("span", {class: "label"}, "Animation brief"),
+        h("textarea", {
+          rows: 2, value: row.hyperframe?.brief || "", disabled: busy,
+          placeholder: "Describe the animation, callouts, or data graphics for this shot…",
+          onchange: (e) => editShot({index: row.index, hyperframe: {brief: e.target.value}}),
+        })),
+      h("div", {class: "shot-slot-actions"},
+        h("button", {type: "button", class: "btn btn-small btn-primary", onclick: () => motionStudio.openMotionStudio(row.index, {tab: "params"})}, "Open Motion Studio"),
+        h("button", {type: "button", class: "btn btn-small", onclick: () => motionStudio.openMotionStudio(row.index, {tab: "ai"})}, "AI Direct"),
+        h("button", {type: "button", class: "btn btn-small", onclick: () => motionStudio.openMotionStudio(row.index, {tab: "source"})}, "Source"))) : null;
+
     box.replaceChildren(
       h("div", {class: "inspector-head shot-inspector-head"},
         h("h2", {}, `Shot ${row.index + 1}`),
         h("span", {class: "num"}, video.timing_pending ? "Timing after speech" : `${clock(row.start)}–${clock(row.end)}`),
-        statusChip(row.status),
+        modeChip(row),
+        mode === "motion" ? null : statusChip(row.status),
         h("span", {class: "spacer"}),
         h("button", {type: "button", class: "btn btn-icon", "aria-label": "Previous shot", disabled: row.index === 0, onclick: () => step(-1)}, "‹"),
         h("button", {type: "button", class: "btn btn-icon", "aria-label": "Next shot", disabled: row.index === rows.length - 1, onclick: () => step(1)}, "›")),
       h("div", {class: "shot-inspector-body"},
-        h("p", {class: "muted small"}, row.image ? "The player shows this shot while the playhead is on it." : "Not drawn yet: the player holds the image before it."),
+        h("div", {class: "field"},
+          h("span", {class: "label"}, "Visual mode"),
+          h("div", {class: "seg seg-fill", role: "group", "aria-label": "Shot visual mode"},
+            modeChoices.map((item) => h("button", {
+              type: "button",
+              "aria-pressed": String(mode === item.id),
+              disabled: busy,
+              onclick: () => mode !== item.id && editShot({index: row.index, mode: item.id}),
+            }, item.label)))),
         h("div", {class: "field"}, h("span", {class: "label"}, "Story beat"), h("span", {class: "shot-inspector-beat"}, row.beat)),
-        h("label", {class: "field"}, h("span", {class: "label"}, "Image prompt"),
-          h("textarea", {rows: 6, value: row.prompt, disabled: busy, onchange: (event) => editShot({index: row.index, prompt: event.target.value})}),
-          h("span", {class: "muted small"}, "@name brings in a character, prop or place as Characters & places describes it.")),
-        row.subjects.length ? h("div", {class: "field"}, h("span", {class: "label"}, "Shows"),
-          h("div", {class: "shot-subjects"}, row.subjects.map((key) => h("button", {
-            type: "button", class: "chip chip-quiet", onclick: () => {
-              state.focusSubject = key;
-              state.illustrateView = "looks";
-              renderIllustrate();
-              const card = $("illustrate-main")?.querySelector?.(`[data-subject="${CSS?.escape ? CSS.escape(key) : key}"]`);
-              card?.scrollIntoView?.({behavior: "smooth", block: "center"});
-            },
-            title: subjects.get(key)?.anchor || ""}, key)))) : null,
+        hfCard,
+        mode !== "motion" ? [
+          h("label", {class: "field"}, h("span", {class: "label"}, "Image prompt"),
+            h("textarea", {rows: 5, value: row.prompt, disabled: busy, onchange: (event) => editShot({index: row.index, prompt: event.target.value})}),
+            h("span", {class: "muted small"}, "@name brings in a character, prop or place as Characters & places describes it.")),
+          row.subjects.length ? h("div", {class: "field"}, h("span", {class: "label"}, "Shows"),
+            h("div", {class: "shot-subjects"}, row.subjects.map((key) => h("button", {
+              type: "button", class: "chip chip-quiet", onclick: () => {
+                state.focusSubject = key;
+                state.illustrateView = "looks";
+                renderIllustrate();
+                const card = $("illustrate-main")?.querySelector?.(`[data-subject="${CSS?.escape ? CSS.escape(key) : key}"]`);
+                card?.scrollIntoView?.({behavior: "smooth", block: "center"});
+              },
+              title: subjects.get(key)?.anchor || ""}, key)))) : null,
+        ] : null,
+        renderVideoSlotCard(row, busy),
         h("div", {class: "field"}, h("span", {class: "label"}, "Comes in with"),
           h("div", {class: "seg", role: "group", "aria-label": "Transition"}, (
             state.boot.video?.transitions?.map((t) => t.label)
@@ -690,7 +981,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
           ).map((name) => h("button", {
             type: "button", "aria-pressed": String(row.transition === name), disabled: busy || (row.index === 0 && name !== "Cut"),
             onclick: () => row.transition !== name && editShot({index: row.index, transition: name})}, name)))),
-        h("button", {type: "button", id: "shot-effects", class: "effect-summary", "aria-haspopup": "dialog",
+        mode !== "motion" ? h("button", {type: "button", id: "shot-effects", class: "effect-summary", "aria-haspopup": "dialog",
           "aria-controls": enhancement?.segmented || enhancement?.proposal ? "effect-pass-dialog" : "effects-dialog", disabled: busy,
           onclick: () => {
             if (enhancement?.segmented || enhancement?.proposal) { effectPass.open(enhancement); return; }
@@ -710,10 +1001,13 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
             h("span", {class: "drawn-chip-edit"}, "Edit")),
           h("span", {class: "effect-summary-chips"}, effectChips.length
             ? effectChips.map((label) => h("span", {class: "chip"}, label))
-            : h("span", {class: "muted small"}, "No effects selected")))),
+            : h("span", {class: "muted small"}, "No effects selected"))) : null),
       h("div", {class: "shot-inspector-foot"},
-        h("button", {type: "button", class: "btn btn-primary", disabled: busy || !canDraw() || (video.timing_pending && !state.project.result && !isApiEngine(video.engine)),
-                     onclick: () => drawImages([row.index])}, draw)));
+        mode === "motion"
+          ? h("button", {type: "button", class: "btn btn-primary", disabled: busy,
+                         onclick: () => motionStudio.openMotionStudio(row.index, {tab: "video"})}, "Open Motion Studio")
+          : h("button", {type: "button", class: "btn btn-primary", disabled: busy || !canDraw() || (video.timing_pending && !state.project.result && !isApiEngine(video.engine)),
+                         onclick: () => drawImages([row.index])}, draw)));
   }
 
   function pickStyle(name) {
@@ -916,6 +1210,63 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
                 saveVideo({video_continuity: event.target.checked});
               }}), "Keep characters consistent"),
             h("span", {class: "muted small"}, "Draws each character's portrait first and matches every shot to it."))),
+        (boot.story_profiles?.length ? h("section", {class: "story-profile-section", "aria-label": "Storytelling mix and HyperFrames"},
+          h("div", {class: "style-section-head"},
+            h("div", {class: "style-head-text"},
+              h("h3", {}, "Storytelling mix & HyperFrames"),
+              h("span", {class: "muted small"}, "Choose how the shot planner mixes Image + VFX, HyperFrame motion graphics, Hybrid overlays, and planned video slots."))),
+          h("div", {class: "profile-grid"},
+            boot.story_profiles.map((prof) => h("button", {
+              type: "button",
+              class: "profile-card",
+              "data-story-profile": prof.id,
+              "aria-pressed": String((video.story_profile || "story") === prof.id),
+              disabled: busy,
+              onclick: () => {
+                state.project.video.story_profile = prof.id;
+                saveVideo({video_story_profile: prof.id});
+                renderDrawing(true);
+              },
+            },
+              h("strong", {}, prof.label),
+              h("span", {class: "profile-mix small"}, prof.mix),
+              h("span", {class: "muted small"}, prof.summary)))),
+          boot.planned_video_policies?.length ? videoField(
+            "Planned video policy",
+            h("select", {
+              disabled: busy,
+              value: video.planned_video_policy || "placeholders",
+              onchange: (e) => {
+                state.project.video.planned_video_policy = e.target.value;
+                saveVideo({video_planned_policy: e.target.value});
+              },
+            }, boot.planned_video_policies.map((pol) => h("option", {
+              value: pol.id, selected: pol.id === (video.planned_video_policy || "placeholders"),
+            }, pol.label))),
+            "Unfilled video placeholders always hide cleanly in runtime playback and video export.",
+          ) : null,
+          boot.hyperframe_templates?.length ? h("details", {class: "more"},
+            h("summary", {}, `HyperFrame templates (${boot.hyperframe_templates.length})`),
+            h("div", {class: "hf-template-grid"},
+              boot.hyperframe_templates.map((tpl) => h("div", {class: "hf-template-card"},
+                h("div", {class: "hf-tpl-top"},
+                  h("span", {class: "hf-tpl-dot", style: {background: tpl.accent}}),
+                  h("strong", {}, tpl.name),
+                  h("span", {class: `shot-pill is-mode-${tpl.default_mode}`}, tpl.alpha ? "Hybrid · Alpha" : "HyperFrame")),
+                h("p", {class: "muted small"}, tpl.description),
+                rows.length ? h("button", {
+                  type: "button", class: "btn btn-small", disabled: busy,
+                  onclick: async () => {
+                    const targetIdx = Math.min(rows.length - 1, Math.max(0, state.shotPick || 0));
+                    await editShot({
+                      index: targetIdx,
+                      mode: tpl.default_mode,
+                      hyperframe: {template_id: tpl.id, custom: false, content_hash: "", alpha: tpl.alpha, params: {...tpl.default_params}},
+                    });
+                    toast(`Applied ${tpl.name} to Shot ${targetIdx + 1}.`);
+                    dialog.close();
+                  },
+                }, `Apply to Shot ${(state.shotPick || 0) + 1}`) : null)))) : null) : null),
         h("section", {class: "style-section", "aria-labelledby": "style-section-title"},
           h("div", {class: "style-section-head"},
             h("div", {class: "style-head-text"}, h("h3", {id: "style-section-title"}, "Style"),
@@ -991,27 +1342,40 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
     const video = state.project.video;
     const title = $("action-title"), detail = $("action-detail");
     const planButton = $("plan-shots"), drawButton = $("draw-shots"), stop = $("video-interrupt");
+    const autoVidButton = $("auto-generate-videos");
     detail.classList.remove("error");
     planButton.hidden = drawButton.hidden = stop.hidden = true;
+    if (autoVidButton) autoVidButton.hidden = true;
     $("drawn-chip").hidden = !video;
     if (!video) { title.textContent = "Illustrated video isn't available here"; detail.textContent = ""; return; }
     const rows = rowsOf();
     const needs = needsDrawing(rows);
+    const plannedVids = plannedVideoCount(rows);
     const run = state.run?.active ? {kind: state.run.stage, status: state.run.status} : state.videoRun;
     const busy = videoRunning();
     planButton.hidden = false;
     planButton.disabled = busy;
     planButton.textContent = videoRunning("plan") ? "Planning…" : rows.length ? "Plan again" : "Plan shots";
     planButton.className = rows.length ? "btn" : "btn btn-primary";
+    if (autoVidButton) {
+      autoVidButton.hidden = !rows.length || !plannedVids;
+      autoVidButton.disabled = busy || !state.boot?.gpu;
+      autoVidButton.textContent = `Auto-generate videos (${plannedVids})`;
+      autoVidButton.title = state.boot?.gpu
+        ? `Generate all ${plannedVids} planned video placeholder${plannedVids === 1 ? "" : "s"} (optional — unfilled slots hide cleanly at runtime & export)`
+        : NO_GPU;
+      autoVidButton.onclick = () => effectCall("/project/video/slot-video/generate", {all_planned: true});
+    }
     drawButton.hidden = !rows.length || !needs || (!state.project.result && !isApiEngine(video.engine));
     drawButton.disabled = busy || !canDraw();
     drawButton.title = canDraw() ? "Draw the shots not drawn from their current prompt; the others keep their images" : NO_GPU;
     drawButton.textContent = `Draw ${plural(needs, "shot")}`;
-    stop.hidden = !["draw", "preview", "depth", "normal", "segment_effects", "enhance_effects", "refine_effect_mask"].some(videoRunning);
+    stop.hidden = !["draw", "preview", "depth", "normal", "segment_effects", "enhance_effects", "refine_effect_mask", "video_slot"].some(videoRunning);
     if (busy) {
       title.textContent = {
         plan: "Planning shots…",
         draw: "Drawing…",
+        video_slot: "Generating video clips…",
         preview: "Drawing style previews…",
         depth: "Estimating depth…",
         normal: "Estimating surface normals…",
@@ -1025,6 +1389,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
       title.textContent = {
         plan: "Planning stopped",
         save: "Saving stopped",
+        video_slot: "Video generation stopped",
         preview: "Style previews stopped",
         depth: "Depth estimation stopped",
         normal: "Normal estimation stopped",
@@ -1042,10 +1407,12 @@ export function createVideo({state, $, h, mixAudio, mixVideo, playback, clock, s
       title.textContent = `${plural(needs, "shot")} need${needs === 1 ? "s" : ""} drawing`;
       detail.textContent = video.timing_pending ? `Timing adapts after speech. ${engineLabel(video)} can draw the saved shot plan now.` : [counts.changed ? `${counts.changed} changed since drawn (prompt, style, frame or portraits)` : null,
                             counts.todo ? `${counts.todo} not drawn` : null].filter(Boolean).join(", ")
-        + (counts.drawn ? `. The other ${counts.drawn} keep their images.` : ".");
+        + (counts.drawn ? `. The other ${counts.drawn} are ready.` : ".");
     } else {
-      title.textContent = `Every shot is drawn (${rows.length})`;
-      detail.textContent = "Watch them in the timeline player, or Save to Media to render the video.";
+      title.textContent = `Every shot is ready (${rows.length})`;
+      detail.textContent = plannedVids
+        ? `${plural(plannedVids, "planned video slot")} will stay hidden in playback & export until generated or attached from Media.`
+        : "Watch them in the timeline player, or Save to Media to render the video.";
     }
   }
 

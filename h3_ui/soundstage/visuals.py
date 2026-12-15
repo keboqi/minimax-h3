@@ -493,38 +493,76 @@ def burned_subtitles(audio, size, orientation="landscape", resolution="720p") ->
 
 
 def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None = None, progress=None,
-                  soundtrack=None, music=None, resolution: str = "720p", stopped=None):
-    """Render the video from the mix's stills, beside the mix, and record it so it shows in Media.
+                  soundtrack=None, music=None, resolution: str = "720p", orientation: str = "landscape",
+                  duration: float = 0.0, stopped=None):
+    """Render the video from the mix's stills / HyperFrames, beside the mix, and record it so it shows in Media.
 
     ``subtitles`` is the burned-in subtitles' size in percent, or 0 for none. ``scene`` provides
-    the player's stills and cues when effects are enabled.
+    the player's stills, HyperFrames, optional videos, and cues when browser-stage rendering is needed.
     """
     from h3_app.soundstage.results import lossless_master_for
     from h3_app.soundstage.visuals import EXPORT_STOPPED, resolution_of, video_size_for
 
     audio = Path(audio)
     record = read_stills(audio, root)
-    if record is None:
+    if record is None and scene is None:
         raise H3Error("Draw the images first: the video is rendered from them.")
-    if scene is not None and scene.stills_revision != record["revision"]:
+    if record is not None and scene is not None and scene.stills_revision != record["revision"]:
         raise H3Error("The stills changed while preparing the video. Save to Media again.")
     if which("ffmpeg") is None:
         raise H3Error("Install FFmpeg to render an illustrated video.")
-    shots, names = stills_shots(record)
     folder = stills_dir(audio, root)
-    orientation = orientation_of(record.get("orientation"))
+    if record is not None:
+        shots, names = stills_shots(record)
+        resolved_orientation = orientation_of(record.get("orientation"))
+        images_by_name = {name: folder / name for name in names}
+        images = [folder / name for name in names]
+        total_frames = sum(shot.frames for shot in shots)
+    else:
+        resolved_orientation = orientation_of(orientation)
+        shots = []
+        for idx, item in enumerate(scene.shots):
+            start_f = round(float(item["start"]) * FPS)
+            end_f = round(float(item["end"]) * FPS)
+            shots.append(Shot(start_f, max(1, end_f - start_f), idx > 0 and item.get("transition") != "cut",
+                              "", item.get("beat") or "", id=item.get("shot_id") or "",
+                              transition=str(item.get("transition") or "cut"), mode=str(item.get("mode") or "motion")))
+        images_by_name = {}
+        images = []
+        total_frames = max(sum(shot.frames for shot in shots), ceil(float(duration or 0) * FPS))
     resolved_res = resolution_of(resolution)
-    script = burned_subtitles(audio, subtitles, orientation, resolved_res) if subtitles else None
-    size = video_size_for(orientation, resolved_res)
-    images = [folder / name for name in names]
+    script = burned_subtitles(audio, subtitles, resolved_orientation, resolved_res) if subtitles else None
+    size = video_size_for(resolved_orientation, resolved_res)
     options = {}
     effective_soundtrack = soundtrack or lossless_master_for(audio)
     if effective_soundtrack:
         options["soundtrack"] = effective_soundtrack
     if scene is not None:
+        # Map each scene shot to its still image path (or None for pure HyperFrame motion shots).
+        scene_images = []
+        still_idx = 0
+        for s in scene.shots:
+            url = str(s.get("url") or "")
+            fname = None
+            if "file=" in url:
+                from urllib.parse import parse_qs, urlsplit
+                fname = (parse_qs(urlsplit(url).query).get("file") or [None])[0]
+            if fname and fname in images_by_name:
+                scene_images.append(images_by_name[fname])
+            elif s.get("mode") == "motion" or not url:
+                scene_images.append(None)
+            elif still_idx < len(images):
+                scene_images.append(images[still_idx])
+                still_idx += 1
+            else:
+                scene_images.append(None)
+
         def frame_batches(workspace):
-            return capture_frames(workspace, scene.shots, scene.sounds, images, size,
-                                  sum(shot.frames for shot in shots), progress, stopped=stopped)
+            return capture_frames(
+                workspace, scene.shots, scene.sounds, scene_images, size,
+                total_frames, progress, stopped=stopped,
+                stills_folder=folder, output_dir=Path(root),
+            )
 
         options["frame_batches"] = frame_batches
     token = EXPORT_STOPPED.set(stopped)
@@ -533,7 +571,8 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
     finally:
         EXPORT_STOPPED.reset(token)
     write_snapshot(video, {"family": ILLUSTRATED_FAMILY, "settings": {
-        **(record.get("details") or {}), "source": audio.name, "stills": record["revision"],
+        **((record or {}).get("details") or {}), "source": audio.name,
+        "stills": record["revision"] if record else (scene.stills_revision if scene else None),
         "subtitles": subtitles, "effects_revision": scene.revision if scene else None,
         "export_resolution": resolved_res,
         **(music or {})}})

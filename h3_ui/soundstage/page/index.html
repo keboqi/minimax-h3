@@ -400,6 +400,7 @@ try {
       <button type="button" class="btn btn-primary" id="make-missing" hidden>Make the missing</button>
       <button type="button" class="btn" id="to-mix" hidden>Mix &amp; review</button>
       <button type="button" class="btn" id="video-interrupt" hidden>Interrupt</button>
+      <button type="button" class="btn" id="auto-generate-videos" hidden>Auto-generate videos</button>
       <button type="button" class="btn" id="plan-shots" hidden>Plan shots</button>
       <button type="button" class="btn btn-primary" id="draw-shots" hidden>Draw the images</button>
       <button type="button" class="btn btn-primary" id="to-cast" hidden>Next: cast &amp; sounds</button>
@@ -440,6 +441,16 @@ try {
 <dialog id="effects-dialog" class="dialog style-dialog effects-picker" aria-labelledby="effects-title"></dialog>
 <dialog id="effect-pass-dialog" class="dialog style-dialog effects-picker effect-pass-dialog" aria-labelledby="effect-pass-title"></dialog>
 <dialog id="effect-preset-dialog" class="dialog style-dialog effects-picker effect-preset-dialog" aria-labelledby="effect-preset-title"></dialog>
+<dialog id="motion-studio-dialog" class="dialog motion-studio-dialog" aria-label="HyperFrame Motion Studio">
+  <div class="ms-shell">
+    <div class="ms-head" id="ms-head"></div>
+    <div class="ms-body">
+      <div class="ms-stage-col" id="ms-stage-col"></div>
+      <div class="ms-workbench" id="ms-workbench"></div>
+    </div>
+  </div>
+</dialog>
+<dialog id="media-video-dialog" class="dialog media-video-dialog" aria-label="Select video from Media"></dialog>
 <input id="clip-input" type="file" accept="audio/*" hidden>
 <audio id="mix-audio" preload="metadata"></audio>
 <video id="mix-video" preload="metadata" playsinline hidden></video>

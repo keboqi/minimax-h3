@@ -7,8 +7,9 @@
 </style>
 <div id="video-stage" class="video-stage"><div class="stills"></div></div>
 <script type="module">
-  import {compositeStage, showStageStills, stageFrame, stageLayers, stageTimeline} from "./stage.js";
+  import {compositeStage, paintStage, showStageStills, stageFrame, stageLayers, stageTimeline} from "./stage.js";
   import {prepareStageEffects, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
+  import {shotNeedsDynamicCompositor, syncStageHyperframe} from "./hyperframe_host.js";
 
   const layers = stageLayers();
   const output = document.createElement("canvas");
@@ -24,7 +25,7 @@
   window.paintFrame = async (time) => {
     const frame = stageFrame(timeline, time);
     const changed = showStageStills(layers, frame);
-    const assets = changed.map(image => image.decode());
+    const assets = changed.map(image => image.decode().catch(() => {}));
     if (frame.shot !== lastShot || frame.background !== lastBackground) {
       assets.push(preloadEffectMasks([frame.shot, frame.background]));
       assets.push(preloadRegionMasks([...(frame.shot?.regions || []), ...(frame.background?.regions || [])]));
@@ -34,6 +35,12 @@
       lastBackground = frame.background;
     }
     await Promise.all(assets);
+    if (shotNeedsDynamicCompositor(frame.shot) || (frame.fading && shotNeedsDynamicCompositor(frame.background))) {
+      paintStage(layers, frame, true);
+      await syncStageHyperframe(layers, frame, {playing: false, exact: true});
+      // Signal Playwright to capture the native Chromium compositor frame (WebGPU + HyperFrame DOM + <video>).
+      return null;
+    }
     compositeStage(ctx, layers, frame, true);
     return output.toDataURL("image/jpeg", 0.95).split(",")[1];
   };

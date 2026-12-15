@@ -123,6 +123,8 @@ def carry_project_stills(store, name, previous_result, result, export):
     data = store.soundstage_project(name)[0]
     if not previous_result:
         previous_result = planning_audio(name, export.deps.runtime_config().output_dir)
+    root = export.deps.runtime_config().output_dir
+    visuals.carry_shot_assets(previous_result, result, root)
     audio, settings = planning_mix(name, data, result, export, strict=True, store=store)
     saved = visuals.read_plan(audio)
     old = visuals.read_plan(previous_result)

@@ -7,6 +7,7 @@ import {
   paintEffects,
   resolveShotFocusDepthMeta,
 } from "./effects.js";
+import {createHyperframeLayers, syncStageHyperframe} from "./hyperframe_host.js";
 
 const EMPTY = Object.freeze([]);
 const startOf = (shot) => shot.start;
@@ -23,7 +24,8 @@ export function stageLayers(onload) {
   const overlay = document.createElement("canvas");
   overlay.id = overlay.className = "still-effects";
   overlay.setAttribute("aria-hidden", "true");
-  return {back, front, overlay};
+  const {hyperframe, videoWrap} = createHyperframeLayers();
+  return {back, front, overlay, hyperframe, videoWrap};
 }
 
 export function stageTimeline(shots, sounds) {
@@ -48,6 +50,13 @@ function withoutFocus(depthMeta) {
 }
 
 function showStill(image, url) {
+  if (!url) {
+    if (image.dataset.src) {
+      delete image.dataset.src;
+      image.removeAttribute("src");
+    }
+    return false;
+  }
   if (image.dataset.src === url) return false;
   image.dataset.src = url;
   image.src = url;
@@ -69,7 +78,24 @@ export function showStageStills({back, front}, {shot, background, fading}) {
   return changed;
 }
 
-export function paintStage({back, front, overlay, exportSize}, {shot, background, fading, time}, enabled, showBackend, interaction = null) {
+export function paintStage({back, front, overlay, hyperframe, videoWrap, exportSize}, {shot, background, fading, time}, enabled, showBackend, interaction = null) {
+  if (hyperframe || videoWrap) {
+    syncStageHyperframe(
+      {back, front, overlay, hyperframe, videoWrap},
+      {shot, background, fading, time},
+      {playing: Boolean(interaction?.playing), exact: false},
+    );
+  }
+  if (shot.mode === "motion") {
+    if (front && front.style.opacity !== "0") front.style.opacity = "0";
+    if (overlay) {
+      paintEffects(overlay, EMPTY, 0, (backend) => showBackend?.(backend, false), {
+        exportSize, shotIndex: shot.index, cam: {css: "none", filter: "none", scale: 1},
+        stillBack: back, stillFront: front, fading: false, fadeMix: 1, transition: "cut",
+      });
+    }
+    return;
+  }
   const elapsed = time - shot.start;
   // Playback's Focus toggle: off drops authored focus pulls, rack focus and optical depth-of-field blur.
   const focusOn = interaction?.focus !== false;

@@ -23,6 +23,18 @@ import uuid
 from fastapi import Body, FastAPI, Request
 
 from h3_app.soundstage import effect_enhancement, voice_looks
+from h3_app.soundstage.hyperframes import (
+    PLANNED_VIDEO_POLICIES,
+    SHOT_MODE_LABELS,
+    SHOT_MODES,
+    STORY_PROFILES,
+    VIDEO_LAYOUT_PRESETS,
+    normalize_planned_video_policy,
+    normalize_story_profile,
+    template_catalog_payload,
+    video_slot_is_planned,
+    video_slot_is_ready,
+)
 from h3_app.soundstage.music_state import applied_music, music_mix_id
 from h3_app.soundstage.results import planning_audio, result_settings
 from h3_app.soundstage.visual_effects import CAMERA_IMPULSE_PRESETS, EFFECT_PRESETS, PRESET_ALIASES
@@ -44,6 +56,12 @@ from ..job_bindings import owned_generation
 from ..page_runs import Runs, guarded
 from .effect_routes import EFFECT_RUNS, install_effect_routes
 from .effects_export import EffectScene
+from .hyperframe_routes import (
+    hyperframe_url,
+    install_hyperframe_routes,
+    resolve_shot_video_path,
+    shot_video_url,
+)
 from .page_common import (PageRun, apply_fields, file_response, file_version, found, not_found, run_job, timeline_payload,
                           value, writer_service)
 from .page_music import mixed_audio
@@ -57,7 +75,8 @@ VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_normal_mod
                 "video_subtitle_size": int, "video_subtitle_style": str,
                 "video_avatar_size": int, "video_dialogue_opacity": int,
                 "video_effects": bool,
-                "video_effects_override_reduced_motion": bool, "video_export_resolution": str}
+                "video_effects_override_reduced_motion": bool, "video_export_resolution": str,
+                "video_story_profile": str, "video_planned_policy": str}
 _FULL_VIDEO_PATCH_FIELDS = frozenset({"video_engine", "video_depth_model", "video_normal_model", "video_limit"})
 _PLAN_STATUS_PATCH_FIELDS = frozenset({"video_style", "video_orientation"})
 LIMITS = (1, 64)
@@ -127,7 +146,9 @@ def video_settings(data: dict, engines: list) -> dict:
             "subtitle_size": int(data.get("video_subtitle_size") or 100),
             "subtitle_style": subtitle_style,
             "avatar_size": int(100 if avatar_size is None else avatar_size),
-            "dialogue_opacity": int(88 if dialogue_opacity is None else dialogue_opacity)}
+            "dialogue_opacity": int(88 if dialogue_opacity is None else dialogue_opacity),
+            "story_profile": normalize_story_profile(data.get("video_story_profile")),
+            "planned_video_policy": normalize_planned_video_policy(data.get("video_planned_policy"))}
 
 
 _WARM_SOURCE_PRIORITY = {"fire": 0, "candle": 1, "lamp": 2}
@@ -273,6 +294,36 @@ def _shot_focus_cues(shot: dict, enhanced: dict | None, timeline: dict | None) -
     return cues if len(cues) >= 2 else None
 
 
+def _motion_shot_entry(row: dict, *, index: int, fps: float) -> dict:
+    start = float(row.get("start") or 0.0)
+    end = float(row.get("end") or start)
+    trans_mode = str(row.get("transition_id") or "cut") if index > 0 else "cut"
+    frames = max(1, round((end - start) * fps))
+    fade_frames = visuals.TRANSITION_FADE_FRAMES.get(trans_mode, 12)
+    fade = min(fade_frames, frames - 1) / fps if trans_mode != "cut" and frames > 1 else 0.0
+    shot = {
+        "start": start,
+        "end": end,
+        "fade": fade,
+        "transition": trans_mode,
+        "beat": row.get("beat") or "",
+        "url": row.get("image") or None,
+        "index": row.get("index", index),
+        "effects": row.get("effects", []),
+        "shot_id": row.get("shot_id"),
+        "mode": row.get("mode") or "image",
+    }
+    if row.get("hyperframe"):
+        shot["hyperframe"] = row["hyperframe"]
+    if row.get("hyperframe_url"):
+        shot["hyperframe_url"] = row["hyperframe_url"]
+    if row.get("video"):
+        shot["video"] = row["video"]
+    if row.get("video_url"):
+        shot["video_url"] = row["video_url"]
+    return shot
+
+
 def stills_payload(
     name: str,
     record: dict | None,
@@ -286,20 +337,39 @@ def stills_payload(
     timeline: dict | None = None,
     depth_names=None,
     normal_names=None,
+    orientation: str | None = None,
 ) -> dict | None:
-    """The stills the page slides along the mix: each image's time and the seconds it dissolves in."""
+    """The stage timeline payload (stills, HyperFrames, and ready optional videos)."""
     if not record:
-        return None
+        # Pure HyperFrame plans (or mixed plans with at least one motion shot) can play without drawn stills.
+        motion_rows = [row for row in rows if row.get("mode") == "motion"]
+        if not motion_rows:
+            return None
+        fps = float(visuals.FPS)
+        shots = [_motion_shot_entry(row, index=i, fps=fps) for i, row in enumerate(rows) if row.get("mode") == "motion"]
+        rev_src = json.dumps(
+            [(s.get("shot_id"), s.get("start"), s.get("end"), s.get("hyperframe"), s.get("video")) for s in shots],
+            sort_keys=True,
+        )
+        import hashlib as _hashlib
+
+        return {
+            "revision": "hf-" + _hashlib.sha256(rev_src.encode("utf-8")).hexdigest()[:12],
+            "shots": shots,
+            "orientation": visuals.orientation_of(orientation),
+            "hyperframe_only": True,
+        }
     fps = float(record.get("fps") or visuals.FPS)
     rows_by_time, rows_by_image, rows_by_id = {}, {}, {}
     for row in rows:
+        if row.get("shot_id"):
+            rows_by_id[row["shot_id"]] = row
         if row["image"]:
             rows_by_time[row["start"]] = row
             rows_by_image.setdefault(row["image"], row)
-            if row.get("shot_id"):
-                rows_by_id[row["shot_id"]] = row
     by_id = {item["shot_id"]: item for item in enhancement}
     shots = []
+    seen_shot_ids = set()
     for index, item in enumerate(sorted(record["shots"], key=lambda shot: int(shot["first_frame"]))):
         first, frames = int(item["first_frame"]), int(item["frames"])
         trans_mode = visuals.still_transition(item) if index > 0 else "cut"
@@ -307,12 +377,23 @@ def stills_payload(
         fade = min(fade_frames, frames - 1) / fps if trans_mode != "cut" and frames > 1 else 0.0
         url = still_url(name, item["image"])
         timed = rows_by_id.get(item.get("shot_id"), rows_by_time.get(round(first / fps, 3), {}))
-        row = timed if timed.get("image") == url else rows_by_image.get(url, {})
-        shot_id = row.get("shot_id")
+        row = timed if (timed.get("image") == url or timed.get("shot_id") == item.get("shot_id")) else rows_by_image.get(url, {})
+        shot_id = row.get("shot_id") or item.get("shot_id")
+        if shot_id:
+            seen_shot_ids.add(shot_id)
         shot = {"start": first / fps, "end": (first + frames) / fps, "fade": fade,
                 "transition": trans_mode,
                 "beat": item.get("beat") or "", "url": url, "index": row.get("index", index),
-                "effects": row.get("effects", []), "shot_id": shot_id}
+                "effects": row.get("effects", []), "shot_id": shot_id,
+                "mode": row.get("mode") or "image"}
+        if row.get("hyperframe"):
+            shot["hyperframe"] = row["hyperframe"]
+        if row.get("hyperframe_url"):
+            shot["hyperframe_url"] = row["hyperframe_url"]
+        if row.get("video"):
+            shot["video"] = row["video"]
+        if row.get("video_url"):
+            shot["video_url"] = row["video_url"]
         enhanced = by_id.get(shot_id)
         if enhanced and enhanced["image"] == item["image"] and enhanced.get("regions"):
             shot["regions"] = effects_pass.describe_shot_regions(
@@ -364,6 +445,14 @@ def stills_payload(
                     shot["normal_file"] = normal_png
                     shot["normal_url"] = effect_normal.normal_url(name, normal_png)
         shots.append(shot)
+    # Merge any pure HyperFrame ("motion") shots from the plan that have no still image in record.
+    extra_motion = [
+        _motion_shot_entry(row, index=row.get("index", i), fps=fps)
+        for i, row in enumerate(rows)
+        if row.get("mode") == "motion" and row.get("shot_id") not in seen_shot_ids
+    ]
+    if extra_motion:
+        shots = sorted([*shots, *extra_motion], key=lambda item: float(item["start"]))
     return {"revision": record["revision"], "shots": shots,
             "orientation": visuals.orientation_of(record.get("orientation"))}
 
@@ -371,11 +460,18 @@ def stills_payload(
 _OPTICAL_TRANSITIONS = frozenset({"depth_dissolve", "rack_dissolve", "whip_pan"})
 
 
+def _shot_needs_browser_stage(shot: dict) -> bool:
+    return bool(
+        shot.get("effects")
+        or shot.get("focus_cues")
+        or shot.get("transition") in _OPTICAL_TRANSITIONS
+        or shot.get("mode") in ("motion", "hybrid")
+        or (video_slot_is_ready(shot.get("video")) and shot.get("video_url"))
+    )
+
+
 def effect_scene(stills, mix_settings, *, timeline=None):
-    if stills and any(
-        shot["effects"] or shot.get("focus_cues") or shot.get("transition") in _OPTICAL_TRANSITIONS
-        for shot in stills["shots"]
-    ):
+    if stills and any(_shot_needs_browser_stage(shot) for shot in stills["shots"]):
         sounds = timeline["sounds"] if timeline is not None else timeline_payload(mix_settings)["sounds"]
         return EffectScene(stills["revision"], stills["shots"], sounds)
     return None
@@ -395,7 +491,7 @@ def _voice_for(key: str, anchor: str, voices: dict[str, str]) -> tuple[str, str]
     return None
 
 
-def plan_rows(name, current, duration, record, settings):
+def plan_rows(name, current, duration, record, settings, *, root=None, audio=None):
     if not current or not duration:
         return []
     try:
@@ -404,27 +500,58 @@ def plan_rows(name, current, duration, record, settings):
         return []
     plan = current["plan"]
     keys = mentions(plan)
+    folder = visuals.stills_dir(audio, root) if (root is not None and audio is not None) else None
     rows = []
     for index, (shot, still, row, mentioned) in enumerate(zip(shots, visuals.match_stills(shots, record),
                                                               plan["shots"], keys)):
         status = visuals.shot_status(shot, still)
         trans_mode = visuals.shot_transition(shot)
-        rows.append({"index": index, "shot_id": shot.id or f"shot_{index + 1}",
+        shot_id = shot.id or f"shot_{index + 1}"
+        hf = shot.hyperframe
+        hf_url = (
+            hyperframe_url(
+                name,
+                shot_id,
+                revision=int(hf.get("revision") or 1),
+                content_hash=str(hf.get("content_hash") or ""),
+            )
+            if shot.mode in ("motion", "hybrid") and hf
+            else None
+        )
+        v_slot = shot.video
+        v_url = None
+        if video_slot_is_ready(v_slot) and folder is not None and root is not None:
+            resolved = resolve_shot_video_path(
+                v_slot["media_file"],
+                v_slot.get("origin") or "project",
+                stills_folder=folder,
+                output_dir=root,
+            )
+            if resolved is not None:
+                v_url = shot_video_url(name, v_slot["media_file"], v_slot.get("origin") or "project")
+            else:
+                v_slot = {**v_slot, "state": "planned"}
+        rows.append({"index": index, "shot_id": shot_id,
                      "image_file": still["image"] if still else None, "start": round(shot.first / visuals.FPS, 3),
                      "end": round((shot.first + shot.frames) / visuals.FPS, 3),
                      "transition": visuals.TRANSITION_LABELS.get(trans_mode, "Cut"),
                      "transition_id": trans_mode,
                      "beat": shot.beat,
-                     "prompt": row["prompt"], "subjects": list(mentioned), "status": status,
+                     "prompt": row.get("prompt") or "", "subjects": list(mentioned), "status": status,
                      "effects": row.get("effects", []),
-                     "image": still_url(name, still["image"]) if still else None})
+                     "image": still_url(name, still["image"]) if still else None,
+                     "mode": shot.mode,
+                     "hyperframe": hf,
+                     "hyperframe_url": hf_url,
+                     "video": v_slot,
+                     "video_url": v_url})
     return rows
 
 
 def plan_payload(name: str, current: dict | None, duration: float, record: dict | None, voices: dict[str, str],
                  root, audio, settings: dict) -> dict:
     """The plan drawing would use, with the shot statuses and each subject's looks and Cast voice."""
-    rows = plan_rows(name, current, duration, record, settings)
+    rows = plan_rows(name, current, duration, record, settings, root=root, audio=audio)
     if not rows:
         return {"rows": [], "subjects": [], "art_style": "", "counts": {}}
     plan = current["plan"]
@@ -444,7 +571,13 @@ def plan_payload(name: str, current: dict | None, duration: float, record: dict 
                              portrait_current=kept[1] in current_keys.get(key, ()))
         found.append(entry)
     counts = {status: sum(row["status"] == status for row in rows) for status in ("drawn", "changed", "todo")}
+    mode_counts = {mode: sum(row.get("mode", "image") == mode for row in rows) for mode in SHOT_MODES}
+    video_counts = {
+        "ready": sum(1 for row in rows if video_slot_is_ready(row.get("video")) and row.get("video_url")),
+        "planned": sum(1 for row in rows if video_slot_is_planned(row.get("video"))),
+    }
     return {"rows": rows, "subjects": found, "counts": counts,
+            "mode_counts": mode_counts, "video_counts": video_counts,
             "art_style": str(plan.get("art_style") or plan.get("style") or "")}
 
 
@@ -548,7 +681,8 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
                                 style_preset=settings["preset"],
                                 timeline=mix_timeline,
                                 depth_names=depth_names,
-                                normal_names=normal_names)
+                                normal_names=normal_names,
+                                orientation=settings["orientation"])
         scene = effect_scene(stills, mix_settings, timeline=mix_timeline)
         video, made = project_export(audio, data)
         if video is not None:
@@ -649,6 +783,11 @@ def boot_payload(engines: list) -> dict:
             "avatar_sizes": list(AVATAR_SIZES),
             "dialogue_opacities": list(DIALOGUE_OPACITIES),
             "subtitle_styles": [{"id": key, "label": label} for key, label in SUBTITLE_STYLES],
+            "shot_modes": [{"id": mode, "label": SHOT_MODE_LABELS[mode]} for mode in SHOT_MODES],
+            "story_profiles": list(STORY_PROFILES.values()),
+            "planned_video_policies": list(PLANNED_VIDEO_POLICIES.values()),
+            "video_layout_presets": list(VIDEO_LAYOUT_PRESETS.values()),
+            "hyperframe_templates": template_catalog_payload(),
             "plan_timeout": visuals.PLAN_TIMEOUT}
 
 
@@ -880,7 +1019,9 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         return edit_plan(name, lambda plan: edit_shot(
             plan, body.get("index"), prompt=body.get("prompt"),
             transition=str(transition).lower() if transition is not None else None,
-            effects=body.get("effects"), effect_kind=body.get("effect_kind"), effect=body.get("effect")))(request)
+            effects=body.get("effects"), effect_kind=body.get("effect_kind"), effect=body.get("effect"),
+            mode=body.get("mode"), hyperframe=body.get("hyperframe"),
+            video=body.get("video"), clear_video=bool(body.get("clear_video"))))(request)
 
     @app.patch(f"{api}/project/video/subject", include_in_schema=False)
     @guarded
@@ -908,7 +1049,9 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             # No ``with``: leaving it would wait for a writer that never answers.
             pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-shot-plan")
             future = pool.submit(plan_shots, mix_settings, settings["limit"], *writer,
-                                 runtime=export.deps.runtime_config())
+                                 runtime=export.deps.runtime_config(),
+                                 story_profile=settings["story_profile"],
+                                 planned_video_policy=settings["planned_video_policy"])
             pool.shutdown(wait=False)
             while True:
                 try:
@@ -942,7 +1085,10 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
     def planner_prompt(name: str, request: Request):
         owner_of(request)
         _, _audio, mix_settings, settings = mix_of(name)
-        return {"prompt": full_plan_prompt(mix_settings, settings["limit"], runtime=export.deps.runtime_config())}
+        return {"prompt": full_plan_prompt(
+            mix_settings, settings["limit"], runtime=export.deps.runtime_config(),
+            story_profile=settings["story_profile"], planned_video_policy=settings["planned_video_policy"],
+        )}
 
     @app.post(f"{api}/project/video/reply", include_in_schema=False)
     @guarded
@@ -1163,7 +1309,8 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                 stills_payload(name, record, current_plan["rows"], items,
                                folder=folder, depth_model=settings["depth_model"],
                                normal_model=settings["normal_model"],
-                               style_preset=settings["preset"], timeline=mix_timeline),
+                               style_preset=settings["preset"], timeline=mix_timeline,
+                               orientation=settings["orientation"]),
                 mix_settings, timeline=mix_timeline,
             )
 
@@ -1176,7 +1323,9 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                 options["music"] = soundtrack
             video = visuals.render_stills(
                 result, root, subtitles=subtitles, scene=scene, progress=progress,
-                resolution=settings["export_resolution"], stopped=lambda: run.stop_requested, **options,
+                resolution=settings["export_resolution"], orientation=settings["orientation"],
+                duration=float((mix_settings or {}).get("duration") or 0),
+                stopped=lambda: run.stop_requested, **options,
             )
             run.status = f"Saved {video.name} to Media."
             run.revision += 1
@@ -1187,12 +1336,8 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             if not result:
                 raise H3Error("Speak the project first: the video is drawn from its mix.")
             settings = video_settings(data, export.engines)
-            mix_settings = None
-            if settings["effects_enabled"] and body.get("include_effects") is not False:
-                _, mix_settings = planning_mix(name, data, result, export, store=store)
+            _, mix_settings = planning_mix(name, data, result, export, store=store)
             record = visuals.read_stills(result, root)
-            if record is None:
-                raise H3Error("Draw the images first: the video is rendered from them.")
             subtitles = settings["subtitle_size"] if settings["subtitles"] else 0
             folder = visuals.stills_dir(result, root)
             plan = None
@@ -1201,7 +1346,15 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                 saved = visuals.read_plan(result, settings["limit"])
                 plan = plan_payload(name, saved, float(mix_settings.get("duration") or 0), record,
                                     mix_settings.get("voices", {}), root, result, settings)
-                scene = build_scene(plan)
+                include_fx = settings["effects_enabled"] and body.get("include_effects") is not False
+                has_dynamic_shots = any(
+                    r.get("mode") in ("motion", "hybrid") or (video_slot_is_ready(r.get("video")) and r.get("video_url"))
+                    for r in plan["rows"]
+                )
+                if include_fx or has_dynamic_shots:
+                    scene = build_scene(plan)
+            if record is None and scene is None:
+                raise H3Error("Draw the images first: the video is rendered from them.")
             runs.start(run, work)
         return {"video_run": run.public(None)}
 
@@ -1289,5 +1442,21 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             version=ver,
             accepted_versions=(file_version(video),) if video else (),
         )
+
+    install_hyperframe_routes(
+        app,
+        export,
+        api=api,
+        store=store,
+        owner_of=owner_of,
+        session_of=session_of,
+        payload=payload,
+        project=project,
+        mix_of=mix_of,
+        runs=runs,
+        check_available=check_available,
+        has_gpu=has_gpu,
+        edit_plan=edit_plan,
+    )
 
     return runs

@@ -51,6 +51,11 @@ Read each shot with its bible entries expanded. Verify that its subject, effect 
 
 OUTPUT JSON CONTRACT
 Return only one JSON object. Empty characters, props or locations dictionaries are valid. Use single quotes for quotations inside string values. Follow the requested shot count. This example uses two beats within one cue.
+
+OPTIONAL SHOT MODES & PRE-PLANNED VIDEO SLOTS
+When `story_profile` is supplied and differs from `"story"`, you may mix shot modes using an optional `"mode"` field (`"image"` default, `"motion"` for a full-frame HyperFrame motion graphic, or `"hybrid"` for an illustrated still with a transparent HyperFrame overlay):
+- For `"motion"` or `"hybrid"` shots, include `"hyperframe": {"template_id": "<one of hyperframe_templates>", "brief": "<short animation direction>", "params": {"title": "...", ...}}`. For `"motion"` shots, still include a short `"prompt"` summarizing the motion beat.
+- When `planned_video_policy.id` is not `"off"`, you may pre-plan an optional video slot on any shot where B-roll video enhances the beat: `"video": {"enabled": true, "state": "planned", "description": "<what the video clip should depict>", "rect": {"preset": "full|split|pip|inset", "x": 50, "y": 8, "w": 46, "h": 84}, "window": {"start": 0.0, "end": 4.0}}`. Never attach fake file paths; pre-planned slots wait for later generation or Media selection and hide cleanly if left empty.
 {"characters":{"mara":"Mara, woman in her thirties, cropped black hair, sharp cheekbones, lean build, ochre coat with a brass clasp"},
  "props":{"watch":"round silver pocket watch with a cracked ivory dial and a short chain"},
  "locations":{"station":"stone railway station with an iron canopy, a glazed waiting room and parallel tracks leading to a signal tower"},
