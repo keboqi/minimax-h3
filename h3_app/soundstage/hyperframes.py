@@ -102,8 +102,8 @@ DEFAULT_PLANNED_VIDEO_POLICY = "placeholders"
 
 VIDEO_LAYOUT_PRESETS: dict[str, dict[str, Any]] = {
     "full": {"id": "full", "label": "Full frame", "x": 0.0, "y": 0.0, "w": 100.0, "h": 100.0, "radius": 0, "fit": "cover"},
-    "split": {"id": "split", "label": "Split right", "x": 50.0, "y": 8.0, "w": 46.0, "h": 84.0, "radius": 14, "fit": "cover"},
-    "pip": {"id": "pip", "label": "Corner PiP", "x": 66.0, "y": 60.0, "w": 30.0, "h": 34.0, "radius": 14, "fit": "cover"},
+    "split": {"id": "split", "label": "Split right", "x": 50.0, "y": 6.0, "w": 46.0, "h": 68.0, "radius": 14, "fit": "cover"},
+    "pip": {"id": "pip", "label": "Corner PiP", "x": 66.0, "y": 42.0, "w": 30.0, "h": 32.0, "radius": 14, "fit": "cover"},
     "inset": {"id": "inset", "label": "Upper inset", "x": 54.0, "y": 8.0, "w": 40.0, "h": 42.0, "radius": 14, "fit": "cover"},
 }
 
@@ -841,7 +841,7 @@ def _render_split_chart_video(comp_id: str, duration: float, params: dict[str, A
     background-size: 48px 48px;
   }}
   .panel {{
-    position: absolute; left: 4.5%; top: 8%; bottom: 8%; width: 42%;
+    position: absolute; left: 4.5%; top: 6%; bottom: 26%; width: 42%;
     display: flex; flex-direction: column; justify-content: space-between;
     gap: clamp(6px, 1.4vh, 14px);
     padding: clamp(12px, 2.8%, 28px) clamp(12px, 2.6%, 26px); border-radius: 20px;
