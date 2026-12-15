@@ -434,3 +434,126 @@ test("Mix timeline/lines split defaults to timeline, switches to compact lines, 
     globalThis.requestAnimationFrame = prevRaf;
   }
 });
+
+test("fullscreen moves compact timeline into player-head before rate button and restores it on exit", () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.window = {matchMedia: () => ({matches: false})};
+  globalThis.requestAnimationFrame = (fn) => fn();
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      toggle(c, force) { if (force) set.add(c); else set.delete(c); },
+      has(c) { return set.has(c); },
+    };
+  };
+  const attachParent = (parent, child) => {
+    if (child && typeof child === "object") child.parentElement = parent;
+  };
+  const h = (tag, attrs = {}, ...children) => {
+    const node = {
+      tag, ...attrs, dataset: {},
+      classList: makeClassList(),
+      children: [],
+      parentElement: null,
+      addEventListener() {},
+      setAttribute(k, v) { this[k] = String(v); },
+      replaceChildren(...nodes) {
+        this.children = nodes;
+        for (const n of nodes) attachParent(this, n);
+      },
+      querySelectorAll() { return []; },
+      cloneNode() { return {tag, ...attrs, dataset: {}, children: []}; },
+      insertBefore(child, ref) {
+        if (child.parentElement?.children) {
+          const prevIdx = child.parentElement.children.indexOf(child);
+          if (prevIdx >= 0) child.parentElement.children.splice(prevIdx, 1);
+        }
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, child);
+        else this.children.push(child);
+        child.parentElement = this;
+      },
+    };
+    for (const c of children.flat(Infinity)) {
+      if (c === null || c === undefined || c === false) continue;
+      node.children.push(c);
+      attachParent(node, c);
+    }
+    return node;
+  };
+  const listeners = new Map();
+  const box = {
+    children: [],
+    parentElement: {hidden: false},
+    classList: makeClassList(),
+    requestFullscreen() {},
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    replaceChildren(...nodes) {
+      this.children = nodes;
+      for (const n of nodes) attachParent(this, n);
+    },
+  };
+  globalThis.document = {
+    fullscreenEnabled: true,
+    fullscreenElement: null,
+    body: {append() {}},
+    createElement: (tag) => h(tag),
+    querySelectorAll: () => [],
+  };
+  try {
+    const $ = (id) => (id === "player" ? box : null);
+    const state = {
+      screen: "mix",
+      boot: {video: {subtitle_sizes: [80, 120, 10]}},
+      project: {
+        name: "Beacon",
+        title: "The Beacon",
+        video: {subtitles: true, subtitle_size: 100, effects_enabled: true, orientation: "landscape", stills: {orientation: "landscape"}},
+        result: {
+          title: "The Beacon", version: "1", file: "mix.mp3", duration: 10,
+          speakers: [{name: "Elena", tone: "0"}],
+          lines: [{speaker: "Elena", text: "Line one.", start: 0, end: 4}],
+          sounds: [], takes: [],
+        },
+      },
+    };
+    const mix = createMix({
+      state, $, h, API: "/api", STATUS_LABELS: {}, FILTERS: [], ICONS: {play: ""},
+      mixVideo: {hidden: false}, clock: (s) => `0:0${Math.floor(s)}`, isRunning: () => false, lineTakes,
+      named: (p) => p, pick: () => {}, rows: (items) => ({placed: items.map(() => 0), count: 1}),
+      seek: () => {}, speakerTone: () => "0", svg: () => null, sync: () => {},
+      toneColor: () => "#4ecdc4", videoFileButton: () => h("button", {id: "video-file"}, "Save to Media"),
+      visualSource: () => "stills", shotLanes: () => [], getPlayer: () => ({paused: true}), toast: () => {},
+    });
+    mix.renderPlayer();
+    const head = box.children[0];
+    const deck = box.children[1];
+    const compact = deck.children.find((n) => n.class === "compact-scrub-wrap");
+    const rate = head.children.find((n) => n.id === "player-rate");
+    const actions = head.children.find((n) => n.class === "player-head-actions");
+    assert.ok(compact);
+    assert.ok(actions);
+    assert.equal(compact.parentElement, deck);
+
+    // Enter fullscreen: compact timeline moves into head before rate button.
+    globalThis.document.fullscreenElement = box;
+    for (const fn of listeners.get("fullscreenchange") || []) fn();
+    assert.equal(compact.parentElement, head);
+    assert.equal(head.children.indexOf(compact), head.children.indexOf(rate) - 1);
+
+    // Exit fullscreen: compact timeline returns to deck before timeline wrap.
+    globalThis.document.fullscreenElement = null;
+    for (const fn of listeners.get("fullscreenchange") || []) fn();
+    assert.equal(compact.parentElement, deck);
+    assert.equal(head.children.includes(compact), false);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+});

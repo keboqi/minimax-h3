@@ -142,6 +142,7 @@ button.step:hover { background: var(--surface); }
 /* Player and timeline */
 .player { flex: none; padding: 10px 14px; display: flex; flex-direction: column; gap: 10px; }
 .player-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
+.player-head-actions { display: contents; }
 .player-view-switch button { min-height: 30px; padding: 0 11px; font-size: 13px; }
 .play { display: grid; place-items: center; width: 42px; height: 42px; flex: none; border: 0; border-radius: 50%; background: var(--accent); color: var(--accent-ink);
   box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 30%, transparent); }
@@ -796,7 +797,13 @@ button.link { padding: 0; border: 0; background: none; color: var(--accent); fon
 .video-stage { position: relative; overflow: hidden; border-radius: 10px; background: #000; aspect-ratio: 16 / 9;
   width: 100%; max-height: 260px; margin: 0; container-type: inline-size; }
 .video-stage.portrait { aspect-ratio: 9 / 16; width: 100%; max-height: 320px; margin: 0; }
-.player:fullscreen { display: grid; grid-template-rows: auto minmax(0, 1fr); border: 0; border-radius: 0; padding: 12px 16px; }
+.player:fullscreen { display: grid; grid-template-rows: auto minmax(0, 1fr); border: 0; border-radius: 0; padding: 10px 16px; gap: 10px; }
+.player:fullscreen .player-head { flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.player:fullscreen .player-title { flex: 0 1 240px; }
+.player:fullscreen .player-head-spacer,
+.player:fullscreen .player-head-actions { display: none; }
+.player:fullscreen .compact-scrub-wrap { display: flex; flex: 1 1 280px; min-width: 0; padding: 7px 12px; justify-content: center; }
+.player:fullscreen .compact-scrub-head { display: none; }
 .player:fullscreen .player-deck { display: flex; flex: 1; min-height: 0; }
 .player:fullscreen .video-area { flex: 1; width: auto; max-width: none; container-type: size; display: grid; grid-template-rows: minmax(0, 1fr) auto; place-items: center; gap: 8px; background: #000; border-radius: 8px; padding-bottom: 8px; }
 .player:fullscreen .video-stage { width: min(100cqw, calc((100cqh - 52px) * 16 / 9)); max-height: 100%; border-radius: 0; }

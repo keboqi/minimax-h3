@@ -37,6 +37,11 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
   const stageViews = {mix: "timeline", illustrate: "timeline"};
   const currentStageScreen = () => (state.screen === "illustrate" ? "illustrate" : "mix");
   let viewSwitch = null;
+  let playerHead = null;
+  let playerDeck = null;
+  let compactScrubEl = null;
+  let rateButtonEl = null;
+  let timelineWrapEl = null;
   let timelineZoom = 1;
   let playbackRate = 1;
   let pickedSound = null;
@@ -46,6 +51,15 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     const timelineOnly = enabled && !detail;
     const fullscreenActive = document.fullscreenElement === box;
     box.classList.toggle("is-compact", detail && !fullscreenActive);
+    if (compactScrubEl && playerHead && playerDeck) {
+      if (fullscreenActive) {
+        if (compactScrubEl.parentElement !== playerHead) {
+          playerHead.insertBefore?.(compactScrubEl, rateButtonEl);
+        }
+      } else if (compactScrubEl.parentElement !== playerDeck) {
+        playerDeck.insertBefore?.(compactScrubEl, timelineWrapEl);
+      }
+    }
     for (const name of ["mix", "illustrate"]) {
       const screenEl = $(`screen-${name}`);
       if (!screenEl) continue;
@@ -394,6 +408,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     if (!showingVideo || box.parentElement.hidden) fullscreen?.exit();
     if (!result) {
       viewSwitch = null;
+      playerHead = playerDeck = compactScrubEl = rateButtonEl = timelineWrapEl = null;
       syncStageView(false);
       box.replaceChildren(h("div", {class: "not-spoken"},
         h("strong", {}, "Not spoken yet"),
@@ -422,7 +437,6 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         "aria-pressed": String(detail),
         onclick: () => setStageView("detail"),
       }, detailLabel));
-    syncStageView(true);
     const playButton = h("button", {type: "button", class: "play", id: "play", "aria-label": "Play",
                                     onclick: () => playback.toggle()}, svg(ICONS.play, 18, true));
     const rateButton = h("button", {
@@ -443,24 +457,25 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         h("strong", {}, result.title || state.project.title || state.project.name),
         h("span", {class: "muted small num", id: "clock"}, `0:00 / ${clock(result.duration)}`),
         h("span", {class: "muted small", id: "playback-status", role: "status", hidden: true})),
-      h("span", {class: "spacer"}),
+      h("span", {class: "spacer player-head-spacer"}),
       rateButton,
-      viewSwitch,
-      showingVideo && source === "stills" ? exportButton() : null,
-      showingVideo ? videoFileButton() : null,
-      h("a", {class: "btn btn-small", href: mixAudioUrl(API, state.project.name, result.version), download: result.file,
-              title: "Download mix audio"}, showingVideo ? "Download audio" : "Download"),
-      result.lines?.length
-        ? h("a", {class: "btn btn-small", href: `${API}${named("/subtitles?format=srt")}`, title: "Download SRT subtitles"}, "SRT")
-        : null,
-      h("button", {
-        type: "button",
-        class: "btn btn-small",
-        id: "clear-history-takes",
-        disabled: isRunning(),
-        title: "Remove unused history takes from disk while keeping this mix's takes and Media outputs",
-        onclick: () => clearHistoryTakes(),
-      }, "Clean takes"));
+      h("div", {class: "player-head-actions"},
+        viewSwitch,
+        showingVideo && source === "stills" ? exportButton() : null,
+        showingVideo ? videoFileButton() : null,
+        h("a", {class: "btn btn-small", href: mixAudioUrl(API, state.project.name, result.version), download: result.file,
+                title: "Download mix audio"}, showingVideo ? "Download audio" : "Download"),
+        result.lines?.length
+          ? h("a", {class: "btn btn-small", href: `${API}${named("/subtitles?format=srt")}`, title: "Download SRT subtitles"}, "SRT")
+          : null,
+        h("button", {
+          type: "button",
+          class: "btn btn-small",
+          id: "clear-history-takes",
+          disabled: isRunning(),
+          title: "Remove unused history takes from disk while keeping this mix's takes and Media outputs",
+          onclick: () => clearHistoryTakes(),
+        }, "Clean takes")));
     let stage = null;
     if (showingVideo) {
       const playing = () => playback.toggle();
@@ -666,6 +681,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
           event.stopPropagation();
           event.preventDefault();
           window.getSelection()?.removeAllRanges();
+          if (document.fullscreenElement === box) return;
           pickedSound = null;
           pick(index, {seek: true});
           focusTimelineClip(`.clip[data-line="${index}"]`);
@@ -713,13 +729,20 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         stereoStage ? stereoStage.cloneNode(true) : null,
         h("span", {class: "num"}, clock(duration))),
       compactLanesBox);
+    const timelineWrap = h("div", {class: "player-timeline-wrap"},
+      scrollWrap,
+      legend);
     const deck = h("div", {class: "player-deck"},
       stage,
       compactScrub,
-      h("div", {class: "player-timeline-wrap"},
-        scrollWrap,
-        legend));
+      timelineWrap);
+    playerHead = head;
+    playerDeck = deck;
+    compactScrubEl = compactScrub;
+    rateButtonEl = rateButton;
+    timelineWrapEl = timelineWrap;
     box.replaceChildren(head, deck);
+    syncStageView(true);
     if (getPlayer()) getPlayer().playbackRate = playbackRate;
   }
 
