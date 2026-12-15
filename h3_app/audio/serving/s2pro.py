@@ -365,12 +365,13 @@ class S2ProServer:
             cmd.extend(["--tts_engine.engine.attention_backend", settings.attention_backend])
         if settings.colocated or (total_mib is not None and (total_mib / 1024.0) < 48.0):
             # Keep decode graph capture fast and lean on 40 GB GPUs (e.g. A100 40G)
-            # or co-located Podcast runs.
+            # or co-located Podcast runs; SGLang-Omni requires cuda_graph_max_bs >= max_running_requests.
+            capped_bs = str(min(self.max_workers, 8))
             cmd.extend([
                 "--tts_engine.engine.max_running_requests",
-                str(min(self.max_workers, 16)),
+                capped_bs,
                 "--tts_engine.engine.cuda_graph_max_bs",
-                "8",
+                capped_bs,
             ])
         if settings.use_cpu_preprocessing(total_mib):
             cmd.extend([
