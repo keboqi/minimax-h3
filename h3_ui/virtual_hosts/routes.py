@@ -562,9 +562,8 @@ def install_avatar_routes(
         if not layer_keys:
             raise H3Error("Select at least one layer to regenerate.")
         raw_edit_model = str(body.get("edit_model") or "").strip()
-        auto_partmap = not raw_edit_model or bool(body.get("auto_partmap"))
         edit_key = raw_edit_model if raw_edit_model in creator.EDIT_IMAGE_MODELS else creator.DEFAULT_EDIT_IMAGE_MODEL
-        if auto_partmap and layer_keys == ["partmap"]:
+        if layer_keys == ["partmap"]:
             edit_key = creator.DEFAULT_PARTMAP_MODEL
         edit_spec = creator.EDIT_IMAGE_MODELS[edit_key]
         gen_services = _require_model_services(edit_key, creator.EDIT_IMAGE_MODELS)
@@ -595,7 +594,7 @@ def install_avatar_routes(
                 layer_keys=layer_keys,
                 custom_note=custom_note,
                 edit_model=edit_key,
-                auto_partmap=auto_partmap,
+                auto_partmap=True,
                 seed=seed,
                 steps=steps,
                 rebundle=rebundle,

@@ -249,7 +249,7 @@ def _render_layers(
     def _run_one(key: str) -> None:
         nonlocal done_count
         spec = specs[key]
-        model = partmap_model if key == "partmap" else edit_model
+        model = DEFAULT_PARTMAP_MODEL if key == "partmap" else edit_model
         label = EDIT_IMAGE_MODELS[model]["label"]
         target = output / spec["filename"]
         prompt = spec["prompt"] + (f" Additional adjustment: {note}" if note else "")
@@ -1165,7 +1165,7 @@ def regenerate_avatar_layers(
         use_snapback = bool(meta.get("snapback", True))
         eff_steps = max(6, min(30, int(steps or meta.get("steps") or 12)))
 
-        partmap_model = edit_model if not auto_partmap and edit_model in EDIT_IMAGE_MODELS else DEFAULT_PARTMAP_MODEL
+        partmap_model = DEFAULT_PARTMAP_MODEL
         edit_key = edit_model if edit_model in EDIT_IMAGE_MODELS else DEFAULT_EDIT_IMAGE_MODEL
         if clean_keys == ["partmap"]:
             edit_key = partmap_model

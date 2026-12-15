@@ -585,6 +585,22 @@ def test_compact_full_defaults_and_nano_banana_3_partmap(tmp_path: Path, monkeyp
     model = store.read_model_json(entry["id"])
     assert {e["id"] for e in model["expressions"]} == {"smile", "surprised", "shy", "angry", "sad"}
 
+    # Regenerating partmap (alone or alongside other layers) must also always use Nano Banana 3,
+    # even when another edit model is explicitly selected with auto_partmap=False.
+    routed.clear()
+    creator.regenerate_avatar_layers(
+        avatar_store=store,
+        avatar_id=entry["id"],
+        layer_keys=["partmap", "bald"],
+        edit_model="mai_image",
+        auto_partmap=False,
+        services=None,
+        runtime=None,
+    )
+    regen_by_key = dict(routed)
+    assert regen_by_key["partmap"] == creator.DEFAULT_PARTMAP_MODEL == "nano_banana"
+    assert regen_by_key["bald"] == "mai_image"
+
 
 def test_mouth_localization_ignores_ear_hair_dark_red_noise_and_recovers_from_edits(tmp_path: Path):
     base_im, pm_im, bald_im = _make_portrait_and_partmap()
