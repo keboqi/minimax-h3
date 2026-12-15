@@ -108,6 +108,10 @@ class H3View:
     latent_upscale_refine_steps: gr.components.Component
     latent_upscale_settings: gr.components.Component
     latent_upscaler_model: gr.components.Component
+    temporal_latent_upscale: gr.components.Component
+    temporal_latent_upscale_mode: gr.components.Component
+    temporal_latent_upscale_settings: gr.components.Component
+    temporal_latent_upscale_steps: gr.components.Component
     openai_api_key: gr.components.Component
     openai_model: gr.components.Component
     openai_base_url: gr.components.Component

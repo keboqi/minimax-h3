@@ -24,6 +24,9 @@ LABELS = {
     "scheduler": "Scheduler",
     "latent_upscale_refine_steps": "Refinement steps",
     "latent_upscale_refine_lora": "Refinement LoRA",
+    "temporal_latent_upscale": "Temporal latent upscale",
+    "temporal_latent_upscale_mode": "Temporal dilation mode",
+    "temporal_latent_upscale_steps": "Temporal repair steps",
     "face_refine": "Face refine",
     "face_refine_strength": "Face refine strength",
     "auto_megapixels": "Start-frame cap",
@@ -61,6 +64,9 @@ FINE_TUNE_TABS = {
     "encoder_small_input": "Memory & decoding",
     "latent_upscale_refine_steps": "Upscale & finish",
     "latent_upscale_refine_lora": "Upscale & finish",
+    "temporal_latent_upscale": "Upscale & finish",
+    "temporal_latent_upscale_mode": "Upscale & finish",
+    "temporal_latent_upscale_steps": "Upscale & finish",
     "face_refine": "Upscale & finish",
     "face_refine_strength": "Upscale & finish",
 }
@@ -170,6 +176,16 @@ def render_settings(plan: ResolvedSettings, extras: dict | None = None) -> str:
         if finishing.latent_upscale
         else "Native refinement off"
     )
+    if finishing.temporal_latent_upscale:
+        temporal_part = (
+            f"Temporal de-smear ({finishing.temporal_latent_upscale_mode} · "
+            f"{finishing.temporal_latent_upscale_steps} step(s))"
+        )
+        enhancement = (
+            f"{temporal_part} → {enhancement}"
+            if finishing.latent_upscale
+            else temporal_part
+        )
     if finishing.face_refine:
         enhancement += f" · Face refine {finishing.face_refine_strength:g}"
     if finishing.postprocess != "None":
@@ -271,6 +287,11 @@ def render_settings(plan: ResolvedSettings, extras: dict | None = None) -> str:
     elif fmt == "Image" and "500K" in output.image_vae:
         decoder_label = output.image_vae
     technical += detail("Decoder", decoder_label)
+    if finishing.temporal_latent_upscale:
+        technical += detail(
+            "Temporal upscale",
+            f"V2 native 4x · {finishing.temporal_latent_upscale_mode} · {finishing.temporal_latent_upscale_steps} repair step(s)",
+        )
     if finishing.latent_upscale:
         technical += detail(
             "Refinement", extras.get("latent_upscale_method", "Full-frame")

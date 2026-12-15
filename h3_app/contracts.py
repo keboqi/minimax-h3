@@ -6,6 +6,9 @@ from h3_app.catalog import (
     DEFAULT_CODECOPSD_DROP_RATE,
     DEFAULT_CODECOPSD_PRUNING,
     DEFAULT_CODECOPSD_VLM_DROP,
+    DEFAULT_TEMPORAL_LATENT_UPSCALE,
+    DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE,
+    DEFAULT_TEMPORAL_LATENT_UPSCALE_STEPS,
     H3_EDIT_SIZE_MATCH,
 )
 from typing import Any
@@ -95,6 +98,9 @@ GENERATION_FIELDS = (
     "codecopsd_pruning",
     "codecopsd_drop_rate",
     "codecopsd_vlm_drop",
+    "temporal_latent_upscale",
+    "temporal_latent_upscale_mode",
+    "temporal_latent_upscale_steps",
 )
 GENERATION_COMPONENTS = (
     "mode",
@@ -181,6 +187,9 @@ GENERATION_COMPONENTS = (
     "codecopsd_pruning",
     "codecopsd_drop_rate",
     "codecopsd_vlm_drop",
+    "temporal_latent_upscale",
+    "temporal_latent_upscale_mode",
+    "temporal_latent_upscale_steps",
 )
 
 
@@ -218,6 +227,13 @@ class GenerationArguments:
                 DEFAULT_CODECOPSD_PRUNING,
                 DEFAULT_CODECOPSD_DROP_RATE,
                 DEFAULT_CODECOPSD_VLM_DROP,
+            )
+        if len(args) == GENERATION_FIELDS.index("temporal_latent_upscale"):
+            args = (
+                *args,
+                DEFAULT_TEMPORAL_LATENT_UPSCALE,
+                DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE,
+                DEFAULT_TEMPORAL_LATENT_UPSCALE_STEPS,
             )
         if len(args) != len(GENERATION_FIELDS):
             raise ValueError(

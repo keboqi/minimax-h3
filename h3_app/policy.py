@@ -27,6 +27,7 @@ from h3_app.catalog import (
     LEGACY_TURBO_VARIANTS,
     H3_LATENT_UPSCALE_STANDARD,
     H3_REGENERATE_MODELS,
+    H3_TEMPORAL_UPSCALE_MODES,
     IMAGE_VAE_CHOICES,
     LIGHTX2V_4STEP_TURBO,
     LIGHTX2V_8STEP_TURBO,
@@ -155,6 +156,26 @@ def h3_latent_upscaler_settings(model_choice: str) -> tuple[str, str, str]:
         "h3_latent_upscaler_3d_fp32": "fp32",
     }[key]
     return key, MODEL_SPECS[key].local_name, precision
+
+
+def resolve_h3_temporal_upscale_mode(value: str | None) -> str:
+    """Resolve a UI label or raw upstream motion_mode into the ComfyUI node value."""
+    text = str(value or "").strip()
+    if not text:
+        return next(iter(H3_TEMPORAL_UPSCALE_MODES.values()))
+    if text in H3_TEMPORAL_UPSCALE_MODES:
+        return H3_TEMPORAL_UPSCALE_MODES[text]
+    if text in H3_TEMPORAL_UPSCALE_MODES.values():
+        return text
+    lowered = text.lower()
+    for label, raw in H3_TEMPORAL_UPSCALE_MODES.items():
+        if lowered in {label.lower(), raw.lower()}:
+            return raw
+    raise H3Error(
+        "Unknown temporal latent upscale mode. Choose one of: "
+        + ", ".join(H3_TEMPORAL_UPSCALE_MODES)
+        + "."
+    )
 
 
 def resolve_h3_latent_upscale_method(value: str | None) -> str:

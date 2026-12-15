@@ -94,7 +94,10 @@
         {"parameter_name": "codecopsd", "parameter_has_default": true, "parameter_default": true, "type": "type_6"},
         {"parameter_name": "codecopsd_pruning", "parameter_has_default": true, "parameter_default": "default", "type": "type_codecopsd_pruning"},
         {"parameter_name": "codecopsd_drop_rate", "parameter_has_default": true, "parameter_default": 66, "type": "type_codecopsd_drop_rate"},
-        {"parameter_name": "codecopsd_vlm_drop", "parameter_has_default": true, "parameter_default": true, "type": "type_6"}
+        {"parameter_name": "codecopsd_vlm_drop", "parameter_has_default": true, "parameter_default": true, "type": "type_6"},
+        {"parameter_name": "temporal_latent_upscale", "parameter_has_default": true, "parameter_default": false, "type": "type_6"},
+        {"parameter_name": "temporal_latent_upscale_mode", "parameter_has_default": true, "parameter_default": "Adaptive 4x (recommended)", "type": "type_temporal_latent_upscale_mode"},
+        {"parameter_name": "temporal_latent_upscale_steps", "parameter_has_default": true, "parameter_default": 2, "type": "type_temporal_latent_upscale_steps"}
       ],
       "returns": [
         {"type": "type_10", "component": "Video"},
@@ -393,6 +396,8 @@
     "type_face_refine_strength": {"type": "number", "description": "numeric value between 0.2 and 0.6"},
     "type_codecopsd_pruning": {"type": "string", "title": "Radio", "enum": ["default", "priority", "threshold"]},
     "type_codecopsd_drop_rate": {"type": "number", "description": "numeric value between 5 and 95"},
+    "type_temporal_latent_upscale_mode": {"type": "string", "enum": ["Adaptive 4x (recommended)", "Adaptive 3x", "Auto 2x", "Auto 4x", "Full clip 2x", "Full clip 4x"]},
+    "type_temporal_latent_upscale_steps": {"type": "number", "description": "numeric value between 1 and 3"},
     "type_image_edit_size": {"enum": ["Match first image size", "Scale to the start-frame cap"], "title": "Radio", "type": "string"},
     "type_1": {
       "type": "string"

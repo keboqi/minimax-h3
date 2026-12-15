@@ -121,6 +121,10 @@
     [4, "video_decoder", "Video decoder", "decoder", {hint: "Sol INT8 decodes whole clips with more VRAM and may change fine detail. One decoder per run. TensorRT prepares a local engine when needed."}],
     [4, "compile", "TensorRT engine", "button", {text: "Compile TensorRT VAE engine", run: () => startRun("/compile-trt"), status: () => app.runs.compile}],
 
+    [5, null, "Temporal latent upscale (before spatial)", "head"],
+    [5, "temporal_latent_upscale", "Temporal latent upscale (de-smear fast motion)", "bool", {hint: "Optional pass before 2x spatial latent upscaling (or standalone). Detects fast-motion 17-frame blocks in latent space, slows them down up to 4x with the V2 temporal upscaler (659 MB, downloaded on first use), repairs only the active burst, and recovers exact 24 fps frames while keeping original audio locked. Calm clips auto-skip in 0 steps. Single-window videos up to 15 s."}],
+    [5, "temporal_latent_upscale_mode", "Temporal dilation mode", "choice", {when: () => v("temporal_latent_upscale") && !("temporal_latent_upscale" in app.s.locked), hint: "Adaptive 4x leaves calm blocks at 1x and scales bursts 2x/3x/4x automatically. Full clip 2x/4x dilates every frame for rapid global camera pans."}],
+    [5, "temporal_latent_upscale_steps", "Temporal repair steps", "num", {when: () => v("temporal_latent_upscale") && !("temporal_latent_upscale" in app.s.locked), range: "1 – 3", hint: "Turbo runs 1–3 step DMAD re-noise repair (2 recommended for V2). Normal runs a matching tail of the base scheduler. Calm clips auto-skip in 0 steps."}],
     [5, null, "Native latent upscale", "head"],
     [5, "latent_upscale", "Generate at half resolution, then latent upscale 2x", "bool", {hint: "Runs inside H3 sampling, not after video generation. Width and height remain the H3 output resolution and must both be divisible by 64. Only the video latent is upscaled; H3 audio is preserved."}],
     [5, "latent_upscaler_model", "Latent upscaler model", "choice", {when: () => v("latent_upscale"), hint: "Balanced uses BF16 and is the default. Fast uses FP16; Quality uses FP32 and needs more memory. Downloaded on first use."}],

@@ -6,7 +6,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping
 
 import gradio as gr
-from h3_app.catalog import AI_POSTPROCESS_OPTIONS, FACE_REFINE_STRENGTH_RANGE, RECAVSR_OPTIONS, REFINEMENT_LORA_CHOICES, SEEDVR2_UPSCALE
+from h3_app.catalog import (
+    AI_POSTPROCESS_OPTIONS,
+    FACE_REFINE_STRENGTH_RANGE,
+    H3_TEMPORAL_UPSCALE_MODES,
+    RECAVSR_OPTIONS,
+    REFINEMENT_LORA_CHOICES,
+    SEEDVR2_UPSCALE,
+    TEMPORAL_LATENT_UPSCALE_STEPS_RANGE,
+)
 
 if TYPE_CHECKING:
     from ..services import H3ViewServices
@@ -30,6 +38,10 @@ class FinishingSection:
     latent_upscale_refine_steps: gr.components.Component
     latent_upscale_settings: gr.components.Component
     latent_upscaler_model: gr.components.Component
+    temporal_latent_upscale: gr.components.Component
+    temporal_latent_upscale_mode: gr.components.Component
+    temporal_latent_upscale_settings: gr.components.Component
+    temporal_latent_upscale_steps: gr.components.Component
 
 
 def build_finishing_section(
@@ -38,6 +50,38 @@ def build_finishing_section(
     finishing_section: gr.blocks.BlockContext,
 ) -> FinishingSection:
     with finishing_section:
+        gr.Markdown("**Temporal latent upscale (optional · before spatial)**")
+        temporal_latent_upscale = gr.Checkbox(
+            value=defaults["temporal_latent_upscale"],
+            label="Temporal latent upscale (de-smear fast motion)",
+            info=(
+                "Optional step before 2x spatial latent upscaling (or standalone). Detects "
+                "fast-motion 17-frame blocks in latent space, slows them down up to 4x with the "
+                "V2 temporal upscaler (659 MB, downloaded on first use), repairs only the active "
+                "burst, then recovers exact 24 fps frames while keeping original audio locked. "
+                "Calm clips auto-skip in 0 steps. Single-window videos up to 15 s."
+            ),
+        )
+        with gr.Group(visible=defaults["temporal_latent_upscale"]) as temporal_latent_upscale_settings:
+            temporal_latent_upscale_mode = gr.Dropdown(
+                choices=list(H3_TEMPORAL_UPSCALE_MODES),
+                value=defaults["temporal_latent_upscale_mode"],
+                label="Temporal dilation mode",
+                info=(
+                    "Adaptive 4x keeps calm blocks at 1x and scales bursts 2x/3x/4x automatically. "
+                    "Full clip 2x/4x dilates every frame for rapid global camera pans."
+                ),
+            )
+            temporal_latent_upscale_steps = gr.Slider(
+                *TEMPORAL_LATENT_UPSCALE_STEPS_RANGE,
+                value=defaults["temporal_latent_upscale_steps"],
+                step=1,
+                label="Temporal repair steps",
+                info=(
+                    "Turbo runs 1–3 step DMAD re-noise repair (2 recommended for V2). "
+                    "Normal runs a matching tail of the base scheduler. Calm clips auto-skip in 0 steps."
+                ),
+            )
         gr.Markdown("**Native latent upscale**")
         latent_upscale = gr.Checkbox(
             value=defaults["latent_upscale"],
@@ -188,4 +232,8 @@ def build_finishing_section(
         latent_upscale_refine_lora=latent_upscale_refine_lora,
         latent_upscale_settings=latent_upscale_settings,
         latent_upscaler_model=latent_upscaler_model,
+        temporal_latent_upscale=temporal_latent_upscale,
+        temporal_latent_upscale_mode=temporal_latent_upscale_mode,
+        temporal_latent_upscale_settings=temporal_latent_upscale_settings,
+        temporal_latent_upscale_steps=temporal_latent_upscale_steps,
     )

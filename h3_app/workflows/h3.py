@@ -44,6 +44,13 @@ from h3_app.catalog import (
     H3_SINGLE_FRAME_VAE_LOADER_NODE,
     H3_STAGE_OFFLOAD_NODE,
     H3_STAGE_OFFLOAD_POLICY_NODE,
+    H3_TEMPORAL_CROP_NODE,
+    H3_TEMPORAL_DECODE_NODE,
+    H3_TEMPORAL_MERGE_NODE,
+    H3_TEMPORAL_REMAP_CONDITIONING_NODE,
+    H3_TEMPORAL_SAMPLER_NODE,
+    H3_TEMPORAL_SCHEDULE_NODE,
+    H3_TEMPORAL_UPSCALER_NODE,
     LARRY_TURBO_LORA_NODE,
     LARRY_TURBO_SAMPLER_NODE,
     LIGHTX2V_4STEP_TURBO,
@@ -774,6 +781,118 @@ def _add_context_windows(
     )
 
 
+def _add_temporal_latent_upscale(
+    graph: Graph,
+    *,
+    samples_ref: list[Any],
+    conditioning_ref: list[Any],
+    model_ref: list[Any],
+    seed: int,
+    steps: int,
+    scheduler: str,
+    turbo_variant: str | None,
+    sampler: str,
+    temporal_upscale_model_name: str,
+    temporal_upscale_mode: str,
+    temporal_upscale_steps: int,
+    veda_dense_tail: bool,
+    guard_full_res: bool,
+) -> tuple[list[Any], list[Any]]:
+    """Run the V2 adaptive 4x temporal de-smear pass directly in latent space."""
+    clamped_steps = max(1, min(3, int(temporal_upscale_steps)))
+    temporal_up = graph.add(
+        H3_TEMPORAL_UPSCALER_NODE,
+        samples=samples_ref,
+        conditioning=conditioning_ref,
+        checkpoint=temporal_upscale_model_name,
+        motion_mode=temporal_upscale_mode,
+        spatial_scale=1.0,
+        spatial_checkpoint="same_as_temporal",
+        manual_ranges="",
+        four_x_method="auto",
+        latent_sharpen=0.0,
+    )
+    temporal_samples_ref = Graph.out(temporal_up, 0)
+    temporal_cond_ref = Graph.out(temporal_up, 1)
+    hold_map_ref = Graph.out(temporal_up, 2)
+
+    cropped = graph.add(
+        H3_TEMPORAL_CROP_NODE,
+        samples=temporal_samples_ref,
+        conditioning=temporal_cond_ref,
+        handle_blocks=1,
+    )
+    cropped_samples_ref = Graph.out(cropped, 0)
+    cropped_cond_ref = Graph.out(cropped, 1)
+    stitch_plan_ref = Graph.out(cropped, 2)
+
+    temporal_model_ref = h3_refinement_attention_model(
+        graph,
+        model_ref,
+        refine_steps=clamped_steps,
+        veda_dense_tail=veda_dense_tail,
+    )
+    if guard_full_res:
+        temporal_model_ref = Graph.out(
+            graph.add(
+                H3_REFINEMENT_COMPILER_GUARD_NODE,
+                model=temporal_model_ref,
+                min_video_volume=1_500_000,
+            )
+        )
+    temporal_guider = graph.add(
+        "BasicGuider",
+        model=temporal_model_ref,
+        conditioning=cropped_cond_ref,
+    )
+    if turbo_variant is not None:
+        distilled_scheduler = {
+            1: "distilled_1step_desmear",
+            2: "distilled_2step",
+            3: "distilled_3step",
+        }[clamped_steps]
+        temporal_sigmas = graph.add(
+            H3_TEMPORAL_SCHEDULE_NODE,
+            model=temporal_model_ref,
+            samples=cropped_samples_ref,
+            scheduler=distilled_scheduler,
+            total_steps=12,
+            inject=0.42,
+            skip_if_unmasked=True,
+        )
+        temporal_sampler = graph.add(H3_TEMPORAL_SAMPLER_NODE, s_noise=1.0)
+    else:
+        normal_inject = {1: 0.28, 2: 0.42, 3: 0.50}[clamped_steps]
+        temporal_sigmas = graph.add(
+            H3_TEMPORAL_SCHEDULE_NODE,
+            model=temporal_model_ref,
+            samples=cropped_samples_ref,
+            scheduler=scheduler,
+            total_steps=max(4, int(steps)),
+            inject=normal_inject,
+            skip_if_unmasked=True,
+        )
+        temporal_sampler = sampler
+    temporal_noise = Graph.out(
+        graph.add("RandomNoise", noise_seed=(int(seed) + 1) % (2**63 - 1))
+    )
+    temporal_sampled = graph.add(
+        "SamplerCustomAdvanced",
+        noise=temporal_noise,
+        guider=Graph.out(temporal_guider),
+        sampler=Graph.out(temporal_sampler),
+        sigmas=Graph.out(temporal_sigmas),
+        latent_image=cropped_samples_ref,
+    )
+    merged = graph.add(
+        H3_TEMPORAL_MERGE_NODE,
+        full_samples=temporal_samples_ref,
+        sampled_crop=Graph.out(temporal_sampled),
+        stitch_plan=stitch_plan_ref,
+    )
+    return Graph.out(merged, 0), hold_map_ref
+
+
 def finish_sampling(
     graph: Graph,
     *,
@@ -799,6 +918,9 @@ def finish_sampling(
     latent_upscale_width: int | None = None,
     latent_upscale_height: int | None = None,
     latent_upscale_refine_steps: int = 2,
+    temporal_upscale_model_name: str | None = None,
+    temporal_upscale_mode: str = "auto_adaptive_4x (1x/2x/3x/4x)",
+    temporal_upscale_steps: int = 2,
     refinement_lora_name: str | None = None,
     refinement_variant: str | None = None,
     refinement_model_ref: list[Any] | None = None,
@@ -815,6 +937,17 @@ def finish_sampling(
     context_windows: dict[str, Any] | None = None,
 ) -> None:
     result_format = normalize_result_format(result_format)
+    use_temporal_upscale = temporal_upscale_model_name is not None and result_format == "Video"
+    if use_temporal_upscale and (
+        context_windows is not None
+        or continuation_ref is not None
+        or latent_output_prefix is not None
+        or prepare_refinement is not None
+    ):
+        raise H3Error(
+            "Temporal latent upscaling is only supported on single-window H3 videos without continuation or Remake holds."
+        )
+    hold_map_ref: list[Any] | None = None
     stage_offload_enabled_ref: list[Any] | None = None
     if stage_model_offload:
         if smart_stage_offload:
@@ -884,9 +1017,11 @@ def finish_sampling(
                 sequential_steps=0,
                 carry_frames=context_windows["carry_frames"],
             )
-    guider = graph.add(
-        "BasicGuider", model=refinement_model_ref, conditioning=conditioning_ref
-    )
+    guider = None
+    if not (use_temporal_upscale and latent_upscale_model_name is not None):
+        guider = graph.add(
+            "BasicGuider", model=refinement_model_ref, conditioning=conditioning_ref
+        )
     use_larry_sampler = turbo_variant is not None and turbo_uses_custom_nodes(
         turbo_variant
     )
@@ -928,21 +1063,52 @@ def finish_sampling(
             latent_image=initial_latent_ref,
         )
         initial_sampled_ref = Graph.out(initial_sampled)
+        audio_samples = initial_sampled_ref
+        spatial_input_ref = initial_sampled_ref
+        if use_temporal_upscale:
+            spatial_input_ref, hold_map_ref = _add_temporal_latent_upscale(
+                graph,
+                samples_ref=initial_sampled_ref,
+                conditioning_ref=initial_conditioning_ref,
+                model_ref=model_ref,
+                seed=seed,
+                steps=steps,
+                scheduler=scheduler,
+                turbo_variant=turbo_variant,
+                sampler=sampler,
+                temporal_upscale_model_name=temporal_upscale_model_name,
+                temporal_upscale_mode=temporal_upscale_mode,
+                temporal_upscale_steps=temporal_upscale_steps,
+                veda_dense_tail=veda_dense_tail,
+                guard_full_res=False,
+            )
+            remapped_cond = graph.add(
+                H3_TEMPORAL_REMAP_CONDITIONING_NODE,
+                conditioning=conditioning_ref,
+                hold_map=hold_map_ref,
+            )
+            guider = graph.add(
+                "BasicGuider",
+                model=refinement_model_ref,
+                conditioning=Graph.out(remapped_cond),
+            )
         if stage_model_offload:
             (
                 _unused_conditioning,
-                initial_sampled_ref,
+                spatial_input_ref,
                 _unused_additional_conditioning,
                 _unused_additional_latent,
             ) = add_h3_stage_offload(
                 graph,
                 conditioning_ref,
-                initial_sampled_ref,
+                spatial_input_ref,
                 enabled_ref=stage_offload_enabled_ref,
             )
+            if not use_temporal_upscale:
+                audio_samples = spatial_input_ref
         separated = graph.add(
             H3_SEPARATE_AV_LATENT_NODE,
-            latent=initial_sampled_ref,
+            latent=spatial_input_ref,
         )
         upscaled_video = add_h3_latent_upscale(
             graph, Graph.out(separated, 0),
@@ -993,7 +1159,7 @@ def finish_sampling(
             sigmas=refine_sigmas_ref,
             latent_image=combined_ref,
         )
-        audio_samples = initial_sampled_ref
+        sampled_ref = Graph.out(sampled)
     else:
         sampled = graph.add(
             "SamplerCustomAdvanced",
@@ -1003,8 +1169,25 @@ def finish_sampling(
             sigmas=Graph.out(sigmas),
             latent_image=latent_ref,
         )
-        audio_samples = Graph.out(sampled)
-    sampled_ref = Graph.out(sampled)
+        sampled_ref = Graph.out(sampled)
+        audio_samples = sampled_ref
+        if use_temporal_upscale:
+            sampled_ref, hold_map_ref = _add_temporal_latent_upscale(
+                graph,
+                samples_ref=sampled_ref,
+                conditioning_ref=conditioning_ref,
+                model_ref=model_ref,
+                seed=seed,
+                steps=steps,
+                scheduler=scheduler,
+                turbo_variant=turbo_variant,
+                sampler=sampler,
+                temporal_upscale_model_name=temporal_upscale_model_name,
+                temporal_upscale_mode=temporal_upscale_mode,
+                temporal_upscale_steps=temporal_upscale_steps,
+                veda_dense_tail=veda_dense_tail,
+                guard_full_res=True,
+            )
     if latent_output_prefix is not None:
         graph.add(H3_SAVE_AV_LATENT_NODE, latent=sampled_ref, filename_prefix=latent_output_prefix)
     if stage_model_offload:
@@ -1063,7 +1246,18 @@ def finish_sampling(
         )
         return
 
-    images = graph.add("VAEDecode", samples=sampled_ref, vae=video_vae_ref)
+    if hold_map_ref is not None:
+        images = graph.add(
+            H3_TEMPORAL_DECODE_NODE,
+            samples=sampled_ref,
+            vae=video_vae_ref,
+            hold_map=hold_map_ref,
+            trim_tail_padding=True,
+            unload_models_first=bool(stage_model_offload),
+            post_sharpen=0.0,
+        )
+    else:
+        images = graph.add("VAEDecode", samples=sampled_ref, vae=video_vae_ref)
     audio = graph.add("VAEDecodeAudio", samples=audio_samples, vae=audio_vae_ref)
     video = graph.add(
         "CreateVideo",
@@ -1131,6 +1325,9 @@ class H3GraphOptions:
     latent_upscale_model_name: str | None = None
     latent_upscale_precision: str = "bf16"
     latent_upscale_refine_steps: int = 2
+    temporal_upscale_model_name: str | None = None
+    temporal_upscale_mode: str = "auto_adaptive_4x (1x/2x/3x/4x)"
+    temporal_upscale_steps: int = 2
     refinement_lora_name: str | None = None
     refinement_variant: str | None = None
     result_format: str = DEFAULT_RESULT_FORMAT
@@ -1449,6 +1646,9 @@ def _build_h3_graph(
         latent_upscale_width=target_width,
         latent_upscale_height=target_height,
         latent_upscale_refine_steps=o.latent_upscale_refine_steps,
+        temporal_upscale_model_name=o.temporal_upscale_model_name,
+        temporal_upscale_mode=o.temporal_upscale_mode,
+        temporal_upscale_steps=o.temporal_upscale_steps,
         refinement_lora_name=o.refinement_lora_name,
         refinement_variant=o.refinement_variant,
         veda_dense_tail=o.use_veda and resolve_sla_preset(o.sla_preset)[0] == "Quality",
@@ -1778,6 +1978,7 @@ def required_nodes_for(
     use_veda: bool = False,
     latent_upscale: bool = False,
     latent_upscale_method: str = H3_LATENT_UPSCALE_STANDARD,
+    temporal_latent_upscale: bool = False,
     result_format: str = DEFAULT_RESULT_FORMAT,
     image_vae: str = DEFAULT_IMAGE_VAE,
     stage_model_offload: bool = False,
@@ -1811,7 +2012,7 @@ def required_nodes_for(
         common |= {"VAEDecodeAudio", "SaveAudioMP3"}
     else:
         common |= {
-            "VAEDecode",
+            H3_TEMPORAL_DECODE_NODE if temporal_latent_upscale else "VAEDecode",
             "VAEDecodeAudio",
             "CreateVideo",
             H3_NVENC_SAVE_NODE,
@@ -1851,6 +2052,20 @@ def required_nodes_for(
         }
         if latent_upscale_method in H3_REGENERATE_MODELS:
             common |= turbo_required_nodes(latent_upscale_method)
+    if temporal_latent_upscale and result_format == "Video":
+        common |= {
+            H3_TEMPORAL_UPSCALER_NODE,
+            H3_TEMPORAL_CROP_NODE,
+            H3_TEMPORAL_SCHEDULE_NODE,
+            H3_TEMPORAL_MERGE_NODE,
+            H3_TEMPORAL_DECODE_NODE,
+        }
+        if use_turbo:
+            common.add(H3_TEMPORAL_SAMPLER_NODE)
+        if latent_upscale:
+            common.add(H3_TEMPORAL_REMAP_CONDITIONING_NODE)
+        else:
+            common.add(H3_REFINEMENT_COMPILER_GUARD_NODE)
     if stage_model_offload:
         common.add(H3_STAGE_OFFLOAD_NODE)
         if smart_stage_offload:

@@ -47,6 +47,7 @@ _RUNTIME_FORWARDS = (
     "ensure_h3_semantic_bridge",
     "ensure_h3_codecopsd",
     "ensure_h3_latent_upscaler_model",
+    "ensure_h3_temporal_upscaler_model",
     "ensure_profile_model",
     "ensure_turbo_lora",
     "ensure_base_video_vae",

@@ -78,6 +78,9 @@ from h3_app.catalog import (
     DEFAULT_CODECOPSD_DROP_RATE,
     DEFAULT_CODECOPSD_PRUNING,
     DEFAULT_CODECOPSD_VLM_DROP,
+    DEFAULT_TEMPORAL_LATENT_UPSCALE,
+    DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE,
+    DEFAULT_TEMPORAL_LATENT_UPSCALE_STEPS,
     DEFAULT_GEMINI_PROMPT_MODEL,
     DEFAULT_IMAGE_FRAMES,
     DEFAULT_IMAGE_VAE,
@@ -824,6 +827,7 @@ def _generation_services() -> generation_services.GenerationServices:
             ensure_audio_vae=MODELS.ensure_audio_vae,
             ensure_base_video_vae=MODELS.ensure_base_video_vae,
             ensure_h3_latent_upscaler_model=MODELS.ensure_h3_latent_upscaler_model,
+            ensure_h3_temporal_upscaler_model=MODELS.ensure_h3_temporal_upscaler_model,
             ensure_h3_semantic_bridge=MODELS.ensure_h3_semantic_bridge,
             ensure_h3_codecopsd=MODELS.ensure_h3_codecopsd,
             ensure_h3_veda_predictor=MODELS.ensure_h3_veda_predictor,
@@ -955,6 +959,9 @@ def generate(
     codecopsd_pruning: str = DEFAULT_CODECOPSD_PRUNING,
     codecopsd_drop_rate: int = DEFAULT_CODECOPSD_DROP_RATE,
     codecopsd_vlm_drop: bool = DEFAULT_CODECOPSD_VLM_DROP,
+    temporal_latent_upscale: bool = DEFAULT_TEMPORAL_LATENT_UPSCALE,
+    temporal_latent_upscale_mode: str = DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE,
+    temporal_latent_upscale_steps: int = DEFAULT_TEMPORAL_LATENT_UPSCALE_STEPS,
     progress=gr.Progress(track_tqdm=False),
 ):
     values = dict(locals())

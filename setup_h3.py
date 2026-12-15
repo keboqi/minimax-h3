@@ -119,7 +119,7 @@ from h3_requirements import (
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BUNDLED_ACCEL_NODE = SCRIPT_DIR / "custom_nodes" / "H3Acceleration" / "__init__.py"
-BUNDLED_NODE_PACKAGES = ("H3LightVAE", "H3Remake")
+BUNDLED_NODE_PACKAGES = ("H3LightVAE", "H3Remake", "H3TemporalUpscaler")
 
 _UV_CMD: list[str] | None = None
 _SETUP_REPOSITORIES: dict[str, dict] = {}
@@ -1156,15 +1156,13 @@ def install_bundled_nodes(comfy: Path) -> None:
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(BUNDLED_ACCEL_NODE, destination)
-    lightvae_source = SCRIPT_DIR / "custom_nodes" / "H3LightVAE"
-    shutil.copytree(
-        lightvae_source, comfy / "custom_nodes" / "H3LightVAE", dirs_exist_ok=True,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
-    shutil.copytree(
-        SCRIPT_DIR / "custom_nodes" / "H3Remake", comfy / "custom_nodes" / "H3Remake", dirs_exist_ok=True,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
+    for name in BUNDLED_NODE_PACKAGES:
+        shutil.copytree(
+            SCRIPT_DIR / "custom_nodes" / name,
+            comfy / "custom_nodes" / name,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
     print(f"[h3-setup] synced {destination}")
 
 

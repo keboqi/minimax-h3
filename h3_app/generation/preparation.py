@@ -48,6 +48,7 @@ from h3_app.policy import (
     normalize_turbo_variant,
     resolve_cache_policy,
     resolve_h3_latent_upscale_method,
+    resolve_h3_temporal_upscale_mode,
     resolve_sla_preset,
     selected_image_sampling_length,
     turbo_strength_for,
@@ -139,6 +140,9 @@ class PreparedH3:
     turbo_strength: float
     voice_refs: list[str]
     context_windows: dict[str, Any] | None = None
+    temporal_upscale_model_name: str | None = None
+    temporal_upscale_mode: str = "auto_adaptive_4x (1x/2x/3x/4x)"
+    temporal_upscale_steps: int = 2
 
 
 def _has_visual_conditioning(request: H3Request) -> bool:
@@ -548,11 +552,10 @@ def _resolve_attention(
             "is incompatible with CodecOPSD reference pruning."
         )
         effective_cache_mode = "Off"
-    if request.finishing.latent_upscale and effective_cache_mode.lower() != "off":
+    if (request.finishing.latent_upscale or request.finishing.temporal_latent_upscale) and effective_cache_mode.lower() != "off":
         cache_note = (
             f"{effective_cache_mode} was disabled because cache state is not "
-            "safe across the low-resolution generation and high-resolution "
-            "refinement samplers."
+            "safe across multi-pass generation and refinement samplers."
         )
         effective_cache_mode = "Off"
     if use_context_windows and effective_cache_mode.lower() != "off":
@@ -629,6 +632,7 @@ def prepare_h3(
     *,
     encode_continuation_video: bool = False,
     remake_frames: int | None = None,
+    allow_temporal_upscale: bool = True,
 ) -> Generator[GenerationUpdate, None, PreparedH3]:
     voice_refs = active_fl2va_voice_references(
         request.media.mode,
@@ -674,6 +678,11 @@ def prepare_h3(
     request.finishing.latent_upscale = effective.finishing.latent_upscale
     request.finishing.latent_upscale_method = effective.finishing.latent_upscale_method
     request.finishing.latent_upscale_refine_lora = effective.finishing.latent_upscale_refine_lora
+    request.finishing.temporal_latent_upscale = bool(
+        effective.finishing.temporal_latent_upscale and allow_temporal_upscale
+    )
+    request.finishing.temporal_latent_upscale_mode = effective.finishing.temporal_latent_upscale_mode
+    request.finishing.temporal_latent_upscale_steps = int(effective.finishing.temporal_latent_upscale_steps)
     generation_frames = (
         selected_image_sampling_length(
             requested_image_frames,
@@ -804,6 +813,7 @@ def prepare_h3(
             turbo_lora_filename=turbo.turbo_lora_name or "",
             latent_upscale=bool(request.finishing.latent_upscale),
             latent_upscale_method=latent.method,
+            temporal_latent_upscale=bool(request.finishing.temporal_latent_upscale),
             result_format=request.output.result_format,
             image_vae=selected_image_vae,
             stage_model_offload=effective_stage_offload,
@@ -847,6 +857,31 @@ def prepare_h3(
             services.models.ensure_h3_codecopsd()
         else:
             services.models.ensure_model_keys(("codecopsd_ref2va_lora",))
+
+    temporal_upscale_model_name: str | None = None
+    temporal_upscale_mode = "auto_adaptive_4x (1x/2x/3x/4x)"
+    temporal_upscale_steps = int(request.finishing.temporal_latent_upscale_steps)
+    if request.finishing.temporal_latent_upscale:
+        temporal_upscale_mode = resolve_h3_temporal_upscale_mode(
+            request.finishing.temporal_latent_upscale_mode
+        )
+        temporal_spec = MODEL_SPECS["h3_temporal_upscaler_4x_v2"]
+        temporal_upscale_model_name = temporal_spec.local_name
+        temporal_path = runtime.comfy_dir / "models" / temporal_spec.folder / temporal_spec.local_name
+        if not services.models.model_file_is_ready(temporal_path):
+            progress(0, desc="Downloading H3 temporal latent upscaler V2")
+            yield GenerationUpdate(
+                None,
+                progress_status(
+                    "Downloading H3 4x temporal latent upscaler V2 on first use",
+                    started=started,
+                    detail="DeGhostTemporalBridge BF16 checkpoint (~659 MB).",
+                ),
+            )
+        if services.models.ensure_h3_temporal_upscaler_model is not None:
+            services.models.ensure_h3_temporal_upscaler_model()
+        else:
+            services.models.ensure_model_keys(("h3_temporal_upscaler_4x_v2",))
 
     refs_i, refs_v, refs_a = _collect_references(request)
 
@@ -894,4 +929,7 @@ def prepare_h3(
         turbo_strength=turbo.turbo_strength,
         voice_refs=voice_refs,
         context_windows=context_windows,
+        temporal_upscale_model_name=temporal_upscale_model_name,
+        temporal_upscale_mode=temporal_upscale_mode,
+        temporal_upscale_steps=temporal_upscale_steps,
     )

@@ -153,6 +153,7 @@ def generate(
             request, services, runtime, requested_values, started, progress,
             encode_continuation_video=bool(storyboard and storyboard.continuation_video),
             remake_frames=(remake.frames if remake is not None else None),
+            allow_temporal_upscale=(storyboard is None and remake is None),
         )
 
         progress(0, desc="Building ComfyUI workflow")
@@ -233,6 +234,37 @@ def generate(
             latent_upscale=request.finishing.latent_upscale,
             latent_upscale_refine_steps=request.finishing.latent_upscale_refine_steps,
             latent_upscale_refine_lora=request.finishing.latent_upscale_refine_lora,
+            temporal_latent_upscale=request.finishing.temporal_latent_upscale,
+            temporal_latent_upscale_mode=(
+                request.finishing.temporal_latent_upscale_mode
+                if request.finishing.temporal_latent_upscale
+                else None
+            ),
+            temporal_latent_upscale_steps=(
+                int(request.finishing.temporal_latent_upscale_steps)
+                if request.finishing.temporal_latent_upscale
+                else None
+            ),
+            temporal_latent_upscaler_model=(
+                MODEL_SPECS["h3_temporal_upscaler_4x_v2"].local_name
+                if request.finishing.temporal_latent_upscale
+                else None
+            ),
+            temporal_latent_upscaler_repo_id=(
+                MODEL_SPECS["h3_temporal_upscaler_4x_v2"].repo_id
+                if request.finishing.temporal_latent_upscale
+                else None
+            ),
+            temporal_latent_upscaler_revision=(
+                MODEL_SPECS["h3_temporal_upscaler_4x_v2"].revision
+                if request.finishing.temporal_latent_upscale
+                else None
+            ),
+            temporal_latent_upscaler_sha256=(
+                MODEL_SPECS["h3_temporal_upscaler_4x_v2"].expected_sha256
+                if request.finishing.temporal_latent_upscale
+                else None
+            ),
             regenerate_refiner=(
                 prepared.refinement_lora_name if prepared.refinement_variant in H3_REGENERATE_MODELS else None
             ),
@@ -376,6 +408,17 @@ def generate(
             f"cache {cache_status} · unchanged-input reuse "
             f"{'on' if request.media.reuse_unchanged_inputs else 'off'}"
         )
+        if request.finishing.temporal_latent_upscale:
+            stage_desc = (
+                f"before 2x spatial upscale at {prepared.latent_source_width}×{prepared.latent_source_height}"
+                if request.finishing.latent_upscale
+                else f"at {prepared.resolved_width}×{prepared.resolved_height}"
+            )
+            queued_status += (
+                f"\n\nTemporal latent upscale (de-smear): {request.finishing.temporal_latent_upscale_mode} · "
+                f"{int(request.finishing.temporal_latent_upscale_steps)} repair step(s) {stage_desc} "
+                f"(calm clips auto-skip in 0 steps)."
+            )
         if request.finishing.latent_upscale:
             refinement_status = (
                 "3 Euler refinement steps · refiner + LightX2V · "

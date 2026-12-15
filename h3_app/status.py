@@ -17,6 +17,13 @@ from h3_app.catalog import (
     H3_LATENT_UPSCALER_LOADER_NODE,
     H3_NVENC_SAVE_NODE,
     H3_SEPARATE_AV_LATENT_NODE,
+    H3_TEMPORAL_CROP_NODE,
+    H3_TEMPORAL_DECODE_NODE,
+    H3_TEMPORAL_MERGE_NODE,
+    H3_TEMPORAL_REMAP_CONDITIONING_NODE,
+    H3_TEMPORAL_SAMPLER_NODE,
+    H3_TEMPORAL_SCHEDULE_NODE,
+    H3_TEMPORAL_UPSCALER_NODE,
     LARRY_TURBO_LORA_NODE,
     LIGHTX2V_BYPASS_LORA_NODE,
     SAGE_ATTENTION_NODE,
@@ -160,6 +167,16 @@ def node_stage(class_type: str, workflow_classes: set[str] | None = None) -> str
         "DisableNoise",
     }:
         return "Preparing sampler"
+    if name == H3_TEMPORAL_UPSCALER_NODE:
+        return "Detecting fast motion and temporal upscaling"
+    if name == H3_TEMPORAL_CROP_NODE:
+        return "Cropping fast-motion burst window"
+    if name in {H3_TEMPORAL_SCHEDULE_NODE, H3_TEMPORAL_SAMPLER_NODE}:
+        return "Preparing temporal repair sampler"
+    if name == H3_TEMPORAL_MERGE_NODE:
+        return "Merging repaired motion window"
+    if name == H3_TEMPORAL_REMAP_CONDITIONING_NODE:
+        return "Aligning keyframes to temporal timeline"
     if name == H3_SEPARATE_AV_LATENT_NODE:
         return "Separating H3 video and audio latents"
     if name == H3_LATENT_UPSCALER_NODE:
@@ -182,6 +199,7 @@ def node_stage(class_type: str, workflow_classes: set[str] | None = None) -> str
         "VAEDecode",
         "VAEDecodeAudio",
         "VAEDecodeTiled",
+        H3_TEMPORAL_DECODE_NODE,
         "LTXVSeparateAVLatent",
         "LTXVAudioVAEDecode",
     }:

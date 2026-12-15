@@ -166,6 +166,9 @@ class FinishingSettings:
     latent_upscale_method: str = "Full-frame refinement"
     face_refine: bool = False
     face_refine_strength: float = 0.4
+    temporal_latent_upscale: bool = False
+    temporal_latent_upscale_mode: str = "Adaptive 4x (recommended)"
+    temporal_latent_upscale_steps: int = 2
 
 
 @dataclass(frozen=True)
@@ -353,8 +356,11 @@ def resolve_settings(
     if fmt not in {"Video", "Image", "Audio"}:
         issues.append("Choose Video, Image, or Audio output.")
     if fmt != "Video":
-        inactive.update({"postprocess", "batch_count", "face_refine", "face_refine_strength"})
-        finishing = replace(finishing, postprocess="None", face_refine=False)
+        inactive.update({
+            "postprocess", "batch_count", "face_refine", "face_refine_strength",
+            "temporal_latent_upscale", "temporal_latent_upscale_mode", "temporal_latent_upscale_steps",
+        })
+        finishing = replace(finishing, postprocess="None", face_refine=False, temporal_latent_upscale=False)
         output = replace(output, batch_count=1)
     if fmt == "Image":
         finishing = replace(finishing, latent_upscale=False)
@@ -433,6 +439,56 @@ def resolve_settings(
             f"Long videos over {H3_SINGLE_WINDOW_MAX_SECONDS} seconds use sequential context windows; "
             "sampling cache acceleration cannot share state across windows.",
         )
+    if fmt == "Video" and output.duration > H3_SINGLE_WINDOW_MAX_SECONDS:
+        if finishing.temporal_latent_upscale:
+            finishing = replace(
+                finishing,
+                temporal_latent_upscale=adjusted(
+                    "temporal_latent_upscale",
+                    True,
+                    False,
+                    f"Temporal latent upscaling applies to single-window videos up to {H3_SINGLE_WINDOW_MAX_SECONDS} seconds.",
+                ),
+            )
+        inactive.update({
+            "temporal_latent_upscale",
+            "temporal_latent_upscale_mode",
+            "temporal_latent_upscale_steps",
+        })
+    elif fmt == "Video":
+        from .catalog import H3_TEMPORAL_UPSCALE_MODES, TEMPORAL_LATENT_UPSCALE_STEPS_RANGE
+
+        if not finishing.temporal_latent_upscale:
+            inactive.update({"temporal_latent_upscale_mode", "temporal_latent_upscale_steps"})
+        else:
+            if (
+                finishing.temporal_latent_upscale_mode not in H3_TEMPORAL_UPSCALE_MODES
+                and finishing.temporal_latent_upscale_mode not in H3_TEMPORAL_UPSCALE_MODES.values()
+            ):
+                issues.append(
+                    "Temporal latent upscale mode must be one of: "
+                    + ", ".join(H3_TEMPORAL_UPSCALE_MODES)
+                    + "."
+                )
+            t_low, t_high = TEMPORAL_LATENT_UPSCALE_STEPS_RANGE
+            t_steps = finishing.temporal_latent_upscale_steps
+            if (
+                isinstance(t_steps, bool)
+                or not isinstance(t_steps, (int, float))
+                or not math.isfinite(t_steps)
+                or int(t_steps) != t_steps
+                or not t_low <= int(t_steps) <= t_high
+            ):
+                issues.append(
+                    f"Temporal repair steps must be a whole number between {t_low} and {t_high}."
+                )
+            if cache != "Off":
+                cache = adjusted(
+                    "cache_mode",
+                    cache,
+                    "Off",
+                    "Temporal latent upscaling runs a repair sampler; sampling cache acceleration cannot share state across samplers.",
+                )
     if not finishing.latent_upscale:
         inactive.update({"latent_upscale_refine_steps", "latent_upscale_refine_lora"})
     elif baked_turbo:

@@ -235,6 +235,9 @@ class H3FinishingInputs:
     latent_upscale_refine_lora: str = "Same as generation"
     face_refine: bool = False
     face_refine_strength: float = 0.4
+    temporal_latent_upscale: bool = False
+    temporal_latent_upscale_mode: str = "Adaptive 4x (recommended)"
+    temporal_latent_upscale_steps: int = 2
 
 
 @dataclass

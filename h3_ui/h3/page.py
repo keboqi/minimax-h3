@@ -77,8 +77,9 @@ REFERENCE_SLOTS = tuple(name for name in MEDIA_FIELDS if name.startswith("ref_")
 SETTING_FIELDS = (*(name for name in GENERATION_FIELDS if name not in MEDIA_FIELDS and name != "prompt"),
                   "preset", "batch_count")
 INTEGER_FIELDS = frozenset({"width", "height", "steps", "seed", "sol_dense_steps", "sol_sink_tokens",
-                            "fbcache_max_hits", "latent_upscale_refine_steps", "batch_count", "image_frames",
-                            "local_prompt_max_tokens", "local_prompt_seed", "codecopsd_drop_rate"})
+                            "fbcache_max_hits", "latent_upscale_refine_steps", "temporal_latent_upscale_steps",
+                            "batch_count", "image_frames", "local_prompt_max_tokens", "local_prompt_seed",
+                            "codecopsd_drop_rate"})
 DECODER_FLAGS = ("use_int8_vae", "use_lynnreal_vae", "use_trt_vae", "lightvae_decoder", "use_sol_vae")
 FBCACHE_VALUES = ("fbcache_threshold", "fbcache_start", "fbcache_end", "fbcache_max_hits")
 # ``upscale_selected_input_images`` answers with these eleven pictures, then the files and a status.
@@ -416,6 +417,8 @@ class H3PageState(OwnerPageState):
                 locked["semantic_bridge"] = False
             if "codecopsd" in plan.inactive and plan.effective.mode == "Reference media":
                 locked["codecopsd"] = False
+            if "temporal_latent_upscale" in plan.inactive:
+                locked["temporal_latent_upscale"] = False
         references = [name for name in REFERENCE_SLOTS if state["media"].get(name)]
         ready = generation_readiness(values["mode"], state["prompt"], state["media"].get("first_image"),
                                      state["media"].get("last_image"), references)
@@ -590,6 +593,7 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
                 "latent_upscaler_model": list(H3_LATENT_UPSCALER_MODEL_CHOICES),
                 "latent_upscale_refine_lora": list(catalog.REFINEMENT_LORA_CHOICES),
                 "latent_upscale_method": list(catalog.H3_LATENT_UPSCALE_METHODS),
+                "temporal_latent_upscale_mode": list(catalog.H3_TEMPORAL_UPSCALE_MODES),
                 "postprocess": list(catalog.GENERATION_POSTPROCESS_OPTIONS),
                 "upscale_resolution": list(catalog.UPSCALE_RESOLUTION_PRESETS),
                 "seedvr2_model": list(SEEDVR2_MODEL_CHOICES),

@@ -95,6 +95,10 @@ class EnsureH3LatentUpscalerModel(Protocol):
     def __call__(self, model_choice: str) -> bool: ...
 
 
+class EnsureH3TemporalUpscalerModel(Protocol):
+    def __call__(self) -> bool: ...
+
+
 class EnsureH3SemanticBridge(Protocol):
     def __call__(self) -> None: ...
 
@@ -315,6 +319,7 @@ class ModelsServices:
     ensure_model_keys: Callable[[tuple[str, ...]], bool]
     ensure_h3_regenerate_models: Callable[[ModelConfig, str], bool]
     ensure_h3_codecopsd: EnsureH3CodecOpsd | None = None
+    ensure_h3_temporal_upscaler_model: EnsureH3TemporalUpscalerModel | None = None
 
 
 @dataclass(frozen=True)

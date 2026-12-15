@@ -466,6 +466,16 @@ def ensure_h3_latent_upscaler_model(
     )
 
 
+def ensure_h3_temporal_upscaler_model(*, runtime: RuntimeConfig) -> bool:
+    """Download the V2 native 4x temporal latent upscaler on first use."""
+    key = "h3_temporal_upscaler_4x_v2"
+    return ensure_models(
+        (key,), runtime=runtime, log_prefix="[h3-temporal-upscaler-on-demand]",
+        files=spec_files((key,)), verify_always=True,
+        failure="On-demand H3 temporal latent upscaler download did not produce {name}.",
+    )
+
+
 def ensure_profile_model(
     profile_key: str, profile: ModelProfile, mode: str, *, runtime: RuntimeConfig
 ) -> bool:

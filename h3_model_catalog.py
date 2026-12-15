@@ -30,6 +30,8 @@ QWEN35_H3_WEIGHTS_REVISION = "d47830a2576ffac2f20ff31bcf754d73250dea33"
 TEXT_ENCODER_REPO = "Comfy-Org/MiniMax-H3"
 SEEDVR2_REPO = "Comfy-Org/SeedVR2"
 H3_LATENT_UPSCALER_REPO = "LBH-123-AI/Minimax_h3_latent_Upscaler"
+H3_TEMPORAL_UPSCALER_REPO = "BobMcoy/MinimaxH3_Temporal_Upscaler4x"
+H3_TEMPORAL_UPSCALER_REVISION = "1a45812b8598d7225fb18dcf9e7a13def7aff59a"
 LTX25_REPO = "Lightricks/LTX-2.5"
 LTX25_PIXEL_UPSCALER_REPO = "Lightricks/LTX-2.5-22b-IC-LoRA-Pixel-Spatial-Upscaler"
 LTX25_CQ_ENHANCER_REPO = "CQdesign/LTX-2.5-CQ-Video-and-Image-Enhancer-LoRAs"
@@ -940,6 +942,14 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_fp32.pth",
         "MiniMax H3 native 3D latent upscaler · Quality FP32",
     ),
+    "h3_temporal_upscaler_4x_v2": ModelSpec(
+        H3_TEMPORAL_UPSCALER_REPO,
+        "h3_temporal_models",
+        "minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors",
+        "MiniMax H3 4x temporal latent upscaler V2 (De-Smear / DeGhostTemporalBridge · BF16 · lazy on demand)",
+        revision=H3_TEMPORAL_UPSCALER_REVISION,
+        expected_sha256="b300dc17e1a378de83a2e1a54b54e33eaf33bbf4872ede36443d78fd340475cc",
+    ),
     "ltx25_distilled": ModelSpec(
         LTX25_REPO,
         "diffusion_models",
@@ -1712,6 +1722,7 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     "larry_turbo_lora",
     "h3_latent_upscaler_3d_bf16",
     "h3_latent_upscaler_3d_fp16",
+    "h3_temporal_upscaler_4x_v2",
     *LAZY_POSTPROCESS_MODEL_KEYS,
     *LTX25_MODEL_KEYS,
     *LTX25_OFFICIAL_WORKFLOW_MODEL_KEYS,

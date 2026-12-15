@@ -50,6 +50,9 @@ SETTING_NAMES = tuple(
             "latent_upscaler_model",
             "latent_upscale_refine_lora",
             "latent_upscale_method",
+            "temporal_latent_upscale",
+            "temporal_latent_upscale_mode",
+            "temporal_latent_upscale_steps",
             "ltx25_model",
             "generation_postprocess",
             "face_refine",
@@ -170,6 +173,7 @@ class SettingsController:
             "easycache_settings",
             "finishing_section",
             "latent_upscale_settings",
+            "temporal_latent_upscale_settings",
             "frame_group",
             "reference_group",
         )
@@ -383,6 +387,8 @@ class SettingsController:
                 props["visible"] = fmt == "Video"
             if name == "latent_upscale":
                 props["interactive"] = fmt == "Video"
+            if name == "temporal_latent_upscale":
+                props["interactive"] = "temporal_latent_upscale" not in plan.inactive
             if name in {"generation_postprocess", "face_refine"}:
                 props["interactive"] = fmt == "Video"
             presentation[name] = {
@@ -410,6 +416,7 @@ class SettingsController:
             plan.effective.cache_mode == "EasyCache",
             fmt != "Audio",
             current["latent_upscale"] and fmt != "Audio",
+            bool(plan.effective.finishing.temporal_latent_upscale) and fmt == "Video",
             current["mode"] == "First / last frame",
             current["mode"] == "Reference media",
         )
@@ -610,6 +617,8 @@ class SettingsController:
             "cfg",
             "image_frames",
             "latent_upscale_refine_steps",
+            "temporal_latent_upscale_mode",
+            "temporal_latent_upscale_steps",
             "semantic_bridge_alpha",
             "codecopsd_drop_rate",
             "codecopsd_vlm_drop",

@@ -508,6 +508,27 @@ LIGHTX2V_BYPASS_LORA_NODE = "H3LightX2VBypassLoRA"
 H3_LATENT_UPSCALER_NODE = "MiniMaxH3LatentUpscaleWithModel"
 H3_LATENT_UPSCALER_LOADER_NODE = "H3LatentUpscaleModelLoader"
 
+H3_TEMPORAL_UPSCALER_NODE = "MiniMaxH3TemporalUpscaler"
+H3_TEMPORAL_CROP_NODE = "MiniMaxH3CropMotionWindow"
+H3_TEMPORAL_SCHEDULE_NODE = "MiniMaxH3UpscaleSchedule"
+H3_TEMPORAL_SAMPLER_NODE = "MiniMaxH3DMADReNoiseSampler"
+H3_TEMPORAL_MERGE_NODE = "MiniMaxH3MergeMotionWindow"
+H3_TEMPORAL_DECODE_NODE = "MiniMaxH3TemporalVAEDecode"
+H3_TEMPORAL_REMAP_CONDITIONING_NODE = "H3TemporalRemapConditioning"
+
+H3_TEMPORAL_UPSCALE_MODES = {
+    "Adaptive 4x (recommended)": "auto_adaptive_4x (1x/2x/3x/4x)",
+    "Adaptive 3x": "auto_adaptive (1x/2x/3x)",
+    "Auto 2x": "auto_2x",
+    "Auto 4x": "auto_4x",
+    "Full clip 2x": "full_2x",
+    "Full clip 4x": "full_4x",
+}
+DEFAULT_TEMPORAL_LATENT_UPSCALE = False
+DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE = "Adaptive 4x (recommended)"
+DEFAULT_TEMPORAL_LATENT_UPSCALE_STEPS = 2
+TEMPORAL_LATENT_UPSCALE_STEPS_RANGE = (1, 3)
+
 
 H3_REFINEMENT_COMPILER_GUARD_NODE = "H3RefinementCompilerGuard"
 
@@ -882,6 +903,9 @@ UI_DEFAULTS = {
     "latent_upscale_refine_steps": 2,
     "latent_upscale_refine_lora": SAME_REFINEMENT_LORA,
     "latent_upscale_method": H3_LATENT_UPSCALE_STANDARD,
+    "temporal_latent_upscale": DEFAULT_TEMPORAL_LATENT_UPSCALE,
+    "temporal_latent_upscale_mode": DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE,
+    "temporal_latent_upscale_steps": DEFAULT_TEMPORAL_LATENT_UPSCALE_STEPS,
     "postprocess": "None",
     "seedvr2_model": DEFAULT_SEEDVR2_MODEL,
     "upscale_force_offload": False,

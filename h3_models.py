@@ -1817,6 +1817,7 @@ def selftest() -> None:
         "h3_latent_upscaler_3d_bf16",
         "h3_latent_upscaler_3d_fp16",
         "h3_latent_upscaler_3d_fp32",
+        "h3_temporal_upscaler_4x_v2",
         "ltx25_distilled",
         "ltx25_distilled_int8",
         "ltx25_text_encoder",
@@ -1901,6 +1902,7 @@ def selftest() -> None:
     assert set(SEEDVR2_UPSCALE_MODEL_KEYS).isdisjoint(PRELOAD_MODEL_KEYS)
     assert "h3_latent_upscaler_3d_fp32" in PRELOAD_MODEL_KEYS
     assert "h3_latent_upscaler_3d_bf16" not in PRELOAD_MODEL_KEYS
+    assert "h3_temporal_upscaler_4x_v2" not in PRELOAD_MODEL_KEYS
     assert tuple(cfg["profiles"]) == tuple(PROFILE_MODEL_KEYS)
     assert cfg["schema_version"] == 21
     assert cfg["default_profile"] == "speed"
