@@ -410,11 +410,75 @@ class FishRealtimePodcastTests(unittest.TestCase):
         proj["serving"]["backend"] = "fish_realtime1_mini"
         proj["serving"]["port"] = 8093
         proj["serving"]["model_path"] = FISH_REALTIME_THINKER_HF_REPO
-        proj["serving"]["max_model_len"] = 4096
+        proj["serving"]["max_model_len"] = 32768
         norm = podcast_schema.normalize_project(proj)
         self.assertEqual(norm["serving"]["backend"], "fish_realtime1_mini")
-        self.assertEqual(norm["serving"]["max_model_len"], 4096)
+        self.assertEqual(norm["serving"]["max_model_len"], 32768)
         self.assertEqual(norm["serving"]["beat_mode"], "timed")
+
+        # GPU-aware context peaks: RTX PRO 6000 (96 GB) unlocks 32K, H200 / multi-GPU unlocks 128K.
+        self.assertEqual(fish_realtime_serving.fish_gpu_peak_context_tokens(95.6, gpu_count=1), 32768)
+        self.assertEqual(fish_realtime_serving.fish_gpu_peak_context_tokens(141.0, gpu_count=1), 131072)
+        self.assertEqual(fish_realtime_serving.fish_gpu_peak_context_tokens(80.0, gpu_count=2), 131072)
+        self.assertEqual(fish_realtime_serving.fish_gpu_peak_context_tokens(80.0, gpu_count=1), 16384)
+        self.assertEqual(
+            fish_realtime_serving.effective_fish_context_tokens(65536, gpu_total_gib=95.6, gpu_count=1, remote=False),
+            32768,
+        )
+        self.assertEqual(
+            fish_realtime_serving.effective_fish_context_tokens(131072, gpu_total_gib=95.6, gpu_count=1, remote=True),
+            131072,
+        )
+
+    def test_fish_frontend_context_compat_in_subprocess(self):
+        """Verify s2pro_compat/sitecustomize.py lifts FishFrontend's 16K token & 40-message caps."""
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pkg = Path(tmp) / "fake_site"
+            fr = fake_pkg / "sglang_omni" / "models" / "fish_realtime"
+            fr.mkdir(parents=True, exist_ok=True)
+            for pkg_dir in (
+                fake_pkg / "sglang_omni",
+                fake_pkg / "sglang_omni" / "models",
+                fr,
+            ):
+                (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+
+            (fr / "frontend.py").write_text(
+                "\n".join([
+                    "SAMPLE_RATE_HZ = 16000",
+                    "MAX_HISTORY_SAMPLES = SAMPLE_RATE_HZ * 600",
+                    "MAX_CONTEXT_TOKENS = 16384",
+                    "class _MaxLen:",
+                    "    def __init__(self, max_length): self.max_length = max_length",
+                    "class _Field:",
+                    "    def __init__(self, n): self.metadata = [_MaxLen(n)]",
+                    "class Completion:",
+                    "    rebuilt = False",
+                    "    model_fields = {'messages': _Field(40)}",
+                    "    @classmethod",
+                    "    def model_rebuild(cls, force=False): cls.rebuilt = bool(force)",
+                ]),
+                encoding="utf-8",
+            )
+            script = "\n".join([
+                "import sglang_omni.models.fish_realtime.frontend as fe",
+                "assert fe.MAX_CONTEXT_TOKENS == 32768, fe.MAX_CONTEXT_TOKENS",
+                "assert fe.MAX_HISTORY_SAMPLES >= 16000 * 1200, fe.MAX_HISTORY_SAMPLES",
+                "assert fe.Completion.model_fields['messages'].metadata[0].max_length == 80",
+                "assert fe.Completion.rebuilt is True",
+                "print('FISH_CTX_COMPAT_OK')",
+            ])
+            env = dict(os.environ)
+            env["H3_S2PRO_SM_COMPAT"] = "1"
+            env["H3_FISH_THINKER_MAX_CONTEXT"] = "32768"
+            env["PYTHONNOUSERSITE"] = "1"
+            env["PYTHONPATH"] = os.pathsep.join([str(s2pro_serving.S2PRO_COMPAT_DIR), str(fake_pkg)])
+            proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("FISH_CTX_COMPAT_OK", proc.stdout)
 
     def test_gpu_layout_single_and_multi_gpu(self):
         opt_a = fish_realtime_serving.select_fish_gpu_layout([141.0])
@@ -437,7 +501,7 @@ class FishRealtimePodcastTests(unittest.TestCase):
                 thinker_dir=root / "thinker",
                 atd_dir=root / "atd",
                 mem_fraction_static=0.55,
-                context_length=8192,
+                context_length=32768,
                 max_running_requests=4,
             )
             parsed = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
@@ -445,8 +509,21 @@ class FishRealtimePodcastTests(unittest.TestCase):
             stage = parsed["stages"]["thinker"]
             self.assertFalse(stage["factory"]["enable_thinking"])
             self.assertTrue(stage["factory"]["trust_checkpoint_code"])
-            self.assertEqual(stage["engine"]["context_length"], 8192)
+            self.assertEqual(stage["engine"]["context_length"], 32768)
             self.assertEqual(stage["engine"]["max_running_requests"], 4)
+
+            rt = RuntimeConfig.from_environment(root, {"COMFY_DIR": str(root / "ComfyUI")})
+            cfg = haru_serving.HaruServerConfig(
+                backend="fish_realtime1_mini",
+                port=8093,
+                model_path=FISH_REALTIME_THINKER_HF_REPO,
+                max_model_len=32768,
+            )
+            srv = fish_realtime_serving.ManagedFishRealtimeServer(rt, cfg)
+            env = srv._thinker_env(root / "venv", gpu_id=0, context_tokens=32768)
+            self.assertEqual(env["H3_S2PRO_SM_COMPAT"], "1")
+            self.assertEqual(env["H3_FISH_THINKER_MAX_CONTEXT"], "32768")
+            self.assertIn(str(s2pro_serving.S2PRO_COMPAT_DIR), env["PYTHONPATH"].split(os.pathsep))
 
             cmd = fish_realtime_serving.fish_thinker_serve_command(
                 "/opt/venv/bin/sgl-omni", config_yaml=yaml_path, port=8093

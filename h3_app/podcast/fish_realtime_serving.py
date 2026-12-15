@@ -61,24 +61,27 @@ from h3_requirements import (
 )
 
 from .schema import (
+    FISH_REALTIME_CONTEXT_RANGE,
+    FISH_REALTIME_DEFAULT_CONTEXT,
     FISH_REALTIME_DEFAULT_MODEL,
     FISH_REALTIME_DEFAULT_PORT,
     FRAME_SAMPLES,
     GUIDANCE_RANGE,
     SAMPLE_RATE_NATIVE,
     clamp,
+    normalize_fish_context_tokens,
 )
 from .speakers import detect_language_code, rms
 
 FISH_REALTIME_BACKEND = "fish_realtime1_mini"
 FISH_THINKER_INPUT_SR = 16000
 FISH_THINKER_MAX_AUDIO_S = 110.0  # safely under SGLang-Omni FishFrontend's 120 s utterance cap
-FISH_THINKER_CONTEXT_RANGE = (4096, 16384)
-FISH_THINKER_DEFAULT_CONTEXT = 8192
+FISH_THINKER_CONTEXT_RANGE = FISH_REALTIME_CONTEXT_RANGE
+FISH_THINKER_DEFAULT_CONTEXT = FISH_REALTIME_DEFAULT_CONTEXT
 FISH_REALTIME_STAGE_INIT_TIMEOUT_S = int(os.getenv("H3_PODCAST_FISH_STARTUP_TIMEOUT", "1200") or "1200")
 FISH_COMPLETE_MARKER = ".h3-complete"
 FISH_MAX_INSTRUCTIONS_CHARS = 10000
-FISH_DEFAULT_MAX_HISTORY_TURNS = 8
+FISH_DEFAULT_MAX_HISTORY_TURNS = 12
 FISH_DEFAULT_MAX_TOKENS = 384
 
 _STARTUP_POLL_SECONDS = 1.0
@@ -89,15 +92,16 @@ _MD_DECORATION_RE = re.compile(r"[*_`#]+")
 FISH_REALTIME_MODEL_PRESETS: tuple[dict[str, str], ...] = (
     {
         "id": FISH_REALTIME_THINKER_HF_REPO,
-        "label": "Fish Audio Realtime1-Mini (Thinker 35B-A3B + S2-Pro + ATD · ~107 GiB BF16)",
+        "label": "Fish Audio Realtime1-Mini (Thinker 35B-A3B + S2-Pro + ATD · ~90 GiB BF16)",
     },
 )
 
 FISH_REALTIME_CONTEXT_OPTIONS: tuple[dict[str, Any], ...] = (
-    {"tokens": 4096, "label": "4K (compact · lower KV VRAM)"},
-    {"tokens": 8192, "label": "8K (default · balanced)"},
-    {"tokens": 12288, "label": "12K (extended audio history)"},
-    {"tokens": 16384, "label": "16K (native Fish Thinker peak)"},
+    {"tokens": 8192, "label": "8K (~5 min audio · compact)"},
+    {"tokens": 16384, "label": "16K (~10 min audio · default)"},
+    {"tokens": 32768, "label": "32K (~20 min audio · 96 GB / RTX PRO 6000 peak)"},
+    {"tokens": 65536, "label": "64K (~40 min audio · H200 / B200 / B300)"},
+    {"tokens": 131072, "label": "128K (~80 min audio · H200 / B200 / B300)"},
 )
 
 _COHOST_PREAMBLE: dict[str, str] = {
@@ -139,22 +143,47 @@ def fish_realtime_models_root(models_root: Path | None = None) -> Path:
     return base / "fish_realtime_serving"
 
 
+def fish_gpu_peak_context_tokens(
+    gpu_total_gib: float | None = None,
+    *,
+    gpu_count: int = 1,
+    profile: str | None = None,
+) -> int:
+    """Return the highest safe local Fish Thinker context window for this GPU topology.
+
+    Thinker's `qwen35moe` backbone uses 30 linear Gated DeltaNet layers and only 10
+    full-attention GQA layers (~20 KiB KV/token), so 32K context uses only ~0.65 GiB
+    of KV cache and fits comfortably alongside S2-Pro on a 96 GB RTX PRO 6000.
+    """
+    if int(gpu_count) >= 2:
+        return FISH_THINKER_CONTEXT_RANGE[1]
+    if gpu_total_gib is not None:
+        if float(gpu_total_gib) >= 130.0:
+            return FISH_THINKER_CONTEXT_RANGE[1]
+        if float(gpu_total_gib) >= 90.0:
+            return 32768
+        return 16384
+    prof = str(profile or gpu_profile() or "default").strip().lower()
+    if prof in {"h200", "b200", "b300"}:
+        return FISH_THINKER_CONTEXT_RANGE[1]
+    if prof == "default":
+        return 32768
+    return 16384
+
+
 def effective_fish_context_tokens(
     requested: int | None = None,
     *,
     gpu_total_gib: float | None = None,
+    gpu_count: int = 1,
     remote: bool = False,
 ) -> int:
-    """Clamp Thinker `context_length` to `[4096, 16384]` (FishFrontend's native cap)."""
+    """Resolve Thinker `context_length` clamped to `[4096, 131072]` and the local GPU peak."""
     env_raw = os.getenv("H3_PODCAST_FISH_CONTEXT_LEN", "").strip()
-    raw = env_raw if env_raw else requested
-    try:
-        val = int(raw) if raw is not None and str(raw).strip() else FISH_THINKER_DEFAULT_CONTEXT
-    except (TypeError, ValueError):
-        val = FISH_THINKER_DEFAULT_CONTEXT
-    cap = FISH_THINKER_CONTEXT_RANGE[1]
-    if not remote and gpu_total_gib is not None and gpu_total_gib < 130.0:
-        cap = min(cap, 8192)
+    val = normalize_fish_context_tokens(env_raw if env_raw else requested, default=FISH_THINKER_DEFAULT_CONTEXT)
+    if remote:
+        return val
+    cap = fish_gpu_peak_context_tokens(gpu_total_gib, gpu_count=gpu_count)
     return max(FISH_THINKER_CONTEXT_RANGE[0], min(cap, val))
 
 
@@ -163,10 +192,11 @@ def estimated_fish_vram_gib(
     gpu_count: int = 1,
     context_tokens: int = FISH_THINKER_DEFAULT_CONTEXT,
 ) -> float:
-    """Estimated total GPU VRAM in GiB for Fish Realtime1-Mini Thinker (~70 GiB) + S2-Pro (~25 GiB)."""
-    base = 97.0 if int(gpu_count) <= 1 else 70.0
+    """Estimated GPU VRAM in GiB for Fish Realtime1-Mini Thinker (~68 GiB) + co-located S2-Pro (~18 GiB)."""
+    base = 88.0 if int(gpu_count) <= 1 else 68.0
+    # 10 full-attention GQA layers (~20 KiB/token -> ~0.65 GiB per 32K tokens).
     extra_ctx = max(0, int(context_tokens) - FISH_THINKER_DEFAULT_CONTEXT)
-    base += (extra_ctx / 8192.0) * 6.0
+    base += (extra_ctx / 32768.0) * 1.0
     return round(base, 1)
 
 
@@ -830,6 +860,8 @@ class FishRealtimeDuplexPair:
 
         lang_a = str(card_a.get("language") or "en").strip().lower()
         lang_b = str(card_b.get("language") or lang_a or "en").strip().lower()
+        ctx_len = normalize_fish_context_tokens(getattr(config, "max_model_len", FISH_THINKER_DEFAULT_CONTEXT))
+        history_turns = max(FISH_DEFAULT_MAX_HISTORY_TURNS, min(48, ctx_len // 1024))
         host_a = _FishHostState(
             role="host_a",
             name=str(card_a.get("name") or "Host A").strip(),
@@ -839,6 +871,7 @@ class FishRealtimeDuplexPair:
             ref_path=ref_a,
             ref_transcript=str(card_a.get("reference_transcript") or "").strip(),
             backchannel_level=str(card_a.get("backchannel_level") or "mid"),
+            max_history_turns=history_turns,
         )
         host_b = _FishHostState(
             role="host_b",
@@ -849,6 +882,7 @@ class FishRealtimeDuplexPair:
             ref_path=ref_b,
             ref_transcript=str(card_b.get("reference_transcript") or "").strip(),
             backchannel_level=str(card_b.get("backchannel_level") or "mid"),
+            max_history_turns=history_turns,
         )
 
         # Map guidance_scale gently to Thinker temperature (0.60-0.75) while keeping S2-Pro natural.
@@ -1088,6 +1122,31 @@ class ManagedFishRealtimeServer:
     def startup_error_excerpt(self, lines: int = 60) -> str:
         return self.log_tail(lines)
 
+    def _thinker_env(self, venv: Path, *, gpu_id: int, context_tokens: int) -> dict[str, str]:
+        env = sglang_env.install_env(venv)
+        cache_dir = (self.runtime.comfy_dir.parent / "fish-realtime-serving" / "cache").resolve()
+        profile = gpu_profile()
+        if profile != "default":
+            cache_dir = cache_dir / profile
+        for sub in ("torchinductor", "triton", "cuda", "flashinfer", "xdg"):
+            (cache_dir / sub).mkdir(parents=True, exist_ok=True)
+        compat_dir = str(s2pro_serving.S2PRO_COMPAT_DIR)
+        existing_pp = env.get("PYTHONPATH", "").strip()
+        env.update(
+            HF_HUB_OFFLINE="1",
+            H3_S2PRO_SM_COMPAT="1",
+            H3_FISH_THINKER_MAX_CONTEXT=str(int(context_tokens)),
+            PYTHONPATH=f"{compat_dir}{os.pathsep}{existing_pp}" if existing_pp else compat_dir,
+            CUDA_VISIBLE_DEVICES=str(int(gpu_id)),
+            TORCHINDUCTOR_CACHE_DIR=str(cache_dir / "torchinductor"),
+            TRITON_CACHE_DIR=str(cache_dir / "triton"),
+            CUDA_CACHE_PATH=str(cache_dir / "cuda"),
+            CUDA_CACHE_MAXSIZE=os.getenv("CUDA_CACHE_MAXSIZE", CUDA_CACHE_MAXSIZE_BYTES),
+            FLASHINFER_WORKSPACE_BASE=str(cache_dir / "flashinfer"),
+            XDG_CACHE_HOME=str(cache_dir / "xdg"),
+        )
+        return env
+
     def ensure_ready(
         self,
         free_gpu: Callable[[], None],
@@ -1158,7 +1217,8 @@ class ManagedFishRealtimeServer:
             enable_thinking = os.getenv("H3_PODCAST_FISH_ENABLE_THINKING", "").strip().lower() in {"1", "true", "yes"}
             ctx_tokens = effective_fish_context_tokens(
                 getattr(self.config, "max_model_len", FISH_THINKER_DEFAULT_CONTEXT),
-                gpu_total_gib=(gpus[0] if gpus else None),
+                gpu_total_gib=(gpus[layout["thinker_gpu"]] if 0 <= layout["thinker_gpu"] < len(gpus) else (gpus[0] if gpus else None)),
+                gpu_count=max(1, len(gpus)),
                 remote=False,
             )
             max_reqs = max(2, min(8, int(os.getenv("H3_PODCAST_FISH_MAX_REQS", "4") or "4")))
@@ -1183,23 +1243,7 @@ class ManagedFishRealtimeServer:
                     port=self.config.port,
                     model_name=FISH_REALTIME_THINKER_HF_REPO,
                 )
-                env = sglang_env.install_env(venv)
-                cache_dir = (self.runtime.comfy_dir.parent / "fish-realtime-serving" / "cache").resolve()
-                profile = gpu_profile()
-                if profile != "default":
-                    cache_dir = cache_dir / profile
-                for sub in ("torchinductor", "triton", "cuda", "flashinfer", "xdg"):
-                    (cache_dir / sub).mkdir(parents=True, exist_ok=True)
-                env.update(
-                    HF_HUB_OFFLINE="1",
-                    CUDA_VISIBLE_DEVICES=str(layout["thinker_gpu"]),
-                    TORCHINDUCTOR_CACHE_DIR=str(cache_dir / "torchinductor"),
-                    TRITON_CACHE_DIR=str(cache_dir / "triton"),
-                    CUDA_CACHE_PATH=str(cache_dir / "cuda"),
-                    CUDA_CACHE_MAXSIZE=os.getenv("CUDA_CACHE_MAXSIZE", CUDA_CACHE_MAXSIZE_BYTES),
-                    FLASHINFER_WORKSPACE_BASE=str(cache_dir / "flashinfer"),
-                    XDG_CACHE_HOME=str(cache_dir / "xdg"),
-                )
+                env = self._thinker_env(venv, gpu_id=layout["thinker_gpu"], context_tokens=ctx_tokens)
                 print(f"[podcast:fish-rt] Launching Thinker: {' '.join(cmd)}", flush=True)
                 report(f"Starting Fish Realtime1-Mini Thinker on port {self.config.port}…")
                 self.process = subprocess.Popen(

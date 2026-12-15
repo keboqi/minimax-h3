@@ -765,11 +765,11 @@ class HaruServerConfig:
         if backend not in SERVING_BACKENDS:
             backend = DEFAULT_SERVING_BACKEND
         endpoint_url = str(serving.get("endpoint_url") or (base["endpoint_url"] if backend == base["backend"] else "")).strip()
+        default_port = base["port"] if backend == base["backend"] else default_port_for_backend(backend)
+        default_model = base["model_path"] if backend == base["backend"] else default_model_for_backend(backend)
+        resolved_model = str(serving.get("model_path") or default_model).strip() or default_model
         raw_ctx = serving.get("max_model_len")
         if backend == "amphion_live":
-            default_port = base["port"] if backend == base["backend"] else default_port_for_backend(backend)
-            default_model = base["model_path"] if backend == base["backend"] else default_model_for_backend(backend)
-            resolved_model = str(serving.get("model_path") or default_model).strip() or default_model
             ctx_tokens = amphion_serving.effective_amphion_max_slots(
                 raw_ctx if raw_ctx is not None else amphion_serving.AMPHION_DEFAULT_MAX_SLOTS,
                 model_path=resolved_model,
@@ -777,12 +777,10 @@ class HaruServerConfig:
                 remote=bool(endpoint_url),
             )
         elif backend == "fish_realtime1_mini":
-            default_port = base["port"] if backend == base["backend"] else default_port_for_backend(backend)
-            default_model = base["model_path"] if backend == base["backend"] else default_model_for_backend(backend)
-            resolved_model = str(serving.get("model_path") or default_model).strip() or default_model
             ctx_tokens = fish_realtime_serving.effective_fish_context_tokens(
                 raw_ctx if raw_ctx is not None else fish_realtime_serving.FISH_THINKER_DEFAULT_CONTEXT,
                 gpu_total_gib=current_gpu_total_gib(),
+                gpu_count=max(1, len(fish_realtime_serving._detect_gpu_topology())),
                 remote=bool(endpoint_url),
             )
         else:
@@ -790,9 +788,6 @@ class HaruServerConfig:
                 raw_ctx if raw_ctx is not None else base["max_model_len"],
                 remote=bool(endpoint_url),
             )
-            default_port = base["port"] if backend == base["backend"] else default_port_for_backend(backend)
-            default_model = base["model_path"] if backend == base["backend"] else default_model_for_backend(backend)
-            resolved_model = str(serving.get("model_path") or default_model).strip() or default_model
         beat_mode = default_beat_mode_for_backend(backend)
         return cls(
             backend=backend,

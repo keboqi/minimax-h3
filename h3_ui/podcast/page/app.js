@@ -284,14 +284,24 @@
     { id: "AmphionLive/AmphionLive-1.0-0.6B", label: "AmphionLive-1.0 0.6B (1 GPU · ~13 GiB · lightweight)" },
   ];
   const DEFAULT_FISH_REALTIME_MODELS = [
-    { id: "fishaudio/realtime1-mini-thinker", label: "Fish Audio Realtime1-Mini (Thinker 35B-A3B + S2-Pro + ATD · ~107 GiB BF16)" },
+    { id: "fishaudio/realtime1-mini-thinker", label: "Fish Audio Realtime1-Mini (Thinker 35B-A3B + S2-Pro + ATD · ~90 GiB BF16)" },
   ];
   const FISH_REALTIME_CONTEXT_OPTIONS = [
-    { tokens: 4096, label: "4K (compact · lower KV VRAM)" },
-    { tokens: 8192, label: "8K (default · balanced)" },
-    { tokens: 12288, label: "12K (extended audio history)" },
-    { tokens: 16384, label: "16K (native Fish Thinker peak)" },
+    { tokens: 8192, label: "8K (~5 min audio · compact)" },
+    { tokens: 16384, label: "16K (~10 min audio · default)" },
+    { tokens: 32768, label: "32K (~20 min audio · 96 GB / RTX PRO 6000 peak)" },
+    { tokens: 65536, label: "64K (~40 min audio · H200 / B200 / B300)" },
+    { tokens: 131072, label: "128K (~80 min audio · H200 / B200 / B300)" },
   ];
+  const fishGpuPeakContextTokens = () => {
+    const bootCap = Number(state.boot?.fish_realtime_max_context_tokens || 0);
+    if (bootCap >= 4096) return bootCap;
+    const totalGib = Number(state.vram?.total_gib || state.boot?.vram?.total_gib || 0);
+    if (!totalGib) return 32768;
+    if (totalGib >= 130) return 131072;
+    if (totalGib >= 90) return 32768;
+    return 16384;
+  };
   const AMPHION_CONTEXT_OPTIONS = [
     { tokens: 8192, minutes: 10.9, label: "8K slots (~11 min · low VRAM)" },
     { tokens: 16384, minutes: 21.8, label: "16K slots (~22 min · default)" },
@@ -329,7 +339,7 @@
       : (isFishRealtimeBackend(backend) ? "Fish Realtime1-Mini" : "Haru")
   );
   const defaultContextForBackend = (backend = state.project?.serving?.backend) => (
-    isAmphionBackend(backend) ? 16384 : (isFishRealtimeBackend(backend) ? 8192 : 32768)
+    isAmphionBackend(backend) ? 16384 : (isFishRealtimeBackend(backend) ? 16384 : 32768)
   );
   const defaultPortForBackend = (backend) => {
     const fromBoot = (state.boot?.serving_backends || []).find((b) => b.id === backend)?.default_port;
@@ -406,7 +416,8 @@
       const ampModelCap = amphionModelMaxSlots(resolvedModel);
       nextCtx = Math.max(8192, Math.min(ampModelCap, curCtx));
     } else if (isFishRealtimeBackend(nextBackend)) {
-      nextCtx = Math.max(4096, Math.min(16384, curCtx <= 16384 ? curCtx : 8192));
+      const fishCap = allowAllContextOptions() ? 131072 : fishGpuPeakContextTokens();
+      nextCtx = Math.max(4096, Math.min(fishCap, curCtx <= fishCap ? curCtx : 16384));
     }
     state.project.serving = {
       ...prev,
@@ -470,16 +481,20 @@
     const allowAll = !hasGpu() || (remoteOverride !== null ? Boolean(remoteOverride) : hasRemoteHaru());
     if (isFishRealtimeBackend(backend)) {
       const baseFish = state.boot?.fish_realtime_context_options || FISH_REALTIME_CONTEXT_OPTIONS;
-      const cur = Math.max(4096, Math.min(16384, Number(rawTokens || 8192)));
-      const opts = baseFish.map((o) => ({ ...o, supported: true }));
+      const peak = allowAll ? 131072 : fishGpuPeakContextTokens();
+      const cur = Math.max(4096, Math.min(allowAll ? 131072 : peak, Number(rawTokens || 16384)));
+      const opts = baseFish.map((o) => ({ ...o, supported: allowAll ? true : Boolean(o.tokens <= peak) }));
       if (!opts.some((o) => Number(o.tokens) === cur)) {
         opts.unshift({ tokens: cur, label: `${formatCtxK(cur)} tokens`, supported: true });
       }
       sel.replaceChildren?.(...opts.map((o) => {
-        const label = compact ? `Ctx ${formatCtxK(o.tokens)}` : o.label;
+        const label = compact
+          ? `Ctx ${formatCtxK(o.tokens)}${o.supported ? "" : " (locked)"}`
+          : (o.supported ? o.label : `${o.label} [GPU limit]`);
         return h("option", {
           value: String(o.tokens),
           selected: Number(o.tokens) === cur,
+          disabled: !o.supported,
           text: label,
         });
       }));
@@ -554,9 +569,10 @@
     const backend = backendOverride || state.project?.serving?.backend || "haru_vllm";
     const isRemote = remoteOverride !== null ? Boolean(remoteOverride) : hasRemoteHaru();
     if (isFishRealtimeBackend(backend)) {
+      const peak = fishGpuPeakContextTokens();
       hint.textContent = isRemote || !hasGpu()
-        ? "Fish Realtime1-Mini Thinker context (4K–16K tokens, paired with S2-Pro TTS)."
-        : "Fish Realtime1-Mini Thinker context (4K–16K tokens; ~107 GiB BF16 on 1× H200/B200 or 2× 80 GB GPUs).";
+        ? "Fish Realtime1-Mini Thinker context (8K–128K tokens, hybrid DeltaNet + 10 full-attn layers, paired with S2-Pro TTS)."
+        : `Fish Realtime1-Mini Thinker context: peak ${formatCtxK(peak)} on this GPU (96 GB: 32K, H200/B200/B300 or 2× GPU: 128K).`;
       return;
     }
     if (isAmphionBackend(backend)) {

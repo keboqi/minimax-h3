@@ -28,8 +28,10 @@ _TARGET_ENGINE_BUILDER = "sglang_omni.models.fishaudio_s2_pro.engine_builder"
 _TARGET_AUDIO_DECODER = (
     "sglang_omni.models.fishaudio_s2_pro.fish_speech.models.text2semantic.audio_decoder"
 )
+_TARGET_FISH_FRONTEND = "sglang_omni.models.fish_realtime.frontend"
 _SDPA_CUDA_SM_VERSIONS = frozenset({80, 86, 87})
 _COMPAT_SM_VERSIONS = frozenset({80, 86, 87, 103})
+_FISH_MAX_CONTEXT_CAP = 262144
 
 
 def _patch_engine_builder(mod) -> None:
@@ -162,9 +164,58 @@ def _patch_audio_decoder(mod) -> None:
     mod._h3_s2pro_sm_compat = True
 
 
+def _patch_fish_frontend(mod) -> None:
+    """Lift FishFrontend's hardcoded 16K token / 40-message / 10-min caps when requested."""
+    if getattr(mod, "_h3_fish_ctx_compat", False):
+        return
+    raw_ctx = os.environ.get("H3_FISH_THINKER_MAX_CONTEXT", "").strip()
+    if not raw_ctx:
+        return
+    try:
+        target_ctx = int(raw_ctx)
+    except ValueError:
+        return
+    target_ctx = max(16384, min(_FISH_MAX_CONTEXT_CAP, target_ctx))
+    cur_ctx = int(getattr(mod, "MAX_CONTEXT_TOKENS", 16384))
+    if target_ctx > cur_ctx:
+        mod.MAX_CONTEXT_TOKENS = target_ctx
+
+    # Scale audio history & message-count bounds so extended 32K–128K sessions don't
+    # trip the 10-minute / 40-message frontend guard before the context budget fills.
+    if target_ctx > 16384:
+        sample_rate = int(getattr(mod, "SAMPLE_RATE_HZ", 16000))
+        scale = max(2, min(6, target_ctx // 16384))
+        cur_hist = int(getattr(mod, "MAX_HISTORY_SAMPLES", sample_rate * 600))
+        mod.MAX_HISTORY_SAMPLES = max(cur_hist, sample_rate * 600 * scale)
+
+        completion_cls = getattr(mod, "Completion", None)
+        fields = getattr(completion_cls, "model_fields", None)
+        msg_field = fields.get("messages") if isinstance(fields, dict) else None
+        if msg_field is not None and hasattr(msg_field, "metadata"):
+            new_max_msgs = max(80, min(256, 40 * scale))
+            updated_meta = []
+            changed = False
+            for item in msg_field.metadata:
+                if hasattr(item, "max_length") and int(getattr(item, "max_length", 0)) < new_max_msgs:
+                    try:
+                        updated_meta.append(type(item)(new_max_msgs))
+                        changed = True
+                        continue
+                    except Exception:
+                        pass
+                updated_meta.append(item)
+            if changed:
+                msg_field.metadata = updated_meta
+                if callable(getattr(completion_cls, "model_rebuild", None)):
+                    completion_cls.model_rebuild(force=True)
+
+    mod._h3_fish_ctx_compat = True
+
+
 _HOOKS = {
     _TARGET_ENGINE_BUILDER: _patch_engine_builder,
     _TARGET_AUDIO_DECODER: _patch_audio_decoder,
+    _TARGET_FISH_FRONTEND: _patch_fish_frontend,
 }
 
 

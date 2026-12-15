@@ -362,6 +362,10 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             ],
             "amphion_models": list(amphion_serving.AMPHION_MODEL_PRESETS),
             "fish_realtime_models": list(fish_realtime_serving.FISH_REALTIME_MODEL_PRESETS),
+            "fish_realtime_max_context_tokens": fish_realtime_serving.fish_gpu_peak_context_tokens(
+                gpu_total_gib,
+                gpu_count=max(1, len(fish_realtime_serving._detect_gpu_topology())),
+            ),
             "fish_realtime_context_options": list(fish_realtime_serving.FISH_REALTIME_CONTEXT_OPTIONS),
             "export_rates": list(podcast_schema.EXPORT_SAMPLE_RATES),
             "languages": [{"code": c, "label": label} for c, label in podcast_schema.PODCAST_LANGUAGES],

@@ -64,6 +64,18 @@ AMPHION_DEFAULT_PORT = 8765
 AMPHION_DEFAULT_MODEL = "AmphionLive/AmphionLive-1.0-9B"
 FISH_REALTIME_DEFAULT_PORT = 8093
 FISH_REALTIME_DEFAULT_MODEL = "fishaudio/realtime1-mini-thinker"
+FISH_REALTIME_CONTEXT_RANGE: tuple[int, int] = (4096, 131072)
+FISH_REALTIME_DEFAULT_CONTEXT = 16384
+
+
+def normalize_fish_context_tokens(raw: Any, *, default: int = FISH_REALTIME_DEFAULT_CONTEXT) -> int:
+    """Clamp a Fish Audio Realtime1-Mini Thinker context window to `[4096, 131072]`."""
+    lo, hi = FISH_REALTIME_CONTEXT_RANGE
+    try:
+        val = int(raw) if raw is not None and str(raw).strip() else int(default)
+    except (TypeError, ValueError):
+        val = int(default)
+    return max(lo, min(hi, val))
 AMPHION_BEAT_MODES: tuple[str, ...] = ("timed", "embed")
 PODCAST_BEAT_MODES: tuple[str, ...] = AMPHION_BEAT_MODES
 AMPHION_DEFAULT_BEAT_MODE = "timed"
@@ -354,7 +366,7 @@ def default_serving() -> dict[str, Any]:
         model_path = _FISH_REALTIME_MODEL_ALIASES.get(raw_model.lower(), raw_model) or default_model
         default_port = int(os.getenv("H3_PODCAST_FISH_PORT", os.getenv("H3_PODCAST_HARU_PORT", str(FISH_REALTIME_DEFAULT_PORT))))
         endpoint_url = os.getenv("H3_PODCAST_FISH_URL", os.getenv("H3_PODCAST_HARU_URL", ""))
-        default_ctx = 8192
+        default_ctx = FISH_REALTIME_DEFAULT_CONTEXT
     else:
         raw_model = os.getenv("H3_PODCAST_HARU_MODEL", default_model).strip()
         model_path = _HARU_MODEL_ALIASES.get(raw_model.lower(), raw_model) or default_model
@@ -363,10 +375,10 @@ def default_serving() -> dict[str, Any]:
         default_ctx = min(HARU_DEFAULT_CONTEXT_TOKENS, haru_max_context_tokens())
     raw_ctx = os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip()
     if backend == "fish_realtime1_mini":
-        try:
-            max_model_len = max(4096, min(16384, int(raw_ctx or default_ctx)))
-        except ValueError:
-            max_model_len = default_ctx
+        max_model_len = normalize_fish_context_tokens(
+            os.getenv("H3_PODCAST_FISH_CONTEXT_LEN", "").strip() or raw_ctx,
+            default=default_ctx,
+        )
     else:
         max_model_len = normalize_haru_context_tokens(raw_ctx, default=default_ctx)
     return {
@@ -1290,11 +1302,10 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         par_val = DEFAULT_PARALLEL_SCENES
     serving["parallel_scenes"] = max(1, min(MAX_PARALLEL_SCENES, par_val))
     if serving["backend"] == "fish_realtime1_mini":
-        try:
-            fish_ctx = int(serving.get("max_model_len") or 8192)
-        except (TypeError, ValueError):
-            fish_ctx = 8192
-        serving["max_model_len"] = max(4096, min(16384, fish_ctx))
+        serving["max_model_len"] = normalize_fish_context_tokens(
+            serving.get("max_model_len"),
+            default=FISH_REALTIME_DEFAULT_CONTEXT,
+        )
     else:
         serving["max_model_len"] = normalize_haru_context_tokens(
             serving.get("max_model_len"),
