@@ -610,6 +610,28 @@
           <!-- Generate Tab -->
           <div id="vh-pdrawer-generate" class="stack" style="gap:9px">
             <div id="vh-persona-llm-banner"></div>
+            <div class="row between tight wrap">
+              <div class="seg" role="group" aria-label="Persona generation source" id="vh-persona-source-seg">
+                <button type="button" class="seg-btn" data-psrc="scratch" aria-pressed="true">From Scratch</button>
+                <button type="button" class="seg-btn" data-psrc="soundstage" aria-pressed="false">Soundstage</button>
+                <button type="button" class="seg-btn" data-psrc="dubbing" aria-pressed="false">Dubbing</button>
+                <button type="button" class="seg-btn" data-psrc="storyboard" aria-pressed="false">Storyboard</button>
+              </div>
+              <button type="button" class="btn compact quiet" id="btn-vh-persona-source-refresh" hidden>Refresh Sources</button>
+            </div>
+            <div id="vh-persona-source-box" class="vh-source-picker stack" hidden>
+              <div class="vh-grid-2">
+                <label class="stack" style="gap:4px">
+                  <span class="small muted" id="vh-persona-source-proj-label">Project</span>
+                  <select id="vh-persona-source-project" class="field tight"></select>
+                </label>
+                <label class="stack" style="gap:4px">
+                  <span class="small muted" id="vh-persona-source-char-label">Character / Speaker / Director</span>
+                  <select id="vh-persona-source-char" class="field tight"></select>
+                </label>
+              </div>
+              <span class="small muted mono" id="vh-persona-source-meta">Select a project and character to ground this persona in its script, transcript, or scenes.</span>
+            </div>
             <div class="vh-grid-2">
               <label class="stack" style="gap:4px">
                 <span class="small muted">Language</span>
@@ -621,7 +643,7 @@
               </label>
             </div>
             <label class="stack" style="gap:4px">
-              <span class="small muted">Persona Concept / Role Idea</span>
+              <span class="small muted" id="vh-persona-llm-idea-label">Persona Concept / Role Idea</span>
               <textarea id="vh-persona-llm-idea" class="field" rows="2" placeholder="e.g. A cozy midnight ramen chef in Neo-Tokyo who gives surprisingly wise life and creative advice"></textarea>
             </label>
             <label class="stack" style="gap:4px">

@@ -1078,6 +1078,47 @@ textarea { resize: vertical; line-height: 1.5; }
 }
 .live-clock-readout { font-size: 16.5px; color: #ffffff; letter-spacing: 0.02em; }
 
+.live-transport-stage .live-role-seg {
+  background: #14221d;
+  border-color: #2c433a;
+}
+.live-transport-stage .live-role-seg button {
+  color: #a9c4b9;
+  font-size: 12px;
+  padding: 4px 9px;
+}
+.live-transport-stage .live-role-seg button[aria-pressed="true"] {
+  background: var(--accent);
+  color: #06140f;
+  font-weight: 700;
+}
+.live-transport-stage .live-role-seg button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.live-cohost-bar {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+}
+.live-cohost-chat input[type="text"] {
+  min-width: 0;
+}
+.btn-ptt {
+  background: var(--surface);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  font-weight: 700;
+  user-select: none;
+}
+.btn-ptt.is-talking {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+}
+
 .live-vu-deck {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
   gap: 11px; padding: 13px;

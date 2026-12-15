@@ -1409,6 +1409,13 @@ dialog.library {
   border: 1px solid var(--border);
   gap: 9px;
 }
+.vh-source-picker {
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  gap: 7px;
+}
 .vh-persona-manage-list {
   gap: 7px;
   max-height: 240px;

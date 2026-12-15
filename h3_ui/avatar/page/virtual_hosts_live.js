@@ -172,6 +172,11 @@ export function initVirtualHostLive({
     personaDrawerOpen: false,
     personaDrawerTab: "generate", // "generate" | "manage"
     personaLlmTab: "built", // "built" | "paste"
+    personaSourceType: "scratch", // "scratch" | "soundstage" | "dubbing" | "storyboard"
+    personaSources: { soundstage: [], dubbing: [], storyboard: [] },
+    personaSourcesLoaded: false,
+    personaSourceProjectId: "",
+    personaSourceCharId: "",
     advancedServingOpen: false,
 
     // Live call runtime
@@ -561,10 +566,106 @@ export function initVirtualHostLive({
     }));
     if (preset.default_voice_id && state.speakers.some((s) => s.key === preset.default_voice_id) && !state.active) {
       state.voiceKey = preset.default_voice_id;
+      savePrefs({ voiceKey: state.voiceKey });
       renderVoiceControls();
+    }
+    if (preset.default_avatar_id && !state.active) {
+      const cat = getCatalog?.() || [];
+      if (cat.some((a) => a.id === preset.default_avatar_id) && getSelectedHost?.()?.id !== preset.default_avatar_id) {
+        selectHostById?.(preset.default_avatar_id).catch(() => {});
+      }
     }
     renderPersonasUI();
     renderBeatsUI();
+  }
+
+  async function loadPersonaSources(force = false) {
+    if (state.personaSourcesLoaded && !force) {
+      renderPersonaSourcePicker();
+      return;
+    }
+    try {
+      const data = await req("GET", "/virtual-hosts/personas/sources");
+      state.personaSources = data?.sources || { soundstage: [], dubbing: [], storyboard: [] };
+      state.personaSourcesLoaded = true;
+    } catch {
+      state.personaSources = { soundstage: [], dubbing: [], storyboard: [] };
+    }
+    renderPersonaSourcePicker();
+  }
+
+  function renderPersonaSourcePicker() {
+    const srcType = state.personaSourceType || "scratch";
+    const isSource = srcType !== "scratch";
+    $("vh-persona-source-seg")?.querySelectorAll("button[data-psrc]")?.forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.psrc === srcType));
+    });
+    if ($("vh-persona-source-box")) $("vh-persona-source-box").hidden = !isSource;
+    if ($("btn-vh-persona-source-refresh")) $("btn-vh-persona-source-refresh").hidden = !isSource;
+    if ($("vh-persona-llm-idea-label")) {
+      $("vh-persona-llm-idea-label").textContent = isSource
+        ? "Extra Direction / Angle (optional · overrides or adds to source character)"
+        : "Persona Concept / Role Idea";
+    }
+    if ($("vh-persona-llm-idea")) {
+      $("vh-persona-llm-idea").placeholder = isSource
+        ? "Optional: e.g. chatting backstage right after recording, extra playful about scene 3…"
+        : "e.g. A cozy midnight ramen chef in Neo-Tokyo who gives surprisingly wise life and creative advice";
+    }
+    if (!isSource) return;
+
+    const labels = {
+      soundstage: { proj: "Soundstage Project", char: "Speaker / Director" },
+      dubbing: { proj: "Dubbing Project / Session", char: "Speaker / Director" },
+      storyboard: { proj: "Storyboard", char: "Character / Director" },
+    };
+    if ($("vh-persona-source-proj-label")) $("vh-persona-source-proj-label").textContent = labels[srcType]?.proj || "Project";
+    if ($("vh-persona-source-char-label")) $("vh-persona-source-char-label").textContent = labels[srcType]?.char || "Character";
+
+    const projects = state.personaSources?.[srcType] || [];
+    const projSel = $("vh-persona-source-project");
+    const charSel = $("vh-persona-source-char");
+    const metaEl = $("vh-persona-source-meta");
+    if (!projects.length) {
+      state.personaSourceProjectId = "";
+      state.personaSourceCharId = "";
+      if (projSel) projSel.replaceChildren(h("option", { value: "", text: `No saved ${srcType} projects found` }));
+      if (charSel) charSel.replaceChildren(h("option", { value: "", text: "—" }));
+      if (metaEl) metaEl.textContent = `Create or save a ${srcType} project first, then click Refresh Sources.`;
+      return;
+    }
+
+    if (!projects.some((p) => p.id === state.personaSourceProjectId)) {
+      state.personaSourceProjectId = projects[0].id;
+    }
+    if (projSel) {
+      projSel.replaceChildren(
+        ...projects.map((p) => h("option", { value: p.id, selected: p.id === state.personaSourceProjectId, text: p.label })),
+      );
+      projSel.value = state.personaSourceProjectId;
+    }
+
+    const activeProj = projects.find((p) => p.id === state.personaSourceProjectId) || projects[0];
+    const chars = activeProj?.characters || [];
+    if (!chars.some((c) => c.id === state.personaSourceCharId)) {
+      state.personaSourceCharId = chars[0]?.id || "";
+    }
+    if (charSel) {
+      charSel.replaceChildren(
+        ...chars.map((c) =>
+          h("option", {
+            value: c.id,
+            selected: c.id === state.personaSourceCharId,
+            text: `${c.name} (${c.role})`,
+          }),
+        ),
+      );
+      charSel.value = state.personaSourceCharId;
+    }
+    const activeChar = chars.find((c) => c.id === state.personaSourceCharId) || chars[0];
+    if (metaEl) {
+      metaEl.textContent = activeChar?.summary || "Ready to generate persona grounded in this source.";
+    }
   }
 
   function renderPersonasUI() {
@@ -600,6 +701,12 @@ export function initVirtualHostLive({
                   h("strong", { class: "small", text: p.name }),
                   p.language ? h("span", { class: "pill quiet-pill mono", text: p.language.toUpperCase() }) : null,
                   h("span", { class: "pill quiet-pill", text: p.builtin ? "Built-in" : "Custom" }),
+                  p.source_ref?.source_type
+                    ? h("span", {
+                        class: "pill info mono",
+                        text: `${p.source_ref.source_type}: ${p.source_ref.character_name || p.source_ref.project_label}`,
+                      })
+                    : null,
                   (p.beats?.length)
                     ? h("span", { class: "small muted mono", text: `${p.beats.length} beats` })
                     : null,
@@ -1637,7 +1744,7 @@ export function initVirtualHostLive({
 
     const personaGenBody = () => {
       const host = getSelectedHost?.();
-      return {
+      const body = {
         idea: ($("vh-persona-llm-idea")?.value || "").trim(),
         tone_hint: ($("vh-persona-llm-tone")?.value || "").trim(),
         context_hint: ($("vh-persona-llm-ctx")?.value || "").trim(),
@@ -1647,7 +1754,42 @@ export function initVirtualHostLive({
         avatar_look: host?.look || "",
         voice_key: state.voiceKey || "",
       };
+      if (state.personaSourceType !== "scratch") {
+        body.source = {
+          source_type: state.personaSourceType,
+          project_id: state.personaSourceProjectId,
+          character_id: state.personaSourceCharId,
+        };
+      }
+      return body;
     };
+
+    $("vh-persona-source-seg")?.querySelectorAll("button[data-psrc]")?.forEach((btn) => {
+      btn.addEventListener("click", safely(async () => {
+        state.personaSourceType = btn.dataset.psrc || "scratch";
+        if (state.personaSourceType !== "scratch") {
+          await loadPersonaSources(false);
+        } else {
+          renderPersonaSourcePicker();
+        }
+      }));
+    });
+
+    $("btn-vh-persona-source-refresh")?.addEventListener("click", safely(async () => {
+      await loadPersonaSources(true);
+      toast?.("Refreshed Soundstage, Dubbing & Storyboard sources.");
+    }));
+
+    $("vh-persona-source-project")?.addEventListener("change", (e) => {
+      state.personaSourceProjectId = e.target.value;
+      state.personaSourceCharId = "";
+      renderPersonaSourcePicker();
+    });
+
+    $("vh-persona-source-char")?.addEventListener("change", (e) => {
+      state.personaSourceCharId = e.target.value;
+      renderPersonaSourcePicker();
+    });
 
     $("btn-vh-persona-llm-generate")?.addEventListener("click", safely(async () => {
       const btn = $("btn-vh-persona-llm-generate");
@@ -1670,12 +1812,20 @@ export function initVirtualHostLive({
 
     $("btn-vh-persona-llm-parse")?.addEventListener("click", safely(async () => {
       const host = getSelectedHost?.();
-      const res = await req("POST", "/virtual-hosts/personas/parse", {
+      const body = {
         reply: $("vh-persona-llm-paste")?.value || "",
         language: $("vh-persona-llm-lang")?.value || "auto",
         avatar_id: host?.id || "",
         voice_key: state.voiceKey || "",
-      });
+      };
+      if (state.personaSourceType !== "scratch" && state.personaSourceProjectId && state.personaSourceCharId) {
+        body.source = {
+          source_type: state.personaSourceType,
+          project_id: state.personaSourceProjectId,
+          character_id: state.personaSourceCharId,
+        };
+      }
+      const res = await req("POST", "/virtual-hosts/personas/parse", body);
       if ($("vh-persona-llm-paste")) $("vh-persona-llm-paste").value = "";
       state.personas = res.personas || [];
       if (res.persona) applyPersonaToEditor(res.persona);

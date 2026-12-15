@@ -2126,6 +2126,646 @@ class LiveSimulatorRunner:
             self._broadcast_mp3(None)
 
 
+class LiveInteractiveHostRunner:
+    """Runs one AI podcast host (`host_a` or `host_b`) live against the human user playing the other host.
+
+    Records isolated 24 kHz dual stems (`frames_a`, `frames_b`) so the session can be saved directly
+    into the podcast project via `save_live_take_to_project`, drives both 2D Virtual Host avatars at
+    30 Hz, and supports runtime beats (`amphion_live` / `fish_realtime1_mini`), live pivots, nudges,
+    typed chat, and barge-in.
+    """
+
+    def __init__(
+        self,
+        project: dict[str, Any],
+        runtime: RuntimeConfig,
+        initial: LiveDirection,
+        *,
+        human_role: str = "host_a",
+        vad_mode: str = "auto",
+        on_event: Callable[[dict[str, Any]], None],
+        on_audio_chunk: Callable[[bytes], None] | None = None,
+        audio_mode: str = "pcm16",
+        bitrate_kbps: int = LIVE_MP3_BITRATE_KBPS,
+        vol_a: float = 1.0,
+        vol_b: float = 1.0,
+        mute_a: bool = False,
+        mute_b: bool = False,
+        anti_loop: bool = True,
+    ) -> None:
+        del on_audio_chunk, audio_mode, bitrate_kbps  # Interactive talk always uses low-latency PCM16
+        from h3_app.virtual_hosts import live as vh_live
+
+        self.session_id = f"live_{uuid.uuid4().hex[:10]}"
+        self.project = project
+        self.runtime = runtime
+        self.direction = initial
+        self.human_role = "host_b" if str(human_role or "").strip().lower() == "host_b" else "host_a"
+        self.ai_role = "host_a" if self.human_role == "host_b" else "host_b"
+        self.vad_mode = "ptt" if str(vad_mode or "").strip().lower() == "ptt" else "auto"
+        self.on_event = on_event
+        self.anti_loop = bool(anti_loop)
+
+        self.config = haru_serving.HaruServerConfig.from_project(project)
+        self.host_a_cfg = dict(project["speakers"]["host_a"])
+        self.host_b_cfg = dict(project["speakers"]["host_b"])
+        self.human_cfg = self.host_a_cfg if self.human_role == "host_a" else self.host_b_cfg
+        self.ai_cfg = self.host_b_cfg if self.human_role == "host_a" else self.host_a_cfg
+
+        ai_preset_id = str(self.ai_cfg.get("preset_id") or "").strip()
+        self.ai_preset_wav: Path | None = None
+        self.ai_preset_transcript = ""
+        if ai_preset_id:
+            self.ai_preset_wav = resolve_preset_audio(ai_preset_id, runtime)
+            self.ai_preset_transcript = resolve_preset_transcript(ai_preset_id, runtime)
+        elif vh_live.backend_requires_voice_preset(self.config.backend):
+            ai_lbl = "Host A" if self.ai_role == "host_a" else "Host B"
+            raise H3Error(
+                f"{ai_lbl} ({self.ai_cfg.get('name') or ai_lbl}) needs a bound Voice Preset in Step 2 "
+                f"for {vh_live.backend_display_name(self.config.backend)}."
+            )
+
+        self._mix_lock = threading.Lock()
+        self.vol_a = float(vol_a)
+        self.vol_b = float(vol_b)
+        self.mute_a = bool(mute_a)
+        self.mute_b = bool(mute_b)
+
+        self.stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._mic_lock = threading.Lock()
+        self._mic_chunks: deque[np.ndarray] = deque()
+        self._mic_samples = 0
+
+        self._text_queue: queue.Queue[str] = queue.Queue()
+        self._beat_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._pivot_queue: queue.Queue[LiveDirection] = queue.Queue()
+        self._nudge_queue: queue.Queue[str] = queue.Queue()
+        self._turn_end_flag = threading.Event()
+
+        self._ai_ring: deque[np.ndarray] = deque(maxlen=LIVE_RING_FRAMES)
+        self._recent_exchanges: deque[tuple[str, str]] = deque(maxlen=16)
+        self._ai_text_buf = ""
+        self._ai_quiet_ticks = 0
+        self._elapsed_s = 0.0
+        self._anti_loop_idx = 0
+        self._session: Any = None
+
+        self.record = LiveTakeRecord(
+            project_id=project["project_id"],
+            title=initial.topic or project.get("title") or "Live Interactive Podcast",
+            direction=initial,
+        )
+
+    @property
+    def supports_runtime_beats(self) -> bool:
+        return self.config.backend in TIMED_BEAT_BACKENDS
+
+    def update_mix(
+        self,
+        *,
+        vol_a: float | None = None,
+        vol_b: float | None = None,
+        mute_a: bool | None = None,
+        mute_b: bool | None = None,
+    ) -> None:
+        with self._mix_lock:
+            if vol_a is not None:
+                self.vol_a = max(0.0, min(2.0, float(vol_a)))
+            if vol_b is not None:
+                self.vol_b = max(0.0, min(2.0, float(vol_b)))
+            if mute_a is not None:
+                self.mute_a = bool(mute_a)
+            if mute_b is not None:
+                self.mute_b = bool(mute_b)
+
+    def subscribe_mp3(self) -> queue.Queue[bytes | None]:
+        q: queue.Queue[bytes | None] = queue.Queue(maxsize=4)
+        q.put_nowait(None)
+        return q
+
+    def unsubscribe_mp3(self, q: queue.Queue[bytes | None]) -> None:
+        del q
+
+    def set_anti_loop(self, enabled: bool) -> None:
+        with self._lock:
+            self.anti_loop = bool(enabled)
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def push_user_pcm16(self, raw_bytes: bytes) -> None:
+        from h3_app.virtual_hosts import live as vh_live
+
+        even = len(raw_bytes) - (len(raw_bytes) % 2)
+        if even <= 0:
+            return
+        samples = np.frombuffer(raw_bytes[:even], dtype="<i2").astype(np.float32) / 32768.0
+        if samples.size == 0:
+            return
+        with self._mic_lock:
+            self._mic_chunks.append(samples)
+            self._mic_samples += int(samples.size)
+            while self._mic_samples > vh_live.VH_USER_MAX_BUFFER_SAMPLES and len(self._mic_chunks) > 1:
+                dropped = self._mic_chunks.popleft()
+                self._mic_samples = max(0, self._mic_samples - int(dropped.size))
+
+    def _pop_user_frame(self) -> np.ndarray:
+        with self._mic_lock:
+            if self._mic_samples <= 0 or not self._mic_chunks:
+                return np.zeros(FRAME_SAMPLES, dtype=np.float32)
+            need = FRAME_SAMPLES
+            parts: list[np.ndarray] = []
+            while need > 0 and self._mic_chunks:
+                head = self._mic_chunks[0]
+                if head.size <= need:
+                    parts.append(self._mic_chunks.popleft())
+                    need -= int(head.size)
+                else:
+                    parts.append(head[:need])
+                    self._mic_chunks[0] = head[need:]
+                    need = 0
+            out = np.concatenate(parts) if len(parts) > 1 else parts[0]
+            self._mic_samples = max(0, self._mic_samples - int(out.size))
+            if out.size < FRAME_SAMPLES:
+                out = np.pad(out, (0, FRAME_SAMPLES - int(out.size)))
+            return out.astype(np.float32, copy=False)
+
+    def send_user_text(self, text: str) -> None:
+        clean = str(text or "").strip()[:1000]
+        if clean:
+            self._text_queue.put(clean)
+
+    def signal_user_turn_end(self) -> None:
+        self._turn_end_flag.set()
+
+    def request_pivot(self, patch: dict[str, Any], *, immediate: bool = False) -> None:
+        del immediate
+        with self._lock:
+            next_dir = LiveDirection.from_dict(patch, fallback=self.direction)
+        self._pivot_queue.put(next_dir)
+
+    def request_fresh_angle(self, custom_nudge: str = "") -> None:
+        self._nudge_queue.put(str(custom_nudge or "").strip()[:300])
+
+    def request_beat_trigger(self, beat: dict[str, Any]) -> None:
+        if not isinstance(beat, dict):
+            return
+        text = str(beat.get("text") or "").strip()[:600]
+        cue = str(beat.get("cue") or "").strip()[:240]
+        if not text and not cue:
+            return
+        raw_idx = beat.get("index")
+        idx = int(raw_idx) if isinstance(raw_idx, int) else None
+        self._beat_queue.put({"speaker": self.ai_role, "text": text or cue, "cue": cue, "index": idx})
+
+    def _resolve_lang(self, direction: LiveDirection) -> str:
+        if direction.language in PODCAST_LANGUAGE_CODES:
+            return direction.language
+        proj_lang = normalize_language_code(self.project.get("language"), allow_auto=True)
+        if proj_lang in PODCAST_LANGUAGE_CODES:
+            return proj_lang
+        probe = f"{direction.topic}\n{direction.background}\n{direction.persona_a}\n{direction.persona_b}"
+        return detect_language_code(probe) if probe.strip() else resolve_project_language(self.project)
+
+    def _to_host_direction(self, direction: LiveDirection, *, nudge_text: str = "") -> Any:
+        from h3_app.virtual_hosts import live as vh_live
+
+        lang = self._resolve_lang(direction)
+        ai_persona = (
+            direction.persona_b if self.ai_role == "host_b" else direction.persona_a
+        ) or str(self.ai_cfg.get("speaking_style") or "")
+        human_name = str(self.human_cfg.get("name") or ("Host A" if self.human_role == "host_a" else "Host B"))
+        ai_name = str(self.ai_cfg.get("name") or ("Host B" if self.ai_role == "host_b" else "Host A"))
+
+        ctx_parts: list[str] = []
+        if direction.topic:
+            ctx_parts.append(f"Podcast Topic: {direction.topic}")
+        if direction.background:
+            ctx_parts.append(f"Shared Background & Facts:\n{direction.background}")
+        if direction.twist:
+            ctx_parts.append(f"Live Producer Twist: {direction.twist}")
+        if nudge_text:
+            ctx_parts.append(f"Producer Nudge: {nudge_text}")
+        if direction.beats and not self.supports_runtime_beats:
+            beats_block = _format_live_beats(
+                direction.beats,
+                self_role=self.ai_role,
+                lang=lang,
+                partner_name=human_name,
+            )
+            if beats_block:
+                ctx_parts.append(beats_block)
+
+        return vh_live.HostLiveDirection(
+            host_name=ai_name,
+            host_gender=str(self.ai_cfg.get("gender") or ""),
+            user_name=human_name,
+            persona_name=ai_name,
+            role_title="Podcast Co-Host",
+            persona=ai_persona,
+            context="\n\n".join(p for p in ctx_parts if p),
+            user_relationship=str(direction.relationship or self.project.get("relationship") or ""),
+            greeting=f"Kick off the podcast discussion on '{direction.topic}' directly to {human_name}." if direction.topic else "",
+            language=lang,
+            backchannel_level=str(self.ai_cfg.get("backchannel_level") or "mid"),
+            guidance_scale=direction.guidance_scale,
+            greet_on_start=(direction.first_speaker == self.ai_role),
+            beats=[
+                {k: v for k, v in b.items() if k in {"cue", "text", "at_s"}}
+                for b in (direction.beats or [])
+                if b.get("speaker") == self.ai_role
+            ],
+        )
+
+    def _build_ai_ref_b64(self, *, use_tail: bool = False) -> str:
+        if self.ai_preset_wav is None:
+            return ""
+        tail = list(self._ai_ring) if use_tail else []
+        return _build_live_ref_b64(
+            self.ai_preset_wav,
+            tail,
+            anchor_seconds=LIVE_ANCHOR_SECONDS,
+            tail_seconds=PREV_TAIL_SECONDS,
+        )
+
+    def _flush_ai_text(self) -> None:
+        txt = self._ai_text_buf.strip()
+        self._ai_text_buf = ""
+        self._ai_quiet_ticks = 0
+        if txt:
+            self._recent_exchanges.append((str(self.ai_cfg.get("name") or self.ai_role), txt[-240:]))
+
+    def _open_ai_session(
+        self,
+        direction: LiveDirection,
+        *,
+        is_pivot: bool = False,
+        user_text_prompt: str = "",
+        nudge_text: str = "",
+    ) -> tuple[Any, Any]:
+        from h3_app.virtual_hosts import live as vh_live
+
+        hdir = self._to_host_direction(direction, nudge_text=nudge_text)
+        ref_b64 = self._build_ai_ref_b64(use_tail=is_pivot)
+        if self.config.backend == "amphion_live":
+            return vh_live.AmphionSingleSession.open(
+                self.config,
+                direction=hdir,
+                ref_b64=ref_b64,
+                greet=bool(hdir.greet_on_start if not is_pivot else bool(nudge_text or direction.twist)),
+            )
+        if self.config.backend == "fish_realtime1_mini":
+            return vh_live.FishRealtimeSingleSession.open(
+                self.config,
+                direction=hdir,
+                ref_b64=ref_b64,
+                ref_transcript=self.ai_preset_transcript,
+                greet=bool(hdir.greet_on_start if not is_pivot else bool(nudge_text or direction.twist)),
+                vad_mode=self.vad_mode,
+            )
+        return vh_live.HaruSingleSession.open(
+            self.config,
+            direction=hdir,
+            ref_b64=ref_b64,
+            recent_exchanges=list(self._recent_exchanges) if is_pivot else (),
+            user_text_prompt=user_text_prompt,
+            speak_first=bool(user_text_prompt or nudge_text or direction.twist or (hdir.greet_on_start if not is_pivot else False)),
+        )
+
+    def run(
+        self,
+        *,
+        pace_realtime: bool = True,
+        max_ticks: int | None = None,
+        **_unused: Any,
+    ) -> LiveTakeRecord:
+        from h3_app.virtual_hosts import live as vh_live
+
+        cap_ticks = int(LIVE_MAX_DURATION_S / LIVE_FRAME_PERIOD_S)
+        if max_ticks is not None:
+            cap_ticks = min(cap_ticks, max(1, int(max_ticks)))
+        soft_rollover, hard_rollover = live_rollover_ticks_for_context(self.config.max_model_len)
+        engine_lbl = vh_live.backend_display_name(self.config.backend)
+        ai_name = str(self.ai_cfg.get("name") or ("Host B" if self.ai_role == "host_b" else "Host A"))
+        human_name = str(self.human_cfg.get("name") or ("Host A" if self.human_role == "host_a" else "Host B"))
+
+        timed_schedule: list[tuple[float, int, dict[str, Any]]] = (
+            vh_live.VirtualHostLiveRunner._build_timed_beats_schedule(
+                [b for b in self.direction.beats if b.get("speaker") == self.ai_role],
+                base_offset_s=0.0,
+            )
+            if self.supports_runtime_beats
+            else []
+        )
+        timed_cursor = 0
+        pending_human_text: list[str] = []
+        silence_frame = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+
+        def _record_and_emit(tick_idx: int, tick_out: Any, user_frame: np.ndarray) -> tuple[float, float, float]:
+            ai_frame = tick_out.frame
+            ai_text = str(tick_out.text or "")
+            human_text = " ".join(pending_human_text).strip()
+            pending_human_text.clear()
+
+            if self.human_role == "host_a":
+                fa, fb = user_frame, ai_frame
+                ta, tb = human_text, ai_text
+                play_a, play_b = silence_frame, ai_frame
+            else:
+                fa, fb = ai_frame, user_frame
+                ta, tb = ai_text, human_text
+                play_a, play_b = ai_frame, silence_frame
+
+            ra = rms(fa)
+            rb = rms(fb)
+            env_a, vis_a = podcast_avatars.extract_live_lip_subframes(fa, text_hint=ta)
+            env_b, vis_b = podcast_avatars.extract_live_lip_subframes(fb, text_hint=tb)
+            elapsed = round((tick_idx + 1) * LIVE_FRAME_PERIOD_S, 2)
+            self._elapsed_s = elapsed
+            self._ai_ring.append(ai_frame)
+            self.record.frames_a.append(fa)
+            self.record.frames_b.append(fb)
+            if ta or tb:
+                self.record.transcript_log.append({
+                    "tick": tick_idx,
+                    "elapsed_s": elapsed,
+                    "text_a": ta,
+                    "text_b": tb,
+                })
+            if ai_text:
+                self._ai_text_buf += ai_text
+                self._ai_quiet_ticks = 0
+            elif self._ai_text_buf:
+                self._ai_quiet_ticks += 1
+                if self._ai_quiet_ticks >= 4:
+                    self._flush_ai_text()
+
+            if tick_out.meta.get("barge_in"):
+                self.on_event({"type": "barge_in", "elapsed_s": elapsed})
+
+            self.on_event({
+                "type": "frame",
+                "tick": tick_idx,
+                "elapsed_s": elapsed,
+                "text_a": ta,
+                "text_b": tb,
+                "rms_a": round(ra, 4),
+                "rms_b": round(rb, 4),
+                "env_a": env_a,
+                "env_b": env_b,
+                "vis_a": vis_a,
+                "vis_b": vis_b,
+                "audio_a": _float_to_pcm16_b64(play_a),
+                "audio_b": _float_to_pcm16_b64(play_b),
+            })
+            return elapsed, rms(ai_frame), rms(user_frame)
+
+        try:
+            self.on_event({
+                "type": "status",
+                "status": f"Connecting {engine_lbl} for {ai_name} (you play {human_name})…",
+            })
+            sess, tick0 = self._open_ai_session(self.direction, is_pivot=False)
+            self._session = sess
+            self.on_event({
+                "type": "ready",
+                "session_id": self.session_id,
+                "host_a": self.host_a_cfg.get("name") or "Alex",
+                "host_b": self.host_b_cfg.get("name") or "Maya",
+                "human_role": self.human_role,
+                "ai_role": self.ai_role,
+                "supports_runtime_beats": self.supports_runtime_beats,
+                "sample_rate": SAMPLE_RATE_NATIVE,
+                "frame_samples": FRAME_SAMPLES,
+                "audio_format": "pcm16",
+                "bitrate_kbps": 0,
+                "stream_url": "",
+            })
+
+            tick_idx = 0
+            session_ticks = 0
+            elapsed, _ai_rms, _user_rms = _record_and_emit(tick_idx, tick0, silence_frame)
+            next_wall = time.monotonic()
+
+            while not self.stop_event.is_set() and (tick_idx + 1) < cap_ticks:
+                if pace_realtime:
+                    next_wall = max(time.monotonic() - LIVE_FRAME_PERIOD_S, next_wall) + LIVE_FRAME_PERIOD_S
+                    while not self.stop_event.is_set():
+                        rem = next_wall - time.monotonic()
+                        if rem <= 0:
+                            break
+                        time.sleep(min(0.02, rem))
+                if self.stop_event.is_set():
+                    break
+
+                assert self._session is not None
+                if self._turn_end_flag.is_set():
+                    self._turn_end_flag.clear()
+                    self._session.signal_user_turn_end()
+
+                # Handle live pivots
+                latest_pivot: LiveDirection | None = None
+                while not self._pivot_queue.empty():
+                    try:
+                        latest_pivot = self._pivot_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                if latest_pivot is not None:
+                    self._flush_ai_text()
+                    with self._lock:
+                        self.direction = latest_pivot
+                    self.record.pivots.append({"elapsed_s": elapsed, "topic": latest_pivot.topic, "twist": latest_pivot.twist})
+                    self.on_event({
+                        "type": "pivoting",
+                        "elapsed_s": elapsed,
+                        "topic": latest_pivot.topic,
+                        "twist": latest_pivot.twist,
+                        "language": self._resolve_lang(latest_pivot),
+                    })
+                    if isinstance(self._session, vh_live.FishRealtimeSingleSession):
+                        self._session.update_instructions(self._to_host_direction(latest_pivot))
+                        if latest_pivot.twist:
+                            self._session.inject_beat(
+                                vh_live.format_single_host_beat(
+                                    {"cue": "Producer twist", "text": latest_pivot.twist},
+                                    host_name=ai_name,
+                                    user_name=human_name,
+                                    language=self._resolve_lang(latest_pivot),
+                                ),
+                                immediate=True,
+                            )
+                        inline_ok = True
+                    else:
+                        old_sess = self._session
+                        self._session = None
+                        old_sess.close()
+                        new_sess, piv_tick = self._open_ai_session(latest_pivot, is_pivot=True)
+                        self._session = new_sess
+                        session_ticks = 0
+                        inline_ok = False
+                        tick_idx += 1
+                        elapsed, _ai_rms, _user_rms = _record_and_emit(tick_idx, piv_tick, silence_frame)
+                    if self.supports_runtime_beats:
+                        timed_schedule = vh_live.VirtualHostLiveRunner._build_timed_beats_schedule(
+                            [b for b in latest_pivot.beats if b.get("speaker") == self.ai_role],
+                            base_offset_s=elapsed,
+                        )
+                        timed_cursor = 0
+                    self.on_event({
+                        "type": "pivoted",
+                        "elapsed_s": elapsed,
+                        "inline_inject": inline_ok,
+                        "language": self._resolve_lang(latest_pivot),
+                        "first_speaker": latest_pivot.first_speaker,
+                    })
+                    next_wall = time.monotonic()
+
+                # Handle Fresh Angle nudges
+                while not self._nudge_queue.empty():
+                    try:
+                        custom_nudge = self._nudge_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    lang = self._resolve_lang(self.direction)
+                    pool = _LIVE_ANTI_LOOP_NUDGES.get(lang) or _LIVE_ANTI_LOOP_NUDGES["en"]
+                    nudge = custom_nudge or pool[self._anti_loop_idx % len(pool)]
+                    self._anti_loop_idx += 1
+                    if self.supports_runtime_beats:
+                        self._session.inject_beat(
+                            vh_live.format_single_host_beat(
+                                {"cue": "Fresh angle", "text": nudge},
+                                host_name=ai_name,
+                                user_name=human_name,
+                                language=lang,
+                            ),
+                            immediate=True,
+                        )
+                    else:
+                        old_sess = self._session
+                        self._session = None
+                        old_sess.close()
+                        new_sess, n_tick = self._open_ai_session(self.direction, is_pivot=True, nudge_text=nudge)
+                        self._session = new_sess
+                        session_ticks = 0
+                        tick_idx += 1
+                        elapsed, _ai_rms, _user_rms = _record_and_emit(tick_idx, n_tick, silence_frame)
+                    self.on_event({
+                        "type": "anti_loop",
+                        "elapsed_s": elapsed,
+                        "reason": "manual_nudge",
+                        "next_speaker": self.ai_role,
+                    })
+
+                # Handle typed text messages from human co-host
+                while not self._text_queue.empty():
+                    try:
+                        user_msg = self._text_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    self._flush_ai_text()
+                    self._recent_exchanges.append((human_name, user_msg[-240:]))
+                    pending_human_text.append(user_msg)
+                    if not self._session.send_user_text(user_msg):
+                        old_sess = self._session
+                        self._session = None
+                        old_sess.close()
+                        new_sess, reply_tick = self._open_ai_session(
+                            self.direction,
+                            is_pivot=True,
+                            user_text_prompt=user_msg,
+                        )
+                        self._session = new_sess
+                        session_ticks = 0
+                        tick_idx += 1
+                        elapsed, _ai_rms, _user_rms = _record_and_emit(tick_idx, reply_tick, silence_frame)
+                        next_wall = time.monotonic()
+
+                # Handle manual runtime beats
+                while not self._beat_queue.empty():
+                    try:
+                        req_beat = self._beat_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if not self.supports_runtime_beats:
+                        continue
+                    formatted = vh_live.format_single_host_beat(
+                        req_beat,
+                        host_name=ai_name,
+                        user_name=human_name,
+                        language=self._resolve_lang(self.direction),
+                    )
+                    if formatted:
+                        self._session.inject_beat(formatted, immediate=True)
+                        self.on_event({
+                            "type": "beat_triggered",
+                            "index": req_beat.get("index"),
+                            "speaker": self.ai_role,
+                            "speaker_name": ai_name,
+                            "cue": req_beat.get("cue") or "",
+                            "text": req_beat.get("text") or "",
+                            "auto": False,
+                            "elapsed_s": elapsed,
+                        })
+
+                # Handle scheduled `@Xs` runtime beats
+                if self.supports_runtime_beats and timed_cursor < len(timed_schedule):
+                    trig_s, b_idx, b_data = timed_schedule[timed_cursor]
+                    if elapsed >= trig_s and not self._session.is_in_reply():
+                        formatted = vh_live.format_single_host_beat(
+                            b_data,
+                            host_name=ai_name,
+                            user_name=human_name,
+                            language=self._resolve_lang(self.direction),
+                        )
+                        timed_cursor += 1
+                        if formatted:
+                            self._session.inject_beat(formatted, immediate=True)
+                            self.on_event({
+                                "type": "beat_triggered",
+                                "index": b_idx,
+                                "speaker": self.ai_role,
+                                "speaker_name": ai_name,
+                                "cue": b_data.get("cue") or "",
+                                "text": b_data.get("text") or "",
+                                "auto": True,
+                                "elapsed_s": elapsed,
+                            })
+
+                # Step 7.5 Hz frame
+                user_frame = self._pop_user_frame()
+                tick_idx += 1
+                session_ticks += 1
+                tick_out = self._session.step(user_frame, tick_label=f"tick {tick_idx}")
+                elapsed, ai_rms, user_rms = _record_and_emit(tick_idx, tick_out, user_frame)
+
+                # Seamless KV rollover on Haru
+                if (
+                    isinstance(self._session, vh_live.HaruSingleSession)
+                    and ((session_ticks >= soft_rollover and ai_rms < 0.012 and user_rms < vh_live.VH_VAD_SPEECH_RMS)
+                         or session_ticks >= hard_rollover)
+                ):
+                    self._flush_ai_text()
+                    old_sess = self._session
+                    self._session = None
+                    old_sess.close()
+                    new_sess, roll_tick = self._open_ai_session(self.direction, is_pivot=True)
+                    self._session = new_sess
+                    session_ticks = 0
+                    self.on_event({"type": "rollover", "elapsed_s": elapsed})
+                    tick_idx += 1
+                    elapsed, _ai_rms, _user_rms = _record_and_emit(tick_idx, roll_tick, silence_frame)
+                    next_wall = time.monotonic()
+
+            return self.record
+        finally:
+            self._flush_ai_text()
+            sess = self._session
+            self._session = None
+            if sess is not None:
+                sess.close()
+
+
 def save_live_take_to_project(
     store: PodcastStore,
     project_id: str,
@@ -2249,6 +2889,7 @@ __all__ = [
     "LIVE_TOP_P",
     "LIVE_TRANSCRIPT_HISTORY",
     "LiveDirection",
+    "LiveInteractiveHostRunner",
     "LiveMp3Encoder",
     "LiveScenarioStore",
     "LiveSimulatorRunner",

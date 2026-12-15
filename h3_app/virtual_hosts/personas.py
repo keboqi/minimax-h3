@@ -248,7 +248,17 @@ def normalize_persona_preset(raw: dict[str, Any], *, fallback_id: str | None = N
     lang = normalize_language_code(raw.get("language"), allow_auto=False, allow_inherit=True)
     raw_bc = str(raw.get("backchannel_level") or "mid").strip().lower()
     backchannel_level = raw_bc if raw_bc in {"low", "mid", "high"} else ("mid" if raw_bc not in BACKCHANNEL_LEVELS else "mid")
-    return {
+    raw_src = raw.get("source_ref")
+    source_ref: dict[str, str] | None = None
+    if isinstance(raw_src, dict) and raw_src.get("source_type") and raw_src.get("project_id"):
+        source_ref = {
+            "source_type": str(raw_src.get("source_type") or "").strip()[:32],
+            "project_id": str(raw_src.get("project_id") or "").strip()[:160],
+            "project_label": str(raw_src.get("project_label") or raw_src.get("project_id") or "").strip()[:160],
+            "character_id": str(raw_src.get("character_id") or "").strip()[:160],
+            "character_name": str(raw_src.get("character_name") or "").strip()[:120],
+        }
+    out = {
         "persona_id": persona_id,
         "name": name,
         "role_title": role_title,
@@ -265,6 +275,9 @@ def normalize_persona_preset(raw: dict[str, Any], *, fallback_id: str | None = N
         "builtin": bool(raw.get("builtin", False)),
         "updated_at": str(raw.get("updated_at") or datetime.now(timezone.utc).isoformat(timespec="seconds")),
     }
+    if source_ref is not None:
+        out["source_ref"] = source_ref
+    return out
 
 
 class VirtualHostPersonaStore:

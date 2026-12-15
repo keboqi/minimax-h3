@@ -22,7 +22,8 @@ from h3_app.podcast import amphion_serving, fish_realtime_serving, haru_serving
 from h3_app.podcast.schema import FRAME_SAMPLES, SAMPLE_RATE_NATIVE
 from h3_app.virtual_hosts import live as vh_live
 from h3_app.virtual_hosts import personas as vh_personas
-from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+from h3_app.virtual_hosts import source_personas as vh_source_personas
+from h3_app.workspace_store import COOKIE as OWNER_COOKIE, WorkspaceStore, install_owner_cookie
 from h3_ui.avatar.page import AvatarPageServices, install_avatar_page
 
 
@@ -503,3 +504,351 @@ def test_avatar_virtual_host_live_http_and_ws_routes(tmp_path: Path, monkeypatch
                 assert "ready" in types
                 assert "frame" in types
                 assert "ended" in types
+
+
+# ---------------------------------------------------------------------------
+# 4. Source Character Persona Generation (Soundstage, Dubbing, Storyboard)
+# ---------------------------------------------------------------------------
+
+
+def _seed_all_persona_sources(
+    rt: RuntimeConfig,
+    ws_store: WorkspaceStore,
+    owner: str,
+    voice_key: str,
+) -> None:
+    from h3_app.dubbing import projects as dubbing_projects
+    from h3_app.dubbing import session as dubbing_session
+
+    # 1. Soundstage project
+    ws_store.save_soundstage_project(
+        "Midnight_Express",
+        {
+            "title": "Midnight Express Mystery",
+            "shown_slots": 2,
+            "voice_0_save_name": "Detective Lin",
+            "voice_0_preset": voice_key,
+            "voice_0_description": "Dry, razor-sharp investigator with a calm baritone",
+            "voice_0_avatar_id": "host-ren",
+            "voice_1_save_name": "Conductor Sato",
+            "voice_1_description": "Nervous train conductor hiding a secret",
+            "text": (
+                "[S0] The compartment door was locked from the inside, Sato.\n"
+                "[S1] I swear I never left the dining car after midnight!\n"
+                "[S0] Then explain why the brass key is still warm in your pocket.\n"
+            ),
+        },
+    )
+
+    # 2. Dubbing project + analyzed session
+    sess_dir = dubbing_session.sessions_dir(rt) / "sess_demo01"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    (sess_dir / dubbing_session.MANIFEST).write_text(
+        json.dumps({
+            "session_id": "sess_demo01",
+            "source_name": "tokyo_cafe_clip.mp4",
+            "source_lang": "ja",
+            "target_lang": "en",
+            "segments": [
+                {
+                    "id": 0,
+                    "speaker": "Kenji",
+                    "start": 0.0,
+                    "end": 2.4,
+                    "source": "この珈琲は三十年前のレシピなんだ。",
+                    "translation": "This coffee follows a thirty-year-old recipe.",
+                },
+                {
+                    "id": 1,
+                    "speaker": "Hana",
+                    "start": 2.6,
+                    "end": 4.9,
+                    "source": "本当？だからこんなに香りが深いんだね！",
+                    "translation": "Really? That explains why the aroma is so deep!",
+                },
+                {
+                    "id": 2,
+                    "speaker": "Kenji",
+                    "start": 5.1,
+                    "end": 7.2,
+                    "source": "秘密は焙煎の温度だよ。",
+                    "translation": "The secret is the roasting temperature.",
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+    dubbing_projects.save_imported(
+        rt,
+        "Tokyo Cafe Ep1",
+        "sess_demo01",
+        settings={"speaker_voices": {"Kenji": {"kind": "library", "key": voice_key}}},
+    )
+
+    # 3. Storyboard project
+    ws_store.save_storyboard(
+        owner,
+        "sb_orbital",
+        {
+            "id": "sb_orbital",
+            "name": "Orbital Greenhouse",
+            "title": "Orbital Greenhouse",
+            "aspect": "16:9",
+            "cast": [
+                {"name": "Dr. Vera"},
+                {"name": "Bot-7"},
+            ],
+            "scenes": [
+                {
+                    "title": "Sunlit Dome",
+                    "seconds": 6,
+                    "cast": ["Dr. Vera"],
+                    "prompt": "Dr. Vera inspects bioluminescent orchids inside a glass orbital dome overlooking Earth.",
+                },
+                {
+                    "title": "Power Dip",
+                    "seconds": 5,
+                    "cast": ["Dr. Vera", "Bot-7"],
+                    "prompt": "Alarms flicker amber; Dr. Vera argues with Bot-7 over rerouting life support to the seedlings.",
+                },
+            ],
+        },
+    )
+
+
+def test_source_personas_discovery_dossier_and_generation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("H3_WORKSPACE_DIR", str(tmp_path / "ws"))
+    rt = _make_runtime(tmp_path)
+    ws_store = WorkspaceStore(tmp_path / "ws_store")
+    owner = "owner_test"
+    voice_key = _create_sample_voice(rt, tmp_path, name="Investigator Voice")
+
+    with patch.object(JOBS, "store", ws_store):
+        _seed_all_persona_sources(rt, ws_store, owner, voice_key)
+        sources = vh_source_personas.list_persona_sources(rt, owner)
+
+        # Soundstage discovery
+        assert len(sources["soundstage"]) == 1
+        ss_chars = {c["id"]: c for c in sources["soundstage"][0]["characters"]}
+        assert "speaker:0" in ss_chars
+        assert ss_chars["speaker:0"]["name"] == "Detective Lin"
+        assert ss_chars["speaker:0"]["voice_key"] == voice_key
+        assert ss_chars["speaker:0"]["avatar_id"] == "host-ren"
+        assert "director" in ss_chars
+
+        # Dubbing discovery
+        assert len(sources["dubbing"]) == 1
+        dub_chars = {c["id"]: c for c in sources["dubbing"][0]["characters"]}
+        assert "speaker:Kenji" in dub_chars
+        assert dub_chars["speaker:Kenji"]["voice_key"] == voice_key
+        assert "speaker:Hana" in dub_chars
+        assert "director" in dub_chars
+
+        # Storyboard discovery
+        assert len(sources["storyboard"]) == 1
+        sb_chars = {c["id"]: c for c in sources["storyboard"][0]["characters"]}
+        assert "character:Dr. Vera" in sb_chars
+        assert "character:Bot-7" in sb_chars
+        assert "director" in sb_chars
+
+        # Dossiers for every role type
+        d_ss = vh_source_personas.extract_source_character_dossier(
+            source_type="soundstage",
+            project_id="Midnight_Express",
+            character_id="speaker:0",
+            runtime=rt,
+            owner=owner,
+        )
+        assert d_ss["character_name"] == "Detective Lin"
+        assert d_ss["voice_key"] == voice_key
+        assert d_ss["avatar_id"] == "host-ren"
+        assert "brass key" in d_ss["dossier"]
+
+        d_ss_dir = vh_source_personas.extract_source_character_dossier(
+            source_type="soundstage",
+            project_id="Midnight_Express",
+            character_id="director",
+            runtime=rt,
+            owner=owner,
+        )
+        assert d_ss_dir["role_kind"] == "Director"
+        assert "Detective Lin" in d_ss_dir["dossier"]
+
+        d_dub = vh_source_personas.extract_source_character_dossier(
+            source_type="dubbing",
+            project_id="Tokyo Cafe Ep1",
+            character_id="speaker:Kenji",
+            runtime=rt,
+            owner=owner,
+        )
+        assert d_dub["character_name"] == "Kenji"
+        assert d_dub["voice_key"] == voice_key
+        assert "roasting temperature" in d_dub["dossier"]
+
+        d_dub_dir = vh_source_personas.extract_source_character_dossier(
+            source_type="dubbing",
+            project_id="Tokyo Cafe Ep1",
+            character_id="director",
+            runtime=rt,
+            owner=owner,
+        )
+        assert "Director" in d_dub_dir["role_kind"]
+        assert "Kenji" in d_dub_dir["dossier"]
+
+        d_sb = vh_source_personas.extract_source_character_dossier(
+            source_type="storyboard",
+            project_id="sb_orbital",
+            character_id="character:Dr. Vera",
+            runtime=rt,
+            owner=owner,
+        )
+        assert d_sb["character_name"] == "Dr. Vera"
+        assert "bioluminescent orchids" in d_sb["dossier"]
+
+        d_sb_dir = vh_source_personas.extract_source_character_dossier(
+            source_type="storyboard",
+            project_id="sb_orbital",
+            character_id="director",
+            runtime=rt,
+            owner=owner,
+        )
+        assert "Director" in d_sb_dir["role_kind"]
+        assert "Orbital Greenhouse" in d_sb_dir["dossier"]
+
+        # Prompt & LLM generation preserve source_ref + linked voice/avatar
+        prompt = vh_source_personas.build_source_persona_prompt(
+            d_ss,
+            extra_idea="Post-case late-night debrief",
+        )
+        assert "Detective Lin" in prompt
+        assert "Post-case late-night debrief" in prompt
+
+        fake_reply = json.dumps({
+            "name": "Detective Lin",
+            "role_title": "Midnight Express Investigator",
+            "language": "en",
+            "user_relationship": "Fellow passenger helping piece together clues over tea.",
+            "persona": "Dry, observant investigator with calm cadence and sharp deductions.",
+            "context": "Aboard the Midnight Express after questioning Conductor Sato.",
+            "greeting": "Ask what clue caught their eye in the dining car.",
+            "backchannel_level": "mid",
+            "beats": [{"cue": "Reveal key clue", "text": "Mention the warm brass key.", "at_s": 18}],
+        })
+        with patch("h3_app.prompt_writers.common.write_prompt", return_value=(fake_reply, "OK")):
+            gen = vh_source_personas.generate_source_persona_preset(
+                source_type="soundstage",
+                project_id="Midnight_Express",
+                character_id="speaker:0",
+                runtime=rt,
+                owner=owner,
+            )
+        assert gen["name"] == "Detective Lin"
+        assert gen["default_voice_id"] == voice_key
+        assert gen["default_avatar_id"] == "host-ren"
+        assert gen["source_ref"]["project_id"] == "Midnight_Express"
+        assert gen["source_ref"]["character_id"] == "speaker:0"
+
+
+def test_avatar_source_persona_http_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("H3_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setenv("H3_VIRTUAL_HOSTS_DIR", str(tmp_path / "virtual_hosts"))
+    app, ws_store = _build_avatar_test_app(tmp_path)
+
+    with (
+        patch.object(JOBS, "store", ws_store),
+        patch("h3_ui.virtual_hosts.live_routes.is_cpu_only", return_value=False),
+        TestClient(app) as client,
+    ):
+        # Establish browser owner cookie first
+        assert client.get("/avatar/").status_code == 200
+        owner_id = ws_store.verify_owner(client.cookies.get(OWNER_COOKIE))
+        assert owner_id
+
+        up = client.post(
+            "/avatar/api/virtual-hosts/voices/upload",
+            files={"file": ("v.wav", _make_wav_bytes(duration_s=3.5), "audio/wav")},
+            data={"name": "Vera Voice"},
+        )
+        assert up.status_code == 200
+        voice_key = up.json()["voice_key"]
+
+        # Seed a storyboard owned by this client's owner cookie
+        ws_store.save_storyboard(
+            owner_id,
+            "sb_route_demo",
+            {
+                "id": "sb_route_demo",
+                "name": "Neon Harbor",
+                "title": "Neon Harbor",
+                "cast": [{"name": "Captain Mirei"}],
+                "scenes": [
+                    {
+                        "title": "Dock 9",
+                        "seconds": 6,
+                        "cast": ["Captain Mirei"],
+                        "prompt": "Captain Mirei watches fog roll across Neon Harbor from her tugboat bridge.",
+                    }
+                ],
+            },
+        )
+        ws_store.save_soundstage_project(
+            "Radio_Noir",
+            {
+                "title": "Radio Noir",
+                "shown_slots": 1,
+                "voice_0_save_name": "DJ Kaito",
+                "voice_0_preset": voice_key,
+                "text": "<|speaker:0|> Welcome to the midnight signal across Neon Harbor.\n",
+            },
+        )
+
+        src_res = client.get("/avatar/api/virtual-hosts/personas/sources")
+        assert src_res.status_code == 200
+        sources = src_res.json()["sources"]
+        assert any(p["id"] == "sb_route_demo" for p in sources["storyboard"])
+        assert any(p["id"] == "Radio_Noir" for p in sources["soundstage"])
+
+        prompt_res = client.post(
+            "/avatar/api/virtual-hosts/personas/prompt",
+            json={
+                "source": {
+                    "source_type": "storyboard",
+                    "project_id": "sb_route_demo",
+                    "character_id": "character:Captain Mirei",
+                },
+                "idea": "Reflective harbor night chat",
+            },
+        )
+        assert prompt_res.status_code == 200
+        assert "Captain Mirei" in prompt_res.json()["prompt"]
+        assert prompt_res.json()["source_ref"]["source_type"] == "storyboard"
+
+        fake_reply = json.dumps({
+            "name": "DJ Kaito",
+            "role_title": "Late-Night Radio Host",
+            "language": "en",
+            "persona": "Velvet-voiced nocturnal DJ spinning synthwave and harbor rumors.",
+            "context": "Broadcasting live from Radio Noir studio.",
+            "greeting": "Welcome the caller onto the midnight frequency.",
+            "backchannel_level": "mid",
+        })
+        with patch("h3_app.virtual_hosts.personas.writer_common.write_prompt", return_value=(fake_reply, "Done")):
+            gen_res = client.post(
+                "/avatar/api/virtual-hosts/personas/generate",
+                json={
+                    "source": {
+                        "source_type": "soundstage",
+                        "project_id": "Radio_Noir",
+                        "character_id": "speaker:0",
+                    },
+                },
+            )
+        assert gen_res.status_code == 200
+        persona = gen_res.json()["persona"]
+        assert persona["name"] == "DJ Kaito"
+        assert persona["default_voice_id"] == voice_key
+        assert persona["source_ref"]["source_type"] == "soundstage"
+        assert persona["source_ref"]["project_id"] == "Radio_Noir"

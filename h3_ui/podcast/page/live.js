@@ -48,6 +48,19 @@ window.H3PodcastLive = (() => {
       gainB: null,
       nextTime: 0,
       pcmStartTime: 0,
+      activePcmSources: new Set(),
+      humanRole: "",
+      vadMode: "auto",
+      micMuted: false,
+      pttActive: false,
+      micStream: null,
+      micCtx: null,
+      micWorkletNode: null,
+      micProcessor: null,
+      micSource: null,
+      micZeroGain: null,
+      micReady: false,
+      micError: "",
       firstSpeaker: "host_a",
       firstSpeakerExplicit: false,
       relationship: "",
@@ -718,6 +731,14 @@ window.H3PodcastLive = (() => {
       return out;
     }
 
+    function flushPcmPlayback() {
+      for (const src of liveSim.activePcmSources) {
+        try { src.stop(); } catch { /* ignore */ }
+      }
+      liveSim.activePcmSources.clear();
+      liveSim.nextTime = liveSim.ctx ? liveSim.ctx.currentTime : 0;
+    }
+
     function schedulePcmPair(b64A, b64B) {
       ensureAudioGraph();
       const arrA = decodePcm16B64(b64A);
@@ -730,9 +751,10 @@ window.H3PodcastLive = (() => {
       bufB.getChannelData(0).set(arrB);
 
       const now = liveSim.ctx.currentTime;
-      // Keep a ~350 ms jitter buffer so hot-pivots glide smoothly without clicks.
-      if (liveSim.nextTime < now + 0.04) {
-        liveSim.nextTime = now + 0.35;
+      // Low jitter buffer in interactive co-host mode; smoother 350 ms buffer in AI <-> AI mode.
+      const leadSec = liveSim.humanRole ? 0.08 : 0.35;
+      if (liveSim.nextTime < now + 0.03) {
+        liveSim.nextTime = now + leadSec;
         if (!liveSim.pcmStartTime) liveSim.pcmStartTime = liveSim.nextTime;
       }
       const srcA = liveSim.ctx.createBufferSource();
@@ -741,9 +763,255 @@ window.H3PodcastLive = (() => {
       srcB.buffer = bufB;
       srcA.connect(liveSim.gainA);
       srcB.connect(liveSim.gainB);
+      liveSim.activePcmSources.add(srcA);
+      liveSim.activePcmSources.add(srcB);
+      srcA.onended = () => liveSim.activePcmSources.delete(srcA);
+      srcB.onended = () => liveSim.activePcmSources.delete(srcB);
       srcA.start(liveSim.nextTime);
       srcB.start(liveSim.nextTime);
       liveSim.nextTime += len / sr;
+    }
+
+    function downsampleToPcm16(float32, inputRate, targetRate = 24000) {
+      if (!float32 || !float32.length) return null;
+      let mono = float32;
+      if (inputRate !== targetRate) {
+        const ratio = inputRate / targetRate;
+        const outLen = Math.max(1, Math.round(float32.length / ratio));
+        mono = new Float32Array(outLen);
+        for (let i = 0; i < outLen; i++) {
+          const pos = i * ratio;
+          const idx = Math.floor(pos);
+          const frac = pos - idx;
+          const a = float32[Math.min(idx, float32.length - 1)] || 0;
+          const b = float32[Math.min(idx + 1, float32.length - 1)] || a;
+          mono[i] = a + (b - a) * frac;
+        }
+      }
+      const pcm = new Int16Array(mono.length);
+      for (let i = 0; i < mono.length; i++) {
+        const s = Math.max(-1, Math.min(1, mono[i]));
+        pcm[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+      }
+      return pcm.buffer;
+    }
+
+    function sendMicFloatChunk(float32, inputRate) {
+      if (!liveSim.active || !liveSim.humanRole || !liveSim.ws || liveSim.ws.readyState !== WebSocket.OPEN) return;
+      const shouldTransmit = !liveSim.micMuted && (liveSim.vadMode === "auto" || liveSim.pttActive);
+      if (!shouldTransmit) return;
+      const buf = downsampleToPcm16(float32, inputRate, 24000);
+      if (buf && buf.byteLength > 0) {
+        try { liveSim.ws.send(buf); } catch { /* ignore */ }
+      }
+    }
+
+    async function startMicCapture() {
+      stopMicCapture();
+      liveSim.micReady = false;
+      liveSim.micError = "";
+      updateCohostControls();
+      if (!navigator?.mediaDevices?.getUserMedia) {
+        liveSim.micError = "Mic unavailable (text mode)";
+        updateCohostControls();
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        if (!liveSim.active || !liveSim.humanRole) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        const micCtx = new AudioCtx();
+        if (micCtx.state === "suspended") {
+          await micCtx.resume().catch(() => {});
+        }
+        const src = micCtx.createMediaStreamSource(stream);
+        const zeroGain = micCtx.createGain();
+        zeroGain.gain.value = 0;
+        let attached = false;
+        if (micCtx.audioWorklet && typeof Blob !== "undefined" && typeof URL !== "undefined") {
+          try {
+            const workletSrc = `
+              class H3PodcastMicProc extends AudioWorkletProcessor {
+                process(inputs) {
+                  const ch = inputs[0] && inputs[0][0];
+                  if (ch && ch.length) this.port.postMessage(ch.slice(0));
+                  return true;
+                }
+              }
+              registerProcessor("h3-podcast-mic-proc", H3PodcastMicProc);
+            `;
+            const blobUrl = URL.createObjectURL(new Blob([workletSrc], { type: "application/javascript" }));
+            try {
+              await micCtx.audioWorklet.addModule(blobUrl);
+            } finally {
+              URL.revokeObjectURL(blobUrl);
+            }
+            const node = new AudioWorkletNode(micCtx, "h3-podcast-mic-proc");
+            node.port.onmessage = (ev) => {
+              if (ev.data) sendMicFloatChunk(ev.data, micCtx.sampleRate);
+            };
+            src.connect(node);
+            node.connect(zeroGain);
+            zeroGain.connect(micCtx.destination);
+            liveSim.micWorkletNode = node;
+            attached = true;
+          } catch {
+            attached = false;
+          }
+        }
+        if (!attached && typeof micCtx.createScriptProcessor === "function") {
+          const proc = micCtx.createScriptProcessor(2048, 1, 1);
+          proc.onaudioprocess = (ev) => {
+            const ch = ev.inputBuffer.getChannelData(0);
+            if (ch && ch.length) sendMicFloatChunk(ch, micCtx.sampleRate);
+          };
+          src.connect(proc);
+          proc.connect(zeroGain);
+          zeroGain.connect(micCtx.destination);
+          liveSim.micProcessor = proc;
+          attached = true;
+        }
+        liveSim.micStream = stream;
+        liveSim.micCtx = micCtx;
+        liveSim.micSource = src;
+        liveSim.micZeroGain = zeroGain;
+        liveSim.micReady = attached;
+        if (!attached) {
+          liveSim.micError = "Mic processor unavailable (text mode)";
+        }
+      } catch (err) {
+        liveSim.micError = err?.name === "NotAllowedError" ? "Mic denied (text mode)" : "Mic unavailable (text mode)";
+        toast("Microphone unavailable — you can still type lines to your AI co-host below.", true);
+      }
+      updateCohostControls();
+    }
+
+    function stopMicCapture() {
+      liveSim.pttActive = false;
+      liveSim.micReady = false;
+      liveSim.micError = "";
+      if (liveSim.micWorkletNode) {
+        try { liveSim.micWorkletNode.disconnect(); } catch { /* ignore */ }
+        liveSim.micWorkletNode = null;
+      }
+      if (liveSim.micProcessor) {
+        try { liveSim.micProcessor.disconnect(); } catch { /* ignore */ }
+        liveSim.micProcessor = null;
+      }
+      if (liveSim.micSource) {
+        try { liveSim.micSource.disconnect(); } catch { /* ignore */ }
+        liveSim.micSource = null;
+      }
+      if (liveSim.micZeroGain) {
+        try { liveSim.micZeroGain.disconnect(); } catch { /* ignore */ }
+        liveSim.micZeroGain = null;
+      }
+      if (liveSim.micStream) {
+        try { liveSim.micStream.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
+        liveSim.micStream = null;
+      }
+      if (liveSim.micCtx) {
+        liveSim.micCtx.close().catch(() => {});
+        liveSim.micCtx = null;
+      }
+    }
+
+    function setPttActive(on) {
+      const next = Boolean(on) && liveSim.active && Boolean(liveSim.humanRole) && liveSim.vadMode === "ptt" && !liveSim.micMuted;
+      if (next === liveSim.pttActive) return;
+      liveSim.pttActive = next;
+      if (!next && liveSim.active && liveSim.ws?.readyState === WebSocket.OPEN) {
+        try { liveSim.ws.send(JSON.stringify({ type: "user_turn_end" })); } catch { /* ignore */ }
+      }
+      updateCohostControls();
+    }
+
+    function sendUserChat() {
+      const input = $("live-user-chat-input");
+      if (!input) return;
+      const text = input.value.trim();
+      if (!text) return;
+      if (!liveSim.active || !liveSim.humanRole || !liveSim.ws || liveSim.ws.readyState !== WebSocket.OPEN) {
+        toast("Click Talk Live first before sending a message.", true);
+        return;
+      }
+      liveSim.ws.send(JSON.stringify({ type: "user_text", text }));
+      input.value = "";
+    }
+
+    function updateCohostControls() {
+      const state = getState();
+      const nameA = state.project?.speakers?.host_a?.name || "Host A";
+      const nameB = state.project?.speakers?.host_b?.name || "Host B";
+      const isInteractive = Boolean(liveSim.humanRole);
+      const bar = $("live-cohost-bar");
+      if (bar) bar.hidden = !isInteractive;
+
+      document.querySelectorAll?.("#live-human-role-seg button")?.forEach((b) => {
+        const r = b.dataset.role || "";
+        if (r === "host_a") b.textContent = `Play ${nameA}`;
+        else if (r === "host_b") b.textContent = `Play ${nameB}`;
+        else b.textContent = "AI ↔ AI";
+        b.setAttribute("aria-pressed", String(r === liveSim.humanRole));
+        b.disabled = Boolean(liveSim.active || liveSim.preparing);
+      });
+
+      const roleLbl = $("live-cohost-role-label");
+      if (roleLbl && isInteractive) {
+        const youName = liveSim.humanRole === "host_a" ? nameA : nameB;
+        const aiName = liveSim.humanRole === "host_a" ? nameB : nameA;
+        roleLbl.textContent = `You play ${youName} · Talking live with ${aiName}`;
+      }
+
+      document.querySelectorAll?.("#live-vad-seg button")?.forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.vad === liveSim.vadMode));
+      });
+
+      const muteBtn = $("btn-live-mic-mute");
+      if (muteBtn) {
+        muteBtn.textContent = liveSim.micMuted ? "Mic Muted" : "Mic Live";
+        muteBtn.setAttribute("aria-pressed", String(liveSim.micMuted));
+      }
+
+      const pttBtn = $("btn-live-ptt");
+      if (pttBtn) {
+        pttBtn.hidden = liveSim.vadMode !== "ptt";
+        pttBtn.disabled = !liveSim.active || !isInteractive || liveSim.micMuted;
+        pttBtn.textContent = liveSim.pttActive ? "Talking… (Release)" : "Hold to Talk (Space)";
+        pttBtn.classList?.toggle("is-talking", Boolean(liveSim.pttActive));
+      }
+
+      const micChip = $("live-mic-status");
+      if (micChip) {
+        if (!liveSim.active) {
+          micChip.textContent = liveSim.vadMode === "ptt" ? "Push-to-Talk ready" : "Open mic ready";
+        } else if (liveSim.micError) {
+          micChip.textContent = liveSim.micError;
+        } else if (liveSim.micMuted) {
+          micChip.textContent = "Mic muted";
+        } else if (!liveSim.micReady) {
+          micChip.textContent = "Connecting mic…";
+        } else if (liveSim.vadMode === "ptt") {
+          micChip.textContent = liveSim.pttActive ? "Speaking…" : "Hold Space to talk";
+        } else {
+          micChip.textContent = "Mic live";
+        }
+      }
+
+      const chatInput = $("live-user-chat-input");
+      const chatSend = $("btn-live-user-send");
+      if (chatInput) chatInput.disabled = !liveSim.active || !isInteractive;
+      if (chatSend) chatSend.disabled = !liveSim.active || !isInteractive;
     }
 
     function appendTranscript(role, delta) {
@@ -785,12 +1053,14 @@ window.H3PodcastLive = (() => {
       $("step-sub-live").textContent = liveSim.active ? "ON AIR" : (canLive ? "Real-time sim" : "Scenarios (CPU)");
       const startBtn = $("btn-live-start");
       startBtn.disabled = !canLive || liveSim.active || Boolean(liveSim.preparing || liveSim.saving);
+      startBtn.textContent = liveSim.humanRole ? "Talk Live" : "Go Live";
       startBtn.title = canLive ? "" : "Requires Studio (GPU) or a remote Haru Server URL. Scenarios and AI generator work here in Workshop.";
       $("btn-live-stop").disabled = !liveSim.active;
       $("btn-live-pivot").disabled = !liveSim.active;
       const nudgeBtn = $("btn-live-nudge");
       if (nudgeBtn) nudgeBtn.disabled = !liveSim.active;
       renderLiveBeatsUI();
+      updateCohostControls();
       const saveBtn = $("btn-live-save");
       if (saveBtn) {
         saveBtn.disabled = !liveSim.takeId || Boolean(liveSim.saving || liveSim.preparing);
@@ -804,7 +1074,9 @@ window.H3PodcastLive = (() => {
         }
       }
       const badge = $("live-badge");
-      badge.textContent = liveSim.active ? "ON AIR · 7.5 Hz" : (canLive ? "Standby" : "Workshop · CPU");
+      badge.textContent = liveSim.active
+        ? (liveSim.humanRole ? "ON AIR · CO-HOST" : "ON AIR · 7.5 Hz")
+        : (canLive ? (liveSim.humanRole ? "Co-Host Standby" : "Standby") : "Workshop · CPU");
       badge.className = `chip mono ${liveSim.active ? "chip-danger" : ""}`;
       const liveBanner = $("workshop-banner-live");
       if (liveBanner) {
@@ -871,8 +1143,12 @@ window.H3PodcastLive = (() => {
       }
       const nameA = state.project.speakers.host_a.name || "Host A";
       const nameB = state.project.speakers.host_b.name || "Host B";
-      $("live-name-a").textContent = `Host A · ${nameA}`;
-      $("live-name-b").textContent = `Host B · ${nameB}`;
+      const tagA = liveSim.humanRole === "host_a" ? "YOU" : (liveSim.humanRole === "host_b" ? "AI" : "Host A");
+      const tagB = liveSim.humanRole === "host_b" ? "YOU" : (liveSim.humanRole === "host_a" ? "AI" : "Host B");
+      $("live-name-a").textContent = `${tagA} · ${nameA}`;
+      $("live-name-b").textContent = `${tagB} · ${nameB}`;
+      if ($("live-avatar-label-a")) $("live-avatar-label-a").textContent = liveSim.humanRole ? `${tagA} · ${nameA}` : nameA;
+      if ($("live-avatar-label-b")) $("live-avatar-label-b").textContent = liveSim.humanRole ? `${tagB} · ${nameB}` : nameB;
       $("live-persona-label-a").textContent = nameA;
       $("live-persona-label-b").textContent = nameB;
       document.querySelectorAll("#live-first-seg button").forEach((b) => {
@@ -896,6 +1172,8 @@ window.H3PodcastLive = (() => {
         liveSim.ws = null;
       }
       teardownMp3Player();
+      stopMicCapture();
+      flushPcmPlayback();
       if (liveSim.ctx) {
         liveSim.ctx.close().catch(() => {});
         liveSim.ctx = null;
@@ -937,12 +1215,19 @@ window.H3PodcastLive = (() => {
       liveSim.firstSpeakerExplicit = false;
       liveSim.lastBubbleSpeaker = "";
       liveSim.lastSpeakerEl = { a: null, b: null };
-      liveSim.transport = supportsMp3Mse() ? "ws_mp3" : "http_mp3";
+      const isInteractive = Boolean(liveSim.humanRole);
+      liveSim.transport = isInteractive ? "pcm16" : (supportsMp3Mse() ? "ws_mp3" : "http_mp3");
       if (liveSim.transport === "ws_mp3") {
         initMp3Mse();
+      } else if (isInteractive) {
+        ensureAudioGraph();
       }
       $("live-transcript").replaceChildren();
-      appendMarker("Connecting to Haru Live Studio…");
+      appendMarker(
+        isInteractive
+          ? "Connecting to Interactive Live Studio (low-latency PCM16)…"
+          : "Connecting to Haru Live Studio…",
+      );
 
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const url = `${proto}//${window.location.host}/podcast/api/live/ws?id=${encodeURIComponent(state.project.project_id)}`;
@@ -960,6 +1245,8 @@ window.H3PodcastLive = (() => {
         ws.send(JSON.stringify({
           type: "start",
           audio_transport: liveSim.transport,
+          human_role: liveSim.humanRole || "",
+          vad_mode: liveSim.vadMode || "auto",
           vol_a: liveSim.volA,
           vol_b: liveSim.volB,
           mute_a: liveSim.muteA,
@@ -967,6 +1254,9 @@ window.H3PodcastLive = (() => {
           anti_loop: Boolean($("live-anti-loop")?.checked ?? true),
           ...currentDirectionPayload(),
         }));
+        if (isInteractive) {
+          startMicCapture();
+        }
       };
       ws.onmessage = (ev) => {
         if (liveSim.ws !== ws) return;
@@ -999,9 +1289,20 @@ window.H3PodcastLive = (() => {
           } else {
             teardownMp3Player();
             ensureAudioGraph();
-            $("live-stream-meta").textContent = "24 kHz Stereo PCM16 (fallback)";
+            $("live-stream-meta").textContent = msg.human_role
+              ? "24 kHz Interactive PCM16 · Low Latency"
+              : "24 kHz Stereo PCM16 (fallback)";
           }
-          appendMarker(`● Live started · ${msg.host_a} & ${msg.host_b} on air (${liveSim.audioFormat.toUpperCase()})`);
+          if (msg.human_role) {
+            const youName = msg.human_role === "host_a" ? msg.host_a : msg.host_b;
+            const aiName = msg.human_role === "host_a" ? msg.host_b : msg.host_a;
+            appendMarker(`● Co-host call live · You (${youName}) ↔ AI (${aiName})`);
+          } else {
+            appendMarker(`● Live started · ${msg.host_a} & ${msg.host_b} on air (${liveSim.audioFormat.toUpperCase()})`);
+          }
+        } else if (msg.type === "barge_in") {
+          flushPcmPlayback();
+          avatarStage?.clearLiveBuffer();
         } else if (msg.type === "frame") {
           if (liveSim.takeId !== sessionId) {
             liveSim.takeId = sessionId;
@@ -1305,6 +1606,66 @@ window.H3PodcastLive = (() => {
         sendMixUpdate();
       });
 
+      document.querySelectorAll?.("#live-human-role-seg button")?.forEach((b) => {
+        b.addEventListener("click", () => {
+          if (liveSim.active || liveSim.preparing) return;
+          liveSim.humanRole = b.dataset.role || "";
+          render();
+        });
+      });
+
+      document.querySelectorAll?.("#live-vad-seg button")?.forEach((b) => {
+        b.addEventListener("click", () => {
+          const next = b.dataset.vad === "ptt" ? "ptt" : "auto";
+          if (liveSim.vadMode === "ptt" && liveSim.pttActive && next !== "ptt") {
+            setPttActive(false);
+          }
+          liveSim.vadMode = next;
+          updateCohostControls();
+        });
+      });
+
+      $("btn-live-mic-mute")?.addEventListener("click", () => {
+        liveSim.micMuted = !liveSim.micMuted;
+        if (liveSim.micMuted && liveSim.pttActive) setPttActive(false);
+        updateCohostControls();
+      });
+
+      const pttBtn = $("btn-live-ptt");
+      if (pttBtn) {
+        pttBtn.addEventListener("pointerdown", (e) => {
+          e.preventDefault();
+          setPttActive(true);
+        });
+        pttBtn.addEventListener("pointerup", () => setPttActive(false));
+        pttBtn.addEventListener("pointerleave", () => setPttActive(false));
+        pttBtn.addEventListener("pointercancel", () => setPttActive(false));
+      }
+
+      document.addEventListener?.("keydown", (e) => {
+        if (e.code !== "Space" || e.repeat) return;
+        if (!liveSim.active || !liveSim.humanRole || liveSim.vadMode !== "ptt" || liveSim.micMuted) return;
+        const tag = String(e.target?.tagName || "").toUpperCase();
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) return;
+        e.preventDefault();
+        setPttActive(true);
+      });
+      document.addEventListener?.("keyup", (e) => {
+        if (e.code !== "Space") return;
+        if (liveSim.pttActive) {
+          e.preventDefault();
+          setPttActive(false);
+        }
+      });
+
+      $("btn-live-user-send")?.addEventListener("click", () => sendUserChat());
+      $("live-user-chat-input")?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          sendUserChat();
+        }
+      });
+
       $("btn-live-start").addEventListener("click", guard(async () => {
         const state = getState();
         if (!state.project || liveSim.active || liveSim.preparing || liveSim.saving) return;
@@ -1316,7 +1677,9 @@ window.H3PodcastLive = (() => {
         try {
           await flushDirty();
           if (liveSim.preparing !== attempt) return;
-          const prep = await api.post(`/live/prepare?id=${encodeURIComponent(projectId)}`, {});
+          const prep = await api.post(`/live/prepare?id=${encodeURIComponent(projectId)}`, {
+            human_role: liveSim.humanRole || "",
+          });
           if (liveSim.preparing !== attempt) return;
           if (!prep.ready) {
             await waitForRun(prep.run.id, {

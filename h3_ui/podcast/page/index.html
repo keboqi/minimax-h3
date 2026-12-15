@@ -1485,6 +1485,12 @@
                 <button type="button" class="btn btn-small btn-stage-ghost" id="btn-live-scn-save" title="Save edits to the selected scenario">Save</button>
                 <button type="button" class="btn btn-small btn-stage-ghost" id="btn-live-scn-save-as" title="Save current Director Console as a new scenario">Save As…</button>
                 <button type="button" class="btn btn-small btn-stage-ghost" id="btn-live-scn-toggle" aria-expanded="false">Scenarios &amp; AI</button>
+                <span class="stage-divider" aria-hidden="true"></span>
+                <div class="seg live-role-seg" role="group" aria-label="Live Studio host mode" id="live-human-role-seg" title="Choose whether both hosts are AI, or take the mic as Host A or Host B to talk live with the other host">
+                  <button type="button" data-role="" aria-pressed="true">AI ↔ AI</button>
+                  <button type="button" data-role="host_a" aria-pressed="false">Play Host A</button>
+                  <button type="button" data-role="host_b" aria-pressed="false">Play Host B</button>
+                </div>
               </div>
               <div class="row-gap wrap-gap">
                 <button type="button" class="btn btn-stage-primary" id="btn-live-start">Go Live</button>
@@ -1612,6 +1618,28 @@
                       <span>Monitor gain</span>
                       <input type="range" id="live-vol-b" min="0" max="1.5" step="0.05" value="1.0">
                     </label>
+                  </div>
+                </div>
+
+                <!-- Interactive Human Co-Host Mic & Text Bar (shown when playing Host A or Host B) -->
+                <div class="live-cohost-bar stack-xs" id="live-cohost-bar" hidden>
+                  <div class="row-between wrap-gap">
+                    <div class="row-gap-sm wrap-gap">
+                      <span class="eyebrow" id="live-cohost-role-label">You are playing Host A</span>
+                      <span class="chip mono" id="live-mic-status">Mic standby</span>
+                    </div>
+                    <div class="row-gap-sm wrap-gap">
+                      <div class="seg" role="group" aria-label="Microphone mode" id="live-vad-seg">
+                        <button type="button" data-vad="auto" aria-pressed="true" title="Open mic with automatic turn detection">Open Mic</button>
+                        <button type="button" data-vad="ptt" aria-pressed="false" title="Hold button or Spacebar to speak">Push-to-Talk</button>
+                      </div>
+                      <button type="button" class="btn btn-xs" id="btn-live-mic-mute" aria-pressed="false" title="Mute or unmute your microphone">Mic Live</button>
+                      <button type="button" class="btn btn-xs btn-ptt" id="btn-live-ptt" hidden disabled>Hold to Talk (Space)</button>
+                    </div>
+                  </div>
+                  <div class="live-cohost-chat row-gap-sm">
+                    <input type="text" id="live-user-chat-input" class="flex-1-min" placeholder="Or type a line to say to your AI co-host (Enter to send)…" disabled aria-label="Message to your AI co-host">
+                    <button type="button" class="btn btn-small btn-primary" id="btn-live-user-send" disabled>Send</button>
                   </div>
                 </div>
 

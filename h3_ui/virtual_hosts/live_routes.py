@@ -20,6 +20,7 @@ from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import speakers as podcast_speakers
 from h3_app.virtual_hosts import live as vh_live
 from h3_app.virtual_hosts import personas as vh_personas
+from h3_app.virtual_hosts import source_personas as vh_sources
 from h3_app.virtual_hosts import store as vh_store
 from h3_gpu import gpu_profile, haru_context_options, is_cpu_only
 
@@ -288,23 +289,86 @@ def install_virtual_host_live_routes(
             "status": "Restored built-in Virtual Host persona presets.",
         }
 
+    @app.get(f"{api}/virtual-hosts/personas/sources", include_in_schema=False)
+    @guarded
+    def list_persona_sources_route(request: Request):
+        owner = owner_of(request)
+        return {"sources": vh_sources.list_persona_sources(services.runtime(), owner)}
+
     @app.post(f"{api}/virtual-hosts/personas/prompt", include_in_schema=False)
     @guarded
     def persona_prompt_route(request: Request, body: dict = Body(...)):
-        owner_of(request)
-        prompt = vh_personas.build_persona_prompt(**_persona_prompt_options(body, avatar_store))
+        owner = owner_of(request)
+        opts = _persona_prompt_options(body, avatar_store)
+        source = body.get("source") if isinstance(body.get("source"), dict) else None
+        if source and source.get("source_type"):
+            dossier = vh_sources.extract_source_character_dossier(
+                source_type=str(source.get("source_type") or ""),
+                project_id=str(source.get("project_id") or ""),
+                character_id=str(source.get("character_id") or ""),
+                runtime=services.runtime(),
+                owner=owner,
+            )
+            prompt = vh_sources.build_source_persona_prompt(
+                dossier,
+                extra_idea=opts["idea"],
+                tone_hint=opts["tone_hint"],
+                context_hint=opts["context_hint"],
+                language=opts["language"],
+                avatar_name=opts["avatar_name"],
+                avatar_look=opts["avatar_look"],
+            )
+            return {
+                "prompt": prompt,
+                "source_ref": {
+                    "source_type": dossier["source_type"],
+                    "project_id": dossier["project_id"],
+                    "project_label": dossier["project_label"],
+                    "character_id": dossier["character_id"],
+                    "character_name": dossier["character_name"],
+                },
+                "voice_key": dossier.get("voice_key") or "",
+                "avatar_id": dossier.get("avatar_id") or "",
+            }
+        prompt = vh_personas.build_persona_prompt(**opts)
         return {"prompt": prompt}
 
     @app.post(f"{api}/virtual-hosts/personas/parse", include_in_schema=False)
     @guarded
     def persona_parse_route(request: Request, body: dict = Body(...)):
-        owner_of(request)
+        owner = owner_of(request)
+        source = body.get("source") if isinstance(body.get("source"), dict) else None
+        extra_voice = str(body.get("voice_key") or "")
+        extra_avatar = str(body.get("avatar_id") or "")
+        source_ref: dict[str, str] | None = None
+        if source and source.get("source_type") and source.get("project_id") and source.get("character_id"):
+            try:
+                dossier = vh_sources.extract_source_character_dossier(
+                    source_type=str(source.get("source_type") or ""),
+                    project_id=str(source.get("project_id") or ""),
+                    character_id=str(source.get("character_id") or ""),
+                    runtime=services.runtime(),
+                    owner=owner,
+                )
+                extra_voice = dossier.get("voice_key") or extra_voice
+                extra_avatar = dossier.get("avatar_id") or extra_avatar
+                source_ref = {
+                    "source_type": dossier["source_type"],
+                    "project_id": dossier["project_id"],
+                    "project_label": dossier["project_label"],
+                    "character_id": dossier["character_id"],
+                    "character_name": dossier["character_name"],
+                }
+            except H3Error:
+                pass
         parsed = vh_personas.parse_persona_reply(
             str(body.get("reply") or ""),
             fallback_language=str(body.get("language") or "auto"),
-            default_avatar_id=str(body.get("avatar_id") or ""),
-            default_voice_id=str(body.get("voice_key") or ""),
+            default_avatar_id=extra_avatar,
+            default_voice_id=extra_voice,
         )
+        if source_ref is not None:
+            parsed["source_ref"] = source_ref
         st = persona_store()
         created = st.create(parsed)
         return {
@@ -318,13 +382,32 @@ def install_virtual_host_live_routes(
     def persona_generate_route(request: Request, body: dict = Body(...)):
         owner = owner_of(request)
         opts = _persona_prompt_options(body, avatar_store)
+        source = body.get("source") if isinstance(body.get("source"), dict) else None
         with owner_context(owner):
-            generated = vh_personas.generate_persona_preset(
-                **opts,
-                default_avatar_id=str(body.get("avatar_id") or ""),
-                default_voice_id=str(body.get("voice_key") or ""),
-                **_writer_kwargs(body),
-            )
+            if source and source.get("source_type"):
+                generated = vh_sources.generate_source_persona_preset(
+                    source_type=str(source.get("source_type") or ""),
+                    project_id=str(source.get("project_id") or ""),
+                    character_id=str(source.get("character_id") or ""),
+                    runtime=services.runtime(),
+                    owner=owner,
+                    extra_idea=opts["idea"],
+                    tone_hint=opts["tone_hint"],
+                    context_hint=opts["context_hint"],
+                    language=opts["language"],
+                    avatar_name=opts["avatar_name"],
+                    avatar_look=opts["avatar_look"],
+                    default_avatar_id=str(body.get("avatar_id") or ""),
+                    default_voice_id=str(body.get("voice_key") or ""),
+                    **_writer_kwargs(body),
+                )
+            else:
+                generated = vh_personas.generate_persona_preset(
+                    **opts,
+                    default_avatar_id=str(body.get("avatar_id") or ""),
+                    default_voice_id=str(body.get("voice_key") or ""),
+                    **_writer_kwargs(body),
+                )
         st = persona_store()
         created = st.create(generated)
         return {

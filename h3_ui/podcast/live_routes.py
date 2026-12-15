@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import queue as std_queue
 import threading
 from typing import Any, Callable
@@ -15,6 +16,7 @@ from h3_app.llm.gemini import owner_context
 from h3_app.podcast import haru_serving, live as podcast_live, planner
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import speakers as podcast_speakers
+from h3_app.virtual_hosts import live as vh_live
 from h3_gpu import is_cpu_only
 
 from ..page_routes import PageRun, owner_of, session_of
@@ -254,7 +256,7 @@ def install_live_routes(
 
     @app.post(f"{api}/live/prepare", include_in_schema=False)
     @guarded
-    def live_prepare_route(id: str, request: Request):
+    def live_prepare_route(id: str, request: Request, body: dict = Body(default={})):
         owner = owner_of(request)
         session = session_of(request)
         proj = store().load(id)
@@ -265,11 +267,25 @@ def install_live_routes(
                 "You can still author and generate Live Scenarios here in Workshop."
             )
         rt = services.runtime()
-        # Validate both speaker presets before warming up Haru.
-        podcast_speakers.resolve_preset_audio(proj["speakers"]["host_a"].get("preset_id") or "", rt)
-        podcast_speakers.resolve_preset_audio(proj["speakers"]["host_b"].get("preset_id") or "", rt)
-
         cfg = haru_serving.HaruServerConfig.from_project(proj)
+        human_role = str((body or {}).get("human_role") or "").strip().lower()
+        if human_role in {"host_a", "host_b"}:
+            ai_role = "host_b" if human_role == "host_a" else "host_a"
+            ai_cfg = proj["speakers"][ai_role]
+            ai_preset = str(ai_cfg.get("preset_id") or "").strip()
+            if ai_preset:
+                podcast_speakers.resolve_preset_audio(ai_preset, rt)
+            elif vh_live.backend_requires_voice_preset(cfg.backend):
+                ai_lbl = "Host A" if ai_role == "host_a" else "Host B"
+                raise H3Error(
+                    f"{ai_lbl} ({ai_cfg.get('name') or ai_lbl}) needs a bound Voice Preset in Step 2 "
+                    f"for {vh_live.backend_display_name(cfg.backend)}."
+                )
+        else:
+            # Validate both speaker presets before warming up Haru.
+            podcast_speakers.resolve_preset_audio(proj["speakers"]["host_a"].get("preset_id") or "", rt)
+            podcast_speakers.resolve_preset_audio(proj["speakers"]["host_b"].get("preset_id") or "", rt)
+
         srv = haru_serving.shared_haru_server(rt, cfg)
         if srv.healthy(timeout=1.0) and not srv.sleeping:
             return {"ready": True, "vram": haru_serving.vram_lifecycle_status(proj)}
@@ -437,21 +453,37 @@ def install_live_routes(
             transport = str(init_msg.get("audio_transport") or "ws_mp3").strip().lower()
             audio_mode = "pcm16" if transport == "pcm16" else "mp3"
             bitrate_kbps = int(init_msg.get("bitrate_kbps") or podcast_live.LIVE_MP3_BITRATE_KBPS)
+            human_role = str(init_msg.get("human_role") or "").strip().lower()
 
-            runner = podcast_live.LiveSimulatorRunner(
-                proj,
-                rt,
-                direction,
-                on_event=_push,
-                on_audio_chunk=_push_audio if transport == "ws_mp3" else None,
-                audio_mode=audio_mode,
-                bitrate_kbps=bitrate_kbps,
-                vol_a=float(init_msg.get("vol_a", 1.0)),
-                vol_b=float(init_msg.get("vol_b", 1.0)),
-                mute_a=bool(init_msg.get("mute_a", False)),
-                mute_b=bool(init_msg.get("mute_b", False)),
-                anti_loop=bool(init_msg.get("anti_loop", True)),
-            )
+            if human_role in {"host_a", "host_b"}:
+                runner = podcast_live.LiveInteractiveHostRunner(
+                    proj,
+                    rt,
+                    direction,
+                    human_role=human_role,
+                    vad_mode=str(init_msg.get("vad_mode") or "auto"),
+                    on_event=_push,
+                    vol_a=float(init_msg.get("vol_a", 1.0)),
+                    vol_b=float(init_msg.get("vol_b", 1.0)),
+                    mute_a=bool(init_msg.get("mute_a", False)),
+                    mute_b=bool(init_msg.get("mute_b", False)),
+                    anti_loop=bool(init_msg.get("anti_loop", True)),
+                )
+            else:
+                runner = podcast_live.LiveSimulatorRunner(
+                    proj,
+                    rt,
+                    direction,
+                    on_event=_push,
+                    on_audio_chunk=_push_audio if transport == "ws_mp3" else None,
+                    audio_mode=audio_mode,
+                    bitrate_kbps=bitrate_kbps,
+                    vol_a=float(init_msg.get("vol_a", 1.0)),
+                    vol_b=float(init_msg.get("vol_b", 1.0)),
+                    mute_a=bool(init_msg.get("mute_a", False)),
+                    mute_b=bool(init_msg.get("mute_b", False)),
+                    anti_loop=bool(init_msg.get("anti_loop", True)),
+                )
             # Re-verify project existence under manager lock in case deletion raced runner setup.
             live_manager.register(owner, id, runner, verify_project=lambda: st.load(id))
 
@@ -483,7 +515,24 @@ def install_live_routes(
             async def _receiver() -> None:
                 assert runner is not None
                 while True:
-                    msg = await ws.receive_json()
+                    packet = await ws.receive()
+                    if packet.get("type") == "websocket.disconnect":
+                        break
+                    raw_bytes = packet.get("bytes")
+                    if raw_bytes is not None:
+                        push_mic = getattr(runner, "push_user_pcm16", None)
+                        if callable(push_mic):
+                            push_mic(raw_bytes)
+                        continue
+                    raw_text = packet.get("text")
+                    if raw_text is None:
+                        continue
+                    try:
+                        msg = json.loads(raw_text)
+                    except Exception:
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
                     mtype = str(msg.get("type") or "")
                     if mtype == "pivot":
                         runner.request_pivot(msg, immediate=bool(msg.get("immediate", False)))
@@ -491,6 +540,14 @@ def install_live_routes(
                         runner.request_fresh_angle(str(msg.get("nudge") or ""))
                     elif mtype == "trigger_beat":
                         runner.request_beat_trigger(msg)
+                    elif mtype == "user_text":
+                        send_txt = getattr(runner, "send_user_text", None)
+                        if callable(send_txt):
+                            send_txt(str(msg.get("text") or ""))
+                    elif mtype == "user_turn_end":
+                        end_turn = getattr(runner, "signal_user_turn_end", None)
+                        if callable(end_turn):
+                            end_turn()
                     elif mtype == "mix":
                         runner.update_mix(
                             vol_a=msg.get("vol_a"),
