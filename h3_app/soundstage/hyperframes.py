@@ -570,9 +570,11 @@ def _video_slot_markup(video: dict[str, Any] | None, *, video_url: str, duration
 
 _COMMON_STYLE = """
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root { color-scheme: light; }
   html, body {
     width: 100%; height: 100%; overflow: hidden;
-    background: transparent;
+    background: transparent !important;
+    color-scheme: light;
     font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
     color: #f8fafc;
     -webkit-font-smoothing: antialiased;
@@ -1298,6 +1300,15 @@ def inject_runtime_video_state(
 ) -> str:
     """Patch runtime flags (data-has-video, data-authoring, video src) onto a saved HyperFrame HTML."""
     out = str(html_source)
+    # Match the host <iframe> color-scheme: light so Chromium keeps alpha HyperFrames transparent even in dark mode.
+    if "color-scheme:" not in out:
+        out = re.sub(
+            r"(<head[^>]*>)",
+            r'\1<meta name="color-scheme" content="light"><style>:root,html,body{color-scheme:light;background:transparent!important;}</style>',
+            out,
+            count=1,
+            flags=re.IGNORECASE,
+        )
     out = re.sub(r'data-has-video="(?:true|false)"', f'data-has-video="{"true" if (has_video and video_url) else "false"}"', out)
     out = re.sub(r'data-authoring="(?:true|false)"', f'data-authoring="{"true" if authoring else "false"}"', out)
     out = re.sub(r'data-duration="[0-9.]+"', f'data-duration="{max(0.2, float(duration or 4.0)):.3f}"', out)

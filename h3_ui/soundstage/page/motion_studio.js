@@ -36,6 +36,9 @@ export function createMotionStudio({
   ];
 
   function shotDuration(row) {
+    if (state.project?.video?.timing_pending) {
+      return 6.0;
+    }
     return Math.max(0.4, (Number(row?.end) || 4) - (Number(row?.start) || 0));
   }
 
@@ -544,6 +547,7 @@ export function createMotionStudio({
     const dialog = $("motion-studio-dialog");
     const row = currentRow();
     if (!dialog || !row) return;
+    const timingPending = Boolean(state.project?.video?.timing_pending);
     const dur = shotDuration(row);
     const portrait = state.project?.video?.orientation === "portrait";
     const lines = (state.project?.result?.lines || []).filter(
@@ -556,7 +560,8 @@ export function createMotionStudio({
           h("strong", {}, `Shot ${row.index + 1} · HyperFrame Studio`),
           h("span", {class: `shot-pill is-mode-${row.mode || "motion"}`},
             row.mode === "hybrid" ? "Hybrid (Alpha Overlay)" : "HyperFrame"),
-          h("span", {class: "muted small num"}, `${clock(row.start)}–${clock(row.end)} (${dur.toFixed(1)}s)`)),
+          h("span", {class: "muted small num"},
+            timingPending ? `Preview · ${dur.toFixed(1)}s (timing adapts after speech)` : `${clock(row.start)}–${clock(row.end)} (${dur.toFixed(1)}s)`)),
         h("div", {class: "ms-head-controls"},
           h("div", {class: "seg", id: "ms-preview-toggle", role: "group", "aria-label": "Preview mode"},
             h("button", {
@@ -582,8 +587,9 @@ export function createMotionStudio({
         class: "ms-iframe",
         sandbox: "allow-scripts allow-same-origin",
         allow: "autoplay",
+        allowtransparency: "true",
       });
-      stageBox.replaceChildren(
+      stageBox.replaceChildren(...[
         h("div", {class: `ms-stage-frame${portrait ? " is-portrait" : ""}`},
           row.mode === "hybrid" && row.image
             ? h("img", {class: "ms-hybrid-still", src: row.image, alt: ""})
@@ -606,7 +612,8 @@ export function createMotionStudio({
         lines.length ? h("div", {class: "ms-cues"},
           h("span", {class: "small muted"}, "Narration during this shot:"),
           lines.slice(0, 4).map((line) => h("p", {class: "small"},
-            h("strong", {}, `${line.speaker}: `), line.text))) : null);
+            h("strong", {}, `${line.speaker}: `), line.text))) : null,
+      ].filter(Boolean));
       reloadIframe();
     }
     renderWorkbench();

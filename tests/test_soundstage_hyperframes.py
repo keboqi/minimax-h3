@@ -349,6 +349,8 @@ class HyperframeRouteTests(unittest.TestCase):
         hf_auth = self.client.get(row2["hyperframe_url"] + "&authoring=1")
         self.assertEqual(hf_auth.status_code, 200)
         self.assertIn('data-authoring="true"', hf_auth.text)
+        self.assertIn("color-scheme: light", hf_auth.text)
+        self.assertIn("background: transparent !important", hf_auth.text)
 
         # Save a custom HTML revision, reject unsafe network HTML, then restore.
         bad_save = self.client.post(

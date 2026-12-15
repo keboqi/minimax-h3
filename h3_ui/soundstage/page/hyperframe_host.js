@@ -28,6 +28,7 @@ export function createHyperframeLayers() {
   hyperframe.className = "still-hyperframe";
   hyperframe.setAttribute("sandbox", "allow-scripts allow-same-origin");
   hyperframe.setAttribute("allow", "autoplay");
+  hyperframe.setAttribute("allowtransparency", "true");
   hyperframe.setAttribute("aria-hidden", "true");
   hyperframe.hidden = true;
 

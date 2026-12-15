@@ -744,7 +744,8 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
   }
 
   function renderVideoSlotCard(row, busy) {
-    const dur = Math.max(0.4, (Number(row.end) || 4) - (Number(row.start) || 0));
+    const timingPending = Boolean(state.project?.video?.timing_pending);
+    const dur = timingPending ? 6.0 : Math.max(0.4, (Number(row.end) || 4) - (Number(row.start) || 0));
     const v = row.video;
     const enabled = Boolean(v?.enabled);
     const ready = isVideoReady(row);

@@ -40,6 +40,7 @@ from h3_app.soundstage.visuals import (
     STILL_METADATA_FIELDS,
     VIDEO_SIZES,
     Shot,
+    carry_shot_assets,
     chosen_shots,
     claim_plan,
     keep_stills,

@@ -148,6 +148,8 @@ def _find_shot_in_plan(plan: dict, shot_id: str | None = None, index: int | None
 
 
 def _shot_duration(saved: dict, mix_settings: dict, settings: dict, index: int) -> float:
+    if mix_settings.get("untimed"):
+        return 6.0
     duration = float(mix_settings.get("duration") or 0)
     if duration <= 0:
         return 4.0
