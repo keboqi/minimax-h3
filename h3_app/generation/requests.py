@@ -98,6 +98,7 @@ class Ideogram46Request:
     steps: int = 12
     magic_prompt: bool = True
     snapback: bool = True
+    turbo_2step: bool = False
 
 
 @dataclass(frozen=True)

@@ -11,7 +11,7 @@ from pathlib import Path
 LARRY_TIMESTEP_PATCH_VERSION = 2
 QWEN_SPECTRUM_PATCH_VERSION = 1
 TRT_VAE_PATCH_VERSION = 6
-REALITA_STREAMING_PATCH_VERSION = 1
+REALITA_STREAMING_PATCH_VERSION = 2
 TRT_VAE_NODE_REPO = "https://github.com/lihaoyun6/ComfyUI-H3VAE_TRT.git"
 TRT_VAE_NODE_REF = "4360e00867eca86ab61b3899216c0ec281367b46"
 
@@ -670,6 +670,7 @@ index fbfff2b370c..ce46e4cac1b 100644
  import torch.nn as nn
  
  import comfy.ldm.common_dit
+ import comfy.ldm.modules.torus
 +import comfy.memory_management
  import comfy.model_management
  import comfy.model_prefetch

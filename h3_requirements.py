@@ -46,13 +46,13 @@ DEPTH_PRO2_EXTRA_REQUIREMENTS = ("pillow-heif>=0.20", "av>=14.1")
 H3_AUDIO_T8_REPO = "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git"
 H3_AUDIO_T8_REF = "523e1af41530d83bc5e38825d43b8d48430669d3"  # v1.110.0: Director reference scopes, footage ingest & AV fixes
 
-# ComfyUI main after v0.48.0: native ACE Music V1 Flash support (#18379, #18386),
-# Ideogram 4.6 Dev (#18322, #18325), MiniMax-H3 MLP chunking (#18298), Spark-Attn (#17988),
-# VSA2 (#18281), and comfy-kitchen 0.2.43.
-COMFY_REF = "35415aed11de69d5aee991790e29648e3dabfacd"
+# ComfyUI main after v0.49.0: ACE Music V1 Flash comfy-kitchen fix (#18428),
+# SAM 3 / 3.1 detection & object-pointer fixes (#18394, #18453), seamless tiling (#18431),
+# quantized weight dequant/GEMM optimizations (#18415, #17861), and comfy-kitchen 0.2.44.
+COMFY_REF = "d165b10a4d38dd71a2e3202429fe8ce187b2cfb5"
 # Keep these versions aligned with the pinned ComfyUI requirements.
-COMFY_KITCHEN_VERSION = "0.2.43"
-COMFY_FRONTEND_VERSION = "1.61.17"
+COMFY_KITCHEN_VERSION = "0.2.44"
+COMFY_FRONTEND_VERSION = "1.61.21"
 # Drama 3 speech supports SGLang-Omni or ComfyUI-Drama3; this node pack supplies both
 # Qwen3-ASR transcription nodes and ComfyUI Drama 3 speech generation/codec nodes.
 DRAMA3_REPO = "https://github.com/PedroMarinhoDev/ComfyUI-Drama3.git"
@@ -1160,7 +1160,9 @@ breeze_omni_install_commands = vllm_omni_install_commands
 # and rednote-hilab/dots.tts imported from model_serving/third_party/dots.tts/src.
 AMPHIONLIVE_PYTHON = "3.12"
 AMPHIONLIVE_REPO = "https://github.com/AmphionTeam/AmphionLive.git"
-AMPHIONLIVE_REF = "ccd990a0"
+# v1.0.0+ main: chunked duplex window attention, interruptible queued replies (#163),
+# 9B delegate schema & steer routing (#165), tool-call speech continuity (#166).
+AMPHIONLIVE_REF = "8dfe8651954768a0d3f9b5d7463e95be090956a9"
 AMPHIONLIVE_DOTS_REPO = "https://github.com/rednote-hilab/dots.tts.git"
 AMPHIONLIVE_DOTS_REF = "b65ca71"
 AMPHIONLIVE_NEMO_SPEC = "nemo_toolkit @ git+https://github.com/NVIDIA-NeMo/Speech.git@097dfe9e2f"
@@ -1415,10 +1417,10 @@ def selftest() -> None:
     assert LTX_HDR_REQUIREMENTS == ("colour-science==0.4.6", "openimageio==3.0.12.0")
     assert KERNELS_VERSION == "0.16.0"
     assert TRANSFORMERS_REQUIREMENT == "transformers>=4.57.1,<5.18"
-    assert COMFY_REF == "35415aed11de69d5aee991790e29648e3dabfacd"
+    assert COMFY_REF == "d165b10a4d38dd71a2e3202429fe8ce187b2cfb5"
     assert DRAMA3_REF == "cb44d7cbbe80f51611153579df58da69ee9dc01f"
-    assert COMFY_KITCHEN_VERSION == "0.2.43"
-    assert COMFY_FRONTEND_VERSION == "1.61.17"
+    assert COMFY_KITCHEN_VERSION == "0.2.44"
+    assert COMFY_FRONTEND_VERSION == "1.61.21"
     assert WSPROTO_VERSION == "1.2.0"
     assert len(LTX25_WORKFLOW_FILENAMES) == 13
     with tempfile.TemporaryDirectory() as temp:

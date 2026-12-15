@@ -1,5 +1,66 @@
 # Upstream status
 
+## Component and LoRA audit & upgrades — 2026-12-15
+
+Checked 42 pinned Git sources, 31 PyPI packages, and 46 configured LoRAs across
+60+ Hugging Face repositories. Twenty-seven Git pins already matched upstream
+HEAD (including T8 Audio `v1.110.0`, PlagueKind SLA `v1.7.4`, KJNodes,
+LTXVideo, ControlNet Aux, and all three Spectrum packs). All 46 configured LoRA
+files resolve at upstream HEAD with zero SHA-256 mismatches. Evidence is in
+`.cache/upstream-audit-2026-12-15/`.
+
+### Implemented upgrades & adaptations
+
+- **ComfyUI** now pins `d165b10a4d38dd71a2e3202429fe8ce187b2cfb5` (master
+  immediately after **`v0.49.0`**), paired with **`comfy-kitchen==0.2.44`**,
+  **`comfyui-frontend-package==1.61.21`**, workflow templates `0.11.136`, and
+  embedded docs `0.5.20`. Fixes the comfy-kitchen attention crash on ACE Music
+  V1 Flash (`#18428`), fixes SAM 3 face detection and SAM 3.1 pixel range /
+  position grid / object pointers (`#18394`, `#18453`), adds Seamless Tiling
+  nodes (`#18431`), and optimizes quantized weight dequantization & resident
+  GEMM (`#18415`, `#17861`).
+- **SenseNova-Realita ComfyUI patch (`h3_node_patches.py` v2)**: rebased hunk 0
+  of `_REALITA_STREAMING_DIFF` on `comfy/ldm/minimax/model.py` for `#18431`'s
+  `import comfy.ldm.modules.torus` line; verified all 8 hunks apply and compile
+  cleanly against `d165b10a4d`.
+- **AmphionLive** now pins `8dfe8651954768a0d3f9b5d7463e95be090956a9`
+  (**`v1.0.0`** + main): adds chunked duplex window attention, interruptible
+  queued replies with clean short endings (`#163`), restored 9B delegate schema
+  & steer routing (`#165`), continuous speech across tool calls (`#166`), and
+  optional Qwen ASR delegation (`#168`). Requirements, constraints, and all
+  used `batched_server.py` CLI flags are unchanged.
+- **Ideogram 4.6 Dev 2-step DMD2 LoRA**: added `ideogram46_dmd2_2step_lora`
+  (`siraxe/FUSION_ideogram_4.6` @ `5d7278e833`,
+  `Ideogram46_dev_DMD2_2steps_comfy.safetensors`, SHA-256 verified; ComfyUI
+  fused-QKV conversion of `linoyts/Ideogram-4.6-dev-DMD2-2steps`) as an opt-in
+  **Turbo 2-step (DMD2 LoRA)** toggle in Ideogram 4.6 Dev (`LoraLoaderModelOnly`,
+  strength 1.0, auto-switching steps 12 ↔ 2).
+
+### Held / Watch items
+
+- **SGLang-Omni** (+7 commits past our Dec 14 pin `9563428e`): 1 CUDA-relevant
+  commit (`#5119`, host token-ID staging in Drama 3 synchronous
+  `collect_frames`); optional micro-bump on next rebuild.
+- **vLLM-Omni** (+252 commits, still tagged `v0.34.0`) & **`vllm`** (`0.35.0`):
+  landed Fish Audio Realtime1-Mini full-duplex support (`#12270`), held pending
+  the `v0.35.0` release tag.
+- **Basalt** (`v0.7.3` remains latest release): `jesdga/Qwen4-35B-A3B-Basalt`
+  now also offers `Qwen4-35B-A3B-MXFP8.basalt` (61.9 GB) for 96 GB+ GPUs.
+- **`baidu/Unlimited-SVG`** updated `model-00001-of-000001.safetensors` on
+  2026-12-14 (`b75458ab` → `cc45db73`); evaluate before bumping the pinned
+  revision.
+- **LoRA watch list:** `CQdesign/LTX-2.5-CQ-Video-and-Image-Enhancer-LoRAs`
+  added a scene-splitting long-video workflow JSON (weights unchanged);
+  `linoyts/Qwen-Image-2.1-DMD2-1step` / `2steps`,
+  `ausboss/Ideogram-4.6-Dev-Outpaint-LoRA`, Kijai **pi-H3 1.5**, Kijai compact
+  **Pika H3 Flex**, ModelsLab **Turbo V4 RL Stage 6**, and LightX2V Turbo
+  Fusion `lite_r32`.
+
+Re-run local setup (or rebuild/redeploy Modal) to pick up ComfyUI `d165b10a`,
+`comfy-kitchen==0.2.44`, `comfyui-frontend-package==1.61.21`, and AmphionLive
+`v1.0.0+`. GPU inference, SAM 3.1 segmentation deltas, AmphionLive interrupt
+handling, and Ideogram 4.6 2-step DMD2 quality remain unverified on GPU.
+
 ## Component and LoRA audit & upgrades — 2026-12-12
 
 Checked 40 pinned Git sources, 21 PyPI packages, and 45 configured LoRAs across

@@ -30,6 +30,8 @@ from h3_app.workflows.ideogram46 import (
 from h3_models import (
     DEFAULT_IDEOGRAM46_MODEL,
     DEFAULT_IDEOGRAM46_TEXT_ENCODER,
+    IDEOGRAM46_DMD2_REPO,
+    IDEOGRAM46_DMD2_REVISION,
     IDEOGRAM46_MODEL_BF16,
     IDEOGRAM46_MODEL_CHOICES,
     IDEOGRAM46_MODEL_INT8,
@@ -73,6 +75,7 @@ class Ideogram46RequestTests(unittest.TestCase):
             ({"edit_size": "Huge"}, "edit output size"),
             ({"magic_prompt": "yes"}, "boolean"),
             ({"snapback": 1}, "boolean"),
+            ({"turbo_2step": "yes"}, "boolean"),
         ):
             with self.subTest(changes=changes), self.assertRaisesRegex(H3Error, message):
                 validate_ideogram46(replace(request, **changes))
@@ -89,6 +92,14 @@ class Ideogram46RequestTests(unittest.TestCase):
         self.assertEqual(
             ideogram46_model_keys(IDEOGRAM46_MODEL_BF16, IDEOGRAM46_TEXT_ENCODER_BF16, magic_prompt=False),
             ("ideogram46_bf16", "qwen_image21_text_bf16", "flux3_vae"),
+        )
+        self.assertEqual(
+            ideogram46_model_keys(IDEOGRAM46_MODEL_INT8, IDEOGRAM46_TEXT_ENCODER_INT8, magic_prompt=True, turbo_2step=True),
+            ("ideogram46_int8", "qwen_image21_text_int8", "flux3_vae", "ideogram46_magic_prompt_lora", "ideogram46_dmd2_2step_lora"),
+        )
+        self.assertEqual(
+            ideogram46_model_keys(IDEOGRAM46_MODEL_INT8, IDEOGRAM46_TEXT_ENCODER_INT8, magic_prompt=False, turbo_2step=True),
+            ("ideogram46_int8", "qwen_image21_text_int8", "flux3_vae", "ideogram46_dmd2_2step_lora"),
         )
 
 
@@ -147,9 +158,29 @@ class Ideogram46GraphTests(unittest.TestCase):
         )
         classes = {node["class_type"] for node in graph.values()}
         self.assertNotIn("LoraLoader", classes)
+        self.assertNotIn("LoraLoaderModelOnly", classes)
         self.assertNotIn("Ideogram46MagicPrompt", classes)
         encode, = inputs(graph, "CLIPTextEncode")
         self.assertEqual(encode["text"], "exact 'HELLO' sign")
+        self.assertEqual(source(graph, encode["clip"])["class_type"], "CLIPLoader")
+
+    def test_turbo_2step_applies_dmd2_model_only_lora_and_feeds_guider(self):
+        graph = build_ideogram46_graph(
+            prompt="owl family in the forest",
+            steps=2,
+            magic_prompt=True,
+            turbo_2step=True,
+            width=1024,
+            height=1024,
+        )
+        model_lora, = inputs(graph, "LoraLoaderModelOnly")
+        self.assertEqual(model_lora["lora_name"], MODEL_SPECS["ideogram46_dmd2_2step_lora"].local_name)
+        self.assertEqual(model_lora["strength_model"], 1.0)
+        self.assertEqual(source(graph, model_lora["model"])["class_type"], "UNETLoader")
+        guider, = inputs(graph, "BasicGuider")
+        self.assertEqual(source(graph, guider["model"])["class_type"], "LoraLoaderModelOnly")
+        self.assertEqual(inputs(graph, "Ideogram4Scheduler")[0]["steps"], 2)
+        encode, = inputs(graph, "CLIPTextEncode")
         self.assertEqual(source(graph, encode["clip"])["class_type"], "CLIPLoader")
 
     def test_edit_uses_1indexed_magic_prompt_0indexed_refs_and_snapback(self):
@@ -250,6 +281,7 @@ class Ideogram46QueueAndRegistrationTests(unittest.TestCase):
                 "VAELoader",
                 "LoadImage",
                 "LoraLoader",
+                "LoraLoaderModelOnly",
                 "Ideogram46MagicPrompt",
                 "CLIPTextEncode",
                 "EmptyFlux2LatentImage",
@@ -292,10 +324,26 @@ class Ideogram46QueueAndRegistrationTests(unittest.TestCase):
         )
         settings = snapshot.call_args.args[1]["settings"]
         self.assertEqual(
-            (settings["seed"], settings["reference_count"], settings["magic_prompt"], settings["snapback"]),
-            (9, 1, True, True),
+            (settings["seed"], settings["reference_count"], settings["magic_prompt"], settings["snapback"], settings["turbo_2step"]),
+            (9, 1, True, True, False),
         )
         self.assertEqual(settings["text_encoder"], "qwen3vl_8b_int8_convrot.safetensors")
+
+    def test_queue_downloads_dmd2_lora_when_turbo_2step_enabled(self):
+        request = Ideogram46Request("owl poster", steps=2, magic_prompt=False, turbo_2step=True)
+        services = self.services(self.full_info())
+        with patch("h3_app.generation.image_jobs.write_snapshot") as snapshot:
+            updates = list(generate_ideogram46(request, services, SimpleNamespace(input_dir=None)))
+        self.assertIn("Ideogram 4.6 Dev complete", updates[-1].status)
+        services.models.ensure_model_keys.assert_called_once_with(
+            (
+                IDEOGRAM46_MODEL_CHOICES[DEFAULT_IDEOGRAM46_MODEL],
+                IDEOGRAM46_TEXT_ENCODER_CHOICES[DEFAULT_IDEOGRAM46_TEXT_ENCODER],
+                "flux3_vae",
+                "ideogram46_dmd2_2step_lora",
+            )
+        )
+        self.assertTrue(snapshot.call_args.args[1]["settings"]["turbo_2step"])
 
     def test_backend_without_native_ideogram46_is_refused(self):
         request = Ideogram46Request("a poster")
@@ -320,6 +368,9 @@ class Ideogram46QueueAndRegistrationTests(unittest.TestCase):
         for key in ("ideogram46_bf16", "ideogram46_int8", "ideogram46_magic_prompt_lora"):
             spec = MODEL_SPECS[key]
             self.assertEqual((spec.repo_id, spec.revision), (IDEOGRAM46_REPO, IDEOGRAM46_REVISION))
+        dmd2 = MODEL_SPECS["ideogram46_dmd2_2step_lora"]
+        self.assertEqual((dmd2.repo_id, dmd2.revision), (IDEOGRAM46_DMD2_REPO, IDEOGRAM46_DMD2_REVISION))
+        self.assertEqual(dmd2.expected_sha256, "da3ca8f565a96e2c4d94346a4f7185c41089b8da043174caef8583385201f721")
         self.assertIn("ideogram46", IMAGE_MODELS)
         self.assertEqual(reference_limit("ideogram46"), 10)
         self.assertEqual(reference_tag("ideogram46", 1, 2), "image 1")

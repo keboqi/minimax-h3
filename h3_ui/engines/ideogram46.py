@@ -36,6 +36,7 @@ class Ideogram46View:
     steps: gr.Slider
     magic_prompt: gr.Checkbox
     snapback: gr.Checkbox
+    turbo_2step: gr.Checkbox
     output: gr.Gallery
     run: gr.Button
     stop: gr.Button
@@ -63,6 +64,7 @@ class Ideogram46Handlers:
         steps,
         magic_prompt,
         snapback,
+        turbo_2step=False,
         progress=gr.Progress(track_tqdm=False),
     ):
         paths = reference_images or []
@@ -80,6 +82,7 @@ class Ideogram46Handlers:
             steps,
             bool(magic_prompt),
             bool(snapback),
+            bool(turbo_2step),
         )
         validate_ideogram46(request)
         request = replace(
@@ -135,6 +138,12 @@ def build_ideogram46_view(root):
                     info="Expands your prompt into a structured JSON caption locally using Qwen3-VL 8B + Magic Prompt LoRA. "
                          "Disable to send exact copy, hex codes, or raw JSON verbatim.",
                 )
+                turbo_2step = gr.Checkbox(
+                    value=False,
+                    label="Turbo 2-step (DMD2 LoRA)",
+                    info="Loads the 2-step DMD2 LoRA (134 MB, ComfyUI fused-QKV conversion of linoyts/Ideogram-4.6-dev-DMD2-2steps) "
+                         "for fast 2-step generation and editing. Automatically switches Steps between 2 and 12.",
+                )
                 snapback = gr.Checkbox(
                     value=True,
                     label="Snapback",
@@ -170,6 +179,13 @@ def build_ideogram46_view(root):
                 with gr.Accordion("Sampling", open=False):
                     steps = gr.Slider(1, 50, value=12, step=1, label="Steps")
                     seed = gr.Number(value=-1, precision=0, label="Seed (-1 random)")
+                turbo_2step.input(
+                    lambda enabled: 2 if enabled else 12,
+                    inputs=turbo_2step,
+                    outputs=steps,
+                    queue=False,
+                    api_name=False,
+                )
             with gr.Column(scale=2, min_width=320, elem_classes=["h3-preview-panel"]):
                 output = gr.Gallery(label="Generated image", columns=1, interactive=False)
                 output.h3_metadata_root = gr.Column()
@@ -186,6 +202,7 @@ def build_ideogram46_view(root):
         steps,
         magic_prompt,
         snapback,
+        turbo_2step,
         output,
         run,
         stop,
@@ -215,6 +232,7 @@ def bind_ideogram46(view, deps: EngineDeps) -> Ideogram46Handlers:
             view.steps,
             view.magic_prompt,
             view.snapback,
+            view.turbo_2step,
         ],
     )
     return handlers

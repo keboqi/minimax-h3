@@ -52,6 +52,8 @@ NEMOTRON_IMAGE_REPO = "PedroMarinhoDev/Nemotron-Labs-Image-ComfyUI"
 NEMOTRON_IMAGE_REVISION = "125b2ec3c90ea443664f42d0c9ce49965059e886"
 IDEOGRAM46_REPO = "ideogram-ai/Ideogram-4.6-dev-Comfy"
 IDEOGRAM46_REVISION = "d93b2476272e07ca999f8931ed950b7d8691c2ac"
+IDEOGRAM46_DMD2_REPO = "siraxe/FUSION_ideogram_4.6"
+IDEOGRAM46_DMD2_REVISION = "5d7278e833eb93a53bf3540aa25598399ad7cfa7"
 DRAMA3_COMFY_REPO = "PedroMarinhoDev/Drama-3-ComfyUI"
 DRAMA3_COMFY_REVISION = "28eee7f3ef71d7104de710ef956ecbaf793819f6"
 CODECOPSD_REF2VA_REPO = "HikariDawn/CodecOPSD-H3-Ref2VA"
@@ -482,6 +484,12 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         IDEOGRAM46_REPO, "loras", "loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
         "Ideogram 4.6 Dev Magic Prompt LoRA BF16",
         revision=IDEOGRAM46_REVISION,
+    ),
+    "ideogram46_dmd2_2step_lora": ModelSpec(
+        IDEOGRAM46_DMD2_REPO, "loras", "Ideogram46_dev_DMD2_2steps_comfy.safetensors",
+        "Ideogram 4.6 Dev 2-step DMD2 LoRA · ComfyUI fused-QKV conversion (linoyts)",
+        expected_sha256="da3ca8f565a96e2c4d94346a4f7185c41089b8da043174caef8583385201f721",
+        revision=IDEOGRAM46_DMD2_REVISION,
     ),
     "drama3_asr": ModelSpec(
         "PedroMarinhoDev/Qwen3-ASR-ComfyUI", "asr", "qwen3_asr_1.7b_bf16.safetensors",
@@ -1594,6 +1602,7 @@ DEFAULT_IDEOGRAM46_TEXT_ENCODER = IDEOGRAM46_TEXT_ENCODER_BF16 if is_b300() else
 IDEOGRAM46_MODEL_KEYS = (
     *IDEOGRAM46_MODEL_CHOICES.values(),
     "ideogram46_magic_prompt_lora",
+    "ideogram46_dmd2_2step_lora",
     *IDEOGRAM46_TEXT_ENCODER_CHOICES.values(),
     "flux3_vae",
 )

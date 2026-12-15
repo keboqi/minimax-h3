@@ -52,6 +52,7 @@ def validate_ideogram46(request):
             steps=request.steps,
             magic_prompt=request.magic_prompt,
             snapback=request.snapback,
+            turbo_2step=request.turbo_2step,
         )
     except ValueError as exc:
         raise H3Error(str(exc)) from exc
@@ -70,6 +71,7 @@ def _prepare(request, values, info, runtime):
         request.model_choice,
         request.text_encoder_choice,
         magic_prompt=request.magic_prompt,
+        turbo_2step=request.turbo_2step,
     )
     return PreparedImage(
         graph,
@@ -79,6 +81,7 @@ def _prepare(request, values, info, runtime):
             "text_encoder": MODEL_SPECS[keys[1]].local_name,
             "magic_prompt": bool(request.magic_prompt),
             "snapback": bool(request.snapback and request.reference_images),
+            "turbo_2step": bool(request.turbo_2step),
         },
     )
 

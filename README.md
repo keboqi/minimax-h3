@@ -526,8 +526,8 @@ VAE slicing ([Comfy-Org/ComfyUI#17508](https://github.com/Comfy-Org/ComfyUI/pull
 H3 latent upscaling, official H3 Image conditioning/PDD sampling, Pruna LoRA bypass support,
 and native Fibo 2.0 support ([Comfy-Org/ComfyUI#17240](https://github.com/Comfy-Org/ComfyUI/pull/17240),
 [Comfy-Org/ComfyUI#17285](https://github.com/Comfy-Org/ComfyUI/pull/17285)).
-It requires frontend package 1.61.13, Comfy Kitchen 0.2.43,
-aimdo 0.6.2, workflow templates 0.11.130 and embedded docs 0.5.19.
+It requires frontend package 1.61.21, Comfy Kitchen 0.2.44,
+aimdo 0.6.2, workflow templates 0.11.136 and embedded docs 0.5.20.
 Media offers native RelayVSR 2x and 4x enhancement for videos and images,
 ReCaVSR 2x/4x and Kandinsky 6.0 VSR 2x/2.25x/4x for videos, and Kandinsky
 ImageSR 2.0 (1x/2x/4x with Creativity 0–8) for images, with matching models
