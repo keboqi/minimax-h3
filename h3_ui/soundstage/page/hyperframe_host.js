@@ -51,29 +51,54 @@ export function createHyperframeLayers() {
   return {hyperframe, videoWrap};
 }
 
+function ensureIframeVideoReady(iframe, localTime) {
+  try {
+    const doc = iframe?.contentDocument;
+    const stage = doc?.getElementById("stage") || doc?.querySelector("[data-composition-id]");
+    if (!stage || stage.dataset.hasVideo !== "true") return Promise.resolve();
+    const wrap = stage.querySelector(".hf-video-wrap");
+    const video = wrap?.querySelector("video.hf-video");
+    if (!wrap || !video || !video.getAttribute("src")) return Promise.resolve();
+    const start = Number(wrap.dataset.start) || 0;
+    const totalDur = Math.max(0.2, Number(stage.dataset.duration) || 4);
+    const dur = Math.max(0.1, Number(wrap.dataset.duration) || totalDur);
+    const trim = Math.max(0, Number(wrap.dataset.trim) || 0);
+    const inWindow = localTime >= start - 0.001 && localTime <= start + dur + 0.001;
+    if (!inWindow) return Promise.resolve();
+    const target = Math.max(0, localTime - start + trim);
+    if (video.readyState === 0 && video.networkState === 0) {
+      try { video.load(); } catch { /* ignore */ }
+    }
+    return seekVideoElement(video, target, {playing: false, exact: true});
+  } catch {
+    return Promise.resolve();
+  }
+}
+
 function seekIframeTimeline(iframe, localTime, {playing = false, exact = false} = {}) {
+  let promise = Promise.resolve();
   try {
     const win = iframe.contentWindow;
-    if (!win) return Promise.resolve();
+    if (!win) return promise;
     const timelines = win.__timelines;
     if (timelines && typeof timelines === "object") {
       const first = Object.values(timelines)[0];
       if (first && typeof first.seek === "function") {
         const res = first.seek(localTime, {playing, exact});
-        return res && typeof res.then === "function" ? res : Promise.resolve();
+        if (res && typeof res.then === "function") promise = res;
       }
-    }
-    if (typeof win.renderHyperframe === "function") {
+    } else if (typeof win.renderHyperframe === "function") {
       const res = win.renderHyperframe(localTime, {playing, exact});
-      return res && typeof res.then === "function" ? res : Promise.resolve();
+      if (res && typeof res.then === "function") promise = res;
+    } else {
+      win.postMessage({type: "hf:seek", time: localTime, playing, exact}, "*");
     }
-    win.postMessage({type: "hf:seek", time: localTime, playing, exact}, "*");
   } catch {
     try {
       iframe.contentWindow?.postMessage({type: "hf:seek", time: localTime, playing, exact}, "*");
     } catch { /* iframe not ready yet */ }
   }
-  return Promise.resolve();
+  return exact ? promise.then(() => ensureIframeVideoReady(iframe, localTime)) : promise;
 }
 
 function pauseIframe(iframe) {
@@ -134,10 +159,14 @@ function seekVideoElement(videoEl, targetTime, {playing = false, exact = false} 
     const waitMeta = videoEl.readyState >= 2
       ? Promise.resolve()
       : new Promise((resolve) => {
-          const done = () => resolve();
-          videoEl.addEventListener("loadeddata", done, {once: true});
-          videoEl.addEventListener("canplay", done, {once: true});
-          setTimeout(done, 2500);
+          let done = false;
+          const finish = () => { if (!done) { done = true; resolve(); } };
+          videoEl.addEventListener("loadeddata", finish, {once: true});
+          videoEl.addEventListener("canplay", finish, {once: true});
+          setTimeout(finish, 4000);
+          if (videoEl.networkState === 0 && videoEl.getAttribute?.("src")) {
+            try { videoEl.load(); } catch { /* ignore */ }
+          }
         });
     return waitMeta.then(() => {
       const safeTarget = wrapTarget(raw);

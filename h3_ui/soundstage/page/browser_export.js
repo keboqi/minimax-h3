@@ -113,27 +113,75 @@ function createDialogueExportRenderer({video, tracks, puppets, width, height, fp
     return rec;
   }
 
-  // Font and output size are fixed for the job. Side portraits can change the available width.
-  const wrapped = new WeakMap();
-  function wrapLines(ctx, line, maxW) {
-    const cached = wrapped.get(line);
+  // Word-boundary wrapping that preserves per-word timing for karaoke highlighting and
+  // still breaks CJK or oversized tokens cleanly without splitting English words mid-word.
+  const wrappedTokens = new WeakMap();
+  function lineWordTokens(line) {
+    if (line.words && Array.isArray(line.words.items) && line.words.items.length) {
+      const out = [];
+      if (line.words.lead) out.push({text: line.words.lead, start: null, end: null});
+      for (const item of line.words.items) {
+        out.push({text: item.text ?? "", start: Number(item.start), end: Number(item.end)});
+      }
+      return out;
+    }
+    return [{text: line.text || "", start: null, end: null}];
+  }
+  function splitWrappablePieces(token) {
+    const text = token.text || "";
+    if (!text) return [];
+    // Split into whitespace runs, non-CJK word chunks, and individual CJK characters.
+    const parts = text.match(/\s+|[\u3000-\u9fff\uf900-\ufaff\uac00-\ud7af]|[^\s\u3000-\u9fff\uf900-\ufaff\uac00-\ud7af]+/g) || [text];
+    return parts.map((part) => ({text: part, start: token.start, end: token.end, isSpace: /^\s+$/.test(part)}));
+  }
+  function wrapTimedLines(ctx, line, maxW) {
+    const cached = wrappedTokens.get(line);
     if (cached?.maxW === maxW) return cached.rows;
-    const text = line.text || "";
-    const out = [];
-    let cur = "";
-    for (const ch of text) {
-      const next = cur + ch;
-      if (ctx.measureText(next).width > maxW && cur) {
-        out.push(cur);
-        if (out.length === 3) break;
-        cur = ch === " " ? "" : ch;
+    const pieces = lineWordTokens(line).flatMap(splitWrappablePieces);
+    const rows = [];
+    let cur = [];
+    let curW = 0;
+    const pushRow = () => {
+      while (cur.length && cur[cur.length - 1].isSpace) cur.pop();
+      if (cur.length) rows.push(cur);
+      cur = [];
+      curW = 0;
+    };
+    for (const piece of pieces) {
+      if (rows.length >= 3) break;
+      if (!cur.length && piece.isSpace) continue;
+      const pw = ctx.measureText(piece.text).width;
+      if (cur.length && curW + pw > maxW) {
+        pushRow();
+        if (rows.length >= 3) break;
+        if (piece.isSpace) continue;
+      }
+      if (!cur.length && pw > maxW && piece.text.length > 1) {
+        // Only break inside a single token if it alone exceeds the entire line width.
+        let chunk = "";
+        for (const ch of piece.text) {
+          const next = chunk + ch;
+          if (ctx.measureText(next).width > maxW && chunk) {
+            cur.push({text: chunk, start: piece.start, end: piece.end, isSpace: false});
+            pushRow();
+            if (rows.length >= 3) break;
+            chunk = ch;
+          } else {
+            chunk = next;
+          }
+        }
+        if (chunk && rows.length < 3) {
+          cur.push({text: chunk, start: piece.start, end: piece.end, isSpace: false});
+          curW = ctx.measureText(chunk).width;
+        }
       } else {
-        cur = next;
+        cur.push(piece);
+        curW += pw;
       }
     }
-    if (cur && out.length < 3) out.push(cur);
-    wrapped.set(line, {maxW, rows: out});
-    return out;
+    if (cur.length && rows.length < 3) pushRow();
+    wrappedTokens.set(line, {maxW, rows});
+    return rows;
   }
 
   function drawCharSlot(ctx, entry, time, activeLines) {
@@ -285,12 +333,27 @@ function createDialogueExportRenderer({video, tracks, puppets, width, height, fp
         ctx.fillText(speakerLabel, textX, cursorY, textMaxW);
         cursorY += fontPx * 1.32;
         ctx.font = `500 ${fontPx}px system-ui, sans-serif`;
-        ctx.fillStyle = "#ffffff";
+        const defaultTextColor = style === "rpg" ? "#f8f1e5" : style === "cinema" ? "#f3f4f6" : "#ffffff";
         const bodyX = style === "cinema" ? textX + fontPx * 1.3 : textX;
         const bodyW = Math.max(60, textMaxW - (bodyX - textX));
-        for (const row of wrapLines(ctx, line, bodyW)) {
-          ctx.fillText(row, bodyX, cursorY, bodyW);
-          cursorY += fontPx * 1.38;
+        const rowH = fontPx * 1.38;
+        for (const row of wrapTimedLines(ctx, line, bodyW)) {
+          let x = bodyX;
+          for (const piece of row) {
+            const pw = ctx.measureText(piece.text).width;
+            const spoken = Number.isFinite(piece.start) && piece.start <= time;
+            const current = spoken && Number.isFinite(piece.end) && time < piece.end + 0.08;
+            if (current && !piece.isSpace) {
+              ctx.fillStyle = "rgba(142, 230, 207, 0.26)";
+              ctx.beginPath();
+              ctx.roundRect(x - 2, cursorY - fontPx * 0.06, pw + 4, fontPx * 1.18, 3);
+              ctx.fill();
+            }
+            ctx.fillStyle = spoken ? "#8ee6cf" : defaultTextColor;
+            ctx.fillText(piece.text, x, cursorY);
+            x += pw;
+          }
+          cursorY += rowH;
         }
       }
       ctx.restore();
@@ -413,11 +476,26 @@ function createDynamicCompositor(width, height) {
   const serializer = new XMLSerializer();
   const scratchImg = new Image();
 
+  // Inside a standalone SVG <foreignObject> image, CSS vw/vh resolve to 0 because there is no browser viewport.
+  // Convert vw/vh units to exact px for the export resolution so typography & layout match fullscreen 1:1.
+  const resolveViewportUnits = (cssText) => String(cssText || "")
+    .replace(/(-?\d+(?:\.\d+)?)vw\b/gi, (_, n) => `${((Number(n) / 100) * width).toFixed(2)}px`)
+    .replace(/(-?\d+(?:\.\d+)?)vh\b/gi, (_, n) => `${((Number(n) / 100) * height).toFixed(2)}px`);
+
   async function drawHyperframeDom(iframe, {transparentStage = false} = {}) {
     const doc = iframe?.contentDocument;
     if (!doc?.documentElement) return;
     const clone = doc.documentElement.cloneNode(true);
     for (const s of clone.querySelectorAll("script")) s.remove();
+    for (const styleEl of clone.querySelectorAll("style")) {
+      styleEl.textContent = resolveViewportUnits(styleEl.textContent);
+    }
+    for (const styled of clone.querySelectorAll("[style]")) {
+      const val = styled.getAttribute("style");
+      if (val && /\d(?:vw|vh)\b/i.test(val)) {
+        styled.setAttribute("style", resolveViewportUnits(val));
+      }
+    }
     const override = doc.createElement("style");
     override.textContent = [
       `html, body { width: ${width}px !important; height: ${height}px !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; background: transparent !important; }`,
@@ -518,18 +596,25 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     // A lone subtitle without hosts looks identical during its post-speech hold.
     const dialogueKey = scene && !scene.cast.length && scene.activeLines.length <= 1
       ? scene.primaryLine?.line : scene;
-    const changed = useGameDialogue ? animated || dialogueKey !== lastScene : visible !== lastLine || time >= nextWordChange;
+    const changed = useGameDialogue
+      ? animated || dialogueKey !== lastScene || time >= nextWordChange
+      : visible !== lastLine || time >= nextWordChange;
     lastScene = dialogueKey;
     // A WebGPU swap texture expires on presentation. Retain a VideoFrame for
     // holds so yielding to the encoder cannot turn repeated frames black.
     if (held && !changed && cachedFrame) return new VideoFrame(cachedFrame, timing);
     cachedFrame?.close();
     cachedFrame = null;
-    if (!useGameDialogue && changed) {
+    if (changed) {
       nextWordChange = Infinity;
-      for (const word of visible?.words?.items || []) {
-        if (word.start > time) nextWordChange = Math.min(nextWordChange, word.start);
-        if (word.end + 0.08 > time) nextWordChange = Math.min(nextWordChange, word.end + 0.08);
+      const wordLines = useGameDialogue
+        ? (scene?.activeLines?.length ? scene.activeLines.map(e => e.line) : (scene?.primaryLine ? [scene.primaryLine.line] : []))
+        : (visible ? [visible] : []);
+      for (const wl of wordLines) {
+        for (const word of wl?.words?.items || []) {
+          if (word.start > time) nextWordChange = Math.min(nextWordChange, word.start);
+          if (word.end + 0.08 > time) nextWordChange = Math.min(nextWordChange, word.end + 0.08);
+        }
       }
     }
 
@@ -550,15 +635,20 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
       dynamicPass = await createCaptionPass(gpu, width, height);
       dynamicComp = createDynamicCompositor(width, height);
     }
-    signal.throwIfAborted();
-    let backend;
-    paintStage(layers, frame, enabled, value => { backend = value; }, enabled ? interaction : null);
+    if (!stills) stills = await createStillPass(gpu, width, height);
+    // Prepare async HyperFrame & <video> layers BEFORE painting WebGPU so no await
+    // occurs between paintStage() and VideoFrame creation (swap-chain textures expire on yield!).
+    let dynCanvas = null;
     if (dynamic) {
       await abortable(syncStageHyperframe(layers, frame, {playing: false, exact: true, settle: false}), signal);
+      dynCanvas = await abortable(dynamicComp.render(layers, shot), signal);
     }
+    signal.throwIfAborted();
+    let backend;
+    const stageInter = enabled ? {...(interaction || {}), skipHyperframeSync: true} : {skipHyperframeSync: true};
+    paintStage(layers, frame, enabled, value => { backend = value; }, stageInter);
     let surface;
     if (shot.mode === "motion" || backend === null) {
-      stills ??= await createStillPass(gpu, width, height);
       surface = stills.draw(shot.mode === "motion" ? {back: null, front: null} : layers, shot.mode === "motion" ? false : fading);
     } else if (backend === "WebGPU") {
       surface = host.querySelector(".still-effects-gpu");
@@ -566,8 +656,7 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     if (!surface || surface.width !== width || surface.height !== height) {
       throw new Error("WebGPU export surface unavailable.");
     }
-    if (dynamic) {
-      const dynCanvas = await abortable(dynamicComp.render(layers, shot), signal);
+    if (dynCanvas) {
       dynamicPass.composite(surface, dynCanvas);
     }
     if (useGameDialogue) {

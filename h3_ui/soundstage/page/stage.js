@@ -81,7 +81,7 @@ export function showStageStills({back, front}, {shot, background, fading}) {
 }
 
 export function paintStage({back, front, overlay, hyperframe, videoWrap, exportSize}, {shot, background, fading, time}, enabled, showBackend, interaction = null) {
-  if (hyperframe || videoWrap) {
+  if ((hyperframe || videoWrap) && !interaction?.skipHyperframeSync) {
     syncStageHyperframe(
       {back, front, overlay, hyperframe, videoWrap},
       {shot, background, fading, time},

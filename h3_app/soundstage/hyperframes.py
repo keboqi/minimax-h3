@@ -697,16 +697,31 @@ _COMMON_RUNTIME_SCRIPT = """
       const exact = Boolean(opts && opts.exact);
       if (exact) {
         if (!video.paused) video.pause();
-        if (Math.abs((video.currentTime || 0) - target) > 0.012 && video.readyState >= 1) {
+        const waitReady = video.readyState >= 2
+          ? Promise.resolve()
+          : new Promise((resolve) => {
+              let done = false;
+              const finish = () => { if (!done) { done = true; resolve(); } };
+              video.addEventListener("loadeddata", finish, {once: true});
+              video.addEventListener("canplay", finish, {once: true});
+              setTimeout(finish, 3000);
+              if (video.networkState === 0) { try { video.load(); } catch {} }
+            });
+        return waitReady.then(() => {
+          let tSeek = Math.max(0, localTime - start + trim);
+          const d = Number.isFinite(video.duration) && video.duration > 0.2 ? video.duration : 0;
+          if (d > 0 && tSeek > d - 0.05) {
+            tSeek = video.loop ? (tSeek % Math.max(0.2, d - 0.05)) : Math.max(0, d - 0.05);
+          }
+          if (Math.abs((video.currentTime || 0) - tSeek) <= 0.012) return;
           return new Promise((resolve) => {
             let done = false;
             const finish = () => { if (!done) { done = true; resolve(); } };
             video.addEventListener("seeked", finish, {once: true});
-            setTimeout(finish, 350);
-            try { video.currentTime = target; } catch { finish(); }
+            setTimeout(finish, 450);
+            try { video.currentTime = tSeek; } catch { finish(); }
           });
-        }
-        return Promise.resolve();
+        });
       }
       if (opts && opts.playing) {
         if (Math.abs((video.currentTime || 0) - target) > 0.25 && video.readyState >= 1) {
