@@ -102,9 +102,9 @@ DEFAULT_PLANNED_VIDEO_POLICY = "placeholders"
 
 VIDEO_LAYOUT_PRESETS: dict[str, dict[str, Any]] = {
     "full": {"id": "full", "label": "Full frame", "x": 0.0, "y": 0.0, "w": 100.0, "h": 100.0, "radius": 0, "fit": "cover"},
-    "split": {"id": "split", "label": "Split right", "x": 50.0, "y": 6.0, "w": 46.0, "h": 68.0, "radius": 14, "fit": "cover"},
-    "pip": {"id": "pip", "label": "Corner PiP", "x": 66.0, "y": 42.0, "w": 30.0, "h": 32.0, "radius": 14, "fit": "cover"},
-    "inset": {"id": "inset", "label": "Upper inset", "x": 54.0, "y": 8.0, "w": 40.0, "h": 42.0, "radius": 14, "fit": "cover"},
+    "split": {"id": "split", "label": "Split right", "x": 50.0, "y": 10.0, "w": 46.0, "h": 58.0, "radius": 14, "fit": "cover"},
+    "pip": {"id": "pip", "label": "Corner PiP", "x": 66.0, "y": 36.0, "w": 30.0, "h": 32.0, "radius": 14, "fit": "cover"},
+    "inset": {"id": "inset", "label": "Upper inset", "x": 54.0, "y": 10.0, "w": 40.0, "h": 36.0, "radius": 14, "fit": "cover"},
 }
 
 HYPERFRAME_TEMPLATES: dict[str, dict[str, Any]] = {
@@ -841,7 +841,7 @@ def _render_split_chart_video(comp_id: str, duration: float, params: dict[str, A
     background-size: 48px 48px;
   }}
   .panel {{
-    position: absolute; left: 4.5%; top: 6%; bottom: 26%; width: 42%;
+    position: absolute; left: 4.5%; top: 10%; bottom: 32%; width: 42%;
     display: flex; flex-direction: column; justify-content: space-between;
     gap: clamp(6px, 1.4vh, 14px);
     padding: clamp(12px, 2.8%, 28px) clamp(12px, 2.6%, 26px); border-radius: 20px;
@@ -948,14 +948,14 @@ def _render_full_video_title(comp_id: str, duration: float, params: dict[str, An
     background: linear-gradient(180deg, rgba(8,10,16,0.22) 0%, rgba(8,10,16,0.38) 55%, rgba(8,10,16,0.86) 100%);
   }}
   .card {{
-    position: absolute; left: 6%; right: 6%; bottom: 11%; z-index: 5;
+    position: absolute; left: 6%; right: 6%; bottom: 32%; z-index: 5;
     display: flex; flex-direction: column; gap: 12px;
   }}
   .rule {{ height: 3px; width: 0px; background: var(--hf-accent); border-radius: 99px; }}
   .title {{ font-size: clamp(28px, 4.8vw, 68px); font-weight: 800; line-height: 1.04; letter-spacing: -0.025em; max-width: 86%; text-shadow: 0 8px 32px rgba(0,0,0,0.45); }}
   .sub {{ font-size: clamp(14px, 1.6vw, 23px); color: rgba(241,245,249,0.84); max-width: 72%; }}
   .pill {{
-    position: absolute; top: 7%; left: 6%; z-index: 5;
+    position: absolute; top: 10%; left: 6%; z-index: 5;
     font-size: clamp(11px, 1.05vw, 14px); font-weight: 700; letter-spacing: 0.14em;
     padding: 6px 14px; border-radius: 999px;
     background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(255,255,255,0.18);
@@ -1016,7 +1016,7 @@ def _render_route_map(comp_id: str, duration: float, params: dict[str, Any], vid
   }}
   .map-svg {{ position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; }}
   .hud {{
-    position: absolute; left: 5%; top: 6%; z-index: 3;
+    position: absolute; left: 5%; top: 10%; z-index: 3;
     display: flex; flex-direction: column; gap: 6px;
     padding: 14px 18px; border-radius: 14px;
     background: rgba(11, 20, 23, 0.78); border: 1px solid rgba(255,255,255,0.12);
@@ -1034,11 +1034,11 @@ def _render_route_map(comp_id: str, duration: float, params: dict[str, Any], vid
         </pattern>
       </defs>
       <rect width="1280" height="720" fill="url(#topo)"/>
-      <path d="M 160 540 C 320 480, 410 290, 620 340 S 920 260, 1080 180" fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="6" stroke-dasharray="10 10"/>
-      <path id="route-line" d="M 160 540 C 320 480, 410 290, 620 340 S 920 260, 1080 180" fill="none" stroke="{accent}" stroke-width="7" stroke-linecap="round" stroke-dasharray="1200" stroke-dashoffset="1200"/>
-      <g id="wp-0" opacity="0"><circle cx="160" cy="540" r="11" fill="{accent}"/><circle cx="160" cy="540" r="22" fill="none" stroke="{accent}" stroke-opacity="0.45" stroke-width="2"/><text x="160" y="586" text-anchor="middle" fill="#f8fafc" font-size="22" font-weight="700">{p_a}</text></g>
-      <g id="wp-1" opacity="0"><circle cx="620" cy="340" r="11" fill="{accent}"/><circle cx="620" cy="340" r="22" fill="none" stroke="{accent}" stroke-opacity="0.45" stroke-width="2"/><text x="620" y="302" text-anchor="middle" fill="#f8fafc" font-size="22" font-weight="700">{p_b}</text></g>
-      <g id="wp-2" opacity="0"><circle cx="1080" cy="180" r="13" fill="#fff" stroke="{accent}" stroke-width="5"/><text x="1080" y="144" text-anchor="middle" fill="#f8fafc" font-size="22" font-weight="700">{p_c}</text></g>
+      <path d="M 160 445 C 320 400, 410 250, 620 290 S 920 220, 1080 165" fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="6" stroke-dasharray="10 10"/>
+      <path id="route-line" d="M 160 445 C 320 400, 410 250, 620 290 S 920 220, 1080 165" fill="none" stroke="{accent}" stroke-width="7" stroke-linecap="round" stroke-dasharray="1200" stroke-dashoffset="1200"/>
+      <g id="wp-0" opacity="0"><circle cx="160" cy="445" r="11" fill="{accent}"/><circle cx="160" cy="445" r="22" fill="none" stroke="{accent}" stroke-opacity="0.45" stroke-width="2"/><text x="160" y="484" text-anchor="middle" fill="#f8fafc" font-size="22" font-weight="700">{p_a}</text></g>
+      <g id="wp-1" opacity="0"><circle cx="620" cy="290" r="11" fill="{accent}"/><circle cx="620" cy="290" r="22" fill="none" stroke="{accent}" stroke-opacity="0.45" stroke-width="2"/><text x="620" y="254" text-anchor="middle" fill="#f8fafc" font-size="22" font-weight="700">{p_b}</text></g>
+      <g id="wp-2" opacity="0"><circle cx="1080" cy="165" r="13" fill="#fff" stroke="{accent}" stroke-width="5"/><text x="1080" y="128" text-anchor="middle" fill="#f8fafc" font-size="22" font-weight="700">{p_c}</text></g>
     </svg>
     <div class="hud" id="hud">
       <span class="hf-eyebrow">{eyebrow}</span>
@@ -1074,7 +1074,7 @@ def _render_callout_lower_third(comp_id: str, duration: float, params: dict[str,
     title = _esc(params.get("title") or "Subject highlight")
     subtitle = _esc(params.get("subtitle") or "")
     pin_x = _clamp(params.get("pin_x"), 10.0, 90.0, 62.0)
-    pin_y = _clamp(params.get("pin_y"), 12.0, 82.0, 38.0)
+    pin_y = _clamp(params.get("pin_y"), 10.0, 64.0, 34.0)
     video_html, _ = _video_slot_markup(video, video_url=video_url, duration=duration)
     return f"""<!doctype html>
 <html lang="en">
@@ -1099,7 +1099,7 @@ def _render_callout_lower_third(comp_id: str, duration: float, params: dict[str,
     font-size: clamp(12px, 1.2vw, 16px); font-weight: 700; white-space: nowrap;
   }}
   .lower-third {{
-    position: absolute; left: 5%; bottom: 9%; z-index: 5;
+    position: absolute; left: 5%; bottom: 32%; z-index: 5;
     display: flex; align-items: stretch; gap: 14px;
     padding: 14px 20px; border-radius: 14px;
     background: rgba(10, 14, 22, 0.82);
@@ -1169,7 +1169,7 @@ def _render_kinetic_quote(comp_id: str, duration: float, params: dict[str, Any],
                 linear-gradient(160deg, {bg} 0%, #09080f 100%);
   }}
   .wrap {{
-    position: absolute; inset: 10% 8%; z-index: 2;
+    position: absolute; top: 10%; left: 8%; right: 8%; bottom: 32%; z-index: 2;
     display: flex; flex-direction: column; justify-content: center; gap: 22px;
     max-width: 56%;
   }}
@@ -1244,11 +1244,11 @@ def _render_timeline_strip(comp_id: str, duration: float, params: dict[str, Any]
     --hf-accent: {accent};
     background: radial-gradient(circle at 80% 20%, rgba(96,165,250,0.16), transparent 52%), {bg};
   }}
-  .top {{ position: absolute; left: 6%; top: 8%; max-width: 45%; z-index: 2; display: flex; flex-direction: column; gap: 8px; }}
+  .top {{ position: absolute; left: 6%; top: 10%; max-width: 45%; z-index: 2; display: flex; flex-direction: column; gap: 8px; }}
   #stage[data-has-video="false"][data-authoring="false"] .top {{ max-width: 86%; }}
   .top h1 {{ font-size: clamp(20px, 2.9vw, 42px); font-weight: 800; line-height: 1.08; }}
   .strip {{
-    position: absolute; left: 6%; right: 6%; bottom: 9%; z-index: 2;
+    position: absolute; left: 6%; right: 6%; bottom: 32%; z-index: 2;
     padding-top: 26px;
   }}
   .rail {{ position: absolute; left: 0; right: 0; top: 34px; height: 4px; background: rgba(255,255,255,0.14); border-radius: 99px; overflow: hidden; }}
@@ -1490,6 +1490,7 @@ def hyperframe_ai_prompt(
         "- ZERO external network URLs, CDNs, fonts, fetch(), or XMLHttpRequest. Use pure HTML, CSS, SVG, and vanilla JS.",
         "- Drive ALL motion purely as a deterministic function of `time` (seconds) via `window.__timelines[id] = { seek(t), pause(), duration() }` and `window.renderHyperframe = (t) => ...`.",
         "- Do NOT use Math.random(), Date.now(), or setInterval.",
+        "- SUBTITLE SAFE ZONE: Keep all foreground graphics, titles, callout cards, lower-thirds, timelines, diagrams, and non-full-bleed video slots within the middle safe band (top >= 10%, bottom >= 32%, i.e. y = 10%..68%) so they stay clear of Cinematic top letterbox bars as well as RPG Box / Cinematic / Classic subtitles and character avatars at the bottom of the frame.",
         f"- Shot beat / narration context: {beat or '(none)'}",
         f"- Creative direction: {brief or beat or 'Clean animated storytelling card'}",
         f"- {video_note}",
