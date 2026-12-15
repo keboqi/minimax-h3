@@ -88,6 +88,158 @@ class S2ProServingTests(unittest.TestCase):
             colocated = s2pro_serving.S2ProSettings.from_environment(rt, colocated=True)
             self.assertTrue(colocated.use_cpu_preprocessing(141 * 1024))
             self.assertLessEqual(colocated.mem_fraction(141 * 1024), 0.20)
+            self.assertIn("--tts_engine.engine.cuda_graph_max_bs", s2pro_serving.S2ProServer(colocated).command(total_mib=141 * 1024))
+
+            # A100 40G caps graph capture & injects SM80/Ampere compatibility shim via PYTHONPATH.
+            srv_40 = s2pro_serving.S2ProServer(standalone)
+            cmd_40 = srv_40.command(total_mib=40 * 1024)
+            self.assertIn("--tts_engine.engine.max_running_requests", cmd_40)
+            self.assertIn("--tts_engine.engine.cuda_graph_max_bs", cmd_40)
+            env_40 = srv_40.server_env()
+            self.assertEqual(env_40["H3_S2PRO_SM_COMPAT"], "1")
+            self.assertIn(str(s2pro_serving.S2PRO_COMPAT_DIR), env_40["PYTHONPATH"].split(os.pathsep))
+
+    def test_s2pro_sm80_compat_sitecustomize_in_subprocess(self):
+        """Verify s2pro_compat/sitecustomize.py auto-patches S2-Pro modules for A100 (SM80)."""
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pkg = Path(tmp) / "fake_site"
+            base = fake_pkg / "sglang_omni" / "models" / "fishaudio_s2_pro"
+            t2s = base / "fish_speech" / "models" / "text2semantic"
+            t2s.mkdir(parents=True, exist_ok=True)
+            for pkg_dir in (
+                fake_pkg / "sglang_omni",
+                fake_pkg / "sglang_omni" / "models",
+                base,
+                base / "fish_speech",
+                base / "fish_speech" / "models",
+                t2s,
+            ):
+                (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+
+            (base / "engine_builder.py").write_text(
+                "\n".join([
+                    "_VALIDATED_AUTO_ATTENTION_BACKENDS = {89: 'flashinfer', 90: 'fa3', 100: 'flashinfer', 120: 'flashinfer'}",
+                    "_SM = 80",
+                    "_FI = True",
+                    "def get_visible_gpu_sm_version(gpu_id): return _SM",
+                    "def is_flashinfer_available(): return _FI",
+                    "def resolve_fast_ar_attention_backend(*, gpu_id: int) -> str:",
+                    "    sm = get_visible_gpu_sm_version(gpu_id)",
+                    "    backend = _VALIDATED_AUTO_ATTENTION_BACKENDS.get(sm)",
+                    "    if backend is None:",
+                    "        raise RuntimeError(f'FishAudio S2-Pro Fast-AR does not support SM{sm}')",
+                    "    if backend == 'flashinfer' and not is_flashinfer_available():",
+                    "        raise RuntimeError('FlashInfer unavailable')",
+                    "    return backend",
+                ]),
+                encoding="utf-8",
+            )
+            (t2s / "audio_decoder.py").write_text(
+                "\n".join([
+                    "from functools import cache",
+                    "from types import SimpleNamespace",
+                    "_CAP = (8, 0)",
+                    "class _FakeTensor:",
+                    "    def __init__(self, shape, data=None, index=0):",
+                    "        self.shape = tuple(shape)",
+                    "        self.data = {} if data is None else data",
+                    "        self.device = SimpleNamespace(type='cuda', index=index)",
+                    "    def __getitem__(self, item):",
+                    "        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], slice):",
+                    "            sl = item[1]",
+                    "            start = 0 if sl.start is None else sl.start",
+                    "            stop = self.shape[1] if sl.stop is None else sl.stop",
+                    "            return _FakeTensor((self.shape[0], stop - start, self.shape[2], self.shape[3]), (self.data, start, stop), self.device.index)",
+                    "        return self",
+                    "    def copy_(self, other):",
+                    "        target_dict, start, stop = self.data",
+                    "        for p in range(start, stop):",
+                    "            target_dict[p] = other.data",
+                    "        return self",
+                    "    def transpose(self, a, b):",
+                    "        s = list(self.shape); s[a], s[b] = s[b], s[a]",
+                    "        return _FakeTensor(tuple(s), self.data, self.device.index)",
+                    "class _FakeF:",
+                    "    calls = []",
+                    "    @classmethod",
+                    "    def scaled_dot_product_attention(cls, q, k, v, attn_mask=None, is_causal=False, enable_gqa=False):",
+                    "        cls.calls.append((q.shape, k.shape, v.shape, attn_mask, is_causal, enable_gqa, dict(k.data[0])))",
+                    "        return _FakeTensor(q.shape, {'q': q.data, 'k_len': k.shape[2]}, q.device.index)",
+                    "F = _FakeF",
+                    "class _FakeCuda:",
+                    "    @staticmethod",
+                    "    def get_device_capability(idx): return _CAP",
+                    "class _TorchProxy:",
+                    "    cuda = _FakeCuda()",
+                    "torch = _TorchProxy()",
+                    "@cache",
+                    "def fast_ar_uses_fa3(device_index: int) -> bool:",
+                    "    major, minor = torch.cuda.get_device_capability(device_index)",
+                    "    sm = major * 10 + minor",
+                    "    if sm == 90: return True",
+                    "    if sm in (89, 100, 120): return False",
+                    "    raise RuntimeError(f'unsupported SM{sm}')",
+                    "def cuda_kvcache_attention(*, q, k_cache, v_cache, k, v, cache_seqlens, causal, num_splits, cache_position):",
+                    "    raise AssertionError('should use SDPA on SM80 instead of upstream FlashInfer/FA3')",
+                ]),
+                encoding="utf-8",
+            )
+
+            script = "\n".join([
+                "import sglang_omni.models.fishaudio_s2_pro.engine_builder as eb",
+                "import sglang_omni.models.fishaudio_s2_pro.fish_speech.models.text2semantic.audio_decoder as ad",
+                "# 1. SM80 resolves flashinfer when available, triton fallback when unavailable",
+                "eb._SM = 80; eb._FI = True",
+                "assert eb.resolve_fast_ar_attention_backend(gpu_id=0) == 'flashinfer'",
+                "eb._FI = False",
+                "assert eb.resolve_fast_ar_attention_backend(gpu_id=0) == 'triton'",
+                "# SM90 still resolves fa3; unsupported SM75 still raises",
+                "eb._SM = 90; eb._FI = True",
+                "assert eb.resolve_fast_ar_attention_backend(gpu_id=0) == 'fa3'",
+                "eb._SM = 75",
+                "try:",
+                "    eb.resolve_fast_ar_attention_backend(gpu_id=0)",
+                "    raise AssertionError('SM75 should fail')",
+                "except RuntimeError:",
+                "    pass",
+                "# 2. audio_decoder fast_ar_uses_fa3 allows SM80 without raising",
+                "assert ad.fast_ar_uses_fa3(0) is False",
+                "# 3. SDPA Fast-AR attention updates KV cache and invokes batched GQA SDPA with is_causal=False",
+                "bsz, n_q, n_kv, d = 2, 8, 2, 16",
+                "k_cache = ad._FakeTensor((bsz, 10, n_kv, d))",
+                "v_cache = ad._FakeTensor((bsz, 10, n_kv, d))",
+                "for pos in range(3):",
+                "    q = ad._FakeTensor((bsz, 1, n_q, d), data=f'q{pos}')",
+                "    k = ad._FakeTensor((bsz, 1, n_kv, d), data=f'k{pos}')",
+                "    v = ad._FakeTensor((bsz, 1, n_kv, d), data=f'v{pos}')",
+                "    out = ad.cuda_kvcache_attention(",
+                "        q=q, k_cache=k_cache, v_cache=v_cache, k=k, v=v,",
+                "        cache_seqlens=None, causal=True, num_splits=0, cache_position=pos,",
+                "    )",
+                "    assert out.shape == (bsz, 1, n_q, d)",
+                "    q_s, k_s, v_s, mask, is_c, gqa, seen = ad.F.calls[-1]",
+                "    assert q_s == (bsz, n_q, 1, d)",
+                "    assert k_s == (bsz, n_kv, pos + 1, d) and v_s == (bsz, n_kv, pos + 1, d)",
+                "    assert mask is None and is_c is False and gqa is True",
+                "    assert seen[pos] == f'k{pos}'",
+                "print('SM80_COMPAT_OK')",
+            ])
+            env = dict(os.environ)
+            env["H3_S2PRO_SM_COMPAT"] = "1"
+            env["PYTHONNOUSERSITE"] = "1"
+            env["PYTHONPATH"] = os.pathsep.join([str(s2pro_serving.S2PRO_COMPAT_DIR), str(fake_pkg)])
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("SM80_COMPAT_OK", proc.stdout)
 
     def test_payload_and_engine_registration(self):
         self.assertEqual(normalize_speech_engine("s2_pro"), ENGINE_S2_PRO)

@@ -51,6 +51,9 @@ S2PRO_DEFAULT_TEMPERATURE = 0.8
 S2PRO_DEFAULT_TOP_P = 0.8
 S2PRO_DEFAULT_TOP_K = 30
 S2PRO_DEFAULT_REPETITION_PENALTY = 1.1
+# Injected via PYTHONPATH into the isolated sglang-omni venv so S2-Pro runs on
+# Ampere (A100 SM80, SM86/87) and B300 (SM103) without modifying the venv.
+S2PRO_COMPAT_DIR = Path(__file__).with_name("s2pro_compat")
 
 # Drama 3's 7 scoped XML delivery tags mapped to equivalent Fish Audio S2-Pro inline [tags].
 _DRAMA3_SCOPED_TAG_MAP: dict[str, str] = {
@@ -134,6 +137,7 @@ class S2ProSettings:
     endpoint_url: str = ""
     mem_fraction_static: float | None = None
     cpu_preprocessing: bool | None = None
+    attention_backend: str = ""
     colocated: bool = False
     cuda_device: int | None = None
     start_timeout: float = 900.0
@@ -181,6 +185,7 @@ class S2ProSettings:
             endpoint_url=resolved_url,
             mem_fraction_static=resolved_mem,
             cpu_preprocessing=resolved_cpu_pre,
+            attention_backend=env.get("H3_S2PRO_ATTENTION_BACKEND", "").strip(),
             colocated=bool(colocated),
             cuda_device=cuda_device,
         )
@@ -321,6 +326,7 @@ class S2ProServer:
             startup_timeout = str(int(max(600, self.settings.start_timeout)))
         env.update(
             HF_HUB_OFFLINE="1",
+            H3_S2PRO_SM_COMPAT="1",
             SGLANG_OMNI_STARTUP_TIMEOUT=startup_timeout,
             TORCHINDUCTOR_CACHE_DIR=str(cache / "torchinductor"),
             TRITON_CACHE_DIR=str(cache / "triton"),
@@ -329,6 +335,9 @@ class S2ProServer:
             FLASHINFER_WORKSPACE_BASE=str(cache / "flashinfer"),
             XDG_CACHE_HOME=str(cache / "xdg"),
         )
+        compat_dir = str(S2PRO_COMPAT_DIR)
+        existing_pp = env.get("PYTHONPATH", "").strip()
+        env["PYTHONPATH"] = f"{compat_dir}{os.pathsep}{existing_pp}" if existing_pp else compat_dir
         if self.settings.cuda_device is not None:
             env["CUDA_VISIBLE_DEVICES"] = str(int(self.settings.cuda_device))
         return env
@@ -352,6 +361,17 @@ class S2ProServer:
             "--tts_engine.engine.mem_fraction_static",
             str(mem_frac),
         ]
+        if settings.attention_backend:
+            cmd.extend(["--tts_engine.engine.attention_backend", settings.attention_backend])
+        if settings.colocated or (total_mib is not None and (total_mib / 1024.0) < 48.0):
+            # Keep decode graph capture fast and lean on 40 GB GPUs (e.g. A100 40G)
+            # or co-located Podcast runs.
+            cmd.extend([
+                "--tts_engine.engine.max_running_requests",
+                str(min(self.max_workers, 16)),
+                "--tts_engine.engine.cuda_graph_max_bs",
+                "8",
+            ])
         if settings.use_cpu_preprocessing(total_mib):
             cmd.extend([
                 "--preprocessing.gpu",
