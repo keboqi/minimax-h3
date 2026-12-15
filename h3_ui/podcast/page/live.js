@@ -806,7 +806,7 @@ window.H3PodcastLive = (() => {
       }
     }
 
-    async function startMicCapture() {
+    async function startMicCapture(ws) {
       stopMicCapture();
       liveSim.micReady = false;
       liveSim.micError = "";
@@ -825,14 +825,17 @@ window.H3PodcastLive = (() => {
             autoGainControl: true,
           },
         });
-        if (!liveSim.active || !liveSim.humanRole) {
+        if (liveSim.ws !== ws) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        liveSim.micStream = stream;
         const micCtx = new AudioCtx();
+        liveSim.micCtx = micCtx;
         if (micCtx.state === "suspended") {
           await micCtx.resume().catch(() => {});
+          if (liveSim.ws !== ws) return;
         }
         const src = micCtx.createMediaStreamSource(stream);
         const zeroGain = micCtx.createGain();
@@ -856,9 +859,10 @@ window.H3PodcastLive = (() => {
             } finally {
               URL.revokeObjectURL(blobUrl);
             }
+            if (liveSim.ws !== ws) return;
             const node = new AudioWorkletNode(micCtx, "h3-podcast-mic-proc");
             node.port.onmessage = (ev) => {
-              if (ev.data) sendMicFloatChunk(ev.data, micCtx.sampleRate);
+              if (liveSim.ws === ws && ev.data) sendMicFloatChunk(ev.data, micCtx.sampleRate);
             };
             src.connect(node);
             node.connect(zeroGain);
@@ -869,11 +873,12 @@ window.H3PodcastLive = (() => {
             attached = false;
           }
         }
+        if (liveSim.ws !== ws) return;
         if (!attached && typeof micCtx.createScriptProcessor === "function") {
           const proc = micCtx.createScriptProcessor(2048, 1, 1);
           proc.onaudioprocess = (ev) => {
             const ch = ev.inputBuffer.getChannelData(0);
-            if (ch && ch.length) sendMicFloatChunk(ch, micCtx.sampleRate);
+            if (liveSim.ws === ws && ch && ch.length) sendMicFloatChunk(ch, micCtx.sampleRate);
           };
           src.connect(proc);
           proc.connect(zeroGain);
@@ -881,15 +886,16 @@ window.H3PodcastLive = (() => {
           liveSim.micProcessor = proc;
           attached = true;
         }
-        liveSim.micStream = stream;
-        liveSim.micCtx = micCtx;
         liveSim.micSource = src;
         liveSim.micZeroGain = zeroGain;
         liveSim.micReady = attached;
         if (!attached) {
+          stopMicCapture();
           liveSim.micError = "Mic processor unavailable (text mode)";
         }
       } catch (err) {
+        if (liveSim.ws !== ws) return;
+        stopMicCapture();
         liveSim.micError = err?.name === "NotAllowedError" ? "Mic denied (text mode)" : "Mic unavailable (text mode)";
         toast("Microphone unavailable — you can still type lines to your AI co-host below.", true);
       }
@@ -1255,7 +1261,7 @@ window.H3PodcastLive = (() => {
           ...currentDirectionPayload(),
         }));
         if (isInteractive) {
-          startMicCapture();
+          startMicCapture(ws);
         }
       };
       ws.onmessage = (ev) => {

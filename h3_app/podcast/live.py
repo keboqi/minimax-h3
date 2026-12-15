@@ -24,6 +24,7 @@ import numpy as np
 from h3_app.audio import pcm
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
+from h3_app.podcast.live_mic import LiveMicBuffer
 from h3_app.virtual_hosts import store as podcast_avatars
 
 from . import amphion_serving, haru_serving
@@ -2193,15 +2194,12 @@ class LiveInteractiveHostRunner:
 
         self.stop_event = threading.Event()
         self._lock = threading.Lock()
-        self._mic_lock = threading.Lock()
-        self._mic_chunks: deque[np.ndarray] = deque()
-        self._mic_samples = 0
+        self._mic = LiveMicBuffer()
 
         self._text_queue: queue.Queue[str] = queue.Queue()
         self._beat_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._pivot_queue: queue.Queue[LiveDirection] = queue.Queue()
         self._nudge_queue: queue.Queue[str] = queue.Queue()
-        self._turn_end_flag = threading.Event()
 
         self._ai_ring: deque[np.ndarray] = deque(maxlen=LIVE_RING_FRAMES)
         self._recent_exchanges: deque[tuple[str, str]] = deque(maxlen=16)
@@ -2255,41 +2253,7 @@ class LiveInteractiveHostRunner:
         self.stop_event.set()
 
     def push_user_pcm16(self, raw_bytes: bytes) -> None:
-        from h3_app.virtual_hosts import live as vh_live
-
-        even = len(raw_bytes) - (len(raw_bytes) % 2)
-        if even <= 0:
-            return
-        samples = np.frombuffer(raw_bytes[:even], dtype="<i2").astype(np.float32) / 32768.0
-        if samples.size == 0:
-            return
-        with self._mic_lock:
-            self._mic_chunks.append(samples)
-            self._mic_samples += int(samples.size)
-            while self._mic_samples > vh_live.VH_USER_MAX_BUFFER_SAMPLES and len(self._mic_chunks) > 1:
-                dropped = self._mic_chunks.popleft()
-                self._mic_samples = max(0, self._mic_samples - int(dropped.size))
-
-    def _pop_user_frame(self) -> np.ndarray:
-        with self._mic_lock:
-            if self._mic_samples <= 0 or not self._mic_chunks:
-                return np.zeros(FRAME_SAMPLES, dtype=np.float32)
-            need = FRAME_SAMPLES
-            parts: list[np.ndarray] = []
-            while need > 0 and self._mic_chunks:
-                head = self._mic_chunks[0]
-                if head.size <= need:
-                    parts.append(self._mic_chunks.popleft())
-                    need -= int(head.size)
-                else:
-                    parts.append(head[:need])
-                    self._mic_chunks[0] = head[need:]
-                    need = 0
-            out = np.concatenate(parts) if len(parts) > 1 else parts[0]
-            self._mic_samples = max(0, self._mic_samples - int(out.size))
-            if out.size < FRAME_SAMPLES:
-                out = np.pad(out, (0, FRAME_SAMPLES - int(out.size)))
-            return out.astype(np.float32, copy=False)
+        self._mic.push(raw_bytes)
 
     def send_user_text(self, text: str) -> None:
         clean = str(text or "").strip()[:1000]
@@ -2297,7 +2261,7 @@ class LiveInteractiveHostRunner:
             self._text_queue.put(clean)
 
     def signal_user_turn_end(self) -> None:
-        self._turn_end_flag.set()
+        self._mic.end_turn()
 
     def request_pivot(self, patch: dict[str, Any], *, immediate: bool = False) -> None:
         del immediate
@@ -2560,9 +2524,6 @@ class LiveInteractiveHostRunner:
                     break
 
                 assert self._session is not None
-                if self._turn_end_flag.is_set():
-                    self._turn_end_flag.clear()
-                    self._session.signal_user_turn_end()
 
                 # Handle live pivots
                 latest_pivot: LiveDirection | None = None
@@ -2733,7 +2694,9 @@ class LiveInteractiveHostRunner:
                             })
 
                 # Step 7.5 Hz frame
-                user_frame = self._pop_user_frame()
+                user_frame, turn_ended = self._mic.pop_frame()
+                if turn_ended:
+                    self._session.signal_user_turn_end()
                 tick_idx += 1
                 session_ticks += 1
                 tick_out = self._session.step(user_frame, tick_label=f"tick {tick_idx}")

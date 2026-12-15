@@ -206,7 +206,6 @@ export function initVirtualHostLive({
     pttHeld: false,
     micPending: [],
     micPendingSamples: 0,
-    micReady: false,
 
     // Transcript state
     lastBubbleKind: "",
@@ -1022,26 +1021,29 @@ export function initVirtualHostLive({
     state.micPendingSamples += pcm16.length;
 
     // Send every ~1600 samples (~66.7 ms) for snappy full-duplex feel.
-    if (state.micPendingSamples >= 1600) {
-      const merged = new Int16Array(state.micPendingSamples);
-      let off = 0;
-      for (const seg of state.micPending) {
-        merged.set(seg, off);
-        off += seg.length;
-      }
-      state.micPending = [];
-      state.micPendingSamples = 0;
-      try {
-        state.ws.send(merged.buffer);
-      } catch { /* ignore */ }
-    }
+    if (state.micPendingSamples >= 1600) flushMicSamples();
   }
 
-  async function startMicrophone() {
+  function flushMicSamples() {
+    if (!state.micPendingSamples) return;
+    const merged = new Int16Array(state.micPendingSamples);
+    let off = 0;
+    for (const seg of state.micPending) {
+      merged.set(seg, off);
+      off += seg.length;
+    }
+    state.micPending = [];
+    state.micPendingSamples = 0;
+    try {
+      state.ws.send(merged.buffer);
+    } catch { /* ignore */ }
+  }
+
+  async function startMicrophone(ws) {
     teardownMicrophone();
     if (!navigator.mediaDevices?.getUserMedia) {
       toast?.("Browser microphone unavailable — you can still chat by typing below.", true);
-      return false;
+      return;
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -1052,8 +1054,14 @@ export function initVirtualHostLive({
           channelCount: 1,
         },
       });
+      if (state.ws !== ws) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      state.micStream = stream;
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const ctx = new AudioCtx();
+      state.micCtx = ctx;
       const source = ctx.createMediaStreamSource(stream);
       let node = null;
 
@@ -1063,20 +1071,22 @@ export function initVirtualHostLive({
           const url = URL.createObjectURL(blob);
           state.micWorkletUrl = url;
           await ctx.audioWorklet.addModule(url);
+          if (state.ws !== ws) return;
           node = new AudioWorkletNode(ctx, "vh-mic-capture");
           node.port.onmessage = (ev) => {
-            if (ev.data && ev.data.length) handleMicSamples(ev.data, ctx.sampleRate);
+            if (state.ws === ws && ev.data && ev.data.length) handleMicSamples(ev.data, ctx.sampleRate);
           };
           source.connect(node);
         } catch {
           node = null;
         }
       }
+      if (state.ws !== ws) return;
       if (!node && typeof ctx.createScriptProcessor === "function") {
         node = ctx.createScriptProcessor(2048, 1, 1);
         node.onaudioprocess = (ev) => {
           const ch = ev.inputBuffer.getChannelData(0);
-          if (ch && ch.length) handleMicSamples(ch, ctx.sampleRate);
+          if (state.ws === ws && ch && ch.length) handleMicSamples(ch, ctx.sampleRate);
         };
         const zeroGain = ctx.createGain();
         zeroGain.gain.value = 0;
@@ -1084,21 +1094,17 @@ export function initVirtualHostLive({
         node.connect(zeroGain);
         zeroGain.connect(ctx.destination);
       }
-      state.micStream = stream;
-      state.micCtx = ctx;
+      if (!node) throw new Error("Mic processor unavailable");
       state.micSource = source;
       state.micNode = node;
-      state.micReady = true;
-      return true;
     } catch (err) {
+      if (state.ws !== ws) return;
+      teardownMicrophone();
       toast?.(`Mic unavailable (${err?.message || "permission denied"}) — using text chat mode.`, true);
-      state.micReady = false;
-      return false;
     }
   }
 
   function teardownMicrophone() {
-    state.micReady = false;
     state.pttHeld = false;
     state.micPending = [];
     state.micPendingSamples = 0;
@@ -1227,14 +1233,13 @@ export function initVirtualHostLive({
     if (wasActive && !silent) toast?.("Ended live virtual host session.");
   }
 
-  async function openLiveWebSocket() {
+  function openLiveWebSocket() {
     const host = getSelectedHost?.();
     if (!host) {
       toast?.("Select a Virtual Host first.", true);
       return;
     }
     ensurePlaybackAudio();
-    await startMicrophone();
 
     const feed = $("vh-live-transcript");
     if (feed) feed.replaceChildren();
@@ -1274,6 +1279,7 @@ export function initVirtualHostLive({
         serving: currentServingPayload(),
         persona: currentPersonaPayload(),
       }));
+      startMicrophone(ws);
     };
 
     ws.onmessage = (ev) => {
@@ -1387,7 +1393,7 @@ export function initVirtualHostLive({
         }
       }
       state.preparing = false;
-      await openLiveWebSocket();
+      openLiveWebSocket();
     } catch (err) {
       state.preparing = false;
       syncControlsEnabled();
@@ -1409,10 +1415,11 @@ export function initVirtualHostLive({
 
   function setPttHeld(held) {
     if (!state.active || state.vadMode !== "ptt") return;
-    if (state.pttHeld === held) return;
+    if (state.pttHeld === held || (held && state.micMuted)) return;
     state.pttHeld = held;
     syncControlsEnabled();
     if (!held && state.ws && state.ws.readyState === WebSocket.OPEN) {
+      flushMicSamples();
       state.ws.send(JSON.stringify({ type: "user_turn_end" }));
     }
   }
@@ -1556,6 +1563,11 @@ export function initVirtualHostLive({
 
     $("btn-vh-live-mic-mute")?.addEventListener("click", () => {
       state.micMuted = !state.micMuted;
+      if (state.micMuted) {
+        state.micPending = [];
+        state.micPendingSamples = 0;
+        setPttHeld(false);
+      }
       syncControlsEnabled();
     });
 

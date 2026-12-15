@@ -4,7 +4,74 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 
-import { backendSupportsRuntimeBeats } from "../h3_ui/avatar/page/virtual_hosts_live.js";
+import { backendSupportsRuntimeBeats, initVirtualHostLive } from "../h3_ui/avatar/page/virtual_hosts_live.js";
+
+test("Virtual Host flushes partial mic packets before release and ignores stopped calls", async (t) => {
+  const sent = [];
+  let socket;
+  let stopped = 0;
+  const stream = { getTracks: () => [{ stop() { stopped++; } }] };
+  const processor = { connect() {}, disconnect() {} };
+  class AudioContext {
+    sampleRate = 24000;
+    createGain() { return { gain: {}, connect() {} }; }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+    createScriptProcessor() { return processor; }
+    async close() {}
+  }
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { socket = this; }
+    send(data) { sent.push(data); }
+    close() { this.readyState = 3; }
+  }
+  const button = () => ({
+    classList: { toggle() {} },
+    addEventListener(event, fn) { this[event] = fn; },
+  });
+  const start = button();
+  const ptt = button();
+  const buttons = { "btn-vh-live-start": start, "btn-vh-live-ptt": ptt };
+  for (const [key, value] of Object.entries({
+    window: { AudioContext, location: { protocol: "http:", host: "localhost" } },
+    document: { getElementById: (id) => buttons[id] },
+    localStorage: { getItem: () => JSON.stringify({ vadMode: "ptt" }) },
+    navigator: { mediaDevices: { getUserMedia: async () => stream } },
+    WebSocket: Socket,
+  })) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+    t.after(() => {
+      if (old) Object.defineProperty(globalThis, key, old);
+      else delete globalThis[key];
+    });
+  }
+  const ctrl = initVirtualHostLive({
+    req: async () => ({ ready: true }),
+    getSelectedHost: () => ({ id: "a", name: "Alex" }),
+    isGpu: () => true,
+    toast(message, error) { if (error) assert.fail(message); },
+  });
+  ctrl.init();
+  await start.click();
+  socket.onopen();
+  await Promise.resolve();
+  ptt.pointerdown({ preventDefault() {} });
+  processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(128).fill(0.5) } });
+  assert.equal(sent.length, 1);
+  ptt.pointerup();
+  assert.equal(sent[1].byteLength, 256);
+  assert.equal(JSON.parse(sent[2]).type, "user_turn_end");
+  ctrl.stopCall(true);
+  assert.equal(stopped, 1);
+
+  await start.click();
+  socket.onopen();
+  ctrl.stopCall(true);
+  await Promise.resolve();
+  assert.equal(stopped, 2);
+});
 
 test("backendSupportsRuntimeBeats matches AmphionLive and Fish Realtime1-Mini only", () => {
   assert.equal(backendSupportsRuntimeBeats("amphion_live"), true);
@@ -164,10 +231,16 @@ test("Podcast Live Studio controller supports Play Host A / B interactive co-hos
   }
 
   let stoppedSources = 0;
+  let stoppedTracks = 0;
+  let resumeMic;
+  let micRequested = false;
   class FakeAudioContext {
     currentTime = 1.0;
-    state = "running";
+    state = micRequested ? "suspended" : "running";
     destination = {};
+    resume() {
+      return new Promise((resolve) => { resumeMic = resolve; });
+    }
     createGain() { return { gain: { value: 1 }, connect() { return this; } }; }
     createStereoPanner() { return { pan: { value: 0 }, connect() { return this; } }; }
     createBuffer(_ch, len) {
@@ -200,7 +273,14 @@ test("Podcast Live Studio controller supports Play Host A / B interactive co-hos
       },
       addEventListener() {},
     },
-    navigator: {},
+    navigator: {
+      mediaDevices: {
+        async getUserMedia() {
+          micRequested = true;
+          return { getTracks: () => [{ stop() { stoppedTracks++; } }] };
+        },
+      },
+    },
     WebSocket: FakeWebSocket,
     atob: (s) => Buffer.from(s, "base64").toString("binary"),
     Set,
@@ -285,6 +365,8 @@ test("Podcast Live Studio controller supports Play Host A / B interactive co-hos
 
   assert.ok(activeWs);
   activeWs.onopen();
+  await new Promise(setImmediate);
+  assert.equal(typeof resumeMic, "function");
   const startMsg = JSON.parse(sentWs[0]);
   assert.equal(startMsg.type, "start");
   assert.equal(startMsg.human_role, "host_a");
@@ -315,4 +397,6 @@ test("Podcast Live Studio controller supports Play Host A / B interactive co-hos
   assert.ok(liveCleared >= 2);
 
   ctrl.stopSession();
+  assert.equal(stoppedTracks, 1);
+  resumeMic();
 });
