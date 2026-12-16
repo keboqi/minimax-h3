@@ -215,6 +215,12 @@ def run():
             expect(page.locator("#inspector .audio-chain")).to_be_visible()
             expect(page.get_by_role("heading", name="Illustrated video", exact=True)).to_be_visible()
             assert page.evaluate("() => { const m = document.getElementById('screen-mix'); return m.scrollHeight <= m.clientHeight; }")
+            assert page.evaluate("""() => {
+              const player = document.getElementById('player').getBoundingClientRect();
+              const side = document.querySelector('#screen-mix .mix-side').getBoundingClientRect();
+              const lines = document.querySelector('#screen-mix .lines').getBoundingClientRect();
+              return Math.abs(player.top - side.top) <= 2 && player.right <= side.left && side.height > lines.height;
+            }""")
             assert page.evaluate(no_page_scroll)
             # Two clicks before the POST answers must only enqueue one remix.
             starts = []
@@ -250,6 +256,12 @@ def run():
             expect(page.locator("#compact-lanes .shot-clip")).to_have_count(2)
             expect(page.locator("#shot-inspector .shot-spoken-box")).to_be_visible()
             assert page.evaluate("() => { const m = document.getElementById('screen-illustrate'); return m.scrollHeight <= m.clientHeight; }")
+            assert page.evaluate("""() => {
+              const player = document.getElementById('player').getBoundingClientRect();
+              const side = document.querySelector('#screen-illustrate .illustrate-side').getBoundingClientRect();
+              const main = document.getElementById('illustrate-main').getBoundingClientRect();
+              return Math.abs(player.top - side.top) <= 2 && player.right <= side.left && side.height > main.height;
+            }""")
             assert page.evaluate(no_page_scroll)
             # Double-clicking a shot clip in Visual shots' compact visual strip jumps back to Timeline.
             page.locator('#compact-lanes .shot-clip[data-shot="1"]').dblclick()

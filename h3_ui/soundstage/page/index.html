@@ -347,19 +347,21 @@ try {
     </div>
   </main>
 
-  <!-- Mix & review -->
+  <!-- Speech tracks -->
   <main class="main" id="screen-mix" hidden>
-    <section class="card player" id="player" aria-label="Mix"></section>
     <div class="columns mix-columns">
-      <section class="card lines" aria-label="Lines">
-        <div class="card-head">
-          <h2>Lines</h2>
-          <div class="seg" role="group" aria-label="Show lines" id="filters"></div>
-          <span class="spacer"></span>
-          <label class="check"><input type="checkbox" id="follow" checked> Follow playback</label>
-        </div>
-        <ol class="line-list" id="lines"></ol>
-      </section>
+      <div class="stage-left-col" id="mix-left-col">
+        <section class="card player" id="player" aria-label="Mix"></section>
+        <section class="card lines" aria-label="Lines">
+          <div class="card-head">
+            <h2>Lines</h2>
+            <div class="seg" role="group" aria-label="Show lines" id="filters"></div>
+            <span class="spacer"></span>
+            <label class="check"><input type="checkbox" id="follow" checked> Follow playback</label>
+          </div>
+          <ol class="line-list" id="lines"></ol>
+        </section>
+      </div>
       <aside class="side mix-side">
         <section class="card mix-inspector-card" aria-label="Line and sound settings">
           <div class="tabs" role="tablist" aria-label="Mix inspector">
@@ -390,7 +392,9 @@ try {
   <!-- Visual shots: the shot plan, or its characters and places, drawn into stills that play in the shared player -->
   <main class="main" id="screen-illustrate" hidden>
     <div class="columns illustrate-columns">
-      <section class="card illustrate-main" id="illustrate-main" aria-label="Shot plan"></section>
+      <div class="stage-left-col" id="illustrate-left-col">
+        <section class="card illustrate-main" id="illustrate-main" aria-label="Shot plan"></section>
+      </div>
       <aside class="side illustrate-side">
         <section class="card shot-inspector" id="shot-inspector" aria-live="polite"></section>
       </aside>

@@ -764,9 +764,11 @@ export function startWorkspace() {
     $("layout").hidden = state.screen !== "script";
     const kbdHints = $("kbd-hints");
     if (kbdHints) kbdHints.hidden = !(PLAYER_SCREENS.includes(state.screen) && state.project?.result);
-    // One player for the mix: it sits at the top of whichever step shows it.
+    // One player for the mix: compact inside the left column on Speech tracks / Visual shots, full-width on Timeline.
     if (PLAYER_SCREENS.includes(state.screen)) {
-      const host = $(`screen-${state.screen}`);
+      const host = state.screen === "mix" ? ($("mix-left-col") || $("screen-mix"))
+        : state.screen === "illustrate" ? ($("illustrate-left-col") || $("screen-illustrate"))
+        : $("screen-timeline");
       if ($("player").parentElement !== host) host.prepend($("player"));
     }
     renderHeader();

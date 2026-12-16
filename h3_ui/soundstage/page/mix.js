@@ -577,7 +577,8 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     const result = state.project.result;
     const source = result ? visualSource() : null;
     const showingVideo = Boolean(source);
-    if (!showingVideo || box.parentElement.hidden) fullscreen?.exit();
+    const hostScreenHidden = Boolean(box.closest?.("main")?.hidden || box.parentElement?.hidden);
+    if (!showingVideo || hostScreenHidden) fullscreen?.exit();
     if (!result) {
       playerHead = playerDeck = compactScrubEl = rateButtonEl = timelineWrapEl = null;
       syncStageView(false);
@@ -619,21 +620,21 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
       rateButton,
       h("div", {class: "player-head-actions"},
         openTimelineBtn,
-        showingVideo && source === "stills" ? exportButton() : null,
-        showingVideo ? videoFileButton() : null,
-        h("a", {class: "btn btn-small", href: mixAudioUrl(API, state.project.name, result.version), download: result.file,
-                title: "Download mix audio"}, showingVideo ? "Download audio" : "Download"),
-        result.lines?.length
+        state.screen === "timeline" && showingVideo && source === "stills" ? exportButton() : null,
+        state.screen === "timeline" && showingVideo ? videoFileButton() : null,
+        state.screen === "timeline" ? h("a", {class: "btn btn-small", href: mixAudioUrl(API, state.project.name, result.version), download: result.file,
+                title: "Download mix audio"}, showingVideo ? "Download audio" : "Download") : null,
+        state.screen === "timeline" && result.lines?.length
           ? h("a", {class: "btn btn-small", href: `${API}${named("/subtitles?format=srt")}`, title: "Download SRT subtitles"}, "SRT")
           : null,
-        h("button", {
+        state.screen === "timeline" ? h("button", {
           type: "button",
           class: "btn btn-small",
           id: "clear-history-takes",
           disabled: isRunning(),
           title: "Remove unused history takes from disk while keeping this mix's takes and Media outputs",
           onclick: () => clearHistoryTakes(),
-        }, "Clean takes")));
+        }, "Clean takes") : null));
     let stage = null;
     if (showingVideo) {
       const playing = () => playback.toggle();
