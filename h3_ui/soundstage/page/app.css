@@ -2264,6 +2264,17 @@ label.batch-row:hover { background: var(--raised); }
 .gen-tile.is-warn { border-color: color-mix(in srgb, var(--flag) 45%, var(--line)); }
 .gen-tile-step { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
 .gen-tile strong { font-size: 15px; }
+.gen-settings-panel { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
+.gen-settings-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; }
+.gen-settings-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.gen-setting-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 12px; text-align: left; transition: border-color .14s, background-color .14s; }
+.gen-setting-chip:hover { border-color: var(--accent); background: var(--accent-soft); }
+.gen-setting-key { color: var(--muted); font-weight: 600; }
+.gen-setting-key::after { content: ":"; }
+.gen-setting-val { font-weight: 700; color: var(--text); }
+.gen-setting-edit { font-size: 11px; color: var(--accent); opacity: .75; }
+.gen-setting-chip:hover .gen-setting-edit { opacity: 1; }
+.flash-highlight { border-color: var(--accent) !important; box-shadow: 0 0 0 3px var(--accent-soft) !important; }
 .gen-stages-list { display: flex; flex-direction: column; gap: 8px; }
 .gen-stage-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); }
 .gen-stage-row.is-ready { border-left: 3px solid var(--ok); }

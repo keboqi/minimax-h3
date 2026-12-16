@@ -2053,16 +2053,62 @@ export function startWorkspace() {
     row?.scrollIntoView?.({block: "nearest", behavior: "smooth"});
   }
 
+  function pulseElement(el) {
+    if (!el) return;
+    el.scrollIntoView?.({block: "nearest", behavior: "smooth"});
+    el.classList.remove("flash-highlight");
+    void el.offsetWidth;
+    el.classList.add("flash-highlight");
+    setTimeout(() => el.classList.remove("flash-highlight"), 1400);
+  }
+
   function openCastMusic() {
     show("cast");
     layout.ensureCastSection("sound");
     const card = $("cast-music-card");
-    if (card) {
-      card.scrollIntoView?.({block: "nearest", behavior: "smooth"});
-      card.classList.remove("flash-highlight");
-      void card.offsetWidth;
-      card.classList.add("flash-highlight");
-      setTimeout(() => card.classList.remove("flash-highlight"), 1400);
+    pulseElement(card);
+    const focusEl = state.project?.music_settings?.music_enabled ? $("music-model") : $("music-enabled");
+    focusEl?.focus?.({preventScroll: true});
+  }
+
+  function openWriterSettings() {
+    show("script");
+    const screen = $("screen-script");
+    if (screen?.classList.contains("hide-writer")) $("toggle-writer")?.click();
+    $("writer-tab-built")?.click();
+    const more = document.querySelector("#writer-built details.more");
+    if (more) more.open = true;
+    pulseElement(document.querySelector("#writer-col .writer"));
+  }
+
+  function openCastGeneratorSettings(which = null) {
+    show("cast");
+    const details = document.querySelector(".cast-side details.generator-settings");
+    if (details) {
+      details.open = true;
+      pulseElement(details);
+      const selects = details.querySelectorAll("select");
+      if (which === "voice" && selects[0]) selects[0].focus({preventScroll: true});
+      else if (which === "asr" && selects[1]) selects[1].focus({preventScroll: true});
+    }
+  }
+
+  function openSpeechSettings() {
+    show("mix");
+    layout.selectMixTab("mix-tab-sound", true);
+    pulseElement($("speech-engine-controls"));
+  }
+
+  function openEffectsSettings(focusId = null) {
+    openEffectsPass();
+    if (focusId) {
+      setTimeout(() => {
+        const target = $(focusId);
+        if (target) {
+          target.scrollIntoView?.({block: "nearest", behavior: "smooth"});
+          target.focus?.({preventScroll: true});
+        }
+      }, 30);
     }
   }
 
@@ -2303,6 +2349,10 @@ export function startWorkspace() {
     interruptVideo,
     show,
     openCastMusic,
+    openWriterSettings,
+    openCastGeneratorSettings,
+    openSpeechSettings,
+    openEffectsSettings,
     NO_GPU,
   });
   const {openLibrary, refreshLibrary, libraryCall, renderLibrary, speakerLibrary, soundLibrary, tryVoices, libraryState, pollTakes, notifyMusicLibrary} = createLibrary({

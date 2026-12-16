@@ -6,8 +6,16 @@ test("computeGenerationOverview summarizes readiness, pending items, and active 
   const boot = {
     gpu: true,
     background_music: true,
+    global_llm: {summary: "Gemini 2.5 Pro"},
+    voice_engines: ["Qwen3-TTS VoiceDesign", "Drama 3"],
+    asr_models: ["Qwen3-ASR-1.7B"],
+    music_models: [{id: "music", label: "MiniMax Music 3", available: true}],
     tts_engines: [{id: "drama3", label: "Drama 3"}],
-    video: {engines: [{id: "qwen", label: "Qwen Image", api: false}]},
+    video: {
+      engines: [{id: "qwen", label: "Qwen Image", api: false}],
+      depth_models: [{id: "moge3-vitg", label: "MoGe-3 Giant"}],
+      normal_models: [{id: "moge3-vitg", label: "MoGe-3 Giant"}, {id: "off", label: "Off"}],
+    },
   };
   const project = {
     name: "Signal",
@@ -125,6 +133,14 @@ test("computeGenerationOverview summarizes readiness, pending items, and active 
   assert.equal(hfReady.vfx.normalReady, 2);
   assert.equal(hfReady.vfx.segmented, 2);
   assert.equal(hfReady.vfx.ready, true);
+  assert.equal(info.settings.tts.label, "Drama 3");
+  assert.equal(info.settings.voice.engine, "Qwen3-TTS VoiceDesign");
+  assert.equal(info.settings.sfx.engine, "Stable Audio 3 Medium");
+  assert.equal(info.settings.music.label, "MiniMax Music 3");
+  assert.equal(info.settings.image.label, "Qwen Image");
+  assert.equal(info.settings.depth.label, "MoGe-3 Giant");
+  assert.equal(info.settings.normal.label, "MoGe-3 Giant");
+  assert.equal(info.settings.segment.label, "SAM 3.1");
 });
 
 test("createGenerationCenter updates trigger badge and invokes central generation actions", () => {
@@ -220,6 +236,10 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
       interruptVideo: () => called.push("int-video"),
       show: (s) => called.push(`show:${s}`),
       openCastMusic: () => called.push("cast-music"),
+      openWriterSettings: () => called.push("settings:writer"),
+      openCastGeneratorSettings: (w) => called.push(`settings:cast:${w}`),
+      openSpeechSettings: () => called.push("settings:tts"),
+      openEffectsSettings: (id) => called.push(`settings:vfx:${id || "seg"}`),
       NO_GPU: "No GPU",
     });
 
@@ -229,6 +249,7 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
 
     center.open();
     assert.equal(els["gen-center-dialog"].open, true);
+    assert.equal(els["gen-center-body"].children.every(Boolean), true);
     const buttons = walk(els["gen-center-body"]).filter((n) => n.tag === "button");
     const makeBtn = buttons.find((b) => b.children.join("") === "Make missing (1)");
     const speakBtn = buttons.find((b) => b.children.join("") === "Speak");
@@ -239,7 +260,21 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
     makeBtn.onclick();
     speakBtn.onclick();
     planBtn.onclick();
-    assert.deepEqual(called, ["make:prepare", "speak:generate", "plan"]);
+
+    // Clicking generator setting chips closes dialog and jumps to the exact setting location.
+    const ttsChip = buttons.find((b) => b["data-gen-setting"] === "tts");
+    const voiceChip = buttons.find((b) => b["data-gen-setting"] === "voice");
+    const depthChip = buttons.find((b) => b["data-gen-setting"] === "depth");
+    const imageChip = buttons.find((b) => b["data-gen-setting"] === "image");
+    assert.ok(ttsChip && voiceChip && depthChip && imageChip);
+    ttsChip.onclick();
+    voiceChip.onclick();
+    depthChip.onclick();
+    imageChip.onclick();
+    assert.deepEqual(called, [
+      "make:prepare", "speak:generate", "plan",
+      "settings:tts", "settings:cast:voice", "settings:vfx:video-depth-model", "drawing",
+    ]);
   } finally {
     globalThis.window = prevWin;
   }

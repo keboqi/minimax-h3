@@ -43,6 +43,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       vfx: {drawnStills: 0, depthReady: 0, normalReady: 0, normalEnabled: true, segmented: 0, proposals: 0, ready: false},
       videoSlots: {enabled: 0, ready: 0, planned: 0},
       exportInfo: {hasLatest: false, current: false, resolution: "720p"},
+      settings: null,
     };
   }
 
@@ -82,8 +83,29 @@ export function computeGenerationOverview(project, boot, runs = {}) {
   const imageStills = allStills.filter((s) => (s.mode || "image") !== "motion");
   const enhancementShots = (video.effect_enhancement?.shots || []).filter((s) => (s.mode || "image") !== "motion");
   const drawnStills = imageStills.length || enhancementShots.length;
+  const depthModel = video.depth_model || boot?.video?.default_depth_model || "moge3-vitg";
+  const depthModelLabel = boot?.video?.depth_models?.find((m) => m.id === depthModel)?.label || depthModel;
   const normalModel = video.normal_model || boot?.video?.default_normal_model || "moge3-vitg";
   const normalEnabled = normalModel !== "off";
+  const normalModelLabel = normalEnabled
+    ? (boot?.video?.normal_models?.find((m) => m.id === normalModel)?.label || normalModel)
+    : "Off";
+  const musicModels = boot?.music_models || [
+    {id: "music", label: "MiniMax Music 3"},
+    {id: "yue2", label: "YuE2"},
+    {id: "ace_music_flash", label: "ACE Music V1 Flash"},
+    {id: "stable_audio", label: "Stable Audio 3 Medium"},
+  ];
+  const musicModelId = project.music_model && project.music_model !== "upload" ? project.music_model : "music";
+  const musicModelLabel = project.music_model === "upload"
+    ? "Uploaded track"
+    : (musicModels.find((m) => m.id === musicModelId)?.label || musicModelId);
+  const castSettings = project.cast_settings || {};
+  const voiceEngine = castSettings.voice_engine || boot?.voice_engines?.[0] || "Qwen3-TTS VoiceDesign";
+  const asrModel = castSettings.asr_model || boot?.asr_models?.[0] || "";
+  const writerLlm = boot?.global_llm?.summary || "Global LLM";
+  const writerWorkflow = project.script?.writer?.writer_workflow || "";
+  const ttsPreset = project.settings?.preset || "Custom";
   const depthReady = video.depth_missing != null
     ? Math.max(0, drawnStills - Number(video.depth_missing || 0))
     : imageStills.filter((s) => Boolean(s.depth_url || s.depth_file)).length;
@@ -214,6 +236,19 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       current: exportCurrent,
       resolution: exportResolution,
     },
+    settings: {
+      writer: {llm: writerLlm, workflow: writerWorkflow},
+      voice: {engine: voiceEngine},
+      asr: {model: asrModel},
+      sfx: {engine: "Stable Audio 3 Medium"},
+      music: {model: musicModelId, label: musicModelLabel, enabled: musicEnabled, volume: musicSettings.music_volume ?? 18},
+      tts: {engine: engineId, label: engineLabel, preset: ttsPreset},
+      image: {engine: video.engine || "", label: imageEngineLabel, preset: video.preset || "", orientation: video.orientation || "landscape"},
+      depth: {model: depthModel, label: depthModelLabel},
+      normal: {model: normalModel, label: normalModelLabel, enabled: normalEnabled},
+      segment: {label: "SAM 3.1"},
+      video: {engine: "MiniMax H3", enhancePrompt: video.enhance_video_prompt !== false, resolution: exportResolution},
+    },
   };
 }
 
@@ -224,7 +259,12 @@ export function createGenerationCenter({
   planShots, drawImages, generateDepth, generateNormal, generateVideos, saveVideoToMedia,
   openDrawing, openEffectsPass, startAuto, openBatch,
   interruptRun, interruptCast, interruptVideo,
-  show, openCastMusic, NO_GPU,
+  show, openCastMusic,
+  openWriterSettings = null,
+  openCastGeneratorSettings = null,
+  openSpeechSettings = null,
+  openEffectsSettings = null,
+  NO_GPU,
 }) {
   function summary() {
     return computeGenerationOverview(state.project, state.boot, {
@@ -350,6 +390,62 @@ export function createGenerationCenter({
           ? (info.exportInfo.current ? `Media export up to date (${info.exportInfo.resolution})` : "Media export outdated")
           : "Full multi-track scrub & export")));
 
+    const cfg = info.settings;
+    const settingChip = (id, key, value, title, onClick) => h("button", {
+      type: "button",
+      class: "gen-setting-chip",
+      "data-gen-setting": id,
+      title: `${title} — click to change`,
+      onclick: closeAnd(onClick),
+    },
+      h("span", {class: "gen-setting-key"}, key),
+      h("strong", {class: "gen-setting-val"}, value),
+      h("span", {class: "gen-setting-edit", "aria-hidden": "true"}, "↗"));
+
+    const settingsItems = cfg ? [
+      settingChip("tts", "TTS", `${cfg.tts.label}${cfg.tts.preset ? ` · ${cfg.tts.preset}` : ""}`,
+        "Change Speech engine & sampling in Speech tracks → How it sounds",
+        () => (openSpeechSettings ? openSpeechSettings() : show("mix"))),
+      settingChip("voice", "Voice", cfg.voice.engine,
+        "Change Voice generator in Cast & sounds → Generator settings",
+        () => (openCastGeneratorSettings ? openCastGeneratorSettings("voice") : show("cast"))),
+      cfg.asr.model ? settingChip("asr", "ASR", cfg.asr.model,
+        "Change Transcript model in Cast & sounds → Generator settings",
+        () => (openCastGeneratorSettings ? openCastGeneratorSettings("asr") : show("cast"))) : null,
+      settingChip("sfx", "SFX", cfg.sfx.engine,
+        "Configure sound effect skip/clip behavior in Cast & sounds",
+        () => (openCastGeneratorSettings ? openCastGeneratorSettings("sfx") : show("cast"))),
+      settingChip("music", "Music", cfg.music.enabled ? `${cfg.music.label} · ${cfg.music.volume}%` : `Off (${cfg.music.label})`,
+        "Configure Background music model & volume in Cast & sounds",
+        () => openCastMusic()),
+      settingChip("writer", "Writer LLM", cfg.writer.llm,
+        "Open Writer settings in Script",
+        () => (openWriterSettings ? openWriterSettings() : show("script"))),
+      ...(info.visuals.available ? [
+        settingChip("image", "Image", `${cfg.image.label}${cfg.image.preset ? ` · ${cfg.image.preset}` : ""} · ${cfg.image.orientation === "portrait" ? "9:16" : "16:9"}`,
+          "Change Image model, style & frame in How it's drawn",
+          () => openDrawing()),
+        settingChip("depth", "Depth", cfg.depth.label,
+          "Change Depth model in VFX Studio",
+          () => (openEffectsSettings ? openEffectsSettings("video-depth-model") : openEffectsPass())),
+        settingChip("normal", "Normals", cfg.normal.label,
+          "Change Surface normal model in VFX Studio",
+          () => (openEffectsSettings ? openEffectsSettings("video-normal-model") : openEffectsPass())),
+        settingChip("segment", "Segment", cfg.segment.label,
+          "Open SAM 3.1 scene segmentation settings in VFX Studio",
+          () => (openEffectsSettings ? openEffectsSettings() : openEffectsPass())),
+        settingChip("video", "Video / Export", `${cfg.video.engine} · ${cfg.video.resolution}`,
+          "Change Video prompt enhancement & export resolution in How it's drawn",
+          () => openDrawing()),
+      ] : []),
+    ].filter(Boolean) : [];
+
+    const settingsSection = settingsItems.length ? h("section", {class: "gen-settings-panel", "aria-label": "Current generator settings"},
+      h("div", {class: "gen-settings-head"},
+        h("span", {class: "label"}, "Current generator settings"),
+        h("span", {class: "muted small"}, "Click any setting to jump directly to its configuration")),
+      h("div", {class: "gen-settings-grid"}, ...settingsItems)) : null;
+
     const missingCastTotal = info.cast.missingVoices + info.cast.missingSounds;
     const rows = [
       stageRow({
@@ -358,12 +454,12 @@ export function createGenerationCenter({
         statusLabel: info.script.ready ? (info.script.prepared ? "Prepared" : "Draft") : "Empty",
         stateClass: info.script.ready ? "ready" : "needs",
         detail: info.script.lines
-          ? `${plural(info.script.lines, "line")} in script. Built-in writer formats speakers, delivery cues, and sound tags.`
+          ? `${plural(info.script.lines, "line")} in script · Writer: ${cfg?.writer.llm || "Global LLM"}${cfg?.writer.workflow ? ` (${cfg.writer.workflow})` : ""}.`
           : "Write or paste text in Script, or let the built-in writer structure it.",
         actions: [
           h("button", {type: "button", class: "btn btn-small", disabled: audioBusy || !info.script.lines, onclick: runAndKeep(() => rewrite())},
             state.writing ? "Rewriting…" : "Rewrite script"),
-          h("button", {type: "button", class: "btn btn-small", onclick: closeAnd(() => show("script"))}, "Open Script"),
+          h("button", {type: "button", class: "btn btn-small", onclick: closeAnd(() => (openWriterSettings ? openWriterSettings() : show("script")))}, "Writer settings"),
         ],
       }),
       stageRow({
@@ -371,7 +467,7 @@ export function createGenerationCenter({
         title: "Cast Voices & Sound Effects",
         statusLabel: info.cast.ready ? "All ready" : `${missingCastTotal || Math.max(0, info.cast.voicesTotal - info.cast.voicesReady)} to make`,
         stateClass: info.cast.ready ? "ready" : "needs",
-        detail: `${info.cast.voicesReady}/${info.cast.voicesTotal} voices ready · ${info.cast.soundsReady}/${info.cast.soundsTotal} sound clips ready.`,
+        detail: `${info.cast.voicesReady}/${info.cast.voicesTotal} voices (${cfg?.voice.engine}) · ${info.cast.soundsReady}/${info.cast.soundsTotal} SFX (${cfg?.sfx.engine}).`,
         actions: [
           missingCastTotal > 0 ? h("button", {
             type: "button", class: "btn btn-small btn-primary",
@@ -379,7 +475,7 @@ export function createGenerationCenter({
             title: hasGpu ? "Generate all missing voices and sounds" : NO_GPU,
             onclick: runAndKeep(() => make("prepare")),
           }, `Make missing (${missingCastTotal})`) : null,
-          h("button", {type: "button", class: "btn btn-small", onclick: closeAnd(() => show("cast"))}, "Open Cast"),
+          h("button", {type: "button", class: "btn btn-small", onclick: closeAnd(() => (openCastGeneratorSettings ? openCastGeneratorSettings("voice") : show("cast")))}, "Cast settings"),
         ],
       }),
       stageRow({
@@ -388,10 +484,10 @@ export function createGenerationCenter({
         statusLabel: !info.music.enabled ? "Off" : info.music.ready ? (info.music.pending ? "Remix needed" : "Ready") : "No track",
         stateClass: !info.music.enabled ? "idle" : (info.music.ready && !info.music.pending ? "ready" : "needs"),
         detail: !info.music.enabled
-          ? "Score disabled. Enable Background music in Cast & sounds to generate, upload, or choose from library."
+          ? `Score disabled · Model: ${cfg?.music.label}. Enable Background music in Cast & sounds to generate, upload, or choose from library.`
           : info.music.ready
-            ? (info.music.pending ? "Track changed — remix speech tracks to bake into the master audio." : "Background score ready and mixed under the full timeline.")
-            : "Score enabled — generate a track on GPU, upload audio, or choose from library.",
+            ? (info.music.pending ? `Model: ${cfg?.music.label} · Track changed — remix speech tracks to bake into the master audio.` : `Model: ${cfg?.music.label} · Volume ${cfg?.music.volume}% · Loops under the full timeline.`)
+            : `Score enabled (${cfg?.music.label}) — generate a track on GPU, upload audio, or choose from library.`,
         actions: [
           info.music.enabled ? h("button", {
             type: "button", class: "btn btn-small",
@@ -408,8 +504,8 @@ export function createGenerationCenter({
         statusLabel: !info.speech.ready ? "Not spoken" : info.speech.flagged ? `${info.speech.flagged} flagged` : "Mix ready",
         stateClass: !info.speech.ready ? "needs" : info.speech.flagged ? "warn" : "ready",
         detail: info.speech.ready
-          ? `${clock(info.speech.duration)} · ${plural(info.speech.lines, "line")} · ${plural(info.speech.takes, "take")} · Word timing: ${info.speech.timedWords}/${info.speech.lines}.`
-          : "Renders every dialogue line with its Cast voice and mixes sound beds, cues, and music.",
+          ? `${clock(info.speech.duration)} · ${plural(info.speech.lines, "line")} · ${plural(info.speech.takes, "take")} · Word timing: ${info.speech.timedWords}/${info.speech.lines} · Preset: ${cfg?.tts.preset}.`
+          : `Engine: ${info.speech.engineLabel} (${cfg?.tts.preset}) · Renders every dialogue line with its Cast voice and mixes sounds.`,
         actions: [
           h("button", {
             type: "button", class: `btn btn-small${info.speech.ready ? "" : " btn-primary"}`,
@@ -428,7 +524,7 @@ export function createGenerationCenter({
             title: hasGpu ? "Align word-level timestamps for subtitles" : NO_GPU,
             onclick: runAndKeep(() => repairWords()),
           }, "Time words") : null,
-          h("button", {type: "button", class: "btn btn-small", onclick: closeAnd(() => show("mix"))}, "Speech tracks"),
+          h("button", {type: "button", class: "btn btn-small", onclick: closeAnd(() => (openSpeechSettings ? openSpeechSettings() : show("mix")))}, "TTS settings"),
         ],
       }),
     ];
@@ -477,7 +573,7 @@ export function createGenerationCenter({
                 : `Normals ${info.vfx.normalReady}/${info.vfx.drawnStills}`,
           stateClass: !info.vfx.drawnStills ? "idle" : (info.vfx.ready ? "ready" : "needs"),
           detail: info.vfx.drawnStills
-            ? `Depth ${info.vfx.depthReady}/${info.vfx.drawnStills} · Surface normals ${info.vfx.normalEnabled ? `${info.vfx.normalReady}/${info.vfx.drawnStills}` : "Off"} · SAM 3.1 segments ${info.vfx.segmented}/${info.vfx.drawnStills}${info.visuals.motion ? ` · ${plural(info.visuals.motion, "HyperFrame shot")} excluded` : ""}${info.vfx.proposals ? ` · ${info.vfx.proposals} AI suggestions` : ""}.`
+            ? `Depth (${cfg?.depth.label}) ${info.vfx.depthReady}/${info.vfx.drawnStills} · Normals (${cfg?.normal.label}) ${info.vfx.normalEnabled ? `${info.vfx.normalReady}/${info.vfx.drawnStills}` : "Off"} · ${cfg?.segment.label} ${info.vfx.segmented}/${info.vfx.drawnStills}${info.visuals.motion ? ` · ${plural(info.visuals.motion, "HyperFrame shot")} excluded` : ""}${info.vfx.proposals ? ` · ${info.vfx.proposals} AI suggestions` : ""}.`
             : info.visuals.motion
               ? "Pure HyperFrame shots render procedurally and do not require depth maps, normals, or SAM 3.1 masks."
               : "Draw at least one still shot before generating depth maps, normals, or SAM 3.1 masks.",
@@ -526,9 +622,10 @@ export function createGenerationCenter({
       );
     }
 
-    body.replaceChildren(
+    body.replaceChildren(...[
       activeBanner,
       overviewCards,
+      settingsSection,
       h("div", {class: "gen-stages-list"}, ...rows),
       h("div", {class: "gen-center-foot"},
         h("div", {class: "gen-foot-left"},
@@ -540,7 +637,7 @@ export function createGenerationCenter({
           }, "Auto-produce project"),
           h("button", {type: "button", class: "btn btn-small", onclick: closeAnd(() => openBatch())}, "Batch produce…")),
         h("button", {type: "button", class: "btn btn-small", onclick: () => dialog.close()}, "Done")),
-    );
+    ].filter(Boolean));
   }
 
   function open() {
