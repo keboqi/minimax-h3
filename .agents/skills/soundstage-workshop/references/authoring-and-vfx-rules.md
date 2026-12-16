@@ -1,0 +1,98 @@
+# Soundstage Authoring, VFX, HyperFrame & Export Rules
+
+Exact invariants learned from full production runs on Prism Soundstage.
+
+---
+
+## 0. Mandatory Script, Cast & Shot-Plan Format (Read Before Authoring)
+
+Never invent custom syntax or ad-hoc schemas when creating a Soundstage project. Always follow the repo's built-in prompt guides and validate with the real Python parsers:
+
+- **Authoritative guides**:
+  - `prompts/prompt_soundstage.txt` — exact Drama 3 script grammar, `<parallel room="..." stage="..." lead_in="..." tail="...">`, `<sound name="..." loop="true" volume="..." duration="..." role="..." perspective="...">...</sound>`, `<#0.6#>` pauses, `<together>` overlaps, inline reading cues, and cast rules.
+  - `prompts/prompt_soundstage_visuals.txt` — shot plan JSON schema (`characters`, `locations`, `props` anchors, `@key` mentions, shot beats, transitions, framing, camera/composition prompts).
+  - `h3_app/soundstage/example_story_showcase.py` — canonical reference implementation of a full multi-speaker project.
+- **Hard script & cast requirements**:
+  1. Every spoken line starts with an exact speaker name defined in `voice_0..voice_N` (`Speaker: ...`); zero unknown speakers (`h3_app.workflows.drama3.text_speakers`).
+  2. Script passes `validate_drama3_text(script)` and `lint_drama3_script(script)` cleanly, and is sufficiently directed (`not under_directed(script)` and `not shallow_direction(script)`).
+  3. Every cast entry has an explicit sex in its voice description (`voices_without_sex(cast) == []`), describes age/timbre/pacing, ends with `"Clean dry studio speech, no music or noise."`, and includes a 2–4 sentence `preview_text`.
+- **Hard shot-plan requirements**:
+  1. Every `@mention` in shot prompts matches a defined key in `characters`, `locations`, or `props`.
+  2. `compile_plan(...)` succeeds cleanly, every shot has reasonable pacing (no 40–75s static filler shots), and `video_style` intentionally matches the story's tone (check `h3_app/soundstage/visual_styles.py`).
+  3. Run `workshop_sync.py validate` and resolve all errors before pushing to Workshop.
+- **Exact persistence API & unspoken plan schema**:
+  - Workspace directory layout expected by `workshop_sync.py` and Soundstage runtime: `outputs/h3/`, `state/`, `input/` (all created via `mkdir(parents=True, exist_ok=True)`).
+  - `h3_app.workspace_store.WorkspaceStore(state_dir).save_soundstage_project(project_name, data)` stores project fields (`title`, `text`, `script_mode="Advanced"`, `voice_<i>_preset="Voice design"`, `voice_<i>_save_name`, `voice_<i>_description`, `voice_<i>_preview_text`, `video_style`, `video_orientation`, `video_engine="gpt_image"`, `video_limit`, `video_story_profile`, `video_planned_video_policy`, `video_enhance_prompt=True`, `video_subtitle_style="rpg"` or `"cinema"`, `video_avatar_size=50`, `video_dialogue_opacity=30`).
+  - Obtain `audio = Path(result_path) if result_path else planning_audio(project_name, runtime.output_dir)` (from `h3_app.soundstage.results`) and **always call `audio.parent.mkdir(parents=True, exist_ok=True)`** before saving an unspoken plan.
+  - Visual plan schema (`plan` dict):
+    - `characters`, `locations`, `props`: **dicts** mapping lowercase key → visual description string (e.g. `{"elena": "Woman in 30s..."}`), NOT lists.
+    - `shots`: list of dicts, each with `id`, `mode` (`"image"` | `"motion"` | `"hybrid"`), `cue` (0-based spoken cue index; shot 0 must have `cue=0, offset=0.0`), `offset` (`0.0 <= offset < 1.0`), `beat` (concise beat title — required on every shot, including `motion`), `prompt` (image prompt using `@key` references; required on `image`/`hybrid` shots), `transition`, optional `hyperframe`, and optional `video` (`{"enabled": True, "rect": {"preset": "split", "x": 50, "y": 10, "w": 46, "h": 54, "radius": 14}, "window": {"start": 0.5, "end": 5.5}, "prompt": "...", "match_style": True}`). **Unspoken plans must use `cue` + `offset` anchors** (never `start` timestamps).
+  - Render/save HyperFrames into `visuals.stills_dir(audio, runtime.output_dir)` via `hyperframes.render_hyperframe_template(template_id, comp_id=..., duration=..., params=..., video=...)` and `hyperframes.save_hyperframe_bundle(stills_dir, shot_id, html_source, meta=...)`.
+  - Publish the shot plan via `h3_ui.soundstage.project_visuals.save_project_plan(store, project_name, audio, style, limit, plan, runtime=lambda: runtime)` — this atomically writes both the sidecar plan file and `data["visual_plan"]` (`{"style": ..., "limit": ..., "plan": ...}`).
+  - When updating an existing project, **read `data, result_path = store.soundstage_project(name)` first** and merge updates so user-configured avatar bindings (`voice_<i>_avatar_id`, `voice_<i>_avatar_enabled`) and subtitle preferences are preserved.
+
+---
+
+## 1. Universal Subtitle & Avatar Safe Band (`y = 10%..64%`)
+
+Soundstage projects are commonly played and exported with **Cinematic** or **RPG Box** subtitles, smallest avatar (`50%`, `--gd-avatar-scale: 0.5`), and `30%` box opacity (`--gd-box-alpha: 0.30`):
+
+- **Top exclusion zone (`y = 0%..9%`)**: Cinematic top letterbox bar covers `0%..8.25%`. Keep top HUDs, alert pills, quote bars, split panels, and inset videos at **`top >= 10%`**.
+- **Bottom exclusion zone (`y = 68%..100%`)**: RPG Box avatar heads reach `y = 68%` (`bottom: 5%` + `27%` height); Cinematic avatar heads reach `y = 74%`; Classic 2-line captions occupy `y = 78%..95%`.
+- **Safe foreground band**: Keep all HyperFrame titles, callout cards, lower-thirds, timelines, route waypoints, diagrams, and non-full video slots inside **`y = 10%..64%`** (`top >= 10%`, `bottom >= 36%` for `split`/`pip` videos and `bottom >= 32%` for HyperFrame graphics).
+- **Standard video layout presets**:
+  - `full`: `x=0, y=0, w=100, h=100, radius=0` (background video behind a scrim)
+  - `split`: `x=50, y=10, w=46, h=54, radius=14` (pair left panel at `top: 10%; bottom: 36%`)
+  - `pip`: `x=66, y=32, w=30, h=32, radius=14` (leaves `4%` clearance above RPG Box avatar heads)
+  - `inset`: `x=54, y=10, w=40, h=34, radius=14`
+
+---
+
+## 2. HyperFrame Authoring Contract
+
+1. **Offline & deterministic**: Zero external network URLs, CDNs, remote fonts, `fetch()`, `XMLHttpRequest`, `Math.random()`, `Date.now()`, or `setInterval`.
+2. **Timeline hook**: Root element `<div id="stage" data-composition-id="..." data-duration="..." data-alpha="true|false" data-has-video="false" data-authoring="false">`, registering `window.__timelines[id] = { seek(t, opts), pause(), duration() }` and `window.renderHyperframe = (t, opts) => ...`.
+3. **Alpha transparency in dark mode**: Hybrid overlays (`data-alpha="true"`) must set `background: transparent` and `<meta name="color-scheme" content="light">` (`color-scheme: light` matches the host `<iframe>` so Chromium preserves alpha).
+4. **Native video slot rules**:
+   - Place `<div class="hf-video-wrap" data-optional="true" data-full="true|false" data-start="..." data-duration="..." data-trim="...">` with `<video class="hf-video" muted loop playsinline preload="auto">`.
+   - Never overlap foreground text/charts with `.hf-video-wrap` when `data-has-video="true"` or `data-authoring="true"` (unless `data-full="true"` behind a scrim). Only expand panels into the video region under `#stage[data-has-video="false"][data-authoring="false"]`.
+   - Wrap seek timestamps with `% duration` when `video.loop` is true so shots longer than a generated MiniMax H3 clip keep playing smoothly.
+   - For `exact: true` export seeking, always await `video.readyState >= 2` (`loadeddata`/`canplay`) before setting `video.currentTime`.
+5. **Validation**: Always run `h3_app.soundstage.hyperframes.validate_hyperframe_html(html)` — require `ok == True` and `warnings == []`.
+
+---
+
+## 3. Canonical Segment Mask Naming & WebGPU Effect Stacks
+
+- **Canonical mask filename regex**: `/soundstage/api/video/effect-mask` strictly validates mask filenames against:
+  ```text
+  ([\w-]+\.(?:jpg|jpeg|png))\.[0-9a-f]{32}\.region_\d+\.png
+  ```
+  Always name added or replaced RGBA mask PNGs as `<image_filename>.<32hex_digest>.region_<index>.png` inside `<stills_dir>/.effect-masks/`. Non-canonical names (e.g. `.refined.png`) will 404 at runtime!
+- **Inventory reload order**:
+  1. Write refined RGBA masks to `<stills_dir>/.effect-masks/` and assign `data["video_effect_regions"]`.
+  2. Re-run `effects_pass.inventory(...)` with the updated `data` so every new/fixed region gets enriched with MoGe-3 `depth_m`.
+  3. Build `video_effect_stacks` and validate every shot through `effect_enhancement.check_stack(stack, region_ids)`.
+  4. Mark manually refined stacks with `"manual": True` so automatic passes do not overwrite them.
+
+---
+
+## 4. Video Generation & Custom Character Avatars
+
+- **Shot videos**: Use MiniMax H3 (`h3_generation.generate(..., run_context={})`) with live H3 tab settings, slot target resolution (`video_size_for`), `enhance_prompt=True`, and per-video `match_style=True` so B-roll matches drawn stills.
+- **Custom virtual-host avatars (`.bcpuppet`)**:
+  - `partmap` generation is unconditionally routed to **Nano Banana 3** (`DEFAULT_PARTMAP_MODEL = "nano_banana"`).
+  - Local CPU Workshop auto-loads `.env` keys (including lowercase `gemini_api_key` via case-insensitive fallback in `gpt_image_env`).
+  - When syncing a project with custom avatars, transfer both `("soundstage", name, name)` and every bound `("virtual_host", avatar_id, avatar_name)` package so the receiving Workshop has all `.bcpuppet` rigs.
+
+---
+
+## 5. Playback & Browser MP4 Export Checklist
+
+When verifying locally on `http://127.0.0.1:<port>/soundstage/`:
+1. **Layer stacking**: `.stills` is isolated (`z-index: 1; isolation: isolate`); both Classic `.video-caption` and `.gd-overlay` sit at `z-index: 6` above HyperFrames (`3`) and PiP videos (`4`).
+2. **WebGPU eager warm-up**: `renderVideo()` triggers `prepareStageEffects()` on project open so WebGPU compiles in the background before Play is pressed.
+3. **Browser MP4 export**:
+   - All async HyperFrame/video readiness (`syncStageHyperframe(..., {exact: true})`) and `<svg><foreignObject>` rasterization (`vw`/`vh` → `px`) complete **before** `paintStage()` so the WebGPU swap-chain texture never expires before `VideoFrame` capture.
+   - Still-to-still dissolves are skipped across `motion` shots.
+   - RPG Box / Visual Novel / Cinematic exports include word-boundary wrapping and live-matching per-word karaoke highlighting (`#8ee6cf` spoken + `rgba(142, 230, 207, 0.26)` active-word pill).
