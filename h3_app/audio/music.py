@@ -548,6 +548,7 @@ def mix_underscore_bed(
     volume_percent: float = 24.0,
     ducking: bool = True,
     duck_depth_db: float = 6.0,
+    dialogue_activity=None,
 ) -> Path:
     return pcm.mix_underscore_with_speech(
         speech_audio,
@@ -556,6 +557,7 @@ def mix_underscore_bed(
         volume_percent=volume_percent,
         ducking=ducking,
         duck_depth_db=duck_depth_db,
+        dialogue_activity=dialogue_activity,
     )
 
 

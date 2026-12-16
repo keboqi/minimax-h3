@@ -75,27 +75,34 @@ def encode_wav(samples: np.ndarray, rate: int) -> bytes:
     return buffer.getvalue()
 
 
-def save_mp3(samples: np.ndarray, rate: int, target: Path) -> None:
-    """Encode the joined PCM once, publishing only a complete MP3.
+def encode_mp3_from_wav(source_wav: Path, target: Path) -> None:
+    """Encode an existing WAV file once into a constant-bitrate 256k MP3, publishing atomically.
 
     Constant bitrate: browsers seek a variable-bitrate MP3 by estimate and land away from
     the time they report, so the subtitles lit after a click would sit on the wrong speech.
     """
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
     pending = target.with_suffix(".mp3.partial")
     try:
-        with tempfile.TemporaryDirectory(prefix="drama3-audio-") as directory:
-            source = Path(directory) / "joined.wav"
-            source.write_bytes(encode_wav(samples, rate))
-            proc = run_media_process(
-                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(source),
-                 "-c:a", "libmp3lame", "-b:a", "256k", "-f", "mp3", str(pending)],
-                partial_outputs=(pending,),
-            )
-            if proc.returncode != 0 or not pending.is_file() or pending.stat().st_size == 0:
-                raise H3Error(f"TTS MP3 encoding failed: {proc.stderr.strip()}")
-            pending.replace(target)
+        proc = run_media_process(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(source_wav),
+             "-c:a", "libmp3lame", "-b:a", "256k", "-f", "mp3", str(pending)],
+            partial_outputs=(pending,),
+        )
+        if proc.returncode != 0 or not pending.is_file() or pending.stat().st_size == 0:
+            raise H3Error(f"TTS MP3 encoding failed: {proc.stderr.strip()}")
+        pending.replace(target)
     finally:
         pending.unlink(missing_ok=True)
+
+
+def save_mp3(samples: np.ndarray, rate: int, target: Path) -> None:
+    """Encode the joined PCM once, publishing only a complete MP3."""
+    with tempfile.TemporaryDirectory(prefix="drama3-audio-") as directory:
+        source = Path(directory) / "joined.wav"
+        write_wav_streamed(samples, rate, source)
+        encode_mp3_from_wav(source, target)
 
 
 def silent_frames(samples: np.ndarray, rate: int, below_peak_db: float = 30.0) -> np.ndarray:
@@ -210,13 +217,87 @@ def tidy_take(samples: np.ndarray, rate: int) -> np.ndarray:
     voiced = np.flatnonzero(~silent)
     pad = int(EDGE_PAD_SECONDS / FRAME_SECONDS)
     first, last = max(0, voiced[0] - pad), min(len(silent), voiced[-1] + 1 + pad)
-    trimmed = np.array(samples[first * size:last * size], dtype=np.float32)
+    end_sample = len(samples) if last >= len(silent) else last * size
+    trimmed = np.array(samples[first * size:end_sample], dtype=np.float32)
     fade = min(int(EDGE_FADE_SECONDS * rate), len(trimmed) // 4)
     if fade > 0:
         ramp = np.sin(np.linspace(0.0, np.pi / 2, fade, dtype=np.float32)) ** 2
         trimmed[:fade] *= ramp
         trimmed[-fade:] *= ramp[::-1]
     return shorten_pauses(trimmed, rate, longer_than=MAX_INTERNAL_GAP, keep=KEPT_GAP)
+
+
+def condition_speech_take(samples: np.ndarray, rate: int) -> np.ndarray:
+    """Length-preserving speech conditioning: remove DC offset and subsonic rumble (< 45 Hz).
+
+    Runs after ``tidy_take`` and alignment so cached alignment digests remain untouched while
+    downstream compression, distortion, rooms, and limiting receive a clean baseline.
+    """
+    from scipy import signal
+
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size < 16 or rate <= 0:
+        return arr
+    mean = float(np.mean(arr, dtype=np.float64))
+    cleaned = arr - np.float32(mean) if abs(mean) > 1e-6 else arr
+    cutoff = 45.0 / (0.5 * rate)
+    if 1e-4 < cutoff < 0.9:
+        sos = signal.butter(2, cutoff, btype="highpass", output="sos")
+        cleaned = signal.sosfilt(sos, cleaned, axis=0).astype(np.float32, copy=False)
+    return cleaned
+
+
+def biquad_low_shelf(cutoff_hz: float, gain_db: float, rate: int, q: float = 0.70710678) -> np.ndarray | None:
+    """RBJ audio-EQ low-shelf filter as a single second-order section, or None if identity/invalid."""
+    if rate <= 0 or abs(gain_db) < 1e-4 or not (0.0 < cutoff_hz < 0.49 * rate):
+        return None
+    a = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * np.pi * cutoff_hz / rate
+    cos_w0, sin_w0 = np.cos(w0), np.sin(w0)
+    alpha = sin_w0 / (2.0 * max(q, 0.05))
+    sq = 2.0 * np.sqrt(a) * alpha
+    b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + sq)
+    b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0)
+    b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - sq)
+    a0 = (a + 1.0) + (a - 1.0) * cos_w0 + sq
+    a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0)
+    a2 = (a + 1.0) + (a - 1.0) * cos_w0 - sq
+    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+
+
+def biquad_high_shelf(cutoff_hz: float, gain_db: float, rate: int, q: float = 0.70710678) -> np.ndarray | None:
+    """RBJ audio-EQ high-shelf filter as a single second-order section, or None if identity/invalid."""
+    if rate <= 0 or abs(gain_db) < 1e-4 or not (0.0 < cutoff_hz < 0.49 * rate):
+        return None
+    a = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * np.pi * cutoff_hz / rate
+    cos_w0, sin_w0 = np.cos(w0), np.sin(w0)
+    alpha = sin_w0 / (2.0 * max(q, 0.05))
+    sq = 2.0 * np.sqrt(a) * alpha
+    b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + sq)
+    b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)
+    b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - sq)
+    a0 = (a + 1.0) - (a - 1.0) * cos_w0 + sq
+    a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)
+    a2 = (a + 1.0) - (a - 1.0) * cos_w0 - sq
+    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+
+
+def biquad_peak(cutoff_hz: float, gain_db: float, rate: int, q: float = 1.0) -> np.ndarray | None:
+    """RBJ audio-EQ peaking filter as a single second-order section, or None if identity/invalid."""
+    if rate <= 0 or abs(gain_db) < 1e-4 or not (0.0 < cutoff_hz < 0.49 * rate):
+        return None
+    a = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * np.pi * cutoff_hz / rate
+    cos_w0, sin_w0 = np.cos(w0), np.sin(w0)
+    alpha = sin_w0 / (2.0 * max(q, 0.05))
+    b0 = 1.0 + alpha * a
+    b1 = -2.0 * cos_w0
+    b2 = 1.0 - alpha * a
+    a0 = 1.0 + alpha / a
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha / a
+    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
 
 
 def apply_edge_fade(
@@ -286,6 +367,72 @@ def active_level_db(samples: np.ndarray, rate: int) -> float | None:
     size = max(1, int(rate * FRAME_SECONDS))
     frames = samples[: silent.size * size].reshape(-1, size)[~silent].astype(np.float64)
     return float(10.0 * np.log10(max(np.mean(frames ** 2), 1e-12)))
+
+
+def k_weighted_active_db(samples: np.ndarray, rate: int, *, active_mask: np.ndarray | None = None) -> tuple[float | None, int]:
+    """BS.1770 K-weighted active loudness (dB) and voiced sample count for mono or stereo audio.
+
+    When ``active_mask`` (boolean per ``FRAME_SECONDS`` frame) is supplied, energy is measured
+    on those exact frames (e.g. matching an effected take against the dry voice's speaking mask).
+    """
+    from scipy import signal
+
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0 or rate <= 0:
+        return None, 0
+    size = max(1, int(rate * FRAME_SECONDS))
+    if active_mask is None:
+        mono = np.sqrt(np.mean(arr.astype(np.float64) ** 2, axis=1)).astype(np.float32) if arr.ndim == 2 else arr.reshape(-1)
+        silent = silent_frames(mono, rate)
+        active = ~silent
+    else:
+        active = np.asarray(active_mask, dtype=bool)
+    if not active.size or not active.any():
+        return None, 0
+    usable = min(active.size * size, len(arr))
+    frame_count = usable // size
+    if frame_count <= 0:
+        return None, 0
+    active = active[:frame_count]
+    if not active.any():
+        return None, 0
+    sos = k_weighting(rate)
+    data = arr[: frame_count * size].astype(np.float64)
+    weighted = signal.sosfilt(sos, data, axis=0)
+    if weighted.ndim == 2:
+        frames = weighted.reshape(frame_count, size, weighted.shape[1])[active]
+        mean_sq = float(np.mean(np.mean(frames ** 2, axis=2)))
+    else:
+        frames = weighted.reshape(frame_count, size)[active]
+        mean_sq = float(np.mean(frames ** 2))
+    return float(10.0 * np.log10(max(mean_sq, 1e-12))), int(active.sum()) * size
+
+
+def active_rms(samples: np.ndarray, rate: int, *, below_peak_db: float = 25.0) -> float:
+    """RMS of active frames (within ``below_peak_db`` of clip peak RMS) for mono or stereo SFX.
+
+    Prevents sparse one-shot effects with long silent tails from measuring artificially quiet.
+    """
+    arr = np.asarray(samples, dtype=np.float64)
+    if arr.size == 0 or rate <= 0:
+        return 0.0
+    size = max(1, int(rate * FRAME_SECONDS))
+    frame_count = len(arr) // size
+    if frame_count <= 0:
+        return float(np.sqrt(np.mean(arr ** 2)))
+    trimmed = arr[: frame_count * size]
+    if trimmed.ndim == 2:
+        rms_frames = np.sqrt(np.mean(trimmed.reshape(frame_count, size, trimmed.shape[1]) ** 2, axis=(1, 2)))
+    else:
+        rms_frames = np.sqrt(np.mean(trimmed.reshape(frame_count, size) ** 2, axis=1))
+    peak = float(rms_frames.max())
+    if peak <= 1e-9:
+        return 0.0
+    threshold = max(10.0 ** (-65.0 / 20.0), peak * (10.0 ** (-below_peak_db / 20.0)))
+    active = rms_frames >= threshold
+    if not active.any():
+        return float(np.sqrt(np.mean(arr ** 2)))
+    return float(np.sqrt(np.mean(rms_frames[active] ** 2)))
 
 
 def resample_audio(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
@@ -423,44 +570,71 @@ DUCK_RELEASE_SECONDS = 0.6
 # Speech stays "on" this long after it stops, so a bed holds its dip through breaths and
 # short turn gaps instead of pumping up between every phrase.
 DUCK_HOLD_SECONDS = 0.35
+DUCK_LOOKAHEAD_SECONDS = 0.035  # pre-duck slightly so opening consonants hit an already-dipped bed
 DUCK_FRAME_SECONDS = 0.01
 
 
-def speech_duck_gain(speech: np.ndarray, rate: int, *, depth_db: float = DUCK_DEPTH_DB,
-                     attack: float = DUCK_ATTACK_SECONDS, release: float = DUCK_RELEASE_SECONDS,
-                     hold: float = DUCK_HOLD_SECONDS) -> np.ndarray:
-    """Per-sample gain for sound tracks: ``depth_db`` lower while ``speech`` is audible.
+def frame_rms_envelope(samples: np.ndarray, rate: int, frame_seconds: float = DUCK_FRAME_SECONDS) -> np.ndarray:
+    """Compact per-frame RMS envelope (channel-power invariant for stereo) at ``1 / frame_seconds`` Hz."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0 or rate <= 0:
+        return np.zeros(0, dtype=np.float32)
+    frame = max(1, int(rate * frame_seconds))
+    count = -(-len(arr) // frame)
+    out = np.empty(count, dtype=np.float32)
+    step = frame * 100
+    channels = arr.shape[1] if arr.ndim == 2 else 1
+    for start in range(0, len(arr), step):
+        block = arr[start:start + step]
+        frames = -(-len(block) // frame)
+        if arr.ndim == 2:
+            padded = np.zeros((frames * frame, channels), dtype=np.float64)
+            padded[:len(block)] = block
+            rms = np.sqrt(np.mean(padded.reshape(frames, frame, channels) ** 2, axis=(1, 2)))
+        else:
+            padded = np.zeros(frames * frame, dtype=np.float64)
+            padded[:len(block)] = block
+            rms = np.sqrt(np.mean(padded.reshape(frames, frame) ** 2, axis=1))
+        first = start // frame
+        out[first:first + frames] = rms.astype(np.float32)
+    return out
 
-    A sidechain envelope follower: 10 ms frames above the silence floor pull the
-    gain down over ``attack``, hold it for ``hold`` after speech stops, then let it
-    recover over ``release``.
-    """
-    samples = np.asarray(speech, dtype=np.float32).reshape(-1)
-    if samples.size == 0 or rate <= 0:
-        return np.ones(samples.size, dtype=np.float32)
-    centers, gains = speech_duck_curve(samples, rate, samples.size,
-                                       depth_db=depth_db, attack=attack, release=release, hold=hold)
-    return np.interp(np.arange(samples.size), centers, gains).astype(np.float32)
 
-
-def speech_duck_curve(samples: np.ndarray, rate: int, sample_count: int, *,
-                      depth_db: float = DUCK_DEPTH_DB, attack: float = DUCK_ATTACK_SECONDS,
-                      release: float = DUCK_RELEASE_SECONDS, hold: float = DUCK_HOLD_SECONDS,
-                      speech_gain: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
-    """Return gain control points, treating samples beyond the speech track as silence."""
+def speech_duck_curve_from_rms(
+    rms_frames: np.ndarray,
+    rate: int,
+    sample_count: int,
+    *,
+    depth_db: float = DUCK_DEPTH_DB,
+    attack: float = DUCK_ATTACK_SECONDS,
+    release: float = DUCK_RELEASE_SECONDS,
+    hold: float = DUCK_HOLD_SECONDS,
+    lookahead: float = DUCK_LOOKAHEAD_SECONDS,
+    speech_gain: float = 1.0,
+    adaptive_floor: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute ducking gain control points from a precomputed ``DUCK_FRAME_SECONDS`` RMS envelope."""
     frame = max(1, int(rate * DUCK_FRAME_SECONDS))
     count = -(-sample_count // frame)
-    speaking = np.zeros(count, dtype=bool)
-    samples = samples[:sample_count]
-    step = frame * 100
-    for start in range(0, samples.size, step):
-        block = samples[start:start + step]
-        frames = -(-block.size // frame)
-        padded = np.zeros(frames * frame, dtype=np.float64)
-        padded[:block.size] = block
-        rms = np.sqrt(np.mean(padded.reshape(frames, frame) ** 2, axis=1)) * speech_gain
-        first = start // frame
-        speaking[first:first + frames] = 20.0 * np.log10(np.maximum(rms, 1e-10)) > SILENCE_DBFS
+    if count <= 0:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
+    rms = np.zeros(count, dtype=np.float64)
+    usable = min(count, len(rms_frames))
+    if usable > 0:
+        rms[:usable] = np.asarray(rms_frames[:usable], dtype=np.float64) * float(speech_gain)
+    rms_db = 20.0 * np.log10(np.maximum(rms, 1e-10))
+    threshold_db = SILENCE_DBFS
+    if adaptive_floor and usable > 0:
+        peak_db = float(np.max(rms_db[:usable]))
+        if peak_db > -65.0:
+            threshold_db = max(-58.0, min(SILENCE_DBFS, peak_db - 28.0))
+    speaking = rms_db > threshold_db
+    look_frames = int(round(max(0.0, lookahead) / DUCK_FRAME_SECONDS))
+    if look_frames > 0 and speaking.any() and look_frames < count:
+        # Extend speech activity slightly early so beds dip smoothly before opening consonants.
+        extended = speaking.copy()
+        extended[:-look_frames] |= speaking[look_frames:]
+        speaking = extended
     held = int(round(hold / DUCK_FRAME_SECONDS))
     if held > 0 and speaking.any():
         # Frames since speech was last heard; within the hold they still count as speaking.
@@ -479,6 +653,151 @@ def speech_duck_curve(samples: np.ndarray, rate: int, sample_count: int, *,
     return (np.arange(count) + 0.5) * frame, gains
 
 
+def speech_duck_gain(speech: np.ndarray, rate: int, *, depth_db: float = DUCK_DEPTH_DB,
+                     attack: float = DUCK_ATTACK_SECONDS, release: float = DUCK_RELEASE_SECONDS,
+                     hold: float = DUCK_HOLD_SECONDS, lookahead: float = DUCK_LOOKAHEAD_SECONDS) -> np.ndarray:
+    """Per-sample gain for sound tracks: ``depth_db`` lower while ``speech`` is audible.
+
+    A lookahead sidechain envelope follower: 10 ms frames above the silence floor pull the
+    gain down over ``attack`` (starting ``lookahead`` early), hold it for ``hold`` after
+    speech stops, then let it recover over ``release``. Accepts mono or stereo speech.
+    """
+    samples = np.asarray(speech, dtype=np.float32)
+    sample_count = len(samples) if samples.ndim >= 1 else 0
+    if sample_count == 0 or rate <= 0:
+        return np.ones(sample_count, dtype=np.float32)
+    centers, gains = speech_duck_curve(samples, rate, sample_count,
+                                       depth_db=depth_db, attack=attack, release=release,
+                                       hold=hold, lookahead=lookahead)
+    return np.interp(np.arange(sample_count), centers, gains).astype(np.float32)
+
+
+def speech_duck_gain_from_rms(
+    rms_frames: np.ndarray,
+    rate: int,
+    sample_count: int,
+    *,
+    depth_db: float = DUCK_DEPTH_DB,
+    attack: float = DUCK_ATTACK_SECONDS,
+    release: float = DUCK_RELEASE_SECONDS,
+    hold: float = DUCK_HOLD_SECONDS,
+    lookahead: float = DUCK_LOOKAHEAD_SECONDS,
+) -> np.ndarray:
+    """Per-sample ducking gain synthesized directly from a 100 Hz RMS envelope."""
+    if sample_count <= 0 or rate <= 0:
+        return np.ones(max(0, sample_count), dtype=np.float32)
+    centers, gains = speech_duck_curve_from_rms(
+        rms_frames, rate, sample_count,
+        depth_db=depth_db, attack=attack, release=release, hold=hold, lookahead=lookahead,
+    )
+    return np.interp(np.arange(sample_count), centers, gains).astype(np.float32)
+
+
+def speech_duck_curve(samples: np.ndarray, rate: int, sample_count: int, *,
+                      depth_db: float = DUCK_DEPTH_DB, attack: float = DUCK_ATTACK_SECONDS,
+                      release: float = DUCK_RELEASE_SECONDS, hold: float = DUCK_HOLD_SECONDS,
+                      lookahead: float = DUCK_LOOKAHEAD_SECONDS,
+                      speech_gain: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+    """Return gain control points, treating samples beyond the speech track as silence."""
+    arr = np.asarray(samples, dtype=np.float32)
+    rms = frame_rms_envelope(arr[:sample_count], rate, DUCK_FRAME_SECONDS)
+    return speech_duck_curve_from_rms(
+        rms, rate, sample_count,
+        depth_db=depth_db, attack=attack, release=release, hold=hold, lookahead=lookahead,
+        speech_gain=speech_gain,
+    )
+
+
+def _lr4_split(arr: np.ndarray, cutoff_hz: float, rate: int) -> tuple[np.ndarray, np.ndarray]:
+    """Phase-coherent Linkwitz-Riley 4th-order lowpass + highpass split (sums to flat 0 dB allpass)."""
+    from scipy import signal
+
+    wn = min(max(cutoff_hz / (0.5 * rate), 1e-4), 0.99)
+    sos_lp = signal.butter(2, wn, btype="lowpass", output="sos")
+    sos_hp = signal.butter(2, wn, btype="highpass", output="sos")
+    lp = signal.sosfilt(np.vstack([sos_lp, sos_lp]), arr, axis=0)
+    hp = signal.sosfilt(np.vstack([sos_hp, sos_hp]), arr, axis=0)
+    return lp, hp
+
+
+def _lr4_allpass_sos(cutoff_hz: float, rate: int) -> np.ndarray:
+    """2nd-order allpass matching the phase shift of an LR4 split at ``cutoff_hz``."""
+    from scipy import signal
+
+    wn = min(max(cutoff_hz / (0.5 * rate), 1e-4), 0.99)
+    sos = signal.butter(2, wn, btype="lowpass", output="sos")
+    a0, a1, a2 = sos[0, 3], sos[0, 4], sos[0, 5]
+    return np.array([[a2, a1, a0, a0, a1, a2]], dtype=np.float64)
+
+
+def spectral_duck(
+    arr: np.ndarray,
+    duck_env: np.ndarray,
+    rate: int,
+    *,
+    bed: bool,
+    duck_depth_db: float = DUCK_DEPTH_DB,
+    bed_duck_db: float = 7.0,
+    low_hz: float = 200.0,
+    low_share: float = 0.4,
+    presence_band_hz: tuple[float, float] = (1000.0, 4000.0),
+    oneshot_band_hz: tuple[float, float] = (500.0, 3000.0),
+    oneshot_duck_db: float = 3.5,
+) -> np.ndarray:
+    """Phase-coherent Linkwitz-Riley 4th-order (LR4) multiband sidechain ducking.
+
+    Zero phase cancellation or out-of-band boost humps when bands recombine. Beds keep
+    low-end warmth (< ``low_hz``) dipping gently and carve the ``presence_band_hz`` vocal
+    intelligibility band cleanly to ``duck_depth_db`` while body/air dip ``bed_duck_db``.
+    One-shots keep transients intact and gently carve ``oneshot_band_hz`` during speech.
+    """
+    from scipy import signal
+
+    if not len(arr) or rate <= 0:
+        return arr
+    env = np.asarray(duck_env[: len(arr)], dtype=np.float32)
+    if env.size == 0 or float(np.min(env)) >= 0.9995:
+        return arr
+    nyq = 0.5 * rate
+    data = np.asarray(arr, dtype=np.float64)
+    if bed:
+        broad = env ** (bed_duck_db / max(duck_depth_db, 1e-3))
+        if nyq <= presence_band_hz[1] or len(arr) <= 16:
+            return (arr * along_frames(broad, arr)).astype(np.float32, copy=False)
+        low_edge, high_edge = presence_band_hz
+        sub_mid, super_mid = _lr4_split(data, low_edge, rate)
+        pres, high = _lr4_split(super_mid, high_edge, rate)
+        if nyq > low_hz and low_hz < low_edge:
+            low, lowmid = _lr4_split(sub_mid, low_hz, rate)
+            ap_high = _lr4_allpass_sos(high_edge, rate)
+            ap_low = _lr4_allpass_sos(low_hz, rate)
+            low = signal.sosfilt(ap_high, low, axis=0)
+            lowmid = signal.sosfilt(ap_high, lowmid, axis=0)
+            pres = signal.sosfilt(ap_low, pres, axis=0)
+            high = signal.sosfilt(ap_low, high, axis=0)
+            g_low = env ** low_share
+            out = (
+                low * along_frames(g_low, low)
+                + (lowmid + high) * along_frames(broad, lowmid)
+                + pres * along_frames(env, pres)
+            )
+        else:
+            ap_high = _lr4_allpass_sos(high_edge, rate)
+            sub_mid = signal.sosfilt(ap_high, sub_mid, axis=0)
+            out = (sub_mid + high) * along_frames(broad, sub_mid) + pres * along_frames(env, pres)
+        return out.astype(np.float32, copy=False)
+
+    low_edge, high_edge = oneshot_band_hz
+    if nyq <= high_edge or len(arr) <= 16:
+        return arr
+    sub_f, super_f = _lr4_split(data, low_edge, rate)
+    formant, above_f = _lr4_split(super_f, high_edge, rate)
+    sub_f = signal.sosfilt(_lr4_allpass_sos(high_edge, rate), sub_f, axis=0)
+    formant_gain = env ** (oneshot_duck_db / max(duck_depth_db, 1e-3))
+    out = sub_f + above_f + formant * along_frames(formant_gain, formant)
+    return out.astype(np.float32, copy=False)
+
+
 # Loudness of the finished mix (ITU-R BS.1770). A mono file plays on both speakers,
 # about 3 LU louder than it measures, so -19 LUFS mono matches the usual -16 LUFS stereo.
 TARGET_LUFS = -16.0
@@ -488,10 +807,12 @@ PEAK_CEILING_DBFS = -1.5  # sample peaks, leaving room for inter-sample and MP3 
 LIMITER_BLOCK_SECONDS = 0.0025
 LIMITER_LOOKAHEAD_SECONDS = 0.005
 LIMITER_RELEASE_SECONDS = 0.08
+LIMITER_FAST_RELEASE_SECONDS = 0.035
+LIMITER_SLOW_RELEASE_SECONDS = 0.12
 LEVEL_CHUNK_STEPS = 600  # blocks per piece when metering or limiting a long mix
 
 
-def _k_weighting(rate: int) -> np.ndarray:
+def k_weighting(rate: int) -> np.ndarray:
     """BS.1770 K-weighting (high shelf, then high-pass) as second-order sections for ``rate``.
 
     The analog prototypes behind the standard's 48 kHz coefficients, re-discretized for ``rate``.
@@ -508,6 +829,9 @@ def _k_weighting(rate: int) -> np.ndarray:
     norm = 1.0 + k / q + k * k
     highpass = [1.0, -2.0, 1.0, 1.0, 2.0 * (k * k - 1.0) / norm, (1.0 - k / q + k * k) / norm]
     return np.array([shelf, highpass], dtype=np.float64)
+
+
+_k_weighting = k_weighting
 
 
 def integrated_loudness(samples: np.ndarray, rate: int) -> float | None:
@@ -540,73 +864,152 @@ def integrated_loudness(samples: np.ndarray, rate: int) -> float | None:
     return float(-0.691 + 10.0 * np.log10(np.mean(z)))
 
 
-def limit_peaks(samples: np.ndarray, rate: int, ceiling_db: float = PEAK_CEILING_DBFS) -> np.ndarray:
-    """Look-ahead peak limiter: gain falls just before a peak and recovers smoothly after it."""
+def limit_peaks(
+    samples: np.ndarray,
+    rate: int,
+    ceiling_db: float = PEAK_CEILING_DBFS,
+    *,
+    true_peak: bool = True,
+    inplace: bool = False,
+) -> np.ndarray:
+    """True-peak lookahead limiter with smooth cosine attack and dual-stage release.
+
+    Blocks approaching ``ceiling_db`` are 4x-oversampled to detect inter-sample peaks before
+    MP3 encoding, gain drops smoothly across the lookahead window, and isolated spikes recover
+    faster than sustained peaks to prevent pumping.
+    """
+    from scipy import signal as scipy_signal
     from scipy.ndimage import minimum_filter1d
 
-    samples = np.asarray(samples, dtype=np.float32)
-    samples = samples if samples.ndim == 2 else samples.reshape(-1)
+    arr = np.asarray(samples, dtype=np.float32)
+    arr = arr if arr.ndim == 2 else arr.reshape(-1)
     ceiling = float(10.0 ** (ceiling_db / 20.0))
-    if not samples.size or float(np.max(np.abs(samples))) <= ceiling:
-        return samples
+    if not arr.size:
+        return arr
+    sample_max = float(np.max(np.abs(arr)))
+    if sample_max <= ceiling * (0.72 if true_peak else 1.0):
+        return arr
     size = max(1, int(rate * LIMITER_BLOCK_SECONDS))
-    count = -(-len(samples) // size)
-    padded = np.zeros(count * size, dtype=np.float32)
-    # Linked channels: one gain for both keeps a voice where it was placed.
-    padded[: len(samples)] = np.abs(samples).max(axis=1) if samples.ndim == 2 else np.abs(samples)
-    peaks = padded.reshape(count, size).max(axis=1)
+    count = -(-len(arr) // size)
+    peaks = np.empty(count, dtype=np.float32)
+    piece_blocks = LEVEL_CHUNK_STEPS
+    for first in range(0, count, piece_blocks):
+        last = min(first + piece_blocks, count)
+        start, stop = first * size, min(last * size, len(arr))
+        chunk = arr[start:stop]
+        padded = np.zeros((last - first) * size, dtype=np.float32)
+        padded[: len(chunk)] = np.abs(chunk).max(axis=1) if chunk.ndim == 2 else np.abs(chunk)
+        peaks[first:last] = padded.reshape(last - first, size).max(axis=1)
+
+    if true_peak and rate > 0:
+        # 4x oversample only contiguous spans that cross 72% of ceiling, catching inter-sample peaks cheaply.
+        hot = peaks > ceiling * 0.72
+        if hot.any():
+            for run_start, run_end in frame_runs(hot):
+                pad_s = max(0, run_start * size - 16)
+                pad_e = min(len(arr), run_end * size + 16)
+                seg = arr[pad_s:pad_e]
+                if len(seg) < 8:
+                    continue
+                up = scipy_signal.resample_poly(seg, 4, 1, axis=0)
+                up_abs = np.abs(up).max(axis=1) if up.ndim == 2 else np.abs(up)
+                lead_up = (run_start * size - pad_s) * 4
+                for blk in range(run_start, run_end):
+                    u0 = lead_up + (blk - run_start) * size * 4
+                    u1 = min(len(up_abs), u0 + size * 4)
+                    if u1 > u0:
+                        tp = float(up_abs[u0:u1].max())
+                        if tp > peaks[blk]:
+                            peaks[blk] = tp
+
+    if float(peaks.max()) <= ceiling:
+        return arr
+
     needed = np.minimum(1.0, ceiling / np.maximum(peaks, 1e-9))
-    # Each block also covers its neighbours, so gain interpolated between blocks never overshoots.
     reach = max(1, -(-int(rate * LIMITER_LOOKAHEAD_SECONDS) // size))
-    needed = minimum_filter1d(needed, size=2 * reach + 1, mode="nearest")
-    recover = 1.0 - float(np.exp(-LIMITER_BLOCK_SECONDS / LIMITER_RELEASE_SECONDS))
+    held = minimum_filter1d(needed, size=2 * reach + 1, mode="nearest")
+
+    # Smooth cosine lookahead attack into dips + dual-stage release (fast on brief spikes, slower on sustained GR).
+    fast_rec = 1.0 - float(np.exp(-LIMITER_BLOCK_SECONDS / LIMITER_FAST_RELEASE_SECONDS))
+    slow_rec = 1.0 - float(np.exp(-LIMITER_BLOCK_SECONDS / LIMITER_SLOW_RELEASE_SECONDS))
     gains = np.empty(count, dtype=np.float64)
-    gain = 1.0
-    for index, target in enumerate(needed):
-        gain = target if target < gain else gain + (target - gain) * recover
-        gains[index] = gain
+    fast_g = 1.0
+    slow_g = 1.0
+    for index, target in enumerate(held):
+        fast_g = target if target < fast_g else fast_g + (target - fast_g) * fast_rec
+        slow_g = target if target < slow_g else slow_g + (target - slow_g) * slow_rec
+        # Blend fast/slow so brief peaks recover crisply while heavy sustained limiting stays smooth.
+        gains[index] = min(fast_g, 0.65 * fast_g + 0.35 * slow_g)
+
+    # Cosine smoothing kernel over the lookahead attack transition (never raises gain above held target).
+    if reach >= 2 and count > 2 * reach:
+        kernel = np.hanning(2 * reach + 1)
+        kernel /= kernel.sum()
+        smoothed = np.convolve(np.pad(gains, reach, mode="edge"), kernel, mode="valid")
+        gains = np.minimum(gains, smoothed)
+
     centers = (np.arange(count) + 0.5) * size
-    out = np.empty_like(samples)
+    out = arr if (inplace and arr.flags.writeable) else np.empty_like(arr)
     piece = LEVEL_CHUNK_STEPS * size
-    for start in range(0, len(samples), piece):
-        stop = min(start + piece, len(samples))
+    for start in range(0, len(arr), piece):
+        stop = min(start + piece, len(arr))
         envelope = np.interp(np.arange(start, stop), centers, gains).astype(np.float32)
-        out[start:stop] = np.clip(samples[start:stop] * along_frames(envelope, samples), -ceiling, ceiling)
+        np.multiply(arr[start:stop], along_frames(envelope, arr), out=out[start:stop])
+        np.clip(out[start:stop], -ceiling, ceiling, out=out[start:stop])
     return out
 
 
-def master(samples: np.ndarray, rate: int, target_lufs: float | None = None) -> np.ndarray:
-    """Bring the finished mix to ``target_lufs`` and keep its peaks under the ceiling.
+def master(
+    samples: np.ndarray,
+    rate: int,
+    target_lufs: float | None = None,
+    *,
+    loudness: float | None = None,
+    inplace: bool = False,
+) -> np.ndarray:
+    """Bring the finished mix to ``target_lufs`` and keep its true peaks under the ceiling.
 
     The target defaults to ``TARGET_LUFS`` for stereo and ``TARGET_LUFS_MONO`` for mono.
     One gain for the whole piece keeps whispers, shouts and scene levels as mixed.
     """
-    samples = np.asarray(samples, dtype=np.float32)
-    samples = samples if samples.ndim == 2 else samples.reshape(-1)
+    arr = np.asarray(samples, dtype=np.float32)
+    arr = arr if arr.ndim == 2 else arr.reshape(-1)
     if target_lufs is None:
-        target_lufs = TARGET_LUFS if samples.ndim == 2 else TARGET_LUFS_MONO
-    loudness = integrated_loudness(samples, rate)
-    if loudness is not None:
-        gain_db = min(target_lufs - loudness, MAX_LOUDNESS_GAIN_DB)
-        samples = samples * float(10.0 ** (gain_db / 20.0))
-    return limit_peaks(samples, rate)
+        target_lufs = TARGET_LUFS if arr.ndim == 2 else TARGET_LUFS_MONO
+    measured = integrated_loudness(arr, rate) if loudness is None else loudness
+    if measured is not None:
+        gain_db = min(target_lufs - measured, MAX_LOUDNESS_GAIN_DB)
+        scale = np.float32(10.0 ** (gain_db / 20.0))
+        if inplace and arr.flags.writeable:
+            arr *= scale
+        else:
+            arr = arr * scale
+    return limit_peaks(arr, rate, inplace=inplace)
 
 
 FITTED_AUDIO_RATE = 44100
 
 
-def write_wav(samples: np.ndarray, rate: int, target: Path) -> Path:
-    """Atomically write float32 mono or stereo samples as PCM16 WAV via a same-directory temp file."""
+def write_wav_streamed(samples: np.ndarray, rate: int, target: Path, *, chunk_seconds: float = 2.0) -> Path:
+    """Atomically stream float32 mono or stereo samples to PCM16 WAV without a full-file BytesIO copy."""
     import os
     import time
     import uuid
 
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    data = encode_wav(samples, int(rate))
+    arr = np.asarray(samples)
+    channels = 1 if arr.ndim == 1 else arr.shape[1]
+    block = max(1024, int(round(chunk_seconds * max(int(rate), 1))))
     scratch = target.with_name(f".{target.stem}.{uuid.uuid4().hex[:8]}.wav.tmp")
     try:
-        scratch.write_bytes(data)
+        with wave.open(str(scratch), "wb") as out:
+            out.setnchannels(channels)
+            out.setsampwidth(2)
+            out.setframerate(int(rate))
+            for start in range(0, len(arr), block):
+                pcm = (np.clip(arr[start:start + block], -1.0, 1.0) * 32767.0).astype("<i2")
+                out.writeframes(pcm.tobytes())
         for attempt in range(10):
             try:
                 os.replace(scratch, target)
@@ -619,6 +1022,11 @@ def write_wav(samples: np.ndarray, rate: int, target: Path) -> Path:
         scratch.unlink(missing_ok=True)
         raise
     return target
+
+
+def write_wav(samples: np.ndarray, rate: int, target: Path) -> Path:
+    """Atomically write float32 mono or stereo samples as PCM16 WAV via a same-directory temp file."""
+    return write_wav_streamed(samples, rate, target)
 
 
 def read_wav_slice(path: Path, start: float, end: float, *, target_rate: int = FITTED_AUDIO_RATE) -> np.ndarray:
@@ -663,6 +1071,18 @@ def extract_mono_wav(source: str | Path, target: Path, *, sample_rate: int = 160
     return target
 
 
+def _probe_wav_rate(path: Path) -> int | None:
+    try:
+        with wave.open(str(path), "rb") as src:
+            rate = int(src.getframerate())
+            return rate if rate > 0 else None
+    except Exception:
+        return None
+
+
+UNDERSCORE_TARGET_LUFS = -14.0
+
+
 def mix_underscore_with_speech(
     speech_source: Path,
     music_cue: Path,
@@ -671,27 +1091,71 @@ def mix_underscore_with_speech(
     volume_percent: float = 24.0,
     ducking: bool = True,
     duck_depth_db: float = 6.0,
-    crossfade_seconds: float = 0.18,
-    sample_rate: int = 48000,
+    crossfade_seconds: float = 0.75,
+    sample_rate: int | None = None,
+    dialogue_activity: np.ndarray | None = None,
 ) -> Path:
-    """Loop an instrumental underscore to match speech length, optionally duck under speech, and encode MP3."""
-    base = load_audio_file(Path(speech_source), sample_rate, stereo=True)
-    cue = load_audio_file(Path(music_cue), sample_rate, stereo=True)
+    """Loop a loudness-calibrated instrumental underscore under speech with spectral ducking and encode MP3.
+
+    Preserves ``speech_source``'s native WAV sample rate when ``sample_rate`` is omitted (falling back
+    to 44100 Hz), calibrates the music cue to ``UNDERSCORE_TARGET_LUFS`` before ``volume_percent``,
+    and applies phase-coherent LR4 spectral ducking (``duck_depth_db`` broadband body dip plus an
+    extra 4 dB vocal-presence carve at 1–4 kHz) driven by ``dialogue_activity`` when supplied or a
+    stereo speech-band detector otherwise.
+    """
+    from scipy import signal
+
+    source_path = Path(speech_source)
+    rate = int(sample_rate) if sample_rate else (_probe_wav_rate(source_path) or FITTED_AUDIO_RATE)
+    base = load_audio_file(source_path, rate, stereo=True)
+    cue = load_audio_file(Path(music_cue), rate, stereo=True)
     if not len(base) or not len(cue):
         raise H3Error("The speech audio or its background music contains no audio.")
-    bed = loop_to_length(cue, len(base), sample_rate, crossfade=crossfade_seconds)
-    bed = bed * (float(volume_percent) / 100.0)
+    cue_lufs = integrated_loudness(cue, rate)
+    if cue_lufs is not None:
+        cue_gain_db = float(np.clip(UNDERSCORE_TARGET_LUFS - cue_lufs, -5.0, 14.0))
+        gain = float(10.0 ** (cue_gain_db / 20.0))
+        cue_peak = float(np.max(np.abs(cue)))
+        if cue_peak > 1e-6:
+            gain = min(gain, 0.95 / cue_peak)
+        cue = (cue * np.float32(gain)).astype(np.float32, copy=False)
+    bed = loop_to_length(cue, len(base), rate, crossfade=crossfade_seconds)
+    bed = bed * np.float32(float(volume_percent) / 100.0)
     if ducking:
-        activity = np.maximum(np.abs(base[:, 0]), np.abs(base[:, 1]))
-        bed = bed * speech_duck_gain(activity, sample_rate, depth_db=duck_depth_db)[:, None]
-    fade = min(int(0.35 * sample_rate), len(bed) // 2)
+        depth = max(float(duck_depth_db), 1.0)
+        presence_depth = depth + 4.0
+        if dialogue_activity is not None and len(dialogue_activity) > 0:
+            env = speech_duck_gain_from_rms(dialogue_activity, rate, len(base), depth_db=presence_depth)
+        else:
+            # Per-channel speech-band detection handles centered, hard-panned, and wide/anti-phase audio.
+            nyq = 0.5 * rate
+            if nyq > 3600.0 and len(base) > 16:
+                sos = signal.butter(2, [300.0 / nyq, 3500.0 / nyq], btype="bandpass", output="sos")
+                band = signal.sosfilt(sos, base, axis=0).astype(np.float32, copy=False)
+            else:
+                band = base
+            rms = frame_rms_envelope(band, rate, DUCK_FRAME_SECONDS)
+            if rms.size > 20:
+                floor = float(np.percentile(rms, 20))
+                peak = float(np.percentile(rms, 95))
+                if floor > 10.0 ** (SILENCE_DBFS / 20.0) and peak > floor * 2.2:
+                    # Subtract a steady ambience bed floor without eroding silence-gapped dialogue.
+                    rms = np.maximum(0.0, rms - floor * 1.15)
+            env = speech_duck_gain_from_rms(rms, rate, len(base), depth_db=presence_depth)
+        bed = spectral_duck(
+            bed, env, rate, bed=True,
+            duck_depth_db=presence_depth,
+            bed_duck_db=depth,
+        )
+    fade = min(int(0.35 * rate), len(bed) // 2)
     if fade > 0:
-        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)[:, None]
-        bed[:fade] *= ramp
-        bed[-fade:] *= ramp[::-1]
+        theta = np.linspace(0.0, np.pi / 2, fade, dtype=np.float32)[:, None]
+        bed[:fade] *= np.sin(theta)
+        bed[-fade:] *= np.cos(theta)
     target_mp3 = Path(target_mp3)
     target_mp3.parent.mkdir(parents=True, exist_ok=True)
-    save_mp3(limit_peaks(base + bed, sample_rate), sample_rate, target_mp3)
+    mixed = base + bed
+    save_mp3(limit_peaks(mixed, rate, inplace=True), rate, target_mp3)
     return target_mp3
 
 
@@ -700,6 +1164,7 @@ __all__ = [
     "DUCK_DEPTH_DB",
     "DUCK_FRAME_SECONDS",
     "DUCK_HOLD_SECONDS",
+    "DUCK_LOOKAHEAD_SECONDS",
     "DUCK_RELEASE_SECONDS",
     "EDGE_BELOW_PEAK_DB",
     "EDGE_FADE_SECONDS",
@@ -709,8 +1174,10 @@ __all__ = [
     "KEPT_GAP",
     "LEVEL_CHUNK_STEPS",
     "LIMITER_BLOCK_SECONDS",
+    "LIMITER_FAST_RELEASE_SECONDS",
     "LIMITER_LOOKAHEAD_SECONDS",
     "LIMITER_RELEASE_SECONDS",
+    "LIMITER_SLOW_RELEASE_SECONDS",
     "LOOP_CROSSFADE_SECONDS",
     "LOOP_SEARCH_SECONDS",
     "MAX_INTERNAL_GAP",
@@ -720,16 +1187,26 @@ __all__ = [
     "TARGET_LUFS",
     "TARGET_LUFS_MONO",
     "TakeCheck",
+    "UNDERSCORE_TARGET_LUFS",
     "active_level_db",
+    "active_rms",
     "along_frames",
     "as_stereo",
+    "biquad_high_shelf",
+    "biquad_low_shelf",
+    "biquad_peak",
     "check_take",
     "check_take_transcript",
+    "condition_speech_take",
     "decode_wav",
+    "encode_mp3_from_wav",
     "encode_wav",
     "extract_mono_wav",
+    "frame_rms_envelope",
     "frame_runs",
     "integrated_loudness",
+    "k_weighted_active_db",
+    "k_weighting",
     "limit_peaks",
     "load_audio_file",
     "loop_end",
@@ -741,7 +1218,12 @@ __all__ = [
     "save_mp3",
     "shorten_pauses",
     "silent_frames",
+    "spectral_duck",
+    "speech_duck_curve",
+    "speech_duck_curve_from_rms",
     "speech_duck_gain",
+    "speech_duck_gain_from_rms",
     "tidy_take",
     "write_wav",
+    "write_wav_streamed",
 ]

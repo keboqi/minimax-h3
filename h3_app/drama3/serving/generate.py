@@ -28,12 +28,32 @@ from h3_app.provenance import write_snapshot
 from h3_app.workflows.drama3 import MAX_FRAMES, SPEAKER_TAG, request_cast, speaker_label
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 
-from . import audio, environment, rooms, takes as take_store
+from . import audio, environment, renderer, rooms, takes as take_store
 from .alignment import take_audio_digest
 from .comfy import ComfyDrama3Server
 from .config import BACKEND_COMFYUI, load_drama3_settings
-from .cue_timing import insert_holds, normalized, resolve_anchor
+from .cue_timing import normalized
 from .planner import Chunk, expected_seconds, plan_turns_chunks, spoken_text
+from .renderer import (
+    MAX_SPEAKER_GAIN_DB,
+    NEAR_ROOM_SEND,
+    OWN_SPACE_EFFECTS,
+    ROOM_EFFECTS,
+    RenderContext as _Render,
+    Spans,
+    _decoded_sound,
+    _edge_texts,
+    _place_reactions,
+    _render,
+    _sound_clip,
+    _sound_span,
+    placed_sound as _placed_sound,
+    render_ast as _render_ast,
+    scene_room as _scene_room,
+    speaker_gains,
+    speaker_positions,
+    voice_room as _voice_room,
+)
 from .server import ServerSettings, SpeechRequestError, ensure_model, persist_caches, shared_server
 from .speaker_effects import DISTANCE_TAGS, ROOM_EFFECT_ROOMS, SPACE_EFFECTS, apply_speaker_effects
 from .tree import (
@@ -454,451 +474,6 @@ def _resolve_sounds_for_tree(
             pass
 
     yield clip_by_key
-
-
-def _sound_clip(node: SoundNode, sound_clips: dict[str, Path]) -> Path | None:
-    name_key = (node.name or "").strip().casefold()
-    desc_key = (node.description or "").strip().casefold()
-    return sound_clips.get(name_key) or sound_clips.get(desc_key)
-
-
-def _decoded_sound(clip_path: Path, rate: int, decoded: dict[Path, np.ndarray]) -> np.ndarray:
-    """Decode each clip once per render; a cue repeated in the script reuses its samples."""
-    if clip_path not in decoded:
-        decoded[clip_path] = audio.load_audio_file(clip_path, rate, stereo=True)
-    return decoded[clip_path]
-
-
-def _placed_sound(node: SoundNode, ctx: "_Render") -> np.ndarray:
-    """A sound cue's stereo clip at its volume, position and distance."""
-    clip_path = _sound_clip(node, ctx.sound_clips)
-    if clip_path is None:
-        raise H3Error(f'Missing sound clip for "{node.name or node.description}".')
-    samples = _decoded_sound(clip_path, ctx.rate, ctx.decoded)
-    if not node.loop:  # a one-shot starts on its first sound, not on the clip's dead air
-        samples = audio.trim_onset(samples, ctx.rate)
-    if node.pan is not None or node.distance:
-        samples = audio.place_sound(samples, ctx.rate, node.pan, node.distance)
-    # A one-shot happens in the scene's room, as its voices do; beds are that room already.
-    in_world = node.perspective not in {"editorial", "subjective"}
-    if ctx.room in rooms.ROOMS and not node.loop and in_world:
-        sound_pos = sum(node.pan) / 2 if node.pan is not None else 0.0
-        wet = rooms.room_wet(samples.mean(axis=1), ctx.rate, ctx.room, position=sound_pos)
-        placed = np.zeros((len(wet), samples.shape[1]), dtype=np.float32)
-        placed[: len(samples)] = samples
-        samples = placed + wet  # the room rings on past the clip
-    elif ctx.room and not node.loop and in_world:
-        samples = np.stack([apply_speaker_effects(samples[:, channel], ctx.rate, (ctx.room,))[: len(samples)]
-                            for channel in range(samples.shape[1])], axis=1)
-    return samples
-
-
-# Place effects that describe the space a scene happens in, which its sounds share.
-ROOM_EFFECTS = ("reverb_small_room", "reverb_large_hall", "underwater", "dream_sequence")
-# A voice heard through a device or in a space of its own is not in the scene's room.
-OWN_SPACE_EFFECTS = frozenset({"phone_call", "radio_broadcast", "walkie_talkie", "bad_signal", "old_gramophone",
-                               "stadium_announcement", "underwater", "dream_sequence"})
-NEAR_ROOM_SEND = 0.6  # a near voice is heard more directly, with less of the room
-
-
-def _scene_room(node: TreeNode, ctx: "_Render") -> str | None:
-    """The room of the scene ``node`` holds: its ``room``, else the one place its voices agree on."""
-    if getattr(node, "room", ""):
-        return node.room
-    places = {ROOM_EFFECT_ROOMS.get(effect, effect) for speech in iter_speech_nodes(node)
-              for chunk in ctx.node_chunks.get(id(speech), []) for effect in chunk.speaker_effects
-              if effect in ROOM_EFFECTS}
-    return places.pop() if len(places) == 1 else None
-
-
-def _voice_room(chunk: Chunk, ctx: "_Render") -> str | None:
-    """The room a line is heard in: its own place tag, else its scene's ``room`` for an in-world voice.
-
-    The narrator, a voice through a device and a voice in a space of its own stay out of
-    the scene's room.
-    """
-    own = [ROOM_EFFECT_ROOMS[effect] for effect in chunk.speaker_effects if effect in ROOM_EFFECT_ROOMS]
-    if own:
-        return own[0]
-    if ctx.scene_room is None or is_narrator(chunk.speaker):
-        return None
-    if any(effect in OWN_SPACE_EFFECTS for effect in chunk.speaker_effects):
-        return None
-    return ctx.scene_room
-
-
-# Speakers' takes are brought this close to the cast's typical level, never by more.
-MAX_SPEAKER_GAIN_DB = 6.0
-
-
-def speaker_gains(takes: dict[int, Take]) -> dict[str, float]:
-    """A gain per speaker that evens out how loud each voice clip makes its lines.
-
-    Each speaker's voiced level across all their takes is moved toward the median of the
-    speakers, by at most ``MAX_SPEAKER_GAIN_DB``; whispers and shouts within one speaker
-    keep their difference.
-    """
-    energy: dict[str, float] = {}
-    length: dict[str, int] = {}
-    for take in takes.values():
-        level = audio.active_level_db(take.samples, take.rate)
-        if level is not None:
-            speaker = take.chunk.speaker
-            energy[speaker] = energy.get(speaker, 0.0) + 10.0 ** (level / 10.0) * len(take.samples)
-            length[speaker] = length.get(speaker, 0) + len(take.samples)
-    levels = {speaker: 10.0 * np.log10(energy[speaker] / length[speaker]) for speaker in energy}
-    if len(levels) < 2:
-        return {}
-    target = float(np.median(list(levels.values())))
-    return {speaker: float(10.0 ** (np.clip(target - level, -MAX_SPEAKER_GAIN_DB, MAX_SPEAKER_GAIN_DB) / 20.0))
-            for speaker, level in levels.items()}
-
-
-def speaker_positions(chunks: list[Chunk]) -> dict[str, float]:
-    """Where each speaker stands in the stereo image.
-
-    The narrator is centred and close; with two or more characters they spread gently
-    to both sides, alternating, so a conversation is heard across the scene. A lone
-    voice or a single character stays centred.
-    """
-    characters = [speaker for speaker in dict.fromkeys(chunk.speaker for chunk in chunks)
-                  if not is_narrator(speaker)]
-    if len(characters) < 2:
-        return {}
-    return {speaker: CHARACTER_POSITIONS[index % len(CHARACTER_POSITIONS)]
-            for index, speaker in enumerate(characters)}
-
-
-@dataclass
-class _Render:
-    node_chunks: dict[int, list[Chunk]]
-    takes: dict[int, Take]
-    sound_clips: dict[str, Path]
-    rate: int
-    decoded: dict[Path, np.ndarray]
-    gains: dict[str, float]
-    positions: dict[str, float]
-    room: str | None = None  # the enclosing scene's room or place effect, heard by its one-shot sounds
-    scene_room: str | None = None  # the enclosing scene's ``room``, heard by its in-world voices too
-    placements: dict[int, float] = field(default_factory=dict)  # each chunk's stereo position, as mixed
-    words: dict[int, list[list[tuple[str, int, int]]]] = field(default_factory=dict)  # samples inside the take
-    dialogue: dict[int, np.ndarray] = field(default_factory=dict)
-    holds: tuple[tuple[int, str, float], ...] = ()
-    held: set = field(default_factory=set)
-    bed_cursors: dict[str, int] = field(default_factory=dict)
-
-
-def _edge_texts(node: TreeNode, ctx: _Render) -> tuple[str, str, str, str] | None:
-    """(first speaker, first text, last speaker, last text) of the speech in ``node``."""
-    chunks = [chunk for speech in iter_speech_nodes(node) for chunk in ctx.node_chunks.get(id(speech), [])]
-    if not chunks:
-        return None
-    return chunks[0].speaker, chunks[0].text, chunks[-1].speaker, chunks[-1].text
-
-
-# Where things play in a render, in samples: a chunk's (start, end, its lines' (start, end) inside
-# the take) keyed by chunk index, and a sound cue's (start, end, metadata) keyed ("sound", id).
-Spans = dict[int | tuple[str, int], tuple[int, int, list[tuple[int, int]] | dict]]
-
-
-def _sound_span(node: SoundNode, length: int) -> tuple[tuple[str, int], tuple[int, int, dict]]:
-    """A ``spans`` entry for a sound cue playing ``length`` samples from where its block starts."""
-    gain = round(float(node.volume * audio.distance_gain(node.distance)), 3)
-    info = {"name": node.name or node.description, "description": node.description, "loop": node.loop,
-            **({"volume": gain} if gain != 1.0 else {})}
-    return ("sound", id(node)), (0, length, info)
-
-
-def _place_reactions(node, tracks, track_spans, rate):
-    """Place short replies using the principal dialogue, and move their timing metadata together."""
-    principal = next((t.get("dialogue") for child, t in zip(node.children, tracks)
-                      if not getattr(child, "reaction", False) and t.get("dialogue") is not None), None)
-    if principal is not None and len(principal):
-        mono = principal.mean(axis=1) if principal.ndim == 2 else principal
-        silent = audio._silent_frames(mono, rate)
-        gaps = [(a, b) for a, b in audio._runs(silent) if a > 0 and b < len(silent)]
-        gap = max(gaps, key=lambda ab: ab[1] - ab[0]) if gaps else None
-        entry = int(gap[0] * audio.FRAME_SECONDS * rate) if gap else int(len(principal) * 0.6)
-        for child, track, own in zip(node.children, tracks, track_spans):
-            if not getattr(child, "reaction", False):
-                continue
-            for key in ("audio", "dialogue"):
-                arr = track.get(key)
-                if arr is not None:
-                    track[key] = np.concatenate((np.zeros((entry, *arr.shape[1:]), dtype=np.float32), arr))
-            track["advance"] += entry
-            if own:
-                for key, (a, b, info) in list(own.items()):
-                    own[key] = (a + entry, b + entry, info)
-
-
-def _render(node: TreeNode, ctx: _Render, spans: Spans | None) -> tuple[np.ndarray, int]:
-    """(audio, advance): ``node`` rendered, and where the timeline moves on after it.
-
-    Audio past ``advance`` is a sound's tail, mixed under whatever follows.
-    """
-    rate = ctx.rate
-    if isinstance(node, SpeechNode):
-        chunks = ctx.node_chunks.get(id(node), [])
-        rendered_turns: list[tuple[str, np.ndarray, str]] = []  # stereo, placed
-        line_offsets: list[list[tuple[int, int]]] = []
-        wets: list[np.ndarray | None] = []  # each take's room, which rings on past it
-        for chunk in chunks:
-            take = ctx.takes[chunk.index]
-            tidied = audio.tidy_take(take.samples, take.rate)
-            tidied = audio.resample_audio(tidied, take.rate, rate)
-            gain = ctx.gains.get(chunk.speaker, 1.0)
-            if gain != 1.0:
-                tidied = (tidied * gain).astype(np.float32, copy=False)
-            # Lines are found before effects, whose filtering can blur the pauses between them.
-            lines = audio.line_bounds(tidied, rate, [max(expected_seconds(line), 0.3)
-                                                     for line in chunk.lines or (chunk.text,)])
-            if take.line_bounds is not None:
-                lines = [(round(start * rate / take.rate), round(end * rate / take.rate))
-                         for start, end in take.line_bounds]
-            words = [[(text, round(start * rate), round(end * rate)) for text, start, end in line]
-                     for line in take.line_words] if take.line_words is not None else None
-            tidied, lines, words, inserted = insert_holds(
-                tidied, rate, lines, words, chunk.lines or (chunk.text,), ctx.holds, ctx.held)
-            take.alignment_holds = [(at / rate, duration / rate) for at, duration in inserted]
-            held_length = len(tidied)
-            room = _voice_room(chunk, ctx)
-            distance = next((effect for effect in chunk.speaker_effects if effect in DISTANCE_TAGS), "")
-            # Real rooms and distance are placed below; the other effects shape the voice itself.
-            effects = tuple(effect for effect in chunk.speaker_effects
-                            if effect not in ROOM_EFFECT_ROOMS and effect not in DISTANCE_TAGS)
-            if room in rooms.STYLIZED_ROOMS:  # a scene underwater or in a dream: its voices carry it
-                effects, room = tuple(dict.fromkeys((*effects, room))), None
-            if effects:
-                dry = len(tidied)
-                tidied = apply_speaker_effects(tidied, rate, effects, in_room=room is not None)
-                if dry and len(tidied) != dry:
-                    lines = [(start * len(tidied) // dry, end * len(tidied) // dry) for start, end in lines]
-                    if words is not None:
-                        words = [[(text, start * len(tidied) // dry, end * len(tidied) // dry)
-                                  for text, start, end in line] for line in words]
-            if words is not None:
-                ctx.words[chunk.index] = words
-            take.alignment_scale = len(tidied) / held_length if held_length else 1.0
-            position = ctx.positions.get(chunk.speaker, 0.0)
-            ctx.placements[chunk.index] = position
-            # The room hears the voice at its stage position; distance changes only what reaches the listener directly.
-            wets.append(
-                rooms.room_wet(tidied, rate, room, send=NEAR_ROOM_SEND if distance == "near" else 1.0,
-                               position=position)
-                if room else None
-            )
-            # An effect with its own reverb already gives a far voice its space.
-            spaced = room is not None or any(effect in SPACE_EFFECTS for effect in effects)
-            tidied = audio.voice_distance(tidied, rate, distance, in_room=spaced)
-            rendered_turns.append((chunk.speaker, audio.pan_mono(tidied, position, rate), chunk.text))
-            line_offsets.append(lines)
-        offsets: list[tuple[int, int]] = []
-        joined = audio.join_takes(rendered_turns, rate, offsets, line_offsets)
-        ctx.dialogue[id(node)] = joined.copy()
-        advance = len(joined)
-        # A barged-in-on take's room sound gives way with its voice (``join_takes``).
-        for (start, end), (barge_in, _next_end), wet in zip(offsets, offsets[1:], wets):
-            if wet is not None and barge_in < end:
-                audio.yield_tail(wet, barge_in - start, end - barge_in)
-        tails = [(start, wet) for (start, _end), wet in zip(offsets, wets) if wet is not None]
-        if tails:
-            out = np.zeros((max(advance, *(start + len(wet) for start, wet in tails)), 2), dtype=np.float32)
-            out[:advance] = joined
-            for start, wet in tails:
-                out[start:start + len(wet)] += wet
-            joined = out
-        if spans is not None:
-            spans.update((chunk.index, (*offset, lines))
-                         for chunk, offset, lines in zip(chunks, offsets, line_offsets))
-        return joined, advance
-
-    if isinstance(node, PauseNode):  # a negative pause is an overlap, placed by its sequence
-        silence = np.zeros((max(0, int(round(node.seconds * rate))), 2), dtype=np.float32)
-        return silence, len(silence)
-
-    if isinstance(node, SoundNode):
-        samples = _placed_sound(node, ctx)
-        samples = audio.apply_gain_envelope(samples, node.envelope)
-        volume = node.volume * audio.distance_gain(node.distance)
-        if volume != 1.0:
-            samples = (samples * float(volume)).astype(np.float32, copy=False)
-        sound_pos = round(float(np.clip(sum(node.pan) / 2, -1.0, 1.0)), 2) if node.pan is not None else 0.0
-        tail_extra = (len(rooms.room_response(ctx.room, rate, sound_pos)) - 1
-                      if ctx.room in rooms.ROOMS and not node.loop
-                      and node.perspective not in {"editorial", "subjective"} and len(samples) else 0)
-        advance = max(0, len(samples) - tail_extra)
-        if spans is not None:
-            spans.update([_sound_span(node, advance)])
-        return samples, advance
-
-    if isinstance(node, SequentialNode):
-        placed: list[tuple[int, np.ndarray]] = []
-        dry_placed = []
-        cursor, previous = 0, None  # previous: the last speech before this child, with no pause or sound between
-        floor = 0  # the earliest an overlap may start what follows
-        spoken = None  # the last child, when it is speech: (its index in placed, start, spoken length)
-        for child in node.children:
-            if isinstance(child, PauseNode) and child.seconds < 0:
-                # A written overlap: what follows starts this much before the previous child ends,
-                # in place of the usual gap, never past half of its last line.
-                if placed:
-                    cursor = max(cursor + int(round(child.seconds * rate)), floor)
-                previous = None
-                continue
-            child_spans: Spans = {}
-            seg, advance = _render(child, ctx, child_spans)
-            if seg.size == 0:
-                continue
-            edges = None if isinstance(child, PauseNode) or is_sound_only_node(child) else _edge_texts(child, ctx)
-            if edges is not None and previous is not None:
-                # A barge-in's negative gap overlaps the previous child, never past half of its last line.
-                narrator = is_narrator(previous[0]) or is_narrator(edges[0])
-                gap = int(rate * audio.turn_gap(previous[1], edges[1], previous[0] == edges[0],
-                                                narrator_turn=narrator))
-                cursor = max(cursor + gap, floor)
-            if edges is not None and spoken is not None and cursor < spoken[1] + spoken[2]:
-                # Barged in on: the interrupted lines and their room sound give way under this child.
-                index, start, length = spoken
-                interrupted = placed[index][1].copy()
-                audio.yield_tail(interrupted, cursor - start, start + length - cursor)
-                placed[index] = (start, interrupted)
-            spoken = (len(placed), cursor, advance) if isinstance(child, SpeechNode) else None
-            placed.append((cursor, seg))
-            if id(child) in ctx.dialogue:
-                dry_placed.append((cursor, ctx.dialogue[id(child)]))
-            # A speech block holds several lines: half of the whole block could reach back before
-            # its last line starts, putting what follows ahead of the line it answers.
-            floor = cursor + advance // 2
-            # The line that ends last is the one answered, not a short reaction delayed under it.
-            speech = [(start + lines[-1][0], start + lines[-1][1]) if lines else (start, end)
-                      for key, (start, end, lines) in child_spans.items() if isinstance(key, int)]
-            if speech:
-                first, last = max(speech, key=lambda bounds: (bounds[1], bounds[0]))
-                floor = cursor + first + (last - first) // 2
-            if spans is not None:
-                spans.update((index, (start + cursor, end + cursor, lines))
-                             for index, (start, end, lines) in child_spans.items())
-            cursor += advance
-            previous = (edges[2], edges[3]) if edges is not None else None
-        length = max([cursor] + [start + len(seg) for start, seg in placed])
-        out = np.zeros((length, 2), dtype=np.float32)
-        dry = np.zeros_like(out)
-        for start, seg in placed:
-            out[start:start + len(seg)] += seg
-        for start, arr in dry_placed:
-            end = min(len(dry), start + len(arr))
-            dry[start:end] += arr[:end - start]
-        ctx.dialogue[id(node)] = dry
-        return out, cursor
-
-    if isinstance(node, ParallelNode):
-        # A scene's room is heard by the sounds inside it, and its voices when the script sets it;
-        # its stage places the speakers it names for this scene.
-        stage = {speaker: position for speaker, position in node.stage if not is_narrator(speaker)}
-        ctx = replace(ctx, room=_scene_room(node, ctx) or ctx.room, scene_room=node.room or ctx.scene_room,
-                      positions={**ctx.positions, **stage} if stage else ctx.positions,
-                      holds=(*ctx.holds, *((id(node), phrase, seconds) for phrase, seconds in node.holds)))
-        tracks: list[dict] = []
-        track_spans: list[Spans | None] = []  # each child's own spans; None for a cue mixed here
-        for child in node.children:
-            if isinstance(child, SoundNode):
-                # Volume and distance apply after the mix levels the sound to the speech.
-                tracks.append({"audio": _placed_sound(child, ctx), "loop": child.loop, "is_sound": True,
-                               "volume": child.volume * audio.distance_gain(child.distance), "fade": child.fade,
-                               "envelope": child.envelope, **({"tail": node.tail} if node.tail else {})})
-                track_spans.append(None)
-            else:
-                child_spans: Spans = {}
-                child_audio, advance = _render(child, ctx, child_spans)
-                tracks.append({"audio": child_audio, "advance": advance, "loop": False,
-                               "is_sound": is_sound_only_node(child), "volume": 1.0,
-                               "dialogue": ctx.dialogue.get(id(child), np.zeros_like(child_audio))})
-                track_spans.append(child_spans)
-        _place_reactions(node, tracks, track_spans, rate)
-        speech_spans = {k: v for own in track_spans if own for k, v in own.items() if isinstance(k, int)}
-        anchor_words = sorted(
-            ((text, a + start, b + start)
-             for index, (start, _end, _lines) in speech_spans.items()
-             for line in ctx.words.get(index, []) for text, a, b in line), key=lambda w: w[1])
-        anchor_lines = [
-            (text, start + a, start + b)
-            for index, (start, _end, bounds) in speech_spans.items()
-            for text, (a, b) in zip(ctx.takes[index].chunk.lines or (ctx.takes[index].chunk.text,), bounds)]
-        for child, track in zip(node.children, tracks):
-            if not isinstance(child, SoundNode):
-                continue
-            start = resolve_anchor(child.anchor, anchor_words, anchor_lines,
-                                   edge=child.edge, occurrence=child.occurrence) if child.anchor else 0
-            if start is None:
-                # Unresolvable optional cues must not fire at the beginning of the scene.
-                track["audio"] = track["audio"][:0]
-                continue
-            track["offset"] = start
-            track["speech_relative"] = bool(child.anchor)
-            if child.end_anchor:
-                end = resolve_anchor(child.end_anchor, anchor_words, anchor_lines, occurrence=child.end_occurrence)
-                if end is not None:
-                    track["end"] = max(track["offset"], end)
-            if child.loop and child.resume:
-                key = child.name or child.description
-                track["cursor"] = ctx.bed_cursors.get(key, 0)
-                end = min(track.get("end", float("inf")), max((t.get("advance", 0) for t in tracks), default=0))
-                ctx.bed_cursors[key] = track["cursor"] + max(0, int(end) - track["offset"])
-        mix = audio.mix_parallel(tracks, rate, lead_in=node.lead_in or None)
-        dry = np.zeros_like(mix.audio)
-        for track in tracks:
-            arr = track.get("dialogue")
-            if arr is not None:
-                end = min(len(dry), mix.speech_offset + len(arr))
-                dry[mix.speech_offset:end] += arr[:end - mix.speech_offset]
-        ctx.dialogue[id(node)] = dry
-        if spans is not None:
-            for child, track, own, length in zip(node.children, tracks, track_spans, mix.sound_lengths):
-                if own is None:
-                    if length <= 0:
-                        continue
-                    key, (_start, end, info) = _sound_span(child, length)
-                    start = int(track.get("offset", 0)) + (mix.speech_offset if track.get("speech_relative") else 0)
-                    spans[key] = (start, end, info)
-                    continue
-                # Parallel tracks all start together; speech waits for the lead-in, sounds do not.
-                shift = 0 if track["is_sound"] else mix.speech_offset
-                spans.update((key, (start + shift, end + shift, lines))
-                             for key, (start, end, lines) in own.items())
-        return mix.audio, mix.advance
-
-    return np.zeros((0, 2), dtype=np.float32), 0
-
-
-def _render_ast(
-    node: TreeNode,
-    node_chunks: dict[int, list[Chunk]],
-    takes: dict[int, Take],
-    sound_clips: dict[str, Path],
-    rate: int,
-    decoded: dict[Path, np.ndarray] | None = None,
-    spans: Spans | None = None,
-    gains: dict[str, float] | None = None,
-    positions: dict[str, float] | None = None,
-    placements: dict[int, float] | None = None,
-    words: dict[int, list[list[tuple[str, int, int]]]] | None = None,
-) -> np.ndarray:
-    """Recursively render a Drama 3 AST node into (frames, 2) float32 stereo audio at ``rate``.
-
-    ``spans``, when given, receives each chunk's (start, end) samples in the returned audio,
-    keyed by chunk index, with the (start, end) of each of its script lines inside the take;
-    and each sound cue's, keyed ``("sound", id)``, with its name and whether it loops.
-    ``gains`` scales each speaker's takes (see ``speaker_gains``) and ``positions`` places
-    them left to right (see ``speaker_positions``); unlisted speakers are centred. A scene's
-    ``stage`` moves the speakers it names. ``placements``, when given, receives each chunk's
-    position as mixed, keyed by chunk index; ``words``, each aligned take's words per script
-    line as (text, start, end) samples inside the take.
-    """
-    ctx = _Render(node_chunks, takes, sound_clips, rate, {} if decoded is None else decoded, gains or {},
-                  positions or {}, placements={} if placements is None else placements,
-                  words={} if words is None else words)
-    return _render(node, ctx, spans)[0]
 
 
 def title_stem(title: str, limit: int = 60) -> str:
@@ -1350,13 +925,29 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
                             alignment_notes.append(f"chunk {take.chunk.index + 1}: {exc}")
         finally:
             tools.stop()  # release alignment VRAM before the next speech job
-    rate = ordered[0].rate
+    rate = renderer.resolve_mix_rate(ordered, has_sounds=bool(sound_nodes))
     spans: Spans = {}
     placements: dict[int, float] = {}
     word_spans: dict[int, list[list[tuple[str, int, int]]]] = {}
-    joined = _render_ast(tree, node_chunks, takes, sound_clips, rate, spans=spans, gains=speaker_gains(takes),
-                         positions=speaker_positions(chunks), placements=placements, words=word_spans)
-    joined = audio.master(audio.add_room_tone(joined, rate), rate)
+    root_dialogue_rms: list[np.ndarray] = []
+    render_kwargs: dict[str, Any] = {
+        "spans": spans,
+        "gains": speaker_gains(takes),
+        "positions": speaker_positions(chunks),
+        "placements": placements,
+        "words": word_spans,
+    }
+    if _render_ast is renderer.render_ast:
+        render_kwargs["dialogue_rms_out"] = root_dialogue_rms
+    joined = _render_ast(tree, node_chunks, takes, sound_clips, rate, **render_kwargs)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    title = str(getattr(request, "title", "") or "").strip()
+    # A full 32-hex id lets the UI find this file (and its settings) from Gradio's cached copy.
+    result = runtime.output_dir / "drama3" / f"{title_stem(title)}_{stamp}_{uuid.uuid4().hex}.mp3"
+    joined = renderer.finalize_and_export_mix(
+        joined, rate, result,
+        dialogue_rms=root_dialogue_rms[0] if root_dialogue_rms else None,
+    )
 
     # Where each take and script line plays in the mix, for synced subtitles;
     # a mix trimmed to fit cuts the last ones short.
@@ -1373,21 +964,6 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     sound_timings = sorted(({**info, "start": seconds(start), "end": seconds(end)}
                             for key, (start, end, info) in spans.items() if not isinstance(key, int)),
                            key=lambda sound: (sound["start"], sound["end"]))
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    title = str(getattr(request, "title", "") or "").strip()
-    # A full 32-hex id lets the UI find this file (and its settings) from Gradio's cached copy.
-    result = runtime.output_dir / "drama3" / f"{title_stem(title)}_{stamp}_{uuid.uuid4().hex}.mp3"
-    result.parent.mkdir(parents=True, exist_ok=True)
-    audio.save_mp3(joined, rate, result)
-    try:
-        from h3_app.soundstage.results import lossless_master_path
-        master = lossless_master_path(result)
-        master.parent.mkdir(parents=True, exist_ok=True)
-        tmp_master = master.with_name(f".{uuid.uuid4().hex}.wav")
-        tmp_master.write_bytes(audio.encode_wav(joined, rate))
-        tmp_master.replace(master)
-    except OSError:
-        pass
     failed = [take for take in ordered if take.check is not None and not take.check.ok]
     write_snapshot(result, {
         "family": SOUNDSTAGE_FAMILY,
@@ -1431,7 +1007,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
                         "alignment": {"start": spans[t.chunk.index][0] / rate,
                                       "scale": t.alignment_scale,
                                       "holds": t.alignment_holds,
-                                      "audio": take_audio_digest(t.samples, t.rate)} if t.chunk.index in spans else None,
+                                      "audio": take_audio_digest(t.samples, t.rate, tidied=renderer.tidied_take_samples(t))} if t.chunk.index in spans else None,
                         **({"start": timings[t.chunk.index][0], "end": timings[t.chunk.index][1],
                             "lines": [{"text": text, "start": start, "end": end,
                                        **({"words": line_words[t.chunk.index][number]}

@@ -12,7 +12,7 @@ import re
 
 from h3_app.drama3.serving.planner import AUDIBLE_EVENTS
 from h3_app.drama3.serving.rooms import SCENE_ROOMS
-from h3_app.drama3.serving.speaker_effects import SPEAKER_TAGS
+from h3_app.drama3.serving.speaker_effects import CHARACTER_EFFECTS, SPEAKER_TAGS
 from h3_app.soundstage.sound_policy import DURATION_CLASSES, LEVELS, SOUND_ROLES, TRANSITIONS, sound_perspective
 
 from .compile import SCOPED_TAGS, sound_name
@@ -22,9 +22,6 @@ from .model import (
 )
 from .segment import NARRATOR_ALIASES, QUOTE, Source
 
-# Effects that are part of who a character is, so they go on every line that character speaks.
-CHARACTER_EFFECTS = frozenset({"robotic_voice", "monster_voice", "ghost_spirit", "giant_titan", "fairy_tiny",
-                               "alien_voice", "ancient_god"})
 MAX_REACTION_WORDS = 4
 MAX_REACTION_WIDE = 6
 _CONTROL_RE = re.compile(r"[\[\]<>{}|]")

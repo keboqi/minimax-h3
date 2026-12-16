@@ -78,10 +78,11 @@ def insert_holds(samples, rate, lines, words, texts, holds, consumed):
     insertions.sort()
     result = samples.copy()
     for at, extra in reversed(insertions):
-        fade = min(int(.005 * rate), at, len(result) - at)
+        fade = min(int(0.012 * rate), at, len(result) - at)
         if fade:
-            result[at-fade:at] *= np.linspace(1, 0, fade)
-            result[at:at+fade] *= np.linspace(0, 1, fade)
+            theta = np.linspace(0.0, np.pi / 2.0, fade, dtype=np.float32)
+            result[at - fade:at] *= np.cos(theta) ** 2
+            result[at:at + fade] *= np.sin(theta) ** 2
         result = np.concatenate((result[:at], np.zeros(extra, dtype=np.float32), result[at:]))
     bounds = [(shifted_time(a, insertions), shifted_time(b, insertions, end=True)) for a, b in lines]
     timed = None if words is None else [

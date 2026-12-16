@@ -588,32 +588,44 @@ MP3: browsers seek a variable-bitrate MP3 by estimate, so clicking a subtitle li
 or timeline segment could land on different speech than the one lit.
 
 The mix follows the script. Gaps between speakers follow the lines: a line cut off
-with a dash is talked over (the next speaker comes in over its last word), a line
+with a dash is talked over (the next speaker comes in over its last word, and even a
+line wrapped in a local `<parallel>` yields smoothly under a barge-in), a line
 opening slow, sad or hushed gets a longer breath, a heated line (angry, shouting,
-urgent, `<fast>`, `<forceful>`) or the reply to one comes in hard, and a question or
-exclamation is answered quickly. In Advanced mode, a block with
+urgent, `<fast>`, `<forceful>`) or the reply to one comes in hard, a question or
+exclamation is answered quickly, and consecutive lines by the same speaker stay
+tight (`0.06 s` gap on top of trimmed edge pads). In Advanced mode, a block with
 an ambience or music loop opens with it alone for 0.8 s; loops fade in, dip under
-speech and fade out over a second under whatever follows. A dip holds through breaths
-and short gaps between lines, so beds do not pump up between phrases. One-shot effects
-and stingers start on their first sound (up to half a second of leading dead air is
-cut, so they land on their words) and always play to their end. A faint room tone, 50 dB
-under the mix's loudness, runs under the whole result, so pauses never drop to digital
-silence. A negative pause between two lines, such as `<#-0.3#>`, makes the next line
-start that much before the previous one ends (at most 2 s, and never past half of the
-previous line), for an interruption of a line that does not end in a dash. Each speaker's takes are evened out toward the
-cast's typical level (by at most 6 dB, so whispers and shouts keep their contrast).
-Speaker vocal effects use Spotify's `pedalboard`, which setup installs; without it
-they fall back to simpler SciPy versions.
+speech with a phase-coherent 4-band Linkwitz-Riley spectral presence carve (1–4 kHz
+carved deeper while sub-200 Hz warmth stays fuller) plus 35 ms lookahead so opening
+consonants land cleanly, and fade out over a second under whatever follows. A dip holds
+through breaths and short gaps between lines, so beds do not pump up between phrases.
+One-shot effects and stingers start on their first sound (up to half a second of leading
+dead air is cut with a 3 ms cosine micro-fade, so they land cleanly on their words),
+are level-calibrated from their active audio in both parallel and sequential placements,
+and always play to their end. A faint stereo room tone, 50 dB under the mix's loudness
+with smooth start/end fades, runs under the whole result, so pauses never drop to
+digital silence. A negative pause between two lines, such as `<#-0.3#>`, makes the next
+line start that much before the previous one ends (at most 2 s, and never past half of
+the previous line), for an interruption of a line that does not end in a dash. Each
+speaker's takes are conditioned (DC removal + gentle 45 Hz subsonic roll-off) and
+evened out toward the cast's typical voiced K-weighted loudness using a
+duration-weighted median (by at most 6 dB, so whispers, shouts and single loud outliers
+keep their contrast). Speaker vocal effects use Spotify's `pedalboard`, which setup
+installs; without it they fall back to matched SciPy versions.
 
-Results are stereo. The narrator stands in the centre; when a script has two or more
-other characters, they stand apart in order of their first line (left 30%, right 30%,
-then nearer the centre and further out), so a conversation is heard across the scene.
-A narrator with a single character stays centred. Sound clips keep Stable Audio's
-stereo image (clips generated before this were mono and play in the centre). In
-Advanced mode a sound can be placed with `pan="-0.6"` (-1 left to 1 right), moved
-during the clip with `pan="-0.8,0"`, and set `distance="far"` (muffled, quieter, with
-room reflections) or `distance="near"`; the writer adds these where the story implies
-a position.
+Results are stereo, keeping 44.1 kHz when sound effects or stereo assets are present
+(including on 24 kHz TTS engines like Breeze-TTS-2). The narrator stands in the centre;
+when a script has two or more other characters, they stand apart in order of their first
+line (left 30%, right 30%, then nearer the centre and further out), so a conversation is
+heard across the scene. A narrator with a single character stays centred. Horizontal
+placement combines equal-power panning, an interaural time delay (cubic fractional delay
+for moving pans), and a subtle far-ear high-shelf head shadow, giving cleaner stereo
+imaging with much shallower comb filtering if collapsed to mono. Sound clips keep
+Stable Audio's stereo image (clips generated before this were mono and play in the
+centre). In Advanced mode a sound can be placed with `pan="-0.6"` (-1 left to 1 right),
+moved during the clip with `pan="-0.8,0"`, and set `distance="far"` (muffled, quieter,
+with room reflections) or `distance="near"`; the writer adds these where the story
+implies a position.
 
 A scene can set its room once on its master block: `<parallel room="small_room">`.
 Most dialogue should stay dry, as in a movie: the writer omits `room` unless hearing
@@ -623,41 +635,55 @@ Rooms are `small_room`, `medium_room`, `large_hall`, `outdoors`, `underwater` an
 `dream_sequence`. Every character line and one-shot effect in the block is heard in that
 room; the narrator stays outside it, and a voice through a device (`<phone_call>`,
 `<radio_broadcast>`, ...) or with a place effect of its own keeps that instead. The four
-real spaces are rendered by convolution with stereo responses the app generates.
-Small and medium rooms use quiet early reflections with short, subdued tails
-(0.22 and 0.38 second mid-band decay times); a large hall keeps an audible 1.5 second
-decay when the scene calls for it. Outdoors adds only a faint ground reflection,
-with no diffuse tail or simulated walls. Indoor tails decay faster in the highs.
-The room is mixed beside the dry voice, so the voice keeps its level and its
-place while the room surrounds the listener, and each line's room rings on into the
-gap after it. `<reverb_small_room>` and `<reverb_large_hall>` on a line use the same
-rooms. When a scene sets no room and its voices share one place effect, its one-shot
-effects get that place, as before; ambience and music loops never do, since they are
-the room already.
+real spaces are rendered by convolution with stereo responses the app generates, with
+wall-damped multi-order early reflections and quantized position caching. Small and
+medium rooms use quiet early reflections with short, subdued tails (0.22 and 0.38 second
+mid-band decay times); a large hall keeps an audible 1.5 second decay when the scene
+calls for it. Outdoors adds only a faint ground reflection, with no diffuse tail or
+simulated walls. Indoor tails decay faster in the highs. The room is mixed beside the
+dry voice, so the voice keeps its level and its place while the room surrounds the
+listener, and each line's room rings on into the gap after it. `<reverb_small_room>` and
+`<reverb_large_hall>` on a line use the same rooms, and written tag order is preserved
+(e.g. `<reverb_large_hall><phone_call>` puts the hall inside the phone transmission,
+whereas `<phone_call><reverb_large_hall>` plays the phone inside a stereo hall). When a
+scene sets no room and its voices share one place effect, its one-shot effects get that
+place, as before; ambience and music loops never do, since they are the room already.
 
-A voice is heard in one space. Effects with a reverb of their own (`<ghost_spirit>`,
-`<ancient_god>`, `<giant_titan>`, ...) leave it out when the line is in a room, keeping
-only their character (pitch, chorus, a short echo); several such effects on one line keep
-only the last one's reverb; and a `<far>` voice whose effect has a reverb skips the far
-reflections. The mix enforces this whatever the script says, and each preset keeps the
-dry voice in front, so the words stay clear. An effect also keeps the line at the voice's
-level (a megaphone or a giant a dB or two louder, a ghost or a fairy a dB softer), so an
-effected line neither jumps out of the scene nor sinks into it, with or without
+A voice is heard in one space. Effects with a reverb or echo of their own
+(`<ghost_spirit>`, `<ancient_god>`, `<giant_titan>`, `<stadium_announcement>`,
+`<dream_sequence>`, `<underwater>`, `<megaphone>`, `<metallic_helmet>`, ...) render with
+their full stereo image and natural decay tail ringing cleanly past the line boundary
+(without shifting subtitle sync), leave out their own space when the line is inside a
+room while keeping their vocal character (layered pitch/sub-octave, shimmer, modulation,
+slapback), keep only the last space when stacked, and skip `<far>` reflections when a
+space is already active. `<intimate_whisper>` cuts its enclosing room send to 25% so
+close-mic intimacy survives inside large scenes; communications and vintage presets
+(`<walkie_talkie>`, `<bad_signal>`, `<old_gramophone>`, `<phone_call>`) include
+deterministic, speech-gated radio/analog texture (VHF static and brief squelch tail,
+intelligible RF micro-dropouts, wow/flutter and warm shellac crackle). Each preset keeps
+the dry voice intelligible in front and matches the voice's BS.1770 K-weighted active
+loudness (with soft-knee peak protection and intentional offsets like megaphone/giant
+slightly louder and ghost/fairy slightly softer), agreeing closely with or without
 `pedalboard`.
 
 The same block can place its characters for that scene: `stage="Mia=-0.5, Leo=0.4"`
 (names as the lines use them, -1 left to 1 right). Characters it does not name keep
 their places, and the narrator stays centred. A line can also come from further off
 or close by: `<far>` or `<near>` right after the speaker's name. A far voice loses its
-highs and is quieter while its room stays, so it sounds further away inside the room;
-a near voice takes less of the room. None of these are sent to Drama 3. A room or stage
-changes only the mix, so Remix applies it to saved takes; a distance tag also splits a
-speaker's passage where the distance changes, so lines it regroups are generated again.
-The stage under the player shows
-each speaker where the mix placed their first line. A loop repeats from the point near its end that best matches its
-start, so its seams are crossfaded where they are least audible. The finished mix is brought to -16 LUFS with a look-ahead limiter holding
-peaks under -1.5 dBFS, linked across both channels. Remix applies all of this to older
-results too.
+highs and sub-lows and is quieter while its room stays, so it sounds further away inside
+the room; a near voice takes less of the room (60% send) with a gentle proximity shelf.
+None of these are sent to Drama 3. A room or stage changes only the mix, so Remix applies
+it to saved takes; a distance tag also splits a speaker's passage where the distance
+changes, so lines it regroups are generated again. The stage under the player shows each
+speaker where the mix placed their first line. A loop repeats from the point near its
+end that best matches its start, so its seams are crossfaded where they are least
+audible. The finished mix is brought to -16 LUFS with a 4x-oversampled true-peak
+look-ahead limiter holding inter-sample peaks under -1.5 dBFS (linked across both
+channels) and streamed cleanly to WAV/MP3 alongside a compact dialogue-activity sidecar.
+Project background music remixing preserves the mix's native sample rate, calibrates the
+music cue's loudness before applying the volume slider, and drives spectral presence
+ducking from the clean dialogue sidecar so ambience beds never keep the music permanently
+ducked. Remix applies all of this to older results too.
 
 Each take is trimmed at its edges, keeping a soft breath before a line or a sigh
 after it and fading the cut, and long silences inside it are shortened,

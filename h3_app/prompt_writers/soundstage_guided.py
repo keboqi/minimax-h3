@@ -263,10 +263,9 @@ def _drop_performed_sounds(staging: dict, sounds: dict, directions: dict, by_id:
 
 def _ordered_effects(effects) -> tuple[str, ...]:
     """Character, then place and distance, then device: the order Drama 3 chains them."""
-    devices = {"phone_call", "walkie_talkie", "radio_broadcast", "megaphone", "old_gramophone", "bad_signal",
-               "metallic_helmet"}
-    unique = list(dict.fromkeys(effects))
-    return tuple(sorted(unique, key=lambda e: 0 if e in CHARACTER_EFFECTS else 2 if e in devices else 1))
+    from h3_app.drama3.serving.speaker_effects import order_effects
+
+    return order_effects(effects)
 
 
 def write_soundstage_guided(

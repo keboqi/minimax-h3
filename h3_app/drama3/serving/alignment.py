@@ -36,16 +36,18 @@ def _validate(lines, bounds, words, duration):
     return checked
 
 
-def take_audio_digest(samples, rate):
-    return hashlib.sha256(audio.encode_wav(audio.tidy_take(samples, rate), rate)).hexdigest()
+def take_audio_digest(samples, rate, *, tidied=None):
+    prepared = audio.tidy_take(samples, rate) if tidied is None else tidied
+    return hashlib.sha256(audio.encode_wav(prepared, rate)).hexdigest()
 
 
 def align_take(take, root, runtime, *, free_gpu, hf_token=None):
     """(start, end) samples of each script line in the tidied take, and each line's words in seconds."""
     from h3_app.dubbing import tools
+    from .renderer import tidied_take_samples
 
     lines = [spoken_text(line) for line in take.chunk.lines or (take.chunk.text,)]
-    samples = audio.tidy_take(take.samples, take.rate)
+    samples = tidied_take_samples(take)
     wav = audio.encode_wav(samples, take.rate)
     digest = hashlib.sha256(wav + json.dumps(lines, ensure_ascii=False).encode()).hexdigest()
     cache = Path(root) / f"{digest}.alignment.json"
@@ -87,6 +89,7 @@ def align_takes(takes, root, runtime, *, free_gpu, hf_token=None) -> list[tuple[
     from h3_app.dubbing import tools
     from h3_app.dubbing.tools_worker import aligned_line_words
     from h3_app.jobs import CURRENT_JOB
+    from .renderer import tidied_take_samples
 
     prepared = []
     results: list[tuple[list[tuple[int, int]] | None, list | None, str | None]] = [(None, None, None)] * len(takes)
@@ -94,7 +97,7 @@ def align_takes(takes, root, runtime, *, free_gpu, hf_token=None) -> list[tuple[
 
     for idx, take in enumerate(takes):
         lines = [spoken_text(line) for line in take.chunk.lines or (take.chunk.text,)]
-        samples = audio.tidy_take(take.samples, take.rate)
+        samples = tidied_take_samples(take)
         wav = audio.encode_wav(samples, take.rate)
         digest = hashlib.sha256(wav + json.dumps(lines, ensure_ascii=False).encode()).hexdigest()
         cache = Path(root) / f"{digest}.alignment.json"

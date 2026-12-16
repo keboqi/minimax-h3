@@ -1,57 +1,134 @@
-"""Speaker vocal post-processing effects for Drama 3 SGLang-Omni turns."""
+"""Speaker vocal post-processing effects for Drama 3 / Soundstage turns.
+
+Defines the single source of truth for vocal effect metadata (``EFFECT_SPECS``), a
+stereo- and tail-preserving DSP renderer (``render_speaker_effects``) used by the
+Soundstage mixer, and a 1D mono compatibility wrapper (``apply_speaker_effects``).
+"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
+from typing import Literal, Sequence
+import zlib
+
 import numpy as np
 
-SPEAKER_EFFECTS: tuple[str, ...] = (
-    # Communication & Tech
-    "phone_call",
-    "radio_broadcast",
-    "walkie_talkie",
-    "bad_signal",
-    "megaphone",
-    "old_gramophone",
-    "metallic_helmet",
-    # Environment & Space
-    "reverb_small_room",
-    "reverb_large_hall",
-    "stadium_announcement",
-    "dream_sequence",
-    "underwater",
+from h3_app.audio import pcm
+
+EffectCategory = Literal["character", "place", "device", "proximity"]
+
+
+@dataclass(frozen=True)
+class EffectSpec:
+    name: str
+    category: EffectCategory
+    has_own_space: bool = False        # contributes a reverb/space; only the last one runs, or none in a room
+    bypasses_scene_room: bool = False  # remote device or own acoustic world stays outside the scene room
+    room_name: str = ""                # maps real-room tags (reverb_small_room -> small_room)
+    space_ir: str = ""                 # procedural stereo IR in ``rooms.EFFECT_SPACES``
+    space_send: float = 1.0            # multiplier on the procedural space IR send
+    room_send_scale: float = 1.0       # multiplier on an enclosing scene room send (e.g. intimate_whisper)
+    stereo: bool = False               # preserves/creates true stereo width when rendered by Soundstage
+    tail_seconds: float = 0.0          # extra delay/modulation tail budget beyond dry speech length
+    level_offset_db: float = 0.0       # K-weighted loudness offset relative to dry voice
+
+
+EFFECT_SPECS: dict[str, EffectSpec] = {
+    # Communication & Tech (devices)
+    "phone_call": EffectSpec("phone_call", "device", bypasses_scene_room=True),
+    "radio_broadcast": EffectSpec("radio_broadcast", "device", bypasses_scene_room=True),
+    "walkie_talkie": EffectSpec("walkie_talkie", "device", bypasses_scene_room=True, tail_seconds=0.08),
+    "bad_signal": EffectSpec("bad_signal", "device", bypasses_scene_room=True, tail_seconds=0.06, level_offset_db=-1.0),
+    "megaphone": EffectSpec("megaphone", "device", stereo=True, tail_seconds=0.45, level_offset_db=1.5),
+    "old_gramophone": EffectSpec("old_gramophone", "device", bypasses_scene_room=True, tail_seconds=0.06),
+    "metallic_helmet": EffectSpec("metallic_helmet", "device", has_own_space=True, room_send_scale=0.55,
+                                  stereo=True, tail_seconds=0.25),
+    # Environment & Space (places)
+    "reverb_small_room": EffectSpec("reverb_small_room", "place", room_name="small_room", stereo=True, tail_seconds=0.6),
+    "reverb_large_hall": EffectSpec("reverb_large_hall", "place", room_name="large_hall", stereo=True, tail_seconds=2.4),
+    "stadium_announcement": EffectSpec("stadium_announcement", "place", has_own_space=True, bypasses_scene_room=True,
+                                       space_ir="stadium", space_send=1.0, stereo=True, tail_seconds=2.2,
+                                       level_offset_db=1.5),
+    "dream_sequence": EffectSpec("dream_sequence", "place", has_own_space=True, bypasses_scene_room=True,
+                                 space_ir="ethereal", space_send=1.05, stereo=True, tail_seconds=2.5),
+    "underwater": EffectSpec("underwater", "place", has_own_space=True, bypasses_scene_room=True,
+                             space_ir="submerged", space_send=1.0, stereo=True, tail_seconds=1.0),
     # Character & Creature
-    "robotic_voice",
-    "monster_voice",
-    "intimate_whisper",
-    "ghost_spirit",
-    "giant_titan",
-    "fairy_tiny",
-    "alien_voice",
-    "ancient_god",
+    "robotic_voice": EffectSpec("robotic_voice", "character", tail_seconds=0.08),
+    "monster_voice": EffectSpec("monster_voice", "character", has_own_space=True, space_ir="dark_short",
+                                space_send=0.95, stereo=True, tail_seconds=0.9, level_offset_db=1.0),
+    "intimate_whisper": EffectSpec("intimate_whisper", "place", room_send_scale=0.25),
+    "ghost_spirit": EffectSpec("ghost_spirit", "character", has_own_space=True, space_ir="ethereal",
+                               space_send=0.9, stereo=True, tail_seconds=2.2, level_offset_db=-1.0),
+    "giant_titan": EffectSpec("giant_titan", "character", has_own_space=True, space_ir="cavern",
+                              space_send=0.95, stereo=True, tail_seconds=2.2, level_offset_db=1.5),
+    "fairy_tiny": EffectSpec("fairy_tiny", "character", has_own_space=True, space_ir="sparkle",
+                             space_send=0.9, stereo=True, tail_seconds=0.7, level_offset_db=-1.0),
+    "alien_voice": EffectSpec("alien_voice", "character", stereo=True, tail_seconds=0.15),
+    "ancient_god": EffectSpec("ancient_god", "character", has_own_space=True, space_ir="cavern",
+                              space_send=1.1, stereo=True, tail_seconds=2.6, level_offset_db=1.5),
+    # Proximity / placement tags (handled by spatialization, not vocal DSP)
+    "far": EffectSpec("far", "proximity"),
+    "near": EffectSpec("near", "proximity", room_send_scale=0.6),
+}
+
+SPEAKER_EFFECTS: tuple[str, ...] = tuple(
+    name for name, spec in EFFECT_SPECS.items() if spec.category != "proximity"
 )
-
 # Where a voice stands, written in the effect slot; the mix places the voice, no effect runs.
-DISTANCE_TAGS: tuple[str, ...] = ("far", "near")
+DISTANCE_TAGS: tuple[str, ...] = tuple(
+    name for name, spec in EFFECT_SPECS.items() if spec.category == "proximity"
+)
 SPEAKER_TAGS: tuple[str, ...] = (*SPEAKER_EFFECTS, *DISTANCE_TAGS)
+CHARACTER_EFFECTS: frozenset[str] = frozenset(
+    name for name, spec in EFFECT_SPECS.items() if spec.category == "character"
+)
+DEVICE_EFFECTS: frozenset[str] = frozenset(
+    name for name, spec in EFFECT_SPECS.items() if spec.category == "device"
+)
 # Place effects heard as a real room (see ``rooms``), by the room each names.
-ROOM_EFFECT_ROOMS = {"reverb_small_room": "small_room", "reverb_large_hall": "large_hall"}
-
-# Effects that carry a reverb of their own: a space, of which a voice is heard in only one.
-SPACE_EFFECTS = frozenset({"metallic_helmet", "stadium_announcement", "dream_sequence", "underwater",
-                           "monster_voice", "ghost_spirit", "giant_titan", "fairy_tiny", "ancient_god"})
-
-# Effects come out at the dry voice's level, except these, heard a little louder or softer.
-EFFECT_LEVEL_DB = {"megaphone": 2.0, "stadium_announcement": 1.5, "giant_titan": 2.0, "ancient_god": 1.5,
-                   "monster_voice": 1.0, "fairy_tiny": -1.0, "ghost_spirit": -1.0, "bad_signal": -1.0}
+ROOM_EFFECT_ROOMS: dict[str, str] = {
+    name: spec.room_name for name, spec in EFFECT_SPECS.items() if spec.room_name
+}
+# Place effects that describe the space a scene happens in, which its sounds share.
+SCENE_ROOM_EFFECTS: tuple[str, ...] = ("reverb_small_room", "reverb_large_hall", "underwater", "dream_sequence")
+# Voices heard through a remote device or in a space of their own stay outside the enclosing scene room.
+OWN_SPACE_EFFECTS: frozenset[str] = frozenset(
+    name for name, spec in EFFECT_SPECS.items() if spec.bypasses_scene_room
+)
+# Effects that carry a space/reverb of their own: a voice is heard in at most one space.
+SPACE_EFFECTS: frozenset[str] = frozenset(
+    name for name, spec in EFFECT_SPECS.items() if spec.has_own_space
+)
+# K-weighted loudness offsets relative to the dry voice.
+EFFECT_LEVEL_DB: dict[str, float] = {
+    name: spec.level_offset_db for name, spec in EFFECT_SPECS.items() if spec.level_offset_db != 0.0
+}
 MAX_LEVEL_MATCH_DB = 15.0  # never lift a nearly silenced effect into a roar of its noise
-# Ring modulation (Hz, mix) after an effect's plugins: the metallic buzz of a machine voice.
-RING_MODS = {"robotic_voice": (50.0, 0.4), "alien_voice": (35.0, 0.3)}
+RING_MODS: dict[str, tuple[float, float]] = {"robotic_voice": (65.0, 0.28), "alien_voice": (42.0, 0.24)}
+_CATEGORY_ORDER = {"character": 0, "place": 1, "proximity": 1, "device": 2}
 
 SPEAKER_EFFECT_SET: frozenset[str] = frozenset(SPEAKER_TAGS)
 _EFFECT_ALTERNATION = "|".join(re.escape(name) for name in SPEAKER_TAGS)
 SPEAKER_EFFECT_TAG_RE = re.compile(rf"</?({_EFFECT_ALTERNATION})\s*>", re.IGNORECASE)
 _OPENING_EFFECT_TAG_RE = re.compile(rf"<({_EFFECT_ALTERNATION})\s*>", re.IGNORECASE)
+
+
+def order_effects(effects: Sequence[str]) -> tuple[str, ...]:
+    """Order vocal tags as character -> place/proximity -> device, preserving relative order within categories."""
+    unique = list(dict.fromkeys(str(e).lower() for e in effects if str(e).lower() in EFFECT_SPECS))
+    return tuple(sorted(unique, key=lambda name: _CATEGORY_ORDER[EFFECT_SPECS[name].category]))
+
+
+def room_send_scale(effects: Sequence[str]) -> float:
+    """Room-send multiplier across active tags (e.g. ``near`` -> 0.6, ``intimate_whisper`` -> 0.25)."""
+    scale = 1.0
+    for name in effects:
+        spec = EFFECT_SPECS.get(str(name).lower())
+        if spec is not None:
+            scale = min(scale, spec.room_send_scale)
+    return scale
 
 
 def extract_speaker_effects(text: str) -> tuple[str, tuple[str, ...]]:
@@ -83,276 +160,164 @@ def has_speaker_effects(text: str) -> bool:
     return bool(_OPENING_EFFECT_TAG_RE.search(text or ""))
 
 
-def apply_speaker_effects(
-    samples: np.ndarray,
-    rate: int,
-    effects: tuple[str, ...] | list[str],
-    *,
-    in_room: bool = False,
-) -> np.ndarray:
-    """Apply chained vocal DSP effects to 1D float32 audio samples.
+@dataclass(frozen=True)
+class EffectRender:
+    """Rendered vocal effect output keeping stereo width and natural decay tails past ``advance``."""
+    audio: np.ndarray   # (frames,) mono or (frames, 2) stereo float32
+    advance: int        # dry speech length in samples; audio past advance is reverb/delay tail
+    stereo: bool
 
-    A real room's tag adds that room folded to mono and cut to the take's length; the mix
-    renders rooms in stereo with their tails instead (see ``rooms``). Distance tags are
-    placement, not effects, and are skipped. A voice ``in_room``, or tagged with one, leaves
-    out its effects' own reverb: two spaces stacked wash the words out.
+
+def _audio_seed(samples: np.ndarray, salt: str) -> int:
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    step = max(1, arr.size // 64)
+    digest = np.round(arr[::step] * 1000.0).astype(np.int32).tobytes()
+    return zlib.crc32(salt.encode("utf-8") + digest) & 0xFFFFFFFF
+
+
+def _as_2ch(samples: np.ndarray) -> np.ndarray:
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.ndim == 2 and arr.shape[1] >= 2:
+        return arr[:, :2]
+    mono = arr.reshape(-1)
+    return np.stack([mono, mono], axis=1)
+
+
+def _to_mono(samples: np.ndarray) -> np.ndarray:
+    arr = np.asarray(samples, dtype=np.float32)
+    return arr.mean(axis=1).astype(np.float32, copy=False) if arr.ndim == 2 else arr.reshape(-1)
+
+
+def _pad_tail(samples: np.ndarray, extra: int) -> np.ndarray:
+    if extra <= 0:
+        return samples
+    if samples.ndim == 2:
+        return np.pad(samples, ((0, extra), (0, 0)))
+    return np.pad(samples, (0, extra))
+
+
+def _trim_quiet_tail(samples: np.ndarray, advance: int, rate: int, floor_db: float = -66.0) -> np.ndarray:
+    """Trim inaudible trailing silence beyond ``advance`` and cosine-fade the tail end to zero."""
+    if len(samples) <= advance:
+        return samples
+    tail = samples[advance:]
+    amp = np.abs(tail).max(axis=1) if tail.ndim == 2 else np.abs(tail)
+    threshold = float(10.0 ** (floor_db / 20.0))
+    above = np.flatnonzero(amp > threshold)
+    if not above.size:
+        return samples[:advance]
+    fade = max(16, int(0.025 * rate))
+    keep = min(len(tail), int(above[-1]) + 1 + fade)
+    out = samples[: advance + keep].copy()
+    fade = min(fade, keep)
+    if fade > 0:
+        ramp = np.cos(np.linspace(0.0, np.pi / 2.0, fade, dtype=np.float32)) ** 2
+        out[-fade:] *= ramp if out.ndim == 1 else ramp[:, None]
+    return out
+
+
+def _soft_peak_guard(samples: np.ndarray, ceiling: float = 0.95, knee: float = 0.90) -> np.ndarray:
+    """Transparent soft-knee peak limiter above ``knee``, asymptoting cleanly to ``ceiling``.
+
+    Avoids dragging an entire take's RMS down because of a single plosive or sibilant spike,
+    while guaranteeing strict peak safety under full scale.
     """
-    from .rooms import room_wet
-
-    audio = np.asarray(samples, dtype=np.float32).reshape(-1)
-    active = [name.lower() for name in effects if name and name.lower() in SPEAKER_EFFECTS]
-    if not active or audio.size == 0 or rate <= 0:
-        return audio
-
-    in_room = in_room or any(name in ROOM_EFFECT_ROOMS for name in active)
-    # Stacked effects keep one reverb between them, the last one's; a room leaves none.
-    out, pending = audio, []
-    # Effects run in their written order, so a room comes before the device it is heard through.
-    for effect_name in [*active, None]:
-        if effect_name is not None and effect_name not in ROOM_EFFECT_ROOMS:
-            pending.append(effect_name)
-            continue
-        if pending:
-            processed = _try_apply_pedalboard(out, rate, pending, in_room)
-            if processed is None:
-                processed = out.copy()
-                for index, name in enumerate(pending):
-                    spaced_later = any(later in SPACE_EFFECTS for later in pending[index + 1:])
-                    processed = _apply_scipy_effect(processed, rate, name, in_room or spaced_later)
-            out, pending = processed, []
-        if effect_name is not None:
-            out = out + room_wet(out, rate, ROOM_EFFECT_ROOMS[effect_name])[: len(out)].mean(axis=1)
-    out = _match_level(audio, out, rate, sum(EFFECT_LEVEL_DB.get(name, 0.0) for name in active))
-    # Drive and gain stages can push either path past full scale.
-    peak = float(np.max(np.abs(out))) if out.size else 0.0
-    if peak > 1.0:
-        out = out * (0.95 / peak)
+    arr = np.asarray(samples, dtype=np.float32)
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak <= ceiling:
+        return arr
+    headroom = max(ceiling - knee, 1e-4)
+    mag = np.abs(arr)
+    over = mag > knee
+    if not over.any():
+        return arr
+    out = arr.copy()
+    excess = (mag[over] - knee) / headroom
+    shaped = knee + headroom * np.tanh(excess)
+    out[over] = np.sign(arr[over]) * shaped
     return out.astype(np.float32, copy=False)
 
 
 def _match_level(dry: np.ndarray, wet: np.ndarray, rate: int, offset_db: float) -> np.ndarray:
-    """``wet`` at ``dry``'s voiced level plus ``offset_db``.
+    """Scale ``wet`` to match ``dry``'s BS.1770 K-weighted voiced loudness plus ``offset_db``.
 
-    Speakers are evened out before effects, so an effect changes a voice's colour, not how
-    loud its lines sit in the scene; the pedalboard and SciPy versions land at one level.
-    Both are measured where the dry voice speaks, so an echo filling the pauses does not
-    count as a quieter voice.
+    Both are measured on the dry voice's active frames so reverb/delay tails in pauses never
+    bias the measurement, and Pedalboard and SciPy paths land at the same perceived loudness.
     """
-    from .audio import FRAME_SECONDS, _silent_frames
-
-    size = max(1, int(rate * FRAME_SECONDS))
-    silent = _silent_frames(dry, rate)
-    if not silent.size or silent.all() or len(wet) < silent.size * size:
+    dry_mono = _to_mono(dry)
+    silent = pcm.silent_frames(dry_mono, rate)
+    if not silent.size or silent.all():
         return wet
-
-    def level(samples):
-        frames = samples[: silent.size * size].reshape(-1, size)[~silent].astype(np.float64)
-        return 10.0 * np.log10(max(float(np.mean(frames ** 2)), 1e-12))
-
-    gain = 10.0 ** ((level(dry) + offset_db - level(wet)) / 20.0)
-    return (wet * min(gain, 10.0 ** (MAX_LEVEL_MATCH_DB / 20.0))).astype(np.float32, copy=False)
-
-
-def _try_apply_pedalboard(
-    audio: np.ndarray,
-    rate: int,
-    effects: list[str],
-    in_room: bool = False,
-) -> np.ndarray | None:
-    try:
-        from pedalboard import (  # type: ignore[import-not-found]
-            Bitcrush,
-            Chorus,
-            Compressor,
-            Delay,
-            Distortion,
-            Gain,
-            HighpassFilter,
-            LowpassFilter,
-            PeakFilter,
-            Pedalboard,
-            Phaser,
-            PitchShift,
-            Reverb,
-        )
-    except Exception:
-        return None
-
-    # Each preset keeps the dry voice in front: echoes stay short and few, and a preset's
-    # own reverb is its space, left out when the voice is heard in a real room instead.
-    presets = {
-        "phone_call": [
-            HighpassFilter(cutoff_frequency_hz=400),
-            LowpassFilter(cutoff_frequency_hz=3400),
-            Distortion(drive_db=8),
-            Compressor(threshold_db=-18, ratio=6),
-            Gain(gain_db=-3),
-        ],
-        "radio_broadcast": [
-            HighpassFilter(cutoff_frequency_hz=120),
-            LowpassFilter(cutoff_frequency_hz=6000),
-            Compressor(threshold_db=-20, ratio=8),
-            Distortion(drive_db=6),
-            Gain(gain_db=2),
-        ],
-        "walkie_talkie": [
-            HighpassFilter(cutoff_frequency_hz=500),
-            LowpassFilter(cutoff_frequency_hz=2800),
-            Distortion(drive_db=14),
-            Bitcrush(bit_depth=10),
-            Compressor(threshold_db=-24, ratio=8),
-            Gain(gain_db=-5),
-        ],
-        "bad_signal": [
-            HighpassFilter(cutoff_frequency_hz=550),
-            LowpassFilter(cutoff_frequency_hz=2600),
-            Bitcrush(bit_depth=8),
-            Phaser(rate_hz=4.0, depth=0.6, mix=0.45),
-            Distortion(drive_db=10),
-            Gain(gain_db=-3),
-        ],
-        "megaphone": [
-            HighpassFilter(cutoff_frequency_hz=600),
-            LowpassFilter(cutoff_frequency_hz=4000),
-            PeakFilter(cutoff_frequency_hz=1800, gain_db=6, q=2.0),
-            Distortion(drive_db=14),
-            Delay(delay_seconds=0.08, feedback=0.1, mix=0.15),
-            Compressor(threshold_db=-15, ratio=4),
-            Gain(gain_db=-4),
-        ],
-        "old_gramophone": [
-            HighpassFilter(cutoff_frequency_hz=500),
-            LowpassFilter(cutoff_frequency_hz=3000),
-            PeakFilter(cutoff_frequency_hz=1200, gain_db=6, q=2.0),
-            Bitcrush(bit_depth=11),
-            Chorus(rate_hz=0.8, depth=0.25, mix=0.2),
-            Distortion(drive_db=8),
-            Gain(gain_db=-3),
-        ],
-        "metallic_helmet": [
-            HighpassFilter(cutoff_frequency_hz=300),
-            LowpassFilter(cutoff_frequency_hz=4500),
-            PeakFilter(cutoff_frequency_hz=900, gain_db=5, q=4.0),
-            Delay(delay_seconds=0.012, feedback=0.35, mix=0.3),
-            Reverb(room_size=0.08, damping=0.1, wet_level=0.2, dry_level=0.9, width=0.2),
-            Compressor(threshold_db=-16, ratio=4),
-        ],
-        "stadium_announcement": [
-            HighpassFilter(cutoff_frequency_hz=350),
-            LowpassFilter(cutoff_frequency_hz=5000),
-            Distortion(drive_db=6),
-            Delay(delay_seconds=0.22, feedback=0.25, mix=0.2),
-            Reverb(room_size=0.85, damping=0.4, wet_level=0.3, dry_level=0.85),
-            Gain(gain_db=-2),
-        ],
-        "dream_sequence": [
-            LowpassFilter(cutoff_frequency_hz=6000),
-            Chorus(rate_hz=0.6, depth=0.3, mix=0.3),
-            Phaser(rate_hz=0.3, depth=0.4, mix=0.2),
-            Delay(delay_seconds=0.3, feedback=0.25, mix=0.15),
-            Reverb(room_size=0.8, damping=0.3, wet_level=0.3, dry_level=0.85),
-        ],
-        "underwater": [
-            LowpassFilter(cutoff_frequency_hz=1200),
-            Phaser(rate_hz=1.2, depth=0.5, mix=0.35),
-            Chorus(rate_hz=0.9, depth=0.35, mix=0.25),
-            Reverb(room_size=0.5, damping=0.8, wet_level=0.2, dry_level=0.85),
-            Gain(gain_db=4),
-        ],
-        "robotic_voice": [  # with a ring modulator after: a steady metallic buzz, not a wobble
-            HighpassFilter(cutoff_frequency_hz=200),
-            Delay(delay_seconds=0.008, feedback=0.4, mix=0.3),
-            Bitcrush(bit_depth=10),
-        ],
-        "monster_voice": [
-            PitchShift(semitones=-5),
-            Distortion(drive_db=10),
-            PeakFilter(cutoff_frequency_hz=2500, gain_db=4, q=1.0),  # consonants survive the drop
-            LowpassFilter(cutoff_frequency_hz=4500),
-            Reverb(room_size=0.5, damping=0.5, wet_level=0.15, dry_level=0.95),
-            Gain(gain_db=-2),
-        ],
-        "intimate_whisper": [
-            HighpassFilter(cutoff_frequency_hz=80),
-            PeakFilter(cutoff_frequency_hz=160, gain_db=4, q=1.2),
-            PeakFilter(cutoff_frequency_hz=6000, gain_db=5, q=1.5),
-            Compressor(threshold_db=-26, ratio=6),
-            Gain(gain_db=3),
-        ],
-        "ghost_spirit": [
-            HighpassFilter(cutoff_frequency_hz=250),
-            PitchShift(semitones=1),
-            Chorus(rate_hz=1.2, depth=0.5, feedback=0.2, mix=0.35),
-            Delay(delay_seconds=0.16, feedback=0.2, mix=0.15),
-            Reverb(room_size=0.8, damping=0.3, wet_level=0.3, dry_level=0.85),
-        ],
-        "giant_titan": [
-            PitchShift(semitones=-6),
-            PeakFilter(cutoff_frequency_hz=110, gain_db=6, q=1.0),
-            PeakFilter(cutoff_frequency_hz=2500, gain_db=5, q=1.0),
-            LowpassFilter(cutoff_frequency_hz=4500),
-            Distortion(drive_db=6),
-            Reverb(room_size=0.8, damping=0.4, wet_level=0.2, dry_level=0.9),
-            Compressor(threshold_db=-16, ratio=4),
-            Gain(gain_db=-2),
-        ],
-        "fairy_tiny": [
-            PitchShift(semitones=6),
-            HighpassFilter(cutoff_frequency_hz=350),
-            Chorus(rate_hz=2.2, depth=0.25, mix=0.3),
-            Reverb(room_size=0.4, damping=0.3, wet_level=0.2, dry_level=0.9),
-        ],
-        "alien_voice": [
-            PitchShift(semitones=-2),
-            Phaser(rate_hz=5.0, depth=0.7, feedback=0.5, mix=0.4),
-            Delay(delay_seconds=0.02, feedback=0.3, mix=0.2),
-            Chorus(rate_hz=3.0, depth=0.4, mix=0.3),
-            HighpassFilter(cutoff_frequency_hz=250),
-        ],
-        "ancient_god": [
-            PitchShift(semitones=-3),
-            PeakFilter(cutoff_frequency_hz=140, gain_db=5, q=1.2),
-            PeakFilter(cutoff_frequency_hz=2500, gain_db=4, q=1.0),
-            Chorus(rate_hz=0.8, depth=0.3, feedback=0.1, mix=0.25),
-            Delay(delay_seconds=0.12, feedback=0.1, mix=0.1),
-            Reverb(room_size=0.85, damping=0.3, wet_level=0.25, dry_level=0.9, width=1.0),
-            Compressor(threshold_db=-18, ratio=4),
-        ],
-    }
-
-    chains = [(name, presets.get(name, [])) for name in effects]
-    spaces = [plugin for _name, plugins in chains for plugin in plugins if isinstance(plugin, Reverb)]
-    keep = [] if in_room else spaces[-1:]  # one space per voice, the last one written
-    out = np.asarray(audio, dtype=np.float32)
-    for name, plugins in chains:
-        plugins = [plugin for plugin in plugins if not isinstance(plugin, Reverb) or plugin in keep]
-        if plugins:
-            out = np.asarray(Pedalboard(plugins)(out, rate), dtype=np.float32).reshape(-1)
-        if name in RING_MODS:
-            out = _ring_mod(out, rate, *RING_MODS[name])
-    return out
+    active = ~silent
+    dry_db, _ = pcm.k_weighted_active_db(dry_mono, rate, active_mask=active)
+    wet_db, _ = pcm.k_weighted_active_db(wet[: len(dry_mono)], rate, active_mask=active)
+    if dry_db is None or wet_db is None:
+        return wet
+    gain = 10.0 ** ((dry_db + offset_db - wet_db) / 20.0)
+    return (wet * np.float32(min(gain, 10.0 ** (MAX_LEVEL_MATCH_DB / 20.0)))).astype(np.float32, copy=False)
 
 
-def _highpass(audio: np.ndarray, rate: int, cutoff_hz: float) -> np.ndarray:
+def _voiced_gate(samples: np.ndarray, rate: int, *, hold_s: float = 0.08, release_s: float = 0.06) -> np.ndarray:
+    """Smooth [0, 1] activity gate matching speech presence, so comms/vinyl noise stays off in silences."""
+    mono = _to_mono(samples)
+    if not mono.size or rate <= 0:
+        return np.zeros(len(mono), dtype=np.float32)
+    frame = max(1, int(0.01 * rate))
+    rms = pcm.frame_rms_envelope(mono, rate, 0.01)
+    peak = float(np.max(rms)) if rms.size else 0.0
+    if peak <= 1e-7:
+        return np.zeros(len(mono), dtype=np.float32)
+    thresh = max(10.0 ** (-55.0 / 20.0), peak * (10.0 ** (-34.0 / 20.0)))
+    active = rms > thresh
+    held = int(round(hold_s / 0.01))
+    if held > 0 and active.any():
+        idx = np.arange(len(active))
+        last = np.maximum.accumulate(np.where(active, idx, -held - 1))
+        active = idx - last <= held
+    atk = float(np.exp(-0.01 / 0.015))
+    rel = float(np.exp(-0.01 / max(release_s, 0.01)))
+    env = np.empty(len(active), dtype=np.float64)
+    val = 0.0
+    for i, on in enumerate(active):
+        tgt = 1.0 if on else 0.0
+        val = tgt + (val - tgt) * (atk if tgt > val else rel)
+        env[i] = val
+    centers = (np.arange(len(active)) + 0.5) * frame
+    return np.interp(np.arange(len(mono)), centers, env).astype(np.float32)
+
+
+def _biquad(audio: np.ndarray, sos: np.ndarray | None) -> np.ndarray:
+    if sos is None or audio.size == 0:
+        return audio
+    from scipy import signal
+
+    return signal.sosfilt(sos, audio, axis=0).astype(np.float32, copy=False)
+
+
+def _highpass(audio: np.ndarray, rate: int, cutoff_hz: float, order: int = 2) -> np.ndarray:
     nyq = 0.5 * rate
+    if nyq <= 0 or cutoff_hz >= nyq * 0.98:
+        return audio
     norm = min(max(cutoff_hz / nyq, 0.001), 0.99)
     from scipy import signal
 
-    sos = signal.butter(2, norm, btype="highpass", output="sos")
-    return signal.sosfilt(sos, audio).astype(np.float32, copy=False)
+    sos = signal.butter(order, norm, btype="highpass", output="sos")
+    return signal.sosfilt(sos, audio, axis=0).astype(np.float32, copy=False)
 
 
-def _lowpass(audio: np.ndarray, rate: int, cutoff_hz: float) -> np.ndarray:
+def _lowpass(audio: np.ndarray, rate: int, cutoff_hz: float, order: int = 2) -> np.ndarray:
     nyq = 0.5 * rate
+    if nyq <= 0 or cutoff_hz >= nyq * 0.98:
+        return audio
     norm = min(max(cutoff_hz / nyq, 0.001), 0.99)
     from scipy import signal
 
-    sos = signal.butter(2, norm, btype="lowpass", output="sos")
-    return signal.sosfilt(sos, audio).astype(np.float32, copy=False)
+    sos = signal.butter(order, norm, btype="lowpass", output="sos")
+    return signal.sosfilt(sos, audio, axis=0).astype(np.float32, copy=False)
 
 
-def _bandpass(audio: np.ndarray, rate: int, low_hz: float, high_hz: float) -> np.ndarray:
-    return _lowpass(_highpass(audio, rate, low_hz), rate, high_hz)
+def _bandpass(audio: np.ndarray, rate: int, low_hz: float, high_hz: float, order: int = 2) -> np.ndarray:
+    return _lowpass(_highpass(audio, rate, low_hz, order=order), rate, high_hz, order=order)
 
 
 def _distort(audio: np.ndarray, drive_db: float) -> np.ndarray:
@@ -360,43 +325,295 @@ def _distort(audio: np.ndarray, drive_db: float) -> np.ndarray:
     return np.tanh(audio * drive).astype(np.float32, copy=False)
 
 
+def _asymmetric_warmth(audio: np.ndarray, drive_db: float = 5.0) -> np.ndarray:
+    """Warm even-harmonic tube/shellac saturation with DC offset removed."""
+    drive = float(10.0 ** (drive_db / 20.0))
+    x = np.asarray(audio, dtype=np.float32) * drive
+    sat = np.tanh(x + 0.14 * (x * x))
+    mean = np.mean(sat, axis=0, dtype=np.float64)
+    return (sat - mean.astype(np.float32)).astype(np.float32, copy=False)
+
+
+def _hard_clip(audio: np.ndarray, threshold_db: float) -> np.ndarray:
+    thresh = float(10.0 ** (threshold_db / 20.0))
+    return np.clip(audio, -thresh, thresh).astype(np.float32, copy=False)
+
+
 def _bitcrush(audio: np.ndarray, bits: int) -> np.ndarray:
     levels = float(2 ** max(bits, 2))
     return (np.round(audio * levels) / levels).astype(np.float32, copy=False)
 
 
+def _resample_crunch(audio: np.ndarray, rate: int, target_rate: int) -> np.ndarray:
+    if rate <= target_rate or audio.size < 16:
+        return audio
+    down = pcm.resample_audio(audio, rate, target_rate)
+    up = pcm.resample_audio(down, target_rate, rate)
+    if len(up) > len(audio):
+        return up[: len(audio)]
+    if len(up) < len(audio):
+        pad = ((0, len(audio) - len(up)), (0, 0)) if up.ndim == 2 else (0, len(audio) - len(up))
+        return np.pad(up, pad).astype(np.float32, copy=False)
+    return up
+
+
+def _soft_compress(
+    audio: np.ndarray,
+    rate: int,
+    threshold_db: float = -20.0,
+    ratio: float = 4.0,
+    attack_ms: float = 8.0,
+    release_ms: float = 100.0,
+) -> np.ndarray:
+    """Fast frame-based RMS vocal compressor for SciPy fallback parity."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size == 0 or rate <= 0 or ratio <= 1.0:
+        return arr
+    step_s = 0.005
+    step = max(1, int(rate * step_s))
+    rms = pcm.frame_rms_envelope(arr, rate, step_s)
+    if not rms.size:
+        return arr
+    level_db = 20.0 * np.log10(np.maximum(rms.astype(np.float64), 1e-8))
+    over = np.maximum(0.0, level_db - threshold_db)
+    target_gr_db = -over * (1.0 - 1.0 / ratio)
+    atk = float(np.exp(-step_s / max(attack_ms / 1000.0, 1e-4)))
+    rel = float(np.exp(-step_s / max(release_ms / 1000.0, 1e-4)))
+    gr_db = np.empty_like(target_gr_db)
+    cur = 0.0
+    for i, tgt in enumerate(target_gr_db):
+        cur = tgt + (cur - tgt) * (atk if tgt < cur else rel)
+        gr_db[i] = cur
+    gains = 10.0 ** (gr_db / 20.0)
+    centers = (np.arange(len(gains)) + 0.5) * step
+    env = np.interp(np.arange(len(arr)), centers, gains).astype(np.float32)
+    return (arr * pcm.along_frames(env, arr)).astype(np.float32, copy=False)
+
+
 def _delay(audio: np.ndarray, rate: int, delay_seconds: float, feedback: float, mix: float) -> np.ndarray:
     delay_samples = max(1, int(round(delay_seconds * rate)))
-    if delay_samples >= audio.size:
+    if delay_samples >= len(audio):
         return audio
     wet = np.zeros_like(audio)
     cur = audio.copy()
     gain = 1.0
-    for tap in range(1, 5):
+    for tap in range(1, 6):
         offset = tap * delay_samples
-        if offset >= audio.size:
+        if offset >= len(audio):
             break
         wet[offset:] += cur[:-offset] * gain
         gain *= feedback
     return ((1.0 - mix) * audio + mix * wet).astype(np.float32, copy=False)
 
 
-def _reverb(audio: np.ndarray, rate: int, room_size: float, wet_level: float, dry_level: float) -> np.ndarray:
+def _stereo_slapback(
+    audio: np.ndarray,
+    rate: int,
+    left_s: float,
+    right_s: float,
+    *,
+    feedback: float = 0.22,
+    mix: float = 0.18,
+    lowpass_hz: float = 3200.0,
+    highpass_hz: float = 250.0,
+    ping_pong: bool = False,
+) -> np.ndarray:
+    """Band-limited stereo dual-tap or ping-pong echo that decays cleanly across padded tails."""
+    st = _as_2ch(audio)
+    n = len(st)
+    if n == 0 or rate <= 0:
+        return st
+    d_l = max(1, int(round(left_s * rate)))
+    d_r = max(1, int(round(right_s * rate)))
+    src = _bandpass(st, rate, highpass_hz, lowpass_hz) if lowpass_hz > highpass_hz else st
+    wet = np.zeros_like(st)
+    cur_l, cur_r = src[:, 0], src[:, 1]
+    gain = 1.0
+    for tap in range(1, 7):
+        if gain < 0.015:
+            break
+        if ping_pong:
+            off_l = tap * d_l if tap % 2 == 1 else (tap - 1) * d_r + d_l
+            off_r = tap * d_r if tap % 2 == 1 else (tap - 1) * d_l + d_r
+            in_l = cur_r if tap % 2 == 0 else cur_l
+            in_r = cur_l if tap % 2 == 0 else cur_r
+        else:
+            off_l, off_r = tap * d_l, tap * d_r
+            in_l, in_r = cur_l, cur_r
+        if off_l < n:
+            wet[off_l:, 0] += in_l[:-off_l] * gain
+        if off_r < n:
+            wet[off_r:, 1] += in_r[:-off_r] * gain
+        gain *= feedback
+    return (st + mix * wet).astype(np.float32, copy=False)
+
+
+def _cavity_resonator(audio: np.ndarray, rate: int) -> np.ndarray:
+    """Multi-mode metallic visor cavity (3 short inharmonic reflections with subtle stereo spread)."""
+    st = _as_2ch(audio)
+    n = len(st)
+    taps = ((0.0043, 0.0048, 0.34), (0.0071, 0.0079, -0.26), (0.0117, 0.0128, 0.20), (0.0173, 0.0185, -0.13))
+    wet = np.zeros_like(st)
+    for dl_s, dr_s, gain in taps:
+        dl, dr = max(1, int(round(dl_s * rate))), max(1, int(round(dr_s * rate)))
+        if dl < n:
+            wet[dl:, 0] += st[:-dl, 0] * gain
+        if dr < n:
+            wet[dr:, 1] += st[:-dr, 1] * gain
+    wet = _lowpass(wet, rate, 3600.0)
+    return (0.78 * st + 0.34 * wet).astype(np.float32, copy=False)
+
+
+def _dual_comb_metallic(audio: np.ndarray, rate: int) -> np.ndarray:
+    """Tight dual-tuned comb resonator (5.5 ms + 8.3 ms) for sleek synthetic robotic character."""
+    out = _delay(audio, rate, 0.0055, 0.34, 0.22)
+    return _delay(out, rate, 0.0083, 0.28, 0.18)
+
+
+def _ring_mod(audio: np.ndarray, rate: int, freq_hz: float, mix: float, *, harmonic: float = 0.0) -> np.ndarray:
+    n = len(audio)
+    t = np.arange(n, dtype=np.float32) / float(rate)
+    mod = np.sin(2.0 * np.pi * freq_hz * t, dtype=np.float32)
+    if harmonic > 0.0:
+        mod = (mod + np.float32(harmonic) * np.sin(4.0 * np.pi * freq_hz * t, dtype=np.float32)) / np.float32(1.0 + harmonic)
+    shaped = pcm.along_frames(mod, audio)
+    return ((1.0 - mix) * audio + mix * (audio * shaped)).astype(np.float32, copy=False)
+
+
+def _wow_flutter(audio: np.ndarray, rate: int) -> np.ndarray:
+    """Authentic analog turntable/tape pitch wow (0.55 Hz) and gentle flutter (5.5 Hz)."""
+    arr = np.asarray(audio, dtype=np.float32)
+    n = len(arr)
+    if n < 32 or rate <= 0:
+        return arr
+    t = np.arange(n, dtype=np.float64) / float(rate)
+    # Integrated pitch deviation -> time-varying fractional delay (~1.8 ms peak-to-peak).
+    delay_s = 0.002 + 0.0009 * np.sin(2.0 * np.pi * 0.55 * t) + 0.00012 * np.sin(2.0 * np.pi * 5.5 * t)
+    pos = np.clip(np.arange(n, dtype=np.float64) - delay_s * rate, 0.0, n - 1.0)
+    idx = np.arange(n, dtype=np.float64)
+    if arr.ndim == 2:
+        return np.stack([np.interp(pos, idx, arr[:, c]) for c in range(arr.shape[1])], axis=1).astype(np.float32)
+    return np.interp(pos, idx, arr).astype(np.float32)
+
+
+def _add_comms_texture(
+    audio: np.ndarray,
+    rate: int,
+    *,
+    kind: str,
+    rel_db: float,
+    band_hz: tuple[float, float],
+    squelch_tail: bool = False,
+    crackle: bool = False,
+) -> np.ndarray:
+    """Add speech-gated band-limited noise/crackle/squelch so silences stay clean."""
+    arr = np.asarray(audio, dtype=np.float32)
+    n = len(arr)
+    if n < 64 or rate <= 0:
+        return arr
+    mono = _to_mono(arr)
+    active_lvl = pcm.active_level_db(mono, rate)
+    if active_lvl is None:
+        return arr
+    rng = np.random.default_rng(_audio_seed(mono, kind))
+    noise = _bandpass(rng.standard_normal(n).astype(np.float32), rate, band_hz[0], band_hz[1])
+    noise_rms = float(np.sqrt(np.mean(noise.astype(np.float64) ** 2)))
+    if noise_rms <= 1e-9:
+        return arr
+    target_rms = float(10.0 ** ((active_lvl + rel_db) / 20.0))
+    texture = noise * np.float32(target_rms / noise_rms)
+    if crackle:
+        # Sparse soft shellac pops (~4/sec), filtered so they sound vintage rather than harsh.
+        pop_count = max(1, int(round(4.0 * n / rate)))
+        pops = np.zeros(n, dtype=np.float32)
+        positions = rng.integers(0, n, size=pop_count)
+        pops[positions] = rng.uniform(0.35, 1.0, size=pop_count) * rng.choice([-1.0, 1.0], size=pop_count)
+        pops = _bandpass(pops, rate, 900.0, min(4200.0, 0.45 * rate))
+        pops_peak = float(np.max(np.abs(pops)))
+        if pops_peak > 1e-9:
+            texture = texture + pops * np.float32((target_rms * 3.2) / pops_peak)
+    gate = _voiced_gate(mono, rate, hold_s=0.07, release_s=0.05)
+    bed = texture * gate
+    if squelch_tail:
+        # Brief 30 ms VHF squelch chirp right after the last voiced frame.
+        silent = pcm.silent_frames(mono, rate)
+        if silent.size and not silent.all():
+            last_voiced = int(np.flatnonzero(~silent)[-1])
+            frame = max(1, int(rate * pcm.FRAME_SECONDS))
+            sq_start = min(n - 1, (last_voiced + 1) * frame)
+            sq_len = min(int(0.032 * rate), n - sq_start)
+            if sq_len > 16:
+                burst = _bandpass(rng.standard_normal(sq_len).astype(np.float32), rate, 1200.0, min(3200.0, 0.45 * rate))
+                b_rms = float(np.sqrt(np.mean(burst.astype(np.float64) ** 2))) or 1.0
+                env = np.sin(np.linspace(0.0, np.pi, sq_len, dtype=np.float32))
+                bed[sq_start:sq_start + sq_len] += burst * np.float32((target_rms * 2.2) / b_rms) * env
+    return (arr + pcm.along_frames(bed, arr)).astype(np.float32, copy=False)
+
+
+def _apply_bad_signal_dropouts(audio: np.ndarray, rate: int, dry_len: int) -> np.ndarray:
+    """Deterministic, intelligible RF micro-dropouts + brief narrowband static bursts."""
+    arr = np.asarray(audio, dtype=np.float32).copy()
+    usable = min(len(arr), dry_len)
+    if usable < int(0.45 * rate) or rate <= 0:
+        return arr
+    mono = _to_mono(arr[:usable])
+    active_lvl = pcm.active_level_db(mono, rate)
+    if active_lvl is None:
+        return arr
+    silent = pcm.silent_frames(mono, rate)
+    if silent.size and not silent.all():
+        frame = max(1, int(rate * pcm.FRAME_SECONDS))
+        usable = min(usable, (int(np.flatnonzero(~silent)[-1]) + 1) * frame)
+    rng = np.random.default_rng(_audio_seed(mono[:usable], "bad_signal"))
+    margin = int(0.12 * rate)
+    span = usable - 2 * margin
+    if span <= int(0.15 * rate):
+        return arr
+    num_dips = max(1, min(6, int(round((usable / rate) * 0.75))))
+    static = _bandpass(rng.standard_normal(usable).astype(np.float32), rate, 700.0, min(2800.0, 0.45 * rate))
+    s_rms = float(np.sqrt(np.mean(static.astype(np.float64) ** 2))) or 1.0
+    burst_scale = float(10.0 ** ((active_lvl - 24.0) / 20.0)) / s_rms
+    slot = span // num_dips
+    ramp = max(8, int(0.005 * rate))
+    for idx in range(num_dips):
+        center = margin + idx * slot + int(rng.uniform(0.25, 0.75) * slot)
+        dur = int(rng.uniform(0.044, 0.072) * rate)
+        start = max(margin, min(usable - margin - dur, center - dur // 2))
+        if dur < 2 * ramp + 8 or start + dur >= usable:
+            continue
+        depth = float(10.0 ** (-rng.uniform(18.0, 26.0) / 20.0))
+        win = np.ones(dur, dtype=np.float32)
+        edge = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, ramp, dtype=np.float32))
+        win[:ramp] = edge
+        win[-ramp:] = edge[::-1]
+        gain = (1.0 - (1.0 - depth) * win).astype(np.float32)
+        arr[start:start + dur] *= pcm.along_frames(gain, arr)
+        burst = static[start:start + dur] * np.float32(burst_scale) * win
+        arr[start:start + dur] += pcm.along_frames(burst, arr)
+    return arr
+
+
+def _reverb(audio: np.ndarray, rate: int, room_size: float, wet_level: float, dry_level: float,
+            space_ir: str = "", space_send: float = 1.0) -> np.ndarray:
+    """Apply a procedural stereo convolution space (or lightweight fallback taps if no IR is named)."""
+    from .rooms import EFFECT_SPACES, effect_space_wet
+
+    if space_ir and space_ir in EFFECT_SPACES:
+        st = _as_2ch(audio)
+        wet = effect_space_wet(st, rate, space_ir, send=space_send)
+        out = np.zeros((max(len(st), len(wet)), 2), dtype=np.float32)
+        out[: len(st)] += st * np.float32(dry_level)
+        out[: len(wet)] += wet
+        return out
     taps_ms = (23.0, 41.0, 67.0, 97.0, 139.0)
     scale = max(0.2, min(room_size, 1.0))
     wet = np.zeros_like(audio)
     for idx, tap_ms in enumerate(taps_ms):
         offset = max(1, int(round((tap_ms * scale / 1000.0) * rate)))
-        if offset < audio.size:
+        if offset < len(audio):
             decay = (0.65 * scale) ** (idx + 1)
             wet[offset:] += audio[:-offset] * decay
     return (dry_level * audio + wet_level * wet).astype(np.float32, copy=False)
-
-
-def _ring_mod(audio: np.ndarray, rate: int, freq_hz: float, mix: float) -> np.ndarray:
-    t = np.arange(audio.size, dtype=np.float32) / float(rate)
-    mod = np.sin(2.0 * np.pi * freq_hz * t, dtype=np.float32)
-    return ((1.0 - mix) * audio + mix * (audio * mod)).astype(np.float32, copy=False)
 
 
 def _wsola_stretch(audio: np.ndarray, length: int, window: int = 1024) -> np.ndarray:
@@ -439,53 +656,495 @@ def _wsola_stretch(audio: np.ndarray, length: int, window: int = 1024) -> np.nda
 
 def _pitch_shift_preserve_len(audio: np.ndarray, semitones: float) -> np.ndarray:
     """Shift pitch by resampling, then time-stretch back to the original length."""
-    if abs(semitones) < 1e-3 or audio.size < 16:
+    if abs(semitones) < 1e-3 or len(audio) < 16:
         return audio
     from fractions import Fraction
-
-    ratio = Fraction(2.0 ** (-semitones / 12.0)).limit_denominator(200)  # output/input length
     from scipy import signal
 
-    resampled = signal.resample_poly(np.asarray(audio, dtype=np.float32), ratio.numerator, ratio.denominator)
-    return _wsola_stretch(resampled, audio.size)
+    arr = np.asarray(audio, dtype=np.float32)
+    ratio = Fraction(2.0 ** (-semitones / 12.0)).limit_denominator(200)  # output/input length
+    if arr.ndim == 2:
+        return np.stack([
+            _wsola_stretch(signal.resample_poly(arr[:, c], ratio.numerator, ratio.denominator), len(arr))
+            for c in range(arr.shape[1])
+        ], axis=1)
+    resampled = signal.resample_poly(arr, ratio.numerator, ratio.denominator)
+    return _wsola_stretch(resampled, arr.size)
 
 
-def _apply_scipy_effect(audio: np.ndarray, rate: int, effect_name: str, in_room: bool = False) -> np.ndarray:
-    reverb = (lambda samples, *_args: samples) if in_room else _reverb  # the room is the space
+def _run_board(board, audio: np.ndarray, rate: int) -> np.ndarray:
+    """Execute a Pedalboard on either 1D mono ``(N,)`` or 2D stereo ``(N, 2)`` arrays."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 2:
+        # Pedalboard expects (channels, samples) for multichannel audio.
+        out = np.asarray(board(np.ascontiguousarray(arr.T), rate), dtype=np.float32)
+        return out.T if out.ndim == 2 else _as_2ch(out)
+    return np.asarray(board(arr, rate), dtype=np.float32).reshape(-1)
+
+
+def _try_apply_pedalboard(
+    audio: np.ndarray,
+    rate: int,
+    effects: list[str],
+    in_room: bool = False,
+    *,
+    dry_len: int | None = None,
+) -> np.ndarray | None:
+    try:
+        from pedalboard import (  # type: ignore[import-not-found]
+            Bitcrush,
+            Chain,
+            Chorus,
+            Clipping,
+            Compressor,
+            Distortion,
+            GSMFullRateCompressor,
+            Gain,
+            HighShelfFilter,
+            HighpassFilter,
+            LadderFilter,
+            Limiter,
+            LowShelfFilter,
+            LowpassFilter,
+            MP3Compressor,
+            Mix,
+            PeakFilter,
+            Pedalboard,
+            Phaser,
+            PitchShift,
+            Resample,
+        )
+    except Exception:
+        return None
+
+    nyq = 0.5 * rate
+    lp = lambda hz: LowpassFilter(cutoff_frequency_hz=min(hz, nyq * 0.94))  # noqa: E731
+    hp = lambda hz: HighpassFilter(cutoff_frequency_hz=min(hz, nyq * 0.90))  # noqa: E731
+    pk = lambda hz, db, q=1.2: PeakFilter(cutoff_frequency_hz=min(hz, nyq * 0.92), gain_db=db, q=q)  # noqa: E731
+    hs = lambda hz, db, q=0.707: HighShelfFilter(cutoff_frequency_hz=min(hz, nyq * 0.92), gain_db=db, q=q)  # noqa: E731
+    ls = lambda hz, db, q=0.707: LowShelfFilter(cutoff_frequency_hz=min(hz, nyq * 0.90), gain_db=db, q=q)  # noqa: E731
+
+    presets = {
+        "phone_call": [
+            hp(320), hp(320),
+            pk(1400, 3.0, 1.8),
+            lp(3300),
+            GSMFullRateCompressor(),
+            Distortion(drive_db=4.0),
+            Compressor(threshold_db=-20, ratio=6, attack_ms=5.0, release_ms=60.0),
+        ],
+        "radio_broadcast": [
+            hp(110),
+            ls(180, 2.5),
+            pk(2800, 3.0, 1.2),
+            lp(6500),
+            Distortion(drive_db=4.0),
+            Compressor(threshold_db=-22, ratio=6, attack_ms=8.0, release_ms=120.0),
+            Limiter(threshold_db=-2.0, release_ms=80.0),
+        ],
+        "walkie_talkie": [
+            hp(480), hp(480),
+            lp(2600), lp(2600),
+            pk(1700, 5.0, 2.2),
+            Resample(target_sample_rate=min(7500.0, rate * 0.85)),
+            Distortion(drive_db=10.0),
+            Clipping(threshold_db=-8.0),
+            Compressor(threshold_db=-24, ratio=8, attack_ms=3.0, release_ms=70.0),
+        ],
+        "bad_signal": [
+            hp(500), hp(500),
+            lp(2600), lp(2600),
+            Resample(target_sample_rate=min(6500.0, rate * 0.85)),
+            MP3Compressor(vbr_quality=9.5),
+            Distortion(drive_db=7.0),
+            Compressor(threshold_db=-22, ratio=6, attack_ms=4.0, release_ms=80.0),
+        ],
+        "megaphone": [
+            hp(550),
+            lp(3600),
+            pk(1600, 5.5, 2.2),
+            pk(2900, 3.0, 2.5),
+            Distortion(drive_db=11.0),
+            Clipping(threshold_db=-4.0),
+            Compressor(threshold_db=-18, ratio=5, attack_ms=4.0, release_ms=90.0),
+        ],
+        "old_gramophone": [
+            hp(420), hp(420),
+            lp(3100),
+            pk(1250, 5.5, 2.4),
+            pk(650, -3.0, 1.4),
+            Compressor(threshold_db=-20, ratio=4, attack_ms=10.0, release_ms=110.0),
+        ],
+        "metallic_helmet": [
+            hp(220),
+            lp(3600),
+            pk(850, 4.5, 3.5),
+            pk(2100, 3.0, 4.0),
+            Compressor(threshold_db=-18, ratio=4, attack_ms=5.0, release_ms=90.0),
+        ],
+        "stadium_announcement": [
+            hp(320),
+            lp(4600),
+            pk(1900, 4.0, 1.6),
+            Distortion(drive_db=5.0),
+            Compressor(threshold_db=-18, ratio=4, attack_ms=6.0, release_ms=100.0),
+        ],
+        "dream_sequence": [
+            lp(5500),
+            hs(3500, -2.5),
+            Chorus(rate_hz=0.5, depth=0.18, centre_delay_ms=9.0, feedback=0.1, mix=0.22),
+        ],
+        "underwater": [
+            LadderFilter(mode=LadderFilter.Mode.LPF24, cutoff_hz=min(850.0, nyq * 0.8), resonance=0.18, drive=1.0),
+            pk(320, 3.0, 1.2),
+            Phaser(rate_hz=0.65, depth=0.45, centre_frequency_hz=600.0, feedback=0.2, mix=0.35),
+            Chorus(rate_hz=0.5, depth=0.3, centre_delay_ms=10.0, feedback=0.1, mix=0.25),
+        ],
+        "robotic_voice": [
+            hp(180),
+            pk(2400, 3.0, 1.3),
+            Resample(target_sample_rate=min(14000.0, rate * 0.9)),
+            Bitcrush(bit_depth=11),
+            Compressor(threshold_db=-18, ratio=4, attack_ms=4.0, release_ms=80.0),
+        ],
+        "monster_voice": [
+            Mix([
+                Chain([PitchShift(semitones=-4.5), Distortion(drive_db=9.0), pk(2400, 4.5, 1.1)]),
+                Chain([PitchShift(semitones=-9.5), lp(320), Distortion(drive_db=12.0), Gain(gain_db=-7.0)]),
+            ]),
+            hp(65),
+            lp(4800),
+            Compressor(threshold_db=-18, ratio=4, attack_ms=6.0, release_ms=90.0),
+        ],
+        "intimate_whisper": [
+            hp(90),
+            ls(200, 3.5),
+            pk(800, -2.0, 1.0),
+            Compressor(threshold_db=-24, ratio=4, attack_ms=12.0, release_ms=140.0),
+            hs(7500, 3.5),
+            pk(6200, -2.0, 2.5),
+        ],
+        "ghost_spirit": [
+            Mix([
+                Chain([hp(240), hs(4500, 2.5), Chorus(rate_hz=0.9, depth=0.35, feedback=0.15, mix=0.30)]),
+                Chain([PitchShift(semitones=7.0), hp(900), lp(5000), Gain(gain_db=-10.0)]),
+            ]),
+        ],
+        "giant_titan": [
+            Mix([
+                Chain([PitchShift(semitones=-5.0), ls(130, 5.5), pk(2200, 4.0, 1.0), Distortion(drive_db=3.5)]),
+                Chain([PitchShift(semitones=-10.0), hp(45), lp(180), Gain(gain_db=-8.0)]),
+            ]),
+            lp(4800),
+            Compressor(threshold_db=-16, ratio=4, attack_ms=8.0, release_ms=110.0),
+        ],
+        "fairy_tiny": [
+            PitchShift(semitones=5.0),
+            hp(320),
+            pk(3800, 2.5, 1.2),
+            hs(7000, 2.5),
+            Chorus(rate_hz=1.6, depth=0.18, centre_delay_ms=6.0, feedback=0.05, mix=0.22),
+        ],
+        "alien_voice": [
+            Mix([
+                Chain([
+                    PitchShift(semitones=-1.5),
+                    hp(220),
+                    Phaser(rate_hz=1.8, depth=0.5, centre_frequency_hz=1100.0, feedback=0.35, mix=0.35),
+                ]),
+                Chain([PitchShift(semitones=2.5), hp(300), Gain(gain_db=-6.0)]),
+            ]),
+            Compressor(threshold_db=-18, ratio=3.5, attack_ms=6.0, release_ms=90.0),
+        ],
+        "ancient_god": [
+            Mix([
+                Chain([PitchShift(semitones=-2.0), ls(150, 4.0), pk(2500, 3.5, 1.0)]),
+                Chain([PitchShift(semitones=-7.0), hp(55), lp(1200), Gain(gain_db=-6.5)]),
+                Chain([Chorus(rate_hz=0.45, depth=0.28, centre_delay_ms=11.0, feedback=0.1, mix=0.5), Gain(gain_db=-10.0)]),
+            ]),
+            Compressor(threshold_db=-18, ratio=4, attack_ms=8.0, release_ms=120.0),
+        ],
+    }
+
+    # Only promote to stereo before Pedalboard for effects whose Pedalboard chain itself generates
+    # stereo modulation without duplicating expensive mono PitchShift work across identical channels.
+    _STEREO_BEFORE_BOARD = frozenset({"dream_sequence", "underwater"})
+    last_space = next((name for name in reversed(effects) if name in SPACE_EFFECTS), None) if not in_room else None
+    out = np.asarray(audio, dtype=np.float32)
+    base_len = len(out) if dry_len is None else dry_len
+    for name in effects:
+        spec = EFFECT_SPECS.get(name)
+        if spec is None:
+            continue
+        if name in _STEREO_BEFORE_BOARD and out.ndim == 1:
+            out = _as_2ch(out)
+        plugins = presets.get(name, [])
+        if plugins:
+            out = _run_board(Pedalboard(plugins), out, rate)
+        out = _apply_post_effect_stage(out, rate, name, dry_len=base_len, apply_space=(name == last_space))
+    return out
+
+
+def _apply_post_effect_stage(
+    audio: np.ndarray,
+    rate: int,
+    effect_name: str,
+    *,
+    dry_len: int,
+    apply_space: bool,
+) -> np.ndarray:
+    """Shared deterministic post-stages (modulation, cavity, slapback, texture, stereo space IR)."""
+    out = audio
+    spec = EFFECT_SPECS[effect_name]
     if effect_name == "phone_call":
-        return _distort(_bandpass(audio, rate, 400, 3400), 6.0) * 0.75
-    if effect_name == "radio_broadcast":
-        return _distort(_bandpass(audio, rate, 120, 6000), 4.0) * 0.9
-    if effect_name == "walkie_talkie":
-        return _bitcrush(_distort(_bandpass(audio, rate, 500, 2800), 10.0), 10) * 0.65
-    if effect_name == "bad_signal":
-        return _ring_mod(_bitcrush(_bandpass(audio, rate, 550, 2600), 8), rate, 4.0, 0.3) * 0.75
-    if effect_name == "megaphone":
-        return _delay(_distort(_bandpass(audio, rate, 600, 4000), 10.0), rate, 0.08, 0.1, 0.15) * 0.7
-    if effect_name == "old_gramophone":
-        return _bitcrush(_distort(_bandpass(audio, rate, 500, 3000), 6.0), 11) * 0.75
-    if effect_name == "metallic_helmet":
-        return reverb(_delay(_bandpass(audio, rate, 300, 4500), rate, 0.012, 0.35, 0.3), rate, 0.15, 0.2, 0.9)
-    if effect_name == "stadium_announcement":
-        return reverb(_delay(_bandpass(audio, rate, 350, 5000), rate, 0.22, 0.25, 0.2), rate, 0.85, 0.3, 0.85)
-    if effect_name == "dream_sequence":
-        return reverb(_delay(_lowpass(audio, rate, 6000), rate, 0.3, 0.25, 0.15), rate, 0.8, 0.3, 0.85)
-    if effect_name == "underwater":
-        return reverb(_lowpass(audio, rate, 1200), rate, 0.5, 0.2, 0.85)
-    if effect_name == "robotic_voice":
-        return _bitcrush(_ring_mod(_delay(_highpass(audio, rate, 200), rate, 0.008, 0.4, 0.3), rate, *RING_MODS[effect_name]), 10)
-    if effect_name == "monster_voice":
-        return reverb(_lowpass(_distort(_pitch_shift_preserve_len(audio, -5.0), 7.0), rate, 4500), rate, 0.5, 0.15, 0.95)
-    if effect_name == "intimate_whisper":
-        return (_highpass(audio, rate, 80) * 1.25).astype(np.float32, copy=False)
-    if effect_name == "ghost_spirit":
-        return reverb(_delay(_highpass(_pitch_shift_preserve_len(audio, 1.0), rate, 250), rate, 0.16, 0.2, 0.15), rate, 0.8, 0.3, 0.85)
-    if effect_name == "giant_titan":
-        return reverb(_lowpass(_distort(_pitch_shift_preserve_len(audio, -6.0), 5.0), rate, 4500), rate, 0.8, 0.2, 0.9)
-    if effect_name == "fairy_tiny":
-        return reverb(_highpass(_pitch_shift_preserve_len(audio, 6.0), rate, 350), rate, 0.4, 0.2, 0.9)
-    if effect_name == "alien_voice":
-        return _delay(_ring_mod(_highpass(_pitch_shift_preserve_len(audio, -2.0), rate, 250), rate, *RING_MODS[effect_name]), rate, 0.02, 0.3, 0.2)
-    if effect_name == "ancient_god":
-        return reverb(_delay(_pitch_shift_preserve_len(audio, -3.0), rate, 0.12, 0.1, 0.1), rate, 0.85, 0.25, 0.9)
-    return audio
+        out = _add_comms_texture(out, rate, kind="phone", rel_db=-42.0, band_hz=(350.0, 3200.0))
+    elif effect_name == "walkie_talkie":
+        out = _add_comms_texture(out, rate, kind="walkie", rel_db=-30.0, band_hz=(500.0, 2600.0), squelch_tail=True)
+    elif effect_name == "bad_signal":
+        out = _apply_bad_signal_dropouts(out, rate, dry_len)
+        out = _add_comms_texture(out, rate, kind="bad_sig", rel_db=-32.0, band_hz=(550.0, 2600.0))
+    elif effect_name == "megaphone":
+        out = _stereo_slapback(out, rate, 0.075, 0.095, feedback=0.14, mix=0.16, lowpass_hz=2800.0)
+    elif effect_name == "old_gramophone":
+        out = _wow_flutter(out, rate)
+        out = _asymmetric_warmth(out, drive_db=5.5)
+        out = _add_comms_texture(out, rate, kind="gramophone", rel_db=-36.0, band_hz=(450.0, 3200.0), crackle=True)
+    elif effect_name == "metallic_helmet":
+        out = _cavity_resonator(out, rate)
+    elif effect_name == "robotic_voice":
+        out = _dual_comb_metallic(out, rate)
+        out = _ring_mod(out, rate, *RING_MODS["robotic_voice"], harmonic=0.35)
+    elif effect_name == "alien_voice":
+        st = _as_2ch(out)
+        st = _ring_mod(st, rate, *RING_MODS["alien_voice"])
+        # Asymmetric stereo Haas + ping-pong offset gives an uncanny wide sci-fi image.
+        shift = max(1, int(0.007 * rate))
+        if shift < len(st):
+            st = st.copy()
+            st[shift:, 1] = 0.72 * st[shift:, 1] + 0.28 * st[:-shift, 0]
+            st[:-shift, 0] = 0.72 * st[:-shift, 0] - 0.28 * st[shift:, 1]
+        out = _stereo_slapback(st, rate, 0.015, 0.025, feedback=0.22, mix=0.22, lowpass_hz=4800.0, ping_pong=True)
+    elif effect_name == "stadium_announcement":
+        out = _stereo_slapback(out, rate, 0.195, 0.235, feedback=0.22, mix=0.20, lowpass_hz=3200.0)
+    elif effect_name == "dream_sequence":
+        out = _stereo_slapback(out, rate, 0.24, 0.34, feedback=0.28, mix=0.20, lowpass_hz=3500.0, ping_pong=True)
+    elif effect_name == "ghost_spirit":
+        out = _stereo_slapback(out, rate, 0.14, 0.21, feedback=0.18, mix=0.16, lowpass_hz=4200.0, ping_pong=True)
+    elif effect_name == "ancient_god":
+        st = _as_2ch(out)
+        # Wide stereo Haas halo + temple slapback.
+        shift = max(1, int(0.009 * rate))
+        halo = np.zeros_like(st)
+        if shift < len(st):
+            halo[shift:, 1] = st[:-shift, 0] * 0.22
+            halo[:-shift, 0] = st[shift:, 1] * 0.22
+        out = _stereo_slapback(st + halo, rate, 0.13, 0.175, feedback=0.14, mix=0.14, lowpass_hz=3600.0)
+
+    if apply_space and spec.space_ir:
+        out = _reverb(out, rate, 0.7, 0.25, 0.92, spec.space_ir, spec.space_send)
+    return out.astype(np.float32, copy=False)
+
+
+def _apply_scipy_effect(
+    audio: np.ndarray,
+    rate: int,
+    effect_name: str,
+    in_room: bool = False,
+    *,
+    dry_len: int | None = None,
+) -> np.ndarray:
+    """SciPy fallback path achieving close acoustic and dynamic parity with Pedalboard."""
+    out = np.asarray(audio, dtype=np.float32)
+    spec = EFFECT_SPECS.get(effect_name)
+    if spec is None:
+        return out
+    base_len = len(out) if dry_len is None else dry_len
+    apply_space = (not in_room) and spec.has_own_space
+
+    if effect_name == "phone_call":
+        out = _bandpass(out, rate, 320, 3300, order=2)
+        out = _biquad(out, pcm.biquad_peak(1400, 3.0, rate, 1.8))
+        out = _resample_crunch(out, rate, 8000)
+        out = _soft_compress(_distort(out, 4.5), rate, -20.0, 6.0, 5.0, 60.0)
+    elif effect_name == "radio_broadcast":
+        out = _bandpass(out, rate, 110, 6500)
+        out = _biquad(out, pcm.biquad_low_shelf(180, 2.5, rate))
+        out = _biquad(out, pcm.biquad_peak(2800, 3.0, rate, 1.2))
+        out = _soft_compress(_distort(out, 4.0), rate, -22.0, 6.0, 8.0, 120.0)
+    elif effect_name == "walkie_talkie":
+        out = _bandpass(out, rate, 480, 2600, order=2)
+        out = _biquad(out, pcm.biquad_peak(1700, 5.0, rate, 2.2))
+        out = _resample_crunch(out, rate, 7500)
+        out = _soft_compress(_hard_clip(_distort(out, 10.0), -8.0), rate, -24.0, 8.0, 3.0, 70.0)
+    elif effect_name == "bad_signal":
+        out = _bandpass(out, rate, 500, 2600, order=2)
+        out = _bitcrush(_resample_crunch(out, rate, 6500), 9)
+        out = _soft_compress(_distort(out, 7.0), rate, -22.0, 6.0, 4.0, 80.0)
+    elif effect_name == "megaphone":
+        out = _bandpass(out, rate, 550, 3600)
+        out = _biquad(out, pcm.biquad_peak(1600, 5.5, rate, 2.2))
+        out = _biquad(out, pcm.biquad_peak(2900, 3.0, rate, 2.5))
+        out = _soft_compress(_hard_clip(_distort(out, 11.0), -4.0), rate, -18.0, 5.0, 4.0, 90.0)
+    elif effect_name == "old_gramophone":
+        out = _bandpass(out, rate, 420, 3100, order=2)
+        out = _biquad(out, pcm.biquad_peak(1250, 5.5, rate, 2.4))
+        out = _biquad(out, pcm.biquad_peak(650, -3.0, rate, 1.4))
+        out = _soft_compress(out, rate, -20.0, 4.0, 10.0, 110.0)
+    elif effect_name == "metallic_helmet":
+        out = _bandpass(out, rate, 220, 3600)
+        out = _biquad(out, pcm.biquad_peak(850, 4.5, rate, 3.5))
+        out = _biquad(out, pcm.biquad_peak(2100, 3.0, rate, 4.0))
+        out = _soft_compress(out, rate, -18.0, 4.0, 5.0, 90.0)
+    elif effect_name == "stadium_announcement":
+        out = _bandpass(out, rate, 320, 4600)
+        out = _biquad(out, pcm.biquad_peak(1900, 4.0, rate, 1.6))
+        out = _soft_compress(_distort(out, 5.0), rate, -18.0, 4.0, 6.0, 100.0)
+    elif effect_name == "dream_sequence":
+        out = _biquad(_lowpass(out, rate, 5500), pcm.biquad_high_shelf(3500, -2.5, rate))
+        out = _wow_flutter(out, rate)
+    elif effect_name == "underwater":
+        out = _lowpass(out, rate, 850, order=4)
+        out = _biquad(out, pcm.biquad_peak(320, 3.0, rate, 1.2))
+        out = _wow_flutter(out, rate)
+    elif effect_name == "robotic_voice":
+        out = _biquad(_highpass(out, rate, 180), pcm.biquad_peak(2400, 3.0, rate, 1.3))
+        out = _soft_compress(_bitcrush(_resample_crunch(out, rate, 14000), 11), rate, -18.0, 4.0, 4.0, 80.0)
+    elif effect_name == "monster_voice":
+        main = _biquad(_distort(_pitch_shift_preserve_len(out, -4.5), 9.0), pcm.biquad_peak(2400, 4.5, rate, 1.1))
+        sub = _distort(_lowpass(_pitch_shift_preserve_len(out, -9.5), rate, 320), 12.0) * np.float32(0.45)
+        out = _soft_compress(_bandpass(main + sub, rate, 65, 4800), rate, -18.0, 4.0, 6.0, 90.0)
+    elif effect_name == "intimate_whisper":
+        out = _highpass(out, rate, 90)
+        out = _biquad(out, pcm.biquad_low_shelf(200, 3.5, rate))
+        out = _biquad(out, pcm.biquad_peak(800, -2.0, rate, 1.0))
+        out = _soft_compress(out, rate, -24.0, 4.0, 12.0, 140.0)
+        out = _biquad(out, pcm.biquad_high_shelf(7500, 3.5, rate))
+        out = _biquad(out, pcm.biquad_peak(6200, -2.0, rate, 2.5))
+    elif effect_name == "ghost_spirit":
+        core = _biquad(_highpass(out, rate, 240), pcm.biquad_high_shelf(4500, 2.5, rate))
+        shimmer = _bandpass(_pitch_shift_preserve_len(out, 7.0), rate, 900, 5000) * np.float32(0.32)
+        out = core + shimmer
+    elif effect_name == "giant_titan":
+        main = _biquad(_pitch_shift_preserve_len(out, -5.0), pcm.biquad_low_shelf(130, 5.5, rate))
+        main = _distort(_biquad(main, pcm.biquad_peak(2200, 4.0, rate, 1.0)), 3.5)
+        sub = _bandpass(_pitch_shift_preserve_len(out, -10.0), rate, 45, 180) * np.float32(0.40)
+        out = _soft_compress(_lowpass(main + sub, rate, 4800), rate, -16.0, 4.0, 8.0, 110.0)
+    elif effect_name == "fairy_tiny":
+        out = _highpass(_pitch_shift_preserve_len(out, 5.0), rate, 320)
+        out = _biquad(out, pcm.biquad_peak(3800, 2.5, rate, 1.2))
+        out = _biquad(out, pcm.biquad_high_shelf(7000, 2.5, rate))
+    elif effect_name == "alien_voice":
+        layer_a = _highpass(_pitch_shift_preserve_len(out, -1.5), rate, 220)
+        layer_b = _highpass(_pitch_shift_preserve_len(out, 2.5), rate, 300) * np.float32(0.50)
+        out = _soft_compress(layer_a + layer_b, rate, -18.0, 3.5, 6.0, 90.0)
+    elif effect_name == "ancient_god":
+        main = _biquad(_pitch_shift_preserve_len(out, -2.0), pcm.biquad_low_shelf(150, 4.0, rate))
+        main = _biquad(main, pcm.biquad_peak(2500, 3.5, rate, 1.0))
+        sub = _bandpass(_pitch_shift_preserve_len(out, -7.0), rate, 55, 1200) * np.float32(0.47)
+        out = _soft_compress(main + sub, rate, -18.0, 4.0, 8.0, 120.0)
+
+    return _apply_post_effect_stage(out, rate, effect_name, dry_len=base_len, apply_space=apply_space)
+
+
+def render_speaker_effects(
+    samples: np.ndarray,
+    rate: int,
+    effects: Sequence[str],
+    *,
+    in_room: bool = False,
+) -> EffectRender:
+    """Apply chained vocal DSP effects while preserving stereo width and natural decay tails.
+
+    Returns an ``EffectRender(audio, advance, stereo)`` where ``advance`` is the dry voice's
+    original sample count (so timeline/subtitle sync stays exact) and samples beyond ``advance``
+    carry delay/reverb tails that ring smoothly into gaps and next turns with zero hard cuts.
+    """
+    from .rooms import room_wet
+
+    arr = np.asarray(samples, dtype=np.float32)
+    is_input_stereo = arr.ndim == 2 and arr.shape[1] >= 2
+    dry = arr[:, :2] if is_input_stereo else arr.reshape(-1)
+    advance = len(dry)
+    active = [str(name).lower() for name in effects if name and str(name).lower() in SPEAKER_EFFECTS]
+    if not active or advance == 0 or rate <= 0:
+        return EffectRender(dry, advance, is_input_stereo)
+
+    has_room_tag = any(name in ROOM_EFFECT_ROOMS for name in active)
+    effective_in_room = in_room or has_room_tag
+    wants_stereo = is_input_stereo or any(EFFECT_SPECS[name].stereo for name in active)
+
+    # Pad ahead of delay/slapback stages so echoes decay naturally instead of guillotining at dry_len.
+    non_room_tail_s = max(
+        (EFFECT_SPECS[name].tail_seconds for name in active if name not in ROOM_EFFECT_ROOMS and not EFFECT_SPECS[name].space_ir),
+        default=0.0,
+    )
+    # Effects with procedural convolution spaces extend automatically via oaconvolve, plus any slapback tail.
+    slap_tail_s = max(
+        (0.6 if name in {"stadium_announcement", "dream_sequence", "ghost_spirit", "ancient_god"} else 0.0 for name in active),
+        default=0.0,
+    )
+    pad_samples = int(round(max(non_room_tail_s, slap_tail_s) * rate))
+    out = _pad_tail(dry, pad_samples)
+
+    pending: list[str] = []
+    # Effects run strictly in their written order: e.g. <reverb_large_hall><phone_call> puts
+    # the room inside the phone transmission rather than putting the phone inside a stereo hall.
+    for effect_name in [*active, None]:
+        if effect_name is not None and effect_name not in ROOM_EFFECT_ROOMS:
+            pending.append(effect_name)
+            continue
+        if pending:
+            processed = _try_apply_pedalboard(out, rate, pending, effective_in_room)
+            if processed is None:
+                processed = out.copy()
+                for index, name in enumerate(pending):
+                    spaced_later = any(later in SPACE_EFFECTS for later in pending[index + 1:])
+                    processed = _apply_scipy_effect(processed, rate, name, effective_in_room or spaced_later, dry_len=advance)
+            out, pending = processed, []
+        if effect_name is not None:
+            wet = room_wet(_to_mono(out), rate, ROOM_EFFECT_ROOMS[effect_name])
+            target_len = max(len(out), len(wet))
+            # Keep mono if a mono-only device (e.g. phone_call) follows this room in written order.
+            remaining_after = active[active.index(effect_name) + 1:]
+            keep_mono = bool(remaining_after) and all(not EFFECT_SPECS[n].stereo for n in remaining_after)
+            if out.ndim == 2 or not keep_mono:
+                base_2ch = _as_2ch(out)
+                combined = np.zeros((target_len, 2), dtype=np.float32)
+                combined[: len(base_2ch)] += base_2ch
+                combined[: len(wet)] += wet
+                out = combined
+            else:
+                combined = np.zeros(target_len, dtype=np.float32)
+                combined[: len(out)] += out
+                combined[: len(wet)] += wet.mean(axis=1)
+                out = combined
+
+    target_offset = sum(EFFECT_LEVEL_DB.get(name, 0.0) for name in active)
+    out = _match_level(dry, out, rate, target_offset)
+    out = _soft_peak_guard(out)
+    out = _trim_quiet_tail(out, advance, rate)
+    return EffectRender(out.astype(np.float32, copy=False), advance, out.ndim == 2)
+
+
+def apply_speaker_effects(
+    samples: np.ndarray,
+    rate: int,
+    effects: Sequence[str],
+    *,
+    in_room: bool = False,
+) -> np.ndarray:
+    """Apply chained vocal DSP effects to 1D float32 audio samples, keeping the original length.
+
+    For stereo width and natural decay tails past the take boundary, Soundstage's mixer calls
+    :func:`render_speaker_effects` instead. Distance tags are placement, not effects, and are skipped.
+    """
+    dry = np.asarray(samples, dtype=np.float32).reshape(-1)
+    rendered = render_speaker_effects(dry, rate, effects, in_room=in_room)
+    mono = _to_mono(rendered.audio)
+    if len(mono) > len(dry):
+        mono = mono[: len(dry)].copy()
+        # Guard against a boundary click if a long tail was clipped to dry length.
+        fade = min(int(0.012 * rate), len(mono) // 8)
+        if fade > 0 and float(np.max(np.abs(mono[-fade:]))) > 0.01:
+            mono[-fade:] *= np.cos(np.linspace(0.0, np.pi / 2.0, fade, dtype=np.float32)) ** 2
+    return mono.astype(np.float32, copy=False)

@@ -285,8 +285,18 @@ class StagedMixTests(unittest.TestCase):
 class StackedSpaceTests(unittest.TestCase):
     """A voice is heard in one space: stacked reverbs wash the words out."""
 
-    def boards(self, effects, in_room):
-        """The plugins the effects chain builds."""
+    def _collect_plugin_names(self, plugins) -> list[str]:
+        names = []
+        for plugin in plugins:
+            names.append(type(plugin).__name__)
+            if hasattr(plugin, "plugins"):
+                names.extend(self._collect_plugin_names(plugin.plugins))
+            elif hasattr(plugin, "__iter__") and not isinstance(plugin, (str, bytes)):
+                names.extend(self._collect_plugin_names(list(plugin)))
+        return names
+
+    def boards_and_spaces(self, effects, in_room):
+        """The plugins the effects chain builds and the procedural space IR calls triggered."""
         from unittest.mock import patch
 
         import pedalboard
@@ -294,6 +304,8 @@ class StackedSpaceTests(unittest.TestCase):
         from h3_app.drama3.serving import speaker_effects
 
         seen = []
+        spaces = []
+        real_reverb = speaker_effects._reverb
 
         class Board:
             def __init__(self, plugins):
@@ -302,9 +314,15 @@ class StackedSpaceTests(unittest.TestCase):
             def __call__(self, samples, rate):
                 return samples
 
-        with patch.object(pedalboard, "Pedalboard", Board):
+        def record_reverb(*args):
+            spaces.append(args[5] if len(args) > 5 else "")
+            return real_reverb(*args)
+
+        with patch.object(pedalboard, "Pedalboard", Board), \
+                patch.object(speaker_effects, "_reverb", side_effect=record_reverb):
             speaker_effects.apply_speaker_effects(voice(0.2), RATE, effects, in_room=in_room)
-        return [type(plugin).__name__ for plugins in seen for plugin in plugins]
+        plugin_names = [name for plugins in seen for name in self._collect_plugin_names(plugins)]
+        return plugin_names, spaces
 
     def setUp(self):
         try:
@@ -313,14 +331,17 @@ class StackedSpaceTests(unittest.TestCase):
             self.skipTest("pedalboard not installed")
 
     def test_a_room_replaces_an_effects_own_reverb(self):
-        self.assertIn("Reverb", self.boards(("ghost_spirit",), in_room=False))
-        self.assertNotIn("Reverb", self.boards(("ghost_spirit",), in_room=True))
-        self.assertNotIn("Reverb", self.boards(("reverb_large_hall", "ghost_spirit"), in_room=False))
-        self.assertIn("PitchShift", self.boards(("ghost_spirit",), in_room=True))  # the character stays
+        _plugins, spaces = self.boards_and_spaces(("ghost_spirit",), in_room=False)
+        self.assertEqual(len(spaces), 1)
+        plugins_in_room, spaces_in_room = self.boards_and_spaces(("ghost_spirit",), in_room=True)
+        self.assertEqual(spaces_in_room, [])
+        self.assertIn("PitchShift", plugins_in_room)  # the character stays
+        _plugins_hall, spaces_hall = self.boards_and_spaces(("reverb_large_hall", "ghost_spirit"), in_room=False)
+        self.assertEqual(spaces_hall, [])
 
     def test_stacked_effects_keep_one_reverb(self):
-        self.assertEqual(self.boards(("ghost_spirit", "ancient_god", "dream_sequence"), in_room=False)
-                         .count("Reverb"), 1)
+        _plugins, spaces = self.boards_and_spaces(("ghost_spirit", "ancient_god", "dream_sequence"), in_room=False)
+        self.assertEqual(spaces, ["ethereal"])  # one space per voice, the last one written
 
     def test_fallback_drops_the_reverb_a_room_or_later_effect_replaces(self):
         from unittest.mock import patch

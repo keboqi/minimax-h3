@@ -81,7 +81,7 @@ def mixed_audio(result, data: dict, clips: Path) -> Path:
         return target
 
     from h3_app.audio.music import mix_underscore_bed
-    from h3_app.soundstage.results import lossless_master_for
+    from h3_app.soundstage.results import dialogue_activity_for, lossless_master_for
 
     track = music_clip(clips, data)
     if track is None:
@@ -90,13 +90,27 @@ def mixed_audio(result, data: dict, clips: Path) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{uuid4().hex}.mp3")
     speech_input = lossless_master_for(source) or source
+    activity = None
+    activity_path = dialogue_activity_for(source)
+    if activity_path is not None:
+        try:
+            import numpy as np
+
+            activity = np.load(activity_path)
+        except Exception:
+            activity = None
     try:
+        mix_kwargs: dict = {
+            "volume_percent": float(settings["music_volume"]),
+            "ducking": bool(settings["music_ducking"]),
+        }
+        if activity is not None:
+            mix_kwargs["dialogue_activity"] = activity
         mix_underscore_bed(
             speech_input,
             track,
             temporary,
-            volume_percent=float(settings["music_volume"]),
-            ducking=bool(settings["music_ducking"]),
+            **mix_kwargs,
         )
         temporary.replace(target)
     finally:

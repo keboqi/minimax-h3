@@ -57,6 +57,20 @@ def lossless_master_for(result: str | Path | None) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def dialogue_activity_path(result: str | Path) -> Path:
+    """Compact 100 Hz clean-dialogue RMS sidecar beside the lossless master for BGM sidechain ducking."""
+    path = Path(result)
+    return path.parent.parent / ".soundstage" / "masters" / f"{path.stem}.activity.npy"
+
+
+def dialogue_activity_for(result: str | Path | None) -> Path | None:
+    """Return the saved clean-dialogue activity sidecar for ``result`` if it exists on disk."""
+    if not result:
+        return None
+    candidate = dialogue_activity_path(result)
+    return candidate if candidate.is_file() else None
+
+
 def planning_audio(name: str, output_dir: str | Path) -> Path:
     """Stable mix path used for plans and stills before a project has speech."""
     digest = hashlib.sha256(name.encode()).hexdigest()

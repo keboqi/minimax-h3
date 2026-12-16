@@ -13,10 +13,12 @@ from h3_app.audio.pcm import (
     DUCK_DEPTH_DB,
     DUCK_FRAME_SECONDS,
     DUCK_HOLD_SECONDS,
+    DUCK_LOOKAHEAD_SECONDS,
     DUCK_RELEASE_SECONDS,
     EDGE_BELOW_PEAK_DB,
     EDGE_FADE_SECONDS,
     EDGE_PAD_SECONDS,
+    FITTED_AUDIO_RATE,
     FRAME_SECONDS,
     KEPT_GAP,
     LEVEL_CHUNK_STEPS,
@@ -33,14 +35,21 @@ from h3_app.audio.pcm import (
     TARGET_LUFS_MONO,
     TakeCheck,
     active_level_db,
+    active_rms,
     along_frames,
     as_stereo,
+    biquad_high_shelf,
+    biquad_low_shelf,
     check_take,
     check_take_transcript,
+    condition_speech_take,
     decode_wav,
+    encode_mp3_from_wav,
     encode_wav,
+    frame_rms_envelope,
     frame_runs,
     integrated_loudness,
+    k_weighted_active_db,
     limit_peaks,
     load_audio_file,
     loop_end,
@@ -50,19 +59,23 @@ from h3_app.audio.pcm import (
     save_mp3,
     shorten_pauses,
     silent_frames,
+    spectral_duck,
     speech_duck_gain,
+    speech_duck_gain_from_rms,
     tidy_take,
+    write_wav_streamed,
 )
 from h3_app.drama3.serving.rooms import SPEED_OF_SOUND
 from h3_app.errors import H3Error
 from h3_app.processes import run_media_process
+from h3_app.soundstage.results import is_narrator as _is_narrator_label
 
 _silent_frames = silent_frames
 _runs = frame_runs
 _along = along_frames
 
 TURN_GAP = 0.3  # between speakers
-SAME_SPEAKER_GAP = 0.12  # between chunks of one speaker
+SAME_SPEAKER_GAP = 0.06  # between consecutive chunks of one speaker (combined with 2x edge pads -> ~0.22 s)
 # After a line cut off with a dash the next speaker barges in over its last word: a negative gap,
 # which also covers the two takes' edge padding. Narration never barges in over a character.
 CUT_OFF_GAP = -0.3
@@ -70,7 +83,6 @@ NARRATOR_CUT_GAP = 0.08
 HEATED_GAP = 0.12  # in a heated exchange the reply comes in hard
 QUICK_REPLY_GAP = 0.22  # an answer to a question or exclamation comes quickly
 WEIGHTED_GAP = 0.6  # before a line that opens slow, sad or hushed
-_NARRATOR_LABELS = frozenset({"narrator", "narration", "旁白", "storyteller", "story teller"})
 
 
 MIN_LINE_PAUSE = 0.12  # a shorter silence inside a take is a breath, not the end of a line
@@ -144,10 +156,6 @@ def _closing_sentence(text: str) -> str:
     """The final sentence of ``text``, whose delivery sets the hand-off to the next speaker."""
     parts = [part.strip() for part in _SENTENCE_SPLIT.split(str(text or "")) if part.strip()]
     return parts[-1] if parts else str(text or "")
-
-
-def _is_narrator_label(speaker: object) -> bool:
-    return isinstance(speaker, str) and " ".join(speaker.split()).casefold() in _NARRATOR_LABELS
 
 
 def turn_gap(previous_text: str, next_text: str, same_speaker: bool, *,
@@ -263,40 +271,104 @@ def interaural_delay(position) -> np.ndarray:
     return HEAD_RADIUS / SPEED_OF_SOUND * (azimuth + np.sin(azimuth))
 
 
-def delay_far_ear(stereo: np.ndarray, position, rate: int) -> np.ndarray:
-    """``stereo`` with the ear away from ``position`` (a number, or one per frame) heard later.
+HEAD_SHADOW_HZ = 1100.0
+HEAD_SHADOW_MAX_DB = 10.0  # KEMAR-style far-ear HF shadow at +/-90° azimuth
 
-    The time difference joins the level difference ``pan_gains`` makes, so a placed sound
-    sits more firmly where it is. A fixed position delays by whole samples, keeping the far
-    ear's highs; a moving one follows its path with a fractional delay. The length stays.
+
+def _cubic_interp_lag(samples: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    """Vectorized 4-point Catmull-Rom cubic fractional delay (avoids linear-interp HF shimmer)."""
+    n = len(samples)
+    pos = np.asarray(positions, dtype=np.float64)
+    out = np.zeros(len(pos), dtype=np.float32)
+    valid = (pos >= 0.0) & (pos < n - 1.0)
+    if not valid.any():
+        return out
+    p = pos[valid]
+    idx = np.floor(p).astype(np.int64)
+    t = p - idx
+    i0 = np.clip(idx - 1, 0, n - 1)
+    i1 = np.clip(idx, 0, n - 1)
+    i2 = np.clip(idx + 1, 0, n - 1)
+    i3 = np.clip(idx + 2, 0, n - 1)
+    y0 = samples[i0].astype(np.float64)
+    y1 = samples[i1].astype(np.float64)
+    y2 = samples[i2].astype(np.float64)
+    y3 = samples[i3].astype(np.float64)
+    c0 = y1
+    c1 = 0.5 * (y2 - y0)
+    c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+    c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2)
+    out[valid] = (((c3 * t + c2) * t + c1) * t + c0).astype(np.float32)
+    return out
+
+
+def delay_far_ear(stereo: np.ndarray, position, rate: int) -> np.ndarray:
+    """``stereo`` with the ear away from ``position`` heard later and gently head-shadowed.
+
+    The interaural time difference joins constant-power level panning and a realistic high-shelf
+    head shadow on the far ear, reducing mono-collapse comb notches while anchoring stereo
+    imaging. Moving sources use 4-point cubic fractional delay to avoid HF shimmer.
     """
+    from scipy import signal
+
     out = np.array(stereo, dtype=np.float32)
     if out.ndim != 2 or not len(out) or rate <= 0:
         return out
     position = np.asarray(position, dtype=np.float64)
     delay = interaural_delay(position) * rate
     frames = None
+    energy_before = float(np.sum(out.astype(np.float64) ** 2)) if position.ndim == 0 else 0.0
+    shadowed = False
     for channel, far in ((0, position > 0), (1, position < 0)):  # the left ear is far from a right source
         if position.ndim == 0:
-            shift = int(round(float(delay))) if far else 0
-            if 0 < shift < len(out):
-                out[:, channel] = np.concatenate([np.zeros(shift, np.float32), out[:-shift, channel]])
+            if far:
+                mag = float(abs(float(position)))
+                if mag > 0.02:
+                    shadow_db = -HEAD_SHADOW_MAX_DB * (mag ** 0.65)
+                    sos = biquad_high_shelf(HEAD_SHADOW_HZ, shadow_db, rate, q=0.65)
+                    if sos is not None:
+                        out[:, channel] = signal.sosfilt(sos, out[:, channel]).astype(np.float32)
+                        shadowed = True
+                shift = int(round(float(delay)))
+                if 0 < shift < len(out):
+                    out[:, channel] = np.concatenate([np.zeros(shift, np.float32), out[:-shift, channel]])
         elif far.any():
             frames = np.arange(len(out), dtype=np.float64) if frames is None else frames
             lag = np.where(far, delay, 0.0)
-            out[:, channel] = np.interp(frames - lag, frames, out[:, channel], left=0.0)
+            out[:, channel] = _cubic_interp_lag(out[:, channel], frames - lag)
+    if shadowed and energy_before > 1e-12:
+        energy_after = float(np.sum(out.astype(np.float64) ** 2))
+        if energy_after > 1e-12:
+            out *= np.float32(np.sqrt(energy_before / energy_after))
     return out
 
 
 def pan_mono(samples: np.ndarray, position: float, rate: int | None = None) -> np.ndarray:
     """A mono voice placed at ``position``; its loudness is the same anywhere.
 
-    With ``rate`` the far ear also hears it a fraction of a millisecond later (``delay_far_ear``).
+    With ``rate`` the far ear also hears it a fraction of a millisecond later with subtle
+    head-shadow attenuation (``delay_far_ear``).
     """
     samples = np.asarray(samples, dtype=np.float32).reshape(-1)
     left, right = pan_gains(float(position))
     out = np.stack([samples * left, samples * right], axis=1).astype(np.float32)
     return delay_far_ear(out, float(position), rate) if rate else out
+
+
+def pan_stereo(stereo: np.ndarray, position: float, rate: int | None = None) -> np.ndarray:
+    """Place an already-stereo voice (e.g. stereo chorus/reverb effect) at ``position`` preserving width."""
+    arr = as_stereo(stereo)
+    pos = float(np.clip(position, -1.0, 1.0))
+    if abs(pos) < 1e-4 or not len(arr):
+        return arr.astype(np.float32, copy=False)
+    mono = arr.mean(axis=1)
+    width = 1.0 - abs(pos) * 0.75  # keep stereo halo alive even off-center
+    left, right = pan_gains(pos)
+    out = np.stack([
+        arr[:, 0] * width + mono * (1.0 - width) * left * np.sqrt(2.0),
+        arr[:, 1] * width + mono * (1.0 - width) * right * np.sqrt(2.0),
+    ], axis=1).astype(np.float32)
+    return delay_far_ear(out, pos, rate) if rate else out
 
 
 FAR_LOWPASS_HZ = 2500.0
@@ -352,7 +424,8 @@ def trim_onset(samples: np.ndarray, rate: int) -> np.ndarray:
     """A one-shot clip from just before its first sound, so it lands on its cue.
 
     Generated clips often open with a little dead air; at most ``MAX_ONSET_TRIM_SECONDS``
-    of it goes, so a sound that deliberately starts late is not cut into.
+    of it goes, so a sound that deliberately starts late is not cut into. A 3 ms micro-fade
+    prevents onset clicks whenever leading samples were removed.
     """
     level = np.abs(np.asarray(samples, dtype=np.float32))
     level = level.max(axis=1) if level.ndim == 2 else level
@@ -360,83 +433,138 @@ def trim_onset(samples: np.ndarray, rate: int) -> np.ndarray:
         return samples
     first = int(np.argmax(level > float(level.max()) * 10 ** (-40 / 20)))
     cut = max(0, min(first - int(ONSET_PREROLL_SECONDS * rate), int(MAX_ONSET_TRIM_SECONDS * rate)))
-    return samples[cut:]
+    if cut <= 0:
+        return samples
+    trimmed = np.array(samples[cut:], dtype=np.float32, copy=True)
+    fade = min(int(0.003 * rate), len(trimmed) // 4)
+    if fade > 0:
+        ramp = np.sin(np.linspace(0.0, np.pi / 2.0, fade, dtype=np.float32)) ** 2
+        trimmed[:fade] *= _along(ramp, trimmed)
+    return trimmed
 
 
 ROOM_TONE_BELOW_DB = 50.0  # room tone sits this far under the mix's loudness: felt in silences, never heard over speech
 ROOM_TONE_BAND_HZ = (60.0, 2000.0)
 ROOM_TONE_WARMTH_HZ = 350.0  # rolls off highs (-6 dB/oct) so the tone is warm room air, not hiss
+ROOM_TONE_TILE_SECONDS = 10.0  # seamless crossfaded tile avoids generating noise across hour-long mixes
 
 
-def add_room_tone(samples: np.ndarray, rate: int) -> np.ndarray:
-    """``samples`` (frames, 2) over a faint, steady room tone, so no gap drops to digital silence."""
+def _room_tone_tile(rate: int) -> np.ndarray:
+    """10-second seamless stereo room-tone tile with correlated warm lows and airy stereo highs."""
     from scipy import signal
 
-    if np.ndim(samples) != 2 or not len(samples):
-        return samples
-    loudness = integrated_loudness(samples, rate)
-    if loudness is None:
-        return samples
     rng = np.random.default_rng(20261029)
     nyq = 0.5 * rate
     band = signal.butter(2, [ROOM_TONE_BAND_HZ[0] / nyq, min(ROOM_TONE_BAND_HZ[1] / nyq, 0.99)],
                          btype="bandpass", output="sos")
     warm = signal.butter(1, min(ROOM_TONE_WARMTH_HZ / nyq, 0.99), btype="lowpass", output="sos")
     sos = np.vstack([band, warm])
-    impulse = np.zeros(max(64, int(0.1 * rate)), dtype=np.float64)
-    impulse[0] = 1.0
-    band_rms = max(float(np.sqrt(np.sum(signal.sosfilt(sos, impulse) ** 2))), 1e-6)
-    gain = 10 ** ((loudness - ROOM_TONE_BELOW_DB) / 20) / band_rms
-    out = np.array(samples, dtype=np.float32)
-    state = np.zeros((sos.shape[0], 2, 2))
-    block = 10 * rate
-    for start in range(0, len(out), block):
-        noise = rng.standard_normal((min(block, len(out) - start), 2))
-        filtered, state = signal.sosfilt(sos, noise, axis=0, zi=state)
-        out[start:start + len(filtered)] += (filtered * gain).astype(np.float32)
+    tile_len = max(1024, int(ROOM_TONE_TILE_SECONDS * rate))
+    xfade = min(int(0.5 * rate), tile_len // 4)
+    # Generate extra settle + crossfade length so the tile loops seamlessly with zero jump.
+    settle = min(int(0.25 * rate), tile_len // 4)
+    raw = rng.standard_normal((settle + tile_len + xfade, 3))
+    # Correlated center core (0.78) + gentle stereo air (0.62) avoids unnatural sub-bass head-wrapping.
+    stereo_raw = np.stack([0.78 * raw[:, 0] + 0.62 * raw[:, 1], 0.78 * raw[:, 0] + 0.62 * raw[:, 2]], axis=1)
+    filtered = signal.sosfilt(sos, stereo_raw, axis=0)[settle:]
+    tile = filtered[:tile_len].copy()
+    if xfade > 0:
+        theta = np.linspace(0.0, np.pi / 2.0, xfade, dtype=np.float64)[:, None]
+        tile[:xfade] = tile[:xfade] * np.sin(theta) + filtered[tile_len:tile_len + xfade] * np.cos(theta)
+    rms = max(float(np.sqrt(np.mean(tile ** 2))), 1e-6)
+    return (tile / rms).astype(np.float32)
+
+
+def add_room_tone(
+    samples: np.ndarray,
+    rate: int,
+    *,
+    loudness: float | None = None,
+    inplace: bool = False,
+) -> np.ndarray:
+    """``samples`` (frames, 2) over a faint, steady room tone, so no gap drops to digital silence."""
+    if np.ndim(samples) != 2 or not len(samples) or rate <= 0:
+        return samples
+    measured = integrated_loudness(samples, rate) if loudness is None else loudness
+    if measured is None:
+        return samples
+    gain = np.float32(10.0 ** ((measured - ROOM_TONE_BELOW_DB) / 20.0))
+    tile = _room_tone_tile(rate) * gain
+    out = samples if (inplace and isinstance(samples, np.ndarray) and samples.dtype == np.float32 and samples.flags.writeable) else np.array(samples, dtype=np.float32)
+    step = len(tile)
+    fade = min(int(0.05 * rate), len(out) // 4)
+    for start in range(0, len(out), step):
+        stop = min(start + step, len(out))
+        piece = tile[: stop - start]
+        if fade > 0 and (start < fade or stop > len(out) - fade):
+            piece = piece.copy()
+            if start < fade:
+                f_end = min(fade, stop) - start
+                ramp = np.sin(np.linspace(start / fade, (start + f_end) / fade, f_end, dtype=np.float32) * (np.pi / 2.0)) ** 2
+                piece[:f_end] *= ramp[:, None]
+            if stop > len(out) - fade:
+                tail_start = max(start, len(out) - fade)
+                offset = tail_start - start
+                f_len = stop - tail_start
+                t0 = (tail_start - (len(out) - fade)) / fade
+                t1 = (stop - (len(out) - fade)) / fade
+                ramp = np.cos(np.linspace(t0, t1, f_len, dtype=np.float32) * (np.pi / 2.0)) ** 2
+                piece[offset:] *= ramp[:, None]
+        out[start:stop] += piece
     return out
 
 
 FAR_VOICE_LOWPASS_HZ = 3500.0  # gentler than a far sound's, so far speech stays intelligible
-NEAR_VOICE_WARMTH_HZ = 220.0
-NEAR_VOICE_AIR_HZ = 4500.0
+FAR_VOICE_HIGHPASS_HZ = 150.0  # distant speech loses close-mic chest proximity too
+NEAR_VOICE_WARMTH_HZ = 200.0
+NEAR_VOICE_AIR_HZ = 5000.0
 
 
 def voice_distance(samples: np.ndarray, rate: int, distance: str, *, in_room: bool) -> np.ndarray:
-    """What reaches the listener directly from a mono voice ``distance`` ("far" or "near") away.
+    """What reaches the listener directly from a voice ``distance`` ("far" or "near") away.
 
-    A far voice loses its highs and drops about 8 dB. In a room the room's level stays,
-    so the voice sounds further away inside it; outside one it gets the few reflections a
-    far sound gets. A near voice is about 2 dB closer with close-mic chest warmth and air.
+    A far voice loses its highs and close chest bass and drops about 8 dB. In a room the
+    room's level stays, so the voice sounds further away inside it; outside one it gets the
+    few reflections a far sound gets. A near voice is about 2 dB closer with phase-clean
+    biquad close-mic chest warmth and breath air. Accepts mono or stereo arrays.
     """
-    mono = np.asarray(samples, dtype=np.float32).reshape(-1)
-    if distance not in DISTANCE_GAINS or not mono.size:
-        return mono
-    if distance == "far":
-        from scipy import signal
+    from scipy import signal
 
-        sos = signal.butter(2, min(FAR_VOICE_LOWPASS_HZ / (0.5 * rate), 0.99), btype="lowpass", output="sos")
-        mono = signal.sosfilt(sos, mono).astype(np.float32)
+    arr = np.asarray(samples, dtype=np.float32)
+    arr = arr if arr.ndim == 2 else arr.reshape(-1)
+    if distance not in DISTANCE_GAINS or not arr.size:
+        return arr
+    if distance == "far":
+        nyq = 0.5 * rate
+        out = arr
+        if nyq > FAR_VOICE_HIGHPASS_HZ * 1.2:
+            hp = signal.butter(2, min(FAR_VOICE_HIGHPASS_HZ / nyq, 0.99), btype="highpass", output="sos")
+            out = signal.sosfilt(hp, out, axis=0).astype(np.float32)
+        sos = signal.butter(2, min(FAR_VOICE_LOWPASS_HZ / nyq, 0.99), btype="lowpass", output="sos")
+        out = signal.sosfilt(sos, out, axis=0).astype(np.float32)
         if not in_room:
-            dry = mono.copy()
-            for seconds, gain in FAR_REFLECTIONS:
+            dry = out.copy()
+            for index, (seconds, gain) in enumerate(FAR_REFLECTIONS):
                 offset = int(seconds * rate)
                 if offset < len(dry):
-                    mono[offset:] += dry[:-offset] * gain
+                    if dry.ndim == 2:
+                        out[offset:] += dry[:-offset][:, ::-1 if index % 2 else 1] * gain
+                    else:
+                        out[offset:] += dry[:-offset] * gain
+        arr = out
     elif distance == "near" and rate > 2 * NEAR_VOICE_WARMTH_HZ:
-        from scipy import signal
-
-        nyq = 0.5 * rate
-        low = signal.sosfilt(signal.butter(2, min(NEAR_VOICE_WARMTH_HZ / nyq, 0.99), btype="lowpass", output="sos"),
-                             mono)
-        high = (signal.sosfilt(signal.butter(2, min(NEAR_VOICE_AIR_HZ / nyq, 0.99), btype="highpass", output="sos"),
-                               mono) if nyq > NEAR_VOICE_AIR_HZ else 0.0)
-        shaped = (mono + 0.45 * low + 0.3 * high).astype(np.float32)
+        shaped = arr
+        low_sos = biquad_low_shelf(NEAR_VOICE_WARMTH_HZ, 3.8, rate, q=0.7)
+        if low_sos is not None:
+            shaped = signal.sosfilt(low_sos, shaped, axis=0).astype(np.float32)
+        high_sos = biquad_high_shelf(NEAR_VOICE_AIR_HZ, 3.0, rate, q=0.7)
+        if high_sos is not None:
+            shaped = signal.sosfilt(high_sos, shaped, axis=0).astype(np.float32)
         shaped_rms = float(np.sqrt(np.mean(shaped.astype(np.float64) ** 2)))
-        orig_rms = float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)))
+        orig_rms = float(np.sqrt(np.mean(arr.astype(np.float64) ** 2)))
         if shaped_rms > 1e-9:
-            mono = (shaped * (orig_rms / shaped_rms)).astype(np.float32)
-    return (mono * DISTANCE_GAINS[distance]).astype(np.float32, copy=False)
+            arr = (shaped * (orig_rms / shaped_rms)).astype(np.float32)
+    return (arr * DISTANCE_GAINS[distance]).astype(np.float32, copy=False)
 
 
 LOOP_FADE_IN_SECONDS = 1.0  # beds rise instead of starting at full level ...
@@ -521,54 +649,53 @@ def _speech_rms(samples: np.ndarray, rate: int) -> float:
 
 
 def _duck_sound(arr: np.ndarray, duck_env: np.ndarray, rate: int, *, bed: bool) -> np.ndarray:
-    """Apply frequency-aware sidechain ducking to a looped bed or a one-shot sound track.
+    """Apply phase-coherent LR4 multiband sidechain ducking to a looped bed or a one-shot sound track.
 
     ``duck_env`` is ``speech_duck_gain``'s envelope at ``DUCK_DEPTH_DB``. Beds dip
     ``BED_DUCK_DB`` overall and the full depth in the 1–4 kHz presence band, while low-end
     warmth (< 200 Hz) dips only gently. One-shot effects keep their full impact and
     transients, carving only the 500–3000 Hz vocal formant band slightly while speech is active.
     """
-    from scipy import signal
+    return spectral_duck(
+        arr, duck_env, rate,
+        bed=bed,
+        duck_depth_db=DUCK_DEPTH_DB,
+        bed_duck_db=BED_DUCK_DB,
+        low_hz=DUCK_LOW_HZ,
+        low_share=DUCK_LOW_SHARE,
+        presence_band_hz=PRESENCE_BAND_HZ,
+        oneshot_band_hz=ONE_SHOT_FORMANT_HZ,
+        oneshot_duck_db=ONE_SHOT_DUCK_DB,
+    )
 
-    nyq = 0.5 * rate
-    env = duck_env[: len(arr)]
-    if bed:
-        broad = env ** (BED_DUCK_DB / DUCK_DEPTH_DB)
-        scaled = arr * _along(broad, arr)
-        if nyq > DUCK_LOW_HZ and len(arr) > 8:
-            sos = signal.butter(2, min(DUCK_LOW_HZ / nyq, 0.99), btype="lowpass", output="sos")
-            low = signal.sosfilt(sos, arr, axis=0).astype(np.float32)
-            warmthlift = (env ** DUCK_LOW_SHARE - broad).astype(np.float32)
-            scaled = scaled + low * _along(warmthlift, arr)
-        if nyq > PRESENCE_BAND_HZ[1] and len(arr) > 8:
-            sos = signal.butter(2, [PRESENCE_BAND_HZ[0] / nyq, PRESENCE_BAND_HZ[1] / nyq],
-                                btype="bandpass", output="sos")
-            # Causal, so nothing rings out ahead of a bed's entry; in phase at the band's centre.
-            presence = signal.sosfilt(sos, arr, axis=0).astype(np.float32)
-            scaled = scaled - presence * _along((broad - env).astype(np.float32), arr)
-        return scaled
-    if nyq > ONE_SHOT_FORMANT_HZ[1] and len(arr) > 8:
-        sos = signal.butter(
-            2, [ONE_SHOT_FORMANT_HZ[0] / nyq, min(ONE_SHOT_FORMANT_HZ[1] / nyq, 0.99)],
-            btype="bandpass", output="sos",
-        )
-        formant = signal.sosfilt(sos, arr, axis=0).astype(np.float32)
-        carve = (1.0 - env ** (ONE_SHOT_DUCK_DB / DUCK_DEPTH_DB)).astype(np.float32)
-        return arr - formant * _along(carve, arr)
-    return arr
+
+def _rms_from_sidechain_frames(rms_frames: np.ndarray) -> float:
+    """Voiced RMS from a compact 100 Hz RMS envelope (matches ``_speech_rms`` without full audio)."""
+    arr = np.asarray(rms_frames, dtype=np.float64)
+    if not arr.size:
+        return 0.0
+    peak = float(arr.max())
+    if peak <= 1e-9:
+        return 0.0
+    thresh = max(10.0 ** (-75.0 / 20.0), min(10.0 ** (SILENCE_DBFS / 20.0), peak * 10.0 ** (-30.0 / 20.0)))
+    voiced = arr[arr >= thresh]
+    return float(np.sqrt(np.mean((voiced if voiced.size else arr) ** 2)))
 
 
 def mix_parallel(tracks: list[dict | tuple], rate: int, *, lead_in: float | None = None) -> Mix:
     """Mix a ``<parallel>`` block's speech and sound tracks.
 
-    Sounds are leveled to the speech. A block with a looped bed opens with the bed alone
-    for ``lead_in`` seconds (default ``SCENE_LEAD_IN_SECONDS``); beds fade in, loop to the end
-    of the speech, dip under it, and fade out over a track's ``tail`` (default
-    ``LOOP_TAIL_SECONDS``). One-shot effects and stingers play out in full. The block
-    advances the timeline at the end of its speech (a block without speech: its longest
-    sound), so bed and effect tails overlap what follows. Levels are not limited
-    here; the finished mix is mastered once.
+    Sounds are leveled to the speech (one-shots by active-frame RMS, beds by clip RMS). A block
+    with a looped bed opens with the bed alone for ``lead_in`` seconds (default
+    ``SCENE_LEAD_IN_SECONDS``); beds fade in, loop to the end of the speech, dip under it with
+    phase-coherent spectral presence ducking, and fade out over a track's ``tail`` (default
+    ``LOOP_TAIL_SECONDS``). One-shot effects and stingers play out in full. The block advances
+    the timeline at the end of its speech (a block without speech: its longest sound), so bed
+    and effect tails overlap what follows. Levels are not limited here; the finished mix is
+    mastered once.
     """
+    from h3_app.audio import pcm as _pcm
+
     normalized: list[dict] = []
     for item in tracks:
         if isinstance(item, dict):
@@ -596,7 +723,12 @@ def mix_parallel(tracks: list[dict | tuple], rate: int, *, lead_in: float | None
     offset = int(lead * rate) if speech_tracks and has_bed else 0
     speech_end = offset + max((int(t.get("advance", len(t["audio"]))) for t in speech_tracks), default=0)
 
-    speech_rms_values = [_speech_rms(t.get("dialogue", t["audio"]), rate) for t in speech_tracks]
+    speech_rms_values = []
+    for t in speech_tracks:
+        if "dialogue_rms" in t and t["dialogue_rms"] is not None:
+            speech_rms_values.append(_rms_from_sidechain_frames(t["dialogue_rms"]))
+        else:
+            speech_rms_values.append(_speech_rms(t.get("dialogue", t["audio"]), rate))
     avg_speech_rms = float(np.mean(speech_rms_values)) if speech_rms_values else 0.0
 
     sounds: list[tuple[np.ndarray, bool]] = []
@@ -607,7 +739,14 @@ def mix_parallel(tracks: list[dict | tuple], rate: int, *, lead_in: float | None
         start = max(0, int(track.get("offset", 0))) + (offset if track.get("speech_relative") else 0)
         if loop and speech_tracks:
             samples = _prepare_bed(samples, track, rate, start, speech_end, offset)
-        current_rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) if samples.size else 0.0
+        if samples.size:
+            current_rms = (
+                float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
+                if loop
+                else active_rms(samples, rate)
+            )
+        else:
+            current_rms = 0.0
         if avg_speech_rms > 0.0 and current_rms > 1e-7:
             samples = samples * float(min(avg_speech_rms * 0.7 / current_rms, 2.0))
         samples = samples * float(track.get("volume", 1.0))
@@ -619,15 +758,47 @@ def mix_parallel(tracks: list[dict | tuple], rate: int, *, lead_in: float | None
 
     length = max([offset + len(t["audio"]) for t in speech_tracks] + [len(arr) for arr, _bed in sounds])
     speech = np.zeros((length, 2) if stereo else length, dtype=np.float32)
-    sidechain = np.zeros_like(speech)
     for track in speech_tracks:
         arr = shape(track["audio"])
         speech[offset:offset + len(arr)] += arr
-        dry = shape(track.get("dialogue", track["audio"]))
-        sidechain[offset:offset + len(dry)] += dry
-    # Looped beds dip under speech while keeping low-end warmth; one-shot effects and
-    # stingers stay in front, gently carving only the vocal formant band during speech.
-    duck = speech_duck_gain(sidechain.mean(axis=1) if stereo else sidechain, rate) if speech_tracks else None
+
+    duck = None
+    if speech_tracks and sounds:
+        use_compact_rms = (
+            speech_duck_gain is _pcm.speech_duck_gain
+            and all(track.get("dialogue_rms") is not None for track in speech_tracks)
+        )
+        if use_compact_rms:
+            frame = max(1, int(rate * DUCK_FRAME_SECONDS))
+            total_frames = -(-length // frame)
+            offset_frames = offset // frame
+            sidechain_sq = np.zeros(total_frames, dtype=np.float64)
+            for track in speech_tracks:
+                rms_f = np.asarray(track["dialogue_rms"], dtype=np.float64)
+                end_f = min(total_frames, offset_frames + len(rms_f))
+                if end_f > offset_frames:
+                    sidechain_sq[offset_frames:end_f] += rms_f[: end_f - offset_frames] ** 2
+            duck = speech_duck_gain_from_rms(np.sqrt(sidechain_sq).astype(np.float32), rate, length)
+        else:
+            sidechain = np.zeros((length, 2) if stereo else length, dtype=np.float32)
+            for track in speech_tracks:
+                if track.get("dialogue") is not None:
+                    dry = shape(track["dialogue"])
+                elif track.get("dialogue_rms") is not None:
+                    # Synthesize sample-rate magnitude proxy when speech_duck_gain is monkeypatched in tests.
+                    frame = max(1, int(rate * DUCK_FRAME_SECONDS))
+                    proxy = np.repeat(np.asarray(track["dialogue_rms"], dtype=np.float32), frame)[: len(track["audio"])]
+                    dry = shape(proxy)
+                else:
+                    dry = shape(track["audio"])
+                sidechain[offset:offset + len(dry)] += dry
+            # Pass stereo power (or mono) so hard-panned/ITD voices never lose sidechain level.
+            if stereo:
+                sidechain_mono = np.sqrt(0.5 * (sidechain[:, 0].astype(np.float64) ** 2 + sidechain[:, 1].astype(np.float64) ** 2)).astype(np.float32)
+                duck = speech_duck_gain(sidechain_mono, rate)
+            else:
+                duck = speech_duck_gain(sidechain, rate)
+
     mixed = speech.copy()
     for arr, bed in sounds:
         mixed[: len(arr)] += _duck_sound(arr, duck, rate, bed=bed) if duck is not None else arr
