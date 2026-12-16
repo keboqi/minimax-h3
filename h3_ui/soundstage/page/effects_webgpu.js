@@ -81,6 +81,7 @@ const PREP_UNIFORM_SLOTS = MASK_SLOT + 2;
 let gpuState = "idle"; // "idle" | "probing" | "ready" | "unavailable"
 let gpuDevice = null;
 let gpuBindGroupLayout = null;
+let compileOverlay = null;
 let compileLayers = null;
 let gpuHorizontalDepthPipeline = null;
 let gpuPipeline = null;
@@ -117,6 +118,7 @@ let gpuMaskPipeline = null;
 let segScratchA = null;
 let segScratchB = null;
 let probePromise = null;
+let overlayPipelinePromise = null;
 let layerPipelinesPromise = null;
 const probeListeners = new Set();
 
@@ -328,7 +330,7 @@ function createFragmentPipeline(device, layout, module, vsEntry, fsEntry, format
   });
 }
 
-function getSpecializedLayerPipeline(hasAtmo, hasLight, hasDepth) {
+function getSpecializedLayerPipeline(hasAtmo, hasLight, hasDepth, allowCompile = true) {
   if (!gpuLayerPipeline) return null;
   const a = hasAtmo ? 1 : 0;
   const l = hasLight ? 1 : 0;
@@ -337,7 +339,7 @@ function getSpecializedLayerPipeline(hasAtmo, hasLight, hasDepth) {
   const key = `${a}:${l}:${d}`;
   const entry = specializedLayerPipelines.get(key);
   if (entry?.pipeline) return entry.pipeline;
-  if (!entry && gpuDevice && gpuMainModule && gpuMainLayout) {
+  if (!entry && allowCompile && gpuDevice && gpuMainModule && gpuMainLayout) {
     const device = gpuDevice;
     const rec = { pipeline: null };
     specializedLayerPipelines.set(key, rec);
@@ -371,6 +373,22 @@ function enforceGlobalVramCeiling() {
   renderTargets.trim(Math.max(64 * 1024 * 1024, budget - auxBytes));
 }
 
+async function ensureOverlayPipeline() {
+  if (gpuPipeline) return true;
+  if (!compileOverlay || gpuState !== "ready") return false;
+  if (!overlayPipelinePromise) {
+    const device = gpuDevice;
+    overlayPipelinePromise = compileOverlay().catch(err => {
+      if (device === gpuDevice) {
+        console.warn("[SoundStage WebGPU] overlay compilation failed:", err);
+        overlayPipelinePromise = null;
+      }
+      return false;
+    });
+  }
+  return overlayPipelinePromise;
+}
+
 async function ensureLayerPipelines() {
   if (gpuBasePipeline && gpuLayerPipeline && gpuCompositeHdrPipeline) return true;
   if (!compileLayers || gpuState !== "ready") return false;
@@ -392,8 +410,10 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
   if (gpuState === "ready") {
     if (layers && !(gpuBasePipeline && gpuLayerPipeline && gpuCompositeHdrPipeline) && onChange) {
       probeListeners.add(onChange);
+    } else if (!layers && !gpuPipeline && onChange) {
+      probeListeners.add(onChange);
     }
-    return layers ? ensureLayerPipelines() : true;
+    return layers ? ensureLayerPipelines() : ensureOverlayPipeline();
   }
   if (onChange) {
     probeListeners.add(onChange);
@@ -406,6 +426,7 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
       return false;
     }
     gpuState = "probing";
+    const eagerOverlay = !layers;
     probePromise = (async () => {
       try {
         const adapter = await gpu.requestAdapter();
@@ -454,7 +475,11 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
         });
         const prepLayout = device.createPipelineLayout({ bindGroupLayouts: [prepBindGroupLayout] });
 
-        const pipeline = await createFragmentPipeline(device, layout, module, "vs", "fs", [gpuFormat], null, { OVERLAY_ONLY: 1 });
+        // Skip compiling the legacy overlay-only shader when still-backed layer pipelines are requested;
+        // it is never used by export or still-backed playback and costs seconds of shader compilation.
+        const pipeline = eagerOverlay
+          ? await createFragmentPipeline(device, layout, module, "vs", "fs", [gpuFormat], null, { OVERLAY_ONLY: 1 })
+          : null;
 
         const uniformBuffer = device.createBuffer({
           size: MAX_UNIFORM_SLOTS * UNIFORM_STRIDE,
@@ -490,6 +515,7 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           try { gpuPrepUniformBuffer?.destroy?.(); } catch { /* ignore */ }
           gpuDevice = null;
           gpuBindGroupLayout = null;
+          compileOverlay = null;
           compileLayers = null;
           gpuMaskPipeline = null;
           gpuHorizontalDepthPipeline = null;
@@ -513,6 +539,7 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           gpuBloomUpPipeline = null;
           gpuPostPresentPipeline = null;
           gpuPrepUniformBuffer = null;
+          overlayPipelinePromise = null;
           layerPipelinesPromise = null;
           gpuUniformBuffer = null;
           gpuSampler = null;
@@ -527,6 +554,13 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
         gpuMainLayout = layout;
         gpuPipeline = pipeline;
         gpuPrepBindGroupLayout = prepBindGroupLayout;
+        compileOverlay = async () => {
+          const overlayPipe = await createFragmentPipeline(device, layout, module, "vs", "fs", [gpuFormat], null, { OVERLAY_ONLY: 1 });
+          if (gpuDevice !== device) return false;
+          gpuPipeline = overlayPipe;
+          notifyProbeListeners({ clear: true });
+          return true;
+        };
         compileLayers = async () => {
           const prepModule = device.createShaderModule({ code: WGSL_PREP });
           const [
@@ -591,7 +625,8 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
     })();
   }
   const ok = await probePromise;
-  return ok && layers ? ensureLayerPipelines() : ok;
+  if (!ok) return false;
+  return layers ? ensureLayerPipelines() : ensureOverlayPipeline();
 }
 
 function readyStill(img) {
@@ -1437,7 +1472,7 @@ function idsToFullFrameLayers(atmoId, lightId, rackActive = false) {
 }
 
 export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene = null) {
-  if (gpuState !== "ready" || !gpuDevice || !gpuPipeline) return false;
+  if (gpuState !== "ready" || !gpuDevice) return false;
   const fading = Boolean(scene?.fading && (scene?.fadeMix ?? 1) < 1);
   const backAtmoId = fading ? (scene.backAtmoId || 0) : 0;
   const backLightId = fading ? (scene.backLightId || 0) : 0;
@@ -1459,6 +1494,10 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
 
   if (backSrc && !gpuBasePipeline) {
     ensureLayerPipelines();
+    return false;
+  }
+  if (!gpuPipeline) {
+    ensureOverlayPipeline();
     return false;
   }
   // All still-backed frames use the layer graph. This pipeline only draws transparent overlays.
@@ -1626,7 +1665,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       if ((layers[i].intensity ?? 1) > 0.001 && (ATMO_IDS[preset] || LIGHT_IDS[preset])) activeLayerCount++;
     }
   }
-  if (!scene.exportSize) [w, h] = scaleTargetDims(w, h, stillBack, stillFront, 1, activeLayerCount);
+  if (!scene.exportSize && !scene.stageSize) [w, h] = scaleTargetDims(w, h, stillBack, stillFront, 1, activeLayerCount);
   const target = prepareContext(hostCanvas, w, h);
   if (!target) return false;
   const { gpuCanvas, ctx } = target;
@@ -1873,9 +1912,10 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
             bindGroup: getCachedBindGroup(null, null, null, null, null, null, pxRt.view) });
         }
         const layerBind = getCachedBindGroup(currentRt.view, stillSlot.view, depthView, volumeView, boundMaskView, bgView, pxRt.view, normalAoView, sharedLight ? rtA.view : null);
+        const allowSpecialize = !scene?.exportSize && !scene?.exportMode;
         const pipeline = volumePass && !item.lightId
           ? gpuVolumeResolvePipeline
-          : getSpecializedLayerPipeline(item.atmoId > 0, item.lightId > 0, Boolean(depthSlot));
+          : getSpecializedLayerPipeline(item.atmoId > 0, item.lightId > 0, Boolean(depthSlot), allowSpecialize);
         passOps.push({ pipeline, rtView: dstRt.view, slot, bindGroup: layerBind });
         currentRt = dstRt;
       }

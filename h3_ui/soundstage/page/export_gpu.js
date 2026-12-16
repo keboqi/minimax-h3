@@ -1,3 +1,55 @@
+// Parse the camera CSS transforms emitted by effects.js directly into a 2D DOMMatrix
+// without calling getComputedStyle(), avoiding a synchronous style/layout flush per frame.
+const TRANSFORM_FN_RE = /(translateX|translateY|translate|rotate|scale)\(([^)]+)\)/g;
+
+export function parseStillTransform(transform, width, height) {
+  if (!transform || transform === "none") return new DOMMatrix();
+  const m = new DOMMatrix();
+  let cursor = 0;
+  TRANSFORM_FN_RE.lastIndex = 0;
+  let match;
+  while ((match = TRANSFORM_FN_RE.exec(transform)) !== null) {
+    if (transform.slice(cursor, match.index).trim()) return null;
+    cursor = match.index + match[0].length;
+    const fn = match[1];
+    const parts = match[2].split(",").map(s => s.trim());
+    const parseLen = (token, dim) => {
+      if (token.endsWith("%")) return (parseFloat(token) / 100) * dim;
+      if (token.endsWith("px")) return parseFloat(token);
+      if (token === "0") return 0;
+      return NaN;
+    };
+    if (fn === "translate") {
+      const dx = parseLen(parts[0], width);
+      const dy = parts.length > 1 ? parseLen(parts[1], height) : 0;
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) return null;
+      m.translateSelf(dx, dy);
+    } else if (fn === "translateX") {
+      const dx = parseLen(parts[0], width);
+      if (!Number.isFinite(dx)) return null;
+      m.translateSelf(dx, 0);
+    } else if (fn === "translateY") {
+      const dy = parseLen(parts[0], height);
+      if (!Number.isFinite(dy)) return null;
+      m.translateSelf(0, dy);
+    } else if (fn === "rotate") {
+      const raw = parts[0];
+      const deg = raw.endsWith("deg") ? parseFloat(raw)
+        : raw.endsWith("rad") ? parseFloat(raw) * (180 / Math.PI)
+        : raw === "0" ? 0 : NaN;
+      if (!Number.isFinite(deg)) return null;
+      m.rotateSelf(deg);
+    } else if (fn === "scale") {
+      const sx = parseFloat(parts[0]);
+      const sy = parts.length > 1 ? parseFloat(parts[1]) : sx;
+      if (!Number.isFinite(sx) || !Number.isFinite(sy)) return null;
+      m.scaleSelf(sx, sy);
+    }
+  }
+  if (transform.slice(cursor).trim()) return null;
+  return m;
+}
+
 // Rasterize text only when the line or highlight changes. Blend it over the
 // existing swap texture on the same device without reading scene pixels back.
 export async function createCaptionPass({device, format}, width, height) {
@@ -24,12 +76,36 @@ export async function createCaptionPass({device, format}, width, height) {
     usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT});
   const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0),
     entries: [{binding: 0, resource: texture.createView()}]});
+  let dirtyTop = 0;
+  let dirtyBottom = 0;
+  let hasUpload = false;
   return {
-    draw(surface, update) {
+    draw(surface, update, band = null) {
       if (update) {
-        ctx.clearRect(0, 0, width, height);
-        update(ctx);
-        device.queue.copyExternalImageToTexture({source: canvas}, {texture, premultipliedAlpha: true}, [width, height]);
+        let y0 = 0;
+        let y1 = height;
+        if (band && Number.isFinite(band.y) && Number.isFinite(band.h)) {
+          const b0 = Math.max(0, Math.floor(band.y));
+          const b1 = Math.min(height, Math.ceil(band.y + band.h));
+          y0 = dirtyBottom > dirtyTop ? Math.min(dirtyTop, b0) : b0;
+          y1 = dirtyBottom > dirtyTop ? Math.max(dirtyBottom, b1) : b1;
+          dirtyTop = b0;
+          dirtyBottom = b1;
+        } else {
+          dirtyTop = 0;
+          dirtyBottom = height;
+        }
+        const span = y1 - y0;
+        if (span > 0) {
+          ctx.clearRect(0, y0, width, span);
+          update(ctx);
+          device.queue.copyExternalImageToTexture(
+            {source: canvas, origin: [0, y0]},
+            {texture, origin: [0, y0], premultipliedAlpha: true},
+            [width, span],
+          );
+          hasUpload = true;
+        }
       }
       const encoder = device.createCommandEncoder();
       const view = surface.getContext("webgpu").getCurrentTexture().createView();
@@ -40,9 +116,12 @@ export async function createCaptionPass({device, format}, width, height) {
       pass.end();
       device.queue.submit([encoder.finish()]);
     },
-    composite(surface, source) {
+    composite(surface, source, upload = true) {
       if (!source) return;
-      device.queue.copyExternalImageToTexture({source}, {texture, premultipliedAlpha: true}, [width, height]);
+      if (upload || !hasUpload) {
+        device.queue.copyExternalImageToTexture({source}, {texture, premultipliedAlpha: true}, [width, height]);
+        hasUpload = true;
+      }
       const encoder = device.createCommandEncoder();
       const view = surface.getContext("webgpu").getCurrentTexture().createView();
       const pass = encoder.beginRenderPass({colorAttachments: [{view, loadOp: "load", storeOp: "store"}]});
@@ -116,7 +195,8 @@ export async function createStillPass({device, format}, width, height) {
     if (geomChanged) {
       const scale = Math.min(width / w, height / h);
       const invW = 1 / (w * scale), invH = 1 / (h * scale);
-      const m = transform === "none" ? new DOMMatrix() : new DOMMatrix(getComputedStyle(image).transform).inverse();
+      const parsed = transform === "none" ? new DOMMatrix() : parseStillTransform(transform, width, height);
+      const m = (parsed ?? new DOMMatrix(getComputedStyle(image).transform)).inverse();
       m.translateSelf(-width / 2, -height / 2);
       const u = slot.uniform;
       u[0] = m.a * invW; u[1] = m.c * invW; u[2] = 0.5 + m.e * invW;

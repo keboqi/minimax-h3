@@ -1,13 +1,16 @@
-"""Capture the shared Soundstage stage on the export's frame clock."""
+"""Capture or directly encode the shared Soundstage stage on the export's frame clock."""
 
-from base64 import b64decode
 from bisect import bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
+from threading import Lock, Thread
 from urllib.parse import parse_qs, unquote, urlsplit
+from uuid import uuid4
 
 from h3_app.soundstage.visuals import FPS
 from h3_app.soundstage.hyperframes import resolve_hyperframe_html, video_slot_is_ready
@@ -23,11 +26,27 @@ _VIDEO_MIME = {
     ".webm": "video/webm",
     ".mov": "video/quicktime",
 }
+_ASSET_MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+}
 
 PAGE = Path(__file__).with_name("page").resolve()
 VIRTUAL_HOSTS_DIR = Path(__file__).resolve().parent.parent / "virtual_hosts"
 ORIGIN = "https://soundstage-export.invalid"
 BATCH_FRAMES = 240
+STREAM_BATCH_FRAMES = 48
+
+_LAUNCH_CACHE: dict[bool, dict] = {}
+_WEBCODECS_UNAVAILABLE = False
 
 
 @lru_cache(maxsize=1)
@@ -80,24 +99,47 @@ _WEBGPU_ARGS = [
 ]
 
 
-def _launch(chromium):
+def _launch(chromium, *, prefer_codecs: bool = False):
     from playwright.sync_api import Error
 
+    cached = _LAUNCH_CACHE.get(prefer_codecs)
+    if cached is not None:
+        try:
+            return chromium.launch(**cached)
+        except Error:
+            _LAUNCH_CACHE.pop(prefer_codecs, None)
+
     primary_error = None
-    attempts = (
-        {"args": _WEBGPU_HW_ARGS},
-        {"args": _WEBGPU_ARGS},
-        {},
-        {"channel": "chrome", "args": _WEBGPU_HW_ARGS},
-        {"channel": "chrome", "args": _WEBGPU_ARGS},
-        {"channel": "chrome"},
-        {"channel": "msedge", "args": _WEBGPU_HW_ARGS},
-        {"channel": "msedge", "args": _WEBGPU_ARGS},
-        {"channel": "msedge"},
-    )
+    if prefer_codecs:
+        # System Chrome/Edge ships with proprietary H.264 WebCodecs + native GPU WebGPU.
+        attempts = (
+            {"channel": "chrome", "args": _WEBGPU_HW_ARGS},
+            {"channel": "msedge", "args": _WEBGPU_HW_ARGS},
+            {"args": _WEBGPU_HW_ARGS},
+            {"args": _WEBGPU_ARGS},
+            {},
+            {"channel": "chrome", "args": _WEBGPU_ARGS},
+            {"channel": "chrome"},
+            {"channel": "msedge", "args": _WEBGPU_ARGS},
+            {"channel": "msedge"},
+        )
+    else:
+        attempts = (
+            {"args": _WEBGPU_HW_ARGS},
+            {"args": _WEBGPU_ARGS},
+            {},
+            {"channel": "chrome", "args": _WEBGPU_HW_ARGS},
+            {"channel": "chrome", "args": _WEBGPU_ARGS},
+            {"channel": "chrome"},
+            {"channel": "msedge", "args": _WEBGPU_HW_ARGS},
+            {"channel": "msedge", "args": _WEBGPU_ARGS},
+            {"channel": "msedge"},
+        )
     for options in attempts:
         try:
-            return chromium.launch(**options)
+            browser = chromium.launch(**options)
+            _LAUNCH_CACHE[prefer_codecs] = options
+            return browser
         except Error as exc:
             if not options or primary_error is None:
                 primary_error = exc
@@ -125,64 +167,19 @@ def _static_shot_index(timeline: list[dict], time_s: float) -> int:
     return index
 
 
-def _fulfill_video_with_range(route, clip_path: Path) -> None:
-    """Serve a local video clip to Playwright with HTTP Range support so Chromium <video> seeking works."""
-    size = clip_path.stat().st_size
-    content_type = _VIDEO_MIME.get(clip_path.suffix.lower(), "video/mp4")
-    range_header = route.request.headers.get("range") or route.request.headers.get("Range")
-    if range_header and range_header.startswith("bytes="):
-        spec = range_header[6:].split(",", 1)[0].strip()
-        start_s, _, end_s = spec.partition("-")
-        try:
-            start = int(start_s) if start_s else 0
-            end = int(end_s) if end_s else size - 1
-        except ValueError:
-            start, end = 0, size - 1
-        start = max(0, min(start, max(0, size - 1)))
-        end = max(start, min(end, max(0, size - 1)))
-        length = end - start + 1
-        with clip_path.open("rb") as fh:
-            fh.seek(start)
-            chunk = fh.read(length)
-        route.fulfill(
-            status=206,
-            body=chunk,
-            content_type=content_type,
-            headers={
-                "Accept-Ranges": "bytes",
-                "Content-Range": f"bytes {start}-{end}/{size}",
-                "Content-Length": str(len(chunk)),
-            },
-        )
-        return
-    route.fulfill(
-        status=200,
-        path=clip_path,
-        content_type=content_type,
-        headers={"Accept-Ranges": "bytes"},
-    )
-
-
-def capture_frames(folder, shots, sounds, images, size, total_frames, progress=None, *, stopped=None,
-                   stills_folder: Path | None = None, output_dir: Path | None = None,
-                   dialogue: dict | None = None, stream_bytes: bool = False):
-    """Yield bounded JPEG streams (file path or raw bytes when ``stream_bytes=True``) at 24 fps,
-    including held shots, dissolves, HyperFrames, optional videos, and Virtual Host dialogue overlays."""
-    try:
-        from playwright.sync_api import Error, sync_playwright
-    except ImportError as exc:
-        raise H3Error("Install Playwright and Chromium on the server to export visual effects.") from exc
-
+def _build_scene_assets(shots, images, *, stills_folder: Path | None = None,
+                        output_dir: Path | None = None, dialogue: dict | None = None):
     non_null_images = [img for img in images if img is not None]
     urls = {image: f"/stills/{i}" for i, image in enumerate(dict.fromkeys(non_null_images))}
-    images_by_url = {url: image for image, url in urls.items()}
-    masks_by_url = {}
-    depths_by_url = {}
-    normals_by_url = {}
-    hyperframes_by_url: dict[str, str] = {}
+    images_by_url = {url: Path(image) for image, url in urls.items()}
+    masks_by_url: dict[str, Path] = {}
+    depths_by_url: dict[str, Path] = {}
+    normals_by_url: dict[str, Path] = {}
+    hyperframes_by_url: dict[str, bytes] = {}
     clips_by_url: dict[str, Path] = {}
     inferred_stills = stills_folder or (Path(non_null_images[0]).parent if non_null_images else None)
-    timeline = []
+    timeline: list[dict] = []
+
     for idx, (shot, image) in enumerate(zip(shots, images, strict=True)):
         entry = {**shot, "url": urls[image] if image is not None else None}
         image_parent = Path(image).parent if image is not None else inferred_stills
@@ -266,7 +263,7 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
                 authoring=False,  # Export ALWAYS runs with authoring=False so unfilled video slots stay hidden.
             )
             hf_path = f"/hyperframes/{idx}.html"
-            hyperframes_by_url[hf_path] = hf_html
+            hyperframes_by_url[hf_path] = hf_html.encode("utf-8")
             entry["hyperframe_url"] = hf_path
         else:
             entry.pop("hyperframe_url", None)
@@ -294,132 +291,408 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
         else b"{}"
     )
 
-    def serve(route):
-        url = route.request.url
-        if not url.startswith(f"{ORIGIN}/"):
-            route.abort()
-            return
-        parsed = urlsplit(url)
-        path = parsed.path
-        if image := images_by_url.get(path):
-            route.fulfill(path=image, content_type="image/png" if image.suffix == ".png" else "image/jpeg")
-        elif hf_doc := hyperframes_by_url.get(path):
-            route.fulfill(status=200, body=hf_doc, content_type="text/html; charset=utf-8")
-        elif clip_path := clips_by_url.get(path):
-            if clip_path.is_file():
-                _fulfill_video_with_range(route, clip_path)
-            else:
-                route.abort()
-        elif mask := masks_by_url.get(path):
-            if mask.is_file():
-                route.fulfill(path=mask, content_type="image/png")
-            else:
-                route.abort()
-        elif depth := depths_by_url.get(path):
-            if depth.is_file():
-                route.fulfill(path=depth, content_type="image/png")
-            else:
-                route.abort()
-        elif normal := normals_by_url.get(path):
-            if normal.is_file():
-                route.fulfill(path=normal, content_type="image/png")
-            else:
-                route.abort()
-        elif path == "/avatar.js":
-            av_js = (VIRTUAL_HOSTS_DIR / "avatar.js").resolve()
-            if av_js.is_file():
-                route.fulfill(path=av_js, content_type="application/javascript")
-            else:
-                route.abort()
-        elif path == "/api/avatar-tracks":
-            route.fulfill(status=200, body=avatar_tracks_body, content_type="application/json")
-        elif path.startswith("/api/avatars/") and avatar_store is not None:
-            parts = path.removeprefix("/api/avatars/").split("/", 2)
-            avatar_id = unquote(parts[0]) if parts else ""
-            sub = parts[1] if len(parts) > 1 else ""
-            try:
-                if sub == "model.json":
-                    model = avatar_store.read_model_json(avatar_id)
-                    route.fulfill(
-                        status=200,
-                        body=json.dumps(model, separators=(",", ":")).encode("utf-8"),
-                        content_type="application/json",
+    return {
+        "timeline": timeline,
+        "dialogue_active": dialogue_active,
+        "images_by_url": images_by_url,
+        "masks_by_url": masks_by_url,
+        "depths_by_url": depths_by_url,
+        "normals_by_url": normals_by_url,
+        "hyperframes_by_url": hyperframes_by_url,
+        "clips_by_url": clips_by_url,
+        "avatar_store": avatar_store,
+        "avatar_tracks_body": avatar_tracks_body,
+    }
+
+
+class _ExportHTTPServer:
+    """In-process loopback HTTP/1.1 server serving stage assets and receiving binary frames/MP4 chunks."""
+
+    def __init__(self, assets: dict, *, mp4_path: Path | None = None,
+                 on_frame=None, on_progress=None, is_cancelled=None):
+        self.assets = assets
+        self.token = uuid4().hex
+        self.mp4_path = mp4_path
+        self._mp4_lock = Lock()
+        self._mp4_fh = None
+        if mp4_path is not None:
+            mp4_path.parent.mkdir(parents=True, exist_ok=True)
+            self._mp4_fh = mp4_path.open("w+b")
+        self._on_frame = on_frame
+        self._on_progress = on_progress
+        self._is_cancelled = is_cancelled
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: Thread | None = None
+        self.origin = ""
+
+    def __enter__(self):
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def _send_bytes(self, status: int, body: bytes, content_type: str, extra_headers: dict | None = None):
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def _send_file(self, path: Path, content_type: str):
+                if not path.is_file():
+                    self._send_bytes(404, b"", "text/plain")
+                    return
+                data = path.read_bytes()
+                self._send_bytes(200, data, content_type)
+
+            def _send_video(self, clip_path: Path):
+                if not clip_path.is_file():
+                    self._send_bytes(404, b"", "text/plain")
+                    return
+                size = clip_path.stat().st_size
+                content_type = _VIDEO_MIME.get(clip_path.suffix.lower(), "video/mp4")
+                range_header = self.headers.get("Range")
+                if range_header and range_header.startswith("bytes="):
+                    spec = range_header[6:].split(",", 1)[0].strip()
+                    start_s, _, end_s = spec.partition("-")
+                    try:
+                        start = int(start_s) if start_s else 0
+                        end = int(end_s) if end_s else size - 1
+                    except ValueError:
+                        start, end = 0, size - 1
+                    start = max(0, min(start, max(0, size - 1)))
+                    end = max(start, min(end, max(0, size - 1)))
+                    length = end - start + 1
+                    with clip_path.open("rb") as fh:
+                        fh.seek(start)
+                        chunk = fh.read(length)
+                    self._send_bytes(
+                        206,
+                        chunk,
+                        content_type,
+                        {
+                            "Accept-Ranges": "bytes",
+                            "Content-Range": f"bytes {start}-{end}/{size}",
+                        },
                     )
-                elif sub == "tex" and len(parts) > 2:
-                    qs = parse_qs(parsed.query)
-                    small = (qs.get("size") or ["full"])[0] == "small"
-                    tex_bytes, mime = avatar_store.read_texture_bytes(avatar_id, unquote(parts[2]), small=small)
-                    route.fulfill(status=200, body=tex_bytes, content_type=mime)
+                    return
+                data = clip_path.read_bytes()
+                self._send_bytes(200, data, content_type, {"Accept-Ranges": "bytes"})
+
+            def do_GET(self):
+                parsed = urlsplit(self.path)
+                path = parsed.path
+                a = parent.assets
+                if image := a["images_by_url"].get(path):
+                    self._send_file(image, "image/png" if image.suffix.lower() == ".png" else "image/jpeg")
+                elif (hf_doc := a["hyperframes_by_url"].get(path)) is not None:
+                    self._send_bytes(200, hf_doc, "text/html; charset=utf-8")
+                elif clip_path := a["clips_by_url"].get(path):
+                    self._send_video(clip_path)
+                elif mask := a["masks_by_url"].get(path):
+                    self._send_file(mask, "image/png")
+                elif depth := a["depths_by_url"].get(path):
+                    self._send_file(depth, "image/png")
+                elif normal := a["normals_by_url"].get(path):
+                    self._send_file(normal, "image/png")
+                elif path == "/avatar.js":
+                    av_js = (VIRTUAL_HOSTS_DIR / "avatar.js").resolve()
+                    self._send_file(av_js, "application/javascript; charset=utf-8")
+                elif path == "/api/avatar-tracks":
+                    self._send_bytes(200, a["avatar_tracks_body"], "application/json; charset=utf-8")
+                elif path.startswith("/api/avatars/") and a["avatar_store"] is not None:
+                    parts = path.removeprefix("/api/avatars/").split("/", 2)
+                    avatar_id = unquote(parts[0]) if parts else ""
+                    sub = parts[1] if len(parts) > 1 else ""
+                    try:
+                        if sub == "model.json":
+                            model = a["avatar_store"].read_model_json(avatar_id)
+                            body = json.dumps(model, separators=(",", ":")).encode("utf-8")
+                            self._send_bytes(200, body, "application/json; charset=utf-8")
+                        elif sub == "tex" and len(parts) > 2:
+                            qs = parse_qs(parsed.query)
+                            small = (qs.get("size") or ["full"])[0] == "small"
+                            tex_bytes, mime = a["avatar_store"].read_texture_bytes(avatar_id, unquote(parts[2]), small=small)
+                            self._send_bytes(200, tex_bytes, mime)
+                        else:
+                            self._send_bytes(404, b"", "text/plain")
+                    except Exception:
+                        self._send_bytes(404, b"", "text/plain")
                 else:
-                    route.abort()
-            except Exception:
-                route.abort()
-        else:
-            asset = (PAGE / path.lstrip("/")).resolve()
-            if asset.is_relative_to(PAGE) and asset.is_file():
-                route.fulfill(path=asset, content_type="application/javascript" if asset.suffix == ".js" else None)
-            else:
-                route.abort()
+                    asset = (PAGE / path.lstrip("/")).resolve()
+                    if asset.is_relative_to(PAGE) and asset.is_file():
+                        mime = _ASSET_MIME.get(asset.suffix.lower(), "application/octet-stream")
+                        self._send_file(asset, mime)
+                    else:
+                        self._send_bytes(404, b"", "text/plain")
+
+            def do_POST(self):
+                parsed = urlsplit(self.path)
+                qs = parse_qs(parsed.query)
+                if (qs.get("token") or [""])[0] != parent.token:
+                    self._send_bytes(403, b"", "text/plain")
+                    return
+                content_length = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(content_length) if content_length > 0 else b""
+                if parent._is_cancelled is not None and parent._is_cancelled():
+                    self._send_bytes(499, b"cancelled", "text/plain")
+                    return
+                if parsed.path == "/_upload/mp4" and parent._mp4_fh is not None:
+                    pos = int((qs.get("pos") or ["0"])[0])
+                    with parent._mp4_lock:
+                        parent._mp4_fh.seek(pos)
+                        parent._mp4_fh.write(body)
+                    self._send_bytes(200, b"", "text/plain")
+                elif parsed.path == "/_upload/frame" and parent._on_frame is not None:
+                    reuse = (qs.get("reuse") or ["0"])[0] == "1"
+                    frame_idx = int((qs.get("frame") or ["0"])[0])
+                    parent._on_frame(frame_idx, None if reuse else body)
+                    self._send_bytes(200, b"", "text/plain")
+                elif parsed.path == "/_progress":
+                    if parent._on_progress is not None:
+                        frame_idx = int((qs.get("frame") or ["0"])[0])
+                        parent._on_progress(frame_idx)
+                    self._send_bytes(200, b"", "text/plain")
+                else:
+                    self._send_bytes(404, b"", "text/plain")
+
+        class _Server(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        self._server = _Server(("127.0.0.1", 0), Handler)
+        port = self._server.server_address[1]
+        self.origin = f"http://127.0.0.1:{port}"
+        self._thread = Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05},
+                              name="soundstage-export-http", daemon=True)
+        self._thread.start()
+        return self
+
+    def flush_mp4(self):
+        if self._mp4_fh is not None:
+            with self._mp4_lock:
+                self._mp4_fh.flush()
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+        if self._mp4_fh is not None:
+            try:
+                self._mp4_fh.close()
+            except OSError:
+                pass
+
+
+def render_stage_video(folder, shots, sounds, images, size, total_frames, progress=None, *, stopped=None,
+                       stills_folder: Path | None = None, output_dir: Path | None = None,
+                       dialogue: dict | None = None) -> Path | None:
+    """Directly render the Soundstage stage to a video-only H.264 MP4 via WebGPU + WebCodecs.
+
+    Returns the written ``stage.mp4`` path when supported, or ``None`` if WebGPU or H.264
+    WebCodecs is unavailable in the server browser (caller falls back cleanly to frame capture).
+    """
+    global _WEBCODECS_UNAVAILABLE
+    if _WEBCODECS_UNAVAILABLE:
+        return None
+    width, height = int(size[0]), int(size[1])
+    if (width & 1) or (height & 1) or width < 64 or height < 64:
+        return None
+    try:
+        from playwright.sync_api import Error, sync_playwright
+    except ImportError as exc:
+        raise H3Error("Install Playwright and Chromium on the server to export visual effects.") from exc
+
+    check_cancelled()
+    if stopped is not None and stopped():
+        raise JobCancelled("Video export interrupted.")
+
+    assets = _build_scene_assets(shots, images, stills_folder=stills_folder, output_dir=output_dir, dialogue=dialogue)
+    mp4_path = Path(folder) / "stage.mp4"
+
+    def is_cancelled_flag() -> bool:
+        if stopped is not None and stopped():
+            return True
+        try:
+            check_cancelled()
+        except JobCancelled:
+            return True
+        return False
+
+    def on_progress(frame_idx: int):
+        if progress is not None:
+            progress(frame_idx, total_frames)
 
     try:
-        with sync_playwright() as playwright:
-            browser = _launch(playwright.chromium)
-            try:
-                width, height = size
-                page = browser.new_page(viewport={"width": width, "height": height}, reduced_motion="no-preference")
-                page.route("**/*", serve)
-                page.goto(f"{ORIGIN}/export_stage.html")
-                scene_payload = {"shots": timeline, "sounds": sounds}
-                if dialogue_active and isinstance(dialogue, dict):
-                    scene_payload["dialogue"] = {**dialogue, "fps": FPS}
-                page.evaluate("scene => window.prepareStage(scene)", scene_payload)
-                stream = folder / "stage-frames.mjpeg"
-                cached_static_idx = -1
-                cached_static_jpeg: bytes | None = None
-                for start in range(0, total_frames, BATCH_FRAMES):
-                    check_cancelled()
-                    if stopped is not None and stopped():
-                        raise JobCancelled("Video export interrupted.")
-                    end = min(total_frames, start + BATCH_FRAMES)
-                    if progress:
-                        progress(start, total_frames)
-                    buf = bytearray() if stream_bytes else None
-                    file_ctx = stream.open("wb") if not stream_bytes else None
-                    try:
-                        for frame in range(start, end):
-                            if stopped is not None and stopped():
-                                raise JobCancelled("Video export interrupted.")
-                            frame_time = frame / FPS
-                            static_idx = -1 if dialogue_active else _static_shot_index(timeline, frame_time)
-                            if static_idx >= 0 and static_idx == cached_static_idx and cached_static_jpeg is not None:
-                                if buf is not None:
-                                    buf.extend(cached_static_jpeg)
-                                else:
-                                    file_ctx.write(cached_static_jpeg)
-                                continue
-                            encoded = page.evaluate("time => window.paintFrame(time)", frame_time)
-                            if encoded is None:
-                                jpeg = page.screenshot(type="jpeg", quality=95)
-                            else:
-                                jpeg = b64decode(encoded, validate=True)
-                            if buf is not None:
-                                buf.extend(jpeg)
-                            else:
-                                file_ctx.write(jpeg)
-                            if static_idx >= 0:
-                                cached_static_idx = static_idx
-                                cached_static_jpeg = jpeg
-                            else:
-                                cached_static_idx = -1
-                                cached_static_jpeg = None
-                    finally:
-                        if file_ctx is not None:
-                            file_ctx.close()
-                    if buf is not None:
-                        yield bytes(buf), end - start
-                    else:
-                        yield stream, end - start
-            finally:
-                browser.close()
+        with _ExportHTTPServer(assets, mp4_path=mp4_path, on_progress=on_progress, is_cancelled=is_cancelled_flag) as srv:
+            with sync_playwright() as playwright:
+                browser = _launch(playwright.chromium, prefer_codecs=True)
+                try:
+                    page = browser.new_page(viewport={"width": width, "height": height}, reduced_motion="no-preference")
+                    external_re = re.compile(rf"^(?!{re.escape(srv.origin)}/)")
+                    page.route(external_re, lambda r: r.abort())
+                    page.goto(f"{srv.origin}/export_stage.html")
+                    payload = {
+                        "shots": assets["timeline"],
+                        "sounds": sounds,
+                        "dialogue": ({**dialogue, "fps": FPS} if assets["dialogue_active"] and isinstance(dialogue, dict) else None),
+                        "totalFrames": total_frames,
+                        "fps": FPS,
+                        "uploadUrl": f"{srv.origin}/_upload/mp4?token={srv.token}",
+                        "progressUrl": f"{srv.origin}/_progress?token={srv.token}",
+                    }
+                    result = page.evaluate("opts => window.renderWebCodecsMP4(opts)", payload)
+                finally:
+                    browser.close()
+            srv.flush_mp4()
     except Error as exc:
-        raise H3Error(f"Visual effects rendering failed: {str(exc).splitlines()[0]}") from exc
+        msg = str(exc)
+        if "CANCELLED" in msg or is_cancelled_flag():
+            raise JobCancelled("Video export interrupted.") from exc
+        # Any WebCodecs/WebGPU runtime issue falls back gracefully to frame capture.
+        mp4_path.unlink(missing_ok=True)
+        return None
+
+    if not isinstance(result, dict) or not result.get("supported"):
+        reason = result.get("reason") if isinstance(result, dict) else ""
+        if reason in ("no-webcodecs", "no-h264", "no-webgpu") and width >= 320 and height >= 240:
+            _WEBCODECS_UNAVAILABLE = True
+        mp4_path.unlink(missing_ok=True)
+        return None
+
+    if is_cancelled_flag():
+        mp4_path.unlink(missing_ok=True)
+        raise JobCancelled("Video export interrupted.")
+    if not mp4_path.is_file() or mp4_path.stat().st_size == 0:
+        mp4_path.unlink(missing_ok=True)
+        return None
+    return mp4_path
+
+
+def capture_frames(folder, shots, sounds, images, size, total_frames, progress=None, *, stopped=None,
+                   stills_folder: Path | None = None, output_dir: Path | None = None,
+                   dialogue: dict | None = None, stream_bytes: bool = False, frame_format: str = "mjpeg"):
+    """Yield bounded frame streams (file path or raw bytes when ``stream_bytes=True``) at 24 fps,
+    including held shots, dissolves, HyperFrames, optional videos, and Virtual Host dialogue overlays."""
+    try:
+        from playwright.sync_api import Error, sync_playwright
+    except ImportError as exc:
+        raise H3Error("Install Playwright and Chromium on the server to export visual effects.") from exc
+
+    assets = _build_scene_assets(shots, images, stills_folder=stills_folder, output_dir=output_dir, dialogue=dialogue)
+    timeline = assets["timeline"]
+    dialogue_active = assets["dialogue_active"]
+    use_rgba = frame_format == "rgba"
+    width, height = int(size[0]), int(size[1])
+    batch_size = min(BATCH_FRAMES, STREAM_BATCH_FRAMES) if stream_bytes else BATCH_FRAMES
+
+    def is_cancelled_flag() -> bool:
+        if stopped is not None and stopped():
+            return True
+        try:
+            check_cancelled()
+        except JobCancelled:
+            return True
+        return False
+
+    batch_buf: bytearray | None = None
+    batch_file = None
+    last_frame_bytes: bytes | None = None
+
+    def append_frame(data: bytes):
+        nonlocal last_frame_bytes
+        last_frame_bytes = data
+        if batch_buf is not None:
+            batch_buf.extend(data)
+        elif batch_file is not None:
+            batch_file.write(data)
+
+    def on_uploaded_frame(_frame_idx: int, payload: bytes | None):
+        if payload is None:
+            if last_frame_bytes is None:
+                raise RuntimeError("Missing cached frame for reuse.")
+            append_frame(last_frame_bytes)
+        else:
+            append_frame(payload)
+
+    def screenshot_frame(page) -> bytes:
+        if use_rgba:
+            from io import BytesIO
+            from PIL import Image
+
+            png = page.screenshot(type="png")
+            with Image.open(BytesIO(png)) as img:
+                return img.convert("RGBA").tobytes()
+        return page.screenshot(type="jpeg", quality=95)
+
+    try:
+        with _ExportHTTPServer(assets, on_frame=on_uploaded_frame, is_cancelled=is_cancelled_flag) as srv:
+            with sync_playwright() as playwright:
+                browser = _launch(playwright.chromium)
+                try:
+                    page = browser.new_page(viewport={"width": width, "height": height}, reduced_motion="no-preference")
+                    external_re = re.compile(rf"^(?!{re.escape(srv.origin)}/)")
+                    page.route(external_re, lambda r: r.abort())
+                    page.goto(f"{srv.origin}/export_stage.html")
+                    scene_payload = {"shots": timeline, "sounds": sounds}
+                    if dialogue_active and isinstance(dialogue, dict):
+                        scene_payload["dialogue"] = {**dialogue, "fps": FPS}
+                    page.evaluate("scene => window.prepareStage(scene)", scene_payload)
+                    stream = Path(folder) / ("stage-frames.rgba" if use_rgba else "stage-frames.mjpeg")
+                    upload_url = f"{srv.origin}/_upload/frame?token={srv.token}"
+
+                    for start in range(0, total_frames, batch_size):
+                        check_cancelled()
+                        if stopped is not None and stopped():
+                            raise JobCancelled("Video export interrupted.")
+                        end = min(total_frames, start + batch_size)
+                        if progress:
+                            progress(start, total_frames)
+                        batch_buf = bytearray() if stream_bytes else None
+                        batch_file = stream.open("wb") if not stream_bytes else None
+                        try:
+                            cursor = start
+                            while cursor < end:
+                                if is_cancelled_flag():
+                                    raise JobCancelled("Video export interrupted.")
+                                res = page.evaluate(
+                                    "opts => window.renderFrameBatch(opts)",
+                                    {
+                                        "startFrame": cursor,
+                                        "endFrame": end,
+                                        "fps": FPS,
+                                        "format": "rgba" if use_rgba else "mjpeg",
+                                        "uploadUrl": upload_url,
+                                    },
+                                )
+                                stopped_at = int(res["stoppedAt"])
+                                if res.get("needScreenshot"):
+                                    append_frame(screenshot_frame(page))
+                                    cursor = stopped_at + 1
+                                else:
+                                    cursor = stopped_at
+                        finally:
+                            if batch_file is not None:
+                                batch_file.close()
+                                batch_file = None
+                        if batch_buf is not None:
+                            yield bytes(batch_buf), end - start
+                            batch_buf = None
+                        else:
+                            yield stream, end - start
+                finally:
+                    browser.close()
+    except Error as exc:
+        msg = str(exc)
+        if "CANCELLED" in msg or is_cancelled_flag():
+            raise JobCancelled("Video export interrupted.") from exc
+        raise H3Error(f"Visual effects rendering failed: {msg.splitlines()[0]}") from exc

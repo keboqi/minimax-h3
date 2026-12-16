@@ -4,6 +4,7 @@ import {activeSpeech, highlightWords} from "../h3_ui/soundstage/page/stage.js";
 import {paintEffects, prepareStageEffects} from "../h3_ui/soundstage/page/effects.js";
 import {readFileSync} from "node:fs";
 import {exportConfig} from "../h3_ui/soundstage/page/export_settings.js";
+import {parseStillTransform} from "../h3_ui/soundstage/page/export_gpu.js";
 import {createDialogueExportRenderer, lineWordTokens, splitWrappablePieces} from "../h3_ui/soundstage/page/dialogue_export.js";
 import {
   frameSize,
@@ -11,6 +12,7 @@ import {
   openExportMuxTarget,
   parseWavHeader,
   scanMp3Frames,
+  selectH264EncoderConfig,
 } from "../h3_ui/soundstage/page/browser_export.js";
 
 test("indexed selection matches script order through overlaps, ties, gaps and seeks", () => {
@@ -189,8 +191,74 @@ test("shared dialogue_export.js renders styled dialogue and is mounted in export
     fps: 24,
   });
   assert.equal(typeof draw, "function");
+  assert.ok(draw.bandFor({cast: []})?.y > 300);
+  assert.equal(draw.bandFor({cast: [{key: "a"}]}), null);
   const html = readFileSync(new URL("../h3_ui/soundstage/page/export_stage.html", import.meta.url), "utf8");
   assert.match(html, /avatar\.js/);
   assert.match(html, /dialogue_export\.js/);
   assert.match(html, /dialogue-overlay/);
+  assert.match(html, /renderWebCodecsMP4/);
+});
+
+test("parseStillTransform resolves camera CSS transforms without getComputedStyle", (t) => {
+  const prev = globalThis.DOMMatrix;
+  class FakeMatrix {
+    constructor() { this.a = 1; this.b = 0; this.c = 0; this.d = 1; this.e = 0; this.f = 0; }
+    translateSelf(tx, ty) {
+      this.e += this.a * tx + this.c * ty;
+      this.f += this.b * tx + this.d * ty;
+      return this;
+    }
+    scaleSelf(sx, sy = sx) {
+      this.a *= sx; this.b *= sx; this.c *= sy; this.d *= sy;
+      return this;
+    }
+    rotateSelf(deg) {
+      const r = deg * Math.PI / 180, cos = Math.cos(r), sin = Math.sin(r);
+      const {a, b, c, d} = this;
+      this.a = a * cos + c * sin; this.b = b * cos + d * sin;
+      this.c = -a * sin + c * cos; this.d = -b * sin + d * cos;
+      return this;
+    }
+  }
+  globalThis.DOMMatrix = FakeMatrix;
+  t.after(() => { if (prev === undefined) delete globalThis.DOMMatrix; else globalThis.DOMMatrix = prev; });
+
+  const id = parseStillTransform("none", 1920, 1080);
+  assert.deepEqual([id.a, id.d, id.e, id.f], [1, 1, 0, 0]);
+  const pan = parseStillTransform("translateX(-3%) scale(1.08)", 1000, 500);
+  assert.ok(Math.abs(pan.a - 1.08) < 1e-6);
+  assert.ok(Math.abs(pan.e - (-30)) < 1e-6);
+  const full = parseStillTransform("translate(2%, -1%) rotate(90deg) scale(1.04)", 1000, 500);
+  assert.ok(Math.abs(full.e - 20) < 1e-6 && Math.abs(full.f - (-5)) < 1e-6);
+  assert.ok(Math.abs(full.a) < 1e-6 && Math.abs(full.b - 1.04) < 1e-6);
+  assert.equal(parseStillTransform("skewX(10deg)", 1920, 1080), null);
+});
+
+test("selectH264EncoderConfig prefers hardware acceleration and falls back cleanly", async (t) => {
+  const prev = globalThis.VideoEncoder;
+  t.after(() => { if (prev === undefined) delete globalThis.VideoEncoder; else globalThis.VideoEncoder = prev; });
+
+  const calls = [];
+  globalThis.VideoEncoder = {
+    async isConfigSupported(cfg) {
+      calls.push(cfg.hardwareAcceleration || "default");
+      return {supported: cfg.hardwareAcceleration === "prefer-hardware"};
+    },
+  };
+  const base = {codec: "avc1.420028", width: 1920, height: 1080, framerate: 24, bitrate: 18e6};
+  const chosenHw = await selectH264EncoderConfig(base);
+  assert.equal(chosenHw.hardwareAcceleration, "prefer-hardware");
+  assert.deepEqual(calls, ["prefer-hardware"]);
+
+  calls.length = 0;
+  globalThis.VideoEncoder = {
+    async isConfigSupported(cfg) {
+      calls.push(cfg.hardwareAcceleration || "default");
+      return {supported: cfg.hardwareAcceleration !== "prefer-hardware"};
+    },
+  };
+  const chosenFallback = await selectH264EncoderConfig(base);
+  assert.equal(chosenFallback.hardwareAcceleration, undefined);
+  assert.deepEqual(calls, ["prefer-hardware", "default"]);
 });

@@ -1463,8 +1463,33 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                 with project_lock(name):
                     options["soundtrack"] = mixed_audio(result, soundtrack, music_clips)
                 options["music"] = soundtrack
+            effective_scene = scene
+            if (effective_scene is not None
+                    and isinstance(effective_scene.dialogue, dict)
+                    and "avatar_tracks" not in effective_scene.dialogue):
+                speakers = effective_scene.dialogue.get("speakers") or []
+                if any((s.get("avatar") or {}).get("avatar_id") and (s.get("avatar") or {}).get("enabled") for s in speakers):
+                    try:
+                        from h3_app.soundstage.results import lossless_master_for
+                        from h3_app.virtual_hosts import store as virtual_host_store
+
+                        dry_audio = lossless_master_for(result) or Path(result)
+                        tracks = virtual_host_store.build_soundstage_avatar_tracks(
+                            dry_audio,
+                            effective_scene.dialogue.get("lines") or [],
+                            chunks=(mix_settings or {}).get("chunks"),
+                            takes_dir=save_takes_dir,
+                        )
+                        effective_scene = EffectScene(
+                            effective_scene.stills_revision,
+                            effective_scene.shots,
+                            effective_scene.sounds,
+                            dialogue={**effective_scene.dialogue, "avatar_tracks": tracks},
+                        )
+                    except Exception:
+                        pass
             video = visuals.render_stills(
-                result, root, subtitles=subtitles, scene=scene, progress=progress,
+                result, root, subtitles=subtitles, scene=effective_scene, progress=progress,
                 resolution=settings["export_resolution"], orientation=settings["orientation"],
                 duration=float((mix_settings or {}).get("duration") or 0),
                 stopped=lambda: run.stop_requested, **options,
@@ -1484,6 +1509,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             folder = visuals.stills_dir(result, root)
             plan = None
             scene = None
+            save_takes_dir = None
             if mix_settings and not mix_settings.get("visual_timing_error"):
                 saved = visuals.read_plan(result, settings["limit"])
                 plan = plan_payload(name, saved, float(mix_settings.get("duration") or 0), record,
@@ -1493,14 +1519,13 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                     r.get("mode") in ("motion", "hybrid") or (video_slot_is_ready(r.get("video")) and r.get("video_url"))
                     for r in plan["rows"]
                 )
-                save_takes_dir = None
                 try:
                     save_takes_dir = Path(export.deps.runtime_config().outputs_dir) / "drama3_takes"
                 except Exception:
                     save_takes_dir = None
                 dialogue_cfg = dialogue_export_config(
                     data, settings, mix_settings,
-                    include_tracks=True, result=result, takes_dir=save_takes_dir,
+                    include_tracks=False,
                 )
                 if include_fx or has_dynamic_shots or dialogue_cfg is not None:
                     scene = build_scene(plan, include_fx=include_fx, dialogue_cfg=dialogue_cfg)

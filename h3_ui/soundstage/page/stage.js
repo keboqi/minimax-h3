@@ -8,6 +8,7 @@ import {
   resolveShotFocusDepthMeta,
 } from "./effects.js";
 import {createHyperframeLayers, syncStageHyperframe} from "./hyperframe_host.js";
+import {parseStillTransform} from "./export_gpu.js";
 
 const EMPTY = Object.freeze([]);
 const startOf = (shot) => shot.start;
@@ -80,7 +81,7 @@ export function showStageStills({back, front}, {shot, background, fading}) {
   return changed;
 }
 
-export function paintStage({back, front, overlay, hyperframe, videoWrap, exportSize}, {shot, background, fading, time}, enabled, showBackend, interaction = null) {
+export function paintStage({back, front, overlay, hyperframe, videoWrap, exportSize, stageSize}, {shot, background, fading, time}, enabled, showBackend, interaction = null) {
   if ((hyperframe || videoWrap) && !interaction?.skipHyperframeSync) {
     syncStageHyperframe(
       {back, front, overlay, hyperframe, videoWrap},
@@ -175,7 +176,7 @@ export function paintStage({back, front, overlay, hyperframe, videoWrap, exportS
         effects.length || backEffects.length || depthMeta?.focus_z || backDepthMeta?.focus_z || pointer || isOpticalTrans
       ));
     }, {
-      exportSize, shotIndex: shot.index, cam, stillBack: back, stillFront: front, fading, fadeMix, transition,
+      exportSize, stageSize, shotIndex: shot.index, cam, stillBack: back, stillFront: front, fading, fadeMix, transition,
       progress, backProgress,
       cueElapsed: cueElapsed(shot.cues.flash, time),
       lightningCueElapsed: lightningCueElapsed(shot.cues.lightning, time),
@@ -279,8 +280,8 @@ function compositeStill(ctx, image, width, height, opacity) {
   ctx.save();
   ctx.globalAlpha = opacity;
   ctx.translate(width / 2, height / 2);
-  if (image.style.transform !== "none") {
-    const m = new DOMMatrix(getComputedStyle(image).transform);
+  if (image.style.transform && image.style.transform !== "none") {
+    const m = parseStillTransform(image.style.transform, width, height) ?? new DOMMatrix(getComputedStyle(image).transform);
     ctx.transform(m.a, m.b, m.c, m.d, m.e, m.f);
   }
   ctx.filter = image.style.filter || "none";
@@ -299,8 +300,13 @@ export function compositeStage(ctx, layers, frame, enabled, interaction = null) 
   // Composite in the same task, before the swap chain presents the texture.
   ctx.fillStyle = "#000";
   ctx.fillRect(0, 0, width, height);
-  compositeStill(ctx, layers.back, width, height, 1);
-  if (fading) compositeStill(ctx, layers.front, width, height, Number(layers.front.style.opacity));
+  // When WebGPU's unified HDR layer compositor rendered the full scene, layers.overlay is hidden
+  // and .still-effects-gpu already contains the composited back/front stills with camera + effects.
+  const gpuFullScene = backend === "WebGPU" && layers.overlay?.style?.visibility === "hidden";
+  if (!gpuFullScene) {
+    compositeStill(ctx, layers.back, width, height, 1);
+    if (fading) compositeStill(ctx, layers.front, width, height, Number(layers.front.style.opacity));
+  }
   if (backend) {
     const surface = backend === "WebGPU" ? layers.overlay.parentElement.querySelector(".still-effects-gpu") : layers.overlay;
     ctx.drawImage(surface, 0, 0, width, height);

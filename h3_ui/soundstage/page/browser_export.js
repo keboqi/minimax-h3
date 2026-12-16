@@ -52,7 +52,7 @@ function layoutCaption(host, caption, line) {
       run.width = Math.max(run.width, rect.right - base.x - run.x);
     }
   }
-  return (ctx, time) => {
+  const draw = (ctx, time) => {
     ctx.save();
     ctx.beginPath();
     ctx.roundRect(box.x - base.x, box.y - base.y, box.width, box.height, 8);
@@ -74,6 +74,8 @@ function layoutCaption(host, caption, line) {
     }
     ctx.restore();
   };
+  draw.band = {y: Math.max(0, Math.floor(box.y - base.y - 4)), h: Math.ceil(box.height + 8)};
+  return draw;
 }
 
 // Image decoding and GPU pipeline compilation may outlive a cancelled job.
@@ -178,7 +180,7 @@ function drawVideoInRect(ctx, videoEl, rect, width, height, {framed = true} = {}
   }
 }
 
-function createDynamicCompositor(width, height) {
+export function createDynamicCompositor(width, height) {
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
@@ -189,9 +191,11 @@ function createDynamicCompositor(width, height) {
   const hfCacheCtx = hfCacheCanvas.getContext("2d");
   const serializer = new XMLSerializer();
   const scratchImg = new Image();
+  const resolvedStylesByShot = new Map();
   let lastHfShotKey = "";
   let lastHfDomKey = "";
   let hasHfCache = false;
+  let lastRenderedSig = "";
 
   // Inside a standalone SVG <foreignObject> image, CSS vw/vh resolve to 0 because there is no browser viewport.
   // Convert vw/vh units to exact px for the export resolution so typography & layout match fullscreen 1:1.
@@ -201,16 +205,22 @@ function createDynamicCompositor(width, height) {
 
   async function drawHyperframeDom(iframe, {transparentStage = false, shotKey = ""} = {}) {
     const doc = iframe?.contentDocument;
-    if (!doc?.documentElement) return;
+    if (!doc?.documentElement) return false;
     const modeKey = `${shotKey}|${transparentStage ? 1 : 0}`;
     if (hasHfCache && modeKey === lastHfShotKey && iframe.__hfLastSeekMutated === false) {
-      ctx.drawImage(hfCacheCanvas, 0, 0, width, height);
-      return;
+      return false;
     }
     const clone = doc.documentElement.cloneNode(true);
     for (const s of clone.querySelectorAll("script")) s.remove();
-    for (const styleEl of clone.querySelectorAll("style")) {
-      styleEl.textContent = resolveViewportUnits(styleEl.textContent);
+    const styleEls = clone.querySelectorAll("style");
+    let cachedStyles = resolvedStylesByShot.get(shotKey);
+    if (!cachedStyles || cachedStyles.length !== styleEls.length) {
+      cachedStyles = Array.from(styleEls, el => resolveViewportUnits(el.textContent));
+      if (resolvedStylesByShot.size > 16) resolvedStylesByShot.clear();
+      resolvedStylesByShot.set(shotKey, cachedStyles);
+    }
+    for (let si = 0; si < styleEls.length; si++) {
+      styleEls[si].textContent = cachedStyles[si];
     }
     for (const styled of clone.querySelectorAll("[style]")) {
       const val = styled.getAttribute("style");
@@ -229,8 +239,7 @@ function createDynamicCompositor(width, height) {
     const domKey = `${modeKey}|${xhtml.length}|${xhtml}`;
     if (hasHfCache && domKey === lastHfDomKey) {
       lastHfShotKey = modeKey;
-      ctx.drawImage(hfCacheCanvas, 0, 0, width, height);
-      return;
+      return false;
     }
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`
       + `<foreignObject x="0" y="0" width="100%" height="100%">${xhtml}</foreignObject></svg>`;
@@ -246,13 +255,13 @@ function createDynamicCompositor(width, height) {
       lastHfShotKey = modeKey;
       lastHfDomKey = domKey;
       hasHfCache = true;
-      ctx.drawImage(hfCacheCanvas, 0, 0, width, height);
+      return true;
     }
+    return false;
   }
 
   return {
     async render(layers, shot) {
-      ctx.clearRect(0, 0, width, height);
       const mode = shot?.mode || "image";
       if (mode === "motion" || mode === "hybrid") {
         const iframe = layers.hyperframe;
@@ -277,27 +286,80 @@ function createDynamicCompositor(width, height) {
           fit: hfVideo?.style.objectFit || "cover",
         };
         const isFullBg = hasVisibleVideo && (wrap.dataset.full === "true" || ((Number(rect.w) || 0) >= 90 && (Number(rect.h) || 0) >= 90));
+        const shotKey = `${shot?.shot_id || shot?.index || ""}:${shot?.hyperframe_url || ""}`;
+        const domChanged = await drawHyperframeDom(iframe, {transparentStage: isFullBg, shotKey});
+        const sig = `${shotKey}|${isFullBg ? 1 : 0}|${hasVisibleVideo ? 1 : 0}`;
+        if (!hasVisibleVideo && !domChanged && hasHfCache && sig === lastRenderedSig) {
+          return {canvas, changed: false, hasVideo: false};
+        }
+        ctx.clearRect(0, 0, width, height);
         if (isFullBg) {
           drawVideoInRect(ctx, hfVideo, rect, width, height, {framed: false});
         }
-        const shotKey = `${shot?.shot_id || shot?.index || ""}:${shot?.hyperframe_url || ""}`;
-        await drawHyperframeDom(iframe, {transparentStage: isFullBg, shotKey});
+        if (hasHfCache) {
+          ctx.drawImage(hfCacheCanvas, 0, 0, width, height);
+        }
         if (hasVisibleVideo && !isFullBg) {
           drawVideoInRect(ctx, hfVideo, rect, width, height, {framed: true});
         }
-      } else if (videoSlotReady(shot) && layers.videoWrap && !layers.videoWrap.hidden) {
+        lastRenderedSig = sig;
+        return {canvas, changed: true, hasVideo: hasVisibleVideo};
+      }
+      ctx.clearRect(0, 0, width, height);
+      lastRenderedSig = "";
+      let hasVideo = false;
+      if (videoSlotReady(shot) && layers.videoWrap && !layers.videoWrap.hidden) {
         const stillVideo = layers.videoWrap.querySelector?.("video") || layers.videoWrap._video;
         if (stillVideo && stillVideo.readyState >= 2 && stillVideo.videoWidth > 0) {
           drawVideoInRect(ctx, stillVideo, shot.video.rect, width, height, {framed: true});
+          hasVideo = true;
         }
       }
-      return canvas;
+      return {canvas, changed: true, hasVideo};
     },
+  };
+}
+
+function shotIsStatic(shot, enabled, focusOn) {
+  if (!shot) return false;
+  if (enabled && (shot.effects?.length || shot.effect_layers?.length)) return false;
+  if (shot.depth_url && focusOn && (shot.depth_meta?.focus_z || (shot.focus_cues?.length ?? 0) > 1)) return false;
+  return true;
+}
+
+function createLookaheadPrefetcher(timeline, enabled) {
+  const inflight = new Map();
+  const MAX_PREFETCH = 4;
+  return function prefetchFrom(index) {
+    for (let offset = 1; offset <= 2; offset++) {
+      const next = timeline[index + offset];
+      if (!next) break;
+      const key = next.index ?? (index + offset);
+      if (inflight.has(key)) continue;
+      let img = null;
+      if (next.url) {
+        img = new Image();
+        img.src = next.url;
+        img.decode().catch(() => {});
+      }
+      if (enabled || next.depth_url) {
+        preloadEffectMasks([next]).catch(() => {});
+        if (next.regions?.length) preloadRegionMasks(next.regions).catch(() => {});
+        if (next.depth_url) preloadEffectDepths([next]).catch(() => {});
+        if (next.normal_url) preloadEffectNormals([next]).catch(() => {});
+      }
+      inflight.set(key, img);
+      while (inflight.size > MAX_PREFETCH) {
+        inflight.delete(inflight.keys().next().value);
+      }
+    }
   };
 }
 
 function createRenderer({video, result, avatarMap, tracks, puppets, enabled, interaction, signal, fps}, width, height, gpu) {
   const timeline = stageTimeline(video.stills.shots, result.sounds);
+  const prefetch = createLookaheadPrefetcher(timeline, enabled);
+  const focusOn = interaction?.focus !== false;
   const layers = {...stageLayers(), exportSize: {width, height}};
   const host = document.createElement("div");
   host.className = "video-stage";
@@ -308,6 +370,8 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
   host.append(...Object.values(layers), caption);
   let captions, dynamicPass, dynamicComp, stills, cachedFrame;
   document.body.append(host);
+  // Kick off prefetch for the opening shots immediately while GPU/encoders configure.
+  prefetch(-1);
   const dialogueStyle = normalizeDialogueStyle(video.subtitle_style);
   const useGameDialogue = Boolean(video.subtitles && dialogueStyle !== "classic");
   const drawGameDialogue = useGameDialogue
@@ -325,7 +389,8 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     const animated = scene?.cast.some(entry => puppets.has(entry.avatarId));
     const line = video.subtitles && !useGameDialogue ? result.lines[activeSpeech(result.lines, time).active] : null;
     const visible = line && line.end + 0.6 > time ? line : null;
-    const cacheable = !dynamic && !animated && !fading && !shot.depth_url && (!enabled || (!shot.effects?.length && !shot.effect_layers?.length));
+    const baseStatic = !animated && !fading && shotIsStatic(shot, enabled, focusOn);
+    const cacheable = !dynamic && baseStatic;
     const held = cacheable && previous?.shot === shot && !previous.fading;
     // A lone subtitle without hosts looks identical during its post-speech hold.
     const dialogueKey = scene && !scene.cast.length && scene.activeLines.length <= 1
@@ -337,6 +402,36 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     // A WebGPU swap texture expires on presentation. Retain a VideoFrame for
     // holds so yielding to the encoder cannot turn repeated frames black.
     if (held && !changed && cachedFrame) return new VideoFrame(cachedFrame, timing);
+
+    const shotSwitched = previous?.shot !== shot || previous.background !== background;
+    if (shotSwitched) {
+      const assets = showStageStills(layers, frame).map(image => image.decode().catch(() => {}));
+      const shots = fading ? [background, shot] : [shot];
+      if (enabled || shot.depth_url || background.depth_url) assets.push(preloadEffectMasks(shots), preloadRegionMasks(shots.flatMap(s => s.regions || [])),
+        preloadEffectDepths(shots), preloadEffectNormals(shots));
+      if (previous?.index !== index) prefetch(index);
+      await abortable(Promise.all(assets), signal);
+    }
+    const showDialogue = scene && (scene.cast.length || scene.primaryLine);
+    if ((showDialogue || visible) && !captions) captions = await createCaptionPass(gpu, width, height);
+    if (dynamic && !dynamicPass) {
+      dynamicPass = await createCaptionPass(gpu, width, height);
+      dynamicComp = createDynamicCompositor(width, height);
+    }
+    if (!stills) stills = await createStillPass(gpu, width, height);
+    // Prepare async HyperFrame & <video> layers BEFORE painting WebGPU so no await
+    // occurs between paintStage() and VideoFrame creation (swap-chain textures expire on yield!).
+    let dyn = null;
+    if (dynamic) {
+      await abortable(syncStageHyperframe(layers, frame, {playing: false, exact: true, settle: false}), signal);
+      dyn = await abortable(dynamicComp.render(layers, shot), signal);
+      // Reuse settled HyperFrame video frames without re-compositing or re-uploading GPU textures.
+      if (!dyn.changed && !dyn.hasVideo && !changed && !shotSwitched && !previous?.fading && cachedFrame
+          && (shot.mode === "motion" || baseStatic)) {
+        previous = frame;
+        return new VideoFrame(cachedFrame, timing);
+      }
+    }
     cachedFrame?.close();
     cachedFrame = null;
     if (changed) {
@@ -351,32 +446,7 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
         }
       }
     }
-
-    if (previous?.shot !== shot || previous.background !== background) {
-      const assets = showStageStills(layers, frame).map(image => image.decode().catch(() => {}));
-      const shots = fading ? [background, shot] : [shot];
-      if (enabled || shot.depth_url || background.depth_url) assets.push(preloadEffectMasks(shots), preloadRegionMasks(shots.flatMap(s => s.regions || [])),
-        preloadEffectDepths(shots), preloadEffectNormals(shots));
-      if (timeline[index + 1]?.url && previous?.index !== index) {
-        new Image().src = timeline[index + 1].url;
-      }
-      await abortable(Promise.all(assets), signal);
-    }
     previous = frame;
-    const showDialogue = scene && (scene.cast.length || scene.primaryLine);
-    if ((showDialogue || visible) && !captions) captions = await createCaptionPass(gpu, width, height);
-    if (dynamic && !dynamicPass) {
-      dynamicPass = await createCaptionPass(gpu, width, height);
-      dynamicComp = createDynamicCompositor(width, height);
-    }
-    if (!stills) stills = await createStillPass(gpu, width, height);
-    // Prepare async HyperFrame & <video> layers BEFORE painting WebGPU so no await
-    // occurs between paintStage() and VideoFrame creation (swap-chain textures expire on yield!).
-    let dynCanvas = null;
-    if (dynamic) {
-      await abortable(syncStageHyperframe(layers, frame, {playing: false, exact: true, settle: false}), signal);
-      dynCanvas = await abortable(dynamicComp.render(layers, shot), signal);
-    }
     signal.throwIfAborted();
     let backend;
     const stageInter = enabled ? {...(interaction || {}), skipHyperframeSync: true} : {skipHyperframeSync: true};
@@ -390,20 +460,23 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     if (!surface || surface.width !== width || surface.height !== height) {
       throw new Error("WebGPU export surface unavailable.");
     }
-    if (dynCanvas) {
-      dynamicPass.composite(surface, dynCanvas);
+    if (dyn?.canvas) {
+      dynamicPass.composite(surface, dyn.canvas, dyn.changed);
     }
     if (useGameDialogue) {
-      if (showDialogue) captions.draw(surface, changed ? ctx => drawGameDialogue(ctx, time, scene) : null);
+      if (showDialogue) {
+        captions.draw(surface, changed ? ctx => drawGameDialogue(ctx, time, scene) : null, drawGameDialogue.bandFor?.(scene) ?? null);
+      }
     } else {
       if (visible !== lastLine) {
         lastLine = visible;
         drawCaption = visible && layoutCaption(host, caption, visible);
       }
-      if (visible) captions.draw(surface, changed ? ctx => drawCaption(ctx, time) : null);
+      if (visible) captions.draw(surface, changed ? ctx => drawCaption(ctx, time) : null, drawCaption?.band ?? null);
     }
     const output = new VideoFrame(surface, timing);
-    if (cacheable) cachedFrame = output.clone();
+    const canRetainDynamic = dynamic && !dyn?.hasVideo && !animated && (shot.mode === "motion" || baseStatic);
+    if (cacheable || canRetainDynamic) cachedFrame = output.clone();
     return output;
   }
   return {render, close() {
@@ -657,32 +730,59 @@ function resampleLinearPlanar(srcChannels, srcRate, dstRate) {
   });
 }
 
+const IS_LITTLE_ENDIAN = new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1;
+const AUDIO_PACKET_FRAMES = 16384;
+
 function createWavStreamingAudio(rawBytes, wav) {
   const bytes = new Uint8Array(rawBytes);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const channels = wav.channels;
   const totalOutFrames = Math.ceil((wav.totalFrames * SAMPLE_RATE) / wav.sampleRate);
+  const fastInt16 = IS_LITTLE_ENDIAN && wav.audioFormat === 1 && ((bytes.byteOffset + wav.dataOffset) & 1) === 0
+    ? new Int16Array(bytes.buffer, bytes.byteOffset + wav.dataOffset, Math.floor(wav.dataSize / 2))
+    : null;
   let readSrcFrame = 0;
   let ring = Array.from({length: channels}, () => new Float32Array(0));
   let ringPos = 0;
+  let scratch = new Float32Array(0);
 
   const refill = () => {
     if (readSrcFrame >= wav.totalFrames) return false;
-    const batchSrc = Math.min(wav.sampleRate * 2, wav.totalFrames - readSrcFrame);
+    const batchSrc = Math.min(wav.sampleRate * 4, wav.totalFrames - readSrcFrame);
     const chBufs = Array.from({length: channels}, () => new Float32Array(batchSrc));
-    let bytePos = wav.dataOffset + readSrcFrame * wav.bytesPerFrame;
-    if (wav.audioFormat === 1) {
-      for (let i = 0; i < batchSrc; i++) {
-        for (let c = 0; c < channels; c++) {
-          chBufs[c][i] = view.getInt16(bytePos, true) / 32768;
-          bytePos += 2;
+    if (fastInt16) {
+      const inv = 1 / 32768;
+      let idx = readSrcFrame * channels;
+      if (channels === 2) {
+        const c0 = chBufs[0], c1 = chBufs[1];
+        for (let i = 0; i < batchSrc; i++) {
+          c0[i] = fastInt16[idx++] * inv;
+          c1[i] = fastInt16[idx++] * inv;
+        }
+      } else if (channels === 1) {
+        const c0 = chBufs[0];
+        for (let i = 0; i < batchSrc; i++) c0[i] = fastInt16[idx++] * inv;
+      } else {
+        for (let i = 0; i < batchSrc; i++) {
+          for (let c = 0; c < channels; c++) chBufs[c][i] = fastInt16[idx++] * inv;
         }
       }
     } else {
-      for (let i = 0; i < batchSrc; i++) {
-        for (let c = 0; c < channels; c++) {
-          chBufs[c][i] = view.getFloat32(bytePos, true);
-          bytePos += 4;
+      let bytePos = wav.dataOffset + readSrcFrame * wav.bytesPerFrame;
+      if (wav.audioFormat === 1) {
+        const inv = 1 / 32768;
+        for (let i = 0; i < batchSrc; i++) {
+          for (let c = 0; c < channels; c++) {
+            chBufs[c][i] = view.getInt16(bytePos, true) * inv;
+            bytePos += 2;
+          }
+        }
+      } else {
+        for (let i = 0; i < batchSrc; i++) {
+          for (let c = 0; c < channels; c++) {
+            chBufs[c][i] = view.getFloat32(bytePos, true);
+            bytePos += 4;
+          }
         }
       }
     }
@@ -701,7 +801,9 @@ function createWavStreamingAudio(rawBytes, wav) {
       if (ringPos >= ring[0].length && !refill()) return null;
       const avail = ring[0].length - ringPos;
       const n = Math.min(maxFrames, avail);
-      const out = new Float32Array(n * channels);
+      const needed = n * channels;
+      if (scratch.length < needed) scratch = new Float32Array(needed);
+      const out = scratch.subarray(0, needed);
       for (let c = 0; c < channels; c++) {
         out.set(ring[c].subarray(ringPos, ringPos + n), c * n);
       }
@@ -710,6 +812,7 @@ function createWavStreamingAudio(rawBytes, wav) {
     },
     close() {
       ring = [];
+      scratch = new Float32Array(0);
     },
   };
 }
@@ -763,8 +866,8 @@ async function tryCreateMp3StreamingAudio(rawBytes, mp3) {
   const refill = async () => {
     if (decodeError) throw decodeError;
     if (frameCursor >= mp3.frames.length) return false;
-    // Decode ~2 seconds of MP3 frames at a time (~75 frames @ 48 kHz -> <1.5 MB PCM in flight).
-    const batchEnd = Math.min(mp3.frames.length, frameCursor + 80);
+    // Decode ~8 seconds of MP3 frames per flush (~320 frames @ 48 kHz -> ~6 MB PCM in flight).
+    const batchEnd = Math.min(mp3.frames.length, frameCursor + 320);
     for (; frameCursor < batchEnd; frameCursor++) {
       const f = mp3.frames[frameCursor];
       const ts = Math.round((decodedSampleCursor * 1e6) / mp3.sampleRate);
@@ -856,6 +959,17 @@ async function openStreamingAudioSource(url, signal, status) {
   };
 }
 
+export async function selectH264EncoderConfig(baseConfig) {
+  const hwConfig = {...baseConfig, hardwareAcceleration: "prefer-hardware"};
+  try {
+    if ((await VideoEncoder.isConfigSupported(hwConfig)).supported) return hwConfig;
+  } catch { /* fall through to default config */ }
+  try {
+    if ((await VideoEncoder.isConfigSupported(baseConfig)).supported) return baseConfig;
+  } catch { /* unsupported */ }
+  return null;
+}
+
 export async function renderMP4(options) {
   const {video, audioUrl, signal, onProgress} = options;
   signal.throwIfAborted();
@@ -864,29 +978,16 @@ export async function renderMP4(options) {
   }
   const {width, height, bitrate, codec, latencyMode, fps, audioBitrate} = exportConfig(video, options.settings);
   const micros = frame => Math.round(frame * 1e6 / fps);
-  const config = {codec, width, height, framerate: fps, bitrate, latencyMode, avc: {format: "avc"}};
-  if (!(await VideoEncoder.isConfigSupported(config)).supported) {
+  const baseConfig = {codec, width, height, framerate: fps, bitrate, latencyMode, avc: {format: "avc"}};
+  const config = await selectH264EncoderConfig(baseConfig);
+  if (!config) {
     throw new Error(`H.264 at ${width} × ${height}, ${fps} fps is unavailable. Try a lower resolution or frame rate.`);
   }
-  const [audio, gpu] = await abortable(Promise.all([
-    openStreamingAudioSource(audioUrl, signal, options.onStatus),
-    requireExportGPU(needsStageEffects(video.stills.shots, options.enabled)),
-    document.fonts.ready,
-  ]), signal);
-  const channels = audio.numberOfChannels;
-  const aac = {codec: "mp4a.40.2", numberOfChannels: channels, sampleRate: SAMPLE_RATE, bitrate: channels === 1 ? 160000 : audioBitrate};
-  if (!(await AudioEncoder.isConfigSupported(aac)).supported) {
-    aac.bitrate = 160000;
-    if (!(await AudioEncoder.isConfigSupported(aac)).supported) {
-      audio.close();
-      throw new Error("AAC encoding unavailable.");
-    }
-  }
-  signal.throwIfAborted();
   const dialogueStyle = normalizeDialogueStyle(video.subtitle_style);
   let tracks = null, avatarMap;
   const puppets = new Map();
-  if (video.subtitles && dialogueStyle !== "classic") {
+  const loadDialogueAssets = async () => {
+    if (!video.subtitles || dialogueStyle === "classic") return;
     const roster = dialogueRoster(options.result.lines, options.speakers);
     avatarMap = roster.avatarMap;
     const uniqueIds = roster.ids;
@@ -906,42 +1007,65 @@ export async function renderMP4(options) {
       loaders.push(fetch(`/soundstage/api/avatar-tracks?name=${encodeURIComponent(options.projectName)}${qs}`, {signal})
         .then(r => r.ok ? r.json() : null).then(d => { tracks = d; }).catch(() => {}));
     }
-    if (loaders.length) await abortable(Promise.all(loaders), signal);
-  }
-
-  signal.throwIfAborted();
-  const dest = await openExportMuxTarget({fileStream: options.fileStream || null});
-  const mux = new Muxer({
-    target: dest.target,
-    fastStart: dest.fastStart,
-    firstTimestampBehavior: "offset",
-    video: {codec: "avc", width, height, frameRate: fps},
-    audio: {codec: "aac", numberOfChannels: channels, sampleRate: SAMPLE_RATE},
-  });
-  let failure;
-  const error = e => { failure ??= e; };
-  const output = add => (chunk, meta) => {
-    try { add.call(mux, chunk, meta); } catch (e) { error(e); }
+    if (loaders.length) await Promise.all(loaders);
   };
-  const picture = new VideoEncoder({output: output(mux.addVideoChunk), error});
-  const sound = new AudioEncoder({output: output(mux.addAudioChunk), error});
 
-  let renderer;
+  let audio = null;
+  let dest = null;
+  let gpu = null;
+  let picture = null;
+  let sound = null;
+  let renderer = null;
   let finalized = false;
   try {
+    // Run audio fetch/decode, WebGPU init, font readiness, avatar loading, and OPFS target opening concurrently.
+    const destPromise = openExportMuxTarget({fileStream: options.fileStream || null}).then(d => { dest = d; return d; });
+    const [openedAudio, openedGpu] = await abortable(Promise.all([
+      openStreamingAudioSource(audioUrl, signal, options.onStatus),
+      requireExportGPU(needsStageEffects(video.stills.shots, options.enabled)),
+      document.fonts.ready,
+      loadDialogueAssets(),
+      destPromise,
+    ]), signal);
+    audio = openedAudio;
+    gpu = openedGpu;
+    const channels = audio.numberOfChannels;
+    const aac = {codec: "mp4a.40.2", numberOfChannels: channels, sampleRate: SAMPLE_RATE, bitrate: channels === 1 ? 160000 : audioBitrate};
+    if (!(await AudioEncoder.isConfigSupported(aac)).supported) {
+      aac.bitrate = 160000;
+      if (!(await AudioEncoder.isConfigSupported(aac)).supported) {
+        throw new Error("AAC encoding unavailable.");
+      }
+    }
+    signal.throwIfAborted();
+    const mux = new Muxer({
+      target: dest.target,
+      fastStart: dest.fastStart,
+      firstTimestampBehavior: "offset",
+      video: {codec: "avc", width, height, frameRate: fps},
+      audio: {codec: "aac", numberOfChannels: channels, sampleRate: SAMPLE_RATE},
+    });
+    let failure;
+    const error = e => { failure ??= e; };
+    const output = add => (chunk, meta) => {
+      try { add.call(mux, chunk, meta); } catch (e) { error(e); }
+    };
+    picture = new VideoEncoder({output: output(mux.addVideoChunk), error});
+    sound = new AudioEncoder({output: output(mux.addAudioChunk), error});
+
     picture.configure(config);
     sound.configure(aac);
     renderer = createRenderer({...options, avatarMap, tracks, puppets, fps}, width, height, gpu);
     const count = Math.ceil(audio.length * fps / SAMPLE_RATE);
     let lastProgress = -1, offset = 0, audioEof = false, lastYield = performance.now();
-    // Both tracks advance on the mix's sample clock. Stream audio in bounded 1024-sample
-    // windows and flush encoded MP4 chunks straight to disk (OPFS / FileSystemWritableFileStream).
+    // Both tracks advance on the mix's sample clock. Stream audio in bounded packets
+    // and flush encoded MP4 chunks straight to disk (OPFS / FileSystemWritableFileStream).
     for (let i = 0; i < count; i++) {
       signal.throwIfAborted();
       if (failure) throw failure;
       const targetSample = Math.min(audio.length, Math.ceil((i + 1) * SAMPLE_RATE / fps));
       while (!audioEof && offset < targetSample) {
-        const packet = await audio.readPlanar(1024);
+        const packet = await audio.readPlanar(AUDIO_PACKET_FRAMES);
         if (!packet || !packet.frames) {
           audioEof = true;
           break;
@@ -959,9 +1083,15 @@ export async function renderMP4(options) {
       }
       const frame = await renderer.render(i / fps, {timestamp: micros(i), duration: micros(i + 1) - micros(i)});
       try { picture.encode(frame, {keyFrame: i % (fps * 2) === 0}); } finally { frame.close(); }
-      if (picture.encodeQueueSize >= 8) await waitForCapacity(picture, signal);
-      if (sound.encodeQueueSize >= 32) await waitForCapacity(sound, signal);
-      if (performance.now() - lastYield > 50) {
+      if (picture.encodeQueueSize >= 8) {
+        await waitForCapacity(picture, signal);
+        lastYield = performance.now();
+      }
+      if (sound.encodeQueueSize >= 32) {
+        await waitForCapacity(sound, signal);
+        lastYield = performance.now();
+      }
+      if (performance.now() - lastYield > 80) {
         await new Promise(resolve => setTimeout(resolve, 0));
         lastYield = performance.now();
       }
@@ -971,7 +1101,7 @@ export async function renderMP4(options) {
     }
     // Drain any trailing decoded audio samples beyond the final video frame boundary.
     while (!audioEof) {
-      const packet = await audio.readPlanar(1024);
+      const packet = await audio.readPlanar(AUDIO_PACKET_FRAMES);
       if (!packet || !packet.frames) break;
       const data = new AudioData({
         format: "f32-planar",
@@ -992,10 +1122,10 @@ export async function renderMP4(options) {
     finalized = true;
     return await dest.finalize();
   } finally {
-    audio.close();
-    if (!finalized) await dest.abort();
-    if (picture.state !== "closed") picture.close();
-    if (sound.state !== "closed") sound.close();
+    audio?.close();
+    if (!finalized && dest) await dest.abort();
+    if (picture && picture.state !== "closed") picture.close();
+    if (sound && sound.state !== "closed") sound.close();
     renderer?.close();
   }
 }

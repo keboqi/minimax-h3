@@ -943,16 +943,18 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     showBackend?.(null);
     return;
   }
-  const width = scene?.exportSize?.width ?? Math.max(1, Math.round(canvas.clientWidth));
-  const height = scene?.exportSize?.height ?? Math.max(1, Math.round(canvas.clientHeight));
+  const width = scene?.exportSize?.width ?? scene?.stageSize?.width ?? Math.max(1, Math.round(canvas.clientWidth));
+  const height = scene?.exportSize?.height ?? scene?.stageSize?.height ?? Math.max(1, Math.round(canvas.clientHeight));
+  const exportMode = Boolean(scene?.exportSize || scene?.stageSize);
   if (layered || scene?.exportSize) {
     paintedOverlays.add(canvas);
-    if (!scene.exportSize) {
+    if (!exportMode) {
       lastPaintArgs = [canvas, effects, seconds, showBackend, scene];
       if (gpuStatus() !== "unavailable") probeWebGPU(repaintLast, { layers: true });
     }
     const layerScene = {
       ...scene,
+      exportMode,
       fading,
       cueElapsed: cueT,
       depthImage,
@@ -975,9 +977,11 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   }
 
   paintedOverlays.add(canvas);
-  lastPaintArgs = [canvas, effects, seconds, showBackend, scene];
-  if (gpuStatus() !== "unavailable") {
-    probeWebGPU(repaintLast, { layers: Boolean(scene?.stillBack) });
+  if (!exportMode) {
+    lastPaintArgs = [canvas, effects, seconds, showBackend, scene];
+    if (gpuStatus() !== "unavailable") {
+      probeWebGPU(repaintLast, { layers: Boolean(scene?.stillBack) });
+    }
   }
   const atmoId = ATMO_IDS[atmospheres[0]] || 0;
   const lightId = LIGHT_IDS[lights[0]] || 0;
@@ -985,6 +989,7 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   const backLightId = LIGHT_IDS[backLights[0]] || 0;
   const gpuScene = scene ? {
     ...scene,
+    exportMode,
     fading,
     cueElapsed: cueT,
     backAtmoId,

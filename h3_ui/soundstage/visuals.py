@@ -69,7 +69,7 @@ from h3_app.soundstage.visuals import (
 )
 from h3_app.errors import H3Error
 from h3_app.provenance import read_snapshot, write_snapshot
-from h3_ui.soundstage.effects_export import EffectScene, capture_frames
+from h3_ui.soundstage.effects_export import EffectScene, capture_frames, render_stage_video
 from h3_ui.soundstage.result_view import timeline_data
 from h3_ui.soundstage.stage_video import ILLUSTRATED_FAMILY
 from h3_ui.soundstage.visual_styles import (CUSTOM_STYLE, DEFAULT_STYLE, PRESETS, SETTING_DETAIL, SLIDE_STYLES,
@@ -568,6 +568,14 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
             else:
                 scene_images.append(None)
 
+        def encoded_stage_video(workspace):
+            return render_stage_video(
+                workspace, scene.shots, scene.sounds, scene_images, size,
+                total_frames, progress, stopped=stopped,
+                stills_folder=folder, output_dir=Path(root),
+                dialogue=scene.dialogue,
+            )
+
         def frame_batches(workspace):
             return capture_frames(
                 workspace, scene.shots, scene.sounds, scene_images, size,
@@ -577,6 +585,7 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
                 stream_bytes=True,
             )
 
+        options["encoded_video"] = encoded_stage_video
         options["frame_batches"] = frame_batches
     token = EXPORT_STOPPED.set(stopped)
     try:

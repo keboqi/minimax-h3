@@ -3589,6 +3589,24 @@ fn fsMain(in: VSOut) -> vec4f {
   let backLight = u.effectIds.w;
 
   let frontDp = frontDepthParams();
+  if (OVERLAY_ONLY) {
+    let frontOrbit = u.camera3dParams.xy;
+    let emptyPx = emptyParallax(frontDp);
+    let frontLayer = renderLayer(
+      uv, res, t, cueT, lightCueT, atmo, light, u.cam, camAngle,
+      shotSeed, false, backDepthTex, backBgTex, backNormalAoTex, u.texSizes.xy, frontDp, u.layerAnchor, 0.0, 0.0, false, false, emptyPx, frontOrbit, camBlur
+    );
+    let frontOut = flattenLayerOverlay(frontLayer);
+    if (fadeMix < 1.0) {
+      let backDp = backDepthParams();
+      let backLayer = renderLayer(
+        uv, res, backT, backCueT, backLightCueT, backAtmo, backLight, u.backCam, backCamAngle,
+        backShotSeed, false, backDepthTex, backBgTex, backNormalAoTex, u.texSizes.xy, backDp, vec4f(0.0), 0.0, 0.0, false, false, emptyParallax(backDp), u.camera3dParams.zw, backCamBlur
+      );
+      return mix(flattenLayerOverlay(backLayer), frontOut, fadeMix);
+    }
+    return frontOut;
+  }
   let hasBaseTex = texMode >= 0.5;
   let isDissolveTex = texMode >= 1.5;
   let frontHasSceneSeg = hasBaseTex && u.pointerExtra.w > 0.5;

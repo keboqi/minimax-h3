@@ -86,23 +86,27 @@ export function createDialogueExportRenderer({video, tracks, puppets, width, hei
       if (!cur.length && pw > maxW && piece.text.length > 1) {
         // Only break inside a single token if it alone exceeds the entire line width.
         let chunk = "";
+        let chunkW = 0;
         for (const ch of piece.text) {
           const next = chunk + ch;
-          if (ctx.measureText(next).width > maxW && chunk) {
-            cur.push({text: chunk, start: piece.start, end: piece.end, isSpace: false});
+          const nextW = ctx.measureText(next).width;
+          if (nextW > maxW && chunk) {
+            cur.push({text: chunk, start: piece.start, end: piece.end, isSpace: false, width: chunkW});
             pushRow();
             if (rows.length >= 3) break;
             chunk = ch;
+            chunkW = ctx.measureText(ch).width;
           } else {
             chunk = next;
+            chunkW = nextW;
           }
         }
         if (chunk && rows.length < 3) {
-          cur.push({text: chunk, start: piece.start, end: piece.end, isSpace: false});
-          curW = ctx.measureText(chunk).width;
+          cur.push({text: chunk, start: piece.start, end: piece.end, isSpace: false, width: chunkW});
+          curW = chunkW;
         }
       } else {
-        cur.push(piece);
+        cur.push({...piece, width: pw});
         curW += pw;
       }
     }
@@ -180,7 +184,7 @@ export function createDialogueExportRenderer({video, tracks, puppets, width, hei
     }
   }
 
-  return function draw(ctx, time, {cast, activeLines, primaryLine}) {
+  const draw = function draw(ctx, time, {cast, activeLines, primaryLine}) {
     const linesToShow = activeLines.length ? activeLines : (primaryLine ? [primaryLine] : []);
     if (!cast.length && !linesToShow.length) return false;
 
@@ -267,7 +271,7 @@ export function createDialogueExportRenderer({video, tracks, puppets, width, hei
         for (const row of wrapTimedLines(ctx, line, bodyW)) {
           let x = bodyX;
           for (const piece of row) {
-            const pw = ctx.measureText(piece.text).width;
+            const pw = piece.width ?? ctx.measureText(piece.text).width;
             const spoken = Number.isFinite(piece.start) && piece.start <= time;
             const current = spoken && Number.isFinite(piece.end) && time < piece.end + 0.08;
             if (current && !piece.isSpace) {
@@ -291,4 +295,15 @@ export function createDialogueExportRenderer({video, tracks, puppets, width, hei
     }
     return true;
   };
+  // Dirty vertical band for GPU caption uploads when only the bottom dialogue box renders.
+  draw.bandFor = (scene) => {
+    if (style === "cinema" || scene?.cast?.length) return null;
+    const bh = style === "vn"
+      ? height * Math.max(0.16, Math.min(0.34, 0.24 * boxScale))
+      : height * Math.max(0.18, Math.min(0.36, 0.25 * boxScale));
+    const margin = style === "vn" ? height * 0.03 : height * 0.04;
+    const top = Math.max(0, Math.floor(height - bh - margin - 8));
+    return {y: top, h: height - top};
+  };
+  return draw;
 }

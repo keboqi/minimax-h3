@@ -774,3 +774,65 @@ class IllustratedMixTests(unittest.TestCase):
             _, _, mai_opts = character_match_request("mai_image", out["s1"], {"mara": out["s2"]},
                                                      Shot(0, FPS, False, "A"), {"mai_image__match_first_aspect": False})
             self.assertTrue(mai_opts["mai_image__match_first_aspect"])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_parallel_stills_with_dissolves_and_subtitles_and_encoded_video_fast_path(self):
+        from h3_app.burned_subtitles import Line, ass_subtitles
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            images = []
+            for color in ("navy", "darkgreen", "maroon"):
+                image = folder / f"{color}.png"
+                Image.new("RGB", (160, 90), color).save(image)
+                images.append(image)
+            audio = folder / "mix.wav"
+            with wave.open(str(audio), "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", ""))
+                wav.writeframes(bytes(32000 * 3))
+            shots = [Shot(0, FPS, False, ""), Shot(FPS, FPS, True, "", transition="dissolve"),
+                     Shot(2 * FPS, FPS, True, "", transition="dissolve")]
+            script = ass_subtitles([Line("Mia", "Across the harbor", 1.2, 2.8, None)], width=320, height=180, size=100)
+            video = render_video(audio, shots, images, folder / "stills", subtitles=script, size=(320, 180))
+            info = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(video)]))["streams"]
+            self.assertEqual(int(info[0]["nb_frames"]), 3 * FPS)
+            self.assertAlmostEqual(float(info[0]["duration"]), 3.0, delta=0.05)
+
+            # encoded_video fast path muxes pre-encoded video without invoking frame_batches;
+            # returning None falls back cleanly to frame_batches.
+            fallback_called = False
+
+            def fast_ok(workspace):
+                out_v = workspace / "pre.mp4"
+                subprocess.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-f", "lavfi",
+                                "-i", f"color=c=blue:s=160x90:r={FPS}:d=1", "-c:v", "libx264",
+                                "-pix_fmt", "yuv420p", str(out_v)], check=True)
+                return out_v
+
+            def should_not_run(_ws):
+                nonlocal fallback_called
+                fallback_called = True
+                yield b"", 0
+
+            short_audio = folder / "short.wav"
+            with wave.open(str(short_audio), "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", ""))
+                wav.writeframes(bytes(32000))
+            muxed = render_video(short_audio, [], [], folder / "fast", size=(160, 90),
+                                 encoded_video=fast_ok, frame_batches=should_not_run)
+            self.assertFalse(fallback_called)
+            mux_info = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(muxed)]))["streams"]
+            self.assertEqual(int(mux_info[0]["nb_frames"]), FPS)
+
+            def fallback_batches(workspace):
+                nonlocal fallback_called
+                fallback_called = True
+                jpeg = workspace / "f.jpg"
+                Image.new("RGB", (160, 90), "red").save(jpeg)
+                yield jpeg.read_bytes() * FPS, FPS
+
+            muxed_fb = render_video(short_audio, [], [], folder / "fb", size=(160, 90),
+                                    encoded_video=lambda _ws: None, frame_batches=fallback_batches)
+            self.assertTrue(fallback_called)
+            fb_info = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(muxed_fb)]))["streams"]
+            self.assertEqual(int(fb_info[0]["nb_frames"]), FPS)

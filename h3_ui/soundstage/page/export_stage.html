@@ -19,26 +19,105 @@
 <script src="/avatar.js"></script>
 <script type="module">
   import {compositeStage, paintStage, showStageStills, stageFrame, stageLayers, stageTimeline} from "./stage.js";
-  import {prepareStageEffects, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
-  import {shotNeedsDynamicCompositor, syncStageHyperframe} from "./hyperframe_host.js";
+  import {needsStageEffects, prepareStageEffects, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
+  import {requireExportGPU} from "./effects_webgpu.js";
+  import {createCaptionPass, createStillPass} from "./export_gpu.js";
+  import {createDynamicCompositor, selectH264EncoderConfig} from "./browser_export.js";
+  import {Muxer, StreamTarget} from "./mp4-muxer.js";
+  import {shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
   import {dialogueRoster, computeStageCast, normalizeDialogueStyle} from "./dialogue_stage.js";
   import {createDialogueExportRenderer} from "./dialogue_export.js";
 
-  const layers = stageLayers();
+  const width = innerWidth;
+  const height = innerHeight;
+  const layers = {...stageLayers(), stageSize: {width, height}};
   const output = document.createElement("canvas");
-  output.width = innerWidth;
-  output.height = innerHeight;
-  const ctx = output.getContext("2d", {alpha: false});
+  output.width = width;
+  output.height = height;
+  const ctx = output.getContext("2d", {alpha: false, willReadFrequently: true});
   const overlay = document.getElementById("dialogue-overlay");
-  overlay.width = innerWidth;
-  overlay.height = innerHeight;
+  overlay.width = width;
+  overlay.height = height;
   const overlayCtx = overlay.getContext("2d");
-  document.querySelector(".stills").append(...Object.values(layers));
-  let timeline, lastShot, lastBackground, dialogueState = null;
+  document.querySelector(".stills").append(layers.back, layers.front, layers.overlay, layers.hyperframe, layers.videoWrap);
 
-  window.prepareStage = async ({shots, sounds, dialogue}) => {
-    timeline = stageTimeline(shots, sounds);
-    await prepareStageEffects(shots);
+  let timeline = null;
+  let lastShot = null;
+  let lastBackground = null;
+  let dialogueState = null;
+  let prefetchMap = new Map();
+  let lastRenderedState = null;
+
+  function prefetchUpcoming(index) {
+    if (!timeline) return;
+    for (let offset = 1; offset <= 2; offset++) {
+      const next = timeline[index + offset];
+      if (!next) break;
+      const key = next.index ?? (index + offset);
+      if (prefetchMap.has(key)) continue;
+      let img = null;
+      if (next.url) {
+        img = new Image();
+        img.src = next.url;
+        img.decode().catch(() => {});
+      }
+      preloadEffectMasks([next]).catch(() => {});
+      if (next.regions?.length) preloadRegionMasks(next.regions).catch(() => {});
+      if (next.depth_url) preloadEffectDepths([next]).catch(() => {});
+      if (next.normal_url) preloadEffectNormals([next]).catch(() => {});
+      prefetchMap.set(key, img);
+      while (prefetchMap.size > 4) prefetchMap.delete(prefetchMap.keys().next().value);
+    }
+  }
+
+  function shotIsStaticStage(shot) {
+    if (!shot) return false;
+    if (shot.effects?.length || shot.effect_layers?.length) return false;
+    if (shot.depth_url && (shot.depth_meta?.focus_z || (shot.focus_cues?.length ?? 0) > 1)) return false;
+    return true;
+  }
+
+  function computeDialogueChangeState(time) {
+    if (!dialogueState) {
+      return {castInfo: null, animated: false, dialogueKey: null, nextWordChange: Infinity};
+    }
+    const castInfo = computeStageCast(
+      dialogueState.lines,
+      dialogueState.avatarMap,
+      time,
+      dialogueState.style,
+      {portrait: dialogueState.portrait},
+    );
+    const animated = castInfo.cast.some(entry => dialogueState.puppets.has(entry.avatarId));
+    const dialogueKey = !castInfo.cast.length && castInfo.activeLines.length <= 1
+      ? castInfo.primaryLine?.line ?? null
+      : castInfo;
+    let nextWordChange = Infinity;
+    const wordLines = castInfo.activeLines?.length
+      ? castInfo.activeLines.map(e => e.line)
+      : (castInfo.primaryLine ? [castInfo.primaryLine.line] : []);
+    for (const wl of wordLines) {
+      for (const word of wl?.words?.items || []) {
+        if (word.start > time) nextWordChange = Math.min(nextWordChange, word.start);
+        if (word.end + 0.08 > time) nextWordChange = Math.min(nextWordChange, word.end + 0.08);
+      }
+    }
+    return {castInfo, animated, dialogueKey, nextWordChange};
+  }
+
+  function iframeHasVisibleVideo(iframe) {
+    try {
+      const doc = iframe?.contentDocument;
+      const stage = doc?.getElementById("stage") || doc?.querySelector("[data-composition-id]");
+      const wrap = stage?.querySelector(".hf-video-wrap");
+      const v = wrap?.querySelector("video.hf-video");
+      return Boolean(stage?.dataset.hasVideo === "true" && wrap && wrap.style.display !== "none" && v && v.getAttribute("src"));
+    } catch {
+      return false;
+    }
+  }
+
+  async function initDialogue(dialogue) {
     dialogueState = null;
     overlay.style.display = "none";
     overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
@@ -49,42 +128,65 @@
       const roster = dialogueRoster(lines, speakers);
       const puppets = new Map();
       const Avatar = globalThis.H3PodcastAvatar;
+      const loaders = [];
       if (Avatar?.loadPuppet && roster.ids.size) {
-        const useSmall = output.width < 1920;
-        await Promise.all(Array.from(roster.ids).map(async (id) => {
-          try {
-            const puppet = await Avatar.loadPuppet(id, "/api", useSmall);
-            if (puppet) puppets.set(id, puppet);
-          } catch {}
-        }));
+        const useSmall = width < 1920;
+        for (const id of roster.ids) {
+          loaders.push((async () => {
+            try {
+              const puppet = await Avatar.loadPuppet(id, "/api", useSmall);
+              if (puppet) {
+                await puppet.ensureExpressions?.();
+                puppets.set(id, puppet);
+              }
+            } catch {}
+          })());
+        }
       }
       let tracks = dialogue.avatar_tracks || null;
       if (!tracks && roster.ids.size) {
-        try {
-          const res = await fetch("/api/avatar-tracks");
-          if (res.ok) tracks = await res.json();
-        } catch {}
+        loaders.push((async () => {
+          try {
+            const res = await fetch("/api/avatar-tracks");
+            if (res.ok) tracks = await res.json();
+          } catch {}
+        })());
       }
+      if (loaders.length) await Promise.all(loaders);
       const drawDialogue = createDialogueExportRenderer({
         video: dialogue,
         tracks,
         puppets,
-        width: output.width,
-        height: output.height,
+        width,
+        height,
         fps: Number(dialogue.fps) || 24,
       });
       dialogueState = {
         style,
         lines,
         avatarMap: roster.avatarMap,
-        portrait: output.height > output.width,
+        puppets,
+        portrait: height > width,
         drawDialogue,
       };
     }
+  }
+
+  window.prepareStage = async ({shots, sounds, dialogue}) => {
+    timeline = stageTimeline(shots, sounds);
+    lastShot = null;
+    lastBackground = null;
+    lastRenderedState = null;
+    prefetchMap = new Map();
+    prefetchUpcoming(-1);
+    await Promise.all([
+      prepareStageEffects(shots),
+      initDialogue(dialogue),
+      document.fonts?.ready?.catch?.(() => {}),
+    ]);
   };
 
-  window.paintFrame = async (time) => {
-    const frame = stageFrame(timeline, time);
+  async function ensureShotAssets(frame) {
     const changed = showStageStills(layers, frame);
     const assets = changed.map(image => image.decode().catch(() => {}));
     if (frame.shot !== lastShot || frame.background !== lastBackground) {
@@ -94,29 +196,360 @@
       assets.push(preloadEffectNormals([frame.shot, frame.background]));
       lastShot = frame.shot;
       lastBackground = frame.background;
+      prefetchUpcoming(frame.index);
     }
-    await Promise.all(assets);
-    const castInfo = dialogueState
-      ? computeStageCast(dialogueState.lines, dialogueState.avatarMap, time, dialogueState.style, {portrait: dialogueState.portrait})
-      : null;
-    if (shotNeedsDynamicCompositor(frame.shot) || (frame.fading && shotNeedsDynamicCompositor(frame.background))) {
-      paintStage(layers, frame, true);
-      await syncStageHyperframe(layers, frame, {playing: false, exact: true});
-      if (dialogueState && castInfo) {
+    if (assets.length) await Promise.all(assets);
+  }
+
+  function frameIsReusable(frame, dlg, isDynamic) {
+    if (!lastRenderedState) return false;
+    if (lastRenderedState.shot !== frame.shot || lastRenderedState.fading || frame.fading) return false;
+    if (lastRenderedState.isDynamic !== isDynamic) return false;
+    if (dlg.animated) return false;
+    if (dlg.dialogueKey !== lastRenderedState.dialogueKey) return false;
+    if (frame.time >= lastRenderedState.nextWordChange) return false;
+    return true;
+  }
+
+  async function renderSingleCanvasFrame(time) {
+    const frame = stageFrame(timeline, time);
+    await ensureShotAssets(frame);
+    const dlg = computeDialogueChangeState(time);
+    const isDynamic = shotNeedsDynamicCompositor(frame.shot) || (frame.fading && shotNeedsDynamicCompositor(frame.background));
+    if (isDynamic) {
+      const staticUnderlay = frame.shot.mode === "motion" || shotIsStaticStage(frame.shot);
+      const canReuseCheck = staticUnderlay && frameIsReusable(frame, dlg, true) && !videoSlotReady(frame.shot);
+      await syncStageHyperframe(layers, frame, {playing: false, exact: true, settle: false});
+      if (canReuseCheck && layers.hyperframe.__hfLastSeekMutated === false && !iframeHasVisibleVideo(layers.hyperframe)) {
+        return "REUSE";
+      }
+      paintStage(layers, frame, true, undefined, {skipHyperframeSync: true});
+      if (dialogueState && dlg.castInfo) {
         overlay.style.display = "block";
         overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
-        dialogueState.drawDialogue(overlayCtx, time, castInfo);
+        dialogueState.drawDialogue(overlayCtx, time, dlg.castInfo);
       } else {
         overlay.style.display = "none";
       }
-      // Signal Playwright to capture the native Chromium compositor frame (WebGPU + HyperFrame DOM + <video> + Dialogue/Avatars).
-      return null;
+      // Wait a single compositor frame so DOM/SVG/video pixels settle before Playwright screenshot.
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      lastRenderedState = {
+        shot: frame.shot,
+        fading: frame.fading,
+        isDynamic: true,
+        dialogueKey: dlg.dialogueKey,
+        nextWordChange: dlg.nextWordChange,
+      };
+      return "SCREENSHOT";
+    }
+    const baseStatic = !frame.fading && shotIsStaticStage(frame.shot);
+    if (baseStatic && frameIsReusable(frame, dlg, false)) {
+      return "REUSE";
     }
     overlay.style.display = "none";
     compositeStage(ctx, layers, frame, true);
-    if (dialogueState && castInfo) {
-      dialogueState.drawDialogue(ctx, time, castInfo);
+    if (dialogueState && dlg.castInfo) {
+      dialogueState.drawDialogue(ctx, time, dlg.castInfo);
     }
+    lastRenderedState = {
+      shot: frame.shot,
+      fading: frame.fading,
+      isDynamic: false,
+      dialogueKey: dlg.dialogueKey,
+      nextWordChange: dlg.nextWordChange,
+    };
+    return "CANVAS";
+  }
+
+  window.paintFrame = async (time) => {
+    const kind = await renderSingleCanvasFrame(time);
+    if (kind === "REUSE") return "REUSE";
+    if (kind === "SCREENSHOT") return null;
     return output.toDataURL("image/jpeg", 0.95).split(",")[1];
+  };
+
+  function canvasToJpegBytes() {
+    return new Promise((resolve, reject) => {
+      output.toBlob(async (blob) => {
+        if (!blob) { reject(new Error("Canvas JPEG encoding failed.")); return; }
+        resolve(new Uint8Array(await blob.arrayBuffer()));
+      }, "image/jpeg", 0.95);
+    });
+  }
+
+  // Render a contiguous batch of frames and push binary frames over loopback HTTP (zero Base64/CDP overhead).
+  // Pipelines uploads so the next frame renders while the previous frame's POST completes in order.
+  // Stops early if a dynamic frame requires native Chromium screenshot capture.
+  window.renderFrameBatch = async ({startFrame, endFrame, fps, format, uploadUrl}) => {
+    const useRgba = format === "rgba";
+    let uploadChain = Promise.resolve();
+    let uploadError = null;
+    const queueUpload = (url, body = null) => {
+      uploadChain = uploadChain.then(async () => {
+        if (uploadError) return;
+        const init = body
+          ? {method: "POST", headers: {"Content-Type": "application/octet-stream"}, body}
+          : {method: "POST"};
+        const res = await fetch(url, init);
+        if (!res.ok) {
+          uploadError = new Error(res.status === 499 ? "CANCELLED" : `Frame upload failed (${res.status})`);
+        }
+      });
+    };
+    for (let f = startFrame; f < endFrame; f++) {
+      if (uploadError) throw uploadError;
+      const kind = await renderSingleCanvasFrame(f / fps);
+      if (kind === "SCREENSHOT") {
+        await uploadChain;
+        if (uploadError) throw uploadError;
+        return {stoppedAt: f, needScreenshot: true};
+      }
+      if (kind === "REUSE") {
+        queueUpload(`${uploadUrl}&reuse=1&frame=${f}`);
+        continue;
+      }
+      const payload = useRgba
+        ? ctx.getImageData(0, 0, width, height).data
+        : await canvasToJpegBytes();
+      queueUpload(`${uploadUrl}&frame=${f}`, payload);
+    }
+    await uploadChain;
+    if (uploadError) throw uploadError;
+    return {stoppedAt: endFrame, needScreenshot: false};
+  };
+
+  function h264ConfigForSize(w, h, fps) {
+    const short = Math.min(w, h);
+    const pixels = w * h;
+    const bitrate = short >= 2160 ? 60e6
+      : short >= 1440 ? 32e6
+      : short >= 1080 ? 18e6
+      : short >= 720 ? 8e6
+      : Math.max(1500000, Math.round(pixels * 8.5));
+    const level = short >= 2160 && fps >= 60 ? "34"
+      : short >= 2160 || (short >= 1440 && fps >= 60) ? "33"
+      : short >= 1440 || bitrate > 50e6 ? "32"
+      : short >= 1080 && fps >= 60 ? "2a" : bitrate > 20e6 ? "29" : "28";
+    return {
+      codec: "avc1.4200" + level,
+      width: w,
+      height: h,
+      framerate: fps,
+      bitrate,
+      latencyMode: "quality",
+      avc: {format: "avc"},
+    };
+  }
+
+  function waitEncoderCapacity(encoder) {
+    return new Promise((resolve, reject) => {
+      const done = () => {
+        clearTimeout(timer);
+        encoder.removeEventListener("dequeue", done);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        encoder.removeEventListener("dequeue", done);
+        reject(new Error("WebCodecs VideoEncoder stalled"));
+      }, 15000);
+      encoder.addEventListener("dequeue", done, {once: true});
+    });
+  }
+
+  // Direct WebGPU + WebCodecs H.264 MP4 fast path for Save to Media (zero readback, zero JPEG, zero FFmpeg re-encode).
+  window.renderWebCodecsMP4 = async ({shots, sounds, dialogue, totalFrames, fps, uploadUrl, progressUrl}) => {
+    if (typeof globalThis.VideoEncoder !== "function" || typeof globalThis.VideoFrame !== "function") {
+      return {supported: false, reason: "no-webcodecs"};
+    }
+    if ((width & 1) || (height & 1) || width < 64 || height < 64) {
+      return {supported: false, reason: "unsupported-size"};
+    }
+    const baseCfg = h264ConfigForSize(width, height, fps);
+    const encCfg = await selectH264EncoderConfig(baseCfg);
+    if (!encCfg) {
+      return {supported: false, reason: "no-h264"};
+    }
+    let gpu;
+    try {
+      gpu = await requireExportGPU(needsStageEffects(shots, true));
+    } catch {
+      return {supported: false, reason: "no-webgpu"};
+    }
+
+    timeline = stageTimeline(shots, sounds);
+    lastShot = null;
+    lastBackground = null;
+    prefetchMap = new Map();
+    prefetchUpcoming(-1);
+    const exportLayers = {...layers, exportSize: {width, height}};
+
+    const [stills] = await Promise.all([
+      createStillPass(gpu, width, height),
+      initDialogue(dialogue),
+      document.fonts?.ready?.catch?.(() => {}),
+    ]);
+
+    let captions = null;
+    let dynamicPass = null;
+    let dynamicComp = null;
+    let cachedFrame = null;
+    let uploadError = null;
+    let pendingBytes = 0;
+    let uploadChain = Promise.resolve();
+
+    const enqueueChunk = (data, position) => {
+      const copy = data.slice();
+      pendingBytes += copy.byteLength;
+      uploadChain = uploadChain.then(async () => {
+        try {
+          if (uploadError) return;
+          const res = await fetch(`${uploadUrl}&pos=${position}`, {
+            method: "POST",
+            headers: {"Content-Type": "application/octet-stream"},
+            body: copy,
+          });
+          if (!res.ok) {
+            uploadError = new Error(res.status === 499 ? "CANCELLED" : `MP4 upload failed (${res.status})`);
+          }
+        } catch (err) {
+          uploadError ??= err;
+        } finally {
+          pendingBytes -= copy.byteLength;
+        }
+      });
+    };
+
+    const mux = new Muxer({
+      target: new StreamTarget({
+        chunked: true,
+        chunkSize: 1024 * 1024,
+        onData: (data, position) => enqueueChunk(data, position),
+      }),
+      fastStart: "fragmented",
+      firstTimestampBehavior: "offset",
+      video: {codec: "avc", width, height, frameRate: fps},
+    });
+
+    let encodeError = null;
+    const picture = new VideoEncoder({
+      output(chunk, meta) {
+        try { mux.addVideoChunk(chunk, meta); } catch (e) { encodeError ??= e; }
+      },
+      error(e) { encodeError ??= e; },
+    });
+
+    const micros = (frame) => Math.round(frame * 1e6 / fps);
+    let previous = null;
+    let lastDialogueKey = Symbol("init");
+    let nextWordChange = Infinity;
+    let lastProgressReport = 0;
+
+    try {
+      picture.configure(encCfg);
+      for (let i = 0; i < totalFrames; i++) {
+        if (encodeError) throw encodeError;
+        if (uploadError) throw uploadError;
+        if (progressUrl && (i === 0 || i - lastProgressReport >= 24)) {
+          lastProgressReport = i;
+          const pRes = await fetch(`${progressUrl}&frame=${i}`, {method: "POST"});
+          if (!pRes.ok) throw new Error(pRes.status === 499 ? "CANCELLED" : `Progress failed (${pRes.status})`);
+        }
+        gpu.check();
+        const time = i / fps;
+        const timing = {timestamp: micros(i), duration: micros(i + 1) - micros(i)};
+        const frame = stageFrame(timeline, time);
+        const {shot, background, fading, index} = frame;
+        const dynamic = shotNeedsDynamicCompositor(shot);
+        const dlg = computeDialogueChangeState(time);
+        const baseStatic = !dlg.animated && !fading && shotIsStaticStage(shot);
+        const cacheable = !dynamic && baseStatic;
+        const held = cacheable && previous?.shot === shot && !previous.fading;
+        const dlgChanged = dialogueState
+          ? (dlg.animated || dlg.dialogueKey !== lastDialogueKey || time >= nextWordChange)
+          : false;
+        lastDialogueKey = dlg.dialogueKey;
+
+        if (held && !dlgChanged && cachedFrame) {
+          const clone = new VideoFrame(cachedFrame, timing);
+          try { picture.encode(clone, {keyFrame: i % (fps * 2) === 0}); } finally { clone.close(); }
+          if (picture.encodeQueueSize >= 8) await waitEncoderCapacity(picture);
+          if (pendingBytes > 4 * 1024 * 1024) await uploadChain;
+          continue;
+        }
+
+        const shotSwitched = previous?.shot !== shot || previous?.background !== background;
+        if (shotSwitched) {
+          await ensureShotAssets(frame);
+        }
+        const showDialogue = Boolean(dialogueState && dlg.castInfo && (dlg.castInfo.cast.length || dlg.castInfo.primaryLine));
+        if (showDialogue && !captions) captions = await createCaptionPass(gpu, width, height);
+        if (dynamic && !dynamicPass) {
+          dynamicPass = await createCaptionPass(gpu, width, height);
+          dynamicComp = createDynamicCompositor(width, height);
+        }
+
+        let dyn = null;
+        if (dynamic) {
+          await syncStageHyperframe(exportLayers, frame, {playing: false, exact: true, settle: false});
+          dyn = await dynamicComp.render(exportLayers, shot);
+          if (!dyn.changed && !dyn.hasVideo && !dlgChanged && !shotSwitched && !previous?.fading && cachedFrame
+              && (shot.mode === "motion" || baseStatic)) {
+            previous = frame;
+            const clone = new VideoFrame(cachedFrame, timing);
+            try { picture.encode(clone, {keyFrame: i % (fps * 2) === 0}); } finally { clone.close(); }
+            if (picture.encodeQueueSize >= 8) await waitEncoderCapacity(picture);
+            if (pendingBytes > 4 * 1024 * 1024) await uploadChain;
+            continue;
+          }
+        }
+
+        cachedFrame?.close();
+        cachedFrame = null;
+        if (dlgChanged) nextWordChange = dlg.nextWordChange;
+        previous = frame;
+
+        let backend;
+        paintStage(exportLayers, frame, true, value => { backend = value; }, {skipHyperframeSync: true});
+        let surface;
+        if (shot.mode === "motion" || backend === null) {
+          surface = stills.draw(shot.mode === "motion" ? {back: null, front: null} : exportLayers, shot.mode === "motion" ? false : fading);
+        } else if (backend === "WebGPU") {
+          surface = document.querySelector(".still-effects-gpu");
+        }
+        if (!surface || surface.width !== width || surface.height !== height) {
+          throw new Error("WebGPU export surface unavailable.");
+        }
+        if (dyn?.canvas) {
+          dynamicPass.composite(surface, dyn.canvas, dyn.changed);
+        }
+        if (showDialogue) {
+          captions.draw(
+            surface,
+            dlgChanged ? (c => dialogueState.drawDialogue(c, time, dlg.castInfo)) : null,
+            dialogueState.drawDialogue.bandFor?.(dlg.castInfo) ?? null,
+          );
+        }
+        const vf = new VideoFrame(surface, timing);
+        const canRetainDynamic = dynamic && !dyn?.hasVideo && !dlg.animated && (shot.mode === "motion" || baseStatic);
+        if (cacheable || canRetainDynamic) cachedFrame = vf.clone();
+        try { picture.encode(vf, {keyFrame: i % (fps * 2) === 0}); } finally { vf.close(); }
+        if (picture.encodeQueueSize >= 8) await waitEncoderCapacity(picture);
+        if (pendingBytes > 4 * 1024 * 1024) await uploadChain;
+      }
+
+      await picture.flush();
+      if (encodeError) throw encodeError;
+      gpu.check();
+      mux.finalize();
+      await uploadChain;
+      if (uploadError) throw uploadError;
+      return {supported: true, frames: totalFrames};
+    } finally {
+      cachedFrame?.close();
+      captions?.close();
+      dynamicPass?.close();
+      stills?.close();
+      if (picture.state !== "closed") picture.close();
+    }
   };
 </script>

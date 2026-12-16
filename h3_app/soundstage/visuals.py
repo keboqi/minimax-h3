@@ -1,17 +1,19 @@
 """Plan illustrated shots on the finished mix, manage stills/plans on disk, and render video."""
 
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 import hashlib
 from itertools import count
 import json
+import os
 from pathlib import Path
+from queue import Empty, Full, Queue
 from shutil import copyfile, copytree
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Lock
+from threading import Event, Lock, Thread
 import time
 from typing import Callable
 from uuid import uuid4
@@ -108,6 +110,19 @@ def orientation_of(value):
     return value if value in ORIENTATIONS else "landscape"
 
 
+def _video_encoder_args(width: int, height: int, *, prefer_hw: bool = True) -> tuple[list[str], bool]:
+    """Select the fastest available H.264 encoder for ``(width, height)``."""
+    if prefer_hw and width >= 160 and height >= 120:
+        try:
+            from h3_app.media_tools import has_encoder
+
+            if has_encoder("h264_nvenc"):
+                return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-pix_fmt", "yuv420p"], True
+        except Exception:
+            pass
+    return ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast"], False
+
+
 def _encode(arguments, cwd=None):
     _check_export_cancelled()
     result = run_process(["ffmpeg", "-nostdin", "-y", "-v", "error", *arguments],
@@ -116,16 +131,28 @@ def _encode(arguments, cwd=None):
         raise H3Error(f"Illustrated video export failed: {result.stderr.strip()[-600:]}")
 
 
-def _encode_mjpeg_pipe(batches, soundtrack: Path, output: Path, subtitles: str | None, folder: Path) -> None:
-    """Stream composited MJPEG frame batches into a single FFmpeg encode pass (no temp MP4s, no dual x264)."""
+def _encode_mjpeg_pipe(batches, soundtrack: Path, output: Path, subtitles: str | None, folder: Path,
+                       *, input_format: str = "mjpeg", size: tuple[int, int] | None = None) -> None:
+    """Stream composited frame batches into a single FFmpeg encode pass with producer-consumer pipelining."""
+    width, height = (int(size[0]), int(size[1])) if size is not None else (1280, 720)
+    if input_format == "rgba":
+        input_args = ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{width}x{height}", "-framerate", str(FPS), "-i", "pipe:0"]
+    elif input_format == "h264":
+        input_args = ["-framerate", str(FPS), "-f", "h264", "-i", "pipe:0"]
+    else:
+        input_args = ["-f", "image2pipe", "-framerate", str(FPS), "-c:v", "mjpeg", "-i", "pipe:0"]
+
     cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error",
-           "-f", "image2pipe", "-framerate", str(FPS), "-c:v", "mjpeg", "-i", "pipe:0",
+           *input_args,
            "-i", str(soundtrack), "-map", "0:v:0", "-map", "1:a:0"]
     if subtitles:
         (folder / "subtitles.ass").write_text(subtitles, encoding="utf-8")
         cmd += ["-vf", "ass=subtitles.ass"]
-    cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
-            "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(output)]
+    if input_format == "h264" and not subtitles:
+        video_args = ["-c:v", "copy"]
+    else:
+        video_args, _ = _video_encoder_args(width, height)
+    cmd += [*video_args, "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(output)]
     timeout = 7200
     deadline = time.monotonic() + timeout
 
@@ -134,7 +161,7 @@ def _encode_mjpeg_pipe(batches, soundtrack: Path, output: Path, subtitles: str |
         if time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired(cmd, timeout)
 
-    def feed(source):
+    def write_source(source):
         if isinstance(source, (bytes, bytearray, memoryview)):
             proc.stdin.write(source)
         elif isinstance(source, (str, Path)):
@@ -152,15 +179,83 @@ def _encode_mjpeg_pipe(batches, soundtrack: Path, output: Path, subtitles: str |
         detail = log.read().decode("utf-8", errors="replace").strip()
         return H3Error(f"Illustrated video export failed: {detail[-600:] or 'FFmpeg closed its input'}")
 
-    with (folder / "ffmpeg.log").open("w+b") as log, ThreadPoolExecutor(max_workers=1) as writer:
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log, cwd=folder)
+    # Pipelined writer queue so Chromium/capture generates the next batch concurrently while FFmpeg encodes.
+    # For Path sources (which may be overwritten by the next batch), wait for the write before advancing.
+    sentinel = object()
+    work_queue: Queue[object] = Queue(maxsize=3)
+    writer_error: list[BaseException] = []
+    writer_stop = Event()
+
+    def writer_loop():
         try:
-            for file_path, _frames in batches:
+            while not writer_stop.is_set():
+                try:
+                    item = work_queue.get(timeout=0.1)
+                except Empty:
+                    continue
+                if item is sentinel:
+                    work_queue.task_done()
+                    break
+                source, done_event = item
+                try:
+                    write_source(source)
+                finally:
+                    if done_event is not None:
+                        done_event.set()
+                    work_queue.task_done()
+        except BaseException as exc:
+            writer_error.append(exc)
+            # Unblock any producer waiting on a Path-backed batch completion.
+            while True:
+                try:
+                    item = work_queue.get_nowait()
+                except Empty:
+                    break
+                if item is not sentinel and item[1] is not None:
+                    item[1].set()
+                work_queue.task_done()
+
+    with (folder / "ffmpeg.log").open("w+b") as log:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log, cwd=folder)
+        writer_thread = Thread(target=writer_loop, name="soundstage-ffmpeg-writer", daemon=True)
+        writer_thread.start()
+        try:
+            for source, _frames in batches:
                 check()
-                batch = writer.submit(feed, file_path)
-                while not wait([batch], timeout=0.1).done:
+                if writer_error:
+                    raise writer_error[0]
+                is_reused_path = isinstance(source, (str, Path))
+                done_event = Event() if is_reused_path else None
+                while True:
                     check()
-                batch.result()
+                    if writer_error:
+                        raise writer_error[0]
+                    try:
+                        work_queue.put((source, done_event), timeout=0.1)
+                        break
+                    except Full:
+                        continue
+                if done_event is not None:
+                    while not done_event.wait(timeout=0.1):
+                        check()
+                        if writer_error:
+                            raise writer_error[0]
+            while True:
+                check()
+                if writer_error:
+                    raise writer_error[0]
+                try:
+                    work_queue.put(sentinel, timeout=0.1)
+                    break
+                except Full:
+                    continue
+            while writer_thread.is_alive():
+                check()
+                if writer_error:
+                    raise writer_error[0]
+                writer_thread.join(timeout=0.1)
+            if writer_error:
+                raise writer_error[0]
             # Every feed is complete, so closing stdin only signals EOF.
             check()
             proc.stdin.close()
@@ -173,6 +268,7 @@ def _encode_mjpeg_pipe(batches, soundtrack: Path, output: Path, subtitles: str |
         except BrokenPipeError as exc:
             raise failure(log) from exc
         finally:
+            writer_stop.set()
             if proc.poll() is None:
                 proc.terminate()
                 try:
@@ -184,15 +280,34 @@ def _encode_mjpeg_pipe(batches, soundtrack: Path, output: Path, subtitles: str |
                 proc.stdin.close()
             except OSError:
                 pass
+            writer_thread.join(timeout=2)
+
+
+def _mux_encoded_video(video_path: Path, soundtrack: Path, output: Path, subtitles: str | None,
+                       folder: Path, size: tuple[int, int]) -> None:
+    """Mux a pre-encoded video-only MP4 with soundtrack (stream-copy when no ASS subtitles)."""
+    width, height = int(size[0]), int(size[1])
+    cmd = ["-i", str(video_path), "-i", str(soundtrack), "-map", "0:v:0", "-map", "1:a:0"]
+    if subtitles:
+        (folder / "subtitles.ass").write_text(subtitles, encoding="utf-8")
+        video_args, _ = _video_encoder_args(width, height)
+        cmd += ["-vf", "ass=subtitles.ass", *video_args]
+    else:
+        cmd += ["-c:v", "copy"]
+    cmd += ["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(output)]
+    _encode(cmd, cwd=folder)
 
 
 def render_video(audio, shots, images, output_dir, subtitles: str | None = None, size=(1280, 720),
-                 *, frame_batches=None, soundtrack=None):
-    """Encode stills or batches of composited JPEG frames, then mux the uninterrupted mix.
+                 *, frame_batches=None, frame_format: str = "mjpeg", encoded_video=None, soundtrack=None):
+    """Encode stills or batches of composited frames, then mux the uninterrupted mix.
 
-    ``frame_batches`` produces (JPEG stream, frame count) pairs in the temporary workspace.
+    ``frame_batches`` produces (frame stream, frame count) pairs in the temporary workspace.
+    ``encoded_video`` (optional callable ``workspace -> Path | None``) may render a pre-encoded
+    video-only MP4 directly (e.g. WebCodecs hardware H.264) for zero-reencode muxing; returning
+    ``None`` falls back cleanly to ``frame_batches`` or still segments.
     ``subtitles``, an ASS script (``h3_app.burned_subtitles``), is burned in over the joined
-    shots in one pass for piped effect frames or over concatenated still segments.
+    shots in one pass for piped effect frames or in parallel across still segments.
     """
     width, height = (int(side) for side in size)
     output_dir = Path(output_dir).resolve()
@@ -200,31 +315,53 @@ def render_video(audio, shots, images, output_dir, subtitles: str | None = None,
     audio = Path(audio).resolve()  # the final step runs in the work folder
     soundtrack = Path(soundtrack).resolve() if soundtrack else audio
     # Scale the still once, then repeat that frame until the shot ends.
-    canvas = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-              f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop=-1")
+    scale_pad = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
     with TemporaryDirectory(dir=output_dir, prefix=".illustrated-") as temp, ExitStack() as stack:
         folder = Path(temp)
         partial = folder / "video.mp4"
-        if frame_batches is not None:
+        fast_video: Path | None = None
+        if encoded_video is not None:
+            fast_video = encoded_video(folder)
+        if fast_video is not None:
+            _mux_encoded_video(Path(fast_video), soundtrack, partial, subtitles, folder, (width, height))
+        elif frame_batches is not None:
             batches = frame_batches(folder)
             stack.callback(batches.close)
-            _encode_mjpeg_pipe(batches, soundtrack, partial, subtitles, folder)
+            _encode_mjpeg_pipe(batches, soundtrack, partial, subtitles, folder,
+                               input_format=frame_format, size=(width, height))
         else:
-            entries = []
-            for i, (args, frames) in enumerate(_still_segments(shots, images, canvas)):
-                segment = folder / f"segment-{i}.mp4"
-                _encode([*args, "-frames:v", str(frames), "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                         "-preset", "veryfast", str(segment)])
-                entries.append(f"file '{segment.name}'")
-            playlist = folder / "shots.txt"
-            playlist.write_text("\n".join(entries), encoding="ascii")
-            video = ["-c:v", "copy"]
             if subtitles:
                 # Named relative to the working folder: a Windows drive colon would break the filter's syntax.
                 (folder / "subtitles.ass").write_text(subtitles, encoding="utf-8")
-                video = ["-vf", "ass=subtitles.ass", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast"]
+            video_args, use_hw = _video_encoder_args(width, height)
+            segment_specs = list(_still_segments(shots, images, scale_pad, has_subtitles=bool(subtitles)))
+            cpu_workers = max(1, min(8, (os.cpu_count() or 2) // 2))
+            workers = min(len(segment_specs), 3 if use_hw else cpu_workers)
+            thread_args = ["-threads", "2"] if (not use_hw and workers > 1) else []
+
+            def encode_one(index_and_spec):
+                idx, (args, frames) = index_and_spec
+                segment = folder / f"segment-{idx}.mp4"
+                _encode([*thread_args, *args, "-frames:v", str(frames), "-r", str(FPS), *video_args,
+                         "-video_track_timescale", "12288", str(segment)], cwd=folder)
+                return idx, f"file '{segment.name}'"
+
+            entries = [""] * len(segment_specs)
+            if workers <= 1:
+                for item in enumerate(segment_specs):
+                    idx, line = encode_one(item)
+                    entries[idx] = line
+            else:
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="soundstage-seg") as pool:
+                    futures = [pool.submit(copy_context().run, encode_one, item) for item in enumerate(segment_specs)]
+                    for fut in as_completed(futures):
+                        idx, line = fut.result()
+                        entries[idx] = line
+            playlist = folder / "shots.txt"
+            playlist.write_text("\n".join(entries), encoding="ascii")
             _encode(["-f", "concat", "-i", playlist.name, "-i", str(soundtrack), "-map", "0:v:0", "-map", "1:a:0",
-                     *video, "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(partial)], cwd=folder)
+                     "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(partial)], cwd=folder)
         output = output_dir / f"{audio.stem}_illustrated_{uuid4().hex[:8]}.mp4"
         _check_export_cancelled()
         partial.replace(output)
@@ -237,22 +374,37 @@ _FFMPEG_XFADE_BY_TRANSITION = {
 }
 
 
-def _still_segments(shots, images, canvas):
+def _still_segments(shots, images, scale_pad, *, has_subtitles: bool = False):
     still_input = ["-framerate", str(FPS), "-i"]
+    offset_frames = 0
     for i, (shot, image) in enumerate(zip(shots, images, strict=True)):
         args = [*still_input, str(image)]
+        sub_tail = (
+            f",settb=expr=1/{FPS},setpts=N+{offset_frames},ass=subtitles.ass,setpts=N"
+            if has_subtitles
+            else f",settb=expr=1/{FPS},setpts=N"
+        )
         if shot.dissolve and shot.frames > 1:
             # The first frame belongs to the outgoing still. Leave a full incoming frame.
             mode = shot_transition(shot)
-            fade_frames = TRANSITION_FADE_FRAMES.get(mode, 12)
-            seconds = min(fade_frames, shot.frames - 1) / FPS
+            fade_frames = min(TRANSITION_FADE_FRAMES.get(mode, 12), shot.frames - 1)
+            seconds = fade_frames / FPS
             xfade_mode = _FFMPEG_XFADE_BY_TRANSITION.get(mode)
             xfade_opts = f"transition={xfade_mode}:" if xfade_mode else ""
-            args += [*still_input, str(images[i - 1]), "-filter_complex_threads", "1", "-filter_complex",
-                     f"[1:v]{canvas}[prev];[0:v]{canvas}[next];"
-                     f"[prev][next]xfade={xfade_opts}duration={seconds}:offset=0"]
+            # Run xfade only across the transition window, then concat with cloned static frames.
+            fg = (
+                f"[1:v]{scale_pad},tpad=stop_mode=clone:stop=-1[prev];"
+                f"[0:v]{scale_pad},split[n1][n2];"
+                f"[n1]tpad=stop_mode=clone:stop=-1[nf];"
+                f"[prev][nf]xfade={xfade_opts}duration={seconds}:offset=0,"
+                f"trim=end_frame={fade_frames},setpts=PTS-STARTPTS[xf];"
+                f"[n2]tpad=stop_mode=clone:stop=-1,setpts=PTS-STARTPTS[hold];"
+                f"[xf][hold]concat=n=2:v=1:a=0{sub_tail}"
+            )
+            args += [*still_input, str(images[i - 1]), "-filter_complex_threads", "1", "-filter_complex", fg]
         else:
-            args += ["-vf", canvas]
+            args += ["-vf", f"{scale_pad},tpad=stop_mode=clone:stop=-1{sub_tail}"]
+        offset_frames += shot.frames
         yield args, shot.frames
 
 
