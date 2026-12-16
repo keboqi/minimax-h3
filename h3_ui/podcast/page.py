@@ -341,7 +341,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "haru_max_context_tokens": haru_serving.current_gpu_max_context_tokens(gpu_total_gib=gpu_total_gib),
             "haru_context_options": haru_context_options(gpu_total_gib=gpu_total_gib, include_locked=True),
             "decision_available": decision_ready,
-            "decision_model": "gemini-decision-1",
+            "decision_model": decisions.MODEL,
             "volume_reload": bool(
                 getattr(request.app.state, "podcast_volume_reload", False)
                 or getattr(request.app.state, "dubbing_volume_reload", False)

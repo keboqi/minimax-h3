@@ -1,4 +1,4 @@
-"""Gemini Decision (`gemini-decision-1`) quality gates across the Podcast Studio workflow.
+"""Gemini Decision (`gemini-decision-2`) quality gates across the Podcast Studio workflow.
 
 Leverages ``h3_app.llm.decisions`` to run calibrated, batched multimodal checks in single
 requests across all four creative/generative stages:
@@ -166,7 +166,7 @@ def _require_key(api_key: str = "", *, action: str = "Gemini Decision check") ->
     key = decisions.key_or_none(api_key)
     if key is None:
         raise H3Error(
-            f"{action} uses Gemini Decision (gemini-decision-1): configure GEMINI_API_KEY (or GEMINI_FREE_API_KEY) "
+            f"{action} uses Gemini Decision ({decisions.MODEL}): configure GEMINI_API_KEY (or GEMINI_FREE_API_KEY) "
             "on the server or enter a Gemini API key in System / AI Planner settings."
         )
     return key

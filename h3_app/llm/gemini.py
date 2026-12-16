@@ -97,7 +97,7 @@ def session_key(owner: str | None = None) -> str:
 FREE_KEY_ENV = "GEMINI_FREE_API_KEY"
 LIGHT_MODELS = frozenset({
     "gemini-3.5-flash-lite",
-    "gemini-decision-1",
+    "gemini-decision-2",
     "gemma-4-31b-it",
     "gemma-4-26b-a4b-it",
 })

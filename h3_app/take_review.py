@@ -6,7 +6,7 @@ prompt, active reference media, scene context, and optional user advice):
 - ``review_take_with_gemini`` uploads the take and references to Gemini (the only backend that
   natively inspects both video and audio) and returns structured feedback plus a production-ready
   finetuned MiniMax H3 prompt following ``prompts/prompt.txt``.
-- ``score_take`` / ``schedule_take_score`` pass the same inputs to ``gemini-decision-1`` via
+- ``score_take`` / ``schedule_take_score`` pass the same inputs to ``gemini-decision-2`` via
   ``h3_app.media_review`` to produce calibrated overall and per-aspect take scores plus library tags.
 """
 

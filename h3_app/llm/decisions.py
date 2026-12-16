@@ -39,7 +39,7 @@ from h3_app.errors import H3Error
 from . import media_type
 from .gemini import Session as _GeminiSession, delete_uploaded_file, error, resolve_key, session_key_status
 
-MODEL = "gemini-decision-1"
+MODEL = "gemini-decision-2"
 ENDPOINT = f"{GEMINI_API_ROOT}/v1beta/decisions"
 MAX_QUESTIONS = 1000
 # Requests are kept well under the 1,000-question ceiling: a smaller batch loses less to one

@@ -2264,7 +2264,7 @@
             : (dec.attempts > 1
               ? ` · auto-retried (${dec.kept_attempt === 2 ? `take 2 kept over ${dec.previous_score}` : `take 1 kept over ${dec.retry_score}`})`
               : "");
-          modelMeta.textContent = `${dec.model || "gemini-decision-1"}${retryNote}`;
+          modelMeta.textContent = `${dec.model || "gemini-decision-2"}${retryNote}`;
           const scores = dec.scores || {};
           const metricDefs = [
             ["Beats", scores.beats],

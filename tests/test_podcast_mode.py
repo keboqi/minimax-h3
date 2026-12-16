@@ -2456,7 +2456,7 @@ class PodcastFastApiTests(unittest.TestCase):
 
 
 class PodcastDecisionTests(unittest.TestCase):
-    """Tests for Gemini Decision (`gemini-decision-1`) integration across Steps 1–4 of Podcast Mode."""
+    """Tests for Gemini Decision (`gemini-decision-2`) integration across Steps 1–4 of Podcast Mode."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="podcast-dec-test-")
@@ -4564,7 +4564,7 @@ class PodcastRoadmapTests(unittest.TestCase):
             sc_val = scores_by_tag[take_num]
             return {
                 "status": "done",
-                "model": "gemini-decision-1",
+                "model": "gemini-decision-2",
                 "score": sc_val,
                 "label": "Strong take" if sc_val >= 85 else "Good take",
                 "pass": sc_val >= 75,

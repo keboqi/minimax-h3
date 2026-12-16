@@ -1136,7 +1136,7 @@ def resolve_uncertain_with_gemini_decision(
     decide_fn: Callable[..., dict[str, dict[str, Any]]] | None = None,
     stats_out: dict[str, Any] | None = None,
 ) -> dict[tuple[int, str], ShotSpeakerAssignment]:
-    """Use Gemini Decision (`gemini-decision-1`) as a token-budgeted tie-breaker for uncertain shots.
+    """Use Gemini Decision (`gemini-decision-2`) as a token-budgeted tie-breaker for uncertain shots.
 
     Only uncertain ``(shot_index, speaker)`` pairs with candidate face tracks are queried.
     Snippets are trimmed to ~2 seconds at low resolution and packed under ``max_tokens_per_batch``
