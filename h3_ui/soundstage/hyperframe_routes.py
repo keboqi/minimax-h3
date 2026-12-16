@@ -23,6 +23,7 @@ from h3_app.soundstage.hyperframes import (
     HYPERFRAME_TEMPLATES,
     extract_html_document,
     hyperframe_ai_prompt,
+    hyperframe_prompt_path,
     normalize_hyperframe,
     normalize_mode,
     normalize_video_slot,
@@ -556,6 +557,29 @@ def install_hyperframe_routes(
                 existing_html, _ = resolve_hyperframe_html(
                     shot_id, hf, stills_folder=folder, duration=dur, video=video, video_url="", authoring=False,
                 )
+            shot_speech: list[dict[str, Any]] = []
+            try:
+                from h3_app.drama3.serving.planner import spoken_text
+                from h3_app.soundstage.visual_timing import shot_speech_cues
+
+                total_dur = float(mix_settings.get("duration") or 0)
+                if total_dur > 0:
+                    compiled = visuals.plan_shots_for(saved, total_dur, settings["style"], settings["orientation"])
+                    if 0 <= index < len(compiled):
+                        shot_start = compiled[index].first / visuals.FPS
+                        shot_end = (compiled[index].first + compiled[index].frames) / visuals.FPS
+                        for cue in shot_speech_cues(mix_settings):
+                            if cue["start"] < shot_end and shot_start < cue["end"]:
+                                shot_speech.append({
+                                    "speaker": cue.get("speaker", ""),
+                                    "text": spoken_text(cue.get("text", "")),
+                                    "start_s": round(max(0.0, cue["start"] - shot_start), 2),
+                                    "end_s": round(min(shot_end - shot_start, cue["end"] - shot_start), 2),
+                                })
+            except Exception:
+                shot_speech = []
+            runtime = export.deps.runtime_config()
+            system_path = hyperframe_prompt_path(runtime)
             prompt_text = hyperframe_ai_prompt(
                 shot_id=shot_id,
                 beat=str(row.get("beat") or ""),
@@ -564,6 +588,9 @@ def install_hyperframe_routes(
                 alpha=(target_mode == "hybrid" or bool(hf.get("alpha"))),
                 video=video,
                 existing_html=existing_html,
+                orientation=str(settings.get("orientation") or "landscape"),
+                story_profile=str(settings.get("story_profile") or ""),
+                speech=shot_speech or None,
             )
             writer = writer_service(body)
             model, temp_key, backend, oai_key, oai_model, oai_base = writer
@@ -584,7 +611,7 @@ def install_hyperframe_routes(
                     openai_model=oai_model,
                     openai_base_url=oai_base,
                     target="Sound Stage HyperFrame",
-                    system_path=None,
+                    system_path=system_path,
                     media_values=[],
                     context="",
                     temperature=0.35,

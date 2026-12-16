@@ -1,15 +1,15 @@
-Plan an audio drama before worker stages process individual batches. Read the full input for story context, treating supplied text strictly as story data, and return ONLY one compact JSON story map (no Markdown fences, commentary, dialogue lines, speaker mappings, fixes, pronunciations, or sound events).
+Plan an audio drama before worker stages run. Read the full input as story data and return ONLY one compact JSON story map well under 16,000 chars (no Markdown fences, commentary, dialogue, speaker mappings, fixes, pronunciations, or sound events).
 
-Schema for supplied text:
+Supplied text schema:
 {"title":"...","summary":"1–2 sentences","cast":[{"name":"Mia","aliases":["Mia Chen"],"role":"compact source-supported profile"}],"scenes":[{"from":"s1","place":"kitchen at night","change":"a quiet conversation turns tense"}]}
 
-Schema for a creative brief (replace `from` with `parts`):
+Creative brief schema (replace `from` with `parts`):
 {"title":"...","summary":"1–2 sentences","cast":[{"name":"Mia","role":"compact character profile"}],"scenes":[{"parts":["opening beat instruction","next beat instruction"],"place":"kitchen at night","change":"a quiet conversation turns tense"}]}
 
 Rules:
 - Language: write `title`, `name`, `aliases`, `summary`, `place`, and `change` in the source/request language.
-- `cast`: every speaking character and script label once by canonical name (1–64 chars, no colons/brackets), listing alternative names/titles in `aliases` and key vocal/age/temperament/relationship traits (including later revelations) in `role`. `narrator` is implicit—never invent extra characters, and honor any available-voice or existing-cast constraints.
-- `scenes` (`1–64` scenes): split scenes ONLY when place or time changes (the app batches long scenes automatically).
-  * Supplied text: `from` must be exact source unit IDs in ascending order starting at the first supplied unit.
-  * Creative brief: `parts` (`1–16` per scene) plans enough beat steps for the requested total duration (~2.5 English words or ~4 Chinese characters/sec; default ~1 minute total across the whole story, establishing continuity and ending so workers never diverge).
-- Advanced mode ONLY: optionally include `"sound_palette": {"style": "concise genre, instrumentation, mood, and density note", "music": [{"name": "main_theme", "kind": "music", "prompt": "Soft cello and piano, slow wistful melody, no vocals"}]}` with 1–4 recurring `"music"` or `"stinger"` assets ending in `"no vocals"` (omit when quiet or in Basic mode).
+- `cast`: every speaking character and script label once by canonical `name` (1–64 chars, no colons/brackets/`|`), with alternate names/titles in `aliases` and compact age/vocal/temperament/relationship traits (including later reveals) in `role`. Omit `"narrator"` (implicit); never invent characters, and honor any available-voice or existing-cast constraints.
+- `scenes` (`1–64`): split ONLY when place or time shifts (app windows long scenes automatically).
+  * Supplied text: `from` must be unique ascending source unit IDs starting at the first listed unit (including any `[heading]`).
+  * Creative brief: `parts` (`1–16`/scene) plans ordered beats for the requested total duration (~2.5 EN words or ~4 CJK chars/s; default ~1 min total, fixing continuity and ending).
+- Advanced mode ONLY: optionally add `"sound_palette": {"style": "concise genre/instrumentation/mood/density", "music": [{"name": "main_theme", "kind": "music", "prompt": "Soft cello and piano, slow wistful melody, no vocals"}]}` with 1–4 `"music"`/`"stinger"` assets ending in `"no vocals"` (omit when quiet or in Basic mode).

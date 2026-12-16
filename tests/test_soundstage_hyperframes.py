@@ -722,13 +722,15 @@ class HyperframeRouteTests(unittest.TestCase):
 
         llm_entered = threading.Event()
         llm_release = threading.Event()
+        captured_calls = []
         valid_html = (
             "<!doctype html><html><body>"
             "<div data-composition-id='shot_2' data-duration='4.0'>Hello</div>"
             "<script>window.__timelines={'shot_2':{seek(t){}}};</script></body></html>"
         )
 
-        def slow_write_prompt(**_kwargs):
+        def slow_write_prompt(**kwargs):
+            captured_calls.append(kwargs)
             llm_entered.set()
             llm_release.wait(timeout=5.0)
             return valid_html, "Done"
@@ -760,6 +762,12 @@ class HyperframeRouteTests(unittest.TestCase):
                 time.sleep(0.05)
             self.assertFalse(proj["video_run"]["active"])
             self.assertIsNone(proj["video_run"]["error"])
+            self.assertEqual(len(captured_calls), 1)
+            self.assertIsInstance(captured_calls[0]["system_path"], Path)
+            self.assertEqual(captured_calls[0]["system_path"].name, "prompt_soundstage_hyperframe.txt")
+            self.assertTrue(captured_calls[0]["system_path"].is_file())
+            self.assertIn("Animated waveform title card", captured_calls[0]["request_text"])
+            self.assertIn("The harbor signal crossed the ridge.", captured_calls[0]["request_text"])
             row2 = proj["video"]["plan"]["rows"][1]
             self.assertTrue(row2["hyperframe"]["custom"])
             self.assertEqual(row2["hyperframe"]["revision"], 1)

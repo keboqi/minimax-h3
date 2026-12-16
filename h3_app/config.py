@@ -29,6 +29,7 @@ PROMPT_SYSTEM_FILES: dict[str, str] = {
     "Sound Stage": "prompt_soundstage.txt",
     "Sound Stage direction": "prompt_soundstage_direction.txt",
     "Sound Stage visuals": "prompt_soundstage_visuals.txt",
+    "Sound Stage HyperFrame": "prompt_soundstage_hyperframe.txt",
     "Sound Stage effects": "prompt_soundstage_effects.txt",
     "Sound Stage shot effects": "prompt_soundstage_shot_effects.txt",
     "Sound Stage region grounding": "prompt_soundstage_region_grounding.txt",

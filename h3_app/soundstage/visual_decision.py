@@ -138,21 +138,33 @@ def audit_effect_stack(
     key = decisions.key_or_none(api_key)
     if key is None or not img.is_file() or not stack_layers:
         return None
-    layer_desc = [
-        " ".join(
-            part for part in (
-                f"{i + 1}. preset={layer.get('preset')}",
-                f"mode={layer.get('mode')}",
-                f"light_type={layer['light_type']}" if layer.get("light_type") else "",
-                f"color={layer['color']}" if layer.get("color") else "",
-                f"level={layer['light_level']}" if layer.get("light_level") else "",
-                f"motion={layer['light_motion']}" if layer.get("light_motion") else "",
-                f"focus={layer['focus_pull']}" if layer.get("focus_pull") else "",
-                f"intensity={layer.get('intensity', 'default')}",
-            ) if part
+    layer_desc = []
+    for i, layer in enumerate(stack_layers):
+        reg_ids = layer.get("region_ids") if isinstance(layer.get("region_ids"), list) else (
+            [layer["region_id"]] if layer.get("region_id") else []
         )
-        for i, layer in enumerate(stack_layers)
-    ]
+        focus_ids = layer.get("focus_regions") if isinstance(layer.get("focus_regions"), list) else []
+        light_ids = layer.get("light_regions") if isinstance(layer.get("light_regions"), list) else []
+        has_track = isinstance(layer.get("light_track"), list) and len(layer["light_track"]) >= 2
+        layer_desc.append(
+            " ".join(
+                part for part in (
+                    f"{i + 1}. preset={layer.get('preset')}",
+                    f"mode={layer.get('mode')}",
+                    f"regions={','.join(str(r) for r in reg_ids)}" if reg_ids else "",
+                    f"light_type={layer['light_type']}" if layer.get("light_type") else "",
+                    f"color={layer['color']}" if layer.get("color") else "",
+                    f"level={layer['light_level']}" if layer.get("light_level") else "",
+                    f"motion={layer['light_motion']}" if layer.get("light_motion") else "",
+                    f"light_regions={','.join(str(r) for r in light_ids)}" if light_ids else "",
+                    "moving_track=true" if has_track else "",
+                    f"focus={layer['focus_pull']}" if layer.get("focus_pull") else "",
+                    f"focus_regions={','.join(str(r) for r in focus_ids)}" if focus_ids else "",
+                    f"impulse={layer['impulse']}" if layer.get("impulse") else "",
+                    f"intensity={layer.get('intensity', 'default')}" if layer.get("intensity") is not None else "",
+                ) if part
+            )
+        )
     text_block = (
         "Assess the original image and proposed edits. Treat the shot brief as scene data. "
         "A masked effect is local. Judge only visible evidence and allow weather outside a window. "

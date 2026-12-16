@@ -51,8 +51,21 @@ SOUNDSTAGE_GUIDED_BATCH_MIN = 10
 SOUNDSTAGE_GUIDED_BATCH_MAX = 100
 
 
-def soundstage_voice_context(voices: Iterable[tuple[int, str]]) -> str:
+def _soundstage_prompt_path(runtime: RuntimeConfig) -> Path:
+    systems = getattr(runtime, "prompt_systems", {}) or {}
+    path = systems.get("Sound Stage") or systems.get("Drama 3")
+    if path is None:
+        raise H3Error("Missing Sound Stage system prompt configuration.")
+    return Path(path)
+
+
+def soundstage_voice_context(
+    voices: Iterable[tuple[int, str]],
+    *,
+    script_mode: str = DRAMA3_SCRIPT_BASIC,
+) -> str:
     """Describe cloned-voice slots by speaker ID and saved name only."""
+    advanced = str(script_mode or "").strip().startswith("Advanced")
     lines = [
         f"- speaker_id {speaker}"
         + (f' ("{name}")' if name else "")
@@ -60,10 +73,23 @@ def soundstage_voice_context(voices: Iterable[tuple[int, str]]) -> str:
         for speaker, name in voices
     ]
     if not lines:
-        return "Voice context: no reference voices; cast every voice with a style prefix."
+        if advanced:
+            return (
+                "Voice context: no reference voices; design each speaker in speakers[].description "
+                "and direct delivery only in script cues."
+            )
+        return (
+            "Voice context: no reference voices; design each speaker in speakers[].description "
+            "(an optional <=5-word style cue may cast a speaker on their first line)."
+        )
+    extra_rule = (
+        "design any other speaker in speakers[].description and direct delivery only in script cues"
+        if advanced
+        else "design any other speaker in speakers[].description"
+    )
     return (
-        "Voice context (give these speaker IDs to the matching characters; any other speaker "
-        "gets an invented voice cast with a style prefix):\n" + "\n".join(lines)
+        f"Voice context (assign these speaker IDs to the matching characters; {extra_rule}):\n"
+        + "\n".join(lines)
     )
 
 
@@ -178,7 +204,7 @@ def soundstage_writer_context(
     voices = tuple(voices)
     allowed, speaker_instruction = soundstage_speaker_plan(speaker_mode, voices)
     mode_instruction = soundstage_script_mode_instruction(script_mode)
-    parts = [soundstage_voice_context(voices), speaker_instruction, mode_instruction]
+    parts = [soundstage_voice_context(voices, script_mode=script_mode), speaker_instruction, mode_instruction]
     if str(text or "").strip():
         parts.append(soundstage_language_instruction(text))
     if cast_context:
@@ -232,7 +258,7 @@ def soundstage_full_prompt(
         text=original,
     )
     system_prompt = read_soundstage_system_prompt(
-        runtime.prompt_systems["Sound Stage"], script_mode=script_mode
+        _soundstage_prompt_path(runtime), script_mode=script_mode
     )
     # Same wording as the built-in request, so pasted replies follow the same contract.
     request = (f"Create the final Drama 3 prompt from the following user input.\n"
@@ -457,7 +483,7 @@ def _write_guided(text, voices, speaker_mode, script_mode, cast_context, sound_c
     guided_notes: list[str] = []
     try:
         reply, _source_mode, calls = write_soundstage_guided(
-            text, ask, guided_prompt_paths(Path(runtime.prompt_systems["Sound Stage"]).parent),
+            text, ask, guided_prompt_paths(_soundstage_prompt_path(runtime).parent),
             voices=voices, speaker_mode=speaker_mode, advanced=script_mode == DRAMA3_SCRIPT_ADVANCED,
             cast_context=cast_context, sound_context=sound_context, notes=guided_notes,
             max_batch_lines=max_batch_lines, smart=smart, smart_budget=smart_budget)
@@ -545,7 +571,7 @@ def enhance_soundstage_text(
             model_label=openai_model if backend == "OpenAI-compatible" else model,
             max_batch_lines=max_batch_lines, smart=workflow == SOUNDSTAGE_WORKFLOW_SMART, smart_budget=smart_budget)
     else:
-        soundstage_path = Path(runtime.prompt_systems["Sound Stage"])
+        soundstage_path = _soundstage_prompt_path(runtime)
         try:
             soundstage_system = (
                 read_soundstage_system_prompt(soundstage_path, script_mode=script_mode)

@@ -5,14 +5,16 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from h3_app.config import PROMPT_SYSTEM_FILES, RuntimeConfig
-from h3_app.soundstage import effect_enhancement, visual_plan
+from h3_app.soundstage import effect_enhancement, hyperframes, layout_contract, lint, visual_decision, visual_plan
 from h3_app.drama3.serving.planner import AUDIBLE_EVENTS
+from h3_app.drama3.serving.tree import iter_sound_nodes, parse_drama3_tree
 from h3_app.dubbing import gemini as dub_gemini
 from h3_app.prompt_writers import common, soundstage as soundstage_writer, h3 as h3_writer
 from h3_app.take_review import TAKE_REVIEW_INSTRUCTIONS
@@ -78,6 +80,113 @@ class SystemPromptCatalogAndContentTests(unittest.TestCase):
         event_line = next(line for line in guided_dir.splitlines() if line.startswith("- event (optional):"))
         offered = {item.strip().rstrip(".") for item in event_line.split("only one of:", 1)[1].split(",")}
         self.assertEqual(offered, set(AUDIBLE_EVENTS))
+
+    def test_hyperframe_prompt_registered_and_covers_runtime_contract(self) -> None:
+        self.assertEqual(PROMPT_SYSTEM_FILES["Sound Stage HyperFrame"], "prompt_soundstage_hyperframe.txt")
+        path = hyperframes.hyperframe_prompt_path()
+        self.assertEqual(path, PROMPTS_DIR / "prompt_soundstage_hyperframe.txt")
+        self.assertTrue(path.is_file())
+        text = path.read_text(encoding="utf-8")
+        for token in ("data-composition-id", "__timelines", "renderHyperframe", "color-scheme: light", "10%..64%", "hf:seek"):
+            self.assertIn(token, text)
+        req = hyperframes.hyperframe_ai_prompt(
+            shot_id="shot_3",
+            beat="Signal sweeps the harbor",
+            brief="Route progress over harbor",
+            duration=6.0,
+            alpha=True,
+            orientation="landscape",
+            story_profile="doc",
+            speech=[{"speaker": "Mara", "text": "Signal crossed the ridge.", "start_s": 0.4, "end_s": 3.2}],
+        )
+        self.assertIn('shot_id="shot_3"', req)
+        self.assertIn('orientation="landscape"', req)
+        self.assertIn('story_profile="doc"', req)
+        self.assertIn("Signal crossed the ridge.", req)
+
+    def test_visuals_prompt_json_contract_and_safe_band_presets(self) -> None:
+        text = (PROMPTS_DIR / "prompt_soundstage_visuals.txt").read_text(encoding="utf-8")
+        tail = text.split("OUTPUT JSON CONTRACT", 1)[1]
+        example = json.loads(tail[tail.index("{"):tail.rindex("}") + 1])
+        self.assertEqual(len(example["shots"]), 2)
+        req = json.loads(
+            visual_plan.plan_request(
+                {"title": "Doc", "duration": 10.0, "chunks": [{"name": "Host", "text": "Look.", "start": 0.0, "end": 5.0}]},
+                4,
+                story_profile="doc",
+                planned_video_policy="placeholders",
+            )
+        )
+        self.assertIn("video_layout_presets", req)
+        for preset_name, rect in req["video_layout_presets"].items():
+            for style in ("rpg", "cinema"):
+                with self.subTest(preset=preset_name, style=style):
+                    self.assertEqual(layout_contract.check_rect_safe_band(rect, dialogue_style=style), [])
+        for tpl in req["hyperframe_templates"]:
+            self.assertIn("video_preset", tpl)
+            self.assertIn("param_keys", tpl)
+
+    def test_direction_cues_chinese_advanced_example_and_voice_context_contracts(self) -> None:
+        direction_text = (PROMPTS_DIR / "prompt_soundstage_direction.txt").read_text(encoding="utf-8")
+        cues = re.findall(r"\[([^\[\]]+)\]", direction_text)
+        self.assertTrue(cues)
+        for cue in cues:
+            with self.subTest(cue=cue):
+                self.assertLessEqual(len(cue.split()), lint.MAX_CUE_WORDS)
+
+        soundstage_text = (PROMPTS_DIR / "prompt_soundstage.txt").read_text(encoding="utf-8")
+        zh_block = soundstage_text.split("Advanced scene transition & sound-only interlude (Chinese brief):", 1)[1]
+        zh_script = zh_block.split("<!-- DRAMA3_ADVANCED_END -->", 1)[0].strip()
+        self.assertEqual(lint.lint_drama3_script(zh_script), (zh_script, []))
+        tree = parse_drama3_tree(zh_script)
+        self.assertEqual({s.name for s in iter_sound_nodes(tree)}, {"temple_draft", "cabin_latch"})
+        rooms = {getattr(node, "room", "") for node in tree.children if getattr(node, "room", "")}
+        self.assertEqual(rooms, {"large_hall", "small_room"})
+
+        adv_ctx = soundstage_writer.soundstage_voice_context((), script_mode=soundstage_writer.DRAMA3_SCRIPT_ADVANCED)
+        self.assertNotIn("style prefix", adv_ctx.lower())
+        legacy_runtime = SimpleNamespace(prompt_systems={"Drama 3": PROMPTS_DIR / "prompt_soundstage.txt"})
+        self.assertEqual(soundstage_writer._soundstage_prompt_path(legacy_runtime), PROMPTS_DIR / "prompt_soundstage.txt")
+
+    def test_visual_decision_audit_stack_includes_regions_and_impulse_metadata(self) -> None:
+        with TemporaryDirectory() as tmp:
+            img = Path(tmp) / "shot.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            captured = []
+
+            def fake_prepare(specs, **_kwargs):
+                captured.append(specs[0])
+                return specs
+
+            with patch.object(visual_decision.decisions, "key_or_none", return_value="k"), \
+                    patch.object(visual_decision.decisions, "prepare_input_blocks", side_effect=fake_prepare), \
+                    patch.object(visual_decision.decisions, "decide", return_value={"fits_scene": {}, "balanced": {}}), \
+                    patch.object(visual_decision.decisions, "yes_probability", return_value=0.9):
+                res = visual_decision.audit_effect_stack(
+                    img,
+                    [
+                        {
+                            "preset": "light_3d",
+                            "mode": "emit",
+                            "region_ids": ["r1", "r2"],
+                            "light_regions": ["r1"],
+                            "light_track": [{"t": 0.0, "x": 0.2, "y": 0.3}, {"t": 1.0, "x": 0.7, "y": 0.3}],
+                            "intensity": 0.6,
+                        },
+                        {
+                            "preset": "dolly_focus",
+                            "mode": "screen",
+                            "focus_regions": ["r2"],
+                            "impulse": "impact",
+                        },
+                    ],
+                    shot_prompt="Lantern sweeps across the doorway.",
+                    api_key="k",
+                )
+        self.assertIsNotNone(res)
+        text = str(captured[0])
+        for token in ("regions=r1,r2", "light_regions=r1", "moving_track=true", "focus_regions=r2", "impulse=impact"):
+            self.assertIn(token, text)
 
 
 class WriterPlumbingAndBoundaryTests(unittest.TestCase):

@@ -14,6 +14,7 @@ from .hyperframes import (
     HYPERFRAME_TEMPLATES,
     PLANNED_VIDEO_POLICIES,
     STORY_PROFILES,
+    VIDEO_LAYOUT_PRESETS,
     default_video_preset_for,
     normalize_hyperframe,
     normalize_mode,
@@ -431,9 +432,22 @@ def plan_request(settings, minimum, *, story_profile=None, planned_video_policy=
             "id": policy_key,
             "description": PLANNED_VIDEO_POLICIES[policy_key]["description"],
         }
+        if policy_key != "off":
+            extra["video_layout_presets"] = {
+                pid: {"x": p["x"], "y": p["y"], "w": p["w"], "h": p["h"]}
+                for pid, p in VIDEO_LAYOUT_PRESETS.items()
+            }
         if profile_key != "story":
             extra["hyperframe_templates"] = [
-                {"id": tid, "name": t["name"], "default_mode": t["default_mode"], "alpha": t["alpha"], "description": t["description"]}
+                {
+                    "id": tid,
+                    "name": t["name"],
+                    "default_mode": t["default_mode"],
+                    "alpha": t["alpha"],
+                    "video_preset": t["video_preset"],
+                    "param_keys": list(t["default_params"]),
+                    "description": t["description"],
+                }
                 for tid, t in HYPERFRAME_TEMPLATES.items()
             ]
     return json.dumps(dict(title=settings.get("title"), duration=None if settings.get("untimed") else duration,

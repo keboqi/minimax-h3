@@ -1473,6 +1473,18 @@ def resolve_hyperframe_html(
     return rendered, manifest
 
 
+def hyperframe_prompt_path(runtime=None) -> Path:
+    """Resolve ``prompts/prompt_soundstage_hyperframe.txt`` from runtime or repo root."""
+    if runtime is not None:
+        systems = getattr(runtime, "prompt_systems", {}) or {}
+        if "Sound Stage HyperFrame" in systems:
+            return Path(systems["Sound Stage HyperFrame"])
+        script_dir = getattr(runtime, "script_dir", None)
+        if script_dir is not None:
+            return Path(script_dir) / "prompts" / "prompt_soundstage_hyperframe.txt"
+    return Path(__file__).resolve().parents[2] / "prompts" / "prompt_soundstage_hyperframe.txt"
+
+
 def hyperframe_ai_prompt(
     *,
     shot_id: str,
@@ -1482,40 +1494,46 @@ def hyperframe_ai_prompt(
     alpha: bool,
     video: dict[str, Any] | None = None,
     existing_html: str | None = None,
+    orientation: str = "landscape",
+    story_profile: str = "",
+    speech: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Build a focused prompt asking the global LLM writer to author or revise an offline HyperFrame HTML bundle."""
-    video_note = "No video slot is attached."
+    """Build the per-shot HyperFrame user request paired with ``prompt_soundstage_hyperframe.txt``."""
+    dur = max(0.2, float(duration or 4.0))
+    video_note = "No optional video slot."
     if isinstance(video, dict) and video.get("enabled"):
         rect = normalize_video_rect(video.get("rect"))
-        win = normalize_video_window(video.get("window"), shot_duration=duration)
+        win = normalize_video_window(video.get("window"), shot_duration=dur)
+        v_end = float(win["end"]) if win.get("end") is not None else dur
+        v_dur = max(0.1, round(v_end - float(win["start"]), 3))
+        is_full = "true" if (rect["w"] >= 90.0 and rect["h"] >= 90.0) else "false"
         video_note = (
-            f"Include an optional native video container `<div class=\"hf-video-wrap\" data-optional=\"true\" "
-            f"data-start=\"{win['start']}\" data-duration=\"{max(0.1, (win['end'] or duration) - win['start']):.2f}\" "
-            f"data-trim=\"{win['trim_start']}\" style=\"left:{rect['x']}%;top:{rect['y']}%;width:{rect['w']}%;"
-            f"height:{rect['h']}%;border-radius:{rect['radius']}px;object-fit:{rect['fit']};\">` containing "
-            f"`<video class=\"hf-video\" data-optional=\"true\" muted playsinline preload=\"auto\"></video>`.\n"
-            f"Video clip description: {video.get('description') or 'B-roll footage'}.\n"
-            f"CRITICAL: Reserve non-overlapping screen space for `.hf-video-wrap` whenever `data-has-video=\"true\"` "
-            f"OR `data-authoring=\"true\"` (unless the video is a full-bleed `100% × 100%` background behind a scrim). "
-            f"ONLY expand graphics into the video region when `#stage[data-has-video=\"false\"][data-authoring=\"false\"]` "
-            f"so unfilled videos hide cleanly at runtime without causing overlaps in authoring or when filled."
+            f'Attach optional video slot (`data-full="{is_full}"`, '
+            f'data-start="{win["start"]}", data-duration="{v_dur:.2f}", data-trim="{win["trim_start"]}", '
+            f'rect: left={rect["x"]}%, top={rect["y"]}%, width={rect["w"]}%, height={rect["h"]}%, '
+            f'radius={rect["radius"]}px, fit={rect["fit"]}). '
+            f'Video description: {video.get("description") or "B-roll footage"}.'
         )
     parts = [
-        "Return ONLY a single self-contained HTML5 document (`<!doctype html> ... </html>`) with no markdown fences or explanation.",
-        "Requirements for this HyperFrame composition:",
-        f"- Root element `<div id=\"stage\" data-composition-id=\"{shot_id}\" data-duration=\"{duration:.2f}\" "
-        f"data-alpha=\"{'true' if alpha else 'false'}\" data-has-video=\"false\" data-authoring=\"false\">`.",
-        f"- {'Background MUST be transparent (`background: transparent`) because this overlays an illustrated scene.' if alpha else 'Design a rich, high-contrast full-bleed motion graphic composition.'}",
-        "- ZERO external network URLs, CDNs, fonts, fetch(), or XMLHttpRequest. Use pure HTML, CSS, SVG, and vanilla JS.",
-        "- Drive ALL motion purely as a deterministic function of `time` (seconds) via `window.__timelines[id] = { seek(t), pause(), duration() }` and `window.renderHyperframe = (t) => ...`.",
-        "- Do NOT use Math.random(), Date.now(), or setInterval.",
-        "- SUBTITLE SAFE ZONE: Keep all foreground graphics, titles, callout cards, lower-thirds, timelines, diagrams, and non-full-bleed video slots within the safe middle band (top >= 10%, bottom >= 36%, i.e. y = 10%..64%) so they stay clear of Cinematic top letterbox bars as well as RPG Box / Cinematic / Classic subtitles and character avatars at the bottom of the frame.",
-        f"- Shot beat / narration context: {beat or '(none)'}",
-        f"- Creative direction: {brief or beat or 'Clean animated storytelling card'}",
-        f"- {video_note}",
+        f'Target shot: shot_id="{shot_id}", duration={dur:.2f}s, mode="{"hybrid" if alpha else "motion"}", '
+        f'alpha={"true" if alpha else "false"}, orientation="{orientation}"'
+        + (f', story_profile="{story_profile}"' if story_profile else "")
+        + ".",
+        f"Shot beat: {beat or '(none)'}",
+        f"Creative direction: {brief or beat or 'Clean animated storytelling card'}",
+        f"Video slot: {video_note}",
     ]
+    if speech:
+        cue_lines = [
+            f'- [{float(c.get("start_s", 0)):.2f}s–{float(c.get("end_s", dur)):.2f}s] '
+            f'{c.get("speaker") or "speaker"}: {str(c.get("text") or "").strip()}'
+            for c in speech[:12]
+            if str(c.get("text") or "").strip()
+        ]
+        if cue_lines:
+            parts.append("Spoken lines in this shot (context & optional data-word-anchor phrases):\n" + "\n".join(cue_lines))
     if existing_html:
-        parts.append("\nRevise this existing HyperFrame HTML according to the creative direction above:\n" + existing_html[:16000])
+        parts.append("Existing HyperFrame HTML to revise:\n" + existing_html[:16000])
     return "\n".join(parts)
 
 
