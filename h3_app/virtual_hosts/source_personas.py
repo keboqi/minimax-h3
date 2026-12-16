@@ -237,7 +237,7 @@ def _load_dubbing_session_data(runtime: RuntimeConfig, project_id: str) -> tuple
                 raise H3Error(f'Dubbing project "{project_id}" has no analyzed session yet.')
             data = json.loads(manifest.read_text(encoding="utf-8"))
             try:
-                settings = dubbing_projects._read_project(dubbing_projects._path(runtime, project_id)).get("settings") or {}
+                settings = dubbing_projects.read_project(dubbing_projects.project_path(runtime, project_id)).get("settings") or {}
             except Exception:
                 settings = {}
             return item["name"], data, settings
@@ -291,7 +291,7 @@ def _list_dubbing_sources(runtime: RuntimeConfig) -> list[dict[str, Any]]:
         except Exception:
             continue
         try:
-            settings = dubbing_projects._read_project(dubbing_projects._path(runtime, item["name"])).get("settings") or {}
+            settings = dubbing_projects.read_project(dubbing_projects.project_path(runtime, item["name"])).get("settings") or {}
         except Exception:
             settings = {}
         chars = _dubbing_speakers_from_session(sess_data, settings)

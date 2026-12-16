@@ -212,7 +212,7 @@ def test_haru_runner_requires_voice_and_handles_beats_notice(tmp_path: Path, mon
     )
     assert runner.supports_runtime_beats is False
     runner.request_beat_trigger({"cue": "Twist", "text": "Try injecting on Haru"})
-    with patch.object(haru_serving, "_open_duplex_ws", side_effect=lambda *_a, **_kw: _FakeHaruWS()):
+    with patch.object(haru_serving, "open_duplex_ws", side_effect=lambda *_a, **_kw: _FakeHaruWS()):
         runner.run(pace_realtime=False, max_ticks=3)
 
     ready_ev = next(e for e in events if e["type"] == "ready")
@@ -339,7 +339,7 @@ def test_fish_realtime_single_session_vad_beats_and_inline_pivot(tmp_path: Path,
     )
 
     with (
-        patch.object(fish_realtime_serving, "_active_s2pro_server", return_value=_FakeS2Pro()),
+        patch.object(fish_realtime_serving, "active_s2pro_server", return_value=_FakeS2Pro()),
         patch.object(vh_live.requests.Session, "post", _fake_post),
     ):
         runner.request_pivot({"persona": "Now a pirate captain!", "persona_name": "Pirate"})

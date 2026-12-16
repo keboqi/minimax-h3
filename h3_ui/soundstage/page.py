@@ -12,6 +12,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import wraps
 import hashlib
+import logging
+from time import perf_counter
 import json
 import re
 from pathlib import Path
@@ -45,7 +47,8 @@ from h3_app.soundstage.music_state import (
     MUSIC_FIELD, applied_music, desired_music, music_clip, music_mix_id, music_model,
     music_settings, music_track, needs_music_clip, remember_applied_music,
 )
-from h3_app.soundstage.results import clips_dir, planning_audio, result_settings, take_keys
+from h3_app.soundstage.projects import layer_revisions
+from h3_app.soundstage.results import clips_dir, lossless_master_for, planning_audio, result_settings, take_keys
 from h3_app.errors import H3Error
 from h3_app.generation import ace_music_flash as ace_music_flash_generation
 from h3_app.generation.requests import AceMusicFlashRequest
@@ -55,6 +58,8 @@ from h3_app.prompt_writers.soundstage import SOUNDSTAGE_PROMPT_FAILED, DRAMA3_SC
 from h3_gpu import is_cpu_only
 
 from ..job_bindings import owned_generation
+from ..page_progress import ProgressRuns
+from ..page_queue import WAITING
 from ..page_routes import install_static_page, owner_of, session_of
 from ..page_runs import Runs, guarded
 from .controls import DRAMA3_SAMPLING_PRESETS
@@ -80,7 +85,10 @@ from .page_store import editing, project_lock
 from .page_video import boot_payload as video_boot_payload, install_video_routes, video_payload
 from .result_view import clean_line
 from .page_adapter import generation_values, project_clip, SpeechProgress
+from .page_avatars import install_soundstage_avatar_routes
 from .page_batch import Batches
+from .page_music_routes import install_music_routes
+from .page_production import install_production_tool_routes
 from .project_visuals import can_reuse_script, carry_project_stills, planning_mix
 
 STATIC = Path(__file__).with_name("page")
@@ -90,7 +98,7 @@ STATIC_TYPES = {name: "application/javascript" for name in ("app.js", "workspace
                   "effects_presets.js", "effects_canvas2d.js", "effects_shaders.js", "effects_webgpu.js",
                   "effects_picker.js", "effects_pass.js",
                   "library.js", "project.js", "batch.js", "fullscreen.js", "layout.js", "stage.js", "stage_interact.js",
-                  "dialogue_stage.js", "host_loader.js", "hyperframe_host.js", "motion_studio.js")}
+                  "dialogue_stage.js", "dialogue_export.js", "host_loader.js", "hyperframe_host.js", "motion_studio.js")}
 STATIC_TYPES["app.css"] = "text/css"
 STATIC_TYPES.update({f"effect-demo-{kind}.webp": "image/webp" for kind in ("camera", "atmosphere", "lighting")})
 EXTRA_STATIC = {
@@ -231,6 +239,7 @@ def project_payload(name: str, data: dict, result, clips: Path, runtime=None, *,
         "music_pending": bool(mix) and (mix_id != music_mix_id(desired)
                                          or needs_music_clip(clips, desired)),
         "script": script_payload(data),
+        "revisions": layer_revisions(data),
     }
 
 
@@ -359,17 +368,29 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     def run_payload(owner, name):
         return latest(runs, owner, name)
 
-    def payload(owner, name):
+    def payload(owner, name, *, view: str = "full"):
+        started = perf_counter()
+        # Snapshot run activity before reading project/sidecars so a poll that sees
+        # active=False is guaranteed to read the state published before finished_at was set.
+        run_state = run_payload(owner, name)
+        cast_run_state = latest(cast_jobs.runs if cast_jobs is not None else None, owner, name)
+        video_run_state = latest(video_runs, owner, name)
         data, result = project(name)
+        fetched = perf_counter()
         mix_settings = result_settings(result) if result else None
+        metadata = perf_counter()
         snapshot = project_payload(name, data, result, clips, runtime_config, mix_settings=mix_settings)
+        logging.getLogger(__name__).debug(
+            "soundstage project fetch_ms=%.2f metadata_ms=%.2f payload_ms=%.2f spoken=%s view=%s",
+            (fetched - started) * 1000, (metadata - fetched) * 1000,
+            (perf_counter() - metadata) * 1000, bool(result), view)
         return {**snapshot,
-                "run": run_payload(owner, name),
-                "cast_run": latest(cast_jobs.runs if cast_jobs is not None else None, owner, name),
+                "run": run_state,
+                "cast_run": cast_run_state,
                 "video": video_payload(name, data, result, video_export, store=store, result_snapshot=mix_settings,
-                                       timeline=snapshot["result"])
+                                       timeline=snapshot["result"], view=view)
                 if video_export else None,
-                "video_run": latest(video_runs, owner, name)}
+                "video_run": video_run_state}
 
     def voice_settings(data: dict) -> list:
         """The Cast's voice generator with the speech sampling, as the tab's voice tries use them."""
@@ -465,30 +486,51 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     # Projects --------------------------------------------------------------
     @app.get(f"{api}/project", include_in_schema=False)
     @guarded
-    def read_project(name: str, request: Request):
-        return payload(owner_of(request), name)
+    def read_project(name: str, request: Request, view: str = "full"):
+        return payload(owner_of(request), name, view=view)
+
+    @app.get(f"{api}/project/dependencies", include_in_schema=False)
+    @guarded
+    def read_project_dependencies(name: str, request: Request):
+        """Pure read-only surgical dependency & staleness graph between Draft, Performance, and Render Spec."""
+        from h3_app.soundstage.dependencies import compute_invalidation_plan
+        from h3_app.soundstage.visuals import read_stills
+
+        owner_of(request)
+        data, result = project(name)
+        mix_settings = result_settings(result) if result else None
+        root = _assets_root()
+        audio = Path(result) if result else planning_audio(name, root)
+        stills_rec = read_stills(audio, root)
+        plan = compute_invalidation_plan(data, mix_settings=mix_settings, stills_record=stills_rec)
+        return {"name": name, "revisions": layer_revisions(data), "dependencies": plan.to_dict()}
 
     @app.patch(f"{api}/project/settings", include_in_schema=False)
     @guarded
-    def save_settings(name: str, request: Request, body: dict = Body(...)):
+    def save_settings(name: str, request: Request, body: dict = Body(...), patch: bool = False):
         """Keep the speech settings with the project, as Save project in the tab does."""
         owner = owner_of(request)
         with editing(store, name) as data:
             apply_fields(data, body, SETTING_FIELDS, SETTING_RANGES, choices=SETTING_CHOICES)
+        if patch:
+            data, _ = project(name)
+            return {
+                "name": name,
+                "settings": {**{key: kind(speech_value(data, key)) for key, kind in SETTING_FIELDS.items()},
+                             "preset": _preset(data)},
+                "revisions": layer_revisions(data),
+            }
         return payload(owner, name)
 
-    def _plan_sidecar_paths(project_name: str) -> tuple[Path, Path]:
-        from h3_app.soundstage.visuals import plan_path, stills_dir
-
-        root = video_export.deps.runtime_config().output_dir if video_export else output_dir
-        audio = planning_audio(project_name, root)
-        return plan_path(audio), stills_dir(audio, root)
+    def _assets_root() -> Path:
+        return Path(video_export.deps.runtime_config().output_dir if video_export else output_dir)
 
     @app.patch(f"{api}/project/rename", include_in_schema=False)
     @guarded
     def rename_project(name: str, request: Request, body: dict = Body(...)):
         """Rename a Soundstage project and migrate its pre-speech plan/stills sidecars."""
-        import shutil
+        from h3_app.soundstage.projects import rename_project_assets
+
         owner = owner_of(request)
         new_name = " ".join(str(body.get("new_name") or "").split())
         if not new_name:
@@ -499,20 +541,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
             with project_lock(name):
                 store.rename_soundstage_project(name, new_name)
                 if new_name != name:
-                    old_plan, old_stills = _plan_sidecar_paths(name)
-                    new_plan, new_stills = _plan_sidecar_paths(new_name)
-                    if old_plan.is_file() and not new_plan.exists():
-                        new_plan.parent.mkdir(parents=True, exist_ok=True)
-                        try:
-                            old_plan.replace(new_plan)
-                        except OSError:
-                            shutil.move(str(old_plan), str(new_plan))
-                    if old_stills.is_dir() and not new_stills.exists():
-                        new_stills.parent.mkdir(parents=True, exist_ok=True)
-                        try:
-                            old_stills.replace(new_stills)
-                        except OSError:
-                            shutil.move(str(old_stills), str(new_stills))
+                    rename_project_assets(name, new_name, _assets_root())
         return {
             **payload(owner, new_name),
             "projects": [{"name": n, "generated": g} for n, g in store.soundstage_projects()],
@@ -521,15 +550,18 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     @app.post(f"{api}/project/duplicate", include_in_schema=False)
     @guarded
     def duplicate_project(name: str, request: Request, body: dict = Body(default={})):
-        """Clone a Soundstage project's script, cast, sounds, and settings into a new project."""
+        """Clone a Soundstage project's script, cast, sounds, settings, and visual sidecars into a new project."""
+        from h3_app.soundstage.projects import clone_project_assets
+
         owner = owner_of(request)
         new_name = " ".join(str(body.get("new_name") or "").split()) or f"{name} (copy)"
         with project_lock(name):
-            cloned, _ = store.soundstage_project(name)
+            cloned, source_result = store.soundstage_project(name)
         for ephemeral in ("_prepare_digest", "_prepare_revision", "_writer_proposal", "applied_music"):
             cloned.pop(ephemeral, None)
         with project_lock(new_name):
             store.create_soundstage_project(new_name, cloned)
+            clone_project_assets(name, source_result, new_name, _assets_root())
         return {
             **payload(owner, new_name),
             "projects": [{"name": n, "generated": g} for n, g in store.soundstage_projects()],
@@ -538,18 +570,27 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     @app.delete(f"{api}/project", include_in_schema=False)
     @guarded
     def delete_project(name: str, request: Request):
-        """Delete a Soundstage project and clean up orphaned pre-speech plan/stills."""
-        import shutil
+        """Delete a Soundstage project and clean up orphaned pre- and post-speech sidecar trees."""
+        from h3_app.soundstage.projects import purge_project_assets
+
         owner = owner_of(request)
         with admission_lock:
             if example_blocked(owner, name):
                 raise H3Error("Wait for the project's active run to finish before deleting.")
             with project_lock(name):
+                try:
+                    _, old_result = store.soundstage_project(name)
+                except ValueError:
+                    old_result = None
                 store.delete_soundstage_project(name)
-                old_plan, old_stills = _plan_sidecar_paths(name)
-                old_plan.unlink(missing_ok=True)
-                if old_stills.is_dir():
-                    shutil.rmtree(old_stills, ignore_errors=True)
+                other_results = []
+                for other_name, generated in store.soundstage_projects():
+                    if generated:
+                        try:
+                            other_results.append(store.soundstage_project(other_name)[1])
+                        except ValueError:
+                            continue
+                purge_project_assets(name, old_result, _assets_root(), other_project_results=other_results)
         return {"deleted": name, "projects": [{"name": n, "generated": g} for n, g in store.soundstage_projects()]}
 
     @app.post(f"{api}/project/prepare", include_in_schema=False)
@@ -851,154 +892,18 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                    ))
         return {"run": run_payload(owner, name)}
 
-    def _sync_applied_music(name: str, data: dict, result) -> None:
-        """Apply music setting changes to an existing mix immediately on CPU when no new track is needed."""
-        if not result or not Path(result).is_file():
-            return
-        soundtrack = desired_music(data)
-        if needs_music_clip(clips, soundtrack):
-            return
-        try:
-            publish_mix(store, name, result, soundtrack, clips, stopped=lambda: False)
-        except H3Error:
-            pass
-
-    @app.patch(f"{api}/project/music", include_in_schema=False)
-    @guarded
-    def save_music_settings(name: str, request: Request, body: dict = Body(...)):
-        owner = owner_of(request)
-        with editing(store, name) as data:
-            settings = music_settings(data)
-            if any(key in body and body[key] is None for key in settings):
-                raise H3Error("Set a volume from 0 to 100 and choose whether to duck the music.")
-            apply_fields(settings, body, {"music_enabled": bool, "music_volume": int, "music_ducking": bool},
-                         {"music_volume": (0, 100)})
-            if "music_model" in body and body["music_model"]:
-                raw_m = str(body["music_model"]).strip().lower()
-                if raw_m in audio_music.BACKGROUND_MUSIC_MODEL_IDS:
-                    data["music_model"] = raw_m
-            remember_applied_music(data)
-            data.update(settings)
-        data, result = project(name)
-        _sync_applied_music(name, data, result)
-        return payload(owner, name)
-
-    @app.post(f"{api}/project/music/upload", include_in_schema=False)
-    @guarded
-    async def upload_project_music(
-        name: str,
-        request: Request,
-        music_name: str = Form(""),
-        description: str = Form(""),
-        save_to_library: bool = Form(True),
-        file: UploadFile = File(...),
-    ):
-        owner = owner_of(request)
-        with admission_lock:
-            if runs.active(owner, name) or (video_runs is not None and video_runs.active(owner, name)):
-                raise H3Error("Wait for the project’s current run to finish.")
-            _, result = project(name)
-        suffix = Path(file.filename or "music.wav").suffix.lower() or ".wav"
-        if suffix not in preset_files.AUDIO_SUFFIXES:
-            raise H3Error("Upload a WAV, FLAC, MP3, OGG, M4A, AAC, Opus or WebM audio track.")
-        stem = Path(file.filename or "Background Music").stem
-        with tempfile.TemporaryDirectory(prefix="soundstage-bgm-up-") as tmp:
-            raw_path = Path(tmp) / f"upload{suffix}"
-            written = 0
-            with raw_path.open("wb") as out:
-                while chunk := file.file.read(1024 * 256):
-                    written += len(chunk)
-                    if written > 100 * 1024 * 1024:
-                        raise H3Error("Background music upload exceeds the 100 MB limit.")
-                    out.write(chunk)
-            if written == 0:
-                raise H3Error("Uploaded audio file is empty.")
-            _track_name, saved_preset = attach_music_clip(
-                store,
-                name,
-                raw_path,
-                clips,
-                result=result,
-                model="upload",
-                prompt=description,
-                runtime=_resolved_runtime(),
-                save_to_library=save_to_library,
-                save_name=(music_name or "").strip() or stem,
-            )
-        msg = (
-            f'Uploaded background music and saved "{saved_preset}" to the shared library.'
-            if saved_preset
-            else "Uploaded background music to this project."
-        )
-        return {**payload(owner, name), "message": msg, "saved_preset": saved_preset}
-
-    @app.post(f"{api}/project/music/apply", include_in_schema=False)
-    @guarded
-    def apply_project_music(name: str, request: Request, body: dict = Body(...)):
-        owner = owner_of(request)
-        with admission_lock:
-            if runs.active(owner, name) or (video_runs is not None and video_runs.active(owner, name)):
-                raise H3Error("Wait for the project’s current run to finish.")
-            _, result = project(name)
-        preset_name = str(body.get("preset_name") or body.get("name") or "").strip()
-        preset = bgm_store.load_background_music(preset_name, _resolved_runtime())
-        attach_music_clip(
-            store,
-            name,
-            preset.audio,
-            clips,
-            result=result,
-            model=preset.model or "upload",
-            preset_name=preset.name,
-            prompt=preset.description,
-        )
-        return {**payload(owner, name), "message": f'Applied saved background music "{preset.name}".'}
-
-    @app.post(f"{api}/project/music/save-preset", include_in_schema=False)
-    @guarded
-    def save_project_music_preset(name: str, request: Request, body: dict = Body(default={})):
-        owner = owner_of(request)
-        data, _ = project(name)
-        track = music_clip(clips, data)
-        if track is None:
-            raise H3Error("Generate or upload a background music track before saving it to the library.")
-        preset_name = str(body.get("name") or data.get("music_preset") or data.get("title") or name or "Background Music").strip()
-        description = str(body.get("description") if "description" in body else data.get("music_prompt") or "")
-        model = str(data.get("music_model") or "music")
-        source = "uploaded" if model == "upload" else "generated"
-        saved = bgm_store.save_background_music(
-            preset_name,
-            track,
-            _resolved_runtime(),
-            description=description,
-            model=model,
-            source=source,
-        )
-        with editing(store, name) as latest:
-            latest["music_preset"] = saved.name
-            if description.strip():
-                latest["music_prompt"] = description.strip()[:2000]
-        return {
-            **payload(owner, name),
-            "saved": bgm_store.serialize_background_music(saved),
-            "message": f'Saved "{saved.name}" to the shared background music library.',
-        }
-
-    @app.delete(f"{api}/project/music", include_in_schema=False)
-    @guarded
-    def remove_music(name: str, request: Request):
-        owner = owner_of(request)
-        with admission_lock:
-            if runs.active(owner, name) or (video_runs is not None and video_runs.active(owner, name)):
-                raise H3Error("Wait for the project’s current run to finish.")
-            with editing(store, name) as data:
-                remember_applied_music(data)
-                data.pop(MUSIC_FIELD, None)
-                data.pop("music_preset", None)
-                data["music_enabled"] = False
-        data, result = project(name)
-        _sync_applied_music(name, data, result)
-        return payload(owner, name)
+    install_music_routes(
+        app,
+        api=api,
+        store=store,
+        clips=clips,
+        admission_lock=admission_lock,
+        runs=runs,
+        video_runs=video_runs,
+        project=project,
+        payload=payload,
+        resolved_runtime=_resolved_runtime,
+    )
 
     def speak_job(run, owner: str, session, name: str, action: str, line=None, body=None) -> None:
         """Speak, remix or regenerate a line from the project as it is saved now."""
@@ -1147,7 +1052,13 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         body = dict(body or {})
         illustrate = body.get("illustrate")
         illustrate = data.get("auto_illustrate", False) if illustrate is None else bool(illustrate)
-        if illustrate and (video_export is None or not video_export.engines):
+        raw_stages = body.get("stages")
+        active_stages = (
+            {str(s) for s in raw_stages}
+            if isinstance(raw_stages, (list, tuple, set)) and raw_stages
+            else {"prepare", "cast_and_audio", "speech", "illustrate"}
+        )
+        if illustrate and "illustrate" in active_stages and (video_export is None or not video_export.engines):
             raise H3Error("No image model is available for automatic illustrations.")
 
         def stopped(run) -> bool:
@@ -1157,35 +1068,38 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
 
         def work(run):
             data, previous = project(name)
-            planned = can_reuse_script(data, previous, runtime_config)
-            if data.get("prepared") or planned:
-                run.status = "Using the saved script with its wording corrections." if planned else "Using the prepared script."
-            else:
-                run.status = "Rewriting the script…"
-                _, status, refused = rewrite_project(actions, store, name, body, clip)
-                run.revision += 1
-                if refused:
-                    run.error = "The writer stopped: " + status.removeprefix(SOUNDSTAGE_PROMPT_FAILED).strip()
+            if "prepare" in active_stages:
+                planned = can_reuse_script(data, previous, runtime_config)
+                if data.get("prepared") or planned:
+                    run.status = "Using the saved script with its wording corrections." if planned else "Using the prepared script."
+                else:
+                    run.status = "Rewriting the script…"
+                    _, status, refused = rewrite_project(actions, store, name, body, clip)
+                    run.revision += 1
+                    if refused:
+                        run.error = "The writer stopped: " + status.removeprefix(SOUNDSTAGE_PROMPT_FAILED).strip()
+                        return
+                if stopped(run):
                     return
-            if stopped(run):
-                return
-            run.stage, run.status = "cast", "Making the missing voices and sounds…"
-            # Speakers the group already has a voice for (saved by an earlier chapter, say) reuse it.
-            cast_jobs.match_all(name)
-            data, _ = project(name)
-            _, family, callback, values = cast_jobs.job_for(data, "prepare")
-            cast_jobs.execute(run, owner, session, name, "prepare", None, family, callback, values, expected=data)
-            if run.error or stopped(run):
-                return
-            # The cast job's own summary is in the slots' notes; Auto's message is only what it saved.
-            run.message = cast_jobs.save_all(name) if data.get("auto_save_speakers") else None
-            if stopped(run):
-                return
-            run.stage, run.status, run.job_id = "speak", "Speaking…", None
-            speak_job(run, owner, session, name, GENERATE, body=body)
-            if run.error or stopped(run):
-                return
-            if illustrate:
+            if "cast_and_audio" in active_stages:
+                run.stage, run.status = "cast", "Making the missing voices and sounds…"
+                # Speakers the group already has a voice for (saved by an earlier chapter, say) reuse it.
+                cast_jobs.match_all(name)
+                data, _ = project(name)
+                _, family, callback, values = cast_jobs.job_for(data, "prepare")
+                cast_jobs.execute(run, owner, session, name, "prepare", None, family, callback, values, expected=data)
+                if run.error or stopped(run):
+                    return
+                # The cast job's own summary is in the slots' notes; Auto's message is only what it saved.
+                run.message = cast_jobs.save_all(name) if data.get("auto_save_speakers") else None
+                if stopped(run):
+                    return
+            if "speech" in active_stages:
+                run.stage, run.status, run.job_id = "speak", "Speaking…", None
+                speak_job(run, owner, session, name, GENERATE, body=body)
+                if run.error or stopped(run):
+                    return
+            if illustrate and "illustrate" in active_stages:
                 video_runs.produce(run, owner, name, session, body)
                 if run.error or stopped(run):
                     return
@@ -1239,7 +1153,14 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         if not isinstance(names, list):
             raise H3Error("Select at least one project to produce.")
         writer = body.get("writer") if isinstance(body.get("writer"), dict) else {}
-        batches.start(owner, names, session_of(request), writer, illustrate=body.get("illustrate"))
+        batches.start(
+            owner,
+            names,
+            session_of(request),
+            writer,
+            illustrate=body.get("illustrate"),
+            strategy=body.get("strategy"),
+        )
         return {"batch": batch_payload(owner)}
 
     @app.post(f"{api}/batch/stop", include_in_schema=False)
@@ -1309,150 +1230,57 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 message = interrupt(session_of(request), family=run.family or "drama3", job_id=run.job_id)
         return {"message": message, "run": run_payload(owner, name)}
 
-    def _is_soundstage_busy(project_id: str) -> str | None:
-        if any(item.storyboard_id == project_id and item.finished_at is None for item in runs.items.values()):
-            return "Wait for speaking to finish before clearing history takes."
-        if video_runs is not None and any(
-            item.storyboard_id == project_id and item.finished_at is None for item in video_runs.items.values()
-        ):
-            return "Wait for illustration rendering to finish before clearing history takes."
-        if cast_jobs is not None and any(
-            item.storyboard_id == project_id and item.finished_at is None for item in cast_jobs.runs.items.values()
-        ):
-            return "Wait for voice and sound generation to finish before clearing history takes."
-        return None
-
-    # --- Virtual Host (`.bcpuppet`) Shared Store, Routes & Lip-Sync Tracks ---
-    from h3_app.virtual_hosts import store as virtual_host_store
-    from ..virtual_hosts import routes as virtual_host_routes
-
-    avatar_runs = Runs(busy="An avatar creation job is already running.", shared=True)
-    avatar_run_progress: dict[str, dict[str, Any]] = {}
-
-    def _avatar_store() -> virtual_host_store.VirtualHostStore:
-        return virtual_host_store.VirtualHostStore.for_runtime(_resolved_runtime())
-
-    def _set_avatar_run_progress(run_id: str, *, stage: str | None = None, percent: int | None = None) -> None:
-        with avatar_runs.lock:
-            entry = avatar_run_progress.setdefault(run_id, {})
-            if stage is not None:
-                entry["stage"] = stage
-                run = avatar_runs.items.get(run_id)
-                if run is not None:
-                    run.status = stage
-            if percent is not None:
-                entry["percent"] = max(0, min(100, int(percent)))
-
-    def _public_avatar_run(run: PageRun, project_id: str) -> dict[str, Any]:
-        prog = avatar_run_progress.get(run.id) or {}
-        return {
-            **run.public(project_id),
-            "stage": prog.get("stage") or run.status,
-            "percent": prog.get("percent"),
-            "result": getattr(run, "result", None),
-        }
-
-    def _launch_avatar_job(*, owner: str, session: Any, project_id: str, kind: str,
-                           family: str, values: list[Any], status: str, work_gen: Callable) -> PageRun:
-        run = PageRun(owner, project_id, kind)
-        run.family = family
-        run.status = status
-        run.result = None
-
-        def _work(active_run: PageRun) -> None:
-            for msg in work_gen(active_run):
-                if isinstance(msg, str) and msg:
-                    active_run.status = msg
-            active_run.revision += 1
-
-        avatar_runs.start(run, _work)
-        return run
-
-    def _assign_avatar(owner: str, pid: str, role: str, avatar_id: str) -> dict[str, Any]:
-        if not pid or not role:
-            return {}
-        raw_slot = role.split(":", 1)[1] if ":" in role else role
-        try:
-            slot = int(raw_slot)
-        except ValueError:
-            return {}
-        if slot < 0:
-            return {}
-
-        def _bind(data: dict) -> None:
-            data[f"voice_{slot}_avatar_id"] = str(avatar_id or "").strip()
-            if avatar_id:
-                data[f"voice_{slot}_avatar_enabled"] = True
-
-        with editing(store, pid) as data:
-            _bind(data)
-        return payload(owner, pid)
-
-    _gen_services_fn = getattr(getattr(video_export, "deps", None), "generation_services", None)
-    _avatar_services = SimpleNamespace(
-        runtime=_resolved_runtime,
-        generation_services=_gen_services_fn,
-        library=library,
-        free_gpu=free_gpu or (lambda: None),
-    )
-
-    virtual_host_routes.install_avatar_routes(
+    install_production_tool_routes(
         app,
         api=api,
-        avatar_store=_avatar_store,
-        assign=_assign_avatar,
-        services=_avatar_services,
-        launch_job=_launch_avatar_job,
-        set_run_progress=_set_avatar_run_progress,
-        public_run=_public_avatar_run,
+        store=store,
+        video_export=video_export,
+        runtime_config=_resolved_runtime,
+        project=project,
     )
 
-    @app.get(f"{api}/runs/{{run_id}}", include_in_schema=False)
-    @guarded
-    def read_avatar_run(run_id: str, request: Request):
-        owner = owner_of(request)
+    avatar_runs = install_soundstage_avatar_routes(
+        app,
+        api=api,
+        store=store,
+        video_export=video_export,
+        library=library,
+        free_gpu=free_gpu,
+        takes_dir=takes_dir,
+        project=project,
+        payload=payload,
+        resolved_runtime=_resolved_runtime,
+        mix_version=_mix_version,
+        media_cache=_media_cache,
+    )
+
+    def _is_soundstage_busy(project_id: str) -> str | None:
+        with runs.lock:
+            if any(item.storyboard_id == project_id and item.finished_at is None for item in runs.items.values()):
+                return "Wait for speaking to finish before clearing history takes."
+        if video_runs is not None:
+            with video_runs.lock:
+                if any(
+                    item.storyboard_id == project_id and item.finished_at is None for item in video_runs.items.values()
+                ):
+                    return "Wait for illustration rendering to finish before clearing history takes."
+        if cast_jobs is not None:
+            with cast_jobs.runs.lock:
+                if any(
+                    item.storyboard_id == project_id and item.finished_at is None for item in cast_jobs.runs.items.values()
+                ):
+                    return "Wait for voice and sound generation to finish before clearing history takes."
         with avatar_runs.lock:
-            run = avatar_runs.items.get(run_id)
-            if run is None or run.owner != owner:
-                return not_found("Run not found.")
-            return {"run": _public_avatar_run(run, run.storyboard_id)}
-
-    avatar_tracks_cache: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
-    avatar_tracks_lock = RLock()
-
-    @app.get(f"{api}/avatar-tracks", include_in_schema=False)
-    @guarded
-    def soundstage_avatar_tracks(name: str, request: Request):
-        owner_of(request)
-        data, result = project(name)
-        if not result:
-            return not_found("Speak the project first.")
-        soundtrack = applied_music(data)
-        audio_path = Path(mixed_audio(result, soundtrack, clips))
-        version = _mix_version(result, music_mix_id(soundtrack))
-        cache_hdr = _media_cache(request, version)
-        audio_ver = file_version(audio_path)
-        cache_key = (str(audio_path), audio_ver, version)
-        etag = f'"{hashlib.sha256(f"ss-tracks:{version}:{audio_ver}".encode()).hexdigest()[:24]}"'
-        with avatar_tracks_lock:
-            cached = avatar_tracks_cache.get(cache_key)
-            if cached is not None:
-                avatar_tracks_cache.move_to_end(cache_key)
-        if cached is None:
-            lines = timeline_payload(result_settings(result))["lines"]
-            tracks = virtual_host_store.build_soundstage_avatar_tracks(audio_path, lines)
-            cached = json.dumps(tracks, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            with avatar_tracks_lock:
-                avatar_tracks_cache[cache_key] = cached
-                avatar_tracks_cache.move_to_end(cache_key)
-                while len(avatar_tracks_cache) > 24:
-                    avatar_tracks_cache.popitem(last=False)
-        return conditional_response(
-            request,
-            cached,
-            media_type="application/json",
-            etag=etag,
-            cache=cache_hdr,
-        )
+            if any(item.storyboard_id == project_id and item.finished_at is None for item in avatar_runs.items.values()):
+                return "Wait for avatar generation to finish before clearing history takes."
+        with batches.lock:
+            active_states = (WAITING, *batches.working)
+            if any(
+                queue.finished_at is None
+                and any(item.key == project_id and item.state in active_states for item in queue.items)
+                for queue in batches.queues.values()
+            ):
+                return "Wait for the queued batch production to finish before clearing history takes."
+        return None
 
     register_project_busy_check(app, "soundstage", _is_soundstage_busy)

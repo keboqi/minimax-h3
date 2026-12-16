@@ -58,6 +58,14 @@ class SoundstageAvatarsTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.addCleanup(setattr, JOBS, "store", JOBS.store)
+        with JOBS.lock:
+            saved_records = dict(JOBS.records)
+            JOBS.records.clear()
+        def _restore_jobs():
+            with JOBS.lock:
+                JOBS.records.clear()
+                JOBS.records.update(saved_records)
+        self.addCleanup(_restore_jobs)
         self.store = JOBS.store = WorkspaceStore(self.root / "state")
         self.runtime = type("RT", (), {"output_dir": self.root, "outputs_dir": self.root, "script_dir": Path.cwd()})()
         self.store.save_soundstage_project("Demo", {
@@ -176,6 +184,51 @@ class SoundstageAvatarsTests(unittest.TestCase):
         self.assertEqual(leo_m[12], 0.0)
         self.assertGreater(leo_m[45], 0.1)
 
+    def test_build_soundstage_avatar_tracks_uses_dry_takes_without_bgm_bleed(self):
+        sr = 24000
+        # Full mixed master has loud BGM/SFX across the ENTIRE 2.0s timeline (even during Mia's silent hold!)
+        t_mix = np.linspace(0, 2.0, sr * 2, endpoint=False, dtype=np.float32)
+        loud_bgm = (0.6 * np.sin(2 * np.pi * 300.0 * t_mix)).astype(np.float32)
+        mix_wav = self.root / "loud_bgm_mix.wav"
+        with wave.open(str(mix_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes((np.clip(loud_bgm, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes())
+
+        # Dry take for Mia: 0.4s voiced tone, then 0.6s DEAD SILENCE (e.g. <#0.6#> hold), then 0.4s voiced tone.
+        takes_dir = self.root / "dry_takes"
+        takes_dir.mkdir(exist_ok=True)
+        dry_mia = np.zeros(int(sr * 1.4), dtype=np.float32)
+        t_seg = np.linspace(0, 0.4, int(sr * 0.4), endpoint=False, dtype=np.float32)
+        dry_mia[: int(sr * 0.4)] = 0.35 * np.sin(2 * np.pi * 440.0 * t_seg)
+        dry_mia[int(sr * 1.0) :] = 0.35 * np.sin(2 * np.pi * 440.0 * t_seg)
+        with wave.open(str(takes_dir / "take_mia_01.wav"), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes((np.clip(dry_mia, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes())
+
+        chunks = [
+            {
+                "name": "Mia",
+                "take": "take_mia_01",
+                "start": 0.2,
+                "end": 1.6,
+                "lines": [{"text": "Wait... now!", "start": 0.2, "end": 1.6}],
+            }
+        ]
+        lines = [{"speaker": "Mia", "start": 0.2, "end": 1.6, "text": "Wait... now!"}]
+        tracks = vh_store.build_soundstage_avatar_tracks(
+            mix_wav, lines, fps=30, chunks=chunks, takes_dir=takes_dir, duration_s=2.0
+        )
+        self.assertEqual(tracks["source"], "dry_takes")
+        mia_m = tracks["speakers"]["mia"]["mouth"]
+        # Voiced at t=0.4s (frame 12) and t=1.4s (frame 42), but silent at t=0.9s (frame 27) despite loud BGM!
+        self.assertGreater(mia_m[12], 0.1)
+        self.assertLess(mia_m[27], 0.02)
+        self.assertGreater(mia_m[42], 0.1)
+
     def test_timeline_payload_preserves_bracket_cues_without_polluting_subtitles(self):
         from h3_ui.soundstage.page_common import timeline_payload
 
@@ -209,6 +262,87 @@ class SoundstageAvatarsTests(unittest.TestCase):
         self.assertNotIn("cues", tl["lines"][1])
         self.assertEqual(tl["lines"][2]["text"], "We had no choice, Elena.")
         self.assertEqual(tl["lines"][2]["cues"], "[heavy with regret] [sighs]")
+
+    def test_avatar_run_uses_progress_runs_and_blocks_take_cleanup_while_active(self):
+        import threading
+        import time
+        from unittest.mock import patch
+
+        from h3_app.errors import H3Error
+        from h3_app.take_cleanup import ensure_project_idle
+        from h3_app.virtual_hosts import creator
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def _fake_base(*, avatar_root, report=None, **_kwargs):
+            if report:
+                report("Painting portrait…")
+            started.set()
+            release.wait(timeout=5.0)
+            draft_dir = avatar_root / "drafts" / "draft-test"
+            draft_dir.mkdir(parents=True, exist_ok=True)
+            (draft_dir / "base.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            return {"draft_id": "draft-test", "prompt": "Demo"}
+
+        with (
+            patch.object(creator, "image_model_available", return_value=True),
+            patch.object(creator, "generate_base_avatar", side_effect=_fake_base),
+        ):
+            r = self.client.post(
+                "/soundstage/api/avatars/create/base",
+                data={"prompt": "Host portrait", "base_model": "gpt_image", "project_id": "Demo"},
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+            run_id = r.json()["run"]["id"]
+            self.assertTrue(started.wait(timeout=5.0))
+            try:
+                with self.assertRaisesRegex(H3Error, "avatar generation"):
+                    ensure_project_idle("soundstage", "Demo")
+                mid = self.client.get(f"/soundstage/api/runs/{run_id}")
+                self.assertEqual(mid.status_code, 200)
+                mid_run = mid.json()["run"]
+                self.assertTrue(mid_run["active"])
+                self.assertEqual(mid_run["progress"]["stage"], "Painting portrait…")
+                self.assertEqual(mid_run["progress"]["percent"], 15)
+            finally:
+                release.set()
+
+            for _ in range(50):
+                done = self.client.get(f"/soundstage/api/runs/{run_id}").json()["run"]
+                if not done["active"]:
+                    break
+                time.sleep(0.05)
+            self.assertFalse(done["active"])
+            self.assertEqual(done["progress"]["percent"], 100)
+            self.assertEqual(done["result"]["draft"]["draft_id"], "draft-test")
+            # Once finished, take cleanup is no longer blocked.
+            ensure_project_idle("soundstage", "Demo")
+
+    def test_batch_queue_blocks_take_cleanup_for_queued_project(self):
+        from h3_app.errors import H3Error
+        from h3_app.take_cleanup import ensure_project_idle
+        from h3_ui.page_queue import QueueItem, RunQueue
+
+        # Grab the batches instance bound to the registered busy check via closure inspection.
+        from h3_app.take_cleanup import _BUSY_CHECKS
+
+        check = _BUSY_CHECKS[self.app]["soundstage"]
+        batches = next(
+            cell.cell_contents
+            for cell in (check.__closure__ or ())
+            if hasattr(cell.cell_contents, "queues") and hasattr(cell.cell_contents, "working")
+        )
+        queue = RunQueue(owner="tester", items=[QueueItem("Demo", "Demo")], session=None)
+        with batches.lock:
+            batches.queues["tester"] = queue
+        try:
+            with self.assertRaisesRegex(H3Error, "queued batch"):
+                ensure_project_idle("soundstage", "Demo")
+        finally:
+            with batches.lock:
+                batches.queues.pop("tester", None)
+        ensure_project_idle("soundstage", "Demo")
 
 
 if __name__ == "__main__":

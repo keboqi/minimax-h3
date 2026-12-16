@@ -16,8 +16,8 @@ class ProgressRun(PageRun):
 
 
 class ProgressRuns(Runs):
-    def __init__(self, busy: str, *, scenes: bool = False):
-        super().__init__(busy=busy)
+    def __init__(self, busy: str, *, scenes: bool = False, shared: bool = False):
+        super().__init__(busy=busy, shared=shared)
         self.scenes = scenes
 
     def update(self, run_id: str, *, stage: str | None = None, current: int | None = None,

@@ -667,6 +667,24 @@ test("single-shot effects edit supports AI enhance direction, auto-segment contr
   compareBtn().onclick();
   assert.equal(text(compareBtn()), "Compare before");
 
+  // Focus pins select actual segments and preserve start/end order on save.
+  Object.assign(shot.regions[0], {box: [0, 0, 0.45, 1], depth_m: 2});
+  Object.assign(shot.regions[1], {box: [0.55, 0, 1, 1], depth_m: 6});
+  pass.render(true);
+  for (const [label, x] of [["Focus start", 20], ["Focus end", 80]]) {
+    const stage = walk(dialog).find(n => n.class?.includes("video-stage pass-preview"));
+    stage.classList = {toggle() {}};
+    stage.getBoundingClientRect = () => ({left: 0, top: 0, width: 100, height: 50});
+    const controls = walk(dialog).find(n => n.class === "pass-focus-controls");
+    for (const button of controls.children) button.setAttribute = () => {};
+    controls.children.find(button => text(button) === label).onclick();
+    stage.onclick({clientX: x, clientY: 25});
+  }
+  assert.deepEqual(walk(dialog).filter(n => n.class === "pass-focus-pin").map(text), ["A", "B"]);
+  await walk(dialog).find(n => n.tag === "button" && text(n) === "Save shot effects").onclick();
+  assert.deepEqual(calls.at(-1)[1].effects[0].focus_regions, ["region_1", "custom_1"]);
+  dialog.showModal();
+
   // Discard restores pre-proposal draftSets (1 set · 1 / 16 effects) and calls dismiss_proposal.
   const discardBtn = walk(dialog).find((n) => n.tag === "button" && text(n) === "Discard");
   shot.proposal = null;
@@ -1082,7 +1100,7 @@ test("single-region focus_regions locks focus, keeps depth/center alignment, gat
   assert.ok(effectsSrc.includes("probeWebGPU(repaintLast, { layers: true })"));
   assert.ok(webgpuSrc.includes("memo.invMin === invMin"));
   assert.ok(webgpuSrc.includes("l.focus_regions?.length"));
-  assert.ok(webgpuSrc.replace(/\r\n/g, "\n").includes("finally {\n    layerPassOps.length = 0;\n    resolvedLayers.length = 0;\n  }"));
+  assert.ok(webgpuSrc.replace(/\r\n/g, "\n").includes("finally {\n    renderTargets.trim();\n    layerPassOps.length = 0;\n    resolvedLayers.length = 0;\n  }"));
 });
 
 test("WebGPU pipeline preserves highlights in linear light, jitters floor splashes, avoids 720p cap, and prompts respect baked lighting", async () => {
@@ -1096,7 +1114,7 @@ test("WebGPU pipeline preserves highlights in linear light, jitters floor splash
   assert.ok(WGSL.includes("fn linearToSrgb("));
   assert.ok(WGSL.includes("fn loadExactTexel("));
   assert.ok(WGSL.includes("hiProtect"));
-  assert.ok(WGSL.includes("compoundDamp"));
+  assert.ok(WGSL.includes("ambientShare"));
   assert.ok(WGSL.includes("let jitter = (rndPos - vec2f(0.5)) * 0.50;"));
 
   assert.ok(webgpuSrc.includes('syncRenderTarget(`${prefix}A`, w, h, "rgba16float")'));
@@ -1815,7 +1833,7 @@ test("effects_presets decouples Canvas 2D and memoizes light styles, region chai
   assert.deepEqual(ops, []);
 });
 
-test("WebGPU engine compiles pipelines in one parallel wave, caches multi-layer base/lens passes, and reuses paused temporal frames", async (t) => {
+test("WebGPU engine defers layered pipelines, caches multi-layer base/lens passes, and reuses paused temporal frames", async (t) => {
   const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   const prevBufUsage = Object.getOwnPropertyDescriptor(globalThis, "GPUBufferUsage");
   const prevTexUsage = Object.getOwnPropertyDescriptor(globalThis, "GPUTextureUsage");
@@ -1828,6 +1846,7 @@ test("WebGPU engine compiles pipelines in one parallel wave, caches multi-layer 
   Object.defineProperty(globalThis, "devicePixelRatio", {value: 1, configurable: true});
 
   let pendingResolvers = [];
+  const fragments = [];
   let pipelinesStartedBeforeResolve = 0;
   let pipelinesResolved = 0;
   const executedFrames = [];
@@ -1848,6 +1867,7 @@ test("WebGPU engine compiles pipelines in one parallel wave, caches multi-layer 
       destroy() {},
     }),
     createRenderPipelineAsync: (desc) => {
+      fragments.push(desc.fragment);
       if (pipelinesResolved === 0) pipelinesStartedBeforeResolve++;
       return new Promise((resolve) => {
         pendingResolvers.push(() => {
@@ -1901,12 +1921,20 @@ test("WebGPU engine compiles pipelines in one parallel wave, caches multi-layer 
   });
 
   const webgpu = await import(`../h3_ui/soundstage/page/effects_webgpu.js?mock=${Date.now()}`);
-  const probe = webgpu.probeWebGPU(null, {layers: true});
+  const probe = webgpu.probeWebGPU();
   await new Promise((r) => setTimeout(r, 0));
-  assert.equal(pipelinesStartedBeforeResolve, 16, "all 16 WebGPU pipelines should compile in one parallel Promise.all wave");
+  assert.equal(pipelinesStartedBeforeResolve, 1);
+  assert.equal(fragments[0].constants.OVERLAY_ONLY, 1);
   for (const resolve of pendingResolvers) resolve();
   pendingResolvers = [];
   assert.equal(await probe, true);
+  const layersReady = webgpu.probeWebGPU(null, {layers: true});
+  const concurrent = webgpu.probeWebGPU(null, {layers: true});
+  assert.deepEqual(fragments.filter(f => f.entryPoint === "fsRefineDepth").map(f => f.constants.DEPTH_AXIS), [0, 1]);
+  assert.deepEqual(fragments.filter(f => f.entryPoint === "fsMask").map(f => f.targets[0].format), ["r8unorm"]);
+  assert.equal(new Set(fragments.map(f => f.entryPoint + JSON.stringify(f.constants))).size, fragments.length);
+  for (const resolve of pendingResolvers) resolve();
+  assert.ok(await layersReady && await concurrent);
 
   const gpuCtx = {
     configure() {},
@@ -1948,6 +1976,7 @@ test("WebGPU engine compiles pipelines in one parallel wave, caches multi-layer 
   assert.equal(webgpu.renderWebGPULayers(hostCanvas, twoLayers, 0.5, 640, 360, baseScene), true);
   assert.ok(executedFrames[0].includes("fsBase"));
   assert.ok(executedFrames[0].includes("fsLens"));
+  assert.equal(executedFrames[0].filter((p) => p === "fsRefineDepth").length, 2);
   assert.equal(executedFrames[0].filter((p) => p === "fsLayer").length, 2);
 
   // Frame 2 (same camera/focus, new time): skips BOTH fsBase and fsLens on multi-layer shot!
@@ -1978,6 +2007,13 @@ test("WebGPU engine compiles pipelines in one parallel wave, caches multi-layer 
   assert.ok(executedFrames[5].includes("fsVolume"));
   assert.ok(executedFrames[5].includes("fsVolumeResolve"));
   assert.ok(executedFrames[5].includes("fsTemporal"));
+  const moved = {...baseScene, cam: {...baseScene.cam, tx: 0.25, scale: 1.005}};
+  assert.ok(webgpu.renderWebGPULayers(hostCanvas, fogLayers, 1.066, 640, 360, moved));
+  assert.ok(executedFrames[6].includes("fsBase"));
+  assert.ok(executedFrames[6].includes("fsTemporal"));
+  assert.ok(webgpu.renderWebGPULayers(hostCanvas, fogLayers, 1.099, 640, 360,
+    {...moved, cam: {...moved.cam, tx: 10}}));
+  assert.ok(!executedFrames[7].includes("fsTemporal"));
 });
 
 test("export_gpu createStillPass caches CSS transform matrices and skips redundant uniform uploads", async (t) => {
@@ -2068,4 +2104,53 @@ test("export_gpu createStillPass caches CSS transform matrices and skips redunda
   assert.equal(computedStyleCalls, 2);
   assert.equal(uniformWrites, 2);
   pass.close();
+});
+
+test("render target pool trims least recently used textures after submission", async () => {
+  const {RenderTargetPool} = await import("../h3_ui/soundstage/page/effects_webgpu.js");
+  const destroyed = [];
+  const pool = new RenderTargetPool(64, (width, height, format) => {
+    const target = {width, height, format, texture: {destroy: () => destroyed.push(target)}};
+    return target;
+  });
+  const get = name => pool.acquire(name, 2, 2, "rgba16float");
+  const a = get("a"), b = get("b");
+  assert.equal(a, get("a"));
+  get("c");
+  assert.equal(pool.bytes, 96);
+  assert.equal(destroyed.length, 0);
+  pool.trim();
+  assert.deepEqual(destroyed, [b]);
+  assert.equal(pool.bytes, 64);
+  pool.acquire("a", 1, 1, "rgba8unorm");
+  assert.deepEqual(destroyed, [b, a]);
+  pool.trim(0);
+  assert.equal(pool.bytes, 0);
+});
+
+test("quick picker handoff preserves masked lights and carries unsaved choices", async () => {
+  const {mergeQuickSelection} = await import("../h3_ui/soundstage/page/effects_pass.js");
+  const light = {preset: "warm_glow", mode: "inside", region_id: "lamp", anchor_z: 2};
+  const layers = [light, {preset: "rain", mode: "full_frame"}];
+  const changes = {initial: ["rain"], selected: ["fog"]};
+  assert.deepEqual(mergeQuickSelection(layers, changes, {fog: {kind: "atmosphere"}}),
+    [light, {preset: "fog", mode: "full_frame"}]);
+  assert.equal(layers[1].preset, "rain");
+});
+
+test("PR 8 & PR 9: WGSL layer specialization overrides, Karis optical bokeh, disocclusion grain, and A/B split-wipe", async () => {
+  const {readFileSync} = await import("node:fs");
+  const shadersSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_shaders.js", import.meta.url), "utf8");
+  const webgpuSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_webgpu.js", import.meta.url), "utf8");
+  const passSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_pass.js", import.meta.url), "utf8");
+
+  assert.match(shadersSrc, /override LAYER_ATMO_ACTIVE:\s*bool\s*=\s*true;/);
+  assert.match(shadersSrc, /override LAYER_LIGHT_ACTIVE:\s*bool\s*=\s*true;/);
+  assert.match(shadersSrc, /override LAYER_HAS_DEPTH:\s*bool\s*=\s*true;/);
+  assert.match(shadersSrc, /disoccGrain/);
+  assert.match(shadersSrc, /catEyeMask/);
+  assert.match(webgpuSrc, /getSpecializedLayerPipeline/);
+  assert.match(webgpuSrc, /totalAuxiliaryTextureBytes/);
+  assert.match(passSrc, /pass-ab-raw/);
+  assert.match(passSrc, /A\/B Wipe/);
 });

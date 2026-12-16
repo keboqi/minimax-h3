@@ -73,8 +73,8 @@ from .text import (
     _language_code,
     _output_stem,
     _save_marks,
-    _stored_marks,
-    _take_mark,
+    stored_marks,
+    take_mark,
     apply_same_language_rule as apply_same_language_rule,
     dub_label,
     dub_language,
@@ -2066,10 +2066,10 @@ def _record_line_take_keys(session: sessions.Session, planned: list[_Line]) -> N
         return
 
     def change(latest: sessions.Session) -> None:
-        current = {_take_mark(line) for line in latest.segments}
-        marks = {mark: key for mark, key in _stored_marks(latest, LINE_TAKE_KEYS).items() if mark in current}
+        current = {take_mark(line) for line in latest.segments}
+        marks = {mark: key for mark, key in stored_marks(latest, LINE_TAKE_KEYS).items() if mark in current}
         for line in planned:
-            mark = _take_mark(line.segment)
+            mark = take_mark(line.segment)
             if line.take is not None and line.key:
                 marks[mark] = line.key
             else:
@@ -2083,13 +2083,13 @@ def _record_take_problems(session: sessions.Session, outcomes: dict[int, tuple[d
     """Mark lines whose new take failed, clear those that now have a good one, and drop stale marks."""
 
     def change(latest: sessions.Session) -> None:
-        current = {_take_mark(line) for line in latest.segments}
-        marks = {mark: reason for mark, reason in _stored_marks(latest, TAKE_PROBLEMS).items() if mark in current}
+        current = {take_mark(line) for line in latest.segments}
+        marks = {mark: reason for mark, reason in stored_marks(latest, TAKE_PROBLEMS).items() if mark in current}
         for segment, problem in outcomes.values():
             if problem:
-                marks[_take_mark(segment)] = problem
+                marks[take_mark(segment)] = problem
             else:
-                marks.pop(_take_mark(segment), None)
+                marks.pop(take_mark(segment), None)
         _save_marks(latest, TAKE_PROBLEMS, marks)
 
     sessions.modify(session, change)
@@ -2097,7 +2097,7 @@ def _record_take_problems(session: sessions.Session, outcomes: dict[int, tuple[d
 
 def _record_timing_problems(session: sessions.Session, planned: list[_Line]) -> None:
     """Replace the timing marks with this dub's: they describe its layout, not the takes."""
-    marks = {_take_mark(line.segment): line.timing_problem for line in planned if line.timing_problem}
+    marks = {take_mark(line.segment): line.timing_problem for line in planned if line.timing_problem}
     sessions.modify(session, lambda latest: _save_marks(latest, TIMING_PROBLEMS, marks))
 
 

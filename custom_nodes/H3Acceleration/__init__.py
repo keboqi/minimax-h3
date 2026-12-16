@@ -4191,14 +4191,16 @@ class H3EstimateDepthPro2:
                     memory = comfy.model_management.module_size(model) + comfy.model_management.minimum_inference_memory()
                     comfy.model_management.free_memory(memory, device)
                 model = model.to(device).eval()
-                batch_uint8 = (
-                    image[..., :3].detach().clamp(0.0, 1.0).mul(255.0).round().to(torch.uint8).cpu().numpy()
-                )
+                # Vectorized GPU preprocessing: normalize entire batch on-device once instead of
+                # round-tripping each image through CPU NumPy -> to_normalized_tensor one by one.
+                batch_rgb_gpu = image[..., :3].detach().to(device=device, dtype=torch.float32).clamp(0.0, 1.0)
+                batch_norm_gpu = batch_rgb_gpu.permute(0, 3, 1, 2).mul(2.0).sub(1.0)
+                batch_uint8 = batch_rgb_gpu.mul(255.0).round().to(torch.uint8).cpu().numpy()
                 with torch.no_grad():
                     for index in range(batch_uint8.shape[0]):
                         comfy.model_management.throw_exception_if_processing_interrupted()
                         rgb_np = batch_uint8[index]
-                        tensor = to_normalized_tensor(rgb_np, device)
+                        tensor = batch_norm_gpu[index].unsqueeze(0)
                         prediction = model.infer(tensor, f_px=None)
                         depth_np = prediction["depth"].detach().float().cpu().numpy()
                         focal_t = prediction.get("focallength_px")

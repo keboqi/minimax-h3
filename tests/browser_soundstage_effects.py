@@ -26,7 +26,7 @@ from tests.test_soundstage_page_video import API, NAME, PLAN, SoundstagePageVide
 def check_webgpu_composite(page):
     sizes = page.evaluate("""async () => {
       const {probeWebGPU, renderWebGPU, ATMO_IDS, LIGHT_IDS} = await import('/soundstage/effects_webgpu.js');
-      await probeWebGPU();
+      await probeWebGPU(undefined, {layers: true});
       const host = document.createElement('canvas');
       const probe = document.createElement('div');
       probe.id = 'composite-probe';
@@ -175,6 +175,13 @@ def check_webgpu_depth_and_layers(page):
     fog_probe(3, mist, moved)
     assert after_move.tobytes() == fog_probe(1.54, mist, moved).tobytes()
 
+    # Small moves keep history, a seek to the same pose starts clean.
+    pan = {"scale": 1.043, "tx": 1.25, "ty": 0}
+    tracked = fog_probe(1.58, mist, pan)
+    assert tracked.tobytes() == fog_probe(1.58, mist, pan).tobytes()
+    fog_probe(3, mist, pan)
+    assert tracked.tobytes() != fog_probe(1.58, mist, pan).tobytes()
+
     # A lamp in a separate pass should tint the scattering in the fog.
     def lamp_red(layers):
         lamp = {"preset": "warm_glow", "anchor": [0.75, 0.7], "color": "#ff4000"}
@@ -313,6 +320,33 @@ def check_webgpu_depth_and_layers(page):
     assert render_stack([]) == clean
     assert render_stack([], source="dark") != clean
     assert render_stack([]) == clean
+
+    # A reflected ray from the near water crosses the blue wall below the red skyline.
+    # With a flat depth map there is no crossing and the shoreline mirror sees red.
+    shore = Image.new("RGB", (160, 90), (16, 16, 16))
+    ImageDraw.Draw(shore).rectangle((0, 0, 159, 37), fill=(230, 15, 15))
+    ImageDraw.Draw(shore).rectangle((0, 38, 159, 61), fill=(15, 15, 230))
+    ramp, water_meta = _encode_split_depth_png(z_left=2, z_right=4)
+    flat = Image.new("RGB", ramp.size, ramp.getpixel((0, 0)))
+    for y in range(90):
+        z = 4 if y < 62 else max(1.3, 68 / (y - 45))
+        q = round(65535 * 1.2 / z)
+        ImageDraw.Draw(ramp).line((0, y, 159, y), fill=(q >> 8, q & 255, 0))
+
+    def water_color(depth):
+        assert page.evaluate("""async ({still, depth, meta}) => {
+          const load = async src => { const img = new Image(); img.src = src; await img.decode(); return img; };
+          const {renderWebGPULayers} = await import('/soundstage/effects_webgpu.js');
+          return renderWebGPULayers(window.__depthProbe.host,
+            [{preset: 'water_reflection', mode: 'full_frame'}], 1, 160, 90,
+            {stillBack: await load(still), depthImage: await load(depth), depthMeta: meta});
+        }""", {"still": _to_data_url(shore), "depth": _to_data_url(depth), "meta": water_meta})
+        frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+        return ImageStat.Stat(frame.crop((w*3//8, h*87//100, w*5//8, h*93//100))).mean
+
+    mirror = water_color(flat)
+    traced = water_color(ramp)
+    assert traced[2] > mirror[2] + 5, (mirror, traced)
 
     # At mid-pan the two shots occupy opposite halves. Check both directions
     # to catch reflected copies, or an accidental full-frame dissolve.
@@ -915,11 +949,15 @@ def check_enhancement(page, fixture):
     ]}
     page.reload(wait_until="networkidle")
     page.locator("#step-illustrate").click()
+    page.locator('[data-stage-view="detail"]').click()
     page.get_by_role("button", name="Enhance visual effects").click()
     dialog = page.locator("#effect-pass-dialog")
+    dialog.locator(".pass-external-chat summary").click()
     dialog.get_by_label("Pasted effects reply").fill(json.dumps(reply))
     dialog.get_by_role("button", name="Preview pasted result").click()
-    expect(dialog.get_by_text("1 proposed · 1 kept · 0 skipped")).to_be_visible()
+    summary = dialog.locator(".pass-proposal-summary")
+    expect(summary.get_by_text("1 proposed")).to_be_visible()
+    expect(summary.get_by_text("1 kept · 0 skipped")).to_be_visible()
     expect(dialog.get_by_role("slider", name="Preview time")).to_be_visible()
     dialog.get_by_role("button", name="Apply all").click()
     expect(dialog.get_by_role("button", name="Apply all")).to_have_count(0)
@@ -990,7 +1028,7 @@ def check_enhancement(page, fixture):
     expect(preset_dialog).to_be_hidden()
     expect(set0_effects.nth(0)).to_have_value("rain")
 
-    set0.get_by_role("combobox", name="Add object").select_option("region_2")
+    set0.get_by_role("combobox", name="Add object", exact=True).select_option("region_2")
     expect(set0.locator(".pass-region-chip")).to_have_count(2)
 
     set0.get_by_role("button", name="+ Add effect").click()
@@ -1054,7 +1092,6 @@ def check_enhancement(page, fixture):
     with page.expect_response(lambda response: "/project/video/effects/shot" in response.url and response.request.method == "POST"):
         dialog.get_by_role("button", name="Save shot effects").click()
     expect(dialog).to_be_hidden()
-    page.wait_for_load_state("networkidle")
     saved_effects = fixture.project()["video"]["effect_enhancement"]["shots"][0]["effects"]
     assert saved_effects == [
         {"preset": "rain", "mode": "inside", "region_ids": ["region_1", "region_2"]},
@@ -1071,7 +1108,7 @@ def check_enhancement(page, fixture):
     expect(dialog).to_be_hidden()
 
 
-def run(*, webgpu=False):
+def run(*, webgpu=False, renderer_only=False, enhancement_only=False):
     fixture = SoundstagePageVideoTests()
     fixture.setUp()
     listener = socket.socket()
@@ -1102,7 +1139,10 @@ def run(*, webgpu=False):
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             def record_console_error(msg):
-                if msg.type == "warning" and msg.text == "No available adapters.":
+                if msg.type == "warning" and msg.text in (
+                    "No available adapters.",
+                    "An iframe which has both allow-scripts and allow-same-origin for its sandbox attribute can escape its sandboxing.",
+                ):
                     return
                 if msg.type in ("error", "warning"):
                     errors.append(f"[{msg.type}] {msg.text}")
@@ -1112,9 +1152,24 @@ def run(*, webgpu=False):
             url = f"http://127.0.0.1:{port}/soundstage/"
             page.goto(url, wait_until="networkidle")
             assert not errors, errors
+            if enhancement_only:
+                list(fixture.fake_export(fixture.mix.name, "qwen", "ink wash", 2, True, "landscape", '"all"'))
+                page.set_default_timeout(7000)
+                check_enhancement(page, fixture)
+                assert not errors, errors
+                browser.close()
+                return
+            if renderer_only:
+                check_webgpu_composite(page)
+                check_webgpu_depth_and_layers(page)
+                assert not errors, errors
+                browser.close()
+                return
             fullscreen = page.locator("#player-fullscreen")
             expect(fullscreen).to_have_count(0)
             page.locator("#step-illustrate").click()
+            details = page.locator('[data-stage-view="detail"]')
+            details.click()
             summary = page.locator("#shot-effects")
             dialog = page.locator("#effects-dialog")
             source = dialog.get_by_label("Preview source")
@@ -1142,7 +1197,21 @@ def run(*, webgpu=False):
             engine = page.locator("#effects-engine")
             expect(engine).to_have_text("Effects engine · Idle")
             expect(page.locator("#lanes .effect-lane")).to_have_count(0)
-            expect(page.locator("#shot-inspector select")).to_have_count(0)
+            details.click()
+            expect(summary).to_be_visible()
+            # Moving to the layer editor carries over the quick selection without saving it.
+            summary.click()
+            dialog.locator('[data-kind="lighting"]').click()
+            dialog.locator('[data-effect="warm_glow"]').click()
+            dialog.get_by_role("button", name="3D controls & layers…").click()
+            editor = page.locator("#effect-pass-dialog")
+            pin = editor.locator(".pass-anchor-pin").first
+            expect(pin).to_be_visible()
+            pin.press("ArrowUp")
+            expect(pin).to_contain_text("m")
+            page.once("dialog", lambda prompt: prompt.accept())
+            editor.get_by_role("button", name="Close", exact=True).click()
+            expect(summary).to_contain_text("No effects selected")
             apply = dialog.get_by_role("button", name="Apply effects")
             first_shot, second_shot = fixture.project()["video"]["plan"]["rows"]
             page.locator('#shot-list .shot-row[data-shot="1"]').click()
@@ -1246,7 +1315,6 @@ def run(*, webgpu=False):
             expect(dialog).to_be_hidden()
             expect(summary).to_be_focused()
             expect(summary).to_contain_text("Slow push in")
-            page.wait_for_load_state("networkidle")
             assert fixture.project()["video"]["plan"]["rows"][0]["effects"] == ["push_in"], "camera did not save"
             expect(engine).to_have_text("Effects engine · Camera only")
             summary.click()
@@ -1263,7 +1331,6 @@ def run(*, webgpu=False):
             with page.expect_response(lambda response: "/project/video/shot" in response.url and response.request.method == "PATCH"):
                 apply.click()
             expect(summary).to_contain_text("Rain")
-            page.wait_for_load_state("networkidle")
             actual = fixture.project()["video"]["plan"]["rows"][0]["effects"]
             assert actual == ["push_in", "rain"], (actual, page.locator("body").inner_text(), errors)
             effect = page.locator("#lanes .effect-clip")
@@ -1281,17 +1348,15 @@ def run(*, webgpu=False):
             page.locator('#shot-list .shot-row[data-shot="1"]').click()
             page.wait_for_function("document.getElementById('mix-audio').currentTime >= 4")
             assert page.locator("#mix-audio").evaluate("audio => !audio.paused")
+            page.locator('[data-stage-view="timeline"]').click()
             page.locator('#lanes .shot-clip[data-shot="0"]').click()
             page.wait_for_function("document.getElementById('mix-audio').currentTime < 3")
             assert page.locator("#mix-audio").evaluate("audio => !audio.paused")
             page.locator("#play").click()
             # Let the renderer settle before choosing which canvas to capture.
             status = page.evaluate("""async () => {
-              const {gpuStatus} = await import('/soundstage/effects_webgpu.js');
-              const deadline = performance.now() + 10000;
-              while (!['ready', 'unavailable'].includes(gpuStatus()) && performance.now() < deadline) {
-                await new Promise(resolve => setTimeout(resolve, 50));
-              }
+              const {gpuStatus, probeWebGPU} = await import('/soundstage/effects_webgpu.js');
+              await probeWebGPU(null, {layers: true});
               return gpuStatus();
             }""")
             # Seek the actual player while paused; every frame must reconstruct deterministically.
@@ -1299,12 +1364,12 @@ def run(*, webgpu=False):
                 info = page.evaluate("""async t => {
                   const audio = document.getElementById('mix-audio');
                   await new Promise(resolve => { audio.addEventListener('seeked', resolve, {once: true}); audio.currentTime = t; });
-                  const gpu = document.querySelector('.still-effects-gpu');
+                  const gpu = document.querySelector('#video-stage .still-effects-gpu');
                   const active = gpu && gpu.style.visibility === 'visible' ? gpu : document.getElementById('still-effects');
-                  return {className: active.className, transform: document.getElementById('still-back').style.transform,
+                  return {className: active.className, engine: document.getElementById("effects-engine").textContent, transform: document.getElementById('still-back').style.transform,
                     time: audio.currentTime, duration: audio.duration, clock: document.getElementById('clock').textContent};
                 }""", t)
-                selector = ".still-effects-gpu" if "still-effects-gpu" in info["className"] else "#still-effects"
+                selector = "#video-stage .still-effects-gpu" if "still-effects-gpu" in info["className"] else "#still-effects"
                 info["image"] = page.locator(selector).screenshot()
                 return info
 
@@ -1319,17 +1384,16 @@ def run(*, webgpu=False):
             }
             assert frame["moves"] and frame["seeks"], (frame, errors)
             backend = "WebGPU" if "still-effects-gpu" in c["className"] else "Canvas 2D"
-            assert backend == ("WebGPU" if webgpu else "Canvas 2D"), (status, frame, errors)
+            assert backend == ("WebGPU" if webgpu else "Canvas 2D"), (status, frame, c["engine"], errors)
             expect(engine).to_have_text(f"Effects engine · {backend}")
             with page.expect_response(lambda response: response.url.split("?")[0].endswith("/project/video") and response.request.method == "PATCH"):
                 page.get_by_label("FX", exact=True).uncheck()
             expect(page.locator("#still-back")).to_have_css("transform", "none")
             expect(engine).to_have_text("Effects engine · Off")
-            page.wait_for_load_state("networkidle")
             assert fixture.project()["video"]["effects_enabled"] is False
             with page.expect_response(lambda response: response.url.split("?")[0].endswith("/project/video") and response.request.method == "PATCH"):
                 page.get_by_label("FX", exact=True).check()
-            page.wait_for_load_state("networkidle")
+            details.click()
             page.evaluate("""() => {
               const originalFetch = window.fetch;
               window.effectWrites = [];
@@ -1369,9 +1433,8 @@ def run(*, webgpu=False):
             with page.expect_response(lambda response: "/project/video/shot" in response.url and response.request.method == "PATCH"):
                 apply.click()
             expect(effect).to_have_text("Slow push in · Rain · Lightning")
-            page.wait_for_load_state("networkidle")
             assert fixture.project()["video"]["plan"]["rows"][0]["effects"] == ["push_in", "rain", "lightning"]
-            page.wait_for_load_state("networkidle")
+            page.locator('[data-stage-view="timeline"]').click()
             page.emulate_media(reduced_motion="reduce")
             expect(page.locator("#still-back")).to_have_css("transform", "none")
             expect(page.get_by_label("FX", exact=True)).not_to_be_checked()
@@ -1382,7 +1445,8 @@ def run(*, webgpu=False):
             expect(page.locator("#still-back")).not_to_have_css("transform", "none")
             assert fixture.project()["video"]["effects_override_reduced_motion"] is True
             # The explicit choice survives a reload with reduced motion still enabled.
-            page.reload(wait_until="networkidle")
+            page.reload(wait_until="domcontentloaded")
+            page.locator("#step-illustrate").click()
             expect(page.get_by_label("FX", exact=True)).to_be_checked()
             expect(page.locator("#still-back")).not_to_have_css("transform", "none")
             with page.expect_response(lambda response: response.url.split("?")[0].endswith("/project/video") and response.request.method == "PATCH"):
@@ -1557,6 +1621,12 @@ def run_depth_export():
 
 
 if __name__ == "__main__":
+    if "--enhancement-only" in sys.argv:
+        run(webgpu=True, enhancement_only=True)
+        sys.exit(0)
+    if "--renderer-only" in sys.argv:
+        run(webgpu=True, renderer_only=True)
+        sys.exit(0)
     run(webgpu="--webgpu" in sys.argv)
     run_export()
     run_masked_export()

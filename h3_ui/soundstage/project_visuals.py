@@ -1,5 +1,6 @@
 """Keep Workshop shot plans in the shared project and bind them to generated speech."""
 
+from dataclasses import dataclass
 from pathlib import Path
 
 from h3_app.soundstage.results import planning_audio, result_settings
@@ -33,16 +34,24 @@ def project_cues(data, runtime=None):
     return script_cues(text, **project_cast(data, runtime))
 
 
-def planning_mix(name, data, result, export, *, strict=False, store=None, result_snapshot=None):
+def commit_render_binding(name, data, result, export, *, strict=False, store=None, result_snapshot=None):
+    """Explicit write path: bind plan timings to speech and persist sidecars + canonical SQLite plan."""
     with project_lock(name):
         if store is not None:
             data = store.soundstage_project(name)[0]
-        audio, settings, canonical = _planning_mix(name, data, result, export, strict=strict,
-                                                   result_snapshot=result_snapshot)
-        if canonical is not None and store is not None and canonical != data.get("visual_plan"):
+        view = resolve_render_view(name, data, result, export, strict=strict, result_snapshot=result_snapshot)
+        view.audio.parent.mkdir(parents=True, exist_ok=True)
+        if view.shots is not None:
+            visuals.write_plan(view.audio, view.saved["style"], view.saved["limit"], view.saved["plan"])
+            visuals.rebind_stills(view.audio, export.deps.runtime_config().output_dir, view.shots,
+                                  previous_shots=view.previous_shots)
+        if view.canonical is not None and store is not None and view.canonical != data.get("visual_plan"):
             with editing(store, name) as current:
-                current["visual_plan"] = canonical
-        return audio, settings
+                current["visual_plan"] = view.canonical
+        return view.audio, view.settings
+
+
+planning_mix = commit_render_binding
 
 
 def _shots(saved, duration, data):
@@ -52,55 +61,72 @@ def _shots(saved, duration, data):
     return visuals.plan_shots_for(saved, duration, style, data.get("video_orientation") or "landscape")
 
 
-def _publish_mix_plan(audio, current, saved, settings, data, root):
-    """Validate before replacing a sidecar, then move its existing images to the new clock."""
-    shots = _shots(saved, settings["duration"], data)
-    if current == saved:
-        return
-    previous_shots = None
-    if current:
+@dataclass(frozen=True)
+class MixProjection:
+    audio: Path
+    settings: dict
+    saved: dict | None
+    canonical: dict | None = None
+    shots: list | None = None
+    previous_shots: list | None = None
+
+    @property
+    def needs_rebind(self) -> bool:
+        return self.shots is not None
+
+
+def bind_mix(audio, data, settings, current, proposed, *, spoken, strict):
+    """Resolve a single snapshot. Only the publishing path applies proposed repairs."""
+    source = data.get("visual_plan") or (current if spoken else None)
+    settings = dict(settings)
+    if source:
         try:
-            previous_shots = _shots(current, settings["duration"], data)
-        except H3Error:
-            pass  # Stable shot IDs can still recover images from an older, invalid clock.
-    visuals.write_plan(audio, saved["style"], saved["limit"], saved["plan"])
-    visuals.rebind_stills(audio, root, shots, previous_shots=previous_shots)
+            if spoken:
+                actual = mix_cues(settings)
+                original = source["plan"].get("script_cues") or []
+                settings["script_cues"] = (proposed if same_dialogue(proposed, actual) else
+                                           original if same_dialogue(original, actual) else actual)
+            anchored = adapt_plan(anchor_plan(source["plan"], settings), settings["script_cues"])
+            saved = {**source, "plan": bind_plan(anchored, settings)}
+            shots = _shots(saved, settings["duration"], data)
+            canonical = {"style": source["style"], "limit": source["limit"], "plan": anchored}
+            previous = None
+            if current and current != saved:
+                try:
+                    previous = _shots(current, settings["duration"], data)
+                except H3Error:
+                    pass  # Stable IDs still work with an invalid old clock.
+            return MixProjection(audio, settings, saved, canonical, shots if current != saved else None, previous)
+        except H3Error as exc:
+            if strict:
+                raise
+            settings["visual_timing_error"] = str(exc)
+    return MixProjection(audio, settings, current)
 
 
-def _planning_mix(name, data, result, export, *, strict, result_snapshot):
+def resolve_render_view(name, data, result, export, *, strict=False, result_snapshot=None) -> MixProjection:
+    """Pure read-only projection: resolve bound timings & adaptation status without touching disk or SQLite."""
     voices = cast_voices(data, export.deps.runtime_config)
     if result:
         audio = Path(result)
         settings = {**(result_settings(audio) if result_snapshot is None else result_snapshot), "voices": voices}
     else:
         audio = planning_audio(name, export.deps.runtime_config().output_dir)
-        audio.parent.mkdir(parents=True, exist_ok=True)
         settings = preview_settings(data.get("text") or "", data.get("title") or "", voices,
                                     cues=project_cues(data, export.deps.runtime_config))
-    saved = data.get("visual_plan")
     current = visuals.read_plan(audio)
-    source = saved or (current if result else None)
-    canonical = None
-    if source:
+    proposed = None
+    if result and (data.get("visual_plan") or current):
         try:
-            if result:
-                actual = mix_cues(settings)
-                proposed = project_cues(data, export.deps.runtime_config)
-                original = source["plan"].get("script_cues") or []
-                # A project may already have edits while the player still plays its older mix.
-                settings["script_cues"] = (proposed if same_dialogue(proposed, actual) else
-                                           original if same_dialogue(original, actual) else actual)
-            anchored = anchor_plan(source["plan"], settings)
-            anchored = adapt_plan(anchored, settings["script_cues"])
-            plan = bind_plan(anchored, settings)
-            _publish_mix_plan(audio, current, {**source, "plan": plan}, settings, data,
-                              export.deps.runtime_config().output_dir)
-            canonical = {"style": source["style"], "limit": source["limit"], "plan": anchored}
+            proposed = project_cues(data, export.deps.runtime_config)
         except H3Error as exc:
             if strict:
                 raise
-            settings["visual_timing_error"] = str(exc)
-    return audio, settings, canonical
+            return MixProjection(audio, {**settings, "visual_timing_error": str(exc)}, current)
+    return bind_mix(audio, data, settings, current, proposed, spoken=bool(result), strict=strict)
+
+
+project_mix = resolve_render_view
 
 
 def can_reuse_script(data, result=None, runtime=None):
@@ -162,7 +188,7 @@ def save_project_plan(store, name, audio, style, limit, plan, *, run=None, runti
             visuals.write_plan(audio, style, limit, bound)
         elif not visuals.save_plan(audio, style, limit, bound, run):
             return False
-        with editing(store, name) as data:
+        with editing(store, name, bump="render") as data:
             data["visual_plan"] = {"style": style, "limit": int(limit), "plan": plan}
     return True
 

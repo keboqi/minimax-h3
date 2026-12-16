@@ -2,8 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {activeSpeech, highlightWords} from "../h3_ui/soundstage/page/stage.js";
 import {paintEffects, prepareStageEffects} from "../h3_ui/soundstage/page/effects.js";
+import {readFileSync} from "node:fs";
 import {exportConfig} from "../h3_ui/soundstage/page/export_settings.js";
-import {frameSize} from "../h3_ui/soundstage/page/browser_export.js";
+import {createDialogueExportRenderer, lineWordTokens, splitWrappablePieces} from "../h3_ui/soundstage/page/dialogue_export.js";
+import {
+  frameSize,
+  createChunkedStreamTarget,
+  openExportMuxTarget,
+  parseWavHeader,
+  scanMp3Frames,
+} from "../h3_ui/soundstage/page/browser_export.js";
 
 test("indexed selection matches script order through overlaps, ties, gaps and seeks", () => {
   const lines = Array.from({length: 200}, (_, i) => {
@@ -103,4 +111,86 @@ test("4K portrait at 60 fps and custom bitrate limits", () => {
   for (const invalid of [{mbps: 0}, {mbps: 101}, {fps: 0}, {quality: "bad"}, {height: 4000}]) {
     assert.throws(() => exportConfig(video, {...settings, ...invalid}), /valid MP4/);
   }
+});
+
+test("chunked StreamTarget supports random-access header patches across block boundaries", async () => {
+  const chunked = createChunkedStreamTarget(4096);
+  const payload = new Uint8Array(9000);
+  for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff;
+  chunked.target.options.onData(payload, 0);
+  // Patch 4 bytes across the first 4096-byte block boundary.
+  chunked.target.options.onData(new Uint8Array([0xde, 0xad, 0xbe, 0xef]), 4094);
+  assert.equal(chunked.byteLength, 9000);
+  const blob = chunked.toBlob("video/mp4");
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  assert.equal(bytes.byteLength, 9000);
+  assert.deepEqual([...bytes.subarray(4094, 4098)], [0xde, 0xad, 0xbe, 0xef]);
+  assert.equal(bytes[0], 0);
+  assert.equal(bytes[8999], 8999 & 0xff);
+});
+
+test("openExportMuxTarget falls back cleanly to chunked StreamTarget without OPFS", async () => {
+  const dest = await openExportMuxTarget({storage: null, chunkSize: 4096});
+  assert.equal(dest.mode, "chunked_stream");
+  assert.equal(dest.fastStart, "fragmented");
+  dest.target.options.onData(new Uint8Array([1, 2, 3, 4]), 0);
+  const blob = await dest.finalize();
+  assert.deepEqual([...new Uint8Array(await blob.arrayBuffer())], [1, 2, 3, 4]);
+});
+
+test("parseWavHeader and scanMp3Frames parse streaming audio headers without OfflineAudioContext", () => {
+  // Minimal 16-bit stereo 48 kHz WAV header + 4 frames (16 bytes of PCM)
+  const wav = new ArrayBuffer(44 + 16);
+  const v = new DataView(wav);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  writeStr(0, "RIFF");
+  v.setUint32(4, 36 + 16, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); // PCM
+  v.setUint16(22, 2, true); // stereo
+  v.setUint32(24, 48000, true);
+  v.setUint32(28, 48000 * 4, true);
+  v.setUint16(32, 4, true);
+  v.setUint16(34, 16, true);
+  writeStr(36, "data");
+  v.setUint32(40, 16, true);
+  const parsed = parseWavHeader(wav);
+  assert.equal(parsed.channels, 2);
+  assert.equal(parsed.sampleRate, 48000);
+  assert.equal(parsed.totalFrames, 4);
+  assert.equal(parsed.dataOffset, 44);
+
+  // Two MPEG-1 Layer III 128 kbps 48 kHz stereo frames: frameLen = floor(144 * 128000 / 48000) = 384 bytes
+  const mp3Buf = new Uint8Array(384 * 2);
+  for (const off of [0, 384]) {
+    mp3Buf[off] = 0xff;
+    mp3Buf[off + 1] = 0xfb; // MPEG1 Layer3 no CRC
+    mp3Buf[off + 2] = 0x94; // 128 kbps (index 9), 48 kHz (index 1), pad 0
+    mp3Buf[off + 3] = 0x00; // stereo
+  }
+  const scanned = scanMp3Frames(mp3Buf);
+  assert.equal(scanned.frames.length, 2);
+  assert.equal(scanned.sampleRate, 48000);
+  assert.equal(scanned.channels, 2);
+  assert.equal(scanned.totalSamples, 2304);
+});
+
+test("shared dialogue_export.js renders styled dialogue and is mounted in export_stage.html", () => {
+  const pieces = lineWordTokens({text: "Hello 世界"}).flatMap(splitWrappablePieces);
+  assert.deepEqual(pieces.map((p) => p.text), ["Hello", " ", "世", "界"]);
+  const draw = createDialogueExportRenderer({
+    video: {subtitle_style: "rpg", subtitle_size: 100, avatar_size: 100, dialogue_opacity: 88},
+    tracks: null,
+    puppets: new Map(),
+    width: 1280,
+    height: 720,
+    fps: 24,
+  });
+  assert.equal(typeof draw, "function");
+  const html = readFileSync(new URL("../h3_ui/soundstage/page/export_stage.html", import.meta.url), "utf8");
+  assert.match(html, /avatar\.js/);
+  assert.match(html, /dialogue_export\.js/);
+  assert.match(html, /dialogue-overlay/);
 });

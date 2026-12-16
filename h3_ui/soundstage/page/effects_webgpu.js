@@ -7,8 +7,6 @@ import {
   ATMO_IDS,
   ATMO_NAME_BY_ID,
   EMITTER_LIGHT_IDS,
-  IMAGE_ATMOSPHERE,
-  IMAGE_LIGHT,
   LIGHT_COLOR_RGB,
   LIGHT_IDS,
   LIGHT_LEVEL_IDS,
@@ -77,15 +75,15 @@ const POST_DOWN2_SLOT = POST_DOWN1_SLOT + 1;
 const POST_UP1_SLOT = POST_DOWN2_SLOT + 1;
 const POST_UP0_SLOT = POST_UP1_SLOT + 1;
 const POST_PRESENT_SLOT = POST_UP0_SLOT + 1;
-const PREP_UNIFORM_SLOTS = POST_PRESENT_SLOT + 1;
+const MASK_SLOT = POST_PRESENT_SLOT + 1;
+const PREP_UNIFORM_SLOTS = MASK_SLOT + 2;
 
 let gpuState = "idle"; // "idle" | "probing" | "ready" | "unavailable"
 let gpuDevice = null;
 let gpuBindGroupLayout = null;
-let gpuPipelineLayout = null;
-let gpuShaderModule = null;
+let compileLayers = null;
+let gpuHorizontalDepthPipeline = null;
 let gpuPipeline = null;
-let gpuHdrPipeline = null;
 let gpuBasePipeline = null;
 let gpuLensPipeline = null;
 let gpuVolumePipeline = null;
@@ -93,6 +91,9 @@ let gpuVolumeResolvePipeline = null;
 let gpuTemporalPipeline = null;
 let temporalHistory = null;
 let gpuLayerPipeline = null;
+let gpuMainModule = null;
+let gpuMainLayout = null;
+const specializedLayerPipelines = new Map();
 let gpuCompositeHdrPipeline = null;
 let gpuPrepBindGroupLayout = null;
 let gpuRefineDepthPipeline = null;
@@ -112,7 +113,7 @@ let gpuDummyMaskView = null;
 let gpuDummyNormalAoView = null;
 let gpuDummyTextures = [];
 let maskScratchA = null;
-let maskScratchB = null;
+let gpuMaskPipeline = null;
 let segScratchA = null;
 let segScratchB = null;
 let probePromise = null;
@@ -141,14 +142,49 @@ const textureSlots = {
   frontNormal: null,
 };
 
-const renderTargets = {
-  backA: null,
-  backB: null,
-  backPx: null,
-  frontA: null,
-  frontB: null,
-  frontPx: null,
-};
+// Names preserve base/temporal contents across frames. Evict only after submission:
+// an encoded pass may still reference a view from the previous frame.
+export class RenderTargetPool {
+  constructor(budget = 384 * 1024 * 1024, allocate = createPrepTexture) {
+    this.budget = budget;
+    this.allocate = allocate;
+    this.targets = new Map();
+    this.bytes = 0;
+  }
+
+  release(name, target) {
+    this.targets.delete(name);
+    this.bytes -= target.bytes;
+    if (temporalHistory?.view === target.view || temporalHistory?.pxView === target.view) temporalHistory = null;
+    destroyTextureEntry(target);
+  }
+
+  acquire(name, width, height, format) {
+    let target = this.targets.get(name);
+    if (target && (target.width !== width || target.height !== height || target.format !== format)) {
+      this.release(name, target);
+      target = null;
+    }
+    if (!target) {
+      target = this.allocate(width, height, format);
+      target.bytes = width * height * (format === "rgba16float" ? 8 : 4);
+      this.bytes += target.bytes;
+    }
+    this.targets.delete(name);
+    this.targets.set(name, target);
+    return target;
+  }
+
+  trim(limit = undefined) {
+    const cap = limit === undefined ? Math.max(0, this.budget - totalAuxiliaryTextureBytes()) : limit;
+    for (const [name, target] of this.targets) {
+      if (this.bytes <= cap) break;
+      this.release(name, target);
+    }
+  }
+}
+
+const renderTargets = new RenderTargetPool();
 
 const parallaxPrepSlots = {
   back: null,
@@ -184,7 +220,7 @@ function viewIdOf(view) {
 }
 
 function invalidateBindGroupsForView(view) {
-  if (!view || !bindGroupCache.size) return;
+  if (!view || (!bindGroupCache.size && !prepBindGroupCache.size)) return;
   const id = viewIds.get(view);
   if (id === undefined) return;
   const token = `:${id}:`;
@@ -231,7 +267,7 @@ function resetGpuResources() {
   lastPostBloom = -1;
   lastPostSeconds = -1;
   clearSlotRecord(textureSlots);
-  clearSlotRecord(renderTargets);
+  renderTargets.trim(0);
   clearSlotRecord(parallaxPrepSlots, destroyPrepSlot);
   clearSlotRecord(bgScratchTargets);
   clearTextureCache(maskTextureCache);
@@ -278,47 +314,73 @@ function notifyProbeListeners({ clear = false } = {}) {
   }
 }
 
-function createFragmentPipeline(device, layout, module, vsEntry, fsEntry, formats, blend = null) {
+function createFragmentPipeline(device, layout, module, vsEntry, fsEntry, formats, blend = null, constants = {}) {
   return device.createRenderPipelineAsync({
     layout,
     vertex: { module, entryPoint: vsEntry },
     fragment: {
       module,
       entryPoint: fsEntry,
+      constants,
       targets: formats.map((format) => (blend ? { format, blend } : { format })),
     },
     primitive: { topology: "triangle-list" },
   });
 }
 
+function getSpecializedLayerPipeline(hasAtmo, hasLight, hasDepth) {
+  if (!gpuLayerPipeline) return null;
+  const a = hasAtmo ? 1 : 0;
+  const l = hasLight ? 1 : 0;
+  const d = hasDepth ? 1 : 0;
+  if (a === 1 && l === 1 && d === 1) return gpuLayerPipeline;
+  const key = `${a}:${l}:${d}`;
+  const entry = specializedLayerPipelines.get(key);
+  if (entry?.pipeline) return entry.pipeline;
+  if (!entry && gpuDevice && gpuMainModule && gpuMainLayout) {
+    const device = gpuDevice;
+    const rec = { pipeline: null };
+    specializedLayerPipelines.set(key, rec);
+    createFragmentPipeline(device, gpuMainLayout, gpuMainModule, "vs", "fsLayer", ["rgba16float"], null, {
+      LAYER_ATMO_ACTIVE: a,
+      LAYER_LIGHT_ACTIVE: l,
+      LAYER_HAS_DEPTH: d,
+    }).then((pipe) => {
+      if (device === gpuDevice) rec.pipeline = pipe;
+    }).catch(() => {
+      if (specializedLayerPipelines.get(key) === rec) specializedLayerPipelines.delete(key);
+    });
+  }
+  return gpuLayerPipeline;
+}
+
+function totalAuxiliaryTextureBytes() {
+  let bytes = 0;
+  for (const entry of maskTextureCache.values()) {
+    bytes += (entry?.width || 0) * (entry?.height || 0); // r8unorm = 1 byte/px
+  }
+  for (const entry of sceneSegTextureCache.values()) {
+    bytes += (entry?.width || 0) * (entry?.height || 0) * 4; // rgba8unorm = 4 bytes/px
+  }
+  return bytes;
+}
+
+function enforceGlobalVramCeiling() {
+  const budget = renderTargets.budget;
+  const auxBytes = totalAuxiliaryTextureBytes();
+  renderTargets.trim(Math.max(64 * 1024 * 1024, budget - auxBytes));
+}
+
 async function ensureLayerPipelines() {
   if (gpuBasePipeline && gpuLayerPipeline && gpuCompositeHdrPipeline) return true;
-  if (!gpuDevice || !gpuShaderModule || !gpuPipelineLayout || gpuState !== "ready") return false;
+  if (!compileLayers || gpuState !== "ready") return false;
   if (!layerPipelinesPromise) {
     const device = gpuDevice;
-    const module = gpuShaderModule;
-    const layout = gpuPipelineLayout;
-    layerPipelinesPromise = Promise.all([
-      createFragmentPipeline(device, layout, module, "vs", "fsBase", ["rgba16float", "rgba16float"]),
-      createFragmentPipeline(device, layout, module, "vs", "fsLayer", ["rgba16float"]),
-      createFragmentPipeline(device, layout, module, "vs", "fsComposite", ["rgba16float"]),
-      createFragmentPipeline(device, layout, module, "vs", "fsLens", ["rgba16float"]),
-      createFragmentPipeline(device, layout, module, "vs", "fsVolume", ["rgba16float"]),
-      createFragmentPipeline(device, layout, module, "vs", "fsVolumeResolve", ["rgba16float"]),
-      createFragmentPipeline(device, layout, module, "vs", "fsTemporal", ["rgba16float"]),
-    ]).then(([basePipeline, layerPipeline, compositeHdrPipeline, lensPipeline, volumePipeline, volumeResolvePipeline, temporalPipeline]) => {
-      if (gpuDevice !== device || gpuState !== "ready") return false;
-      gpuBasePipeline = basePipeline;
-      gpuLensPipeline = lensPipeline;
-      gpuVolumePipeline = volumePipeline;
-      gpuVolumeResolvePipeline = volumeResolvePipeline;
-      gpuTemporalPipeline = temporalPipeline;
-      gpuLayerPipeline = layerPipeline;
-      gpuCompositeHdrPipeline = compositeHdrPipeline;
-      notifyProbeListeners();
-      return true;
-    }).catch(() => {
-      layerPipelinesPromise = null;
+    layerPipelinesPromise = compileLayers().catch(err => {
+      if (device === gpuDevice) {
+        console.warn("[SoundStage WebGPU] layer compilation failed:", err);
+        layerPipelinesPromise = null;
+      }
       return false;
     });
   }
@@ -377,7 +439,6 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
         });
         const layout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] });
 
-        const prepModule = device.createShaderModule({ code: WGSL_PREP });
         const prepBindGroupLayout = device.createBindGroupLayout({
           entries: [
             {
@@ -393,28 +454,7 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
         });
         const prepLayout = device.createPipelineLayout({ bindGroupLayouts: [prepBindGroupLayout] });
 
-        const [
-          pipeline, hdrPipeline,
-          basePipeline, layerPipeline, compositeHdrPipeline, lensPipeline, volumePipeline, volumeResolvePipeline, temporalPipeline,
-          refineDepthPipeline, bakeNormalAoPipeline, bgSeedPipeline, bgInpaintPipeline, bloomDownPipeline, bloomUpPipeline, postPresentPipeline,
-        ] = await Promise.all([
-          createFragmentPipeline(device, layout, module, "vs", "fs", [gpuFormat]),
-          createFragmentPipeline(device, layout, module, "vs", "fs", ["rgba16float"]),
-          createFragmentPipeline(device, layout, module, "vs", "fsBase", ["rgba16float", "rgba16float"]),
-          createFragmentPipeline(device, layout, module, "vs", "fsLayer", ["rgba16float"]),
-          createFragmentPipeline(device, layout, module, "vs", "fsComposite", ["rgba16float"]),
-          createFragmentPipeline(device, layout, module, "vs", "fsLens", ["rgba16float"]),
-          createFragmentPipeline(device, layout, module, "vs", "fsVolume", ["rgba16float"]),
-          createFragmentPipeline(device, layout, module, "vs", "fsVolumeResolve", ["rgba16float"]),
-          createFragmentPipeline(device, layout, module, "vs", "fsTemporal", ["rgba16float"]),
-          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsRefineDepth", ["rgba8unorm"]),
-          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBakeNormalAo", ["rgba8unorm"]),
-          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBgSeed", ["rgba8unorm"]),
-          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBgInpaint", ["rgba8unorm"]),
-          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBloomDown", ["rgba16float"]),
-          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBloomUp", ["rgba16float"], ADDITIVE_RGB_BLEND),
-          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsPostPresent", [gpuFormat]),
-        ]);
+        const pipeline = await createFragmentPipeline(device, layout, module, "vs", "fs", [gpuFormat], null, { OVERLAY_ONLY: 1 });
 
         const uniformBuffer = device.createBuffer({
           size: MAX_UNIFORM_SLOTS * UNIFORM_STRIDE,
@@ -450,16 +490,19 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           try { gpuPrepUniformBuffer?.destroy?.(); } catch { /* ignore */ }
           gpuDevice = null;
           gpuBindGroupLayout = null;
-          gpuPipelineLayout = null;
-          gpuShaderModule = null;
+          compileLayers = null;
+          gpuMaskPipeline = null;
+          gpuHorizontalDepthPipeline = null;
           gpuPipeline = null;
-          gpuHdrPipeline = null;
           gpuBasePipeline = null;
           gpuLensPipeline = null;
           gpuVolumePipeline = null;
           gpuVolumeResolvePipeline = null;
           gpuTemporalPipeline = null;
           gpuLayerPipeline = null;
+          gpuMainModule = null;
+          gpuMainLayout = null;
+          specializedLayerPipelines.clear();
           gpuCompositeHdrPipeline = null;
           gpuPrepBindGroupLayout = null;
           gpuRefineDepthPipeline = null;
@@ -480,25 +523,55 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
 
         gpuDevice = device;
         gpuBindGroupLayout = bindGroupLayout;
-        gpuPipelineLayout = layout;
-        gpuShaderModule = module;
+        gpuMainModule = module;
+        gpuMainLayout = layout;
         gpuPipeline = pipeline;
-        gpuHdrPipeline = hdrPipeline;
-        gpuBasePipeline = basePipeline;
-        gpuLensPipeline = lensPipeline;
-        gpuVolumePipeline = volumePipeline;
-        gpuVolumeResolvePipeline = volumeResolvePipeline;
-        gpuTemporalPipeline = temporalPipeline;
-        gpuLayerPipeline = layerPipeline;
-        gpuCompositeHdrPipeline = compositeHdrPipeline;
         gpuPrepBindGroupLayout = prepBindGroupLayout;
-        gpuRefineDepthPipeline = refineDepthPipeline;
-        gpuBakeNormalAoPipeline = bakeNormalAoPipeline;
-        gpuBgSeedPipeline = bgSeedPipeline;
-        gpuBgInpaintPipeline = bgInpaintPipeline;
-        gpuBloomDownPipeline = bloomDownPipeline;
-        gpuBloomUpPipeline = bloomUpPipeline;
-        gpuPostPresentPipeline = postPresentPipeline;
+        compileLayers = async () => {
+          const prepModule = device.createShaderModule({ code: WGSL_PREP });
+          const [
+            maskPipeline,
+            basePipeline, layerPipeline, compositeHdrPipeline, lensPipeline, volumePipeline, volumeResolvePipeline, temporalPipeline,
+            horizontalDepthPipeline, refineDepthPipeline, bakeNormalAoPipeline, bgSeedPipeline, bgInpaintPipeline, bloomDownPipeline, bloomUpPipeline, postPresentPipeline,
+          ] = await Promise.all([
+            createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsMask", ["r8unorm"]),
+            createFragmentPipeline(device, layout, module, "vs", "fsBase", ["rgba16float", "rgba16float"]),
+            createFragmentPipeline(device, layout, module, "vs", "fsLayer", ["rgba16float"]),
+            createFragmentPipeline(device, layout, module, "vs", "fsComposite", ["rgba16float"]),
+            createFragmentPipeline(device, layout, module, "vs", "fsLens", ["rgba16float"]),
+            createFragmentPipeline(device, layout, module, "vs", "fsVolume", ["rgba16float"]),
+            createFragmentPipeline(device, layout, module, "vs", "fsVolumeResolve", ["rgba16float"]),
+            createFragmentPipeline(device, layout, module, "vs", "fsTemporal", ["rgba16float"]),
+            ...[0, 1].map(axis => createFragmentPipeline(device, prepLayout, prepModule, "vsPrep",
+              "fsRefineDepth", ["rgba8unorm"], null, { DEPTH_AXIS: axis })),
+            createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBakeNormalAo", ["rgba8unorm"]),
+            createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBgSeed", ["rgba8unorm"]),
+            createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBgInpaint", ["rgba8unorm"]),
+            createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBloomDown", ["rgba16float"]),
+            createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBloomUp", ["rgba16float"], ADDITIVE_RGB_BLEND),
+            createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsPostPresent", [gpuFormat]),
+          ]);
+
+          if (gpuDevice !== device) return false;
+          gpuMaskPipeline = maskPipeline;
+          gpuBasePipeline = basePipeline;
+          gpuLensPipeline = lensPipeline;
+          gpuVolumePipeline = volumePipeline;
+          gpuVolumeResolvePipeline = volumeResolvePipeline;
+          gpuTemporalPipeline = temporalPipeline;
+          gpuLayerPipeline = layerPipeline;
+          gpuCompositeHdrPipeline = compositeHdrPipeline;
+          gpuHorizontalDepthPipeline = horizontalDepthPipeline;
+          gpuRefineDepthPipeline = refineDepthPipeline;
+          gpuBakeNormalAoPipeline = bakeNormalAoPipeline;
+          gpuBgSeedPipeline = bgSeedPipeline;
+          gpuBgInpaintPipeline = bgInpaintPipeline;
+          gpuBloomDownPipeline = bloomDownPipeline;
+          gpuBloomUpPipeline = bloomUpPipeline;
+          gpuPostPresentPipeline = postPresentPipeline;
+          notifyProbeListeners({ clear: true });
+          return true;
+        };
         gpuPrepUniformBuffer = prepUniformBuffer;
         gpuUniformBuffer = uniformBuffer;
         gpuSampler = sampler;
@@ -653,7 +726,9 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     gpuDevice.queue.writeBuffer(gpuPrepUniformBuffer, metaSlotIdx * PREP_UNIFORM_STRIDE, prepNormalScratch);
   }
   if (needRefine) {
-    runPass(gpuRefineDepthPipeline, refinedDepth.view, getCachedPrepBindGroup(stillSlot.view, depthSlot.view, sceneSegView), metaSlotIdx);
+    // needRefine implies needNormal, so the normal target is scratch until the bake.
+    runPass(gpuHorizontalDepthPipeline, normalAo.view, getCachedPrepBindGroup(stillSlot.view, depthSlot.view, sceneSegView), metaSlotIdx);
+    runPass(gpuRefineDepthPipeline, refinedDepth.view, getCachedPrepBindGroup(stillSlot.view, normalAo.view, sceneSegView), metaSlotIdx);
   }
   if (needNormal) {
     runPass(gpuBakeNormalAoPipeline, normalAo.view, getCachedPrepBindGroup(stillSlot.view, refinedDepth.view, normalSlot?.view || null), metaSlotIdx);
@@ -687,16 +762,7 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
 }
 
 function syncRenderTarget(name, width, height, format = "rgba8unorm") {
-  let rt = renderTargets[name];
-  if (rt && rt.width === width && rt.height === height && rt.format === format) return rt;
-  destroyTextureEntry(rt);
-  const texture = gpuDevice.createTexture({
-    size: [width, height],
-    format,
-    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-  });
-  rt = renderTargets[name] = { texture, view: texture.createView(), width, height, format };
-  return rt;
+  return renderTargets.acquire(name, width, height, format);
 }
 
 function ensureCanvasSize(canvas, width, height) {
@@ -733,29 +799,20 @@ function syncMaskTexture(hostDoc, maskImages, feather, maskUrls) {
   }
 
   let uploadSource;
-  if (readyMasks.length === 1 && fVal <= 0 && first.naturalWidth === mw && first.naturalHeight === mh) {
+  if (readyMasks.length === 1 && first.naturalWidth === mw && first.naturalHeight === mh) {
     uploadSource = first;
   } else {
     if (!maskScratchA) {
       maskScratchA = hostDoc.createElement("canvas").getContext("2d");
-      maskScratchB = hostDoc.createElement("canvas").getContext("2d");
     }
-    if (!maskScratchA || !maskScratchB) return null;
+    if (!maskScratchA) return null;
     ensureCanvasSize(maskScratchA.canvas, mw, mh);
     maskScratchA.clearRect(0, 0, mw, mh);
     for (const img of readyMasks) {
       maskScratchA.drawImage(img, 0, 0, mw, mh);
     }
     uploadSource = maskScratchA.canvas;
-    if (fVal > 0) {
-      ensureCanvasSize(maskScratchB.canvas, mw, mh);
-      maskScratchB.clearRect(0, 0, mw, mh);
-      maskScratchB.save();
-      maskScratchB.filter = `blur(${fVal * Math.max(mw, mh) / 1280}px)`;
-      maskScratchB.drawImage(maskScratchA.canvas, 0, 0, mw, mh);
-      maskScratchB.restore();
-      uploadSource = maskScratchB.canvas;
-    }
+
   }
 
   const texture = gpuDevice.createTexture({
@@ -764,7 +821,27 @@ function syncMaskTexture(hostDoc, maskImages, feather, maskUrls) {
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
   });
   gpuDevice.queue.copyExternalImageToTexture({ source: uploadSource }, { texture }, [mw, mh]);
-  const entry = { texture, view: texture.createView(), width: mw, height: mh };
+  const source = { texture, view: texture.createView() };
+  const entry = createPrepTexture(mw, mh, "r8unorm");
+  const sigma = Math.max(0, fVal * Math.max(mw, mh) / 1280);
+  const scratch = sigma > 0 ? createPrepTexture(mw, mh, "r8unorm") : null;
+  const encoder = gpuDevice.createCommandEncoder();
+  const filter = (input, output, axis) => {
+    const offset = (MASK_SLOT + axis) * PREP_UNIFORM_STRIDE;
+    gpuDevice.queue.writeBuffer(gpuPrepUniformBuffer, offset, new Float32Array([sigma, axis]));
+    const pass = encoder.beginRenderPass({ colorAttachments: [{
+      view: output.view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0],
+    }] });
+    pass.setPipeline(gpuMaskPipeline);
+    pass.setBindGroup(0, getCachedPrepBindGroup(input.view), [offset]);
+    pass.draw(3);
+    pass.end();
+  };
+  filter(source, scratch || entry, 0);
+  if (scratch) filter(scratch, entry, 1);
+  gpuDevice.queue.submit([encoder.finish()]);
+  destroyTextureEntry(source);
+  destroyTextureEntry(scratch);
   maskTextureCache.set(key, entry);
   if (maskImages) maskArrayMemo.set(maskImages, { fVal, key, entry, device: gpuDevice });
   while (maskTextureCache.size > MAX_MASK_CACHE) {
@@ -1156,16 +1233,6 @@ function writeShotUniformSlot(slotIdx, {
   uniformFloats.fill(0, b + 108, b + 128);
 }
 
-const usesImage = (atmo, light, cam, hasDepth, rackActive, pointer, hasRegions = false) =>
-  IMAGE_ATMOSPHERE.has(atmo) ||
-  IMAGE_LIGHT.has(light) ||
-  cam?.blur ||
-  cam?.shake ||
-  rackActive ||
-  (Boolean(pointer) && (pointer.active ?? 0) > 0.01 && pointer.mode === 1) ||
-  (Boolean(hasRegions) && atmo > 0) ||
-  (Boolean(hasDepth) && (atmo > 0 || light > 0 || camMoves(cam) || pointerEngaged(pointer)));
-
 function scaleTargetDims(w, h, back, front, texMode, layerCount = 0) {
   if (texMode) {
     const stillMax = Math.max(back?.width || 0, back?.height || 0, front?.width || 0, front?.height || 0);
@@ -1390,58 +1457,17 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
     });
   }
 
-  temporalHistory = null;
-  const depthState = resolveShotDepthState(scene, fading);
-  const { backDepthMeta, frontDepthMeta, hasBackDepth, hasFrontDepth } = depthState;
-  const rackActive = Boolean(scene?.rackActive);
-  const backRackActive = Boolean(scene?.backRackActive);
-
-  const pointer = scene?.pointer || null;
-  const frontRegions = scene?.regionAssets || null;
-  const backRegions = fading ? (scene?.backRegionAssets || null) : frontRegions;
-  let back = null, front = null, backDepth = null, frontDepth = null, backNormal = null, frontNormal = null;
-  if (
-    backSrc && (!fading || frontSrc) && (
-      usesImage(atmoId, lightId, scene?.cam, fading ? hasFrontDepth : hasBackDepth, rackActive || scene?.depthMeta?.focus_z, pointer, Boolean(frontRegions?.length)) ||
-      (fading && usesImage(backAtmoId, backLightId, scene?.backCam, hasBackDepth, backRackActive || scene?.backDepthMeta?.focus_z, pointer, Boolean(backRegions?.length)))
-    )
-  ) {
-    const synced = syncShotTextures(scene, fading, backSrc, frontSrc, depthState);
-    if (synced) ({ back, front, backDepth, frontDepth, backNormal, frontNormal } = synced);
+  if (backSrc && !gpuBasePipeline) {
+    ensureLayerPipelines();
+    return false;
   }
-
-  const texMode = front ? 2 : back ? 1 : 0;
-  [w, h] = scaleTargetDims(w, h, back, front, texMode);
-
+  // All still-backed frames use the layer graph. This pipeline only draws transparent overlays.
+  temporalHistory = null;
+  [w, h] = scaleTargetDims(w, h, null, null, 0);
   const target = prepareContext(hostCanvas, w, h);
   if (!target) return false;
   const { gpuCanvas, ctx } = target;
-
-  const activeStill = front || back;
-  const activeDepthMeta = fading ? frontDepthMeta : backDepthMeta;
-  const parallaxActive = parallaxMotionActive(scene?.cam, pointer) || (fading && parallaxMotionActive(scene?.backCam, pointer));
-  const wantsSceneSeg = Boolean(
-    texMode > 0 && frontRegions?.length &&
-    (atmoId > 0 || lightId > 0 || parallaxActive || (pointer && (pointer.active ?? 0) > 0.01 && pointer.mode === 1))
-  );
-  const sceneSeg = wantsSceneSeg
-    ? syncSceneRegionsTexture(hostCanvas.ownerDocument, frontRegions, activeDepthMeta, activeStill?.width, activeStill?.height)
-    : null;
-  const backPrepSeg = fading
-    ? (backDepth && backRegions?.length && parallaxActive
-      ? syncSceneRegionsTexture(hostCanvas.ownerDocument, backRegions, backDepthMeta, back?.width, back?.height)
-      : null)
-    : sceneSeg;
-
   const encoder = gpuDevice.createCommandEncoder();
-  const { backPrep, frontPrep } = syncShotPrepPair(
-    back, front, backDepth, frontDepth, backDepthMeta, frontDepthMeta,
-    fading ? scene?.backCam : scene?.cam, scene?.cam, pointer, encoder,
-    backPrepSeg?.view || null, fading ? (sceneSeg?.view || null) : null,
-    backNormal, frontNormal,
-  );
-
-  const useMultiBloom = texMode >= 1;
   const fadeMix = fading ? Math.max(0, Math.min(1, scene?.fadeMix ?? 1)) : 1;
   writeShotUniformSlot(0, {
     w, h,
@@ -1450,65 +1476,37 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
     fadeMix,
     shotSeed: scene?.shotIndex ?? 0,
     backShotSeed: scene?.backShotIndex ?? 0,
-    texMode,
     cam: scene?.cam || IDENTITY_CAM,
     backCam: scene?.backCam || IDENTITY_CAM,
-    backW: back?.width ?? w,
-    backH: back?.height ?? h,
-    frontW: front?.width ?? w,
-    frontH: front?.height ?? h,
     cueTime: scene?.cueElapsed ?? seconds,
     backCueTime: scene?.backCueElapsed ?? (scene?.backElapsed ?? 0),
     lightningCueTime: scene?.lightningCueElapsed ?? -1,
     backLightningCueTime: scene?.backLightningCueElapsed ?? -1,
-    rackActive,
-    backRackActive,
+    rackActive: Boolean(scene?.rackActive),
+    backRackActive: Boolean(scene?.backRackActive),
     atmoId,
     lightId,
     backAtmoId,
     backLightId,
-    depthMeta: activeDepthMeta,
-    hasDepth: fading ? Boolean(frontDepth) : Boolean(backDepth),
-    backDepthMeta,
-    hasBackDepth: Boolean(backDepth),
-    hasSceneSeg: Boolean(sceneSeg),
-    pointer,
+    pointer: scene?.pointer,
     shotProgress: scene?.progress ?? -1,
   });
   gpuDevice.queue.writeBuffer(gpuUniformBuffer, 0, uniformBytes, 0, UNIFORM_STRUCT_BYTES);
 
-  const bindGroup = getCachedBindGroup(
-    back?.view,
-    front?.view,
-    backPrep?.refinedDepth?.view || backDepth?.view,
-    frontPrep?.refinedDepth?.view || frontDepth?.view,
-    sceneSeg?.view || null,
-    backPrep?.bgReady ? backPrep.bg?.view : null,
-    frontPrep?.bgReady ? frontPrep.bg?.view : null,
-    backPrep?.normalAo?.view || backNormal?.view,
-    frontPrep?.normalAo?.view || frontNormal?.view
-  );
+  const bindGroup = getCachedBindGroup();
   const swapView = ctx.getCurrentTexture().createView();
-  const hdrRt = useMultiBloom ? syncRenderTarget("singleHdr", w, h, "rgba16float") : null;
   const pass = encoder.beginRenderPass({
     colorAttachments: [{
-      view: useMultiBloom ? hdrRt.view : swapView,
-      clearValue: { r: 0, g: 0, b: 0, a: useMultiBloom ? 1 : 0 },
+      view: swapView,
+      clearValue: { r: 0, g: 0, b: 0, a: 0 },
       loadOp: "clear",
       storeOp: "store",
     }],
   });
-  pass.setPipeline(useMultiBloom ? gpuHdrPipeline : gpuPipeline);
+  pass.setPipeline(gpuPipeline);
   pass.setBindGroup(0, bindGroup, [0]);
   pass.draw(3);
   pass.end();
-  if (useMultiBloom) {
-    encodeMultiBloomPresent(encoder, hdrRt.view, swapView, w, h, {
-      bloomStrength: transitionBloom(presetBloomStrength(backAtmoId, backLightId),
-        presetBloomStrength(atmoId, lightId), 0, fading ? scene.fadeMix : 1),
-      seconds,
-    });
-  }
   gpuDevice.queue.submit([encoder.finish()]);
 
   presentCanvas(hostCanvas, gpuCanvas);
@@ -1587,12 +1585,17 @@ function temporalKey(layers, hasDepth) {
 // and Px. Multi-layer shots ping-pong across B and C so A stays intact across
 // frames regardless of layer count. Texture slots can be re-uploaded in place,
 // so view identity alone is unsafe.
-function baseMatches(state, still, depth, prep, pxView, slot) {
+function baseMatches(state, still, depth, prep, pxView, slot, allowMotion = false) {
   if (!state || state.still !== still.src || state.depth !== depth?.src ||
       state.prep !== prep || state.pxView !== pxView) return false;
   const start = slot * UNIFORM_SLOT_FLOATS;
   for (let i = 0; i < state.words.length; i++) {
-    if (state.words[i] !== uniformUints[start + i]) return false;
+    if (state.words[i] === uniformUints[start + i]) continue;
+    if (!allowMotion) return false;
+    // Only small camera changes are reprojectable. Focus, shake and all other inputs must match.
+    const tolerance = i === 8 || i === 9 || i === 20 ? 0.015 :
+      i === 10 ? 0.025 : i === 100 || i === 101 ? 0.12 : 0;
+    if (!tolerance || Math.abs(state.floats[i] - uniformFloats[start + i]) > tolerance) return false;
   }
   return true;
 }
@@ -1653,7 +1656,8 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   try {
     function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null, shotProgress = -1, normalSlot = null, precomputedSeg = null) {
       const rtA = syncRenderTarget(`${prefix}A`, w, h, "rgba16float");
-      const pxRt = syncRenderTarget(`${prefix}Px`, w, h, "rgba16float");
+      let pxIndex = rtA.baseState?.pxIndex ?? 0;
+      let pxRt = syncRenderTarget(`${prefix}Px${pxIndex}`, w, h, "rgba16float");
       let currentRt = rtA;
       let rtB = null;
       let rtC = null;
@@ -1754,6 +1758,17 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       }
 
       const reuse = baseMatches(rtA.baseState, stillSlot, depthSlot, prepSlot, pxRt.view, baseSlot);
+      const historyKey = !fading && !ptrLightActive ? temporalKey(resolvedLayers, hasDepthSlot) : null;
+      const prev = temporalHistory;
+      const dt = prev ? shotT - prev.time : -1;
+      const continuous = historyKey !== null && prev?.host === hostCanvas && prev.key === historyKey &&
+        dt >= 0 && dt <= 0.10 && baseMatches(prev, stillSlot, depthSlot, prepSlot, pxRt.view, baseSlot, dt > 0);
+      const reproject = continuous && !reuse && dt > 0;
+      if (reproject) {
+        // Preserve the previous frame's source UV and depth while fsBase writes the next map.
+        pxIndex = 1 - pxIndex;
+        pxRt = syncRenderTarget(`${prefix}Px${pxIndex}`, w, h, "rgba16float");
+      }
       if (!reuse) {
         const baseBind = getCachedBindGroup(stillSlot.view, null, depthView, null, null, bgView, null, normalAoView, null);
         // Borrow B until the lens resolves into A. A stays immutable across all layer passes so
@@ -1766,7 +1781,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
           slot: baseSlot,
           bindGroup: baseBind,
           target: rtA,
-          state: { still: stillSlot.src, depth: depthSlot?.src, prep: prepSlot, pxView: pxRt.view },
+          state: { pxIndex, still: stillSlot.src, depth: depthSlot?.src, prep: prepSlot, pxView: pxRt.view },
         };
         passOps.push(baseOp);
         if (lensPass) {
@@ -1775,11 +1790,6 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         }
       }
 
-      const historyKey = !fading && !ptrLightActive ? temporalKey(resolvedLayers, hasDepthSlot) : null;
-      const prev = temporalHistory;
-      const dt = prev ? shotT - prev.time : -1;
-      const continuous = historyKey !== null && prev?.host === hostCanvas && prev.key === historyKey &&
-        dt >= 0 && dt <= 0.10 && baseMatches(prev, stillSlot, depthSlot, prepSlot, pxRt.view, baseSlot);
       const temporalIndex = continuous && dt > 0 ? 1 - prev.index : (prev?.index ?? 0);
       const temporalTarget = historyKey !== null ? syncRenderTarget(`temporal${temporalIndex}`, w, h, "rgba16float") : null;
       const reuseTemporal = Boolean(
@@ -1801,6 +1811,10 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         if (airLightsScratch.length > 1) airLightsScratch.sort((a, b) => b.intensity - a.intensity);
       }
 
+      let emitterCount = 0;
+      for (const layer of resolvedLayers) {
+        if (EMITTER_LIGHT_IDS.has(layer.lightId)) emitterCount++;
+      }
       for (let li = 0; li < resolvedLayers.length; li++) {
         const item = resolvedLayers[li];
         const slot = nextSlot++;
@@ -1846,6 +1860,9 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         if (item.atmoId && (airLightsScratch.length || ptrLightActive)) {
           writeAirLights(slot, item, airLightsScratch, pointer);
         }
+        const sharedLight = emitterCount > 1 && EMITTER_LIGHT_IDS.has(item.lightId);
+        // Layer passes have no back shot. Reserve its seed for the ambient share.
+        if (sharedLight) uniformFloats[slot * UNIFORM_SLOT_FLOATS + 6] = 1 / emitterCount;
         uniformFloats[slot * UNIFORM_SLOT_FLOATS + 125] = phase;
         // Bind MRT pxRt.view to frontBgTex (binding 8) so fsLayer reads precomputed parallax UV & metric depth in 1 load.
         let volumeView = null;
@@ -1855,8 +1872,10 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
           passOps.push({ pipeline: gpuVolumePipeline, rtView: volumeView, slot,
             bindGroup: getCachedBindGroup(null, null, null, null, null, null, pxRt.view) });
         }
-        const layerBind = getCachedBindGroup(currentRt.view, stillSlot.view, depthView, volumeView, boundMaskView, bgView, pxRt.view, normalAoView, null);
-        const pipeline = volumePass && !item.lightId ? gpuVolumeResolvePipeline : gpuLayerPipeline;
+        const layerBind = getCachedBindGroup(currentRt.view, stillSlot.view, depthView, volumeView, boundMaskView, bgView, pxRt.view, normalAoView, sharedLight ? rtA.view : null);
+        const pipeline = volumePass && !item.lightId
+          ? gpuVolumeResolvePipeline
+          : getSpecializedLayerPipeline(item.atmoId > 0, item.lightId > 0, Boolean(depthSlot));
         passOps.push({ pipeline, rtView: dstRt.view, slot, bindGroup: layerBind });
         currentRt = dstRt;
       }
@@ -1865,16 +1884,18 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         const last = passOps[passOps.length - 1];
         if (continuous && dt > 0) {
           uniformFloats[last.slot * UNIFORM_SLOT_FLOATS + 124] = Math.min(0.78, Math.exp(-dt * 13));
+          uniformFloats[last.slot * UNIFORM_SLOT_FLOATS + 104] = reproject ? 1 : 0;
           passOps.push({ pipeline: gpuTemporalPipeline, rtView: temporalTarget.view, slot: last.slot,
-            bindGroup: getCachedBindGroup(currentRt.view, prev.view, null, null, null) });
+            bindGroup: getCachedBindGroup(currentRt.view, prev.view, reproject ? pxRt.view : null, reproject ? prev.pxView : null, null) });
         } else {
           // Seed directly without a copy or a read from an uninitialized texture.
           last.rtView = temporalTarget.view;
         }
         const start = baseSlot * UNIFORM_SLOT_FLOATS;
+        const words = uniformUints.slice(start, start + UNIFORM_STRUCT_BYTES / 4);
         nextHistory = { host: hostCanvas, key: historyKey, time: shotT, progress: shotProgress, phase, index: temporalIndex,
           view: temporalTarget.view, still: stillSlot.src, depth: depthSlot?.src, prep: prepSlot, pxView: pxRt.view,
-          words: uniformUints.slice(start, start + UNIFORM_STRUCT_BYTES / 4) };
+          words, floats: new Float32Array(words.buffer) };
         currentRt = temporalTarget;
       }
       return { view: currentRt.view, pxView: pxRt.view, bloom: shotBloomStrength(resolvedLayers) };
@@ -2016,6 +2037,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     presentCanvas(hostCanvas, gpuCanvas);
     return true;
   } finally {
+    renderTargets.trim();
     layerPassOps.length = 0;
     resolvedLayers.length = 0;
   }

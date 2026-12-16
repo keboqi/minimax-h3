@@ -17,7 +17,7 @@ from PIL import Image
 import requests
 
 from h3_app.errors import H3Error
-from h3_app.generation.hosted_image import RATE_LIMITERS, _rate_limit_delay
+from h3_app.generation.hosted_image import RATE_LIMITERS, rate_limit_delay
 from h3_app.hosted_image import GEMINI_NANO_BANANA_3, NANO_BANANA, hosted_image_endpoint
 from h3_app.jobs import check_cancelled
 from h3_app.llm import gemini
@@ -283,7 +283,7 @@ def call_nb3_interactions_layers(
                 raise gemini.error(resp, f"Nano Banana 3 multi-layer {pass_tag}")
             payload = resp.json()
         except Exception as exc:
-            delay = _rate_limit_delay(exc)
+            delay = rate_limit_delay(exc)
             if delay is not None and attempt < 2:
                 limiter.defer(endpoint.url, NANO_BANANA, delay, api_key=endpoint.api_key)
                 continue

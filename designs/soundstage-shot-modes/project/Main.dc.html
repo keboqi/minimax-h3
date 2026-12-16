@@ -1,0 +1,798 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Soundstage · Illustrate Multi-Mode Shots</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"/>
+<style>
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #f3f6f4;
+  color: #14201c;
+  font: 14px/1.45 Inter, system-ui, -apple-system, sans-serif;
+}
+button, a, input, select, textarea { font: inherit; color: inherit; }
+button, a { cursor: pointer; text-decoration: none; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+h1, h2, h3, p { margin: 0; }
+.mono { font-family: "JetBrains Mono", Consolas, monospace; font-variant-numeric: tabular-nums; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  min-height: 44px; padding: 0 14px; border: 1px solid #d6dfdb; border-radius: 8px;
+  background: #ffffff; color: #14201c; font-weight: 600; white-space: nowrap;
+}
+.btn:hover { background: #f6f9f7; border-color: #bcc9c3; }
+.btn-primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+.btn-primary:hover { background: #065a4c; border-color: #065a4c; color: #ffffff; }
+.btn-motion { background: var(--motion); border-color: var(--motion); color: #ffffff; }
+.btn-motion:hover { background: #482076; border-color: #482076; color: #ffffff; }
+.btn-video { background: #8c400a; border-color: #8c400a; color: #ffffff; }
+.btn-video:hover { background: #6e3107; border-color: #6e3107; color: #ffffff; }
+.btn-sm { min-height: 36px; padding: 0 12px; font-size: 13px; }
+.btn-icon { width: 38px; min-height: 38px; padding: 0; }
+.seg {
+  display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px;
+  border-radius: 9px; background: #eef2f0;
+}
+.seg button, .seg a {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 34px; padding: 0 11px; border: 0; border-radius: 7px;
+  background: transparent; color: #4b5b55; font-size: 13px; font-weight: 600;
+}
+.seg button[aria-pressed="true"], .seg a[aria-current="page"] {
+  background: #ffffff; color: #14201c; box-shadow: 0 1px 2px rgba(20, 32, 28, .12);
+}
+.seg button:hover:not([aria-pressed="true"]), .seg a:hover:not([aria-current="page"]) { color: #14201c; }
+.step-link {
+  display: inline-flex; align-items: center; gap: 8px; min-height: 36px;
+  padding: 4px 10px 4px 6px; border-radius: 8px; color: #14201c; font-size: 13px; font-weight: 600;
+}
+.step-link:hover { background: #ffffff; }
+.step-link.is-active { background: #e0f2ec; color: #065a4c; }
+.shot-row {
+  display: flex; align-items: flex-start; gap: 14px; width: 100%; padding: 10px;
+  border: 1px solid transparent; border-radius: 11px; background: transparent;
+  text-align: left; color: #14201c;
+}
+.shot-row:hover { background: #f6f9f7; }
+.shot-row[aria-pressed="true"] {
+  background: #ecf7f3; border-color: var(--accent);
+}
+.shot-row.is-motion[aria-pressed="true"] {
+  background: #f5effb; border-color: var(--motion);
+}
+.field-input, .field-textarea, .field-select {
+  width: 100%; padding: 8px 10px; border: 1px solid #ccd8d2; border-radius: 8px;
+  background: #ffffff; color: #14201c; font-size: 13px; line-height: 1.45;
+}
+.field-textarea { resize: vertical; }
+.workspace-grid {
+  display: flex; flex-wrap: wrap; gap: 14px; flex: 1; min-height: 0; padding: 14px 18px;
+}
+.main-col { flex: 999 1 620px; min-width: 0; display: flex; flex-direction: column; }
+.side-col { flex: 1 1 430px; min-width: 350px; max-width: 490px; display: flex; flex-direction: column; }
+@media (max-width: 1060px) {
+  .side-col { max-width: none; min-width: 0; }
+}
+@media (max-width: 680px) {
+  .workspace-grid { padding: 10px; }
+  .shot-row { flex-direction: column; }
+}
+</style>
+</helmet>
+<div style="--accent: {{accent}}; --motion: {{motionAccent}}; min-height: 100vh; display: flex; flex-direction: column; background: #f3f6f4;">
+  <!-- Top Studio Chrome -->
+  <div style="background: #ffffff; border-bottom: 1px solid #d6dfdb;">
+    <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 8px 18px; border-bottom: 1px solid #e6edea;">
+      <div style="display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: -0.01em;">
+        <div style="display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; background: #14201c; color: #6ee7c8;">
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/></svg>
+        </div>
+        <span>Soundstage</span>
+      </div>
+      <label style="display: inline-flex; align-items: center; gap: 8px;">
+        <span style="position: absolute; width: 1px; height: 1px; overflow: hidden;">Project</span>
+        <select class="field-select" style="min-height: 36px; padding: 0 10px; font-weight: 600; width: auto;" aria-label="Active project">
+          <option>Subsea Fiber: How Oceans Carry the Internet</option>
+          <option>The Beacon of Blackthorn Reef</option>
+          <option>Q4 Product Launch Explainer</option>
+        </select>
+      </label>
+      <span style="font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; background: #e0f2ec; color: #065a4c;">Mix ready · 00:56</span>
+      <span style="font-size: 12px; color: #4b5b55;">Saved</span>
+      <div style="flex: 1;"></div>
+      <span style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: #e3f4ea; color: #176239; font-size: 12px; font-weight: 600;">
+        <span style="width: 7px; height: 7px; border-radius: 50%; background: #23a35a;"></span>
+        GPU + HyperFrames ready
+      </span>
+      <a href="TimelineStage.dc.html" class="btn btn-sm">
+        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+        Timeline player
+      </a>
+    </header>
+    <nav aria-label="Production steps" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 18px; background: #f6f9f7;">
+      <a class="step-link" href="TimelineStage.dc.html">
+        <span style="display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: #e0f2ec; color: #097261; font-size: 11.5px; font-weight: 700;">1</span>
+        <span>Script</span>
+        <span style="color: #4b5b55; font-weight: 400; font-size: 12px;">14 lines</span>
+      </a>
+      <span style="width: 18px; height: 2px; background: #8dc5b6; border-radius: 1px;"></span>
+      <a class="step-link" href="TimelineStage.dc.html">
+        <span style="display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: #e0f2ec; color: #097261; font-size: 11.5px; font-weight: 700;">2</span>
+        <span>Cast &amp; sounds</span>
+        <span style="color: #4b5b55; font-weight: 400; font-size: 12px;">2 voices · 4 cues</span>
+      </a>
+      <span style="width: 18px; height: 2px; background: #8dc5b6; border-radius: 1px;"></span>
+      <a class="step-link" href="TimelineStage.dc.html">
+        <span style="display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: #e0f2ec; color: #097261; font-size: 11.5px; font-weight: 700;">3</span>
+        <span>Mix &amp; review</span>
+        <span style="color: #4b5b55; font-weight: 400; font-size: 12px;">00:56</span>
+      </a>
+      <span style="width: 18px; height: 2px; background: #8dc5b6; border-radius: 1px;"></span>
+      <a class="step-link is-active" href="Main.dc.html" aria-current="step">
+        <span style="display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--accent); color: #ffffff; font-size: 11.5px; font-weight: 700;">4</span>
+        <span>Illustrate</span>
+        <span style="color: #065a4c; font-weight: 500; font-size: 12px;">6 shots · {{videoReadyCount}} video ready · {{videoPlannedCount}} planned</span>
+      </a>
+      <div style="flex: 1;"></div>
+      <span class="mono" style="font-size: 12px; color: #4b5b55;">Space Play · J/K Shots · M Motion Studio</span>
+    </nav>
+  </div>
+
+  <!-- Main Workspace -->
+  <main class="workspace-grid">
+    <!-- Left Card: Mixed-Media Shot Plan -->
+    <section class="main-col" aria-label="Shot plan" style="background: #ffffff; border: 1px solid #d6dfdb; border-radius: 14px; overflow: hidden;">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid #e6edea;">
+        <div class="seg" role="group" aria-label="Illustrate views">
+          <button type="button" aria-pressed="true">Shot plan · 6</button>
+          <a href="PlannerTemplates.dc.html">Characters &amp; places</a>
+          <a href="PlannerTemplates.dc.html">HyperFrame library</a>
+        </div>
+        <div class="seg" role="group" aria-label="Filter by shot mode">
+          <sc-for list="{{filters}}" as="f" hint-placeholder-count="5">
+            <button type="button" aria-pressed="{{f.active}}" onClick="{{f.pick}}">{{f.label}}</button>
+          </sc-for>
+        </div>
+        <div style="flex: 1;"></div>
+        <a href="MotionStudio.dc.html" class="btn btn-sm">
+          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m10 9 5 3-5 3V9z"/></svg>
+          Motion Studio
+        </a>
+        <a href="PlannerTemplates.dc.html" class="btn btn-sm">Enhance VFX</a>
+      </div>
+
+      <!-- Summary Strip -->
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 10px 16px; background: #f6f9f7; border-bottom: 1px solid #e6edea; font-size: 12.5px; color: #4b5b55;">
+        <span style="display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: #14201c;">
+          <span style="width: 9px; height: 9px; border-radius: 3px; background: var(--accent);"></span>
+          Image + VFX (2)
+        </span>
+        <span style="display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: #5b2c91;">
+          <span style="width: 9px; height: 9px; border-radius: 3px; background: var(--motion);"></span>
+          HyperFrame (3)
+        </span>
+        <span style="display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: #1a4b96;">
+          <span style="width: 9px; height: 9px; border-radius: 3px; background: #1a4b96;"></span>
+          Hybrid (1)
+        </span>
+        <span style="display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: #8c400a;">
+          <span style="width: 9px; height: 9px; border-radius: 3px; border: 1.5px dashed #8c400a;"></span>
+          Planned Video ({{videoPlannedCount}})
+        </span>
+        <div style="flex: 1;"></div>
+        <span>Unfilled video placeholders hide cleanly at runtime &amp; export</span>
+      </div>
+
+      <!-- Shot Rows -->
+      <div style="display: flex; flex-direction: column; gap: 4px; padding: 10px; overflow-y: auto; flex: 1;">
+        <sc-for list="{{shots}}" as="s" hint-placeholder-count="6">
+          <button type="button" class="{{s.rowClass}}" aria-pressed="{{s.selected}}" onClick="{{s.pick}}">
+            <!-- Thumbnail -->
+            <div style="position: relative; flex: 0 0 156px; height: 88px; border-radius: 8px; overflow: hidden; background: {{s.thumbBg}}; border: 1px solid #d6dfdb;">
+              <sc-if value="{{s.isMap}}" hint-placeholder-val="{{true}}">
+                <svg viewBox="0 0 156 88" width="156" height="88" role="img" aria-label="Animated subsea cable map preview">
+                  <rect width="156" height="88" fill="#0d1e2b"/>
+                  <path d="M0 44 H156 M78 0 V88 M0 22 H156 M0 66 H156" stroke="#1b3a4f" stroke-width="1"/>
+                  <path d="M18 58 Q62 20 134 36" fill="none" stroke="#6ee7c8" stroke-width="2.5" stroke-dasharray="5 3"/>
+                  <circle cx="18" cy="58" r="4" fill="#6ee7c8"/>
+                  <circle cx="82" cy="33" r="3.5" fill="#c4a5ff"/>
+                  <circle cx="134" cy="36" r="4" fill="#6ee7c8"/>
+                  <rect x="14" y="10" width="66" height="10" rx="2" fill="#e8f5f1"/>
+                </svg>
+              </sc-if>
+              <sc-if value="{{s.isShip}}" hint-placeholder-val="{{false}}">
+                <svg viewBox="0 0 156 88" width="156" height="88" role="img" aria-label="Cable-laying ship illustration with ready picture-in-picture video">
+                  <rect width="156" height="88" fill="#183244"/>
+                  <path d="M0 54 H156 V88 H0 Z" fill="#0f2331"/>
+                  <path d="M26 54 L36 38 H92 L100 54 Z" fill="#27495e"/>
+                  <rect x="50" y="24" width="22" height="14" fill="#3a6075"/>
+                  <rect x="94" y="42" width="54" height="36" rx="4" fill="#2b1e16" stroke="#f6bd60" stroke-width="1.5"/>
+                  <polygon points="116,54 128,60 116,66" fill="#f6bd60"/>
+                </svg>
+              </sc-if>
+              <sc-if value="{{s.isHybrid}}" hint-placeholder-val="{{false}}">
+                <svg viewBox="0 0 156 88" width="156" height="88" role="img" aria-label="Subsea optical repeater with lower-third motion overlay">
+                  <rect width="156" height="88" fill="#102937"/>
+                  <rect x="30" y="28" width="96" height="22" rx="11" fill="#325e73" stroke="#85b5c7" stroke-width="1.5"/>
+                  <circle cx="78" cy="39" r="6" fill="#6ee7c8"/>
+                  <path d="M78 39 L108 18" stroke="#c4a5ff" stroke-width="1.5"/>
+                  <rect x="96" y="10" width="50" height="14" rx="4" fill="#5b2c91"/>
+                  <rect x="10" y="64" width="92" height="16" rx="4" fill="#14201ce6"/>
+                </svg>
+              </sc-if>
+              <sc-if value="{{s.isChart}}" hint-placeholder-val="{{false}}">
+                <svg viewBox="0 0 156 88" width="156" height="88" role="img" aria-label="HyperFrame chart with pre-planned video placeholder slot">
+                  <rect width="156" height="88" fill="#141824"/>
+                  <rect x="12" y="12" width="56" height="7" rx="2" fill="#e9e4f5"/>
+                  <rect x="14" y="54" width="16" height="22" rx="3" fill="#4f5d7a"/>
+                  <rect x="36" y="40" width="16" height="36" rx="3" fill="#7c56b8"/>
+                  <rect x="58" y="26" width="16" height="50" rx="3" fill="#6ee7c8"/>
+                  <rect x="86" y="16" width="60" height="54" rx="5" fill="{{s.vidThumbFill}}" stroke="#f6bd60" stroke-width="1.5" stroke-dasharray="{{s.vidThumbDash}}"/>
+                  <polygon points="111,36 125,43 111,50" fill="#f6bd60" opacity="{{s.vidThumbIconOp}}"/>
+                </svg>
+              </sc-if>
+              <sc-if value="{{s.isEngineer}}" hint-placeholder-val="{{false}}">
+                <svg viewBox="0 0 156 88" width="156" height="88" role="img" aria-label="Engineer Elena inspecting fiber splicer">
+                  <rect width="156" height="88" fill="#232c33"/>
+                  <circle cx="58" cy="34" r="14" fill="#d8b59a"/>
+                  <path d="M38 72 Q58 50 78 72 V88 H38 Z" fill="#1d5c50"/>
+                  <rect x="86" y="48" width="46" height="24" rx="4" fill="#3a4c57"/>
+                </svg>
+              </sc-if>
+              <sc-if value="{{s.isOutro}}" hint-placeholder-val="{{false}}">
+                <svg viewBox="0 0 156 88" width="156" height="88" role="img" aria-label="Draft takeaway summary card">
+                  <rect width="156" height="88" fill="#f5effb"/>
+                  <rect x="14" y="14" width="128" height="60" rx="6" fill="none" stroke="#9a72cc" stroke-width="1.5" stroke-dasharray="4 3"/>
+                  <rect x="26" y="28" width="76" height="7" rx="3" fill="#5b2c91"/>
+                  <rect x="26" y="41" width="100" height="5" rx="2" fill="#8f6bb8"/>
+                </svg>
+              </sc-if>
+              <span class="mono" style="position: absolute; left: 6px; top: 6px; padding: 1px 6px; border-radius: 4px; background: rgba(20, 32, 28, .85); color: #ffffff; font-size: 11px; font-weight: 600;">{{s.num}}</span>
+              <sc-if value="{{s.hasVideo}}" hint-placeholder-val="{{false}}">
+                <span style="position: absolute; left: 6px; bottom: 6px; padding: 2px 6px; border-radius: 4px; background: {{s.vidBadgeBg}}; color: {{s.vidBadgeInk}}; border: {{s.vidBadgeBorder}}; font-size: 9.5px; font-weight: 700;">{{s.vidBadgeShort}}</span>
+              </sc-if>
+              <span style="position: absolute; right: 6px; bottom: 6px; padding: 2px 6px; border-radius: 4px; background: {{s.modeBadgeBg}}; color: {{s.modeBadgeInk}}; font-size: 10px; font-weight: 700;">{{s.modeShort}}</span>
+            </div>
+
+            <!-- Shot Details -->
+            <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px;">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+                <span class="mono" style="font-size: 12px; color: #4b5b55; font-weight: 600;">{{s.time}}</span>
+                <span style="font-size: 11.5px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: {{s.modePillBg}}; color: {{s.modePillInk}};">{{s.modeLabel}}</span>
+                <sc-if value="{{s.hasVideo}}" hint-placeholder-val="{{false}}">
+                  <span style="font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: {{s.vidPillBg}}; color: {{s.vidPillInk}}; border: {{s.vidPillBorder}};">{{s.videoPillText}}</span>
+                </sc-if>
+                <span style="font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: {{s.statusBg}}; color: {{s.statusInk}}; margin-left: auto;">{{s.statusLabel}}</span>
+              </div>
+              <div style="font-size: 14.5px; font-weight: 650; color: #14201c;">{{s.beat}}</div>
+              <div style="font-size: 13px; color: #4b5b55; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{s.summary}}</div>
+              <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px;">
+                <span style="font-size: 11.5px; padding: 2px 7px; border-radius: 5px; background: #eef2f0; color: #364540;">{{s.tag1}}</span>
+                <span style="font-size: 11.5px; padding: 2px 7px; border-radius: 5px; background: #eef2f0; color: #364540;">{{s.tag2}}</span>
+              </div>
+            </div>
+          </button>
+        </sc-for>
+      </div>
+    </section>
+
+    <!-- Right Card: Polymorphic Shot Inspector + Pre-Planned Video Slot -->
+    <aside class="side-col" aria-label="Shot inspector" style="background: #ffffff; border: 1px solid #d6dfdb; border-radius: 14px; overflow: hidden;">
+      <!-- Inspector Header -->
+      <div style="display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid #e6edea;">
+        <h2 style="font-size: 16px; font-weight: 700;">Shot {{cur.num}}</h2>
+        <span class="mono" style="font-size: 12.5px; color: #4b5b55;">{{cur.time}} ({{cur.durStr}})</span>
+        <span style="font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: {{cur.statusBg}}; color: {{cur.statusInk}};">{{cur.statusLabel}}</span>
+        <div style="flex: 1;"></div>
+        <button type="button" class="btn btn-icon" aria-label="Previous shot" onClick="{{prevShot}}">
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <button type="button" class="btn btn-icon" aria-label="Next shot" onClick="{{nextShot}}">
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+
+      <!-- Inspector Body -->
+      <div style="flex: 1; display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; overflow-y: auto;">
+        <!-- Shot Mode Switcher -->
+        <div style="display: flex; flex-direction: column; gap: 6px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <span style="font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #4b5b55;">Shot visual mode</span>
+            <span class="mono" style="font-size: 11.5px; color: #4b5b55;">{{cur.contractLabel}}</span>
+          </div>
+          <div class="seg" role="group" aria-label="Shot visual mode" style="width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));">
+            <button type="button" aria-pressed="{{modeIsImage}}" onClick="{{setModeImage}}">Image + VFX</button>
+            <button type="button" aria-pressed="{{modeIsMotion}}" onClick="{{setModeMotion}}">HyperFrame</button>
+            <button type="button" aria-pressed="{{modeIsHybrid}}" onClick="{{setModeHybrid}}">Hybrid</button>
+          </div>
+        </div>
+
+        <!-- MODE A: IMAGE + VFX -->
+        <sc-if value="{{modeIsImage}}" hint-placeholder-val="{{false}}">
+          <div style="display: flex; flex-direction: column; gap: 8px;">
+            <label style="display: flex; flex-direction: column; gap: 4px;">
+              <span style="font-size: 12px; font-weight: 600;">Image prompt</span>
+              <textarea class="field-textarea" rows="2" value="{{cur.prompt}}" onChange="{{editPrompt}}"></textarea>
+            </label>
+            <div style="padding: 8px 10px; border: 1px solid #d6dfdb; border-radius: 9px; background: #f6f9f7; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <div style="display: flex; flex-wrap: wrap; gap: 5px;">
+                <span style="font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: #e3eefc; color: #1a4b96;">Slow push in</span>
+                <span style="font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: #e0f2ec; color: #065a4c;">Depth rain</span>
+                <span style="font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: #fdecd9; color: #8c400a;">3D light</span>
+              </div>
+              <a href="TimelineStage.dc.html" style="font-size: 12px; font-weight: 700; color: var(--accent);">Edit VFX</a>
+            </div>
+          </div>
+        </sc-if>
+
+        <!-- MODE B: HYPERFRAME CLIP -->
+        <sc-if value="{{modeIsMotion}}" hint-placeholder-val="{{true}}">
+          <div style="display: flex; flex-direction: column; gap: 8px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 11px; border-radius: 9px; background: #f5effb; border: 1px solid #dcccf2;">
+              <div style="display: flex; flex-direction: column; gap: 1px;">
+                <strong style="font-size: 13px; color: #5b2c91;">{{cur.templateName}}</strong>
+                <span class="mono" style="font-size: 11px; color: #5e447d;">HyperFrames · HTML/GSAP · 24fps</span>
+              </div>
+              <a href="MotionStudio.dc.html" class="btn btn-sm btn-motion">Motion Studio</a>
+            </div>
+            <label style="display: flex; flex-direction: column; gap: 3px;">
+              <span style="font-size: 12px; font-weight: 600;">HyperFrame brief</span>
+              <textarea class="field-textarea" rows="2" value="{{cur.prompt}}" onChange="{{editPrompt}}"></textarea>
+            </label>
+          </div>
+        </sc-if>
+
+        <!-- MODE C: HYBRID -->
+        <sc-if value="{{modeIsHybrid}}" hint-placeholder-val="{{false}}">
+          <div style="display: flex; flex-direction: column; gap: 8px;">
+            <label style="display: flex; flex-direction: column; gap: 4px;">
+              <span style="font-size: 12px; font-weight: 600; color: #065a4c;">Base image prompt (Image + VFX)</span>
+              <textarea class="field-textarea" rows="2" value="{{cur.prompt}}" onChange="{{editPrompt}}"></textarea>
+            </label>
+            <div style="padding: 8px 10px; border: 1px solid #dcccf2; border-radius: 9px; background: #f5effb; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <strong style="font-size: 12.5px; color: #5b2c91;">HyperFrame α overlay · Callout Pin</strong>
+              <a href="MotionStudio.dc.html" style="font-size: 12px; font-weight: 700; color: #5b2c91;">Edit</a>
+            </div>
+          </div>
+        </sc-if>
+
+        <!-- OPTIONAL VIDEO SLOT PANEL (Pre-planned Placeholder -> Ready / Auto-Hidden) -->
+        <div style="padding: 12px; border: 1.5px {{videoBoxBorderStyle}} {{videoBoxBorder}}; border-radius: 11px; background: {{videoBoxBg}}; display: flex; flex-direction: column; gap: 9px;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <label style="display: inline-flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13px; color: #14201c; cursor: pointer;">
+              <input type="checkbox" checked="{{cur.hasVideo}}" onChange="{{toggleVideo}}" style="width: 17px; height: 17px; accent-color: #8c400a;"/>
+              Optional video slot
+            </label>
+            <span class="mono" style="font-size: 11px; font-weight: 600; color: #8c400a;">{{videoHostLabel}}</span>
+          </div>
+
+          <sc-if value="{{cur.hasVideo}}" hint-placeholder-val="{{true}}">
+            <div style="display: flex; flex-direction: column; gap: 9px;">
+              <!-- Placeholder vs Ready Status Banner -->
+              <sc-if value="{{cur.vidIsPlanned}}" hint-placeholder-val="{{true}}">
+                <div style="padding: 9px 10px; border-radius: 8px; background: #ffffff; border: 1px dashed #c77d00; display: flex; flex-direction: column; gap: 7px;">
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                    <strong style="font-size: 12px; color: #8c400a;">Planned placeholder · No video attached</strong>
+                    <span style="font-size: 11px; font-weight: 600; color: #4b5b55;">Hidden at runtime</span>
+                  </div>
+                  <p style="font-size: 11.5px; color: #4b5b55; line-height: 1.4;">Plays and exports cleanly with this slot hidden until you generate, select from Media, or run Auto-generate.</p>
+                  <div style="display: flex; gap: 6px;">
+                    <button type="button" class="btn btn-sm btn-video" style="flex: 1;" onClick="{{fillVideoGenerate}}">Generate now</button>
+                    <button type="button" class="btn btn-sm" style="flex: 1;" onClick="{{fillVideoMedia}}">Select from Media</button>
+                  </div>
+                </div>
+              </sc-if>
+
+              <sc-if value="{{cur.vidIsReady}}" hint-placeholder-val="{{false}}">
+                <div style="padding: 8px 10px; border-radius: 8px; background: #ffffff; border: 1px solid #96d1b0; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                  <div style="display: flex; flex-direction: column; gap: 1px; min-width: 0;">
+                    <strong class="mono" style="font-size: 12px; color: #176239; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{cur.videoFile}}</strong>
+                    <span style="font-size: 11.5px; color: #4b5b55;">{{cur.videoOriginLabel}} · Active at runtime &amp; export</span>
+                  </div>
+                  <button type="button" class="btn btn-sm" onClick="{{clearVideoToPlaceholder}}">Unassign</button>
+                </div>
+              </sc-if>
+
+              <!-- Description (Pre-planned spec) -->
+              <label style="display: flex; flex-direction: column; gap: 3px;">
+                <span style="font-size: 12px; font-weight: 600; color: #4b5b55;">Planned video description</span>
+                <textarea class="field-textarea" rows="2" value="{{cur.videoDesc}}" onChange="{{editVideoDesc}}"></textarea>
+              </label>
+
+              <!-- Screen Placement & Size -->
+              <div style="display: flex; flex-direction: column; gap: 6px;">
+                <div style="display: flex; align-items: center; justify-content: space-between;">
+                  <span style="font-size: 12px; font-weight: 600; color: #4b5b55;">Screen position &amp; size</span>
+                  <span class="mono" style="font-size: 11px; color: #4b5b55;">X {{cur.vx}}% · Y {{cur.vy}}% · {{cur.vw}}×{{cur.vh}}%</span>
+                </div>
+                <div style="display: flex; gap: 10px; align-items: center;">
+                  <div style="position: relative; flex: 0 0 112px; height: 63px; border-radius: 6px; background: #14201c; border: 1px solid #4b5b55; overflow: hidden;">
+                    <div style="position: absolute; left: {{cur.vx}}%; top: {{cur.vy}}%; width: {{cur.vw}}%; height: {{cur.vh}}%; background: {{cur.miniBoxBg}}; border: 1.5px {{cur.miniBoxStyle}} #f6bd60; border-radius: 3px; display: grid; place-items: center;">
+                      <span class="mono" style="font-size: 8.5px; font-weight: 700; color: #ffffff;">{{cur.miniBoxTag}}</span>
+                    </div>
+                  </div>
+                  <div style="flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 5px;">
+                    <sc-for list="{{layoutPresets}}" as="lp" hint-placeholder-count="4">
+                      <button type="button" aria-pressed="{{lp.active}}" onClick="{{lp.pick}}" style="min-height: 30px; padding: 0 6px; border-radius: 6px; border: 1px solid {{lp.border}}; background: {{lp.bg}}; color: {{lp.ink}}; font-size: 11.5px; font-weight: 600;">{{lp.label}}</button>
+                    </sc-for>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Time Frame Inside Shot -->
+              <div style="display: flex; flex-direction: column; gap: 5px;">
+                <div style="display: flex; align-items: center; justify-content: space-between;">
+                  <span style="font-size: 12px; font-weight: 600; color: #4b5b55;">Time frame in shot (0.0s – {{cur.durStr}})</span>
+                  <span class="mono" style="font-size: 11.5px; font-weight: 700; color: #8c400a;">{{cur.vStart}}s – {{cur.vEnd}}s</span>
+                </div>
+                <div style="position: relative; height: 10px; border-radius: 999px; background: #e6edea; overflow: hidden;">
+                  <div style="position: absolute; left: {{cur.vBarLeft}}%; width: {{cur.vBarWidth}}%; top: 0; bottom: 0; border-radius: 999px; background: {{cur.vBarBg}}; border: {{cur.vBarBorder}};"></div>
+                </div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+                  <label style="display: flex; flex-direction: column; gap: 2px;">
+                    <span style="font-size: 11px; color: #4b5b55;">In (sec)</span>
+                    <input type="text" class="field-input mono" value="{{cur.vStart}}" onChange="{{editVStart}}"/>
+                  </label>
+                  <label style="display: flex; flex-direction: column; gap: 2px;">
+                    <span style="font-size: 11px; color: #4b5b55;">Out (sec)</span>
+                    <input type="text" class="field-input mono" value="{{cur.vEnd}}" onChange="{{editVEnd}}"/>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </sc-if>
+        </div>
+
+        <!-- Transition Picker -->
+        <div style="display: flex; flex-direction: column; gap: 5px;">
+          <span style="font-size: 12px; font-weight: 600; color: #14201c;">Comes in with</span>
+          <div class="seg" role="group" aria-label="Shot transition">
+            <sc-for list="{{transitions}}" as="t" hint-placeholder-count="4">
+              <button type="button" aria-pressed="{{t.active}}" onClick="{{t.pick}}">{{t.label}}</button>
+            </sc-for>
+          </div>
+        </div>
+      </div>
+
+      <!-- Inspector Footer CTA -->
+      <div style="display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-top: 1px solid #e6edea; background: #f6f9f7;">
+        <button type="button" class="{{cur.ctaClass}}" style="flex: 1;" onClick="{{runShotAction}}">{{cur.ctaLabel}}</button>
+        <sc-if value="{{showStudioShortcut}}" hint-placeholder-val="{{true}}">
+          <a href="MotionStudio.dc.html" class="btn">Motion Studio</a>
+        </sc-if>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Sticky Bottom Actionbar -->
+  <footer style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; padding: 10px 18px; background: #ffffff; border-top: 1px solid #d6dfdb;">
+    <a href="PlannerTemplates.dc.html" style="display: flex; align-items: center; gap: 12px; padding: 6px 12px 6px 8px; border: 1px solid #d6dfdb; border-radius: 10px; background: #f6f9f7; color: #14201c;">
+      <div style="width: 52px; height: 34px; border-radius: 6px; background: #14201c; display: grid; place-items: center; color: #6ee7c8;">
+        <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M14 9l4 3-4 3V9z"/></svg>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 1px;">
+        <span style="font-size: 11px; color: #4b5b55; font-weight: 600;">How it&#39;s built</span>
+        <strong style="font-size: 13.5px;">Explainer Mix · Image + HyperFrames + Video</strong>
+        <span style="font-size: 12px; color: #4b5b55;">Planned video slots wait until generated or picked</span>
+      </div>
+      <span style="font-size: 13px; font-weight: 700; color: var(--accent); margin-left: 4px;">Edit</span>
+    </a>
+    <div style="display: flex; flex-direction: column; gap: 1px;">
+      <strong style="font-size: 14px;">{{barTitle}}</strong>
+      <span style="font-size: 12.5px; color: #4b5b55;">{{barDetail}}</span>
+    </div>
+    <div style="flex: 1;"></div>
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <sc-if value="{{hasPlannedVideos}}" hint-placeholder-val="{{true}}">
+        <button type="button" class="btn btn-video" onClick="{{autoGenAllVideos}}">Auto-generate videos ({{videoPlannedCount}})</button>
+      </sc-if>
+      <button type="button" class="btn btn-primary" onClick="{{buildMissing}}">{{buildBtnLabel}}</button>
+    </div>
+  </footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#097261","options":["#097261","#185999","#8c400a","#14201c"]},"motionAccent":{"editor":"color","default":"#5b2c91","options":["#5b2c91","#6741d9","#0b7285","#9b1d47"]},"$preview":{"width":1440,"height":960}}'>
+class Component extends DCLogic {
+  state = {
+    picked: 3,
+    filter: 'all',
+    modeOverrides: {},
+    promptOverrides: {},
+    transitionOverrides: {},
+    videoOverrides: {},
+    builtIds: {}
+  };
+
+  renderVals() {
+    const st = this.state;
+    const accent = this.props.accent ?? '#097261';
+    const motionAccent = this.props.motionAccent ?? '#5b2c91';
+
+    const layoutCoords = {
+      full: { label: 'Full frame', vx: 0, vy: 0, vw: 100, vh: 100 },
+      split: { label: 'Split right', vx: 56, vy: 14, vw: 38, vh: 68 },
+      pip: { label: 'PiP corner', vx: 60, vy: 52, vw: 35, vh: 38 },
+      inset: { label: 'Center card', vx: 18, vy: 16, vw: 64, vh: 62 }
+    };
+
+    const seedShots = [
+      {
+        id: 's1', num: '01', time: '00:00–00:09', dur: 9, defaultMode: 'motion', transition: 'Cut',
+        status: 'baked', thumbBg: '#0d1e2b', visual: 'map',
+        beat: 'Opening hook: 99% of intercontinental data travels beneath the sea',
+        summary: 'Animated Atlantic cable network route with glowing fiber pulses and chapter title.',
+        prompt: 'Dark oceanic grid map showing glowing subsea fiber routes connecting New York, Lisbon, and London, synchronized with title reveal.',
+        templateName: 'Route Map & Waypoints',
+        tag1: 'HyperFrame · HTML/GSAP', tag2: 'Baked · 216 frames',
+        defaultVideo: { enabled: false, state: 'planned', file: '', origin: '', desc: 'Slow aerial drift across dark North Atlantic waves.', layout: 'pip', vStart: '1.0', vEnd: '7.5' }
+      },
+      {
+        id: 's2', num: '02', time: '00:09–00:19', dur: 10, defaultMode: 'image', transition: 'Dissolve',
+        status: 'drawn', thumbBg: '#183244', visual: 'ship',
+        beat: 'The cable-laying ship holds position in heavy Atlantic swell',
+        summary: 'Editorial illustration of cable ship under dusk rain + PiP real deck winch B-roll video.',
+        prompt: 'Wide editorial illustration of a cable-laying vessel in dusk rain on dark Atlantic swells, glowing stern A-frame lowering black fiber cable.',
+        templateName: 'Editorial Still + 3D VFX',
+        tag1: 'Image + 3D Light + Rain', tag2: 'Stage Video · Media ready',
+        defaultVideo: { enabled: true, state: 'ready', file: 'cable_winch_deck_broll.mp4', origin: 'Media Library', desc: 'Real archival B-roll of stern cable drum paying out armored fiber in sea spray.', layout: 'pip', vStart: '2.0', vEnd: '8.5' }
+      },
+      {
+        id: 's3', num: '03', time: '00:19–00:28', dur: 9, defaultMode: 'hybrid', transition: 'Depth dissolve',
+        status: 'drawn', thumbBg: '#102937', visual: 'hybrid',
+        beat: 'Optical repeaters amplify fading laser light every 80 kilometers',
+        summary: 'Illustrated subsea repeater + transparent HyperFrame callout pin and lower-third.',
+        prompt: 'Close-up cutaway illustration of a titanium subsea optical repeater resting on deep ocean silt, glowing cyan laser core.',
+        templateName: 'Callout Pin + Lower-Third',
+        tag1: 'Image + 3D Dolly', tag2: 'HyperFrame α overlay',
+        defaultVideo: { enabled: false, state: 'planned', file: '', origin: '', desc: 'Macro pulsing laser beam propagating through glowing glass fiber core.', layout: 'inset', vStart: '1.5', vEnd: '7.0' }
+      },
+      {
+        id: 's4', num: '04', time: '00:28–00:38', dur: 10, defaultMode: 'motion', transition: 'Cut',
+        status: 'live', thumbBg: '#141824', visual: 'chart',
+        beat: 'Modern subsea cables outpace satellite constellations by orders of magnitude',
+        summary: 'Animated 3-bar chart + pre-planned ROV video placeholder (hidden at runtime until filled).',
+        prompt: 'Clean dark editorial bar chart on left comparing copper (2 Gbps), LEO satellite (100 Gbps), and subsea fiber (400 Tbps) with optional right video slot.',
+        templateName: 'Split-Screen Chart + Video',
+        tag1: 'HyperFrame · Live seek(t)', tag2: 'Video placeholder · 1.5–9.0s',
+        defaultVideo: { enabled: true, state: 'planned', file: '', origin: '', desc: 'Deep-sea ROV camera gliding over fiber cable buried in sunlit seabed silt, subtle floating particles.', layout: 'split', vStart: '1.5', vEnd: '9.0' }
+      },
+      {
+        id: 's5', num: '05', time: '00:38–00:47', dur: 9, defaultMode: 'image', transition: 'Dissolve',
+        status: 'drawn', thumbBg: '#232c33', visual: 'engineer',
+        beat: '@Elena checks the fusion splicer inside the ship lab',
+        summary: 'Character-consistent portrait of @Elena illuminated by warm optical splicer arc.',
+        prompt: 'Medium shot of @Elena(focused over an optical fusion splicer in a dim shipboard lab), warm amber light reflecting on safety glasses.',
+        templateName: 'Character Reference Still',
+        tag1: '@Elena consistent', tag2: 'Warm glow · Sway',
+        defaultVideo: { enabled: false, state: 'planned', file: '', origin: '', desc: 'Close-up of blue electric arc fusing two hair-thin glass fibers.', layout: 'pip', vStart: '2.0', vEnd: '6.5' }
+      },
+      {
+        id: 's6', num: '06', time: '00:47–00:56', dur: 9, defaultMode: 'motion', transition: 'Dissolve',
+        status: 'todo', thumbBg: '#f5effb', visual: 'outro',
+        beat: 'Closing recap: three numbers that hold the modern world together',
+        summary: 'Three-column animated takeaway summary card generated from the script outline.',
+        prompt: 'Minimalist end card animating three bold stats sequentially: 500+ cables, 1.4M km length, 99% global traffic.',
+        templateName: 'Key Takeaways Outro',
+        tag1: 'HyperFrame · Draft', tag2: 'Needs build',
+        defaultVideo: { enabled: false, state: 'planned', file: '', origin: '', desc: 'Subtle full-bleed dark ocean surface loop under title card.', layout: 'full', vStart: '0.0', vEnd: '9.0' }
+      }
+    ];
+
+    const modeMeta = {
+      image: {
+        label: 'Image + VFX', short: 'IMG+VFX',
+        pillBg: '#e0f2ec', pillInk: '#065a4c',
+        badgeBg: '#097261', badgeInk: '#ffffff',
+        contract: 'Still + WebGPU VFX',
+        cta: 'Redraw this shot', ctaClass: 'btn btn-primary'
+      },
+      motion: {
+        label: 'HyperFrame', short: 'HYPERFRAME',
+        pillBg: '#f3ecfb', pillInk: '#5b2c91',
+        badgeBg: '#5b2c91', badgeInk: '#ffffff',
+        contract: 'HyperFrames · HTML/GSAP',
+        cta: 'Build & bake shot', ctaClass: 'btn btn-motion'
+      },
+      hybrid: {
+        label: 'Hybrid', short: 'HYBRID',
+        pillBg: '#e3eefc', pillInk: '#1a4b96',
+        badgeBg: '#1a4b96', badgeInk: '#ffffff',
+        contract: 'Still VFX + α HyperFrame',
+        cta: 'Update hybrid shot', ctaClass: 'btn btn-primary'
+      }
+    };
+
+    const statusMeta = {
+      baked: { label: 'Baked ✓', bg: '#e3f4ea', ink: '#176239' },
+      drawn: { label: 'Drawn ✓', bg: '#e3f4ea', ink: '#176239' },
+      live: { label: 'Live preview', bg: '#e3eefc', ink: '#1a4b96' },
+      todo: { label: 'Needs build', bg: '#fdecd9', ink: '#8c400a' }
+    };
+
+    const allShots = seedShots.map((s, idx) => {
+      const mode = st.modeOverrides[s.id] ?? s.defaultMode;
+      const m = modeMeta[mode];
+      const built = Boolean(st.builtIds[s.id]);
+      const effStatus = built ? (mode === 'image' ? 'drawn' : 'baked') : s.status;
+      const sm = statusMeta[effStatus];
+      const v = { ...s.defaultVideo, ...(st.videoOverrides[s.id] || {}) };
+      const lc = layoutCoords[v.layout] ?? layoutCoords.split;
+      const vStartNum = Math.max(0, Math.min(s.dur, parseFloat(v.vStart) || 0));
+      const vEndNum = Math.max(vStartNum + 0.5, Math.min(s.dur, parseFloat(v.vEnd) || s.dur));
+      const vBarLeft = Math.round((vStartNum / s.dur) * 100);
+      const vBarWidth = Math.max(8, Math.round(((vEndNum - vStartNum) / s.dur) * 100));
+      const vidIsReady = Boolean(v.enabled) && v.state === 'ready';
+      const vidIsPlanned = Boolean(v.enabled) && v.state !== 'ready';
+
+      return {
+        ...s,
+        idx,
+        durStr: `${s.dur}.0s`,
+        mode,
+        transition: st.transitionOverrides[s.id] ?? s.transition,
+        prompt: st.promptOverrides[s.id] ?? s.prompt,
+        modeLabel: m.label,
+        modeShort: m.short,
+        modePillBg: m.pillBg,
+        modePillInk: m.pillInk,
+        modeBadgeBg: m.badgeBg,
+        modeBadgeInk: m.badgeInk,
+        contractLabel: m.contract,
+        ctaLabel: effStatus === 'todo' ? 'Build HyperFrame' : m.cta,
+        ctaClass: m.ctaClass,
+        statusKey: effStatus,
+        statusLabel: sm.label,
+        statusBg: sm.bg,
+        statusInk: sm.ink,
+        selected: idx === st.picked,
+        rowClass: mode === 'motion' ? 'shot-row is-motion' : 'shot-row',
+        hasVideo: Boolean(v.enabled),
+        vidIsReady,
+        vidIsPlanned,
+        videoFile: v.file || 'rov_seabed_gen.mp4',
+        videoOriginLabel: v.origin || 'Generated',
+        videoDesc: v.desc,
+        videoLayout: v.layout,
+        vidBadgeBg: vidIsReady ? '#8c400a' : 'rgba(20, 32, 28, .85)',
+        vidBadgeInk: vidIsReady ? '#ffffff' : '#f6bd60',
+        vidBadgeBorder: vidIsReady ? 'none' : '1px dashed #f6bd60',
+        vidBadgeShort: vidIsReady ? 'VIDEO ✓' : 'VID SLOT',
+        vidPillBg: vidIsReady ? '#fdecd9' : '#ffffff',
+        vidPillInk: '#8c400a',
+        vidPillBorder: vidIsReady ? '1px solid transparent' : '1px dashed #c77d00',
+        videoPillText: vidIsReady ? `Video ready · ${lc.label} ${v.vStart}–${v.vEnd}s` : `Video planned · hidden if empty`,
+        vidThumbFill: vidIsReady ? '#231c18' : 'rgba(246, 189, 96, .08)',
+        vidThumbDash: vidIsReady ? 'none' : '4 3',
+        vidThumbIconOp: vidIsReady ? '1' : '0.45',
+        miniBoxBg: vidIsReady ? 'rgba(246, 189, 96, .38)' : 'rgba(246, 189, 96, .12)',
+        miniBoxStyle: vidIsReady ? 'solid' : 'dashed',
+        miniBoxTag: vidIsReady ? 'VID ✓' : 'PLAN',
+        vBarBg: vidIsReady ? '#c77d00' : '#fdecd9',
+        vBarBorder: vidIsReady ? 'none' : '1px dashed #c77d00',
+        vx: lc.vx, vy: lc.vy, vw: lc.vw, vh: lc.vh,
+        vStart: v.vStart, vEnd: v.vEnd,
+        vBarLeft, vBarWidth,
+        isMap: s.visual === 'map',
+        isShip: s.visual === 'ship',
+        isHybrid: s.visual === 'hybrid',
+        isChart: s.visual === 'chart',
+        isEngineer: s.visual === 'engineer',
+        isOutro: s.visual === 'outro',
+        pick: () => this.setState({ picked: idx })
+      };
+    });
+
+    const filtered = allShots.filter((s) => {
+      if (st.filter === 'all') return true;
+      if (st.filter === 'video') return s.hasVideo;
+      return s.mode === st.filter;
+    });
+
+    const cur = allShots[st.picked] ?? allShots[0];
+    const todoCount = allShots.filter((s) => s.statusKey === 'todo').length;
+    const videoReadyCount = allShots.filter((s) => s.vidIsReady).length;
+    const videoPlannedCount = allShots.filter((s) => s.vidIsPlanned).length;
+
+    const patchVideo = (patch) => {
+      const prev = { ...cur.defaultVideo, ...(st.videoOverrides[cur.id] || {}) };
+      this.setState({ videoOverrides: { ...st.videoOverrides, [cur.id]: { ...prev, ...patch } } });
+    };
+
+    const filters = [
+      ['all', 'All 6'],
+      ['image', 'Image + VFX'],
+      ['motion', 'HyperFrame'],
+      ['hybrid', 'Hybrid'],
+      ['video', 'With Video']
+    ].map(([id, label]) => ({
+      id, label, active: st.filter === id,
+      pick: () => this.setState({ filter: id })
+    }));
+
+    const transitions = ['Cut', 'Dissolve', 'Depth dissolve', 'Whip pan'].map((label) => ({
+      label, active: cur.transition === label,
+      pick: () => this.setState({ transitionOverrides: { ...st.transitionOverrides, [cur.id]: label } })
+    }));
+
+    const layoutPresets = Object.entries(layoutCoords).map(([id, cfg]) => {
+      const active = cur.videoLayout === id;
+      return {
+        id, label: cfg.label, active,
+        bg: active ? '#8c400a' : '#ffffff',
+        ink: active ? '#ffffff' : '#14201c',
+        border: active ? '#8c400a' : '#d6dfdb',
+        pick: () => patchVideo({ layout: id })
+      };
+    });
+
+    const setMode = (mode) => () => this.setState({
+      modeOverrides: { ...st.modeOverrides, [cur.id]: mode }
+    });
+
+    return {
+      accent, motionAccent,
+      shots: filtered,
+      filters,
+      cur,
+      transitions,
+      layoutPresets,
+      videoReadyCount,
+      videoPlannedCount,
+      hasPlannedVideos: videoPlannedCount > 0,
+      modeIsImage: cur.mode === 'image',
+      modeIsMotion: cur.mode === 'motion',
+      modeIsHybrid: cur.mode === 'hybrid',
+      showStudioShortcut: cur.mode !== 'image',
+      setModeImage: setMode('image'),
+      setModeMotion: setMode('motion'),
+      setModeHybrid: setMode('hybrid'),
+      prevShot: () => this.setState({ picked: Math.max(0, st.picked - 1) }),
+      nextShot: () => this.setState({ picked: Math.min(allShots.length - 1, st.picked + 1) }),
+      editPrompt: (e) => this.setState({ promptOverrides: { ...st.promptOverrides, [cur.id]: e.target.value } }),
+      toggleVideo: () => patchVideo({ enabled: !cur.hasVideo }),
+      fillVideoGenerate: () => patchVideo({ state: 'ready', file: `shot_${cur.num}_generated.mp4`, origin: 'Generated (LTX / H3)' }),
+      fillVideoMedia: () => patchVideo({ state: 'ready', file: 'rov_seabed_cable_4k.mp4', origin: 'Media Library' }),
+      clearVideoToPlaceholder: () => patchVideo({ state: 'planned', file: '', origin: '' }),
+      editVideoDesc: (e) => patchVideo({ desc: e.target.value }),
+      editVStart: (e) => patchVideo({ vStart: e.target.value }),
+      editVEnd: (e) => patchVideo({ vEnd: e.target.value }),
+      videoBoxBg: cur.hasVideo ? '#fff8f0' : '#f6f9f7',
+      videoBoxBorder: cur.hasVideo ? (cur.vidIsReady ? '#d98e46' : '#c77d00') : '#d6dfdb',
+      videoBoxBorderStyle: cur.vidIsPlanned ? 'dashed' : 'solid',
+      videoHostLabel: cur.mode === 'image' ? 'Stage Video Layer' : 'Native HyperFrame <video>',
+      runShotAction: () => this.setState({ builtIds: { ...st.builtIds, [cur.id]: true } }),
+      autoGenAllVideos: () => {
+        const nextV = { ...st.videoOverrides };
+        allShots.forEach((s) => {
+          if (s.vidIsPlanned) {
+            nextV[s.id] = { ...s.defaultVideo, ...(st.videoOverrides[s.id] || {}), enabled: true, state: 'ready', file: `shot_${s.num}_auto_gen.mp4`, origin: 'Auto-generated' };
+          }
+        });
+        this.setState({ videoOverrides: nextV });
+      },
+      buildMissing: () => {
+        const next = { ...st.builtIds };
+        allShots.forEach((s) => { if (s.statusKey === 'todo') next[s.id] = true; });
+        this.setState({ builtIds: next });
+      },
+      barTitle: todoCount > 0 ? `${todoCount} shot needs building` : 'Ready to play & export',
+      barDetail: videoPlannedCount > 0
+        ? `${videoPlannedCount} pre-planned video slot has no file yet — hidden at playback & export until filled.`
+        : 'All shots and attached video clips are ready for playback and Save to Media.',
+      buildBtnLabel: todoCount > 0 ? `Build missing (${todoCount})` : 'Save to Media'
+    };
+  }
+}
+</script>
+</body>
+</html>

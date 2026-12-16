@@ -581,7 +581,8 @@ class HyperframeRouteTests(unittest.TestCase):
             gen_all = gpu_client.post(f"{API}/project/video/slot-video/generate", params=NAME, json={"which": "all", "enhance_prompt": True})
             self.assertEqual(gen_all.status_code, 200, gen_all.text)
             for _ in range(60):
-                if len(captured_reqs) == 2:
+                proj2 = gpu_client.get(f"{API}/project", params=NAME).json()
+                if len(captured_reqs) == 2 and not proj2["video_run"]["active"]:
                     break
                 time.sleep(0.05)
 
@@ -590,6 +591,201 @@ class HyperframeRouteTests(unittest.TestCase):
         self.assertTrue(captured_reqs[0].media.prompt.startswith("ENHANCED: "))
         self.assertNotIn("gouache", enhanced_inputs[0].lower())
         self.assertIn("gouache", enhanced_inputs[1].lower())
+
+    def test_slot_video_acquires_gpu_lease_and_supports_interrupt(self):
+        import threading
+        import time
+        from unittest.mock import patch
+
+        from h3_app.generation.results import GenerationUpdate
+        from h3_app.jobs import CURRENT_JOB, JOBS, JobCancelled
+
+        self.export.deps.generation_services = lambda: SimpleNamespace()
+        interrupt_calls = []
+
+        def fake_interrupt(session, *, family, job_id):
+            interrupt_calls.append((family, job_id))
+            JOBS.cancel(JOBS.records[job_id].owner, family, lambda *_a, **_k: {}, lambda *_a, **_k: {}, job_id=job_id)
+            return "Interrupted H3 slot video."
+
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        handlers = SoundstageHandlers(
+            SoundstageServices(
+                runtime_config=lambda: self.runtime,
+                stage_file=lambda *args: "",
+                generation_services=lambda: SimpleNamespace(),
+                free_gpu=lambda: None,
+            )
+        )
+        install_soundstage_page(
+            app,
+            SoundstageActions.of(handlers, interrupt=fake_interrupt),
+            store=self.store,
+            output_dir=self.root / "outputs",
+            takes_dir=lambda: self.root / "takes",
+            runtime_config=lambda: self.runtime,
+            interrupt=fake_interrupt,
+            video_export=self.export,
+            gpu=True,
+        )
+        gpu_client = TestClient(app)
+        gpu_client.get(f"{API}/boot")
+        self.store.mark_soundstage_generated("Doc Episode", str(self.mix))
+        self.store.save_soundstage_project("Doc Episode", {
+            "text": "Mara: The harbor signal crossed the ridge.",
+            "shown_slots": 1,
+            "video_limit": 2,
+        })
+        self.assertEqual(
+            gpu_client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(LEGACY_PLAN)}).status_code,
+            200,
+        )
+        self.assertEqual(
+            gpu_client.patch(
+                f"{API}/project/video/shot",
+                params=NAME,
+                json={
+                    "index": 0,
+                    "video": {
+                        "enabled": True,
+                        "state": "planned",
+                        "description": "Radar sweep",
+                        "window": {"start": 0.0, "end": 2.0},
+                    },
+                },
+            ).status_code,
+            200,
+        )
+
+        claimed_families = []
+        hook = lambda fam: claimed_families.append(fam)
+        JOBS.gpu_claim_hooks.append(hook)
+        self.addCleanup(lambda: JOBS.gpu_claim_hooks.remove(hook) if hook in JOBS.gpu_claim_hooks else None)
+
+        started = threading.Event()
+        observed_job = {}
+
+        def fake_generate_blocking(_req, _services, _runtime, *, run_context):
+            job = CURRENT_JOB.get()
+            observed_job["job"] = job
+            observed_job["family"] = job.family if job else None
+            observed_job["has_gpu"] = job.has_gpu if job else False
+            started.set()
+            for _ in range(100):
+                if job and job.cancelled.is_set():
+                    raise JobCancelled("Cancelled by test.")
+                yield GenerationUpdate(None, "Sampling…")
+                time.sleep(0.02)
+
+        with patch("h3_app.generation.h3.generate", side_effect=fake_generate_blocking):
+            res = gpu_client.post(
+                f"{API}/project/video/slot-video/generate",
+                params=NAME,
+                json={"index": 0, "enhance_prompt": False},
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertTrue(started.wait(timeout=5.0))
+            try:
+                self.assertEqual(observed_job["family"], "h3")
+                self.assertTrue(observed_job["has_gpu"])
+                self.assertIn("h3", claimed_families)
+
+                stop_res = gpu_client.post(f"{API}/project/video/interrupt", params=NAME)
+                self.assertEqual(stop_res.status_code, 200, stop_res.text)
+                self.assertEqual(stop_res.json()["message"], "Interrupted H3 slot video.")
+                self.assertEqual(len(interrupt_calls), 1)
+                self.assertEqual(interrupt_calls[0][0], "h3")
+                self.assertEqual(interrupt_calls[0][1], observed_job["job"].id)
+            finally:
+                if observed_job.get("job") is not None:
+                    observed_job["job"].cancelled.set()
+                run_state = None
+                for _ in range(60):
+                    run_state = gpu_client.get(f"{API}/project", params=NAME).json()["video_run"]
+                    if not run_state["active"]:
+                        break
+                    time.sleep(0.05)
+            self.assertFalse(run_state["active"])
+
+    def test_generate_hyperframe_runs_async_without_holding_runs_lock(self):
+        import threading
+        import time
+        from unittest.mock import patch
+
+        self.assertEqual(
+            self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(LEGACY_PLAN)}).status_code,
+            200,
+        )
+        # Create a second project so we can prove runs.lock is not blocked server-wide during LLM generation.
+        self.store.save_soundstage_project("Other Project", {"text": "Mia: Hello.", "shown_slots": 1, "video_limit": 2})
+
+        llm_entered = threading.Event()
+        llm_release = threading.Event()
+        valid_html = (
+            "<!doctype html><html><body>"
+            "<div data-composition-id='shot_2' data-duration='4.0'>Hello</div>"
+            "<script>window.__timelines={'shot_2':{seek(t){}}};</script></body></html>"
+        )
+
+        def slow_write_prompt(**_kwargs):
+            llm_entered.set()
+            llm_release.wait(timeout=5.0)
+            return valid_html, "Done"
+
+        with patch("h3_ui.soundstage.hyperframe_routes.write_prompt", side_effect=slow_write_prompt):
+            res = self.client.post(
+                f"{API}/project/video/hyperframe/generate",
+                params=NAME,
+                json={"index": 1, "brief": "Animated waveform title card", "mode": "motion"},
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertEqual(res.json()["video_run"]["kind"], "hyperframe")
+            self.assertTrue(llm_entered.wait(timeout=5.0))
+            try:
+                # While the LLM is still blocked, routes that acquire runs.lock on another project must not deadlock or stall.
+                other_reply = self.client.post(
+                    f"{API}/project/video/reply",
+                    params={"name": "Other Project"},
+                    json={"reply": json.dumps(LEGACY_PLAN)},
+                )
+                self.assertEqual(other_reply.status_code, 200, other_reply.text)
+            finally:
+                llm_release.set()
+
+            for _ in range(60):
+                proj = self.client.get(f"{API}/project", params=NAME).json()
+                if not proj["video_run"]["active"]:
+                    break
+                time.sleep(0.05)
+            self.assertFalse(proj["video_run"]["active"])
+            self.assertIsNone(proj["video_run"]["error"])
+            row2 = proj["video"]["plan"]["rows"][1]
+            self.assertTrue(row2["hyperframe"]["custom"])
+            self.assertEqual(row2["hyperframe"]["revision"], 1)
+
+    def test_upload_slot_video_streams_and_enforces_size_limit(self):
+        from unittest.mock import patch
+        from h3_ui.soundstage import hyperframe_routes, visuals
+
+        self.assertEqual(
+            self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(LEGACY_PLAN)}).status_code,
+            200,
+        )
+        videos_dir = visuals.stills_dir(self.mix, self.output_dir) / "videos"
+        with patch.object(hyperframe_routes, "SLOT_VIDEO_UPLOAD_MAX_BYTES", 64), \
+                patch.object(hyperframe_routes, "SLOT_VIDEO_UPLOAD_CHUNK_BYTES", 16):
+            too_big = self.client.post(
+                f"{API}/project/video/slot-video/upload",
+                params=NAME,
+                data={"index": "0"},
+                files={"file": ("huge.mp4", b"\x00" * 128, "video/mp4")},
+            )
+            self.assertEqual(too_big.status_code, 400)
+            self.assertIn("limit", too_big.json()["error"].lower())
+            # No partial staging files left behind.
+            leftover = list(videos_dir.glob("*.part")) if videos_dir.exists() else []
+            self.assertEqual(leftover, [])
 
 
 if __name__ == "__main__":

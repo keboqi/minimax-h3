@@ -516,6 +516,26 @@ class SoundstagePageBatchTests(CastFixture):
         rows = {row["name"]: row for row in self.ok(self.client.get(f"{API}/batch"))["projects"]}
         self.assertTrue(rows["Night Market"]["generated"] and rows["Harbor"]["generated"])
 
+    def test_stage_grouped_batch_keeps_engines_resident_across_projects(self):
+        self.ok(self.client.patch(f"{API}/project/script", params=NAME, json={"text": "Mia sells plums."}))
+        self.project("Harbor")
+        self.ok(self.client.post(f"{API}/projects", json={"name": "Empty"}))
+        with patch("h3_app.prompt_writers.soundstage.enhance_soundstage_text", return_value=self.WRITER) as writer:
+            batch = self.ok(self.client.post(f"{API}/batch", json={
+                "names": ["Night Market", "Empty", "Harbor"],
+                "strategy": "stage_grouped",
+                "writer": {"gemini_api_key": "k"},
+            }))["batch"]
+            self.assertEqual(batch["strategy"], "stage_grouped")
+            batch = self.wait_batch()
+        states = {item["name"]: item["state"] for item in batch["items"]}
+        self.assertEqual(states["Night Market"], "done")
+        self.assertEqual(states["Empty"], "failed")
+        self.assertEqual(states["Harbor"], "done")
+        self.assertEqual(writer.call_count, 2)
+        # Stage-grouped executes all cast/audio jobs across projects before any speech job!
+        self.assertEqual([call[0] for call in self.calls], ["voices", "voices", "speak", "speak"])
+
     def test_a_series_runs_in_chapter_order_and_later_chapters_reuse_saved_voices(self):
         self.ok(self.client.post(f"{API}/library/groups", json={"name": "Saga"}))
         chapters = ["Chapter 10", "Chapter 2"]  # Chapter 10 is the newest, so it lists first by date.

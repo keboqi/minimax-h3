@@ -210,7 +210,7 @@ def length_advice(lines: list[dict]) -> str:
             "or translate them again with Gemini, which is told how long each line lasts.")
 
 
-def _take_mark(segment: dict) -> tuple[float, str, str]:
+def take_mark(segment: dict) -> tuple[float, str, str]:
     """What a failed-take mark is filed under: the line as it was voiced, not its position,
     so adding or deleting other lines keeps it, and editing this line's start or text drops it.
     The speaker tells apart two people saying the same words at once (marks saved before it
@@ -218,12 +218,12 @@ def _take_mark(segment: dict) -> tuple[float, str, str]:
     return round(float(segment["start"]), 3), str(segment.get("speaker") or ""), str(segment["translation"])
 
 
-def _stored_marks(session: sessions.Session, key: str) -> dict[tuple[float, str, str], str]:
+def stored_marks(session: sessions.Session, key: str) -> dict[tuple[float, str, str], str]:
     stored = session.data.get(key)
     marks = {}
     for entry in stored if isinstance(stored, list) else ():
         try:
-            marks[_take_mark(entry)] = str(entry.get("reason") or "failed")
+            marks[take_mark(entry)] = str(entry.get("reason") or "failed")
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
     return marks
@@ -235,10 +235,10 @@ def _save_marks(latest: sessions.Session, key: str, marks: dict[tuple[float, str
 
 
 def _line_marks(session: sessions.Session, key: str) -> dict[int, str]:
-    marks = _stored_marks(session, key)
+    marks = stored_marks(session, key)
     found = {}
     for index, line in enumerate(session.segments):
-        start, _speaker, translation = mark = _take_mark(line)
+        start, _speaker, translation = mark = take_mark(line)
         reason = marks.get(mark) or marks.get((start, "", translation))
         if line["translation"] and line.get("dub", True) and reason:
             found[index] = reason

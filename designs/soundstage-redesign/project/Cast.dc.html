@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Soundstage · Cast &amp; sounds</title>
+<script src="./support.js"></script>
+</head><body><x-dc>
+<helmet><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap"/>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f4;color:#14201c;font:14px/1.5 Inter,system-ui,sans-serif}
+button,a,input,select,textarea{font:inherit;color:inherit;accent-color:var(--green)}
+button,a,summary{cursor:pointer}button,a,.row,header,nav,footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+button,a{justify-content:center;min-height:44px;padding:0 14px;text-decoration:none;font-weight:600;border:0;border-radius:8px;background:transparent}
+button:hover,a:hover{background:#e0f2ec;color:#065a4c}
+h1,h2,h3,p{margin:0}h1{font-size:26px;letter-spacing:-.9px;line-height:1.22}h2{font-size:18px;letter-spacing:-.5px}h3{font-size:15px}
+small,.sub,label{color:#4b5b55;font-size:13px}.mono,time{font:13px Consolas,monospace;letter-spacing:.04em}
+.k{font-weight:700;letter-spacing:1.4px;font-size:11px;text-transform:uppercase;color:#4b5b55}
+header{padding:14px 26px;border-bottom:1px solid #d6dfdb;background:white;gap:22px}
+nav{gap:4px;margin:auto}nav a{color:#4b5b55;font-size:13px;padding:0 12px}
+nav span,.avatar{display:grid;place-items:center;border-radius:50%;width:23px;height:23px;background:#edf1ef;font-size:12px}
+.active,.choice[aria-pressed=true]{background:#e0f2ec;color:var(--green)}
+.active span,.primary{background:var(--green);color:white}.primary:hover{background:#065a4c;color:white}
+main{display:grid;grid-template-columns:264px minmax(0,1fr) 310px;flex:1}
+aside,section{min-width:0;background:white;padding:24px}aside{background:#f6f9f7;border-right:1px solid #d6dfdb}aside:last-child{border-left:1px solid #d6dfdb;border-right:0}
+section{padding:28px 34px}.stack{display:flex;flex-direction:column;gap:16px}.spread{justify-content:space-between}
+hr{border:none;border-top:1px solid #d6dfdb;width:100%;margin:6px 0}
+.choice{justify-content:flex-start;text-align:left;width:100%;padding:9px 12px;font-weight:500;flex-wrap:nowrap}
+.outline,textarea,select,input[type=text]{background:white;border:1px solid #ccd8d2;border-radius:8px}
+textarea,select,input[type=text]{display:block;width:100%;padding:10px 12px;min-height:44px;margin-top:6px;color:#14201c}textarea{resize:vertical;line-height:1.6}
+input[type=range]{margin:0;width:100%;min-height:44px}
+.avatar{width:34px;height:34px;flex:none;font-weight:700;font-size:14px}
+footer{background:#14201c;color:white;min-height:94px;padding:18px 30px;gap:20px}
+footer button{padding:0 10px}footer small{color:#b0c2bc}.wave{flex:1;min-width:150px;position:relative}
+.wave input{position:absolute;inset:0;opacity:0;cursor:pointer}.wave:focus-within{outline:2px solid #6ee7c8}
+@media(max-width:1150px){main{grid-template-columns:220px minmax(0,1fr) 265px}aside,section{padding:16px}nav{order:3;width:100%;justify-content:center}header{justify-content:space-between}}
+@media(max-width:920px){main{display:flex;flex-direction:column}aside:first-child{order:2}aside:last-child{order:1}aside:first-child figure{max-width:260px}nav{display:grid;grid-template-columns:1fr 1fr}nav a{padding:0 4px}header,footer{padding:14px;gap:10px}.wave{flex-basis:100%}h1{font-size:22px}}
+</style></helmet>
+<div style="--green:{{accent}};min-height:100vh;display:flex;flex-direction:column;max-width:1800px;margin:auto">
+<header>
+<div class="row" style="font-weight:700;font-size:20px;letter-spacing:-.8px"><div style="display:grid;place-items:center;background:#14201c;color:#6ee7c8;border-radius:10px;width:38px;height:38px"><svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10v4M7 6v12M12 2v20M17 7v10M21 10v4"/></svg></div>Soundstage</div>
+<nav><a class="step" href="Main.dc.html"><span>1</span>Script</a><a class="active" href="Cast.dc.html"><span>2</span>Cast &amp; sounds</a><a class="step" href="Mix.dc.html"><span>3</span>Mix &amp; review</a><a class="step" href="Illustrate.dc.html"><span>4</span>Illustrate</a></nav>
+<div class="row"><small class="row"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 17a4 4 0 0 1 0-8 7 7 0 0 1 14-1 5 5 0 0 1 0 10M8 14l3 3 5-6"/></svg> Saved</small>
+<button style="background:#14201c;color:white;padding:0 18px" onClick="{{auto}}"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l2.6 7.4L22 12l-7.4 2.6L12 22l-2.6-7.4L2 12l7.4-2.6Z"/></svg>{{action}}</button></div>
+</header>
+<sc-if value="{{confirm}}"><div class="row" style="background:#e0f2ec;justify-content:center;padding:10px">Rewrite, fill missing voices and sounds, then generate speech.<button onClick="{{auto}}">Cancel</button><a class="primary" href="Mix.dc.html">Preview result</a></div></sc-if>
+<main>
+<aside class="stack">
+<figure style="margin:0;border-radius:10px;overflow:hidden"><svg viewBox="0 0 480 270" style="display:block;width:100%" role="img" aria-label="Blackthorn lighthouse casting a golden beam over a stormy sea">
+<rect width="480" height="270" fill="#11293c"/>
+<path fill="#21465a" d="M0 123L93 62 189 44 112 73 233 52 480 7V198H0Z"/>
+<circle cx="193" cy="101" r="53" fill="#a2ccc6"/>
+<path fill="#427181" d="M0 95L141 82 90 97 212 88 117 113 0 145ZM480 59L360 94 423 89 224 132 480 124Z"/>
+<path fill="#669599" d="M0 155L220 115 154 137 402 109 212 155 480 128V190H0Z"/>
+<path fill="#132f41" d="M0 127L32 142 59 141 105 168 142 175H0ZM480 116L421 151 408 146 342 172H480Z"/>
+<path fill="#fcd88a" opacity=".55" d="M318 70L0 114V167L318 74Z"/>
+<path fill="#ffefbe" d="M315 71L0 135V140L315 73Z"/>
+<path fill="#255265" d="M0 173H480V270H0Z"/>
+<path stroke="#bddad2" stroke-width="1" d="M0 176l6 -2"/><path stroke="#598c93" stroke-width="2" d="M73 207l19 -2"/><path stroke="#598c93" stroke-width="3" d="M146 238l32 -2"/><path stroke="#bddad2" stroke-width="1" d="M219 179l45 -2"/><path stroke="#598c93" stroke-width="2" d="M292 210l58 -2"/><path stroke="#598c93" stroke-width="3" d="M365 241l15 -2"/><path stroke="#bddad2" stroke-width="1" d="M438 182l28 -2"/><path stroke="#598c93" stroke-width="2" d="M33 213l41 -2"/><path stroke="#598c93" stroke-width="3" d="M106 244l54 -2"/><path stroke="#bddad2" stroke-width="1" d="M179 185l11 -2"/><path stroke="#598c93" stroke-width="2" d="M252 216l24 -2"/><path stroke="#598c93" stroke-width="3" d="M325 247l37 -2"/><path stroke="#bddad2" stroke-width="1" d="M398 188l50 -2"/><path stroke="#598c93" stroke-width="2" d="M471 219l7 -2"/><path stroke="#598c93" stroke-width="3" d="M66 250l20 -2"/><path stroke="#bddad2" stroke-width="1" d="M139 191l33 -2"/><path stroke="#598c93" stroke-width="2" d="M212 222l46 -2"/><path stroke="#598c93" stroke-width="3" d="M285 253l59 -2"/><path stroke="#bddad2" stroke-width="1" d="M358 194l16 -2"/><path stroke="#598c93" stroke-width="2" d="M431 225l29 -2"/><path stroke="#598c93" stroke-width="3" d="M26 256l42 -2"/><path stroke="#bddad2" stroke-width="1" d="M99 197l55 -2"/><path stroke="#598c93" stroke-width="2" d="M172 228l12 -2"/><path stroke="#598c93" stroke-width="3" d="M245 259l25 -2"/><path stroke="#bddad2" stroke-width="1" d="M318 200l38 -2"/><path stroke="#598c93" stroke-width="2" d="M391 231l51 -2"/><path stroke="#598c93" stroke-width="3" d="M464 262l8 -2"/><path stroke="#bddad2" stroke-width="1" d="M59 203l21 -2"/><path stroke="#598c93" stroke-width="2" d="M132 234l34 -2"/><path stroke="#598c93" stroke-width="3" d="M205 265l47 -2"/><path stroke="#bddad2" stroke-width="1" d="M278 206l60 -2"/><path stroke="#598c93" stroke-width="2" d="M351 237l17 -2"/><path stroke="#598c93" stroke-width="3" d="M424 178l30 -2"/><path stroke="#bddad2" stroke-width="1" d="M19 209l43 -2"/><path stroke="#598c93" stroke-width="2" d="M92 240l56 -2"/><path stroke="#598c93" stroke-width="3" d="M165 181l13 -2"/><path stroke="#bddad2" stroke-width="1" d="M238 212l26 -2"/><path stroke="#598c93" stroke-width="2" d="M311 243l39 -2"/><path stroke="#598c93" stroke-width="3" d="M384 184l52 -2"/><path stroke="#bddad2" stroke-width="1" d="M457 215l9 -2"/><path stroke="#598c93" stroke-width="2" d="M52 246l22 -2"/><path stroke="#598c93" stroke-width="3" d="M125 187l35 -2"/><path stroke="#bddad2" stroke-width="1" d="M198 218l48 -2"/><path stroke="#598c93" stroke-width="2" d="M271 249l61 -2"/><path stroke="#598c93" stroke-width="3" d="M344 190l18 -2"/><path stroke="#bddad2" stroke-width="1" d="M417 221l31 -2"/><path stroke="#598c93" stroke-width="2" d="M12 252l44 -2"/><path stroke="#598c93" stroke-width="3" d="M85 193l57 -2"/><path stroke="#bddad2" stroke-width="1" d="M158 224l14 -2"/><path stroke="#598c93" stroke-width="2" d="M231 255l27 -2"/><path stroke="#598c93" stroke-width="3" d="M304 196l40 -2"/><path stroke="#bddad2" stroke-width="1" d="M377 227l53 -2"/><path stroke="#598c93" stroke-width="2" d="M450 258l10 -2"/><path stroke="#598c93" stroke-width="3" d="M45 199l23 -2"/><path stroke="#bddad2" stroke-width="1" d="M118 230l36 -2"/><path stroke="#598c93" stroke-width="2" d="M191 261l49 -2"/><path stroke="#598c93" stroke-width="3" d="M264 202l6 -2"/><path stroke="#bddad2" stroke-width="1" d="M337 233l19 -2"/>
+<path fill="#0b1e2c" d="M92 250L130 225 176 221 217 194 251 191 279 163 364 145 399 158 407 172 445 180 480 209V270H0Z"/>
+<path fill="#375565" d="M155 229L217 194 250 191 279 163 358 148 298 172 279 195 256 198 224 221 236 199ZM354 174L396 160 410 178 381 168 325 205Z"/>
+<path fill="#edddbb" d="M292 162L307 89H339L351 157Z"/><path fill="#547782" d="M322 89H339L351 157 316 161Z"/>
+<path fill="#152b38" d="M302 110H342L345 128H298ZM299 83H346L339 96H306ZM299 62L322 46 346 62V66H299Z"/>
+<path fill="#ffc168" d="M307 66H339V83H307ZM306 137H313V148H306Z"/>
+<path stroke="#0b1e2c" stroke-width="3" d="M322 50V32M316 64V83M331 64V83M295 84H350M297 83V76H348V84"/>
+<path fill="#f7e6bf" d="M353 136H398V159H353Z"/><path fill="#122738" d="M344 137L362 119H393L406 137ZM370 142H380V160H370Z"/>
+<path fill="#ffc168" d="M357 142H364V151H357ZM385 142H392V151H385Z"/>
+<path stroke="#0a2131" stroke-width="3" fill="none" d="M78 58q10 -2 16 6q5 -10 18 -10M116 39q6 0 10 4q4 -6 10 -6M232 91q7 -1 11 4q4 -6 10 -6"/>
+<path fill="#0a1926" d="M0 253L94 232 120 249 191 236 279 257 386 217 431 222 480 189V270H0Z"/></svg></figure>
+<div><div class="k" style="margin-bottom:8px">Project</div><h2 style="font-size:21px;line-height:1.28">The Beacon of Blackthorn Reef</h2></div>
+<hr/>
+<div class="k">Scenes</div>
+<div class="stack" style="gap:3px">
+<sc-for list="{{scenes}}" as="s"><button class="choice" aria-pressed="{{s.active}}" onClick="{{s.pick}}"><span class="mono">{{s.num}}</span>{{s.name}}</button></sc-for>
+</div><hr/>
+<div class="k">Voice cast</div>
+<div class="stack" style="gap:12px">
+<sc-for list="{{people}}" as="p"><div class="row"><span class="avatar" style="color:{{p.color}};background:{{p.bg}}">{{p.initial}}</span><strong>{{p.name}}</strong><small style="margin-left:auto">{{p.role}}</small></div></sc-for>
+</div>
+</aside>
+<section class="stack" style="gap:22px">
+<div class="row spread"><div><div class="k" style="margin-bottom:6px">Scene {{num}}</div><h1>{{scene}}</h1></div><a class="primary" href="Mix.dc.html">Mix &amp; review <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></a></div>
+<div class="row spread"><h2>Speakers</h2><small>Voice group · Global</small></div>
+<div class="stack" style="gap:10px"><sc-for list="{{voices}}" as="v"><button class="choice outline" aria-pressed="{{v.active}}" style="padding:16px;gap:16px;border-color:{{v.border}}" onClick="{{v.pick}}">
+<span class="avatar" style="width:46px;height:46px;font-size:18px;background:{{v.bg}};color:{{v.color}}">{{v.initial}}</span>
+<span style="flex:1"><strong style="font-size:16px">{{v.name}}</strong><small style="display:block;margin-top:3px">{{v.desc}}</small></span>
+<svg viewBox="0 0 100 50" width="82" height="44" aria-hidden="true"><path d="{{v.wave}}" stroke="{{v.color}}" stroke-width="2.4"/></svg>
+<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></sc-for></div>
+<hr/><div class="row spread"><h2>Sound cues</h2><small>In order of appearance</small></div>
+<div class="stack" style="gap:4px"><sc-for list="{{sounds}}" as="s"><button class="choice" aria-pressed="{{s.active}}" onClick="{{s.pick}}"><span class="avatar" style="color:#7a4b00;background:#fdf1dc"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10v4M7 6v12M12 3v18M17 7v10M21 9v6"/></svg></span><span>{{s.name}}</span><small style="margin-left:auto">{{s.role}}</small><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></sc-for></div>
+</section>
+<aside class="stack"><h2>{{panel}}</h2><hr/>
+<div class="row"><span class="avatar" style="color:{{item.color}};background:{{item.bg}}">{{item.initial}}</span><h2>{{item.name}}</h2></div>
+<label>Description<textarea rows="5" value="{{description}}" onChange="{{describe}}"></textarea></label>
+<label>Level · {{level}}%<input type="range" value="{{level}}" onChange="{{gain}}"/></label>
+<label>Pan · {{panText}}<input type="range" min="-100" max="100" value="{{pan}}" onChange="{{move}}"/></label>
+<div class="row spread" style="margin-top:-22px"><small>Left</small><small>Right</small></div>
+<sc-if value="{{sample}}"><hr/><div class="k">Sample line</div><p style="font-size:16px">“{{sample}}”</p></sc-if>
+<button class="primary" style="margin-top:auto" onClick="{{play}}"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l13 8-13 8Z"/></svg>{{playLabel}}</button>
+</aside></main>
+<footer>
+<div style="min-width:210px"><small>Scene {{num}}</small><h3>{{scene}}</h3></div>
+<div class="row" style="gap:2px"><button aria-label="Restart scene" onClick="{{restart}}"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5v14M19 5L8 12l11 7Z"/></svg></button>
+<button style="width:50px;height:50px;border-radius:50%;background:#6ee7c8;color:#14201c" aria-label="{{playLabel}}" onClick="{{play}}"><svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24"><path fill="currentColor" d="{{playIcon}}"/></svg></button>
+<button aria-label="Next scene" onClick="{{next}}"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 5v14M5 5l11 7-11 7Z"/></svg></button></div>
+<time>{{clock}}</time>
+<div class="wave"><svg viewBox="0 0 900 50" preserveAspectRatio="none" style="display:block;width:100%;height:48px" aria-hidden="true"><path d="{{wave}}" stroke="#60736d" stroke-width="2.5"/><path d="{{played}}" stroke="#6ee7c8" stroke-width="2.5"/><path d="{{head}}" stroke="white" stroke-width="2"/></svg><input type="range" aria-label="Seek preview" min="0" max="60" value="{{pos}}" onChange="{{seek}}"/></div>
+<time style="color:#b0c2bc">01:00</time><button class="outline" style="background:transparent;color:white;border-color:#52635d" onClick="{{speed}}">{{rate}}×</button>
+</footer></div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#097261"},"$preview":{"width":1440,"height":960}}'>
+class Component extends DCLogic {
+state={scene:0,index:2,pos:16,rate:1,edits:{},values:{}}
+componentWillUnmount(){clearInterval(this.timer)}
+renderVals(){
+const st=this.state, update=o=>this.setState(o)
+const people=[['Narrator','Baritone','#425773','#dfe7f1','Warm, measured and atmospheric.'],['Elena','Investigator','#993a32','#fbe2de','Clear mezzo-soprano with crisp consonants and steady breath.'],['Marcus','Keeper','#185999','#dcedff','Weathered bass-baritone with a coastal cadence.'],['Vance','Dispatch','#68409b','#eee5fa','Urgent, clipped radio delivery.'],['Aegis','System','#14665a','#d9eee9','Precise, even and resonant.']].map(([name,role,color,bg,desc],i)=>({name,role,color,bg,desc,initial:name[0],id:i}))
+const names=['The watchroom','Outer gallery','Lantern chamber','Flooded vault']
+const source=[
+[[0,'Rain hammered the lantern glass as Elena forced the watchroom door shut.','Tense, low','Iron door'],[0,'Marcus crossed the timber floor and set his lantern beside the brass console.','Slowly, heavy','Approaching boots'],[1,'Look at the voltmeter, Marcus.','Quietly amazed','Noir cello'],[1,'Siobhan swore this station was decommissioned, yet the main bus is fully charged.','Focused, analytical'],[2,"We shut the diesel generators down thirty years ago, girl. Whatever is feeding these coils isn't coming from the mainland grid.",'Gravelly, uneasy'],[1,'Wait.','Gasps']],
+[[0,'They burst onto the outer stone gallery, where gale-force spray tore across the catwalk.','Sweeping, dramatic','Coastal storm'],[2,'Hold the iron rail, Elena, the surge is breaking over the shoal!','Shouting over wind'],[1,'Look at the water, the waves are standing still in a circle!','Breathless, stunned'],[0,'Far out beyond the white foam, a submerged bell tolled through the darkness.','Solemn, eerie','Deep bell']],
+[[0,'Inside the vaulted lantern chamber, a cracked prism fell shattering across the stone floor.','Tense, hushed'],[4,'Acoustic lock confirmed, keeper recognized.','Icy calm, steady'],[2,'That voice, we sealed the Aegis core behind lead bulkheads when the old ship —','Shaken'],[1,'Wait, you knew it was down here?','Accusing']],
+[[0,'Through the acoustic lens, the chamber filled with the sound of the flooded vault far below the reef.','Hushed, spellbound'],[1,'Who is speaking, is that coming from beneath the rock?','Whispering, awed'],[4,'Ignition sequence complete, the beacon is online.','Solemn, resonant'],[0,'A blinding beam of white light swept out across the storm, parting the dark sea.','Warm, triumphant']]]
+const pad=n=>String(n).padStart(2,'0'),fmt=n=>n===60?'01:00':'00:'+pad(n)
+const changeScene=i=>update({scene:i,index:0,pos:0})
+const scenes=names.map((name,i)=>({name,num:pad(i+1),active:i===st.scene,pick:()=>changeScene(i)}))
+const lines=source[st.scene].map(([person,text,cue,sound],i)=>{
+const key=st.scene+'-'+i,edit=st.edits[key]||{},who=people[edit.person??person]
+return {...who,text,cue,sound,...edit,key,num:pad(i+1),active:i===st.index,pick:()=>update({index:i,pos:i*8})}})
+const current=lines[st.index],edit=field=>e=>update({edits:{...st.edits,[current.key]:{...st.edits[current.key],[field]:e.target.value}}})
+const bars=Array.from({length:225},(_,i)=>{const h=2+Math.round(19*Math.abs(Math.sin(i*.093)*Math.cos(i*8.1)));return 'M'+(i*4+1)+' '+(25-h)+'v'+(2*h)})
+const play=()=>{clearInterval(this.timer);if(!st.playing){if(st.pos===60)update({pos:0});this.timer=setInterval(()=>{const pos=Math.min(60,this.state.pos+1);if(pos===60)clearInterval(this.timer);update({pos,playing:pos<60})},1000/st.rate)}update({playing:!st.playing})}
+const base={accent:this.props.accent||'#097261',people,lines,current,scenes,scene:names[st.scene],num:pad(st.scene+1),confirm:!!st.confirm,auto:()=>update({confirm:!st.confirm}),action:st.confirm?'Close':'Auto-produce',play,playIcon:st.playing?'M5 4h5v16H5ZM14 4h5v16h-5Z':'M6 3L21 12 6 21Z',playLabel:st.playing?'Pause preview':'Play preview',restart:()=>update({pos:0}),next:()=>changeScene((st.scene+1)%4),seek:e=>update({pos:+e.target.value}),pos:st.pos,clock:fmt(st.pos),rate:st.rate,speed:()=>{clearInterval(this.timer);update({playing:false,rate:st.rate===1?1.25:st.rate===1.25?1.5:1})},wave:bars.join(''),played:bars.slice(0,Math.round(st.pos*3.75)).join(''),head:'M'+st.pos*15+' 0v50'}
+const voices=people.filter(p=>lines.some(l=>l.name===p.name))
+const sounds=[['Coastal storm','Ambience','Heavy rain and diffuse ocean surf.',35,0],...lines.filter(l=>l.sound&&l.sound!=='Coastal storm').map(l=>[l.sound,l.sound==='Noir cello'?'Music':'Effect',({'Iron door':'Rusted hinges creak and the door clangs shut.','Approaching boots':'Wet rubber boots cross timber boards.','Noir cello':'Slow solo cello with muted piano pulses.','Deep bell':'A distant bronze bell tolls underwater.'})[l.sound],l.sound==='Noir cello'?18:80,l.sound==='Iron door'?-60:0])].map(([name,role,desc,level,pan])=>({name,role,desc,level,pan,initial:'S',color:'#7a4b00',bg:'#fdf1dc'}))
+const item=[...voices,...sounds].find(v=>v.name===st.selected)||voices[1]||voices[0],key=st.scene+item.name,val=st.values[key]||{}
+const change=k=>e=>update({values:{...st.values,[key]:{...val,[k]:e.target.value}}})
+const decorate=(v,i)=>({...v,active:item.name===v.name,border:item.name===v.name?'#58a995':'#d6dfdb',wave:bars.slice(i*20,i*20+25).map((b,j)=>'M'+(j*4+1)+' '+b.split(' ')[1]).join(''),pick:()=>update({selected:v.name})})
+const pan=val.pan??item.pan??(item.name==='Elena'?-40:item.name==='Marcus'?40:0)
+return {...base,item,voices:voices.map(decorate),sounds:sounds.map(decorate),panel:item.id==null?'Sound settings':'Voice direction',sample:lines.find(l=>l.name===item.name)?.text,description:val.desc??item.desc,describe:change('desc'),level:val.level??item.level??85,gain:change('level'),pan,move:change('pan'),panText:+pan===0?'Center':Math.abs(pan)+'% '+(pan<0?'left':'right')}
+}
+}
+</script></body></html>

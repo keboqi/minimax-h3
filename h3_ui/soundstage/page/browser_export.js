@@ -1,9 +1,10 @@
 import {exportConfig} from "./export_settings.js";
 import {fetchMix} from "./mix_audio.js";
-import {Muxer, ArrayBufferTarget} from "./mp4-muxer.js";
+import {Muxer, StreamTarget, FileSystemWritableFileStreamTarget} from "./mp4-muxer.js";
 import {activeSpeech, stageLayers, stageTimeline, stageFrame, showStageStills, paintStage} from "./stage.js";
 import {shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
-import {dialogueRoster, computeStageCast, normalizeDialogueStyle, sampleSpeakerLip, applyLineReaction} from "./dialogue_stage.js";
+import {dialogueRoster, computeStageCast, normalizeDialogueStyle} from "./dialogue_stage.js";
+import {createDialogueExportRenderer} from "./dialogue_export.js";
 import {createCaptionPass, createStillPass} from "./export_gpu.js";
 import {requireExportGPU} from "./effects_webgpu.js";
 import {needsStageEffects, clearEffectPreview, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
@@ -72,297 +73,6 @@ function layoutCaption(host, caption, line) {
       ctx.fillText(text, x, y + height / 2);
     }
     ctx.restore();
-  };
-}
-
-function createDialogueExportRenderer({video, tracks, puppets, width, height, fps}) {
-  const style = normalizeDialogueStyle(video.subtitle_style);
-  const portrait = height > width;
-  const scale = (video.subtitle_size || 100) / 100;
-  const avatarScale = (video.avatar_size ?? 100) / 100;
-  const boxScale = Math.max(0.75, Math.min(1.35, 0.5 + 0.5 * avatarScale));
-  const boxAlpha = Math.max(0, Math.min(1, (video.dialogue_opacity ?? 88) / 100));
-  const rigs = new Map();
-  const Avatar = globalThis.H3PodcastAvatar;
-  const dt = 1 / Math.max(1, fps || 30);
-
-  function getRig(entry, sw, sh) {
-    if (!Avatar?.HostRigState || !Avatar?.PuppetCanvasRenderer) return null;
-    const puppet = puppets.get(entry.avatarId);
-    if (!puppet) return null;
-    const targetW = Math.max(120, Math.round(sw));
-    const targetH = Math.max(120, Math.round(sh));
-    let rec = rigs.get(entry.key);
-    if (!rec) {
-      const canvas = document.createElement("canvas");
-      canvas.width = targetW;
-      canvas.height = targetH;
-      const seat = entry.slot === "right" ? 1 : -1;
-      const rig = new Avatar.HostRigState(seat, (entry.key.charCodeAt(0) || 1) * 0.73 + rigs.size * 1.41);
-      const renderer = new Avatar.PuppetCanvasRenderer(canvas);
-      renderer.setPuppet(puppet, {flipX: entry.slot === "right" ? !entry.flipX : Boolean(entry.flipX)});
-      rec = {rig, renderer, canvas, lastLineIdx: -1};
-      rigs.set(entry.key, rec);
-    }
-    if (rec.canvas.width !== targetW || rec.canvas.height !== targetH) {
-      rec.canvas.width = targetW;
-      rec.canvas.height = targetH;
-    }
-    rec.renderer.flipX = entry.slot === "right" ? !entry.flipX : Boolean(entry.flipX);
-    rec.rig.seat = entry.slot === "right" ? 1 : -1;
-    return rec;
-  }
-
-  // Word-boundary wrapping that preserves per-word timing for karaoke highlighting and
-  // still breaks CJK or oversized tokens cleanly without splitting English words mid-word.
-  const wrappedTokens = new WeakMap();
-  function lineWordTokens(line) {
-    if (line.words && Array.isArray(line.words.items) && line.words.items.length) {
-      const out = [];
-      if (line.words.lead) out.push({text: line.words.lead, start: null, end: null});
-      for (const item of line.words.items) {
-        out.push({text: item.text ?? "", start: Number(item.start), end: Number(item.end)});
-      }
-      return out;
-    }
-    return [{text: line.text || "", start: null, end: null}];
-  }
-  function splitWrappablePieces(token) {
-    const text = token.text || "";
-    if (!text) return [];
-    // Split into whitespace runs, non-CJK word chunks, and individual CJK characters.
-    const parts = text.match(/\s+|[\u3000-\u9fff\uf900-\ufaff\uac00-\ud7af]|[^\s\u3000-\u9fff\uf900-\ufaff\uac00-\ud7af]+/g) || [text];
-    return parts.map((part) => ({text: part, start: token.start, end: token.end, isSpace: /^\s+$/.test(part)}));
-  }
-  function wrapTimedLines(ctx, line, maxW) {
-    const cached = wrappedTokens.get(line);
-    if (cached?.maxW === maxW) return cached.rows;
-    const pieces = lineWordTokens(line).flatMap(splitWrappablePieces);
-    const rows = [];
-    let cur = [];
-    let curW = 0;
-    const pushRow = () => {
-      while (cur.length && cur[cur.length - 1].isSpace) cur.pop();
-      if (cur.length) rows.push(cur);
-      cur = [];
-      curW = 0;
-    };
-    for (const piece of pieces) {
-      if (rows.length >= 3) break;
-      if (!cur.length && piece.isSpace) continue;
-      const pw = ctx.measureText(piece.text).width;
-      if (cur.length && curW + pw > maxW) {
-        pushRow();
-        if (rows.length >= 3) break;
-        if (piece.isSpace) continue;
-      }
-      if (!cur.length && pw > maxW && piece.text.length > 1) {
-        // Only break inside a single token if it alone exceeds the entire line width.
-        let chunk = "";
-        for (const ch of piece.text) {
-          const next = chunk + ch;
-          if (ctx.measureText(next).width > maxW && chunk) {
-            cur.push({text: chunk, start: piece.start, end: piece.end, isSpace: false});
-            pushRow();
-            if (rows.length >= 3) break;
-            chunk = ch;
-          } else {
-            chunk = next;
-          }
-        }
-        if (chunk && rows.length < 3) {
-          cur.push({text: chunk, start: piece.start, end: piece.end, isSpace: false});
-          curW = ctx.measureText(chunk).width;
-        }
-      } else {
-        cur.push(piece);
-        curW += pw;
-      }
-    }
-    if (cur.length && rows.length < 3) pushRow();
-    wrappedTokens.set(line, {maxW, rows});
-    return rows;
-  }
-
-  function drawCharSlot(ctx, entry, time, activeLines) {
-    let sw, sh, sx, sy;
-    if (style === "vn") {
-      sw = width * (portrait ? 0.48 : 0.34) * avatarScale;
-      sh = height * (portrait ? 0.46 : 0.76) * avatarScale;
-      const vnBottom = Math.max(0.14, Math.min(0.32, (portrait ? 0.22 : 0.20) * boxScale));
-      sy = height * (1 - vnBottom) - sh;
-      sx = entry.slot === "left" ? width * 0.03 : entry.slot === "right" ? width - sw - width * 0.03 : (width - sw) * 0.5;
-    } else if (style === "rpg") {
-      sw = width * (portrait ? 0.30 : 0.22) * avatarScale;
-      sh = height * (portrait ? 0.34 : 0.54) * avatarScale;
-      sy = height - sh - height * 0.05;
-      sx = entry.slot === "left" ? width * 0.035 : width - sw - width * 0.035;
-    } else {
-      sw = width * (portrait ? 0.32 : 0.24) * avatarScale;
-      sh = height * (portrait ? 0.34 : 0.52) * avatarScale;
-      sy = height - sh;
-      sx = entry.slot === "right" ? width - sw - width * 0.015 : width * 0.015;
-    }
-    const rec = getRig(entry, sw, sh);
-    if (!rec) return;
-    const spkLine = activeLines.find(({line}) => String(line.speaker || "").trim().toLowerCase() === entry.key);
-    if (spkLine && rec.lastLineIdx !== spkLine.index) {
-      rec.lastLineIdx = spkLine.index;
-      applyLineReaction(rec.rig, spkLine.line);
-    }
-    const selfIn = entry.speaking ? sampleSpeakerLip(entry.key, time, activeLines, tracks) : {mouthOpen: 0, vowel: 0};
-    const partnerIn = (!entry.speaking && activeLines.length > 0) ? {mouthOpen: 0.45, vowel: 0} : {mouthOpen: 0, vowel: 0};
-    rec.rig.mirrored = rec.renderer.flipX;
-    rec.rig.step(dt, time, selfIn, partnerIn);
-    rec.renderer.render(rec.rig, {speakingGlow: entry.speaking ? rec.rig.speechEnergy : 0});
-
-    ctx.save();
-    if (!entry.highlighted) {
-      ctx.filter = "brightness(0.62) saturate(0.82)";
-      ctx.globalAlpha = 0.92;
-    }
-    ctx.drawImage(rec.canvas, sx, sy, sw, sh);
-    ctx.restore();
-
-    if (style === "rpg") {
-      const baseFontPx = Math.round(Math.min(width * 0.046, Math.max(width * 0.012, width * 0.0205 * scale)));
-      const fontPx = Math.round(baseFontPx * 0.82);
-      const padX = Math.round(fontPx * 0.85);
-      const padY = Math.round(fontPx * 0.42);
-      const strokeW = Math.max(1.5, width * 0.0012);
-      const radius = Math.max(4, Math.round(width * 0.004));
-      ctx.save();
-      ctx.font = `700 ${fontPx}px system-ui, sans-serif`;
-      const tw = ctx.measureText(entry.name).width;
-      const bw = Math.min(sw, tw + padX * 2);
-      const bh = fontPx + padY * 2;
-      const bx = sx + (sw - bw) * 0.5;
-      const by = sy + sh - bh;
-      ctx.fillStyle = "rgba(86, 52, 24, 0.94)";
-      ctx.strokeStyle = "rgba(245, 208, 128, 0.7)";
-      ctx.lineWidth = strokeW;
-      ctx.beginPath();
-      ctx.roundRect(bx, by, bw, bh, radius);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = "#fef3c7";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(entry.name, bx + bw * 0.5, by + bh * 0.5, bw - padX);
-      ctx.restore();
-    }
-  }
-
-  return function draw(ctx, time, {cast, activeLines, primaryLine}) {
-    const linesToShow = activeLines.length ? activeLines : (primaryLine ? [primaryLine] : []);
-    if (!cast.length && !linesToShow.length) return false;
-
-    if (style === "cinema") {
-      ctx.fillStyle = `rgba(0, 0, 0, ${boxAlpha.toFixed(3)})`;
-      ctx.fillRect(0, 0, width, height * Math.max(0.08, Math.min(0.16, 0.11 * boxScale)));
-    }
-
-    if (style === "vn") {
-      for (const entry of cast) drawCharSlot(ctx, entry, time, activeLines);
-    }
-
-    if (linesToShow.length) {
-      const hasLeft = cast.some(c => c.slot === "left");
-      const hasRight = cast.some(c => c.slot === "right");
-      const fontPx = Math.round(Math.min(width * 0.046, Math.max(width * 0.012, width * 0.0205 * scale)));
-      const strokeW = Math.max(1.5, width * 0.0014);
-      const vnRadius = Math.max(6, Math.round(width * 0.0065));
-      const rpgRadius = Math.max(8, Math.round(width * 0.0095));
-      let bx, by, bw, bh, padL, padR;
-      if (style === "vn") {
-        bx = width * 0.04; bw = width * 0.92; bh = height * Math.max(0.16, Math.min(0.34, 0.24 * boxScale)); by = height - bh - height * 0.03;
-        padL = fontPx * 1.15; padR = fontPx * 1.15;
-        if (boxAlpha > 0) {
-          const grad = ctx.createLinearGradient(0, by, 0, by + bh);
-          grad.addColorStop(0, `rgba(14, 34, 48, ${boxAlpha.toFixed(3)})`);
-          grad.addColorStop(1, `rgba(10, 22, 34, ${Math.min(1, boxAlpha * 1.05).toFixed(3)})`);
-          ctx.fillStyle = grad;
-          ctx.strokeStyle = `rgba(165, 224, 240, ${(boxAlpha * 0.62).toFixed(3)})`;
-          ctx.lineWidth = strokeW;
-          ctx.beginPath();
-          ctx.roundRect(bx, by, bw, bh, vnRadius);
-          ctx.fill();
-          ctx.stroke();
-        }
-      } else if (style === "rpg") {
-        bx = width * 0.03; bw = width * 0.94; bh = height * Math.max(0.18, Math.min(0.36, 0.25 * boxScale)); by = height - bh - height * 0.04;
-        const sidePad = Math.min(width * 0.46, width * (0.04 + (portrait ? 0.28 : 0.21) * avatarScale));
-        padL = hasLeft ? sidePad : fontPx * 1.2;
-        padR = hasRight ? sidePad : fontPx * 1.2;
-        if (boxAlpha > 0) {
-          ctx.fillStyle = `rgba(20, 15, 11, ${boxAlpha.toFixed(3)})`;
-          ctx.strokeStyle = `rgba(217, 173, 98, ${(boxAlpha * 0.62).toFixed(3)})`;
-          ctx.lineWidth = strokeW;
-          ctx.beginPath();
-          ctx.roundRect(bx, by, bw, bh, rpgRadius);
-          ctx.fill();
-          ctx.stroke();
-        }
-      } else {
-        bx = 0; bw = width; bh = height * Math.max(0.18, Math.min(0.36, 0.25 * boxScale)); by = height - bh;
-        const sidePad = Math.min(width * 0.46, width * (0.03 + (portrait ? 0.31 : 0.23) * avatarScale));
-        padL = hasLeft ? sidePad : width * 0.04;
-        padR = hasRight ? sidePad : width * 0.04;
-        if (boxAlpha > 0) {
-          ctx.fillStyle = `rgba(0, 0, 0, ${boxAlpha.toFixed(3)})`;
-          ctx.fillRect(bx, by, bw, bh);
-          ctx.strokeStyle = `rgba(255, 255, 255, ${(boxAlpha * 0.14).toFixed(3)})`;
-          ctx.lineWidth = Math.max(1, width * 0.0008);
-          ctx.beginPath();
-          ctx.moveTo(0, by);
-          ctx.lineTo(width, by);
-          ctx.stroke();
-        }
-      }
-
-      const textX = bx + padL;
-      const textMaxW = Math.max(80, bw - padL - padR);
-      let cursorY = by + fontPx * 0.8;
-      ctx.save();
-      ctx.textAlign = "left";
-      ctx.textBaseline = "top";
-      for (const {line} of linesToShow) {
-        const speakerLabel = style === "vn" ? `【${line.speaker}】` : style === "cinema" ? `${line.speaker}：` : line.speaker;
-        ctx.font = `700 ${fontPx}px system-ui, sans-serif`;
-        ctx.fillStyle = style === "vn" ? "#fde047" : "#fbbf24";
-        ctx.fillText(speakerLabel, textX, cursorY, textMaxW);
-        cursorY += fontPx * 1.32;
-        ctx.font = `500 ${fontPx}px system-ui, sans-serif`;
-        const defaultTextColor = style === "rpg" ? "#f8f1e5" : style === "cinema" ? "#f3f4f6" : "#ffffff";
-        const bodyX = style === "cinema" ? textX + fontPx * 1.3 : textX;
-        const bodyW = Math.max(60, textMaxW - (bodyX - textX));
-        const rowH = fontPx * 1.38;
-        for (const row of wrapTimedLines(ctx, line, bodyW)) {
-          let x = bodyX;
-          for (const piece of row) {
-            const pw = ctx.measureText(piece.text).width;
-            const spoken = Number.isFinite(piece.start) && piece.start <= time;
-            const current = spoken && Number.isFinite(piece.end) && time < piece.end + 0.08;
-            if (current && !piece.isSpace) {
-              ctx.fillStyle = "rgba(142, 230, 207, 0.26)";
-              ctx.beginPath();
-              ctx.roundRect(x - 2, cursorY - fontPx * 0.06, pw + 4, fontPx * 1.18, 3);
-              ctx.fill();
-            }
-            ctx.fillStyle = spoken ? "#8ee6cf" : defaultTextColor;
-            ctx.fillText(piece.text, x, cursorY);
-            x += pw;
-          }
-          cursorY += rowH;
-        }
-      }
-      ctx.restore();
-    }
-
-    if (style !== "vn") {
-      for (const entry of cast) drawCharSlot(ctx, entry, time, activeLines);
-    }
-    return true;
   };
 }
 
@@ -473,8 +183,15 @@ function createDynamicCompositor(width, height) {
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext("2d");
+  const hfCacheCanvas = document.createElement("canvas");
+  hfCacheCanvas.width = width;
+  hfCacheCanvas.height = height;
+  const hfCacheCtx = hfCacheCanvas.getContext("2d");
   const serializer = new XMLSerializer();
   const scratchImg = new Image();
+  let lastHfShotKey = "";
+  let lastHfDomKey = "";
+  let hasHfCache = false;
 
   // Inside a standalone SVG <foreignObject> image, CSS vw/vh resolve to 0 because there is no browser viewport.
   // Convert vw/vh units to exact px for the export resolution so typography & layout match fullscreen 1:1.
@@ -482,9 +199,14 @@ function createDynamicCompositor(width, height) {
     .replace(/(-?\d+(?:\.\d+)?)vw\b/gi, (_, n) => `${((Number(n) / 100) * width).toFixed(2)}px`)
     .replace(/(-?\d+(?:\.\d+)?)vh\b/gi, (_, n) => `${((Number(n) / 100) * height).toFixed(2)}px`);
 
-  async function drawHyperframeDom(iframe, {transparentStage = false} = {}) {
+  async function drawHyperframeDom(iframe, {transparentStage = false, shotKey = ""} = {}) {
     const doc = iframe?.contentDocument;
     if (!doc?.documentElement) return;
+    const modeKey = `${shotKey}|${transparentStage ? 1 : 0}`;
+    if (hasHfCache && modeKey === lastHfShotKey && iframe.__hfLastSeekMutated === false) {
+      ctx.drawImage(hfCacheCanvas, 0, 0, width, height);
+      return;
+    }
     const clone = doc.documentElement.cloneNode(true);
     for (const s of clone.querySelectorAll("script")) s.remove();
     for (const styleEl of clone.querySelectorAll("style")) {
@@ -504,6 +226,12 @@ function createDynamicCompositor(width, height) {
     ].join("\n");
     (clone.querySelector("head") || clone).appendChild(override);
     const xhtml = serializer.serializeToString(clone);
+    const domKey = `${modeKey}|${xhtml.length}|${xhtml}`;
+    if (hasHfCache && domKey === lastHfDomKey) {
+      lastHfShotKey = modeKey;
+      ctx.drawImage(hfCacheCanvas, 0, 0, width, height);
+      return;
+    }
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`
       + `<foreignObject x="0" y="0" width="100%" height="100%">${xhtml}</foreignObject></svg>`;
     const url = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
@@ -513,7 +241,12 @@ function createDynamicCompositor(width, height) {
       scratchImg.src = url;
     });
     if (scratchImg.naturalWidth > 0) {
-      ctx.drawImage(scratchImg, 0, 0, width, height);
+      hfCacheCtx.clearRect(0, 0, width, height);
+      hfCacheCtx.drawImage(scratchImg, 0, 0, width, height);
+      lastHfShotKey = modeKey;
+      lastHfDomKey = domKey;
+      hasHfCache = true;
+      ctx.drawImage(hfCacheCanvas, 0, 0, width, height);
     }
   }
 
@@ -547,7 +280,8 @@ function createDynamicCompositor(width, height) {
         if (isFullBg) {
           drawVideoInRect(ctx, hfVideo, rect, width, height, {framed: false});
         }
-        await drawHyperframeDom(iframe, {transparentStage: isFullBg});
+        const shotKey = `${shot?.shot_id || shot?.index || ""}:${shot?.hyperframe_url || ""}`;
+        await drawHyperframeDom(iframe, {transparentStage: isFullBg, shotKey});
         if (hasVisibleVideo && !isFullBg) {
           drawVideoInRect(ctx, hfVideo, rect, width, height, {framed: true});
         }
@@ -682,11 +416,444 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
   }};
 }
 
-async function loadAudio(url, signal, status) {
+const MUX_CHUNK_BYTES = 4 * 1024 * 1024;
+const OPFS_TEMP_PREFIX = "ss-export-";
+const MP3_BITRATES_V1_L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+const MP3_BITRATES_V2_L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+const MP3_RATES = {
+  3: [44100, 48000, 32000], // MPEG 1
+  2: [22050, 24000, 16000], // MPEG 2
+  0: [11025, 12000, 8000],  // MPEG 2.5
+};
+
+/** Fixed-block random-access StreamTarget avoiding contiguous multi-GB ArrayBuffer reallocation spikes. */
+export function createChunkedStreamTarget(chunkSize = MUX_CHUNK_BYTES) {
+  const blockSize = Math.max(4096, Math.floor(chunkSize));
+  const blocks = [];
+  let totalLength = 0;
+
+  const writeAt = (data, position) => {
+    let srcOff = 0;
+    let dstPos = position;
+    while (srcOff < data.byteLength) {
+      const blockIndex = Math.floor(dstPos / blockSize);
+      const blockOffset = dstPos - blockIndex * blockSize;
+      while (blocks.length <= blockIndex) blocks.push(new Uint8Array(blockSize));
+      const take = Math.min(data.byteLength - srcOff, blockSize - blockOffset);
+      blocks[blockIndex].set(data.subarray(srcOff, srcOff + take), blockOffset);
+      srcOff += take;
+      dstPos += take;
+    }
+    if (dstPos > totalLength) totalLength = dstPos;
+  };
+
+  const target = new StreamTarget({
+    chunked: true,
+    chunkSize: blockSize,
+    onData: (data, position) => writeAt(data, position),
+  });
+
+  return {
+    target,
+    get byteLength() { return totalLength; },
+    toParts() {
+      if (!totalLength) return [];
+      const fullCount = Math.floor(totalLength / blockSize);
+      const rem = totalLength - fullCount * blockSize;
+      const parts = blocks.slice(0, fullCount);
+      if (rem > 0 && blocks[fullCount]) parts.push(blocks[fullCount].subarray(0, rem));
+      return parts;
+    },
+    toBlob(type = "video/mp4") {
+      return new Blob(this.toParts(), {type});
+    },
+    release() {
+      blocks.length = 0;
+      totalLength = 0;
+    },
+  };
+}
+
+/**
+ * Open the lowest-RAM MP4 mux destination available:
+ * 1) caller-supplied FileSystemWritableFileStream (e.g. showSaveFilePicker),
+ * 2) Origin Private File System (OPFS) disk-backed temp file returning a zero-copy File,
+ * 3) chunked StreamTarget fallback writing fixed 4 MiB blocks.
+ */
+export async function openExportMuxTarget({
+  fileStream = null,
+  storage = globalThis.navigator?.storage,
+  chunkSize = MUX_CHUNK_BYTES,
+} = {}) {
+  if (fileStream && typeof FileSystemWritableFileStream !== "undefined" && fileStream instanceof FileSystemWritableFileStream) {
+    return {
+      mode: "fs_writable",
+      target: new FileSystemWritableFileStreamTarget(fileStream, {chunkSize}),
+      fastStart: "fragmented",
+      async finalize() {
+        await fileStream.close();
+        return null;
+      },
+      async abort() {
+        try { await fileStream.abort?.(); } catch { /* ignore */ }
+      },
+    };
+  }
+
+  if (storage && typeof storage.getDirectory === "function" && typeof FileSystemWritableFileStream !== "undefined") {
+    try {
+      const root = await storage.getDirectory();
+      // Best-effort cleanup of stale temp files left by previous exports.
+      if (typeof root.entries === "function") {
+        const cutoff = Date.now() - 3600 * 1000;
+        for await (const [entryName] of root.entries()) {
+          if (entryName.startsWith(OPFS_TEMP_PREFIX) && entryName.endsWith(".mp4")) {
+            const stamp = Number(entryName.slice(OPFS_TEMP_PREFIX.length).split("-")[0]);
+            if (!Number.isFinite(stamp) || stamp < cutoff) {
+              root.removeEntry(entryName).catch(() => {});
+            }
+          }
+        }
+      }
+      const fileName = `${OPFS_TEMP_PREFIX}${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`;
+      const handle = await root.getFileHandle(fileName, {create: true});
+      const writable = await handle.createWritable();
+      if (writable instanceof FileSystemWritableFileStream) {
+        return {
+          mode: "opfs",
+          fileName,
+          target: new FileSystemWritableFileStreamTarget(writable, {chunkSize}),
+          fastStart: "fragmented",
+          async finalize() {
+            await writable.close();
+            return handle.getFile();
+          },
+          async abort() {
+            try { await writable.abort?.(); } catch { /* ignore */ }
+            try { await root.removeEntry(fileName); } catch { /* ignore */ }
+          },
+        };
+      }
+      await writable.close?.();
+      await root.removeEntry(fileName).catch(() => {});
+    } catch {
+      // Fall through to chunked StreamTarget when OPFS is unavailable or restricted.
+    }
+  }
+
+  const chunked = createChunkedStreamTarget(chunkSize);
+  return {
+    mode: "chunked_stream",
+    target: chunked.target,
+    fastStart: "fragmented",
+    async finalize() {
+      const blob = chunked.toBlob("video/mp4");
+      chunked.release();
+      return blob;
+    },
+    async abort() {
+      chunked.release();
+    },
+  };
+}
+
+/** Parse RIFF/WAVE PCM header for bounded streaming reads without OfflineAudioContext. */
+export function parseWavHeader(bytes) {
+  const view = bytes instanceof Uint8Array
+    ? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : new DataView(bytes);
+  if (view.byteLength < 44) return null;
+  const tag = (off) => String.fromCharCode(view.getUint8(off), view.getUint8(off + 1), view.getUint8(off + 2), view.getUint8(off + 3));
+  if (tag(0) !== "RIFF" || tag(8) !== "WAVE") return null;
+  let audioFormat = 0, channels = 0, sampleRate = 0, bitsPerSample = 0;
+  let dataOffset = -1, dataSize = 0;
+  let pos = 12;
+  while (pos + 8 <= view.byteLength) {
+    const id = tag(pos);
+    const size = view.getUint32(pos + 4, true);
+    const body = pos + 8;
+    if (id === "fmt " && body + 16 <= view.byteLength) {
+      audioFormat = view.getUint16(body, true);
+      channels = view.getUint16(body + 2, true);
+      sampleRate = view.getUint32(body + 4, true);
+      bitsPerSample = view.getUint16(body + 14, true);
+    } else if (id === "data") {
+      dataOffset = body;
+      dataSize = Math.min(size, view.byteLength - body);
+      break;
+    }
+    pos = body + size + (size & 1);
+  }
+  if (dataOffset < 0 || !channels || !sampleRate || (audioFormat !== 1 && audioFormat !== 3)) return null;
+  if (audioFormat === 1 && bitsPerSample !== 16) return null;
+  if (audioFormat === 3 && bitsPerSample !== 32) return null;
+  const bytesPerFrame = channels * (bitsPerSample / 8);
+  const totalFrames = Math.floor(dataSize / bytesPerFrame);
+  return {audioFormat, channels, sampleRate, bitsPerSample, dataOffset, dataSize, bytesPerFrame, totalFrames};
+}
+
+/** Index MPEG-1/2/2.5 Layer III frames without decoding PCM (typically <15-30 MB compressed for 30 min). */
+export function scanMp3Frames(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  let pos = 0;
+  if (bytes.byteLength >= 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    const id3Size = ((bytes[6] & 0x7f) << 21) | ((bytes[7] & 0x7f) << 14) | ((bytes[8] & 0x7f) << 7) | (bytes[9] & 0x7f);
+    pos = 10 + id3Size;
+  }
+  const frames = [];
+  let sampleRate = 0;
+  let channels = 0;
+  let totalSamples = 0;
+  while (pos + 4 <= bytes.byteLength) {
+    if (bytes[pos] !== 0xff || (bytes[pos + 1] & 0xe0) !== 0xe0) {
+      pos++;
+      continue;
+    }
+    const b1 = bytes[pos + 1];
+    const b2 = bytes[pos + 2];
+    const b3 = bytes[pos + 3];
+    const versionBits = (b1 >> 3) & 0x03;
+    const layerBits = (b1 >> 1) & 0x03;
+    if (versionBits === 1 || layerBits !== 1) { pos++; continue; }
+    const bitrateIdx = (b2 >> 4) & 0x0f;
+    const rateIdx = (b2 >> 2) & 0x03;
+    const padding = (b2 >> 1) & 0x01;
+    if (bitrateIdx === 0 || bitrateIdx === 15 || rateIdx === 3) { pos++; continue; }
+    const kbps = versionBits === 3 ? MP3_BITRATES_V1_L3[bitrateIdx] : MP3_BITRATES_V2_L3[bitrateIdx];
+    const sr = MP3_RATES[versionBits]?.[rateIdx];
+    if (!kbps || !sr) { pos++; continue; }
+    const samplesPerFrame = versionBits === 3 ? 1152 : 576;
+    const frameLen = Math.floor(((samplesPerFrame / 8) * (kbps * 1000)) / sr) + padding;
+    if (frameLen < 4 || pos + frameLen > bytes.byteLength) break;
+    const ch = ((b3 >> 6) & 0x03) === 3 ? 1 : 2;
+    if (!sampleRate) {
+      sampleRate = sr;
+      channels = ch;
+    }
+    frames.push({offset: pos, length: frameLen, samples: samplesPerFrame});
+    totalSamples += samplesPerFrame;
+    pos += frameLen;
+  }
+  if (!frames.length || !sampleRate) return null;
+  return {frames, sampleRate, channels, totalSamples};
+}
+
+function resampleLinearPlanar(srcChannels, srcRate, dstRate) {
+  if (srcRate === dstRate) return srcChannels;
+  const srcLen = srcChannels[0]?.length || 0;
+  if (!srcLen) return srcChannels.map(() => new Float32Array(0));
+  const ratio = dstRate / srcRate;
+  const dstLen = Math.max(1, Math.round(srcLen * ratio));
+  return srcChannels.map((ch) => {
+    const out = new Float32Array(dstLen);
+    for (let i = 0; i < dstLen; i++) {
+      const pos = i / ratio;
+      const i0 = Math.min(srcLen - 1, Math.floor(pos));
+      const i1 = Math.min(srcLen - 1, i0 + 1);
+      const frac = pos - i0;
+      out[i] = ch[i0] + (ch[i1] - ch[i0]) * frac;
+    }
+    return out;
+  });
+}
+
+function createWavStreamingAudio(rawBytes, wav) {
+  const bytes = new Uint8Array(rawBytes);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const channels = wav.channels;
+  const totalOutFrames = Math.ceil((wav.totalFrames * SAMPLE_RATE) / wav.sampleRate);
+  let readSrcFrame = 0;
+  let ring = Array.from({length: channels}, () => new Float32Array(0));
+  let ringPos = 0;
+
+  const refill = () => {
+    if (readSrcFrame >= wav.totalFrames) return false;
+    const batchSrc = Math.min(wav.sampleRate * 2, wav.totalFrames - readSrcFrame);
+    const chBufs = Array.from({length: channels}, () => new Float32Array(batchSrc));
+    let bytePos = wav.dataOffset + readSrcFrame * wav.bytesPerFrame;
+    if (wav.audioFormat === 1) {
+      for (let i = 0; i < batchSrc; i++) {
+        for (let c = 0; c < channels; c++) {
+          chBufs[c][i] = view.getInt16(bytePos, true) / 32768;
+          bytePos += 2;
+        }
+      }
+    } else {
+      for (let i = 0; i < batchSrc; i++) {
+        for (let c = 0; c < channels; c++) {
+          chBufs[c][i] = view.getFloat32(bytePos, true);
+          bytePos += 4;
+        }
+      }
+    }
+    readSrcFrame += batchSrc;
+    ring = resampleLinearPlanar(chBufs, wav.sampleRate, SAMPLE_RATE);
+    ringPos = 0;
+    return ring[0].length > 0;
+  };
+
+  return {
+    mode: "wav_stream",
+    numberOfChannels: channels,
+    sampleRate: SAMPLE_RATE,
+    length: totalOutFrames,
+    async readPlanar(maxFrames) {
+      if (ringPos >= ring[0].length && !refill()) return null;
+      const avail = ring[0].length - ringPos;
+      const n = Math.min(maxFrames, avail);
+      const out = new Float32Array(n * channels);
+      for (let c = 0; c < channels; c++) {
+        out.set(ring[c].subarray(ringPos, ringPos + n), c * n);
+      }
+      ringPos += n;
+      return {data: out, frames: n};
+    },
+    close() {
+      ring = [];
+    },
+  };
+}
+
+async function tryCreateMp3StreamingAudio(rawBytes, mp3) {
+  if (typeof globalThis.AudioDecoder !== "function" || typeof globalThis.EncodedAudioChunk !== "function") {
+    return null;
+  }
+  const decConfig = {codec: "mp3", sampleRate: mp3.sampleRate, numberOfChannels: mp3.channels};
+  let support;
+  try {
+    support = await AudioDecoder.isConfigSupported(decConfig);
+  } catch {
+    return null;
+  }
+  if (!support?.supported) return null;
+
+  const bytes = new Uint8Array(rawBytes);
+  const channels = mp3.channels;
+  const totalOutFrames = Math.ceil((mp3.totalSamples * SAMPLE_RATE) / mp3.sampleRate);
+  let frameCursor = 0;
+  let queued = [];
+  let qHead = 0;
+  let qOff = 0;
+  let decodeError = null;
+  let decodedSampleCursor = 0;
+
+  const decoder = new AudioDecoder({
+    output(audioData) {
+      try {
+        const chCount = audioData.numberOfChannels;
+        const n = audioData.numberOfFrames;
+        const planes = [];
+        for (let c = 0; c < channels; c++) {
+          const buf = new Float32Array(n);
+          audioData.copyTo(buf, {planeIndex: Math.min(c, chCount - 1), format: "f32-planar"});
+          planes.push(buf);
+        }
+        const resampled = resampleLinearPlanar(planes, audioData.sampleRate, SAMPLE_RATE);
+        queued.push(resampled);
+      } finally {
+        audioData.close();
+      }
+    },
+    error(e) {
+      decodeError ??= e;
+    },
+  });
+  decoder.configure(decConfig);
+
+  const refill = async () => {
+    if (decodeError) throw decodeError;
+    if (frameCursor >= mp3.frames.length) return false;
+    // Decode ~2 seconds of MP3 frames at a time (~75 frames @ 48 kHz -> <1.5 MB PCM in flight).
+    const batchEnd = Math.min(mp3.frames.length, frameCursor + 80);
+    for (; frameCursor < batchEnd; frameCursor++) {
+      const f = mp3.frames[frameCursor];
+      const ts = Math.round((decodedSampleCursor * 1e6) / mp3.sampleRate);
+      const dur = Math.round((f.samples * 1e6) / mp3.sampleRate);
+      decoder.decode(new EncodedAudioChunk({
+        type: "key",
+        timestamp: ts,
+        duration: dur,
+        data: bytes.subarray(f.offset, f.offset + f.length),
+      }));
+      decodedSampleCursor += f.samples;
+    }
+    await decoder.flush();
+    if (decodeError) throw decodeError;
+    return qHead < queued.length;
+  };
+
+  return {
+    mode: "mp3_webcodecs_stream",
+    numberOfChannels: channels,
+    sampleRate: SAMPLE_RATE,
+    length: totalOutFrames,
+    async readPlanar(maxFrames) {
+      while (qHead >= queued.length) {
+        queued = [];
+        qHead = 0;
+        qOff = 0;
+        const more = await refill();
+        if (!more) return null;
+      }
+      const chunk = queued[qHead];
+      const avail = chunk[0].length - qOff;
+      const n = Math.min(maxFrames, avail);
+      const out = new Float32Array(n * channels);
+      for (let c = 0; c < channels; c++) {
+        out.set(chunk[c].subarray(qOff, qOff + n), c * n);
+      }
+      qOff += n;
+      if (qOff >= chunk[0].length) {
+        queued[qHead] = null;
+        qHead++;
+        qOff = 0;
+      }
+      return {data: out, frames: n};
+    },
+    close() {
+      queued = [];
+      if (decoder.state !== "closed") {
+        try { decoder.close(); } catch { /* ignore */ }
+      }
+    },
+  };
+}
+
+async function openStreamingAudioSource(url, signal, status) {
   const bytes = await fetchMix(url, signal, status);
   status?.("Preparing WebGPU…");
+  const wav = parseWavHeader(bytes);
+  if (wav) return createWavStreamingAudio(bytes, wav);
+  const mp3 = scanMp3Frames(bytes);
+  if (mp3) {
+    const streamed = await tryCreateMp3StreamingAudio(bytes, mp3);
+    if (streamed) return streamed;
+  }
+  // Fallback for other container formats or browsers without MP3 AudioDecoder.
   const decoder = new OfflineAudioContext(2, 1, SAMPLE_RATE);
-  return decoder.decodeAudioData(bytes);
+  let audioBuffer = await decoder.decodeAudioData(bytes);
+  const channels = audioBuffer.numberOfChannels;
+  const totalFrames = audioBuffer.length;
+  let offset = 0;
+  return {
+    mode: "offline_audio_context",
+    numberOfChannels: channels,
+    sampleRate: SAMPLE_RATE,
+    length: totalFrames,
+    async readPlanar(maxFrames) {
+      if (!audioBuffer || offset >= totalFrames) return null;
+      const n = Math.min(maxFrames, totalFrames - offset);
+      const out = new Float32Array(n * channels);
+      for (let c = 0; c < channels; c++) {
+        audioBuffer.copyFromChannel(out.subarray(c * n, (c + 1) * n), c, offset);
+      }
+      offset += n;
+      return {data: out, frames: n};
+    },
+    close() {
+      audioBuffer = null;
+    },
+  };
 }
 
 export async function renderMP4(options) {
@@ -702,13 +869,18 @@ export async function renderMP4(options) {
     throw new Error(`H.264 at ${width} × ${height}, ${fps} fps is unavailable. Try a lower resolution or frame rate.`);
   }
   const [audio, gpu] = await abortable(Promise.all([
-    loadAudio(audioUrl, signal, options.onStatus), requireExportGPU(needsStageEffects(video.stills.shots, options.enabled)), document.fonts.ready,
+    openStreamingAudioSource(audioUrl, signal, options.onStatus),
+    requireExportGPU(needsStageEffects(video.stills.shots, options.enabled)),
+    document.fonts.ready,
   ]), signal);
   const channels = audio.numberOfChannels;
   const aac = {codec: "mp4a.40.2", numberOfChannels: channels, sampleRate: SAMPLE_RATE, bitrate: channels === 1 ? 160000 : audioBitrate};
   if (!(await AudioEncoder.isConfigSupported(aac)).supported) {
     aac.bitrate = 160000;
-    if (!(await AudioEncoder.isConfigSupported(aac)).supported) throw new Error("AAC encoding unavailable.");
+    if (!(await AudioEncoder.isConfigSupported(aac)).supported) {
+      audio.close();
+      throw new Error("AAC encoding unavailable.");
+    }
   }
   signal.throwIfAborted();
   const dialogueStyle = normalizeDialogueStyle(video.subtitle_style);
@@ -738,10 +910,14 @@ export async function renderMP4(options) {
   }
 
   signal.throwIfAborted();
-  const target = new ArrayBufferTarget();
-  const mux = new Muxer({target, fastStart: "in-memory", firstTimestampBehavior: "offset",
+  const dest = await openExportMuxTarget({fileStream: options.fileStream || null});
+  const mux = new Muxer({
+    target: dest.target,
+    fastStart: dest.fastStart,
+    firstTimestampBehavior: "offset",
     video: {codec: "avc", width, height, frameRate: fps},
-    audio: {codec: "aac", numberOfChannels: channels, sampleRate: SAMPLE_RATE}});
+    audio: {codec: "aac", numberOfChannels: channels, sampleRate: SAMPLE_RATE},
+  });
   let failure;
   const error = e => { failure ??= e; };
   const output = add => (chunk, meta) => {
@@ -751,29 +927,35 @@ export async function renderMP4(options) {
   const sound = new AudioEncoder({output: output(mux.addAudioChunk), error});
 
   let renderer;
+  let finalized = false;
   try {
     picture.configure(config);
     sound.configure(aac);
     renderer = createRenderer({...options, avatarMap, tracks, puppets, fps}, width, height, gpu);
     const count = Math.ceil(audio.length * fps / SAMPLE_RATE);
-    const pcm = new Float32Array(1024 * channels);
-    const planes = Array.from({length: channels}, (_, c) => pcm.subarray(c * 1024, (c + 1) * 1024));
-    let lastProgress = -1, offset = 0, lastYield = performance.now();
-    // Both tracks advance on the mix's sample clock. Limit queued surfaces and
-    // yield to input without waiting for playback, display refresh or timers per frame.
+    let lastProgress = -1, offset = 0, audioEof = false, lastYield = performance.now();
+    // Both tracks advance on the mix's sample clock. Stream audio in bounded 1024-sample
+    // windows and flush encoded MP4 chunks straight to disk (OPFS / FileSystemWritableFileStream).
     for (let i = 0; i < count; i++) {
       signal.throwIfAborted();
       if (failure) throw failure;
-      while (offset < Math.min(audio.length, (i + 1) * SAMPLE_RATE / fps)) {
-        const n = Math.min(1024, audio.length - offset);
-        // Only the final partial packet needs a different planar stride.
-        for (let c = 0; c < channels; c++) {
-          audio.copyFromChannel(n === 1024 ? planes[c] : pcm.subarray(c * n, (c + 1) * n), c, offset);
+      const targetSample = Math.min(audio.length, Math.ceil((i + 1) * SAMPLE_RATE / fps));
+      while (!audioEof && offset < targetSample) {
+        const packet = await audio.readPlanar(1024);
+        if (!packet || !packet.frames) {
+          audioEof = true;
+          break;
         }
-        const data = new AudioData({format: "f32-planar", sampleRate: SAMPLE_RATE, numberOfChannels: channels,
-          numberOfFrames: n, timestamp: Math.round(offset * 1e6 / SAMPLE_RATE), data: n === 1024 ? pcm : pcm.subarray(0, n * channels)});
+        const data = new AudioData({
+          format: "f32-planar",
+          sampleRate: SAMPLE_RATE,
+          numberOfChannels: channels,
+          numberOfFrames: packet.frames,
+          timestamp: Math.round(offset * 1e6 / SAMPLE_RATE),
+          data: packet.data,
+        });
         try { sound.encode(data); } finally { data.close(); }
-        offset += n;
+        offset += packet.frames;
       }
       const frame = await renderer.render(i / fps, {timestamp: micros(i), duration: micros(i + 1) - micros(i)});
       try { picture.encode(frame, {keyFrame: i % (fps * 2) === 0}); } finally { frame.close(); }
@@ -787,13 +969,31 @@ export async function renderMP4(options) {
       if (progress !== lastProgress) onProgress?.(progress);
       lastProgress = progress;
     }
+    // Drain any trailing decoded audio samples beyond the final video frame boundary.
+    while (!audioEof) {
+      const packet = await audio.readPlanar(1024);
+      if (!packet || !packet.frames) break;
+      const data = new AudioData({
+        format: "f32-planar",
+        sampleRate: SAMPLE_RATE,
+        numberOfChannels: channels,
+        numberOfFrames: packet.frames,
+        timestamp: Math.round(offset * 1e6 / SAMPLE_RATE),
+        data: packet.data,
+      });
+      try { sound.encode(data); } finally { data.close(); }
+      offset += packet.frames;
+    }
     await abortable(Promise.all([picture.flush(), sound.flush()]), signal);
     if (failure) throw failure;
     signal.throwIfAborted();
     gpu.check();
     mux.finalize();
-    return new Blob([target.buffer], {type: "video/mp4"});
+    finalized = true;
+    return await dest.finalize();
   } finally {
+    audio.close();
+    if (!finalized) await dest.abort();
     if (picture.state !== "closed") picture.close();
     if (sound.state !== "closed") sound.close();
     renderer?.close();

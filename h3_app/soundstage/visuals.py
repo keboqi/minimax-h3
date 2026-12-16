@@ -135,8 +135,14 @@ def _encode_mjpeg_pipe(batches, soundtrack: Path, output: Path, subtitles: str |
             raise subprocess.TimeoutExpired(cmd, timeout)
 
     def feed(source):
-        with Path(source).open("rb") as stream:
-            while chunk := stream.read(1 << 20):
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            proc.stdin.write(source)
+        elif isinstance(source, (str, Path)):
+            with Path(source).open("rb") as stream:
+                while chunk := stream.read(1 << 20):
+                    proc.stdin.write(chunk)
+        else:
+            for chunk in source:
                 proc.stdin.write(chunk)
         proc.stdin.flush()
 
@@ -487,13 +493,7 @@ def carry_shot_assets(previous_audio, audio, root):
             copytree(src_sub, dst_sub, dirs_exist_ok=True)
 
 
-def rebind_stills(audio, root, shots, *, previous_audio=None, previous_shots=None):
-    """Move existing drawings to a new clock, including a regenerated mix's new file."""
-    previous_audio = previous_audio or audio
-    carry_shot_assets(previous_audio, audio, root)
-    record = read_stills(previous_audio, root)
-    if record is None:
-        return
+def _rebound_pairs(record, shots, previous_shots):
     old_shots = previous_shots if previous_shots is not None else shots
     old_items = match_stills(old_shots, record)
     by_id = {shot.id: item for shot, item in zip(old_shots, old_items) if shot.id and item}
@@ -506,15 +506,47 @@ def rebind_stills(audio, root, shots, *, previous_audio=None, previous_shots=Non
         item = by_id.get(shot.id) or item
         if item is not None:
             pairs.append((shot, item))
+    return pairs
+
+
+def _same_still_clock(record, total, pairs):
+    return record.get("total_frames") == total and all(
+            (item["first_frame"], item["frames"], bool(item["dissolve"]), still_transition(item), item.get("shot_id", "")) ==
+            (shot.first, shot.frames, shot.dissolve, shot_transition(shot), shot.id) for shot, item in pairs)
+
+
+def project_stills(record, shots, previous_shots):
+    """Preview the same shot identity and clock changes as rebind_stills without writing."""
+    pairs = _rebound_pairs(record, shots, previous_shots)
+    if not pairs:
+        return record
+    total = shots[-1].first + shots[-1].frames
+    if _same_still_clock(record, total, pairs):
+        return record
+    items = [{**item, "first_frame": shot.first, "frames": shot.frames, "dissolve": shot.dissolve,
+              "transition": shot_transition(shot), "beat": shot.beat, "shot_id": shot.id}
+             for shot, item in pairs]
+    # A render made against the persisted clock is stale until the new clock is published.
+    clock = [(item["shot_id"], item["first_frame"], item["frames"], item["transition"]) for item in items]
+    digest = hashlib.sha256(json.dumps([record["revision"], total, clock]).encode()).hexdigest()
+    return {**record, "shots": items, "total_frames": total, "revision": digest[:12]}
+
+
+def rebind_stills(audio, root, shots, *, previous_audio=None, previous_shots=None):
+    """Move existing drawings to a new clock, including a regenerated mix's new file."""
+    previous_audio = previous_audio or audio
+    carry_shot_assets(previous_audio, audio, root)
+    record = read_stills(previous_audio, root)
+    if record is None:
+        return
+    pairs = _rebound_pairs(record, shots, previous_shots)
     if not pairs:
         return
     total = shots[-1].first + shots[-1].frames
     same = Path(previous_audio) == Path(audio)
     from .effect_cache import SIDECAR_FOLDERS
 
-    if same and record.get("total_frames") == total and all(
-            (item["first_frame"], item["frames"], bool(item["dissolve"]), still_transition(item), item.get("shot_id", "")) ==
-            (shot.first, shot.frames, shot.dissolve, shot_transition(shot), shot.id) for shot, item in pairs):
+    if same and _same_still_clock(record, total, pairs):
         return
     folder = stills_dir(previous_audio, root)
     images = [folder / item["image"] for _, item in pairs]

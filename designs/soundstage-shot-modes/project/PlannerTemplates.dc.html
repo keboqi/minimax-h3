@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Soundstage · Shot Modes &amp; HyperFrame Library</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap"/>
+<style>
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #f3f6f4;
+  color: #14201c;
+  font: 14px/1.45 Inter, system-ui, -apple-system, sans-serif;
+}
+button, a, input, select { font: inherit; color: inherit; }
+button, a { cursor: pointer; text-decoration: none; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+h1, h2, h3, p { margin: 0; }
+.mono { font-family: "JetBrains Mono", Consolas, monospace; font-variant-numeric: tabular-nums; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  min-height: 44px; padding: 0 14px; border: 1px solid #d6dfdb; border-radius: 8px;
+  background: #ffffff; color: #14201c; font-weight: 600; white-space: nowrap;
+}
+.btn:hover { background: #f6f9f7; border-color: #bcc9c3; }
+.btn-primary { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+.btn-primary:hover { background: #065a4c; border-color: #065a4c; color: #ffffff; }
+.btn-motion { background: var(--motion); border-color: var(--motion); color: #ffffff; }
+.btn-motion:hover { background: #482076; border-color: #482076; color: #ffffff; }
+.btn-sm { min-height: 36px; padding: 0 12px; font-size: 13px; }
+.seg {
+  display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px;
+  border-radius: 9px; background: #eef2f0;
+}
+.seg button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 34px; padding: 0 11px; border: 0; border-radius: 7px;
+  background: transparent; color: #4b5b55; font-size: 13px; font-weight: 600;
+}
+.seg button[aria-pressed="true"] {
+  background: #ffffff; color: #14201c; box-shadow: 0 1px 2px rgba(20, 32, 28, .12);
+}
+.policy-card {
+  display: flex; flex-direction: column; gap: 8px; padding: 13px 14px;
+  border: 1.5px solid #d6dfdb; border-radius: 12px; background: #ffffff; text-align: left;
+}
+.policy-card:hover { background: #f6f9f7; border-color: #aebdb6; }
+.policy-card[aria-pressed="true"] { border-color: var(--accent); background: #ecf7f3; }
+.tpl-card {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px;
+  border: 1.5px solid #d6dfdb; border-radius: 12px; background: #ffffff; text-align: left;
+}
+.tpl-card:hover { background: #f6f9f7; border-color: #aebdb6; }
+.tpl-card[aria-pressed="true"] { border-color: var(--motion); background: #f5effb; }
+.field-select {
+  width: 100%; min-height: 38px; padding: 0 10px; border: 1px solid #ccd8d2; border-radius: 8px;
+  background: #ffffff; color: #14201c; font-size: 13px;
+}
+.page-wrap {
+  display: flex; flex-wrap: wrap; gap: 16px; padding: 16px 18px; flex: 1; min-height: 0;
+}
+.left-col { flex: 999 1 700px; min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+.right-col { flex: 1 1 360px; min-width: 320px; max-width: 430px; display: flex; flex-direction: column; }
+@media (max-width: 1060px) {
+  .right-col { max-width: none; min-width: 0; }
+}
+@media (max-width: 680px) {
+  .page-wrap { padding: 10px; }
+}
+</style>
+</helmet>
+<div style="--accent: {{accent}}; --motion: {{motionAccent}}; min-height: 100vh; display: flex; flex-direction: column; background: #f3f6f4;">
+  <!-- Header -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 10px 18px; background: #ffffff; border-bottom: 1px solid #d6dfdb;">
+    <a href="Main.dc.html" class="btn btn-sm">
+      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+      Back to Illustrate
+    </a>
+    <div style="display: flex; flex-direction: column; gap: 1px;">
+      <h1 style="font-size: 17px; font-weight: 700;">How it&#39;s built · Shot Modes &amp; HyperFrame Library</h1>
+      <span style="font-size: 12.5px; color: #4b5b55;">Single motion engine (HyperFrames) + Image + VFX + optional positioned Video clips per shot.</span>
+    </div>
+    <div style="flex: 1;"></div>
+    <a href="Main.dc.html" class="btn btn-sm btn-primary">Apply &amp; plan shots</a>
+  </header>
+
+  <main class="page-wrap">
+    <!-- Left Column: Planner Mix Policy + Reusable HyperFrame Library -->
+    <div class="left-col">
+      <!-- Card 1: Shot Mix Policy -->
+      <section aria-label="Production shot mix policy" style="background: #ffffff; border: 1px solid #d6dfdb; border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 14px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+          <div>
+            <h2 style="font-size: 15.5px; font-weight: 700;">1. Visual Storytelling Profile</h2>
+            <p style="font-size: 12.5px; color: #4b5b55; margin-top: 2px;">Guides the planner when choosing between illustrated scenes, HyperFrame motion graphics, and optional video slots.</p>
+          </div>
+          <span style="font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: #e0f2ec; color: #065a4c;">Selected: {{activePolicy.name}}</span>
+        </div>
+
+        <!-- 4 Use-Case Profile Cards -->
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 10px;">
+          <sc-for list="{{policies}}" as="p" hint-placeholder-count="4">
+            <button type="button" class="policy-card" aria-pressed="{{p.active}}" onClick="{{p.pick}}">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                <strong style="font-size: 13.5px;">{{p.name}}</strong>
+                <span class="mono" style="font-size: 11px; color: #4b5b55;">{{p.badge}}</span>
+              </div>
+              <span style="font-size: 12px; color: #4b5b55; line-height: 1.4;">{{p.desc}}</span>
+              <div style="display: flex; height: 7px; border-radius: 999px; overflow: hidden; background: #eef2f0; margin-top: auto;">
+                <span style="width: {{p.imgPct}}%; background: var(--accent);"></span>
+                <span style="width: {{p.hybPct}}%; background: #1a4b96;"></span>
+                <span style="width: {{p.motPct}}%; background: var(--motion);"></span>
+              </div>
+              <div class="mono" style="display: flex; justify-content: space-between; font-size: 11px; color: #4b5b55;">
+                <span>Img {{p.imgPct}}%</span>
+                <span>Hyb {{p.hybPct}}%</span>
+                <span>HF {{p.motPct}}%</span>
+              </div>
+            </button>
+          </sc-for>
+        </div>
+
+        <!-- Engine & Optional Video Defaults Row -->
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 12px; padding-top: 10px; border-top: 1px solid #e6edea;">
+          <label style="display: flex; flex-direction: column; gap: 5px;">
+            <span style="font-size: 12px; font-weight: 700; color: #4b5b55;">Image Model (Still shots)</span>
+            <select class="field-select" aria-label="Image model">
+              <option>Flux 3 · Editorial Illustration</option>
+              <option>GPT Image 1 · Consistent Cast</option>
+              <option>Nano Banana · Fast Drafts</option>
+            </select>
+          </label>
+          <label style="display: flex; flex-direction: column; gap: 5px;">
+            <span style="font-size: 12px; font-weight: 700; color: #4b5b55;">Planned Video Policy</span>
+            <select class="field-select" aria-label="Planned video policy">
+              <option>Pre-plan placeholders only (hide if unfilled)</option>
+              <option>Pre-plan + auto-generate during Auto-produce</option>
+              <option>Pre-plan + match Media Library clips</option>
+              <option>Off (add video manually per shot)</option>
+            </select>
+          </label>
+          <div style="display: flex; flex-direction: column; gap: 5px;">
+            <span style="font-size: 12px; font-weight: 700; color: #4b5b55;">Frame · HyperFrames 24fps</span>
+            <div class="seg" role="group" aria-label="Orientation" style="width: 100%; display: grid; grid-template-columns: 1fr 1fr;">
+              <button type="button" aria-pressed="{{isLandscape}}" onClick="{{setLandscape}}">16:9 Wide</button>
+              <button type="button" aria-pressed="{{isPortrait}}" onClick="{{setPortrait}}">9:16 Tall</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Card 2: Reusable HyperFrame Templates Library -->
+      <section aria-label="Reusable HyperFrame templates" style="background: #ffffff; border: 1px solid #d6dfdb; border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 14px; flex: 1;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+          <div>
+            <h2 style="font-size: 15.5px; font-weight: 700;">2. Reusable HyperFrame Templates</h2>
+            <p style="font-size: 12.5px; color: #4b5b55; margin-top: 2px;">Parameterized HTML/CSS/GSAP templates — including layouts with native timed &lt;video&gt; slots.</p>
+          </div>
+          <div class="seg" role="group" aria-label="Filter motion templates">
+            <sc-for list="{{catFilters}}" as="cf" hint-placeholder-count="4">
+              <button type="button" aria-pressed="{{cf.active}}" onClick="{{cf.pick}}">{{cf.label}}</button>
+            </sc-for>
+          </div>
+        </div>
+
+        <!-- Template Grid -->
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px;">
+          <sc-for list="{{templates}}" as="tpl" hint-placeholder-count="6">
+            <button type="button" class="tpl-card" aria-pressed="{{tpl.active}}" onClick="{{tpl.pick}}">
+              <div style="position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: 8px; overflow: hidden; background: {{tpl.bg}}; border: 1px solid #2b3842;">
+                <sc-if value="{{tpl.isSplitVid}}" hint-placeholder-val="{{true}}">
+                  <svg viewBox="0 0 240 135" style="display: block; width: 100%; height: 100%;" role="img" aria-label="Split-screen chart with native video slot preview">
+                    <rect width="240" height="135" fill="#141824"/>
+                    <rect x="14" y="18" width="90" height="10" rx="3" fill="#ffffff"/>
+                    <rect x="18" y="84" width="22" height="34" rx="4" fill="#4f5d7a"/>
+                    <rect x="48" y="62" width="22" height="56" rx="4" fill="#8b62c9"/>
+                    <rect x="78" y="40" width="22" height="78" rx="4" fill="#6ee7c8"/>
+                    <rect x="122" y="22" width="102" height="90" rx="8" fill="#231c18" stroke="#f6bd60" stroke-width="2"/>
+                    <polygon points="164,54 186,67 164,80" fill="#f6bd60"/>
+                  </svg>
+                </sc-if>
+                <sc-if value="{{tpl.isMap}}" hint-placeholder-val="{{false}}">
+                  <svg viewBox="0 0 240 135" style="display: block; width: 100%; height: 100%;" role="img" aria-label="Route map template preview">
+                    <rect width="240" height="135" fill="#0d1e2b"/>
+                    <path d="M0 68 H240 M120 0 V135" stroke="#1e3c52" stroke-width="1"/>
+                    <path d="M26 92 Q110 26 210 54" fill="none" stroke="#6ee7c8" stroke-width="3" stroke-dasharray="7 4"/>
+                    <circle cx="26" cy="92" r="5" fill="#6ee7c8"/>
+                    <circle cx="122" cy="52" r="5" fill="#c4a5ff"/>
+                    <circle cx="210" cy="54" r="5" fill="#6ee7c8"/>
+                    <rect x="20" y="16" width="94" height="12" rx="3" fill="#e8f5f1"/>
+                  </svg>
+                </sc-if>
+                <sc-if value="{{tpl.isOverlay}}" hint-placeholder-val="{{false}}">
+                  <svg viewBox="0 0 240 135" style="display: block; width: 100%; height: 100%;" role="img" aria-label="Transparent callout and lower-third overlay preview">
+                    <rect width="240" height="135" fill="#1f2933"/>
+                    <circle cx="96" cy="54" r="6" fill="#6ee7c8"/>
+                    <path d="M96 54 L138 28 H212" fill="none" stroke="#c4a5ff" stroke-width="2"/>
+                    <rect x="144" y="16" width="76" height="22" rx="5" fill="#5b2c91"/>
+                    <rect x="18" y="92" width="146" height="28" rx="6" fill="#14201ce6" stroke="#6ee7c8" stroke-width="1.5"/>
+                    <rect x="28" y="101" width="84" height="6" rx="2" fill="#6ee7c8"/>
+                  </svg>
+                </sc-if>
+                <sc-if value="{{tpl.isPipVid}}" hint-placeholder-val="{{false}}">
+                  <svg viewBox="0 0 240 135" style="display: block; width: 100%; height: 100%;" role="img" aria-label="Full-bleed video with kinetic title card">
+                    <rect width="240" height="135" fill="#231c18"/>
+                    <rect x="10" y="10" width="220" height="115" rx="8" fill="none" stroke="#f6bd60" stroke-width="2" stroke-dasharray="6 4"/>
+                    <polygon points="108,42 136,58 108,74" fill="#f6bd60" opacity="0.8"/>
+                    <rect x="24" y="90" width="150" height="12" rx="3" fill="#ffffff"/>
+                    <rect x="24" y="108" width="90" height="6" rx="2" fill="#6ee7c8"/>
+                  </svg>
+                </sc-if>
+                <sc-if value="{{tpl.isQuote}}" hint-placeholder-val="{{false}}">
+                  <svg viewBox="0 0 240 135" style="display: block; width: 100%; height: 100%;" role="img" aria-label="Kinetic quote pull template preview">
+                    <rect width="240" height="135" fill="#16221f"/>
+                    <rect x="24" y="26" width="6" height="68" rx="3" fill="#6ee7c8"/>
+                    <rect x="44" y="32" width="164" height="12" rx="3" fill="#ffffff"/>
+                    <rect x="44" y="54" width="140" height="12" rx="3" fill="#b8d9d0"/>
+                    <rect x="44" y="82" width="82" height="7" rx="2" fill="#6ee7c8"/>
+                  </svg>
+                </sc-if>
+                <sc-if value="{{tpl.isTimeline}}" hint-placeholder-val="{{false}}">
+                  <svg viewBox="0 0 240 135" style="display: block; width: 100%; height: 100%;" role="img" aria-label="Horizontal timeline milestones preview">
+                    <rect width="240" height="135" fill="#141d26"/>
+                    <line x1="22" y1="74" x2="218" y2="74" stroke="#456173" stroke-width="3"/>
+                    <circle cx="52" cy="74" r="7" fill="#6ee7c8"/>
+                    <circle cx="120" cy="74" r="9" fill="#c4a5ff"/>
+                    <circle cx="188" cy="74" r="7" fill="#4f6d80"/>
+                    <rect x="86" y="26" width="68" height="28" rx="5" fill="#233445" stroke="#c4a5ff" stroke-width="1.5"/>
+                  </svg>
+                </sc-if>
+                <span style="position: absolute; right: 7px; top: 7px; padding: 2px 7px; border-radius: 5px; background: {{tpl.badgeBg}}; color: #ffffff; font-size: 10.5px; font-weight: 700;">{{tpl.kindTag}}</span>
+              </div>
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                <strong style="font-size: 13.5px;">{{tpl.name}}</strong>
+                <span class="mono" style="font-size: 11px; color: #4b5b55;">{{tpl.paramCount}}</span>
+              </div>
+              <span style="font-size: 12px; color: #4b5b55;">{{tpl.desc}}</span>
+            </button>
+          </sc-for>
+        </div>
+      </section>
+    </div>
+
+    <!-- Right Column: Selected Template Schema & Video Slot Spec -->
+    <aside class="right-col" aria-label="Selected template details" style="background: #ffffff; border: 1px solid #d6dfdb; border-radius: 14px; overflow: hidden;">
+      <div style="padding: 14px 16px; border-bottom: 1px solid #e6edea; display: flex; flex-direction: column; gap: 4px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <span style="font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: #5b2c91;">HyperFrame Template</span>
+          <span class="mono" style="font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: #f3ecfb; color: #5b2c91;">hyperframes/1</span>
+        </div>
+        <h2 style="font-size: 17px; font-weight: 700;">{{curTpl.name}}</h2>
+        <p style="font-size: 12.5px; color: #4b5b55;">{{curTpl.desc}}</p>
+      </div>
+
+      <div style="padding: 16px; flex: 1; display: flex; flex-direction: column; gap: 14px; overflow-y: auto;">
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+          <div style="padding: 10px; border-radius: 9px; background: #f6f9f7; border: 1px solid #e6edea;">
+            <div style="font-size: 11px; color: #4b5b55; font-weight: 600;">Compositing</div>
+            <strong style="font-size: 13px;">{{curTpl.compositing}}</strong>
+          </div>
+          <div style="padding: 10px; border-radius: 9px; background: #fff8f0; border: 1px solid #e6b88a;">
+            <div style="font-size: 11px; color: #8c400a; font-weight: 600;">Video Slot</div>
+            <strong style="font-size: 13px; color: #8c400a;">{{curTpl.videoSupport}}</strong>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 8px;">
+          <span style="font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #4b5b55;">Exposed parameter schema</span>
+          <div style="display: flex; flex-direction: column; gap: 6px;">
+            <sc-for list="{{curTpl.fields}}" as="fld" hint-placeholder-count="4">
+              <div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-radius: 8px; background: #f6f9f7; border: 1px solid #e6edea;">
+                <span class="mono" style="font-size: 12.5px; font-weight: 600; color: #14201c;">{{fld.key}}</span>
+                <span style="font-size: 11.5px; color: #4b5b55;">{{fld.type}}</span>
+              </div>
+            </sc-for>
+          </div>
+        </div>
+
+        <div style="padding: 11px 12px; border-radius: 10px; background: #e0f2ec; color: #065a4c; font-size: 12.5px; line-height: 1.5;">
+          <strong>Planner Hint:</strong> {{curTpl.plannerHint}}
+        </div>
+
+        <div style="padding: 10px 12px; border-radius: 10px; background: #fff8f0; border: 1px dashed #c77d00; color: #8c400a; font-size: 12px; line-height: 1.45;">
+          <strong>Graceful hide:</strong> If a pre-planned video slot has no clip attached yet, the slot hides cleanly during playback and export (`data-has-video="false"`).
+        </div>
+      </div>
+
+      <div style="padding: 14px 16px; border-top: 1px solid #e6edea; background: #f6f9f7; display: flex; flex-direction: column; gap: 8px;">
+        <a href="MotionStudio.dc.html" class="btn btn-motion" style="width: 100%;">Open in Motion Studio</a>
+        <a href="Main.dc.html" class="btn" style="width: 100%;">Use on active shot</a>
+      </div>
+    </aside>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#097261","options":["#097261","#185999","#8c400a","#14201c"]},"motionAccent":{"editor":"color","default":"#5b2c91","options":["#5b2c91","#6741d9","#0b7285","#9b1d47"]},"$preview":{"width":1440,"height":960}}'>
+class Component extends DCLogic {
+  state = {
+    policy: 'explainer',
+    orientation: 'landscape',
+    cat: 'all',
+    pickedTpl: 0
+  };
+
+  renderVals() {
+    const st = this.state;
+    const accent = this.props.accent ?? '#097261';
+    const motionAccent = this.props.motionAccent ?? '#5b2c91';
+
+    const policies = [
+      {
+        id: 'story', name: 'Cinematic Story', badge: 'Classic',
+        desc: '100% consistent illustrations + 2.5D depth parallax and 3D lighting. Optional video on hero beats.',
+        imgPct: 100, hybPct: 0, motPct: 0
+      },
+      {
+        id: 'doc', name: 'Visual Documentary', badge: 'Balanced',
+        desc: 'Illustrated storytelling scenes paired with archival/generated B-roll video insets and alpha callouts.',
+        imgPct: 65, hybPct: 20, motPct: 15
+      },
+      {
+        id: 'explainer', name: 'Explainer & Data', badge: 'Recommended',
+        desc: 'Alternates HyperFrame charts and split-screen video cards with illustrated context shots.',
+        imgPct: 35, hybPct: 20, motPct: 45
+      },
+      {
+        id: 'podcast', name: 'Podcast & Motion', badge: 'Fast build',
+        desc: 'Kinetic typography, chapter cards, and video clips framed inside HyperFrame layouts.',
+        imgPct: 20, hybPct: 10, motPct: 70
+      }
+    ].map((p) => ({
+      ...p, active: p.id === st.policy,
+      pick: () => this.setState({ policy: p.id })
+    }));
+
+    const activePolicy = policies.find((p) => p.active) ?? policies[2];
+
+    const allTemplates = [
+      {
+        id: 'splitvid', cat: 'video', name: 'Split-Screen Chart + Video', kindTag: '+ Native <video>', badgeBg: '#8c400a',
+        paramCount: '5 params', bg: '#141824', visual: 'splitvid',
+        compositing: 'Opaque (alpha: false)', videoSupport: 'Built-in right slot',
+        desc: 'Animated bar chart on left paired with a native timed HyperFrame <video> frame on right.',
+        plannerHint: 'Selected when a data point pairs cleanly with B-roll or generated footage.',
+        fields: [
+          { key: 'headline', type: 'text · required' },
+          { key: 'bars', type: 'array[3] · label + value' },
+          { key: 'video.rect', type: 'box · x:56% y:20% 38×56%' },
+          { key: 'video.window', type: 'time · data-start + duration' }
+        ]
+      },
+      {
+        id: 'pipvid', cat: 'video', name: 'Full-Bleed Video + Title Card', kindTag: '+ Native <video>', badgeBg: '#8c400a',
+        paramCount: '4 params', bg: '#231c18', visual: 'pipvid',
+        compositing: 'Opaque (alpha: false)', videoSupport: 'Full-bleed background',
+        desc: 'Generated or Media video clip with animated HyperFrame kinetic title and lower caption band.',
+        plannerHint: 'Ideal for product demos, real footage intros, or dramatic AI video hero beats.',
+        fields: [
+          { key: 'video.src', type: 'media | generate' },
+          { key: 'video.window', type: 'time · start–end in shot' },
+          { key: 'title_text', type: 'text · animated reveal' },
+          { key: 'kicker_tag', type: 'text · mono badge' }
+        ]
+      },
+      {
+        id: 'map', cat: 'data', name: 'Route Map & Waypoints', kindTag: 'Full-frame', badgeBg: '#5b2c91',
+        paramCount: '5 params', bg: '#0d1e2b', visual: 'map',
+        compositing: 'Opaque (alpha: false)', videoSupport: 'Optional PiP slot',
+        desc: 'Animated geographic path with pulsing nodes and chapter headline.',
+        plannerHint: 'Selected automatically when narration describes routes, distances, or global networks.',
+        fields: [
+          { key: 'title', type: 'text · required' },
+          { key: 'origin_label', type: 'text · default "New York"' },
+          { key: 'destination_label', type: 'text · default "London"' },
+          { key: 'distance_metric', type: 'text · mono' }
+        ]
+      },
+      {
+        id: 'overlay', cat: 'overlay', name: 'Callout Pin + Lower-Third', kindTag: 'Alpha overlay', badgeBg: '#1a4b96',
+        paramCount: '4 params', bg: '#1f2933', visual: 'overlay',
+        compositing: 'Transparent (alpha: true)', videoSupport: 'Layers over Image/Video',
+        desc: 'Composites directly over any Image + VFX shot or Video to label objects, dates, or speakers.',
+        plannerHint: 'Paired with illustrated close-ups in Hybrid mode so storytelling imagery stays full-bleed.',
+        fields: [
+          { key: 'callout_text', type: 'text · required' },
+          { key: 'pin_xy', type: 'point · [0..1, 0..1]' },
+          { key: 'lower_third_title', type: 'text · optional' },
+          { key: 'hold_seconds', type: 'number · 1.5–6.0s' }
+        ]
+      },
+      {
+        id: 'quote', cat: 'data', name: 'Kinetic Quote Pull', kindTag: 'Full-frame', badgeBg: '#5b2c91',
+        paramCount: '3 params', bg: '#16221f', visual: 'quote',
+        compositing: 'Opaque (alpha: false)', videoSupport: 'Optional PiP slot',
+        desc: 'Word-timed editorial quote card with accent rule and speaker attribution.',
+        plannerHint: 'Great for podcast highlights, interviews, and dramatic chapter transitions.',
+        fields: [
+          { key: 'quote_text', type: 'text · required' },
+          { key: 'attribution', type: 'text · speaker' },
+          { key: 'highlight_word', type: 'text · accent' }
+        ]
+      },
+      {
+        id: 'timeline', cat: 'data', name: 'Timeline Chapter Strip', kindTag: 'Full-frame', badgeBg: '#5b2c91',
+        paramCount: '4 params', bg: '#141d26', visual: 'timeline',
+        compositing: 'Opaque (alpha: false)', videoSupport: 'Optional PiP slot',
+        desc: 'Horizontal chronology slider highlighting historical years and milestone cards.',
+        plannerHint: 'Ideal for history videos, product roadmaps, and multi-era story arcs.',
+        fields: [
+          { key: 'milestones', type: 'array[3..5] · year + note' },
+          { key: 'active_index', type: 'int · highlight node' },
+          { key: 'era_label', type: 'text · uppercase' }
+        ]
+      }
+    ];
+
+    const filteredTpls = allTemplates
+      .filter((t) => st.cat === 'all' || t.cat === st.cat)
+      .map((t) => {
+        const realIndex = allTemplates.findIndex((x) => x.id === t.id);
+        return {
+          ...t,
+          active: realIndex === st.pickedTpl,
+          isSplitVid: t.visual === 'splitvid',
+          isPipVid: t.visual === 'pipvid',
+          isMap: t.visual === 'map',
+          isOverlay: t.visual === 'overlay',
+          isQuote: t.visual === 'quote',
+          isTimeline: t.visual === 'timeline',
+          pick: () => this.setState({ pickedTpl: realIndex })
+        };
+      });
+
+    const curTpl = allTemplates[st.pickedTpl] ?? allTemplates[0];
+
+    const catFilters = [
+      ['all', 'All 6'],
+      ['video', 'With Video'],
+      ['data', 'Data & Editorial'],
+      ['overlay', 'Alpha Overlays']
+    ].map(([id, label]) => ({
+      id, label, active: st.cat === id,
+      pick: () => this.setState({ cat: id })
+    }));
+
+    return {
+      accent, motionAccent,
+      policies, activePolicy,
+      isLandscape: st.orientation === 'landscape',
+      isPortrait: st.orientation === 'portrait',
+      setLandscape: () => this.setState({ orientation: 'landscape' }),
+      setPortrait: () => this.setState({ orientation: 'portrait' }),
+      catFilters,
+      templates: filteredTpls,
+      curTpl
+    };
+  }
+}
+</script>
+</body>
+</html>

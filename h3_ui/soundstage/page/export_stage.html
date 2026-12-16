@@ -4,24 +4,85 @@
 <style>
   body { margin: 0; background: #000; }
   #video-stage { width: 100vw; height: 100vh; max-height: none; border-radius: 0; }
+  #dialogue-overlay {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    pointer-events: none;
+    z-index: 50;
+    display: none;
+  }
 </style>
 <div id="video-stage" class="video-stage"><div class="stills"></div></div>
+<canvas id="dialogue-overlay"></canvas>
+<script src="/avatar.js"></script>
 <script type="module">
   import {compositeStage, paintStage, showStageStills, stageFrame, stageLayers, stageTimeline} from "./stage.js";
   import {prepareStageEffects, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
   import {shotNeedsDynamicCompositor, syncStageHyperframe} from "./hyperframe_host.js";
+  import {dialogueRoster, computeStageCast, normalizeDialogueStyle} from "./dialogue_stage.js";
+  import {createDialogueExportRenderer} from "./dialogue_export.js";
 
   const layers = stageLayers();
   const output = document.createElement("canvas");
   output.width = innerWidth;
   output.height = innerHeight;
   const ctx = output.getContext("2d", {alpha: false});
+  const overlay = document.getElementById("dialogue-overlay");
+  overlay.width = innerWidth;
+  overlay.height = innerHeight;
+  const overlayCtx = overlay.getContext("2d");
   document.querySelector(".stills").append(...Object.values(layers));
-  let timeline, lastShot, lastBackground;
-  window.prepareStage = async ({shots, sounds}) => {
+  let timeline, lastShot, lastBackground, dialogueState = null;
+
+  window.prepareStage = async ({shots, sounds, dialogue}) => {
     timeline = stageTimeline(shots, sounds);
     await prepareStageEffects(shots);
+    dialogueState = null;
+    overlay.style.display = "none";
+    overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+    const style = normalizeDialogueStyle(dialogue?.subtitle_style);
+    if (dialogue && dialogue.subtitles && style !== "classic") {
+      const lines = Array.isArray(dialogue.lines) ? dialogue.lines : [];
+      const speakers = Array.isArray(dialogue.speakers) ? dialogue.speakers : [];
+      const roster = dialogueRoster(lines, speakers);
+      const puppets = new Map();
+      const Avatar = globalThis.H3PodcastAvatar;
+      if (Avatar?.loadPuppet && roster.ids.size) {
+        const useSmall = output.width < 1920;
+        await Promise.all(Array.from(roster.ids).map(async (id) => {
+          try {
+            const puppet = await Avatar.loadPuppet(id, "/api", useSmall);
+            if (puppet) puppets.set(id, puppet);
+          } catch {}
+        }));
+      }
+      let tracks = dialogue.avatar_tracks || null;
+      if (!tracks && roster.ids.size) {
+        try {
+          const res = await fetch("/api/avatar-tracks");
+          if (res.ok) tracks = await res.json();
+        } catch {}
+      }
+      const drawDialogue = createDialogueExportRenderer({
+        video: dialogue,
+        tracks,
+        puppets,
+        width: output.width,
+        height: output.height,
+        fps: Number(dialogue.fps) || 24,
+      });
+      dialogueState = {
+        style,
+        lines,
+        avatarMap: roster.avatarMap,
+        portrait: output.height > output.width,
+        drawDialogue,
+      };
+    }
   };
+
   window.paintFrame = async (time) => {
     const frame = stageFrame(timeline, time);
     const changed = showStageStills(layers, frame);
@@ -35,13 +96,27 @@
       lastBackground = frame.background;
     }
     await Promise.all(assets);
+    const castInfo = dialogueState
+      ? computeStageCast(dialogueState.lines, dialogueState.avatarMap, time, dialogueState.style, {portrait: dialogueState.portrait})
+      : null;
     if (shotNeedsDynamicCompositor(frame.shot) || (frame.fading && shotNeedsDynamicCompositor(frame.background))) {
       paintStage(layers, frame, true);
       await syncStageHyperframe(layers, frame, {playing: false, exact: true});
-      // Signal Playwright to capture the native Chromium compositor frame (WebGPU + HyperFrame DOM + <video>).
+      if (dialogueState && castInfo) {
+        overlay.style.display = "block";
+        overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+        dialogueState.drawDialogue(overlayCtx, time, castInfo);
+      } else {
+        overlay.style.display = "none";
+      }
+      // Signal Playwright to capture the native Chromium compositor frame (WebGPU + HyperFrame DOM + <video> + Dialogue/Avatars).
       return null;
     }
+    overlay.style.display = "none";
     compositeStage(ctx, layers, frame, true);
+    if (dialogueState && castInfo) {
+      dialogueState.drawDialogue(ctx, time, castInfo);
+    }
     return output.toDataURL("image/jpeg", 0.95).split(",")[1];
   };
 </script>

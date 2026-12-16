@@ -251,7 +251,7 @@ def test_interactive_runner_haru_requires_only_ai_voice_and_fish_inline_pivot(
         on_event=events.append,
     )
     with (
-        patch.object(fish_realtime_serving, "_active_s2pro_server", return_value=_FakeS2Pro()),
+        patch.object(fish_realtime_serving, "active_s2pro_server", return_value=_FakeS2Pro()),
         patch.object(vh_live.requests.Session, "post", return_value=_FakeResp()),
     ):
         fish_runner.request_pivot({"topic": "Retro Synths", "twist": "Compare analog vs digital!"})

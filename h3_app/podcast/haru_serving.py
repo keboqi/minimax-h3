@@ -780,7 +780,7 @@ class HaruServerConfig:
             ctx_tokens = fish_realtime_serving.effective_fish_context_tokens(
                 raw_ctx if raw_ctx is not None else fish_realtime_serving.FISH_THINKER_DEFAULT_CONTEXT,
                 gpu_total_gib=current_gpu_total_gib(),
-                gpu_count=max(1, len(fish_realtime_serving._detect_gpu_topology())),
+                gpu_count=max(1, len(fish_realtime_serving.detect_gpu_topology())),
                 remote=bool(endpoint_url),
             )
         else:
@@ -1549,7 +1549,7 @@ def apply_boundary_pad_and_fade(
     return a, b
 
 
-def _pcm16_b64_to_float(b64_audio: str) -> np.ndarray:
+def pcm16_b64_to_float(b64_audio: str) -> np.ndarray:
     raw = base64.b64decode(b64_audio)
     if not raw:
         return np.zeros(FRAME_SAMPLES, dtype=np.float32)
@@ -1576,7 +1576,7 @@ def _float_to_f32le_b64(frame: np.ndarray) -> str:
     return base64.b64encode(arr.tobytes()).decode("ascii")
 
 
-def _open_duplex_ws(config: HaruServerConfig, timeout: float = 60.0) -> websocket.WebSocket:
+def open_duplex_ws(config: HaruServerConfig, timeout: float = 60.0) -> websocket.WebSocket:
     last_error: Exception | None = None
     for url in config.realtime_ws_urls:
         try:
@@ -1623,7 +1623,7 @@ def _format_realtime_error(label: str, msg: str) -> str:
     return "\n".join(parts)
 
 
-def _ws_read_event(
+def ws_read_event(
     ws: websocket.WebSocket,
     target_types: set[str] | frozenset[str],
     *,
@@ -1685,7 +1685,7 @@ def _ws_read_event(
     raise H3Error(f"Timed out waiting for {sorted(target_types)} from Haru ({label}).")
 
 
-def _vllm_session_update_payload(
+def vllm_session_update_payload(
     card: dict[str, Any],
     ref_b64: str,
     *,
@@ -1730,7 +1730,7 @@ def _vllm_session_update_payload(
     return {"type": "session.update", "session": session}
 
 
-def _vllm_append_payload(frame: np.ndarray) -> str:
+def vllm_append_payload(frame: np.ndarray) -> str:
     return json.dumps({
         "type": "input_audio_buffer.append",
         "audio": _float_to_f32le_b64(frame),
@@ -1780,16 +1780,16 @@ class HaruDuplexPair:
         serialize_prefill: bool = True,
     ) -> tuple["HaruDuplexPair", DuplexTick]:
         def _open_and_prefill() -> tuple["HaruDuplexPair", DuplexTick]:
-            ws_a = _open_duplex_ws(config, timeout=timeout)
+            ws_a = open_duplex_ws(config, timeout=timeout)
             try:
-                ws_b = _open_duplex_ws(config, timeout=timeout)
+                ws_b = open_duplex_ws(config, timeout=timeout)
             except Exception:
                 ws_a.close()
                 raise
 
             pair = cls(ws_a, ws_b, label_prefix=label_prefix)
             try:
-                ws_a.send(json.dumps(_vllm_session_update_payload(
+                ws_a.send(json.dumps(vllm_session_update_payload(
                     card_a,
                     ref_a_b64,
                     guidance_scale=guidance_scale,
@@ -1800,7 +1800,7 @@ class HaruDuplexPair:
                     seed=seed_a,
                     eop_bias=eop_bias_a,
                 )))
-                ws_b.send(json.dumps(_vllm_session_update_payload(
+                ws_b.send(json.dumps(vllm_session_update_payload(
                     card_b,
                     ref_b_b64,
                     guidance_scale=guidance_scale,
@@ -1811,8 +1811,8 @@ class HaruDuplexPair:
                     seed=seed_b,
                     eop_bias=eop_bias_b,
                 )))
-                _ws_read_event(ws_a, {"session.created", "session.updated"}, label=f"{label_prefix}_a")
-                _ws_read_event(ws_b, {"session.created", "session.updated"}, label=f"{label_prefix}_b")
+                ws_read_event(ws_a, {"session.created", "session.updated"}, label=f"{label_prefix}_a")
+                ws_read_event(ws_b, {"session.created", "session.updated"}, label=f"{label_prefix}_b")
 
                 silence = np.zeros(FRAME_SAMPLES, dtype=np.float32)
                 tick0 = pair.step(silence, silence, tick_label="frame 0")
@@ -1830,22 +1830,22 @@ class HaruDuplexPair:
     def step(self, feed_a: np.ndarray, feed_b: np.ndarray, *, tick_label: str = "tick") -> DuplexTick:
         if self._ws_a is None or self._ws_b is None:
             raise H3Error("Haru duplex WebSocket pair is closed.")
-        self._ws_a.send(_vllm_append_payload(feed_a))
-        self._ws_b.send(_vllm_append_payload(feed_b))
-        msg_a, txt_a = _ws_read_event(
+        self._ws_a.send(vllm_append_payload(feed_a))
+        self._ws_b.send(vllm_append_payload(feed_b))
+        msg_a, txt_a = ws_read_event(
             self._ws_a,
             AUDIO_EVENT_TYPES,
             label=f"{self._label_prefix}_a {tick_label}",
             collect_transcript=True,
         )
-        msg_b, txt_b = _ws_read_event(
+        msg_b, txt_b = ws_read_event(
             self._ws_b,
             AUDIO_EVENT_TYPES,
             label=f"{self._label_prefix}_b {tick_label}",
             collect_transcript=True,
         )
-        out_a = _pcm16_b64_to_float(str(msg_a.get("delta") or msg_a.get("audio") or ""))
-        out_b = _pcm16_b64_to_float(str(msg_b.get("delta") or msg_b.get("audio") or ""))
+        out_a = pcm16_b64_to_float(str(msg_a.get("delta") or msg_a.get("audio") or ""))
+        out_b = pcm16_b64_to_float(str(msg_b.get("delta") or msg_b.get("audio") or ""))
         return DuplexTick(frame_a=out_a, frame_b=out_b, text_a=txt_a, text_b=txt_b, msg_a=msg_a, msg_b=msg_b)
 
     def close(self) -> None:

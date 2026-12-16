@@ -109,6 +109,29 @@ def app_to_ui_imports():
     return sorted(set(found))
 
 
+def external_ui_soundstage_imports():
+    """Headless scripts and h3_app modules must never import h3_ui.soundstage."""
+    found = []
+    targets = [
+        *sorted((ROOT / "h3_app").rglob("*.py")),
+        ROOT / ".agents" / "skills" / "soundstage-workshop" / "scripts" / "workshop_sync.py",
+    ]
+    for path in targets:
+        if not path.is_file():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "h3_ui.soundstage" or mod.startswith("h3_ui.soundstage."):
+                    found.append((str(path.relative_to(ROOT)), mod))
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "h3_ui.soundstage" or alias.name.startswith("h3_ui.soundstage."):
+                        found.append((str(path.relative_to(ROOT)), alias.name))
+    return sorted(set(found))
+
+
 class ImportBoundaryTests(unittest.TestCase):
     def test_no_private_names_cross_feature_boundaries(self):
         self.assertEqual(private_imports(), [])
@@ -118,6 +141,9 @@ class ImportBoundaryTests(unittest.TestCase):
 
     def test_standalone_pages_use_shared_page_infrastructure(self):
         self.assertEqual(peer_page_imports(), [])
+
+    def test_no_h3_ui_soundstage_imports_outside_h3_ui(self):
+        self.assertEqual(external_ui_soundstage_imports(), [])
 
 
 if __name__ == "__main__":

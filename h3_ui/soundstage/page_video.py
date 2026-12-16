@@ -12,6 +12,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 import json
+import logging
 from functools import partial
 import os
 from pathlib import Path
@@ -57,6 +58,8 @@ from ..page_runs import Runs, guarded
 from .effect_routes import EFFECT_RUNS, install_effect_routes
 from .effects_export import EffectScene
 from .hyperframe_routes import (
+    HYPERFRAME_RUN,
+    VIDEO_SLOT_RUN,
     hyperframe_url,
     install_hyperframe_routes,
     resolve_shot_video_path,
@@ -68,7 +71,7 @@ from .page_music import mixed_audio
 from .page_store import editing, project_lock
 from .stage_video import latest_export
 from . import effect_depth, effect_normal, effects_pass, visuals
-from .project_visuals import planning_mix, save_project_plan
+from .project_visuals import planning_mix, project_mix, save_project_plan
 
 VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_normal_model": str, "video_style": str,
                 "video_limit": int, "video_continuity": bool, "video_orientation": str, "video_subtitles": bool,
@@ -472,10 +475,74 @@ def _shot_needs_browser_stage(shot: dict) -> bool:
     )
 
 
-def effect_scene(stills, mix_settings, *, timeline=None):
-    if stills and any(_shot_needs_browser_stage(shot) for shot in stills["shots"]):
+def dialogue_export_config(
+    data: dict,
+    settings: dict,
+    mix_settings: dict | None,
+    *,
+    timeline: dict | None = None,
+    include_tracks: bool = False,
+    result: str | Path | None = None,
+    takes_dir: Path | None = None,
+) -> dict | None:
+    """Build the Virtual Host & styled game-dialogue export config for server-side stage parity."""
+    if not settings.get("subtitles"):
+        return None
+    style = str(settings.get("subtitle_style") or "classic").strip().lower()
+    if style == "classic":
+        return None
+    speakers: list[dict] = []
+    shown = min(int(data.get("shown_slots") or 1), 16)
+    for slot in range(shown):
+        avatar_id = str(data.get(f"voice_{slot}_avatar_id") or "").strip()
+        avatar_enabled = data.get(f"voice_{slot}_avatar_enabled")
+        save_name = str(data.get(f"voice_{slot}_save_name") or "").strip()
+        preset = str(data.get(f"voice_{slot}_preset") or "").strip()
+        saved_name = preset.split("/", 1)[-1].strip() if preset and "/" in preset else preset
+        speakers.append({
+            "slot": slot,
+            "name": save_name or saved_name or f"Speaker {slot + 1}",
+            "save_name": save_name,
+            "saved_name": saved_name,
+            "avatar": {
+                "avatar_id": avatar_id,
+                "enabled": True if avatar_enabled is None else bool(avatar_enabled),
+                "flip_x": bool(data.get(f"voice_{slot}_avatar_flip")),
+            },
+        })
+    resolved_timeline = timeline if timeline is not None else (timeline_payload(mix_settings) if mix_settings else {})
+    lines = list(resolved_timeline.get("lines") or [])
+    config: dict = {
+        "subtitles": True,
+        "subtitle_style": style,
+        "subtitle_size": int(settings.get("subtitle_size") or 100),
+        "avatar_size": int(settings.get("avatar_size") or 100),
+        "dialogue_opacity": int(settings.get("dialogue_opacity") or 88),
+        "speakers": speakers,
+        "lines": lines,
+    }
+    if include_tracks and result is not None and any(s["avatar"]["avatar_id"] and s["avatar"]["enabled"] for s in speakers):
+        try:
+            from h3_app.soundstage.results import lossless_master_for
+            from h3_app.virtual_hosts import store as virtual_host_store
+
+            dry_audio = lossless_master_for(result) or Path(result)
+            tracks = virtual_host_store.build_soundstage_avatar_tracks(
+                dry_audio,
+                lines,
+                chunks=(mix_settings or {}).get("chunks"),
+                takes_dir=takes_dir,
+            )
+            config["avatar_tracks"] = tracks
+        except Exception:
+            pass
+    return config
+
+
+def effect_scene(stills, mix_settings, *, timeline=None, dialogue=None):
+    if stills and (dialogue is not None or any(_shot_needs_browser_stage(shot) for shot in stills["shots"])):
         sounds = timeline["sounds"] if timeline is not None else timeline_payload(mix_settings)["sounds"]
-        return EffectScene(stills["revision"], stills["shots"], sounds)
+        return EffectScene(stills["revision"], stills["shots"], sounds, dialogue=dialogue)
     return None
 
 
@@ -546,7 +613,8 @@ def plan_rows(name, current, duration, record, settings, *, root=None, audio=Non
                      "hyperframe": hf,
                      "hyperframe_url": hf_url,
                      "video": v_slot,
-                     "video_url": v_url})
+                     "video_url": v_url,
+                     **({"attribution": row["attribution"]} if isinstance(row.get("attribution"), dict) else {})})
     return rows
 
 
@@ -597,8 +665,10 @@ def project_export(audio, data):
     return video, settings if video else {}
 
 
-def video_payload(name: str, data: dict, result, export, *, store=None, result_snapshot=None, timeline=None) -> dict:
+def video_payload(name: str, data: dict, result, export, *, store=None, result_snapshot=None,
+                  timeline=None, view: str = "full") -> dict:
     """The video settings, the shot plan drawing would use, the mix's stills and its newest saved video."""
+    playback_only = str(view or "full").strip().lower() == "playback"
     settings = video_settings(data, export.engines)
     root = export.deps.runtime_config().output_dir
     plan = {"rows": [], "subjects": [], "art_style": "", "counts": {}, "stale": False, "saved": False, "saved_settings": None}
@@ -610,17 +680,23 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
     normal_missing = 0
     if result or data.get("visual_plan"):
         try:
-            audio, mix_settings = planning_mix(name, data, result, export, store=store, result_snapshot=result_snapshot)
+            started = time.perf_counter()
+            view = project_mix(name, data, result, export, result_snapshot=result_snapshot)
+            bound = time.perf_counter()
+            audio, mix_settings = view.audio, view.settings
         except H3Error as exc:
             # A cleared script must remain editable even when it still has an old plan.
             return {**settings, "timing_pending": not bool(result),
                     "plan": {**plan, "saved": bool(data.get("visual_plan")), "error": str(exc)},
                     "stills": None, "latest": None, "previews": {}, "depth_missing": 0, "normal_missing": 0}
         timing_error = mix_settings.get("visual_timing_error")
-        saved = visuals.read_plan(audio)
+        saved = view.saved
         current = saved if saved is not None and visuals.plan_satisfies_limit(saved, settings["limit"]) else None
         duration = float(mix_settings.get("duration") or 0)
         record = visuals.read_stills(audio, root)
+        if record and view.shots is not None:
+            from h3_app.soundstage.visuals import project_stills
+            record = project_stills(record, view.shots, view.previous_shots)
         voices = mix_settings["voices"] if current else {}
         stale = saved is not None and current is None
         plan = {**plan_payload(name, current, duration, record, voices, root, audio, settings),
@@ -629,15 +705,19 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
                 "saved_settings": {"limit": saved.get("limit")} if stale else None}
         if timing_error:
             plan.update(rows=[], subjects=[], counts={}, error=timing_error)
+        compiled = time.perf_counter()
         items = effects_pass.inventory(audio, root, plan["rows"], plan["subjects"], data,
                                        speech=shot_speech_cues(mix_settings) if plan["rows"] else (),
                                        depth_model=settings["depth_model"],
-                                       normal_model=settings["normal_model"])
+                                       normal_model=settings["normal_model"],
+                                       read_only=True,
+                                       include_enrichment=not playback_only)
+        inventoried = time.perf_counter()
         mix_timeline = timeline
         if mix_timeline is None and (items or record):
             mix_timeline = timeline_payload(mix_settings)
         sounds = mix_timeline["sounds"] if (items and mix_timeline) else []
-        enhancement = effects_pass.public_pass(name, items, sounds, data)
+        enhancement = None if playback_only else effects_pass.public_pass(name, items, sounds, data)
         folder = visuals.stills_dir(audio, root)
         depth_names = None
         normal_names = None
@@ -685,14 +765,39 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
                                 depth_names=depth_names,
                                 normal_names=normal_names,
                                 orientation=settings["orientation"])
-        scene = effect_scene(stills, mix_settings, timeline=mix_timeline)
+        dialogue_cfg = dialogue_export_config(data, settings, mix_settings, timeline=mix_timeline)
+        scene_stills = stills
+        if dialogue_cfg is not None and not settings["effects_enabled"] and stills and stills.get("shots"):
+            scene_stills = {
+                **stills,
+                "shots": [
+                    {k: v for k, v in s.items() if k not in ("effects", "effect_layers", "focus_cues")}
+                    for s in stills["shots"]
+                ],
+            }
+        scene = effect_scene(scene_stills, mix_settings, timeline=mix_timeline, dialogue=dialogue_cfg)
+        logging.getLogger(__name__).debug(
+            "soundstage video bind_ms=%.2f plan_ms=%.2f inventory_ms=%.2f enrichment_ms=%.2f "
+            "shots=%d items=%d projected=%s",
+            (bound - started) * 1000, (compiled - bound) * 1000, (inventoried - compiled) * 1000,
+            (time.perf_counter() - inventoried) * 1000, len(plan["rows"]), len(items), view.shots is not None)
         video, made = project_export(audio, data)
         if video is not None:
+            style_matches = (made.get("subtitle_style") or "classic") == settings["subtitle_style"]
+            dialogue_matches = style_matches and (
+                dialogue_cfg is None
+                or (
+                    made.get("effects_revision") == (scene.revision if scene else None)
+                    and int(made.get("avatar_size") or 100) == int(settings["avatar_size"])
+                    and int(made.get("dialogue_opacity") or 88) == int(settings["dialogue_opacity"])
+                )
+            )
             latest = {"url": f"/soundstage/api/video?name={quote(name)}&v={video.stat().st_mtime_ns}",
                       "file": video.name,
                       # The page also compares the selected subtitle size and effects revision.
-                      "current": bool(record) and made.get("stills") == record["revision"],
+                      "current": bool(record) and made.get("stills") == record["revision"] and dialogue_matches,
                       "subtitles": int(made.get("subtitles") or 0),
+                      "subtitle_style": made.get("subtitle_style") or "classic",
                       "effects_revision": made.get("effects_revision")}
     previews = {preset: preview_url(settings["engine"], file)
                 for preset, file in visuals.preview_images(root, settings["engine"]).items()}
@@ -806,6 +911,11 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         active = runs.active(owner, name)
         if active and not (allow_planning and active.kind == PLAN):
             raise H3Error(busy)
+
+    def read_mix(name: str):
+        data, result = project(name)
+        view = project_mix(name, data, result, export)
+        return view.audio, view.settings, video_settings(data, export.engines), view.saved
 
     def mix_of(name: str, *, strict=False):
         data, result = project(name)
@@ -945,6 +1055,22 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                           mix_of=mix_of, check_available=check_available, video_settings=video_settings,
                           plan_payload=plan_payload)
 
+    @app.get(f"{api}/project/video/inspector", include_in_schema=False)
+    @guarded
+    def read_video_inspector(name: str, request: Request):
+        """Lazy-load full VFX region inventory, grounding reports, and @subject audits."""
+        owner_of(request)
+        data, result = project(name)
+        mix_settings = result_settings(result) if result else None
+        video = video_payload(name, data, result, export, store=store, result_snapshot=mix_settings, view="full")
+        return {
+            "name": name,
+            "enhancement": video.get("enhancement"),
+            "stills": video.get("stills"),
+            "depth_missing": video.get("depth_missing", 0),
+            "normal_missing": video.get("normal_missing", 0),
+        }
+
     @app.patch(f"{api}/project/video", include_in_schema=False)
     @guarded
     def save_video_settings(name: str, request: Request, body: dict = Body(...), patch: bool = False):
@@ -1023,7 +1149,8 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             transition=str(transition).lower() if transition is not None else None,
             effects=body.get("effects"), effect_kind=body.get("effect_kind"), effect=body.get("effect"),
             mode=body.get("mode"), hyperframe=body.get("hyperframe"),
-            video=body.get("video"), clear_video=bool(body.get("clear_video"))))(request)
+            video=body.get("video"), clear_video=bool(body.get("clear_video")),
+            attribution=body.get("attribution")))(request)
 
     @app.patch(f"{api}/project/video/subject", include_in_schema=False)
     @guarded
@@ -1086,7 +1213,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
     @guarded
     def planner_prompt(name: str, request: Request):
         owner_of(request)
-        _, _audio, mix_settings, settings = mix_of(name)
+        _, mix_settings, settings, _ = read_mix(name)
         return {"prompt": full_plan_prompt(
             mix_settings, settings["limit"], runtime=export.deps.runtime_config(),
             story_profile=settings["story_profile"], planned_video_policy=settings["planned_video_policy"],
@@ -1299,7 +1426,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         def progress(frame, total):
             run.status = f"Rendering visual effects for Media… {frame * 100 // total}%"
 
-        def build_scene(current_plan):
+        def build_scene(current_plan, *, include_fx: bool = True, dialogue_cfg: dict | None = None):
             items = effects_pass.inventory(
                 result, root, current_plan["rows"], current_plan["subjects"], data,
                 speech=shot_speech_cues(mix_settings) if current_plan["rows"] else (),
@@ -1307,13 +1434,26 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                 normal_model=settings["normal_model"],
             )
             mix_timeline = timeline_payload(mix_settings)
+            stills_data = stills_payload(
+                name, record, current_plan["rows"], items,
+                folder=folder, depth_model=settings["depth_model"],
+                normal_model=settings["normal_model"],
+                style_preset=settings["preset"], timeline=mix_timeline,
+                orientation=settings["orientation"],
+            )
+            if not include_fx and stills_data and stills_data.get("shots"):
+                stills_data = {
+                    **stills_data,
+                    "shots": [
+                        {k: v for k, v in s.items() if k not in ("effects", "effect_layers", "focus_cues")}
+                        for s in stills_data["shots"]
+                    ],
+                }
             return effect_scene(
-                stills_payload(name, record, current_plan["rows"], items,
-                               folder=folder, depth_model=settings["depth_model"],
-                               normal_model=settings["normal_model"],
-                               style_preset=settings["preset"], timeline=mix_timeline,
-                               orientation=settings["orientation"]),
-                mix_settings, timeline=mix_timeline,
+                stills_data,
+                mix_settings,
+                timeline=mix_timeline,
+                dialogue=dialogue_cfg,
             )
 
         def work(run):
@@ -1353,8 +1493,17 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                     r.get("mode") in ("motion", "hybrid") or (video_slot_is_ready(r.get("video")) and r.get("video_url"))
                     for r in plan["rows"]
                 )
-                if include_fx or has_dynamic_shots:
-                    scene = build_scene(plan)
+                save_takes_dir = None
+                try:
+                    save_takes_dir = Path(export.deps.runtime_config().outputs_dir) / "drama3_takes"
+                except Exception:
+                    save_takes_dir = None
+                dialogue_cfg = dialogue_export_config(
+                    data, settings, mix_settings,
+                    include_tracks=True, result=result, takes_dir=save_takes_dir,
+                )
+                if include_fx or has_dynamic_shots or dialogue_cfg is not None:
+                    scene = build_scene(plan, include_fx=include_fx, dialogue_cfg=dialogue_cfg)
             if record is None and scene is None:
                 raise H3Error("Draw the images first: the video is rendered from them.")
             runs.start(run, work)
@@ -1367,25 +1516,30 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             return target
         from PIL import Image
 
-        thumbs_dir.mkdir(parents=True, exist_ok=True)
         tmp = thumbs_dir / f".{uuid.uuid4().hex}.jpg"
         try:
+            thumbs_dir.mkdir(parents=True, exist_ok=True)
             with Image.open(source) as image:
                 image.draft("RGB", (256, 144))
                 image.thumbnail((256, 144), Image.Resampling.LANCZOS)
                 image.convert("RGB").save(tmp, "JPEG", quality=78)
             os.replace(tmp, target)
+            return target
+        except OSError:
+            return source
         finally:
-            tmp.unlink(missing_ok=True)
-        return target
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     @app.get(f"{api}/video/still", include_in_schema=False)
     def still(name: str, file: str, request: Request, thumb: bool = False):
         """One of the mix's stills; only images its stills record names."""
         with found():
             owner_of(request)
-            data, result = project(name)
-            audio, _ = planning_mix(name, data, result, export, store=store)
+            _, result = project(name)
+            audio = Path(result) if result else planning_audio(name, export.deps.runtime_config().output_dir)
         root = export.deps.runtime_config().output_dir
         record = visuals.read_stills(audio, root)
         names = {item["image"] for item in record["shots"]} | {
@@ -1409,25 +1563,31 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
     @guarded
     def stop(name: str, request: Request):
         owner = owner_of(request)
-        run = runs.active(owner, name)
-        if run is None:
-            return {"message": "Nothing is being planned or drawn."}
-        if run.kind == PLAN:
-            return {"message": "Planning can't be stopped; its reply is dropped if you plan again or paste a plan."}
-        if run.kind == SAVE:
-            with runs.lock:
-                run.stop_requested = True
-            if interrupt is not None and run.job_id is not None:
-                return {"message": interrupt(session_of(request), family="drama3_visuals", job_id=run.job_id)}
+        with runs.lock:
+            run = runs.active(owner, name)
+            if run is None:
+                return {"message": "Nothing is being planned or drawn."}
+            if run.kind == PLAN:
+                return {"message": "Planning can't be stopped; its reply is dropped if you plan again or paste a plan."}
+            run.stop_requested = True
+            kind = run.kind
+            job_id = run.job_id
+            family = run.family
+        if interrupt is not None and job_id is not None:
+            return {"message": interrupt(session_of(request), family=("drama3_visuals" if kind == SAVE else family), job_id=job_id)}
+        if kind == SAVE:
             return {"message": "Stopping video export…"}
-        if run.kind in EFFECT_RUNS or run.kind == DEPTH:
-            with runs.lock:
-                run.stop_requested = True
-            if interrupt is None or run.job_id is None:
-                return {"message": "Stopping depth estimation." if run.kind == DEPTH else "Stopping effects enhancement."}
-        if interrupt is None or run.job_id is None:
-            return {"message": "The run is still starting. Try again in a moment."}
-        return {"message": interrupt(session_of(request), family=run.family, job_id=run.job_id)}
+        if kind == DEPTH:
+            return {"message": "Stopping depth estimation."}
+        if kind == NORMAL:
+            return {"message": "Stopping normal estimation."}
+        if kind in EFFECT_RUNS:
+            return {"message": "Stopping effects enhancement."}
+        if kind == VIDEO_SLOT_RUN:
+            return {"message": "Stopping video generation…"}
+        if kind == HYPERFRAME_RUN:
+            return {"message": "Stopping HyperFrame generation…"}
+        return {"message": "The run is still starting. Try again in a moment."}
 
     @app.get(f"{api}/video", include_in_schema=False)
     def video_file(name: str, request: Request):
@@ -1455,6 +1615,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         payload=payload,
         project=project,
         mix_of=mix_of,
+        read_mix=read_mix,
         runs=runs,
         check_available=check_available,
         has_gpu=has_gpu,

@@ -72,7 +72,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
       depthMeta: stillShot?.depth_meta ?? null,
       normalUrl: stillShot?.normal_url ?? null,
       regions: stillShot?.regions ?? null,
-      openEnhanceEditor: enhancement ? () => effectPass.open(enhancement) : null,
+      openEnhanceEditor: enhancement ? changes => effectPass.open(enhancement, changes) : null,
       save: (effects) => editShot({index: row.index, effects}),
       restoreFocus: () => $("shot-effects")?.focus(),
     });
@@ -1019,15 +1019,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
           "aria-controls": enhancement?.segmented || enhancement?.proposal ? "effect-pass-dialog" : "effects-dialog", disabled: busy,
           onclick: () => {
             if (enhancement?.segmented || enhancement?.proposal) { effectPass.open(enhancement); return; }
-            const stillShot = (video.stills?.shots || []).find((item) => item.index === row.index || item.shot_id === row.shot_id);
-            openEffectsPicker({h, dialog: $("effects-dialog"), row, orientation: video.orientation, presets,
-              depthUrl: stillShot?.depth_url ?? null,
-              depthMeta: stillShot?.depth_meta ?? null,
-              normalUrl: stillShot?.normal_url ?? null,
-              regions: stillShot?.regions ?? null,
-              openEnhanceEditor: enhancement ? () => effectPass.open(enhancement) : null,
-              save: (effects) => editShot({index: row.index, effects}),
-              restoreFocus: () => $("shot-effects")?.focus()});
+            launchQuickPicker(row, enhancement);
           }},
           h("span", {class: "effect-summary-head"},
             h("strong", {}, "Visual effects", effectChips.length > 1 ? h("span", {class: "muted small"}, ` · ${effectChips.length} layers`) : null,
@@ -1490,7 +1482,10 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     warmStageWebGPU();
     renderPointer();
     renderIllustrate({patch});
-    if (!patch) effectPass.render();
+    if (!patch) {
+      effectPass.render();
+      motionStudio.syncFromState();
+    }
   }
 
   return {videoRunning, visualSource, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,

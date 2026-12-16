@@ -529,7 +529,7 @@ _LANGUAGE_SWITCH_CUES: dict[str, str] = {
 }
 
 
-def _float_to_pcm16_b64(frame: np.ndarray) -> str:
+def float_to_pcm16_b64(frame: np.ndarray) -> str:
     clipped = np.clip(np.asarray(frame, dtype=np.float32).reshape(-1), -1.0, 1.0)
     raw = (clipped * 32767.0).astype("<i2").tobytes()
     return base64.b64encode(raw).decode("ascii")
@@ -663,7 +663,7 @@ class LiveMp3Encoder:
         self._reader.join(timeout=2.0)
 
 
-def _build_live_ref_b64(
+def build_live_ref_b64(
     preset_wav: Path,
     tail_frames: list[np.ndarray],
     *,
@@ -1264,12 +1264,12 @@ class LiveSimulatorRunner:
         is_repetition_break = bool(anti_loop_nudge and anti_loop_reason == "repetition")
         use_tail = is_pivot and not lang_changed and not is_repetition_break
         anchor_sec = LIVE_ANCHOR_SECONDS if is_pivot else ANCHOR_SECONDS
-        ref_a_b64 = _build_live_ref_b64(
+        ref_a_b64 = build_live_ref_b64(
             self.preset_a_path,
             list(self.ring_a) if use_tail else [],
             anchor_seconds=anchor_sec,
         )
-        ref_b_b64 = _build_live_ref_b64(
+        ref_b_b64 = build_live_ref_b64(
             self.preset_b_path,
             list(self.ring_b) if use_tail else [],
             anchor_seconds=anchor_sec,
@@ -1458,8 +1458,8 @@ class LiveSimulatorRunner:
                 left, right = self._mix_stereo(fa, fb)
                 encoder.write_stereo_float(left, right)
             else:
-                ev["audio_a"] = _float_to_pcm16_b64(fa)
-                ev["audio_b"] = _float_to_pcm16_b64(fb)
+                ev["audio_a"] = float_to_pcm16_b64(fa)
+                ev["audio_b"] = float_to_pcm16_b64(fb)
             self.on_event(ev)
             return elapsed, ra, rb
 
@@ -2346,7 +2346,7 @@ class LiveInteractiveHostRunner:
         if self.ai_preset_wav is None:
             return ""
         tail = list(self._ai_ring) if use_tail else []
-        return _build_live_ref_b64(
+        return build_live_ref_b64(
             self.ai_preset_wav,
             tail,
             anchor_seconds=LIVE_ANCHOR_SECONDS,
@@ -2480,8 +2480,8 @@ class LiveInteractiveHostRunner:
                 "env_b": env_b,
                 "vis_a": vis_a,
                 "vis_b": vis_b,
-                "audio_a": _float_to_pcm16_b64(play_a),
-                "audio_b": _float_to_pcm16_b64(play_b),
+                "audio_a": float_to_pcm16_b64(play_a),
+                "audio_b": float_to_pcm16_b64(play_b),
             })
             return elapsed, rms(ai_frame), rms(user_frame)
 

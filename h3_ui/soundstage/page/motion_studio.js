@@ -20,12 +20,19 @@ export function createMotionStudio({
   let activeShotIndex = 0;
   let activeTab = "video";
   let previewMode = "authoring"; // "authoring" | "runtime"
+  let safeBandOverlay = false;
   let studioTime = 0;
   let playing = false;
   let rafId = 0;
   let lastTick = 0;
   let sourceState = {loading: false, html: "", revisions: [], warnings: [], shotId: ""};
   let aiBusy = false;
+  let lastSyncedSignature = "";
+
+  const isHyperframeRunning = () => aiBusy || Boolean(state.videoRun?.active && state.videoRun?.kind === "hyperframe");
+  const rowSignature = (row) => (row
+    ? `${row.shot_id || ""}|${row.mode || ""}|${row.hyperframe?.revision || 0}|${row.hyperframe?.content_hash || ""}|${row.video?.media_file || ""}|${row.video?.state || ""}`
+    : "");
 
   const currentRow = () => state.project?.video?.plan?.rows?.[activeShotIndex] || null;
   const templates = () => state.boot?.video?.hyperframe_templates || [];
@@ -440,8 +447,9 @@ export function createMotionStudio({
       value: hf.brief || row.beat || "",
       placeholder: "Describe the motion graphic layout, kinetic typography, data visualization, or animation change…",
     });
+    const busy = isHyperframeRunning();
     const runAi = async (revise) => {
-      if (aiBusy) return;
+      if (isHyperframeRunning()) return;
       const brief = briefInput.value.trim();
       if (!brief) { toast("Describe what you want the HyperFrame to animate."); return; }
       aiBusy = true;
@@ -455,7 +463,7 @@ export function createMotionStudio({
           mode: row.mode,
           writer: writerService(),
         });
-        if (data) {
+        if (data && !data.video_run?.active) {
           await loadSource(currentRow());
           reloadIframe();
           onUpdated?.();
@@ -471,15 +479,18 @@ export function createMotionStudio({
         h("label", {class: "ms-field"},
           h("span", {class: "small muted"}, "Animation direction"),
           briefInput),
+        busy && state.videoRun?.kind === "hyperframe" && state.videoRun?.status
+          ? h("p", {class: "muted small"}, state.videoRun.status)
+          : null,
         h("div", {class: "ms-btn-row"},
           h("button", {
             type: "button", class: "btn btn-primary",
-            disabled: aiBusy,
+            disabled: busy,
             onclick: () => runAi(false),
-          }, aiBusy ? "Generating…" : "Generate HyperFrame"),
+          }, busy ? "Generating…" : "Generate HyperFrame"),
           h("button", {
             type: "button", class: "btn",
-            disabled: aiBusy,
+            disabled: busy,
             onclick: () => runAi(true),
           }, "Revise current"))));
   }
@@ -601,6 +612,16 @@ export function createMotionStudio({
               onclick: () => applyPreviewMode("runtime"),
             }, "Runtime / Export (hide empty)")),
           h("button", {
+            type: "button",
+            id: "ms-safe-band-toggle",
+            class: "btn btn-small",
+            "aria-pressed": String(safeBandOverlay),
+            onclick: () => {
+              safeBandOverlay = !safeBandOverlay;
+              renderStudio();
+            },
+          }, safeBandOverlay ? "Hide Safe Band" : "Safe Band (10–64%)"),
+          h("button", {
             type: "button", class: "btn btn-small",
             onclick: () => { stopPlayback(); dialog.close(); },
           }, "Close")));
@@ -615,12 +636,24 @@ export function createMotionStudio({
         allow: "autoplay",
         allowtransparency: "true",
       });
+      const safeBottomPct = portrait ? 60 : 64;
       stageBox.replaceChildren(...[
         h("div", {class: `ms-stage-frame${portrait ? " is-portrait" : ""}`},
           row.mode === "hybrid" && row.image
             ? h("img", {class: "ms-hybrid-still", src: row.image, alt: ""})
             : null,
-          iframe),
+          iframe,
+          safeBandOverlay
+            ? h("div", {
+                class: "ms-safe-band-overlay",
+                "aria-hidden": "true",
+                style: `--ms-safe-top:10%;--ms-safe-bottom:${safeBottomPct}%;`,
+              },
+                h("div", {class: "ms-safe-band-top"}, "Top chrome margin (0–10%)"),
+                h("div", {class: "ms-safe-band-zone"},
+                  h("span", {class: "ms-safe-band-label"}, `Safe Band (y = 10%..${safeBottomPct}%)`)),
+                h("div", {class: "ms-safe-band-dock"}, `Subtitle / Virtual Host dock (${safeBottomPct}–100%)`))
+            : null),
         h("div", {class: "ms-transport"},
           h("button", {type: "button", id: "ms-play", class: "btn btn-small btn-primary", onclick: togglePlayback},
             playing ? "Pause" : "Play"),
@@ -758,10 +791,25 @@ export function createMotionStudio({
     refreshMediaList();
   }
 
+  function syncFromState() {
+    const dialog = $("motion-studio-dialog");
+    if (!dialog?.open) return;
+    const row = currentRow();
+    if (!row) return;
+    const sig = rowSignature(row);
+    if (sig !== lastSyncedSignature) {
+      lastSyncedSignature = sig;
+      loadSource(row).catch(() => {});
+      reloadIframe();
+    }
+    renderWorkbench();
+  }
+
   return {
     openMotionStudio,
     openMediaVideoPicker,
     uploadLocalVideo,
     generateShotVideo,
+    syncFromState,
   };
 }

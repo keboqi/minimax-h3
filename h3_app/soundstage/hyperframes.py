@@ -37,6 +37,7 @@ STORY_PROFILES: dict[str, dict[str, Any]] = {
         "label": "Cinematic Story",
         "summary": "Mostly illustrated stills with subtle VFX; HyperFrame reserved for chapter titles.",
         "mix": "90% Image + VFX · 10% HyperFrame",
+        "tools": ["take_audition_shelf", "continuity_inspector", "local_room_audition"],
         "planner_hint": (
             "Default to mode='image' for almost every shot. Use mode='motion' only if an opening "
             "title card or chapter transition genuinely benefits from kinetic typography."
@@ -47,6 +48,7 @@ STORY_PROFILES: dict[str, dict[str, Any]] = {
         "label": "Visual Documentary",
         "summary": "Mixes illustrated scenes, animated route maps, callout overlays, and planned B-roll video slots.",
         "mix": "45% Image · 35% HyperFrame · 20% Hybrid",
+        "tools": ["source_attribution_cards", "broll_slot_manager", "beat_lock"],
         "planner_hint": (
             "Blend mode='image', mode='motion' (maps, charts, title cards), and mode='hybrid' "
             "(illustrated scenes with transparent callout/lower-third overlays). Attach pre-planned "
@@ -58,6 +60,7 @@ STORY_PROFILES: dict[str, dict[str, Any]] = {
         "label": "Explainer & Data",
         "summary": "Motion-first charts, timelines, kinetic quotes, and split-screen B-roll placeholders.",
         "mix": "25% Image · 60% HyperFrame · 15% Hybrid",
+        "tools": ["word_anchor_triggers", "safe_band_wireframe", "progressive_reveal"],
         "planner_hint": (
             "Favor mode='motion' with templates like split_chart_video, timeline_strip, route_map, "
             "and kinetic_quote. Use mode='hybrid' for annotated diagrams over illustrations."
@@ -68,6 +71,7 @@ STORY_PROFILES: dict[str, dict[str, Any]] = {
         "label": "Podcast & Motion",
         "summary": "Clean animated quotes, chapter strips, and optional studio video insets.",
         "mix": "20% Image · 65% HyperFrame · 15% Hybrid",
+        "tools": ["frozen_cuts", "dependency_graph", "preflight_qc_gate"],
         "planner_hint": (
             "Favor mode='motion' with kinetic_quote, timeline_strip, and full_video_title templates "
             "so spoken episodes feel dynamic without requiring heavy still illustration on every beat."

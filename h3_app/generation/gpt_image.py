@@ -280,7 +280,7 @@ def _call_endpoint(
     return _extract_image_bytes(response)
 
 
-def _rate_limit_delay(error: Exception) -> float | None:
+def rate_limit_delay(error: Exception) -> float | None:
     """Read retry hints without letting SDK retries bypass our shared quota."""
     response = getattr(error, "response", None)
     if getattr(error, "status_code", getattr(response, "status_code", None)) != 429:
@@ -353,7 +353,7 @@ def generate_gpt_image(
                 except JobCancelled:
                     raise
                 except Exception as exc:
-                    delay = _rate_limit_delay(exc)
+                    delay = rate_limit_delay(exc)
                     if delay is None:
                         raise
                     limiter.defer(endpoint.url, model, delay, api_key=endpoint.api_key)

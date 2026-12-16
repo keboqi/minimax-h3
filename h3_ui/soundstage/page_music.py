@@ -113,7 +113,10 @@ def publish_mix(store, name: str, result, soundtrack: dict, clips: Path, *, stop
         if stopped():
             raise JobCancelled("Interrupted before publishing the mix.")
         with store.edit_soundstage_project(name, result=str(result)) as data:
+            from h3_app.soundstage.projects import bump_revision
+
             data[APPLIED_MUSIC] = soundtrack
+            bump_revision(data, "performance")
 
 
 def attach_music_clip(

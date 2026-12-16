@@ -22,7 +22,7 @@ from h3_app.llm import gemini
 from h3_app.provenance import write_snapshot
 
 from .gpt_image import (
-    GptImageRateLimiter, _encode_reference_file, _extract_image_bytes, _rate_limit_delay, _save_png,
+    GptImageRateLimiter, _encode_reference_file, _extract_image_bytes, rate_limit_delay, _save_png,
 )
 from .results import GenerationUpdate
 
@@ -254,7 +254,7 @@ def generate_hosted_image(
                     raw = generate(endpoint, model, prompt, resolution, encoded, aspect_ratio=aspect_ratio)
                 break
             except Exception as exc:
-                delay = _rate_limit_delay(exc)
+                delay = rate_limit_delay(exc)
                 if delay is None:
                     raise
                 limiter.defer(endpoint.url, engine, delay, api_key=endpoint.api_key)

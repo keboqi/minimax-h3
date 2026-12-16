@@ -7,7 +7,7 @@ from functools import lru_cache
 from hashlib import sha256
 import json
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from h3_app.soundstage.visuals import FPS
 from h3_app.soundstage.hyperframes import resolve_hyperframe_html, video_slot_is_ready
@@ -25,6 +25,7 @@ _VIDEO_MIME = {
 }
 
 PAGE = Path(__file__).with_name("page").resolve()
+VIRTUAL_HOSTS_DIR = Path(__file__).resolve().parent.parent / "virtual_hosts"
 ORIGIN = "https://soundstage-export.invalid"
 BATCH_FRAMES = 240
 
@@ -45,6 +46,7 @@ class EffectScene:
     stills_revision: str
     shots: list[dict]
     sounds: list[dict]
+    dialogue: dict | None = None
 
     @property
     def revision(self):
@@ -57,6 +59,14 @@ class EffectScene:
             for shot in self.shots
         ]
         data = [shots, self.sounds, _renderer_revision()]
+        if self.dialogue:
+            # Strip large runtime-only tracks payload while preserving all style/avatar/text identity.
+            dialogue_sig = {
+                key: value
+                for key, value in self.dialogue.items()
+                if key != "avatar_tracks"
+            }
+            data.append(dialogue_sig)
         return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
@@ -154,8 +164,10 @@ def _fulfill_video_with_range(route, clip_path: Path) -> None:
 
 
 def capture_frames(folder, shots, sounds, images, size, total_frames, progress=None, *, stopped=None,
-                   stills_folder: Path | None = None, output_dir: Path | None = None):
-    """Yield bounded JPEG streams at 24 fps, including held shots, dissolves, HyperFrames, and ready optional videos."""
+                   stills_folder: Path | None = None, output_dir: Path | None = None,
+                   dialogue: dict | None = None, stream_bytes: bool = False):
+    """Yield bounded JPEG streams (file path or raw bytes when ``stream_bytes=True``) at 24 fps,
+    including held shots, dissolves, HyperFrames, optional videos, and Virtual Host dialogue overlays."""
     try:
         from playwright.sync_api import Error, sync_playwright
     except ImportError as exc:
@@ -261,12 +273,34 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
 
         timeline.append(entry)
 
+    dialogue_active = bool(
+        isinstance(dialogue, dict)
+        and dialogue.get("subtitles")
+        and str(dialogue.get("subtitle_style") or "classic").strip().lower() != "classic"
+    )
+    avatar_store = None
+    if dialogue_active:
+        try:
+            from h3_app.virtual_hosts import store as virtual_host_store
+
+            base_root = output_dir or (inferred_stills.parent if inferred_stills is not None else None)
+            if base_root is not None:
+                avatar_store = virtual_host_store.VirtualHostStore(Path(base_root))
+        except Exception:
+            avatar_store = None
+    avatar_tracks_body = (
+        json.dumps(dialogue.get("avatar_tracks") or {}, separators=(",", ":")).encode("utf-8")
+        if dialogue_active
+        else b"{}"
+    )
+
     def serve(route):
         url = route.request.url
         if not url.startswith(f"{ORIGIN}/"):
             route.abort()
             return
-        path = urlsplit(url).path
+        parsed = urlsplit(url)
+        path = parsed.path
         if image := images_by_url.get(path):
             route.fulfill(path=image, content_type="image/png" if image.suffix == ".png" else "image/jpeg")
         elif hf_doc := hyperframes_by_url.get(path):
@@ -291,6 +325,35 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
                 route.fulfill(path=normal, content_type="image/png")
             else:
                 route.abort()
+        elif path == "/avatar.js":
+            av_js = (VIRTUAL_HOSTS_DIR / "avatar.js").resolve()
+            if av_js.is_file():
+                route.fulfill(path=av_js, content_type="application/javascript")
+            else:
+                route.abort()
+        elif path == "/api/avatar-tracks":
+            route.fulfill(status=200, body=avatar_tracks_body, content_type="application/json")
+        elif path.startswith("/api/avatars/") and avatar_store is not None:
+            parts = path.removeprefix("/api/avatars/").split("/", 2)
+            avatar_id = unquote(parts[0]) if parts else ""
+            sub = parts[1] if len(parts) > 1 else ""
+            try:
+                if sub == "model.json":
+                    model = avatar_store.read_model_json(avatar_id)
+                    route.fulfill(
+                        status=200,
+                        body=json.dumps(model, separators=(",", ":")).encode("utf-8"),
+                        content_type="application/json",
+                    )
+                elif sub == "tex" and len(parts) > 2:
+                    qs = parse_qs(parsed.query)
+                    small = (qs.get("size") or ["full"])[0] == "small"
+                    tex_bytes, mime = avatar_store.read_texture_bytes(avatar_id, unquote(parts[2]), small=small)
+                    route.fulfill(status=200, body=tex_bytes, content_type=mime)
+                else:
+                    route.abort()
+            except Exception:
+                route.abort()
         else:
             asset = (PAGE / path.lstrip("/")).resolve()
             if asset.is_relative_to(PAGE) and asset.is_file():
@@ -306,7 +369,10 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
                 page = browser.new_page(viewport={"width": width, "height": height}, reduced_motion="no-preference")
                 page.route("**/*", serve)
                 page.goto(f"{ORIGIN}/export_stage.html")
-                page.evaluate("scene => window.prepareStage(scene)", {"shots": timeline, "sounds": sounds})
+                scene_payload = {"shots": timeline, "sounds": sounds}
+                if dialogue_active and isinstance(dialogue, dict):
+                    scene_payload["dialogue"] = {**dialogue, "fps": FPS}
+                page.evaluate("scene => window.prepareStage(scene)", scene_payload)
                 stream = folder / "stage-frames.mjpeg"
                 cached_static_idx = -1
                 cached_static_jpeg: bytes | None = None
@@ -317,28 +383,42 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
                     end = min(total_frames, start + BATCH_FRAMES)
                     if progress:
                         progress(start, total_frames)
-                    with stream.open("wb") as frames:
+                    buf = bytearray() if stream_bytes else None
+                    file_ctx = stream.open("wb") if not stream_bytes else None
+                    try:
                         for frame in range(start, end):
                             if stopped is not None and stopped():
                                 raise JobCancelled("Video export interrupted.")
                             frame_time = frame / FPS
-                            static_idx = _static_shot_index(timeline, frame_time)
+                            static_idx = -1 if dialogue_active else _static_shot_index(timeline, frame_time)
                             if static_idx >= 0 and static_idx == cached_static_idx and cached_static_jpeg is not None:
-                                frames.write(cached_static_jpeg)
+                                if buf is not None:
+                                    buf.extend(cached_static_jpeg)
+                                else:
+                                    file_ctx.write(cached_static_jpeg)
                                 continue
                             encoded = page.evaluate("time => window.paintFrame(time)", frame_time)
                             if encoded is None:
                                 jpeg = page.screenshot(type="jpeg", quality=95)
                             else:
                                 jpeg = b64decode(encoded, validate=True)
-                            frames.write(jpeg)
+                            if buf is not None:
+                                buf.extend(jpeg)
+                            else:
+                                file_ctx.write(jpeg)
                             if static_idx >= 0:
                                 cached_static_idx = static_idx
                                 cached_static_jpeg = jpeg
                             else:
                                 cached_static_idx = -1
                                 cached_static_jpeg = None
-                    yield stream, end - start
+                    finally:
+                        if file_ctx is not None:
+                            file_ctx.close()
+                    if buf is not None:
+                        yield bytes(buf), end - start
+                    else:
+                        yield stream, end - start
             finally:
                 browser.close()
     except Error as exc:

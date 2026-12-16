@@ -1,7 +1,7 @@
 import {clearEffectPreview, paintDepthVisualization, paintNormalVisualization, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
 import {EFFECT_CATEGORIES, openEffectPresetPopup} from "./effects_picker.js";
 import {paintStage, showStageStills, stageFrame, stageLayers, stageTimeline} from "./stage.js";
-import {clientPointToImageUv, createStageInteractor, formatDepthLabel} from "./stage_interact.js";
+import {clientPointToImageUv, createStageInteractor, formatDepthLabel, hitTestRegionsAt, sampleDepthAt} from "./stage_interact.js";
 
 const FULL_FRAME = "full_frame";
 const MAX_TOTAL_REGIONS = 24;
@@ -90,6 +90,22 @@ function regionBoxBounds(boxes) {
     if (b[3] > y1) y1 = b[3];
   }
   return [x0, y0, x1, y1];
+}
+
+// Only apply edits made in the quick picker. Preserve masks, tracks and other layer-only settings.
+export function mergeQuickSelection(layers, changes, catalog) {
+  if (!changes) return layers;
+  const {initial, selected} = changes;
+  const removed = new Set(initial.filter(id => !selected.includes(id)));
+  const next = (layers || []).filter(layer => !removed.has(layer.preset) || layer.mode !== FULL_FRAME);
+  for (const preset of selected) {
+    if (!catalog[preset] || initial.includes(preset) || next.some(layer => layer.preset === preset)) continue;
+    const camera = id => catalog[id]?.kind === "camera" && !CAMERA_IMPULSE_IDS.has(id);
+    const index = camera(preset) ? next.findIndex(layer => camera(layer.preset)) : -1;
+    if (index >= 0) next[index] = {...next[index], preset};
+    else next.push({preset, mode: FULL_FRAME});
+  }
+  return next;
 }
 
 export function layersToSets(layers, catalog = {}) {
@@ -277,7 +293,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
   let project, selected, mode, draftSets, pasted = "", includeManual = false;
   let verifyMasks = false;
   let shotDirection = "", shotPasted = "", appliedProposalId = null, beforeProposalSets = null, showBeforeProposal = false;
-  let before = false, refine, frameTime = 0, showSegments = false, showDepth = false, showNormal = false, previewParallax = false, previewLightProbe = false, playFrame = null;
+  let before = false, refine, frameTime = 0, showSegments = false, showDepth = false, showNormal = false, showSplitWipe = false, splitWipePct = 50, previewParallax = false, previewLightProbe = false, playFrame = null;
   let previewInteractor = null;
   const cloneSets = (sets) => (sets || []).map((set) => ({
     ...set,
@@ -422,7 +438,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     }
   }
 
-  function open(shot = null) {
+  function open(shot = null, changes = null) {
     stopPlayback();
     closePresetDialog();
     if (project !== state.project.name) {
@@ -432,7 +448,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     }
     selected = shot?.shot_id;
     mode = shot ? "edit" : "batch";
-    draftSets = shot ? layersToSets(shot.effects ?? shot.default, state.boot.video.enhancement_presets) : null;
+    const catalog = state.boot.video.enhancement_presets;
+    draftSets = shot ? layersToSets(mergeQuickSelection(shot.effects ?? shot.default, changes, catalog), catalog) : null;
     appliedProposalId = null;
     beforeProposalSets = null;
     shotDirection = "";
@@ -444,6 +461,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     showSegments = false;
     showDepth = false;
     showNormal = false;
+    showSplitWipe = false;
+    splitWipePct = 50;
     previewParallax = false;
     previewLightProbe = false;
     if (!dialog().open) dialog().showModal();
@@ -570,8 +589,50 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     let draggingPin = false;
 
     const anchorPins = [];
+    const focusTargets = (shot.regions || []).filter(r => r.box?.length === 4 && r.depth_m > 0);
+    let pickingFocus = null;
+    const focusButtons = [];
+    function pickFocus(event) {
+      if (!pickingFocus || busy()) return;
+      const pt = clientPointToImageUv(event.clientX, event.clientY, stage, back);
+      const region = pt.inside && hitTestRegionsAt(focusTargets, pt.u, pt.v);
+      if (!region) {
+        hud.hidden = false;
+        hud.textContent = "Choose a segmented subject with depth";
+        return;
+      }
+      const {set, index} = pickingFocus;
+      const ids = [...(set.focus_regions || [])];
+      ids[index] = region.id;
+      set.focus_regions = [...new Set(ids)];
+      render(true);
+    }
     if (Array.isArray(editableSets) && !showBeforeProposal) {
       editableSets.forEach((set, setIndex) => {
+        if (focusTargets.length && set.presets.some(id => catalog[id]?.kind === "camera" && !CAMERA_IMPULSE_IDS.has(id))) {
+          const arm = index => {
+            if (busy()) return;
+            const cancel = pickingFocus?.set === set && pickingFocus.index === index;
+            pickingFocus = cancel ? null : {set, index};
+            for (const btn of focusButtons) btn.setAttribute("aria-pressed", "false");
+            stage.classList.toggle("is-picking-focus", !cancel);
+            hud.hidden = cancel;
+            hud.textContent = cancel ? "" : "Click a subject to focus";
+          };
+          for (const index of [0, 1]) {
+            if (index && (!set.focus_regions?.length || focusTargets.length < 2)) continue;
+            const region = focusTargets.find(r => r.id === set.focus_regions?.[index]);
+            const label = index ? "Focus end" : "Focus start";
+            const control = button(region ? label + " · " + formatDepthLabel(region.depth_m, region) : label,
+              () => { arm(index); control.setAttribute("aria-pressed", String(Boolean(pickingFocus))); }, busy());
+            focusButtons.push(control);
+            if (region) {
+              const [x0, y0, x1, y1] = region.box;
+              anchorPins.push(h("span", {class: "pass-focus-pin", "aria-hidden": "true",
+                style: {left: (x0 + x1) * 50 + "%", top: (y0 + y1) * 50 + "%"}}, index ? "B" : "A"));
+            }
+          }
+        }
         const anchorPreset = set.presets.find((id) => ANCHORABLE_PRESETS.has(id));
         if (!anchorPreset) return;
         const label = catalog?.[anchorPreset]?.label || anchorPreset;
@@ -632,24 +693,49 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
           return;
         }
         const [au, av] = defaultAnchorFor(set, shot, depthMeta);
+        const depthAt = (u, v) => {
+          const sample = sampleDepthAt(depthUrl, depthMeta, u, v);
+          return sample && !sample.sky ? sample.z : null;
+        };
+        const depthLabel = () => set.anchor_z ? label + " · " + set.anchor_z.toFixed(2) + " m" : label;
+        const tag = h("span", {class: "pass-anchor-tag"}, depthLabel());
+        const setDepth = z => { set.anchor_z = Math.max(0.15, Math.min(150, Math.round(z * 1000) / 1000)); };
         const pin = h("button", {
           type: "button",
           class: `pass-anchor-pin${set.anchor ? " is-custom" : ""}`,
           "data-set-index": String(setIndex),
-          title: `Drag to move ${label} origin (Set ${setIndex + 1})`,
+          title: "Drag to position. Shift-drag vertically to change depth. Alt-click to sample scene depth.",
           "aria-label": `${label} origin handle`,
-          style: {left: `${au * 100}%`, top: `${av * 100}%`},
+          style: {left: au * 100 + "%", top: av * 100 + "%"},
+          onkeydown: ev => {
+            if (busy() || !["ArrowUp", "ArrowDown"].includes(ev.key)) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            set.anchor = [au, av];
+            setDepth((set.anchor_z ?? depthAt(au, av) ?? depthMeta?.subject_z ?? 3) * (ev.key === "ArrowUp" ? 1.1 : 1 / 1.1));
+            render(true);
+            dialog()?.querySelector(`.pass-anchor-pin[data-set-index="${setIndex}"]`)?.focus();
+          },
           onpointerdown: (ev) => {
             if (busy()) return;
             ev.stopPropagation();
             ev.preventDefault();
             draggingPin = true;
+            const startZ = set.anchor_z ?? depthAt(au, av) ?? depthMeta?.subject_z ?? 3;
             pin.setPointerCapture?.(ev.pointerId);
             const move = (moveEv) => {
               const pt = clientPointToImageUv(moveEv.clientX, moveEv.clientY, stage, back);
-              set.anchor = [round4(pt.u), round4(pt.v)];
-              pin.style.left = `${pt.u * 100}%`;
-              pin.style.top = `${pt.v * 100}%`;
+              if (ev.shiftKey) {
+                set.anchor = [au, av];
+                setDepth(startZ * Math.exp((ev.clientY - moveEv.clientY) / 100));
+              } else {
+                set.anchor = [round4(pt.u), round4(pt.v)];
+                const sampled = ev.altKey && depthUrl ? depthAt(pt.u, pt.v) : null;
+                if (sampled !== null) setDepth(sampled);
+                pin.style.left = pt.stageU * 100 + "%";
+                pin.style.top = pt.stageV * 100 + "%";
+              }
+              tag.textContent = depthLabel();
               pin.classList.add("is-custom");
               view.effect_layers = withMasks(shot, setsToLayers(editableSets, catalog || {}));
               paint();
@@ -661,14 +747,32 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
               pin.removeEventListener("pointercancel", done);
               render(true);
             };
+            if (ev.altKey && depthUrl) move(ev);
             pin.addEventListener("pointermove", move);
             pin.addEventListener("pointerup", done);
             pin.addEventListener("pointercancel", done);
           },
         }, h("span", {class: "pass-anchor-dot", "aria-hidden": "true"}),
-          h("span", {class: "pass-anchor-tag"}, label));
+          tag);
         anchorPins.push(pin);
       });
+    }
+
+    let abRaw = null;
+    let abLine = null;
+    if (showSplitWipe && shot.image_url) {
+      abRaw = h("img", {
+        class: "still pass-ab-raw",
+        src: shot.image_url,
+        alt: "",
+        "aria-hidden": "true",
+        style: `clip-path: inset(0 ${100 - splitWipePct}% 0 0);`,
+      });
+      abLine = h("div", {
+        class: "pass-ab-line",
+        style: `left: ${splitWipePct}%;`,
+        "aria-hidden": "true",
+      }, h("span", {class: "pass-ab-tag pass-ab-before"}, "Raw"), h("span", {class: "pass-ab-tag pass-ab-after"}, "VFX"));
     }
 
     const stage = h("div", {
@@ -676,14 +780,16 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       "data-show-segments": String(showSegments),
       "data-show-depth": String(Boolean(showDepth && depthUrl)),
       "data-show-normal": String(Boolean(showNormal && normalUrl)),
-    }, back, front, overlay, depthOverlay, normalOverlay, ...segOverlays, hud, ...anchorPins);
+      "data-split-wipe": String(Boolean(showSplitWipe)),
+      onclick: pickFocus,
+    }, back, front, overlay, abRaw, abLine, depthOverlay, normalOverlay, ...segOverlays, hud, ...anchorPins);
     if (showDepth && depthOverlay) paintDepthVisualization(depthOverlay, depthUrl);
     if (showNormal && normalOverlay) paintNormalVisualization(normalOverlay, normalUrl);
 
     let lastHoverRegionId = null;
     let lastHudText = "";
     const updateHud = (region, info) => {
-      if (draggingPin) return;
+      if (draggingPin || pickingFocus) return;
       const nextHoverId = region?.id ?? null;
       if (!refine?.region && nextHoverId !== lastHoverRegionId) {
         lastHoverRegionId = nextHoverId;
@@ -713,7 +819,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       previewInteractor = createStageInteractor({
         getShot: () => view,
         getStill: () => back,
-        isEnabled: () => Boolean(dialog()?.open && !draggingPin),
+        isEnabled: () => Boolean(dialog()?.open && !draggingPin && !pickingFocus),
         onUpdate: paint,
         onHoverRegion: updateHud,
         initialMode: previewLightProbe ? "light" : "off",
@@ -764,7 +870,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       preloadEffectNormals([view]),
     ]).then(paint, paint);
     return h("div", {class: "pass-preview-wrap"}, stage,
-      h("div", {class: "effect-timeline"}, playBtn, slider, timeReadout));
+      h("div", {class: "effect-timeline"}, playBtn, slider, timeReadout),
+      focusButtons.length ? h("div", {class: "pass-focus-controls"}, ...focusButtons) : null);
   }
 
   function renderGeometryStage(shots, locked) {
@@ -1633,8 +1740,25 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
               showNormal ? "Hide normals" : "Show normals") : null,
               shot.regions.length ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(showSegments),
                 onclick: () => { showSegments = !showSegments; render(true); }},
-              showSegments ? `Hide segments (${shot.regions.length})` : `Show segments (${shot.regions.length})`) : null)),
+              showSegments ? `Hide segments (${shot.regions.length})` : `Show segments (${shot.regions.length})`) : null,
+              h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(showSplitWipe),
+                title: "Compare raw still (left) against live WebGPU VFX stack (right)",
+                onclick: () => { showSplitWipe = !showSplitWipe; render(true); }},
+              showSplitWipe ? "Exit A/B" : "A/B Wipe"))),
           preview(shot, withMasks(shot, previewLayers), {editableSets: draftSets, catalog}),
+          showSplitWipe ? h("label", {class: "pass-ab-slider-row"},
+            h("span", {class: "small muted"}, "A/B Wipe"),
+            h("input", {
+              type: "range", min: 0, max: 100, step: 1, value: splitWipePct,
+              "aria-label": "A/B split wipe position",
+              oninput: (e) => {
+                splitWipePct = Number(e.target.value);
+                const rawEl = dialog()?.querySelector(".pass-ab-raw");
+                const lineEl = dialog()?.querySelector(".pass-ab-line");
+                if (rawEl) rawEl.style.clipPath = `inset(0 ${100 - splitWipePct}% 0 0)`;
+                if (lineEl) lineEl.style.left = `${splitWipePct}%`;
+              },
+            })) : null,
           h("div", {class: "pass-maps-strip"},
             h("div", {class: "pass-maps-pills"},
               h("span", {class: "label"}, "3D Maps"),

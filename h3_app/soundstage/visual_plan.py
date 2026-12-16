@@ -256,6 +256,7 @@ def edit_shot(
     hyperframe=None,
     video=None,
     clear_video=False,
+    attribution=None,
 ):
     """Copy a plan with one shot's prompt, transition, effects, mode, hyperframe or video slot changed."""
     rows = plan.get("shots") if isinstance(plan, dict) else None
@@ -348,6 +349,14 @@ def edit_shot(
                 row.pop("video", None)
             else:
                 row["video"] = normalized_v
+    if attribution is not None:
+        from h3_app.soundstage.production_tools import normalize_attribution
+
+        norm_attr = normalize_attribution(attribution)
+        if norm_attr is None:
+            row.pop("attribution", None)
+        else:
+            row["attribution"] = norm_attr
     return {**plan, "shots": [*rows[:index], row, *rows[index + 1:]]}
 
 

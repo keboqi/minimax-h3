@@ -38,8 +38,8 @@ from h3_app.podcast.live import (
     LIVE_FRAME_PERIOD_S,
     LIVE_MAX_DURATION_S,
     LIVE_RING_FRAMES,
-    _build_live_ref_b64,
-    _float_to_pcm16_b64,
+    build_live_ref_b64,
+    float_to_pcm16_b64,
     live_rollover_ticks_for_context,
 )
 from h3_app.podcast.schema import (
@@ -403,10 +403,10 @@ class HaruSingleSession:
             user_text_prompt=user_text_prompt,
             speak_first=speak_first,
         )
-        ws = haru_serving._open_duplex_ws(config, timeout=timeout)
+        ws = haru_serving.open_duplex_ws(config, timeout=timeout)
         sess = cls(ws, label="vhost_haru")
         try:
-            payload = haru_serving._vllm_session_update_payload(
+            payload = haru_serving.vllm_session_update_payload(
                 card,
                 ref_b64,
                 guidance_scale=direction.guidance_scale,
@@ -416,7 +416,7 @@ class HaruSingleSession:
                 top_p=VH_LIVE_TOP_P,
             )
             ws.send(json.dumps(payload))
-            haru_serving._ws_read_event(ws, {"session.created", "session.updated"}, label="vhost_haru")
+            haru_serving.ws_read_event(ws, {"session.created", "session.updated"}, label="vhost_haru")
             tick0 = sess.step(np.zeros(FRAME_SAMPLES, dtype=np.float32), tick_label="frame 0")
             return sess, tick0
         except Exception:
@@ -426,14 +426,14 @@ class HaruSingleSession:
     def step(self, user_frame_24k: np.ndarray, *, tick_label: str = "tick") -> HostTick:
         if self._ws is None:
             raise H3Error("Haru virtual host WebSocket session is closed.")
-        self._ws.send(haru_serving._vllm_append_payload(user_frame_24k))
-        msg, txt = haru_serving._ws_read_event(
+        self._ws.send(haru_serving.vllm_append_payload(user_frame_24k))
+        msg, txt = haru_serving.ws_read_event(
             self._ws,
             haru_serving.AUDIO_EVENT_TYPES,
             label=f"{self._label} {tick_label}",
             collect_transcript=True,
         )
-        out = haru_serving._pcm16_b64_to_float(str(msg.get("delta") or msg.get("audio") or ""))
+        out = haru_serving.pcm16_b64_to_float(str(msg.get("delta") or msg.get("audio") or ""))
         return HostTick(frame=out, text=txt, meta=msg)
 
     def inject_beat(self, text: str, *, immediate: bool = True) -> None:
@@ -480,8 +480,8 @@ class AmphionSingleSession:
     supports_runtime_beats = True
     _TICK_SAMPLES_16K = (2133, 2133, 2134)
 
-    def __init__(self, stream: amphion_serving._AmphionSessionStream) -> None:
-        self._stream: amphion_serving._AmphionSessionStream | None = stream
+    def __init__(self, stream: amphion_serving.AmphionSessionStream) -> None:
+        self._stream: amphion_serving.AmphionSessionStream | None = stream
         self._tick_idx = 0
 
     @classmethod
@@ -495,7 +495,7 @@ class AmphionSingleSession:
         timeout: float = 120.0,
     ) -> tuple["AmphionSingleSession", HostTick]:
         ws_urls = amphion_serving.amphion_ws_urls(config.endpoint_url, config.port)
-        ws = amphion_serving._open_amphion_ws(ws_urls, timeout=timeout)
+        ws = amphion_serving.open_amphion_ws(ws_urls, timeout=timeout)
         instructions, lang = compile_single_host_instructions(direction, for_fish=False)
         prompt_lang = "zh" if lang == "zh" else "en"
         voice_sample = amphion_serving.wav_b64_to_amphion_voice_sample(ref_b64) if ref_b64 else ""
@@ -518,7 +518,7 @@ class AmphionSingleSession:
 
         try:
             ws.send(json.dumps(start_payload, ensure_ascii=False))
-            ready = amphion_serving._wait_session_ready(ws, label="vhost_amphion", timeout=timeout)
+            ready = amphion_serving.wait_session_ready(ws, label="vhost_amphion", timeout=timeout)
         except Exception:
             try:
                 ws.close()
@@ -526,7 +526,7 @@ class AmphionSingleSession:
                 pass
             raise
 
-        stream = amphion_serving._AmphionSessionStream(
+        stream = amphion_serving.AmphionSessionStream(
             ws,
             label="vhost_amphion",
             input_sr=int(ready.get("input_sample_rate") or amphion_serving.AMPHION_INPUT_SR),
@@ -591,7 +591,7 @@ class FishRealtimeSingleSession:
         thinker_base_url: str,
         thinker_model: str,
         s2pro_server: s2pro_serving.S2ProServer,
-        host_state: fish_realtime_serving._FishHostState,
+        host_state: fish_realtime_serving.FishHostState,
         temperature: float = 0.65,
         vad_mode: str = "auto",
         temp_ref_dir: Path | None = None,
@@ -643,7 +643,7 @@ class FishRealtimeSingleSession:
         s2pro_server: s2pro_serving.S2ProServer | None = None,
     ) -> tuple["FishRealtimeSingleSession", HostTick]:
         if s2pro_server is None:
-            s2pro_server = fish_realtime_serving._active_s2pro_server()
+            s2pro_server = fish_realtime_serving.active_s2pro_server()
             if s2pro_server is None:
                 raise H3Error("Fish Audio S2-Pro TTS server is not initialized for Fish Realtime1-Mini.")
 
@@ -657,14 +657,14 @@ class FishRealtimeSingleSession:
         if not ref_root:
             temp_ref_dir = Path(tempfile.mkdtemp(prefix="vh-fish-refs-"))
             ref_root = temp_ref_dir
-        ref_path = fish_realtime_serving._stage_ref_wav_b64(ref_b64, ref_root, "vhost") if ref_b64 else None
+        ref_path = fish_realtime_serving.stage_ref_wav_b64(ref_b64, ref_root, "vhost") if ref_b64 else None
 
         system_prompt, lang = compile_single_host_instructions(direction, for_fish=True)
         history_turns = max(
             fish_realtime_serving.FISH_DEFAULT_MAX_HISTORY_TURNS,
             min(48, int(config.max_model_len or 16384) // 1024),
         )
-        host_state = fish_realtime_serving._FishHostState(
+        host_state = fish_realtime_serving.FishHostState(
             role="host_a",
             name=direction.host_name,
             partner_name=direction.user_name,
@@ -1044,7 +1044,7 @@ class VirtualHostLiveRunner:
         if self.preset_wav is None:
             return ""
         tail = list(self._host_ring) if use_tail else []
-        return _build_live_ref_b64(
+        return build_live_ref_b64(
             self.preset_wav,
             tail,
             anchor_seconds=LIVE_ANCHOR_SECONDS,
@@ -1143,7 +1143,7 @@ class VirtualHostLiveRunner:
                 "type": "frame",
                 "tick": tick_idx,
                 "elapsed_s": elapsed,
-                "audio": _float_to_pcm16_b64(tick_data.frame),
+                "audio": float_to_pcm16_b64(tick_data.frame),
                 "rms": round(host_rms, 4),
                 "user_rms": round(user_rms, 4),
                 "env": env,

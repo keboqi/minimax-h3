@@ -18,11 +18,14 @@ def _root(runtime):
     return sessions.sessions_dir(runtime).parent / "dubbing-projects"
 
 
-def _path(runtime, name):
+def project_path(runtime, name):
     name = str(name or "").strip()
     if not name:
         raise H3Error("Enter a project name.")
     return _root(runtime) / (hashlib.sha256(name.encode()).hexdigest() + ".json")
+
+
+_path = project_path
 
 
 def _entries(runtime):
@@ -83,7 +86,7 @@ def project_mtime_ns(runtime, name: str) -> tuple[int, int] | None:
     """Return ``(project_mtime_ns, session_mtime_ns)`` if ``name`` exists, else None."""
     try:
         path = _path(runtime, name)
-        data = _read_project(path)
+        data = read_project(path)
         current, published_ns = _current_revision(path, data)
         manifest = sessions.sessions_dir(runtime) / current / sessions.MANIFEST
         return max(path.stat().st_mtime_ns, published_ns), manifest.stat().st_mtime_ns
@@ -130,7 +133,7 @@ def session_used_by_other_projects(runtime, session_id: str, *, exclude_name: st
     )
 
 
-def _read_project(path):
+def read_project(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if (not isinstance(data, dict) or not isinstance(data.get("session"), str)
@@ -180,7 +183,7 @@ def _current_session(path, data):
 
 def load(runtime, name):
     path = _path(runtime, name)
-    data = _read_project(path)
+    data = read_project(path)
     current = _current_session(path, data)
     return {**data, "session": current}, sessions.load(runtime, current)
 
@@ -192,7 +195,7 @@ def analysis_target(runtime, selection, source):
         target = {"name": name, "session": selection.get("session") or "", "generation": ""}
         try:
             path = _path(runtime, name)
-            data = _read_project(path)
+            data = read_project(path)
         except H3Error:
             return target
         if _current_session(path, data) == target["session"]:
@@ -233,7 +236,7 @@ def save(runtime, name, session_id, source, settings, *, expected_session=None):
     """Keep source bytes before Studio analyzes them; retain analyzed sessions and their takes."""
     target = _path(runtime, name)
     with _LOCK:
-        previous = _read_project(target) if target.is_file() else None
+        previous = read_project(target) if target.is_file() else None
         current = _current_session(target, previous) if previous is not None else None
         if expected_session is not None and current != expected_session:
             raise H3Error("This dubbing project changed. Load it again before saving.")
@@ -261,7 +264,7 @@ def save_settings(runtime, name, settings, *, expected_session=None):
     """Update only the saved settings of an existing named project without touching its source or session."""
     target = _path(runtime, name)
     with _LOCK:
-        previous = _read_project(target)
+        previous = read_project(target)
         current = _current_session(target, previous)
         if expected_session is not None and current != expected_session:
             raise H3Error("This dubbing project changed. Load it again before saving.")
@@ -280,7 +283,7 @@ def attach(runtime, name, session_id, *, expected_session=None, expected_generat
     with _LOCK:
         path = _path(runtime, name)
         try:
-            data = _read_project(path)
+            data = read_project(path)
             previous = sessions.load(runtime, _current_session(path, data))
         except H3Error:
             return False
@@ -307,7 +310,7 @@ def rename(runtime, old_name, new_name):
         raise H3Error("Enter a project name.")
     with _LOCK:
         src = _path(runtime, old_name)
-        data = _read_project(src)
+        data = read_project(src)
         if new_name == data["name"]:
             return new_name
         dst = _path(runtime, new_name)
@@ -337,6 +340,6 @@ def delete(runtime, name):
     """Delete a saved dubbing project and its revision metadata folder."""
     with _LOCK:
         path = _path(runtime, name)
-        _read_project(path)
+        read_project(path)
         path.unlink(missing_ok=True)
         shutil.rmtree(path.with_suffix(""), ignore_errors=True)

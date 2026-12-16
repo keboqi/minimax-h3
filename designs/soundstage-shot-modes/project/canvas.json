@@ -1,0 +1,66 @@
+{
+  "v": 3,
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-12-15T08:45:00Z"
+  },
+  "title": "Soundstage Multi-Mode Shots",
+  "launch": {
+    "view": "canvas"
+  },
+  "pages": [],
+  "boards": {
+    "Main.dc.html": {
+      "x": 0,
+      "y": 0,
+      "w": 1440,
+      "h": 960,
+      "title": "Illustrate · Multi-Mode Shots",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "MotionStudio.dc.html": {
+      "x": 1520,
+      "y": 0,
+      "w": 1440,
+      "h": 960,
+      "title": "HyperFrame Motion Studio",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "PlannerTemplates.dc.html": {
+      "x": 3040,
+      "y": 0,
+      "w": 1440,
+      "h": 960,
+      "title": "Shot Modes & Motion Library",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "TimelineStage.dc.html": {
+      "x": 4560,
+      "y": 0,
+      "w": 1440,
+      "h": 960,
+      "title": "Unified Timeline & Export",
+      "expand": "fill",
+      "is_interactive": true
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "MotionStudio.dc.html",
+    "PlannerTemplates.dc.html",
+    "TimelineStage.dc.html"
+  ],
+  "notes": {
+    "row_title": {
+      "x": 0,
+      "y": -260,
+      "text": "Soundstage · Multi-Mode Shots (Image + VFX · HyperFrame · Optional Video)",
+      "kind": "title1",
+      "maxW": 6000
+    }
+  },
+  "designSystems": []
+}

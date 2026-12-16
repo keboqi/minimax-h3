@@ -236,6 +236,82 @@ class RegionGroundingTests(unittest.TestCase):
             self.assertEqual(report["rejected_verify"], ["bad prop"])
             self.assertEqual(report["missed"], [])
 
+    def test_pipeline_overlaps_next_grounding_and_keeps_mask_outputs_per_shot(self):
+        from threading import Event, get_ident
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = [root / f"shot_{i}.jpg" for i in range(3)]
+            for path in paths:
+                Image.new("RGB", (80, 48)).save(path)
+            main_thread = get_ident()
+            third_started = Event()
+            submitted = []
+
+            def ground(path, **kwargs):
+                self.assertNotEqual(get_ident(), main_thread)
+                if path == paths[-1]:
+                    third_started.set()
+                return [{"label": path.stem, "prompt": "lamp", "role": "light_source", "source": "vlm"}]
+
+            def submit(graph, client):
+                self.assertEqual(get_ident(), main_thread)
+                self.assertTrue(third_started.wait(3))
+                submitted.append(graph)
+                self.assertEqual(sum(n["class_type"] == "CheckpointLoaderSimple" for n in graph.values()), 1)
+                folder = root / "h3" / "soundstage_masks" / client
+                folder.mkdir(parents=True)
+                outputs = {}
+                for node, spec in graph.items():
+                    if spec["class_type"] != effect_regions.MASK_OUTPUT_NODE:
+                        continue
+                    prefix = Path(spec["inputs"]["filename_prefix"])
+                    self.assertEqual(root / prefix.parent, folder)
+                    filename = prefix.name + ".png"
+                    self.assertFalse((folder / filename).exists())
+                    mask = Image.new("L", (80, 48))
+                    x = 40 if filename.startswith("shot_1_") else 5
+                    ImageDraw.Draw(mask).rectangle((x, 10, x + 16, 31), fill=255)
+                    mask.save(folder / filename)
+                    outputs[node] = {"images": [{"filename": filename}]}
+                return {"outputs": outputs}
+
+            services = SimpleNamespace(
+                media=SimpleNamespace(stage_file=lambda path, *args, **kwargs: path),
+                execution=SimpleNamespace(submit_prompt=submit, poll_comfy_progress=Mock(return_value=[]),
+                                          wait_for_history=lambda prompt: prompt))
+            with patch.object(region_grounding, "ground_regions_vlm", side_effect=ground):
+                results = list(effect_regions.segment_stills(
+                    [(path, ("lamp",), {}, {}) for path in paths], services, SimpleNamespace(output_dir=root),
+                    writer=None, api_key="", verify_masks=False, refine_roles=False))
+            self.assertEqual(len(submitted), 2)
+            for path, regions in zip(paths, results):
+                self.assertEqual(regions[0]["label"], path.stem)
+                self.assertEqual(effect_regions.read_regions(root, path.name, ["lamp"]), regions)
+            self.assertLess(results[0][0]["box"][0], results[1][0]["box"][0])
+
+    def test_combined_graph_failure_retries_sam_without_repeating_grounding(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = [root / "first.jpg", root / "second.jpg"]
+            for path in paths:
+                Image.new("RGB", (40, 24)).save(path)
+            submit = Mock(side_effect=[H3Error("batch too large"), {"outputs": {}}, H3Error("bad still")])
+            services = SimpleNamespace(
+                media=SimpleNamespace(stage_file=lambda path, *args, **kwargs: path),
+                execution=SimpleNamespace(submit_prompt=submit, poll_comfy_progress=Mock(return_value=[]),
+                                          wait_for_history=lambda prompt: prompt))
+            with patch.object(region_grounding, "ground_regions_vlm",
+                              return_value=[{"label": "lamp", "prompt": "lamp"}]) as ground:
+                first, second = effect_regions.segment_stills(
+                    [(path, ("lamp",), {}, {}) for path in paths], services, SimpleNamespace(output_dir=root),
+                    writer=None, api_key="", verify_masks=False, refine_roles=False)
+            self.assertEqual(ground.call_count, 2)
+            self.assertEqual(submit.call_count, 3)
+            self.assertEqual(first, [])
+            self.assertIsInstance(second, H3Error)
+            self.assertEqual(str(second), "bad still")
+
     def test_segment_vlm_falls_back_to_concepts_when_grounding_unavailable(self):
         with TemporaryDirectory() as tmp:
             still = Path(tmp) / "shot.jpg"

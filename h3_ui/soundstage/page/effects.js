@@ -977,7 +977,7 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   paintedOverlays.add(canvas);
   lastPaintArgs = [canvas, effects, seconds, showBackend, scene];
   if (gpuStatus() !== "unavailable") {
-    probeWebGPU(repaintLast);
+    probeWebGPU(repaintLast, { layers: Boolean(scene?.stillBack) });
   }
   const atmoId = ATMO_IDS[atmospheres[0]] || 0;
   const lightId = LIGHT_IDS[lights[0]] || 0;

@@ -834,7 +834,7 @@ def _resample_24k_to_16k_exact(frame_24k: np.ndarray, target_len: int) -> bytes:
 _AUDIO_PRIME_SAMPLES = 4800
 
 
-class _AmphionSessionStream:
+class AmphionSessionStream:
     """Async reader + buffered 24 kHz audio/text consumer for one AmphionLive WebSocket session."""
 
     def __init__(
@@ -1101,7 +1101,7 @@ class _AmphionSessionStream:
             self._reader.join(timeout=1.5)
 
 
-def _open_amphion_ws(ws_urls: tuple[str, ...], *, timeout: float = 60.0) -> websocket.WebSocket:
+def open_amphion_ws(ws_urls: tuple[str, ...], *, timeout: float = 60.0) -> websocket.WebSocket:
     last_error: Exception | None = None
     for url in ws_urls:
         try:
@@ -1112,7 +1112,7 @@ def _open_amphion_ws(ws_urls: tuple[str, ...], *, timeout: float = 60.0) -> webs
     raise H3Error(f"Could not connect to AmphionLive WebSocket ({joined}): {last_error}")
 
 
-def _wait_session_ready(ws: websocket.WebSocket, *, label: str, timeout: float = 90.0) -> dict[str, Any]:
+def wait_session_ready(ws: websocket.WebSocket, *, label: str, timeout: float = 90.0) -> dict[str, Any]:
     orig_timeout = ws.gettimeout() if hasattr(ws, "gettimeout") else None
     deadline = time.monotonic() + max(5.0, float(timeout))
     can_timeout = hasattr(ws, "settimeout")
@@ -1177,16 +1177,16 @@ class AmphionDuplexPair:
 
     def __init__(
         self,
-        stream_a: _AmphionSessionStream,
-        stream_b: _AmphionSessionStream,
+        stream_a: AmphionSessionStream,
+        stream_b: AmphionSessionStream,
         *,
         label_prefix: str = "host",
         step_pace_s: float | None = None,
         pace_realtime: bool = False,
     ) -> None:
         global _ACTIVE_PAIRS_COUNT
-        self._stream_a: _AmphionSessionStream | None = stream_a
-        self._stream_b: _AmphionSessionStream | None = stream_b
+        self._stream_a: AmphionSessionStream | None = stream_a
+        self._stream_b: AmphionSessionStream | None = stream_b
         self._label_prefix = label_prefix
         self._pace_realtime = bool(pace_realtime)
         self._explicit_pace = step_pace_s is not None or bool(os.getenv("H3_PODCAST_AMPHION_STEP_PACE_S", "").strip())
@@ -1262,9 +1262,9 @@ class AmphionDuplexPair:
         temp_delta = float(temperature) - 0.80
 
         def _open_and_prefill() -> tuple["AmphionDuplexPair", DuplexTick]:
-            ws_a = _open_amphion_ws(ws_urls, timeout=timeout)
+            ws_a = open_amphion_ws(ws_urls, timeout=timeout)
             try:
-                ws_b = _open_amphion_ws(ws_urls, timeout=timeout)
+                ws_b = open_amphion_ws(ws_urls, timeout=timeout)
             except Exception:
                 ws_a.close()
                 raise
@@ -1313,8 +1313,8 @@ class AmphionDuplexPair:
             try:
                 ws_a.send(json.dumps(start_a, ensure_ascii=False))
                 ws_b.send(json.dumps(start_b, ensure_ascii=False))
-                ready_a = _wait_session_ready(ws_a, label=f"{label_prefix}_a", timeout=timeout)
-                ready_b = _wait_session_ready(ws_b, label=f"{label_prefix}_b", timeout=timeout)
+                ready_a = wait_session_ready(ws_a, label=f"{label_prefix}_a", timeout=timeout)
+                ready_b = wait_session_ready(ws_b, label=f"{label_prefix}_b", timeout=timeout)
             except Exception:
                 for sock in (ws_a, ws_b):
                     try:
@@ -1323,13 +1323,13 @@ class AmphionDuplexPair:
                         pass
                 raise
 
-            stream_a = _AmphionSessionStream(
+            stream_a = AmphionSessionStream(
                 ws_a,
                 label=f"{label_prefix}_a",
                 input_sr=int(ready_a.get("input_sample_rate") or AMPHION_INPUT_SR),
                 output_sr=int(ready_a.get("output_sample_rate") or AMPHION_OUTPUT_SR),
             )
-            stream_b = _AmphionSessionStream(
+            stream_b = AmphionSessionStream(
                 ws_b,
                 label=f"{label_prefix}_b",
                 input_sr=int(ready_b.get("input_sample_rate") or AMPHION_INPUT_SR),

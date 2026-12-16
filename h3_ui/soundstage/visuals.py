@@ -532,7 +532,17 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
         images = []
         total_frames = max(sum(shot.frames for shot in shots), ceil(float(duration or 0) * FPS))
     resolved_res = resolution_of(resolution)
-    script = burned_subtitles(audio, subtitles, resolved_orientation, resolved_res) if subtitles else None
+    dialogue_rendered_on_stage = bool(
+        scene is not None
+        and isinstance(scene.dialogue, dict)
+        and scene.dialogue.get("subtitles")
+        and str(scene.dialogue.get("subtitle_style") or "classic").strip().lower() != "classic"
+    )
+    script = (
+        None
+        if dialogue_rendered_on_stage
+        else (burned_subtitles(audio, subtitles, resolved_orientation, resolved_res) if subtitles else None)
+    )
     size = video_size_for(resolved_orientation, resolved_res)
     options = {}
     effective_soundtrack = soundtrack or lossless_master_for(audio)
@@ -563,6 +573,8 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
                 workspace, scene.shots, scene.sounds, scene_images, size,
                 total_frames, progress, stopped=stopped,
                 stills_folder=folder, output_dir=Path(root),
+                dialogue=scene.dialogue,
+                stream_bytes=True,
             )
 
         options["frame_batches"] = frame_batches
@@ -571,11 +583,19 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
         video = render_video(audio, shots, images, audio.parent, subtitles=script, size=size, **options)
     finally:
         EXPORT_STOPPED.reset(token)
+    dialogue_meta = {}
+    if scene is not None and isinstance(scene.dialogue, dict):
+        dialogue_meta = {
+            "subtitle_style": scene.dialogue.get("subtitle_style") or "classic",
+            "avatar_size": int(scene.dialogue.get("avatar_size") or 100),
+            "dialogue_opacity": int(scene.dialogue.get("dialogue_opacity") or 88),
+        }
     write_snapshot(video, {"family": ILLUSTRATED_FAMILY, "settings": {
         **((record or {}).get("details") or {}), "source": audio.name,
         "stills": record["revision"] if record else (scene.stills_revision if scene else None),
         "subtitles": subtitles, "effects_revision": scene.revision if scene else None,
         "export_resolution": resolved_res,
+        **dialogue_meta,
         **(music or {})}})
     return video
 

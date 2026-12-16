@@ -14,6 +14,8 @@ import uuid
 from fastapi import Body, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import HTMLResponse
 
+from h3_app.soundstage.projects import PublicationGuard, stage_unapplied_output
+from h3_app.soundstage.results import planning_audio
 from h3_app.errors import H3Error
 from h3_app.prompt_writers.common import write_prompt
 from h3_app.soundstage.hyperframes import (
@@ -33,9 +35,11 @@ from h3_app.soundstage.hyperframes import (
     video_slot_is_ready,
 )
 from h3_app.soundstage.visual_plan import edit_shot
+from ..job_bindings import owned_generation
 from ..page_runs import guarded
-from .page_common import PageRun, file_response, found, not_found, writer_service
-from .project_visuals import planning_mix, save_project_plan
+from .page_common import PageRun, file_response, found, not_found, run_job, writer_service
+from .page_store import editing, project_lock
+from .project_visuals import save_project_plan
 from . import visuals
 
 VIDEO_EXTENSIONS = frozenset({".mp4", ".webm", ".mov", ".m4v"})
@@ -46,6 +50,9 @@ VIDEO_MIME = {
     ".mov": "video/quicktime",
 }
 VIDEO_SLOT_RUN = "video_slot"
+HYPERFRAME_RUN = "hyperframe"
+SLOT_VIDEO_UPLOAD_CHUNK_BYTES = 256 * 1024
+SLOT_VIDEO_UPLOAD_MAX_BYTES = 250 * 1024 * 1024
 
 
 def hyperframe_url(
@@ -339,6 +346,7 @@ def install_hyperframe_routes(
     session_of,
     payload: Callable[[str, str], dict],
     project: Callable[[str], tuple[dict, str | None]],
+    read_mix: Callable,
     mix_of: Callable[..., tuple[dict, Path, dict, dict]],
     runs,
     check_available: Callable[..., None],
@@ -358,8 +366,7 @@ def install_hyperframe_routes(
         """Serve the executable offline HyperFrame HTML for a shot."""
         with found():
             owner_of(request)
-            data, audio, mix_settings, settings = mix_of(name)
-        saved = visuals.read_plan(audio, settings["limit"]) or visuals.read_plan(audio)
+            audio, mix_settings, settings, saved = read_mix(name)
         if not saved:
             raise not_found()
         try:
@@ -407,8 +414,7 @@ def install_hyperframe_routes(
     def read_hyperframe_source(name: str, shot_id: str, request: Request, rev: int | None = None):
         """Return the editable HTML source, manifest revisions, and validation info for Motion Studio."""
         owner_of(request)
-        _, audio, mix_settings, settings = mix_of(name)
-        saved = visuals.read_plan(audio, settings["limit"]) or visuals.read_plan(audio)
+        audio, mix_settings, settings, saved = read_mix(name)
         if not saved:
             raise H3Error("Plan shots first.")
         index, row = _find_shot_in_plan(saved["plan"], shot_id=shot_id)
@@ -561,41 +567,74 @@ def install_hyperframe_routes(
             )
             writer = writer_service(body)
             model, temp_key, backend, oai_key, oai_model, oai_base = writer
-            reply, status = write_prompt(
-                prompt=prompt_text,
-                request_text=prompt_text,
-                model=model,
-                temporary_api_key=temp_key,
-                backend=backend,
-                openai_api_key=oai_key,
-                openai_model=oai_model,
-                openai_base_url=oai_base,
-                target="Sound Stage HyperFrame",
-                system_path=None,
-                media_values=[],
-                context="",
-                temperature=0.35,
-                json_output=False,
-            )
-            if status.startswith("Prompt enhancement failed"):
-                raise H3Error(status)
-            candidate_html = extract_html_document(reply)
-            bundle = save_hyperframe_bundle(folder, shot_id, candidate_html, meta={"origin": "ai", "brief": brief})
-            hf_patch = {
-                "brief": brief,
-                "revision": bundle["revision"],
-                "content_hash": bundle["content_hash"],
-                "custom": True,
-                "alpha": target_mode == "hybrid" or bool(hf.get("alpha")),
-            }
-            plan = edit_shot(saved["plan"], index, mode=target_mode, hyperframe=hf_patch)
-            save_project_plan(store, name, audio, saved["style"], saved["limit"], plan, runtime=export.deps.runtime_config)
-            return {
-                **payload(owner, name),
-                "revision": bundle["revision"],
-                "warnings": bundle["warnings"],
-                "message": f"Generated HyperFrame v{bundle['revision']} for Shot {index + 1}.",
-            }
+            alpha_flag = target_mode == "hybrid" or bool(hf.get("alpha"))
+            start_data = store.soundstage_project(name)[0]
+            guard = PublicationGuard.capture(start_data, shot_row=row, shot_id=shot_id)
+
+            def work(run: PageRun):
+                if run.stop_requested:
+                    return
+                reply, status = write_prompt(
+                    prompt=prompt_text,
+                    request_text=prompt_text,
+                    model=model,
+                    temporary_api_key=temp_key,
+                    backend=backend,
+                    openai_api_key=oai_key,
+                    openai_model=oai_model,
+                    openai_base_url=oai_base,
+                    target="Sound Stage HyperFrame",
+                    system_path=None,
+                    media_values=[],
+                    context="",
+                    temperature=0.35,
+                    json_output=False,
+                )
+                if run.stop_requested:
+                    return
+                if status.startswith("Prompt enhancement failed"):
+                    raise H3Error(status)
+                candidate_html = extract_html_document(reply)
+                with project_lock(name):
+                    if run.stop_requested:
+                        return
+                    latest_saved = visuals.read_plan(audio, settings["limit"]) or saved
+                    bundle = save_hyperframe_bundle(folder, shot_id, candidate_html, meta={"origin": "ai", "brief": brief})
+                    hf_patch = {
+                        "brief": brief,
+                        "revision": bundle["revision"],
+                        "content_hash": bundle["content_hash"],
+                        "custom": True,
+                        "alpha": alpha_flag,
+                    }
+                    ok, cur_index, reason = guard.can_publish_shot(latest_saved["plan"], fallback_index=index)
+                    if not ok or cur_index is None:
+                        with editing(store, name, bump=None) as cur_data:
+                            stage_unapplied_output(cur_data, shot_id, "hyperframe", {"mode": target_mode, "hyperframe": hf_patch})
+                        run.message = (
+                            f"Shot changed while generating HyperFrame; saved v{bundle['revision']} as a staged candidate."
+                        )
+                        run.status = run.message
+                        run.revision += 1
+                        return
+                    plan = edit_shot(latest_saved["plan"], cur_index, mode=target_mode, hyperframe=hf_patch)
+                    save_project_plan(
+                        store,
+                        name,
+                        audio,
+                        latest_saved["style"],
+                        latest_saved["limit"],
+                        plan,
+                        runtime=export.deps.runtime_config,
+                    )
+                run.message = f"Generated HyperFrame v{bundle['revision']} for Shot {cur_index + 1}."
+                run.status = run.message
+                run.revision += 1
+
+            run = PageRun(owner, name, HYPERFRAME_RUN)
+            run.status = f"Directing HyperFrame for Shot {index + 1}…"
+            runs.start(run, work)
+        return {"video_run": run.public(None)}
 
     @app.get(f"{api}/video/media-library", include_in_schema=False)
     @guarded
@@ -613,8 +652,8 @@ def install_hyperframe_routes(
         """Stream an attached project video clip or Media Library preview clip with Range support."""
         with found():
             owner_of(request)
-            data, result = project(name)
-            audio, _ = planning_mix(name, data, result, export, store=store)
+            _, result = project(name)
+            audio = Path(result) if result else planning_audio(name, export.deps.runtime_config().output_dir)
         root = export.deps.runtime_config().output_dir
         folder = visuals.stills_dir(audio, root)
         resolved = resolve_shot_video_path(file, origin, stills_folder=folder, output_dir=root)
@@ -637,36 +676,57 @@ def install_hyperframe_routes(
         ext = Path(filename).suffix.lower()
         if ext not in VIDEO_EXTENSIONS:
             raise H3Error("Upload an MP4, WebM, or MOV video file.")
-        raw_bytes = await file.read()
-        if not raw_bytes:
-            raise H3Error("The uploaded video file is empty.")
-        with runs.lock:
-            check_available(owner, name)
-            _, audio, _mix_settings, settings = mix_of(name, strict=True)
-            saved = visuals.read_plan(audio, settings["limit"])
-            if saved is None:
-                raise H3Error("Plan shots first.")
-            idx, row = _find_shot_in_plan(saved["plan"], index=index)
-            shot_id = row.get("id") or f"shot_{idx + 1}"
-            root = export.deps.runtime_config().output_dir
-            videos_dir = visuals.stills_dir(audio, root) / "videos"
-            videos_dir.mkdir(parents=True, exist_ok=True)
-            safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", shot_id).strip("-") or f"shot-{idx + 1}"
-            stored_name = f"{safe_id}-{uuid.uuid4().hex[:8]}{ext}"
-            (videos_dir / stored_name).write_bytes(raw_bytes)
-            plan = edit_shot(
-                saved["plan"],
-                idx,
-                video={
-                    "enabled": True,
-                    "state": "ready",
-                    "source": "upload",
-                    "media_file": stored_name,
-                    "origin": "project",
-                },
-            )
-            save_project_plan(store, name, audio, saved["style"], saved["limit"], plan, runtime=export.deps.runtime_config)
+        _, result = project(name)
+        root = export.deps.runtime_config().output_dir
+        initial_audio = Path(result) if result else planning_audio(name, root)
+        staging_dir = visuals.stills_dir(initial_audio, root) / "videos"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = staging_dir / f".upload-{uuid.uuid4().hex}{ext}.part"
+        total_bytes = 0
+        try:
+            with tmp_path.open("wb") as out:
+                while True:
+                    chunk = await file.read(SLOT_VIDEO_UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > SLOT_VIDEO_UPLOAD_MAX_BYTES:
+                        raise H3Error(
+                            f"Uploaded video exceeds the {SLOT_VIDEO_UPLOAD_MAX_BYTES // (1024 * 1024)} MB limit."
+                        )
+                    out.write(chunk)
+            if total_bytes <= 0:
+                raise H3Error("The uploaded video file is empty.")
+            with runs.lock:
+                check_available(owner, name)
+            with project_lock(name):
+                _, audio, _mix_settings, settings = mix_of(name, strict=True)
+                saved = visuals.read_plan(audio, settings["limit"])
+                if saved is None:
+                    raise H3Error("Plan shots first.")
+                idx, row = _find_shot_in_plan(saved["plan"], index=index)
+                shot_id = row.get("id") or f"shot_{idx + 1}"
+                videos_dir = visuals.stills_dir(audio, root) / "videos"
+                videos_dir.mkdir(parents=True, exist_ok=True)
+                safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", shot_id).strip("-") or f"shot-{idx + 1}"
+                stored_name = f"{safe_id}-{uuid.uuid4().hex[:8]}{ext}"
+                os.replace(tmp_path, videos_dir / stored_name)
+                plan = edit_shot(
+                    saved["plan"],
+                    idx,
+                    video={
+                        "enabled": True,
+                        "state": "ready",
+                        "source": "upload",
+                        "media_file": stored_name,
+                        "origin": "project",
+                    },
+                )
+                save_project_plan(store, name, audio, saved["style"], saved["limit"], plan, runtime=export.deps.runtime_config)
             return {**payload(owner, name), "message": f"Attached {filename} to Shot {idx + 1}."}
+        finally:
+            await file.close()
+            tmp_path.unlink(missing_ok=True)
 
     @app.post(f"{api}/project/video/slot-video/generate", include_in_schema=False)
     @guarded
@@ -718,6 +778,7 @@ def install_hyperframe_routes(
                 else bool(settings.get("enhance_video_prompt"))
             )
             runtime = export.deps.runtime_config()
+            session = session_of(request)
             folder = visuals.stills_dir(audio, runtime.output_dir)
             videos_dir = folder / "videos"
             videos_dir.mkdir(parents=True, exist_ok=True)
@@ -735,6 +796,7 @@ def install_hyperframe_routes(
                         continue
                     row = cur_rows[target_idx]
                     shot_id = row.get("id") or f"shot_{target_idx + 1}"
+                    clip_guard = PublicationGuard.capture(store.soundstage_project(name)[0], shot_row=row, shot_id=shot_id)
                     dur = _shot_duration(cur_saved, mix_settings, settings, target_idx)
                     v_slot = normalize_video_slot(row.get("video"), shot_duration=dur) or {}
                     win = v_slot.get("window") or {}
@@ -769,38 +831,57 @@ def install_hyperframe_routes(
                     )
                     output_path = None
                     last_status = ""
-                    for update in h3_generation.generate(req, services, runtime, run_context={}):
-                        if run.stop_requested:
-                            return
-                        if update.status:
-                            last_status = str(update.status)
-                            run.status = f"Video {pos}/{len(targets)} (Shot {target_idx + 1}) · {last_status.splitlines()[0]}"
-                        raw_out = getattr(update, "output", None)
-                        if isinstance(raw_out, list) and raw_out:
-                            raw_out = raw_out[0]
-                        elif isinstance(raw_out, dict):
-                            raw_out = raw_out.get("value") or raw_out.get("path")
-                        if raw_out:
-                            output_path = Path(str(raw_out))
+
+                    def generate_clip(_batch_count=1, *, _req=req):
+                        yield from h3_generation.generate(_req, services, runtime, run_context={})
+
+                    callback = owned_generation(generate_clip, "h3", input_names=("batch_count",))
+                    try:
+                        for update in run_job(run, owner, session, "h3", [1], callback):
+                            if run.stop_requested:
+                                return
+                            if update.status:
+                                last_status = str(update.status)
+                                run.status = f"Video {pos}/{len(targets)} (Shot {target_idx + 1}) · {last_status.splitlines()[0]}"
+                            raw_out = getattr(update, "output", None)
+                            if isinstance(raw_out, list) and raw_out:
+                                raw_out = raw_out[0]
+                            elif isinstance(raw_out, dict):
+                                raw_out = raw_out.get("value") or raw_out.get("path")
+                            if raw_out:
+                                output_path = Path(str(raw_out))
+                    finally:
+                        run.job_id = None
+                    if run.stop_requested:
+                        return
                     if not output_path or not output_path.is_file():
                         detail = f": {last_status.splitlines()[0]}" if last_status else ""
                         raise H3Error(f"Video generation did not produce a clip for Shot {target_idx + 1}{detail}")
                     safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", shot_id).strip("-") or f"shot-{target_idx + 1}"
                     stored_name = f"{safe_id}-{uuid.uuid4().hex[:8]}{output_path.suffix.lower() or '.mp4'}"
                     copyfile(output_path, videos_dir / stored_name)
-                    latest_saved = visuals.read_plan(audio, settings["limit"]) or cur_saved
-                    new_plan = edit_shot(
-                        latest_saved["plan"],
-                        target_idx,
-                        video={
+                    with project_lock(name):
+                        latest_saved = visuals.read_plan(audio, settings["limit"]) or cur_saved
+                        video_patch = {
                             "enabled": True,
                             "state": "ready",
                             "source": "generate",
                             "media_file": stored_name,
                             "origin": "project",
-                        },
-                    )
-                    save_project_plan(store, name, audio, latest_saved["style"], latest_saved["limit"], new_plan, runtime=export.deps.runtime_config)
+                        }
+                        ok, cur_idx, _reason = clip_guard.can_publish_shot(latest_saved["plan"], fallback_index=target_idx)
+                        if not ok or cur_idx is None:
+                            with editing(store, name, bump=None) as cur_data:
+                                stage_unapplied_output(cur_data, shot_id, "video", video_patch)
+                            run.message = f"Shot {target_idx + 1} changed while generating video; saved clip as staged candidate."
+                            run.revision += 1
+                            continue
+                        new_plan = edit_shot(
+                            latest_saved["plan"],
+                            cur_idx,
+                            video=video_patch,
+                        )
+                        save_project_plan(store, name, audio, latest_saved["style"], latest_saved["limit"], new_plan, runtime=export.deps.runtime_config)
                     done += 1
                     run.revision += 1
                 run.status = f"Generated {done} video clip{'s' if done != 1 else ''}."

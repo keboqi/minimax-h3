@@ -168,7 +168,7 @@ def install_virtual_host_live_routes(
             "haru_context_options": haru_context_options(gpu_total_gib=gpu_total_gib, include_locked=True),
             "fish_realtime_max_context_tokens": fish_realtime_serving.fish_gpu_peak_context_tokens(
                 gpu_total_gib,
-                gpu_count=max(1, len(fish_realtime_serving._detect_gpu_topology())),
+                gpu_count=max(1, len(fish_realtime_serving.detect_gpu_topology())),
             ),
             "fish_realtime_context_options": list(fish_realtime_serving.FISH_REALTIME_CONTEXT_OPTIONS),
             "languages": [{"code": c, "label": label} for c, label in podcast_schema.PODCAST_LANGUAGES],

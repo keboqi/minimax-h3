@@ -233,12 +233,12 @@ def single_line_item(session: sessions.Session, index: int, *, speaker_order: li
         flags.append("empty")
     else:
         suspect = tools_worker.invalid_translation(translation, line["source"])
-        check = review_checks._stored_checks(session).get(review_checks._check_mark(line), "")
-        mark = dub_text._take_mark(line)
+        check = review_checks.stored_checks(session).get(review_checks.check_mark(line), "")
+        mark = dub_text.take_mark(line)
         start_s, _spk_s, tr_s = mark
-        fail_marks = dub_text._stored_marks(session, dub_text.TAKE_PROBLEMS)
+        fail_marks = dub_text.stored_marks(session, dub_text.TAKE_PROBLEMS)
         problem = fail_marks.get(mark) or fail_marks.get((start_s, "", tr_s)) or ""
-        rush_marks = dub_text._stored_marks(session, dub_text.TIMING_PROBLEMS)
+        rush_marks = dub_text.stored_marks(session, dub_text.TIMING_PROBLEMS)
         timing = rush_marks.get(mark) or rush_marks.get((start_s, "", tr_s)) or ""
         if suspect or check:
             flags.append("translation")

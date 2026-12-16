@@ -14,7 +14,20 @@ from threading import Lock, RLock
 from typing import Any, Callable, Iterator
 from weakref import WeakValueDictionary
 
+from h3_app.soundstage.projects import bump_revision
+
 from .controls import SOUNDSTAGE_VOICE_SLOTS, SOUNDSTAGE_SOUND_SLOTS
+
+_INTERNAL_NON_DRAFT_KEYS = frozenset({
+    "draft_rev",
+    "performance_rev",
+    "render_rev",
+    "_slot_versions",
+    "_staged_outputs",
+    "_performance_draft_rev",
+    "applied_music",
+    "video_effect_proposal",
+})
 
 # Holders and waiters keep the same lock alive across a rename or deletion.
 _LOCKS = WeakValueDictionary()
@@ -45,19 +58,27 @@ def slot_contents(data: dict) -> dict:
 
 
 @contextmanager
-def editing(store, name: str, *, reset_result=False) -> Iterator[dict]:
+def editing(store, name: str, *, reset_result=False, bump: str | None = "draft") -> Iterator[dict]:
     """Hold the project's lock, yield its saved data to edit in place, then save it.
 
-    Nothing is saved when the block raises.
+    Nothing is saved when the block raises. Automatically bumps ``draft_rev`` (or another specified
+    layer token) when persisted fields actually change.
     """
     with project_lock(name):
         with store.edit_soundstage_project(name, reset_result=reset_result) as data:
-            before = deepcopy(slot_contents(data))
+            before_slots = deepcopy(slot_contents(data))
+            before_draft = {k: deepcopy(v) for k, v in data.items() if k not in _INTERNAL_NON_DRAFT_KEYS}
             yield data
             for key, current in slot_contents(data).items():
-                if before[key] != current:
+                if before_slots[key] != current:
                     versions = data.setdefault("_slot_versions", {})
                     versions[key] = versions.get(key, 0) + 1
+            if bump == "draft":
+                after_draft = {k: v for k, v in data.items() if k not in _INTERNAL_NON_DRAFT_KEYS}
+                if after_draft != before_draft:
+                    bump_revision(data, "draft")
+            elif bump in ("performance", "render"):
+                bump_revision(data, bump)
 
 
 def edit_project(store, name: str, change: Callable[[dict], Any]) -> Any:

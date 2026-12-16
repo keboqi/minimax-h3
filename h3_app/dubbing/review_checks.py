@@ -29,19 +29,19 @@ PACING_THRESHOLD = 0.35
 LINES_PER_REQUEST = 80
 
 
-def _check_mark(line: dict) -> tuple[float, str, str, str]:
+def check_mark(line: dict) -> tuple[float, str, str, str]:
     """What a translation-check mark is filed under: the line as checked, not its position, so
     adding or deleting other lines keeps it and editing this line's start or either text drops it."""
     return (round(float(line["start"]), 3), str(line.get("speaker") or ""), str(line["source"]),
             str(line["translation"]))
 
 
-def _stored_checks(session: sessions.Session) -> dict[tuple[float, str, str, str], str]:
+def stored_checks(session: sessions.Session) -> dict[tuple[float, str, str, str], str]:
     marks = {}
     stored = session.data.get(TRANSLATION_CHECKS)
     for entry in stored if isinstance(stored, list) else ():
         try:
-            marks[_check_mark(entry)] = str(entry["reason"])
+            marks[check_mark(entry)] = str(entry["reason"])
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
     return marks
@@ -55,9 +55,9 @@ def _save_checks(latest: sessions.Session, marks: dict[tuple[float, str, str, st
 
 def translation_checks(session: sessions.Session) -> dict[int, str]:
     """The voiced lines a translation check flagged, with why; editing a line's text clears it."""
-    marks = _stored_checks(session)
-    return {index: marks[_check_mark(line)] for index, line in enumerate(session.segments)
-            if line["translation"] and line.get("dub", True) and _check_mark(line) in marks}
+    marks = stored_checks(session)
+    return {index: marks[check_mark(line)] for index, line in enumerate(session.segments)
+            if line["translation"] and line.get("dub", True) and check_mark(line) in marks}
 
 
 def _questions(index: int, line: dict, target: str, same: bool) -> dict[str, dict[str, Any]]:
@@ -158,12 +158,12 @@ def check_translations(session_id: str, indices: list[int] | None, *, runtime,
                 continue
             answered.add(index)
             verdicts[index] = _reason(meaning, natural, pacing)
-    marked = {_check_mark(lines[i]): reason for i, reason in verdicts.items() if reason}
-    cleared = {_check_mark(lines[i]) for i in answered}
+    marked = {check_mark(lines[i]): reason for i, reason in verdicts.items() if reason}
+    cleared = {check_mark(lines[i]) for i in answered}
 
     def change(latest: sessions.Session) -> None:
-        current = {_check_mark(line) for line in latest.segments}
-        marks = {mark: reason for mark, reason in _stored_checks(latest).items()
+        current = {check_mark(line) for line in latest.segments}
+        marks = {mark: reason for mark, reason in stored_checks(latest).items()
                  if mark in current and mark not in cleared}
         marks.update({mark: reason for mark, reason in marked.items() if mark in current})
         _save_checks(latest, marks)

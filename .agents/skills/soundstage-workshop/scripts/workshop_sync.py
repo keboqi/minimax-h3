@@ -154,8 +154,8 @@ def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[li
     from h3_app.soundstage.visual_plan import compile_plan, mentions as plan_mentions, subjects as plan_subjects
     from h3_app.soundstage.visual_timing import preview_settings
     from h3_app.workflows.drama3 import names_to_tags, text_speakers, validate_drama3_text
-    from h3_ui.soundstage import effect_depth, effect_normal, effects_pass
-    from h3_ui.soundstage.project_visuals import project_cues
+    from h3_app.soundstage.geometry import depth as effect_depth, inventory as effects_pass, normal as effect_normal
+    from h3_app.soundstage.visual_production import project_cues
 
     mask_re = re.compile(r"^[\w-]+\.(?:jpg|jpeg|png)\.[0-9a-f]{32}\.region_\d+\.png$")
     errors: list[str] = []
@@ -498,8 +498,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     from h3_app.soundstage.results import planning_audio, result_settings
     from h3_app.soundstage.visual_plan import compile_plan, subjects as plan_subjects
     from h3_app.soundstage.visual_timing import preview_settings
-    from h3_ui.soundstage import effect_depth, effect_normal, effects_pass
-    from h3_ui.soundstage.project_visuals import project_cues
+    from h3_app.soundstage.geometry import depth as effect_depth, inventory as effects_pass, normal as effect_normal
+    from h3_app.soundstage.visual_production import project_cues
 
     store, runtime = _make_runtime(Path(args.workspace))
     data, result_path_str = store.soundstage_project(args.project)

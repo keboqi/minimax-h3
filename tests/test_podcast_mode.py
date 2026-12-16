@@ -410,7 +410,7 @@ class PodcastCoreTests(unittest.TestCase):
                 self.closed = True
 
         socks = [_FakeVllmRealtimeWS(), _FakeVllmRealtimeWS()]
-        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=socks):
+        with mock.patch("h3_app.podcast.haru_serving.open_duplex_ws", side_effect=socks):
             out_a, out_b = haru_serving._run_crosswired_websocket_scene(
                 cfg,
                 ref_a_b64=frame_pcm16_b64,
@@ -1161,7 +1161,7 @@ class PodcastFastApiTests(unittest.TestCase):
         # 3) Full WebSocket live session with ws_mp3 binary audio, runtime mix, runtime hot-pivot, and save!
         json_events: list[dict] = []
         ws_mp3_bytes = bytearray()
-        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_fake_open):
+        with mock.patch("h3_app.podcast.haru_serving.open_duplex_ws", side_effect=_fake_open):
             with self.client.websocket_connect(f"/podcast/api/live/ws?id={pid}") as ws:
                 ws.send_json({
                     "type": "start",
@@ -1273,7 +1273,7 @@ class PodcastFastApiTests(unittest.TestCase):
                         elif ev.get("type") == "ended":
                             break
 
-        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_fake_open):
+        with mock.patch("h3_app.podcast.haru_serving.open_duplex_ws", side_effect=_fake_open):
             t = threading.Thread(target=_run_http_ws, daemon=True)
             t.start()
             self.assertTrue(stream_ready.wait(timeout=5.0))
@@ -1636,7 +1636,7 @@ class PodcastFastApiTests(unittest.TestCase):
             on_event=events.append,
             audio_mode="pcm16",
         )
-        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=lambda *_a, **_k: _OkWS()):
+        with mock.patch("h3_app.podcast.haru_serving.open_duplex_ws", side_effect=lambda *_a, **_k: _OkWS()):
             rec = runner.run(pace_realtime=False, max_ticks=9, rollover_soft_ticks=4, rollover_hard_ticks=4)
         self.assertEqual(len(rec.frames_a), 9)
         rollovers = [e for e in events if e.get("type") == "rollover"]
@@ -1688,7 +1688,7 @@ class PodcastFastApiTests(unittest.TestCase):
             on_event=rec_events.append,
             audio_mode="pcm16",
         )
-        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_open_overflow):
+        with mock.patch("h3_app.podcast.haru_serving.open_duplex_ws", side_effect=_open_overflow):
             rec2 = runner2.run(pace_realtime=False, max_ticks=6, rollover_soft_ticks=100, rollover_hard_ticks=100)
         self.assertEqual(len(rec2.frames_a), 6)
         self.assertEqual(state["opened"], 4, "Expected seamless session re-open after context_length_exceeded")
@@ -1762,7 +1762,7 @@ class PodcastFastApiTests(unittest.TestCase):
             audio_mode="pcm16",
             anti_loop=True,
         )
-        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_open_looping):
+        with mock.patch("h3_app.podcast.haru_serving.open_duplex_ws", side_effect=_open_looping):
             runner3.run(pace_realtime=False, max_ticks=12, anti_loop_cooldown_ticks=2)
 
         anti_evs = [e for e in loop_events if e.get("type") == "anti_loop"]
@@ -1830,7 +1830,7 @@ class PodcastFastApiTests(unittest.TestCase):
             audio_mode="pcm16",
             anti_loop=True,
         )
-        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_open_mono):
+        with mock.patch("h3_app.podcast.haru_serving.open_duplex_ws", side_effect=_open_mono):
             runner4.run(
                 pace_realtime=False,
                 max_ticks=20,
@@ -1874,7 +1874,7 @@ class PodcastFastApiTests(unittest.TestCase):
             audio_mode="pcm16",
             anti_loop=True,
         )
-        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_open_alt):
+        with mock.patch("h3_app.podcast.haru_serving.open_duplex_ws", side_effect=_open_alt):
             runner5.run(pace_realtime=False, max_ticks=24, anti_loop_cooldown_ticks=2)
         alt_anti = [e for e in alt_events if e.get("type") == "anti_loop"]
         self.assertGreaterEqual(len(alt_anti), 2)
@@ -3234,7 +3234,7 @@ class PodcastRoadmapTests(unittest.TestCase):
             audio_mode="pcm16",
             anti_loop=True,
         )
-        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_open_ws):
+        with mock.patch("h3_app.podcast.haru_serving.open_duplex_ws", side_effect=_open_ws):
             runner.run(
                 pace_realtime=False,
                 max_ticks=20,
@@ -4054,7 +4054,7 @@ class PodcastRoadmapTests(unittest.TestCase):
                 )
 
         runner.on_event = _hook_event
-        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_open_ws):
+        with mock.patch("h3_app.podcast.haru_serving.open_duplex_ws", side_effect=_open_ws):
             runner.run(pace_realtime=False, max_ticks=9, pivot_max_wait_ticks=20)
 
         pivoting_ev = next((e for e in events if e.get("type") == "pivoting"), None)
@@ -5288,7 +5288,7 @@ class PodcastRoadmapTests(unittest.TestCase):
                 )
 
         runner_ja.on_event = _hook_ja
-        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=lambda *_a, **_k: _JaPivotWS(c_ja.__setitem__("n", c_ja["n"] + 1) or c_ja["n"] - 1)):
+        with mock.patch("h3_app.podcast.haru_serving.open_duplex_ws", side_effect=lambda *_a, **_k: _JaPivotWS(c_ja.__setitem__("n", c_ja["n"] + 1) or c_ja["n"] - 1)):
             runner_ja.run(pace_realtime=False, max_ticks=5)
 
         self.assertGreaterEqual(len(ja_sessions), 4)
@@ -5860,7 +5860,7 @@ class AmphionLiveBackendTests(unittest.TestCase):
         card_a = {"name": "Alex", "partner_name": "Maya", "language": "en", "instructions": "Host A card", "is_first_speaker": True}
         card_b = {"name": "Maya", "partner_name": "Alex", "language": "en", "instructions": "Host B card", "is_first_speaker": False}
 
-        with mock.patch("h3_app.podcast.amphion_serving._open_amphion_ws", side_effect=lambda *_a, **_kw: next(opened)):
+        with mock.patch("h3_app.podcast.amphion_serving.open_amphion_ws", side_effect=lambda *_a, **_kw: next(opened)):
             pair, tick0 = haru_serving.open_duplex_pair(
                 cfg,
                 card_a=card_a,
@@ -6122,7 +6122,7 @@ class AmphionLiveBackendTests(unittest.TestCase):
             def close(self) -> None:
                 closed["v"] = True
 
-        stream = amphion_serving._AmphionSessionStream(_StepWs(), label="prime-test")
+        stream = amphion_serving.AmphionSessionStream(_StepWs(), label="prime-test")
         try:
             # Reply starts and 1st 160 ms patch arrives (3840 < 4800 prime threshold): must wait to prime, NOT pop+zero-pad.
             events_q.append(json.dumps({"type": "reply.started", "frame": 1}))

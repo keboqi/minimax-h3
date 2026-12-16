@@ -77,6 +77,7 @@ function ensureIframeVideoReady(iframe, localTime) {
 
 function seekIframeTimeline(iframe, localTime, {playing = false, exact = false} = {}) {
   let promise = Promise.resolve();
+  iframe.__hfLastSeekMutated = true;
   try {
     const win = iframe.contentWindow;
     if (!win) return promise;
@@ -85,7 +86,13 @@ function seekIframeTimeline(iframe, localTime, {playing = false, exact = false} 
       const first = Object.values(timelines)[0];
       if (first && typeof first.seek === "function") {
         const res = first.seek(localTime, {playing, exact});
-        if (res && typeof res.then === "function") promise = res;
+        if (res && typeof res.then === "function") {
+          promise = res.then((resolved) => {
+            iframe.__hfLastSeekMutated = !(resolved && typeof resolved === "object" && resolved.mutated === false);
+          });
+        } else {
+          iframe.__hfLastSeekMutated = !(res && typeof res === "object" && res.mutated === false);
+        }
       }
     } else if (typeof win.renderHyperframe === "function") {
       const res = win.renderHyperframe(localTime, {playing, exact});

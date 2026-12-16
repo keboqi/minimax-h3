@@ -1197,25 +1197,59 @@ def build_soundstage_avatar_tracks(
     lines: Sequence[dict[str, Any]],
     *,
     fps: int = AVATAR_LIP_FPS,
+    chunks: Sequence[dict[str, Any]] | None = None,
+    takes_dir: Path | str | None = None,
+    duration_s: float | None = None,
 ) -> dict[str, Any]:
-    """Build or return cached 30 Hz per-speaker lip-sync tracks for a Sound Stage mix."""
+    """Build or return cached 30 Hz per-speaker lip-sync tracks for a Sound Stage mix.
+
+    When ``chunks`` and ``takes_dir`` are provided, each speaker's mouth/vowel envelope is extracted
+    directly from its dry saved chunk WAV (``takes_dir/<take>.wav``), eliminating BGM/SFX mouth-bleed
+    and overlapping-speaker cross-talk. Missing takes fall back to ``audio_path`` (preferring the
+    dry lossless speech master).
+    """
     audio_path = Path(audio_path)
     if not audio_path.is_file():
         raise H3Error("Mix audio file not found.")
 
+    takes_root = Path(takes_dir) if takes_dir else None
     st = audio_path.stat()
-    line_sig_parts = [f"{st.st_size}:{st.st_mtime_ns}:{fps}"]
+    line_sig_parts = [f"v2:{st.st_size}:{st.st_mtime_ns}:{fps}"]
     speakers_order: list[str] = []
     seen_fold: set[str] = set()
-    for line in lines or ():
-        spk = str(line.get("speaker") or "").strip()
+
+    def _register_speaker(name: str) -> str:
+        spk = str(name or "").strip()
         if not spk:
-            continue
+            return ""
         fold = spk.casefold()
         if fold not in seen_fold:
             seen_fold.add(fold)
             speakers_order.append(spk)
-        line_sig_parts.append(f"{fold}:{line.get('start', 0)}:{line.get('end', 0)}")
+        return fold
+
+    for line in lines or ():
+        fold = _register_speaker(line.get("speaker") or "")
+        if fold:
+            line_sig_parts.append(f"L:{fold}:{line.get('start', 0)}:{line.get('end', 0)}")
+
+    chunk_take_paths: list[tuple[dict[str, Any], Path | None]] = []
+    for chunk in chunks or ():
+        if not isinstance(chunk, dict):
+            continue
+        _register_speaker(chunk.get("name") or "")
+        take_key = str(chunk.get("take") or "").strip()
+        take_wav = (takes_root / f"{take_key}.wav") if (takes_root is not None and take_key) else None
+        if take_wav is not None and take_wav.is_file():
+            tst = take_wav.stat()
+            line_sig_parts.append(
+                f"T:{take_key}:{tst.st_size}:{tst.st_mtime_ns}:{chunk.get('start', 0)}:{chunk.get('end', 0)}"
+            )
+            chunk_take_paths.append((chunk, take_wav))
+        else:
+            line_sig_parts.append(f"M:{chunk.get('name', '')}:{chunk.get('start', 0)}:{chunk.get('end', 0)}")
+            chunk_take_paths.append((chunk, None))
+
     sig = hashlib.sha1("|".join(line_sig_parts).encode("utf-8")).hexdigest()[:16]
     cache_path = audio_path.with_name(f"{audio_path.stem}_avatar_tracks.json")
 
@@ -1228,56 +1262,150 @@ def build_soundstage_avatar_tracks(
             except Exception:
                 pass
 
-        # Extract base 30 Hz lip-sync from the full mix once, then gate per speaker by their line intervals
-        # and blend each speaker's word-aligned vowel hints when available.
-        base_mouth, base_vowel, dur_s = extract_offline_lip_track(audio_path, fps=fps)
-        n_frames = len(base_mouth)
+        use_dry_takes = bool(chunk_take_paths) and any(wav is not None for _, wav in chunk_take_paths)
+        fallback_needed = (not use_dry_takes) or any(wav is None for _, wav in chunk_take_paths)
+
+        base_mouth_arr: np.ndarray | None = None
+        base_vowel_arr: np.ndarray | None = None
+        dur_s = float(duration_s or 0.0)
+        if fallback_needed or dur_s <= 0.0:
+            bm_list, bv_list, audio_dur = extract_offline_lip_track(audio_path, fps=fps)
+            base_mouth_arr = np.asarray(bm_list, dtype=np.float32)
+            base_vowel_arr = np.asarray(bv_list, dtype=np.float32)
+            if dur_s <= 0.0:
+                dur_s = float(audio_dur)
+
+        if dur_s <= 0.0 and lines:
+            dur_s = max(float(line.get("end") or 0.0) for line in lines)
+        n_frames = (
+            len(base_mouth_arr)
+            if (base_mouth_arr is not None and len(base_mouth_arr) > 0 and not use_dry_takes)
+            else max(0, int(math.ceil(dur_s * fps)))
+        )
+
         tracks: dict[str, dict[str, list[float]]] = {}
         if n_frames > 0:
-            bm = np.asarray(base_mouth, dtype=np.float32)
-            bv = np.asarray(base_vowel, dtype=np.float32)
+            mouth_by_spk: dict[str, np.ndarray] = {spk.casefold(): np.zeros(n_frames, dtype=np.float32) for spk in speakers_order}
+            vowel_by_spk: dict[str, np.ndarray] = {spk.casefold(): np.zeros(n_frames, dtype=np.float32) for spk in speakers_order}
+
+            if use_dry_takes:
+                for chunk, take_wav in chunk_take_paths:
+                    fold = str(chunk.get("name") or "").strip().casefold()
+                    if fold not in mouth_by_spk:
+                        continue
+                    c_start = float(chunk.get("start") or 0.0)
+                    c_end = float(chunk.get("end") or c_start)
+                    if c_end <= c_start:
+                        continue
+                    f0 = max(0, int(math.floor(c_start * fps)))
+                    f1 = min(n_frames, max(f0 + 1, int(math.ceil(c_end * fps))))
+                    span = f1 - f0
+                    if span <= 0:
+                        continue
+                    if take_wav is not None:
+                        cm_list, cv_list, _ = extract_offline_lip_track(take_wav, fps=fps)
+                        cm = np.asarray(cm_list, dtype=np.float32)
+                        cv = np.asarray(cv_list, dtype=np.float32)
+                        if len(cm) == 0:
+                            continue
+                        if len(cm) != span:
+                            src_x = np.linspace(0.0, 1.0, len(cm), dtype=np.float32)
+                            dst_x = np.linspace(0.0, 1.0, span, dtype=np.float32)
+                            cm = np.interp(dst_x, src_x, cm).astype(np.float32)
+                            cv = np.interp(dst_x, src_x, cv).astype(np.float32)
+                    elif base_mouth_arr is not None and base_vowel_arr is not None:
+                        src_end = min(len(base_mouth_arr), f1)
+                        if src_end <= f0:
+                            continue
+                        cm = base_mouth_arr[f0:src_end]
+                        cv = base_vowel_arr[f0:src_end]
+                        f1 = src_end
+                        span = f1 - f0
+                    else:
+                        continue
+
+                    # Gate out silent pauses between sub-lines within a multi-line chunk if line intervals exist.
+                    sub_lines = chunk.get("lines")
+                    if isinstance(sub_lines, list) and sub_lines:
+                        sub_mask = np.zeros(span, dtype=bool)
+                        has_any = False
+                        for sl in sub_lines:
+                            ls = float(sl.get("start") or 0.0)
+                            le = float(sl.get("end") or ls)
+                            if le > ls:
+                                lf0 = max(0, int(math.floor(ls * fps)) - f0)
+                                lf1 = min(span, max(lf0 + 1, int(math.ceil(le * fps)) - f0))
+                                if lf1 > lf0:
+                                    sub_mask[lf0:lf1] = True
+                                    has_any = True
+                        if has_any:
+                            cm = np.where(sub_mask, cm, 0.0)
+                            cv = np.where(sub_mask, cv, 0.0)
+
+                    prev_m = mouth_by_spk[fold][f0:f1]
+                    take_wins = cm >= prev_m
+                    mouth_by_spk[fold][f0:f1] = np.maximum(prev_m, cm)
+                    vowel_by_spk[fold][f0:f1] = np.where(take_wins, cv, vowel_by_spk[fold][f0:f1])
+            elif base_mouth_arr is not None and base_vowel_arr is not None:
+                for spk in speakers_order:
+                    fold = spk.casefold()
+                    mask = np.zeros(n_frames, dtype=bool)
+                    for line in lines or ():
+                        if str(line.get("speaker") or "").strip().casefold() != fold:
+                            continue
+                        s_sec = float(line.get("start") or 0.0)
+                        e_sec = float(line.get("end") or s_sec)
+                        if e_sec <= s_sec:
+                            continue
+                        f0 = max(0, int(math.floor(s_sec * fps)))
+                        f1 = min(n_frames, max(f0 + 1, int(math.ceil(e_sec * fps))))
+                        mask[f0:f1] = True
+                    mouth_by_spk[fold] = np.where(mask, base_mouth_arr[:n_frames], 0.0)
+                    vowel_by_spk[fold] = np.where(mask, base_vowel_arr[:n_frames], 0.0)
+
+            # Blend word-aligned vowel hints onto active speech frames for every speaker.
+            for line in lines or ():
+                fold = str(line.get("speaker") or "").strip().casefold()
+                if fold not in mouth_by_spk:
+                    continue
+                s_sec = float(line.get("start") or 0.0)
+                e_sec = float(line.get("end") or s_sec)
+                if e_sec <= s_sec:
+                    continue
+                f0 = max(0, int(math.floor(s_sec * fps)))
+                f1 = min(n_frames, max(f0 + 1, int(math.ceil(e_sec * fps))))
+                words_obj = line.get("words")
+                word_items = words_obj.get("items") if isinstance(words_obj, dict) else ()
+                m_arr = mouth_by_spk[fold]
+                v_arr = vowel_by_spk[fold]
+                for w in word_items or ():
+                    hint = _word_vowel_hint(str(w.get("text") or w.get("word") or ""))
+                    if hint is None:
+                        continue
+                    ws = float(w.get("start") if w.get("start") is not None else s_sec)
+                    we = float(w.get("end") if w.get("end") is not None else ws + 0.08)
+                    wf0 = max(f0, int(math.floor(ws * fps)))
+                    wf1 = min(f1, max(wf0 + 1, int(math.ceil(we * fps))))
+                    sl_m = m_arr[wf0:wf1]
+                    active_w = sl_m > 0.12
+                    if np.any(active_w):
+                        sl_v = v_arr[wf0:wf1]
+                        sl_v[active_w] = np.clip(0.40 * sl_v[active_w] + 0.60 * hint, -1.0, 1.0)
+
             for spk in speakers_order:
                 fold = spk.casefold()
-                mask = np.zeros(n_frames, dtype=bool)
-                spk_vowel = bv.copy()
-                for line in lines or ():
-                    if str(line.get("speaker") or "").strip().casefold() != fold:
-                        continue
-                    s_sec = float(line.get("start") or 0.0)
-                    e_sec = float(line.get("end") or s_sec)
-                    if e_sec <= s_sec:
-                        continue
-                    f0 = max(0, int(math.floor(s_sec * fps)))
-                    f1 = min(n_frames, max(f0 + 1, int(math.ceil(e_sec * fps))))
-                    mask[f0:f1] = True
-                    words_obj = line.get("words")
-                    word_items = words_obj.get("items") if isinstance(words_obj, dict) else ()
-                    for w in word_items or ():
-                        hint = _word_vowel_hint(str(w.get("text") or w.get("word") or ""))
-                        if hint is None:
-                            continue
-                        ws = float(w.get("start") if w.get("start") is not None else s_sec)
-                        we = float(w.get("end") if w.get("end") is not None else ws + 0.08)
-                        wf0 = max(f0, int(math.floor(ws * fps)))
-                        wf1 = min(f1, max(wf0 + 1, int(math.ceil(we * fps))))
-                        sl_m = bm[wf0:wf1]
-                        active_w = sl_m > 0.12
-                        if np.any(active_w):
-                            sl_v = spk_vowel[wf0:wf1]
-                            sl_v[active_w] = np.clip(0.40 * sl_v[active_w] + 0.60 * hint, -1.0, 1.0)
-                m_out = np.where(mask, bm, 0.0)
-                v_out = np.where(mask, spk_vowel, 0.0)
                 tracks[fold] = {
                     "name": spk,
-                    "mouth": np.round(m_out, 2).tolist(),
-                    "vowel": np.round(v_out, 2).tolist(),
+                    "mouth": np.round(mouth_by_spk[fold], 2).tolist(),
+                    "vowel": np.round(vowel_by_spk[fold], 2).tolist(),
                 }
         payload = {
             "format": "baocut-soundstage-track-lite",
-            "version": 1,
+            "version": 2,
             "sig": sig,
             "fps": fps,
             "duration_s": dur_s,
+            "source": "dry_takes" if use_dry_takes else "master",
             "speakers": tracks,
         }
         atomic_write_json(cache_path, payload)

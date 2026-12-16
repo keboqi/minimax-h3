@@ -578,12 +578,13 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.ok(client.patch(f"{API}/project/video/shot", params=args, json={"index": 1, "prompt": "A bright plum."}))
         saved = self.store.soundstage_project("Draft")[0]["visual_plan"]
         self.assertEqual(saved["plan"]["shots"][1]["prompt"], "A bright plum.")
-        # A newer Workshop project plan replaces an older local Studio sidecar too.
+        # Project reads project the newer Workshop plan without publishing over Studio.
         visuals.write_plan(self.mix, "old style", 2, PLAN)
         self.store.mark_soundstage_generated("Draft", str(self.mix))
         project = self.ok(self.client.get(f"{API}/project", params=args))
         self.assertEqual(project["video"]["plan"]["rows"][1]["start"], 1)
-        self.assertEqual(visuals.read_plan(self.mix)["plan"]["shots"][1]["prompt"], "A bright plum.")
+        self.assertEqual(project["video"]["plan"]["rows"][1]["prompt"], "A bright plum.")
+        self.assertEqual(visuals.read_plan(self.mix)["style"], "old style")
 
     def auto_client(self, speak_callback=None):
         from dataclasses import replace
@@ -651,11 +652,30 @@ class SoundstagePageVideoTests(unittest.TestCase):
             self.assertEqual((visuals.stills_dir(self.mix, self.runtime.output_dir) / before["image"]).read_bytes(),
                              (visuals.stills_dir(updated_mix, self.runtime.output_dir) / after["image"]).read_bytes())
 
+    def test_video_payload_uses_the_supplied_snapshot_after_a_competing_edit(self):
+        from h3_ui.soundstage.page_video import video_payload
+        self.anchored_images()
+        snapshot = self.store.soundstage_project("Night Market")[0]
+        expected = snapshot["visual_plan"]["plan"]["shots"][0]["prompt"]
+        with self.store.edit_soundstage_project("Night Market") as current:
+            current["visual_plan"]["plan"]["shots"][0]["prompt"] = "A newer illustration."
+        with patch.object(self.store, "soundstage_project", side_effect=AssertionError("unexpected reread")), \
+             patch.object(self.store, "edit_soundstage_project", side_effect=AssertionError("unexpected write")):
+            video = video_payload("Night Market", snapshot, str(self.mix), self.export, store=self.store)
+        self.assertEqual(video["plan"]["rows"][0]["prompt"], expected)
+
     def test_alignment_repair_moves_existing_images_without_redrawing(self):
         record = self.anchored_images()
         write_snapshot(self.mix, {"family": SOUNDSTAGE_FAMILY, "settings": {"duration": 8,
             "chunks": [dict(name="Mia", text="Plums!", start=0, end=4)]}})
-        project = self.project()
+        with patch.object(visuals, "write_plan", side_effect=AssertionError("unexpected plan write")), \
+             patch.object(visuals, "rebind_stills", side_effect=AssertionError("unexpected stills write")):
+            for _ in range(2):
+                project = self.project()
+                self.assertEqual([shot["start"] for shot in project["video"]["stills"]["shots"]], [0, 2])
+        self.assertEqual(visuals.read_stills(self.mix, self.runtime.output_dir), record)
+        from h3_ui.soundstage.project_visuals import planning_mix
+        planning_mix("Night Market", {}, str(self.mix), self.export, store=self.store)
         moved = visuals.read_stills(self.mix, self.runtime.output_dir)
         self.assertEqual([item["first_frame"] for item in moved["shots"]], [0, 48])
         self.assertNotEqual(moved["revision"], record["revision"])
@@ -2108,6 +2128,75 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.assertEqual(patch_data["row_statuses"], ["changed", "changed"])
         self.assertEqual(patch_data["counts"], {"drawn": 0, "changed": 2, "todo": 0})
         self.assertIn("portrait_current", patch_data)
+
+    def test_server_export_includes_dialogue_avatar_parity_and_invalidation(self):
+        from h3_ui.soundstage import effects_export, page_video, visuals
+
+        self.ok(self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(PLAN)}))
+        self.ok(self.client.post(f"{API}/project/video/draw", params=NAME))
+        self.assertIsNone(self.wait()["error"])
+        # Switch to RPG dialogue mode with subtitles enabled, shot VFX disabled, and a bound avatar.
+        self.ok(self.client.patch(
+            f"{API}/project/video",
+            params=NAME,
+            json={
+                "video_effects_enabled": False,
+                "video_subtitles": True,
+                "video_subtitle_style": "rpg",
+                "video_avatar_size": 110,
+                "video_dialogue_opacity": 80,
+            },
+        ))
+        self.ok(self.client.patch(
+            f"{API}/project/slot",
+            params={**NAME, "kind": "voice", "slot": 0},
+            json={"avatar_id": "custom-host-1", "avatar_enabled": True},
+        ))
+        before_save = self.project()["video"]
+        self.assertIsNotNone(before_save["effects_revision"])
+
+        captured_kwargs = {}
+
+        def fake_render(audio, shots, images, output_dir, subtitles=None, size=(1280, 720), **kwargs):
+            captured_kwargs["subtitles"] = subtitles
+            captured_kwargs.update(kwargs)
+            video = Path(output_dir) / f"{Path(audio).stem}_illustrated_rpg.mp4"
+            video.write_bytes(b"MP4")
+            return video
+
+        with patch.object(visuals, "render_video", side_effect=fake_render), patch.object(visuals, "which"):
+            self.ok(self.client.post(f"{API}/project/video/save", params=NAME, json={}))
+            self.assertIsNone(self.wait()["error"])
+
+        # RPG dialogue activates browser-stage frame_batches and suppresses duplicate FFmpeg ASS subtitles.
+        self.assertIn("frame_batches", captured_kwargs)
+        self.assertIsNone(captured_kwargs["subtitles"])
+        saved_vid = self.project()["video"]
+        self.assertTrue(saved_vid["latest"]["current"])
+        self.assertEqual(saved_vid["latest"]["subtitle_style"], "rpg")
+        self.assertEqual(saved_vid["latest"]["effects_revision"], before_save["effects_revision"])
+
+        # Changing avatar_size or dialogue_opacity or avatar_id must invalidate effects_revision and latest["current"].
+        self.ok(self.client.patch(f"{API}/project/video", params=NAME, json={"video_avatar_size": 125}))
+        after_resize = self.project()["video"]
+        self.assertNotEqual(after_resize["effects_revision"], before_save["effects_revision"])
+        self.assertFalse(after_resize["latest"]["current"])
+
+        # Verify EffectScene.revision ignores bulky avatar_tracks while reacting to speaker avatar changes.
+        base_dlg = {
+            "subtitles": True,
+            "subtitle_style": "rpg",
+            "subtitle_size": 100,
+            "avatar_size": 100,
+            "dialogue_opacity": 88,
+            "speakers": [{"slot": 0, "name": "Mia", "avatar": {"avatar_id": "a1", "enabled": True, "flip_x": False}}],
+            "lines": [],
+        }
+        s1 = effects_export.EffectScene("r1", [], [], dialogue={**base_dlg, "avatar_tracks": {"fps": 30}})
+        s2 = effects_export.EffectScene("r1", [], [], dialogue={**base_dlg, "avatar_tracks": {"fps": 60}})
+        s3 = effects_export.EffectScene("r1", [], [], dialogue={**base_dlg, "dialogue_opacity": 50})
+        self.assertEqual(s1.revision, s2.revision)
+        self.assertNotEqual(s1.revision, s3.revision)
 
 
 if __name__ == "__main__":

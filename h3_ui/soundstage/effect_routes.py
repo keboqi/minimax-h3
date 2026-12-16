@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 import contextvars
+from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 import time
@@ -10,6 +11,7 @@ from uuid import uuid4
 from fastapi import Body, Request
 
 from h3_app.soundstage import effect_enhancement
+from h3_app.soundstage.results import planning_audio
 from h3_app.soundstage.visual_timing import shot_speech_cues
 from h3_app.errors import H3Error
 from h3_app.jobs import check_cancelled
@@ -171,33 +173,31 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                 services = export.deps.generation_services()
                 if pending:
                     effect_regions.prepare(services)
-                    for index, (image, labels) in enumerate(pending, 1):
-                        run.status = f"Segmenting shot {index}/{len(pending)} with VLM + SAM 3.1…"
+
+                    def requests():
+                        for key in pending:
+                            item = pending_map[key]
+                            subjects = {
+                                s["key"]: {"kind": s.get("kind", ""), "anchor": s.get("description", "")}
+                                for s in item.get("subjects_info") or () if s.get("key")
+                            }
+                            yield folder / key[0], key[1], _grounding_context(item), subjects
+
+                    def update_status(message):
+                        if not run.stop_requested:
+                            run.status = message
+
+                    run.status = f"Grounding {len(pending)} shots for SAM 3.1…"
+                    results = effect_regions.segment_stills(
+                        requests(), services, runtime, writer=writer, api_key=decision_key,
+                        verify_masks=verify_masks, refine_roles=refine_roles, on_status=update_status,
+                    )
+                    for index, result in enumerate(results, 1):
+                        image, _ = pending[index - 1]
                         check_cancelled()
                         try:
-                            cur_item = pending_map[(image, labels)]
-                            subj_info = cur_item.get("subjects_info") or ()
-                            row_ctx = _grounding_context(cur_item)
-                            subj_ctx = {
-                                s["key"]: {"kind": s.get("kind", ""), "anchor": s.get("description", "")}
-                                for s in subj_info if s.get("key")
-                            }
-                            def _on_vlm_status(msg, idx=index, total=len(pending)):
-                                run.status = f"Shot {idx}/{total}: {msg}"
-
-                            effect_regions.segment_vlm(
-                                folder / image,
-                                labels=labels,
-                                row=row_ctx,
-                                subjects=subj_ctx,
-                                services=services,
-                                runtime=runtime,
-                                writer=writer,
-                                api_key=decision_key,
-                                verify_masks=verify_masks,
-                                refine_roles=refine_roles,
-                                on_status=_on_vlm_status,
-                            )
+                            if isinstance(result, Exception):
+                                raise result
                             rep = effect_regions.read_grounding_report(folder, image)
                             if rep:
                                 total_proposed += int(rep.get("proposed_count") or 0)
@@ -765,8 +765,8 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
     def serve_sidecar_png(name: str, file: str, request: Request, folder_name: str, pattern: str):
         with found():
             owner_of(request)
-            data, result = project(name)
-            audio, _ = planning_mix(name, data, result, export, store=store)
+            _, result = project(name)
+            audio = Path(result) if result else planning_audio(name, export.deps.runtime_config().output_dir)
         match = re.fullmatch(pattern, file)
         root = export.deps.runtime_config().output_dir
         record = visuals.read_stills(audio, root)

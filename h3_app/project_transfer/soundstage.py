@@ -36,6 +36,192 @@ from .archive import (
 )
 
 
+_SHOT_VIDEO_EXTENSIONS = frozenset({".mp4", ".webm", ".mov", ".m4v"})
+_VIRTUAL_HOST_THUMB_EXTS = (".webp", ".png", ".jpg")
+
+
+def _iter_plan_shots(plan_container: Any):
+    if not isinstance(plan_container, dict):
+        return
+    plan = plan_container.get("plan") if isinstance(plan_container.get("plan"), dict) else plan_container
+    shots = plan.get("shots") if isinstance(plan, dict) else None
+    if not isinstance(shots, list):
+        return
+    for shot in shots:
+        if isinstance(shot, dict):
+            yield shot
+
+
+def _collect_media_shot_videos(
+    plan_out: _ExportPlan,
+    payload: dict[str, Any],
+    plan_file: Path | None,
+    output_dir: Path,
+) -> dict[str, str]:
+    """Bundle any shot video slots referencing Media Library clips (origin='media')."""
+    base = output_dir.resolve()
+    plan_sources: list[Any] = [payload.get("visual_plan")]
+    if plan_file is not None and plan_file.is_file():
+        try:
+            plan_sources.append(json.loads(plan_file.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass
+
+    media_map: dict[str, str] = {}
+    used_names: set[str] = set()
+    for source in plan_sources:
+        for shot in _iter_plan_shots(source):
+            video = shot.get("video")
+            if not isinstance(video, dict) or video.get("origin") != "media":
+                continue
+            raw_rel = str(video.get("media_file") or "").strip()
+            if not raw_rel or raw_rel in media_map or ".." in Path(raw_rel).parts:
+                continue
+            try:
+                candidate = (base / raw_rel).resolve()
+            except OSError:
+                continue
+            if not candidate.is_relative_to(base):
+                continue
+            if candidate.suffix.lower() not in _SHOT_VIDEO_EXTENSIONS or not candidate.is_file():
+                continue
+            stored = candidate.name
+            idx = 2
+            while stored in used_names:
+                stored = f"{candidate.stem}_{idx}{candidate.suffix.lower()}"
+                idx += 1
+            used_names.add(stored)
+            plan_out.add_file(candidate, f"media_clips/{stored}")
+            media_map[raw_rel] = stored
+    return media_map
+
+
+def _rewrite_media_video_slots(plan_container: Any, promoted: dict[str, str]) -> bool:
+    """Rewrite bundled origin='media' slots to project-owned clips so imported projects are self-contained."""
+    if not promoted:
+        return False
+    changed = False
+    for shot in _iter_plan_shots(plan_container):
+        video = shot.get("video")
+        if not isinstance(video, dict) or video.get("origin") != "media":
+            continue
+        raw_rel = str(video.get("media_file") or "").strip()
+        if raw_rel in promoted:
+            video["origin"] = "project"
+            video["media_file"] = promoted[raw_rel]
+            video["state"] = "ready"
+            changed = True
+    return changed
+
+
+def _collect_referenced_virtual_hosts(
+    plan_out: _ExportPlan,
+    payload: dict[str, Any],
+    *,
+    runtime,
+    voice_slots: int,
+) -> list[dict[str, Any]]:
+    """Record bound custom .bcpuppet virtual hosts and bundle their packages for single-pass sync."""
+    from h3_app.virtual_hosts import store as vh_store
+
+    ids: list[str] = []
+    seen: set[str] = set()
+    for slot in range(voice_slots):
+        aid = str(payload.get(f"voice_{slot}_avatar_id") or "").strip()
+        if not aid or not aid.startswith("custom-") or aid in seen:
+            continue
+        seen.add(aid)
+        ids.append(aid)
+    if not ids:
+        return []
+
+    vhost_store = vh_store.VirtualHostStore.for_runtime(runtime)
+    bundled: list[dict[str, Any]] = []
+    for aid in ids:
+        entry = vhost_store.get_custom_avatar(aid)
+        pkg = vhost_store.custom_dir / f"{aid}.bcpuppet"
+        meta: dict[str, Any] = {
+            "id": aid,
+            "name": str((entry or {}).get("name") or aid),
+            "style": str((entry or {}).get("style") or "custom"),
+            "gender": str((entry or {}).get("gender") or ""),
+            "look": str((entry or {}).get("look") or "Custom .bcpuppet package"),
+            "thumb_ext": "",
+            "bundled": False,
+        }
+        if pkg.is_file():
+            plan_out.add_file(pkg, f"virtual_hosts/{aid}.bcpuppet")
+            meta["bundled"] = True
+            for ext in _VIRTUAL_HOST_THUMB_EXTS:
+                cand = vhost_store.custom_dir / f"{aid}{ext}"
+                if cand.is_file() and cand.stat().st_size > 0:
+                    plan_out.add_file(cand, f"virtual_hosts/{aid}{ext}")
+                    meta["thumb_ext"] = ext
+                    break
+        bundled.append(meta)
+    return bundled
+
+
+def _restore_referenced_virtual_hosts(entries: list[dict[str, Any]], src: _ArchiveSource, runtime) -> None:
+    """Install any bundled custom .bcpuppet virtual hosts missing from the destination runtime."""
+    if not entries:
+        return
+    from datetime import datetime, timezone
+    from h3_app.virtual_hosts import store as vh_store
+
+    vhost_store = vh_store.VirtualHostStore.for_runtime(runtime)
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        aid = vh_store.normalize_avatar_id(entry.get("id") or "")
+        if not aid or not aid.startswith("custom-"):
+            continue
+        arc_pkg = f"virtual_hosts/{aid}.bcpuppet"
+        if not src.has_entry(arc_pkg):
+            continue
+        target_pkg = vhost_store.custom_dir / f"{aid}.bcpuppet"
+        if target_pkg.is_file() and vhost_store.get_custom_avatar(aid) is not None:
+            continue
+        try:
+            raw_bytes = src.read_bytes(arc_pkg)
+            model = vh_store.validate_bcpuppet_bytes(raw_bytes)
+        except (H3Error, KeyError, OSError, ValueError):
+            continue
+        target_pkg.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target_pkg.with_suffix(".bcpuppet.tmp")
+        try:
+            tmp.write_bytes(raw_bytes)
+            tmp.replace(target_pkg)
+        finally:
+            tmp.unlink(missing_ok=True)
+        thumb_ext = str(entry.get("thumb_ext") or "")
+        if thumb_ext in _VIRTUAL_HOST_THUMB_EXTS:
+            arc_thumb = f"virtual_hosts/{aid}{thumb_ext}"
+            if src.has_entry(arc_thumb):
+                try:
+                    src.materialize_direct(arc_thumb, vhost_store.custom_dir / f"{aid}{thumb_ext}")
+                except (H3Error, KeyError, OSError):
+                    pass
+        rig_type = (
+            "mesh_webgl2"
+            if (model.get("rig_type") == "mesh_webgl2" or model.get("version") in (2, "2"))
+            else "baocut_v1"
+        )
+        pipeline = str((model.get("rig") or {}).get("pipeline") or ("nextgen" if rig_type == "mesh_webgl2" else "classic"))
+        vhost_store.upsert_custom_avatar_entry(
+            {
+                "id": aid,
+                "name": str(entry.get("name") or model.get("name") or aid)[:60],
+                "style": str(entry.get("style") or (model.get("profile") or {}).get("id") or "custom")[:32],
+                "gender": str(entry.get("gender") or ""),
+                "look": str(entry.get("look") or "Custom .bcpuppet package"),
+                "rig_type": rig_type,
+                "pipeline": pipeline,
+                "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+        )
+
+
 def _update_stills_record_file(stills_record: Path, source_name: str) -> None:
     if not stills_record.is_file():
         return
@@ -191,6 +377,7 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
 
     result_name: str | None = None
     illustrated_video_name: str | None = None
+    active_plan_file: Path | None = None
     result_path = resolve_result(result, runtime.output_dir)
     if result_path is not None:
         result_name = result_path.name
@@ -198,6 +385,7 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
         snap = snapshot_path(result_path)
         plan_out.add_file(snap, f"result/{snap.name}")
         plan = visuals.plan_path(result_path)
+        active_plan_file = plan
         plan_out.add_file(plan, f"result/{plan.name}")
         latest_video = latest_illustrated_video(result_path)
         if latest_video is not None:
@@ -222,8 +410,14 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
                 plan_out.add_file(takes_dir / f"{take_key}.wav", f"takes/{take_key}.wav")
     else:
         plan_audio = planning_audio(project_id, runtime.output_dir)
-        plan_out.add_file(visuals.plan_path(plan_audio), "plan/visual_plan.json")
+        active_plan_file = visuals.plan_path(plan_audio)
+        plan_out.add_file(active_plan_file, "plan/visual_plan.json")
         plan_out.add_dir(visuals.stills_dir(plan_audio, runtime.output_dir), "plan_stills")
+
+    referenced_media_clips = _collect_media_shot_videos(plan_out, payload, active_plan_file, Path(runtime.output_dir))
+    referenced_virtual_hosts = _collect_referenced_virtual_hosts(
+        plan_out, payload, runtime=runtime, voice_slots=SOUNDSTAGE_VOICE_SLOTS
+    )
 
     project_record: dict[str, Any] = {
         "name": project_id,
@@ -232,6 +426,10 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
         "referenced_speakers": referenced_speakers,
         "referenced_sounds": referenced_sounds,
     }
+    if referenced_media_clips:
+        project_record["referenced_media_clips"] = referenced_media_clips
+    if referenced_virtual_hosts:
+        project_record["referenced_virtual_hosts"] = referenced_virtual_hosts
     if illustrated_video_name is not None:
         project_record["illustrated_video_name"] = illustrated_video_name
     plan_out.writestr("project.json", json.dumps(project_record, ensure_ascii=False, indent=2))
@@ -377,6 +575,8 @@ def _import_soundstage(
         output_dir = Path(runtime.output_dir)
         clips_dir = _contained_path(output_dir, soundstage_clips_dir(runtime.output_dir))
         _stage_soundstage_clips(tx, src, clips_dir, payload, conflict=conflict)
+        active_stills_dir: Path | None = None
+        staged_plan_file: Path | None = None
         if result_name and src.has_entry(f"result/{result_name}"):
             h3_dir = _contained_path(output_dir, output_dir / "h3")
             h3_dir.mkdir(parents=True, exist_ok=True)
@@ -448,11 +648,12 @@ def _import_soundstage(
             plan_arc = f"result/.{orig_stem}.visual_plan.json"
             target_plan_path = visuals.plan_path(target_result)
             if src.has_entry(plan_arc):
-                src.stage_entry(tx, plan_arc, target_plan_path, allow_in_place=False)
+                staged_plan_file, _ = src.stage_entry(tx, plan_arc, target_plan_path, allow_in_place=False)
             elif status == "overwritten" and target_plan_path.is_file():
                 tx.stage_delete_file(target_plan_path)
 
             stills_dir = _contained_path(output_dir, visuals.stills_dir(target_result, output_dir))
+            active_stills_dir = stills_dir
             stills_entries = src.prefix_entries("stills")
             has_stills = bool(stills_entries)
             if has_stills or stills_dir.exists():
@@ -483,10 +684,11 @@ def _import_soundstage(
             plan_audio = planning_audio(target_name, runtime.output_dir)
             draft_plan_path = visuals.plan_path(plan_audio)
             if src.has_entry("plan/visual_plan.json"):
-                src.stage_entry(tx, "plan/visual_plan.json", draft_plan_path, allow_in_place=False)
+                staged_plan_file, _ = src.stage_entry(tx, "plan/visual_plan.json", draft_plan_path, allow_in_place=False)
             elif status == "overwritten" and draft_plan_path.is_file():
                 tx.stage_delete_file(draft_plan_path)
             plan_stills_dir = _contained_path(output_dir, visuals.stills_dir(plan_audio, output_dir))
+            active_stills_dir = plan_stills_dir
             has_plan_stills = bool(src.prefix_entries("plan_stills"))
             if has_plan_stills or (status == "overwritten" and plan_stills_dir.exists()):
                 pstills_new = not plan_stills_dir.exists()
@@ -504,8 +706,45 @@ def _import_soundstage(
                         tx, plan_stills_dir, set(final_pstills.values()), remove_root_if_empty=not has_plan_stills
                     )
 
+        media_clips_manifest = data.get("referenced_media_clips")
+        if isinstance(media_clips_manifest, dict) and media_clips_manifest and active_stills_dir is not None:
+            videos_dir = _contained_path(output_dir, active_stills_dir / "videos")
+            used_video_names = (
+                {p.name for p in videos_dir.iterdir() if not _is_transient_fs_name(p.name)}
+                if videos_dir.is_dir()
+                else set()
+            )
+            promoted_clips: dict[str, str] = {}
+            for orig_rel, stored_name in media_clips_manifest.items():
+                arc_entry = f"media_clips/{stored_name}"
+                if not src.has_entry(arc_entry):
+                    continue
+                safe_name = _archive_filename(str(stored_name))
+                final_name = safe_name
+                if final_name in used_video_names:
+                    stem = Path(safe_name).stem
+                    suffix = Path(safe_name).suffix
+                    new_stem = _unique_name(
+                        stem, {Path(n).stem for n in used_video_names if Path(n).suffix == suffix}, style="stem"
+                    )
+                    final_name = f"{new_stem}{suffix}"
+                used_video_names.add(final_name)
+                target_clip = _contained_path(videos_dir, videos_dir / final_name)
+                src.stage_entry(tx, arc_entry, target_clip, allow_in_place=False)
+                promoted_clips[str(orig_rel)] = final_name
+            if promoted_clips:
+                _rewrite_media_video_slots(payload.get("visual_plan"), promoted_clips)
+                if staged_plan_file is not None and staged_plan_file.is_file():
+                    try:
+                        plan_json = json.loads(staged_plan_file.read_text(encoding="utf-8"))
+                        if _rewrite_media_video_slots(plan_json, promoted_clips):
+                            write_json_atomic(staged_plan_file, plan_json)
+                    except (OSError, ValueError):
+                        pass
+
         _restore_referenced_speakers(data.get("referenced_speakers") or [], src, runtime)
         _restore_referenced_sounds(data.get("referenced_sounds") or [], src, runtime)
+        _restore_referenced_virtual_hosts(data.get("referenced_virtual_hosts") or [], src, runtime)
         src.extract_prefix_shared("takes", takes_root(runtime), overwrite=False)
 
         def finalize_soundstage() -> None:

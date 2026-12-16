@@ -17,21 +17,10 @@
 <link rel="modulepreload" href="jump.js">
 <link rel="modulepreload" href="cast.js">
 <link rel="modulepreload" href="mix.js">
-<link rel="modulepreload" href="video.js">
-<link rel="modulepreload" href="library.js">
-<link rel="modulepreload" href="batch.js">
-<link rel="modulepreload" href="fullscreen.js">
 <link rel="modulepreload" href="stage.js">
 <link rel="modulepreload" href="dialogue_stage.js">
 <link rel="modulepreload" href="host_loader.js">
-<link rel="modulepreload" href="stage_interact.js">
 <link rel="modulepreload" href="effects.js">
-<link rel="modulepreload" href="effects_pass.js">
-<link rel="modulepreload" href="effects_picker.js">
-<link rel="modulepreload" href="effects_presets.js">
-<link rel="modulepreload" href="effects_canvas2d.js">
-<link rel="modulepreload" href="effects_webgpu.js">
-<link rel="modulepreload" href="effects_shaders.js">
 <script>
 window.__soundstageBoot = fetch("api/boot", {cache: "no-store"}).then(function(r) {
   return r.ok ? r.json() : null;
@@ -456,8 +445,8 @@ try {
 <video id="mix-video" preload="metadata" playsinline hidden></video>
 <audio id="take-audio" preload="none"></audio>
 <audio id="preview-audio" preload="none"></audio>
-<script src="avatar.js"></script>
-<script src="avatar_picker.js"></script>
+<script src="avatar.js" defer></script>
+<script src="avatar_picker.js" defer></script>
 <script type="module" src="app.js"></script>
 </body>
 </html>

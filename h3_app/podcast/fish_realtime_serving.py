@@ -213,7 +213,7 @@ def fish_http_base_url(endpoint_url: str, port: int = FISH_REALTIME_DEFAULT_PORT
     return urlunsplit((scheme, parsed.netloc, path, "", "")).rstrip("/")
 
 
-def _detect_gpu_topology() -> list[float]:
+def detect_gpu_topology() -> list[float]:
     """Return total VRAM (GiB) per visible CUDA GPU via `nvidia-smi`, or `[]` if unavailable."""
     try:
         out = subprocess.check_output(
@@ -499,7 +499,7 @@ def pcm24k_to_wav16k_b64(samples_24k: np.ndarray, *, max_seconds: float = FISH_T
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _stage_ref_wav_b64(ref_b64: str, target_dir: Path, prefix: str) -> Path | None:
+def stage_ref_wav_b64(ref_b64: str, target_dir: Path, prefix: str) -> Path | None:
     """Decode a base64 WAV/PCM reference into a content-hashed local WAV file for S2-Pro."""
     raw_b64 = str(ref_b64 or "").strip()
     if not raw_b64:
@@ -533,7 +533,7 @@ class _TurnOutput:
     gen: int = 0
 
 
-class _FishHostState:
+class FishHostState:
     """Per-host Thinker history, voice reference, and pending director cues."""
 
     def __init__(
@@ -609,8 +609,8 @@ class FishRealtimeDuplexPair:
         thinker_base_url: str,
         thinker_model: str,
         s2pro_server: s2pro_serving.S2ProServer,
-        host_a: _FishHostState,
-        host_b: _FishHostState,
+        host_a: FishHostState,
+        host_b: FishHostState,
         temperature: float = 0.65,
         tts_temperature: float = 0.8,
         tts_top_p: float = 0.8,
@@ -621,7 +621,7 @@ class FishRealtimeDuplexPair:
         self.thinker_base_url = thinker_base_url.rstrip("/")
         self.thinker_model = thinker_model or FISH_REALTIME_THINKER_HF_REPO
         self.s2pro = s2pro_server
-        self._hosts: dict[str, _FishHostState] = {"host_a": host_a, "host_b": host_b}
+        self._hosts: dict[str, FishHostState] = {"host_a": host_a, "host_b": host_b}
         self.temperature = round(clamp(float(temperature), 0.1, 1.4), 2)
         self.tts_sampling: dict[str, Any] = {
             "temperature": round(clamp(float(tts_temperature), 0.3, 1.3), 2),
@@ -838,7 +838,7 @@ class FishRealtimeDuplexPair:
         del seed_a, seed_b, eop_bias_a, eop_bias_b, timeout, label_prefix, serialize_prefill, step_pace_s
 
         if s2pro_server is None:
-            s2pro_server = _active_s2pro_server()
+            s2pro_server = active_s2pro_server()
             if s2pro_server is None:
                 raise H3Error("Fish Audio S2-Pro TTS server is not initialized for Fish Realtime1-Mini.")
 
@@ -855,14 +855,14 @@ class FishRealtimeDuplexPair:
         if not ref_root:
             temp_ref_dir = Path(tempfile.mkdtemp(prefix="fish-rt-refs-"))
             ref_root = temp_ref_dir
-        ref_a = _stage_ref_wav_b64(ref_a_b64, ref_root, "host_a")
-        ref_b = _stage_ref_wav_b64(ref_b_b64, ref_root, "host_b")
+        ref_a = stage_ref_wav_b64(ref_a_b64, ref_root, "host_a")
+        ref_b = stage_ref_wav_b64(ref_b_b64, ref_root, "host_b")
 
         lang_a = str(card_a.get("language") or "en").strip().lower()
         lang_b = str(card_b.get("language") or lang_a or "en").strip().lower()
         ctx_len = normalize_fish_context_tokens(getattr(config, "max_model_len", FISH_THINKER_DEFAULT_CONTEXT))
         history_turns = max(FISH_DEFAULT_MAX_HISTORY_TURNS, min(48, ctx_len // 1024))
-        host_a = _FishHostState(
+        host_a = FishHostState(
             role="host_a",
             name=str(card_a.get("name") or "Host A").strip(),
             partner_name=str(card_a.get("partner") or card_b.get("name") or "Host B").strip(),
@@ -873,7 +873,7 @@ class FishRealtimeDuplexPair:
             backchannel_level=str(card_a.get("backchannel_level") or "mid"),
             max_history_turns=history_turns,
         )
-        host_b = _FishHostState(
+        host_b = FishHostState(
             role="host_b",
             name=str(card_b.get("name") or "Host B").strip(),
             partner_name=str(card_b.get("partner") or card_a.get("name") or "Host A").strip(),
@@ -1024,7 +1024,7 @@ _ACTIVE_S2PRO_LOCK = threading.Lock()
 _ACTIVE_S2PRO: s2pro_serving.S2ProServer | None = None
 
 
-def _active_s2pro_server() -> s2pro_serving.S2ProServer | None:
+def active_s2pro_server() -> s2pro_serving.S2ProServer | None:
     with _ACTIVE_S2PRO_LOCK:
         return _ACTIVE_S2PRO
 
@@ -1160,7 +1160,7 @@ class ManagedFishRealtimeServer:
             raise H3Error(CPU_ONLY_MESSAGE)
 
         with self._lock:
-            gpus = _detect_gpu_topology()
+            gpus = detect_gpu_topology()
             layout = select_fish_gpu_layout(gpus)
             if self.s2pro_server is None:
                 s2_cfg = s2pro_serving.S2ProSettings.from_environment(
@@ -1336,6 +1336,6 @@ class ManagedFishRealtimeServer:
             self._stop_thinker()
             if self.s2pro_server is not None:
                 self.s2pro_server.stop()
-                if _active_s2pro_server() is self.s2pro_server:
+                if active_s2pro_server() is self.s2pro_server:
                     _set_active_s2pro_server(None)
                 self.s2pro_server = None
