@@ -31,12 +31,10 @@ export function lineTakes(result) {
   return matches;
 }
 
-export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, selectMixTab = null, stageInteraction = null}) {
+export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, openShot = () => {}, openCastSpeaker = () => {}, openCastSound = () => {}, openCastMusic = () => {}, show = () => {}, previewAudio = null, findScriptLine = () => null, selectMixTab = null, stageInteraction = null}) {
   const box = $("player");
   const RATES = [1, 1.25, 1.5, 0.85];
-  const stageViews = {mix: "timeline", illustrate: "timeline"};
-  const currentStageScreen = () => (state.screen === "illustrate" ? "illustrate" : "mix");
-  let viewSwitch = null;
+  const trackGroups = {shots: true, voices: true, sounds: true};
   let playerHead = null;
   let playerDeck = null;
   let compactScrubEl = null;
@@ -45,12 +43,17 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
   let timelineZoom = 1;
   let playbackRate = 1;
   let pickedSound = null;
+  let timelineSelection = null;
+  let timelineSpotlight = null;
+  let playingCastRefUrl = null;
+
   const syncStageView = (enabled = Boolean(state.project?.result)) => {
-    const screen = currentStageScreen();
-    const detail = enabled && stageViews[screen] === "detail";
-    const timelineOnly = enabled && !detail;
+    const onTimeline = state.screen === "timeline";
+    const onIllustrate = state.screen === "illustrate";
     const fullscreenActive = document.fullscreenElement === box;
-    box.classList.toggle("is-compact", detail && !fullscreenActive);
+    box.classList.toggle("is-compact", enabled && !onTimeline && !fullscreenActive);
+    box.classList.toggle("is-compact-stage", enabled && onIllustrate && !fullscreenActive);
+    box.classList.toggle("is-timeline-screen", enabled && onTimeline && !fullscreenActive);
     if (compactScrubEl && playerHead && playerDeck) {
       if (fullscreenActive) {
         if (compactScrubEl.parentElement !== playerHead) {
@@ -63,42 +66,212 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     for (const name of ["mix", "illustrate"]) {
       const screenEl = $(`screen-${name}`);
       if (!screenEl) continue;
-      const activeTimeline = name === screen && timelineOnly;
-      screenEl.classList?.toggle?.("is-timeline-view", activeTimeline);
+      screenEl.classList?.toggle?.("is-timeline-view", false);
       const cols = screenEl.querySelector?.(`.${name}-columns`);
-      if (cols) cols.hidden = activeTimeline;
-    }
-    if (viewSwitch) {
-      for (const button of viewSwitch.querySelectorAll?.("button[data-stage-view]") || []) {
-        const pressed = (button.dataset?.stageView === "detail") === detail;
-        button.setAttribute("aria-pressed", String(pressed));
-      }
+      if (cols) cols.hidden = false;
     }
   };
-  const setStageView = (view, {screen = currentStageScreen()} = {}) => {
-    const next = view === "detail" ? "detail" : "timeline";
-    const changed = stageViews[screen] !== next;
-    stageViews[screen] = next;
-    syncStageView(Boolean(state.project?.result));
-    if (changed && next === "timeline" && typeof requestAnimationFrame === "function") requestAnimationFrame(sync);
+  const showTimeline = () => {
+    if (state.screen !== "timeline") {
+      show("timeline");
+    } else {
+      syncStageView(Boolean(state.project?.result));
+    }
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(sync);
   };
-  const showTimeline = (screen = currentStageScreen()) => setStageView("timeline", {screen});
-  const showDetail = (screen = currentStageScreen()) => setStageView("detail", {screen});
   const resetStageViews = () => {
-    stageViews.mix = "timeline";
-    stageViews.illustrate = "timeline";
+    timelineSelection = null;
+    timelineSpotlight = null;
   };
-  const focusTimelineClip = (selector) => {
+  const applyTrackVisibility = () => {
+    const timelineEl = box.querySelector?.(".timeline");
+    if (!timelineEl) return;
+    for (const el of timelineEl.querySelectorAll?.("[data-track-group]") || []) {
+      const grp = el.dataset?.trackGroup;
+      if (grp && grp in trackGroups) el.hidden = !trackGroups[grp];
+    }
+  };
+  const applyTimelineSpotlight = (spotlight = null) => {
+    timelineSpotlight = spotlight;
+    const lanesEl = $("lanes");
+    const timelineEl = box.querySelector?.(".timeline");
+    const clips = lanesEl?.querySelectorAll?.(".clip, .shot-clip, .video-slot-clip") || [];
+    const headers = timelineEl?.querySelectorAll?.(".lane-name[data-speaker], .lane-name[data-music]") || [];
+    if (!spotlight) {
+      for (const el of clips) {
+        el.classList?.remove?.("is-spotlight", "is-dimmed");
+      }
+      for (const el of headers) {
+        el.classList?.remove?.("is-spotlight", "is-dimmed");
+      }
+      renderTimelineSelectionBar();
+      return;
+    }
+    const targetSpeaker = spotlight.speaker ? spotlight.speaker.trim().toLowerCase() : "";
+    const targetSound = spotlight.soundName ? spotlight.soundName.trim().toLowerCase() : "";
+    const targetMusic = Boolean(spotlight.music);
+    for (const el of clips) {
+      let match = false;
+      if (targetSpeaker && el.dataset?.speaker) {
+        match = el.dataset.speaker.trim().toLowerCase() === targetSpeaker;
+      } else if (targetSound && el.dataset?.soundName) {
+        match = el.dataset.soundName.trim().toLowerCase() === targetSound;
+      } else if (targetMusic && el.dataset?.music === "true") {
+        match = true;
+      }
+      el.classList?.toggle?.("is-spotlight", match);
+      el.classList?.toggle?.("is-dimmed", !match);
+    }
+    for (const el of headers) {
+      const match = Boolean(
+        (targetSpeaker && el.dataset?.speaker?.trim().toLowerCase() === targetSpeaker)
+        || (targetMusic && el.dataset?.music === "true"),
+      );
+      el.classList?.toggle?.("is-spotlight", match);
+      el.classList?.toggle?.("is-dimmed", !match);
+    }
+    renderTimelineSelectionBar();
+  };
+  const setTimelineSelection = (sel) => {
+    timelineSelection = sel;
+    renderTimelineSelectionBar();
+  };
+  const focusTimelineClip = (selector, {spotlight = null} = {}) => {
     showTimeline();
-    for (const clip of document.querySelectorAll?.("#lanes .clip.picked, #lanes .shot-clip.picked") || []) {
+    for (const clip of document.querySelectorAll?.("#lanes .clip.picked, #lanes .shot-clip.picked, #lanes .video-slot-clip.picked") || []) {
       clip.classList.remove("picked");
     }
+    applyTimelineSpotlight(spotlight);
     const clip = $("lanes")?.querySelector?.(selector);
     if (!clip) return;
     clip.classList.add("picked");
     clip.focus?.({preventScroll: true});
     clip.scrollIntoView?.({block: "nearest", inline: "center", behavior: "smooth"});
   };
+  const highlightTimeline = (spotlight) => {
+    showTimeline();
+    applyTimelineSpotlight(spotlight);
+    const lanesEl = $("lanes");
+    if (!lanesEl) return;
+    const firstMatch = lanesEl.querySelector?.(".is-spotlight");
+    if (firstMatch) {
+      firstMatch.classList?.add?.("picked");
+      firstMatch.focus?.({preventScroll: true});
+      firstMatch.scrollIntoView?.({block: "nearest", inline: "center", behavior: "smooth"});
+    }
+  };
+
+  function coveringShotForTime(time) {
+    const planRows = state.project?.video?.plan?.rows || [];
+    if (!planRows.length) return null;
+    return planRows.find((r) => r.start <= time + 0.01 && time < r.end) || null;
+  }
+
+  function firstLineInRange(start, end) {
+    const lines = state.project?.result?.lines || [];
+    const idx = lines.findIndex((l) => l.start < end && l.end > start);
+    return idx >= 0 ? idx : -1;
+  }
+
+  function renderTimelineSelectionBar() {
+    const bar = $("timeline-selection-bar");
+    if (!bar) return;
+    const result = state.project?.result;
+    if (!result || state.screen !== "timeline") {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const sel = timelineSelection;
+    const planRows = state.project?.video?.plan?.rows || [];
+    const clearSpotlightBtn = timelineSpotlight
+      ? h("button", {type: "button", class: "btn btn-small", onclick: () => applyTimelineSpotlight(null)}, "Clear highlight")
+      : null;
+
+    if (sel?.kind === "line" && result.lines[sel.index]) {
+      const line = result.lines[sel.index];
+      const shot = coveringShotForTime((line.start + line.end) / 2);
+      const scriptNum = findScriptLine("line", sel.index);
+      bar.replaceChildren(
+        h("div", {class: "tl-sel-info"},
+          h("span", {class: "tl-sel-tag", style: {"--sel-color": toneColor(speakerTone(line.speaker))}}, `Line ${sel.index + 1}`),
+          h("strong", {}, line.speaker),
+          h("span", {class: "tl-sel-text muted small"}, line.text),
+          h("span", {class: "num muted small"}, `${clock(line.start)}–${clock(line.end)}`)),
+        h("div", {class: "tl-sel-jumps"},
+          h("button", {type: "button", class: "btn btn-small", onclick: () => jumpToScript("line", sel.index)}, scriptNum ? `1 Script L${scriptNum}` : "1 Script"),
+          h("button", {type: "button", class: "btn btn-small", onclick: () => openCastSpeaker(line.speaker)}, `2 Cast · ${line.speaker}`),
+          h("button", {type: "button", class: "btn btn-small btn-primary", onclick: () => openLine(sel.index)}, "3 Speech tracks"),
+          shot ? h("button", {type: "button", class: "btn btn-small", onclick: () => openShot(shot.index)}, `4 Shot #${shot.index + 1}`) : null,
+          clearSpotlightBtn));
+      return;
+    }
+    if (sel?.kind === "sound" && result.sounds?.[sel.index]) {
+      const sound = result.sounds[sel.index];
+      bar.replaceChildren(
+        h("div", {class: "tl-sel-info"},
+          h("span", {class: `tl-sel-tag ${sound.loop ? "is-bed" : "is-cue"}`}, sound.loop ? "Looped bed" : "One-shot"),
+          h("strong", {}, sound.name),
+          sound.description ? h("span", {class: "tl-sel-text muted small"}, sound.description) : null,
+          h("span", {class: "num muted small"}, `${clock(sound.start)}–${clock(sound.end)}`)),
+        h("div", {class: "tl-sel-jumps"},
+          h("button", {type: "button", class: "btn btn-small", onclick: () => jumpToScript("sound", sel.index)}, "1 Script"),
+          h("button", {type: "button", class: "btn btn-small btn-primary", onclick: () => openCastSound(sound.name)}, "2 Cast & sounds"),
+          h("button", {type: "button", class: "btn btn-small", onclick: () => openSound(sel.index)}, "3 Speech tracks"),
+          clearSpotlightBtn));
+      return;
+    }
+    if (sel?.kind === "shot" && planRows[sel.index]) {
+      const shot = planRows[sel.index];
+      const lineIdx = firstLineInRange(shot.start, shot.end);
+      bar.replaceChildren(
+        h("div", {class: "tl-sel-info"},
+          h("span", {class: "tl-sel-tag is-shot"}, `Shot #${shot.index + 1}`),
+          h("strong", {}, shot.beat || `Shot ${shot.index + 1}`),
+          h("span", {class: "num muted small"}, `${clock(shot.start)}–${clock(shot.end)}`)),
+        h("div", {class: "tl-sel-jumps"},
+          lineIdx >= 0 ? h("button", {type: "button", class: "btn btn-small", onclick: () => jumpToScript("line", lineIdx)}, "1 Script") : null,
+          lineIdx >= 0 ? h("button", {type: "button", class: "btn btn-small", onclick: () => openLine(lineIdx)}, `3 Line ${lineIdx + 1}`) : null,
+          h("button", {type: "button", class: "btn btn-small btn-primary", onclick: () => openShot(shot.index)}, "4 Visual shots"),
+          clearSpotlightBtn));
+      return;
+    }
+    if (sel?.kind === "speaker" && sel.name) {
+      const firstIdx = result.lines.findIndex((l) => l.speaker === sel.name);
+      const count = result.lines.filter((l) => l.speaker === sel.name).length;
+      bar.replaceChildren(
+        h("div", {class: "tl-sel-info"},
+          h("span", {class: "tl-sel-tag", style: {"--sel-color": toneColor(speakerTone(sel.name))}}, "Speaker"),
+          h("strong", {}, sel.name),
+          h("span", {class: "muted small"}, `${count} line${count === 1 ? "" : "s"} in mix`)),
+        h("div", {class: "tl-sel-jumps"},
+          h("button", {type: "button", class: "btn btn-small btn-primary", onclick: () => openCastSpeaker(sel.name)}, "2 Cast & sounds"),
+          firstIdx >= 0 ? h("button", {type: "button", class: "btn btn-small", onclick: () => openLine(firstIdx)}, "3 Speech tracks") : null,
+          clearSpotlightBtn));
+      return;
+    }
+    if (sel?.kind === "music") {
+      bar.replaceChildren(
+        h("div", {class: "tl-sel-info"},
+          h("span", {class: "tl-sel-tag is-bed"}, "Score"),
+          h("strong", {}, "Background music"),
+          h("span", {class: "muted small"}, `Loops under the full ${clock(result.duration)} timeline`)),
+        h("div", {class: "tl-sel-jumps"},
+          h("button", {type: "button", class: "btn btn-small btn-primary", onclick: () => openCastMusic()}, "2 Background music"),
+          clearSpotlightBtn));
+      return;
+    }
+    bar.replaceChildren(
+      h("div", {class: "tl-sel-info"},
+        h("span", {class: "tl-sel-tag is-shot"}, "Master Timeline"),
+        h("span", {class: "muted small"}, `${result.lines.length} lines · ${result.sounds.length} sounds${planRows.length ? ` · ${planRows.length} shots` : ""} · Click any clip to quick-jump, or double-click clips & lane headers to jump directly.`)),
+      h("div", {class: "tl-sel-jumps"},
+        h("button", {type: "button", class: "btn btn-small", onclick: () => show("script")}, "1 Script"),
+        h("button", {type: "button", class: "btn btn-small", onclick: () => show("cast")}, "2 Cast"),
+        h("button", {type: "button", class: "btn btn-small", onclick: () => show("mix")}, "3 Speech"),
+        state.boot?.video ? h("button", {type: "button", class: "btn btn-small", onclick: () => show("illustrate")}, "4 Shots") : null,
+        clearSpotlightBtn));
+  }
   const fullscreenButton = h("button", {type: "button", class: "btn btn-small", id: "player-fullscreen", hidden: true}, "Fullscreen");
   const fullscreen = bindFullscreen(box, fullscreenButton, toast);
   // Repaint the effects canvas at the new size even while playback is paused.
@@ -407,36 +580,22 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     const showingVideo = Boolean(source);
     if (!showingVideo || box.parentElement.hidden) fullscreen?.exit();
     if (!result) {
-      viewSwitch = null;
       playerHead = playerDeck = compactScrubEl = rateButtonEl = timelineWrapEl = null;
       syncStageView(false);
+      renderTimelineSelectionBar();
       box.replaceChildren(h("div", {class: "not-spoken"},
         h("strong", {}, "Not spoken yet"),
         h("p", {class: "muted"}, "Speak renders the project as last saved in the Soundstage tab. "
           + "Its timeline, lines and takes appear here.")));
       return;
     }
-    const screen = currentStageScreen();
-    const detail = stageViews[screen] === "detail";
-    const detailLabel = screen === "illustrate" ? "Shots" : "Lines";
-    viewSwitch = h("div", {
-      class: "seg player-view-switch",
-      id: "player-view-switch",
-      role: "group",
-      "aria-label": screen === "illustrate" ? "Illustrate view" : "Mix view",
-    },
-      h("button", {
-        type: "button",
-        "data-stage-view": "timeline",
-        "aria-pressed": String(!detail),
-        onclick: () => setStageView("timeline"),
-      }, "Timeline"),
-      h("button", {
-        type: "button",
-        "data-stage-view": "detail",
-        "aria-pressed": String(detail),
-        onclick: () => setStageView("detail"),
-      }, detailLabel));
+    const openTimelineBtn = state.screen !== "timeline" ? h("button", {
+      type: "button",
+      class: "btn btn-small",
+      id: "player-open-timeline",
+      title: "Open full multi-track Timeline tab",
+      onclick: () => show("timeline"),
+    }, "Open Timeline") : null;
     const playButton = h("button", {type: "button", class: "play", id: "play", "aria-label": "Play",
                                     onclick: () => playback.toggle()}, svg(ICONS.play, 18, true));
     const rateButton = h("button", {
@@ -460,7 +619,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
       h("span", {class: "spacer player-head-spacer"}),
       rateButton,
       h("div", {class: "player-head-actions"},
-        viewSwitch,
+        openTimelineBtn,
         showingVideo && source === "stills" ? exportButton() : null,
         showingVideo ? videoFileButton() : null,
         h("a", {class: "btn btn-small", href: mixAudioUrl(API, state.project.name, result.version), download: result.file,
@@ -530,25 +689,56 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     const tracks = [];
     const shots = shotLanes(place);
     if (shots.length) {
-      lanes.push(h("span", {class: "lane-group lane-group-shots"}, "Shots"), ...shots.map(({name}) => name));
-      tracks.push(h("span", {class: "lane-gap", "aria-hidden": "true"}), ...shots.map(({lane}) => lane));
+      const shotGroup = h("span", {class: "lane-group lane-group-shots", "data-track-group": "shots"}, "Shots");
+      const shotGap = h("span", {class: "lane-gap", "data-track-group": "shots", "aria-hidden": "true"});
+      for (const item of shots) {
+        item.name?.setAttribute?.("data-track-group", "shots");
+        if (item.name?.dataset) item.name.dataset.trackGroup = "shots";
+        item.lane?.setAttribute?.("data-track-group", "shots");
+        if (item.lane?.dataset) item.lane.dataset.trackGroup = "shots";
+      }
+      lanes.push(shotGroup, ...shots.map(({name}) => name));
+      tracks.push(shotGap, ...shots.map(({lane}) => lane));
     }
-    lanes.push(h("span", {class: "lane-group"}, "Voices"));
-    tracks.push(h("span", {class: "lane-gap", "aria-hidden": "true"}));
+    lanes.push(h("span", {class: "lane-group", "data-track-group": "voices"}, "Voices"));
+    tracks.push(h("span", {class: "lane-gap", "data-track-group": "voices", "aria-hidden": "true"}));
     for (const name of names) {
       const indexes = result.lines.flatMap((line, index) => (line.speaker === name ? [index] : []));
       const placed = rows(indexes.map((index) => result.lines[index]));
       const color = toneColor(speakerTone(name));
-      lanes.push(h("span", {class: "lane-name", style: {...laneHeight(placed.count), color}, title: name},
-        h("i", {style: {background: color}}), name));
-      tracks.push(h("div", {class: "lane", style: {"--rows": placed.count}}, indexes.map((index, at) => {
+      lanes.push(h("button", {
+        type: "button",
+        class: "lane-name lane-name-btn",
+        "data-speaker": name,
+        "data-track-group": "voices",
+        style: {...laneHeight(placed.count), color},
+        title: `${name} · click to spotlight, double-click to open in Cast & sounds`,
+        onclick: () => {
+          const same = timelineSpotlight?.speaker === name;
+          setTimelineSelection({kind: "speaker", name});
+          applyTimelineSpotlight(same ? null : {speaker: name});
+        },
+        ondblclick: (event) => {
+          event.stopPropagation();
+          event.preventDefault();
+          window.getSelection()?.removeAllRanges();
+          openCastSpeaker(name);
+        },
+      }, h("i", {style: {background: color}}), name));
+      tracks.push(h("div", {class: "lane", "data-track-group": "voices", style: {"--rows": placed.count}}, indexes.map((index, at) => {
         const line = result.lines[index];
         return h("button", {
-          type: "button", class: "clip", "data-line": index,
-          title: `${line.speaker}: ${line.text} · double-click to view in Lines`,
+          type: "button", class: "clip", "data-line": index, "data-speaker": line.speaker,
+          title: `${line.speaker}: ${line.text} · double-click to edit in Speech tracks`,
           "aria-label": `Play from ${line.speaker}: ${line.text}`,
           style: {...place(line.start, line.end), "--row": placed.placed[at], background: color},
-          onclick: (event) => { event.stopPropagation(); pickedSound = null; pick(index, {seek: true}); },
+          onclick: (event) => {
+            event.stopPropagation();
+            pickedSound = null;
+            applyTimelineSpotlight(null);
+            pick(index, {seek: true});
+            setTimelineSelection({kind: "line", index});
+          },
           ondblclick: (event) => {
             event.stopPropagation();
             event.preventDefault();
@@ -559,25 +749,32 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         });
       })));
     }
+    const hasAudioExtras = Boolean(result.sounds.length || (result.music && duration > 0));
+    if (hasAudioExtras) {
+      lanes.push(h("span", {class: "lane-group", "data-track-group": "sounds"}, "Sounds"));
+      tracks.push(h("span", {class: "lane-gap", "data-track-group": "sounds", "aria-hidden": "true"}));
+    }
     if (result.sounds.length) {
       const soundRows = rows(result.sounds);
-      lanes.push(h("span", {class: "lane-group"}, "Sounds"));
-      tracks.push(h("span", {class: "lane-gap", "aria-hidden": "true"}));
       // The sounds lane has no name of its own; an empty one keeps the names column level with it.
-      lanes.push(h("span", {class: "lane-name", style: laneHeight(soundRows.count)}));
-      tracks.push(h("div", {class: "lane", style: {"--rows": soundRows.count}},
+      lanes.push(h("span", {class: "lane-name", "data-track-group": "sounds", style: laneHeight(soundRows.count)}, "Effects"));
+      tracks.push(h("div", {class: "lane", "data-track-group": "sounds", style: {"--rows": soundRows.count}},
         result.sounds.map((sound, index) => h("button", {
-          type: "button", class: `clip ${sound.loop ? "bed" : "cue"}`, "data-sound": index,
-          title: `${sound.name} (${sound.loop ? "looped" : "one-shot"}) · double-click to inspect`,
+          type: "button", class: `clip ${sound.loop ? "bed" : "cue"}`, "data-sound": index, "data-sound-name": sound.name,
+          title: `${sound.name} (${sound.loop ? "looped" : "one-shot"}) · double-click to open in Cast & sounds`,
           "aria-label": `Play from sound: ${sound.name}`,
           style: {...place(sound.start, sound.end), "--row": soundRows.placed[index]},
           onclick: (event) => {
             event.stopPropagation();
-            for (const clip of document.querySelectorAll("#lanes .clip.picked, #lanes .shot-clip.picked")) clip.classList.remove("picked");
+            for (const clip of document.querySelectorAll("#lanes .clip.picked, #lanes .shot-clip.picked, #lanes .video-slot-clip.picked")) clip.classList.remove("picked");
             event.currentTarget.classList.add("picked");
             pickedSound = sound;
-            selectMixTab?.("mix-tab-line");
-            renderInspector();
+            applyTimelineSpotlight(null);
+            setTimelineSelection({kind: "sound", index, name: sound.name});
+            if (state.screen === "mix") {
+              selectMixTab?.("mix-tab-line");
+              renderInspector();
+            }
             seek(sound.start);
           },
           ondblclick: (event) => {
@@ -585,16 +782,49 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
             event.preventDefault();
             window.getSelection()?.removeAllRanges();
             pickedSound = sound;
-            openSound(index);
+            openCastSound(sound.name);
           },
         }, h("span", {"aria-hidden": "true"}, sound.name)))));
     }
     if (result.music && duration > 0) {
-      lanes.push(h("span", {class: "lane-name", style: laneHeight(1)}, "Music"));
-      tracks.push(h("div", {class: "lane", style: {"--rows": 1}},
-        h("button", {type: "button", class: "clip bed", style: {...place(result.music.start, result.music.end), "--row": 0},
-          "aria-label": "Play from the start of background music", onclick: (event) => { event.stopPropagation(); seek(0); }},
-        h("span", {"aria-hidden": "true"}, "Background music"))));
+      lanes.push(h("button", {
+        type: "button",
+        class: "lane-name lane-name-btn",
+        "data-music": "true",
+        "data-track-group": "sounds",
+        style: laneHeight(1),
+        title: "Background music · double-click to open in Cast & sounds",
+        onclick: () => {
+          const same = Boolean(timelineSpotlight?.music);
+          setTimelineSelection({kind: "music"});
+          applyTimelineSpotlight(same ? null : {music: true});
+        },
+        ondblclick: (event) => {
+          event.stopPropagation();
+          event.preventDefault();
+          window.getSelection()?.removeAllRanges();
+          openCastMusic();
+        },
+      }, "Music"));
+      tracks.push(h("div", {class: "lane", "data-track-group": "sounds", style: {"--rows": 1}},
+        h("button", {
+          type: "button", class: "clip bed", "data-music": "true",
+          title: "Background music · double-click to open in Cast & sounds",
+          style: {...place(result.music.start, result.music.end), "--row": 0},
+          "aria-label": "Play from the start of background music",
+          onclick: (event) => {
+            event.stopPropagation();
+            applyTimelineSpotlight(null);
+            setTimelineSelection({kind: "music"});
+            seek(0);
+          },
+          ondblclick: (event) => {
+            event.stopPropagation();
+            event.preventDefault();
+            window.getSelection()?.removeAllRanges();
+            openCastMusic();
+          },
+        }, h("span", {"aria-hidden": "true"}, "Background music"))));
     }
     const renderRuler = () => {
       const ticks = Math.min(24, Math.max(3, Math.floor(duration / 10) * timelineZoom));
@@ -661,14 +891,31 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
           sync();
         },
       }, level === 1 ? "Fit" : `${level}×`)));
+    const trackToggles = h("div", {class: "seg timeline-track-toggles", role: "group", "aria-label": "Visible timeline track groups"},
+      [
+        shots.length ? ["shots", "Shots"] : null,
+        ["voices", "Voices"],
+        hasAudioExtras ? ["sounds", "Sounds"] : null,
+      ].filter(Boolean).map(([id, label]) => h("button", {
+        type: "button",
+        "data-group-toggle": id,
+        "aria-pressed": String(trackGroups[id]),
+        title: `Show or hide ${label} tracks`,
+        onclick: (event) => {
+          trackGroups[id] = !trackGroups[id];
+          event.currentTarget.setAttribute("aria-pressed", String(trackGroups[id]));
+          applyTrackVisibility();
+        },
+      }, label)));
     const legend = h("div", {class: "legend"},
       result.speakers.map((speaker) => h("span", {}, h("i", {style: {background: toneColor(speaker.tone)}}), speaker.name)),
       result.sounds.length ? [h("span", {}, h("i", {style: {background: "var(--bed-line)"}}), "Looped bed"),
                               h("span", {}, h("i", {style: {background: "var(--cue-line)"}}), "One-shot effect")] : null,
       stereoStage,
       h("span", {class: "spacer"}),
+      trackToggles,
       zoomControls,
-      h("span", {}, "Drag ruler to scrub · double-click clip to jump to Lines/Shots"));
+      h("span", {}, "Drag ruler to scrub · double-click clip or lane to jump"));
     const compactVoices = rows(result.lines);
     const compactLanes = [
       h("div", {class: "lane", style: {"--rows": compactVoices.count}}, result.lines.map((line, index) => h("button", {
@@ -742,7 +989,9 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     rateButtonEl = rateButton;
     timelineWrapEl = timelineWrap;
     box.replaceChildren(head, deck);
+    applyTrackVisibility();
     syncStageView(true);
+    applyTimelineSpotlight(timelineSpotlight);
     if (getPlayer()) getPlayer().playbackRate = playbackRate;
   }
 
@@ -829,7 +1078,9 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         h("p", {class: "muted small num"}, `${clock(sound.start)} – ${clock(sound.end)} (${Math.max(0, (sound.end - sound.start)).toFixed(1)} s)`),
         h("div", {class: "inspector-actions"},
           h("button", {type: "button", class: "btn btn-primary", onclick: () => seek(sound.start, true)}, "Play in mix"),
-          idx >= 0 ? h("button", {type: "button", class: "btn", onclick: () => jumpToScript("sound", idx)}, "View in Script") : null),
+          h("button", {type: "button", class: "btn", onclick: () => openCastSound(sound.name)}, "Edit in Cast & sounds"),
+          idx >= 0 ? h("button", {type: "button", class: "btn", onclick: () => jumpToScript("sound", idx)}, "View in Script") : null,
+          idx >= 0 ? h("button", {type: "button", class: "btn", onclick: () => focusTimelineClip(`.clip[data-sound="${idx}"]`)}, "Show on Timeline") : null),
       ].filter(Boolean));
       return;
     }
@@ -838,6 +1089,62 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     const step = (by) => () => pick(Math.max(0, Math.min(result.lines.length - 1, state.picked + by)), {seek: true});
     const playTake = h("button", {type: "button", class: "btn btn-icon", id: "take-play", "aria-label": "Play this take",
                                   disabled: !take, onclick: () => toggleTake(take)}, svg(ICONS.play, 14, true));
+    const scriptNum = findScriptLine("line", state.picked);
+    const castSpeaker = (state.project.speakers || []).find((s) => s.name.trim().toLowerCase() === line.speaker.trim().toLowerCase());
+    const coveringShot = coveringShotForTime((line.start + line.end) / 2);
+    const activeSounds = [];
+    const seenSoundNames = new Set();
+    for (const s of (result.sounds || [])) {
+      if (s.start < line.end && s.end > line.start && !seenSoundNames.has(s.name)) {
+        seenSoundNames.add(s.name);
+        activeSounds.push(s);
+      }
+    }
+    const isRefPlaying = Boolean(castSpeaker?.clip && previewAudio && !previewAudio.paused && playingCastRefUrl === castSpeaker.clip);
+    const toggleCastRef = () => {
+      if (!previewAudio || !castSpeaker?.clip) return;
+      if (!previewAudio.paused && playingCastRefUrl === castSpeaker.clip) {
+        previewAudio.pause();
+        playingCastRefUrl = null;
+        renderInspector();
+        return;
+      }
+      playingCastRefUrl = castSpeaker.clip;
+      previewAudio.src = castSpeaker.clip;
+      previewAudio.onended = () => { playingCastRefUrl = null; renderInspector(); };
+      previewAudio.onpause = () => { if (playingCastRefUrl === castSpeaker.clip) { playingCastRefUrl = null; renderInspector(); } };
+      previewAudio.play().catch(() => { playingCastRefUrl = null; renderInspector(); });
+      renderInspector();
+    };
+    const audioChain = h("div", {class: "audio-chain", "aria-label": "Linked audio chain"},
+      h("button", {type: "button", class: "chain-link", title: "Open this line in Script", onclick: () => jumpToScript("line", state.picked)},
+        scriptNum ? `1 Script L${scriptNum}` : "1 Script"),
+      h("span", {class: "chain-sep", "aria-hidden": "true"}, "→"),
+      h("button", {type: "button", class: "chain-link", title: `Open ${line.speaker} in Cast & sounds`, onclick: () => openCastSpeaker(line.speaker)},
+        h("i", {style: {background: toneColor(speakerTone(line.speaker))}}), `2 ${line.speaker}`),
+      h("span", {class: "chain-sep", "aria-hidden": "true"}, "→"),
+      h("span", {class: "chain-link is-current"}, take ? `3 Take · ${STATUS_LABELS[take.status] || take.status}` : "3 Speech"),
+      h("span", {class: "chain-sep", "aria-hidden": "true"}, "→"),
+      h("button", {type: "button", class: "chain-link", title: "Jump to this line on Timeline", onclick: () => focusTimelineClip(`.clip[data-line="${state.picked}"]`)}, "5 Timeline"),
+      coveringShot ? h("button", {type: "button", class: "chain-link", title: `Open Shot #${coveringShot.index + 1} in Visual shots`, onclick: () => openShot(coveringShot.index)}, `4 Shot #${coveringShot.index + 1}`) : null);
+    const castRefBox = castSpeaker ? h("div", {class: "inspector-cast-ref"},
+      h("div", {class: "inspector-cast-ref-info"},
+        h("span", {class: "label"}, "Cast reference voice"),
+        h("span", {class: `slot-chip ${castSpeaker.ready ? "ready" : "missing"}`}, castSpeaker.ready ? "Voice ready" : "No voice")),
+      h("div", {class: "inspector-cast-ref-actions"},
+        castSpeaker.clip && previewAudio ? h("button", {
+          type: "button", class: `btn btn-small${isRefPlaying ? " btn-primary" : ""}`,
+          onclick: toggleCastRef,
+        }, isRefPlaying ? "Pause Cast ref" : "Audition Cast voice") : null,
+        h("button", {type: "button", class: "btn btn-small", onclick: () => openCastSpeaker(line.speaker)}, "Edit in Cast"))) : null;
+    const activeSoundsBox = activeSounds.length ? h("div", {class: "inspector-sounds"},
+      h("span", {class: "label"}, "Sounds under this line"),
+      h("div", {class: "inspector-sound-chips"}, activeSounds.map((s) => h("button", {
+        type: "button",
+        class: `sound-wire-chip ${s.loop ? "is-bed" : "is-cue"}`,
+        title: `Open ${s.name} in Cast & sounds`,
+        onclick: () => openCastSound(s.name),
+      }, s.name, h("span", {class: "muted"}, s.loop ? "loop" : "cue"))))) : null;
     box.replaceChildren(...[
       h("div", {class: "inspector-head"},
         h("span", {}, `Line ${state.picked + 1}`), h("span", {"aria-hidden": "true"}, "·"),
@@ -847,6 +1154,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
                      disabled: state.picked === 0}, svg(ICONS.prev)),
         h("button", {type: "button", class: "btn btn-icon", "aria-label": "Next line", onclick: step(1),
                      disabled: state.picked >= result.lines.length - 1}, svg(ICONS.next))),
+      audioChain,
       h("p", {class: "inspector-text"}, line.text),
       take ? h("div", {class: "take"},
         playTake,
@@ -854,6 +1162,8 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         h("span", {class: "muted small num"}, take.seconds ? `${take.seconds} s` : ""),
         h("span", {class: `status status-${take.status}`}, STATUS_LABELS[take.status]))
         : h("p", {class: "muted small"}, "This line has no saved take."),
+      castRefBox,
+      activeSoundsBox,
       take && take.text !== line.text ? h("p", {class: "muted small"}, `Spoken in one take with: “${take.text}”`) : null,
       take && (take.breeze_instructions || take.breeze_text) ? h("details", {class: "more breeze-take-meta"},
         h("summary", {}, "Breeze-TTS-2 translation"),
@@ -1013,5 +1323,5 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
   }
 
   // -- Illustrated video -----------------------------------------------------
-  return {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, showDetail, setStageView, resetStageViews, focusTimelineClip, wordNodes, renderFilters, renderLines, renderInspector, renderSettings};
+  return {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, resetStageViews, focusTimelineClip, highlightTimeline, setTimelineSelection, renderTimelineSelectionBar, wordNodes, renderFilters, renderLines, renderInspector, renderSettings};
 }

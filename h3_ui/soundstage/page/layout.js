@@ -86,6 +86,8 @@ export function createLayout({$, clock}) {
     const filter = $("cast-view-filter");
     const voices = $("cast-voices-card");
     const sounds = $("cast-sounds-card");
+    const audioCol = $("cast-audio-col");
+    const castMain = $("cast-main");
     if (!filter || !voices || !sounds) return;
     const next = view === "voices" || view === "sounds" ? view : "split";
     writePref(CAST_VIEW_KEY, next);
@@ -94,6 +96,8 @@ export function createLayout({$, clock}) {
     }
     voices.hidden = next === "sounds";
     sounds.hidden = next === "voices";
+    if (audioCol) audioCol.hidden = next === "voices";
+    if (castMain) castMain.dataset.castView = next;
   }
 
   function bindCastViewFilter() {

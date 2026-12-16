@@ -21,6 +21,7 @@
 <link rel="modulepreload" href="dialogue_stage.js">
 <link rel="modulepreload" href="host_loader.js">
 <link rel="modulepreload" href="effects.js">
+<link rel="modulepreload" href="generation_center.js">
 <script>
 window.__soundstageBoot = fetch("api/boot", {cache: "no-store"}).then(function(r) {
   return r.ok ? r.json() : null;
@@ -60,12 +61,12 @@ try {
         </div>
       </details>
       <span id="project-state" class="chip" role="status"></span>
-      <span id="engine-chip" class="chip chip-quiet" title="Active speech engine (change in Mix &rarr; How it sounds)" hidden></span>
+      <span id="engine-chip" class="chip chip-quiet" title="Active speech engine (change in Speech tracks &rarr; How it sounds)" hidden></span>
       <span id="save-state" class="muted small" role="status"></span>
       <div class="mini-player" id="mini-player" hidden>
         <button type="button" class="btn btn-small btn-icon" id="mini-play" aria-label="Play or pause mix">▶</button>
         <span class="num small" id="mini-clock">0:00</span>
-        <button type="button" class="btn btn-small" id="mini-open" title="Jump to Mix &amp; review">Mix</button>
+        <button type="button" class="btn btn-small" id="mini-open" title="Jump to Timeline">Timeline</button>
       </div>
       <span class="spacer"></span>
       <span id="gpu" class="gpu"></span>
@@ -75,6 +76,11 @@ try {
         <button type="button" class="btn btn-small" id="auto-interrupt">Interrupt</button>
       </div>
       <button type="button" class="chip batch-chip" id="batch-state" hidden></button>
+      <button type="button" class="btn btn-small gen-center-btn" id="gen-center-open" title="Unified Generation Center — project overview &amp; resource generator">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"></path></svg>
+        <span id="gen-center-label">Generation Center</span>
+        <span class="gen-badge" id="gen-center-badge" hidden></span>
+      </button>
       <button type="button" class="btn btn-small" id="batch-open" title="Produce several prepared projects one after another">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"></path></svg>
         Batch
@@ -110,12 +116,17 @@ try {
       <span class="step-arrow" aria-hidden="true"></span>
       <button type="button" class="step" id="step-mix" data-screen="mix">
         <span class="step-dot" aria-hidden="true">3</span>
-        <span class="step-text"><strong>Mix &amp; review</strong><span id="mix-summary"></span></span>
+        <span class="step-text"><strong>Speech tracks</strong><span id="mix-summary"></span></span>
       </button>
       <span class="step-arrow" aria-hidden="true"></span>
       <button type="button" class="step" id="step-illustrate" data-screen="illustrate">
         <span class="step-dot" aria-hidden="true">4</span>
-        <span class="step-text"><strong>Illustrate</strong><span id="illustrate-summary"></span></span>
+        <span class="step-text"><strong>Visual shots</strong><span id="illustrate-summary"></span></span>
+      </button>
+      <span class="step-arrow" aria-hidden="true"></span>
+      <button type="button" class="step" id="step-timeline" data-screen="timeline">
+        <span class="step-dot" aria-hidden="true">5</span>
+        <span class="step-text"><strong>Timeline</strong><span id="timeline-summary"></span></span>
       </button>
       <span class="spacer"></span>
       <span class="kbd-hints muted small num" id="kbd-hints" hidden>Space Play · ←/→ 5s · J/K Lines · C Captions</span>
@@ -183,7 +194,7 @@ try {
           <button type="button" class="syntax-chip" data-insert='<sound name="ambience" loop="true">Soft room tone</sound>' title="Insert sound tag"><code class="tok-sound">&lt;sound&gt;</code> sound</button>
           <span class="spacer"></span>
           <span id="code-hint">Or paste any text and let the writer script it.</span>
-          <span id="visual-hint" hidden>Click to find on the timeline; double-click a line or sound to open it on the mix timeline; use the pencil to edit in Code.</span>
+          <span id="visual-hint" hidden>Click to select; double-click a line or sound to jump to Timeline; click badges to open Speech tracks or Cast &amp; sounds.</span>
         </div>
       </section>
       <aside class="side writer-col" id="writer-col" aria-label="Script writer">
@@ -261,56 +272,70 @@ try {
       </div>
     </section>
     <div class="columns cast-columns">
-      <div class="cast-main">
+      <div class="cast-main" id="cast-main">
         <section class="card" id="cast-voices-card" aria-labelledby="voices-title">
           <div class="card-head">
             <h2 id="voices-title">Voices <span class="muted" id="voices-count"></span></h2>
+            <span class="spacer"></span>
+            <span class="muted small">Double-click a voice to jump to Timeline</span>
           </div>
           <div class="cast-grid" id="cast-grid"></div>
         </section>
-        <section class="card" id="cast-sounds-card" aria-labelledby="sounds-title">
-          <div class="card-head">
-            <h2 id="sounds-title">Sounds &amp; music <span class="muted" id="sounds-count"></span></h2>
-            <span class="spacer"></span>
-            <span class="muted small" id="sounds-note"></span>
-          </div>
-          <div class="table-wrap"><table class="sound-table" id="sound-table"></table></div>
-          <div class="card-foot"><button type="button" class="btn btn-small" id="add-sound">Add sound</button></div>
-        </section>
-        <section class="card music-card" id="cast-music-card" aria-labelledby="music-card-title">
-          <div class="card-head music-card-head">
-            <h2 id="music-card-title">Background music</h2>
-            <span class="spacer"></span>
-            <label class="check music-enable-check"><input type="checkbox" id="music-enabled"> Enable score</label>
-          </div>
-          <div class="sound-settings music-settings">
-            <div class="music-controls" id="music-controls" hidden>
-              <label class="range-row" for="music-volume">
-                <span>Music volume</span>
-                <input type="range" id="music-volume" min="0" max="100" step="1" value="18">
-                <output class="num" id="music-volume-value" for="music-volume">18%</output>
-              </label>
-              <label class="check"><input type="checkbox" id="music-ducking" checked> Lower music under dialogue and sound effects</label>
-              <div class="music-audio-row" id="music-model-row">
-                <label class="field" style="flex:1 1 200px;margin:0">
-                  <span class="label">Generation model</span>
-                  <select id="music-model" aria-label="Background music generation model"></select>
-                </label>
-                <button type="button" class="btn btn-small" id="generate-background-music">Generate track</button>
-                <button type="button" class="btn btn-small" id="upload-background-music">Upload track</button>
-                <input type="file" id="music-upload-input" accept=".wav,.mp3,.m4a,.flac,.ogg,.aac,.opus,.webm" hidden>
-                <button type="button" class="btn btn-small" id="choose-background-music">From library…</button>
+        <div class="cast-audio-col" id="cast-audio-col">
+          <section class="card" id="cast-sounds-card" aria-labelledby="sounds-title">
+            <div class="card-head">
+              <h2 id="sounds-title">Sounds <span class="muted" id="sounds-count"></span></h2>
+              <div class="seg seg-compact" role="group" aria-label="Filter sounds" id="cast-sound-filter">
+                <button type="button" data-sound-filter="all" aria-pressed="true">All</button>
+                <button type="button" data-sound-filter="loop" aria-pressed="false">Loop</button>
+                <button type="button" data-sound-filter="shot" aria-pressed="false">One-shot</button>
+                <button type="button" data-sound-filter="missing" aria-pressed="false">Missing</button>
               </div>
-              <div class="music-audio-row" id="music-audio-row">
-                <audio id="music-preview" controls preload="none" hidden></audio>
-                <button type="button" class="btn btn-small" id="save-background-music" hidden>Save to library</button>
-                <button type="button" class="btn btn-small danger" id="remove-background-music" hidden>Remove track</button>
-              </div>
+              <span class="spacer"></span>
+              <span class="muted small" id="sounds-note"></span>
             </div>
-            <p class="muted small" id="background-music-status" aria-live="polite" hidden></p>
-            <button type="button" class="btn btn-small" id="remix-background-music" hidden>Remix</button>
-          </div>
-        </section>
+            <div class="table-wrap"><table class="sound-table" id="sound-table"></table></div>
+            <div class="card-foot">
+              <button type="button" class="btn btn-small" id="add-sound">Add sound</button>
+              <span class="spacer"></span>
+              <span class="muted small">Double-click a sound to jump to Timeline</span>
+            </div>
+          </section>
+          <section class="card music-card" id="cast-music-card" aria-labelledby="music-card-title">
+            <div class="card-head music-card-head" id="cast-music-head" title="Double-click to jump to Background music on Timeline">
+              <h2 id="music-card-title">Background music</h2>
+              <span class="spacer"></span>
+              <label class="check music-enable-check"><input type="checkbox" id="music-enabled"> Enable score</label>
+            </div>
+            <div class="sound-settings music-settings">
+              <div class="music-controls" id="music-controls" hidden>
+                <label class="range-row" for="music-volume">
+                  <span>Music volume</span>
+                  <input type="range" id="music-volume" min="0" max="100" step="1" value="18">
+                  <output class="num" id="music-volume-value" for="music-volume">18%</output>
+                </label>
+                <label class="check"><input type="checkbox" id="music-ducking" checked> Lower music under dialogue and sound effects</label>
+                <div class="music-audio-row" id="music-model-row">
+                  <label class="field" style="flex:1 1 200px;margin:0">
+                    <span class="label">Generation model</span>
+                    <select id="music-model" aria-label="Background music generation model"></select>
+                  </label>
+                  <button type="button" class="btn btn-small" id="generate-background-music">Generate track</button>
+                  <button type="button" class="btn btn-small" id="upload-background-music">Upload track</button>
+                  <input type="file" id="music-upload-input" accept=".wav,.mp3,.m4a,.flac,.ogg,.aac,.opus,.webm" hidden>
+                  <button type="button" class="btn btn-small" id="choose-background-music">From library…</button>
+                </div>
+                <div class="music-audio-row" id="music-audio-row">
+                  <audio id="music-preview" controls preload="none" hidden></audio>
+                  <button type="button" class="btn btn-small" id="save-background-music" hidden>Save to library</button>
+                  <button type="button" class="btn btn-small danger" id="remove-background-music" hidden>Remove track</button>
+                </div>
+              </div>
+              <p class="muted small" id="background-music-status" aria-live="polite" hidden></p>
+              <button type="button" class="btn btn-small" id="remix-background-music" hidden>Remix</button>
+            </div>
+          </section>
+        </div>
       </div>
       <aside class="side cast-side">
         <section class="card slot-editor" id="slot-editor" aria-live="polite"></section>
@@ -362,7 +387,7 @@ try {
     </div>
   </main>
 
-  <!-- Illustrate: the shot plan, or its characters and places, drawn into stills that play in the shared player -->
+  <!-- Visual shots: the shot plan, or its characters and places, drawn into stills that play in the shared player -->
   <main class="main" id="screen-illustrate" hidden>
     <div class="columns illustrate-columns">
       <section class="card illustrate-main" id="illustrate-main" aria-label="Shot plan"></section>
@@ -370,6 +395,11 @@ try {
         <section class="card shot-inspector" id="shot-inspector" aria-live="polite"></section>
       </aside>
     </div>
+  </main>
+
+  <!-- Timeline: dedicated full-viewport master timeline and stage -->
+  <main class="main" id="screen-timeline" hidden>
+    <section class="card timeline-selection-bar" id="timeline-selection-bar" aria-label="Timeline selection and quick jumps" hidden></section>
   </main>
 
   <footer class="actionbar">
@@ -387,7 +417,8 @@ try {
       <button type="button" class="btn" id="to-script" hidden>Back to script</button>
       <button type="button" class="btn" id="cast-interrupt" hidden>Interrupt</button>
       <button type="button" class="btn btn-primary" id="make-missing" hidden>Make the missing</button>
-      <button type="button" class="btn" id="to-mix" hidden>Mix &amp; review</button>
+      <button type="button" class="btn" id="to-mix" hidden>Speech tracks</button>
+      <button type="button" class="btn" id="to-timeline" hidden>Open Timeline</button>
       <button type="button" class="btn" id="video-interrupt" hidden>Interrupt</button>
       <button type="button" class="btn" id="auto-generate-videos" hidden>Auto-generate videos</button>
       <button type="button" class="btn" id="plan-shots" hidden>Plan shots</button>
@@ -425,6 +456,16 @@ try {
     <button type="button" class="btn btn-icon" id="batch-close" aria-label="Close">×</button>
   </div>
   <div class="batch-body" id="batch-body"></div>
+</dialog>
+<dialog id="gen-center-dialog" class="dialog gen-center-dialog" aria-labelledby="gen-center-title">
+  <div class="library-head">
+    <div class="style-head-text">
+      <h2 id="gen-center-title">Generation Center</h2>
+      <span class="muted small" id="gen-center-subtitle"></span>
+    </div>
+    <button type="button" class="btn btn-icon" id="gen-center-close" aria-label="Close">×</button>
+  </div>
+  <div class="gen-center-body" id="gen-center-body"></div>
 </dialog>
 <dialog id="style-dialog" class="dialog style-dialog" aria-labelledby="style-title"></dialog>
 <dialog id="effects-dialog" class="dialog style-dialog effects-picker" aria-labelledby="effects-title"></dialog>

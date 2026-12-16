@@ -9,6 +9,7 @@ import {createMix, lineTakes} from "./mix.js";
 import {createVideo} from "./video.js";
 import {createLibrary} from "./library.js";
 import {createBatch} from "./batch.js";
+import {createGenerationCenter} from "./generation_center.js";
 import {createLayout, readPref, writePref} from "./layout.js";
 import {createProjects} from "./project.js";
 import {createApi, createPoller, interruptedRun, StaleResponse} from "./transport.js";
@@ -32,11 +33,11 @@ export function startWorkspace() {
 
   const state = {boot: null, project: null, picked: 0, filter: "all", run: null, busy: false,
                  screen: "script", saving: null, writing: false, writerResult: null,
-                 estimate: null, estimateTimer: null, castRun: null, castPick: null, castSource: null,
+                 estimate: null, estimateTimer: null, castRun: null, castPick: null, castSource: null, castSoundFilter: "all",
                  videoRun: null, shotPick: 0, illustrateView: "shots", shotFilter: "all", planReply: ""};
-  const SCREENS = ["script", "cast", "mix", "illustrate"];
+  const SCREENS = ["script", "cast", "mix", "illustrate", "timeline"];
   // The steps that show the mix player; it moves to whichever of them is open.
-  const PLAYER_SCREENS = ["mix", "illustrate"];
+  const PLAYER_SCREENS = ["mix", "illustrate", "timeline"];
 
   // -- Helpers ---------------------------------------------------------------
   const NO_GPU = "This needs the GPU: open the project in Studio to run it.";
@@ -195,7 +196,17 @@ export function startWorkspace() {
     $("illustrate-summary").textContent = pictures.text;
     if (pictures.state) $("step-illustrate").dataset.state = pictures.state;
     else delete $("step-illustrate").dataset.state;
+    const timelineSummary = $("timeline-summary");
+    if (timelineSummary) {
+      const planCount = project.video?.plan?.rows?.length || 0;
+      timelineSummary.textContent = result
+        ? `${clock(result.duration)}${planCount ? ` · ${planCount} shots` : ""}`
+        : "Not spoken yet";
+      if (result) $("step-timeline").dataset.state = "done";
+      else delete $("step-timeline").dataset.state;
+    }
     layout.renderScriptOverview(state.project, state.estimate);
+    generationCenter.render();
   }
 
   // -- Subtitles on the video: shown or hidden (C), and their size ------------
@@ -640,24 +651,31 @@ export function startWorkspace() {
   function renderActions() {
     const onScript = state.screen === "script";
     const onCast = state.screen === "cast";
+    const onTimeline = state.screen === "timeline";
+    const onMixOrTimeline = state.screen === "mix" || onTimeline;
     $("estimate").hidden = !onScript;
     $("action-text").hidden = onScript;
-    for (const id of ["speak", "remix", "interrupt", "send-to-avatar"]) if (state.screen !== "mix") $(id).hidden = true;
+    for (const id of ["speak", "remix", "interrupt", "send-to-avatar"]) if (!onMixOrTimeline) $(id).hidden = true;
     for (const id of ["to-script", "cast-interrupt", "make-missing"]) $(id).hidden = !onCast;
     for (const id of ["plan-shots", "draw-shots", "video-interrupt", "drawn-chip", "auto-generate-videos"]) {
       const el = $(id);
       if (el) el.hidden = true;
     }
     $("to-mix").hidden = PLAYER_SCREENS.includes(state.screen);
-    if (state.screen === "illustrate") { renderIllustrateActions(NO_GPU); return; }
+    const toTimeline = $("to-timeline");
+    if (toTimeline) {
+      toTimeline.hidden = !state.project?.result || onTimeline || onScript || onCast;
+    }
+    if (state.screen === "illustrate") { renderIllustrateActions(NO_GPU); generationCenter.render(); return; }
     $("to-cast").hidden = !onScript;
     if (onScript) {
       $("to-mix").className = "btn";
-      $("to-mix").textContent = "Mix & review";
+      $("to-mix").textContent = "Speech tracks";
       renderEstimate();
+      generationCenter.render();
       return;
     }
-    if (onCast) { renderBackgroundMusic(); renderCastActions(); return; }
+    if (onCast) { renderBackgroundMusic(); renderCastActions(); generationCenter.render(); return; }
     $("speak").hidden = false;
     const project = state.project;
     const result = project.result;
@@ -723,6 +741,7 @@ export function startWorkspace() {
     $("video-interrupt").hidden = !savingVideo;
     const regenerate = $("regenerate");
     if (regenerate) regenerate.disabled = running || !state.boot.gpu || !lineTakes(result)[state.picked];
+    generationCenter.render();
   }
 
   function renderAll() {
@@ -730,6 +749,8 @@ export function startWorkspace() {
     $("screen-mix").hidden = state.screen !== "mix";
     $("screen-cast").hidden = state.screen !== "cast";
     $("screen-illustrate").hidden = state.screen !== "illustrate";
+    const screenTimeline = $("screen-timeline");
+    if (screenTimeline) screenTimeline.hidden = state.screen !== "timeline";
     $("layout").hidden = state.screen !== "script";
     const kbdHints = $("kbd-hints");
     if (kbdHints) kbdHints.hidden = !(PLAYER_SCREENS.includes(state.screen) && state.project?.result);
@@ -753,6 +774,7 @@ export function startWorkspace() {
     renderVideo();
     renderAuto();
     renderActions();
+    generationCenter.render();
     sync();
   }
 
@@ -1059,10 +1081,11 @@ export function startWorkspace() {
     if (switched) {
       state.castPick = null;
       state.castSource = null;
+      state.castSoundFilter = "all";
       state.writerResult = null;
       state.writing = false;
       state.estimate = null;
-      if (!location.hash) state.screen = project.result ? "mix" : "script";
+      if (!location.hash) state.screen = project.result ? "timeline" : "script";
     }
     writePref(LAST_PROJECT, name);
     state.videoRun = project.video_run;
@@ -1154,6 +1177,7 @@ export function startWorkspace() {
     tick();
     const timer = setInterval(tick, 1000);
     renderWriter();
+    generationCenter.render();
     button.textContent = "Rewriting… 0 s";
     try {
       const data = await api(named("/project/rewrite"), {method: "POST", body: {writer: writerService()}});
@@ -1164,7 +1188,7 @@ export function startWorkspace() {
       renderWriterResult();
     } finally {
       clearInterval(timer);
-      if (writingScope === scope()) { state.writing = false; renderWriter(); }
+      if (writingScope === scope()) { state.writing = false; renderWriter(); generationCenter.render(); }
     }
   }
 
@@ -1559,7 +1583,7 @@ export function startWorkspace() {
       } else if (run.auto) {
         if (run.error) toast(`Auto stopped: ${run.error}`);
         else if (before?.active) toast(run.message ? `Auto finished. ${run.message}` : "Auto finished.");
-        if (!run.error && before?.active) show("mix");
+        if (!run.error && before?.active) show("timeline");
       } else if (run.task === "words") {
         if (run.error) toast(`Word timing stopped: ${run.error}`);
         else if (before?.active) toast(run.status || "Word timing ready.");
@@ -1641,7 +1665,20 @@ export function startWorkspace() {
     $("project-duplicate")?.addEventListener("click", duplicateProject);
     $("project-delete")?.addEventListener("click", deleteProject);
     $("mini-play")?.addEventListener("click", playback.toggle);
-    $("mini-open")?.addEventListener("click", () => show("mix"));
+    $("mini-open")?.addEventListener("click", () => show("timeline"));
+    $("to-timeline")?.addEventListener("click", () => show("timeline"));
+    $("cast-sound-filter")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-sound-filter]");
+      if (!btn) return;
+      state.castSoundFilter = btn.dataset.soundFilter || "all";
+      renderCastLists();
+    });
+    $("cast-music-head")?.addEventListener("dblclick", (event) => {
+      if (event.target.closest("label, input")) return;
+      event.preventDefault();
+      window.getSelection?.()?.removeAllRanges();
+      focusTimelineMusic();
+    });
     $("new-cancel").addEventListener("click", () => $("new-dialog").close());
     $("new-form").addEventListener("submit", (event) => {
       event.preventDefault();
@@ -1667,6 +1704,7 @@ export function startWorkspace() {
     $("open-library").addEventListener("click", () => openLibrary());
     $("library-close").addEventListener("click", () => $("library-dialog").close());
     batch.bind();
+    generationCenter.bind();
     $("add-sound").addEventListener("click", () => resizeSlots("sound", true));
     $("speaker-group").addEventListener("change", (event) => saveCastSettings({speaker_group: event.target.value}));
     $("clip-input").addEventListener("change", (event) => uploadClip(event.target.files[0]));
@@ -1770,7 +1808,7 @@ export function startWorkspace() {
       const typing = Boolean(event.target.closest("input, select, textarea, [contenteditable]"));
       if (!typing && (event.ctrlKey || event.metaKey) && event.key === "Enter" && state.boot?.gpu && state.project && !isRunning()) {
         event.preventDefault();
-        if (state.screen === "mix") speak("generate");
+        if (state.screen === "mix" || state.screen === "timeline") speak("generate");
         else if (state.screen === "script" || state.screen === "cast") { show("mix"); speak("generate"); }
         return;
       }
@@ -1847,6 +1885,7 @@ export function startWorkspace() {
     renderSaveState,
     painted: () => scriptView.painted(),
     showCast: () => show("cast"),
+    openCastSpeaker,
     syncCastFromScript,
   });
   const scriptView = createScriptView({
@@ -1856,6 +1895,8 @@ export function startWorkspace() {
     toast,
     onEstimate: () => layout.renderScriptOverview(state.project, state.estimate),
     onJumpToTimeline: (info) => jump.jumpToTimeline(info),
+    onOpenLine: (index) => openLine(index),
+    onOpenCastSound: (name) => openCastSound(name),
   });
   const {renderEstimate} = scriptView;
   const dialogueStage = createDialogueStage({
@@ -1936,6 +1977,12 @@ export function startWorkspace() {
     openAvatarCreator: avatarPicker?.openCreator,
     avatarMeta: avatarPicker?.findAvatar,
     avatarThumb: avatarPicker?.thumbUrl,
+    openLine: (index) => openLine(index),
+    jumpToScriptLine: (lineNum) => jumpToScriptLine(lineNum),
+    focusTimelineSpeaker: (name) => focusTimelineSpeaker(name),
+    focusTimelineSound: (name, startTime) => focusTimelineSound(name, startTime),
+    lineTakes,
+    clock,
   });
   async function clearHistoryTakes() {
     if (!state.project || isRunning()) return;
@@ -1953,11 +2000,130 @@ export function startWorkspace() {
     }
   }
 
+  function jumpToScriptLine(lineNum) {
+    if (!lineNum) return;
+    show("script");
+    scriptView.locateVisual(lineNum);
+  }
+
+  function openCastSpeaker(name) {
+    const key = String(name || "").trim().toLowerCase();
+    const speakers = state.project?.speakers || [];
+    const found = speakers.find((s) =>
+      [s.name, s.save_name, s.saved_name].some((cand) => String(cand || "").trim().toLowerCase() === key));
+    show("cast");
+    layout.ensureCastSection("voice");
+    if (!found) {
+      toast(`"${name}" isn't in Cast & sounds yet.`);
+      return;
+    }
+    pickSlot("voice", found.slot);
+    const card = $("cast-grid")?.querySelector?.(`.cast-card[data-speaker-slot="${found.slot}"]`);
+    card?.scrollIntoView?.({block: "nearest", behavior: "smooth"});
+  }
+
+  function openCastSound(name) {
+    const key = String(name || "").trim().toLowerCase();
+    const sounds = state.project?.sounds || [];
+    const found = sounds.find((s) =>
+      [s.name, s.save_name, s.preset].some((cand) => String(cand || "").trim().toLowerCase() === key));
+    show("cast");
+    layout.ensureCastSection("sound");
+    if (!found) {
+      toast(`Sound "${name}" isn't in Cast & sounds yet.`);
+      return;
+    }
+    if (state.castSoundFilter !== "all") {
+      state.castSoundFilter = "all";
+    }
+    pickSlot("sound", found.slot);
+    const row = $("sound-table")?.querySelector?.(`tr[data-sound-slot="${found.slot}"]`);
+    row?.scrollIntoView?.({block: "nearest", behavior: "smooth"});
+  }
+
+  function openCastMusic() {
+    show("cast");
+    layout.ensureCastSection("sound");
+    const card = $("cast-music-card");
+    if (card) {
+      card.scrollIntoView?.({block: "nearest", behavior: "smooth"});
+      card.classList.remove("flash-highlight");
+      void card.offsetWidth;
+      card.classList.add("flash-highlight");
+      setTimeout(() => card.classList.remove("flash-highlight"), 1400);
+    }
+  }
+
+  function focusTimelineSpeaker(name) {
+    const result = state.project?.result;
+    if (!result) {
+      toast("Speak the project first to view it on the timeline.");
+      return;
+    }
+    const key = String(name || "").trim().toLowerCase();
+    const firstIdx = result.lines.findIndex((l) => String(l.speaker || "").trim().toLowerCase() === key);
+    if (firstIdx < 0) {
+      toast(`"${name}" has no spoken lines in the current mix.`);
+      return;
+    }
+    show("timeline");
+    seek(result.lines[firstIdx].start);
+    setTimelineSelection({kind: "speaker", name: result.lines[firstIdx].speaker});
+    highlightTimeline({speaker: result.lines[firstIdx].speaker});
+  }
+
+  function focusTimelineSound(name, startTime = null) {
+    const result = state.project?.result;
+    if (!result) {
+      toast("Speak the project first to view it on the timeline.");
+      return;
+    }
+    const key = String(name || "").trim().toLowerCase();
+    const idx = (result.sounds || []).findIndex((s) => String(s.name || "").trim().toLowerCase() === key);
+    if (idx < 0) {
+      toast(`Sound "${name}" isn't in the current mix yet.`);
+      return;
+    }
+    const targetSound = result.sounds[idx];
+    show("timeline");
+    seek(startTime != null ? startTime : targetSound.start);
+    setTimelineSelection({kind: "sound", index: idx, name: targetSound.name});
+    highlightTimeline({soundName: targetSound.name});
+  }
+
+  function focusTimelineMusic() {
+    const result = state.project?.result;
+    if (!result) {
+      toast("Speak the project first to view it on the timeline.");
+      return;
+    }
+    if (!result.music) {
+      toast("Background music isn't mixed into the current timeline yet.");
+      return;
+    }
+    show("timeline");
+    seek(0);
+    setTimelineSelection({kind: "music"});
+    highlightTimeline({music: true});
+  }
+
+  function focusTimelineShot(index) {
+    const result = state.project?.result;
+    if (!result) {
+      toast("Speak the project first to view it on the timeline.");
+      return;
+    }
+    const row = state.project?.video?.plan?.rows?.[index];
+    show("timeline");
+    if (row) seek(row.start);
+    setTimelineSelection({kind: "shot", index});
+    focusTimelineClip(`.shot-clip[data-shot="${index}"]`);
+  }
+
   function openLine(index) {
     const result = state.project?.result;
     if (!result || !result.lines[index]) return;
     if (state.screen !== "mix") show("mix");
-    showDetail("mix");
     if (state.filter !== "all") {
       const take = lineTakes(result)[index];
       if (take?.status !== state.filter) {
@@ -1979,7 +2145,6 @@ export function startWorkspace() {
     const sound = state.project?.result?.sounds?.[index];
     if (!sound) return;
     if (state.screen !== "mix") show("mix");
-    showDetail("mix");
     layout.selectMixTab("mix-tab-line");
     renderInspector();
     seek(sound.start);
@@ -1993,7 +2158,6 @@ export function startWorkspace() {
     if (state.shotFilter === "needs" && planRows[index].status === "drawn") {
       state.shotFilter = "all";
     }
-    showDetail("illustrate");
     renderIllustrate();
     pickShot(index);
     const list = $("shot-list");
@@ -2004,7 +2168,7 @@ export function startWorkspace() {
     }
   }
 
-  const {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, showDetail, resetStageViews, focusTimelineClip, wordNodes, renderFilters, renderLines, renderInspector, renderSettings} = createMix({
+  const {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, resetStageViews, focusTimelineClip, highlightTimeline, setTimelineSelection, renderTimelineSelectionBar, wordNodes, renderFilters, renderLines, renderInspector, renderSettings} = createMix({
     retryHost: dialogueStage.retry,
     state,
     $: (...args) => $(...args),
@@ -2041,11 +2205,19 @@ export function startWorkspace() {
     jumpToScript: (kind, index) => jump.jumpToScript(kind, index),
     openLine,
     openSound,
+    openShot,
+    openCastSpeaker,
+    openCastSound,
+    openCastMusic,
+    show: (...args) => show(...args),
+    previewAudio,
+    findScriptLine: (kind, index) => jump.findScriptLine(kind, index),
     selectMixTab: (tabId) => layout.selectMixTab(tabId),
     stageInteraction: () => stageInteraction,
   });
   const {videoRunning, visualSource, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,
-         renderIllustrateActions, illustrateSummary, shotLanes, pickShot, stageInteraction} = createVideo({
+         renderIllustrateActions, illustrateSummary, shotLanes, pickShot, stageInteraction,
+         openDrawing, openEffectsPass, generateVideos} = createVideo({
     state,
     $: (...args) => $(...args),
     h,
@@ -2081,10 +2253,44 @@ export function startWorkspace() {
     setPlayer: (player) => { mix = player; },
     toast,
     openShot,
-    focusTimelineShot: (index) => focusTimelineClip(`.shot-clip[data-shot="${index}"]`),
+    openLine,
+    openCastSpeaker,
+    jumpToScript: (kind, index) => jump.jumpToScript(kind, index),
+    focusTimelineShot,
+    onPickShot: (index) => setTimelineSelection({kind: "shot", index}),
   });
   const jump = createJump({
     state, $: (...args) => $(...args), show, pick, seek, toast, showTimeline, visualSource, scriptView,
+  });
+  const generationCenter = createGenerationCenter({
+    state,
+    $: (...args) => $(...args),
+    h,
+    clock,
+    isRunning,
+    castRunning,
+    videoRunning,
+    rewrite,
+    make,
+    generateBackgroundMusic,
+    speak,
+    repairWords,
+    planShots,
+    drawImages,
+    generateDepth,
+    generateNormal,
+    generateVideos,
+    saveVideoToMedia,
+    openDrawing,
+    openEffectsPass,
+    startAuto,
+    openBatch: () => $("batch-open")?.click(),
+    interruptRun,
+    interruptCast,
+    interruptVideo,
+    show,
+    openCastMusic,
+    NO_GPU,
   });
   const {openLibrary, refreshLibrary, libraryCall, renderLibrary, speakerLibrary, soundLibrary, tryVoices, libraryState, pollTakes, notifyMusicLibrary} = createLibrary({
     state,

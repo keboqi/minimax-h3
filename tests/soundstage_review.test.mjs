@@ -285,19 +285,20 @@ test("renderPlayer places Fullscreen below video and renders Exact timeline clip
     const compactLanes = walk(compact).find((n) => n.id === "compact-lanes");
     assert.equal(walk(compactLanes).filter((n) => n.class === "clip").length, 2);
     assert.ok(walk(compactLanes).find((n) => n.id === "compact-playhead"));
-    // No Audio/Video toggle: video appears automatically when visualSource() is present.
+    // No Audio/Video toggle and no Timeline/Lines switch: Timeline is a dedicated 5th tab.
     assert.equal(walk(head).find((n) => n.tag === "button" && n.children.join("") === "Video"), undefined);
     assert.equal(walk(head).find((n) => n.tag === "button" && n.children.join("") === "Audio"), undefined);
-    const viewSwitch = walk(head).find((n) => n.id === "player-view-switch");
-    assert.ok(viewSwitch);
-    assert.deepEqual(walk(viewSwitch).filter((n) => n.tag === "button").map((n) => n.children.join("")), ["Timeline", "Lines"]);
+    assert.equal(walk(head).find((n) => n.id === "player-view-switch"), undefined);
+    const openTimeline = walk(head).find((n) => n.id === "player-open-timeline");
+    assert.ok(openTimeline);
+    assert.equal(openTimeline.children.join(""), "Open Timeline");
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
   }
 });
 
-test("Mix timeline/lines split defaults to timeline, switches to compact lines, and wires double-click quick jump", () => {
+test("5-tab Timeline & Speech tracks: compact on mix, full on timeline, and bidirectional double-click jump-thru", () => {
   const prevDoc = globalThis.document;
   const prevWin = globalThis.window;
   const prevRaf = globalThis.requestAnimationFrame;
@@ -329,12 +330,13 @@ test("Mix timeline/lines split defaults to timeline, switches to compact lines, 
       replaceChildren(...nodes) { this.children = nodes; },
       querySelectorAll(sel) {
         const all = walk(this);
-        if (sel === "button[data-stage-view]") return all.filter((n) => n.tag === "button" && n.dataset?.stageView);
+        if (sel === "[data-track-group]") return all.filter((n) => n.dataset?.trackGroup);
         return [];
       },
       querySelector(sel) {
         const m = sel.match(/^\.clip\[data-line="(\d+)"\]$/);
         if (m) return walk(this).find((n) => String(n.class || "").includes("clip") && n.dataset?.line === m[1]) || null;
+        if (sel === ".timeline") return walk(this).find((n) => n.class === "timeline") || null;
         return null;
       },
       focus() { this.focused = true; },
@@ -352,6 +354,7 @@ test("Mix timeline/lines split defaults to timeline, switches to compact lines, 
     parentElement: {hidden: false},
     classList: makeClassList(),
     addEventListener() {},
+    querySelector(sel) { return walk(this).find((n) => sel === ".timeline" && n.class === "timeline") || null; },
     replaceChildren(...nodes) { this.children = nodes; },
   };
   const mixVideo = {hidden: false};
@@ -369,10 +372,14 @@ test("Mix timeline/lines split defaults to timeline, switches to compact lines, 
       if (id === "lanes") return walk(box).find((n) => n.id === "lanes") || null;
       return null;
     };
-    const opened = [];
+    const openedLines = [];
+    const openedSpeakers = [];
+    const openedSounds = [];
+    let openedMusic = 0;
+    const shown = [];
     const picked = [];
     const state = {
-      screen: "mix",
+      screen: "timeline",
       filter: "all",
       picked: 0,
       boot: {video: {subtitle_sizes: [80, 120, 10]}},
@@ -386,7 +393,8 @@ test("Mix timeline/lines split defaults to timeline, switches to compact lines, 
             {speaker: "Elena", text: "Line one.", start: 0, end: 4},
             {speaker: "Elena", text: "Line two.", start: 5, end: 9},
           ],
-          sounds: [],
+          sounds: [{name: "rain", loop: true, start: 0, end: 10}],
+          music: {start: 0, end: 10},
           takes: [],
         },
       },
@@ -399,35 +407,54 @@ test("Mix timeline/lines split defaults to timeline, switches to compact lines, 
       seek: () => {}, speakerTone: () => "0", svg: () => null, sync: () => {},
       toneColor: () => "#4ecdc4", videoFileButton: () => h("button", {}, "Save"),
       visualSource: () => null, shotLanes: () => [], getPlayer: () => ({paused: true}), toast: () => {},
-      openLine: (index) => opened.push(index),
+      show: (screen) => { state.screen = screen; shown.push(screen); mix.renderPlayer(); },
+      openLine: (index) => openedLines.push(index),
+      openCastSpeaker: (name) => openedSpeakers.push(name),
+      openCastSound: (name) => openedSounds.push(name),
+      openCastMusic: () => { openedMusic += 1; },
     });
     mix.renderPlayer();
     mix.renderLines();
-    // Default is Timeline view: player is expanded, mix columns are hidden.
+    // On Timeline tab: player is full-scale (not compact, has is-timeline-screen).
     assert.equal(box.classList.has("is-compact"), false);
-    assert.equal(screenMix.classList.has("is-timeline-view"), true);
-    assert.equal(mixCols.hidden, true);
-
-    // Double-click line clip in timeline triggers openLine.
-    const clip1 = walk($("lanes")).find((n) => n.dataset?.line === "1");
-    clip1.ondblclick({stopPropagation() {}, preventDefault() {}});
-    assert.deepEqual(opened, [1]);
-
-    // Switch to Lines view: player becomes compact, mix columns show.
-    const linesBtn = walk(box).find((n) => n.dataset?.stageView === "detail");
-    linesBtn.onclick();
-    assert.equal(box.classList.has("is-compact"), true);
-    assert.equal(screenMix.classList.has("is-timeline-view"), false);
+    assert.equal(box.classList.has("is-timeline-screen"), true);
     assert.equal(mixCols.hidden, false);
 
-    // Double-click a line row jumps back to Timeline view and focuses that clip.
+    // Double-click voice clip → openLine in Speech tracks.
+    const clip1 = walk($("lanes")).find((n) => n.dataset?.line === "1");
+    clip1.ondblclick({stopPropagation() {}, preventDefault() {}});
+    assert.deepEqual(openedLines, [1]);
+
+    // Double-click speaker lane header → openCastSpeaker in Cast & sounds.
+    const speakerLane = walk(box).find((n) => n.dataset?.speaker === "Elena" && String(n.class || "").includes("lane-name"));
+    speakerLane.ondblclick({stopPropagation() {}, preventDefault() {}});
+    assert.deepEqual(openedSpeakers, ["Elena"]);
+
+    // Double-click sound clip → openCastSound in Cast & sounds.
+    const soundClip = walk($("lanes")).find((n) => n.dataset?.sound === "0");
+    soundClip.ondblclick({stopPropagation() {}, preventDefault() {}});
+    assert.deepEqual(openedSounds, ["rain"]);
+
+    // Double-click background music clip → openCastMusic in Cast & sounds.
+    const musicClip = walk($("lanes")).find((n) => n.dataset?.music === "true");
+    musicClip.ondblclick({stopPropagation() {}, preventDefault() {}});
+    assert.equal(openedMusic, 1);
+
+    // Switch to Speech tracks (mix): player becomes compact, mix columns stay visible.
+    state.screen = "mix";
+    mix.renderPlayer();
+    assert.equal(box.classList.has("is-compact"), true);
+    assert.equal(box.classList.has("is-timeline-screen"), false);
+    assert.equal(mixCols.hidden, false);
+
+    // Double-click a line row jumps back to Timeline tab and focuses that clip.
     const row1 = walk(linesList).find((n) => n.class === "line" && n.dataset?.line === "1");
     row1.ondblclick({stopPropagation() {}, preventDefault() {}});
+    assert.equal(state.screen, "timeline");
     assert.equal(box.classList.has("is-compact"), false);
-    assert.equal(screenMix.classList.has("is-timeline-view"), true);
-    assert.equal(mixCols.hidden, true);
-    assert.equal(clip1.classList.has("picked"), true);
-    assert.equal(clip1.focused, true);
+    const clip1After = walk($("lanes")).find((n) => n.dataset?.line === "1");
+    assert.equal(clip1After.classList.has("picked"), true);
+    assert.equal(clip1After.focused, true);
     assert.deepEqual(picked.at(-1), [1, {seek: true}]);
   } finally {
     globalThis.document = prevDoc;

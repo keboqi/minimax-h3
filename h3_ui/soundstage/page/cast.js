@@ -1,5 +1,5 @@
 // Cast view and local controls for Soundstage.
-export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAvatarCreator = null, avatarMeta = null, avatarThumb = null}) {
+export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAvatarCreator = null, avatarMeta = null, avatarThumb = null, openLine = () => {}, jumpToScriptLine = () => {}, focusTimelineSpeaker = () => {}, focusTimelineSound = () => {}, lineTakes = () => [], clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`}) {
   let playingUrl = null;
   function toggleInlinePreview(event, url) {
     event.stopPropagation();
@@ -35,19 +35,64 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     return run.target === "prepare" && Boolean(slotNote(kind, slot)) && !/^(Voice generated|Sound generated|Skipped)/.test(slotNote(kind, slot));
   }
 
-  /** Each speaker's tone and script lines, by name, from the saved script. */
+  /** Each speaker's tone and script lines (with 1-based line numbers), by name, from the saved script. */
   function speakerLines() {
     const text = state.project.script.text;
     const tones = new Map(scriptSpeakers(text).map((speaker) => [speaker.name.toLowerCase(), speaker.tone]));
     const lines = new Map();
-    for (const line of text.split("\n")) {
+    const rawLines = text.split("\n");
+    for (let i = 0; i < rawLines.length; i++) {
+      const line = rawLines[i];
       const match = NAME.exec(line);
       if (!match) continue;
       const key = match[2].trim().toLowerCase();
       if (!lines.has(key)) lines.set(key, []);
-      lines.get(key).push(line.slice(match[0].length).replace(TOKEN, "").replace(/\s+/g, " ").trim());
+      lines.get(key).push({
+        lineNum: i + 1,
+        text: line.slice(match[0].length).replace(TOKEN, "").replace(/\s+/g, " ").trim(),
+      });
     }
     return {tones, lines};
+  }
+
+  /** Find occurrences of a sound tag in the saved script and in the spoken mix. */
+  function soundOccurrences(soundName) {
+    const target = String(soundName || "").trim().toLowerCase();
+    if (!target) return {scriptLines: [], mixClips: []};
+    const scriptLines = [];
+    const rawLines = (state.project?.script?.text || "").split("\n");
+    const tagRe = /<sound\b[^>]*\bname\s*=\s*["']([^"']+)["'][^>]*>/gi;
+    for (let i = 0; i < rawLines.length; i++) {
+      tagRe.lastIndex = 0;
+      let m;
+      while ((m = tagRe.exec(rawLines[i]))) {
+        if (m[1].trim().toLowerCase() === target) {
+          scriptLines.push({lineNum: i + 1, text: rawLines[i].trim()});
+          break;
+        }
+      }
+    }
+    const mixClips = (state.project?.result?.sounds || [])
+      .map((s, index) => ({...s, index}))
+      .filter((s) => String(s.name || "").trim().toLowerCase() === target);
+    return {scriptLines, mixClips};
+  }
+
+  /** Speech take stats per speaker from the spoken mix. */
+  function speakerMixStats(speakerName) {
+    const result = state.project?.result;
+    if (!result?.lines?.length) return null;
+    const key = String(speakerName || "").trim().toLowerCase();
+    const takes = lineTakes(result);
+    const matches = [];
+    let flagged = 0;
+    for (let i = 0; i < result.lines.length; i++) {
+      if (String(result.lines[i].speaker || "").trim().toLowerCase() !== key) continue;
+      const take = takes[i] || null;
+      if (take?.status === "flagged") flagged += 1;
+      matches.push({index: i, line: result.lines[i], take});
+    }
+    return {matches, flagged};
   }
 
   function missingItems() {
@@ -103,6 +148,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       const statusClass = working ? "" : speaker.needs_transcript ? "needs-transcript" : speaker.ready ? "ready" : "missing";
       const statusText = working ? "Working…" : speaker.needs_transcript ? "Needs transcript" : speaker.ready ? "Voice ready" : "No voice yet";
       const selected = pick?.kind === "voice" && pick.slot === speaker.slot;
+      const mixStats = speakerMixStats(speaker.name);
       const avId = speaker.avatar?.avatar_id || "";
       const avEnabled = speaker.avatar?.enabled !== false;
       const avatarBadge = avId
@@ -113,12 +159,21 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         class: `cast-card${working ? " working" : ""}${speaker.ready ? " has-voice" : ""}${speaker.needs_transcript ? " needs-transcript" : ""}`,
         style: {"--tone": toneColor(tone)},
         "data-selected": String(selected),
+        "data-speaker-slot": speaker.slot,
       },
       h("button", {
         type: "button", class: "cast-card-select",
         "aria-pressed": String(selected),
         "aria-label": `Select speaker ${speaker.name} (${statusText})`,
+        title: `${speaker.name} · double-click to view on Timeline`,
         onclick: () => pickSlot("voice", speaker.slot),
+        ondblclick: (ev) => {
+          ev.stopPropagation();
+          ev.preventDefault();
+          window.getSelection?.()?.removeAllRanges();
+          pickSlot("voice", speaker.slot);
+          focusTimelineSpeaker(speaker.name);
+        },
       }),
       h("span", {class: "cast-card-head"}, avatarBadge,
         h("strong", {}, speaker.name),
@@ -130,7 +185,10 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
           onclick: (ev) => toggleInlinePreview(ev, speaker.clip),
         }, ICONS ? svg(isPlaying ? ICONS.pause : ICONS.play, 12, true) : (isPlaying ? "❚❚" : "▶")) : null),
       h("span", {class: "cast-wave", "aria-hidden": "true"}),
-      h("span", {class: statusClass}, statusText),
+      h("span", {class: "cast-card-badges"},
+        h("span", {class: statusClass}, statusText),
+        mixStats?.flagged ? h("span", {class: "cast-mix-badge is-flagged"}, `${mixStats.flagged} flagged`)
+          : mixStats?.matches.length ? h("span", {class: "cast-mix-badge"}, `${mixStats.matches.length} in mix`) : null),
       h("span", {class: "note"}, working ? (slotNote("voice", speaker.slot) || "Waiting for the GPU…") : source));
     });
     const canAdd = project.speakers.length < state.boot.slots.voices;
@@ -138,23 +196,55 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       svg("M12 5v14M5 12h14"), "Add speaker") : null);
 
     const sounds = project.sounds;
+    const soundFilter = state.castSoundFilter || "all";
+    const filterEl = $("cast-sound-filter");
+    if (filterEl) {
+      for (const btn of filterEl.querySelectorAll("button[data-sound-filter]")) {
+        btn.setAttribute("aria-pressed", String(btn.dataset.soundFilter === soundFilter));
+      }
+    }
+    const filteredSounds = sounds.filter((sound) => {
+      if (soundFilter === "loop") return sound.loop === true;
+      if (soundFilter === "shot") return sound.loop === false;
+      if (soundFilter === "missing") return !sound.ready;
+      return true;
+    });
     $("sounds-count").textContent = sounds.length ? `${sounds.filter((sound) => sound.ready).length} of ${sounds.length} ready` : "";
     $("sounds-note").textContent = "Missing sounds are also made while speaking.";
     const table = $("sound-table");
     if (!sounds.length) {
       table.replaceChildren(h("tbody", {}, h("tr", {}, h("td", {class: "sounds-empty"},
         "No sounds yet. Sound tags in the script get a slot here, or add one."))));
+    } else if (!filteredSounds.length) {
+      table.replaceChildren(h("tbody", {}, h("tr", {}, h("td", {class: "sounds-empty"},
+        "No sounds match this filter. ",
+        h("button", {type: "button", class: "btn btn-small", onclick: () => { state.castSoundFilter = "all"; renderCastLists(); }}, "Show all")))));
     } else {
       table.replaceChildren(
         h("thead", {}, h("tr", {}, ["Sound", "Kind", "Length", "Clip"].map((label) => h("th", {scope: "col"}, label)))),
-        h("tbody", {}, sounds.map((sound) => {
+        h("tbody", {}, filteredSounds.map((sound) => {
           const selected = pick?.kind === "sound" && pick.slot === sound.slot;
           const working = slotWorking("sound", sound.slot);
           const isPlaying = Boolean(sound.clip && previewAudio && !previewAudio.paused && playingUrl === sound.clip);
           const kind = sound.loop === true ? ["kind-loop", "Loop"] : sound.loop === false ? ["kind-shot", "One-shot"] : ["kind-unused", "Not in script"];
+          const occ = soundOccurrences(sound.name);
+          const occCount = occ.mixClips.length || occ.scriptLines.length;
+          const onRowDblClick = (ev) => {
+            if (ev.target?.closest?.(".inline-play")) return;
+            ev.stopPropagation();
+            ev.preventDefault();
+            window.getSelection?.()?.removeAllRanges();
+            pickSlot("sound", sound.slot);
+            focusTimelineSound(sound.name);
+          };
           const cell = (...content) => h("td", {}, h("button", {type: "button", class: "row", tabindex: "-1",
                                                                 onclick: () => pickSlot("sound", sound.slot)}, ...content));
-          return h("tr", {"aria-selected": String(selected)},
+          return h("tr", {
+            "aria-selected": String(selected),
+            "data-sound-slot": sound.slot,
+            title: `${sound.name || `Sound ${sound.slot + 1}`} · double-click to view on Timeline`,
+            ondblclick: onRowDblClick,
+          },
             h("td", {}, h("div", {class: "sound-name-cell"},
               sound.clip && previewAudio ? h("button", {
                 type: "button", class: `inline-play${isPlaying ? " is-playing" : ""}`,
@@ -163,7 +253,8 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
                 onclick: (ev) => toggleInlinePreview(ev, sound.clip),
               }, ICONS ? svg(isPlaying ? ICONS.pause : ICONS.play, 12, true) : (isPlaying ? "❚❚" : "▶")) : null,
               h("button", {type: "button", class: "row", onclick: () => pickSlot("sound", sound.slot)},
-                h("strong", {}, sound.name || `Sound ${sound.slot + 1}`)))),
+                h("strong", {}, sound.name || `Sound ${sound.slot + 1}`),
+                occCount > 0 ? h("span", {class: "sound-occ-count num muted"}, `×${occCount}`) : null))),
             cell(h("span", {class: `kind ${kind[0]}`}, kind[1])),
             cell(h("span", {class: "num muted"}, `${sound.duration} s`)),
             cell(h("span", {class: working ? "" : sound.ready ? "state-ready" : "state-missing"},
@@ -317,10 +408,32 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     }
     parts.push(noteBox("voice", slot));
     const spoken = lines.get(key) ?? [];
+    const mixStats = speakerMixStats(speaker.name);
     parts.push(h("div", {class: "slot-lines", style: {"--slot-tone": toneColor(tone)}},
-      h("span", {class: "label"}, spoken.length ? `${speaker.name}'s lines` : `${speaker.name} has no lines in the script`),
-      spoken.slice(0, 3).map((line) => h("p", {}, line)),
-      spoken.length > 3 ? h("span", {class: "muted small"}, `and ${spoken.length - 3} more`) : null));
+      h("div", {class: "slot-lines-head"},
+        h("span", {class: "label"}, spoken.length
+          ? `Wired in Script, Speech & Timeline (${spoken.length})`
+          : `${speaker.name} has no lines in the script`),
+        mixStats?.matches.length ? h("button", {
+          type: "button", class: "btn-link-tiny",
+          title: `Show all ${speaker.name} clips on Timeline`,
+          onclick: () => focusTimelineSpeaker(speaker.name),
+        }, "Show on Timeline") : null),
+      spoken.slice(0, 4).map((entry, idx) => {
+        const mixMatch = mixStats?.matches?.[idx] || null;
+        return h("div", {class: "slot-line-wire"},
+          h("span", {class: "slot-line-text"}, entry.text),
+          h("span", {class: "slot-line-jumps"},
+            h("button", {type: "button", class: "btn-link-tiny", title: `Jump to line ${entry.lineNum} in Script`,
+                         onclick: () => jumpToScriptLine(entry.lineNum)}, `L${entry.lineNum}`),
+            mixMatch ? h("button", {
+              type: "button",
+              class: `btn-link-tiny${mixMatch.take?.status === "flagged" ? " is-flagged" : ""}`,
+              title: `Open Line ${mixMatch.index + 1} in Speech tracks`,
+              onclick: () => openLine(mixMatch.index),
+            }, mixMatch.take?.status === "flagged" ? "Flagged" : "Speech") : null));
+      }),
+      spoken.length > 4 ? h("span", {class: "muted small"}, `and ${spoken.length - 4} more lines`) : null));
     if (state.project.speakers.length > 1) {
       parts.push(h("button", {type: "button", class: "danger-link",
         onclick: () => {
@@ -385,6 +498,27 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
               "Stop using the saved sound")));
     }
     parts.push(noteBox("sound", slot));
+    const occ = soundOccurrences(sound.name);
+    if (occ.scriptLines.length || occ.mixClips.length) {
+      parts.push(h("div", {class: "slot-lines", style: {"--slot-tone": sound.loop ? "var(--bed)" : "var(--cue)"}},
+        h("div", {class: "slot-lines-head"},
+          h("span", {class: "label"}, `Wired in Script & Timeline (${occ.mixClips.length || occ.scriptLines.length})`),
+          occ.mixClips.length ? h("button", {
+            type: "button", class: "btn-link-tiny",
+            title: `Spotlight ${sound.name} on Timeline`,
+            onclick: () => focusTimelineSound(sound.name),
+          }, "Show on Timeline") : null),
+        occ.scriptLines.slice(0, 4).map((entry, idx) => {
+          const clip = occ.mixClips[idx] || null;
+          return h("div", {class: "slot-line-wire"},
+            h("span", {class: "slot-line-text"}, entry.text.replace(/<[^>]+>/g, "").trim() || sound.name),
+            h("span", {class: "slot-line-jumps"},
+              h("button", {type: "button", class: "btn-link-tiny", title: `Jump to line ${entry.lineNum} in Script`,
+                           onclick: () => jumpToScriptLine(entry.lineNum)}, `L${entry.lineNum}`),
+              clip ? h("button", {type: "button", class: "btn-link-tiny", title: `Jump to ${clock(clip.start)} on Timeline`,
+                                  onclick: () => focusTimelineSound(sound.name, clip.start)}, clock(clip.start)) : null));
+        })));
+    }
     if (deleteSlot) {
       parts.push(h("button", {type: "button", class: "danger-link", onclick: () => {
         const hasData = Boolean(sound.clip || sound.description || sound.source === "saved");
@@ -430,7 +564,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     } else {
       title.textContent = state.project.speakers.some((speaker) => speaker.ready) ? "Cast ready" : "No cast yet";
       detail.textContent = state.project.speakers.some((speaker) => speaker.ready)
-        ? "Every speaker has a voice. Speak the project in Mix & review."
+        ? "Every speaker has a voice. Speak the project in Speech tracks."
         : "Rewrite the script to fill the cast, or add speakers and give them voices.";
     }
     const make = $("make-missing");
@@ -446,7 +580,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     $("to-script").hidden = false;
     $("to-mix").hidden = false;
     $("to-mix").className = `btn${total || running ? "" : " btn-primary"}`;
-    $("to-mix").textContent = "Next: mix & review";
+    $("to-mix").textContent = "Next: speech tracks";
   }
 
   return {castRunning, castJob, slotNote, slotWorking, speakerLines, missingItems, pickSlot, ensurePick, renderCast, renderCastLists, field, renderSlotEditor, noteBox, sourceSwitch, voiceEditor, soundEditor, renderGeneratorSettings, renderCastActions};

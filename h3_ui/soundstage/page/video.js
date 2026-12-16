@@ -17,7 +17,7 @@ const startOf = (shot) => shot.start;
 
 // The Illustrate step: the shot plan and its characters and places, drawn into stills that slide
 // along the mix in the shared player. Save to Media renders them as a video from the player.
-export function createVideo({state, $, h, API = "/soundstage/api", api = null, named = (p) => p, mixAudio, mixVideo, playback, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, generateNormal, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, show, toneColor, speakerTone, getPlayer, setPlayer, toast = () => {}, openShot = () => {}, focusTimelineShot = () => {}}) {
+export function createVideo({state, $, h, API = "/soundstage/api", api = null, named = (p) => p, mixAudio, mixVideo, playback, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, generateNormal, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, show, toneColor, speakerTone, getPlayer, setPlayer, toast = () => {}, openShot = () => {}, openLine = () => {}, openCastSpeaker = () => {}, jumpToScript = () => {}, focusTimelineShot = () => {}, onPickShot = () => {}}) {
   const isApiEngine = (id) => Boolean(state.boot.video?.engines?.some((e) => e.id === id && e.api) || id === "gpt_image");
   const canDraw = () => Boolean(state.boot.gpu || isApiEngine(state.project?.video?.engine));
   const STATUS = {drawn: ["Drawn", "status-drawn"], changed: ["Changed", "status-changed"], todo: ["Not drawn", "status-todo"]};
@@ -137,6 +137,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     for (const clip of document.querySelectorAll("#lanes [data-shot]")) {
       clip.setAttribute("aria-pressed", String(Number(clip.dataset.shot) === index));
     }
+    onPickShot(index);
   }
 
   // The stills on the mix's clock: the shot under the playhead, dissolving over the one before it.
@@ -467,7 +468,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
           type: "button", class: `shot-clip shot-${row.status} shot-mode-${mode}`, "data-shot": row.index,
           "aria-pressed": String(row.index === state.shotPick),
           "aria-label": `Shot ${row.index + 1}, ${clock(row.start)}: ${row.beat} (${MODE_BADGES[mode]?.[0] || "Image + VFX"})`,
-          title: `Shot ${row.index + 1} · ${MODE_BADGES[mode]?.[0] || "Image + VFX"} · ${row.beat} · double-click to view in Shots`,
+          title: `Shot ${row.index + 1} · ${MODE_BADGES[mode]?.[0] || "Image + VFX"} · ${row.beat} · double-click to edit in Visual shots`,
           style: place(row.start, row.end),
           onclick: (event) => { event.stopPropagation(); pickShot(row.index); },
           ondblclick: (event) => {
@@ -564,7 +565,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     }, ready ? "Video ✓" : "Video slot");
   }
 
-  // -- The Mix & review pointer ----------------------------------------------
+  // -- The Speech tracks pointer ---------------------------------------------
   function renderPointer() {
     const box = $("video-panel");
     const video = state.project.video;
@@ -575,10 +576,10 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     box.replaceChildren(
       h("div", {class: "video-pointer-text"},
         h("h2", {}, "Illustrated video"),
-        h("span", {class: "muted small"}, !rows.length ? "Plan shots and draw them in the Illustrate step; drawn shots play automatically in the timeline."
-          : needs ? `${plural(rows.length, "shot")} planned, ${needs} still to draw. Drawn shots play automatically in the timeline.`
-          : `${plural(rows.length, "shot")} drawn. Watch them in the timeline or Save to Media.`)),
-      h("button", {type: "button", class: "btn btn-small", onclick: () => show("illustrate")}, "Open Illustrate"));
+        h("span", {class: "muted small"}, !rows.length ? "Plan shots and draw them in Visual shots; drawn shots play automatically in the Timeline."
+          : needs ? `${plural(rows.length, "shot")} planned, ${needs} still to draw. Drawn shots play automatically in the Timeline.`
+          : `${plural(rows.length, "shot")} drawn. Watch them in Timeline or Save to Media.`)),
+      h("button", {type: "button", class: "btn btn-small", onclick: () => show("illustrate")}, "Open Visual shots"));
   }
 
   // -- The Illustrate step ---------------------------------------------------
@@ -741,6 +742,12 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
           const anchorInput = h("textarea", {rows: 3, value: item.anchor, disabled: busy,
             onchange: (event) => editSubject({kind, key: item.key, anchor: event.target.value})});
           const hasConsistentPortrait = kind === "characters" && keepConsistent && Boolean(item.portrait);
+          const castVoiceBtn = kind === "characters" && item.speaker ? h("button", {
+            type: "button",
+            class: "btn btn-small",
+            title: `Open ${item.speaker}'s voice in Cast & sounds`,
+            onclick: () => openCastSpeaker(item.speaker),
+          }, "Cast voice") : null;
           const createAvatarBtn = kind === "characters" ? h("button", {
             type: "button",
             class: "btn btn-small look-avatar-btn",
@@ -759,6 +766,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
                 h("strong", {style: kind === "characters" && item.speaker ? {color: toneColor(speakerTone(item.speaker))} : {}}, item.key),
                 h("span", {class: "muted small"}, `In ${plural(item.uses, "shot")}`),
                 item.portrait && item.portrait_current === false ? h("span", {class: "status status-changed"}, "Looks changed") : null,
+                castVoiceBtn,
                 createAvatarBtn),
               voice,
               h("label", {class: "field"}, h("span", {class: "label"}, "Looks in every shot"), anchorInput)));
@@ -991,6 +999,31 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
               onclick: () => mode !== item.id && editShot({index: row.index, mode: item.id}),
             }, item.label)))),
         h("div", {class: "field"}, h("span", {class: "label"}, "Story beat"), h("span", {class: "shot-inspector-beat"}, row.beat)),
+        (() => {
+          const resultLines = state.project.result?.lines || [];
+          const spoken = resultLines
+            .map((line, index) => ({line, index}))
+            .filter(({line}) => line.start < row.end && line.end > row.start);
+          if (!spoken.length) return null;
+          return h("div", {class: "shot-spoken-box"},
+            h("span", {class: "label"}, `Spoken during this shot (${spoken.length})`),
+            h("div", {class: "shot-spoken-list"},
+              spoken.slice(0, 4).map(({line, index}) => h("div", {class: "shot-spoken-item"},
+                h("button", {
+                  type: "button", class: "shot-spoken-btn",
+                  title: `Open Line ${index + 1} in Speech tracks`,
+                  onclick: () => openLine(index),
+                },
+                  h("i", {style: {background: toneColor(speakerTone(line.speaker))}}),
+                  h("strong", {}, line.speaker),
+                  h("span", {class: "shot-spoken-text"}, line.text)),
+                h("button", {
+                  type: "button", class: "btn-link-tiny",
+                  title: `View Line ${index + 1} in Script`,
+                  onclick: () => jumpToScript("line", index),
+                }, "Script")))),
+            spoken.length > 4 ? h("span", {class: "muted small"}, `+ ${spoken.length - 4} more line${spoken.length - 4 === 1 ? "" : "s"}`) : null);
+        })(),
         hfCard,
         mode !== "motion" ? [
           h("label", {class: "field"}, h("span", {class: "label"}, "Image prompt"),
@@ -1029,6 +1062,11 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
             ? effectChips.map((label) => h("span", {class: "chip"}, label))
             : h("span", {class: "muted small"}, "No effects selected"))) : null),
       h("div", {class: "shot-inspector-foot"},
+        state.project.result ? h("button", {
+          type: "button", class: "btn",
+          title: `Jump to Shot ${row.index + 1} on Timeline`,
+          onclick: () => focusTimelineShot(row.index),
+        }, "Timeline") : null,
         mode === "motion"
           ? h("button", {type: "button", class: "btn btn-primary", disabled: busy,
                          onclick: () => motionStudio.openMotionStudio(row.index, {tab: "video"})}, "Open Motion Studio")
@@ -1489,5 +1527,6 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
   }
 
   return {videoRunning, visualSource, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,
-          renderIllustrateActions, illustrateSummary, shotLanes, pickShot, stageInteraction};
+          renderIllustrateActions, illustrateSummary, shotLanes, pickShot, stageInteraction,
+          openDrawing, openEffectsPass: () => effectPass.open(), generateVideos};
 }

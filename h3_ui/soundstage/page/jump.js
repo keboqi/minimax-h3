@@ -113,7 +113,9 @@ export function createJump({state, $, show, pick, seek, toast, showTimeline, vis
   }
 
   function clearTimelinePick() {
-    for (const clip of document.querySelectorAll("#lanes .clip.picked, #lanes .shot-clip.picked")) clip.classList.remove("picked");
+    for (const clip of document.querySelectorAll("#lanes .clip.picked, #lanes .shot-clip.picked, #lanes .video-slot-clip.picked")) {
+      clip.classList.remove("picked");
+    }
   }
 
   function focusTimelineClip(selector) {
@@ -126,11 +128,15 @@ export function createJump({state, $, show, pick, seek, toast, showTimeline, vis
     clip.scrollIntoView?.({block: "nearest", inline: "center", behavior: "smooth"});
   }
 
-  function jumpToScript(kind, index) {
-    const line = matchScriptLine({
+  function findScriptLine(kind, index) {
+    return matchScriptLine({
       kind, index, estimate: state.estimate, result: state.project?.result,
       parse: scriptView.parse, text: scriptText(),
     });
+  }
+
+  function jumpToScript(kind, index) {
+    const line = findScriptLine(kind, index);
     if (!line) {
       toast("Could not match this clip to a line in the current script.");
       return;
@@ -146,7 +152,6 @@ export function createJump({state, $, show, pick, seek, toast, showTimeline, vis
       toast("Speak the project first to view it on the timeline.");
       return;
     }
-    const targetScreen = hasVisuals() ? "illustrate" : "mix";
     if (kind === "sound") {
       const soundIndex = matchResultIndex({
         kind: "sound", line, name, loop, estimate: state.estimate, result,
@@ -156,7 +161,7 @@ export function createJump({state, $, show, pick, seek, toast, showTimeline, vis
         toast("This sound isn't in the current mix yet.");
         return;
       }
-      show(targetScreen);
+      show("timeline");
       seek(result.sounds[soundIndex].start);
       focusTimelineClip(`.clip[data-sound="${soundIndex}"]`);
       return;
@@ -169,15 +174,10 @@ export function createJump({state, $, show, pick, seek, toast, showTimeline, vis
       toast("This line isn't in the current mix yet.");
       return;
     }
-    show(targetScreen);
+    show("timeline");
     pick(lineIndex, {seek: true});
-    if (state.screen === "mix") {
-      const list = $("lines");
-      const row = list?.querySelector(`.line[data-line="${lineIndex}"]`);
-      if (row) list.scrollTo({top: row.offsetTop - list.offsetTop - (list.clientHeight - row.offsetHeight) / 2, behavior: "smooth"});
-    }
     focusTimelineClip(`.clip[data-line="${lineIndex}"]`);
   }
 
-  return {jumpToScript, jumpToTimeline, clearTimelinePick};
+  return {jumpToScript, jumpToTimeline, clearTimelinePick, findScriptLine};
 }

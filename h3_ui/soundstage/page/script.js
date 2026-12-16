@@ -1,5 +1,5 @@
 // Script view and local controls for Soundstage.
-export function createScript({state, $, h, toneColor, saveScript, writerService, storeWriterService, reviewWriterProposal, undoWriter, loadExample, renderSaveState, painted, showCast, syncCastFromScript = null}) {
+export function createScript({state, $, h, toneColor, saveScript, writerService, storeWriterService, reviewWriterProposal, undoWriter, loadExample, renderSaveState, painted, showCast, openCastSpeaker = null, syncCastFromScript = null}) {
   const NAME = /^(\s*)([^\s:：<>[\]{}|][^:：<>[\]{}|\n]{0,39}?)(\s*[:：])/;
   // A sound tag is colored with its description: <sound name="rain">Steady rain</sound>.
   const TOKEN = /(<sound\b[^>]*>(?:[^<\n]*<\/sound>)?|<\/sound>)|(<\|[^|]*\|>|<[^>]*>)|(\[[^\]\n]*\])|(\{[^{}\n]*\})/g;
@@ -65,14 +65,34 @@ export function createScript({state, $, h, toneColor, saveScript, writerService,
     area.style.height = "auto";
     area.style.height = `${Math.max(360, area.scrollHeight)}px`;
     body.style.minHeight = "";
-    // The outline's Speakers list, and a note for names the cast doesn't have.
+    // The outline's Speakers list: clickable to jump straight to that speaker in Cast & sounds.
     const unknown = speakers.filter((speaker) => !speaker.known);
+    const castByName = new Map((state.project.speakers || state.project.cast || []).map((s) => [s.name.trim().toLowerCase(), s]));
+    const flaggedBySpeaker = new Map();
+    for (const take of state.project.result?.takes || []) {
+      if (take.status === "flagged") {
+        const key = String(take.speaker || "").trim().toLowerCase();
+        flaggedBySpeaker.set(key, (flaggedBySpeaker.get(key) || 0) + 1);
+      }
+    }
     $("speakers").replaceChildren(
-      ...(speakers.length ? speakers.map((speaker) => h("div", {
-        class: `rail-speaker${speaker.known ? "" : " unknown"}`,
-        title: speaker.known ? `${speaker.count} line${speaker.count > 1 ? "s" : ""}` : "Not in the cast: this line can't be spoken",
-      }, h("i", {style: {background: toneColor(speaker.tone)}}), h("span", {class: "name"}, speaker.name),
-         h("span", {class: "count num"}, speaker.known ? speaker.count : "not in cast")))
+      ...(speakers.length ? speakers.map((speaker) => {
+        const key = speaker.name.trim().toLowerCase();
+        const castEntry = castByName.get(key);
+        const flaggedCount = flaggedBySpeaker.get(key) || 0;
+        const readyLabel = !speaker.known ? "not in cast" : castEntry?.ready ? `${speaker.count}` : `${speaker.count} · no voice`;
+        return h("button", {
+          type: "button",
+          class: `rail-speaker${speaker.known ? "" : " unknown"}${castEntry && !castEntry.ready ? " needs-voice" : ""}`,
+          title: speaker.known
+            ? `${speaker.name}: ${speaker.count} line${speaker.count > 1 ? "s" : ""}${castEntry?.ready ? " · voice ready" : " · needs voice"} · click to open in Cast & sounds`
+            : "Not in the cast: click to open Cast & sounds",
+          onclick: () => (openCastSpeaker ? openCastSpeaker(speaker.name) : showCast()),
+        }, h("i", {style: {background: toneColor(speaker.tone)}}),
+           h("span", {class: "name"}, speaker.name),
+           flaggedCount ? h("span", {class: "rail-flag-dot", title: `${flaggedCount} flagged take${flaggedCount > 1 ? "s" : ""}`}, `${flaggedCount}!`) : null,
+           h("span", {class: "count num"}, readyLabel));
+      })
         : [h("p", {class: "rail-empty"}, "Speakers appear as you write.")]),
       unknown.length ? h("div", {class: "rail-warning", role: "note"},
         h("span", {}, `${unknown.map((speaker) => speaker.name).join(", ")} ${unknown.length > 1 ? "aren't" : "isn't"} in the cast, `

@@ -1,6 +1,8 @@
 """Soundstage module and save smoke with fake media; no GPU or hosted calls."""
 from pathlib import Path
 import io
+import json
+import re
 import socket
 import struct
 from threading import Thread
@@ -12,12 +14,13 @@ import uvicorn
 
 from h3_app.prompt_writers.soundstage import DRAMA3_SCRIPT_ADVANCED
 from h3_app.provenance import write_snapshot
-from tests.test_soundstage_page_video import SoundstagePageVideoTests
+from tests.test_soundstage_page_video import API, NAME, PLAN, SoundstagePageVideoTests
 
 
 def run():
     fixture = SoundstagePageVideoTests()
     fixture.setUp()
+    fixture.ok(fixture.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(PLAN)}))
     list(fixture.fake_export(fixture.mix.name, "qwen", "ink wash", 2, True, "landscape", "null"))
     legacy_mix = fixture.mix.with_name("legacy.mp3")
     legacy_mix.write_bytes(b"ID3")
@@ -27,6 +30,7 @@ def run():
     fixture.store.save_soundstage_project("Second", {
         "text": "Mia: Another draft.\nMia: Second line.\nMia: Third line.",
         "shown_slots": 1,
+        "speaker_group": "Series",
         "voice_0_save_name": "Mia",
         "voice_0_description": "Warm alto studio voice.",
         "voice_0_preview_text": "Another draft.",
@@ -180,12 +184,24 @@ def run():
             page.locator("#add-sound").click()
             expect(page.locator('#sound-table tr[aria-selected="true"]')).to_contain_text("Sound 1")
             page.locator("#project").select_option("Night Market")
-            page.locator("#step-mix").click()
+            # Generated projects default to the dedicated 5th Timeline tab; Generation Center opens cleanly.
+            expect(page.locator("#step-mix")).to_contain_text("Speech tracks")
+            expect(page.locator("#step-illustrate")).to_contain_text("Visual shots")
+            expect(page.locator("#step-timeline")).to_contain_text("Timeline")
+            expect(page.locator("#gen-center-open")).to_be_visible()
+            page.locator("#gen-center-open").click()
+            expect(page.locator("#gen-center-dialog")).to_be_visible()
+            expect(page.locator("#gen-center-body")).to_contain_text("Speech Tracks & Mix")
+            page.locator("#gen-center-close").click()
+            expect(page.locator("#gen-center-dialog")).to_be_hidden()
+
+            page.locator("#step-timeline").click()
             expect(page.locator("#player .player-title")).to_be_visible()
-            # Mix defaults to Timeline view with auto-video (no Audio/Video switch) and no inline timeline scroll cap.
+            # Dedicated Timeline tab shows full multi-track timeline, live stage, selection bar, and no switch.
+            expect(page.locator("#player-view-switch")).to_have_count(0)
             expect(page.locator("#player .player-timeline-wrap")).to_be_visible()
             expect(page.locator("#player .compact-scrub-wrap")).to_be_hidden()
-            expect(page.locator("#screen-mix .mix-columns")).to_be_hidden()
+            expect(page.locator("#timeline-selection-bar")).to_be_visible()
             expect(page.locator("#still-back")).to_be_visible()
             expect(page.get_by_role("button", name="Video", exact=True)).to_have_count(0)
             assert page.evaluate("() => { const s = document.querySelector('.player-timeline-scroll'); return s.scrollHeight <= s.clientHeight; }")
@@ -199,49 +215,54 @@ def run():
             expect(page.locator("#toast")).to_contain_text("Already running")
             assert len(starts) == 1
             page.unroute("**/soundstage/api/speak?*")
-            # Double-clicking a line clip jumps to Lines view with compact timeline and zero outer screen scroll.
+            # Double-clicking a line clip on Timeline jumps to Speech tracks (compact player + Lines + Audio Chain).
             page.locator('#lanes .clip[data-line="0"]').dblclick()
+            expect(page.locator("#screen-mix")).to_be_visible()
             expect(page.locator("#screen-mix .mix-columns")).to_be_visible()
             expect(page.locator("#player .player-timeline-wrap")).to_be_hidden()
             expect(page.locator("#player .compact-scrub-wrap")).to_be_visible()
+            expect(page.locator("#inspector .audio-chain")).to_be_visible()
             expect(page.get_by_role("heading", name="Illustrated video", exact=True)).to_be_visible()
             assert page.evaluate("() => { const m = document.getElementById('screen-mix'); return m.scrollHeight <= m.clientHeight; }")
+            assert page.evaluate(no_page_scroll)
             page.locator("#mix-tab-sound").click()
             expect(page.locator("#mix-sound-panel")).to_be_visible()
             expect(page.locator("#inspector")).to_be_hidden()
             page.locator("#mix-tab-line").click()
             expect(page.locator("#inspector")).to_be_visible()
             expect(page.locator("#mix-sound-panel")).to_be_hidden()
-            # Double-clicking a line row jumps back to Timeline view focused on that clip.
+            # Double-clicking a line row jumps back to Timeline focused on that clip.
             page.locator('#lines .line[data-line="0"]').dblclick()
+            expect(page.locator("#screen-timeline")).to_be_visible()
             expect(page.locator("#player .player-timeline-wrap")).to_be_visible()
-            expect(page.locator("#screen-mix .mix-columns")).to_be_hidden()
             expect(page.locator('#lanes .clip[data-line="0"]')).to_have_class("clip active picked")
-            # View switch toggles between Timeline and Lines.
-            page.locator('#player-view-switch button[data-stage-view="detail"]').click()
-            expect(page.locator("#player .compact-scrub-wrap")).to_be_visible()
-            expect(page.locator("#screen-mix .mix-columns")).to_be_visible()
-            page.locator('#player-view-switch button[data-stage-view="timeline"]').click()
-            expect(page.locator("#player .player-timeline-wrap")).to_be_visible()
-            expect(page.locator("#screen-mix .mix-columns")).to_be_hidden()
-            page.locator("#step-illustrate").click()
-            assert page.evaluate(no_page_scroll)
-            expect(page.locator("#player .player-timeline-wrap")).to_be_visible()
-            expect(page.locator("#screen-illustrate .illustrate-columns")).to_be_hidden()
-            expect(page.locator('#player-view-switch button[data-stage-view="detail"]')).to_have_text("Shots")
-            page.locator('#player-view-switch button[data-stage-view="detail"]').click()
-            expect(page.locator("#player .compact-scrub-wrap")).to_be_visible()
+            # Double-clicking a speaker lane header jumps to Cast & sounds for that speaker.
+            page.locator('.lane-name[data-speaker="Mia"]').dblclick()
+            expect(page.locator("#screen-cast")).to_be_visible()
+            expect(page.locator("#slot-editor")).to_be_visible()
+            # Double-clicking a shot clip on Timeline jumps to Visual shots with compact live stage + shot columns.
+            page.locator("#step-timeline").click()
+            page.locator('#lanes .shot-clip[data-shot="0"]').dblclick()
+            expect(page.locator("#screen-illustrate")).to_be_visible()
             expect(page.locator("#screen-illustrate .illustrate-columns")).to_be_visible()
+            expect(page.locator("#player .compact-scrub-wrap")).to_be_visible()
+            expect(page.locator("#still-back")).to_be_visible()
+            expect(page.locator("#shot-inspector .shot-spoken-box")).to_be_visible()
             assert page.evaluate("() => { const m = document.getElementById('screen-illustrate'); return m.scrollHeight <= m.clientHeight; }")
-            page.locator('#player-view-switch button[data-stage-view="timeline"]').click()
+            assert page.evaluate(no_page_scroll)
+            # Double-clicking a shot row jumps back to Timeline focused on that shot clip.
+            page.locator('#shot-list .shot-row[data-shot="0"]').dblclick()
+            expect(page.locator("#screen-timeline")).to_be_visible()
             expect(page.locator("#player .player-timeline-wrap")).to_be_visible()
+            expect(page.locator('#lanes .shot-clip[data-shot="0"]')).to_have_class(re.compile(r"\bpicked\b"))
+            page.locator("#step-mix").click()
             expect(page.locator("#lines .line")).to_have_count(1)
             page.locator("#project").select_option("Legacy Mix")
             expect(page.locator("#player .player-title")).to_contain_text("Legacy Mix")
             expect(page.locator("#toast")).not_to_contain_text("reading 'end'")
             page.locator("#project").select_option("Night Market")
             expect(page.locator("#player .player-title")).to_contain_text("Night Market")
-            page.locator("#step-mix").click()
+            page.locator("#step-timeline").click()
             expect(page.locator("#still-back")).to_be_visible()
             page.get_by_role("button", name="Larger subtitles", exact=True).click()
             page.locator("#project").select_option("Second")

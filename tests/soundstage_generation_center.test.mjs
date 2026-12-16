@@ -1,0 +1,203 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {computeGenerationOverview, createGenerationCenter} from "../h3_ui/soundstage/page/generation_center.js";
+
+test("computeGenerationOverview summarizes readiness, pending items, and active jobs across all stages", () => {
+  const boot = {
+    gpu: true,
+    background_music: true,
+    tts_engines: [{id: "drama3", label: "Drama 3"}],
+    video: {engines: [{id: "qwen", label: "Qwen Image", api: false}]},
+  };
+  const project = {
+    name: "Signal",
+    title: "Signal Above the Storm",
+    lines: 42,
+    script: {prepared: true},
+    cast: [{name: "Elena", ready: true}, {name: "Marcus", ready: false}],
+    speakers: [
+      {slot: 0, name: "Elena", ready: true},
+      {slot: 1, name: "Marcus", ready: false, description: "Deep baritone"},
+    ],
+    sounds: [
+      {slot: 0, name: "rain", ready: true},
+      {slot: 1, name: "alarm", ready: false},
+    ],
+    music_settings: {music_enabled: true},
+    background_music: "",
+    settings: {tts_engine: "drama3"},
+    result: {
+      duration: 125,
+      lines: [
+        {speaker: "Elena", text: "Line 1", words: {lead: "", items: []}},
+        {speaker: "Marcus", text: "Line 2"},
+      ],
+      takes: [
+        {status: "reused"},
+        {status: "flagged"},
+      ],
+      sounds: [],
+    },
+    video: {
+      engine: "qwen",
+      preset: "Realistic photo",
+      plan: {
+        rows: [
+          {index: 0, status: "drawn", mode: "image", video: {enabled: true, state: "ready"}, video_url: "/v0.mp4"},
+          {index: 1, status: "todo", mode: "hybrid", video: {enabled: true, state: "planned"}},
+        ],
+      },
+      stills: {
+        shots: [
+          {index: 0, depth_url: "/d0.png", normal_url: null},
+        ],
+      },
+      effect_enhancement: {
+        shots: [{index: 0, segmented: true, proposal: {effects: []}}],
+      },
+      latest: null,
+      export_resolution: "1080p",
+    },
+  };
+
+  const info = computeGenerationOverview(project, boot, {videoRun: {active: true, kind: "draw", status: "Drawing 1/2"}});
+  assert.equal(info.script.lines, 42);
+  assert.equal(info.cast.voicesReady, 1);
+  assert.equal(info.cast.voicesTotal, 2);
+  assert.equal(info.cast.missingVoices, 1);
+  assert.equal(info.cast.missingSounds, 1);
+  assert.equal(info.music.enabled, true);
+  assert.equal(info.music.ready, false);
+  assert.equal(info.speech.flagged, 1);
+  assert.equal(info.speech.timedWords, 1);
+  assert.equal(info.visuals.drawn, 1);
+  assert.equal(info.visuals.needsDraw, 1);
+  assert.equal(info.vfx.depthReady, 1);
+  assert.equal(info.vfx.normalReady, 0);
+  assert.equal(info.vfx.segmented, 1);
+  assert.equal(info.videoSlots.enabled, 2);
+  assert.equal(info.videoSlots.ready, 1);
+  assert.equal(info.videoSlots.planned, 1);
+  // 1 missing voice + 1 missing sound + 1 missing BGM + 1 shot to draw + 1 planned video slot = 5
+  assert.equal(info.pendingCount, 5);
+  assert.equal(info.activeJob.kind, "video");
+  assert.equal(info.activeJob.label, "Drawing shots…");
+});
+
+test("createGenerationCenter updates trigger badge and invokes central generation actions", () => {
+  const prevWin = globalThis.window;
+  globalThis.window = {matchMedia: () => ({matches: false})};
+  const walk = (n) => (n && typeof n === "object" ? [n, ...(n.children || []).flatMap(walk)] : []);
+  const h = (tag, attrs = {}, ...children) => ({
+    tag,
+    ...attrs,
+    children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false),
+    replaceChildren(...nodes) { this.children = nodes; },
+  });
+  const makeEl = () => {
+    const classes = new Set();
+    return {
+      hidden: false,
+      textContent: "",
+      className: "",
+      title: "",
+      open: false,
+      children: [],
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+      addEventListener() {},
+      replaceChildren(...nodes) { this.children = nodes; },
+      classList: {
+        toggle(c, f) { if (f) classes.add(c); else classes.delete(c); },
+        has(c) { return classes.has(c); },
+      },
+    };
+  };
+  const els = {
+    "gen-center-open": makeEl(),
+    "gen-center-label": makeEl(),
+    "gen-center-badge": makeEl(),
+    "gen-center-dialog": makeEl(),
+    "gen-center-subtitle": makeEl(),
+    "gen-center-body": makeEl(),
+    "gen-center-close": makeEl(),
+  };
+  const called = [];
+  const state = {
+    writing: false,
+    run: null,
+    castRun: null,
+    videoRun: null,
+    boot: {
+      gpu: true,
+      background_music: true,
+      tts_engines: [{id: "drama3", label: "Drama 3"}],
+      video: {engines: [{id: "qwen", label: "Qwen Image"}]},
+    },
+    project: {
+      name: "Demo",
+      title: "Demo",
+      lines: 5,
+      script: {prepared: true},
+      cast: [{ready: false}],
+      speakers: [{slot: 0, name: "Mia", ready: false, description: "Warm"}],
+      sounds: [],
+      music_settings: {music_enabled: false},
+      settings: {tts_engine: "drama3"},
+      result: null,
+      video: {engine: "qwen", preset: "Ink wash", plan: {rows: []}, stills: null, effect_enhancement: null},
+    },
+  };
+  try {
+    const center = createGenerationCenter({
+      state,
+      $: (id) => els[id] || null,
+      h,
+      clock: (s) => `0:0${Math.floor(s)}`,
+      isRunning: () => false,
+      castRunning: () => false,
+      videoRunning: () => false,
+      rewrite: () => called.push("rewrite"),
+      make: (t) => called.push(`make:${t}`),
+      generateBackgroundMusic: () => called.push("music"),
+      speak: (a) => called.push(`speak:${a}`),
+      repairWords: () => called.push("words"),
+      planShots: () => called.push("plan"),
+      drawImages: (o) => called.push(`draw:${o}`),
+      generateDepth: () => called.push("depth"),
+      generateNormal: () => called.push("normal"),
+      generateVideos: (w) => called.push(`videos:${w}`),
+      saveVideoToMedia: () => called.push("save"),
+      openDrawing: () => called.push("drawing"),
+      openEffectsPass: () => called.push("vfx"),
+      startAuto: () => called.push("auto"),
+      openBatch: () => called.push("batch"),
+      interruptRun: () => called.push("int-run"),
+      interruptCast: () => called.push("int-cast"),
+      interruptVideo: () => called.push("int-video"),
+      show: (s) => called.push(`show:${s}`),
+      openCastMusic: () => called.push("cast-music"),
+      NO_GPU: "No GPU",
+    });
+
+    center.render();
+    assert.equal(els["gen-center-label"].textContent, "Generation Center");
+    assert.equal(els["gen-center-badge"].textContent, "2 pending");
+
+    center.open();
+    assert.equal(els["gen-center-dialog"].open, true);
+    const buttons = walk(els["gen-center-body"]).filter((n) => n.tag === "button");
+    const makeBtn = buttons.find((b) => b.children.join("") === "Make missing (1)");
+    const speakBtn = buttons.find((b) => b.children.join("") === "Speak");
+    const planBtn = buttons.find((b) => b.children.join("") === "Plan shots");
+    assert.ok(makeBtn);
+    assert.ok(speakBtn);
+    assert.ok(planBtn);
+    makeBtn.onclick();
+    speakBtn.onclick();
+    planBtn.onclick();
+    assert.deepEqual(called, ["make:prepare", "speak:generate", "plan"]);
+  } finally {
+    globalThis.window = prevWin;
+  }
+});

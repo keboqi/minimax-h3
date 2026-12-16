@@ -949,7 +949,6 @@ def check_enhancement(page, fixture):
     ]}
     page.reload(wait_until="networkidle")
     page.locator("#step-illustrate").click()
-    page.locator('[data-stage-view="detail"]').click()
     page.get_by_role("button", name="Enhance visual effects").click()
     dialog = page.locator("#effect-pass-dialog")
     dialog.locator(".pass-external-chat summary").click()
@@ -1168,8 +1167,6 @@ def run(*, webgpu=False, renderer_only=False, enhancement_only=False):
             fullscreen = page.locator("#player-fullscreen")
             expect(fullscreen).to_have_count(0)
             page.locator("#step-illustrate").click()
-            details = page.locator('[data-stage-view="detail"]')
-            details.click()
             summary = page.locator("#shot-effects")
             dialog = page.locator("#effects-dialog")
             source = dialog.get_by_label("Preview source")
@@ -1197,7 +1194,6 @@ def run(*, webgpu=False, renderer_only=False, enhancement_only=False):
             engine = page.locator("#effects-engine")
             expect(engine).to_have_text("Effects engine · Idle")
             expect(page.locator("#lanes .effect-lane")).to_have_count(0)
-            details.click()
             expect(summary).to_be_visible()
             # Moving to the layer editor carries over the quick selection without saving it.
             summary.click()
@@ -1348,7 +1344,7 @@ def run(*, webgpu=False, renderer_only=False, enhancement_only=False):
             page.locator('#shot-list .shot-row[data-shot="1"]').click()
             page.wait_for_function("document.getElementById('mix-audio').currentTime >= 4")
             assert page.locator("#mix-audio").evaluate("audio => !audio.paused")
-            page.locator('[data-stage-view="timeline"]').click()
+            page.locator("#step-timeline").click()
             page.locator('#lanes .shot-clip[data-shot="0"]').click()
             page.wait_for_function("document.getElementById('mix-audio').currentTime < 3")
             assert page.locator("#mix-audio").evaluate("audio => !audio.paused")
@@ -1393,7 +1389,7 @@ def run(*, webgpu=False, renderer_only=False, enhancement_only=False):
             assert fixture.project()["video"]["effects_enabled"] is False
             with page.expect_response(lambda response: response.url.split("?")[0].endswith("/project/video") and response.request.method == "PATCH"):
                 page.get_by_label("FX", exact=True).check()
-            details.click()
+            page.locator("#step-illustrate").click()
             page.evaluate("""() => {
               const originalFetch = window.fetch;
               window.effectWrites = [];
@@ -1434,7 +1430,7 @@ def run(*, webgpu=False, renderer_only=False, enhancement_only=False):
                 apply.click()
             expect(effect).to_have_text("Slow push in · Rain · Lightning")
             assert fixture.project()["video"]["plan"]["rows"][0]["effects"] == ["push_in", "rain", "lightning"]
-            page.locator('[data-stage-view="timeline"]').click()
+            page.locator("#step-timeline").click()
             page.emulate_media(reduced_motion="reduce")
             expect(page.locator("#still-back")).to_have_css("transform", "none")
             expect(page.get_by_label("FX", exact=True)).not_to_be_checked()
@@ -1456,6 +1452,7 @@ def run(*, webgpu=False, renderer_only=False, enhancement_only=False):
             page.emulate_media(reduced_motion="no-preference")
             expect(page.locator("#still-back")).to_have_css("transform", "none")
             # A planned effect stays on the timeline when its playback is off.
+            page.locator("#step-timeline").click()
             expect(effect).to_have_text("Slow push in · Rain · Lightning")
             page.locator('#lanes .shot-clip[data-shot="1"]').click()
             effect.click()
@@ -1464,7 +1461,7 @@ def run(*, webgpu=False, renderer_only=False, enhancement_only=False):
             page.locator("#step-script").click()
             page.locator(".estimate-toggle").click()
             expect(page.locator("#estimate .effect-clip")).to_have_text("Slow push in · Rain · Lightning")
-            page.locator("#step-mix").click()
+            page.locator("#step-timeline").click()
             expect(effect).to_have_text("Slow push in · Rain · Lightning")
             if webgpu:
                 check_webgpu_composite(page)

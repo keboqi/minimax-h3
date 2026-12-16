@@ -68,7 +68,43 @@ export function buildLineTakeMap(root, result, estimate) {
   return map;
 }
 
-export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, paintEditor, NAME, clock, rows, previewAudio = null, takeUrl = null, toast = () => {}, onEstimate = () => {}, onJumpToTimeline = () => {}}) {
+/** Map 1-based script line numbers to their {resultIndex, take} in the latest mix result. */
+export function buildLineResultMap(root, result, estimate) {
+  const map = new Map();
+  if (!result?.lines?.length) return map;
+  const takes = result.takes?.length ? lineTakes(result) : [];
+  if (estimate?.actual && estimate.lines?.length === result.lines.length) {
+    for (let i = 0; i < estimate.lines.length; i += 1) {
+      const lineNumber = estimate.lines[i]?.line;
+      if (lineNumber && !map.has(lineNumber)) map.set(lineNumber, {resultIndex: i, take: takes[i] || null});
+    }
+    return map;
+  }
+  const parsedLines = [];
+  const walk = (node) => {
+    if (node.type === "line") parsedLines.push(node);
+    else if (node.type === "group") node.children.forEach(walk);
+  };
+  walk(root);
+  const seen = new Map();
+  for (const node of parsedLines) {
+    const targetWords = normalizeSpeech(node.text);
+    if (!targetWords) continue;
+    const occKey = `${node.speaker || ""}\u0000${targetWords}`;
+    const occurrence = seen.get(occKey) || 0;
+    seen.set(occKey, occurrence + 1);
+    const matches = result.lines.flatMap((item, index) => (
+      sameSpeaker(node.speaker, item.speaker) && speechOverlap(normalizeSpeech(item.text), targetWords) ? [index] : []
+    ));
+    const matched = matches[occurrence] ?? matches[0];
+    if (matched !== undefined && !map.has(node.n)) {
+      map.set(node.n, {resultIndex: matched, take: takes[matched] || null});
+    }
+  }
+  return map;
+}
+
+export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, paintEditor, NAME, clock, rows, previewAudio = null, takeUrl = null, toast = () => {}, onEstimate = () => {}, onJumpToTimeline = () => {}, onOpenLine = null, onOpenCastSound = null}) {
   const VIEW_KEY = "h3-soundstage-script-view";
   const CONTAINER = /(<\/?(?:parallel|sequential)\b[^<>]*>)/i;
   // Like the speech parser, a sound tag must open and close on one line; one split over lines is read as speech.
@@ -290,6 +326,18 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
     return {hasPlay: Boolean(play), node: h("div", {class: "vactions-sound"}, soundEditButton(sound), play)};
   }
 
+  function castSoundBadge(sound, ctx) {
+    if (!onOpenCastSound || !sound?.name) return null;
+    const ready = Boolean(ctx?.readySoundUrl?.(sound));
+    return h("span", {
+      class: `vcast-badge ${ready ? "is-ready" : "is-missing"}`,
+      "data-open-cast-sound": sound.name,
+      role: "button",
+      tabindex: "0",
+      title: `Open ${sound.name} in Cast & sounds`,
+    }, ready ? "Cast ✓" : "Cast · missing");
+  }
+
   function cueChip(sound, ctx) {
     const actions = soundActions(sound, ctx);
     return h("div", {class: `vcue-wrap${actions.hasPlay ? " has-play" : ""}`},
@@ -297,7 +345,7 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
                    "data-sound-name": sound.name, "data-sound-loop": String(Boolean(sound.loop)),
                    title: `Line ${sound.n} · double-click to jump to timeline`},
         h("span", {class: "vcue-head"}, svg("M11 5 6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 0 1 0 7", 12),
-          h("strong", {}, sound.name), h("span", {class: "vcue-meta"}, sound.meta)),
+          h("strong", {}, sound.name), h("span", {class: "vcue-meta"}, sound.meta), castSoundBadge(sound, ctx)),
         sound.desc ? h("span", {class: "vcue-desc"}, sound.desc) : null),
       actions.node);
   }
@@ -313,11 +361,22 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
       url,
       label: `${node.speaker ? `${node.speaker}'s ` : ""}line ${node.n}`,
     }) : null;
+    const info = ctx?.lineInfo?.(node) || null;
+    const takeStatus = info?.take?.status || null;
+    const takeBadge = onOpenLine && info && takeStatus ? h("span", {
+      class: `vtake-badge status-${takeStatus}`,
+      "data-open-line": String(info.resultIndex),
+      role: "button",
+      tabindex: "0",
+      title: `Open Line ${info.resultIndex + 1} in Speech tracks`,
+    }, takeStatus === "flagged" ? "Flagged" : takeStatus === "new" ? "New" : "Spoken") : null;
     return h("div", {class: "vrow", "data-row": node.n},
       h("button", {type: "button", class: "vline", "data-line": node.n, title: `Line ${node.n} · double-click to jump to timeline`},
         h("span", {class: "vspeaker", style: {color: tone ? toneColor(tone) : ""}}, node.speaker || ""),
         h("span", {class: "vtext"}, note ? h("span", {class: "vnote"}, note) : null, h("span", {class: "vsaid"}, said)),
-        h("span", {class: "vtime"}, timed().length ? clock(startOf(node.n)) : "")),
+        h("span", {class: "vmeta"},
+          takeBadge,
+          h("span", {class: "vtime"}, timed().length ? clock(startOf(node.n)) : ""))),
       h("div", {class: "vactions"},
         h("button", {type: "button", class: "vedit", "data-line": node.n, "aria-label": `Edit line ${node.n} in code`,
                      title: "Edit in code"}, svg(EDIT_ICON, 15)),
@@ -472,6 +531,7 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
       return;
     }
     const lineTakesMap = buildLineTakeMap(root, state.project.result, state.estimate);
+    const lineResultMap = buildLineResultMap(root, state.project.result, state.estimate);
     const projectSounds = state.project.sounds || [];
     let soundSeq = 0;
     const mediaCtx = {
@@ -481,6 +541,7 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
         const take = lineTakesMap.get(node.n);
         return take && takeUrl ? takeUrl(take) : null;
       },
+      lineInfo: (node) => lineResultMap.get(node.n) || null,
     };
     const scenes = parts.filter((part) => part.scene).length;
     const out = [];
@@ -514,7 +575,7 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
               title: `Line ${bed.n} · double-click to jump to timeline`,
               "aria-label": `Bed ${bed.name}, ${bed.meta}, line ${bed.n}${bed.desc ? `: ${bed.desc}` : ""}`,
             }, h("span", {class: "vbed-head"}, svg("M2 12c2-4 4-4 6 0s4 4 6 0 4-4 6 0", 13), h("strong", {}, bed.name),
-                 bed.meta ? h("span", {class: "vbed-meta"}, bed.meta) : null),
+                 bed.meta ? h("span", {class: "vbed-meta"}, bed.meta) : null, castSoundBadge(bed, mediaCtx)),
                bed.desc ? h("span", {class: "vbed-desc"}, bed.desc) : null),
             actions.node);
         })) : null,
@@ -941,6 +1002,18 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
       if (play) { togglePlay(play); return; }
       const edit = event.target.closest(".vedit");
       if (edit) { editLine(Number(edit.dataset.line)); return; }
+      const openLineEl = event.target.closest("[data-open-line]");
+      if (openLineEl && onOpenLine) {
+        event.stopPropagation();
+        onOpenLine(Number(openLineEl.dataset.openLine));
+        return;
+      }
+      const openSoundEl = event.target.closest("[data-open-cast-sound]");
+      if (openSoundEl && onOpenCastSound) {
+        event.stopPropagation();
+        onOpenCastSound(openSoundEl.dataset.openCastSound);
+        return;
+      }
       const target = event.target.closest("[data-line]");
       if (!target) return;
       if (target.classList.contains("vcue") || target.classList.contains("vbed")) {
@@ -952,7 +1025,7 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
       }
     });
     visual.addEventListener("dblclick", (event) => {
-      if (event.target.closest(".vedit, .vplay")) return;
+      if (event.target.closest(".vedit, .vplay, [data-open-line], [data-open-cast-sound]")) return;
       const target = event.target.closest("[data-line]");
       if (!target) return;
       event.preventDefault();
