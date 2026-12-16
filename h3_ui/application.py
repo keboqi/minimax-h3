@@ -78,6 +78,7 @@ from h3_app.catalog import (
     DEFAULT_CODECOPSD_DROP_RATE,
     DEFAULT_CODECOPSD_PRUNING,
     DEFAULT_CODECOPSD_VLM_DROP,
+    DEFAULT_H3_ACCELERATOR_PRESET,
     DEFAULT_TEMPORAL_LATENT_UPSCALE,
     DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE,
     DEFAULT_TEMPORAL_LATENT_UPSCALE_STEPS,
@@ -760,10 +761,16 @@ def backend_status() -> str:
         fbcache_status = (
             "available" if "H3FirstBlockCache" in live_nodes else "unavailable"
         )
+        accelerator_status = (
+            "available" if "MiniMaxH3Accelerator" in live_nodes else "unavailable"
+        )
         spectrum_status = (
             "available" if "SpectrumApplyMiniMaxH3" in live_nodes else "unavailable"
         )
-        profile_lines = [f"**Spectrum accelerator**: {spectrum_status}"]
+        profile_lines = [
+            f"**H3 Accelerator**: {accelerator_status}",
+            f"**Spectrum accelerator**: {spectrum_status}",
+        ]
         for profile in models.profiles.values():
             profile_lines.append(
                 f"**{profile.label}** · FL2VA `{profile.fl2va}` · Ref2VA `{profile.ref2va}`"
@@ -962,6 +969,7 @@ def generate(
     temporal_latent_upscale: bool = DEFAULT_TEMPORAL_LATENT_UPSCALE,
     temporal_latent_upscale_mode: str = DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE,
     temporal_latent_upscale_steps: int = DEFAULT_TEMPORAL_LATENT_UPSCALE_STEPS,
+    accelerator_preset: str = DEFAULT_H3_ACCELERATOR_PRESET,
     progress=gr.Progress(track_tqdm=False),
 ):
     values = dict(locals())

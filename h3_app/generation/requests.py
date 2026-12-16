@@ -201,6 +201,7 @@ class H3SamplingInputs:
     codecopsd_pruning: str = "default"
     codecopsd_drop_rate: int = 66
     codecopsd_vlm_drop: bool = True
+    accelerator_preset: str = "Balanced"
 
 
 @dataclass

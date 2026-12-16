@@ -36,6 +36,7 @@ LABELS = {
     "sol_exact_mode": "Sol prefix mode",
     "sol_dense_steps": "Dense final blocks",
     "cache_mode": "Acceleration",
+    "accelerator_preset": "Accelerator preset",
     "dimensions": "Dimensions",
     "image_frames": "Image frames",
 }
@@ -55,6 +56,7 @@ FINE_TUNE_TABS = {
     "sol_exact_mode": "Speed & attention",
     "sol_dense_steps": "Speed & attention",
     "cache_mode": "Speed & attention",
+    "accelerator_preset": "Speed & attention",
     "codecopsd": "Speed & attention",
     "codecopsd_pruning": "Speed & attention",
     "codecopsd_drop_rate": "Speed & attention",
@@ -253,7 +255,17 @@ def render_settings(plan: ResolvedSettings, extras: dict | None = None) -> str:
     )
     if sampling.attention_mode in {"SLA", "Veda"}:
         technical += detail(f"{sampling.attention_mode} preset", sampling.sla_preset)
-    technical += detail("Acceleration", effective.cache_mode)
+    if effective.cache_mode == "Accelerator":
+        accel_detail = f"Accelerator · {effective.accelerator_preset}"
+        if finishing.latent_upscale:
+            accel_detail += (
+                " · Stage 1 & 2"
+                if sampling.latent_upscale_refine_steps >= 3
+                else " · Stage 1"
+            )
+        technical += detail("Acceleration", accel_detail)
+    else:
+        technical += detail("Acceleration", effective.cache_mode)
     if context_windows is not None:
         cw_summary = (
             f"{context_windows['stage1_windows']} windows · {context_windows['context_length']}f / "

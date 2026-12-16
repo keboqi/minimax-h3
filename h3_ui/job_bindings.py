@@ -161,6 +161,7 @@ def owned_generation(callback, family: str, input_names=None, *, metadata_output
             "temporal_latent_upscale": False,
             "temporal_latent_upscale_mode": "Adaptive 4x (recommended)",
             "temporal_latent_upscale_steps": 2,
+            "accelerator_preset": "Balanced",
             "video_encoder": "Original",
             "lightvae_decoder": "none",
             "latent_upscale_refine_lora": "Same as generation",

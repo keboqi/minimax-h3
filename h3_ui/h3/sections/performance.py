@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from h3_app.catalog import CODECOPSD_DROP_RATE_RANGE, CODECOPSD_PRUNING_CHOICES
+from h3_app.catalog import (
+    CACHE_MODE_CHOICES,
+    CODECOPSD_DROP_RATE_RANGE,
+    CODECOPSD_PRUNING_CHOICES,
+    H3_ACCELERATOR_PRESETS,
+)
 from h3_gpu import attention_choices, uses_pytorch_attention
 
 from dataclasses import dataclass
@@ -16,6 +21,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class PerformanceSection:
+    accelerator_preset: gr.components.Component
+    accelerator_settings: gr.components.Component
     attention_mode: gr.components.Component
     cache_mode: gr.components.Component
     codecopsd: gr.components.Component
@@ -174,17 +181,28 @@ def build_performance_section(
         with gr.Column():
             gr.Markdown("**Sampling acceleration**")
             cache_mode = gr.Radio(
-                ["Spectrum", "FirstBlockCache", "EasyCache", "Off"],
+                list(CACHE_MODE_CHOICES),
                 value=defaults["cache_mode"],
                 label="Acceleration mode",
                 info=(
-                    "Spectrum is the normal H3 default based on broader community "
-                    "speed testing. It forecasts selected transformer steps and uses "
-                    "audio-isolated offline replay. FirstBlockCache is the lower-memory "
-                    "fallback. Modes are mutually exclusive. Turbo defaults to Spectrum; "
-                    "EasyCache and FirstBlockCache are opt-in experimental Turbo options."
+                    "Accelerator (MiniMax H3 Accelerator) is the default: combines Residual Forecast "
+                    "with mixed-precision Reference Cache, works with 8-step Turbo, >15 s sequential "
+                    "context windows, and Stage 1 of native latent upscale (plus Stage 2 at ≥3 refine steps). "
+                    "Spectrum, FirstBlockCache, and EasyCache remain available as alternatives; modes are "
+                    "mutually exclusive and disabled while CodecOPSD reference pruning is active."
                 ),
             )
+            with gr.Group(visible=defaults["cache_mode"] == "Accelerator") as accelerator_settings:
+                accelerator_preset = gr.Radio(
+                    list(H3_ACCELERATOR_PRESETS),
+                    value=defaults["accelerator_preset"],
+                    label="Accelerator preset",
+                    info=(
+                        "Balanced skips selected steps and caches large references with a halfway refresh. "
+                        "Max Speed skips more steps and omits the refresh. Reference Cache Only keeps "
+                        "every sampling step and reuses large reference tokens (best with dense or SLA Triton)."
+                    ),
+                )
             with gr.Group(visible=False) as fbcache_settings:
                 fbcache_preset = gr.Radio(
                     ["Safe", "Fast", "Aggressive", "Custom"],
@@ -311,6 +329,8 @@ def build_performance_section(
             )
 
     return PerformanceSection(
+        accelerator_preset=accelerator_preset,
+        accelerator_settings=accelerator_settings,
         attention_mode=attention_mode,
         cache_mode=cache_mode,
         codecopsd=codecopsd,

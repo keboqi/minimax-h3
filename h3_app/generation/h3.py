@@ -225,6 +225,11 @@ def generate(
             steps=prepared.effective_steps,
             scheduler=prepared.effective_scheduler,
             cache_mode=prepared.effective_cache_mode,
+            accelerator_preset=(
+                request.sampling.accelerator_preset
+                if prepared.effective_cache_mode.lower() == "accelerator"
+                else None
+            ),
             stage_model_offload=prepared.effective_stage_offload,
             postprocess=request.finishing.postprocess,
             face_refine=request.finishing.face_refine,
@@ -378,7 +383,23 @@ def generate(
                 "(32 key tiles, reference attention full, dense first base step"
                 + (", dense final step per stage)" if prepared.effective_sla_preset == "Quality" else ")")
             )
-        if prepared.effective_cache_mode.lower() == "firstblockcache":
+        if prepared.effective_cache_mode.lower() == "accelerator":
+            accel_scope = ""
+            if request.finishing.latent_upscale:
+                effective_refine_steps = (
+                    3
+                    if prepared.refinement_variant in H3_REGENERATE_MODELS
+                    else int(request.finishing.latent_upscale_refine_steps)
+                )
+                accel_scope = (
+                    ", Stage 1 + Stage 2"
+                    if effective_refine_steps >= 3
+                    else ", Stage 1 only (Stage 2 skipped for <3 refine steps)"
+                )
+            cache_status = (
+                f"MiniMax H3 Accelerator ({request.sampling.accelerator_preset}{accel_scope})"
+            )
+        elif prepared.effective_cache_mode.lower() == "firstblockcache":
             cache_status = (
                 f"FirstBlockCache {request.sampling.fbcache_preset} "
                 f"(threshold={float(request.sampling.fbcache_threshold):.3f}, "

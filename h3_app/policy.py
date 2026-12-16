@@ -558,7 +558,7 @@ def resolve_cache_policy(cache_mode: str, *, use_turbo: bool) -> tuple[str, str 
     """Allow opt-in Turbo accelerators with quality warnings."""
     requested = str(cache_mode).strip()
     normalized = requested.lower()
-    if not use_turbo or normalized == "off":
+    if not use_turbo or normalized in {"off", "accelerator"}:
         return requested, None
     if normalized == "spectrum":
         return requested, (

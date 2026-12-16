@@ -177,8 +177,8 @@ backends; GPU inference and deployment are validated separately.
 - Hardware-aware ComfyUI memory mode selection
 - One-click model unloading and VRAM cache release from the UI
 - Default-on **CodecOPSD** reference token pruning for MiniMax H3 Ref2VA visual references and Ref2VA Storyboard scenes (rank-128 reference-row LoRA, lazy-downloaded on first use, with BF16 VLM token pruning)
-- Spectrum v0.2.30 in legacy mode as the normal-generation default and experimental Turbo option
-- FirstBlockCache and native ComfyUI EasyCache alternatives
+- **MiniMax H3 Accelerator** (`Balanced` default, `Max Speed`, `Reference Cache Only`) combining Residual Forecast with mixed-precision Reference Cache, active across 8-step Turbo, >15 s sequential context windows, and Stage 1 of native latent upscale (plus Stage 2 at ≥3 refine steps)
+- Spectrum v0.2.30, FirstBlockCache, and native ComfyUI EasyCache alternatives
 - Matching local and Modal deployment paths
 - Version-aware, resumable Hugging Face model provisioning
 

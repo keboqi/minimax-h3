@@ -60,6 +60,7 @@ def graph_options(
         sol_step_off=float(request.sampling.sol_step_off),
         sol_sink_tokens=int(request.sampling.sol_sink_tokens),
         cache_mode=prepared.effective_cache_mode,
+        accelerator_preset=str(request.sampling.accelerator_preset),
         fbcache_preset=str(request.sampling.fbcache_preset),
         fbcache_threshold=float(request.sampling.fbcache_threshold),
         fbcache_start=float(request.sampling.fbcache_start),

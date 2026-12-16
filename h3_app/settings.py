@@ -180,7 +180,8 @@ class GenerationRequest:
     generation_mode: str = "Turbo"
     mode: str = "Text to video"
     model_profile: str = PRESET_MODEL_PROFILES[DEFAULT_PRESET]
-    cache_mode: str = "Spectrum"
+    cache_mode: str = "Accelerator"
+    accelerator_preset: str = "Balanced"
     use_trt_vae: bool = False
     use_int8_vae: bool = False
     use_lynnreal_vae: bool = False
@@ -424,14 +425,20 @@ def resolve_settings(
     if sampling.stage_model_offload and context.memory_profile == "gpu-only":
         issues.append("Stage offload requires restarting ComfyUI in Dynamic VRAM mode.")
     cache = request.cache_mode
-    if finishing.latent_upscale:
+    is_h3_accelerator = str(cache).strip().lower() == "accelerator"
+    if finishing.latent_upscale and not is_h3_accelerator:
         cache = adjusted(
             "cache_mode",
             cache,
             "Off",
             "Native refinement uses two samplers; acceleration cannot share cache state across them.",
         )
-    if fmt != "Image" and output.duration > H3_SINGLE_WINDOW_MAX_SECONDS and cache != "Off":
+    if (
+        fmt != "Image"
+        and output.duration > H3_SINGLE_WINDOW_MAX_SECONDS
+        and cache != "Off"
+        and not is_h3_accelerator
+    ):
         cache = adjusted(
             "cache_mode",
             cache,
@@ -482,7 +489,7 @@ def resolve_settings(
                 issues.append(
                     f"Temporal repair steps must be a whole number between {t_low} and {t_high}."
                 )
-            if cache != "Off":
+            if cache != "Off" and str(cache).strip().lower() != "accelerator":
                 cache = adjusted(
                     "cache_mode",
                     cache,
@@ -652,6 +659,17 @@ def resolve_settings(
                 "Off",
                 "Sampling cache acceleration is disabled while CodecOPSD reference pruning is enabled.",
             )
+    from .catalog import H3_ACCELERATOR_PRESETS
+
+    accelerator_preset = str(request.accelerator_preset or "Balanced").strip()
+    if str(cache).strip().lower() != "accelerator":
+        inactive.add("accelerator_preset")
+    elif accelerator_preset not in H3_ACCELERATOR_PRESETS:
+        issues.append(
+            "MiniMax H3 Accelerator preset must be one of: "
+            + ", ".join(H3_ACCELERATOR_PRESETS)
+            + "."
+        )
     try:
         decoders = resolve_decoders(
             fmt,
@@ -675,6 +693,11 @@ def resolve_settings(
         finishing=finishing,
         generation_mode=generation_mode,
         cache_mode=cache,
+        accelerator_preset=(
+            accelerator_preset
+            if accelerator_preset in H3_ACCELERATOR_PRESETS
+            else request.accelerator_preset
+        ),
         semantic_bridge=bridge,
         codecopsd=codecopsd,
         codecopsd_pruning=codecopsd_pruning if codecopsd_pruning in CODECOPSD_PRUNING_CHOICES else request.codecopsd_pruning,

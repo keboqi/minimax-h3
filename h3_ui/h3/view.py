@@ -40,6 +40,7 @@ class H3View:
     sla_settings: gr.components.Component
     sol_settings: gr.components.Component
     sol_quality_settings: gr.components.Component
+    accelerator_settings: gr.components.Component
     fbcache_settings: gr.components.Component
     easycache_settings: gr.components.Component
     finishing_section: gr.components.Component
@@ -49,6 +50,7 @@ class H3View:
     image_edit_size: gr.components.Component
     batch_count: gr.components.Component
     cache_mode: gr.components.Component
+    accelerator_preset: gr.components.Component
     codecopsd: gr.components.Component
     codecopsd_drop_rate: gr.components.Component
     codecopsd_pruning: gr.components.Component

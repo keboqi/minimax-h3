@@ -13,6 +13,7 @@ from h3_app.catalog import (
     CHUNK_FEED_FORWARD_NODE,
     CORE_SAMPLER_NODE,
     CORE_LORA_LOADER_NODE,
+    DEFAULT_H3_ACCELERATOR_PRESET,
     DEFAULT_IMAGE_FRAMES,
     DEFAULT_IMAGE_VAE,
     DEFAULT_RESULT_FORMAT,
@@ -22,6 +23,8 @@ from h3_app.catalog import (
     PIKA_FLEX,
     PIKA_FLEX_SIGMAS,
     FUSED_MODULATION_NODE,
+    H3_ACCELERATOR_NODE,
+    H3_ACCELERATOR_PRESETS,
     H3_CODECOPSD_ENCODE_NODE,
     H3_CODECOPSD_LORA_NODE,
     H3_COMBINE_AV_LATENT_NODE,
@@ -257,7 +260,9 @@ def add_model_stack(
         raise H3Error(
             "CodecOPSD bypasses Sol-Attn's attn.forward hook; use SLA, Veda, Sage 2, Kitchen, or PyTorch."
         )
-    if use_codecopsd and str(cache_mode).strip().lower() in {"firstblockcache", "spectrum", "easycache"}:
+    if use_codecopsd and str(cache_mode).strip().lower() in {
+        "accelerator", "firstblockcache", "spectrum", "easycache",
+    }:
         raise H3Error(
             "Sampling cache acceleration is incompatible with CodecOPSD reference pruning."
         )
@@ -756,6 +761,34 @@ def add_refinement_schedule(
     return refine_sigmas_ref, refinement_sampler
 
 
+def _add_h3_accelerator(
+    graph: Graph,
+    model_ref: list[Any],
+    *,
+    preset: str = DEFAULT_H3_ACCELERATOR_PRESET,
+    available_nodes: set[str] | None = None,
+) -> list[Any]:
+    selected = str(preset or DEFAULT_H3_ACCELERATOR_PRESET).strip()
+    if selected not in H3_ACCELERATOR_PRESETS:
+        raise H3Error(
+            "Unknown MiniMax H3 Accelerator preset. Choose one of: "
+            + ", ".join(H3_ACCELERATOR_PRESETS)
+            + "."
+        )
+    if available_nodes is not None and H3_ACCELERATOR_NODE not in available_nodes:
+        raise H3Error(
+            "MiniMax H3 Accelerator was requested, but MiniMaxH3Accelerator is not "
+            "loaded. Re-run setup_h3.py and restart ComfyUI."
+        )
+    return Graph.out(
+        graph.add(
+            H3_ACCELERATOR_NODE,
+            model=model_ref,
+            preset=selected,
+        )
+    )
+
+
 def _add_context_windows(
     graph: Graph,
     model_ref: list[Any],
@@ -935,6 +968,9 @@ def finish_sampling(
     noise_ref: list[Any] | None = None,
     prepare_refinement: Callable[[list[Any]], list[Any]] | None = None,
     context_windows: dict[str, Any] | None = None,
+    cache_mode: str = "Off",
+    accelerator_preset: str = DEFAULT_H3_ACCELERATOR_PRESET,
+    available_nodes: set[str] | None = None,
 ) -> None:
     result_format = normalize_result_format(result_format)
     use_temporal_upscale = temporal_upscale_model_name is not None and result_format == "Video"
@@ -980,6 +1016,7 @@ def finish_sampling(
             )
     if refinement_variant in H3_REGENERATE_MODELS:
         latent_upscale_refine_steps = 3
+    use_h3_accelerator = str(cache_mode).strip().lower() == "accelerator"
     noise_ref = noise_ref or Graph.out(graph.add("RandomNoise", noise_seed=int(seed)))
     stage1_model_ref = model_ref
     if context_windows is not None:
@@ -991,6 +1028,13 @@ def finish_sampling(
             fuse_method=context_windows["fuse_method"],
             sequential_steps=context_windows["sequential_steps"],
             carry_frames=context_windows["carry_frames"],
+        )
+    if use_h3_accelerator:
+        stage1_model_ref = _add_h3_accelerator(
+            graph,
+            stage1_model_ref,
+            preset=accelerator_preset,
+            available_nodes=available_nodes,
         )
     refinement_model_ref = (
         h3_refinement_attention_model(
@@ -1017,6 +1061,15 @@ def finish_sampling(
                 sequential_steps=0,
                 carry_frames=context_windows["carry_frames"],
             )
+        # Skip Stage 2 below 3 refine steps: Residual Forecast is inactive <= 6 steps,
+        # and Ref-KV captures at step 1 with zero replay steps on a 1–2 step pass.
+        if use_h3_accelerator and int(latent_upscale_refine_steps) >= 3:
+            refinement_model_ref = _add_h3_accelerator(
+                graph,
+                refinement_model_ref,
+                preset=accelerator_preset,
+                available_nodes=available_nodes,
+            )
     guider = None
     if not (use_temporal_upscale and latent_upscale_model_name is not None):
         guider = graph.add(
@@ -1037,8 +1090,11 @@ def finish_sampling(
         sigmas = graph.add("ManualSigmas", sigmas=PIKA_FLEX_SIGMAS)
     else:
         sigmas = graph.add(
-            "BasicScheduler", model=model_ref, scheduler=scheduler,
-            steps=int(steps), denoise=1.0,
+            "BasicScheduler",
+            model=stage1_model_ref if use_h3_accelerator else model_ref,
+            scheduler=scheduler,
+            steps=int(steps),
+            denoise=1.0,
         )
     if latent_upscale_model_name is not None:
         if initial_conditioning_ref is None or initial_latent_ref is None:
@@ -1356,6 +1412,7 @@ class H3GraphOptions:
     continuation_frames: int = 39
     latent_output_prefix: str | None = None
     output_prefix: str | None = None
+    accelerator_preset: str = DEFAULT_H3_ACCELERATOR_PRESET
 
 
 FL2VA_ONLY_OPTIONS = frozenset({"semantic_bridge", "semantic_bridge_alpha"})
@@ -1466,7 +1523,7 @@ def _build_h3_graph(
         latent_upscale=o.latent_upscale_model_name is not None,
         turbo_variant=active_turbo,
     )
-    if context_windows is not None and str(o.cache_mode).strip().lower() != "off":
+    if context_windows is not None and str(o.cache_mode).strip().lower() not in {"off", "accelerator"}:
         o = replace(o, cache_mode="Off")
     graph = Graph()
     model_ref, clip_ref, video_vae_ref, audio_vae_ref = _add_options_model_stack(
@@ -1665,6 +1722,9 @@ def _build_h3_graph(
         continuation_frames=o.continuation_frames,
         latent_output_prefix=o.latent_output_prefix,
         context_windows=context_windows,
+        cache_mode=o.cache_mode,
+        accelerator_preset=o.accelerator_preset,
+        available_nodes=o.available_nodes,
     )
     return graph.nodes
 
@@ -1865,7 +1925,7 @@ def build_remake_graph(
     context_windows = remake_context_window_plan(
         int(frames), latent_upscale=o.latent_upscale_model_name is not None,
     )
-    if context_windows is not None and str(o.cache_mode).strip().lower() != "off":
+    if context_windows is not None and str(o.cache_mode).strip().lower() not in {"off", "accelerator"}:
         o = replace(o, cache_mode="Off")
     graph = Graph()
     model_ref, clip_ref, video_vae_ref, audio_vae_ref = _add_options_model_stack(
@@ -1961,6 +2021,9 @@ def build_remake_graph(
         noise_ref=Graph.out(noise),
         prepare_refinement=lambda latent: hold_frames(Graph.out(graph.add("RemakeHoldAudio", latent=latent))),
         context_windows=context_windows,
+        cache_mode=o.cache_mode,
+        accelerator_preset=o.accelerator_preset,
+        available_nodes=o.available_nodes,
     )
     return graph.nodes
 
@@ -2077,7 +2140,9 @@ def required_nodes_for(
         common.add(H3_CONTEXT_WINDOWS_NODE)
     if "convrot" in model_filename.lower():
         common.add(CHUNK_FEED_FORWARD_NODE)
-    if str(cache_mode).strip().lower() == "firstblockcache":
+    if str(cache_mode).strip().lower() == "accelerator":
+        common.add(H3_ACCELERATOR_NODE)
+    elif str(cache_mode).strip().lower() == "firstblockcache":
         common.add("H3FirstBlockCache")
     elif str(cache_mode).strip().lower() == "spectrum":
         common.add("SpectrumApplyMiniMaxH3")

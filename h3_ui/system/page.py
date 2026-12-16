@@ -222,6 +222,7 @@ def parse_backend_status(detail: str, *, cpu_only: bool | None = None) -> dict[s
                 {"label": "Memory profile", "value": "CPU only"},
                 {"label": "FirstBlockCache", "value": "Unavailable"},
                 {"label": "EasyCache", "value": "Unavailable"},
+                {"label": "H3 Accelerator", "value": "Unavailable"},
                 {"label": "Spectrum accelerator", "value": "Unavailable"},
             ],
             "profiles": [],
@@ -272,6 +273,7 @@ def parse_backend_status(detail: str, *, cpu_only: bool | None = None) -> dict[s
                 k, v = part.split(":", 1)
                 kv[k.strip().lower()] = v.strip()
 
+        accelerator = "Unavailable"
         spectrum = "Unavailable"
         profiles: list[dict[str, str]] = []
         for line in lines[1:]:
@@ -279,7 +281,9 @@ def parse_backend_status(detail: str, *, cpu_only: bool | None = None) -> dict[s
             if match:
                 name = match.group(1).strip()
                 info = match.group(2).replace("`", "").strip()
-                if name.lower() == "spectrum accelerator":
+                if name.lower() == "h3 accelerator":
+                    accelerator = _cap_value(info)
+                elif name.lower() == "spectrum accelerator":
                     spectrum = _cap_value(info)
                 else:
                     profiles.append({"name": name, "detail": info})
@@ -292,6 +296,7 @@ def parse_backend_status(detail: str, *, cpu_only: bool | None = None) -> dict[s
             {"label": "Memory profile", "value": _cap_value(kv.get("memory"))},
             {"label": "FirstBlockCache", "value": _cap_value(kv.get("firstblockcache"))},
             {"label": "EasyCache", "value": _cap_value(kv.get("easycache"))},
+            {"label": "H3 Accelerator", "value": accelerator},
             {"label": "Spectrum accelerator", "value": spectrum},
         ]
         return {
@@ -323,6 +328,7 @@ def parse_backend_status(detail: str, *, cpu_only: bool | None = None) -> dict[s
             {"label": "Memory profile", "value": "—"},
             {"label": "FirstBlockCache", "value": "Unavailable"},
             {"label": "EasyCache", "value": "Unavailable"},
+            {"label": "H3 Accelerator", "value": "Unavailable"},
             {"label": "Spectrum accelerator", "value": "Unavailable"},
         ],
         "profiles": [],

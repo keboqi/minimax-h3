@@ -546,24 +546,45 @@ def _resolve_attention(
     effective_cache_mode, cache_note = resolve_cache_policy(
         effective.cache_mode, use_turbo=use_turbo
     )
+    is_h3_accelerator = effective_cache_mode.lower() == "accelerator"
     if use_codecopsd and effective_cache_mode.lower() != "off":
         cache_note = (
             f"{effective_cache_mode} was disabled because sampling cache acceleration "
             "is incompatible with CodecOPSD reference pruning."
         )
         effective_cache_mode = "Off"
-    if (request.finishing.latent_upscale or request.finishing.temporal_latent_upscale) and effective_cache_mode.lower() != "off":
+        is_h3_accelerator = False
+    if (
+        (request.finishing.latent_upscale or request.finishing.temporal_latent_upscale)
+        and effective_cache_mode.lower() != "off"
+        and not is_h3_accelerator
+    ):
         cache_note = (
             f"{effective_cache_mode} was disabled because cache state is not "
             "safe across multi-pass generation and refinement samplers."
         )
         effective_cache_mode = "Off"
-    if use_context_windows and effective_cache_mode.lower() != "off":
+    if (
+        use_context_windows
+        and effective_cache_mode.lower() != "off"
+        and not is_h3_accelerator
+    ):
         cache_note = (
             f"{effective_cache_mode} was disabled because long videos (>15 s) use "
             "sequential context windows and cannot share cache state across windows."
         )
         effective_cache_mode = "Off"
+    if (
+        is_h3_accelerator
+        and effective_sla
+        and effective_sla_preset == "Spark"
+        and str(request.sampling.accelerator_preset).strip() == "Reference Cache Only"
+    ):
+        cache_note = (
+            "SLA Spark uses per-block replacements, so Reference Cache Only is "
+            "bypassed automatically; use SLA Balanced/Fast/Quality or dense attention "
+            "for reference caching, or switch Accelerator preset to Balanced."
+        )
     return _Attention(effective_sol, packed_tokens, sol_reason, effective_sage, effective_sla, effective_veda,
                       effective_sla_preset, effective_sla_inputs, effective_cache_mode, cache_note)
 

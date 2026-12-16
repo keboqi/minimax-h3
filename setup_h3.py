@@ -44,6 +44,8 @@ from h3_sources import (
     FACE_REFINE_REPO,
     SPECTRUM_REF,
     SPECTRUM_REPO,
+    H3_ACCELERATOR_REF,
+    H3_ACCELERATOR_REPO,
     SPECTRUM_QWEN_REF,
     SPECTRUM_QWEN_REPO,
     QWEN35_H3_REF,
@@ -975,6 +977,7 @@ def sync_external_nodes(
     sla = comfy / "custom_nodes" / "ComfyUI-PlagueKind-Nodes"
     veda = comfy / "custom_nodes" / "Veda-on-ComfyUI"
     spectrum = comfy / "custom_nodes" / "ComfyUI-Spectrum-MiniMax-H3"
+    h3_accelerator = comfy / "custom_nodes" / "ComfyUI-MiniMaxH3-Accelerator"
     spectrum_qwen = comfy / "custom_nodes" / "ComfyUI-Spectrum-Qwen-Proper"
     trt_vae = comfy / "custom_nodes" / "ComfyUI-H3VAE_TRT"
     larry_turbo = comfy / "custom_nodes" / "ComfyUI-MiniMax-H3-Turbo"
@@ -1018,6 +1021,7 @@ def sync_external_nodes(
         (FACE_REFINE_REPO, comfy / "custom_nodes" / "ComfyUI-H3-FaceRefine", FACE_REFINE_REF,
          ("__init__.py", "nodes.py")),
         (SPECTRUM_REPO, spectrum, SPECTRUM_REF, ("__init__.py",)),
+        (H3_ACCELERATOR_REPO, h3_accelerator, H3_ACCELERATOR_REF, ("__init__.py", "ref_kv_cache.py")),
         (SPECTRUM_QWEN_REPO, spectrum_qwen, SPECTRUM_QWEN_REF, ("__init__.py", "nodes.py")),
         (SPECTRUM_MOSS_REPO, comfy / "custom_nodes" / "ComfyUI-Spectrum-MOSS", SPECTRUM_MOSS_REF,
          ("__init__.py", "nodes.py")),

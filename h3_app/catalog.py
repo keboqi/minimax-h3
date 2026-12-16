@@ -134,7 +134,16 @@ DEFAULT_FBCACHE_MAX_HITS = 2
 DEFAULT_FBCACHE_TEMPORAL_GUARD = True
 
 
-DEFAULT_ACCELERATOR = "Spectrum"
+H3_ACCELERATOR_PRESETS = ("Balanced", "Max Speed", "Reference Cache Only")
+
+
+DEFAULT_H3_ACCELERATOR_PRESET = "Balanced"
+
+
+CACHE_MODE_CHOICES = ("Accelerator", "Spectrum", "FirstBlockCache", "EasyCache", "Off")
+
+
+DEFAULT_ACCELERATOR = "Accelerator"
 
 
 DEFAULT_SLA_PRESET = "Balanced"
@@ -624,6 +633,9 @@ FUSED_MODULATION_NODE = "MiniMaxH3FusedModulation"
 CHUNK_FEED_FORWARD_NODE = "MiniMaxH3ChunkFeedForward"
 
 
+H3_ACCELERATOR_NODE = "MiniMaxH3Accelerator"
+
+
 SEEDVR2_UPSCALE = "SeedVR2 2x"
 RELAYVSR_2X = "RelayVSR 2x"
 RELAYVSR_4X = "RelayVSR 4x"
@@ -887,6 +899,7 @@ UI_DEFAULTS = {
     "sol_exact_mode": _DEFAULT_SAMPLING.sol_exact_mode,
     "sol_dense_steps": _DEFAULT_SAMPLING.sol_dense_steps,
     "cache_mode": DEFAULT_ACCELERATOR,
+    "accelerator_preset": DEFAULT_H3_ACCELERATOR_PRESET,
     "fbcache_preset": DEFAULT_FBCACHE_PRESET,
     "fbcache_threshold": DEFAULT_FBCACHE_THRESHOLD,
     "fbcache_start": DEFAULT_FBCACHE_START,

@@ -147,6 +147,7 @@ class SettingsTests(unittest.TestCase):
     def test_manual_and_required_changes_are_distinct(self):
         r = GenerationRequest(
             preset="Fast",
+            cache_mode="Spectrum",
             sampling=replace(
                 preset_settings("Fast", "Turbo"), steps=8, text_encoder="BF16"
             )

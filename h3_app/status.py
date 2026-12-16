@@ -146,6 +146,7 @@ def node_stage(class_type: str, workflow_classes: set[str] | None = None) -> str
         FUSED_MODULATION_NODE,
         CHUNK_FEED_FORWARD_NODE,
         H3_CODECOPSD_LORA_NODE,
+        "MiniMaxH3Accelerator",
         "SpectrumApplyMiniMaxH3",
         "H3FirstBlockCache",
         "EasyCache",
