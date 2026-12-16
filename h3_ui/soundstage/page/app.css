@@ -797,19 +797,36 @@ button.link { padding: 0; border: 0; background: none; color: var(--accent); fon
 .video-stage { position: relative; overflow: hidden; border-radius: 10px; background: #000; aspect-ratio: 16 / 9;
   width: 100%; max-height: 260px; margin: 0; container-type: inline-size; }
 .video-stage.portrait { aspect-ratio: 9 / 16; width: 100%; max-height: 320px; margin: 0; }
-.player:fullscreen { display: grid; grid-template-rows: auto minmax(0, 1fr); border: 0; border-radius: 0; padding: 10px 16px; gap: 10px; }
-.player:fullscreen .player-head { flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.player:fullscreen { position: relative; display: block; width: 100%; height: 100%; border: 0; border-radius: 0; padding: 0; gap: 0; background: #000; overflow: hidden; }
+.player:fullscreen .player-head { position: absolute; top: 0; left: 0; right: 0; z-index: 20; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 16px;
+  background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(12px);
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  transition: opacity .24s ease, transform .24s ease; }
 .player:fullscreen .player-title { flex: 0 1 240px; }
 .player:fullscreen .player-head-spacer,
 .player:fullscreen .player-head-actions { display: none; }
 .player:fullscreen .compact-scrub-wrap { display: flex; flex: 1 1 280px; min-width: 0; padding: 7px 12px; justify-content: center; }
 .player:fullscreen .compact-scrub-head { display: none; }
-.player:fullscreen .player-deck { display: flex; flex: 1; min-height: 0; }
-.player:fullscreen .video-area { flex: 1; width: auto; max-width: none; container-type: size; display: grid; grid-template-rows: minmax(0, 1fr) auto; place-items: center; gap: 8px; background: #000; border-radius: 8px; padding-bottom: 8px; }
-.player:fullscreen .video-stage { width: min(100cqw, calc((100cqh - 52px) * 16 / 9)); max-height: 100%; border-radius: 0; }
-.player:fullscreen .video-stage.portrait { width: min(100cqw, calc((100cqh - 52px) * 9 / 16)); max-height: 100%; }
-.player:fullscreen .stage-controls { justify-self: center; width: auto; }
+.player:fullscreen .player-deck { display: flex; width: 100%; height: 100%; min-height: 0; }
+.player:fullscreen .video-area,
+.player:fullscreen .video-area.is-portrait { position: relative; flex: 1 1 auto; width: 100%; height: 100%; max-width: none; container-type: size;
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); place-items: center; gap: 0;
+  background: #000; border-radius: 0; padding: 0; }
+.player:fullscreen .video-stage { width: min(100cqw, calc(100cqh * 16 / 9)); height: auto; max-height: 100cqh; border-radius: 0; margin: 0; justify-self: center; align-self: center; }
+.player:fullscreen .video-stage.portrait { width: min(100cqw, calc(100cqh * 9 / 16)); height: auto; max-height: 100cqh; margin: 0; }
+.player:fullscreen .stage-controls { position: absolute; left: 0; right: 0; bottom: 14px; z-index: 20; margin-inline: auto; width: fit-content; max-width: calc(100% - 28px);
+  justify-content: center; background: color-mix(in srgb, var(--raised) 90%, transparent); backdrop-filter: blur(12px);
+  border-color: color-mix(in srgb, var(--line) 80%, transparent); box-shadow: 0 8px 28px rgba(0, 0, 0, .42);
+  transition: opacity .24s ease, transform .24s ease; }
 .player:fullscreen .player-timeline-wrap { display: none; }
+.player:fullscreen.is-fs-idle,
+.player:fullscreen.is-fs-idle * { cursor: none !important; }
+.player:fullscreen.is-fs-idle .player-head { opacity: 0; transform: translateY(-100%); pointer-events: none; }
+.player:fullscreen.is-fs-idle .stage-controls { opacity: 0; transform: translateY(calc(100% + 18px)); pointer-events: none; }
+@media (prefers-reduced-motion: reduce) {
+  .player:fullscreen .player-head,
+  .player:fullscreen .stage-controls { transition: none; }
+}
 .video-stage video { display: block; width: 100%; height: 100%; object-fit: contain; cursor: pointer; }
 /* The stills: the current shot behind, the next dissolving in over it. */
 .stills { position: absolute; inset: 0; z-index: 1; isolation: isolate; cursor: pointer; }

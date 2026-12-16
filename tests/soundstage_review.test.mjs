@@ -4,6 +4,7 @@ import {createMix, lineTakes} from "../h3_ui/soundstage/page/mix.js";
 import {interruptedRun} from "../h3_ui/soundstage/page/transport.js";
 import {createProjects} from "../h3_ui/soundstage/page/project.js";
 import {createLibrary} from "../h3_ui/soundstage/page/library.js";
+import {bindFullscreen} from "../h3_ui/soundstage/page/fullscreen.js";
 
 test("overlapping dialogue selects only its own speaker's take", () => {
   const a = {key: "a", speaker: "A", text: "Opening", start: 0, end: 5};
@@ -555,5 +556,103 @@ test("fullscreen moves compact timeline into player-head before rate button and 
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
     globalThis.requestAnimationFrame = prevRaf;
+  }
+});
+
+test("bindFullscreen auto-hides chrome and cursor when idle, wakes on move, and stays visible over controls", async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const makeBus = () => {
+    const map = new Map();
+    return {
+      addEventListener(type, fn) {
+        if (!map.has(type)) map.set(type, []);
+        map.get(type).push(fn);
+      },
+      emit(type, event = {}) {
+        for (const fn of map.get(type) || []) fn(event);
+      },
+    };
+  };
+  const docBus = makeBus();
+  const winBus = makeBus();
+  const viewBus = makeBus();
+  const classes = new Set();
+  const view = {
+    classList: {
+      toggle(name, force) {
+        if (force) classes.add(name);
+        else classes.delete(name);
+      },
+      has(name) { return classes.has(name); },
+    },
+    requestFullscreen() {},
+    addEventListener: viewBus.addEventListener,
+  };
+  const button = {hidden: true, textContent: "", addEventListener() {}};
+  const stageTarget = {closest: () => null};
+  const barTarget = {closest: (sel) => (sel.includes(".stage-controls") ? {} : null)};
+
+  globalThis.document = {
+    fullscreenEnabled: true,
+    fullscreenElement: null,
+    activeElement: null,
+    addEventListener: docBus.addEventListener,
+  };
+  globalThis.window = {addEventListener: winBus.addEventListener};
+
+  try {
+    const controller = new AbortController();
+    bindFullscreen(view, button, () => {}, controller.signal, {idleMs: 30});
+    assert.equal(classes.has("is-fs-idle"), false);
+
+    // Enter fullscreen: starts visible, then auto-hides after idle timeout.
+    globalThis.document.fullscreenElement = view;
+    viewBus.emit("fullscreenchange");
+    assert.equal(button.textContent, "Exit fullscreen");
+    assert.equal(classes.has("is-fs-idle"), false);
+    await wait(50);
+    assert.equal(classes.has("is-fs-idle"), true);
+
+    // Real pointer movement wakes chrome; synthetic 0px move while idle does not.
+    viewBus.emit("pointermove", {clientX: 200, clientY: 200, target: stageTarget});
+    assert.equal(classes.has("is-fs-idle"), false);
+    await wait(50);
+    assert.equal(classes.has("is-fs-idle"), true);
+    viewBus.emit("mousemove", {clientX: 200, clientY: 200, target: stageTarget});
+    assert.equal(classes.has("is-fs-idle"), true);
+    viewBus.emit("pointermove", {clientX: 212, clientY: 200, target: stageTarget});
+    assert.equal(classes.has("is-fs-idle"), false);
+
+    // Hovering over top/bottom bar keeps chrome visible while idle.
+    viewBus.emit("pointermove", {clientX: 220, clientY: 700, target: barTarget});
+    await wait(50);
+    assert.equal(classes.has("is-fs-idle"), false);
+
+    // Dragging a control keeps chrome visible even if pointer moves off bar, until pointerup.
+    viewBus.emit("pointerdown", {clientX: 220, clientY: 700, target: barTarget});
+    viewBus.emit("pointerleave");
+    await wait(50);
+    assert.equal(classes.has("is-fs-idle"), false);
+    winBus.emit("pointerup", {target: stageTarget});
+    await wait(50);
+    assert.equal(classes.has("is-fs-idle"), true);
+
+    // Keyboard shortcut wakes chrome and re-hides after idle.
+    docBus.emit("keydown", {key: " "});
+    assert.equal(classes.has("is-fs-idle"), false);
+    await wait(50);
+    assert.equal(classes.has("is-fs-idle"), true);
+
+    // Exiting fullscreen immediately restores chrome and cursor.
+    globalThis.document.fullscreenElement = null;
+    viewBus.emit("fullscreenchange");
+    assert.equal(button.textContent, "Fullscreen");
+    assert.equal(classes.has("is-fs-idle"), false);
+    controller.abort();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
   }
 });
