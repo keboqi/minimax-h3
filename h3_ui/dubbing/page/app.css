@@ -223,7 +223,7 @@ details.sub > summary { cursor: pointer; min-height: 28px; display: flex; align-
 .lang-pill:hover { border-color: var(--accent); color: var(--text); }
 .banner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 9px 20px; background: var(--info-bg); color: var(--info); border-bottom: 1px solid var(--line); font-size: 14px; }
 .banner span { flex: 1 1 480px; }
-.screen { padding: 20px 24px 36px; max-width: 1480px; margin: 0 auto; }
+.screen { padding: 20px 24px 36px; width: 100%; }
 .toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); max-width: min(560px, calc(100vw - 32px)); padding: 10px 16px; border-radius: 10px; background: var(--text); color: var(--bg); font-size: 14px; box-shadow: 0 8px 24px rgba(0, 0, 0, .2); z-index: 60; }
 .toast.error { background: var(--flag); color: #fff; }
 dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--text); padding: 20px; width: min(420px, calc(100vw - 32px)); }
@@ -512,7 +512,7 @@ li.active .h3-word:not(.spoken) { color: var(--muted); }
 
 
 /* Step 4 · Independent Lip Sync Workbench */
-.ls-workspace { max-width: 1440px; width: 100%; margin: 0 auto; }
+.ls-workspace { width: 100%; }
 .ls-stage-bar { overflow: hidden; }
 .ls-command-row {
   display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px;

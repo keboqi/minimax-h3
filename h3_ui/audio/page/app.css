@@ -230,13 +230,11 @@ html[data-framed="true"] .studio-shell { min-height: 0; }
 /* Studio: rail · composer · results */
 .workarea {
   display: grid;
-  grid-template-columns: 212px minmax(0, 1fr) minmax(320px, 410px);
+  grid-template-columns: 212px minmax(0, 1fr) minmax(320px, clamp(410px, 26vw, 540px));
   align-items: start;
   gap: 16px;
   padding: 16px 20px 28px;
-  max-width: 1720px;
   width: 100%;
-  margin: 0 auto;
 }
 
 /* Rail: tools grouped by intent */

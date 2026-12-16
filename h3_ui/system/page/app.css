@@ -119,9 +119,7 @@ a:hover { text-decoration: underline; }
 
 .app {
   width: 100%;
-  max-width: 1440px;
-  margin: 0 auto;
-  padding: 16px clamp(8px, 2vw, 28px) 32px;
+  padding: 16px clamp(8px, 1.5vw, 24px) 32px;
   display: flex;
   flex-direction: column;
   gap: 16px;

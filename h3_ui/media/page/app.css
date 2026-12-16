@@ -99,7 +99,7 @@ details summary:hover { color: var(--text); }
 pre { margin: 8px 0 0; padding: 10px; max-height: 240px; overflow: auto; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
 
 /* App Shell & Unified Command Bar */
-.app { display: flex; flex-direction: column; gap: 12px; padding: 6px 14px 24px; max-width: 1800px; margin: 0 auto; }
+.app { display: flex; flex-direction: column; gap: 12px; width: 100%; padding: 6px 14px 24px; }
 .topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 10px 14px; }
 .brand { display: flex; align-items: center; gap: 9px; margin-right: 2px; }
 .brand-mark { width: 32px; height: 32px; border-radius: 8px; background: var(--soft); border: 1px solid var(--dash); color: var(--ink); display: inline-flex; align-items: center; justify-content: center; flex: none; }

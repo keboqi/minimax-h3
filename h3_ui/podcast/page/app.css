@@ -404,7 +404,7 @@ textarea { resize: vertical; line-height: 1.5; }
 .studio-shell {
   display: flex; flex-direction: column;
   padding: 16px 20px 26px; flex: 1; min-height: 0;
-  max-width: 1600px; width: 100%; margin: 0 auto;
+  width: 100%;
 }
 .studio-stage { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 

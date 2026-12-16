@@ -354,6 +354,7 @@ div.h3-workspace.column { display: grid; grid-template-columns: auto auto minmax
   .h3-workspace .gr-accordion > button.label-wrap > .icon { transition: none; }
 }
 .h3-workspace .h3-engine-view { padding: 20px; border: 1px solid var(--h3-border); border-radius: 16px; background: var(--h3-surface); }
+.h3-workspace .h3-engine-view:has(iframe) { padding: 0; border: 0; border-radius: 0; background: transparent; }
 .h3-workspace .h3-essentials { border: 1px solid var(--h3-border); border-radius: 12px; padding: 12px; background: var(--h3-surface); }
 .h3-workspace .h3-action-dock { padding: 14px; border: 1px solid var(--h3-border); border-radius: 12px; background: var(--h3-muted-surface); }
 .h3-workspace .h3-generation-buttons { gap: 8px; }
@@ -464,7 +465,7 @@ button.h3-busy { pointer-events: none; opacity: .6; }
 .dark .h3-workspace .h3-gallery-confirm { border-color: #7f2a22; background: #3a1714; }
 .h3-workspace .h3-compare-tray { padding: 16px; gap: 12px; border: 1px solid var(--h3-disclosure-border); border-radius: 12px; background: var(--h3-disclosure); }
 /* System and Jobs share a responsive workspace and use the active Gradio theme. */
-.h3-workspace .h3-ops-page { width: 100%; max-width: 1440px; margin-inline: auto; gap: 16px; padding: 12px clamp(4px, 2vw, 24px) 24px; }
+.h3-workspace .h3-ops-page { width: 100%; gap: 16px; padding: 12px clamp(4px, 2vw, 24px) 24px; }
 .h3-ops-page .h3-ops-hero {
   align-items: center; justify-content: space-between; gap: 14px 20px;
   padding: 22px clamp(14px, 2.5vw, 32px); border: 1px solid var(--h3-disclosure-border);

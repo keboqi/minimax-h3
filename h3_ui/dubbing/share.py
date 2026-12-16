@@ -40,7 +40,7 @@ PAGE_CSS = """
 html, body { height: 100%; margin: 0; }
 body { background: var(--h3-bg); color: var(--h3-text);
   font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif; }
-main { display: flex; flex-direction: column; gap: 10px; height: 100vh; height: 100dvh; max-width: 1500px; margin: 0 auto;
+main { display: flex; flex-direction: column; gap: 10px; height: 100vh; height: 100dvh; width: 100%;
   padding: max(12px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
     max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
 header { flex: none; min-width: 0; }

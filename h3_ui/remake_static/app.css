@@ -128,7 +128,7 @@ details summary:hover { color: var(--text); }
 /* First open / Start screen */
 .start {
   display: flex; flex-direction: column; gap: 22px;
-  max-width: 1240px; margin: 0 auto; padding: 28px 24px 36px;
+  width: 100%; padding: 28px 24px 36px;
 }
 .start-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .start-hero { display: flex; flex-wrap: wrap; gap: 18px; align-items: stretch; }
@@ -210,7 +210,7 @@ details summary:hover { color: var(--text); }
 .states i.failed { background: var(--fail-line); }
 
 /* Editor shell */
-.editor { display: flex; flex-direction: column; gap: 12px; max-width: 1600px; margin: 0 auto; padding: 6px 14px 22px; }
+.editor { display: flex; flex-direction: column; gap: 12px; width: 100%; padding: 6px 14px 22px; }
 .workshop-banner { align-items: center; gap: 10px; border: 1px solid var(--warn-line); }
 .workshop-pill {
   padding: 2px 8px; border-radius: 999px; background: var(--surface);

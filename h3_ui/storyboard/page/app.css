@@ -411,7 +411,7 @@ video::cue(c.translation), video::cue(c.translation:past) { font-size: 0.78em; c
 }
 .workarea.panel-open .stage { display: none; }
 .workarea.panel-open .inspector {
-  flex: 1 1 100%; max-width: 1280px; margin: 18px auto;
+  flex: 1 1 100%; max-width: none; margin: 16px 20px;
   border: 1px solid var(--line); border-radius: 13px; box-shadow: var(--shadow-sm);
 }
 .inspector-head {
@@ -885,7 +885,7 @@ span.link-toggle { cursor: default; }
 @media (prefers-reduced-motion: reduce) { .frame .bar i { animation: none; width: 100%; opacity: .5; } }
 
 /* Start Screen (New Storyboard) */
-.start { max-width: 1380px; min-height: 100vh; margin: 0 auto; display: flex; flex-direction: column; }
+.start { width: 100%; min-height: 100vh; display: flex; flex-direction: column; }
 .start-grid { flex: 1 1 auto; display: flex; flex-wrap: wrap; }
 .start-form { flex: 1.15 1 520px; min-width: 0; display: flex; flex-direction: column; gap: 14px; padding: 22px 24px; }
 .start-form textarea { min-height: 260px; font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 13px; }
