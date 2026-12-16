@@ -112,6 +112,8 @@ def install_avatar_routes(
         return {
             "available": gpu_ok or any(m["available"] for m in base_models) or any_edit_ok,
             "gpu_available": gpu_ok,
+            "decision_available": creator.vh_decision.available(),
+            "default_auto_regenerate": True,
             "has_library": _library() is not None,
             "engine": "Ideogram 4.6 Dev",
             "base_system_prompt": creator.BASE_RIG_SYSTEM_PROMPT,
@@ -356,6 +358,7 @@ def install_avatar_routes(
         name = str(body.get("name") or "AI Host").strip()
         expression_preset = str(body.get("expression_preset") or "full").strip().lower()
         snapback = bool(body.get("snapback", True))
+        auto_regenerate = bool(body.get("auto_regenerate", True))
         seed = int(body.get("seed") if body.get("seed") is not None else -1)
         steps = int(body.get("steps") if body.get("steps") is not None else 12)
         pid = str(body.get("project_id") or "").strip()
@@ -385,6 +388,7 @@ def install_avatar_routes(
                 edit_model=edit_key,
                 pipeline=pipeline,
                 snapback=snapback,
+                auto_regenerate=auto_regenerate,
                 seed=seed,
                 steps=steps,
                 services=gen_services,
@@ -392,10 +396,21 @@ def install_avatar_routes(
                 project=proj,
                 report=_report,
             )
+            dec = entry.get("decision") if isinstance(entry.get("decision"), dict) else None
+            flagged = list((dec or {}).get("flagged_layers") or [])
+            if dec and flagged:
+                status_msg = (
+                    f"Created virtual host '{entry['name']}' (Smart QC {dec.get('score', '?')}/100) — "
+                    f"{len(flagged)} layer{'s' if len(flagged) != 1 else ''} flagged for regeneration in Layer Workbench."
+                )
+            elif dec:
+                status_msg = f"Created virtual host '{entry['name']}' (Smart QC {dec.get('score', '?')}/100 · {dec.get('label', 'OK')})!"
+            else:
+                status_msg = f"Created virtual host '{entry['name']}'!"
             res_payload: dict[str, Any] = {
                 "avatar": entry,
                 "avatars": av_store.list_presets(),
-                "status": f"Created virtual host '{entry['name']}'!",
+                "status": status_msg,
             }
             if pid and target_role and assign is not None:
                 res_payload.update(assign(owner, pid, target_role, entry["id"]))

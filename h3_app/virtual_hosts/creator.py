@@ -21,6 +21,7 @@ from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.podcast import haru_serving
 from h3_app.podcast.schema import atomic_write_json, path_lock
+from . import decision as vh_decision
 from . import nextgen
 from . import store as podcast_avatars
 from .prompts import (
@@ -420,6 +421,7 @@ def build_puppet_from_draft(
     edit_model: str = DEFAULT_EDIT_IMAGE_MODEL,
     pipeline: str = DEFAULT_BUILD_PIPELINE,
     snapback: bool = True,
+    auto_regenerate: bool = True,
     seed: int = -1,
     steps: int = 12,
     services: Any,
@@ -449,6 +451,7 @@ def build_puppet_from_draft(
             sheets, canvas_size, ng_warnings, qa_info = nextgen.run_nextgen_split(
                 source_base,
                 cache_dir=ddir / "nb3_cache",
+                auto_regenerate=bool(auto_regenerate),
                 report=report,
             )
             with Image.open(source_base) as preview_im:
@@ -475,6 +478,8 @@ def build_puppet_from_draft(
             meta["built_avatar_id"] = entry["id"]
             atomic_write_json(meta_path, meta)
         entry["has_sources"] = True
+        if isinstance(qa_info.get("decision"), dict):
+            entry["decision"] = qa_info["decision"]
         avatar_store.prepare_small_textures(entry["id"], puppet_bytes)
         return entry
 
@@ -518,9 +523,24 @@ def build_puppet_from_draft(
             snapback=use_snapback, seed=seed, steps=eff_steps, services=services,
             runtime=runtime, report=report, resume=True,
         )
+        specs = _editable_layer_specs()
+        source_paths_by_key = {k: ddir / specs[k]["filename"] for k in keys if k in specs}
+        retry_seed = -1 if seed < 0 else (int(seed) + 101)
+
+        def _regenerate_one_layer(layer_key: str, repair_note: str) -> Path | None:
+            if layer_key not in specs:
+                return None
+            _render_layers(
+                keys=[layer_key], base=base_png, output=ddir, width=cw, height=ch, edit_model=edit_key,
+                snapback=use_snapback, seed=retry_seed, steps=eff_steps, services=services,
+                runtime=runtime, report=report, note=repair_note, resume=False,
+            )
+            return ddir / specs[layer_key]["filename"]
+
         report("Slicing multiplexed layers & packing .bcpuppet archive…" if is_compact else "Slicing layers & packing .bcpuppet archive…")
+        decision_report: dict[str, Any] | None = None
         try:
-            puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+            puppet_bytes, thumb_webp, decision_report = vh_decision.smart_slice_and_pack(
                 name=display_name,
                 style=style,
                 base_path=base_png,
@@ -529,14 +549,53 @@ def build_puppet_from_draft(
                 lids_path=lids_png,
                 mouth_paths=mouth_paths,
                 expression_paths=expr_paths,
+                auto_regenerate=bool(auto_regenerate),
+                regenerate_fn=_regenerate_one_layer,
+                source_paths_by_key=source_paths_by_key,
+                slice_fn=slice_and_pack_bcpuppet,
+                report=report,
                 **slice_kwargs,
             )
         except LayerQualityError as exc:
-            saved = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.is_file() else {}
-            for key in exc.layers:
-                saved.pop(evict_map.get(key, key), None)
-            atomic_write_json(checkpoint, saved)
-            raise
+            # When Decision 2 smart QC and auto_regenerate are active, retry hard-failed layers once before raising.
+            retry_keys = list(dict.fromkeys(evict_map.get(k, k) for k in exc.layers if evict_map.get(k, k) in specs))
+            if auto_regenerate and vh_decision.available() and retry_keys:
+                report(f"Smart QC: Retrying failed layer(s) ({', '.join(retry_keys)}) once…")
+                try:
+                    _render_layers(
+                        keys=retry_keys, base=base_png, output=ddir, width=cw, height=ch, edit_model=edit_key,
+                        snapback=use_snapback, seed=retry_seed, steps=eff_steps, services=services,
+                        runtime=runtime, report=report,
+                        note="Make the requested facial change clearly visible and cleanly aligned while keeping untouched pixels identical.",
+                        resume=False,
+                    )
+                    puppet_bytes, thumb_webp, decision_report = vh_decision.smart_slice_and_pack(
+                        name=display_name,
+                        style=style,
+                        base_path=base_png,
+                        partmap_path=partmap_png,
+                        bald_path=bald_png,
+                        lids_path=lids_png,
+                        mouth_paths=mouth_paths,
+                        expression_paths=expr_paths,
+                        auto_regenerate=False,
+                        source_paths_by_key=source_paths_by_key,
+                        slice_fn=slice_and_pack_bcpuppet,
+                        report=report,
+                        **slice_kwargs,
+                    )
+                except LayerQualityError as retry_exc:
+                    saved = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.is_file() else {}
+                    for key in retry_exc.layers:
+                        saved.pop(evict_map.get(key, key), None)
+                    atomic_write_json(checkpoint, saved)
+                    raise
+            else:
+                saved = json.loads(checkpoint.read_text(encoding="utf-8")) if checkpoint.is_file() else {}
+                for key in exc.layers:
+                    saved.pop(evict_map.get(key, key), None)
+                atomic_write_json(checkpoint, saved)
+                raise
         entry = avatar_store.import_custom_bcpuppet(f"{display_name}.bcpuppet", puppet_bytes, display_name=display_name)
         podcast_avatars._atomic_write_bytes(avatar_store.custom_dir / f"{entry['id']}.webp", thumb_webp)
         _save_avatar_sources(
@@ -561,6 +620,8 @@ def build_puppet_from_draft(
         atomic_write_json(meta_path, meta)
         checkpoint.unlink(missing_ok=True)
     entry["has_sources"] = True
+    if decision_report is not None:
+        entry["decision"] = decision_report
     avatar_store.prepare_small_textures(entry["id"], puppet_bytes)
     return entry
 
@@ -880,13 +941,45 @@ def list_avatar_source_layers(
     avatar_store: podcast_avatars.PodcastAvatarStore,
     avatar_id: str,
 ) -> dict[str, Any]:
-    """Return metadata, editable source layers, and current bundled `.bcpuppet` cuts for a custom virtual host."""
+    """Return metadata, editable source layers, Decision QC flags, and bundled `.bcpuppet` cuts."""
     entry = avatar_store.get_custom_avatar(avatar_id)
     if entry is None:
         raise H3Error(f"Custom virtual host '{avatar_id}' not found.")
     sdir = avatar_store.sources_dir(avatar_id)
     base_png = sdir / "base.png"
     cuts = _list_bundled_cuts(avatar_store, entry["id"])
+    decision_meta: dict[str, Any] | None = None
+    try:
+        model_data = avatar_store.read_model_json(entry["id"])
+        raw_dec = (model_data.get("quality") or {}).get("decision")
+        if isinstance(raw_dec, dict):
+            decision_meta = raw_dec
+    except Exception:
+        decision_meta = None
+
+    flagged_list = list((decision_meta or {}).get("flagged_layers") or [])
+    flag_by_source: dict[str, dict[str, Any]] = {}
+    flag_by_cut: dict[str, dict[str, Any]] = {}
+    for item in flagged_list:
+        if not isinstance(item, dict):
+            continue
+        sk = str(item.get("source_key") or "").strip().lower()
+        if sk:
+            flag_by_source[sk] = item
+        for cid in item.get("cut_ids") or []:
+            cs = str(cid or "").strip().lower()
+            if cs:
+                flag_by_cut[cs] = item
+
+    for cut in cuts:
+        cid_low = str(cut.get("id") or "").strip().lower()
+        skey_low = str(cut.get("source_key") or "").strip().lower()
+        hit = flag_by_cut.get(cid_low) or flag_by_source.get(skey_low)
+        cut["flagged"] = hit is not None
+        cut["flag_reason"] = str(hit.get("reason") or "") if hit else ""
+        cut["suggested_note"] = str(hit.get("suggested_note") or "") if hit else ""
+        cut["flag_score"] = hit.get("score") if hit else None
+
     if not base_png.is_file():
         return {
             "avatar_id": entry["id"],
@@ -895,6 +988,8 @@ def list_avatar_source_layers(
             "dirty": False,
             "layers": [],
             "cuts": cuts,
+            "decision": decision_meta,
+            "flagged_count": len(flagged_list),
         }
     meta = _source_metadata(sdir)
     pipeline = str(meta.get("pipeline") or "classic")
@@ -906,6 +1001,10 @@ def list_avatar_source_layers(
             "filename": "base.png",
             "exists": True,
             "editable": False,
+            "flagged": False,
+            "flag_reason": "",
+            "suggested_note": "",
+            "flag_score": None,
             "rev": _file_rev(base_png),
         }
     ]
@@ -915,6 +1014,7 @@ def list_avatar_source_layers(
             exists = fpath.is_file()
             if not exists:
                 continue
+            hit = flag_by_cut.get(pid.lower())
             layers_out.append({
                 "key": pid,
                 "label": plabel,
@@ -922,6 +1022,10 @@ def list_avatar_source_layers(
                 "filename": f"{pid}.png",
                 "exists": True,
                 "editable": False,
+                "flagged": hit is not None,
+                "flag_reason": str(hit.get("reason") or "") if hit else "",
+                "suggested_note": str(hit.get("suggested_note") or "") if hit else "",
+                "flag_score": hit.get("score") if hit else None,
                 "rev": _file_rev(fpath),
             })
     else:
@@ -938,6 +1042,7 @@ def list_avatar_source_layers(
             spec = specs[key]
             fpath = sdir / spec["filename"]
             exists = fpath.is_file()
+            hit = flag_by_source.get(key.lower())
             layers_out.append({
                 "key": key,
                 "label": spec["label"],
@@ -945,6 +1050,10 @@ def list_avatar_source_layers(
                 "filename": spec["filename"],
                 "exists": exists,
                 "editable": True,
+                "flagged": hit is not None,
+                "flag_reason": str(hit.get("reason") or "") if hit else "",
+                "suggested_note": str(hit.get("suggested_note") or "") if hit else "",
+                "flag_score": hit.get("score") if hit else None,
                 "rev": _file_rev(fpath) if exists else "",
             })
     return {
@@ -959,6 +1068,8 @@ def list_avatar_source_layers(
         "updated_at": str(entry.get("updated_at") or ""),
         "layers": layers_out,
         "cuts": cuts,
+        "decision": decision_meta,
+        "flagged_count": len(flagged_list),
     }
 
 
@@ -1044,7 +1155,7 @@ def rebundle_avatar_from_sources(
                     raise H3Error(f"Missing required source layer '{req_name}.png'; regenerate it before rebundling.")
             use_mux_expr = bool(expr_paths)
             report("Re-slicing multiplexed layers & repacking .bcpuppet archive…")
-            puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+            puppet_bytes, thumb_webp, _dec = vh_decision.smart_slice_and_pack(
                 name=display_name,
                 style=style,
                 base_path=base_png,
@@ -1057,6 +1168,9 @@ def rebundle_avatar_from_sources(
                 procedural_expressions=PROCEDURAL_EXPRESSIONS if use_mux_expr else (),
                 synthesize_half_mouth=True,
                 pipeline="compact",
+                auto_regenerate=False,
+                slice_fn=slice_and_pack_bcpuppet,
+                report=report,
             )
         else:
             lids_png = sdir / "lids.png"
@@ -1087,7 +1201,7 @@ def rebundle_avatar_from_sources(
                             raise H3Error("Missing mouth source. The current host was kept.")
 
             report("Re-slicing layers & repacking .bcpuppet archive…")
-            puppet_bytes, thumb_webp = slice_and_pack_bcpuppet(
+            puppet_bytes, thumb_webp, _dec = vh_decision.smart_slice_and_pack(
                 name=display_name,
                 style=style,
                 base_path=base_png,
@@ -1097,6 +1211,9 @@ def rebundle_avatar_from_sources(
                 mouth_paths=mouth_paths,
                 expression_paths=expr_paths,
                 pipeline="classic",
+                auto_regenerate=False,
+                slice_fn=slice_and_pack_bcpuppet,
+                report=report,
             )
         updated = avatar_store.update_custom_bcpuppet(
             avatar_id,

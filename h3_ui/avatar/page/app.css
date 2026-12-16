@@ -1253,6 +1253,20 @@ dialog.library {
   display: block;
 }
 .vh-creator-step2 { padding: 14px; }
+.vh-autoregen-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--raised);
+  cursor: pointer;
+}
+.vh-autoregen-toggle .pill {
+  margin-left: auto;
+}
 .vh-rig-pipeline {
   padding: 9px 11px;
   border-radius: 9px;
@@ -1388,6 +1402,21 @@ dialog.library {
 }
 .vh-layer-card.is-reference {
   border-style: dashed;
+}
+.vh-layer-card.is-flagged {
+  border-color: var(--warn, #e09f3e);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn, #e09f3e) 35%, transparent);
+}
+.vh-flag-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  flex-shrink: 0;
+}
+.vh-loupe-flag-box {
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warn, #e09f3e) 55%, var(--border));
+  background: color-mix(in srgb, var(--warn, #e09f3e) 10%, var(--panel));
 }
 .vh-layer-thumb {
   width: 100%;

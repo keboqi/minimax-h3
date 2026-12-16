@@ -298,3 +298,45 @@ test("Soundstage character prefill transfers name, looks description, and same-o
   assert.equal(elements["vh-prefill-ref-bar"].hidden, true);
   assert.equal(elements["vh-create-mode-badge"].textContent, "T2I");
 });
+
+test("creator forwards auto_regenerate toggle on build request", async t => {
+  const original = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+    delete globalThis.document;
+    delete globalThis.window;
+  });
+  const control = (extra = {}) => ({ addEventListener(type, handler) { this[type] = handler; }, ...extra });
+  const upload = control(), build = control(), autoRegen = control({ checked: false }), status = {};
+  const elements = {
+    "vh-create-upload-base": upload,
+    "btn-vh-create-build": build,
+    "vh-create-auto-regen": autoRegen,
+    "vh-create-status": status,
+  };
+  globalThis.document = { getElementById: id => elements[id], addEventListener() {} };
+  globalThis.window = { H3PodcastAvatar: { createCatalog } };
+
+  const builds = [];
+  globalThis.fetch = async (url, { body } = {}) => {
+    let data = { avatars: [] };
+    if (url.endsWith("/import-base")) data = { draft: { draft_id: "saved" } };
+    if (url.endsWith("/build")) {
+      builds.push(JSON.parse(body));
+      data = { run: { id: "run-ok" } };
+    }
+    if (url.endsWith("/vh-runs/run-ok")) data = { run: { active: false, result: { avatars: [], avatar: { id: "a1" }, status: "Done" } } };
+    return { ok: true, json: async () => data };
+  };
+
+  await initVirtualHostsManager({ isGpu: () => true }).show();
+  await upload.change({ target: { files: [new Blob(["portrait"])] } });
+  await build.click();
+  assert.equal(builds.length, 1);
+  assert.equal(builds[0].auto_regenerate, false);
+
+  autoRegen.checked = true;
+  await build.click();
+  assert.equal(builds.length, 2);
+  assert.equal(builds[1].auto_regenerate, true);
+});
