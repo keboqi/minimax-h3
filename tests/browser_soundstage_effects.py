@@ -1179,7 +1179,7 @@ def run(*, webgpu=False, renderer_only=False, enhancement_only=False):
             dialog.get_by_role("button", name="Cancel", exact=True).click()
             list(fixture.fake_export(fixture.mix.name, "qwen", "ink wash", 2, True, "landscape", '"all"'))
             page.reload(wait_until="networkidle")
-            page.locator("#step-illustrate").click()
+            page.locator("#step-timeline").click()
             expect(page.locator("#still-back")).to_be_visible()
             inline_width = page.locator("#video-stage").evaluate("stage => stage.clientWidth")
             fullscreen.click()
@@ -1194,6 +1194,7 @@ def run(*, webgpu=False, renderer_only=False, enhancement_only=False):
             engine = page.locator("#effects-engine")
             expect(engine).to_have_text("Effects engine · Idle")
             expect(page.locator("#lanes .effect-lane")).to_have_count(0)
+            page.locator("#step-illustrate").click()
             expect(summary).to_be_visible()
             # Moving to the layer editor carries over the quick selection without saving it.
             summary.click()
@@ -1442,7 +1443,7 @@ def run(*, webgpu=False, renderer_only=False, enhancement_only=False):
             assert fixture.project()["video"]["effects_override_reduced_motion"] is True
             # The explicit choice survives a reload with reduced motion still enabled.
             page.reload(wait_until="domcontentloaded")
-            page.locator("#step-illustrate").click()
+            page.locator("#step-timeline").click()
             expect(page.get_by_label("FX", exact=True)).to_be_checked()
             expect(page.locator("#still-back")).not_to_have_css("transform", "none")
             with page.expect_response(lambda response: response.url.split("?")[0].endswith("/project/video") and response.request.method == "PATCH"):

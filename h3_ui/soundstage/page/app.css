@@ -118,7 +118,8 @@ button.step:hover { background: var(--surface); }
 
 /* Layout */
 .main { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; gap: 12px; padding: 12px 16px; }
-#screen-mix, #screen-illustrate, #screen-timeline { overflow: hidden; }
+#screen-mix, #screen-illustrate { overflow: hidden; }
+#screen-timeline { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 #screen-mix.is-timeline-view, #screen-illustrate.is-timeline-view { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .columns { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-wrap: nowrap; gap: 12px; align-items: stretch; }
 .mix-columns, .illustrate-columns { flex: 1 1 0; min-height: 0; }
@@ -168,16 +169,18 @@ button.step:hover { background: var(--surface); }
 .player-deck { display: flex; align-items: stretch; gap: 14px; min-height: 0; }
 .player.is-compact .player-timeline-wrap,
 .player.is-compact .video-area { display: none; }
-.player.is-compact.is-compact-stage .video-area { display: flex; flex: 0 0 auto; flex-direction: row; align-items: center; gap: 10px; max-width: 56%; }
-.player.is-compact.is-compact-stage .video-area.is-portrait { flex: 0 0 auto; }
-.player.is-compact.is-compact-stage .video-stage { flex: 0 0 auto; width: 204px; max-height: 116px; }
-.player.is-compact.is-compact-stage .video-stage.portrait { width: 72px; max-height: 126px; }
-.player.is-compact.is-compact-stage .stage-controls { flex: 1 1 200px; max-width: 360px; padding: 5px 8px; gap: 4px 8px; }
 .player.is-compact .player-deck { align-items: stretch; }
-.player.is-timeline-screen { flex: 1 1 0; min-height: 0; overflow: hidden; }
-.player.is-timeline-screen .player-deck { flex: 1 1 0; min-height: 0; }
-.player.is-timeline-screen .player-timeline-wrap { flex: 1 1 0; min-height: 0; }
-.player.is-timeline-screen .player-timeline-scroll { flex: 1 1 0; min-height: 0; overflow-y: auto; overflow-x: auto; padding: 6px 4px 8px 0; }
+.player.is-timeline-screen { flex: 0 0 auto; overflow: visible; padding: 8px 14px; gap: 8px; }
+.player.is-timeline-screen .player-deck { flex: none; }
+.player.is-timeline-screen .player-timeline-wrap { flex: 1; min-width: 0; gap: 6px; }
+.player.is-timeline-screen .player-timeline-scroll { overflow: visible; max-height: none; padding: 2px 0 4px; }
+.player.is-timeline-screen .player-timeline-scroll.is-zoomed { overflow-x: auto; overflow-y: visible; padding: 2px 0 6px; }
+.player.is-timeline-screen .timeline { row-gap: 4px; }
+.player.is-timeline-screen .lane-names,
+.player.is-timeline-screen .lanes { gap: 3px; }
+.player.is-timeline-screen .lane-group,
+.player.is-timeline-screen .lane-gap { height: 14px; line-height: 14px; }
+.player.is-timeline-screen .legend { gap: 6px 10px; font-size: 11.5px; }
 .player.is-timeline-screen .video-area { flex: 0 0 clamp(300px, 31vw, 460px); }
 .player.is-timeline-screen .video-stage { max-height: 300px; }
 .player .video-area { flex: 0 0 clamp(280px, 30vw, 420px); display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 6px; }
@@ -196,10 +199,25 @@ button.step:hover { background: var(--surface); }
 .compact-scrub-head strong { color: var(--text); }
 .compact-scrub-head .spacer { flex: 1; }
 .compact-lanes { position: relative; cursor: ew-resize; }
-.compact-lanes .lane { height: calc(var(--rows, 1) * 10px + 4px); cursor: ew-resize; }
-.compact-lanes .clip { top: calc(2px + var(--row, 0) * 10px); height: 8px; border-radius: 3px; cursor: pointer; }
-.compact-lanes .clip.active { opacity: 1; box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--playhead); z-index: 1; }
+.compact-lanes:not(.compact-visual-lanes) .lane { height: calc(var(--rows, 1) * 10px + 4px); cursor: ew-resize; }
+.compact-lanes:not(.compact-visual-lanes) .clip { top: calc(2px + var(--row, 0) * 10px); height: 8px; border-radius: 3px; cursor: pointer; }
+.compact-lanes:not(.compact-visual-lanes) .clip.active { opacity: 1; box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--playhead); z-index: 1; }
 .compact-playhead { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--playhead); pointer-events: none; z-index: 2; }
+.compact-scrub-wrap.is-visual-compact { gap: 6px; padding: 8px 12px 10px; }
+.compact-visual-scroll { overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; padding: 2px 0; }
+.compact-visual-grid { grid-template-columns: 92px minmax(0, 1fr); column-gap: 10px; row-gap: 4px; }
+.compact-visual-grid .lane-names, .compact-visual-lanes { gap: 4px; }
+.compact-visual-lanes .shot-lane { height: 44px; background: transparent; cursor: pointer; }
+.compact-visual-grid .shot-lane-name { height: 44px; }
+.compact-visual-lanes .shot-clip { top: 2px; height: 40px; }
+.compact-visual-lanes .video-slot-lane { height: 24px; }
+.compact-visual-grid .video-slot-lane-name { height: 24px; }
+.compact-visual-lanes .video-slot-clip { top: 2px; height: 20px; }
+.compact-visual-lanes .effect-lane { height: 26px; }
+.compact-visual-grid .effect-lane-name { height: 26px; }
+.compact-visual-lanes .clip.effect-clip { top: 3px; height: 20px; border-radius: 4px; }
+.compact-visual-lanes .compact-playhead { top: -2px; bottom: -2px; z-index: 3; }
+.compact-visual-lanes .compact-playhead::before { content: ""; position: absolute; top: 0; left: -4px; width: 10px; height: 10px; border-radius: 50%; background: var(--playhead); box-shadow: 0 0 0 2px var(--raised); }
 .player-rate { min-height: 30px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--raised); color: var(--text); font-size: 12px; font-weight: 600; }
 .player-timeline-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; min-height: 0; }
 .player-timeline-scroll { overflow: visible; max-height: none; padding: 6px 0 4px; }
@@ -1207,8 +1225,6 @@ button.link { padding: 0; border: 0; background: none; color: var(--accent); fon
     flex: initial; overflow: visible; min-height: 0; max-height: none;
   }
   .cast-main { display: flex; flex-direction: column; }
-  .player.is-compact.is-compact-stage .video-area { flex-direction: column; max-width: none; }
-  .player.is-compact.is-compact-stage .video-stage { width: 100%; max-height: 220px; }
   .rail-list, .script-scroll, .writer-fields, .writer-result, .cast-grid, .cast-main .table-wrap,
   .slot-editor, .generator-settings, .player-timeline-scroll, .mix-inspector-body, .looks, .shot-inspector-body {
     overflow: visible; max-height: none;
@@ -2255,8 +2271,9 @@ label.batch-row:hover { background: var(--raised); }
 .gen-center-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
 .gen-foot-left { display: flex; flex-wrap: wrap; gap: 8px; }
 
-/* Timeline selection & quick-jump bar */
-.timeline-selection-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; padding: 8px 14px; }
+/* Timeline selection & quick-jump bar (hosted directly inside bottom .actionbar) */
+.timeline-selection-bar { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; padding: 0; }
+.timeline-selection-bar .btn-small { min-height: 34px; }
 .tl-sel-info { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 260px; min-width: 0; }
 .tl-sel-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 44ch; }
 .tl-sel-tag { padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 700; background: color-mix(in srgb, var(--sel-color, var(--accent)) 16%, var(--surface)); color: var(--sel-color, var(--accent)); white-space: nowrap; }

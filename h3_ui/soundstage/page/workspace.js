@@ -653,8 +653,15 @@ export function startWorkspace() {
     const onCast = state.screen === "cast";
     const onTimeline = state.screen === "timeline";
     const onMixOrTimeline = state.screen === "mix" || onTimeline;
+    const running = isRunning();
+    const savingVideo = Boolean(state.videoRun?.active && state.videoRun.kind === "save");
+    const showTimelineQuickJumps = onTimeline && Boolean(state.project?.result) && !running && !savingVideo;
     $("estimate").hidden = !onScript;
-    $("action-text").hidden = onScript;
+    $("action-text").hidden = onScript || showTimelineQuickJumps;
+    const actionButtons = $("action-buttons");
+    if (actionButtons) actionButtons.hidden = showTimelineQuickJumps;
+    const tlBar = $("timeline-selection-bar");
+    if (tlBar && !showTimelineQuickJumps) tlBar.hidden = true;
     for (const id of ["speak", "remix", "interrupt", "send-to-avatar"]) if (!onMixOrTimeline) $(id).hidden = true;
     for (const id of ["to-script", "cast-interrupt", "make-missing"]) $(id).hidden = !onCast;
     for (const id of ["plan-shots", "draw-shots", "video-interrupt", "drawn-chip", "auto-generate-videos"]) {
@@ -676,11 +683,14 @@ export function startWorkspace() {
       return;
     }
     if (onCast) { renderBackgroundMusic(); renderCastActions(); generationCenter.render(); return; }
+    if (showTimelineQuickJumps) {
+      renderTimelineSelectionBar();
+      generationCenter.render();
+      return;
+    }
     $("speak").hidden = false;
     const project = state.project;
     const result = project.result;
-    const running = isRunning();
-    const savingVideo = Boolean(state.videoRun?.active && state.videoRun.kind === "save");
     const title = $("action-title");
     const detail = $("action-detail");
     detail.classList.remove("error");
@@ -2206,6 +2216,7 @@ export function startWorkspace() {
     openLine,
     openSound,
     openShot,
+    focusTimelineShot,
     openCastSpeaker,
     openCastSound,
     openCastMusic,

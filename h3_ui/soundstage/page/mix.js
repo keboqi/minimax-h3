@@ -31,7 +31,7 @@ export function lineTakes(result) {
   return matches;
 }
 
-export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, openShot = () => {}, openCastSpeaker = () => {}, openCastSound = () => {}, openCastMusic = () => {}, show = () => {}, previewAudio = null, findScriptLine = () => null, selectMixTab = null, stageInteraction = null}) {
+export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, openShot = () => {}, focusTimelineShot = null, openCastSpeaker = () => {}, openCastSound = () => {}, openCastMusic = () => {}, show = () => {}, previewAudio = null, findScriptLine = () => null, selectMixTab = null, stageInteraction = null}) {
   const box = $("player");
   const RATES = [1, 1.25, 1.5, 0.85];
   const trackGroups = {shots: true, voices: true, sounds: true};
@@ -49,10 +49,8 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
 
   const syncStageView = (enabled = Boolean(state.project?.result)) => {
     const onTimeline = state.screen === "timeline";
-    const onIllustrate = state.screen === "illustrate";
     const fullscreenActive = document.fullscreenElement === box;
     box.classList.toggle("is-compact", enabled && !onTimeline && !fullscreenActive);
-    box.classList.toggle("is-compact-stage", enabled && onIllustrate && !fullscreenActive);
     box.classList.toggle("is-timeline-screen", enabled && onTimeline && !fullscreenActive);
     if (compactScrubEl && playerHead && playerDeck) {
       if (fullscreenActive) {
@@ -177,7 +175,8 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     const bar = $("timeline-selection-bar");
     if (!bar) return;
     const result = state.project?.result;
-    if (!result || state.screen !== "timeline") {
+    const busySave = Boolean(state.videoRun?.active && state.videoRun.kind === "save");
+    if (!result || state.screen !== "timeline" || isRunning() || busySave) {
       bar.hidden = true;
       return;
     }
@@ -833,7 +832,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         return h("span", {style: {left: `${at / duration * 100}%`}}, clock(at));
       }));
     };
-    const ruler = h("div", {class: "ruler num", "aria-hidden": "true"});
+    const ruler = h("div", {class: "ruler num", "aria-hidden": "true", title: "Drag ruler to scrub"});
     renderRuler();
     const lanesBox = h("div", {class: "lanes", id: "lanes"}, tracks, h("span", {class: "playhead", id: "playhead", hidden: true}));
     const seekFromEvent = (event, target) => {
@@ -907,75 +906,157 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
           applyTrackVisibility();
         },
       }, label)));
-    const legend = h("div", {class: "legend"},
+    const legend = h("div", {class: "legend", title: "Drag ruler to scrub · double-click any clip or lane header to jump"},
       result.speakers.map((speaker) => h("span", {}, h("i", {style: {background: toneColor(speaker.tone)}}), speaker.name)),
       result.sounds.length ? [h("span", {}, h("i", {style: {background: "var(--bed-line)"}}), "Looped bed"),
                               h("span", {}, h("i", {style: {background: "var(--cue-line)"}}), "One-shot effect")] : null,
       stereoStage,
       h("span", {class: "spacer"}),
       trackToggles,
-      zoomControls,
-      h("span", {}, "Drag ruler to scrub · double-click clip or lane to jump"));
-    const compactVoices = rows(result.lines);
-    const compactLanes = [
-      h("div", {class: "lane", style: {"--rows": compactVoices.count}}, result.lines.map((line, index) => h("button", {
-        type: "button", class: "clip", "data-line": index,
-        title: `${line.speaker}: ${line.text} · click to seek, double-click to view on timeline`,
-        "aria-label": `Play from ${line.speaker}: ${line.text}`,
-        style: {...place(line.start, line.end), "--row": compactVoices.placed[index], background: toneColor(speakerTone(line.speaker))},
-        onclick: (event) => { event.stopPropagation(); pickedSound = null; pick(index, {seek: true}); },
-        ondblclick: (event) => {
-          event.stopPropagation();
-          event.preventDefault();
-          window.getSelection()?.removeAllRanges();
-          if (document.fullscreenElement === box) return;
-          pickedSound = null;
-          pick(index, {seek: true});
-          focusTimelineClip(`.clip[data-line="${index}"]`);
-        },
-      }))),
-    ];
-    const compactLanesBox = h("div", {class: "lanes compact-lanes", id: "compact-lanes", title: "Click or drag to scrub mix"},
-      compactLanes,
+      zoomControls);
+    const jumpShotToTimeline = (index) => {
+      if (focusTimelineShot) focusTimelineShot(index);
+      else focusTimelineClip(`.shot-clip[data-shot="${index}"]`);
+    };
+    const compactVisualShots = state.screen === "illustrate"
+      ? shotLanes(place, {onDoubleClick: jumpShotToTimeline, doubleClickHint: "open on Timeline"})
+      : [];
+    let compactScrub;
+    if (compactVisualShots.length) {
+      let compactZoom = 1;
+      const compactRuler = h("div", {class: "ruler num", "aria-hidden": "true"});
+      const renderCompactRuler = () => {
+        const ticks = Math.min(24, Math.max(4, Math.floor(duration / 15) * compactZoom));
+        compactRuler.replaceChildren(...Array.from({length: ticks}, (_, index) => {
+          const at = duration * index / ticks;
+          return h("span", {style: {left: `${at / duration * 100}%`}}, clock(at));
+        }));
+      };
+      renderCompactRuler();
+      const compactLanesBox = h("div", {
+        class: "lanes compact-lanes compact-visual-lanes",
+        id: "compact-lanes",
+        title: "Click a shot to inspect, drag to scrub, or double-click to open on Timeline",
+      },
+      h("span", {class: "lane-gap", "aria-hidden": "true"}),
+      ...compactVisualShots.map(({lane}) => lane),
       h("span", {class: "compact-playhead", id: "compact-playhead", hidden: true, "aria-hidden": "true"}));
-    let compactDrag = null;
-    compactLanesBox.addEventListener("pointerdown", (event) => {
-      if (event.button !== 0) return;
-      compactDrag = {x: event.clientX, moved: false, id: event.pointerId};
-      if (!event.target.closest(".clip")) {
-        compactDrag.moved = true;
+      bindScrub(compactRuler);
+      let compactDrag = null;
+      compactLanesBox.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0 || event.target.closest(".clip, .shot-clip, .video-slot-clip")) return;
+        compactDrag = {x: event.clientX, moved: true, id: event.pointerId};
         compactLanesBox.setPointerCapture?.(event.pointerId);
         seekFromEvent(event, compactLanesBox);
-      }
-    });
-    compactLanesBox.addEventListener("pointermove", (event) => {
-      if (!compactDrag) return;
-      if (!compactDrag.moved && Math.abs(event.clientX - compactDrag.x) > 4) {
-        compactDrag.moved = true;
-        compactLanesBox.setPointerCapture?.(compactDrag.id);
-      }
-      if (compactDrag.moved) seekFromEvent(event, compactLanesBox);
-    });
-    const endCompactDrag = () => {
-      if (!compactDrag) return;
-      if (compactDrag.moved) compactLanesBox.releasePointerCapture?.(compactDrag.id);
-      compactDrag = null;
-    };
-    compactLanesBox.addEventListener("pointerup", endCompactDrag);
-    compactLanesBox.addEventListener("pointercancel", endCompactDrag);
-    compactLanesBox.addEventListener("click", (event) => {
-      if (event.target.closest(".clip")) return;
-      seekFromEvent(event, compactLanesBox);
-    });
-    const compactScrub = h("div", {class: "compact-scrub-wrap"},
-      h("div", {class: "compact-scrub-head"},
-        h("span", {},
-          h("strong", {}, "Exact timeline"),
-          ` · ${result.lines.length} line${result.lines.length === 1 ? "" : "s"} · click or drag to scrub`),
-        h("span", {class: "spacer"}),
-        stereoStage ? stereoStage.cloneNode(true) : null,
-        h("span", {class: "num"}, clock(duration))),
-      compactLanesBox);
+      });
+      compactLanesBox.addEventListener("pointermove", (event) => {
+        if (compactDrag?.moved) seekFromEvent(event, compactLanesBox);
+      });
+      const endCompactDrag = () => {
+        if (!compactDrag) return;
+        if (compactDrag.moved) compactLanesBox.releasePointerCapture?.(compactDrag.id);
+        compactDrag = null;
+      };
+      compactLanesBox.addEventListener("pointerup", endCompactDrag);
+      compactLanesBox.addEventListener("pointercancel", endCompactDrag);
+      compactLanesBox.addEventListener("click", (event) => {
+        if (event.target.closest(".clip, .shot-clip, .video-slot-clip")) return;
+        seekFromEvent(event, compactLanesBox);
+      });
+      const compactNames = h("div", {class: "lane-names"},
+        h("span", {class: "lane-group lane-group-shots"}, "Shots"),
+        ...compactVisualShots.map(({name}) => name));
+      const compactGrid = h("div", {class: "timeline compact-visual-grid"},
+        h("span"), compactRuler, compactNames, compactLanesBox);
+      const compactScroll = h("div", {class: "compact-visual-scroll"}, compactGrid);
+      const compactZoomControls = h("div", {class: "seg timeline-zoom", role: "group", "aria-label": "Visuals timeline zoom"},
+        [1, 2, 4].map((level) => h("button", {
+          type: "button", "aria-pressed": String(compactZoom === level),
+          title: level === 1 ? "Fit full visuals timeline" : `Zoom visuals timeline ${level}×`,
+          onclick: () => {
+            if (compactZoom === level) return;
+            compactZoom = level;
+            compactGrid.style.minWidth = level > 1 ? `${level * 100}%` : "";
+            compactScroll.classList.toggle("is-zoomed", level > 1);
+            renderCompactRuler();
+            for (const btn of compactZoomControls.querySelectorAll("button")) {
+              btn.setAttribute("aria-pressed", String(btn.textContent === (level === 1 ? "Fit" : `${level}×`)));
+            }
+            sync();
+          },
+        }, level === 1 ? "Fit" : `${level}×`)));
+      const shotCount = state.project.video?.plan?.rows?.length || 0;
+      compactScrub = h("div", {class: "compact-scrub-wrap is-visual-compact"},
+        h("div", {class: "compact-scrub-head"},
+          h("span", {},
+            h("strong", {}, "Visuals timeline"),
+            ` · ${shotCount} shot${shotCount === 1 ? "" : "s"} · click shot to inspect · double-click to open on Timeline`),
+          h("span", {class: "spacer"}),
+          compactZoomControls,
+          h("span", {class: "num"}, clock(duration))),
+        compactScroll);
+    } else {
+      const compactVoices = rows(result.lines);
+      const compactLanes = [
+        h("div", {class: "lane", style: {"--rows": compactVoices.count}}, result.lines.map((line, index) => h("button", {
+          type: "button", class: "clip", "data-line": index,
+          title: `${line.speaker}: ${line.text} · click to seek, double-click to view on timeline`,
+          "aria-label": `Play from ${line.speaker}: ${line.text}`,
+          style: {...place(line.start, line.end), "--row": compactVoices.placed[index], background: toneColor(speakerTone(line.speaker))},
+          onclick: (event) => { event.stopPropagation(); pickedSound = null; pick(index, {seek: true}); },
+          ondblclick: (event) => {
+            event.stopPropagation();
+            event.preventDefault();
+            window.getSelection()?.removeAllRanges();
+            if (document.fullscreenElement === box) return;
+            pickedSound = null;
+            pick(index, {seek: true});
+            focusTimelineClip(`.clip[data-line="${index}"]`);
+          },
+        }))),
+      ];
+      const compactLanesBox = h("div", {class: "lanes compact-lanes", id: "compact-lanes", title: "Click or drag to scrub mix"},
+        compactLanes,
+        h("span", {class: "compact-playhead", id: "compact-playhead", hidden: true, "aria-hidden": "true"}));
+      let compactDrag = null;
+      compactLanesBox.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        compactDrag = {x: event.clientX, moved: false, id: event.pointerId};
+        if (!event.target.closest(".clip")) {
+          compactDrag.moved = true;
+          compactLanesBox.setPointerCapture?.(event.pointerId);
+          seekFromEvent(event, compactLanesBox);
+        }
+      });
+      compactLanesBox.addEventListener("pointermove", (event) => {
+        if (!compactDrag) return;
+        if (!compactDrag.moved && Math.abs(event.clientX - compactDrag.x) > 4) {
+          compactDrag.moved = true;
+          compactLanesBox.setPointerCapture?.(compactDrag.id);
+        }
+        if (compactDrag.moved) seekFromEvent(event, compactLanesBox);
+      });
+      const endCompactDrag = () => {
+        if (!compactDrag) return;
+        if (compactDrag.moved) compactLanesBox.releasePointerCapture?.(compactDrag.id);
+        compactDrag = null;
+      };
+      compactLanesBox.addEventListener("pointerup", endCompactDrag);
+      compactLanesBox.addEventListener("pointercancel", endCompactDrag);
+      compactLanesBox.addEventListener("click", (event) => {
+        if (event.target.closest(".clip")) return;
+        seekFromEvent(event, compactLanesBox);
+      });
+      compactScrub = h("div", {class: "compact-scrub-wrap"},
+        h("div", {class: "compact-scrub-head"},
+          h("span", {},
+            h("strong", {}, "Exact timeline"),
+            ` · ${result.lines.length} line${result.lines.length === 1 ? "" : "s"} · click or drag to scrub`),
+          h("span", {class: "spacer"}),
+          stereoStage ? stereoStage.cloneNode(true) : null,
+          h("span", {class: "num"}, clock(duration))),
+        compactLanesBox);
+    }
     const timelineWrap = h("div", {class: "player-timeline-wrap"},
       scrollWrap,
       legend);

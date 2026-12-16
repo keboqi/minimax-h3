@@ -456,6 +456,41 @@ test("5-tab Timeline & Speech tracks: compact on mix, full on timeline, and bidi
     assert.equal(clip1After.classList.has("picked"), true);
     assert.equal(clip1After.focused, true);
     assert.deepEqual(picked.at(-1), [1, {seek: true}]);
+
+    // On Visual shots (illustrate): player is compact (hides video stage) and renders visual shot lanes in #compact-lanes.
+    const focusedShots = [];
+    const mixVisual = createMix({
+      state: {
+        ...state,
+        screen: "illustrate",
+        project: {
+          ...state.project,
+          video: {plan: {rows: [{index: 0, start: 0, end: 5}, {index: 1, start: 5, end: 10}]}},
+        },
+      },
+      $, h, API: "/api", STATUS_LABELS: {}, FILTERS: [], ICONS: {play: ""},
+      mixVideo, clock: (s) => `0:0${Math.floor(s)}`, isRunning: () => false, lineTakes,
+      named: (p) => p, pick: () => {}, rows: (items) => ({placed: items.map(() => 0), count: 1}),
+      seek: () => {}, speakerTone: () => "0", svg: () => null, sync: () => {},
+      toneColor: () => "#4ecdc4", videoFileButton: () => h("button", {}, "Save"),
+      visualSource: () => null,
+      shotLanes: (_place, opts) => [{
+        name: h("span", {class: "lane-name shot-lane-name"}, "Visuals"),
+        lane: h("div", {class: "lane shot-lane"}, [
+          h("button", {type: "button", class: "shot-clip", "data-shot": 0, ondblclick: () => opts?.onDoubleClick?.(0)}, "1"),
+        ]),
+      }],
+      getPlayer: () => ({paused: true}), toast: () => {},
+      focusTimelineShot: (idx) => focusedShots.push(idx),
+    });
+    mixVisual.renderPlayer();
+    assert.equal(box.classList.has("is-compact"), true);
+    const visualCompact = walk(box).find((n) => String(n.class || "").includes("is-visual-compact"));
+    assert.ok(visualCompact);
+    const visualShotClip = walk(visualCompact).find((n) => n.dataset?.shot === "0");
+    assert.ok(visualShotClip);
+    visualShotClip.ondblclick();
+    assert.deepEqual(focusedShots, [0]);
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;

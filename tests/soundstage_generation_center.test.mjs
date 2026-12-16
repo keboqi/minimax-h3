@@ -49,7 +49,8 @@ test("computeGenerationOverview summarizes readiness, pending items, and active 
       },
       stills: {
         shots: [
-          {index: 0, depth_url: "/d0.png", normal_url: null},
+          {index: 0, mode: "image", depth_url: "/d0.png", normal_url: null},
+          {index: 2, mode: "motion", url: null},
         ],
       },
       effect_enhancement: {
@@ -72,8 +73,11 @@ test("computeGenerationOverview summarizes readiness, pending items, and active 
   assert.equal(info.speech.timedWords, 1);
   assert.equal(info.visuals.drawn, 1);
   assert.equal(info.visuals.needsDraw, 1);
+  // Pure HyperFrame ("motion") shot must be excluded from still-backed Depth/Normals/SAM 3.1 totals.
+  assert.equal(info.vfx.drawnStills, 1);
   assert.equal(info.vfx.depthReady, 1);
   assert.equal(info.vfx.normalReady, 0);
+  assert.equal(info.vfx.ready, false);
   assert.equal(info.vfx.segmented, 1);
   assert.equal(info.videoSlots.enabled, 2);
   assert.equal(info.videoSlots.ready, 1);
@@ -82,6 +86,45 @@ test("computeGenerationOverview summarizes readiness, pending items, and active 
   assert.equal(info.pendingCount, 5);
   assert.equal(info.activeJob.kind, "video");
   assert.equal(info.activeJob.label, "Drawing shots…");
+
+  // Full project with 2 still-backed (image + hybrid) and 2 pure HyperFrame (motion) shots all ready:
+  const hfReady = computeGenerationOverview({
+    ...project,
+    video: {
+      ...project.video,
+      depth_missing: 0,
+      normal_missing: 0,
+      plan: {
+        rows: [
+          {index: 0, status: "drawn", mode: "image"},
+          {index: 1, status: "drawn", mode: "hybrid"},
+          {index: 2, status: "drawn", mode: "motion"},
+          {index: 3, status: "drawn", mode: "motion"},
+        ],
+      },
+      stills: {
+        shots: [
+          {index: 0, mode: "image", depth_url: "/d0.png", normal_url: "/n0.png"},
+          {index: 1, mode: "hybrid", depth_url: "/d1.png", normal_url: "/n1.png"},
+          {index: 2, mode: "motion", url: null},
+          {index: 3, mode: "motion", url: null},
+        ],
+      },
+      effect_enhancement: {
+        shots: [
+          {index: 0, segmented: true},
+          {index: 1, segmented: true},
+        ],
+      },
+    },
+  }, boot, {});
+  assert.equal(hfReady.visuals.drawn, 4);
+  assert.equal(hfReady.visuals.motion, 2);
+  assert.equal(hfReady.vfx.drawnStills, 2);
+  assert.equal(hfReady.vfx.depthReady, 2);
+  assert.equal(hfReady.vfx.normalReady, 2);
+  assert.equal(hfReady.vfx.segmented, 2);
+  assert.equal(hfReady.vfx.ready, true);
 });
 
 test("createGenerationCenter updates trigger badge and invokes central generation actions", () => {

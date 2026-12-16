@@ -134,7 +134,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
         activeList.scrollTo({top: item.offsetTop - activeList.offsetTop - 8, behavior: "smooth"});
       }
     }
-    for (const clip of document.querySelectorAll("#lanes [data-shot]")) {
+    for (const clip of document.querySelectorAll("#lanes [data-shot], #compact-lanes [data-shot]")) {
       clip.setAttribute("aria-pressed", String(Number(clip.dataset.shot) === index));
     }
     onPickShot(index);
@@ -145,7 +145,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
   const warmedShots = new WeakSet();
   let timeline = null;
   let lastMaskShot = null, lastMaskBackground = null, lastPlaying;
-  let activeShot = -1, lanes = null, list = null;
+  let activeShot = -1, lanes = null, compactLanes = null, list = null;
   let observedOverlay = null;
   let currentFrame = null;
   let boundStillsEl = null;
@@ -348,12 +348,16 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
   };
 
   function updateShotHighlights(current) {
-    const nextLanes = $("lanes"), nextList = $("shot-list");
-    if (current === activeShot && nextLanes === lanes && nextList === list) return;
+    const nextLanes = $("lanes"), nextCompact = $("compact-lanes"), nextList = $("shot-list");
+    if (current === activeShot && nextLanes === lanes && nextCompact === compactLanes && nextList === list) return;
     activeShot = current;
     lanes = nextLanes;
+    compactLanes = nextCompact;
     list = nextList;
     for (const clip of lanes?.querySelectorAll("[data-shot]") || EMPTY) {
+      clip.classList.toggle("active", Number(clip.dataset.shot) === current);
+    }
+    for (const clip of compactLanes?.querySelectorAll("[data-shot]") || EMPTY) {
       clip.classList.toggle("active", Number(clip.dataset.shot) === current);
     }
     for (const item of list?.querySelectorAll(".shot-row") || EMPTY) {
@@ -457,7 +461,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
   }
 
   /** The player's shot images and their visual effects share the shot plan's timing. */
-  function shotLanes(place) {
+  function shotLanes(place, {onDoubleClick = openShot, doubleClickHint = "edit in Visual shots"} = {}) {
     const rows = rowsOf();
     const lanes = [];
     if (rows.length) {
@@ -468,14 +472,14 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
           type: "button", class: `shot-clip shot-${row.status} shot-mode-${mode}`, "data-shot": row.index,
           "aria-pressed": String(row.index === state.shotPick),
           "aria-label": `Shot ${row.index + 1}, ${clock(row.start)}: ${row.beat} (${MODE_BADGES[mode]?.[0] || "Image + VFX"})`,
-          title: `Shot ${row.index + 1} · ${MODE_BADGES[mode]?.[0] || "Image + VFX"} · ${row.beat} · double-click to edit in Visual shots`,
+          title: `Shot ${row.index + 1} · ${MODE_BADGES[mode]?.[0] || "Image + VFX"} · ${row.beat} · double-click to ${doubleClickHint}`,
           style: place(row.start, row.end),
           onclick: (event) => { event.stopPropagation(); pickShot(row.index); },
           ondblclick: (event) => {
             event.stopPropagation();
             event.preventDefault();
             window.getSelection()?.removeAllRanges();
-            openShot(row.index);
+            onDoubleClick(row.index);
           },
         }, shotThumbnail(row), h("span", {"aria-hidden": "true"}, modeTag ? `${row.index + 1} · ${modeTag}` : row.index + 1));
       }));
@@ -495,15 +499,15 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
             "data-shot": row.index,
             "aria-pressed": String(row.index === state.shotPick),
             title: ready
-              ? `Shot ${row.index + 1} video: ${row.video.media_file} (${vStart.toFixed(1)}s–${vEnd.toFixed(1)}s)`
-              : `Shot ${row.index + 1} planned video (hidden at runtime/export): ${row.video.description || "No clip attached"}`,
+              ? `Shot ${row.index + 1} video: ${row.video.media_file} (${vStart.toFixed(1)}s–${vEnd.toFixed(1)}s) · double-click to ${doubleClickHint}`
+              : `Shot ${row.index + 1} planned video (hidden at runtime/export): ${row.video.description || "No clip attached"} · double-click to ${doubleClickHint}`,
             style: place(row.start + vStart, row.start + vEnd),
             onclick: (event) => { event.stopPropagation(); pickShot(row.index); },
             ondblclick: (event) => {
               event.stopPropagation();
               event.preventDefault();
               window.getSelection()?.removeAllRanges();
-              openShot(row.index);
+              onDoubleClick(row.index);
             },
           }, h("span", {"aria-hidden": "true"}, ready ? "Video ✓" : "Planned (hidden)"));
         }));
@@ -515,7 +519,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     const effectRows = applied.size ? rows.map((row) => applied.has(row.index) ?
       {...row, effects: applied.get(row.index)} : row) : rows;
     const effects = effectTrack(h, {shots: effectRows, presets: state.boot.video?.effect_presets, place,
-      picked: state.shotPick, pick: (shot) => pickShot(shot.index), onDoubleClick: (shot) => openShot(shot.index)});
+      picked: state.shotPick, pick: (shot) => pickShot(shot.index), onDoubleClick: (shot) => onDoubleClick(shot.index)});
     if (effects) lanes.push(effects);
     return lanes;
   }

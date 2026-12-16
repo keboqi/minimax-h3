@@ -40,7 +40,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       music: {enabled: false, ready: false, pending: false},
       speech: {ready: false, duration: 0, lines: 0, takes: 0, flagged: 0, timedWords: 0, engine: "drama3", engineLabel: "Drama 3"},
       visuals: {available: false, planned: 0, drawn: 0, needsDraw: 0, motion: 0, hybrid: 0, engine: "", engineLabel: "", isApiEngine: false, preset: "", ready: false},
-      vfx: {drawnStills: 0, depthReady: 0, normalReady: 0, segmented: 0, proposals: 0, ready: false},
+      vfx: {drawnStills: 0, depthReady: 0, normalReady: 0, normalEnabled: true, segmented: 0, proposals: 0, ready: false},
       videoSlots: {enabled: 0, ready: 0, planned: 0},
       exportInfo: {hasLatest: false, current: false, resolution: "720p"},
     };
@@ -78,12 +78,23 @@ export function computeGenerationOverview(project, boot, runs = {}) {
   const imageEngineLabel = boot?.video?.engines?.find((e) => e.id === video.engine)?.label || video.engine || "Image model";
   const isApiEngine = Boolean(boot?.video?.engines?.some((e) => e.id === video.engine && e.api) || video.engine === "gpt_image");
 
-  const stills = video.stills?.shots || [];
-  const depthReady = stills.filter((s) => Boolean(s.depth_url)).length;
-  const normalReady = stills.filter((s) => Boolean(s.normal_url)).length;
-  const enhancementShots = video.effect_enhancement?.shots || [];
+  const allStills = video.stills?.shots || [];
+  const imageStills = allStills.filter((s) => (s.mode || "image") !== "motion");
+  const enhancementShots = (video.effect_enhancement?.shots || []).filter((s) => (s.mode || "image") !== "motion");
+  const drawnStills = imageStills.length || enhancementShots.length;
+  const normalModel = video.normal_model || boot?.video?.default_normal_model || "moge3-vitg";
+  const normalEnabled = normalModel !== "off";
+  const depthReady = video.depth_missing != null
+    ? Math.max(0, drawnStills - Number(video.depth_missing || 0))
+    : imageStills.filter((s) => Boolean(s.depth_url || s.depth_file)).length;
+  const normalReady = !normalEnabled
+    ? 0
+    : (video.normal_missing != null
+      ? Math.max(0, drawnStills - Number(video.normal_missing || 0))
+      : imageStills.filter((s) => Boolean(s.normal_url || s.normal_file)).length);
   const segmented = enhancementShots.filter((s) => Boolean(s.segmented)).length;
   const proposals = enhancementShots.filter((s) => Boolean(s.proposal)).length;
+  const vfxReady = drawnStills > 0 && depthReady >= drawnStills && (!normalEnabled || normalReady >= drawnStills);
 
   const enabledSlots = rows.filter((r) => Boolean(r.video?.enabled));
   const readySlots = enabledSlots.filter((r) => r.video?.state === "ready" && Boolean(r.video_url));
@@ -185,12 +196,13 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       ready: visualsReady,
     },
     vfx: {
-      drawnStills: stills.length,
+      drawnStills,
       depthReady,
       normalReady,
+      normalEnabled,
       segmented,
       proposals,
-      ready: stills.length > 0 && depthReady === stills.length,
+      ready: vfxReady,
     },
     videoSlots: {
       enabled: enabledSlots.length,
@@ -456,22 +468,30 @@ export function createGenerationCenter({
         stageRow({
           num: "4B",
           title: "Depth Maps, Surface Normals & SAM 3.1 VFX",
-          statusLabel: !info.vfx.drawnStills ? "Waiting for stills" : `Depth ${info.vfx.depthReady}/${info.vfx.drawnStills}`,
-          stateClass: !info.vfx.drawnStills ? "idle" : (info.vfx.depthReady === info.vfx.drawnStills ? "ready" : "needs"),
+          statusLabel: !info.vfx.drawnStills
+            ? (info.visuals.motion ? "HyperFrame only" : "Waiting for stills")
+            : info.vfx.ready
+              ? `All ${info.vfx.drawnStills} ready`
+              : info.vfx.depthReady < info.vfx.drawnStills
+                ? `Depth ${info.vfx.depthReady}/${info.vfx.drawnStills}`
+                : `Normals ${info.vfx.normalReady}/${info.vfx.drawnStills}`,
+          stateClass: !info.vfx.drawnStills ? "idle" : (info.vfx.ready ? "ready" : "needs"),
           detail: info.vfx.drawnStills
-            ? `Depth ${info.vfx.depthReady}/${info.vfx.drawnStills} · Surface normals ${info.vfx.normalReady}/${info.vfx.drawnStills} · SAM 3.1 segments ${info.vfx.segmented}/${info.vfx.drawnStills}${info.vfx.proposals ? ` · ${info.vfx.proposals} AI suggestions` : ""}.`
-            : "Draw at least one still shot before generating depth maps, normals, or SAM 3.1 masks.",
+            ? `Depth ${info.vfx.depthReady}/${info.vfx.drawnStills} · Surface normals ${info.vfx.normalEnabled ? `${info.vfx.normalReady}/${info.vfx.drawnStills}` : "Off"} · SAM 3.1 segments ${info.vfx.segmented}/${info.vfx.drawnStills}${info.visuals.motion ? ` · ${plural(info.visuals.motion, "HyperFrame shot")} excluded` : ""}${info.vfx.proposals ? ` · ${info.vfx.proposals} AI suggestions` : ""}.`
+            : info.visuals.motion
+              ? "Pure HyperFrame shots render procedurally and do not require depth maps, normals, or SAM 3.1 masks."
+              : "Draw at least one still shot before generating depth maps, normals, or SAM 3.1 masks.",
           actions: [
             info.vfx.drawnStills && info.vfx.depthReady < info.vfx.drawnStills ? h("button", {
               type: "button", class: "btn btn-small",
               disabled: audioBusy || !hasGpu,
-              title: hasGpu ? "Estimate depth maps for all drawn shots" : NO_GPU,
+              title: hasGpu ? "Estimate depth maps for all drawn still shots" : NO_GPU,
               onclick: runAndKeep(() => generateDepth()),
             }, "Generate Depth") : null,
-            info.vfx.drawnStills && info.vfx.normalReady < info.vfx.drawnStills ? h("button", {
+            info.vfx.drawnStills && info.vfx.normalEnabled && info.vfx.normalReady < info.vfx.drawnStills ? h("button", {
               type: "button", class: "btn btn-small",
               disabled: audioBusy || !hasGpu,
-              title: hasGpu ? "Estimate MoGe-3 surface normals for all drawn shots" : NO_GPU,
+              title: hasGpu ? "Estimate MoGe-3 surface normals for all drawn still shots" : NO_GPU,
               onclick: runAndKeep(() => generateNormal()),
             }, "Generate Normals") : null,
             info.vfx.drawnStills ? h("button", {
@@ -495,7 +515,7 @@ export function createGenerationCenter({
               title: hasGpu ? "Generate all missing shot video slots with MiniMax H3" : NO_GPU,
               onclick: runAndKeep(() => generateVideos("missing")),
             }, `Generate ${plural(info.videoSlots.planned, "video")}`) : null,
-            info.speech.ready && info.vfx.drawnStills > 0 ? h("button", {
+            info.speech.ready && (info.vfx.drawnStills > 0 || info.visuals.motion > 0) ? h("button", {
               type: "button", class: "btn btn-small",
               disabled: audioBusy,
               onclick: runAndKeep(() => saveVideoToMedia(effectsEnabled(project.video, window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches))),

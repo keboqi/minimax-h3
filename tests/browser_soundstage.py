@@ -197,24 +197,15 @@ def run():
 
             page.locator("#step-timeline").click()
             expect(page.locator("#player .player-title")).to_be_visible()
-            # Dedicated Timeline tab shows full multi-track timeline, live stage, selection bar, and no switch.
+            # Dedicated Timeline tab shows full multi-track timeline, live stage, quick-jumps in bottom actionbar, and no scroll.
             expect(page.locator("#player-view-switch")).to_have_count(0)
             expect(page.locator("#player .player-timeline-wrap")).to_be_visible()
             expect(page.locator("#player .compact-scrub-wrap")).to_be_hidden()
-            expect(page.locator("#timeline-selection-bar")).to_be_visible()
+            expect(page.locator(".actionbar #timeline-selection-bar")).to_be_visible()
             expect(page.locator("#still-back")).to_be_visible()
             expect(page.get_by_role("button", name="Video", exact=True)).to_have_count(0)
             assert page.evaluate("() => { const s = document.querySelector('.player-timeline-scroll'); return s.scrollHeight <= s.clientHeight; }")
             assert page.evaluate(no_page_scroll)
-            # Two clicks before the POST answers must only enqueue one remix.
-            starts = []
-            page.route("**/soundstage/api/speak?*", lambda route: starts.append(route))
-            with page.expect_request("**/soundstage/api/speak?*"):
-                page.locator("#remix").evaluate("(button) => { button.click(); button.click(); }")
-            starts[0].fulfill(status=409, json={"error": "Already running"})
-            expect(page.locator("#toast")).to_contain_text("Already running")
-            assert len(starts) == 1
-            page.unroute("**/soundstage/api/speak?*")
             # Double-clicking a line clip on Timeline jumps to Speech tracks (compact player + Lines + Audio Chain).
             page.locator('#lanes .clip[data-line="0"]').dblclick()
             expect(page.locator("#screen-mix")).to_be_visible()
@@ -225,6 +216,15 @@ def run():
             expect(page.get_by_role("heading", name="Illustrated video", exact=True)).to_be_visible()
             assert page.evaluate("() => { const m = document.getElementById('screen-mix'); return m.scrollHeight <= m.clientHeight; }")
             assert page.evaluate(no_page_scroll)
+            # Two clicks before the POST answers must only enqueue one remix.
+            starts = []
+            page.route("**/soundstage/api/speak?*", lambda route: starts.append(route))
+            with page.expect_request("**/soundstage/api/speak?*"):
+                page.locator("#remix").evaluate("(button) => { button.click(); button.click(); }")
+            starts[0].fulfill(status=409, json={"error": "Already running"})
+            expect(page.locator("#toast")).to_contain_text("Already running")
+            assert len(starts) == 1
+            page.unroute("**/soundstage/api/speak?*")
             page.locator("#mix-tab-sound").click()
             expect(page.locator("#mix-sound-panel")).to_be_visible()
             expect(page.locator("#inspector")).to_be_hidden()
@@ -240,17 +240,23 @@ def run():
             page.locator('.lane-name[data-speaker="Mia"]').dblclick()
             expect(page.locator("#screen-cast")).to_be_visible()
             expect(page.locator("#slot-editor")).to_be_visible()
-            # Double-clicking a shot clip on Timeline jumps to Visual shots with compact live stage + shot columns.
+            # Double-clicking a shot clip on Timeline jumps to Visual shots with full-width visual lanes (no compact video stage).
             page.locator("#step-timeline").click()
             page.locator('#lanes .shot-clip[data-shot="0"]').dblclick()
             expect(page.locator("#screen-illustrate")).to_be_visible()
             expect(page.locator("#screen-illustrate .illustrate-columns")).to_be_visible()
-            expect(page.locator("#player .compact-scrub-wrap")).to_be_visible()
-            expect(page.locator("#still-back")).to_be_visible()
+            expect(page.locator("#player .video-area")).to_be_hidden()
+            expect(page.locator("#player .compact-scrub-wrap.is-visual-compact")).to_be_visible()
+            expect(page.locator("#compact-lanes .shot-clip")).to_have_count(2)
             expect(page.locator("#shot-inspector .shot-spoken-box")).to_be_visible()
             assert page.evaluate("() => { const m = document.getElementById('screen-illustrate'); return m.scrollHeight <= m.clientHeight; }")
             assert page.evaluate(no_page_scroll)
-            # Double-clicking a shot row jumps back to Timeline focused on that shot clip.
+            # Double-clicking a shot clip in Visual shots' compact visual strip jumps back to Timeline.
+            page.locator('#compact-lanes .shot-clip[data-shot="1"]').dblclick()
+            expect(page.locator("#screen-timeline")).to_be_visible()
+            expect(page.locator('#lanes .shot-clip[data-shot="1"]')).to_have_class(re.compile(r"\bpicked\b"))
+            page.locator("#step-illustrate").click()
+            # Double-clicking a shot row also jumps back to Timeline focused on that shot clip.
             page.locator('#shot-list .shot-row[data-shot="0"]').dblclick()
             expect(page.locator("#screen-timeline")).to_be_visible()
             expect(page.locator("#player .player-timeline-wrap")).to_be_visible()
