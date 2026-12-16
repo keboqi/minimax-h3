@@ -252,7 +252,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     if (sel?.kind === "music") {
       bar.replaceChildren(
         h("div", {class: "tl-sel-info"},
-          h("span", {class: "tl-sel-tag is-bed"}, "Score"),
+          h("span", {class: "tl-sel-tag is-bed"}, "Music"),
           h("strong", {}, "Background music"),
           h("span", {class: "muted small"}, `Loops under the full ${clock(result.duration)} timeline`)),
         h("div", {class: "tl-sel-jumps"},

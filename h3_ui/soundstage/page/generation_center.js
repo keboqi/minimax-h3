@@ -480,21 +480,21 @@ export function createGenerationCenter({
       }),
       stageRow({
         num: "2B",
-        title: "Background Music Score",
+        title: "Background Music",
         statusLabel: !info.music.enabled ? "Off" : info.music.ready ? (info.music.pending ? "Remix needed" : "Ready") : "No track",
         stateClass: !info.music.enabled ? "idle" : (info.music.ready && !info.music.pending ? "ready" : "needs"),
         detail: !info.music.enabled
-          ? `Score disabled · Model: ${cfg?.music.label}. Enable Background music in Cast & sounds to generate, upload, or choose from library.`
+          ? `Disabled · Model: ${cfg?.music.label}. Enable Background music in Cast & sounds to generate, upload, or choose from library.`
           : info.music.ready
             ? (info.music.pending ? `Model: ${cfg?.music.label} · Track changed — remix speech tracks to bake into the master audio.` : `Model: ${cfg?.music.label} · Volume ${cfg?.music.volume}% · Loops under the full timeline.`)
-            : `Score enabled (${cfg?.music.label}) — generate a track on GPU, upload audio, or choose from library.`,
+            : `Enabled (${cfg?.music.label}) — generate a track on GPU, upload audio, or choose from library.`,
         actions: [
           info.music.enabled ? h("button", {
             type: "button", class: "btn btn-small",
             disabled: audioBusy || !hasGpu || !state.boot?.background_music,
-            title: hasGpu ? "Generate background score track" : NO_GPU,
+            title: hasGpu ? "Generate background music track" : NO_GPU,
             onclick: runAndKeep(() => generateBackgroundMusic()),
-          }, info.music.ready ? "Regenerate score" : "Generate score") : null,
+          }, info.music.ready ? "Regenerate track" : "Generate track") : null,
           h("button", {type: "button", class: "btn btn-small", onclick: closeAnd(() => openCastMusic())}, "Music settings"),
         ],
       }),
