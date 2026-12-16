@@ -269,6 +269,7 @@ from h3_node_patches import (  # noqa: E402
     patch_comfy_realita_streaming,
     patch_larry_turbo_node,
     patch_qwen_spectrum_node,
+    patch_sol_fused_modulation_node,
     patch_trt_vae_node,
 )
 
@@ -377,6 +378,7 @@ def build(revision: str) -> None:
     }
     install_nodes(nodes, sources, subtree_only={"kandinsky6-sr", "ComfyUI-CodecOPSD"})
     patch_qwen_spectrum_node(nodes / "ComfyUI-Spectrum-Qwen-Proper")
+    patch_sol_fused_modulation_node(nodes / "ComfyUI_sol-attn_Blackwell")
     patch_trt_vae_node(nodes / "ComfyUI-H3VAE_TRT")
     patch_larry_turbo_node(nodes / "ComfyUI-MiniMax-H3-Turbo")
 

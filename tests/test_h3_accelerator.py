@@ -285,6 +285,80 @@ class H3AcceleratorWorkflowGraphTests(unittest.TestCase):
         self.assertEqual(caps["H3 Accelerator"], "Available")
         self.assertEqual(caps["Spectrum accelerator"], "Available")
 
+    def test_sol_fused_modulation_attention_patch_is_wired_and_works(self):
+        import tempfile
+        import h3_node_patches
+
+        root = Path(__file__).resolve().parents[1]
+        self.assertIn(
+            "patch_sol_fused_modulation_node",
+            (root / "setup_h3.py").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "patch_sol_fused_modulation_node",
+            (root / "modal_h3.py").read_text(encoding="utf-8"),
+        )
+
+        fixture = (
+            "class _FusionUnsupported(Exception):\n    pass\n\n"
+            "def _make_fused_h3_block_forward(block, fallback_forward, index_cache, fusion_log, fused_modulate, fused_gate_add):\n"
+            + h3_node_patches._SOL_FUSED_SIGNATURE_ORIGINAL
+            + "\n        try:\n"
+            "            if x is None:\n"
+            "                raise _FusionUnsupported('none')\n"
+            "            row_index = None\n"
+            "            gate_msa = None\n"
+            "            h = x\n"
+            + h3_node_patches._SOL_FUSED_BODY_ORIGINAL
+            + "\n        return x\n"
+            "    return forward\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "minimax.py"
+            target.write_text(fixture, encoding="utf-8")
+            self.assertTrue(h3_node_patches.patch_sol_fused_modulation_node(Path(directory)))
+            self.assertFalse(h3_node_patches.patch_sol_fused_modulation_node(Path(directory)))
+            ns = {}
+            exec(target.read_text(encoding="utf-8"), ns)
+
+            calls = []
+
+            class DummyBlock:
+                def attn(self, h, rope_freqs=None, transformer_options={}):
+                    calls.append(("default_attn", h))
+                    return h
+
+            class DummyLog:
+                def miss(self, _reason):
+                    pass
+
+            def fallback(x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
+                calls.append(("fallback", attention))
+                return "fallback_result"
+
+            fwd = ns["_make_fused_h3_block_forward"](
+                DummyBlock(),
+                fallback,
+                None,
+                DummyLog(),
+                lambda h, *_: h,
+                lambda x, _g, out, _idx: out,
+            )
+            def custom_attn(h, rope_freqs=None, transformer_options={}):
+                calls.append(("custom_attn", h))
+                return "custom_out"
+            self.assertEqual(fwd("live", None, None, None, attention=None), "live")
+            self.assertEqual(fwd("live", None, None, None, attention=custom_attn), "custom_out")
+            self.assertEqual(fwd(None, None, None, None, attention=custom_attn), "fallback_result")
+            self.assertEqual(
+                calls,
+                [
+                    ("default_attn", "live"),
+                    ("custom_attn", "live"),
+                    ("fallback", custom_attn),
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

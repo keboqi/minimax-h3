@@ -123,6 +123,137 @@ def patch_larry_turbo_node(node_dir: Path) -> bool:
     return True
 
 
+SOL_FUSED_ATTENTION_PATCH_VERSION = 1
+
+_SOL_FUSED_SIGNATURE_ORIGINAL = (
+    "    def forward(x, t_emb, mod_segments, rope_freqs, transformer_options={}):"
+)
+_SOL_FUSED_SIGNATURE_PATCHED = (
+    "    def forward(x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):"
+)
+
+_SOL_FUSED_BODY_ORIGINAL = """\
+        except _FusionUnsupported as exc:
+            fusion_log.miss(str(exc))
+            return fallback_forward(
+                x,
+                t_emb,
+                mod_segments,
+                rope_freqs,
+                transformer_options=transformer_options,
+            )
+        except Exception as exc:
+            # x is still pristine, so a backend/compiler incompatibility can
+            # safely fall back. After the first gate below, exceptions must
+            # propagate because eager retry would consume a modified residual.
+            fusion_log.miss(f"{type(exc).__name__}: {exc}")
+            return fallback_forward(
+                x,
+                t_emb,
+                mod_segments,
+                rope_freqs,
+                transformer_options=transformer_options,
+            )
+
+        # Attention is intentionally outside the fallback catch: strict errors
+        # from a Sol/Sage patch must propagate, and should never be converted
+        # into an eager full-block retry by this unrelated fusion.
+        attention = block.attn(
+            h,
+            rope_freqs=rope_freqs,
+            transformer_options=transformer_options,
+        )
+        x = fused_gate_add(x, gate_msa, attention, row_index)"""
+
+_SOL_FUSED_BODY_PATCHED = """\
+        except _FusionUnsupported as exc:
+            fusion_log.miss(str(exc))
+            return fallback_forward(
+                x,
+                t_emb,
+                mod_segments,
+                rope_freqs,
+                transformer_options=transformer_options,
+                **({"attention": attention} if attention is not None else {}),
+            )
+        except Exception as exc:
+            # x is still pristine, so a backend/compiler incompatibility can
+            # safely fall back. After the first gate below, exceptions must
+            # propagate because eager retry would consume a modified residual.
+            fusion_log.miss(f"{type(exc).__name__}: {exc}")
+            return fallback_forward(
+                x,
+                t_emb,
+                mod_segments,
+                rope_freqs,
+                transformer_options=transformer_options,
+                **({"attention": attention} if attention is not None else {}),
+            )
+
+        # Attention is intentionally outside the fallback catch: strict errors
+        # from a Sol/Sage patch must propagate, and should never be converted
+        # into an eager full-block retry by this unrelated fusion.
+        attn_fn = block.attn if attention is None else attention
+        attn_out = attn_fn(
+            h,
+            rope_freqs=rope_freqs,
+            transformer_options=transformer_options,
+        )
+        x = fused_gate_add(x, gate_msa, attn_out, row_index)"""
+
+_SOL_FUSED_REPLACEMENTS = (
+    (_SOL_FUSED_SIGNATURE_ORIGINAL, _SOL_FUSED_SIGNATURE_PATCHED),
+    (_SOL_FUSED_BODY_ORIGINAL, _SOL_FUSED_BODY_PATCHED),
+)
+
+
+def _patch_sol_fused_source(source: str) -> tuple[str, bool]:
+    """Accept ComfyUI's block_wrap ``attention`` override in MiniMaxH3FusedModulation."""
+    original_counts = [source.count(old) for old, _ in _SOL_FUSED_REPLACEMENTS]
+    patched_counts = [source.count(new) for _, new in _SOL_FUSED_REPLACEMENTS]
+    if original_counts == [0, 0] and patched_counts == [1, 1]:
+        return source, False
+    if original_counts != [1, 1] or patched_counts != [0, 0]:
+        raise RuntimeError(
+            "Sol FusedModulation attention compatibility patch does not match the "
+            f"pinned node source (original={original_counts}, patched={patched_counts})"
+        )
+    for old, new in _SOL_FUSED_REPLACEMENTS:
+        source = source.replace(old, new, 1)
+    return source, True
+
+
+def patch_sol_fused_modulation_node(node_dir: Path) -> bool:
+    """Update MiniMaxH3FusedModulation to accept and call ComfyUI's ``attention`` kwarg.
+
+    ComfyUI's ``blocks_replace[("double_block", i)]`` wrapper passes
+    ``attention=args.get("attention")`` into ``DiTBlock.forward``. Without this
+    patch, any ``double_block`` replacement (such as MiniMaxH3Accelerator's
+    RefKVCache or FirstBlockCache) raises TypeError when stacked with Turbo
+    fused modulation.
+    """
+    target = Path(node_dir) / "minimax.py"
+    if not target.is_file():
+        raise RuntimeError(f"Sol-Attn minimax module is missing: {target}")
+
+    patched_source, changed = _patch_sol_fused_source(target.read_text(encoding="utf-8"))
+    if not changed:
+        return False
+
+    compile(patched_source, str(target), "exec")
+    temporary = target.with_name(target.name + ".h3-patch")
+    try:
+        temporary.write_text(patched_source, encoding="utf-8")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    print(
+        f"[h3-node-patch v{SOL_FUSED_ATTENTION_PATCH_VERSION}] enabled "
+        f"block_wrap attention override in {target}"
+    )
+    return True
+
+
 # The upstream Qwen Spectrum node targets the older 20B MMDiT model. Qwen
 # Image 2.1 is a separate 7B single-stream architecture: text projection is
 # folded into txt_in, target tokens are normalized by LastLayer, and output is
@@ -1544,6 +1675,27 @@ def selftest() -> None:
         assert len(unique_t(Timestep(972.97), 12.0, 3.0, payload)) == 4
         assert len(unique_t(Timestep(1000), 12.0, 3.0, {})) == 1
         assert len(unique_t(Timestep(972.97), 12.0, 3.0, {})) == 2
+
+    with tempfile.TemporaryDirectory() as directory:
+        target = Path(directory) / "minimax.py"
+        target.write_text(
+            "def _make():\n"
+            + _SOL_FUSED_SIGNATURE_ORIGINAL
+            + "\n        try:\n            pass\n"
+            + _SOL_FUSED_BODY_ORIGINAL
+            + "\n        return x\n",
+            encoding="utf-8",
+        )
+        assert patch_sol_fused_modulation_node(Path(directory)) is True
+        patched = target.read_text(encoding="utf-8")
+        assert all(old not in patched for old, _ in _SOL_FUSED_REPLACEMENTS)
+        assert all(new in patched for _, new in _SOL_FUSED_REPLACEMENTS)
+        assert patch_sol_fused_modulation_node(Path(directory)) is False
+        try:
+            _patch_sol_fused_source("unexpected upstream source")
+            raise AssertionError("unexpected Sol source was accepted")
+        except RuntimeError as exc:
+            assert "does not match the pinned node source" in str(exc)
     print("h3_node_patches selftest OK")
 
 

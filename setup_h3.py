@@ -72,6 +72,7 @@ from h3_node_patches import (
     patch_comfy_realita_streaming,
     patch_larry_turbo_node,
     patch_qwen_spectrum_node,
+    patch_sol_fused_modulation_node,
     patch_trt_vae_node,
 )
 from h3_requirements import (
@@ -1050,6 +1051,7 @@ def sync_external_nodes(
     shutil.copytree(codecopsd_checkout / "comfyui", codecopsd_node)
 
     patch_qwen_spectrum_node(spectrum_qwen)
+    patch_sol_fused_modulation_node(sol)
     patch_trt_vae_node(trt_vae)
     patch_larry_turbo_node(larry_turbo)
 
