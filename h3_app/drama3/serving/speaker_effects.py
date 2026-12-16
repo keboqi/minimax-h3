@@ -8,6 +8,7 @@ Soundstage mixer, and a 1D mono compatibility wrapper (``apply_speaker_effects``
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import re
 from typing import Literal, Sequence
 import zlib
@@ -15,6 +16,8 @@ import zlib
 import numpy as np
 
 from h3_app.audio import pcm
+
+logger = logging.getLogger(__name__)
 
 EffectCategory = Literal["character", "place", "device", "proximity"]
 
@@ -223,19 +226,19 @@ def _soft_peak_guard(samples: np.ndarray, ceiling: float = 0.95, knee: float = 0
     while guaranteeing strict peak safety under full scale.
     """
     arr = np.asarray(samples, dtype=np.float32)
-    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-    if peak <= ceiling:
+    # Link stereo channels so a transient cannot move the voice across the stage.
+    mag = np.abs(arr)
+    if arr.ndim == 2:
+        mag = mag.max(axis=1)
+    if not mag.size or mag.max() <= knee:
         return arr
     headroom = max(ceiling - knee, 1e-4)
-    mag = np.abs(arr)
     over = mag > knee
-    if not over.any():
-        return arr
-    out = arr.copy()
     excess = (mag[over] - knee) / headroom
-    shaped = knee + headroom * np.tanh(excess)
-    out[over] = np.sign(arr[over]) * shaped
-    return out.astype(np.float32, copy=False)
+    gain = (knee + headroom * np.tanh(excess)) / mag[over]
+    out = arr.copy()
+    out[over] *= gain[:, None] if arr.ndim == 2 else gain
+    return out
 
 
 def _match_level(dry: np.ndarray, wet: np.ndarray, rate: int, offset_db: float) -> np.ndarray:
@@ -244,13 +247,14 @@ def _match_level(dry: np.ndarray, wet: np.ndarray, rate: int, offset_db: float) 
     Both are measured on the dry voice's active frames so reverb/delay tails in pauses never
     bias the measurement, and Pedalboard and SciPy paths land at the same perceived loudness.
     """
-    dry_mono = _to_mono(dry)
-    silent = pcm.silent_frames(dry_mono, rate)
+    # Channel power preserves hard-panned and out-of-phase speech.
+    activity = np.sqrt(np.mean(dry ** 2, axis=1)) if dry.ndim == 2 else dry
+    silent = pcm.silent_frames(activity, rate)
     if not silent.size or silent.all():
         return wet
     active = ~silent
-    dry_db, _ = pcm.k_weighted_active_db(dry_mono, rate, active_mask=active)
-    wet_db, _ = pcm.k_weighted_active_db(wet[: len(dry_mono)], rate, active_mask=active)
+    dry_db, _ = pcm.k_weighted_active_db(dry, rate, active_mask=active)
+    wet_db, _ = pcm.k_weighted_active_db(wet[: len(dry)], rate, active_mask=active)
     if dry_db is None or wet_db is None:
         return wet
     gain = 10.0 ** ((dry_db + offset_db - wet_db) / 20.0)
@@ -426,26 +430,38 @@ def _stereo_slapback(
     d_l = max(1, int(round(left_s * rate)))
     d_r = max(1, int(round(right_s * rate)))
     src = _bandpass(st, rate, highpass_hz, lowpass_hz) if lowpass_hz > highpass_hz else st
-    wet = np.zeros_like(st)
-    cur_l, cur_r = src[:, 0], src[:, 1]
+    # Each bounce traverses the opposite delay line in ping-pong mode.
+    # Allocate through the last audible tap, including the final syllable.
+    taps = []
+    off_l = off_r = 0
     gain = 1.0
-    for tap in range(1, 7):
+    for bounce in range(6):
         if gain < 0.015:
             break
         if ping_pong:
-            off_l = tap * d_l if tap % 2 == 1 else (tap - 1) * d_r + d_l
-            off_r = tap * d_r if tap % 2 == 1 else (tap - 1) * d_l + d_r
-            in_l = cur_r if tap % 2 == 0 else cur_l
-            in_r = cur_l if tap % 2 == 0 else cur_r
-        else:
-            off_l, off_r = tap * d_l, tap * d_r
-            in_l, in_r = cur_l, cur_r
-        if off_l < n:
-            wet[off_l:, 0] += in_l[:-off_l] * gain
-        if off_r < n:
-            wet[off_r:, 1] += in_r[:-off_r] * gain
+            off_l, off_r = off_r, off_l
+        off_l += d_l
+        off_r += d_r
+        taps.append((off_l, off_r, gain * mix))
         gain *= feedback
-    return (st + mix * wet).astype(np.float32, copy=False)
+    out = _pad_tail(st, max(off_l, off_r))
+    for left, right, level in taps:
+        out[left:left + n, 0] += src[:, 0] * level
+        out[right:right + n, 1] += src[:, 1] * level
+        if ping_pong:
+            src = src[:, ::-1]
+    return out
+
+
+def _stereo_halo(audio: np.ndarray, rate: int, delay_s: float, amount: float) -> np.ndarray:
+    """Add delayed side energy without pre-echo or comb filtering the mono sum."""
+    st = _as_2ch(audio).copy()
+    delay = max(1, round(delay_s * rate))
+    if delay < len(st):
+        side = _highpass(_to_mono(st[:-delay]), rate, 180.0) * amount
+        st[delay:, 0] += side
+        st[delay:, 1] -= side
+    return st
 
 
 def _cavity_resonator(audio: np.ndarray, rate: int) -> np.ndarray:
@@ -682,12 +698,18 @@ def _run_board(board, audio: np.ndarray, rate: int) -> np.ndarray:
     return np.asarray(board(arr, rate), dtype=np.float32).reshape(-1)
 
 
+def _last_space_index(effects: Sequence[str], in_room: bool) -> int | None:
+    """Only the final spatial effect supplies ambience outside an explicit room."""
+    if in_room:
+        return None
+    return next((i for i in reversed(range(len(effects))) if effects[i] in SPACE_EFFECTS), None)
+
+
 def _try_apply_pedalboard(
     audio: np.ndarray,
     rate: int,
     effects: list[str],
     in_room: bool = False,
-    *,
     dry_len: int | None = None,
 ) -> np.ndarray | None:
     try:
@@ -724,8 +746,9 @@ def _try_apply_pedalboard(
     hs = lambda hz, db, q=0.707: HighShelfFilter(cutoff_frequency_hz=min(hz, nyq * 0.92), gain_db=db, q=q)  # noqa: E731
     ls = lambda hz, db, q=0.707: LowShelfFilter(cutoff_frequency_hz=min(hz, nyq * 0.90), gain_db=db, q=q)  # noqa: E731
 
+    # Build only requested plugins, with fresh state for each occurrence.
     presets = {
-        "phone_call": [
+        "phone_call": lambda: [
             hp(320), hp(320),
             pk(1400, 3.0, 1.8),
             lp(3300),
@@ -733,7 +756,7 @@ def _try_apply_pedalboard(
             Distortion(drive_db=4.0),
             Compressor(threshold_db=-20, ratio=6, attack_ms=5.0, release_ms=60.0),
         ],
-        "radio_broadcast": [
+        "radio_broadcast": lambda: [
             hp(110),
             ls(180, 2.5),
             pk(2800, 3.0, 1.2),
@@ -742,7 +765,7 @@ def _try_apply_pedalboard(
             Compressor(threshold_db=-22, ratio=6, attack_ms=8.0, release_ms=120.0),
             Limiter(threshold_db=-2.0, release_ms=80.0),
         ],
-        "walkie_talkie": [
+        "walkie_talkie": lambda: [
             hp(480), hp(480),
             lp(2600), lp(2600),
             pk(1700, 5.0, 2.2),
@@ -751,7 +774,7 @@ def _try_apply_pedalboard(
             Clipping(threshold_db=-8.0),
             Compressor(threshold_db=-24, ratio=8, attack_ms=3.0, release_ms=70.0),
         ],
-        "bad_signal": [
+        "bad_signal": lambda: [
             hp(500), hp(500),
             lp(2600), lp(2600),
             Resample(target_sample_rate=min(6500.0, rate * 0.85)),
@@ -759,7 +782,7 @@ def _try_apply_pedalboard(
             Distortion(drive_db=7.0),
             Compressor(threshold_db=-22, ratio=6, attack_ms=4.0, release_ms=80.0),
         ],
-        "megaphone": [
+        "megaphone": lambda: [
             hp(550),
             lp(3600),
             pk(1600, 5.5, 2.2),
@@ -768,46 +791,46 @@ def _try_apply_pedalboard(
             Clipping(threshold_db=-4.0),
             Compressor(threshold_db=-18, ratio=5, attack_ms=4.0, release_ms=90.0),
         ],
-        "old_gramophone": [
+        "old_gramophone": lambda: [
             hp(420), hp(420),
             lp(3100),
             pk(1250, 5.5, 2.4),
             pk(650, -3.0, 1.4),
             Compressor(threshold_db=-20, ratio=4, attack_ms=10.0, release_ms=110.0),
         ],
-        "metallic_helmet": [
+        "metallic_helmet": lambda: [
             hp(220),
             lp(3600),
             pk(850, 4.5, 3.5),
             pk(2100, 3.0, 4.0),
             Compressor(threshold_db=-18, ratio=4, attack_ms=5.0, release_ms=90.0),
         ],
-        "stadium_announcement": [
+        "stadium_announcement": lambda: [
             hp(320),
             lp(4600),
             pk(1900, 4.0, 1.6),
             Distortion(drive_db=5.0),
             Compressor(threshold_db=-18, ratio=4, attack_ms=6.0, release_ms=100.0),
         ],
-        "dream_sequence": [
+        "dream_sequence": lambda: [
             lp(5500),
             hs(3500, -2.5),
             Chorus(rate_hz=0.5, depth=0.18, centre_delay_ms=9.0, feedback=0.1, mix=0.22),
         ],
-        "underwater": [
+        "underwater": lambda: [
             LadderFilter(mode=LadderFilter.Mode.LPF24, cutoff_hz=min(850.0, nyq * 0.8), resonance=0.18, drive=1.0),
             pk(320, 3.0, 1.2),
             Phaser(rate_hz=0.65, depth=0.45, centre_frequency_hz=600.0, feedback=0.2, mix=0.35),
             Chorus(rate_hz=0.5, depth=0.3, centre_delay_ms=10.0, feedback=0.1, mix=0.25),
         ],
-        "robotic_voice": [
+        "robotic_voice": lambda: [
             hp(180),
             pk(2400, 3.0, 1.3),
             Resample(target_sample_rate=min(14000.0, rate * 0.9)),
             Bitcrush(bit_depth=11),
             Compressor(threshold_db=-18, ratio=4, attack_ms=4.0, release_ms=80.0),
         ],
-        "monster_voice": [
+        "monster_voice": lambda: [
             Mix([
                 Chain([PitchShift(semitones=-4.5), Distortion(drive_db=9.0), pk(2400, 4.5, 1.1)]),
                 Chain([PitchShift(semitones=-9.5), lp(320), Distortion(drive_db=12.0), Gain(gain_db=-7.0)]),
@@ -816,7 +839,7 @@ def _try_apply_pedalboard(
             lp(4800),
             Compressor(threshold_db=-18, ratio=4, attack_ms=6.0, release_ms=90.0),
         ],
-        "intimate_whisper": [
+        "intimate_whisper": lambda: [
             hp(90),
             ls(200, 3.5),
             pk(800, -2.0, 1.0),
@@ -824,13 +847,13 @@ def _try_apply_pedalboard(
             hs(7500, 3.5),
             pk(6200, -2.0, 2.5),
         ],
-        "ghost_spirit": [
+        "ghost_spirit": lambda: [
             Mix([
                 Chain([hp(240), hs(4500, 2.5), Chorus(rate_hz=0.9, depth=0.35, feedback=0.15, mix=0.30)]),
                 Chain([PitchShift(semitones=7.0), hp(900), lp(5000), Gain(gain_db=-10.0)]),
             ]),
         ],
-        "giant_titan": [
+        "giant_titan": lambda: [
             Mix([
                 Chain([PitchShift(semitones=-5.0), ls(130, 5.5), pk(2200, 4.0, 1.0), Distortion(drive_db=3.5)]),
                 Chain([PitchShift(semitones=-10.0), hp(45), lp(180), Gain(gain_db=-8.0)]),
@@ -838,14 +861,14 @@ def _try_apply_pedalboard(
             lp(4800),
             Compressor(threshold_db=-16, ratio=4, attack_ms=8.0, release_ms=110.0),
         ],
-        "fairy_tiny": [
+        "fairy_tiny": lambda: [
             PitchShift(semitones=5.0),
             hp(320),
             pk(3800, 2.5, 1.2),
             hs(7000, 2.5),
             Chorus(rate_hz=1.6, depth=0.18, centre_delay_ms=6.0, feedback=0.05, mix=0.22),
         ],
-        "alien_voice": [
+        "alien_voice": lambda: [
             Mix([
                 Chain([
                     PitchShift(semitones=-1.5),
@@ -856,7 +879,7 @@ def _try_apply_pedalboard(
             ]),
             Compressor(threshold_db=-18, ratio=3.5, attack_ms=6.0, release_ms=90.0),
         ],
-        "ancient_god": [
+        "ancient_god": lambda: [
             Mix([
                 Chain([PitchShift(semitones=-2.0), ls(150, 4.0), pk(2500, 3.5, 1.0)]),
                 Chain([PitchShift(semitones=-7.0), hp(55), lp(1200), Gain(gain_db=-6.5)]),
@@ -869,19 +892,26 @@ def _try_apply_pedalboard(
     # Only promote to stereo before Pedalboard for effects whose Pedalboard chain itself generates
     # stereo modulation without duplicating expensive mono PitchShift work across identical channels.
     _STEREO_BEFORE_BOARD = frozenset({"dream_sequence", "underwater"})
-    last_space = next((name for name in reversed(effects) if name in SPACE_EFFECTS), None) if not in_room else None
+    last_space = _last_space_index(effects, in_room)
     out = np.asarray(audio, dtype=np.float32)
     base_len = len(out) if dry_len is None else dry_len
-    for name in effects:
+    for index, name in enumerate(effects):
         spec = EFFECT_SPECS.get(name)
         if spec is None:
             continue
         if name in _STEREO_BEFORE_BOARD and out.ndim == 1:
             out = _as_2ch(out)
-        plugins = presets.get(name, [])
-        if plugins:
-            out = _run_board(Pedalboard(plugins), out, rate)
-        out = _apply_post_effect_stage(out, rate, name, dry_len=base_len, apply_space=(name == last_space))
+        factory = presets.get(name)
+        if factory:
+            try:
+                rendered = _run_board(Pedalboard(factory()), out, rate)
+                if rendered.shape != out.shape or not np.isfinite(rendered).all():
+                    raise ValueError("invalid output shape or non-finite samples")
+            except (RuntimeError, ValueError, OSError, TypeError) as exc:
+                logger.warning("Pedalboard failed for %s at %d Hz, using SciPy: %s", name, rate, exc)
+                return None
+            out = rendered
+        out = _apply_post_effect_stage(out, rate, name, dry_len=base_len, apply_space=(index == last_space))
     return out
 
 
@@ -917,12 +947,7 @@ def _apply_post_effect_stage(
     elif effect_name == "alien_voice":
         st = _as_2ch(out)
         st = _ring_mod(st, rate, *RING_MODS["alien_voice"])
-        # Asymmetric stereo Haas + ping-pong offset gives an uncanny wide sci-fi image.
-        shift = max(1, int(0.007 * rate))
-        if shift < len(st):
-            st = st.copy()
-            st[shift:, 1] = 0.72 * st[shift:, 1] + 0.28 * st[:-shift, 0]
-            st[:-shift, 0] = 0.72 * st[:-shift, 0] - 0.28 * st[shift:, 1]
+        st = _stereo_halo(st, rate, 0.007, 0.28)
         out = _stereo_slapback(st, rate, 0.015, 0.025, feedback=0.22, mix=0.22, lowpass_hz=4800.0, ping_pong=True)
     elif effect_name == "stadium_announcement":
         out = _stereo_slapback(out, rate, 0.195, 0.235, feedback=0.22, mix=0.20, lowpass_hz=3200.0)
@@ -931,14 +956,8 @@ def _apply_post_effect_stage(
     elif effect_name == "ghost_spirit":
         out = _stereo_slapback(out, rate, 0.14, 0.21, feedback=0.18, mix=0.16, lowpass_hz=4200.0, ping_pong=True)
     elif effect_name == "ancient_god":
-        st = _as_2ch(out)
-        # Wide stereo Haas halo + temple slapback.
-        shift = max(1, int(0.009 * rate))
-        halo = np.zeros_like(st)
-        if shift < len(st):
-            halo[shift:, 1] = st[:-shift, 0] * 0.22
-            halo[:-shift, 0] = st[shift:, 1] * 0.22
-        out = _stereo_slapback(st + halo, rate, 0.13, 0.175, feedback=0.14, mix=0.14, lowpass_hz=3600.0)
+        st = _stereo_halo(out, rate, 0.009, 0.22)
+        out = _stereo_slapback(st, rate, 0.13, 0.175, feedback=0.14, mix=0.14, lowpass_hz=3600.0)
 
     if apply_space and spec.space_ir:
         out = _reverb(out, rate, 0.7, 0.25, 0.92, spec.space_ir, spec.space_send)
@@ -1069,43 +1088,44 @@ def render_speaker_effects(
     if not active or advance == 0 or rate <= 0:
         return EffectRender(dry, advance, is_input_stereo)
 
+    if not np.isfinite(dry).all():
+        dry = np.where(np.isfinite(dry), dry, 0.0)
+    if not np.any(dry):
+        # Lossy codecs can synthesize a noise floor even from digital silence.
+        stereo = is_input_stereo or any(EFFECT_SPECS[name].stereo for name in active)
+        return EffectRender(_as_2ch(dry) if stereo else dry, advance, stereo)
+
     has_room_tag = any(name in ROOM_EFFECT_ROOMS for name in active)
     effective_in_room = in_room or has_room_tag
-    wants_stereo = is_input_stereo or any(EFFECT_SPECS[name].stereo for name in active)
 
-    # Pad ahead of delay/slapback stages so echoes decay naturally instead of guillotining at dry_len.
+    # Leave room for filter decay, modulation and device noise after the last syllable.
     non_room_tail_s = max(
         (EFFECT_SPECS[name].tail_seconds for name in active if name not in ROOM_EFFECT_ROOMS and not EFFECT_SPECS[name].space_ir),
         default=0.0,
     )
-    # Effects with procedural convolution spaces extend automatically via oaconvolve, plus any slapback tail.
-    slap_tail_s = max(
-        (0.6 if name in {"stadium_announcement", "dream_sequence", "ghost_spirit", "ancient_god"} else 0.0 for name in active),
-        default=0.0,
-    )
-    pad_samples = int(round(max(non_room_tail_s, slap_tail_s) * rate))
-    out = _pad_tail(dry, pad_samples)
+    # Slapback and convolution allocate their own exact decay lengths.
+    out = _pad_tail(dry, int(round(non_room_tail_s * rate)))
 
     pending: list[str] = []
     # Effects run strictly in their written order: e.g. <reverb_large_hall><phone_call> puts
     # the room inside the phone transmission rather than putting the phone inside a stereo hall.
-    for effect_name in [*active, None]:
+    for position, effect_name in enumerate([*active, None]):
         if effect_name is not None and effect_name not in ROOM_EFFECT_ROOMS:
             pending.append(effect_name)
             continue
         if pending:
-            processed = _try_apply_pedalboard(out, rate, pending, effective_in_room)
+            processed = _try_apply_pedalboard(out, rate, pending, effective_in_room, advance)
             if processed is None:
                 processed = out.copy()
+                last_space = _last_space_index(pending, effective_in_room)
                 for index, name in enumerate(pending):
-                    spaced_later = any(later in SPACE_EFFECTS for later in pending[index + 1:])
-                    processed = _apply_scipy_effect(processed, rate, name, effective_in_room or spaced_later, dry_len=advance)
+                    processed = _apply_scipy_effect(processed, rate, name, index != last_space, dry_len=advance)
             out, pending = processed, []
         if effect_name is not None:
             wet = room_wet(_to_mono(out), rate, ROOM_EFFECT_ROOMS[effect_name])
             target_len = max(len(out), len(wet))
             # Keep mono if a mono-only device (e.g. phone_call) follows this room in written order.
-            remaining_after = active[active.index(effect_name) + 1:]
+            remaining_after = active[position + 1:]
             keep_mono = bool(remaining_after) and all(not EFFECT_SPECS[n].stereo for n in remaining_after)
             if out.ndim == 2 or not keep_mono:
                 base_2ch = _as_2ch(out)

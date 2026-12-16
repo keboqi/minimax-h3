@@ -682,6 +682,54 @@ def _rms_from_sidechain_frames(rms_frames: np.ndarray) -> float:
     return float(np.sqrt(np.mean((voiced if voiced.size else arr) ** 2)))
 
 
+def _dialogue_level(tracks: list[dict], rate: int) -> float:
+    levels = [
+        _rms_from_sidechain_frames(t["dialogue_rms"])
+        if t.get("dialogue_rms") is not None
+        else _speech_rms(t.get("dialogue", t["audio"]), rate)
+        for t in tracks
+    ]
+    return float(np.mean(levels)) if levels else 0.0
+
+
+def _dialogue_duck_gain(speech_tracks, rate, length, offset, stereo, shape):
+    """Build one shared envelope from compact dialogue levels or dry samples."""
+    from h3_app.audio import pcm as _pcm
+
+    use_compact_rms = (
+        speech_duck_gain is _pcm.speech_duck_gain
+        and all(track.get("dialogue_rms") is not None for track in speech_tracks)
+    )
+    if use_compact_rms:
+        frame = max(1, int(rate * DUCK_FRAME_SECONDS))
+        total_frames = -(-length // frame)
+        offset_frames = offset // frame
+        sidechain_sq = np.zeros(total_frames, dtype=np.float64)
+        for track in speech_tracks:
+            rms_f = np.asarray(track["dialogue_rms"], dtype=np.float64)
+            end_f = min(total_frames, offset_frames + len(rms_f))
+            if end_f > offset_frames:
+                sidechain_sq[offset_frames:end_f] += rms_f[: end_f - offset_frames] ** 2
+        return speech_duck_gain_from_rms(np.sqrt(sidechain_sq).astype(np.float32), rate, length)
+
+    sidechain = np.zeros((length, 2) if stereo else length, dtype=np.float32)
+    for track in speech_tracks:
+        if track.get("dialogue") is not None:
+            dry = shape(track["dialogue"])
+        elif track.get("dialogue_rms") is not None:
+            # Synthesize sample-rate magnitude proxy when speech_duck_gain is monkeypatched in tests.
+            frame = max(1, int(rate * DUCK_FRAME_SECONDS))
+            proxy = np.repeat(np.asarray(track["dialogue_rms"], dtype=np.float32), frame)[: len(track["audio"])]
+            dry = shape(proxy)
+        else:
+            dry = shape(track["audio"])
+        sidechain[offset:offset + len(dry)] += dry
+    # Pass stereo power (or mono) so hard-panned/ITD voices never lose sidechain level.
+    if stereo:
+        sidechain = np.sqrt(np.mean(np.square(sidechain, dtype=np.float64), axis=1)).astype(np.float32)
+    return speech_duck_gain(sidechain, rate)
+
+
 def mix_parallel(tracks: list[dict | tuple], rate: int, *, lead_in: float | None = None) -> Mix:
     """Mix a ``<parallel>`` block's speech and sound tracks.
 
@@ -694,8 +742,6 @@ def mix_parallel(tracks: list[dict | tuple], rate: int, *, lead_in: float | None
     and effect tails overlap what follows. Levels are not limited here; the finished mix is
     mastered once.
     """
-    from h3_app.audio import pcm as _pcm
-
     normalized: list[dict] = []
     for item in tracks:
         if isinstance(item, dict):
@@ -723,15 +769,9 @@ def mix_parallel(tracks: list[dict | tuple], rate: int, *, lead_in: float | None
     offset = int(lead * rate) if speech_tracks and has_bed else 0
     speech_end = offset + max((int(t.get("advance", len(t["audio"]))) for t in speech_tracks), default=0)
 
-    speech_rms_values = []
-    for t in speech_tracks:
-        if "dialogue_rms" in t and t["dialogue_rms"] is not None:
-            speech_rms_values.append(_rms_from_sidechain_frames(t["dialogue_rms"]))
-        else:
-            speech_rms_values.append(_speech_rms(t.get("dialogue", t["audio"]), rate))
-    avg_speech_rms = float(np.mean(speech_rms_values)) if speech_rms_values else 0.0
+    avg_speech_rms = _dialogue_level(speech_tracks, rate) if sound_tracks else 0.0
 
-    sounds: list[tuple[np.ndarray, bool]] = []
+    sounds: list[tuple[int, np.ndarray, bool]] = []
     played: dict[int, int] = {}
     for track in sound_tracks:
         samples = shape(track["audio"]).copy()
@@ -739,68 +779,32 @@ def mix_parallel(tracks: list[dict | tuple], rate: int, *, lead_in: float | None
         start = max(0, int(track.get("offset", 0))) + (offset if track.get("speech_relative") else 0)
         if loop and speech_tracks:
             samples = _prepare_bed(samples, track, rate, start, speech_end, offset)
-        if samples.size:
+        if samples.size and avg_speech_rms > 0.0:
             current_rms = (
                 float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
                 if loop
                 else active_rms(samples, rate)
             )
-        else:
-            current_rms = 0.0
-        if avg_speech_rms > 0.0 and current_rms > 1e-7:
-            samples = samples * float(min(avg_speech_rms * 0.7 / current_rms, 2.0))
-        samples = samples * float(track.get("volume", 1.0))
+            if current_rms > 1e-7:
+                samples *= float(min(avg_speech_rms * 0.7 / current_rms, 2.0))
+        samples *= float(track.get("volume", 1.0))
         samples = apply_gain_envelope(samples, track.get("envelope", ()))
-        if start:
-            samples = np.concatenate((np.zeros((start, *samples.shape[1:]), dtype=np.float32), samples))
-        sounds.append((samples.astype(np.float32, copy=False), loop))
-        played[id(track)] = len(samples)
+        # Keep offsets as metadata. Filtering leading zeros wastes work and can
+        # phase-shift a later cue even when speech has already stopped.
+        sounds.append((start, samples, loop))
+        played[id(track)] = start + len(samples)
 
-    length = max([offset + len(t["audio"]) for t in speech_tracks] + [len(arr) for arr, _bed in sounds])
-    speech = np.zeros((length, 2) if stereo else length, dtype=np.float32)
+    length = max([offset + len(t["audio"]) for t in speech_tracks] + list(played.values()))
+    mixed = np.zeros((length, 2) if stereo else length, dtype=np.float32)
     for track in speech_tracks:
         arr = shape(track["audio"])
-        speech[offset:offset + len(arr)] += arr
+        mixed[offset:offset + len(arr)] += arr
 
-    duck = None
-    if speech_tracks and sounds:
-        use_compact_rms = (
-            speech_duck_gain is _pcm.speech_duck_gain
-            and all(track.get("dialogue_rms") is not None for track in speech_tracks)
-        )
-        if use_compact_rms:
-            frame = max(1, int(rate * DUCK_FRAME_SECONDS))
-            total_frames = -(-length // frame)
-            offset_frames = offset // frame
-            sidechain_sq = np.zeros(total_frames, dtype=np.float64)
-            for track in speech_tracks:
-                rms_f = np.asarray(track["dialogue_rms"], dtype=np.float64)
-                end_f = min(total_frames, offset_frames + len(rms_f))
-                if end_f > offset_frames:
-                    sidechain_sq[offset_frames:end_f] += rms_f[: end_f - offset_frames] ** 2
-            duck = speech_duck_gain_from_rms(np.sqrt(sidechain_sq).astype(np.float32), rate, length)
-        else:
-            sidechain = np.zeros((length, 2) if stereo else length, dtype=np.float32)
-            for track in speech_tracks:
-                if track.get("dialogue") is not None:
-                    dry = shape(track["dialogue"])
-                elif track.get("dialogue_rms") is not None:
-                    # Synthesize sample-rate magnitude proxy when speech_duck_gain is monkeypatched in tests.
-                    frame = max(1, int(rate * DUCK_FRAME_SECONDS))
-                    proxy = np.repeat(np.asarray(track["dialogue_rms"], dtype=np.float32), frame)[: len(track["audio"])]
-                    dry = shape(proxy)
-                else:
-                    dry = shape(track["audio"])
-                sidechain[offset:offset + len(dry)] += dry
-            # Pass stereo power (or mono) so hard-panned/ITD voices never lose sidechain level.
-            if stereo:
-                sidechain_mono = np.sqrt(0.5 * (sidechain[:, 0].astype(np.float64) ** 2 + sidechain[:, 1].astype(np.float64) ** 2)).astype(np.float32)
-                duck = speech_duck_gain(sidechain_mono, rate)
-            else:
-                duck = speech_duck_gain(sidechain, rate)
-
-    mixed = speech.copy()
-    for arr, bed in sounds:
-        mixed[: len(arr)] += _duck_sound(arr, duck, rate, bed=bed) if duck is not None else arr
-    advance = speech_end if speech_tracks else max(len(arr) for arr, _bed in sounds)
+    duck = _dialogue_duck_gain(speech_tracks, rate, length, offset, stereo, shape) if speech_tracks and sounds else None
+    for start, arr, bed in sounds:
+        end = start + len(arr)
+        if duck is not None and len(arr):
+            arr = _duck_sound(arr, duck[start:end], rate, bed=bed)
+        mixed[start:end] += arr
+    advance = speech_end if speech_tracks else length
     return Mix(mixed, advance, offset, tuple(played.get(id(track), 0) for track in normalized))

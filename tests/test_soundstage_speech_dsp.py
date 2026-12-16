@@ -43,6 +43,65 @@ def rms(x: np.ndarray) -> float:
 
 
 class SpeakerEffectsDSPTests(unittest.TestCase):
+    def test_halo_is_causal_and_mono_compatible(self):
+        dry = np.zeros(1000, dtype=np.float32)
+        dry[400] = 0.5
+        wide = speaker_effects._stereo_halo(dry, 16000, 0.007, 0.28)
+        self.assertFalse(wide[:400].any())
+        self.assertGreater(rms(wide[:, 0] - wide[:, 1]), 0.001)
+        np.testing.assert_allclose(wide.mean(axis=1), dry, atol=1e-7)
+
+    def test_ping_pong_echo_traverses_alternating_delays_after_last_sample(self):
+        dry = np.zeros((100, 2), dtype=np.float32)
+        dry[-1, 0] = 1
+        wet = speaker_effects._stereo_slapback(
+            dry, 1000, 0.015, 0.025, feedback=0.2, mix=0.25, lowpass_hz=0,
+            ping_pong=True,
+        )
+        np.testing.assert_array_equal(np.nonzero(wet), ([99, 114, 139, 154], [0, 0, 1, 0]))
+        np.testing.assert_allclose(wet[wet != 0], [1, 0.25, 0.05, 0.01])
+
+    def test_silence_and_invalid_samples_do_not_trigger_codec_noise(self):
+        dry = np.zeros(1600, dtype=np.float32)
+        dry[:3] = [np.nan, np.inf, -np.inf]
+        for effects in (["phone_call"], ["alien_voice", "dream_sequence"]):
+            res = speaker_effects.render_speaker_effects(dry, 16000, effects)
+            self.assertEqual(len(res.audio), len(dry))
+            self.assertFalse(res.audio.any())
+
+    def test_stereo_peak_guard_and_level_match_preserve_channel_balance(self):
+        dry = harmonic_speech(0.3)
+        stereo = np.column_stack([dry, -dry])
+        matched = speaker_effects._match_level(stereo, stereo * 0.5, RATE, 0)
+        np.testing.assert_allclose(matched, stereo, atol=1e-6)
+        limited = speaker_effects._soft_peak_guard(np.array([[1.4, -0.7], [0.4, 0.1]], np.float32))
+        self.assertLessEqual(float(limited.max()), 0.950001)
+        self.assertAlmostEqual(limited[0, 1], -0.5 * limited[0, 0])
+        np.testing.assert_allclose(limited[1], [0.4, 0.1])
+
+    def test_failed_native_plugin_replays_chain_from_dry_audio(self):
+        try:
+            import pedalboard  # noqa: F401
+        except ImportError:
+            self.skipTest("Pedalboard unavailable")
+        dry = harmonic_speech(0.25)
+        effects = ["radio_broadcast", "phone_call"]
+        with patch.object(speaker_effects, "_try_apply_pedalboard", return_value=None):
+            expected = speaker_effects.render_speaker_effects(dry, RATE, effects)
+        for failure in (RuntimeError("codec unavailable"), np.full_like(dry, np.nan)):
+            with patch.object(speaker_effects, "_run_board", side_effect=[dry * 0.2, failure]), \
+                    self.assertLogs(speaker_effects.__name__, level="WARNING"):
+                result = speaker_effects.render_speaker_effects(dry, RATE, effects)
+            np.testing.assert_array_equal(result.audio, expected.audio)
+
+    def test_repeated_space_only_sends_once_and_keeps_dry_length(self):
+        voice = harmonic_speech(0.2)
+        with patch.object(speaker_effects, "_apply_post_effect_stage", side_effect=lambda x, *a, **kw: x) as post:
+            rendered = speaker_effects.render_speaker_effects(voice, RATE, ["dream_sequence"] * 2)
+        self.assertEqual(rendered.advance, len(voice))
+        self.assertEqual([call.kwargs["apply_space"] for call in post.call_args_list], [False, True])
+        self.assertEqual([call.kwargs["dry_len"] for call in post.call_args_list], [len(voice)] * 2)
+
     def test_effect_registry_is_single_source_of_truth(self):
         from h3_app.prompt_writers.soundstage_guided import _ordered_effects
         from h3_app.soundstage.guided.schema import CHARACTER_EFFECTS
@@ -160,6 +219,23 @@ class SpeakerEffectsDSPTests(unittest.TestCase):
 
 
 class PostProcessAndCombinationTests(unittest.TestCase):
+    def test_delayed_cue_uses_only_its_own_duck_window(self):
+        voice = harmonic_speech(0.5)
+        cue = harmonic_speech(0.1)
+        original = cue.copy()
+        start = len(voice) - len(cue) // 2
+        end = start + len(cue)
+        gain = np.linspace(0.25, 1, end, dtype=np.float32)
+        with patch.object(audio, "speech_duck_gain", return_value=gain), \
+                patch.object(audio, "_duck_sound", wraps=audio._duck_sound) as duck:
+            mix = audio.mix_parallel([(voice,), {"audio": cue, "is_sound": True, "offset": start}], RATE)
+        self.assertEqual(mix.sound_lengths, (0, end))
+        self.assertEqual(mix.advance, len(voice))
+        self.assertEqual(len(duck.call_args.args[0]), len(cue))
+        np.testing.assert_array_equal(duck.call_args.args[1], gain[start:end])
+        np.testing.assert_array_equal(mix.audio[:start], voice[:start])
+        np.testing.assert_array_equal(cue, original)
+
     def test_lr4_spectral_ducking_has_clean_presence_carve_and_no_boost_humps(self):
         rng = np.random.default_rng(7)
         bed = (rng.standard_normal((2 * RATE, 2)) * 0.1).astype(np.float32)
