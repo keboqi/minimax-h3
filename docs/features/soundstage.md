@@ -262,6 +262,44 @@ thin-lens optical rack focus, gives fog/smoke/underwater/sunbeams depth attenuat
 atmospheres accurately using each SAM 3.1 segment's metric distance (`depth_m`) in both WebGPU
 playback and headless export.
 
+**3D Look** uses the existing still and depth map. On first motion, WebGPU fills and caches
+background pixels for small reveals behind foreground edges. Large moves can still expose
+inaccurate detail. Atmospheric planes use the same projection and travel limit as the still.
+No extra model, generated video or saved background is required.
+
+For a difficult silhouette, open the shot's **Visual effects** editor in Studio.
+Under **3D Maps**, generate depth if needed, then choose **Reconstruct AI background**.
+This optional step runs once per still and depth revision. Studio downloads the
+[LaMa FP32 ONNX checkpoint](https://huggingface.co/Carve/LaMa-ONNX) (~208 MB) on first use.
+The still stays on the server. Studio infers a foreground mask from depth and fills
+it at up to 512 pixels on the long edge. The original image remains unchanged.
+WebGPU uses the result only in revealed areas during 3D Look and other camera moves.
+Playback and export need no model inference. Shots sharing the still share its fill.
+
+For a project-wide pass, open **Generation Center → 4C · AI Backgrounds for 3D Look**
+and choose **Generate AI backgrounds**. The count includes distinct stills with
+depth that have no cached background. The batch leaves explicit standard-fill choices
+alone, skips pure HyperFrames and continues past unsuitable depth maps. The progress
+banner lets you interrupt the batch and keep completed backgrounds. This step is
+optional and does not affect project readiness or run during Auto.
+
+Inspect both directions of motion. Invented detail can be inaccurate around text,
+complex overlaps and fine patterns. Choose **Use standard fill** to disable the
+reconstruction while retaining the cached plate for reuse. If there is no distinct
+foreground or the plate cannot load, the standard GPU fill remains available.
+
+Studio setup includes ONNX Runtime. Existing installations can install
+`onnxruntime>=1.20,<2` in the app environment if no ONNX Runtime provider is present.
+For offline generation, set `H3_LAMA_ONNX` to the local `lama_fp32.onnx` file.
+Studio checks the pinned SHA-256 before loading it. Active and disabled plates live
+beside the depth map in `.effect-depth` as `*.lama1.png` and `*.lama1.off.png`.
+
+**Focus** follows dialogue changes from the current lens distance, including when the
+previous pull is unfinished. A rack between two regions keeps the camera pivot steady.
+Choose **Dolly Focus** to move the framing with the target. Fixed single-region locks
+still use the selected region as their centre. The lens scales its maximum blur radius
+with the output size up to a 3840-pixel long edge.
+
 After drawing, **Enhance visual effects** can segment the finished stills in a batch with SAM 3.1
 on the GPU server. The first run downloads the optional SAM checkpoint. Then choose **Generate**
 with the writer selected in Script, or **Copy prompt** and paste the text reply from another

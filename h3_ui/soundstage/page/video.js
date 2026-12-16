@@ -71,6 +71,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
       depthUrl: stillShot?.depth_url ?? null,
       depthMeta: stillShot?.depth_meta ?? null,
       normalUrl: stillShot?.normal_url ?? null,
+      backgroundUrl: stillShot?.background_url ?? null,
       regions: stillShot?.regions ?? null,
       openEnhanceEditor: enhancement ? changes => effectPass.open(enhancement, changes) : null,
       save: (effects) => editShot({index: row.index, effects}),
@@ -102,7 +103,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
                      title: "This video is in Media too."}, "Download video");
     }
     const resLabel = video.export_resolution || "720p";
-    return h("button", {type: "button", class: "btn btn-small", id: "video-file", disabled: saving || videoRunning("draw") || videoRunning("depth") || videoRunning("normal"),
+    return h("button", {type: "button", class: "btn btn-small", id: "video-file", disabled: saving || videoRunning("draw") || videoRunning("depth") || videoRunning("normal") || videoRunning("background"),
                         title: `Render a ${resLabel} video with the mix from these images, with the selected visual effects and subtitles, and add it to Media`,
                         onclick: () => saveVideoToMedia(includeEffects)}, saving ? "Saving to Media…" : "Save to Media");
   }
@@ -1463,7 +1464,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     drawButton.disabled = busy || !canDraw();
     drawButton.title = canDraw() ? "Draw the shots not drawn from their current prompt; the others keep their images" : NO_GPU;
     drawButton.textContent = `Draw ${plural(needs, "shot")}`;
-    stop.hidden = !["draw", "preview", "depth", "normal", "segment_effects", "enhance_effects", "refine_effect_mask", "video_slot"].some(videoRunning);
+    stop.hidden = !["draw", "preview", "depth", "normal", "background", "segment_effects", "enhance_effects", "refine_effect_mask", "video_slot"].some(videoRunning);
     if (busy) {
       title.textContent = {
         plan: "Planning shots…",

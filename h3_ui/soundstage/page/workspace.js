@@ -2338,6 +2338,7 @@ export function startWorkspace() {
     drawImages,
     generateDepth,
     generateNormal,
+    generateBackgrounds: () => videoCall("/project/video/effects/backgrounds"),
     generateVideos,
     saveVideoToMedia,
     openDrawing,

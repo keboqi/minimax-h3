@@ -17,6 +17,7 @@ const VIDEO_KIND_LABELS = {
   preview: "Drawing style previews",
   depth: "Estimating depth maps",
   normal: "Estimating surface normals",
+  background: "Updating AI backgrounds",
   segment_effects: "Segmenting shots (SAM 3.1)",
   enhance_effects: "Enhancing visual effects",
   refine_effect_mask: "Updating segment mask",
@@ -40,7 +41,8 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       music: {enabled: false, ready: false, pending: false},
       speech: {ready: false, duration: 0, lines: 0, takes: 0, flagged: 0, timedWords: 0, engine: "drama3", engineLabel: "Drama 3"},
       visuals: {available: false, planned: 0, drawn: 0, needsDraw: 0, motion: 0, hybrid: 0, engine: "", engineLabel: "", isApiEngine: false, preset: "", ready: false},
-      vfx: {drawnStills: 0, depthReady: 0, normalReady: 0, normalEnabled: true, segmented: 0, proposals: 0, ready: false},
+      vfx: {drawnStills: 0, depthReady: 0, normalReady: 0, normalEnabled: true, segmented: 0, proposals: 0, ready: false,
+        backgroundReady: 0, backgroundMissing: 0, backgroundDisabled: 0},
       videoSlots: {enabled: 0, ready: 0, planned: 0},
       exportInfo: {hasLatest: false, current: false, resolution: "720p"},
       settings: null,
@@ -83,6 +85,15 @@ export function computeGenerationOverview(project, boot, runs = {}) {
   const imageStills = allStills.filter((s) => (s.mode || "image") !== "motion");
   const enhancementShots = (video.effect_enhancement?.shots || []).filter((s) => (s.mode || "image") !== "motion");
   const drawnStills = imageStills.length || enhancementShots.length;
+  // A plate belongs to a still/depth pair, even when several shots share it.
+  const backgrounds = new Map();
+  for (const shot of imageStills) {
+    const key = shot.depth_file || shot.depth_url;
+    if (key) backgrounds.set(key, shot);
+  }
+  const mapped = [...backgrounds.values()];
+  const backgroundReady = mapped.filter(s => s.background_url || s.background_file).length;
+  const backgroundDisabled = mapped.filter(s => s.background_disabled).length;
   const depthModel = video.depth_model || boot?.video?.default_depth_model || "moge3-vitg";
   const depthModelLabel = boot?.video?.depth_models?.find((m) => m.id === depthModel)?.label || depthModel;
   const normalModel = video.normal_model || boot?.video?.default_normal_model || "moge3-vitg";
@@ -220,6 +231,9 @@ export function computeGenerationOverview(project, boot, runs = {}) {
     vfx: {
       drawnStills,
       depthReady,
+      backgroundReady,
+      backgroundDisabled,
+      backgroundMissing: mapped.length - backgroundReady - backgroundDisabled,
       normalReady,
       normalEnabled,
       segmented,
@@ -256,7 +270,7 @@ export function createGenerationCenter({
   state, $, h, clock,
   isRunning, castRunning, videoRunning,
   rewrite, make, generateBackgroundMusic, speak, repairWords,
-  planShots, drawImages, generateDepth, generateNormal, generateVideos, saveVideoToMedia,
+  planShots, drawImages, generateDepth, generateNormal, generateBackgrounds, generateVideos, saveVideoToMedia,
   openDrawing, openEffectsPass, startAuto, openBatch,
   interruptRun, interruptCast, interruptVideo,
   show, openCastMusic,
@@ -596,6 +610,25 @@ export function createGenerationCenter({
             }, "VFX Studio") : null,
           ],
         }),
+        info.vfx.drawnStills ? stageRow({
+          num: "4C",
+          title: "AI Backgrounds for 3D Look",
+          stateClass: info.vfx.backgroundReady ? "ready" : "idle",
+          statusLabel: info.vfx.backgroundReady ? `${info.vfx.backgroundReady} ready` : "Optional",
+          detail: [
+            "LaMa fills areas revealed by camera motion. First use downloads 208 MB in Studio.",
+            info.vfx.depthReady < info.vfx.drawnStills ? "Generate depth above to include more stills." : "",
+            info.vfx.backgroundDisabled ? `Standard fill kept on ${plural(info.vfx.backgroundDisabled, "still")}.` : "",
+          ].filter(Boolean).join(" "),
+          actions: [
+            h("button", {
+              type: "button", class: "btn btn-small",
+              disabled: audioBusy || !hasGpu || !info.vfx.backgroundMissing || !generateBackgrounds,
+              title: hasGpu ? "Process stills with depth. Skip cached backgrounds and explicit standard fill choices." : NO_GPU,
+              onclick: runAndKeep(() => generateBackgrounds()),
+            }, `Generate AI backgrounds (${info.vfx.backgroundMissing})`),
+          ],
+        }) : null,
         stageRow({
           num: "5",
           title: "MiniMax H3 Video Slots & Final Render",

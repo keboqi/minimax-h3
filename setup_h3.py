@@ -831,6 +831,7 @@ def install_environment(comfy: Path) -> None:
             "safetensors>=0.7",
             "einops>=0.8.2",
             "onnx>=1.19,<2",  # TensorRT compiler graph-based quantization detection
+            "onnxruntime>=1.20,<2",  # Optional Soundstage LaMa background generation.
             "decord==0.6.0",
             "imageio>=2.37.2",
             f"imageio-ffmpeg=={IMAGEIO_FFMPEG_VERSION}",

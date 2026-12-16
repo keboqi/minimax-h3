@@ -24,6 +24,7 @@ import uuid
 from fastapi import Body, FastAPI, Request
 
 from h3_app.soundstage import effect_enhancement, voice_looks
+from h3_app.soundstage.geometry import background
 from h3_app.soundstage.hyperframes import (
     PLANNED_VIDEO_POLICIES,
     SHOT_MODE_LABELS,
@@ -430,6 +431,17 @@ def stills_payload(
             if depth_png and raw_meta is not None:
                 shot["depth_file"] = depth_png
                 shot["depth_url"] = effect_depth.depth_url(name, depth_png)
+                plate = background.plate_name(depth_png)
+                has_plate = (plate in depth_names if depth_names is not None
+                             else (folder / effect_depth.DEPTH_FOLDER / plate).is_file())
+                if has_plate:
+                    shot["background_file"] = plate
+                    shot["background_url"] = background.plate_url(name, plate)
+                else:
+                    inactive = Path(plate).with_suffix(".off.png").name
+                    if (inactive in depth_names if depth_names is not None
+                            else (folder / effect_depth.DEPTH_FOLDER / inactive).is_file()):
+                        shot["background_disabled"] = True
                 shot["depth_meta"] = effect_depth.effective_meta(
                     _refine_subject_meta(dict(raw_meta), enhanced), style_preset
                 )
@@ -1606,6 +1618,8 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             return {"message": "Stopping depth estimation."}
         if kind == NORMAL:
             return {"message": "Stopping normal estimation."}
+        if kind == "background":
+            return {"message": "Stopping AI background reconstruction…"}
         if kind in EFFECT_RUNS:
             return {"message": "Stopping effects enhancement."}
         if kind == VIDEO_SLOT_RUN:

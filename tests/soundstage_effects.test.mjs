@@ -614,6 +614,18 @@ test("single-shot effects edit supports AI enhance direction, auto-segment contr
 
   pass.open(shot);
 
+  const backgroundButton = label => walk(dialog).find(n => n.tag === "button" && text(n) === label);
+  await backgroundButton("Reconstruct AI background").onclick();
+  assert.deepEqual(calls.pop(), ["/project/video/effects/background", {
+    shot_id: "shot_1", image: "shot_1.jpg", enabled: true,
+  }]);
+  state.project.video.stills.shots[0].background_url = "/depth/shot_1.lama1.png";
+  pass.render(true);
+  await backgroundButton("Use standard fill").onclick();
+  assert.deepEqual(calls.pop(), ["/project/video/effects/background", {
+    shot_id: "shot_1", image: "shot_1.jpg", enabled: false,
+  }]);
+
   // Unsegmented shot offers "Segment shot" instead of "+ Add segment".
   assert.ok(walk(dialog).some((n) => n.tag === "button" && text(n) === "Segment shot"));
   assert.ok(!walk(dialog).some((n) => n.tag === "button" && text(n) === "+ Add segment"));
@@ -916,6 +928,37 @@ test("stage, effects, and export pipeline forward SAM regions for full-frame sce
   assert.ok(webgpu.includes("CHARACTER_REGION_RE"));
   assert.ok(webgpu.includes("hasSceneSeg"));
   assert.ok(exportHtml.includes("preloadRegionMasks"));
+});
+
+test("interrupted focus cues stay continuous on rapid switches, ties and reverse seeks", () => {
+  const meta = {subject_z: 2};
+  const cues = [
+    {time: 0, z: 2}, {time: 1, z: 8}, {time: 1.3, z: 2},
+    {time: 1.52, z: 10}, {time: 1.65, z: 5}, {time: 1.65, z: 3},
+  ];
+  const focus = t => resolveFocusDepthMeta(meta, cues, t).focus_z;
+  assert.equal(focus(3), 3);
+  assert.ok(Math.abs(focus(1.3) - 2.4384) < 0.001);
+  for (const {time} of cues.slice(1)) {
+    assert.ok(Math.abs(1 / focus(time - 0.0001) - 1 / focus(time + 0.0001)) < 0.001);
+  }
+  for (const t of [2.1, 1.65, 1.34, 0, 1.59, 1.1]) {
+    assert.equal(focus(t), resolveFocusDepthMeta(meta, cues.slice(), t).focus_z);
+  }
+});
+
+test("rack focus changes lens targets without steering the camera or light anchors", () => {
+  const meta = {subject_z: 3, subject_uv: [0.5, 0.4]};
+  const layers = [{
+    preset: "rack_focus", focus_pull: "subject_shift", focus_regions: ["a", "b"],
+    focus_depths_m: [2, 8], focus_centers: [[0.2, 0.5], [0.8, 0.6]],
+  }];
+  for (const [p, z, uv] of [[0, 2, [0.2, 0.5]], [1, 8, [0.8, 0.6]]]) {
+    const resolved = resolveShotFocusDepthMeta(meta, layers, null, p, p * 4, ["rack_focus", "push_in"]);
+    assert.equal(resolved.focus_z, z);
+    assert.deepEqual(resolved.focus_uv, uv);
+    assert.deepEqual(resolved.subject_uv, [0.5, 0.4]);
+  }
 });
 
 test("3D camera moves drive viewpoint orbitX/orbitY and resolveShotFocusDepthMeta pulls focus across regions", () => {

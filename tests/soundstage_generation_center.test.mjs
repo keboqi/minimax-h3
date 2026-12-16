@@ -133,6 +133,7 @@ test("computeGenerationOverview summarizes readiness, pending items, and active 
   assert.equal(hfReady.vfx.normalReady, 2);
   assert.equal(hfReady.vfx.segmented, 2);
   assert.equal(hfReady.vfx.ready, true);
+  assert.equal(hfReady.vfx.backgroundMissing, 2);
   assert.equal(info.settings.tts.label, "Drama 3");
   assert.equal(info.settings.voice.engine, "Qwen3-TTS VoiceDesign");
   assert.equal(info.settings.sfx.engine, "Stable Audio 3 Medium");
@@ -225,6 +226,7 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
       drawImages: (o) => called.push(`draw:${o}`),
       generateDepth: () => called.push("depth"),
       generateNormal: () => called.push("normal"),
+      generateBackgrounds: () => called.push("backgrounds"),
       generateVideos: (w) => called.push(`videos:${w}`),
       saveVideoToMedia: () => called.push("save"),
       openDrawing: () => called.push("drawing"),
@@ -261,6 +263,24 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
     speakBtn.onclick();
     planBtn.onclick();
 
+    state.project.video.stills = {shots: [
+      {depth_file: "one", background_file: "one.png"},
+      {depth_file: "two", background_disabled: true},
+      {depth_file: "three", mode: "hybrid"},
+      {depth_file: "three"},
+      {mode: "motion", depth_file: "ignore"},
+      {mode: "image"},
+    ]};
+    const backgroundButton = () => walk(els["gen-center-body"]).find(n =>
+      n.tag === "button" && n.children.join("") === "Generate AI backgrounds (1)");
+    center.render();
+    assert.equal(backgroundButton().disabled, false);
+    backgroundButton().onclick();
+    state.boot.gpu = false;
+    center.render();
+    assert.equal(backgroundButton().disabled, true);
+    state.boot.gpu = true;
+
     // Clicking generator setting chips closes dialog and jumps to the exact setting location.
     const ttsChip = buttons.find((b) => b["data-gen-setting"] === "tts");
     const voiceChip = buttons.find((b) => b["data-gen-setting"] === "voice");
@@ -272,7 +292,7 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
     depthChip.onclick();
     imageChip.onclick();
     assert.deepEqual(called, [
-      "make:prepare", "speak:generate", "plan",
+      "make:prepare", "speak:generate", "plan", "backgrounds",
       "settings:tts", "settings:cast:voice", "settings:vfx:video-depth-model", "drawing",
     ]);
   } finally {

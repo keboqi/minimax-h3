@@ -193,6 +193,8 @@ export function paintStage({back, front, overlay, hyperframe, videoWrap, exportS
       backDepthUrl: fading ? (background.depth_url || null) : null,
       backDepthMeta,
       normalUrl: shot.normal_url || null,
+      backgroundUrl: shot.background_url || null,
+      backBackgroundUrl: fading ? (background.background_url || null) : null,
       backNormalUrl: fading ? (background.normal_url || null) : null,
       pointer,
       focusOff: !focusOn,

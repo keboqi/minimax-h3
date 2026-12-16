@@ -11,6 +11,7 @@ from uuid import uuid4
 from fastapi import Body, Request
 
 from h3_app.soundstage import effect_enhancement
+from h3_app.soundstage.geometry import background
 from h3_app.soundstage.results import planning_audio
 from h3_app.soundstage.visual_timing import shot_speech_cues
 from h3_app.errors import H3Error
@@ -785,6 +786,43 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
             name, file, request, effect_regions.MASK_FOLDER,
             r"([\w-]+\.(?:jpg|jpeg|png))\.[0-9a-f]{32}\.region_\d+\.png",
         )
+
+    @app.post(f"{api}/project/video/effects/background", include_in_schema=False)
+    @guarded
+    def reconstruct_background(name: str, request: Request, body: dict = Body(...)):
+        if not has_gpu():
+            raise H3Error("Open Soundstage in Studio to change AI backgrounds.")
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise H3Error("Choose whether to enable the AI background.")
+
+        def work(run):
+            folder, items, _ = effect_inputs(name)
+            item = find_effect_shot(items, body)
+            if not item.get("depth_file"):
+                raise H3Error("Generate depth for this still first.")
+            background.set_enabled(folder, item["image"], item["depth_file"], enabled, lambda: run.stop_requested)
+            if not run.stop_requested:
+                run.status = "AI background ready." if enabled else "Using standard 3D Look fill."
+
+        return start_effect_job(request, name, "background",
+                                "Reconstructing background with LaMa…" if enabled else "Switching background…", work)
+
+    @app.post(f"{api}/project/video/effects/backgrounds", include_in_schema=False)
+    @guarded
+    def generate_backgrounds(name: str, request: Request):
+        if not has_gpu():
+            raise H3Error("Open Soundstage in Studio to generate AI backgrounds.")
+
+        def work(run):
+            folder, items, _ = effect_inputs(name)
+            background.generate_missing(folder, items, run)
+
+        return start_effect_job(request, name, "background", "Checking for missing AI backgrounds…", work)
+
+    @app.get(f"{api}/video/effect-background", include_in_schema=False)
+    def effect_background(name: str, file: str, request: Request):
+        return serve_sidecar_png(name, file, request, effect_depth.DEPTH_FOLDER, background.PLATE_PATTERN)
 
     @app.get(f"{api}/video/effect-depth", include_in_schema=False)
     def effect_depth_map(name: str, file: str, request: Request):

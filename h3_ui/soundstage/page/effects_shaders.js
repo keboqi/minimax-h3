@@ -138,6 +138,7 @@ struct DepthParams {
   skyDir: vec2f,
   subjectUv: vec2f,
   focusZ: f32,
+  texSize: vec2f,
 };
 
 // Cached per-pixel parallax mapping & surface depth shared across sampleScene, renderLayer, and applyCursorLight.
@@ -204,7 +205,7 @@ fn frontDepthParams() -> DepthParams {
     u.depthMeta0.x, u.depthMeta0.y, u.depthMeta0.z, u.depthMeta0.w,
     u.depthMeta1.x, u.depthMeta1.y, u.depthMeta1.z, u.depthMeta1.w,
     u.depthMeta2.x, u.depthMeta2.y, u.depthMeta2.z, u.depthMeta2.w,
-    u.depthAnchors0, u.depthAnchors1.xy, u.depthAnchors1.zw, u.lightningParams.z
+    u.depthAnchors0, u.depthAnchors1.xy, u.depthAnchors1.zw, u.lightningParams.z, u.texSizes.xy
   );
 }
 
@@ -213,7 +214,7 @@ fn backDepthParams() -> DepthParams {
     u.backDepthMeta0.x, u.backDepthMeta0.y, u.backDepthMeta0.z, u.backDepthMeta0.w,
     u.backDepthMeta1.x, u.backDepthMeta1.y, u.backDepthMeta1.z, u.backDepthMeta1.w,
     u.backDepthMeta2.x, u.backDepthMeta2.y, u.backDepthMeta2.z, u.backDepthMeta2.w,
-    u.backDepthAnchors0, u.backDepthAnchors1.xy, u.backDepthAnchors1.zw, u.lightningParams.w
+    u.backDepthAnchors0, u.backDepthAnchors1.xy, u.backDepthAnchors1.zw, u.lightningParams.w, u.texSizes.xy
   );
 }
 
@@ -665,7 +666,7 @@ fn cameraUv(uv: vec2f, cam: vec4f, angleRad: f32, aspect: f32, dp: DepthParams, 
 }
 
 // Compute object-fit: contain UV and inside-frame mask for a texture of size texSize inside resolution.
-fn containUvRaw(uv: vec2f, res: vec2f, texSize: vec2f) -> vec3f {
+fn containScale(res: vec2f, texSize: vec2f) -> vec2f {
   let stageAspect = res.x / max(1.0, res.y);
   let texAspect = texSize.x / max(1.0, texSize.y);
   var scale = vec2f(1.0, 1.0);
@@ -674,7 +675,11 @@ fn containUvRaw(uv: vec2f, res: vec2f, texSize: vec2f) -> vec3f {
   } else {
     scale.x = texAspect / stageAspect;
   }
-  let cuv = (uv - vec2f(0.5)) / scale + vec2f(0.5);
+  return scale;
+}
+
+fn containUvRaw(uv: vec2f, res: vec2f, texSize: vec2f) -> vec3f {
+  let cuv = (uv - vec2f(0.5)) / containScale(res, texSize) + vec2f(0.5);
   let inside = select(0.0, 1.0, cuv.x >= 0.0 && cuv.x <= 1.0 && cuv.y >= 0.0 && cuv.y <= 1.0);
   return vec3f(cuv, inside);
 }
@@ -684,8 +689,30 @@ fn containUv(uv: vec2f, res: vec2f, texSize: vec2f) -> vec3f {
   return vec3f(mirrorClampUv(raw.xy), raw.z);
 }
 
-// Adaptive front-to-back heightfield ray-march + 4-step binary & secant polish for crisp, rigid 2.5D parallax
-// paired with fast-path flat-interior disocclusion detection and perspective-correct clean-background plane projection.
+// Displacement per unit of normalized inverse depth, in source-image UV.
+// The ray marcher and atmospheric planes share this camera and travel limit.
+fn viewDisplacement(baseUv: vec2f, res: vec2f, texSize: vec2f, dp: DepthParams, cam: vec4f, camOrbit: vec2f) -> vec2f {
+  let strength = dp.depthStrength * dp.parallaxScale;
+  let texAspect = clamp(texSize.x / max(1.0, texSize.y), 0.56, 2.40);
+  let aspectIso = vec2f(1.0, clamp(sqrt(texAspect / 1.7778) * 1.08, 0.82, 1.28));
+  let focalGain = clamp(1.08 / max(0.55, dp.fPxNorm), 0.80, 1.24);
+  let orbitVec = clamp(u.pointerExtra.xy + camOrbit, vec2f(-1.35), vec2f(1.35));
+  let orbitPan = orbitVec * vec2f(0.0178, 0.0158) * aspectIso * focalGain;
+  let camPan = clamp(-cam.xy * 0.46, vec2f(-0.0115), vec2f(0.0115));
+  let radial = (baseUv - dp.subjectUv) * ((cam.z - 1.0) * 0.34);
+  let shift = (camPan + orbitPan - radial) * strength;
+  let maxDim = max(res.x, res.y);
+  let maxShift = clamp(35.0 / max(640.0, maxDim), 0.0170, 0.0265) * strength;
+  let len = length(shift);
+  return select(vec2f(0.0), shift * min(1.0, maxShift / max(len, 1e-6)), len > 0.00025);
+}
+
+fn depthPivot(dp: DepthParams) -> f32 {
+  let invPivot = 1.0 / max(dp.subjectZ, 0.25);
+  return clamp((invPivot - dp.invMin) / max(1e-4, dp.invMax - dp.invMin), 0.12, 0.88);
+}
+
+// Adaptive heightfield ray march with edge refinement and background projection.
 fn parallaxContainUv(
   camUv: vec2f,
   res: vec2f,
@@ -703,37 +730,18 @@ fn parallaxContainUv(
   if (dp.hasDepth <= 0.5 || strength <= 0.01 || insideOverscan <= 0.5) {
     return ParallaxHit(baseUv, baseUv, rawBase.z, 0.0, 0.0);
   }
-  let texAspect = clamp(texSize.x / max(1.0, texSize.y), 0.56, 2.40);
-  let aspectIso = vec2f(1.0, clamp(sqrt(texAspect / 1.7778) * 1.08, 0.82, 1.28));
-  let focalGain = clamp(1.08 / max(0.55, dp.fPxNorm), 0.80, 1.24);
-  let orbitVec = clamp(u.pointerExtra.xy + camOrbit, vec2f(-1.35), vec2f(1.35));
-  let orbitPan = orbitVec * vec2f(0.0178, 0.0158) * aspectIso * focalGain;
-  // Cap 2D camera-pan parallax separately so pan_left/pan_right never saturates maxShift or starves 3D Look.
-  let camPan = clamp(-cam.xy * 0.46, vec2f(-0.0115), vec2f(0.0115));
-  let panVec = camPan + orbitPan;
-  let dolly = cam.z - 1.0;
-  let radial = (baseUv - dp.subjectUv) * (dolly * 0.34);
-  var viewShift = (panVec - radial) * strength;
-  let shiftLen = length(viewShift);
-  if (shiftLen <= 0.00025) {
+  let viewShift = viewDisplacement(baseUv, res, texSize, dp, cam, camOrbit);
+  let clampedLen = length(viewShift);
+  if (clampedLen <= 0.00025) {
     return ParallaxHit(baseUv, baseUv, rawBase.z, 0.0, 0.0);
   }
-  let maxDim = max(res.x, res.y);
-  let maxShift = min(0.0265, max(0.0170, 35.0 / max(640.0, maxDim))) * strength;
-  if (shiftLen > maxShift) {
-    viewShift = viewShift * (maxShift / shiftLen);
-  }
-  let clampedLen = length(viewShift);
   let rayDir = viewShift / max(1e-6, clampedLen);
   let texel = vec2f(1.0) / max(vec2f(64.0), texSize);
   let texelStep = length(rayDir * texel);
   let shiftPx = clampedLen / max(1e-6, texelStep);
 
   let dDims = vec2i(textureDimensions(depthTex));
-  let invSpan = max(1e-4, dp.invMax - dp.invMin);
-  // Pulling focus changes the lens, not the camera or the parallax pivot.
-  let invPivot = 1.0 / max(dp.subjectZ, 0.25);
-  let dPivot = clamp((invPivot - dp.invMin) / invSpan, 0.12, 0.88);
+  let dPivot = depthPivot(dp);
 
   // Adaptive linear step count (8..24 steps) + analytic advancing-cliff wedge check + 4-step smooth heightfield polish.
   let nSteps = clamp(i32(ceil(shiftPx * 0.95)), 8, 24);
@@ -932,17 +940,14 @@ fn planeParallaxUv(worldUv: vec2f, cam: vec4f, planeZ: f32, dp: DepthParams, cam
   if (dp.hasDepth <= 0.5 || dp.depthStrength <= 0.01) {
     return worldUv + ptrShift * (0.012 * dp.parallaxScale);
   }
-  let invSpan = max(0.08, dp.invMax - dp.invMin);
-  let invPivot = 1.0 / max(dp.subjectZ, 0.25);
-  let invP = 1.0 / max(planeZ, 0.25);
-  let relInv = clamp((invP - invPivot) / invSpan, -0.85, 1.45);
-  let focalGain = clamp(1.08 / max(0.55, dp.fPxNorm), 0.80, 1.24);
-  let camPan = clamp(-cam.xy * 0.46, vec2f(-0.0115), vec2f(0.0115));
-  let orbitPan = ptrShift * vec2f(0.0195, 0.0172) * focalGain;
-  let dolly = cam.z - 1.0;
-  let radial = (worldUv - dp.subjectUv) * (dolly * 0.36 * relInv);
-  let shift = ((camPan + orbitPan) * relInv - radial) * dp.depthStrength * dp.parallaxScale;
-  return worldUv + clamp(shift, vec2f(-0.12), vec2f(0.12));
+  if (dp.depthStrength * dp.parallaxScale <= 0.01) { return worldUv; }
+  let res = u.timeParams.xy;
+  let size = max(dp.texSize, vec2f(1.0));
+  let scale = containScale(res, size);
+  let baseUv = (worldUv - vec2f(0.5)) / scale + vec2f(0.5);
+  let d = (1.0 / max(planeZ, 0.1) - dp.invMin) / max(1e-4, dp.invMax - dp.invMin);
+  let shift = viewDisplacement(baseUv, res, size, dp, cam, camOrbit);
+  return worldUv + shift * scale * clamp(d - depthPivot(dp), -1.0, 1.45);
 }
 
 // Continuous thin-lens CoC curve: soft C1 toe out of the focal deadzone into a proportional ramp
@@ -950,6 +955,11 @@ fn planeParallaxUv(worldUv: vec2f, cam: vec4f, planeZ: f32, dp: DepthParams, cam
 fn opticalCocCurve(invDiff: f32, focalDeadzone: f32, invSpread: f32) -> f32 {
   let raw = clamp((invDiff - focalDeadzone) / max(invSpread, 1e-4), 0.0, 1.0);
   return raw * smoothstep(0.0, 0.25, raw);
+}
+
+// Preserve the apparent aperture through UHD, bounding the footprint above 4K.
+fn lensResolutionScale(res: vec2f) -> f32 {
+  return clamp(max(res.x, res.y) / 960.0, 0.70, 4.0);
 }
 
 // Shared diopter-linear thin-lens Circle-of-Confusion calculator -> vec4f(coc, invF, focalDeadzone, invSpread).
@@ -2137,7 +2147,7 @@ fn sampleScene(
     // Convert output pixels to image UVs after object-fit: contain.
     let fit = min(res.x / texSize.x, res.y / texSize.y);
     let pxStep = 1.0 / max(vec2f(1.0), texSize * fit);
-    let resScale = clamp(max(res.x, res.y) / 960.0, 0.65, 2.25);
+    let resScale = select(clamp(max(res.x, res.y) / 960.0, 0.65, 2.25), lensResolutionScale(res), opticalDof);
     let dofBaseUv = select(tuv, mapped.bgUv, useBgForDof);
 
     if (opticalDof) {
@@ -3588,7 +3598,7 @@ fn fsMain(in: VSOut) -> vec4f {
   let backAtmo = u.effectIds.z;
   let backLight = u.effectIds.w;
 
-  let frontDp = frontDepthParams();
+  var frontDp = frontDepthParams();
   if (OVERLAY_ONLY) {
     let frontOrbit = u.camera3dParams.xy;
     let emptyPx = emptyParallax(frontDp);
@@ -3612,6 +3622,7 @@ fn fsMain(in: VSOut) -> vec4f {
   let frontHasSceneSeg = hasBaseTex && u.pointerExtra.w > 0.5;
 
   let frontTexSize = select(u.texSizes.xy, u.texSizes.zw, isDissolveTex);
+  frontDp.texSize = frontTexSize;
   let frontOrbit = u.camera3dParams.xy;
   let backOrbit = u.camera3dParams.zw;
   var frontLayer: LayerOut;
@@ -3740,17 +3751,20 @@ fn fsLens(in: VSOut) -> @location(0) vec4f {
   let hi = vec2i(textureDimensions(backTex)) - 1;
   let center = textureLoad(backTex, coord, 0);
   if (center.a > 1.5) { return vec4f(0.0); }
-  let radius = 7.5 * clamp(max(u.timeParams.x, u.timeParams.y) / 960.0, 0.70, 2.40);
+  let radius = 7.5 * lensResolutionScale(u.timeParams.xy);
   let signedCenterR = center.a * radius;
   let centerR = abs(signedCenterR);
   let edgeOffset = (in.uv - vec2f(0.5)) * 2.0;
   let cornerCatEye = clamp(dot(edgeOffset, edgeOffset), 0.0, 1.6);
-  let dilateScale = radius * 0.80;
+  let invRes = vec2f(1.0) / u.timeParams.xy;
   var nearR = max(0.0, -signedCenterR);
+  // Inspect four signed CoCs per probe without bilinear cancellation at a
+  // silhouette. Only expand the search for disks that can reach this pixel.
   for (var i = 0; i < 8; i++) {
-    let offset = vec2i(round(VOGEL16[i * 2] * dilateScale));
-    let c = textureLoad(backTex, clamp(coord + offset, vec2i(0), hi), 0).a;
-    nearR = max(nearR, -c * radius);
+    let delta = VOGEL16[i * 2] * (radius * 0.90);
+    let c = textureGather(3, backTex, texSampler, (in.pos.xy + delta) * invRes);
+    let disk = -min(min(c.x, c.y), min(c.z, c.w)) * radius;
+    if (disk + 1.5 >= length(delta)) { nearR = max(nearR, disk); }
   }
   let reach = max(centerR, nearR);
   if (reach < 0.5) { return vec4f(center.rgb, 1.0); }
@@ -3759,7 +3773,6 @@ fn fsLens(in: VSOut) -> @location(0) vec4f {
   let angle = 0.35 + (hash21(in.pos.xy) - 0.5) * 3.14159265 * smoothstep(3.0, 7.0, reach);
   let axis = vec2f(cos(angle), sin(angle));
   let rot = mat2x2f(axis, vec2f(-axis.y, axis.x));
-  let invRes = vec2f(1.0) / u.timeParams.xy;
   var farSum = vec3f(0.0);
   var nearSum = vec3f(0.0);
   var farWeight = 0.0;
@@ -4581,14 +4594,25 @@ fn fsBgInpaint(in: VSOut) -> @location(0) vec4f {
       if (n.a > 0.006) {
         let nD = decodeBgAlpha(n.a);
         if (abs(nD - curD) < 0.070) {
-          let w = PREP_DIR_WEIGHTS[i];
+          // Relax holes within a surface without smearing a high-contrast
+          // background seam or averaging the depths of two distant layers.
+          let colorDelta = n.rgb - cur.rgb;
+          let edge = 1.0 / (1.0 + 12.0 * dot(colorDelta, colorDelta));
+          let w = PREP_DIR_WEIGHTS[i] * edge * (1.0 - smoothstep(0.015, 0.070, abs(nD - curD)));
           rgbSum += n.rgb * w;
           dSum += nD * w;
           wSum += w;
         }
       }
     }
-    return vec4f(rgbSum / wSum, encodeBgAlpha(dSum / wSum));
+    var color = rgbSum / wSum;
+    // On the final relaxation only, replace hidden color where the plate
+    // has support. A transparent dummy texture preserves standard fill.
+    if (s == 1 && textureDimensions(texC).x > 1u) {
+      let plate = textureSampleLevel(texC, prepSampler, uv, 0.0);
+      color = mix(color, plate.rgb, plate.a);
+    }
+    return vec4f(color, encodeBgAlpha(dSum / wSum));
   }
 
   // Fill pass: never overwrite already valid clean background.
@@ -4633,7 +4657,10 @@ fn fsBgInpaint(in: VSOut) -> @location(0) vec4f {
     if (nD >= 0.0) {
       let ok = select(nD <= dOrig + 0.040, nD < dOrig - 0.040, useDeeper);
       if (ok) {
-        let w = PREP_DIR_WEIGHTS[i] * exp(-max(0.0, nD - targetMin) * 14.0);
+        // Propagate a single far surface across the reveal. Keep close
+        // depth variations but reject foreground fragments at large strides.
+        let gap = max(0.0, nD - targetMin);
+        let w = PREP_DIR_WEIGHTS[i] * exp(-gap * 14.0) * (1.0 - smoothstep(0.035, 0.10, gap));
         rgbSum += nBuf[i].rgb * w;
         dSum += nD * w;
         wSum += w;

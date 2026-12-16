@@ -488,14 +488,33 @@ export function resolveShotFocusDepthMeta(depthMeta, layers, focusCues, progress
     if (uvStart || uvEnd) {
       const a = uvStart || baseUv;
       const b = uvEnd || baseUv;
-      nextMeta.subject_uv = [
+      nextMeta.focus_uv = [
         round6(a[0] + (b[0] - a[0]) * mixAmt),
         round6(a[1] + (b[1] - a[1]) * mixAmt),
       ];
+      // A rack changes the lens only. Dolly tracking and fixed subject locks
+      // still steer framing, including the existing single-region presets.
+      if (hasDollyFocus || mode === "shallow") nextMeta.subject_uv = nextMeta.focus_uv;
     }
     return nextMeta;
   }
   return resolveFocusDepthMeta(depthMeta, focusCues, elapsed);
+}
+
+// Timeline cue arrays are immutable shot inputs. Bake interrupted pulls once
+// so seeking, reverse scrubbing and sequential export use identical endpoints.
+const focusTracks = new WeakMap();
+function focusStarts(cues, subjectZ) {
+  const cached = focusTracks.get(cues);
+  if (cached?.subjectZ === subjectZ && cached.starts.length === cues.length) return cached.starts;
+  const starts = [cues[0].z ?? subjectZ];
+  for (let i = 1; i < cues.length; i++) {
+    const prev = cues[i - 1];
+    const progress = smootherstep((cues[i].time - prev.time) / FOCUS_PULL_SECONDS);
+    starts.push(diopterLerp(starts[i - 1], prev.z ?? subjectZ, progress));
+  }
+  focusTracks.set(cues, {subjectZ, starts});
+  return starts;
 }
 
 export function resolveFocusDepthMeta(depthMeta, focusCues, elapsed) {
@@ -509,10 +528,11 @@ export function resolveFocusDepthMeta(depthMeta, focusCues, elapsed) {
       focus_z: first.z ?? depthMeta.subject_z,
     };
   }
-  const prev = focusCues[idx - 1];
+  const subjectZ = depthMeta.subject_z ?? 4;
+  const starts = focusStarts(focusCues, subjectZ);
   const curr = focusCues[idx];
   const p = smootherstep((t - curr.time) / FOCUS_PULL_SECONDS);
-  const z = diopterLerp(prev.z ?? depthMeta.subject_z ?? 4, curr.z ?? depthMeta.subject_z ?? 4, p);
+  const z = diopterLerp(starts[idx], curr.z ?? subjectZ, p);
   return { ...depthMeta, focus_z: z };
 }
 
@@ -590,6 +610,7 @@ export function paintEffectPreview(canvas, image, effects, seconds, duration, op
         cueElapsed: t,
         depthImage,
         depthMeta: resolvedDepthMeta,
+        plateImage: readyPoolImage(plateImages, options.backgroundUrl),
         normalImage,
         regionAssets: attachRegionAssets(options.regions),
         rackActive: Boolean(effects?.includes?.("rack_focus") || effects?.includes?.("dolly_focus")),
@@ -614,6 +635,7 @@ const paintedOverlays = new WeakSet();
 const dissolveCanvases = new WeakMap();
 const maskImages = new Map();
 const depthImages = new Map();
+const plateImages = new Map();
 const normalImages = new Map();
 const stackBuffers = new WeakMap();
 
@@ -702,7 +724,10 @@ export function preloadRegionMasks(regions) {
 }
 
 export function preloadEffectDepths(shots) {
-  return preloadImagePool(depthImages, (shots || []).map((shot) => shot?.depth_url), { swallowErrors: true });
+  const depths = preloadImagePool(depthImages, (shots || []).map((shot) => shot?.depth_url), { swallowErrors: true });
+  const plates = (shots || []).map(shot => shot?.background_url).filter(Boolean);
+  if (!plates.length) return depths;
+  return Promise.all([depths, preloadImagePool(plateImages, plates, { swallowErrors: true })]).then(([images]) => images);
 }
 
 export function preloadEffectNormals(shots) {
@@ -917,6 +942,8 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   const cueT = Math.max(0, scene?.cueElapsed ?? t);
   const depthImage = readyDepthImage(scene?.depthUrl);
   const backDepthImage = fading ? readyDepthImage(scene?.backDepthUrl) : null;
+  const plateImage = readyPoolImage(plateImages, scene?.backgroundUrl);
+  const backPlateImage = fading ? readyPoolImage(plateImages, scene?.backBackgroundUrl) : null;
   const normalImage = readyNormalImage(scene?.normalUrl);
   const backNormalImage = fading ? readyNormalImage(scene?.backNormalUrl) : null;
 
@@ -959,6 +986,7 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
       cueElapsed: cueT,
       depthImage,
       backDepthImage,
+      plateImage, backPlateImage,
       normalImage,
       backNormalImage,
       regionAssets: attachRegionAssets(scene?.regions),
@@ -996,6 +1024,7 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     backLightId,
     depthImage,
     backDepthImage,
+    plateImage, backPlateImage,
     normalImage,
     backNormalImage,
     regionAssets: attachRegionAssets(scene?.regions),

@@ -2,6 +2,7 @@
 import base64
 import json
 from io import BytesIO
+from math import ceil
 from pathlib import Path
 import socket
 import subprocess
@@ -487,10 +488,12 @@ def check_webgpu_depth_and_layers(page):
       const [edgeStill, rampDepth] = await Promise.all([load(edgeUrl), load(rampDepthUrl)]);
       const {renderWebGPU} = await import('/soundstage/effects_webgpu.js');
       const p = window.__depthProbe;
-      return renderWebGPU(p.host, 0, 0, 1.0, 160, 90, {
+      p.edge = (plateImage) => renderWebGPU(p.host, 0, 0, 1.0, 160, 90, {
+        plateImage,
         stillBack: edgeStill, depthImage: rampDepth, depthMeta: meta,
         pointer: {u: 0.95, v: 0.5, active: 1, mode: 0, parallaxX: 1.0, parallaxY: 0, depthZ: 2.0},
       });
+      return p.edge(null);
     }""", {"edgeUrl": edge_url, "rampDepthUrl": ramp_depth_url, "meta": depth_meta})
     parallax_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
     pw, ph = parallax_frame.size
@@ -500,6 +503,21 @@ def check_webgpu_depth_and_layers(page):
         if sum(parallax_frame.getpixel((x, mid_y))) / 3 < 55
     )
     assert dark_edge_pixels <= 4, f"expected crisp non-smeared silhouette edge, found {dark_edge_pixels} dark edge pixels"
+
+    # Late-loading plates invalidate the same still's cached fill. A saturated
+    # test plate must affect only the revealed strip and toggle off cleanly.
+    assert page.evaluate("""async url => {
+      const plate = new Image();
+      plate.src = url;
+      await plate.decode();
+      return window.__depthProbe.edge(plate);
+    }""", _to_data_url(Image.new("RGBA", (320, 180), (255, 0, 255, 255))))
+    plated = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    changed = [x for x in range(pw) if plated.getpixel((x, mid_y))[1] + 10 < parallax_frame.getpixel((x, mid_y))[1]]
+    assert changed and all(abs(x - pw / 2) < pw / 10 for x in changed), changed
+    assert page.evaluate("() => window.__depthProbe.edge(null)")
+    restored = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    assert restored.tobytes() == parallax_frame.tobytes()
 
     # 9) Wide 10px Depth Pro 2 ramp + wispy foreground fringe over a bright warm background
     #    inpaints clean background into the disoccluded gap without image sticking.
@@ -1618,6 +1636,40 @@ def run_depth_export():
     print("PASS: depth-enhanced export serves /depth maps and applies volumetric fog")
 
 
+def run_focus_export():
+    """A brief interruption should never snap the lens onto the far stripes."""
+    with TemporaryDirectory() as temp:
+        folder = Path(temp)
+        size = (160, 90)
+        image = folder / "stripes.png"
+        stripes = Image.new("RGB", size)
+        stripes.putdata([(235 if (x // 3) % 2 == 0 else 20,) * 3 for _ in range(90) for x in range(160)])
+        stripes.save(image)
+        depth, meta = _encode_split_depth_png(size)
+        depth_file = f"{image.name}.{'a' * 16}.depth.png"
+        (folder / ".effect-depth").mkdir()
+        depth.save(folder / ".effect-depth" / depth_file)
+        count = 2 * FPS
+        timeline = [{
+            "index": 0, "start": 0, "end": 2, "fade": 0, "effects": ["look_3d"],
+            "depth_file": depth_file, "depth_meta": meta,
+            "focus_cues": [{"time": t, "z": z} for t, z in [(0, 1.5), (0.6, 25), (0.8, 1.5), (1, 25)]],
+        }]
+        frames = effects_export.capture_frames(folder, timeline, [], [image], size, count)
+        try:
+            stream, total = next(frames)
+            assert total == count
+            encoded = stream.read_bytes().split(b"\xff\xd8")[1:]
+            assert len(encoded) == count
+            for idx, sign in [(0, 1), (ceil(0.8 * FPS), 1), (count - 1, -1)]:
+                rgb = Image.open(BytesIO(b"\xff\xd8" + encoded[idx])).convert("RGB")
+                left = _row_contrast(rgb, 20, 65, 45)
+                right = _row_contrast(rgb, 95, 140, 45)
+                assert sign * (left - right) > 15, (idx, left, right)
+        finally:
+            frames.close()
+
+
 if __name__ == "__main__":
     if "--enhancement-only" in sys.argv:
         run(webgpu=True, enhancement_only=True)
@@ -1629,3 +1681,4 @@ if __name__ == "__main__":
     run_export()
     run_masked_export()
     run_depth_export()
+    run_focus_export()

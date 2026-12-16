@@ -142,6 +142,8 @@ const textureSlots = {
   frontDepth: null,
   backNormal: null,
   frontNormal: null,
+  backPlate: null,
+  frontPlate: null,
 };
 
 // Names preserve base/temporal contents across frames. Evict only after submission:
@@ -692,7 +694,7 @@ function syncBgScratch(name, width, height) {
 // 1) Color-guided depth snapping + bilateral denoising (fsRefineDepth)
 // 2) Precomputed multi-scale normal + 8-direction curvature AO (fsBakeNormalAo)
 // 3) Lazy clean-background inpainting (fsBgSeed + fsBgInpaint) only when parallax motion engages.
-function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true, sceneSegView = null, normalSlot = null, encoder = null } = {}) {
+function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true, sceneSegView = null, normalSlot = null, plate = null, encoder = null } = {}) {
   if (!stillSlot || !depthSlot || !gpuRefineDepthPipeline || !gpuBakeNormalAoPipeline || !gpuBgSeedPipeline || !gpuBgInpaintPipeline) {
     return null;
   }
@@ -712,7 +714,8 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
   let slot = parallaxPrepSlots[name];
   const needRefine = slot?.refinedKey !== refinedKey;
   const needNormal = needRefine || slot?.normalKey !== normalKey;
-  const needBgNow = Boolean(needBg && (needRefine || !slot?.bgReady));
+  const plateSrc = readyStill(plate) || "";
+  const needBgNow = Boolean(needBg && (needRefine || !slot?.bgReady || slot.plateSrc !== plateSrc));
   if (!needRefine && !needNormal && !needBgNow) {
     return slot;
   }
@@ -778,8 +781,11 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     }
     const scratch = syncBgScratch(name, bgW, bgH);
     const seedGroup = getCachedPrepBindGroup(stillSlot.view, refinedDepth.view, sceneSegView);
-    const inpaintFromA = getCachedPrepBindGroup(bg.view, refinedDepth.view, sceneSegView);
-    const inpaintFromB = getCachedPrepBindGroup(scratch.view, refinedDepth.view, sceneSegView);
+    // The seed uses SAM. Inpaint can reuse its third binding for optional
+    // reconstructed color, retaining the GPU's propagated depth in alpha.
+    const plateSlot = plateSrc ? syncImageSlot(name + "Plate", otherName + "Plate", plate, plateSrc) : null;
+    const inpaintFromA = getCachedPrepBindGroup(bg.view, refinedDepth.view, plateSlot?.view);
+    const inpaintFromB = getCachedPrepBindGroup(scratch.view, refinedDepth.view, plateSlot?.view);
     runPass(gpuBgSeedPipeline, bg.view, seedGroup, metaSlotIdx);
     // Even number of ping-pong passes: starts in bg, ends in bg.
     for (let idx = 0; idx < PREP_INPAINT_STEPS.length; idx++) {
@@ -792,7 +798,8 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     gpuDevice.queue.submit([cmd.finish()]);
   }
 
-  slot = parallaxPrepSlots[name] = { refinedKey, normalKey, refinedDepth, normalAo, bg, bgReady };
+  slot = parallaxPrepSlots[name] = { refinedKey, normalKey, refinedDepth, normalAo, bg, bgReady,
+    plateSrc: needBgNow ? plateSrc : slot?.plateSrc };
   return slot;
 }
 
@@ -1342,19 +1349,19 @@ function syncShotTextures(scene, fading, backSrc, frontSrc, depthState) {
 function syncShotPrepPair(
   back, front, backDepth, frontDepth, backDepthMeta, frontDepthMeta,
   backCam, frontCam, pointer, encoder, backSegView = null, frontSegView = null,
-  backNormal = null, frontNormal = null
+  backNormal = null, frontNormal = null, backPlate = null, frontPlate = null
 ) {
   const backNeedBg = parallaxMotionActive(backCam, pointer) && (backDepthMeta?.parallax_scale ?? 1) > 0.01;
   const frontNeedBg = parallaxMotionActive(frontCam, pointer) && (frontDepthMeta?.parallax_scale ?? 1) > 0.01;
   let backPrep = null;
   let frontPrep = null;
   if (back && backDepth) {
-    backPrep = syncParallaxPrep("back", back, backDepth, backDepthMeta, { needBg: backNeedBg, sceneSegView: backSegView, normalSlot: backNormal, encoder });
+    backPrep = syncParallaxPrep("back", back, backDepth, backDepthMeta, { needBg: backNeedBg, sceneSegView: backSegView, normalSlot: backNormal, plate: backPlate, encoder });
   }
   if (front && frontDepth) {
-    frontPrep = front === back && frontDepth === backDepth && frontNormal === backNormal && frontDepthMeta === backDepthMeta && backSegView === frontSegView && backPrep && (!frontNeedBg || backPrep.bgReady)
+    frontPrep = front === back && frontDepth === backDepth && frontNormal === backNormal && frontPlate === backPlate && frontDepthMeta === backDepthMeta && backSegView === frontSegView && backPrep && (!frontNeedBg || backPrep.bgReady)
       ? backPrep
-      : syncParallaxPrep("front", front, frontDepth, frontDepthMeta, { needBg: frontNeedBg, sceneSegView: frontSegView, normalSlot: frontNormal, encoder });
+      : syncParallaxPrep("front", front, frontDepth, frontDepthMeta, { needBg: frontNeedBg, sceneSegView: frontSegView, normalSlot: frontNormal, plate: frontPlate, encoder });
   }
   return { backPrep, frontPrep };
 }
@@ -1684,6 +1691,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     backCam, scene?.cam, pointer, encoder,
     backPrepSeg?.view || null, frontPrepSeg?.view || null,
     backNormal, frontNormal,
+    fading ? scene.backPlateImage : scene.plateImage, fading ? scene.plateImage : null,
   );
 
   const ptrLightActive = Boolean(pointer && (pointer.active ?? 0) > 0.01 && pointer.mode === 1);

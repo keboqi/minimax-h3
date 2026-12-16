@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 from h3_app.soundstage.visuals import FPS
+from h3_app.soundstage.geometry.background import plate_name
 from h3_app.soundstage.hyperframes import resolve_hyperframe_html, video_slot_is_ready
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled, check_cancelled
@@ -73,7 +74,8 @@ class EffectScene:
             {
                 key: value
                 for key, value in shot.items()
-                if key not in ("url", "depth_url", "normal_url", "regions", "hyperframe_url", "video_url")
+                if key not in ("url", "depth_url", "normal_url", "background_url", "background_disabled",
+                               "regions", "hyperframe_url", "video_url")
             }
             for shot in self.shots
         ]
@@ -182,6 +184,7 @@ def _build_scene_assets(shots, images, *, stills_folder: Path | None = None,
 
     for idx, (shot, image) in enumerate(zip(shots, images, strict=True)):
         entry = {**shot, "url": urls[image] if image is not None else None}
+        entry.pop("background_url", None)
         image_parent = Path(image).parent if image is not None else inferred_stills
         mask_dir = (image_parent / MASK_FOLDER) if image_parent is not None else None
 
@@ -199,6 +202,12 @@ def _build_scene_assets(shots, images, *, stills_folder: Path | None = None,
             depth_url = f"/depth/{depth_file}"
             depths_by_url[depth_url] = image_parent / DEPTH_FOLDER / depth_file
             entry["depth_url"] = depth_url
+            if plate := shot.get("background_file"):
+                if plate == plate_name(depth_file) and Path(plate).name == plate:
+                    path = image_parent / DEPTH_FOLDER / plate
+                    if path.is_file():
+                        entry["background_url"] = f"/depth/{plate}"
+                        depths_by_url[entry["background_url"]] = path
         else:
             entry.pop("depth_url", None)
         if image_parent is not None and (normal_file := shot.get("normal_file")):

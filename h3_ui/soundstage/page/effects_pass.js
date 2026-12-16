@@ -582,6 +582,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       effects: effects.map(({preset}) => preset), effect_layers: effects,
       regions: shot.regions || [],
       focus_cues: stillShot?.focus_cues,
+      background_url: stillShot?.background_url,
       depth_url: depthUrl,
       depth_meta: depthMeta,
       normal_url: normalUrl}], sounds);
@@ -1709,6 +1710,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       : flatLayers;
     const countEffects = flatLayers.length;
     const hasDepth = Boolean(stillOf(shot)?.depth_url);
+    const hasBackground = Boolean(stillOf(shot)?.background_url);
     const hasNormal = Boolean(stillOf(shot)?.normal_url);
     const boot = state.boot.video || {};
     const video = state.project?.video || {};
@@ -1763,10 +1765,17 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
             h("div", {class: "pass-maps-pills"},
               h("span", {class: "label"}, "3D Maps"),
               h("span", {class: hasDepth ? "chip pass-chip-ok" : "chip pass-chip-warn"}, hasDepth ? "Depth: Ready" : "Depth: Missing"),
+              hasBackground ? h("span", {class: "chip pass-chip-ok"}, "AI background on") : null,
               h("span", {class: !normalEnabled ? "chip chip-quiet" : hasNormal ? "chip pass-chip-ok" : "chip pass-chip-warn"},
                 !normalEnabled ? "Normals: Off" : hasNormal ? "Normals: Ready" : "Normals: Missing")),
-            canRefine && (needDepth || needNormal) ? h("div", {class: "pass-actions"},
-              sharedMoge && generateDepth
+            canRefine ? h("div", {class: "pass-actions"},
+              hasDepth ? h("button", {
+                type: "button", class: "btn btn-small", disabled: locked,
+                title: hasBackground ? "Keep the cached background and use the standard GPU fill."
+                  : "Fill areas revealed by 3D Look. First use downloads LaMa (208 MB) to Studio. Applies to this still.",
+                onclick: () => api("background", {...rowKey, enabled: !hasBackground}),
+              }, hasBackground ? "Use standard fill" : "Reconstruct AI background") : null,
+              (needDepth || needNormal) && sharedMoge && generateDepth
                 ? button("Generate depth & normals", () => generateDepth({image: shot.image}), locked)
                 : [
                   needDepth && generateDepth ? button("Generate depth", () => generateDepth({image: shot.image}), locked) : null,
@@ -1853,7 +1862,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     if (!force && modal.contains?.(document.activeElement) && document.activeElement.matches("textarea, input[type='text']")) return;
     const shot = panel().shots.find((item) => item.shot_id === selected);
     const run = state.videoRun;
-    const running = run?.active && ["segment_effects", "enhance_effects", "refine_effect_mask", "depth", "normal"].includes(run.kind);
+    const running = run?.active && ["segment_effects", "enhance_effects", "refine_effect_mask", "depth", "normal", "background"].includes(run.kind);
     if (mode === "edit" && shot) {
       syncShotProposal(shot, state.boot.video.enhancement_presets);
       if (refine?.mode === "add" && refine.pendingFrom) {
