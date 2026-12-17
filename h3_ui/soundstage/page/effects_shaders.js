@@ -708,11 +708,11 @@ fn viewDisplacement(baseUv: vec2f, res: vec2f, texSize: vec2f, dp: DepthParams, 
 
 fn depthPivot(dp: DepthParams) -> f32 {
   let invPivot = 1.0 / max(dp.subjectZ, 0.25);
-  return clamp((invPivot - dp.invMin) / max(1e-4, dp.invMax - dp.invMin), 0.12, 0.88);
+  return clamp((invPivot - dp.invMin) / max(1e-4, dp.invMax - dp.invMin), 0.30, 0.72);
 }
 
-// Layered Depth (LDI) 2.5D parallax: crisp front-to-back surface intersection with tight depth-cliff
-// disocclusion projecting cleanly onto the native-resolution GPU background layer (zero rubber-sheet cliffs).
+// Layered Depth (LDI) 2.5D parallax with exact |dHit - finalD| cliff disocclusion and
+// direct ray-aligned full-resolution mirror texture continuation (zero blurry diffusion mud).
 fn parallaxContainUv(
   camUv: vec2f,
   res: vec2f,
@@ -743,8 +743,8 @@ fn parallaxContainUv(
   let dDims = vec2i(textureDimensions(depthTex));
   let dPivot = depthPivot(dp);
 
-  // 1) Front-to-back adaptive intersection (8..16 steps) + 3-step binary refinement + secant polish.
-  let nSteps = clamp(i32(ceil(shiftPx * 0.75)), 8, 16);
+  // 1) Front-to-back adaptive intersection (10..18 steps) + 5-step nearest-texel binary search.
+  let nSteps = clamp(i32(ceil(shiftPx * 0.85)), 10, 18);
   let invSteps = 1.0 / f32(nSteps);
   var prevD = 1.0;
   var prevSurfD = decodeNormInvDepthFast(depthTex, mirrorClampUv(baseUv + viewShift * (1.0 - dPivot)), dDims);
@@ -753,7 +753,7 @@ fn parallaxContainUv(
   var loD = 0.0;
 
   if (!hit) {
-    for (var s: i32 = 1; s <= 16; s++) {
+    for (var s: i32 = 1; s <= 18; s++) {
       if (s > nSteps) { break; }
       let curD = 1.0 - f32(s) * invSteps;
       let curUv = mirrorClampUv(baseUv + viewShift * (curD - dPivot));
@@ -767,7 +767,7 @@ fn parallaxContainUv(
       if (prevSurfD > curD + 0.002) {
         let wedgeD = prevSurfD;
         let wedgeUv = mirrorClampUv(baseUv + viewShift * (wedgeD - dPivot));
-        if (decodeNormInvDepthSmooth(depthTex, wedgeUv, dDims) >= wedgeD - 0.008) {
+        if (decodeNormInvDepthFast(depthTex, wedgeUv, dDims) >= wedgeD - 0.008) {
           hit = true;
           hiD = prevD;
           loD = wedgeD;
@@ -783,83 +783,66 @@ fn parallaxContainUv(
   if (hit) {
     var aD = hiD;
     var bD = loD;
-    // Use crisp nearest-texel depth in binary search so vertical depth cliffs NEVER turn into 45-degree ramps!
-    var aErr = min(-1e-4, decodeNormInvDepthFast(depthTex, mirrorClampUv(baseUv + viewShift * (aD - dPivot)), dDims) - aD);
-    var bErr = max(0.0, decodeNormInvDepthFast(depthTex, mirrorClampUv(baseUv + viewShift * (bD - dPivot)), dDims) - bD);
-    for (var r: i32 = 0; r < 4; r++) {
+    for (var r: i32 = 0; r < 5; r++) {
       let midD = 0.5 * (aD + bD);
       let midErr = decodeNormInvDepthFast(depthTex, mirrorClampUv(baseUv + viewShift * (midD - dPivot)), dDims) - midD;
-      if (midErr >= 0.0) { bD = midD; bErr = midErr; } else { aD = midD; aErr = midErr; }
+      if (midErr >= 0.0) { bD = midD; } else { aD = midD; }
     }
     finalD = bD;
   }
   let pUv = mirrorClampUv(baseUv + viewShift * (finalD - dPivot));
 
-  // 2) Exact phantom-wall & disocclusion rejection:
-  // Check nearest-texel depth spread around pUv (both along rayDir and ±1.5px X/Y).
-  // Any ray that intersects the vertical wall of a depth cliff (finalD below the foreground crest) is strictly
-  // rejected and projected onto the clean native-res LDI background layer (zero double-finger / hair ghosting!).
+  // 2) Exact geometric cliff-piercing invariant:
+  // On any true visible surface (even 2px next to a close bollard), dHit == finalD so disocc == 0.
+  // Only pixels where the ray pierced a vertical depth cliff have |dHit - finalD| > 0.022!
   let dHit = decodeNormInvDepthFast(depthTex, pUv, dDims);
-  let stepTight = rayDir * max(texelStep * 1.5, clampedLen * 0.06);
-  let stepNear = rayDir * max(texelStep * 3.5, clampedLen * 0.16);
-  let stepWide = rayDir * max(texelStep * 6.5, clampedLen * 0.30);
-  let dBehind1 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + stepTight), dDims);
-  let dBehind2 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + stepNear), dDims);
-  let dBehind3 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + stepWide), dDims);
-  let dAhead1 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - stepTight), dDims);
-  let dAhead2 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - stepNear), dDims);
-  let dAhead3 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - stepWide), dDims);
-  // Cross-axis check catches grazing silhouettes (e.g., vertical pointing finger during vertical pan_up!).
-  let ortho = vec2f(-rayDir.y, rayDir.x) * (texelStep * 1.8);
-  let dOrthoP = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + ortho), dDims);
-  let dOrthoN = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - ortho), dDims);
-
-  let dNear = max(max(dHit, max(dAhead1, max(dAhead2, dAhead3))), max(dOrthoP, dOrthoN));
-  let dFar = min(min(dHit, min(dBehind1, min(dBehind2, dBehind3))), min(dOrthoP, dOrthoN));
-  let cliff = dNear - dFar;
-  let gapPx = (clampedLen * max(0.0, cliff)) / max(1e-6, texelStep);
-
-  // Fast exit for continuous surfaces (no cliff crossed -> 100% crisp native still pixels).
-  if (cliff < 0.045 || gapPx < 0.65) {
-    return ParallaxHit(pUv, pUv, rawBase.z, 0.0, dHit);
-  }
-
-  // Reject any phantom cliff-wall hit (finalD below the foreground crest) or retreating silhouette fringe.
-  let belowCrest = dNear - finalD;
-  let wallHit = smoothstep(0.012, 0.042, belowCrest) * smoothstep(0.045, 0.100, cliff);
-  let fringeHit = smoothstep(0.045, 0.105, max(dAhead1, dAhead2) - dHit) * smoothstep(0.9, 2.4, gapPx);
-  let disocc = clamp(max(wallHit, fringeHit) * smoothstep(0.65, 1.8, gapPx), 0.0, 1.0);
+  let dAhead1 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - rayDir * (texelStep * 1.4)), dDims);
+  let dBehind1 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + rayDir * (texelStep * 1.4)), dDims);
+  let dCliffErr = abs(dHit - finalD);
+  let dLocalSpread = max(dHit, dAhead1) - min(dHit, dBehind1);
+  let cliffHit = smoothstep(0.022, 0.055, dCliffErr);
+  let edgeHit = smoothstep(0.030, 0.070, dAhead1 - finalD) * smoothstep(0.055, 0.115, dLocalSpread);
+  let gapScale = smoothstep(0.55, 1.6, shiftPx * max(dCliffErr, dLocalSpread));
+  let disocc = clamp(max(cliffHit, edgeHit) * gapScale, 0.0, 1.0);
   if (disocc <= 0.001) {
     return ParallaxHit(pUv, pUv, rawBase.z, 0.0, dHit);
   }
 
-  // 3) Project strictly onto the clean native-res LDI background layer using far-side depth only.
-  var dBg = dFar;
-  var bgUv = mirrorClampUv(baseUv + viewShift * (dBg - dPivot));
-  var bgProbe = textureSampleLevel(bgTex, texSampler, bgUv, 0.0);
-  var bgValid = bgProbe.a > 0.006;
-  if (bgValid) {
-    let dBgTex = clamp((bgProbe.a * 255.0 - 2.0) * (1.0 / 253.0), 0.0, 1.0);
-    if (dBgTex < dNear - 0.035) {
-      dBg = dBgTex;
-      bgUv = mirrorClampUv(baseUv + viewShift * (dBg - dPivot));
-    } else {
-      bgValid = false;
+  // 3) Direct ray-aligned native-resolution mirror continuation (preserves railings, stonework, cliffs at full 1080p!).
+  // Step along +rayDir from pUv until landing on the flat far-side surface, step 3.8px past the cliff edge to clear
+  // anti-aliased fringe, then mirror the uncovered distance into clean visible background texture.
+  var dBg = min(dHit, dBehind1);
+  var cleanUv = mirrorClampUv(pUv + rayDir * (texelStep * 4.0));
+  var foundClean = false;
+  let stepUv = rayDir * max(texelStep * 1.5, clampedLen * 0.065);
+  let flatProbe = rayDir * (texelStep * 3.0);
+  let fringePad = rayDir * (texelStep * 3.8);
+  for (var k: i32 = 1; k <= 18; k++) {
+    let candUv = mirrorClampUv(pUv + stepUv * f32(k));
+    let td = decodeNormInvDepthFast(depthTex, candUv, dDims);
+    let tdNext = decodeNormInvDepthFast(depthTex, mirrorClampUv(candUv + flatProbe), dDims);
+    if (td < finalD - 0.015 && abs(td - tdNext) < 0.048) {
+      cleanUv = mirrorClampUv(candUv + fringePad);
+      dBg = tdNext;
+      foundClean = true;
+      break;
     }
   }
-  if (!bgValid) {
-    // Walk outward toward the visible far side so disoccluded gaps NEVER fall back to foreground pixels in tex!
-    let stride = rayDir * max(texelStep * 4.0, clampedLen * 0.25);
-    for (var k: i32 = 1; k <= 5; k++) {
-      let candUv = mirrorClampUv(bgUv + stride * f32(k));
-      let cand = textureSampleLevel(bgTex, texSampler, candUv, 0.0);
-      if (cand.a > 0.006) {
-        let dCand = clamp((cand.a * 255.0 - 2.0) * (1.0 / 253.0), 0.0, 1.0);
-        if (dCand < dNear - 0.035) {
-          dBg = dCand;
-          bgUv = candUv;
-          break;
-        }
+
+  var bgUv = cleanUv;
+  if (foundClean) {
+    let planeUv = baseUv + viewShift * (dBg - dPivot);
+    let gapDist = max(0.0, dot(cleanUv - planeUv, rayDir));
+    let mirrorUv = mirrorClampUv(cleanUv + rayDir * gapDist);
+    let mD = decodeNormInvDepthFast(depthTex, mirrorUv, dDims);
+    bgUv = select(cleanUv, mirrorUv, abs(mD - dBg) < 0.065);
+  } else {
+    let probe = textureSampleLevel(bgTex, texSampler, mirrorClampUv(baseUv + viewShift * (dBg - dPivot)), 0.0);
+    if (probe.a > 0.006) {
+      let dP = clamp((probe.a * 255.0 - 2.0) * (1.0 / 253.0), 0.0, 1.0);
+      if (dP < max(dHit, finalD) - 0.03) {
+        dBg = dP;
+        bgUv = mirrorClampUv(baseUv + viewShift * (dBg - dPivot));
       }
     }
   }
@@ -2116,27 +2099,35 @@ fn sampleScene(
     rgb = mix(crispRgb, rgb, smoothstep(0.0, 0.25, mapped.disocc));
   }
 
+  let depthDims = vec2i(textureDimensions(depthTex));
   var useBgForDof = false;
   if (mapped.disocc > 0.001) {
-    let bgSample = textureSampleLevel(bgTex, texSampler, mapped.bgUv, 0.0);
-    var bgRgb = bgSample.rgb;
-    if (bgSample.a > 0.006) {
-      useBgForDof = mapped.disocc > 0.5;
-      if (dist.z > 0.0001) {
-        bgRgb.r = textureSampleLevel(bgTex, texSampler, mirrorClampUv(mapped.bgUv + radial), 0.0).r;
-        bgRgb.b = textureSampleLevel(bgTex, texSampler, mirrorClampUv(mapped.bgUv - radial), 0.0).b;
+    // Prefer direct full-resolution mirror continuation in tex whenever mapped.bgUv lies on the verified far plane
+    // (eliminates blurry diffused bgTex mud on railings, stonework, and cliffs!).
+    let dAtBgUv = select(0.0, decodeNormInvDepthFast(depthTex, mapped.bgUv, depthDims), hasDepth);
+    let directFarSharp = !hasDepth || dAtBgUv <= mapped.dBg + 0.068;
+    var bgRgb = sampleRgbWithCa(tex, mapped.bgUv, radial, dist.z);
+    if (directFarSharp) {
+      if (allowCrisp) {
+        bgRgb = sampleCrispStill(tex, mapped.bgUv, texSize, bgRgb);
       }
     } else {
-      bgRgb = sampleRgbWithCa(tex, mapped.bgUv, radial, dist.z);
+      let bgSample = textureSampleLevel(bgTex, texSampler, mapped.bgUv, 0.0);
+      if (bgSample.a > 0.006) {
+        bgRgb = bgSample.rgb;
+        useBgForDof = mapped.disocc > 0.5;
+        if (dist.z > 0.0001) {
+          bgRgb.r = textureSampleLevel(bgTex, texSampler, mirrorClampUv(mapped.bgUv + radial), 0.0).r;
+          bgRgb.b = textureSampleLevel(bgTex, texSampler, mirrorClampUv(mapped.bgUv - radial), 0.0).b;
+        }
+      }
     }
     let disoccW = smoothstep(0.15, 0.65, mapped.disocc);
-    let disoccGrain = (hash21(uv * res) - 0.5) * 0.010 * disoccW;
-    rgb = mix(rgb, max(vec3f(0.0), bgRgb + vec3f(disoccGrain)), disoccW);
+    rgb = mix(rgb, max(vec3f(0.0), bgRgb), disoccW);
   }
 
   var zCenter = dp.subjectZ;
   var skyCenter = 0.0;
-  let depthDims = vec2i(textureDimensions(depthTex));
   if (hasDepth && inside > 0.0) {
     let invSpan = max(1e-4, dp.invMax - dp.invMin);
     let uSmooth = decodeNormInvDepthFast(depthTex, tuv, depthDims);
