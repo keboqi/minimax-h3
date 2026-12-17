@@ -378,6 +378,62 @@ export function lightningCueElapsed(cues, time) {
   return index < 0 ? 99 : leadTime - cues[index];
 }
 
+// Keep each valid region depth paired with its original center. A pull uses
+// at most two planes, in the order specified by the shot.
+function focusTargets(camLayer) {
+  const rawDepths = Array.isArray(camLayer?.focus_depths_m) ? camLayer.focus_depths_m : [];
+  const rawCenters = Array.isArray(camLayer?.focus_centers) ? camLayer.focus_centers : [];
+  const targets = [];
+  for (let i = 0; i < rawDepths.length && targets.length < 2; i++) {
+    const v = Number(rawDepths[i]);
+    if (!Number.isFinite(v) || v <= 0) continue;
+    const c = rawCenters[i];
+    targets.push({z: v, uv: Array.isArray(c) && c.length === 2 ? c : null});
+  }
+  return targets;
+}
+
+function focusPlanes(depthMeta, mode, [first, second]) {
+  if (second) return [first, second];
+  const zP10 = Math.max(0.3, Number(depthMeta.z_p10) || 1.5);
+  const zP25 = Math.max(zP10, Number(depthMeta.z_p25) || 2.5);
+  const zP50 = Math.max(zP25, Number(depthMeta.z_p50) || 6.0);
+  const zP90 = Math.max(zP50, Number(depthMeta.z_p90) || 18.0);
+  const subjectZ = Math.max(0.3, Number(depthMeta.subject_z) || zP25);
+  const rackStartZ = Math.max(0.3, Number(depthMeta.rack_start_z) || zP90);
+
+  const subject = {z: subjectZ};
+  const near = {z: zP10};
+  if (first) {
+    if (mode === "shallow") return [first, first];
+    if (mode === "near_to_far") {
+      return first.z > zP10 * 1.25
+        ? [near, first]
+        : [first, {z: Math.max(zP90, first.z * 2.2)}];
+    }
+    if (mode === "far_to_near" || mode === "rack_in") {
+      return [{z: Math.max(rackStartZ, first.z * 1.8)}, first];
+    }
+    return [subject, first];
+  }
+
+  switch (mode) {
+    case "shallow": return [subject, subject];
+    case "near_to_far": return [near, {z: subjectZ > zP10 * 1.45 ? Math.max(subjectZ, zP50) : zP90}];
+    case "far_to_near": return [{z: Math.max(zP90, subjectZ * 1.6)}, {z: Math.min(subjectZ, zP25)}];
+    case "rack_in": return [{z: rackStartZ}, subject];
+    default:
+      return subjectZ > zP10 * 1.35 ? [near, subject] : [subject, {z: Math.max(zP50, zP90 * 0.72)}];
+  }
+}
+
+function focusProgress(mode, progress, elapsed) {
+  if (mode === "shallow") return 1;
+  if (mode === "rack_in") return smootherstep((Math.max(0, Number(elapsed) || 0) - 0.06) / 1.16);
+  // Hold the opening frame to 12% and settle on the final plane at 86%.
+  return smootherstep((clamp01(progress) - 0.12) / 0.74);
+}
+
 /**
  * Resolve optical thin-lens focus depth & coupled 3D parallax pivot for a shot:
  * 1) Explicit camera focus_pull / focus_regions or dolly_focus preset (diopter-linear pull + pivot UV tracking)
@@ -389,116 +445,32 @@ export function resolveShotFocusDepthMeta(depthMeta, layers, focusCues, progress
     ? layers.find((layer) => layer && (layer.focus_pull || layer.focus_regions?.length || layer.preset === "dolly_focus"))
     : null;
   const hasDollyFocus = Boolean(camLayer?.preset === "dolly_focus" || effects?.includes?.("dolly_focus"));
-  const rawDepths = Array.isArray(camLayer?.focus_depths_m) ? camLayer.focus_depths_m : [];
-  const rawCenters = Array.isArray(camLayer?.focus_centers) ? camLayer.focus_centers : [];
-  const depths = [];
-  const centers = [];
-  for (let i = 0; i < rawDepths.length; i++) {
-    const v = Number(rawDepths[i]);
-    if (!Number.isFinite(v) || v <= 0) continue;
-    depths.push(v);
-    const c = rawCenters[i];
-    centers.push(Array.isArray(c) && c.length === 2 ? c : null);
-  }
-  const mode = camLayer?.focus_pull || (
-    depths.length >= 2 ? "subject_shift"
-      : (hasDollyFocus ? "subject_shift"
-        : (depths.length === 1 ? "shallow" : null))
-  );
-  if (mode) {
-    const zP10 = Math.max(0.3, Number(depthMeta.z_p10) || 1.5);
-    const zP25 = Math.max(zP10, Number(depthMeta.z_p25) || 2.5);
-    const zP50 = Math.max(zP25, Number(depthMeta.z_p50) || 6.0);
-    const zP90 = Math.max(zP50, Number(depthMeta.z_p90) || 18.0);
-    const subjectZ = Math.max(0.3, Number(depthMeta.subject_z) || zP25);
-    const rackStartZ = Math.max(0.3, Number(depthMeta.rack_start_z) || zP90);
+  if (!camLayer && !hasDollyFocus) return resolveFocusDepthMeta(depthMeta, focusCues, elapsed);
+  const targets = focusTargets(camLayer);
+  let mode = camLayer?.focus_pull;
+  if (!mode && (hasDollyFocus || targets.length === 2)) mode = "subject_shift";
+  if (!mode && targets.length === 1) mode = "shallow";
+  if (!mode) return resolveFocusDepthMeta(depthMeta, focusCues, elapsed);
 
-    let zStart = subjectZ;
-    let zEnd = subjectZ;
-    let uvStart = null;
-    let uvEnd = null;
-    if (depths.length >= 2) {
-      [zStart, zEnd] = depths;
-      if (centers.length >= 2) [uvStart, uvEnd] = centers;
-    } else if (depths.length === 1) {
-      const targetZ = depths[0];
-      const targetUv = centers[0] || null;
-      if (mode === "shallow") {
-        zStart = targetZ;
-        zEnd = targetZ;
-        uvStart = uvEnd = targetUv;
-      } else if (mode === "near_to_far") {
-        if (targetZ > zP10 * 1.25) {
-          zStart = zP10;
-          zEnd = targetZ;
-          uvEnd = targetUv;
-        } else {
-          zStart = targetZ;
-          zEnd = Math.max(zP90, targetZ * 2.2);
-          uvStart = targetUv;
-        }
-      } else if (mode === "far_to_near" || mode === "rack_in") {
-        zStart = Math.max(rackStartZ, targetZ * 1.8);
-        zEnd = targetZ;
-        uvEnd = targetUv;
-      } else {
-        zStart = subjectZ;
-        zEnd = targetZ;
-        uvEnd = targetUv;
-      }
-    } else if (mode === "shallow") {
-      zStart = subjectZ;
-      zEnd = subjectZ;
-    } else if (mode === "near_to_far") {
-      zStart = zP10;
-      zEnd = subjectZ > zP10 * 1.45 ? Math.max(subjectZ, zP50) : zP90;
-    } else if (mode === "far_to_near") {
-      zStart = Math.max(zP90, subjectZ * 1.6);
-      zEnd = Math.min(subjectZ, zP25);
-    } else if (mode === "rack_in") {
-      zStart = rackStartZ;
-      zEnd = subjectZ;
-    } else {
-      // subject_shift / dolly_focus default: pull smoothly across the shot's dominant near-far separation.
-      if (subjectZ > zP10 * 1.35) {
-        zStart = zP10;
-        zEnd = subjectZ;
-      } else {
-        zStart = subjectZ;
-        zEnd = Math.max(zP50, zP90 * 0.72);
-      }
-    }
-
-    const p = clamp01(progress);
-    const t = Math.max(0, Number(elapsed) || 0);
-    let mixAmt = 1;
-    if (mode === "shallow") {
-      mixAmt = 1;
-    } else if (mode === "rack_in") {
-      mixAmt = smootherstep((t - 0.06) / 1.16);
-    } else {
-      // Brief framing hold on Plane A (0..12%), silky C2 quintic follow-focus glide (12..86%), crisp lock on Plane B (86..100%).
-      mixAmt = smootherstep((p - 0.12) / 0.74);
-    }
-    const focusZ = diopterLerp(zStart, zEnd, mixAmt);
-    const nextMeta = { ...depthMeta, focus_z: focusZ, explicit_focus_pull: true };
-    const baseUv = Array.isArray(depthMeta.subject_uv) && depthMeta.subject_uv.length === 2
-      ? depthMeta.subject_uv
-      : [0.5, 0.46];
-    if (uvStart || uvEnd) {
-      const a = uvStart || baseUv;
-      const b = uvEnd || baseUv;
-      nextMeta.focus_uv = [
-        round6(a[0] + (b[0] - a[0]) * mixAmt),
-        round6(a[1] + (b[1] - a[1]) * mixAmt),
-      ];
-      // A rack changes the lens only. Dolly tracking and fixed subject locks
-      // still steer framing, including the existing single-region presets.
-      if (hasDollyFocus || mode === "shallow") nextMeta.subject_uv = nextMeta.focus_uv;
-    }
-    return nextMeta;
+  const [start, end] = focusPlanes(depthMeta, mode, targets);
+  const mixAmt = focusProgress(mode, progress, elapsed);
+  const focusZ = diopterLerp(start.z, end.z, mixAmt);
+  const nextMeta = { ...depthMeta, focus_z: focusZ, explicit_focus_pull: true };
+  const baseUv = Array.isArray(depthMeta.subject_uv) && depthMeta.subject_uv.length === 2
+    ? depthMeta.subject_uv
+    : [0.5, 0.46];
+  if (start.uv || end.uv) {
+    const a = start.uv || baseUv;
+    const b = end.uv || baseUv;
+    nextMeta.focus_uv = [
+      round6(a[0] + (b[0] - a[0]) * mixAmt),
+      round6(a[1] + (b[1] - a[1]) * mixAmt),
+    ];
+    // A rack changes the lens only. Dolly tracking and fixed subject locks
+    // still steer framing, including the existing single-region presets.
+    if (hasDollyFocus || mode === "shallow") nextMeta.subject_uv = nextMeta.focus_uv;
   }
-  return resolveFocusDepthMeta(depthMeta, focusCues, elapsed);
+  return nextMeta;
 }
 
 // Timeline cue arrays are immutable shot inputs. Bake interrupted pulls once

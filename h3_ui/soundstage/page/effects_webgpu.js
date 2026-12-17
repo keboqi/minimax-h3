@@ -1650,6 +1650,129 @@ function baseMatches(state, still, depth, prep, pxView, slot, allowMotion = fals
   return true;
 }
 
+// Resolve masks and coalesce adjacent compatible atmosphere/light pairs before
+// computing the temporal key. The scratch list is consumed one shot at a time.
+function resolveVisualLayers(hostDoc, shotLayers, shotRegions, hasDepthSlot, shotProgress, shotT) {
+  resolvedLayers.length = 0;
+  let hasAnyAtmo = false;
+  for (const layer of shotLayers || []) {
+    const preset = layer.preset;
+    const atmoId = ATMO_IDS[preset] || 0;
+    const lightId = LIGHT_IDS[preset] || 0;
+    const intensity = layer.intensity ?? 1;
+    if ((!atmoId && !lightId) || !(intensity > 0.001)) continue;
+    const maskModeName = layer.mode || "full_frame";
+    const rawMaskMode = MASK_MODE_IDS[maskModeName] ?? 0;
+    const is3dEmitter = is3dEmitterLayer(layer, shotRegions, hasDepthSlot);
+    const maskMode = is3dEmitter ? 4 : rawMaskMode;
+    let maskEntry = null;
+    if (!is3dEmitter && rawMaskMode > 0 && layer.maskImages?.length) {
+      maskEntry = syncMaskTexture(hostDoc, layer.maskImages, layer.feather, layer.maskUrls);
+    }
+    if (!is3dEmitter && rawMaskMode > 0 && !maskEntry) continue;
+    if (atmoId > 0) hasAnyAtmo = true;
+    const maskRefZ = layer.region_depth_m ?? 0;
+    const anchor = resolveLayerAnchor(layer, rawMaskMode, shotProgress, shotT, shotRegions);
+    const lightColor = lightId > 0 ? parseLightColor(layer.color) : null;
+    const lightStyle = lightId > 0 ? resolveLayerLightStyle(layer) : null;
+    const prev = resolvedLayers.length ? resolvedLayers[resolvedLayers.length - 1] : null;
+    const canCoalesceWater = atmoId !== ATMO_IDS.water_reflection && prev?.atmoId !== ATMO_IDS.water_reflection;
+    if (
+      prev &&
+      !is3dEmitter &&
+      prev.maskMode !== 4 &&
+      canCoalesceWater &&
+      ((prev.atmoId > 0 && prev.lightId === 0 && atmoId === 0 && lightId > 0) ||
+       (prev.lightId > 0 && prev.atmoId === 0 && atmoId > 0 && lightId === 0)) &&
+      prev.maskMode === maskMode &&
+      prev.maskEntry === maskEntry &&
+      Math.abs(prev.intensity - intensity) < 1e-4 &&
+      prev.maskRefZ === maskRefZ &&
+      compatibleAnchors(prev, atmoId, anchor)
+    ) {
+      if (atmoId > 0) prev.atmoId = atmoId;
+      if (lightId > 0) {
+        prev.lightId = lightId;
+        prev.lightColor = lightColor;
+        prev.lightStyle = lightStyle;
+      }
+      if (!prev.anchor && anchor) prev.anchor = anchor;
+      continue;
+    }
+    resolvedLayers.push({ atmoId, lightId, maskMode, maskEntry, intensity, maskRefZ, anchor, lightColor, lightStyle });
+  }
+  return hasAnyAtmo;
+}
+
+// A and Px form one cache entry. A contains linear HDR color after lens
+// resolve. Px stores the matching source coordinates and metric depth.
+function scheduleFocusedBase(passOps, {
+  prefix, w, h, baseSlot, diagnostic, cam, pointer, shotSeed, rackActive,
+  stillSlot, depthSlot, prepSlot, depthMeta, depthView, bgView, normalAoView,
+  hostCanvas, historyKey, prev, dt,
+}) {
+  const hasDepthSlot = Boolean(depthSlot);
+  const lensPass = !diagnostic && hasDepthSlot && depthMeta.inv_max > (depthMeta.inv_min ?? 0) &&
+    (rackActive || depthMeta.focus_z > 0 || cam?.blur > 0.001);
+  writeShotUniformSlot(baseSlot, {
+    w, h, lensPass,
+    // fsBase has no animated effects. Keep its inputs independent of
+    // the layer clocks so changes in focus or camera alone invalidate it.
+    seconds: 0,
+    fadeMix: 1,
+    shotSeed,
+    texMode: 1,
+    cam: cam || IDENTITY_CAM,
+    backW: stillSlot.width,
+    backH: stillSlot.height,
+    rackActive,
+    depthMeta,
+    hasDepth: hasDepthSlot,
+    pointer,
+  });
+
+  const baseOffset = baseSlot * UNIFORM_SLOT_FLOATS;
+  uniformFloats[baseOffset + 124] = 0;
+  uniformFloats[baseOffset + 125] = diagnostic;
+  uniformFloats[baseOffset + 126] = 0;
+
+  const rtA = syncRenderTarget(`${prefix}A`, w, h, "rgba16float");
+  let pxIndex = rtA.baseState?.pxIndex ?? 0;
+  let pxRt = syncRenderTarget(`${prefix}Px${pxIndex}`, w, h, "rgba16float");
+  let rtB = null;
+  const reuse = baseMatches(rtA.baseState, stillSlot, depthSlot, prepSlot, pxRt.view, baseSlot);
+  const continuous = historyKey !== null && prev?.host === hostCanvas && prev.key === historyKey &&
+    dt >= 0 && dt <= 0.10 && baseMatches(prev, stillSlot, depthSlot, prepSlot, pxRt.view, baseSlot, dt > 0);
+  const reproject = continuous && !reuse && dt > 0;
+  if (reproject) {
+    // Preserve the previous frame's source UV and depth while fsBase writes the next map.
+    pxIndex = 1 - pxIndex;
+    pxRt = syncRenderTarget(`${prefix}Px${pxIndex}`, w, h, "rgba16float");
+  }
+  if (!reuse) {
+    const baseBind = getCachedBindGroup(stillSlot.view, null, depthView, null, null, bgView, null, normalAoView, null);
+    // Borrow B until the lens resolves into A. A stays immutable across all layer passes so
+    // static-camera multi-layer shots reuse the focused base image without re-running fsBase/fsLens.
+    if (lensPass) rtB = syncRenderTarget(`${prefix}B`, w, h, "rgba16float");
+    const baseOp = {
+      pipeline: gpuBasePipeline,
+      rtView: (rtB || rtA).view,
+      pxView: pxRt.view,
+      slot: baseSlot,
+      bindGroup: baseBind,
+      target: rtA,
+      state: { pxIndex, still: stillSlot.src, depth: depthSlot?.src, prep: prepSlot, pxView: pxRt.view },
+    };
+    passOps.push(baseOp);
+    if (lensPass) {
+      // Pure Depth + Normal optical DoF: bind HDR base + signedCoC (rtB), parallax metric depth (pxRt), and MoGe-3 normals (normalAoView).
+      passOps.push({ pipeline: gpuLensPipeline, rtView: rtA.view, slot: baseSlot,
+        bindGroup: getCachedBindGroup(rtB.view, null, pxRt.view, null, null, null, null, normalAoView, null) });
+    }
+  }
+  return {rtA, scratch: rtB, pxRt, continuous, reproject};
+}
+
 export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = null) {
   if (gpuState !== "ready" || !gpuDevice) return false;
   if (!gpuBasePipeline || !gpuLayerPipeline || !gpuCompositeHdrPipeline) {
@@ -1697,12 +1820,6 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   try {
     function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null, shotProgress = -1, normalSlot = null) {
       if (diagnostic) shotLayers = [];
-      const rtA = syncRenderTarget(`${prefix}A`, w, h, "rgba16float");
-      let pxIndex = rtA.baseState?.pxIndex ?? 0;
-      let pxRt = syncRenderTarget(`${prefix}Px${pxIndex}`, w, h, "rgba16float");
-      let currentRt = rtA;
-      let rtB = null;
-      let rtC = null;
       let rackActive = false;
       let hasSceneSegEffect = false;
       const hasShotRegions = Boolean(shotRegions?.length);
@@ -1730,114 +1847,18 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         : null;
       const baseSlot = nextSlot++;
       if (baseSlot >= MAX_UNIFORM_SLOTS) return null;
-      const lensPass = !diagnostic && hasDepthSlot && depthMeta.inv_max > (depthMeta.inv_min ?? 0) &&
-        (rackActive || depthMeta.focus_z > 0 || cam?.blur > 0.001);
-      writeShotUniformSlot(baseSlot, {
-        w, h, lensPass,
-        // fsBase has no animated effects. Keep its inputs independent of
-        // the layer clocks so changes in focus or camera alone invalidate it.
-        seconds: 0,
-        fadeMix: 1,
-        shotSeed,
-        texMode: 1,
-        cam: cam || IDENTITY_CAM,
-        backW: stillSlot.width,
-        backH: stillSlot.height,
-        rackActive,
-        depthMeta,
-        hasDepth: hasDepthSlot,
-        pointer,
-      });
-
-      const baseOffset = baseSlot * UNIFORM_SLOT_FLOATS;
-      uniformFloats[baseOffset + 124] = 0;
-      uniformFloats[baseOffset + 125] = diagnostic;
-      uniformFloats[baseOffset + 126] = 0;
-
-      // Resolve valid visual layers and coalesce consecutive (atmo, light) pairs sharing the exact same mask/intensity/depth.
-      resolvedLayers.length = 0;
-      let hasAnyAtmo = false;
-      for (const layer of shotLayers || []) {
-        const preset = layer.preset;
-        const atmoId = ATMO_IDS[preset] || 0;
-        const lightId = LIGHT_IDS[preset] || 0;
-        const intensity = layer.intensity ?? 1;
-        if ((!atmoId && !lightId) || !(intensity > 0.001)) continue;
-        const maskModeName = layer.mode || "full_frame";
-        const rawMaskMode = MASK_MODE_IDS[maskModeName] ?? 0;
-        const is3dEmitter = is3dEmitterLayer(layer, shotRegions, hasDepthSlot);
-        const maskMode = is3dEmitter ? 4 : rawMaskMode;
-        let maskEntry = null;
-        if (!is3dEmitter && rawMaskMode > 0 && layer.maskImages?.length) {
-          maskEntry = syncMaskTexture(hostCanvas.ownerDocument, layer.maskImages, layer.feather, layer.maskUrls);
-        }
-        if (!is3dEmitter && rawMaskMode > 0 && !maskEntry) continue;
-        if (atmoId > 0) hasAnyAtmo = true;
-        const maskRefZ = layer.region_depth_m ?? 0;
-        const anchor = resolveLayerAnchor(layer, rawMaskMode, shotProgress, shotT, shotRegions);
-        const lightColor = lightId > 0 ? parseLightColor(layer.color) : null;
-        const lightStyle = lightId > 0 ? resolveLayerLightStyle(layer) : null;
-        const prev = resolvedLayers.length ? resolvedLayers[resolvedLayers.length - 1] : null;
-        const canCoalesceWater = atmoId !== ATMO_IDS.water_reflection && prev?.atmoId !== ATMO_IDS.water_reflection;
-        if (
-          prev &&
-          !is3dEmitter &&
-          prev.maskMode !== 4 &&
-          canCoalesceWater &&
-          ((prev.atmoId > 0 && prev.lightId === 0 && atmoId === 0 && lightId > 0) ||
-           (prev.lightId > 0 && prev.atmoId === 0 && atmoId > 0 && lightId === 0)) &&
-          prev.maskMode === maskMode &&
-          prev.maskEntry === maskEntry &&
-          Math.abs(prev.intensity - intensity) < 1e-4 &&
-          prev.maskRefZ === maskRefZ &&
-          compatibleAnchors(prev, atmoId, anchor)
-        ) {
-          if (atmoId > 0) prev.atmoId = atmoId;
-          if (lightId > 0) {
-            prev.lightId = lightId;
-            prev.lightColor = lightColor;
-            prev.lightStyle = lightStyle;
-          }
-          if (!prev.anchor && anchor) prev.anchor = anchor;
-          continue;
-        }
-        resolvedLayers.push({ atmoId, lightId, maskMode, maskEntry, intensity, maskRefZ, anchor, lightColor, lightStyle });
-      }
-
-      const reuse = baseMatches(rtA.baseState, stillSlot, depthSlot, prepSlot, pxRt.view, baseSlot);
+      const hasAnyAtmo = resolveVisualLayers(hostCanvas.ownerDocument, shotLayers, shotRegions, hasDepthSlot, shotProgress, shotT);
       const historyKey = !fading && !ptrLightActive ? temporalKey(resolvedLayers, hasDepthSlot) : null;
       const prev = temporalHistory;
       const dt = prev ? shotT - prev.time : -1;
-      const continuous = historyKey !== null && prev?.host === hostCanvas && prev.key === historyKey &&
-        dt >= 0 && dt <= 0.10 && baseMatches(prev, stillSlot, depthSlot, prepSlot, pxRt.view, baseSlot, dt > 0);
-      const reproject = continuous && !reuse && dt > 0;
-      if (reproject) {
-        // Preserve the previous frame's source UV and depth while fsBase writes the next map.
-        pxIndex = 1 - pxIndex;
-        pxRt = syncRenderTarget(`${prefix}Px${pxIndex}`, w, h, "rgba16float");
-      }
-      if (!reuse) {
-        const baseBind = getCachedBindGroup(stillSlot.view, null, depthView, null, null, bgView, null, normalAoView, null);
-        // Borrow B until the lens resolves into A. A stays immutable across all layer passes so
-        // static-camera multi-layer shots reuse the focused base image without re-running fsBase/fsLens.
-        if (lensPass) rtB = syncRenderTarget(`${prefix}B`, w, h, "rgba16float");
-        const baseOp = {
-          pipeline: gpuBasePipeline,
-          rtView: (rtB || rtA).view,
-          pxView: pxRt.view,
-          slot: baseSlot,
-          bindGroup: baseBind,
-          target: rtA,
-          state: { pxIndex, still: stillSlot.src, depth: depthSlot?.src, prep: prepSlot, pxView: pxRt.view },
-        };
-        passOps.push(baseOp);
-        if (lensPass) {
-          // Pure Depth + Normal optical DoF: bind HDR base + signedCoC (rtB), parallax metric depth (pxRt), and MoGe-3 normals (normalAoView).
-          passOps.push({ pipeline: gpuLensPipeline, rtView: rtA.view, slot: baseSlot,
-            bindGroup: getCachedBindGroup(rtB.view, null, pxRt.view, null, null, null, null, normalAoView, null) });
-        }
-      }
-
+      const {rtA, scratch, pxRt, continuous, reproject} = scheduleFocusedBase(passOps, {
+        prefix, w, h, baseSlot, diagnostic, cam, pointer, shotSeed, rackActive,
+        stillSlot, depthSlot, prepSlot, depthMeta, depthView, bgView, normalAoView,
+        hostCanvas, historyKey, prev, dt,
+      });
+      let currentRt = rtA;
+      let rtB = scratch;
+      let rtC = null;
       const temporalIndex = continuous && dt > 0 ? 1 - prev.index : (prev?.index ?? 0);
       const temporalTarget = historyKey !== null ? syncRenderTarget(`temporal${temporalIndex}`, w, h, "rgba16float") : null;
       const reuseTemporal = Boolean(

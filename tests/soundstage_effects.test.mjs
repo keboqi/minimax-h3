@@ -833,7 +833,7 @@ test("stage_interact maps letterboxed coordinates, hit-tests SAM regions, and dr
   const mixSrc = readFileSync(new URL("../h3_ui/soundstage/page/mix.js", import.meta.url), "utf8");
   assert.ok(stageSrc.includes("interaction?.parallax === false"));
   assert.ok(stageSrc.includes("parallax_scale: 0"));
-  assert.ok(webgpuSrc.includes("1440 / Math.max(1, stillSlot.width, stillSlot.height)"));
+  assert.ok(webgpuSrc.includes("960 / Math.max(1, stillSlot.width, stillSlot.height)"));
   assert.ok(mixSrc.includes('id: "stage-3d-look"'));
   assert.ok(mixSrc.includes('id: "stage-focus"'));
   assert.ok(stageSrc.includes("interaction?.focus !== false"));
@@ -910,8 +910,8 @@ test("WebGPU shader module exposes optimized parallax and normal sharing helpers
   assert.ok(WGSL.includes("frontNormalAoTex"));
   assert.ok(WGSL_PREP.includes("fn fsRefineDepth("));
   assert.ok(WGSL_PREP.includes("fn fsBakeNormalAo("));
-  assert.ok(WGSL_PREP.includes("fn fsBgSeed("));
-  assert.ok(WGSL_PREP.includes("fn fsBgInpaint("));
+  assert.ok(WGSL_PREP.includes("fn fsWarpDepthDown("));
+  assert.ok(WGSL_PREP.includes("fn fsWarpDepthBlur("));
   const {readFileSync} = await import("node:fs");
   const webgpuSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_webgpu.js", import.meta.url), "utf8");
   assert.ok(webgpuSrc.includes("gpuCompositeHdrPipeline"));
@@ -1020,7 +1020,7 @@ test("dynamic 3D light colors, shader uniforms, Canvas 2D fallback, and effect s
   assert.ok(WGSL.includes("camera3dParams: vec4f"));
   assert.ok(WGSL.includes("light == 11u"));
   assert.ok(WGSL.includes("light == 12u"));
-  assert.ok(WGSL.includes("let invPivot = 1.0 / max(dp.subjectZ, 0.25)"));
+  assert.ok(WGSL.includes("let invPivot = 1.0 / clamp(dp.subjectZ, 1.0, 8.0)"));
   assert.doesNotMatch(WGSL, /let (?:invPivot|pivotZ) = .*focusZ/);
 
   const catalog = {
@@ -1203,7 +1203,7 @@ test("WebGPU permanent HDR, multi-scale bloom, crisp detail, and optimized host 
   assert.ok(webgpuSrc.includes("POST_PRESENT_SLOT"));
 });
 
-test("2.5D simulation shaders expose smooth heightfield, advancing-cliff wedge, 63px deeper-only inpaint, VOGEL12, and moving-eye 3D speculars", async () => {
+test("2.5D simulation shaders expose smooth heightfield, foreground cliff detection, depth-gated background sampling, VOGEL12, and moving-eye 3D speculars", async () => {
   const {WGSL, WGSL_PREP} = await import("../h3_ui/soundstage/page/effects_shaders.js");
   const {readFileSync} = await import("node:fs");
   const webgpuSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_webgpu.js", import.meta.url), "utf8");
@@ -1212,14 +1212,14 @@ test("2.5D simulation shaders expose smooth heightfield, advancing-cliff wedge, 
   assert.ok(WGSL.includes("fn cameraEyePos3D("));
   assert.ok(WGSL.includes("const VOGEL12"));
   assert.ok(WGSL.includes("steadyEngage"));
-  assert.ok(WGSL.includes("let wedgeD = prevSurfD;"));
-  assert.ok(WGSL.includes("crossedBackWall"));
+  assert.ok(WGSL.includes("let bgNear = min(prevD, prevPrevD);"));
+  assert.ok(WGSL.includes("(curD - prevD) > 0.12"));
   assert.ok(WGSL.includes("phaseBoost"));
   assert.ok(WGSL_PREP.includes("@group(0) @binding(4) var texC: texture_2d<f32>;"));
-  assert.ok(WGSL_PREP.includes("let mustBeDeeper = cur.a > 0.002;"));
-  assert.ok(webgpuSrc.includes("[32, 0]"));
-  assert.ok(webgpuSrc.includes("[3, 1], [1, 1]"));
-  assert.ok(webgpuSrc.includes("sceneSegView"));
+  assert.ok(WGSL.includes("if (tapN <= bgNear + 0.08)"));
+  assert.ok(WGSL.includes("rgb = sampleHoleColor(tex, warpDepthTex"));
+  assert.ok(webgpuSrc.includes("runPass(gpuWarpDepthDownPipeline"));
+  assert.ok(webgpuSrc.includes("useSceneSeg ? sceneSeg?.view"));
 });
 
 test("stage_interact cushions letterbox margins smoothly and converges with zero overshoot via critically-damped spring", async (t) => {
@@ -1359,6 +1359,25 @@ test("stage preserves explicit look_3d/dolly_focus parallax when manual 3D Look 
   assert.equal(lookBtnOn["aria-pressed"], "true");
 });
 
+test("focus skips invalid planes without shifting centers and only dolly tracks a moving target", () => {
+  const meta = Object.freeze({subject_z: 3, subject_uv: [0.5, 0.46]});
+  const layer = {
+    focus_pull: "subject_shift",
+    focus_depths_m: [0, 2, NaN, 6, 10],
+    focus_centers: [[0, 0], [0.2, 0.3], [1, 1], [0.6, 0.7], [0.9, 0.9]],
+  };
+  const cues = [{time: 0, z: 8}, {time: 1, z: 12}];
+  for (const preset of ["rack_focus", "dolly_focus"]) {
+    const sample = p => resolveShotFocusDepthMeta(meta, [{...layer, preset}], cues, p, p * 3);
+    assert.deepEqual(sample(0).focus_uv, [0.2, 0.3]);
+    assert.deepEqual(sample(1).focus_uv, [0.6, 0.7]);
+    const mid = sample(0.49);
+    assert.equal(mid.focus_z, 3); // Midpoint in diopters between 2 m and 6 m.
+    assert.deepEqual(mid.focus_uv, [0.4, 0.5]);
+    assert.deepEqual(mid.subject_uv, preset === "dolly_focus" ? mid.focus_uv : meta.subject_uv);
+  }
+});
+
 test("focus switching trajectories eliminate round3 scale freezing, widen focus pull to C2 smootherstep", async (t) => {
   const {createStageInteractor} = await import("../h3_ui/soundstage/page/stage_interact.js");
 
@@ -1405,7 +1424,7 @@ test("WebGPU optical DoF exposes VOGEL16, near-field CoC dilation, layer defocus
   assert.ok(WGSL.includes("fn computeOpticalCoc("));
   assert.ok(WGSL.includes("nearMaxCoc"));
   assert.ok(WGSL.includes("gatherCoc"));
-  assert.ok(WGSL.includes("wantCleanBg"));
+  assert.ok(WGSL.includes("let hasBehind = signedCenterR < -0.25 && behindWeight > 0.0001;"));
   assert.ok(WGSL.includes("layerCoc"));
   assert.ok(WGSL.includes("defocusAlbedoMix"));
   assert.ok(stageSrc.includes('overlay.style?.visibility === "hidden"'));
@@ -2068,6 +2087,24 @@ test("WebGPU engine defers layered pipelines, caches multi-layer base/lens passe
   assert.ok(webgpu.renderWebGPULayers(hostCanvas, fogLayers, 1.099, 640, 360,
     {...moved, cam: {...moved.cam, tx: 10}}));
   assert.ok(!executedFrames[7].includes("fsTemporal"));
+
+  // Changing only the focus plane must invalidate both the base and fog history,
+  // while geometry preparation remains reusable.
+  const refocused = {...moved, cam: {...moved.cam, tx: 10}, depthMeta: {...depthMeta, focus_z: 6}};
+  assert.ok(webgpu.renderWebGPULayers(hostCanvas, fogLayers, 1.132, 640, 360, refocused));
+  const passes = executedFrames.at(-1);
+  assert.deepEqual(passes.filter(p => ["fsRefineDepth", "fsBase", "fsLens", "fsTemporal"].includes(p)),
+    ["fsBase", "fsLens"]);
+
+  for (const scene of [
+    {...refocused, layerDiagnostic: 2},
+    {...refocused, depthMeta: {...depthMeta, focus_z: 0}},
+    {...refocused, depthImage: null},
+  ]) {
+    assert.ok(webgpu.renderWebGPULayers(hostCanvas, [], 1.2, 640, 360, scene));
+    assert.ok(executedFrames.at(-1).includes("fsBase"));
+    assert.ok(!executedFrames.at(-1).includes("fsLens"));
+  }
 });
 
 test("export_gpu createStillPass caches CSS transform matrices and skips redundant uniform uploads", async (t) => {
@@ -2192,16 +2229,16 @@ test("quick picker handoff preserves masked lights and carries unsaved choices",
   assert.equal(layers[1].preset, "rain");
 });
 
-test("PR 8 & PR 9: WGSL layer specialization overrides, Karis optical bokeh, disocclusion grain, and A/B split-wipe", async () => {
+test("PR 8 & PR 9: WGSL layer specialization overrides, Karis optical bokeh, disocclusion tracking, and A/B split-wipe", async () => {
   const {readFileSync} = await import("node:fs");
-  const shadersSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_shaders.js", import.meta.url), "utf8");
+  const {WGSL: shadersSrc} = await import("../h3_ui/soundstage/page/effects_shaders.js");
   const webgpuSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_webgpu.js", import.meta.url), "utf8");
   const passSrc = readFileSync(new URL("../h3_ui/soundstage/page/effects_pass.js", import.meta.url), "utf8");
 
   assert.match(shadersSrc, /override LAYER_ATMO_ACTIVE:\s*bool\s*=\s*true;/);
   assert.match(shadersSrc, /override LAYER_LIGHT_ACTIVE:\s*bool\s*=\s*true;/);
   assert.match(shadersSrc, /override LAYER_HAS_DEPTH:\s*bool\s*=\s*true;/);
-  assert.match(shadersSrc, /disoccGrain/);
+  assert.match(shadersSrc, /let revealed = packed.w > 1.5/);
   assert.match(shadersSrc, /catEyeMask/);
   assert.match(webgpuSrc, /getSpecializedLayerPipeline/);
   assert.match(webgpuSrc, /totalAuxiliaryTextureBytes/);
