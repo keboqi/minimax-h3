@@ -35,7 +35,7 @@ from ..page_runs import guarded
 from .page_cast import cast_voices
 from .page_common import timeline_payload
 from .page_store import editing, project_lock
-from .page_video import plan_payload, video_payload
+from .page_video import DEFAULT_SUBTITLE_STYLE, plan_payload, video_payload
 
 
 def install_production_tool_routes(
@@ -123,7 +123,7 @@ def install_production_tool_routes(
             record=record,
             depth_missing=depth_missing,
             normal_missing=normal_missing,
-            dialogue_style=str(data.get("video_subtitle_style") or "classic"),
+            dialogue_style=str(data.get("video_subtitle_style") or DEFAULT_SUBTITLE_STYLE),
             portrait=str(data.get("video_orientation") or "landscape") == "portrait",
         )
         return {"name": name, "preflight": report}

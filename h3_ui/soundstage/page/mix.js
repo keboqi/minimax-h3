@@ -3,6 +3,7 @@ import {mixAudioUrl} from "./mix_audio.js";
 import {stageLayers} from "./stage.js";
 import {effectsEnabled} from "./effects.js";
 import {bindFullscreen} from "./fullscreen.js";
+import {DEFAULT_AVATAR_SIZE, DEFAULT_DIALOGUE_OPACITY, DEFAULT_DIALOGUE_STYLE} from "./dialogue_stage.js";
 
 // Mix view and local controls for Soundstage.
 const takesByResult = new WeakMap();
@@ -297,7 +298,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
 
   function setSubtitleStyle(style) {
     const video = state.project.video;
-    video.subtitle_style = style || "classic";
+    video.subtitle_style = style || DEFAULT_DIALOGUE_STYLE;
     const tune = $("dialogue-tune-controls");
     if (tune) tune.hidden = video.subtitle_style === "classic";
     saveVideo({video_subtitle_style: video.subtitle_style});
@@ -308,7 +309,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
   function setAvatarSize(val) {
     const [low, high] = state.boot.video?.avatar_sizes || [50, 160];
     const video = state.project.video;
-    video.avatar_size = Math.min(high, Math.max(low, Math.round(Number(val) || 100)));
+    video.avatar_size = Math.min(high, Math.max(low, Math.round(Number(val) || DEFAULT_AVATAR_SIZE)));
     $("video-stage")?.style.setProperty("--gd-avatar-scale", String(video.avatar_size / 100));
     const out = $("dialogue-avatar-size-value");
     if (out) out.textContent = `${video.avatar_size}%`;
@@ -319,7 +320,8 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
   function setDialogueOpacity(val) {
     const [low, high] = state.boot.video?.dialogue_opacities || [0, 100];
     const video = state.project.video;
-    video.dialogue_opacity = Math.min(high, Math.max(low, Math.round(Number(val))));
+    const raw = Number(val);
+    video.dialogue_opacity = Math.min(high, Math.max(low, Math.round(Number.isFinite(raw) ? raw : DEFAULT_DIALOGUE_OPACITY)));
     $("video-stage")?.style.setProperty("--gd-box-alpha", String(video.dialogue_opacity / 100));
     const out = $("dialogue-box-opacity-value");
     if (out) out.textContent = `${video.dialogue_opacity}%`;
@@ -374,7 +376,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
           {id: "rpg", label: "RPG Box"},
           {id: "cinema", label: "Cinematic"},
         ];
-        const curStyle = video.subtitle_style || "classic";
+        const curStyle = video.subtitle_style || DEFAULT_DIALOGUE_STYLE;
         return h("select", {
           id: "subtitle-style",
           class: "subtitle-style-select",
@@ -386,11 +388,11 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         }, styles.map((item) => h("option", {value: item.id, selected: item.id === curStyle}, item.label)));
       })(),
       (() => {
-        const curStyle = video.subtitle_style || "classic";
+        const curStyle = video.subtitle_style || DEFAULT_DIALOGUE_STYLE;
         const [avLow, avHigh, avStep] = state.boot.video?.avatar_sizes || [50, 160, 10];
         const [opLow, opHigh, opStep] = state.boot.video?.dialogue_opacities || [0, 100, 5];
-        const avVal = video.avatar_size ?? 100;
-        const opVal = video.dialogue_opacity ?? 88;
+        const avVal = video.avatar_size ?? DEFAULT_AVATAR_SIZE;
+        const opVal = video.dialogue_opacity ?? DEFAULT_DIALOGUE_OPACITY;
         return h("div", {
           class: "dialogue-tune-controls",
           id: "dialogue-tune-controls",
@@ -665,8 +667,8 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
                   "data-interact-mode": curMode,
                   style: {
                     "--caption-scale": String(state.project.video.subtitle_size / 100),
-                    "--gd-avatar-scale": String((state.project.video.avatar_size ?? 100) / 100),
-                    "--gd-box-alpha": String((state.project.video.dialogue_opacity ?? 88) / 100),
+                    "--gd-avatar-scale": String((state.project.video.avatar_size ?? DEFAULT_AVATAR_SIZE) / 100),
+                    "--gd-box-alpha": String((state.project.video.dialogue_opacity ?? DEFAULT_DIALOGUE_OPACITY) / 100),
                   }},
           picture,
           stills ? h("div", {class: "stage-hover-mask", id: "stage-hover-mask", "aria-hidden": "true"}) : null,

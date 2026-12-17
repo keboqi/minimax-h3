@@ -309,9 +309,17 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.assertTrue(self.project()["video"]["continuity"])
 
     def test_subtitles_are_shown_by_default_and_their_size_is_kept_in_range(self):
-        self.assertEqual(self.ok(self.client.get(f"{API}/boot"))["video"]["subtitle_sizes"], [50, 200, 10])
+        boot_video = self.ok(self.client.get(f"{API}/boot"))["video"]
+        self.assertEqual(boot_video["subtitle_sizes"], [50, 200, 10])
+        self.assertEqual(
+            (boot_video["default_subtitle_style"], boot_video["default_avatar_size"], boot_video["default_dialogue_opacity"]),
+            ("cinema", 50, 30),
+        )
         video = self.project()["video"]
-        self.assertEqual((video["subtitles"], video["subtitle_size"]), (True, 100))
+        self.assertEqual(
+            (video["subtitles"], video["subtitle_size"], video["subtitle_style"], video["avatar_size"], video["dialogue_opacity"]),
+            (True, 100, "cinema", 50, 30),
+        )
         video = self.ok(self.client.patch(f"{API}/project/video", params=NAME, json={
             "video_subtitles": False, "video_subtitle_size": 130}))["video"]
         self.assertEqual((video["subtitles"], video["subtitle_size"]), (False, 130))
@@ -492,10 +500,10 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.draw()
         rendered = []
 
-        def fake_render(audio, shots, images, output_dir, subtitles=None, size=None):
+        def fake_render(audio, shots, images, output_dir, subtitles=None, size=None, **options):
             self.assertEqual(size, (1280, 720))  # drawn in the default landscape frame
             rendered.append(([(shot.first, shot.frames, shot.dissolve) for shot in shots], images, output_dir,
-                             subtitles))
+                             subtitles, options))
             video = Path(output_dir) / f"{Path(audio).stem}_illustrated_test_{len(rendered)}.mp4"
             video.write_bytes(b"MP4")
             return video
@@ -505,31 +513,54 @@ class SoundstagePageVideoTests(unittest.TestCase):
                 self.ok(self.client.post(f"{API}/project/video/save", params=NAME))
                 return self.wait()
 
+        # Default export uses Cinematic styled dialogue on stage (50% avatar, 30% box) without duplicate ASS burn-in.
         run = save()
         self.assertIsNone(run["error"])
         self.assertIn("to Media", run["status"])
-        shots, images, output_dir, subtitles = rendered[0]
+        shots, images, output_dir, subtitles, options = rendered[0]
         self.assertEqual(shots, [(0, 96, False), (96, 96, True)])
         self.assertTrue(all(Path(image).suffix == ".jpg" and Path(image).is_file() for image in images))
         self.assertEqual(Path(output_dir), self.mix.parent)
-        # The subtitles shown on the page are burned in: on by default, at 100%.
-        self.assertIn("{\\b1}Mia:{\\b0} Plums!", subtitles)
-        self.assertIn(",28,", subtitles)
+        self.assertIsNone(subtitles)
+        self.assertIn("frame_batches", options)
         latest = self.project()["video"]["latest"]
         self.assertTrue(latest["current"])
-        self.assertEqual(latest["subtitles"], 100)  # the page asks for a new video when its own differ
+        self.assertEqual((latest["subtitles"], latest["subtitle_style"]), (100, "cinema"))
+        from h3_app.provenance import read_snapshot
+        cinema_snap = read_snapshot(self.mix.parent / latest["file"])
+        self.assertEqual(
+            (cinema_snap["settings"]["subtitle_style"], cinema_snap["settings"]["avatar_size"],
+             cinema_snap["settings"]["dialogue_opacity"]),
+            ("cinema", 50, 30),
+        )
+        # Turning subtitles off in default Cinematic mode saves cleanly and remains current.
+        self.ok(self.client.patch(f"{API}/project/video", params=NAME, json={"video_subtitles": False}))
+        save()
+        self.assertIsNone(rendered[1][3])
+        self.assertNotIn("frame_batches", rendered[1][4])
+        latest = self.project()["video"]["latest"]
+        self.assertEqual((latest["subtitles"], latest["current"]), (0, True))
+        # Classic mode burns ASS subtitles directly via FFmpeg at the chosen size.
+        self.ok(self.client.patch(f"{API}/project/video", params=NAME,
+                                  json={"video_subtitles": True, "video_subtitle_style": "classic"}))
+        save()
+        self.assertIn("{\\b1}Mia:{\\b0} Plums!", rendered[2][3])
+        self.assertIn(",28,", rendered[2][3])
+        self.assertNotIn("frame_batches", rendered[2][4])
+        latest = self.project()["video"]["latest"]
+        self.assertTrue(latest["current"])
+        self.assertEqual((latest["subtitles"], latest["subtitle_style"]), (100, "classic"))
         # Larger subtitles, then none, are what the next videos get.
         self.ok(self.client.patch(f"{API}/project/video", params=NAME, json={"video_subtitle_size": 150}))
         save()
-        self.assertIn(",42,", rendered[1][3])
+        self.assertIn(",42,", rendered[3][3])
         self.assertEqual(self.project()["video"]["latest"]["subtitles"], 150)
         self.ok(self.client.patch(f"{API}/project/video", params=NAME, json={"video_subtitles": False}))
         save()
-        self.assertIsNone(rendered[2][3])
+        self.assertIsNone(rendered[4][3])
         latest = self.project()["video"]["latest"]
         self.assertEqual((latest["subtitles"], latest["current"]), (0, True))
         self.assertEqual(self.client.get(latest["url"]).content, b"MP4")
-        from h3_app.provenance import read_snapshot
 
         snapshot = read_snapshot(self.mix.parent / latest["file"])
         self.assertEqual((snapshot["settings"]["source"], snapshot["settings"]["model"]), (self.mix.name, "qwen"))
@@ -886,6 +917,8 @@ class SoundstagePageVideoTests(unittest.TestCase):
 
     def test_save_snapshots_visual_effects_and_respects_the_player_toggle(self):
         self.draw()
+        # Use classic subtitles so only visual effects control browser-stage capture in this test.
+        self.ok(self.client.patch(f"{API}/project/video", params=NAME, json={"video_subtitle_style": "classic"}))
         self.ok(self.client.patch(f"{API}/project/video/shot", params=NAME,
                                   json={"index": 1, "effects": ["flash"]}))
         expected = self.project()["video"]

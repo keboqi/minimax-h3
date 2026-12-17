@@ -706,7 +706,7 @@ def _build_scene_assets(shots, images, *, stills_folder: Path | None = None,
     dialogue_active = bool(
         isinstance(dialogue, dict)
         and dialogue.get("subtitles")
-        and str(dialogue.get("subtitle_style") or "classic").strip().lower() != "classic"
+        and str(dialogue.get("subtitle_style") or "cinema").strip().lower() != "classic"
     )
     avatar_store = None
     if dialogue_active:

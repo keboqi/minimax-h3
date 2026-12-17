@@ -193,6 +193,33 @@ test("shared dialogue_export.js renders styled dialogue and is mounted in export
   assert.equal(typeof draw, "function");
   assert.ok(draw.bandFor({cast: []})?.y > 300);
   assert.equal(draw.bandFor({cast: [{key: "a"}]}), null);
+
+  // Default dialogue export uses Cinematic + 50% Avatar (boxScale=0.75) + 30% Box (alpha=0.300).
+  const defaultDraw = createDialogueExportRenderer({
+    video: {},
+    tracks: null,
+    puppets: new Map(),
+    width: 1280,
+    height: 720,
+    fps: 24,
+  });
+  assert.equal(defaultDraw.bandFor({cast: []}), null);
+  const rects = [];
+  const fakeCtx = {
+    fillStyle: "", strokeStyle: "", lineWidth: 0, font: "", textAlign: "", textBaseline: "",
+    fillRect(x, y, w, h) { rects.push({x, y, w, h, fill: this.fillStyle}); },
+    beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, save() {}, restore() {},
+    measureText(s) { return {width: s.length * 10}; },
+    fillText() {},
+  };
+  const line = {speaker: "Mia", text: "Hello", start: 0, end: 2};
+  assert.equal(defaultDraw(fakeCtx, 0.5, {cast: [], activeLines: [{index: 0, line}], primaryLine: {index: 0, line}}), true);
+  assert.equal(rects.length, 2);
+  assert.equal(rects[0].fill, "rgba(0, 0, 0, 0.300)");
+  assert.ok(Math.abs(rects[0].h - 720 * 0.11 * 0.75) < 1e-6);
+  assert.equal(rects[1].fill, "rgba(0, 0, 0, 0.300)");
+  assert.ok(Math.abs(rects[1].h - 720 * 0.25 * 0.75) < 1e-6);
+
   const html = readFileSync(new URL("../h3_ui/soundstage/page/export_stage.html", import.meta.url), "utf8");
   assert.match(html, /avatar\.js/);
   assert.match(html, /dialogue_export\.js/);

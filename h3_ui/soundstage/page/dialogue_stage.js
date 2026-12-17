@@ -8,10 +8,13 @@ const NARRATOR_RE = /^(narrator|旁白|storyteller|story teller)$/i;
 const CONVERSATION_WINDOW_SEC = 18;
 
 export const DIALOGUE_STYLES = ["classic", "vn", "rpg", "cinema"];
+export const DEFAULT_DIALOGUE_STYLE = "cinema";
+export const DEFAULT_AVATAR_SIZE = 50;
+export const DEFAULT_DIALOGUE_OPACITY = 30;
 
 export function normalizeDialogueStyle(style) {
-  const key = String(style || "classic").trim().toLowerCase();
-  return DIALOGUE_STYLES.includes(key) ? key : "classic";
+  const key = String(style || DEFAULT_DIALOGUE_STYLE).trim().toLowerCase();
+  return DIALOGUE_STYLES.includes(key) ? key : DEFAULT_DIALOGUE_STYLE;
 }
 
 export function detectCueReaction(text, cues = "") {
@@ -266,7 +269,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
     const topBar = h("div", { class: "gd-letterbox-top", "aria-hidden": "true" });
     charsEl = h("div", { class: "gd-chars", "aria-hidden": "true" });
     boxEl = h("div", { class: "gd-box", "aria-live": "off" });
-    rootEl = h("div", { class: "gd-overlay", id: "gd-overlay", "data-style": "classic", hidden: true },
+    rootEl = h("div", { class: "gd-overlay", id: "gd-overlay", "data-style": DEFAULT_DIALOGUE_STYLE, hidden: true },
       topBar,
       charsEl,
       boxEl,

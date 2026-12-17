@@ -9,15 +9,17 @@ from __future__ import annotations
 
 from typing import Any
 
+DEFAULT_DIALOGUE_STYLE = "cinema"
+
 SAFE_BAND_TOP_PCT = 10.0
 SAFE_BAND_BOTTOM_PCT = 64.0
 SAFE_BAND_LEFT_PCT = 4.0
 SAFE_BAND_RIGHT_PCT = 96.0
 
 
-def safe_band_spec(*, dialogue_style: str = "classic", portrait: bool = False) -> dict[str, float]:
+def safe_band_spec(*, dialogue_style: str = DEFAULT_DIALOGUE_STYLE, portrait: bool = False) -> dict[str, float]:
     """Return normalized percentage bounds for the active layout safe band."""
-    style = str(dialogue_style or "classic").strip().lower()
+    style = str(dialogue_style or DEFAULT_DIALOGUE_STYLE).strip().lower()
     if style in ("vn", "rpg", "cinema"):
         bottom = 60.0 if portrait else SAFE_BAND_BOTTOM_PCT
     else:
@@ -33,7 +35,7 @@ def safe_band_spec(*, dialogue_style: str = "classic", portrait: bool = False) -
 def check_rect_safe_band(
     rect: dict[str, Any] | None,
     *,
-    dialogue_style: str = "classic",
+    dialogue_style: str = DEFAULT_DIALOGUE_STYLE,
     portrait: bool = False,
 ) -> list[str]:
     """Return human-readable collision warnings if ``rect`` protrudes outside the active safe band."""
@@ -65,7 +67,7 @@ def check_rect_safe_band(
 def audit_shot_layout(
     shots: list[dict[str, Any]],
     *,
-    dialogue_style: str = "classic",
+    dialogue_style: str = DEFAULT_DIALOGUE_STYLE,
     portrait: bool = False,
 ) -> list[dict[str, Any]]:
     """Audit every shot's inset video rect against the active safe band contract."""

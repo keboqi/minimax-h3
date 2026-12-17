@@ -554,8 +554,9 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     audio_label = f"{duration:.2f}s" if spoken_audio is not None else "unspoken (preview clock)"
     print(f"  Audio: {audio_label} | Shots: {len(rows)} ({modes})")
     print(
-        f"  Subtitle: style={data.get('video_subtitle_style') or 'classic'} "
-        f"avatar_size={data.get('video_avatar_size')} box_opacity={data.get('video_dialogue_opacity')}"
+        f"  Subtitle: style={data.get('video_subtitle_style') or 'cinema'} "
+        f"avatar_size={50 if data.get('video_avatar_size') is None else data.get('video_avatar_size')} "
+        f"box_opacity={30 if data.get('video_dialogue_opacity') is None else data.get('video_dialogue_opacity')}"
     )
     print(f"  Bound custom avatars: {_bound_avatar_ids(data)}")
     print(f"  Inventory: {len(items)} drawn stills | {sum(1 for it in items if it.get('applied'))} with WebGPU stacks")

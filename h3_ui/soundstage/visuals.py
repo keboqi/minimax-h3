@@ -536,7 +536,7 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
         scene is not None
         and isinstance(scene.dialogue, dict)
         and scene.dialogue.get("subtitles")
-        and str(scene.dialogue.get("subtitle_style") or "classic").strip().lower() != "classic"
+        and str(scene.dialogue.get("subtitle_style") or "cinema").strip().lower() != "classic"
     )
     script = (
         None
@@ -594,10 +594,12 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
         EXPORT_STOPPED.reset(token)
     dialogue_meta = {}
     if scene is not None and isinstance(scene.dialogue, dict):
+        avatar_size = scene.dialogue.get("avatar_size")
+        dialogue_opacity = scene.dialogue.get("dialogue_opacity")
         dialogue_meta = {
-            "subtitle_style": scene.dialogue.get("subtitle_style") or "classic",
-            "avatar_size": int(scene.dialogue.get("avatar_size") or 100),
-            "dialogue_opacity": int(scene.dialogue.get("dialogue_opacity") or 88),
+            "subtitle_style": scene.dialogue.get("subtitle_style") or "cinema",
+            "avatar_size": int(50 if avatar_size is None else avatar_size),
+            "dialogue_opacity": int(30 if dialogue_opacity is None else dialogue_opacity),
         }
     write_snapshot(video, {"family": ILLUSTRATED_FAMILY, "settings": {
         **((record or {}).get("details") or {}), "source": audio.name,

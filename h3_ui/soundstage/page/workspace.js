@@ -1,6 +1,6 @@
 import {createPlayback, mixAudioUrl} from "./mix_audio.js";
 import {activeSpeech, highlightWords} from "./stage.js";
-import {createDialogueStage} from "./dialogue_stage.js";
+import {DEFAULT_DIALOGUE_STYLE, createDialogueStage} from "./dialogue_stage.js";
 import {createScript} from "./script.js";
 import {createScriptView} from "./scriptview.js";
 import {createJump} from "./jump.js";
@@ -875,7 +875,7 @@ export function startWorkspace() {
     const videoCfg = state.project.video || {};
     const dialogueActive = dialogueStage.sync({
       stageEl,
-      style: videoCfg.subtitle_style || "classic",
+      style: videoCfg.subtitle_style || DEFAULT_DIALOGUE_STYLE,
       subtitles: Boolean(videoCfg.subtitles),
       time,
       playing: !mix.paused,

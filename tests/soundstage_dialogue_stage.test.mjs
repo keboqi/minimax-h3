@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  DEFAULT_AVATAR_SIZE,
+  DEFAULT_DIALOGUE_OPACITY,
+  DEFAULT_DIALOGUE_STYLE,
   buildSpeakerAvatarMap,
   computeStageCast,
   createDialogueStage,
@@ -77,12 +80,17 @@ test("only paused hosts own an animation loop and switching away cancels it", ()
   }
 });
 
-test("normalizeDialogueStyle falls back to classic for unknown values", () => {
+test("normalizeDialogueStyle falls back to cinema default for unknown values", () => {
+  assert.equal(DEFAULT_DIALOGUE_STYLE, "cinema");
+  assert.equal(DEFAULT_AVATAR_SIZE, 50);
+  assert.equal(DEFAULT_DIALOGUE_OPACITY, 30);
+  assert.equal(normalizeDialogueStyle("classic"), "classic");
   assert.equal(normalizeDialogueStyle("vn"), "vn");
   assert.equal(normalizeDialogueStyle("RPG"), "rpg");
   assert.equal(normalizeDialogueStyle("cinema"), "cinema");
-  assert.equal(normalizeDialogueStyle("unknown"), "classic");
-  assert.equal(normalizeDialogueStyle(""), "classic");
+  assert.equal(normalizeDialogueStyle("unknown"), "cinema");
+  assert.equal(normalizeDialogueStyle(""), "cinema");
+  assert.equal(normalizeDialogueStyle(undefined), "cinema");
 });
 
 test("buildSpeakerAvatarMap includes only enabled speakers with an avatar_id", () => {

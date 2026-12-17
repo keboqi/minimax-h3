@@ -61,7 +61,7 @@ def main():
                 {index: 1, start: 1, end: 2, fade: 0.5, effects: [], url: still("blue")},
               ];
               const options = {enabled: true, audioUrl: "/mix.wav",
-                video: {stills: {orientation: "portrait", shots}, subtitles: true, subtitle_size: 100},
+                video: {stills: {orientation: "portrait", shots}, subtitles: true, subtitle_size: 100, subtitle_style: "classic"},
                 result: {lines: [{speaker: "A", text: "Caption", start: 0, end: 0.5}]}};
               const cancel = new AbortController();
               try {

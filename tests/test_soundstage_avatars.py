@@ -128,6 +128,14 @@ class SoundstageAvatarsTests(unittest.TestCase):
         boot = self.client.get("/soundstage/api/boot").json()
         style_ids = [item["id"] for item in boot["video"]["subtitle_styles"]]
         self.assertEqual(tuple(style_ids), SUBTITLE_STYLE_IDS)
+        self.assertEqual(boot["video"]["default_subtitle_style"], "cinema")
+        self.assertEqual(boot["video"]["default_avatar_size"], 50)
+        self.assertEqual(boot["video"]["default_dialogue_opacity"], 30)
+
+        initial = self.client.get("/soundstage/api/project", params={"name": "Demo"}).json()["video"]
+        self.assertEqual(initial["subtitle_style"], "cinema")
+        self.assertEqual(initial["avatar_size"], 50)
+        self.assertEqual(initial["dialogue_opacity"], 30)
 
         for style in ("vn", "rpg", "cinema", "classic"):
             r = self.client.patch(
@@ -145,7 +153,7 @@ class SoundstageAvatarsTests(unittest.TestCase):
         )
         self.assertEqual(bad.status_code, 400)
 
-        # Avatar size & dialogue box opacity persist and clamp/validate cleanly
+        # Avatar size & dialogue box opacity persist and clamp/validate cleanly (including 0% box opacity).
         r_tune = self.client.patch(
             "/soundstage/api/project/video",
             params={"name": "Demo"},
@@ -154,6 +162,14 @@ class SoundstageAvatarsTests(unittest.TestCase):
         self.assertEqual(r_tune.status_code, 200)
         self.assertEqual(r_tune.json()["video"]["avatar_size"], 130)
         self.assertEqual(r_tune.json()["video"]["dialogue_opacity"], 45)
+
+        r_zero = self.client.patch(
+            "/soundstage/api/project/video",
+            params={"name": "Demo"},
+            json={"video_dialogue_opacity": 0},
+        )
+        self.assertEqual(r_zero.status_code, 200)
+        self.assertEqual(r_zero.json()["video"]["dialogue_opacity"], 0)
 
     def test_build_soundstage_avatar_tracks_gates_by_speaker_lines(self):
         wav_path = self.root / "mix.wav"

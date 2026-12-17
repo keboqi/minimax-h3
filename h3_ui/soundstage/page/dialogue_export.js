@@ -1,4 +1,10 @@
-import {normalizeDialogueStyle, sampleSpeakerLip, applyLineReaction} from "./dialogue_stage.js";
+import {
+  DEFAULT_AVATAR_SIZE,
+  DEFAULT_DIALOGUE_OPACITY,
+  normalizeDialogueStyle,
+  sampleSpeakerLip,
+  applyLineReaction,
+} from "./dialogue_stage.js";
 
 // Word-boundary wrapping that preserves per-word timing for karaoke highlighting and
 // still breaks CJK or oversized tokens cleanly without splitting English words mid-word.
@@ -26,9 +32,9 @@ export function createDialogueExportRenderer({video, tracks, puppets, width, hei
   const style = normalizeDialogueStyle(video?.subtitle_style);
   const portrait = height > width;
   const scale = (video?.subtitle_size || 100) / 100;
-  const avatarScale = (video?.avatar_size ?? 100) / 100;
+  const avatarScale = (video?.avatar_size ?? DEFAULT_AVATAR_SIZE) / 100;
   const boxScale = Math.max(0.75, Math.min(1.35, 0.5 + 0.5 * avatarScale));
-  const boxAlpha = Math.max(0, Math.min(1, (video?.dialogue_opacity ?? 88) / 100));
+  const boxAlpha = Math.max(0, Math.min(1, (video?.dialogue_opacity ?? DEFAULT_DIALOGUE_OPACITY) / 100));
   const rigs = new Map();
   const Avatar = globalThis.H3PodcastAvatar;
   const dt = 1 / Math.max(1, fps || 30);

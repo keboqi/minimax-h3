@@ -96,6 +96,9 @@ SUBTITLE_STYLES = (
     ("cinema", "Cinematic"),
 )
 SUBTITLE_STYLE_IDS = tuple(key for key, _ in SUBTITLE_STYLES)
+DEFAULT_SUBTITLE_STYLE = "cinema"
+DEFAULT_AVATAR_SIZE = 50
+DEFAULT_DIALOGUE_OPACITY = 30
 VIDEO_RANGES = {
     "video_limit": LIMITS,
     "video_subtitle_size": SUBTITLE_SIZES,
@@ -134,9 +137,9 @@ def video_settings(data: dict, engines: list) -> dict:
         engine = "gpt_image" if "gpt_image" in engine_ids else (engine_ids[0] if engine_ids else None)
     from h3_app.soundstage.visuals import resolution_of
     limit = int(data.get("video_limit") or 16)
-    subtitle_style = str(data.get("video_subtitle_style") or "classic").strip().lower()
+    subtitle_style = str(data.get("video_subtitle_style") or DEFAULT_SUBTITLE_STYLE).strip().lower()
     if subtitle_style not in SUBTITLE_STYLE_IDS:
-        subtitle_style = "classic"
+        subtitle_style = DEFAULT_SUBTITLE_STYLE
     avatar_size = data.get("video_avatar_size")
     dialogue_opacity = data.get("video_dialogue_opacity")
     return {"engine": engine, "depth_model": effect_depth.normalize_depth_model(data.get("video_depth_model")),
@@ -150,8 +153,8 @@ def video_settings(data: dict, engines: list) -> dict:
             "effects_override_reduced_motion": data.get("video_effects_override_reduced_motion") is True,
             "subtitle_size": int(data.get("video_subtitle_size") or 100),
             "subtitle_style": subtitle_style,
-            "avatar_size": int(100 if avatar_size is None else avatar_size),
-            "dialogue_opacity": int(88 if dialogue_opacity is None else dialogue_opacity),
+            "avatar_size": int(DEFAULT_AVATAR_SIZE if avatar_size is None else avatar_size),
+            "dialogue_opacity": int(DEFAULT_DIALOGUE_OPACITY if dialogue_opacity is None else dialogue_opacity),
             "story_profile": normalize_story_profile(data.get("video_story_profile")),
             "planned_video_policy": normalize_planned_video_policy(data.get("video_planned_policy")),
             "enhance_video_prompt": data.get("video_enhance_prompt") is not False}
@@ -489,7 +492,7 @@ def dialogue_export_config(
     """Build the Virtual Host & styled game-dialogue export config for server-side stage parity."""
     if not settings.get("subtitles"):
         return None
-    style = str(settings.get("subtitle_style") or "classic").strip().lower()
+    style = str(settings.get("subtitle_style") or DEFAULT_SUBTITLE_STYLE).strip().lower()
     if style == "classic":
         return None
     speakers: list[dict] = []
@@ -513,12 +516,14 @@ def dialogue_export_config(
         })
     resolved_timeline = timeline if timeline is not None else (timeline_payload(mix_settings) if mix_settings else {})
     lines = list(resolved_timeline.get("lines") or [])
+    avatar_size = settings.get("avatar_size")
+    dialogue_opacity = settings.get("dialogue_opacity")
     config: dict = {
         "subtitles": True,
         "subtitle_style": style,
         "subtitle_size": int(settings.get("subtitle_size") or 100),
-        "avatar_size": int(settings.get("avatar_size") or 100),
-        "dialogue_opacity": int(settings.get("dialogue_opacity") or 88),
+        "avatar_size": int(DEFAULT_AVATAR_SIZE if avatar_size is None else avatar_size),
+        "dialogue_opacity": int(DEFAULT_DIALOGUE_OPACITY if dialogue_opacity is None else dialogue_opacity),
         "speakers": speakers,
         "lines": lines,
     }
@@ -784,15 +789,20 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
             (time.perf_counter() - inventoried) * 1000, len(plan["rows"]), len(items), view.shots is not None)
         video, made = project_export(audio, data)
         if video is not None:
-            style_matches = (made.get("subtitle_style") or "classic") == settings["subtitle_style"]
-            dialogue_matches = style_matches and (
-                dialogue_cfg is None
-                or (
-                    made.get("effects_revision") == (scene.revision if scene else None)
-                    and int(made.get("avatar_size") or 100) == int(settings["avatar_size"])
-                    and int(made.get("dialogue_opacity") or 88) == int(settings["dialogue_opacity"])
+            if not settings["subtitles"]:
+                dialogue_matches = True
+            else:
+                style_matches = (made.get("subtitle_style") or "classic") == settings["subtitle_style"]
+                made_avatar = made.get("avatar_size")
+                made_opacity = made.get("dialogue_opacity")
+                dialogue_matches = style_matches and (
+                    dialogue_cfg is None
+                    or (
+                        made.get("effects_revision") == (scene.revision if scene else None)
+                        and int(DEFAULT_AVATAR_SIZE if made_avatar is None else made_avatar) == int(settings["avatar_size"])
+                        and int(DEFAULT_DIALOGUE_OPACITY if made_opacity is None else made_opacity) == int(settings["dialogue_opacity"])
+                    )
                 )
-            )
             latest = {"url": f"/soundstage/api/video?name={quote(name)}&v={video.stat().st_mtime_ns}",
                       "file": video.name,
                       # The page also compares the selected subtitle size and effects revision.
@@ -891,6 +901,9 @@ def boot_payload(engines: list) -> dict:
             "avatar_sizes": list(AVATAR_SIZES),
             "dialogue_opacities": list(DIALOGUE_OPACITIES),
             "subtitle_styles": [{"id": key, "label": label} for key, label in SUBTITLE_STYLES],
+            "default_subtitle_style": DEFAULT_SUBTITLE_STYLE,
+            "default_avatar_size": DEFAULT_AVATAR_SIZE,
+            "default_dialogue_opacity": DEFAULT_DIALOGUE_OPACITY,
             "shot_modes": [{"id": mode, "label": SHOT_MODE_LABELS[mode]} for mode in SHOT_MODES],
             "story_profiles": list(STORY_PROFILES.values()),
             "planned_video_policies": list(PLANNED_VIDEO_POLICIES.values()),

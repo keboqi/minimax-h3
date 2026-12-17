@@ -280,6 +280,16 @@ test("renderPlayer places Fullscreen below video and renders Exact timeline clip
     const stageControls = walk(deck).find((n) => String(n.class || "").includes("stage-controls"));
     assert.ok(walk(stageControls).find((n) => n.id === "player-fullscreen"));
     assert.equal(walk(stageControls).find((n) => n.id === "stage-quality"), undefined);
+    // Default subtitle controls select Cinematic + 50% Avatar + 30% Box and apply matching stage CSS vars.
+    const videoStage = walk(deck).find((n) => n.id === "video-stage");
+    assert.equal(videoStage.style["--gd-avatar-scale"], "0.5");
+    assert.equal(videoStage.style["--gd-box-alpha"], "0.3");
+    assert.equal(walk(stageControls).find((n) => n.id === "subtitle-style").value, "cinema");
+    assert.equal(walk(stageControls).find((n) => n.id === "dialogue-tune-controls").hidden, false);
+    assert.equal(walk(stageControls).find((n) => n.id === "dialogue-avatar-size").value, "50");
+    assert.equal(walk(stageControls).find((n) => n.id === "dialogue-avatar-size-value").children.join(""), "50%");
+    assert.equal(walk(stageControls).find((n) => n.id === "dialogue-box-opacity").value, "30");
+    assert.equal(walk(stageControls).find((n) => n.id === "dialogue-box-opacity-value").children.join(""), "30%");
     const compact = walk(deck).find((n) => n.class === "compact-scrub-wrap");
     assert.ok(walk(compact).some((n) => n.tag === "strong" && n.children.join("") === "Exact timeline"));
     const compactLanes = walk(compact).find((n) => n.id === "compact-lanes");

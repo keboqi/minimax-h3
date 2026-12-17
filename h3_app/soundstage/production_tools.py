@@ -22,7 +22,7 @@ import wave
 from h3_app.errors import H3Error
 from h3_app.soundstage import voice_looks
 from h3_app.soundstage.dependencies import compute_invalidation_plan
-from h3_app.soundstage.layout_contract import audit_shot_layout, safe_band_spec
+from h3_app.soundstage.layout_contract import DEFAULT_DIALOGUE_STYLE, audit_shot_layout, safe_band_spec
 from h3_app.soundstage.projects import layer_revisions
 
 FROZEN_CUTS_KEY = "_frozen_cuts"
@@ -161,7 +161,7 @@ def run_preflight_qc(
     depth_missing: int = 0,
     normal_missing: int = 0,
     sam_missing: int = 0,
-    dialogue_style: str = "classic",
+    dialogue_style: str = DEFAULT_DIALOGUE_STYLE,
     portrait: bool = False,
     audio_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -461,7 +461,7 @@ def normalize_attribution(raw: Any) -> dict[str, str] | None:
     return cleaned or None
 
 
-def render_attribution_card_html(attribution: dict[str, Any] | None, *, dialogue_style: str = "classic") -> str:
+def render_attribution_card_html(attribution: dict[str, Any] | None, *, dialogue_style: str = DEFAULT_DIALOGUE_STYLE) -> str:
     """Render a clean archival source credit badge positioned inside the active safe band."""
     norm = normalize_attribution(attribution) if isinstance(attribution, dict) else None
     if not norm:
