@@ -494,7 +494,7 @@ def burned_subtitles(audio, size, orientation="landscape", resolution="720p") ->
 
 
 def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None = None, progress=None,
-                  soundtrack=None, music=None, resolution: str = "720p", orientation: str = "landscape",
+                  status=None, soundtrack=None, music=None, resolution: str = "720p", orientation: str = "landscape",
                   duration: float = 0.0, stopped=None):
     """Render the video from the mix's stills / HyperFrames, beside the mix, and record it so it shows in Media.
 
@@ -573,7 +573,7 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
                 workspace, scene.shots, scene.sounds, scene_images, size,
                 total_frames, progress, stopped=stopped,
                 stills_folder=folder, output_dir=Path(root),
-                dialogue=scene.dialogue,
+                dialogue=scene.dialogue, status=status,
             )
 
         def frame_batches(workspace):
@@ -582,7 +582,7 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
                 total_frames, progress, stopped=stopped,
                 stills_folder=folder, output_dir=Path(root),
                 dialogue=scene.dialogue,
-                stream_bytes=True,
+                stream_bytes=True, status=status,
             )
 
         options["encoded_video"] = encoded_stage_video

@@ -903,15 +903,22 @@ class IllustratedMixTests(unittest.TestCase):
             "/root/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
         )
         installed_state = {"ready": False}
+        default_calls = []
 
         class _FakeChromium:
             def launch(self, **kwargs):
+                if not kwargs.get("channel") and not kwargs.get("executable_path"):
+                    default_calls.append(kwargs)
                 if installed_state["ready"] and not kwargs.get("channel"):
                     return "installed-browser"
                 raise PlaywrightError(missing_msg)
 
-        def fake_install(*, deps_only=False, is_cancelled=None):
+        statuses = []
+
+        def fake_install(*, deps_only=False, is_cancelled=None, status=None):
             self.assertFalse(deps_only)
+            if status is not None:
+                status("Installing headless Chromium…")
             installed_state["ready"] = True
             return True, ""
 
@@ -920,13 +927,32 @@ class IllustratedMixTests(unittest.TestCase):
             patch.dict(effects_export._LAUNCH_CACHE, {}, clear=True),
             patch.dict(effects_export._AUTO_INSTALL_ATTEMPTED, {"browser": False, "deps": False}, clear=True),
             patch.dict(effects_export._AUTO_INSTALL_SUCCEEDED, {"browser": False, "deps": False}, clear=True),
+            patch.dict(effects_export._AUTO_INSTALL_ERROR, {"browser": "", "deps": ""}, clear=True),
             patch.object(effects_export, "_playwright_cached_executables", return_value=[]),
             patch.object(effects_export, "_system_browser_executables", return_value=[]),
             patch.object(effects_export, "_install_playwright_chromium", side_effect=fake_install) as install_mock,
         ):
-            browser = effects_export._launch(_FakeChromium())
+            browser = effects_export._launch(_FakeChromium(), status=statuses.append)
         self.assertEqual(browser, "installed-browser")
         install_mock.assert_called_once()
+        self.assertEqual(statuses, ["Installing headless Chromium…"])
+        # Only one pre-install default attempt (not 3 duplicate args) plus one post-install success.
+        self.assertEqual(len(default_calls), 2)
+
+        # Failed auto-install surfaces the installer error detail to the user.
+        installed_state["ready"] = False
+        with (
+            patch.dict(effects_export.os.environ, {"H3_AUTO_INSTALL_PLAYWRIGHT": "1", "H3_BROWSER_EXECUTABLE": ""}, clear=False),
+            patch.dict(effects_export._LAUNCH_CACHE, {}, clear=True),
+            patch.dict(effects_export._AUTO_INSTALL_ATTEMPTED, {"browser": False, "deps": False}, clear=True),
+            patch.dict(effects_export._AUTO_INSTALL_SUCCEEDED, {"browser": False, "deps": False}, clear=True),
+            patch.dict(effects_export._AUTO_INSTALL_ERROR, {"browser": "", "deps": ""}, clear=True),
+            patch.object(effects_export, "_playwright_cached_executables", return_value=[]),
+            patch.object(effects_export, "_system_browser_executables", return_value=[]),
+            patch.object(effects_export, "_install_playwright_chromium", return_value=(False, "DNS lookup failed")),
+            self.assertRaisesRegex(H3Error, r"Auto-install failed: DNS lookup failed"),
+        ):
+            effects_export._launch(_FakeChromium())
 
         # Disabled auto-install surfaces the clear install instruction without invoking Playwright installer.
         installed_state["ready"] = False
@@ -935,6 +961,7 @@ class IllustratedMixTests(unittest.TestCase):
             patch.dict(effects_export._LAUNCH_CACHE, {}, clear=True),
             patch.dict(effects_export._AUTO_INSTALL_ATTEMPTED, {"browser": False, "deps": False}, clear=True),
             patch.dict(effects_export._AUTO_INSTALL_SUCCEEDED, {"browser": False, "deps": False}, clear=True),
+            patch.dict(effects_export._AUTO_INSTALL_ERROR, {"browser": "", "deps": ""}, clear=True),
             patch.object(effects_export, "_playwright_cached_executables", return_value=[]),
             patch.object(effects_export, "_system_browser_executables", return_value=[]),
             patch.object(effects_export, "_install_playwright_chromium") as install_disabled,

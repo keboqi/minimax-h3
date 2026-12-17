@@ -1438,6 +1438,10 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         def progress(frame, total):
             run.status = f"Rendering visual effects for Media… {frame * 100 // total}%"
 
+        def on_status(message: str):
+            if message:
+                run.status = message
+
         def build_scene(current_plan, *, include_fx: bool = True, dialogue_cfg: dict | None = None):
             items = effects_pass.inventory(
                 result, root, current_plan["rows"], current_plan["subjects"], data,
@@ -1469,45 +1473,66 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             )
 
         def work(run):
-            options = {}
-            soundtrack = applied_music(data)
-            if music_mix_id(soundtrack):
-                with project_lock(name):
-                    options["soundtrack"] = mixed_audio(result, soundtrack, music_clips)
-                options["music"] = soundtrack
-            effective_scene = scene
-            if (effective_scene is not None
-                    and isinstance(effective_scene.dialogue, dict)
-                    and "avatar_tracks" not in effective_scene.dialogue):
-                speakers = effective_scene.dialogue.get("speakers") or []
-                if any((s.get("avatar") or {}).get("avatar_id") and (s.get("avatar") or {}).get("enabled") for s in speakers):
-                    try:
-                        from h3_app.soundstage.results import lossless_master_for
-                        from h3_app.virtual_hosts import store as virtual_host_store
-
-                        dry_audio = lossless_master_for(result) or Path(result)
-                        tracks = virtual_host_store.build_soundstage_avatar_tracks(
-                            dry_audio,
-                            effective_scene.dialogue.get("lines") or [],
-                            chunks=(mix_settings or {}).get("chunks"),
-                            takes_dir=save_takes_dir,
-                        )
-                        effective_scene = EffectScene(
-                            effective_scene.stills_revision,
-                            effective_scene.shots,
-                            effective_scene.sounds,
-                            dialogue={**effective_scene.dialogue, "avatar_tracks": tracks},
-                        )
-                    except Exception:
-                        pass
-            video = visuals.render_stills(
-                result, root, subtitles=subtitles, scene=effective_scene, progress=progress,
-                resolution=settings["export_resolution"], orientation=settings["orientation"],
-                duration=float((mix_settings or {}).get("duration") or 0),
-                stopped=lambda: run.stop_requested, **options,
+            started = time.monotonic()
+            mode_label = "stage" if scene is not None else "stills"
+            print(
+                f"[soundstage] Save to Media started for {name!r} "
+                f"({settings['export_resolution']} {settings['orientation']}, {mode_label})",
+                flush=True,
             )
-            run.status = f"Saved {video.name} to Media."
-            run.revision += 1
+            try:
+                options = {}
+                soundtrack = applied_music(data)
+                if music_mix_id(soundtrack):
+                    with project_lock(name):
+                        options["soundtrack"] = mixed_audio(result, soundtrack, music_clips)
+                    options["music"] = soundtrack
+                effective_scene = scene
+                if (effective_scene is not None
+                        and isinstance(effective_scene.dialogue, dict)
+                        and "avatar_tracks" not in effective_scene.dialogue):
+                    speakers = effective_scene.dialogue.get("speakers") or []
+                    if any((s.get("avatar") or {}).get("avatar_id") and (s.get("avatar") or {}).get("enabled") for s in speakers):
+                        try:
+                            from h3_app.soundstage.results import lossless_master_for
+                            from h3_app.virtual_hosts import store as virtual_host_store
+
+                            dry_audio = lossless_master_for(result) or Path(result)
+                            tracks = virtual_host_store.build_soundstage_avatar_tracks(
+                                dry_audio,
+                                effective_scene.dialogue.get("lines") or [],
+                                chunks=(mix_settings or {}).get("chunks"),
+                                takes_dir=save_takes_dir,
+                            )
+                            effective_scene = EffectScene(
+                                effective_scene.stills_revision,
+                                effective_scene.shots,
+                                effective_scene.sounds,
+                                dialogue={**effective_scene.dialogue, "avatar_tracks": tracks},
+                            )
+                        except Exception:
+                            pass
+                video = visuals.render_stills(
+                    result, root, subtitles=subtitles, scene=effective_scene, progress=progress,
+                    status=on_status,
+                    resolution=settings["export_resolution"], orientation=settings["orientation"],
+                    duration=float((mix_settings or {}).get("duration") or 0),
+                    stopped=lambda: run.stop_requested, **options,
+                )
+                print(
+                    f"[soundstage] Save to Media finished for {name!r}: {video.name} "
+                    f"({time.monotonic() - started:.1f}s)",
+                    flush=True,
+                )
+                run.status = f"Saved {video.name} to Media."
+                run.revision += 1
+            except Exception as exc:
+                print(
+                    f"[soundstage] Save to Media stopped for {name!r} after "
+                    f"{time.monotonic() - started:.1f}s: {exc}",
+                    flush=True,
+                )
+                raise
 
         with runs.lock:
             check_available(owner, name)

@@ -1,6 +1,7 @@
 """Capture or directly encode the shared Soundstage stage on the export's frame clock."""
 
 from bisect import bisect_right
+from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
@@ -12,7 +13,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from threading import Lock, Thread
 import time
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -57,6 +57,7 @@ _WEBCODECS_UNAVAILABLE = False
 _INSTALL_LOCK = Lock()
 _AUTO_INSTALL_ATTEMPTED: dict[str, bool] = {"browser": False, "deps": False}
 _AUTO_INSTALL_SUCCEEDED: dict[str, bool] = {"browser": False, "deps": False}
+_AUTO_INSTALL_ERROR: dict[str, str] = {"browser": "", "deps": ""}
 _INSTALL_TIMEOUT_S = 300.0
 
 
@@ -271,6 +272,16 @@ def _dedupe_attempts(attempts: list[dict]) -> list[dict]:
     return deduped
 
 
+def _channel_available(channel: str) -> bool:
+    if not sys.platform.startswith("linux"):
+        return True
+    if channel == "chrome":
+        return _is_executable_file(Path("/opt/google/chrome/chrome"))
+    if channel == "msedge":
+        return _is_executable_file(Path("/opt/microsoft/msedge/msedge"))
+    return True
+
+
 def _build_launch_attempts(*, prefer_codecs: bool) -> list[dict]:
     attempts: list[dict] = []
     env_exe = os.environ.get("H3_BROWSER_EXECUTABLE", "").strip()
@@ -283,13 +294,12 @@ def _build_launch_attempts(*, prefer_codecs: bool) -> list[dict]:
 
     cached_exes = _playwright_cached_executables()
     system_exes = _system_browser_executables()
+    channels = [ch for ch in ("chrome", "msedge") if _channel_available(ch)]
 
     if prefer_codecs:
         # System Chrome/Edge ships with proprietary H.264 WebCodecs + native GPU WebGPU.
-        attempts.extend((
-            {"channel": "chrome", "args": _WEBGPU_HW_ARGS},
-            {"channel": "msedge", "args": _WEBGPU_HW_ARGS},
-        ))
+        for ch in channels:
+            attempts.append({"channel": ch, "args": _WEBGPU_HW_ARGS})
         for exe in system_exes:
             attempts.append({"executable_path": exe, "args": _WEBGPU_HW_ARGS})
         attempts.extend((
@@ -303,12 +313,11 @@ def _build_launch_attempts(*, prefer_codecs: bool) -> list[dict]:
                 {"executable_path": exe, "args": _WEBGPU_ARGS},
                 {"executable_path": exe},
             ))
-        attempts.extend((
-            {"channel": "chrome", "args": _WEBGPU_ARGS},
-            {"channel": "chrome"},
-            {"channel": "msedge", "args": _WEBGPU_ARGS},
-            {"channel": "msedge"},
-        ))
+        for ch in channels:
+            attempts.extend((
+                {"channel": ch, "args": _WEBGPU_ARGS},
+                {"channel": ch},
+            ))
         for exe in system_exes:
             attempts.extend((
                 {"executable_path": exe, "args": _WEBGPU_ARGS},
@@ -326,14 +335,12 @@ def _build_launch_attempts(*, prefer_codecs: bool) -> list[dict]:
                 {"executable_path": exe, "args": _WEBGPU_ARGS},
                 {"executable_path": exe},
             ))
-        attempts.extend((
-            {"channel": "chrome", "args": _WEBGPU_HW_ARGS},
-            {"channel": "chrome", "args": _WEBGPU_ARGS},
-            {"channel": "chrome"},
-            {"channel": "msedge", "args": _WEBGPU_HW_ARGS},
-            {"channel": "msedge", "args": _WEBGPU_ARGS},
-            {"channel": "msedge"},
-        ))
+        for ch in channels:
+            attempts.extend((
+                {"channel": ch, "args": _WEBGPU_HW_ARGS},
+                {"channel": ch, "args": _WEBGPU_ARGS},
+                {"channel": ch},
+            ))
         for exe in system_exes:
             attempts.extend((
                 {"executable_path": exe, "args": _WEBGPU_HW_ARGS},
@@ -367,17 +374,38 @@ def _is_linux_root_with_apt() -> bool:
 
 
 def _run_install_command(cmd: list[str], *, is_cancelled=None, timeout: float = _INSTALL_TIMEOUT_S) -> tuple[bool, str]:
-    with tempfile.TemporaryFile(mode="w+b") as log_fh:
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=log_fh,
-                stderr=subprocess.STDOUT,
-            )
-        except OSError as exc:
-            return False, str(exc)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+    except OSError as exc:
+        return False, str(exc)
 
+    tail_lines: deque[str] = deque(maxlen=20)
+
+    def _drain_output():
+        stream = getattr(proc, "stdout", None)
+        if stream is None:
+            return
+        try:
+            while True:
+                raw = stream.readline()
+                if not isinstance(raw, (bytes, bytearray)) or not raw:
+                    break
+                text = raw.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    tail_lines.append(text)
+                    print(f"[soundstage] {text}", flush=True)
+        except OSError:
+            pass
+
+    reader = Thread(target=_drain_output, name="soundstage-playwright-install", daemon=True)
+    reader.start()
+
+    try:
         deadline = time.monotonic() + timeout
         while proc.poll() is None:
             if is_cancelled is not None and is_cancelled():
@@ -397,25 +425,27 @@ def _run_install_command(cmd: list[str], *, is_cancelled=None, timeout: float = 
                     proc.wait(timeout=3)
                 return False, f"Timed out after {int(timeout)}s running {' '.join(cmd)}"
             time.sleep(0.25)
+    finally:
+        reader.join(timeout=2)
+        stream = getattr(proc, "stdout", None)
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
-        if proc.returncode == 0:
-            return True, ""
+    if proc.returncode == 0:
+        return True, ""
 
-        log_fh.seek(0)
-        tail_lines = [
-            line.strip()
-            for line in log_fh.read().decode("utf-8", errors="replace").splitlines()
-            if line.strip()
-        ]
-        detail = tail_lines[-1] if tail_lines else f"exit code {proc.returncode}"
-        return False, detail
+    detail = tail_lines[-1] if tail_lines else f"exit code {proc.returncode}"
+    return False, detail
 
 
 def _auto_install_enabled() -> bool:
     return os.environ.get("H3_AUTO_INSTALL_PLAYWRIGHT", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
-def _install_playwright_chromium(*, deps_only: bool = False, is_cancelled=None) -> tuple[bool, str]:
+def _install_playwright_chromium(*, deps_only: bool = False, is_cancelled=None, status=None) -> tuple[bool, str]:
     if not _auto_install_enabled():
         return False, ""
 
@@ -432,12 +462,21 @@ def _install_playwright_chromium(*, deps_only: bool = False, is_cancelled=None) 
     else:
         commands = [[sys.executable, "-m", "playwright", "install", "--only-shell", "chromium"]]
 
+    if status is not None:
+        status(
+            "Installing Chromium system libraries on the server…"
+            if deps_only
+            else "Installing headless Chromium on the server (first-time setup)…"
+        )
+
     last_detail = ""
     for cmd in commands:
         print(f"[soundstage] Installing headless Chromium for visual effects export: {' '.join(cmd)}", flush=True)
         ok, detail = _run_install_command(cmd, is_cancelled=is_cancelled)
         if ok:
             print("[soundstage] Headless Chromium ready for visual effects export", flush=True)
+            if status is not None:
+                status("Rendering the video for Media…")
             return True, ""
         last_detail = detail
         print(f"[soundstage] Chromium install attempt failed ({detail})", flush=True)
@@ -450,20 +489,27 @@ def _try_launch_attempts(chromium, attempts: list[dict]):
     primary_error = None
     saw_missing_browser = False
     saw_missing_deps = False
+    missing_default_browser = False
     for options in attempts:
+        is_default = not options.get("channel") and not options.get("executable_path")
+        if is_default and missing_default_browser:
+            continue
         try:
             return chromium.launch(**options), options, None, False, False
         except Error as exc:
-            if _is_missing_browser_error(exc):
+            is_missing = _is_missing_browser_error(exc)
+            if is_missing:
                 saw_missing_browser = True
+                if is_default:
+                    missing_default_browser = True
             if _is_missing_deps_error(exc):
                 saw_missing_deps = True
-            if not options or primary_error is None:
+            if not options or (is_default and is_missing) or primary_error is None:
                 primary_error = exc
     return None, None, primary_error, saw_missing_browser, saw_missing_deps
 
 
-def _launch(chromium, *, prefer_codecs: bool = False, is_cancelled=None):
+def _launch(chromium, *, prefer_codecs: bool = False, is_cancelled=None, status=None):
     from playwright.sync_api import Error
 
     cached = _LAUNCH_CACHE.get(prefer_codecs)
@@ -480,13 +526,18 @@ def _launch(chromium, *, prefer_codecs: bool = False, is_cancelled=None):
         _LAUNCH_CACHE[prefer_codecs] = chosen
         return browser
 
+    install_detail = ""
     if (saw_missing_browser or saw_missing_deps) and _auto_install_enabled():
         kind = "browser" if saw_missing_browser else "deps"
         with _INSTALL_LOCK:
             if not _AUTO_INSTALL_ATTEMPTED[kind]:
-                installed, _ = _install_playwright_chromium(deps_only=(kind == "deps"), is_cancelled=is_cancelled)
+                installed, err_detail = _install_playwright_chromium(
+                    deps_only=(kind == "deps"), is_cancelled=is_cancelled, status=status
+                )
                 _AUTO_INSTALL_ATTEMPTED[kind] = True
                 _AUTO_INSTALL_SUCCEEDED[kind] = installed
+                _AUTO_INSTALL_ERROR[kind] = err_detail
+            install_detail = _AUTO_INSTALL_ERROR[kind]
             if _AUTO_INSTALL_SUCCEEDED[kind]:
                 post_attempts = _dedupe_attempts([
                     {"args": _WEBGPU_HW_ARGS},
@@ -511,6 +562,8 @@ def _launch(chromium, *, prefer_codecs: bool = False, is_cancelled=None):
                     saw_missing_deps = saw_missing_deps or post_missing_deps
 
     detail = str(primary_error).splitlines()[0] if primary_error is not None else "No compatible browser found."
+    if install_detail:
+        detail = f"{detail} (Auto-install failed: {install_detail})"
     if saw_missing_deps and sys.platform.startswith("linux"):
         raise H3Error(
             "Install Chromium and its system libraries on the server for visual effects export with "
@@ -875,7 +928,7 @@ class _ExportHTTPServer:
 
 def render_stage_video(folder, shots, sounds, images, size, total_frames, progress=None, *, stopped=None,
                        stills_folder: Path | None = None, output_dir: Path | None = None,
-                       dialogue: dict | None = None) -> Path | None:
+                       dialogue: dict | None = None, status=None) -> Path | None:
     """Directly render the Soundstage stage to a video-only H.264 MP4 via WebGPU + WebCodecs.
 
     Returns the written ``stage.mp4`` path when supported, or ``None`` if WebGPU or H.264
@@ -915,7 +968,7 @@ def render_stage_video(folder, shots, sounds, images, size, total_frames, progre
     try:
         with _ExportHTTPServer(assets, mp4_path=mp4_path, on_progress=on_progress, is_cancelled=is_cancelled_flag) as srv:
             with sync_playwright() as playwright:
-                browser = _launch(playwright.chromium, prefer_codecs=True, is_cancelled=is_cancelled_flag)
+                browser = _launch(playwright.chromium, prefer_codecs=True, is_cancelled=is_cancelled_flag, status=status)
                 try:
                     page = browser.new_page(viewport={"width": width, "height": height}, reduced_motion="no-preference")
                     external_re = re.compile(rf"^(?!{re.escape(srv.origin)}/)")
@@ -960,7 +1013,8 @@ def render_stage_video(folder, shots, sounds, images, size, total_frames, progre
 
 def capture_frames(folder, shots, sounds, images, size, total_frames, progress=None, *, stopped=None,
                    stills_folder: Path | None = None, output_dir: Path | None = None,
-                   dialogue: dict | None = None, stream_bytes: bool = False, frame_format: str = "mjpeg"):
+                   dialogue: dict | None = None, stream_bytes: bool = False, frame_format: str = "mjpeg",
+                   status=None):
     """Yield bounded frame streams (file path or raw bytes when ``stream_bytes=True``) at 24 fps,
     including held shots, dissolves, HyperFrames, optional videos, and Virtual Host dialogue overlays."""
     try:
@@ -1017,7 +1071,7 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
     try:
         with _ExportHTTPServer(assets, on_frame=on_uploaded_frame, is_cancelled=is_cancelled_flag) as srv:
             with sync_playwright() as playwright:
-                browser = _launch(playwright.chromium, is_cancelled=is_cancelled_flag)
+                browser = _launch(playwright.chromium, is_cancelled=is_cancelled_flag, status=status)
                 try:
                     page = browser.new_page(viewport={"width": width, "height": height}, reduced_motion="no-preference")
                     external_re = re.compile(rf"^(?!{re.escape(srv.origin)}/)")

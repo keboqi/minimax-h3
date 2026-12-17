@@ -289,10 +289,22 @@ export function startWorkspace() {
   }
   const editShot = (body) => editPlan("/project/video/shot", body);
   const editSubject = (body) => editPlan("/project/video/subject", body);
+  let savePending = false;
   async function saveVideoToMedia(includeEffects) {
-    await videoCall("/project/video/save", {include_effects: includeEffects});
-    renderPlayer();
-    sync();  // A new player shows nothing until it is painted at the playhead.
+    if (savePending || videoRunning("save")) return;
+    savePending = true;
+    const btn = $("video-file");
+    if (btn && btn.tagName === "BUTTON") {
+      btn.disabled = true;
+      btn.textContent = "Saving to Media…";
+    }
+    try {
+      await videoCall("/project/video/save", {include_effects: includeEffects});
+      renderPlayer();
+      sync();  // A new player shows nothing until it is painted at the playhead.
+    } finally {
+      savePending = false;
+    }
   }
   const interruptVideo = () => videoCall("/project/video/interrupt");
 

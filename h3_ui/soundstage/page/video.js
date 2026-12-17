@@ -103,9 +103,18 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
                      title: "This video is in Media too."}, "Download video");
     }
     const resLabel = video.export_resolution || "720p";
+    const statusText = saving ? String(state.videoRun?.status || "") : "";
+    const pctMatch = statusText.match(/(\d+)%/);
+    const saveLabel = !saving
+      ? "Save to Media"
+      : /installing.*chromium/i.test(statusText)
+        ? "Installing Chromium…"
+        : pctMatch
+          ? `Saving… ${pctMatch[1]}%`
+          : "Saving to Media…";
     return h("button", {type: "button", class: "btn btn-small", id: "video-file", disabled: saving || videoRunning("draw") || videoRunning("depth") || videoRunning("normal") || videoRunning("background"),
-                        title: `Render a ${resLabel} video with the mix from these images, with the selected visual effects and subtitles, and add it to Media`,
-                        onclick: () => saveVideoToMedia(includeEffects)}, saving ? "Saving to Media…" : "Save to Media");
+                        title: statusText || `Render a ${resLabel} video with the mix from these images, with the selected visual effects and subtitles, and add it to Media`,
+                        onclick: () => saveVideoToMedia(includeEffects)}, saveLabel);
   }
 
   const rowsOf = () => state.project.video?.plan?.rows || EMPTY;
@@ -1526,6 +1535,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     renderPointer();
     renderIllustrate({patch});
     if (!patch) {
+      if (state.project.video && $("video-file")) $("video-file").replaceWith(videoFileButton());
       effectPass.render();
       motionStudio.syncFromState();
     }
