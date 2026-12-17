@@ -575,7 +575,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     const inspect = editableSets && depthUrl ? layerDiagnostic : 0;
     const legend = [
       "",
-      "Smooth dilated warp depth driving continuous 2.5D parallax (bright = near plateau, cyan rim = outer cushion).",
+      "Crisp micro-AA 3D depth heightfield driving rigid whole-space camera perspective & POM parallax.",
       "Optical focus map from raw MoGe-3 depth (green = razor-sharp focal plane, cyan = near bokeh, amber = far bokeh).",
       "MoGe-3 view-space 3D surface normals & curvature AO guiding 2.5D shading, DoF surface continuity, and 3D lights.",
     ];
