@@ -372,4 +372,21 @@ test("refined subtitle styles render distinct VN tab, RPG non-duplicate header, 
   assert.ok(!cinCtx.texts.some((t) => t.text === "▾"));
   assert.equal(cinCtx.gradients.length, 2);
   assert.equal(cinCtx.gradients[0].stops.at(-1)[1], "rgba(0, 0, 0, 0.000)");
+
+  // 4. Classic via unified single-authority renderer: warm gold speaker prefix, narrator italics, 0% outline mode, live setConfig.
+  const classicDraw = createDialogueExportRenderer({
+    video: {subtitle_style: "classic", subtitle_size: 100, dialogue_opacity: 0},
+    tracks: null, puppets: new Map(), width: 1280, height: 720, fps: 24,
+  });
+  assert.ok(classicDraw.bandFor({cast: []})?.y > 400);
+  const strokes = [];
+  const classicCtx = {
+    ...makeCtx(),
+    strokeText(text) { strokes.push(text); },
+  };
+  classicDraw(classicCtx, 0.5, {cast: [], activeLines: [{index: 0, line: miaLine}], primaryLine: {index: 0, line: miaLine}});
+  assert.ok(classicCtx.texts.some((t) => t.text === "Mia: " && t.fill === "#fde68a"));
+  assert.ok(strokes.includes("Hello"));
+  assert.equal(classicDraw.setConfig({subtitleStyle: "vn", dialogueOpacity: 50}), true);
+  assert.equal(classicDraw.setConfig({subtitleStyle: "vn", dialogueOpacity: 50}), false);
 });

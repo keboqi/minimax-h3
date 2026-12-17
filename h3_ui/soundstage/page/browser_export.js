@@ -4,13 +4,11 @@ import {Muxer, StreamTarget, FileSystemWritableFileStreamTarget} from "./mp4-mux
 import {activeSpeech, stageLayers, stageTimeline, stageFrame, showStageStills, paintStage} from "./stage.js";
 import {shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
 import {
-  DEFAULT_DIALOGUE_OPACITY,
   dialogueRoster,
   computeStageCast,
-  isNarratorSpeaker,
   normalizeDialogueStyle,
 } from "./dialogue_stage.js";
-import {createDialogueExportRenderer} from "./dialogue_export.js";
+import {createDialogueExportRenderer, nextSubtitleWordChange} from "./dialogue_export.js";
 import {createCaptionPass, createStillPass} from "./export_gpu.js";
 import {requireExportGPU} from "./effects_webgpu.js";
 import {needsStageEffects, clearEffectPreview, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
@@ -20,99 +18,6 @@ const SAMPLE_RATE = 48000;
 export function frameSize(video) {
   const {width, height} = exportConfig(video);
   return [width, height];
-}
-
-// Let app.css and the browser lay out the caption, including CJK line breaks.
-// Cache the glyph runs for the whole line. Only the word colors change per frame.
-function layoutCaption(host, caption, line, boxAlpha = 0.66) {
-  const narrator = isNarratorSpeaker(line.speaker);
-  caption.classList.toggle("is-narrator", narrator);
-  const words = line.words ? [{text: line.words.lead}, ...line.words.items] : [{text: line.text}];
-  const children = [];
-  let hasSpeakerPrefix = false;
-  if (!narrator && line.speaker) {
-    const speaker = document.createElement("strong");
-    speaker.className = "caption-speaker";
-    speaker.textContent = line.speaker + ": ";
-    children.push(speaker);
-    hasSpeakerPrefix = true;
-  }
-  for (const word of words) {
-    const span = document.createElement("span");
-    span.className = "word";
-    span.textContent = word.text;
-    children.push(span);
-  }
-  caption.replaceChildren(...children);
-  const base = host.getBoundingClientRect(), box = caption.getBoundingClientRect();
-  const runs = [], range = document.createRange();
-  const segments = new Intl.Segmenter(undefined, {granularity: "grapheme"});
-  for (const [i, el] of Array.from(caption.children).entries()) {
-    const node = el.firstChild;
-    if (!node) continue;
-    const isSpeaker = hasSpeakerPrefix && i === 0;
-    const font = getComputedStyle(el);
-    const fontStyle = font.fontStyle && font.fontStyle !== "normal" ? `${font.fontStyle} ` : "";
-    let run;
-    for (const {segment, index} of segments.segment(node.data)) {
-      range.setStart(node, index);
-      range.setEnd(node, index + segment.length);
-      const rect = range.getBoundingClientRect();
-      if (!rect.width) continue;
-      if (!run || rect.y !== run.top) {
-        run = {text: "", word: isSpeaker ? null : words[hasSpeakerPrefix ? i - 1 : i], isSpeaker,
-          top: rect.y, height: rect.height,
-          x: rect.x - base.x, y: rect.y - base.y, width: 0,
-          font: `${fontStyle}${font.fontWeight} ${font.fontSize} ${font.fontFamily}`};
-        runs.push(run);
-      }
-      run.text += /\s/.test(segment) ? " " : segment;
-      run.x = Math.min(run.x, rect.x - base.x);
-      run.width = Math.max(run.width, rect.right - base.x - run.x);
-    }
-  }
-  const alpha = Math.max(0, Math.min(1, Number.isFinite(boxAlpha) ? boxAlpha : 0.66));
-  const draw = (ctx, time) => {
-    ctx.save();
-    if (alpha > 0.001) {
-      ctx.beginPath();
-      ctx.roundRect(box.x - base.x, box.y - base.y, box.width, box.height, 10);
-      ctx.fillStyle = `rgba(8, 12, 18, ${alpha.toFixed(3)})`;
-      ctx.fill();
-      ctx.strokeStyle = `rgba(255, 255, 255, ${(alpha * 0.16).toFixed(3)})`;
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.clip();
-    }
-    ctx.textBaseline = "middle";
-    for (const {word, isSpeaker, font, x, y, width, height, text} of runs) {
-      const spoken = word?.start <= time;
-      if (spoken && time < word.end + 0.08) {
-        ctx.shadowColor = "transparent";
-        ctx.shadowBlur = 0;
-        ctx.fillStyle = "rgba(142,230,207,.24)";
-        ctx.beginPath();
-        ctx.roundRect(x - 1, y, width + 2, height, 4);
-        ctx.fill();
-      }
-      ctx.font = font;
-      ctx.shadowColor = alpha < 0.2 ? "rgba(0,0,0,0.96)" : "rgba(0,0,0,0.88)";
-      ctx.shadowBlur = alpha < 0.2 ? 6 : 4;
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 1;
-      if (alpha < 0.2) {
-        ctx.lineWidth = Math.max(2, height * 0.1);
-        ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
-        ctx.lineJoin = "round";
-        ctx.strokeText(text, x, y + height / 2);
-      }
-      ctx.fillStyle = isSpeaker ? "#fde68a" : spoken ? "#8ee6cf" : (narrator ? "#f1f5f9" : "#ffffff");
-      ctx.fillText(text, x, y + height / 2);
-    }
-    ctx.restore();
-  };
-  draw.band = {y: Math.max(0, Math.floor(box.y - base.y - 8)), h: Math.ceil(box.height + 16)};
-  return draw;
 }
 
 // Image decoding and GPU pipeline compilation may outlive a cancelled job.
@@ -401,41 +306,45 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
   const host = document.createElement("div");
   host.className = "video-stage";
   host.setAttribute("aria-hidden", "true");
-  const classicBoxAlpha = Math.max(0, Math.min(1, (video.dialogue_opacity ?? DEFAULT_DIALOGUE_OPACITY) / 100));
-  host.style.cssText = `position:fixed;left:-10000px;top:0;width:${width}px;height:${height}px;max-height:none;contain:strict;--caption-scale:${video.subtitle_size / 100};--gd-box-alpha:${classicBoxAlpha}`;
-  const caption = document.createElement("p");
-  caption.className = "video-caption";
-  host.append(...Object.values(layers), caption);
+  host.style.cssText = `position:fixed;left:-10000px;top:0;width:${width}px;height:${height}px;max-height:none;contain:strict`;
+  host.append(...Object.values(layers));
   let captions, dynamicPass, dynamicComp, stills, cachedFrame;
   document.body.append(host);
   // Kick off prefetch for the opening shots immediately while GPU/encoders configure.
   prefetch(-1);
   const dialogueStyle = normalizeDialogueStyle(video.subtitle_style);
-  const useGameDialogue = Boolean(video.subtitles && dialogueStyle !== "classic");
-  const drawGameDialogue = useGameDialogue
+  const useUnifiedSubtitles = Boolean(video.subtitles);
+  const drawSubtitles = useUnifiedSubtitles
     ? createDialogueExportRenderer({video, tracks, puppets, width, height, fps})
     : null;
-  let previous, lastScene, lastLine, drawCaption, nextWordChange = Infinity;
+  let previous, lastScene, nextWordChange = Infinity;
   async function render(time, timing) {
     gpu.check();
     const frame = stageFrame(timeline, time);
     const {shot, background, fading, index} = frame;
     const dynamic = shotNeedsDynamicCompositor(shot);
-    const scene = useGameDialogue
-      ? computeStageCast(result.lines, avatarMap, time, dialogueStyle, {portrait: height > width})
-      : null;
-    const animated = scene?.cast.some(entry => puppets.has(entry.avatarId));
-    const line = video.subtitles && !useGameDialogue ? result.lines[activeSpeech(result.lines, time).active] : null;
-    const visible = line && line.end + 0.6 > time ? line : null;
+    let scene = null;
+    if (useUnifiedSubtitles) {
+      if (dialogueStyle === "classic") {
+        const activeIdx = activeSpeech(result.lines, time).active;
+        const line = activeIdx >= 0 ? result.lines[activeIdx] : null;
+        const visible = line && line.end + 0.6 > time ? {index: activeIdx, line} : null;
+        scene = {cast: [], activeLines: visible ? [visible] : [], primaryLine: visible};
+      } else {
+        scene = computeStageCast(result.lines, avatarMap, time, dialogueStyle, {portrait: height > width});
+      }
+    }
+    const animated = Boolean(scene?.cast.some(entry => puppets.has(entry.avatarId)));
     const baseStatic = !animated && !fading && shotIsStatic(shot, enabled, focusOn);
     const cacheable = !dynamic && baseStatic;
     const held = cacheable && previous?.shot === shot && !previous.fading;
     // A lone subtitle without hosts looks identical during its post-speech hold.
     const dialogueKey = scene && !scene.cast.length && scene.activeLines.length <= 1
-      ? scene.primaryLine?.line : scene;
-    const changed = useGameDialogue
+      ? scene.primaryLine?.line ?? null
+      : scene;
+    const changed = useUnifiedSubtitles
       ? animated || dialogueKey !== lastScene || time >= nextWordChange
-      : visible !== lastLine || time >= nextWordChange;
+      : false;
     lastScene = dialogueKey;
     // A WebGPU swap texture expires on presentation. Retain a VideoFrame for
     // holds so yielding to the encoder cannot turn repeated frames black.
@@ -450,8 +359,8 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
       if (previous?.index !== index) prefetch(index);
       await abortable(Promise.all(assets), signal);
     }
-    const showDialogue = scene && (scene.cast.length || scene.primaryLine);
-    if ((showDialogue || visible) && !captions) captions = await createCaptionPass(gpu, width, height);
+    const showDialogue = Boolean(scene && (scene.cast.length || scene.primaryLine));
+    if (showDialogue && !captions) captions = await createCaptionPass(gpu, width, height);
     if (dynamic && !dynamicPass) {
       dynamicPass = await createCaptionPass(gpu, width, height);
       dynamicComp = createDynamicCompositor(width, height);
@@ -473,16 +382,10 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     cachedFrame?.close();
     cachedFrame = null;
     if (changed) {
-      nextWordChange = Infinity;
-      const wordLines = useGameDialogue
-        ? (scene?.activeLines?.length ? scene.activeLines.map(e => e.line) : (scene?.primaryLine ? [scene.primaryLine.line] : []))
-        : (visible ? [visible] : []);
-      for (const wl of wordLines) {
-        for (const word of wl?.words?.items || []) {
-          if (word.start > time) nextWordChange = Math.min(nextWordChange, word.start);
-          if (word.end + 0.08 > time) nextWordChange = Math.min(nextWordChange, word.end + 0.08);
-        }
-      }
+      const wordLines = scene?.activeLines?.length
+        ? scene.activeLines.map(e => e.line)
+        : (scene?.primaryLine ? [scene.primaryLine.line] : []);
+      nextWordChange = nextSubtitleWordChange(wordLines, time);
     }
     previous = frame;
     signal.throwIfAborted();
@@ -501,16 +404,8 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     if (dyn?.canvas) {
       dynamicPass.composite(surface, dyn.canvas, dyn.changed);
     }
-    if (useGameDialogue) {
-      if (showDialogue) {
-        captions.draw(surface, changed ? ctx => drawGameDialogue(ctx, time, scene) : null, drawGameDialogue.bandFor?.(scene) ?? null);
-      }
-    } else {
-      if (visible !== lastLine) {
-        lastLine = visible;
-        drawCaption = visible && layoutCaption(host, caption, visible, classicBoxAlpha);
-      }
-      if (visible) captions.draw(surface, changed ? ctx => drawCaption(ctx, time) : null, drawCaption?.band ?? null);
+    if (showDialogue) {
+      captions.draw(surface, changed ? ctx => drawSubtitles(ctx, time, scene) : null, drawSubtitles.bandFor?.(scene) ?? null);
     }
     const output = new VideoFrame(surface, timing);
     const canRetainDynamic = dynamic && !dyn?.hasVideo && !animated && (shot.mode === "motion" || baseStatic);

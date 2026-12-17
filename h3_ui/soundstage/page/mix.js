@@ -315,6 +315,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     if (out) out.textContent = `${video.avatar_size}%`;
     refreshVideoFile();
     saveVideo({video_avatar_size: video.avatar_size}, {later: true});
+    sync();
   }
 
   function setDialogueOpacity(val) {
@@ -327,6 +328,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     if (out) out.textContent = `${video.dialogue_opacity}%`;
     refreshVideoFile();
     saveVideo({video_dialogue_opacity: video.dialogue_opacity}, {later: true});
+    sync();
   }
 
   // The saved video has its subtitles burned in, so changing them asks for a new one.
@@ -347,6 +349,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     for (const button of document.querySelectorAll("#subtitle-size button")) button.disabled = sizeLimit(button);
     refreshVideoFile();
     saveVideo({video_subtitle_size: video.subtitle_size}, {later: true});
+    sync();
   }
 
   function subtitleControls() {

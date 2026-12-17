@@ -881,6 +881,9 @@ export function startWorkspace() {
       stageEl,
       style: videoCfg.subtitle_style || DEFAULT_DIALOGUE_STYLE,
       subtitles: Boolean(videoCfg.subtitles),
+      subtitleSize: videoCfg.subtitle_size ?? 100,
+      avatarSize: videoCfg.avatar_size,
+      dialogueOpacity: videoCfg.dialogue_opacity,
       time,
       playing: !mix.paused,
       lines: result.lines,
@@ -964,8 +967,11 @@ export function startWorkspace() {
     const caption = $("video-caption");
     if (caption) {
       const line = active >= 0 ? result.lines[active] : null;
-      const show = !dialogueActive && state.project.video?.subtitles && line && line.end + 0.6 > time;
+      const show = Boolean(state.project.video?.subtitles && line && line.end + 0.6 > time);
       caption.hidden = !show;
+      // Subtitles are drawn by the single-authority canvas renderer; keep #video-caption
+      // populated as a visually-hidden accessible text mirror for screen readers & tests.
+      caption.classList.toggle("is-canvas-mirror", dialogueActive);
       if (show && caption.dataset.line !== String(active)) {
         caption.dataset.line = String(active);
         const narrator = isNarratorSpeaker(line.speaker);
@@ -975,7 +981,7 @@ export function startWorkspace() {
           : [h("strong", {class: "caption-speaker"}, `${line.speaker}: `), ...wordNodes(line)];
         caption.replaceChildren(...nodes);
       }
-      if (show) highlightWords(caption, time);
+      if (show && !dialogueActive) highlightWords(caption, time);
     }
     const progress = state.screen === "mix" ? $("take-progress") : null;
     if (progress) {

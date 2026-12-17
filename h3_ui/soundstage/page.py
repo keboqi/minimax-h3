@@ -99,7 +99,7 @@ STATIC_TYPES = {name: "application/javascript" for name in ("app.js", "workspace
                   "effects_shaders.js", "effects_webgpu.js",
                   "effects_picker.js", "effects_pass.js",
                   "library.js", "project.js", "batch.js", "fullscreen.js", "layout.js", "stage.js", "stage_interact.js",
-                  "dialogue_stage.js", "dialogue_export.js", "host_loader.js", "hyperframe_host.js", "motion_studio.js",
+                  "dialogue_stage.js", "dialogue_export.js", "subtitle_renderer.js", "host_loader.js", "hyperframe_host.js", "motion_studio.js",
                   "generation_center.js")}
 STATIC_TYPES["app.css"] = "text/css"
 STATIC_TYPES.update({f"effect-demo-{kind}.webp": "image/webp" for kind in ("camera", "atmosphere", "lighting")})
