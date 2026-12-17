@@ -737,10 +737,24 @@ fn depthPivot(dp: DepthParams) -> f32 {
   return clamp((invPivot - dp.invMin) / max(1e-4, dp.invMax - dp.invMin), 0.25, 0.72);
 }
 
-// Rigid Whole-3D-Space Camera Rig + Sub-Pixel POM + Directional Disocclusion Fill:
+// Fast uniform-branched POM heightfield lookup (avoids eager 1080p RG8 textureLoad inside WGSL select()).
+fn samplePomDepth(
+  depthTex: texture_2d<f32>,
+  aaDepthTex: texture_2d<f32>,
+  uv: vec2f,
+  dDims: vec2i,
+  hasAaFloat: bool
+) -> f32 {
+  if (hasAaFloat) {
+    return textureSampleLevel(aaDepthTex, texSampler, uv, 0.0).r;
+  }
+  return decodeNormInvDepthFast(depthTex, uv, dDims);
+}
+
+// Rigid Whole-3D-Space Camera Rig + Adaptive Sub-Pixel POM + Directional Disocclusion Fill:
 // 1) Moves the entire 3D space rigidly via true 3D pinhole perspective homography (100% straight window frames).
-// 2) Ray-marches the morphologically closed, cliff-sharpened rgba16float heightfield (zero water waves, zero
-//    soft depth-ramp taffy) with 5-step binary refinement + far-side-biased secant root on continuous surfaces.
+// 2) Ray-marches the morphologically closed, cliff-sharpened rgba16float heightfield with adaptive sub-texel
+//    steps (8..28) + 5-step binary refinement + far-side-biased secant root on continuous surfaces.
 // 3) Detects true disocclusion cliff walls (curD - prevD > 0.12 strictly below the foreground top) and returns
 //    a clean background anchor + unit away-vector so sampleHoleColor fills tiny revealed gaps purely from
 //    background-depth taps (zero foreground smear, zero AI background pass).
@@ -777,16 +791,18 @@ fn parallaxContainUv(
   }
 
   let dPivot = depthPivot(dp);
-  let hasAaFloat = textureDimensions(aaDepthTex).x > 4u;
+  let aaDims = textureDimensions(aaDepthTex);
+  let hasAaFloat = aaDims.x > 4u;
+  let aaSize = max(vec2f(16.0), vec2f(aaDims));
   let dDims = vec2i(textureDimensions(depthTex));
 
-  // Front-to-back rigid POM ray-march (28 steps) on hardware-bilinear 16-bit float depth.
-  let nSteps = 28;
+  // Adaptive sub-texel front-to-back rigid POM march (8..28 steps, <=0.625px/step).
+  let shiftPx = length(shiftUv * select(safeSize, aaSize, hasAaFloat));
+  let nSteps = clamp(i32(ceil(shiftPx * 1.6)), 8, 28);
   let invSteps = 1.0 / f32(nSteps);
   var prevT = 1.0;
   let startUv = mirrorClampUv(homUv + shiftUv * (1.0 - dPivot));
-  let startTap = textureSampleLevel(aaDepthTex, texSampler, startUv, 0.0);
-  let startD = select(decodeNormInvDepthFast(depthTex, startUv, dDims), startTap.r, hasAaFloat && startTap.a > 0.5);
+  let startD = samplePomDepth(depthTex, aaDepthTex, startUv, dDims, hasAaFloat);
   var prevUv = startUv;
   var prevD = startD;
   var prevPrevD = startD;
@@ -795,17 +811,15 @@ fn parallaxContainUv(
   var loT = 0.0;
 
   if (!hit) {
-    for (var s: i32 = 1; s <= 28; s++) {
+    for (var s: i32 = 1; s <= nSteps; s++) {
       let curT = 1.0 - f32(s) * invSteps;
       let curUv = mirrorClampUv(homUv + shiftUv * (curT - dPivot));
-      let curTap = textureSampleLevel(aaDepthTex, texSampler, curUv, 0.0);
-      let curD = select(decodeNormInvDepthFast(depthTex, curUv, dDims), curTap.r, hasAaFloat && curTap.a > 0.5);
+      let curD = samplePomDepth(depthTex, aaDepthTex, curUv, dDims, hasAaFloat);
       if (curD >= curT) {
         // Stepping from far background into a vertical foreground cliff wall (strictly below the foreground top)
         // means this pixel was hidden behind the foreground in the still. Preserve thin foreground structures
         // whose top surface sits right at curT (curD - curT <= invSteps * 1.15).
         if (hasAaFloat && (curD - prevD) > 0.12 && (curD - curT) > invSteps * 1.15) {
-          let aaSize = max(vec2f(16.0), vec2f(textureDimensions(aaDepthTex)));
           let awayPx = (prevUv - curUv) * aaSize;
           let awayUnit = awayPx / max(length(awayPx), 1e-4);
           let holeUv = mirrorClampUv(prevUv + awayUnit * (2.0 / aaSize));
@@ -832,16 +846,13 @@ fn parallaxContainUv(
     for (var r: i32 = 0; r < 5; r++) {
       let midT = 0.5 * (aT + bT);
       let midUv = mirrorClampUv(homUv + shiftUv * (midT - dPivot));
-      let midTap = textureSampleLevel(aaDepthTex, texSampler, midUv, 0.0);
-      let midD = select(decodeNormInvDepthFast(depthTex, midUv, dDims), midTap.r, hasAaFloat && midTap.a > 0.5);
+      let midD = samplePomDepth(depthTex, aaDepthTex, midUv, dDims, hasAaFloat);
       if (midD >= midT) { bT = midT; } else { aT = midT; }
     }
     let uvA = mirrorClampUv(homUv + shiftUv * (aT - dPivot));
     let uvB = mirrorClampUv(homUv + shiftUv * (bT - dPivot));
-    let tapA = textureSampleLevel(aaDepthTex, texSampler, uvA, 0.0);
-    let tapB = textureSampleLevel(aaDepthTex, texSampler, uvB, 0.0);
-    let dA = select(decodeNormInvDepthFast(depthTex, uvA, dDims), tapA.r, hasAaFloat && tapA.a > 0.5);
-    let dB = select(decodeNormInvDepthFast(depthTex, uvB, dDims), tapB.r, hasAaFloat && tapB.a > 0.5);
+    let dA = samplePomDepth(depthTex, aaDepthTex, uvA, dDims, hasAaFloat);
+    let dB = samplePomDepth(depthTex, aaDepthTex, uvB, dDims, hasAaFloat);
     let errA = dA - aT;
     let errB = dB - bT;
     let denom = errB - errA;
@@ -1955,11 +1966,10 @@ fn evalPointLight3D(
   // Physically-shaped smooth inverse-square + soft exponential throw across the 3D scene volume.
   let dNorm = dist3D / max(0.4, falloffDist);
   let falloff = (1.0 / (1.0 + dNorm * dNorm * 1.35)) * exp(-dNorm * 0.32);
-  let shadow = select(
-    1.0,
-    sampleSoftShadow(depthTex, pos, normal, toLight, texSize, dp, ign, false, true),
-    falloff > 0.015 && skyEff < 0.94
-  );
+  var shadow = 1.0;
+  if (falloff > 0.015 && skyEff < 0.94) {
+    shadow = sampleSoftShadow(depthTex, pos, normal, toLight, texSize, dp, ign, false, true);
+  }
   // Clamped grazing Fresnel rim (eliminates depth-edge pixel halos while sculpting backlit hair/shoulders).
   let grazing = pow(clamp(1.0 - ndotv, 0.0, 0.88), 3.0);
   let rim = grazing * clamp(rawDot + 0.55, 0.0, 1.0) * falloff * (0.28 + 0.72 * shadow) * (1.0 - skyEff);
@@ -2036,11 +2046,10 @@ fn applyCursorLight(
         let ndotl = max(0.0, rawDot);
         let wrapN = clamp((rawDot + 0.22) / 1.22, 0.0, 1.0);
         let shadowReach = min(max(dp.zP50 * 1.20, 4.5), 11.0);
-        let castShadow = select(
-          1.0,
-          sampleSoftShadow(depthTex, pos, normal, dirVec * shadowReach, texSize, dp, ign, false, false),
-          px.skyScene < 0.94
-        );
+        var castShadow = 1.0;
+        if (px.skyScene < 0.94) {
+          castShadow = sampleSoftShadow(depthTex, pos, normal, dirVec * shadowReach, texSize, dp, ign, false, false);
+        }
         let viewDir = normalize(eyePos - pos);
         let halfVec = normalize(dirVec + viewDir);
         let ndoth = max(0.0, dot(normal, halfVec));
@@ -2071,8 +2080,10 @@ fn applyCursorLight(
 
       // Smart subject-volume 3D light depth: never teleports 30m into distant sky/ocean when hovering between subjects!
       let ptrTexUv = containUv(cameraUv(ptrUv, cam, angleRad, aspect, dp, camOrbit), res, texSize).xy;
-      let sampledPtrZ = decodeDepthFast(depthTex, ptrTexUv, dp).x;
-      let rawPtrZ = select(sampledPtrZ, u.pointerExtra.z, u.pointerExtra.z > 0.08);
+      var rawPtrZ = u.pointerExtra.z;
+      if (rawPtrZ <= 0.08) {
+        rawPtrZ = decodeDepthFast(depthTex, ptrTexUv, dp).x;
+      }
       let zStageCap = max(dp.subjectZ * 1.40, min(dp.zP50 * 0.92, dp.subjectZ * 2.40));
       let effPtrZ = min(rawPtrZ, zStageCap);
       let isSpot = ptrLightType == 3;
@@ -2177,13 +2188,14 @@ fn sampleScene(
   let inside = select(mapped.inside, frameMask, cam.z >= 0.999);
 
   let radial = (uv - vec2f(0.5)) * dist.z;
-  var rgb = select(
-    sampleRgbWithCa(tex, tuv, radial, dist.z),
-    sampleHoleColor(tex, warpDepthTex, tuv, mapped.bgUv, mapped.dBg),
-    revealedHole
-  );
-  if (allowCrisp && !revealedHole) {
-    rgb = sampleCrispStill(tex, tuv, texSize, rgb);
+  var rgb: vec3f;
+  if (revealedHole) {
+    rgb = sampleHoleColor(tex, warpDepthTex, tuv, mapped.bgUv, mapped.dBg);
+  } else {
+    rgb = sampleRgbWithCa(tex, tuv, radial, dist.z);
+    if (allowCrisp) {
+      rgb = sampleCrispStill(tex, tuv, texSize, rgb);
+    }
   }
 
   let depthDims = vec2i(textureDimensions(depthTex));
@@ -2191,7 +2203,10 @@ fn sampleScene(
   var skyCenter = 0.0;
   if (hasDepth && inside > 0.0) {
     let invSpan = max(1e-4, dp.invMax - dp.invMin);
-    let uRaw = select(decodeNormInvDepthFast(depthTex, tuv, depthDims), mapped.dBg, revealedHole);
+    var uRaw = mapped.dBg;
+    if (!revealedHole) {
+      uRaw = decodeNormInvDepthFast(depthTex, tuv, depthDims);
+    }
     zCenter = clamp(1.0 / max(dp.invMin + uRaw * invSpan, 1e-4), 0.1, 150.0);
     skyCenter = decodeSkyFastDims(depthTex, tuv, depthDims);
 
@@ -3088,11 +3103,10 @@ fn renderLayer(
         let dirLit = max(0.0, dot(n, lDir));
         let fresnel = pow(clamp(1.0 - abs(n.z), 0.0, 1.0), 2.4);
         let boltReach = max(dp.zP50 * 1.8, 6.0);
-        let boltShadow = select(
-          1.0,
-          sampleSoftShadow(depthTex, pos, n, lDir * boltReach, texSize, dp, ign, segShadowReady, false),
-          skyEff < 0.94
-        );
+        var boltShadow = 1.0;
+        if (skyEff < 0.94) {
+          boltShadow = sampleSoftShadow(depthTex, pos, n, lDir * boltReach, texSize, dp, ign, segShadowReady, false);
+        }
         let castDark = (1.0 - boltShadow) * (1.0 - skyEff) * clamp(a * 2.6, 0.0, 1.0);
         ambient *= mix(vec3f(1.0), vec3f(0.45, 0.50, 0.62), clamp(castDark * ds * 0.68 * lvlShadeScale, 0.0, 0.88));
         let viewDir = normalize(eyePos3D - pos);
@@ -3156,11 +3170,14 @@ fn renderLayer(
       let normal = normalCached;
       let ao = aoCached;
       let lightTexUv = containUv(center, res, texSize).xy;
-      let anchorZ = select(
-        dp.warmAnchor.z,
-        select(decodeDepthFast(depthTex, lightTexUv, dp).x, layerAnchor.w, layerAnchor.w > 0.05),
-        hasCustomAnchor
-      );
+      var anchorZ = dp.warmAnchor.z;
+      if (hasCustomAnchor) {
+        if (layerAnchor.w > 0.05) {
+          anchorZ = layerAnchor.w;
+        } else {
+          anchorZ = decodeDepthFast(depthTex, lightTexUv, dp).x;
+        }
+      }
       let lightZ = max(0.24, anchorZ - select(0.16, 0.24, hasCustomAnchor) - select(0.0, anchorZ * styleDyn.w, hasStyle));
       let lightPos = unprojectPos(lightTexUv, lightZ, texSize, dp.fPxNorm);
       let emitReach = max(2.1, dp.zP50 * 0.85 * lvlReachScale);
@@ -3207,11 +3224,10 @@ fn renderLayer(
       let skyDirVec = normalize(vec3f((srcUv.x - 0.5) * 1.6, -(0.62 - srcUv.y), -0.45));
       let moonDiff = max(0.0, dot(n, skyDirVec));
       let moonReach = min(max(dp.zP50 * 1.15 * lvlReachScale, 4.5), 10.0);
-      let moonShadow = select(
-        1.0,
-        sampleSoftShadow(depthTex, pos, n, skyDirVec * moonReach, texSize, dp, ign, segShadowReady, false),
-        skyEff < 0.94
-      );
+      var moonShadow = 1.0;
+      if (skyEff < 0.94) {
+        moonShadow = sampleSoftShadow(depthTex, pos, n, skyDirVec * moonReach, texSize, dp, ign, segShadowReady, false);
+      }
       let moonCast = (1.0 - moonShadow) * (1.0 - skyEff);
       let viewDir = normalize(eyePos3D - pos);
       let moonRim = pow(clamp(1.0 - max(0.0, dot(n, viewDir)), 0.0, 1.0), 2.3) * clamp(-n.y * 0.65 + 0.45, 0.0, 1.0) * (0.35 + 0.65 * moonShadow);
@@ -3339,11 +3355,10 @@ fn renderLayer(
         let ndotl = max(0.0, dot(normal, dirVec));
         let wrapN = clamp((dot(normal, dirVec) + 0.24) / 1.24, 0.0, 1.0);
         let shadowReach = min(max(dp.zP50 * 1.15, 4.5), 10.5);
-        let castShadow = select(
-          1.0,
-          sampleSoftShadow(depthTex, pos, normal, dirVec * shadowReach, texSize, dp, ign, segShadowReady, false),
-          skyEff < 0.94
-        );
+        var castShadow = 1.0;
+        if (skyEff < 0.94) {
+          castShadow = sampleSoftShadow(depthTex, pos, normal, dirVec * shadowReach, texSize, dp, ign, segShadowReady, false);
+        }
         let viewDir = normalize(eyePos3D - pos);
         let halfVec = normalize(dirVec + viewDir);
         let spec = pow(max(0.0, dot(normal, halfVec)), mix(24.0, 48.0, wetGloss)) * mix(specGain, specGain * 1.75, wetGloss);
@@ -3359,12 +3374,16 @@ fn renderLayer(
         }
       } else {
         let lightTexUv = containUv(center, res, texSize).xy;
-        let sampledAnchorZ = decodeDepthFast(depthTex, lightTexUv, dp).x;
-        let rawAnchorZ = select(
-          select(dp.warmAnchor.z, sampledAnchorZ, dp.warmAnchor.w < 0.35),
-          select(sampledAnchorZ, layerAnchor.w, layerAnchor.w > 0.05),
-          hasCustomAnchor
-        );
+        var rawAnchorZ = dp.warmAnchor.z;
+        if (hasCustomAnchor) {
+          if (layerAnchor.w > 0.05) {
+            rawAnchorZ = layerAnchor.w;
+          } else {
+            rawAnchorZ = decodeDepthFast(depthTex, lightTexUv, dp).x;
+          }
+        } else if (dp.warmAnchor.w < 0.35) {
+          rawAnchorZ = decodeDepthFast(depthTex, lightTexUv, dp).x;
+        }
         let pullFrac = clamp(0.18 + dyn.w, 0.06, 0.36);
         // True midground/object emitter placement: keep emit-mode lights near the object's real depth so
         // foreground characters closer than the emitter get dramatic back-rims instead of being front-washed,
@@ -3513,11 +3532,10 @@ fn renderLayer(
       let upHemisphere = clamp(-n.y * 0.65 + 0.35, 0.0, 1.0);
       let shadowReach = select(min(max(dp.zP50 * 1.15, 4.5), 10.0), min(max(dp.zP50 * 0.85, 3.0), 6.5), isIndoorEnv);
       let effSky = select(skyEff, 0.0, isIndoorEnv);
-      let castShadow = select(
-        1.0,
-        sampleSoftShadow(depthTex, pos, n, envDir * shadowReach, texSize, dp, ign, segShadowReady, false),
-        effSky < 0.94
-      );
+      var castShadow = 1.0;
+      if (effSky < 0.94) {
+        castShadow = sampleSoftShadow(depthTex, pos, n, envDir * shadowReach, texSize, dp, ign, segShadowReady, false);
+      }
       let effectiveSun = castShadow * select(cloudVis, 1.0, isIndoorEnv);
       let inShadow = clamp((1.0 - effectiveSun) * (1.0 - effSky) * select(0.78, 0.60, isIndoorEnv) + (1.0 - wrapSun) * 0.34 + (1.0 - ao) * select(0.48, 0.58, isIndoorEnv), 0.0, 0.90);
 
@@ -3861,7 +3879,10 @@ fn fsLens(in: VSOut) -> @location(0) vec4f {
   let zCenter = max(0.1, pxCenter.z);
   let hasNormals = textureDimensions(backNormalAoTex).x > 4u;
   let centerSrcUv = clamp(in.uv + pxCenter.rg, vec2f(0.0), vec2f(1.0));
-  let nCenter = select(vec3f(0.0, 0.0, -1.0), sampleNormalAo(backNormalAoTex, centerSrcUv).xyz, hasNormals);
+  var nCenter = vec3f(0.0, 0.0, -1.0);
+  if (hasNormals) {
+    nCenter = sampleNormalAo(backNormalAoTex, centerSrcUv).xyz;
+  }
 
   // Isotropic 12-quad neighborhood probe for near-field bokeh disks that can spill over this pixel.
   var nearR = max(0.0, -signedCenterR);
@@ -4213,7 +4234,10 @@ fn fsLayerMain(in: VSOut) -> vec4f {
     }
   }
 
-  let rawOrigRgb = select(vec3f(0.0), textureSampleLevel(frontTex, texSampler, tuv, 0.0).rgb, inside > 0.5);
+  var rawOrigRgb = vec3f(0.0);
+  if (inside > 0.5) {
+    rawOrigRgb = textureSampleLevel(frontTex, texSampler, tuv, 0.0).rgb;
+  }
   let defocusAlbedoMix = select(smoothstep(0.04, 0.55, layerCoc), 1.0, px.revealed);
   let origRgb = mix(rawOrigRgb, linearToSrgb(min(max(rgb, vec3f(0.0)), vec3f(1.0))), defocusAlbedoMix);
   let lo = renderLayer(
@@ -4640,8 +4664,8 @@ fn fsWarpDepthDown(in: VSOut) -> @location(0) vec4f {
     let r2 = radius * radius;
     let cD = decodeRefinedUv(texA, in.uv, dDims);
     var best = cD;
-    for (var dy: i32 = -2; dy <= 2; dy++) {
-      for (var dx: i32 = -2; dx <= 2; dx++) {
+    for (var dy: i32 = -radius; dy <= radius; dy++) {
+      for (var dx: i32 = -radius; dx <= radius; dx++) {
         if (dx * dx + dy * dy > r2) { continue; }
         let su = clamp(in.uv + vec2f(f32(dx), f32(dy)) * stepUv, vec2f(0.0), vec2f(1.0));
         best = max(best, decodeRefinedUv(texA, su, dDims));
@@ -4655,8 +4679,8 @@ fn fsWarpDepthDown(in: VSOut) -> @location(0) vec4f {
   let r2 = radius * radius;
   let center = textureLoad(texA, coord, 0);
   var best = center.r;
-  for (var dy: i32 = -2; dy <= 2; dy++) {
-    for (var dx: i32 = -2; dx <= 2; dx++) {
+  for (var dy: i32 = -radius; dy <= radius; dy++) {
+    for (var dx: i32 = -radius; dx <= radius; dx++) {
       if (dx * dx + dy * dy > r2) { continue; }
       let q = clamp(coord + vec2i(dx, dy), vec2i(0), dims - vec2i(1));
       best = min(best, textureLoad(texA, q, 0).r);

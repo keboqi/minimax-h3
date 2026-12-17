@@ -197,10 +197,7 @@ const parallaxPrepSlots = {
   back: null,
   front: null,
 };
-const bgScratchTargets = {
-  back: null,
-  front: null,
-};
+let warpScratchTarget = null;
 
 const maskTextureCache = new Map();
 const sceneSegTextureCache = new Map();
@@ -249,7 +246,6 @@ function destroyPrepSlot(slot) {
   if (!slot) return;
   destroyTextureEntry(slot.refinedDepth);
   destroyTextureEntry(slot.normalAo);
-  destroyTextureEntry(slot.actorMatte);
   destroyTextureEntry(slot.bg);
 }
 
@@ -277,7 +273,8 @@ function resetGpuResources() {
   clearSlotRecord(textureSlots);
   renderTargets.trim(0);
   clearSlotRecord(parallaxPrepSlots, destroyPrepSlot);
-  clearSlotRecord(bgScratchTargets);
+  destroyTextureEntry(warpScratchTarget);
+  warpScratchTarget = null;
   clearTextureCache(maskTextureCache);
   clearTextureCache(sceneSegTextureCache);
   bindGroupCache.clear();
@@ -685,22 +682,20 @@ function createPrepTexture(width, height, format = "rgba8unorm") {
   return { texture, view: texture.createView(), width, height, format };
 }
 
-function syncBgScratch(name, width, height, format = "rgba16float") {
-  const existing = bgScratchTargets[name];
-  if (existing && existing.width === width && existing.height === height && existing.format === format) {
-    return existing;
+function syncWarpScratch(width, height, format = "rgba16float") {
+  if (warpScratchTarget && warpScratchTarget.width === width && warpScratchTarget.height === height && warpScratchTarget.format === format) {
+    return warpScratchTarget;
   }
-  destroyTextureEntry(existing);
-  const next = createPrepTexture(width, height, format);
-  bgScratchTargets[name] = next;
-  return next;
+  destroyTextureEntry(warpScratchTarget);
+  warpScratchTarget = createPrepTexture(width, height, format);
+  return warpScratchTarget;
 }
 
 // One-time per-shot GPU prepass (pure Depth + Normals, zero SAM / zero AI background):
 // 1) RGB + MoGe-3 normal-guided bilateral edge snapping (fsRefineDepth)
 // 2) Precomputed multi-scale normal + 8-direction curvature AO (fsBakeNormalAo)
 // 3) Morphological closing + cliff-only step-sharpened POM heightfield (fsWarpDepthDown + fsWarpDepthBlur, <=960px rgba16float)
-function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true, segments = null, normalSlot = null, plate = null, encoder = null } = {}) {
+function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { normalSlot = null, encoder = null } = {}) {
   if (!stillSlot || !depthSlot || !gpuRefineDepthPipeline || !gpuBakeNormalAoPipeline || !gpuWarpDepthDownPipeline || !gpuWarpDepthBlurPipeline) {
     return null;
   }
@@ -715,12 +710,12 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
   if (parallaxPrepSlots[name]?.refinedKey !== refinedKey && parallaxPrepSlots[otherName]?.refinedKey === refinedKey) {
     [parallaxPrepSlots[name], parallaxPrepSlots[otherName]] = [parallaxPrepSlots[otherName], parallaxPrepSlots[name]];
   }
-  const normalKey = `${refinedKey}|${invMin.toFixed(5)}:${invMax.toFixed(5)}:${fPxNorm.toFixed(4)}|n:${normalSlot?.src || ""}`;
+  const normalKey = `${refinedKey}|${invMin.toFixed(5)}:${invMax.toFixed(5)}:${fPxNorm.toFixed(4)}`;
 
   let slot = parallaxPrepSlots[name];
   const needRefine = slot?.refinedKey !== refinedKey;
   const needNormal = needRefine || slot?.normalKey !== normalKey;
-  const needBgNow = Boolean(needBg && (needRefine || needNormal || !slot?.bgReady));
+  const needBgNow = Boolean(needRefine || needNormal || !slot?.bgReady);
   if (!needRefine && !needNormal && !needBgNow) {
     return slot;
   }
@@ -736,7 +731,6 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     destroyTextureEntry(normalAo);
     normalAo = createPrepTexture(dW, dH, "rgba8unorm");
   }
-  let actorMatte = slot?.actorMatte || null;
   let bg = slot?.bg || null;
   let bgReady = needRefine ? false : Boolean(slot?.bgReady);
 
@@ -786,7 +780,7 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
       destroyTextureEntry(bg);
       bg = createPrepTexture(warpW, warpH, "rgba16float");
     }
-    const scratch = syncBgScratch(name, warpW, warpH, "rgba16float");
+    const scratch = syncWarpScratch(warpW, warpH, "rgba16float");
     // 3 fast once-per-shot passes at <=960px: dilate (refinedDepth->bg) -> erode (bg->scratch) -> cliff-sharpen (scratch->bg).
     const fromDepth = getCachedPrepBindGroup(refinedDepth.view, null, null);
     const fromBg = getCachedPrepBindGroup(bg.view, null, null);
@@ -800,7 +794,7 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     gpuDevice.queue.submit([cmd.finish()]);
   }
 
-  slot = parallaxPrepSlots[name] = { refinedKey, normalKey, refinedDepth, normalAo, actorMatte: null, bg, bgReady, plateSrc: "" };
+  slot = parallaxPrepSlots[name] = { refinedKey, normalKey, refinedDepth, normalAo, bg, bgReady };
   return slot;
 }
 
@@ -1361,21 +1355,17 @@ function syncShotTextures(scene, fading, backSrc, frontSrc, depthState) {
 
 function syncShotPrepPair(
   back, front, backDepth, frontDepth, backDepthMeta, frontDepthMeta,
-  backCam, frontCam, pointer, encoder, backSegView = null, frontSegView = null,
-  backNormal = null, frontNormal = null, backPlate = null, frontPlate = null, inspect = false
+  backNormal, frontNormal, encoder
 ) {
-  // Smooth warp depth is tiny (<=640px, ~0.15ms once per shot) so build it whenever depth is ready.
-  const backNeedBg = Boolean(backDepth);
-  const frontNeedBg = Boolean(frontDepth);
   let backPrep = null;
   let frontPrep = null;
   if (back && backDepth) {
-    backPrep = syncParallaxPrep("back", back, backDepth, backDepthMeta, { needBg: backNeedBg, segments: backSegView, normalSlot: backNormal, plate: backPlate, encoder });
+    backPrep = syncParallaxPrep("back", back, backDepth, backDepthMeta, { normalSlot: backNormal, encoder });
   }
   if (front && frontDepth) {
-    frontPrep = front === back && frontDepth === backDepth && frontNormal === backNormal && frontPlate === backPlate && frontDepthMeta === backDepthMeta && backSegView === frontSegView && backPrep && (!frontNeedBg || backPrep.bgReady)
+    frontPrep = front === back && frontDepth === backDepth && frontNormal === backNormal && frontDepthMeta === backDepthMeta && backPrep?.bgReady
       ? backPrep
-      : syncParallaxPrep("front", front, frontDepth, frontDepthMeta, { needBg: frontNeedBg, segments: frontSegView, normalSlot: frontNormal, plate: frontPlate, encoder });
+      : syncParallaxPrep("front", front, frontDepth, frontDepthMeta, { normalSlot: frontNormal, encoder });
   }
   return { backPrep, frontPrep };
 }
@@ -1691,23 +1681,11 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   if (!target) return false;
   const { gpuCanvas, ctx } = target;
 
-  const backRegionsForPrep = fading ? (scene?.backRegionAssets ?? null) : (scene?.regionAssets ?? null);
-  const frontRegionsForPrep = fading ? (scene?.regionAssets ?? null) : null;
-  const backPrepSeg = backDepth && backRegionsForPrep?.length
-    ? syncSceneRegionsTexture(hostCanvas.ownerDocument, backRegionsForPrep, backDepthMeta, stillBack?.width, stillBack?.height)
-    : null;
-  const frontPrepSeg = fading && frontDepth && frontRegionsForPrep?.length
-    ? syncSceneRegionsTexture(hostCanvas.ownerDocument, frontRegionsForPrep, frontDepthMeta, stillFront?.width, stillFront?.height)
-    : null;
   const encoder = gpuDevice.createCommandEncoder();
   const diagnostic = !fading && !scene.exportSize ? scene.layerDiagnostic || 0 : 0;
   const { backPrep, frontPrep } = syncShotPrepPair(
     stillBack, stillFront, backDepth, frontDepth, backDepthMeta, frontDepthMeta,
-    backCam, scene?.cam, pointer, encoder,
-    backPrepSeg, frontPrepSeg,
-    backNormal, frontNormal,
-    fading ? scene.backPlateImage : scene.plateImage, fading ? scene.plateImage : null,
-    Boolean(diagnostic),
+    backNormal, frontNormal, encoder,
   );
 
   const ptrLightActive = Boolean(pointer && (pointer.active ?? 0) > 0.01 && pointer.mode === 1);
@@ -1717,7 +1695,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   const passOps = layerPassOps;
 
   try {
-    function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null, shotProgress = -1, normalSlot = null, precomputedSeg = null) {
+    function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null, shotProgress = -1, normalSlot = null) {
       if (diagnostic) shotLayers = [];
       const rtA = syncRenderTarget(`${prefix}A`, w, h, "rgba16float");
       let pxIndex = rtA.baseState?.pxIndex ?? 0;
@@ -1748,7 +1726,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       const bgView = prepSlot?.bgReady ? prepSlot.bg?.view : null;
       const normalAoView = prepSlot?.normalAo?.view || normalSlot?.view || null;
       const sceneSeg = hasSceneSegEffect
-        ? (precomputedSeg || syncSceneRegionsTexture(hostCanvas.ownerDocument, shotRegions, depthMeta, stillSlot.width, stillSlot.height))
+        ? syncSceneRegionsTexture(hostCanvas.ownerDocument, shotRegions, depthMeta, stillSlot.width, stillSlot.height)
         : null;
       const baseSlot = nextSlot++;
       if (baseSlot >= MAX_UNIFORM_SLOTS) return null;
@@ -1771,12 +1749,9 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         pointer,
       });
 
-      // Depth+Normal LDI handles 2.5D & DoF directly without SAM actor planes or LaMa plates.
-      const count = 0;
       const baseOffset = baseSlot * UNIFORM_SLOT_FLOATS;
       uniformFloats[baseOffset + 124] = 0;
       uniformFloats[baseOffset + 125] = diagnostic;
-      const plateView = null;
       uniformFloats[baseOffset + 126] = 0;
 
       // Resolve valid visual layers and coalesce consecutive (atmo, light) pairs sharing the exact same mask/intensity/depth.
@@ -1842,7 +1817,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         pxRt = syncRenderTarget(`${prefix}Px${pxIndex}`, w, h, "rgba16float");
       }
       if (!reuse) {
-        const baseBind = getCachedBindGroup(stillSlot.view, count ? prepSlot.actorMatte.view : null, depthView, plateView, null, bgView, null, normalAoView, null);
+        const baseBind = getCachedBindGroup(stillSlot.view, null, depthView, null, null, bgView, null, normalAoView, null);
         // Borrow B until the lens resolves into A. A stays immutable across all layer passes so
         // static-camera multi-layer shots reuse the focused base image without re-running fsBase/fsLens.
         if (lensPass) rtB = syncRenderTarget(`${prefix}B`, w, h, "rgba16float");
@@ -1972,7 +1947,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
           words, floats: new Float32Array(words.buffer) };
         currentRt = temporalTarget;
       }
-      return { view: currentRt.view, pxView: pxRt.view, bloom: shotBloomStrength(resolvedLayers), count, hasPlate: Boolean(plateView) };
+      return { view: currentRt.view, pxView: pxRt.view, bloom: shotBloomStrength(resolvedLayers), sceneSeg };
     }
 
     const backLayers = fading ? (scene.backLayers ?? []) : (layers ?? []);
@@ -1984,13 +1959,13 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     const backRegions = fading ? (scene?.backRegionAssets ?? null) : (scene?.regionAssets ?? null);
     const backProgress = fading ? (scene.backProgress ?? -1) : (scene?.progress ?? -1);
 
-    const finalBack = scheduleShot("back", stillBack, backDepth, backPrep, backMeta, backCam, backT, backCueT, backLightCueT, backSeed, backLayers, backRegions, backProgress, backNormal, backPrepSeg);
+    const finalBack = scheduleShot("back", stillBack, backDepth, backPrep, backMeta, backCam, backT, backCueT, backLightCueT, backSeed, backLayers, backRegions, backProgress, backNormal);
     if (!finalBack) return false;
 
     let finalFront = null;
     if (fading) {
       finalFront = scheduleShot("front", stillFront, frontDepth, frontPrep, scene?.depthMeta, scene?.cam, Math.max(0, seconds),
-        Math.max(0, scene?.cueElapsed ?? seconds), scene?.lightningCueElapsed ?? -1, scene?.shotIndex ?? 0, layers ?? [], scene?.regionAssets ?? null, scene?.progress ?? -1, frontNormal, frontPrepSeg);
+        Math.max(0, scene?.cueElapsed ?? seconds), scene?.lightningCueElapsed ?? -1, scene?.shotIndex ?? 0, layers ?? [], scene?.regionAssets ?? null, scene?.progress ?? -1, frontNormal);
       if (!finalFront) return false;
     }
 
@@ -2005,7 +1980,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       const activePresentRegions = fading ? (scene?.regionAssets ?? null) : backRegions;
       const activePresentStill = fading ? stillFront : stillBack;
       const activePresentMeta = fading ? scene?.depthMeta : backMeta;
-      const cachedPresentSeg = fading ? frontPrepSeg : backPrepSeg;
+      const cachedPresentSeg = fading ? finalFront?.sceneSeg : finalBack?.sceneSeg;
       const presentSceneSeg = ptrLightActive && activePresentRegions?.length
         ? (cachedPresentSeg || syncSceneRegionsTexture(hostCanvas.ownerDocument, activePresentRegions, activePresentMeta, activePresentStill?.width, activePresentStill?.height))
         : null;

@@ -4176,8 +4176,6 @@ class H3EstimateDepthPro2:
             return model
 
     def estimate(self, image, preset, model_name, focal_model_name, filename_prefix):
-        from depth_pro_2.model import to_normalized_tensor
-
         model_path = self._resolve_weight(model_name)
         focal_path = self._resolve_weight(focal_model_name)
         device = comfy.model_management.get_torch_device()

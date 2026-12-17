@@ -610,7 +610,6 @@ export function paintEffectPreview(canvas, image, effects, seconds, duration, op
         cueElapsed: t,
         depthImage,
         depthMeta: resolvedDepthMeta,
-        plateImage: readyPoolImage(plateImages, options.backgroundUrl),
         normalImage,
         regionAssets: attachRegionAssets(options.regions),
         rackActive: Boolean(effects?.includes?.("rack_focus") || effects?.includes?.("dolly_focus")),
@@ -635,7 +634,6 @@ const paintedOverlays = new WeakSet();
 const dissolveCanvases = new WeakMap();
 const maskImages = new Map();
 const depthImages = new Map();
-const plateImages = new Map();
 const normalImages = new Map();
 const stackBuffers = new WeakMap();
 
@@ -724,10 +722,7 @@ export function preloadRegionMasks(regions) {
 }
 
 export function preloadEffectDepths(shots) {
-  const depths = preloadImagePool(depthImages, (shots || []).map((shot) => shot?.depth_url), { swallowErrors: true });
-  const plates = (shots || []).map(shot => shot?.background_url).filter(Boolean);
-  if (!plates.length) return depths;
-  return Promise.all([depths, preloadImagePool(plateImages, plates, { swallowErrors: true })]).then(([images]) => images);
+  return preloadImagePool(depthImages, (shots || []).map((shot) => shot?.depth_url), { swallowErrors: true });
 }
 
 export function preloadEffectNormals(shots) {
@@ -942,8 +937,6 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   const cueT = Math.max(0, scene?.cueElapsed ?? t);
   const depthImage = readyDepthImage(scene?.depthUrl);
   const backDepthImage = fading ? readyDepthImage(scene?.backDepthUrl) : null;
-  const plateImage = readyPoolImage(plateImages, scene?.backgroundUrl);
-  const backPlateImage = fading ? readyPoolImage(plateImages, scene?.backBackgroundUrl) : null;
   const normalImage = readyNormalImage(scene?.normalUrl);
   const backNormalImage = fading ? readyNormalImage(scene?.backNormalUrl) : null;
 
@@ -987,7 +980,6 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
       cueElapsed: cueT,
       depthImage,
       backDepthImage,
-      plateImage, backPlateImage,
       normalImage,
       backNormalImage,
       regionAssets: attachRegionAssets(scene?.regions),
@@ -1025,7 +1017,6 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     backLightId,
     depthImage,
     backDepthImage,
-    plateImage, backPlateImage,
     normalImage,
     backNormalImage,
     regionAssets: attachRegionAssets(scene?.regions),
