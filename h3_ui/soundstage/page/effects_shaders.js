@@ -3713,11 +3713,7 @@ fn fs(in: VSOut) -> @location(0) vec4f {
   return out;
 }
 
-// The scene map is premultiplied: both channels cover actors, only one
-// covers props/openings. Subtract their union to recover soft actor alpha.
-fn actorAlpha(seg: vec4f) -> f32 {
-  return clamp(seg.g + seg.b - seg.a, 0.0, 1.0);
-}
+// The cached actor matte stores cutout and erase coverage independently.
 
 // In fsBase the otherwise unused front bindings hold the SAM map and LaMa
 // plate. The base pass also borrows the air-light slots for actor depths.
@@ -3743,11 +3739,9 @@ fn compositeActors(base: SceneResult, uv: vec2f, dp: DepthParams) -> SceneResult
     let d = u.airLights[i / 4][i % 4];
     let q = mirrorClampUv(origin + shift * (d - pivot));
     let seg = textureSampleLevel(frontTex, texSampler, q, 0.0);
-    let a = actorAlpha(seg);
+    let a = seg.g;
     if (a <= 0.001) { continue; }
-    // Compare premultiplied depths so translucent hair does not appear
-    // again on a different plane. Props underneath can mix in their depth.
-    if (count > 1 && abs(seg.r - d * seg.a) > 0.004 + max(0.0, seg.a - a)) { continue; }
+    if (count > 1 && abs(seg.r - d * a) > 0.004) { continue; }
     if (a > coverage) {
       fgUv = q;
       fgD = d;
@@ -3778,17 +3772,9 @@ fn compositeActors(base: SceneResult, uv: vec2f, dp: DepthParams) -> SceneResult
     bgUv = mirrorClampUv(origin + shift * (bgD - pivot));
   }
   let originalSeg = textureSampleLevel(frontTex, texSampler, bgUv, 0.0);
-  let hidden = actorAlpha(originalSeg);
-  let old = actorAlpha(textureSampleLevel(frontTex, texSampler, base.px.tuv, 0.0));
-  var support = max(hidden, old);
-  // A SAM edge may be just inside the actual hair fringe. On the trailing
-  // side only, remove residual strands within two mask texels of the actor.
-  if (ai && support < 0.45 && count > 0 && motion > 0.0) {
-    let size = vec2f(textureDimensions(frontTex));
-    let towardActor = -shift / max(length(shift * size), 1e-5);
-    let fringe = actorAlpha(textureSampleLevel(frontTex, texSampler, bgUv + 2.0 * towardActor, 0.0));
-    support = max(support, fringe * textureSampleLevel(frontDepthTex, texSampler, bgUv, 0.0).a);
-  }
+  let hidden = originalSeg.g;
+  let old = textureSampleLevel(frontTex, texSampler, base.px.tuv, 0.0);
+  let support = select(0.0, max(originalSeg.b, old.b), count > 0);
   if (mode == 0 && support < 0.001 && coverage < 0.001) { return base; }
   let bg = textureSampleLevel(backBgTex, texSampler, bgUv, 0.0);
   var clean = bg.rgb;
@@ -3808,7 +3794,7 @@ fn compositeActors(base: SceneResult, uv: vec2f, dp: DepthParams) -> SceneResult
     result.color = vec4f(select(vec3f(0.16, 0.02, 0.12), clean, valid), base.color.a);
     return result;
   }
-  let erase = smoothstep(0.01, 0.45, support);
+  let erase = smoothstep(0.01, 0.98, support);
   let reveal = erase * (1.0 - coverage) * motion;
   if (mode == 3) {
     let tint = select(mix(vec3f(1.0, 0.60, 0.08), vec3f(0.0, 1.0, 0.90), plateWeight),
@@ -3828,7 +3814,7 @@ fn compositeActors(base: SceneResult, uv: vec2f, dp: DepthParams) -> SceneResult
     let bgZ = 1.0 / max(0.00667, dp.invMin + bgD * span);
     // Extend the adjacent visible mask into the reveal. Sampling the source
     // at bgUv would stamp the old actor back into rain, fog and lighting.
-    let oldD = originalSeg.r / max(originalSeg.a, 0.001);
+    let oldD = originalSeg.r / max(hidden, 0.001);
     let outside = mirrorClampUv(origin + shift * (oldD - pivot));
     let maskUv = select(bgUv, outside, hidden > 0.45);
     result.px = ParallaxSample(maskUv, base.px.inside, bgZ, 0.0, true, true);
@@ -4620,8 +4606,55 @@ fn fsBakeNormalAo(in: VSOut) -> @location(0) vec4f {
   return vec4f(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, clamp(-n.z, 0.0, 1.0), ao);
 }
 
-// Pass 2: Seed clean background pixels while tagging foreground occluders as strictly-deeper holes
-// (texA = still RGB, texB = refinedDepth, texC = optional SAM 3.1 sceneSeg).
+// Cache separate masks for the moving cutout (G) and source removal (B).
+// R holds premultiplied plane depth. Use raw depth before SAM refinement
+// so a gap between fingers and a held prop retains independent evidence.
+fn actorAt(q: vec2f) -> vec2f {
+  let s = textureSampleLevel(texA, prepSampler, q, 0.0);
+  let a = clamp(s.g + s.b - s.a, 0.0, 1.0);
+  return vec2f(s.r / max(s.a, 0.001), a);
+}
+
+@fragment
+fn fsActorMatte(in: VSOut) -> @location(0) vec4f {
+  let uv = in.uv;
+  let center = actorAt(uv);
+  if (center.y > 0.995) { return vec4f(center.x, 1.0, 1.0, 1.0); }
+  let dims = vec2f(textureDimensions(texA));
+  let edge = max(3.0, max(dims.x, dims.y) * 0.009);
+  let raw = decodeRefinedUv(texB, uv, vec2i(textureDimensions(texB)));
+  let hasPlate = textureDimensions(texC).x > 1u;
+  let plate = textureSampleLevel(texC, prepSampler, uv, 0.0).a;
+  var erase = center.y;
+  // Search opposing sides of a cutout. A gap at the actor's depth
+  // belongs to that actor only when both sides agree on the plane.
+  for (var axis = 0; axis < 4; axis++) {
+    let dir = PREP_BG_DIRS[axis * 2] / dims;
+    var pos = vec2f(0.0);
+    var neg = vec2f(0.0);
+    for (var j = 0; j < 6; j++) {
+      let radius = edge * select(0.25 * f32(j + 1), exp2(f32(j) - 3.0), j >= 4);
+      if (pos.y < 0.5) { pos = actorAt(uv + dir * radius); }
+      if (neg.y < 0.5) { neg = actorAt(uv - dir * radius); }
+      let near = max(pos.y, neg.y);
+      erase = max(erase, near * (1.0 - smoothstep(0.35, 1.35, radius / edge)));
+      if (min(pos.y, neg.y) > 0.5) {
+        if (abs(pos.x - neg.x) < 0.003 && abs(raw - pos.x) <= 0.15 && raw > 0.08) {
+          return vec4f(pos.x, 1.0, 1.0, 1.0);
+        }
+        break;
+      }
+      if (j >= 3 && raw < 0.08) { break; }
+    }
+  }
+  // Preserve the visible silhouette. Only the removal mask extends
+  // beyond it, fading out across the plate's padded inpaint border.
+  let guard = select(erase, erase * mix(0.65, 1.0, plate), hasPlate);
+  return vec4f(center.x * center.y, center.y, max(center.y, guard), 1.0);
+}
+
+// Pass 2: texA = still RGB, texB = refined depth, texC = actor matte
+// when geom.w is 2, otherwise the optional unmodified SAM scene map.
 @fragment
 fn fsBgSeed(in: VSOut) -> @location(0) vec4f {
   let uv = in.uv;
@@ -4660,7 +4693,7 @@ fn fsBgSeed(in: VSOut) -> @location(0) vec4f {
   if (p.geom.w > 0.5) {
     let seg = textureSampleLevel(texC, prepSampler, uv, 0.0);
     // Solid character masks (G=1, B=1) are foreground actors whose silhouettes disocclude background behind them.
-    samForeground = seg.g + seg.b - seg.a > 0.10;
+    samForeground = select(seg.g + seg.b - seg.a, seg.b, p.geom.w > 1.5) > 0.10;
   }
 
   let occludesDeeper = (cD - minD) > 0.055;

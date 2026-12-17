@@ -533,28 +533,32 @@ def check_webgpu_depth_and_layers(page):
         rgba = Image.new("RGBA", actors.size, "white")
         rgba.putalpha(matte)
         masks.append(_to_data_url(rgba))
-    page.evaluate("""async ({sources, meta}) => {
-      const {renderWebGPULayers} = await import('/soundstage/effects_webgpu.js');
-      const [stillBack, depthImage, plateImage, ...masks] = await Promise.all(sources.map(async src => {
-        const image = new Image(); image.src = src; await image.decode(); return image;
-      }));
-      const p = window.__depthProbe;
-      const regionAssets = masks.map((maskImage, i) => ({maskImage, role:'character',
-        url:'actor-' + i, depth_m: i ? 4 : 1.25}));
-      p.actors = ([direction, layerDiagnostic, useAI]) => {
-        let status = null;
-        const ok = renderWebGPULayers(p.host, [], 1, 160, 90, {
-          stillBack, depthImage, depthMeta: meta, regionAssets, layerDiagnostic,
-          plateImage: useAI ? plateImage : null,
-          onLayerDiagnostic: (count, plate) => { status = [count, plate]; },
-          pointer: {active: 1, mode: 0, parallaxX: direction, parallaxY: 0},
-        });
-        return [ok, status];
-      };
-    }""", {"meta": {**depth_meta, "subject_z": 10}, "sources": [
-        _to_data_url(actors), _to_data_url(Image.new("RGB", actors.size, (12, 0, 0))),
-        _to_data_url(Image.new("RGBA", actors.size, (238, 210, 160, 255))), *masks,
-    ]})
+
+    def load_actors(depth, mattes, key):
+        page.evaluate("""async ({sources, meta, key}) => {
+          const {renderWebGPULayers} = await import('/soundstage/effects_webgpu.js');
+          const [stillBack, depthImage, plateImage, ...masks] = await Promise.all(sources.map(async src => {
+            const image = new Image(); image.src = src; await image.decode(); return image;
+          }));
+          const p = window.__depthProbe;
+          const regionAssets = masks.map((maskImage, i) => ({maskImage, role:'character',
+            url:key + i, depth_m: i ? 4 : 1.25}));
+          p.actors = ([direction, layerDiagnostic, useAI]) => {
+            let status = null;
+            const ok = renderWebGPULayers(p.host, [], 1, 160, 90, {
+              stillBack, depthImage, depthMeta: meta, regionAssets, layerDiagnostic,
+              plateImage: useAI ? plateImage : null,
+              onLayerDiagnostic: (count, plate) => { status = [count, plate]; },
+              pointer: {active: 1, mode: 0, parallaxX: direction, parallaxY: 0},
+            });
+            return [ok, status];
+          };
+        }""", {"meta": {**depth_meta, "subject_z": 10}, "key": key, "sources": [
+            _to_data_url(actors), _to_data_url(depth),
+            _to_data_url(Image.new("RGBA", actors.size, (238, 210, 160, 255))), *mattes,
+        ]})
+
+    load_actors(Image.new("RGB", actors.size, (12, 0, 0)), masks, "actor-")
 
     def actor_frame(direction, mode=0, ai=True):
         ok, status = page.evaluate("args => window.__depthProbe.actors(args)", [direction, mode, ai])
@@ -585,6 +589,34 @@ def check_webgpu_depth_and_layers(page):
     assert any(r > 170 and g > 80 and b < 80 for r, g, b in middle_row(fallback))
     assert starts(actor_frame(1, 0, False)) == a
     assert actor_frame(1).tobytes() == left.tobytes()
+
+    # Same missing SAM area on both figures. Only the left gap contains
+    # a foreground prop. The right one sees through to the background.
+    prop_depth = Image.new("RGB", actors.size, (12, 0, 0))
+    incomplete = []
+    for i, x in enumerate((60, 205)):
+        m = Image.new("RGBA", actors.size)
+        ImageDraw.Draw(m).rectangle((x, 30, x + 43, 155), fill="white")
+        gap = (x + 16, 75, x + 27, 105)
+        ImageDraw.Draw(m).rectangle(gap, fill=(0, 0, 0, 0))
+        incomplete.append(_to_data_url(m))
+        if i:
+            ImageDraw.Draw(actors).rectangle(gap, fill=(238, 210, 160))
+        else:
+            ImageDraw.Draw(prop_depth).rectangle(gap, fill=(245, 0, 0))
+        # One-pixel fringe missed by both segmentation and raw depth.
+        ImageDraw.Draw(actors).line((x - 1, 70, x - 1, 120), fill=(16, 20, 28))
+    load_actors(prop_depth, incomplete, "incomplete-")
+    for direction in (1, -1):
+        mask = actor_frame(direction, 1)
+        final = actor_frame(direction)
+        start, other = starts(final)
+        for x, solid in ((start, True), (other, False)):
+            center = x + round(pw * 22 / 320)
+            assert (mask.getpixel((center, mid_y))[0] > 140) == solid
+            assert (final.getpixel((center, mid_y))[0] < 110) == solid
+        clean = actor_frame(direction, 2)
+        assert min(pixel[0] for pixel in middle_row(clean)) > 190
 
     # 9) Wide 10px Depth Pro 2 ramp + wispy foreground fringe over a bright warm background
     #    inpaints clean background into the disoccluded gap without image sticking.

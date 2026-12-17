@@ -798,14 +798,14 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       "data-show-normal": String(Boolean(showNormal && normalUrl)),
       "data-split-wipe": String(Boolean(showSplitWipe)),
       onclick: pickFocus,
-    }, back, front, overlay, abRaw, abLine, depthOverlay, normalOverlay, ...segOverlays, hud, ...(inspect ? [] : anchorPins));
+    }, back, front, overlay, abRaw, abLine, depthOverlay, normalOverlay, ...(inspect ? [] : segOverlays), hud, ...(inspect ? [] : anchorPins));
     if (showDepth && depthOverlay) paintDepthVisualization(depthOverlay, depthUrl);
     if (showNormal && normalOverlay) paintNormalVisualization(normalOverlay, normalUrl);
 
     let lastHoverRegionId = null;
     let lastHudText = "";
     const updateHud = (region, info) => {
-      if (draggingPin || pickingFocus) return;
+      if (inspect || draggingPin || pickingFocus) return;
       const nextHoverId = region?.id ?? null;
       if (!refine?.region && nextHoverId !== lastHoverRegionId) {
         lastHoverRegionId = nextHoverId;
