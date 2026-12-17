@@ -99,6 +99,7 @@ let gpuCompositeHdrPipeline = null;
 let gpuPrepBindGroupLayout = null;
 let gpuRefineDepthPipeline = null;
 let gpuBakeNormalAoPipeline = null;
+let gpuActorMattePipeline = null;
 let gpuBgSeedPipeline = null;
 let gpuBgInpaintPipeline = null;
 let gpuBloomDownPipeline = null;
@@ -246,6 +247,7 @@ function destroyPrepSlot(slot) {
   if (!slot) return;
   destroyTextureEntry(slot.refinedDepth);
   destroyTextureEntry(slot.normalAo);
+  destroyTextureEntry(slot.actorMatte);
   destroyTextureEntry(slot.bg);
 }
 
@@ -535,6 +537,7 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           gpuPrepBindGroupLayout = null;
           gpuRefineDepthPipeline = null;
           gpuBakeNormalAoPipeline = null;
+          gpuActorMattePipeline = null;
           gpuBgSeedPipeline = null;
           gpuBgInpaintPipeline = null;
           gpuBloomDownPipeline = null;
@@ -568,7 +571,7 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           const [
             maskPipeline,
             basePipeline, layerPipeline, compositeHdrPipeline, lensPipeline, volumePipeline, volumeResolvePipeline, temporalPipeline,
-            horizontalDepthPipeline, refineDepthPipeline, bakeNormalAoPipeline, bgSeedPipeline, bgInpaintPipeline, bloomDownPipeline, bloomUpPipeline, postPresentPipeline,
+            horizontalDepthPipeline, refineDepthPipeline, bakeNormalAoPipeline, actorMattePipeline, bgSeedPipeline, bgInpaintPipeline, bloomDownPipeline, bloomUpPipeline, postPresentPipeline,
           ] = await Promise.all([
             createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsMask", ["r8unorm"]),
             createFragmentPipeline(device, layout, module, "vs", "fsBase", ["rgba16float", "rgba16float"]),
@@ -581,6 +584,7 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
             ...[0, 1].map(axis => createFragmentPipeline(device, prepLayout, prepModule, "vsPrep",
               "fsRefineDepth", ["rgba8unorm"], null, { DEPTH_AXIS: axis })),
             createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBakeNormalAo", ["rgba8unorm"]),
+            createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsActorMatte", ["rgba8unorm"]),
             createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBgSeed", ["rgba8unorm"]),
             createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBgInpaint", ["rgba8unorm"]),
             createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBloomDown", ["rgba16float"]),
@@ -600,6 +604,7 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           gpuHorizontalDepthPipeline = horizontalDepthPipeline;
           gpuRefineDepthPipeline = refineDepthPipeline;
           gpuBakeNormalAoPipeline = bakeNormalAoPipeline;
+          gpuActorMattePipeline = actorMattePipeline;
           gpuBgSeedPipeline = bgSeedPipeline;
           gpuBgInpaintPipeline = bgInpaintPipeline;
           gpuBloomDownPipeline = bloomDownPipeline;
@@ -694,7 +699,9 @@ function syncBgScratch(name, width, height) {
 // 1) Color-guided depth snapping + bilateral denoising (fsRefineDepth)
 // 2) Precomputed multi-scale normal + 8-direction curvature AO (fsBakeNormalAo)
 // 3) Lazy clean-background inpainting (fsBgSeed + fsBgInpaint) only when parallax motion engages.
-function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true, sceneSegView = null, normalSlot = null, plate = null, encoder = null } = {}) {
+function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true, segments = null, normalSlot = null, plate = null, encoder = null } = {}) {
+  const sceneSegView = segments?.view;
+  const hasActors = segments?.planes.length > 0 && segments.planes.length <= 16;
   if (!stillSlot || !depthSlot || !gpuRefineDepthPipeline || !gpuBakeNormalAoPipeline || !gpuBgSeedPipeline || !gpuBgInpaintPipeline) {
     return null;
   }
@@ -733,6 +740,7 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     destroyTextureEntry(normalAo);
     normalAo = createPrepTexture(dW, dH, "rgba8unorm");
   }
+  let actorMatte = slot?.actorMatte || null;
   let bg = slot?.bg || null;
   let bgReady = needRefine ? false : Boolean(slot?.bgReady);
 
@@ -762,7 +770,7 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     prepNormalScratch[4] = fPxNorm;
     prepNormalScratch[5] = stillSlot.width;
     prepNormalScratch[6] = stillSlot.height;
-    prepNormalScratch[7] = sceneSegView ? 1 : 0;
+    prepNormalScratch[7] = hasActors ? 2 : sceneSegView ? 1 : 0;
     gpuDevice.queue.writeBuffer(gpuPrepUniformBuffer, metaSlotIdx * PREP_UNIFORM_STRIDE, prepNormalScratch);
   }
   if (needRefine) {
@@ -782,7 +790,15 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
       bg = createPrepTexture(bgW, bgH);
     }
     const scratch = syncBgScratch(name, bgW, bgH);
-    const seedGroup = getCachedPrepBindGroup(stillSlot.view, refinedDepth.view, sceneSegView);
+    if (hasActors) {
+      if (actorMatte?.width !== segments.width || actorMatte?.height !== segments.height) {
+        destroyTextureEntry(actorMatte);
+        actorMatte = createPrepTexture(segments.width, segments.height);
+      }
+      runPass(gpuActorMattePipeline, actorMatte.view,
+        getCachedPrepBindGroup(sceneSegView, depthSlot.view, plateSlot?.view), metaSlotIdx);
+    }
+    const seedGroup = getCachedPrepBindGroup(stillSlot.view, refinedDepth.view, hasActors ? actorMatte.view : sceneSegView);
     // The seed uses SAM. Inpaint can reuse its third binding for optional
     // reconstructed color, retaining the GPU's propagated depth in alpha.
     const inpaintFromA = getCachedPrepBindGroup(bg.view, refinedDepth.view, plateSlot?.view);
@@ -799,7 +815,7 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     gpuDevice.queue.submit([cmd.finish()]);
   }
 
-  slot = parallaxPrepSlots[name] = { refinedKey, normalKey, refinedDepth, normalAo, bg, bgReady,
+  slot = parallaxPrepSlots[name] = { refinedKey, normalKey, refinedDepth, normalAo, actorMatte, bg, bgReady,
     plateSrc: needBgNow ? plateSrc : slot?.plateSrc };
   return slot;
 }
@@ -1366,12 +1382,12 @@ function syncShotPrepPair(
   let backPrep = null;
   let frontPrep = null;
   if (back && backDepth) {
-    backPrep = syncParallaxPrep("back", back, backDepth, backDepthMeta, { needBg: backNeedBg, sceneSegView: backSegView, normalSlot: backNormal, plate: backPlate, encoder });
+    backPrep = syncParallaxPrep("back", back, backDepth, backDepthMeta, { needBg: backNeedBg, segments: backSegView, normalSlot: backNormal, plate: backPlate, encoder });
   }
   if (front && frontDepth) {
     frontPrep = front === back && frontDepth === backDepth && frontNormal === backNormal && frontPlate === backPlate && frontDepthMeta === backDepthMeta && backSegView === frontSegView && backPrep && (!frontNeedBg || backPrep.bgReady)
       ? backPrep
-      : syncParallaxPrep("front", front, frontDepth, frontDepthMeta, { needBg: frontNeedBg, sceneSegView: frontSegView, normalSlot: frontNormal, plate: frontPlate, encoder });
+      : syncParallaxPrep("front", front, frontDepth, frontDepthMeta, { needBg: frontNeedBg, segments: frontSegView, normalSlot: frontNormal, plate: frontPlate, encoder });
   }
   return { backPrep, frontPrep };
 }
@@ -1700,7 +1716,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   const { backPrep, frontPrep } = syncShotPrepPair(
     stillBack, stillFront, backDepth, frontDepth, backDepthMeta, frontDepthMeta,
     backCam, scene?.cam, pointer, encoder,
-    backPrepSeg?.view || null, frontPrepSeg?.view || null,
+    backPrepSeg, frontPrepSeg,
     backNormal, frontNormal,
     fading ? scene.backPlateImage : scene.plateImage, fading ? scene.plateImage : null,
     Boolean(diagnostic),
@@ -1844,7 +1860,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         pxRt = syncRenderTarget(`${prefix}Px${pxIndex}`, w, h, "rgba16float");
       }
       if (!reuse) {
-        const baseBind = getCachedBindGroup(stillSlot.view, count ? precomputedSeg.view : null, depthView, plateView, null, bgView, null, normalAoView, null);
+        const baseBind = getCachedBindGroup(stillSlot.view, count ? prepSlot.actorMatte.view : null, depthView, plateView, null, bgView, null, normalAoView, null);
         // Borrow B until the lens resolves into A. A stays immutable across all layer passes so
         // static-camera multi-layer shots reuse the focused base image without re-running fsBase/fsLens.
         if (lensPass) rtB = syncRenderTarget(`${prefix}B`, w, h, "rgba16float");

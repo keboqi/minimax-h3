@@ -287,6 +287,10 @@ During camera motion WebGPU projects SAM characters at their own depths over
 the reconstructed background. Existing masks and AI backgrounds work immediately.
 Characters at the same quantized depth share a plane. Shots without character
 masks or with more than 16 distinct character planes use depth-based parallax.
+The renderer checks gaps between parts of the same character against the
+depth map to keep held objects attached. It clears a wider area behind the
+moving silhouette to suppress stray outlines. These adjustments affect the
+preview and render without changing the saved SAM masks.
 
 Open **VFX Studio → Shot effects → Inspect** above the preview and move the
 pointer across the image. **SAM foreground** shows projected masks in white.
