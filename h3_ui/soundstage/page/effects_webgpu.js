@@ -83,6 +83,8 @@ const PREP_UNIFORM_SLOTS = MASK_SLOT + 2;
 
 let gpuState = "idle"; // "idle" | "probing" | "ready" | "unavailable"
 let gpuDevice = null;
+let liveInFlight = 0;
+const MAX_LIVE_INFLIGHT = 2;
 let gpuBindGroupLayout = null;
 let compileOverlay = null;
 let compileLayers = null;
@@ -519,6 +521,7 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           try { gpuUniformBuffer?.destroy?.(); } catch { /* ignore */ }
           try { gpuPrepUniformBuffer?.destroy?.(); } catch { /* ignore */ }
           gpuDevice = null;
+          liveInFlight = 0;
           gpuBindGroupLayout = null;
           compileOverlay = null;
           compileLayers = null;
@@ -1284,15 +1287,15 @@ function writeShotUniformSlot(slotIdx, {
 function scaleTargetDims(w, h, back, front, texMode, layerCount = 0) {
   if (texMode) {
     const stillMax = Math.max(back?.width || 0, back?.height || 0, front?.width || 0, front?.height || 0);
-    const baseMax = Math.max(1920, stillMax);
-    const maxDim = layerCount >= 4 ? Math.min(1920, baseMax) : Math.min(2560, baseMax);
+    const baseMax = Math.max(1600, stillMax);
+    const maxDim = layerCount >= 3 ? Math.min(1600, baseMax) : Math.min(1920, baseMax);
     const rawDpr = globalThis.devicePixelRatio || 1;
-    const dprCap = layerCount >= 4 ? Math.min(rawDpr, 1.75) : Math.min(rawDpr, 2.0);
+    const dprCap = layerCount >= 3 ? Math.min(rawDpr, 1.25) : Math.min(rawDpr, 1.5);
     const ratio = Math.min(dprCap, maxDim / Math.max(1, w, h));
     return [Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio))];
   }
   const rawDpr = globalThis.devicePixelRatio || 1;
-  const ratio = Math.min(Math.min(rawDpr, 2.0), 1920 / Math.max(1, w, h));
+  const ratio = Math.min(Math.min(rawDpr, 1.5), 1600 / Math.max(1, w, h));
   return [Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio))];
 }
 
@@ -1779,6 +1782,12 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     ensureLayerPipelines();
     return false;
   }
+  const isLive = !scene?.exportSize && !scene?.exportMode;
+  // Prevent GPU command-queue backpressure during live playback: if 2 frames are already
+  // queued on the GPU, keep presenting the latest completed frame instead of stalling the browser.
+  if (isLive && liveInFlight >= MAX_LIVE_INFLIGHT && gpuCanvasByHost.get(hostCanvas)) {
+    return true;
+  }
   const fading = Boolean(scene?.fading && (scene?.fadeMix ?? 1) < 1);
   const backSrc = readyStill(scene?.stillBack);
   const frontSrc = fading && readyStill(scene.stillFront);
@@ -2092,6 +2101,13 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       seconds,
     });
     gpuDevice.queue.submit([encoder.finish()]);
+    if (isLive && typeof gpuDevice.queue.onSubmittedWorkDone === "function") {
+      liveInFlight++;
+      const trackedDevice = gpuDevice;
+      trackedDevice.queue.onSubmittedWorkDone().finally(() => {
+        if (gpuDevice === trackedDevice) liveInFlight = Math.max(0, liveInFlight - 1);
+      });
+    }
 
     if (diagnostic) scene.onLayerDiagnostic?.(finalBack.count, finalBack.hasPlate);
     temporalHistory = nextHistory;

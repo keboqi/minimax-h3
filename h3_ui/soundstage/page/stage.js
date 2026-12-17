@@ -138,7 +138,8 @@ export function paintStage({back, front, overlay, hyperframe, videoWrap, exportS
     const progress = Math.max(0, Math.min(1, elapsed / Math.max(0.001, shot.end - shot.start)));
     const backElapsed = fading ? time - background.start : 0;
     const backProgress = fading ? Math.max(0, Math.min(1, backElapsed / Math.max(0.001, background.end - background.start))) : 0;
-    let depthMeta = shot.depth_meta
+    const runFx = Boolean(enabled || interaction?.layerDiagnostic);
+    let depthMeta = runFx && shot.depth_meta
       ? (focusOn
         ? resolveShotFocusDepthMeta(
           shot.depth_meta,
@@ -154,7 +155,7 @@ export function paintStage({back, front, overlay, hyperframe, videoWrap, exportS
     if (depthMeta && interaction?.parallax === false && !explicit3dMove(effects)) {
       depthMeta = {...depthMeta, parallax_scale: 0};
     }
-    let backDepthMeta = fading && background.depth_meta
+    let backDepthMeta = runFx && fading && background.depth_meta
       ? (focusOn
         ? resolveShotFocusDepthMeta(
           background.depth_meta,
@@ -170,13 +171,14 @@ export function paintStage({back, front, overlay, hyperframe, videoWrap, exportS
       backDepthMeta = {...backDepthMeta, parallax_scale: 0};
     }
     const pointer = enabled ? (interaction?.pointer ?? null) : null;
-    const isOpticalTrans = fading && transition !== "cut" && transition !== "dissolve";
+    const effectiveTransition = runFx ? transition : (fading ? "dissolve" : "cut");
+    const isOpticalTrans = runFx && fading && transition !== "cut" && transition !== "dissolve";
     paintEffects(overlay, effects, elapsed, (backend) => {
       showBackend?.(backend, Boolean(
         effects.length || backEffects.length || depthMeta?.focus_z || backDepthMeta?.focus_z || pointer || isOpticalTrans
       ));
     }, {
-      exportSize, stageSize, shotIndex: shot.index, cam, stillBack: back, stillFront: front, fading, fadeMix, transition,
+      exportSize, stageSize, shotIndex: shot.index, cam, stillBack: back, stillFront: front, fading, fadeMix, transition: effectiveTransition,
       progress, backProgress,
       cueElapsed: cueElapsed(shot.cues.flash, time),
       lightningCueElapsed: lightningCueElapsed(shot.cues.lightning, time),

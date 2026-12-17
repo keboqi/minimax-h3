@@ -476,7 +476,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
                   ? null
                   : h("strong", {
                       class: "gd-multi-speaker",
-                      style: `color:${speakerAccentColor(line.speaker)}`,
+                      style: { color: speakerAccentColor(line.speaker) },
                     }, `${line.speaker}: `),
                 h("span", { class: "gd-multi-text" }, ...wordNodes(line)),
               ),

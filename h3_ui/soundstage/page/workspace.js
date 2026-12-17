@@ -51,9 +51,13 @@ export function startWorkspace() {
       if (value === undefined || value === null || value === false) continue;
       if (key === "class") element.className = value;
       else if (key === "style") {
-        for (const [name, setting] of Object.entries(value)) {
-          if (name.startsWith("--")) element.style.setProperty(name, String(setting));
-          else element.style[name] = setting;
+        if (typeof value === "string") {
+          element.style.cssText = value;
+        } else {
+          for (const [name, setting] of Object.entries(value)) {
+            if (name.startsWith("--")) element.style.setProperty(name, String(setting));
+            else element.style[name] = setting;
+          }
         }
       }
       else if (key.startsWith("on")) element.addEventListener(key.slice(2), value);
@@ -887,18 +891,22 @@ export function startWorkspace() {
     });
     const hostStatus = dialogueActive && dialogueStage.status();
     const duration = result.duration || mix.duration || 0;
+    const playheadPct = duration > 0 ? `${Math.round(Math.min(100, time / duration * 100) * 20) / 20}%` : "";
     const playhead = $("playhead");
     if (playhead && duration > 0) {
-      playhead.hidden = false;
-      playhead.style.left = `${Math.min(100, time / duration * 100)}%`;
+      if (playhead.hidden) playhead.hidden = false;
+      if (playhead.style.left !== playheadPct) playhead.style.left = playheadPct;
     }
     const compactPlayhead = $("compact-playhead");
     if (compactPlayhead && duration > 0) {
-      compactPlayhead.hidden = false;
-      compactPlayhead.style.left = `${Math.min(100, time / duration * 100)}%`;
+      if (compactPlayhead.hidden) compactPlayhead.hidden = false;
+      if (compactPlayhead.style.left !== playheadPct) compactPlayhead.style.left = playheadPct;
     }
     const clockText = $("clock");
-    if (clockText) clockText.textContent = `${clock(time)} / ${clock(duration)}`;
+    if (clockText) {
+      const nextClock = `${clock(time)} / ${clock(duration)}`;
+      if (clockText.textContent !== nextClock) clockText.textContent = nextClock;
+    }
     const status = $("playback-status");
     const message = playback.status() || hostStatus?.message || "";
     if (status && status.textContent !== message) {
@@ -989,9 +997,14 @@ export function startWorkspace() {
     if (following) return;
     following = true;
     const frame = () => {
-      sync();
-      following = (!mix.paused && mix.readyState >= 3) || (!takeAudio.paused && takeAudio.readyState >= 3);
-      if (following) requestAnimationFrame(frame);
+      try {
+        sync();
+      } catch (err) {
+        console.error("[soundstage] sync frame error:", err);
+      } finally {
+        following = (!mix.paused && mix.readyState >= 3) || (!takeAudio.paused && takeAudio.readyState >= 3);
+        if (following) requestAnimationFrame(frame);
+      }
     };
     requestAnimationFrame(frame);
   }

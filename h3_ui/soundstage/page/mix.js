@@ -396,6 +396,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         return h("div", {
           class: "dialogue-tune-controls",
           id: "dialogue-tune-controls",
+          hidden: false,
           role: "group",
           "aria-label": "Dialogue avatar size and box opacity",
         },
