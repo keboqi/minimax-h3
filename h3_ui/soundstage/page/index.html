@@ -66,7 +66,7 @@ try {
       <div class="mini-player" id="mini-player" hidden>
         <button type="button" class="btn btn-small btn-icon" id="mini-play" aria-label="Play or pause mix">▶</button>
         <span class="num small" id="mini-clock">0:00</span>
-        <button type="button" class="btn btn-small" id="mini-open" title="Jump to Timeline">Timeline</button>
+        <button type="button" class="btn btn-small" id="mini-open" title="Jump to Stage">Stage</button>
       </div>
       <span class="spacer"></span>
       <span id="gpu" class="gpu"></span>
@@ -126,7 +126,7 @@ try {
       <span class="step-arrow" aria-hidden="true"></span>
       <button type="button" class="step" id="step-timeline" data-screen="timeline">
         <span class="step-dot" aria-hidden="true">5</span>
-        <span class="step-text"><strong>Timeline</strong><span id="timeline-summary"></span></span>
+        <span class="step-text"><strong>Stage</strong><span id="timeline-summary"></span></span>
       </button>
       <span class="spacer"></span>
       <span class="kbd-hints muted small num" id="kbd-hints" hidden>Space Play · ←/→ 5s · J/K Lines · C Captions</span>
@@ -194,7 +194,7 @@ try {
           <button type="button" class="syntax-chip" data-insert='<sound name="ambience" loop="true">Soft room tone</sound>' title="Insert sound tag"><code class="tok-sound">&lt;sound&gt;</code> sound</button>
           <span class="spacer"></span>
           <span id="code-hint">Or paste any text and let the writer script it.</span>
-          <span id="visual-hint" hidden>Click to select; double-click a line or sound to jump to Timeline; click badges to open Speech tracks or Cast &amp; sounds.</span>
+          <span id="visual-hint" hidden>Click to select; double-click a line or sound to jump to Stage; click badges to open Speech tracks or Cast &amp; sounds.</span>
         </div>
       </section>
       <aside class="side writer-col" id="writer-col" aria-label="Script writer">
@@ -277,7 +277,7 @@ try {
           <div class="card-head">
             <h2 id="voices-title">Voices <span class="muted" id="voices-count"></span></h2>
             <span class="spacer"></span>
-            <span class="muted small">Double-click a voice to jump to Timeline</span>
+            <span class="muted small">Double-click a voice to jump to Stage</span>
           </div>
           <div class="cast-grid" id="cast-grid"></div>
         </section>
@@ -298,11 +298,11 @@ try {
             <div class="card-foot">
               <button type="button" class="btn btn-small" id="add-sound">Add sound</button>
               <span class="spacer"></span>
-              <span class="muted small">Double-click a sound to jump to Timeline</span>
+              <span class="muted small">Double-click a sound to jump to Stage</span>
             </div>
           </section>
           <section class="card music-card" id="cast-music-card" aria-labelledby="music-card-title">
-            <div class="card-head music-card-head" id="cast-music-head" title="Double-click to jump to Background music on Timeline">
+            <div class="card-head music-card-head" id="cast-music-head" title="Double-click to jump to Background music on Stage">
               <h2 id="music-card-title">Background music</h2>
               <span class="spacer"></span>
               <label class="check music-enable-check"><input type="checkbox" id="music-enabled"> Enable music</label>
@@ -421,7 +421,7 @@ try {
       <button type="button" class="btn" id="cast-interrupt" hidden>Interrupt</button>
       <button type="button" class="btn btn-primary" id="make-missing" hidden>Make the missing</button>
       <button type="button" class="btn" id="to-mix" hidden>Speech tracks</button>
-      <button type="button" class="btn" id="to-timeline" hidden>Open Timeline</button>
+      <button type="button" class="btn" id="to-timeline" hidden>Open Stage</button>
       <button type="button" class="btn" id="video-interrupt" hidden>Interrupt</button>
       <button type="button" class="btn" id="auto-generate-videos" hidden>Auto-generate videos</button>
       <button type="button" class="btn" id="plan-shots" hidden>Plan shots</button>

@@ -398,7 +398,7 @@ export function createGenerationCenter({
           ? `${info.visuals.preset || "Style"}${info.videoSlots.enabled ? ` · ${info.videoSlots.ready}/${info.videoSlots.enabled} videos` : ""}`
           : "Plan shots to start")) : null,
       h("button", {type: "button", class: `gen-tile is-${info.speech.ready ? "ready" : "idle"}`, onclick: closeAnd(() => show("timeline"))},
-        h("span", {class: "gen-tile-step"}, "5 · Timeline"),
+        h("span", {class: "gen-tile-step"}, "5 · Stage"),
         h("strong", {class: "num"}, info.speech.ready ? "Master view" : "Waiting"),
         h("span", {class: "muted small"}, info.exportInfo.hasLatest
           ? (info.exportInfo.current ? `Media export up to date (${info.exportInfo.resolution})` : "Media export outdated")

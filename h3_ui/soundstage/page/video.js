@@ -989,7 +989,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
           onchange: (e) => editShot({index: row.index, hyperframe: {brief: e.target.value}}),
         })),
       h("div", {class: "shot-slot-actions"},
-        h("button", {type: "button", class: "btn btn-small btn-primary", onclick: () => motionStudio.openMotionStudio(row.index, {tab: "params"})}, "Open Motion Studio"),
+        mode !== "motion" ? h("button", {type: "button", class: "btn btn-small btn-primary", onclick: () => motionStudio.openMotionStudio(row.index, {tab: "params"})}, "Motion Studio") : null,
         h("button", {type: "button", class: "btn btn-small", onclick: () => motionStudio.openMotionStudio(row.index, {tab: "ai"})}, "AI Direct"),
         h("button", {type: "button", class: "btn btn-small", onclick: () => motionStudio.openMotionStudio(row.index, {tab: "source"})}, "Source"))) : null;
 
@@ -1078,9 +1078,9 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
       h("div", {class: "shot-inspector-foot"},
         state.project.result ? h("button", {
           type: "button", class: "btn",
-          title: `Jump to Shot ${row.index + 1} on Timeline`,
+          title: `Jump to Shot ${row.index + 1} on Stage`,
           onclick: () => focusTimelineShot(row.index),
-        }, "Timeline") : null,
+        }, "Stage") : null,
         mode === "motion"
           ? h("button", {type: "button", class: "btn btn-primary", disabled: busy,
                          onclick: () => motionStudio.openMotionStudio(row.index, {tab: "video"})}, "Open Motion Studio")
@@ -1422,20 +1422,21 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     main.replaceChildren(h("div", {class: "card-head"}, views, filter, h("span", {class: "spacer"}),
       !looks && video.effect_enhancement?.shots.length ? h("button", {type: "button", class: "btn btn-small",
         "aria-haspopup": "dialog", "aria-controls": "effect-pass-dialog",
-        onclick: () => effectPass.open()}, "Enhance visual effects") : null,
+        onclick: () => effectPass.open()}, "Enhance VFX") : null,
       looks ? h("span", {class: "muted small"}, "Drawn once as references; shots that mention one match it.")
-        : [
-            enabledVideoCount(rows) ? h("button", {
-              type: "button", class: "btn btn-small",
-              disabled: videoRunning() || !state.boot?.gpu,
-              title: state.boot?.gpu
-                ? "Generate every enabled shot video slot from scratch with MiniMax H3"
-                : "Video generation needs Studio GPU",
-              onclick: () => generateVideos("all"),
-            }, "Generate every video again") : null,
-            rows.length ? h("button", {type: "button", class: "btn btn-small", disabled: videoRunning() || !canDraw() || (!state.project.result && !isApiEngine(video.engine)),
-                                         title: "Draw every shot from scratch, with new portraits", onclick: () => drawImages("all")}, "Draw every shot again") : null,
-          ]), body);
+        : (rows.length ? h("details", {class: "menu shot-batch-menu"},
+            h("summary", {class: "btn btn-small"}, "Batch redraw ▾"),
+            h("div", {class: "menu-items"},
+              enabledVideoCount(rows) ? h("button", {
+                type: "button",
+                disabled: videoRunning() || !state.boot?.gpu,
+                title: state.boot?.gpu
+                  ? "Generate every enabled shot video slot from scratch with MiniMax H3"
+                  : "Video generation needs Studio GPU",
+                onclick: () => generateVideos("all"),
+              }, "Generate every video again") : null,
+              h("button", {type: "button", disabled: videoRunning() || !canDraw() || (!state.project.result && !isApiEngine(video.engine)),
+                title: "Draw every shot from scratch, with new portraits", onclick: () => drawImages("all")}, "Draw every shot again"))) : null)), body);
     renderInspector(rows);
     renderSettings({patch});
   }

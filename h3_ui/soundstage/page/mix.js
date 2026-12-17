@@ -263,7 +263,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     }
     bar.replaceChildren(
       h("div", {class: "tl-sel-info"},
-        h("span", {class: "tl-sel-tag is-shot"}, "Master Timeline"),
+        h("span", {class: "tl-sel-tag is-shot"}, "Master Stage"),
         h("span", {class: "muted small"}, `${result.lines.length} lines · ${result.sounds.length} sounds${planRows.length ? ` · ${planRows.length} shots` : ""} · Click any clip to quick-jump, or double-click clips & lane headers to jump directly.`)),
       h("div", {class: "tl-sel-jumps"},
         h("button", {type: "button", class: "btn btn-small", onclick: () => show("script")}, "1 Script"),
@@ -595,9 +595,9 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
       type: "button",
       class: "btn btn-small",
       id: "player-open-timeline",
-      title: "Open full multi-track Timeline tab",
+      title: "Open Master Stage & Export",
       onclick: () => show("timeline"),
-    }, "Open Timeline") : null;
+    }, "Open Stage") : null;
     const playButton = h("button", {type: "button", class: "play", id: "play", "aria-label": "Play",
                                     onclick: () => playback.toggle()}, svg(ICONS.play, 18, true));
     const rateButton = h("button", {
@@ -624,19 +624,21 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         openTimelineBtn,
         state.screen === "timeline" && showingVideo && source === "stills" ? exportButton() : null,
         state.screen === "timeline" && showingVideo ? videoFileButton() : null,
-        state.screen === "timeline" ? h("a", {class: "btn btn-small", href: mixAudioUrl(API, state.project.name, result.version), download: result.file,
-                title: "Download mix audio"}, showingVideo ? "Download audio" : "Download") : null,
-        state.screen === "timeline" && result.lines?.length
-          ? h("a", {class: "btn btn-small", href: `${API}${named("/subtitles?format=srt")}`, title: "Download SRT subtitles"}, "SRT")
-          : null,
-        state.screen === "timeline" ? h("button", {
-          type: "button",
-          class: "btn btn-small",
-          id: "clear-history-takes",
-          disabled: isRunning(),
-          title: "Remove unused history takes from disk while keeping this mix's takes and Media outputs",
-          onclick: () => clearHistoryTakes(),
-        }, "Clean takes") : null));
+        state.screen === "timeline" ? h("details", {class: "menu stage-more-menu"},
+          h("summary", {class: "btn btn-small", title: "Download audio, SRT subtitles, or clean unused takes"}, "More ▾"),
+          h("div", {class: "menu-items"},
+            h("a", {class: "menu-link-item", href: mixAudioUrl(API, state.project.name, result.version), download: result.file,
+              title: "Download mix audio"}, showingVideo ? "Download audio" : "Download"),
+            result.lines?.length
+              ? h("a", {class: "menu-link-item", href: `${API}${named("/subtitles?format=srt")}`, title: "Download SRT subtitles"}, "Download SRT subtitles")
+              : null,
+            h("button", {
+              type: "button",
+              id: "clear-history-takes",
+              disabled: isRunning(),
+              title: "Remove unused history takes from disk while keeping this mix's takes and Media outputs",
+              onclick: () => clearHistoryTakes(),
+            }, "Clean unused takes"))) : null));
     let stage = null;
     if (showingVideo) {
       const playing = () => playback.toggle();
@@ -1209,8 +1211,9 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
       h("span", {class: "chain-sep", "aria-hidden": "true"}, "→"),
       h("span", {class: "chain-link is-current"}, take ? `3 Take · ${STATUS_LABELS[take.status] || take.status}` : "3 Speech"),
       h("span", {class: "chain-sep", "aria-hidden": "true"}, "→"),
-      h("button", {type: "button", class: "chain-link", title: "Jump to this line on Timeline", onclick: () => focusTimelineClip(`.clip[data-line="${state.picked}"]`)}, "5 Timeline"),
-      coveringShot ? h("button", {type: "button", class: "chain-link", title: `Open Shot #${coveringShot.index + 1} in Visual shots`, onclick: () => openShot(coveringShot.index)}, `4 Shot #${coveringShot.index + 1}`) : null);
+      coveringShot ? h("button", {type: "button", class: "chain-link", title: `Open Shot #${coveringShot.index + 1} in Visual shots`, onclick: () => openShot(coveringShot.index)}, `4 Shot #${coveringShot.index + 1}`) : null,
+      coveringShot ? h("span", {class: "chain-sep", "aria-hidden": "true"}, "→") : null,
+      h("button", {type: "button", class: "chain-link", title: "Jump to this line on Stage", onclick: () => focusTimelineClip(`.clip[data-line="${state.picked}"]`)}, "5 Stage"));
     const castRefBox = castSpeaker ? h("div", {class: "inspector-cast-ref"},
       h("div", {class: "inspector-cast-ref-info"},
         h("span", {class: "label"}, "Cast reference voice"),

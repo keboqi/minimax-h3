@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Soundstage — 2 · Cast, Voices &amp; Sounds</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap">
+  <style>
+    body { margin: 0; background: #0E1013; color: #F2F4F8; font-family: 'Inter', system-ui, -apple-system, sans-serif; }
+    a { color: #CBD5E1; text-decoration: none; }
+    a:hover { color: #F8FAFC; }
+    * { box-sizing: border-box; }
+    button { font-family: inherit; cursor: pointer; }
+  </style>
+</helmet>
+
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: #0E1013; color: #F2F4F8; font-family: 'Inter', system-ui, sans-serif;">
+
+  <!-- Consolidated Studio Header -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 7px 14px; background: #13161B; border-bottom: 1px solid #242A36;">
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <div style="width: 28px; height: 28px; border-radius: 7px; background: #1A2029; border: 1px solid #2C3444; display: flex; align-items: center; justify-content: center; color: {{accent}};">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 14v-4M8 17V7M12 20V4M16 16V8M20 14v-4"></path>
+        </svg>
+      </div>
+      <span style="font-size: 13px; font-weight: 700; color: #F8FAFC;">Signal Above the Storm</span>
+    </div>
+
+    <nav aria-label="Production stages" style="display: flex; flex-wrap: wrap; align-items: center; gap: 3px; margin-left: auto; margin-right: auto; padding: 3px; border-radius: 9px; background: #0C0E11; border: 1px solid #222731;">
+      <a href="ScriptStudio.dc.html" style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; color: #A3AEBE;">
+        <span style="width: 6px; height: 6px; border-radius: 50%; background: #34D399;"></span>
+        <span>1 Script</span>
+      </a>
+      <a href="CastAssets.dc.html" aria-current="page" style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 11px; border-radius: 6px; font-size: 12px; font-weight: 700; background: #1D232F; color: #F8FAFC; border: 1px solid #323B4E;">
+        <span style="width: 6px; height: 6px; border-radius: 50%; background: {{accent}};"></span>
+        <span>2 Cast</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: #FCD34D;">6·16</span>
+      </a>
+      <a href="SpeechTracks.dc.html" style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; color: #A3AEBE;">
+        <span style="width: 6px; height: 6px; border-radius: 50%; background: #34D399;"></span>
+        <span>3 Speech</span>
+      </a>
+      <a href="VisualShots.dc.html" style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; color: #A3AEBE;">
+        <span style="width: 6px; height: 6px; border-radius: 50%; background: #34D399;"></span>
+        <span>4 Shots</span>
+      </a>
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; color: #A3AEBE;">
+        <span style="width: 6px; height: 6px; border-radius: 50%; background: #38BDF8;"></span>
+        <span>5 Stage</span>
+      </a>
+    </nav>
+
+    <div style="display: flex; align-items: center; gap: 7px;">
+      <button type="button" style="padding: 5px 10px; border-radius: 7px; border: 1px solid #2A3140; background: #171B22; color: #E2E8F0; font-size: 12px; font-weight: 600;">Voice Library</button>
+      <a href="SpeechTracks.dc.html" style="padding: 5px 12px; border-radius: 7px; background: {{accent}}; color: #0E1013; font-size: 12px; font-weight: 700;">Next: speech tracks</a>
+    </div>
+  </header>
+
+  <!-- Sub-toolbar: Status pills, View Filter, Speaker Group -->
+  <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 14px; background: #101318; border-bottom: 1px solid #1E242E;">
+    <span style="padding: 3px 9px; border-radius: 999px; background: #142A20; border: 1px solid #1F4733; color: #6EE7B7; font-size: 11.5px; font-weight: 700;">Voices 6/6</span>
+    <span style="padding: 3px 9px; border-radius: 999px; background: #142A20; border: 1px solid #1F4733; color: #6EE7B7; font-size: 11.5px; font-weight: 700;">Sounds 16/16</span>
+
+    <div role="group" aria-label="Cast view filter" style="display: inline-flex; padding: 2px; border-radius: 8px; background: #0B0D11; border: 1px solid #222834;">
+      <button type="button" onClick="{{ showAll }}" style="padding: 4px 10px; border: 0; border-radius: 6px; font-size: 12px; font-weight: 600; background: {{ allBg }}; color: {{ allInk }};">Split view</button>
+      <button type="button" onClick="{{ showVoices }}" style="padding: 4px 10px; border: 0; border-radius: 6px; font-size: 12px; font-weight: 600; background: {{ voicesBg }}; color: {{ voicesInk }};">Voices</button>
+      <button type="button" onClick="{{ showSounds }}" style="padding: 4px 10px; border: 0; border-radius: 6px; font-size: 12px; font-weight: 600; background: {{ soundsBg }}; color: {{ soundsInk }};">Sounds &amp; music</button>
+    </div>
+
+    <div style="margin-left: auto; display: flex; align-items: center; gap: 8px; font-size: 12px; color: #9AA3B2;">
+      <span>Saved to</span>
+      <span style="padding: 4px 9px; border-radius: 6px; border: 1px solid #2A3242; background: #161A22; color: #F8FAFC; font-weight: 600;">Global ▾</span>
+      <button type="button" style="padding: 4px 9px; border-radius: 6px; border: 1px solid #2A3242; background: #161A22; color: #CBD5E1; font-size: 12px; font-weight: 600;">New group</button>
+    </div>
+  </div>
+
+  <!-- 3-Column Split: Voices | Sounds & Music | Slot Editor -->
+  <div style="flex: 1; display: flex; flex-wrap: wrap; min-height: 0;">
+
+    <!-- Column 1: 6 Cast Voices (non-truncated headers!) -->
+    <sc-if value="{{ showVoicesSec }}" hint-placeholder-val="{{ true }}">
+      <section aria-label="Cast voices" style="flex: 1 1 460px; min-width: 340px; padding: 14px; border-right: 1px solid #222731; display: flex; flex-direction: column; gap: 10px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 15px; font-weight: 700; color: #F8FAFC;">Voices <span style="color: #8B95A5; font-weight: 500;">6 of 6 ready</span></h1>
+          <button type="button" style="padding: 4px 10px; border-radius: 6px; border: 1px solid #2C3444; background: #181D26; color: #E2E8F0; font-size: 11.5px; font-weight: 600;">+ Add speaker</button>
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 10px;">
+          <sc-for list="{{ castCards }}" as="c" hint-placeholder-count="6">
+            <button type="button" onClick="{{ c.pick }}" style="text-align: left; padding: 11px 12px; border-radius: 10px; border: 1.5px solid {{ c.border }}; background: {{ c.bg }}; display: flex; flex-direction: column; gap: 8px;">
+              <!-- Clean Header: Full Name + Avatar (no truncation!) -->
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <div style="width: 30px; height: 30px; border-radius: 8px; background: #1D2330; border: 1.5px solid {{ c.dot }}; display: flex; align-items: center; justify-content: center; font-family: 'Space Grotesk', sans-serif; font-size: 11.5px; font-weight: 700; color: #F8FAFC; flex-shrink: 0;">{{ c.initials }}</div>
+                <div style="min-width: 0; flex: 1;">
+                  <div style="font-size: 13.5px; font-weight: 700; color: #F8FAFC;">{{ c.name }}</div>
+                  <div style="font-size: 11px; color: #9AA3B2; font-family: 'JetBrains Mono', monospace;">{{ c.lines }} lines · {{ c.lines }} in mix</div>
+                </div>
+                <span style="width: 24px; height: 24px; border-radius: 50%; background: #1C2330; border: 1px solid #2D3648; display: flex; align-items: center; justify-content: center; color: #E2E8F0; font-size: 10px;">▶</span>
+              </div>
+              <!-- Colored Waveform Bar -->
+              <div style="height: 18px; border-radius: 5px; background: #0D1015; border: 1px solid #1E2430; display: flex; align-items: center; gap: 2px; padding: 0 6px; overflow: hidden;">
+                <span style="flex: 1; height: 6px; border-radius: 2px; background: {{ c.dot }}; opacity: 0.7;"></span>
+                <span style="flex: 1; height: 12px; border-radius: 2px; background: {{ c.dot }};"></span>
+                <span style="flex: 1; height: 8px; border-radius: 2px; background: {{ c.dot }}; opacity: 0.8;"></span>
+                <span style="flex: 1; height: 14px; border-radius: 2px; background: {{ c.dot }};"></span>
+                <span style="flex: 1; height: 9px; border-radius: 2px; background: {{ c.dot }}; opacity: 0.75;"></span>
+                <span style="flex: 1; height: 11px; border-radius: 2px; background: {{ c.dot }};"></span>
+                <span style="flex: 1; height: 5px; border-radius: 2px; background: {{ c.dot }}; opacity: 0.6;"></span>
+              </div>
+              <div style="display: flex; align-items: center; justify-content: space-between; font-size: 11px;">
+                <span style="color: #6EE7B7; font-weight: 600;">● Voice ready</span>
+                <span style="color: #8B95A5;">Own clip</span>
+              </div>
+            </button>
+          </sc-for>
+        </div>
+      </section>
+    </sc-if>
+
+    <!-- Column 2: Sounds (16 of 16) + Background Music -->
+    <sc-if value="{{ showSoundsSec }}" hint-placeholder-val="{{ true }}">
+      <section aria-label="Sounds and background music" style="flex: 1 1 400px; min-width: 320px; padding: 14px; border-right: 1px solid #222731; display: flex; flex-direction: column; gap: 12px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+          <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 15px; font-weight: 700; color: #F8FAFC;">Sounds <span style="color: #8B95A5; font-weight: 500;">16 of 16 ready</span></h2>
+          <div style="display: inline-flex; padding: 2px; border-radius: 7px; background: #0C0E12; border: 1px solid #222834; font-size: 11.5px;">
+            <span style="padding: 3px 8px; border-radius: 5px; background: #232A36; color: #F8FAFC; font-weight: 700;">All</span>
+            <span style="padding: 3px 8px; color: #9AA3B2;">Loop</span>
+            <span style="padding: 3px 8px; color: #9AA3B2;">One-shot</span>
+            <span style="padding: 3px 8px; color: #9AA3B2;">Missing</span>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 6px; flex: 1;">
+          <sc-for list="{{ soundRows }}" as="sr" hint-placeholder-count="7">
+            <div style="display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; background: #141820; border: 1px solid #222835;">
+              <span style="color: #9AA3B2; font-size: 10px;">▶</span>
+              <span style="font-size: 12.5px; font-weight: 600; color: #F2F4F8; flex: 1;">{{ sr.name }} <span style="color: #64748B; font-family: 'JetBrains Mono', monospace; font-size: 11px;">{{ sr.uses }}</span></span>
+              <span style="font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 5px; background: {{ sr.kindBg }}; color: {{ sr.kindInk }};">{{ sr.kind }}</span>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #9AA3B2; width: 32px; text-align: right;">{{ sr.len }}</span>
+              <span style="font-size: 11px; font-weight: 600; color: #6EE7B7;">● Ready</span>
+            </div>
+          </sc-for>
+        </div>
+
+        <!-- Background Music Footer Card -->
+        <div style="padding: 11px 13px; border-radius: 10px; background: #141820; border: 1px solid #232A37; display: flex; align-items: center; justify-content: space-between;">
+          <div>
+            <div style="font-family: 'Space Grotesk', sans-serif; font-size: 13.5px; font-weight: 700; color: #F8FAFC;">Background music</div>
+            <div style="font-size: 11.5px; color: #8B95A5;">Optional music bed with automatic dialogue ducking</div>
+          </div>
+          <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: #CBD5E1; cursor: pointer;">
+            <input type="checkbox" style="width: 15px; height: 15px; accent-color: {{accent}};" />
+            <span>Enable music</span>
+          </label>
+        </div>
+      </section>
+    </sc-if>
+
+    <!-- Column 3: Reorganized Slot Editor -->
+    <aside aria-label="Voice slot editor" style="flex: 0 1 350px; min-width: 300px; background: #13161C; padding: 14px; display: flex; flex-direction: column; gap: 12px;">
+      <div style="display: flex; align-items: center; justify-content: space-between; padding-bottom: 10px; border-bottom: 1px solid #222834;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <span style="width: 9px; height: 9px; border-radius: 50%; background: {{ activeDot }};"></span>
+          <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 16px; font-weight: 700; color: #F8FAFC;">{{ activeName }}</h2>
+        </div>
+        <span style="font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: #142A20; color: #6EE7B7;">Voice ready</span>
+      </div>
+
+      <!-- Compact Reference Clip Player -->
+      <div style="display: flex; align-items: center; gap: 10px; padding: 8px 11px; border-radius: 8px; background: #0E1116; border: 1px solid #222834;">
+        <button type="button" aria-label="Play reference voice" style="width: 28px; height: 28px; border-radius: 50%; border: 0; background: {{accent}}; color: #0E1013; font-size: 11px; font-weight: 700;">▶</button>
+        <div style="flex: 1; height: 4px; border-radius: 999px; background: #232A36; overflow: hidden;"><div style="width: 34%; height: 100%; background: {{accent}};"></div></div>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #9AA3B2;">0:00 / 0:17</span>
+      </div>
+
+      <!-- Virtual Host Avatar Binding -->
+      <div style="padding: 11px 12px; border-radius: 10px; background: #171B23; border: 1px solid #252C39; display: flex; flex-direction: column; gap: 8px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <span style="font-size: 12px; font-weight: 700; color: #E2E8F0;">Virtual Host Avatar</span>
+          <div style="display: flex; align-items: center; gap: 10px; font-size: 11.5px; color: #CBD5E1;">
+            <label style="display: inline-flex; align-items: center; gap: 4px;"><input type="checkbox" checked="checked" style="accent-color: {{accent}};" />Show</label>
+            <label style="display: inline-flex; align-items: center; gap: 4px;"><input type="checkbox" style="accent-color: {{accent}};" />Flip</label>
+          </div>
+        </div>
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <div style="width: 44px; height: 44px; border-radius: 9px; background: #1D2534; border: 1px solid #38BDF8; display: flex; align-items: center; justify-content: center; color: #7DD3FC; font-weight: 700; font-size: 13px;">{{ activeInitials }}</div>
+          <div style="flex: 1; min-width: 0;">
+            <div style="font-size: 12.5px; font-weight: 700; color: #F8FAFC;">{{ activeAvatar }}</div>
+            <div style="font-size: 11px; color: #8B95A5;">Lip-sync ready · Stage PiP</div>
+          </div>
+          <button type="button" style="padding: 5px 9px; border-radius: 6px; border: 1px solid #2E3646; background: #1B212E; color: #E2E8F0; font-size: 11.5px; font-weight: 600;">Choose…</button>
+        </div>
+      </div>
+
+      <!-- Voice Source Tabs -->
+      <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; padding: 3px; border-radius: 8px; background: #0C0E12; border: 1px solid #222834;">
+        <button type="button" style="padding: 5px 4px; border: 0; border-radius: 5px; background: #232A36; color: #F8FAFC; font-size: 11.5px; font-weight: 700;">Describe</button>
+        <button type="button" style="padding: 5px 4px; border: 0; border-radius: 5px; background: transparent; color: #9AA3B2; font-size: 11.5px; font-weight: 600;">Upload clip</button>
+        <button type="button" style="padding: 5px 4px; border: 0; border-radius: 5px; background: transparent; color: #9AA3B2; font-size: 11.5px; font-weight: 600;">Saved voice</button>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 5px;">
+        <label for="voice-desc" style="font-size: 11.5px; font-weight: 600; color: #9AA3B2;">Voice description</label>
+        <textarea id="voice-desc" rows="4" style="width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid #2A3242; background: #0D1015; color: #F2F4F8; font-family: inherit; font-size: 12.5px; line-height: 1.45;">{{ activePrompt }}</textarea>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 5px;">
+        <label for="voice-line" style="font-size: 11.5px; font-weight: 600; color: #9AA3B2;">Sample line it reads</label>
+        <input id="voice-line" type="text" value="The stone radio observatory above the northern headland." style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid #2A3242; background: #0D1015; color: #E2E8F0; font-size: 12px;" />
+      </div>
+
+      <button type="button" style="margin-top: auto; width: 100%; padding: 9px 12px; border-radius: 8px; border: 0; background: {{accent}}; color: #0E1013; font-size: 12.5px; font-weight: 700;">Regenerate Reference Voice</button>
+    </aside>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#F59E0B","options":["#F59E0B","#38BDF8","#10B981","#F43F5E"]},"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      filter: 'all',
+      selected: 'narrator'
+    };
+  }
+
+  renderVals() {
+    var accent = this.props.accent ?? '#F59E0B';
+    var self = this;
+    var f = this.state.filter;
+    var sel = this.state.selected;
+
+    var rawCast = [
+      { id: 'narrator', initials: 'NR', name: 'narrator', dot: '#94A3B8', lines: 16, avatar: '沈星河 · Studio Host', prompt: 'A female voice: mature, mid-forties, warm contralto with velvety documentary resonance, crisp British studio articulation, and an unhurried atmospheric cadence.' },
+      { id: 'Elena', initials: 'EL', name: 'Elena', dot: '#F87171', lines: 11, avatar: 'Elena · Observatory', prompt: 'Clear mid-alto, warm and observant, steady confidence with subtle urgency during storm sequences.' },
+      { id: 'Marcus', initials: 'MK', name: 'Marcus', dot: '#A3E635', lines: 6, avatar: 'Marcus · Tech Desk', prompt: 'Focused tenor, crisp technical delivery, grounded and pragmatic.' },
+      { id: 'Haruki', initials: 'HK', name: 'Haruki', dot: '#60A5FA', lines: 9, avatar: 'Haruki · Oceanographer', prompt: 'Veteran baritone, warm dry humor, measured pacing of a seasoned coastal researcher.' },
+      { id: 'Sofia', initials: 'SF', name: 'Sofia', dot: '#C084FC', lines: 7, avatar: 'Sofia · Archive', prompt: 'Expressive mezzo-soprano, analytical and quick, clear diction.' },
+      { id: 'Relay', initials: 'RL', name: 'Relay', dot: '#FB923C', lines: 2, avatar: 'Audio Only', prompt: 'Automated vintage maritime weather beacon voice with subtle shortwave bandwidth filter.' }
+    ];
+
+    var soundRows = [
+      { name: 'observatory_rain', uses: '×2', kind: 'Loop', kindBg: '#142238', kindInk: '#93C5FD', len: '25 s' },
+      { name: 'coast_foghorn', uses: '×1', kind: 'One-shot', kindBg: '#2D2010', kindInk: '#FCD34D', len: '5 s' },
+      { name: 'thermos_clink', uses: '×1', kind: 'One-shot', kindBg: '#2D2010', kindInk: '#FCD34D', len: '1 s' },
+      { name: 'ridge_thunder', uses: '×2', kind: 'One-shot', kindBg: '#2D2010', kindInk: '#FCD34D', len: '5 s' },
+      { name: 'control_room_hum', uses: '×1', kind: 'Loop', kindBg: '#142238', kindInk: '#93C5FD', len: '25 s' },
+      { name: 'archive_cello', uses: '×1', kind: 'Loop', kindBg: '#142238', kindInk: '#93C5FD', len: '36 s' },
+      { name: 'oscilloscope_ping', uses: '×1', kind: 'One-shot', kindBg: '#2D2010', kindInk: '#FCD34D', len: '2 s' }
+    ];
+
+    var active = rawCast[0];
+    var castCards = rawCast.map(function(c) {
+      var isSel = c.id === sel;
+      if (isSel) active = c;
+      return {
+        initials: c.initials,
+        name: c.name,
+        dot: c.dot,
+        lines: c.lines,
+        border: isSel ? accent : '#232A37',
+        bg: isSel ? '#19212D' : '#13171F',
+        pick: function() { self.setState({ selected: c.id }); }
+      };
+    });
+
+    return {
+      accent: accent,
+      castCards: castCards,
+      soundRows: soundRows,
+      showVoicesSec: f === 'all' || f === 'voices',
+      showSoundsSec: f === 'all' || f === 'sounds',
+      allBg: f === 'all' ? '#232A36' : 'transparent',
+      allInk: f === 'all' ? '#F8FAFC' : '#9AA3B2',
+      voicesBg: f === 'voices' ? '#232A36' : 'transparent',
+      voicesInk: f === 'voices' ? '#F8FAFC' : '#9AA3B2',
+      soundsBg: f === 'sounds' ? '#232A36' : 'transparent',
+      soundsInk: f === 'sounds' ? '#F8FAFC' : '#9AA3B2',
+      activeName: active.name,
+      activeInitials: active.initials,
+      activeDot: active.dot,
+      activePrompt: active.prompt,
+      activeAvatar: active.avatar,
+      showAll: function() { self.setState({ filter: 'all' }); },
+      showVoices: function() { self.setState({ filter: 'voices' }); },
+      showSounds: function() { self.setState({ filter: 'sounds' }); }
+    };
+  }
+}
+</script>
+</body>
+</html>

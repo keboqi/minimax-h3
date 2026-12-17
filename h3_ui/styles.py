@@ -169,22 +169,22 @@ H3_WORKSPACE_CSS = """
   color: var(--h3-text);
 }
 .dark .h3-workspace {
-  --h3-surface: #192522;
-  --h3-muted-surface: #111b18;
-  --h3-text: #e9f1ed;
-  --h3-muted: #a9bdb3;
-  --h3-border: #34463e;
-  --h3-accent: #66d8bb; --h3-focus: #66d8bb;
-  --h3-accent-soft: #1f3d35; --h3-accent-ink: #8ee6cf;
-  --h3-disclosure: #20362f;
-  --h3-disclosure-hover: #2b473e;
-  --h3-disclosure-border: #4b6b5e;
-  --input-placeholder-color: #94a3b8;
+  --h3-surface: #13161b;
+  --h3-muted-surface: #0e1013;
+  --h3-text: #f2f4f8;
+  --h3-muted: #9aa3b2;
+  --h3-border: #262c38;
+  --h3-accent: #f59e0b; --h3-focus: #f59e0b;
+  --h3-accent-soft: #2a2011; --h3-accent-ink: #fcd34d;
+  --h3-disclosure: #191e26;
+  --h3-disclosure-hover: #212834;
+  --h3-disclosure-border: #384152;
+  --input-placeholder-color: #8b95a5;
 }
 body:has(.h3-workspace), .gradio-container:has(.h3-workspace) { background: #f2f5f3; }
 /* The workspace fills the window; Gradio's own 32px side padding would only add empty margins. */
 .gradio-container:has(.h3-workspace) .main.app { padding: 8px clamp(0px, 1vw, 16px); }
-:is(.dark body, body.dark):has(.h3-workspace), .dark .gradio-container:has(.h3-workspace) { background: #111b18; }
+:is(.dark body, body.dark):has(.h3-workspace), .dark .gradio-container:has(.h3-workspace) { background: #0e1013; }
 /* Top bar: the header row and the main tab row share the workspace grid's first row.
    Brand, Create tasks, the other main tabs, then status; the Create tab itself is
    hidden because the tasks open it, and the engine bridge stays out of sight because

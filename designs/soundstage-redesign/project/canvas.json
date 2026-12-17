@@ -2,9 +2,9 @@
   "v": 3,
   "createdOnFiles": {
     "v": 1,
-    "at": "2026-12-15T05:30:43Z"
+    "at": "2026-12-17T09:24:00Z"
   },
-  "title": "Soundstage",
+  "title": "Soundstage UI/UX Redesign",
   "launch": {
     "view": "canvas"
   },
@@ -14,45 +14,80 @@
       "x": 0,
       "y": 0,
       "w": 1440,
-      "h": 960,
-      "title": "Script",
+      "h": 900,
+      "title": "5 · Master Stage & Export",
       "expand": "fill",
       "is_interactive": true
     },
-    "Cast.dc.html": {
+    "ScriptStudio.dc.html": {
       "x": 1520,
       "y": 0,
       "w": 1440,
-      "h": 960,
-      "title": "Cast & sounds",
+      "h": 900,
+      "title": "1 · Script & Exact Timeline",
       "expand": "fill",
       "is_interactive": true
     },
-    "Mix.dc.html": {
+    "CastAssets.dc.html": {
       "x": 3040,
       "y": 0,
       "w": 1440,
-      "h": 960,
-      "title": "Mix & review",
+      "h": 900,
+      "title": "2 · Cast, Voices & Sounds",
       "expand": "fill",
       "is_interactive": true
     },
-    "Illustrate.dc.html": {
-      "x": 4560,
-      "y": 0,
+    "SpeechTracks.dc.html": {
+      "x": 0,
+      "y": 1160,
       "w": 1440,
-      "h": 960,
-      "title": "Illustrate",
+      "h": 900,
+      "title": "3 · Speech Tracks & Lineage",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "VisualShots.dc.html": {
+      "x": 1520,
+      "y": 1160,
+      "w": 1440,
+      "h": 900,
+      "title": "4 · Visual Shots & HyperFrame",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "GenerationCenter.dc.html": {
+      "x": 3040,
+      "y": 1160,
+      "w": 1440,
+      "h": 900,
+      "title": "Generation Center & Batch",
       "expand": "fill",
       "is_interactive": true
     }
   },
   "order": [
     "Main.dc.html",
-    "Cast.dc.html",
-    "Mix.dc.html",
-    "Illustrate.dc.html"
+    "ScriptStudio.dc.html",
+    "CastAssets.dc.html",
+    "SpeechTracks.dc.html",
+    "VisualShots.dc.html",
+    "GenerationCenter.dc.html"
   ],
-  "notes": {},
+  "notes": {
+    "row1-title": {
+      "x": 0,
+      "y": -250,
+      "text": "Master Timeline, Script & Cast — Signal Above the Storm (6:04)",
+      "kind": "title1",
+      "maxW": 4480
+    },
+    "row2-title": {
+      "x": 0,
+      "y": 920,
+      "text": "Speech Tracks, Visual Shots & Generation Hub",
+      "kind": "title1",
+      "maxW": 4480
+    }
+  },
   "designSystems": []
 }

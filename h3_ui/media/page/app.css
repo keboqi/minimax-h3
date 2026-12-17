@@ -5,9 +5,9 @@
   color-scheme: light;
 }
 :root[data-theme="dark"] {
-  --bg: #0f1815; --surface: #16221f; --raised: #1e2f2a; --line: #2f443d; --dash: #4a6b5f;
-  --text: #eaf2ee; --muted: #a6bcb2; --accent: #5cd4b6; --accent-ink: #08241d; --soft: #1b3830; --ink: #86e5cc;
-  --fail: #3f1919; --fail-ink: #fecaca; --fail-line: #7a3434; --star: #f4c44e; --screen: #090f0d;
+  --bg: #0e1013; --surface: #13161b; --raised: #191e26; --line: #262c38; --dash: #384152;
+  --text: #f2f4f8; --muted: #9aa3b2; --accent: #f59e0b; --accent-ink: #0e1013; --soft: #2a2011; --ink: #fcd34d;
+  --fail: #3b1824; --fail-ink: #fda4af; --fail-line: #881337; --star: #fbbf24; --screen: #0a0c0f;
   color-scheme: dark;
 }
 /* The result views (dub player, illustrated video, Soundstage timeline) read the studio's names. */

@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Soundstage — 3 · Speech Tracks &amp; Lineage</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap">
+  <style>
+    body { margin: 0; background: #0E1013; color: #F2F4F8; font-family: 'Inter', system-ui, -apple-system, sans-serif; }
+    a { color: #CBD5E1; text-decoration: none; }
+    a:hover { color: #F8FAFC; }
+    * { box-sizing: border-box; }
+    button { font-family: inherit; cursor: pointer; }
+  </style>
+</helmet>
+
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: #0E1013; color: #F2F4F8; font-family: 'Inter', system-ui, sans-serif;">
+
+  <!-- Consolidated Studio Header -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 7px 14px; background: #13161B; border-bottom: 1px solid #242A36;">
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <div style="width: 28px; height: 28px; border-radius: 7px; background: #1A2029; border: 1px solid #2C3444; display: flex; align-items: center; justify-content: center; color: {{accent}};">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 14v-4M8 17V7M12 20V4M16 16V8M20 14v-4"></path>
+        </svg>
+      </div>
+      <span style="font-size: 13px; font-weight: 700; color: #F8FAFC;">Signal Above the Storm</span>
+      <span style="font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: #142A20; color: #6EE7B7; border: 1px solid #1F4733;">51 takes</span>
+    </div>
+
+    <nav aria-label="Production stages" style="display: flex; flex-wrap: wrap; align-items: center; gap: 3px; margin-left: auto; margin-right: auto; padding: 3px; border-radius: 9px; background: #0C0E11; border: 1px solid #222731;">
+      <a href="ScriptStudio.dc.html" style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; color: #A3AEBE;">
+        <span style="width: 6px; height: 6px; border-radius: 50%; background: #34D399;"></span>
+        <span>1 Script</span>
+      </a>
+      <a href="CastAssets.dc.html" style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; color: #A3AEBE;">
+        <span style="width: 6px; height: 6px; border-radius: 50%; background: #34D399;"></span>
+        <span>2 Cast</span>
+      </a>
+      <a href="SpeechTracks.dc.html" aria-current="page" style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 11px; border-radius: 6px; font-size: 12px; font-weight: 700; background: #1D232F; color: #F8FAFC; border: 1px solid #323B4E;">
+        <span style="width: 6px; height: 6px; border-radius: 50%; background: {{accent}};"></span>
+        <span>3 Speech</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: #FCD34D;">6:04</span>
+      </a>
+      <a href="VisualShots.dc.html" style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; color: #A3AEBE;">
+        <span style="width: 6px; height: 6px; border-radius: 50%; background: #34D399;"></span>
+        <span>4 Shots</span>
+      </a>
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; color: #A3AEBE;">
+        <span style="width: 6px; height: 6px; border-radius: 50%; background: #38BDF8;"></span>
+        <span>5 Stage</span>
+      </a>
+    </nav>
+
+    <div style="display: flex; align-items: center; gap: 7px;">
+      <button type="button" style="padding: 5px 10px; border-radius: 7px; border: 1px solid #2A3140; background: #171B22; color: #E2E8F0; font-size: 12px; font-weight: 600;">Remix</button>
+      <button type="button" style="padding: 5px 12px; border-radius: 7px; border: 0; background: {{accent}}; color: #0E1013; font-size: 12px; font-weight: 700;">Speak again</button>
+    </div>
+  </header>
+
+  <!-- Main 2-Column Split: Left (Exact Timeline + 51-Line Table) | Right (Line & Sound Inspector) -->
+  <div style="flex: 1; display: flex; flex-wrap: wrap; gap: 12px; padding: 12px 14px; min-height: 0;">
+
+    <!-- Left Column -->
+    <div style="flex: 999 1 760px; min-width: 0; display: flex; flex-direction: column; gap: 10px;">
+
+      <!-- Exact Timeline Player Card -->
+      <section aria-label="Exact speech timeline" style="padding: 11px 14px; border-radius: 12px; background: #13161B; border: 1px solid #242A36; display: flex; flex-direction: column; gap: 9px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <button type="button" onClick="{{ togglePlay }}" aria-label="Play speech mix" style="width: 34px; height: 34px; border-radius: 50%; border: 0; background: {{accent}}; color: #0E1013; display: flex; align-items: center; justify-content: center;">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="{{ playIcon }}"></path></svg>
+            </button>
+            <span style="font-family: 'Space Grotesk', sans-serif; font-size: 14px; font-weight: 700; color: #F8FAFC;">Signal Above the Storm</span>
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #9AA3B2;">{{ activeTime }} / 6:04</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #8B95A5;">L ••• R</span>
+            <span style="padding: 3px 8px; border-radius: 6px; border: 1px solid #2A3242; background: #181D26; color: #E2E8F0; font-family: 'JetBrains Mono', monospace; font-size: 11.5px;">1x</span>
+            <a href="Main.dc.html" style="padding: 4px 10px; border-radius: 6px; border: 1px solid #2A3242; background: #181D26; color: #E2E8F0; font-size: 12px; font-weight: 600;">Open Stage</a>
+          </div>
+        </div>
+        <!-- Dense 51-line Exact Timeline Bar -->
+        <div style="display: flex; align-items: center; gap: 3px; height: 22px; padding: 3px; border-radius: 7px; background: #0B0D11; border: 1px solid #222834;">
+          <div style="flex: 1.2; height: 100%; border-radius: 3px; background: #94A3B8;"></div>
+          <div style="flex: 1.8; height: 100%; border-radius: 3px; background: #94A3B8;"></div>
+          <div style="flex: 1.6; height: 100%; border-radius: 3px; background: #F87171;"></div>
+          <div style="flex: 1.8; height: 100%; border-radius: 3px; background: #60A5FA;"></div>
+          <div style="flex: 1; height: 100%; border-radius: 3px; background: #F87171;"></div>
+          <div style="flex: 2.2; height: 100%; border-radius: 3px; background: #C084FC;"></div>
+          <div style="flex: 1.6; height: 100%; border-radius: 3px; background: #A3E635;"></div>
+          <div style="flex: 2.4; height: 100%; border-radius: 3px; background: #60A5FA;"></div>
+          <div style="flex: 2; height: 100%; border-radius: 3px; background: #FB923C;"></div>
+        </div>
+      </section>
+
+      <!-- 51-Line Speech Table -->
+      <section aria-label="Spoken lines" style="flex: 1; display: flex; flex-direction: column; border-radius: 12px; background: #13161B; border: 1px solid #242A36; overflow: hidden;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: 1px solid #202632;">
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 15px; font-weight: 700; color: #F8FAFC;">Lines</h1>
+            <div style="display: inline-flex; padding: 2px; border-radius: 7px; background: #0C0E12; border: 1px solid #222834; font-size: 11.5px;">
+              <span style="padding: 3px 9px; border-radius: 5px; background: #232A36; color: #F8FAFC; font-weight: 700;">All 51</span>
+              <span style="padding: 3px 9px; color: #9AA3B2;">New 51</span>
+              <span style="padding: 3px 9px; color: #9AA3B2;">Reused 0</span>
+              <span style="padding: 3px 9px; color: #9AA3B2;">Flagged 0</span>
+            </div>
+          </div>
+          <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #CBD5E1; cursor: pointer;">
+            <input type="checkbox" checked="checked" style="accent-color: {{accent}};" />
+            <span>Follow playback</span>
+          </label>
+        </div>
+
+        <div style="flex: 1; display: flex; flex-direction: column;">
+          <sc-for list="{{ speechRows }}" as="r" hint-placeholder-count="8">
+            <button type="button" onClick="{{ r.pick }}" style="display: flex; align-items: center; gap: 12px; padding: 10px 14px; border: 0; border-bottom: 1px solid #1C212B; border-left: 2.5px solid {{ r.border }}; background: {{ r.bg }}; text-align: left; width: 100%;">
+              <span style="width: 20px; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #64748B;">{{ r.num }}</span>
+              <span style="width: 82px; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; color: #E2E8F0;">
+                <span style="width: 6px; height: 6px; border-radius: 50%; background: {{ r.dot }};"></span>
+                <span>{{ r.speaker }}</span>
+              </span>
+              <span style="width: 78px; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #8B95A5;">{{ r.range }}</span>
+              <span style="flex: 1; font-size: 13px; color: #F2F4F8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{ r.text }}</span>
+              <span style="font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 5px; background: #122636; color: #7DD3FC;">New</span>
+            </button>
+          </sc-for>
+        </div>
+      </section>
+    </div>
+
+    <!-- Right Inspector: Picked Line + Cross-Step Lineage Breadcrumb | How it sounds -->
+    <aside aria-label="Speech line inspector" style="flex: 0 1 360px; min-width: 310px; border-radius: 12px; background: #13161B; border: 1px solid #242A36; display: flex; flex-direction: column; overflow: hidden;">
+      <div role="tablist" aria-label="Speech inspector tabs" style="display: flex; gap: 4px; padding: 10px 12px; border-bottom: 1px solid #202632; background: #151921;">
+        <button type="button" role="tab" onClick="{{ tabLine }}" style="flex: 1; padding: 6px 8px; border: 0; border-radius: 7px; font-size: 12.5px; font-weight: 700; background: {{ lineTabBg }}; color: {{ lineTabInk }};">Picked line</button>
+        <button type="button" role="tab" onClick="{{ tabSound }}" style="flex: 1; padding: 6px 8px; border: 0; border-radius: 7px; font-size: 12.5px; font-weight: 700; background: {{ soundTabBg }}; color: {{ soundTabInk }};">How it sounds</button>
+      </div>
+
+      <div style="flex: 1; padding: 14px; display: flex; flex-direction: column; gap: 14px;">
+        <sc-if value="{{ isLineTab }}" hint-placeholder-val="{{ true }}">
+          <div style="display: flex; flex-direction: column; gap: 13px; flex: 1;">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+              <span style="font-size: 12.5px; font-weight: 700; color: #CBD5E1;">Line {{ activeNum }} · {{ activeSpeaker }}</span>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #9AA3B2;">{{ activeRange }}</span>
+            </div>
+
+            <!-- Cross-Step Lineage Breadcrumb -->
+            <div style="padding: 10px 11px; border-radius: 9px; background: #0E1116; border: 1px solid #222834; display: flex; flex-wrap: wrap; align-items: center; gap: 5px; font-size: 11px;">
+              <a href="ScriptStudio.dc.html" style="padding: 3px 7px; border-radius: 5px; background: #181E28; color: #CBD5E1; font-weight: 600;">1 Script L{{ activeNum }}</a>
+              <span style="color: #475569;">→</span>
+              <a href="CastAssets.dc.html" style="padding: 3px 7px; border-radius: 5px; background: #181E28; color: #CBD5E1; font-weight: 600;">2 {{ activeSpeaker }}</a>
+              <span style="color: #475569;">→</span>
+              <span style="padding: 3px 7px; border-radius: 5px; background: #2A2011; border: 1px solid {{accent}}; color: #FCD34D; font-weight: 700;">3 Take · New</span>
+              <span style="color: #475569;">→</span>
+              <a href="VisualShots.dc.html" style="padding: 3px 7px; border-radius: 5px; background: #181E28; color: #CBD5E1; font-weight: 600;">4 Shot #{{ activeShot }}</a>
+              <span style="color: #475569;">→</span>
+              <a href="Main.dc.html" style="padding: 3px 7px; border-radius: 5px; background: #122636; color: #7DD3FC; font-weight: 600;">5 Stage</a>
+            </div>
+
+            <div style="font-size: 14.5px; font-weight: 600; color: #F8FAFC; line-height: 1.45;">{{ activeText }}</div>
+
+            <!-- Take Audio Scrubber -->
+            <div style="display: flex; align-items: center; gap: 10px; padding: 9px 11px; border-radius: 9px; background: #171B23; border: 1px solid #242B37;">
+              <button type="button" aria-label="Play selected take" style="width: 28px; height: 28px; border-radius: 50%; border: 0; background: {{accent}}; color: #0E1013; font-size: 11px; font-weight: 700;">▶</button>
+              <div style="flex: 1; height: 4px; border-radius: 999px; background: #0C0F14; overflow: hidden;"><div style="width: 45%; height: 100%; background: #38BDF8;"></div></div>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #9AA3B2;">{{ activeDur }}</span>
+            </div>
+
+            <!-- Cast Reference Voice Box -->
+            <div style="padding: 11px 12px; border-radius: 9px; background: #171B23; border: 1px solid #242B37; display: flex; flex-direction: column; gap: 8px;">
+              <div style="display: flex; justify-content: space-between; align-items: center;">
+                <span style="font-size: 12px; font-weight: 600; color: #CBD5E1;">Cast reference voice</span>
+                <span style="font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: #142A20; color: #6EE7B7;">Voice ready</span>
+              </div>
+              <div style="display: flex; gap: 6px;">
+                <button type="button" style="flex: 1; padding: 6px 8px; border-radius: 6px; border: 1px solid #2C3444; background: #1C222E; color: #E2E8F0; font-size: 12px; font-weight: 600;">Audition Cast</button>
+                <a href="CastAssets.dc.html" style="flex: 1; padding: 6px 8px; border-radius: 6px; border: 1px solid #2C3444; background: #1C222E; color: #E2E8F0; font-size: 12px; font-weight: 600; text-align: center;">Edit in Cast</a>
+              </div>
+            </div>
+
+            <div style="display: flex; gap: 7px;">
+              <button type="button" style="flex: 1; padding: 9px 10px; border-radius: 8px; border: 0; background: {{accent}}; color: #0E1013; font-size: 12.5px; font-weight: 700;">Regenerate line</button>
+              <button type="button" style="padding: 9px 12px; border-radius: 8px; border: 1px solid #2C3444; background: #181D26; color: #E2E8F0; font-size: 12.5px; font-weight: 600;">Play in mix</button>
+            </div>
+
+            <!-- Illustrated Video Pointer -->
+            <div style="margin-top: auto; padding: 11px 12px; border-radius: 9px; background: #101318; border: 1px solid #222834; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <div>
+                <div style="font-size: 12.5px; font-weight: 700; color: #F8FAFC;">Visual shots · 34 drawn</div>
+                <div style="font-size: 11px; color: #8B95A5;">Synced to all 51 spoken lines</div>
+              </div>
+              <a href="VisualShots.dc.html" style="padding: 6px 10px; border-radius: 6px; border: 1px solid #2C3444; background: #191E28; color: #7DD3FC; font-size: 12px; font-weight: 600;">Open Shots</a>
+            </div>
+          </div>
+        </sc-if>
+
+        <sc-if value="{{ isSoundTab }}" hint-placeholder-val="{{ false }}">
+          <div style="display: flex; flex-direction: column; gap: 12px;">
+            <div style="font-size: 12.5px; color: #9AA3B2; line-height: 1.45;">Used the next time you speak or remix this project.</div>
+            <div style="padding: 11px 12px; border-radius: 9px; background: #171B23; border: 1px solid #242B37; display: flex; flex-direction: column; gap: 6px;">
+              <span style="font-size: 11.5px; color: #9AA3B2; font-weight: 600;">Active Speech Engine</span>
+              <span style="font-size: 13.5px; font-weight: 700; color: #F8FAFC;">Qwen3-TTS VoiceDesign 1.7B</span>
+            </div>
+            <label style="display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; color: #E2E8F0; padding: 10px 12px; border-radius: 9px; background: #171B23; border: 1px solid #242B37;">
+              <span>Word-by-word subtitles</span>
+              <input type="checkbox" checked="checked" style="accent-color: {{accent}};" />
+            </label>
+          </div>
+        </sc-if>
+      </div>
+    </aside>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#F59E0B","options":["#F59E0B","#38BDF8","#10B981","#F43F5E"]},"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      playing: false,
+      tab: 'line',
+      selectedNum: '1'
+    };
+  }
+
+  renderVals() {
+    var accent = this.props.accent ?? '#F59E0B';
+    var self = this;
+    var sel = this.state.selectedNum;
+    var tab = this.state.tab;
+
+    var rawRows = [
+      { num: '1', speaker: 'narrator', dot: '#94A3B8', range: '0:00–0:01', dur: '2 s', shot: '1', text: 'Signal Above the Storm.' },
+      { num: '2', speaker: 'narrator', dot: '#94A3B8', range: '0:04–0:10', dur: '6 s', shot: '2', text: 'Rain swept across the outer headland as the last harbor foghorn faded behind the storm front.' },
+      { num: '3', speaker: 'narrator', dot: '#94A3B8', range: '0:10–0:17', dur: '7 s', shot: '2', text: 'Forty-seven winters earlier, automated weather relay nineteen had vanished into a November gale.' },
+      { num: '4', speaker: 'Elena', dot: '#F87171', range: '0:17–0:22', dur: '5 s', shot: '3', text: 'You really climbed all three hundred steps in this squall, Haruki?' },
+      { num: '5', speaker: 'Haruki', dot: '#60A5FA', range: '0:23–0:30', dur: '7 s', shot: '3', text: 'My knees complained on every landing, Elena, and I spilled half my tea at the gate.' },
+      { num: '6', speaker: 'Elena', dot: '#F87171', range: '0:27–0:28', dur: '1.5 s', shot: '3', text: 'Always prepared!' },
+      { num: '7', speaker: 'narrator', dot: '#94A3B8', range: '0:32–0:39', dur: '7 s', shot: '4', text: 'Above the concrete portico, the old amber status lamp flickered awake for the first time in nearly five decades.' },
+      { num: '8', speaker: 'Elena', dot: '#F87171', range: '0:40–0:45', dur: '5 s', shot: '5', text: 'Look above the lintel, the auxiliary feeder is drawing live current from the roof array.' }
+    ];
+
+    var active = rawRows[0];
+    var speechRows = rawRows.map(function(r) {
+      var isSel = r.num === sel;
+      if (isSel) active = r;
+      return {
+        num: r.num,
+        speaker: r.speaker,
+        dot: r.dot,
+        range: r.range,
+        text: r.text,
+        border: isSel ? accent : 'transparent',
+        bg: isSel ? '#18222F' : 'transparent',
+        pick: function() { self.setState({ selectedNum: r.num }); }
+      };
+    });
+
+    return {
+      accent: accent,
+      playIcon: this.state.playing ? 'M6 5h4v14H6zM14 5h4v14h-4z' : 'M8 5v14l11-7z',
+      activeTime: active.range.split('–')[0],
+      activeNum: active.num,
+      activeSpeaker: active.speaker,
+      activeRange: active.range,
+      activeDur: active.dur,
+      activeShot: active.shot,
+      activeText: active.text,
+      isLineTab: tab === 'line',
+      isSoundTab: tab === 'sound',
+      lineTabBg: tab === 'line' ? '#232A36' : 'transparent',
+      lineTabInk: tab === 'line' ? '#F8FAFC' : '#9AA3B2',
+      soundTabBg: tab === 'sound' ? '#232A36' : 'transparent',
+      soundTabInk: tab === 'sound' ? '#F8FAFC' : '#9AA3B2',
+      speechRows: speechRows,
+      togglePlay: function() { self.setState({ playing: !self.state.playing }); },
+      tabLine: function() { self.setState({ tab: 'line' }); },
+      tabSound: function() { self.setState({ tab: 'sound' }); }
+    };
+  }
+}
+</script>
+</body>
+</html>

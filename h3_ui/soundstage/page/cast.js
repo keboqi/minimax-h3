@@ -165,7 +165,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         type: "button", class: "cast-card-select",
         "aria-pressed": String(selected),
         "aria-label": `Select speaker ${speaker.name} (${statusText})`,
-        title: `${speaker.name} · double-click to view on Timeline`,
+        title: `${speaker.name} · double-click to view on Stage`,
         onclick: () => pickSlot("voice", speaker.slot),
         ondblclick: (ev) => {
           ev.stopPropagation();
@@ -176,8 +176,9 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         },
       }),
       h("span", {class: "cast-card-head"}, avatarBadge,
-        h("strong", {}, speaker.name),
-        h("span", {}, count ? `${count} line${count > 1 ? "s" : ""}` : "no lines"),
+        h("span", {class: "cast-card-meta"},
+          h("strong", {}, speaker.name),
+          h("span", {class: "cast-card-lines"}, count ? `${count} line${count > 1 ? "s" : ""}` : "no lines")),
         speaker.clip && previewAudio ? h("button", {
           type: "button", class: `inline-play${isPlaying ? " is-playing" : ""}`,
           title: isPlaying ? `Pause ${speaker.name}` : `Play ${speaker.name}'s voice`,
@@ -412,13 +413,13 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     parts.push(h("div", {class: "slot-lines", style: {"--slot-tone": toneColor(tone)}},
       h("div", {class: "slot-lines-head"},
         h("span", {class: "label"}, spoken.length
-          ? `Wired in Script, Speech & Timeline (${spoken.length})`
+          ? `Wired in Script, Speech & Stage (${spoken.length})`
           : `${speaker.name} has no lines in the script`),
         mixStats?.matches.length ? h("button", {
           type: "button", class: "btn-link-tiny",
-          title: `Show all ${speaker.name} clips on Timeline`,
+          title: `Show all ${speaker.name} clips on Stage`,
           onclick: () => focusTimelineSpeaker(speaker.name),
-        }, "Show on Timeline") : null),
+        }, "Show on Stage") : null),
       spoken.slice(0, 4).map((entry, idx) => {
         const mixMatch = mixStats?.matches?.[idx] || null;
         return h("div", {class: "slot-line-wire"},
@@ -502,12 +503,12 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     if (occ.scriptLines.length || occ.mixClips.length) {
       parts.push(h("div", {class: "slot-lines", style: {"--slot-tone": sound.loop ? "var(--bed)" : "var(--cue)"}},
         h("div", {class: "slot-lines-head"},
-          h("span", {class: "label"}, `Wired in Script & Timeline (${occ.mixClips.length || occ.scriptLines.length})`),
+          h("span", {class: "label"}, `Wired in Script & Stage (${occ.mixClips.length || occ.scriptLines.length})`),
           occ.mixClips.length ? h("button", {
             type: "button", class: "btn-link-tiny",
-            title: `Spotlight ${sound.name} on Timeline`,
+            title: `Spotlight ${sound.name} on Stage`,
             onclick: () => focusTimelineSound(sound.name),
-          }, "Show on Timeline") : null),
+          }, "Show on Stage") : null),
         occ.scriptLines.slice(0, 4).map((entry, idx) => {
           const clip = occ.mixClips[idx] || null;
           return h("div", {class: "slot-line-wire"},

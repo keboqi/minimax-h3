@@ -301,7 +301,7 @@ test("renderPlayer places Fullscreen below video and renders Exact timeline clip
     assert.equal(walk(head).find((n) => n.id === "player-view-switch"), undefined);
     const openTimeline = walk(head).find((n) => n.id === "player-open-timeline");
     assert.ok(openTimeline);
-    assert.equal(openTimeline.children.join(""), "Open Timeline");
+    assert.equal(openTimeline.children.join(""), "Open Stage");
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
