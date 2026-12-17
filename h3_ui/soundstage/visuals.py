@@ -481,7 +481,8 @@ def load_mix(deps, result_name):
     return audio, snapshot["settings"]
 
 
-def burned_subtitles(audio, size, orientation="landscape", resolution="720p") -> str | None:
+def burned_subtitles(audio, size, orientation="landscape", resolution="720p", *,
+                     box_opacity: float | None = None) -> str | None:
     """The mix's lines as an ASS script at ``size`` percent, as the page's video preview shows them,
     each aligned word lighting up as it is spoken; None when the mix has no timed lines."""
     from h3_app.soundstage.visuals import video_size_for
@@ -490,12 +491,12 @@ def burned_subtitles(audio, size, orientation="landscape", resolution="720p") ->
     lines = [Line(speaker, text, start, end, word_pieces(text, line_words))
              for (speaker, text, start, end), line_words in zip(entries, words)]
     width, height = video_size_for(orientation, resolution)
-    return ass_subtitles(lines, width=width, height=height, size=size) if lines else None
+    return ass_subtitles(lines, width=width, height=height, size=size, box_opacity=box_opacity) if lines else None
 
 
 def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None = None, progress=None,
                   status=None, soundtrack=None, music=None, resolution: str = "720p", orientation: str = "landscape",
-                  duration: float = 0.0, stopped=None):
+                  duration: float = 0.0, stopped=None, box_opacity: float | None = None):
     """Render the video from the mix's stills / HyperFrames, beside the mix, and record it so it shows in Media.
 
     ``subtitles`` is the burned-in subtitles' size in percent, or 0 for none. ``scene`` provides
@@ -541,7 +542,7 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
     script = (
         None
         if dialogue_rendered_on_stage
-        else (burned_subtitles(audio, subtitles, resolved_orientation, resolved_res) if subtitles else None)
+        else (burned_subtitles(audio, subtitles, resolved_orientation, resolved_res, box_opacity=box_opacity) if subtitles else None)
     )
     size = video_size_for(resolved_orientation, resolved_res)
     options = {}

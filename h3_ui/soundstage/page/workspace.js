@@ -1,6 +1,6 @@
 import {createPlayback, mixAudioUrl} from "./mix_audio.js";
 import {activeSpeech, highlightWords} from "./stage.js";
-import {DEFAULT_DIALOGUE_STYLE, createDialogueStage} from "./dialogue_stage.js";
+import {DEFAULT_DIALOGUE_STYLE, createDialogueStage, isNarratorSpeaker} from "./dialogue_stage.js";
 import {createScript} from "./script.js";
 import {createScriptView} from "./scriptview.js";
 import {createJump} from "./jump.js";
@@ -960,7 +960,12 @@ export function startWorkspace() {
       caption.hidden = !show;
       if (show && caption.dataset.line !== String(active)) {
         caption.dataset.line = String(active);
-        caption.replaceChildren(h("strong", {}, `${line.speaker}: `), ...wordNodes(line));
+        const narrator = isNarratorSpeaker(line.speaker);
+        caption.classList.toggle("is-narrator", narrator);
+        const nodes = narrator || !line.speaker
+          ? wordNodes(line)
+          : [h("strong", {class: "caption-speaker"}, `${line.speaker}: `), ...wordNodes(line)];
+        caption.replaceChildren(...nodes);
       }
       if (show) highlightWords(caption, time);
     }

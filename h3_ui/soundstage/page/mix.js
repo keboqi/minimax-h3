@@ -299,8 +299,8 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
   function setSubtitleStyle(style) {
     const video = state.project.video;
     video.subtitle_style = style || DEFAULT_DIALOGUE_STYLE;
-    const tune = $("dialogue-tune-controls");
-    if (tune) tune.hidden = video.subtitle_style === "classic";
+    const avatarCtrl = $("dialogue-avatar-control");
+    if (avatarCtrl) avatarCtrl.hidden = video.subtitle_style === "classic";
     saveVideo({video_subtitle_style: video.subtitle_style});
     refreshVideoFile();
     sync();
@@ -396,11 +396,15 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         return h("div", {
           class: "dialogue-tune-controls",
           id: "dialogue-tune-controls",
-          hidden: curStyle === "classic",
           role: "group",
           "aria-label": "Dialogue avatar size and box opacity",
         },
-          h("label", {class: "dialogue-slider", title: "Adjust character avatar size"},
+          h("label", {
+            class: "dialogue-slider",
+            id: "dialogue-avatar-control",
+            hidden: curStyle === "classic",
+            title: "Adjust character avatar size",
+          },
             h("span", {class: "muted small"}, "Avatar"),
             h("input", {
               id: "dialogue-avatar-size",
@@ -413,7 +417,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
               oninput: (event) => setAvatarSize(event.target.value),
             }),
             h("span", {id: "dialogue-avatar-size-value", class: "num small muted"}, `${avVal}%`)),
-          h("label", {class: "dialogue-slider", title: "Adjust dialogue box opacity (0% = transparent, 100% = solid)"},
+          h("label", {class: "dialogue-slider", title: "Adjust subtitle box opacity (0% = no box, 100% = solid)"},
             h("span", {class: "muted small"}, "Box"),
             h("input", {
               id: "dialogue-box-opacity",

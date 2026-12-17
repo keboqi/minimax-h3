@@ -6,11 +6,74 @@ import {activeSpeech, highlightWords, recentSpeech} from "./stage.js";
 
 const NARRATOR_RE = /^(narrator|旁白|storyteller|story teller)$/i;
 const CONVERSATION_WINDOW_SEC = 18;
+const SPEAKER_ACCENT_PALETTE = [
+  "#fde047", // warm gold
+  "#7dd3fc", // sky blue
+  "#f9a8d4", // rose pink
+  "#86efac", // soft mint
+  "#c4b5fd", // lavender
+  "#fdba74", // amber peach
+  "#67e8f9", // ice cyan
+  "#fda4af", // coral
+];
 
 export const DIALOGUE_STYLES = ["classic", "vn", "rpg", "cinema"];
 export const DEFAULT_DIALOGUE_STYLE = "cinema";
 export const DEFAULT_AVATAR_SIZE = 50;
 export const DEFAULT_DIALOGUE_OPACITY = 30;
+
+export function isNarratorSpeaker(speaker) {
+  const key = String(speaker || "").trim();
+  return !key || NARRATOR_RE.test(key);
+}
+
+export function speakerAccentColor(speaker) {
+  const key = String(speaker || "").trim().toLowerCase();
+  if (!key || NARRATOR_RE.test(key)) return "#93c5fd";
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) {
+    hash = ((hash << 5) - hash + key.charCodeAt(i)) | 0;
+  }
+  return SPEAKER_ACCENT_PALETTE[Math.abs(hash) % SPEAKER_ACCENT_PALETTE.length];
+}
+
+export function dialogueFontFamily(style) {
+  const norm = normalizeDialogueStyle(style);
+  if (norm === "rpg") {
+    return 'Georgia, "Noto Serif CJK SC", "Songti SC", "SimSun", serif';
+  }
+  if (norm === "cinema") {
+    return 'system-ui, -apple-system, "Helvetica Neue", "PingFang SC", "Microsoft YaHei", sans-serif';
+  }
+  return 'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+}
+
+export function dialogueHighlightColors(style) {
+  const norm = normalizeDialogueStyle(style);
+  if (norm === "rpg") {
+    return {
+      spoken: "#fde68a",
+      activeBg: "rgba(251, 191, 36, 0.22)",
+      unspoken: "#f5ebd8",
+      narrator: "#e7d7bf",
+    };
+  }
+  if (norm === "cinema") {
+    return {
+      spoken: "#ffffff",
+      activeBg: "rgba(255, 255, 255, 0.12)",
+      unspoken: "rgba(241, 245, 249, 0.66)",
+      unspokenUntimed: "#f8fafc",
+      narrator: "rgba(241, 245, 249, 0.88)",
+    };
+  }
+  return {
+    spoken: "#8ee6cf",
+    activeBg: "rgba(142, 230, 207, 0.24)",
+    unspoken: "#f8fafc",
+    narrator: "rgba(226, 232, 240, 0.92)",
+  };
+}
 
 export function normalizeDialogueStyle(style) {
   const key = String(style || DEFAULT_DIALOGUE_STYLE).trim().toLowerCase();
@@ -358,7 +421,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
     return rec;
   }
 
-  function renderDialogueBox(style, activeLines, primaryLine, time, avatarMap) {
+  function renderDialogueBox(style, activeLines, primaryLine, time, avatarMap, cast = []) {
     const linesToShow = activeLines.length ? activeLines : (primaryLine ? [primaryLine] : []);
     if (!linesToShow.length) {
       boxEl.hidden = true;
@@ -366,24 +429,42 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
       return;
     }
     boxEl.hidden = false;
-    const sig = `${style}|${linesToShow.map((x) => x.index).join(",")}`;
+    const onStageKeys = cast.map((c) => c.key).join(",");
+    const sig = `${style}|${onStageKeys}|${linesToShow.map((x) => x.index).join(",")}`;
     if (sig !== lastBoxSig) {
       lastBoxSig = sig;
       const single = linesToShow.length === 1;
       const primary = linesToShow[0].line;
       const spkKey = String(primary.speaker || "").trim().toLowerCase();
-      const isNarrator = NARRATOR_RE.test(spkKey) || !avatarMap.has(spkKey);
+      const isNarrator = isNarratorSpeaker(primary.speaker);
+      const onStage = cast.some((c) => c.key === spkKey);
+      const accent = speakerAccentColor(primary.speaker);
+      const hasWords = Boolean(primary.words?.items?.length);
+      boxEl.style.setProperty("--gd-speaker-accent", accent);
       boxEl.classList.toggle("is-narrator", single && isNarrator);
       boxEl.classList.toggle("is-multi", !single);
+      boxEl.classList.toggle("has-words", single && hasWords);
+      boxEl.classList.toggle("has-onstage-speaker", single && onStage);
 
       if (single) {
-        const nameText = style === "vn" ? `【${primary.speaker}】` : style === "cinema" ? `${primary.speaker}：` : primary.speaker;
-        const children = [
-          h("div", { class: "gd-speaker-name" }, nameText),
-          h("div", { class: "gd-dialogue-text" }, ...wordNodes(primary)),
-        ];
-        if (style === "cinema" || style === "vn") {
+        const children = [];
+        if (style === "vn") {
+          if (!isNarrator && primary.speaker) {
+            children.push(h("div", { class: "gd-nameplate-tab" }, primary.speaker));
+          }
+          children.push(h("div", { class: "gd-dialogue-text" }, ...wordNodes(primary)));
           children.push(h("span", { class: "gd-continue-arrow", "aria-hidden": "true" }, "▾"));
+        } else if (style === "rpg") {
+          if (!onStage && !isNarrator && primary.speaker) {
+            children.push(h("div", { class: "gd-speaker-name" }, primary.speaker));
+          }
+          children.push(h("div", { class: "gd-dialogue-text" }, ...wordNodes(primary)));
+        } else {
+          // Cinematic: tracked-out eyebrow for named speakers, clean centered/safe-area dialogue, no arrow.
+          if (!isNarrator && primary.speaker) {
+            children.push(h("div", { class: "gd-speaker-name" }, primary.speaker));
+          }
+          children.push(h("div", { class: "gd-dialogue-text" }, ...wordNodes(primary)));
         }
         boxEl.replaceChildren(...children);
       } else {
@@ -391,7 +472,12 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
           h("div", { class: "gd-multi-lines" },
             linesToShow.map(({ line }) =>
               h("div", { class: "gd-multi-row" },
-                h("strong", { class: "gd-multi-speaker" }, `${line.speaker}: `),
+                isNarratorSpeaker(line.speaker)
+                  ? null
+                  : h("strong", {
+                      class: "gd-multi-speaker",
+                      style: `color:${speakerAccentColor(line.speaker)}`,
+                    }, `${line.speaker}: `),
                 h("span", { class: "gd-multi-text" }, ...wordNodes(line)),
               ),
             ),
@@ -516,7 +602,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
     const dt = lastPerf ? Math.max(0.001, Math.min(0.1, (now - lastPerf) / 1000)) : 0.016;
     lastPerf = now;
     stepFrame(dt, playing);
-    renderDialogueBox(normStyle, stateRef.scene.activeLines, stateRef.scene.primaryLine, time, stateRef.avatarMap);
+    renderDialogueBox(normStyle, stateRef.scene.activeLines, stateRef.scene.primaryLine, time, stateRef.avatarMap, stateRef.scene.cast);
     if (playing || !stateRef.scene.cast.length) stopIdle();
     else if (!rafId) rafId = requestAnimationFrame(idle);
     return true;

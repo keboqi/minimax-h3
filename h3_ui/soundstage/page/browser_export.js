@@ -3,7 +3,13 @@ import {fetchMix} from "./mix_audio.js";
 import {Muxer, StreamTarget, FileSystemWritableFileStreamTarget} from "./mp4-muxer.js";
 import {activeSpeech, stageLayers, stageTimeline, stageFrame, showStageStills, paintStage} from "./stage.js";
 import {shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
-import {dialogueRoster, computeStageCast, normalizeDialogueStyle} from "./dialogue_stage.js";
+import {
+  DEFAULT_DIALOGUE_OPACITY,
+  dialogueRoster,
+  computeStageCast,
+  isNarratorSpeaker,
+  normalizeDialogueStyle,
+} from "./dialogue_stage.js";
 import {createDialogueExportRenderer} from "./dialogue_export.js";
 import {createCaptionPass, createStillPass} from "./export_gpu.js";
 import {requireExportGPU} from "./effects_webgpu.js";
@@ -18,23 +24,35 @@ export function frameSize(video) {
 
 // Let app.css and the browser lay out the caption, including CJK line breaks.
 // Cache the glyph runs for the whole line. Only the word colors change per frame.
-function layoutCaption(host, caption, line) {
-  const speaker = document.createElement("strong");
-  speaker.textContent = line.speaker + ": ";
+function layoutCaption(host, caption, line, boxAlpha = 0.66) {
+  const narrator = isNarratorSpeaker(line.speaker);
+  caption.classList.toggle("is-narrator", narrator);
   const words = line.words ? [{text: line.words.lead}, ...line.words.items] : [{text: line.text}];
-  caption.replaceChildren(speaker, ...words.map(word => {
+  const children = [];
+  let hasSpeakerPrefix = false;
+  if (!narrator && line.speaker) {
+    const speaker = document.createElement("strong");
+    speaker.className = "caption-speaker";
+    speaker.textContent = line.speaker + ": ";
+    children.push(speaker);
+    hasSpeakerPrefix = true;
+  }
+  for (const word of words) {
     const span = document.createElement("span");
     span.className = "word";
     span.textContent = word.text;
-    return span;
-  }));
+    children.push(span);
+  }
+  caption.replaceChildren(...children);
   const base = host.getBoundingClientRect(), box = caption.getBoundingClientRect();
   const runs = [], range = document.createRange();
   const segments = new Intl.Segmenter(undefined, {granularity: "grapheme"});
   for (const [i, el] of Array.from(caption.children).entries()) {
     const node = el.firstChild;
     if (!node) continue;
+    const isSpeaker = hasSpeakerPrefix && i === 0;
     const font = getComputedStyle(el);
+    const fontStyle = font.fontStyle && font.fontStyle !== "normal" ? `${font.fontStyle} ` : "";
     let run;
     for (const {segment, index} of segments.segment(node.data)) {
       range.setStart(node, index);
@@ -42,9 +60,10 @@ function layoutCaption(host, caption, line) {
       const rect = range.getBoundingClientRect();
       if (!rect.width) continue;
       if (!run || rect.y !== run.top) {
-        run = {text: "", word: words[i - 1], top: rect.y, height: rect.height,
+        run = {text: "", word: isSpeaker ? null : words[hasSpeakerPrefix ? i - 1 : i], isSpeaker,
+          top: rect.y, height: rect.height,
           x: rect.x - base.x, y: rect.y - base.y, width: 0,
-          font: font.fontWeight + " " + font.fontSize + " " + font.fontFamily};
+          font: `${fontStyle}${font.fontWeight} ${font.fontSize} ${font.fontFamily}`};
         runs.push(run);
       }
       run.text += /\s/.test(segment) ? " " : segment;
@@ -52,29 +71,47 @@ function layoutCaption(host, caption, line) {
       run.width = Math.max(run.width, rect.right - base.x - run.x);
     }
   }
+  const alpha = Math.max(0, Math.min(1, Number.isFinite(boxAlpha) ? boxAlpha : 0.66));
   const draw = (ctx, time) => {
     ctx.save();
-    ctx.beginPath();
-    ctx.roundRect(box.x - base.x, box.y - base.y, box.width, box.height, 8);
-    ctx.fillStyle = "rgba(0,0,0,.66)";
-    ctx.fill();
-    ctx.clip();
+    if (alpha > 0.001) {
+      ctx.beginPath();
+      ctx.roundRect(box.x - base.x, box.y - base.y, box.width, box.height, 10);
+      ctx.fillStyle = `rgba(8, 12, 18, ${alpha.toFixed(3)})`;
+      ctx.fill();
+      ctx.strokeStyle = `rgba(255, 255, 255, ${(alpha * 0.16).toFixed(3)})`;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.clip();
+    }
     ctx.textBaseline = "middle";
-    for (const {word, font, x, y, width, height, text} of runs) {
+    for (const {word, isSpeaker, font, x, y, width, height, text} of runs) {
       const spoken = word?.start <= time;
       if (spoken && time < word.end + 0.08) {
-        ctx.fillStyle = "rgba(142,230,207,.25)";
+        ctx.shadowColor = "transparent";
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = "rgba(142,230,207,.24)";
         ctx.beginPath();
-        ctx.roundRect(x, y, width, height, 3);
+        ctx.roundRect(x - 1, y, width + 2, height, 4);
         ctx.fill();
       }
       ctx.font = font;
-      ctx.fillStyle = spoken ? "#8ee6cf" : "#fff";
+      ctx.shadowColor = alpha < 0.2 ? "rgba(0,0,0,0.96)" : "rgba(0,0,0,0.88)";
+      ctx.shadowBlur = alpha < 0.2 ? 6 : 4;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 1;
+      if (alpha < 0.2) {
+        ctx.lineWidth = Math.max(2, height * 0.1);
+        ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
+        ctx.lineJoin = "round";
+        ctx.strokeText(text, x, y + height / 2);
+      }
+      ctx.fillStyle = isSpeaker ? "#fde68a" : spoken ? "#8ee6cf" : (narrator ? "#f1f5f9" : "#ffffff");
       ctx.fillText(text, x, y + height / 2);
     }
     ctx.restore();
   };
-  draw.band = {y: Math.max(0, Math.floor(box.y - base.y - 4)), h: Math.ceil(box.height + 8)};
+  draw.band = {y: Math.max(0, Math.floor(box.y - base.y - 8)), h: Math.ceil(box.height + 16)};
   return draw;
 }
 
@@ -364,7 +401,8 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
   const host = document.createElement("div");
   host.className = "video-stage";
   host.setAttribute("aria-hidden", "true");
-  host.style.cssText = `position:fixed;left:-10000px;top:0;width:${width}px;height:${height}px;max-height:none;contain:strict;--caption-scale:${video.subtitle_size / 100}`;
+  const classicBoxAlpha = Math.max(0, Math.min(1, (video.dialogue_opacity ?? DEFAULT_DIALOGUE_OPACITY) / 100));
+  host.style.cssText = `position:fixed;left:-10000px;top:0;width:${width}px;height:${height}px;max-height:none;contain:strict;--caption-scale:${video.subtitle_size / 100};--gd-box-alpha:${classicBoxAlpha}`;
   const caption = document.createElement("p");
   caption.className = "video-caption";
   host.append(...Object.values(layers), caption);
@@ -470,7 +508,7 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     } else {
       if (visible !== lastLine) {
         lastLine = visible;
-        drawCaption = visible && layoutCaption(host, caption, visible);
+        drawCaption = visible && layoutCaption(host, caption, visible, classicBoxAlpha);
       }
       if (visible) captions.draw(surface, changed ? ctx => drawCaption(ctx, time) : null, drawCaption?.band ?? null);
     }

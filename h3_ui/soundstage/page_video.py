@@ -1519,7 +1519,9 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                     status=on_status,
                     resolution=settings["export_resolution"], orientation=settings["orientation"],
                     duration=float((mix_settings or {}).get("duration") or 0),
-                    stopped=lambda: run.stop_requested, **options,
+                    stopped=lambda: run.stop_requested,
+                    box_opacity=settings["dialogue_opacity"] / 100.0,
+                    **options,
                 )
                 print(
                     f"[soundstage] Save to Media finished for {name!r}: {video.name} "

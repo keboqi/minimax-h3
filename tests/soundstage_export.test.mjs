@@ -7,6 +7,12 @@ import {exportConfig} from "../h3_ui/soundstage/page/export_settings.js";
 import {parseStillTransform} from "../h3_ui/soundstage/page/export_gpu.js";
 import {createDialogueExportRenderer, lineWordTokens, splitWrappablePieces} from "../h3_ui/soundstage/page/dialogue_export.js";
 import {
+  dialogueFontFamily,
+  dialogueHighlightColors,
+  isNarratorSpeaker,
+  speakerAccentColor,
+} from "../h3_ui/soundstage/page/dialogue_stage.js";
+import {
   frameSize,
   createChunkedStreamTarget,
   openExportMuxTarget,
@@ -288,4 +294,82 @@ test("selectH264EncoderConfig prefers hardware acceleration and falls back clean
   const chosenFallback = await selectH264EncoderConfig(base);
   assert.equal(chosenFallback.hardwareAcceleration, undefined);
   assert.deepEqual(calls, ["prefer-hardware", "default"]);
+});
+
+test("refined subtitle styles render distinct VN tab, RPG non-duplicate header, Cinema eyebrow & narrator parity", () => {
+  assert.equal(isNarratorSpeaker("Narrator"), true);
+  assert.equal(isNarratorSpeaker("旁白"), true);
+  assert.equal(isNarratorSpeaker("Mia"), false);
+  assert.equal(speakerAccentColor("Mia"), speakerAccentColor("mia"));
+  assert.match(dialogueFontFamily("rpg"), /Georgia/);
+  assert.equal(dialogueHighlightColors("rpg").spoken, "#fde68a");
+  assert.equal(dialogueHighlightColors("cinema").spoken, "#ffffff");
+
+  const makeCtx = () => {
+    const texts = [];
+    const gradients = [];
+    return {
+      texts,
+      gradients,
+      fillStyle: "", strokeStyle: "", lineWidth: 0, font: "", textAlign: "", textBaseline: "",
+      shadowColor: "", shadowBlur: 0, shadowOffsetX: 0, shadowOffsetY: 0,
+      createLinearGradient(x0, y0, x1, y1) {
+        const g = {x0, y0, x1, y1, stops: [], addColorStop(o, c) { this.stops.push([o, c]); }};
+        gradients.push(g);
+        return g;
+      },
+      fillRect() {}, rect() {}, roundRect() {}, beginPath() {}, closePath() {},
+      moveTo() {}, lineTo() {}, fill() {}, stroke() {}, clip() {}, save() {}, restore() {},
+      measureText(s) { return {width: s.length * 10}; },
+      fillText(text, x, y) { texts.push({text, x, y, font: this.font, fill: this.fillStyle, align: this.textAlign, shadowBlur: this.shadowBlur}); },
+    };
+  };
+
+  // 1. Visual Novel: floating nameplate tab + continue indicator; narrator omits tab and uses italics.
+  const vnDraw = createDialogueExportRenderer({
+    video: {subtitle_style: "vn", subtitle_size: 100, avatar_size: 80, dialogue_opacity: 40},
+    tracks: null, puppets: new Map(), width: 1280, height: 720, fps: 24,
+  });
+  const vnCtx = makeCtx();
+  const miaLine = {speaker: "Mia", text: "Hello there", start: 0, end: 2};
+  vnDraw(vnCtx, 0.5, {cast: [], activeLines: [{index: 0, line: miaLine}], primaryLine: {index: 0, line: miaLine}});
+  assert.ok(vnCtx.texts.some((t) => t.text === "Mia" && t.fill === speakerAccentColor("Mia")));
+  assert.ok(vnCtx.texts.some((t) => t.text === "▾"));
+  assert.ok(vnCtx.texts.some((t) => t.text === "Hello" && t.shadowBlur > 0));
+
+  const vnNarrCtx = makeCtx();
+  const narrLine = {speaker: "Narrator", text: "Night fell.", start: 0, end: 2};
+  vnDraw(vnNarrCtx, 0.5, {cast: [], activeLines: [{index: 0, line: narrLine}], primaryLine: {index: 0, line: narrLine}});
+  assert.ok(!vnNarrCtx.texts.some((t) => t.text === "Narrator"));
+  assert.ok(vnNarrCtx.texts.some((t) => t.text === "Night" && t.font.startsWith("italic ")));
+
+  // 2. RPG Box: omits duplicate speaker name inside box when speaker is on stage; uses serif + warm gold highlight.
+  const rpgDraw = createDialogueExportRenderer({
+    video: {subtitle_style: "rpg", subtitle_size: 100, avatar_size: 80, dialogue_opacity: 70},
+    tracks: null, puppets: new Map(), width: 1280, height: 720, fps: 24,
+  });
+  const rpgCtx = makeCtx();
+  const timedLine = {
+    speaker: "Mia", text: "Onward!", start: 0, end: 2,
+    words: {lead: "", items: [{text: "Onward!", start: 0, end: 1}]},
+  };
+  rpgDraw(rpgCtx, 0.5, {
+    cast: [{key: "mia", name: "Mia", avatarId: "a1", slot: "left", speaking: true, highlighted: true}],
+    activeLines: [{index: 0, line: timedLine}],
+    primaryLine: {index: 0, line: timedLine},
+  });
+  assert.ok(!rpgCtx.texts.some((t) => t.text === "Mia"));
+  assert.ok(rpgCtx.texts.some((t) => t.text === "Onward!" && t.fill === "#fde68a" && t.font.includes("Georgia")));
+
+  // 3. Cinema: feathered gradient at low opacity, centered uppercase eyebrow when no avatars, no continue arrow.
+  const cinDraw = createDialogueExportRenderer({
+    video: {subtitle_style: "cinema", subtitle_size: 100, avatar_size: 50, dialogue_opacity: 30},
+    tracks: null, puppets: new Map(), width: 1280, height: 720, fps: 24,
+  });
+  const cinCtx = makeCtx();
+  cinDraw(cinCtx, 0.5, {cast: [], activeLines: [{index: 0, line: miaLine}], primaryLine: {index: 0, line: miaLine}});
+  assert.ok(cinCtx.texts.some((t) => t.text === "MIA" && t.align === "center"));
+  assert.ok(!cinCtx.texts.some((t) => t.text === "▾"));
+  assert.equal(cinCtx.gradients.length, 2);
+  assert.equal(cinCtx.gradients[0].stops.at(-1)[1], "rgba(0, 0, 0, 0.000)");
 });

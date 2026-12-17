@@ -147,10 +147,17 @@ def _events(lines: list[Line], style: str, linger: float, *, karaoke: bool = Tru
     return out
 
 
+def _ass_box_colour(opacity: float) -> str:
+    """Black ASS colour (&HAABBGGRR) for a 0..1 opacity (ASS alpha 00=opaque, FF=transparent)."""
+    alpha = max(0, min(255, round((1.0 - max(0.0, min(1.0, float(opacity)))) * 255)))
+    return f"&H{alpha:02X}000000"
+
+
 def ass_subtitles(lines: list[Line], *, width: int = 1280, height: int = 720, size: float = 100,
                   row: Row = SOUNDSTAGE, below: list[Line] | None = None, below_row: Row = DUB_SOURCE,
                   linger: float = LINGER_SECONDS, font: str | None = None,
-                  karaoke: bool = True, backdrop: bool = True) -> str:
+                  karaoke: bool = True, backdrop: bool = True,
+                  box_opacity: float | None = None) -> str:
     """An ASS script showing ``lines`` over a ``width``×``height`` video at ``size`` percent.
 
     ``below`` lines (a dub's original words) show in ``below_row``'s smaller, softer style at
@@ -159,13 +166,15 @@ def ass_subtitles(lines: list[Line], *, width: int = 1280, height: int = 720, si
     font = font or subtitle_font()
     margin_x, margin_v = round(width * 0.04), round(height * 0.05)
     points = font_size(size, width, row.share)
+    use_backdrop = backdrop and (box_opacity is None or float(box_opacity) > 0.0)
+    box_colour = _ass_box_colour(box_opacity) if (use_backdrop and box_opacity is not None) else BOX
     styles = []
 
     def style(name, row_points, colour, raised):
-        if backdrop:
+        if use_backdrop:
             # BorderStyle 4 (libass) draws one box in the back colour behind the whole line, padded
             # by Outline; per-run boxes (style 3) overlap into darker stripes. Letters get no outline.
-            styles.append(f"Style: {name},{font},{row_points},{colour},{colour},{HIDDEN},{BOX},0,0,0,0,100,100,0,0,"
+            styles.append(f"Style: {name},{font},{row_points},{colour},{colour},{HIDDEN},{box_colour},0,0,0,0,100,100,0,0,"
                           f"4,{PADDING},0,2,{margin_x},{margin_x},{margin_v + raised},1")
         else:
             styles.append(f"Style: {name},{font},{row_points},{colour},{colour},&H20000000,{HIDDEN},0,0,0,0,100,100,0,0,"
@@ -179,7 +188,7 @@ def ass_subtitles(lines: list[Line], *, width: int = 1280, height: int = 720, si
         events += _events(below, "Below", linger, karaoke=karaoke)
         # One row of the smaller text and its box, then a small gap: a wrapped row underneath
         # pushes the line up further, as libass keeps boxes from overlapping.
-        raised = round(under * 1.3) + (2 * PADDING + 4 if backdrop else 8)
+        raised = round(under * 1.3) + (2 * PADDING + 4 if use_backdrop else 8)
     style("Caption", points, row.colour, raised)
     events += _events(lines, "Caption", linger, karaoke=karaoke)
     return "\n".join([

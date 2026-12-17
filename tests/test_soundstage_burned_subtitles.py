@@ -56,6 +56,17 @@ class AssSubtitleTests(unittest.TestCase):
         self.assertEqual(subtitle_font("win32"), "Microsoft YaHei")
         self.assertEqual(subtitle_font("linux"), "Noto Sans CJK SC")
 
+    def test_box_opacity_controls_classic_backdrop(self):
+        # 0% opacity switches to crisp outline/shadow without a box (BorderStyle 1).
+        outline_only = ass_subtitles([Line("Ada", "Hello.", 0.0, 1.0)], box_opacity=0.0)
+        style_line = next(line for line in outline_only.splitlines() if line.startswith("Style: Caption"))
+        self.assertIn(",1,2,1,2,", style_line)
+        # 30% opacity uses BorderStyle 4 with ~70% ASS transparency (&HB2000000).
+        translucent = ass_subtitles([Line("Ada", "Hello.", 0.0, 1.0)], box_opacity=0.3)
+        style_line = next(line for line in translucent.splitlines() if line.startswith("Style: Caption"))
+        self.assertIn(",&HB2000000,", style_line)
+        self.assertIn(",4,8,0,2,", style_line)
+
     def test_a_dub_burns_its_translation_original_or_both(self):
         from h3_app.dubbing.pipeline import dub_subtitles
         from h3_app.dubbing.results import Player
