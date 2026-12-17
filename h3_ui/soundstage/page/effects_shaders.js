@@ -541,6 +541,15 @@ fn sampleNormalAo(normalAoTex: texture_2d<f32>, uv: vec2f) -> vec4f {
   return vec4f(n, clamp(s.a, 0.72, 1.0));
 }
 
+// On newly revealed background behind a depth cliff, tuv lies inside the foreground silhouette
+// in normalAoTex; return a clean camera-facing background normal instead of foreground face normals.
+fn sampleSceneNormalAo(normalAoTex: texture_2d<f32>, uv: vec2f, revealed: bool) -> vec4f {
+  if (revealed) {
+    return vec4f(0.0, 0.0, -1.0, 1.0);
+  }
+  return sampleNormalAo(normalAoTex, uv);
+}
+
 // 16-step IGN-jittered 3D world-space contact-hardening cast shadow using pure MoGe-3 metric depth & normals.
 fn sampleSoftShadow(
   depthTex: texture_2d<f32>,
@@ -827,20 +836,30 @@ fn parallaxContainUv(
   // 3) Project strictly onto the clean native-res LDI background layer using far-side depth only.
   var dBg = dFar;
   var bgUv = mirrorClampUv(baseUv + viewShift * (dBg - dPivot));
-  let bgProbe = textureSampleLevel(bgTex, texSampler, bgUv, 0.0);
-  if (bgProbe.a > 0.006) {
+  var bgProbe = textureSampleLevel(bgTex, texSampler, bgUv, 0.0);
+  var bgValid = bgProbe.a > 0.006;
+  if (bgValid) {
     let dBgTex = clamp((bgProbe.a * 255.0 - 2.0) * (1.0 / 253.0), 0.0, 1.0);
     if (dBgTex < dNear - 0.035) {
       dBg = dBgTex;
       bgUv = mirrorClampUv(baseUv + viewShift * (dBg - dPivot));
+    } else {
+      bgValid = false;
     }
-  } else {
-    let pProbe = textureSampleLevel(bgTex, texSampler, pUv, 0.0);
-    if (pProbe.a > 0.006) {
-      let dPTex = clamp((pProbe.a * 255.0 - 2.0) * (1.0 / 253.0), 0.0, 1.0);
-      if (dPTex < dNear - 0.035) {
-        dBg = dPTex;
-        bgUv = mirrorClampUv(baseUv + viewShift * (dBg - dPivot));
+  }
+  if (!bgValid) {
+    // Walk outward toward the visible far side so disoccluded gaps NEVER fall back to foreground pixels in tex!
+    let stride = rayDir * max(texelStep * 4.0, clampedLen * 0.25);
+    for (var k: i32 = 1; k <= 5; k++) {
+      let candUv = mirrorClampUv(bgUv + stride * f32(k));
+      let cand = textureSampleLevel(bgTex, texSampler, candUv, 0.0);
+      if (cand.a > 0.006) {
+        let dCand = clamp((cand.a * 255.0 - 2.0) * (1.0 / 253.0), 0.0, 1.0);
+        if (dCand < dNear - 0.035) {
+          dBg = dCand;
+          bgUv = candUv;
+          break;
+        }
       }
     }
   }
@@ -859,7 +878,8 @@ fn resolveParallaxSample(
   camOrbit: vec2f
 ) -> ParallaxSample {
   let hit = parallaxContainUv(worldUv, res, texSize, depthTex, bgTex, dp, cam, camOrbit);
-  let effUv = mix(hit.tuv, hit.bgUv, smoothstep(0.0, 1.0, hit.disocc));
+  let isRevealed = hit.disocc > 0.25;
+  let effUv = select(hit.tuv, hit.bgUv, isRevealed);
   var zScene = dp.subjectZ;
   var skyScene = 0.0;
   if (hit.inside > 0.5 && dp.hasDepth > 0.5 && dp.depthStrength > 0.01) {
@@ -869,10 +889,10 @@ fn resolveParallaxSample(
     if (hit.disocc > 0.001) {
       let invSpan = max(1e-4, dp.invMax - dp.invMin);
       let zBg = clamp(1.0 / max(dp.invMin + hit.dBg * invSpan, 1e-4), 0.1, 150.0);
-      zScene = mix(zScene, zBg, hit.disocc);
+      zScene = mix(zScene, zBg, smoothstep(0.15, 0.65, hit.disocc));
     }
   }
-  return ParallaxSample(effUv, hit.inside, zScene, skyScene, true, false);
+  return ParallaxSample(effUv, hit.inside, zScene, skyScene, true, isRevealed);
 }
 
 // Project a particle/fog plane at metric depth planeZ with true 1:1 3D camera + pointer parallax coupled to scene geometry.
@@ -1942,7 +1962,7 @@ fn applyCursorLight(
       }
       // Pure MoGe-3 depth & normal 3D surface geometry (no SAM depth snapping distortion).
       let pos = unprojectPos(dTuv, zScene, texSize, dp.fPxNorm);
-      let nAo = sampleNormalAo(normalAoTex, dTuv);
+      let nAo = sampleSceneNormalAo(normalAoTex, dTuv, px.revealed);
       let normal = nAo.xyz;
       let ao = nAo.w;
       let wetBoost = select(0.0, clamp(-normal.y * 0.75 + 0.25, 0.0, 1.0), u.effectIds.x == 1u);
@@ -2109,8 +2129,9 @@ fn sampleScene(
     } else {
       bgRgb = sampleRgbWithCa(tex, mapped.bgUv, radial, dist.z);
     }
-    let disoccGrain = (hash21(uv * res) - 0.5) * 0.012 * mapped.disocc;
-    rgb = mix(rgb, max(vec3f(0.0), bgRgb + vec3f(disoccGrain)), smoothstep(0.0, 1.0, mapped.disocc));
+    let disoccW = smoothstep(0.15, 0.65, mapped.disocc);
+    let disoccGrain = (hash21(uv * res) - 0.5) * 0.010 * disoccW;
+    rgb = mix(rgb, max(vec3f(0.0), bgRgb + vec3f(disoccGrain)), disoccW);
   }
 
   var zCenter = dp.subjectZ;
@@ -2118,12 +2139,12 @@ fn sampleScene(
   let depthDims = vec2i(textureDimensions(depthTex));
   if (hasDepth && inside > 0.0) {
     let invSpan = max(1e-4, dp.invMax - dp.invMin);
-    let uSmooth = decodeNormInvDepthSmooth(depthTex, tuv, depthDims);
+    let uSmooth = decodeNormInvDepthFast(depthTex, tuv, depthDims);
     zCenter = clamp(1.0 / max(dp.invMin + uSmooth * invSpan, 1e-4), 0.1, 150.0);
     skyCenter = decodeSkyFastDims(depthTex, tuv, depthDims);
     if (mapped.disocc > 0.001) {
       let zBg = clamp(1.0 / max(dp.invMin + mapped.dBg * invSpan, 1e-4), 0.1, 150.0);
-      zCenter = mix(zCenter, zBg, mapped.disocc);
+      zCenter = mix(zCenter, zBg, smoothstep(0.15, 0.65, mapped.disocc));
     }
   }
   let opticalDof = hasDepth && (camBlur > 0.001 || rackActive > 0.5 || dp.focusZ > 0.0);
@@ -2250,8 +2271,9 @@ fn sampleScene(
   }
 
   let undistorted = abs(dist.x) + abs(dist.y) < 1e-6;
-  let effUv = mix(tuv, mapped.bgUv, step(0.5, mapped.disocc));
-  let px = ParallaxSample(effUv, mapped.inside, zCenter, skyCenter, undistorted, false);
+  let isRevealed = mapped.disocc > 0.25;
+  let effUv = select(tuv, mapped.bgUv, isRevealed);
+  let px = ParallaxSample(effUv, mapped.inside, zCenter, skyCenter, undistorted, isRevealed);
   return SceneResult(vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)) * inside, inside), px);
 }
 `;
@@ -2496,10 +2518,12 @@ fn renderLayer(
   var dTuv = vec2f(0.5);
   var dInside = 0.0;
   let needDepth = (ds > 0.01 || hasSceneSeg) && (atmo > 0u || (light > 0u && light != 6u && light != 9u));
+  var dRevealed = false;
   if (needDepth) {
     if (cachedPx.valid) {
       dTuv = cachedPx.tuv;
       dInside = cachedPx.inside;
+      dRevealed = cachedPx.revealed;
       if (dInside > 0.5 && ds > 0.01) {
         if (cachedPx.zScene > 0.0) {
           zScene = cachedPx.zScene;
@@ -2514,6 +2538,7 @@ fn renderLayer(
       let px = resolveParallaxSample(worldUv, res, texSize, depthTex, bgTex, dp, cam, camOrbit);
       dTuv = px.tuv;
       dInside = px.inside;
+      dRevealed = px.revealed;
       if (ds > 0.01) {
         zScene = px.zScene;
         skyScene = px.skyScene;
@@ -2524,16 +2549,17 @@ fn renderLayer(
   var surf = SurfaceInfo(zScene, zScene, skyScene, 0.0, 0.0, 0.0, 0.0, 0.0);
   if (needDepth) {
     surf = resolveSurfaceInfo(depthTex, dTuv, zScene, skyScene, dp, useD, maskMode, hasMask,
-      hasSceneSeg && dInside > 0.5, atmo == 1u || atmo == 2u, windSlope(t, shotSeed));
+      hasSceneSeg && dInside > 0.5 && !dRevealed, atmo == 1u || atmo == 2u, windSlope(t, shotSeed));
   }
   let zOcc = surf.zOcc;
   let skyEff = surf.sky;
   let ign = fract(interleavedGradientNoise(screenUv * res) + u.airControl.y * 0.618034);
 
-  // Lazy precomputed normal+AO cache, virtual 3D eye vector, & rain wetness gloss shared between atmosphere and lighting passes.
+  // Lazy precomputed normal+AO cache: on newly revealed background pixels, keep clean camera-facing normal
+  // so 3D lights NEVER emboss foreground character face/shoulder normals onto the revealed background!
   var normalCached = vec3f(0.0, 0.0, -1.0);
   var aoCached = 1.0;
-  var hasNormal = false;
+  var hasNormal = dRevealed;
   var wetGloss = 0.0;
   let eyePos3D = cameraEyePos3D(texSize, dp, cam, camOrbit);
 
@@ -2625,7 +2651,7 @@ fn renderLayer(
 
       if (useD && !isInside) {
         let pos3D = unprojectPos(dTuv, zOcc, texSize, dp.fPxNorm);
-        let nAo = sampleNormalAo(normalAoTex, dTuv);
+        let nAo = sampleSceneNormalAo(normalAoTex, dTuv, dRevealed);
         normalCached = nAo.xyz;
         aoCached = nAo.w;
         hasNormal = true;
@@ -2723,7 +2749,7 @@ fn renderLayer(
       let frostHaze = (1.0 - exp(-1.15 * max(0.0, zTest - zMid1) / max(3.0, zFar - zMid1))) * (1.0 - skyEff * 0.72) * 0.11 * ds;
       over = blendOver(over, vec3f(0.84, 0.90, 0.97), clamp(frostHaze, 0.0, 0.16));
       if (maskMode != 1.0 && skyEff < 0.8 && surf.charCov < 0.5) {
-        let normalAo = sampleNormalAo(normalAoTex, dTuv);
+        let normalAo = sampleSceneNormalAo(normalAoTex, dTuv, dRevealed);
         normalCached = normalAo.xyz;
         aoCached = normalAo.w;
         hasNormal = true;
@@ -2884,7 +2910,7 @@ fn renderLayer(
     var causticWeight = invSmooth(0.05, 0.92, worldUv.y) * 0.28;
     if (useD) {
       let pos = unprojectPos(dTuv, zOcc, texSize, dp.fPxNorm);
-      let nAo = sampleNormalAo(normalAoTex, dTuv);
+      let nAo = sampleSceneNormalAo(normalAoTex, dTuv, dRevealed);
       normalCached = nAo.xyz;
       aoCached = nAo.w;
       hasNormal = true;
@@ -2951,7 +2977,7 @@ fn renderLayer(
       let crest = smoothstep(0.52, 0.96, waveA * waves.x * 0.65 + waveB * waves.y * 0.35);
       var planeGate = select(smoothstep(-0.01, 0.045, rawDy), 1.0, isInsideMask);
       if (useD && !isInsideMask) {
-        let nAo = sampleNormalAo(normalAoTex, dTuv);
+        let nAo = sampleSceneNormalAo(normalAoTex, dTuv, dRevealed);
         normalCached = nAo.xyz;
         aoCached = nAo.w;
         hasNormal = true;
@@ -3861,6 +3887,9 @@ fn fsLens(in: VSOut) -> @location(0) vec4f {
   let bgDims = textureDimensions(backBgTex);
   let hasLdiBg = bgDims.x > 4u && bgDims.y > 4u;
   let pxDims = vec2i(textureDimensions(backDepthTex)) - 1;
+  let dp = frontDepthParams();
+  let invSpan = max(1e-4, dp.invMax - dp.invMin);
+  let zCenterPx = textureLoad(backDepthTex, clamp(coord, vec2i(0), pxDims), 0).z;
 
   // Inspect neighborhood for near-field (foreground) bokeh disks that can spill over this pixel.
   var nearR = max(0.0, -signedCenterR);
@@ -3928,14 +3957,20 @@ fn fsLens(in: VSOut) -> @location(0) vec4f {
             farWeight += w;
           } else if (hasLdiBg) {
             let pxInfo = textureLoad(backDepthTex, clamp(tapCoord, vec2i(0), pxDims), 0);
-            let bgSample = textureSampleLevel(backBgTex, texSampler, clamp(pxInfo.rg, vec2f(0.0), vec2f(1.0)), 0.0);
+            // pxInfo.rg stores delta UV (tuv - screenUv); reconstruct true source UV before sampling backBgTex!
+            let tapSrcUv = clamp(pos * invRes + pxInfo.rg, vec2f(0.0), vec2f(1.0));
+            let bgSample = textureSampleLevel(backBgTex, texSampler, tapSrcUv, 0.0);
             if (bgSample.a > 0.006) {
-              let bgLin = srgbToLinear(bgSample.rgb);
-              let bgLuma = dot(bgLin, vec3f(0.2126, 0.7152, 0.0722));
-              let highlight = (1.0 + 0.36 * smoothstep(0.55, 1.0, bgLuma)) / (1.0 + max(0.0, bgLuma - 1.0) * 0.16);
-              let w = farDisk * highlight * 0.85;
-              farSum += bgLin * w;
-              farWeight += w;
+              let dBg = clamp((bgSample.a * 255.0 - 2.0) * (1.0 / 253.0), 0.0, 1.0);
+              let zBg = clamp(1.0 / max(dp.invMin + dBg * invSpan, 1e-4), 0.1, 150.0);
+              if (zCenterPx <= 0.05 || zBg >= zCenterPx * 0.72) {
+                let bgLin = srgbToLinear(bgSample.rgb);
+                let bgLuma = dot(bgLin, vec3f(0.2126, 0.7152, 0.0722));
+                let highlight = (1.0 + 0.36 * smoothstep(0.55, 1.0, bgLuma)) / (1.0 + max(0.0, bgLuma - 1.0) * 0.16);
+                let w = farDisk * highlight * 0.85;
+                farSum += bgLin * w;
+                farWeight += w;
+              }
             }
           }
         }
@@ -3961,7 +3996,7 @@ fn fsLens(in: VSOut) -> @location(0) vec4f {
   return vec4f(outColor, 1.0);
 }
 
-fn layerWeight(tuv: vec2f, inside: f32, hasDepth: bool, zScene: f32, layerCoc: f32) -> f32 {
+fn layerWeight(tuv: vec2f, inside: f32, hasDepth: bool, zScene: f32, layerCoc: f32, revealed: bool) -> f32 {
   let res = u.timeParams.xy;
   let atmo = u.effectIds.x;
   let light = u.effectIds.y;
@@ -3973,7 +4008,7 @@ fn layerWeight(tuv: vec2f, inside: f32, hasDepth: bool, zScene: f32, layerCoc: f
   var maskW = 1.0;
   if (maskMode > 0.5 && !isEmitterMode) {
     var sampledMaskA = 0.0;
-    if (hasMask) {
+    if (hasMask && !revealed) {
       sampledMaskA = textureSampleLevel(maskTex, texSampler, tuv, 0.0).r;
       if (layerCoc > 0.04) {
         let mScale = clamp(max(res.x, res.y) / 960.0, 0.65, 2.25);
@@ -3984,6 +4019,9 @@ fn layerWeight(tuv: vec2f, inside: f32, hasDepth: bool, zScene: f32, layerCoc: f
                  + textureSampleLevel(maskTex, texSampler, mirrorClampUv(tuv + vec2f( mR.x * 0.4, -mR.y)), 0.0).r;
         sampledMaskA = mix(sampledMaskA, (sampledMaskA + mSum) * 0.2, smoothstep(0.04, 0.55, layerCoc));
       }
+    } else if (hasMask && revealed && maskMode < 1.5 && hasDepth && maskRefZ > 0.05) {
+      // On revealed background pixels (e.g. reflecting pool behind a foreground character), match by depth plane.
+      sampledMaskA = select(0.0, 1.0, abs(zScene - maskRefZ) < max(0.8, maskRefZ * 0.45));
     }
     let rawMask = sampledMaskA * inside;
     let supportsWrap = atmo == 3u || atmo == 6u || atmo == 7u || atmo == 11u || atmo == 12u || light == 1u || light == 3u || light == 5u || light == 8u || light == 11u || light == 12u || light == 13u;
@@ -4023,7 +4061,7 @@ fn fsVolumeResolve(in: VSOut) -> @location(0) vec4f {
     useD, mode, u.layerParams.w > 0.5, seg, false, 0.0);
   let dof = useD && (u.camExtra.y > 0.001 || u.cueParams.z > 0.5 || dp.focusZ > 0.0);
   let coc = select(0.0, computeOpticalCoc(surf.zOcc, dp, u.camExtra.y).x, dof);
-  let weight = layerWeight(px.tuv, inside, useD, surf.zOcc, coc);
+  let weight = layerWeight(px.tuv, inside, useD, surf.zOcc, coc, px.revealed);
   if (weight <= 0.001) { return dst; }
   let orbit = u.camera3dParams.xy;
   let world = cameraUv(in.uv, u.cam, u.camExtra.x, aspect, dp, orbit);
@@ -4130,7 +4168,7 @@ fn fsLayerMain(in: VSOut) -> vec4f {
 
   let layerCoc = select(0.0, computeOpticalCoc(zScene, dp, u.camExtra.y).x, layerDofActive);
 
-  let weight = layerWeight(tuv, inside, hasDepth, zScene, layerCoc);
+  let weight = layerWeight(tuv, inside, hasDepth, zScene, layerCoc, px.revealed);
   if (weight <= 0.001) { return dst; }
 
   var rgb = dst.rgb;
@@ -4171,7 +4209,7 @@ fn fsLayerMain(in: VSOut) -> vec4f {
         );
         var reflGate = select(smoothstep(-0.01, 0.045, rawDy), 1.0, isInsideWater);
         if (hasDepth && !isInsideWater) {
-          let nAo = sampleNormalAo(backNormalAoTex, tuv);
+          let nAo = sampleSceneNormalAo(backNormalAoTex, tuv, px.revealed);
           let upSurf = smoothstep(0.22, 0.66, -nAo.y) * (1.0 - smoothstep(0.25, 0.75, px.skyScene));
           reflGate *= mix(1.0, max(upSurf, 0.16), dp.depthStrength * 0.85);
         }
@@ -4183,7 +4221,7 @@ fn fsLayerMain(in: VSOut) -> vec4f {
         let fresnel = clamp(0.28 + 0.58 * pow(clamp(dy / max(0.14, 1.0 - waterLineY), 0.0, 1.0), 0.76), 0.0, 0.88);
         var reflSample = textureSampleLevel(backTex, texSampler, reflUv, 0.0).rgb;
         if (hasDepth && reflGate > 0.01 && px.skyScene < 0.5 && px.zScene > 0.05) {
-          let geometry = sampleNormalAo(backNormalAoTex, tuv).xyz;
+          let geometry = sampleSceneNormalAo(backNormalAoTex, tuv, px.revealed).xyz;
           let up = vec3f(0.0, -1.0, 0.0);
           let normal = normalize(mix(up, geometry, 0.32 * smoothstep(0.4, 0.9, -geometry.y))
             + vec3f(ripX * 0.07, 0.0, ripY * 0.025));
