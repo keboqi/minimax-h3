@@ -160,6 +160,22 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ("kandinsky_vsr_latent_upscaler_config", "latent_upscaler/config.json"),
         )
     },
+    "kandinsky_imagesr_dit": ModelSpec(
+        "kandinskylab/Kandinsky-ImageSR-2.0",
+        "diffusion_models",
+        "transformer/diffusion_pytorch_model.safetensors",
+        "Kandinsky ImageSR 2.0 · BF16 DiT",
+        local_filename="kandinsky_imagesr_2.0_bf16.safetensors",
+        revision="124c46dec91d01085e2f13cb791bb8ca04ff5722",
+    ),
+    "kandinsky_imagesr_vae": ModelSpec(
+        "Comfy-Org/Lumina-Image-2",
+        "vae",
+        "split_files/vae/ae.safetensors",
+        "FLUX.1 VAE (Kandinsky ImageSR 2.0)",
+        local_filename="ae.safetensors",
+        revision="5b072540ef86570fecb8249c505f23d5bdeb88cd",
+    ),
     **{
         key: ModelSpec(
             "PrunaAI/P-H3-Image-Comfy", folder, f"{folder}/{filename}",
@@ -1350,11 +1366,16 @@ KANDINSKY_VSR_MODEL_KEYS = (
     "kandinsky_vsr_latent_upscaler",
     "kandinsky_vsr_latent_upscaler_config",
 )
+KANDINSKY_IMAGESR_MODEL_KEYS = (
+    "kandinsky_imagesr_dit",
+    "kandinsky_imagesr_vae",
+)
 LAZY_POSTPROCESS_MODEL_KEYS = (
     *RELAYVSR_MODEL_KEYS,
     *RECAVSR_MODEL_KEYS,
     "recavsr_dit_bf16",
     *KANDINSKY_VSR_MODEL_KEYS,
+    *KANDINSKY_IMAGESR_MODEL_KEYS,
     *SEEDVR2_UPSCALE_MODEL_KEYS,
     "ltx25_pixel_upscaler_x2",
     "ltx25_decompression",

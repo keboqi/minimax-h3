@@ -165,6 +165,8 @@ def node_stage(class_type: str, workflow_classes: set[str] | None = None) -> str
         "KSamplerSelect",
         "H3Qwen21Sigmas",
         "H3Qwen21TurboSigmas",
+        "KandinskyImageSRScheduler",
+        "ConditioningEmpty",
         "DisableNoise",
     }:
         return "Preparing sampler"

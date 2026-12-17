@@ -20,7 +20,7 @@ from h3_app.workers import env
 class WorkerEnvironmentTests(unittest.TestCase):
     def test_worker_scripts_can_serve_from_an_isolated_interpreter(self):
         app = Path(__file__).resolve().parents[1] / "h3_app"
-        scripts = ("audio_tools_worker.py", "kandinsky_imagesr_worker.py", "unlimited_svg_worker.py",
+        scripts = ("audio_tools_worker.py", "unlimited_svg_worker.py",
                    "dubbing/tools_worker.py", "dubbing/lip_sync_worker.py")
         for script in scripts:
             with self.subTest(script=script), TemporaryDirectory() as directory:

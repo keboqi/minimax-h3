@@ -43,13 +43,18 @@ from h3_app.catalog import (
 )
 from h3_app.errors import H3Error
 from h3_app.jobs import CURRENT_JOB, check_cancelled, record_failure
-from h3_app.kandinsky_imagesr import check_kandinsky_imagesr_size
 from h3_app.layered_images import create_layer_project
 from h3_app.media import history_output_candidates
 from h3_app.policy import normalize_paths
 from h3_app.provenance import copy_media
 from h3_app.status import progress_status
 from h3_app.unlimited_svg import validate_unlimited_svg_temperature
+from h3_app.workflows.kandinsky_imagesr import (
+    build_kandinsky_imagesr_graph,
+    check_kandinsky_imagesr_size,
+    kandinsky_imagesr_model_keys,
+    required_kandinsky_imagesr_nodes,
+)
 from h3_app.workflows.kandinsky_vsr import check_kandinsky_vsr_size, kandinsky_vsr_model_keys
 from h3_app.workflows.ming_layers import (
     DEFAULT_LAYER_MODE,
@@ -535,8 +540,8 @@ class MediaFinishingMixin:
             if kandinsky_img:
                 from PIL import Image, ImageOps
 
-                if self.services.run_kandinsky_imagesr is None:
-                    raise H3Error("Kandinsky ImageSR 2.0 worker is not configured.")
+                family = option
+                model_name = "Kandinsky ImageSR 2.0"
                 creativity_level = int(creativity)
                 if not 0 <= creativity_level <= 8:
                     raise H3Error("Kandinsky ImageSR creativity must be between 0 and 8.")
@@ -545,47 +550,7 @@ class MediaFinishingMixin:
                 check_kandinsky_imagesr_size(option, source_width, source_height)
                 scale_by = KANDINSKY_IMAGESR_OPTIONS[option]
                 target_width, target_height = source_width * scale_by, source_height * scale_by
-                yield self.gallery_media_progress_result(
-                    f"Running {option} (creativity {creativity_level}) on `{source.name}`"
-                )
-                output_token = uuid.uuid4().hex
-                output_dir = (self._runtime().output_dir / "h3" / "input_upscale").resolve()
-                output_dir.mkdir(parents=True, exist_ok=True)
-                result = output_dir / f"kandinsky_imagesr_{output_token}_gallery.png"
-                reply = self.services.run_kandinsky_imagesr(
-                    input_path=source,
-                    output_path=result,
-                    upscale_factor=scale_by,
-                    creativity=creativity_level,
-                    force_offload=bool(force_offload),
-                )
-                out_w = int((reply or {}).get("width") or target_width)
-                out_h = int((reply or {}).get("height") or target_height)
-                self.services.write_snapshot(
-                    result,
-                    {
-                        "source_asset_ids": [uuid.uuid5(uuid.NAMESPACE_URL, source.resolve().as_uri()).hex],
-                        "family": option,
-                        "settings": {
-                            "source": source.name,
-                            "source_resolution": f"{source_width}×{source_height}",
-                            "target_resolution": f"{out_w}×{out_h}",
-                            "model": "Kandinsky ImageSR 2.0",
-                            "method": option,
-                            "creativity": creativity_level,
-                        },
-                    },
-                )
-                progress(1, desc="Complete")
-                yield self.gallery_media_processed_result(
-                    "Image",
-                    result,
-                    option,
-                    time.monotonic() - started,
-                    request,
-                )
-                return
-            if relay:
+            elif relay:
                 from PIL import Image, ImageOps
 
                 family = model_name = option
@@ -608,7 +573,7 @@ class MediaFinishingMixin:
                 scale_by = min(frame_width / source_width, frame_height / source_height)
                 target_width = max(1, min(frame_width, round(source_width * scale_by)))
                 target_height = max(1, min(frame_height, round(source_height * scale_by)))
-            if scale_by <= 1.0 and not cq_image:
+            if scale_by <= 1.0 and not cq_image and not kandinsky_img:
                 raise H3Error(
                     f"`{source.name}` is already {source_width}×{source_height}; choose a larger target resolution."
                 )
@@ -621,7 +586,9 @@ class MediaFinishingMixin:
                 f"Preparing `{source.name}` for {family}"
             )
             available = set(self.services.object_info())
-            if relay:
+            if kandinsky_img:
+                required = required_kandinsky_imagesr_nodes()
+            elif relay:
                 required = required_relayvsr_nodes(image=True)
             elif cq_image:
                 required = required_cq_image_enhance_nodes()
@@ -634,7 +601,9 @@ class MediaFinishingMixin:
                     + ", ".join(sorted(missing))
                 )
             models = None
-            if relay:
+            if kandinsky_img:
+                downloaded = self.services.ensure_model_keys(kandinsky_imagesr_model_keys(option))
+            elif relay:
                 downloaded = self.services.ensure_model_keys(relayvsr_model_keys(option))
             elif cq_image:
                 downloaded = self.services.ensure_cq_image_enhance_models()
@@ -656,7 +625,14 @@ class MediaFinishingMixin:
             output_token = uuid.uuid4().hex
             if cq_image:
                 output_token = f"cq_image_{output_token}"
-            if relay:
+            if kandinsky_img:
+                graph = build_kandinsky_imagesr_graph(
+                    option=option,
+                    source_images=[("gallery", staged)],
+                    creativity=creativity_level,
+                    output_token=output_token,
+                )
+            elif relay:
                 graph = build_relayvsr_graph(
                     option=option, source=staged, seed=actual_seed, image=True,
                     output_token=output_token,
@@ -678,7 +654,8 @@ class MediaFinishingMixin:
                 graph, str(uuid.uuid4())
             )
             yield self.gallery_media_progress_result(
-                f"{family} queued · job `{prompt_id}` · seed {actual_seed}"
+                f"{family} queued · job `{prompt_id}`"
+                + (f" · creativity {creativity_level}" if kandinsky_img else f" · seed {actual_seed}")
             )
             for (
                 stage,
@@ -707,19 +684,23 @@ class MediaFinishingMixin:
             result = self.services.resolve_seedvr2_input_upscale_outputs(
                 history, queued_at, output_token, ["gallery"]
             )["gallery"]
+            snapshot_settings: dict[str, Any] = {
+                "source": source.name,
+                "source_resolution": f"{source_width}×{source_height}",
+                "target_resolution": f"{target_width}×{target_height}",
+                "model": model_name,
+                "method": option,
+            }
+            if kandinsky_img:
+                snapshot_settings["creativity"] = creativity_level
+            else:
+                snapshot_settings["seed"] = actual_seed
             self.services.write_snapshot(
                 result,
                 {
                     "job_id": prompt_id,
                     "family": family,
-                    "settings": {
-                        "source": source.name,
-                        "source_resolution": f"{source_width}×{source_height}",
-                        "target_resolution": f"{target_width}×{target_height}",
-                        "model": model_name,
-                        "method": option,
-                        "seed": actual_seed,
-                    },
+                    "settings": snapshot_settings,
                 },
             )
             progress(1, desc="Complete")
@@ -844,7 +825,7 @@ class MediaFinishingMixin:
         values_by_label = dict(zip(slot_labels, image_values))
         keys_by_label = dict(zip(slot_labels, slot_keys))
         kandinsky = model_choice in INPUT_IMAGE_KANDINSKY_OPTIONS
-        kandinsky_sources: dict[str, Path] = {}
+        kandinsky_staged: list[tuple[str, str]] = []
         staged: list[tuple[str, str, float]] = []
         unchanged_results: dict[str, Path] = {}
         dimension_notes: list[str] = []
@@ -864,7 +845,12 @@ class MediaFinishingMixin:
                 except Exception as exc:
                     raise gr.Error(f"Could not prepare {label}: {exc}") from exc
                 scale = KANDINSKY_IMAGESR_OPTIONS[model_choice]
-                kandinsky_sources[slot_key] = source_path
+                kandinsky_staged.append(
+                    (
+                        slot_key,
+                        self.services.stage_file(str(source_path), "input_image_upscale", reuse=True),
+                    )
+                )
                 dimension_notes.append(f"{label}: {width}×{height} → {width * scale}×{height * scale}")
                 continue
             try:
@@ -889,27 +875,47 @@ class MediaFinishingMixin:
             else:
                 unchanged_results[slot_key] = source_path
                 dimension_notes.append(f"{label}: {source_width}×{source_height} unchanged")
-        generated_keys = set(kandinsky_sources) | {slot_key for slot_key, _path, _scale in staged}
+        generated_keys = {slot_key for slot_key, _path in kandinsky_staged} | {
+            slot_key for slot_key, _path, _scale in staged
+        }
         results = dict(unchanged_results)
         try:
-            if kandinsky:
-                if self.services.run_kandinsky_imagesr is None:
-                    raise H3Error("Kandinsky ImageSR 2.0 worker is not configured.")
-                output_dir = self._runtime().output_dir / "h3" / "input_upscale"
-                output_dir.mkdir(parents=True, exist_ok=True)
-                output_token = uuid.uuid4().hex
-                for index, (slot_key, source_path) in enumerate(kandinsky_sources.items()):
-                    check_cancelled()
-                    progress((index, len(kandinsky_sources)), desc=f"Upscaling inputs with {model_choice}")
-                    output = output_dir / f"kandinsky_imagesr_{output_token}_{slot_key}.png"
-                    self.services.run_kandinsky_imagesr(
-                        input_path=source_path,
-                        output_path=output,
-                        upscale_factor=KANDINSKY_IMAGESR_OPTIONS[model_choice],
-                        creativity=KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
-                        force_offload=bool(force_offload) and index == 0,
+            if kandinsky and kandinsky_staged:
+                progress(0, desc=f"Checking {model_choice}")
+                available = set(self.services.object_info())
+                missing = required_kandinsky_imagesr_nodes() - available
+                if missing:
+                    raise H3Error(
+                        f"{model_choice} requires current ComfyUI nodes: "
+                        + ", ".join(sorted(missing))
                     )
-                    results[slot_key] = output
+                self.services.ensure_model_keys(kandinsky_imagesr_model_keys(model_choice))
+                if force_offload:
+                    progress(0, desc="Unloading resident models")
+                    self.services.unload_comfy_models()
+                output_token = uuid.uuid4().hex
+                graph = build_kandinsky_imagesr_graph(
+                    option=model_choice,
+                    source_images=kandinsky_staged,
+                    creativity=KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
+                    output_token=output_token,
+                )
+                client_id = str(uuid.uuid4())
+                queued_at = time.time()
+                prompt_id = self.services.submit_prompt(graph, client_id)
+                for stage, completed, total, step, step_total in self.services.poll_comfy_progress(
+                    prompt_id, graph
+                ):
+                    if step is not None and step_total:
+                        progress((step, step_total), desc=f"Upscaling inputs: {stage}")
+                    elif total:
+                        progress((completed, total), desc=f"Upscaling inputs: {stage}")
+                history = self.services.wait_for_history(prompt_id)
+                results.update(
+                    self.services.resolve_seedvr2_input_upscale_outputs(
+                        history, queued_at, output_token, generated_keys
+                    )
+                )
             elif staged:
                 actual_seed = random.randrange(0, 2**63 - 1) if int(seed) < 0 else int(seed)
                 progress(0, desc="Checking SeedVR2 input upscaler")
@@ -965,7 +971,7 @@ class MediaFinishingMixin:
                 downloads.append(str(results[slot_key]))
         progress(1, desc="Input images ready")
         summary = (
-            f"Upscaled {len(kandinsky_sources)} selected inputs with {model_choice}."
+            f"Upscaled {len(kandinsky_staged)} selected inputs with {model_choice}."
             if kandinsky else
             f"Fit selected images into a {int(frame_width)}×{int(frame_height)} frame: {len(staged)} upscaled with "
             f"SeedVR2 {model_choice}, {len(unchanged_results)} already large enough. Aspect ratios were preserved."

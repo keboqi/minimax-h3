@@ -41,8 +41,8 @@ from h3_app.catalog import (
     VIDEO_EXTENSIONS,
 )
 from h3_app.errors import H3Error
-from h3_app.kandinsky_imagesr import check_kandinsky_imagesr_size
 from h3_app.unlimited_svg import validate_unlimited_svg_temperature
+from h3_app.workflows.kandinsky_imagesr import check_kandinsky_imagesr_size
 from h3_app.workflows.kandinsky_vsr import check_kandinsky_vsr_size, kandinsky_vsr_model_keys
 from h3_app.workflows.recavsr import check_recavsr_size, recavsr_model_keys
 from h3_app.workflows.relayvsr import (
@@ -110,7 +110,6 @@ class MediaServices:
     postprocess_video: Callable[..., Path]
     probe_video_metadata: Callable[..., Any]
     write_snapshot: Callable[..., Any]
-    run_kandinsky_imagesr: Callable[..., Any] | None = None
     run_unlimited_svg: Callable[..., Any] | None = None
 
 

@@ -1751,6 +1751,7 @@ def selftest() -> None:
         *RELAYVSR_MODEL_KEYS,
         *RECAVSR_MODEL_KEYS,
         *KANDINSKY_VSR_MODEL_KEYS,
+        *KANDINSKY_IMAGESR_MODEL_KEYS,
         "ph3_image_lora", "ph3_image_text_encoder", "ph3_image_vae", "ph3_image_upsampler",
         "pika_flex_fl2va_lora", "pika_flex_ref2va_lora",
         *FLUX3_MODEL_KEYS, *MOSS_IMAGE_MODEL_KEYS, *FIBO2_MODEL_KEYS, *MING_IMAGE_MODEL_KEYS, *MING_IMAGE_LAYER_MODEL_KEYS, *NEMOTRON_IMAGE_MODEL_KEYS, *DRAMA3_ASR_MODEL_KEYS, *DRAMA3_COMFY_MODEL_KEYS, *BREEZE_TTS2_COMFY_MODEL_KEYS,

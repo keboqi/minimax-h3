@@ -359,7 +359,6 @@ class ModalLifecycleTests(unittest.TestCase):
             "COHERE_TRANSCRIBE_VENV": PurePosixPath("/opt/h3/cohere-transcribe-venv"),
             "DIARIZATION_VENV": PurePosixPath("/opt/h3/diarization-venv"),
             "LIP_SYNC_VENV": PurePosixPath("/opt/h3/lip-sync-venv"),
-            "KANDINSKY_IMAGESR_VENV": PurePosixPath("/opt/h3/kandinsky-imagesr-venv"),
             "UNLIMITED_SVG_VENV": PurePosixPath("/opt/h3/unlimited-svg-venv"),
             "VIDU_S3_VENV": PurePosixPath("/opt/h3/vidu-s3-venv"),
             "NEMOTRON_VENV": PurePosixPath("/opt/h3/nemotron-venv"),

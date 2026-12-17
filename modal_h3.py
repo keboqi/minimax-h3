@@ -81,7 +81,6 @@ MOSS_PYTHON_VENV = ROOT / "moss-python-venv"
 COHERE_TRANSCRIBE_VENV = ROOT / "cohere-transcribe-venv"
 DIARIZATION_VENV = ROOT / "diarization-venv"
 LIP_SYNC_VENV = ROOT / "lip-sync-venv"
-KANDINSKY_IMAGESR_VENV = ROOT / "kandinsky-imagesr-venv"
 UNLIMITED_SVG_VENV = ROOT / "unlimited-svg-venv"
 VIDU_S3_VENV = ROOT / "vidu-s3-venv"
 # Nemotron transcription: its vLLM environment in the image, compile caches and logs on the volume.
@@ -199,9 +198,6 @@ from h3_requirements import (  # noqa: E402
     LIP_SYNC_READY_MARKER,
     lip_sync_fingerprint,
     lip_sync_install_commands,
-    KANDINSKY_IMAGESR_READY_MARKER,
-    kandinsky_imagesr_fingerprint,
-    kandinsky_imagesr_install_commands,
     UNLIMITED_SVG_READY_MARKER,
     unlimited_svg_fingerprint,
     unlimited_svg_install_commands,
@@ -791,14 +787,6 @@ image = image.run_commands(
     f"{(LIP_SYNC_VENV / LIP_SYNC_READY_MARKER).as_posix()}",
 )
 
-# Kandinsky ImageSR 2.0 requires diffusers>=0.41 and transformers>=5.20, so it runs in
-# an isolated environment beside ComfyUI. Model weights download lazily on first use.
-image = image.run_commands(
-    *(shlex.join(command) for command in kandinsky_imagesr_install_commands(KANDINSKY_IMAGESR_VENV)),
-    f"echo {kandinsky_imagesr_fingerprint()} > "
-    f"{(KANDINSKY_IMAGESR_VENV / KANDINSKY_IMAGESR_READY_MARKER).as_posix()}",
-)
-
 # Baidu Unlimited-SVG requires transformers==4.46.3, so it runs in an isolated
 # environment beside ComfyUI. Model weights download lazily on first use.
 image = image.run_commands(
@@ -1023,7 +1011,6 @@ def service_env() -> dict[str, str]:
             "H3_COHERE_TRANSCRIBE_VENV": COHERE_TRANSCRIBE_VENV.as_posix(),
             "H3_DIARIZATION_VENV": DIARIZATION_VENV.as_posix(),
             "H3_LIP_SYNC_VENV": LIP_SYNC_VENV.as_posix(),
-            "H3_KANDINSKY_IMAGESR_VENV": KANDINSKY_IMAGESR_VENV.as_posix(),
             "H3_UNLIMITED_SVG_VENV": UNLIMITED_SVG_VENV.as_posix(),
             "H3_VIDU_S3_VENV": VIDU_S3_VENV.as_posix(),
             "H3_NEMOTRON_VENV": NEMOTRON_VENV.as_posix(),

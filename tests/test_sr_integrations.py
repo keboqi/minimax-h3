@@ -22,7 +22,12 @@ from h3_app.catalog import (
 )
 from h3_app.errors import H3Error
 from h3_app.generation.finish_video import finish_video
-from h3_app.kandinsky_imagesr import check_kandinsky_imagesr_size
+from h3_app.workflows.kandinsky_imagesr import (
+    build_kandinsky_imagesr_graph,
+    check_kandinsky_imagesr_size,
+    kandinsky_imagesr_model_keys,
+    required_kandinsky_imagesr_nodes,
+)
 from h3_app.workflows.kandinsky_vsr import (
     build_kandinsky_vsr_graph,
     check_kandinsky_vsr_size,
@@ -36,7 +41,13 @@ from h3_app.workflows.recavsr import (
     required_recavsr_nodes,
 )
 from h3_app.workflows.upscale import build_upscale_graph, required_upscale_nodes
-from h3_models import KANDINSKY_VSR_MODEL_KEYS, MODEL_SPECS, RECAVSR_BF16_MODEL_KEYS, RECAVSR_MODEL_KEYS
+from h3_models import (
+    KANDINSKY_IMAGESR_MODEL_KEYS,
+    KANDINSKY_VSR_MODEL_KEYS,
+    MODEL_SPECS,
+    RECAVSR_BF16_MODEL_KEYS,
+    RECAVSR_MODEL_KEYS,
+)
 from h3_ui.media.page import IMAGE_METHODS, method_fields
 from h3_ui.media_controller import MediaController, MediaServices
 
@@ -74,7 +85,6 @@ def make_services(**overrides) -> MediaServices:
         postprocess_video=Mock(),
         probe_video_metadata=Mock(return_value=SimpleNamespace(width=640, height=360, fps=24.0, duration=4.0)),
         write_snapshot=Mock(),
-        run_kandinsky_imagesr=Mock(),
     )
     base.update(overrides)
     return MediaServices(**base)
@@ -282,20 +292,56 @@ class KandinskyVSRTests(unittest.TestCase):
 
 
 class KandinskyImageSRTests(unittest.TestCase):
-    def test_h3_input_upscale_replaces_selected_slots_with_fixed_scale_outputs(self):
+    def test_native_graph_wires_comfyui_kandinsky_imagesr_nodes(self):
+        graph = build_kandinsky_imagesr_graph(
+            option=KANDINSKY_IMAGESR_4X,
+            source_images=[("gallery", "staged.png")],
+            creativity=6,
+            output_token="tok123",
+        )
+        self.assertEqual(
+            {spec["class_type"] for spec in graph.values()},
+            required_kandinsky_imagesr_nodes(),
+        )
+        _, unet_in = node(graph, "UNETLoader")
+        self.assertEqual(unet_in["unet_name"], MODEL_SPECS["kandinsky_imagesr_dit"].local_name)
+        _, vae_in = node(graph, "VAELoader")
+        self.assertEqual(vae_in["vae_name"], MODEL_SPECS["kandinsky_imagesr_vae"].local_name)
+        _, sched_in = node(graph, "KandinskyImageSRScheduler")
+        self.assertEqual(sched_in["scale"], 4.0)
+        self.assertEqual(sched_in["creativity"], 6.0)
+        _, sampler_in = node(graph, "KSamplerSelect")
+        self.assertEqual(sampler_in["sampler_name"], "euler")
+        _, scale_in = node(graph, "ImageScaleBy")
+        self.assertEqual(scale_in["upscale_method"], "bicubic")
+        self.assertEqual(scale_in["scale_by"], 4.0)
+        _, color_in = node(graph, "ColorTransfer")
+        self.assertEqual(color_in["method"], "wavelet")
+        self.assertEqual(color_in["source_stats"], "per_frame")
+        self.assertEqual(color_in["strength"], 1.0)
+        _, save_in = node(graph, "SaveImage")
+        self.assertEqual(save_in["filename_prefix"], "h3/input_upscale/tok123_gallery")
+
+    def test_h3_input_upscale_replaces_selected_slots_with_native_comfy_graph(self):
         self.assertEqual(DEFAULT_INPUT_IMAGE_UPSCALE_MODEL, KANDINSKY_IMAGESR_4X)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source.png"
             Image.new("RGB", (32, 24)).save(source)
 
-            def upscale(*, input_path, output_path, upscale_factor, **kwargs):
-                with Image.open(input_path) as image:
-                    image.resize((image.width * upscale_factor, image.height * upscale_factor)).save(output_path)
+            def resolve_outputs(history, queued_at, output_token, slot_keys):
+                out = {}
+                for slot_key in slot_keys:
+                    path = root / f"{output_token}_{slot_key}_00001_.png"
+                    Image.new("RGB", (128, 96)).save(path)
+                    out[slot_key] = path
+                return out
 
             services = make_services(
                 _runtime_config=lambda: SimpleNamespace(output_dir=root),
-                run_kandinsky_imagesr=Mock(side_effect=upscale),
+                object_info=Mock(return_value={name: {} for name in required_kandinsky_imagesr_nodes()}),
+                stage_file=Mock(side_effect=lambda p, *_a, **_kw: Path(p).name),
+                resolve_seedvr2_input_upscale_outputs=Mock(side_effect=resolve_outputs),
             )
             updates = MediaController(services).upscale_selected_input_images(
                 ["First frame", "Picture 1"], DEFAULT_INPUT_IMAGE_UPSCALE_MODEL, -1, True, 80, 80,
@@ -306,10 +352,12 @@ class KandinskyImageSRTests(unittest.TestCase):
             for output in updates[-2]:
                 with Image.open(output) as image:
                     self.assertEqual(image.size, (128, 96))
-            self.assertEqual(
-                [call.kwargs["force_offload"] for call in services.run_kandinsky_imagesr.call_args_list],
-                [True, False],
-            )
+            services.ensure_model_keys.assert_called_once_with(KANDINSKY_IMAGESR_MODEL_KEYS)
+            services.unload_comfy_models.assert_called_once()
+            services.submit_prompt.assert_called_once()
+            submitted_graph = services.submit_prompt.call_args.args[0]
+            save_nodes = [spec for spec in submitted_graph.values() if spec["class_type"] == "SaveImage"]
+            self.assertEqual(len(save_nodes), 2)
             services.input_image_upscale_dimensions.assert_not_called()
 
     def test_image_methods_and_fields(self):
@@ -330,7 +378,7 @@ class KandinskyImageSRTests(unittest.TestCase):
         with self.assertRaises(H3Error):
             check_kandinsky_imagesr_size("Kandinsky ImageSR 4x", 3000, 2000)
 
-    def test_media_image_routing_calls_isolated_worker(self):
+    def test_media_image_routing_runs_native_comfy_graph(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "still.png"
@@ -338,17 +386,13 @@ class KandinskyImageSRTests(unittest.TestCase):
 
             for option, factor in KANDINSKY_IMAGESR_OPTIONS.items():
                 with self.subTest(option=option):
-                    def fake_run(*, input_path, output_path, upscale_factor, creativity, force_offload):
-                        self.assertEqual(input_path, source)
-                        self.assertEqual(upscale_factor, factor)
-                        self.assertEqual(creativity, 6)
-                        self.assertFalse(force_offload)
-                        Image.new("RGB", (64 * factor, 48 * factor)).save(output_path)
-                        return {"output": str(output_path), "width": 64 * factor, "height": 48 * factor}
-
+                    out_path = root / f"out_{factor}x.png"
+                    Image.new("RGB", (64 * factor, 48 * factor)).save(out_path)
                     services = make_services(
                         _runtime_config=lambda: SimpleNamespace(output_dir=root, attention_backend="sdpa"),
-                        run_kandinsky_imagesr=Mock(side_effect=fake_run),
+                        object_info=Mock(return_value={name: {} for name in required_kandinsky_imagesr_nodes()}),
+                        stage_file=Mock(return_value="staged.png"),
+                        resolve_seedvr2_input_upscale_outputs=Mock(return_value={"gallery": out_path}),
                     )
                     controller = MediaController(services)
                     controller.managed_gallery_image_path = Mock(return_value=source)
@@ -358,7 +402,13 @@ class KandinskyImageSRTests(unittest.TestCase):
                     list(controller.postprocess_selected_gallery_media(
                         "Image", str(source), option, -1, "unused", "unused", "6", False, "unused preset", None,
                     ))
-                    services.run_kandinsky_imagesr.assert_called_once()
+                    services.ensure_model_keys.assert_called_once_with(KANDINSKY_IMAGESR_MODEL_KEYS)
+                    self.assertEqual(kandinsky_imagesr_model_keys(option), KANDINSKY_IMAGESR_MODEL_KEYS)
+                    services.submit_prompt.assert_called_once()
+                    submitted_graph = services.submit_prompt.call_args.args[0]
+                    _, sched_in = node(submitted_graph, "KandinskyImageSRScheduler")
+                    self.assertEqual(sched_in["scale"], float(factor))
+                    self.assertEqual(sched_in["creativity"], 6.0)
                     snapshot = services.write_snapshot.call_args.args[1]["settings"]
                     self.assertEqual(snapshot["creativity"], 6)
                     self.assertEqual(snapshot["target_resolution"], f"{64 * factor}×{48 * factor}")

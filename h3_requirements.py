@@ -46,13 +46,14 @@ DEPTH_PRO2_EXTRA_REQUIREMENTS = ("pillow-heif>=0.20", "av>=14.1")
 H3_AUDIO_T8_REPO = "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git"
 H3_AUDIO_T8_REF = "523e1af41530d83bc5e38825d43b8d48430669d3"  # v1.110.0: Director reference scopes, footage ingest & AV fixes
 
-# ComfyUI main after v0.49.0: ACE Music V1 Flash comfy-kitchen fix (#18428),
-# SAM 3 / 3.1 detection & object-pointer fixes (#18394, #18453), seamless tiling (#18431),
-# quantized weight dequant/GEMM optimizations (#18415, #17861), and comfy-kitchen 0.2.44.
-COMFY_REF = "d165b10a4d38dd71a2e3202429fe8ce187b2cfb5"
+# ComfyUI main after v0.49.0: native Kandinsky ImageSR 2.0 support (#18511),
+# ACE Music V1 Flash comfy-kitchen fix (#18428), SAM 3 / 3.1 detection & object-pointer
+# fixes (#18394, #18453), seamless tiling (#18431), quantized weight dequant/GEMM
+# optimizations (#18415, #17861), and comfyui-frontend-package 1.62.3 (#18485).
+COMFY_REF = "54b3ffae67eac45e521394004a2cdec39181b26f"
 # Keep these versions aligned with the pinned ComfyUI requirements.
 COMFY_KITCHEN_VERSION = "0.2.44"
-COMFY_FRONTEND_VERSION = "1.61.21"
+COMFY_FRONTEND_VERSION = "1.62.3"
 # Drama 3 speech supports SGLang-Omni or ComfyUI-Drama3; this node pack supplies both
 # Qwen3-ASR transcription nodes and ComfyUI Drama 3 speech generation/codec nodes.
 DRAMA3_REPO = "https://github.com/PedroMarinhoDev/ComfyUI-Drama3.git"
@@ -67,35 +68,6 @@ NEMOTRON_IMAGE_REF = "8f0d8e2d26814d815adbc1d93a3935e5faf417c7"
 # Kandinsky 6.0 Video SR standalone ComfyUI custom nodes (under comfyui/ subdirectory).
 KANDINSKY_VSR_REPO = "https://github.com/kandinskylab/kandinsky-video-sr.git"
 KANDINSKY_VSR_REF = "45594943c2929538392ca3bf6272621b6dc7740c"
-# Kandinsky ImageSR 2.0 requires diffusers>=0.41 and transformers>=5.20, so it runs
-# in its own isolated venv beside ComfyUI.
-KANDINSKY_IMAGESR_REPO = "https://github.com/kandinskylab/kandinsky-image-sr.git"
-KANDINSKY_IMAGESR_REF = "908daa1a26cf942b1ecb06a0b02cab5776e39bb6"
-KANDINSKY_IMAGESR_READY_MARKER = "h3-kandinsky-imagesr-ready.txt"
-KANDINSKY_IMAGESR_PYTHON = "3.12"
-KANDINSKY_IMAGESR_REQUIREMENTS = (
-    f"torch=={TORCH_VERSION}",
-    f"torchvision=={TORCHVISION_VERSION}",
-    "accelerate>=0.31.0",
-    "diffusers>=0.41.0",
-    "huggingface-hub>=1.32,<2",
-    "hf-xet>=1.1",
-    "numpy>=1.26",
-    "Pillow>=10.0,<13",
-    "safetensors>=0.8",
-    "transformers>=5.20,<6",
-    "click>=8.1",
-    "loguru>=0.7",
-    "omegaconf>=2.3",
-    "pydantic>=2.0",
-)
-KANDINSKY_IMAGESR_SMOKE = (
-    "import torch, diffusers, transformers, accelerate, safetensors, hf_xet; "
-    "from kandinsky_image_sr import KandinskyImageSRPipeline; "
-    "from kandinsky_image_sr.png import save_png; "
-    "assert torch.version.cuda, 'Kandinsky ImageSR installed CPU-only Torch'; "
-    "assert callable(KandinskyImageSRPipeline.from_pretrained) and callable(save_png)"
-)
 # Baidu Unlimited-SVG (DeepSeek-OCR / MoE) requires transformers==4.46.3 and
 # tokenizers==0.20.3, so it runs in its own isolated venv beside ComfyUI.
 UNLIMITED_SVG_HF_REPO = "baidu/Unlimited-SVG"
@@ -986,36 +958,6 @@ def lip_sync_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> l
     ]
 
 
-def kandinsky_imagesr_fingerprint() -> str:
-    """Match first-use installs and the prebuilt Modal Kandinsky ImageSR 2.0 environment."""
-    import hashlib
-
-    pins = "|".join((
-        KANDINSKY_IMAGESR_PYTHON,
-        KANDINSKY_IMAGESR_REPO,
-        KANDINSKY_IMAGESR_REF,
-        *KANDINSKY_IMAGESR_REQUIREMENTS,
-        TORCH_INDEX,
-        KANDINSKY_IMAGESR_SMOKE,
-    ))
-    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
-
-
-def kandinsky_imagesr_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install Kandinsky ImageSR 2.0 in an isolated diffusers>=0.41/transformers>=5.20 venv."""
-    base = venv if isinstance(venv, PurePath) else Path(venv)
-    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
-    uv = [uv] if isinstance(uv, str) else list(uv)
-    return [
-        [*uv, "venv", "--python", KANDINSKY_IMAGESR_PYTHON, "--seed", str(base)],
-        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
-         "--index-strategy", "unsafe-best-match", *KANDINSKY_IMAGESR_REQUIREMENTS],
-        [*uv, "pip", "install", "--python", python, "--no-deps",
-         f"git+{KANDINSKY_IMAGESR_REPO}@{KANDINSKY_IMAGESR_REF}"],
-        [python, "-c", KANDINSKY_IMAGESR_SMOKE],
-    ]
-
-
 def unlimited_svg_fingerprint() -> str:
     """Match first-use installs and the prebuilt Modal Unlimited-SVG environment."""
     import hashlib
@@ -1417,10 +1359,10 @@ def selftest() -> None:
     assert LTX_HDR_REQUIREMENTS == ("colour-science==0.4.6", "openimageio==3.0.12.0")
     assert KERNELS_VERSION == "0.16.0"
     assert TRANSFORMERS_REQUIREMENT == "transformers>=4.57.1,<5.18"
-    assert COMFY_REF == "d165b10a4d38dd71a2e3202429fe8ce187b2cfb5"
+    assert COMFY_REF == "54b3ffae67eac45e521394004a2cdec39181b26f"
     assert DRAMA3_REF == "cb44d7cbbe80f51611153579df58da69ee9dc01f"
     assert COMFY_KITCHEN_VERSION == "0.2.44"
-    assert COMFY_FRONTEND_VERSION == "1.61.21"
+    assert COMFY_FRONTEND_VERSION == "1.62.3"
     assert WSPROTO_VERSION == "1.2.0"
     assert len(LTX25_WORKFLOW_FILENAMES) == 13
     with tempfile.TemporaryDirectory() as temp:
@@ -1448,10 +1390,6 @@ def selftest() -> None:
     assert any("git" in cmd and LATENTSYNC_REPO in cmd for cmd in cmds)
     assert any("git" in cmd and TBDUB_REPO in cmd for cmd in cmds)
     assert any("diffusers==0.32.2" in cmd for cmd in cmds)
-    assert len(kandinsky_imagesr_fingerprint()) == 64
-    sr_cmds = kandinsky_imagesr_install_commands(Path("/opt/h3/kandinsky-imagesr-venv"))
-    assert sr_cmds[0][:2] == ["uv", "venv"]
-    assert any(f"git+{KANDINSKY_IMAGESR_REPO}@{KANDINSKY_IMAGESR_REF}" in cmd for cmd in sr_cmds)
     assert len(unlimited_svg_fingerprint()) == 64
     svg_cmds = unlimited_svg_install_commands(Path("/opt/h3/unlimited-svg-venv"))
     assert svg_cmds[0][:2] == ["uv", "venv"]
