@@ -591,17 +591,27 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, wordNodes,
       return false;
     }
     ensureElements(stageEl);
-    rootEl.hidden = false;
+    if (rootEl.hidden) rootEl.hidden = false;
     if (rootEl.dataset.style !== normStyle) rootEl.dataset.style = normStyle;
-    rootEl.classList.toggle("is-portrait", Boolean(portrait));
+    const isPortrait = Boolean(portrait);
+    if (rootEl.classList.contains("is-portrait") !== isPortrait) rootEl.classList.toggle("is-portrait", isPortrait);
+    const prevScene = stateRef?.scene;
     updateCast(normStyle, time, lines, speakers, portrait, playing);
     if (roster.ids.size > 0) {
       ensureTracks(projectName, mixVersion);
     }
-    const now = performance.now();
-    const dt = lastPerf ? Math.max(0.001, Math.min(0.1, (now - lastPerf) / 1000)) : 0.016;
-    lastPerf = now;
-    stepFrame(dt, playing);
+    if (stateRef.scene.cast.length) {
+      const now = performance.now();
+      const elapsedMs = lastPerf ? (now - lastPerf) : 33;
+      const sceneChanged = prevScene !== stateRef.scene;
+      // Match the 30Hz lip-sync track cadence during continuous playback so avatar canvas
+      // redraws don't compete with 60fps+ video/WebGPU compositing.
+      if (!playing || sceneChanged || elapsedMs >= 32) {
+        const dt = lastPerf ? Math.max(0.001, Math.min(0.1, elapsedMs / 1000)) : 0.033;
+        lastPerf = now;
+        stepFrame(dt, playing);
+      }
+    }
     renderDialogueBox(normStyle, stateRef.scene.activeLines, stateRef.scene.primaryLine, time, stateRef.avatarMap, stateRef.scene.cast);
     if (playing || !stateRef.scene.cast.length) stopIdle();
     else if (!rafId) rafId = requestAnimationFrame(idle);
