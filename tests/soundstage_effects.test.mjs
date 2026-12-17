@@ -625,6 +625,17 @@ test("single-shot effects edit supports AI enhance direction, auto-segment contr
   assert.deepEqual(calls.pop(), ["/project/video/effects/background", {
     shot_id: "shot_1", image: "shot_1.jpg", enabled: false,
   }]);
+  const diagnostics = () => walk(dialog).find(n => n["aria-label"] === "3D Look diagnostics");
+  assert.deepEqual(diagnostics().children.map(text), ["Final image", "SAM foreground", "Clean background", "Reveal overlay"]);
+  diagnostics().onchange({target: {value: "3"}});
+  assert.ok(text(dialog).includes("Cyan shows AI fill"));
+  assert.ok(backgroundButton("3D Look: On"));
+  assert.ok(backgroundButton("Focus: Off").disabled);
+  diagnostics().onchange({target: {value: "0"}});
+  backgroundButton("Focus: On").onclick();
+  assert.ok(!backgroundButton("Focus: Off").disabled);
+  backgroundButton("Focus: Off").onclick();
+  assert.equal(calls.length, 0, "diagnostic and focus controls must not save shot changes");
 
   // Unsegmented shot offers "Segment shot" instead of "+ Add segment".
   assert.ok(walk(dialog).some((n) => n.tag === "button" && text(n) === "Segment shot"));

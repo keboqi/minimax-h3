@@ -519,6 +519,73 @@ def check_webgpu_depth_and_layers(page):
     restored = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
     assert restored.tobytes() == parallax_frame.tobytes()
 
+    # Two SAM subjects share a deliberately flat depth map. Only independent
+    # actor projection can move the near silhouette farther than the far one.
+    # Include a thin hair strand whose depth was lost during estimation.
+    actors = Image.new("RGB", (320, 180), (238, 210, 160))
+    masks = []
+    for x in (60, 205):
+        matte = Image.new("L", actors.size)
+        pen = ImageDraw.Draw(matte)
+        pen.rectangle((x, 30, x + 43, 155), fill=255)
+        pen.line((x - 15, 60, x, 60), fill=255, width=2)
+        actors.paste((16, 20, 28), mask=matte)
+        rgba = Image.new("RGBA", actors.size, "white")
+        rgba.putalpha(matte)
+        masks.append(_to_data_url(rgba))
+    page.evaluate("""async ({sources, meta}) => {
+      const {renderWebGPULayers} = await import('/soundstage/effects_webgpu.js');
+      const [stillBack, depthImage, plateImage, ...masks] = await Promise.all(sources.map(async src => {
+        const image = new Image(); image.src = src; await image.decode(); return image;
+      }));
+      const p = window.__depthProbe;
+      const regionAssets = masks.map((maskImage, i) => ({maskImage, role:'character',
+        url:'actor-' + i, depth_m: i ? 4 : 1.25}));
+      p.actors = ([direction, layerDiagnostic, useAI]) => {
+        let status = null;
+        const ok = renderWebGPULayers(p.host, [], 1, 160, 90, {
+          stillBack, depthImage, depthMeta: meta, regionAssets, layerDiagnostic,
+          plateImage: useAI ? plateImage : null,
+          onLayerDiagnostic: (count, plate) => { status = [count, plate]; },
+          pointer: {active: 1, mode: 0, parallaxX: direction, parallaxY: 0},
+        });
+        return [ok, status];
+      };
+    }""", {"meta": {**depth_meta, "subject_z": 10}, "sources": [
+        _to_data_url(actors), _to_data_url(Image.new("RGB", actors.size, (12, 0, 0))),
+        _to_data_url(Image.new("RGBA", actors.size, (238, 210, 160, 255))), *masks,
+    ]})
+
+    def actor_frame(direction, mode=0, ai=True):
+        ok, status = page.evaluate("args => window.__depthProbe.actors(args)", [direction, mode, ai])
+        assert ok and (not mode or status == [2, ai]), status
+        return Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+
+    left = actor_frame(1)
+    right = actor_frame(-1)
+    for frame, direction in ((left, 1), (right, -1)):
+        mask = actor_frame(direction, 1)
+        for y in (mid_y, ph // 3):
+            mismatch = [x for x in range(15, pw - 15)
+                        if (frame.getpixel((x, y))[0] < 110) != (mask.getpixel((x, y))[0] > 140)]
+            assert len(mismatch) <= 3, (direction, y, mismatch)
+    def starts(frame):
+        return [next(x for x in range(start, start + pw // 2) if frame.getpixel((x, mid_y))[0] < 100)
+                for start in (0, pw // 2)]
+    a, b = starts(left), starts(right)
+    assert b[0] - a[0] > b[1] - a[1] >= 1, (a, b)
+    clean = actor_frame(1, 2)
+    assert min(clean.getpixel((x, mid_y))[0] for x in range(15, pw - 15)) > 190
+    reveal = actor_frame(1, 3)
+    def middle_row(image):
+        return (image.getpixel((x, mid_y)) for x in range(pw))
+
+    assert any(g > 180 and b > 150 and r < 80 for r, g, b in middle_row(reveal))
+    fallback = actor_frame(1, 3, False)
+    assert any(r > 170 and g > 80 and b < 80 for r, g, b in middle_row(fallback))
+    assert starts(actor_frame(1, 0, False)) == a
+    assert actor_frame(1).tobytes() == left.tobytes()
+
     # 9) Wide 10px Depth Pro 2 ramp + wispy foreground fringe over a bright warm background
     #    inpaints clean background into the disoccluded gap without image sticking.
     hair_img = Image.new("RGB", (320, 180), (245, 205, 95))

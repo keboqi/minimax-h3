@@ -148,6 +148,7 @@ struct ParallaxSample {
   zScene: f32,
   skyScene: f32,
   valid: bool,
+  revealed: bool,
 };
 
 struct ParallaxHit {
@@ -219,7 +220,7 @@ fn backDepthParams() -> DepthParams {
 }
 
 fn emptyParallax(dp: DepthParams) -> ParallaxSample {
-  return ParallaxSample(vec2f(0.5), 0.0, dp.subjectZ, 0.0, false);
+  return ParallaxSample(vec2f(0.5), 0.0, dp.subjectZ, 0.0, false, false);
 }
 
 fn hash22(p: vec2f) -> vec2f {
@@ -294,14 +295,18 @@ fn fbm2(p_in: vec2f) -> f32 {
 }
 
 fn packParallaxData(px: ParallaxSample, screenUv: vec2f) -> vec4f {
-  return vec4f(px.tuv.x - screenUv.x, px.tuv.y - screenUv.y, px.zScene, select(-1.0, px.skyScene, px.inside > 0.5));
+  // Values above the normal sky range mark newly visible background. The
+  // temporal pass also rejects history from a different surface this way.
+  let sky = px.skyScene + select(0.0, 2.0, px.revealed);
+  return vec4f(px.tuv.x - screenUv.x, px.tuv.y - screenUv.y, px.zScene, select(-1.0, sky, px.inside > 0.5));
 }
 
 fn unpackParallaxData(packed: vec4f, screenUv: vec2f, dp: DepthParams) -> ParallaxSample {
   let inside = select(0.0, 1.0, packed.w >= -0.5);
   let tuv = clamp(screenUv + packed.xy, vec2f(0.0), vec2f(1.0));
   let zScene = select(dp.subjectZ, packed.z, packed.z > 0.01);
-  return ParallaxSample(tuv, inside, zScene, max(0.0, packed.w), true);
+  let revealed = packed.w > 1.5;
+  return ParallaxSample(tuv, inside, zScene, max(0.0, packed.w - select(0.0, 2.0, revealed)), true, revealed);
 }
 
 fn blendOver(dst: vec4f, srcRgb: vec3f, srcA: f32) -> vec4f {
@@ -931,7 +936,7 @@ fn resolveParallaxSample(
       zScene = mix(zScene, zBg, hit.disocc);
     }
   }
-  return ParallaxSample(effUv, hit.inside, zScene, skyScene, true);
+  return ParallaxSample(effUv, hit.inside, zScene, skyScene, true, false);
 }
 
 // Project a particle/fog plane at metric depth planeZ with true 1:1 3D camera + pointer parallax coupled to scene geometry.
@@ -2266,7 +2271,7 @@ fn sampleScene(
 
   let undistorted = abs(dist.x) + abs(dist.y) < 1e-6;
   let effUv = mix(tuv, mapped.bgUv, step(0.5, mapped.disocc));
-  let px = ParallaxSample(effUv, mapped.inside, zCenter, skyCenter, undistorted);
+  let px = ParallaxSample(effUv, mapped.inside, zCenter, skyCenter, undistorted, false);
   return SceneResult(vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)) * inside, inside), px);
 }
 `;
@@ -3708,6 +3713,129 @@ fn fs(in: VSOut) -> @location(0) vec4f {
   return out;
 }
 
+// The scene map is premultiplied: both channels cover actors, only one
+// covers props/openings. Subtract their union to recover soft actor alpha.
+fn actorAlpha(seg: vec4f) -> f32 {
+  return clamp(seg.g + seg.b - seg.a, 0.0, 1.0);
+}
+
+// In fsBase the otherwise unused front bindings hold the SAM map and LaMa
+// plate. The base pass also borrows the air-light slots for actor depths.
+fn compositeActors(base: SceneResult, uv: vec2f, dp: DepthParams) -> SceneResult {
+  let count = i32(u.airControl.x);
+  let mode = i32(u.airControl.y);
+  let ai = u.airControl.z > 0.5;
+  let res = u.timeParams.xy;
+  let orbit = u.camera3dParams.xy;
+  let world = cameraUv(uv, u.cam, u.camExtra.x, res.x / res.y, dp, orbit);
+  let origin = containUv(world, res, dp.texSize).xy;
+  let shift = viewDisplacement(origin, res, dp.texSize, dp, u.cam, orbit);
+  let motion = smoothstep(0.0, 1.5, length(shift * dp.texSize));
+  if (mode == 0 && motion == 0.0) { return base; }
+  let pivot = depthPivot(dp);
+  let span = max(dp.invMax - dp.invMin, 1e-4);
+  var fgUv = origin;
+  var fgD = 0.0;
+  var coverage = 0.0;
+  // Inverse-project each distinct actor plane independently. In particular
+  // the foreground can advance *outside* its original depth silhouette.
+  for (var i = 0; i < count; i++) {
+    let d = u.airLights[i / 4][i % 4];
+    let q = mirrorClampUv(origin + shift * (d - pivot));
+    let seg = textureSampleLevel(frontTex, texSampler, q, 0.0);
+    let a = actorAlpha(seg);
+    if (a <= 0.001) { continue; }
+    // Compare premultiplied depths so translucent hair does not appear
+    // again on a different plane. Props underneath can mix in their depth.
+    if (count > 1 && abs(seg.r - d * seg.a) > 0.004 + max(0.0, seg.a - a)) { continue; }
+    if (a > coverage) {
+      fgUv = q;
+      fgD = d;
+      coverage = a;
+    }
+    if (coverage > 0.995) { break; }
+  }
+  var result = base;
+  if (mode == 1) {
+    result.color = vec4f(vec3f(coverage), base.color.a);
+    return result;
+  }
+  let fgZ = 1.0 / max(0.00667, dp.invMin + fgD * span);
+  if (coverage > 0.995 && mode == 0) {
+    let rgb = textureSampleLevel(backTex, texSampler, fgUv, 0.0).rgb;
+    result.color = vec4f(mix(base.color.rgb, rgb, motion), base.color.a);
+    result.px = ParallaxSample(fgUv, base.px.inside, mix(base.px.zScene, fgZ, motion), 0.0, true, false);
+    return result;
+  }
+
+  // Solve background projection using propagated *background* depth only.
+  // The original still's depth at an uncovered pixel belongs to the actor.
+  var bgD = clamp((1.0 / max(dp.zP90, 0.15) - dp.invMin) / span, 0.0, 1.0);
+  var bgUv = mirrorClampUv(origin + shift * (bgD - pivot));
+  let probe = textureSampleLevel(backBgTex, texSampler, bgUv, 0.0);
+  if (probe.a > 0.006) {
+    bgD = clamp((probe.a * 255.0 - 2.0) / 253.0, 0.0, 1.0);
+    bgUv = mirrorClampUv(origin + shift * (bgD - pivot));
+  }
+  let originalSeg = textureSampleLevel(frontTex, texSampler, bgUv, 0.0);
+  let hidden = actorAlpha(originalSeg);
+  let old = actorAlpha(textureSampleLevel(frontTex, texSampler, base.px.tuv, 0.0));
+  var support = max(hidden, old);
+  // A SAM edge may be just inside the actual hair fringe. On the trailing
+  // side only, remove residual strands within two mask texels of the actor.
+  if (ai && support < 0.45 && count > 0 && motion > 0.0) {
+    let size = vec2f(textureDimensions(frontTex));
+    let towardActor = -shift / max(length(shift * size), 1e-5);
+    let fringe = actorAlpha(textureSampleLevel(frontTex, texSampler, bgUv + 2.0 * towardActor, 0.0));
+    support = max(support, fringe * textureSampleLevel(frontDepthTex, texSampler, bgUv, 0.0).a);
+  }
+  if (mode == 0 && support < 0.001 && coverage < 0.001) { return base; }
+  let bg = textureSampleLevel(backBgTex, texSampler, bgUv, 0.0);
+  var clean = bg.rgb;
+  var valid = bg.a > 0.006;
+  var plateWeight = 0.0;
+  if (ai) {
+    // Deep inside a wide mask the standard fill can run out of depth seeds.
+    // The AI color can still cover the hole using the far-plane estimate.
+    let plate = textureSampleLevel(frontDepthTex, texSampler, bgUv, 0.0);
+    plateWeight = plate.a;
+    // A depth map can miss a strand entirely. Override the original color
+    // even when the propagated depth looks valid at that SAM pixel.
+    if (support > 0.001 || !valid) { clean = mix(clean, plate.rgb, plate.a); }
+    valid = valid || plate.a > 0.5;
+  }
+  if (mode == 2) {
+    result.color = vec4f(select(vec3f(0.16, 0.02, 0.12), clean, valid), base.color.a);
+    return result;
+  }
+  let erase = smoothstep(0.01, 0.45, support);
+  let reveal = erase * (1.0 - coverage) * motion;
+  if (mode == 3) {
+    let tint = select(mix(vec3f(1.0, 0.60, 0.08), vec3f(0.0, 1.0, 0.90), plateWeight),
+                      vec3f(1.0, 0.1, 0.45), !valid);
+    result.color = vec4f(mix(base.color.rgb * 0.55, tint, reveal), base.color.a);
+    return result;
+  }
+  let fg = textureSampleLevel(backTex, texSampler, fgUv, 0.0).rgb;
+  let under = mix(base.color.rgb, clean, select(0.0, erase, valid));
+  let composite = linearToSrgb(mix(srgbToLinear(under), srgbToLinear(fg), coverage));
+  result.color = vec4f(mix(base.color.rgb, composite, motion), base.color.a);
+  // Keep focus, atmospheric depth tests and tracked effects on the winning
+  // surface. Never interpolate a source coordinate through the depth cliff.
+  if (coverage >= 0.5) {
+    result.px = ParallaxSample(fgUv, base.px.inside, fgZ, 0.0, true, false);
+  } else if (valid && erase >= 0.5) {
+    let bgZ = 1.0 / max(0.00667, dp.invMin + bgD * span);
+    // Extend the adjacent visible mask into the reveal. Sampling the source
+    // at bgUv would stamp the old actor back into rain, fog and lighting.
+    let oldD = originalSeg.r / max(originalSeg.a, 0.001);
+    let outside = mirrorClampUv(origin + shift * (oldD - pivot));
+    let maskUv = select(bgUv, outside, hidden > 0.45);
+    result.px = ParallaxSample(maskUv, base.px.inside, bgZ, 0.0, true, true);
+  }
+  return result;
+}
+
 // Entry 2 (Unified SAM Layer Pass 1): Base still with 3D parallax, camera shake CA, optical rack-focus + MRT parallax cache.
 @fragment
 fn fsBase(in: VSOut) -> BaseOut {
@@ -3716,11 +3844,14 @@ fn fsBase(in: VSOut) -> BaseOut {
   let t = max(0.0, u.timeParams.z);
   let lens = u.transitionParams.z > 0.5;
   if (lens) { dp.focusZ = 0.0; }
-  let baseRes = sampleScene(
+  var baseRes = sampleScene(
     backTex, backDepthTex, backBgTex, u.texSizes.xy, in.uv, res, u.cam, u.camExtra.x,
     select(u.camExtra.y, 0.0, lens), select(u.cueParams.z, 0.0, lens),
     t, max(0.0, u.cueParams.x), u.lightningParams.x, 0u, 0u, u.mixParams.y, dp, false, false, u.camera3dParams.xy, true
   );
+  if (baseRes.color.a > 0.5 && (u.airControl.x > 0.0 || u.airControl.y > 0.0)) {
+    baseRes = compositeActors(baseRes, in.uv, dp);
+  }
   var alpha = baseRes.color.a;
   if (lens) {
     // The intermediate HDR alpha holds signed blur, negative in front of
@@ -3884,7 +4015,7 @@ fn fsVolumeResolve(in: VSOut) -> @location(0) vec4f {
   let inside = max(px.inside, dst.a);
   let useD = dp.hasDepth > 0.5 && dp.depthStrength > 0.01 && px.inside > 0.5;
   let mode = u.layerParams.y;
-  let seg = mode < 0.5 && u.pointerExtra.w > 0.5 && px.inside > 0.5;
+  let seg = mode < 0.5 && u.pointerExtra.w > 0.5 && px.inside > 0.5 && !px.revealed;
   let surf = resolveSurfaceInfo(backDepthTex, px.tuv, px.zScene, px.skyScene, dp,
     useD, mode, u.layerParams.w > 0.5, seg, false, 0.0);
   let dof = useD && (u.camExtra.y > 0.001 || u.cueParams.z > 0.5 || dp.focusZ > 0.0);
@@ -3904,7 +4035,7 @@ fn fsVolumeResolve(in: VSOut) -> @location(0) vec4f {
     }
   }
   let orig = textureSampleLevel(frontTex, texSampler, px.tuv, 0.0).rgb;
-  let albedo = mix(orig, linearToSrgb(clamp(rgb, vec3f(0.0), vec3f(1.0))), smoothstep(0.04, 0.55, coc));
+  let albedo = mix(orig, linearToSrgb(clamp(rgb, vec3f(0.0), vec3f(1.0))), select(smoothstep(0.04, 0.55, coc), 1.0, px.revealed));
   let layer = LayerOut(over, vec3f(0.0), vec3f(0.0), vec3f(1.0));
   return applyLayerToBase(vec4f(rgb, inside), layer, weight, albedo, true);
 }
@@ -3983,7 +4114,7 @@ fn fsLayerMain(in: VSOut) -> vec4f {
   let hasMask = u.layerParams.w > 0.5;
   // maskMode == 4.0 is 3D Emitter mode (a practical 3D light applied "inside" a light-source region radiates across the full 3D room with SAM cast shadows).
   let isEmitterMode = maskMode > 3.5;
-  let hasSceneSeg = (maskMode < 0.5 || isEmitterMode) && u.pointerExtra.w > 0.5 && inside > 0.5;
+  let hasSceneSeg = (maskMode < 0.5 || isEmitterMode) && u.pointerExtra.w > 0.5 && inside > 0.5 && !px.revealed;
   let hasDepth = LAYER_HAS_DEPTH && dp.hasDepth > 0.5 && dp.depthStrength > 0.01 && inside > 0.5;
   let needsDistort = hasLayerDistortion(atmo, light);
   let needsGrade = atmo == 9u || light == 4u || light == 7u || light == 13u;
@@ -4068,7 +4199,7 @@ fn fsLayerMain(in: VSOut) -> vec4f {
   }
 
   let rawOrigRgb = select(vec3f(0.0), textureSampleLevel(frontTex, texSampler, tuv, 0.0).rgb, inside > 0.5);
-  let defocusAlbedoMix = smoothstep(0.04, 0.55, layerCoc);
+  let defocusAlbedoMix = select(smoothstep(0.04, 0.55, layerCoc), 1.0, px.revealed);
   let origRgb = mix(rawOrigRgb, linearToSrgb(min(max(rgb, vec3f(0.0)), vec3f(1.0))), defocusAlbedoMix);
   let lo = renderLayer(
     in.uv, res, t, cueT, lightCueT, atmo, light, u.cam, u.camExtra.x, shotSeed,
@@ -4529,13 +4660,13 @@ fn fsBgSeed(in: VSOut) -> @location(0) vec4f {
   if (p.geom.w > 0.5) {
     let seg = textureSampleLevel(texC, prepSampler, uv, 0.0);
     // Solid character masks (G=1, B=1) are foreground actors whose silhouettes disocclude background behind them.
-    if (seg.g > 0.45 && seg.b > 0.45 && cD > 0.12) {
-      samForeground = true;
-    }
+    samForeground = seg.g + seg.b - seg.a > 0.10;
   }
 
-  let occludesDeeper = (cD - minD) > 0.055 || samForeground;
-  let inFgHalo = (nearMaxD - cD) > 0.055 && bgSupport >= 2;
+  let occludesDeeper = (cD - minD) > 0.055;
+  // On a flat or missed depth edge, SAM still removes the actor. Allow
+  // same-depth background seeds when there is no measurable cliff.
+  let inFgHalo = samForeground || ((nearMaxD - cD) > 0.055 && bgSupport >= 2);
   if (occludesDeeper) {
     // Store clean black RGB (zero non-premultiplied bilinear color bleed!) with alpha = 1/255 deeper-only tag.
     return vec4f(0.0, 0.0, 0.0, 1.0 / 255.0);

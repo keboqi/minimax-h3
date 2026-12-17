@@ -295,6 +295,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
   let shotDirection = "", shotPasted = "", appliedProposalId = null, beforeProposalSets = null, showBeforeProposal = false;
   let before = false, refine, frameTime = 0, showSegments = false, showDepth = false, showNormal = false, showSplitWipe = false, splitWipePct = 50, previewParallax = false, previewLightProbe = false, playFrame = null;
   let previewInteractor = null;
+  let layerDiagnostic = 0, previewFocus = true;
   const cloneSets = (sets) => (sets || []).map((set) => ({
     ...set,
     region_ids: [...(set.region_ids || [])],
@@ -464,6 +465,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     showSplitWipe = false;
     splitWipePct = 50;
     previewParallax = false;
+    layerDiagnostic = 0;
+    previewFocus = true;
     previewLightProbe = false;
     if (!dialog().open) dialog().showModal();
     render(true);
@@ -569,6 +572,18 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       : [];
     const stillShot = stillOf(shot);
     const depthUrl = stillShot?.depth_url ?? null;
+    const inspect = editableSets && depthUrl ? layerDiagnostic : 0;
+    const legend = [
+      "", "White shows projected SAM characters. Gray shows partial coverage.",
+      "Reconstructed background without characters. Magenta marks missing fill.",
+      "Move across the image. Cyan shows AI fill, amber shows GPU fill, pink marks gaps.",
+    ];
+    const status = inspect ? h("span", {class: "small muted"}, "Preparing WebGPU…") : null;
+    const reportLayers = (count, ai) => {
+      const fill = ai ? "AI background loaded" : stillShot?.background_url ? "AI unavailable · standard fill" : "Standard fill";
+      const text = `${count ? count + (count === 1 ? " character plane" : " character planes") : "No character planes"} · ${fill}`;
+      if (status && status.textContent !== text) status.textContent = text;
+    };
     const depthMeta = stillShot?.depth_meta ?? null;
     const normalUrl = stillShot?.normal_url ?? null;
     const depthOverlay = depthUrl ? h("canvas", {class: "pass-depth-overlay", "aria-hidden": "true"}) : null;
@@ -783,7 +798,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       "data-show-normal": String(Boolean(showNormal && normalUrl)),
       "data-split-wipe": String(Boolean(showSplitWipe)),
       onclick: pickFocus,
-    }, back, front, overlay, abRaw, abLine, depthOverlay, normalOverlay, ...segOverlays, hud, ...anchorPins);
+    }, back, front, overlay, abRaw, abLine, depthOverlay, normalOverlay, ...segOverlays, hud, ...(inspect ? [] : anchorPins));
     if (showDepth && depthOverlay) paintDepthVisualization(depthOverlay, depthUrl);
     if (showNormal && normalOverlay) paintNormalVisualization(normalOverlay, normalUrl);
 
@@ -812,8 +827,11 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       layers,
       stageFrame([view], Math.min(frameTime, duration)),
       true,
-      null,
-      previewInteractor?.getState(view) ?? null,
+      inspect ? backend => {
+        if (backend !== "WebGPU") status.textContent = "Waiting for WebGPU and depth data…";
+      } : null,
+      {...previewInteractor?.getState(view), focus: !inspect && previewFocus,
+        layerDiagnostic: inspect, onLayerDiagnostic: inspect ? reportLayers : null},
     );
 
     if (depthUrl || shot.regions?.length) {
@@ -871,6 +889,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       preloadEffectNormals([view]),
     ]).then(paint, paint);
     return h("div", {class: "pass-preview-wrap"}, stage,
+      inspect ? h("div", {class: "pass-layer-legend"}, status, h("span", {class: "small"}, legend[inspect])) : null,
       h("div", {class: "effect-timeline"}, playBtn, slider, timeReadout),
       focusButtons.length ? h("div", {class: "pass-focus-controls"}, ...focusButtons) : null);
   }
@@ -1730,22 +1749,37 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
                 title: "Move cursor over the preview to inspect 2.5D depth parallax & disocclusion",
                 onclick: () => { previewParallax = !previewParallax; render(true); }},
               previewParallax ? "3D Look: On" : "3D Look") : null,
+              hasDepth ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle",
+                "aria-pressed": String(previewFocus && !layerDiagnostic), disabled: Boolean(layerDiagnostic),
+                title: "Toggle lens blur for this preview only",
+                onclick: () => { previewFocus = !previewFocus; render(true); }},
+              previewFocus && !layerDiagnostic ? "Focus: On" : "Focus: Off") : null,
+              hasDepth ? h("label", {class: "small"}, "Inspect ", h("select", {"aria-label": "3D Look diagnostics",
+                onchange: event => {
+                  layerDiagnostic = Number(event.target.value);
+                  if (layerDiagnostic) {
+                    previewParallax = true;
+                    previewLightProbe = showDepth = showNormal = showSegments = showSplitWipe = false;
+                  }
+                  render(true);
+                }}, ["Final image", "SAM foreground", "Clean background", "Reveal overlay"].map((label, i) =>
+                  h("option", {value: String(i), selected: layerDiagnostic === i}, label)))) : null,
               hasDepth ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(previewLightProbe),
                 title: "Sweep a 3D cursor light across the depth map to inspect 3D relief & shadows",
-                onclick: () => { previewLightProbe = !previewLightProbe; render(true); }},
+                onclick: () => { layerDiagnostic = 0; previewLightProbe = !previewLightProbe; render(true); }},
               previewLightProbe ? "3D Light: On" : "3D Light") : null,
               hasDepth ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(showDepth),
-                onclick: () => { showDepth = !showDepth; if (showDepth) showNormal = false; render(true); }},
+                onclick: () => { layerDiagnostic = 0; showDepth = !showDepth; if (showDepth) showNormal = false; render(true); }},
               showDepth ? "Hide depth" : "Show depth") : null,
               hasNormal ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(showNormal),
-                onclick: () => { showNormal = !showNormal; if (showNormal) showDepth = false; render(true); }},
+                onclick: () => { layerDiagnostic = 0; showNormal = !showNormal; if (showNormal) showDepth = false; render(true); }},
               showNormal ? "Hide normals" : "Show normals") : null,
               shot.regions.length ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(showSegments),
-                onclick: () => { showSegments = !showSegments; render(true); }},
+                onclick: () => { layerDiagnostic = 0; showSegments = !showSegments; render(true); }},
               showSegments ? `Hide segments (${shot.regions.length})` : `Show segments (${shot.regions.length})`) : null,
               h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(showSplitWipe),
                 title: "Compare raw still (left) against live WebGPU VFX stack (right)",
-                onclick: () => { showSplitWipe = !showSplitWipe; render(true); }},
+                onclick: () => { layerDiagnostic = 0; showSplitWipe = !showSplitWipe; render(true); }},
               showSplitWipe ? "Exit A/B" : "A/B Wipe"))),
           preview(shot, withMasks(shot, previewLayers), {editableSets: draftSets, catalog}),
           showSplitWipe ? h("label", {class: "pass-ab-slider-row"},

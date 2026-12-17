@@ -283,6 +283,19 @@ alone, skips pure HyperFrames and continues past unsuitable depth maps. The prog
 banner lets you interrupt the batch and keep completed backgrounds. This step is
 optional and does not affect project readiness or run during Auto.
 
+During camera motion WebGPU projects SAM characters at their own depths over
+the reconstructed background. Existing masks and AI backgrounds work immediately.
+Characters at the same quantized depth share a plane. Shots without character
+masks or with more than 16 distinct character planes use depth-based parallax.
+
+Open **VFX Studio → Shot effects → Inspect** above the preview and move the
+pointer across the image. **SAM foreground** shows projected masks in white.
+**Clean background** isolates the fill. **Reveal overlay** marks exposed areas
+in cyan for AI fill, amber for standard GPU fill and pink for gaps. The status
+below the preview reports the plane count and whether the AI background loaded.
+Choose **Final image** to resume the normal preview. Diagnostics and the preview
+**Focus** toggle leave saved effects and exports unchanged.
+
 Inspect both directions of motion. Invented detail can be inaccurate around text,
 complex overlaps and fine patterns. Choose **Use standard fill** to disable the
 reconstruction while retaining the cached plate for reuse. If there is no distinct

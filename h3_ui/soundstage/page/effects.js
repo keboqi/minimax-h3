@@ -951,6 +951,7 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   const transition = scene?.transition || "dissolve";
   const hasOpticalTransition = Boolean(fading && transition !== "dissolve" && transition !== "cut");
   const hasDepthCam = Boolean(
+    scene?.layerDiagnostic ||
     (depthImage && (scene?.depthMeta?.depth_strength ?? 1) > 0.01 && (scene?.depthMeta?.focus_z || ptrActive || camMoves(scene?.cam, effects))) ||
     (fading && backDepthImage && (scene?.backDepthMeta?.depth_strength ?? 1) > 0.01 && (scene?.backDepthMeta?.focus_z || ptrActive || camMoves(scene?.backCam, scene?.backEffects))) ||
     (scene?.pointer && (scene.pointer.active ?? 0) > 0.01 && scene.pointer.mode === 1)

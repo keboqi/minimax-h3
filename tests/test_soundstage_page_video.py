@@ -2092,6 +2092,15 @@ class SoundstagePageVideoTests(unittest.TestCase):
         scene_b = effects_export.EffectScene("rev1", no_regions, [])
         self.assertEqual(scene_a.revision, scene_b.revision)
 
+        def masked_revision(url):
+            shot = {**no_regions[0], "depth_file": "depth.png",
+                    "regions": [{"role": "character", "url": url, "depth_m": 1.5}]}
+            return effects_export.EffectScene("rev1", [shot], []).revision
+
+        original = masked_revision("/mask?project=a&file=person.png")
+        self.assertEqual(original, masked_revision("/mask?project=b&file=person.png"))
+        self.assertNotEqual(original, masked_revision("/mask?project=a&file=refined.png"))
+
         # Every JS module in h3_ui/soundstage/page must be served by STATIC_TYPES.
         from h3_ui.soundstage import page as soundstage_page
 

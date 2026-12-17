@@ -198,6 +198,8 @@ export function paintStage({back, front, overlay, hyperframe, videoWrap, exportS
       backNormalUrl: fading ? (background.normal_url || null) : null,
       pointer,
       focusOff: !focusOn,
+      layerDiagnostic: interaction?.layerDiagnostic,
+      onLayerDiagnostic: interaction?.onLayerDiagnostic,
     });
   }
 }

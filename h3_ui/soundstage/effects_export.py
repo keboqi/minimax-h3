@@ -61,6 +61,14 @@ def _renderer_revision():
     return digest.hexdigest()
 
 
+def _region_mask_name(region):
+    if region.get("mask"):
+        return region["mask"]
+    if isinstance(region.get("url"), str):
+        return (parse_qs(urlsplit(region["url"]).query).get("file") or [None])[0]
+    return None
+
+
 @dataclass(frozen=True)
 class EffectScene:
     stills_revision: str
@@ -79,6 +87,18 @@ class EffectScene:
             }
             for shot in self.shots
         ]
+        # Depth shots composite the whole scene map, including occluders.
+        # Keep the mask identity independent of the project's serving URL.
+        for shot, signature in zip(self.shots, shots):
+            if shot.get("depth_file"):
+                masks = [
+                    (mask, region.get("role") or region.get("label"), region.get("is_person"),
+                     region.get("depth_m"), region.get("depth_band"), region.get("box"))
+                    for region in shot.get("regions") or ()
+                    if isinstance(region, dict) and (mask := _region_mask_name(region))
+                ]
+                if masks:
+                    signature["scene_masks"] = masks
         data = [shots, self.sounds, _renderer_revision()]
         if self.dialogue:
             # Strip large runtime-only tracks payload while preserving all style/avatar/text identity.
@@ -229,9 +249,7 @@ def _build_scene_assets(shots, images, *, stills_folder: Path | None = None,
             for region in shot["regions"]:
                 if not isinstance(region, dict):
                     continue
-                mask_name = region.get("mask")
-                if not mask_name and isinstance(region.get("url"), str):
-                    mask_name = (parse_qs(urlsplit(region["url"]).query).get("file") or [None])[0]
+                mask_name = _region_mask_name(region)
                 if mask_name and (url_path := register_mask(mask_name, require_exists=True)):
                     entry_regions.append({**region, "url": url_path})
             if entry_regions:

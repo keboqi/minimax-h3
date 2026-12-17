@@ -714,7 +714,9 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
   let slot = parallaxPrepSlots[name];
   const needRefine = slot?.refinedKey !== refinedKey;
   const needNormal = needRefine || slot?.normalKey !== normalKey;
-  const plateSrc = readyStill(plate) || "";
+  const source = needBg && readyStill(plate);
+  const plateSlot = source ? syncImageSlot(name + "Plate", otherName + "Plate", plate, source) : null;
+  const plateSrc = plateSlot?.src || "";
   const needBgNow = Boolean(needBg && (needRefine || !slot?.bgReady || slot.plateSrc !== plateSrc));
   if (!needRefine && !needNormal && !needBgNow) {
     return slot;
@@ -783,7 +785,6 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     const seedGroup = getCachedPrepBindGroup(stillSlot.view, refinedDepth.view, sceneSegView);
     // The seed uses SAM. Inpaint can reuse its third binding for optional
     // reconstructed color, retaining the GPU's propagated depth in alpha.
-    const plateSlot = plateSrc ? syncImageSlot(name + "Plate", otherName + "Plate", plate, plateSrc) : null;
     const inpaintFromA = getCachedPrepBindGroup(bg.view, refinedDepth.view, plateSlot?.view);
     const inpaintFromB = getCachedPrepBindGroup(scratch.view, refinedDepth.view, plateSlot?.view);
     runPass(gpuBgSeedPipeline, bg.view, seedGroup, metaSlotIdx);
@@ -972,7 +973,10 @@ function syncSceneRegionsTexture(hostDoc, regionAssets, depthMeta, stillWidth, s
 
   const baseW = stillWidth || prepared[0].img.naturalWidth;
   const baseH = stillHeight || prepared[0].img.naturalHeight;
-  const scale = Math.min(1, 640 / Math.max(1, baseW, baseH));
+  // Preserve SAM hair and clothing edges. The same texture serves coverage
+  // and lighting, so there is no second copy of every character mask.
+  const actors = prepared.filter(p => p.isCharacter);
+  const scale = Math.min(1, (actors.length ? 1920 : 640) / Math.max(1, baseW, baseH));
   const sw = Math.max(1, Math.round(baseW * scale));
   const sh = Math.max(1, Math.round(baseH * scale));
   const key = `${sw}x${sh}|${invMin.toFixed(4)}:${invMax.toFixed(4)}|` +
@@ -1020,11 +1024,17 @@ function syncSceneRegionsTexture(hostDoc, regionAssets, depthMeta, stillWidth, s
     { texture, premultipliedAlpha: true },
     [sw, sh]
   );
-  const entry = { texture, view: texture.createView(), width: sw, height: sh };
+  // R is quantized to eight bits. Characters on one plane share a projection.
+  const planes = [...new Set(actors.map(p => Math.round(p.uSeg * 255) / 255))].reverse();
+  const entry = { texture, view: texture.createView(), width: sw, height: sh, planes };
   sceneSegTextureCache.set(key, entry);
   sceneSegMemo.set(regionAssets, { ...memoFields, entry });
-  while (sceneSegTextureCache.size > MAX_SCENE_SEG_CACHE) {
+  let bytes = 0;
+  for (const item of sceneSegTextureCache.values()) bytes += item.width * item.height * 4;
+  while (sceneSegTextureCache.size > MAX_SCENE_SEG_CACHE || (bytes > 48 * 1024 * 1024 && sceneSegTextureCache.size > 2)) {
     const oldest = sceneSegTextureCache.keys().next().value;
+    const old = sceneSegTextureCache.get(oldest);
+    bytes -= old.width * old.height * 4;
     destroyTextureEntry(sceneSegTextureCache.get(oldest));
     sceneSegTextureCache.delete(oldest);
   }
@@ -1349,9 +1359,9 @@ function syncShotTextures(scene, fading, backSrc, frontSrc, depthState) {
 function syncShotPrepPair(
   back, front, backDepth, frontDepth, backDepthMeta, frontDepthMeta,
   backCam, frontCam, pointer, encoder, backSegView = null, frontSegView = null,
-  backNormal = null, frontNormal = null, backPlate = null, frontPlate = null
+  backNormal = null, frontNormal = null, backPlate = null, frontPlate = null, inspect = false
 ) {
-  const backNeedBg = parallaxMotionActive(backCam, pointer) && (backDepthMeta?.parallax_scale ?? 1) > 0.01;
+  const backNeedBg = inspect || (parallaxMotionActive(backCam, pointer) && (backDepthMeta?.parallax_scale ?? 1) > 0.01);
   const frontNeedBg = parallaxMotionActive(frontCam, pointer) && (frontDepthMeta?.parallax_scale ?? 1) > 0.01;
   let backPrep = null;
   let frontPrep = null;
@@ -1686,12 +1696,14 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     ? syncSceneRegionsTexture(hostCanvas.ownerDocument, frontRegionsForPrep, frontDepthMeta, stillFront?.width, stillFront?.height)
     : null;
   const encoder = gpuDevice.createCommandEncoder();
+  const diagnostic = !fading && !scene.exportSize ? scene.layerDiagnostic || 0 : 0;
   const { backPrep, frontPrep } = syncShotPrepPair(
     stillBack, stillFront, backDepth, frontDepth, backDepthMeta, frontDepthMeta,
     backCam, scene?.cam, pointer, encoder,
     backPrepSeg?.view || null, frontPrepSeg?.view || null,
     backNormal, frontNormal,
     fading ? scene.backPlateImage : scene.plateImage, fading ? scene.plateImage : null,
+    Boolean(diagnostic),
   );
 
   const ptrLightActive = Boolean(pointer && (pointer.active ?? 0) > 0.01 && pointer.mode === 1);
@@ -1702,6 +1714,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
 
   try {
     function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null, shotProgress = -1, normalSlot = null, precomputedSeg = null) {
+      if (diagnostic) shotLayers = [];
       const rtA = syncRenderTarget(`${prefix}A`, w, h, "rgba16float");
       let pxIndex = rtA.baseState?.pxIndex ?? 0;
       let pxRt = syncRenderTarget(`${prefix}Px${pxIndex}`, w, h, "rgba16float");
@@ -1735,7 +1748,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         : null;
       const baseSlot = nextSlot++;
       if (baseSlot >= MAX_UNIFORM_SLOTS) return null;
-      const lensPass = hasDepthSlot && depthMeta.inv_max > (depthMeta.inv_min ?? 0) &&
+      const lensPass = !diagnostic && hasDepthSlot && depthMeta.inv_max > (depthMeta.inv_min ?? 0) &&
         (rackActive || depthMeta.focus_z > 0 || cam?.blur > 0.001);
       writeShotUniformSlot(baseSlot, {
         w, h, lensPass,
@@ -1753,6 +1766,20 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         hasDepth: hasDepthSlot,
         pointer,
       });
+
+      // fsBase has no air lights. Reuse its otherwise idle uniform space for
+      // near-to-far character planes, keeping the layer/temporal ABI intact.
+      const planes = precomputedSeg?.planes;
+      const count = bgView && planes?.length <= 16 ? planes.length : 0;
+      const baseOffset = baseSlot * UNIFORM_SLOT_FLOATS;
+      if (count) uniformFloats.set(planes, baseOffset + 108);
+      uniformFloats[baseOffset + 124] = count;
+      uniformFloats[baseOffset + 125] = diagnostic;
+      // Identical stills can share either plate slot during a dissolve.
+      const plateView = bgView && prepSlot.plateSrc
+        ? [textureSlots.backPlate, textureSlots.frontPlate].find(p => p?.src === prepSlot.plateSrc)?.view
+        : null;
+      uniformFloats[baseOffset + 126] = plateView ? 1 : 0;
 
       // Resolve valid visual layers and coalesce consecutive (atmo, light) pairs sharing the exact same mask/intensity/depth.
       resolvedLayers.length = 0;
@@ -1817,7 +1844,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         pxRt = syncRenderTarget(`${prefix}Px${pxIndex}`, w, h, "rgba16float");
       }
       if (!reuse) {
-        const baseBind = getCachedBindGroup(stillSlot.view, null, depthView, null, null, bgView, null, normalAoView, null);
+        const baseBind = getCachedBindGroup(stillSlot.view, count ? precomputedSeg.view : null, depthView, plateView, null, bgView, null, normalAoView, null);
         // Borrow B until the lens resolves into A. A stays immutable across all layer passes so
         // static-camera multi-layer shots reuse the focused base image without re-running fsBase/fsLens.
         if (lensPass) rtB = syncRenderTarget(`${prefix}B`, w, h, "rgba16float");
@@ -1946,7 +1973,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
           words, floats: new Float32Array(words.buffer) };
         currentRt = temporalTarget;
       }
-      return { view: currentRt.view, pxView: pxRt.view, bloom: shotBloomStrength(resolvedLayers) };
+      return { view: currentRt.view, pxView: pxRt.view, bloom: shotBloomStrength(resolvedLayers), count, hasPlate: Boolean(plateView) };
     }
 
     const backLayers = fading ? (scene.backLayers ?? []) : (layers ?? []);
@@ -2071,6 +2098,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     });
     gpuDevice.queue.submit([encoder.finish()]);
 
+    if (diagnostic) scene.onLayerDiagnostic?.(finalBack.count, finalBack.hasPlate);
     temporalHistory = nextHistory;
     // Commit only after submission. A shot may abort while resolving its
     // other layers or the second side of a dissolve.
