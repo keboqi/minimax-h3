@@ -3974,6 +3974,10 @@ def _encode_depthpro2_artifacts(depth_np, rgb_np, f_px, preset):
     from PIL import Image
 
     depth_arr = np.asarray(depth_np, dtype=np.float32)
+    while depth_arr.ndim > 2 and depth_arr.shape[0] == 1:
+        depth_arr = depth_arr[0]
+    if depth_arr.ndim != 2:
+        raise ValueError(f"Expected 2D depth map, got shape {depth_arr.shape}")
     height, width = int(depth_arr.shape[0]), int(depth_arr.shape[1])
     rgb_arr = np.asarray(rgb_np, dtype=np.uint8)
 
@@ -4200,9 +4204,9 @@ class H3EstimateDepthPro2:
                     for index in range(batch_uint8.shape[0]):
                         comfy.model_management.throw_exception_if_processing_interrupted()
                         rgb_np = batch_uint8[index]
-                        tensor = batch_norm_gpu[index].unsqueeze(0)
+                        tensor = batch_norm_gpu[index]
                         prediction = model.infer(tensor, f_px=None)
-                        depth_np = prediction["depth"].detach().float().cpu().numpy()
+                        depth_np = prediction["depth"].detach().float().squeeze().cpu().numpy()
                         focal_t = prediction.get("focallength_px")
                         f_px = (
                             float(focal_t.detach().float().cpu().item())

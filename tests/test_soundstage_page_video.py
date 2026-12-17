@@ -1368,18 +1368,18 @@ class SoundstagePageVideoTests(unittest.TestCase):
 
     def test_depth_model_setting_validation(self):
         boot = self.ok(self.client.get(f"{API}/boot"))["video"]
-        self.assertEqual(boot["default_depth_model"], "moge3-vitg")
+        self.assertEqual(boot["default_depth_model"], "depthpro2-l")
         self.assertEqual(boot["default_normal_model"], "moge3-vitg")
         self.assertEqual([item["id"] for item in boot["depth_models"]],
                          ["depthpro2-s", "depthpro2-b", "depthpro2-l", "depthpro2-h", "moge3-vitg"])
         self.assertEqual([item["id"] for item in boot["normal_models"]],
                          ["off", "moge3-vitg"])
-        self.assertEqual(self.project()["video"]["depth_model"], "moge3-vitg")
+        self.assertEqual(self.project()["video"]["depth_model"], "depthpro2-l")
         self.assertEqual(self.project()["video"]["normal_model"], "moge3-vitg")
 
         updated = self.ok(self.client.patch(f"{API}/project/video", params=NAME,
-                                            json={"video_depth_model": "depthpro2-l"}))["video"]
-        self.assertEqual(updated["depth_model"], "depthpro2-l")
+                                            json={"video_depth_model": "moge3-vitg"}))["video"]
+        self.assertEqual(updated["depth_model"], "moge3-vitg")
         refused = self.client.patch(f"{API}/project/video", params=NAME,
                                     json={"video_depth_model": "invalid-depth"})
         self.assertEqual(refused.status_code, 400)
@@ -1432,9 +1432,16 @@ class SoundstagePageVideoTests(unittest.TestCase):
             self.assertIsNone(self.wait()["error"])
         self.assertEqual(self.project()["video"]["depth_missing"], 2)
 
-        # Explicit on-demand generation via POST /project/video/depth generates joint MoGe-3 depth & normals.
+        # Explicit on-demand generation via POST /project/video/depth generates Depth Pro 2 depth,
+        # and POST /project/video/normal generates MoGe-3 surface normals independently.
         self.ok(self.client.post(f"{API}/project/video/depth", params=NAME, json={}))
         self.assertIsNone(self.wait()["error"])
+        self.assertEqual(self.project()["video"]["depth_missing"], 0)
+        self.assertEqual(self.project()["video"]["normal_missing"], 2)
+
+        self.ok(self.client.post(f"{API}/project/video/normal", params=NAME, json={}))
+        self.assertIsNone(self.wait()["error"])
+        self.assertEqual(self.project()["video"]["normal_missing"], 0)
 
         refreshed = self.project()["video"]
         shot0 = refreshed["stills"]["shots"][0]
@@ -1455,7 +1462,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
         data, _ = self.store.soundstage_project("Night Market")
         rows = refreshed["plan"]["rows"]
         subjects = refreshed["plan"]["subjects"]
-        items = effects_pass.inventory(self.mix, self.runtime.output_dir, rows, subjects, data, depth_model="moge3-vitg")
+        items = effects_pass.inventory(self.mix, self.runtime.output_dir, rows, subjects, data, depth_model="depthpro2-l")
         prompt_shots, _ = effects_pass.prompt_input(items, [])
         self.assertIn("depth_summary", prompt_shots[0])
         self.assertIn("depth_m", prompt_shots[0]["regions"][0])
@@ -1500,23 +1507,26 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.assertEqual(started["video_run"]["kind"], "depth")
         finished = self.wait()
         self.assertIsNone(finished["error"])
-        self.assertEqual(finished["status"], "Depth & normal maps ready (2).")
+        self.assertEqual(finished["status"], "Depth maps ready (2).")
         self.assertEqual(self.project()["video"]["depth_missing"], 0)
-        self.assertEqual(self.project()["video"]["normal_missing"], 0)
+        self.assertEqual(self.project()["video"]["normal_missing"], 2)
 
         # Calling again when nothing is missing returns immediately with a message.
         noop = self.ok(self.client.post(f"{API}/project/video/depth", params=NAME))
         self.assertIn("already has depth", noop["message"])
 
-        # Switching Depth model makes the existing stills missing for the new model so they can be regenerated.
+        # Switching Depth model to moge3-vitg runs joint depth & normals for the new model.
         switched = self.ok(self.client.patch(f"{API}/project/video", params=NAME,
-                                             json={"video_depth_model": "depthpro2-l"}))["video"]
-        self.assertEqual(switched["depth_model"], "depthpro2-l")
+                                             json={"video_depth_model": "moge3-vitg"}))["video"]
+        self.assertEqual(switched["depth_model"], "moge3-vitg")
         self.assertEqual(switched["depth_missing"], 2)
 
         self.ok(self.client.post(f"{API}/project/video/depth", params=NAME))
-        self.assertIsNone(self.wait()["error"])
+        finished_moge = self.wait()
+        self.assertIsNone(finished_moge["error"])
+        self.assertEqual(finished_moge["status"], "Depth & normal maps ready (2).")
         self.assertEqual(self.project()["video"]["depth_missing"], 0)
+        self.assertEqual(self.project()["video"]["normal_missing"], 0)
 
     def test_sam_regions_refine_warm_and_sky_anchors_and_emit_dialogue_focus_cues(self):
         from h3_ui.soundstage import page_video

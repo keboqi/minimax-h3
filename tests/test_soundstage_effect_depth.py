@@ -77,6 +77,14 @@ class SoundStageEffectDepthTests(unittest.TestCase):
         _, meta = ENCODE_DEPTH(depth, rgb, None, "depthpro2-b")
         self.assertEqual(meta["auto_strength"], 0.0)
 
+    def test_encode_squeezes_leading_singleton_depth_dims(self):
+        depth = np.full((1, 36, 64), 3.0, dtype=np.float32)
+        rgb = np.full((36, 64, 3), 90, dtype=np.uint8)
+        png_img, meta = ENCODE_DEPTH(depth, rgb, 110.0, "depthpro2-l")
+        self.assertEqual(png_img.size, (64, 36))
+        self.assertEqual(meta["width"], 64)
+        self.assertEqual(meta["height"], 36)
+
     def test_cache_lookup_and_style_scaling(self):
         self.assertEqual(effect_depth.normalize_depth_model("unknown"), DEFAULT_SOUNDSTAGE_DEPTH_MODEL)
         self.assertEqual(effect_depth.normalize_depth_model("depthpro2-l"), "depthpro2-l")

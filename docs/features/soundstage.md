@@ -251,7 +251,7 @@ effects are added or the shots are planned again.
 
 After drawing, Sound Stage automatically estimates metric depth maps using Apple Depth Pro 2 or
 Microsoft MoGe-3 Giant on the GPU server (configured with **Depth model** in **How it's drawn**,
-defaulting to `depthpro2-s`). When both **Depth model** and **Normal model** are set to `moge3-vitg`,
+defaulting to `depthpro2-l`). When both **Depth model** and **Normal model** are set to `moge3-vitg`,
 MoGe-3 estimates metric depth and surface normals together in a single pass. For older
 projects drawn before depth was added, or after switching **Depth model**, use **Generate missing depth**
 beside **Depth model** in **How it's drawn** to estimate depth for the drawn stills without redrawing.

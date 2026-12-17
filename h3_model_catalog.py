@@ -1657,13 +1657,13 @@ SOUNDSTAGE_DEPTH_MODEL_KEYS = {
 }
 SOUNDSTAGE_DEPTH_MODEL_LABELS = {
     "depthpro2-s": "Depth Pro 2 Small (~97 MB, fastest)",
-    "depthpro2-b": "Depth Pro 2 Base (~386 MB, balanced)",
-    "depthpro2-l": "Depth Pro 2 Large (~1.3 GB, sharper edges)",
+    "depthpro2-b": "Depth Pro 2 Base (~386 MB, fast)",
+    "depthpro2-l": "Depth Pro 2 Large (~1.3 GB, balanced default)",
     "depthpro2-h": "Depth Pro 2 Huge+ (~3.5 GB, max detail)",
     SOUNDSTAGE_MOGE3_MODEL: "MoGe-3 Giant (~5.0 GB, joint depth & normals)",
 }
 SOUNDSTAGE_DEPTH_FOCAL_KEY = "soundstage_depthpro2_focal"
-DEFAULT_SOUNDSTAGE_DEPTH_MODEL = SOUNDSTAGE_MOGE3_MODEL
+DEFAULT_SOUNDSTAGE_DEPTH_MODEL = "depthpro2-l"
 SOUNDSTAGE_NORMAL_MODEL_OFF = "off"
 SOUNDSTAGE_NORMAL_MODEL_KEYS = {
     SOUNDSTAGE_MOGE3_MODEL: "soundstage_moge3_vitg",

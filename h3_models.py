@@ -2053,7 +2053,7 @@ def selftest() -> None:
         assert MODEL_SPECS[key].revision == DRAMA3_COMFY_REVISION
         assert MODEL_SPECS[key].folder == "diffusion_models"
         assert key in LAZY_OPTIONAL_MODEL_KEYS
-    assert DEFAULT_SOUNDSTAGE_DEPTH_MODEL == SOUNDSTAGE_MOGE3_MODEL
+    assert DEFAULT_SOUNDSTAGE_DEPTH_MODEL == "depthpro2-l"
     assert SOUNDSTAGE_DEPTH_FOCAL_KEY in LAZY_OPTIONAL_MODEL_KEYS
     for preset, key in SOUNDSTAGE_DEPTH_MODEL_KEYS.items():
         expected_folder = "moge_3" if preset == SOUNDSTAGE_MOGE3_MODEL else "depth_pro_2"

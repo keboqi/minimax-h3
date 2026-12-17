@@ -63,10 +63,12 @@ const OPENING_REGION_RE = /\b(window(?:s|pane)?|skylight|door(?:way)?|arch(?:way
 const CHARACTER_REGION_RE = /\b(person|people|woman|man|girl|boy|child|figure|character|detective|soldier|guard|crowd|face|body|portrait)\b|(人|女人|男人|少女|少年|女孩|男孩|角色|人物|身影)/i;
 const PREP_UNIFORM_STRUCT_BYTES = 32;
 const PREP_UNIFORM_STRIDE = 256;
-// 2 ultra-fast GPU passes unpack refinedDepth into hardware-bilinear micro-AA float depth (rgba16float, <=960px).
+// 3 fast once-per-shot GPU passes condition refinedDepth into a closed, cliff-sharpened rgba16float heightfield (<=960px):
+// slot 1: mode=0 (unpack RG8 + disc max-dilate), slot 2: mode=1 (disc min-erode), slot 3: cliff-only step sharpen.
 const PREP_WARP_STEPS = [
-  [0.75, 0, 0, 0],
-  [0.75, 1, 1, 0],
+  [0, 0, 0, 0],
+  [1, 0, 0, 0],
+  [1, 0, 0, 0],
 ];
 const PREP_NORMAL_BACK_SLOT = 1 + PREP_WARP_STEPS.length;
 const PREP_NORMAL_FRONT_SLOT = PREP_NORMAL_BACK_SLOT + 1;
@@ -694,10 +696,10 @@ function syncBgScratch(name, width, height, format = "rgba16float") {
   return next;
 }
 
-// One-time per-shot GPU prepass (pure MoGe-3 Depth + Normals, zero SAM / zero inpainting):
-// 1) Color-guided depth snapping + bilateral denoising (fsRefineDepth)
+// One-time per-shot GPU prepass (pure Depth + Normals, zero SAM / zero AI background):
+// 1) RGB + MoGe-3 normal-guided bilateral edge snapping (fsRefineDepth)
 // 2) Precomputed multi-scale normal + 8-direction curvature AO (fsBakeNormalAo)
-// 3) Smooth macro-space 3D depth field (fsWarpDepthDown + fsWarpDepthBlur, <=160px rgba16float)
+// 3) Morphological closing + cliff-only step-sharpened POM heightfield (fsWarpDepthDown + fsWarpDepthBlur, <=960px rgba16float)
 function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true, segments = null, normalSlot = null, plate = null, encoder = null } = {}) {
   if (!stillSlot || !depthSlot || !gpuRefineDepthPipeline || !gpuBakeNormalAoPipeline || !gpuWarpDepthDownPipeline || !gpuWarpDepthBlurPipeline) {
     return null;
@@ -708,8 +710,8 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
   const fPxNorm = (depthMeta?.f_px && depthMeta?.width && depthMeta?.height)
     ? depthMeta.f_px / Math.max(depthMeta.width, depthMeta.height)
     : 1.1;
-  // 2.5D & DoF geometry depends purely on the still + MoGe-3 depth + normals (independent of SAM masks).
-  const refinedKey = `${stillSlot.src}|${depthSlot.src}|${stillSlot.width}x${stillSlot.height}|${depthSlot.width}x${depthSlot.height}`;
+  // 2.5D & DoF geometry depends purely on the still + depth + normals (independent of SAM masks).
+  const refinedKey = `${stillSlot.src}|${depthSlot.src}|${stillSlot.width}x${stillSlot.height}|${depthSlot.width}x${depthSlot.height}|n:${normalSlot?.src || ""}`;
   if (parallaxPrepSlots[name]?.refinedKey !== refinedKey && parallaxPrepSlots[otherName]?.refinedKey === refinedKey) {
     [parallaxPrepSlots[name], parallaxPrepSlots[otherName]] = [parallaxPrepSlots[otherName], parallaxPrepSlots[name]];
   }
@@ -764,13 +766,14 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     prepNormalScratch[4] = fPxNorm;
     prepNormalScratch[5] = stillSlot.width;
     prepNormalScratch[6] = stillSlot.height;
-    prepNormalScratch[7] = 0;
+    prepNormalScratch[7] = normalSlot ? 1 : 0;
     gpuDevice.queue.writeBuffer(gpuPrepUniformBuffer, metaSlotIdx * PREP_UNIFORM_STRIDE, prepNormalScratch);
   }
   if (needRefine) {
     // needRefine implies needNormal, so the normal target is scratch until the bake.
-    runPass(gpuHorizontalDepthPipeline, normalAo.view, getCachedPrepBindGroup(stillSlot.view, depthSlot.view, null), metaSlotIdx);
-    runPass(gpuRefineDepthPipeline, refinedDepth.view, getCachedPrepBindGroup(stillSlot.view, normalAo.view, null), metaSlotIdx);
+    const normView = normalSlot?.view || null;
+    runPass(gpuHorizontalDepthPipeline, normalAo.view, getCachedPrepBindGroup(stillSlot.view, depthSlot.view, normView), metaSlotIdx);
+    runPass(gpuRefineDepthPipeline, refinedDepth.view, getCachedPrepBindGroup(stillSlot.view, normalAo.view, normView), metaSlotIdx);
   }
   if (needNormal) {
     runPass(gpuBakeNormalAoPipeline, normalAo.view, getCachedPrepBindGroup(stillSlot.view, refinedDepth.view, normalSlot?.view || null), metaSlotIdx);
@@ -784,11 +787,13 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
       bg = createPrepTexture(warpW, warpH, "rgba16float");
     }
     const scratch = syncBgScratch(name, warpW, warpH, "rgba16float");
-    // 2 tiny passes at <=960px (0.75px micro-AA float depth): refinedDepth -> scratch -> bg.
+    // 3 fast once-per-shot passes at <=960px: dilate (refinedDepth->bg) -> erode (bg->scratch) -> cliff-sharpen (scratch->bg).
     const fromDepth = getCachedPrepBindGroup(refinedDepth.view, null, null);
+    const fromBg = getCachedPrepBindGroup(bg.view, null, null);
     const fromScratch = getCachedPrepBindGroup(scratch.view, null, null);
-    runPass(gpuWarpDepthDownPipeline, scratch.view, fromDepth, 1);
-    runPass(gpuWarpDepthBlurPipeline, bg.view, fromScratch, 2);
+    runPass(gpuWarpDepthDownPipeline, bg.view, fromDepth, 1);
+    runPass(gpuWarpDepthDownPipeline, scratch.view, fromBg, 2);
+    runPass(gpuWarpDepthBlurPipeline, bg.view, fromScratch, 3);
     bgReady = true;
   }
   if (ownEncoder) {
@@ -1102,6 +1107,7 @@ export function clearWebGPU(hostCanvas) {
   const gpuCanvas = getGpuCanvas(hostCanvas, false);
   if (gpuCanvas && gpuCanvas.style.visibility !== "hidden") gpuCanvas.style.visibility = "hidden";
   if (hostCanvas.style && hostCanvas.style.visibility !== "visible") hostCanvas.style.visibility = "visible";
+  hostCanvas?.parentElement?.classList?.remove("gpu-full-scene");
 }
 
 export function destroyWebGPUCanvas(hostCanvas) {
@@ -1114,6 +1120,7 @@ export function destroyWebGPUCanvas(hostCanvas) {
     gpuCanvas.remove();
   }
   if (hostCanvas?.style) hostCanvas.style.visibility = "visible";
+  hostCanvas?.parentElement?.classList?.remove("gpu-full-scene");
 }
 
 function prepareContext(hostCanvas, w, h) {
@@ -1295,9 +1302,10 @@ function scaleTargetDims(w, h, back, front, texMode, layerCount = 0) {
   return [Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio))];
 }
 
-function presentCanvas(hostCanvas, gpuCanvas) {
+function presentCanvas(hostCanvas, gpuCanvas, fullScene = false) {
   if (gpuCanvas.style.visibility !== "visible") gpuCanvas.style.visibility = "visible";
   if (hostCanvas.style && hostCanvas.style.visibility !== "hidden") hostCanvas.style.visibility = "hidden";
+  hostCanvas?.parentElement?.classList?.toggle("gpu-full-scene", Boolean(fullScene));
 }
 
 function resolveShotDepthState(scene, fading) {
@@ -1561,7 +1569,7 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
   pass.end();
   gpuDevice.queue.submit([encoder.finish()]);
 
-  presentCanvas(hostCanvas, gpuCanvas);
+  presentCanvas(hostCanvas, gpuCanvas, false);
   return true;
 }
 
@@ -2101,7 +2109,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       op.state.words = words;
       op.target.baseState = op.state;
     }
-    presentCanvas(hostCanvas, gpuCanvas);
+    presentCanvas(hostCanvas, gpuCanvas, true);
     return true;
   } finally {
     renderTargets.trim();

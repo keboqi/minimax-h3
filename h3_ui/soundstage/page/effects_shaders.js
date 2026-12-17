@@ -650,10 +650,10 @@ fn cameraUv(uv: vec2f, cam: vec4f, angleRad: f32, aspect: f32, dp: DepthParams, 
   let camOrbitEnv = smoothstep(0.0, 0.35, length(camOrbit)) * 0.85;
   let camPanEnv = smoothstep(0.0, 0.025, length(cam.xy)) * 0.65;
   let steadyEngage = max(max(ptrParallaxEnv, camOrbitEnv), max(orbitMag * 0.85, camPanEnv));
-  // Clean 4.4% overscan covers the entire rigid 3D camera perspective orbit + POM parallax without border clamping.
-  let orbitZoom = 1.0 + 0.044 * steadyEngage * ds;
+  // Symmetric overscan covers wide-angle 3D camera perspective orbit + POM parallax without border mirroring.
+  let orbitZoom = 1.0 + (0.056 + 0.016 * clamp(1.0 - dp.fPxNorm, 0.0, 0.5)) * steadyEngage * ds;
   let s = max(0.5, cam.z * orbitZoom);
-  let dollyFactor = clamp((cam.z - 1.0) * 12.5 + steadyEngage * 0.45, 0.0, 1.0);
+  let dollyFactor = clamp((cam.z - 1.0) * 12.5, 0.0, 1.0);
   let pivot = mix(vec2f(0.5), clamp(dp.subjectUv, vec2f(0.28, 0.34), vec2f(0.72, 0.62)), 0.26 * ds * dollyFactor);
   var rel = (uv - pivot) - cam.xy;
   if (abs(angleRad) > 0.0001) {
@@ -737,11 +737,13 @@ fn depthPivot(dp: DepthParams) -> f32 {
   return clamp((invPivot - dp.invMin) / max(1e-4, dp.invMax - dp.invMin), 0.25, 0.72);
 }
 
-// Rigid Whole-3D-Space Camera Rig + Sub-Pixel Micro-AA POM (Parallax Occlusion Mapping):
+// Rigid Whole-3D-Space Camera Rig + Sub-Pixel POM + Directional Disocclusion Fill:
 // 1) Moves the entire 3D space rigidly via true 3D pinhole perspective homography (100% straight window frames).
-// 2) Ray-marches exact micro-AA float MoGe-3 depth (sigma=0.75px only -> ZERO water waves, ZERO jelly wobble,
-//    ZERO bent lines!) with 5-step binary refinement + far-side-biased linear secant root so silhouettes stay
-//    buttery-smooth with zero dotted speckles, zero foreground smear, and zero blur mud.
+// 2) Ray-marches the morphologically closed, cliff-sharpened rgba16float heightfield (zero water waves, zero
+//    soft depth-ramp taffy) with 5-step binary refinement + far-side-biased secant root on continuous surfaces.
+// 3) Detects true disocclusion cliff walls (curD - prevD > 0.12 strictly below the foreground top) and returns
+//    a clean background anchor + unit away-vector so sampleHoleColor fills tiny revealed gaps purely from
+//    background-depth taps (zero foreground smear, zero AI background pass).
 fn parallaxContainUv(
   camUv: vec2f,
   res: vec2f,
@@ -785,6 +787,9 @@ fn parallaxContainUv(
   let startUv = mirrorClampUv(homUv + shiftUv * (1.0 - dPivot));
   let startTap = textureSampleLevel(aaDepthTex, texSampler, startUv, 0.0);
   let startD = select(decodeNormInvDepthFast(depthTex, startUv, dDims), startTap.r, hasAaFloat && startTap.a > 0.5);
+  var prevUv = startUv;
+  var prevD = startD;
+  var prevPrevD = startD;
   var hit = startD >= 1.0;
   var hiT = 1.0;
   var loT = 0.0;
@@ -796,11 +801,25 @@ fn parallaxContainUv(
       let curTap = textureSampleLevel(aaDepthTex, texSampler, curUv, 0.0);
       let curD = select(decodeNormInvDepthFast(depthTex, curUv, dDims), curTap.r, hasAaFloat && curTap.a > 0.5);
       if (curD >= curT) {
+        // Stepping from far background into a vertical foreground cliff wall (strictly below the foreground top)
+        // means this pixel was hidden behind the foreground in the still. Preserve thin foreground structures
+        // whose top surface sits right at curT (curD - curT <= invSteps * 1.15).
+        if (hasAaFloat && (curD - prevD) > 0.12 && (curD - curT) > invSteps * 1.15) {
+          let aaSize = max(vec2f(16.0), vec2f(textureDimensions(aaDepthTex)));
+          let awayPx = (prevUv - curUv) * aaSize;
+          let awayUnit = awayPx / max(length(awayPx), 1e-4);
+          let holeUv = mirrorClampUv(prevUv + awayUnit * (2.0 / aaSize));
+          let bgNear = min(prevD, prevPrevD);
+          return ParallaxHit(holeUv, awayUnit, rawBase.z, 1.0, bgNear);
+        }
         hit = true;
         hiT = prevT;
         loT = curT;
         break;
       }
+      prevPrevD = prevD;
+      prevD = curD;
+      prevUv = curUv;
       prevT = curT;
     }
   }
@@ -836,6 +855,40 @@ fn parallaxContainUv(
   return ParallaxHit(pUv, pUv, rawBase.z, 0.0, finalT);
 }
 
+// Directional background fan for tiny disocclusion slivers revealed behind moving foreground edges.
+// Fans perpendicular (across) to camera motion and slightly deeper into the background (+along),
+// strictly rejecting foreground taps via nearest-texel depth checks so subject edges never smear into the gap.
+fn sampleHoleColor(
+  tex: texture_2d<f32>,
+  aaDepthTex: texture_2d<f32>,
+  holeUv: vec2f,
+  awayUnit: vec2f,
+  bgNear: f32
+) -> vec3f {
+  let aaDims = vec2i(textureDimensions(aaDepthTex));
+  let aaSize = max(vec2f(16.0), vec2f(aaDims));
+  let along = awayUnit / aaSize;
+  let across = vec2f(-awayUnit.y, awayUnit.x) / aaSize;
+  var sum = vec3f(0.0);
+  var total = 0.0;
+  for (var k: i32 = -3; k <= 3; k++) {
+    for (var j: i32 = 0; j < 3; j++) {
+      let p = mirrorClampUv(holeUv + across * (f32(k) * 1.6) + along * (f32(j) * 2.2));
+      let tc = clamp(vec2i(floor(p * aaSize)), vec2i(0), aaDims - vec2i(1));
+      let tapN = textureLoad(aaDepthTex, tc, 0).r;
+      if (tapN <= bgNear + 0.08) {
+        let w = 1.0 / (1.0 + abs(f32(k)) * 0.45 + f32(j) * 0.35);
+        sum += textureSampleLevel(tex, texSampler, p, 0.0).rgb * w;
+        total += w;
+      }
+    }
+  }
+  if (total > 1e-4) {
+    return sum / total;
+  }
+  return textureSampleLevel(tex, texSampler, holeUv, 0.0).rgb;
+}
+
 fn resolveParallaxSample(
   worldUv: vec2f,
   res: vec2f,
@@ -847,14 +900,21 @@ fn resolveParallaxSample(
   camOrbit: vec2f
 ) -> ParallaxSample {
   let hit = parallaxContainUv(worldUv, res, texSize, depthTex, aaDepthTex, dp, cam, camOrbit);
+  let revealed = hit.disocc > 0.5;
   var zScene = dp.subjectZ;
   var skyScene = 0.0;
   if (hit.inside > 0.5 && dp.hasDepth > 0.5 && dp.depthStrength > 0.01) {
     let tap = decodeDepthFast(depthTex, hit.tuv, dp);
-    zScene = tap.x;
-    skyScene = tap.y;
+    if (revealed) {
+      let invSpan = max(1e-4, dp.invMax - dp.invMin);
+      zScene = clamp(1.0 / max(dp.invMin + hit.dBg * invSpan, 1e-4), 0.1, 150.0);
+      skyScene = tap.y;
+    } else {
+      zScene = tap.x;
+      skyScene = tap.y;
+    }
   }
-  return ParallaxSample(hit.tuv, hit.inside, zScene, skyScene, true, false);
+  return ParallaxSample(hit.tuv, hit.inside, zScene, skyScene, true, revealed);
 }
 
 // Project a particle/fog plane at metric depth planeZ using the exact same 3D camera homography & rigid POM shift.
@@ -2113,11 +2173,16 @@ fn sampleScene(
   let warpedUv = camUv + dist.xy;
   let mapped = parallaxContainUv(warpedUv, res, texSize, depthTex, warpDepthTex, dp, cam, camOrbit);
   let tuv = mapped.tuv;
+  let revealedHole = mapped.disocc > 0.5;
   let inside = select(mapped.inside, frameMask, cam.z >= 0.999);
 
   let radial = (uv - vec2f(0.5)) * dist.z;
-  var rgb = sampleRgbWithCa(tex, tuv, radial, dist.z);
-  if (allowCrisp) {
+  var rgb = select(
+    sampleRgbWithCa(tex, tuv, radial, dist.z),
+    sampleHoleColor(tex, warpDepthTex, tuv, mapped.bgUv, mapped.dBg),
+    revealedHole
+  );
+  if (allowCrisp && !revealedHole) {
     rgb = sampleCrispStill(tex, tuv, texSize, rgb);
   }
 
@@ -2126,7 +2191,7 @@ fn sampleScene(
   var skyCenter = 0.0;
   if (hasDepth && inside > 0.0) {
     let invSpan = max(1e-4, dp.invMax - dp.invMin);
-    let uRaw = decodeNormInvDepthFast(depthTex, tuv, depthDims);
+    let uRaw = select(decodeNormInvDepthFast(depthTex, tuv, depthDims), mapped.dBg, revealedHole);
     zCenter = clamp(1.0 / max(dp.invMin + uRaw * invSpan, 1e-4), 0.1, 150.0);
     skyCenter = decodeSkyFastDims(depthTex, tuv, depthDims);
 
@@ -2239,7 +2304,7 @@ fn sampleScene(
   }
 
   let undistorted = abs(dist.x) + abs(dist.y) < 1e-6;
-  let px = ParallaxSample(tuv, inside, zCenter, skyCenter, undistorted, false);
+  let px = ParallaxSample(tuv, inside, zCenter, skyCenter, undistorted, revealedHole);
   return SceneResult(vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)) * inside, inside), px);
 }
 `;
@@ -3703,11 +3768,10 @@ fn renderDepthNormalDiagnostic(base: SceneResult, mode: i32, dp: DepthParams) ->
   if (mode == 1) {
     let wTap = textureSampleLevel(backBgTex, texSampler, tuv, 0.0);
     let dW = select(0.0, wTap.r, wTap.a > 0.5);
-    let dRaw = select(dW, wTap.g, wTap.a > 0.5);
-    let diff = clamp((dW - dRaw) * 3.5, 0.0, 1.0);
-    // Warm-cool ramp for smooth warp depth; subtle cyan rim highlights dilated outer cushion
+    let cliff = select(0.0, wTap.b, wTap.a > 0.5);
+    // Warm-cool ramp for closed, cliff-sharpened POM heightfield; subtle cyan highlights snapped cliffs
     let ramp = mix(vec3f(0.08, 0.14, 0.34), vec3f(0.98, 0.86, 0.42), dW);
-    result.color = vec4f(mix(ramp, vec3f(0.20, 0.92, 0.98), diff * 0.45), base.color.a);
+    result.color = vec4f(mix(ramp, vec3f(0.20, 0.92, 0.98), cliff * 0.35), base.color.a);
     return result;
   }
   if (mode == 2) {
@@ -4391,7 +4455,8 @@ fn fsMask(in: VSOut) -> @location(0) f32 {
   return sum / total;
 }
 
-// Two separable joint-bilateral passes. The intermediate retains packed RG8 depth and sky.
+// Two separable RGB + MoGe-3 Normal-guided joint-bilateral passes.
+// Snaps small depth edge offsets onto crisp RGB + surface-normal boundaries while preserving smooth slopes.
 override DEPTH_AXIS: u32 = 0u;
 
 @fragment
@@ -4403,9 +4468,9 @@ fn fsRefineDepth(in: VSOut) -> @location(0) vec4f {
   let center = decodeDepthCoord(texB, coord, dims);
   let uv = (vec2f(coord) + 0.5) * invDims;
   let color = textureSampleLevel(texA, prepSampler, uv, 0.0).rgb;
-  let hasSeg = p.geom.w > 0.5;
-  var seg = 0.0;
-  if (hasSeg) { seg = textureSampleLevel(texC, prepSampler, uv, 0.0).b; }
+  let hasNormal = p.geom.w > 0.5;
+  var nCenter = vec4f(0.5, 0.5, 1.0, 0.0);
+  if (hasNormal) { nCenter = textureSampleLevel(texC, prepSampler, uv, 0.0); }
   var sum = center.x;
   var weights = 1.0;
   for (var i = -4; i <= 4; i++) {
@@ -4413,12 +4478,19 @@ fn fsRefineDepth(in: VSOut) -> @location(0) vec4f {
     let q = clamp(coord + axis * i, vec2i(0), dims - vec2i(1));
     let tap = decodeDepthCoord(texB, q, dims);
     let sampleUv = (vec2f(q) + 0.5) * invDims;
-    let dc = (textureSampleLevel(texA, prepSampler, sampleUv, 0.0).rgb - color) / 0.085;
-    let dz = (tap.x - center.x) / 0.011;
-    var cost = dot(dc, dc) + dz * dz + 0.22 * f32(i * i) + 12.0 * abs(tap.y - center.y);
-    if (hasSeg) {
-      cost += 12.0 * abs(textureSampleLevel(texC, prepSampler, sampleUv, 0.0).b - seg);
+    let dc = (textureSampleLevel(texA, prepSampler, sampleUv, 0.0).rgb - color) / 0.080;
+    var guideCost = dot(dc, dc);
+    if (hasNormal && nCenter.a > 0.5) {
+      let nTap = textureSampleLevel(texC, prepSampler, sampleUv, 0.0);
+      if (nTap.a > 0.5) {
+        let dn = (nTap.xyz - nCenter.xyz) / 0.24;
+        guideCost += dot(dn, dn);
+      }
     }
+    // Relax depth barrier where RGB + surface normal strongly agree so misaligned edge pixels snap cleanly.
+    let dzSigma = mix(0.028, 0.012, clamp(guideCost * 0.85, 0.0, 1.0));
+    let dz = (tap.x - center.x) / dzSigma;
+    let cost = guideCost + dz * dz + 0.22 * f32(i * i) + 12.0 * abs(tap.y - center.y);
     let w = exp(-cost);
     sum += tap.x * w;
     weights += w;
@@ -4552,35 +4624,85 @@ fn fsBakeNormalAo(in: VSOut) -> @location(0) vec4f {
   return vec4f(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, clamp(-n.z, 0.0, 1.0), ao);
 }
 
-// Pass 2a: Unpack crisp RG8 refinedDepth into hardware-bilinear-filterable rgba16float (<=960px)
-// with tiny 0.75px horizontal micro-AA so rigid POM rays get exact sub-pixel silhouettes with zero water waves.
+// Pass 2a/2b: Morphological closing (disc max-dilate then equal-radius disc min-erode) on <=960px rgba16float.
+// Mode 0 (p.params.x < 0.5): unpacks RG8 refinedDepth and runs disc max-dilation.
+// Mode 1 (p.params.x >= 0.5): runs equal-radius disc min-erosion on the dilated float heightfield.
+// Heals thin far-depth pinholes/slivers inside foreground silhouettes without expanding outer edges by a pixel.
 @fragment
 fn fsWarpDepthDown(in: VSOut) -> @location(0) vec4f {
-  let dDims = vec2i(textureDimensions(texA));
-  let srcMax = f32(max(dDims.x, dDims.y));
-  let stepU = max(1.0, srcMax * (1.0 / 960.0)) / max(1.0, f32(dDims.x));
-  let cD = decodeRefinedUv(texA, in.uv, dDims);
-  let l1 = decodeRefinedUv(texA, vec2f(clamp(in.uv.x - stepU, 0.0, 1.0), in.uv.y), dDims);
-  let r1 = decodeRefinedUv(texA, vec2f(clamp(in.uv.x + stepU, 0.0, 1.0), in.uv.y), dDims);
-  let l2 = decodeRefinedUv(texA, vec2f(clamp(in.uv.x - stepU * 2.0, 0.0, 1.0), in.uv.y), dDims);
-  let r2 = decodeRefinedUv(texA, vec2f(clamp(in.uv.x + stepU * 2.0, 0.0, 1.0), in.uv.y), dDims);
-  // 5-tap Gaussian sigma=0.75px weights: [0.028, 0.234, 0.476, 0.234, 0.028]
-  let aaH = cD * 0.476 + (l1 + r1) * 0.234 + (l2 + r2) * 0.028;
-  return vec4f(aaH, cD, 0.0, 1.0);
+  if (p.params.x < 0.5) {
+    let dDims = vec2i(textureDimensions(texA));
+    let srcMax = f32(max(dDims.x, dDims.y));
+    let warpScale = min(1.0, 960.0 / max(1.0, srcMax));
+    let outSize = max(vec2f(32.0), round(vec2f(dDims) * warpScale));
+    let stepUv = vec2f(1.0) / outSize;
+    let radius = select(1, 2, max(outSize.x, outSize.y) >= 720.0);
+    let r2 = radius * radius;
+    let cD = decodeRefinedUv(texA, in.uv, dDims);
+    var best = cD;
+    for (var dy: i32 = -2; dy <= 2; dy++) {
+      for (var dx: i32 = -2; dx <= 2; dx++) {
+        if (dx * dx + dy * dy > r2) { continue; }
+        let su = clamp(in.uv + vec2f(f32(dx), f32(dy)) * stepUv, vec2f(0.0), vec2f(1.0));
+        best = max(best, decodeRefinedUv(texA, su, dDims));
+      }
+    }
+    return vec4f(best, cD, 0.0, 1.0);
+  }
+  let dims = vec2i(textureDimensions(texA));
+  let coord = clamp(vec2i(floor(in.uv * vec2f(dims))), vec2i(0), dims - vec2i(1));
+  let radius = select(1, 2, max(dims.x, dims.y) >= 720);
+  let r2 = radius * radius;
+  let center = textureLoad(texA, coord, 0);
+  var best = center.r;
+  for (var dy: i32 = -2; dy <= 2; dy++) {
+    for (var dx: i32 = -2; dx <= 2; dx++) {
+      if (dx * dx + dy * dy > r2) { continue; }
+      let q = clamp(coord + vec2i(dx, dy), vec2i(0), dims - vec2i(1));
+      best = min(best, textureLoad(texA, q, 0).r);
+    }
+  }
+  return vec4f(best, center.g, 0.0, 1.0);
 }
 
-// Pass 2b: Tiny 0.75px vertical micro-AA pass completing the hardware-bilinear float depth map (<=960px).
+// Pass 2c: Cliff-only occlusion-edge step sharpening + smooth-slope micro-AA (<=960px rgba16float).
+// Leaves receding floors, curved walls, and faces silky-smooth when (hi - lo < 0.14), while snapping soft
+// 1-3px transition ramps cleanly to hi/lo across true occlusion cliffs so POM never stretches edges like taffy.
 @fragment
 fn fsWarpDepthBlur(in: VSOut) -> @location(0) vec4f {
   let dims = vec2i(textureDimensions(texA));
   let coord = clamp(vec2i(floor(in.uv * vec2f(dims))), vec2i(0), dims - vec2i(1));
-  let center = textureLoad(texA, coord, 0);
-  let u1 = textureLoad(texA, clamp(coord + vec2i(0, -1), vec2i(0), dims - vec2i(1)), 0).r;
-  let d1 = textureLoad(texA, clamp(coord + vec2i(0,  1), vec2i(0), dims - vec2i(1)), 0).r;
-  let u2 = textureLoad(texA, clamp(coord + vec2i(0, -2), vec2i(0), dims - vec2i(1)), 0).r;
-  let d2 = textureLoad(texA, clamp(coord + vec2i(0,  2), vec2i(0), dims - vec2i(1)), 0).r;
-  let aaV = center.r * 0.476 + (u1 + d1) * 0.234 + (u2 + d2) * 0.028;
-  return vec4f(aaV, center.g, 0.0, 1.0);
+  let centerTap = textureLoad(texA, coord, 0);
+  let c = centerTap.r;
+  var lo = 1.0;
+  var hi = 0.0;
+  var nearHi = 0.0;
+  for (var dy: i32 = -3; dy <= 3; dy++) {
+    for (var dx: i32 = -3; dx <= 3; dx++) {
+      let q = clamp(coord + vec2i(dx, dy), vec2i(0), dims - vec2i(1));
+      let v = textureLoad(texA, q, 0).r;
+      lo = min(lo, v);
+      hi = max(hi, v);
+      if (abs(dx) <= 1 && abs(dy) <= 1) {
+        nearHi = max(nearHi, v);
+      }
+    }
+  }
+  let span = hi - lo;
+  if (span < 0.14) {
+    // Gentle 5-tap micro-AA on continuous surfaces -> zero banding, zero wave wobble.
+    let l1 = textureLoad(texA, clamp(coord + vec2i(-1, 0), vec2i(0), dims - vec2i(1)), 0).r;
+    let r1 = textureLoad(texA, clamp(coord + vec2i( 1, 0), vec2i(0), dims - vec2i(1)), 0).r;
+    let u1 = textureLoad(texA, clamp(coord + vec2i( 0,-1), vec2i(0), dims - vec2i(1)), 0).r;
+    let d1 = textureLoad(texA, clamp(coord + vec2i( 0, 1), vec2i(0), dims - vec2i(1)), 0).r;
+    let smoothD = c * 0.52 + (l1 + r1 + u1 + d1) * 0.12;
+    return vec4f(smoothD, centerTap.g, 0.0, 1.0);
+  }
+  // True occlusion cliff: snap soft ramps to foreground (hi) or background (lo) without inflating silhouettes.
+  let mid = lo + span * 0.32;
+  let onForeground = (c > mid) || (nearHi > lo + span * 0.58);
+  let snapped = select(lo, hi, onForeground);
+  return vec4f(snapped, centerTap.g, clamp(span * 2.0, 0.0, 1.0), 1.0);
 }
 
 fn prepBloomThresh(col: vec3f, thresh: f32, knee: f32) -> vec3f {
