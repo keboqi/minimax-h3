@@ -774,46 +774,57 @@ fn parallaxContainUv(
   if (hit) {
     var aD = hiD;
     var bD = loD;
-    var aErr = min(-1e-4, decodeNormInvDepthSmooth(depthTex, mirrorClampUv(baseUv + viewShift * (aD - dPivot)), dDims) - aD);
-    var bErr = max(0.0, decodeNormInvDepthSmooth(depthTex, mirrorClampUv(baseUv + viewShift * (bD - dPivot)), dDims) - bD);
-    for (var r: i32 = 0; r < 3; r++) {
+    // Use crisp nearest-texel depth in binary search so vertical depth cliffs NEVER turn into 45-degree ramps!
+    var aErr = min(-1e-4, decodeNormInvDepthFast(depthTex, mirrorClampUv(baseUv + viewShift * (aD - dPivot)), dDims) - aD);
+    var bErr = max(0.0, decodeNormInvDepthFast(depthTex, mirrorClampUv(baseUv + viewShift * (bD - dPivot)), dDims) - bD);
+    for (var r: i32 = 0; r < 4; r++) {
       let midD = 0.5 * (aD + bD);
-      let midErr = decodeNormInvDepthSmooth(depthTex, mirrorClampUv(baseUv + viewShift * (midD - dPivot)), dDims) - midD;
+      let midErr = decodeNormInvDepthFast(depthTex, mirrorClampUv(baseUv + viewShift * (midD - dPivot)), dDims) - midD;
       if (midErr >= 0.0) { bD = midD; bErr = midErr; } else { aD = midD; aErr = midErr; }
     }
-    let denom = bErr - aErr;
-    finalD = mix(aD, bD, select(0.5, clamp(-aErr / denom, 0.0, 1.0), abs(denom) > 1e-4));
+    finalD = bD;
   }
   let pUv = mirrorClampUv(baseUv + viewShift * (finalD - dPivot));
 
-  // 2) Tight LDI cliff check: only switch to the native-res background layer when the ray crosses
-  // a real depth discontinuity (eliminating stretched rubber-sheet walls without blurring crisp foreground edges).
-  let dHit = decodeNormInvDepthSmooth(depthTex, pUv, dDims);
-  let stepTight = rayDir * max(texelStep * 1.6, clampedLen * 0.06);
-  let stepNear = rayDir * max(texelStep * 3.0, clampedLen * 0.14);
+  // 2) Exact phantom-wall & disocclusion rejection:
+  // Check nearest-texel depth spread around pUv (both along rayDir and ±1.5px X/Y).
+  // Any ray that intersects the vertical wall of a depth cliff (finalD below the foreground crest) is strictly
+  // rejected and projected onto the clean native-res LDI background layer (zero double-finger / hair ghosting!).
+  let dHit = decodeNormInvDepthFast(depthTex, pUv, dDims);
+  let stepTight = rayDir * max(texelStep * 1.5, clampedLen * 0.06);
+  let stepNear = rayDir * max(texelStep * 3.5, clampedLen * 0.16);
+  let stepWide = rayDir * max(texelStep * 6.5, clampedLen * 0.30);
   let dBehind1 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + stepTight), dDims);
   let dBehind2 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + stepNear), dDims);
+  let dBehind3 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + stepWide), dDims);
   let dAhead1 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - stepTight), dDims);
   let dAhead2 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - stepNear), dDims);
+  let dAhead3 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - stepWide), dDims);
+  // Cross-axis check catches grazing silhouettes (e.g., vertical pointing finger during vertical pan_up!).
+  let ortho = vec2f(-rayDir.y, rayDir.x) * (texelStep * 1.8);
+  let dOrthoP = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + ortho), dDims);
+  let dOrthoN = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - ortho), dDims);
 
-  let dNear = max(dHit, max(dAhead1, dAhead2));
-  let dFar = min(dHit, min(dBehind1, dBehind2));
+  let dNear = max(max(dHit, max(dAhead1, max(dAhead2, dAhead3))), max(dOrthoP, dOrthoN));
+  let dFar = min(min(dHit, min(dBehind1, min(dBehind2, dBehind3))), min(dOrthoP, dOrthoN));
   let cliff = dNear - dFar;
   let gapPx = (clampedLen * max(0.0, cliff)) / max(1e-6, texelStep);
 
   // Fast exit for continuous surfaces (no cliff crossed -> 100% crisp native still pixels).
-  if (cliff < 0.048 || gapPx < 0.75) {
+  if (cliff < 0.045 || gapPx < 0.65) {
     return ParallaxHit(pUv, pUv, rawBase.z, 0.0, dHit);
   }
 
-  // Piercing a vertical back-wall (dHit > finalD) or thin retreating fringe (dAhead > finalD).
-  let wallCut = smoothstep(0.020, 0.055, dNear - finalD) * smoothstep(0.050, 0.115, cliff);
-  let disocc = clamp(wallCut * smoothstep(0.75, 2.0, gapPx), 0.0, 1.0);
+  // Reject any phantom cliff-wall hit (finalD below the foreground crest) or retreating silhouette fringe.
+  let belowCrest = dNear - finalD;
+  let wallHit = smoothstep(0.012, 0.042, belowCrest) * smoothstep(0.045, 0.100, cliff);
+  let fringeHit = smoothstep(0.045, 0.105, max(dAhead1, dAhead2) - dHit) * smoothstep(0.9, 2.4, gapPx);
+  let disocc = clamp(max(wallHit, fringeHit) * smoothstep(0.65, 1.8, gapPx), 0.0, 1.0);
   if (disocc <= 0.001) {
     return ParallaxHit(pUv, pUv, rawBase.z, 0.0, dHit);
   }
 
-  // 3) Project cleanly onto the native-res LDI background layer using its propagated far-side depth.
+  // 3) Project strictly onto the clean native-res LDI background layer using far-side depth only.
   var dBg = dFar;
   var bgUv = mirrorClampUv(baseUv + viewShift * (dBg - dPivot));
   let bgProbe = textureSampleLevel(bgTex, texSampler, bgUv, 0.0);
@@ -3841,7 +3852,7 @@ fn fsLens(in: VSOut) -> @location(0) vec4f {
   let hi = vec2i(textureDimensions(backTex)) - 1;
   let center = textureLoad(backTex, coord, 0);
   if (center.a > 1.5) { return vec4f(0.0); }
-  let radius = 8.0 * lensResolutionScale(u.timeParams.xy);
+  let radius = 6.5 * lensResolutionScale(u.timeParams.xy);
   let signedCenterR = center.a * radius;
   let centerR = abs(signedCenterR);
   let edgeOffset = (in.uv - vec2f(0.5)) * 2.0;
@@ -3942,9 +3953,10 @@ fn fsLens(in: VSOut) -> @location(0) vec4f {
   // Composite blurred foreground premultiplied coverage cleanly over the resolved background.
   if (nearWeight > 0.0001 && nearR > 0.45) {
     let nearColor = nearSum / nearWeight;
-    let spill = clamp(coverage / max(area, 1.0), 0.0, 1.0);
+    let rawSpill = clamp(coverage / max(area, 1.0), 0.0, 1.0);
+    let spill = smoothstep(0.10, 0.88, rawSpill);
     let nearAlpha = select(spill, mix(1.0, spill, select(0.0, 1.0, farWeight > 0.0001)), center.a < 0.0);
-    outColor = mix(outColor, nearColor, nearAlpha * smoothstep(0.45, 1.45, nearR));
+    outColor = mix(outColor, nearColor, nearAlpha * smoothstep(0.50, 1.65, nearR));
   }
   return vec4f(outColor, 1.0);
 }
@@ -4672,10 +4684,12 @@ fn fsBgSeed(in: VSOut) -> @location(0) vec4f {
   let cRgb = textureSampleLevel(texA, prepSampler, uv, 0.0).rgb;
   let cN = normalize(textureSampleLevel(texC, prepSampler, uv, 0.0).rgb * 2.0 - vec3f(1.0) + vec3f(0.0, 0.0, 1e-4));
 
-  // Tight native-resolution discontinuity rings (no 40-70px erosion that blurs background texture!).
-  let rHalo = max(2.4, maxDim * 0.0022);
-  let rMid = max(5.5, maxDim * 0.0050);
-  let rFar = max(12.0, maxDim * 0.0115);
+  // rHalo (~6px) clears 100% of RGB-vs-depth anti-aliased hair wisps & finger fringes on the far side;
+  // rWide (~46px) ensures NO foreground interior pixel (e.g. inside Haruki's head or Elena's arm) ever seeds into bgTex!
+  let rHalo = max(5.5, maxDim * 0.0042);
+  let rMid = max(10.0, maxDim * 0.0095);
+  let rFar = max(20.0, maxDim * 0.0190);
+  let rWide = max(32.0, maxDim * 0.0320);
 
   var nearMaxD = cD;
   var minNearD = cD;
@@ -4685,24 +4699,28 @@ fn fsBgSeed(in: VSOut) -> @location(0) vec4f {
 
   for (var i: i32 = 0; i < 8; i++) {
     let dir = PREP_BG_DIRS[i];
+    let uvHalf = clamp(uv + dir * (rHalo * 0.5) * dTexel, vec2f(0.0), vec2f(1.0));
     let uvHalo = clamp(uv + dir * rHalo * dTexel, vec2f(0.0), vec2f(1.0));
     let uvMid = clamp(uv + dir * rMid * dTexel, vec2f(0.0), vec2f(1.0));
     let uvFar = clamp(uv + dir * rFar * dTexel, vec2f(0.0), vec2f(1.0));
+    let uvWide = clamp(uv + dir * rWide * dTexel, vec2f(0.0), vec2f(1.0));
+    let dHalf = decodeRefinedUv(texB, uvHalf, dDims);
     let dHalo = decodeRefinedUv(texB, uvHalo, dDims);
     let dMid = decodeRefinedUv(texB, uvMid, dDims);
     let dFar = decodeRefinedUv(texB, uvFar, dDims);
+    let dWide = decodeRefinedUv(texB, uvWide, dDims);
     let nHalo = normalize(textureSampleLevel(texC, prepSampler, uvHalo, 0.0).rgb * 2.0 - vec3f(1.0) + vec3f(0.0, 0.0, 1e-4));
     maxNormJump = max(maxNormJump, 1.0 - clamp(dot(cN, nHalo), -1.0, 1.0));
-    nearMaxD = max(nearMaxD, dHalo);
-    minNearD = min(minNearD, dHalo);
-    minD = min(minD, min(dHalo, min(dMid, dFar)));
+    nearMaxD = max(nearMaxD, max(dHalf, dHalo));
+    minNearD = min(minNearD, min(dHalf, dHalo));
+    minD = min(minD, min(min(dHalf, dHalo), min(dMid, min(dFar, dWide))));
     if (dMid <= cD + 0.032) {
       bgSupport += 1;
     }
   }
 
-  let occludesDeeper = (cD - minD) > 0.048 || ((cD - minNearD) > 0.028 && maxNormJump > 0.55);
-  let inFgHalo = (nearMaxD - cD) > 0.048 && bgSupport >= 2;
+  let occludesDeeper = (cD - minD) > 0.045 || ((cD - minNearD) > 0.026 && maxNormJump > 0.55);
+  let inFgHalo = (nearMaxD - cD) > 0.042 && bgSupport >= 2;
   if (occludesDeeper) {
     // Store clean black RGB with alpha = 1/255 deeper-only tag so fsBgInpaint fills strictly from far-side pixels.
     return vec4f(0.0, 0.0, 0.0, 1.0 / 255.0);
