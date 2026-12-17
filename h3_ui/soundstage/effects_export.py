@@ -6,9 +6,15 @@ from functools import lru_cache
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 from threading import Lock, Thread
+import time
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
@@ -48,6 +54,10 @@ STREAM_BATCH_FRAMES = 48
 
 _LAUNCH_CACHE: dict[bool, dict] = {}
 _WEBCODECS_UNAVAILABLE = False
+_INSTALL_LOCK = Lock()
+_AUTO_INSTALL_ATTEMPTED: dict[str, bool] = {"browser": False, "deps": False}
+_AUTO_INSTALL_SUCCEEDED: dict[str, bool] = {"browser": False, "deps": False}
+_INSTALL_TIMEOUT_S = 300.0
 
 
 @lru_cache(maxsize=1)
@@ -119,9 +129,341 @@ _WEBGPU_ARGS = [
     "--use-webgpu-adapter=swiftshader",
     "--enable-unsafe-swiftshader",
 ]
+_PLAYWRIGHT_EXE_GLOBS = (
+    # Prefer lightweight headless shell builds, then full Chromium builds.
+    (0, "chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell"),
+    (0, "chromium_headless_shell-*/chrome-linux/headless_shell"),
+    (0, "chromium_headless_shell-*/chrome-headless-shell-mac-*/chrome-headless-shell"),
+    (0, "chromium_headless_shell-*/chrome-headless-shell-win64/chrome-headless-shell.exe"),
+    (1, "chromium-*/chrome-linux64/chrome"),
+    (1, "chromium-*/chrome-linux/chrome"),
+    (1, "chromium-*/chrome-mac-*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+    (1, "chromium-*/chrome-win64/chrome.exe"),
+)
 
 
-def _launch(chromium, *, prefer_codecs: bool = False):
+def _is_executable_file(path: Path) -> bool:
+    try:
+        if not path.is_file():
+            return False
+    except OSError:
+        return False
+    return True if os.name == "nt" else os.access(path, os.X_OK)
+
+
+def _playwright_cache_roots() -> list[Path]:
+    candidates: list[Path] = []
+    env_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if env_path and env_path != "0":
+        candidates.append(Path(env_path))
+    if sys.platform.startswith("linux"):
+        candidates.append(Path("/opt/playwright"))
+        if xdg := os.environ.get("XDG_CACHE_HOME", "").strip():
+            candidates.append(Path(xdg) / "ms-playwright")
+        candidates.append(Path.home() / ".cache" / "ms-playwright")
+        candidates.append(Path("/root/.cache/ms-playwright"))
+    elif sys.platform == "darwin":
+        candidates.append(Path.home() / "Library" / "Caches" / "ms-playwright")
+    elif sys.platform == "win32":
+        if local := os.environ.get("LOCALAPPDATA", "").strip():
+            candidates.append(Path(local) / "ms-playwright")
+        candidates.append(Path.home() / "AppData" / "Local" / "ms-playwright")
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for root in candidates:
+        try:
+            key = str(root.resolve()) if root.exists() else str(root)
+        except OSError:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if root.is_dir():
+                roots.append(root)
+        except OSError:
+            continue
+    return roots
+
+
+def _playwright_cached_executables() -> list[str]:
+    found: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+    for root in _playwright_cache_roots():
+        for kind_rank, pattern in _PLAYWRIGHT_EXE_GLOBS:
+            for candidate in root.glob(pattern):
+                if not _is_executable_file(candidate):
+                    continue
+                try:
+                    resolved = str(candidate.resolve())
+                except OSError:
+                    resolved = str(candidate)
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                rev_match = re.search(r"-(\d+)(?:[/\\]|$)", str(candidate.relative_to(root)))
+                revision = int(rev_match.group(1)) if rev_match else 0
+                found.append((kind_rank, -revision, str(candidate)))
+    found.sort()
+    return [path for _, _, path in found]
+
+
+def _system_browser_executables() -> list[str]:
+    candidates: list[Path] = []
+    if sys.platform.startswith("linux"):
+        for name in (
+            "google-chrome-stable",
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge-stable",
+            "microsoft-edge",
+        ):
+            if hit := shutil.which(name):
+                candidates.append(Path(hit))
+        candidates.extend((
+            Path("/usr/bin/google-chrome-stable"),
+            Path("/usr/bin/google-chrome"),
+            Path("/usr/bin/chromium"),
+            Path("/usr/bin/chromium-browser"),
+            Path("/snap/bin/chromium"),
+        ))
+    elif sys.platform == "darwin":
+        candidates.extend((
+            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        ))
+    elif sys.platform == "win32":
+        for name in ("chrome", "chromium", "msedge"):
+            if hit := shutil.which(name):
+                candidates.append(Path(hit))
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not _is_executable_file(candidate):
+            continue
+        try:
+            key = str(candidate.resolve())
+        except OSError:
+            key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(str(candidate))
+    return result
+
+
+def _dedupe_attempts(attempts: list[dict]) -> list[dict]:
+    deduped: list[dict] = []
+    seen: set[tuple] = set()
+    for opt in attempts:
+        key = (
+            opt.get("channel"),
+            opt.get("executable_path"),
+            tuple(opt.get("args") or ()),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(opt)
+    return deduped
+
+
+def _build_launch_attempts(*, prefer_codecs: bool) -> list[dict]:
+    attempts: list[dict] = []
+    env_exe = os.environ.get("H3_BROWSER_EXECUTABLE", "").strip()
+    if env_exe and _is_executable_file(Path(env_exe)):
+        attempts.extend((
+            {"executable_path": env_exe, "args": _WEBGPU_HW_ARGS},
+            {"executable_path": env_exe, "args": _WEBGPU_ARGS},
+            {"executable_path": env_exe},
+        ))
+
+    cached_exes = _playwright_cached_executables()
+    system_exes = _system_browser_executables()
+
+    if prefer_codecs:
+        # System Chrome/Edge ships with proprietary H.264 WebCodecs + native GPU WebGPU.
+        attempts.extend((
+            {"channel": "chrome", "args": _WEBGPU_HW_ARGS},
+            {"channel": "msedge", "args": _WEBGPU_HW_ARGS},
+        ))
+        for exe in system_exes:
+            attempts.append({"executable_path": exe, "args": _WEBGPU_HW_ARGS})
+        attempts.extend((
+            {"args": _WEBGPU_HW_ARGS},
+            {"args": _WEBGPU_ARGS},
+            {},
+        ))
+        for exe in cached_exes:
+            attempts.extend((
+                {"executable_path": exe, "args": _WEBGPU_HW_ARGS},
+                {"executable_path": exe, "args": _WEBGPU_ARGS},
+                {"executable_path": exe},
+            ))
+        attempts.extend((
+            {"channel": "chrome", "args": _WEBGPU_ARGS},
+            {"channel": "chrome"},
+            {"channel": "msedge", "args": _WEBGPU_ARGS},
+            {"channel": "msedge"},
+        ))
+        for exe in system_exes:
+            attempts.extend((
+                {"executable_path": exe, "args": _WEBGPU_ARGS},
+                {"executable_path": exe},
+            ))
+    else:
+        attempts.extend((
+            {"args": _WEBGPU_HW_ARGS},
+            {"args": _WEBGPU_ARGS},
+            {},
+        ))
+        for exe in cached_exes:
+            attempts.extend((
+                {"executable_path": exe, "args": _WEBGPU_HW_ARGS},
+                {"executable_path": exe, "args": _WEBGPU_ARGS},
+                {"executable_path": exe},
+            ))
+        attempts.extend((
+            {"channel": "chrome", "args": _WEBGPU_HW_ARGS},
+            {"channel": "chrome", "args": _WEBGPU_ARGS},
+            {"channel": "chrome"},
+            {"channel": "msedge", "args": _WEBGPU_HW_ARGS},
+            {"channel": "msedge", "args": _WEBGPU_ARGS},
+            {"channel": "msedge"},
+        ))
+        for exe in system_exes:
+            attempts.extend((
+                {"executable_path": exe, "args": _WEBGPU_HW_ARGS},
+                {"executable_path": exe, "args": _WEBGPU_ARGS},
+                {"executable_path": exe},
+            ))
+    return _dedupe_attempts(attempts)
+
+
+def _is_missing_browser_error(exc: Exception | None) -> bool:
+    if exc is None:
+        return False
+    msg = str(exc).lower()
+    return "executable doesn't exist" in msg or "download new browsers" in msg
+
+
+def _is_missing_deps_error(exc: Exception | None) -> bool:
+    if exc is None:
+        return False
+    msg = str(exc).lower()
+    return "missing dependencies" in msg or "error while loading shared libraries" in msg
+
+
+def _is_linux_root_with_apt() -> bool:
+    return (
+        sys.platform.startswith("linux")
+        and hasattr(os, "geteuid")
+        and os.geteuid() == 0
+        and bool(shutil.which("apt-get"))
+    )
+
+
+def _run_install_command(cmd: list[str], *, is_cancelled=None, timeout: float = _INSTALL_TIMEOUT_S) -> tuple[bool, str]:
+    with tempfile.TemporaryFile(mode="w+b") as log_fh:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+            )
+        except OSError as exc:
+            return False, str(exc)
+
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None:
+            if is_cancelled is not None and is_cancelled():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                raise JobCancelled("Video export interrupted.")
+            if time.monotonic() >= deadline:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                return False, f"Timed out after {int(timeout)}s running {' '.join(cmd)}"
+            time.sleep(0.25)
+
+        if proc.returncode == 0:
+            return True, ""
+
+        log_fh.seek(0)
+        tail_lines = [
+            line.strip()
+            for line in log_fh.read().decode("utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        detail = tail_lines[-1] if tail_lines else f"exit code {proc.returncode}"
+        return False, detail
+
+
+def _auto_install_enabled() -> bool:
+    return os.environ.get("H3_AUTO_INSTALL_PLAYWRIGHT", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _install_playwright_chromium(*, deps_only: bool = False, is_cancelled=None) -> tuple[bool, str]:
+    if not _auto_install_enabled():
+        return False, ""
+
+    is_linux_root = _is_linux_root_with_apt()
+    if deps_only:
+        if not is_linux_root:
+            return False, ""
+        commands = [[sys.executable, "-m", "playwright", "install-deps", "chromium"]]
+    elif is_linux_root:
+        commands = [
+            [sys.executable, "-m", "playwright", "install", "--with-deps", "--only-shell", "chromium"],
+            [sys.executable, "-m", "playwright", "install", "--only-shell", "chromium"],
+        ]
+    else:
+        commands = [[sys.executable, "-m", "playwright", "install", "--only-shell", "chromium"]]
+
+    last_detail = ""
+    for cmd in commands:
+        print(f"[soundstage] Installing headless Chromium for visual effects export: {' '.join(cmd)}", flush=True)
+        ok, detail = _run_install_command(cmd, is_cancelled=is_cancelled)
+        if ok:
+            print("[soundstage] Headless Chromium ready for visual effects export", flush=True)
+            return True, ""
+        last_detail = detail
+        print(f"[soundstage] Chromium install attempt failed ({detail})", flush=True)
+    return False, last_detail
+
+
+def _try_launch_attempts(chromium, attempts: list[dict]):
+    from playwright.sync_api import Error
+
+    primary_error = None
+    saw_missing_browser = False
+    saw_missing_deps = False
+    for options in attempts:
+        try:
+            return chromium.launch(**options), options, None, False, False
+        except Error as exc:
+            if _is_missing_browser_error(exc):
+                saw_missing_browser = True
+            if _is_missing_deps_error(exc):
+                saw_missing_deps = True
+            if not options or primary_error is None:
+                primary_error = exc
+    return None, None, primary_error, saw_missing_browser, saw_missing_deps
+
+
+def _launch(chromium, *, prefer_codecs: bool = False, is_cancelled=None):
     from playwright.sync_api import Error
 
     cached = _LAUNCH_CACHE.get(prefer_codecs)
@@ -131,44 +473,55 @@ def _launch(chromium, *, prefer_codecs: bool = False):
         except Error:
             _LAUNCH_CACHE.pop(prefer_codecs, None)
 
-    primary_error = None
-    if prefer_codecs:
-        # System Chrome/Edge ships with proprietary H.264 WebCodecs + native GPU WebGPU.
-        attempts = (
-            {"channel": "chrome", "args": _WEBGPU_HW_ARGS},
-            {"channel": "msedge", "args": _WEBGPU_HW_ARGS},
-            {"args": _WEBGPU_HW_ARGS},
-            {"args": _WEBGPU_ARGS},
-            {},
-            {"channel": "chrome", "args": _WEBGPU_ARGS},
-            {"channel": "chrome"},
-            {"channel": "msedge", "args": _WEBGPU_ARGS},
-            {"channel": "msedge"},
-        )
-    else:
-        attempts = (
-            {"args": _WEBGPU_HW_ARGS},
-            {"args": _WEBGPU_ARGS},
-            {},
-            {"channel": "chrome", "args": _WEBGPU_HW_ARGS},
-            {"channel": "chrome", "args": _WEBGPU_ARGS},
-            {"channel": "chrome"},
-            {"channel": "msedge", "args": _WEBGPU_HW_ARGS},
-            {"channel": "msedge", "args": _WEBGPU_ARGS},
-            {"channel": "msedge"},
-        )
-    for options in attempts:
-        try:
-            browser = chromium.launch(**options)
-            _LAUNCH_CACHE[prefer_codecs] = options
-            return browser
-        except Error as exc:
-            if not options or primary_error is None:
-                primary_error = exc
-            continue
-    raise H3Error("Install Chromium on the server for visual effects export with "
-                  "`python -m playwright install chromium`. "
-                  f"{str(primary_error).splitlines()[0]}") from primary_error
+    browser, chosen, primary_error, saw_missing_browser, saw_missing_deps = _try_launch_attempts(
+        chromium, _build_launch_attempts(prefer_codecs=prefer_codecs)
+    )
+    if browser is not None:
+        _LAUNCH_CACHE[prefer_codecs] = chosen
+        return browser
+
+    if (saw_missing_browser or saw_missing_deps) and _auto_install_enabled():
+        kind = "browser" if saw_missing_browser else "deps"
+        with _INSTALL_LOCK:
+            if not _AUTO_INSTALL_ATTEMPTED[kind]:
+                installed, _ = _install_playwright_chromium(deps_only=(kind == "deps"), is_cancelled=is_cancelled)
+                _AUTO_INSTALL_ATTEMPTED[kind] = True
+                _AUTO_INSTALL_SUCCEEDED[kind] = installed
+            if _AUTO_INSTALL_SUCCEEDED[kind]:
+                post_attempts = _dedupe_attempts([
+                    {"args": _WEBGPU_HW_ARGS},
+                    {"args": _WEBGPU_ARGS},
+                    {},
+                    *(
+                        opt
+                        for exe in _playwright_cached_executables()
+                        for opt in (
+                            {"executable_path": exe, "args": _WEBGPU_HW_ARGS},
+                            {"executable_path": exe, "args": _WEBGPU_ARGS},
+                            {"executable_path": exe},
+                        )
+                    ),
+                ])
+                browser, chosen, post_error, _, post_missing_deps = _try_launch_attempts(chromium, post_attempts)
+                if browser is not None:
+                    _LAUNCH_CACHE[prefer_codecs] = chosen
+                    return browser
+                if post_error is not None:
+                    primary_error = post_error
+                    saw_missing_deps = saw_missing_deps or post_missing_deps
+
+    detail = str(primary_error).splitlines()[0] if primary_error is not None else "No compatible browser found."
+    if saw_missing_deps and sys.platform.startswith("linux"):
+        raise H3Error(
+            "Install Chromium and its system libraries on the server for visual effects export with "
+            "`python -m playwright install --with-deps --only-shell chromium`. "
+            f"{detail}"
+        ) from primary_error
+    raise H3Error(
+        "Install Chromium on the server for visual effects export with "
+        "`python -m playwright install chromium`. "
+        f"{detail}"
+    ) from primary_error
 
 
 def _static_shot_index(timeline: list[dict], time_s: float) -> int:
@@ -562,7 +915,7 @@ def render_stage_video(folder, shots, sounds, images, size, total_frames, progre
     try:
         with _ExportHTTPServer(assets, mp4_path=mp4_path, on_progress=on_progress, is_cancelled=is_cancelled_flag) as srv:
             with sync_playwright() as playwright:
-                browser = _launch(playwright.chromium, prefer_codecs=True)
+                browser = _launch(playwright.chromium, prefer_codecs=True, is_cancelled=is_cancelled_flag)
                 try:
                     page = browser.new_page(viewport={"width": width, "height": height}, reduced_motion="no-preference")
                     external_re = re.compile(rf"^(?!{re.escape(srv.origin)}/)")
@@ -664,7 +1017,7 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
     try:
         with _ExportHTTPServer(assets, on_frame=on_uploaded_frame, is_cancelled=is_cancelled_flag) as srv:
             with sync_playwright() as playwright:
-                browser = _launch(playwright.chromium)
+                browser = _launch(playwright.chromium, is_cancelled=is_cancelled_flag)
                 try:
                     page = browser.new_page(viewport={"width": width, "height": height}, reduced_motion="no-preference")
                     external_re = re.compile(rf"^(?!{re.escape(srv.origin)}/)")

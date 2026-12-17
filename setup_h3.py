@@ -8,6 +8,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import http.client
 from importlib import metadata
+import importlib.util
+import json
 import os
 import shutil
 import stat
@@ -874,6 +876,7 @@ def install_environment(comfy: Path) -> None:
         )
     if not numpy_stack_matches():
         install_pinned_numpy_stack()
+    ensure_playwright_chromium()
 
 
 def install_custom_node_requirements(
@@ -1434,6 +1437,125 @@ def ensure_cjk_font(font_dir: Path | None = None) -> None:
             f"[h3-setup] Could not install CJK fonts ({exc}); Chinese video subtitles may show boxes",
             flush=True,
         )
+
+
+_PLAYWRIGHT_HEADLESS_SHELL_GLOBS = (
+    "chromium_headless_shell-{rev}/chrome-headless-shell-linux64/chrome-headless-shell",
+    "chromium_headless_shell-{rev}/chrome-linux/headless_shell",
+    "chromium_headless_shell-{rev}/chrome-headless-shell-mac-*/chrome-headless-shell",
+    "chromium_headless_shell-{rev}/chrome-headless-shell-win64/chrome-headless-shell.exe",
+)
+
+
+def _playwright_headless_shell_revision() -> str | None:
+    spec = importlib.util.find_spec("playwright")
+    if spec is None or not spec.origin:
+        return None
+    browsers_json = Path(spec.origin).resolve().parent / "driver" / "package" / "browsers.json"
+    try:
+        data = json.loads(browsers_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for entry in data.get("browsers") or ():
+        if isinstance(entry, dict) and entry.get("name") == "chromium-headless-shell" and entry.get("revision"):
+            return str(entry["revision"])
+    return None
+
+
+def _has_playwright_chromium(browsers_dir: Path | None = None) -> bool:
+    env_exe = os.environ.get("H3_BROWSER_EXECUTABLE", "").strip()
+    if env_exe and Path(env_exe).is_file():
+        return True
+    roots: list[Path] = []
+    if browsers_dir is not None:
+        roots.append(browsers_dir)
+    else:
+        env_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+        if env_path and env_path != "0":
+            roots.append(Path(env_path))
+        if sys.platform.startswith("linux"):
+            roots.append(Path("/opt/playwright"))
+            if xdg := os.environ.get("XDG_CACHE_HOME", "").strip():
+                roots.append(Path(xdg) / "ms-playwright")
+            roots.append(Path.home() / ".cache" / "ms-playwright")
+            roots.append(Path("/root/.cache/ms-playwright"))
+        elif sys.platform == "darwin":
+            roots.append(Path.home() / "Library" / "Caches" / "ms-playwright")
+        elif sys.platform == "win32":
+            if local := os.environ.get("LOCALAPPDATA", "").strip():
+                roots.append(Path(local) / "ms-playwright")
+            roots.append(Path.home() / "AppData" / "Local" / "ms-playwright")
+
+    rev = _playwright_headless_shell_revision() or "*"
+    for root in roots:
+        try:
+            if not root.is_dir():
+                continue
+        except OSError:
+            continue
+        for pattern in _PLAYWRIGHT_HEADLESS_SHELL_GLOBS:
+            for candidate in root.glob(pattern.format(rev=rev)):
+                try:
+                    if candidate.is_file():
+                        return True
+                except OSError:
+                    continue
+    return False
+
+
+def ensure_playwright_chromium(browsers_dir: Path | None = None) -> None:
+    """Install Playwright's headless Chromium shell when Playwright is installed without a browser."""
+    if os.environ.get("H3_INSTALL_PLAYWRIGHT_CHROMIUM", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    if importlib.util.find_spec("playwright") is None:
+        return
+    if _has_playwright_chromium(browsers_dir):
+        return
+
+    is_linux_root = (
+        sys.platform.startswith("linux")
+        and hasattr(os, "geteuid")
+        and os.geteuid() == 0
+        and bool(shutil.which("apt-get"))
+    )
+    if is_linux_root:
+        commands = (
+            [sys.executable, "-m", "playwright", "install", "--with-deps", "--only-shell", "chromium"],
+            [sys.executable, "-m", "playwright", "install", "--only-shell", "chromium"],
+        )
+    else:
+        commands = (
+            [sys.executable, "-m", "playwright", "install", "--only-shell", "chromium"],
+        )
+
+    env = os.environ.copy()
+    if browsers_dir is not None:
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir)
+
+    print("[h3-setup] Installing headless Chromium for Soundstage visual effects export", flush=True)
+    started = time.monotonic()
+    last_error: Exception | None = None
+    for cmd in commands:
+        try:
+            subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                timeout=300,
+                check=True,
+            )
+            print(
+                f"[h3-setup] Headless Chromium ready ({time.monotonic() - started:.1f}s)",
+                flush=True,
+            )
+            return
+        except (OSError, subprocess.SubprocessError) as exc:
+            last_error = exc
+    print(
+        f"[h3-setup] Could not install Playwright Chromium ({last_error}); "
+        "Soundstage Save to Media will retry on demand",
+        flush=True,
+    )
 
 
 def main() -> None:

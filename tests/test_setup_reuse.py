@@ -329,5 +329,70 @@ class CjkFontInstallTests(unittest.TestCase):
             install.assert_not_called()
 
 
+class PlaywrightChromiumInstallTests(unittest.TestCase):
+    def test_existing_headless_shell_skips_install(self):
+        with TemporaryDirectory() as directory:
+            browsers_dir = Path(directory)
+            exe = browsers_dir / "chromium_headless_shell-1234" / "chrome-headless-shell-linux64" / "chrome-headless-shell"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"bin")
+            with (
+                patch.dict(os.environ, {"H3_BROWSER_EXECUTABLE": "", "H3_INSTALL_PLAYWRIGHT_CHROMIUM": "1"}, clear=False),
+                patch.object(setup.importlib.util, "find_spec", return_value=object()),
+                patch.object(setup, "_playwright_headless_shell_revision", return_value="1234"),
+                patch.object(setup.subprocess, "run") as run,
+            ):
+                setup.ensure_playwright_chromium(browsers_dir)
+            run.assert_not_called()
+
+    def test_missing_chromium_installs_only_shell_and_falls_back_when_with_deps_fails(self):
+        with TemporaryDirectory() as directory:
+            browsers_dir = Path(directory)
+            commands = []
+
+            def fake_run(cmd, **kwargs):
+                commands.append(cmd)
+                if "--with-deps" in cmd:
+                    raise subprocess.CalledProcessError(1, cmd)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            output = io.StringIO()
+            with (
+                patch.dict(os.environ, {"H3_BROWSER_EXECUTABLE": "", "H3_INSTALL_PLAYWRIGHT_CHROMIUM": "1"}, clear=False),
+                patch.object(setup.sys, "platform", "linux"),
+                patch.object(setup.os, "geteuid", return_value=0, create=True),
+                patch.object(setup.shutil, "which", side_effect=lambda name: "/usr/bin/apt-get" if name == "apt-get" else None),
+                patch.object(setup.importlib.util, "find_spec", return_value=object()),
+                patch.object(setup, "_playwright_headless_shell_revision", return_value="1234"),
+                patch.object(setup.subprocess, "run", side_effect=fake_run),
+                contextlib.redirect_stdout(output),
+            ):
+                setup.ensure_playwright_chromium(browsers_dir)
+            self.assertEqual(
+                commands,
+                [
+                    [sys.executable, "-m", "playwright", "install", "--with-deps", "--only-shell", "chromium"],
+                    [sys.executable, "-m", "playwright", "install", "--only-shell", "chromium"],
+                ],
+            )
+            self.assertIn("Headless Chromium ready", output.getvalue())
+
+    def test_failed_playwright_install_warns_without_breaking_setup(self):
+        with TemporaryDirectory() as directory:
+            browsers_dir = Path(directory)
+            output = io.StringIO()
+            with (
+                patch.dict(os.environ, {"H3_BROWSER_EXECUTABLE": "", "H3_INSTALL_PLAYWRIGHT_CHROMIUM": "1"}, clear=False),
+                patch.object(setup.sys, "platform", "linux"),
+                patch.object(setup.os, "geteuid", return_value=1000, create=True),
+                patch.object(setup.importlib.util, "find_spec", return_value=object()),
+                patch.object(setup, "_playwright_headless_shell_revision", return_value="1234"),
+                patch.object(setup.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "playwright")),
+                contextlib.redirect_stdout(output),
+            ):
+                setup.ensure_playwright_chromium(browsers_dir)
+            self.assertIn("Could not install Playwright Chromium", output.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

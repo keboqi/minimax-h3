@@ -836,3 +836,139 @@ class IllustratedMixTests(unittest.TestCase):
             self.assertTrue(fallback_called)
             fb_info = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(muxed_fb)]))["streams"]
             self.assertEqual(int(fb_info[0]["nb_frames"]), FPS)
+
+    def test_effects_export_launch_discovers_cached_and_system_browsers(self):
+        from playwright.sync_api import Error as PlaywrightError
+        from h3_ui.soundstage import effects_export
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shell_old = root / "chromium_headless_shell-1208" / "chrome-headless-shell-linux64" / "chrome-headless-shell"
+            shell_new = root / "chromium_headless_shell-1234" / "chrome-headless-shell-linux64" / "chrome-headless-shell"
+            full_chrome = root / "chromium-1240" / "chrome-linux64" / "chrome"
+            for exe in (shell_old, shell_new, full_chrome):
+                exe.parent.mkdir(parents=True, exist_ok=True)
+                exe.write_bytes(b"bin")
+                exe.chmod(0o755)
+
+            with (
+                patch.object(effects_export, "_playwright_cache_roots", return_value=[root]),
+                patch.object(effects_export, "_is_executable_file", return_value=True),
+            ):
+                found = effects_export._playwright_cached_executables()
+            self.assertEqual(found, [str(shell_new), str(shell_old), str(full_chrome)])
+
+            env_browser = root / "custom-chromium"
+            env_browser.write_bytes(b"bin")
+            env_browser.chmod(0o755)
+            launched_opts = []
+
+            class _FakeChromium:
+                def launch(self, **kwargs):
+                    launched_opts.append(kwargs)
+                    if kwargs.get("executable_path") == str(shell_new):
+                        return "cached-browser"
+                    raise PlaywrightError(
+                        "BrowserType.launch: Executable doesn't exist at "
+                        "/root/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
+                    )
+
+            with (
+                patch.dict(effects_export.os.environ, {"H3_BROWSER_EXECUTABLE": "", "H3_AUTO_INSTALL_PLAYWRIGHT": "0"}, clear=False),
+                patch.dict(effects_export._LAUNCH_CACHE, {}, clear=True),
+                patch.object(effects_export, "_playwright_cached_executables", return_value=[str(shell_new)]),
+                patch.object(effects_export, "_system_browser_executables", return_value=[]),
+                patch.object(effects_export, "_install_playwright_chromium") as install_mock,
+            ):
+                browser = effects_export._launch(_FakeChromium())
+            self.assertEqual(browser, "cached-browser")
+            install_mock.assert_not_called()
+            self.assertEqual(launched_opts[-1]["executable_path"], str(shell_new))
+
+            with (
+                patch.dict(effects_export.os.environ, {"H3_BROWSER_EXECUTABLE": str(env_browser)}, clear=False),
+                patch.object(effects_export, "_is_executable_file", return_value=True),
+                patch.object(effects_export, "_playwright_cached_executables", return_value=[]),
+                patch.object(effects_export, "_system_browser_executables", return_value=[]),
+            ):
+                attempts = effects_export._build_launch_attempts(prefer_codecs=True)
+            self.assertEqual(attempts[0]["executable_path"], str(env_browser))
+
+    def test_effects_export_launch_auto_installs_missing_chromium_and_reports_missing_deps(self):
+        from playwright.sync_api import Error as PlaywrightError
+        from h3_ui.soundstage import effects_export
+
+        missing_msg = (
+            "BrowserType.launch: Executable doesn't exist at "
+            "/root/.cache/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-linux64/chrome-headless-shell"
+        )
+        installed_state = {"ready": False}
+
+        class _FakeChromium:
+            def launch(self, **kwargs):
+                if installed_state["ready"] and not kwargs.get("channel"):
+                    return "installed-browser"
+                raise PlaywrightError(missing_msg)
+
+        def fake_install(*, deps_only=False, is_cancelled=None):
+            self.assertFalse(deps_only)
+            installed_state["ready"] = True
+            return True, ""
+
+        with (
+            patch.dict(effects_export.os.environ, {"H3_AUTO_INSTALL_PLAYWRIGHT": "1", "H3_BROWSER_EXECUTABLE": ""}, clear=False),
+            patch.dict(effects_export._LAUNCH_CACHE, {}, clear=True),
+            patch.dict(effects_export._AUTO_INSTALL_ATTEMPTED, {"browser": False, "deps": False}, clear=True),
+            patch.dict(effects_export._AUTO_INSTALL_SUCCEEDED, {"browser": False, "deps": False}, clear=True),
+            patch.object(effects_export, "_playwright_cached_executables", return_value=[]),
+            patch.object(effects_export, "_system_browser_executables", return_value=[]),
+            patch.object(effects_export, "_install_playwright_chromium", side_effect=fake_install) as install_mock,
+        ):
+            browser = effects_export._launch(_FakeChromium())
+        self.assertEqual(browser, "installed-browser")
+        install_mock.assert_called_once()
+
+        # Disabled auto-install surfaces the clear install instruction without invoking Playwright installer.
+        installed_state["ready"] = False
+        with (
+            patch.dict(effects_export.os.environ, {"H3_AUTO_INSTALL_PLAYWRIGHT": "0", "H3_BROWSER_EXECUTABLE": ""}, clear=False),
+            patch.dict(effects_export._LAUNCH_CACHE, {}, clear=True),
+            patch.dict(effects_export._AUTO_INSTALL_ATTEMPTED, {"browser": False, "deps": False}, clear=True),
+            patch.dict(effects_export._AUTO_INSTALL_SUCCEEDED, {"browser": False, "deps": False}, clear=True),
+            patch.object(effects_export, "_playwright_cached_executables", return_value=[]),
+            patch.object(effects_export, "_system_browser_executables", return_value=[]),
+            patch.object(effects_export, "_install_playwright_chromium") as install_disabled,
+            self.assertRaisesRegex(H3Error, r"python -m playwright install chromium"),
+        ):
+            effects_export._launch(_FakeChromium())
+        install_disabled.assert_not_called()
+
+        # Missing Linux shared libraries report the --with-deps command.
+        class _MissingDepsChromium:
+            def launch(self, **kwargs):
+                raise PlaywrightError("BrowserType.launch: Host system is missing dependencies to run browsers.")
+
+        with (
+            patch.dict(effects_export.os.environ, {"H3_AUTO_INSTALL_PLAYWRIGHT": "0", "H3_BROWSER_EXECUTABLE": ""}, clear=False),
+            patch.dict(effects_export._LAUNCH_CACHE, {}, clear=True),
+            patch.object(effects_export.sys, "platform", "linux"),
+            patch.object(effects_export, "_playwright_cached_executables", return_value=[]),
+            patch.object(effects_export, "_system_browser_executables", return_value=[]),
+            self.assertRaisesRegex(H3Error, r"--with-deps --only-shell chromium"),
+        ):
+            effects_export._launch(_MissingDepsChromium())
+
+    def test_effects_export_install_command_respects_cancellation(self):
+        from h3_app.jobs import JobCancelled
+        from h3_ui.soundstage import effects_export
+
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.wait.return_value = 0
+
+        with (
+            patch.object(effects_export.subprocess, "Popen", return_value=proc),
+            self.assertRaises(JobCancelled),
+        ):
+            effects_export._run_install_command(["playwright", "install"], is_cancelled=lambda: True)
+        proc.terminate.assert_called_once()
