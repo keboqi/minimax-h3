@@ -541,8 +541,7 @@ fn sampleNormalAo(normalAoTex: texture_2d<f32>, uv: vec2f) -> vec4f {
   return vec4f(n, clamp(s.a, 0.72, 1.0));
 }
 
-// 9-step IGN-jittered 3D world-space ray-marched cast shadow with normal-offset origin, surface-crossing detection,
-// hoisted projection math, early back-face/full-occlusion exit, SAM 3.1 solid-segment depth snapping, and soft penumbra.
+// 16-step IGN-jittered 3D world-space contact-hardening cast shadow using pure MoGe-3 metric depth & normals.
 fn sampleSoftShadow(
   depthTex: texture_2d<f32>,
   pos: vec3f,
@@ -558,7 +557,6 @@ fn sampleSoftShadow(
   if (rayLen3D < 0.08) {
     return 1.0;
   }
-  // Early exit for surfaces turned cleanly away from the light (already shaded by attached self-shadowing).
   if (dot(normal, toLight / rayLen3D) < -0.18) {
     return 0.0;
   }
@@ -568,8 +566,8 @@ fn sampleSoftShadow(
   let invSpan = max(1e-4, dp.invMax - dp.invMin);
   let fPx = max(16.0, dp.fPxNorm * max(texSize.x, texSize.y));
   let projScale = vec2f(fPx) / max(vec2f(1.0), texSize);
-  // Start slightly off the surface along the local normal to prevent flat-wall / sloped-floor self-shadow acne.
-  let startP = pos + normal * max(0.024, pos.z * 0.022);
+  // Normal-offset origin prevents self-shadow acne on walls, faces, and sloped floors.
+  let startP = pos + normal * max(0.020, pos.z * 0.018);
   let marchVec = select(toLight, (pos + toLight) - startP, isPointLight);
   let farDepthBase = select(
     smoothstep(max(7.5, dp.zP50 * 1.10), max(15.0, dp.zP90 * 0.90), pos.z),
@@ -582,10 +580,10 @@ fn sampleSoftShadow(
   var prevBehind = 0.0;
   var prevTapZ = -1.0;
 
-  for (var s: i32 = 1; s <= 9; s++) {
-    // Non-linear step distribution: denser near receiver for crisp contact shadows, wider near light for soft penumbra.
-    let uRaw = (f32(s) - 0.35 + ign * 0.65) * (1.0 / 9.4);
-    let frac = uRaw * (0.40 + 0.60 * uRaw);
+  for (var s: i32 = 1; s <= 16; s++) {
+    // Quadratic step distribution: ultra-dense near receiver for razor-sharp contact shadows, wider near light for soft penumbra.
+    let uRaw = (f32(s) - 0.35 + ign * 0.65) * (1.0 / 16.4);
+    let frac = uRaw * (0.32 + 0.68 * uRaw);
     let sampleP = startP + marchVec * frac;
     let zRay = sampleP.z;
     if (zRay < 0.05) {
@@ -595,54 +593,41 @@ fn sampleSoftShadow(
     }
     let sUv = sampleP.xy * (projScale / zRay) + vec2f(0.5);
     if (sUv.x < 0.0 || sUv.x > 1.0 || sUv.y < 0.0 || sUv.y > 1.0) {
-      // A straight 3D ray projects to a straight 2D segment; once it exits the frame it cannot re-enter.
       break;
     }
 
     let tapCoord = min(vec2i(sUv * fDims), maxCoord);
     let invZTap = dp.invMin + dot(textureLoad(depthTex, tapCoord, 0).rg, RG8_DECODE) * invSpan;
-    var zTap = clamp(1.0 / max(invZTap, 1e-4), 0.1, 150.0);
-    var segBoost = 0.0;
-    if (hasSceneSeg) {
-      let seg = textureSampleLevel(maskTex, texSampler, sUv, 0.0);
-      let solid = clamp(seg.b, 0.0, 1.0);
-      if (solid > 0.12) {
-        let zSeg = decodeSceneSegDepth(seg, dp);
-        let segW = smoothstep(0.12, 0.62, solid);
-        zTap = mix(zTap, min(zTap, zSeg), segW);
-        segBoost = segW;
-      }
-    }
+    let zTap = clamp(1.0 / max(invZTap, 1e-4), 0.1, 150.0);
 
     let behind = zRay - zTap;
-    let bias = max(0.045, zTap * mix(0.042, 0.024, segBoost));
-    let penumbra = max(0.15, zTap * (0.07 + 0.32 * frac));
-    let maxThick = max(4.2, pos.z * 1.40 + segBoost * 18.0);
+    let bias = max(0.032, zTap * 0.028);
+    // Contact-hardening penumbra: crisp near occluder, softly expanding with distance.
+    let penumbra = max(0.09, zTap * (0.042 + 0.34 * frac));
+    let maxThick = max(4.2, pos.z * 1.45);
     let thickFade = 1.0 - smoothstep(maxThick * 0.72, maxThick * 1.15, behind);
     let emitterFade = select(1.0, 1.0 - smoothstep(0.86, 0.99, frac), isPointLight);
 
-    // Surface-crossing detection: crossing from in front of a continuous surface to behind it catches thin/far occluders cleanly.
     let continuousSurf = prevTapZ > 0.0 && abs(zTap - prevTapZ) < max(0.45, zTap * 0.32);
     let crossed = continuousSurf && prevBehind <= bias && behind > bias;
     var blocked = smoothstep(bias, bias + penumbra, behind) * thickFade * emitterFade;
     if (crossed) {
-      let crossBoost = mix(0.42, 0.94, segBoost) * smoothstep(bias, bias + penumbra * 0.65, behind);
-      blocked = max(blocked, emitterFade * crossBoost);
+      blocked = max(blocked, emitterFade * 0.72 * smoothstep(bias, bias + penumbra * 0.60, behind));
     }
-    blocked *= 1.0 - farDepthBase * (1.0 - segBoost);
-    let contactW = mix(1.0, 0.68, frac);
+    blocked *= 1.0 - farDepthBase;
+    let contactW = mix(1.0, 0.62, frac);
     maxOcc = max(maxOcc, blocked * contactW);
     accOcc += blocked * contactW;
     weightSum += contactW;
     prevBehind = behind;
     prevTapZ = zTap;
-    if (maxOcc > 0.90 && s >= 4) {
+    if (maxOcc > 0.92 && s >= 5) {
       break;
     }
   }
 
   let meanOcc = accOcc / max(0.001, weightSum);
-  let combinedOcc = clamp(maxOcc * 0.78 + meanOcc * 0.42, 0.0, 0.93);
+  let combinedOcc = clamp(maxOcc * 0.80 + meanOcc * 0.40, 0.0, 0.94);
   return 1.0 - combinedOcc;
 }
 
@@ -717,7 +702,8 @@ fn depthPivot(dp: DepthParams) -> f32 {
   return clamp((invPivot - dp.invMin) / max(1e-4, dp.invMax - dp.invMin), 0.12, 0.88);
 }
 
-// Adaptive heightfield ray march with edge refinement and background projection.
+// Layered Depth (LDI) 2.5D parallax: crisp front-to-back surface intersection with tight depth-cliff
+// disocclusion projecting cleanly onto the native-resolution GPU background layer (zero rubber-sheet cliffs).
 fn parallaxContainUv(
   camUv: vec2f,
   res: vec2f,
@@ -748,20 +734,17 @@ fn parallaxContainUv(
   let dDims = vec2i(textureDimensions(depthTex));
   let dPivot = depthPivot(dp);
 
-  // Adaptive linear step count (8..24 steps) + analytic advancing-cliff wedge check + 4-step smooth heightfield polish.
-  let nSteps = clamp(i32(ceil(shiftPx * 0.95)), 8, 24);
+  // 1) Front-to-back adaptive intersection (8..16 steps) + 3-step binary refinement + secant polish.
+  let nSteps = clamp(i32(ceil(shiftPx * 0.75)), 8, 16);
   let invSteps = 1.0 / f32(nSteps);
   var prevD = 1.0;
-  var prevUv = mirrorClampUv(baseUv + viewShift * (1.0 - dPivot));
-  var prevSurfD = decodeNormInvDepthFast(depthTex, prevUv, dDims);
+  var prevSurfD = decodeNormInvDepthFast(depthTex, mirrorClampUv(baseUv + viewShift * (1.0 - dPivot)), dDims);
   var hit = prevSurfD >= prevD;
   var hiD = prevD;
   var loD = 0.0;
-  var hiSurfD = prevSurfD;
-  var loSurfD = prevSurfD;
 
   if (!hit) {
-    for (var s: i32 = 1; s <= 24; s++) {
+    for (var s: i32 = 1; s <= 16; s++) {
       if (s > nSteps) { break; }
       let curD = 1.0 - f32(s) * invSteps;
       let curUv = mirrorClampUv(baseUv + viewShift * (curD - dPivot));
@@ -770,27 +753,19 @@ fn parallaxContainUv(
         hit = true;
         hiD = prevD;
         loD = curD;
-        hiSurfD = prevSurfD;
-        loSurfD = curSurfD;
         break;
       }
-      // Analytic advancing-cliff wedge intersection: catches non-unit foreground plateaus (curD < d_fg < prevD)
-      // when the ray steps off the cliff into background, keeping loD on the plateau top so aErr < 0 <= bErr.
       if (prevSurfD > curD + 0.002) {
         let wedgeD = prevSurfD;
         let wedgeUv = mirrorClampUv(baseUv + viewShift * (wedgeD - dPivot));
-        let wedgeSurfD = decodeNormInvDepthSmooth(depthTex, wedgeUv, dDims);
-        if (wedgeSurfD >= wedgeD - 0.008) {
+        if (decodeNormInvDepthSmooth(depthTex, wedgeUv, dDims) >= wedgeD - 0.008) {
           hit = true;
           hiD = prevD;
           loD = wedgeD;
-          hiSurfD = prevSurfD;
-          loSurfD = max(wedgeD, wedgeSurfD);
           break;
         }
       }
       prevD = curD;
-      prevUv = curUv;
       prevSurfD = curSurfD;
     }
   }
@@ -799,112 +774,62 @@ fn parallaxContainUv(
   if (hit) {
     var aD = hiD;
     var bD = loD;
-    let aUv0 = mirrorClampUv(baseUv + viewShift * (aD - dPivot));
-    let bUv0 = mirrorClampUv(baseUv + viewShift * (bD - dPivot));
-    var aErr = min(-1e-4, decodeNormInvDepthSmooth(depthTex, aUv0, dDims) - aD);
-    var bErr = max(0.0, decodeNormInvDepthSmooth(depthTex, bUv0, dDims) - bD);
-    for (var r: i32 = 0; r < 4; r++) {
+    var aErr = min(-1e-4, decodeNormInvDepthSmooth(depthTex, mirrorClampUv(baseUv + viewShift * (aD - dPivot)), dDims) - aD);
+    var bErr = max(0.0, decodeNormInvDepthSmooth(depthTex, mirrorClampUv(baseUv + viewShift * (bD - dPivot)), dDims) - bD);
+    for (var r: i32 = 0; r < 3; r++) {
       let midD = 0.5 * (aD + bD);
-      let midUv = mirrorClampUv(baseUv + viewShift * (midD - dPivot));
-      let midErr = decodeNormInvDepthSmooth(depthTex, midUv, dDims) - midD;
-      if (midErr >= 0.0) {
-        bD = midD;
-        bErr = midErr;
-      } else {
-        aD = midD;
-        aErr = midErr;
-      }
+      let midErr = decodeNormInvDepthSmooth(depthTex, mirrorClampUv(baseUv + viewShift * (midD - dPivot)), dDims) - midD;
+      if (midErr >= 0.0) { bD = midD; bErr = midErr; } else { aD = midD; aErr = midErr; }
     }
-    // Linear secant polish on the edge-clamped smooth heightfield removes 1-texel staircase shimmer on slow pans.
     let denom = bErr - aErr;
-    let frac = select(0.5, clamp(-aErr / denom, 0.0, 1.0), abs(denom) > 1e-4);
-    finalD = mix(aD, bD, frac);
+    finalD = mix(aD, bD, select(0.5, clamp(-aErr / denom, 0.0, 1.0), abs(denom) > 1e-4));
   }
   let pUv = mirrorClampUv(baseUv + viewShift * (finalD - dPivot));
 
-  // Merged directional edge probes with fast-path exit on smooth interior surfaces.
-  let p1 = rayDir * max(texelStep * 1.5, clampedLen * 0.08);
-  let n1 = rayDir * max(texelStep * 2.1, clampedLen * 0.08);
-  let n2 = rayDir * max(texelStep * 4.5, clampedLen * 0.22);
+  // 2) Tight LDI cliff check: only switch to the native-res background layer when the ray crosses
+  // a real depth discontinuity (eliminating stretched rubber-sheet walls without blurring crisp foreground edges).
   let dHit = decodeNormInvDepthSmooth(depthTex, pUv, dDims);
-  let dPos1 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + p1), dDims);
-  let dNeg1 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - n1), dDims);
-  let dNeg2 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - n2), dDims);
-  let dAheadNear = max(dNeg1, dNeg2);
-  let dAfter = max(dHit, dAheadNear);
+  let stepTight = rayDir * max(texelStep * 1.6, clampedLen * 0.06);
+  let stepNear = rayDir * max(texelStep * 3.0, clampedLen * 0.14);
+  let dBehind1 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + stepTight), dDims);
+  let dBehind2 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + stepNear), dDims);
+  let dAhead1 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - stepTight), dDims);
+  let dAhead2 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - stepNear), dDims);
 
-  // Flat interior fast-path: if local neighborhood has no depth discontinuity near the ray, skip far cliff/halo probes.
-  if (dAfter - min(dHit, dPos1) < 0.028 && dAheadNear - finalD < 0.040) {
+  let dNear = max(dHit, max(dAhead1, dAhead2));
+  let dFar = min(dHit, min(dBehind1, dBehind2));
+  let cliff = dNear - dFar;
+  let gapPx = (clampedLen * max(0.0, cliff)) / max(1e-6, texelStep);
+
+  // Fast exit for continuous surfaces (no cliff crossed -> 100% crisp native still pixels).
+  if (cliff < 0.048 || gapPx < 0.75) {
     return ParallaxHit(pUv, pUv, rawBase.z, 0.0, dHit);
   }
 
-  let p2 = rayDir * max(texelStep * 3.6, clampedLen * 0.22);
-  let p3 = rayDir * max(texelStep * 5.8, clampedLen * 0.36);
-  let n3 = rayDir * max(texelStep * 7.0, clampedLen * 0.36);
-  let n4 = rayDir * min(texelStep * 12.5, max(texelStep * 9.5, clampedLen * 0.52));
-  let dPos2 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + p2), dDims);
-  let dPos3 = decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv + p3), dDims);
-  // Ray-top background probe: when the ray pierces a vertical back-facing cliff (dHit >> finalD), uvAtTop lies in the
-  // true uncovered background regardless of shift width, while dHit ~= finalD protects foreground surfaces from pinholes.
-  let uvAtTop = mirrorClampUv(baseUv + viewShift * (dAfter - dPivot));
-  let dAtTop = decodeNormInvDepthFast(depthTex, uvAtTop, dDims);
-  let crossedBackWall = (dHit - finalD) > 0.065 && (dAfter - finalD) > 0.085;
-  let dBeforeNear = min(min(dPos1, dPos2), select(dPos2, min(finalD, dAtTop), crossedBackWall));
-  let dBefore = min(dBeforeNear, dPos3);
-  let dAheadMid = max(dAheadNear, decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - n3), dDims));
-  let dAhead = max(dAheadMid, decodeNormInvDepthFast(depthTex, mirrorClampUv(pUv - n4), dDims));
+  // Piercing a vertical back-wall (dHit > finalD) or thin retreating fringe (dAhead > finalD).
+  let wallCut = smoothstep(0.020, 0.055, dNear - finalD) * smoothstep(0.050, 0.115, cliff);
+  let disocc = clamp(wallCut * smoothstep(0.75, 2.0, gapPx), 0.0, 1.0);
+  if (disocc <= 0.001) {
+    return ParallaxHit(pUv, pUv, rawBase.z, 0.0, dHit);
+  }
 
-  let cliff = dAfter - dBefore;
-  let gapOpenPx = (clampedLen * max(0.0, cliff)) / max(1e-6, texelStep);
-  let motionActive = smoothstep(0.60, 2.25, gapOpenPx);
-
-  // 1) Direct cliff / stretched side-wall hit & immediate retreating-edge transition.
-  let cliffW = smoothstep(0.055, 0.130, cliff);
-  let belowFg = smoothstep(0.010, 0.052, dAfter - finalD);
-  let wallDisocc = cliffW * belowFg * motionActive;
-
-  // 2) Retreating-silhouette halo feather (clears 100% of wispy hair / anti-aliased fringe inside opened gaps).
-  let aheadJump = dAhead - finalD;
-  let aheadMidJump = dAheadMid - finalD;
-  let aheadGapPx = (clampedLen * max(0.0, aheadJump)) / max(1e-6, texelStep);
-  let nearHalo = smoothstep(0.060, 0.125, dAheadNear - finalD);
-  let midHalo = smoothstep(0.072, 0.145, aheadMidJump) * 0.94;
-  let farHalo = smoothstep(0.085, 0.165, aheadJump) * smoothstep(1.5, 4.0, aheadGapPx);
-  let fringeDisocc = max(nearHalo, max(midHalo, farHalo)) * smoothstep(1.05, 3.2, aheadGapPx);
-
-  let disocc = clamp(max(wallDisocc, fringeDisocc), 0.0, 1.0);
-
-  var dBg = dBeforeNear;
-  var bgUv = pUv;
-  if (disocc > 0.001) {
-    let bgInfo = textureSampleLevel(bgTex, texSampler, pUv, 0.0);
-    let dBgTex = clamp((bgInfo.a * 255.0 - 2.0) * (1.0 / 253.0), 0.0, 1.0);
-    let bgValid = bgInfo.a > 0.006 && dBgTex < dAhead - 0.035;
-    if (bgValid) {
-      dBg = select(dBeforeNear, dBgTex, dBgTex < finalD + 0.03);
+  // 3) Project cleanly onto the native-res LDI background layer using its propagated far-side depth.
+  var dBg = dFar;
+  var bgUv = mirrorClampUv(baseUv + viewShift * (dBg - dPivot));
+  let bgProbe = textureSampleLevel(bgTex, texSampler, bgUv, 0.0);
+  if (bgProbe.a > 0.006) {
+    let dBgTex = clamp((bgProbe.a * 255.0 - 2.0) * (1.0 / 253.0), 0.0, 1.0);
+    if (dBgTex < dNear - 0.035) {
+      dBg = dBgTex;
       bgUv = mirrorClampUv(baseUv + viewShift * (dBg - dPivot));
-    } else {
-      let projBgUv = mirrorClampUv(baseUv + viewShift * (dBefore - dPivot));
-      let projBgInfo = textureSampleLevel(bgTex, texSampler, projBgUv, 0.0);
-      let dProjBg = clamp((projBgInfo.a * 255.0 - 2.0) * (1.0 / 253.0), 0.0, 1.0);
-      if (projBgInfo.a > 0.006 && dProjBg < dAhead - 0.035) {
-        dBg = dProjBg;
+    }
+  } else {
+    let pProbe = textureSampleLevel(bgTex, texSampler, pUv, 0.0);
+    if (pProbe.a > 0.006) {
+      let dPTex = clamp((pProbe.a * 255.0 - 2.0) * (1.0 / 253.0), 0.0, 1.0);
+      if (dPTex < dNear - 0.035) {
+        dBg = dPTex;
         bgUv = mirrorClampUv(baseUv + viewShift * (dBg - dPivot));
-      } else {
-        // Fallback when clean background layer is unavailable: reflect smoothly into clean background at 1:1 scale.
-        let stride = rayDir * max(texelStep * 2.0, clampedLen * 0.14);
-        var cleanEdge = mirrorClampUv(pUv + p2);
-        for (var k: i32 = 1; k <= 6; k++) {
-          let testUv = mirrorClampUv(pUv + stride * f32(k));
-          if (decodeNormInvDepthFast(depthTex, testUv, dDims) <= dBefore + 0.04) {
-            cleanEdge = testUv;
-            break;
-          }
-        }
-        let planeUv = baseUv + viewShift * (dBefore - dPivot);
-        let gapDist = max(0.0, dot(planeUv - cleanEdge, -rayDir));
-        bgUv = mirrorClampUv(cleanEdge + rayDir * (texelStep * 2.5 + gapDist));
-        dBg = dBefore;
       }
     }
   }
@@ -1891,6 +1816,32 @@ struct PointLightTerms {
   rim: f32,
 };
 
+// 8-step depth-occluded 3D volumetric atmospheric scattering along the view ray around a 3D light.
+fn sampleVolumetricScatter3D(
+  eyePos: vec3f,
+  surfPos: vec3f,
+  lightPos: vec3f,
+  reach: f32,
+  ign: f32
+) -> f32 {
+  let ray = surfPos - eyePos;
+  let rayLen = min(length(ray), max(reach * 2.4, 8.0));
+  if (rayLen < 0.12) {
+    return 0.0;
+  }
+  let rDir = ray / max(length(ray), 1e-4);
+  var scatter = 0.0;
+  let sigma = max(0.55, reach * 0.55);
+  for (var s: i32 = 0; s < 8; s++) {
+    let f = (f32(s) + 0.15 + ign * 0.75) * (1.0 / 8.0);
+    let p = eyePos + rDir * (rayLen * f);
+    let dL = length(p - lightPos);
+    let air = exp(-dL / sigma) / (1.0 + dL * dL * 0.35);
+    scatter += air;
+  }
+  return clamp((scatter / 8.0) * min(1.0, rayLen / max(1.0, reach * 0.85)), 0.0, 1.0);
+}
+
 fn evalPointLight3D(
   depthTex: texture_2d<f32>,
   pos: vec3f,
@@ -1914,15 +1865,25 @@ fn evalPointLight3D(
   let halfVec = normalize(lDir + viewDir);
   let rawDot = dot(normal, lDir);
   let ndotl = max(0.0, rawDot);
+  let ndotv = max(0.001, dot(normal, viewDir));
+  let ndoth = max(0.0, dot(normal, halfVec));
   let wrapNdotL = clamp((rawDot + wrapBias) / (1.0 + wrapBias), 0.0, 1.0);
-  let spec = pow(max(0.0, dot(normal, halfVec)), specPow) * specGain;
+  // GGX microfacet specular + Schlick Fresnel driven by MoGe-3 surface normals.
+  let rough = clamp(sqrt(2.0 / max(4.0, specPow + 2.0)), 0.14, 0.72);
+  let a2 = rough * rough * rough * rough;
+  let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+  let ggxD = a2 / max(1e-4, 3.14159265 * denom * denom);
+  let fresnel = 0.04 + 0.96 * pow(clamp(1.0 - max(0.0, dot(halfVec, viewDir)), 0.0, 1.0), 5.0);
+  let spec = min(2.4, ggxD * fresnel * ndotl * 0.42) * specGain;
   let falloff = exp(-dist3D / falloffDist);
   let shadow = select(
     1.0,
-    sampleSoftShadow(depthTex, pos, normal, toLight, texSize, dp, ign, hasSceneSeg, true),
+    sampleSoftShadow(depthTex, pos, normal, toLight, texSize, dp, ign, false, true),
     falloff > 0.015 && skyEff < 0.94
   );
-  let rim = pow(clamp(1.0 - abs(normal.z), 0.0, 1.0), 2.3) * max(0.0, rawDot + 0.35) * falloff * shadow;
+  // Physically-grounded Fresnel grazing rim light tracing 3D normal silhouettes.
+  let grazing = pow(clamp(1.0 - ndotv, 0.0, 1.0), 2.8);
+  let rim = grazing * max(0.0, rawDot + 0.40) * falloff * shadow;
   return PointLightTerms(ndotl, wrapNdotL, spec, falloff, shadow, rim);
 }
 
@@ -1968,8 +1929,8 @@ fn applyCursorLight(
       if (zScene <= 0.0) {
         zScene = decodeDepthFast(depthTex, dTuv, dp).x;
       }
-      let zOcc = select(zScene, snapDepthWithSceneSeg(zScene, dTuv, dp, 0.08), hasSceneSeg);
-      let pos = unprojectPos(dTuv, zOcc, texSize, dp.fPxNorm);
+      // Pure MoGe-3 depth & normal 3D surface geometry (no SAM depth snapping distortion).
+      let pos = unprojectPos(dTuv, zScene, texSize, dp.fPxNorm);
       let nAo = sampleNormalAo(normalAoTex, dTuv);
       let normal = nAo.xyz;
       let ao = nAo.w;
@@ -1991,13 +1952,20 @@ fn applyCursorLight(
         let shadowReach = min(max(dp.zP50 * 1.15, 4.5), 10.5);
         let castShadow = select(
           1.0,
-          sampleSoftShadow(depthTex, pos, normal, dirVec * shadowReach, texSize, dp, ign, hasSceneSeg, false),
+          sampleSoftShadow(depthTex, pos, normal, dirVec * shadowReach, texSize, dp, ign, false, false),
           px.skyScene < 0.94
         );
         let viewDir = normalize(eyePos - pos);
         let halfVec = normalize(dirVec + viewDir);
-        let spec = pow(max(0.0, dot(normal, halfVec)), mix(24.0, 48.0, wetBoost)) * mix(0.28, 0.58, wetBoost);
-        let rim = pow(clamp(1.0 - abs(normal.z), 0.0, 1.0), 2.3) * (0.25 + 0.75 * castShadow);
+        let ndoth = max(0.0, dot(normal, halfVec));
+        let ndotv = max(0.001, dot(normal, viewDir));
+        let rough = mix(0.32, 0.18, wetBoost);
+        let a2 = rough * rough * rough * rough;
+        let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+        let ggxD = a2 / max(1e-4, 3.14159265 * denom * denom);
+        let fresnel = 0.04 + 0.96 * pow(clamp(1.0 - max(0.0, dot(halfVec, viewDir)), 0.0, 1.0), 5.0);
+        let spec = min(2.0, ggxD * fresnel * ndotl * 0.45) * mix(0.36, 0.72, wetBoost);
+        let rim = pow(clamp(1.0 - ndotv, 0.0, 1.0), 2.8) * (0.25 + 0.75 * castShadow);
         let sunWarm = mix(vec3f(1.06, 0.78, 0.48), vec3f(1.04, 0.98, 0.88), smoothstep(0.15, 0.75, elev));
         let keyCol = select(sunWarm, vec3f(0.72, 0.86, 1.10), isMoon);
         let shadowCol = select(vec3f(0.46, 0.50, 0.60), vec3f(0.32, 0.39, 0.56), isMoon);
@@ -2053,7 +2021,8 @@ fn applyCursorLight(
       let keyCol = select(select(vec3f(1.06, 0.89, 0.68), vec3f(1.14, 0.68, 0.34), isFire), vec3f(1.04, 0.96, 0.84), isSpot);
       let relit = baseLit + (rgb + vec3f(0.04)) * keyCol * ((irradiance * select(0.95, 1.12, isSpot) + pl.rim * cone * 0.36 * flicker) * amt);
       let specCol = mix(keyCol, vec3f(1.0), 0.45) * (pl.spec * effFalloff * pl.shadow * flicker * amt);
-      let coreGlow = keyCol * (invSmooth(0.0, select(0.14, 0.18, isFire), dist2D) * select(0.09, 0.06, isSpot) * flicker * amt * (0.25 + 0.75 * pl.shadow));
+      let volAir = sampleVolumetricScatter3D(eyePos, pos, lightPos, reach, ign) * cone * flicker * amt;
+      let coreGlow = keyCol * ((invSmooth(0.0, select(0.14, 0.18, isFire), dist2D) * select(0.08, 0.05, isSpot) * (0.25 + 0.75 * pl.shadow) + volAir * select(0.22, 0.30, isSpot)) * flicker * amt);
       let outRgb = clamp(max(baseLit, softClipKnee(relit + specCol + coreGlow, 0.90)), vec3f(0.0), vec3f(1.0));
       return srgbToLinear(outRgb);
     }
@@ -3115,7 +3084,7 @@ fn renderLayer(
       if (!hasCustomAnchor) {
         center = clamp(mix(legacyCenter, dp.warmAnchor.xy, dp.warmAnchor.w * ds) + select(vec2f(0.0), styleDyn.xy, hasStyle), vec2f(0.04), vec2f(0.96));
       }
-      let pos = unprojectPos(dTuv, zOcc, texSize, dp.fPxNorm);
+      let pos = unprojectPos(dTuv, zScene, texSize, dp.fPxNorm);
       let normal = normalCached;
       let ao = aoCached;
       let lightTexUv = containUv(center, res, texSize).xy;
@@ -3126,10 +3095,13 @@ fn renderLayer(
       );
       let lightZ = max(0.24, anchorZ - select(0.16, 0.24, hasCustomAnchor) - select(0.0, anchorZ * styleDyn.w, hasStyle));
       let lightPos = unprojectPos(lightTexUv, lightZ, texSize, dp.fPxNorm);
+      let emitReach = max(2.1, dp.zP50 * 0.85 * lvlReachScale);
       let pl = evalPointLight3D(
-        depthTex, pos, normal, lightPos, eyePos3D, texSize, dp, ign, segShadowReady, skyEff,
-        max(2.1, dp.zP50 * 0.85 * lvlReachScale), 0.30, mix(20.0, 44.0, wetGloss), mix(0.30, 0.78, wetGloss)
+        depthTex, pos, normal, lightPos, eyePos3D, texSize, dp, ign, false, skyEff,
+        emitReach, 0.30, mix(20.0, 44.0, wetGloss), mix(0.30, 0.78, wetGloss)
       );
+      let emitVol = sampleVolumetricScatter3D(eyePos3D, pos, lightPos, emitReach, ign) * baseAmp * 0.42;
+      haloContrib += emitVol * (0.35 + 0.65 * pl.shadow);
       let anchorWeight = select(dp.warmAnchor.w, 0.95, hasCustomAnchor);
       let keyEnergy = (0.16 + 0.84 * pl.wrapNdotL) * pl.falloff * pl.shadow * ao * baseAmp * (2.7 + 1.4 * anchorWeight) * 1.15;
       relight += warmTint * ((keyEnergy + pl.rim * baseAmp * 1.60) * ds);
@@ -3859,44 +3831,48 @@ const LENS_RING8 = array<vec2f, 8>(
   vec2f(-0.204, 0.763), vec2f(-0.559, 0.559), vec2f(-0.763, 0.204)
 );
 
-// Resolve the lens in screen space after camera projection. Gather foreground
-// coverage separately so an out-of-focus shoulder can soften over the distance
-// without pulling a sharp face into the background blur.
+// Layer-Separated Optical DoF (Depth+Normal LDI):
+// - Far-field blur gathers strictly from far-plane pixels (substituting clean native-res LDI background behind
+//   foreground occluders so sharp foreground edges NEVER bleed into blurry backgrounds or form sharp halo rings).
+// - Near-field blur gathers premultiplied foreground coverage so out-of-focus shoulders/hair soften naturally over sharp backgrounds.
 @fragment
 fn fsLens(in: VSOut) -> @location(0) vec4f {
   let coord = vec2i(in.pos.xy);
   let hi = vec2i(textureDimensions(backTex)) - 1;
   let center = textureLoad(backTex, coord, 0);
   if (center.a > 1.5) { return vec4f(0.0); }
-  let radius = 7.5 * lensResolutionScale(u.timeParams.xy);
+  let radius = 8.0 * lensResolutionScale(u.timeParams.xy);
   let signedCenterR = center.a * radius;
   let centerR = abs(signedCenterR);
   let edgeOffset = (in.uv - vec2f(0.5)) * 2.0;
   let cornerCatEye = clamp(dot(edgeOffset, edgeOffset), 0.0, 1.6);
   let invRes = vec2f(1.0) / u.timeParams.xy;
+  let bgDims = textureDimensions(backBgTex);
+  let hasLdiBg = bgDims.x > 4u && bgDims.y > 4u;
+  let pxDims = vec2i(textureDimensions(backDepthTex)) - 1;
+
+  // Inspect neighborhood for near-field (foreground) bokeh disks that can spill over this pixel.
   var nearR = max(0.0, -signedCenterR);
-  // Inspect four signed CoCs per probe without bilinear cancellation at a
-  // silhouette. Only expand the search for disks that can reach this pixel.
   for (var i = 0; i < 8; i++) {
-    let delta = VOGEL16[i * 2] * (radius * 0.90);
+    let delta = VOGEL16[i * 2] * (radius * 0.92);
     let c = textureGather(3, backTex, texSampler, (in.pos.xy + delta) * invRes);
     let disk = -min(min(c.x, c.y), min(c.z, c.w)) * radius;
     if (disk + 1.5 >= length(delta)) { nearR = max(nearR, disk); }
   }
   let reach = max(centerR, nearR);
-  if (reach < 0.5) { return vec4f(center.rgb, 1.0); }
-  // Small apertures are already covered by the bilinear footprints.
-  // Increase rotation only when the gaps would show repeated highlights.
-  let angle = 0.35 + (hash21(in.pos.xy) - 0.5) * 3.14159265 * smoothstep(3.0, 7.0, reach);
+  if (reach < 0.45) { return vec4f(center.rgb, 1.0); }
+
+  let angle = 0.35 + (hash21(in.pos.xy) - 0.5) * 3.14159265 * smoothstep(2.5, 6.5, reach);
   let axis = vec2f(cos(angle), sin(angle));
   let rot = mat2x2f(axis, vec2f(-axis.y, axis.x));
+
   var farSum = vec3f(0.0);
-  var nearSum = vec3f(0.0);
   var farWeight = 0.0;
+  var nearSum = vec3f(0.0);
   var nearWeight = 0.0;
   var coverage = 0.0;
   var area = 0.0;
-  // Select once per output size, never per focus distance.
+
   let small = max(u.timeParams.x, u.timeParams.y) <= 512.0;
   let pairs = select(16, 8, small);
   for (var i = 0; i < pairs; i++) {
@@ -3907,40 +3883,69 @@ fn fsLens(in: VSOut) -> @location(0) vec4f {
     let aperture = invSmooth(reach - 0.7, reach + 0.7, r);
     for (var side = -1; side <= 1; side += 2) {
       let pos = in.pos.xy + delta * f32(side);
+      let tapCoord = clamp(vec2i(pos), vec2i(0), hi);
       var tap = textureSampleLevel(backTex, texSampler, pos * invRes, 0.0);
-      // Avoid blending a letterbox sentinel or a sharp silhouette into
-      // a distant disk when a bilinear footprint crosses a depth cliff.
-      if (tap.a > 1.0 || abs(tap.a - center.a) > 0.18) {
-        tap = textureLoad(backTex, clamp(vec2i(pos), vec2i(0), hi), 0);
+      if (tap.a > 1.0 || abs(tap.a - center.a) > 0.14) {
+        tap = textureLoad(backTex, tapCoord, 0);
       }
       if (tap.a > 1.5) { continue; }
       area += aperture;
-      let tapLuma = dot(tap.rgb, vec3f(0.2126, 0.7152, 0.0722));
-      // Karis-stabilized HDR bokeh weight preserves creamy specular highlights without stippling.
-      let highlight = (1.0 + 0.36 * smoothstep(0.55, 1.0, tapLuma)) / (1.0 + max(0.0, tapLuma - 1.0) * 0.16);
       let catEyeMask = 1.0 - 0.22 * cornerCatEye * max(0.0, dot(normalize(delta * f32(side) + vec2f(1e-5)), edgeOffset));
       let tapR = tap.a * radius;
+
+      // 1) Near-field (foreground in front of focus plane) premultiplied optical disk scatter-as-gather.
       if (tapR < -0.25) {
-        let disk = invSmooth(-tapR - 0.7, -tapR + 0.7, r) * catEyeMask;
+        let tapLuma = dot(tap.rgb, vec3f(0.2126, 0.7152, 0.0722));
+        let highlight = (1.0 + 0.36 * smoothstep(0.55, 1.0, tapLuma)) / (1.0 + max(0.0, tapLuma - 1.0) * 0.16);
+        let disk = invSmooth(-tapR - 0.75, -tapR + 0.75, r) * catEyeMask;
         coverage += disk;
         nearSum += tap.rgb * (disk * highlight);
         nearWeight += disk * highlight;
-      } else {
-        let samePlane = invSmooth(0.5, 2.5, abs(tapR - signedCenterR));
-        let w = invSmooth(centerR - 0.7, centerR + 0.7, r)
-          * select(samePlane, 1.0, center.a < 0.0) * highlight * catEyeMask;
-        farSum += tap.rgb * w;
-        farWeight += w;
+      }
+
+      // 2) Far-field (background behind focus plane) layer-separated gather.
+      if (signedCenterR > 0.25) {
+        let farDisk = invSmooth(centerR - 0.75, centerR + 0.75, r) * catEyeMask;
+        if (farDisk > 0.001) {
+          // Reject sharp/closer foreground occluders; substitute clean native-res LDI background behind them!
+          let isCloserFg = tapR < (signedCenterR - 1.25);
+          if (!isCloserFg) {
+            let tapLuma = dot(tap.rgb, vec3f(0.2126, 0.7152, 0.0722));
+            let highlight = (1.0 + 0.36 * smoothstep(0.55, 1.0, tapLuma)) / (1.0 + max(0.0, tapLuma - 1.0) * 0.16);
+            let w = farDisk * highlight;
+            farSum += tap.rgb * w;
+            farWeight += w;
+          } else if (hasLdiBg) {
+            let pxInfo = textureLoad(backDepthTex, clamp(tapCoord, vec2i(0), pxDims), 0);
+            let bgSample = textureSampleLevel(backBgTex, texSampler, clamp(pxInfo.rg, vec2f(0.0), vec2f(1.0)), 0.0);
+            if (bgSample.a > 0.006) {
+              let bgLin = srgbToLinear(bgSample.rgb);
+              let bgLuma = dot(bgLin, vec3f(0.2126, 0.7152, 0.0722));
+              let highlight = (1.0 + 0.36 * smoothstep(0.55, 1.0, bgLuma)) / (1.0 + max(0.0, bgLuma - 1.0) * 0.16);
+              let w = farDisk * highlight * 0.85;
+              farSum += bgLin * w;
+              farWeight += w;
+            }
+          }
+        }
       }
     }
   }
-  let nearColor = nearSum / max(nearWeight, 0.0001);
-  let farColor = farSum / max(farWeight, 0.0001);
-  let blur = smoothstep(0.5, 1.6, centerR);
-  var outColor = mix(center.rgb, farColor, blur * min(1.0, farWeight));
-  let spill = clamp(coverage / max(area, 1.0), 0.0, 1.0);
-  let nearAlpha = select(spill, mix(1.0, spill, min(1.0, farWeight)), center.a < 0.0);
-  outColor = mix(outColor, nearColor, nearAlpha * smoothstep(0.5, 1.6, nearR) * min(1.0, nearWeight));
+
+  // Far-field resolve: never fall back to unblurred center.rgb when farWeight > 0 (eliminates sharp silhouette halo!).
+  var outColor = center.rgb;
+  if (signedCenterR > 0.25 && farWeight > 0.0001) {
+    let farColor = farSum / farWeight;
+    let blur = smoothstep(0.45, 1.45, centerR);
+    outColor = mix(center.rgb, farColor, blur);
+  }
+  // Composite blurred foreground premultiplied coverage cleanly over the resolved background.
+  if (nearWeight > 0.0001 && nearR > 0.45) {
+    let nearColor = nearSum / nearWeight;
+    let spill = clamp(coverage / max(area, 1.0), 0.0, 1.0);
+    let nearAlpha = select(spill, mix(1.0, spill, select(0.0, 1.0, farWeight > 0.0001)), center.a < 0.0);
+    outColor = mix(outColor, nearColor, nearAlpha * smoothstep(0.45, 1.45, nearR));
+  }
   return vec4f(outColor, 1.0);
 }
 
@@ -4655,6 +4660,8 @@ fn fsActorMatte(in: VSOut) -> @location(0) vec4f {
 
 // Pass 2: texA = still RGB, texB = refined depth, texC = actor matte
 // when geom.w is 2, otherwise the optional unmodified SAM scene map.
+// Pure Depth + Normal LDI background seed (texA = still RGB, texB = refinedDepth, texC = normalAo).
+// Tight 2.5px discontinuity cut clears only the anti-aliased foreground edge fringe while preserving 100% crisp background.
 @fragment
 fn fsBgSeed(in: VSOut) -> @location(0) vec4f {
   let uv = in.uv;
@@ -4663,45 +4670,41 @@ fn fsBgSeed(in: VSOut) -> @location(0) vec4f {
   let maxDim = f32(max(dDims.x, dDims.y));
   let cD = decodeRefinedUv(texB, uv, dDims);
   let cRgb = textureSampleLevel(texA, prepSampler, uv, 0.0).rgb;
+  let cN = normalize(textureSampleLevel(texC, prepSampler, uv, 0.0).rgb * 2.0 - vec3f(1.0) + vec3f(0.0, 0.0, 1e-4));
 
-  // Eroded halo radius clears wispy backlit hair / anti-aliased edge bleed; wide ring prevents narrow foreground
-  // pillars/characters from seeding foreground interior pixels near disocclusion edges.
-  let rHalo = max(6.5, maxDim * 0.0074);
-  let rMid = max(8.0, maxDim * 0.0110);
-  let rFar = max(15.0, maxDim * 0.0210);
-  let rWide = max(26.0, maxDim * 0.0380);
+  // Tight native-resolution discontinuity rings (no 40-70px erosion that blurs background texture!).
+  let rHalo = max(2.4, maxDim * 0.0022);
+  let rMid = max(5.5, maxDim * 0.0050);
+  let rFar = max(12.0, maxDim * 0.0115);
 
   var nearMaxD = cD;
+  var minNearD = cD;
   var minD = cD;
+  var maxNormJump = 0.0;
   var bgSupport: i32 = 0;
 
   for (var i: i32 = 0; i < 8; i++) {
     let dir = PREP_BG_DIRS[i];
-    let dHalf = decodeRefinedUv(texB, clamp(uv + dir * (rHalo * 0.5) * dTexel, vec2f(0.0), vec2f(1.0)), dDims);
-    let dHalo = decodeRefinedUv(texB, clamp(uv + dir * rHalo * dTexel, vec2f(0.0), vec2f(1.0)), dDims);
-    let dMid = decodeRefinedUv(texB, clamp(uv + dir * rMid * dTexel, vec2f(0.0), vec2f(1.0)), dDims);
-    let dFar = decodeRefinedUv(texB, clamp(uv + dir * rFar * dTexel, vec2f(0.0), vec2f(1.0)), dDims);
-    let dWide = decodeRefinedUv(texB, clamp(uv + dir * rWide * dTexel, vec2f(0.0), vec2f(1.0)), dDims);
-    nearMaxD = max(nearMaxD, max(dHalf, dHalo));
-    minD = min(minD, min(min(dHalf, dHalo), min(dMid, min(dFar, dWide))));
-    if (dMid <= cD + 0.035) {
+    let uvHalo = clamp(uv + dir * rHalo * dTexel, vec2f(0.0), vec2f(1.0));
+    let uvMid = clamp(uv + dir * rMid * dTexel, vec2f(0.0), vec2f(1.0));
+    let uvFar = clamp(uv + dir * rFar * dTexel, vec2f(0.0), vec2f(1.0));
+    let dHalo = decodeRefinedUv(texB, uvHalo, dDims);
+    let dMid = decodeRefinedUv(texB, uvMid, dDims);
+    let dFar = decodeRefinedUv(texB, uvFar, dDims);
+    let nHalo = normalize(textureSampleLevel(texC, prepSampler, uvHalo, 0.0).rgb * 2.0 - vec3f(1.0) + vec3f(0.0, 0.0, 1e-4));
+    maxNormJump = max(maxNormJump, 1.0 - clamp(dot(cN, nHalo), -1.0, 1.0));
+    nearMaxD = max(nearMaxD, dHalo);
+    minNearD = min(minNearD, dHalo);
+    minD = min(minD, min(dHalo, min(dMid, dFar)));
+    if (dMid <= cD + 0.032) {
       bgSupport += 1;
     }
   }
 
-  var samForeground = false;
-  if (p.geom.w > 0.5) {
-    let seg = textureSampleLevel(texC, prepSampler, uv, 0.0);
-    // Solid character masks (G=1, B=1) are foreground actors whose silhouettes disocclude background behind them.
-    samForeground = select(seg.g + seg.b - seg.a, seg.b, p.geom.w > 1.5) > 0.10;
-  }
-
-  let occludesDeeper = (cD - minD) > 0.055;
-  // On a flat or missed depth edge, SAM still removes the actor. Allow
-  // same-depth background seeds when there is no measurable cliff.
-  let inFgHalo = samForeground || ((nearMaxD - cD) > 0.055 && bgSupport >= 2);
+  let occludesDeeper = (cD - minD) > 0.048 || ((cD - minNearD) > 0.028 && maxNormJump > 0.55);
+  let inFgHalo = (nearMaxD - cD) > 0.048 && bgSupport >= 2;
   if (occludesDeeper) {
-    // Store clean black RGB (zero non-premultiplied bilinear color bleed!) with alpha = 1/255 deeper-only tag.
+    // Store clean black RGB with alpha = 1/255 deeper-only tag so fsBgInpaint fills strictly from far-side pixels.
     return vec4f(0.0, 0.0, 0.0, 1.0 / 255.0);
   }
   if (inFgHalo) {

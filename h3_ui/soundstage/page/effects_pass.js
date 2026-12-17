@@ -574,14 +574,13 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     const depthUrl = stillShot?.depth_url ?? null;
     const inspect = editableSets && depthUrl ? layerDiagnostic : 0;
     const legend = [
-      "", "White shows projected SAM characters. Gray shows partial coverage.",
-      "Reconstructed background without characters. Magenta marks missing fill.",
-      "Move across the image. Cyan shows AI fill, amber shows GPU fill, pink marks gaps.",
+      "", "White shows projected foreground depth layer. Gray shows soft anti-aliased edge alpha.",
+      "Native-resolution GPU layered background behind foreground cliffs. Magenta marks missing fill.",
+      "Move across the image. Amber shows native GPU layered background fill, pink marks gaps.",
     ];
     const status = inspect ? h("span", {class: "small muted"}, "Preparing WebGPU…") : null;
-    const reportLayers = (count, ai) => {
-      const fill = ai ? "AI background loaded" : stillShot?.background_url ? "AI unavailable · standard fill" : "Standard fill";
-      const text = `${count ? count + (count === 1 ? " character plane" : " character planes") : "No character planes"} · ${fill}`;
+    const reportLayers = () => {
+      const text = "Depth+Normal LDI · native GPU background fill";
       if (status && status.textContent !== text) status.textContent = text;
     };
     const depthMeta = stillShot?.depth_meta ?? null;
@@ -1799,16 +1798,9 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
             h("div", {class: "pass-maps-pills"},
               h("span", {class: "label"}, "3D Maps"),
               h("span", {class: hasDepth ? "chip pass-chip-ok" : "chip pass-chip-warn"}, hasDepth ? "Depth: Ready" : "Depth: Missing"),
-              hasBackground ? h("span", {class: "chip pass-chip-ok"}, "AI background on") : null,
               h("span", {class: !normalEnabled ? "chip chip-quiet" : hasNormal ? "chip pass-chip-ok" : "chip pass-chip-warn"},
                 !normalEnabled ? "Normals: Off" : hasNormal ? "Normals: Ready" : "Normals: Missing")),
             canRefine ? h("div", {class: "pass-actions"},
-              hasDepth ? h("button", {
-                type: "button", class: "btn btn-small", disabled: locked,
-                title: hasBackground ? "Keep the cached background and use the standard GPU fill."
-                  : "Fill areas revealed by 3D Look. First use downloads LaMa (208 MB) to Studio. Applies to this still.",
-                onclick: () => api("background", {...rowKey, enabled: !hasBackground}),
-              }, hasBackground ? "Use standard fill" : "Reconstruct AI background") : null,
               (needDepth || needNormal) && sharedMoge && generateDepth
                 ? button("Generate depth & normals", () => generateDepth({image: shot.image}), locked)
                 : [

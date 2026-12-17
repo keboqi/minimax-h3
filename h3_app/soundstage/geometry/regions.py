@@ -86,6 +86,101 @@ def _clean_mask(mask: Image.Image) -> Image.Image:
     return mask.point(_CLEAN_ALPHA_LUT)
 
 
+def _polish_mask(mask: Image.Image, *, fill_holes: bool = True, keep_multi: bool = False) -> Image.Image:
+    """Fill tiny interior pinholes and prune disconnected speck noise while preserving soft edges."""
+    try:
+        import numpy as np
+        from scipy import ndimage
+    except ImportError:
+        return mask
+    arr = np.asarray(mask, dtype=np.uint8)
+    binary = arr >= 128
+    if not binary.any():
+        return mask
+    cleaned = ndimage.binary_fill_holes(binary) if fill_holes else binary.copy()
+    labeled, count = ndimage.label(cleaned)
+    if count > 1:
+        sizes = ndimage.sum(cleaned, labeled, range(1, count + 1))
+        max_sz = float(np.max(sizes))
+        thresh = max_sz * (0.04 if keep_multi else 0.08)
+        keep = np.zeros_like(cleaned)
+        for idx, sz in enumerate(sizes, 1):
+            if sz >= thresh:
+                keep |= (labeled == idx)
+        cleaned = keep
+    out = arr.copy()
+    # Preserve original anti-aliased alpha inside kept components, fill newly filled holes to 255, zero pruned specks.
+    hole_fill = cleaned & (~binary)
+    out[hole_fill] = 255
+    pruned = binary & (~cleaned)
+    if pruned.any():
+        dilated_keep = ndimage.binary_dilation(cleaned, iterations=2)
+        out[~dilated_keep] = 0
+    return Image.fromarray(out, mode="L")
+
+
+def _load_norm_inv_depth(folder: Path, image_name: str, size: tuple[int, int]):
+    """Load normalized inverse depth [0..1] (1=near, 0=far) from MoGe-3 / Depth Pro sidecar if present."""
+    try:
+        import numpy as np
+        from h3_app.soundstage.geometry import depth as effect_depth
+    except ImportError:
+        return None
+    d_info = effect_depth.read_depth(folder, image_name)
+    if not d_info or not isinstance(d_info.get("png"), str):
+        return None
+    depth_png = folder / effect_depth.DEPTH_FOLDER / d_info["png"]
+    if not depth_png.is_file():
+        return None
+    try:
+        with Image.open(depth_png) as im:
+            packed = np.asarray(im.convert("RGB"), dtype=np.float32)
+    except OSError:
+        return None
+    inv = (packed[..., 0] * 256.0 + packed[..., 1]) / 65535.0
+    if (inv.shape[1], inv.shape[0]) != size:
+        inv = np.asarray(Image.fromarray(inv).resize(size, Image.Resampling.BILINEAR), dtype=np.float32)
+    return inv
+
+
+def _clip_mask_by_depth(mask: Image.Image, inv_depth, req: dict, width: int, height: int) -> Image.Image:
+    """Reject mask leakage across sharp MoGe-3 depth cliffs relative to the VLM include points."""
+    if inv_depth is None:
+        return mask
+    include = req.get("include") or []
+    if not include:
+        return mask
+    try:
+        import numpy as np
+    except ImportError:
+        return mask
+    arr = np.asarray(mask, dtype=np.uint8)
+    binary = arr >= 128
+    orig_count = int(binary.sum())
+    if orig_count < 64:
+        return mask
+    samples = []
+    for u, v in include:
+        px = min(width - 1, max(0, int(round(float(u) * width))))
+        py = min(height - 1, max(0, int(round(float(v) * height))))
+        patch = inv_depth[max(0, py - 2):min(height, py + 3), max(0, px - 2):min(width, px + 3)]
+        if patch.size:
+            samples.append(float(np.median(patch)))
+    if not samples:
+        return mask
+    d_seed = float(np.median(samples))
+    role = str(req.get("role") or "") or classify_region_role(req.get("prompt") or req.get("label"))
+    # Tighter depth band for discrete solid subjects (characters, props, lamps); wider for sloped surfaces/openings.
+    tol = 0.28 if role in ("character", "object", "display", "light_source") else 0.38
+    consistent = np.abs(inv_depth - d_seed) <= tol
+    kept = binary & consistent
+    if int(kept.sum()) < max(32, int(orig_count * 0.25)):
+        return mask
+    out = arr.copy()
+    out[~consistent] = 0
+    return Image.fromarray(out, mode="L")
+
+
 def _small_binary(mask: Image.Image) -> Image.Image:
     return mask.resize((96, 96)).point(_BINARY_LUT)
 
@@ -290,7 +385,16 @@ def _mask_point_hits(mask, points, width: int, height: int) -> float:
     return hits / len(points)
 
 
-def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height: int, *, return_source: bool = False):
+def _select_best_new_mask(
+    text_masks,
+    point_masks,
+    req: dict,
+    width: int,
+    height: int,
+    *,
+    return_source: bool = False,
+    already_seen: list[Image.Image] | tuple[Image.Image, ...] = (),
+):
     total_pixels = width * height
     include = req.get("include") or []
     exclude = req.get("exclude") or []
@@ -353,15 +457,26 @@ def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height
 
     text_small = [_small_binary(mask) for mask, _ in valid_text]
     point_small = [_small_binary(mask) for mask, _ in valid_point]
+    has_geom_hint = bool(include or hint_box is not None)
+    # When VLM provided explicit box/point grounding, prefer the grounded geometry branch over generic text nouns
+    # (prevents generic "person" text detections from overriding a specific character's box+point mask).
+    text_bonus = 0.05 if has_geom_hint else 0.25
+    point_bonus = 0.25 if has_geom_hint else 0.0
     scored = []
     if merged:
-        scored.append((*score_candidate(*merged, source_bonus=0.4), *merged, "merged"))
+        m_small = _small_binary(merged[0])
+        if not any(_same_mask(m_small, prev) for prev in already_seen):
+            scored.append((*score_candidate(*merged, source_bonus=0.35), *merged, "merged"))
     for idx, (mask, nbox) in enumerate(valid_text):
+        if any(_same_mask(text_small[idx], prev) for prev in already_seen):
+            continue
         agree = max((_mask_iou(text_small[idx], ps) for ps in point_small), default=0.0)
-        scored.append((*score_candidate(mask, nbox, source_bonus=0.25, consensus_bonus=0.55 if agree >= 0.45 else 0.0), mask, nbox, "text"))
+        scored.append((*score_candidate(mask, nbox, source_bonus=text_bonus, consensus_bonus=0.40 if agree >= 0.45 else 0.0), mask, nbox, "text"))
     for idx, (mask, nbox) in enumerate(valid_point):
+        if any(_same_mask(point_small[idx], prev) for prev in already_seen):
+            continue
         agree = max((_mask_iou(point_small[idx], ts) for ts in text_small), default=0.0)
-        scored.append((*score_candidate(mask, nbox, source_bonus=0.0, consensus_bonus=0.35 if agree >= 0.45 else 0.0), mask, nbox, "point"))
+        scored.append((*score_candidate(mask, nbox, source_bonus=point_bonus, consensus_bonus=0.40 if agree >= 0.45 else 0.0), mask, nbox, "point"))
     scored = [entry for entry in scored if entry[1]]
     if not scored:
         return None
@@ -778,9 +893,9 @@ def _add_hybrid_proposal_nodes(
                 "SAM3_Detect",
                 model=Graph.out(checkpoint),
                 image=Graph.out(source_node),
-                individual_masks=False,
+                individual_masks=True,
                 refine_iterations=3,
-                threshold=0.48,
+                threshold=0.40,
                 **geom_inputs,
             )
             geom_out = graph.add(MASK_OUTPUT_NODE, masks=Graph.out(pmask), filename_prefix=f"{prefix}/{stem}{index}_pt")
@@ -889,6 +1004,7 @@ def _add_grounded_still(job, services, graph, checkpoint, prefix, stem, output_f
         seen: list[Image.Image] = []
         report_items: list[dict] = []
         total_pixels = width * height
+        inv_depth = _load_norm_inv_depth(folder, path.name, (width, height))
         with TemporaryDirectory(dir=manifest.parent) as temporary:
             scratch = Path(temporary)
             for req, text_outs, point_out in node_plan:
@@ -912,11 +1028,24 @@ def _add_grounded_still(job, services, graph, checkpoint, prefix, stem, output_f
                 point_masks = _collect_masks(
                     point_assets, output_folder, total_pixels, merge=False, filter_full_frame=True
                 )
-                chosen = _select_best_new_mask(text_masks, point_masks, req, width, height, return_source=True)
+                chosen = _select_best_new_mask(
+                    text_masks, point_masks, req, width, height, return_source=True, already_seen=seen
+                )
                 if chosen is None:
+                    # Check if a candidate existed but was already claimed by an earlier proposal
+                    dup_check = _select_best_new_mask(text_masks, point_masks, req, width, height, return_source=True)
+                    if dup_check is not None:
+                        item_entry["status"] = "duplicate"
+                        item_entry["via"] = dup_check[2]
                     report_items.append(item_entry)
                     continue
                 mask, nbox, match_via = chosen
+                # Clip leakage across sharp MoGe-3 depth cliffs & clean pinholes/specks
+                mask = _clip_mask_by_depth(mask, inv_depth, req, width, height)
+                mask = _polish_mask(mask, fill_holes=(role_text != "opening"), keep_multi=bool(req.get("merge")))
+                reboxed = _valid_mask(mask, total_pixels, True)
+                if reboxed is not None:
+                    nbox = _norm_box(reboxed, width, height)
                 item_entry["via"] = match_via
                 small = _small_binary(mask)
                 if any(_same_mask(small, other) for other in seen):

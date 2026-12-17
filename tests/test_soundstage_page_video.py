@@ -1474,91 +1474,16 @@ class SoundstagePageVideoTests(unittest.TestCase):
             item.write_text(json.dumps(payload), encoding="utf-8")
         self.assertNotEqual(self.project()["video"]["effects_revision"], rev_before)
 
-    def test_optional_background_generation_toggle_and_export(self):
-        from PIL import Image
-        from h3_app.soundstage.geometry import background
-        from h3_ui.soundstage.effects_export import _build_scene_assets
-
+    def test_depth_shots_do_not_expose_legacy_lama_background_url(self):
         self.runtime.script_dir = Path.cwd()
         self.export.deps.generation_services = lambda: self._depth_services(self.runtime.output_dir)
         self.ok(self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(PLAN)}))
         for action in ("draw", "depth"):
             self.ok(self.client.post(f"{API}/project/video/{action}", params=NAME))
             self.assertIsNone(self.wait()["error"])
-        video = self.project()["video"]
-        selected = video["effect_enhancement"]["shots"][0]
-        folder = visuals.stills_dir(self.mix, self.runtime.output_dir)
-        shot = video["stills"]["shots"][0]
-        self.assertNotIn("background_url", shot)
-        path = folder / ".effect-depth" / shot["depth_file"]
-
-        def toggle(enabled):
-            body = {"shot_id": selected["shot_id"], "image": selected["image"], "enabled": enabled}
-            self.ok(self.client.post(f"{API}/project/video/effects/background", params=NAME, json=body))
-            return self.wait()["error"]
-
-        with patch.object(background, "_session") as session:
-            self.assertIn("foreground", toggle(True))
-            session.assert_not_called()
-            depth = Image.new("RGB", (64, 36), "black")
-            depth.paste("white", (20, 4, 42, 36))
-            depth.save(path)
-            session.return_value.run.side_effect = lambda outputs, inputs: [inputs["image"] * 255]
-            self.assertIsNone(toggle(True))
-            shots = self.project()["video"]["stills"]["shots"]
-            self.assertNotIn("background_url", shots[1])
-            shot = shots[0]
-            self.assertEqual(self.client.get(shot["background_url"]).status_code, 200)
-            assets = _build_scene_assets([shot], [folder / selected["image"]])
-            url = assets["timeline"][0]["background_url"]
-            self.assertEqual(assets["depths_by_url"][url], path.parent / shot["background_file"])
-            self.assertIsNone(toggle(False))
-            self.assertNotIn("background_url", self.project()["video"]["stills"]["shots"][0])
-            self.assertNotIn("background_url", _build_scene_assets([shot], [folder / selected["image"]])["timeline"][0])
-            self.assertIsNone(toggle(True))
-            self.assertEqual(self.project()["video"]["stills"]["shots"][0]["background_url"], shot["background_url"])
-            session.assert_called_once()
-
-    def test_generate_missing_backgrounds(self):
-        from PIL import Image
-        from h3_app.soundstage.geometry import background
-
-        self.runtime.script_dir = Path.cwd()
-        self.export.deps.generation_services = lambda: self._depth_services(self.runtime.output_dir)
-        self.ok(self.client.post(f"{API}/project/video/reply", params=NAME, json={"reply": json.dumps(PLAN)}))
-        for action in ("draw", "depth"):
-            self.ok(self.client.post(f"{API}/project/video/{action}", params=NAME))
-            self.assertIsNone(self.wait()["error"])
-        video = self.project()["video"]
-        folder = visuals.stills_dir(self.mix, self.runtime.output_dir)
-        shots = video["stills"]["shots"]
-        for shot in shots:
-            depth = Image.new("RGB", (64, 36), "black")
-            depth.paste("white", (20, 4, 42, 36))
-            depth.save(folder / ".effect-depth" / shot["depth_file"])
-
-        def batch():
-            reply = self.ok(self.client.post(f"{API}/project/video/effects/backgrounds", params=NAME))
-            self.assertEqual(reply["video_run"]["kind"], "background")
-            finished = self.wait()
-            self.assertIsNone(finished["error"])
-            return self.project()["video"]["stills"]["shots"]
-
-        with patch.object(background, "_session") as session:
-            session.return_value.run.side_effect = lambda outputs, inputs: [inputs["image"] * 255]
-            self.assertTrue(all(s.get("background_url") for s in batch()))
-            session.assert_called_once()
-            self.assertEqual(session.return_value.run.call_count, 2)
-            selected = video["effect_enhancement"]["shots"][0]
-            self.ok(self.client.post(f"{API}/project/video/effects/background", params=NAME, json={
-                "shot_id": selected["shot_id"], "image": selected["image"], "enabled": False,
-            }))
-            self.assertIsNone(self.wait()["error"])
-            disabled, ready = batch()
-            self.assertTrue(disabled["background_disabled"])
-            self.assertNotIn("background_url", disabled)
-            self.assertIn("background_url", ready)
-            session.assert_called_once()
+        shots = self.project()["video"]["stills"]["shots"]
+        self.assertTrue(all(s.get("depth_url") for s in shots))
+        self.assertTrue(all("background_url" not in s for s in shots))
 
     def test_generate_missing_depth_endpoint_and_model_switch(self):
         self.runtime.script_dir = Path.cwd()

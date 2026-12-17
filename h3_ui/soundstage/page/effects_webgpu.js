@@ -700,8 +700,6 @@ function syncBgScratch(name, width, height) {
 // 2) Precomputed multi-scale normal + 8-direction curvature AO (fsBakeNormalAo)
 // 3) Lazy clean-background inpainting (fsBgSeed + fsBgInpaint) only when parallax motion engages.
 function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true, segments = null, normalSlot = null, plate = null, encoder = null } = {}) {
-  const sceneSegView = segments?.view;
-  const hasActors = segments?.planes.length > 0 && segments.planes.length <= 16;
   if (!stillSlot || !depthSlot || !gpuRefineDepthPipeline || !gpuBakeNormalAoPipeline || !gpuBgSeedPipeline || !gpuBgInpaintPipeline) {
     return null;
   }
@@ -711,8 +709,8 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
   const fPxNorm = (depthMeta?.f_px && depthMeta?.width && depthMeta?.height)
     ? depthMeta.f_px / Math.max(depthMeta.width, depthMeta.height)
     : 1.1;
-  const segToken = sceneSegView ? viewIdOf(sceneSegView) : 0;
-  const refinedKey = `${stillSlot.src}|${depthSlot.src}|${stillSlot.width}x${stillSlot.height}|${depthSlot.width}x${depthSlot.height}|seg:${segToken}`;
+  // 2.5D & DoF geometry depends purely on the still + MoGe-3 depth + normals (independent of SAM masks).
+  const refinedKey = `${stillSlot.src}|${depthSlot.src}|${stillSlot.width}x${stillSlot.height}|${depthSlot.width}x${depthSlot.height}`;
   if (parallaxPrepSlots[name]?.refinedKey !== refinedKey && parallaxPrepSlots[otherName]?.refinedKey === refinedKey) {
     [parallaxPrepSlots[name], parallaxPrepSlots[otherName]] = [parallaxPrepSlots[otherName], parallaxPrepSlots[name]];
   }
@@ -721,10 +719,7 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
   let slot = parallaxPrepSlots[name];
   const needRefine = slot?.refinedKey !== refinedKey;
   const needNormal = needRefine || slot?.normalKey !== normalKey;
-  const source = needBg && readyStill(plate);
-  const plateSlot = source ? syncImageSlot(name + "Plate", otherName + "Plate", plate, source) : null;
-  const plateSrc = plateSlot?.src || "";
-  const needBgNow = Boolean(needBg && (needRefine || !slot?.bgReady || slot.plateSrc !== plateSrc));
+  const needBgNow = Boolean(needBg && (needRefine || needNormal || !slot?.bgReady));
   if (!needRefine && !needNormal && !needBgNow) {
     return slot;
   }
@@ -770,13 +765,13 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     prepNormalScratch[4] = fPxNorm;
     prepNormalScratch[5] = stillSlot.width;
     prepNormalScratch[6] = stillSlot.height;
-    prepNormalScratch[7] = hasActors ? 2 : sceneSegView ? 1 : 0;
+    prepNormalScratch[7] = 0;
     gpuDevice.queue.writeBuffer(gpuPrepUniformBuffer, metaSlotIdx * PREP_UNIFORM_STRIDE, prepNormalScratch);
   }
   if (needRefine) {
     // needRefine implies needNormal, so the normal target is scratch until the bake.
-    runPass(gpuHorizontalDepthPipeline, normalAo.view, getCachedPrepBindGroup(stillSlot.view, depthSlot.view, sceneSegView), metaSlotIdx);
-    runPass(gpuRefineDepthPipeline, refinedDepth.view, getCachedPrepBindGroup(stillSlot.view, normalAo.view, sceneSegView), metaSlotIdx);
+    runPass(gpuHorizontalDepthPipeline, normalAo.view, getCachedPrepBindGroup(stillSlot.view, depthSlot.view, null), metaSlotIdx);
+    runPass(gpuRefineDepthPipeline, refinedDepth.view, getCachedPrepBindGroup(stillSlot.view, normalAo.view, null), metaSlotIdx);
   }
   if (needNormal) {
     runPass(gpuBakeNormalAoPipeline, normalAo.view, getCachedPrepBindGroup(stillSlot.view, refinedDepth.view, normalSlot?.view || null), metaSlotIdx);
@@ -790,19 +785,10 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
       bg = createPrepTexture(bgW, bgH);
     }
     const scratch = syncBgScratch(name, bgW, bgH);
-    if (hasActors) {
-      if (actorMatte?.width !== segments.width || actorMatte?.height !== segments.height) {
-        destroyTextureEntry(actorMatte);
-        actorMatte = createPrepTexture(segments.width, segments.height);
-      }
-      runPass(gpuActorMattePipeline, actorMatte.view,
-        getCachedPrepBindGroup(sceneSegView, depthSlot.view, plateSlot?.view), metaSlotIdx);
-    }
-    const seedGroup = getCachedPrepBindGroup(stillSlot.view, refinedDepth.view, hasActors ? actorMatte.view : sceneSegView);
-    // The seed uses SAM. Inpaint can reuse its third binding for optional
-    // reconstructed color, retaining the GPU's propagated depth in alpha.
-    const inpaintFromA = getCachedPrepBindGroup(bg.view, refinedDepth.view, plateSlot?.view);
-    const inpaintFromB = getCachedPrepBindGroup(scratch.view, refinedDepth.view, plateSlot?.view);
+    // Pure Depth + Normal LDI background seed (no SAM masks, no 512px LaMa plate).
+    const seedGroup = getCachedPrepBindGroup(stillSlot.view, refinedDepth.view, normalAo.view);
+    const inpaintFromA = getCachedPrepBindGroup(bg.view, refinedDepth.view, null);
+    const inpaintFromB = getCachedPrepBindGroup(scratch.view, refinedDepth.view, null);
     runPass(gpuBgSeedPipeline, bg.view, seedGroup, metaSlotIdx);
     // Even number of ping-pong passes: starts in bg, ends in bg.
     for (let idx = 0; idx < PREP_INPAINT_STEPS.length; idx++) {
@@ -815,8 +801,7 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     gpuDevice.queue.submit([cmd.finish()]);
   }
 
-  slot = parallaxPrepSlots[name] = { refinedKey, normalKey, refinedDepth, normalAo, actorMatte, bg, bgReady,
-    plateSrc: needBgNow ? plateSrc : slot?.plateSrc };
+  slot = parallaxPrepSlots[name] = { refinedKey, normalKey, refinedDepth, normalAo, actorMatte: null, bg, bgReady, plateSrc: "" };
   return slot;
 }
 
@@ -1377,8 +1362,10 @@ function syncShotPrepPair(
   backCam, frontCam, pointer, encoder, backSegView = null, frontSegView = null,
   backNormal = null, frontNormal = null, backPlate = null, frontPlate = null, inspect = false
 ) {
-  const backNeedBg = inspect || (parallaxMotionActive(backCam, pointer) && (backDepthMeta?.parallax_scale ?? 1) > 0.01);
-  const frontNeedBg = parallaxMotionActive(frontCam, pointer) && (frontDepthMeta?.parallax_scale ?? 1) > 0.01;
+  const backDofActive = Number(backDepthMeta?.focus_z || 0) > 0 || Number(backCam?.blur || 0) > 0.001;
+  const frontDofActive = Number(frontDepthMeta?.focus_z || 0) > 0 || Number(frontCam?.blur || 0) > 0.001;
+  const backNeedBg = inspect || backDofActive || (parallaxMotionActive(backCam, pointer) && (backDepthMeta?.parallax_scale ?? 1) > 0.01);
+  const frontNeedBg = frontDofActive || (parallaxMotionActive(frontCam, pointer) && (frontDepthMeta?.parallax_scale ?? 1) > 0.01);
   let backPrep = null;
   let frontPrep = null;
   if (back && backDepth) {
@@ -1783,19 +1770,13 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         pointer,
       });
 
-      // fsBase has no air lights. Reuse its otherwise idle uniform space for
-      // near-to-far character planes, keeping the layer/temporal ABI intact.
-      const planes = precomputedSeg?.planes;
-      const count = bgView && planes?.length <= 16 ? planes.length : 0;
+      // Depth+Normal LDI handles 2.5D & DoF directly without SAM actor planes or LaMa plates.
+      const count = 0;
       const baseOffset = baseSlot * UNIFORM_SLOT_FLOATS;
-      if (count) uniformFloats.set(planes, baseOffset + 108);
-      uniformFloats[baseOffset + 124] = count;
+      uniformFloats[baseOffset + 124] = 0;
       uniformFloats[baseOffset + 125] = diagnostic;
-      // Identical stills can share either plate slot during a dissolve.
-      const plateView = bgView && prepSlot.plateSrc
-        ? [textureSlots.backPlate, textureSlots.frontPlate].find(p => p?.src === prepSlot.plateSrc)?.view
-        : null;
-      uniformFloats[baseOffset + 126] = plateView ? 1 : 0;
+      const plateView = null;
+      uniformFloats[baseOffset + 126] = 0;
 
       // Resolve valid visual layers and coalesce consecutive (atmo, light) pairs sharing the exact same mask/intensity/depth.
       resolvedLayers.length = 0;
@@ -1875,8 +1856,9 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         };
         passOps.push(baseOp);
         if (lensPass) {
+          // Bind clean native-res LDI background (backBgTex) + parallax map (backDepthTex) for layer-separated DoF!
           passOps.push({ pipeline: gpuLensPipeline, rtView: rtA.view, slot: baseSlot,
-            bindGroup: getCachedBindGroup(rtB.view, null, null, null, null) });
+            bindGroup: getCachedBindGroup(rtB.view, null, pxRt.view, null, null, bgView, null, null, null) });
         }
       }
 

@@ -528,3 +528,56 @@ class SoundStageEffectRegionsTests(unittest.TestCase):
             effect_enhancement.check_stack([{"preset": "light_3d", "mode": "full_frame", "light_track": [[0.5, 0.5]]}], set())
         with self.assertRaises(H3Error):
             effect_enhancement.check_stack([{"preset": "light_3d", "mode": "full_frame", "light_regions": ["r1", "missing"]}], {"r1"})
+
+    def test_select_best_new_mask_excludes_claimed_and_prefers_grounded_point(self):
+        from h3_app.soundstage.geometry import regions as reg_mod
+
+        w, h = 100, 100
+        left_mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(left_mask).rectangle((5, 20, 40, 95), fill=255)
+        right_mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(right_mask).rectangle((55, 20, 90, 95), fill=255)
+
+        elena_req = {
+            "label": "elena",
+            "prompt": "person",
+            "role": "character",
+            "box": [0.05, 0.2, 0.4, 0.95],
+            "include": [[0.22, 0.5]],
+            "exclude": [[0.72, 0.5]],
+        }
+        haruki_req = {
+            "label": "haruki",
+            "prompt": "person",
+            "role": "character",
+            "box": [0.55, 0.2, 0.9, 0.95],
+            "include": [[0.72, 0.5]],
+            "exclude": [[0.22, 0.5]],
+        }
+        # Text branch only returned right_mask (Haruki), while point branch returned left_mask (Elena).
+        chosen_elena = reg_mod._select_best_new_mask([right_mask], [left_mask], elena_req, w, h, return_source=True)
+        self.assertIsNotNone(chosen_elena)
+        self.assertEqual(chosen_elena[2], "point")
+        seen = [reg_mod._small_binary(chosen_elena[0])]
+        # Even if both masks are passed for Haruki, already_seen prevents stealing Elena's mask.
+        chosen_haruki = reg_mod._select_best_new_mask(
+            [left_mask, right_mask], [right_mask], haruki_req, w, h, return_source=True, already_seen=seen
+        )
+        self.assertIsNotNone(chosen_haruki)
+        self.assertGreater(chosen_haruki[1][0], 0.5)
+
+    def test_clip_mask_by_depth_removes_far_background_leakage(self):
+        import numpy as np
+        from h3_app.soundstage.geometry import regions as reg_mod
+
+        w, h = 64, 64
+        # Foreground character on left (inv_depth = 0.85), far sky on right (inv_depth = 0.05).
+        inv_depth = np.full((h, w), 0.05, dtype=np.float32)
+        inv_depth[:, :32] = 0.85
+        leaked = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(leaked).rectangle((8, 10, 56, 54), fill=255)
+        req = {"label": "elena", "role": "character", "include": [[0.25, 0.5]]}
+        clipped = reg_mod._clip_mask_by_depth(leaked, inv_depth, req, w, h)
+        arr = np.asarray(clipped)
+        self.assertGreater(int((arr[:, :32] > 127).sum()), 500)
+        self.assertEqual(int((arr[:, 34:] > 127).sum()), 0)

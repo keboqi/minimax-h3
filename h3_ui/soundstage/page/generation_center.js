@@ -610,25 +610,6 @@ export function createGenerationCenter({
             }, "VFX Studio") : null,
           ],
         }),
-        info.vfx.drawnStills ? stageRow({
-          num: "4C",
-          title: "AI Backgrounds for 3D Look",
-          stateClass: info.vfx.backgroundReady ? "ready" : "idle",
-          statusLabel: info.vfx.backgroundReady ? `${info.vfx.backgroundReady} ready` : "Optional",
-          detail: [
-            "LaMa fills areas revealed by camera motion. First use downloads 208 MB in Studio.",
-            info.vfx.depthReady < info.vfx.drawnStills ? "Generate depth above to include more stills." : "",
-            info.vfx.backgroundDisabled ? `Standard fill kept on ${plural(info.vfx.backgroundDisabled, "still")}.` : "",
-          ].filter(Boolean).join(" "),
-          actions: [
-            h("button", {
-              type: "button", class: "btn btn-small",
-              disabled: audioBusy || !hasGpu || !info.vfx.backgroundMissing || !generateBackgrounds,
-              title: hasGpu ? "Process stills with depth. Skip cached backgrounds and explicit standard fill choices." : NO_GPU,
-              onclick: runAndKeep(() => generateBackgrounds()),
-            }, `Generate AI backgrounds (${info.vfx.backgroundMissing})`),
-          ],
-        }) : null,
         stageRow({
           num: "5",
           title: "MiniMax H3 Video Slots & Final Render",
