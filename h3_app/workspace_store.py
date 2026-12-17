@@ -533,8 +533,11 @@ class WorkspaceStore:
         """Read a bounded, persisted media page without touching output files."""
         pattern = "%" + query.casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         where, params = self._catalog_scope(roots)
-        where += "AND kind=? AND (?=0 OR n.favorite=1) "
-        params += (kind, int(favorite))
+        if kind and kind != "All":
+            where += "AND kind=? "
+            params += (kind,)
+        where += "AND (?=0 OR n.favorite=1) "
+        params += (int(favorite),)
         if query.strip():
             where += "AND lower(path || ' ' || COALESCE(n.tags,'[]') || ' ' || metadata) LIKE ? ESCAPE '\\' "
             params += (pattern,)

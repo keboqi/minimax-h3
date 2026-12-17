@@ -321,7 +321,8 @@ class MediaController(MediaFinishingMixin):
         if paths is None:
             paths = self.services.catalog_inventory(mode, limit)
         if isinstance(paths, AssetInventory) and paths.total is not None:
-            if paths.kind != self.gallery_media_mode(mode):
+            expected_kind = "All" if mode == "All" else self.gallery_media_mode(mode)
+            if paths.kind != expected_kind:
                 raise ValueError("Gallery inventory does not match the media type.")
             items, selected = [], []
             failed = 0
@@ -333,7 +334,7 @@ class MediaController(MediaFinishingMixin):
                     items.append((str(root / name), info["caption"]))
                     selected.append(row["path"])
                     failed += int(not info.get("preview_available", True))
-            kind = {"Video": "videos", "Image": "images", "Audio": "audio files"}[paths.kind]
+            kind = {"All": "media items", "Video": "videos", "Image": "images", "Audio": "audio files"}[paths.kind]
             return AssetPage.from_scan(items, selected, paths.total, limit, kind, failed)
         media_mode = self.gallery_media_mode(mode)
         if isinstance(paths, AssetInventory) and paths.kind != media_mode:

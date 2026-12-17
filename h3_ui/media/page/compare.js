@@ -13,7 +13,7 @@
 
     const renderCompareDecisions = () => {
       const {a, b} = app.pair;
-      const ready = Boolean(a && b);
+      const ready = Boolean(a && b) && app.source !== "remote";
       $("compare-decisions").hidden = !ready;
       if (!ready) return;
       $("compare-star-a").textContent = a.favorite ? "Slot A Starred ★" : "Star Slot A";
@@ -60,11 +60,12 @@
     const renderFilmstrip = () => {
       const holder = $("compare-filmstrip");
       if (!holder) return;
-      if (app.mode === "Audio" || !app.items.length) {
-        holder.replaceChildren(h("span", {class: "small muted", text: "Switch to Video or Image to pick comparable outputs."}));
+      const candidates = app.items.filter((entry) => (entry.mode || app.mode) !== "Audio");
+      if (app.mode === "Audio" || !candidates.length) {
+        holder.replaceChildren(h("span", {class: "small muted", text: "Switch to All, Video, or Image to pick comparable outputs."}));
         return;
       }
-      holder.replaceChildren(...app.items.slice(0, 8).map((entry) => {
+      holder.replaceChildren(...candidates.slice(0, 8).map((entry) => {
         const isA = app.pair.a?.path === entry.path;
         const isB = app.pair.b?.path === entry.path;
         return h("div", {class: "filmstrip-item", "data-active": String(isA || isB)},
@@ -163,7 +164,8 @@
         commitSlot(slot, app.item, entry.thumb, options);
         return;
       }
-      const described = await request("GET", `/item?${query({mode: app.mode, path: entry.path})}`);
+      const endpoint = app.source === "remote" ? "/remote/item" : "/item";
+      const described = await request("GET", `${endpoint}?${query({mode: entry.mode || app.mode, path: entry.path})}`);
       commitSlot(slot, described, entry.thumb, options);
     });
 

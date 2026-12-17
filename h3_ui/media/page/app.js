@@ -9,10 +9,12 @@
   const {toast, guard} = createToast({duration: 3500, errorDuration: 6000});
 
   const STAR_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"></path></svg>';
-  const NOUN = {Video: "video", Image: "image", Audio: "audio"};
+  const NOUN = {All: "media item", Video: "video", Image: "image", Audio: "audio"};
 
   const app = {
-    boot: null, mode: "Video", query: "", favorite: false, engine: "", sort: "newest", limit: 48,
+    boot: null, source: "local", remote: null, remoteDialogMode: "url", remoteSwitchOnConnect: false,
+    tsPeers: [], tsSelectedPeerId: null,
+    mode: "All", query: "", favorite: false, engine: "", sort: "newest", limit: 48,
     counts: {Video: 0, Image: 0, Audio: 0}, view: "browse", compareZoom: "fit", diffOnly: false,
     items: [], selected: null, item: null, tab: "details", stage: "audio", batch: null,
     pair: {kind: null, a: null, b: null}, pairMessage: null,
@@ -20,13 +22,36 @@
   };
 
   // Helpers -------------------------------------------------------------------
+  const isRemote = () => app.source === "remote";
   const hasActiveFilters = () => Boolean(app.query || app.favorite || app.engine);
+
+  const batchEnhanceMode = () => {
+    if (isRemote() || !app.boot?.enhance.on) return null;
+    if (app.batch?.size) {
+      const kinds = new Set(Array.from(app.batch.values(), (it) => it.mode || app.mode));
+      if (kinds.size !== 1) return null;
+      const [only] = kinds;
+      return app.boot.enhance.methods[only]?.length ? only : null;
+    }
+    return app.mode !== "All" && app.boot.enhance.methods[app.mode]?.length ? app.mode : null;
+  };
+
+  const downloadUrlFor = (entry) => {
+    const mode = entry.mode || app.mode;
+    if (isRemote() || entry.remote) {
+      return `${API}/remote/file?${query({c: app.remote?.id || "", mode, path: entry.path, download: "1"})}`;
+    }
+    if (entry.layered) {
+      return `${API}/layers/png?${query({path: entry.path, download: "1"})}`;
+    }
+    return `${API}/file?${query({mode, path: entry.path, download: "1"})}`;
+  };
 
   const parseCardMeta = (item) => {
     const rawParts = String(item.caption || "").split(" · ").map((part) => part.trim()).filter(Boolean);
-    const engine = item.engine || rawParts[0] || app.mode;
+    const engine = item.engine || rawParts[0] || item.mode || app.mode;
     const rest = rawParts.filter((part, index) => part !== item.name && !(index === 0 && part === engine));
-    return {engine, meta: rest.join(" · ") || item.caption || app.mode};
+    return {engine, meta: rest.join(" · ") || item.caption || item.mode || app.mode};
   };
 
   const syncFilterChrome = () => {
@@ -37,17 +62,32 @@
     $("favorite-only").setAttribute("aria-pressed", String(app.favorite));
   };
 
-  const syncWorkspaceChrome = () => {
-    const enhanceAvailable = Boolean(app.boot?.enhance.on && app.boot?.enhance.methods[app.mode]?.length);
-    if (app.view === "batch" && !enhanceAvailable) {
-      app.view = "browse";
-      app.batch = null;
+  const syncSourceChrome = () => {
+    const remote = isRemote();
+    const conn = app.remote;
+    $("source-local").setAttribute("aria-pressed", String(!remote));
+    $("source-remote").setAttribute("aria-pressed", String(remote));
+    $("remote-dot").hidden = !conn;
+    $("source-remote-label").textContent = conn ? conn.label : "Remote";
+    $("remote-open-label").textContent = conn ? "Remote ✓" : "Remote…";
+    $("add-open").hidden = remote;
+    $("upkeep-open").hidden = remote;
+    $("empty-add").hidden = remote;
+    $("remote-banner").hidden = !remote;
+    if (remote && conn) {
+      const via = conn.kind === "tailscale" ? "Persistent Tailscale" : conn.target;
+      $("remote-banner-title").textContent = `Viewing remote media · ${conn.label} · View only`;
+      $("remote-banner-sub").textContent = `${conn.app} (${via}) — preview, compare, download, or batch import to this server.`;
     }
+  };
+
+  const syncWorkspaceChrome = () => {
+    syncSourceChrome();
     const isCompare = app.view === "compare";
     const isBatch = app.view === "batch";
     $("mode-browse").setAttribute("aria-pressed", String(app.view === "browse"));
     $("mode-compare").setAttribute("aria-pressed", String(isCompare));
-    $("mode-batch").hidden = !enhanceAvailable;
+    $("mode-batch").hidden = false;
     $("mode-batch").setAttribute("aria-pressed", String(isBatch));
     const pairCount = (app.pair.a ? 1 : 0) + (app.pair.b ? 1 : 0);
     $("compare-mode-count").textContent = `${pairCount}/2`;
@@ -64,7 +104,6 @@
 
   const setWorkspaceView = (nextView) => {
     if (nextView === "batch") {
-      if (!app.boot?.enhance.on || !app.boot?.enhance.methods[app.mode]?.length) return;
       app.view = "batch";
       if (!app.batch) app.batch = new Map();
     } else if (nextView === "compare") {
@@ -85,13 +124,24 @@
   // Browsing ------------------------------------------------------------------
   const renderKinds = (counts = app.counts) => {
     app.counts = {...app.counts, ...counts};
-    const total = Object.values(app.counts).reduce((sum, count) => sum + Number(count || 0), 0);
-    $("total-summary").textContent = `${total.toLocaleString("en")} indexed output${total === 1 ? "" : "s"}`;
-    $("kinds").replaceChildren(...app.boot.kinds.map((kind) => h("button", {
-      type: "button", "aria-pressed": String(kind === app.mode), onclick: () => switchMode(kind),
-    }, kind, " ", h("span", {class: "count", text: String(app.counts[kind] ?? 0)}))));
-    const kindCount = app.counts[app.mode] ?? 0;
-    $("empty-library").textContent = `Empty ${NOUN[app.mode]} library (${kindCount})…`;
+    const total = ["Video", "Image", "Audio"].reduce((sum, k) => sum + Number(app.counts[k] || 0), 0);
+    $("total-summary").textContent = isRemote() && app.remote
+      ? `${total.toLocaleString("en")} remote output${total === 1 ? "" : "s"} · ${app.remote.label}`
+      : `${total.toLocaleString("en")} indexed output${total === 1 ? "" : "s"}`;
+    $("kinds").replaceChildren(...app.boot.kinds.map((kind) => {
+      const count = kind === "All" ? total : (app.counts[kind] ?? 0);
+      return h("button", {
+        type: "button", "aria-pressed": String(kind === app.mode), onclick: () => switchMode(kind),
+      }, kind, " ", h("span", {class: "count", text: String(count)}));
+    }));
+    if (app.mode === "All") {
+      $("empty-library").disabled = true;
+      $("empty-library").textContent = "Switch to Video, Image, or Audio to empty a library";
+    } else {
+      const kindCount = app.counts[app.mode] ?? 0;
+      $("empty-library").disabled = false;
+      $("empty-library").textContent = `Empty ${NOUN[app.mode]} library (${kindCount})…`;
+    }
   };
 
   const renderEngines = (engines, engine) => {
@@ -113,8 +163,12 @@
     const isSelected = inBatch ? batchOrder >= 0 : item.path === app.selected;
     const {engine, meta} = parseCardMeta(item);
 
-    const thumb = h("div", {class: "thumb"}, h("img", {loading: "lazy", decoding: "async", alt: "", src: item.thumb}));
+    const itemMode = item.mode || app.mode;
+    const thumb = h("div", {class: "thumb"}, item.thumb ? h("img", {loading: "lazy", decoding: "async", alt: "", src: item.thumb}) : null);
     if (mark) thumb.append(h("span", {class: "mark", text: mark}));
+    if (app.mode === "All" && itemMode && itemMode !== "All") {
+      thumb.append(h("span", {class: "kind-badge", text: itemMode}));
+    }
     if (item.layered) thumb.append(h("span", {class: "feature-pill", text: "Layered"}));
     if (inBatch) {
       thumb.append(h("span", {
@@ -127,19 +181,18 @@
       type: "button", class: "card-main", title: item.caption,
       "aria-pressed": String(isSelected),
       onclick: () => {
-        if (!app.batch) return select(item.path);
+        if (!app.batch) return select(item.path, {itemMode});
         if (app.batch.has(item.path)) app.batch.delete(item.path);
         else app.batch.set(item.path, item);
         renderGrid();
-        renderBatch();
-        renderMethod();
+        renderSelection();
         syncWorkspaceChrome();
       },
     }, thumb, h("span", {class: "label"},
       h("span", {class: "name", text: item.name}),
       h("span", {class: "meta", text: meta})));
 
-    const starButton = !inBatch && h("button", {
+    const starButton = !inBatch && !isRemote() && h("button", {
       type: "button",
       class: "card-star",
       innerHTML: STAR_SVG,
@@ -158,7 +211,7 @@
     };
     setFavorite(item.favorite);
 
-    const canCompare = !inBatch && app.mode !== "Audio";
+    const canCompare = !inBatch && itemMode !== "Audio";
     const footer = !inBatch && h("div", {class: "card-foot"},
       h("span", {class: "engine-chip", text: engine, title: engine}),
       canCompare && h("div", {class: "card-ab"},
@@ -184,7 +237,7 @@
       setSelected(order >= 0);
       thumb.querySelector(".batch-check").textContent = order >= 0 ? `#${order + 1}` : "+";
     };
-    return {node, item, inBatch, isA, isB, setSelected, setOrder, setFavorite};
+    return {node, item, inBatch, isRemote: isRemote(), isA, isB, setSelected, setOrder, setFavorite};
   };
 
   let cards = new Map();
@@ -205,10 +258,10 @@
       const order = orders.get(item.path) ?? -1;
       let card = cards.get(item.path);
       const prev = card?.item;
-      if (!card || card.inBatch !== Boolean(app.batch)
+      if (!card || card.inBatch !== Boolean(app.batch) || card.isRemote !== isRemote()
           || card.isA !== (app.pair.a?.path === item.path) || card.isB !== (app.pair.b?.path === item.path)
           || prev.caption !== item.caption || prev.thumb !== item.thumb || prev.engine !== item.engine
-          || prev.layered !== item.layered) {
+          || prev.layered !== item.layered || prev.mode !== item.mode) {
         card?.node.remove();
         card = thumbCard(item, order);
       } else {
@@ -241,11 +294,13 @@
     $("empty").hidden = $("more").disabled = true;
     $("status").textContent = "Loading media…";
     try {
-      const found = await request("GET", `/items?${query({
+      const endpoint = isRemote() ? "/remote/items" : "/items";
+      const found = await request("GET", `${endpoint}?${query({
         mode: app.mode, query: app.query, favorite: app.favorite, engine: app.engine, sort: app.sort, limit,
       })}`, undefined, {signal: controller.signal});
       if (controller.signal.aborted) return false;
       if (!Array.isArray(found?.items)) throw new Error("Invalid media list.");
+      if (found.remote) app.remote = found.remote;
       app.limit = limit;
       app.items = found.items;
       hasMore = found.more;
@@ -327,8 +382,8 @@
     syncWorkspaceChrome();
   };
 
-  const select = guard(async (path, {mode = null} = {}) => {
-    if (mode && mode !== app.mode) {
+  const select = guard(async (path, {mode = null, itemMode = null} = {}) => {
+    if (mode && app.mode !== "All" && mode !== app.mode) {
       changeMode(mode);
       if (!await loadItems({reset: true})) return;
     }
@@ -341,7 +396,10 @@
     const controller = picking = new AbortController();
     let item;
     try {
-      item = await request("GET", `/item?${query({mode: app.mode, path})}`, undefined, {signal: controller.signal});
+      const listed = app.items.find((entry) => entry.path === path);
+      const resolvedMode = itemMode || mode || listed?.mode || app.mode;
+      const endpoint = isRemote() ? "/remote/item" : "/item";
+      item = await request("GET", `${endpoint}?${query({mode: resolvedMode, path})}`, undefined, {signal: controller.signal});
       if (controller.signal.aborted) return;
       if (!item?.path) throw new Error("Couldn’t load this output. Select it to retry.");
     } catch (error) {
@@ -444,12 +502,14 @@
 
   const renderSelection = () => {
     const item = app.item;
+    const remote = isRemote();
+    const enhMode = batchEnhanceMode();
     renderBatch();
     $("no-selection").hidden = Boolean(item || app.batch);
     $("selection").hidden = !item || Boolean(app.batch);
-    $("manage").hidden = $("selection").hidden;
+    $("manage").hidden = remote || $("selection").hidden;
     pausePreview();
-    if (app.batch) fillMethods(app.mode);
+    if (app.batch && enhMode) fillMethods(enhMode);
     if (!item || app.batch) { renderTabs(); return; }
 
     renderPreview();
@@ -460,7 +520,7 @@
 
     $("favorite").setAttribute("aria-pressed", String(item.favorite));
     $("favorite-label").textContent = item.favorite ? "Starred" : "Favorite";
-    $("favorite").disabled = !item.asset_id;
+    $("favorite").disabled = remote || !item.asset_id;
 
     $("download").href = item.download;
     $("download").setAttribute("download", item.name);
@@ -469,12 +529,25 @@
       : item.mode === "Image" ? "Download original image"
         : item.mode === "Audio" ? "Download audio" : "Download video";
 
-    $("layers-open").hidden = !item.layered;
+    const transferBtn = $("remote-item-transfer");
+    if (remote) {
+      transferBtn.hidden = false;
+      transferBtn.textContent = "Import to this server";
+      transferBtn.disabled = Boolean(app.runs.transfer?.active);
+    } else if (app.remote?.push) {
+      transferBtn.hidden = false;
+      transferBtn.textContent = `Push to ${app.remote.label}`;
+      transferBtn.disabled = Boolean(app.runs.transfer?.active);
+    } else {
+      transferBtn.hidden = true;
+    }
+
+    $("layers-open").hidden = remote || !item.layered;
     $("svg-fullscreen").hidden = !item.svg;
     const comparable = item.mode !== "Audio" && Boolean(item.asset_id);
     $("add-a").hidden = $("add-b").hidden = item.mode === "Audio";
     $("add-a").disabled = $("add-b").disabled = !comparable;
-    $("set-as").hidden = item.mode !== "Image" || Boolean(item.svg) || !app.boot.set_as.length;
+    $("set-as").hidden = remote || item.mode !== "Image" || Boolean(item.svg) || !app.boot.set_as.length;
 
     // Structured Overview: Prompt, Parameters, Tag Chips, Lineage & Collapsible Raw JSON
     const promptText = String(item.prompt || "").trim();
@@ -488,8 +561,9 @@
       h("strong", {text: entry.value, title: entry.value}))));
 
     $("tags").value = item.tags;
-    $("tags").disabled = $("tags-save").disabled = !item.asset_id;
-    renderTagChips(item.tags, Boolean(item.asset_id));
+    $("tags").disabled = $("tags-save").disabled = remote || !item.asset_id;
+    $("tags").closest(".row").hidden = remote;
+    renderTagChips(item.tags, !remote && Boolean(item.asset_id));
     renderLineage(item.lineage);
 
     $("settings-title").textContent = `Raw snapshot & identity JSON · ${item.name}`;
@@ -503,7 +577,7 @@
       : "Media used by queued or active jobs stays protected.";
 
     // Enhance tab
-    const enhance = app.boot.enhance.on && item.mode !== "Audio";
+    const enhance = !remote && app.boot.enhance.on && item.mode !== "Audio";
     $("tab-enhance").hidden = !enhance;
     $("tab-enhance").textContent = item.mode === "Image" ? "Process image" : "Enhance selected media";
     if (!enhance && app.tab === "enhance") app.tab = "details";
@@ -516,8 +590,9 @@
     for (const button of $("tabs").querySelectorAll("button")) {
       button.setAttribute("aria-selected", String(button.dataset.tab === app.tab));
     }
+    const showBatchEnhance = Boolean(app.batch && batchEnhanceMode());
     $("panel-details").hidden = Boolean(app.batch) || !app.item || app.tab !== "details";
-    $("panel-enhance").hidden = !app.batch && (!app.item || app.tab !== "enhance");
+    $("panel-enhance").hidden = app.batch ? !showBatchEnhance : (!app.item || app.tab !== "enhance");
     if (app.batch) $("panel-enhance").removeAttribute("role");
     else $("panel-enhance").setAttribute("role", "tabpanel");
   };
@@ -566,23 +641,75 @@
   // Enhance & Batch Queue -----------------------------------------------------
   const renderBatch = () => {
     const batch = app.batch;
-    const available = Boolean(app.boot.enhance.on && app.boot.enhance.methods[app.mode]?.length);
-    $("batch-toggle").hidden = !available;
+    const remote = isRemote();
+    const enhMode = batchEnhanceMode();
+    const count = batch?.size ?? 0;
+    const transferBusy = Boolean(app.runs.transfer?.active);
+
+    $("batch-toggle").hidden = false;
     $("batch-toggle").setAttribute("aria-pressed", String(Boolean(batch)));
     $("batch-toggle").textContent = batch ? "Exit batch mode" : "Select for batch";
     $("batch-toolbar").hidden = !batch;
-    $("batch-count").textContent = batch?.size
-      ? `${batch.size} ${NOUN[app.mode]}${batch.size === 1 ? "" : "s"} queued in selection order.`
-      : "Click thumbnails in the order they should be processed.";
-    $("batch-clear").hidden = !batch?.size;
+    $("batch-headline").textContent = remote ? "Batch Import & Download" : "Batch Actions";
+    $("batch-count").textContent = count
+      ? `${count} ${NOUN[app.mode]}${count === 1 ? "" : "s"} selected in order.`
+      : remote
+        ? "Click remote thumbnails to import to this server or download."
+        : "Click thumbnails to download, push to a remote server, or run GPU enhancement.";
+    $("batch-clear").hidden = !count;
     if ($("batch-download")) {
-      $("batch-download").hidden = !batch?.size;
-      $("batch-download").textContent = batch?.size ? `Download ZIP (${batch.size})` : "Download ZIP";
+      $("batch-download").hidden = !count;
+      $("batch-download").textContent = count ? `Download ZIP (${count})` : "Download ZIP";
     }
-    $("batch-settings").hidden = !(batch?.size >= 2);
+    if ($("batch-download-each")) {
+      $("batch-download-each").hidden = !count;
+      $("batch-download-each").textContent = count ? `Download one by one (${count})` : "Download one by one";
+    }
+    if ($("batch-transfer")) {
+      $("batch-transfer").hidden = !count;
+      $("batch-transfer").disabled = transferBusy || (!remote && app.remote && !app.remote.push);
+      $("batch-transfer").textContent = remote
+        ? `Import to this server (${count})`
+        : app.remote
+          ? `Push to ${app.remote.label} (${count})`
+          : `Push to remote (${count})…`;
+    }
+    $("batch-settings").hidden = !(count >= 2 && enhMode);
     $("batch-selection").hidden = !batch;
-    $("batch-picks").hidden = !batch?.size;
-    $("batch-picks").replaceChildren(...Array.from(batch?.values() ?? [], ({name}) => h("li", {class: "mono", text: name})));
+    $("batch-picks").hidden = !count;
+    $("batch-picks").replaceChildren(...Array.from(batch?.values() ?? [], ({name, mode}) =>
+      h("li", {class: "mono", text: app.mode === "All" && mode ? `[${mode}] ${name}` : name})));
+
+    // Inspector Batch Transfer box
+    $("batch-panel-title").textContent = remote ? "Batch Import from Remote" : "Batch Selection";
+    $("batch-panel-copy").textContent = remote
+      ? "Select remote items in the grid to import them into this server's local library or download them."
+      : enhMode
+        ? "Download selected items, push them to a remote server, or configure a GPU recipe below (2+ items of the same type)."
+        : "Download selected items (ZIP or one by one) or push them to a connected remote server.";
+
+    $("batch-transfer-title").textContent = remote ? "Import from Remote" : "Push to Remote";
+    if (remote && app.remote) {
+      $("batch-transfer-target").textContent = `From ${app.remote.label}`;
+      $("batch-transfer-note").textContent = "Copies selected remote media, provenance snapshots, tags, and stars into this server's local library.";
+      $("batch-transfer-run").textContent = count ? `Import ${count} item${count === 1 ? "" : "s"} to this server` : "Select items to import";
+      $("batch-transfer-run").disabled = !count || transferBusy;
+      $("batch-transfer-connect").textContent = "Change…";
+    } else if (app.remote) {
+      $("batch-transfer-target").textContent = `To ${app.remote.label}`;
+      $("batch-transfer-note").textContent = app.remote.push
+        ? `Uploads selected local media, snapshots, tags, and stars to ${app.remote.label}.`
+        : `${app.remote.label} does not support pushing media yet.`;
+      $("batch-transfer-run").textContent = count ? `Push ${count} item${count === 1 ? "" : "s"} to ${app.remote.label}` : "Select items to push";
+      $("batch-transfer-run").disabled = !count || transferBusy || !app.remote.push;
+      $("batch-transfer-connect").textContent = "Change…";
+    } else {
+      $("batch-transfer-target").textContent = "Not connected";
+      $("batch-transfer-note").textContent = "Connect an Endpoint URL or Persistent Tailscale Workshop to push selected media.";
+      $("batch-transfer-run").textContent = "Connect & push…";
+      $("batch-transfer-run").disabled = !count;
+      $("batch-transfer-connect").textContent = "Connect…";
+    }
   };
 
   const fillSelect = (select, values, value) => {
@@ -612,10 +739,11 @@
       : fields.svg
         ? "Baidu Unlimited-SVG redraws the selected image into an editable SVG vector file. Model weights download on first use."
         : app.boot.enhance.method_help;
+    const targetMode = app.batch ? (batchEnhanceMode() || app.mode) : (app.item?.mode || app.mode);
     $("enhance-run").textContent = fields.layers ? "Configure layers"
       : fields.svg ? (app.batch ? `Convert ${app.batch.size} images to SVG` : "Convert selected image to SVG")
-      : app.batch ? `Enhance ${app.batch.size} ${NOUN[app.mode]}s`
-        : app.mode === "Image" ? "Enhance selected image" : "Enhance selected media";
+      : app.batch ? `Enhance ${app.batch.size} ${NOUN[targetMode]}s`
+        : targetMode === "Image" ? "Enhance selected image" : "Enhance selected media";
     $("enhance-copy").textContent = app.batch ? "Each processed copy joins the library linked to its source."
       : "Processing creates a new library item linked in lineage.";
     $("resolution-box").hidden = !fields.resolution;
@@ -631,9 +759,10 @@
   };
 
   const enhance = guard(async () => {
-    if (app.batch ? app.batch.size < 2 : !app.item) return;
+    const enhMode = app.batch ? batchEnhanceMode() : app.item?.mode;
+    if (app.batch ? (app.batch.size < 2 || !enhMode) : !app.item) return;
     const method = $("method").value;
-    const source = app.batch ? {mode: app.mode, paths: [...app.batch.keys()]}
+    const source = app.batch ? {mode: enhMode, paths: [...app.batch.keys()]}
       : {mode: app.item.mode, path: app.item.path};
     if (app.boot.enhance.fields[method]?.layers) {
       openDecomposition(source, method, app.batch ? app.batch.values().next().value : app.item);
@@ -674,8 +803,9 @@
 
   const confirmSelectedDeletion = guard(async () => {
     const path = app.selected;
+    const mode = app.item?.mode || app.mode;
     try {
-      const answer = await post("/delete/confirm", {mode: app.mode, path});
+      const answer = await post("/delete/confirm", {mode, path});
       toast(answer.message);
       if (app.selected === path) clearSelection();
     } finally {
@@ -705,7 +835,7 @@
   });
 
   // Long work -----------------------------------------------------------------
-  const RUN_STATUS = {scan: "scan-status", download: "download-status", enhance: "enhance-status"};
+  const RUN_STATUS = {scan: "scan-status", download: "download-status", enhance: "enhance-status", transfer: "transfer-status"};
   let lastLivePreviewUrl = null;
   let livePreviewBlobUrl = null;
   let livePreviewInFlight = false;
@@ -755,13 +885,15 @@
     app.runs = runs || {};
     for (const [kind, run] of Object.entries(app.runs)) {
       if (!run) continue;
-      const node = $(run.batch ? "batch-status" : RUN_STATUS[kind]);
-      node.textContent = run.error ? `${run.status} ${run.error}` : run.status;
-      node.hidden = false;
+      const node = $(kind === "transfer" ? "transfer-status" : (run.batch ? "batch-status" : RUN_STATUS[kind]));
+      if (node) {
+        node.textContent = run.error ? `${run.status} ${run.error}` : run.status;
+        node.hidden = false;
+      }
       const seen = app.seen[kind];
       const watched = seen && seen.id === run.id && seen.active;
       const unseen = app.baselined && (!seen || seen.id !== run.id);
-      if (!run.active && (watched || unseen)) finished(run);
+      if (!run.active && (watched || unseen)) finished(run, kind);
       app.seen[kind] = {id: run.id, active: run.active};
     }
     app.baselined = true;
@@ -771,6 +903,14 @@
     $("batch-progress").hidden = !enhancement?.batch;
     $("batch-stop").hidden = !enhancement?.active;
     $("batch-stop").disabled = Boolean(enhancement?.stopping);
+    const transfer = app.runs.transfer;
+    $("transfer-progress").hidden = !transfer;
+    $("transfer-stop").hidden = !transfer?.active;
+    $("transfer-stop").disabled = Boolean(transfer?.stopping);
+    renderBatch();
+    if (app.item) {
+      $("remote-item-transfer").disabled = Boolean(transfer?.active);
+    }
     const liveUrl = enhancement?.active ? enhancement.preview_url || null : null;
     if (liveUrl) {
       $("enhance-live-box").hidden = false;
@@ -791,11 +931,16 @@
     if (anyActive()) poll();
   };
 
-  const finished = guard(async (run) => {
+  const finished = guard(async (run, kind = "") => {
     if (run.error) toast(run.error, true);
-    if (run.result && run.mode && !app.batch) {
-      if (app.mode !== run.mode) changeMode(run.mode);
-      if (await loadItems({reset: true})) await select(run.result);
+    else if (kind === "transfer" && run.status) toast(run.status);
+    if (kind === "transfer") {
+      if (!isRemote()) await loadItems();
+      return;
+    }
+    if (run.result && run.mode && !app.batch && !isRemote()) {
+      if (app.mode !== "All" && app.mode !== run.mode) changeMode(run.mode);
+      if (await loadItems({reset: true})) await select(run.result, {itemMode: run.mode});
       if (svgViewer.live && $("svg-viewer-dialog").open && app.item?.svg) {
         openSvgViewer({url: app.item.url, title: app.item.name, live: false, keepOpen: true});
       }
@@ -1090,8 +1235,8 @@
       if (!picked.length) $("import-tags").value = "";
       renderPicked();
       $("import-status").textContent = answer.status;
-      changeMode(answer.mode);
-      if (await loadItems({reset: true})) await select(answer.selected);
+      if (app.mode !== "All") changeMode(answer.mode);
+      if (await loadItems({reset: true})) await select(answer.selected, {itemMode: answer.mode});
       if (!picked.length) $("add-dialog").close();
     } finally {
       $("import-run").disabled = !picked.length;
@@ -1165,6 +1310,217 @@
       }
       loadItems().catch(() => {});
     },
+  });
+
+  // Remote Media Connection & Source Switching --------------------------------
+  const switchSource = guard(async (nextSource) => {
+    if (nextSource === "remote" && !app.remote) {
+      openRemoteDialog({switchOnConnect: true});
+      return;
+    }
+    if (nextSource === app.source) return;
+    app.source = nextSource;
+    app.engine = "";
+    app.view = "browse";
+    app.batch = null;
+    app.items = [];
+    app.pair = {kind: null, a: null, b: null};
+    app.pairMessage = null;
+    $("compare-view").replaceChildren();
+    hasMore = false;
+    clearSelection();
+    renderKinds();
+    renderEngines([], "");
+    renderGrid();
+    renderTray();
+    syncWorkspaceChrome();
+    await loadItems({reset: true});
+  });
+
+  const renderRemoteMode = () => {
+    const hasTs = Boolean(app.boot?.tailscale);
+    $("remote-mode-seg").hidden = !hasTs;
+    if (!hasTs) app.remoteDialogMode = "url";
+    for (const btn of $("remote-mode-seg").querySelectorAll("button")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.remoteMode === app.remoteDialogMode));
+    }
+    $("remote-tailscale-pane").hidden = !hasTs || app.remoteDialogMode !== "tailscale";
+    $("remote-url-form").hidden = hasTs && app.remoteDialogMode === "tailscale";
+  };
+
+  const renderRemoteDialog = () => {
+    const conn = app.remote;
+    $("remote-connected-box").hidden = !conn;
+    if (conn) {
+      $("remote-conn-label").textContent = conn.label;
+      const total = ["Video", "Image", "Audio"].reduce((s, k) => s + Number(conn.counts?.[k] || 0), 0);
+      const via = conn.kind === "tailscale" ? "Persistent Tailscale" : conn.target;
+      $("remote-conn-sub").textContent = `${conn.app} · ${via} · ${total.toLocaleString("en")} media items`;
+      $("remote-view-now").hidden = isRemote();
+    }
+    renderRemoteMode();
+  };
+
+  const renderTailscalePeers = () => {
+    const list = $("remote-ts-peers");
+    list.replaceChildren(...app.tsPeers.map((peer) => {
+      const checked = peer.id === app.tsSelectedPeerId;
+      const route = peer.direct ? "Direct" : (peer.relay ? `Relay (${peer.relay})` : "Tailnet");
+      return h("button", {
+        type: "button", class: "peer-item", role: "radio", "aria-checked": String(checked),
+        onclick: () => {
+          app.tsSelectedPeerId = peer.id;
+          renderTailscalePeers();
+        },
+      },
+      h("span", {class: "peer-name", text: peer.name}),
+      h("span", {class: "peer-meta", text: route}));
+    }));
+    $("remote-ts-connect").disabled = !app.tsSelectedPeerId;
+  };
+
+  const loadTailscalePeers = guard(async () => {
+    if (!app.boot?.tailscale) return;
+    $("remote-ts-status").textContent = "Discovering Persistent Tailscale Workshops…";
+    $("remote-ts-refresh").disabled = true;
+    try {
+      const res = await request("GET", "/remote/tailscale");
+      app.tsPeers = Array.isArray(res?.peers) ? res.peers : [];
+      if (!app.tsPeers.some((p) => p.id === app.tsSelectedPeerId)) {
+        app.tsSelectedPeerId = app.tsPeers[0]?.id || null;
+      }
+      renderTailscalePeers();
+      $("remote-ts-status").textContent = app.tsPeers.length
+        ? `${app.tsPeers.length} online Workshop${app.tsPeers.length === 1 ? "" : "s"} found on your tailnet.`
+        : "No online Persistent Tailscale Workshops found.";
+    } finally {
+      $("remote-ts-refresh").disabled = false;
+    }
+  });
+
+  const openRemoteDialog = ({switchOnConnect = false} = {}) => {
+    app.remoteSwitchOnConnect = Boolean(switchOnConnect);
+    if (app.boot?.tailscale && !app.remote) app.remoteDialogMode = "tailscale";
+    $("remote-connect-status").textContent = "";
+    renderRemoteDialog();
+    $("remote-dialog").showModal();
+    if (app.boot?.tailscale && app.remoteDialogMode === "tailscale") loadTailscalePeers();
+  };
+
+  const finishRemoteConnect = async (remote) => {
+    app.remote = remote;
+    renderRemoteDialog();
+    syncWorkspaceChrome();
+    renderSelection();
+    toast(`Connected to ${remote.label}.`);
+    $("remote-dialog").close();
+    if (app.remoteSwitchOnConnect || isRemote()) {
+      app.remoteSwitchOnConnect = false;
+      if (!isRemote()) {
+        await switchSource("remote");
+      } else {
+        await loadItems({reset: true});
+      }
+    }
+  };
+
+  const connectRemoteUrl = guard(async (event) => {
+    event.preventDefault();
+    const url = $("remote-url-input").value.trim();
+    if (!url) throw new Error("Enter a remote Studio or Workshop URL.");
+    $("remote-url-connect").disabled = true;
+    $("remote-connect-status").textContent = "Connecting…";
+    try {
+      const res = await post("/remote/connect", {
+        url,
+        modal_key: $("remote-modal-key").value.trim(),
+        modal_secret: $("remote-modal-secret").value.trim(),
+      });
+      await finishRemoteConnect(res.remote);
+    } finally {
+      $("remote-url-connect").disabled = false;
+      $("remote-connect-status").textContent = "";
+    }
+  });
+
+  const connectRemoteTailscale = guard(async () => {
+    if (!app.tsSelectedPeerId) return;
+    $("remote-ts-connect").disabled = true;
+    $("remote-ts-status").textContent = "Connecting over Tailscale…";
+    try {
+      const res = await post("/remote/connect", {peer_id: app.tsSelectedPeerId});
+      await finishRemoteConnect(res.remote);
+    } finally {
+      $("remote-ts-connect").disabled = !app.tsSelectedPeerId;
+    }
+  });
+
+  const disconnectRemote = guard(async () => {
+    await post("/remote/disconnect");
+    app.remote = null;
+    if (isRemote()) {
+      await switchSource("local");
+    } else {
+      syncWorkspaceChrome();
+      renderSelection();
+    }
+    renderRemoteDialog();
+    toast("Disconnected from remote media server.");
+  });
+
+  const runBatchTransfer = guard(async () => {
+    if (!app.batch?.size) return;
+    if (!app.remote) {
+      openRemoteDialog({switchOnConnect: false});
+      return;
+    }
+    const items = Array.from(app.batch.values(), (entry) => ({
+      mode: entry.mode || app.mode,
+      path: entry.path,
+      name: entry.name,
+    }));
+    const endpoint = isRemote() ? "/remote/pull" : "/remote/push";
+    const answer = await post(endpoint, {items});
+    takeRuns(answer.runs);
+  });
+
+  const runSingleItemTransfer = guard(async () => {
+    if (!app.item) return;
+    if (!app.remote) {
+      openRemoteDialog({switchOnConnect: false});
+      return;
+    }
+    const items = [{mode: app.item.mode, path: app.item.path, name: app.item.name}];
+    const endpoint = isRemote() ? "/remote/pull" : "/remote/push";
+    const answer = await post(endpoint, {items});
+    takeRuns(answer.runs);
+  });
+
+  const downloadBatchOneByOne = guard(async () => {
+    if (!app.batch?.size) return;
+    const entries = Array.from(app.batch.values());
+    const btn = $("batch-download-each");
+    const prevLabel = btn.textContent;
+    btn.disabled = true;
+    try {
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        btn.textContent = `Downloading ${i + 1}/${entries.length}…`;
+        const a = document.createElement("a");
+        a.href = downloadUrlFor(entry);
+        a.download = entry.name || "";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        if (i + 1 < entries.length) {
+          await new Promise((resolve) => setTimeout(resolve, 220));
+        }
+      }
+      toast(`Started ${entries.length} download${entries.length === 1 ? "" : "s"}.`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevLabel;
+    }
   });
 
   // Event Bindings ------------------------------------------------------------
@@ -1266,6 +1622,38 @@
       queueFit();
     });
 
+    // Source switcher & Remote Connect Dialog
+    $("source-local").addEventListener("click", () => switchSource("local"));
+    $("source-remote").addEventListener("click", () => switchSource("remote"));
+    $("remote-open").addEventListener("click", () => openRemoteDialog({switchOnConnect: false}));
+    $("remote-banner-local").addEventListener("click", () => switchSource("local"));
+    $("remote-banner-change").addEventListener("click", () => openRemoteDialog({switchOnConnect: true}));
+    $("remote-banner-disconnect").addEventListener("click", disconnectRemote);
+    for (const id of ["remote-close", "remote-done"]) {
+      $(id).addEventListener("click", () => $("remote-dialog").close());
+    }
+    $("remote-view-now").addEventListener("click", () => {
+      $("remote-dialog").close();
+      switchSource("remote");
+    });
+    $("remote-disconnect-btn").addEventListener("click", disconnectRemote);
+    $("remote-mode-seg").addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-remote-mode]");
+      if (!btn) return;
+      app.remoteDialogMode = btn.dataset.remoteMode;
+      renderRemoteMode();
+      if (app.remoteDialogMode === "tailscale") loadTailscalePeers();
+    });
+    $("remote-ts-refresh").addEventListener("click", loadTailscalePeers);
+    $("remote-ts-connect").addEventListener("click", connectRemoteTailscale);
+    $("remote-url-form").addEventListener("submit", connectRemoteUrl);
+    $("remote-item-transfer").addEventListener("click", runSingleItemTransfer);
+    $("transfer-stop").addEventListener("click", guard(async () => {
+      const answer = await post("/remote/transfer/stop");
+      toast(answer.message);
+      takeRuns(answer.runs);
+    }));
+
     // Batch & Enhance
     $("method").addEventListener("change", renderMethod);
     $("batch-toggle").addEventListener("click", () => setWorkspaceView(app.batch ? "browse" : "batch"));
@@ -1275,16 +1663,14 @@
         if (!app.batch.has(entry.path)) app.batch.set(entry.path, entry);
       }
       renderGrid();
-      renderBatch();
-      renderMethod();
+      renderSelection();
       syncWorkspaceChrome();
     });
     $("batch-clear").addEventListener("click", () => {
       if (!app.batch) return;
       app.batch.clear();
       renderGrid();
-      renderBatch();
-      renderMethod();
+      renderSelection();
       syncWorkspaceChrome();
     });
     $("batch-download")?.addEventListener("click", guard(async () => {
@@ -1294,11 +1680,17 @@
       btn.disabled = true;
       btn.textContent = "Packing ZIP…";
       try {
-        const res = await fetch(`${API}/download-batch`, {
+        const endpoint = isRemote() ? `${API}/remote/download-batch` : `${API}/download-batch`;
+        const items = Array.from(app.batch.values(), (entry) => ({
+          mode: entry.mode || app.mode,
+          path: entry.path,
+          name: entry.name,
+        }));
+        const res = await fetch(endpoint, {
           method: "POST",
           credentials: "same-origin",
           headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({mode: app.mode, paths: Array.from(app.batch.keys())}),
+          body: JSON.stringify({mode: app.mode, items}),
         });
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
@@ -1308,7 +1700,7 @@
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `media-batch-${app.batch.size}.zip`;
+        a.download = `${isRemote() ? "remote-" : ""}media-batch-${app.batch.size}.zip`;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -1318,6 +1710,10 @@
         btn.textContent = prevLabel;
       }
     }));
+    $("batch-download-each")?.addEventListener("click", downloadBatchOneByOne);
+    $("batch-transfer")?.addEventListener("click", runBatchTransfer);
+    $("batch-transfer-run")?.addEventListener("click", runBatchTransfer);
+    $("batch-transfer-connect")?.addEventListener("click", () => openRemoteDialog({switchOnConnect: false}));
     $("batch-settings").addEventListener("click", () => $("method").focus());
     $("enhance-run").addEventListener("click", enhance);
     const stopEnhancement = guard(async () => {
@@ -1429,6 +1825,10 @@
 
     try {
       app.boot = await request("GET", "/boot");
+      app.remote = app.boot.remote || null;
+      if (Array.isArray(app.boot.kinds) && !app.boot.kinds.includes(app.mode)) {
+        app.mode = app.boot.kinds[0] || "Video";
+      }
       const sort = $("sort");
       sort.replaceChildren(...app.boot.sorts.map(([label, value]) => h("option", {value, text: label})));
       sort.value = app.sort;

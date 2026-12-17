@@ -1121,6 +1121,16 @@ def install_project_transfer_routes(
             status_code = 404 if _is_not_found_error(exc) else 400
             raise HTTPException(status_code=status_code, detail=str(exc)) from exc
 
+    from .media.transfer_routes import install_media_transfer_routes
+
+    install_media_transfer_routes(
+        app,
+        store=store,
+        runtime_config=runtime_config,
+        on_imported=on_imported,
+        private_workshop=private_workshop,
+    )
+
 
 def build_project_manage_view(
     root,

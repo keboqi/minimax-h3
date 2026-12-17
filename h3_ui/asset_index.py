@@ -22,7 +22,7 @@ class AssetIndex:
 
     def inventory(self, mode, query="", favorite=False, *, limit=None, engine="", sort="newest"):
         rows, total = self.store.catalog_page(
-            kind=mode, query=query.strip(), favorite=favorite, limit=limit,
+            kind=None if mode == "All" else mode, query=query.strip(), favorite=favorite, limit=limit,
             roots=self.catalog.roots if self.catalog else None, engine=engine, sort=sort,
         )
         paths = tuple(Path(row["path"]) for row in rows)

@@ -35,7 +35,9 @@ from ..page_routes import (
 )
 from ..page_runs import Runs, guarded
 from .enhance_routes import install_media_work_routes
+from .remote_routes import install_media_remote_routes
 from .state import (
+    ALL_KIND,
     API,
     BUSY,
     DOWNLOAD,
@@ -57,7 +59,10 @@ from .state import (
     SORTS,
     STATIC,
     STATIC_TYPES,
+    TRANSFER,
+    VIEW_KINDS,
     choice,
+    infer_mode,
     media_url,
     method_fields,
     result_css,
@@ -122,6 +127,7 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
         return conditional_response(request, body, media_type="application/javascript", cache_control="no-cache")
 
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
+    public_remote_session = install_media_remote_routes(app, pages, runs, run_payloads)
 
     @app.get(f"{API}/boot", include_in_schema=False)
     @guarded
@@ -130,12 +136,15 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
         set_as = services.set_as()
         downloads = services.downloads
         video_methods = list(catalog.POSTPROCESS_OPTIONS)
+        from h3_app.project_transfer import tailscale
         from h3_app.video_download import DEFAULT_QUALITY, QUALITIES
 
         return {
-            "kinds": list(KINDS), "page_size": PAGE_SIZE, "sorts": [list(sort) for sort in SORTS],
+            "kinds": list(VIEW_KINDS), "page_size": PAGE_SIZE, "sorts": [list(sort) for sort in SORTS],
             "set_as": list(set_as.names) if set_as is not None else [],
             "downloads": downloads is not None,
+            "tailscale": tailscale.client_enabled(),
+            "remote": public_remote_session(owner),
             "qualities": list(QUALITIES), "quality": DEFAULT_QUALITY,
             "enhance": {
                 "on": bool(services.enhance),
@@ -181,14 +190,29 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
     def download_batch(request: Request, body: dict = Body(...)):
         owner_of(request)
         mode = str(body.get("mode") or "Image")
-        raw_paths = body.get("paths") or []
-        if not isinstance(raw_paths, list) or not raw_paths:
-            raise H3Error("Select at least one media item to download.")
-        if len(raw_paths) > 100:
-            raise H3Error("Batch download supports up to 100 items at once.")
+        raw_items = body.get("items")
         resolved: list[Path] = []
-        for raw in raw_paths:
-            resolved.append(pages.managed(str(raw or ""), mode))
+        if isinstance(raw_items, list) and raw_items:
+            if len(raw_items) > 100:
+                raise H3Error("Batch download supports up to 100 items at once.")
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    continue
+                item_path = str(entry.get("path") or "")
+                item_mode = str(entry.get("mode") or mode)
+                resolved.append(pages.managed(item_path, item_mode))
+        else:
+            raw_paths = body.get("paths") or []
+            if not isinstance(raw_paths, list) or not raw_paths:
+                raise H3Error("Select at least one media item to download.")
+            if len(raw_paths) > 100:
+                raise H3Error("Batch download supports up to 100 items at once.")
+            for raw in raw_paths:
+                item_path = str(raw or "")
+                item_mode = infer_mode(item_path) if mode == ALL_KIND else mode
+                resolved.append(pages.managed(item_path, item_mode or mode))
+        if not resolved:
+            raise H3Error("Select at least one media item to download.")
         tmp = tempfile.NamedTemporaryFile(prefix="h3-media-batch-", suffix=".zip", delete=False)
         tmp_path = Path(tmp.name)
         tmp.close()

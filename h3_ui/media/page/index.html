@@ -23,6 +23,14 @@
       </div>
     </div>
 
+    <div class="seg" role="group" aria-label="Media source" id="source-switch">
+      <button type="button" id="source-local" data-source="local" aria-pressed="true">Local</button>
+      <button type="button" id="source-remote" data-source="remote" aria-pressed="false">
+        <span class="source-dot" id="remote-dot" hidden aria-hidden="true"></span>
+        <span id="source-remote-label">Remote</span>
+      </button>
+    </div>
+
     <div class="seg" role="group" aria-label="Media type" id="kinds"></div>
 
     <form class="search" role="search" id="search-form">
@@ -61,11 +69,36 @@
     <button type="button" class="btn quiet icon" id="refresh" aria-label="Refresh library" title="Refresh library">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>
     </button>
+    <button type="button" class="btn" id="remote-open" aria-haspopup="dialog" title="Connect to a remote server or Tailscale Workshop">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"></rect><rect x="3" y="13" width="18" height="7" rx="2"></rect><path d="M7 7.5h2M7 16.5h2"></path></svg>
+      <span id="remote-open-label">Remote…</span>
+    </button>
     <button type="button" class="btn primary" id="add-open" aria-haspopup="dialog">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
       <span>Add media</span>
     </button>
   </header>
+
+  <!-- Remote View-Only Banner -->
+  <div class="remote-banner panel" id="remote-banner" hidden>
+    <span class="run-dot" aria-hidden="true"></span>
+    <div class="grow min-zero">
+      <strong class="small" id="remote-banner-title">Viewing remote media · View only</strong>
+      <span class="small muted" id="remote-banner-sub"></span>
+    </div>
+    <div class="row tight">
+      <button type="button" class="btn compact" id="remote-banner-local">Back to Local</button>
+      <button type="button" class="btn compact" id="remote-banner-change">Change server</button>
+      <button type="button" class="btn compact quiet" id="remote-banner-disconnect">Disconnect</button>
+    </div>
+  </div>
+
+  <!-- Active Remote Transfer Banner -->
+  <div class="run-banner panel" id="transfer-progress" hidden>
+    <span class="run-dot pulse" aria-hidden="true"></span>
+    <span id="transfer-status" class="grow small" role="status"></span>
+    <button type="button" class="btn compact danger" id="transfer-stop" hidden>Interrupt transfer</button>
+  </div>
 
   <!-- Active Batch / Background Job Banner -->
   <div class="run-banner panel" id="batch-progress" hidden>
@@ -167,6 +200,8 @@
             <button type="button" class="btn compact" id="batch-select-all">Select visible</button>
             <button type="button" class="btn compact quiet" id="batch-clear" hidden>Clear</button>
             <button type="button" class="btn compact" id="batch-download" hidden>Download ZIP</button>
+            <button type="button" class="btn compact" id="batch-download-each" hidden>Download one by one</button>
+            <button type="button" class="btn compact primary" id="batch-transfer" hidden>Push to remote</button>
             <button type="button" class="btn compact" id="batch-settings" hidden>Configure recipe →</button>
           </div>
         </div>
@@ -251,6 +286,7 @@
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"></path></svg>
               <span id="download-label">Download</span>
             </a>
+            <button type="button" class="btn compact primary" id="remote-item-transfer" hidden>Import to this server</button>
             <button type="button" class="btn compact accent-tint" id="layers-open" aria-haspopup="dialog" hidden>
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 12 12 17 22 12"></polyline><polyline points="2 17 12 22 22 17"></polyline></svg>
               <span>Open layers</span>
@@ -323,10 +359,21 @@
 
       <div class="tab-body" id="batch-selection" hidden>
         <div>
-          <h2>Batch GPU Recipe</h2>
-          <p class="small muted">Select at least two files in the grid. Settings apply sequentially in selection order.</p>
+          <h2 id="batch-panel-title">Batch Selection</h2>
+          <p class="small muted" id="batch-panel-copy">Select files in the grid to download, push to a remote server, or run GPU enhancement.</p>
         </div>
-        <ol class="batch-picks small" id="batch-picks" aria-label="Files selected for batch enhancement" hidden></ol>
+        <ol class="batch-picks small" id="batch-picks" aria-label="Files selected for batch actions" hidden></ol>
+        <div class="box stack-gap-sm" id="batch-transfer-box">
+          <div class="row between">
+            <strong class="small" id="batch-transfer-title">Remote Media Transfer</strong>
+            <span class="small muted" id="batch-transfer-target">Not connected</span>
+          </div>
+          <p class="small muted" id="batch-transfer-note">Connect a remote Studio/Workshop URL or Tailscale peer to push selected media.</p>
+          <div class="row tight">
+            <button type="button" class="btn primary grow" id="batch-transfer-run" disabled>Push to remote</button>
+            <button type="button" class="btn" id="batch-transfer-connect">Connect…</button>
+          </div>
+        </div>
       </div>
 
       <div class="tab-body" id="panel-enhance" role="tabpanel" hidden>
@@ -704,6 +751,77 @@
 </dialog>
 
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<!-- ======================================================================= -->
+<!-- REMOTE MEDIA CONNECTION DIALOG (ENDPOINT URL / PERSISTENT TAILSCALE)    -->
+<!-- ======================================================================= -->
+<dialog id="remote-dialog" class="sheet" aria-label="Remote media connection">
+  <header class="sheet-head">
+    <div class="grow">
+      <h2>Remote Media Server</h2>
+      <span class="small muted">Browse remote media view-only or batch import &amp; push via Endpoint URL or Persistent Tailscale.</span>
+    </div>
+    <button type="button" class="btn quiet icon" id="remote-close" aria-label="Close">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+    </button>
+  </header>
+  <div class="sheet-body stack-gap-md">
+    <div class="box" id="remote-connected-box" hidden>
+      <div class="row between">
+        <div class="stack">
+          <strong class="mono" id="remote-conn-label"></strong>
+          <span class="small muted" id="remote-conn-sub"></span>
+        </div>
+        <div class="row tight">
+          <button type="button" class="btn compact primary" id="remote-view-now">View remote media</button>
+          <button type="button" class="btn compact danger" id="remote-disconnect-btn">Disconnect</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="seg" role="group" aria-label="Remote connection method" id="remote-mode-seg" hidden>
+      <button type="button" data-remote-mode="tailscale" aria-pressed="true">Persistent Tailscale</button>
+      <button type="button" data-remote-mode="url" aria-pressed="false">Endpoint URL</button>
+    </div>
+
+    <div id="remote-tailscale-pane" class="stack-gap-sm" hidden>
+      <div class="row between">
+        <span class="section-kicker">Workshops on your tailnet</span>
+        <button type="button" class="btn compact" id="remote-ts-refresh">Discover again</button>
+      </div>
+      <div class="peer-list" id="remote-ts-peers" role="radiogroup" aria-label="Tailscale workshop"></div>
+      <p class="small muted" id="remote-ts-status" role="status"></p>
+      <div class="row tight">
+        <button type="button" class="btn primary" id="remote-ts-connect" disabled>Connect to Workshop</button>
+      </div>
+    </div>
+
+    <form id="remote-url-form" class="stack-gap-sm">
+      <label class="stack small muted">Remote Studio or Workshop URL
+        <input type="url" class="field mono" id="remote-url-input" placeholder="https://your-server.modal.run or http://host:7860" required>
+      </label>
+      <details id="remote-auth-details">
+        <summary>Authentication · optional (Modal-Key / Modal-Secret)</summary>
+        <div class="pair pad-top">
+          <label class="stack small muted">Modal-Key
+            <input type="text" class="field mono" id="remote-modal-key" autocomplete="off">
+          </label>
+          <label class="stack small muted">Modal-Secret
+            <input type="password" class="field mono" id="remote-modal-secret" autocomplete="off">
+          </label>
+        </div>
+      </details>
+      <div class="row tight">
+        <button type="submit" class="btn primary" id="remote-url-connect">Connect</button>
+        <span class="small muted grow" id="remote-connect-status" role="status"></span>
+      </div>
+    </form>
+  </div>
+  <footer class="sheet-foot">
+    <span class="small muted grow">Remote media browsing is view-only. Import items to this server to edit, tag, or enhance them.</span>
+    <button type="button" class="btn" id="remote-done">Done</button>
+  </footer>
+</dialog>
 <script src="common.js"></script>
 <script src="compare.js"></script>
 <script src="layers.js"></script>

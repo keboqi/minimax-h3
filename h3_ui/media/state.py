@@ -66,15 +66,22 @@ STATIC_TYPES = {
 }
 ROUTE = "/media"
 API = f"{ROUTE}/api"
+ALL_KIND = "All"
 KINDS = ("Video", "Image", "Audio")
+VIEW_KINDS = (ALL_KIND, *KINDS)
 PAGE_SIZE = 48
 IMPORT_LIMIT = 100  # Files in one Add media batch.
 SORTS = (("Newest first", "newest"), ("Oldest first", "oldest"), ("Name", "name"))
 EXTENSIONS = {"Video": VIDEO_EXTENSIONS, "Image": MEDIA_IMAGE_EXTENSIONS, "Audio": AUDIO_EXTENSIONS}
-NOUNS = {"Video": "video", "Image": "image", "Audio": "audio"}
-SCAN, DOWNLOAD, ENHANCE = "scan", "download", "enhance"
+NOUNS = {"All": "media item", "Video": "video", "Image": "image", "Audio": "audio"}
+SCAN, DOWNLOAD, ENHANCE, TRANSFER = "scan", "download", "enhance", "transfer"
 BUSY = {SCAN: "A historical scan is already running.", DOWNLOAD: "A download is already running.",
-        ENHANCE: "An enhancement is already running."}
+        ENHANCE: "An enhancement is already running.", TRANSFER: "A remote media transfer is already running."}
+
+
+def infer_mode(path: str | Path) -> str | None:
+    suffix = Path(str(path or "")).suffix.lower()
+    return next((kind for kind, exts in EXTENSIONS.items() if suffix in exts), None)
 # The enhance methods each type offers, as the Gradio view switched them.
 IMAGE_METHODS = (
     catalog.SEEDVR2_UPSCALE,
@@ -272,14 +279,27 @@ class MediaPageState:
         return self.services.controller
 
     # Paths --------------------------------------------------------------------
+    def view_mode_of(self, mode) -> str:
+        if mode not in VIEW_KINDS:
+            raise H3Error("Choose All, Video, Image or Audio.")
+        return mode
+
     def mode_of(self, mode) -> str:
         if mode not in KINDS:
             raise H3Error("Choose Video, Image or Audio.")
         return mode
 
+    def resolve_mode(self, mode: str, path: str | Path = "") -> str:
+        if mode == ALL_KIND:
+            inferred = infer_mode(path)
+            if inferred is not None:
+                return inferred
+            raise H3Error("Could not determine the media type for this file.")
+        return self.mode_of(mode)
+
     def managed(self, path: str, mode: str) -> Path:
         """The library file ``path``, or why it isn't one."""
-        mode = self.mode_of(mode)
+        mode = self.resolve_mode(mode, path)
         if not path:
             raise H3Error(f"Select {'an' if mode != 'Video' else 'a'} {NOUNS[mode]} in the library first.")
         try:
@@ -304,20 +324,112 @@ class MediaPageState:
     # Listing --------------------------------------------------------------------
     def summary(self, mode: str, engine: str) -> dict[str, Any]:
         counts, engines = self.services.index().summary()
-        choices = list(engines.get(mode, []))
+        if mode == ALL_KIND:
+            choices = sorted({eng for kind in KINDS for eng in engines.get(kind, [])})
+        else:
+            choices = list(engines.get(mode, []))
         return {"counts": {kind: counts.get(kind, 0) for kind in KINDS}, "engines": choices,
                 "engine": engine if engine in choices else ""}
 
+    def _inventory_for(self, index, mode: str, query: str, favorite: bool, *, limit: int, engine: str, sort: str):
+        if mode != ALL_KIND:
+            return index.inventory(mode, query, favorite, limit=limit, engine=engine, sort=sort)
+        try:
+            return index.inventory(ALL_KIND, query, favorite, limit=limit, engine=engine, sort=sort)
+        except (KeyError, ValueError, OSError):
+            # Fallback for lightweight test/fake indexes that only support concrete kinds.
+            from types import SimpleNamespace
+
+            all_entries: list[tuple[Path, dict[str, Any]]] = []
+            total = 0
+            for kind in KINDS:
+                inv = index.inventory(kind, query, favorite, limit=limit, engine=engine, sort=sort)
+                total += int(getattr(inv, "total", len(getattr(inv, "paths", ()))))
+                rec_by_path = {
+                    str(Path(rec["path"])): {**rec, "kind": rec.get("kind") or kind}
+                    for rec in (getattr(inv, "records", ()) or ())
+                    if isinstance(rec, dict) and rec.get("path")
+                }
+                for p in getattr(inv, "paths", ()) or ():
+                    resolved = Path(p)
+                    rec = rec_by_path.get(str(resolved)) or {"path": str(resolved), "kind": kind}
+                    all_entries.append((resolved, rec))
+
+            def _sort_key(entry: tuple[Path, dict[str, Any]]):
+                p, rec = entry
+                if sort == "name":
+                    return (p.name.casefold(),)
+                try:
+                    mtime = p.stat().st_mtime_ns
+                except OSError:
+                    mtime = 0
+                return (mtime if sort == "oldest" else -mtime, p.name.casefold())
+
+            all_entries.sort(key=_sort_key)
+            sliced = all_entries[:limit]
+            return SimpleNamespace(
+                paths=tuple(p for p, _ in sliced),
+                records=tuple(r for _, r in sliced),
+                total=total,
+                kind=ALL_KIND,
+            )
+
+    def _refresh_page(self, mode: str, limit: int, matching):
+        if mode != ALL_KIND:
+            return self.controller.refresh_media_page(mode, limit, paths=matching)
+        try:
+            return self.controller.refresh_media_page(ALL_KIND, limit, paths=matching)
+        except (KeyError, ValueError):
+            from types import SimpleNamespace
+
+            by_kind: dict[str, list[Path]] = {kind: [] for kind in KINDS}
+            rec_by_path = {
+                str(Path(rec["path"])): rec
+                for rec in (getattr(matching, "records", ()) or ())
+                if isinstance(rec, dict) and rec.get("path")
+            }
+            ordered_paths = [Path(p) for p in (getattr(matching, "paths", ()) or ())[:limit]]
+            for p in ordered_paths:
+                rec = rec_by_path.get(str(p)) or {}
+                kind = rec.get("kind") or infer_mode(p) or "Video"
+                if kind in by_kind:
+                    by_kind[kind].append(p)
+            rendered: dict[str, tuple[str, str]] = {}
+            for kind, kpaths in by_kind.items():
+                if not kpaths:
+                    continue
+                krec = tuple(rec_by_path[str(p)] for p in kpaths if str(p) in rec_by_path)
+                sub = SimpleNamespace(paths=tuple(kpaths), records=krec, total=len(kpaths), kind=kind)
+                sub_page = self.controller.refresh_media_page(kind, len(kpaths), paths=sub)
+                for sp, item_pair in zip(sub_page.paths, sub_page.items):
+                    rendered[str(Path(sp))] = item_pair
+            items, paths = [], []
+            for p in ordered_paths:
+                pair = rendered.get(str(p))
+                if pair is not None:
+                    items.append(pair)
+                    paths.append(str(p))
+            total = int(getattr(matching, "total", len(paths)))
+            return SimpleNamespace(
+                items=tuple(items),
+                paths=tuple(paths),
+                total=total,
+                next_cursor=limit if total > limit else None,
+                status=f"{len(paths)} shown",
+            )
+
     def items(self, mode: str, query: str, favorite: bool, engine: str, sort: str, limit: int,
               *, semantic: bool = False) -> dict[str, Any]:
-        mode = self.mode_of(mode)
+        mode = self.view_mode_of(mode)
         index = self.services.index()
         summary = self.summary(mode, engine)
         limit = max(1, min(int(limit), 2000))
         sort = sort if sort in {value for _label, value in SORTS} else "newest"
         cleaned_query = " ".join(str(query or "").split())
         use_semantic = bool(semantic and cleaned_query and decisions.key_or_none("") is not None)
-        version = int(index.versions.get(mode, 0))
+        version = int(index.versions.get(mode, 0)) if mode != ALL_KIND else max(
+            (int(index.versions.get(k, 0)) for k in VIEW_KINDS), default=0
+        )
         if use_semantic:
             pool_cap = max(limit, self.SEMANTIC_POOL_SIZE)
             seen_paths: dict[str, Path] = {}
@@ -333,21 +445,21 @@ class MediaPageState:
                         merged_records.setdefault(str(Path(rec["path"])), rec)
 
             # Stage 1: pull exact/partial lexical & tag matches from across the entire library (regardless of age).
-            _absorb(index.inventory(
-                mode, cleaned_query, bool(favorite),
+            _absorb(self._inventory_for(
+                index, mode, cleaned_query, bool(favorite),
                 limit=self.SEMANTIC_LEXICAL_PREFETCH, engine=summary["engine"], sort=sort,
             ))
             tokens = [tok for tok in cleaned_query.split() if len(tok) >= 3][:3]
             if len(tokens) > 1 and len(seen_paths) < self.SEMANTIC_LEXICAL_PREFETCH:
                 for tok in tokens:
-                    _absorb(index.inventory(
-                        mode, tok, bool(favorite),
+                    _absorb(self._inventory_for(
+                        index, mode, tok, bool(favorite),
                         limit=max(16, self.SEMANTIC_LEXICAL_PREFETCH // len(tokens)),
                         engine=summary["engine"], sort=sort,
                     ))
             # Stage 2: backfill with recent/sorted catalog assets so pure conceptual matches without keyword overlap are evaluated.
-            recent_inv = index.inventory(
-                mode, "", bool(favorite),
+            recent_inv = self._inventory_for(
+                index, mode, "", bool(favorite),
                 limit=pool_cap, engine=summary["engine"], sort=sort,
             )
             _absorb(recent_inv)
@@ -357,15 +469,16 @@ class MediaPageState:
             pooled_records = tuple(merged_records[k] for k in seen_paths if k in merged_records)
             total_assets = max(len(pooled_paths), int(getattr(recent_inv, "total", len(pooled_paths))))
             matching = SimpleNamespace(paths=pooled_paths, records=pooled_records, total=total_assets, kind=mode)
-            page = self.controller.refresh_media_page(mode, max(limit, len(pooled_paths)), paths=matching)
+            page = self._refresh_page(mode, max(limit, len(pooled_paths)), matching)
         else:
-            matching = index.inventory(mode, query or "", bool(favorite), limit=limit, engine=summary["engine"], sort=sort)
-            page = self.controller.refresh_media_page(mode, limit, paths=matching)
+            matching = self._inventory_for(index, mode, query or "", bool(favorite), limit=limit, engine=summary["engine"], sort=sort)
+            page = self._refresh_page(mode, limit, matching)
         rows = {str(Path(row["path"])): row for row in getattr(matching, "records", ())}
         items = []
         for path, (thumb, caption) in zip(page.paths, page.items):
             resolved = Path(path)
             row = rows.get(str(resolved)) or {}
+            item_mode = str(row.get("kind") or infer_mode(resolved) or (mode if mode in KINDS else "Video"))
             raw_meta = row.get("metadata")
             if isinstance(raw_meta, str):
                 try:
@@ -383,7 +496,7 @@ class MediaPageState:
             except ValueError:
                 parsed_tags = []
             is_layered = False
-            if mode == "Image":
+            if item_mode == "Image":
                 try:
                     proj = layer_project_path(resolved.resolve())
                     is_layered = proj.is_file() and not proj.is_symlink()
@@ -396,13 +509,13 @@ class MediaPageState:
                 else None
             )
             items.append({
-                "path": str(path), "name": resolved.name, "caption": caption,
+                "path": str(path), "mode": item_mode, "name": resolved.name, "caption": caption,
                 "favorite": bool(row.get("favorite")),
                 "asset_id": row.get("id"),
                 "engine": str(media_meta.get("family") or meta.get("family") or ""),
                 "tags": [str(tag).strip() for tag in parsed_tags if str(tag).strip()],
                 "layered": is_layered,
-                "svg": mode == "Image" and resolved.suffix.lower() == ".svg",
+                "svg": item_mode == "Image" and resolved.suffix.lower() == ".svg",
                 "thumb": f"/media-previews/{Path(thumb).name}?v={file_version(thumb) or version}",
                 "review": rev,
                 "review_score": rev_score,
@@ -463,6 +576,7 @@ class MediaPageState:
 
     # The selected item -----------------------------------------------------------
     def describe(self, mode: str, path: str) -> dict[str, Any]:
+        mode = self.resolve_mode(mode, path)
         file = self.managed(path, mode)
         row = self.asset_row(file)
         # Match the grid's catalog path even for job results using a Windows short path.
