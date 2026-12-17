@@ -63,11 +63,17 @@ const OPENING_REGION_RE = /\b(window(?:s|pane)?|skylight|door(?:way)?|arch(?:way
 const CHARACTER_REGION_RE = /\b(person|people|woman|man|girl|boy|child|figure|character|detective|soldier|guard|crowd|face|body|portrait)\b|(人|女人|男人|少女|少年|女孩|男孩|角色|人物|身影)/i;
 const PREP_UNIFORM_STRUCT_BYTES = 32;
 const PREP_UNIFORM_STRIDE = 256;
-const PREP_INPAINT_STEPS = [
-  [1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0],
-  [3, 1], [1, 1],
+// 6 separable GPU passes build the smooth dilated-then-Gaussian warp depth field (rgba16float, <=640px):
+// [radiusOrSigma, axis (0=H, 1=V), reclampRaw (0/1), isBlur (0=dilate, 1=blur)]
+const PREP_WARP_STEPS = [
+  [3.0, 0, 0, 0],
+  [3.0, 1, 0, 0],
+  [7.5, 0, 0, 1],
+  [7.5, 1, 1, 1],
+  [2.8, 0, 0, 1],
+  [2.8, 1, 0, 1],
 ];
-const PREP_NORMAL_BACK_SLOT = 1 + PREP_INPAINT_STEPS.length;
+const PREP_NORMAL_BACK_SLOT = 1 + PREP_WARP_STEPS.length;
 const PREP_NORMAL_FRONT_SLOT = PREP_NORMAL_BACK_SLOT + 1;
 const POST_DOWN0_SLOT = PREP_NORMAL_FRONT_SLOT + 1;
 const POST_DOWN1_SLOT = POST_DOWN0_SLOT + 1;
@@ -99,9 +105,8 @@ let gpuCompositeHdrPipeline = null;
 let gpuPrepBindGroupLayout = null;
 let gpuRefineDepthPipeline = null;
 let gpuBakeNormalAoPipeline = null;
-let gpuActorMattePipeline = null;
-let gpuBgSeedPipeline = null;
-let gpuBgInpaintPipeline = null;
+let gpuWarpDepthDilatePipeline = null;
+let gpuWarpDepthBlurPipeline = null;
 let gpuBloomDownPipeline = null;
 let gpuBloomUpPipeline = null;
 let gpuPostPresentPipeline = null;
@@ -495,10 +500,12 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
         });
         const prepUniformBytes = new ArrayBuffer(PREP_UNIFORM_SLOTS * PREP_UNIFORM_STRIDE);
         const prepUniformFloats = new Float32Array(prepUniformBytes);
-        for (let idx = 0; idx < PREP_INPAINT_STEPS.length; idx++) {
+        for (let idx = 0; idx < PREP_WARP_STEPS.length; idx++) {
           const base = (idx + 1) * (PREP_UNIFORM_STRIDE / 4);
-          prepUniformFloats[base + 0] = PREP_INPAINT_STEPS[idx][0];
-          prepUniformFloats[base + 1] = PREP_INPAINT_STEPS[idx][1];
+          prepUniformFloats[base + 0] = PREP_WARP_STEPS[idx][0];
+          prepUniformFloats[base + 1] = PREP_WARP_STEPS[idx][1];
+          prepUniformFloats[base + 2] = PREP_WARP_STEPS[idx][2];
+          prepUniformFloats[base + 3] = PREP_WARP_STEPS[idx][3];
         }
         device.queue.writeBuffer(prepUniformBuffer, 0, prepUniformBytes);
         const sampler = device.createSampler({
@@ -537,9 +544,8 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           gpuPrepBindGroupLayout = null;
           gpuRefineDepthPipeline = null;
           gpuBakeNormalAoPipeline = null;
-          gpuActorMattePipeline = null;
-          gpuBgSeedPipeline = null;
-          gpuBgInpaintPipeline = null;
+          gpuWarpDepthDilatePipeline = null;
+          gpuWarpDepthBlurPipeline = null;
           gpuBloomDownPipeline = null;
           gpuBloomUpPipeline = null;
           gpuPostPresentPipeline = null;
@@ -571,7 +577,7 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           const [
             maskPipeline,
             basePipeline, layerPipeline, compositeHdrPipeline, lensPipeline, volumePipeline, volumeResolvePipeline, temporalPipeline,
-            horizontalDepthPipeline, refineDepthPipeline, bakeNormalAoPipeline, actorMattePipeline, bgSeedPipeline, bgInpaintPipeline, bloomDownPipeline, bloomUpPipeline, postPresentPipeline,
+            horizontalDepthPipeline, refineDepthPipeline, bakeNormalAoPipeline, warpDepthDilatePipeline, warpDepthBlurPipeline, bloomDownPipeline, bloomUpPipeline, postPresentPipeline,
           ] = await Promise.all([
             createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsMask", ["r8unorm"]),
             createFragmentPipeline(device, layout, module, "vs", "fsBase", ["rgba16float", "rgba16float"]),
@@ -584,9 +590,8 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
             ...[0, 1].map(axis => createFragmentPipeline(device, prepLayout, prepModule, "vsPrep",
               "fsRefineDepth", ["rgba8unorm"], null, { DEPTH_AXIS: axis })),
             createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBakeNormalAo", ["rgba8unorm"]),
-            createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsActorMatte", ["rgba8unorm"]),
-            createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBgSeed", ["rgba8unorm"]),
-            createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBgInpaint", ["rgba8unorm"]),
+            createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsWarpDepthDilate", ["rgba16float"]),
+            createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsWarpDepthBlur", ["rgba16float"]),
             createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBloomDown", ["rgba16float"]),
             createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBloomUp", ["rgba16float"], ADDITIVE_RGB_BLEND),
             createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsPostPresent", [gpuFormat]),
@@ -604,9 +609,8 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
           gpuHorizontalDepthPipeline = horizontalDepthPipeline;
           gpuRefineDepthPipeline = refineDepthPipeline;
           gpuBakeNormalAoPipeline = bakeNormalAoPipeline;
-          gpuActorMattePipeline = actorMattePipeline;
-          gpuBgSeedPipeline = bgSeedPipeline;
-          gpuBgInpaintPipeline = bgInpaintPipeline;
+          gpuWarpDepthDilatePipeline = warpDepthDilatePipeline;
+          gpuWarpDepthBlurPipeline = warpDepthBlurPipeline;
           gpuBloomDownPipeline = bloomDownPipeline;
           gpuBloomUpPipeline = bloomUpPipeline;
           gpuPostPresentPipeline = postPresentPipeline;
@@ -684,23 +688,23 @@ function createPrepTexture(width, height, format = "rgba8unorm") {
   return { texture, view: texture.createView(), width, height, format };
 }
 
-function syncBgScratch(name, width, height) {
+function syncBgScratch(name, width, height, format = "rgba16float") {
   const existing = bgScratchTargets[name];
-  if (existing && existing.width === width && existing.height === height) {
+  if (existing && existing.width === width && existing.height === height && existing.format === format) {
     return existing;
   }
   destroyTextureEntry(existing);
-  const next = createPrepTexture(width, height);
+  const next = createPrepTexture(width, height, format);
   bgScratchTargets[name] = next;
   return next;
 }
 
-// One-time per-shot GPU prepass:
+// One-time per-shot GPU prepass (pure MoGe-3 Depth + Normals, zero SAM / zero inpainting):
 // 1) Color-guided depth snapping + bilateral denoising (fsRefineDepth)
 // 2) Precomputed multi-scale normal + 8-direction curvature AO (fsBakeNormalAo)
-// 3) Lazy clean-background inpainting (fsBgSeed + fsBgInpaint) only when parallax motion engages.
+// 3) Smooth dilated-then-Gaussian warp depth field (fsWarpDepthDilate + fsWarpDepthBlur, <=640px rgba16float)
 function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true, segments = null, normalSlot = null, plate = null, encoder = null } = {}) {
-  if (!stillSlot || !depthSlot || !gpuRefineDepthPipeline || !gpuBakeNormalAoPipeline || !gpuBgSeedPipeline || !gpuBgInpaintPipeline) {
+  if (!stillSlot || !depthSlot || !gpuRefineDepthPipeline || !gpuBakeNormalAoPipeline || !gpuWarpDepthDilatePipeline || !gpuWarpDepthBlurPipeline) {
     return null;
   }
   const otherName = name === "back" ? "front" : "back";
@@ -777,23 +781,24 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     runPass(gpuBakeNormalAoPipeline, normalAo.view, getCachedPrepBindGroup(stillSlot.view, refinedDepth.view, normalSlot?.view || null), metaSlotIdx);
   }
   if (needBgNow) {
-    const bgScale = Math.min(1.0, 1440 / Math.max(1, stillSlot.width, stillSlot.height));
-    const bgW = Math.max(32, Math.round(stillSlot.width * bgScale));
-    const bgH = Math.max(32, Math.round(stillSlot.height * bgScale));
-    if (!bg || bg.width !== bgW || bg.height !== bgH) {
+    const warpScale = Math.min(1.0, 640 / Math.max(1, stillSlot.width, stillSlot.height));
+    const warpW = Math.max(32, Math.round(stillSlot.width * warpScale));
+    const warpH = Math.max(32, Math.round(stillSlot.height * warpScale));
+    if (!bg || bg.width !== warpW || bg.height !== warpH || bg.format !== "rgba16float") {
       destroyTextureEntry(bg);
-      bg = createPrepTexture(bgW, bgH);
+      bg = createPrepTexture(warpW, warpH, "rgba16float");
     }
-    const scratch = syncBgScratch(name, bgW, bgH);
-    // Pure Depth + Normal LDI background seed (no SAM masks, no 512px LaMa plate).
-    const seedGroup = getCachedPrepBindGroup(stillSlot.view, refinedDepth.view, normalAo.view);
-    const inpaintFromA = getCachedPrepBindGroup(bg.view, refinedDepth.view, null);
-    const inpaintFromB = getCachedPrepBindGroup(scratch.view, refinedDepth.view, null);
-    runPass(gpuBgSeedPipeline, bg.view, seedGroup, metaSlotIdx);
-    // Even number of ping-pong passes: starts in bg, ends in bg.
-    for (let idx = 0; idx < PREP_INPAINT_STEPS.length; idx++) {
-      const readA = (idx & 1) === 0;
-      runPass(gpuBgInpaintPipeline, readA ? scratch.view : bg.view, readA ? inpaintFromA : inpaintFromB, idx + 1);
+    const scratch = syncBgScratch(name, warpW, warpH, "rgba16float");
+    // 6 ultra-fast separable passes at <=640px (starts from refinedDepth -> scratch, ends in bg).
+    const fromDepth = getCachedPrepBindGroup(refinedDepth.view, null, null);
+    const fromScratch = getCachedPrepBindGroup(scratch.view, null, null);
+    const fromBg = getCachedPrepBindGroup(bg.view, null, null);
+    for (let idx = 0; idx < PREP_WARP_STEPS.length; idx++) {
+      const isBlur = PREP_WARP_STEPS[idx][3] > 0.5;
+      const pipe = isBlur ? gpuWarpDepthBlurPipeline : gpuWarpDepthDilatePipeline;
+      const dstView = (idx & 1) === 0 ? scratch.view : bg.view;
+      const group = idx === 0 ? fromDepth : ((idx & 1) === 0 ? fromBg : fromScratch);
+      runPass(pipe, dstView, group, idx + 1);
     }
     bgReady = true;
   }
@@ -1362,10 +1367,9 @@ function syncShotPrepPair(
   backCam, frontCam, pointer, encoder, backSegView = null, frontSegView = null,
   backNormal = null, frontNormal = null, backPlate = null, frontPlate = null, inspect = false
 ) {
-  const backDofActive = Number(backDepthMeta?.focus_z || 0) > 0 || Number(backCam?.blur || 0) > 0.001;
-  const frontDofActive = Number(frontDepthMeta?.focus_z || 0) > 0 || Number(frontCam?.blur || 0) > 0.001;
-  const backNeedBg = inspect || backDofActive || (parallaxMotionActive(backCam, pointer) && (backDepthMeta?.parallax_scale ?? 1) > 0.01);
-  const frontNeedBg = frontDofActive || (parallaxMotionActive(frontCam, pointer) && (frontDepthMeta?.parallax_scale ?? 1) > 0.01);
+  // Smooth warp depth is tiny (<=640px, ~0.15ms once per shot) so build it whenever depth is ready.
+  const backNeedBg = Boolean(backDepth);
+  const frontNeedBg = Boolean(frontDepth);
   let backPrep = null;
   let frontPrep = null;
   if (back && backDepth) {
@@ -1856,9 +1860,9 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         };
         passOps.push(baseOp);
         if (lensPass) {
-          // Bind clean native-res LDI background (backBgTex) + parallax map (backDepthTex) for layer-separated DoF!
+          // Pure Depth + Normal optical DoF: bind HDR base + signedCoC (rtB), parallax metric depth (pxRt), and MoGe-3 normals (normalAoView).
           passOps.push({ pipeline: gpuLensPipeline, rtView: rtA.view, slot: baseSlot,
-            bindGroup: getCachedBindGroup(rtB.view, null, pxRt.view, null, null, bgView, null, null, null) });
+            bindGroup: getCachedBindGroup(rtB.view, null, pxRt.view, null, null, null, null, normalAoView, null) });
         }
       }
 

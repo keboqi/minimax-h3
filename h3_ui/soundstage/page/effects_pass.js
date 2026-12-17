@@ -574,13 +574,14 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     const depthUrl = stillShot?.depth_url ?? null;
     const inspect = editableSets && depthUrl ? layerDiagnostic : 0;
     const legend = [
-      "", "White shows projected foreground depth layer. Gray shows soft anti-aliased edge alpha.",
-      "Native-resolution GPU layered background behind foreground cliffs. Magenta marks missing fill.",
-      "Move across the image. Amber shows native GPU layered background fill, pink marks gaps.",
+      "",
+      "Smooth dilated warp depth driving continuous 2.5D parallax (bright = near plateau, cyan rim = outer cushion).",
+      "Optical focus map from raw MoGe-3 depth (green = razor-sharp focal plane, cyan = near bokeh, amber = far bokeh).",
+      "MoGe-3 view-space 3D surface normals & curvature AO guiding 2.5D shading, DoF surface continuity, and 3D lights.",
     ];
     const status = inspect ? h("span", {class: "small muted"}, "Preparing WebGPU…") : null;
     const reportLayers = () => {
-      const text = "Depth+Normal LDI · native GPU background fill";
+      const text = "Pure Depth + Normal · continuous 2.5D & optical DoF (segments used for VFX masks only)";
       if (status && status.textContent !== text) status.textContent = text;
     };
     const depthMeta = stillShot?.depth_meta ?? null;
@@ -1745,7 +1746,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
             h("strong", {}, `Shot ${shot.index + 1}`),
             h("div", {class: "pass-preview-toggles"},
               hasDepth ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(previewParallax),
-                title: "Move cursor over the preview to inspect 2.5D depth parallax & disocclusion",
+                title: "Move cursor over the preview to inspect continuous Depth+Normal 2.5D parallax",
                 onclick: () => { previewParallax = !previewParallax; render(true); }},
               previewParallax ? "3D Look: On" : "3D Look") : null,
               hasDepth ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle",
@@ -1761,7 +1762,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
                     previewLightProbe = showDepth = showNormal = showSegments = showSplitWipe = false;
                   }
                   render(true);
-                }}, ["Final image", "SAM foreground", "Clean background", "Reveal overlay"].map((label, i) =>
+                }}, ["Final image", "Warp depth", "Focus map", "3D normals"].map((label, i) =>
                   h("option", {value: String(i), selected: layerDiagnostic === i}, label)))) : null,
               hasDepth ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(previewLightProbe),
                 title: "Sweep a 3D cursor light across the depth map to inspect 3D relief & shadows",
