@@ -143,6 +143,39 @@ def cmd_pull(args: argparse.Namespace) -> int:
 _CANONICAL_MASK_RE = None
 
 
+def _check_staging(script: str, mode: str, errors: list[str], warnings: list[str]) -> None:
+    """Find cues with no parallel speech sibling, even inside a scene with a bed."""
+    import re
+    from h3_app.drama3.serving.tree import (
+        ParallelNode, SoundNode, has_drama3_sound_features, iter_speech_nodes, parse_drama3_tree,
+    )
+
+    if re.search(r"</?together\b", script, re.I):
+        errors.append("Together is a UI label. Put simultaneous speaker lines inside <parallel>.")
+    if not has_drama3_sound_features(script):
+        return
+    from h3_app.prompt_writers.soundstage import DRAMA3_SCRIPT_ADVANCED
+    if mode != DRAMA3_SCRIPT_ADVANCED:
+        errors.append(f"Staging, pauses, sounds and speaker effects require script_mode={DRAMA3_SCRIPT_ADVANCED!r}.")
+    unaccompanied = []
+
+    def visit(node, covered=False):
+        if isinstance(node, SoundNode) and not covered:
+            unaccompanied.append(node.name or node.description[:40])
+        children = getattr(node, "children", ())
+        branches = set()
+        if isinstance(node, ParallelNode):
+            branches = {i for i, child in enumerate(children) if iter_speech_nodes(child)}
+        for i, child in enumerate(children):
+            visit(child, covered or bool(branches - {i}))
+
+    visit(parse_drama3_tree(script))
+    if unaccompanied:
+        warnings.append(f"{len(unaccompanied)} cue(s) without parallel speech: "
+                        + ", ".join(dict.fromkeys(unaccompanied))
+                        + ". Layer under dialogue unless an interlude was requested.")
+
+
 def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[list[str], list[str]]:
     """Run Soundstage's real script, cast, visual plan, HyperFrame, mask, and WebGPU stack validators."""
     import re
@@ -169,12 +202,11 @@ def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[li
         return errors, warnings
 
     # 1. Cast & voice definitions (collect first so names_to_tags can check every speaker line!)
-    if ("<parallel" in script or "<sound" in script or "<together" in script) and str(data.get("script_mode") or "Basic") == "Basic":
-        errors.append("Script uses <parallel>/<sound>/<together> tags but script_mode is 'Basic' (must be 'Advanced').")
+    from h3_app.soundstage.slots import SOUNDSTAGE_VOICE_SLOTS, UPLOAD_VOICE
 
     cast_entries: list[dict[str, Any]] = []
     slot_names: dict[int, str] = {}
-    for idx in range(0, 20):
+    for idx in range(SOUNDSTAGE_VOICE_SLOTS):
         name = str(data.get(f"voice_{idx}_save_name") or "").strip()
         if not name:
             continue
@@ -194,6 +226,7 @@ def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[li
         errors.append(f"Speaker name mapping error (names_to_tags): {exc}")
     try:
         validate_drama3_text(tagged_script, f"Project '{project_name}' script")
+        _check_staging(tagged_script, data.get("script_mode") or "Basic", errors, warnings)
     except Exception as exc:
         errors.append(f"Drama 3 script syntax error: {exc}")
 
@@ -233,10 +266,15 @@ def _validate_soundstage_project(workspace: Path, project_name: str) -> tuple[li
     if no_sex:
         errors.append(f"Cast voice description(s) missing explicit sex (male/female): {no_sex}")
     for e in cast_entries:
+        if e["speaker_id"] >= int(data.get("shown_slots") or 1) and e["speaker_id"] in used_ids:
+            errors.append(f"Cast slot '{e['name']}' is hidden. Increase shown_slots to include it.")
+        if e["preset"] and e["preset"] != UPLOAD_VOICE:
+            if e["preset"] == "Voice design":
+                warnings.append(f"Cast slot '{e['name']}' selects a library key called 'Voice design'. "
+                                "Clear the preset for a new described voice.")
+            continue
         if not e["voice_file"] and not e["description"]:
             warnings.append(f"Cast slot '{e['name']}' has neither a voice file nor a voice design description.")
-        if not e["voice_file"] and e["description"] and not e["preset"]:
-            warnings.append(f"Cast slot '{e['name']}' has no voice_preset set (expected 'Voice design' for synthesized voices).")
         if e["description"] and len(e["preview_text"]) < 40:
             warnings.append(f"Cast slot '{e['name']}' preview_text is short/empty ({len(e['preview_text'])} chars; recommend 2-4 sentences).")
 

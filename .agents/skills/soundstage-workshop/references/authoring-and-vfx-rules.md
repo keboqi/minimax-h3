@@ -9,7 +9,7 @@ Exact invariants learned from full production runs on Prism Soundstage.
 Never invent custom syntax or ad-hoc schemas when creating a Soundstage project. Always follow the repo's built-in prompt guides and validate with the real Python parsers:
 
 - **Authoritative guides**:
-  - `prompts/prompt_soundstage.txt` — exact Drama 3 script grammar, `<parallel room="..." stage="..." lead_in="..." tail="...">`, `<sound name="..." loop="true" volume="..." duration="..." role="..." perspective="...">...</sound>`, `<#0.6#>` pauses, `<together>` overlaps, inline reading cues, and cast rules.
+  - `prompts/prompt_soundstage.txt` — exact Drama 3 script grammar, `<parallel room="..." stage="..." lead_in="..." tail="...">`, `<sound name="..." loop="true" volume="..." duration="..." role="..." perspective="...">...</sound>`, `<#0.6#>` pauses, overlapping speaker lines inside `<parallel>`, inline reading cues, and cast rules.
   - `prompts/prompt_soundstage_visuals.txt` — shot plan JSON schema (`characters`, `locations`, `props` anchors, `@key` mentions, shot beats, transitions, framing, camera/composition prompts).
   - `h3_app/soundstage/example_story_showcase.py` — canonical reference implementation of a full multi-speaker project.
 - **Hard script & cast requirements**:
@@ -22,7 +22,7 @@ Never invent custom syntax or ad-hoc schemas when creating a Soundstage project.
   3. Run `workshop_sync.py validate` and resolve all errors before pushing to Workshop.
 - **Exact persistence API & unspoken plan schema**:
   - Workspace directory layout expected by `workshop_sync.py` and Soundstage runtime: `outputs/h3/`, `state/`, `input/` (all created via `mkdir(parents=True, exist_ok=True)`).
-  - `h3_app.workspace_store.WorkspaceStore(state_dir).save_soundstage_project(project_name, data)` stores project fields (`title`, `text`, `script_mode="Advanced"`, `voice_<i>_preset="Voice design"`, `voice_<i>_save_name`, `voice_<i>_description`, `voice_<i>_preview_text`, `video_style`, `video_orientation`, `video_engine="gpt_image"`, `video_limit`, `video_story_profile`, `video_planned_video_policy`, `video_enhance_prompt=True`, `video_subtitle_style="rpg"` or `"cinema"`, `video_avatar_size=50`, `video_dialogue_opacity=30`).
+  - `h3_app.workspace_store.WorkspaceStore(state_dir).save_soundstage_project(project_name, data)` stores project fields (`title`, `text`, `script_mode=DRAMA3_SCRIPT_ADVANCED`, `shown_slots`, `voice_<i>_preset`, `voice_<i>_save_name`, `voice_<i>_description`, `voice_<i>_preview_text`, `video_style`, `video_orientation`, `video_engine="gpt_image"`, `video_limit`, `video_story_profile`, `video_planned_video_policy`, `video_enhance_prompt=True`, `video_subtitle_style="rpg"` or `"cinema"`, `video_avatar_size=50`, `video_dialogue_opacity=30`).
   - Obtain `audio = Path(result_path) if result_path else planning_audio(project_name, runtime.output_dir)` (from `h3_app.soundstage.results`) and **always call `audio.parent.mkdir(parents=True, exist_ok=True)`** before saving an unspoken plan.
   - Visual plan schema (`plan` dict):
     - `characters`, `locations`, `props`: **dicts** mapping lowercase key → visual description string (e.g. `{"elena": "Woman in 30s..."}`), NOT lists.
@@ -39,7 +39,7 @@ Soundstage projects are commonly played and exported with **Cinematic** or **RPG
 
 - **Top exclusion zone (`y = 0%..9%`)**: Cinematic top letterbox bar covers `0%..8.25%`. Keep top HUDs, alert pills, quote bars, split panels, and inset videos at **`top >= 10%`**.
 - **Bottom exclusion zone (`y = 68%..100%`)**: RPG Box avatar heads reach `y = 68%` (`bottom: 5%` + `27%` height); Cinematic avatar heads reach `y = 74%`; Classic 2-line captions occupy `y = 78%..95%`.
-- **Safe foreground band**: Keep all HyperFrame titles, callout cards, lower-thirds, timelines, route waypoints, diagrams, and non-full video slots inside **`y = 10%..64%`** (`top >= 10%`, `bottom >= 36%` for `split`/`pip` videos and `bottom >= 32%` for HyperFrame graphics).
+- **Safe foreground band**: Keep all HyperFrame titles, callout cards, lower-thirds, timelines, route waypoints, diagrams, and non-full video slots inside **`y = 10%..64%`** (`top >= 10%`, `bottom >= 36%` for `split`/`pip` videos and `bottom >= 36%` for HyperFrame graphics).
 - **Standard video layout presets**:
   - `full`: `x=0, y=0, w=100, h=100, radius=0` (background video behind a scrim)
   - `split`: `x=50, y=10, w=46, h=54, radius=14` (pair left panel at `top: 10%; bottom: 36%`)
@@ -77,7 +77,7 @@ Soundstage projects are commonly played and exported with **Cinematic** or **RPG
 
 ---
 
-## 4. Video Generation & Custom Character Avatars
+## 4. Video Generation & Custom Character Avatars (when requested)
 
 - **Shot videos**: Use MiniMax H3 (`h3_generation.generate(..., run_context={})`) with live H3 tab settings, slot target resolution (`video_size_for`), `enhance_prompt=True`, and per-video `match_style=True` so B-roll matches drawn stills.
 - **Custom virtual-host avatars (`.bcpuppet`)**:
@@ -92,7 +92,7 @@ Soundstage projects are commonly played and exported with **Cinematic** or **RPG
 When verifying locally on `http://127.0.0.1:<port>/soundstage/`:
 1. **Layer stacking**: `.stills` is isolated (`z-index: 1; isolation: isolate`); both Classic `.video-caption` and `.gd-overlay` sit at `z-index: 6` above HyperFrames (`3`) and PiP videos (`4`).
 2. **WebGPU eager warm-up**: `renderVideo()` triggers `prepareStageEffects()` on project open so WebGPU compiles in the background before Play is pressed.
-3. **Browser MP4 export**:
+3. **Browser MP4 export when requested**:
    - All async HyperFrame/video readiness (`syncStageHyperframe(..., {exact: true})`) and `<svg><foreignObject>` rasterization (`vw`/`vh` → `px`) complete **before** `paintStage()` so the WebGPU swap-chain texture never expires before `VideoFrame` capture.
    - Still-to-still dissolves are skipped across `motion` shots.
    - RPG Box / Visual Novel / Cinematic exports include word-boundary wrapping and live-matching per-word karaoke highlighting (`#8ee6cf` spoken + `rgba(142, 230, 207, 0.26)` active-word pill).
