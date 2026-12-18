@@ -104,10 +104,14 @@ def _lora_nodes(graph: dict) -> list[dict]:
 class SilentActingCatalogAndPolicyTests(unittest.TestCase):
     def test_catalog_spec_and_defaults(self):
         spec = h3_models.MODEL_SPECS["silent_acting_lora"]
-        self.assertEqual(spec.repo_id, "SOLRICKS/Silent-Acting-MiniMax-H3")
+        self.assertEqual(spec.repo_id, "garyswansrs/index_tts_2_vllm")
         self.assertEqual(spec.folder, "loras")
         self.assertEqual(spec.local_name, "Silent_Acting_H3_v1.safetensors")
-        self.assertIsNotNone(spec.revision)
+        self.assertEqual(spec.revision, "246184f126c55c65d86a29fec0e17dcb8a32fbed")
+        self.assertEqual(
+            spec.expected_sha256,
+            "5a346758af26a08e2146abbc78e69ae37b35f8ef633dccd7b2bdc2768e4fc85c",
+        )
         self.assertIn("silent_acting_lora", h3_models.LAZY_OPTIONAL_MODEL_KEYS)
         self.assertNotIn("silent_acting_lora", h3_models.PRELOAD_MODEL_KEYS)
 
@@ -153,7 +157,7 @@ class SilentActingCatalogAndPolicyTests(unittest.TestCase):
         self.assertFalse(parsed.values["silent_acting"])
         self.assertEqual(parsed.values["silent_acting_strength"], 1.4)
 
-    def test_ensure_h3_silent_acting_requires_hf_token_when_missing(self):
+    def test_ensure_h3_silent_acting_delegates_to_ensure_models(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runtime = RuntimeConfig(
@@ -163,13 +167,10 @@ class SilentActingCatalogAndPolicyTests(unittest.TestCase):
                 models_config=root / "models.json",
                 outputs_dir=root / "outputs",
             )
-            with (
-                patch.object(model_service, "is_cpu_only", return_value=False),
-                patch.object(model_service, "resolve_hf_token", return_value=None),
-            ):
-                with self.assertRaises(H3Error) as ctx:
-                    model_service.ensure_h3_silent_acting(runtime=runtime)
-            self.assertIn("SOLRICKS/Silent-Acting-MiniMax-H3", str(ctx.exception))
+            with patch.object(model_service, "ensure_models") as mock_ensure:
+                model_service.ensure_h3_silent_acting(runtime=runtime)
+            mock_ensure.assert_called_once()
+            self.assertEqual(mock_ensure.call_args.args[0], ("silent_acting_lora",))
 
     def test_render_settings_shows_silent_acting_status(self):
         plan = resolve_settings(GenerationRequest(silent_acting=True, silent_acting_strength=1.4))

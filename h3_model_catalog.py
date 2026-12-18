@@ -58,8 +58,8 @@ DRAMA3_COMFY_REPO = "PedroMarinhoDev/Drama-3-ComfyUI"
 DRAMA3_COMFY_REVISION = "28eee7f3ef71d7104de710ef956ecbaf793819f6"
 CODECOPSD_REF2VA_REPO = "HikariDawn/CodecOPSD-H3-Ref2VA"
 CODECOPSD_REF2VA_REVISION = "bbed8513c65d06008f07d4e6be7140eab86c6d41"
-SILENT_ACTING_REPO = "SOLRICKS/Silent-Acting-MiniMax-H3"
-SILENT_ACTING_REVISION = "61f440f8b4d256a2822d7beae254bdac7c37fcdf"
+SILENT_ACTING_REPO = "garyswansrs/index_tts_2_vllm"
+SILENT_ACTING_REVISION = "246184f126c55c65d86a29fec0e17dcb8a32fbed"
 SENSENOVA_REALITA_REPO = "Comfy-Org/SenseNova-Realita"
 SENSENOVA_REALITA_REVISION = "067a6670a4e3ea461782b2179d29a0601dc6a32c"
 BASALT_UNCENSORED_REPO = "Delamain21/Qwen4-35B-A3B-benthecarman-Uncensored-NVFP4-Basalt"
@@ -640,6 +640,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "loras",
         "Silent_Acting_H3_v1.safetensors",
         "SOLRICKS Silent Acting v1 · facial motion LoRA (BF16, rank 32)",
+        expected_sha256="5a346758af26a08e2146abbc78e69ae37b35f8ef633dccd7b2bdc2768e4fc85c",
         revision=SILENT_ACTING_REVISION,
     ),
     "sensenova_realita_int8": ModelSpec(

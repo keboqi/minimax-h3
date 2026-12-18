@@ -90,7 +90,7 @@ def build_workspace_output(defaults, services, root, *, details_parent=None, det
             silent_acting = gr.Checkbox(
                 value=defaults.get("silent_acting", False),
                 label="Silent Acting",
-                info="SOLRICKS v1 motion LoRA (~741 MB, gated HF repo). Suppresses unwanted speech-like lip/jaw motion across T2VA, I2VA/FL2VA, and Ref2VA.",
+                info="SOLRICKS v1 motion LoRA (~569 MB). Suppresses unwanted speech-like lip/jaw motion across T2VA, I2VA/FL2VA, and Ref2VA.",
             )
             silent_acting_strength = gr.Slider(
                 0.0,

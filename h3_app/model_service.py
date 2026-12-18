@@ -455,40 +455,12 @@ def ensure_h3_codecopsd(*, runtime: RuntimeConfig) -> None:
 
 
 def ensure_h3_silent_acting(*, runtime: RuntimeConfig) -> None:
-    """Fetch the gated SOLRICKS Silent Acting motion LoRA on first use."""
-    if is_cpu_only():
-        raise H3Error(CPU_ONLY_MESSAGE)
+    """Fetch the SOLRICKS Silent Acting motion LoRA on first use."""
     key = "silent_acting_lora"
-    files = spec_files((key,))
-    if not missing_model_names((key,), runtime=runtime):
-        return
-    token = resolve_hf_token()
-    if token is None:
-        raise H3Error(
-            "SOLRICKS/Silent-Acting-MiniMax-H3 is a gated Hugging Face model and no "
-            "Hugging Face credential was found. Request access on Hugging Face, then "
-            "authenticate with `hf auth login`, set HF_TOKEN, or paste a session token."
-        )
-    try:
-        sync_models(
-            root=_models_root(runtime),
-            manifest_path=_manifest_path(runtime),
-            token=token,
-            log_prefix="[h3-silent-acting-on-demand]",
-            model_keys=(key,),
-            download_workers=1,
-        )
-    except Exception as exc:
-        raise H3Error(
-            "Silent Acting LoRA download failed. If the details show HTTP 401 or 403, "
-            "request access to SOLRICKS/Silent-Acting-MiniMax-H3 on Hugging Face and check "
-            "your Hugging Face credentials. "
-            f"Details: {exc}"
-        ) from exc
-    _verify_files(
-        files,
-        "Silent Acting LoRA download did not produce a valid model file ({name}).",
-        runtime=runtime,
+    ensure_models(
+        (key,), runtime=runtime, log_prefix="[h3-silent-acting-on-demand]",
+        files=spec_files((key,)), verify_always=True,
+        failure="Silent Acting LoRA download did not produce a valid model file.",
     )
 
 

@@ -904,7 +904,7 @@ def prepare_h3(
                 progress_status(
                     "Downloading SOLRICKS Silent Acting LoRA on first use",
                     started=started,
-                    detail="Rank-32 BF16 facial motion LoRA (~741 MB, gated Hugging Face repo).",
+                    detail="Rank-32 BF16 facial motion LoRA (~569 MB).",
                 ),
             )
         if services.models.ensure_h3_silent_acting is not None:
