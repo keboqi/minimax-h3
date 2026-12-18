@@ -331,8 +331,9 @@ test("all 5 new subtitle styles normalize, respect avatar mode, and render clean
   assert.equal(styleUsesAvatars("ensemble"), true);
   assert.equal(styleUsesAvatars("bubble"), true);
   assert.equal(styleUsesAvatars("lower_third"), true);
-  assert.equal(styleUsesAvatars("kinetic"), false);
-  assert.equal(styleUsesAvatars("caption"), false);
+  assert.equal(styleUsesAvatars("kinetic"), true);
+  assert.equal(styleUsesAvatars("caption"), true);
+  assert.equal(styleUsesAvatars("classic"), false);
 
   const lines = [
     { speaker: "Duke", start: 1, end: 3, text: "I bid one pearl.", cues: "stress" },

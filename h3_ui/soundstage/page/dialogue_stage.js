@@ -40,7 +40,7 @@ export const DIALOGUE_STYLE_OPTIONS = Object.freeze([
   { id: "lower_third", label: "Lower-Third" },
   { id: "caption", label: "Broadcast CC" },
 ]);
-export const AVATAR_FREE_STYLES = new Set(["classic", "kinetic", "caption"]);
+export const AVATAR_FREE_STYLES = new Set(["classic"]);
 export const DEFAULT_DIALOGUE_STYLE = "cinema";
 export const DEFAULT_AVATAR_SIZE = 50;
 export const DEFAULT_DIALOGUE_OPACITY = 30;
