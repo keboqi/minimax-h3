@@ -211,13 +211,13 @@ export function createStageInteractor({
   onHoverRegion = null,
   initialMode = "off",
   initialParallax = false,
-  initialFocus = true,
+  initialFocus = false,
   initialLightType = DEFAULT_CURSOR_LIGHT_TYPE,
   initialLightStrength = DEFAULT_CURSOR_LIGHT_STRENGTH,
 } = {}) {
   let mode = initialMode;
   let parallaxEnabled = Boolean(initialParallax);
-  let focusEnabled = initialFocus !== false;
+  let focusEnabled = Boolean(initialFocus);
   let lightType = normalizeCursorLightType(initialLightType);
   let lightStrength = normalizeCursorLightStrength(initialLightStrength);
   let stageEl = null;

@@ -137,6 +137,22 @@ export function normalizeDialogueStyle(style) {
   return DIALOGUE_STYLES.includes(key) ? key : DEFAULT_DIALOGUE_STYLE;
 }
 
+/** Resolve the dialogue scene (cast, active lines, primary line, sounds) at a timestamp for any subtitle style. */
+export function resolveDialogueFrame(lines, avatarMap, time, style, {portrait = false, sounds = []} = {}) {
+  const norm = normalizeDialogueStyle(style);
+  if (styleUsesAvatars(norm)) {
+    return {...computeStageCast(lines, avatarMap, time, norm, {portrait}), sounds};
+  }
+  const {lit, active} = activeSpeech(lines, time);
+  const activeLines = [];
+  for (const idx of lit) {
+    if (lines[idx].end > time) activeLines.push({index: idx, line: lines[idx]});
+  }
+  const held = !activeLines.length && active >= 0 && lines[active].end + 0.6 > time;
+  const primaryLine = activeLines.at(-1) ?? (held ? {index: active, line: lines[active]} : null);
+  return {cast: [], activeLines, primaryLine, sounds};
+}
+
 export function detectCueReaction(text, cues = "") {
   const shared = globalThis.H3PodcastAvatar?.detectTextReaction;
   if (typeof shared === "function") {

@@ -481,7 +481,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     if video_export is not None:
         video_runs = install_video_routes(app, video_export, api=api, store=store, owner_of=owner_of,
                                           session_of=session_of, payload=payload, project=project, gpu=gpu,
-                                          interrupt=interrupt, admission_lock=admission_lock, music_clips=clips,
+                                          interrupt=interrupt, admission_lock=admission_lock, music_clips=clips, takes_dir=takes_dir,
                                           blocked=lambda owner, name: "Wait for speech or Auto to finish."
                                           if runs.active(owner, name) else None)
 

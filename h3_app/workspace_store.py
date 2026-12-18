@@ -77,6 +77,9 @@ class WorkspaceStore:
                     created REAL NOT NULL, updated REAL NOT NULL, payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS soundstage_projects (
                     name TEXT PRIMARY KEY, payload TEXT NOT NULL, result TEXT, updated REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS soundstage_pages (
+                    name TEXT PRIMARY KEY REFERENCES soundstage_projects(name) ON UPDATE CASCADE ON DELETE CASCADE,
+                    site TEXT UNIQUE NOT NULL);
                 CREATE TABLE IF NOT EXISTS run_queues (
                     kind TEXT NOT NULL, owner TEXT NOT NULL, updated REAL NOT NULL,
                     payload TEXT NOT NULL, PRIMARY KEY(kind, owner));
@@ -378,6 +381,13 @@ class WorkspaceStore:
     def mark_soundstage_generated(self, name, result):
         with self.connect() as db:
             db.execute("UPDATE soundstage_projects SET result=?, updated=? WHERE name=?", (str(result), time.time(), name))
+
+    def soundstage_pages_site(self, name):
+        """Keep publishing destinations out of editable and cloned project data."""
+        with self.connect() as db:
+            db.execute("INSERT OR IGNORE INTO soundstage_pages(name, site) VALUES (?, ?)",
+                       (name, "soundstage-" + uuid.uuid4().hex[:16]))
+            return db.execute("SELECT site FROM soundstage_pages WHERE name=?", (name,)).fetchone()[0]
 
     def delete_soundstage_project(self, name):
         with self.connect() as db:

@@ -1,10 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {createMix, lineTakes} from "../h3_ui/soundstage/page/mix.js";
-import {interruptedRun} from "../h3_ui/soundstage/page/transport.js";
+import {createApi, interruptedRun} from "../h3_ui/soundstage/page/transport.js";
 import {createProjects} from "../h3_ui/soundstage/page/project.js";
 import {createLibrary} from "../h3_ui/soundstage/page/library.js";
 import {bindFullscreen} from "../h3_ui/soundstage/page/fullscreen.js";
+
+test("publishing reads split progress updates and detects failed or truncated responses", async (t) => {
+  const api = createApi("/api", () => "project");
+  const updates = [];
+  const run = (...chunks) => {
+    t.mock.method(globalThis, "fetch", async () => new Response(new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+        controller.close();
+      },
+    }), {headers: {"content-type": "application/x-ndjson"}}));
+    return api("/publish", {onProgress: event => updates.push(event.stage)});
+  };
+  assert.deepEqual(await run('{"stage":"Up', 'loading"}\n{"stage":"Deploying"}\n{"url":"ok"}\n'), {url: "ok"});
+  assert.deepEqual(updates, ["Uploading", "Deploying"]);
+  await assert.rejects(run('{"error":"Access denied"}\n'), /Access denied/);
+  await assert.rejects(run('{"stage":"Uploading"}\n'), /Lost the publishing connection/);
+});
 
 test("overlapping dialogue selects only its own speaker's take", () => {
   const a = {key: "a", speaker: "A", text: "Opening", start: 0, end: 5};

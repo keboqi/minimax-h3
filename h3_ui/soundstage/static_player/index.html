@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Soundstage</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./player.css">
+  <script src="./avatar.js" defer></script>
+  <script type="module" src="./player.js"></script>
+</head>
+<body>
+  <main id="player" class="player is-timeline-screen" data-stage-layout="theater">
+    <header class="player-head" id="player-head">
+      <button type="button" class="play" id="play" disabled aria-label="Play" title="Play / Pause (Space)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M7 4v16l13-8z"/>
+        </svg>
+      </button>
+      <div class="player-brand" aria-hidden="true">
+        <svg width="20" height="18" viewBox="0 0 26 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
+          <path d="M3 10v4m5-9v14m5-17v20m5-15v10m5-7v4"/>
+        </svg>
+      </div>
+      <div class="player-title">
+        <h1 id="title">Soundstage</h1>
+        <span class="muted small num" id="clock">0:00 / 0:00</span>
+      </div>
+      <span class="spacer player-head-spacer"></span>
+      <div class="seg stage-layout-toggle" id="stage-layout-toggle" role="group" aria-label="Stage layout">
+        <button type="button" id="stage-layout-theater" data-stage-layout="theater" aria-pressed="true" aria-label="Compact timeline layout" title="Compact timeline (Theater focus)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M5 4h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM4 20h16M10 18.5v3"/>
+          </svg>
+        </button>
+        <button type="button" id="stage-layout-stack" data-stage-layout="stack" aria-pressed="false" aria-label="Full timeline below" title="Full timeline (Top / bottom)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM3 13h18M6.5 16.5h11"/>
+          </svg>
+        </button>
+        <button type="button" id="stage-layout-split" data-stage-layout="split" aria-pressed="false" aria-label="Split stage and full timeline" title="Full timeline (Left / right split)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM11 4v16M14 9h4M14 13h4M14 16h2.5"/>
+          </svg>
+        </button>
+      </div>
+      <button type="button" class="btn btn-small player-rate num" id="player-rate" title="Cycle playback speed">1×</button>
+      <div class="volume-control" role="group" aria-label="Volume">
+        <button type="button" class="btn btn-small btn-icon" id="mute" aria-label="Mute" aria-pressed="false" title="Mute / Unmute (M)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M11 5L6 9H2v6h4l5 4V5z"/><path class="vol-wave" d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/>
+          </svg>
+        </button>
+        <input type="range" id="volume" min="0" max="100" step="1" value="100" aria-label="Volume">
+      </div>
+    </header>
+
+    <div class="player-deck" id="player-deck">
+      <div class="video-area" id="video-area">
+        <div class="video-stage" id="stage" data-interact-mode="off">
+          <div class="stills" id="stills"></div>
+          <div class="stage-hover-mask" id="stage-hover-mask" aria-hidden="true"></div>
+          <span class="stage-interact-hud" id="stage-interact-hud" aria-live="off" hidden></span>
+          <canvas id="dialogue" aria-hidden="true"></canvas>
+          <button type="button" id="toggle" disabled aria-label="Play">
+            <svg width="28" height="28" viewBox="0 0 28 28" fill="currentColor" aria-hidden="true"><path d="M7 4L24 14L7 24Z"/></svg>
+          </button>
+          <p id="status" role="status">Loading…</p>
+        </div>
+
+        <div class="stage-controls" id="stage-controls">
+          <label class="check" title="Show or hide subtitles (C)">
+            <input type="checkbox" id="subtitles-on" checked>
+            Subtitles
+          </label>
+          <div class="seg subtitle-size" id="subtitle-size" role="group" aria-label="Subtitle size">
+            <button type="button" data-step="-1" aria-label="Smaller subtitles" title="Smaller subtitles">A−</button>
+            <span class="num small" id="subtitle-size-value" aria-live="polite">100%</span>
+            <button type="button" data-step="1" aria-label="Larger subtitles" title="Larger subtitles">A+</button>
+          </div>
+          <select id="subtitle-style" class="subtitle-style-select" aria-label="Dialogue subtitle style" title="Choose subtitle & virtual host dialogue style"></select>
+          <div class="dialogue-tune-controls" id="dialogue-tune-controls" role="group" aria-label="Dialogue avatar size and box opacity">
+            <label class="dialogue-slider" id="dialogue-avatar-control" title="Adjust character avatar size" hidden>
+              <span class="muted small">Avatar</span>
+              <input type="range" id="dialogue-avatar-size" min="50" max="160" step="10" value="100">
+              <span class="num small muted" id="dialogue-avatar-size-value">100%</span>
+            </label>
+            <label class="dialogue-slider" title="Adjust subtitle box opacity (0% = no box, 100% = solid)">
+              <span class="muted small">Box</span>
+              <input type="range" id="dialogue-box-opacity" min="0" max="100" step="5" value="80">
+              <span class="num small muted" id="dialogue-box-opacity-value">80%</span>
+            </label>
+          </div>
+          <label class="check" title="Include visual effects in playback">
+            <input type="checkbox" id="effects-on" checked>
+            FX
+          </label>
+          <span id="effects-engine" class="muted small">Effects engine · Idle</span>
+          <div class="seg stage-interact-seg" id="stage-interact-mode" role="group" aria-label="Interactive stage mode">
+            <button type="button" id="stage-3d-look" data-parallax="toggle" aria-pressed="true" title="Toggle 2.5D depth parallax movement">3D Look</button>
+            <button type="button" id="stage-focus" data-focus="toggle" aria-pressed="false" title="Toggle depth-of-field focus effects">Focus</button>
+            <button type="button" id="stage-3d-light" data-mode="light" aria-pressed="false" title="Move cursor to relight the 3D scene with live depth-map shadows">3D Light</button>
+          </div>
+          <div class="stage-light-controls" id="stage-light-controls" hidden role="group" aria-label="3D light settings">
+            <select id="stage-light-type" class="stage-light-select" aria-label="3D light type"></select>
+            <label class="stage-light-strength" title="3D light strength">
+              <input type="range" id="stage-light-strength" min="15" max="100" step="5" value="55">
+              <span id="stage-light-strength-val" class="muted small num">55%</span>
+            </label>
+          </div>
+          <button type="button" class="btn btn-small" id="player-fullscreen" hidden>Fullscreen</button>
+        </div>
+      </div>
+
+      <div class="stage-resizer" id="stage-resizer" role="separator" tabindex="0" aria-label="Resize preview and timeline" aria-orientation="vertical" title="Drag to resize preview and timeline · Double-click to reset" hidden></div>
+
+      <div class="compact-scrub-wrap" id="compact-scrub"></div>
+
+      <div class="player-timeline-wrap" id="timeline-wrap"></div>
+    </div>
+
+    <audio preload="auto" aria-label="Soundtrack"></audio>
+  </main>
+  <noscript>Enable JavaScript to play this presentation.</noscript>
+</body>
+</html>

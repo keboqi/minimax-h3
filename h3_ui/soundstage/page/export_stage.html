@@ -19,15 +19,20 @@
 <script src="/avatar.js"></script>
 <script type="module">
   import {compositeStage, paintStage, showStageStills, stageFrame, stageLayers, stageTimeline} from "./stage.js";
-  import {needsStageEffects, prepareStageEffects, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
+  import {needsStageEffects, prepareStageEffects, preloadRegionMasks, preloadShotAssets} from "./effects.js";
   import {requireExportGPU} from "./effects_webgpu.js";
-  import {createCaptionPass, createStillPass} from "./export_gpu.js";
-  import {createExportVideoReader, createExportProfile} from "./export_video.js";
-  import {createDynamicCompositor, selectH264EncoderConfig} from "./browser_export.js";
+  import {createExportProfile} from "./export_video.js";
+  import {
+    createLookaheadPrefetcher,
+    createStageExportRenderer,
+    selectH264EncoderConfig,
+    shotIsStatic,
+    waitForCapacity,
+  } from "./browser_export.js";
   import {Muxer, StreamTarget} from "./mp4-muxer.js";
   import {shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
-  import {dialogueRoster, computeStageCast, normalizeDialogueStyle, styleUsesAvatars} from "./dialogue_stage.js";
-  import {createDialogueExportRenderer} from "./dialogue_export.js";
+  import {dialogueRoster, normalizeDialogueStyle, resolveDialogueFrame, styleUsesAvatars} from "./dialogue_stage.js";
+  import {createDialogueExportRenderer, nextSubtitleWordChange} from "./dialogue_export.js";
 
   const width = innerWidth;
   const height = innerHeight;
@@ -43,46 +48,17 @@
   document.querySelector(".stills").append(layers.back, layers.front, layers.overlay, layers.hyperframe, layers.videoWrap);
 
   let timeline = null;
+  let prefetchUpcoming = () => {};
   let lastShot = null;
   let lastBackground = null;
   let dialogueState = null;
-  let prefetchMap = new Map();
   let lastRenderedState = null;
-
-  function prefetchUpcoming(index) {
-    if (!timeline) return;
-    for (let offset = 1; offset <= 2; offset++) {
-      const next = timeline[index + offset];
-      if (!next) break;
-      const key = next.index ?? (index + offset);
-      if (prefetchMap.has(key)) continue;
-      let img = null;
-      if (next.url) {
-        img = new Image();
-        img.src = next.url;
-        img.decode().catch(() => {});
-      }
-      preloadEffectMasks([next]).catch(() => {});
-      if (next.regions?.length) preloadRegionMasks(next.regions).catch(() => {});
-      if (next.depth_url) preloadEffectDepths([next]).catch(() => {});
-      if (next.normal_url) preloadEffectNormals([next]).catch(() => {});
-      prefetchMap.set(key, img);
-      while (prefetchMap.size > 4) prefetchMap.delete(prefetchMap.keys().next().value);
-    }
-  }
-
-  function shotIsStaticStage(shot) {
-    if (!shot) return false;
-    if (shot.effects?.length || shot.effect_layers?.length) return false;
-    if (shot.depth_url && (shot.depth_meta?.focus_z || (shot.focus_cues?.length ?? 0) > 1)) return false;
-    return true;
-  }
 
   function computeDialogueChangeState(time) {
     if (!dialogueState) {
       return {castInfo: null, animated: false, dialogueKey: null, nextWordChange: Infinity};
     }
-    const castInfo = computeStageCast(
+    const castInfo = resolveDialogueFrame(
       dialogueState.lines,
       dialogueState.avatarMap,
       time,
@@ -93,17 +69,10 @@
     const dialogueKey = !castInfo.cast.length && castInfo.activeLines.length <= 1
       ? castInfo.primaryLine?.line ?? null
       : castInfo;
-    let nextWordChange = Infinity;
     const wordLines = castInfo.activeLines?.length
       ? castInfo.activeLines.map(e => e.line)
       : (castInfo.primaryLine ? [castInfo.primaryLine.line] : []);
-    for (const wl of wordLines) {
-      for (const word of wl?.words?.items || []) {
-        if (word.start > time) nextWordChange = Math.min(nextWordChange, word.start);
-        if (word.end + 0.08 > time) nextWordChange = Math.min(nextWordChange, word.end + 0.08);
-      }
-    }
-    return {castInfo, animated, dialogueKey, nextWordChange};
+    return {castInfo, animated, dialogueKey, nextWordChange: nextSubtitleWordChange(wordLines, time)};
   }
 
   function iframeHasVisibleVideo(iframe) {
@@ -175,10 +144,10 @@
 
   window.prepareStage = async ({shots, sounds, dialogue}) => {
     timeline = stageTimeline(shots, sounds);
+    prefetchUpcoming = createLookaheadPrefetcher(timeline, true);
     lastShot = null;
     lastBackground = null;
     lastRenderedState = null;
-    prefetchMap = new Map();
     prefetchUpcoming(-1);
     await Promise.all([
       prepareStageEffects(shots),
@@ -191,10 +160,10 @@
     const changed = showStageStills(layers, frame);
     const assets = changed.map(image => image.decode().catch(() => {}));
     if (frame.shot !== lastShot || frame.background !== lastBackground) {
-      assets.push(preloadEffectMasks([frame.shot, frame.background]));
-      assets.push(preloadRegionMasks([...(frame.shot?.regions || []), ...(frame.background?.regions || [])]));
-      assets.push(preloadEffectDepths([frame.shot, frame.background]));
-      assets.push(preloadEffectNormals([frame.shot, frame.background]));
+      assets.push(preloadShotAssets([frame.shot, frame.background]));
+      if (frame.shot?.regions?.length || frame.background?.regions?.length) {
+        assets.push(preloadRegionMasks([...(frame.shot?.regions || []), ...(frame.background?.regions || [])]));
+      }
       lastShot = frame.shot;
       lastBackground = frame.background;
       prefetchUpcoming(frame.index);
@@ -218,7 +187,7 @@
     const dlg = computeDialogueChangeState(time);
     const isDynamic = shotNeedsDynamicCompositor(frame.shot) || (frame.fading && shotNeedsDynamicCompositor(frame.background));
     if (isDynamic) {
-      const staticUnderlay = frame.shot.mode === "motion" || shotIsStaticStage(frame.shot);
+      const staticUnderlay = frame.shot.mode === "motion" || shotIsStatic(frame.shot, true, true);
       const canReuseCheck = staticUnderlay && frameIsReusable(frame, dlg, true) && !videoSlotReady(frame.shot);
       await syncStageHyperframe(layers, frame, {playing: false, exact: true, settle: false});
       if (canReuseCheck && layers.hyperframe.__hfLastSeekMutated === false && !iframeHasVisibleVideo(layers.hyperframe)) {
@@ -243,7 +212,7 @@
       };
       return "SCREENSHOT";
     }
-    const baseStatic = !frame.fading && shotIsStaticStage(frame.shot);
+    const baseStatic = !frame.fading && shotIsStatic(frame.shot, true, true);
     if (baseStatic && frameIsReusable(frame, dlg, false)) {
       return "REUSE";
     }
@@ -342,21 +311,6 @@
     };
   }
 
-  function waitEncoderCapacity(encoder) {
-    return new Promise((resolve, reject) => {
-      const done = () => {
-        clearTimeout(timer);
-        encoder.removeEventListener("dequeue", done);
-        resolve();
-      };
-      const timer = setTimeout(() => {
-        encoder.removeEventListener("dequeue", done);
-        reject(new Error("WebCodecs VideoEncoder stalled"));
-      }, 15000);
-      encoder.addEventListener("dequeue", done, {once: true});
-    });
-  }
-
   // Direct WebGPU + WebCodecs H.264 MP4 fast path for Save to Media (zero readback, zero JPEG, zero FFmpeg re-encode).
   window.renderWebCodecsMP4 = async ({shots, sounds, dialogue, totalFrames, fps, uploadUrl, progressUrl}) => {
     if (typeof globalThis.VideoEncoder !== "function" || typeof globalThis.VideoFrame !== "function") {
@@ -366,8 +320,7 @@
       return {supported: false, reason: "unsupported-size"};
     }
     const profile = createExportProfile();
-    const baseCfg = h264ConfigForSize(width, height, fps);
-    const encCfg = await selectH264EncoderConfig(baseCfg);
+    const encCfg = await selectH264EncoderConfig(h264ConfigForSize(width, height, fps));
     if (!encCfg) {
       return {supported: false, reason: "no-h264"};
     }
@@ -378,23 +331,26 @@
       return {supported: false, reason: "no-webgpu"};
     }
 
-    timeline = stageTimeline(shots, sounds);
-    lastShot = null;
-    lastBackground = null;
-    prefetchMap = new Map();
-    prefetchUpcoming(-1);
-    const exportLayers = {...layers, exportSize: {width, height}, exportReader: createExportVideoReader()};
-
-    const [stills] = await Promise.all([
-      createStillPass(gpu, width, height),
+    await Promise.all([
       initDialogue(dialogue),
       document.fonts?.ready?.catch?.(() => {}),
     ]);
 
-    let captions = null;
-    let dynamicPass = null;
-    let dynamicComp = null;
-    let cachedFrame = null;
+    const renderer = createStageExportRenderer({
+      shots,
+      sounds,
+      lines: dialogueState?.lines || [],
+      dialogue: dialogueState ? dialogue : null,
+      avatarMap: dialogueState?.avatarMap || null,
+      puppets: dialogueState?.puppets || null,
+      drawSubtitles: dialogueState?.drawDialogue || null,
+      enabled: true,
+      fps,
+      profile,
+      layers,
+      host: document.getElementById("video-stage"),
+    }, width, height, gpu);
+
     let uploadError = null;
     let pendingBytes = 0;
     let uploadChain = Promise.resolve();
@@ -441,18 +397,7 @@
     });
 
     const micros = (frame) => Math.round(frame * 1e6 / fps);
-    let previous = null;
-    let lastDialogueKey = Symbol("init");
-    let nextWordChange = Infinity;
     let lastProgressReport = 0;
-    async function encodeFrame(frame, index) {
-      try { picture.encode(frame, {keyFrame: index % (fps * 2) === 0}); } finally { frame.close(); }
-      profile.mark("render");
-      if (picture.encodeQueueSize >= 8) await waitEncoderCapacity(picture);
-      profile.mark("encoderWait");
-      if (pendingBytes > 4 * 1024 * 1024) await uploadChain;
-      profile.mark("upload");
-    }
 
     try {
       picture.configure(encCfg);
@@ -466,87 +411,13 @@
           if (!pRes.ok) throw new Error(pRes.status === 499 ? "CANCELLED" : `Progress failed (${pRes.status})`);
         }
         profile.mark("progress");
-        gpu.check();
-        const time = i / fps;
-        const timing = {timestamp: micros(i), duration: micros(i + 1) - micros(i)};
-        const frame = stageFrame(timeline, time);
-        const {shot, background, fading, index} = frame;
-        const dynamic = shotNeedsDynamicCompositor(shot);
-        const dlg = computeDialogueChangeState(time);
-        const baseStatic = !dlg.animated && !fading && shotIsStaticStage(shot);
-        const cacheable = !dynamic && baseStatic;
-        const held = cacheable && previous?.shot === shot && !previous.fading;
-        const dlgChanged = dialogueState
-          ? (dlg.animated || dlg.dialogueKey !== lastDialogueKey || time >= nextWordChange)
-          : false;
-        lastDialogueKey = dlg.dialogueKey;
-
-        if (held && !dlgChanged && cachedFrame) {
-          const clone = new VideoFrame(cachedFrame, timing);
-          await encodeFrame(clone, i);
-          continue;
-        }
-
-        const shotSwitched = previous?.shot !== shot || previous?.background !== background;
-        if (shotSwitched) {
-          if (previous?.index !== index) exportLayers.exportReader.prepare(timeline, index);
-          await ensureShotAssets(frame);
-        }
-        const showDialogue = Boolean(dialogueState && dlg.castInfo && (dlg.castInfo.cast.length || dlg.castInfo.primaryLine));
-        if (showDialogue && !captions) captions = await createCaptionPass(gpu, width, height);
-        if (dynamic && !dynamicPass) {
-          dynamicPass = await createCaptionPass(gpu, width, height);
-          dynamicComp = createDynamicCompositor(width, height);
-        }
-
-        let dyn = null;
-        if (dynamic) {
-          profile.mark("render");
-          await syncStageHyperframe(exportLayers, frame, {playing: false, exact: true, settle: false});
-          profile.mark("videoSync");
-          dyn = await dynamicComp.render(exportLayers, shot);
-          profile.mark("composite");
-          if (!dyn.changed && !dyn.hasVideo && !dlgChanged && !shotSwitched && !previous?.fading && cachedFrame
-              && (shot.mode === "motion" || baseStatic)) {
-            previous = frame;
-            const clone = new VideoFrame(cachedFrame, timing);
-            await encodeFrame(clone, i);
-            continue;
-          }
-        }
-
-        cachedFrame?.close();
-        cachedFrame = null;
-        if (dlgChanged) nextWordChange = dlg.nextWordChange;
-        previous = frame;
-
-        let backend;
-        if (!dyn?.video) paintStage(exportLayers, frame, true, value => { backend = value; }, {skipHyperframeSync: true});
-        let surface;
-        if (dyn?.video) {
-          surface = stills.video(dyn.video);
-        } else if (shot.mode === "motion" || backend === null) {
-          surface = stills.draw(shot.mode === "motion" ? {back: null, front: null} : exportLayers, shot.mode === "motion" ? false : fading);
-        } else if (backend === "WebGPU") {
-          surface = document.querySelector(".still-effects-gpu");
-        }
-        if (!surface || surface.width !== width || surface.height !== height) {
-          throw new Error("WebGPU export surface unavailable.");
-        }
-        if (dyn?.canvas) {
-          dynamicPass.composite(surface, dyn.canvas, dyn.changed);
-        }
-        if (showDialogue) {
-          captions.draw(
-            surface,
-            dlgChanged ? (c => dialogueState.drawDialogue(c, time, dlg.castInfo)) : null,
-            dialogueState.drawDialogue.bandFor?.(dlg.castInfo) ?? null,
-          );
-        }
-        const vf = new VideoFrame(surface, timing);
-        const canRetainDynamic = dynamic && !dyn?.hasVideo && !dlg.animated && (shot.mode === "motion" || baseStatic);
-        if (cacheable || canRetainDynamic) cachedFrame = vf.clone();
-        await encodeFrame(vf, i);
+        const vf = await renderer.render(i / fps, {timestamp: micros(i), duration: micros(i + 1) - micros(i)});
+        try { picture.encode(vf, {keyFrame: i % (fps * 2) === 0}); } finally { vf.close(); }
+        profile.mark("render");
+        if (picture.encodeQueueSize >= 8) await waitForCapacity(picture, null, 15000);
+        profile.mark("encoderWait");
+        if (pendingBytes > 4 * 1024 * 1024) await uploadChain;
+        profile.mark("upload");
       }
 
       await picture.flush();
@@ -560,12 +431,7 @@
       if (uploadError) throw uploadError;
       return {supported: true, frames: totalFrames, timings: profile.finish()};
     } finally {
-      cachedFrame?.close();
-      captions?.close();
-      dynamicComp?.close();
-      exportLayers.exportReader.close();
-      dynamicPass?.close();
-      stills?.close();
+      renderer.close();
       if (picture.state !== "closed") picture.close();
     }
   };

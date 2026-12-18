@@ -1,8 +1,32 @@
 export class StaleResponse extends Error {}
 
+async function readProgress(response, onProgress) {
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = "";
+  let result;
+  try {
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      const lines = (pending + value).split("\n");
+      pending = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const event = JSON.parse(line);
+        if (event.error || event.url) result = event;
+        else onProgress(event);
+      }
+    }
+    if (!result) throw new Error("Lost the publishing connection. Check Cloudflare Pages before retrying.");
+    return result;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export function createApi(base, scope) {
   return async function api(path, options = {}) {
-    const {unscoped = false, ...request} = options;
+    const {unscoped = false, onProgress, ...request} = options;
     const before = scope();
     const init = {...request, headers: {"Content-Type": "application/json", ...(request.headers || {})}};
     if (init.body && typeof init.body !== "string") init.body = JSON.stringify(init.body);
@@ -11,7 +35,11 @@ export function createApi(base, scope) {
     }
     const response = await fetch(`${base}${path}`, init);
     let data = {};
-    try { data = await response.json(); } catch { /* Empty or failed response. */ }
+    if (onProgress && response.headers.get("content-type")?.includes("application/x-ndjson")) {
+      data = await readProgress(response, onProgress);
+    } else {
+      try { data = await response.json(); } catch { /* Empty or failed response. */ }
+    }
     if (!unscoped && before !== scope()) throw new StaleResponse("The project changed while the request was running.");
     if (!response.ok || data.error) throw new Error(data.error || data.detail || `Request failed (${response.status}).`);
     return data;

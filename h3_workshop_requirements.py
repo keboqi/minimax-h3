@@ -22,6 +22,7 @@ WORKSHOP_MINIMAL_REQUIREMENTS = (
     f"gradio=={GRADIO_VERSION}",
     HUGGINGFACE_HUB_REQUIREMENT,
     "requests>=2.32",
+    "blake3>=1,<2",
     "socksio>=1.0",
     "json-repair>=0.60",
     "openai>=3.16.2,<4",  # OpenAI-compatible prompt writers and hosted GPT Image / MAI-Image APIs.

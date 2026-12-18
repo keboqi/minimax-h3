@@ -327,6 +327,44 @@ behind it. Open the shot's **Visual effects** to reorder layers, adjust their st
 a region. Manually edited stacks are skipped on later runs unless you include them. A redrawn shot
 uses its planned effects until the new image is enhanced.
 
+### Export a self-hosted website
+
+With a playable stage, choose **Stage → More → Export website (HTML ZIP)**. The archive contains
+the player, mixed soundtrack, timeline, stills, ready video clips, HyperFrame animations, effects
+assets, and any enabled captions and speaking hosts. The browser plays the stage from the audio
+clock. No Soundstage server or build step is needed after export.
+
+Extract the ZIP and publish the contents on Cloudflare Pages or GitHub Pages. Keep `index.html`
+at the publishing root and preserve the folders and `.nojekyll`. Relative paths also work under
+a project URL such as `/my-show/`. To preview locally, run `python -m http.server 8000` in the
+extracted folder and visit `http://localhost:8000/`. Opening the HTML by double-clicking can
+block the player modules.
+
+The player assembles media larger than 24 MiB from smaller files before playback. Allow extra
+startup time for large projects. Check the host's total deployment size limit. Visitors can
+download the packaged media and read the captions and animation code. Publish only material
+you intend to share. Export again to publish edits.
+
+### Publish to Cloudflare
+
+Choose **Stage → More → Publish to Cloudflare** to publish the current player and its media
+immediately. Anyone with the URL can view and download the files. The progress panel shows
+elapsed time, file checks, uploads and deployment. Upload percentages count the media and
+other files Cloudflare has acknowledged by size, excluding cached files. Use **Copy link** in the
+result dialog to share the public `pages.dev` address. If deployment is still pending, check
+the deployment status in Cloudflare Pages before sharing.
+
+The first publish creates a Pages project. Publishing again updates the same address, even
+after renaming the Soundstage project. Clones get separate sites. Deleting a Soundstage
+project leaves the public site online. Remove it in Cloudflare Pages to take it down.
+
+Configure `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` on the server using the local
+`.env` or Modal's `custom-secret`. Grant the token Cloudflare Pages Edit on the target account.
+Restrict access to the editor to people you trust to publish. Restart the local server or
+redeploy the Modal app after setup.
+
+### Save to Media
+
 **Save to Media** renders the stage and the finished soundtrack into a 720p MP4 beside the mix
 (1280x720, or 720x1280 for Portrait 9:16). It includes visual effects when the player's
 **Visual effects** control is checked and burns in subtitles at the chosen size when enabled.

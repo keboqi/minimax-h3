@@ -391,6 +391,113 @@ class SoundstagePageVideoTests(unittest.TestCase):
         self.ok(self.client.post(f"{API}/project/video/draw", params=NAME))
         return self.wait()
 
+    def test_static_site_export_contains_the_playable_mix_without_editor_data(self):
+        from io import BytesIO
+        from zipfile import ZipFile
+
+        url = f"{API}/project/video/site"
+        self.assertEqual(self.client.post(url, params=NAME).status_code, 400)
+        self.draw()
+        response = self.client.post(url, params=NAME)
+        self.assertEqual(response.status_code, 200, response.content[:200])
+        self.assertEqual(response.headers["content-type"], "application/zip")
+        with ZipFile(BytesIO(response.content)) as archive:
+            names = set(archive.namelist())
+            self.assertIn("index.html", names)
+            self.assertIn(".nojekyll", names)
+            self.assertIn("fullscreen.js", names)
+            self.assertIn("stage_interact.js", names)
+            scene = json.loads(archive.read("scene.json"))
+            self.assertEqual(archive.read(scene["audio"]), b"ID3")
+            self.assertEqual(len(scene["shots"]), 2)
+            self.assertGreater(scene["duration"], 0)
+            self.assertTrue(scene["speakers"])
+            for shot in scene["shots"]:
+                self.assertTrue(archive.read(shot["url"]).startswith(b"\xff\xd8"))
+            self.assertEqual(scene["dialogue"]["lines"][0]["text"], "Plums!")
+            self.assertNotIn("take", scene["dialogue"]["lines"][0])
+            self.assertNotIn("/soundstage/api", json.dumps(scene))
+            self.assertNotIn(str(self.root), json.dumps(scene))
+
+    def test_cloudflare_refuses_missing_credentials_and_redacts_provider_errors(self):
+        import os
+
+        endpoint = f"{API}/project/video/publish"
+        with patch.dict(os.environ, CLOUDFLARE_API_TOKEN=""):
+            response = self.client.post(endpoint, params=NAME, json={"public": True})
+            self.assertIn("CLOUDFLARE_API_TOKEN", response.json()["error"])
+        self.draw()
+        denied = SimpleNamespace(status_code=403, text="sensitive")
+        with patch.dict(os.environ, CLOUDFLARE_ACCOUNT_ID="a" * 32, CLOUDFLARE_API_TOKEN="sensitive"), \
+                patch("requests.Session.request", return_value=denied):
+            response = self.client.post(endpoint, params=NAME, json={"public": True})
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("Pages Edit", response.json()["error"])
+            self.assertNotIn("sensitive", response.text)
+
+    def test_cloudflare_publishes_player_and_reuses_site_after_rename(self):
+        import base64
+        import os
+
+        self.draw()
+        endpoint = f"{API}/project/video/publish"
+        self.assertEqual(self.client.post(endpoint, params=NAME).status_code, 400)
+        projects, uploads, manifests = {}, {}, []
+
+        def request(method, url, *, headers, **kwargs):
+            path = url.split("/client/v4/")[1]
+            asset = path.startswith("pages/assets/")
+            self.assertEqual(headers["Authorization"], "Bearer " + ("upload" if asset else "private"))
+            payload = kwargs.get("json")
+            status = 200
+            if path.endswith("/projects"):
+                self.assertNotIn(payload["name"], projects)
+                result = projects[payload["name"]] = dict(payload, subdomain="example.pages.dev")
+            elif path.endswith("/upload-token"):
+                result = {"jwt": "upload"}
+            elif path.endswith("/check-missing"):
+                result = [key for key in payload["hashes"] if key not in uploads]
+            elif path.endswith("/upload"):
+                for item in payload:
+                    self.assertNotIn(item["key"], uploads)
+                    uploads[item["key"]] = base64.b64decode(item["value"])
+                result = None
+            elif path.endswith("/upsert-hashes"):
+                result = None
+            elif path.endswith("/deployments"):
+                manifests.append(json.loads(kwargs["files"]["manifest"][1]))
+                result = {"latest_stage": {"name": "deploy", "status": "success"}}
+            else:
+                result = projects.get(path.split("/")[-1])
+                status = 200 if result else 404
+            return SimpleNamespace(status_code=status, ok=status == 200,
+                                   json=lambda: {"success": True, "result": result})
+
+        with patch.dict(os.environ, CLOUDFLARE_ACCOUNT_ID="a" * 32, CLOUDFLARE_API_TOKEN="private"), \
+                patch("requests.Session.request", side_effect=request):
+            expected = {"url": "https://example.pages.dev", "ready": True}
+            for cached in (False, True):
+                response = self.client.post(endpoint, params=NAME, json={"public": True, "progress": True})
+                events = [json.loads(line) for line in response.iter_lines()]
+                self.assertEqual(events[0]["stage"], "Packaging website")
+                self.assertEqual(events[-1], expected)
+                progress = [event for event in events if event.get("stage") == "Uploading"]
+                self.assertEqual(progress[0]["done"], 0)
+                self.assertEqual(progress[-1]["cached"], len(uploads) if cached else 0)
+                self.assertEqual(progress[-1]["done"], 0 if cached else len(uploads))
+                self.assertEqual(progress[-1]["bytes"], 0 if cached else sum(map(len, uploads.values())))
+                self.assertEqual(progress[-1]["bytes"], progress[-1]["totalBytes"])
+            self.assertEqual(self.client.post(endpoint, params=NAME, json={"public": True}).json(), expected)
+        self.assertEqual(len(projects), 1)
+        self.assertEqual(manifests, [manifests[0]] * 3)
+        self.assertIn("/index.html", manifests[0])
+        scene = json.loads(uploads[manifests[0]["/scene.json"]])
+        self.assertEqual(uploads[manifests[0]["/" + scene["audio"]]], b"ID3")
+        self.store.rename_soundstage_project(NAME["name"], "Renamed")
+        self.assertIn(self.store.soundstage_pages_site("Renamed"), projects)
+        self.store.create_soundstage_project(NAME["name"], {})
+        self.assertNotIn(self.store.soundstage_pages_site(NAME["name"]), projects)
+
     def test_drawing_keeps_stills_that_play_with_the_mix_and_renders_nothing(self):
         refused = self.client.post(f"{API}/project/video/draw", params=NAME)
         self.assertIn("no shot plan", refused.json()["error"])

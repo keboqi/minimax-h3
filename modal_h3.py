@@ -485,6 +485,7 @@ def build(revision: str) -> None:
         "imageio>=2.37.2",
         f"imageio-ffmpeg=={IMAGEIO_FFMPEG_VERSION}",
         "requests>=2.32",
+        "blake3>=1,<2",
         "openai>=3.16.2,<4",
         "json-repair>=0.60",
         "websocket-client>=1.8",

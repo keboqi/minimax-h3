@@ -46,7 +46,7 @@ export function lineTakes(result) {
   return matches;
 }
 
-export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, openShot = () => {}, focusTimelineShot = null, openCastSpeaker = () => {}, openCastSound = () => {}, openCastMusic = () => {}, show = () => {}, previewAudio = null, findScriptLine = () => null, selectMixTab = null, stageInteraction = null}) {
+export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, openShot = () => {}, focusTimelineShot = null, openCastSpeaker = () => {}, openCastSound = () => {}, openCastMusic = () => {}, show = () => {}, previewAudio = null, findScriptLine = () => null, selectMixTab = null, stageInteraction = null}) {
   const box = $("player");
   const RATES = [1, 1.25, 1.5, 0.85];
   const STAGE_LAYOUT_OPTIONS = [
@@ -530,7 +530,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         const interact = stageInteraction();
         const curMode = interact?.getMode?.() || "off";
         const parallaxOn = Boolean(interact?.getParallax?.());
-        const focusOn = interact?.getFocus?.() !== false;
+        const focusOn = Boolean(interact?.getFocus?.());
         return h("div", {class: "seg stage-interact-seg", id: "stage-interact-mode", role: "group", "aria-label": "Interactive stage mode"},
           h("button", {
             type: "button",
@@ -611,6 +611,122 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
   let persistentStills = null;
   let stillsClickHandler = null;
   let download = null;
+  let publishing = false;
+  function publishLabel() {
+    return publishing ? "Publishing…" : "Publish to Cloudflare";
+  }
+  async function publishSite(event) {
+    if (publishing) return;
+    const name = state.project.name;
+    publishing = true;
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.firstElementChild.textContent = publishLabel();
+    button.closest("details")?.removeAttribute("open");
+    const start = performance.now();
+    const elapsed = () => clock(Math.floor((performance.now() - start) / 1000));
+    const timer = h("span", {class: "num muted"}, elapsed());
+    const status = h("div", {role: "status"}, "Saving edits…");
+    const bar = h("progress", {"aria-label": "Cloudflare publishing progress"});
+    const detail = h("div", {class: "small muted num", hidden: true});
+    const panel = h("aside", {class: "publish-progress"},
+      h("div", {class: "publish-heading"}, h("strong", {}, "Cloudflare · " + name), timer),
+      status, bar, detail);
+    document.body.append(panel);
+    const interval = setInterval(() => { timer.textContent = elapsed(); }, 1000);
+    function onProgress({stage, done, total, bytes, totalBytes, cached}) {
+      const fraction = totalBytes ? bytes / totalBytes : total ? done / total : null;
+      if (fraction === null) bar.removeAttribute("value");
+      else bar.value = fraction;
+      status.textContent = total === 0 ? "All files already uploaded"
+        : total ? stage + " · " + Math.floor(fraction * 100) + "%" : stage;
+      const mb = n => (n / 1048576).toFixed(1);
+      const parts = [];
+      if (total) parts.push(done + "/" + total + " files");
+      if (totalBytes) parts.push(mb(bytes) + "/" + mb(totalBytes) + " MiB");
+      if (cached) parts.push(cached + " cached");
+      detail.hidden = !parts.length;
+      detail.textContent = parts.join(" · ");
+    }
+    try {
+      await flushStage();
+      if (state.project?.name !== name) return;
+      const {url, ready} = await api(named("/project/video/publish", name), {
+        method: "POST", body: {public: true, progress: true}, unscoped: true, onProgress,
+      });
+      if (!url) throw new Error("Cloudflare did not return a site URL.");
+      const link = h("a", {href: url, target: "_blank", rel: "noopener noreferrer",
+        style: "overflow-wrap:anywhere;color:inherit"}, url);
+      const dialog = h("dialog", {class: "dialog", "aria-label": "Cloudflare Pages", onclose: () => dialog.remove()},
+        h("form", {method: "dialog"},
+          h("strong", {}, ready ? "Published to Cloudflare" : "Cloudflare is still deploying"),
+          h("div", {}, name + " · Public website · " + elapsed()), link,
+          h("div", {class: "dialog-buttons"},
+            h("button", {class: "btn", type: "submit"}, "Close"),
+            h("button", {class: "btn btn-primary", type: "button", onclick: async (e) => {
+              const copy = e.currentTarget;
+              try {
+                await navigator.clipboard.writeText(url);
+                copy.textContent = "Copied";
+              } catch {
+                window.prompt("Copy the public URL", url);
+              }
+            }}, "Copy link"))));
+      document.body.append(dialog);
+      dialog.showModal();
+    } catch (error) {
+      toast("Publishing failed. " + error.message);
+    } finally {
+      clearInterval(interval);
+      panel.remove();
+      publishing = false;
+      const control = $("publish-site");
+      if (control) {
+        control.disabled = false;
+        control.firstElementChild.textContent = publishLabel();
+      }
+    }
+  }
+  let exportingSite = false;
+  async function exportSite(event) {
+    if (exportingSite) return;
+    const button = event.currentTarget;
+    const name = state.project.name;
+    const filename = name + "-site.zip";
+    const url = API + named("/project/video/site", name);
+    exportingSite = true;
+    button.disabled = true;
+    button.textContent = "Packaging website…";
+    try {
+      const file = window.showSaveFilePicker && await window.showSaveFilePicker({
+        suggestedName: filename, types: [{description: "Static website", accept: {"application/zip": [".zip"]}}],
+      });
+      if (state.project?.name !== name) return;
+      await flushStage();
+      const response = await fetch(url, {method: "POST"});
+      if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        throw new Error(detail.error || detail.detail || "Could not create the website ZIP.");
+      }
+      if (file) {
+        await response.body.pipeTo(await file.createWritable());
+      } else {
+        const href = URL.createObjectURL(await response.blob());
+        h("a", {href, download: filename}).click();
+        setTimeout(() => URL.revokeObjectURL(href), 60000);
+      }
+      toast("Website ZIP ready. Publish the extracted folder with index.html at its root.");
+    } catch (error) {
+      if (error.name !== "AbortError") toast("Website export failed. " + error.message);
+    } finally {
+      exportingSite = false;
+      const control = $("export-site");
+      if (control) {
+        control.disabled = false;
+        control.textContent = "Export website (HTML ZIP)";
+      }
+    }
+  }
   function downloadStats() {
     return exportStats(clock, (performance.now() - download.started) / 1000, download.rendered);
   }
@@ -740,8 +856,16 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         state.screen === "timeline" && showingVideo && source === "stills" ? exportButton() : null,
         state.screen === "timeline" && showingVideo ? videoFileButton() : null,
         state.screen === "timeline" ? h("details", {class: "menu stage-more-menu"},
-          h("summary", {class: "btn btn-small", title: "Download audio, SRT subtitles, or clean unused takes"}, "More ▾"),
+          h("summary", {class: "btn btn-small", title: "Export website, download audio or SRT, or clean unused takes"}, "More ▾"),
           h("div", {class: "menu-items"},
+            source === "stills" ? h("button", {
+              type: "button", id: "export-site", disabled: exportingSite, onclick: exportSite,
+              title: "Bundle the player, mix, clips, images and animation for static hosting",
+            }, exportingSite ? "Packaging website…" : "Export website (HTML ZIP)") : null,
+            source === "stills" ? h("button", {
+              type: "button", id: "publish-site", disabled: publishing, onclick: publishSite,
+              title: "Publish the mix, images, video and animation publicly. Publishing again updates the same URL.",
+            }, h("span", {}, publishLabel()), h("small", {class: "muted", style: "display:block"}, "Public website")) : null,
             h("a", {class: "menu-link-item", href: mixAudioUrl(API, state.project.name, result.version), download: result.file,
               title: "Download mix audio"}, showingVideo ? "Download audio" : "Download"),
             result.lines?.length

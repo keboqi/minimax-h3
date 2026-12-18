@@ -1,4 +1,4 @@
-import {effectsEnabled, effectTrack, lastAtOrBefore, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks, prepareStageEffects, warmUpcomingShot} from "./effects.js";
+import {effectsEnabled, effectTrack, lastAtOrBefore, preloadShotAssets, prepareStageEffects, warmUpcomingShot} from "./effects.js";
 import {openEffectsPicker} from "./effects_picker.js";
 import {exportStats} from "./export_settings.js";
 import {createEffectsPass, layerRegionIds, maskCssUrl} from "./effects_pass.js";
@@ -259,7 +259,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     onHoverRegion: (region, info) => updateStageInteractUi(region, info),
     initialMode: "off",
     initialParallax: readPref("3d-look", "true") !== "false",
-    initialFocus: readPref("depth-focus", "true") !== "false",
+    initialFocus: readPref("depth-focus", "false") === "true",
     initialLightType: readPref("3d-light-type", DEFAULT_CURSOR_LIGHT_TYPE),
     initialLightStrength: readPref("3d-light-strength", DEFAULT_CURSOR_LIGHT_STRENGTH),
   });
@@ -429,22 +429,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
       lastMaskBackground = frame.background;
       const lookahead = playing || frame.shot?.mode === "motion" ? 2 : 1;
       const relevant = [frame.background, ...shots.slice(frame.index, frame.index + lookahead)];
-      const assetLoads = [];
-      if (relevant.some((shot) => shot.effect_layers?.some((layer) => layer.mask_url || layer.mask_urls?.length))) {
-        assetLoads.push(preloadEffectMasks(relevant));
-      }
-      if (relevant.some((shot) => shot.regions?.length)) {
-        assetLoads.push(preloadRegionMasks(relevant.flatMap((shot) => shot.regions || [])));
-      }
-      if (relevant.some((shot) => shot.depth_url)) {
-        assetLoads.push(preloadEffectDepths(relevant));
-      }
-      if (relevant.some((shot) => shot.normal_url)) {
-        assetLoads.push(preloadEffectNormals(relevant));
-      }
-      if (assetLoads.length) {
-        Promise.all(assetLoads).then(sync, sync);
-      }
+      preloadShotAssets(relevant).then(sync, sync);
       updateStageInteractUi();
     }
     const interactArg = enabled ? {...(stageInteractor.getState(frame.shot) || {}), playing} : {playing};

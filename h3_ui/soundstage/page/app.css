@@ -620,6 +620,15 @@ button.step:hover { background: var(--surface); }
 .dialog::backdrop { background: rgba(0, 0, 0, .35); }
 .dialog form { display: flex; flex-direction: column; gap: 16px; }
 .dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; }
+.publish-progress {
+  position: fixed; bottom: 16px; right: 16px; z-index: 120; pointer-events: none;
+  display: grid; gap: 8px; width: min(360px, calc(100vw - 32px)); padding: 16px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--line);
+  border-radius: 12px; box-shadow: 0 6px 24px #0003;
+}
+.publish-heading { display: flex; justify-content: space-between; gap: 12px; }
+.publish-heading strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.publish-progress progress { width: 100%; height: 8px; accent-color: var(--accent); }
 
 /* Cast & sounds */
 .cast-overview { flex: none; padding: 8px 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }

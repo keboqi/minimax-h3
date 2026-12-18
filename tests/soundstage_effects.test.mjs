@@ -815,7 +815,10 @@ test("stage_interact maps letterboxed coordinates, hit-tests SAM regions, and dr
   assert.equal(interactor.getParallax(), false);
   interactor.setMode("light");
   assert.equal(interactor.getMode(), "light");
-  // Focus is an on/off toggle for depth/focus effects (default on); there is no click-to-focus on an item.
+  // Focus is an on/off toggle for depth/focus effects (default off); there is no click-to-focus on an item.
+  assert.equal(interactor.getFocus(), false);
+  assert.equal(interactor.getState(shot).focus, false);
+  interactor.setFocus(true);
   assert.equal(interactor.getFocus(), true);
   assert.equal(interactor.getState(shot).focus, true);
   interactor.setFocus(false);

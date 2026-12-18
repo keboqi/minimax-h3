@@ -432,6 +432,33 @@ class HyperframeRouteTests(unittest.TestCase):
         self.assertEqual(row1["video"]["origin"], "project")
         self.assertTrue(row1["video_url"])
 
+    def test_export_website_keeps_custom_motion_html_and_embedded_video(self):
+        from io import BytesIO
+        from zipfile import ZipFile
+
+        clip = self.output_dir / "harbor.mp4"
+        clip.write_bytes(b"local video")
+        edit = self.client.patch(f"{API}/project/video/shot", params=NAME, json={
+            "index": 0, "mode": "motion", "hyperframe": {"template_id": "split_chart_video"},
+            "video": {"enabled": True, "state": "ready", "media_file": clip.name, "origin": "media"},
+        })
+        self.assertEqual(edit.status_code, 200, edit.text)
+        row = edit.json()["video"]["plan"]["rows"][0]
+        html = self.client.get(row["hyperframe_url"]).text.replace("</body>", "<!-- my animation --></body>")
+        saved = self.client.post(f"{API}/project/video/hyperframe/save", params=NAME, json={
+            "index": 0, "shot_id": row["shot_id"], "html": html,
+        })
+        self.assertEqual(saved.status_code, 200, saved.text)
+        response = self.client.post(f"{API}/project/video/site", params=NAME)
+        self.assertEqual(response.status_code, 200, response.content[:200])
+        with ZipFile(BytesIO(response.content)) as archive:
+            shot = json.loads(archive.read("scene.json"))["shots"][0]
+            animation = archive.read(shot["hyperframe_url"]).decode()
+            self.assertIn("my animation", animation)
+            self.assertIn(f'src="{shot["video_url"]}"', animation)
+            self.assertNotIn("/soundstage/api", animation)
+            self.assertEqual(archive.read(shot["video_url"]), clip.read_bytes())
+
     def test_slot_video_generation_uses_minimax_h3_current_settings_and_target_resolution(self):
         from unittest.mock import patch
         import time

@@ -17,12 +17,15 @@ import logging
 from functools import partial
 import os
 from pathlib import Path
+from tempfile import TemporaryFile
 import time
 from typing import Callable
 from urllib.parse import quote
 import uuid
 
 from fastapi import Body, FastAPI, Request
+from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 
 from h3_app.soundstage import effect_enhancement, voice_looks
 from h3_app.soundstage.geometry import background
@@ -505,12 +508,14 @@ def dialogue_export_config(
     include_tracks: bool = False,
     result: str | Path | None = None,
     takes_dir: Path | None = None,
+    always_include: bool = False,
 ) -> dict | None:
     """Build the Virtual Host & styled game-dialogue export config for server-side stage parity."""
-    if not settings.get("subtitles"):
+    subtitles_on = bool(settings.get("subtitles"))
+    if not subtitles_on and not always_include:
         return None
     style = str(settings.get("subtitle_style") or DEFAULT_SUBTITLE_STYLE).strip().lower()
-    if style == "classic":
+    if style == "classic" and not always_include:
         return None
     speakers: list[dict] = []
     shown = min(int(data.get("shown_slots") or 1), 16)
@@ -536,7 +541,7 @@ def dialogue_export_config(
     avatar_size = settings.get("avatar_size")
     dialogue_opacity = settings.get("dialogue_opacity")
     config: dict = {
-        "subtitles": True,
+        "subtitles": subtitles_on,
         "subtitle_style": style,
         "subtitle_size": int(settings.get("subtitle_size") or 100),
         "avatar_size": int(DEFAULT_AVATAR_SIZE if avatar_size is None else avatar_size),
@@ -931,7 +936,7 @@ def boot_payload(engines: list) -> dict:
 
 def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, session_of, payload,
                          project: Callable[[str], tuple[dict, str | None]], gpu: bool, interrupt,
-                         music_clips: Path, blocked=None, admission_lock=None) -> Runs:
+                         music_clips: Path, takes_dir: Callable[[], Path], blocked=None, admission_lock=None) -> Runs:
     """The video routes; ``export`` is the tab's :class:`visuals.VideoExport`. Returns the video runs."""
     busy = "This mix is already being planned, drawn or saved."
     # One run per mix, of any kind: drawing uses the plan and saving uses the stills.
@@ -1444,6 +1449,89 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
             raise not_found()
         # Each preview gets a new name when drawn again, so a file never changes under its name.
         return file_response(path, request=request, media_type="image/jpeg", immutable=True)
+
+    def website(name: str, request: Request, *, publishing=False):
+        from .static_site import build_site
+
+        owner = owner_of(request)
+        check_available(owner, name)
+        runtime = export.deps.runtime_config()
+        with project_lock(name):
+            data, result = project(name)
+            if not result:
+                raise H3Error("Speak the project before exporting a website.")
+            site = store.soundstage_pages_site(name) if publishing else None
+            settings = result_settings(result)
+            timeline = timeline_payload(settings)
+            soundtrack = applied_music(data)
+            if music_mix_id(soundtrack) and timeline.get("duration"):
+                timeline["music"] = {"start": 0, "end": timeline["duration"]}
+            video = video_payload(name, data, result, export, store=store, result_snapshot=settings,
+                                  timeline=timeline, view="playback")
+            audio = mixed_audio(result, soundtrack, music_clips)
+        dialogue = dialogue_export_config(
+            data, video, settings, timeline=timeline, include_tracks=True, result=result,
+            takes_dir=takes_dir(), always_include=True,
+        ) or {"subtitles": bool(video["subtitles"]), "subtitle_style": str(video.get("subtitle_style") or "classic"),
+              "subtitle_size": int(video["subtitle_size"]),
+              "avatar_size": int(video.get("avatar_size") or DEFAULT_AVATAR_SIZE),
+              "dialogue_opacity": int(video["dialogue_opacity"]),
+              "lines": list(timeline["lines"])}
+        stream = TemporaryFile()
+        try:
+            build_site(stream, title=name, audio=audio, video=video, timeline=timeline, dialogue=dialogue,
+                       folder=visuals.stills_dir(result, runtime.output_dir), runtime=runtime)
+            size = stream.tell()
+            stream.seek(0)
+        except BaseException:
+            stream.close()
+            raise
+        return stream, size, site
+
+    @app.post(f"{api}/project/video/publish", include_in_schema=False)
+    @guarded
+    def publish_site(name: str, request: Request, body: dict = Body(default={})):
+        from .cloudflare import credentials, publish_events
+
+        if body.get("public") is not True or request.headers.get("content-type", "").split(";")[0] != "application/json":
+            raise H3Error("Confirm that you want to publish this project publicly.")
+        account, token = credentials()
+
+        def events():
+            yield {"stage": "Packaging website"}
+            stream, _, site = website(name, request, publishing=True)
+            with stream:
+                yield from publish_events(stream, site, account, token)
+
+        if body.get("progress") is not True:
+            for event in events():
+                if "url" in event:
+                    return event
+            raise H3Error("Cloudflare did not return a site URL.")
+
+        def lines():
+            try:
+                for event in events():
+                    yield json.dumps(event) + "\n"
+            except H3Error as exc:
+                yield json.dumps({"error": str(exc)}) + "\n"
+            except Exception as exc:
+                logging.getLogger(__name__).error("Cloudflare publishing failed (%s)", type(exc).__name__)
+                yield json.dumps({"error": "Website publishing failed. Check the server logs."}) + "\n"
+
+        return StreamingResponse(lines(), media_type="application/x-ndjson",
+                                 headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"})
+
+    @app.post(f"{api}/project/video/site", include_in_schema=False)
+    @guarded
+    def export_site(name: str, request: Request):
+        """Download a standalone player without starting a video render."""
+        stream, size, _ = website(name, request)
+        return StreamingResponse(iter(lambda: stream.read(1024 * 1024), b""), media_type="application/zip",
+                                 background=BackgroundTask(stream.close), headers={
+                                     "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='')}-site.zip",
+                                     "Content-Length": str(size), "Cache-Control": "private, no-store",
+                                 })
 
     @app.post(f"{api}/project/video/save", include_in_schema=False)
     @guarded

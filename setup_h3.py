@@ -824,6 +824,7 @@ def install_environment(comfy: Path) -> None:
             app_constraint_path = Path(handle.name)
         uv_pip(
             f"gradio=={GRADIO_VERSION}",
+            "blake3>=1,<2",
             HUGGINGFACE_HUB_REQUIREMENT,
             TRANSFORMERS_REQUIREMENT,
             DIFFUSERS_REQUIREMENT,

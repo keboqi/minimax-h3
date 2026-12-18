@@ -2,18 +2,18 @@ import {createExportVideoReader, createExportProfile} from "./export_video.js";
 import {exportConfig} from "./export_settings.js";
 import {fetchMix} from "./mix_audio.js";
 import {Muxer, StreamTarget, FileSystemWritableFileStreamTarget} from "./mp4-muxer.js";
-import {activeSpeech, stageLayers, stageTimeline, stageFrame, showStageStills, paintStage} from "./stage.js";
+import {stageLayers, stageTimeline, stageFrame, showStageStills, paintStage} from "./stage.js";
 import {shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
 import {
   dialogueRoster,
-  computeStageCast,
   normalizeDialogueStyle,
+  resolveDialogueFrame,
   styleUsesAvatars,
 } from "./dialogue_stage.js";
 import {createDialogueExportRenderer, nextSubtitleWordChange} from "./dialogue_export.js";
 import {createCaptionPass, createStillPass} from "./export_gpu.js";
 import {requireExportGPU} from "./effects_webgpu.js";
-import {needsStageEffects, clearEffectPreview, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
+import {needsStageEffects, clearEffectPreview, preloadShotAssets} from "./effects.js";
 
 const SAMPLE_RATE = 48000;
 
@@ -24,6 +24,7 @@ export function frameSize(video) {
 
 // Image decoding and GPU pipeline compilation may outlive a cancelled job.
 async function abortable(promise, signal) {
+  if (!signal) return promise;
   signal.throwIfAborted();
   let cancel;
   const aborted = new Promise((_, reject) => {
@@ -34,22 +35,22 @@ async function abortable(promise, signal) {
   finally { signal.removeEventListener("abort", cancel); }
 }
 
-function waitForCapacity(encoder, signal) {
-  signal.throwIfAborted();
+export function waitForCapacity(encoder, signal = null, timeoutMs = 10000) {
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const done = () => {
       clearTimeout(timer);
       encoder.removeEventListener("dequeue", done);
-      signal.removeEventListener("abort", done);
-      if (signal.aborted) reject(signal.reason);
+      signal?.removeEventListener("abort", done);
+      if (signal?.aborted) reject(signal.reason);
       else resolve();
     };
     const timer = setTimeout(() => {
       reject(new Error("Encoder stalled: " + encoder.constructor.name));
       done();
-    }, 10000);
+    }, timeoutMs);
     encoder.addEventListener("dequeue", done, {once: true});
-    signal.addEventListener("abort", done, {once: true});
+    signal?.addEventListener("abort", done, {once: true});
   });
 }
 
@@ -323,14 +324,14 @@ export function createDynamicCompositor(width, height) {
   };
 }
 
-function shotIsStatic(shot, enabled, focusOn) {
+export function shotIsStatic(shot, enabled = true, focusOn = true) {
   if (!shot) return false;
   if (enabled && (shot.effects?.length || shot.effect_layers?.length)) return false;
   if (shot.depth_url && focusOn && (shot.depth_meta?.focus_z || (shot.focus_cues?.length ?? 0) > 1)) return false;
   return true;
 }
 
-function createLookaheadPrefetcher(timeline, enabled) {
+export function createLookaheadPrefetcher(timeline, enabled = true) {
   const inflight = new Map();
   const MAX_PREFETCH = 4;
   return function prefetchFrom(index) {
@@ -346,10 +347,7 @@ function createLookaheadPrefetcher(timeline, enabled) {
         img.decode().catch(() => {});
       }
       if (enabled || next.depth_url) {
-        preloadEffectMasks([next]).catch(() => {});
-        if (next.regions?.length) preloadRegionMasks(next.regions).catch(() => {});
-        if (next.depth_url) preloadEffectDepths([next]).catch(() => {});
-        if (next.normal_url) preloadEffectNormals([next]).catch(() => {});
+        preloadShotAssets([next]).catch(() => {});
       }
       inflight.set(key, img);
       while (inflight.size > MAX_PREFETCH) {
@@ -359,52 +357,58 @@ function createLookaheadPrefetcher(timeline, enabled) {
   };
 }
 
-function createRenderer({video, result, avatarMap, tracks, puppets, enabled, interaction, signal, fps, profile}, width, height, gpu) {
-  const timeline = stageTimeline(video.stills.shots, result.sounds);
+export function createStageExportRenderer({
+  shots,
+  sounds = [],
+  lines = [],
+  dialogue = null,
+  avatarMap = null,
+  tracks = null,
+  puppets = null,
+  drawSubtitles: externalDrawSubtitles = null,
+  enabled = true,
+  interaction = null,
+  signal = null,
+  fps = 30,
+  profile = null,
+  layers: providedLayers = null,
+  host: providedHost = null,
+}, width, height, gpu) {
+  const timeline = stageTimeline(shots, sounds);
   const prefetch = createLookaheadPrefetcher(timeline, enabled);
   const focusOn = interaction?.focus !== false;
-  const layers = {...stageLayers(), exportSize: {width, height}};
-  const host = document.createElement("div");
-  host.className = "video-stage";
-  host.setAttribute("aria-hidden", "true");
-  host.style.cssText = `position:fixed;left:-10000px;top:0;width:${width}px;height:${height}px;max-height:none;contain:strict`;
-  host.append(...Object.values(layers));
+  const ownsHost = !providedHost;
+  const layers = providedLayers
+    ? {...providedLayers, exportSize: {width, height}}
+    : {...stageLayers(), exportSize: {width, height}};
+  let host = providedHost;
+  if (!host) {
+    host = document.createElement("div");
+    host.className = "video-stage";
+    host.setAttribute("aria-hidden", "true");
+    host.style.cssText = `position:fixed;left:-10000px;top:0;width:${width}px;height:${height}px;max-height:none;contain:strict`;
+    host.append(...Object.values(layers));
+    document.body.append(host);
+  }
   layers.exportReader = createExportVideoReader();
   let captions, dynamicPass, dynamicComp, stills, cachedFrame;
-  document.body.append(host);
   // Kick off prefetch for the opening shots immediately while GPU/encoders configure.
   prefetch(-1);
-  const dialogueStyle = normalizeDialogueStyle(video.subtitle_style);
-  const useUnifiedSubtitles = Boolean(video.subtitles);
-  const drawSubtitles = useUnifiedSubtitles
-    ? createDialogueExportRenderer({video, tracks, puppets, width, height, fps})
-    : null;
-  let previous, lastScene, nextWordChange = Infinity;
+  const dialogueStyle = normalizeDialogueStyle(dialogue?.subtitle_style);
+  const useUnifiedSubtitles = Boolean(externalDrawSubtitles || dialogue?.subtitles);
+  const drawSubtitles = externalDrawSubtitles || (useUnifiedSubtitles
+    ? createDialogueExportRenderer({video: dialogue, tracks, puppets, width, height, fps})
+    : null);
+  let previous, lastScene = Symbol("init"), nextWordChange = Infinity;
   async function render(time, timing) {
     gpu.check();
     const frame = stageFrame(timeline, time);
     const {shot, background, fading, index} = frame;
     const dynamic = shotNeedsDynamicCompositor(shot);
-    let scene = null;
-    if (useUnifiedSubtitles) {
-      if (!styleUsesAvatars(dialogueStyle)) {
-        const selection = activeSpeech(result.lines, time);
-        const activeLines = [];
-        for (const idx of selection.lit) {
-          if (result.lines[idx].end > time) activeLines.push({index: idx, line: result.lines[idx]});
-        }
-        const activeIdx = selection.active;
-        const held = !activeLines.length && activeIdx >= 0 && result.lines[activeIdx].end + 0.6 > time;
-        const primaryLine = activeLines.at(-1) ?? (held ? {index: activeIdx, line: result.lines[activeIdx]} : null);
-        scene = {cast: [], activeLines, primaryLine, sounds: result.sounds || []};
-      } else {
-        scene = {
-          ...computeStageCast(result.lines, avatarMap, time, dialogueStyle, {portrait: height > width}),
-          sounds: result.sounds || [],
-        };
-      }
-    }
-    const animated = Boolean(scene?.cast.some(entry => puppets.has(entry.avatarId)));
+    const scene = useUnifiedSubtitles
+      ? resolveDialogueFrame(lines, avatarMap, time, dialogueStyle, {portrait: height > width, sounds})
+      : null;
+    const animated = Boolean(puppets && scene?.cast.some(entry => puppets.has(entry.avatarId)));
     const baseStatic = !animated && !fading && shotIsStatic(shot, enabled, focusOn);
     const cacheable = !dynamic && baseStatic;
     const held = cacheable && previous?.shot === shot && !previous.fading;
@@ -424,9 +428,8 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     if (shotSwitched) {
       if (previous?.index !== index) layers.exportReader.prepare(timeline, index);
       const assets = showStageStills(layers, frame).map(image => image.decode().catch(() => {}));
-      const shots = fading ? [background, shot] : [shot];
-      if (enabled || shot.depth_url || background.depth_url) assets.push(preloadEffectMasks(shots), preloadRegionMasks(shots.flatMap(s => s.regions || [])),
-        preloadEffectDepths(shots), preloadEffectNormals(shots));
+      const activeShots = fading ? [background, shot] : [shot];
+      if (enabled || shot.depth_url || background?.depth_url) assets.push(preloadShotAssets(activeShots));
       if (previous?.index !== index) prefetch(index);
       await abortable(Promise.all(assets), signal);
     }
@@ -441,11 +444,11 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     // occurs between paintStage() and VideoFrame creation (swap-chain textures expire on yield!).
     let dyn = null;
     if (dynamic) {
-      profile.mark("render");
+      profile?.mark("render");
       await abortable(syncStageHyperframe(layers, frame, {playing: false, exact: true, settle: false}), signal);
-      profile.mark("videoSync");
+      profile?.mark("videoSync");
       dyn = await abortable(dynamicComp.render(layers, shot), signal);
-      profile.mark("composite");
+      profile?.mark("composite");
       // Reuse settled HyperFrame video frames without re-compositing or re-uploading GPU textures.
       if (!dyn.changed && !dyn.hasVideo && !changed && !shotSwitched && !previous?.fading && cachedFrame
           && (shot.mode === "motion" || baseStatic)) {
@@ -462,7 +465,7 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
       nextWordChange = nextSubtitleWordChange(wordLines, time);
     }
     previous = frame;
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     let backend;
     const stageInter = enabled ? {...(interaction || {}), skipHyperframeSync: true} : {skipHyperframeSync: true};
     if (!dyn?.video) paintStage(layers, frame, enabled, value => { backend = value; }, stageInter);
@@ -496,7 +499,7 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     dynamicPass?.close();
     stills?.close();
     clearEffectPreview(layers.overlay);
-    host.remove();
+    if (ownsHost) host.remove();
   }};
 }
 
@@ -1067,7 +1070,20 @@ export async function renderMP4(options) {
 
     picture.configure(config);
     sound.configure(aac);
-    renderer = createRenderer({...options, avatarMap, tracks, puppets, fps, profile}, width, height, gpu);
+    renderer = createStageExportRenderer({
+      shots: video.stills.shots,
+      sounds: options.result.sounds || [],
+      lines: options.result.lines || [],
+      dialogue: video,
+      avatarMap,
+      tracks,
+      puppets,
+      enabled: options.enabled,
+      interaction: options.interaction,
+      signal,
+      fps,
+      profile,
+    }, width, height, gpu);
     profile.mark("setup");
     const count = Math.ceil(audio.length * fps / SAMPLE_RATE);
     let lastProgress = -1, lastReport = 0, offset = 0, audioEof = false, lastYield = performance.now();

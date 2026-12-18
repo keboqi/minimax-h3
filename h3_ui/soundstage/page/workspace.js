@@ -2288,6 +2288,7 @@ export function startWorkspace() {
   }
 
   const {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, resetStageViews, focusTimelineClip, highlightTimeline, setTimelineSelection, renderTimelineSelectionBar, wordNodes, renderFilters, renderLines, renderInspector, renderSettings} = createMix({
+    api,
     retryHost: dialogueStage.retry,
     state,
     $: (...args) => $(...args),

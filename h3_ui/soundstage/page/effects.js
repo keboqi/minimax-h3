@@ -1075,3 +1075,16 @@ export function needsStageEffects(shots, enabled = true) {
 export function prepareStageEffects(shots, enabled = true, onReady = undefined) {
   return needsStageEffects(shots, enabled) && probeWebGPU(onReady, {layers: true});
 }
+
+/** Preload all effect masks, SAM region masks, depth maps, and normal maps for a list of shots in parallel. */
+export function preloadShotAssets(shots) {
+  const list = (shots || []).filter(Boolean);
+  if (!list.length) return Promise.resolve();
+  const tasks = [];
+  if (list.some(s => s.effect_layers?.some(l => l.mask_url || l.mask_urls?.length))) tasks.push(preloadEffectMasks(list));
+  const regions = list.flatMap(s => s.regions || []);
+  if (regions.length) tasks.push(preloadRegionMasks(regions));
+  if (list.some(s => s.depth_url)) tasks.push(preloadEffectDepths(list));
+  if (list.some(s => s.normal_url)) tasks.push(preloadEffectNormals(list));
+  return tasks.length ? Promise.all(tasks) : Promise.resolve();
+}
