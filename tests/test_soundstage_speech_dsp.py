@@ -43,6 +43,42 @@ def rms(x: np.ndarray) -> float:
 
 
 class SpeakerEffectsDSPTests(unittest.TestCase):
+    def test_windows_cpu_workshop_bypasses_native_effects(self):
+        dry = harmonic_speech(0.6)
+        with patch.object(speaker_effects.sys, "platform", "win32"), \
+                patch.object(speaker_effects, "is_cpu_only", return_value=True), \
+                patch.object(speaker_effects, "_try_apply_pedalboard", return_value=None) as native:
+            for name in ("radio_broadcast", "fairy_tiny", "giant_titan", "phone_call", "underwater"):
+                with self.subTest(effect=name):
+                    result = speaker_effects.render_speaker_effects(dry, RATE, (name,))
+                    self.assertEqual(result.advance, len(dry))
+                    self.assertTrue(np.isfinite(result.audio).all())
+                    core = result.audio[:len(dry)]
+                    self.assertGreater(rms(core), 0.001)
+                    self.assertFalse(np.allclose(core.mean(axis=1) if core.ndim == 2 else core, dry))
+            native.assert_not_called()
+
+    def test_underwater_keeps_speech_presence_but_submerges_environment(self):
+        dry = harmonic_speech(0.8)
+        band = signal.butter(4, [2000, 6000], btype="bandpass", fs=RATE, output="sos")
+
+        def presence(samples):
+            return rms(signal.sosfilt(band, samples, axis=0))
+
+        for backend in ("auto", "scipy"):
+            with self.subTest(backend=backend), patch.object(
+                speaker_effects, "_try_apply_pedalboard",
+                wraps=speaker_effects._try_apply_pedalboard if backend == "auto" else lambda *args: None,
+            ):
+                voice = speaker_effects.render_speaker_effects(dry, RATE, ("underwater",))
+                water = speaker_effects.render_speaker_effects(dry, RATE, ("underwater",), speech=False)
+                core = voice.audio[:len(dry)].mean(axis=1)
+                self.assertEqual(voice.advance, len(dry))
+                self.assertGreater(presence(core), presence(dry) * 0.35)
+                self.assertGreater(presence(core), presence(water.audio) * 3)
+                self.assertGreater(rms(core - dry), rms(dry) * 0.15)
+                self.assertGreater(rms(voice.audio[len(dry):]), 1e-5)
+
     def test_halo_is_causal_and_mono_compatible(self):
         dry = np.zeros(1000, dtype=np.float32)
         dry[400] = 0.5

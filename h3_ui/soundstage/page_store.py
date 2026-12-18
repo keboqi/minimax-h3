@@ -14,9 +14,10 @@ from threading import Lock, RLock
 from typing import Any, Callable, Iterator
 from weakref import WeakValueDictionary
 
+from h3_app.soundstage.slots import sound_slot_count
 from h3_app.soundstage.projects import bump_revision
 
-from .controls import SOUNDSTAGE_VOICE_SLOTS, SOUNDSTAGE_SOUND_SLOTS
+from .controls import SOUNDSTAGE_VOICE_SLOTS
 
 _INTERNAL_NON_DRAFT_KEYS = frozenset({
     "draft_rev",
@@ -44,7 +45,7 @@ def slot_contents(data: dict) -> dict:
     """Index fields and visibility by slot, including empty slots and older project fields."""
     slots = {}
     for kind, count, shown_key in (("voice", SOUNDSTAGE_VOICE_SLOTS, "shown_slots"),
-                                    ("sound", SOUNDSTAGE_SOUND_SLOTS, "shown_sound_slots")):
+                                    ("sound", sound_slot_count(data), "shown_sound_slots")):
         shown = int(data.get(shown_key) or 1)
         for index in range(count):
             slots[f"{kind}:{index}"] = (index < shown, {})
@@ -69,8 +70,9 @@ def editing(store, name: str, *, reset_result=False, bump: str | None = "draft")
             before_slots = deepcopy(slot_contents(data))
             before_draft = {k: deepcopy(v) for k, v in data.items() if k not in _INTERNAL_NON_DRAFT_KEYS}
             yield data
-            for key, current in slot_contents(data).items():
-                if before_slots[key] != current:
+            after_slots = slot_contents(data)
+            for key in before_slots.keys() | after_slots.keys():
+                if before_slots.get(key) != after_slots.get(key):
                     versions = data.setdefault("_slot_versions", {})
                     versions[key] = versions.get(key, 0) + 1
             if bump == "draft":

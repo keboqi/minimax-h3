@@ -352,7 +352,8 @@ class WorkspaceStore:
             row = db.execute("SELECT payload, result FROM soundstage_projects WHERE name=?", (name,)).fetchone()
         if row is None:
             raise ValueError("Select a saved Sound Stage project.")
-        return json.loads(row["payload"]), row["result"]
+        from h3_app.soundstage.slots import upgrade_sound_slots
+        return upgrade_sound_slots(json.loads(row["payload"])), row["result"]
 
     @contextmanager
     def edit_soundstage_project(self, name, *, reset_result=False, result=None):
@@ -367,7 +368,8 @@ class WorkspaceStore:
             row = db.execute("SELECT payload FROM soundstage_projects WHERE name=?", (name,)).fetchone()
             if row is None:
                 raise ValueError("Select a saved Sound Stage project.")
-            data = json.loads(row["payload"])
+            from h3_app.soundstage.slots import upgrade_sound_slots
+            data = upgrade_sound_slots(json.loads(row["payload"]))
             yield data
             db.execute("UPDATE soundstage_projects SET payload=?, updated=?, "
                        "result=CASE WHEN ? THEN NULL ELSE COALESCE(?, result) END WHERE name=?",

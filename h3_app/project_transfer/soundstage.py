@@ -292,7 +292,7 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
     from h3_app.soundstage import visuals
     from h3_app.soundstage.results import result_settings, take_keys
     from h3_app.drama3.serving.takes import takes_root
-    from h3_app.soundstage.slots import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS, UPLOAD_SOUND, UPLOAD_VOICE
+    from h3_app.soundstage.slots import sound_slot_count, SOUNDSTAGE_VOICE_SLOTS, UPLOAD_SOUND, UPLOAD_VOICE
 
     try:
         raw_payload, result = store.soundstage_project(project_id)
@@ -342,7 +342,7 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
 
     referenced_sounds: list[dict[str, Any]] = []
     seen_sounds: set[str] = set()
-    for slot in range(SOUNDSTAGE_SOUND_SLOTS):
+    for slot in range(sound_slot_count(payload)):
         field_name = f"sound_{slot}_audio"
         if payload.get(field_name):
             payload[field_name] = archive_clip(payload[field_name])
@@ -445,7 +445,7 @@ def _stage_soundstage_clips(
     conflict: str,
 ) -> None:
     """Stage clips for the shared Soundstage folder without clobbering unrelated projects."""
-    from h3_app.soundstage.slots import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS
+    from h3_app.soundstage.slots import sound_slot_count, SOUNDSTAGE_VOICE_SLOTS
 
     clips_root = clips_dir.resolve()
     clip_renames: dict[str, str] = {}
@@ -489,7 +489,7 @@ def _stage_soundstage_clips(
             val = payload.get(field_name)
             if isinstance(val, str) and val in clip_renames:
                 payload[field_name] = clip_renames[val]
-        for slot in range(SOUNDSTAGE_SOUND_SLOTS):
+        for slot in range(sound_slot_count(payload)):
             field_name = f"sound_{slot}_audio"
             val = payload.get(field_name)
             if isinstance(val, str) and val in clip_renames:

@@ -717,6 +717,13 @@ export function startWorkspace() {
       title.textContent = "Video save stopped";
       detail.textContent = state.videoRun.error;
       detail.classList.add("error");
+    } else if (running && state.run.connectionLost) {
+      title.textContent = "Lost connection to Soundstage";
+      detail.textContent = "Reconnecting… Job status is unknown. No new job will be started.";
+      detail.classList.add("error");
+    } else if (running && state.run.task === "remix") {
+      title.textContent = "Remixing…";
+      detail.textContent = state.run.status || "Reading saved takes…";
     } else if (running && (state.run.stage === "music" || state.run.task === "music")) {
       title.textContent = "Making background music…";
       detail.textContent = state.run.status || "Waiting to start…";
@@ -735,7 +742,9 @@ export function startWorkspace() {
       detail.classList.add("error");
     } else if (!state.boot.gpu) {
       title.textContent = "Speaking needs the GPU";
-      detail.textContent = "Open Soundstage in Studio to speak, remix or regenerate lines.";
+      detail.textContent = result
+        ? "Remix uses saved takes here in Workshop. Open Studio to generate new speech."
+        : "Open Soundstage in Studio to speak or regenerate lines.";
     } else {
       const missing = project.cast.filter((speaker) => !speaker.ready).length;
       if (!result) {
@@ -1625,6 +1634,11 @@ export function startWorkspace() {
     if (openingProject !== null) { again(); return; }
     const before = state.run;
     state.run = run;
+    if (!run && before?.active) {
+      toast("The server no longer has this job. Checking the last saved result.");
+      await loadProject(name, {keepPick: true, background: true});
+      return;
+    }
     if (run && !run.active) {
       if (interruptedRun(run)) {
         if (before?.active) toast(run.auto ? "Auto interrupted." : "Interrupted.");
@@ -1638,6 +1652,8 @@ export function startWorkspace() {
       } else if (run.stage === "music" || run.task === "music") {
         if (run.error) toast(`Background music stopped: ${run.error}`);
         else if (before?.active) toast("Background music ready.");
+      } else if (run.task === "remix") {
+        toast(run.error ? `Remix stopped: ${run.error}` : "Remix ready.");
       } else if (run.error) toast(`Speaking stopped: ${run.error}`);
       else if (before?.active) toast("Speech ready.");
       await loadProject(name, {keepPick: true, background: true});
@@ -1651,7 +1667,11 @@ export function startWorkspace() {
     renderActions();
     if (state.screen === "cast") { renderCastLists(); renderSlotEditor(false); }
     if (run?.active) again();
-  });
+  }, {failed(error) {
+    if (!(error instanceof TypeError) || !state.run?.active) { toast(error.message); return; }
+    state.run.connectionLost = true;
+    renderActions();
+  }});
 
   async function interruptRun() {
     try {

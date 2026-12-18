@@ -531,7 +531,8 @@ export function createUnifiedSubtitleRenderer({
       const primary = linesToShow[0].line;
       const primaryKey = String(primary.speaker || "").trim().toLowerCase();
       const primaryNarrator = isNarratorSpeaker(primary.speaker);
-      const primaryOnStage = cast.some((c) => c.key === primaryKey);
+      const primarySlot = cast.find((c) => c.key === primaryKey)?.slot;
+      const primaryOnStage = Boolean(primarySlot);
       const primaryAccent = speakerAccentColor(primary.speaker);
 
       let bx, by, bw, bh, padL, padR;
@@ -575,7 +576,9 @@ export function createUnifiedSubtitleRenderer({
           const tabPadY = Math.round(tabFontPx * 0.24);
           const tabW = Math.min(bw * 0.6, tw + tabPadX * 2);
           const tabH = tabFontPx + tabPadY * 2;
-          const tabX = bx + baseFontPx * 1.05;
+          const tabInset = baseFontPx * 1.05;
+          const tabX = primarySlot === "right" ? bx + bw - tabW - tabInset
+            : primarySlot === "center" ? bx + (bw - tabW) / 2 : bx + tabInset;
           const tabY = by - tabH;
           const tabAlpha = Math.min(1, boxAlpha * 0.88 + 0.34);
           ctx.fillStyle = `rgba(14, 34, 50, ${tabAlpha.toFixed(3)})`;
@@ -720,13 +723,10 @@ export function createUnifiedSubtitleRenderer({
             ctx.font = `600 ${eyebrowPx}px ${fontFamily}`;
             ctx.fillStyle = cinemaSpec.eyebrowColor;
             const label = String(primary.speaker).toUpperCase();
-            if (cinemaCentered) {
-              ctx.textAlign = "center";
-              ctx.fillText(label, textX + textMaxW * 0.5, cursorY, textMaxW);
-              ctx.textAlign = "left";
-            } else {
-              ctx.fillText(label, textX, cursorY, textMaxW);
-            }
+            ctx.textAlign = cinemaCentered ? "center" : primarySlot === "right" ? "right" : "left";
+            const offset = cinemaCentered ? 0.5 : primarySlot === "right" ? 1 : 0;
+            ctx.fillText(label, textX + textMaxW * offset, cursorY, textMaxW);
+            ctx.textAlign = "left";
           } else {
             ctx.font = `700 ${Math.round(fontPx * 0.92)}px ${fontFamily}`;
             ctx.fillStyle = SUBTITLE_RENDER_SPEC.styles.rpg.speakerColor;
@@ -764,13 +764,17 @@ export function createUnifiedSubtitleRenderer({
           let lineX = textX;
           let lineMaxW = textMaxW;
           if (!narrator && line.speaker) {
-            const prefix = `${line.speaker}: `;
+            const key = String(line.speaker).trim().toLowerCase();
+            const right = cast.some(entry => entry.key === key && entry.slot === "right");
+            const label = right ? line.speaker : `${line.speaker}:`;
             ctx.font = `700 ${multiFontPx}px ${fontFamily}`;
             applyTextShadow(ctx, multiFontPx);
             ctx.fillStyle = speakerAccentColor(line.speaker);
-            ctx.fillText(prefix, lineX, cursorY, textMaxW * 0.4);
-            const pw = Math.min(textMaxW * 0.4, ctx.measureText(prefix).width);
-            lineX += pw;
+            ctx.textAlign = right ? "right" : "left";
+            ctx.fillText(label, right ? textX + textMaxW : textX, cursorY, textMaxW * 0.4);
+            ctx.textAlign = "left";
+            const pw = Math.min(textMaxW * 0.4, ctx.measureText(label).width) + multiFontPx * 0.45;
+            if (!right) lineX += pw;
             lineMaxW = Math.max(60, textMaxW - pw);
           }
           const fontDecl = `${narrator ? "italic " : ""}500 ${multiFontPx}px ${fontFamily}`;

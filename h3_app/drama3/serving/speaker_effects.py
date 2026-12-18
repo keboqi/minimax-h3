@@ -10,12 +10,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import re
+import sys
 from typing import Literal, Sequence
 import zlib
 
 import numpy as np
 
 from h3_app.audio import pcm
+from h3_gpu import is_cpu_only
 
 logger = logging.getLogger(__name__)
 
@@ -705,12 +707,18 @@ def _last_space_index(effects: Sequence[str], in_room: bool) -> int | None:
     return next((i for i in reversed(range(len(effects))) if effects[i] in SPACE_EFFECTS), None)
 
 
+def _underwater_voice(direct: np.ndarray, submerged: np.ndarray) -> np.ndarray:
+    """Keep consonants in the direct path while the modulated low band supplies the water texture."""
+    return direct * np.float32(0.56) + submerged * np.float32(0.44)
+
+
 def _try_apply_pedalboard(
     audio: np.ndarray,
     rate: int,
     effects: list[str],
     in_room: bool = False,
     dry_len: int | None = None,
+    speech: bool = True,
 ) -> np.ndarray | None:
     try:
         from pedalboard import (  # type: ignore[import-not-found]
@@ -910,7 +918,7 @@ def _try_apply_pedalboard(
             except (RuntimeError, ValueError, OSError, TypeError) as exc:
                 logger.warning("Pedalboard failed for %s at %d Hz, using SciPy: %s", name, rate, exc)
                 return None
-            out = rendered
+            out = _underwater_voice(out, rendered) if speech and name == "underwater" else rendered
         out = _apply_post_effect_stage(out, rate, name, dry_len=base_len, apply_space=(index == last_space))
     return out
 
@@ -971,6 +979,7 @@ def _apply_scipy_effect(
     in_room: bool = False,
     *,
     dry_len: int | None = None,
+    speech: bool = True,
 ) -> np.ndarray:
     """SciPy fallback path achieving close acoustic and dynamic parity with Pedalboard."""
     out = np.asarray(audio, dtype=np.float32)
@@ -1022,9 +1031,12 @@ def _apply_scipy_effect(
         out = _biquad(_lowpass(out, rate, 5500), pcm.biquad_high_shelf(3500, -2.5, rate))
         out = _wow_flutter(out, rate)
     elif effect_name == "underwater":
+        direct = out
         out = _lowpass(out, rate, 850, order=4)
         out = _biquad(out, pcm.biquad_peak(320, 3.0, rate, 1.2))
         out = _wow_flutter(out, rate)
+        if speech:
+            out = _underwater_voice(direct, out)
     elif effect_name == "robotic_voice":
         out = _biquad(_highpass(out, rate, 180), pcm.biquad_peak(2400, 3.0, rate, 1.3))
         out = _soft_compress(_bitcrush(_resample_crunch(out, rate, 14000), 11), rate, -18.0, 4.0, 4.0, 80.0)
@@ -1071,6 +1083,7 @@ def render_speaker_effects(
     effects: Sequence[str],
     *,
     in_room: bool = False,
+    speech: bool = True,
 ) -> EffectRender:
     """Apply chained vocal DSP effects while preserving stereo width and natural decay tails.
 
@@ -1114,12 +1127,17 @@ def render_speaker_effects(
             pending.append(effect_name)
             continue
         if pending:
-            processed = _try_apply_pedalboard(out, rate, pending, effective_in_room, advance)
+            # Native Pedalboard access violations terminate the Windows Workshop
+            # process before Python can fall back. Use SciPy directly there.
+            processed = None
+            if not (sys.platform == "win32" and is_cpu_only()):
+                processed = _try_apply_pedalboard(out, rate, pending, effective_in_room, advance, speech)
             if processed is None:
                 processed = out.copy()
                 last_space = _last_space_index(pending, effective_in_room)
                 for index, name in enumerate(pending):
-                    processed = _apply_scipy_effect(processed, rate, name, index != last_space, dry_len=advance)
+                    processed = _apply_scipy_effect(processed, rate, name, index != last_space,
+                                                    dry_len=advance, speech=speech)
             out, pending = processed, []
         if effect_name is not None:
             wet = room_wet(_to_mono(out), rate, ROOM_EFFECT_ROOMS[effect_name])

@@ -262,7 +262,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
               working ? "Working…" : sound.ready ? (sound.source === "saved" ? "Saved sound" : "Ready") : "Missing")));
         })));
     }
-    $("add-sound").disabled = sounds.length >= state.boot.slots.sounds;
+    $("add-sound").disabled = state.boot.slots.sounds != null && sounds.length >= state.boot.slots.sounds;
     onCastRendered();
   }
 

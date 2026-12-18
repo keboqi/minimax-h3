@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {createUnifiedSubtitleRenderer} from "../h3_ui/soundstage/page/subtitle_renderer.js";
 
 import {
   DEFAULT_AVATAR_SIZE,
@@ -51,7 +52,7 @@ test("dialogue subtitles still appear without assigned avatars", () => {
   assert.deepEqual(scene.activeLines.map(entry => entry.index), [1, 2]);
 });
 
-test("only paused hosts own an animation loop and switching away cancels it", () => {
+test("only paused hosts own an animation loop and switching away cancels it", async () => {
   const queued = new Map();
   let id = 0;
   globalThis.requestAnimationFrame = fn => { queued.set(++id, fn); return id; };
@@ -60,10 +61,13 @@ test("only paused hosts own an animation loop and switching away cancels it", ()
     dataset: {}, classList: {toggle() {}}, querySelectorAll: () => [],
     append(child) { child.parentElement = this; }, replaceChildren() {}, remove() {},
   });
-  const stage = createDialogueStage({h, wordNodes: line => [line.text], loadHost: async () => ({})});
+  globalThis.window = {devicePixelRatio: 1};
+  globalThis.document = {createElement: () => ({setAttribute() {}, getContext: () => null})};
+  const stage = createDialogueStage({h, loadHost: async () => ({})});
   const args = {stageEl: h(), style: "vn", subtitles: true, lines: LINES, speakers: SPEAKERS, time: 1};
   try {
     stage.sync({...args, playing: true});
+    await new Promise(resolve => setImmediate(resolve));
     assert.equal(queued.size, 0);
     stage.sync({...args, playing: false});
     stage.sync({...args, playing: false});
@@ -77,6 +81,46 @@ test("only paused hosts own an animation loop and switching away cancels it", ()
     stage.destroy();
     delete globalThis.requestAnimationFrame;
     delete globalThis.cancelAnimationFrame;
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
+test("a returning host keeps one seat across expired turns, third speakers and seeks", () => {
+  const lines = [...LINES, {...LINES[1], start: 24, end: 29}, {...LINES[0], start: 48, end: 50}];
+  for (const style of ["vn", "rpg", "cinema"]) {
+    const map = buildSpeakerAvatarMap(SPEAKERS);
+    const seats = new Map();
+    for (const t of [1, 3, 10, 24, 49, 4.8, 25, 2]) {
+      const {cast} = computeStageCast(lines, map, t, style);
+      assert.ok(cast.some(c => c.speaking));
+      assert.equal(new Set(cast.map(c => c.slot)).size, cast.length);
+      for (const c of cast) {
+        if (seats.has(c.key)) assert.equal(c.slot, seats.get(c.key));
+        seats.set(c.key, c.slot);
+      }
+    }
+    assert.equal(seats.size, 3);
+  }
+});
+
+test("speaker labels follow their avatars in single and overlapping captions", () => {
+  const labels = [];
+  const ctx = new Proxy({
+    measureText: text => ({width: text.length * 10}),
+    fillText(text, x) { labels.push([text, x]); },
+    createLinearGradient: () => ({addColorStop() {}}),
+  }, {get: (obj, key) => obj[key] ?? (() => {})});
+  for (const style of ["cinema", "vn", "rpg"]) {
+    const draw = createUnifiedSubtitleRenderer({video: {subtitle_style: style}, width: 1280, height: 720});
+    const map = buildSpeakerAvatarMap(SPEAKERS);
+    for (const t of [3.5, 4.8]) {
+      if (style === "rpg" && t === 3.5) continue; // RPG single-name tags are painted by the puppet rig.
+      labels.length = 0;
+      draw(ctx, t, computeStageCast(LINES, map, t, style));
+      assert.ok(labels.some(([s, x]) => s.toLowerCase() === "leo" && x > 640));
+      if (t === 4.8) assert.ok(labels.some(([s, x]) => s === "Mia:" && x < 640));
+    }
   }
 });
 

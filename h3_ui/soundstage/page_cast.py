@@ -17,6 +17,7 @@ import uuid
 
 from fastapi import Body, FastAPI, File, Request, UploadFile
 
+from h3_app.soundstage.slots import sound_slot_count
 from h3_app.catalog import AUDIO_EXTENSIONS
 from h3_app.drama3.voice_design import ENGINE_QWEN, VOICE_DESIGN_ENGINES
 from h3_app.errors import H3Error
@@ -26,7 +27,7 @@ from h3_models import DEFAULT_DRAMA3_ASR, DRAMA3_ASR_CHOICES
 
 from ..job_bindings import owned_generation
 from ..page_runs import Runs, guarded
-from .controls import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS, UPLOAD_SOUND, UPLOAD_VOICE
+from .controls import SOUNDSTAGE_VOICE_SLOTS, UPLOAD_SOUND, UPLOAD_VOICE
 from .page_common import (SKIP, PageRun, apply_fields, check_proposal, proposal_token,
                           file_response, file_version, found, run_job, speech_value)
 from .page_adapter import CastProgress
@@ -171,7 +172,7 @@ def sounds_payload(name: str, data: dict, clip: Callable[[Any], str | None], run
         except Exception:  # A half-typed script may not parse; the slots stay.
             loops = {}
     sounds = []
-    for slot in range(min(int(data.get("shown_sound_slots") or 1), SOUNDSTAGE_SOUND_SLOTS)):
+    for slot in range(int(data.get("shown_sound_slots") or 1)):
         preset = data.get(f"sound_{slot}_preset")
         entry = {"slot": slot, "preset": None, "source": "describe", "clip": None,
                  "save_name": clean_sound_slot_name(data.get(f"sound_{slot}_save_name") or ""),
@@ -210,7 +211,7 @@ def cast_settings(data: dict) -> dict:
 
 def boot_payload() -> dict:
     return {"voice_engines": list(VOICE_DESIGN_ENGINES), "qwen_engine": ENGINE_QWEN, "languages": list(LANGUAGES),
-            "asr_models": list(DRAMA3_ASR_CHOICES), "slots": {"voices": SOUNDSTAGE_VOICE_SLOTS, "sounds": SOUNDSTAGE_SOUND_SLOTS}}
+            "asr_models": list(DRAMA3_ASR_CHOICES), "slots": {"voices": SOUNDSTAGE_VOICE_SLOTS, "sounds": None}}
 
 
 def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, session_of, payload, clips: Path,
@@ -270,9 +271,12 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
 
         edit(name, change)
 
-    def slot_of(kind: str, slot) -> int:
+    def slot_of(kind: str, slot, *, name=None, data=None) -> int:
         slot = int(slot)
-        if not 0 <= slot < (SOUNDSTAGE_VOICE_SLOTS if kind == "voice" else SOUNDSTAGE_SOUND_SLOTS):
+        limit = SOUNDSTAGE_VOICE_SLOTS
+        if kind == "sound":
+            limit = sound_slot_count(data if data is not None else store.soundstage_project(name)[0])
+        if not 0 <= slot < limit:
             raise H3Error("No such slot.")
         return slot
 
@@ -311,7 +315,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
     @guarded
     def save_slot(name: str, kind: str, slot: int, request: Request, body: dict = Body(...)):
         """A speaker's or sound's details; ``source`` "upload" lets go of a saved voice or sound."""
-        slot = slot_of(kind, slot)
+        slot = slot_of(kind, slot, name=name)
         fields = VOICE_FIELDS if kind == "voice" else SOUND_FIELDS
         prefix, upload = slot_keys(kind, slot)
 
@@ -344,7 +348,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
     @guarded
     def delete_slot(name: str, kind: str, slot: int, request: Request):
         """Remove any speaker or sound slot by index, compacting voice slots cleanly."""
-        slot = slot_of(kind, slot)
+        slot = slot_of(kind, slot, name=name)
 
         def change(data):
             if kind == "sound":
@@ -447,7 +451,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
     @guarded
     def upload_clip(name: str, kind: str, slot: int, request: Request, file: UploadFile = File(...)):
         """A reference clip or sound clip of your own; a new voice clip needs its own transcript."""
-        slot = slot_of(kind, slot)
+        slot = slot_of(kind, slot, name=name)
         with TemporaryDirectory(prefix="h3-soundstage-") as directory:
             kept = keep(spool(file, directory))
         set_clip(name, kind, slot, kept)
@@ -456,26 +460,25 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
     @app.delete(f"{api}/project/slot/clip", include_in_schema=False)
     @guarded
     def remove_clip(name: str, kind: str, slot: int, request: Request):
-        set_clip(name, kind, slot_of(kind, slot), None)
+        set_clip(name, kind, slot_of(kind, slot, name=name), None)
         return payload(owner_of(request), name)
 
     @app.post(f"{api}/project/slots", include_in_schema=False)
     @guarded
     def resize(name: str, kind: str, request: Request, body: dict = Body(...)):
         """Add a slot, or remove the last one (its details stay, as the tab keeps them)."""
-        key, limit = ("shown_slots", SOUNDSTAGE_VOICE_SLOTS) if kind == "voice" else ("shown_sound_slots", SOUNDSTAGE_SOUND_SLOTS)
+        key = "shown_slots" if kind == "voice" else "shown_sound_slots"
         step = 1 if body.get("add") else -1
 
         def change(data):
             shown = int(data.get(key) or 1)
+            limit = sound_slot_count(data) if kind == "sound" else SOUNDSTAGE_VOICE_SLOTS
             if kind == "sound" and step > 0:
                 # The page lists only sounds with a name or clip, so a new sound takes the first empty
                 # slot, which stays listed (as open) until it is filled or another one is opened.
                 data.pop("_open_sound_slot", None)
                 listed = {entry["slot"] for entry in sounds_payload(name, {**data, key: limit}, clip, runtime)}
-                free = next((slot for slot in range(limit) if slot not in listed), None)
-                if free is None:
-                    raise H3Error("Every sound slot is in use.")
+                free = next((slot for slot in range(limit) if slot not in listed), limit)
                 data["_open_sound_slot"] = free
                 data[key] = max(shown, free + 1)
                 return
@@ -514,7 +517,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
     @app.post(f"{api}/project/slot/use-saved", include_in_schema=False)
     @guarded
     def use_saved(name: str, kind: str, slot: int, request: Request, body: dict = Body(...)):
-        slot = slot_of(kind, slot)
+        slot = slot_of(kind, slot, name=name)
         key = str(body.get("key") or "")
         if kind == "voice":
             saved = soundstage_speakers.load_speaker(key, runtime())
@@ -540,7 +543,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
     @guarded
     def save_to_library(name: str, kind: str, slot: int, request: Request, body: dict = Body(default={})):
         """Keep a speaker in the selected group, or a sound in the sound library, and use the saved one."""
-        slot = slot_of(kind, slot)
+        slot = slot_of(kind, slot, name=name)
         data, _ = store.soundstage_project(name)
         if kind == "voice":
             audio = clip(data.get(f"voice_{slot}_audio"))
@@ -566,7 +569,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
         """A slot's clip: the project's own, or the saved voice or sound it uses."""
         with found():
             owner_of(request)
-            slot = slot_of(kind, slot)
+            slot = slot_of(kind, slot, name=name)
             data, _ = store.soundstage_project(name)
             prefix, upload = slot_keys(kind, slot)
             preset = data.get(f"{prefix}_preset")
@@ -594,7 +597,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
 
     def sound_values(data: dict) -> list[Any]:
         values = [int(data.get("shown_sound_slots") or 1), bool(_setting(data, "skip_existing_sounds"))]
-        for slot in range(SOUNDSTAGE_SOUND_SLOTS):
+        for slot in range(sound_slot_count(data)):
             values += [data.get(f"sound_{slot}_preset") or UPLOAD_SOUND, clip(data.get(f"sound_{slot}_audio")) is not None,
                        data.get(f"sound_{slot}_save_name") or "", data.get(f"sound_{slot}_description") or "",
                        data.get(f"sound_{slot}_duration") or 5]
@@ -604,14 +607,14 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
         key = f"{kind}:{slot}"
         with editing(store, name) as data:
             version = (data.get("_slot_versions") or {}).get(key, 0)
-            if (version, slot_contents(data)[key]) != run.expected_slots[key]:
+            if (version, slot_contents(data).get(key)) != run.expected_slots[key]:
                 data.setdefault("_cast_proposals", {})[key] = {"id": uuid.uuid4().hex, "patch": patch}
                 run.error = "The slot changed while generating. The result is kept for review in Cast & sounds."
                 return
             data.update(patch)
         # editing() has now committed this snapshot and assigned its actual revision.
         version = (data.get("_slot_versions") or {}).get(key, 0)
-        run.expected_slots[key] = (version, slot_contents(data)[key])
+        run.expected_slots[key] = (version, slot_contents(data).get(key))
 
     def apply_outputs(run: CastRun, name: str, target: str, slot, update) -> None:
         """Apply named progress; the adapter owns Gradio's component layout."""
@@ -651,7 +654,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
                 data.get(f"voice_{slot}_description"), data.get(f"voice_{slot}_preview_text"),
                 data.get(f"voice_{slot}_language") or "Auto", *settings]
         if target == SOUND:
-            slot = slot_of("sound", slot)
+            slot = slot_of("sound", slot, data=data)
             if not (data.get(f"sound_{slot}_description") or "").strip():
                 raise H3Error("Describe the sound first.")
             return slot, "drama3_sound", actions.generate_soundstage_sound, [
@@ -731,7 +734,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
     @guarded
     def slot_proposal(name: str, kind: str, slot: int, request: Request):
         owner_of(request)
-        slot = slot_of(kind, slot)
+        slot = slot_of(kind, slot, name=name)
         data, _ = store.soundstage_project(name)
         proposal = (data.get("_cast_proposals") or {}).get(f"{kind}:{slot}")
         if not proposal:
@@ -744,7 +747,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
     def slot_proposal_audio(name: str, kind: str, slot: int, request: Request, id: str):
         with found():
             owner_of(request)
-            slot = slot_of(kind, slot)
+            slot = slot_of(kind, slot, name=name)
             data, _ = store.soundstage_project(name)
             proposal = (data.get("_cast_proposals") or {}).get(f"{kind}:{slot}", {})
             check_proposal(proposal, id)
@@ -762,7 +765,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
     @guarded
     def apply_slot_proposal(name: str, kind: str, slot: int, request: Request, body: dict = Body(default={})):
         owner = owner_of(request)
-        slot = slot_of(kind, slot)
+        slot = slot_of(kind, slot, name=name)
         with editing(store, name) as data:
             count = "shown_slots" if kind == "voice" else "shown_sound_slots"
             if slot >= int(data.get(count) or 1):

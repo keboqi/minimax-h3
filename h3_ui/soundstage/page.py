@@ -1034,7 +1034,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         elif action == REMIX and result is None:
             raise H3Error("Speak the project once before remixing it.")
         session = session_of(request)
-        runs.start(SpeakRun(owner, name, RUN_KIND),
+        runs.start(SpeakRun(owner, name, RUN_KIND, task=REMIX if action == REMIX else "speak"),
                    lambda run: speak_job(run, owner, session, name, action, body.get("line"), body))
         return {"run": run_payload(owner, name)}
 

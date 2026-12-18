@@ -434,6 +434,8 @@ def _resolve_sounds_for_tree(
             missing_keys.append(target_key)
             missing_specs.append((effective_desc, effective_dur))
 
+    if missing_specs and getattr(request, "remix_only", False) and is_cpu_only():
+        raise H3Error("Remix needs saved sound clips for: " + ", ".join(missing_keys))
     if missing_specs:
         generated_result: list[Any] = []
         yield from _with_heartbeat(
@@ -891,6 +893,23 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         take for take in ordered
         if take.chunk.index in cued_take_indices or len(take.chunk.lines) > 1
     ]
+    if remix_only and aligned:
+        from .alignment import saved_alignment
+
+        remaining = []
+        for take in aligned:
+            index = take.chunk.index
+            previous = matched_prev.get(index)
+            timing = saved_alignment(take, previous) if previous and previous.get("take") == keys[index] else None
+            if timing is None:
+                remaining.append(take)
+                continue
+            take.line_bounds, words = timing
+            if word_timing or index in cued_take_indices:
+                take.line_words = words
+        if len(remaining) < len(aligned):
+            yield GenerationUpdate(None, f"Reusing saved subtitle timings for {len(aligned) - len(remaining)} take(s).")
+        aligned = remaining
     if aligned:
         from . import alignment as alignment_mod
         from h3_app.dubbing import tools
@@ -898,9 +917,10 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         yield GenerationUpdate(None, "Aligning subtitle words to generated speech…" if word_timing
                                else "Aligning subtitle lines to generated speech…")
         try:
-            if alignment_mod.align_take is alignment_mod._default_align_take and len(aligned) > 1:
+            cache_only = remix_only and is_cpu_only()
+            if cache_only or (alignment_mod.align_take is alignment_mod._default_align_take and len(aligned) > 1):
                 batch_results = alignment_mod.align_takes(
-                    aligned, store, runtime, free_gpu=free_gpu, hf_token=hf_token
+                    aligned, store, runtime, free_gpu=free_gpu, hf_token=hf_token, cache_only=cache_only
                 )
                 for take, (bounds, words, err) in zip(aligned, batch_results):
                     if err is None and bounds is not None:
@@ -925,6 +945,8 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
                             alignment_notes.append(f"chunk {take.chunk.index + 1}: {exc}")
         finally:
             tools.stop()  # release alignment VRAM before the next speech job
+    if remix_only:
+        yield GenerationUpdate(None, f"Mixing {len(ordered)} saved takes and {len(sound_nodes)} sound cues on CPU…")
     rate = renderer.resolve_mix_rate(ordered, has_sounds=bool(sound_nodes))
     spans: Spans = {}
     placements: dict[int, float] = {}
@@ -944,6 +966,8 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     title = str(getattr(request, "title", "") or "").strip()
     # A full 32-hex id lets the UI find this file (and its settings) from Gradio's cached copy.
     result = runtime.output_dir / "drama3" / f"{title_stem(title)}_{stamp}_{uuid.uuid4().hex}.mp3"
+    if remix_only:
+        yield GenerationUpdate(None, "Mastering and saving the audio mix…")
     joined = renderer.finalize_and_export_mix(
         joined, rate, result,
         dialogue_rms=root_dialogue_rms[0] if root_dialogue_rms else None,

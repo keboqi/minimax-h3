@@ -177,7 +177,8 @@ class VoiceHandlers:
         voice_inputs = len(DRAMA3_VOICE_DESIGN_SETTINGS) + 3 + 5 * SOUNDSTAGE_VOICE_SLOTS
         mode, voice_values, sound_values = values[0], values[1:1 + voice_inputs], values[1 + voice_inputs:]
         voices = [gr.skip()] * (3 * SOUNDSTAGE_VOICE_SLOTS) + ["Not started."]
-        sounds = [gr.skip()] * (2 * SOUNDSTAGE_SOUND_SLOTS) + ["Not started."]
+        sound_count = max(SOUNDSTAGE_SOUND_SLOTS, (len(sound_values) - 2) // 5)
+        sounds = [gr.skip()] * (2 * sound_count) + ["Not started."]
 
         def merge(current, update, stride, count):
             update = list(update)
@@ -199,7 +200,7 @@ class VoiceHandlers:
         if mode == DRAMA3_SCRIPT_ADVANCED:
             try:
                 for update in self.generate_soundstage_sounds(*sound_values):
-                    sounds = merge(sounds, update, 2, SOUNDSTAGE_SOUND_SLOTS)
+                    sounds = merge(sounds, update, 2, sound_count)
                     yield (*voices, *sounds, f"Speaker voices: {voices[-1]}\n\nSounds: {sounds[-1]}")
             except JobCancelled:
                 raise

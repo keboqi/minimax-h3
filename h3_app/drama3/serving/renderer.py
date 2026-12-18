@@ -203,7 +203,7 @@ def placed_sound(node: SoundNode, ctx: RenderContext) -> np.ndarray:
                 for channel in range(samples.shape[1])
             ], axis=1)
         else:
-            fx = render_speaker_effects(samples, ctx.rate, (ctx.room,))
+            fx = render_speaker_effects(samples, ctx.rate, (ctx.room,), speech=False)
             samples = audio.as_stereo(fx.audio)
     return samples
 

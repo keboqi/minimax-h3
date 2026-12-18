@@ -38,7 +38,8 @@ class SoundHandlers:
         shown = int(values[0] or 0)
         skip_existing = values[1] is not False
         slots = values[2:]
-        updates = [gr.skip()] * (2 * SOUNDSTAGE_SOUND_SLOTS)
+        count = len(slots) // 5
+        updates = [gr.skip()] * (2 * max(count, SOUNDSTAGE_SOUND_SLOTS))
 
         def frame(status):
             current = list(updates)
@@ -46,7 +47,7 @@ class SoundHandlers:
             return (*current, status)
 
         targets = {}
-        for index in range(min(shown, SOUNDSTAGE_SOUND_SLOTS)):
+        for index in range(min(shown, count)):
             preset, has_clip, _save_name, description, duration = slots[5 * index:5 * index + 5]
             if preset and preset != UPLOAD_SOUND:
                 continue

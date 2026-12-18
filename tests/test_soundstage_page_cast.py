@@ -167,6 +167,52 @@ class CastFixture(unittest.TestCase):
 
 
 class SoundstagePageCastTests(CastFixture):
+    def test_legacy_sound_slots_expand_and_preserve_overrides_on_open(self):
+        script = "\n".join(f'<sound name="fx{i}">Effect {i}</sound>' for i in range(53))
+        with self.store.edit_soundstage_project("Night Market") as data:
+            data.update(text=script, shown_sound_slots=16, script_mode=DRAMA3_SCRIPT_ADVANCED,
+                        sound_0_description="Custom", sound_0_audio="keep.wav", sound_0_duration=7)
+            for i in range(16):
+                data[f"sound_{i}_save_name"] = f"fx{i}"
+        project = self.ok(self.client.get(f"{API}/project", params=NAME))
+        self.assertEqual(len(project["sounds"]), 53)
+        self.assertEqual(project["sounds"][0]["description"], "Custom")
+        self.patch_slot("sound", 52, description="Footsteps on marble")
+        added = self.ok(self.client.post(f"{API}/project/slots", params={**NAME, "kind": "sound"}, json={"add": True}))
+        self.assertEqual(added["sounds"][-1]["slot"], 53)
+        saved, _ = self.store.soundstage_project("Night Market")
+        self.assertEqual(saved["sound_0_audio"], "keep.wav")
+        self.assertEqual(saved["sound_52_description"], "Footsteps on marble")
+        self.assertEqual(saved["text"], script)
+
+    def test_dynamic_sound_batch_and_speech_inputs(self):
+        from h3_app.soundstage.results import clips_dir
+        from h3_ui.soundstage.page_adapter import generation_values
+
+        script = "\n".join(f'<sound name="fx{i}">Effect {i}</sound>' for i in range(19))
+        project = self.ok(self.client.patch(f"{API}/project/script", params=NAME, json={
+            "text": script + '\n<sound name="fx18">Effect 18</sound>', "script_mode": DRAMA3_SCRIPT_ADVANCED}))
+        self.assertEqual(len(project["sounds"]), 19)
+        self.handlers.generate_soundstage_sounds = SoundstageHandlers.generate_soundstage_sounds.__get__(self.handlers)
+        clip = write_wav(self.made / "mock.wav")
+        with patch("h3_app.stable_audio.generate_sound_references", return_value=[clip] * 19) as make:
+            self.ok(self.client.post(f"{API}/project/make", params=NAME, json={"target": "prepare"}))
+            run = self.wait()
+            self.assertIsNone(run["error"])
+            self.assertEqual(len(make.call_args.args[0]), 19)
+        saved, _ = self.store.soundstage_project("Night Market")
+        self.assertTrue(saved["sound_18_audio"])
+        saved.update(title="After Midnight", word_timing=False)
+        values = generation_values("Night Market", saved, clips_dir(self.root / "outputs"))
+        with patch("h3_app.generation.drama3.validate_drama3", side_effect=ValueError("stop before speech")) as validate:
+            with self.assertRaisesRegex(ValueError, "stop before speech"):
+                list(self.handlers.generate_soundstage(*values))
+        request = validate.call_args.args[0]
+        self.assertEqual(request.sounds[-1][0], "fx18")
+        self.assertTrue(request.sounds[-1][1])
+        self.assertEqual(request.title, "After Midnight")
+        self.assertFalse(request.word_timing)
+
     def test_slot_revisions_track_visibility_and_nested_fields_independently(self):
         from h3_ui.soundstage.page_store import editing
 
@@ -233,7 +279,7 @@ class SoundstagePageCastTests(CastFixture):
         boot = self.ok(self.client.get(f"{API}/boot"))
         self.assertIn("Qwen3-TTS VoiceDesign", boot["voice_engines"])
         self.assertIn("Auto", boot["languages"])
-        self.assertEqual(boot["slots"], {"voices": SOUNDSTAGE_VOICE_SLOTS, "sounds": SOUNDSTAGE_SOUND_SLOTS})
+        self.assertEqual(boot["slots"], {"voices": SOUNDSTAGE_VOICE_SLOTS, "sounds": None})
 
     def test_speakers_are_edited_added_and_removed(self):
         project = self.patch_slot("voice", 0, save_name="Mia", description="A bright vendor.", preview_text="Plums!")

@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from h3_app.soundstage.slots import sound_slot_count
 from h3_app.prompt_writers import soundstage as writer
 from .controls import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS, UPLOAD_VOICE, UPLOAD_SOUND
 from .page_common import SKIP, value, speech_value
@@ -54,12 +55,12 @@ class CastProgress:
             transcript, status = items[:2]
             return cls((SlotProgress("voice", slot, transcript=transcript, status=status),))
         voices = items[:3 * SOUNDSTAGE_VOICE_SLOTS]
-        sounds = items[3 * SOUNDSTAGE_VOICE_SLOTS + 1:3 * SOUNDSTAGE_VOICE_SLOTS + 1 + 2 * SOUNDSTAGE_SOUND_SLOTS]
+        sounds = items[3 * SOUNDSTAGE_VOICE_SLOTS + 1:-2]  # audio/status pairs, then sound and overall summaries
         slots = [SlotProgress("voice", index, *voices[3 * index:3 * index + 3])
                  for index in range(SOUNDSTAGE_VOICE_SLOTS)]
         slots += [SlotProgress("sound", index, audio=sounds[2 * index], status=sounds[2 * index + 1])
-                  for index in range(SOUNDSTAGE_SOUND_SLOTS)]
-        overall = items[3 * SOUNDSTAGE_VOICE_SLOTS + 1 + 2 * SOUNDSTAGE_SOUND_SLOTS + 1:]
+                  for index in range(len(sounds) // 2)]
+        overall = items[-1:]
         return cls(tuple(slots), str(overall[0]) if overall and overall[0] is not SKIP else None)
 
     @property
@@ -138,7 +139,7 @@ def generation_values(name: str, data: dict, clips: Path) -> list[Any]:
     values: list[Any] = [speech_value(data, "text"), *voice_inputs(data, lambda value: project_clip(clips, value))]
     values += [speech_value(data, key) for key in ("temperature", "top_p", "top_k", "max_frames", "parallel",
                                                    "retries", "script_mode")]
-    for slot in range(SOUNDSTAGE_SOUND_SLOTS):
+    for slot in range(sound_slot_count(data)):
         values += [data.get(f"sound_{slot}_preset") or UPLOAD_SOUND, project_clip(clips, data.get(f"sound_{slot}_audio")),
                    data.get(f"sound_{slot}_save_name") or "", data.get(f"sound_{slot}_description") or "",
                    data.get(f"sound_{slot}_duration") or 5]

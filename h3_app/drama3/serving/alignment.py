@@ -41,6 +41,49 @@ def take_audio_digest(samples, rate, *, tidied=None):
     return hashlib.sha256(audio.encode_wav(prepared, rate)).hexdigest()
 
 
+def saved_alignment(take, chunk):
+    """Recover dry take timings from a previous mix, independent of its placement and effects."""
+    from .renderer import tidied_take_samples
+
+    try:
+        placement = chunk["alignment"]
+        lines = [spoken_text(line) for line in take.chunk.lines or (take.chunk.text,)]
+        saved = chunk["lines"]
+        if (chunk.get("subtitle_timing") != "aligned" or not placement
+                or lines != [spoken_text(line["text"]) for line in saved]):
+            return None
+        samples = tidied_take_samples(take)
+        if placement["audio"] != take_audio_digest(take.samples, take.rate, tidied=samples):
+            return None
+        duration = len(samples) / take.rate
+        origin, scale = float(placement["start"]), float(placement["scale"])
+        if not math.isfinite(origin) or not math.isfinite(scale) or scale <= 0:
+            return None
+        holds = sorted((float(at), float(length)) for at, length in placement.get("holds", []))
+        if any(not (0 <= at <= duration and 0 <= length < math.inf) for at, length in holds):
+            return None
+
+        def dry(timestamp):
+            value = (float(timestamp) - origin) / scale
+            if not math.isfinite(value) or value < -0.001 / scale:
+                raise ValueError("Invalid saved timestamp")
+            # Collapse inserted silence in original take order. Mix times are rounded to ms.
+            for at, length in holds:
+                if value <= at:
+                    break
+                value = max(at, value - length)
+            return max(0.0, value)
+
+        bounds = [(dry(line["start"]), dry(line["end"])) for line in saved]
+        words = [[{"text": w["text"], "start": dry(w["start"]), "end": dry(w["end"])}
+                  for w in line["words"]] for line in saved]
+        checked = _validate(lines, bounds, words, duration)
+        return ([(round(a * take.rate), min(len(samples), round(b * take.rate))) for a, b in bounds],
+                [[(w["text"], w["start"], min(duration, w["end"])) for w in line] for line in checked])
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return None
+
+
 def align_take(take, root, runtime, *, free_gpu, hf_token=None):
     """(start, end) samples of each script line in the tidied take, and each line's words in seconds."""
     from h3_app.dubbing import tools
@@ -84,7 +127,7 @@ def align_take(take, root, runtime, *, free_gpu, hf_token=None):
 _default_align_take = align_take
 
 
-def align_takes(takes, root, runtime, *, free_gpu, hf_token=None) -> list[tuple[list[tuple[int, int]] | None, list | None, str | None]]:
+def align_takes(takes, root, runtime, *, free_gpu, hf_token=None, cache_only=False) -> list[tuple[list[tuple[int, int]] | None, list | None, str | None]]:
     """Batch-align multiple tidied takes in a single resident worker call, reusing per-take caches."""
     from h3_app.dubbing import tools
     from h3_app.dubbing.tools_worker import aligned_line_words
@@ -120,6 +163,10 @@ def align_takes(takes, root, runtime, *, free_gpu, hf_token=None) -> list[tuple[
 
     if not uncached:
         return results
+    if cache_only:
+        from h3_app.errors import H3Error
+        raise H3Error(f"Missing matching word timings for {len(uncached)} take(s). "
+                      "Repair word alignment in Studio before remixing in Workshop.")
 
     job = CURRENT_JOB.get()
     if job is not None:

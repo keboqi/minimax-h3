@@ -165,6 +165,44 @@ export function dialogueRoster(lines, speakers) {
 }
 
 const scenes = new WeakMap();
+const seating = new WeakMap();
+
+// Assign seats once per script, independent of playhead order. Prefer opposite
+// sides for frequent partners, especially when they speak over one another.
+function speakerSeats(lines, avatarMap, slots) {
+  const cached = seating.get(avatarMap);
+  if (cached?.lines === lines && cached.slots === slots) return cached.seats;
+  const partners = new Map();
+  let previous = null;
+  for (const line of lines) {
+    const id = avatarMap.get(String(line.speaker || "").trim().toLowerCase())?.avatarId;
+    if (!id) continue;
+    if (!partners.has(id)) partners.set(id, new Map());
+    if (previous && previous.id !== id && line.start - previous.end <= CONVERSATION_WINDOW_SEC) {
+      const weight = line.start < previous.end ? 4 : 1;
+      for (const [a, b] of [[id, previous.id], [previous.id, id]]) {
+        const counts = partners.get(a);
+        counts.set(b, (counts.get(b) || 0) + weight);
+      }
+    }
+    previous = {id, end: line.end};
+  }
+  const seats = new Map();
+  const order = slots === 3 ? ["left", "right", "center"] : ["left", "right"];
+  const usage = new Map(order.map(slot => [slot, 0]));
+  for (const [id, counts] of partners) {
+    const cost = new Map(order.map(slot => [slot, 0]));
+    for (const [partner, weight] of counts) {
+      const slot = seats.get(partner);
+      if (slot) cost.set(slot, cost.get(slot) + weight);
+    }
+    const seat = [...order].sort((a, b) => cost.get(a) - cost.get(b) || usage.get(a) - usage.get(b))[0];
+    seats.set(id, seat);
+    usage.set(seat, usage.get(seat) + 1);
+  }
+  seating.set(avatarMap, {lines, slots, seats});
+  return seats;
+}
 
 /**
  * Determine which characters are on stage at `time` and which side/slot each occupies.
@@ -194,53 +232,33 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
   const speakingSet = new Set(activeLines.map(({ line }) => String(line.speaker || "").trim().toLowerCase()));
   const maxSlots = (style === "vn" && !portrait) ? 3 : 2;
 
-  // Gather avatar-backed speakers active now or recently in the conversation window,
-  // preserving their first-seen order in the window for stable left/right placement.
-  const recentOrder = [];
+  const seats = speakerSeats(lines, avatarMap, maxSlots);
   const lastSpokenAt = new Map();
   for (const i of recentSpeech(lines, time, CONVERSATION_WINDOW_SEC)) {
     const ln = lines[i];
     const key = String(ln.speaker || "").trim().toLowerCase();
     if (!avatarMap.has(key)) continue;
     oldestEnd = Math.min(oldestEnd, ln.end);
-    if (!lastSpokenAt.has(key)) recentOrder.push(key);
-    lastSpokenAt.set(key, ln.end);
+    lastSpokenAt.set(key, Math.max(lastSpokenAt.get(key) ?? -Infinity, ln.end));
   }
 
-  // Pick up to maxSlots speakers: always include anyone currently speaking, then most-recently-spoken.
-  let chosenKeys = [];
-  for (const key of recentOrder) {
-    if (speakingSet.has(key)) chosenKeys.push(key);
+  // Replace only the occupant of the incoming speaker's seat. All voices
+  // remain captioned even when there are more speakers than available seats.
+  const primaryKey = String(primaryLine?.line.speaker || "").trim().toLowerCase();
+  const priority = key => key === primaryKey ? 2 : Number(speakingSet.has(key));
+  const occupants = new Map();
+  for (const key of lastSpokenAt.keys()) {
+    const slot = seats.get(avatarMap.get(key).avatarId);
+    const old = occupants.get(slot);
+    if (!old || priority(key) > priority(old) ||
+        (priority(key) === priority(old) && lastSpokenAt.get(key) > lastSpokenAt.get(old))) {
+      occupants.set(slot, key);
+    }
   }
-  const others = recentOrder
-    .filter((k) => !speakingSet.has(k))
-    .sort((a, b) => (lastSpokenAt.get(b) || 0) - (lastSpokenAt.get(a) || 0));
-  for (const key of others) {
-    if (chosenKeys.length >= maxSlots) break;
-    chosenKeys.push(key);
-  }
-  chosenKeys = chosenKeys.slice(0, maxSlots);
-
-  // Restore stable conversation order so characters don't swap sides when taking turns.
-  chosenKeys.sort((a, b) => recentOrder.indexOf(a) - recentOrder.indexOf(b));
-
-  // Assign visual slots based on style and count.
-  const slotNames = (() => {
-    if (style === "cinema") {
-      return chosenKeys.length === 1 ? ["right"] : ["right", "left"];
-    }
-    if (chosenKeys.length === 1) {
-      return style === "rpg" ? ["left"] : ["left"];
-    }
-    if (chosenKeys.length === 2) {
-      return ["left", "right"];
-    }
-    return ["left", "center", "right"];
-  })();
-
-  const cast = chosenKeys.map((key, idx) => {
+  const slots = style === "cinema" ? ["right", "left"] : ["left", "center", "right"];
+  const cast = slots.filter(slot => occupants.has(slot)).map(slot => {
+    const key = occupants.get(slot);
     const info = avatarMap.get(key);
-    const slot = slotNames[idx] || "left";
     const speaking = speakingSet.has(key);
     const isPrimary = primaryLine && String(primaryLine.line.speaker || "").trim().toLowerCase() === key;
     return {

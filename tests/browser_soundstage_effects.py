@@ -519,6 +519,35 @@ def check_webgpu_depth_and_layers(page):
     restored = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
     assert restored.tobytes() == parallax_frame.tobytes()
 
+    # Diagonal railing in front of horizontal waves. The plate supplies the
+    # average water color but has lost the texture at its lower resolution.
+    rail = Image.new("RGB", (640, 360))
+    rail_depth = Image.new("RGB", rail.size)
+    for y in range(360):
+        edge = 320 + (y - 180) // 3
+        wave = 230 if y % 24 < 12 else 70
+        rail.paste((15, 15, 15), (0, y, edge, y + 1))
+        rail.paste((180, wave, 200), (edge, y, 640, y + 1))
+        rail_depth.paste((255, 255, 0), (0, y, edge, y + 1))
+    assert page.evaluate("""async ({images, meta}) => {
+      const {renderWebGPULayers} = await import('/soundstage/effects_webgpu.js');
+      const [stillBack, depthImage, plateImage] = await Promise.all(images.map(async src => {
+        const img = new Image(); img.src = src; await img.decode(); return img;
+      }));
+      return renderWebGPULayers(window.__depthProbe.host, [], 1, 160, 90, {
+        stillBack, depthImage, plateImage, depthMeta: meta,
+        pointer: {active: 1, mode: 0, parallaxX: 1, parallaxY: 0},
+      });
+    }""", {"images": [_to_data_url(img) for img in (
+        rail, rail_depth, Image.new("RGBA", (128, 72), (180, 150, 200, 255)))], "meta": depth_meta})
+    waves = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    errors = []
+    for y in range(16, ph - 16):
+        x0 = next(x for x in range(pw // 4, pw) if waves.getpixel((x, y))[0] > 135)
+        reference = waves.getpixel((x0 + 16, y))[1]
+        errors.extend(abs(waves.getpixel((x0 + dx, y))[1] - reference) for dx in range(1, 5))
+    assert sum(errors) / len(errors) < 24, sum(errors) / len(errors)
+
     # Two SAM subjects share a deliberately flat depth map. Only independent
     # actor projection can move the near silhouette farther than the far one.
     # Include a thin hair strand whose depth was lost during estimation.

@@ -14,6 +14,7 @@ import uuid
 from fastapi import Body, FastAPI, Request
 
 from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS, OPENAI_PROMPT_MODELS
+from h3_app.soundstage.slots import sync_script_sounds
 from h3_app.soundstage.example_visuals import example_visual_plan
 from h3_app.soundstage.guided.budget import AUTO as SMART_BUDGET_AUTO, BUDGET_PROFILES
 from h3_app.soundstage.music_state import clear_project_music
@@ -23,7 +24,7 @@ from h3_app.errors import H3Error
 from h3_app.prompt_writers import soundstage as writer
 
 from ..page_runs import guarded
-from .controls import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS, UPLOAD_SOUND
+from .controls import SOUNDSTAGE_SOUND_SLOTS, SOUNDSTAGE_VOICE_SLOTS
 from .page_common import apply_fields, check_proposal, proposal_token, timeline_payload, value, writer_service
 from .page_store import edit_project, editing, project_lock
 from .result_view import clean_line, preview_source_lines, script_preview_settings
@@ -81,11 +82,7 @@ def sync_sounds(actions, data: dict) -> None:
     """Give each ``<sound>`` tag of an Advanced script a sound slot, as the tab does when the script changes."""
     if actions.sync_soundstage_script_sounds is None:
         return
-    meta = [data.get(f"sound_{slot}_{field}") or ("" if field != "duration" else 5)
-            for slot in range(SOUNDSTAGE_SOUND_SLOTS) for field in SOUND_META]
-    outputs = list(actions.sync_soundstage_script_sounds(data.get("text") or "", data.get("script_mode"),
-                                                     int(data.get("shown_sound_slots") or 1), *meta))
-    _apply_sounds(data, outputs[:3 * SOUNDSTAGE_SOUND_SLOTS], outputs[3 * SOUNDSTAGE_SOUND_SLOTS:])
+    sync_script_sounds(data)
 
 
 def apply_writer_answer(actions, data, outputs):
@@ -116,9 +113,9 @@ def clear_cast_clips(data: dict) -> None:
     for slot in range(SOUNDSTAGE_VOICE_SLOTS):
         data.pop(f"voice_{slot}_audio", None)
         data.pop(f"voice_{slot}_transcript", None)
-    for slot in range(SOUNDSTAGE_SOUND_SLOTS):
-        data.pop(f"sound_{slot}_audio", None)
-        data[f"sound_{slot}_preset"] = UPLOAD_SOUND
+    for key in list(data):
+        if key.startswith("sound_") and key.split("_", 2)[1].isdecimal():
+            del data[key]
     for key in ("_cast_proposals", "_writer_proposal", "_open_sound_slot"):
         data.pop(key, None)
 
@@ -404,6 +401,7 @@ def install_script_routes(app: FastAPI, actions, *, api: str, store, owner_of, p
                 data["script_mode"], data["speaker_mode"] = value(rest[0]), value(rest[1])
                 meta = rest[2:2 + 3 * SOUNDSTAGE_SOUND_SLOTS]
                 _apply_sounds(data, meta, rest[2 + 3 * SOUNDSTAGE_SOUND_SLOTS:])
+                sync_sounds(actions, data)
                 data["prepared"] = True
 
                 plan = anchor_plan(example_visual_plan(lang), {"script_cues": project_cues(data, runtime)})

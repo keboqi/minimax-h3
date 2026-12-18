@@ -1587,6 +1587,47 @@ class TakeReuseTests(unittest.TestCase):
         with self.assertRaisesRegex(H3Error, "changed since"):
             self.run_route(self.request(self.SCRIPT, regenerate=("0" * 32,)), self.speech)
 
+    def test_cpu_remix_uses_snapshot_words_without_worker_or_alignment_cache(self):
+        from h3_app.provenance import write_snapshot
+
+        def align(take, *args, **kwargs):
+            tokens = spoken_text(take.chunk.text).split()
+            return [(0, round(.1 * len(tokens) * take.rate))], [
+                [(word, i * .1, (i + 1) * .1) for i, word in enumerate(tokens)]]
+
+        _, updates, first = self.run_route(self.request(self.SCRIPT, word_timing=True), self.speech, align=align)
+        previous = Path(updates[-1].output["value"])
+        snapshot = first.call_args.args[1]
+        write_snapshot(previous, snapshot)
+        request = self.request(self.SCRIPT, word_timing=True, previous_result=str(previous), remix_only=True)
+        with patch.dict("os.environ", {"H3_CPU_ONLY": "1"}), patch("h3_app.dubbing.tools.run") as worker:
+            fake, _, remixed = self.run_route(request, self.speech)
+            fake.speech.assert_not_called()
+            self.align_take.assert_not_called()
+            original = snapshot["settings"]["chunks"]
+            self.assertEqual([c["lines"] for c in remixed.call_args.args[1]["settings"]["chunks"]],
+                             [c["lines"] for c in original])
+            original[0]["alignment"]["audio"] = "changed"
+            write_snapshot(previous, snapshot)
+            with self.assertRaisesRegex(H3Error, "Missing matching word timings for 1 take"):
+                self.run_route(request, self.speech)
+            worker.assert_not_called()
+
+    def test_saved_alignment_reverses_holds_and_speed_and_checks_text(self):
+        from h3_app.drama3.serving.alignment import saved_alignment, take_audio_digest
+
+        take = SimpleNamespace(samples=tone(1), rate=RATE, chunk=SimpleNamespace(lines=(), text="One two"))
+        chunk = {"subtitle_timing": "aligned",
+                 "alignment": {"audio": take_audio_digest(take.samples, RATE), "start": 10,
+                               "scale": .5, "holds": [[.25, .5]]},
+                 "lines": [{"text": "One two", "start": 10, "end": 10.625, "words": [
+                     {"text": "One", "start": 10, "end": 10.125},
+                     {"text": "two", "start": 10.375, "end": 10.625}]}]}
+        self.assertEqual(saved_alignment(take, chunk),
+                         ([(0, round(.75 * RATE))], [[("One", 0., .25), ("two", .25, .75)]]))
+        chunk["lines"][0]["words"][1]["text"] = "three"
+        self.assertIsNone(saved_alignment(take, chunk))
+
     def test_remix_uses_saved_takes_only(self):
         with self.assertRaisesRegex(H3Error, "3 line"):
             self.run_route(self.request(self.SCRIPT, remix_only=True), self.speech)

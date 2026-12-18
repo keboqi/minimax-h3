@@ -241,7 +241,10 @@ class GenerationHandlers:
         temperature, top_p, top_k, max_frames, parallel, retries = settings[:6]
         script_mode = settings[6] if len(settings) > 6 and settings[6] else "Basic"
         # The sound slots, then the title, which names the output file.
-        sound_end = 7 + len(SOUNDSTAGE_SOUND_SLOT_INPUT_NAMES)
+        # Page calls always include the full suffix (title, cast names, timing, project).
+        # Short scripted calls still use the original fixed-width signature.
+        suffix = 1 + SOUNDSTAGE_VOICE_SLOTS + 2
+        sound_end = max(7 + len(SOUNDSTAGE_SOUND_SLOT_INPUT_NAMES), len(settings) - suffix)
         sound_slots = settings[7:sound_end]
         title = clean_title(settings[sound_end]) if len(settings) > sound_end else ""
         voices, names = self._soundstage_voices(slots)
