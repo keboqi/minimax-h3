@@ -124,11 +124,35 @@ async function restoreParts(scene) {
   }
 }
 
+async function probeRanges(path) {
+  if (!path) return false;
+  try {
+    const res = await fetch(path, {headers: {Range: "bytes=0-0"}});
+    const supported = res.status === 206;
+    await res.body?.cancel();
+    return supported;
+  } catch {
+    return false;
+  }
+}
+
+function withBaseHref(html) {
+  if (/<base\b/i.test(html)) return html;
+  const baseTag = `<base href="${new URL(".", location.href).href.replace(/"/g, "&quot;")}">`;
+  return /<head[^>]*>/i.test(html)
+    ? html.replace(/<head[^>]*>/i, (m) => `${m}${baseTag}`)
+    : `${baseTag}${html}`;
+}
+
 // Chrome cannot seek on hosts that ignore Range. Reuse a full response for the
 // soundtrack, but never wait for video clips or avatar textures to enable Play.
 async function soundtrack(scene) {
   const part = scene.parts?.[scene.audio];
-  if (part) return {url: await mediaUrl(scene.audio, part), ranges: false};
+  if (part) {
+    const url = await mediaUrl(scene.audio, part);
+    const unsplitClip = scene.shots?.find((s) => s.video_url && !scene.parts?.[s.video_url])?.video_url;
+    return {url, ranges: await probeRanges(unsplitClip)};
+  }
   const res = await fetch(scene.audio, {headers: {Range: "bytes=0-0"}});
   if (res.status === 206) {
     await res.body?.cancel();
@@ -164,10 +188,32 @@ function clipLoader(shots, parts, schedule) {
     if (pending.has(shot)) return true;
     pending.add(shot);
     if (!clips.has(path)) clips.set(path, mediaUrl(path, parts?.[path]));
+    const hfSource = shot.hyperframe_url;
+    const htmlPromise = hfSource ? get(hfSource).then((r) => r.text()) : null;
+    let settled = false;
+    let previewBlobUrl = null;
+    if (htmlPromise) {
+      // Mount the HyperFrame layout/animations immediately without referencing the unready clip URL.
+      htmlPromise.then((rawHtml) => {
+        if (settled) return;
+        const safeHtml = withBaseHref(rawHtml)
+          .replaceAll(`src="${path}"`, "")
+          .replace(/data-has-video="true"/g, 'data-has-video="false"');
+        previewBlobUrl = URL.createObjectURL(new Blob([safeHtml], {type: "text/html;charset=utf-8"}));
+        shot.hyperframe_url = previewBlobUrl;
+        schedule();
+      }).catch(() => {});
+    }
     clips.get(path).then(async (url) => {
-      if (shot.hyperframe_url) {
-        const html = await (await get(shot.hyperframe_url)).text();
-        shot.hyperframe_url = URL.createObjectURL(new Blob([html.replaceAll(path, url)], {type: "text/html;charset=utf-8"}));
+      if (htmlPromise) {
+        const rawHtml = await htmlPromise;
+        settled = true;
+        if (previewBlobUrl) URL.revokeObjectURL(previewBlobUrl);
+        shot.hyperframe_url = URL.createObjectURL(
+          new Blob([withBaseHref(rawHtml).replaceAll(path, url)], {type: "text/html;charset=utf-8"}),
+        );
+      } else {
+        settled = true;
       }
       shot.video_url = url;
       schedule();
@@ -1099,14 +1145,29 @@ async function start() {
     }
 
     const clip = frame.shot.video_url;
-    const waiting = clip && (ranges === null || loadClip(frame.shot, ranges));
+    const waiting = Boolean(clip && (ranges === null || loadClip(frame.shot, ranges)));
     if (ranges !== null && !audio.paused) loadClip(shots[frame.index + 1], ranges);
 
+    const mode = frame.shot.mode || "image";
+    const hfWaiting = waiting && (mode === "motion" || mode === "hybrid") && !frame.shot.hyperframe_url?.startsWith("blob:");
+    if (hfWaiting) {
+      layers.videoWrap.hidden = true;
+      if (mode === "motion") {
+        layers.back.style.visibility = "hidden";
+        layers.front.style.visibility = "hidden";
+      }
+      if (layers.hyperframe.dataset.src !== frame.shot.hyperframe_url) {
+        layers.hyperframe.hidden = true;
+      }
+    }
+    const stageFrameArg = (waiting && mode !== "motion" && mode !== "hybrid")
+      ? {...frame, shot: {...frame.shot, video: null, video_url: null}}
+      : frame;
     const interactArg = enabled
-      ? {...(interactor.getState(frame.shot) || {}), playing: !audio.paused, skipHyperframeSync: !!waiting}
-      : {playing: !audio.paused, skipHyperframeSync: !!waiting};
+      ? {...(interactor.getState(frame.shot) || {}), playing: !audio.paused, skipHyperframeSync: hfWaiting}
+      : {playing: !audio.paused, skipHyperframeSync: hfWaiting};
 
-    paintStage(layers, frame, enabled, (backend, hasEffects) => {
+    paintStage(layers, stageFrameArg, enabled, (backend, hasEffects) => {
       const inactive = frame.shot?.mode === "motion" ? "HyperFrame"
         : !fxState.effects_enabled ? "Off"
         : !enabled ? "Paused"

@@ -698,9 +698,18 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     button.disabled = true;
     button.textContent = "Packaging website…";
     try {
-      const file = window.showSaveFilePicker && await window.showSaveFilePicker({
-        suggestedName: filename, types: [{description: "Static website", accept: {"application/zip": [".zip"]}}],
-      });
+      let file = null;
+      if (typeof window.showSaveFilePicker === "function") {
+        try {
+          file = await window.showSaveFilePicker({
+            suggestedName: filename,
+            types: [{description: "Static website", accept: {"application/zip": [".zip"]}}],
+          });
+        } catch (pickerError) {
+          if (pickerError?.name === "AbortError") throw pickerError;
+          file = null;
+        }
+      }
       if (state.project?.name !== name) return;
       await flushStage();
       const response = await fetch(url, {method: "POST"});

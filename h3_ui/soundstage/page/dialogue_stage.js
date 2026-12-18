@@ -3,7 +3,7 @@
 
 import {createHostLoader} from "./host_loader.js";
 import {activeSpeech, recentSpeech} from "./stage.js";
-import {createUnifiedSubtitleRenderer, nextSubtitleWordChange} from "./subtitle_renderer.js";
+import {activeSoundCaptions, createUnifiedSubtitleRenderer, nextSubtitleWordChange} from "./subtitle_renderer.js";
 
 const NARRATOR_RE = /^(narrator|旁白|storyteller|story teller)$/i;
 const CONVERSATION_WINDOW_SEC = 18;
@@ -137,11 +137,12 @@ export function normalizeDialogueStyle(style) {
   return DIALOGUE_STYLES.includes(key) ? key : DEFAULT_DIALOGUE_STYLE;
 }
 
-/** Resolve the dialogue scene (cast, active lines, primary line, sounds) at a timestamp for any subtitle style. */
+/** Resolve the dialogue scene (cast, active lines, primary line, sounds, sfx) at a timestamp for any subtitle style. */
 export function resolveDialogueFrame(lines, avatarMap, time, style, {portrait = false, sounds = []} = {}) {
   const norm = normalizeDialogueStyle(style);
+  const sfx = norm === "caption" ? activeSoundCaptions(sounds, time) : [];
   if (styleUsesAvatars(norm)) {
-    return {...computeStageCast(lines, avatarMap, time, norm, {portrait}), sounds};
+    return {...computeStageCast(lines, avatarMap, time, norm, {portrait}), sounds, sfx};
   }
   const {lit, active} = activeSpeech(lines, time);
   const activeLines = [];
@@ -150,7 +151,7 @@ export function resolveDialogueFrame(lines, avatarMap, time, style, {portrait = 
   }
   const held = !activeLines.length && active >= 0 && lines[active].end + 0.6 > time;
   const primaryLine = activeLines.at(-1) ?? (held ? {index: active, line: lines[active]} : null);
-  return {cast: [], activeLines, primaryLine, sounds};
+  return {cast: [], activeLines, primaryLine, sounds, sfx};
 }
 
 export function detectCueReaction(text, cues = "") {
@@ -694,7 +695,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
       lastPerf = now;
       lastDrawSig = sceneSig;
       lastDrawTime = time;
-      nextWordChange = nextSubtitleWordChange(linesToShow.map((x) => x.line), time);
+      nextWordChange = nextSubtitleWordChange(linesToShow.map((x) => x.line), time, {style: normStyle, sounds});
       paintFrame(dt, playing);
     }
 

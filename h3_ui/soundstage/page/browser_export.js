@@ -412,9 +412,10 @@ export function createStageExportRenderer({
     const baseStatic = !animated && !fading && shotIsStatic(shot, enabled, focusOn);
     const cacheable = !dynamic && baseStatic;
     const held = cacheable && previous?.shot === shot && !previous.fading;
+    const sfxKey = scene?.sfx?.length ? scene.sfx.join("|") : "";
     // A lone subtitle without hosts looks identical during its post-speech hold.
     const dialogueKey = scene && !scene.cast.length && scene.activeLines.length <= 1
-      ? scene.primaryLine?.line ?? null
+      ? (sfxKey ? `${scene.primaryLine?.index ?? -1}:${sfxKey}` : (scene.primaryLine?.line ?? null))
       : scene;
     const changed = useUnifiedSubtitles
       ? animated || dialogueKey !== lastScene || time >= nextWordChange
@@ -433,7 +434,7 @@ export function createStageExportRenderer({
       if (previous?.index !== index) prefetch(index);
       await abortable(Promise.all(assets), signal);
     }
-    const showDialogue = Boolean(scene && (scene.cast.length || scene.primaryLine));
+    const showDialogue = Boolean(scene && (scene.cast.length || scene.primaryLine || scene.sfx?.length));
     if (showDialogue && !captions) captions = await createCaptionPass(gpu, width, height);
     if (dynamic && !dynamicPass) {
       dynamicPass = await createCaptionPass(gpu, width, height);
@@ -462,7 +463,7 @@ export function createStageExportRenderer({
       const wordLines = scene?.activeLines?.length
         ? scene.activeLines.map(e => e.line)
         : (scene?.primaryLine ? [scene.primaryLine.line] : []);
-      nextWordChange = nextSubtitleWordChange(wordLines, time);
+      nextWordChange = nextSubtitleWordChange(wordLines, time, {style: dialogueStyle, sounds});
     }
     previous = frame;
     signal?.throwIfAborted();
@@ -606,6 +607,7 @@ export async function openExportMuxTarget({
       const handle = await root.getFileHandle(fileName, {create: true});
       const writable = await handle.createWritable();
       if (writable instanceof FileSystemWritableFileStream) {
+        const cleanup = () => root.removeEntry(fileName).catch(() => {});
         return {
           mode: "opfs",
           fileName,
@@ -613,11 +615,14 @@ export async function openExportMuxTarget({
           fastStart: "fragmented",
           async finalize() {
             await writable.close();
-            return handle.getFile();
+            const file = await handle.getFile();
+            // Release the temporary OPFS entry after the browser download finishes reading the File.
+            setTimeout(cleanup, 60000).unref?.();
+            return file;
           },
           async abort() {
             try { await writable.abort?.(); } catch { /* ignore */ }
-            try { await root.removeEntry(fileName); } catch { /* ignore */ }
+            await cleanup();
           },
         };
       }

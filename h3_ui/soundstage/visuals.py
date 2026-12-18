@@ -537,7 +537,6 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
         scene is not None
         and isinstance(scene.dialogue, dict)
         and scene.dialogue.get("subtitles")
-        and str(scene.dialogue.get("subtitle_style") or "cinema").strip().lower() != "classic"
     )
     script = (
         None

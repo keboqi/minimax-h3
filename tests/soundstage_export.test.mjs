@@ -5,11 +5,12 @@ import {paintEffects, prepareStageEffects} from "../h3_ui/soundstage/page/effect
 import {readFileSync} from "node:fs";
 import {exportConfig, exportStats} from "../h3_ui/soundstage/page/export_settings.js";
 import {parseStillTransform} from "../h3_ui/soundstage/page/export_gpu.js";
-import {createDialogueExportRenderer, lineWordTokens, splitWrappablePieces} from "../h3_ui/soundstage/page/dialogue_export.js";
+import {createDialogueExportRenderer, lineWordTokens, nextSubtitleWordChange, splitWrappablePieces} from "../h3_ui/soundstage/page/dialogue_export.js";
 import {
   dialogueFontFamily,
   dialogueHighlightColors,
   isNarratorSpeaker,
+  resolveDialogueFrame,
   speakerAccentColor,
 } from "../h3_ui/soundstage/page/dialogue_stage.js";
 import {
@@ -397,4 +398,23 @@ test("refined subtitle styles render distinct VN tab, RPG non-duplicate header, 
   assert.ok(strokes.includes("Hello"));
   assert.equal(classicDraw.setConfig({subtitleStyle: "vn", dialogueOpacity: 50}), true);
   assert.equal(classicDraw.setConfig({subtitleStyle: "vn", dialogueOpacity: 50}), false);
+});
+
+test("Broadcast CC silent SFX badges and untimed Kinetic Pop word boundaries advance during export", () => {
+  const sounds = [{name: "rain", loop: true, start: 1.0, end: 6.0}];
+  const before = resolveDialogueFrame([], new Map(), 0.5, "caption", {sounds});
+  assert.deepEqual(before.sfx, []);
+  assert.equal(nextSubtitleWordChange([], 0.5, {style: "caption", sounds}), 1.0);
+
+  const during = resolveDialogueFrame([], new Map(), 1.2, "caption", {sounds});
+  assert.deepEqual(during.sfx, ["[♪ rain]"]);
+  assert.ok(Math.abs(nextSubtitleWordChange([], 1.2, {style: "caption", sounds}) - 3.501) < 1e-6);
+
+  const after = resolveDialogueFrame([], new Map(), 3.6, "caption", {sounds});
+  assert.deepEqual(after.sfx, []);
+
+  const untimed = {speaker: "Mia", text: "One two three", start: 0, end: 3};
+  assert.ok(Math.abs(nextSubtitleWordChange([untimed], 0.2, {style: "kinetic"}) - 1.0) < 1e-6);
+  assert.ok(Math.abs(nextSubtitleWordChange([untimed], 1.2, {style: "kinetic"}) - 2.0) < 1e-6);
+  assert.equal(nextSubtitleWordChange([untimed], 2.2, {style: "kinetic"}), Infinity);
 });

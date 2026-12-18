@@ -703,13 +703,13 @@ def _build_scene_assets(shots, images, *, stills_folder: Path | None = None,
 
         timeline.append(entry)
 
-    dialogue_active = bool(
-        isinstance(dialogue, dict)
-        and dialogue.get("subtitles")
+    dialogue_active = bool(isinstance(dialogue, dict) and dialogue.get("subtitles"))
+    uses_avatars = bool(
+        dialogue_active
         and str(dialogue.get("subtitle_style") or "cinema").strip().lower() != "classic"
     )
     avatar_store = None
-    if dialogue_active:
+    if uses_avatars:
         try:
             from h3_app.virtual_hosts import store as virtual_host_store
 
@@ -720,7 +720,7 @@ def _build_scene_assets(shots, images, *, stills_folder: Path | None = None,
             avatar_store = None
     avatar_tracks_body = (
         json.dumps(dialogue.get("avatar_tracks") or {}, separators=(",", ":")).encode("utf-8")
-        if dialogue_active
+        if uses_avatars
         else b"{}"
     )
 

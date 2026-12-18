@@ -146,12 +146,40 @@ export function splitWrappablePieces(token) {
   return parts.map((part) => ({text: part, start: token.start, end: token.end, isSpace: /^\s+$/.test(part)}));
 }
 
-export function nextSubtitleWordChange(lines, time) {
+export function nextSubtitleWordChange(lines, time, {style = "", sounds = null} = {}) {
   let next = Infinity;
   for (const wl of lines || []) {
-    for (const word of wl?.words?.items || []) {
-      if (word.start > time) next = Math.min(next, word.start);
-      if (word.end + 0.08 > time) next = Math.min(next, word.end + 0.08);
+    const items = wl?.words?.items;
+    if (Array.isArray(items) && items.length) {
+      for (const word of items) {
+        if (word.start > time) next = Math.min(next, word.start);
+        if (word.end + 0.08 > time) next = Math.min(next, word.end + 0.08);
+      }
+    } else if (style === "kinetic" && Number.isFinite(wl?.start) && Number.isFinite(wl?.end) && wl.end > wl.start) {
+      if (wl.start > time) {
+        next = Math.min(next, wl.start);
+      } else if (time < wl.end) {
+        const tokens = lineWordTokens(wl).flatMap(splitWrappablePieces).filter((p) => !p.isSpace);
+        if (tokens.length > 1) {
+          const dur = wl.end - wl.start;
+          const prog = Math.max(0, (time - wl.start) / dur);
+          const nextIdx = Math.floor(prog * tokens.length) + 1;
+          if (nextIdx < tokens.length) {
+            next = Math.min(next, wl.start + (nextIdx / tokens.length) * dur);
+          }
+        }
+      }
+    }
+  }
+  if (style === "caption" && Array.isArray(sounds)) {
+    for (const s of sounds) {
+      const start = Number(s?.start);
+      if (!Number.isFinite(start)) continue;
+      const isLoop = Boolean(s?.loop);
+      const rawEnd = Number.isFinite(Number(s?.end)) ? Number(s.end) : start + 2.4;
+      const end = isLoop ? start + 2.5 : Math.min(rawEnd, start + 3.2);
+      if (start > time) next = Math.min(next, start);
+      else if (end + 0.001 > time) next = Math.min(next, end + 0.001);
     }
   }
   return next;

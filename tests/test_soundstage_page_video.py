@@ -443,18 +443,25 @@ class SoundstagePageVideoTests(unittest.TestCase):
         endpoint = f"{API}/project/video/publish"
         self.assertEqual(self.client.post(endpoint, params=NAME).status_code, 400)
         projects, uploads, manifests = {}, {}, []
+        token_seq = 0
+        expired_once = False
 
         def request(method, url, *, headers, **kwargs):
+            nonlocal token_seq, expired_once
             path = url.split("/client/v4/")[1]
             asset = path.startswith("pages/assets/")
-            self.assertEqual(headers["Authorization"], "Bearer " + ("upload" if asset else "private"))
+            if asset and path.endswith("/upsert-hashes") and not expired_once:
+                expired_once = True
+                return SimpleNamespace(status_code=401, ok=False, text="expired")
+            self.assertEqual(headers["Authorization"], "Bearer " + (f"upload-{token_seq}" if asset else "private"))
             payload = kwargs.get("json")
             status = 200
             if path.endswith("/projects"):
                 self.assertNotIn(payload["name"], projects)
                 result = projects[payload["name"]] = dict(payload, subdomain="example.pages.dev")
             elif path.endswith("/upload-token"):
-                result = {"jwt": "upload"}
+                token_seq += 1
+                result = {"jwt": f"upload-{token_seq}"}
             elif path.endswith("/check-missing"):
                 result = [key for key in payload["hashes"] if key not in uploads]
             elif path.endswith("/upload"):
@@ -1043,6 +1050,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
             self.assertEqual(finished["rendered_seconds"], 8.0)
             self.assertEqual(self.project()["video_run"]["elapsed_seconds"], finished["elapsed_seconds"])
             self.assertIn("frame_batches", encode.call_args.kwargs)
+            self.assertIsNone(encode.call_args.kwargs.get("subtitles"))
             latest = self.project()["video"]["latest"]
             self.assertEqual(latest["effects_revision"], expected["effects_revision"])
 
@@ -1055,6 +1063,7 @@ class SoundstagePageVideoTests(unittest.TestCase):
             self.ok(self.client.post(f"{API}/project/video/save", params=NAME, json={"include_effects": False}))
             self.assertIsNone(self.wait()["error"])
             self.assertNotIn("frame_batches", encode.call_args.kwargs)
+            self.assertTrue(encode.call_args.kwargs.get("subtitles"))
             self.assertIsNone(self.project()["video"]["latest"]["effects_revision"])
 
     def test_script_effects_follow_the_spoken_or_estimated_clock(self):

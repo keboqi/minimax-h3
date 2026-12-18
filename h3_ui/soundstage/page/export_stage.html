@@ -48,6 +48,7 @@
   document.querySelector(".stills").append(layers.back, layers.front, layers.overlay, layers.hyperframe, layers.videoWrap);
 
   let timeline = null;
+  let stageSounds = [];
   let prefetchUpcoming = () => {};
   let lastShot = null;
   let lastBackground = null;
@@ -63,16 +64,22 @@
       dialogueState.avatarMap,
       time,
       dialogueState.style,
-      {portrait: dialogueState.portrait},
+      {portrait: dialogueState.portrait, sounds: stageSounds},
     );
     const animated = castInfo.cast.some(entry => dialogueState.puppets.has(entry.avatarId));
+    const sfxKey = castInfo.sfx?.length ? castInfo.sfx.join("|") : "";
     const dialogueKey = !castInfo.cast.length && castInfo.activeLines.length <= 1
-      ? castInfo.primaryLine?.line ?? null
+      ? (sfxKey ? `${castInfo.primaryLine?.index ?? -1}:${sfxKey}` : (castInfo.primaryLine?.line ?? null))
       : castInfo;
     const wordLines = castInfo.activeLines?.length
       ? castInfo.activeLines.map(e => e.line)
       : (castInfo.primaryLine ? [castInfo.primaryLine.line] : []);
-    return {castInfo, animated, dialogueKey, nextWordChange: nextSubtitleWordChange(wordLines, time)};
+    return {
+      castInfo,
+      animated,
+      dialogueKey,
+      nextWordChange: nextSubtitleWordChange(wordLines, time, {style: dialogueState.style, sounds: stageSounds}),
+    };
   }
 
   function iframeHasVisibleVideo(iframe) {
@@ -92,37 +99,40 @@
     overlay.style.display = "none";
     overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
     const style = normalizeDialogueStyle(dialogue?.subtitle_style);
-    if (dialogue && dialogue.subtitles && styleUsesAvatars(style)) {
+    if (dialogue && dialogue.subtitles) {
       const lines = Array.isArray(dialogue.lines) ? dialogue.lines : [];
       const speakers = Array.isArray(dialogue.speakers) ? dialogue.speakers : [];
-      const roster = dialogueRoster(lines, speakers);
+      const useAvatars = styleUsesAvatars(style);
+      const roster = useAvatars ? dialogueRoster(lines, speakers) : {avatarMap: new Map(), ids: new Set()};
       const puppets = new Map();
-      const Avatar = globalThis.H3PodcastAvatar;
-      const loaders = [];
-      if (Avatar?.loadPuppet && roster.ids.size) {
-        const useSmall = width < 1920;
-        for (const id of roster.ids) {
+      let tracks = dialogue.avatar_tracks || null;
+      if (useAvatars) {
+        const Avatar = globalThis.H3PodcastAvatar;
+        const loaders = [];
+        if (Avatar?.loadPuppet && roster.ids.size) {
+          const useSmall = width < 1920;
+          for (const id of roster.ids) {
+            loaders.push((async () => {
+              try {
+                const puppet = await Avatar.loadPuppet(id, "/api", useSmall);
+                if (puppet) {
+                  await puppet.ensureExpressions?.();
+                  puppets.set(id, puppet);
+                }
+              } catch {}
+            })());
+          }
+        }
+        if (!tracks && roster.ids.size) {
           loaders.push((async () => {
             try {
-              const puppet = await Avatar.loadPuppet(id, "/api", useSmall);
-              if (puppet) {
-                await puppet.ensureExpressions?.();
-                puppets.set(id, puppet);
-              }
+              const res = await fetch("/api/avatar-tracks");
+              if (res.ok) tracks = await res.json();
             } catch {}
           })());
         }
+        if (loaders.length) await Promise.all(loaders);
       }
-      let tracks = dialogue.avatar_tracks || null;
-      if (!tracks && roster.ids.size) {
-        loaders.push((async () => {
-          try {
-            const res = await fetch("/api/avatar-tracks");
-            if (res.ok) tracks = await res.json();
-          } catch {}
-        })());
-      }
-      if (loaders.length) await Promise.all(loaders);
       const drawDialogue = createDialogueExportRenderer({
         video: dialogue,
         tracks,
@@ -143,7 +153,8 @@
   }
 
   window.prepareStage = async ({shots, sounds, dialogue}) => {
-    timeline = stageTimeline(shots, sounds);
+    stageSounds = Array.isArray(sounds) ? sounds : [];
+    timeline = stageTimeline(shots, stageSounds);
     prefetchUpcoming = createLookaheadPrefetcher(timeline, true);
     lastShot = null;
     lastBackground = null;
@@ -194,7 +205,8 @@
         return "REUSE";
       }
       paintStage(layers, frame, true, undefined, {skipHyperframeSync: true});
-      if (dialogueState && dlg.castInfo) {
+      const hasDialogue = Boolean(dlg.castInfo && (dlg.castInfo.cast.length || dlg.castInfo.primaryLine || dlg.castInfo.sfx?.length));
+      if (dialogueState && hasDialogue) {
         overlay.style.display = "block";
         overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
         dialogueState.drawDialogue(overlayCtx, time, dlg.castInfo);
@@ -218,7 +230,7 @@
     }
     overlay.style.display = "none";
     compositeStage(ctx, layers, frame, true);
-    if (dialogueState && dlg.castInfo) {
+    if (dialogueState && dlg.castInfo && (dlg.castInfo.cast.length || dlg.castInfo.primaryLine || dlg.castInfo.sfx?.length)) {
       dialogueState.drawDialogue(ctx, time, dlg.castInfo);
     }
     lastRenderedState = {

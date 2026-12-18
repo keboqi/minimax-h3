@@ -2133,7 +2133,22 @@ test("export_gpu createStillPass caches CSS transform matrices and skips redunda
     value: class FakeMatrix {
       constructor() { this.a = 1; this.b = 0; this.c = 0; this.d = 1; this.e = 0; this.f = 0; }
       inverse() { return this; }
-      translateSelf(dx, dy) { this.e += dx; this.f += dy; return this; }
+      translateSelf(dx, dy = 0) {
+        this.e += this.a * dx + this.c * dy;
+        this.f += this.b * dx + this.d * dy;
+        return this;
+      }
+      scaleSelf(sx, sy = sx) {
+        this.a *= sx; this.b *= sx; this.c *= sy; this.d *= sy;
+        return this;
+      }
+      rotateSelf(deg) {
+        const r = deg * Math.PI / 180, cos = Math.cos(r), sin = Math.sin(r);
+        const {a, b, c, d} = this;
+        this.a = a * cos + c * sin; this.b = b * cos + d * sin;
+        this.c = -a * sin + c * cos; this.d = -b * sin + d * cos;
+        return this;
+      }
     },
     configurable: true,
   });
@@ -2183,20 +2198,30 @@ test("export_gpu createStillPass caches CSS transform matrices and skips redunda
   const back = {naturalWidth: 1280, naturalHeight: 720, src: "a.jpg", style: {transform: "scale(1.04)", opacity: "1"}};
   const front = {naturalWidth: 1280, naturalHeight: 720, src: "b.jpg", style: {transform: "none", opacity: "0.5"}};
 
+  // Standard camera transforms are parsed directly via parseStillTransform without getComputedStyle.
   pass.draw({back, front}, false);
-  assert.equal(computedStyleCalls, 1);
+  assert.equal(computedStyleCalls, 0);
   assert.equal(uniformWrites, 1);
 
   // Identical transform & opacity on next frame skips both getComputedStyle and writeBuffer!
   pass.draw({back, front}, false);
-  assert.equal(computedStyleCalls, 1);
+  assert.equal(computedStyleCalls, 0);
   assert.equal(uniformWrites, 1);
 
-  // Changing transform recomputes matrix and updates uniform buffer.
+  // Changing transform recomputes matrix and updates uniform buffer without getComputedStyle.
   back.style.transform = "scale(1.06)";
   pass.draw({back, front}, false);
-  assert.equal(computedStyleCalls, 2);
+  assert.equal(computedStyleCalls, 0);
   assert.equal(uniformWrites, 2);
+
+  // Non-camera CSS transforms fall back to getComputedStyle once and remain cached across frames.
+  back.style.transform = "skewX(4deg)";
+  pass.draw({back, front}, false);
+  assert.equal(computedStyleCalls, 1);
+  assert.equal(uniformWrites, 3);
+  pass.draw({back, front}, false);
+  assert.equal(computedStyleCalls, 1);
+  assert.equal(uniformWrites, 3);
   pass.close();
 });
 

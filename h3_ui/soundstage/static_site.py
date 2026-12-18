@@ -22,6 +22,28 @@ MODULES = (
 )
 # Leave headroom under Cloudflare Pages' 25 MiB individual asset limit.
 PART_SIZE = 24 * 1024 * 1024
+_MEDIA_MIMES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+}
+_MIME_SUFFIXES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/avif": ".avif",
+}
 
 
 def _json(value):
@@ -56,7 +78,7 @@ def _avatars(archive, dialogue, runtime):
             def texture(ref):
                 if ref not in textures:
                     data, mime = store.read_texture_bytes(key, ref)
-                    suffix = mimetypes.guess_extension(mime) or ".png"
+                    suffix = _MIME_SUFFIXES.get((mime or "").split(";", 1)[0].strip().lower()) or mimetypes.guess_extension(mime) or ".png"
                     textures[ref] = f"{len(textures)}{suffix}"
                     archive.writestr(f"{base}/tex/{textures[ref]}", data)
                 return textures[ref]
@@ -111,8 +133,7 @@ def build_site(target, *, title, audio, video, timeline, dialogue, folder, runti
             if path in paths:
                 return paths[path]
             suffix = path.suffix.lower()
-            if suffix not in {".jpg", ".jpeg", ".png", ".webp", ".avif", ".mp3", ".wav", ".m4a",
-                              ".ogg", ".flac", ".mp4", ".webm", ".m4v", ".mov"} or not path.is_file():
+            if suffix not in _MEDIA_MIMES or not path.is_file():
                 raise H3Error(f"Missing or unsupported stage asset: {path.name}")
             name = paths[path] = f"media/{len(paths)}{suffix}"
             if path.stat().st_size <= PART_SIZE:
@@ -123,7 +144,7 @@ def build_site(target, *, title, audio, video, timeline, dialogue, folder, runti
                     while chunk := stream.read(PART_SIZE):
                         chunks.append(f"{name}.{len(chunks)}.bin")
                         archive.writestr(chunks[-1], chunk)
-                parts[name] = {"files": chunks, "type": mimetypes.guess_type(name)[0] or "application/octet-stream"}
+                parts[name] = {"files": chunks, "type": _MEDIA_MIMES.get(suffix) or mimetypes.guess_type(name)[0] or "application/octet-stream"}
             return name
 
         mix = add(audio)

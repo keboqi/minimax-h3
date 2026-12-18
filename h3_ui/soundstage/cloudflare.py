@@ -23,6 +23,35 @@ def credentials():
     return account, token
 
 
+_ASSET_MIMES = {
+    ".html": "text/html",
+    ".css": "text/css",
+    ".js": "application/javascript",
+    ".mjs": "application/javascript",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".bin": "application/octet-stream",
+}
+
+
+class _AccessDeniedError(H3Error):
+    pass
+
+
 def _request(session, path, token, *, allow_missing=False, **kwargs):
     # Never forward provider response bodies, credentials or request exceptions to the UI.
     try:
@@ -33,7 +62,7 @@ def _request(session, path, token, *, allow_missing=False, **kwargs):
         if allow_missing and response.status_code == 404:
             return None
         if response.status_code in (401, 403):
-            raise H3Error("Cloudflare denied access. Check the account ID and Pages Edit permission.")
+            raise _AccessDeniedError("Cloudflare denied access. Check the account ID and Pages Edit permission.")
         if response.status_code == 429:
             raise H3Error("Cloudflare rate limit reached. Try publishing again later.")
         body = response.json()
@@ -44,11 +73,22 @@ def _request(session, path, token, *, allow_missing=False, **kwargs):
     raise H3Error(f"Cloudflare Pages rejected the request (HTTP {response.status_code}).")
 
 
-def _upload(session, archive, jwt):
+def _upload(session, archive, fetch_jwt):
     try:
         from blake3 import blake3
     except ImportError:
         raise H3Error("Install blake3 on the Soundstage server to publish to Cloudflare.") from None
+
+    jwt = fetch_jwt()
+
+    def asset_request(path, **kwargs):
+        nonlocal jwt
+        try:
+            return _request(session, path, jwt, **kwargs)
+        except _AccessDeniedError:
+            # Cloudflare upload JWTs are short-lived; refresh once on large multi-batch uploads.
+            jwt = fetch_jwt()
+            return _request(session, path, jwt, **kwargs)
 
     manifest = {}
     files = {}
@@ -68,7 +108,7 @@ def _upload(session, archive, jwt):
 
     yield {"stage": "Checking Cloudflare cache"}
     hashes = {"hashes": list(files)}
-    missing = _request(session, "/pages/assets/check-missing", jwt, json=hashes)
+    missing = asset_request("/pages/assets/check-missing", json=hashes)
     if not isinstance(missing, list):
         raise H3Error("Cloudflare did not return an asset list.")
     uploaded = sent = 0
@@ -84,25 +124,24 @@ def _upload(session, archive, jwt):
     for key in missing:
         entry = files[key]
         if batch and (size + entry.file_size > 12 * 1024 * 1024 or len(batch) >= 100):
-            _request(session, "/pages/assets/upload", jwt, json=batch)
+            asset_request("/pages/assets/upload", json=batch)
             uploaded += len(batch)
             sent += size
             yield progress()
             batch.clear()
             size = 0
-        mime = mimetypes.guess_type(entry.filename)[0] or "application/octet-stream"
-        if entry.filename.endswith(".js"):
-            mime = "application/javascript"
+        suffix = PurePosixPath(entry.filename).suffix.lower()
+        mime = _ASSET_MIMES.get(suffix) or mimetypes.guess_type(entry.filename)[0] or "application/octet-stream"
         batch.append({"key": key, "value": base64.b64encode(archive.read(entry)).decode("ascii"),
                       "metadata": {"contentType": mime}, "base64": True})
         size += entry.file_size
     if batch:
-        _request(session, "/pages/assets/upload", jwt, json=batch)
+        asset_request("/pages/assets/upload", json=batch)
         uploaded += len(batch)
         sent += size
         yield progress()
     yield {"stage": "Finalizing assets", "cached": len(files) - len(missing)}
-    _request(session, "/pages/assets/upsert-hashes", jwt, json=hashes)
+    asset_request("/pages/assets/upsert-hashes", json=hashes)
     return manifest
 
 
@@ -119,8 +158,7 @@ def publish_events(stream, site, account, token):
         domain = project["subdomain"]
         if not re.fullmatch(r"[a-z0-9-]+\.pages\.dev", domain):
             raise H3Error("Cloudflare did not return a Pages domain.")
-        jwt = _request(session, path + "/upload-token", token)["jwt"]
-        manifest = yield from _upload(session, archive, jwt)
+        manifest = yield from _upload(session, archive, lambda: _request(session, path + "/upload-token", token)["jwt"])
         yield {"stage": "Creating deployment"}
         deployment = _request(session, path + "/deployments", token, files={
             "manifest": (None, json.dumps(manifest)), "branch": (None, project["production_branch"]),

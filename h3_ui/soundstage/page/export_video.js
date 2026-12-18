@@ -3,7 +3,7 @@
 function openClip(url, trim) {
   let opaque = false, duration;
   function clipTime(time) {
-    return Math.min(time % duration, duration - 0.04);
+    return Math.max(0, Math.min(time % duration, duration - 0.1));
   }
   let input, sink, samples, current, pending, closed = false, failed = false;
   function reset() {
@@ -21,15 +21,10 @@ function openClip(url, trim) {
     // A speculative read can fail before the next frame asks for it.
     return samples.next().catch(error => ({error}));
   }
-  async function advance(time) {
-    // Allow for rounding WebCodecs timestamps to microseconds.
-    const target = time + 0.000001;
-    if (current && Math.abs(current.timestamp - time) <= 0.000001) return current;
-    if (!samples || target < current.timestamp || target > current.timestamp + 1) {
-      reset();
-      samples = sink.samples(target);
-      pending = pull();
-    }
+  async function seekSamples(fromTime, target) {
+    reset();
+    samples = sink.samples(fromTime);
+    pending = pull();
     while (pending) {
       const result = await pending;
       if (closed) return;
@@ -42,7 +37,35 @@ function openClip(url, trim) {
       current?.close();
       current = result.value;
       pending = pull();
-      if (current.timestamp >= time - 0.000001) break;
+      if (current.timestamp >= target - 0.000002) break;
+    }
+  }
+  async function advance(time) {
+    // Allow for rounding WebCodecs timestamps to microseconds.
+    const target = time + 0.000001;
+    if (current && Math.abs(current.timestamp - time) <= 0.000001) return current;
+    if (!samples || target < current.timestamp || target > current.timestamp + 1) {
+      await seekSamples(target, target);
+      if (closed) return;
+      if (!current && target > 0) {
+        await seekSamples(Math.max(0, target - 0.25), target);
+        if (closed) return;
+      }
+    } else {
+      while (pending) {
+        const result = await pending;
+        if (closed) return;
+        if (result.error) throw result.error;
+        if (result.done) {
+          pending = null;
+          break;
+        }
+        if (current && result.value.timestamp > target) break;
+        current?.close();
+        current = result.value;
+        pending = pull();
+        if (current.timestamp >= time - 0.000001) break;
+      }
     }
     if (!current) throw new Error("No video sample");
     return current;

@@ -795,7 +795,7 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
                                 orientation=settings["orientation"])
         dialogue_cfg = dialogue_export_config(data, settings, mix_settings, timeline=mix_timeline)
         scene_stills = stills
-        if dialogue_cfg is not None and not settings["effects_enabled"] and stills and stills.get("shots"):
+        if not settings["effects_enabled"] and stills and stills.get("shots"):
             scene_stills = {
                 **stills,
                 "shots": [
@@ -803,6 +803,15 @@ def video_payload(name: str, data: dict, result, export, *, store=None, result_s
                     for s in stills["shots"]
                 ],
             }
+        if (
+            dialogue_cfg is None
+            and settings["subtitles"]
+            and scene_stills
+            and any(_shot_needs_browser_stage(s) for s in scene_stills.get("shots") or ())
+        ):
+            dialogue_cfg = dialogue_export_config(
+                data, settings, mix_settings, timeline=mix_timeline, always_include=True,
+            )
         scene = effect_scene(scene_stills, mix_settings, timeline=mix_timeline, dialogue=dialogue_cfg)
         logging.getLogger(__name__).debug(
             "soundstage video bind_ms=%.2f plan_ms=%.2f inventory_ms=%.2f enrichment_ms=%.2f "
@@ -1573,6 +1582,15 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                         for s in stills_data["shots"]
                     ],
                 }
+            if (
+                dialogue_cfg is None
+                and settings["subtitles"]
+                and stills_data
+                and any(_shot_needs_browser_stage(s) for s in stills_data.get("shots") or ())
+            ):
+                dialogue_cfg = dialogue_export_config(
+                    data, settings, mix_settings, timeline=mix_timeline, include_tracks=False, always_include=True,
+                )
             return effect_scene(
                 stills_data,
                 mix_settings,
