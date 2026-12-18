@@ -387,9 +387,6 @@ export function startWorkspace() {
       if (run?.kind === "save" && !run.error && run.elapsed_seconds != null) {
         toast(run.status + " · " + exportStats(clock, run.elapsed_seconds, run.rendered_seconds));
       } else toastEnded(run);
-      if (before.kind === "draw" && !project.video_run?.error && project.video?.stills?.revision !== hadStills) {
-        window.scrollTo({top: 0, behavior: "smooth"});
-      }
     }
     loadVideoSource();
     renderVideo();
@@ -824,14 +821,35 @@ export function startWorkspace() {
   playback.observe(mixAudio);
   playback.observe(mixVideo);
 
-  function seek(time, play = false) {
-    if (!state.project?.result) return;
-    mix.currentTime = Math.max(0, time);
-    if (play) playback.play();
-    sync();
+  function scrollLineIntoView(index, {behavior = "smooth"} = {}) {
+    if (state.screen !== "mix" || index < 0) return false;
+    const list = $("lines");
+    const row = list?.querySelector?.(`.line[data-line="${index}"]`);
+    if (!list || !row) return false;
+    const listRect = list.getBoundingClientRect?.();
+    const rowRect = row.getBoundingClientRect?.();
+    let rowTop, rowHeight;
+    if (listRect && rowRect && listRect.height > 0) {
+      rowTop = list.scrollTop + (rowRect.top - listRect.top);
+      rowHeight = rowRect.height;
+    } else {
+      rowTop = row.offsetTop - list.offsetTop;
+      rowHeight = row.offsetHeight;
+    }
+    const top = Math.max(0, rowTop - (list.clientHeight - rowHeight) / 2);
+    list.scrollTo?.({top, behavior});
+    return true;
   }
 
-  function pick(index, {seek: andSeek = false} = {}) {
+  function seek(time, play = false, {scroll = true, behavior = "smooth"} = {}) {
+    if (!state.project?.result) return;
+    const targetTime = Math.max(0, time);
+    mix.currentTime = targetTime;
+    if (play) playback.play();
+    sync({scrollToLine: scroll, scrollBehavior: behavior, seekTime: targetTime});
+  }
+
+  function pick(index, {seek: andSeek = false, scroll = true} = {}) {
     const result = state.project.result;
     if (!result || !result.lines[index]) return;
     state.picked = index;
@@ -843,7 +861,12 @@ export function startWorkspace() {
     layout.selectMixTab("mix-tab-line");
     renderInspector();
     renderActions();
-    if (andSeek) seek(result.lines[index].start);
+    if (andSeek) {
+      seek(result.lines[index].start, false, {scroll: false});
+      if (scroll && scrollLineIntoView(index)) lastScrolledActive = index;
+    } else if (scroll && scrollLineIntoView(index)) {
+      lastScrolledActive = index;
+    }
   }
 
   function takeUrl(take) {
@@ -864,6 +887,8 @@ export function startWorkspace() {
   }
 
   let lastActive = -1;
+  let lastScrolledActive = -1;
+  let wasMixPlaying = false;
   let lastLit, lastLanes, lastCompact, lastRow;
   let playingRows = [];
   function syncMiniPlayer() {
@@ -883,7 +908,10 @@ export function startWorkspace() {
     if (clk) clk.textContent = playback.status() || `${clock(mix.currentTime || 0)} / ${clock(result.duration || mix.duration || 0)}`;
   }
 
-  function sync() {
+  function sync(options = null) {
+    const scrollToLine = Boolean(options && typeof options === "object" && "scrollToLine" in options && options.scrollToLine);
+    const scrollBehavior = (options && typeof options === "object" && options.scrollBehavior) || "smooth";
+    const seekTime = options && typeof options === "object" && typeof options.seekTime === "number" ? options.seekTime : null;
     const result = state.project?.result;
     syncMiniPlayer();
     if (!result) return;
@@ -969,12 +997,23 @@ export function startWorkspace() {
         }
       }
       for (const row of playingRows) highlightWords(row, time);
-      if (active >= 0 && active !== lastActive && !mix.paused && $("follow").checked) {
-        const row = list.querySelector(`.line[data-line="${active}"]`);
-        if (row) list.scrollTo({top: row.offsetTop - list.offsetTop - (list.clientHeight - row.offsetHeight) / 2, behavior: "smooth"});
+      const playingNow = !mix.paused;
+      if (scrollToLine) {
+        const target = seekTime != null ? activeSpeech(result.lines, seekTime).active : active;
+        if (target >= 0 && scrollLineIntoView(target, {behavior: scrollBehavior})) {
+          lastScrolledActive = target;
+        }
+      } else if (playingNow && $("follow")?.checked && active >= 0 && (active !== lastScrolledActive || !wasMixPlaying)) {
+        if (scrollLineIntoView(active, {behavior: "smooth"})) {
+          lastScrolledActive = active;
+        }
       }
+      wasMixPlaying = playingNow;
+    } else {
+      lastRow = undefined;
+      lastScrolledActive = -1;
+      wasMixPlaying = false;
     }
-    if (state.screen !== "mix") lastRow = undefined;
     lastLit = lit;
     lastActive = state.screen === "mix" ? active : -1;
     paintStills(time);
@@ -1042,6 +1081,16 @@ export function startWorkspace() {
       for (const event of events) element.addEventListener(event, sync);
     }
   }
+  $("follow")?.addEventListener("change", () => {
+    if (!$("follow").checked || state.screen !== "mix") return;
+    lastScrolledActive = -1;
+    const result = state.project?.result;
+    if (!result) return;
+    const {active} = activeSpeech(result.lines, mix.currentTime || 0);
+    if (active >= 0 && scrollLineIntoView(active, {behavior: "smooth"})) {
+      lastScrolledActive = active;
+    }
+  });
 
   // -- Projects and runs -----------------------------------------------------
   let projectLoad = 0;
@@ -1051,6 +1100,8 @@ export function startWorkspace() {
   function loadMixAudio(name, result) {
     loadedMixVersion = result?.version;
     lastLit = lastLanes = lastCompact = lastRow = undefined;
+    lastScrolledActive = -1;
+    wasMixPlaying = false;
     playingRows = [];
     const caption = $("video-caption");
     if (caption) delete caption.dataset.line;
@@ -2254,10 +2305,7 @@ export function startWorkspace() {
     pick(index, {seek: true});
     const list = $("lines");
     const row = list?.querySelector?.(`.line[data-line="${index}"]`);
-    if (row) {
-      list.scrollTo?.({top: Math.max(0, row.offsetTop - list.offsetTop - (list.clientHeight - row.offsetHeight) / 2), behavior: "smooth"});
-      row.focus?.({preventScroll: true});
-    }
+    if (row) row.focus?.({preventScroll: true});
   }
 
   function openSound(index) {

@@ -142,8 +142,11 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
       // Bring the picked row into the list's view without moving the page.
       const activeList = $("shot-list");
       const item = activeList?.querySelector(`.shot-row[data-shot="${index}"]`);
-      if (item && (item.offsetTop < activeList.scrollTop || item.offsetTop + item.offsetHeight > activeList.scrollTop + activeList.clientHeight)) {
-        activeList.scrollTo({top: item.offsetTop - activeList.offsetTop - 8, behavior: "smooth"});
+      if (item) {
+        const itemTop = item.offsetTop - activeList.offsetTop;
+        if (itemTop < activeList.scrollTop || itemTop + item.offsetHeight > activeList.scrollTop + activeList.clientHeight) {
+          activeList.scrollTo({top: Math.max(0, itemTop - 8), behavior: "smooth"});
+        }
       }
     }
     for (const clip of document.querySelectorAll("#lanes [data-shot], #compact-lanes [data-shot]")) {
@@ -912,13 +915,16 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
                   }))))]);
   }
 
+  let lastInspectorShot = -1;
   function renderInspector(rows) {
     const video = state.project.video;
     const box = $("shot-inspector");
     box.hidden = !rows.length;
-    if (box.hidden) return;
+    if (box.hidden) { lastInspectorShot = -1; return; }
     if (!rows[state.shotPick]) state.shotPick = 0;
     const row = rows[state.shotPick];
+    const prevBodyScroll = row.index === lastInspectorShot ? (box.querySelector?.(".shot-inspector-body")?.scrollTop ?? 0) : 0;
+    lastInspectorShot = row.index;
     const mode = row.mode || "image";
     const busy = videoRunning();
     const presets = state.boot.video.effect_presets || {};
@@ -1073,6 +1079,8 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
                          onclick: () => motionStudio.openMotionStudio(row.index, {tab: "video"})}, "Open Motion Studio")
           : h("button", {type: "button", class: "btn btn-primary", disabled: busy || !canDraw() || (video.timing_pending && !state.project.result && !isApiEngine(video.engine)),
                          onclick: () => drawImages([row.index])}, draw)));
+    const nextBody = box.querySelector?.(".shot-inspector-body");
+    if (nextBody && prevBodyScroll > 0) nextBody.scrollTop = prevBodyScroll;
   }
 
   function pickStyle(name) {
@@ -1388,6 +1396,8 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     dialog.querySelector(".style-body").scrollTop = scroll;
   }
 
+  let lastIllustrateView = null;
+  let lastShotFilter = null;
   function renderIllustrate({patch = false} = {}) {
     const screen = $("screen-illustrate");
     const video = state.project.video;
@@ -1399,6 +1409,13 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     const rows = plan.rows;
     const warnings = plan.subjects.filter((item) => item.conflicts?.length).length;
     const looks = state.illustrateView === "looks";
+    const nextView = looks ? "looks" : "shots";
+    const nextFilter = state.shotFilter || "all";
+    const prevScroller = looks ? main.querySelector?.(".looks") : $("shot-list");
+    const shouldPreserveScroll = nextView === lastIllustrateView && (looks || nextFilter === lastShotFilter);
+    const prevScrollTop = shouldPreserveScroll && prevScroller ? prevScroller.scrollTop : 0;
+    lastIllustrateView = nextView;
+    lastShotFilter = nextFilter;
     const views = h("div", {class: "seg", role: "group", "aria-label": "Illustrate view"},
       h("button", {type: "button", "aria-pressed": String(!looks), onclick: () => { state.illustrateView = "shots"; renderIllustrate(); }},
         rows.length ? `Shot plan · ${rows.length}` : "Shot plan"),
@@ -1424,6 +1441,8 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
               }, "Generate every video again") : null,
               h("button", {type: "button", disabled: videoRunning() || !canDraw() || (!state.project.result && !isApiEngine(video.engine)),
                 title: "Draw every shot from scratch, with new portraits", onclick: () => drawImages("all")}, "Draw every shot again"))) : null)), body);
+    const nextScroller = looks ? main.querySelector?.(".looks") : $("shot-list");
+    if (nextScroller && prevScrollTop > 0) nextScroller.scrollTop = prevScrollTop;
     renderInspector(rows);
     renderSettings({patch});
   }

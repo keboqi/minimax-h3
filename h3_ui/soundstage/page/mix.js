@@ -1088,11 +1088,11 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     const ruler = h("div", {class: "ruler num", "aria-hidden": "true", title: "Drag ruler to scrub"});
     renderRuler();
     const lanesBox = h("div", {class: "lanes", id: "lanes"}, tracks, h("span", {class: "playhead", id: "playhead", hidden: true}));
-    const seekFromEvent = (event, target) => {
+    const seekFromEvent = (event, target, {behavior = "smooth"} = {}) => {
       const rect = target.getBoundingClientRect();
       if (!rect.width || duration <= 0) return;
       const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-      seek(ratio * duration);
+      seek(ratio * duration, false, {behavior});
     };
     const bindScrub = (el) => {
       let dragging = false;
@@ -1102,7 +1102,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         el.setPointerCapture?.(event.pointerId);
         seekFromEvent(event, el);
       });
-      el.addEventListener("pointermove", (event) => { if (dragging) seekFromEvent(event, el); });
+      el.addEventListener("pointermove", (event) => { if (dragging) seekFromEvent(event, el, {behavior: "auto"}); });
       const endDrag = (event) => { if (dragging) { dragging = false; el.releasePointerCapture?.(event.pointerId); } };
       el.addEventListener("pointerup", endDrag);
       el.addEventListener("pointercancel", endDrag);
@@ -1287,7 +1287,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
           compactDrag.moved = true;
           compactLanesBox.setPointerCapture?.(compactDrag.id);
         }
-        if (compactDrag.moved) seekFromEvent(event, compactLanesBox);
+        if (compactDrag.moved) seekFromEvent(event, compactLanesBox, {behavior: "auto"});
       });
       const endCompactDrag = () => {
         if (!compactDrag) return;
@@ -1474,7 +1474,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       return h("li", {},
         h("button", {type: "button", class: "line", "data-line": index, "aria-pressed": String(index === state.picked),
                      title: "Double-click to view on timeline",
-                     onclick: () => { pickedSound = null; pick(index, {seek: true}); },
+                     onclick: () => { pickedSound = null; pick(index, {seek: true, scroll: false}); },
                      ondblclick: (event) => {
                        event.stopPropagation();
                        event.preventDefault();
