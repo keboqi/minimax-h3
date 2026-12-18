@@ -142,7 +142,7 @@ export async function createStillPass({device, format}, width, height) {
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext("webgpu");
-  ctx.configure({device, format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC});
+  ctx.configure({device, format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST});
   const module = device.createShaderModule({code: `
     struct Camera { x: vec4f, y: vec4f };
     @group(0) @binding(0) var image: texture_2d<f32>;
@@ -213,6 +213,15 @@ export async function createStillPass({device, format}, width, height) {
     return slot.group;
   }
   return {
+    // An opaque, native-size video covers the entire underlay. Copy it
+    // straight to the output texture before blending graphics and captions.
+    video(sample) {
+      const frame = sample.toVideoFrame();
+      try {
+        device.queue.copyExternalImageToTexture({source: frame}, {texture: ctx.getCurrentTexture()}, [width, height]);
+      } finally { frame.close(); }
+      return canvas;
+    },
     draw({back, front}, fading) {
       const encoder = device.createCommandEncoder();
       const pass = encoder.beginRenderPass({colorAttachments: [{view: ctx.getCurrentTexture().createView(),

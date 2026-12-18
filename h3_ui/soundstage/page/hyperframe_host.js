@@ -66,7 +66,7 @@ function ensureIframeVideoReady(iframe, localTime, reader) {
     const inWindow = localTime >= start - 0.001 && localTime <= start + dur + 0.001;
     if (!inWindow) return Promise.resolve();
     const target = Math.max(0, localTime - start + trim);
-    if (video.readyState === 0 && video.networkState === 0) {
+    if (!reader && video.readyState === 0 && video.networkState === 0) {
       try { video.load(); } catch { /* ignore */ }
     }
     return seekVideoElement(video, target, {playing: false, exact: true, reader});
@@ -153,8 +153,17 @@ function twoAnimationFrames() {
   });
 }
 
-function seekVideoElement(videoEl, targetTime, {playing = false, exact = false, reader} = {}) {
+async function seekVideoElement(videoEl, targetTime, {playing = false, exact = false, reader, src} = {}) {
   const raw = Math.max(0, Number(targetTime) || 0);
+  // Avoid fetching the same MP4 a second time in the native video element.
+  if (exact && reader) {
+    reader.sample = await reader.read(src ? new URL(src, document.baseURI).href : videoEl.src, raw);
+    if (reader.sample) return;
+  }
+  if (src && videoEl.dataset.src !== src) {
+    videoEl.dataset.src = src;
+    videoEl.src = src;
+  }
   const wrapTarget = (val) => {
     const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0.05 ? videoEl.duration : Infinity;
     if (!Number.isFinite(dur)) return val;
@@ -175,12 +184,8 @@ function seekVideoElement(videoEl, targetTime, {playing = false, exact = false, 
             try { videoEl.load(); } catch { /* ignore */ }
           }
         });
-    return waitMeta.then(async () => {
+    return waitMeta.then(() => {
       const safeTarget = wrapTarget(raw);
-      if (reader) {
-        reader.sample = await reader.read(videoEl, safeTarget);
-        if (reader.sample) return;
-      }
       if (Math.abs((videoEl.currentTime || 0) - safeTarget) <= 0.015) return;
       return new Promise((resolve) => {
         let done = false;
@@ -296,12 +301,8 @@ export function syncStageHyperframe(layers, frame, {playing = false, exact = fal
   videoEl.style.borderRadius = `${rect.radius ?? 0}px`;
   videoEl.muted = win.muted !== false;
   videoEl.loop = true;
-  if (videoEl.dataset.src !== shot.video_url) {
-    videoEl.dataset.src = shot.video_url;
-    videoEl.src = shot.video_url;
-  }
   videoWrap.hidden = false;
   const targetTime = Math.max(0, localTime - vStart + (Number(win.trim_start) || 0));
-  const seekPromise = seekVideoElement(videoEl, targetTime, {playing, exact, reader});
+  const seekPromise = seekVideoElement(videoEl, targetTime, {playing, exact, reader, src: shot.video_url});
   return exact && settle ? seekPromise.then(twoAnimationFrames) : seekPromise;
 }

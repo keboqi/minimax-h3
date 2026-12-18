@@ -77,7 +77,11 @@ def main():
               if (gpuFrames !== 2 || !holds) throw Error("Expected held dialogue and a clean frame after the caption");
               gpuFrames = holds = 0;
               const start = performance.now();
-              const blob = await renderMP4({...options, signal: new AbortController().signal});
+              const reports = [];
+              const blob = await renderMP4({...options, signal: new AbortController().signal,
+                onProgress: (percent, seconds) => reports.push([percent, seconds])});
+              if (reports[0][1] !== 1 / 24 || reports.at(-1)[0] !== 100 ||
+                  Math.abs(reports.at(-1)[1] - 2) > 0.001) throw Error("Incorrect rendered duration");
               if (gpuFrames < 36 || !holds) throw Error("Missing WebGPU frames or cached holds");
               if (document.querySelector(".video-stage")) throw Error("Leaked stage");
               const link = document.createElement("a");

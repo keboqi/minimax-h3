@@ -930,7 +930,11 @@ class SoundstagePageVideoTests(unittest.TestCase):
 
         with patch.object(visuals, "render_video", side_effect=fake_render) as encode, patch.object(visuals, "which"):
             self.ok(self.client.post(f"{API}/project/video/save", params=NAME))
-            self.assertIsNone(self.wait()["error"])
+            finished = self.wait()
+            self.assertIsNone(finished["error"])
+            self.assertGreaterEqual(finished["elapsed_seconds"], 0)
+            self.assertEqual(finished["rendered_seconds"], 8.0)
+            self.assertEqual(self.project()["video_run"]["elapsed_seconds"], finished["elapsed_seconds"])
             self.assertIn("frame_batches", encode.call_args.kwargs)
             latest = self.project()["video"]["latest"]
             self.assertEqual(latest["effects_revision"], expected["effects_revision"])

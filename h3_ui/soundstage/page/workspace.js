@@ -6,6 +6,7 @@ import {createScriptView} from "./scriptview.js";
 import {createJump} from "./jump.js";
 import {createCast} from "./cast.js";
 import {createMix, lineTakes} from "./mix.js";
+import {exportStats} from "./export_settings.js";
 import {createVideo} from "./video.js";
 import {createLibrary} from "./library.js";
 import {createBatch} from "./batch.js";
@@ -382,7 +383,10 @@ export function startWorkspace() {
     }
     if (project.video_run?.active) { renderVideo(); renderActions(); again(); return; }
     if (before?.active) {
-      toastEnded(project.video_run);
+      const run = project.video_run;
+      if (run?.kind === "save" && !run.error && run.elapsed_seconds != null) {
+        toast(run.status + " · " + exportStats(clock, run.elapsed_seconds, run.rendered_seconds));
+      } else toastEnded(run);
       if (before.kind === "draw" && !project.video_run?.error && project.video?.stills?.revision !== hadStills) {
         window.scrollTo({top: 0, behavior: "smooth"});
       }

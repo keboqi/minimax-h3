@@ -22,7 +22,7 @@
   import {needsStageEffects, prepareStageEffects, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
   import {requireExportGPU} from "./effects_webgpu.js";
   import {createCaptionPass, createStillPass} from "./export_gpu.js";
-  import {createExportVideoReader} from "./export_video.js";
+  import {createExportVideoReader, createExportProfile} from "./export_video.js";
   import {createDynamicCompositor, selectH264EncoderConfig} from "./browser_export.js";
   import {Muxer, StreamTarget} from "./mp4-muxer.js";
   import {shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
@@ -365,6 +365,7 @@
     if ((width & 1) || (height & 1) || width < 64 || height < 64) {
       return {supported: false, reason: "unsupported-size"};
     }
+    const profile = createExportProfile();
     const baseCfg = h264ConfigForSize(width, height, fps);
     const encCfg = await selectH264EncoderConfig(baseCfg);
     if (!encCfg) {
@@ -444,9 +445,18 @@
     let lastDialogueKey = Symbol("init");
     let nextWordChange = Infinity;
     let lastProgressReport = 0;
+    async function encodeFrame(frame, index) {
+      try { picture.encode(frame, {keyFrame: index % (fps * 2) === 0}); } finally { frame.close(); }
+      profile.mark("render");
+      if (picture.encodeQueueSize >= 8) await waitEncoderCapacity(picture);
+      profile.mark("encoderWait");
+      if (pendingBytes > 4 * 1024 * 1024) await uploadChain;
+      profile.mark("upload");
+    }
 
     try {
       picture.configure(encCfg);
+      profile.mark("setup");
       for (let i = 0; i < totalFrames; i++) {
         if (encodeError) throw encodeError;
         if (uploadError) throw uploadError;
@@ -455,6 +465,7 @@
           const pRes = await fetch(`${progressUrl}&frame=${i}`, {method: "POST"});
           if (!pRes.ok) throw new Error(pRes.status === 499 ? "CANCELLED" : `Progress failed (${pRes.status})`);
         }
+        profile.mark("progress");
         gpu.check();
         const time = i / fps;
         const timing = {timestamp: micros(i), duration: micros(i + 1) - micros(i)};
@@ -472,14 +483,13 @@
 
         if (held && !dlgChanged && cachedFrame) {
           const clone = new VideoFrame(cachedFrame, timing);
-          try { picture.encode(clone, {keyFrame: i % (fps * 2) === 0}); } finally { clone.close(); }
-          if (picture.encodeQueueSize >= 8) await waitEncoderCapacity(picture);
-          if (pendingBytes > 4 * 1024 * 1024) await uploadChain;
+          await encodeFrame(clone, i);
           continue;
         }
 
         const shotSwitched = previous?.shot !== shot || previous?.background !== background;
         if (shotSwitched) {
+          if (previous?.index !== index) exportLayers.exportReader.prepare(timeline, index);
           await ensureShotAssets(frame);
         }
         const showDialogue = Boolean(dialogueState && dlg.castInfo && (dlg.castInfo.cast.length || dlg.castInfo.primaryLine));
@@ -491,15 +501,16 @@
 
         let dyn = null;
         if (dynamic) {
+          profile.mark("render");
           await syncStageHyperframe(exportLayers, frame, {playing: false, exact: true, settle: false});
+          profile.mark("videoSync");
           dyn = await dynamicComp.render(exportLayers, shot);
+          profile.mark("composite");
           if (!dyn.changed && !dyn.hasVideo && !dlgChanged && !shotSwitched && !previous?.fading && cachedFrame
               && (shot.mode === "motion" || baseStatic)) {
             previous = frame;
             const clone = new VideoFrame(cachedFrame, timing);
-            try { picture.encode(clone, {keyFrame: i % (fps * 2) === 0}); } finally { clone.close(); }
-            if (picture.encodeQueueSize >= 8) await waitEncoderCapacity(picture);
-            if (pendingBytes > 4 * 1024 * 1024) await uploadChain;
+            await encodeFrame(clone, i);
             continue;
           }
         }
@@ -510,9 +521,11 @@
         previous = frame;
 
         let backend;
-        paintStage(exportLayers, frame, true, value => { backend = value; }, {skipHyperframeSync: true});
+        if (!dyn?.video) paintStage(exportLayers, frame, true, value => { backend = value; }, {skipHyperframeSync: true});
         let surface;
-        if (shot.mode === "motion" || backend === null) {
+        if (dyn?.video) {
+          surface = stills.video(dyn.video);
+        } else if (shot.mode === "motion" || backend === null) {
           surface = stills.draw(shot.mode === "motion" ? {back: null, front: null} : exportLayers, shot.mode === "motion" ? false : fading);
         } else if (backend === "WebGPU") {
           surface = document.querySelector(".still-effects-gpu");
@@ -533,21 +546,23 @@
         const vf = new VideoFrame(surface, timing);
         const canRetainDynamic = dynamic && !dyn?.hasVideo && !dlg.animated && (shot.mode === "motion" || baseStatic);
         if (cacheable || canRetainDynamic) cachedFrame = vf.clone();
-        try { picture.encode(vf, {keyFrame: i % (fps * 2) === 0}); } finally { vf.close(); }
-        if (picture.encodeQueueSize >= 8) await waitEncoderCapacity(picture);
-        if (pendingBytes > 4 * 1024 * 1024) await uploadChain;
+        await encodeFrame(vf, i);
       }
 
       await picture.flush();
+      profile.mark("encoderWait");
       if (encodeError) throw encodeError;
       gpu.check();
       mux.finalize();
+      profile.mark("finalize");
       await uploadChain;
+      profile.mark("upload");
       if (uploadError) throw uploadError;
-      return {supported: true, frames: totalFrames};
+      return {supported: true, frames: totalFrames, timings: profile.finish()};
     } finally {
       cachedFrame?.close();
       captions?.close();
+      dynamicComp?.close();
       exportLayers.exportReader.close();
       dynamicPass?.close();
       stills?.close();

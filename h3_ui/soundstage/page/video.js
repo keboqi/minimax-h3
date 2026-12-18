@@ -1,5 +1,6 @@
 import {effectsEnabled, effectTrack, lastAtOrBefore, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks, prepareStageEffects, warmUpcomingShot} from "./effects.js";
 import {openEffectsPicker} from "./effects_picker.js";
+import {exportStats} from "./export_settings.js";
 import {createEffectsPass, layerRegionIds, maskCssUrl} from "./effects_pass.js";
 import {readPref, writePref} from "./layout.js";
 import {createMotionStudio} from "./motion_studio.js";
@@ -114,7 +115,8 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
           : "Saving to Media…";
     return h("button", {type: "button", class: "btn btn-small", id: "video-file", disabled: saving || videoRunning("draw") || videoRunning("depth") || videoRunning("normal") || videoRunning("background"),
                         title: statusText || `Render a ${resLabel} video with the mix from these images, with the selected visual effects and subtitles, and add it to Media`,
-                        onclick: () => saveVideoToMedia(includeEffects)}, saveLabel);
+                        onclick: () => saveVideoToMedia(includeEffects)},
+      saving ? saveLabel + " · " + exportStats(clock, state.videoRun.elapsed_seconds, state.videoRun.rendered_seconds) : saveLabel);
   }
 
   const rowsOf = () => state.project.video?.plan?.rows || EMPTY;

@@ -1,4 +1,4 @@
-import {exportDropdown} from "./export_settings.js";
+import {exportDropdown, exportStats} from "./export_settings.js";
 import {mixAudioUrl} from "./mix_audio.js";
 import {stageLayers} from "./stage.js";
 import {effectsEnabled} from "./effects.js";
@@ -611,19 +611,30 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
   let persistentStills = null;
   let stillsClickHandler = null;
   let download = null;
+  function downloadStats() {
+    return exportStats(clock, (performance.now() - download.started) / 1000, download.rendered);
+  }
+  function downloadLabel() {
+    return "Cancel · " + download.progress + " · " + downloadStats();
+  }
+  function updateDownload() {
+    const button = $("browser-export");
+    if (button && download) button.textContent = downloadLabel();
+  }
   function exportButton() {
     if (!download) return exportDropdown(h, state.project, exportVideo);
     return h("div", {id: "browser-export-control"},
       h("button", {type: "button", class: "btn btn-small", id: "browser-export", title: "Cancel browser export",
-        onclick: () => download?.controller.abort()}, "Cancel · " + download.progress));
+        onclick: () => download?.controller.abort()}, downloadLabel()));
   }
 
   async function exportVideo(settings) {
     if (download) return;
     const refresh = () => $("browser-export-control")?.replaceWith(exportButton());
     const controller = new AbortController();
-    download = {controller, progress: "Preparing WebGPU…"};
+    download = {controller, progress: "Preparing WebGPU…", started: performance.now(), rendered: 0};
     refresh();
+    const timer = setInterval(updateDownload, 1000);
     try {
       await flushStage();
       controller.signal.throwIfAborted();
@@ -637,12 +648,14 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         audioUrl: mixAudioUrl(API, name, result.version) + "&export=1", signal: controller.signal,
         enabled: effectsEnabled(video, window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches),
         interaction: {focus: interaction?.getFocus(), parallax: interaction?.getParallax()},
-        onProgress(percent) { options.onStatus("WebGPU · " + percent + "%"); },
+        onProgress(percent, rendered) {
+          download.rendered = rendered;
+          options.onStatus("WebGPU · " + percent + "%");
+        },
         onStatus(progress) {
           if (controller.signal.aborted || download.progress === progress) return;
           download.progress = progress;
-          const button = $("browser-export");
-          if (button) button.textContent = "Cancel · " + progress;
+          updateDownload();
         },
       };
       const {renderMP4} = await import("./browser_export.js");
@@ -651,9 +664,11 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
       const url = URL.createObjectURL(blob);
       setTimeout(() => URL.revokeObjectURL(url), 60000);
       h("a", {href: url, download: name + ".mp4"}).click();
+      toast("MP4 exported · " + downloadStats());
     } catch (error) {
       if (!controller.signal.aborted) toast("Browser export failed. " + error.message + " You can use Save to Media.");
     } finally {
+      clearInterval(timer);
       controller.abort(); // Stop any pending audio retry if GPU setup failed.
       download = null;
       refresh();

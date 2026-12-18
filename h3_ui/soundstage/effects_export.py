@@ -984,6 +984,8 @@ def render_stage_video(folder, shots, sounds, images, size, total_frames, progre
                         "progressUrl": f"{srv.origin}/_progress?token={srv.token}",
                     }
                     result = page.evaluate("opts => window.renderWebCodecsMP4(opts)", payload)
+                    if isinstance(result, dict) and result.get("timings"):
+                        print(f"[soundstage] Save to Media video render (ms) {result['timings']}", flush=True)
                 finally:
                     browser.close()
             srv.flush_mp4()

@@ -1,4 +1,4 @@
-import {createExportVideoReader} from "./export_video.js";
+import {createExportVideoReader, createExportProfile} from "./export_video.js";
 import {exportConfig} from "./export_settings.js";
 import {fetchMix} from "./mix_audio.js";
 import {Muxer, StreamTarget, FileSystemWritableFileStreamTarget} from "./mp4-muxer.js";
@@ -136,7 +136,8 @@ export function createDynamicCompositor(width, height) {
   const hfCacheCtx = hfCacheCanvas.getContext("2d");
   const serializer = new XMLSerializer();
   const scratchImg = new Image();
-  const resolvedStylesByShot = new Map();
+  let snapshot;
+  let lastSample = null;
   let lastHfShotKey = "";
   let lastHfDomKey = "";
   let hasHfCache = false;
@@ -148,25 +149,17 @@ export function createDynamicCompositor(width, height) {
     .replace(/(-?\d+(?:\.\d+)?)vw\b/gi, (_, n) => `${((Number(n) / 100) * width).toFixed(2)}px`)
     .replace(/(-?\d+(?:\.\d+)?)vh\b/gi, (_, n) => `${((Number(n) / 100) * height).toFixed(2)}px`);
 
-  async function drawHyperframeDom(iframe, {transparentStage = false, shotKey = ""} = {}) {
-    const doc = iframe?.contentDocument;
-    if (!doc?.documentElement) return false;
-    const modeKey = `${shotKey}|${transparentStage ? 1 : 0}`;
-    if (hasHfCache && modeKey === lastHfShotKey && iframe.__hfLastSeekMutated === false) {
-      return false;
-    }
+  // Keep the sanitized tree across seeks. Templates mostly animate style
+  // attributes and text. Structural edits require a fresh source-to-clone map.
+  function captureTree(doc, transparentStage) {
+    snapshot?.observer.disconnect();
     const clone = doc.documentElement.cloneNode(true);
+    const copies = new WeakMap([[doc.documentElement, clone]]);
+    const originals = doc.documentElement.querySelectorAll("*");
+    clone.querySelectorAll("*").forEach((el, i) => copies.set(originals[i], el));
     for (const s of clone.querySelectorAll("script")) s.remove();
     const styleEls = clone.querySelectorAll("style");
-    let cachedStyles = resolvedStylesByShot.get(shotKey);
-    if (!cachedStyles || cachedStyles.length !== styleEls.length) {
-      cachedStyles = Array.from(styleEls, el => resolveViewportUnits(el.textContent));
-      if (resolvedStylesByShot.size > 16) resolvedStylesByShot.clear();
-      resolvedStylesByShot.set(shotKey, cachedStyles);
-    }
-    for (let si = 0; si < styleEls.length; si++) {
-      styleEls[si].textContent = cachedStyles[si];
-    }
+    for (const el of styleEls) el.textContent = resolveViewportUnits(el.textContent);
     for (const styled of clone.querySelectorAll("[style]")) {
       const val = styled.getAttribute("style");
       if (val && /\d(?:vw|vh)\b/i.test(val)) {
@@ -180,6 +173,51 @@ export function createDynamicCompositor(width, height) {
       transparentStage ? "#stage, [data-composition-id] { background: transparent !important; }" : "",
     ].join("\n");
     (clone.querySelector("head") || clone).appendChild(override);
+    const changes = [];
+    const observer = new MutationObserver(records => changes.push(...records));
+    observer.observe(doc, {attributes: true, characterData: true, childList: true, subtree: true});
+    snapshot = {doc, transparentStage, copies, clone, changes, observer};
+    return clone;
+  }
+
+  function updateTree(doc, transparentStage) {
+    if (snapshot?.doc !== doc || snapshot.transparentStage !== transparentStage) {
+      return captureTree(doc, transparentStage);
+    }
+    const {copies, clone, changes, observer} = snapshot;
+    changes.push(...observer.takeRecords());
+    let dirty = false;
+    for (const record of changes) {
+      const {target, attributeName: name} = record;
+      const copy = copies.get(target);
+      if (!copy || record.attributeNamespace) return captureTree(doc, transparentStage);
+      if (record.type === "attributes") {
+        let value = target.getAttribute(name);
+        if (name === "style" && value) value = resolveViewportUnits(value);
+        if (value === copy.getAttribute(name)) continue;
+        if (value == null) copy.removeAttribute(name);
+        else copy.setAttribute(name, value);
+      } else if (record.type === "childList" && !target.childElementCount && !copy.childElementCount
+                 && target.childNodes.length <= 1 && target.firstChild?.nodeType === 3) {
+        const value = target.localName === "style" ? resolveViewportUnits(target.textContent) : target.textContent;
+        if (value === copy.textContent) continue;
+        copy.textContent = value;
+      } else {
+        return captureTree(doc, transparentStage);
+      }
+      dirty = true;
+    }
+    changes.length = 0;
+    return dirty ? clone : null;
+  }
+
+  async function drawHyperframeDom(iframe, {transparentStage = false, shotKey = ""} = {}) {
+    const doc = iframe?.contentDocument;
+    if (!doc?.documentElement) return false;
+    const modeKey = `${shotKey}|${transparentStage ? 1 : 0}`;
+    const updated = updateTree(doc, transparentStage);
+    if (!updated && hasHfCache && modeKey === lastHfShotKey) return false;
+    const clone = updated || snapshot.clone;
     const xhtml = serializer.serializeToString(clone);
     const domKey = `${modeKey}|${xhtml.length}|${xhtml}`;
     if (hasHfCache && domKey === lastHfDomKey) {
@@ -206,8 +244,13 @@ export function createDynamicCompositor(width, height) {
   }
 
   return {
+    close() { snapshot?.observer.disconnect(); },
     async render(layers, shot) {
       const sample = layers.exportReader?.sample;
+      const box = shot?.video?.rect;
+      const nativeSize = sample && layers.exportReader.opaque && !sample.rotation
+        && sample.displayWidth === width && sample.displayHeight === height
+        && !Number(box?.x) && !Number(box?.y) && Number(box?.w) === 100 && Number(box?.h) === 100;
       const mode = shot?.mode || "image";
       if (mode === "motion" || mode === "hybrid") {
         const iframe = layers.hyperframe;
@@ -234,6 +277,11 @@ export function createDynamicCompositor(width, height) {
         const shotKey = `${shot?.shot_id || shot?.index || ""}:${shot?.hyperframe_url || ""}`;
         const domChanged = await drawHyperframeDom(iframe, {transparentStage: isFullBg, shotKey});
         const sig = `${shotKey}|${isFullBg ? 1 : 0}|${hasVisibleVideo ? 1 : 0}`;
+        if (isFullBg && nativeSize) {
+          const changed = domChanged || sig !== lastRenderedSig;
+          lastRenderedSig = sig;
+          return {video: sample, canvas: hfCacheCanvas, changed, hasVideo: true};
+        }
         if (!hasVisibleVideo && !domChanged && hasHfCache && sig === lastRenderedSig) {
           return {canvas, changed: false, hasVideo: false};
         }
@@ -250,10 +298,20 @@ export function createDynamicCompositor(width, height) {
         lastRenderedSig = sig;
         return {canvas, changed: true, hasVideo: hasVisibleVideo};
       }
+      const visible = videoSlotReady(shot) && layers.videoWrap && !layers.videoWrap.hidden;
+      if (visible && nativeSize) {
+        lastRenderedSig = "";
+        return {video: sample, changed: true, hasVideo: true};
+      }
+      // Repeated source frame (for instance 24 fps into 60 fps).
+      if (visible && sample && sample === lastSample && lastRenderedSig === shot) {
+        return {canvas, changed: false, hasVideo: true};
+      }
+      lastSample = sample;
+      lastRenderedSig = visible ? shot : "";
       ctx.clearRect(0, 0, width, height);
-      lastRenderedSig = "";
       let hasVideo = false;
-      if (videoSlotReady(shot) && layers.videoWrap && !layers.videoWrap.hidden) {
+      if (visible) {
         const stillVideo = layers.videoWrap.querySelector?.("video") || layers.videoWrap._video;
         if (sample || (stillVideo?.readyState >= 2 && stillVideo.videoWidth > 0)) {
           drawVideoInRect(ctx, sample || stillVideo, shot.video.rect, width, height, {framed: true});
@@ -301,7 +359,7 @@ function createLookaheadPrefetcher(timeline, enabled) {
   };
 }
 
-function createRenderer({video, result, avatarMap, tracks, puppets, enabled, interaction, signal, fps}, width, height, gpu) {
+function createRenderer({video, result, avatarMap, tracks, puppets, enabled, interaction, signal, fps, profile}, width, height, gpu) {
   const timeline = stageTimeline(video.stills.shots, result.sounds);
   const prefetch = createLookaheadPrefetcher(timeline, enabled);
   const focusOn = interaction?.focus !== false;
@@ -364,6 +422,7 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
 
     const shotSwitched = previous?.shot !== shot || previous.background !== background;
     if (shotSwitched) {
+      if (previous?.index !== index) layers.exportReader.prepare(timeline, index);
       const assets = showStageStills(layers, frame).map(image => image.decode().catch(() => {}));
       const shots = fading ? [background, shot] : [shot];
       if (enabled || shot.depth_url || background.depth_url) assets.push(preloadEffectMasks(shots), preloadRegionMasks(shots.flatMap(s => s.regions || [])),
@@ -382,8 +441,11 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     // occurs between paintStage() and VideoFrame creation (swap-chain textures expire on yield!).
     let dyn = null;
     if (dynamic) {
+      profile.mark("render");
       await abortable(syncStageHyperframe(layers, frame, {playing: false, exact: true, settle: false}), signal);
+      profile.mark("videoSync");
       dyn = await abortable(dynamicComp.render(layers, shot), signal);
+      profile.mark("composite");
       // Reuse settled HyperFrame video frames without re-compositing or re-uploading GPU textures.
       if (!dyn.changed && !dyn.hasVideo && !changed && !shotSwitched && !previous?.fading && cachedFrame
           && (shot.mode === "motion" || baseStatic)) {
@@ -403,9 +465,11 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     signal.throwIfAborted();
     let backend;
     const stageInter = enabled ? {...(interaction || {}), skipHyperframeSync: true} : {skipHyperframeSync: true};
-    paintStage(layers, frame, enabled, value => { backend = value; }, stageInter);
+    if (!dyn?.video) paintStage(layers, frame, enabled, value => { backend = value; }, stageInter);
     let surface;
-    if (shot.mode === "motion" || backend === null) {
+    if (dyn?.video) {
+      surface = stills.video(dyn.video);
+    } else if (shot.mode === "motion" || backend === null) {
       surface = stills.draw(shot.mode === "motion" ? {back: null, front: null} : layers, shot.mode === "motion" ? false : fading);
     } else if (backend === "WebGPU") {
       surface = host.querySelector(".still-effects-gpu");
@@ -427,6 +491,7 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
   return {render, close() {
     cachedFrame?.close();
     captions?.close();
+    dynamicComp?.close();
     layers.exportReader.close();
     dynamicPass?.close();
     stills?.close();
@@ -917,6 +982,7 @@ export async function selectH264EncoderConfig(baseConfig) {
 }
 
 export async function renderMP4(options) {
+  const profile = createExportProfile();
   const {video, audioUrl, signal, onProgress} = options;
   signal.throwIfAborted();
   if (!globalThis.VideoEncoder || !globalThis.AudioEncoder) {
@@ -1001,9 +1067,10 @@ export async function renderMP4(options) {
 
     picture.configure(config);
     sound.configure(aac);
-    renderer = createRenderer({...options, avatarMap, tracks, puppets, fps}, width, height, gpu);
+    renderer = createRenderer({...options, avatarMap, tracks, puppets, fps, profile}, width, height, gpu);
+    profile.mark("setup");
     const count = Math.ceil(audio.length * fps / SAMPLE_RATE);
-    let lastProgress = -1, offset = 0, audioEof = false, lastYield = performance.now();
+    let lastProgress = -1, lastReport = 0, offset = 0, audioEof = false, lastYield = performance.now();
     // Both tracks advance on the mix's sample clock. Stream audio in bounded packets
     // and flush encoded MP4 chunks straight to disk (OPFS / FileSystemWritableFileStream).
     for (let i = 0; i < count; i++) {
@@ -1027,8 +1094,10 @@ export async function renderMP4(options) {
         try { sound.encode(data); } finally { data.close(); }
         offset += packet.frames;
       }
+      profile.mark("audioAndUI");
       const frame = await renderer.render(i / fps, {timestamp: micros(i), duration: micros(i + 1) - micros(i)});
       try { picture.encode(frame, {keyFrame: i % (fps * 2) === 0}); } finally { frame.close(); }
+      profile.mark("render");
       if (picture.encodeQueueSize >= 8) {
         await waitForCapacity(picture, signal);
         lastYield = performance.now();
@@ -1037,13 +1106,19 @@ export async function renderMP4(options) {
         await waitForCapacity(sound, signal);
         lastYield = performance.now();
       }
+      profile.mark("encoderWait");
       if (performance.now() - lastYield > 80) {
         await new Promise(resolve => setTimeout(resolve, 0));
         lastYield = performance.now();
       }
       const progress = Math.floor((i + 1) * 100 / count);
-      if (progress !== lastProgress) onProgress?.(progress);
-      lastProgress = progress;
+      // A single percent can span many seconds on long mixes.
+      const now = performance.now();
+      if (progress !== lastProgress || now - lastReport >= 500) {
+        onProgress?.(progress, Math.min((i + 1) / fps, audio.length / SAMPLE_RATE));
+        lastProgress = progress;
+        lastReport = now;
+      }
     }
     // Drain any trailing decoded audio samples beyond the final video frame boundary.
     while (!audioEof) {
@@ -1060,13 +1135,19 @@ export async function renderMP4(options) {
       try { sound.encode(data); } finally { data.close(); }
       offset += packet.frames;
     }
+    profile.mark("audioAndUI");
     await abortable(Promise.all([picture.flush(), sound.flush()]), signal);
     if (failure) throw failure;
     signal.throwIfAborted();
+    profile.mark("encoderWait");
     gpu.check();
     mux.finalize();
     finalized = true;
-    return await dest.finalize();
+    const result = await dest.finalize();
+    const timings = profile.finish();
+    console.info("[Soundstage] MP4 export (ms)", timings);
+    options.onProfile?.(timings);
+    return result;
   } finally {
     audio?.close();
     if (!finalized && dest) await dest.abort();

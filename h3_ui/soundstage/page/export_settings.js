@@ -1,5 +1,11 @@
 import {readPref, writePref} from "./layout.js";
 
+export function exportStats(clock, elapsed, rendered) {
+  const speed = elapsed > 0 ? rendered / elapsed : 0;
+  const rate = speed > 0 ? " · " + (speed < 0.05 ? "<0.1" : speed.toFixed(1)) + "×" : "";
+  return clock(elapsed) + rate;
+}
+
 const PREF = "h3-soundstage-mp4";
 const presets = {
   720: {high: 8, maximum: 16},

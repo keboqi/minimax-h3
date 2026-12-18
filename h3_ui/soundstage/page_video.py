@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
+from dataclasses import dataclass, field
 import json
 import logging
 from functools import partial
@@ -112,6 +113,17 @@ VIDEO_RANGES = {
 }
 PLAN, DRAW, SAVE, PREVIEW, DEPTH, NORMAL = "plan", "draw", "save", "preview", "depth", "normal"
 VideoRun = PageRun
+
+
+@dataclass
+class SaveRun(PageRun):
+    started_at: float = field(default_factory=time.time)
+    rendered_seconds: float = 0.0
+
+    def public(self, scene_id):
+        elapsed = (self.finished_at or time.time()) - self.started_at
+        return {**super().public(scene_id), "elapsed_seconds": max(0.0, elapsed),
+                "rendered_seconds": self.rendered_seconds}
 
 
 class VideoRuns(Runs):
@@ -1439,10 +1451,11 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         """Render the current stage, mix and chosen subtitles into a video in Media."""
         owner = owner_of(request)
         root = export.deps.runtime_config().output_dir
-        run = VideoRun(owner, name, SAVE)
+        run = SaveRun(owner, name, SAVE)
         run.status = "Rendering the video for Media…"
 
         def progress(frame, total):
+            run.rendered_seconds = frame / visuals.FPS
             run.status = f"Rendering visual effects for Media… {frame * 100 // total}%"
 
         def on_status(message: str):
@@ -1533,6 +1546,7 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                     f"({time.monotonic() - started:.1f}s)",
                     flush=True,
                 )
+                run.rendered_seconds = float((mix_settings or {}).get("duration") or run.rendered_seconds)
                 run.status = f"Saved {video.name} to Media."
                 run.revision += 1
             except Exception as exc:

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {activeSpeech, highlightWords} from "../h3_ui/soundstage/page/stage.js";
 import {paintEffects, prepareStageEffects} from "../h3_ui/soundstage/page/effects.js";
 import {readFileSync} from "node:fs";
-import {exportConfig} from "../h3_ui/soundstage/page/export_settings.js";
+import {exportConfig, exportStats} from "../h3_ui/soundstage/page/export_settings.js";
 import {parseStillTransform} from "../h3_ui/soundstage/page/export_gpu.js";
 import {createDialogueExportRenderer, lineWordTokens, splitWrappablePieces} from "../h3_ui/soundstage/page/dialogue_export.js";
 import {
@@ -20,6 +20,14 @@ import {
   scanMp3Frames,
   selectH264EncoderConfig,
 } from "../h3_ui/soundstage/page/browser_export.js";
+
+test("export timing reports rendered seconds per elapsed second once frames arrive", () => {
+  const clock = s => "0:" + String(Math.floor(s)).padStart(2, "0");
+  assert.equal(exportStats(clock, 0, 0), "0:00");
+  assert.equal(exportStats(clock, 3, 0), "0:03");
+  assert.equal(exportStats(clock, 42, 88.2), "0:42 · 2.1×");
+  assert.equal(exportStats(clock, 4.5, 2.25), "0:04 · 0.5×");
+});
 
 test("indexed selection matches script order through overlaps, ties, gaps and seeks", () => {
   const lines = Array.from({length: 200}, (_, i) => {
