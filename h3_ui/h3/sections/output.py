@@ -26,6 +26,8 @@ class OutputSection:
     large_resolution: gr.components.Component
     resolution_info: gr.components.Component
     seed: gr.components.Component
+    silent_acting: gr.components.Component
+    silent_acting_strength: gr.components.Component
     width: gr.components.Component
     aspect_ratio: gr.components.Component | None = None
     size_tier: gr.components.Component | None = None
@@ -84,6 +86,21 @@ def build_workspace_output(defaults, services, root, *, details_parent=None, det
         resolution_info = gr.Markdown(
             services.resolution_summary(defaults["width"], defaults["height"])
         )
+        with gr.Row():
+            silent_acting = gr.Checkbox(
+                value=defaults.get("silent_acting", False),
+                label="Silent Acting",
+                info="SOLRICKS v1 motion LoRA (~741 MB, gated HF repo). Suppresses unwanted speech-like lip/jaw motion across T2VA, I2VA/FL2VA, and Ref2VA.",
+            )
+            silent_acting_strength = gr.Slider(
+                0.0,
+                2.0,
+                step=0.05,
+                value=defaults.get("silent_acting_strength", 1.4),
+                visible=bool(defaults.get("silent_acting", False)),
+                label="Silent Acting strength",
+                info="Recommended starting strength: 1.4.",
+            )
         if details_link is not None:
             with gr.Row(elem_classes=["h3-settings-links"]):
                 details_link()
@@ -164,6 +181,8 @@ def build_workspace_output(defaults, services, root, *, details_parent=None, det
         large_resolution,
         resolution_info,
         seed,
+        silent_acting,
+        silent_acting_strength,
         width,
         aspect_ratio,
         size_tier,

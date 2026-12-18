@@ -46,6 +46,7 @@ _RUNTIME_FORWARDS = (
     "ensure_h3_veda_predictor",
     "ensure_h3_semantic_bridge",
     "ensure_h3_codecopsd",
+    "ensure_h3_silent_acting",
     "ensure_h3_latent_upscaler_model",
     "ensure_h3_temporal_upscaler_model",
     "ensure_profile_model",

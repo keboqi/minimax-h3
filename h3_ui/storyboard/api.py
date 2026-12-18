@@ -20,7 +20,8 @@ from h3_app.errors import H3Error
 from h3_ui.job_admission import require_owner
 
 SCENE_KEYS = frozenset({"key", "title", "prompt", "seconds", "link", "mode", "cast", "overlap", "seed",
-                        "takes_per_run", "kind", "video", *sb.model.VIDEO_FIELDS, *sb.MEDIA_FIELDS})
+                        "takes_per_run", "silent_acting", "silent_acting_strength",
+                        "kind", "video", *sb.model.VIDEO_FIELDS, *sb.MEDIA_FIELDS})
 BOARD_KEYS = frozenset({"name", "settings", "cast", "scenes"})
 
 
@@ -75,6 +76,10 @@ def _generated_plan(item, number, names):
     for field in ("overlap", "seed", "takes_per_run"):
         if item.get(field) is not None:
             planned[field] = int(item[field])
+    if "silent_acting" in item and item["silent_acting"] is not None:
+        planned["silent_acting"] = bool(item["silent_acting"])
+    if "silent_acting_strength" in item and item["silent_acting_strength"] is not None:
+        planned["silent_acting_strength"] = round(float(item["silent_acting_strength"]), 2)
     return planned
 
 

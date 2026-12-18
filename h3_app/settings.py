@@ -194,6 +194,8 @@ class GenerationRequest:
     codecopsd_pruning: str = "default"
     codecopsd_drop_rate: int = 66
     codecopsd_vlm_drop: bool = True
+    silent_acting: bool = False
+    silent_acting_strength: float = 1.4
     fl2va_audio_1: Any = None
     fl2va_audio_2: Any = None
     fl2va_audio_3: Any = None
@@ -659,7 +661,28 @@ def resolve_settings(
                 "Off",
                 "Sampling cache acceleration is disabled while CodecOPSD reference pruning is enabled.",
             )
-    from .catalog import H3_ACCELERATOR_PRESETS
+    from .catalog import H3_ACCELERATOR_PRESETS, SILENT_ACTING_STRENGTH_RANGE
+
+    silent_acting = bool(request.silent_acting)
+    silent_acting_strength = request.silent_acting_strength
+    if fmt == "Image":
+        silent_acting = False
+        inactive.update({"silent_acting", "silent_acting_strength"})
+    elif not silent_acting:
+        inactive.add("silent_acting_strength")
+    else:
+        low, high = SILENT_ACTING_STRENGTH_RANGE
+        if (
+            isinstance(silent_acting_strength, bool)
+            or not isinstance(silent_acting_strength, (int, float))
+            or not math.isfinite(silent_acting_strength)
+            or not low <= float(silent_acting_strength) <= high
+        ):
+            issues.append(
+                f"Silent Acting strength must be a finite number between {low:g} and {high:g}."
+            )
+        else:
+            silent_acting_strength = round(float(silent_acting_strength), 2)
 
     accelerator_preset = str(request.accelerator_preset or "Balanced").strip()
     if str(cache).strip().lower() != "accelerator":
@@ -703,6 +726,14 @@ def resolve_settings(
         codecopsd_pruning=codecopsd_pruning if codecopsd_pruning in CODECOPSD_PRUNING_CHOICES else request.codecopsd_pruning,
         codecopsd_drop_rate=codecopsd_drop_rate if isinstance(codecopsd_drop_rate, int) and not isinstance(codecopsd_drop_rate, bool) else request.codecopsd_drop_rate,
         codecopsd_vlm_drop=codecopsd_vlm_drop,
+        silent_acting=silent_acting,
+        silent_acting_strength=(
+            silent_acting_strength
+            if isinstance(silent_acting_strength, (int, float))
+            and not isinstance(silent_acting_strength, bool)
+            and math.isfinite(silent_acting_strength)
+            else request.silent_acting_strength
+        ),
         lightvae_decoder=request.lightvae_decoder if decoders and decoders.video_decoder != "none" else "none",
         use_trt_vae=decoders.use_trt_vae if decoders else request.use_trt_vae,
         use_int8_vae=decoders.use_int8_vae if decoders else request.use_int8_vae,

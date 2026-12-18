@@ -48,6 +48,8 @@ def graph_options(
         turbo_lora_name=prepared.turbo_lora_name,
         turbo_variant=prepared.selected_turbo,
         turbo_strength=prepared.turbo_strength,
+        silent_acting_lora_name=prepared.silent_acting_lora_name,
+        silent_acting_strength=prepared.silent_acting_strength,
         use_sol=prepared.effective_sol,
         sol_tau=float(request.sampling.sol_tau),
         use_sage=prepared.effective_sage,

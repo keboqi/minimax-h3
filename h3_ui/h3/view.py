@@ -186,6 +186,8 @@ class H3View:
     lightvae_decoder: gr.components.Component
     use_trt_vae: gr.components.Component
     width: gr.components.Component
+    silent_acting: gr.components.Component
+    silent_acting_strength: gr.components.Component
 
     @property
     def values(self) -> Mapping[str, Any]:

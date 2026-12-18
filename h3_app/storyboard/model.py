@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from h3_app.catalog import DEFAULT_SILENT_ACTING, DEFAULT_SILENT_ACTING_STRENGTH, SILENT_ACTING_STRENGTH_RANGE
 from h3_app.contracts import GENERATION_FIELDS
 from h3_app.policy import h3_latent_upscale_dimensions
 from h3_app.settings import H3_MAX_DURATION_SECONDS
@@ -51,6 +52,7 @@ WAITING_PREFIXES = ("Generate scene", "Prepare scene")
 SCENE_FIELDS = frozenset({
     "mode", "prompt", "first_image", "last_image", "duration", "seed",
     "result_format", "image_frames", "fl2va_audio_1", "fl2va_audio_2", "fl2va_audio_3",
+    "silent_acting", "silent_acting_strength",
     *(f"ref_image_{index}" for index in range(1, 10)),
     *(f"ref_video_{index}" for index in range(1, 4)),
     *(f"ref_audio_{index}" for index in range(1, 4)),
@@ -110,11 +112,15 @@ def profile_summary(profile: dict[str, Any]) -> str:
     return " · ".join(part for part in parts if part and part != "None")
 
 
-def new_scene(title="New scene", prompt="", seconds=5, link=FLOW, cast=(), mode=TEXT) -> dict[str, Any]:
+def new_scene(title="New scene", prompt="", seconds=5, link=FLOW, cast=(), mode=TEXT,
+              silent_acting=DEFAULT_SILENT_ACTING,
+              silent_acting_strength=DEFAULT_SILENT_ACTING_STRENGTH) -> dict[str, Any]:
     return {
         "id": new_id(), "title": title, "prompt": prompt, "seconds": int(seconds),
         "link": link, "cast": list(cast), "overlap": DEFAULT_OVERLAP, "seed": -1,
         "takes_per_run": 1, "takes": [], "in_use": None, "mode": mode,
+        "silent_acting": bool(silent_acting),
+        "silent_acting_strength": round(float(silent_acting_strength), 2),
         "first_image": None, "last_image": None, "ref_images": [], "ref_videos": [], "ref_audios": [],
     }
 
@@ -236,6 +242,11 @@ def validate_scene(scene: dict[str, Any]) -> None:
         raise ValueError(f"A scene has at most {MAX_REFERENCE_IMAGES} reference pictures.")
     if len(media["ref_videos"]) > MAX_REFERENCE_VIDEOS or len(media["ref_audios"]) > MAX_REFERENCE_AUDIOS:
         raise ValueError("A scene has at most 3 reference videos and 3 reference audio clips.")
+    if "silent_acting_strength" in scene and scene["silent_acting_strength"] is not None:
+        strength = scene["silent_acting_strength"]
+        low, high = SILENT_ACTING_STRENGTH_RANGE
+        if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not (low <= float(strength) <= high):
+            raise ValueError(f"Silent Acting strength must be between {low:g} and {high:g}.")
 
 
 def flows_from_previous(board: dict[str, Any], index: int) -> bool:
@@ -253,7 +264,7 @@ def scene_inputs(board: dict[str, Any], index: int, *, digest: str | None = None
                 "in": round(start, 3), "out": round(end, 3), "fit": scene.get("fit", RESIZE),
                 "size": list(canvas(board["profile"])), "flow": False, "source_take": None}
     flow = flows_from_previous(board, index)
-    return {
+    inputs = {
         "prompt": scene["prompt"].strip(),
         "seconds": int(scene["seconds"]),
         # Stored cast filenames identify immutable pictures across branches and restores.
@@ -265,6 +276,12 @@ def scene_inputs(board: dict[str, Any], index: int, *, digest: str | None = None
         "source_take": board["scenes"][index - 1]["in_use"] if flow else None,
         **scene_media(scene),
     }
+    if bool(scene.get("silent_acting", False)):
+        inputs["silent_acting"] = True
+        inputs["silent_acting_strength"] = round(
+            float(scene.get("silent_acting_strength", DEFAULT_SILENT_ACTING_STRENGTH)), 2
+        )
+    return inputs
 
 
 def scene_states(board: dict[str, Any]) -> list[str]:
@@ -506,6 +523,10 @@ def scene_request_values(
         duration=float(scene["seconds"]),
         seed=int(seed),
         result_format="Video",
+        silent_acting=bool(scene.get("silent_acting", DEFAULT_SILENT_ACTING)),
+        silent_acting_strength=round(
+            float(scene.get("silent_acting_strength", DEFAULT_SILENT_ACTING_STRENGTH)), 2
+        ),
         **{f"ref_image_{number}": None for number in range(1, 10)},
         **{f"ref_video_{number}": None for number in range(1, 4)},
         **{f"ref_audio_{number}": None for number in range(1, 4)},

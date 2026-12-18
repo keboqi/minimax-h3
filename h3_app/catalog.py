@@ -586,6 +586,9 @@ DEFAULT_CODECOPSD = True
 DEFAULT_CODECOPSD_PRUNING = "default"
 DEFAULT_CODECOPSD_DROP_RATE = 66
 DEFAULT_CODECOPSD_VLM_DROP = True
+DEFAULT_SILENT_ACTING = False
+DEFAULT_SILENT_ACTING_STRENGTH = 1.4
+SILENT_ACTING_STRENGTH_RANGE = (0.0, 2.0)
 
 
 H3_CONDITIONING_CACHE_NODE = "H3ConditioningCache"
@@ -882,6 +885,8 @@ UI_DEFAULTS = {
     "codecopsd_pruning": DEFAULT_CODECOPSD_PRUNING,
     "codecopsd_drop_rate": DEFAULT_CODECOPSD_DROP_RATE,
     "codecopsd_vlm_drop": DEFAULT_CODECOPSD_VLM_DROP,
+    "silent_acting": DEFAULT_SILENT_ACTING,
+    "silent_acting_strength": DEFAULT_SILENT_ACTING_STRENGTH,
     "reuse_unchanged_inputs": True,
     **preset_vae_settings(DEFAULT_PRESET),
     "generation_mode": "Turbo",

@@ -202,6 +202,8 @@ class H3SamplingInputs:
     codecopsd_drop_rate: int = 66
     codecopsd_vlm_drop: bool = True
     accelerator_preset: str = "Balanced"
+    silent_acting: bool = False
+    silent_acting_strength: float = 1.4
 
 
 @dataclass

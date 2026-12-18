@@ -79,6 +79,8 @@ from h3_app.catalog import (
     DEFAULT_CODECOPSD_PRUNING,
     DEFAULT_CODECOPSD_VLM_DROP,
     DEFAULT_H3_ACCELERATOR_PRESET,
+    DEFAULT_SILENT_ACTING,
+    DEFAULT_SILENT_ACTING_STRENGTH,
     DEFAULT_TEMPORAL_LATENT_UPSCALE,
     DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE,
     DEFAULT_TEMPORAL_LATENT_UPSCALE_STEPS,
@@ -824,6 +826,7 @@ def _generation_services() -> generation_services.GenerationServices:
             ensure_h3_temporal_upscaler_model=MODELS.ensure_h3_temporal_upscaler_model,
             ensure_h3_semantic_bridge=MODELS.ensure_h3_semantic_bridge,
             ensure_h3_codecopsd=MODELS.ensure_h3_codecopsd,
+            ensure_h3_silent_acting=MODELS.ensure_h3_silent_acting,
             ensure_h3_veda_predictor=MODELS.ensure_h3_veda_predictor,
             ensure_h3_text_encoder=MODELS.ensure_h3_text_encoder,
             ensure_int8_video_vae=MODELS.ensure_int8_video_vae,
@@ -957,6 +960,8 @@ def generate(
     temporal_latent_upscale_mode: str = DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE,
     temporal_latent_upscale_steps: int = DEFAULT_TEMPORAL_LATENT_UPSCALE_STEPS,
     accelerator_preset: str = DEFAULT_H3_ACCELERATOR_PRESET,
+    silent_acting: bool = DEFAULT_SILENT_ACTING,
+    silent_acting_strength: float = DEFAULT_SILENT_ACTING_STRENGTH,
     progress=gr.Progress(track_tqdm=False),
 ):
     values = dict(locals())

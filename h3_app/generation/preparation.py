@@ -143,6 +143,8 @@ class PreparedH3:
     temporal_upscale_model_name: str | None = None
     temporal_upscale_mode: str = "auto_adaptive_4x (1x/2x/3x/4x)"
     temporal_upscale_steps: int = 2
+    silent_acting_lora_name: str | None = None
+    silent_acting_strength: float = 1.4
 
 
 def _has_visual_conditioning(request: H3Request) -> bool:
@@ -358,13 +360,15 @@ def _resolve_turbo(request, effective, services, models, profile, *, progress) -
 
 
 def _run_label(request, turbo: _TurboChoice, *, needs_video_encoder, effective_stage_offload,
-               selected_image_vae, use_codecopsd: bool = False) -> str:
+               selected_image_vae, use_codecopsd: bool = False, use_silent_acting: bool = False) -> str:
     """What the status reports this run uses."""
     decoder_label = VideoDecoder.from_flags(
         request.output.use_int8_vae, request.output.use_lynnreal_vae,
         request.output.use_trt_vae, request.output.lightvae_decoder, request.output.use_sol_vae,
     ).value
     selected_label = turbo.label + f" · {decoder_label} VAE"
+    if use_silent_acting:
+        selected_label += f" · Silent Acting ({float(request.sampling.silent_acting_strength):g})"
     if use_codecopsd:
         selected_label += " · CodecOPSD"
     if needs_video_encoder:
@@ -685,6 +689,13 @@ def prepare_h3(
     request.sampling.codecopsd_pruning = effective.codecopsd_pruning
     request.sampling.codecopsd_drop_rate = int(effective.codecopsd_drop_rate)
     request.sampling.codecopsd_vlm_drop = bool(effective.codecopsd_vlm_drop)
+    use_silent_acting = bool(
+        effective.silent_acting
+        and float(effective.silent_acting_strength) != 0.0
+        and normalize_result_format(effective.output.result_format) != "Image"
+    )
+    request.sampling.silent_acting = use_silent_acting
+    request.sampling.silent_acting_strength = float(effective.silent_acting_strength)
     request.output.result_format = normalize_result_format(
         effective.output.result_format
     )
@@ -769,6 +780,7 @@ def prepare_h3(
         request, turbo, needs_video_encoder=needs_video_encoder,
         effective_stage_offload=effective_stage_offload, selected_image_vae=selected_image_vae,
         use_codecopsd=use_codecopsd,
+        use_silent_acting=use_silent_acting,
     )
 
     # Variant defaults update outside the generation queue, while this
@@ -840,6 +852,7 @@ def prepare_h3(
             stage_model_offload=effective_stage_offload,
             smart_stage_offload=smart_stage_offload,
             use_codecopsd=use_codecopsd,
+            use_silent_acting=use_silent_acting,
             use_context_windows=context_windows is not None,
         )
         - available
@@ -878,6 +891,26 @@ def prepare_h3(
             services.models.ensure_h3_codecopsd()
         else:
             services.models.ensure_model_keys(("codecopsd_ref2va_lora",))
+
+    silent_acting_lora_name: str | None = None
+    if use_silent_acting:
+        silent_spec = MODEL_SPECS["silent_acting_lora"]
+        silent_acting_lora_name = silent_spec.local_name
+        silent_path = runtime.comfy_dir / "models" / silent_spec.folder / silent_spec.local_name
+        if not services.models.model_file_is_ready(silent_path):
+            progress(0, desc="Downloading Silent Acting LoRA")
+            yield GenerationUpdate(
+                None,
+                progress_status(
+                    "Downloading SOLRICKS Silent Acting LoRA on first use",
+                    started=started,
+                    detail="Rank-32 BF16 facial motion LoRA (~741 MB, gated Hugging Face repo).",
+                ),
+            )
+        if services.models.ensure_h3_silent_acting is not None:
+            services.models.ensure_h3_silent_acting()
+        else:
+            services.models.ensure_model_keys(("silent_acting_lora",))
 
     temporal_upscale_model_name: str | None = None
     temporal_upscale_mode = "auto_adaptive_4x (1x/2x/3x/4x)"
@@ -953,4 +986,6 @@ def prepare_h3(
         temporal_upscale_model_name=temporal_upscale_model_name,
         temporal_upscale_mode=temporal_upscale_mode,
         temporal_upscale_steps=temporal_upscale_steps,
+        silent_acting_lora_name=silent_acting_lora_name,
+        silent_acting_strength=float(request.sampling.silent_acting_strength),
     )

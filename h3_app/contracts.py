@@ -7,6 +7,8 @@ from h3_app.catalog import (
     DEFAULT_CODECOPSD_PRUNING,
     DEFAULT_CODECOPSD_VLM_DROP,
     DEFAULT_H3_ACCELERATOR_PRESET,
+    DEFAULT_SILENT_ACTING,
+    DEFAULT_SILENT_ACTING_STRENGTH,
     DEFAULT_TEMPORAL_LATENT_UPSCALE,
     DEFAULT_TEMPORAL_LATENT_UPSCALE_MODE,
     DEFAULT_TEMPORAL_LATENT_UPSCALE_STEPS,
@@ -103,6 +105,8 @@ GENERATION_FIELDS = (
     "temporal_latent_upscale_mode",
     "temporal_latent_upscale_steps",
     "accelerator_preset",
+    "silent_acting",
+    "silent_acting_strength",
 )
 GENERATION_COMPONENTS = (
     "mode",
@@ -193,6 +197,8 @@ GENERATION_COMPONENTS = (
     "temporal_latent_upscale_mode",
     "temporal_latent_upscale_steps",
     "accelerator_preset",
+    "silent_acting",
+    "silent_acting_strength",
 )
 
 
@@ -240,6 +246,8 @@ class GenerationArguments:
             )
         if len(args) == GENERATION_FIELDS.index("accelerator_preset"):
             args = (*args, DEFAULT_H3_ACCELERATOR_PRESET)
+        if len(args) == GENERATION_FIELDS.index("silent_acting"):
+            args = (*args, DEFAULT_SILENT_ACTING, DEFAULT_SILENT_ACTING_STRENGTH)
         if len(args) != len(GENERATION_FIELDS):
             raise ValueError(
                 f"Expected {len(GENERATION_FIELDS)} generation inputs, received {len(args)}."

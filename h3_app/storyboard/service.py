@@ -29,7 +29,8 @@ from . import clip, model, subtitles
 TAKE_FOLDER = "h3/.storyboard"
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 # Scene fields a sync sets from the plan; the rest are the storyboard's own (takes, take in use).
-SYNC_FIELDS = ("title", "prompt", "seconds", "link", "mode", "cast", "overlap", "seed", "takes_per_run")
+SYNC_FIELDS = ("title", "prompt", "seconds", "link", "mode", "cast", "overlap", "seed", "takes_per_run",
+               "silent_acting", "silent_acting_strength")
 _TRANSLATION_POOL = ThreadPoolExecutor(max_workers=10, thread_name_prefix="storyboard-translation")
 
 
@@ -330,6 +331,7 @@ class StoryboardService:
 
     def update_scene(self, owner, storyboard_id, scene_id, **fields):
         allowed = {"title", "prompt", "seconds", "link", "cast", "overlap", "seed", "takes_per_run",
+                   "silent_acting", "silent_acting_strength",
                    "mode", *model.VIDEO_FIELDS}
         unknown = set(fields) - allowed
         if unknown:

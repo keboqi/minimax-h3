@@ -244,6 +244,8 @@ def add_model_stack(
     sampling_steps: int = 4,
     sla_preset: str = DEFAULT_SLA_PRESET,
     adapter_lora_name: str | None = None,
+    silent_acting_lora_name: str | None = None,
+    silent_acting_strength: float = 1.4,
     use_codecopsd: bool = False,
 ) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
     from h3_gpu import uses_pytorch_attention, validate_attention_mode
@@ -273,6 +275,18 @@ def add_model_stack(
         # Merging into BF16 weights loses part of the update, so the adapter runs in bypass.
         model_ref = Graph.out(graph.add(
             "LoraLoaderBypassModelOnly", model=model_ref, lora_name=adapter_lora_name, strength_model=1.0,
+        ))
+
+    if silent_acting_lora_name and float(silent_acting_strength) != 0.0:
+        if CORE_LORA_LOADER_NODE not in available_nodes:
+            raise H3Error(
+                f"Silent Acting requires {CORE_LORA_LOADER_NODE}, which is not loaded."
+            )
+        model_ref = Graph.out(graph.add(
+            CORE_LORA_LOADER_NODE,
+            model=model_ref,
+            lora_name=silent_acting_lora_name,
+            strength_model=float(silent_acting_strength),
         ))
 
     if turbo_lora_name:
@@ -684,6 +698,12 @@ def h3_refinement_lora_model(
         graph, upstream, lora_name=lora_name, variant=variant,
         available_nodes=available_nodes,
     )
+    # Preserve motion/behavior LoRAs (such as Silent Acting) across Stage-2 refinement swaps.
+    if (
+        node["class_type"] == CORE_LORA_LOADER_NODE
+        and inputs.get("lora_name") == MODEL_SPECS["silent_acting_lora"].local_name
+    ):
+        return Graph.out(graph.add(node["class_type"], **{**inputs, "model": replacement}), model_ref[1])
     # These belong to the old LoRA. The replacement adds its own loader,
     # modulation patch, and (below) sigma shift as appropriate.
     if node["class_type"] in {
@@ -1397,6 +1417,9 @@ class H3GraphOptions:
     # FL2VA only: Ref2VA never applies the bridge.
     semantic_bridge: bool = False
     semantic_bridge_alpha: float = 0.10
+    # T2VA / I2VA / Ref2VA: SOLRICKS Silent Acting motion LoRA.
+    silent_acting_lora_name: str | None = None
+    silent_acting_strength: float = 1.4
     # Ref2VA only: reference-token codec pruning + reference-row LoRA.
     codecopsd: bool = False
     codecopsd_pruning: str = "default"
@@ -1481,6 +1504,8 @@ def _add_options_model_stack(
         veda_predictor=MODEL_SPECS[veda_key].local_name,
         sla_preset=o.sla_preset,
         adapter_lora_name=adapter_lora_name,
+        silent_acting_lora_name=o.silent_acting_lora_name,
+        silent_acting_strength=o.silent_acting_strength,
         use_codecopsd=use_codecopsd,
     )
 
@@ -2048,6 +2073,7 @@ def required_nodes_for(
     smart_stage_offload: bool = False,
     text_encoder_name: str = "",
     use_codecopsd: bool = False,
+    use_silent_acting: bool = False,
     use_context_windows: bool = False,
 ) -> set[str]:
     result_format = normalize_result_format(result_format)
@@ -2096,6 +2122,8 @@ def required_nodes_for(
         common |= turbo_required_nodes(turbo_variant, turbo_lora_filename)
     else:
         common.add(CORE_SAMPLER_NODE)
+    if use_silent_acting:
+        common.add(CORE_LORA_LOADER_NODE)
     if use_sol:
         common.add(SOL_ATTENTION_NODE)
     if use_sage:

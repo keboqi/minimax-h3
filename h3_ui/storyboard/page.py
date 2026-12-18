@@ -53,6 +53,7 @@ from .payload import board_payload, file_url, referenced_paths, translation_trac
 STATIC = Path(__file__).with_name("page")
 STATIC_TYPES = {"posters.js": "application/javascript", "panels.js": "application/javascript", "app.js": "application/javascript", "app.css": "text/css"}
 SCENE_FIELDS = ("title", "prompt", "seconds", "link", "overlap", "seed", "takes_per_run", "cast",
+                "silent_acting", "silent_acting_strength",
                 "video_in", "video_out", "fit")
 INTEGER_FIELDS = ("seconds", "overlap", "seed", "takes_per_run")
 LIBRARY_KINDS = {"image": "Image", "video": "Video", "audio": "Audio"}
@@ -462,6 +463,10 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         for name in ("video_in", "video_out"):
             if fields.get(name) is not None:
                 fields[name] = float(fields[name])
+        if "silent_acting" in fields:
+            fields["silent_acting"] = bool(fields["silent_acting"])
+        if "silent_acting_strength" in fields and fields["silent_acting_strength"] is not None:
+            fields["silent_acting_strength"] = round(float(fields["silent_acting_strength"]), 2)
         if "title" in fields:
             fields["title"] = str(fields["title"]).strip()[:120]
         if "mode" in body:

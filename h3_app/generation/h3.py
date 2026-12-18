@@ -327,6 +327,17 @@ def generate(
             codecopsd_sha256=(
                 MODEL_SPECS["codecopsd_ref2va_lora"].expected_sha256 if prepared.effective_codecopsd else None
             ),
+            silent_acting=bool(prepared.silent_acting_lora_name),
+            silent_acting_strength=(
+                prepared.silent_acting_strength if prepared.silent_acting_lora_name else None
+            ),
+            silent_acting_lora=prepared.silent_acting_lora_name,
+            silent_acting_repo_id=(
+                MODEL_SPECS["silent_acting_lora"].repo_id if prepared.silent_acting_lora_name else None
+            ),
+            silent_acting_revision=(
+                MODEL_SPECS["silent_acting_lora"].revision if prepared.silent_acting_lora_name else None
+            ),
             sampled_frames=prepared.generation_frames,
             context_windows=prepared.context_windows,
             use_trt_vae=request.output.use_trt_vae,

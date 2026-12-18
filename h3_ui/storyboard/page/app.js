@@ -2322,6 +2322,29 @@
               chip("Text", item.mode === "Text to video", () => choose({mode: "Text to video"})),
               chip(item.flow ? "Last frame" : "Frames", item.mode === "First / last frame", () => choose({mode: "First / last frame"})),
               chip(item.flow ? "References ★" : "References", item.mode === "Reference media", () => choose({mode: "Reference media"})))),
+          h("fieldset", {},
+            h("div", {className: "inspector-config-head"},
+              h("legend", {}, "Silent acting"),
+              h("span", {className: "small muted"}, item.silent_acting ? `LoRA ${Number(item.silent_acting_strength ?? 1.4).toFixed(2)}` : "Suppress unwanted lip/jaw speech")),
+            h("div", {className: "segmented two"},
+              chip("Off", !item.silent_acting, () => choose({silent_acting: false})),
+              chip("On", Boolean(item.silent_acting), () => choose({silent_acting: true}))),
+            item.silent_acting && h("div", {className: "row", style: "margin-top:8px;align-items:center;gap:8px"},
+              h("span", {className: "small muted"}, "Strength"),
+              h("input", {
+                type: "range", min: 0, max: 2, step: 0.05,
+                value: Number(item.silent_acting_strength ?? 1.4),
+                style: "flex:1",
+                "aria-label": "Silent acting LoRA strength",
+                oninput: (event) => {
+                  const val = Number(event.target.value);
+                  edit("silent_acting_strength", val);
+                  const lbl = $("scene-silent-acting-strength");
+                  if (lbl) lbl.textContent = val.toFixed(2);
+                },
+              }),
+              h("span", {id: "scene-silent-acting-strength", className: "mono small"},
+                Number(item.silent_acting_strength ?? 1.4).toFixed(2)))),
         ].filter(Boolean)),
         tagHintNode(item),
         promptField(item),

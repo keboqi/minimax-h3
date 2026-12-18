@@ -419,6 +419,8 @@ class H3PageState(OwnerPageState):
                 locked["codecopsd"] = False
             if "temporal_latent_upscale" in plan.inactive:
                 locked["temporal_latent_upscale"] = False
+            if "silent_acting" in plan.inactive:
+                locked["silent_acting"] = False
         references = [name for name in REFERENCE_SLOTS if state["media"].get(name)]
         ready = generation_readiness(values["mode"], state["prompt"], state["media"].get("first_image"),
                                      state["media"].get("last_image"), references)
@@ -615,7 +617,8 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
                        "duration": [catalog.H3_MIN_DURATION_SECONDS, catalog.H3_MAX_DURATION_SECONDS],
                        "single_window_max": catalog.H3_SINGLE_WINDOW_MAX_SECONDS,
                        "face_refine_strength": list(catalog.FACE_REFINE_STRENGTH_RANGE),
-                       "codecopsd_drop_rate": list(catalog.CODECOPSD_DROP_RATE_RANGE)},
+                       "codecopsd_drop_rate": list(catalog.CODECOPSD_DROP_RATE_RANGE),
+                       "silent_acting_strength": list(catalog.SILENT_ACTING_STRENGTH_RANGE)},
             "postprocess_kinds": {"ai": sorted(catalog.AI_POSTPROCESS_OPTIONS), "seedvr2": catalog.SEEDVR2_UPSCALE,
                                   "fixed_scale": list(catalog.RECAVSR_OPTIONS),
                                   "ltx": [catalog.LTX25_UPSCALE, catalog.LTX25_TILED_UPSCALE],

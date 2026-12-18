@@ -79,7 +79,8 @@ def scene_summary(board: dict, index: int) -> str:
         else "Fresh start"
     mode = sb.scene_media(board["scenes"][index])["mode"]
     name = "last frame" if mode == sb.FRAMES and sb.flows_from_previous(board, index) else MODE_NAMES[mode]
-    return f"{start} · {name}"
+    extra = " · silent acting" if board["scenes"][index].get("silent_acting") else ""
+    return f"{start} · {name}{extra}"
 
 
 def _context(board, index, flow) -> str:
@@ -193,6 +194,8 @@ def _scene(storyboard_id, board, index, states, continuations, *, start_seconds:
         "seconds": round(added_raw, 1) if sb.is_media(scene) else scene["seconds"],
         "link": scene["link"], "flow": flow, "overlap": int(scene["overlap"]),
         "seed": int(scene["seed"]), "takes_per_run": int(scene["takes_per_run"]), "cast": list(scene["cast"]),
+        "silent_acting": bool(scene.get("silent_acting", False)),
+        "silent_acting_strength": round(float(scene.get("silent_acting_strength", 1.4)), 2),
         "mode": media["mode"], "runs_as": sb.runs_as(board, index), "state": state,
         "state_label": "Needs input" if state == sb.DRAFT and own else sb.STATE_NAMES[state],
         "previous_done": (not flow) or states[index - 1] == sb.DONE,

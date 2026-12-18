@@ -14,6 +14,8 @@ LABELS = {
     "codecopsd_pruning": "CodecOPSD pruning mode",
     "codecopsd_drop_rate": "CodecOPSD video drop rate",
     "codecopsd_vlm_drop": "CodecOPSD VLM drop",
+    "silent_acting": "Silent Acting",
+    "silent_acting_strength": "Silent Acting strength",
     "steps": "Base sampling steps",
     "text_encoder": "Text encoder",
     "encoder_small_input": "Qwen small input attention",
@@ -242,6 +244,14 @@ def render_settings(plan: ResolvedSettings, extras: dict | None = None) -> str:
         (
             f"Experimental v1 · strength {effective.semantic_bridge_alpha:g} · per token"
             if effective.semantic_bridge
+            else "Off"
+        ),
+    )
+    technical += detail(
+        "Silent Acting",
+        (
+            f"On · strength {float(effective.silent_acting_strength):g} · SOLRICKS v1 LoRA"
+            if effective.silent_acting and float(effective.silent_acting_strength) != 0.0
             else "Off"
         ),
     )

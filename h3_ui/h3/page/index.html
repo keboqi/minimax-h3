@@ -169,6 +169,11 @@
           <div class="seg wrap" role="group" aria-label="Aspect ratio" id="aspect"></div></div>
         <div class="row setting"><span class="small muted name">Size</span>
           <div class="seg wrap" role="group" aria-label="Size" id="tier"></div></div>
+        <div class="row setting"><span class="small muted name">Silent Acting</span>
+          <label class="inline small"><input type="checkbox" id="silent-acting"> Suppress unwanted lip/jaw speech motion (SOLRICKS v1 LoRA)</label></div>
+        <label class="row setting" id="silent-acting-strength-row" hidden><span class="small muted name">LoRA strength</span>
+          <input type="range" id="silent-acting-strength" min="0" max="2" step="0.05" class="grow">
+          <span class="mono small value" id="silent-acting-strength-value"></span></label>
         <div class="row between line-above">
           <span class="small" id="resolution"></span>
           <button type="button" class="link" id="open-size">Exact size &amp; seed</button>
@@ -185,6 +190,6 @@
 <input id="file-input" type="file" hidden>
 <script src="common.js?v=3"></script>
 <script src="motion_guide_kit.js?v=8"></script>
-<script src="app.js?v=10"></script>
+<script src="app.js?v=11"></script>
 </body>
 </html>

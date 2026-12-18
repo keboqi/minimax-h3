@@ -549,6 +549,17 @@
     const ratios = [...new Set(Object.values(app.boot.resolutions).flat().map(ratioOf))];
     seg($("aspect"), [...ratios, "Custom"], chosen.aspect, (value) => pickSize(value, chosen.tier === "custom" ? "draft" : chosen.tier));
     seg($("tier"), TIERS, chosen.tier, (value) => pickSize(chosen.aspect === "Custom" ? "16:9" : chosen.aspect, value));
+    const silentLocked = "silent_acting" in app.s.locked;
+    const silentOn = Boolean(silentLocked ? app.s.locked.silent_acting : v("silent_acting"));
+    $("silent-acting").checked = silentOn;
+    $("silent-acting").disabled = busy || silentLocked;
+    const [saLow, saHigh] = app.boot.limits.silent_acting_strength || [0, 2];
+    const saInput = $("silent-acting-strength");
+    saInput.min = String(saLow);
+    saInput.max = String(saHigh);
+    if (document.activeElement !== saInput) saInput.value = String(v("silent_acting_strength") ?? 1.4);
+    $("silent-acting-strength-value").textContent = Number(saInput.value).toFixed(2);
+    $("silent-acting-strength-row").hidden = !silentOn;
     const auto = v("mode") === "First / last frame" && app.s.media.first_image;
     $("resolution").replaceChildren(h("span", {class: "mono", text: `${v("width")} × ${v("height")}`}),
       h("span", {class: "muted", text: ` · ${auto ? "from the first frame's ratio and the start-frame cap · " : ""}${app.s.resolution.replace(/\d+×\d+ · /, "")}`}));
@@ -963,6 +974,11 @@
     $("prompt").addEventListener("blur", guard(savePrompt));
     $("duration").addEventListener("input", () => { updateDurationDisplay($("duration").value); });
     $("duration").addEventListener("change", () => change("duration", {duration: Number($("duration").value)}));
+    $("silent-acting").addEventListener("change", () => change("silent_acting", {silent_acting: $("silent-acting").checked}));
+    $("silent-acting-strength").addEventListener("input", () => {
+      $("silent-acting-strength-value").textContent = Number($("silent-acting-strength").value).toFixed(2);
+    });
+    $("silent-acting-strength").addEventListener("change", () => change("silent_acting_strength", {silent_acting_strength: Number($("silent-acting-strength").value)}));
     $("run").addEventListener("click", () => { app.progress = []; app.take = 0; startRun("/generate"); });
     $("stop").addEventListener("click", () => interrupt("generate"));
     $("refresh").addEventListener("click", guard(async () => { take(await request("GET", "/run?state=true")); toast("Status refreshed."); }));

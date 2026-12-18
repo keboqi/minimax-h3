@@ -47,6 +47,8 @@ SETTING_NAMES = tuple(
             "codecopsd_pruning",
             "codecopsd_drop_rate",
             "codecopsd_vlm_drop",
+            "silent_acting",
+            "silent_acting_strength",
             "latent_upscale",
             "latent_upscaler_model",
             "latent_upscale_refine_lora",
@@ -339,6 +341,10 @@ class SettingsController:
                     bool(plan.effective.codecopsd)
                     and plan.effective.codecopsd_pruning == "priority"
                 )
+            if name == "silent_acting":
+                props["interactive"] = "silent_acting" not in plan.inactive
+            if name == "silent_acting_strength":
+                props["visible"] = bool(plan.effective.silent_acting)
             if name == "turbo_variant":
                 props["visible"] = current["generation_mode"] == "Turbo"
                 if "turbo_variant" in plan.inactive and plan.effective.generation_mode == "Turbo":
@@ -626,6 +632,7 @@ class SettingsController:
             "codecopsd_drop_rate",
             "codecopsd_vlm_drop",
             "accelerator_preset",
+            "silent_acting_strength",
             "easycache_threshold",
             "easycache_start",
             "easycache_end",
