@@ -558,6 +558,140 @@ class StoryboardWorkshopSkillTests(unittest.TestCase):
         self.assertEqual(env["GPT_IMAGE_API_FAILBACK_URL"], "https://failback.example/openai/v1")
         self.assertEqual(env["GEMINI_API_KEY"], "dummy-gemini")
 
+    def test_auto_enables_silent_acting_for_offscreen_only_vo_with_onstage_characters(self) -> None:
+        spec_dir = self.root / "vo_spec"
+        spec_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Ref2VA: off-screen-only VO while character is on stage -> auto ON
+        vo_ref_prompt = _valid_ref2va_prompt().replace(
+            "steps onto the landing and says, <d>[English] Watch the breakwater tide.</d> "
+            "She closes her lips and sets the brass lantern gently onto the stone sill.",
+            "stands silently on the landing gazing out to sea as she says in an off-screen voiceover, "
+            "<d>[English] Watch the breakwater tide.</d> while <Subject 1>'s lips remain completely closed.",
+        )
+        # 2. Ref2VA: on-screen dialogue -> stays OFF
+        onscreen_prompt = _valid_ref2va_prompt()
+        # 3. Ref2VA: mixed (one off-screen VO + one on-screen line) -> stays OFF
+        mixed_prompt = _valid_ref2va_prompt().replace(
+            "steps onto the landing and says, <d>[English] Watch the breakwater tide.</d> "
+            "She closes her lips and sets the brass lantern gently onto the stone sill.",
+            "walks onto the landing as she says in an off-screen voiceover, "
+            "<d>[English] The harbor never sleeps.</d> while <Subject 1>'s lips remain completely closed. "
+            "Then <Subject 1> (S1), the weathered harbor keeper with a calm mezzo voice, turns and says, "
+            "<d>[English] Watch the tide.</d> She closes her lips.",
+        )
+        # 4. T2VA: pure empty landscape B-roll with off-screen narrator (no on-stage characters) -> stays OFF
+        broll_vo_prompt = (
+            "integrated_multimodal_description: [Shot 1] Wide exterior shot at dawn over a rocky northern breakwater. "
+            "An elderly lighthouse keeper (S1) with a weathered baritone says in an off-screen voiceover, "
+            "<d>[English] She walked away from the harbor before sunrise.</d> "
+            "White foam curls slowly across empty dark granite blocks.\n\n"
+            "overall_soundscape: Deep rhythmic ocean surf rolling over wet rock.\n\n"
+            "non_diegetic_music: N/A\n"
+        )
+        # 5. Ref2VA: off-screen-only VO with explicit silent_acting: false override -> stays OFF (and validate warns)
+        spec = {
+            "name": "Silent Acting Auto Test",
+            "settings": {"width": 1280, "height": 736},
+            "cast": [{"name": "Mara", "image": str(self.mara_png)}],
+            "scenes": [
+                {
+                    "key": "vo_auto",
+                    "title": "Off-screen VO on stage",
+                    "prompt": vo_ref_prompt,
+                    "seconds": 6,
+                    "link": "cut",
+                    "mode": "Reference media",
+                    "cast": ["Mara"],
+                    "ref_images": [str(self.hall_png)],
+                    "ref_audios": [str(self.voice_wav)],
+                },
+                {
+                    "key": "onscreen",
+                    "title": "On-screen dialogue",
+                    "prompt": onscreen_prompt,
+                    "seconds": 6,
+                    "link": "cut",
+                    "mode": "Reference media",
+                    "cast": ["Mara"],
+                    "ref_images": [str(self.hall_png)],
+                    "ref_audios": [str(self.voice_wav)],
+                },
+                {
+                    "key": "mixed",
+                    "title": "Mixed VO and on-screen",
+                    "prompt": mixed_prompt,
+                    "seconds": 8,
+                    "link": "cut",
+                    "mode": "Reference media",
+                    "cast": ["Mara"],
+                    "ref_images": [str(self.hall_png)],
+                    "ref_audios": [str(self.voice_wav)],
+                },
+                {
+                    "key": "broll_vo",
+                    "title": "Empty landscape VO",
+                    "prompt": broll_vo_prompt,
+                    "seconds": 6,
+                    "link": "cut",
+                    "mode": "Text to video",
+                },
+                {
+                    "key": "vo_override_off",
+                    "title": "Explicit off override",
+                    "prompt": vo_ref_prompt,
+                    "seconds": 6,
+                    "link": "cut",
+                    "mode": "Reference media",
+                    "cast": ["Mara"],
+                    "ref_images": [str(self.hall_png)],
+                    "ref_audios": [str(self.voice_wav)],
+                    "silent_acting": False,
+                },
+            ],
+        }
+        spec_path = spec_dir / "spec.json"
+        spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+
+        self.assertEqual(
+            ss.main(["import-spec", "--workspace", str(self.ws), "--spec", str(spec_path)]),
+            0,
+        )
+        store, _runtime, _service = ss._make_runtime(self.ws)
+        _bid, _bname, board = ss._resolve_local_board(store, "Silent Acting Auto Test")
+        by_key = {sc["key"]: sc for sc in board["scenes"]}
+
+        self.assertTrue(by_key["vo_auto"]["silent_acting"])
+        self.assertEqual(by_key["vo_auto"]["silent_acting_strength"], 1.4)
+        self.assertFalse(by_key["onscreen"]["silent_acting"])
+        self.assertFalse(by_key["mixed"]["silent_acting"])
+        self.assertFalse(by_key["broll_vo"]["silent_acting"])
+        self.assertFalse(by_key["vo_override_off"]["silent_acting"])
+
+        # validate warns on vo_override_off (off-screen VO on stage with silent_acting off)
+        # and does NOT warn about silent_acting on vo_auto.
+        _, _, errors, warnings = ss._validate_storyboard(self.ws, "Silent Acting Auto Test")
+        self.assertEqual(errors, [])
+        self.assertTrue(any("Scene 5" in w and "silent_acting" in w for w in warnings), warnings)
+        self.assertFalse(any("Scene 1" in w and "silent_acting" in w for w in warnings), warnings)
+
+        # export-spec preserves silent_acting & silent_acting_strength
+        export_dir = self.root / "vo_export"
+        self.assertEqual(
+            ss.main([
+                "export-spec",
+                "--workspace", str(self.ws),
+                "--project", "Silent Acting Auto Test",
+                "--out", str(export_dir),
+            ]),
+            0,
+        )
+        exported = json.loads((export_dir / "spec.json").read_text(encoding="utf-8"))
+        exp_by_key = {sc["key"]: sc for sc in exported["scenes"]}
+        self.assertTrue(exp_by_key["vo_auto"]["silent_acting"])
+        self.assertEqual(exp_by_key["vo_auto"]["silent_acting_strength"], 1.4)
+        self.assertNotIn("silent_acting", exp_by_key["onscreen"])
+
 
 if __name__ == "__main__":
     unittest.main()

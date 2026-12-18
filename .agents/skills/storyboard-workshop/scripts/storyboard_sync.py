@@ -248,6 +248,46 @@ def _dialogue_entries(prompt: str) -> list[dict[str, Any]]:
     return entries
 
 
+_OFFSCREEN_VOICE_RE = re.compile(
+    r"\b(?:off[\s-]?screen|off[\s-]?camera|voice[\s-]?over|narrat(?:or|ion|es|ing)|"
+    r"inner\s+monologue|internal\s+monologue)\b|画外音|旁白|内心独白",
+    re.I,
+)
+_ONSTAGE_CHARACTER_RE = re.compile(
+    r"<Subject\s+\d+>|"
+    r"\b(?:lips?|mouth|face|faces|eyes|gaze|character|characters|person|people|figure|figures|"
+    r"man|woman|boy|girl|child|keeper|detective|soldier|pilot|doctor|actor|actress|"
+    r"he|she|his|her|him|himself|herself)\b",
+    re.I,
+)
+
+
+def _should_auto_enable_silent_acting(prompt: str, cast: list[str] | tuple[str, ...] = ()) -> bool:
+    """True when every <d> line is off-screen/voiceover while character(s) are on stage."""
+    entries = _dialogue_entries(prompt)
+    if not entries:
+        return False
+    for entry in entries:
+        prefix = str(entry.get("prefix") or "")
+        shot_split = re.split(r"\[Shot\s+\d+\]", prefix)
+        cue = shot_split[-1][-320:] if shot_split else prefix[-320:]
+        if not _OFFSCREEN_VOICE_RE.search(cue):
+            return False
+    if any(str(c).strip() for c in (cast or ())):
+        return True
+    # Strip audio-only sections and the off-screen speaker-intro + <d>...</d> clauses
+    # before checking whether any visible character is actually on stage.
+    visual_only = re.split(r"(?im)^\s*overall_soundscape\s*:", prompt, maxsplit=1)[0]
+    visual_only = re.sub(
+        r"[^.!?。！？\n]*\(\s*S\d+\s*\)[^.!?。！？\n]*?<d>.*?</d>",
+        " ",
+        visual_only,
+        flags=re.S,
+    )
+    visual_only = re.sub(r"<d>.*?</d>", " ", visual_only, flags=re.S)
+    return bool(_ONSTAGE_CHARACTER_RE.search(visual_only))
+
+
 def _estimate_speech_seconds(entries: list[dict[str, Any]]) -> tuple[float, float]:
     """Return ``(speech_plus_switches_s, total_with_buffers_s)``."""
     if not entries:
@@ -701,6 +741,11 @@ def _validate_storyboard(
                 warnings.append(
                     f"{label}: off-screen voiceover missing official post-</d> closed-lips clause in '{visual_field}:'."
                 )
+        if _should_auto_enable_silent_acting(prompt, scene.get("cast") or ()) and not scene.get("silent_acting"):
+            warnings.append(
+                f"{label}: off-screen-only voiceover with on-stage character(s) has 'silent_acting' off "
+                "(enable 'silent_acting: true' or re-import with import-spec to suppress unintended lip sync)."
+            )
         soundscape = raw_values.get("overall_soundscape", "")
         if soundscape and re.search(r"\blips?\s+(?:remain|stay)\s+closed|mouth\s+closed|silent lips", soundscape, re.I):
             warnings.append(
@@ -1031,6 +1076,11 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             f"clip={Path(str(scene.get('video') or '-')).name}"
             if sb.is_media(scene)
             else f"pic={spec['pictures']} vid={spec['videos']} aud={spec['audios']}"
+            + (
+                f" silent={float(scene.get('silent_acting_strength', 1.4)):g}"
+                if scene.get("silent_acting")
+                else ""
+            )
         )
         take = sb.active_take(board, scene)
         take_bits = f"takes={len(scene.get('takes') or [])}"
@@ -1292,6 +1342,9 @@ def cmd_export_spec(args: argparse.Namespace) -> int:
             "seed": int(scene.get("seed", -1)),
             "takes_per_run": int(scene.get("takes_per_run", 1)),
         }
+        if scene.get("silent_acting"):
+            entry["silent_acting"] = True
+            entry["silent_acting_strength"] = round(float(scene.get("silent_acting_strength", 1.4)), 2)
         if media["first_image"]:
             rel = export_asset(media["first_image"], "media", media_out)
             if rel:
@@ -1515,6 +1568,22 @@ def cmd_import_spec(args: argparse.Namespace) -> int:
         for int_f in ("overlap", "seed", "takes_per_run"):
             if item.get(int_f) is not None:
                 planned[int_f] = int(item[int_f])
+        if "silent_acting" in item and item["silent_acting"] is not None:
+            planned["silent_acting"] = bool(item["silent_acting"])
+            if item.get("silent_acting_strength") is not None:
+                planned["silent_acting_strength"] = round(float(item["silent_acting_strength"]), 2)
+        elif _should_auto_enable_silent_acting(prompt, sc_cast):
+            from h3_app.catalog import DEFAULT_SILENT_ACTING_STRENGTH
+            planned["silent_acting"] = True
+            planned["silent_acting_strength"] = (
+                round(float(item["silent_acting_strength"]), 2)
+                if item.get("silent_acting_strength") is not None
+                else DEFAULT_SILENT_ACTING_STRENGTH
+            )
+            print(
+                f"  Auto-enabled Silent Acting ({planned['silent_acting_strength']:g}) on scene #{idx} "
+                f"'{planned.get('title', key or idx)}' (off-screen-only voiceover with on-stage character)."
+            )
         planned_scenes.append(planned)
 
     board_name = str(args.name or spec.get("name") or (existing_board["name"] if existing_board else "Untitled storyboard"))[:120]
@@ -1559,7 +1628,8 @@ def cmd_import_spec(args: argparse.Namespace) -> int:
     print(f"{action} Storyboard '{final_board['name']}' (id={board_id})")
     print("  Changes:", json.dumps(changes, ensure_ascii=False))
     for i, (sc, st) in enumerate(zip(final_board["scenes"], states), 1):
-        print(f"  #{i:02d} [{sc.get('key') or sc['id'][:8]}] {st:8s} · {sb.runs_as(final_board, i - 1)} · {sc['title']}")
+        sa_tag = f" · silent={float(sc.get('silent_acting_strength', 1.4)):g}" if sc.get("silent_acting") else ""
+        print(f"  #{i:02d} [{sc.get('key') or sc['id'][:8]}] {st:8s} · {sb.runs_as(final_board, i - 1)}{sa_tag} · {sc['title']}")
     return 0
 
 
