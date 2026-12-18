@@ -94,6 +94,11 @@ SUBTITLE_STYLES = (
     ("vn", "Visual Novel"),
     ("rpg", "RPG Box"),
     ("cinema", "Cinematic"),
+    ("ensemble", "Ensemble Lanes"),
+    ("bubble", "Speech Bubble"),
+    ("kinetic", "Kinetic Pop"),
+    ("lower_third", "Lower-Third"),
+    ("caption", "Broadcast CC"),
 )
 SUBTITLE_STYLE_IDS = tuple(key for key, _ in SUBTITLE_STYLES)
 DEFAULT_SUBTITLE_STYLE = "cinema"

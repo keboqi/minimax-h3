@@ -3,7 +3,13 @@ import {mixAudioUrl} from "./mix_audio.js";
 import {stageLayers} from "./stage.js";
 import {effectsEnabled} from "./effects.js";
 import {bindFullscreen} from "./fullscreen.js";
-import {DEFAULT_AVATAR_SIZE, DEFAULT_DIALOGUE_OPACITY, DEFAULT_DIALOGUE_STYLE} from "./dialogue_stage.js";
+import {
+  DEFAULT_AVATAR_SIZE,
+  DEFAULT_DIALOGUE_OPACITY,
+  DEFAULT_DIALOGUE_STYLE,
+  DIALOGUE_STYLE_OPTIONS,
+  styleUsesAvatars,
+} from "./dialogue_stage.js";
 import {
   STAGE_LAYOUT_KEY,
   STAGE_SPLIT_SIZE_KEY,
@@ -371,7 +377,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     const video = state.project.video;
     video.subtitle_style = style || DEFAULT_DIALOGUE_STYLE;
     const avatarCtrl = $("dialogue-avatar-control");
-    if (avatarCtrl) avatarCtrl.hidden = video.subtitle_style === "classic";
+    if (avatarCtrl) avatarCtrl.hidden = !styleUsesAvatars(video.subtitle_style);
     saveVideo({video_subtitle_style: video.subtitle_style});
     refreshVideoFile();
     sync();
@@ -444,11 +450,11 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         h("span", {class: "num small", id: "subtitle-size-value", "aria-live": "polite"}, `${video.subtitle_size}%`),
         sizeButton(1, "Larger subtitles", "A+")),
       (() => {
-        const styles = state.boot.video?.subtitle_styles || [
-          {id: "classic", label: "Classic"},
-          {id: "vn", label: "Visual Novel"},
-          {id: "rpg", label: "RPG Box"},
-          {id: "cinema", label: "Cinematic"},
+        const bootStyles = Array.isArray(state.boot.video?.subtitle_styles) ? state.boot.video.subtitle_styles : [];
+        const seen = new Set(bootStyles.map((item) => item.id));
+        const styles = [
+          ...bootStyles,
+          ...DIALOGUE_STYLE_OPTIONS.filter((item) => !seen.has(item.id)),
         ];
         const curStyle = video.subtitle_style || DEFAULT_DIALOGUE_STYLE;
         return h("select", {
@@ -477,7 +483,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
           h("label", {
             class: "dialogue-slider",
             id: "dialogue-avatar-control",
-            hidden: curStyle === "classic",
+            hidden: !styleUsesAvatars(curStyle),
             title: "Adjust character avatar size",
           },
             h("span", {class: "muted small"}, "Avatar"),

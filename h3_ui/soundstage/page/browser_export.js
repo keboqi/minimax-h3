@@ -7,6 +7,7 @@ import {
   dialogueRoster,
   computeStageCast,
   normalizeDialogueStyle,
+  styleUsesAvatars,
 } from "./dialogue_stage.js";
 import {createDialogueExportRenderer, nextSubtitleWordChange} from "./dialogue_export.js";
 import {createCaptionPass, createStillPass} from "./export_gpu.js";
@@ -325,13 +326,21 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
     const dynamic = shotNeedsDynamicCompositor(shot);
     let scene = null;
     if (useUnifiedSubtitles) {
-      if (dialogueStyle === "classic") {
-        const activeIdx = activeSpeech(result.lines, time).active;
-        const line = activeIdx >= 0 ? result.lines[activeIdx] : null;
-        const visible = line && line.end + 0.6 > time ? {index: activeIdx, line} : null;
-        scene = {cast: [], activeLines: visible ? [visible] : [], primaryLine: visible};
+      if (!styleUsesAvatars(dialogueStyle)) {
+        const selection = activeSpeech(result.lines, time);
+        const activeLines = [];
+        for (const idx of selection.lit) {
+          if (result.lines[idx].end > time) activeLines.push({index: idx, line: result.lines[idx]});
+        }
+        const activeIdx = selection.active;
+        const held = !activeLines.length && activeIdx >= 0 && result.lines[activeIdx].end + 0.6 > time;
+        const primaryLine = activeLines.at(-1) ?? (held ? {index: activeIdx, line: result.lines[activeIdx]} : null);
+        scene = {cast: [], activeLines, primaryLine, sounds: result.sounds || []};
       } else {
-        scene = computeStageCast(result.lines, avatarMap, time, dialogueStyle, {portrait: height > width});
+        scene = {
+          ...computeStageCast(result.lines, avatarMap, time, dialogueStyle, {portrait: height > width}),
+          sounds: result.sounds || [],
+        };
       }
     }
     const animated = Boolean(scene?.cast.some(entry => puppets.has(entry.avatarId)));
@@ -920,7 +929,7 @@ export async function renderMP4(options) {
   let tracks = null, avatarMap;
   const puppets = new Map();
   const loadDialogueAssets = async () => {
-    if (!video.subtitles || dialogueStyle === "classic") return;
+    if (!video.subtitles || !styleUsesAvatars(dialogueStyle)) return;
     const roster = dialogueRoster(options.result.lines, options.speakers);
     avatarMap = roster.avatarMap;
     const uniqueIds = roster.ids;

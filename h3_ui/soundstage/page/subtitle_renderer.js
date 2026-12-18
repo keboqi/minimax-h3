@@ -1,5 +1,6 @@
-// Single-Authority Render Spec & Unified Canvas Renderer for all 4 Soundstage subtitle styles
-// (classic, vn, rpg, cinema). Consumed identically by live preview (dialogue_stage.js),
+// Single-Authority Render Spec & Unified Canvas Renderer for all 9 Soundstage subtitle styles
+// (classic, vn, rpg, cinema, ensemble, bubble, kinetic, lower_third, caption).
+// Consumed identically by live preview (dialogue_stage.js),
 // browser WebCodecs export (browser_export.js), and headless server export (export_stage.html).
 
 import {
@@ -55,21 +56,86 @@ export const SUBTITLE_RENDER_SPEC = Object.freeze({
       vignetteEdgeThreshold: 0.55,
       eyebrowColor: "rgba(253, 230, 138, 0.92)",
     }),
+    ensemble: Object.freeze({
+      marginXFrac: 0.03,
+      bottomMarginFrac: 0.03,
+      gapFrac: 0.02,
+      radiusPx: 11,
+    }),
+    bubble: Object.freeze({
+      bottomMarginFrac: 0.05,
+      radiusPx: 16,
+      tailSizePx: 14,
+    }),
+    kinetic: Object.freeze({
+      bottomMarginFrac: 0.08,
+      wordsPerChunk: 5,
+      activeScale: 1.16,
+    }),
+    lower_third: Object.freeze({
+      marginXFrac: 0.035,
+      bottomMarginFrac: 0.045,
+      radiusPx: 10,
+    }),
+    caption: Object.freeze({
+      bottomMarginFrac: 0.05,
+      maxWidthFrac: 0.86,
+      minOpaqueAlpha: 0.78,
+      sfxColor: "#bae6fd",
+    }),
   }),
 });
+
+export function activeSoundCaptions(sounds, time) {
+  if (!Array.isArray(sounds) || !sounds.length || !Number.isFinite(time)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const s of sounds) {
+    const start = Number(s?.start);
+    if (!Number.isFinite(start) || time < start) continue;
+    const isLoop = Boolean(s?.loop);
+    const rawEnd = Number.isFinite(Number(s?.end)) ? Number(s.end) : start + 2.4;
+    const end = isLoop ? start + 2.5 : Math.min(rawEnd, start + 3.2);
+    if (time > end) continue;
+    const clean = String(s?.name || s?.label || "").replace(/[_-]+/g, " ").trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(isLoop ? `[♪ ${clean}]` : `[${clean}]`);
+    if (out.length >= 2) break;
+  }
+  return out;
+}
+
+function extractCueBadge(cues) {
+  const raw = String(cues || "").trim();
+  if (!raw) return "";
+  const match = raw.match(/\b(whisper|fast|slow|stress|angry|laugh|sigh|urgent|soft|sad|surprised|excited|calm|shout)\b/i);
+  return match ? match[1].toUpperCase() : "";
+}
+
+const CLOSING_PUNCT_TOKEN_RE = /^\s*([.,!?;:…，。！？；：、)\]»”’]+)$/;
+const SPACE_BEFORE_PUNCT_RE = /\s+([.,!?;:…，。！？；：、)\]»”’])/g;
 
 // Word-boundary wrapping that preserves per-word timing for karaoke highlighting and
 // still breaks CJK or oversized tokens cleanly without splitting English words mid-word.
 export function lineWordTokens(line) {
   if (line?.words && Array.isArray(line.words.items) && line.words.items.length) {
     const out = [];
-    if (line.words.lead) out.push({text: line.words.lead, start: null, end: null});
+    if (line.words.lead) out.push({text: String(line.words.lead).replace(SPACE_BEFORE_PUNCT_RE, "$1"), start: null, end: null});
     for (const item of line.words.items) {
-      out.push({text: item.text ?? "", start: Number(item.start), end: Number(item.end)});
+      const text = String(item.text ?? "").replace(SPACE_BEFORE_PUNCT_RE, "$1");
+      if (out.length && CLOSING_PUNCT_TOKEN_RE.test(text)) {
+        out[out.length - 1] = {...out[out.length - 1], text: out[out.length - 1].text.replace(/\s+$/, "")};
+        out.push({text: text.replace(/^\s+/, ""), start: Number(item.start), end: Number(item.end)});
+      } else {
+        out.push({text, start: Number(item.start), end: Number(item.end)});
+      }
     }
     return out;
   }
-  return [{text: line?.text || "", start: null, end: null}];
+  return [{text: String(line?.text || "").replace(SPACE_BEFORE_PUNCT_RE, "$1"), start: null, end: null}];
 }
 
 export function splitWrappablePieces(token) {
@@ -296,8 +362,9 @@ export function createUnifiedSubtitleRenderer({
   function drawCharSlot(ctx, entry, time, activeLines, stepDt, nowPlaying) {
     let sw, sh, sx, sy;
     if (style === "vn") {
-      sw = width * (portrait ? 0.48 : 0.34) * avatarScale;
-      sh = height * (portrait ? 0.46 : 0.76) * avatarScale;
+      const centerMul = entry.slot === "center" ? 0.84 : 1;
+      sw = width * (portrait ? 0.48 : 0.34) * avatarScale * centerMul;
+      sh = height * (portrait ? 0.46 : 0.76) * avatarScale * centerMul;
       const vnBottom = Math.max(0.14, Math.min(0.32, (portrait ? 0.22 : 0.20) * boxScale));
       sy = height * (1 - vnBottom) - sh;
       sx = entry.slot === "left" ? width * 0.03 : entry.slot === "right" ? width - sw - width * 0.03 : (width - sw) * 0.5;
@@ -380,16 +447,21 @@ export function createUnifiedSubtitleRenderer({
 
   function drawWordRow(ctx, row, startX, y, fontPx, defaultColor, time, {
     alignCenter = false,
+    alignRight = false,
     boxWidth = 0,
     speakerFont = null,
     bodyFont = null,
     outlineText = false,
   } = {}) {
     let rowW = 0;
-    if (alignCenter) {
+    if (alignCenter || alignRight) {
       for (const piece of row) rowW += piece.width ?? ctx.measureText(piece.text).width;
     }
-    let x = alignCenter ? startX + Math.max(0, (boxWidth - rowW) * 0.5) : startX;
+    let x = alignCenter
+      ? startX + Math.max(0, (boxWidth - rowW) * 0.5)
+      : alignRight
+        ? startX + Math.max(0, boxWidth - rowW)
+        : startX;
     for (const piece of row) {
       const pw = piece.width ?? ctx.measureText(piece.text).width;
       const isSpk = Boolean(piece.isSpeaker);
@@ -406,13 +478,13 @@ export function createUnifiedSubtitleRenderer({
       }
       applyTextShadow(ctx, fontPx, outlineText);
       if (outlineText && typeof ctx.strokeText === "function") {
-        ctx.lineWidth = Math.max(2, fontPx * 0.11);
-        ctx.strokeStyle = "rgba(0, 0, 0, 0.88)";
+        ctx.lineWidth = Math.max(1.8, fontPx * 0.1);
+        ctx.strokeStyle = "rgba(0, 0, 0, 0.86)";
         ctx.lineJoin = "round";
         ctx.strokeText(piece.text, x, y);
       }
       ctx.fillStyle = isSpk
-        ? SUBTITLE_RENDER_SPEC.styles.classic.speakerColor
+        ? (piece.speakerColor || SUBTITLE_RENDER_SPEC.styles.classic.speakerColor)
         : spoken ? palette.spoken : defaultColor;
       ctx.fillText(piece.text, x, y);
       x += pw;
@@ -421,41 +493,65 @@ export function createUnifiedSubtitleRenderer({
 
   function drawClassic(ctx, time, linesToShow) {
     const spec = SUBTITLE_RENDER_SPEC.styles.classic;
-    const primary = linesToShow[linesToShow.length - 1].line;
-    const narrator = isNarratorSpeaker(primary.speaker);
     const baseFontPx = Math.round(Math.min(width * spec.maxFontWidthFrac, Math.max(12, width * spec.fontWidthFrac * scale)));
     const maxW = Math.max(100, width * spec.maxWidthFrac);
     const padX = Math.round(baseFontPx * 0.72);
     const padY = Math.round(baseFontPx * 0.34);
     const innerMaxW = Math.max(80, maxW - padX * 2);
-    const fontStylePrefix = narrator ? "italic " : "";
+    const multi = linesToShow.length > 1;
+    const visibleLines = multi ? linesToShow.slice(0, 3) : [linesToShow[linesToShow.length - 1]];
 
     let fontPx = baseFontPx;
-    let rows = [];
-    let bodyFont = "";
-    let speakerFont = "";
-    for (const factor of [1, 0.88, 0.78]) {
-      fontPx = Math.max(12, Math.round(baseFontPx * factor));
-      bodyFont = `${fontStylePrefix}500 ${fontPx}px ${fontFamily}`;
-      speakerFont = `700 ${fontPx}px ${fontFamily}`;
-      ctx.font = bodyFont;
-      const prefixPieces = (!narrator && primary.speaker)
-        ? [{text: `${primary.speaker}: `, start: null, end: null, isSpace: false, isSpeaker: true}]
-        : null;
-      rows = wrapTimedLines(ctx, primary, innerMaxW, bodyFont, 4, prefixPieces);
-      if (rows.length <= 3) break;
+    const blocks = [];
+    if (!multi) {
+      const primary = visibleLines[0].line;
+      const narrator = isNarratorSpeaker(primary.speaker);
+      const fontStylePrefix = narrator ? "italic " : "";
+      let rows = [];
+      let bodyFont = "";
+      let speakerFont = "";
+      for (const factor of [1, 0.88, 0.78]) {
+        fontPx = Math.max(12, Math.round(baseFontPx * factor));
+        bodyFont = `${fontStylePrefix}500 ${fontPx}px ${fontFamily}`;
+        speakerFont = `700 ${fontPx}px ${fontFamily}`;
+        ctx.font = bodyFont;
+        const prefixPieces = (!narrator && primary.speaker)
+          ? [{text: `${primary.speaker}: `, start: null, end: null, isSpace: false, isSpeaker: true, speakerColor: spec.speakerColor}]
+          : null;
+        rows = wrapTimedLines(ctx, primary, innerMaxW, bodyFont, 4, prefixPieces);
+        if (rows.length <= 3) break;
+      }
+      if (!rows.length) return false;
+      blocks.push({rows, narrator, bodyFont, speakerFont});
+    } else {
+      fontPx = Math.max(12, Math.round(baseFontPx * (visibleLines.length >= 3 ? 0.82 : 0.90)));
+      const speakerFont = `700 ${fontPx}px ${fontFamily}`;
+      for (const {line} of visibleLines) {
+        const narrator = isNarratorSpeaker(line.speaker);
+        const bodyFont = `${narrator ? "italic " : ""}500 ${fontPx}px ${fontFamily}`;
+        ctx.font = bodyFont;
+        const prefixPieces = (!narrator && line.speaker)
+          ? [{text: `${line.speaker}: `, start: null, end: null, isSpace: false, isSpeaker: true, speakerColor: speakerAccentColor(line.speaker)}]
+          : null;
+        const rows = wrapTimedLines(ctx, line, innerMaxW, bodyFont, 2, prefixPieces);
+        if (rows.length) blocks.push({rows, narrator, bodyFont, speakerFont});
+      }
+      if (!blocks.length) return false;
     }
-    if (!rows.length) return false;
 
-    const rowH = fontPx * 1.42;
+    const rowH = fontPx * (multi ? 1.34 : 1.42);
+    let totalRows = 0;
     let contentW = 0;
-    for (const row of rows) {
-      let rw = 0;
-      for (const p of row) rw += p.width ?? ctx.measureText(p.text).width;
-      if (rw > contentW) contentW = rw;
+    for (const block of blocks) {
+      for (const row of block.rows) {
+        totalRows++;
+        let rw = 0;
+        for (const p of row) rw += p.width ?? ctx.measureText(p.text).width;
+        if (rw > contentW) contentW = rw;
+      }
     }
     const bw = Math.min(maxW, contentW + padX * 2);
-    const bh = rows.length * rowH + padY * 2 - (rowH - fontPx) * 0.35;
+    const bh = totalRows * rowH + padY * 2 - (rowH - fontPx) * 0.35;
     const bx = (width - bw) * 0.5;
     const by = Math.max(8, height * (1 - spec.bottomMarginFrac) - bh);
     const radius = Math.max(6, Math.round(width * 0.0078));
@@ -471,34 +567,729 @@ export function createUnifiedSubtitleRenderer({
     }
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
-    const defaultColor = narrator ? spec.narratorColor : spec.textColor;
-    const outlineText = boxAlpha < 0.2;
+    const outlineText = boxAlpha <= 0.35;
     let cursorY = by + padY;
-    for (const row of rows) {
-      drawWordRow(ctx, row, bx + padX, cursorY, fontPx, defaultColor, time, {
-        alignCenter: true,
-        boxWidth: bw - padX * 2,
-        speakerFont,
-        bodyFont,
-        outlineText,
-      });
-      cursorY += rowH;
+    for (const block of blocks) {
+      const defaultColor = block.narrator ? spec.narratorColor : spec.textColor;
+      for (const row of block.rows) {
+        drawWordRow(ctx, row, bx + padX, cursorY, fontPx, defaultColor, time, {
+          alignCenter: !multi,
+          boxWidth: bw - padX * 2,
+          speakerFont: block.speakerFont,
+          bodyFont: block.bodyFont,
+          outlineText,
+        });
+        cursorY += rowH;
+      }
     }
     ctx.restore();
     return true;
   }
 
-  const draw = function draw(ctx, time, {cast = [], activeLines = [], primaryLine = null} = {}, options = null) {
+  function renderAvatarRig(ctx, entry, sx, sy, sw, sh, time, activeLines, stepDt, nowPlaying, {
+    circular = false,
+    ringColor = null,
+  } = {}) {
+    const rec = getRig(entry, sw, sh);
+    if (!rec) return false;
+    const spkLine = activeLines.find(({line}) => String(line.speaker || "").trim().toLowerCase() === entry.key);
+    if (spkLine && rec.lastLineIdx !== spkLine.index) {
+      rec.lastLineIdx = spkLine.index;
+      applyLineReaction(rec.rig, spkLine.line);
+    }
+    const selfIn = (nowPlaying && entry.speaking)
+      ? sampleSpeakerLip(entry.key, time, activeLines, tracks)
+      : {mouthOpen: 0, vowel: 0};
+    const partnerIn = (!entry.speaking && nowPlaying && activeLines.length > 0)
+      ? {mouthOpen: 0.45, vowel: 0}
+      : {mouthOpen: 0, vowel: 0};
+    rec.rig.mirrored = rec.renderer.flipX;
+    rec.rig.step(stepDt, time, selfIn, partnerIn);
+    rec.renderer.render(rec.rig, {speakingGlow: entry.speaking ? rec.rig.speechEnergy : 0});
+
+    ctx.save();
+    if (circular) {
+      const cx = sx + sw * 0.5;
+      const cy = sy + sh * 0.5;
+      const r = Math.min(sw, sh) * 0.5;
+      ctx.beginPath();
+      if (typeof ctx.arc === "function") ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      else ctx.rect(sx, sy, sw, sh);
+      ctx.save();
+      ctx.clip();
+      ctx.fillStyle = "rgba(10, 16, 26, 0.92)";
+      ctx.fillRect(sx, sy, sw, sh);
+      if (!entry.highlighted) {
+        ctx.filter = "brightness(0.75) saturate(0.84)";
+        ctx.globalAlpha = 0.92;
+      }
+      // Zoom slightly onto head/shoulders inside circular medallion.
+      ctx.drawImage(rec.canvas, sx - sw * 0.16, sy - sh * 0.04, sw * 1.32, sh * 1.32);
+      ctx.restore();
+      ctx.strokeStyle = ringColor || (entry.speaking ? speakerAccentColor(entry.name) : "rgba(255, 255, 255, 0.35)");
+      ctx.lineWidth = Math.max(2, width * 0.0022);
+      if (entry.speaking) {
+        ctx.shadowColor = ringColor || speakerAccentColor(entry.name);
+        ctx.shadowBlur = 10;
+      }
+      ctx.beginPath();
+      if (typeof ctx.arc === "function") ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      else ctx.rect(sx, sy, sw, sh);
+      ctx.stroke();
+    } else {
+      if (!entry.highlighted) {
+        ctx.filter = "brightness(0.72) saturate(0.84)";
+        ctx.globalAlpha = 0.92;
+      }
+      ctx.drawImage(rec.canvas, sx, sy, sw, sh);
+    }
+    ctx.restore();
+    return true;
+  }
+
+  function drawEnsemble(ctx, time, animTime, cast, linesToShow, activeLines, stepDt, nowPlaying) {
+    const spec = SUBTITLE_RENDER_SPEC.styles.ensemble;
+    const baseFontPx = Math.round(Math.min(width * 0.042, Math.max(12, width * 0.019 * scale)));
+    const visibleLines = linesToShow.slice(0, 3);
+    const count = visibleLines.length;
+    const marginX = width * spec.marginXFrac;
+    const gap = width * spec.gapFrac;
+    const bottomY = height * (1 - spec.bottomMarginFrac);
+    const outlineText = boxAlpha <= 0.35;
+    const radius = Math.max(7, Math.round(width * 0.0085));
+
+    // Draw compact bust avatars behind/above their respective lanes.
+    for (const entry of cast) {
+      const centerMul = entry.slot === "center" ? 0.82 : 0.92;
+      const sw = width * (portrait ? 0.34 : 0.22) * avatarScale * centerMul;
+      const sh = height * (portrait ? 0.36 : 0.48) * avatarScale * centerMul;
+      const sy = Math.max(8, bottomY - height * 0.14 - sh);
+      const sx = entry.slot === "left"
+        ? marginX
+        : entry.slot === "right"
+          ? width - marginX - sw
+          : (width - sw) * 0.5;
+      renderAvatarRig(ctx, entry, sx, sy, sw, sh, animTime, activeLines, stepDt, nowPlaying);
+    }
+
+    if (!count) return cast.length > 0;
+
+    // Assign each active line a lane box matching its speaker's slot when possible.
+    const fontPx = Math.max(12, Math.round(baseFontPx * (count === 3 ? 0.84 : count === 2 ? 0.92 : 1)));
+    const headerPx = Math.max(11, Math.round(fontPx * 0.84));
+    const padX = Math.round(fontPx * 0.85);
+    const padY = Math.round(fontPx * 0.55);
+    const rowH = fontPx * 1.36;
+    const totalAvailW = width - marginX * 2;
+    const laneW = count === 1
+      ? Math.min(totalAvailW, width * 0.58)
+      : (totalAvailW - gap * (count - 1)) / count;
+
+    // Order lines by cast slot (left -> center -> right) for visual spatial alignment.
+    const slotRank = (line) => {
+      const key = String(line.speaker || "").trim().toLowerCase();
+      const s = cast.find((c) => c.key === key)?.slot;
+      return s === "left" ? 0 : s === "center" ? 1 : s === "right" ? 2 : 1;
+    };
+    const ordered = [...visibleLines].sort((a, b) => slotRank(a.line) - slotRank(b.line));
+
+    const cards = ordered.map(({line}, idx) => {
+      const narrator = isNarratorSpeaker(line.speaker);
+      const accent = speakerAccentColor(line.speaker);
+      const fontDecl = `${narrator ? "italic " : ""}500 ${fontPx}px ${fontFamily}`;
+      ctx.font = fontDecl;
+      const innerW = Math.max(60, laneW - padX * 2);
+      const rows = wrapTimedLines(ctx, line, innerW, fontDecl, count === 3 ? 3 : 4);
+      const headerH = (!narrator && line.speaker) ? headerPx * 1.45 : 0;
+      const cardH = padY * 2 + headerH + Math.max(1, rows.length) * rowH;
+      let laneX;
+      if (count === 1) {
+        const rank = slotRank(line);
+        laneX = rank === 0 ? marginX : rank === 2 ? width - marginX - laneW : (width - laneW) * 0.5;
+      } else {
+        laneX = marginX + idx * (laneW + gap);
+      }
+      return {line, narrator, accent, fontDecl, rows, headerH, cardH, laneX};
+    });
+
+    const unifiedH = Math.min(height * 0.34, Math.max(...cards.map((c) => c.cardH)));
+    const cardY = Math.max(8, bottomY - unifiedH);
+
+    ctx.save();
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    for (const card of cards) {
+      const {line, narrator, accent, fontDecl, rows, headerH, laneX} = card;
+      if (boxAlpha > 0.001) {
+        const bgAlpha = Math.max(0.28, boxAlpha);
+        ctx.fillStyle = `rgba(11, 17, 28, ${bgAlpha.toFixed(3)})`;
+        ctx.strokeStyle = `rgba(255, 255, 255, ${(bgAlpha * 0.24).toFixed(3)})`;
+        ctx.lineWidth = Math.max(1.2, width * 0.0011);
+        drawRoundedRect(ctx, laneX, cardY, laneW, unifiedH, radius);
+        ctx.fill();
+        ctx.stroke();
+
+        // Top speaker-accent bar
+        ctx.save();
+        drawRoundedRect(ctx, laneX, cardY, laneW, unifiedH, radius);
+        ctx.clip();
+        ctx.fillStyle = accent;
+        ctx.fillRect(laneX, cardY, laneW, Math.max(3, height * 0.005));
+        ctx.restore();
+      }
+
+      let cursorY = cardY + padY + 2;
+      if (!narrator && line.speaker) {
+        ctx.font = `700 ${headerPx}px ${fontFamily}`;
+        applyTextShadow(ctx, headerPx, outlineText);
+        ctx.fillStyle = accent;
+        ctx.fillText(line.speaker, laneX + padX, cursorY, laneW - padX * 2);
+        cursorY += headerH;
+      }
+      ctx.font = fontDecl;
+      const bodyColor = narrator ? palette.narrator : palette.unspoken;
+      const maxBottom = cardY + unifiedH - padY * 0.5;
+      for (const row of rows) {
+        if (cursorY + fontPx > maxBottom) break;
+        drawWordRow(ctx, row, laneX + padX, cursorY, fontPx, bodyColor, time, {outlineText});
+        cursorY += rowH;
+      }
+    }
+    ctx.restore();
+    return true;
+  }
+
+  function drawBubble(ctx, time, animTime, cast, linesToShow, activeLines, stepDt, nowPlaying) {
+    const spec = SUBTITLE_RENDER_SPEC.styles.bubble;
+    const baseFontPx = Math.round(Math.min(width * 0.042, Math.max(12, width * 0.0195 * scale)));
+    const outlineText = boxAlpha <= 0.35;
+    const radius = Math.max(10, Math.round(width * 0.0125));
+    const tailSize = Math.max(10, Math.round(width * 0.011));
+
+    // Draw flanking virtual hosts and record their bounding boxes for speech tail anchors.
+    const avatarRects = new Map();
+    for (const entry of cast) {
+      const sw = width * (portrait ? 0.30 : 0.22) * avatarScale;
+      const sh = height * (portrait ? 0.32 : 0.48) * avatarScale;
+      const sy = height - sh;
+      const sx = entry.slot === "right" ? width - sw - width * 0.015 : width * 0.015;
+      renderAvatarRig(ctx, entry, sx, sy, sw, sh, animTime, activeLines, stepDt, nowPlaying);
+      avatarRects.set(entry.key, {sx, sy, sw, sh, slot: entry.slot});
+    }
+
+    const visibleLines = linesToShow.slice(0, 3);
+    if (!visibleLines.length) return cast.length > 0;
+
+    const fontPx = Math.max(12, Math.round(baseFontPx * (visibleLines.length > 1 ? 0.88 : 1)));
+    const padX = Math.round(fontPx * 0.95);
+    const padY = Math.round(fontPx * 0.62);
+    const rowH = fontPx * 1.38;
+    const maxBubbleW = width * (visibleLines.length > 1 ? 0.37 : 0.52);
+
+    ctx.save();
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    let centerStackOffset = 0;
+
+    for (const {line} of visibleLines) {
+      const narrator = isNarratorSpeaker(line.speaker);
+      const key = String(line.speaker || "").trim().toLowerCase();
+      const av = !narrator ? avatarRects.get(key) : null;
+      const accent = speakerAccentColor(line.speaker);
+      const fontDecl = `${narrator ? "italic " : ""}500 ${fontPx}px ${fontFamily}`;
+      ctx.font = fontDecl;
+      const rows = wrapTimedLines(ctx, line, Math.max(90, maxBubbleW - padX * 2), fontDecl, 4);
+      if (!rows.length) continue;
+
+      let contentW = 0;
+      for (const row of rows) {
+        let rw = 0;
+        for (const p of row) rw += p.width ?? ctx.measureText(p.text).width;
+        if (rw > contentW) contentW = rw;
+      }
+      const bw = Math.min(maxBubbleW, Math.max(fontPx * 7, contentW + padX * 2));
+      const bh = padY * 2 + rows.length * rowH - (rowH - fontPx) * 0.3;
+
+      let bx, by;
+      if (av) {
+        const gap = Math.max(14, tailSize + 6);
+        bx = av.slot === "left"
+          ? Math.min(width - bw - 12, av.sx + av.sw * 0.82 + gap)
+          : Math.max(12, av.sx + av.sw * 0.18 - gap - bw);
+        by = Math.max(16, Math.min(height * (1 - spec.bottomMarginFrac) - bh, av.sy + av.sh * 0.38 - bh * 0.5));
+      } else {
+        bx = (width - bw) * 0.5;
+        by = Math.max(14, height * (1 - spec.bottomMarginFrac) - bh - centerStackOffset);
+        centerStackOffset += bh + 12;
+      }
+
+      if (boxAlpha > 0.001) {
+        const bubbleAlpha = Math.max(0.55, Math.min(0.95, boxAlpha + 0.42));
+        ctx.fillStyle = narrator
+          ? `rgba(15, 23, 42, ${bubbleAlpha.toFixed(3)})`
+          : `rgba(18, 24, 38, ${bubbleAlpha.toFixed(3)})`;
+        ctx.strokeStyle = narrator ? "rgba(148, 163, 184, 0.72)" : accent;
+        ctx.lineWidth = Math.max(1.8, width * 0.0016);
+        drawRoundedRect(ctx, bx, by, bw, bh, narrator ? 6 : radius);
+        ctx.fill();
+        ctx.stroke();
+
+        // Directional comic speech tail toward avatar head/mouth
+        if (av) {
+          const tailY = Math.max(by + radius, Math.min(by + bh - radius, av.sy + av.sh * 0.42));
+          ctx.beginPath();
+          if (av.slot === "left") {
+            ctx.moveTo(bx + 2, tailY - tailSize * 0.48);
+            ctx.lineTo(bx - tailSize, tailY + tailSize * 0.12);
+            ctx.lineTo(bx + 2, tailY + tailSize * 0.48);
+          } else {
+            ctx.moveTo(bx + bw - 2, tailY - tailSize * 0.48);
+            ctx.lineTo(bx + bw + tailSize, tailY + tailSize * 0.12);
+            ctx.lineTo(bx + bw - 2, tailY + tailSize * 0.48);
+          }
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      // Speaker name pill on top edge of bubble
+      if (!narrator && line.speaker) {
+        const badgePx = Math.max(10, Math.round(fontPx * 0.72));
+        ctx.font = `700 ${badgePx}px ${fontFamily}`;
+        const tw = ctx.measureText(line.speaker).width;
+        const bPadX = Math.round(badgePx * 0.65);
+        const bW = Math.min(bw * 0.75, tw + bPadX * 2);
+        const bH = Math.round(badgePx * 1.42);
+        const bX = av?.slot === "right" ? bx + bw - bW - 12 : bx + 12;
+        const bY = by - bH * 0.62;
+        ctx.fillStyle = "rgba(12, 18, 30, 0.94)";
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = Math.max(1.3, width * 0.0012);
+        drawRoundedRect(ctx, bX, bY, bW, bH, bH * 0.5);
+        ctx.fill();
+        ctx.stroke();
+        clearTextShadow(ctx);
+        ctx.fillStyle = accent;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(line.speaker, bX + bW * 0.5, bY + bH * 0.52, bW - bPadX);
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+      }
+
+      ctx.font = fontDecl;
+      const bodyColor = narrator ? palette.narrator : palette.unspoken;
+      let cursorY = by + padY;
+      for (const row of rows) {
+        drawWordRow(ctx, row, bx + padX, cursorY, fontPx, bodyColor, time, {outlineText});
+        cursorY += rowH;
+      }
+    }
+    ctx.restore();
+    return true;
+  }
+
+  function drawKinetic(ctx, time, linesToShow) {
+    const spec = SUBTITLE_RENDER_SPEC.styles.kinetic;
+    const visibleLines = linesToShow.slice(0, 3);
+    if (!visibleLines.length) return false;
+    const multi = visibleLines.length > 1;
+    const baseFontPx = Math.round(Math.min(width * 0.058, Math.max(15, width * (multi ? 0.023 : 0.032) * scale)));
+    const chunkSize = multi ? 6 : spec.wordsPerChunk;
+
+    ctx.save();
+    let bottomAnchor = height * (1 - spec.bottomMarginFrac);
+
+    for (let li = visibleLines.length - 1; li >= 0; li--) {
+      const {line} = visibleLines[li];
+      const narrator = isNarratorSpeaker(line.speaker);
+      const accent = speakerAccentColor(line.speaker);
+      const tokens = lineWordTokens(line).flatMap(splitWrappablePieces).filter((p) => !p.isSpace);
+      if (!tokens.length) continue;
+
+      // Determine active word index from karaoke timestamps or linear line progress.
+      let activeIdx = -1;
+      const hasTimes = tokens.some((t) => Number.isFinite(t.start));
+      if (hasTimes) {
+        for (let i = 0; i < tokens.length; i++) {
+          if (Number.isFinite(tokens[i].start) && tokens[i].start <= time) activeIdx = i;
+        }
+      } else if (Number.isFinite(line.start) && Number.isFinite(line.end) && line.end > line.start) {
+        const prog = Math.max(0, Math.min(0.999, (time - line.start) / (line.end - line.start)));
+        activeIdx = Math.floor(prog * tokens.length);
+      }
+      const focusIdx = Math.max(0, activeIdx);
+      const chunkStart = Math.floor(focusIdx / chunkSize) * chunkSize;
+      const chunk = tokens.slice(chunkStart, chunkStart + chunkSize);
+
+      const spaceW = baseFontPx * 0.34;
+      const measured = chunk.map((tok, i) => {
+        const isCurrent = (chunkStart + i) === activeIdx;
+        const wordPx = isCurrent ? Math.round(baseFontPx * spec.activeScale) : baseFontPx;
+        const weight = isCurrent ? 900 : 800;
+        const decl = `${narrator ? "italic " : ""}${weight} ${wordPx}px ${fontFamily}`;
+        ctx.font = decl;
+        return {tok, isCurrent, spoken: (chunkStart + i) <= activeIdx, wordPx, decl, w: ctx.measureText(tok.text).width};
+      });
+
+      const totalW = measured.reduce((sum, m, i) => sum + m.w + (i > 0 ? spaceW : 0), 0);
+      const maxRowW = width * 0.88;
+      const fitScale = totalW > maxRowW ? maxRowW / totalW : 1;
+      const effW = totalW * fitScale;
+      const rowH = baseFontPx * spec.activeScale * 1.15;
+      const rowY = bottomAnchor - rowH;
+
+      // Optional subtle backdrop when user raises box opacity
+      if (boxAlpha > 0.05) {
+        const padX = baseFontPx * 0.7;
+        const padY = baseFontPx * 0.25;
+        ctx.fillStyle = `rgba(6, 10, 18, ${(boxAlpha * 0.72).toFixed(3)})`;
+        drawRoundedRect(ctx, (width - effW) * 0.5 - padX, rowY - padY, effW + padX * 2, rowH + padY * 2, 12);
+        ctx.fill();
+      }
+
+      // Draw kinetic words with active-word pop + glow pill
+      let x = (width - effW) * 0.5;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      const midY = rowY + rowH * 0.52;
+      for (let i = 0; i < measured.length; i++) {
+        const m = measured[i];
+        const scaledPx = Math.max(12, Math.round(m.wordPx * fitScale));
+        const decl = `${narrator ? "italic " : ""}${m.isCurrent ? 900 : 800} ${scaledPx}px ${fontFamily}`;
+        ctx.font = decl;
+        const w = m.w * fitScale;
+        if (m.isCurrent) {
+          clearTextShadow(ctx);
+          ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+          drawRoundedRect(ctx, x - 6, midY - scaledPx * 0.62, w + 12, scaledPx * 1.24, 8);
+          ctx.fill();
+        }
+        applyTextShadow(ctx, scaledPx, true);
+        if (typeof ctx.strokeText === "function") {
+          ctx.lineWidth = Math.max(3, scaledPx * 0.14);
+          ctx.strokeStyle = "rgba(0, 0, 0, 0.94)";
+          ctx.lineJoin = "round";
+          ctx.strokeText(m.tok.text, x, midY);
+        }
+        ctx.fillStyle = m.isCurrent ? accent : m.spoken ? "#ffffff" : "rgba(241, 245, 249, 0.78)";
+        ctx.fillText(m.tok.text, x, midY);
+        x += w + spaceW * fitScale;
+      }
+
+      // Compact speaker pill above kinetic phrase
+      if (!narrator && line.speaker) {
+        const pillPx = Math.max(11, Math.round(baseFontPx * 0.46));
+        ctx.font = `700 ${pillPx}px ${fontFamily}`;
+        const label = String(line.speaker).toUpperCase();
+        const tw = ctx.measureText(label).width;
+        const pW = tw + pillPx * 1.9;
+        const pH = pillPx * 1.65;
+        const pX = (width - pW) * 0.5;
+        const pY = rowY - pH - 6;
+        clearTextShadow(ctx);
+        ctx.fillStyle = "rgba(10, 15, 26, 0.86)";
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.5;
+        drawRoundedRect(ctx, pX, pY, pW, pH, pH * 0.5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        if (typeof ctx.arc === "function") ctx.arc(pX + pillPx * 0.7, pY + pH * 0.5, pillPx * 0.25, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#f8fafc";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, pX + pillPx * 1.25, pY + pH * 0.52);
+        bottomAnchor = pY - 10;
+      } else {
+        bottomAnchor = rowY - 12;
+      }
+    }
+    ctx.restore();
+    return true;
+  }
+
+  function drawLowerThird(ctx, time, animTime, cast, linesToShow, activeLines, stepDt, nowPlaying) {
+    const spec = SUBTITLE_RENDER_SPEC.styles.lower_third;
+    const visibleLines = linesToShow.slice(0, 3);
+    if (!visibleLines.length && !cast.length) return false;
+    const baseFontPx = Math.round(Math.min(width * 0.04, Math.max(12, width * 0.0185 * scale)));
+    const marginX = width * spec.marginXFrac;
+    const bottomY = height * (1 - spec.bottomMarginFrac);
+    const radius = Math.max(6, Math.round(width * 0.0075));
+    const outlineText = boxAlpha <= 0.35;
+    const multi = visibleLines.length > 1;
+    const fontPx = Math.max(12, Math.round(baseFontPx * (multi ? 0.88 : 1)));
+    const rowH = fontPx * 1.36;
+    const padX = Math.round(fontPx * 0.9);
+    const padY = Math.round(fontPx * 0.55);
+    const medallionSize = Math.round(Math.min(height * 0.22, Math.max(52, height * 0.135 * Math.max(0.75, avatarScale))));
+
+    if (!visibleLines.length) {
+      // Idle cast medallions if paused between lines
+      for (const entry of cast) {
+        const mx = entry.slot === "right" ? width - marginX - medallionSize : marginX;
+        const my = bottomY - medallionSize;
+        renderAvatarRig(ctx, entry, mx, my, medallionSize, medallionSize, animTime, activeLines, stepDt, nowPlaying, {circular: true});
+      }
+      return true;
+    }
+
+    const slotMaxW = multi ? (width - marginX * 2 - width * 0.025) * 0.5 : width * 0.66;
+    let extraOffsetY = 0;
+
+    ctx.save();
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+
+    visibleLines.forEach(({line}, idx) => {
+      const narrator = isNarratorSpeaker(line.speaker);
+      const key = String(line.speaker || "").trim().toLowerCase();
+      const castEntry = !narrator ? cast.find((c) => c.key === key) : null;
+      const side = castEntry?.slot === "right" || (multi && idx === 1 && !castEntry) ? "right" : "left";
+      const accent = speakerAccentColor(line.speaker);
+      const cueTag = extractCueBadge(line.cues);
+      const hasMedallion = Boolean(castEntry);
+      const medGap = hasMedallion ? Math.round(fontPx * 0.65) : 0;
+      const cardMaxW = Math.max(140, slotMaxW - (hasMedallion ? medallionSize + medGap : 0));
+
+      const fontDecl = `${narrator ? "italic " : ""}500 ${fontPx}px ${fontFamily}`;
+      ctx.font = fontDecl;
+      const rows = wrapTimedLines(ctx, line, Math.max(80, cardMaxW - padX * 2 - 6), fontDecl, multi ? 2 : 3);
+      if (!rows.length) return;
+
+      let contentW = 0;
+      for (const row of rows) {
+        let rw = 0;
+        for (const p of row) rw += p.width ?? ctx.measureText(p.text).width;
+        if (rw > contentW) contentW = rw;
+      }
+      const namePx = Math.max(11, Math.round(fontPx * 0.82));
+      const headerW = (!narrator && line.speaker) ? (String(line.speaker).length * namePx * 0.72 + (cueTag ? cueTag.length * namePx * 0.6 + 26 : 0)) : 0;
+      const cardW = Math.min(cardMaxW, Math.max(headerW + padX * 2 + 12, contentW + padX * 2 + 10));
+      const headerH = (!narrator && line.speaker) ? namePx * 1.5 : 0;
+      const cardH = Math.max(hasMedallion ? medallionSize * 0.84 : 0, padY * 2 + headerH + rows.length * rowH);
+
+      const stackLift = idx >= 2 ? extraOffsetY : 0;
+      const cardY = Math.max(10, bottomY - cardH - stackLift);
+      if (idx === 0) extraOffsetY = cardH + 10;
+
+      let cardX;
+      if (idx >= 2) {
+        cardX = (width - cardW) * 0.5;
+      } else if (side === "right") {
+        cardX = width - marginX - (hasMedallion ? medallionSize + medGap : 0) - cardW;
+      } else {
+        cardX = marginX + (hasMedallion ? medallionSize + medGap : 0);
+      }
+
+      if (boxAlpha > 0.001) {
+        const bgAlpha = Math.max(0.55, Math.min(0.94, boxAlpha + 0.35));
+        ctx.fillStyle = `rgba(9, 14, 24, ${bgAlpha.toFixed(3)})`;
+        ctx.strokeStyle = `rgba(255, 255, 255, ${(bgAlpha * 0.2).toFixed(3)})`;
+        ctx.lineWidth = Math.max(1, width * 0.0009);
+        drawRoundedRect(ctx, cardX, cardY, cardW, cardH, radius);
+        ctx.fill();
+        ctx.stroke();
+
+        // Crisp vertical accent bar on outer edge
+        ctx.save();
+        drawRoundedRect(ctx, cardX, cardY, cardW, cardH, radius);
+        ctx.clip();
+        ctx.fillStyle = accent;
+        const barW = Math.max(4, width * 0.0032);
+        ctx.fillRect(side === "right" ? cardX + cardW - barW : cardX, cardY, barW, cardH);
+        ctx.restore();
+      }
+
+      const innerX = cardX + padX + (side === "left" ? 4 : 0);
+      let cursorY = cardY + padY;
+      if (!narrator && line.speaker) {
+        ctx.font = `700 ${namePx}px ${fontFamily}`;
+        applyTextShadow(ctx, namePx, outlineText);
+        ctx.fillStyle = accent;
+        const label = String(line.speaker).toUpperCase();
+        ctx.fillText(label, innerX, cursorY, cardW - padX * 2);
+        if (cueTag) {
+          const lw = ctx.measureText(label).width;
+          const tagPx = Math.max(9, Math.round(namePx * 0.72));
+          ctx.font = `700 ${tagPx}px ${fontFamily}`;
+          const tw = ctx.measureText(cueTag).width;
+          const tx = innerX + lw + 10;
+          if (tx + tw + 14 < cardX + cardW - padX) {
+            clearTextShadow(ctx);
+            ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
+            drawRoundedRect(ctx, tx, cursorY + 1, tw + 12, tagPx * 1.45, 4);
+            ctx.fill();
+            ctx.fillStyle = "#e2e8f0";
+            ctx.fillText(cueTag, tx + 6, cursorY + 3);
+          }
+        }
+        cursorY += headerH;
+      }
+
+      ctx.font = fontDecl;
+      const bodyColor = narrator ? palette.narrator : palette.unspoken;
+      for (const row of rows) {
+        drawWordRow(ctx, row, innerX, cursorY, fontPx, bodyColor, time, {outlineText});
+        cursorY += rowH;
+      }
+
+      if (hasMedallion) {
+        const medX = side === "right" ? cardX + cardW + medGap : cardX - medGap - medallionSize;
+        const medY = cardY + (cardH - medallionSize) * 0.5;
+        renderAvatarRig(ctx, castEntry, medX, medY, medallionSize, medallionSize, animTime, activeLines, stepDt, nowPlaying, {
+          circular: true,
+          ringColor: accent,
+        });
+      }
+    });
+
+    ctx.restore();
+    return true;
+  }
+
+  function drawCaption(ctx, time, linesToShow, sounds) {
+    const spec = SUBTITLE_RENDER_SPEC.styles.caption;
+    const sfxBadges = activeSoundCaptions(sounds, time);
+    const visibleLines = linesToShow.slice(0, 3);
+    if (!visibleLines.length && !sfxBadges.length) return false;
+
+    const baseFontPx = Math.round(Math.min(width * 0.042, Math.max(12, width * 0.020 * scale)));
+    const multi = visibleLines.length > 1;
+    const fontPx = Math.max(12, Math.round(baseFontPx * (visibleLines.length >= 3 ? 0.82 : multi ? 0.90 : 1)));
+    const padX = Math.round(fontPx * 0.85);
+    const padY = Math.round(fontPx * 0.42);
+    const maxW = Math.max(120, width * spec.maxWidthFrac);
+    const innerMaxW = Math.max(80, maxW - padX * 2);
+    const rowH = fontPx * 1.38;
+    const ccAlpha = boxAlpha > 0.001 ? Math.max(spec.minOpaqueAlpha, boxAlpha) : 0;
+
+    const blocks = [];
+    let totalRows = 0;
+    let contentW = 0;
+    const speakerFont = `700 ${fontPx}px ${fontFamily}`;
+
+    for (const {line} of visibleLines) {
+      const narrator = isNarratorSpeaker(line.speaker);
+      const bodyFont = `${narrator ? "italic " : ""}500 ${fontPx}px ${fontFamily}`;
+      ctx.font = bodyFont;
+      const prefixPieces = (!narrator && line.speaker)
+        ? [{
+            text: `● ${String(line.speaker).toUpperCase()}: `,
+            start: null,
+            end: null,
+            isSpace: false,
+            isSpeaker: true,
+            speakerColor: speakerAccentColor(line.speaker),
+          }]
+        : null;
+      const rows = wrapTimedLines(ctx, line, innerMaxW, bodyFont, 2, prefixPieces);
+      if (rows.length) {
+        blocks.push({rows, narrator, bodyFont});
+        for (const row of rows) {
+          totalRows++;
+          let rw = 0;
+          for (const p of row) rw += p.width ?? ctx.measureText(p.text).width;
+          if (rw > contentW) contentW = rw;
+        }
+      }
+    }
+
+    ctx.save();
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    let anchorBottom = height * (1 - spec.bottomMarginFrac);
+
+    if (blocks.length) {
+      const bw = Math.min(maxW, contentW + padX * 2);
+      const bh = totalRows * rowH + padY * 2 - (rowH - fontPx) * 0.3;
+      const bx = (width - bw) * 0.5;
+      const by = Math.max(8, anchorBottom - bh);
+      if (ccAlpha > 0.001) {
+        ctx.fillStyle = `rgba(0, 0, 0, ${ccAlpha.toFixed(3)})`;
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+        ctx.lineWidth = 1;
+        drawRoundedRect(ctx, bx, by, bw, bh, 5);
+        ctx.fill();
+        ctx.stroke();
+      }
+      let cursorY = by + padY;
+      for (const block of blocks) {
+        const defaultColor = block.narrator ? palette.narrator : palette.unspoken;
+        for (const row of block.rows) {
+          drawWordRow(ctx, row, bx + padX, cursorY, fontPx, defaultColor, time, {
+            alignCenter: !multi,
+            boxWidth: bw - padX * 2,
+            speakerFont,
+            bodyFont: block.bodyFont,
+            outlineText: ccAlpha < 0.35,
+          });
+          cursorY += rowH;
+        }
+      }
+      anchorBottom = by - 8;
+    }
+
+    if (sfxBadges.length) {
+      const sfxPx = Math.max(11, Math.round(baseFontPx * 0.8));
+      const sfxText = sfxBadges.join("  ");
+      ctx.font = `italic 600 ${sfxPx}px ${fontFamily}`;
+      const sw = Math.min(maxW - padX * 2, ctx.measureText(sfxText).width);
+      const sPadX = Math.round(sfxPx * 0.72);
+      const sPadY = Math.round(sfxPx * 0.32);
+      const bw = sw + sPadX * 2;
+      const bh = sfxPx + sPadY * 2;
+      const bx = (width - bw) * 0.5;
+      const by = Math.max(8, anchorBottom - bh);
+      if (ccAlpha > 0.001) {
+        ctx.fillStyle = `rgba(4, 12, 22, ${Math.min(0.95, ccAlpha).toFixed(3)})`;
+        ctx.strokeStyle = "rgba(186, 230, 253, 0.38)";
+        ctx.lineWidth = 1;
+        drawRoundedRect(ctx, bx, by, bw, bh, 5);
+        ctx.fill();
+        ctx.stroke();
+      }
+      applyTextShadow(ctx, sfxPx, true);
+      ctx.fillStyle = spec.sfxColor;
+      ctx.fillText(sfxText, bx + sPadX, by + sPadY, bw - sPadX * 2);
+    }
+
+    ctx.restore();
+    return true;
+  }
+
+  const draw = function draw(ctx, time, {cast = [], activeLines = [], primaryLine = null, sounds = []} = {}, options = null) {
     const linesToShow = activeLines.length ? activeLines : (primaryLine ? [primaryLine] : []);
     if (style === "classic") {
       if (!linesToShow.length) return false;
       return drawClassic(ctx, time, linesToShow);
+    }
+    if (style === "kinetic") {
+      if (!linesToShow.length) return false;
+      return drawKinetic(ctx, time, linesToShow);
+    }
+    if (style === "caption") {
+      return drawCaption(ctx, time, linesToShow, sounds);
     }
     if (!cast.length && !linesToShow.length) return false;
 
     const stepDt = options?.dt ?? fixedDt;
     const nowPlaying = options?.playing !== undefined ? Boolean(options.playing) : true;
     const animTime = options?.animTime !== undefined ? options.animTime : time;
+
+    if (style === "ensemble") {
+      return drawEnsemble(ctx, time, animTime, cast, linesToShow, activeLines, stepDt, nowPlaying);
+    }
+    if (style === "bubble") {
+      return drawBubble(ctx, time, animTime, cast, linesToShow, activeLines, stepDt, nowPlaying);
+    }
+    if (style === "lower_third") {
+      return drawLowerThird(ctx, time, animTime, cast, linesToShow, activeLines, stepDt, nowPlaying);
+    }
     const cinemaSpec = SUBTITLE_RENDER_SPEC.styles.cinema;
     const cinemaEdge = Math.max(0, (boxAlpha - cinemaSpec.vignetteEdgeThreshold) / (1 - cinemaSpec.vignetteEdgeThreshold)) * boxAlpha;
 
@@ -535,15 +1326,115 @@ export function createUnifiedSubtitleRenderer({
       const primaryOnStage = Boolean(primarySlot);
       const primaryAccent = speakerAccentColor(primary.speaker);
 
-      let bx, by, bw, bh, padL, padR;
+      let bx, by, bw, bh, padL, padR, bottomMargin, maxBh;
       if (style === "vn") {
         const vnSpec = SUBTITLE_RENDER_SPEC.styles.vn;
         bx = width * vnSpec.leftFrac;
         bw = width * vnSpec.widthFrac;
         bh = height * Math.max(vnSpec.heightMinFrac, Math.min(vnSpec.heightMaxFrac, vnSpec.heightBaseFrac * boxScale));
-        by = height - bh - height * vnSpec.bottomMarginFrac;
+        maxBh = height * vnSpec.heightMaxFrac;
+        bottomMargin = height * vnSpec.bottomMarginFrac;
         padL = baseFontPx * 1.35;
         padR = baseFontPx * 1.25;
+      } else if (style === "rpg") {
+        const rpgSpec = SUBTITLE_RENDER_SPEC.styles.rpg;
+        bx = width * rpgSpec.leftFrac;
+        bw = width * rpgSpec.widthFrac;
+        bh = height * Math.max(rpgSpec.heightMinFrac, Math.min(rpgSpec.heightMaxFrac, rpgSpec.heightBaseFrac * boxScale));
+        maxBh = height * rpgSpec.heightMaxFrac;
+        bottomMargin = height * rpgSpec.bottomMarginFrac;
+        const sidePad = Math.min(width * 0.46, width * (0.04 + (portrait ? 0.28 : 0.21) * avatarScale));
+        padL = hasLeft ? sidePad : baseFontPx * 1.3;
+        padR = hasRight ? sidePad : baseFontPx * 1.3;
+      } else {
+        bx = 0;
+        bw = width;
+        bh = height * Math.max(cinemaSpec.heightMinFrac, Math.min(cinemaSpec.heightMaxFrac, cinemaSpec.heightBaseFrac * boxScale));
+        maxBh = height * cinemaSpec.heightMaxFrac;
+        bottomMargin = 0;
+        const noChars = !hasLeft && !hasRight;
+        const sidePad = Math.min(width * 0.46, width * (0.03 + (portrait ? 0.31 : 0.23) * avatarScale));
+        padL = hasLeft ? sidePad : width * (noChars ? 0.08 : 0.04);
+        padR = hasRight ? sidePad : width * (noChars ? 0.08 : 0.04);
+      }
+
+      const textX = bx + padL;
+      const textMaxW = Math.max(80, bw - padL - padR);
+      const cinemaCentered = style === "cinema" && !hasLeft && !hasRight && single;
+      const cinemaRight = style === "cinema" && single && primarySlot === "right";
+      const innerPadY = baseFontPx * (style === "cinema" ? 0.48 : style === "vn" ? 0.65 : 0.72);
+      const outlineText = boxAlpha <= 0.35;
+
+      // Pre-layout text so long lines (e.g. Cinematic at low avatar scale) and 3-way
+      // simultaneous speech expand the box cleanly up to maxBh instead of slicing lines.
+      let singleLayout = null;
+      let multiLayout = null;
+      if (single) {
+        const showInsideHeader =
+          (style === "rpg" && !primaryOnStage && !primaryNarrator && Boolean(primary.speaker))
+          || (style === "cinema" && !primaryNarrator && Boolean(primary.speaker));
+        const hasWords = Boolean(primary.words?.items?.length);
+        const bodyDefaultColor = primaryNarrator
+          ? palette.narrator
+          : (style === "cinema" && !hasWords ? (palette.unspokenUntimed || "#f8fafc") : palette.unspoken);
+        const fontStylePrefix = primaryNarrator ? "italic " : "";
+        const availHBase = Math.max(baseFontPx * 1.8, bh - innerPadY * 2);
+
+        let fontPx = baseFontPx;
+        let rows = [];
+        let headerH = 0;
+        let rowH = fontPx * 1.38;
+        for (const factor of [1, 0.90, 0.80, 0.72]) {
+          fontPx = Math.max(12, Math.round(baseFontPx * factor));
+          headerH = showInsideHeader ? fontPx * (style === "cinema" ? 0.98 : 1.24) : 0;
+          rowH = fontPx * 1.38;
+          const fontDecl = `${fontStylePrefix}500 ${fontPx}px ${fontFamily}`;
+          ctx.font = fontDecl;
+          rows = wrapTimedLines(ctx, primary, textMaxW, fontDecl, 6);
+          if (headerH + rows.length * rowH <= availHBase + 2) break;
+        }
+        const neededBh = headerH + rows.length * rowH + innerPadY * 2;
+        if (neededBh > bh) bh = Math.min(maxBh, neededBh);
+        const availH = Math.max(baseFontPx * 1.8, bh - innerPadY * 2);
+        const maxFitRows = Math.max(1, Math.floor((availH - headerH + 2) / rowH));
+        if (rows.length > maxFitRows) rows = rows.slice(0, maxFitRows);
+        singleLayout = {showInsideHeader, bodyDefaultColor, fontStylePrefix, fontPx, rows, headerH, rowH};
+      } else {
+        const multiCount = linesToShow.length;
+        const multiFontPx = Math.max(12, Math.round(baseFontPx * (multiCount > 2 ? 0.78 : 0.90)));
+        const rowH = multiFontPx * (multiCount > 2 ? 1.28 : 1.36);
+        const topPad = innerPadY * (multiCount > 2 ? 0.55 : 0.78);
+        const bottomPad = innerPadY * 0.48;
+        const items = [];
+        let totalRows = 0;
+        for (const {line} of linesToShow) {
+          const narrator = isNarratorSpeaker(line.speaker);
+          const key = String(line.speaker || "").trim().toLowerCase();
+          const right = !narrator && cast.some(entry => entry.key === key && entry.slot === "right");
+          let label = "";
+          let pw = 0;
+          let lineMaxW = textMaxW;
+          if (!narrator && line.speaker) {
+            label = right ? line.speaker : `${line.speaker}:`;
+            ctx.font = `700 ${multiFontPx}px ${fontFamily}`;
+            pw = Math.min(textMaxW * 0.4, ctx.measureText(label).width) + multiFontPx * 0.48;
+            lineMaxW = Math.max(60, textMaxW - pw);
+          }
+          const fontDecl = `${narrator ? "italic " : ""}500 ${multiFontPx}px ${fontFamily}`;
+          ctx.font = fontDecl;
+          const maxRowsPerSpeaker = multiCount > 2 ? 1 : 2;
+          const rows = wrapTimedLines(ctx, line, lineMaxW, fontDecl, maxRowsPerSpeaker);
+          totalRows += rows.length;
+          items.push({line, narrator, right, label, pw, lineMaxW, fontDecl, rows});
+        }
+        const neededBh = topPad + bottomPad + totalRows * rowH;
+        if (neededBh > bh) bh = Math.min(maxBh, neededBh);
+        multiLayout = {multiFontPx, rowH, topPad, bottomPad, items};
+      }
+
+      by = height - bh - bottomMargin;
+
+      if (style === "vn") {
         if (boxAlpha > 0) {
           if (typeof ctx.createLinearGradient === "function") {
             const grad = ctx.createLinearGradient(0, by, 0, by + bh);
@@ -577,8 +1468,7 @@ export function createUnifiedSubtitleRenderer({
           const tabW = Math.min(bw * 0.6, tw + tabPadX * 2);
           const tabH = tabFontPx + tabPadY * 2;
           const tabInset = baseFontPx * 1.05;
-          const tabX = primarySlot === "right" ? bx + bw - tabW - tabInset
-            : primarySlot === "center" ? bx + (bw - tabW) / 2 : bx + tabInset;
+          const tabX = primarySlot === "right" ? bx + bw - tabW - tabInset : bx + tabInset;
           const tabY = by - tabH;
           const tabAlpha = Math.min(1, boxAlpha * 0.88 + 0.34);
           ctx.fillStyle = `rgba(14, 34, 50, ${tabAlpha.toFixed(3)})`;
@@ -597,14 +1487,6 @@ export function createUnifiedSubtitleRenderer({
           ctx.restore();
         }
       } else if (style === "rpg") {
-        const rpgSpec = SUBTITLE_RENDER_SPEC.styles.rpg;
-        bx = width * rpgSpec.leftFrac;
-        bw = width * rpgSpec.widthFrac;
-        bh = height * Math.max(rpgSpec.heightMinFrac, Math.min(rpgSpec.heightMaxFrac, rpgSpec.heightBaseFrac * boxScale));
-        by = height - bh - height * rpgSpec.bottomMarginFrac;
-        const sidePad = Math.min(width * 0.46, width * (0.04 + (portrait ? 0.28 : 0.21) * avatarScale));
-        padL = hasLeft ? sidePad : baseFontPx * 1.3;
-        padR = hasRight ? sidePad : baseFontPx * 1.3;
         if (boxAlpha > 0) {
           if (typeof ctx.createLinearGradient === "function") {
             const grad = ctx.createLinearGradient(0, by, 0, by + bh);
@@ -645,14 +1527,6 @@ export function createUnifiedSubtitleRenderer({
           }
         }
       } else {
-        bx = 0;
-        bw = width;
-        bh = height * Math.max(cinemaSpec.heightMinFrac, Math.min(cinemaSpec.heightMaxFrac, cinemaSpec.heightBaseFrac * boxScale));
-        by = height - bh;
-        const noChars = !hasLeft && !hasRight;
-        const sidePad = Math.min(width * 0.46, width * (0.03 + (portrait ? 0.31 : 0.23) * avatarScale));
-        padL = hasLeft ? sidePad : width * (noChars ? 0.08 : 0.04);
-        padR = hasRight ? sidePad : width * (noChars ? 0.08 : 0.04);
         if (boxAlpha > 0) {
           if (typeof ctx.createLinearGradient === "function") {
             const bg = ctx.createLinearGradient(0, by + bh, 0, by);
@@ -675,49 +1549,19 @@ export function createUnifiedSubtitleRenderer({
         }
       }
 
-      const textX = bx + padL;
-      const textMaxW = Math.max(80, bw - padL - padR);
-      const cinemaCentered = style === "cinema" && !hasLeft && !hasRight && single;
-      const innerPadY = baseFontPx * (style === "vn" ? 0.72 : 0.78);
-      const availH = Math.max(baseFontPx * 1.8, bh - innerPadY * 2);
-
       ctx.save();
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
 
-      if (single) {
-        const showInsideHeader =
-          (style === "rpg" && !primaryOnStage && !primaryNarrator && Boolean(primary.speaker))
-          || (style === "cinema" && !primaryNarrator && Boolean(primary.speaker));
-        const hasWords = Boolean(primary.words?.items?.length);
-        const bodyDefaultColor = primaryNarrator
-          ? palette.narrator
-          : (style === "cinema" && !hasWords ? (palette.unspokenUntimed || "#f8fafc") : palette.unspoken);
-        const fontStylePrefix = primaryNarrator ? "italic " : "";
-
-        let fontPx = baseFontPx;
-        let rows = [];
-        let headerH = 0;
-        let rowH = fontPx * 1.42;
-        for (const factor of [1, 0.88, 0.78, 0.68]) {
-          fontPx = Math.max(12, Math.round(baseFontPx * factor));
-          headerH = showInsideHeader ? fontPx * (style === "cinema" ? 1.08 : 1.28) : 0;
-          rowH = fontPx * 1.42;
-          const fontDecl = `${fontStylePrefix}500 ${fontPx}px ${fontFamily}`;
-          ctx.font = fontDecl;
-          rows = wrapTimedLines(ctx, primary, textMaxW, fontDecl, 6);
-          if (headerH + rows.length * rowH <= availH + 2) break;
-        }
-        const maxFitRows = Math.max(1, Math.floor((availH - headerH) / rowH));
-        if (rows.length > maxFitRows) rows = rows.slice(0, maxFitRows);
-
+      if (single && singleLayout) {
+        const {showInsideHeader, bodyDefaultColor, fontStylePrefix, fontPx, rows, headerH, rowH} = singleLayout;
         const contentH = headerH + rows.length * rowH;
         let cursorY = style === "cinema"
           ? by + Math.max(innerPadY * 0.6, (bh - contentH) * 0.5)
           : by + innerPadY;
 
         if (showInsideHeader) {
-          applyTextShadow(ctx, fontPx);
+          applyTextShadow(ctx, fontPx, outlineText);
           if (style === "cinema") {
             const eyebrowPx = Math.max(10, Math.round(fontPx * 0.72));
             ctx.font = `600 ${eyebrowPx}px ${fontFamily}`;
@@ -739,7 +1583,9 @@ export function createUnifiedSubtitleRenderer({
         for (const row of rows) {
           drawWordRow(ctx, row, textX, cursorY, fontPx, bodyDefaultColor, time, {
             alignCenter: cinemaCentered,
+            alignRight: cinemaRight,
             boxWidth: textMaxW,
+            outlineText,
           });
           cursorY += rowH;
         }
@@ -753,39 +1599,45 @@ export function createUnifiedSubtitleRenderer({
           ctx.textBaseline = "bottom";
           ctx.fillText("▾", bx + bw - baseFontPx * 0.7, by + bh - baseFontPx * 0.35 + bob);
         }
-      } else {
-        const multiFontPx = Math.max(12, Math.round(baseFontPx * (linesToShow.length > 2 ? 0.82 : 0.92)));
-        const rowH = multiFontPx * 1.38;
-        let cursorY = by + innerPadY * 0.85;
-        const maxBottom = by + bh - innerPadY * 0.5;
-        for (const {line} of linesToShow) {
+      } else if (multiLayout) {
+        const {multiFontPx, rowH, topPad, bottomPad, items} = multiLayout;
+        let cursorY = by + topPad;
+        const maxBottom = by + bh - bottomPad;
+        for (const item of items) {
           if (cursorY + multiFontPx > maxBottom) break;
-          const narrator = isNarratorSpeaker(line.speaker);
-          let lineX = textX;
-          let lineMaxW = textMaxW;
-          if (!narrator && line.speaker) {
-            const key = String(line.speaker).trim().toLowerCase();
-            const right = cast.some(entry => entry.key === key && entry.slot === "right");
-            const label = right ? line.speaker : `${line.speaker}:`;
+          const {line, narrator, right, label, pw, lineMaxW, fontDecl, rows} = item;
+          if (label) {
             ctx.font = `700 ${multiFontPx}px ${fontFamily}`;
-            applyTextShadow(ctx, multiFontPx);
+            applyTextShadow(ctx, multiFontPx, outlineText);
+            if (outlineText && typeof ctx.strokeText === "function") {
+              ctx.lineWidth = Math.max(1.8, multiFontPx * 0.1);
+              ctx.strokeStyle = "rgba(0, 0, 0, 0.86)";
+              ctx.lineJoin = "round";
+              ctx.textAlign = right ? "right" : "left";
+              ctx.strokeText(label, right ? textX + textMaxW : textX, cursorY, textMaxW * 0.4);
+            }
             ctx.fillStyle = speakerAccentColor(line.speaker);
             ctx.textAlign = right ? "right" : "left";
             ctx.fillText(label, right ? textX + textMaxW : textX, cursorY, textMaxW * 0.4);
             ctx.textAlign = "left";
-            const pw = Math.min(textMaxW * 0.4, ctx.measureText(label).width) + multiFontPx * 0.45;
-            if (!right) lineX += pw;
-            lineMaxW = Math.max(60, textMaxW - pw);
           }
-          const fontDecl = `${narrator ? "italic " : ""}500 ${multiFontPx}px ${fontFamily}`;
           ctx.font = fontDecl;
-          const rows = wrapTimedLines(ctx, line, lineMaxW, fontDecl, 2);
           const color = narrator ? palette.narrator : palette.unspoken;
-          for (const row of rows) {
+          for (let r = 0; r < rows.length; r++) {
             if (cursorY + multiFontPx > maxBottom) break;
-            drawWordRow(ctx, row, lineX, cursorY, multiFontPx, color, time);
+            const row = rows[r];
+            if (right) {
+              drawWordRow(ctx, row, textX, cursorY, multiFontPx, color, time, {
+                alignRight: true,
+                boxWidth: r === 0 ? lineMaxW : textMaxW,
+                outlineText,
+              });
+            } else {
+              drawWordRow(ctx, row, r === 0 ? textX + pw : textX, cursorY, multiFontPx, color, time, {
+                outlineText,
+              });
+            }
             cursorY += rowH;
-            lineX = textX;
           }
         }
       }
@@ -799,15 +1651,15 @@ export function createUnifiedSubtitleRenderer({
   };
 
   draw.bandFor = (scene) => {
-    if (style === "classic") {
-      const bandH = Math.ceil(height * 0.34);
+    if (style === "classic" || style === "kinetic" || style === "caption") {
+      const bandH = Math.ceil(height * 0.36);
       const top = Math.max(0, height - bandH);
       return {y: top, h: height - top};
     }
-    if (style === "cinema" || scene?.cast?.length) return null;
+    if (style === "cinema" || style === "ensemble" || style === "bubble" || style === "lower_third" || scene?.cast?.length) return null;
     const bh = style === "vn"
-      ? height * Math.max(0.15, Math.min(0.32, 0.22 * boxScale))
-      : height * Math.max(0.18, Math.min(0.36, 0.25 * boxScale));
+      ? height * SUBTITLE_RENDER_SPEC.styles.vn.heightMaxFrac
+      : height * SUBTITLE_RENDER_SPEC.styles.rpg.heightMaxFrac;
     const margin = style === "vn" ? height * 0.03 : height * 0.04;
     const tabExtra = style === "vn" ? Math.ceil(width * 0.055 * scale) + 12 : 8;
     const top = Math.max(0, Math.floor(height - bh - margin - tabExtra));

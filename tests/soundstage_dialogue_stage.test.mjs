@@ -1,17 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {createUnifiedSubtitleRenderer} from "../h3_ui/soundstage/page/subtitle_renderer.js";
+import {activeSoundCaptions, createUnifiedSubtitleRenderer} from "../h3_ui/soundstage/page/subtitle_renderer.js";
 
 import {
   DEFAULT_AVATAR_SIZE,
   DEFAULT_DIALOGUE_OPACITY,
   DEFAULT_DIALOGUE_STYLE,
+  DIALOGUE_STYLES,
   buildSpeakerAvatarMap,
   computeStageCast,
   createDialogueStage,
   dialogueRoster,
   normalizeDialogueStyle,
   sampleSpeakerLip,
+  styleUsesAvatars,
 } from "../h3_ui/soundstage/page/dialogue_stage.js";
 
 const SPEAKERS = [
@@ -209,4 +211,174 @@ test("sampleSpeakerLip reads 30Hz tracks and falls back to synthetic speech", ()
 
   const fallback = sampleSpeakerLip("leo", 3.2, [{ index: 1, line: LINES[1] }], null);
   assert.ok(fallback.mouthOpen > 0.1);
+});
+
+test("simultaneously speaking characters steal an idle seat instead of evicting each other", () => {
+  const speakers = [
+    { slot: 0, name: "Vale", avatar: { avatar_id: "av-vale", enabled: true } },
+    { slot: 1, name: "Rue", avatar: { avatar_id: "av-rue", enabled: true } },
+    { slot: 2, name: "Finch", avatar: { avatar_id: "av-finch", enabled: true } },
+  ];
+  // Vale (left) and Rue (right) converse first, so Finch also hashes/assigns to left.
+  // Then Finch and Vale speak simultaneously while Rue is silent.
+  const lines = [
+    { speaker: "Vale", start: 0, end: 2, text: "Welcome." },
+    { speaker: "Rue", start: 2.2, end: 4, text: "Indeed." },
+    { speaker: "Finch", start: 5, end: 7, text: "Objection!" },
+    { speaker: "Vale", start: 5.5, end: 7.5, text: "Going twice!" },
+  ];
+  const map = buildSpeakerAvatarMap(speakers);
+  for (const style of ["rpg", "cinema"]) {
+    const { cast } = computeStageCast(lines, map, 6.0, style);
+    const names = new Set(cast.map((c) => c.name));
+    assert.equal(names.has("Vale"), true);
+    assert.equal(names.has("Finch"), true);
+    assert.equal(cast.every((c) => c.speaking), true);
+  }
+});
+
+test("cinematic wraps long lines at 50% avatar scale without truncating and aligns right-slot text", () => {
+  const drawn = [];
+  const stroked = [];
+  const ctx = new Proxy({
+    measureText: (text) => ({ width: text.length * 11 }),
+    fillText(text, x, y) { drawn.push({ text, x, y }); },
+    strokeText(text, x, y) { stroked.push({ text, x, y }); },
+    createLinearGradient: () => ({ addColorStop() {} }),
+  }, { get: (obj, key) => obj[key] ?? (() => {}) });
+
+  const draw = createUnifiedSubtitleRenderer({
+    video: { subtitle_style: "cinema", subtitle_size: 100, avatar_size: 50, dialogue_opacity: 30 },
+    width: 1280,
+    height: 720,
+  });
+  const longLine = {
+    speaker: "Rue",
+    start: 0,
+    end: 5,
+    text: "To make your own cut, pull the project into Workshop, inspect the shots and change a cue. Try sending that whale the other way.",
+  };
+  const cast = [
+    { key: "vale", name: "Vale", avatarId: "av-vale", slot: "left", speaking: false, highlighted: false },
+    { key: "rue", name: "Rue", avatarId: "av-rue", slot: "right", speaking: true, highlighted: true },
+  ];
+  draw(ctx, 1.0, { cast, activeLines: [{ index: 0, line: longLine }], primaryLine: { index: 0, line: longLine } });
+  const joined = drawn.map((d) => d.text).join("").replace(/\s+/g, " ");
+  assert.match(joined, /whale the other way\./);
+  assert.ok(stroked.length > 0, "low box opacity should apply subtle text outline");
+  const lastBody = drawn.find((d) => d.text.includes("whale"));
+  assert.ok(lastBody && lastBody.x > 400, "right-slot speaker text should align right toward avatar");
+});
+
+test("all 4 styles render 3 simultaneous speakers, right-align right-slot overlap text, and trim punctuation space", () => {
+  const threeLines = [
+    {
+      speaker: "Duke",
+      start: 1,
+      end: 3,
+      text: "I bid one pearl .",
+      words: {
+        items: [
+          { text: "I ", start: 1.0, end: 1.2 },
+          { text: "bid ", start: 1.2, end: 1.5 },
+          { text: "one ", start: 1.5, end: 1.8 },
+          { text: "pearl ", start: 1.8, end: 2.2 },
+          { text: " .", start: 2.2, end: 2.4 },
+        ],
+      },
+    },
+    { speaker: "Finch", start: 1, end: 3, text: "I bid one pearl !" },
+    { speaker: "Pearl", start: 1, end: 3, text: "I bid one pearl ." },
+  ];
+  const cast = [
+    { key: "finch", name: "Finch", avatarId: "av-finch", slot: "left", speaking: true, highlighted: true },
+    { key: "duke", name: "Duke", avatarId: "av-duke", slot: "right", speaking: true, highlighted: true },
+  ];
+  const activeLines = threeLines.map((line, index) => ({ index, line }));
+
+  for (const style of ["classic", "vn", "rpg", "cinema"]) {
+    const drawn = [];
+    const ctx = new Proxy({
+      measureText: (text) => ({ width: text.length * 10 }),
+      fillText(text, x, y) { drawn.push({ text, x, y }); },
+      createLinearGradient: () => ({ addColorStop() {} }),
+    }, { get: (obj, key) => obj[key] ?? (() => {}) });
+    const draw = createUnifiedSubtitleRenderer({
+      video: { subtitle_style: style, subtitle_size: 100, avatar_size: 50, dialogue_opacity: 30 },
+      width: 1280,
+      height: 720,
+    });
+    draw(ctx, 1.9, { cast: style === "classic" ? [] : cast, activeLines, primaryLine: activeLines[2] });
+    const full = drawn.map((d) => d.text).join("");
+    assert.ok(full.includes("Duke"), `${style} should show Duke`);
+    assert.ok(full.includes("Finch"), `${style} should show Finch`);
+    assert.ok(full.includes("Pearl"), `${style} should show Pearl`);
+    assert.equal(full.includes("pearl ."), false, `${style} should strip space before period`);
+    assert.equal(full.includes("pearl !"), false, `${style} should strip space before exclamation`);
+    if (style !== "classic") {
+      const dukeWord = drawn.find((d) => d.text.trim() === "pearl" && d.y === drawn.find((l) => l.text === "Duke")?.y);
+      assert.ok(dukeWord && dukeWord.x > 600, `${style} right-slot overlap text should sit near right-aligned Duke label`);
+    }
+  }
+});
+
+test("all 5 new subtitle styles normalize, respect avatar mode, and render cleanly", () => {
+  const newStyles = ["ensemble", "bubble", "kinetic", "lower_third", "caption"];
+  for (const s of newStyles) {
+    assert.equal(DIALOGUE_STYLES.includes(s), true);
+    assert.equal(normalizeDialogueStyle(s), s);
+  }
+  assert.equal(styleUsesAvatars("ensemble"), true);
+  assert.equal(styleUsesAvatars("bubble"), true);
+  assert.equal(styleUsesAvatars("lower_third"), true);
+  assert.equal(styleUsesAvatars("kinetic"), false);
+  assert.equal(styleUsesAvatars("caption"), false);
+
+  const lines = [
+    { speaker: "Duke", start: 1, end: 3, text: "I bid one pearl.", cues: "stress" },
+    { speaker: "Finch", start: 1, end: 3, text: "I bid one pearl!", cues: "fast" },
+    { speaker: "Pearl", start: 1, end: 3, text: "I bid one pearl.", cues: "whisper" },
+  ];
+  const activeLines = lines.map((line, index) => ({ index, line }));
+  const cast = [
+    { key: "duke", name: "Duke", avatarId: "av-duke", slot: "left", speaking: true, highlighted: true },
+    { key: "finch", name: "Finch", avatarId: "av-finch", slot: "center", speaking: true, highlighted: true },
+    { key: "pearl", name: "Pearl", avatarId: "av-pearl", slot: "right", speaking: true, highlighted: true },
+  ];
+  const sounds = [
+    { name: "gavel_strike", start: 1.5, end: 2.6, loop: false },
+    { name: "auction_murmur", start: 0.5, end: 30, loop: true },
+  ];
+
+  assert.deepEqual(activeSoundCaptions(sounds, 2.0), ["[gavel strike]", "[♪ auction murmur]"]);
+  assert.deepEqual(activeSoundCaptions(sounds, 6.0), []);
+
+  for (const style of newStyles) {
+    const drawn = [];
+    const ctx = new Proxy({
+      measureText: (text) => ({ width: text.length * 10 }),
+      fillText(text, x, y) { drawn.push({ text, x, y }); },
+      createLinearGradient: () => ({ addColorStop() {} }),
+    }, { get: (obj, key) => obj[key] ?? (() => {}) });
+    const draw = createUnifiedSubtitleRenderer({
+      video: { subtitle_style: style, subtitle_size: 100, avatar_size: 50, dialogue_opacity: 30 },
+      width: 1280,
+      height: 720,
+    });
+    const ok = draw(ctx, 2.0, {
+      cast: styleUsesAvatars(style) ? cast : [],
+      activeLines,
+      primaryLine: activeLines[0],
+      sounds,
+    });
+    assert.equal(ok, true, `${style} should render`);
+    const textAll = drawn.map((d) => d.text).join(" ");
+    assert.match(textAll, /pearl/i, `${style} should render dialogue text`);
+    if (style === "caption") {
+      assert.match(textAll, /\[gavel strike\]/, "caption should render active SFX badge");
+    }
+    if (style === "lower_third") {
+      assert.match(textAll, /STRESS/, "lower_third should render cue tag badge");
+    }
+  }
 });

@@ -897,6 +897,7 @@ export function startWorkspace() {
       playing: !mix.paused,
       lines: result.lines,
       speakers: state.project.speakers || [],
+      sounds: result.sounds || [],
       portrait: (videoCfg.stills?.orientation || videoCfg.orientation) === "portrait",
       projectName: state.project.name,
       mixVersion: result.version,

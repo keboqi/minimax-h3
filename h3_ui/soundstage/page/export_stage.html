@@ -25,7 +25,7 @@
   import {createDynamicCompositor, selectH264EncoderConfig} from "./browser_export.js";
   import {Muxer, StreamTarget} from "./mp4-muxer.js";
   import {shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
-  import {dialogueRoster, computeStageCast, normalizeDialogueStyle} from "./dialogue_stage.js";
+  import {dialogueRoster, computeStageCast, normalizeDialogueStyle, styleUsesAvatars} from "./dialogue_stage.js";
   import {createDialogueExportRenderer} from "./dialogue_export.js";
 
   const width = innerWidth;
@@ -122,7 +122,7 @@
     overlay.style.display = "none";
     overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
     const style = normalizeDialogueStyle(dialogue?.subtitle_style);
-    if (dialogue && dialogue.subtitles && style !== "classic") {
+    if (dialogue && dialogue.subtitles && styleUsesAvatars(style)) {
       const lines = Array.isArray(dialogue.lines) ? dialogue.lines : [];
       const speakers = Array.isArray(dialogue.speakers) ? dialogue.speakers : [];
       const roster = dialogueRoster(lines, speakers);

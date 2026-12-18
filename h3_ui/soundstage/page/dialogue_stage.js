@@ -18,10 +18,36 @@ const SPEAKER_ACCENT_PALETTE = [
   "#fda4af", // coral
 ];
 
-export const DIALOGUE_STYLES = ["classic", "vn", "rpg", "cinema"];
+export const DIALOGUE_STYLES = [
+  "classic",
+  "vn",
+  "rpg",
+  "cinema",
+  "ensemble",
+  "bubble",
+  "kinetic",
+  "lower_third",
+  "caption",
+];
+export const DIALOGUE_STYLE_OPTIONS = Object.freeze([
+  { id: "classic", label: "Classic" },
+  { id: "vn", label: "Visual Novel" },
+  { id: "rpg", label: "RPG Box" },
+  { id: "cinema", label: "Cinematic" },
+  { id: "ensemble", label: "Ensemble Lanes" },
+  { id: "bubble", label: "Speech Bubble" },
+  { id: "kinetic", label: "Kinetic Pop" },
+  { id: "lower_third", label: "Lower-Third" },
+  { id: "caption", label: "Broadcast CC" },
+]);
+export const AVATAR_FREE_STYLES = new Set(["classic", "kinetic", "caption"]);
 export const DEFAULT_DIALOGUE_STYLE = "cinema";
 export const DEFAULT_AVATAR_SIZE = 50;
 export const DEFAULT_DIALOGUE_OPACITY = 30;
+
+export function styleUsesAvatars(style) {
+  return !AVATAR_FREE_STYLES.has(normalizeDialogueStyle(style));
+}
 
 export function isNarratorSpeaker(speaker) {
   const key = String(speaker || "").trim();
@@ -43,7 +69,13 @@ export function dialogueFontFamily(style) {
   if (norm === "rpg") {
     return 'Georgia, "Noto Serif CJK SC", "Songti SC", "SimSun", serif';
   }
-  if (norm === "cinema") {
+  if (norm === "caption") {
+    return '"SF Mono", "Cascadia Mono", Consolas, "PingFang SC", "Microsoft YaHei", monospace';
+  }
+  if (norm === "kinetic") {
+    return '"Segoe UI", "Helvetica Neue", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
+  }
+  if (norm === "cinema" || norm === "lower_third") {
     return 'system-ui, -apple-system, "Helvetica Neue", "PingFang SC", "Microsoft YaHei", sans-serif';
   }
   return 'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
@@ -59,13 +91,37 @@ export function dialogueHighlightColors(style) {
       narrator: "#e7d7bf",
     };
   }
-  if (norm === "cinema") {
+  if (norm === "cinema" || norm === "lower_third") {
     return {
       spoken: "#ffffff",
-      activeBg: "rgba(255, 255, 255, 0.12)",
-      unspoken: "rgba(241, 245, 249, 0.66)",
+      activeBg: "rgba(255, 255, 255, 0.14)",
+      unspoken: "rgba(241, 245, 249, 0.68)",
       unspokenUntimed: "#f8fafc",
       narrator: "rgba(241, 245, 249, 0.88)",
+    };
+  }
+  if (norm === "bubble") {
+    return {
+      spoken: "#fef08a",
+      activeBg: "rgba(250, 204, 21, 0.24)",
+      unspoken: "#f8fafc",
+      narrator: "#e2e8f0",
+    };
+  }
+  if (norm === "kinetic") {
+    return {
+      spoken: "#fde047",
+      activeBg: "rgba(250, 204, 21, 0.28)",
+      unspoken: "#ffffff",
+      narrator: "#e2e8f0",
+    };
+  }
+  if (norm === "caption") {
+    return {
+      spoken: "#fde047",
+      activeBg: "rgba(253, 224, 71, 0.2)",
+      unspoken: "#ffffff",
+      narrator: "#cbd5e1",
     };
   }
   return {
@@ -209,12 +265,13 @@ function speakerSeats(lines, avatarMap, slots) {
  * Keeps conversing characters in stable left/right slots instead of jumping every line.
  */
 export function computeStageCast(lines, avatarMap, time, style, { portrait = false } = {}) {
-  if (!lines?.length || !avatarMap || style === "classic") {
+  const normStyle = normalizeDialogueStyle(style);
+  if (!lines?.length || !avatarMap || !styleUsesAvatars(normStyle)) {
     return { cast: [], activeLines: [], primaryLine: null };
   }
   const selection = activeSpeech(lines, time);
   const cached = scenes.get(avatarMap);
-  if (cached && cached.selection === selection && cached.style === style && cached.portrait === portrait &&
+  if (cached && cached.selection === selection && cached.style === normStyle && cached.portrait === portrait &&
       time >= cached.from && time < cached.holdEnd && time - CONVERSATION_WINDOW_SEC <= cached.oldestEnd) {
     return cached.scene;
   }
@@ -230,7 +287,7 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
   let oldestEnd = Infinity;
 
   const speakingSet = new Set(activeLines.map(({ line }) => String(line.speaker || "").trim().toLowerCase()));
-  const maxSlots = (style === "vn" && !portrait) ? 3 : 2;
+  const maxSlots = ((normStyle === "vn" || normStyle === "ensemble") && !portrait) ? 3 : 2;
 
   const seats = speakerSeats(lines, avatarMap, maxSlots);
   const lastSpokenAt = new Map();
@@ -242,17 +299,35 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
     lastSpokenAt.set(key, Math.max(lastSpokenAt.get(key) ?? -Infinity, ln.end));
   }
 
-  // Replace only the occupant of the incoming speaker's seat. All voices
-  // remain captioned even when there are more speakers than available seats.
+  // Replace only the occupant of the incoming speaker's seat, unless two actively
+  // speaking characters map to the same static seat — in that case, let the displaced
+  // active speaker claim an empty or idle (non-speaking) seat so active speakers stay visible.
   const primaryKey = String(primaryLine?.line.speaker || "").trim().toLowerCase();
   const priority = key => key === primaryKey ? 2 : Number(speakingSet.has(key));
+  const seatOrder = maxSlots === 3 ? ["left", "right", "center"] : ["left", "right"];
   const occupants = new Map();
+  const displacedSpeaking = [];
   for (const key of lastSpokenAt.keys()) {
     const slot = seats.get(avatarMap.get(key).avatarId);
     const old = occupants.get(slot);
-    if (!old || priority(key) > priority(old) ||
-        (priority(key) === priority(old) && lastSpokenAt.get(key) > lastSpokenAt.get(old))) {
+    if (!old) {
       occupants.set(slot, key);
+    } else if (priority(key) > priority(old) ||
+        (priority(key) === priority(old) && lastSpokenAt.get(key) > lastSpokenAt.get(old))) {
+      if (priority(old) > 0) displacedSpeaking.push(old);
+      occupants.set(slot, key);
+    } else if (priority(key) > 0) {
+      displacedSpeaking.push(key);
+    }
+  }
+  if (displacedSpeaking.length) {
+    displacedSpeaking.sort((a, b) => priority(b) - priority(a) || lastSpokenAt.get(b) - lastSpokenAt.get(a));
+    for (const key of displacedSpeaking) {
+      const targetSlot = seatOrder.find((slot) => !occupants.has(slot))
+        ?? seatOrder
+          .filter((slot) => priority(occupants.get(slot)) === 0)
+          .sort((a, b) => lastSpokenAt.get(occupants.get(a)) - lastSpokenAt.get(occupants.get(b)))[0];
+      if (targetSlot) occupants.set(targetSlot, key);
     }
   }
   const slots = style === "cinema" ? ["right", "left"] : ["left", "center", "right"];
@@ -273,7 +348,7 @@ export function computeStageCast(lines, avatarMap, time, style, { portrait = fal
   });
 
   const scene = {cast, activeLines, primaryLine};
-  scenes.set(avatarMap, {selection, style, portrait, from: time, holdEnd, oldestEnd, scene});
+  scenes.set(avatarMap, {selection, style: normStyle, portrait, from: time, holdEnd, oldestEnd, scene});
   return scene;
 }
 
@@ -483,7 +558,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
     });
   }
 
-  function updateCast(style, time, lines, speakers, portrait, playing) {
+  function updateCast(style, time, lines, speakers, sounds, portrait, playing) {
     const newRoster = roster?.lines !== lines || roster?.speakers !== speakers;
     if (newRoster) {
       roster = dialogueRoster(lines, speakers);
@@ -491,20 +566,25 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
     }
     const { avatarMap, ids } = roster;
     let scene;
-    if (style === "classic") {
-      const activeIdx = activeSpeech(lines, time).active;
-      const line = activeIdx >= 0 ? lines[activeIdx] : null;
-      const visible = line && line.end + 0.6 > time ? {index: activeIdx, line} : null;
-      scene = {cast: [], activeLines: visible ? [visible] : [], primaryLine: visible};
+    if (!styleUsesAvatars(style)) {
+      const selection = activeSpeech(lines, time);
+      const activeLines = [];
+      for (const index of selection.lit) {
+        if (lines[index].end > time) activeLines.push({index, line: lines[index]});
+      }
+      const activeIdx = selection.active;
+      const held = !activeLines.length && activeIdx >= 0 && lines[activeIdx].end + 0.6 > time;
+      const primaryLine = activeLines.at(-1) ?? (held ? {index: activeIdx, line: lines[activeIdx]} : null);
+      scene = {cast: [], activeLines, primaryLine, sounds: sounds || []};
     } else {
-      scene = computeStageCast(lines, avatarMap, time, style, { portrait });
+      scene = {...computeStageCast(lines, avatarMap, time, style, { portrait }), sounds: sounds || []};
     }
     const unchanged = stateRef?.scene === scene && stateRef?.style === style;
     stateRef = {time, playing, style, avatarMap, scene};
     if (unchanged && !status) return;
     const onStage = scene.cast.map(entry => entry.avatarId);
     const key = onStage.join("|");
-    if (style !== "classic" && (newRoster || stageKey !== key)) {
+    if (styleUsesAvatars(style) && (newRoster || stageKey !== key)) {
       stageKey = key;
       loader.schedule(onStage, ids);
     }
@@ -549,12 +629,13 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
     playing,
     lines,
     speakers,
+    sounds = null,
     portrait,
     projectName,
     mixVersion,
   }) {
     const normStyle = normalizeDialogueStyle(style);
-    const active = Boolean(subtitles && stageEl && lines?.length);
+    const active = Boolean(subtitles && stageEl && (lines?.length || (normStyle === "caption" && sounds?.length)));
     if (!active) {
       stopIdle();
       stateRef = null;
@@ -575,8 +656,8 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
       width: w,
       height: ch,
     });
-    updateCast(normStyle, time, lines, speakers, portrait, playing);
-    if (normStyle !== "classic" && roster.ids.size > 0) {
+    updateCast(normStyle, time, lines, speakers, sounds, portrait, playing);
+    if (styleUsesAvatars(normStyle) && roster.ids.size > 0) {
       ensureTracks(projectName, mixVersion);
     }
     const {scene} = stateRef;
@@ -584,7 +665,9 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
     const hasAnimatedCast = readyCast.length > 0;
     const linesToShow = scene.activeLines.length ? scene.activeLines : (scene.primaryLine ? [scene.primaryLine] : []);
     const hasAnimatedArrow = normStyle === "vn" && playing && linesToShow.length === 1;
-    const sceneSig = `${normStyle}|${renderer.configRev()}|${linesToShow.map((x) => x.index).join(",")}|${readyCast.map((c) => `${c.key}:${c.slot}:${c.speaking ? 1 : 0}:${c.highlighted ? 1 : 0}`).join(",")}`;
+    const hasSfxClock = normStyle === "caption" && Array.isArray(sounds) && sounds.length > 0;
+    const sfxSig = hasSfxClock ? Math.floor(time * 4) : 0;
+    const sceneSig = `${normStyle}|${renderer.configRev()}|${sfxSig}|${linesToShow.map((x) => x.index).join(",")}|${readyCast.map((c) => `${c.key}:${c.slot}:${c.speaking ? 1 : 0}:${c.highlighted ? 1 : 0}`).join(",")}`;
     const wordDirty = time >= nextWordChange || time < lastDrawTime;
     const now = performance.now();
     const elapsedMs = lastPerf ? (now - lastPerf) : 33;
