@@ -550,17 +550,26 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     const isBusy = Boolean(busy);
     if ($("vh-create-cpu-note")) $("vh-create-cpu-note").hidden = canGpu || (canBase && canEdit);
     setCreatorStep(creatorStep);
+    const oneClickBtn = $("btn-vh-create-oneclick");
+    if (oneClickBtn) {
+      oneClickBtn.disabled = !canBase || !canEdit || isBusy;
+      oneClickBtn.textContent = busy === "oneclick-base"
+        ? "1/2 Generating Base Portrait…"
+        : (busy === "oneclick-build"
+          ? "2/2 Auto-Rigging & Packing…"
+          : "One-Click Generate");
+    }
     const baseBtn = $("btn-vh-create-base");
     if (baseBtn) {
       baseBtn.disabled = !canBase || isBusy;
       baseBtn.textContent = busy === "base"
         ? "Generating Base Portrait…"
-        : (draft ? "1. Regenerate Base Portrait" : "1. Generate Base Portrait");
+        : (draft ? "1. Regenerate Base" : "1. Base Portrait Only");
     }
     const buildBtn = $("btn-vh-create-build");
     if (buildBtn) {
       buildBtn.disabled = !canEdit || isBusy || !draft;
-      buildBtn.textContent = busy === "build"
+      buildBtn.textContent = (busy === "build" || busy === "oneclick-build")
         ? (pipeline === "nextgen" ? "Splitting Multi-Layer WebGL2 Rig…" : "Auto-Generating Layers & Packing…")
         : (failedBuildModel === `${pipeline}:${editModelId}`
           ? "2. Retry Build"
@@ -1725,6 +1734,92 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       searchTimer = setTimeout(() => loadMediaLibrary(val), 220);
     });
 
+    const runBaseGeneration = async ({ prompt, refFile, statusPrefix = "" }) => {
+      const form = new FormData();
+      form.append("prompt", prompt);
+      form.append("style", $("vh-create-style")?.value || "anime");
+      form.append("custom_style", ($("vh-create-custom-style")?.value || "").trim());
+      form.append("custom_aspect", $("vh-create-custom-aspect")?.value || "2:3");
+      form.append("base_model", $("vh-create-model")?.value || "gpt_image");
+      if (refFile) form.append("reference_image", refFile);
+      const started = await req("POST", "/avatars/create/base", form, { form: true });
+      const done = await waitForVhRun(started.run.id, (r) => {
+        const st = r?.progress?.stage || r?.status || "Generating…";
+        if ($("vh-create-status")) $("vh-create-status").textContent = `${statusPrefix}${st}`;
+      });
+      const res = done?.result || {};
+      if (res.draft) applyDraftPreview(res);
+      return res;
+    };
+
+    const runBuildFromDraft = async ({ draftId, statusPrefix = "" }) => {
+      const name = ($("vh-create-name")?.value || "AI Host").trim();
+      const pipeline = $("vh-create-pipeline")?.value || "compact";
+      const expr = $("vh-create-expr")?.value || "full";
+      const editModel = pipeline === "nextgen" ? "nano_banana" : ($("vh-create-edit-model")?.value || "gpt_image");
+      const autoRegenerate = $("vh-create-auto-regen") ? Boolean($("vh-create-auto-regen").checked) : true;
+      try {
+        const started = await req("POST", "/avatars/create/build", {
+          draft_id: draftId,
+          name,
+          pipeline,
+          expression_preset: expr,
+          edit_model: editModel,
+          auto_regenerate: autoRegenerate,
+        });
+        const done = await waitForVhRun(started.run.id, (r) => {
+          const st = r?.progress?.stage || r?.status || "Building layers…";
+          const pct = typeof r?.progress?.percent === "number" ? r.progress.percent : null;
+          if ($("vh-create-status")) $("vh-create-status").textContent = pct !== null ? `${statusPrefix}${st} (${pct}%)` : `${statusPrefix}${st}`;
+          updateRigPipeline(pct, st);
+        });
+        updateRigPipeline(100, "Packed");
+        const res = done?.result || {};
+        hosts.setCatalog(res.avatars);
+        await selectHost(res.avatar?.id || hosts.getCatalog()[0]?.id || "");
+        if ($("vh-create-status")) $("vh-create-status").textContent = "Packed ✓";
+        failedBuildModel = "";
+        toast?.(res.status || `Created virtual host '${name}'!`);
+        closeModal();
+        return res;
+      } catch (err) {
+        failedBuildModel = `${pipeline}:${editModel}`;
+        throw err;
+      }
+    };
+
+    $("btn-vh-create-oneclick")?.addEventListener("click", safely(async () => {
+      if (busy) return;
+      const prompt = ($("vh-create-prompt")?.value || "").trim();
+      const refFile = activeRefFile();
+      if (!prompt && !refFile) {
+        toast?.("Enter a character description or choose a reference image first.", true);
+        return;
+      }
+      busy = "oneclick-base";
+      syncCreatorButtons("1/2 Generating base portrait…");
+      try {
+        const baseRes = await runBaseGeneration({ prompt, refFile, statusPrefix: "1/2 · " });
+        const draftId = baseRes?.draft?.draft_id || draft?.draft_id;
+        if (!draftId) throw new Error("Base portrait did not produce a draft.");
+        busy = "oneclick-build";
+        const pipeline = $("vh-create-pipeline")?.value || "compact";
+        syncCreatorButtons(pipeline === "nextgen" ? "2/2 Splitting Next-Gen NB3 rig…" : "2/2 Auto-generating layers & packing…");
+        try {
+          await runBuildFromDraft({ draftId, statusPrefix: "2/2 · " });
+        } catch (buildErr) {
+          creatorStep = 2;
+          throw buildErr;
+        }
+      } catch (err) {
+        if ($("vh-create-status")) $("vh-create-status").textContent = err.message || "Request failed";
+        throw err;
+      } finally {
+        busy = "";
+        syncCreatorButtons();
+      }
+    }));
+
     $("btn-vh-create-base")?.addEventListener("click", safely(async () => {
       if (busy) return;
       const prompt = ($("vh-create-prompt")?.value || "").trim();
@@ -1733,24 +1828,11 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         toast?.("Enter a character description or choose a reference image first.", true);
         return;
       }
-      const form = new FormData();
-      form.append("prompt", prompt);
-      form.append("style", $("vh-create-style")?.value || "anime");
-      form.append("custom_style", ($("vh-create-custom-style")?.value || "").trim());
-      form.append("custom_aspect", $("vh-create-custom-aspect")?.value || "2:3");
-      form.append("base_model", $("vh-create-model")?.value || "gpt_image");
-      if (refFile) form.append("reference_image", refFile);
       busy = "base";
       syncCreatorButtons("Generating base portrait…");
       try {
-        const started = await req("POST", "/avatars/create/base", form, { form: true });
-        const done = await waitForVhRun(started.run.id, (r) => {
-          const st = r?.progress?.stage || r?.status || "Generating…";
-          if ($("vh-create-status")) $("vh-create-status").textContent = st;
-        });
-        const res = done?.result || {};
-        if (res.draft) {
-          applyDraftPreview(res);
+        const res = await runBaseGeneration({ prompt, refFile });
+        if (res?.draft) {
           toast?.(res.status || "Base portrait generated!");
         }
       } catch (err) {
@@ -1767,38 +1849,12 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         if (!draft?.draft_id) toast?.("Generate, upload, or select a base portrait first.", true);
         return;
       }
-      const name = ($("vh-create-name")?.value || "AI Host").trim();
       const pipeline = $("vh-create-pipeline")?.value || "compact";
-      const expr = $("vh-create-expr")?.value || "full";
-      const editModel = pipeline === "nextgen" ? "nano_banana" : ($("vh-create-edit-model")?.value || "gpt_image");
-      const autoRegenerate = $("vh-create-auto-regen") ? Boolean($("vh-create-auto-regen").checked) : true;
       busy = "build";
       syncCreatorButtons(pipeline === "nextgen" ? "Starting Next-Gen NB3 multi-layer split…" : "Starting layer edits…");
       try {
-        const started = await req("POST", "/avatars/create/build", {
-          draft_id: draft.draft_id,
-          name,
-          pipeline,
-          expression_preset: expr,
-          edit_model: editModel,
-          auto_regenerate: autoRegenerate,
-        });
-        const done = await waitForVhRun(started.run.id, (r) => {
-          const st = r?.progress?.stage || r?.status || "Building layers…";
-          const pct = typeof r?.progress?.percent === "number" ? r.progress.percent : null;
-          if ($("vh-create-status")) $("vh-create-status").textContent = pct !== null ? `${st} (${pct}%)` : st;
-          updateRigPipeline(pct, st);
-        });
-        updateRigPipeline(100, "Packed");
-        const res = done?.result || {};
-        hosts.setCatalog(res.avatars);
-        await selectHost(res.avatar?.id || hosts.getCatalog()[0]?.id || "");
-        if ($("vh-create-status")) $("vh-create-status").textContent = "Packed ✓";
-        failedBuildModel = "";
-        toast?.(res.status || `Created virtual host '${name}'!`);
-        closeModal();
+        await runBuildFromDraft({ draftId: draft.draft_id });
       } catch (err) {
-        failedBuildModel = `${pipeline}:${editModel}`;
         if ($("vh-create-status")) $("vh-create-status").textContent = err.message || "Request failed";
         throw err;
       } finally {

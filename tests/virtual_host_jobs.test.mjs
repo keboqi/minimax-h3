@@ -342,3 +342,87 @@ test("creator forwards auto_regenerate toggle on build request", async t => {
   assert.equal(builds[1].auto_regenerate, true);
   assert.equal(builds[1].edit_model, "gpt_image");
 });
+
+test("one-click generate runs base portrait and auto-rig build in one click with default settings", async t => {
+  const original = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+    delete globalThis.document;
+    delete globalThis.window;
+  });
+  const makeEl = (extra = {}) => ({
+    value: "", hidden: false, textContent: "", files: [],
+    addEventListener(type, fn) { this[type] = fn; },
+    removeAttribute(attr) { delete this[attr]; },
+    ...extra,
+  });
+  const modal = makeEl({ hidden: true });
+  const oneClickBtn = makeEl();
+  const buildBtn = makeEl();
+  const step1Pane = makeEl({ hidden: false });
+  const step2Pane = makeEl({ hidden: true });
+  const elements = {
+    "vh-creator-modal": modal,
+    "vh-creator-step1-pane": step1Pane,
+    "vh-creator-step2-pane": step2Pane,
+    "vh-create-name": makeEl({ value: "Lin Xiaoman" }),
+    "vh-create-prompt": makeEl({ value: "High black ponytail, navy sailor uniform" }),
+    "btn-vh-create-oneclick": oneClickBtn,
+    "btn-vh-create-build": buildBtn,
+    "vh-create-status": makeEl(),
+  };
+  globalThis.document = { getElementById: id => elements[id], addEventListener() {} };
+  globalThis.window = { H3PodcastAvatar: { createCatalog } };
+
+  let baseForm = null;
+  let buildReq = null;
+  let failBuild = false;
+  globalThis.fetch = async (url, opts = {}) => {
+    const s = String(url);
+    if (s.endsWith("/create/base")) {
+      baseForm = opts.body;
+      return { ok: true, json: async () => ({ run: { id: "r-base" } }) };
+    }
+    if (s.endsWith("/vh-runs/r-base")) {
+      return { ok: true, json: async () => ({ run: { active: false, result: { draft: { draft_id: "d-oneclick" }, preview_url: "/p.png" } } }) };
+    }
+    if (s.endsWith("/create/build")) {
+      buildReq = JSON.parse(opts.body);
+      return { ok: true, json: async () => ({ run: { id: "r-build" } }) };
+    }
+    if (s.endsWith("/vh-runs/r-build")) {
+      if (failBuild) {
+        return { ok: true, json: async () => ({ run: { active: false, error: "Temporary build error" } }) };
+      }
+      const avatar = { id: "custom-lin", name: "Lin Xiaoman", source: "custom" };
+      return { ok: true, json: async () => ({ run: { active: false, result: { avatar, avatars: [avatar], status: "Created!" } } }) };
+    }
+    return { ok: true, json: async () => ({ avatars: [] }) };
+  };
+
+  await initVirtualHostsManager({ isGpu: () => false, createOnOpen: true }).show();
+  assert.equal(modal.hidden, false);
+
+  // Happy path: single click runs base + build with GPT Image defaults and closes modal
+  await oneClickBtn.click();
+  assert.ok(baseForm instanceof FormData);
+  assert.equal(baseForm.get("base_model"), "gpt_image");
+  assert.equal(baseForm.get("prompt"), "High black ponytail, navy sailor uniform");
+  assert.deepEqual(buildReq, {
+    draft_id: "d-oneclick",
+    name: "Lin Xiaoman",
+    pipeline: "compact",
+    expression_preset: "full",
+    edit_model: "gpt_image",
+    auto_regenerate: true,
+  });
+  assert.equal(modal.hidden, true);
+
+  // If Step 2 fails, draft is preserved and creator switches to Step 2 for one-click retry
+  failBuild = true;
+  modal.hidden = false;
+  await oneClickBtn.click();
+  assert.equal(step2Pane.hidden, false);
+  assert.match(buildBtn.textContent, /Retry Build/);
+  assert.equal(buildBtn.disabled, false);
+});
