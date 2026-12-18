@@ -94,7 +94,7 @@ from .project_visuals import can_reuse_script, carry_project_stills, planning_mi
 STATIC = Path(__file__).with_name("page")
 VIRTUAL_HOSTS_DIR = Path(__file__).resolve().parent.parent / "virtual_hosts"
 STATIC_TYPES = {name: "application/javascript" for name in ("app.js", "workspace.js", "saves.js", "transport.js",
-                  "script.js", "scriptview.js", "jump.js", "cast.js", "mix.js", "mix_audio.js", "browser_export.js", "export_settings.js", "export_gpu.js", "mp4-muxer.js", "video.js", "effects.js",
+                  "script.js", "scriptview.js", "jump.js", "cast.js", "mix.js", "mix_audio.js", "browser_export.js", "export_settings.js", "export_gpu.js", "mp4-muxer.js", "export_video.js", "mediabunny-mp4.js", "video.js", "effects.js",
                   "effects_presets.js", "effects_canvas2d.js", "effects_geometry.js", "effects_lens.js",
                   "effects_shaders.js", "effects_webgpu.js",
                   "effects_picker.js", "effects_pass.js",

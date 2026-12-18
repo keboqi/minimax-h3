@@ -698,6 +698,7 @@ _COMMON_RUNTIME_SCRIPT = """
       if (vDur > 0 && target > vDur - 0.05) {
         target = video.loop ? (target % Math.max(0.2, vDur - 0.05)) : Math.max(0, vDur - 0.05);
       }
+      if (opts && opts.externalVideo) return Promise.resolve();
       const exact = Boolean(opts && opts.exact);
       if (exact) {
         if (!video.paused) video.pause();
@@ -1364,6 +1365,13 @@ def inject_runtime_video_state(
             out,
             count=1,
             flags=re.IGNORECASE,
+        )
+    # Let the export host decode the clip once, including for previously saved templates.
+    if "function syncOptionalVideo(" in out and "opts.externalVideo" not in out:
+        out = out.replace(
+            "const exact = Boolean(opts && opts.exact);",
+            "if (opts && opts.externalVideo) return Promise.resolve();\n      const exact = Boolean(opts && opts.exact);",
+            1,
         )
     has_val = "true" if (has_video and video_url) else "false"
     auth_val = "true" if authoring else "false"

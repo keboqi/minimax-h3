@@ -149,6 +149,7 @@ test("video.js renders mode switcher, Video slots lane, and non-blocking Auto-ge
           classList: {remove() {}, add() {}},
           contains: () => false,
           setAttribute(k, v) { this[k] = v; },
+          replaceWith(node) { surfaces.set(id, node); },
           replaceChildren(...nodes) { this.children = nodes; },
         });
       }

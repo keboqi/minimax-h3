@@ -51,7 +51,7 @@ export function createHyperframeLayers() {
   return {hyperframe, videoWrap};
 }
 
-function ensureIframeVideoReady(iframe, localTime) {
+function ensureIframeVideoReady(iframe, localTime, reader) {
   try {
     const doc = iframe?.contentDocument;
     const stage = doc?.getElementById("stage") || doc?.querySelector("[data-composition-id]");
@@ -69,13 +69,13 @@ function ensureIframeVideoReady(iframe, localTime) {
     if (video.readyState === 0 && video.networkState === 0) {
       try { video.load(); } catch { /* ignore */ }
     }
-    return seekVideoElement(video, target, {playing: false, exact: true});
+    return seekVideoElement(video, target, {playing: false, exact: true, reader});
   } catch {
     return Promise.resolve();
   }
 }
 
-function seekIframeTimeline(iframe, localTime, {playing = false, exact = false} = {}) {
+function seekIframeTimeline(iframe, localTime, {playing = false, exact = false, reader} = {}) {
   let promise = Promise.resolve();
   iframe.__hfLastSeekMutated = true;
   try {
@@ -85,7 +85,7 @@ function seekIframeTimeline(iframe, localTime, {playing = false, exact = false} 
     if (timelines && typeof timelines === "object") {
       const first = Object.values(timelines)[0];
       if (first && typeof first.seek === "function") {
-        const res = first.seek(localTime, {playing, exact});
+        const res = first.seek(localTime, {playing, exact, externalVideo: Boolean(reader)});
         if (res && typeof res.then === "function") {
           promise = res.then((resolved) => {
             iframe.__hfLastSeekMutated = !(resolved && typeof resolved === "object" && resolved.mutated === false);
@@ -95,7 +95,7 @@ function seekIframeTimeline(iframe, localTime, {playing = false, exact = false} 
         }
       }
     } else if (typeof win.renderHyperframe === "function") {
-      const res = win.renderHyperframe(localTime, {playing, exact});
+      const res = win.renderHyperframe(localTime, {playing, exact, externalVideo: Boolean(reader)});
       if (res && typeof res.then === "function") promise = res;
     } else {
       win.postMessage({type: "hf:seek", time: localTime, playing, exact}, "*");
@@ -105,7 +105,7 @@ function seekIframeTimeline(iframe, localTime, {playing = false, exact = false} 
       iframe.contentWindow?.postMessage({type: "hf:seek", time: localTime, playing, exact}, "*");
     } catch { /* iframe not ready yet */ }
   }
-  return exact ? promise.then(() => ensureIframeVideoReady(iframe, localTime)) : promise;
+  return exact ? promise.then(() => ensureIframeVideoReady(iframe, localTime, reader)) : promise;
 }
 
 function pauseIframe(iframe) {
@@ -153,7 +153,7 @@ function twoAnimationFrames() {
   });
 }
 
-function seekVideoElement(videoEl, targetTime, {playing = false, exact = false} = {}) {
+function seekVideoElement(videoEl, targetTime, {playing = false, exact = false, reader} = {}) {
   const raw = Math.max(0, Number(targetTime) || 0);
   const wrapTarget = (val) => {
     const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0.05 ? videoEl.duration : Infinity;
@@ -175,8 +175,12 @@ function seekVideoElement(videoEl, targetTime, {playing = false, exact = false} 
             try { videoEl.load(); } catch { /* ignore */ }
           }
         });
-    return waitMeta.then(() => {
+    return waitMeta.then(async () => {
       const safeTarget = wrapTarget(raw);
+      if (reader) {
+        reader.sample = await reader.read(videoEl, safeTarget);
+        if (reader.sample) return;
+      }
       if (Math.abs((videoEl.currentTime || 0) - safeTarget) <= 0.015) return;
       return new Promise((resolve) => {
         let done = false;
@@ -211,7 +215,8 @@ function seekVideoElement(videoEl, targetTime, {playing = false, exact = false} 
  * and two animation frames so DOM/SVG/video pixels are fully settled before screenshot capture.
  */
 export function syncStageHyperframe(layers, frame, {playing = false, exact = false, settle = true} = {}) {
-  const {hyperframe, videoWrap, back, front} = layers || {};
+  const {hyperframe, videoWrap, back, front, exportReader: reader} = layers || {};
+  if (reader) reader.sample = null;
   const shot = frame?.shot;
   if (!hyperframe || !videoWrap || !shot) return Promise.resolve();
 
@@ -234,12 +239,12 @@ export function syncStageHyperframe(layers, frame, {playing = false, exact = fal
       return Promise.resolve();
     }
     hyperframe.hidden = false;
+    if (exact) {
+      const p = waitIframeLoad(hyperframe, url)
+        .then(() => seekIframeTimeline(hyperframe, localTime, {playing: false, exact: true, reader}));
+      return settle ? p.then(twoAnimationFrames) : p;
+    }
     if (hyperframe.dataset.src !== url) {
-      if (exact) {
-        const p = waitIframeLoad(hyperframe, url)
-          .then(() => seekIframeTimeline(hyperframe, localTime, {playing: false, exact: true}));
-        return settle ? p.then(twoAnimationFrames) : p;
-      }
       hyperframe.dataset.src = url;
       hyperframe.dataset.loaded = "false";
       hyperframe.addEventListener("load", () => {
@@ -248,11 +253,6 @@ export function syncStageHyperframe(layers, frame, {playing = false, exact = fal
       }, {once: true});
       hyperframe.src = url;
       return Promise.resolve();
-    }
-    if (exact) {
-      const p = waitIframeLoad(hyperframe, url)
-        .then(() => seekIframeTimeline(hyperframe, localTime, {playing: false, exact: true}));
-      return settle ? p.then(twoAnimationFrames) : p;
     }
     if (hyperframe.dataset.loaded === "true") {
       seekIframeTimeline(hyperframe, localTime, {playing, exact: false});
@@ -302,6 +302,6 @@ export function syncStageHyperframe(layers, frame, {playing = false, exact = fal
   }
   videoWrap.hidden = false;
   const targetTime = Math.max(0, localTime - vStart + (Number(win.trim_start) || 0));
-  const seekPromise = seekVideoElement(videoEl, targetTime, {playing, exact});
+  const seekPromise = seekVideoElement(videoEl, targetTime, {playing, exact, reader});
   return exact && settle ? seekPromise.then(twoAnimationFrames) : seekPromise;
 }

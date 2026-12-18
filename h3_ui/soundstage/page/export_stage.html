@@ -22,6 +22,7 @@
   import {needsStageEffects, prepareStageEffects, preloadEffectDepths, preloadEffectMasks, preloadEffectNormals, preloadRegionMasks} from "./effects.js";
   import {requireExportGPU} from "./effects_webgpu.js";
   import {createCaptionPass, createStillPass} from "./export_gpu.js";
+  import {createExportVideoReader} from "./export_video.js";
   import {createDynamicCompositor, selectH264EncoderConfig} from "./browser_export.js";
   import {Muxer, StreamTarget} from "./mp4-muxer.js";
   import {shotNeedsDynamicCompositor, syncStageHyperframe, videoSlotReady} from "./hyperframe_host.js";
@@ -381,7 +382,7 @@
     lastBackground = null;
     prefetchMap = new Map();
     prefetchUpcoming(-1);
-    const exportLayers = {...layers, exportSize: {width, height}};
+    const exportLayers = {...layers, exportSize: {width, height}, exportReader: createExportVideoReader()};
 
     const [stills] = await Promise.all([
       createStillPass(gpu, width, height),
@@ -547,6 +548,7 @@
     } finally {
       cachedFrame?.close();
       captions?.close();
+      exportLayers.exportReader.close();
       dynamicPass?.close();
       stills?.close();
       if (picture.state !== "closed") picture.close();

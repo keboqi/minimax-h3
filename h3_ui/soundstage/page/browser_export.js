@@ -1,3 +1,4 @@
+import {createExportVideoReader} from "./export_video.js";
 import {exportConfig} from "./export_settings.js";
 import {fetchMix} from "./mix_audio.js";
 import {Muxer, StreamTarget, FileSystemWritableFileStreamTarget} from "./mp4-muxer.js";
@@ -55,7 +56,7 @@ function waitForCapacity(encoder, signal) {
 // Rasterize same-origin HyperFrame HTML/SVG + embedded <video> layers onto an offscreen 2D canvas
 // for WebGPU browser export without tainting the canvas.
 function drawVideoInRect(ctx, videoEl, rect, width, height, {framed = true} = {}) {
-  const vw = videoEl?.videoWidth || 0, vh = videoEl?.videoHeight || 0;
+  const vw = videoEl?.videoWidth || videoEl?.displayWidth, vh = videoEl?.videoHeight || videoEl?.displayHeight;
   if (!vw || !vh) return;
   const rx = Number(rect?.x) || 0;
   const ry = Number(rect?.y) || 0;
@@ -109,7 +110,8 @@ function drawVideoInRect(ctx, videoEl, rect, width, height, {framed = true} = {}
     ctx.fillStyle = "#000";
     ctx.fillRect(dx, dy, dw, dh);
   }
-  ctx.drawImage(videoEl, sx, sy, sw, sh, ox, oy, ow, oh);
+  if (videoEl.draw) videoEl.draw(ctx, sx, sy, sw, sh, ox, oy, ow, oh);
+  else ctx.drawImage(videoEl, sx, sy, sw, sh, ox, oy, ow, oh);
   ctx.restore();
 
   if (framed && !isFull) {
@@ -205,6 +207,7 @@ export function createDynamicCompositor(width, height) {
 
   return {
     async render(layers, shot) {
+      const sample = layers.exportReader?.sample;
       const mode = shot?.mode || "image";
       if (mode === "motion" || mode === "hybrid") {
         const iframe = layers.hyperframe;
@@ -216,9 +219,8 @@ export function createDynamicCompositor(width, height) {
           stage?.dataset.hasVideo === "true"
           && wrap
           && wrap.style.display !== "none"
-          && hfVideo
-          && hfVideo.readyState >= 2
-          && hfVideo.videoWidth > 0,
+          && wrap.style.visibility !== "hidden"
+          && (sample || (hfVideo?.readyState >= 2 && hfVideo.videoWidth > 0)),
         );
         const rect = shot?.video?.rect || {
           x: parseFloat(wrap?.style.left) || 0,
@@ -237,13 +239,13 @@ export function createDynamicCompositor(width, height) {
         }
         ctx.clearRect(0, 0, width, height);
         if (isFullBg) {
-          drawVideoInRect(ctx, hfVideo, rect, width, height, {framed: false});
+          drawVideoInRect(ctx, sample || hfVideo, rect, width, height, {framed: false});
         }
         if (hasHfCache) {
           ctx.drawImage(hfCacheCanvas, 0, 0, width, height);
         }
         if (hasVisibleVideo && !isFullBg) {
-          drawVideoInRect(ctx, hfVideo, rect, width, height, {framed: true});
+          drawVideoInRect(ctx, sample || hfVideo, rect, width, height, {framed: true});
         }
         lastRenderedSig = sig;
         return {canvas, changed: true, hasVideo: hasVisibleVideo};
@@ -253,8 +255,8 @@ export function createDynamicCompositor(width, height) {
       let hasVideo = false;
       if (videoSlotReady(shot) && layers.videoWrap && !layers.videoWrap.hidden) {
         const stillVideo = layers.videoWrap.querySelector?.("video") || layers.videoWrap._video;
-        if (stillVideo && stillVideo.readyState >= 2 && stillVideo.videoWidth > 0) {
-          drawVideoInRect(ctx, stillVideo, shot.video.rect, width, height, {framed: true});
+        if (sample || (stillVideo?.readyState >= 2 && stillVideo.videoWidth > 0)) {
+          drawVideoInRect(ctx, sample || stillVideo, shot.video.rect, width, height, {framed: true});
           hasVideo = true;
         }
       }
@@ -309,6 +311,7 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
   host.setAttribute("aria-hidden", "true");
   host.style.cssText = `position:fixed;left:-10000px;top:0;width:${width}px;height:${height}px;max-height:none;contain:strict`;
   host.append(...Object.values(layers));
+  layers.exportReader = createExportVideoReader();
   let captions, dynamicPass, dynamicComp, stills, cachedFrame;
   document.body.append(host);
   // Kick off prefetch for the opening shots immediately while GPU/encoders configure.
@@ -424,6 +427,7 @@ function createRenderer({video, result, avatarMap, tracks, puppets, enabled, int
   return {render, close() {
     cachedFrame?.close();
     captions?.close();
+    layers.exportReader.close();
     dynamicPass?.close();
     stills?.close();
     clearEffectPreview(layers.overlay);
