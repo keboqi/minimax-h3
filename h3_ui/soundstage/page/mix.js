@@ -4,6 +4,14 @@ import {stageLayers} from "./stage.js";
 import {effectsEnabled} from "./effects.js";
 import {bindFullscreen} from "./fullscreen.js";
 import {DEFAULT_AVATAR_SIZE, DEFAULT_DIALOGUE_OPACITY, DEFAULT_DIALOGUE_STYLE} from "./dialogue_stage.js";
+import {
+  STAGE_LAYOUT_KEY,
+  STAGE_SPLIT_SIZE_KEY,
+  STAGE_STACK_SIZE_KEY,
+  normalizeStageLayout,
+  readPref,
+  writePref,
+} from "./layout.js";
 
 // Mix view and local controls for Soundstage.
 const takesByResult = new WeakMap();
@@ -35,18 +43,79 @@ export function lineTakes(result) {
 export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, openShot = () => {}, focusTimelineShot = null, openCastSpeaker = () => {}, openCastSound = () => {}, openCastMusic = () => {}, show = () => {}, previewAudio = null, findScriptLine = () => null, selectMixTab = null, stageInteraction = null}) {
   const box = $("player");
   const RATES = [1, 1.25, 1.5, 0.85];
+  const STAGE_LAYOUT_OPTIONS = [
+    {
+      id: "split",
+      label: "Left / right split layout",
+      title: "Left / right split (preview left, timeline right)",
+      icon: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM11 4v16M14 9h4M14 13h4M14 16h2.5",
+    },
+    {
+      id: "stack",
+      label: "Top / bottom layout",
+      title: "Top / bottom layout (preview on top, full-width timeline below)",
+      icon: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM3 13h18M6.5 16.5h11",
+    },
+    {
+      id: "theater",
+      label: "Theater focus layout",
+      title: "Theater focus (large preview with compact scrub bar)",
+      icon: "M5 4h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM4 20h16M10 18.5v3",
+    },
+  ];
+  const readSizePref = (key) => {
+    const parsed = Number(readPref(key, ""));
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  };
   const trackGroups = {shots: true, voices: true, sounds: true};
+  let stageLayout = normalizeStageLayout(readPref(STAGE_LAYOUT_KEY, "split"));
+  let lastTimelineLayout = stageLayout === "theater" ? "split" : stageLayout;
+  let stageSplitWidth = readSizePref(STAGE_SPLIT_SIZE_KEY);
+  let stageStackHeight = readSizePref(STAGE_STACK_SIZE_KEY);
   let playerHead = null;
   let playerDeck = null;
   let compactScrubEl = null;
   let rateButtonEl = null;
   let timelineWrapEl = null;
+  let stageLayoutGroupEl = null;
+  let stageResizerEl = null;
   let timelineZoom = 1;
   let playbackRate = 1;
   let pickedSound = null;
   let timelineSelection = null;
   let timelineSpotlight = null;
   let playingCastRefUrl = null;
+
+  const applyStageSizes = () => {
+    if (!box?.style) return;
+    if (stageSplitWidth) box.style.setProperty?.("--stage-split-width", `${Math.round(stageSplitWidth)}px`);
+    else box.style.removeProperty?.("--stage-split-width");
+    if (stageStackHeight) box.style.setProperty?.("--stage-stack-height", `${Math.round(stageStackHeight)}px`);
+    else box.style.removeProperty?.("--stage-stack-height");
+  };
+
+  const applyStageLayout = () => {
+    if (box?.dataset) box.dataset.stageLayout = stageLayout;
+    for (const button of stageLayoutGroupEl?.querySelectorAll?.("button[data-stage-layout]") || []) {
+      button.setAttribute("aria-pressed", String(button.dataset?.stageLayout === stageLayout));
+    }
+    if (stageResizerEl) {
+      stageResizerEl.hidden = stageLayout === "theater";
+      stageResizerEl.setAttribute?.("aria-orientation", stageLayout === "stack" ? "horizontal" : "vertical");
+    }
+    applyStageSizes();
+  };
+
+  const setStageLayout = (nextLayout, {persist = true} = {}) => {
+    const normalized = normalizeStageLayout(nextLayout);
+    if (normalized !== "theater") lastTimelineLayout = normalized;
+    stageLayout = normalized;
+    if (persist) writePref(STAGE_LAYOUT_KEY, normalized);
+    applyStageLayout();
+    syncStageView(Boolean(state.project?.result));
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(sync);
+    else sync();
+  };
 
   const syncStageView = (enabled = Boolean(state.project?.result)) => {
     const onTimeline = state.screen === "timeline";
@@ -136,6 +205,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     renderTimelineSelectionBar();
   };
   const focusTimelineClip = (selector, {spotlight = null} = {}) => {
+    if (stageLayout === "theater") setStageLayout(lastTimelineLayout);
     showTimeline();
     for (const clip of document.querySelectorAll?.("#lanes .clip.picked, #lanes .shot-clip.picked, #lanes .video-slot-clip.picked") || []) {
       clip.classList.remove("picked");
@@ -148,6 +218,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     clip.scrollIntoView?.({block: "nearest", inline: "center", behavior: "smooth"});
   };
   const highlightTimeline = (spotlight) => {
+    if (stageLayout === "theater") setStageLayout(lastTimelineLayout);
     showTimeline();
     applyTimelineSpotlight(spotlight);
     const lanesEl = $("lanes");
@@ -590,7 +661,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     const hostScreenHidden = Boolean(box.closest?.("main")?.hidden || box.parentElement?.hidden);
     if (!showingVideo || hostScreenHidden) fullscreen?.exit();
     if (!result) {
-      playerHead = playerDeck = compactScrubEl = rateButtonEl = timelineWrapEl = null;
+      playerHead = playerDeck = compactScrubEl = rateButtonEl = timelineWrapEl = stageLayoutGroupEl = stageResizerEl = null;
       syncStageView(false);
       renderTimelineSelectionBar();
       box.replaceChildren(h("div", {class: "not-spoken"},
@@ -618,6 +689,20 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         rateButton.textContent = `${playbackRate}×`;
       },
     }, `${playbackRate}×`);
+    const stageLayoutToggle = state.screen === "timeline" && showingVideo ? h("div", {
+      class: "seg layout-toggle stage-layout-toggle",
+      id: "stage-layout-toggle",
+      role: "group",
+      "aria-label": "Stage layout",
+    }, STAGE_LAYOUT_OPTIONS.map((option) => h("button", {
+      type: "button",
+      id: `stage-layout-${option.id}`,
+      "data-stage-layout": option.id,
+      "aria-pressed": String(stageLayout === option.id),
+      "aria-label": option.label,
+      title: option.title,
+      onclick: () => setStageLayout(option.id),
+    }, svg(option.icon, 16)))) : null;
     const head = h("div", {class: "player-head"},
       playButton,
       h("button", {type: "button", class: "btn btn-small", id: "retry-stage-host", hidden: true,
@@ -627,6 +712,7 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
         h("span", {class: "muted small num", id: "clock"}, `0:00 / ${clock(result.duration)}`),
         h("span", {class: "muted small", id: "playback-status", role: "status", hidden: true})),
       h("span", {class: "spacer player-head-spacer"}),
+      stageLayoutToggle,
       rateButton,
       h("div", {class: "player-head-actions"},
         openTimelineBtn,
@@ -1070,11 +1156,109 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
           h("span", {class: "num"}, clock(duration))),
         compactLanesBox);
     }
+    let stageResizer = null;
+    if (showingVideo && state.screen === "timeline") {
+      const clampSize = (mode, value) => {
+        if (mode === "stack") {
+          const maxH = Math.max(360, Math.round((globalThis.innerHeight || 900) * 0.72));
+          return Math.max(180, Math.min(maxH, Math.round(value)));
+        }
+        const deckWidth = playerDeck?.getBoundingClientRect?.().width || globalThis.innerWidth || 1280;
+        const maxW = Math.max(320, Math.round(deckWidth * 0.72));
+        return Math.max(160, Math.min(maxW, Math.round(value)));
+      };
+      const resetCurrentSize = () => {
+        if (stageLayout === "stack") {
+          stageStackHeight = null;
+          writePref(STAGE_STACK_SIZE_KEY, "");
+        } else if (stageLayout === "split") {
+          stageSplitWidth = null;
+          writePref(STAGE_SPLIT_SIZE_KEY, "");
+        }
+        applyStageSizes();
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(sync);
+        else sync();
+      };
+      let resizeState = null;
+      stageResizer = h("div", {
+        class: "stage-resizer",
+        id: "stage-resizer",
+        role: "separator",
+        tabindex: "0",
+        "aria-label": "Resize preview and timeline",
+        "aria-orientation": stageLayout === "stack" ? "horizontal" : "vertical",
+        title: "Drag to resize preview and timeline · Double-click to reset",
+        hidden: stageLayout === "theater",
+        ondblclick: (event) => {
+          event.preventDefault();
+          resetCurrentSize();
+        },
+        onkeydown: (event) => {
+          if (stageLayout === "theater") return;
+          if (event.key === "Home" || event.key === "0") {
+            event.preventDefault();
+            resetCurrentSize();
+            return;
+          }
+          const delta = stageLayout === "stack"
+            ? (event.key === "ArrowDown" ? 24 : event.key === "ArrowUp" ? -24 : 0)
+            : (event.key === "ArrowRight" ? 24 : event.key === "ArrowLeft" ? -24 : 0);
+          if (!delta) return;
+          event.preventDefault();
+          if (stageLayout === "stack") {
+            const current = stageStackHeight ?? $("video-stage")?.getBoundingClientRect?.().height ?? 320;
+            stageStackHeight = clampSize("stack", current + delta);
+            writePref(STAGE_STACK_SIZE_KEY, stageStackHeight);
+          } else {
+            const current = stageSplitWidth ?? stage?.getBoundingClientRect?.().width ?? 380;
+            stageSplitWidth = clampSize("split", current + delta);
+            writePref(STAGE_SPLIT_SIZE_KEY, stageSplitWidth);
+          }
+          applyStageSizes();
+          if (typeof requestAnimationFrame === "function") requestAnimationFrame(sync);
+          else sync();
+        },
+      });
+      stageResizer.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0 || stageLayout === "theater") return;
+        const mode = stageLayout === "stack" ? "stack" : "split";
+        const startSize = mode === "stack"
+          ? (stageStackHeight ?? $("video-stage")?.getBoundingClientRect?.().height ?? 320)
+          : (stageSplitWidth ?? stage?.getBoundingClientRect?.().width ?? 380);
+        resizeState = {mode, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, startSize};
+        stageResizer.setPointerCapture?.(event.pointerId);
+        box.classList.add("is-resizing");
+        event.preventDefault();
+      });
+      stageResizer.addEventListener("pointermove", (event) => {
+        if (!resizeState) return;
+        const delta = resizeState.mode === "stack"
+          ? event.clientY - resizeState.startY
+          : event.clientX - resizeState.startX;
+        const next = clampSize(resizeState.mode, resizeState.startSize + delta);
+        if (resizeState.mode === "stack") stageStackHeight = next;
+        else stageSplitWidth = next;
+        applyStageSizes();
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(sync);
+      });
+      const endResize = () => {
+        if (!resizeState) return;
+        stageResizer.releasePointerCapture?.(resizeState.pointerId);
+        box.classList.remove("is-resizing");
+        if (resizeState.mode === "stack" && stageStackHeight) writePref(STAGE_STACK_SIZE_KEY, stageStackHeight);
+        if (resizeState.mode === "split" && stageSplitWidth) writePref(STAGE_SPLIT_SIZE_KEY, stageSplitWidth);
+        resizeState = null;
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(sync);
+      };
+      stageResizer.addEventListener("pointerup", endResize);
+      stageResizer.addEventListener("pointercancel", endResize);
+    }
     const timelineWrap = h("div", {class: "player-timeline-wrap"},
       scrollWrap,
       legend);
     const deck = h("div", {class: "player-deck"},
       stage,
+      stageResizer,
       compactScrub,
       timelineWrap);
     playerHead = head;
@@ -1082,9 +1266,12 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
     compactScrubEl = compactScrub;
     rateButtonEl = rateButton;
     timelineWrapEl = timelineWrap;
+    stageLayoutGroupEl = stageLayoutToggle;
+    stageResizerEl = stageResizer;
     box.replaceChildren(head, deck);
     applyTrackVisibility();
     syncStageView(true);
+    applyStageLayout();
     applyTimelineSpotlight(timelineSpotlight);
     if (getPlayer()) getPlayer().playbackRate = playbackRate;
   }
@@ -1418,5 +1605,5 @@ export function createMix({state, retryHost, $, h, API, STATUS_LABELS, FILTERS, 
   }
 
   // -- Illustrated video -----------------------------------------------------
-  return {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, resetStageViews, focusTimelineClip, highlightTimeline, setTimelineSelection, renderTimelineSelectionBar, wordNodes, renderFilters, renderLines, renderInspector, renderSettings};
+  return {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, resetStageViews, setStageLayout, focusTimelineClip, highlightTimeline, setTimelineSelection, renderTimelineSelectionBar, wordNodes, renderFilters, renderLines, renderInspector, renderSettings};
 }

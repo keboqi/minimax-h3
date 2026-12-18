@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bindTablist, createLayout, readPref, writePref} from "../h3_ui/soundstage/page/layout.js";
+import {
+  STAGE_LAYOUT_KEY,
+  bindTablist,
+  createLayout,
+  normalizeStageLayout,
+  readPref,
+  writePref,
+} from "../h3_ui/soundstage/page/layout.js";
 
 function makeElement(attrs = {}) {
   const listeners = new Map();
@@ -197,4 +204,13 @@ test("createLayout switches cast views, restores split when adding a hidden kind
   layout.selectMixTab("mix-tab-sound");
   assert.equal(els["inspector"].hidden, true);
   assert.equal(els["mix-sound-panel"].hidden, false);
+});
+
+test("normalizeStageLayout accepts split, stack, theater and defaults invalid values to split", () => {
+  assert.equal(normalizeStageLayout("split"), "split");
+  assert.equal(normalizeStageLayout("stack"), "stack");
+  assert.equal(normalizeStageLayout("theater"), "theater");
+  assert.equal(normalizeStageLayout("unknown"), "split");
+  assert.equal(normalizeStageLayout(null), "split");
+  assert.equal(STAGE_LAYOUT_KEY, "h3-soundstage-stage-layout");
 });

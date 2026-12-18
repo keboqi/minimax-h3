@@ -728,3 +728,172 @@ test("bindFullscreen auto-hides chrome and cursor when idle, wakes on move, and 
     globalThis.window = prevWin;
   }
 });
+
+test("Stage layout toggle defaults to split, switches to stack/theater, persists prefs, and restores timeline on clip jump", () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const hadStorage = Object.prototype.hasOwnProperty.call(globalThis, "localStorage");
+  const prevStorage = globalThis.localStorage;
+  const store = new Map();
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem: (key) => (store.has(key) ? store.get(key) : null),
+      setItem: (key, value) => store.set(key, String(value)),
+    },
+  });
+
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      add(c) { set.add(c); },
+      remove(c) { set.delete(c); },
+      toggle(c, force) { if (force === undefined) set.has(c) ? set.delete(c) : set.add(c); else if (force) set.add(c); else set.delete(c); },
+      has(c) { return set.has(c); },
+    };
+  };
+  const walk = (node) => (node && typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : []);
+  const h = (tag, attrs = {}, ...children) => {
+    const dataset = {};
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        dataset[camel] = String(v);
+      }
+    }
+    return {
+      tag, ...attrs, dataset,
+      classList: makeClassList(),
+      children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false),
+      addEventListener() {},
+      setAttribute(k, v) { this[k] = String(v); },
+      replaceChildren(...nodes) { this.children = nodes; },
+      querySelectorAll(sel) {
+        const all = walk(this);
+        if (sel === "[data-track-group]") return all.filter((n) => n.dataset?.trackGroup);
+        if (sel === "button[data-stage-layout]") return all.filter((n) => n.tag === "button" && n.dataset?.stageLayout);
+        return [];
+      },
+      querySelector(sel) {
+        const m = sel.match(/^\.clip\[data-line="(\d+)"\]$/);
+        if (m) return walk(this).find((n) => String(n.class || "").includes("clip") && n.dataset?.line === m[1]) || null;
+        if (sel === ".timeline") return walk(this).find((n) => n.class === "timeline") || null;
+        return null;
+      },
+      focus() { this.focused = true; },
+      scrollIntoView() { this.scrolled = true; },
+      cloneNode() { return {tag, ...attrs, dataset, children: []}; },
+    };
+  };
+  const styleProps = new Map();
+  const box = {
+    children: [],
+    dataset: {},
+    style: {
+      setProperty(k, v) { styleProps.set(k, v); },
+      removeProperty(k) { styleProps.delete(k); },
+    },
+    parentElement: {hidden: false},
+    classList: makeClassList(),
+    addEventListener() {},
+    querySelector(sel) { return walk(this).find((n) => sel === ".timeline" && n.class === "timeline") || null; },
+    replaceChildren(...nodes) { this.children = nodes; },
+  };
+  const mixVideo = {hidden: false};
+  globalThis.document = {
+    fullscreenEnabled: false,
+    fullscreenElement: null,
+    body: {append() {}},
+    querySelectorAll: () => [],
+  };
+  globalThis.window = {matchMedia: () => ({matches: false})};
+  try {
+    const $ = (id) => {
+      if (id === "player") return box;
+      return walk(box).find((n) => n.id === id) || null;
+    };
+    let sourceMode = "video";
+    const state = {
+      screen: "timeline",
+      boot: {gpu: true, video: {subtitle_sizes: [60, 160, 10]}},
+      picked: 0,
+      filter: "all",
+      project: {
+        name: "stage_layout_demo",
+        title: "Stage Layout Demo",
+        video: {subtitles: true, subtitle_size: 100, orientation: "landscape"},
+        result: {
+          version: "v1",
+          duration: 12,
+          file: "mix.wav",
+          speakers: [{name: "Elena", tone: "0"}],
+          lines: [{speaker: "Elena", text: "Line one", start: 0, end: 4, take: 0}],
+          takes: [{key: "t0", speaker: "Elena", text: "Line one", status: "new", start: 0, end: 4}],
+          sounds: [],
+        },
+      },
+    };
+    const mix = createMix({
+      state, $, h, API: "/soundstage/api", STATUS_LABELS: {}, FILTERS: [["all", "All"]], ICONS: {play: "", pause: "", prev: "", next: ""},
+      takeAudio: {paused: true, dataset: {}}, mixVideo, clock: (s) => `0:${String(Math.floor(s)).padStart(2, "0")}`,
+      isRunning: () => false, lineTakes: (r) => r.takes, flushStage: async () => {}, named: (p) => p,
+      pick: () => {}, rows: (s) => ({placed: s.map(() => 0), count: 1}), saveSettings: () => {}, saveVideo: () => {},
+      seek: () => {}, speak: () => {}, speakerTone: () => "0", svg: () => null, sync: () => {},
+      toggleTake: () => {}, toneColor: () => "#444", videoFileButton: () => null, visualSource: () => sourceMode,
+      shotLanes: () => [], getPlayer: () => null, playback: {toggle() {}}, toast: () => {},
+      show: (screen) => { state.screen = screen; mix.renderPlayer(); },
+    });
+
+    // Default layout is split (left/right with preview on left).
+    mix.renderPlayer();
+    assert.equal(box.dataset.stageLayout, "split");
+    const splitBtn = $("stage-layout-split");
+    const stackBtn = $("stage-layout-stack");
+    const theaterBtn = $("stage-layout-theater");
+    const resizer = $("stage-resizer");
+    assert.ok(splitBtn && stackBtn && theaterBtn && resizer);
+    assert.equal(splitBtn["aria-pressed"], "true");
+    assert.equal(stackBtn["aria-pressed"], "false");
+    assert.equal(resizer["aria-orientation"], "vertical");
+    assert.equal(resizer.hidden, false);
+
+    // Switch to stack (top/bottom with preview on top).
+    stackBtn.onclick();
+    assert.equal(box.dataset.stageLayout, "stack");
+    assert.equal(stackBtn["aria-pressed"], "true");
+    assert.equal(splitBtn["aria-pressed"], "false");
+    assert.equal(resizer["aria-orientation"], "horizontal");
+    assert.equal(resizer.hidden, false);
+    assert.equal(store.get("h3-soundstage-stage-layout"), "stack");
+
+    // Keyboard resize in stack mode persists custom height and Home resets it.
+    resizer.onkeydown({key: "ArrowDown", preventDefault() {}});
+    assert.ok(styleProps.get("--stage-stack-height"));
+    resizer.onkeydown({key: "Home", preventDefault() {}});
+    assert.equal(styleProps.has("--stage-stack-height"), false);
+
+    // Switch to theater (preview focus + compact scrub bar).
+    theaterBtn.onclick();
+    assert.equal(box.dataset.stageLayout, "theater");
+    assert.equal(theaterBtn["aria-pressed"], "true");
+    assert.equal(resizer.hidden, true);
+    assert.equal(store.get("h3-soundstage-stage-layout"), "theater");
+
+    // Jumping to a clip while in theater restores the last timeline layout (stack).
+    mix.focusTimelineClip('.clip[data-line="0"]');
+    assert.equal(box.dataset.stageLayout, "stack");
+    assert.equal(resizer.hidden, false);
+
+    // Audio-only project omits layout toggle and resizer.
+    sourceMode = null;
+    mix.renderPlayer();
+    assert.equal($("stage-layout-toggle"), null);
+    assert.equal($("stage-resizer"), null);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    if (hadStorage) Object.defineProperty(globalThis, "localStorage", {value: prevStorage, configurable: true, writable: true});
+    else delete globalThis.localStorage;
+  }
+});

@@ -2,6 +2,15 @@
 
 const LAYOUT_KEY = "h3-soundstage-layout";
 const CAST_VIEW_KEY = "h3-soundstage-cast-view";
+export const STAGE_LAYOUT_KEY = "h3-soundstage-stage-layout";
+export const STAGE_SPLIT_SIZE_KEY = "h3-soundstage-stage-split-size";
+export const STAGE_STACK_SIZE_KEY = "h3-soundstage-stage-stack-size";
+export const STAGE_LAYOUTS = Object.freeze(["split", "stack", "theater"]);
+
+/** Normalize a saved Stage layout mode to one of "split", "stack", or "theater". */
+export function normalizeStageLayout(value) {
+  return STAGE_LAYOUTS.includes(value) ? value : "split";
+}
 
 /** Read a saved UI preference string safely when storage may be blocked or absent. */
 export function readPref(key, fallback = null) {
