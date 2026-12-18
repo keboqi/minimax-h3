@@ -299,3 +299,140 @@ test("createGenerationCenter updates trigger badge and invokes central generatio
     globalThis.window = prevWin;
   }
 });
+
+test("Generation Center marks optional video slots and background music as ready once generated", () => {
+  const prevWin = globalThis.window;
+  globalThis.window = {matchMedia: () => ({matches: false})};
+  const walk = (n) => (n && typeof n === "object" ? [n, ...(n.children || []).flatMap(walk)] : []);
+  const h = (tag, attrs = {}, ...children) => ({
+    tag,
+    ...attrs,
+    children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false),
+    replaceChildren(...nodes) { this.children = nodes; },
+  });
+  const makeEl = () => ({
+    hidden: false,
+    textContent: "",
+    className: "",
+    title: "",
+    open: false,
+    children: [],
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    addEventListener() {},
+    replaceChildren(...nodes) { this.children = nodes; },
+    classList: {toggle() {}},
+  });
+  const els = {
+    "gen-center-open": makeEl(),
+    "gen-center-label": makeEl(),
+    "gen-center-badge": makeEl(),
+    "gen-center-dialog": makeEl(),
+    "gen-center-subtitle": makeEl(),
+    "gen-center-body": makeEl(),
+    "gen-center-close": makeEl(),
+  };
+  const state = {
+    writing: false,
+    run: null,
+    castRun: null,
+    videoRun: null,
+    boot: {
+      gpu: false,
+      background_music: true,
+      tts_engines: [{id: "drama3", label: "Drama 3"}],
+      video: {engines: [{id: "gpt_image", label: "GPT Image", api: true}]},
+    },
+    project: {
+      name: "Auction",
+      title: "The Midnight Auction",
+      lines: 10,
+      script: {prepared: true},
+      cast: [{ready: true}],
+      speakers: [{slot: 0, name: "Rue", ready: true}],
+      sounds: [],
+      music_settings: {music_enabled: false},
+      background_music: true,
+      music_pending: false,
+      settings: {tts_engine: "drama3"},
+      result: {duration: 60, lines: [{speaker: "Rue", text: "Hi", words: {items: []}}], takes: [{status: "ok"}]},
+      video: {
+        engine: "gpt_image",
+        preset: "Custom",
+        plan: {
+          rows: [
+            {index: 0, status: "drawn", mode: "image", video: {enabled: true, state: "ready"}, video_url: "/v0.mp4"},
+            {index: 1, status: "drawn", mode: "image", video: {enabled: true, state: "ready"}, video_url: "/v1.mp4"},
+          ],
+        },
+        stills: {shots: [{index: 0, mode: "image", depth_url: "/d0.png", normal_url: "/n0.png"}]},
+        effect_enhancement: {shots: [{index: 0, segmented: true}]},
+        latest: null,
+        export_resolution: "720p",
+      },
+    },
+  };
+  const findStage = (num) => {
+    const rows = walk(els["gen-center-body"]).filter((n) => String(n.class || "").includes("gen-stage-row"));
+    return rows.find((row) => walk(row).some((n) => n.class === "gen-stage-num" && n.children.join("") === num));
+  };
+  const pillOf = (row) => walk(row).find((n) => String(n.class || "").includes("gen-pill"));
+
+  try {
+    const center = createGenerationCenter({
+      state,
+      $: (id) => els[id] || null,
+      h,
+      clock: (s) => `0:${Math.floor(s)}`,
+      isRunning: () => false,
+      castRunning: () => false,
+      videoRunning: () => false,
+      rewrite: () => {},
+      make: () => {},
+      generateBackgroundMusic: () => {},
+      speak: () => {},
+      repairWords: () => {},
+      planShots: () => {},
+      drawImages: () => {},
+      generateDepth: () => {},
+      generateNormal: () => {},
+      generateBackgrounds: () => {},
+      generateVideos: () => {},
+      saveVideoToMedia: () => {},
+      openDrawing: () => {},
+      openEffectsPass: () => {},
+      startAuto: () => {},
+      openBatch: () => {},
+      interruptRun: () => {},
+      interruptCast: () => {},
+      interruptVideo: () => {},
+      show: () => {},
+      openCastMusic: () => {},
+      NO_GPU: "No GPU",
+    });
+
+    center.open();
+    // Stage 5: all 2/2 video slots generated without Media export yet -> ready
+    const stage5 = findStage("5");
+    assert.equal(stage5.class, "gen-stage-row is-ready");
+    assert.equal(pillOf(stage5).class, "gen-pill is-ready");
+    assert.equal(pillOf(stage5).children.join(""), "2/2 videos ready");
+
+    // Stage 2B: background music track generated even while disabled -> ready
+    const stage2B = findStage("2B");
+    assert.equal(stage2B.class, "gen-stage-row is-ready");
+    assert.equal(pillOf(stage2B).class, "gen-pill is-ready");
+    assert.equal(pillOf(stage2B).children.join(""), "Ready (Off)");
+
+    // Stage 2B: when disabled and no track generated -> idle ("Off")
+    state.project.background_music = false;
+    state.project.video.plan.rows = [{index: 0, status: "drawn", mode: "image"}];
+    center.render();
+    assert.equal(findStage("2B").class, "gen-stage-row is-idle");
+    assert.equal(pillOf(findStage("2B")).children.join(""), "Off");
+    assert.equal(findStage("5").class, "gen-stage-row is-idle");
+    assert.equal(pillOf(findStage("5")).children.join(""), "Ready to export");
+  } finally {
+    globalThis.window = prevWin;
+  }
+});

@@ -43,7 +43,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       visuals: {available: false, planned: 0, drawn: 0, needsDraw: 0, motion: 0, hybrid: 0, engine: "", engineLabel: "", isApiEngine: false, preset: "", ready: false},
       vfx: {drawnStills: 0, depthReady: 0, normalReady: 0, normalEnabled: true, segmented: 0, proposals: 0, ready: false,
         backgroundReady: 0, backgroundMissing: 0, backgroundDisabled: 0},
-      videoSlots: {enabled: 0, ready: 0, planned: 0},
+      videoSlots: {enabled: 0, ready: 0, planned: 0, allReady: false},
       exportInfo: {hasLatest: false, current: false, resolution: "720p"},
       settings: null,
     };
@@ -244,6 +244,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       enabled: enabledSlots.length,
       ready: readySlots.length,
       planned: plannedSlots,
+      allReady: enabledSlots.length > 0 && plannedSlots === 0,
     },
     exportInfo: {
       hasLatest,
@@ -384,7 +385,7 @@ export function createGenerationCenter({
       h("button", {type: "button", class: `gen-tile is-${info.cast.ready ? "ready" : "needs"}`, onclick: closeAnd(() => show("cast"))},
         h("span", {class: "gen-tile-step"}, "2 · Cast & sounds"),
         h("strong", {class: "num"}, `${info.cast.voicesReady}/${info.cast.voicesTotal} voices`),
-        h("span", {class: "muted small"}, `${info.cast.soundsReady}/${info.cast.soundsTotal} sounds${info.music.enabled ? (info.music.ready ? " · BGM ✓" : " · BGM pending") : ""}`)),
+        h("span", {class: "muted small"}, `${info.cast.soundsReady}/${info.cast.soundsTotal} sounds${info.music.ready ? (info.music.enabled ? " · BGM ✓" : " · BGM ready (off)") : (info.music.enabled ? " · BGM pending" : "")}`)),
       h("button", {type: "button", class: `gen-tile is-${info.speech.ready ? (info.speech.flagged ? "warn" : "ready") : "needs"}`, onclick: closeAnd(() => show("mix"))},
         h("span", {class: "gen-tile-step"}, "3 · Speech tracks"),
         h("strong", {class: "num"}, info.speech.ready ? clock(info.speech.duration) : "Not spoken"),
@@ -495,13 +496,21 @@ export function createGenerationCenter({
       stageRow({
         num: "2B",
         title: "Background Music",
-        statusLabel: !info.music.enabled ? "Off" : info.music.ready ? (info.music.pending ? "Remix needed" : "Ready") : "No track",
-        stateClass: !info.music.enabled ? "idle" : (info.music.ready && !info.music.pending ? "ready" : "needs"),
-        detail: !info.music.enabled
-          ? `Disabled · Model: ${cfg?.music.label}. Enable Background music in Cast & sounds to generate, upload, or choose from library.`
-          : info.music.ready
-            ? (info.music.pending ? `Model: ${cfg?.music.label} · Track changed — remix speech tracks to bake into the master audio.` : `Model: ${cfg?.music.label} · Volume ${cfg?.music.volume}% · Loops under the full timeline.`)
-            : `Enabled (${cfg?.music.label}) — generate a track on GPU, upload audio, or choose from library.`,
+        statusLabel: info.music.ready
+          ? (info.music.pending ? "Remix needed" : (info.music.enabled ? "Ready" : "Ready (Off)"))
+          : (info.music.enabled ? "No track" : "Off"),
+        stateClass: info.music.ready
+          ? (info.music.pending ? "needs" : "ready")
+          : (info.music.enabled ? "needs" : "idle"),
+        detail: info.music.ready
+          ? (info.music.pending
+            ? `Model: ${cfg?.music.label} · ${info.music.enabled ? "Track changed" : "Music disabled"} — remix speech tracks to update the master audio.`
+            : (info.music.enabled
+              ? `Model: ${cfg?.music.label} · Volume ${cfg?.music.volume}% · Loops under the full timeline.`
+              : `Track ready (${cfg?.music.label}) · Currently disabled. Enable Background music in Cast & sounds to include it in the mix.`))
+          : (info.music.enabled
+            ? `Enabled (${cfg?.music.label}) — generate a track on GPU, upload audio, or choose from library.`
+            : `Disabled · Model: ${cfg?.music.label}. Enable Background music in Cast & sounds to generate, upload, or choose from library.`),
         actions: [
           info.music.enabled ? h("button", {
             type: "button", class: "btn btn-small",
@@ -615,8 +624,12 @@ export function createGenerationCenter({
           title: "MiniMax H3 Video Slots & Final Render",
           statusLabel: !info.videoSlots.enabled
             ? (info.exportInfo.current ? "Export ready" : "Ready to export")
-            : (info.videoSlots.planned ? `${info.videoSlots.planned} slots pending` : `${info.videoSlots.ready}/${info.videoSlots.enabled} videos`),
-          stateClass: info.videoSlots.planned ? "needs" : (info.exportInfo.current ? "ready" : "idle"),
+            : (info.videoSlots.planned
+              ? `${info.videoSlots.planned} slots pending`
+              : (info.exportInfo.current
+                ? `${info.videoSlots.ready}/${info.videoSlots.enabled} videos · Export ready`
+                : `${info.videoSlots.ready}/${info.videoSlots.enabled} videos ready`)),
+          stateClass: info.videoSlots.planned ? "needs" : (info.videoSlots.allReady || info.exportInfo.current ? "ready" : "idle"),
           detail: `${info.videoSlots.enabled ? `${info.videoSlots.ready}/${info.videoSlots.enabled} shot video slots filled. ` : "No shot video slots enabled. "}${info.exportInfo.hasLatest ? (info.exportInfo.current ? `Latest ${info.exportInfo.resolution} video in Media is up to date.` : "Project changed since last Media render.") : `Render final ${info.exportInfo.resolution} video to Media or export MP4 in browser.`}`,
           actions: [
             info.videoSlots.planned > 0 ? h("button", {
