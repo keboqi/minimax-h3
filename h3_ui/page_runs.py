@@ -39,6 +39,7 @@ class Run:
     result_url: str | None = None
     subtitles_url: str | None = None
     message: str | None = None
+    conflict_key: str | None = None
     # Set once the run has finished, for work that waits on it.
     done: Event = field(default_factory=Event, repr=False, compare=False)
 
@@ -65,7 +66,7 @@ class Runs:
             for key in [key for key, item in self.items.items()
                         if item.finished_at is not None and item.finished_at < cutoff]:
                 del self.items[key]
-            if self.active(None if self.shared else run.owner, run.storyboard_id, run.kind):
+            if self.active(None if self.shared else run.owner, run.storyboard_id, run.kind, conflict_key=run.conflict_key):
                 raise H3Error(self.busy)
             self.items[run.id] = run
 
@@ -86,11 +87,12 @@ class Runs:
         Thread(target=workspace_task(execute), name=f"page-{run.kind}", daemon=True).start()
         return run
 
-    def active(self, owner, storyboard_id, kind=None) -> Run | None:
+    def active(self, owner, storyboard_id, kind=None, *, conflict_key=None) -> Run | None:
         return next((run for run in list(self.items.values())
                      if (owner is None or self.shared or run.owner == owner)
                      and run.storyboard_id == storyboard_id and run.finished_at is None
-                     and (kind is None or run.kind == kind)), None)
+                     and (kind is None or run.kind == kind)
+                     and (conflict_key is None or run.conflict_key == conflict_key)), None)
 
     def latest(self, owner, storyboard_id) -> Run | None:
         with self.lock:

@@ -636,6 +636,7 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
         draft_id=draft["draft_id"],
         name="Mock AI Host",
         expression_preset="none",
+        edit_model="ideogram46",
         services=object(),
         runtime=fake_rt,  # type: ignore[arg-type]
     )
@@ -655,6 +656,7 @@ def test_avatar_creator_prompts_and_slicer_roundtrip(tmp_path: Path, monkeypatch
         draft_id=draft["draft_id"],
         name="Mock AI Host NoSnap",
         expression_preset="none",
+        edit_model="ideogram46",
         snapback=False,
         services=object(),
         runtime=fake_rt,  # type: ignore[arg-type]
@@ -786,6 +788,7 @@ def test_full_podcast_page_avatar_creator_e2e(tmp_path: Path, monkeypatch):
             "draft_id": draft_id,
             "name": "E2E Host",
             "expression_preset": "standard",
+            "edit_model": "ideogram46",
             "project_id": pid,
             "role": "host_a",
         },
@@ -1379,7 +1382,7 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
 
     started = client.post(
         "/avatar/api/avatars/create/build",
-        json={"draft_id": draft_id, "name": "Regen Host", "expression_preset": "none"},
+        json={"draft_id": draft_id, "name": "Regen Host", "expression_preset": "none", "edit_model": "ideogram46"},
     )
     assert started.status_code == 200
     built = _poll_vh_run(started.json()["run"]["id"])
@@ -1441,13 +1444,14 @@ def test_avatar_layer_regeneration_and_workshop_sync_sources(tmp_path: Path, mon
     override = client.post(f"/avatar/api/avatars/{aid}/layers/regenerate",
                            json={"layers": ["partmap"], "edit_model": "ideogram46"})
     _poll_vh_run(override.json()["run"]["id"])
-    assert len(recorded_prompts) == 1 and "segmentation map" in recorded_prompts[0]
+    # Partmap always stays on Nano Banana 3 even when another edit_model is selected.
+    assert recorded_prompts == []
 
     # 3. Regenerate ONLY mouth_open + generate expr_shy (deferred rebundle: does NOT repack .bcpuppet yet!)
     recorded_prompts.clear()
     regen_start = client.post(
         f"/avatar/api/avatars/{aid}/layers/regenerate",
-        json={"layers": ["mouth_open", "expr_shy"], "custom_note": "keep mouth neat and centered"},
+        json={"layers": ["mouth_open", "expr_shy"], "edit_model": "ideogram46", "custom_note": "keep mouth neat and centered"},
     )
     assert regen_start.status_code == 200
     regen_res = _poll_vh_run(regen_start.json()["run"]["id"])
@@ -1749,7 +1753,7 @@ def test_interrupted_build_only_reuses_matching_layers(tmp_path, monkeypatch, ch
     monkeypatch.setattr(creator, "_run_layer_edit", edit)
     monkeypatch.setattr(creator, "slice_and_pack_bcpuppet", lambda **kw: (_make_sample_bcpuppet(), b"thumb"))
     options = dict(avatar_store=store, draft_id="retry", expression_preset="none",
-                   name="Test", services=None, runtime=None)
+                   edit_model="ideogram46", name="Test", services=None, runtime=None)
     with pytest.raises(H3Error, match="provider unavailable"):
         creator.build_puppet_from_draft(**options)
     assert not store.list_custom_avatars()
@@ -1800,7 +1804,7 @@ def test_failed_layer_batch_preserves_sources(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(Path, "replace", fail_publish)
     with pytest.raises(PermissionError if failure == "publish" else H3Error):
         creator.regenerate_avatar_layers(avatar_store=store, avatar_id=aid, layer_keys=["bald", "lids"],
-                                         services=None, runtime=None)
+                                         edit_model="ideogram46", services=None, runtime=None)
     assert len(calls) == 2
     assert {p.name: p.read_bytes() for p in sources.iterdir()} == original
 
@@ -1809,7 +1813,8 @@ def test_aspect_9_16_and_model_defaults():
     from h3_app.virtual_hosts import creator
 
     assert creator.DEFAULT_BASE_IMAGE_MODEL == "gpt_image"
-    assert creator.DEFAULT_EDIT_IMAGE_MODEL == "ideogram46"
+    assert creator.DEFAULT_EDIT_IMAGE_MODEL == "gpt_image"
+    assert creator.DEFAULT_PARTMAP_MODEL == "nano_banana"
     assert "9:16" in creator.AVATAR_ASPECTS
 
     _, anime_916 = creator.resolve_avatar_style("anime", custom_aspect="9:16")
@@ -1967,6 +1972,162 @@ def test_slicer_handles_glasses_encircling_eyes_in_partmap(tmp_path: Path):
         assert lid in layers
     warnings = (model.get("quality") or {}).get("warnings") or []
     assert not any("eye" in w.lower() or "blink" in w.lower() for w in warnings), warnings
+
+
+def test_concurrent_virtual_host_base_and_build_jobs(tmp_path: Path, monkeypatch):
+    """Two virtual host pages can generate base portraits and build rigs concurrently without busy errors."""
+    import threading
+    import time
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from h3_app.config import RuntimeConfig
+    from h3_app.generation.results import GenerationUpdate
+    from h3_app.hosted_image import GEMINI_NANO_BANANA_3
+    from h3_app.jobs import JOBS, request_requires_gpu
+    from h3_app.virtual_hosts import creator, providers
+    from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+    from h3_ui.avatar.page import AvatarPageServices, install_avatar_page
+
+    assert request_requires_gpu("gpt_image", []) is False
+    assert request_requires_gpu("nano_banana", []) is False
+    assert request_requires_gpu("mai_image", []) is False
+    assert request_requires_gpu("ideogram4", []) is True
+
+    ws_dir = tmp_path / "ws_conc"
+    ws_store = WorkspaceStore(tmp_path / "ws_store_conc")
+    rt = RuntimeConfig(
+        script_dir=Path.cwd(),
+        comfy_url="http://127.0.0.1:8188",
+        comfy_dir=tmp_path / "comfy",
+        models_config=tmp_path / "models.json",
+        outputs_dir=tmp_path / "outputs",
+    )
+    rt.output_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("H3_WORKSPACE_DIR", str(ws_dir))
+    monkeypatch.setattr(JOBS, "store", ws_store)
+
+    monkeypatch.setattr(providers, "gpt_image_credentials", lambda *_a, **_kw: type("C", (), {"available": True, "default_endpoints": ("primary",)})())
+    monkeypatch.setattr(providers, "gpt_image_max_concurrency", lambda *_a, **_kw: 1)
+    monkeypatch.setattr(providers, "hosted_image_endpoint", lambda *_a, **_kw: object())
+    monkeypatch.setattr(creator.vh_decision, "available", lambda *_a, **_kw: False)
+
+    synth_dir = tmp_path / "synth"
+    synth_dir.mkdir(parents=True, exist_ok=True)
+    paths = _write_synthetic_partmap_and_base(synth_dir)
+    base_barrier = threading.Barrier(2, timeout=5.0)
+    build_barrier = threading.Barrier(2, timeout=5.0)
+    build_entered = threading.Event()
+    build_release = threading.Event()
+    recorded_calls: list[tuple[str, str, int]] = []
+    calls_lock = threading.Lock()
+    phase = {"mode": "base"}
+
+    def _fake_gpt(req, _rt):
+        with calls_lock:
+            recorded_calls.append(("gpt_image", req.prompt, len(req.reference_images)))
+        if phase["mode"] == "base":
+            base_barrier.wait()
+        elif phase["mode"] == "build_same":
+            build_entered.set()
+            build_release.wait(timeout=5.0)
+        p_low = req.prompt.lower()
+        if len(req.reference_images) == 0:
+            src = paths["base"]
+        elif "smooth and bare" in p_low:
+            src = paths["bald"]
+        elif "mouth" in p_low:
+            src = paths["mouth_open"]
+        elif "eyelids" in p_low or "blink" in p_low:
+            src = paths["lids"]
+        else:
+            src = paths["base"]
+        out = _rt.output_dir / f"gpt_{threading.get_ident()}.png"
+        out.write_bytes(src.read_bytes())
+        yield GenerationUpdate([str(out)], "done")
+
+    def _fake_hosted(provider_key, model_id, _res, _batch, prompt, refs, _rt, **_kw):
+        with calls_lock:
+            recorded_calls.append((f"{provider_key}:{model_id}", prompt, len(refs)))
+        if phase["mode"] == "build_parallel" and "segmentation map" in prompt.lower():
+            build_barrier.wait()
+        elif phase["mode"] == "build_same":
+            build_entered.set()
+            build_release.wait(timeout=5.0)
+        out = _rt.output_dir / f"hosted_{threading.get_ident()}.png"
+        out.write_bytes(paths["partmap"].read_bytes())
+        yield GenerationUpdate([str(out)], "done")
+
+    monkeypatch.setattr(providers, "generate_gpt_image", _fake_gpt)
+    monkeypatch.setattr(providers, "generate_hosted_image", _fake_hosted)
+
+    app = FastAPI()
+    install_owner_cookie(app, ws_store)
+    install_avatar_page(
+        app,
+        services=AvatarPageServices(
+            runtime=lambda: rt,
+            free_gpu=lambda: None,
+            generation_services=lambda: None,
+            library=lambda: None,
+        ),
+    )
+    client = TestClient(app)
+
+    cfg = client.get("/avatar/api/avatars/create/config").json()
+    assert cfg["default_base_model"] == "gpt_image"
+    assert cfg["default_edit_model"] == "gpt_image"
+
+    def _poll(run_id: str) -> dict:
+        for _ in range(120):
+            r = client.get(f"/avatar/api/vh-runs/{run_id}").json()["run"]
+            if not r["active"]:
+                assert not r.get("error"), f"Run failed: {r.get('error')}"
+                return r["result"]
+            time.sleep(0.03)
+        raise AssertionError("Run timed out")
+
+    # 1. Two concurrent Step 1 base portrait generations succeed in parallel
+    r1 = client.post("/avatar/api/avatars/create/base", data={"prompt": "Host One", "style": "anime"})
+    r2 = client.post("/avatar/api/avatars/create/base", data={"prompt": "Host Two", "style": "anime"})
+    assert r1.status_code == 200, r1.text
+    assert r2.status_code == 200, r2.text
+    d1 = _poll(r1.json()["run"]["id"])["draft"]["draft_id"]
+    d2 = _poll(r2.json()["run"]["id"])["draft"]["draft_id"]
+    assert d1 != d2
+
+    # 2. Two concurrent Step 2 builds for different drafts succeed in parallel,
+    #    using GPT Image by default for edit layers and Nano Banana 3 for partmap.
+    phase["mode"] = "build_parallel"
+    recorded_calls.clear()
+    b1 = client.post("/avatar/api/avatars/create/build", json={"draft_id": d1, "name": "Host One", "expression_preset": "none"})
+    b2 = client.post("/avatar/api/avatars/create/build", json={"draft_id": d2, "name": "Host Two", "expression_preset": "none"})
+    assert b1.status_code == 200, b1.text
+    assert b2.status_code == 200, b2.text
+    res1 = _poll(b1.json()["run"]["id"])
+    res2 = _poll(b2.json()["run"]["id"])
+    assert res1["avatar"]["name"] == "Host One"
+    assert res2["avatar"]["name"] == "Host Two"
+
+    partmap_calls = [c for c in recorded_calls if "segmentation map" in c[1].lower()]
+    other_calls = [c for c in recorded_calls if "segmentation map" not in c[1].lower()]
+    assert len(partmap_calls) == 2
+    assert all(c[0] == f"nano_banana:{GEMINI_NANO_BANANA_3}" for c in partmap_calls)
+    assert len(other_calls) >= 2
+    assert all(c[0] == "gpt_image" for c in other_calls)
+
+    # 3. Duplicate concurrent build for the SAME draft_id is still rejected
+    phase["mode"] = "build_same"
+    dup1 = client.post("/avatar/api/avatars/create/build", json={"draft_id": d1, "name": "Host One Retry", "expression_preset": "none"})
+    assert dup1.status_code == 200, dup1.text
+    assert build_entered.wait(timeout=5.0)
+    try:
+        dup2 = client.post("/avatar/api/avatars/create/build", json={"draft_id": d1, "name": "Host One Retry", "expression_preset": "none"})
+        assert dup2.status_code == 400
+        assert "already running" in dup2.json()["error"].lower()
+    finally:
+        build_release.set()
+    _poll(dup1.json()["run"]["id"])
 
 
 

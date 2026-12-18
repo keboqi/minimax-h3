@@ -544,7 +544,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     const canGpu = Boolean(isGpu?.());
     const baseModelId = $("vh-create-model")?.value || "gpt_image";
     const pipeline = $("vh-create-pipeline")?.value || "compact";
-    const editModelId = pipeline === "nextgen" ? "nano_banana" : ($("vh-create-edit-model")?.value || "ideogram46");
+    const editModelId = pipeline === "nextgen" ? "nano_banana" : ($("vh-create-edit-model")?.value || "gpt_image");
     const canBase = isModelUsable(baseModelId, "base_models");
     const canEdit = isModelUsable(editModelId, "edit_models");
     const isBusy = Boolean(busy);
@@ -942,7 +942,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     }));
 
     const layerModel = key => $("vh-layers-edit-model")?.value ||
-      (key === "partmap" ? "nano_banana" : createConfig?.default_edit_model || "ideogram46");
+      (key === "partmap" ? "nano_banana" : createConfig?.default_edit_model || "gpt_image");
     const canEditLayer = key => isModelUsable(layerModel(key), "edit_models");
     const syncLayersUi = (statusOverride = null) => {
       const canRegen = [...layersSelected].every(canEditLayer);
@@ -1770,7 +1770,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       const name = ($("vh-create-name")?.value || "AI Host").trim();
       const pipeline = $("vh-create-pipeline")?.value || "compact";
       const expr = $("vh-create-expr")?.value || "full";
-      const editModel = pipeline === "nextgen" ? "nano_banana" : ($("vh-create-edit-model")?.value || "ideogram46");
+      const editModel = pipeline === "nextgen" ? "nano_banana" : ($("vh-create-edit-model")?.value || "gpt_image");
       const autoRegenerate = $("vh-create-auto-regen") ? Boolean($("vh-create-auto-regen").checked) : true;
       busy = "build";
       syncCreatorButtons(pipeline === "nextgen" ? "Starting Next-Gen NB3 multi-layer split…" : "Starting layer edits…");

@@ -334,9 +334,11 @@ test("creator forwards auto_regenerate toggle on build request", async t => {
   await build.click();
   assert.equal(builds.length, 1);
   assert.equal(builds[0].auto_regenerate, false);
+  assert.equal(builds[0].edit_model, "gpt_image");
 
   autoRegen.checked = true;
   await build.click();
   assert.equal(builds.length, 2);
   assert.equal(builds[1].auto_regenerate, true);
+  assert.equal(builds[1].edit_model, "gpt_image");
 });

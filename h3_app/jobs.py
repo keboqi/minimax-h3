@@ -27,15 +27,15 @@ def request_requires_gpu(family, values):
     """Resource policy for jobs that can run without the shared GPU."""
     if family == "audio_music_duck":
         return False
-    if family == "image":
-        from .hosted_image import API_IMAGE_ENGINES
+    from .hosted_image import API_IMAGE_ENGINES
 
+    if family in API_IMAGE_ENGINES:
+        return False
+    if family == "image":
         return not values or values[0] not in API_IMAGE_ENGINES
     if family == "remake_edit":
         return len(values) < 3 or values[2] != "gpt_image"
     if family == "drama3_visuals":
-        from .hosted_image import API_IMAGE_ENGINES
-
         return not values or not (values[0] in API_IMAGE_ENGINES or
                                   len(values) > 1 and values[1] in API_IMAGE_ENGINES)
     return True

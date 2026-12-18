@@ -50,8 +50,9 @@ class ProgressRuns(Runs):
 
     def launch_job(self, *, owner: str, session: Any, project_id: str, kind: str,
                    family: str, values: list[Any], status: str,
-                   work_gen: Callable[[ProgressRun], Iterator[str]]) -> ProgressRun:
-        run = ProgressRun(owner=owner, storyboard_id=project_id, kind=kind, status=status)
+                   work_gen: Callable[[ProgressRun], Iterator[str]],
+                   conflict_key: str | None = None) -> ProgressRun:
+        run = ProgressRun(owner=owner, storyboard_id=project_id, kind=kind, status=status, conflict_key=conflict_key)
         run.progress = {"started_at": time.time(), "stage": kind, "percent": None}
         if self.scenes:
             run.progress["active_scenes"] = []

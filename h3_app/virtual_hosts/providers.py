@@ -90,20 +90,20 @@ BASE_IMAGE_MODELS: dict[str, dict[str, Any]] = {
 DEFAULT_BASE_IMAGE_MODEL = "gpt_image"
 
 EDIT_IMAGE_MODELS: dict[str, dict[str, Any]] = {
-    "ideogram46": {
-        "label": "Ideogram 4.6 Dev (GPU · Snapback)",
-        "family": "ideogram4",
-        "requires_gpu": True,
+    "gpt_image": {
+        "label": "GPT Image (API)",
+        "family": "gpt_image",
+        "requires_gpu": False,
     },
     "nano_banana": {
         "label": "Nano Banana 3 (Gemini API)",
         "family": "nano_banana",
         "requires_gpu": False,
     },
-    "gpt_image": {
-        "label": "GPT Image (API)",
-        "family": "gpt_image",
-        "requires_gpu": False,
+    "ideogram46": {
+        "label": "Ideogram 4.6 Dev (GPU · Snapback)",
+        "family": "ideogram4",
+        "requires_gpu": True,
     },
     "mai_image": {
         "label": "MAI-Image (API)",
@@ -111,7 +111,7 @@ EDIT_IMAGE_MODELS: dict[str, dict[str, Any]] = {
         "requires_gpu": False,
     },
 }
-DEFAULT_EDIT_IMAGE_MODEL = "ideogram46"
+DEFAULT_EDIT_IMAGE_MODEL = "gpt_image"
 DEFAULT_PARTMAP_MODEL = NANO_BANANA
 
 

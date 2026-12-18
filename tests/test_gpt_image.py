@@ -503,6 +503,66 @@ class GptImageGenerationTests(unittest.TestCase):
             self.assertIn("second request failed", updates[-1].status)
             self.assertIn("second request failed", job.error or "")
 
+    def test_concurrent_single_requests_share_full_endpoint_and_model_pool(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+
+        creds = GptImageCredentials(
+            api_url="https://primary.example/v1",
+            api_key="pk",
+            failback_url="https://backup.example/v1",
+            failback_key="fk",
+        )
+        slept = []
+        limiter = GptImageRateLimiter(limit=2, window_seconds=60.0, clock=lambda: 100.0, sleeper=slept.append)
+        used = []
+        lock = threading.Lock()
+
+        class FakeImages:
+            def __init__(self, base_url: str) -> None:
+                self.base_url = base_url
+
+            def generate(self, **kwargs):
+                with lock:
+                    used.append((self.base_url, kwargs["model"]))
+                return SimpleNamespace(data=[SimpleNamespace(b64_json=_png_b64())])
+
+        class FakeOpenAI:
+            def __init__(self, *, api_key: str, base_url: str, timeout: float | None = None, max_retries: int = 2) -> None:
+                self.images = FakeImages(base_url)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = _test_runtime(Path(tmp))
+            fake_openai = SimpleNamespace(OpenAI=FakeOpenAI)
+            with patch.dict("sys.modules", {"openai": fake_openai}):
+                def _run_one(i: int):
+                    req = GptImageRequest(
+                        prompt=f"avatar layer {i}",
+                        models=("gpt-image-2.5-sunburst", "gpt-image-2.5-flare"),
+                        endpoints=("primary", "failback"),
+                        quality="low",
+                        width=1088,
+                        height=1920,
+                        batch_count=1,
+                    )
+                    updates = list(generate_gpt_image(req, runtime, credentials=creds, limiter=limiter))
+                    self.assertEqual(len(updates[-1].output), 1)
+
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(_run_one, range(8)))
+
+        self.assertEqual(len(used), 8)
+        self.assertEqual(slept, [])
+        self.assertEqual(
+            set(used),
+            {
+                ("https://primary.example/v1", "gpt-image-2.5-sunburst"),
+                ("https://primary.example/v1", "gpt-image-2.5-flare"),
+                ("https://backup.example/v1", "gpt-image-2.5-sunburst"),
+                ("https://backup.example/v1", "gpt-image-2.5-flare"),
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

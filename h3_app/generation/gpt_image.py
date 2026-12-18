@@ -113,13 +113,15 @@ class GptImageRateLimiter:
         _, waited = self.acquire_endpoint((endpoint,), model, check_cancel=check_cancel, on_wait=on_wait)
         return waited
 
-    def acquire_endpoint(
-        self, endpoints: tuple[GptImageEndpoint, ...], model: str, *,
+    def acquire_slot(
+        self,
+        candidates: tuple[tuple[GptImageEndpoint, str], ...],
+        *,
         check_cancel: Callable[[], None] = check_cancelled,
         on_wait: Callable[[float], None] | None = None,
-    ) -> tuple[GptImageEndpoint, float]:
-        """Select and reserve an available endpoint atomically across independent jobs."""
-        if not endpoints:
+    ) -> tuple[GptImageEndpoint, str, float]:
+        """Select and reserve an available (endpoint, model) slot atomically across independent jobs."""
+        if not candidates:
             raise H3Error("No GPT Image endpoint is configured.")
         waited = 0.0
         announced = False
@@ -128,14 +130,14 @@ class GptImageRateLimiter:
             with self._lock:
                 now = self.clock()
                 delays = []
-                for endpoint in endpoints:
+                for endpoint, model in candidates:
                     key = self._key(endpoint.url, model, endpoint.api_key)
                     bucket = self._buckets.setdefault(key, deque())
                     self._prune(bucket, now)
                     cooldown = self._cooldowns.get(key, 0) - now
                     if len(bucket) < self.limit and cooldown <= 0:
                         bucket.append(now)
-                        return endpoint, waited
+                        return endpoint, model, waited
                     delays.append(max(0.01, cooldown,
                         bucket[0] + self.window_seconds - now if len(bucket) >= self.limit else 0))
                 delay = min(delays)
@@ -145,6 +147,19 @@ class GptImageRateLimiter:
             step = min(delay, 0.25)
             self.sleeper(step)
             waited += step
+
+    def acquire_endpoint(
+        self, endpoints: tuple[GptImageEndpoint, ...], model: str, *,
+        check_cancel: Callable[[], None] = check_cancelled,
+        on_wait: Callable[[float], None] | None = None,
+    ) -> tuple[GptImageEndpoint, float]:
+        """Select and reserve an available endpoint atomically across independent jobs."""
+        endpoint, _, waited = self.acquire_slot(
+            tuple((ep, model) for ep in endpoints),
+            check_cancel=check_cancel,
+            on_wait=on_wait,
+        )
+        return endpoint, waited
 
     def defer(self, endpoint_url: str, model: str, seconds: float, *, api_key: str = "") -> None:
         """Cool down only the endpoint/model that the provider throttled."""
@@ -362,14 +377,22 @@ def generate_gpt_image(
                     notices.put(f"{model} ({endpoint.name}) · Rate limited; retry {attempt + 1}/2 "
                                 f"after at least {delay:.0f}s and the next model quota slot")
 
-        def run_slot(index: int, endpoint: GptImageEndpoint, model: str) -> tuple[int, Path, GptImageEndpoint]:
-            preferred = (endpoint, *(ep for ep in endpoints if
-                                    (ep.url, ep.api_key) != (endpoint.url, endpoint.api_key)))
-            endpoint, _ = limiter.acquire_endpoint(preferred, model, check_cancel=check_cancel,
-                on_wait=lambda delay: notices.put(f"{model} · Waiting {delay:.0f}s for an endpoint quota slot"))
+        def run_slot(index: int, endpoint: GptImageEndpoint, model: str) -> tuple[int, Path, GptImageEndpoint, str]:
+            preferred_endpoints = (endpoint, *(ep for ep in endpoints if
+                                               (ep.url, ep.api_key) != (endpoint.url, endpoint.api_key)))
+            preferred_models = (model, *(m for m in models if m != model))
+            candidates = tuple(
+                (ep, m) for ep in preferred_endpoints for m in preferred_models
+            )
+            endpoint, active_model, _ = limiter.acquire_slot(
+                candidates,
+                check_cancel=check_cancel,
+                on_wait=lambda delay: notices.put(f"{model} · Waiting {delay:.0f}s for a shared GPT Image quota slot"),
+            )
             used_endpoint = endpoint
+            used_model = active_model
             try:
-                raw = call_endpoint(endpoint, model, reserved=True)
+                raw = call_endpoint(endpoint, active_model, reserved=True)
             except JobCancelled:
                 raise
             except Exception as primary_exc:
@@ -381,19 +404,19 @@ def generate_gpt_image(
                     check_cancel()
                     used_endpoint = alt_endpoint
                     try:
-                        raw = call_endpoint(alt_endpoint, model)
+                        raw = call_endpoint(alt_endpoint, active_model)
                     except JobCancelled:
                         raise
                     except Exception as failback_exc:
                         raise H3Error(
-                            f"{model} failed on {endpoint.name} ({primary_exc}) and {alt_endpoint.name} ({failback_exc})"
+                            f"{active_model} failed on {endpoint.name} ({primary_exc}) and {alt_endpoint.name} ({failback_exc})"
                         ) from failback_exc
                 else:
-                    raise H3Error(f"{model} ({endpoint.name}) failed: {primary_exc}") from primary_exc
+                    raise H3Error(f"{active_model} ({endpoint.name}) failed: {primary_exc}") from primary_exc
             check_cancel()
             target = runtime.output_dir / f"gpt_image_{output_stamp}_{output_nonce}_{index + 1:05d}.png"
             _save_png(raw, target)
-            return index, target, used_endpoint
+            return index, target, used_endpoint, used_model
 
         executor = ThreadPoolExecutor(max_workers=batch_count, thread_name_prefix="gpt-image")
         cancelled = False
@@ -420,7 +443,7 @@ def generate_gpt_image(
                     index, planned_endpoint, model = future_to_slot[future]
                     done_count += 1
                     try:
-                        slot_index, target, used_endpoint = future.result()
+                        slot_index, target, used_endpoint, used_model = future.result()
                     except JobCancelled:
                         cancelled = True
                         raise
@@ -439,7 +462,7 @@ def generate_gpt_image(
                             "job_id": f"{output_stamp}_{output_nonce}",
                             "family": GPT_IMAGE_LABEL,
                             "settings": {
-                                "model": model,
+                                "model": used_model,
                                 "models": list(models),
                                 "endpoint": used_endpoint.name,
                                 "planned_endpoint": planned_endpoint.name,
@@ -459,7 +482,7 @@ def generate_gpt_image(
                     progress((done_count, batch_count), desc=f"Generated {done_count}/{batch_count}")
                     yield GenerationUpdate(
                         ordered,
-                        f"Completed {len(ordered)}/{batch_count} · {model} ({used_endpoint.name}) · {size_str}",
+                        f"Completed {len(ordered)}/{batch_count} · {used_model} ({used_endpoint.name}) · {size_str}",
                     )
         except JobCancelled as exc:
             cancelled = True

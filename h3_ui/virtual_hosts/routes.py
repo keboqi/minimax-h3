@@ -321,16 +321,22 @@ def install_avatar_routes(
                 if ref_tmp_path is not None:
                     ref_tmp_path.unlink(missing_ok=True)
 
-        run = launch_job(
-            owner=owner,
-            session=session,
-            project_id=pid or "avatar_creator",
-            kind="avatar_base",
-            family=model_spec["family"],
-            values=[],
-            status=f"Generating base portrait with {model_spec['label']}…",
-            work_gen=_work,
-        )
+        try:
+            run = launch_job(
+                owner=owner,
+                session=session,
+                project_id=pid or "avatar_creator",
+                kind="avatar_base",
+                family=model_spec["family"],
+                values=[],
+                status=f"Generating base portrait with {model_spec['label']}…",
+                work_gen=_work,
+                conflict_key=f"base:{secrets.token_hex(6)}",
+            )
+        except Exception:
+            if ref_tmp_path is not None:
+                ref_tmp_path.unlink(missing_ok=True)
+            raise
         return {"run": public_run(run, pid or "avatar_creator")}
 
     @app.post(f"{api}/avatars/create/build", include_in_schema=False)
@@ -428,6 +434,7 @@ def install_avatar_routes(
             values=[],
             status=f"Auto-generating virtual host layers with {edit_spec['label']}…",
             work_gen=_work,
+            conflict_key=f"draft:{draft_id}",
         )
         return {"run": public_run(run, pid or "avatar_creator")}
 
@@ -643,6 +650,7 @@ def install_avatar_routes(
             values=[],
             status=f"Regenerating {len(layer_keys)} avatar layer{'s' if len(layer_keys) != 1 else ''} with {edit_spec['label']}…",
             work_gen=_work,
+            conflict_key=f"avatar:{avatar_id}",
         )
         return {"run": public_run(run, pid or "avatar_creator")}
 
