@@ -1,5 +1,5 @@
 // Cast view and local controls for Soundstage.
-export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAvatarCreator = null, avatarMeta = null, avatarThumb = null, openLine = () => {}, jumpToScriptLine = () => {}, focusTimelineSpeaker = () => {}, focusTimelineSound = () => {}, lineTakes = () => [], clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`, getCastLayout = () => "split", setCastLayout = () => {}}) {
+export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAvatarCreator = null, avatarMeta = null, avatarThumb = null, openLine = () => {}, jumpToScriptLine = () => {}, focusTimelineSpeaker = () => {}, focusTimelineSound = () => {}, lineTakes = () => [], clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`, getCastLayout = () => "split", setCastLayout = () => {}, syncFinetuneSection = () => {}}) {
   let playingUrl = null;
   let slotTab = "source";
   function toggleInlinePreview(event, url) {
@@ -106,6 +106,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
   function pickSlot(kind, slot) {
     flushSlots();
     state.castPick = {kind, slot};
+    if (getCastLayout() === "finetune") syncFinetuneSection(kind);
     renderCastLists();
     renderSlotEditor(true);
     if (getCastLayout() === "finetune") {
@@ -426,7 +427,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
             onclick: () => saveSlot("voice", slot, {source: "upload"}, {now: true})}, "Detach")));
       }
       primary.push(
-        field("Voice description", h("textarea", {rows: 4, value: speaker.description, disabled: speaker.source === "saved",
+        field("Voice description", h("textarea", {rows: 3, value: speaker.description, disabled: speaker.source === "saved",
           placeholder: "Who they are and how they sound: age, tone, pace, accent.", oninput: (event) => save({description: event.target.value})})),
         field("Line it reads", h("input", {value: speaker.preview_text, placeholder: "A sentence or two in their voice",
           oninput: (event) => save({preview_text: event.target.value})})),
@@ -451,7 +452,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     }
     if (speaker.clip) {
       if (speaker.source === "clip") {
-        primary.push(field("Exact transcript of the clip", h("textarea", {rows: 3, value: speaker.transcript,
+        primary.push(field("Exact transcript of the clip", h("textarea", {rows: 2, value: speaker.transcript,
           placeholder: "Every word the clip says", oninput: (event) => save({transcript: event.target.value})})));
         primary.push(h("div", {class: "row-buttons"},
           h("button", {type: "button", class: "btn btn-small", "data-gpu": true, disabled: busy, onclick: () => make("transcribe", slot)},
@@ -491,7 +492,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
             title: `Show all ${speaker.name} clips on Stage`,
             onclick: () => focusTimelineSpeaker(speaker.name),
           }, "Show on Stage") : null),
-        spoken.slice(0, 6).map((entry, idx) => {
+        spoken.slice(0, getCastLayout() === "finetune" ? 6 : 5).map((entry, idx) => {
           const mixMatch = mixStats?.matches?.[idx] || null;
           return h("div", {class: "slot-line-wire"},
             h("span", {class: "slot-line-text"}, entry.text),
@@ -505,7 +506,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
                 onclick: () => openLine(mixMatch.index),
               }, mixMatch.take?.status === "flagged" ? "Flagged" : "Speech") : null));
         }),
-        spoken.length > 6 ? h("span", {class: "muted small"}, `and ${spoken.length - 6} more lines`) : null),
+        spoken.length > (getCastLayout() === "finetune" ? 6 : 5) ? h("span", {class: "muted small"}, `and ${spoken.length - (getCastLayout() === "finetune" ? 6 : 5)} more lines`) : null),
     ];
     return {primary, secondary};
   }
@@ -580,7 +581,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
                 title: `Spotlight ${sound.name} on Stage`,
                 onclick: () => focusTimelineSound(sound.name),
               }, "Show on Stage") : null),
-            occ.scriptLines.slice(0, 6).map((entry, idx) => {
+            occ.scriptLines.slice(0, getCastLayout() === "finetune" ? 6 : 5).map((entry, idx) => {
               const clip = occ.mixClips[idx] || null;
               return h("div", {class: "slot-line-wire"},
                 h("span", {class: "slot-line-text"}, entry.text.replace(/<[^>]+>/g, "").trim() || sound.name),

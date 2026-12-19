@@ -83,6 +83,7 @@
 html, body { margin: 0; }
 :root[data-framed] { overflow-y: hidden; }
 :root[data-framed] .brand-full { display: none; }
+:root[data-framed] .shell { min-height: 0; }
 
 body {
   background: var(--bg);

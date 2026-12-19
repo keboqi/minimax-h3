@@ -860,7 +860,7 @@ button.h3-busy { pointer-events: none; opacity: .6; }
 .h3-input-thumbnails .caption-label { max-width: calc(100% - 8px); overflow: visible; white-space: normal; overflow-wrap: anywhere; text-align: center; }
 /* Storyboard: the page runs in this frame. */
 .h3-dubbing-frame { display: block; width: 100%; height: calc(100vh - 96px); min-height: 680px; border: 0; border-radius: 8px; }
-.h3-soundstage-frame { display: block; width: 100%; height: calc(100vh - 96px); min-height: 640px; border: 0; border-radius: 8px; }
+.h3-soundstage-frame { display: block; width: 100%; height: calc(100vh - 118px); min-height: 640px; border: 0; border-radius: 8px; }
 .h3-podcast-frame { display: block; width: 100%; height: calc(100vh - 96px); min-height: 640px; border: 0; border-radius: 8px; }
 .h3-avatar-frame { display: block; width: 100%; height: calc(100vh - 96px); min-height: 640px; border: 0; border-radius: 8px; }
 .h3-storyboard-frame { display: block; width: 100%; height: calc(100vh - 96px); min-height: 860px; border: 0; border-radius: 8px; }

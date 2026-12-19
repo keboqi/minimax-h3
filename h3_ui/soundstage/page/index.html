@@ -259,11 +259,6 @@ try {
         <span class="overview-badge" id="cast-overview-sounds"></span>
         <span class="overview-badge" id="cast-overview-music" hidden></span>
       </div>
-      <div class="seg" role="group" aria-label="Cast view" id="cast-view-filter">
-        <button type="button" data-view="split" aria-pressed="true">Split view</button>
-        <button type="button" data-view="voices" aria-pressed="false">Voices</button>
-        <button type="button" data-view="sounds" aria-pressed="false">Sounds &amp; music</button>
-      </div>
       <span class="spacer"></span>
       <div class="cast-overview-tools">
         <div class="seg screen-layout-toggle" role="group" aria-label="Cast and sounds layout" id="cast-layout-toggle">
@@ -289,6 +284,10 @@ try {
     </section>
     <div class="columns cast-columns">
       <div class="cast-main" id="cast-main">
+        <div class="seg seg-fill cast-rail-tabs" role="group" aria-label="Cast section" id="cast-rail-tabs">
+          <button type="button" data-view="voices" aria-pressed="true">Voices</button>
+          <button type="button" data-view="sounds" aria-pressed="false">Sounds &amp; music</button>
+        </div>
         <section class="card" id="cast-voices-card" aria-labelledby="voices-title">
           <div class="card-head">
             <h2 id="voices-title">Voices <span class="muted" id="voices-count"></span></h2>
@@ -427,7 +426,7 @@ try {
   <main class="main" id="screen-illustrate" hidden>
     <section class="card screen-mode-bar" id="illustrate-mode-bar" aria-label="Visual shots layout">
       <div class="mode-bar-badges" id="illustrate-mode-badges"></div>
-      <button type="button" class="btn btn-small mode-art-pill" id="illustrate-art-pill" aria-haspopup="dialog" hidden></button>
+      <button type="button" class="drawn-chip" id="drawn-chip" aria-haspopup="dialog" hidden></button>
       <span class="spacer"></span>
       <div class="seg screen-layout-toggle" role="group" aria-label="Visual shots layout" id="illustrate-layout-toggle">
         <button type="button" data-screen-layout="overview" aria-pressed="false" title="Overview: full-width Storyboard Wall">
@@ -458,12 +457,12 @@ try {
   <main class="main" id="screen-timeline" hidden></main>
 
   <footer class="actionbar">
-    <button type="button" class="drawn-chip" id="drawn-chip" aria-haspopup="dialog" hidden></button>
     <div class="actionbar-text" id="action-text">
       <strong id="action-title"></strong>
       <span id="action-detail" class="muted small"></span>
     </div>
     <div class="estimate" id="estimate" hidden></div>
+    <div class="actionbar-player" id="actionbar-player" hidden></div>
     <div class="timeline-selection-bar" id="timeline-selection-bar" aria-label="Timeline selection and quick jumps" hidden></div>
     <div class="actionbar-buttons" id="action-buttons">
       <button type="button" class="btn" id="interrupt" hidden>Interrupt</button>

@@ -441,11 +441,21 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
 
   function syncCanvasSize(stageEl) {
     if (!canvasEl || !stageEl) return {w: 0, h: 0};
-    const cw = cssW || stageEl.clientWidth || 640;
-    const ch = cssH || stageEl.clientHeight || 360;
+    const liveW = stageEl.clientWidth || 0;
+    const liveH = stageEl.clientHeight || 0;
+    if (liveW > 0 && liveH > 0) {
+      cssW = liveW;
+      cssH = liveH;
+    }
+    const cw = liveW || cssW || 640;
+    const ch = liveH || cssH || 360;
     const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    const w = Math.max(120, Math.round(cw * dpr));
-    const h = Math.max(68, Math.round(ch * dpr));
+    const rawW = Math.max(1, cw * dpr);
+    const rawH = Math.max(1, ch * dpr);
+    const minDim = Math.min(rawW, rawH);
+    const upscale = minDim < 68 ? (68 / minDim) : 1;
+    const w = Math.max(1, Math.round(rawW * upscale));
+    const h = Math.max(1, Math.round(rawH * upscale));
     if (canvasEl.width !== w || canvasEl.height !== h) {
       canvasEl.width = w;
       canvasEl.height = h;

@@ -1345,7 +1345,9 @@
   const fitFrame = () => {
     const frame = window.frameElement;
     if (!frame) return;
-    const height = Math.max(860, document.body.scrollHeight + 24);
+    const content = $("app");
+    const measured = content && !content.hidden ? Math.ceil(content.scrollHeight) : document.body.scrollHeight;
+    const height = Math.max(860, measured + 24);
     if (Math.abs(frame.offsetHeight - height) > 4) frame.style.height = `${height}px`;
   };
   let fitQueued = false;

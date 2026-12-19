@@ -1072,3 +1072,160 @@ test("zoomed timeline auto-scrolls horizontally on pick, seek, zoom, and playbac
     else delete globalThis.localStorage;
   }
 });
+
+test("Step 3 is Voices-only with Mini/Full toggle; Step 4 defaults to Mini shots timeline and toggles to Full", () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevStorage = globalThis.localStorage;
+  const hadStorage = "localStorage" in globalThis;
+  const store = new Map();
+  Object.defineProperty(globalThis, "localStorage", {
+    value: {getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v))},
+    configurable: true,
+    writable: true,
+  });
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      add: (c) => set.add(c),
+      remove: (c) => set.delete(c),
+      toggle: (c, force) => { if (force === undefined) set.has(c) ? set.delete(c) : set.add(c); else if (force) set.add(c); else set.delete(c); },
+      contains: (c) => set.has(c),
+      has: (c) => set.has(c),
+    };
+  };
+  const walk = (node) => (node && typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : []);
+  const h = (tag, attrs = {}, ...children) => {
+    const dataset = {};
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (k.startsWith("data-")) {
+        dataset[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] = String(v);
+      }
+    }
+    return {
+      tag, ...attrs, dataset,
+      style: attrs?.style ? {...attrs.style} : {},
+      classList: makeClassList(),
+      children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false),
+      addEventListener() {},
+      setAttribute(k, v) { this[k] = String(v); },
+      querySelectorAll(sel) {
+        const all = walk(this);
+        if (sel === "[data-track-group]") return all.filter((n) => n.dataset?.trackGroup);
+        if (sel === "button") return all.filter((n) => n.tag === "button");
+        if (sel === "#player-timeline-density button[data-tl-density]") return all.filter((n) => n.tag === "button" && n.dataset?.tlDensity);
+        return [];
+      },
+      querySelector() { return null; },
+      replaceChildren(...nodes) { this.children = nodes; },
+      cloneNode() { return {tag, ...attrs, dataset, style: {}, children: []}; },
+    };
+  };
+  const box = {
+    children: [],
+    dataset: {},
+    parentElement: {hidden: false},
+    classList: makeClassList(),
+    addEventListener() {},
+    querySelectorAll(sel) {
+      const all = walk(this);
+      if (sel === "#player-timeline-density button[data-tl-density]") return all.filter((n) => n.tag === "button" && n.dataset?.tlDensity);
+      if (sel === "button[data-timeline-autoscroll]") return all.filter((n) => n.tag === "button" && n.dataset?.timelineAutoscroll);
+      if (sel === "button[data-timeline-center]") return all.filter((n) => n.tag === "button" && n.dataset?.timelineCenter);
+      return [];
+    },
+    querySelector(sel) {
+      const all = walk(this);
+      if (sel === ".timeline") return all.find((n) => String(n.class || "").split(/\s+/).includes("timeline")) || null;
+      return null;
+    },
+    replaceChildren(...nodes) { this.children = nodes; },
+  };
+  globalThis.document = {fullscreenEnabled: false, fullscreenElement: null, body: {append() {}}, querySelectorAll: () => []};
+  globalThis.window = {matchMedia: () => ({matches: false})};
+  try {
+    const $ = (id) => (id === "player" ? box : walk(box).find((n) => n.id === id) || null);
+    let mixLayout = "overview";
+    const pickedShots = [];
+    const state = {
+      screen: "mix",
+      picked: 0,
+      shotPick: 0,
+      filter: "all",
+      boot: {gpu: true, video: {subtitle_sizes: [60, 160, 10]}},
+      project: {
+        name: "voices_and_mini_shots",
+        title: "Voices & Mini Shots",
+        video: {
+          subtitles: false, subtitle_size: 100, orientation: "landscape",
+          plan: {
+            rows: [
+              {index: 0, start: 0, end: 5, status: "drawn", mode: "image", beat: "Opening", video: {enabled: false}},
+              {index: 1, start: 5, end: 10, status: "drawn", mode: "motion", beat: "Title card", video: {enabled: true, state: "ready"}, video_url: "/v.mp4"},
+            ],
+          },
+          effect_enhancement: {shots: []},
+        },
+        result: {
+          version: "v1", duration: 10, file: "mix.wav",
+          speakers: [{name: "Elena", tone: "0"}],
+          lines: [{speaker: "Elena", text: "Hello", start: 0, end: 4, take: 0}],
+          sounds: [{name: "rain", start: 0, end: 10, loop: true}],
+          takes: [],
+        },
+      },
+    };
+    const mix = createMix({
+      state, $, h, API: "/soundstage/api", STATUS_LABELS: {}, FILTERS: [], ICONS: {play: ""},
+      mixVideo: {hidden: false}, clock: (s) => `0:0${Math.floor(s)}`, isRunning: () => false, lineTakes,
+      named: (p) => p, pick: () => {}, rows: (items) => ({placed: items.map(() => 0), count: 1}),
+      seek: () => {}, speakerTone: () => "0", svg: () => null, sync: () => {},
+      toneColor: () => "#4ecdc4", videoFileButton: () => h("button", {}, "Save"),
+      visualSource: () => null,
+      shotLanes: () => [{name: h("span", {class: "lane-name shot-lane-name"}, "Visuals"), lane: h("div", {class: "lane shot-lane"})}],
+      pickShot: (idx) => pickedShots.push(idx),
+      getPlayer: () => ({paused: true, currentTime: 0, duration: 10}),
+      toast: () => {},
+      getMixLayout: () => mixLayout,
+    });
+
+    // Step 3 Overview: Voices-only, hides Shots/Sounds toggles & sound legend, starts collapsed (Mini) and expands to Full.
+    mix.renderPlayer();
+    const allMixNodes = walk(box);
+    assert.equal(allMixNodes.find((n) => String(n.class || "").includes("timeline-track-toggles")), undefined);
+    assert.equal(allMixNodes.some((n) => n.children?.includes?.("Looped bed")), false);
+    assert.equal(box.classList.contains("is-docked"), true);
+    assert.equal(box.classList.contains("is-expanded"), false);
+    assert.equal(box.classList.contains("is-overview-timeline"), false);
+    const expandMixBtn = allMixNodes.find((n) => n.id === "player-timeline-expand");
+    assert.ok(expandMixBtn);
+    assert.equal(expandMixBtn["aria-expanded"], "false");
+    for (const el of allMixNodes.filter((n) => n.dataset?.trackGroup)) {
+      assert.equal(el.hidden, el.dataset.trackGroup !== "voices");
+    }
+    expandMixBtn.onclick();
+    assert.equal(box.classList.contains("is-expanded"), true);
+    assert.equal(box.classList.contains("is-overview-timeline"), true);
+    assert.equal(expandMixBtn["aria-expanded"], "true");
+
+    // Step 4 Illustrate: starts collapsed with Mini single-strip shots timeline, clicking selects shot, expanding shows 3-lane grid.
+    state.screen = "illustrate";
+    mix.renderPlayer();
+    const miniShots = walk(box).filter((n) => String(n.class || "").includes("mini-shot-clip"));
+    assert.equal(miniShots.length, 2);
+    miniShots[1].onclick({stopPropagation() {}});
+    assert.deepEqual(pickedShots, [1]);
+    const expandVisBtn = walk(box).find((n) => n.id === "player-timeline-expand");
+    assert.ok(expandVisBtn);
+    assert.equal(expandVisBtn["aria-expanded"], "false");
+    expandVisBtn.onclick();
+    assert.ok(walk(box).find((n) => String(n.class || "").includes("compact-visual-grid")));
+    assert.equal(walk(box).filter((n) => String(n.class || "").includes("mini-shot-clip")).length, 0);
+    assert.equal(walk(box).find((n) => n.id === "player-timeline-expand")["aria-expanded"], "true");
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    if (hadStorage) Object.defineProperty(globalThis, "localStorage", {value: prevStorage, configurable: true, writable: true});
+    else delete globalThis.localStorage;
+  }
+});

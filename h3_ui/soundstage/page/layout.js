@@ -167,15 +167,18 @@ export function createLayout({$, clock, onLayoutChange = null}) {
 
   function setCastView(view) {
     const filter = $("cast-view-filter");
+    const railTabs = $("cast-rail-tabs");
     const voices = $("cast-voices-card");
     const sounds = $("cast-sounds-card");
     const audioCol = $("cast-audio-col");
     const castMain = $("cast-main");
-    if (!filter || !voices || !sounds) return;
+    if (!voices || !sounds) return;
     const next = view === "voices" || view === "sounds" ? view : "split";
     writePref(CAST_VIEW_KEY, next);
-    for (const button of filter.querySelectorAll("button[data-view]")) {
-      button.setAttribute("aria-pressed", String(button.dataset.view === next));
+    for (const container of [filter, railTabs]) {
+      for (const button of container?.querySelectorAll?.("button[data-view]") || []) {
+        button.setAttribute("aria-pressed", String(button.dataset.view === next));
+      }
     }
     voices.hidden = next === "sounds";
     sounds.hidden = next === "voices";
@@ -185,12 +188,22 @@ export function createLayout({$, clock, onLayoutChange = null}) {
 
   function bindCastViewFilter() {
     const filter = $("cast-view-filter");
-    if (!filter) return;
-    setCastView(readPref(CAST_VIEW_KEY, "split"));
-    filter.addEventListener("click", (event) => {
-      const button = event.target.closest("button[data-view]");
+    const railTabs = $("cast-rail-tabs");
+    if (!filter && !railTabs) {
+      setCastView(screenLayouts.cast === "finetune" ? "voices" : "split");
+      return;
+    }
+    const saved = readPref(CAST_VIEW_KEY, "split");
+    const initial = screenLayouts.cast === "finetune"
+      ? (saved === "sounds" ? "sounds" : "voices")
+      : (filter ? saved : "split");
+    setCastView(initial);
+    const onClick = (event) => {
+      const button = event.target?.closest?.("button[data-view]");
       if (button) setCastView(button.dataset.view);
-    });
+    };
+    filter?.addEventListener("click", onClick);
+    railTabs?.addEventListener("click", onClick);
   }
 
   function bind() {

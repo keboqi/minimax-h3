@@ -46,10 +46,12 @@ export function lineTakes(result) {
   return matches;
 }
 
-export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, openShot = () => {}, focusTimelineShot = null, openCastSpeaker = () => {}, openCastSound = () => {}, openCastMusic = () => {}, show = () => {}, previewAudio = null, findScriptLine = () => null, selectMixTab = null, stageInteraction = null, getMixLayout = () => "split", setMixLayout = () => {}}) {
+export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, pickShot = null, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, openShot = () => {}, focusTimelineShot = null, openCastSpeaker = () => {}, openCastSound = () => {}, openCastMusic = () => {}, show = () => {}, previewAudio = null, findScriptLine = () => null, selectMixTab = null, stageInteraction = null, getMixLayout = () => "split", setMixLayout = () => {}}) {
   const box = $("player");
   const RATES = [1, 1.25, 1.5, 0.85];
   const TIMELINE_AUTOSCROLL_KEY = "h3-soundstage-timeline-autoscroll";
+  const MIX_TIMELINE_OPEN_KEY = "h3-soundstage-mix-tl-open";
+  const VISUAL_TIMELINE_OPEN_KEY = "h3-soundstage-visual-tl-open";
   const STAGE_LAYOUT_OPTIONS = [
     {
       id: "split",
@@ -75,12 +77,28 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
   };
   const trackGroups = {shots: true, voices: true, sounds: true};
+  const isMixTimelineOpen = () => readPref(MIX_TIMELINE_OPEN_KEY, "") === "open";
+  const setMixTimelineOpen = (open) => {
+    const next = Boolean(open);
+    writePref(MIX_TIMELINE_OPEN_KEY, next ? "open" : "closed");
+    return next;
+  };
+  const isVisualTimelineOpen = () => readPref(VISUAL_TIMELINE_OPEN_KEY, "") === "open";
+  const setVisualTimelineOpen = (open) => {
+    const next = Boolean(open);
+    writePref(VISUAL_TIMELINE_OPEN_KEY, next ? "open" : "closed");
+    return next;
+  };
   let stageLayout = normalizeStageLayout(readPref(STAGE_LAYOUT_KEY, "split"));
   let lastTimelineLayout = stageLayout === "theater" ? "split" : stageLayout;
   let stageSplitWidth = readSizePref(STAGE_SPLIT_SIZE_KEY);
   let stageStackHeight = readSizePref(STAGE_STACK_SIZE_KEY);
   let playerHead = null;
   let playerDeck = null;
+  let stageAreaEl = null;
+  let videoStageEl = null;
+  let stageControlsEl = null;
+  let embeddedTargets = null;
   let compactScrubEl = null;
   let rateButtonEl = null;
   let timelineWrapEl = null;
@@ -315,13 +333,59 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     else sync();
   };
 
+  const applyStageVideoMount = () => {
+    if (!videoStageEl) return false;
+    const fullscreenActive = document.fullscreenElement === box;
+    const useEmbedded = Boolean(
+      !fullscreenActive
+      && state.screen === "illustrate"
+      && embeddedTargets?.stageHost?.isConnected,
+    );
+    if (useEmbedded) {
+      if (videoStageEl.parentElement !== embeddedTargets.stageHost) {
+        embeddedTargets.stageHost.replaceChildren(videoStageEl);
+      }
+      videoStageEl.classList?.add?.("is-studio-embedded");
+      if (stageControlsEl && embeddedTargets.controlsHost?.isConnected) {
+        if (stageControlsEl.parentElement !== embeddedTargets.controlsHost) {
+          embeddedTargets.controlsHost.replaceChildren(stageControlsEl);
+        }
+        stageControlsEl.classList?.add?.("is-studio-embedded");
+      }
+      return true;
+    }
+    if (stageAreaEl) {
+      const needStageBack = videoStageEl.parentElement !== stageAreaEl;
+      const needControlsBack = Boolean(stageControlsEl && stageControlsEl.parentElement !== stageAreaEl);
+      if (needStageBack || needControlsBack) {
+        stageAreaEl.replaceChildren(...[videoStageEl, stageControlsEl].filter(Boolean));
+      }
+    }
+    videoStageEl.classList?.remove?.("is-studio-embedded");
+    stageControlsEl?.classList?.remove?.("is-studio-embedded");
+    return false;
+  };
+  const mountStageVideo = (targets = null) => {
+    embeddedTargets = targets && targets.stageHost ? targets : null;
+    if (!embeddedTargets) {
+      applyStageVideoMount();
+      return false;
+    }
+    return applyStageVideoMount();
+  };
+
   const syncStageView = (enabled = Boolean(state.project?.result)) => {
     const onTimeline = state.screen === "timeline";
-    const onMixOverview = state.screen === "mix" && getMixLayout() === "overview";
     const fullscreenActive = document.fullscreenElement === box;
+    const isDocked = enabled && (state.screen === "mix" || state.screen === "illustrate") && !fullscreenActive;
+    const isExpanded = state.screen === "illustrate" ? isVisualTimelineOpen() : isMixTimelineOpen();
     box.classList.toggle("is-compact", enabled && !onTimeline && !fullscreenActive);
-    box.classList.toggle("is-overview-timeline", enabled && onMixOverview && !fullscreenActive);
+    box.classList.toggle("is-docked", isDocked);
+    box.classList.toggle("is-expanded", isDocked && isExpanded);
+    box.classList.toggle("is-overview-timeline", enabled && state.screen === "mix" && isMixTimelineOpen() && !fullscreenActive);
     box.classList.toggle("is-timeline-screen", enabled && onTimeline && !fullscreenActive);
+    const expandBtn = box.querySelector?.("#player-timeline-expand") || $("player-timeline-expand");
+    expandBtn?.setAttribute?.("aria-expanded", String(isExpanded));
     if (compactScrubEl && playerHead && playerDeck) {
       if (fullscreenActive) {
         if (compactScrubEl.parentElement !== playerHead) {
@@ -331,6 +395,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         playerDeck.insertBefore?.(compactScrubEl, timelineWrapEl);
       }
     }
+    applyStageVideoMount();
     for (const name of ["mix", "illustrate"]) {
       const screenEl = $(`screen-${name}`);
       if (!screenEl) continue;
@@ -351,12 +416,16 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     timelineSelection = null;
     timelineSpotlight = null;
   };
+  const isTrackGroupVisible = (grp) => {
+    if (state.screen === "mix") return grp === "voices";
+    return trackGroups[grp];
+  };
   const applyTrackVisibility = () => {
     const timelineEl = box.querySelector?.(".timeline");
     if (!timelineEl) return;
     for (const el of timelineEl.querySelectorAll?.("[data-track-group]") || []) {
       const grp = el.dataset?.trackGroup;
-      if (grp && grp in trackGroups) el.hidden = !trackGroups[grp];
+      if (grp && grp in trackGroups) el.hidden = !isTrackGroupVisible(grp);
     }
   };
   const applyTimelineSpotlight = (spotlight = null) => {
@@ -1043,8 +1112,39 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       title: option.title,
       onclick: () => setStageLayout(option.id),
     }, svg(option.icon, 16)))) : null;
+    const visualShotCount = state.project.video?.plan?.rows?.length || 0;
+    const hasVisualShots = state.screen === "illustrate" && visualShotCount > 0;
+    const expandToggle = (state.screen === "mix" || hasVisualShots) ? (() => {
+      const expanded = state.screen === "illustrate" ? isVisualTimelineOpen() : isMixTimelineOpen();
+      const label = state.screen === "illustrate" ? "Shots timeline" : "Voices timeline";
+      const meta = state.screen === "illustrate"
+        ? ` · ${visualShotCount} shot${visualShotCount === 1 ? "" : "s"}`
+        : ` · ${result.lines.length} line${result.lines.length === 1 ? "" : "s"}`;
+      return h("button", {
+        type: "button",
+        id: "player-timeline-expand",
+        class: "estimate-toggle timeline-expand-toggle",
+        "aria-expanded": String(expanded),
+        title: state.screen === "illustrate" ? "Expand or collapse visual timeline lanes" : "Expand or collapse speaker timeline lanes",
+        onclick: () => {
+          if (state.screen === "illustrate") {
+            setVisualTimelineOpen(!isVisualTimelineOpen());
+            renderPlayer();
+            syncTimelineScroll({time: getActiveFocusTime(), force: true, behavior: "auto", reason: "zoom"});
+            sync();
+          } else {
+            const next = setMixTimelineOpen(!isMixTimelineOpen());
+            syncStageView(Boolean(state.project?.result));
+            expandToggle.setAttribute?.("aria-expanded", String(next));
+            syncTimelineScroll({time: getActiveFocusTime(), force: true, behavior: "auto", reason: "zoom"});
+            sync();
+          }
+        },
+      }, svg("m6 15 6-6 6 6", 14), h("span", {class: "timeline-expand-label"}, label), h("span", {class: "muted small timeline-expand-meta"}, meta));
+    })() : null;
     const head = h("div", {class: "player-head"},
       playButton,
+      expandToggle,
       h("button", {type: "button", class: "btn btn-small", id: "retry-stage-host", hidden: true,
         onclick: retryHost}, "Retry host"),
       h("div", {class: "player-title"},
@@ -1082,6 +1182,9 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
               onclick: () => clearHistoryTakes(),
             }, "Clean unused takes"))) : null));
     let stage = null;
+    stageAreaEl = null;
+    videoStageEl = null;
+    stageControlsEl = null;
     if (showingVideo) {
       const playing = () => playback.toggle();
       const stills = source === "stills";
@@ -1106,19 +1209,22 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       // Drawn stills keep the frame they were drawn in; a tall one gets a tall stage.
       const tall = (stills ? state.project.video.stills.orientation : state.project.video.orientation) === "portrait";
       const curMode = stageInteraction?.()?.getMode?.() || "parallax";
-      stage = h("div", {class: tall ? "video-area is-portrait" : "video-area"},
-        h("div", {class: tall ? "video-stage portrait" : "video-stage", id: "video-stage",
-                  "data-interact-mode": curMode,
-                  style: {
-                    "--caption-scale": String(state.project.video.subtitle_size / 100),
-                    "--gd-avatar-scale": String((state.project.video.avatar_size ?? DEFAULT_AVATAR_SIZE) / 100),
-                    "--gd-box-alpha": String((state.project.video.dialogue_opacity ?? DEFAULT_DIALOGUE_OPACITY) / 100),
-                  }},
-          picture,
-          stills ? h("div", {class: "stage-hover-mask", id: "stage-hover-mask", "aria-hidden": "true"}) : null,
-          stills ? h("span", {class: "stage-interact-hud", id: "stage-interact-hud", "aria-live": "off", hidden: true}) : null,
-          h("p", {class: "video-caption", id: "video-caption", "aria-live": "off"})),
-        subtitleControls());
+      videoStageEl = h("div", {class: tall ? "video-stage portrait" : "video-stage", id: "video-stage",
+                "data-interact-mode": curMode,
+                style: {
+                  "--caption-scale": String(state.project.video.subtitle_size / 100),
+                  "--gd-avatar-scale": String((state.project.video.avatar_size ?? DEFAULT_AVATAR_SIZE) / 100),
+                  "--gd-box-alpha": String((state.project.video.dialogue_opacity ?? DEFAULT_DIALOGUE_OPACITY) / 100),
+                }},
+        picture,
+        stills ? h("div", {class: "stage-hover-mask", id: "stage-hover-mask", "aria-hidden": "true"}) : null,
+        stills ? h("span", {class: "stage-interact-hud", id: "stage-interact-hud", "aria-live": "off", hidden: true}) : null,
+        h("p", {class: "video-caption", id: "video-caption", "aria-live": "off"}));
+      stageControlsEl = subtitleControls();
+      stageAreaEl = h("div", {class: tall ? "video-area is-portrait" : "video-area"},
+        videoStageEl,
+        stageControlsEl);
+      stage = stageAreaEl;
     } else {
       mixVideo.hidden = true;
       document.body.append(mixVideo);
@@ -1128,7 +1234,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     const place = (start, end) => ({left: `${Math.min(start / duration, 1) * 100}%`,
                                     width: `${Math.max(end - start, 0) / duration * 100}%`});
     // One lane per speaker, in the cast's order, under a "Voices" heading; each clip keeps its line's index.
-    const laneHeight = (count) => ({height: `${count * 24 + 6}px`});
+    const laneHeight = (count) => ({"--rows": count});
     const names = [...new Set([...result.speakers.map((speaker) => speaker.name), ...result.lines.map((line) => line.speaker)])]
       .filter((name) => result.lines.some((line) => line.speaker === name));
     const lanes = [];
@@ -1346,7 +1452,8 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         },
       }, level === 1 ? "Fit" : `${level}×`)));
     const fullSyncControls = buildAutoScrollControls("full", () => timelineZoom);
-    const trackToggles = h("div", {class: "seg timeline-track-toggles", role: "group", "aria-label": "Visible timeline track groups"},
+    const isMixScreen = state.screen === "mix";
+    const trackToggles = isMixScreen ? null : h("div", {class: "seg timeline-track-toggles", role: "group", "aria-label": "Visible timeline track groups"},
       [
         shots.length ? ["shots", "Shots"] : null,
         ["voices", "Voices"],
@@ -1354,17 +1461,18 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       ].filter(Boolean).map(([id, label]) => h("button", {
         type: "button",
         "data-group-toggle": id,
-        "aria-pressed": String(trackGroups[id]),
+        "aria-pressed": String(isTrackGroupVisible(id)),
         title: `Show or hide ${label} tracks`,
         onclick: (event) => {
-          trackGroups[id] = !trackGroups[id];
-          event.currentTarget.setAttribute("aria-pressed", String(trackGroups[id]));
+          const next = !isTrackGroupVisible(id);
+          trackGroups[id] = next;
+          event.currentTarget.setAttribute("aria-pressed", String(next));
           applyTrackVisibility();
         },
       }, label)));
     const legend = h("div", {class: "legend", title: "Drag ruler to scrub · double-click any clip or lane header to jump"},
       result.speakers.map((speaker) => h("span", {}, h("i", {style: {background: toneColor(speaker.tone)}}), speaker.name)),
-      result.sounds.length ? [h("span", {}, h("i", {style: {background: "var(--bed-line)"}}), "Looped bed"),
+      !isMixScreen && result.sounds.length ? [h("span", {}, h("i", {style: {background: "var(--bed-line)"}}), "Looped bed"),
                               h("span", {}, h("i", {style: {background: "var(--cue-line)"}}), "One-shot effect")] : null,
       stereoStage,
       h("span", {class: "spacer"}),
@@ -1375,12 +1483,125 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       if (focusTimelineShot) focusTimelineShot(index);
       else focusTimelineClip(`.shot-clip[data-shot="${index}"]`);
     };
-    const compactVisualShots = state.screen === "illustrate"
+    const visualRows = state.screen === "illustrate" ? (state.project.video?.plan?.rows || []) : [];
+    const visualOpen = isVisualTimelineOpen();
+    const compactVisualShots = state.screen === "illustrate" && visualOpen
       ? shotLanes(place, {onDoubleClick: jumpShotToTimeline, doubleClickHint: "open on Timeline"})
       : [];
     let compactScrub;
-    compactIsVisual = Boolean(compactVisualShots.length);
-    if (compactVisualShots.length) {
+    compactIsVisual = state.screen === "illustrate" && (visualRows.length > 0 || compactVisualShots.length > 0);
+    if (state.screen === "illustrate" && !visualOpen && visualRows.length > 0) {
+      const MODE_LABELS = {image: "Image + VFX", motion: "HyperFrame", hybrid: "Hybrid"};
+      const enhancedMap = new Map(
+        (state.project.video?.effect_enhancement?.shots || [])
+          .filter((s) => Array.isArray(s.effects) && s.effects.length > 0)
+          .map((s) => [s.index, s.effects.length]),
+      );
+      const hasImage = visualRows.some((r) => (r.mode || "image") === "image");
+      const hasMotion = visualRows.some((r) => r.mode === "motion");
+      const hasHybrid = visualRows.some((r) => r.mode === "hybrid");
+      const hasVideo = visualRows.some((r) => Boolean(r.video?.enabled));
+      const miniLegend = h("div", {class: "mini-shot-legend", "aria-hidden": "true"},
+        hasImage ? h("span", {class: "mini-legend-item"}, h("i", {class: "mini-dot is-image"}), "Image") : null,
+        hasMotion ? h("span", {class: "mini-legend-item"}, h("i", {class: "mini-dot is-motion"}), "HF") : null,
+        hasHybrid ? h("span", {class: "mini-legend-item"}, h("i", {class: "mini-dot is-hybrid"}), "Hybrid") : null,
+        hasVideo ? h("span", {class: "mini-legend-item"}, h("i", {class: "mini-dot is-video"}), "Video") : null);
+      const miniLane = h("div", {class: "lane mini-shot-lane"}, visualRows.map((row) => {
+        const mode = row.mode || "image";
+        const videoReady = Boolean(row.video?.enabled && row.video?.state === "ready" && row.video_url);
+        const hasVfx = Boolean((row.effects?.length || 0) > 0 || (enhancedMap.get(row.index) || 0) > 0);
+        return h("button", {
+          type: "button",
+          class: `mini-shot-clip shot-${row.status || "drawn"} shot-mode-${mode}${hasVfx ? " has-vfx" : ""}`,
+          "data-shot": row.index,
+          "aria-pressed": String(row.index === state.shotPick),
+          "aria-label": `Shot ${row.index + 1}, ${clock(row.start)}–${clock(row.end)}: ${row.beat || ""}`,
+          title: `Shot ${row.index + 1} · ${MODE_LABELS[mode] || "Image + VFX"} · ${row.beat || ""} · ${clock(row.start)}–${clock(row.end)} · double-click to open on Stage`,
+          style: place(row.start, row.end),
+          onclick: (event) => {
+            event?.stopPropagation?.();
+            (pickShot || openShot)(row.index);
+          },
+          ondblclick: (event) => {
+            event?.stopPropagation?.();
+            event?.preventDefault?.();
+            window.getSelection?.()?.removeAllRanges();
+            jumpShotToTimeline(row.index);
+          },
+        },
+          h("span", {class: "mini-shot-num", "aria-hidden": "true"}, String(row.index + 1)),
+          row.video?.enabled ? h("i", {
+            class: `mini-shot-vdot ${videoReady ? "is-ready" : "is-planned"}`,
+            "aria-hidden": "true",
+          }) : null);
+      }));
+      const compactLanesBox = h("div", {
+        class: "lanes compact-lanes compact-visual-mini-lanes",
+        id: "compact-lanes",
+        title: "Click a shot to inspect, drag to scrub, or double-click to open on Stage",
+        style: compactVisualZoom > 1 ? {minWidth: `${compactVisualZoom * 100}%`} : null,
+      },
+        miniLane,
+        h("span", {class: "compact-playhead", id: "compact-playhead", hidden: true, "aria-hidden": "true"}));
+      let compactDrag = null;
+      compactLanesBox.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0 || event.target.closest(".mini-shot-clip")) return;
+        compactDrag = {x: event.clientX, moved: true, id: event.pointerId};
+        compactLanesBox.setPointerCapture?.(event.pointerId);
+        seekFromEvent(event, compactLanesBox);
+      });
+      compactLanesBox.addEventListener("pointermove", (event) => {
+        if (compactDrag?.moved) seekFromEvent(event, compactLanesBox, {behavior: "auto"});
+      });
+      const endCompactDrag = () => {
+        if (!compactDrag) return;
+        if (compactDrag.moved) compactLanesBox.releasePointerCapture?.(compactDrag.id);
+        compactDrag = null;
+      };
+      compactLanesBox.addEventListener("pointerup", endCompactDrag);
+      compactLanesBox.addEventListener("pointercancel", endCompactDrag);
+      compactLanesBox.addEventListener("click", (event) => {
+        if (event.target.closest(".mini-shot-clip")) return;
+        seekFromEvent(event, compactLanesBox);
+      });
+      const compactScroll = h("div", {class: `compact-visual-scroll${compactVisualZoom > 1 ? " is-zoomed" : ""}`}, compactLanesBox);
+      bindManualScrollGuard(compactScroll);
+      const compactMap = buildMinimap(compactScroll, () => compactVisualZoom);
+      compactScrollEl = compactScroll;
+      compactMinimapEl = compactMap.minimap;
+      compactMinimapThumbEl = compactMap.thumb;
+      compactMinimapHeadEl = compactMap.head;
+      const compactZoomControls = h("div", {class: "seg timeline-zoom", role: "group", "aria-label": "Visuals timeline zoom"},
+        [1, 2, 4].map((level) => h("button", {
+          type: "button", "aria-pressed": String(compactVisualZoom === level),
+          title: level === 1 ? "Fit full shots timeline" : `Zoom shots timeline ${level}×`,
+          onclick: () => {
+            if (compactVisualZoom === level) return;
+            compactVisualZoom = level;
+            if (compactLanesBox.style) compactLanesBox.style.minWidth = level > 1 ? `${level * 100}%` : "";
+            compactScroll.classList?.toggle?.("is-zoomed", level > 1);
+            for (const btn of compactZoomControls.querySelectorAll("button")) {
+              btn.setAttribute("aria-pressed", String(btn.textContent === (level === 1 ? "Fit" : `${level}×`)));
+            }
+            manualScrollUntil = 0;
+            syncTimelineScroll({time: getActiveFocusTime(), force: true, behavior: "auto", reason: "zoom"});
+            sync();
+          },
+        }, level === 1 ? "Fit" : `${level}×`)));
+      const compactSyncControls = buildAutoScrollControls("compact", () => compactVisualZoom);
+      compactScrub = h("div", {class: "compact-scrub-wrap is-visual-compact is-visual-mini"},
+        h("div", {class: "compact-scrub-head"},
+          h("span", {class: "compact-scrub-title"},
+            h("strong", {}, "Shots timeline"),
+            ` · ${visualRows.length} shot${visualRows.length === 1 ? "" : "s"}`),
+          miniLegend,
+          h("span", {class: "spacer"}),
+          compactSyncControls,
+          compactZoomControls,
+          h("span", {class: "num compact-scrub-dur"}, clock(duration))),
+        compactScroll,
+        compactMap.minimap);
+    } else if (compactVisualShots.length) {
       const compactRuler = h("div", {class: "ruler num", "aria-hidden": "true"});
       const renderCompactRuler = () => {
         const ticks = Math.min(24, Math.max(4, Math.floor(duration / 15) * compactVisualZoom));
@@ -1456,13 +1677,13 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       const shotCount = state.project.video?.plan?.rows?.length || 0;
       compactScrub = h("div", {class: "compact-scrub-wrap is-visual-compact"},
         h("div", {class: "compact-scrub-head"},
-          h("span", {},
+          h("span", {class: "compact-scrub-title"},
             h("strong", {}, "Visuals timeline"),
-            ` · ${shotCount} shot${shotCount === 1 ? "" : "s"} · click shot to inspect · double-click to open on Timeline`),
+            ` · ${shotCount} shot${shotCount === 1 ? "" : "s"}`),
           h("span", {class: "spacer"}),
           compactSyncControls,
           compactZoomControls,
-          h("span", {class: "num"}, clock(duration))),
+          h("span", {class: "num compact-scrub-dur"}, clock(duration))),
         compactScroll,
         compactMap.minimap);
     } else {
@@ -1549,14 +1770,14 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       const compactSyncControls = buildAutoScrollControls("compact", () => compactSpeechZoom);
       compactScrub = h("div", {class: "compact-scrub-wrap"},
         h("div", {class: "compact-scrub-head"},
-          h("span", {},
+          h("span", {class: "compact-scrub-title"},
             h("strong", {}, "Exact timeline"),
-            ` · ${result.lines.length} line${result.lines.length === 1 ? "" : "s"} · click or drag to scrub`),
+            ` · ${result.lines.length} line${result.lines.length === 1 ? "" : "s"}`),
           h("span", {class: "spacer"}),
           stereoStage ? stereoStage.cloneNode(true) : null,
           compactSyncControls,
           compactZoomControls,
-          h("span", {class: "num"}, clock(duration))),
+          h("span", {class: "num compact-scrub-dur"}, clock(duration))),
         compactScroll,
         compactMap.minimap);
     }
@@ -1860,13 +2081,16 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       h("div", {class: "inspector-head"},
         h("span", {}, `Line ${state.picked + 1}`), h("span", {"aria-hidden": "true"}, "·"),
         h("strong", {style: {color: toneColor(speakerTone(line.speaker))}}, line.speaker),
+        line.start != null && line.end != null
+          ? h("span", {class: "num muted small"}, `${clock(line.start)}–${clock(line.end)}`)
+          : null,
         h("span", {class: "spacer"}),
         h("button", {type: "button", class: "btn btn-icon", "aria-label": "Previous line", onclick: step(-1),
                      disabled: state.picked === 0}, svg(ICONS.prev)),
         h("button", {type: "button", class: "btn btn-icon", "aria-label": "Next line", onclick: step(1),
                      disabled: state.picked >= result.lines.length - 1}, svg(ICONS.next))),
       audioChain,
-      h("p", {class: "inspector-text"}, line.text),
+      h("p", {class: "inspector-text"}, wordNodes(line, state.picked)),
       take ? h("div", {class: "take"},
         playTake,
         h("div", {class: "take-bar"}, h("span", {id: "take-progress"})),
@@ -2034,5 +2258,5 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
   }
 
   // -- Illustrated video -----------------------------------------------------
-  return {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, resetStageViews, setStageLayout, focusTimelineClip, highlightTimeline, setTimelineSelection, renderTimelineSelectionBar, syncTimelineScroll, setTimelineAutoScroll, getTimelineAutoScroll: () => timelineAutoScroll, getTimelineZoomState: () => ({full: timelineZoom, speech: compactSpeechZoom, visual: compactVisualZoom}), wordNodes, renderFilters, renderLines, renderInspector, renderSettings};
+  return {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, mountStageVideo, renderPlayer, showTimeline, resetStageViews, setStageLayout, focusTimelineClip, highlightTimeline, setTimelineSelection, renderTimelineSelectionBar, syncTimelineScroll, setTimelineAutoScroll, getTimelineAutoScroll: () => timelineAutoScroll, getTimelineZoomState: () => ({full: timelineZoom, speech: compactSpeechZoom, visual: compactVisualZoom}), wordNodes, renderFilters, renderLines, renderInspector, renderSettings};
 }

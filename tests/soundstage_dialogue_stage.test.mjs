@@ -383,3 +383,110 @@ test("all 5 new subtitle styles normalize, respect avatar mode, and render clean
     }
   }
 });
+
+test("small stage avatars preserve offscreen rig aspect ratio uniformly", () => {
+  const prevAvatar = globalThis.H3PodcastAvatar;
+  const prevDocument = globalThis.document;
+  class FakeRig {
+    constructor() { this.seat = -1; this.speechEnergy = 0; this.mirrored = false; }
+    step() {}
+  }
+  class FakeRenderer {
+    constructor(canvas) { this.canvas = canvas; this.puppet = null; this.flipX = false; }
+    setPuppet(puppet, {flipX = false} = {}) { this.puppet = puppet; this.flipX = flipX; }
+    render() {}
+  }
+  globalThis.H3PodcastAvatar = { HostRigState: FakeRig, PuppetCanvasRenderer: FakeRenderer };
+  globalThis.document = {
+    createElement(tag) {
+      assert.equal(tag, "canvas");
+      return { width: 0, height: 0 };
+    },
+  };
+  try {
+    const puppet = { id: "host-rue" };
+    const line = { speaker: "Rue", start: 0, end: 3, text: "I bid my voice." };
+    const activeLines = [{ index: 0, line }];
+    const cast = [{ key: "rue", name: "Rue", avatarId: "host-rue", slot: "left", speaking: true, highlighted: true }];
+    for (const [width, height] of [[460, 259], [981, 552]]) {
+      for (const style of ["caption", "cinema", "vn"]) {
+        const draws = [];
+        const ctx = new Proxy({
+          measureText: (text) => ({ width: text.length * 8 }),
+          drawImage(img, sx, sy, sw, sh) { draws.push({ img, sx, sy, sw, sh }); },
+          createLinearGradient: () => ({ addColorStop() {} }),
+        }, { get: (obj, key) => obj[key] ?? (() => {}) });
+        const draw = createUnifiedSubtitleRenderer({
+          video: { subtitle_style: style, subtitle_size: 100, avatar_size: 50, dialogue_opacity: 30 },
+          getPuppet: () => puppet,
+          width,
+          height,
+        });
+        const ok = draw(ctx, 1.0, { cast, activeLines, primaryLine: activeLines[0], sounds: [] });
+        assert.equal(ok, true, `${style} at ${width}x${height} should render`);
+        assert.ok(draws.length > 0, `${style} at ${width}x${height} should draw avatar rig`);
+        for (const { img, sw, sh } of draws) {
+          assert.ok(Math.min(img.width, img.height) >= 120, `${style} at ${width}x${height} rig should stay >= 120px on shorter side`);
+          const rigAspect = img.width / img.height;
+          const dstAspect = sw / sh;
+          assert.ok(
+            Math.abs(rigAspect - dstAspect) < 0.02,
+            `${style} at ${width}x${height} aspect mismatch: rig=${img.width}x${img.height} (${rigAspect.toFixed(3)}) vs dst=${sw.toFixed(1)}x${sh.toFixed(1)} (${dstAspect.toFixed(3)})`,
+          );
+        }
+      }
+    }
+  } finally {
+    if (prevAvatar === undefined) delete globalThis.H3PodcastAvatar;
+    else globalThis.H3PodcastAvatar = prevAvatar;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+  }
+});
+
+test("dialogue stage syncs canvas buffer immediately from live stage dimensions", () => {
+  const createdCanvas = { width: 0, height: 0, setAttribute() {}, getContext: () => new Proxy({
+    measureText: (text) => ({ width: text.length * 8 }),
+    createLinearGradient: () => ({ addColorStop() {} }),
+  }, { get: (obj, key) => obj[key] ?? (() => {}) }) };
+  const stageEl = {
+    clientWidth: 460,
+    clientHeight: 259,
+    dataset: {},
+    classList: { toggle() {} },
+    querySelectorAll: () => [],
+    append(child) { child.parentElement = this; },
+    replaceChildren() {},
+    remove() {},
+  };
+  const h = () => ({
+    dataset: {},
+    classList: { toggle() {} },
+    querySelectorAll: () => [],
+    append(child) { child.parentElement = this; },
+    replaceChildren() {},
+    remove() {},
+  });
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.window = { devicePixelRatio: 1 };
+  globalThis.document = { createElement: () => createdCanvas };
+  const stage = createDialogueStage({ h, loadHost: async () => ({}) });
+  try {
+    stage.sync({ stageEl, style: "caption", subtitles: true, lines: LINES, speakers: SPEAKERS, time: 1, playing: true });
+    assert.equal(createdCanvas.width, 460);
+    assert.equal(createdCanvas.height, 259);
+    // Simulate reparent/resize before ResizeObserver delivers a callback
+    stageEl.clientWidth = 981;
+    stageEl.clientHeight = 552;
+    stage.sync({ stageEl, style: "caption", subtitles: true, lines: LINES, speakers: SPEAKERS, time: 1, playing: true });
+    assert.equal(createdCanvas.width, 981);
+    assert.equal(createdCanvas.height, 552);
+  } finally {
+    stage.destroy();
+    delete globalThis.requestAnimationFrame;
+    delete globalThis.cancelAnimationFrame;
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});

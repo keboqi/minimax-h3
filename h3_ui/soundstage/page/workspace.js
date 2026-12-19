@@ -669,12 +669,17 @@ export function startWorkspace() {
     const onScript = state.screen === "script";
     const onCast = state.screen === "cast";
     const onTimeline = state.screen === "timeline";
+    const onMixOrIllustrate = state.screen === "mix" || state.screen === "illustrate";
     const onMixOrTimeline = state.screen === "mix" || onTimeline;
     const running = isRunning();
     const savingVideo = Boolean(state.videoRun?.active && state.videoRun.kind === "save");
+    const busyOrError = running || savingVideo || Boolean(state.run?.error) || Boolean(state.videoRun?.active) || Boolean(state.videoRun?.error);
+    const showDockedPlayer = onMixOrIllustrate && Boolean(state.project?.result);
     const showTimelineQuickJumps = onTimeline && Boolean(state.project?.result) && !running && !savingVideo;
     $("estimate").hidden = !onScript;
-    $("action-text").hidden = onScript || showTimelineQuickJumps;
+    const dockedSlot = $("actionbar-player");
+    if (dockedSlot) dockedSlot.hidden = !showDockedPlayer;
+    $("action-text").hidden = onScript || showTimelineQuickJumps || (showDockedPlayer && !busyOrError);
     const actionButtons = $("action-buttons");
     if (actionButtons) actionButtons.hidden = showTimelineQuickJumps;
     const tlBar = $("timeline-selection-bar");
@@ -690,8 +695,8 @@ export function startWorkspace() {
     if (toTimeline) {
       toTimeline.hidden = !state.project?.result || onTimeline || onScript || onCast;
     }
-    if (state.screen === "illustrate") { renderIllustrateActions(NO_GPU); generationCenter.render(); return; }
     $("to-cast").hidden = !onScript;
+    if (state.screen === "illustrate") { renderIllustrateActions(NO_GPU); generationCenter.render(); return; }
     if (onScript) {
       $("to-mix").className = "btn";
       $("to-mix").textContent = "Speech tracks";
@@ -791,10 +796,11 @@ export function startWorkspace() {
     const kbdHints = $("kbd-hints");
     if (kbdHints) kbdHints.hidden = !(PLAYER_SCREENS.includes(state.screen) && state.project?.result);
     // One player for the mix: compact inside the left column on Speech tracks / Visual shots, full-width on Timeline.
+    if (state.screen !== "illustrate") mountStageVideo(null);
     if (PLAYER_SCREENS.includes(state.screen)) {
-      const host = state.screen === "mix" ? ($("mix-left-col") || $("screen-mix"))
-        : state.screen === "illustrate" ? ($("illustrate-left-col") || $("screen-illustrate"))
-        : $("screen-timeline");
+      const host = state.screen === "timeline"
+        ? $("screen-timeline")
+        : ($("actionbar-player") || $("screen-mix"));
       if ($("player").parentElement !== host) host.prepend($("player"));
     }
     renderHeader();
@@ -2027,11 +2033,12 @@ export function startWorkspace() {
     onLayoutChange: (screen, mode) => {
       if (!state.project) return;
       if (screen === "cast" && state.screen === "cast") {
-        renderCast();
         if (mode === "finetune") {
-          const genDetails = document.querySelector(".cast-side details.generator-settings");
-          if (genDetails) genDetails.open = true;
+          layout.setCastView(state.castPick?.kind === "sound" ? "sounds" : "voices");
+        } else {
+          layout.setCastView("split");
         }
+        renderCast();
       } else if (screen === "mix" && state.screen === "mix") {
         renderPlayer();
         renderLines();
@@ -2158,6 +2165,7 @@ export function startWorkspace() {
     clock,
     getCastLayout: () => layout.getScreenLayout("cast"),
     setCastLayout: (mode) => layout.setCastLayout(mode),
+    syncFinetuneSection: (kind) => layout.setCastView(kind === "sound" ? "sounds" : "voices"),
   });
   async function clearHistoryTakes() {
     if (!state.project || isRunning()) return;
@@ -2392,7 +2400,7 @@ export function startWorkspace() {
     }
   }
 
-  const {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, resetStageViews, focusTimelineClip, highlightTimeline, setTimelineSelection, renderTimelineSelectionBar, syncTimelineScroll, getTimelineAutoScroll, wordNodes, renderFilters, renderLines, renderInspector, renderSettings} = createMix({
+  const {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, mountStageVideo, renderPlayer, showTimeline, resetStageViews, focusTimelineClip, highlightTimeline, setTimelineSelection, renderTimelineSelectionBar, syncTimelineScroll, getTimelineAutoScroll, wordNodes, renderFilters, renderLines, renderInspector, renderSettings} = createMix({
     api,
     retryHost: dialogueStage.retry,
     state,
@@ -2423,6 +2431,7 @@ export function startWorkspace() {
     videoFileButton: (...args) => videoFileButton(...args),
     visualSource: (...args) => visualSource(...args),
     shotLanes: (...args) => shotLanes(...args),
+    pickShot: (...args) => pickShot(...args),
     playback,
     getPlayer: () => mix,
     toast,
@@ -2485,6 +2494,7 @@ export function startWorkspace() {
     openCastSpeaker,
     jumpToScript: (kind, index) => jump.jumpToScript(kind, index),
     focusTimelineShot,
+    mountStageVideo: (...args) => mountStageVideo(...args),
     onPickShot: (index) => setTimelineSelection({kind: "shot", index}),
     getIllustrateLayout: () => layout.getScreenLayout("illustrate"),
     setIllustrateLayout: (mode) => layout.setIllustrateLayout(mode),

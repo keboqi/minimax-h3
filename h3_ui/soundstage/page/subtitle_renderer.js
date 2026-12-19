@@ -284,8 +284,12 @@ export function createUnifiedSubtitleRenderer({
     if (!Av?.HostRigState || !Av?.PuppetCanvasRenderer) return null;
     const puppet = resolvePuppet(entry.avatarId);
     if (!puppet) return null;
-    const targetW = Math.max(120, Math.round(sw));
-    const targetH = Math.max(120, Math.round(sh));
+    const safeSw = Math.max(1, Number(sw) || 1);
+    const safeSh = Math.max(1, Number(sh) || 1);
+    const minDim = Math.min(safeSw, safeSh);
+    const upscale = minDim < 120 ? (120 / minDim) : 1;
+    const targetW = Math.max(1, Math.round(safeSw * upscale));
+    const targetH = Math.max(1, Math.round(safeSh * upscale));
     const autoFlip = entry.slot === "right" ? !entry.flipX : Boolean(entry.flipX);
     let rec = rigs.get(entry.key);
     if (!rec) {

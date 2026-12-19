@@ -141,7 +141,10 @@
   const fitFrame = () => {
     const frame = window.frameElement;
     if (!frame) return;
-    const height = Math.max(760, document.body.scrollHeight + 24);
+    const topbar = document.querySelector(".topbar");
+    const shell = document.querySelector(".shell");
+    const measured = (topbar?.offsetHeight || 0) + (shell?.scrollHeight || 0);
+    const height = Math.max(760, (measured || document.body.scrollHeight) + 24);
     if (Math.abs(frame.offsetHeight - height) > 4) frame.style.height = `${height}px`;
   };
   let fitQueued = false;

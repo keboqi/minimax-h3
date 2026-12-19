@@ -23,6 +23,7 @@
 [hidden] { display: none !important; }
 html, body { margin: 0; }
 :root[data-framed] { overflow-y: hidden; }
+:root[data-framed] .app { min-height: 0; }
 body {
   background: var(--bg); color: var(--text);
   font: 13.5px/1.45 "Inter", "Source Sans 3", "Source Sans Pro", system-ui, -apple-system, "Segoe UI", sans-serif;

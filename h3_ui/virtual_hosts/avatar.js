@@ -1758,10 +1758,20 @@ void main() {
         return { w: this.canvas.width, h: this.canvas.height };
       }
       const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-      const cw = this._cssW || this.canvas.clientWidth || 240;
-      const ch = this._cssH || this.canvas.clientHeight || 240;
-      const w = Math.max(120, Math.round(cw * dpr));
-      const h = Math.max(120, Math.round(ch * dpr));
+      const liveW = this.canvas.clientWidth || 0;
+      const liveH = this.canvas.clientHeight || 0;
+      if (liveW > 0 && liveH > 0) {
+        this._cssW = liveW;
+        this._cssH = liveH;
+      }
+      const cw = liveW || this._cssW || 240;
+      const ch = liveH || this._cssH || 240;
+      const rawW = Math.max(1, cw * dpr);
+      const rawH = Math.max(1, ch * dpr);
+      const minDim = Math.min(rawW, rawH);
+      const upscale = minDim < 120 ? (120 / minDim) : 1;
+      const w = Math.max(1, Math.round(rawW * upscale));
+      const h = Math.max(1, Math.round(rawH * upscale));
       if (this.canvas.width !== w || this.canvas.height !== h) {
         this.canvas.width = w;
         this.canvas.height = h;
