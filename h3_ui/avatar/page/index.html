@@ -857,24 +857,16 @@
             <!-- Visual Art Style Cards + Canvas Aspect Selector -->
             <div class="stack" style="gap:8px">
               <div class="row between tight wrap">
-                <span class="track-label">Art Style &amp; Canvas Aspect</span>
-                <div class="seg vh-aspect-seg" role="radiogroup" aria-label="Canvas aspect ratio" id="vh-aspect-seg">
-                  <button type="button" class="seg-btn mono" data-aspect="2:3" role="radio" aria-checked="true">2:3</button>
-                  <button type="button" class="seg-btn mono" data-aspect="9:16" role="radio" aria-checked="false">9:16</button>
-                  <button type="button" class="seg-btn mono" data-aspect="1:1" role="radio" aria-checked="false">1:1</button>
-                </div>
+                <span class="track-label">Art Style</span>
+                <span class="small mono muted">2:3 · 1024×1536</span>
               </div>
               <div class="vh-style-cards" id="vh-style-cards" role="radiogroup" aria-label="Art style"></div>
               <select id="vh-create-style" class="field tight" aria-label="Art style" hidden>
-                <option value="anime">Soft Anime (1024×1536)</option>
-                <option value="chibi">Chibi (1024×1536)</option>
-                <option value="flat">Flat Vector (1024×1024)</option>
-                <option value="custom">Custom Style…</option>
-              </select>
-              <select id="vh-create-custom-aspect" class="field tight" aria-label="Canvas aspect" hidden>
-                <option value="2:3" selected>Portrait 2:3 (1024×1536)</option>
-                <option value="9:16">Vertical 9:16 (896×1600)</option>
-                <option value="1:1">Square 1:1 (1024×1024)</option>
+                <option value="anime">Soft Anime</option>
+                <option value="chibi">Chibi · Q-Version</option>
+                <option value="editorial">Editorial Ink</option>
+                <option value="studio3d">Studio 3D</option>
+                <option value="custom">Custom Style</option>
               </select>
             </div>
 

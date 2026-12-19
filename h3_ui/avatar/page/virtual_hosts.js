@@ -398,33 +398,33 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     const sel = $("vh-create-style");
     if (!wrap || !sel) return;
     const curVal = sel.value || "anime";
-    const opts = Array.from(sel.options).map((o) => {
-      const m = o.textContent.match(/^([^(]+?)(?:\s*\(([^)]+)\))?$/);
-      return {
-        id: o.value,
-        title: (m?.[1] || o.textContent).trim(),
-        spec: (m?.[2] || (o.value === "custom" ? "Custom prompt" : "")).trim(),
-      };
-    });
-    wrap.replaceChildren(...opts.map((opt) => {
-      const isSel = opt.id === curVal;
-      return h("button", {
-        type: "button",
-        class: `vh-choice-card${isSel ? " is-selected" : ""}`,
-        role: "radio",
-        "aria-checked": String(isSel),
-        disabled: Boolean(busy),
-        onClick: () => {
-          if (busy) return;
-          sel.value = opt.id;
-          renderStyleCards();
-          syncCreatorButtons();
-        },
-      }, [
-        h("strong", { text: opt.title }),
-        opt.spec ? h("span", { class: "mono", text: opt.spec }) : null,
-      ]);
-    }));
+    const options = Array.from(sel.options);
+    // Preserve focus and decoded previews when progress or selection changes.
+    if (options.some((o, i) => wrap.children[i]?.dataset.style !== o.value)
+        || wrap.children.length !== options.length) {
+      wrap.replaceChildren(...options.map((option) => {
+        const custom = option.value === "custom";
+        return h("button", {
+          type: "button", role: "radio", "data-style": option.value,
+          class: "vh-choice-card vh-style-card",
+          onClick: () => {
+            if (busy) return;
+            sel.value = option.value;
+            syncCreatorButtons();
+          },
+        }, [
+          custom ? h("span", { "aria-hidden": "true", text: "✎" })
+            : h("img", { src: `./style-${option.value}.webp`, alt: "", width: 160, height: 240 }),
+          h("strong", { text: option.textContent }),
+        ]);
+      }));
+    }
+    for (const card of wrap.children) {
+      const selected = card.dataset.style === curVal;
+      card.classList.toggle("is-selected", selected);
+      card.setAttribute("aria-checked", String(selected));
+      card.disabled = Boolean(busy);
+    }
   };
 
   const PIPELINE_DESC = {
@@ -489,30 +489,6 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       const span = btn.querySelector("span");
       if (span && subLabels[btn.dataset.expr]) span.textContent = subLabels[btn.dataset.expr];
     });
-  };
-
-  const ASPECT_META = {
-    "2:3": { label: "2:3", dims: "1024×1536" },
-    "9:16": { label: "9:16", dims: "896×1600" },
-    "1:1": { label: "1:1", dims: "1024×1024" },
-  };
-
-  const syncAspectUi = () => {
-    const sel = $("vh-create-custom-aspect");
-    const val = sel?.value || "2:3";
-    const meta = ASPECT_META[val] || ASPECT_META["2:3"];
-    $("vh-aspect-seg")?.querySelectorAll("button[data-aspect]").forEach((btn) => {
-      const active = btn.dataset.aspect === val;
-      btn.setAttribute("aria-checked", String(active));
-      btn.setAttribute("aria-pressed", String(active));
-      btn.disabled = Boolean(busy);
-    });
-    if ($("vh-preview-aspect-tag")) {
-      $("vh-preview-aspect-tag").textContent = `BASE PORTRAIT DRAFT · ${meta.label} (${meta.dims})`;
-    }
-    if ($("vh-preview-stage")) {
-      $("vh-preview-stage").dataset.aspect = val;
-    }
   };
 
   const setCreatorStep = (step) => {
@@ -587,7 +563,7 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
         ? "Reuse matching saved layers and regenerate failed or missing ones." : "";
     }
     for (const id of [
-      "vh-create-model", "vh-create-edit-model", "vh-create-pipeline", "vh-create-style", "vh-create-custom-style", "vh-create-custom-aspect",
+      "vh-create-model", "vh-create-edit-model", "vh-create-pipeline", "vh-create-style", "vh-create-custom-style",
       "vh-create-expr", "vh-create-prompt", "vh-create-ref", "vh-create-upload-base", "vh-create-name", "vh-create-auto-regen",
       "btn-vh-copy-prompt", "btn-vh-copy-prompt-import", "btn-vh-create-media-refresh",
     ]) {
@@ -605,7 +581,6 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     if ($("vh-safezone")) $("vh-safezone").hidden = !showSafeGuides;
     if ($("btn-vh-toggle-guides")) $("btn-vh-toggle-guides").setAttribute("aria-pressed", String(showSafeGuides));
     renderStyleCards();
-    syncAspectUi();
     syncPipelineUi();
     syncExprCards();
     if (!isBusy) updateRigPipeline(null);
@@ -652,7 +627,6 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
           const form = new FormData();
           form.append("media_path", item.path);
           form.append("style", $("vh-create-style")?.value || "anime");
-          form.append("custom_aspect", $("vh-create-custom-aspect")?.value || "2:3");
           busy = "import";
           syncCreatorButtons("Loading image from Media…");
           try {
@@ -787,13 +761,11 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
     const prompt = ($("vh-create-prompt")?.value || "").trim();
     const style = $("vh-create-style")?.value || "anime";
     const customStyle = ($("vh-create-custom-style")?.value || "").trim();
-    const customAspect = $("vh-create-custom-aspect")?.value || "2:3";
     const hasRef = forceI2i !== null ? Boolean(forceI2i) : Boolean(activeRefFile());
     const res = await req("POST", "/avatars/create/prompt", {
       prompt,
       style,
       custom_style: customStyle,
-      custom_aspect: customAspect,
       has_reference: hasRef,
     });
     if (!res?.prompt) throw new Error("Could not assemble base portrait prompt.");
@@ -1653,13 +1625,6 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       if ($("vh-safezone")) $("vh-safezone").hidden = !showSafeGuides;
       if ($("btn-vh-toggle-guides")) $("btn-vh-toggle-guides").setAttribute("aria-pressed", String(showSafeGuides));
     });
-    $("vh-aspect-seg")?.addEventListener("click", (e) => {
-      const btn = e.target.closest("button[data-aspect]");
-      if (!btn || busy) return;
-      if ($("vh-create-custom-aspect")) $("vh-create-custom-aspect").value = btn.dataset.aspect;
-      syncAspectUi();
-    });
-
     const openModal = () => {
       creatorStep = 1;
       if ($("vh-creator-modal")) $("vh-creator-modal").hidden = false;
@@ -1715,7 +1680,6 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       const form = new FormData();
       form.append("file", file);
       form.append("style", $("vh-create-style")?.value || "anime");
-      form.append("custom_aspect", $("vh-create-custom-aspect")?.value || "2:3");
       busy = "import";
       syncCreatorButtons("Loading uploaded portrait…");
       try {
@@ -1744,7 +1708,6 @@ export function initVirtualHostsManager({ apiBase = "/avatar/api", toast, isGpu,
       form.append("prompt", prompt);
       form.append("style", $("vh-create-style")?.value || "anime");
       form.append("custom_style", ($("vh-create-custom-style")?.value || "").trim());
-      form.append("custom_aspect", $("vh-create-custom-aspect")?.value || "2:3");
       form.append("base_model", $("vh-create-model")?.value || "gpt_image");
       if (refFile) form.append("reference_image", refFile);
       const started = await req("POST", "/avatars/create/base", form, { form: true });

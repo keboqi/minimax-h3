@@ -110,6 +110,7 @@ from ..page_runs import Runs, guarded
 
 STATIC = Path(__file__).with_name("page")
 STATIC_TYPES = {
+    **{f"style-{key}.webp": "image/webp" for key in ("anime", "chibi", "editorial", "studio3d")},
     "app.js": "application/javascript",
     "virtual_hosts.js": "application/javascript",
     "virtual_hosts_live.js": "application/javascript",

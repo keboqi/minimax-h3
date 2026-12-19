@@ -672,10 +672,9 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     const raw = `${preset || ""} ${styleText || ""}`.toLowerCase();
     if (!raw.trim()) return "";
     if (/chibi|q-?version|nendoroid/.test(raw)) return "chibi";
-    if (/flat|vector|minimal|editorial/.test(raw)) return "flat";
-    if (/3d|figurine|pixar|vinyl|clay/.test(raw)) return "cartoon3d";
-    if (/watercolor|gouache|storybook|painterly|oil|ink wash/.test(raw)) return "painterly";
-    if (/cartoon|comic|cel[- ]?shad|western animation/.test(raw)) return "cartoon";
+    if (/3d|figurine|pixar|vinyl|clay/.test(raw)) return "studio3d";
+    if (/flat|vector|minimal|editorial|cartoon|comic|cel[- ]?shad|western animation/.test(raw)) return "editorial";
+    if (/watercolor|gouache|storybook|painterly|oil|ink wash/.test(raw)) return "editorial";
     if (/anime|manga|ghibli|shinkai|cel/.test(raw)) return "anime";
     return "";
   }

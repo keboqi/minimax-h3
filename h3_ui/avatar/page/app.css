@@ -1069,8 +1069,40 @@ dialog.library {
 .vh-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .vh-style-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
+}
+.vh-style-cards .vh-style-card {
+  padding: 0;
+  overflow: hidden;
+  align-items: center;
+  text-align: center;
+  gap: 0;
+}
+.vh-style-card img {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: linear-gradient(150deg, #f7e6d4, #d2bcaf);
+}
+.vh-style-card[data-style="chibi"] img { background: linear-gradient(150deg, #fae3eb, #debaca); }
+.vh-style-card[data-style="editorial"] img { background: linear-gradient(150deg, #dceeea, #9ec6c5); }
+.vh-style-card[data-style="studio3d"] img { background: linear-gradient(150deg, #e4e6fa, #aab4db); }
+.vh-style-card strong { margin: auto; padding: 8px 3px; }
+.vh-style-cards .vh-style-card[data-style="custom"] {
+  grid-column: 1 / -1;
+  flex-direction: row;
+  justify-content: center;
+  gap: 6px;
+}
+.vh-style-card[data-style="custom"] strong { margin: 0; }
+.vh-style-cards .vh-style-card span { font-size: 17px; color: inherit; }
+.vh-style-cards .vh-style-card.is-selected {
+  border: 1px solid var(--accent);
+  outline: 1px solid var(--accent);
+}
+@media (max-width: 480px) {
+  .vh-style-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 .vh-expr-cards {
   display: grid;

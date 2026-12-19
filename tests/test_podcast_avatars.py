@@ -981,7 +981,7 @@ def test_avatar_creator_copy_prompt_and_import_base_routes(tmp_path: Path, monke
     )
     assert p_custom.status_code == 200
     assert "1990s cel-shaded OVA anime with warm ink" in p_custom.json()["prompt"]
-    assert "Square 1:1" in p_custom.json()["prompt"]
+    assert "Vertical 2:3" in p_custom.json()["prompt"]
 
     # 3. Upload transparent RGBA PNG -> base_preview.png keeps transparency, base.png has #00B140 green
     up = client.post(
@@ -1014,7 +1014,7 @@ def test_avatar_creator_copy_prompt_and_import_base_routes(tmp_path: Path, monke
     assert med.status_code == 200, med.text
     med_data = med.json()
     assert med_data["draft"]["base_model"] == "media"
-    assert med_data["draft"]["width"] == 1024 and med_data["draft"]["height"] == 1024
+    assert med_data["draft"]["width"] == 1024 and med_data["draft"]["height"] == 1536
     assert client.get(med_data["preview_url"]).status_code == 200
 
 
@@ -1085,6 +1085,21 @@ def test_virtual_host_shared_avatar_page_and_workshop_sync(tmp_path: Path, monke
     )
     client = TestClient(app)
     assert client.get("/avatar/puppet.js").status_code == 200
+    from PIL import Image
+
+    config = client.get("/avatar/api/avatars/create/config").json()
+    assert [aspect["id"] for aspect in config["aspects"]] == ["2:3"]
+    assert [style["label"] for style in config["styles"]] == [
+        "Soft Anime", "Chibi · Q-Version", "Editorial Ink", "Studio 3D", "Custom Style",
+    ]
+    for style in config["styles"]:
+        if style["id"] == "custom":
+            continue
+        sample = client.get(f"/avatar/style-{style['id']}.webp")
+        assert sample.headers["content-type"] == "image/webp"
+        with Image.open(io.BytesIO(sample.content)) as preview:
+            assert preview.size == (160, 240)
+            assert preview.mode == "RGBA"
     r_list = client.get("/avatar/api/avatars")
     assert r_list.status_code == 200
     assert any(a["id"] == legacy_entry["id"] for a in r_list.json()["avatars"])
@@ -1809,24 +1824,22 @@ def test_failed_layer_batch_preserves_sources(tmp_path, monkeypatch, failure):
     assert {p.name: p.read_bytes() for p in sources.iterdir()} == original
 
 
-def test_aspect_9_16_and_model_defaults():
+def test_avatar_styles_fixed_portrait_canvas_and_model_defaults():
     from h3_app.virtual_hosts import creator
 
     assert creator.DEFAULT_BASE_IMAGE_MODEL == "gpt_image"
     assert creator.DEFAULT_EDIT_IMAGE_MODEL == "gpt_image"
     assert creator.DEFAULT_PARTMAP_MODEL == "nano_banana"
-    assert "9:16" in creator.AVATAR_ASPECTS
-
-    _, anime_916 = creator.resolve_avatar_style("anime", custom_aspect="9:16")
-    assert (anime_916["width"], anime_916["height"]) == (896, 1600)
-    assert "9:16" in anime_916["framing_prompt"]
-
-    _, custom_916 = creator.resolve_avatar_style("custom", custom_style="cel anime", custom_aspect="9:16")
-    assert (custom_916["width"], custom_916["height"]) == (896, 1600)
-
-    # Native style aspect is preserved when custom_aspect is omitted
-    _, flat_native = creator.resolve_avatar_style("flat")
-    assert (flat_native["width"], flat_native["height"]) == (1024, 1024)
+    assert list(creator.AVATAR_ASPECTS) == ["2:3"]
+    assert list(creator.AVATAR_STYLES) == ["anime", "chibi", "editorial", "studio3d", "custom"]
+    for style in creator.AVATAR_STYLES:
+        for aspect in ("", "2:3", "9:16", "1:1"):
+            key, spec = creator.resolve_avatar_style(style, custom_aspect=aspect)
+            assert key == style
+            assert (spec["width"], spec["height"]) == (1024, 1536)
+            assert "2:3" in spec["framing_prompt"]
+    assert creator.resolve_avatar_style("flat")[0] == "editorial"
+    assert creator.resolve_avatar_style("cartoon3d")[0] == "studio3d"
 
 
 def test_slicer_ignores_black_coat_outlines_in_partmap(tmp_path: Path):
