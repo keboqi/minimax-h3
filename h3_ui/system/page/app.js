@@ -1244,7 +1244,7 @@
                 meta ? h("span", {class: "small muted", text: meta}) : null),
               h("span", {class: `${badgeClass} status-badge`}, h("span", {class: "dot", "aria-hidden": "true"}), badgeText));
           });
-        })())));
+        })()));
     }));
 
     const picked = list.filter((p) => selected.has(projectKey(p)));
