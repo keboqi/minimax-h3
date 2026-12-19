@@ -12,7 +12,7 @@ masks) with zero neural downloads and zero GPU requirement:
 - Computes tight ink-preserving RGB-guided sub-pixel alpha (``band_radius=1``)
   and fills narrow 36px disocclusion rims via Navier-Stokes inpainting (with
   pure-SciPy distance-fill fallback when ``cv2`` is unavailable).
-- Packs smooth, cliff-free per-layer depth maps into one ``<=960px`` RGB8 PNG
+- Packs smooth, cliff-free per-layer depth maps into one ``<=960px`` lossless RGB8 WebP
   (``R=L0, G=L1, B=L2``) with per-layer ``[d_min, d_max]`` bounds in JSON.
 
 This module intentionally avoids importing numpy, scipy, or cv2 at module import
@@ -39,6 +39,7 @@ from h3_app.jobs import check_cancelled
 from h3_app.soundstage.effect_enhancement import revision
 from h3_app.soundstage.effect_regions import MASK_FOLDER, classify_region_role
 from .depth import DEPTH_FOLDER
+from . import mask_ops
 
 _LOG = logging.getLogger(__name__)
 
@@ -61,7 +62,7 @@ _FILE_HASH_CACHE_LIMIT = 4096
 
 
 def is_valid_layer_file(image: str, filename: str) -> bool:
-    """Validate that ``filename`` is a canonical layer PNG for ``image``."""
+    """Validate that ``filename`` is a canonical layer WebP/PNG for ``image``."""
     match = _LAYER_RE.fullmatch(str(filename or ""))
     return bool(match and match[1] == image)
 
@@ -331,21 +332,9 @@ def _inpaint_narrow_rim(canvas_rgb, hole_bool, rim_px: int = _RIM_PX, bleed_px: 
     rim_mask = hole_full & (dist_in <= rim_px)
     if not rim_mask.any():
         return canvas_rgb.copy(), rim_mask
-
-    if cv2 is not None:
-        rgb_u8 = np.clip(np.round(canvas_rgb * 255.0), 0, 255).astype(np.uint8)
-        rim_u8 = rim_mask.astype(np.uint8) * 255
-        filled = cv2.inpaint(rgb_u8, rim_u8, inpaintRadius=9, flags=cv2.INPAINT_NS)
-        out = canvas_rgb.copy()
-        out[rim_mask] = filled[rim_mask].astype(np.float32) / 255.0
-        return out, rim_mask
-
-    # Pure-SciPy fallback if OpenCV is unavailable
-    valid = ~hole_full
-    filled = _nearest_value_fill(canvas_rgb, valid)
-    soft = np.stack([ndimage.gaussian_filter(filled[..., c], sigma=2.5, mode="reflect") for c in range(3)], axis=2)
-    out = canvas_rgb.copy()
-    out[rim_mask] = soft[rim_mask]
+    out = _matte.inpaint_narrow_band(
+        canvas_rgb, rim_mask, valid_seed_mask=~hole_full, inpaint_radius=9, cv2=cv2
+    )
     return out, rim_mask
 
 
@@ -477,39 +466,22 @@ def split_layers_auto(d_rep, regions: Sequence[dict], hero_inv_d: float, *, cv2=
                 l2_mask |= isl
                 l2_reasons.append(f"sam:{r.get('label', '')}({r['d50']:.2f})")
 
-    ledge_thresh = max(l1_ref_d + 0.20, 0.56)
-    ultra_near = (d_rep > ledge_thresh) & (~l2_mask)
-    if ultra_near.sum() >= total_px * 0.015:
-        lbl_u, nu = ndimage.label(ultra_near)
-        for idx in range(1, nu + 1):
-            comp = lbl_u == idx
-            if comp.sum() < total_px * 0.015:
-                continue
-            ys, _ = np.where(comp)
-            if ys.mean() >= H * 0.68:
-                l2_mask |= comp
-                l2_reasons.append(f"ledge(>{ledge_thresh:.2f},cov={comp.mean():.3f})")
+    ledges, ledge_reasons = mask_ops.find_bottom_ledges(d_rep, l1_ref_d, total_px, H, exclude_mask=l2_mask)
+    if ledges.any():
+        l2_mask |= ledges
+        l2_reasons.extend(ledge_reasons)
 
     # Extract connected Depth Pro 2 foreground silhouette overlapping hero_anchor (excluding L2 ledges)
     # without the old 24px clip so truncated SAM character masks (e.g. missing face/eye/hair) are rescued.
-    def _connected_fg(thresh: float, cap_mask=None):
-        cand = ((d_rep > thresh) & (~l2_mask))
-        if cap_mask is not None:
-            cand &= cap_mask
-        cand |= (hero_anchor & (~l2_mask))
-        lbl_fg, _ = ndimage.label(cand)
-        keep_fg = set(np.unique(lbl_fg[hero_anchor & cand])) - {0}
-        return np.isin(lbl_fg, list(keep_fg)) | hero_anchor
-
-    max_fg_px = max(hero_anchor.sum() * 2.5, hero_anchor.sum() + total_px * 0.16)
-    fg_connected = _connected_fg(t_bg_hero)
-    if fg_connected.mean() > 0.85 or fg_connected.sum() > max_fg_px:
-        t_tight = max(t_bg_hero, ring_bg_d + 0.50 * hero_gap)
-        fg_connected = _connected_fg(t_tight)
-        if fg_connected.mean() > 0.85 or fg_connected.sum() > max_fg_px:
-            wide_halo = _dilate_ellipse(hero_anchor, 96, cv2)
-            fg_connected = _connected_fg(t_tight, cap_mask=wide_halo)
-    fg_all = fg_connected
+    fg_all = mask_ops.expand_connected_foreground(
+        d_rep,
+        hero_anchor,
+        exclude_mask=l2_mask,
+        thresh=t_bg_hero,
+        tight_thresh=ring_bg_d + 0.50 * hero_gap,
+        total_px=total_px,
+        cv2=cv2,
+    )
 
     if l2_mask.any() and (fg_all & (~l2_mask)).sum() < total_px * 0.01:
         l2_mask[:] = False
@@ -566,17 +538,7 @@ def _atomic_save_webp(
         raise
 
 
-def _atomic_write_json(target: Path, payload: dict) -> None:
-    tmp = target.with_name(f".{target.name}.{uuid4().hex[:8]}.tmp")
-    try:
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.replace(tmp, target)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+_atomic_write_json = mask_ops.atomic_write_json
 
 
 def _prune_old_files(depth_dir: Path, image: str, keep_names: set[str]) -> None:
@@ -622,16 +584,9 @@ def generate_still_layers(
     cv2 = _load_cv2()
     rgb = np.array(Image.open(still_path).convert("RGB"), dtype=np.float32) / 255.0
     H, W = rgb.shape[:2]
-    da = np.array(Image.open(depth_png_path))
-    if da.ndim == 3 and da.shape[2] >= 2:
-        d_norm = (da[..., 0].astype(np.float32) * 256.0 + da[..., 1].astype(np.float32)) / 65535.0
-    else:
-        d_norm = da.astype(np.float32) / 255.0
-    if d_norm.shape != (H, W):
-        d_norm = np.array(
-            Image.fromarray((np.clip(d_norm, 0.0, 1.0) * 65535.0).astype(np.uint16)).resize((W, H), Image.BILINEAR),
-            dtype=np.float32,
-        ) / 65535.0
+    d_norm = mask_ops.load_depth_norm(root, depth_file, (W, H))
+    if d_norm is None:
+        raise H3Error(f"Missing still or depth file for {image}.")
 
     dj = {}
     try:
@@ -653,11 +608,7 @@ def generate_still_layers(
         mp = mask_dir / mask_name
         if not mask_name or not mp.is_file():
             continue
-        arr = np.array(Image.open(mp))
-        a = arr[..., 3] if (arr.ndim == 3 and arr.shape[2] == 4) else (arr if arr.ndim == 2 else arr[..., 0])
-        if a.shape != (H, W):
-            a = np.array(Image.fromarray(a).resize((W, H), Image.BILINEAR))
-        ma = a > 127
+        ma = mask_ops.load_mask_bool(mp, (W, H), threshold=128)
         if ma.sum() < 50:
             continue
         loaded_regions.append({**r, "role": role, "mask": ma, "d50": float(np.median(d_norm[ma]))})
@@ -725,15 +676,15 @@ def generate_still_layers(
             l1_filled, _ = _inpaint_narrow_rim(l1_seeded, l1_behind, rim_px=int(_VORONOI_MAX_PX), bleed_px=0, cv2=cv2)
             l1["rgb"] = np.where(l1_behind[..., None], l1_filled, l1["rgb"])
             l1["alpha"] = np.where(l1_behind, 1.0, l1["alpha"])
-        l1["rgb_bleed"] = _nearest_value_fill(l1["rgb"], l1["alpha"] > 0.05)
+        l1["rgb_bleed"] = _matte.bleed_transparent_rgb(l1["rgb"], l1["alpha"], alpha_thresh=0.05)
         l1["depth"] = _smooth_layer_depth(d_rep, l1_vis, cv2=cv2)
-        l2["rgb_bleed"] = _nearest_value_fill(l2["rgb"], l2["alpha"] > 0.05)
+        l2["rgb_bleed"] = _matte.bleed_transparent_rgb(l2["rgb"], l2["alpha"], alpha_thresh=0.05)
         l2["depth"] = _smooth_layer_depth(d_rep, l2["mask"], cv2=cv2)
         peel_for_l0 = l1_vis | l2["mask"]
         l0_valid = ~peel_for_l0
     else:
         l1 = fg_layers[0]
-        l1["rgb_bleed"] = _nearest_value_fill(l1["rgb"], l1["alpha"] > 0.05)
+        l1["rgb_bleed"] = _matte.bleed_transparent_rgb(l1["rgb"], l1["alpha"], alpha_thresh=0.05)
         l1["depth"] = _smooth_layer_depth(d_rep, l1["mask"], cv2=cv2)
         peel_for_l0 = l1["mask"]
         l0_valid = ~peel_for_l0

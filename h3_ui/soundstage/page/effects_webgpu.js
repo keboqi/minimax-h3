@@ -2209,7 +2209,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       });
     }
 
-    if (diagnostic) scene.onLayerDiagnostic?.(finalBack.count, false);
+    if (diagnostic) scene.onLayerDiagnostic?.(finalBack.count);
     temporalHistory = nextHistory;
     // Commit only after submission. A shot may abort while resolving its
     // other layers or the second side of a dissolve.

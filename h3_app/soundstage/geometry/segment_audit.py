@@ -23,9 +23,10 @@ from uuid import uuid4
 
 from PIL import Image, ImageDraw
 
+from h3_app.imaging import edge_matte as _matte
 from h3_app.llm import decisions
 from h3_app.soundstage.effect_regions import MASK_FOLDER, classify_region_role
-from .depth import DEPTH_FOLDER
+from . import mask_ops
 
 _LOG = logging.getLogger(__name__)
 
@@ -73,89 +74,19 @@ def read_audit_report(folder: Path | str, image: str, *, dir_names=None) -> dict
 
 
 def write_audit_report(folder: Path | str, image: str, payload: dict) -> Path:
-    target = audit_report_path(folder, image)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.{uuid4().hex[:8]}.tmp")
-    try:
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, target)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return target
+    return mask_ops.atomic_write_json(audit_report_path(folder, image), payload, indent=2, ensure_ascii=False)
 
 
-def _load_depth_norm(folder: Path, depth_file: str | None, size_wh: tuple[int, int]):
-    import numpy as np
-
-    if not depth_file:
-        return None
-    dpath = folder / DEPTH_FOLDER / str(depth_file)
-    if not dpath.is_file():
-        return None
-    W, H = size_wh
-    with Image.open(dpath) as im:
-        da = np.array(im)
-    if da.ndim == 3 and da.shape[2] >= 2:
-        d_norm = (da[..., 0].astype(np.float32) * 256.0 + da[..., 1].astype(np.float32)) / 65535.0
-    else:
-        d_norm = da.astype(np.float32) / 255.0
-    if d_norm.shape != (H, W):
-        d_norm = np.array(
-            Image.fromarray((np.clip(d_norm, 0.0, 1.0) * 65535.0).astype(np.uint16)).resize((W, H), Image.BILINEAR),
-            dtype=np.float32,
-        ) / 65535.0
-    return np.clip(d_norm, 0.0, 1.0).astype(np.float32)
-
-
-def _load_mask_bool(mask_path: Path, size_wh: tuple[int, int]):
-    import numpy as np
-
-    W, H = size_wh
-    with Image.open(mask_path) as im:
-        arr = np.array(im)
-    a = arr[..., 3] if (arr.ndim == 3 and arr.shape[2] == 4) else (arr if arr.ndim == 2 else arr[..., 0])
-    if a.shape != (H, W):
-        a = np.array(Image.fromarray(a).resize((W, H), Image.BILINEAR))
-    return a >= 128
+_load_depth_norm = mask_ops.load_depth_norm
+_load_mask_bool = mask_ops.load_mask_bool
 
 
 def _dilate_px(mask_bool, radius: int):
-    import numpy as np
-    from scipy import ndimage
-
-    if radius <= 0 or not mask_bool.any():
-        return mask_bool.copy()
-    try:
-        import cv2
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
-        return cv2.dilate(mask_bool.astype(np.uint8), k) > 0
-    except Exception:
-        y, x = np.ogrid[-radius : radius + 1, -radius : radius + 1]
-        return ndimage.binary_dilation(mask_bool, structure=(x * x + y * y) <= radius * radius)
+    return _matte.dilate_ellipse(mask_bool, radius, cv2=_matte.load_cv2())
 
 
 def _find_bottom_ledges(d_norm, hero_ref_d: float, total_px: float, H: int):
-    import numpy as np
-    from scipy import ndimage
-
-    ledge_thresh = max(hero_ref_d + 0.20, 0.56)
-    ultra_near = d_norm > ledge_thresh
-    ledges = np.zeros(d_norm.shape, dtype=bool)
-    if ultra_near.sum() < total_px * 0.015:
-        return ledges
-    lbl, n = ndimage.label(ultra_near)
-    for idx in range(1, n + 1):
-        comp = lbl == idx
-        if comp.sum() < total_px * 0.015:
-            continue
-        ys, _ = np.where(comp)
-        if ys.mean() >= H * 0.68:
-            ledges |= comp
-    return ledges
+    return mask_ops.find_bottom_ledges(d_norm, hero_ref_d, total_px, H)[0]
 
 
 def audit_shot_geometry(
@@ -780,20 +711,15 @@ def refine_region_mask_from_depth(
     refined = cur_mask.copy()
     if mode == "complete" and gap >= 0.05:
         ledges = _find_bottom_ledges(d_norm, d50, total_px, H)
-        t_fg = ring_bg_d + 0.36 * gap
-        cand = ((d_norm > t_fg) & (~other_fg) & (~ledges)) | cur_mask
-        lbl, _ = ndimage.label(cand)
-        keep = set(np.unique(lbl[cur_mask])) - {0}
-        grown = np.isin(lbl, list(keep)) | cur_mask
-        max_px = max(orig_px * 2.5, orig_px + total_px * 0.16)
-        if grown.mean() > 0.85 or grown.sum() > max_px:
-            t_tight = ring_bg_d + 0.50 * gap
-            cand2 = ((d_norm > t_tight) & (~other_fg) & (~ledges)) | cur_mask
-            lbl2, _ = ndimage.label(cand2)
-            keep2 = set(np.unique(lbl2[cur_mask])) - {0}
-            grown = np.isin(lbl2, list(keep2)) | cur_mask
-            if grown.mean() > 0.85 or grown.sum() > max_px:
-                grown = (grown & _dilate_px(cur_mask, 96)) | cur_mask
+        grown = mask_ops.expand_connected_foreground(
+            d_norm,
+            cur_mask,
+            exclude_mask=other_fg | ledges,
+            thresh=ring_bg_d + 0.36 * gap,
+            tight_thresh=ring_bg_d + 0.50 * gap,
+            total_px=total_px,
+            cv2=_matte.load_cv2(),
+        )
         refined = ndimage.binary_fill_holes(grown & (~other_fg)) | cur_mask
     elif mode == "trim_spill" and gap >= 0.06:
         t_keep = ring_bg_d + 0.30 * gap

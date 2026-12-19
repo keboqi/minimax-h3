@@ -83,7 +83,7 @@ fn fsBase(in: VSOut) -> BaseOut {
   let diagMode = i32(u.airControl.y);
   if (lens) { dp.focusZ = 0.0; }
   var baseRes = sampleScene(
-    backTex, backDepthTex, backBgTex, backNormalAoTex, frontTex, u.texSizes.xy, in.uv, res, u.cam, u.camExtra.x,
+    backTex, backDepthTex, backBgTex, backNormalAoTex, u.texSizes.xy, in.uv, res, u.cam, u.camExtra.x,
     select(u.camExtra.y, 0.0, lens), select(u.cueParams.z, 0.0, lens),
     t, max(0.0, u.cueParams.x), u.lightningParams.x, 0u, 0u, u.mixParams.y, dp, false, false, u.camera3dParams.xy, true
   );

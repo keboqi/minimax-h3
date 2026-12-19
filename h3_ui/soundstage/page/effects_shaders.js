@@ -157,7 +157,6 @@ struct ParallaxSample {
 struct ParallaxHit {
   tuv: vec2f,
   bgUv: vec2f,
-  bgPlateUv: vec2f,
   inside: f32,
   disocc: f32,
   dBg: f32,
@@ -2970,7 +2969,7 @@ fn fsMain(in: VSOut) -> vec4f {
   var frontOut: vec4f;
   if (isDissolveTex) {
     let frontRes = sampleScene(
-      frontTex, frontDepthTex, frontBgTex, frontNormalAoTex, frontTex, frontTexSize, uv, res, u.cam, camAngle, camBlur, rackActive,
+      frontTex, frontDepthTex, frontBgTex, frontNormalAoTex, frontTexSize, uv, res, u.cam, camAngle, camBlur, rackActive,
       t, cueT, lightCueT, atmo, light, shotSeed, frontDp, true, frontHasSceneSeg, frontOrbit, true
     );
     frontLayer = renderLayer(
@@ -2988,7 +2987,7 @@ fn fsMain(in: VSOut) -> vec4f {
     var basePx = emptyParallax(frontDp);
     if (hasBaseTex) {
       let baseRes = sampleScene(
-        backTex, backDepthTex, backBgTex, backNormalAoTex, backTex, frontTexSize, uv, res, u.cam, camAngle, camBlur, rackActive,
+        backTex, backDepthTex, backBgTex, backNormalAoTex, frontTexSize, uv, res, u.cam, camAngle, camBlur, rackActive,
         t, cueT, lightCueT, atmo, light, shotSeed, frontDp, true, frontHasSceneSeg, frontOrbit, true
       );
       baseColor = baseRes.color;
@@ -3016,7 +3015,7 @@ fn fsMain(in: VSOut) -> vec4f {
     var backPx = emptyParallax(backDp);
     if (isDissolveTex) {
       let backRes = sampleScene(
-        backTex, backDepthTex, backBgTex, backNormalAoTex, backTex, u.texSizes.xy, uv, res, u.backCam, backCamAngle, backCamBlur, backRackActive,
+        backTex, backDepthTex, backBgTex, backNormalAoTex, u.texSizes.xy, uv, res, u.backCam, backCamAngle, backCamBlur, backRackActive,
         backT, backCueT, backLightCueT, backAtmo, backLight, backShotSeed, backDp, true, false, backOrbit, true
       );
       backColor = backRes.color;

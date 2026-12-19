@@ -530,58 +530,104 @@ def cmd_push(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_inspect(args: argparse.Namespace) -> int:
-    from PIL import Image, ImageDraw
+def _load_project_inventory(workspace: Path, project: str, *, require_spoken_for_items: bool = False) -> dict[str, Any]:
     from h3_app.soundstage import visuals
+    from h3_app.soundstage.geometry import depth as effect_depth, inventory as effects_pass, normal as effect_normal
     from h3_app.soundstage.results import planning_audio, result_settings
     from h3_app.soundstage.visual_plan import compile_plan, subjects as plan_subjects
-    from h3_app.soundstage.visual_timing import preview_settings
-    from h3_app.soundstage.geometry import depth as effect_depth, inventory as effects_pass, normal as effect_normal
     from h3_app.soundstage.visual_production import project_cues
+    from h3_app.soundstage.visual_timing import preview_settings
 
-    store, runtime = _make_runtime(Path(args.workspace))
-    data, result_path_str = store.soundstage_project(args.project)
+    store, runtime = _make_runtime(workspace)
+    data, result_path_str = store.soundstage_project(project)
     spoken_audio = Path(result_path_str) if result_path_str else None
-    audio = spoken_audio if spoken_audio is not None else planning_audio(args.project, runtime.output_dir)
+    audio = spoken_audio if spoken_audio is not None else planning_audio(project, runtime.output_dir)
     stills_folder = visuals.stills_dir(audio, runtime.output_dir)
     saved = visuals.read_plan(audio) or (data.get("visual_plan") if isinstance(data.get("visual_plan"), dict) else None)
     if not saved or not isinstance(saved.get("plan"), dict):
-        print(f"Project '{args.project}' has no visual plan yet (spoken={bool(spoken_audio)}).")
-        return 0
+        return {
+            "store": store,
+            "runtime": runtime,
+            "data": data,
+            "spoken_audio": spoken_audio,
+            "stills_folder": stills_folder,
+            "saved": saved,
+            "plan": None,
+            "rows": [],
+            "duration": 0.0,
+            "compiled": [],
+            "items": [],
+        }
     plan = saved["plan"]
     rows = plan.get("shots") or []
     if spoken_audio is not None:
         duration = float(result_settings(spoken_audio).get("duration") or 0.0)
     else:
-        prev = preview_settings(str(data.get("text") or ""), cues=plan.get("script_cues") or project_cues(data, lambda: runtime))
+        prev = preview_settings(
+            str(data.get("text") or ""),
+            cues=plan.get("script_cues") or project_cues(data, lambda: runtime),
+        )
         duration = float(prev.get("duration") or max(10.0, len(rows) * 6.0))
     stills_rec = visuals.read_stills(audio, runtime.output_dir) or {}
-    compiled = compile_plan(plan, duration, saved["style"], saved["limit"], orientation=data.get("video_orientation") or "landscape")
+    compiled = compile_plan(
+        plan, duration, saved["style"], saved["limit"], orientation=data.get("video_orientation") or "landscape"
+    )
     stills_by_id = {s["shot_id"]: s for s in (stills_rec.get("shots") or []) if s.get("shot_id")}
-    depth_model = effect_depth.normalize_depth_model(data.get("video_depth_model"))
-    normal_model = effect_normal.normalize_normal_model(data.get("video_normal_model"))
     subj_list = [{"key": k, "kind": kind, "anchor": anchor} for k, (kind, anchor) in plan_subjects(plan).items()]
-
-    inv_rows = []
-    for i, row in enumerate(rows):
-        sid = row.get("id") or f"shot_{i + 1}"
-        st = stills_by_id.get(sid) or {}
-        inv_rows.append({
+    inv_rows = [
+        {
             **row,
             "index": i,
-            "shot_id": sid,
-            "image_file": st.get("image") or "",
+            "shot_id": row.get("id") or f"shot_{i + 1}",
+            "image_file": (stills_by_id.get(row.get("id") or f"shot_{i + 1}") or {}).get("image") or "",
             "start": round(compiled[i].first / visuals.FPS, 2),
             "end": round((compiled[i].first + compiled[i].frames) / visuals.FPS, 2),
-        })
+        }
+        for i, row in enumerate(rows)
+    ]
     items = (
         effects_pass.inventory(
-            audio, runtime.output_dir, inv_rows, subj_list, data,
-            depth_model=depth_model, normal_model=normal_model,
+            audio,
+            runtime.output_dir,
+            inv_rows,
+            subj_list,
+            data,
+            depth_model=effect_depth.normalize_depth_model(data.get("video_depth_model")),
+            normal_model=effect_normal.normalize_normal_model(data.get("video_normal_model")),
         )
-        if spoken_audio is not None
+        if (spoken_audio is not None or not require_spoken_for_items)
         else []
     )
+    return {
+        "store": store,
+        "runtime": runtime,
+        "data": data,
+        "spoken_audio": spoken_audio,
+        "stills_folder": stills_folder,
+        "saved": saved,
+        "plan": plan,
+        "rows": rows,
+        "duration": duration,
+        "compiled": compiled,
+        "items": items,
+    }
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    from PIL import Image, ImageDraw
+    from h3_app.soundstage import visuals
+
+    ctx = _load_project_inventory(Path(args.workspace), args.project, require_spoken_for_items=True)
+    data = ctx["data"]
+    spoken_audio = ctx["spoken_audio"]
+    stills_folder = ctx["stills_folder"]
+    if ctx["plan"] is None:
+        print(f"Project '{args.project}' has no visual plan yet (spoken={bool(spoken_audio)}).")
+        return 0
+    rows = ctx["rows"]
+    duration = ctx["duration"]
+    compiled = ctx["compiled"]
+    items = ctx["items"]
     inv_by_id = {it["shot_id"]: it for it in items}
 
     modes = {"image": 0, "motion": 0, "hybrid": 0}
@@ -660,60 +706,20 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 def cmd_audit_segments(args: argparse.Namespace) -> int:
     from h3_app.gpt_image import read_dotenv
-    from h3_app.soundstage import visuals
     from h3_app.soundstage.effect_regions import MASK_FOLDER
-    from h3_app.soundstage.geometry import (
-        depth as effect_depth,
-        inventory as effects_pass,
-        normal as effect_normal,
-        segment_audit,
-    )
-    from h3_app.soundstage.results import planning_audio, result_settings
-    from h3_app.soundstage.visual_plan import compile_plan, subjects as plan_subjects
-    from h3_app.soundstage.visual_timing import preview_settings
-    from h3_app.soundstage.visual_production import project_cues
+    from h3_app.soundstage.geometry import segment_audit
 
     if args.decision:
         for k, v in read_dotenv().items():
             if v and k not in os.environ:
                 os.environ[k] = v
 
-    store, runtime = _make_runtime(Path(args.workspace))
-    data, result_path_str = store.soundstage_project(args.project)
-    spoken_audio = Path(result_path_str) if result_path_str else None
-    audio = spoken_audio if spoken_audio is not None else planning_audio(args.project, runtime.output_dir)
-    stills_folder = visuals.stills_dir(audio, runtime.output_dir)
-    saved = visuals.read_plan(audio) or (data.get("visual_plan") if isinstance(data.get("visual_plan"), dict) else None)
-    if not saved or not isinstance(saved.get("plan"), dict):
+    ctx = _load_project_inventory(Path(args.workspace), args.project)
+    stills_folder = ctx["stills_folder"]
+    if ctx["plan"] is None:
         print(f"Project '{args.project}' has no visual plan yet.")
         return 0
-    plan = saved["plan"]
-    rows = plan.get("shots") or []
-    duration = (
-        float(result_settings(spoken_audio).get("duration") or 0.0)
-        if spoken_audio is not None
-        else float(preview_settings(str(data.get("text") or ""), cues=plan.get("script_cues") or project_cues(data, lambda: runtime)).get("duration") or max(10.0, len(rows) * 6.0))
-    )
-    stills_rec = visuals.read_stills(audio, runtime.output_dir) or {}
-    compiled = compile_plan(plan, duration, saved["style"], saved["limit"], orientation=data.get("video_orientation") or "landscape")
-    stills_by_id = {s["shot_id"]: s for s in (stills_rec.get("shots") or []) if s.get("shot_id")}
-    subj_list = [{"key": k, "kind": kind, "anchor": anchor} for k, (kind, anchor) in plan_subjects(plan).items()]
-    inv_rows = [
-        {
-            **row,
-            "index": i,
-            "shot_id": row.get("id") or f"shot_{i + 1}",
-            "image_file": (stills_by_id.get(row.get("id") or f"shot_{i + 1}") or {}).get("image") or "",
-            "start": round(compiled[i].first / visuals.FPS, 2),
-            "end": round((compiled[i].first + compiled[i].frames) / visuals.FPS, 2),
-        }
-        for i, row in enumerate(rows)
-    ]
-    items = effects_pass.inventory(
-        audio, runtime.output_dir, inv_rows, subj_list, data,
-        depth_model=effect_depth.normalize_depth_model(data.get("video_depth_model")),
-        normal_model=effect_normal.normalize_normal_model(data.get("video_normal_model")),
-    )
+    items = ctx["items"]
     only_shots = {s.strip() for s in str(args.shots or "").split(",") if s.strip()}
     role_filter = {r.strip().lower() for r in str(args.roles or "").split(",") if r.strip()}
 
