@@ -149,13 +149,25 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     return true;
   }
 
+  function shotSeekTime(row) {
+    if (!row) return 0;
+    const stills = state.project?.video?.stills?.shots;
+    if (stills?.length) {
+      const match = stills.find((item) =>
+        (row.shot_id && item.shot_id === row.shot_id) || item.index === row.index
+      );
+      if (match && Number.isFinite(match.start)) return match.start;
+    }
+    return row.start;
+  }
+
   /** Pick a shot: it opens in the panel, and the player & zoomed timeline jump to it. */
   function pickShot(index, {jump = true, scroll = true, syncTimeline = true} = {}) {
     const row = rowsOf()[index];
     if (!row) return;
     if (singleShotPlayback && singleShotPlayback.index !== index) singleShotPlayback = null;
     state.shotPick = index;
-    if (jump && state.project.result) seek(row.start);
+    if (jump && state.project.result) seek(shotSeekTime(row));
     if (state.screen === "illustrate") {
       const list = $("shot-list");
       if (list && state.illustrateView === "shots") {
@@ -482,7 +494,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     const enabled = effectsEnabled(video, reducedMotion?.matches);
     const engine = $("effects-engine");
     const layers = {back, front, overlay, hyperframe, videoWrap};
-    const frame = stageFrame(shots, time);
+    const frame = stageFrame(shots, time, {playing: Boolean(isPlaying || playback?.requested?.())});
     showStageStills(layers, frame);
     currentFrame = frame;
     const stillsEl = back.parentElement;
@@ -1290,8 +1302,9 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
                 return;
               }
               const cur = Number(p?.currentTime) || 0;
-              const startAt = (cur > row.start + 0.05 && cur < row.end - 0.15) ? cur : row.start;
-              singleShotPlayback = {index: row.index, start: row.start, end: row.end};
+              const start = shotSeekTime(row);
+              const startAt = (cur > start + 0.05 && cur < row.end - 0.15) ? cur : start;
+              singleShotPlayback = {index: row.index, start, end: row.end};
               seek(startAt, true);
               updateStudioPlayButton();
             },

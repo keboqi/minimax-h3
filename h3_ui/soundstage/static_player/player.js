@@ -1129,7 +1129,7 @@ async function start() {
     timelines.updateProgress(now);
 
     const enabled = isFxEnabled();
-    const frame = stageFrame(shots, now);
+    const frame = stageFrame(shots, now, {playing: !audio.paused});
     currentFrame = frame;
     showStageStills(layers, frame);
 

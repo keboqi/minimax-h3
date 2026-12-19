@@ -11,6 +11,7 @@ import {createHyperframeLayers, syncStageHyperframe} from "./hyperframe_host.js"
 import {parseStillTransform} from "./export_gpu.js";
 
 const EMPTY = Object.freeze([]);
+const SHOT_BOUNDARY_EPS = 0.005;
 const startOf = (shot) => shot.start;
 
 export function stageLayers(onload) {
@@ -64,14 +65,16 @@ function showStill(image, url) {
   return true;
 }
 
-export function stageFrame(shots, time) {
-  const index = Math.max(0, lastAtOrBefore(shots, time, startOf));
+export function stageFrame(shots, time, {playing = true} = {}) {
+  const index = Math.max(0, lastAtOrBefore(shots, time + SHOT_BOUNDARY_EPS, startOf));
   const shot = shots[index];
+  const frameTime = (time < shot.start && time >= shot.start - SHOT_BOUNDARY_EPS) ? shot.start : time;
   const prev = index > 0 ? shots[index - 1] : null;
   const canFade = Boolean(prev && shot.mode !== "motion" && prev.mode !== "motion" && shot.url && prev.url);
-  const fading = canFade && shot.fade > 0 && time < shot.start + shot.fade;
+  const atShotStart = !playing && frameTime <= shot.start + SHOT_BOUNDARY_EPS;
+  const fading = canFade && !atShotStart && shot.fade > 0 && frameTime < shot.start + shot.fade;
   const background = fading ? prev : shot;
-  return {index, shot, background, fading, time};
+  return {index, shot, background, fading, time: frameTime};
 }
 
 export function showStageStills({back, front}, {shot, background, fading}) {

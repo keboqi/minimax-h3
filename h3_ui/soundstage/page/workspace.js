@@ -925,7 +925,9 @@ export function startWorkspace() {
     const result = state.project?.result;
     syncMiniPlayer();
     if (!result) return;
-    const time = mix.currentTime || 0;
+    const time = (seekTime != null && mix.readyState === 0)
+      ? Math.min(seekTime, result.duration || seekTime)
+      : (mix.currentTime || 0);
     const stageEl = PLAYER_SCREENS.includes(state.screen) ? $("video-stage") : null;
     const videoCfg = state.project.video || {};
     const dialogueActive = dialogueStage.sync({
@@ -2348,7 +2350,13 @@ export function startWorkspace() {
     }
     const row = state.project?.video?.plan?.rows?.[index];
     show("timeline");
-    if (row) seek(row.start);
+    if (row) {
+      const stills = state.project?.video?.stills?.shots;
+      const still = stills?.length
+        ? stills.find((item) => (row.shot_id && item.shot_id === row.shot_id) || item.index === row.index)
+        : null;
+      seek(Number.isFinite(still?.start) ? still.start : row.start);
+    }
     setTimelineSelection({kind: "shot", index});
     focusTimelineClip(`.shot-clip[data-shot="${index}"]`);
   }
