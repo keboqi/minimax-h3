@@ -867,6 +867,10 @@ export function startWorkspace() {
     } else if (scroll && scrollLineIntoView(index)) {
       lastScrolledActive = index;
     }
+    const pickedLine = result.lines[index];
+    if (pickedLine && pickedLine.start != null && pickedLine.end != null) {
+      syncTimelineScroll({time: (pickedLine.start + pickedLine.end) / 2, reason: "pick"});
+    }
   }
 
   function takeUrl(take) {
@@ -1016,6 +1020,13 @@ export function startWorkspace() {
     }
     lastLit = lit;
     lastActive = state.screen === "mix" ? active : -1;
+    if (duration > 0) {
+      syncTimelineScroll({
+        time: seekTime != null ? seekTime : time,
+        behavior: scrollBehavior,
+        reason: scrollToLine ? "seek" : (!mix.paused ? "play" : "sync"),
+      });
+    }
     paintStills(time);
     const caption = $("video-caption");
     if (caption) {
@@ -1082,14 +1093,18 @@ export function startWorkspace() {
     }
   }
   $("follow")?.addEventListener("change", () => {
-    if (!$("follow").checked || state.screen !== "mix") return;
-    lastScrolledActive = -1;
-    const result = state.project?.result;
-    if (!result) return;
-    const {active} = activeSpeech(result.lines, mix.currentTime || 0);
-    if (active >= 0 && scrollLineIntoView(active, {behavior: "smooth"})) {
-      lastScrolledActive = active;
+    if (!$("follow").checked) return;
+    if (state.screen === "mix") {
+      lastScrolledActive = -1;
+      const result = state.project?.result;
+      if (result) {
+        const {active} = activeSpeech(result.lines, mix.currentTime || 0);
+        if (active >= 0 && scrollLineIntoView(active, {behavior: "smooth"})) {
+          lastScrolledActive = active;
+        }
+      }
     }
+    syncTimelineScroll({time: mix.currentTime || 0, force: true, reason: "center"});
   });
 
   // -- Projects and runs -----------------------------------------------------
@@ -1946,6 +1961,12 @@ export function startWorkspace() {
       }
       if (event.target.closest("button") && !event.target.closest(".line, .clip, .shot-row, .shot-clip")) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (["cast", "mix", "illustrate"].includes(state.screen) && (event.key === "1" || event.key === "2" || event.key === "3")) {
+        event.preventDefault();
+        const preset = event.key === "1" ? "overview" : event.key === "2" ? "split" : "finetune";
+        layout.setScreenLayout(state.screen, preset);
+        return;
+      }
       if ((event.key === "c" || event.key === "C") && visualSource() && state.project.video) {
         setSubtitles(!state.project.video.subtitles);
       } else if (event.key === "ArrowLeft") {
@@ -1959,6 +1980,12 @@ export function startWorkspace() {
         if (total) pick(Math.min(total - 1, state.picked + 1), {seek: true});
       } else if (state.screen === "mix" && (event.key === "k" || event.key === "K")) {
         if (state.project.result.lines.length) pick(Math.max(0, state.picked - 1), {seek: true});
+      } else if (state.screen === "illustrate" && (event.key === "j" || event.key === "J")) {
+        const total = state.project.video?.plan?.rows?.length || 0;
+        if (total) pickShot(Math.min(total - 1, (state.shotPick || 0) + 1));
+      } else if (state.screen === "illustrate" && (event.key === "k" || event.key === "K")) {
+        const total = state.project.video?.plan?.rows?.length || 0;
+        if (total) pickShot(Math.max(0, (state.shotPick || 0) - 1));
       }
     });
     try {
@@ -1994,7 +2021,29 @@ export function startWorkspace() {
   }
 
 
-  const layout = createLayout({$: (...args) => $(...args), clock});
+  const layout = createLayout({
+    $: (...args) => $(...args),
+    clock,
+    onLayoutChange: (screen, mode) => {
+      if (!state.project) return;
+      if (screen === "cast" && state.screen === "cast") {
+        renderCast();
+        if (mode === "finetune") {
+          const genDetails = document.querySelector(".cast-side details.generator-settings");
+          if (genDetails) genDetails.open = true;
+        }
+      } else if (screen === "mix" && state.screen === "mix") {
+        renderPlayer();
+        renderLines();
+        renderInspector();
+        sync();
+      } else if (screen === "illustrate" && state.screen === "illustrate") {
+        renderIllustrate();
+        renderPlayer();
+        sync();
+      }
+    },
+  });
   const {scriptSpeakers, highlight, paintEditor, insertSyntax, renderWriter, renderWriterResult, renderScript, NAME, TOKEN} = createScript({
     state,
     $: (...args) => $(...args),
@@ -2107,6 +2156,8 @@ export function startWorkspace() {
     focusTimelineSound: (name, startTime) => focusTimelineSound(name, startTime),
     lineTakes,
     clock,
+    getCastLayout: () => layout.getScreenLayout("cast"),
+    setCastLayout: (mode) => layout.setCastLayout(mode),
   });
   async function clearHistoryTakes() {
     if (!state.project || isRunning()) return;
@@ -2136,6 +2187,7 @@ export function startWorkspace() {
     const found = speakers.find((s) =>
       [s.name, s.save_name, s.saved_name].some((cand) => String(cand || "").trim().toLowerCase() === key));
     show("cast");
+    if (layout.getScreenLayout("cast") === "overview") layout.setCastLayout("split");
     layout.ensureCastSection("voice");
     if (!found) {
       toast(`"${name}" isn't in Cast & sounds yet.`);
@@ -2152,6 +2204,7 @@ export function startWorkspace() {
     const found = sounds.find((s) =>
       [s.name, s.save_name, s.preset].some((cand) => String(cand || "").trim().toLowerCase() === key));
     show("cast");
+    if (layout.getScreenLayout("cast") === "overview") layout.setCastLayout("split");
     layout.ensureCastSection("sound");
     if (!found) {
       toast(`Sound "${name}" isn't in Cast & sounds yet.`);
@@ -2176,6 +2229,7 @@ export function startWorkspace() {
 
   function openCastMusic() {
     show("cast");
+    if (layout.getScreenLayout("cast") === "overview") layout.setCastLayout("split");
     layout.ensureCastSection("sound");
     const card = $("cast-music-card");
     pulseElement(card);
@@ -2195,6 +2249,7 @@ export function startWorkspace() {
 
   function openCastGeneratorSettings(which = null) {
     show("cast");
+    if (layout.getScreenLayout("cast") === "overview") layout.setCastLayout("split");
     const details = document.querySelector(".cast-side details.generator-settings");
     if (details) {
       details.open = true;
@@ -2294,6 +2349,7 @@ export function startWorkspace() {
     const result = state.project?.result;
     if (!result || !result.lines[index]) return;
     if (state.screen !== "mix") show("mix");
+    if (layout.getScreenLayout("mix") === "overview") layout.setMixLayout("split");
     if (state.filter !== "all") {
       const take = lineTakes(result)[index];
       if (take?.status !== state.filter) {
@@ -2321,6 +2377,7 @@ export function startWorkspace() {
     const planRows = state.project?.video?.plan?.rows || [];
     if (!planRows[index]) return;
     if (state.screen !== "illustrate") show("illustrate");
+    if (layout.getScreenLayout("illustrate") === "overview") layout.setIllustrateLayout("split");
     state.illustrateView = "shots";
     if (state.shotFilter === "needs" && planRows[index].status === "drawn") {
       state.shotFilter = "all";
@@ -2335,7 +2392,7 @@ export function startWorkspace() {
     }
   }
 
-  const {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, resetStageViews, focusTimelineClip, highlightTimeline, setTimelineSelection, renderTimelineSelectionBar, wordNodes, renderFilters, renderLines, renderInspector, renderSettings} = createMix({
+  const {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, renderPlayer, showTimeline, resetStageViews, focusTimelineClip, highlightTimeline, setTimelineSelection, renderTimelineSelectionBar, syncTimelineScroll, getTimelineAutoScroll, wordNodes, renderFilters, renderLines, renderInspector, renderSettings} = createMix({
     api,
     retryHost: dialogueStage.retry,
     state,
@@ -2383,6 +2440,8 @@ export function startWorkspace() {
     findScriptLine: (kind, index) => jump.findScriptLine(kind, index),
     selectMixTab: (tabId) => layout.selectMixTab(tabId),
     stageInteraction: () => stageInteraction,
+    getMixLayout: () => layout.getScreenLayout("mix"),
+    setMixLayout: (mode) => layout.setMixLayout(mode),
   });
   const {videoRunning, visualSource, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,
          renderIllustrateActions, illustrateSummary, shotLanes, pickShot, stageInteraction,
@@ -2427,6 +2486,10 @@ export function startWorkspace() {
     jumpToScript: (kind, index) => jump.jumpToScript(kind, index),
     focusTimelineShot,
     onPickShot: (index) => setTimelineSelection({kind: "shot", index}),
+    getIllustrateLayout: () => layout.getScreenLayout("illustrate"),
+    setIllustrateLayout: (mode) => layout.setIllustrateLayout(mode),
+    syncTimelineScroll,
+    getTimelineAutoScroll,
   });
   const jump = createJump({
     state, $: (...args) => $(...args), show, pick, seek, toast, showTimeline, visualSource, scriptView,

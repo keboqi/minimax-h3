@@ -915,3 +915,160 @@ test("Stage layout toggle defaults to split, switches to stack/theater, persists
     else delete globalThis.localStorage;
   }
 });
+
+test("zoomed timeline auto-scrolls horizontally on pick, seek, zoom, and playback when not in Fit mode, resets on Fit, and respects Auto-scroll toggle", () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const hadStorage = Object.prototype.hasOwnProperty.call(globalThis, "localStorage");
+  const prevStorage = globalThis.localStorage;
+  const store = new Map();
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem: (key) => (store.has(key) ? store.get(key) : null),
+      setItem: (key, value) => store.set(key, String(value)),
+    },
+  });
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      add(c) { set.add(c); },
+      remove(c) { set.delete(c); },
+      toggle(c, force) { if (force === undefined) set.has(c) ? set.delete(c) : set.add(c); else if (force) set.add(c); else set.delete(c); },
+      has(c) { return set.has(c); },
+    };
+  };
+  const walk = (node) => (node && typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : []);
+  const h = (tag, attrs = {}, ...children) => {
+    const dataset = {};
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        dataset[camel] = String(v);
+      }
+    }
+    const style = (attrs && attrs.style && typeof attrs.style === "object") ? {...attrs.style} : {};
+    const node = {
+      tag, ...attrs, dataset, style,
+      classList: makeClassList(),
+      children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false),
+      clientWidth: 400,
+      scrollWidth: 400,
+      scrollLeft: 0,
+      scrollCalls: [],
+      scrollTo(opts) {
+        this.scrollCalls.push(opts);
+        if (typeof opts?.left === "number") this.scrollLeft = opts.left;
+      },
+      addEventListener() {},
+      setAttribute(k, v) { this[k] = String(v); },
+      querySelectorAll(sel) {
+        const all = walk(this);
+        if (sel === "button") return all.filter((n) => n.tag === "button");
+        if (sel === "button[data-timeline-autoscroll]") return all.filter((n) => n.tag === "button" && n.dataset?.timelineAutoscroll);
+        if (sel === "button[data-timeline-center]") return all.filter((n) => n.tag === "button" && n.dataset?.timelineCenter);
+        return [];
+      },
+      querySelector() { return null; },
+      replaceChildren(...nodes) { this.children = nodes; },
+      cloneNode() { return {tag, ...attrs, dataset, style: {}, children: []}; },
+    };
+    return node;
+  };
+  const box = {
+    children: [],
+    dataset: {},
+    parentElement: {hidden: false},
+    classList: makeClassList(),
+    addEventListener() {},
+    querySelectorAll(sel) {
+      const all = walk(this);
+      if (sel === "button[data-timeline-autoscroll]") return all.filter((n) => n.tag === "button" && n.dataset?.timelineAutoscroll);
+      if (sel === "button[data-timeline-center]") return all.filter((n) => n.tag === "button" && n.dataset?.timelineCenter);
+      return [];
+    },
+    querySelector() { return null; },
+    replaceChildren(...nodes) { this.children = nodes; },
+  };
+  globalThis.document = {fullscreenEnabled: false, fullscreenElement: null, body: {append() {}}, querySelectorAll: () => []};
+  globalThis.window = {matchMedia: () => ({matches: false})};
+  try {
+    const $ = (id) => (id === "player" ? box : walk(box).find((n) => n.id === id) || null);
+    let currentTime = 7;
+    const state = {
+      screen: "mix",
+      picked: 0,
+      filter: "all",
+      boot: {gpu: true, video: {subtitle_sizes: [60, 160, 10]}},
+      project: {
+        name: "zoom_sync_demo",
+        title: "Zoom Sync Demo",
+        video: {subtitles: false, subtitle_size: 100, orientation: "landscape"},
+        result: {
+          version: "v1", duration: 10, file: "mix.wav",
+          speakers: [{name: "Elena", tone: "0"}],
+          lines: [
+            {speaker: "Elena", text: "Early", start: 0, end: 2, take: 0},
+            {speaker: "Elena", text: "Late", start: 6, end: 8, take: 1},
+          ],
+          takes: [], sounds: [],
+        },
+      },
+    };
+    const mix = createMix({
+      state, $, h, API: "/soundstage/api", STATUS_LABELS: {}, FILTERS: [], ICONS: {play: ""},
+      mixVideo: {hidden: false}, clock: (s) => `0:0${Math.floor(s)}`, isRunning: () => false, lineTakes,
+      named: (p) => p, pick: () => {}, rows: (items) => ({placed: items.map(() => 0), count: 1}),
+      seek: () => {}, speakerTone: () => "0", svg: () => null, sync: () => {},
+      toneColor: () => "#4ecdc4", videoFileButton: () => h("button", {}, "Save"),
+      visualSource: () => null, shotLanes: () => [], getPlayer: () => ({paused: true, currentTime, duration: 10}), toast: () => {},
+    });
+    mix.renderPlayer();
+    const compactScroll = walk(box).find((n) => String(n.class || "").includes("compact-speech-scroll"));
+    assert.ok(compactScroll);
+    const zoomGroup = walk(box).find((n) => n["aria-label"] === "Speech timeline zoom");
+    const fitBtn = zoomGroup.children.find((b) => b.children.join("") === "Fit");
+    const x2Btn = zoomGroup.children.find((b) => b.children.join("") === "2×");
+    const x4Btn = zoomGroup.children.find((b) => b.children.join("") === "4×");
+    assert.ok(fitBtn && x2Btn && x4Btn);
+
+    // Fit mode (1×) keeps scrollLeft at 0.
+    mix.syncTimelineScroll({time: 7, reason: "pick"});
+    assert.equal(compactScroll.scrollLeft, 0);
+
+    // Zoom to 4× → scrollWidth becomes 1600 for 400px viewport, centers t = 7s (1120 - 200 = 920).
+    compactScroll.scrollWidth = 1600;
+    x4Btn.onclick();
+    assert.equal(compactScroll.scrollLeft, 920);
+    assert.deepEqual(mix.getTimelineZoomState(), {full: 1, speech: 4, visual: 1});
+
+    // Picking t = 8s advances scrollLeft to center 8s (1280 - 200 = 1080).
+    mix.syncTimelineScroll({time: 8, reason: "pick"});
+    assert.equal(compactScroll.scrollLeft, 1080);
+
+    // Toggling Auto-scroll OFF suppresses playback auto-scroll, while Center forces it.
+    const autoBtn = walk(box).find((n) => n.dataset?.timelineAutoscroll && String(n.dataset?.zoomScope || "") === "");
+    const compactWrap = walk(box).find((n) => n.class === "compact-scrub-wrap");
+    const compactAutoBtn = walk(compactWrap).find((n) => n.dataset?.timelineAutoscroll);
+    const compactCenterBtn = walk(compactWrap).find((n) => n.dataset?.timelineCenter);
+    assert.ok(autoBtn && compactAutoBtn && compactCenterBtn);
+    compactAutoBtn.onclick();
+    assert.equal(mix.getTimelineAutoScroll(), false);
+    mix.syncTimelineScroll({time: 2, reason: "play"});
+    assert.equal(compactScroll.scrollLeft, 1080);
+    currentTime = 2;
+    compactCenterBtn.onclick();
+    assert.equal(compactScroll.scrollLeft, 120);
+
+    // Returning to Fit resets scrollLeft to 0.
+    compactScroll.scrollWidth = 400;
+    fitBtn.onclick();
+    assert.equal(compactScroll.scrollLeft, 0);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    if (hadStorage) Object.defineProperty(globalThis, "localStorage", {value: prevStorage, configurable: true, writable: true});
+    else delete globalThis.localStorage;
+  }
+});

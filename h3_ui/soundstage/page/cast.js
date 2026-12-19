@@ -1,6 +1,7 @@
 // Cast view and local controls for Soundstage.
-export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAvatarCreator = null, avatarMeta = null, avatarThumb = null, openLine = () => {}, jumpToScriptLine = () => {}, focusTimelineSpeaker = () => {}, focusTimelineSound = () => {}, lineTakes = () => [], clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`}) {
+export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAvatarCreator = null, avatarMeta = null, avatarThumb = null, openLine = () => {}, jumpToScriptLine = () => {}, focusTimelineSpeaker = () => {}, focusTimelineSound = () => {}, lineTakes = () => [], clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`, getCastLayout = () => "split", setCastLayout = () => {}}) {
   let playingUrl = null;
+  let slotTab = "source";
   function toggleInlinePreview(event, url) {
     event.stopPropagation();
     if (!previewAudio || !url) return;
@@ -107,6 +108,13 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     state.castPick = {kind, slot};
     renderCastLists();
     renderSlotEditor(true);
+    if (getCastLayout() === "finetune") {
+      const reduced = Boolean(globalThis.window?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+      const target = kind === "voice"
+        ? $("cast-grid")?.querySelector?.(`.cast-card[data-speaker-slot="${slot}"]`)
+        : $("sound-table")?.querySelector?.(`tr[data-sound-slot="${slot}"]`);
+      target?.scrollIntoView?.({block: "nearest", behavior: reduced ? "auto" : "smooth"});
+    }
   }
 
   function ensurePick() {
@@ -190,7 +198,17 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         h("span", {class: statusClass}, statusText),
         mixStats?.flagged ? h("span", {class: "cast-mix-badge is-flagged"}, `${mixStats.flagged} flagged`)
           : mixStats?.matches.length ? h("span", {class: "cast-mix-badge"}, `${mixStats.matches.length} in mix`) : null),
-      h("span", {class: "note"}, working ? (slotNote("voice", speaker.slot) || "Waiting for the GPU…") : source));
+      h("span", {class: "note"}, working ? (slotNote("voice", speaker.slot) || "Waiting for the GPU…") : source),
+      h("button", {
+        type: "button",
+        class: "btn btn-small cast-overview-quick-btn",
+        title: `Finetune ${speaker.name}'s voice`,
+        onclick: (ev) => {
+          ev.stopPropagation();
+          pickSlot("voice", speaker.slot);
+          setCastLayout("finetune");
+        },
+      }, "Finetune →"));
     });
     const canAdd = project.speakers.length < state.boot.slots.voices;
     $("cast-grid").replaceChildren(...cards, canAdd ? h("button", {type: "button", class: "cast-add", onclick: () => resizeSlots("voice", true)},
@@ -222,7 +240,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         h("button", {type: "button", class: "btn btn-small", onclick: () => { state.castSoundFilter = "all"; renderCastLists(); }}, "Show all")))));
     } else {
       table.replaceChildren(
-        h("thead", {}, h("tr", {}, ["Sound", "Kind", "Length", "Clip"].map((label) => h("th", {scope: "col"}, label)))),
+        h("thead", {}, h("tr", {}, ["Sound", "Kind", "Length", "Clip", ""].map((label) => h("th", {scope: "col"}, label)))),
         h("tbody", {}, filteredSounds.map((sound) => {
           const selected = pick?.kind === "sound" && pick.slot === sound.slot;
           const working = slotWorking("sound", sound.slot);
@@ -259,7 +277,17 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
             cell(h("span", {class: `kind ${kind[0]}`}, kind[1])),
             cell(h("span", {class: "num muted"}, `${sound.duration} s`)),
             cell(h("span", {class: working ? "" : sound.ready ? "state-ready" : "state-missing"},
-              working ? "Working…" : sound.ready ? (sound.source === "saved" ? "Saved sound" : "Ready") : "Missing")));
+              working ? "Working…" : sound.ready ? (sound.source === "saved" ? "Saved sound" : "Ready") : "Missing")),
+            h("td", {class: "sound-action-cell"}, h("button", {
+              type: "button",
+              class: "btn btn-small cast-overview-quick-btn",
+              title: `Finetune ${sound.name || `Sound ${sound.slot + 1}`}`,
+              onclick: (ev) => {
+                ev.stopPropagation();
+                pickSlot("sound", sound.slot);
+                setCastLayout("finetune");
+              },
+            }, "Finetune →")));
         })));
     }
     $("add-sound").disabled = state.boot.slots.sounds != null && sounds.length >= state.boot.slots.sounds;
@@ -280,9 +308,41 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       box.replaceChildren(h("h2", {}, "Pick a speaker or sound"), h("p", {class: "muted small"}, "Its voice or clip is made and checked here."));
       return;
     }
-    box.replaceChildren(...(pick.kind === "voice" ? voiceEditor(pick.slot) : soundEditor(pick.slot)).filter(Boolean));
+    const isFinetune = getCastLayout() === "finetune";
+    const built = pick.kind === "voice" ? voiceEditor(pick.slot) : soundEditor(pick.slot);
+    if (!built || (!built.primary && !built.secondary)) {
+      box.replaceChildren();
+      return;
+    }
     const slot = (pick.kind === "voice" ? state.project.speakers : state.project.sounds).find((item) => item.slot === pick.slot);
-    if (slot?.proposal) box.append(h("button", {type: "button", class: "btn", onclick: () => reviewSlotProposal(pick.kind, pick.slot)}, "Review saved result"));
+    const proposalBtn = slot?.proposal
+      ? h("button", {type: "button", class: "btn", onclick: () => reviewSlotProposal(pick.kind, pick.slot)}, "Review saved result")
+      : null;
+    const primaryPane = h("div", {
+      class: "slot-workbench-primary",
+      hidden: !isFinetune && slotTab !== "source",
+    }, ...built.primary.filter(Boolean), proposalBtn);
+    const secondaryPane = h("div", {
+      class: "slot-workbench-secondary",
+      hidden: !isFinetune && slotTab !== "context",
+    }, ...built.secondary.filter(Boolean));
+    const tabsBar = !isFinetune ? h("div", {class: "tabs slot-editor-tabs", role: "tablist", "aria-label": "Slot inspector sections"},
+      [["source", "Source & Clip"], ["context", pick.kind === "voice" ? "Avatar & Script" : "Script cues"]].map(([id, label]) => h("button", {
+        type: "button",
+        role: "tab",
+        "aria-selected": String(slotTab === id),
+        tabindex: slotTab === id ? 0 : -1,
+        onclick: () => {
+          if (slotTab === id) return;
+          slotTab = id;
+          renderSlotEditor(true);
+        },
+      }, label))) : null;
+    if (tabsBar) {
+      box.replaceChildren(tabsBar, primaryPane, secondaryPane);
+    } else {
+      box.replaceChildren(primaryPane, secondaryPane);
+    }
   }
 
   function noteBox(kind, slot) {
@@ -301,7 +361,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
 
   function voiceEditor(slot) {
     const speaker = state.project.speakers.find((item) => item.slot === slot);
-    if (!speaker) return [];
+    if (!speaker) return {primary: [], secondary: []};
     const {tones, lines} = speakerLines();
     const key = speaker.name.toLowerCase();
     const tone = tones.get(key) ?? String(slot % 8);
@@ -311,7 +371,41 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     const qwen = state.project.cast_settings.voice_engine === state.boot.qwen_engine;
     const save = (body) => saveSlot("voice", slot, body);
     const renameSync = h("input", {type: "checkbox", checked: true});
-    const parts = [
+    const avatarBox = openAvatarPicker ? (() => {
+      const av = speaker.avatar || {avatar_id: "", enabled: true, flip_x: false};
+      const meta = av.avatar_id && avatarMeta ? avatarMeta(av.avatar_id) : null;
+      const label = meta ? `${meta.name}${meta.zh ? ` · ${meta.zh}` : ""}` : (av.avatar_id || "No avatar assigned");
+      const sub = meta?.look || (av.avatar_id ? "Virtual host avatar" : "Optional — assign an avatar for game-style dialogue subtitles");
+      return h("div", {class: "slot-avatar-box"},
+        h("div", {class: "slot-avatar-head"},
+          h("span", {class: "label"}, "Virtual Host Avatar"),
+          av.avatar_id ? h("div", {class: "slot-avatar-toggles"},
+            h("label", {class: "check small"},
+              h("input", {type: "checkbox", checked: av.enabled !== false,
+                onchange: (event) => saveSlot("voice", slot, {avatar_enabled: event.target.checked}, {now: true})}),
+              "Show"),
+            h("label", {class: "check small"},
+              h("input", {type: "checkbox", checked: Boolean(av.flip_x),
+                onchange: (event) => saveSlot("voice", slot, {avatar_flip: event.target.checked}, {now: true})}),
+              "Flip"),
+          ) : null,
+        ),
+        h("div", {class: "h3-av-summary"},
+          av.avatar_id
+            ? h("img", {class: "h3-av-summary-thumb", src: avatarThumb?.(av.avatar_id), alt: label})
+            : h("div", {class: "h3-av-summary-thumb"}, "Off"),
+          h("div", {class: "h3-av-summary-body"},
+            h("span", {class: "h3-av-summary-name"}, label),
+            h("span", {class: "h3-av-summary-sub"}, sub),
+          ),
+          h("div", {class: "h3-av-summary-actions"},
+            h("button", {type: "button", class: "btn btn-small", onclick: () => openAvatarPicker(speaker)}, "Choose Avatar…"),
+            openAvatarCreator ? h("button", {type: "button", class: "btn btn-small btn-primary", title: "Create in Avatar Studio (opens in a new tab)", onclick: openAvatarCreator}, "✨ Create") : null,
+          ),
+        ),
+      );
+    })() : null;
+    const primary = [
       h("div", {class: "slot-head"},
         h("i", {style: {background: toneColor(tone)}}),
         h("input", {value: speaker.save_name || speaker.saved_name || "", placeholder: `Speaker ${slot}`, "aria-label": "Speaker name",
@@ -322,50 +416,16 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       speaker.source !== "saved" && (lines.get(key)?.length ?? 0) > 0
         ? h("label", {class: "check small muted"}, renameSync, "Keep script speaker names in sync when renaming") : null,
       speaker.clip ? h("audio", {controls: true, preload: "metadata", src: speaker.clip}) : null,
-      openAvatarPicker ? (() => {
-        const av = speaker.avatar || {avatar_id: "", enabled: true, flip_x: false};
-        const meta = av.avatar_id && avatarMeta ? avatarMeta(av.avatar_id) : null;
-        const label = meta ? `${meta.name}${meta.zh ? ` · ${meta.zh}` : ""}` : (av.avatar_id || "No avatar assigned");
-        const sub = meta?.look || (av.avatar_id ? "Virtual host avatar" : "Optional — assign an avatar for game-style dialogue subtitles");
-        return h("div", {class: "slot-avatar-box"},
-          h("div", {class: "slot-avatar-head"},
-            h("span", {class: "label"}, "Virtual Host Avatar"),
-            av.avatar_id ? h("div", {class: "slot-avatar-toggles"},
-              h("label", {class: "check small"},
-                h("input", {type: "checkbox", checked: av.enabled !== false,
-                  onchange: (event) => saveSlot("voice", slot, {avatar_enabled: event.target.checked}, {now: true})}),
-                "Show"),
-              h("label", {class: "check small"},
-                h("input", {type: "checkbox", checked: Boolean(av.flip_x),
-                  onchange: (event) => saveSlot("voice", slot, {avatar_flip: event.target.checked}, {now: true})}),
-                "Flip"),
-            ) : null,
-          ),
-          h("div", {class: "h3-av-summary"},
-            av.avatar_id
-              ? h("img", {class: "h3-av-summary-thumb", src: avatarThumb?.(av.avatar_id), alt: label})
-              : h("div", {class: "h3-av-summary-thumb"}, "Off"),
-            h("div", {class: "h3-av-summary-body"},
-              h("span", {class: "h3-av-summary-name"}, label),
-              h("span", {class: "h3-av-summary-sub"}, sub),
-            ),
-            h("div", {class: "h3-av-summary-actions"},
-              h("button", {type: "button", class: "btn btn-small", onclick: () => openAvatarPicker(speaker)}, "Choose Avatar…"),
-              openAvatarCreator ? h("button", {type: "button", class: "btn btn-small btn-primary", title: "Create in Avatar Studio (opens in a new tab)", onclick: openAvatarCreator}, "✨ Create") : null,
-            ),
-          ),
-        );
-      })() : null,
       sourceSwitch("voice", slot, chosen, [["describe", "Describe"], ["upload", "Upload clip"], ["saved", "Saved voice"]]),
     ];
     if (chosen === "describe") {
       if (speaker.source === "saved") {
-        parts.push(h("div", {class: "slot-detach-banner"},
+        primary.push(h("div", {class: "slot-detach-banner"},
           h("span", {}, `Linked to saved voice “${speaker.saved_name || speaker.name}”. Detach to edit description.`),
           h("button", {type: "button", class: "btn btn-small",
             onclick: () => saveSlot("voice", slot, {source: "upload"}, {now: true})}, "Detach")));
       }
-      parts.push(
+      primary.push(
         field("Voice description", h("textarea", {rows: 4, value: speaker.description, disabled: speaker.source === "saved",
           placeholder: "Who they are and how they sound: age, tone, pace, accent.", oninput: (event) => save({description: event.target.value})})),
         field("Line it reads", h("input", {value: speaker.preview_text, placeholder: "A sentence or two in their voice",
@@ -376,13 +436,13 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
           h("button", {type: "button", class: "btn btn-primary", "data-gpu": true, disabled: busy, onclick: () => make("voice", slot)},
             working ? "Generating…" : speaker.source === "clip" ? "Generate a new voice" : "Generate voice")));
     } else if (chosen === "upload") {
-      parts.push(h("div", {class: "row-buttons"},
+      primary.push(h("div", {class: "row-buttons"},
         h("button", {type: "button", class: "btn", onclick: () => chooseClip("voice", slot)},
           speaker.source === "clip" ? "Upload a different clip" : "Upload a clip"),
         h("span", {class: "muted small"}, "A few seconds of clean speech.")));
     } else {
       const options = getLibrary()?.speakers ?? [];
-      parts.push(options.length
+      primary.push(options.length
         ? field("Saved voice", h("select", {onchange: (event) => event.target.value && useSaved("voice", slot, event.target.value)},
             h("option", {value: ""}, "Choose a saved voice…"),
             options.map((option) => h("option", {value: option.key, selected: option.key === speaker.preset},
@@ -391,52 +451,25 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     }
     if (speaker.clip) {
       if (speaker.source === "clip") {
-        parts.push(field("Exact transcript of the clip", h("textarea", {rows: 3, value: speaker.transcript,
+        primary.push(field("Exact transcript of the clip", h("textarea", {rows: 3, value: speaker.transcript,
           placeholder: "Every word the clip says", oninput: (event) => save({transcript: event.target.value})})));
-        parts.push(h("div", {class: "row-buttons"},
+        primary.push(h("div", {class: "row-buttons"},
           h("button", {type: "button", class: "btn btn-small", "data-gpu": true, disabled: busy, onclick: () => make("transcribe", slot)},
             state.castRun?.active && state.castRun.target === `transcribe:${slot}` ? "Transcribing…" : "Transcribe"),
           h("button", {type: "button", class: "btn btn-small", onclick: () => saveToLibrary("voice", slot)},
             `Save to ${state.project.cast_settings.speaker_group}`),
           h("button", {type: "button", class: "btn btn-small", onclick: () => removeClip("voice", slot)}, "Remove clip")));
       } else {
-        parts.push(h("p", {class: "muted small"}, `Uses the saved voice “${speaker.saved_name}”. Its transcript: ${speaker.transcript || "none"}`),
+        primary.push(h("p", {class: "muted small"}, `Uses the saved voice “${speaker.saved_name}”. Its transcript: ${speaker.transcript || "none"}`),
           h("div", {class: "row-buttons"}, h("button", {type: "button", class: "btn btn-small",
             onclick: () => saveSlot("voice", slot, {source: "upload"}, {now: true})}, "Stop using the saved voice")));
       }
     } else if (speaker.missing) {
-      parts.push(h("p", {class: "slot-note error"}, "Its saved voice is no longer in the library. Choose another or make a new one."));
+      primary.push(h("p", {class: "slot-note error"}, "Its saved voice is no longer in the library. Choose another or make a new one."));
     }
-    parts.push(noteBox("voice", slot));
-    const spoken = lines.get(key) ?? [];
-    const mixStats = speakerMixStats(speaker.name);
-    parts.push(h("div", {class: "slot-lines", style: {"--slot-tone": toneColor(tone)}},
-      h("div", {class: "slot-lines-head"},
-        h("span", {class: "label"}, spoken.length
-          ? `Wired in Script, Speech & Stage (${spoken.length})`
-          : `${speaker.name} has no lines in the script`),
-        mixStats?.matches.length ? h("button", {
-          type: "button", class: "btn-link-tiny",
-          title: `Show all ${speaker.name} clips on Stage`,
-          onclick: () => focusTimelineSpeaker(speaker.name),
-        }, "Show on Stage") : null),
-      spoken.slice(0, 4).map((entry, idx) => {
-        const mixMatch = mixStats?.matches?.[idx] || null;
-        return h("div", {class: "slot-line-wire"},
-          h("span", {class: "slot-line-text"}, entry.text),
-          h("span", {class: "slot-line-jumps"},
-            h("button", {type: "button", class: "btn-link-tiny", title: `Jump to line ${entry.lineNum} in Script`,
-                         onclick: () => jumpToScriptLine(entry.lineNum)}, `L${entry.lineNum}`),
-            mixMatch ? h("button", {
-              type: "button",
-              class: `btn-link-tiny${mixMatch.take?.status === "flagged" ? " is-flagged" : ""}`,
-              title: `Open Line ${mixMatch.index + 1} in Speech tracks`,
-              onclick: () => openLine(mixMatch.index),
-            }, mixMatch.take?.status === "flagged" ? "Flagged" : "Speech") : null));
-      }),
-      spoken.length > 4 ? h("span", {class: "muted small"}, `and ${spoken.length - 4} more lines`) : null));
+    primary.push(noteBox("voice", slot));
     if (state.project.speakers.length > 1) {
-      parts.push(h("button", {type: "button", class: "danger-link",
+      primary.push(h("button", {type: "button", class: "danger-link",
         onclick: () => {
           const hasData = Boolean(speaker.clip || speaker.description || speaker.source === "saved");
           if (hasData && typeof confirm === "function" && !confirm(`Remove speaker slot “${speaker.name}”?`)) return;
@@ -444,18 +477,48 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         }},
         "Remove this speaker slot"));
     }
-    return parts;
+    const spoken = lines.get(key) ?? [];
+    const mixStats = speakerMixStats(speaker.name);
+    const secondary = [
+      avatarBox,
+      h("div", {class: "slot-lines", style: {"--slot-tone": toneColor(tone)}},
+        h("div", {class: "slot-lines-head"},
+          h("span", {class: "label"}, spoken.length
+            ? `Wired in Script, Speech & Stage (${spoken.length})`
+            : `${speaker.name} has no lines in the script`),
+          mixStats?.matches.length ? h("button", {
+            type: "button", class: "btn-link-tiny",
+            title: `Show all ${speaker.name} clips on Stage`,
+            onclick: () => focusTimelineSpeaker(speaker.name),
+          }, "Show on Stage") : null),
+        spoken.slice(0, 6).map((entry, idx) => {
+          const mixMatch = mixStats?.matches?.[idx] || null;
+          return h("div", {class: "slot-line-wire"},
+            h("span", {class: "slot-line-text"}, entry.text),
+            h("span", {class: "slot-line-jumps"},
+              h("button", {type: "button", class: "btn-link-tiny", title: `Jump to line ${entry.lineNum} in Script`,
+                           onclick: () => jumpToScriptLine(entry.lineNum)}, `L${entry.lineNum}`),
+              mixMatch ? h("button", {
+                type: "button",
+                class: `btn-link-tiny${mixMatch.take?.status === "flagged" ? " is-flagged" : ""}`,
+                title: `Open Line ${mixMatch.index + 1} in Speech tracks`,
+                onclick: () => openLine(mixMatch.index),
+              }, mixMatch.take?.status === "flagged" ? "Flagged" : "Speech") : null));
+        }),
+        spoken.length > 6 ? h("span", {class: "muted small"}, `and ${spoken.length - 6} more lines`) : null),
+    ];
+    return {primary, secondary};
   }
 
   function soundEditor(slot) {
     const sound = state.project.sounds.find((item) => item.slot === slot);
-    if (!sound) return [];
+    if (!sound) return {primary: [], secondary: []};
     const chosen = state.castSource?.[`sound:${slot}`] ?? (sound.source === "saved" ? "saved" : sound.source === "clip" && !sound.description ? "upload" : "describe");
     const working = slotWorking("sound", slot);
     const busy = castRunning() || !state.boot.gpu;
     const save = (body) => saveSlot("sound", slot, body);
     const kind = sound.loop === true ? "Looped in the script" : sound.loop === false ? "Plays once in the script" : "Not in script";
-    const parts = [
+    const primary = [
       h("div", {class: "slot-head"},
         h("i", {style: {background: sound.loop ? "var(--bed)" : "var(--cue)"}}),
         h("input", {value: sound.save_name, placeholder: "Sound name, as the script's tag names it", "aria-label": "Sound name",
@@ -467,12 +530,12 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     ];
     if (chosen === "describe") {
       if (sound.source === "saved") {
-        parts.push(h("div", {class: "slot-detach-banner"},
+        primary.push(h("div", {class: "slot-detach-banner"},
           h("span", {}, `Linked to saved sound “${sound.save_name || sound.name}”. Detach to edit description.`),
           h("button", {type: "button", class: "btn btn-small",
             onclick: () => saveSlot("sound", slot, {source: "upload"}, {now: true})}, "Detach")));
       }
-      parts.push(
+      primary.push(
         field("What it sounds like", h("textarea", {rows: 3, value: sound.description, disabled: sound.source === "saved",
           placeholder: "Steady rain on canvas awnings, distant traffic", oninput: (event) => save({description: event.target.value})})),
         field("Length in seconds", h("input", {type: "number", min: 1, max: 47, value: sound.duration, disabled: sound.source === "saved",
@@ -481,53 +544,55 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
           h("button", {type: "button", class: "btn btn-primary", "data-gpu": true, disabled: busy, onclick: () => make("sound", slot)},
             working ? "Generating…" : sound.ready ? "Generate a new clip" : "Generate sound")));
     } else if (chosen === "upload") {
-      parts.push(h("div", {class: "row-buttons"}, h("button", {type: "button", class: "btn", onclick: () => chooseClip("sound", slot)},
+      primary.push(h("div", {class: "row-buttons"}, h("button", {type: "button", class: "btn", onclick: () => chooseClip("sound", slot)},
         sound.source === "clip" ? "Upload a different clip" : "Upload a clip")));
     } else {
       const options = getLibrary()?.sounds ?? [];
-      parts.push(options.length
+      primary.push(options.length
         ? field("Saved sound", h("select", {onchange: (event) => event.target.value && useSaved("sound", slot, event.target.value)},
             h("option", {value: ""}, "Choose a saved sound…"),
             options.map((option) => h("option", {value: option.key, selected: option.key === sound.preset}, option.name))))
         : h("p", {class: "muted small"}, getLibrary()?.error || "No saved sounds yet. Save a clip to reuse it."));
     }
     if (sound.clip) {
-      parts.push(h("div", {class: "row-buttons"},
+      primary.push(h("div", {class: "row-buttons"},
         sound.source === "clip" ? h("button", {type: "button", class: "btn btn-small", onclick: () => saveToLibrary("sound", slot)}, "Save to library") : null,
         sound.source === "clip" ? h("button", {type: "button", class: "btn btn-small", onclick: () => removeClip("sound", slot)}, "Remove clip")
           : h("button", {type: "button", class: "btn btn-small", onclick: () => saveSlot("sound", slot, {source: "upload"}, {now: true})},
               "Stop using the saved sound")));
     }
-    parts.push(noteBox("sound", slot));
-    const occ = soundOccurrences(sound.name);
-    if (occ.scriptLines.length || occ.mixClips.length) {
-      parts.push(h("div", {class: "slot-lines", style: {"--slot-tone": sound.loop ? "var(--bed)" : "var(--cue)"}},
-        h("div", {class: "slot-lines-head"},
-          h("span", {class: "label"}, `Wired in Script & Stage (${occ.mixClips.length || occ.scriptLines.length})`),
-          occ.mixClips.length ? h("button", {
-            type: "button", class: "btn-link-tiny",
-            title: `Spotlight ${sound.name} on Stage`,
-            onclick: () => focusTimelineSound(sound.name),
-          }, "Show on Stage") : null),
-        occ.scriptLines.slice(0, 4).map((entry, idx) => {
-          const clip = occ.mixClips[idx] || null;
-          return h("div", {class: "slot-line-wire"},
-            h("span", {class: "slot-line-text"}, entry.text.replace(/<[^>]+>/g, "").trim() || sound.name),
-            h("span", {class: "slot-line-jumps"},
-              h("button", {type: "button", class: "btn-link-tiny", title: `Jump to line ${entry.lineNum} in Script`,
-                           onclick: () => jumpToScriptLine(entry.lineNum)}, `L${entry.lineNum}`),
-              clip ? h("button", {type: "button", class: "btn-link-tiny", title: `Jump to ${clock(clip.start)} on Timeline`,
-                                  onclick: () => focusTimelineSound(sound.name, clip.start)}, clock(clip.start)) : null));
-        })));
-    }
+    primary.push(noteBox("sound", slot));
     if (deleteSlot) {
-      parts.push(h("button", {type: "button", class: "danger-link", onclick: () => {
+      primary.push(h("button", {type: "button", class: "danger-link", onclick: () => {
         const hasData = Boolean(sound.clip || sound.description || sound.source === "saved");
         if (hasData && typeof confirm === "function" && !confirm(`Remove sound slot “${sound.name || `Sound ${sound.slot + 1}`}”?`)) return;
         deleteSlot("sound", slot);
       }}, "Remove this sound slot"));
     }
-    return parts;
+    const occ = soundOccurrences(sound.name);
+    const secondary = [
+      (occ.scriptLines.length || occ.mixClips.length)
+        ? h("div", {class: "slot-lines", style: {"--slot-tone": sound.loop ? "var(--bed)" : "var(--cue)"}},
+            h("div", {class: "slot-lines-head"},
+              h("span", {class: "label"}, `Wired in Script & Stage (${occ.mixClips.length || occ.scriptLines.length})`),
+              occ.mixClips.length ? h("button", {
+                type: "button", class: "btn-link-tiny",
+                title: `Spotlight ${sound.name} on Stage`,
+                onclick: () => focusTimelineSound(sound.name),
+              }, "Show on Stage") : null),
+            occ.scriptLines.slice(0, 6).map((entry, idx) => {
+              const clip = occ.mixClips[idx] || null;
+              return h("div", {class: "slot-line-wire"},
+                h("span", {class: "slot-line-text"}, entry.text.replace(/<[^>]+>/g, "").trim() || sound.name),
+                h("span", {class: "slot-line-jumps"},
+                  h("button", {type: "button", class: "btn-link-tiny", title: `Jump to line ${entry.lineNum} in Script`,
+                               onclick: () => jumpToScriptLine(entry.lineNum)}, `L${entry.lineNum}`),
+                  clip ? h("button", {type: "button", class: "btn-link-tiny", title: `Jump to ${clock(clip.start)} on Timeline`,
+                                      onclick: () => focusTimelineSound(sound.name, clip.start)}, clock(clip.start)) : null));
+            }))
+        : h("p", {class: "muted small"}, "This sound is not tagged in the script yet."),
+    ];
+    return {primary, secondary};
   }
 
   function renderGeneratorSettings() {

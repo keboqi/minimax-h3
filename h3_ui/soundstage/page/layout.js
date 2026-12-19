@@ -6,10 +6,19 @@ export const STAGE_LAYOUT_KEY = "h3-soundstage-stage-layout";
 export const STAGE_SPLIT_SIZE_KEY = "h3-soundstage-stage-split-size";
 export const STAGE_STACK_SIZE_KEY = "h3-soundstage-stage-stack-size";
 export const STAGE_LAYOUTS = Object.freeze(["split", "stack", "theater"]);
+export const SCREEN_LAYOUTS = Object.freeze(["overview", "split", "finetune"]);
+export const CAST_LAYOUT_KEY = "h3-soundstage-cast-layout";
+export const MIX_LAYOUT_KEY = "h3-soundstage-mix-layout";
+export const ILLUSTRATE_LAYOUT_KEY = "h3-soundstage-illustrate-layout";
 
 /** Normalize a saved Stage layout mode to one of "split", "stack", or "theater". */
 export function normalizeStageLayout(value) {
   return STAGE_LAYOUTS.includes(value) ? value : "split";
+}
+
+/** Normalize a saved screen layout preset to one of "overview", "split", or "finetune". */
+export function normalizeScreenLayout(value) {
+  return SCREEN_LAYOUTS.includes(value) ? value : "split";
 }
 
 /** Read a saved UI preference string safely when storage may be blocked or absent. */
@@ -62,9 +71,74 @@ export function bindTablist($, tabIds) {
   return {select};
 }
 
-/** Create the Soundstage shell layout controller for column toggles, tabs, cast filter and overviews. */
-export function createLayout({$, clock}) {
+/** Create the Soundstage shell layout controller for column toggles, tabs, cast filter, screen layout presets and overviews. */
+export function createLayout({$, clock, onLayoutChange = null}) {
   let mixTablist = null;
+  let activeMixTab = "mix-tab-line";
+  const SCREEN_KEYS = {
+    cast: CAST_LAYOUT_KEY,
+    mix: MIX_LAYOUT_KEY,
+    illustrate: ILLUSTRATE_LAYOUT_KEY,
+  };
+  const screenLayouts = {
+    cast: normalizeScreenLayout(readPref(CAST_LAYOUT_KEY, "split")),
+    mix: normalizeScreenLayout(readPref(MIX_LAYOUT_KEY, "split")),
+    illustrate: normalizeScreenLayout(readPref(ILLUSTRATE_LAYOUT_KEY, "split")),
+  };
+
+  function getScreenLayout(screen) {
+    return screenLayouts[screen] || "split";
+  }
+
+  function applyMixPanelsForLayout(mode) {
+    const inspector = $("inspector");
+    const soundPanel = $("mix-sound-panel");
+    if (mode === "finetune") {
+      if (inspector) inspector.hidden = false;
+      if (soundPanel) soundPanel.hidden = false;
+    } else if (mixTablist) {
+      mixTablist.select(activeMixTab, false);
+    } else {
+      if (inspector) inspector.hidden = activeMixTab !== "mix-tab-line";
+      if (soundPanel) soundPanel.hidden = activeMixTab !== "mix-tab-sound";
+    }
+  }
+
+  function applyScreenLayout(screen, mode) {
+    const next = normalizeScreenLayout(mode);
+    screenLayouts[screen] = next;
+    const screenEl = $(`screen-${screen}`);
+    if (screenEl?.dataset) {
+      screenEl.dataset[`${screen}Layout`] = next;
+    }
+    const toggle = $(`${screen}-layout-toggle`);
+    for (const button of toggle?.querySelectorAll?.("button[data-screen-layout]") || []) {
+      button.setAttribute("aria-pressed", String(button.dataset?.screenLayout === next));
+    }
+    if (screen === "mix") applyMixPanelsForLayout(next);
+  }
+
+  function setScreenLayout(screen, mode, {persist = true} = {}) {
+    if (!(screen in SCREEN_KEYS)) return;
+    const next = normalizeScreenLayout(mode);
+    const changed = screenLayouts[screen] !== next;
+    screenLayouts[screen] = next;
+    if (persist) writePref(SCREEN_KEYS[screen], next);
+    applyScreenLayout(screen, next);
+    if (changed && typeof onLayoutChange === "function") onLayoutChange(screen, next);
+  }
+
+  function bindScreenLayouts() {
+    for (const screen of Object.keys(SCREEN_KEYS)) {
+      applyScreenLayout(screen, screenLayouts[screen]);
+      const toggle = $(`${screen}-layout-toggle`);
+      if (!toggle) continue;
+      toggle.addEventListener("click", (event) => {
+        const button = event.target?.closest?.("button[data-screen-layout]");
+        if (button) setScreenLayout(screen, button.dataset.screenLayout);
+      });
+    }
+  }
 
   function bindScriptColumns() {
     const screen = $("screen-script");
@@ -123,11 +197,29 @@ export function createLayout({$, clock}) {
     bindScriptColumns();
     bindTablist($, ["writer-tab-built", "writer-tab-paste"]);
     mixTablist = bindTablist($, ["mix-tab-line", "mix-tab-sound"]);
+    const mixTabLine = $("mix-tab-line");
+    const mixTabSound = $("mix-tab-sound");
+    mixTabLine?.addEventListener("click", () => {
+      activeMixTab = "mix-tab-line";
+      if (screenLayouts.mix === "finetune") applyMixPanelsForLayout("finetune");
+    });
+    mixTabSound?.addEventListener("click", () => {
+      activeMixTab = "mix-tab-sound";
+      if (screenLayouts.mix === "finetune") applyMixPanelsForLayout("finetune");
+    });
     bindCastViewFilter();
+    bindScreenLayouts();
   }
 
   function selectMixTab(tabId, focus = false) {
-    mixTablist?.select(tabId, focus);
+    activeMixTab = tabId || activeMixTab;
+    if (focus && screenLayouts.mix === "overview") {
+      setScreenLayout("mix", "split");
+    }
+    mixTablist?.select(activeMixTab, focus);
+    if (screenLayouts.mix === "finetune") {
+      applyMixPanelsForLayout("finetune");
+    }
   }
 
   function ensureCastSection(kind) {
@@ -189,5 +281,17 @@ export function createLayout({$, clock}) {
     }
   }
 
-  return {bind, selectMixTab, setCastView, ensureCastSection, renderScriptOverview, renderCastOverview};
+  return {
+    bind,
+    selectMixTab,
+    setCastView,
+    ensureCastSection,
+    renderScriptOverview,
+    renderCastOverview,
+    getScreenLayout,
+    setScreenLayout,
+    setCastLayout: (mode, opts) => setScreenLayout("cast", mode, opts),
+    setMixLayout: (mode, opts) => setScreenLayout("mix", mode, opts),
+    setIllustrateLayout: (mode, opts) => setScreenLayout("illustrate", mode, opts),
+  };
 }

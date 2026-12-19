@@ -266,6 +266,20 @@ try {
       </div>
       <span class="spacer"></span>
       <div class="cast-overview-tools">
+        <div class="seg screen-layout-toggle" role="group" aria-label="Cast and sounds layout" id="cast-layout-toggle">
+          <button type="button" data-screen-layout="overview" aria-pressed="false" title="Overview: full-width Voices roster above Sounds &amp; Music">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="1.5"></rect><rect x="3" y="13" width="10" height="7" rx="1.5"></rect><rect x="15" y="13" width="6" height="7" rx="1.5"></rect></svg>
+            <span>Overview</span>
+          </button>
+          <button type="button" data-screen-layout="split" aria-pressed="true" title="Split: Voices &amp; Sounds beside Slot Inspector">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="11" height="16" rx="1.5"></rect><rect x="16" y="4" width="5" height="16" rx="1.5"></rect></svg>
+            <span>Split</span>
+          </button>
+          <button type="button" data-screen-layout="finetune" aria-pressed="false" title="Finetune: compact roster rail, voice/sound lab, and always-open settings">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="4" height="16" rx="1"></rect><rect x="9" y="4" width="8" height="16" rx="1"></rect><rect x="19" y="4" width="2" height="16" rx="1"></rect></svg>
+            <span>Finetune</span>
+          </button>
+        </div>
         <label class="inline-field">Saved to
           <select id="speaker-group"></select>
         </label>
@@ -351,6 +365,24 @@ try {
 
   <!-- Speech tracks -->
   <main class="main" id="screen-mix" hidden>
+    <section class="card screen-mode-bar" id="mix-mode-bar" aria-label="Speech tracks layout">
+      <div class="mode-bar-badges" id="mix-mode-badges"></div>
+      <span class="spacer"></span>
+      <div class="seg screen-layout-toggle" role="group" aria-label="Speech tracks layout" id="mix-layout-toggle">
+        <button type="button" data-screen-layout="overview" aria-pressed="false" title="Overview: full multi-track timeline over dense lines ledger">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="1.5"></rect><rect x="3" y="13" width="18" height="7" rx="1.5"></rect></svg>
+          <span>Overview</span>
+        </button>
+        <button type="button" data-screen-layout="split" aria-pressed="true" title="Split: compact timeline, lines list, and tabbed inspector">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="11" height="16" rx="1.5"></rect><rect x="16" y="4" width="5" height="16" rx="1.5"></rect></svg>
+          <span>Split</span>
+        </button>
+        <button type="button" data-screen-layout="finetune" aria-pressed="false" title="Finetune: 3-pane zero-scroll line &amp; engine workbench">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="4" height="16" rx="1"></rect><rect x="9" y="4" width="8" height="16" rx="1"></rect><rect x="19" y="4" width="2" height="16" rx="1"></rect></svg>
+          <span>Finetune</span>
+        </button>
+      </div>
+    </section>
     <div class="columns mix-columns">
       <div class="stage-left-col" id="mix-left-col">
         <section class="card player" id="player" aria-label="Mix"></section>
@@ -393,6 +425,25 @@ try {
 
   <!-- Visual shots: the shot plan, or its characters and places, drawn into stills that play in the shared player -->
   <main class="main" id="screen-illustrate" hidden>
+    <section class="card screen-mode-bar" id="illustrate-mode-bar" aria-label="Visual shots layout">
+      <div class="mode-bar-badges" id="illustrate-mode-badges"></div>
+      <button type="button" class="btn btn-small mode-art-pill" id="illustrate-art-pill" aria-haspopup="dialog" hidden></button>
+      <span class="spacer"></span>
+      <div class="seg screen-layout-toggle" role="group" aria-label="Visual shots layout" id="illustrate-layout-toggle">
+        <button type="button" data-screen-layout="overview" aria-pressed="false" title="Overview: full-width Storyboard Wall">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="5" height="7" rx="1"></rect><rect x="9.5" y="4" width="5" height="7" rx="1"></rect><rect x="16" y="4" width="5" height="7" rx="1"></rect><rect x="3" y="13" width="5" height="7" rx="1"></rect><rect x="9.5" y="13" width="5" height="7" rx="1"></rect><rect x="16" y="13" width="5" height="7" rx="1"></rect></svg>
+          <span>Overview</span>
+        </button>
+        <button type="button" data-screen-layout="split" aria-pressed="true" title="Split: Storyboard Grid/List beside 3-tab Shot Inspector">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="11" height="16" rx="1.5"></rect><rect x="16" y="4" width="5" height="16" rx="1.5"></rect></svg>
+          <span>Split</span>
+        </button>
+        <button type="button" data-screen-layout="finetune" aria-pressed="false" title="Finetune: 3-pane Shot Studio with filmstrip, hero preview, and directing dock">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="4" height="16" rx="1"></rect><rect x="9" y="4" width="8" height="16" rx="1"></rect><rect x="19" y="4" width="2" height="16" rx="1"></rect></svg>
+          <span>Finetune</span>
+        </button>
+      </div>
+    </section>
     <div class="columns illustrate-columns">
       <div class="stage-left-col" id="illustrate-left-col">
         <section class="card illustrate-main" id="illustrate-main" aria-label="Shot plan"></section>

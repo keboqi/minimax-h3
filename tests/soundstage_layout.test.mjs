@@ -1,9 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  CAST_LAYOUT_KEY,
+  ILLUSTRATE_LAYOUT_KEY,
+  MIX_LAYOUT_KEY,
   STAGE_LAYOUT_KEY,
   bindTablist,
   createLayout,
+  normalizeScreenLayout,
   normalizeStageLayout,
   readPref,
   writePref,
@@ -213,4 +217,94 @@ test("normalizeStageLayout accepts split, stack, theater and defaults invalid va
   assert.equal(normalizeStageLayout("unknown"), "split");
   assert.equal(normalizeStageLayout(null), "split");
   assert.equal(STAGE_LAYOUT_KEY, "h3-soundstage-stage-layout");
+});
+
+test("normalizeScreenLayout accepts overview, split, finetune and defaults invalid values to split", () => {
+  assert.equal(normalizeScreenLayout("overview"), "overview");
+  assert.equal(normalizeScreenLayout("split"), "split");
+  assert.equal(normalizeScreenLayout("finetune"), "finetune");
+  assert.equal(normalizeScreenLayout("bad"), "split");
+  assert.equal(normalizeScreenLayout(null), "split");
+  assert.equal(CAST_LAYOUT_KEY, "h3-soundstage-cast-layout");
+  assert.equal(MIX_LAYOUT_KEY, "h3-soundstage-mix-layout");
+  assert.equal(ILLUSTRATE_LAYOUT_KEY, "h3-soundstage-illustrate-layout");
+});
+
+test("createLayout manages Cast, Mix, and Illustrate layout presets, persists prefs, and keeps both Mix panels open in finetune", () => {
+  const store = new Map();
+  const makeToggle = () => {
+    const buttons = ["overview", "split", "finetune"].map((mode) => {
+      const btn = makeElement({"data-screen-layout": mode, "aria-pressed": "false"});
+      btn.dataset.screenLayout = mode;
+      return btn;
+    });
+    const el = makeElement();
+    el.querySelectorAll = (sel) => (sel === "button[data-screen-layout]" ? buttons : []);
+    return {el, buttons};
+  };
+  const castToggle = makeToggle();
+  const mixToggle = makeToggle();
+  const illustrateToggle = makeToggle();
+  const els = {
+    "screen-script": makeElement(),
+    "screen-cast": makeElement(),
+    "screen-mix": makeElement(),
+    "screen-illustrate": makeElement(),
+    "toggle-outline": makeElement(),
+    "toggle-writer": makeElement(),
+    "writer-tab-built": makeElement({"aria-controls": "writer-built"}),
+    "writer-tab-paste": makeElement({"aria-controls": "writer-paste"}),
+    "writer-built": makeElement({hidden: false}),
+    "writer-paste": makeElement({hidden: true}),
+    "mix-tab-line": makeElement({"aria-controls": "inspector"}),
+    "mix-tab-sound": makeElement({"aria-controls": "mix-sound-panel"}),
+    "inspector": makeElement({hidden: false}),
+    "mix-sound-panel": makeElement({hidden: true}),
+    "cast-layout-toggle": castToggle.el,
+    "mix-layout-toggle": mixToggle.el,
+    "illustrate-layout-toggle": illustrateToggle.el,
+  };
+  const changes = [];
+  const $ = (id) => els[id] || null;
+  withStorage({
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, value),
+  }, () => {
+    const layout = createLayout({$, clock: () => "0:00", onLayoutChange: (s, m) => changes.push([s, m])});
+    layout.bind();
+    assert.equal(els["screen-cast"].dataset.castLayout, "split");
+    assert.equal(els["screen-mix"].dataset.mixLayout, "split");
+    assert.equal(els["screen-illustrate"].dataset.illustrateLayout, "split");
+
+    castToggle.el.dispatch("click", {target: {closest: () => castToggle.buttons[0]}});
+    assert.equal(els["screen-cast"].dataset.castLayout, "overview");
+    assert.equal(castToggle.buttons[0].getAttribute("aria-pressed"), "true");
+    assert.equal(store.get(CAST_LAYOUT_KEY), "overview");
+
+    mixToggle.el.dispatch("click", {target: {closest: () => mixToggle.buttons[2]}});
+    assert.equal(els["screen-mix"].dataset.mixLayout, "finetune");
+    assert.equal(els["inspector"].hidden, false);
+    assert.equal(els["mix-sound-panel"].hidden, false);
+    assert.equal(store.get(MIX_LAYOUT_KEY), "finetune");
+
+    // Switching back to split restores tabbed visibility.
+    layout.setMixLayout("split");
+    assert.equal(els["inspector"].hidden, false);
+    assert.equal(els["mix-sound-panel"].hidden, true);
+
+    illustrateToggle.el.dispatch("click", {target: {closest: () => illustrateToggle.buttons[2]}});
+    assert.equal(els["screen-illustrate"].dataset.illustrateLayout, "finetune");
+    assert.equal(store.get(ILLUSTRATE_LAYOUT_KEY), "finetune");
+
+    // Fresh controller restores persisted presets.
+    const restored = createLayout({$, clock: () => "0:00"});
+    assert.equal(restored.getScreenLayout("cast"), "overview");
+    assert.equal(restored.getScreenLayout("illustrate"), "finetune");
+    assert.deepEqual(changes, [
+      ["cast", "overview"],
+      ["mix", "finetune"],
+      ["mix", "split"],
+      ["illustrate", "finetune"],
+    ]);
+  });
 });

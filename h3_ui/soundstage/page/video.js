@@ -18,7 +18,12 @@ const startOf = (shot) => shot.start;
 
 // The Illustrate step: the shot plan and its characters and places, drawn into stills that slide
 // along the mix in the shared player. Save to Media renders them as a video from the player.
-export function createVideo({state, $, h, API = "/soundstage/api", api = null, named = (p) => p, mixAudio, mixVideo, playback, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, generateNormal, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, show, toneColor, speakerTone, getPlayer, setPlayer, toast = () => {}, openShot = () => {}, openLine = () => {}, openCastSpeaker = () => {}, jumpToScript = () => {}, focusTimelineShot = () => {}, onPickShot = () => {}}) {
+export function createVideo({state, $, h, API = "/soundstage/api", api = null, named = (p) => p, mixAudio, mixVideo, playback, clock, saveVideo, seek, renderPlayer, sync, saveVideoToMedia, planShots, drawImages, drawPreviews, generateDepth, generateNormal, interruptVideo, copyPlannerPrompt, applyPlannerReply, effectCall, copyEffectsPrompt, writerService, editShot, editSubject, show, toneColor, speakerTone, getPlayer, setPlayer, toast = () => {}, openShot = () => {}, openLine = () => {}, openCastSpeaker = () => {}, jumpToScript = () => {}, focusTimelineShot = () => {}, onPickShot = () => {}, getIllustrateLayout = () => "split", setIllustrateLayout = () => {}, syncTimelineScroll = () => {}, getTimelineAutoScroll = () => true}) {
+  const SHOT_VIEW_KEY = "h3-soundstage-shot-view";
+  let shotViewMode = readPref(SHOT_VIEW_KEY, "grid") === "list" ? "list" : "grid";
+  let shotInspectorTab = "prompt";
+  let studioOverlayMode = "clean";
+  let lastScrolledShot = -1;
   const isApiEngine = (id) => Boolean(state.boot.video?.engines?.some((e) => e.id === id && e.api) || id === "gpt_image");
   const canDraw = () => Boolean(state.boot.gpu || isApiEngine(state.project?.video?.engine));
   const STATUS = {drawn: ["Drawn", "status-drawn"], changed: ["Changed", "status-changed"], todo: ["Not drawn", "status-todo"]};
@@ -122,8 +127,30 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
   const needsDrawing = (rows) => rows.filter((row) => row.status !== "drawn").length;
   const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
-  /** Pick a shot: it opens in the panel, and the player jumps to it so its image shows there. */
-  function pickShot(index, {jump = true} = {}) {
+  function scrollShotIntoView(index, {behavior = "smooth"} = {}) {
+    if (state.screen !== "illustrate" || index < 0) return false;
+    const activeList = $("shot-list");
+    const item = activeList?.querySelector?.(`.shot-row[data-shot="${index}"]`);
+    if (!activeList || !item) return false;
+    const reduced = Boolean(globalThis.window?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    const effectiveBehavior = reduced ? "auto" : behavior;
+    const listRect = activeList.getBoundingClientRect?.();
+    const itemRect = item.getBoundingClientRect?.();
+    let itemTop, itemHeight;
+    if (listRect && itemRect && listRect.height > 0) {
+      itemTop = (activeList.scrollTop || 0) + (itemRect.top - listRect.top);
+      itemHeight = itemRect.height;
+    } else {
+      itemTop = (item.offsetTop || 0) - (activeList.offsetTop || 0);
+      itemHeight = item.offsetHeight || 0;
+    }
+    const targetTop = Math.max(0, itemTop - ((activeList.clientHeight || 0) - itemHeight) / 2);
+    activeList.scrollTo?.({top: targetTop, behavior: effectiveBehavior});
+    return true;
+  }
+
+  /** Pick a shot: it opens in the panel, and the player & zoomed timeline jump to it. */
+  function pickShot(index, {jump = true, scroll = true, syncTimeline = true} = {}) {
     const row = rowsOf()[index];
     if (!row) return;
     state.shotPick = index;
@@ -131,25 +158,22 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     if (state.screen === "illustrate") {
       const list = $("shot-list");
       if (list && state.illustrateView === "shots") {
-        for (const item of list.querySelectorAll(".shot-row")) {
+        for (const item of list.querySelectorAll?.(".shot-row") || []) {
           item.setAttribute("aria-pressed", String(Number(item.dataset.shot) === index));
         }
         renderInspector(rowsOf());
       } else {
         renderIllustrate();
       }
-      // Bring the picked row into the list's view without moving the page.
-      const activeList = $("shot-list");
-      const item = activeList?.querySelector(`.shot-row[data-shot="${index}"]`);
-      if (item) {
-        const itemTop = item.offsetTop - activeList.offsetTop;
-        if (itemTop < activeList.scrollTop || itemTop + item.offsetHeight > activeList.scrollTop + activeList.clientHeight) {
-          activeList.scrollTo({top: Math.max(0, itemTop - 8), behavior: "smooth"});
-        }
+      if (scroll && scrollShotIntoView(index)) {
+        lastScrolledShot = index;
       }
     }
-    for (const clip of document.querySelectorAll("#lanes [data-shot], #compact-lanes [data-shot]")) {
+    for (const clip of document.querySelectorAll?.("#lanes [data-shot], #compact-lanes [data-shot]") || []) {
       clip.setAttribute("aria-pressed", String(Number(clip.dataset.shot) === index));
+    }
+    if (syncTimeline && !state.project.video?.timing_pending && row.start != null && row.end != null) {
+      syncTimelineScroll({time: (row.start + row.end) / 2, reason: "pick"});
     }
     onPickShot(index);
   }
@@ -376,6 +400,11 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     }
     for (const item of list?.querySelectorAll(".shot-row") || EMPTY) {
       item.classList.toggle("playing", Number(item.dataset.shot) === current);
+    }
+    if (state.screen === "illustrate" && current >= 0 && current !== lastScrolledShot && getTimelineAutoScroll()) {
+      if (scrollShotIntoView(current, {behavior: "smooth"})) {
+        lastScrolledShot = current;
+      }
     }
   }
 
@@ -614,10 +643,24 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
       ] : []),
       ...(videoCount ? [["video", `Video ${videoCount}`, false]] : []),
     ];
-    const head = h("div", {class: "seg", role: "group", "aria-label": "Show shots"},
-      filterButtons.map(([id, label, disabled]) => h("button", {
-        type: "button", "aria-pressed": String(state.shotFilter === id), disabled,
-        onclick: () => { state.shotFilter = id; renderIllustrate(); }}, label)));
+    const viewToggle = h("div", {class: "seg seg-compact shot-view-toggle", role: "group", "aria-label": "Shot list display"},
+      [["grid", "Grid"], ["list", "List"]].map(([id, label]) => h("button", {
+        type: "button",
+        "aria-pressed": String(shotViewMode === id),
+        title: `Show shots as ${label.toLowerCase()}`,
+        onclick: () => {
+          if (shotViewMode === id) return;
+          shotViewMode = id;
+          writePref(SHOT_VIEW_KEY, id);
+          renderIllustrate();
+        },
+      }, label)));
+    const head = h("div", {class: "shot-list-tools"},
+      h("div", {class: "seg", role: "group", "aria-label": "Show shots"},
+        filterButtons.map(([id, label, disabled]) => h("button", {
+          type: "button", "aria-pressed": String(state.shotFilter === id), disabled,
+          onclick: () => { state.shotFilter = id; renderIllustrate(); }}, label))),
+      viewToggle);
     if (!rows.length) {
       const saved = video.plan.saved_settings;
       if (saved) {
@@ -638,7 +681,8 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
         h("div", {class: "illustrate-empty-actions"},
           h("button", {type: "button", class: "btn", onclick: openDrawing}, "Choose style & settings")))];
     }
-    const list = h("ol", {class: "shot-list", id: "shot-list"}, shown.map((row) => h("li", {},
+    const busy = videoRunning();
+    const list = h("ol", {class: "shot-list", id: "shot-list", "data-shot-view": shotViewMode}, shown.map((row) => h("li", {class: "shot-card-item"},
       h("button", {type: "button", class: "shot-row", "data-shot": row.index, "aria-pressed": String(row.index === state.shotPick),
                    title: "Double-click to view on timeline",
                    onclick: () => pickShot(row.index),
@@ -662,7 +706,22 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
             h("span", {class: `kind ${row.transition === "Cut" ? "kind-shot" : "kind-loop"}`}, row.transition),
             row.mode === "motion" ? null : statusChip(row.status)),
           h("span", {class: "shot-beat"}, row.beat),
-          h("span", {class: "shot-prompt muted"}, row.mode === "motion" ? (row.hyperframe?.brief || row.prompt) : row.prompt))))));
+          h("span", {class: "shot-prompt muted"}, row.mode === "motion" ? (row.hyperframe?.brief || row.prompt) : row.prompt))),
+      h("div", {class: "shot-card-quick-actions"},
+        row.mode !== "motion" && row.status !== "drawn" ? h("button", {
+          type: "button", class: "btn btn-small",
+          disabled: busy || !canDraw() || (video.timing_pending && !state.project.result && !isApiEngine(video.engine)),
+          onclick: (ev) => { ev.stopPropagation(); drawImages([row.index]); },
+        }, "Draw") : null,
+        h("button", {
+          type: "button", class: "btn btn-small shot-finetune-btn",
+          title: `Open Shot ${row.index + 1} in Shot Studio`,
+          onclick: (ev) => {
+            ev.stopPropagation();
+            pickShot(row.index);
+            setIllustrateLayout("finetune");
+          },
+        }, "Finetune →")))));
     return [head, list];
   }
 
@@ -921,6 +980,9 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     if (box.hidden) { lastInspectorShot = -1; return; }
     if (!rows[state.shotPick]) state.shotPick = 0;
     const row = rows[state.shotPick];
+    const layoutMode = getIllustrateLayout();
+    const isStudio = layoutMode === "finetune";
+    box.classList?.toggle?.("is-studio", isStudio);
     const prevBodyScroll = row.index === lastInspectorShot ? (box.querySelector?.(".shot-inspector-body")?.scrollTop ?? 0) : 0;
     lastInspectorShot = row.index;
     const mode = row.mode || "image";
@@ -948,6 +1010,28 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
       {id: "motion", label: "HyperFrame"},
       {id: "hybrid", label: "Hybrid"},
     ];
+    const resultLines = state.project.result?.lines || [];
+    const spokenLines = resultLines
+      .map((line, index) => ({line, index}))
+      .filter(({line}) => line.start < row.end && line.end > row.start);
+    const spokenBox = spokenLines.length ? h("div", {class: "shot-spoken-box"},
+      h("span", {class: "label"}, `Spoken during this shot (${spokenLines.length})`),
+      h("div", {class: "shot-spoken-list"},
+        spokenLines.slice(0, 4).map(({line, index}) => h("div", {class: "shot-spoken-item"},
+          h("button", {
+            type: "button", class: "shot-spoken-btn",
+            title: `Open Line ${index + 1} in Speech tracks`,
+            onclick: () => openLine(index),
+          },
+            h("i", {style: {background: toneColor(speakerTone(line.speaker))}}),
+            h("strong", {}, line.speaker),
+            h("span", {class: "shot-spoken-text"}, line.text)),
+          h("button", {
+            type: "button", class: "btn-link-tiny",
+            title: `View Line ${index + 1} in Script`,
+            onclick: () => jumpToScript("line", index),
+          }, "Script")))),
+      spokenLines.length > 4 ? h("span", {class: "muted small"}, `+ ${spokenLines.length - 4} more line${spokenLines.length - 4 === 1 ? "" : "s"}`) : null) : null;
     const hfCard = (mode === "motion" || mode === "hybrid") ? h("div", {class: "shot-hf-card"},
       h("div", {class: "shot-slot-head"},
         h("strong", {}, mode === "hybrid" ? "HyperFrame Overlay (Alpha)" : "HyperFrame Composition"),
@@ -984,99 +1068,200 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
         h("button", {type: "button", class: "btn btn-small", onclick: () => motionStudio.openMotionStudio(row.index, {tab: "ai"})}, "AI Direct"),
         h("button", {type: "button", class: "btn btn-small", onclick: () => motionStudio.openMotionStudio(row.index, {tab: "source"})}, "Source"))) : null;
 
-    box.replaceChildren(
-      h("div", {class: "inspector-head shot-inspector-head"},
-        h("h2", {}, `Shot ${row.index + 1}`),
-        h("span", {class: "num"}, video.timing_pending ? "Timing after speech" : `${clock(row.start)}–${clock(row.end)}`),
-        modeChip(row),
-        mode === "motion" ? null : statusChip(row.status),
-        h("span", {class: "spacer"}),
-        h("button", {type: "button", class: "btn btn-icon", "aria-label": "Previous shot", disabled: row.index === 0, onclick: () => step(-1)}, "‹"),
-        h("button", {type: "button", class: "btn btn-icon", "aria-label": "Next shot", disabled: row.index === rows.length - 1, onclick: () => step(1)}, "›")),
-      h("div", {class: "shot-inspector-body"},
-        h("div", {class: "field"},
-          h("span", {class: "label"}, "Visual mode"),
-          h("div", {class: "seg seg-fill", role: "group", "aria-label": "Shot visual mode"},
-            modeChoices.map((item) => h("button", {
-              type: "button",
-              "aria-pressed": String(mode === item.id),
-              disabled: busy,
-              onclick: () => mode !== item.id && editShot({index: row.index, mode: item.id}),
-            }, item.label)))),
-        h("div", {class: "field"}, h("span", {class: "label"}, "Story beat"), h("span", {class: "shot-inspector-beat"}, row.beat)),
-        (() => {
-          const resultLines = state.project.result?.lines || [];
-          const spoken = resultLines
-            .map((line, index) => ({line, index}))
-            .filter(({line}) => line.start < row.end && line.end > row.start);
-          if (!spoken.length) return null;
-          return h("div", {class: "shot-spoken-box"},
-            h("span", {class: "label"}, `Spoken during this shot (${spoken.length})`),
-            h("div", {class: "shot-spoken-list"},
-              spoken.slice(0, 4).map(({line, index}) => h("div", {class: "shot-spoken-item"},
-                h("button", {
-                  type: "button", class: "shot-spoken-btn",
-                  title: `Open Line ${index + 1} in Speech tracks`,
-                  onclick: () => openLine(index),
-                },
-                  h("i", {style: {background: toneColor(speakerTone(line.speaker))}}),
-                  h("strong", {}, line.speaker),
-                  h("span", {class: "shot-spoken-text"}, line.text)),
-                h("button", {
-                  type: "button", class: "btn-link-tiny",
-                  title: `View Line ${index + 1} in Script`,
-                  onclick: () => jumpToScript("line", index),
-                }, "Script")))),
-            spoken.length > 4 ? h("span", {class: "muted small"}, `+ ${spoken.length - 4} more line${spoken.length - 4 === 1 ? "" : "s"}`) : null);
-        })(),
-        hfCard,
-        mode !== "motion" ? [
-          h("label", {class: "field"}, h("span", {class: "label"}, "Image prompt"),
-            h("textarea", {rows: 5, value: row.prompt, disabled: busy, onchange: (event) => editShot({index: row.index, prompt: event.target.value})}),
-            h("span", {class: "muted small"}, "@name brings in a character, prop or place as Characters & places describes it.")),
-          row.subjects.length ? h("div", {class: "field"}, h("span", {class: "label"}, "Shows"),
-            h("div", {class: "shot-subjects"}, row.subjects.map((key) => h("button", {
-              type: "button", class: "chip chip-quiet", onclick: () => {
-                state.focusSubject = key;
-                state.illustrateView = "looks";
-                renderIllustrate();
-                const card = $("illustrate-main")?.querySelector?.(`[data-subject="${CSS?.escape ? CSS.escape(key) : key}"]`);
-                card?.scrollIntoView?.({behavior: "smooth", block: "center"});
-              },
-              title: subjects.get(key)?.anchor || ""}, key)))) : null,
-        ] : null,
-        renderVideoSlotCard(row, busy),
-        h("div", {class: "field"}, h("span", {class: "label"}, "Comes in with"),
-          h("div", {class: "seg", role: "group", "aria-label": "Transition"}, (
-            state.boot.video?.transitions?.map((t) => t.label)
-            || ["Cut", "Dissolve", "Depth dissolve", "Rack dissolve", "Whip pan"]
-          ).map((name) => h("button", {
-            type: "button", "aria-pressed": String(row.transition === name), disabled: busy || (row.index === 0 && name !== "Cut"),
-            onclick: () => row.transition !== name && editShot({index: row.index, transition: name})}, name)))),
-        mode !== "motion" ? h("button", {type: "button", id: "shot-effects", class: "effect-summary", "aria-haspopup": "dialog",
-          "aria-controls": enhancement?.segmented || enhancement?.proposal ? "effect-pass-dialog" : "effects-dialog", disabled: busy,
-          onclick: () => {
-            if (enhancement?.segmented || enhancement?.proposal) { effectPass.open(enhancement); return; }
-            launchQuickPicker(row, enhancement);
-          }},
-          h("span", {class: "effect-summary-head"},
-            h("strong", {}, "Visual effects", effectChips.length > 1 ? h("span", {class: "muted small"}, ` · ${effectChips.length} layers`) : null,
-              enhancement?.proposal ? h("span", {class: "chip"}, "Suggestion") : null),
-            h("span", {class: "drawn-chip-edit"}, "Edit")),
-          h("span", {class: "effect-summary-chips"}, effectChips.length
-            ? effectChips.map((label) => h("span", {class: "chip"}, label))
-            : h("span", {class: "muted small"}, "No effects selected"))) : null),
-      h("div", {class: "shot-inspector-foot"},
-        state.project.result ? h("button", {
-          type: "button", class: "btn",
-          title: `Jump to Shot ${row.index + 1} on Stage`,
-          onclick: () => focusTimelineShot(row.index),
-        }, "Stage") : null,
-        mode === "motion"
-          ? h("button", {type: "button", class: "btn btn-primary", disabled: busy,
-                         onclick: () => motionStudio.openMotionStudio(row.index, {tab: "video"})}, "Open Motion Studio")
-          : h("button", {type: "button", class: "btn btn-primary", disabled: busy || !canDraw() || (video.timing_pending && !state.project.result && !isApiEngine(video.engine)),
-                         onclick: () => drawImages([row.index])}, draw)));
+    const transitionField = h("div", {class: "field"}, h("span", {class: "label"}, "Comes in with"),
+      h("div", {class: "seg", role: "group", "aria-label": "Transition"}, (
+        state.boot.video?.transitions?.map((t) => t.label)
+        || ["Cut", "Dissolve", "Depth dissolve", "Rack dissolve", "Whip pan"]
+      ).map((name) => h("button", {
+        type: "button", "aria-pressed": String(row.transition === name), disabled: busy || (row.index === 0 && name !== "Cut"),
+        onclick: () => row.transition !== name && editShot({index: row.index, transition: name})}, name))));
+
+    const subjectsField = mode !== "motion" && row.subjects.length ? h("div", {class: "field"}, h("span", {class: "label"}, "Shows"),
+      h("div", {class: "shot-subjects"}, row.subjects.map((key) => h("button", {
+        type: "button", class: "chip chip-quiet", onclick: () => {
+          state.focusSubject = key;
+          state.illustrateView = "looks";
+          renderIllustrate();
+          const card = $("illustrate-main")?.querySelector?.(`[data-subject="${CSS?.escape ? CSS.escape(key) : key}"]`);
+          card?.scrollIntoView?.({behavior: "smooth", block: "center"});
+        },
+        title: subjects.get(key)?.anchor || ""}, key)))) : null;
+
+    const tabItems = [
+      ["prompt", "Prompt & Story", null],
+      ["video", "Video Slot", row.video?.enabled ? (isVideoReady(row) ? "Ready" : "Planned") : null],
+      ["vfx", "VFX & Masks", effectChips.length || enhancement?.regions?.length ? `${effectChips.length || enhancement.regions.length}` : null],
+    ];
+    const tabsBar = h("div", {class: "tabs shot-inspector-tabs", role: "tablist", "aria-label": "Shot inspector sections"},
+      tabItems.map(([id, label, badge]) => h("button", {
+        type: "button",
+        role: "tab",
+        id: `shot-tab-${id}`,
+        "aria-controls": `shot-panel-${id}`,
+        "aria-selected": String(shotInspectorTab === id),
+        tabindex: shotInspectorTab === id ? 0 : -1,
+        onclick: () => {
+          if (shotInspectorTab === id) return;
+          shotInspectorTab = id;
+          renderInspector(rows);
+        },
+      }, label, badge ? h("span", {class: "shot-tab-badge"}, badge) : null)));
+
+    const promptPanel = [
+      h("div", {class: "field"},
+        h("span", {class: "label"}, "Visual mode"),
+        h("div", {class: "seg seg-fill", role: "group", "aria-label": "Shot visual mode"},
+          modeChoices.map((item) => h("button", {
+            type: "button",
+            "aria-pressed": String(mode === item.id),
+            disabled: busy,
+            onclick: () => mode !== item.id && editShot({index: row.index, mode: item.id}),
+          }, item.label)))),
+      h("div", {class: "field"}, h("span", {class: "label"}, "Story beat"), h("span", {class: "shot-inspector-beat"}, row.beat)),
+      !isStudio ? spokenBox : null,
+      hfCard,
+      mode !== "motion" ? [
+        h("label", {class: "field"}, h("span", {class: "label"}, "Image prompt"),
+          h("textarea", {rows: 5, value: row.prompt, disabled: busy, onchange: (event) => editShot({index: row.index, prompt: event.target.value})}),
+          h("span", {class: "muted small"}, "@name brings in a character, prop or place as Characters & places describes it.")),
+        !isStudio ? subjectsField : null,
+      ] : null,
+      !isStudio ? transitionField : null,
+    ];
+
+    const videoPanel = [renderVideoSlotCard(row, busy)];
+
+    const regionCount = enhancement?.regions?.length || 0;
+    const stillShot = (video.stills?.shots || []).find((item) => item.index === row.index || item.shot_id === row.shot_id);
+    const vfxPanel = mode === "motion"
+      ? [h("p", {class: "muted small"}, "HyperFrame shots render animated graphics directly without still-image VFX layers.")]
+      : [
+          h("div", {class: "shot-vfx-stats"},
+            h("div", {class: "overview-stat"}, h("strong", {}, String(effectChips.length)), h("span", {}, "VFX layers")),
+            h("div", {class: "overview-stat"}, h("strong", {}, String(regionCount)), h("span", {}, "Region masks")),
+            h("div", {class: "overview-stat"}, h("strong", {}, stillShot?.depth_url ? "Ready" : "Missing"), h("span", {}, "Depth map"))),
+          h("button", {type: "button", id: "shot-effects", class: "effect-summary", "aria-haspopup": "dialog",
+            "aria-controls": enhancement?.segmented || enhancement?.proposal ? "effect-pass-dialog" : "effects-dialog", disabled: busy,
+            onclick: () => {
+              if (enhancement?.segmented || enhancement?.proposal) { effectPass.open(enhancement); return; }
+              launchQuickPicker(row, enhancement);
+            }},
+            h("span", {class: "effect-summary-head"},
+              h("strong", {}, "Visual effects", effectChips.length > 1 ? h("span", {class: "muted small"}, ` · ${effectChips.length} layers`) : null,
+                enhancement?.proposal ? h("span", {class: "chip"}, "Suggestion") : null),
+              h("span", {class: "drawn-chip-edit"}, "Edit")),
+            h("span", {class: "effect-summary-chips"}, effectChips.length
+              ? effectChips.map((label) => h("span", {class: "chip"}, label))
+              : h("span", {class: "muted small"}, "No effects selected"))),
+          regionCount ? h("div", {class: "shot-mask-chips"},
+            h("span", {class: "label"}, "Segmented regions"),
+            h("div", {class: "pass-seg-list"}, (enhancement?.regions || []).map((reg) => h("span", {
+              class: "pass-seg-chip",
+              style: {"--seg-color": reg.color || "var(--accent)"},
+            }, h("span", {class: "pass-seg-dot"}), h("span", {class: "pass-seg-text"}, reg.label || reg.id))))) : null,
+          h("div", {class: "inspector-actions"},
+            h("button", {
+              type: "button", class: "btn btn-small btn-primary", disabled: busy,
+              onclick: () => effectPass.open(enhancement),
+            }, "Open Enhance VFX Studio")),
+        ];
+
+    const allTabPanels = [
+      h("div", {class: "shot-tab-panel", id: "shot-panel-prompt", role: "tabpanel", "aria-labelledby": "shot-tab-prompt", hidden: shotInspectorTab !== "prompt"}, ...promptPanel),
+      h("div", {class: "shot-tab-panel", id: "shot-panel-video", role: "tabpanel", "aria-labelledby": "shot-tab-video", hidden: shotInspectorTab !== "video"}, ...videoPanel),
+      h("div", {class: "shot-tab-panel", id: "shot-panel-vfx", role: "tabpanel", "aria-labelledby": "shot-tab-vfx", hidden: shotInspectorTab !== "vfx"}, ...vfxPanel),
+    ];
+
+    const headEl = h("div", {class: "inspector-head shot-inspector-head"},
+      h("h2", {}, `Shot ${row.index + 1}`),
+      h("span", {class: "num"}, video.timing_pending ? "Timing after speech" : `${clock(row.start)}–${clock(row.end)}`),
+      modeChip(row),
+      mode === "motion" ? null : statusChip(row.status),
+      h("span", {class: "spacer"}),
+      h("button", {type: "button", class: "btn btn-icon", "aria-label": "Previous shot", disabled: row.index === 0, onclick: () => step(-1)}, "‹"),
+      h("button", {type: "button", class: "btn btn-icon", "aria-label": "Next shot", disabled: row.index === rows.length - 1, onclick: () => step(1)}, "›"));
+
+    const footEl = h("div", {class: "shot-inspector-foot"},
+      state.project.result ? h("button", {
+        type: "button", class: "btn",
+        title: `Jump to Shot ${row.index + 1} on Stage`,
+        onclick: () => focusTimelineShot(row.index),
+      }, "Stage") : null,
+      mode === "motion"
+        ? h("button", {type: "button", class: "btn btn-primary", disabled: busy,
+                       onclick: () => motionStudio.openMotionStudio(row.index, {tab: "video"})}, "Open Motion Studio")
+        : h("button", {type: "button", class: "btn btn-primary", disabled: busy || !canDraw() || (video.timing_pending && !state.project.result && !isApiEngine(video.engine)),
+                       onclick: () => drawImages([row.index])}, draw));
+
+    if (isStudio) {
+      const portrait = (video.stills?.orientation || video.orientation) === "portrait";
+      const slotEnabled = Boolean(row.video?.enabled);
+      const slotReady = isVideoReady(row);
+      const slotRect = row.video?.rect || {x: 50, y: 8, w: 46, h: 84, radius: 14};
+      const firstSpoken = spokenLines[0]?.line || null;
+      const overlayToggle = h("div", {class: "seg seg-compact studio-overlay-toggle", role: "group", "aria-label": "Hero frame overlays"},
+        [["clean", "Clean"], ["slot", "Video Slot"], ["masks", "Masks"], ["subtitles", "Subtitles"]].map(([id, label]) => h("button", {
+          type: "button",
+          "aria-pressed": String(studioOverlayMode === id),
+          onclick: () => { studioOverlayMode = id; renderInspector(rows); },
+        }, label)));
+      const frame = h("div", {class: `shot-studio-frame${portrait ? " is-portrait" : ""}`},
+        row.mode === "motion"
+          ? h("div", {class: "shot-studio-motion-placeholder"},
+              h("span", {class: "shot-hf-badge"}, "HYPERFRAME"),
+              h("strong", {}, row.hyperframe?.template_id || "Motion composition"),
+              h("span", {class: "muted small"}, row.hyperframe?.brief || row.beat))
+          : (row.image
+              ? h("img", {src: row.image, alt: row.beat || `Shot ${row.index + 1}`})
+              : h("div", {class: "shot-studio-empty"}, h("strong", {}, "Not drawn yet"), h("span", {class: "small"}, row.beat))),
+        studioOverlayMode === "slot" && slotEnabled ? h("div", {
+          class: `shot-studio-slot-box ${slotReady ? "is-ready" : "is-planned"}`,
+          style: {
+            left: `${slotRect.x ?? 50}%`,
+            top: `${slotRect.y ?? 8}%`,
+            width: `${slotRect.w ?? 46}%`,
+            height: `${slotRect.h ?? 84}%`,
+            borderRadius: `${Math.min(18, Math.round((slotRect.radius || 0) / 1.5))}px`,
+          },
+        }, h("span", {}, slotReady ? "VID · Ready" : "SLOT · Planned")) : null,
+        studioOverlayMode === "masks" ? h("div", {class: "shot-studio-mask-bar"},
+          regionCount
+            ? (enhancement?.regions || []).map((reg) => h("span", {
+                class: "pass-seg-chip",
+                style: {"--seg-color": reg.color || "var(--accent)"},
+              }, h("span", {class: "pass-seg-dot"}), reg.label || reg.id))
+            : h("span", {class: "shot-studio-hint"}, "No region masks segmented yet — open Enhance VFX")) : null,
+        studioOverlayMode === "subtitles" && firstSpoken ? h("div", {class: "shot-studio-subtitle"},
+          h("strong", {}, `${firstSpoken.speaker}: `), firstSpoken.text) : null);
+
+      const studioStage = h("div", {class: "card shot-studio-stage"},
+        h("div", {class: "shot-studio-stage-head"},
+          overlayToggle,
+          h("span", {class: "spacer"}),
+          state.project.result ? h("button", {
+            type: "button", class: "btn btn-small",
+            onclick: () => seek(row.start, true),
+          }, "Play shot") : null),
+        h("div", {class: "shot-studio-canvas"}, frame),
+        spokenBox,
+        h("div", {class: "shot-studio-meta-grid"},
+          transitionField,
+          subjectsField));
+
+      const studioDock = h("div", {class: "card shot-studio-dock"},
+        headEl,
+        tabsBar,
+        h("div", {class: "shot-inspector-body"}, ...allTabPanels),
+        footEl);
+
+      box.replaceChildren(studioStage, studioDock);
+    } else {
+      box.replaceChildren(
+        headEl,
+        tabsBar,
+        h("div", {class: "shot-inspector-body"}, ...allTabPanels),
+        footEl);
+    }
     const nextBody = box.querySelector?.(".shot-inspector-body");
     if (nextBody && prevBodyScroll > 0) nextBody.scrollTop = prevBodyScroll;
   }
@@ -1170,6 +1355,30 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
         h("strong", {}, video.preset),
         h("span", {class: "muted small"}, `${FRAMES[video.orientation]} · ${minimum(video.limit)} · ${engineLabel(video)}`)),
       h("span", {class: "drawn-chip-edit"}, "Edit"));
+    const artPill = $("illustrate-art-pill");
+    if (artPill) {
+      artPill.hidden = false;
+      artPill.onclick = openDrawing;
+      artPill.title = chip.title;
+      artPill.replaceChildren(
+        h("span", {class: "mode-art-dot", "aria-hidden": "true"}),
+        h("strong", {}, video.preset || "Style"),
+        h("span", {class: "muted small"}, `· ${FRAMES[video.orientation]?.split(" ")[0] || video.orientation} · ${engineLabel(video)}`),
+        h("span", {class: "mode-art-edit"}, "Edit"));
+    }
+    const badges = $("illustrate-mode-badges");
+    if (badges) {
+      const rows = rowsOf();
+      const drawn = rows.filter((r) => r.status === "drawn").length;
+      const missing = needsDrawing(rows);
+      const vSlots = enabledVideoCount(rows);
+      badges.replaceChildren(...[
+        h("span", {class: "overview-badge", "data-state": rows.length && missing === 0 ? "ready" : "needs"},
+          rows.length ? `Drawn ${drawn}/${rows.length}` : "No shots"),
+        missing > 0 ? h("span", {class: "overview-badge", "data-state": "needs"}, `${missing} to draw`) : null,
+        vSlots > 0 ? h("span", {class: "overview-badge"}, `${vSlots} video slot${vSlots === 1 ? "" : "s"}`) : null,
+      ].filter(Boolean));
+    }
   }
 
   function transientAction(idleLabel, pendingLabel, doneLabel, action, disabledWhen = () => false) {
@@ -1540,13 +1749,13 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     renderPointer();
     renderIllustrate({patch});
     if (!patch) {
-      if (state.project.video && $("video-file")) $("video-file").replaceWith(videoFileButton());
+      if (state.project.video && $("video-file")?.replaceWith) $("video-file").replaceWith(videoFileButton());
       effectPass.render();
       motionStudio.syncFromState();
     }
   }
 
   return {videoRunning, visualSource, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,
-          renderIllustrateActions, illustrateSummary, shotLanes, pickShot, stageInteraction,
+          renderIllustrateActions, illustrateSummary, shotLanes, pickShot, scrollShotIntoView, stageInteraction,
           openDrawing, openEffectsPass: () => effectPass.open(), generateVideos};
 }
