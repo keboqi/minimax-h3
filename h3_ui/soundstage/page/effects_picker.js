@@ -111,7 +111,7 @@ function buildEffectCard(h, {
   h("span", {class: "muted small"}, preset.description));
 }
 
-export function openEffectsPicker({h, dialog, row, orientation, presets, depthUrl = null, depthMeta = null, normalUrl = null, backgroundUrl = null, regions = null, openEnhanceEditor = null, save, restoreFocus}) {
+export function openEffectsPicker({h, dialog, row, orientation, presets, depthUrl = null, depthMeta = null, normalUrl = null, regions = null, openEnhanceEditor = null, save, restoreFocus}) {
   const IMPULSE_ID = "impact_shake";
   const initial = row.effects || [];
   const selected = new Map(
@@ -214,7 +214,6 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
     url: row.image || "",
     depth_url: depthUrl,
     depth_meta: depthMeta,
-    background_url: backgroundUrl,
     normal_url: normalUrl,
     regions,
   });
@@ -242,7 +241,6 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
         depthUrl,
         depthMeta,
         normalUrl,
-        backgroundUrl,
         regions,
         pointer: interaction?.pointer || null,
         parallax: interaction?.parallax ?? previewParallax,

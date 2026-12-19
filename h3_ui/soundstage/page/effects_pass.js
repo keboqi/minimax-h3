@@ -598,7 +598,6 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       regions: shot.regions || [],
       focus_cues: stillShot?.focus_cues,
       depth_layers: stillShot?.depth_layers || null,
-      background_url: stillShot?.background_url,
       depth_url: depthUrl,
       depth_meta: depthMeta,
       normal_url: normalUrl}], sounds);
@@ -1730,31 +1729,6 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       : flatLayers;
     const countEffects = flatLayers.length;
     const hasDepth = Boolean(stillOf(shot)?.depth_url);
-    const hasBackground = Boolean(stillOf(shot)?.background_url);
-    const bgDisabled = Boolean(stillOf(shot)?.background_disabled);
-    const bgStatus = stillOf(shot)?.background_status || (bgDisabled ? "disabled" : hasBackground ? "ready" : "missing");
-    const bgReason = stillOf(shot)?.background_outdated_reason || null;
-    const bgMaskSource = stillOf(shot)?.background_mask_source || null;
-    const BG_REASON_LABELS = {
-      still_changed: "Still image changed since plate was generated",
-      depth_changed: "Depth map changed since plate was generated",
-      segments_added: "SAM 3.1 segments were added after plate was generated",
-      segments_changed: "SAM 3.1 segments changed since plate was generated",
-      normal_changed: "Surface normals changed since plate was generated",
-      model_changed: "Moebius model version changed since plate was generated",
-    };
-    const bgChipClass = bgStatus === "ready" ? "chip pass-chip-ok"
-      : bgStatus === "outdated" ? "chip pass-chip-warn"
-        : "chip chip-quiet";
-    const bgChipText = bgStatus === "ready" ? "3D BG: Ready"
-      : bgStatus === "outdated" ? "3D BG: Outdated"
-        : bgStatus === "disabled" ? "3D BG: Standard"
-          : "3D BG: Missing";
-    const bgChipTitle = bgStatus === "outdated"
-      ? (BG_REASON_LABELS[bgReason] || "Inputs changed since this 3D background was generated")
-      : bgMaskSource
-        ? `Server-side Moebius clean plate (${bgMaskSource})`
-        : "Optional server-side Moebius clean background plate for 3D Look";
     const hasNormal = Boolean(stillOf(shot)?.normal_url);
     const boot = state.boot.video || {};
     const video = state.project?.video || {};
@@ -1787,7 +1761,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
                     previewLightProbe = showDepth = showNormal = showSegments = showSplitWipe = false;
                   }
                   render(true);
-                }}, ["Final image", "Warp depth", "Focus map", "3D normals", "Clean plate"].map((label, i) =>
+                }}, ["Final image", "Warp depth", "Focus map", "3D normals"].map((label, i) =>
                   h("option", {value: String(i), selected: layerDiagnostic === i}, label)))) : null,
               hasDepth ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(previewLightProbe),
                 title: "Sweep a 3D cursor light across the depth map to inspect 3D relief & shadows",
@@ -1825,30 +1799,14 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
               h("span", {class: "label"}, "3D Maps"),
               h("span", {class: hasDepth ? "chip pass-chip-ok" : "chip pass-chip-warn"}, hasDepth ? "Depth: Ready" : "Depth: Missing"),
               h("span", {class: !normalEnabled ? "chip chip-quiet" : hasNormal ? "chip pass-chip-ok" : "chip pass-chip-warn"},
-                !normalEnabled ? "Normals: Off" : hasNormal ? "Normals: Ready" : "Normals: Missing"),
-              hasDepth ? h("span", {class: bgChipClass, title: bgChipTitle}, bgChipText) : null),
+                !normalEnabled ? "Normals: Off" : hasNormal ? "Normals: Ready" : "Normals: Missing")),
             canRefine ? h("div", {class: "pass-actions"},
               (needDepth || needNormal) && sharedMoge && generateDepth
                 ? button("Generate depth & normals", () => generateDepth({image: shot.image}), locked)
                 : [
                   needDepth && generateDepth ? button("Generate depth", () => generateDepth({image: shot.image}), locked) : null,
                   needNormal && generateNormal ? button("Generate normals", () => generateNormal({image: shot.image}), locked) : null,
-                ],
-              hasDepth ? (
-                bgStatus === "missing"
-                  ? button("Generate 3D background", () => api("background", {...rowKey, enabled: true}), locked)
-                  : bgStatus === "disabled"
-                    ? button("Enable 3D background", () => api("background", {...rowKey, enabled: true}), locked)
-                    : bgStatus === "outdated"
-                      ? [
-                        button("Regenerate 3D background", () => api("background", {...rowKey, enabled: true, force: true}), locked, "btn-primary"),
-                        button("Use standard fill", () => api("background", {...rowKey, enabled: false}), locked),
-                      ]
-                      : [
-                        button("Regenerate 3D background", () => api("background", {...rowKey, enabled: true, force: true}), locked),
-                        button("Use standard fill", () => api("background", {...rowKey, enabled: false}), locked),
-                      ]
-              ) : null) : null),
+                ]) : null),
           shot.regions.length || canRefine ? h("div", {class: "pass-segments"},
             h("div", {class: "pass-segments-head"},
               h("span", {class: "label"}, `Segments (${shot.regions.length})`),

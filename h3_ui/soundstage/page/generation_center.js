@@ -42,8 +42,7 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       speech: {ready: false, duration: 0, lines: 0, takes: 0, flagged: 0, timedWords: 0, engine: "drama3", engineLabel: "Drama 3"},
       visuals: {available: false, planned: 0, drawn: 0, needsDraw: 0, motion: 0, hybrid: 0, engine: "", engineLabel: "", isApiEngine: false, preset: "", ready: false},
       vfx: {drawnStills: 0, depthReady: 0, normalReady: 0, normalEnabled: true, segmented: 0, proposals: 0, ready: false,
-        layersReady: 0, layersOutdated: 0, layersMissing: 0, layersTotal: 0,
-        backgroundReady: 0, backgroundOutdated: 0, backgroundMissing: 0, backgroundDisabled: 0, backgroundTotal: 0},
+        layersReady: 0, layersOutdated: 0, layersMissing: 0, layersTotal: 0},
       videoSlots: {enabled: 0, ready: 0, planned: 0, allReady: false},
       exportInfo: {hasLatest: false, current: false, resolution: "720p"},
       settings: null,
@@ -101,16 +100,6 @@ export function computeGenerationOverview(project, boot, runs = {}) {
   const layersReady = mapped.filter(s => ["ready", "single_layer"].includes(layerStatusOf(s))).length;
   const layersOutdated = mapped.filter(s => layerStatusOf(s) === "outdated").length;
   const layersMissing = mapped.filter(s => layerStatusOf(s) === "missing").length;
-  const statusOf = (s) => {
-    if (s.background_status) return s.background_status;
-    if (s.background_disabled) return "disabled";
-    if (s.background_url || s.background_file) return "ready";
-    return "missing";
-  };
-  const backgroundReady = mapped.filter(s => statusOf(s) === "ready").length;
-  const backgroundOutdated = mapped.filter(s => statusOf(s) === "outdated").length;
-  const backgroundDisabled = mapped.filter(s => statusOf(s) === "disabled").length;
-  const backgroundMissing = mapped.filter(s => statusOf(s) === "missing").length;
   const depthModel = video.depth_model || boot?.video?.default_depth_model || "moge3-vitg";
   const depthModelLabel = boot?.video?.depth_models?.find((m) => m.id === depthModel)?.label || depthModel;
   const normalModel = video.normal_model || boot?.video?.default_normal_model || "moge3-vitg";
@@ -252,11 +241,6 @@ export function computeGenerationOverview(project, boot, runs = {}) {
       layersOutdated,
       layersMissing,
       layersTotal: mapped.length,
-      backgroundReady,
-      backgroundOutdated,
-      backgroundDisabled,
-      backgroundMissing,
-      backgroundTotal: mapped.length,
       normalReady,
       normalEnabled,
       segmented,
@@ -294,7 +278,7 @@ export function createGenerationCenter({
   state, $, h, clock,
   isRunning, castRunning, videoRunning,
   rewrite, make, generateBackgroundMusic, speak, repairWords,
-  planShots, drawImages, generateDepth, generateNormal, generateLayers, generateBackgrounds, generateVideos, saveVideoToMedia,
+  planShots, drawImages, generateDepth, generateNormal, generateLayers, generateVideos, saveVideoToMedia,
   openDrawing, openEffectsPass, startAuto, openBatch,
   interruptRun, interruptCast, interruptVideo,
   show, openCastMusic,
@@ -667,7 +651,6 @@ export function createGenerationCenter({
             ? `Clean layered RGBA + smooth depth packs (zero POM zippers, works on CPU & GPU): ${info.vfx.layersReady} ready`
               + `${info.vfx.layersOutdated ? ` · ${info.vfx.layersOutdated} outdated` : ""}`
               + `${info.vfx.layersMissing ? ` · ${info.vfx.layersMissing} missing` : ""}.`
-              + (info.vfx.backgroundReady ? ` Optional Moebius plates (${info.vfx.backgroundReady}) are off by default when layers are ready.` : "")
             : "Builds 2–3 cliff-free premultiplied RGBA layers from Depth Pro 2 + SAM 3.1 (zero GPU required). Estimate depth maps first.",
           actions: [
             info.vfx.layersOutdated > 0 && info.vfx.layersMissing > 0 && generateLayers ? h("button", {
@@ -694,12 +677,6 @@ export function createGenerationCenter({
               title: "Rebuild all 2.5D depth layers",
               onclick: runAndKeep(() => generateLayers("all")),
             }, "Rebuild all") : null,
-            generateBackgrounds && info.vfx.backgroundTotal > 0 ? h("button", {
-              type: "button", class: "btn btn-small",
-              disabled: audioBusy || !hasGpu,
-              title: hasGpu ? "Optional Moebius background plates (off by default when 2.5D Depth Layers are ready)" : NO_GPU,
-              onclick: runAndKeep(() => generateBackgrounds(info.vfx.backgroundOutdated > 0 ? "outdated" : "missing_and_outdated")),
-            }, info.vfx.backgroundOutdated > 0 ? `Optional Moebius (${info.vfx.backgroundOutdated} outdated)` : "Optional Moebius") : null,
           ],
         }),
         stageRow({

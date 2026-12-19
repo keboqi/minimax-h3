@@ -72,7 +72,6 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
       depthUrl: stillShot?.depth_url ?? null,
       depthMeta: stillShot?.depth_meta ?? null,
       normalUrl: stillShot?.normal_url ?? null,
-      backgroundUrl: stillShot?.background_url ?? null,
       regions: stillShot?.regions ?? null,
       openEnhanceEditor: enhancement ? changes => effectPass.open(enhancement, changes) : null,
       save: (effects) => editShot({index: row.index, effects}),

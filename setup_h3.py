@@ -124,7 +124,7 @@ from h3_requirements import (
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BUNDLED_ACCEL_NODE = SCRIPT_DIR / "custom_nodes" / "H3Acceleration" / "__init__.py"
-BUNDLED_NODE_PACKAGES = ("H3LightVAE", "H3Remake", "H3TemporalUpscaler", "H3Moebius")
+BUNDLED_NODE_PACKAGES = ("H3LightVAE", "H3Remake", "H3TemporalUpscaler")
 
 _UV_CMD: list[str] | None = None
 _SETUP_REPOSITORIES: dict[str, dict] = {}

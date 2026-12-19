@@ -41,23 +41,10 @@ fn planeBokehScale(planeZ: f32, dp: DepthParams, camBlur: f32) -> f32 {
 
 export const WGSL_BASE_PASS = /* wgsl */ `
 // Diagnostic visualization for the Inspect dropdown in Shot effects preview:
-// mode 1 = Smooth Warp Depth field, mode 2 = Signed Optical Focus (CoC) map, mode 3 = 3D Surface Normals + AO,
-// mode 4 = Clean Moebius background plate + reveal validity matte.
+// mode 1 = Smooth Warp Depth field, mode 2 = Signed Optical Focus (CoC) map, mode 3 = 3D Surface Normals + AO.
 fn renderDepthNormalDiagnostic(base: SceneResult, mode: i32, dp: DepthParams) -> SceneResult {
   var result = base;
   let tuv = base.px.tuv;
-  if (mode == 4) {
-    if (dp.hasDepth > 1.5 && textureDimensions(frontTex).x > 4u) {
-      let plate = textureSampleLevel(frontTex, texSampler, tuv, 0.0);
-      let matte = smoothstep(0.08, 0.55, plate.a);
-      let edge = smoothstep(0.05, 0.18, plate.a) * (1.0 - smoothstep(0.32, 0.65, plate.a));
-      let bgVis = mix(base.color.rgb * 0.42, plate.rgb, matte);
-      result.color = vec4f(mix(bgVis, vec3f(0.18, 0.94, 0.98), edge * 0.85), base.color.a);
-    } else {
-      result.color = vec4f(mix(base.color.rgb * 0.45, vec3f(0.82, 0.24, 0.56), 0.35), base.color.a);
-    }
-    return result;
-  }
   if (mode == 1) {
     let wTap = textureSampleLevel(backBgTex, texSampler, tuv, 0.0);
     let dW = select(0.0, wTap.r, wTap.a > 0.5);

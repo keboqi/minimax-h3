@@ -639,6 +639,27 @@ def synthesize_neck_shadow(body_inner: Image.Image, head_cx: float, neck_y: floa
     return Image.fromarray(out, mode="RGBA")
 
 
+def clean_part_rgba(rgba: np.ndarray, *, unmix: bool = True, bleed_thresh: float = 0.05) -> np.ndarray:
+    """Ink-preserving fringe unmixing + nearest-pixel RGB bleed for native-RGBA WebGL2 layers."""
+    from h3_app.imaging import edge_matte
+
+    arr = rgba.astype(np.uint8, copy=False)
+    rgb_f = arr[..., :3].astype(np.float32) / 255.0
+    alpha_f = arr[..., 3].astype(np.float32) / 255.0
+    if unmix and np.any((alpha_f > 0.05) & (alpha_f < 0.85)) and np.any(alpha_f >= 0.88):
+        cv2_mod = edge_matte.load_cv2()
+        band = (alpha_f > 0.05) & (alpha_f < 0.85)
+        unmixed = edge_matte.unmix_foreground(rgb_f, alpha_f, band, radius=4, cv2=cv2_mod)
+        rgb_f = np.where((alpha_f >= 0.85)[..., None], rgb_f, unmixed)
+    rgb_f = edge_matte.bleed_transparent_rgb(rgb_f, alpha_f, alpha_thresh=bleed_thresh)
+    out_rgb = np.where(
+        (alpha_f >= 0.85)[..., None],
+        arr[..., :3],
+        np.clip(np.round(rgb_f * 255.0), 0, 255).astype(np.uint8),
+    )
+    return np.dstack([out_rgb, arr[..., 3]])
+
+
 def pack_nextgen_bcpuppet(
     *,
     name: str,
@@ -646,6 +667,7 @@ def pack_nextgen_bcpuppet(
     canvas_size: tuple[int, int],
     part_sheets: dict[str, Image.Image],
     preview_base: Image.Image,
+    texture_format: str = "webp",
     warnings: list[str] | None = None,
     qa_info: dict[str, Any] | None = None,
 ) -> tuple[bytes, bytes]:
@@ -741,10 +763,17 @@ def pack_nextgen_bcpuppet(
         if not box:
             continue
         bx, by, bw, bh = box
-        crop = Image.fromarray(arr[by : by + bh, bx : bx + bw], mode="RGBA")
+        crop_arr = arr[by : by + bh, bx : bx + bw]
+        is_shadow = pid == "neck_shadow"
+        crop_arr = clean_part_rgba(crop_arr, unmix=not is_shadow, bleed_thresh=0.02 if is_shadow else 0.05)
+        crop = Image.fromarray(crop_arr, mode="RGBA")
         tbuf = io.BytesIO()
-        crop.save(tbuf, format="PNG")
-        tex_name = f"textures/{pid}.png"
+        if texture_format == "webp":
+            crop.save(tbuf, format="WEBP", quality=94, alpha_quality=100, method=4)
+            tex_name = f"textures/{pid}.webp"
+        else:
+            crop.save(tbuf, format="PNG")
+            tex_name = f"textures/{pid}.png"
         textures[tex_name] = tbuf.getvalue()
 
         # Assign anatomical pivot per part role.

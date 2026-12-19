@@ -614,32 +614,16 @@ test("single-shot effects edit supports AI enhance direction, auto-segment contr
 
   pass.open(shot);
 
-  const backgroundButton = label => walk(dialog).find(n => n.tag === "button" && text(n) === label);
-  await backgroundButton("Generate 3D background").onclick();
-  assert.deepEqual(calls.pop(), ["/project/video/effects/background", {
-    shot_id: "shot_1", image: "shot_1.jpg", enabled: true,
-  }]);
-  state.project.video.stills.shots[0].background_url = "/depth/shot_1.0123456789abcdef.moebius1.png";
-  state.project.video.stills.shots[0].background_status = "outdated";
-  state.project.video.stills.shots[0].background_outdated_reason = "segments_changed";
-  pass.render(true);
-  await backgroundButton("Regenerate 3D background").onclick();
-  assert.deepEqual(calls.pop(), ["/project/video/effects/background", {
-    shot_id: "shot_1", image: "shot_1.jpg", enabled: true, force: true,
-  }]);
-  await backgroundButton("Use standard fill").onclick();
-  assert.deepEqual(calls.pop(), ["/project/video/effects/background", {
-    shot_id: "shot_1", image: "shot_1.jpg", enabled: false,
-  }]);
+  const diagButton = label => walk(dialog).find(n => n.tag === "button" && text(n) === label);
   const diagnostics = () => walk(dialog).find(n => n["aria-label"] === "3D Look diagnostics");
-  assert.deepEqual(diagnostics().children.map(text), ["Final image", "Warp depth", "Focus map", "3D normals", "Clean plate"]);
-  diagnostics().onchange({target: {value: "4"}});
-  assert.ok(backgroundButton("3D Look: On"));
-  assert.ok(backgroundButton("Focus: Off").disabled);
+  assert.deepEqual(diagnostics().children.map(text), ["Final image", "Warp depth", "Focus map", "3D normals"]);
+  diagnostics().onchange({target: {value: "1"}});
+  assert.ok(diagButton("3D Look: On"));
+  assert.ok(diagButton("Focus: Off").disabled);
   diagnostics().onchange({target: {value: "0"}});
-  backgroundButton("Focus: On").onclick();
-  assert.ok(!backgroundButton("Focus: Off").disabled);
-  backgroundButton("Focus: Off").onclick();
+  diagButton("Focus: On").onclick();
+  assert.ok(!diagButton("Focus: Off").disabled);
+  diagButton("Focus: Off").onclick();
   assert.equal(calls.length, 0, "diagnostic and focus controls must not save shot changes");
 
   // Unsegmented shot offers "Segment shot" instead of "+ Add segment".
@@ -1236,8 +1220,6 @@ test("2.5D simulation shaders expose smooth heightfield, foreground cliff detect
   assert.ok(WGSL_PREP.includes("@group(0) @binding(4) var texC: texture_2d<f32>;"));
   assert.ok(WGSL.includes("if (tapN <= bgNear + 0.08)"));
   assert.ok(WGSL.includes("sampleHoleColor(tex, warpDepthTex"));
-  assert.ok(WGSL.includes("mapped.bgPlateUv"));
-  assert.ok(WGSL.includes("dp.hasDepth > 1.5"));
   assert.ok(webgpuSrc.includes("runPass(gpuWarpDepthDownPipeline"));
   assert.ok(webgpuSrc.includes("useSceneSeg ? sceneSeg?.view"));
 });

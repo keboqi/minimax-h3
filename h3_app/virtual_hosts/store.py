@@ -529,14 +529,26 @@ class PodcastAvatarStore:
             cand = self.custom_dir / f"{aid}{ext}"
             if cand.is_file() and cand.stat().st_size > 0:
                 return cand, mime
-        # Fallback: extract face.png or body.png from the custom .bcpuppet
+        # Fallback: extract face/body texture from the custom .bcpuppet (supports .webp and legacy .png)
         pkg = self.resolve_package_path(aid, download=False)
         with zipfile.ZipFile(pkg, "r") as zf:
-            for candidate in ("textures/face.png", "textures/face_base.png", "textures/body.png", "textures/body_inner.png"):
-                if candidate in zf.namelist():
-                    out_thumb = self.custom_dir / f"{aid}.png"
+            names = set(zf.namelist())
+            for candidate in (
+                "textures/face.webp",
+                "textures/face.png",
+                "textures/face_base.webp",
+                "textures/face_base.png",
+                "textures/body.webp",
+                "textures/body.png",
+                "textures/body_inner.webp",
+                "textures/body_inner.png",
+            ):
+                if candidate in names:
+                    ext = Path(candidate).suffix.lower()
+                    mime = "image/webp" if ext == ".webp" else "image/png"
+                    out_thumb = self.custom_dir / f"{aid}{ext}"
                     out_thumb.write_bytes(zf.read(candidate))
-                    return out_thumb, "image/png"
+                    return out_thumb, mime
         raise H3Error(f"No thumbnail found for avatar '{aid}'.")
 
     def read_model_json(self, avatar_id: str) -> dict[str, Any]:
@@ -637,7 +649,7 @@ class PodcastAvatarStore:
         try:
             with zipfile.ZipFile(io.BytesIO(puppet_bytes)) as zf:
                 for name in zf.namelist():
-                    if name.startswith("textures/") and name.endswith(".png"):
+                    if name.startswith("textures/") and name.lower().endswith((".png", ".webp")):
                         self._cached_small_texture(aid, zf, name)
         except (OSError, ValueError, KeyError, ImportError, zipfile.BadZipFile):
             return  # A cache failure must not fail an already completed build.

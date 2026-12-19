@@ -11,7 +11,7 @@ from uuid import uuid4
 from fastapi import Body, Request
 
 from h3_app.soundstage import effect_enhancement
-from h3_app.soundstage.geometry import background, layers as depth_layers
+from h3_app.soundstage.geometry import layers as depth_layers
 from h3_app.soundstage.results import planning_audio
 from h3_app.soundstage.visual_timing import shot_speech_cues
 from h3_app.errors import H3Error
@@ -787,98 +787,47 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
             r"([\w-]+\.(?:jpg|jpeg|png))\.[0-9a-f]{32}\.region_\d+\.png",
         )
 
-    @app.post(f"{api}/project/video/effects/background", include_in_schema=False)
+    @app.post(f"{api}/project/video/effects/audit-segments", include_in_schema=False)
     @guarded
-    def reconstruct_background(name: str, request: Request, body: dict = Body(...)):
-        if not has_gpu():
-            raise H3Error("Open Soundstage in Studio to change AI backgrounds.")
-        enabled = body.get("enabled")
-        if not isinstance(enabled, bool):
-            raise H3Error("Choose whether to enable the 3D background.")
-        force = bool(body.get("force"))
-        owner, session = owner_of(request), session_of(request)
-        runtime = export.deps.runtime_config()
+    def audit_segments(name: str, request: Request, body: dict = Body(default=None)):
+        owner_of(request)
+        from h3_app.soundstage.geometry import segment_audit
 
-        def work(run):
-            folder, items, _ = effect_inputs(name)
-            item = find_effect_shot(items, body)
-            if not item.get("depth_file"):
-                raise H3Error("Generate depth for this still first.")
-            if not enabled:
-                background.set_enabled(
-                    folder,
-                    item["image"],
-                    item["depth_file"],
-                    False,
-                    lambda: run.stop_requested,
-                    normal_file=item.get("normal_file"),
-                    regions=item.get("regions"),
-                )
-                if not run.stop_requested:
-                    run.status = "Using standard 3D Look fill."
-                return
-
-            def generate():
-                services = export.deps.generation_services()
-                info = background.set_enabled(
-                    folder,
-                    item["image"],
-                    item["depth_file"],
-                    True,
-                    lambda: run.stop_requested,
-                    services=services,
-                    runtime=runtime,
-                    normal_file=item.get("normal_file"),
-                    regions=item.get("regions"),
-                    force=force,
-                )
-                yield "3D background ready." if info.get("status") == "ready" else "3D background updated."
-
-            run_visual_job(run, owner, session, generate)
-            if not run.stop_requested:
-                run.status = "3D background ready."
-
-        return start_effect_job(
-            request,
-            name,
-            "background",
-            "Reconstructing 3D background with Moebius…" if enabled else "Switching background…",
-            work,
-        )
-
-    @app.post(f"{api}/project/video/effects/backgrounds", include_in_schema=False)
-    @guarded
-    def generate_backgrounds(name: str, request: Request, body: dict = Body(default=None)):
-        if not has_gpu():
-            raise H3Error("Open Soundstage in Studio to generate 3D backgrounds.")
-        payload = body if isinstance(body, dict) else {}
-        mode = str(payload.get("mode") or "missing_and_outdated")
-        if mode not in background.VALID_BATCH_MODES:
-            raise H3Error(f"Unsupported background batch mode: {mode}")
-        include_disabled = bool(payload.get("include_disabled"))
-        owner, session = owner_of(request), session_of(request)
-        runtime = export.deps.runtime_config()
-
-        def work(run):
-            folder, items, _ = effect_inputs(name)
-
-            def generate():
-                services = export.deps.generation_services()
-                background.generate_batch(
-                    folder,
-                    items,
-                    services,
-                    runtime,
-                    run,
-                    mode=mode,
-                    include_disabled=include_disabled,
-                )
-                yield run.status
-
-            run_visual_job(run, owner, session, generate)
-
-        label = "Refreshing outdated 3D backgrounds…" if mode == "outdated" else "Checking 3D backgrounds (Moebius)…"
-        return start_effect_job(request, name, "background", label, work)
+        req_body = body if isinstance(body, dict) else {}
+        target_shot_id = str(req_body.get("shot_id") or "").strip() or None
+        use_decision = bool(req_body.get("use_decision", False))
+        decision_key = str(req_body.get("gemini_api_key") or "").strip()
+        folder, items, _ = effect_inputs(name)
+        selected = [it for it in items if it.get("shot_id") == target_shot_id] if target_shot_id else items
+        if target_shot_id and not selected:
+            raise H3Error("This shot changed. Open its current effects and try again.")
+        shots_out = []
+        total_regions = 0
+        flagged_count = 0
+        decision_used_any = False
+        for it in selected:
+            regs = it.get("regions") or []
+            if not regs:
+                continue
+            _, rep = segment_audit.audit_shot_regions(
+                folder,
+                it["image"],
+                regs,
+                depth_file=it.get("depth_file"),
+                use_decision=use_decision,
+                api_key=decision_key,
+                write_sidecar=True,
+            )
+            total_regions += int(rep.get("total_regions") or 0)
+            flagged_count += int(rep.get("flagged_count") or 0)
+            decision_used_any = decision_used_any or bool(rep.get("decision_used"))
+            shots_out.append({"shot_id": it["shot_id"], **rep})
+        return {
+            "shots": shots_out,
+            "total_regions": total_regions,
+            "flagged_count": flagged_count,
+            "decision_used": decision_used_any,
+        }
 
     @app.post(f"{api}/project/video/effects/layers", include_in_schema=False)
     @guarded
@@ -902,10 +851,6 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
     @app.get(f"{api}/video/effect-layer", include_in_schema=False)
     def effect_depth_layer(name: str, file: str, request: Request):
         return serve_sidecar_png(name, file, request, effect_depth.DEPTH_FOLDER, depth_layers.LAYER_FILE_PATTERN)
-
-    @app.get(f"{api}/video/effect-background", include_in_schema=False)
-    def effect_background(name: str, file: str, request: Request):
-        return serve_sidecar_png(name, file, request, effect_depth.DEPTH_FOLDER, background.PLATE_PATTERN)
 
     @app.get(f"{api}/video/effect-depth", include_in_schema=False)
     def effect_depth_map(name: str, file: str, request: Request):

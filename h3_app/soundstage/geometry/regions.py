@@ -326,6 +326,9 @@ def describe(region, depth=None, *, is_person: bool = False):
     row = ("upper", "middle", "lower")[min(2, int((y0 + y1) * 1.5))]
     role = "character" if is_person else (region.get("role") or classify_region_role(region.get("label")))
     described = {key: region[key] for key in ("id", "label", "box")} | {"position": f"{row} {column}", "role": role}
+    for key in ("verify_score", "audit_score", "flagged", "defects"):
+        if key in region:
+            described[key] = region[key]
     if depth is None:
         for key in ("depth_m", "depth_band"):
             if key in region:
@@ -1077,30 +1080,44 @@ def _add_grounded_still(job, services, graph, checkpoint, prefix, stem, output_f
                 regions.append(entry)
 
             check_cancelled()
+            audit_report = None
             if verify_masks and regions:
-                from h3_app.soundstage.region_grounding import verify_region_masks
+                from h3_app.soundstage.geometry.depth import DEPTH_FOLDER
+                from h3_app.soundstage.geometry.segment_audit import audit_shot_regions, write_audit_report
 
-                overlay_path = render_regions_preview(path, scratch, regions, scratch / "verify.png")
-                if overlay_path is not None:
-                    scores = verify_region_masks(overlay_path, regions, api_key=api_key)
-                    if scores:
-                        kept = []
-                        rejected_ids = set()
-                        for reg in regions:
-                            sc = scores.get(reg["id"])
-                            if sc is not None and sc < min_verify_prob:
-                                rejected_ids.add(reg["id"])
-                                continue
-                            if sc is not None:
-                                reg = {**reg, "verify_score": sc}
-                            kept.append(reg)
-                        for item_entry in report_items:
-                            rid = item_entry.get("region_id")
-                            if rid in scores:
-                                item_entry["verify_score"] = scores[rid]
-                            if rid in rejected_ids:
-                                item_entry["status"] = "rejected_verify"
-                        regions = kept
+                depth_file = None
+                depth_dir = folder / DEPTH_FOLDER
+                if depth_dir.is_dir():
+                    candidates = sorted(
+                        (p for p in depth_dir.iterdir() if p.name.startswith(f"{path.name}.") and p.name.endswith(".depth.png")),
+                        key=lambda p: p.stat().st_mtime_ns,
+                        reverse=True,
+                    )
+                    if candidates:
+                        depth_file = candidates[0].name
+                # Score and flag defective masks instead of deleting them.
+                regions, audit_report = audit_shot_regions(
+                    folder,
+                    path.name,
+                    regions,
+                    depth_file=depth_file,
+                    mask_dir=scratch,
+                    use_decision=True,
+                    api_key=api_key,
+                    write_sidecar=False,
+                )
+                audit_by_id = {reg["id"]: reg for reg in regions}
+                for item_entry in report_items:
+                    rid = item_entry.get("region_id")
+                    audited_reg = audit_by_id.get(rid)
+                    if audited_reg is None:
+                        continue
+                    item_entry["verify_score"] = audited_reg.get("verify_score")
+                    item_entry["audit_score"] = audited_reg.get("audit_score")
+                    item_entry["flagged"] = bool(audited_reg.get("flagged"))
+                    item_entry["defects"] = list(audited_reg.get("defects") or ())
+                if audit_report is not None:
+                    write_audit_report(folder, path.name, audit_report)
 
             for reg in regions:
                 (scratch / reg["mask"]).replace(manifest.parent / reg["mask"])
@@ -1116,7 +1133,8 @@ def _add_grounded_still(job, services, graph, checkpoint, prefix, stem, output_f
                 "matched": [it["label"] for it in report_items if it["status"] == "matched"],
                 "missed": [it["label"] for it in report_items if it["status"] == "missed"],
                 "duplicates": [it["label"] for it in report_items if it["status"] == "duplicate"],
-                "rejected_verify": [it["label"] for it in report_items if it["status"] == "rejected_verify"],
+                "flagged_verify": [it["label"] for it in report_items if it.get("flagged")],
+                "rejected_verify": [],
             }
             report_tmp = scratch / "grounding.json"
             report_tmp.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")

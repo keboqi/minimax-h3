@@ -337,7 +337,7 @@ def test_nextgen_nb3_multilayer_pipeline_and_unified_store_roundtrip(tmp_path: P
     rev, prev_model, prev_imgs = store.preview_textures(entry["id"], expressions=False)
     assert rev
     assert prev_model["rig_type"] == "mesh_webgl2"
-    assert "textures/face_base.png" in prev_imgs
+    assert "textures/face_base.webp" in prev_imgs
 
     # Rebundling from saved native-RGBA sources works without any API calls
     rebundled = creator.rebundle_avatar_from_sources(avatar_store=store, avatar_id=entry["id"])

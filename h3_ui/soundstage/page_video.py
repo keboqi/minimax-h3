@@ -28,7 +28,7 @@ from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 
 from h3_app.soundstage import effect_enhancement, voice_looks
-from h3_app.soundstage.geometry import background, layers as depth_layers
+from h3_app.soundstage.geometry import layers as depth_layers
 from h3_app.soundstage.hyperframes import (
     PLANNED_VIDEO_POLICIES,
     SHOT_MODE_LABELS,
@@ -518,24 +518,6 @@ def stills_payload(
                             for entry in layer_info["layers"]
                         ],
                     }
-                bg_info = background.inspect_plate(
-                    folder,
-                    item["image"],
-                    depth_png,
-                    normal_file=normal_png,
-                    regions=bg_regions,
-                    dir_names=depth_names,
-                )
-                shot["background_status"] = bg_info["status"]
-                if bg_info["reason"]:
-                    shot["background_outdated_reason"] = bg_info["reason"]
-                if bg_info["mask_source"]:
-                    shot["background_mask_source"] = bg_info["mask_source"]
-                if bg_info["disabled"]:
-                    shot["background_disabled"] = True
-                if bg_info["file"]:
-                    shot["background_file"] = bg_info["file"]
-                    shot["background_url"] = background.plate_url(name, bg_info["file"])
         shots.append(shot)
     # Merge any pure HyperFrame ("motion") shots from the plan that have no still image in record.
     extra_motion = [

@@ -34,6 +34,7 @@ from uuid import uuid4
 from PIL import Image
 
 from h3_app.errors import H3Error
+from h3_app.imaging import edge_matte as _matte
 from h3_app.jobs import check_cancelled
 from h3_app.soundstage.effect_enhancement import revision
 from h3_app.soundstage.effect_regions import MASK_FOLDER, classify_region_role
@@ -42,7 +43,7 @@ from .depth import DEPTH_FOLDER
 _LOG = logging.getLogger(__name__)
 
 LAYERS_VERSION = 1
-ALGO_VERSION = 2
+ALGO_VERSION = 3
 MANIFEST_SUFFIX = ".layers1.json"
 LAYER_FILE_PATTERN = r"([\w-]+\.(?:jpg|jpeg|png))\.[0-9a-f]{16}\.(?:l[0-2]|ldepth)\.(?:webp|png)"
 _LAYER_RE = re.compile(LAYER_FILE_PATTERN)
@@ -280,160 +281,15 @@ def inspect_layers(
     }
 
 
-def _load_cv2():
-    try:
-        import cv2
-        return cv2
-    except ImportError:
-        return None
-
-
-def _box_filter(arr, r: int, cv2):
-    if cv2 is not None:
-        return cv2.boxFilter(arr, -1, (2 * r + 1, 2 * r + 1), borderType=cv2.BORDER_REFLECT_101)
-    from scipy import ndimage
-    return ndimage.uniform_filter(arr, size=2 * r + 1, mode="reflect")
-
-
-def _dilate_ellipse(mask_bool, radius: int, cv2):
-    import numpy as np
-    if radius <= 0 or not mask_bool.any():
-        return mask_bool.copy()
-    if cv2 is not None:
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
-        return cv2.dilate(mask_bool.astype(np.uint8), k) > 0
-    from scipy import ndimage
-    return ndimage.distance_transform_edt(~mask_bool) <= float(radius)
-
-
-def _erode_ellipse(mask_bool, radius: int, cv2):
-    import numpy as np
-    if radius <= 0 or mask_bool.all() or not mask_bool.any():
-        return mask_bool.copy()
-    if cv2 is not None:
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
-        return cv2.erode(mask_bool.astype(np.uint8), k) > 0
-    from scipy import ndimage
-    return ndimage.distance_transform_edt(mask_bool) > float(radius)
-
-
-def _gaussian_blur(arr, sigma: float, cv2):
-    if cv2 is not None:
-        return cv2.GaussianBlur(arr, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    from scipy import ndimage
-    return ndimage.gaussian_filter(arr, sigma=sigma, mode="reflect")
-
-
-def _color_guided_filter(I_rgb, p, r: int = 2, eps: float = 3e-4, cv2=None):
-    """He et al. 2013 RGB color guided filter (float32, I_rgb and p in [0, 1])."""
-    import numpy as np
-
-    I = I_rgb.astype(np.float32)
-    p = p.astype(np.float32)
-    Ir, Ig, Ib = I[..., 0], I[..., 1], I[..., 2]
-
-    mean_Ir = _box_filter(Ir, r, cv2)
-    mean_Ig = _box_filter(Ig, r, cv2)
-    mean_Ib = _box_filter(Ib, r, cv2)
-    mean_p = _box_filter(p, r, cv2)
-
-    cov_rp = _box_filter(Ir * p, r, cv2) - mean_Ir * mean_p
-    cov_gp = _box_filter(Ig * p, r, cv2) - mean_Ig * mean_p
-    cov_bp = _box_filter(Ib * p, r, cv2) - mean_Ib * mean_p
-
-    rr = _box_filter(Ir * Ir, r, cv2) - mean_Ir * mean_Ir + eps
-    rg = _box_filter(Ir * Ig, r, cv2) - mean_Ir * mean_Ig
-    rb = _box_filter(Ir * Ib, r, cv2) - mean_Ir * mean_Ib
-    gg = _box_filter(Ig * Ig, r, cv2) - mean_Ig * mean_Ig + eps
-    gb = _box_filter(Ig * Ib, r, cv2) - mean_Ig * mean_Ib
-    bb = _box_filter(Ib * Ib, r, cv2) - mean_Ib * mean_Ib + eps
-
-    c00 = gg * bb - gb * gb
-    c01 = rb * gb - rg * bb
-    c02 = rg * gb - rb * gg
-    c11 = rr * bb - rb * rb
-    c12 = rg * rb - rr * gb
-    c22 = rr * gg - rg * rg
-    det = rr * c00 + rg * c01 + rb * c02
-    inv_det = 1.0 / np.maximum(det, 1e-10)
-
-    ar = (c00 * cov_rp + c01 * cov_gp + c02 * cov_bp) * inv_det
-    ag = (c01 * cov_rp + c11 * cov_gp + c12 * cov_bp) * inv_det
-    ab = (c02 * cov_rp + c12 * cov_gp + c22 * cov_bp) * inv_det
-    b = mean_p - ar * mean_Ir - ag * mean_Ig - ab * mean_Ib
-
-    q = _box_filter(ar, r, cv2) * Ir + _box_filter(ag, r, cv2) * Ig + _box_filter(ab, r, cv2) * Ib + _box_filter(b, r, cv2)
-    return np.clip(q, 0.0, 1.0)
-
-
-def _nearest_value_fill(arr, valid_mask):
-    import numpy as np
-    from scipy import ndimage
-
-    if valid_mask.all():
-        return arr.copy()
-    if not valid_mask.any():
-        return np.zeros_like(arr)
-    _, indices = ndimage.distance_transform_edt(~valid_mask, return_indices=True)
-    return arr[tuple(indices)]
-
-
-def _build_soft_alpha(rgb, hard_mask, band_radius: int = 1, gf_r: int = 2, gf_eps: float = 3e-4, cv2=None):
-    import numpy as np
-
-    dil = _dilate_ellipse(hard_mask, band_radius, cv2)
-    ero = _erode_ellipse(hard_mask, band_radius, cv2)
-    band = dil & (~ero)
-    if not band.any():
-        return hard_mask.astype(np.float32), band
-    raw = hard_mask.astype(np.float32)
-    q = _color_guided_filter(rgb, raw, r=gf_r, eps=gf_eps, cv2=cv2)
-    q_sharp = np.clip((q - 0.15) / 0.70, 0.0, 1.0)
-    alpha = np.where(ero, 1.0, np.where(dil, q_sharp, 0.0)).astype(np.float32)
-    return alpha, band
-
-
-def _unmix_foreground(rgb, alpha, band_mask, radius: int = 4, cv2=None):
-    """Ink-preserving unmixing: solid & dark ink pixels (alpha >= 0.85) stay 100% original RGB."""
-    import numpy as np
-
-    F_out = rgb.copy()
-    semi = band_mask & (alpha > 0.05) & (alpha < 0.85)
-    if not semi.any():
-        return F_out
-    fg_sure = alpha >= 0.88
-    bg_sure = alpha <= 0.08
-    if not fg_sure.any() or not bg_sure.any():
-        return F_out
-
-    w_fg = fg_sure.astype(np.float32)
-    w_bg = bg_sure.astype(np.float32)
-    den_fg = _box_filter(w_fg, radius, cv2)
-    den_bg = _box_filter(w_bg, radius, cv2)
-
-    F_est = np.empty_like(rgb)
-    B_est = np.empty_like(rgb)
-    for c in range(3):
-        F_est[..., c] = _box_filter(rgb[..., c] * w_fg, radius, cv2) / np.maximum(den_fg, 1e-4)
-        B_est[..., c] = _box_filter(rgb[..., c] * w_bg, radius, cv2) / np.maximum(den_bg, 1e-4)
-
-    F_near = _nearest_value_fill(rgb, fg_sure)
-    B_near = _nearest_value_fill(rgb, bg_sure)
-    F_est = np.where((den_fg > 0.05)[..., None], F_est, F_near)
-    B_est = np.where((den_bg > 0.05)[..., None], B_est, B_near)
-
-    diff_b = np.abs(rgb - B_est).max(axis=2)
-    active = semi & (diff_b > 0.04)
-    if not active.any():
-        return F_out
-
-    a = alpha[..., None]
-    unmixed = np.clip((rgb - (1.0 - a) * B_est) / np.maximum(a, 0.25), 0.0, 1.0)
-    conf = np.clip((alpha - 0.10) / 0.50, 0.0, 1.0)
-    w_unmix = np.clip((0.85 - alpha) / 0.35, 0.0, 1.0)
-    F_band = conf[..., None] * unmixed + (1.0 - conf[..., None]) * F_est
-    F_blend = F_band * w_unmix[..., None] + rgb * (1.0 - w_unmix[..., None])
-    return np.where(active[..., None], F_blend, F_out)
+_load_cv2 = _matte.load_cv2
+_box_filter = _matte.box_filter
+_dilate_ellipse = _matte.dilate_ellipse
+_erode_ellipse = _matte.erode_ellipse
+_gaussian_blur = _matte.gaussian_blur
+_color_guided_filter = _matte.color_guided_filter
+_nearest_value_fill = _matte.nearest_value_fill
+_build_soft_alpha = _matte.build_soft_alpha
+_unmix_foreground = _matte.unmix_foreground
 
 
 def _smooth_layer_depth(d_norm, valid_mask, cv2=None):
@@ -603,12 +459,6 @@ def split_layers_auto(d_rep, regions: Sequence[dict], hero_inv_d: float, *, cv2=
     t_bg_hero = _find_histogram_valley(d_rep[ring_out], ring_bg_d, hero_inv_d, cv2=cv2)
     t_bg_hero = float(np.clip(t_bg_hero, ring_bg_d + 0.25 * hero_gap, ring_bg_d + 0.55 * hero_gap))
 
-    near_zone = _dilate_ellipse(hero_anchor, 24, cv2)
-    fg_raw = ((d_rep > t_bg_hero) & near_zone) | hero_anchor
-    lbl_fg, _ = ndimage.label(fg_raw)
-    keep_fg = set(np.unique(lbl_fg[hero_anchor & fg_raw])) - {0}
-    fg_all = np.isin(lbl_fg, list(keep_fg))
-
     l2_mask = np.zeros((H, W), dtype=bool)
     l2_reasons = []
     l1_ref_d = hero_inv_d
@@ -639,6 +489,27 @@ def split_layers_auto(d_rep, regions: Sequence[dict], hero_inv_d: float, *, cv2=
             if ys.mean() >= H * 0.68:
                 l2_mask |= comp
                 l2_reasons.append(f"ledge(>{ledge_thresh:.2f},cov={comp.mean():.3f})")
+
+    # Extract connected Depth Pro 2 foreground silhouette overlapping hero_anchor (excluding L2 ledges)
+    # without the old 24px clip so truncated SAM character masks (e.g. missing face/eye/hair) are rescued.
+    def _connected_fg(thresh: float, cap_mask=None):
+        cand = ((d_rep > thresh) & (~l2_mask))
+        if cap_mask is not None:
+            cand &= cap_mask
+        cand |= (hero_anchor & (~l2_mask))
+        lbl_fg, _ = ndimage.label(cand)
+        keep_fg = set(np.unique(lbl_fg[hero_anchor & cand])) - {0}
+        return np.isin(lbl_fg, list(keep_fg)) | hero_anchor
+
+    max_fg_px = max(hero_anchor.sum() * 2.5, hero_anchor.sum() + total_px * 0.16)
+    fg_connected = _connected_fg(t_bg_hero)
+    if fg_connected.mean() > 0.85 or fg_connected.sum() > max_fg_px:
+        t_tight = max(t_bg_hero, ring_bg_d + 0.50 * hero_gap)
+        fg_connected = _connected_fg(t_tight)
+        if fg_connected.mean() > 0.85 or fg_connected.sum() > max_fg_px:
+            wide_halo = _dilate_ellipse(hero_anchor, 96, cv2)
+            fg_connected = _connected_fg(t_tight, cap_mask=wide_halo)
+    fg_all = fg_connected
 
     if l2_mask.any() and (fg_all & (~l2_mask)).sum() < total_px * 0.01:
         l2_mask[:] = False

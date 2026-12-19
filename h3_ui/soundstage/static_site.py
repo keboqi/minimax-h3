@@ -163,7 +163,7 @@ def build_site(target, *, title, audio, video, timeline, dialogue, folder, runti
                     html = html.replace(clip, urls[clip])
                 shot["hyperframe_url"] = f"scene-{i}.html"
                 archive.writestr(shot["hyperframe_url"], html, compress_type=ZIP_DEFLATED)
-            for key in ("url", "depth_url", "normal_url", "background_url", "video_url"):
+            for key in ("url", "depth_url", "normal_url", "video_url"):
                 if shot.get(key):
                     shot[key] = urls[shot[key]]
             for layer in shot.get("effect_layers", []):
@@ -175,7 +175,7 @@ def build_site(target, *, title, audio, video, timeline, dialogue, folder, runti
                                if region.get("url") in urls]
             if shot.get("video"):
                 shot["video"] = {k: shot["video"][k] for k in ("enabled", "state", "rect", "window") if k in shot["video"]}
-            for key in ("beat", "hyperframe", "depth_file", "normal_file", "background_file"):
+            for key in ("beat", "hyperframe", "depth_file", "normal_file"):
                 shot.pop(key, None)
         sounds = timeline.get("sounds") or []
         speakers = [

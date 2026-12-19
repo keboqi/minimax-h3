@@ -224,26 +224,41 @@ def _chroma_key_rgba(rgb: np.ndarray, *, mode: str = "balanced") -> tuple[np.nda
             except Exception:
                 bg_mask = bg_mask | enclosed_core
 
-    # Soft anti-aliased edge ramp on the border around bg_mask + thorough green halo despill.
+    # Ink-preserving RGB-guided sub-pixel alpha + algebraic unmixing + strict alpha<=0.05 RGB bleed.
     fg_mask = ~bg_mask
-    alpha_f = fg_mask.astype(np.float32)
+    rgb_f = rgb.astype(np.float32) / 255.0
+    from h3_app.imaging import edge_matte
+
+    cv2_mod = edge_matte.load_cv2()
+    alpha_f, band_mask = edge_matte.build_soft_alpha(
+        rgb_f, fg_mask, band_radius=1, gf_r=2, gf_eps=3e-4, cv2=cv2_mod
+    )
     edge_band = fg_mask & _dilate_mask(bg_mask, size=edge_sz)
     if bg_is_green and np.any(edge_band):
         spill = np.clip((green_dom - spill_off) / spill_div, 0.0, 1.0)
-        alpha_f[edge_band] = np.clip(1.0 - spill[edge_band], 0.0, 1.0)
-        # Drop near-zero wispy green fringe cleanly to 0
+        spill_alpha = np.clip(1.0 - spill, 0.0, 1.0)
+        # Intersect guided alpha cleanly with green-spill drop so wispy chroma fringe vanishes.
+        alpha_f[edge_band] = np.minimum(alpha_f[edge_band], spill_alpha[edge_band])
         drop_floor = 0.18 if clean_mode == "aggressive_despill" else 0.12
         alpha_f[edge_band & (alpha_f < drop_floor)] = 0.0
-    alpha = (alpha_f * 255.0).astype(np.uint8)
-
-    out_rgb = rgb.copy()
+        band_mask = band_mask | (edge_band & (alpha_f > 0.05) & (alpha_f < 0.85))
+    # Preserve solid foreground & dark ink lines (alpha >= 0.85) bit-exact while unmixing fringe.
+    unmixed_f = edge_matte.unmix_foreground(
+        rgb_f, alpha_f, band_mask, radius=4, bg_color=(bg / 255.0), cv2=cv2_mod
+    )
+    out_rgb_f = np.where((alpha_f >= 0.85)[..., None], rgb_f, unmixed_f)
     if bg_is_green:
-        despill_band = _dilate_mask(bg_mask, size=despill_sz) & (green_dom > 2.0)
+        # Subtle green-channel despill strictly on semi-transparent green-dominant edge pixels.
+        despill_band = _dilate_mask(bg_mask, size=despill_sz) & (green_dom > 2.0) & (alpha_f < 0.85)
         if np.any(despill_band):
-            rb_cap = np.maximum(r[despill_band], b[despill_band])
+            rb_cap = np.maximum(out_rgb_f[despill_band, 0], out_rgb_f[despill_band, 2])
             if clean_mode == "aggressive_despill":
                 rb_cap = rb_cap * 0.96
-            out_rgb[despill_band, 1] = np.minimum(out_rgb[despill_band, 1], rb_cap.astype(np.uint8))
+            out_rgb_f[despill_band, 1] = np.minimum(out_rgb_f[despill_band, 1], rb_cap)
+    # Bleed foreground RGB into transparent pixels (alpha <= 0.05) so bilinear filtering never pulls green/black.
+    out_rgb_f = edge_matte.bleed_transparent_rgb(out_rgb_f, alpha_f, alpha_thresh=0.05)
+    alpha = np.clip(np.round(alpha_f * 255.0), 0, 255).astype(np.uint8)
+    out_rgb = np.where((alpha_f >= 0.85)[..., None], rgb, np.clip(np.round(out_rgb_f * 255.0), 0, 255).astype(np.uint8))
     return out_rgb, alpha
 
 
@@ -422,11 +437,26 @@ def _bbox_of(mask: np.ndarray, pad: int = 4) -> tuple[int, int, int, int] | None
     return (x0, y0, x1 - x0, y1 - y0)
 
 
-def _crop_rgba_png(rgb: np.ndarray, alpha: np.ndarray, bbox: tuple[int, int, int, int]) -> bytes:
+def _crop_rgba_png(
+    rgb: np.ndarray,
+    alpha: np.ndarray,
+    bbox: tuple[int, int, int, int],
+    *,
+    texture_format: str = "png",
+) -> bytes:
     x, y, w, h = bbox
-    rgba = np.dstack([rgb[y : y + h, x : x + w], alpha[y : y + h, x : x + w]])
+    crop_rgb = rgb[y : y + h, x : x + w]
+    crop_a = alpha[y : y + h, x : x + w]
+    if np.any(crop_a > 12) and np.any(crop_a <= 12):
+        from h3_app.imaging import edge_matte
+
+        crop_rgb = edge_matte.bleed_transparent_rgb(crop_rgb, crop_a, alpha_thresh=12.0 / 255.0)
+    rgba = np.dstack([crop_rgb, crop_a])
     buf = io.BytesIO()
-    Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
+    if texture_format == "webp":
+        Image.fromarray(rgba, mode="RGBA").save(buf, format="WEBP", quality=94, alpha_quality=100, method=4)
+    else:
+        Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
     return buf.getvalue()
 
 
@@ -740,18 +770,20 @@ def _components_touching_seed(raw_mask: np.ndarray, seed_mask: np.ndarray, *, br
 
 
 def _inpaint_skin_region(rgb: np.ndarray, hole_mask: np.ndarray, skin_mask: np.ndarray) -> np.ndarray:
-    """Fill `hole_mask` (e.g. eyes or mouth on face.png) with smooth local skin sampled from its border ring."""
+    """Fill `hole_mask` (e.g. brows, eyes, mouth on face.png) via narrow-band INPAINT_NS seeded from skin."""
     if not np.any(hole_mask):
         return rgb
-    ring = _dilate_mask(hole_mask, size=15) & (~hole_mask) & skin_mask
-    if not np.any(ring):
-        ring = skin_mask & (~hole_mask)
-    if not np.any(ring):
+    seed_mask = skin_mask & (~hole_mask)
+    if not np.any(seed_mask):
         return rgb
-    skin_col = np.median(rgb[ring], axis=0).astype(np.float32)
-    blend = _feather_mask(_dilate_mask(hole_mask, size=5), radius=3).astype(np.float32) / 255.0
-    out = rgb.astype(np.float32)
-    out = out * (1.0 - blend[:, :, None]) + skin_col[None, None, :] * blend[:, :, None]
+    from h3_app.imaging import edge_matte
+
+    fill_mask = _dilate_mask(hole_mask, size=5)
+    filled = edge_matte.inpaint_narrow_band(
+        rgb, fill_mask, valid_seed_mask=seed_mask, inpaint_radius=7
+    )
+    blend = _feather_mask(fill_mask, radius=3).astype(np.float32) / 255.0
+    out = rgb.astype(np.float32) * (1.0 - blend[:, :, None]) + filled.astype(np.float32) * blend[:, :, None]
     return np.clip(out, 0, 255).astype(np.uint8)
 
 

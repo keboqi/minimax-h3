@@ -250,20 +250,6 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         expected_sha256="ce7c15417e9105c2ace7b4272e2cc69e36940921211eb7fa05d4d0bb03f0a00c",
         revision="338f3b634fe6f67af2481d74e923542ff994c57d",
     ),
-    "soundstage_moebius_places2": ModelSpec(
-        "hustvl/Moebius", "moebius", "ft_places2/diffusion_pytorch_model.bin",
-        "Moebius 0.22B Background Inpainting (Places2) · Soundstage",
-        local_filename="moebius_places2.bin",
-        expected_sha256="6525afb888e55f9b5c74fa0a5d19ca0762d720d6c716fb0f8422fbeb6868a09a",
-        revision="084ddbf609ca74d06ed3e2552341c52825415a5b",
-    ),
-    "soundstage_moebius_vae": ModelSpec(
-        "hustvl/PixelHacker", "moebius", "vae/diffusion_pytorch_model.bin",
-        "Moebius SD VAE · Soundstage",
-        local_filename="moebius_vae.bin",
-        expected_sha256="a59d7ea697f2942d22002dc3469e8c53db807a6b78f7f5ec03bd4c1f70f98efe",
-        revision="b4d6c8e8fcb428b617c8d31c4be35dcd3bfeefe8",
-    ),
     "face_yolov8m": ModelSpec(
         "Bingsu/adetailer", "ultralytics/bbox", "face_yolov8m.pt",
         "ADetailer · YOLOv8m face detector",
@@ -1718,12 +1704,6 @@ SOUNDSTAGE_NORMAL_MODEL_LABELS = {
     SOUNDSTAGE_MOGE3_MODEL: "MoGe-3 Giant (~5.0 GB, best quality)",
 }
 DEFAULT_SOUNDSTAGE_NORMAL_MODEL = SOUNDSTAGE_MOGE3_MODEL
-SOUNDSTAGE_MOEBIUS_MODEL_KEY = "soundstage_moebius_places2"
-SOUNDSTAGE_MOEBIUS_VAE_KEY = "soundstage_moebius_vae"
-SOUNDSTAGE_MOEBIUS_MODEL_KEYS = (
-    SOUNDSTAGE_MOEBIUS_MODEL_KEY,
-    SOUNDSTAGE_MOEBIUS_VAE_KEY,
-)
 TURBO_FUSION_MODEL_KEYS = (
     "turbo_fusion_4step_full_lora",
     "turbo_fusion_8step_full_lora",
@@ -1738,7 +1718,6 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     *SOUNDSTAGE_DEPTH_MODEL_KEYS.values(),
     SOUNDSTAGE_DEPTH_FOCAL_KEY,
     *(k for k in SOUNDSTAGE_NORMAL_MODEL_KEYS.values() if k not in SOUNDSTAGE_DEPTH_MODEL_KEYS.values()),
-    *SOUNDSTAGE_MOEBIUS_MODEL_KEYS,
     "remake_swap_lora",
     "remake_edit_lora",
     *FLUX3_MODEL_KEYS,

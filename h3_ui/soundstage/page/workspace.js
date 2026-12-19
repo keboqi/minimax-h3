@@ -2449,7 +2449,6 @@ export function startWorkspace() {
     generateDepth,
     generateNormal,
     generateLayers: (mode = "missing_and_outdated") => videoCall("/project/video/effects/layers", {mode}),
-    generateBackgrounds: (mode = "missing_and_outdated") => videoCall("/project/video/effects/backgrounds", {mode}),
     generateVideos,
     saveVideoToMedia,
     openDrawing,

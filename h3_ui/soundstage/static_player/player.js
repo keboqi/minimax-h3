@@ -112,7 +112,7 @@ async function restoreParts(scene) {
     statusEl.textContent = "Loading images…";
     const url = await mediaUrl(path, part);
     for (const shot of scene.shots) {
-      for (const key of ["url", "video_url", "depth_url", "normal_url", "background_url"]) {
+      for (const key of ["url", "video_url", "depth_url", "normal_url"]) {
         if (shot[key] === path) shot[key] = url;
       }
       for (const layer of shot.effect_layers || []) {

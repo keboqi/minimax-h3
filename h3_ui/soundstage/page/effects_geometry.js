@@ -569,13 +569,7 @@ fn sampleScene(
   var rgb: vec3f;
   let depthDims = vec2i(textureDimensions(depthTex));
   if (revealedHole) {
-    let holeFallback = sampleHoleColor(tex, warpDepthTex, tuv, mapped.bgUv, mapped.dBg);
-    if (dp.hasDepth > 1.5 && textureDimensions(plateTex).x > 4u) {
-      let plate = textureSampleLevel(plateTex, texSampler, mapped.bgPlateUv, 0.0);
-      rgb = mix(holeFallback, plate.rgb, smoothstep(0.15, 0.70, plate.a));
-    } else {
-      rgb = holeFallback;
-    }
+    rgb = sampleHoleColor(tex, warpDepthTex, tuv, mapped.bgUv, mapped.dBg);
   } else {
     rgb = sampleRgbWithCa(tex, tuv, radial, dist.z);
     if (allowCrisp) {

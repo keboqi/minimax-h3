@@ -607,7 +607,6 @@ const dissolveCanvases = new WeakMap();
 const maskImages = new Map();
 const depthImages = new Map();
 const normalImages = new Map();
-const backgroundImages = new Map();
 const layerImages = new Map();
 const stackBuffers = new WeakMap();
 
@@ -619,7 +618,6 @@ const readyPoolImage = (pool, url) => {
 };
 const readyDepthImage = (url) => readyPoolImage(depthImages, url);
 const readyNormalImage = (url) => readyPoolImage(normalImages, url);
-const readyBackgroundImage = (url) => readyPoolImage(backgroundImages, url);
 const readyLayerImage = (url) => readyPoolImage(layerImages, url);
 
 function resolveReadyDepthLayers(dl) {
@@ -728,10 +726,6 @@ export function preloadEffectDepths(shots) {
 
 export function preloadEffectNormals(shots) {
   return preloadImagePool(normalImages, (shots || []).map((shot) => shot?.normal_url), { swallowErrors: true });
-}
-
-export function preloadEffectBackgrounds(shots) {
-  return preloadImagePool(backgroundImages, (shots || []).map((shot) => shot?.background_url), { swallowErrors: true });
 }
 
 export function preloadEffectLayers(shots) {
@@ -955,13 +949,6 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
   const backNormalImage = fading ? readyNormalImage(scene?.backNormalUrl) : null;
   const depthLayers = resolveReadyDepthLayers(scene?.depthLayers);
   const backDepthLayers = fading ? resolveReadyDepthLayers(scene?.backDepthLayers) : null;
-  // Keep Moebius plates optional/off by default; never bind when clean depth layers are active.
-  const plateImage = (!depthLayers && scene?.backgroundEnabled === true)
-    ? (readyBackgroundImage(scene?.backgroundUrl) || scene?.plateImage || null)
-    : null;
-  const backPlateImage = (fading && !backDepthLayers && scene?.backBackgroundEnabled === true)
-    ? (readyBackgroundImage(scene?.backBackgroundUrl) || scene?.backPlateImage || null)
-    : null;
 
   const ptrActive = pointerEngaged(scene?.pointer);
   const transition = scene?.transition || "dissolve";
@@ -1007,8 +994,6 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
       backNormalImage,
       depthLayers,
       backDepthLayers,
-      plateImage,
-      backPlateImage,
       regionAssets: attachRegionAssets(scene?.regions),
       backRegionAssets: fading ? attachRegionAssets(scene?.backRegions) : null,
       layers: attachLayerAssets(scene?.layers ?? fullFrame(effects)),
@@ -1048,8 +1033,6 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     backNormalImage,
     depthLayers,
     backDepthLayers,
-    plateImage,
-    backPlateImage,
     regionAssets: attachRegionAssets(scene?.regions),
     backRegionAssets: fading ? attachRegionAssets(scene?.backRegions) : null,
     rackActive: Boolean(!scene.focusOff && (effects?.includes?.("rack_focus") || effects?.includes?.("dolly_focus"))),
@@ -1146,6 +1129,5 @@ export function preloadShotAssets(shots) {
   if (list.some(s => s.depth_url)) tasks.push(preloadEffectDepths(list));
   if (list.some(s => s.normal_url)) tasks.push(preloadEffectNormals(list));
   if (list.some(s => s.depth_layers?.depth_url)) tasks.push(preloadEffectLayers(list));
-  if (list.some(s => !s.depth_layers && s.background_enabled === true && s.background_url)) tasks.push(preloadEffectBackgrounds(list));
   return tasks.length ? Promise.all(tasks) : Promise.resolve();
 }

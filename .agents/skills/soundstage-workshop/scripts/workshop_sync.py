@@ -598,27 +598,6 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     )
     print(f"  Bound custom avatars: {_bound_avatar_ids(data)}")
     print(f"  Inventory: {len(items)} drawn stills | {sum(1 for it in items if it.get('applied'))} with WebGPU stacks")
-    from h3_app.soundstage.geometry import background as effect_background
-    bg_counts = {"ready": 0, "outdated": 0, "missing": 0, "disabled": 0}
-    bg_by_shot: dict[str, dict] = {}
-    for it in items:
-        if not it.get("depth_file"):
-            continue
-        binfo = effect_background.inspect_plate(
-            stills_folder,
-            it["image"],
-            it["depth_file"],
-            normal_file=it.get("normal_file"),
-            regions=it.get("regions"),
-        )
-        bg_by_shot[it["shot_id"]] = binfo
-        bg_counts[binfo["status"]] = bg_counts.get(binfo["status"], 0) + 1
-    if bg_by_shot:
-        print(
-            f"  3D backgrounds (Moebius): {bg_counts['ready']} ready, "
-            f"{bg_counts['outdated']} outdated, {bg_counts['missing']} missing"
-            + (f", {bg_counts['disabled']} standard-fill" if bg_counts["disabled"] else "")
-        )
     print("\nShots:")
     for i, row in enumerate(rows):
         sid = row.get("id") or f"shot_{i + 1}"
@@ -626,10 +605,6 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         mode = row.get("mode") or "image"
         it = inv_by_id.get(sid)
         reg_str = f"regs={len(it.get('regions') or [])} fx={len(it.get('applied') or [])}" if it else "no-still"
-        binfo = bg_by_shot.get(sid)
-        if binfo is not None:
-            btag = f"bg={binfo['status']}({binfo['reason']})" if binfo.get("reason") else f"bg={binfo['status']}"
-            reg_str = f"{reg_str} {btag}"
         vid = row.get("video") if isinstance(row.get("video"), dict) and row["video"].get("enabled") else None
         vid_str = ""
         if vid:
@@ -680,6 +655,144 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             sheet_path = out_dir / f"sheet_{(page_idx // per_sheet) + 1}.jpg"
             canvas.save(sheet_path, "JPEG", quality=88)
             print(f"Saved contact sheet: {sheet_path}")
+    return 0
+
+
+def cmd_audit_segments(args: argparse.Namespace) -> int:
+    from h3_app.gpt_image import read_dotenv
+    from h3_app.soundstage import visuals
+    from h3_app.soundstage.effect_regions import MASK_FOLDER
+    from h3_app.soundstage.geometry import (
+        depth as effect_depth,
+        inventory as effects_pass,
+        normal as effect_normal,
+        segment_audit,
+    )
+    from h3_app.soundstage.results import planning_audio, result_settings
+    from h3_app.soundstage.visual_plan import compile_plan, subjects as plan_subjects
+    from h3_app.soundstage.visual_timing import preview_settings
+    from h3_app.soundstage.visual_production import project_cues
+
+    if args.decision:
+        for k, v in read_dotenv().items():
+            if v and k not in os.environ:
+                os.environ[k] = v
+
+    store, runtime = _make_runtime(Path(args.workspace))
+    data, result_path_str = store.soundstage_project(args.project)
+    spoken_audio = Path(result_path_str) if result_path_str else None
+    audio = spoken_audio if spoken_audio is not None else planning_audio(args.project, runtime.output_dir)
+    stills_folder = visuals.stills_dir(audio, runtime.output_dir)
+    saved = visuals.read_plan(audio) or (data.get("visual_plan") if isinstance(data.get("visual_plan"), dict) else None)
+    if not saved or not isinstance(saved.get("plan"), dict):
+        print(f"Project '{args.project}' has no visual plan yet.")
+        return 0
+    plan = saved["plan"]
+    rows = plan.get("shots") or []
+    duration = (
+        float(result_settings(spoken_audio).get("duration") or 0.0)
+        if spoken_audio is not None
+        else float(preview_settings(str(data.get("text") or ""), cues=plan.get("script_cues") or project_cues(data, lambda: runtime)).get("duration") or max(10.0, len(rows) * 6.0))
+    )
+    stills_rec = visuals.read_stills(audio, runtime.output_dir) or {}
+    compiled = compile_plan(plan, duration, saved["style"], saved["limit"], orientation=data.get("video_orientation") or "landscape")
+    stills_by_id = {s["shot_id"]: s for s in (stills_rec.get("shots") or []) if s.get("shot_id")}
+    subj_list = [{"key": k, "kind": kind, "anchor": anchor} for k, (kind, anchor) in plan_subjects(plan).items()]
+    inv_rows = [
+        {
+            **row,
+            "index": i,
+            "shot_id": row.get("id") or f"shot_{i + 1}",
+            "image_file": (stills_by_id.get(row.get("id") or f"shot_{i + 1}") or {}).get("image") or "",
+            "start": round(compiled[i].first / visuals.FPS, 2),
+            "end": round((compiled[i].first + compiled[i].frames) / visuals.FPS, 2),
+        }
+        for i, row in enumerate(rows)
+    ]
+    items = effects_pass.inventory(
+        audio, runtime.output_dir, inv_rows, subj_list, data,
+        depth_model=effect_depth.normalize_depth_model(data.get("video_depth_model")),
+        normal_model=effect_normal.normalize_normal_model(data.get("video_normal_model")),
+    )
+    only_shots = {s.strip() for s in str(args.shots or "").split(",") if s.strip()}
+    role_filter = {r.strip().lower() for r in str(args.roles or "").split(",") if r.strip()}
+
+    flagged_rows: list[dict[str, Any]] = []
+    all_reports: list[dict[str, Any]] = []
+    total_regs = 0
+    decision_shots = 0
+    for it in items:
+        if only_shots and it["shot_id"] not in only_shots:
+            continue
+        regs = it.get("regions") or []
+        if role_filter:
+            regs = [r for r in regs if str(r.get("role") or "").lower() in role_filter]
+        if not regs:
+            continue
+        _, rep = segment_audit.audit_shot_regions(
+            stills_folder,
+            it["image"],
+            regs,
+            depth_file=it.get("depth_file"),
+            use_decision=bool(args.decision),
+            write_sidecar=True,
+        )
+        all_reports.append({"shot_id": it["shot_id"], **rep})
+        total_regs += int(rep.get("total_regions") or 0)
+        if rep.get("decision_used"):
+            decision_shots += 1
+        for rr in rep.get("regions") or []:
+            if rr.get("flagged"):
+                flagged_rows.append({
+                    "shot_id": it["shot_id"],
+                    "image": it["image"],
+                    "depth_file": it.get("depth_file") or "",
+                    "still_path": str(stills_folder / it["image"]),
+                    "mask_path": str(stills_folder / MASK_FOLDER / str(rr.get("mask") or "")),
+                    **rr,
+                })
+
+    sev_rank = {"high": 0, "medium": 1, "ok": 2}
+    flagged_rows.sort(key=lambda r: (sev_rank.get(r.get("severity", "ok"), 2), int(r.get("score", 100))))
+
+    print(
+        f"Segment audit for '{args.project}': {len(all_reports)} shot(s), {total_regs} region(s), "
+        f"{len(flagged_rows)} flagged (decision={decision_shots}/{len(all_reports)} shots)"
+    )
+    if flagged_rows:
+        print("\nPrioritized flagged segments (NEVER deleted — score & flag only):")
+        for row in flagged_rows:
+            dstr = ",".join(row.get("defects") or ()) or "-"
+            print(
+                f"  [{row['severity'].upper():6s}] {row['shot_id']:8s} {row['id']:9s} "
+                f"({row['role']:9s}) score={row['score']:3d}  defects={dstr:30s}  "
+                f"action={row['recommended_action']}  label={row['label']}"
+            )
+    else:
+        print("  No segments flagged.")
+
+    if args.out:
+        out_dir = Path(args.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "project": args.project,
+            "total_shots": len(all_reports),
+            "total_regions": total_regs,
+            "flagged_count": len(flagged_rows),
+            "decision_shots": decision_shots,
+            "flagged": flagged_rows,
+            "shots": all_reports,
+        }
+        json_path = out_dir / "flagged_segments.json"
+        json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"Saved audit JSON: {json_path}")
+        per_sheet = 6
+        for idx in range(0, len(flagged_rows), per_sheet):
+            chunk = flagged_rows[idx : idx + per_sheet]
+            sheet_path = out_dir / f"flagged_sheet_{(idx // per_sheet) + 1}.jpg"
+            saved_sheet = segment_audit.render_flagged_contact_sheet(chunk, sheet_path, cols=1)
+            if saved_sheet is not None:
+                print(f"Saved flagged contact sheet: {saved_sheet}")
     return 0
 
 
@@ -767,6 +880,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--project", required=True, help="Soundstage project name.")
     p_ins.add_argument("--sheets", default="", help="Optional output folder for SAM/depth contact sheets.")
     p_ins.set_defaults(func=cmd_inspect)
+
+    p_aud = sub.add_parser("audit-segments", help="Score and flag SAM 3.1 segments using depth geometry + optional gemini-decision-2.")
+    p_aud.add_argument("--workspace", required=True, help="Local workspace root directory.")
+    p_aud.add_argument("--project", required=True, help="Soundstage project name.")
+    p_aud.add_argument("--decision", action="store_true", help="Enable multi-aspect gemini-decision-2 scoring on zoomed 2-panel crops.")
+    p_aud.add_argument("--roles", default="", help="Optional comma-separated role filter (e.g. character,object).")
+    p_aud.add_argument("--shots", default="", help="Optional comma-separated shot_id filter (e.g. lot-45,lot-02).")
+    p_aud.add_argument("--out", default="", help="Optional output folder for flagged_segments.json and zoomed contact sheets.")
+    p_aud.set_defaults(func=cmd_audit_segments)
 
     p_srv = sub.add_parser("serve", help="Run a local CPU Workshop over a local workspace.")
     p_srv.add_argument("--workspace", required=True, help="Local workspace root directory.")
