@@ -3112,7 +3112,7 @@ fn fsVolumeResolve(in: VSOut) -> @location(0) vec4f {
   let surf = resolveSurfaceInfo(backDepthTex, px.tuv, px.zScene, px.skyScene, dp,
     useD, mode, u.layerParams.w > 0.5, seg, false, 0.0);
   let dof = useD && (u.camExtra.y > 0.001 || u.cueParams.z > 0.5 || dp.focusZ > 0.0);
-  let coc = select(0.0, computeOpticalCoc(surf.zOcc, dp, u.camExtra.y).x, dof);
+  let coc = select(0.0, computeOpticalCoc(surf.zOcc, resolveOpticalLens(dp, u.camExtra.y)), dof);
   let weight = layerWeight(px.tuv, inside, useD, surf.zOcc, coc, px.revealed);
   if (weight <= 0.001) { return dst; }
   let orbit = u.camera3dParams.xy;
@@ -3218,7 +3218,7 @@ fn fsLayerMain(in: VSOut) -> vec4f {
     zScene = snapDepthWithSceneSeg(zScene, tuv, dp, 0.04);
   }
 
-  let layerCoc = select(0.0, computeOpticalCoc(zScene, dp, u.camExtra.y).x, layerDofActive);
+  let layerCoc = select(0.0, computeOpticalCoc(zScene, resolveOpticalLens(dp, u.camExtra.y)), layerDofActive);
 
   let weight = layerWeight(tuv, inside, hasDepth, zScene, layerCoc, px.revealed);
   if (weight <= 0.001) { return dst; }

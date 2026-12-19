@@ -13,8 +13,15 @@ fn lensResolutionScale(res: vec2f) -> f32 {
   return clamp(max(res.x, res.y) / 960.0, 0.70, 4.0);
 }
 
-// Shared diopter-linear thin-lens Circle-of-Confusion calculator -> vec4f(coc, invF, focalDeadzone, invSpread).
-fn computeOpticalCoc(zDepth: f32, dp: DepthParams, camBlur: f32) -> vec4f {
+// Resolve once per fragment. All probes and gather taps use the same focus plane.
+struct OpticalLens {
+  invFocus: f32,
+  deadzone: f32,
+  spread: f32,
+  gain: f32,
+}
+
+fn resolveOpticalLens(dp: DepthParams, camBlur: f32) -> OpticalLens {
   let blurAmt = clamp(camBlur, 0.0, 1.0);
   let baseFocusZ = max(0.15, select(dp.subjectZ, dp.focusZ, dp.focusZ > 0.0));
   let invF = mix(1.0 / baseFocusZ, 1.0 / max(0.15, dp.rackStartZ), blurAmt);
@@ -25,9 +32,15 @@ fn computeOpticalCoc(zDepth: f32, dp: DepthParams, camBlur: f32) -> vec4f {
   let lensSpan = clamp(sceneSpan, invRange * 0.25, invRange);
   let focalDeadzone = clamp(lensSpan * 0.065, 0.009, 0.045);
   let invSpread = clamp(lensSpan * 0.86, 0.125, 0.72);
-  let invC = 1.0 / max(zDepth, 0.1);
-  let coc = opticalCocCurve(abs(invC - invF), focalDeadzone, invSpread) * dp.depthStrength * sceneDofGain;
-  return vec4f(coc, invF, focalDeadzone, invSpread);
+  return OpticalLens(invF, focalDeadzone, invSpread, dp.depthStrength * sceneDofGain);
+}
+
+fn cocAtInverseDepth(invZ: f32, lens: OpticalLens) -> f32 {
+  return opticalCocCurve(abs(invZ - lens.invFocus), lens.deadzone, lens.spread) * lens.gain;
+}
+
+fn computeOpticalCoc(zDepth: f32, lens: OpticalLens) -> f32 {
+  return cocAtInverseDepth(1.0 / max(zDepth, 0.1), lens);
 }
 
 // Compute out-of-focus bokeh expansion factor (1.0..1.75) for particles on planeZ relative to active focus depth.
@@ -35,7 +48,7 @@ fn planeBokehScale(planeZ: f32, dp: DepthParams, camBlur: f32) -> f32 {
   if (dp.hasDepth <= 0.5 || dp.depthStrength <= 0.01) {
     return 1.0;
   }
-  return 1.0 + 0.75 * computeOpticalCoc(planeZ, dp, camBlur).x;
+  return 1.0 + 0.75 * computeOpticalCoc(planeZ, resolveOpticalLens(dp, camBlur));
 }
 `;
 
@@ -56,13 +69,13 @@ fn renderDepthNormalDiagnostic(base: SceneResult, mode: i32, dp: DepthParams) ->
   }
   if (mode == 2) {
     let z = max(base.px.zScene, 0.1);
-    let lp = computeOpticalCoc(z, dp, u.camExtra.y);
-    let isNear = (1.0 / z) > lp.y;
+    let lens = resolveOpticalLens(dp, u.camExtra.y);
+    let isNear = (1.0 / z) > lens.invFocus;
     let nearCol = vec3f(0.15, 0.86, 1.0);
     let farCol = vec3f(1.0, 0.54, 0.16);
     let sharpCol = vec3f(0.18, 0.94, 0.46);
     let tint = select(farCol, nearCol, isNear);
-    let cocVis = mix(sharpCol, tint, smoothstep(0.04, 0.55, lp.x));
+    let cocVis = mix(sharpCol, tint, smoothstep(0.04, 0.55, computeOpticalCoc(z, lens)));
     result.color = vec4f(mix(base.color.rgb * 0.45, cocVis, 0.72), base.color.a);
     return result;
   }
@@ -79,25 +92,26 @@ fn fsBase(in: VSOut) -> BaseOut {
   var dp = frontDepthParams();
   let res = u.timeParams.xy;
   let t = max(0.0, u.timeParams.z);
-  let lens = u.transitionParams.z > 0.5;
+  let lensPass = u.transitionParams.z > 0.5;
   let diagMode = i32(u.airControl.y);
-  if (lens) { dp.focusZ = 0.0; }
+  if (lensPass) { dp.focusZ = 0.0; }
   var baseRes = sampleScene(
     backTex, backDepthTex, backBgTex, backNormalAoTex, u.texSizes.xy, in.uv, res, u.cam, u.camExtra.x,
-    select(u.camExtra.y, 0.0, lens), select(u.cueParams.z, 0.0, lens),
+    select(u.camExtra.y, 0.0, lensPass), select(u.cueParams.z, 0.0, lensPass),
     t, max(0.0, u.cueParams.x), u.lightningParams.x, 0u, 0u, u.mixParams.y, dp, false, false, u.camera3dParams.xy, true
   );
   if (baseRes.color.a > 0.5 && diagMode > 0) {
     baseRes = renderDepthNormalDiagnostic(baseRes, diagMode, frontDepthParams());
   }
   var alpha = baseRes.color.a;
-  if (lens) {
+  if (lensPass) {
     // The intermediate HDR alpha holds signed blur, negative in front of
     // the focal plane. Keep the letterbox sentinel well outside [-1,1]
     // so even a small bilinear contribution triggers a nearest lookup.
     let z = max(baseRes.px.zScene, 0.1);
-    let lensParams = computeOpticalCoc(z, frontDepthParams(), u.camExtra.y);
-    let signedCoc = select(lensParams.x, -lensParams.x, 1.0 / z > lensParams.y);
+    let lens = resolveOpticalLens(frontDepthParams(), u.camExtra.y);
+    let coc = computeOpticalCoc(z, lens);
+    let signedCoc = select(coc, -coc, 1.0 / z > lens.invFocus);
     alpha = select(256.0, clamp(signedCoc, -1.0, 1.0), alpha > 0.5);
   }
   return BaseOut(vec4f(srgbToLinear(baseRes.color.rgb), alpha), packParallaxData(baseRes.px, in.uv));
@@ -364,9 +378,9 @@ fn fsLayerDofComposite(in: VSOut) -> BaseOut {
   var fg = center;
 
   if (lensPass) {
-    let dp = frontDepthParams();
+    let lens = resolveOpticalLens(frontDepthParams(), u.camExtra.y);
     let zCenter = max(0.1, pxCur.z);
-    let cocCenter = computeOpticalCoc(zCenter, dp, u.camExtra.y).x;
+    let cocCenter = computeOpticalCoc(zCenter, lens);
     let resScale = lensResolutionScale(u.timeParams.xy);
     let probeStep = max(1, i32(round(4.0 * resScale)));
 
@@ -382,7 +396,7 @@ fn fsLayerDofComposite(in: VSOut) -> BaseOut {
       let qa = textureLoad(backTex, q, 0).a;
       if (qa > 0.05) {
         let qz = max(0.1, textureLoad(backDepthTex, q, 0).z);
-        let qCoc = computeOpticalCoc(qz, dp, u.camExtra.y).x;
+        let qCoc = computeOpticalCoc(qz, lens);
         if (qz < zCenter * 0.90 || center.a < 0.05) {
           effCoc = max(effCoc, qCoc * 0.85);
         }
@@ -408,7 +422,7 @@ fn fsLayerDofComposite(in: VSOut) -> BaseOut {
           if (isBaseLayer && qPx.w < -0.5) { continue; }
           let tap = textureLoad(backTex, q, 0);
           let qz = max(0.1, qPx.z);
-          let qCoc = computeOpticalCoc(qz, dp, u.camExtra.y).x;
+          let qCoc = computeOpticalCoc(qz, lens);
           // Prevent sharp held props from bleeding into blurry foreground tables while keeping outer edges feathering smoothly.
           let validDepth = isBaseLayer || tap.a <= 0.01 || qCoc >= effCoc * 0.35 || qz >= zCenter * 0.90;
           if (validDepth) {

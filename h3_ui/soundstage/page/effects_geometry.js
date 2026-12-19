@@ -614,22 +614,18 @@ fn sampleScene(
 
     if (opticalDof) {
       let blurAmt = clamp(camBlur, 0.0, 1.0);
-      let cocParams = computeOpticalCoc(zCenter, dp, blurAmt);
-      let coc = cocParams.x;
-      let invF = cocParams.y;
-      let focalDeadzone = cocParams.z;
-      let invSpread = cocParams.w;
-      let cocScale = dp.depthStrength * smoothstep(0.045, 0.18, max(0.0, dp.invMax - dp.invMin));
+      let lens = resolveOpticalLens(dp, blurAmt);
+      let coc = computeOpticalCoc(zCenter, lens);
       // 4-tap near-field CoC dilation lets defocused foreground bokeh feather gently across in-focus background edges.
       let probeR = pxStep * resScale * mix(3.2, 4.4, blurAmt);
       let p0 = decodeDepthZInvDims(depthTex, mirrorClampUv(tuv + vec2f( probeR.x,  probeR.y * 0.35)), depthDims, dp);
       let p1 = decodeDepthZInvDims(depthTex, mirrorClampUv(tuv + vec2f(-probeR.x, -probeR.y * 0.35)), depthDims, dp);
       let p2 = decodeDepthZInvDims(depthTex, mirrorClampUv(tuv + vec2f(-probeR.x * 0.35,  probeR.y)), depthDims, dp);
       let p3 = decodeDepthZInvDims(depthTex, mirrorClampUv(tuv + vec2f( probeR.x * 0.35, -probeR.y)), depthDims, dp);
-      let c0 = opticalCocCurve(abs(p0.y - invF), focalDeadzone, invSpread) * cocScale * invSmooth(zCenter * 0.80, zCenter * 0.94, p0.x);
-      let c1 = opticalCocCurve(abs(p1.y - invF), focalDeadzone, invSpread) * cocScale * invSmooth(zCenter * 0.80, zCenter * 0.94, p1.x);
-      let c2 = opticalCocCurve(abs(p2.y - invF), focalDeadzone, invSpread) * cocScale * invSmooth(zCenter * 0.80, zCenter * 0.94, p2.x);
-      let c3 = opticalCocCurve(abs(p3.y - invF), focalDeadzone, invSpread) * cocScale * invSmooth(zCenter * 0.80, zCenter * 0.94, p3.x);
+      let c0 = cocAtInverseDepth(p0.y, lens) * invSmooth(zCenter * 0.80, zCenter * 0.94, p0.x);
+      let c1 = cocAtInverseDepth(p1.y, lens) * invSmooth(zCenter * 0.80, zCenter * 0.94, p1.x);
+      let c2 = cocAtInverseDepth(p2.y, lens) * invSmooth(zCenter * 0.80, zCenter * 0.94, p2.x);
+      let c3 = cocAtInverseDepth(p3.y, lens) * invSmooth(zCenter * 0.80, zCenter * 0.94, p3.x);
       let nearMaxCoc = max(max(c0, c1), max(c2, c3));
       let gatherCoc = max(coc, nearMaxCoc * 0.65);
       if (gatherCoc * resScale > 0.055) {
@@ -649,7 +645,7 @@ fn sampleScene(
           let zInv = decodeDepthZInvDims(depthTex, sUv, depthDims, dp);
           let tapZ = zInv.x;
           let tapInvZ = zInv.y;
-          let tapCoc = opticalCocCurve(abs(tapInvZ - invF), focalDeadzone, invSpread) * cocScale;
+          let tapCoc = cocAtInverseDepth(tapInvZ, lens);
           let tapRgb = textureSampleLevel(tex, texSampler, sUv, 0.0).rgb;
           let tapLuma = dot(tapRgb, vec3f(0.299, 0.587, 0.114));
           let bokehBoost = 1.0 + smoothstep(0.80, 0.99, tapLuma) * gatherCoc * 0.28;

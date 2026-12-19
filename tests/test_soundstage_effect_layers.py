@@ -121,6 +121,21 @@ def test_3layer_voronoi_scoping_and_signature_invalidation(tmp_path: Path):
     assert stale["reason"] == "segments_changed"
 
 
+def test_depth_channel_handles_saturated_plane_and_preserves_adjacent_channels():
+    packed = np.zeros((3, 5, 3), dtype=np.uint8)
+    depth = np.ones((6, 10), dtype=np.float32)
+    with np.errstate(all="raise"):
+        bounds = depth_layers._pack_depth_channel(packed[..., 1], depth, depth > 0)
+    assert bounds == {"d_min": 1.0, "d_max": 1.0, "d_med": 1.0}
+    assert not packed.any()
+
+    ramp = np.linspace(0.2, 0.8, 15, dtype=np.float32).reshape(3, 5)
+    bounds = depth_layers._pack_depth_channel(packed[..., 1], ramp, ramp > 0)
+    decoded = bounds["d_min"] + packed[..., 1] / 255 * (bounds["d_max"] - bounds["d_min"])
+    np.testing.assert_allclose(decoded, ramp, atol=0.6 / 510 + 1e-6)
+    assert not packed[..., (0, 2)].any()
+
+
 def test_flat_scene_detected_as_single_layer(tmp_path: Path):
     H, W = 128, 160
     image_name = "flat.jpg"

@@ -1743,8 +1743,54 @@ function resolveVisualLayers(hostDoc, shotLayers, shotRegions, hasDepthSlot, sho
 
 // A and Px form one cache entry. A contains linear HDR color after lens
 // resolve. Px stores the matching source coordinates and metric depth.
+function scheduleDepthLayers(passOps, {
+  prefix, w, h, baseSlot, pack, lensPass, normalAoView, rtA, rtB, pxRt, nextState,
+}) {
+  const warped = syncRenderTarget(`${prefix}Lay`, w, h, "rgba16float");
+  const warpedPx = syncRenderTarget(`${prefix}PxLay`, w, h, "rgba16float");
+  const scratchPx = syncRenderTarget(`${prefix}PxTmp`, w, h, "rgba16float");
+  const baseOffset = baseSlot * UNIFORM_SLOT_FLOATS;
+  for (let i = 0; i < pack.layers.length; i++) {
+    const entry = pack.layers[i];
+    const slot = baseSlot + 1 + i;
+    const offset = slot * UNIFORM_SLOT_FLOATS;
+    uniformUints.copyWithin(offset, baseOffset, baseOffset + UNIFORM_SLOT_FLOATS);
+    // Layer passes reuse u.airLights[0] for the packed channel, bounds and flags.
+    uniformFloats[offset + 108] = i;
+    uniformFloats[offset + 109] = entry.dMin;
+    uniformFloats[offset + 110] = entry.dMax;
+    uniformFloats[offset + 111] = (lensPass ? 1 : 0) | (i === 0 ? 2 : 0);
+
+    passOps.push({
+      pipeline: gpuLayerWarpPipeline, slot,
+      rtView: warped.view, pxView: warpedPx.view,
+      bindGroup: getCachedBindGroup(entry.slot.view, null, pack.depthSlot.view, null, null, null, null, normalAoView, null),
+    });
+
+    // Count backwards so both even and odd stacks finish in the cached targets.
+    const remaining = pack.layers.length - i - 1;
+    const writeA = remaining % 2 === 0;
+    const composite = {
+      pipeline: gpuLayerDofCompPipeline, slot,
+      rtView: (writeA ? rtA : rtB).view,
+      pxView: (writeA ? pxRt : scratchPx).view,
+      bindGroup: getCachedBindGroup(
+        warped.view, i ? (writeA ? rtB : rtA).view : null,
+        warpedPx.view, i ? (writeA ? scratchPx : pxRt).view : null,
+        null, null, null, normalAoView, null
+      ),
+    };
+    if (!remaining) {
+      composite.target = rtA;
+      composite.state = nextState;
+      composite.stateSlot = baseSlot;
+    }
+    passOps.push(composite);
+  }
+}
+
 function scheduleFocusedBase(passOps, {
-  prefix, w, h, baseSlot, allocSlot, diagnostic, cam, pointer, shotSeed, rackActive,
+  prefix, w, h, baseSlot, diagnostic, cam, pointer, shotSeed, rackActive,
   stillSlot, depthSlot, prepSlot, depthMeta, depthView, bgView, normalAoView, layerPackSlot,
   hostCanvas, historyKey, prev, dt,
 }) {
@@ -1794,61 +1840,11 @@ function scheduleFocusedBase(passOps, {
       layersKey,
     };
     if (useLayered) {
-      // Clean deterministic 2–3 layer path: smooth cliff-free warp + per-pixel premultiplied-alpha DoF + Over composite.
-      const count = layerPackSlot.layers.length;
+      if (baseSlot + layerPackSlot.layers.length >= MAX_UNIFORM_SLOTS) return null;
       rtB = syncRenderTarget(`${prefix}B`, w, h, "rgba16float");
-      const rtLay = syncRenderTarget(`${prefix}Lay`, w, h, "rgba16float");
-      const pxLay = syncRenderTarget(`${prefix}PxLay`, w, h, "rgba16float");
-      const pxScratch = syncRenderTarget(`${prefix}PxTmp`, w, h, "rgba16float");
-      // Choose starting accumulator so the final layer ALWAYS lands in (rtA, pxRt) with zero copy pass.
-      let accRt = (count % 2 === 1) ? rtA : rtB;
-      let accPx = (count % 2 === 1) ? pxRt : pxScratch;
-      let altRt = (accRt === rtA) ? rtB : rtA;
-      let altPx = (accPx === pxRt) ? pxScratch : pxRt;
-      const baseWords = uniformUints.slice(baseOffset, baseOffset + UNIFORM_SLOT_FLOATS);
-
-      for (let li = 0; li < count; li++) {
-        const entry = layerPackSlot.layers[li];
-        const lSlot = allocSlot();
-        if (lSlot < 0) break;
-        const lOff = lSlot * UNIFORM_SLOT_FLOATS;
-        uniformUints.set(baseWords, lOff);
-        // u.airLights[0] starts at float offset 108: (layerIdx, dMin, dMax, flags)
-        const flags = (lensPass ? 1 : 0) | (li === 0 ? 2 : 0);
-        uniformFloats[lOff + 108] = li;
-        uniformFloats[lOff + 109] = entry.dMin;
-        uniformFloats[lOff + 110] = entry.dMax;
-        uniformFloats[lOff + 111] = flags;
-
-        const warpBind = getCachedBindGroup(
-          entry.slot.view, null, layerPackSlot.depthSlot.view, null, null, null, null, normalAoView, null
-        );
-        passOps.push({
-          pipeline: gpuLayerWarpPipeline,
-          rtView: rtLay.view,
-          pxView: pxLay.view,
-          slot: lSlot,
-          bindGroup: warpBind,
-        });
-        const compBind = getCachedBindGroup(
-          rtLay.view, li === 0 ? null : altRt.view, pxLay.view, li === 0 ? null : altPx.view, null, null, null, normalAoView, null
-        );
-        const compOp = {
-          pipeline: gpuLayerDofCompPipeline,
-          rtView: accRt.view,
-          pxView: accPx.view,
-          slot: lSlot,
-          bindGroup: compBind,
-        };
-        if (li === count - 1) {
-          compOp.target = rtA;
-          compOp.state = nextState;
-          compOp.stateSlot = baseSlot;
-        }
-        passOps.push(compOp);
-        const tmpRt = accRt; accRt = altRt; altRt = tmpRt;
-        const tmpPx = accPx; accPx = altPx; altPx = tmpPx;
-      }
+      scheduleDepthLayers(passOps, {
+        prefix, w, h, baseSlot, pack: layerPackSlot, lensPass, normalAoView, rtA, rtB, pxRt, nextState,
+      });
     } else {
       // Unlayered fallback (or diagnostic inspect view): keep fsBase + fsLens path.
       const baseBind = getCachedBindGroup(stillSlot.view, null, depthView, null, null, bgView, null, normalAoView, null);
@@ -1869,7 +1865,7 @@ function scheduleFocusedBase(passOps, {
       }
     }
   }
-  return {rtA, scratch: rtB, pxRt, continuous, reproject, layersKey};
+  return {rtA, scratch: rtB, pxRt, continuous, reproject, layersKey, layerSlots: useLayered && !reuse ? layerPackSlot.layers.length : 0};
 }
 
 export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = null) {
@@ -1956,15 +1952,14 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       const historyKey = !fading && !ptrLightActive ? temporalKey(resolvedLayers, hasDepthSlot) : null;
       const prev = temporalHistory;
       const dt = prev ? shotT - prev.time : -1;
-      const allocSlot = () => {
-        const s = nextSlot++;
-        return s < MAX_UNIFORM_SLOTS ? s : -1;
-      };
-      const {rtA, scratch, pxRt, continuous, reproject, layersKey} = scheduleFocusedBase(passOps, {
-        prefix, w, h, baseSlot, allocSlot, diagnostic, cam, pointer, shotSeed, rackActive,
+      const base = scheduleFocusedBase(passOps, {
+        prefix, w, h, baseSlot, diagnostic, cam, pointer, shotSeed, rackActive,
         stillSlot, depthSlot, prepSlot, depthMeta, depthView, bgView, normalAoView, layerPackSlot,
         hostCanvas, historyKey, prev, dt,
       });
+      if (!base) return null;
+      nextSlot += base.layerSlots;
+      const {rtA, scratch, pxRt, continuous, reproject, layersKey} = base;
       let currentRt = rtA;
       let rtB = scratch;
       let rtC = null;

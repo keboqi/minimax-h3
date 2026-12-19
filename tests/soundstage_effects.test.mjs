@@ -2107,6 +2107,24 @@ test("WebGPU engine defers layered pipelines, caches multi-layer base/lens passe
     assert.ok(executedFrames.at(-1).includes("fsBase"));
     assert.ok(!executedFrames.at(-1).includes("fsLens"));
   }
+
+  // Two and three planes alternate render targets, but both must cache the final composite.
+  for (const count of [2, 3]) {
+    const layers = Array.from({length: count}, (_, i) => ({
+      img: still, src: "/layers/" + i, dMin: i / 4, dMax: (i + 1) / 4,
+    }));
+    const depthLayers = {key: "pack" + count, depthImg: depth, depthSrc: "/packed", layers};
+    const scene = {...refocused, depthLayers};
+    const draw = (overrides = {}) => {
+      assert.ok(webgpu.renderWebGPULayers(hostCanvas, [], 1.2, 640, 360, {...scene, ...overrides}));
+      return executedFrames.at(-1).filter(p => ["fsLayerWarp", "fsLayerDofComposite", "fsBase", "fsLens"].includes(p));
+    };
+    const expected = layers.flatMap(() => ["fsLayerWarp", "fsLayerDofComposite"]);
+    assert.deepEqual(draw(), expected);
+    assert.deepEqual(draw(), []);
+    assert.deepEqual(draw({depthMeta}), expected);
+    assert.deepEqual(draw({layerDiagnostic: 2}), ["fsBase"]);
+  }
 });
 
 test("export_gpu createStillPass caches CSS transform matrices and skips redundant uniform uploads", async (t) => {

@@ -553,6 +553,76 @@ def _prune_old_files(depth_dir: Path, image: str, keep_names: set[str]) -> None:
                 pass
 
 
+def _foreground_rgba(rgb, spec, cv2):
+    """Extend the occluded part of the middle plane before edge bleeding."""
+    import numpy as np
+
+    alpha, band = _build_soft_alpha(rgb, spec["mask"], band_radius=1, gf_r=2, gf_eps=3e-4, cv2=cv2)
+    color = _unmix_foreground(rgb, alpha, band, radius=4, cv2=cv2)
+    behind = spec.get("behind_l2")
+    if behind is not None and behind.any():
+        seeded = _nearest_value_fill(rgb, spec["visible"])
+        filled, _ = _inpaint_narrow_rim(seeded, behind, rim_px=int(_VORONOI_MAX_PX), bleed_px=0, cv2=cv2)
+        color = np.where(behind[..., None], filled, color)
+        alpha = np.where(behind, 1.0, alpha)
+    color = _matte.bleed_transparent_rgb(color, alpha, alpha_thresh=0.05)
+    return np.concatenate([color, alpha[..., None]], axis=2)
+
+
+def _pack_depth_channel(channel, depth, valid):
+    """Encode inverse depth using the bounds consumed by samplePackedLayerDepth."""
+    import numpy as np
+
+    low = float(depth.min())
+    high = float(depth.max())
+    if high - low < 1e-4:
+        high = min(1.0, low + 1e-4)
+    median = float(np.median(depth[valid] if valid.any() else depth))
+    normalized = np.clip((depth - low) / max(high - low, 1e-4), 0.0, 1.0)
+    pixels = np.round(normalized * 255.0).astype(np.uint8)
+    if pixels.shape != channel.shape:
+        pixels = np.asarray(Image.fromarray(pixels).resize(channel.shape[::-1], Image.BILINEAR))
+    channel[:] = pixels
+    return {"d_min": round(low, 5), "d_max": round(high, 5), "d_med": round(median, 5)}
+
+
+def _write_layer_pack(depth_dir, image, input_sig, rgb, depth, specs, cv2):
+    """Write back to front, releasing full-resolution outputs after each plane."""
+    import numpy as np
+
+    height, width = depth.shape
+    scale = min(1.0, _DEPTH_PACK_MAX_LONG_EDGE / max(width, height))
+    dw = max(32, round(width * scale))
+    dh = max(32, round(height * scale))
+    packed_d = np.zeros((dh, dw, 3), dtype=np.uint8)
+    background = np.ones(depth.shape, dtype=bool)
+    for spec in specs:
+        background &= ~spec["visible"]
+
+    entries = []
+    for idx, spec in enumerate([{"name": "l0", "visible": background}, *specs]):
+        kind = spec["name"]
+        fname = layer_filename(image, input_sig, kind)
+        if idx == 0:
+            pixels, _ = _inpaint_narrow_rim(rgb, ~background, cv2=cv2)
+            valid = background
+        else:
+            pixels = _foreground_rgba(rgb, spec, cv2)
+            valid = pixels[..., 3] > 0.5
+        img = Image.fromarray(np.clip(np.round(pixels * 255.0), 0, 255).astype(np.uint8))
+        _atomic_save_webp(img, depth_dir / fname, lossless=False, quality=94 if idx else 92, method=4)
+        del pixels, img
+
+        smooth = _smooth_layer_depth(depth, spec["visible"], cv2=cv2)
+        bounds = _pack_depth_channel(packed_d[..., idx], smooth, valid)
+        entries.append({"file": fname, "kind": kind, **bounds})
+        del smooth
+
+    pack_name = layer_filename(image, input_sig, "ldepth")
+    _atomic_save_webp(Image.fromarray(packed_d), depth_dir / pack_name, lossless=True, method=4)
+    return {"pack_depth_file": pack_name, "layers": entries}
+
+
 def generate_still_layers(
     folder: Path | str,
     image: str,
@@ -639,121 +709,19 @@ def generate_still_layers(
 
     specs, dbg = split_layers_auto(d_rep, loaded_regions, hero_inv_d, cv2=cv2)
 
-    if not specs:
-        manifest = {
-            "version": LAYERS_VERSION,
-            "algo_version": ALGO_VERSION,
-            "status": "single_layer",
-            "count": 1,
-            "input_sig": input_sig,
-            "still_sig": sigs["still_sig"],
-            "depth_file": sigs["depth_file"],
-            "depth_sig": sigs["depth_sig"],
-            "regions_sig": sigs["regions_sig"],
-            "regions_count": sigs["regions_count"],
-            "hero_z": hero_z,
-            "hero_inv_d": round(hero_inv_d, 4),
-            "repaired_objects": repaired_labels,
-            "case": dbg.get("case"),
-            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
-        _atomic_write_json(manifest_path(root, image), manifest)
-        _prune_old_files(depth_dir, image, set())
-        return inspect_layers(root, image, depth_file, regions=regions)
-
-    fg_layers = []
-    for sp in specs:
-        alpha, band = _build_soft_alpha(rgb, sp["mask"], band_radius=1, gf_r=2, gf_eps=3e-4, cv2=cv2)
-        F_rgb = _unmix_foreground(rgb, alpha, band, radius=4, cv2=cv2)
-        fg_layers.append({**sp, "alpha": alpha, "band": band, "rgb": F_rgb})
-
-    if len(fg_layers) == 2:
-        l1, l2 = fg_layers[0], fg_layers[1]
-        l1_vis = l1["visible"]
-        l1_behind = l1["behind_l2"]
-        if l1_behind.any():
-            l1_seeded = _nearest_value_fill(rgb, l1_vis)
-            l1_filled, _ = _inpaint_narrow_rim(l1_seeded, l1_behind, rim_px=int(_VORONOI_MAX_PX), bleed_px=0, cv2=cv2)
-            l1["rgb"] = np.where(l1_behind[..., None], l1_filled, l1["rgb"])
-            l1["alpha"] = np.where(l1_behind, 1.0, l1["alpha"])
-        l1["rgb_bleed"] = _matte.bleed_transparent_rgb(l1["rgb"], l1["alpha"], alpha_thresh=0.05)
-        l1["depth"] = _smooth_layer_depth(d_rep, l1_vis, cv2=cv2)
-        l2["rgb_bleed"] = _matte.bleed_transparent_rgb(l2["rgb"], l2["alpha"], alpha_thresh=0.05)
-        l2["depth"] = _smooth_layer_depth(d_rep, l2["mask"], cv2=cv2)
-        peel_for_l0 = l1_vis | l2["mask"]
-        l0_valid = ~peel_for_l0
-    else:
-        l1 = fg_layers[0]
-        l1["rgb_bleed"] = _matte.bleed_transparent_rgb(l1["rgb"], l1["alpha"], alpha_thresh=0.05)
-        l1["depth"] = _smooth_layer_depth(d_rep, l1["mask"], cv2=cv2)
-        peel_for_l0 = l1["mask"]
-        l0_valid = ~peel_for_l0
-
-    l0_filled, _ = _inpaint_narrow_rim(rgb, peel_for_l0, rim_px=_RIM_PX, bleed_px=_RIM_BLEED_PX, cv2=cv2)
-    l0_depth = _smooth_layer_depth(d_rep, l0_valid, cv2=cv2)
-
-    all_layers = [("l0", l0_filled, None, l0_depth, l0_valid)] + [
-        (fl["name"], fl["rgb_bleed"], fl["alpha"], fl["depth"], fl["alpha"] > 0.5)
-        for fl in fg_layers
-    ]
-
-    # Pack smooth per-layer depth maps into one <=960px RGB8 PNG (R=L0, G=L1, B=L2).
-    scale = min(1.0, _DEPTH_PACK_MAX_LONG_EDGE / max(1, W, H))
-    dw = max(32, int(round(W * scale)))
-    dh = max(32, int(round(H * scale)))
-    packed_d = np.zeros((dh, dw, 3), dtype=np.uint8)
-
+    pack = {}
     keep_names = set()
-    layer_entries = []
-    for idx, (kind, l_rgb, l_alpha, l_depth, l_valid) in enumerate(all_layers):
-        fname = layer_filename(image, input_sig, kind)
-        keep_names.add(fname)
-        if l_alpha is None:
-            img_out = Image.fromarray(np.clip(np.round(l_rgb * 255.0), 0, 255).astype(np.uint8), mode="RGB")
-            _atomic_save_webp(img_out, depth_dir / fname, lossless=False, quality=92, method=4)
-        else:
-            rgba = np.concatenate([l_rgb, l_alpha[..., None]], axis=2)
-            img_out = Image.fromarray(np.clip(np.round(rgba * 255.0), 0, 255).astype(np.uint8), mode="RGBA")
-            _atomic_save_webp(img_out, depth_dir / fname, lossless=False, quality=94, alpha_quality=100, method=4)
-
-        d_min = float(l_depth.min())
-        d_max = float(l_depth.max())
-        if d_max - d_min < 1e-4:
-            d_max = min(1.0, d_min + 1e-4)
-        d_med = float(np.median(l_depth[l_valid])) if l_valid.any() else float(np.median(l_depth))
-        d_norm_ch = np.clip((l_depth - d_min) / (d_max - d_min), 0.0, 1.0)
-        if (dw, dh) != (W, H):
-            d_ch = np.array(
-                Image.fromarray(np.round(d_norm_ch * 255.0).astype(np.uint8), mode="L").resize((dw, dh), Image.BILINEAR)
-            )
-        else:
-            d_ch = np.round(d_norm_ch * 255.0).astype(np.uint8)
-        packed_d[..., idx] = d_ch
-        layer_entries.append({
-            "file": fname,
-            "kind": kind,
-            "d_min": round(d_min, 5),
-            "d_max": round(d_max, 5),
-            "d_med": round(d_med, 5),
-        })
-
-    pack_depth_name = layer_filename(image, input_sig, "ldepth")
-    keep_names.add(pack_depth_name)
-    _atomic_save_webp(Image.fromarray(packed_d, mode="RGB"), depth_dir / pack_depth_name, lossless=True, method=4)
+    if specs:
+        pack = _write_layer_pack(depth_dir, image, input_sig, rgb, d_rep, specs, cv2)
+        keep_names.add(pack["pack_depth_file"])
+        keep_names.update(entry["file"] for entry in pack["layers"])
 
     manifest = {
+        **sigs,
+        **pack,
         "version": LAYERS_VERSION,
-        "algo_version": ALGO_VERSION,
-        "status": "ready",
-        "count": len(layer_entries),
-        "pack_depth_file": pack_depth_name,
-        "layers": layer_entries,
-        "input_sig": input_sig,
-        "still_sig": sigs["still_sig"],
-        "depth_file": sigs["depth_file"],
-        "depth_sig": sigs["depth_sig"],
-        "regions_sig": sigs["regions_sig"],
-        "regions_count": sigs["regions_count"],
+        "status": "ready" if specs else "single_layer",
+        "count": 1 + len(specs),
         "hero_z": hero_z,
         "hero_inv_d": round(hero_inv_d, 4),
         "repaired_objects": repaired_labels,

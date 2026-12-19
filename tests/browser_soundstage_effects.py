@@ -56,7 +56,8 @@ def check_webgpu_composite(page):
       });
       return [overlay, canvas.width];
     }""")
-    assert sizes == [320, 320], sizes
+    # Both live passes cap the 2x device scale at 1.5x.
+    assert sizes == [240, 240], sizes
     frame = Image.open(BytesIO(page.locator("#composite-probe").screenshot())).convert("RGB")
     red, green, blue = frame.getpixel((4, 4))
     assert red < green - 15 and 180 <= green <= 196 and blue == 0, (red, green, blue)
@@ -95,6 +96,52 @@ def _to_data_url(image):
 def _row_contrast(rgb_img, x0, x1, y):
     vals = [sum(rgb_img.getpixel((x, y))) / 3.0 for x in range(x0, x1)]
     return sum(abs(vals[i + 1] - vals[i]) for i in range(len(vals) - 1)) / max(1, len(vals) - 1)
+
+
+def check_packed_layer_focus(page):
+    size = (160, 90)
+    depth, meta = _encode_split_depth_png(size, z_left=1.5, z_right=25.0)
+    stripes = Image.new("RGB", size)
+    stripes.putdata([(235 if x // 3 % 2 else 20,) * 3 for _ in range(90) for x in range(160)])
+    near = Image.new("RGBA", size)
+    near.paste(stripes.crop((0, 0, 80, 90)))
+    prop = Image.new("RGBA", size)
+    ImageDraw.Draw(prop).rectangle((66, 24, 94, 66), fill="red")
+    urls = list(map(_to_data_url, [depth, Image.new("RGB", size, (0, 255, 255)), stripes, near, prop]))
+    for count in (2, 3):
+        assert page.evaluate("""async ({urls, meta, count}) => {
+          const {probeWebGPU, renderWebGPULayers} = await import('/soundstage/effects_webgpu.js');
+          await probeWebGPU(undefined, {layers: true});
+          const [depth, packed, ...planes] = await Promise.all(urls.map(async src => {
+            const img = new Image();
+            img.src = src;
+            await img.decode();
+            return img;
+          }));
+          const host = document.createElement("canvas");
+          const box = document.createElement("div");
+          box.id = "packed-probe";
+          box.style = "position:fixed;top:0;left:0;z-index:9999;width:160px;height:90px";
+          box.append(host);
+          document.body.append(box);
+          const layers = planes.slice(0, count).map(img => ({
+            img, src: img.src, dMin: 0, dMax: 1,
+          }));
+          return renderWebGPULayers(host, [], 0, 160, 90, {
+            stillBack: packed, depthImage: depth, depthMeta: {...meta, focus_z: 1.5},
+            depthLayers: {depthImg: packed, depthSrc: packed.src, key: String(count), layers},
+          });
+        }""", {"urls": urls, "meta": meta, "count": count})
+        box = page.locator("#packed-probe")
+        frame = Image.open(BytesIO(box.screenshot())).convert("RGB")
+        w, h = frame.size
+        sharp = _row_contrast(frame, w // 8, w * 3 // 8, h // 2)
+        soft = _row_contrast(frame, w * 5 // 8, w * 7 // 8, h // 2)
+        assert sharp > soft + 8, (count, sharp, soft)
+        if count == 3:
+            red, green, _ = frame.getpixel((w // 2, h // 2))
+            assert red > green + 100, (red, green)
+        box.evaluate("box => box.remove()")
 
 
 def check_webgpu_depth_and_layers(page):
@@ -1253,7 +1300,7 @@ def check_enhancement(page, fixture):
     expect(dialog).to_be_hidden()
 
 
-def run(*, webgpu=False, renderer_only=False, enhancement_only=False):
+def run(*, webgpu=False, renderer_only=False, enhancement_only=False, packed_only=False):
     fixture = SoundstagePageVideoTests()
     fixture.setUp()
     listener = socket.socket()
@@ -1302,6 +1349,12 @@ def run(*, webgpu=False, renderer_only=False, enhancement_only=False):
                 page.set_default_timeout(7000)
                 check_enhancement(page, fixture)
                 assert not errors, errors
+                browser.close()
+                return
+            if renderer_only or packed_only:
+                check_packed_layer_focus(page)
+                assert not errors, errors
+            if packed_only:
                 browser.close()
                 return
             if renderer_only:
@@ -1801,6 +1854,9 @@ def run_focus_export():
 if __name__ == "__main__":
     if "--enhancement-only" in sys.argv:
         run(webgpu=True, enhancement_only=True)
+        sys.exit(0)
+    if "--packed-only" in sys.argv:
+        run(webgpu=True, packed_only=True)
         sys.exit(0)
     if "--renderer-only" in sys.argv:
         run(webgpu=True, renderer_only=True)
