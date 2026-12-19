@@ -431,20 +431,18 @@
     }
   });
 
+  const setPill = (el, variant, text) => {
+    el.className = variant ? `pill ${variant}` : "pill";
+    el.textContent = text;
+  };
+
   const renderOpenAiKey = () => {
     const ok = app.openaiKey || app.llm?.openai_key;
     if (!ok) return;
     const pill = $("openai-key-pill");
-    if (ok.session_set) {
-      pill.className = "pill";
-      pill.textContent = `Session key active · ${ok.masked}`;
-    } else if (ok.env_set) {
-      pill.className = "pill muted-pill";
-      pill.textContent = "Using server OPENAI_API_KEY";
-    } else {
-      pill.className = "pill warn";
-      pill.textContent = "Not configured";
-    }
+    if (ok.session_set) setPill(pill, "", `Session key active · ${ok.masked}`);
+    else if (ok.env_set) setPill(pill, "muted-pill", "Using server OPENAI_API_KEY");
+    else setPill(pill, "warn", "Not configured");
     $("openai-key-clear").hidden = !ok.session_set;
   };
 
@@ -590,19 +588,10 @@
     $("decision-enabled").disabled = Boolean(d.env_disabled);
     $("decision-tier").value = d.tier === "paid" ? "paid" : "free";
     const pill = $("decision-status-pill");
-    if (d.env_disabled) {
-      pill.className = "pill warn";
-      pill.textContent = "Disabled by H3_DECISION=0";
-    } else if (!d.enabled) {
-      pill.className = "pill muted-pill";
-      pill.textContent = "Off";
-    } else if (!d.key_ready) {
-      pill.className = "pill warn";
-      pill.textContent = "Waiting for Gemini key";
-    } else {
-      pill.className = "pill";
-      pill.textContent = `Active · ${d.tier === "paid" ? "Paid tier" : "Free tier"}`;
-    }
+    if (d.env_disabled) setPill(pill, "warn", "Disabled by H3_DECISION=0");
+    else if (!d.enabled) setPill(pill, "muted-pill", "Off");
+    else if (!d.key_ready) setPill(pill, "warn", "Waiting for Gemini key");
+    else setPill(pill, "", `Active · ${d.tier === "paid" ? "Paid tier" : "Free tier"}`);
     const u = d.usage || {};
     const rpmUsed = Number(u.rpm_used ?? 0);
     const rpmLimit = Number(u.rpm_limit ?? (d.tier === "paid" ? 1500 : 200));
@@ -627,19 +616,19 @@
     $("gemini-key-form").hidden = false;
     const gPill = $("gemini-key-pill");
     if (gk.session_set) {
-      gPill.className = "pill";
-      gPill.textContent = `Session key active · ${gk.masked}`;
+      setPill(gPill, "", `Session key active · ${gk.masked}`);
     } else if (gk.env_set) {
-      gPill.className = "pill muted-pill";
-      gPill.textContent = gk.free_env_set
-        ? "Using server GEMINI_API_KEY · GEMINI_FREE_API_KEY for light models"
-        : "Using server GEMINI_API_KEY";
+      setPill(
+        gPill,
+        "muted-pill",
+        gk.free_env_set
+          ? "Using server GEMINI_API_KEY · GEMINI_FREE_API_KEY for light models"
+          : "Using server GEMINI_API_KEY",
+      );
     } else if (gk.free_env_set) {
-      gPill.className = "pill muted-pill";
-      gPill.textContent = "Using server GEMINI_FREE_API_KEY (light models only)";
+      setPill(gPill, "muted-pill", "Using server GEMINI_FREE_API_KEY (light models only)");
     } else {
-      gPill.className = "pill warn";
-      gPill.textContent = "Not configured";
+      setPill(gPill, "warn", "Not configured");
     }
     $("gemini-key-clear").hidden = !gk.session_set;
     renderDecision();
@@ -649,19 +638,10 @@
     const hf = app.hfToken;
     $("hf-token-form").hidden = false;
     const pill = $("hf-token-pill");
-    if (hf.session_set) {
-      pill.className = "pill";
-      pill.textContent = `Session token active · ${hf.masked}`;
-    } else if (hf.env_set) {
-      pill.className = "pill muted-pill";
-      pill.textContent = "Using server HF_TOKEN";
-    } else if (hf.cli_set) {
-      pill.className = "pill muted-pill";
-      pill.textContent = "Using Hugging Face CLI login";
-    } else {
-      pill.className = "pill warn";
-      pill.textContent = "Not configured";
-    }
+    if (hf.session_set) setPill(pill, "", `Session token active · ${hf.masked}`);
+    else if (hf.env_set) setPill(pill, "muted-pill", "Using server HF_TOKEN");
+    else if (hf.cli_set) setPill(pill, "muted-pill", "Using Hugging Face CLI login");
+    else setPill(pill, "warn", "Not configured");
     $("hf-token-clear").hidden = !hf.session_set;
   };
 
@@ -1233,36 +1213,38 @@
               rerender();
             },
           })),
-        h("div", {class: "project-list"}, ...group.items.map((p) => {
+        h("div", {class: "project-list"}, ...(() => {
           const groupHasThumb = group.items.some((it) => Boolean(it.thumbnail_url));
-          const key = projectKey(p);
-          const checked = selected.has(key);
-          const exists = existsAtDest(p);
-          const [badgeText, badgeClass] = !exists
-            ? ["New", "pill"]
-            : app.conflict === "skip"
-              ? ["Exists · will skip", "pill muted-pill"]
-              : app.conflict === "overwrite"
-                ? ["Exists · incremental sync", "pill warn"]
-                : ["Exists · kept as a copy", "pill warn"];
-          const meta = [p.summary, p.updated ? `updated ${relativeTime(p.updated)}` : ""].filter(Boolean).join(" · ");
-          return h("label", {class: checked ? "project-check selected" : "project-check"},
-            h("input", {
-              type: "checkbox",
-              checked,
-              "aria-label": `Select ${p.name || p.id}`,
-              onchange: (event) => {
-                if (event.target.checked) selected.add(key);
-                else selected.delete(key);
-                rerender();
-              },
-            }),
-            groupHasThumb ? projectVisual(p, "md") : null,
-            h("span", {class: "stack-4 grow"},
-              h("strong", {class: "project-check-title", text: p.name || p.id}),
-              meta ? h("span", {class: "small muted", text: meta}) : null),
-            h("span", {class: `${badgeClass} status-badge`}, h("span", {class: "dot", "aria-hidden": "true"}), badgeText));
-        })));
+          return group.items.map((p) => {
+            const key = projectKey(p);
+            const checked = selected.has(key);
+            const exists = existsAtDest(p);
+            const [badgeText, badgeClass] = !exists
+              ? ["New", "pill"]
+              : app.conflict === "skip"
+                ? ["Exists · will skip", "pill muted-pill"]
+                : app.conflict === "overwrite"
+                  ? ["Exists · incremental sync", "pill warn"]
+                  : ["Exists · kept as a copy", "pill warn"];
+            const meta = [p.summary, p.updated ? `updated ${relativeTime(p.updated)}` : ""].filter(Boolean).join(" · ");
+            return h("label", {class: checked ? "project-check selected" : "project-check"},
+              h("input", {
+                type: "checkbox",
+                checked,
+                "aria-label": `Select ${p.name || p.id}`,
+                onchange: (event) => {
+                  if (event.target.checked) selected.add(key);
+                  else selected.delete(key);
+                  rerender();
+                },
+              }),
+              groupHasThumb ? projectVisual(p, "md") : null,
+              h("span", {class: "stack-4 grow"},
+                h("strong", {class: "project-check-title", text: p.name || p.id}),
+                meta ? h("span", {class: "small muted", text: meta}) : null),
+              h("span", {class: `${badgeClass} status-badge`}, h("span", {class: "dot", "aria-hidden": "true"}), badgeText));
+          });
+        })())));
     }));
 
     const picked = list.filter((p) => selected.has(projectKey(p)));
@@ -2365,12 +2347,8 @@
       $(`panel-${id}`).hidden = id !== tabId;
     }
     if (tabId === "projects" && app.tailscaleEnabled && !app.tailscaleDiscovered) discoverWorkshop();
-    if (tabId === "jobs") {
-      loadSection("jobs");
-      scheduleJobsPoll(2000);
-    } else {
-      scheduleJobsPoll(2000);
-    }
+    if (tabId === "jobs") loadSection("jobs");
+    scheduleJobsPoll(2000);
     queueFit();
   };
 
@@ -2838,13 +2816,11 @@
       if (await loadSection("backend")) toast("Backend telemetry refreshed.");
     });
 
-    $("unload-btn").addEventListener("click", guard(async () => {
+    const onUnload = guard(async () => {
       await startRun("unload", "/unload");
-    }));
-
-    $("topbar-unload-btn")?.addEventListener("click", guard(async () => {
-      await startRun("unload", "/unload");
-    }));
+    });
+    $("unload-btn").addEventListener("click", onUnload);
+    $("topbar-unload-btn")?.addEventListener("click", onUnload);
 
     $("topbar-jobs-btn")?.addEventListener("click", () => switchTab("jobs"));
     $("serving-open-creds")?.addEventListener("click", () => switchTab("credentials"));

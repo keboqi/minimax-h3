@@ -1113,7 +1113,6 @@ test("Step 3 is Voices-only with Mini/Full toggle; Step 4 defaults to Mini shots
         const all = walk(this);
         if (sel === "[data-track-group]") return all.filter((n) => n.dataset?.trackGroup);
         if (sel === "button") return all.filter((n) => n.tag === "button");
-        if (sel === "#player-timeline-density button[data-tl-density]") return all.filter((n) => n.tag === "button" && n.dataset?.tlDensity);
         return [];
       },
       querySelector() { return null; },
@@ -1129,7 +1128,6 @@ test("Step 3 is Voices-only with Mini/Full toggle; Step 4 defaults to Mini shots
     addEventListener() {},
     querySelectorAll(sel) {
       const all = walk(this);
-      if (sel === "#player-timeline-density button[data-tl-density]") return all.filter((n) => n.tag === "button" && n.dataset?.tlDensity);
       if (sel === "button[data-timeline-autoscroll]") return all.filter((n) => n.tag === "button" && n.dataset?.timelineAutoscroll);
       if (sel === "button[data-timeline-center]") return all.filter((n) => n.tag === "button" && n.dataset?.timelineCenter);
       return [];
@@ -1145,7 +1143,6 @@ test("Step 3 is Voices-only with Mini/Full toggle; Step 4 defaults to Mini shots
   globalThis.window = {matchMedia: () => ({matches: false})};
   try {
     const $ = (id) => (id === "player" ? box : walk(box).find((n) => n.id === id) || null);
-    let mixLayout = "overview";
     const pickedShots = [];
     const state = {
       screen: "mix",
@@ -1186,7 +1183,6 @@ test("Step 3 is Voices-only with Mini/Full toggle; Step 4 defaults to Mini shots
       pickShot: (idx) => pickedShots.push(idx),
       getPlayer: () => ({paused: true, currentTime: 0, duration: 10}),
       toast: () => {},
-      getMixLayout: () => mixLayout,
     });
 
     // Step 3 Overview: Voices-only, hides Shots/Sounds toggles & sound legend, starts collapsed (Mini) and expands to Full.
@@ -1215,11 +1211,20 @@ test("Step 3 is Voices-only with Mini/Full toggle; Step 4 defaults to Mini shots
     assert.equal(miniShots.length, 2);
     miniShots[1].onclick({stopPropagation() {}});
     assert.deepEqual(pickedShots, [1]);
+    const visualZoom = () => walk(box).find((n) => n["aria-label"] === "Visuals timeline zoom");
+    visualZoom().children[1].onclick();
+    assert.equal(walk(box).find((n) => n.id === "compact-lanes").style.minWidth, "200%");
+    assert.deepEqual(mix.getTimelineZoomState(), {full: 1, speech: 1, visual: 2});
     const expandVisBtn = walk(box).find((n) => n.id === "player-timeline-expand");
     assert.ok(expandVisBtn);
     assert.equal(expandVisBtn["aria-expanded"], "false");
     expandVisBtn.onclick();
-    assert.ok(walk(box).find((n) => String(n.class || "").includes("compact-visual-grid")));
+    const grid = walk(box).find((n) => String(n.class || "").includes("compact-visual-grid"));
+    assert.equal(grid.style.minWidth, "200%");
+    assert.equal(visualZoom().children[1]["aria-pressed"], "true");
+    visualZoom().children[0].onclick();
+    assert.equal(grid.style.minWidth, "");
+    assert.equal(visualZoom().children[1]["aria-pressed"], "false");
     assert.equal(walk(box).filter((n) => String(n.class || "").includes("mini-shot-clip")).length, 0);
     assert.equal(walk(box).find((n) => n.id === "player-timeline-expand")["aria-expanded"], "true");
   } finally {

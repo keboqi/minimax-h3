@@ -3,7 +3,7 @@
 
 import {createHostLoader} from "./host_loader.js";
 import {activeSpeech, recentSpeech} from "./stage.js";
-import {activeSoundCaptions, createUnifiedSubtitleRenderer, nextSubtitleWordChange} from "./subtitle_renderer.js";
+import {activeSoundCaptions, createUnifiedSubtitleRenderer, fitMinCanvasSize, nextSubtitleWordChange} from "./subtitle_renderer.js";
 
 const NARRATOR_RE = /^(narrator|旁白|storyteller|story teller)$/i;
 const CONVERSATION_WINDOW_SEC = 18;
@@ -450,12 +450,7 @@ export function createDialogueStage({ apiBase = "/soundstage/api", h, onHostChan
     const cw = liveW || cssW || 640;
     const ch = liveH || cssH || 360;
     const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    const rawW = Math.max(1, cw * dpr);
-    const rawH = Math.max(1, ch * dpr);
-    const minDim = Math.min(rawW, rawH);
-    const upscale = minDim < 68 ? (68 / minDim) : 1;
-    const w = Math.max(1, Math.round(rawW * upscale));
-    const h = Math.max(1, Math.round(rawH * upscale));
+    const {w, h} = fitMinCanvasSize(cw * dpr, ch * dpr, 68);
     if (canvasEl.width !== w || canvasEl.height !== h) {
       canvasEl.width = w;
       canvasEl.height = h;

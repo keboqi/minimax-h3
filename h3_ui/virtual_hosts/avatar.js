@@ -1706,6 +1706,17 @@ void main() {
     ];
   }
 
+  function fitMinCanvasSize(width, height, minShortSide) {
+    const safeW = Math.max(1, Number(width) || 1);
+    const safeH = Math.max(1, Number(height) || 1);
+    const minDim = Math.min(safeW, safeH);
+    const upscale = minDim < minShortSide ? (minShortSide / minDim) : 1;
+    return {
+      w: Math.max(1, Math.round(safeW * upscale)),
+      h: Math.max(1, Math.round(safeH * upscale)),
+    };
+  }
+
   // ---- Layered `.bcpuppet` Canvas2D Renderer ----
   class PuppetCanvasRenderer {
     constructor(canvas) {
@@ -1766,12 +1777,7 @@ void main() {
       }
       const cw = liveW || this._cssW || 240;
       const ch = liveH || this._cssH || 240;
-      const rawW = Math.max(1, cw * dpr);
-      const rawH = Math.max(1, ch * dpr);
-      const minDim = Math.min(rawW, rawH);
-      const upscale = minDim < 120 ? (120 / minDim) : 1;
-      const w = Math.max(1, Math.round(rawW * upscale));
-      const h = Math.max(1, Math.round(rawH * upscale));
+      const { w, h } = fitMinCanvasSize(cw * dpr, ch * dpr, 120);
       if (this.canvas.width !== w || this.canvas.height !== h) {
         this.canvas.width = w;
         this.canvas.height = h;

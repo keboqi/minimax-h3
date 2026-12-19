@@ -38,6 +38,67 @@ export function writePref(key, value) {
   } catch { /* Storage may be blocked. */ }
 }
 
+/** Return true when the user has requested reduced motion. */
+export function prefersReducedMotion() {
+  return Boolean(globalThis.window?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+}
+
+/** Stop propagation, prevent default, and clear accidental text selection on double-click actions. */
+export function clearDblClick(event) {
+  event?.stopPropagation?.();
+  event?.preventDefault?.();
+  globalThis.window?.getSelection?.()?.removeAllRanges?.();
+}
+
+/** Create a lightweight inline preview audio toggle shared by Cast and Speech inspector controls. */
+export function createPreviewPlayer(getAudio) {
+  let playingUrl = null;
+  let activeUpdate = null;
+  const isPlaying = (url) => {
+    const audio = getAudio?.();
+    return Boolean(url && audio && !audio.paused && playingUrl === url);
+  };
+  const toggle = (url, onUpdate = () => {}) => {
+    const audio = getAudio?.();
+    if (!audio || !url) return;
+    if (isPlaying(url)) {
+      audio.pause();
+      playingUrl = null;
+      activeUpdate = null;
+      onUpdate();
+      return;
+    }
+    const prevUpdate = activeUpdate;
+    playingUrl = url;
+    activeUpdate = onUpdate;
+    audio.src = url;
+    audio.onended = () => {
+      if (playingUrl === url) {
+        playingUrl = null;
+        activeUpdate = null;
+        onUpdate();
+      }
+    };
+    audio.onpause = () => {
+      if (playingUrl === url) {
+        playingUrl = null;
+        activeUpdate = null;
+        onUpdate();
+      }
+    };
+    audio.play().catch(() => {
+      if (playingUrl === url) {
+        playingUrl = null;
+        activeUpdate = null;
+        onUpdate();
+      }
+    });
+    if (prevUpdate && prevUpdate !== onUpdate) prevUpdate();
+    onUpdate();
+  };
+  return {isPlaying, toggle};
+}
+
 /** Wire click and arrow-key navigation for an ARIA tablist whose tabs expose aria-controls. */
 export function bindTablist($, tabIds) {
   const tabs = tabIds.map((id) => $(id)).filter(Boolean);
@@ -116,6 +177,12 @@ export function createLayout({$, clock, onLayoutChange = null}) {
       button.setAttribute("aria-pressed", String(button.dataset?.screenLayout === next));
     }
     if (screen === "mix") applyMixPanelsForLayout(next);
+  }
+
+  function ensureInspectorLayout(screen) {
+    if (screen in SCREEN_KEYS && screenLayouts[screen] === "overview") {
+      setScreenLayout(screen, "split");
+    }
   }
 
   function setScreenLayout(screen, mode, {persist = true} = {}) {
@@ -210,25 +277,19 @@ export function createLayout({$, clock, onLayoutChange = null}) {
     bindScriptColumns();
     bindTablist($, ["writer-tab-built", "writer-tab-paste"]);
     mixTablist = bindTablist($, ["mix-tab-line", "mix-tab-sound"]);
-    const mixTabLine = $("mix-tab-line");
-    const mixTabSound = $("mix-tab-sound");
-    mixTabLine?.addEventListener("click", () => {
-      activeMixTab = "mix-tab-line";
-      if (screenLayouts.mix === "finetune") applyMixPanelsForLayout("finetune");
-    });
-    mixTabSound?.addEventListener("click", () => {
-      activeMixTab = "mix-tab-sound";
-      if (screenLayouts.mix === "finetune") applyMixPanelsForLayout("finetune");
-    });
+    for (const tabId of ["mix-tab-line", "mix-tab-sound"]) {
+      $(tabId)?.addEventListener("click", () => {
+        activeMixTab = tabId;
+        if (screenLayouts.mix === "finetune") applyMixPanelsForLayout("finetune");
+      });
+    }
     bindCastViewFilter();
     bindScreenLayouts();
   }
 
   function selectMixTab(tabId, focus = false) {
     activeMixTab = tabId || activeMixTab;
-    if (focus && screenLayouts.mix === "overview") {
-      setScreenLayout("mix", "split");
-    }
+    if (focus) ensureInspectorLayout("mix");
     mixTablist?.select(activeMixTab, focus);
     if (screenLayouts.mix === "finetune") {
       applyMixPanelsForLayout("finetune");
@@ -302,6 +363,7 @@ export function createLayout({$, clock, onLayoutChange = null}) {
     renderScriptOverview,
     renderCastOverview,
     getScreenLayout,
+    ensureInspectorLayout,
     setScreenLayout,
     setCastLayout: (mode, opts) => setScreenLayout("cast", mode, opts),
     setMixLayout: (mode, opts) => setScreenLayout("mix", mode, opts),

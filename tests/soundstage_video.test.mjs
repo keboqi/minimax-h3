@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {createVideo} from "../h3_ui/soundstage/page/video.js";
-import {stageFrame} from "../h3_ui/soundstage/page/stage.js";
+import {findStillShot, shotStartTime, stageFrame} from "../h3_ui/soundstage/page/stage.js";
 
 test("the video file button follows the current effects and reduced motion", (t) => {
   const oldWindow = globalThis.window;
@@ -142,7 +142,7 @@ test("Enhance visual effects hosts Depth & Normal controls (moved out of How it'
       writerService: () => ({}),
     });
     const styleDepthSelect = () => walk($("style-dialog")).find((node) => node.tag === "select" && node.id === "video-depth-model");
-    const enhanceBtn = () => walk($("illustrate-main")).find((node) => node.tag === "button" && text(node) === "Enhance visual effects");
+    const enhanceBtn = () => walk($("illustrate-main")).find((node) => node.tag === "button" && node["aria-controls"] === "effect-pass-dialog");
     const depthButton = () => walk($("effect-pass-dialog")).find((node) => node.tag === "button" && text(node).includes("Generate depth & normals"));
 
     video.renderVideo();
@@ -384,4 +384,16 @@ test("createVideo pickShot seeks to exact stills start and paintStills shows the
     if (oldWindow === undefined) delete globalThis.window; else globalThis.window = oldWindow;
     if (oldDocument === undefined) delete globalThis.document; else globalThis.document = oldDocument;
   }
+});
+
+test("findStillShot and shotStartTime do not spuriously match missing shot_id values", () => {
+  const stills = [
+    {index: 0, start: 0, end: 4, url: "/s0.jpg"},
+    {index: 2, start: 8.5, end: 12, url: "/s2.jpg"},
+  ];
+  assert.equal(findStillShot(stills, {index: 1, start: 4}), null);
+  assert.equal(shotStartTime(stills, {index: 1, start: 4}), 4);
+  assert.equal(findStillShot(stills, {index: 2, start: 8.4}), stills[1]);
+  assert.equal(shotStartTime(stills, {index: 2, start: 8.4}), 8.5);
+  assert.equal(shotStartTime(stills, null), 0);
 });

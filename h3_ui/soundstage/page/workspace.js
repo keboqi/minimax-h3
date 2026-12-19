@@ -1,5 +1,5 @@
 import {createPlayback, mixAudioUrl} from "./mix_audio.js";
-import {activeSpeech, highlightWords} from "./stage.js";
+import {activeSpeech, highlightWords, shotStartTime} from "./stage.js";
 import {DEFAULT_DIALOGUE_STYLE, createDialogueStage, isNarratorSpeaker} from "./dialogue_stage.js";
 import {createScript} from "./script.js";
 import {createScriptView} from "./scriptview.js";
@@ -2197,7 +2197,7 @@ export function startWorkspace() {
     const found = speakers.find((s) =>
       [s.name, s.save_name, s.saved_name].some((cand) => String(cand || "").trim().toLowerCase() === key));
     show("cast");
-    if (layout.getScreenLayout("cast") === "overview") layout.setCastLayout("split");
+    layout.ensureInspectorLayout("cast");
     layout.ensureCastSection("voice");
     if (!found) {
       toast(`"${name}" isn't in Cast & sounds yet.`);
@@ -2214,7 +2214,7 @@ export function startWorkspace() {
     const found = sounds.find((s) =>
       [s.name, s.save_name, s.preset].some((cand) => String(cand || "").trim().toLowerCase() === key));
     show("cast");
-    if (layout.getScreenLayout("cast") === "overview") layout.setCastLayout("split");
+    layout.ensureInspectorLayout("cast");
     layout.ensureCastSection("sound");
     if (!found) {
       toast(`Sound "${name}" isn't in Cast & sounds yet.`);
@@ -2239,7 +2239,7 @@ export function startWorkspace() {
 
   function openCastMusic() {
     show("cast");
-    if (layout.getScreenLayout("cast") === "overview") layout.setCastLayout("split");
+    layout.ensureInspectorLayout("cast");
     layout.ensureCastSection("sound");
     const card = $("cast-music-card");
     pulseElement(card);
@@ -2259,7 +2259,7 @@ export function startWorkspace() {
 
   function openCastGeneratorSettings(which = null) {
     show("cast");
-    if (layout.getScreenLayout("cast") === "overview") layout.setCastLayout("split");
+    layout.ensureInspectorLayout("cast");
     const details = document.querySelector(".cast-side details.generator-settings");
     if (details) {
       details.open = true;
@@ -2350,13 +2350,7 @@ export function startWorkspace() {
     }
     const row = state.project?.video?.plan?.rows?.[index];
     show("timeline");
-    if (row) {
-      const stills = state.project?.video?.stills?.shots;
-      const still = stills?.length
-        ? stills.find((item) => (row.shot_id && item.shot_id === row.shot_id) || item.index === row.index)
-        : null;
-      seek(Number.isFinite(still?.start) ? still.start : row.start);
-    }
+    if (row) seek(shotStartTime(state.project?.video?.stills?.shots, row));
     setTimelineSelection({kind: "shot", index});
     focusTimelineClip(`.shot-clip[data-shot="${index}"]`);
   }
@@ -2365,7 +2359,7 @@ export function startWorkspace() {
     const result = state.project?.result;
     if (!result || !result.lines[index]) return;
     if (state.screen !== "mix") show("mix");
-    if (layout.getScreenLayout("mix") === "overview") layout.setMixLayout("split");
+    layout.ensureInspectorLayout("mix");
     if (state.filter !== "all") {
       const take = lineTakes(result)[index];
       if (take?.status !== state.filter) {
@@ -2393,7 +2387,7 @@ export function startWorkspace() {
     const planRows = state.project?.video?.plan?.rows || [];
     if (!planRows[index]) return;
     if (state.screen !== "illustrate") show("illustrate");
-    if (layout.getScreenLayout("illustrate") === "overview") layout.setIllustrateLayout("split");
+    layout.ensureInspectorLayout("illustrate");
     state.illustrateView = "shots";
     if (state.shotFilter === "needs" && planRows[index].status === "drawn") {
       state.shotFilter = "all";
@@ -2457,7 +2451,6 @@ export function startWorkspace() {
     findScriptLine: (kind, index) => jump.findScriptLine(kind, index),
     selectMixTab: (tabId) => layout.selectMixTab(tabId),
     stageInteraction: () => stageInteraction,
-    getMixLayout: () => layout.getScreenLayout("mix"),
     setMixLayout: (mode) => layout.setMixLayout(mode),
   });
   const {videoRunning, visualSource, videoFileButton, paintStills, videoField, renderVideo, renderIllustrate,

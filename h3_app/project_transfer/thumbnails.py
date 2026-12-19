@@ -37,6 +37,15 @@ def _ffmpeg_available() -> bool:
     return shutil.which("ffmpeg") is not None
 
 
+def parse_json_object(raw: Any) -> dict[str, Any]:
+    """Safely parse a JSON string into a dict, returning ``{}`` on error or non-object JSON."""
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _is_regular_file(path: Path | None) -> bool:
     if path is None:
         return False
@@ -44,6 +53,26 @@ def _is_regular_file(path: Path | None) -> bool:
         return path.is_file() and not path.is_symlink()
     except OSError:
         return False
+
+
+def _nonempty_regular_file(path: Path | None) -> bool:
+    if not _is_regular_file(path):
+        return False
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _resolve_contained(raw: Any, root_resolved: Path) -> Path | None:
+    name = str(raw or "").strip()
+    if not name:
+        return None
+    try:
+        cand = (root_resolved / name).resolve()
+    except OSError:
+        return None
+    return cand if cand.is_relative_to(root_resolved) and _is_regular_file(cand) else None
 
 
 def _resolve_under(raw: Any, base_dir: Path) -> Path | None:
@@ -98,26 +127,13 @@ def _local_virtual_host_thumb(
         if not allow_builtin:
             return None
         target = st.baocut_dir / f"{aid}.webp"
-        try:
-            if target.is_file() and not target.is_symlink() and target.stat().st_size > 0:
-                return ("image_direct", target)
-        except OSError:
-            return None
-        return None
+        return ("image_direct", target) if _nonempty_regular_file(target) else None
     for ext in _THUMB_EXTS:
         cand = st.custom_dir / f"{aid}{ext}"
-        try:
-            if cand.is_file() and not cand.is_symlink() and cand.stat().st_size > 0:
-                return ("image_direct", cand)
-        except OSError:
-            continue
+        if _nonempty_regular_file(cand):
+            return ("image_direct", cand)
     pkg = st.custom_dir / f"{aid}.bcpuppet"
-    try:
-        if pkg.is_file() and not pkg.is_symlink() and pkg.stat().st_size > 0:
-            return ("virtual_host_pkg", pkg)
-    except OSError:
-        return None
-    return None
+    return ("virtual_host_pkg", pkg) if _nonempty_regular_file(pkg) else None
 
 
 def thumb_meta_from_source(source: tuple[str, Path] | None) -> dict[str, Any]:
@@ -199,38 +215,21 @@ def _soundstage_stills_thumb(folder: Path, visuals_mod) -> tuple[str, Path] | No
     if not _is_regular_file(record_path):
         return None
     try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        record = parse_json_object(record_path.read_text(encoding="utf-8"))
+    except OSError:
         return None
-    if not isinstance(record, Mapping):
+    if not record:
         return None
     folder_resolved = folder.resolve()
-    for shot in record.get("shots") or ():
-        if not isinstance(shot, Mapping):
-            continue
-        img_name = str(shot.get("image") or "").strip()
-        if not img_name:
-            continue
-        try:
-            cand = (folder_resolved / img_name).resolve()
-        except OSError:
-            continue
-        if cand.is_relative_to(folder_resolved) and _is_raster_image(cand):
-            return ("image", cand)
+    shots = record.get("shots") or ()
     portraits = record.get("portraits")
-    if isinstance(portraits, Mapping):
-        for item in portraits.values():
-            if not isinstance(item, Mapping):
-                continue
-            img_name = str(item.get("image") or "").strip()
-            if not img_name:
-                continue
-            try:
-                cand = (folder_resolved / img_name).resolve()
-            except OSError:
-                continue
-            if cand.is_relative_to(folder_resolved) and _is_raster_image(cand):
-                return ("image", cand)
+    candidates = [*shots, *(portraits.values() if isinstance(portraits, Mapping) else ())]
+    for item in candidates:
+        if not isinstance(item, Mapping):
+            continue
+        cand = _resolve_contained(item.get("image"), folder_resolved)
+        if _is_raster_image(cand):
+            return ("image", cand)
     return None
 
 
@@ -295,15 +294,11 @@ def find_dubbing_thumb(
                 return ("video", cand)
 
     files = sess_data.get("files") if isinstance(sess_data.get("files"), Mapping) else {}
-    source_name = str(files.get("source") or "").strip()
+    source_name = files.get("source")
     if sess_data.get("video") and source_name:
-        try:
-            root_resolved = session_root.resolve()
-            cand = (root_resolved / source_name).resolve()
-            if cand.is_relative_to(root_resolved) and _can_thumb_video(cand, runtime):
-                return ("video", cand)
-        except OSError:
-            pass
+        cand = _resolve_contained(source_name, session_root.resolve())
+        if _can_thumb_video(cand, runtime):
+            return ("video", cand)
     return None
 
 
@@ -371,7 +366,9 @@ def _podcast_avatar_ids(project: Mapping[str, Any]) -> list[str]:
     return ids
 
 
-def _materialize_source(source: tuple[str, Path], runtime) -> tuple[Path, str, str] | None:
+def _materialize_source(
+    source: tuple[str, Path], runtime, *, vh_store=None
+) -> tuple[Path, str, str] | None:
     source_kind, source_path = source
     source_ver = file_version(source_path)
     if source_kind == "image_direct":
@@ -379,9 +376,12 @@ def _materialize_source(source: tuple[str, Path], runtime) -> tuple[Path, str, s
             return None
         return (source_path, _mime_for(source_path), source_ver)
     if source_kind == "virtual_host_pkg":
-        from h3_app.virtual_hosts import store as vh_mod
+        if vh_store is not None:
+            st = vh_store
+        else:
+            from h3_app.virtual_hosts import store as vh_mod
 
-        st = vh_mod.VirtualHostStore.for_runtime(runtime)
+            st = vh_mod.VirtualHostStore.for_runtime(runtime)
         try:
             thumb_path, mime = st.resolve_thumbnail_path(source_path.stem)
         except (H3Error, OSError):
@@ -423,14 +423,7 @@ def resolve_project_thumbnail(
         if entry is None:
             return None
         source = find_virtual_host_thumb(str(entry["id"]), runtime, vh_store=st)
-        if source is None:
-            return None
-        source_ver = file_version(source[1])
-        try:
-            thumb_path, mime = st.resolve_thumbnail_path(str(entry["id"]))
-        except (H3Error, OSError):
-            return None
-        return (thumb_path, mime, source_ver)
+        return _materialize_source(source, runtime, vh_store=st) if source is not None else None
 
     if kind == "storyboard":
         if store is None:
@@ -439,9 +432,8 @@ def resolve_project_thumbnail(
             row = db.execute("SELECT payload FROM storyboards WHERE id=?", (project_id,)).fetchone()
         if row is None:
             return None
-        try:
-            board = json.loads(row["payload"])
-        except (TypeError, ValueError):
+        board = parse_json_object(row["payload"])
+        if not board:
             return None
         source = find_storyboard_thumb(board, runtime)
         return _materialize_source(source, runtime) if source is not None else None
@@ -456,12 +448,7 @@ def resolve_project_thumbnail(
             ).fetchone()
         if row is None:
             return None
-        try:
-            payload = json.loads(row["payload"])
-        except (TypeError, ValueError):
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
+        payload = parse_json_object(row["payload"])
         source = find_soundstage_thumb(project_id, row["result"], payload, runtime)
         return _materialize_source(source, runtime) if source is not None else None
 

@@ -1318,6 +1318,7 @@ class SystemPageTests(unittest.TestCase):
 
         def fake_transport(request: httpx.Request) -> httpx.Response:
             self.assertEqual(request.url.path, "/api/projects/transfer/thumbnail")
+            self.assertEqual(dict(request.url.params), {"kind": "virtual_host", "id": vh_id, "v": "abc-123"})
             self.assertEqual(request.headers.get("Modal-Key"), "secret-key")
             self.assertEqual(request.headers.get("Modal-Secret"), "secret-val")
             return httpx.Response(200, headers={"content-type": "image/webp"}, content=webp_bytes)

@@ -194,6 +194,18 @@ function drawRoundedRect(ctx, x, y, w, h, r) {
   }
 }
 
+/** Scale canvas dimensions uniformly so the shorter side is at least minShortSide pixels. */
+export function fitMinCanvasSize(width, height, minShortSide) {
+  const safeW = Math.max(1, Number(width) || 1);
+  const safeH = Math.max(1, Number(height) || 1);
+  const minDim = Math.min(safeW, safeH);
+  const upscale = minDim < minShortSide ? (minShortSide / minDim) : 1;
+  return {
+    w: Math.max(1, Math.round(safeW * upscale)),
+    h: Math.max(1, Math.round(safeH * upscale)),
+  };
+}
+
 export function createUnifiedSubtitleRenderer({
   video = {},
   tracks: initialTracks = null,
@@ -284,12 +296,7 @@ export function createUnifiedSubtitleRenderer({
     if (!Av?.HostRigState || !Av?.PuppetCanvasRenderer) return null;
     const puppet = resolvePuppet(entry.avatarId);
     if (!puppet) return null;
-    const safeSw = Math.max(1, Number(sw) || 1);
-    const safeSh = Math.max(1, Number(sh) || 1);
-    const minDim = Math.min(safeSw, safeSh);
-    const upscale = minDim < 120 ? (120 / minDim) : 1;
-    const targetW = Math.max(1, Math.round(safeSw * upscale));
-    const targetH = Math.max(1, Math.round(safeSh * upscale));
+    const {w: targetW, h: targetH} = fitMinCanvasSize(sw, sh, 120);
     const autoFlip = entry.slot === "right" ? !entry.flipX : Boolean(entry.flipX);
     let rec = rigs.get(entry.key);
     if (!rec) {

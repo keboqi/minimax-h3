@@ -2,9 +2,9 @@ import {effectsEnabled, effectTrack, lastAtOrBefore, preloadShotAssets, prepareS
 import {openEffectsPicker} from "./effects_picker.js";
 import {exportStats} from "./export_settings.js";
 import {createEffectsPass, layerRegionIds, maskCssUrl} from "./effects_pass.js";
-import {readPref, writePref} from "./layout.js";
+import {clearDblClick, prefersReducedMotion, readPref, writePref} from "./layout.js";
 import {createMotionStudio} from "./motion_studio.js";
-import {paintStage, showStageStills, stageFrame, stageTimeline} from "./stage.js";
+import {findStillShot, paintStage, showStageStills, shotStartTime, stageFrame, stageTimeline} from "./stage.js";
 import {
   CURSOR_LIGHT_TYPES,
   DEFAULT_CURSOR_LIGHT_STRENGTH,
@@ -71,7 +71,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     if (!row) return;
     const video = state.project?.video || {};
     const presets = state.boot.video?.effect_presets || {};
-    const stillShot = (video.stills?.shots || []).find((item) => item.index === row.index || item.shot_id === row.shot_id);
+    const stillShot = findStillShot(video.stills?.shots, row);
     openEffectsPicker({
       h, dialog: $("effects-dialog"), row, orientation: video.orientation, presets,
       depthUrl: stillShot?.depth_url ?? null,
@@ -132,8 +132,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     const activeList = $("shot-list");
     const item = activeList?.querySelector?.(`.shot-row[data-shot="${index}"]`);
     if (!activeList || !item) return false;
-    const reduced = Boolean(globalThis.window?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-    const effectiveBehavior = reduced ? "auto" : behavior;
+    const effectiveBehavior = prefersReducedMotion() ? "auto" : behavior;
     const listRect = activeList.getBoundingClientRect?.();
     const itemRect = item.getBoundingClientRect?.();
     let itemTop, itemHeight;
@@ -149,25 +148,13 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     return true;
   }
 
-  function shotSeekTime(row) {
-    if (!row) return 0;
-    const stills = state.project?.video?.stills?.shots;
-    if (stills?.length) {
-      const match = stills.find((item) =>
-        (row.shot_id && item.shot_id === row.shot_id) || item.index === row.index
-      );
-      if (match && Number.isFinite(match.start)) return match.start;
-    }
-    return row.start;
-  }
-
   /** Pick a shot: it opens in the panel, and the player & zoomed timeline jump to it. */
   function pickShot(index, {jump = true, scroll = true, syncTimeline = true} = {}) {
     const row = rowsOf()[index];
     if (!row) return;
     if (singleShotPlayback && singleShotPlayback.index !== index) singleShotPlayback = null;
     state.shotPick = index;
-    if (jump && state.project.result) seek(shotSeekTime(row));
+    if (jump && state.project.result) seek(shotStartTime(state.project?.video?.stills?.shots, row));
     if (state.screen === "illustrate") {
       const list = $("shot-list");
       if (list && state.illustrateView === "shots") {
@@ -554,9 +541,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
           style: place(row.start, row.end),
           onclick: (event) => { event.stopPropagation(); pickShot(row.index); },
           ondblclick: (event) => {
-            event.stopPropagation();
-            event.preventDefault();
-            window.getSelection()?.removeAllRanges();
+            clearDblClick(event);
             onDoubleClick(row.index);
           },
         }, shotThumbnail(row), h("span", {"aria-hidden": "true"}, modeTag ? `${row.index + 1} · ${modeTag}` : row.index + 1));
@@ -582,9 +567,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
             style: place(row.start + vStart, row.start + vEnd),
             onclick: (event) => { event.stopPropagation(); pickShot(row.index); },
             ondblclick: (event) => {
-              event.stopPropagation();
-              event.preventDefault();
-              window.getSelection()?.removeAllRanges();
+              clearDblClick(event);
               onDoubleClick(row.index);
             },
           }, h("span", {"aria-hidden": "true"}, ready ? "Video ✓" : "Planned (hidden)"));
@@ -748,9 +731,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
                    title: "Double-click to view on timeline",
                    onclick: () => pickShot(row.index),
                    ondblclick: (event) => {
-                     event.stopPropagation();
-                     event.preventDefault();
-                     window.getSelection()?.removeAllRanges();
+                     clearDblClick(event);
                      if (!state.project.result) {
                        toast("Speak the project first to view it on the timeline.");
                        return;
@@ -1216,7 +1197,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
     const videoPanel = [renderVideoSlotCard(row, busy)];
 
     const regionCount = enhancement?.regions?.length || 0;
-    const stillShot = (video.stills?.shots || []).find((item) => item.index === row.index || item.shot_id === row.shot_id);
+    const stillShot = findStillShot(video.stills?.shots, row);
     const vfxPanel = mode === "motion"
       ? [h("p", {class: "muted small"}, "HyperFrame shots render animated graphics directly without still-image VFX layers.")]
       : [
@@ -1302,7 +1283,7 @@ export function createVideo({state, $, h, API = "/soundstage/api", api = null, n
                 return;
               }
               const cur = Number(p?.currentTime) || 0;
-              const start = shotSeekTime(row);
+              const start = shotStartTime(state.project?.video?.stills?.shots, row);
               const startAt = (cur > start + 0.05 && cur < row.end - 0.15) ? cur : start;
               singleShotPlayback = {index: row.index, start, end: row.end};
               seek(startAt, true);

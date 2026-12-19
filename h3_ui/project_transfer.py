@@ -681,8 +681,6 @@ def install_project_transfer_routes(
 
     @app.get("/api/projects/transfer/thumbnail", include_in_schema=False)
     def transfer_thumbnail(request: Request, kind: str, id: str, v: str = ""):
-        if kind not in PROJECT_KINDS or not id:
-            raise HTTPException(status_code=404, detail="Thumbnail not found.", headers={TRANSFER_HEADER: "1"})
         resolved = resolve_project_thumbnail(kind, id, store=store, runtime=runtime_config())
         if resolved is None:
             raise HTTPException(status_code=404, detail="Thumbnail not found.", headers={TRANSFER_HEADER: "1"})

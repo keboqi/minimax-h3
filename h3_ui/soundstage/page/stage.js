@@ -14,6 +14,21 @@ const EMPTY = Object.freeze([]);
 const SHOT_BOUNDARY_EPS = 0.005;
 const startOf = (shot) => shot.start;
 
+/** Match a plan row to its corresponding still shot without equating missing shot_ids. */
+export function findStillShot(stills, row) {
+  if (!row || !Array.isArray(stills) || !stills.length) return null;
+  return stills.find((item) =>
+    (Boolean(row.shot_id) && item.shot_id === row.shot_id) || item.index === row.index
+  ) || null;
+}
+
+/** Return the exact drawn start time for a shot row, falling back to its planned start. */
+export function shotStartTime(stills, row) {
+  if (!row) return 0;
+  const match = findStillShot(stills, row);
+  return Number.isFinite(match?.start) ? match.start : row.start;
+}
+
 export function stageLayers(onload) {
   const back = document.createElement("img"), front = document.createElement("img");
   back.id = "still-back";

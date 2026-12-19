@@ -6,7 +6,9 @@ import {
   MIX_LAYOUT_KEY,
   STAGE_LAYOUT_KEY,
   bindTablist,
+  clearDblClick,
   createLayout,
+  createPreviewPlayer,
   normalizeScreenLayout,
   normalizeStageLayout,
   readPref,
@@ -300,6 +302,10 @@ test("createLayout manages Cast, Mix, and Illustrate layout presets, persists pr
     const restored = createLayout({$, clock: () => "0:00"});
     assert.equal(restored.getScreenLayout("cast"), "overview");
     assert.equal(restored.getScreenLayout("illustrate"), "finetune");
+    restored.ensureInspectorLayout("cast");
+    assert.equal(restored.getScreenLayout("cast"), "split");
+    restored.ensureInspectorLayout("illustrate");
+    assert.equal(restored.getScreenLayout("illustrate"), "finetune");
     assert.deepEqual(changes, [
       ["cast", "overview"],
       ["mix", "finetune"],
@@ -307,4 +313,51 @@ test("createLayout manages Cast, Mix, and Illustrate layout presets, persists pr
       ["illustrate", "finetune"],
     ]);
   });
+});
+
+test("clearDblClick stops event propagation and clears text selection", () => {
+  const prevWin = globalThis.window;
+  let cleared = 0;
+  globalThis.window = {getSelection: () => ({removeAllRanges() { cleared += 1; }})};
+  try {
+    let stopped = false;
+    let prevented = false;
+    clearDblClick({stopPropagation() { stopped = true; }, preventDefault() { prevented = true; }});
+    assert.equal(stopped, true);
+    assert.equal(prevented, true);
+    assert.equal(cleared, 1);
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+});
+
+test("createPreviewPlayer toggles playback, switches URLs, and notifies previous listener", () => {
+  const audio = {
+    paused: true,
+    src: "",
+    onended: null,
+    onpause: null,
+    play() { this.paused = false; return Promise.resolve(); },
+    pause() { this.paused = true; },
+  };
+  const player = createPreviewPlayer(() => audio);
+  let updatesA = 0;
+  let updatesB = 0;
+
+  player.toggle("/a.wav", () => { updatesA += 1; });
+  assert.equal(player.isPlaying("/a.wav"), true);
+  assert.equal(audio.src, "/a.wav");
+  assert.equal(updatesA, 1);
+
+  player.toggle("/b.wav", () => { updatesB += 1; });
+  assert.equal(player.isPlaying("/a.wav"), false);
+  assert.equal(player.isPlaying("/b.wav"), true);
+  assert.equal(updatesA, 2);
+  assert.equal(updatesB, 1);
+
+  player.toggle("/b.wav", () => { updatesB += 1; });
+  assert.equal(player.isPlaying("/b.wav"), false);
+  assert.equal(audio.paused, true);
+  assert.equal(updatesB, 2);
 });

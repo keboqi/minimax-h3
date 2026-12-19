@@ -43,29 +43,29 @@ from .thumbnails import (
     find_soundstage_thumb,
     find_storyboard_thumb,
     find_virtual_host_thumb,
+    parse_json_object,
     thumb_meta_from_source,
 )
+
+
+def _fetch_rows(store, sql: str, *, db=None):
+    if db is not None:
+        return db.execute(sql).fetchall()
+    with store.connect() as conn:
+        return conn.execute(sql).fetchall()
+
 
 def _list_soundstage(store, runtime=None, *, db=None) -> list[dict[str, Any]]:
     if store is None:
         return []
-    if db is not None:
-        rows = db.execute(
-            "SELECT name, result, updated, payload FROM soundstage_projects ORDER BY updated DESC"
-        ).fetchall()
-    else:
-        with store.connect() as conn:
-            rows = conn.execute(
-                "SELECT name, result, updated, payload FROM soundstage_projects ORDER BY updated DESC"
-            ).fetchall()
+    rows = _fetch_rows(
+        store,
+        "SELECT name, result, updated, payload FROM soundstage_projects ORDER BY updated DESC",
+        db=db,
+    )
     items: list[dict[str, Any]] = []
     for row in rows:
-        try:
-            payload = json.loads(row["payload"])
-        except (TypeError, ValueError):
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
+        payload = parse_json_object(row["payload"])
         lines = sum(1 for line in str(payload.get("text") or "").splitlines() if line.strip())
         state = "Generated" if row["result"] else "Draft"
         name = str(row["name"])
@@ -99,20 +99,11 @@ def _list_storyboard(store, runtime=None, *, db=None) -> list[dict[str, Any]]:
             "THEN (SELECT COUNT(*) FROM json_each(payload, '$.takes')) ELSE 0 END AS takes "
             "FROM storyboards ORDER BY updated DESC"
         )
-    if db is not None:
-        rows = db.execute(sql).fetchall()
-    else:
-        with store.connect() as conn:
-            rows = conn.execute(sql).fetchall()
+    rows = _fetch_rows(store, sql, db=db)
     items: list[dict[str, Any]] = []
     for row in rows:
         if runtime is not None:
-            try:
-                board = json.loads(row["payload"])
-            except (TypeError, ValueError):
-                board = {}
-            if not isinstance(board, dict):
-                board = {}
+            board = parse_json_object(row["payload"])
             scenes = board.get("scenes") if isinstance(board.get("scenes"), list) else []
             takes = board.get("takes") if isinstance(board.get("takes"), dict) else {}
             scene_count = len(scenes)

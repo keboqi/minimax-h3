@@ -148,6 +148,7 @@ _BACKEND_DESC = {
 _REMOTE_THUMB_MAX_BYTES = 2 * 1024 * 1024
 _ALLOWED_THUMB_MIMES = frozenset({"image/webp", "image/jpeg", "image/png"})
 _MAX_REMOTE_TARGETS_PER_OWNER = 8
+_RemoteTarget = tuple[str, dict[str, str], str | None]
 
 
 def model_family(key: str) -> str:
@@ -352,6 +353,57 @@ def parse_backend_status(detail: str, *, cpu_only: bool | None = None) -> dict[s
     }
 
 
+def _project_entries(
+    items: Sequence[Mapping[str, Any]], *, remote_token: str | None = None
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Format a listing in source order. Only local listings omit the remote token."""
+    remote = remote_token is not None
+    route = "remote/thumbnail" if remote else "thumbnail"
+    counts = {"all": len(items), **{kind: 0 for kind in PROJECT_KINDS}}
+    projects = []
+    for item in items:
+        kind = str(item.get("kind") or "")
+        if remote or kind in counts:
+            counts[kind] = counts.get(kind, 0) + 1
+        entry = {**item, "kind_label": KIND_LABELS.get(kind, kind.title())}
+        if item.get("has_thumbnail") and item.get("id") and (not remote or remote_token):
+            params = {"token": remote_token} if remote_token else {}
+            params.update(kind=kind, id=str(item["id"]))
+            version = str(item.get("thumb_version") or "").strip()
+            if version:
+                params["v"] = version
+            entry["thumbnail_url"] = f"{API}/projects/{route}?{urlencode(params)}"
+        projects.append(entry)
+    return projects, counts
+
+
+def _fetch_remote_thumbnail(
+    target: _RemoteTarget, kind: str, project_id: str, version: str
+) -> tuple[bytes, str]:
+    base_url, headers, proxy = target
+    params = {"kind": kind, "id": project_id}
+    if version:
+        params["v"] = version
+    try:
+        with httpx.Client(timeout=8.0, **tailscale.http_client_options(proxy)) as client:
+            with client.stream(
+                "GET", f"{base_url}/api/projects/transfer/thumbnail", params=params, headers=headers
+            ) as response:
+                mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+                if response.status_code != 200 or mime not in _ALLOWED_THUMB_MIMES:
+                    raise not_found()
+                content = bytearray()
+                for chunk in response.iter_bytes():
+                    if len(content) + len(chunk) > _REMOTE_THUMB_MAX_BYTES:
+                        raise not_found()
+                    content.extend(chunk)
+    except httpx.HTTPError as exc:
+        raise not_found() from exc
+    if not content:
+        raise not_found()
+    return bytes(content), mime
+
+
 def _format_import_summary(results: list[dict[str, Any]]) -> str:
     if not results:
         return "No projects were imported."
@@ -452,7 +504,7 @@ class SystemPageState:
         self._models_checked_at = 0.0
         self._model_review: tuple[str, Any] | None = None
         self._managed_meta_cache: dict[str, Any] | None = None
-        self._remote_targets: dict[str, dict[str, tuple[str, dict[str, str], str | None]]] = {}
+        self._remote_targets: dict[str, dict[str, _RemoteTarget]] = {}
 
     def backend(self) -> dict[str, Any]:
         return parse_backend_status(self.services.backend_status())
@@ -536,7 +588,7 @@ class SystemPageState:
 
     def resolve_remote_target(
         self, owner: str, token: str
-    ) -> tuple[str, dict[str, str], str | None] | None:
+    ) -> _RemoteTarget | None:
         if not token:
             return None
         with self.lock:
@@ -547,24 +599,8 @@ class SystemPageState:
 
     def local_projects(self) -> dict[str, Any]:
         items = list_local_projects(self.services.store, self.services.runtime_config())
-        counts: dict[str, int] = {"all": len(items), **{kind: 0 for kind in PROJECT_KINDS}}
-        enriched: list[dict[str, Any]] = []
-        for item in items:
-            kind = str(item.get("kind") or "")
-            if kind in counts:
-                counts[kind] += 1
-            entry: dict[str, Any] = {
-                **item,
-                "kind_label": KIND_LABELS.get(kind, kind.title()),
-            }
-            if item.get("has_thumbnail") and item.get("id"):
-                params: dict[str, str] = {"kind": kind, "id": str(item["id"])}
-                ver = str(item.get("thumb_version") or "").strip()
-                if ver:
-                    params["v"] = ver
-                entry["thumbnail_url"] = f"{API}/projects/thumbnail?{urlencode(params)}"
-            enriched.append(entry)
-        return {"projects": enriched, "counts": counts}
+        projects, counts = _project_entries(items)
+        return {"projects": projects, "counts": counts}
 
     def rename_project(self, kind: str, project_id: str, name: str) -> dict[str, Any]:
         outcome = rename_local_project(
@@ -626,23 +662,7 @@ class SystemPageState:
             if any(item.get("has_thumbnail") for item in raw_projects)
             else ""
         )
-        projects: list[dict[str, Any]] = []
-        counts: dict[str, int] = {"all": 0, **{kind: 0 for kind in PROJECT_KINDS}}
-        for item in raw_projects:
-            kind = str(item.get("kind") or "")
-            counts["all"] += 1
-            counts[kind] = counts.get(kind, 0) + 1
-            entry: dict[str, Any] = {
-                **item,
-                "kind_label": KIND_LABELS.get(kind, kind.title()),
-            }
-            if token and item.get("has_thumbnail"):
-                params: dict[str, str] = {"token": token, "kind": kind, "id": str(item["id"])}
-                ver = str(item.get("thumb_version") or "").strip()
-                if ver:
-                    params["v"] = ver
-                entry["thumbnail_url"] = f"{API}/projects/remote/thumbnail?{urlencode(params)}"
-            projects.append(entry)
+        projects, counts = _project_entries(raw_projects, remote_token=token)
         projects.sort(
             key=lambda item: (
                 _KIND_ORDER.get(str(item.get("kind") or ""), len(_KIND_ORDER)),
@@ -1500,8 +1520,6 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
     @app.get(f"{API}/projects/thumbnail", include_in_schema=False)
     def project_thumbnail(kind: str, id: str, request: Request, v: str = ""):
         _owner(request)
-        if kind not in PROJECT_KINDS or not id:
-            raise not_found()
         resolved = resolve_project_thumbnail(
             kind, id, store=pages.services.store, runtime=pages.services.runtime_config()
         )
@@ -1525,35 +1543,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         target = pages.resolve_remote_target(owner, token)
         if target is None:
             raise not_found()
-        base_url, headers, proxy = target
-        params: dict[str, str] = {"kind": kind, "id": id}
-        if v:
-            params["v"] = v
-        try:
-            with httpx.Client(timeout=8.0, **tailscale.http_client_options(proxy)) as client:
-                with client.stream(
-                    "GET",
-                    f"{base_url}/api/projects/transfer/thumbnail",
-                    params=params,
-                    headers=headers,
-                ) as resp:
-                    if resp.status_code != 200:
-                        raise not_found()
-                    mime = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-                    if mime not in _ALLOWED_THUMB_MIMES:
-                        raise not_found()
-                    chunks: list[bytes] = []
-                    total = 0
-                    for chunk in resp.iter_bytes():
-                        total += len(chunk)
-                        if total > _REMOTE_THUMB_MAX_BYTES:
-                            raise not_found()
-                        chunks.append(chunk)
-                    content = b"".join(chunks)
-        except httpx.HTTPError as exc:
-            raise not_found() from exc
-        if not content:
-            raise not_found()
+        content, mime = _fetch_remote_thumbnail(target, kind, id, v)
         return conditional_response(
             request,
             content,

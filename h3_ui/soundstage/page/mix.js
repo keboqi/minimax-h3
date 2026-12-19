@@ -14,7 +14,10 @@ import {
   STAGE_LAYOUT_KEY,
   STAGE_SPLIT_SIZE_KEY,
   STAGE_STACK_SIZE_KEY,
+  clearDblClick,
+  createPreviewPlayer,
   normalizeStageLayout,
+  prefersReducedMotion,
   readPref,
   writePref,
 } from "./layout.js";
@@ -46,7 +49,7 @@ export function lineTakes(result) {
   return matches;
 }
 
-export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, pickShot = null, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, openShot = () => {}, focusTimelineShot = null, openCastSpeaker = () => {}, openCastSound = () => {}, openCastMusic = () => {}, show = () => {}, previewAudio = null, findScriptLine = () => null, selectMixTab = null, stageInteraction = null, getMixLayout = () => "split", setMixLayout = () => {}}) {
+export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, flushStage, named, pick, rows, saveSettings, saveVideo, seek, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, pickShot = null, getPlayer, playback, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, openLine = () => {}, openSound = () => {}, openShot = () => {}, focusTimelineShot = null, openCastSpeaker = () => {}, openCastSound = () => {}, openCastMusic = () => {}, show = () => {}, previewAudio = null, findScriptLine = () => null, selectMixTab = null, stageInteraction = null, setMixLayout = () => {}}) {
   const box = $("player");
   const RATES = [1, 1.25, 1.5, 0.85];
   const TIMELINE_AUTOSCROLL_KEY = "h3-soundstage-timeline-autoscroll";
@@ -77,16 +80,11 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
   };
   const trackGroups = {shots: true, voices: true, sounds: true};
-  const isMixTimelineOpen = () => readPref(MIX_TIMELINE_OPEN_KEY, "") === "open";
-  const setMixTimelineOpen = (open) => {
+  const timelineOpenKey = (screen) => (screen === "illustrate" ? VISUAL_TIMELINE_OPEN_KEY : MIX_TIMELINE_OPEN_KEY);
+  const isTimelineOpen = (screen = state.screen) => readPref(timelineOpenKey(screen), "") === "open";
+  const setTimelineOpen = (open, screen = state.screen) => {
     const next = Boolean(open);
-    writePref(MIX_TIMELINE_OPEN_KEY, next ? "open" : "closed");
-    return next;
-  };
-  const isVisualTimelineOpen = () => readPref(VISUAL_TIMELINE_OPEN_KEY, "") === "open";
-  const setVisualTimelineOpen = (open) => {
-    const next = Boolean(open);
-    writePref(VISUAL_TIMELINE_OPEN_KEY, next ? "open" : "closed");
+    writePref(timelineOpenKey(screen), next ? "open" : "closed");
     return next;
   };
   let stageLayout = normalizeStageLayout(readPref(STAGE_LAYOUT_KEY, "split"));
@@ -104,25 +102,15 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
   let timelineWrapEl = null;
   let stageLayoutGroupEl = null;
   let stageResizerEl = null;
-  let timelineZoom = 1;
-  let compactSpeechZoom = 1;
-  let compactVisualZoom = 1;
+  const zoomLevels = {full: 1, speech: 1, visual: 1};
   let timelineAutoScroll = readPref(TIMELINE_AUTOSCROLL_KEY, "1") !== "0";
   let manualScrollUntil = 0;
-  let fullScrollWrapEl = null;
-  let fullMinimapEl = null;
-  let fullMinimapThumbEl = null;
-  let fullMinimapHeadEl = null;
-  let compactScrollEl = null;
-  let compactMinimapEl = null;
-  let compactMinimapThumbEl = null;
-  let compactMinimapHeadEl = null;
-  let compactIsVisual = false;
+  const viewports = {};
   let playbackRate = 1;
   let pickedSound = null;
   let timelineSelection = null;
   let timelineSpotlight = null;
-  let playingCastRefUrl = null;
+  const castRefPreview = createPreviewPlayer(() => previewAudio);
 
   const clampNum = (value, min, max) => Math.max(min, Math.min(max, value));
   const getActiveFocusTime = () => {
@@ -160,8 +148,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     const centerBtns = box?.querySelectorAll?.("button[data-timeline-center]") || [];
     for (const btn of centerBtns) {
       const scope = btn.dataset?.zoomScope;
-      const z = scope === "full" ? timelineZoom : (compactIsVisual ? compactVisualZoom : compactSpeechZoom);
-      btn.disabled = z <= 1;
+      btn.disabled = (viewports[scope]?.getZoom() ?? 1) <= 1;
     }
   };
   const setTimelineAutoScroll = (next, {persist = true} = {}) => {
@@ -179,15 +166,9 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       ? fraction
       : (duration > 0 ? ((time ?? getActiveFocusTime()) / duration) : 0);
     const frac = clampNum(rawFrac, 0, 1);
-    const reduced = Boolean(globalThis.window?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-    const effectiveBehavior = reduced ? "auto" : behavior;
-    const targets = [
-      {el: fullScrollWrapEl, zoom: timelineZoom, minimap: fullMinimapEl, thumb: fullMinimapThumbEl, head: fullMinimapHeadEl},
-      {el: compactScrollEl, zoom: compactIsVisual ? compactVisualZoom : compactSpeechZoom, minimap: compactMinimapEl, thumb: compactMinimapThumbEl, head: compactMinimapHeadEl},
-    ];
-    for (const target of targets) {
-      const {el, zoom, minimap, thumb, head} = target;
-      if (!el) continue;
+    const effectiveBehavior = prefersReducedMotion() ? "auto" : behavior;
+    for (const {el, getZoom, minimap, thumb, head} of Object.values(viewports)) {
+      const zoom = getZoom();
       if (zoom <= 1) {
         if ((el.scrollLeft || 0) !== 0) el.scrollLeft = 0;
         updateMinimap(el, minimap, thumb, head, zoom, frac, 0);
@@ -302,6 +283,45 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       },
     }, "Center"));
 
+  function buildViewport(track, content, {name, renderRuler} = {}) {
+    const isFull = track === "full";
+    const scope = isFull ? "full" : "compact";
+    const label = {full: "Timeline", visual: "Visuals timeline", speech: "Speech timeline"}[track];
+    const title = name ?? label.toLowerCase();
+    const scrollClass = isFull ? "player-timeline-scroll" : `compact-${track}-scroll`;
+    const getZoom = () => zoomLevels[track];
+    const el = h("div", {class: scrollClass}, content);
+    const applyZoom = () => {
+      const level = getZoom();
+      if (content.style) content.style.minWidth = level > 1 ? `${level * 100}%` : "";
+      el.classList?.toggle?.("is-zoomed", level > 1);
+    };
+    applyZoom();
+    bindManualScrollGuard(el);
+    const levels = isFull ? [1, 2, 4, 8] : [1, 2, 4];
+    const buttons = levels.map((level) => h("button", {
+      type: "button", "aria-pressed": String(getZoom() === level),
+      title: level === 1 ? `Fit full ${title}` : `Zoom ${title} ${level}×`,
+      onclick: () => {
+        if (getZoom() === level) return;
+        zoomLevels[track] = level;
+        applyZoom();
+        renderRuler?.();
+        buttons.forEach((btn, i) => btn.setAttribute("aria-pressed", String(levels[i] === level)));
+        manualScrollUntil = 0;
+        syncTimelineScroll({time: getActiveFocusTime(), force: true, behavior: "auto", reason: "zoom"});
+        sync();
+      },
+    }, level === 1 ? "Fit" : `${level}×`));
+    const viewport = {
+      el, getZoom, ...buildMinimap(el, getZoom),
+      syncControls: buildAutoScrollControls(scope, getZoom),
+      zoomControls: h("div", {class: "seg timeline-zoom", role: "group", "aria-label": `${label} zoom`}, buttons),
+    };
+    viewports[scope] = viewport;
+    return viewport;
+  }
+
   const applyStageSizes = () => {
     if (!box?.style) return;
     if (stageSplitWidth) box.style.setProperty?.("--stage-split-width", `${Math.round(stageSplitWidth)}px`);
@@ -378,11 +398,11 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     const onTimeline = state.screen === "timeline";
     const fullscreenActive = document.fullscreenElement === box;
     const isDocked = enabled && (state.screen === "mix" || state.screen === "illustrate") && !fullscreenActive;
-    const isExpanded = state.screen === "illustrate" ? isVisualTimelineOpen() : isMixTimelineOpen();
+    const isExpanded = isTimelineOpen();
     box.classList.toggle("is-compact", enabled && !onTimeline && !fullscreenActive);
     box.classList.toggle("is-docked", isDocked);
     box.classList.toggle("is-expanded", isDocked && isExpanded);
-    box.classList.toggle("is-overview-timeline", enabled && state.screen === "mix" && isMixTimelineOpen() && !fullscreenActive);
+    box.classList.toggle("is-overview-timeline", enabled && state.screen === "mix" && isTimelineOpen("mix") && !fullscreenActive);
     box.classList.toggle("is-timeline-screen", enabled && onTimeline && !fullscreenActive);
     const expandBtn = box.querySelector?.("#player-timeline-expand") || $("player-timeline-expand");
     expandBtn?.setAttribute?.("aria-expanded", String(isExpanded));
@@ -399,7 +419,6 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     for (const name of ["mix", "illustrate"]) {
       const screenEl = $(`screen-${name}`);
       if (!screenEl) continue;
-      screenEl.classList?.toggle?.("is-timeline-view", false);
       const cols = screenEl.querySelector?.(`.${name}-columns`);
       if (cols) cols.hidden = false;
     }
@@ -1064,6 +1083,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
   }
 
   function renderPlayer() {
+    for (const key of Object.keys(viewports)) delete viewports[key];
     const result = state.project.result;
     const source = result ? visualSource() : null;
     const showingVideo = Boolean(source);
@@ -1115,7 +1135,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
     const visualShotCount = state.project.video?.plan?.rows?.length || 0;
     const hasVisualShots = state.screen === "illustrate" && visualShotCount > 0;
     const expandToggle = (state.screen === "mix" || hasVisualShots) ? (() => {
-      const expanded = state.screen === "illustrate" ? isVisualTimelineOpen() : isMixTimelineOpen();
+      const expanded = isTimelineOpen();
       const label = state.screen === "illustrate" ? "Shots timeline" : "Voices timeline";
       const meta = state.screen === "illustrate"
         ? ` · ${visualShotCount} shot${visualShotCount === 1 ? "" : "s"}`
@@ -1127,18 +1147,15 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         "aria-expanded": String(expanded),
         title: state.screen === "illustrate" ? "Expand or collapse visual timeline lanes" : "Expand or collapse speaker timeline lanes",
         onclick: () => {
+          const next = setTimelineOpen(!isTimelineOpen());
           if (state.screen === "illustrate") {
-            setVisualTimelineOpen(!isVisualTimelineOpen());
             renderPlayer();
-            syncTimelineScroll({time: getActiveFocusTime(), force: true, behavior: "auto", reason: "zoom"});
-            sync();
           } else {
-            const next = setMixTimelineOpen(!isMixTimelineOpen());
             syncStageView(Boolean(state.project?.result));
             expandToggle.setAttribute?.("aria-expanded", String(next));
-            syncTimelineScroll({time: getActiveFocusTime(), force: true, behavior: "auto", reason: "zoom"});
-            sync();
           }
+          syncTimelineScroll({time: getActiveFocusTime(), force: true, behavior: "auto", reason: "zoom"});
+          sync();
         },
       }, svg("m6 15 6-6 6 6", 14), h("span", {class: "timeline-expand-label"}, label), h("span", {class: "muted small timeline-expand-meta"}, meta));
     })() : null;
@@ -1271,9 +1288,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
           applyTimelineSpotlight(same ? null : {speaker: name});
         },
         ondblclick: (event) => {
-          event.stopPropagation();
-          event.preventDefault();
-          window.getSelection()?.removeAllRanges();
+          clearDblClick(event);
           openCastSpeaker(name);
         },
       }, h("i", {style: {background: color}}), name));
@@ -1292,9 +1307,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
             setTimelineSelection({kind: "line", index});
           },
           ondblclick: (event) => {
-            event.stopPropagation();
-            event.preventDefault();
-            window.getSelection()?.removeAllRanges();
+            clearDblClick(event);
             pickedSound = null;
             openLine(index);
           },
@@ -1330,9 +1343,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
             seek(sound.start);
           },
           ondblclick: (event) => {
-            event.stopPropagation();
-            event.preventDefault();
-            window.getSelection()?.removeAllRanges();
+            clearDblClick(event);
             pickedSound = sound;
             openCastSound(sound.name);
           },
@@ -1352,9 +1363,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
           applyTimelineSpotlight(same ? null : {music: true});
         },
         ondblclick: (event) => {
-          event.stopPropagation();
-          event.preventDefault();
-          window.getSelection()?.removeAllRanges();
+          clearDblClick(event);
           openCastMusic();
         },
       }, "Music"));
@@ -1371,22 +1380,36 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
             seek(0);
           },
           ondblclick: (event) => {
-            event.stopPropagation();
-            event.preventDefault();
-            window.getSelection()?.removeAllRanges();
+            clearDblClick(event);
             openCastMusic();
           },
         }, h("span", {"aria-hidden": "true"}, "Background music"))));
     }
-    const renderRuler = () => {
-      const ticks = Math.min(24, Math.max(3, Math.floor(duration / 10) * timelineZoom));
-      ruler.replaceChildren(...Array.from({length: ticks}, (_, index) => {
-        const at = duration * index / ticks;
-        return h("span", {style: {left: `${at / duration * 100}%`}}, clock(at));
-      }));
+    const buildRuler = (track, {minTicks = 3, stepSeconds = 10, title = null} = {}) => {
+      const el = h("div", {class: "ruler num", "aria-hidden": "true", title});
+      const render = () => {
+        const ticks = Math.min(24, Math.max(minTicks, Math.floor(duration / stepSeconds) * zoomLevels[track]));
+        el.replaceChildren(...Array.from({length: ticks}, (_, index) => {
+          const at = duration * index / ticks;
+          return h("span", {style: {left: `${at / duration * 100}%`}}, clock(at));
+        }));
+      };
+      render();
+      return {el, render};
     };
-    const ruler = h("div", {class: "ruler num", "aria-hidden": "true", title: "Drag ruler to scrub"});
-    renderRuler();
+    const buildCompactScrub = (viewport, titleText, countText, {wrapClass = "", extraHead = null, beforeSync = null} = {}) =>
+      h("div", {class: wrapClass ? `compact-scrub-wrap ${wrapClass}` : "compact-scrub-wrap"},
+        h("div", {class: "compact-scrub-head"},
+          h("span", {class: "compact-scrub-title"}, h("strong", {}, titleText), countText),
+          extraHead,
+          h("span", {class: "spacer"}),
+          beforeSync,
+          viewport.syncControls,
+          viewport.zoomControls,
+          h("span", {class: "num compact-scrub-dur"}, clock(duration))),
+        viewport.el,
+        viewport.minimap);
+    const {el: ruler, render: renderRuler} = buildRuler("full", {title: "Drag ruler to scrub"});
     const lanesBox = h("div", {class: "lanes", id: "lanes"}, tracks, h("span", {class: "playhead", id: "playhead", hidden: true}));
     const seekFromEvent = (event, target, {behavior = "smooth"} = {}) => {
       const rect = target.getBoundingClientRect();
@@ -1394,36 +1417,44 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
       seek(ratio * duration, false, {behavior});
     };
-    const bindScrub = (el) => {
-      let dragging = false;
+    const bindScrub = (el, {clips = null, dragFromClip = false, behavior = "auto"} = {}) => {
+      let drag = null;
       el.addEventListener("pointerdown", (event) => {
-        if (event.button !== 0 || event.target.closest(".clip, .shot-clip")) return;
-        dragging = true;
-        el.setPointerCapture?.(event.pointerId);
-        seekFromEvent(event, el);
+        if (event.button !== 0) return;
+        const onClip = clips && event.target.closest(clips);
+        if (onClip && !dragFromClip) return;
+        drag = {id: event.pointerId, x: event.clientX, active: !onClip};
+        if (drag.active) {
+          el.setPointerCapture?.(drag.id);
+          seekFromEvent(event, el);
+        }
       });
-      el.addEventListener("pointermove", (event) => { if (dragging) seekFromEvent(event, el, {behavior: "auto"}); });
-      const endDrag = (event) => { if (dragging) { dragging = false; el.releasePointerCapture?.(event.pointerId); } };
+      el.addEventListener("pointermove", (event) => {
+        if (!drag) return;
+        // Speech clips keep their click action until the pointer moves past the drag threshold.
+        if (!drag.active) {
+          if (Math.abs(event.clientX - drag.x) <= 4) return;
+          drag.active = true;
+          el.setPointerCapture?.(drag.id);
+        }
+        seekFromEvent(event, el, {behavior});
+      });
+      const endDrag = () => {
+        if (drag?.active) el.releasePointerCapture?.(drag.id);
+        drag = null;
+      };
       el.addEventListener("pointerup", endDrag);
       el.addEventListener("pointercancel", endDrag);
+      if (clips) el.addEventListener("click", (event) => {
+        if (!event.target.closest(clips)) seekFromEvent(event, el);
+      });
     };
     bindScrub(ruler);
-    bindScrub(lanesBox);
-    lanesBox.addEventListener("click", (event) => {
-      if (event.target.closest(".clip, .shot-clip")) return;
-      seekFromEvent(event, lanesBox);
-    });
+    bindScrub(lanesBox, {clips: ".clip, .shot-clip"});
     const timeline = h("div", {
       class: "timeline", role: "group", "aria-label": "Mix timeline",
-      style: timelineZoom > 1 ? {minWidth: `${timelineZoom * 100}%`} : null,
     }, h("span"), ruler, h("div", {class: "lane-names"}, lanes), lanesBox);
-    const scrollWrap = h("div", {class: `player-timeline-scroll${timelineZoom > 1 ? " is-zoomed" : ""}`}, timeline);
-    bindManualScrollGuard(scrollWrap);
-    const fullMap = buildMinimap(scrollWrap, () => timelineZoom);
-    fullScrollWrapEl = scrollWrap;
-    fullMinimapEl = fullMap.minimap;
-    fullMinimapThumbEl = fullMap.thumb;
-    fullMinimapHeadEl = fullMap.head;
+    const full = buildViewport("full", timeline, {renderRuler});
     const positioned = (result.speakers || []).filter((s) => typeof s.pan === "number");
     const stereoStage = positioned.length ? h("span", {class: "stereo-stage", title: "Stereo speaker placement (Left · Center · Right)"},
       "L",
@@ -1433,25 +1464,6 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         style: {left: `${((s.pan + 1) / 2) * 100}%`, background: toneColor(s.tone)},
       }))),
       "R") : null;
-    const zoomControls = h("div", {class: "seg timeline-zoom", role: "group", "aria-label": "Timeline zoom"},
-      [1, 2, 4, 8].map((level) => h("button", {
-        type: "button", "aria-pressed": String(timelineZoom === level),
-        title: level === 1 ? "Fit full timeline" : `Zoom timeline ${level}×`,
-        onclick: () => {
-          if (timelineZoom === level) return;
-          timelineZoom = level;
-          timeline.style.minWidth = level > 1 ? `${level * 100}%` : "";
-          scrollWrap.classList.toggle("is-zoomed", level > 1);
-          renderRuler();
-          for (const btn of zoomControls.querySelectorAll("button")) {
-            btn.setAttribute("aria-pressed", String(btn.textContent === (level === 1 ? "Fit" : `${level}×`)));
-          }
-          manualScrollUntil = 0;
-          syncTimelineScroll({time: getActiveFocusTime(), force: true, behavior: "auto", reason: "zoom"});
-          sync();
-        },
-      }, level === 1 ? "Fit" : `${level}×`)));
-    const fullSyncControls = buildAutoScrollControls("full", () => timelineZoom);
     const isMixScreen = state.screen === "mix";
     const trackToggles = isMixScreen ? null : h("div", {class: "seg timeline-track-toggles", role: "group", "aria-label": "Visible timeline track groups"},
       [
@@ -1477,19 +1489,18 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       stereoStage,
       h("span", {class: "spacer"}),
       trackToggles,
-      fullSyncControls,
-      zoomControls);
+      full.syncControls,
+      full.zoomControls);
     const jumpShotToTimeline = (index) => {
       if (focusTimelineShot) focusTimelineShot(index);
       else focusTimelineClip(`.shot-clip[data-shot="${index}"]`);
     };
     const visualRows = state.screen === "illustrate" ? (state.project.video?.plan?.rows || []) : [];
-    const visualOpen = isVisualTimelineOpen();
+    const visualOpen = isTimelineOpen("illustrate");
     const compactVisualShots = state.screen === "illustrate" && visualOpen
       ? shotLanes(place, {onDoubleClick: jumpShotToTimeline, doubleClickHint: "open on Timeline"})
       : [];
     let compactScrub;
-    compactIsVisual = state.screen === "illustrate" && (visualRows.length > 0 || compactVisualShots.length > 0);
     if (state.screen === "illustrate" && !visualOpen && visualRows.length > 0) {
       const MODE_LABELS = {image: "Image + VFX", motion: "HyperFrame", hybrid: "Hybrid"};
       const enhancedMap = new Map(
@@ -1539,78 +1550,19 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         class: "lanes compact-lanes compact-visual-mini-lanes",
         id: "compact-lanes",
         title: "Click a shot to inspect, drag to scrub, or double-click to open on Stage",
-        style: compactVisualZoom > 1 ? {minWidth: `${compactVisualZoom * 100}%`} : null,
       },
         miniLane,
         h("span", {class: "compact-playhead", id: "compact-playhead", hidden: true, "aria-hidden": "true"}));
-      let compactDrag = null;
-      compactLanesBox.addEventListener("pointerdown", (event) => {
-        if (event.button !== 0 || event.target.closest(".mini-shot-clip")) return;
-        compactDrag = {x: event.clientX, moved: true, id: event.pointerId};
-        compactLanesBox.setPointerCapture?.(event.pointerId);
-        seekFromEvent(event, compactLanesBox);
-      });
-      compactLanesBox.addEventListener("pointermove", (event) => {
-        if (compactDrag?.moved) seekFromEvent(event, compactLanesBox, {behavior: "auto"});
-      });
-      const endCompactDrag = () => {
-        if (!compactDrag) return;
-        if (compactDrag.moved) compactLanesBox.releasePointerCapture?.(compactDrag.id);
-        compactDrag = null;
-      };
-      compactLanesBox.addEventListener("pointerup", endCompactDrag);
-      compactLanesBox.addEventListener("pointercancel", endCompactDrag);
-      compactLanesBox.addEventListener("click", (event) => {
-        if (event.target.closest(".mini-shot-clip")) return;
-        seekFromEvent(event, compactLanesBox);
-      });
-      const compactScroll = h("div", {class: `compact-visual-scroll${compactVisualZoom > 1 ? " is-zoomed" : ""}`}, compactLanesBox);
-      bindManualScrollGuard(compactScroll);
-      const compactMap = buildMinimap(compactScroll, () => compactVisualZoom);
-      compactScrollEl = compactScroll;
-      compactMinimapEl = compactMap.minimap;
-      compactMinimapThumbEl = compactMap.thumb;
-      compactMinimapHeadEl = compactMap.head;
-      const compactZoomControls = h("div", {class: "seg timeline-zoom", role: "group", "aria-label": "Visuals timeline zoom"},
-        [1, 2, 4].map((level) => h("button", {
-          type: "button", "aria-pressed": String(compactVisualZoom === level),
-          title: level === 1 ? "Fit full shots timeline" : `Zoom shots timeline ${level}×`,
-          onclick: () => {
-            if (compactVisualZoom === level) return;
-            compactVisualZoom = level;
-            if (compactLanesBox.style) compactLanesBox.style.minWidth = level > 1 ? `${level * 100}%` : "";
-            compactScroll.classList?.toggle?.("is-zoomed", level > 1);
-            for (const btn of compactZoomControls.querySelectorAll("button")) {
-              btn.setAttribute("aria-pressed", String(btn.textContent === (level === 1 ? "Fit" : `${level}×`)));
-            }
-            manualScrollUntil = 0;
-            syncTimelineScroll({time: getActiveFocusTime(), force: true, behavior: "auto", reason: "zoom"});
-            sync();
-          },
-        }, level === 1 ? "Fit" : `${level}×`)));
-      const compactSyncControls = buildAutoScrollControls("compact", () => compactVisualZoom);
-      compactScrub = h("div", {class: "compact-scrub-wrap is-visual-compact is-visual-mini"},
-        h("div", {class: "compact-scrub-head"},
-          h("span", {class: "compact-scrub-title"},
-            h("strong", {}, "Shots timeline"),
-            ` · ${visualRows.length} shot${visualRows.length === 1 ? "" : "s"}`),
-          miniLegend,
-          h("span", {class: "spacer"}),
-          compactSyncControls,
-          compactZoomControls,
-          h("span", {class: "num compact-scrub-dur"}, clock(duration))),
-        compactScroll,
-        compactMap.minimap);
+      bindScrub(compactLanesBox, {clips: ".mini-shot-clip"});
+      const compact = buildViewport("visual", compactLanesBox, {name: "shots timeline"});
+      compactScrub = buildCompactScrub(
+        compact,
+        "Shots timeline",
+        ` · ${visualRows.length} shot${visualRows.length === 1 ? "" : "s"}`,
+        {wrapClass: "is-visual-compact is-visual-mini", extraHead: miniLegend},
+      );
     } else if (compactVisualShots.length) {
-      const compactRuler = h("div", {class: "ruler num", "aria-hidden": "true"});
-      const renderCompactRuler = () => {
-        const ticks = Math.min(24, Math.max(4, Math.floor(duration / 15) * compactVisualZoom));
-        compactRuler.replaceChildren(...Array.from({length: ticks}, (_, index) => {
-          const at = duration * index / ticks;
-          return h("span", {style: {left: `${at / duration * 100}%`}}, clock(at));
-        }));
-      };
-      renderCompactRuler();
+      const {el: compactRuler, render: renderCompactRuler} = buildRuler("visual", {minTicks: 4, stepSeconds: 15});
       const compactLanesBox = h("div", {
         class: "lanes compact-lanes compact-visual-lanes",
         id: "compact-lanes",
@@ -1620,72 +1572,21 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       ...compactVisualShots.map(({lane}) => lane),
       h("span", {class: "compact-playhead", id: "compact-playhead", hidden: true, "aria-hidden": "true"}));
       bindScrub(compactRuler);
-      let compactDrag = null;
-      compactLanesBox.addEventListener("pointerdown", (event) => {
-        if (event.button !== 0 || event.target.closest(".clip, .shot-clip, .video-slot-clip")) return;
-        compactDrag = {x: event.clientX, moved: true, id: event.pointerId};
-        compactLanesBox.setPointerCapture?.(event.pointerId);
-        seekFromEvent(event, compactLanesBox);
-      });
-      compactLanesBox.addEventListener("pointermove", (event) => {
-        if (compactDrag?.moved) seekFromEvent(event, compactLanesBox);
-      });
-      const endCompactDrag = () => {
-        if (!compactDrag) return;
-        if (compactDrag.moved) compactLanesBox.releasePointerCapture?.(compactDrag.id);
-        compactDrag = null;
-      };
-      compactLanesBox.addEventListener("pointerup", endCompactDrag);
-      compactLanesBox.addEventListener("pointercancel", endCompactDrag);
-      compactLanesBox.addEventListener("click", (event) => {
-        if (event.target.closest(".clip, .shot-clip, .video-slot-clip")) return;
-        seekFromEvent(event, compactLanesBox);
-      });
+      bindScrub(compactLanesBox, {clips: ".clip, .shot-clip, .video-slot-clip", behavior: "smooth"});
       const compactNames = h("div", {class: "lane-names"},
         h("span", {class: "lane-group lane-group-shots"}, "Shots"),
         ...compactVisualShots.map(({name}) => name));
       const compactGrid = h("div", {
         class: "timeline compact-visual-grid",
-        style: compactVisualZoom > 1 ? {minWidth: `${compactVisualZoom * 100}%`} : null,
       }, h("span"), compactRuler, compactNames, compactLanesBox);
-      const compactScroll = h("div", {class: `compact-visual-scroll${compactVisualZoom > 1 ? " is-zoomed" : ""}`}, compactGrid);
-      bindManualScrollGuard(compactScroll);
-      const compactMap = buildMinimap(compactScroll, () => compactVisualZoom);
-      compactScrollEl = compactScroll;
-      compactMinimapEl = compactMap.minimap;
-      compactMinimapThumbEl = compactMap.thumb;
-      compactMinimapHeadEl = compactMap.head;
-      const compactZoomControls = h("div", {class: "seg timeline-zoom", role: "group", "aria-label": "Visuals timeline zoom"},
-        [1, 2, 4].map((level) => h("button", {
-          type: "button", "aria-pressed": String(compactVisualZoom === level),
-          title: level === 1 ? "Fit full visuals timeline" : `Zoom visuals timeline ${level}×`,
-          onclick: () => {
-            if (compactVisualZoom === level) return;
-            compactVisualZoom = level;
-            compactGrid.style.minWidth = level > 1 ? `${level * 100}%` : "";
-            compactScroll.classList?.toggle?.("is-zoomed", level > 1);
-            renderCompactRuler();
-            for (const btn of compactZoomControls.querySelectorAll("button")) {
-              btn.setAttribute("aria-pressed", String(btn.textContent === (level === 1 ? "Fit" : `${level}×`)));
-            }
-            manualScrollUntil = 0;
-            syncTimelineScroll({time: getActiveFocusTime(), force: true, behavior: "auto", reason: "zoom"});
-            sync();
-          },
-        }, level === 1 ? "Fit" : `${level}×`)));
-      const compactSyncControls = buildAutoScrollControls("compact", () => compactVisualZoom);
+      const compact = buildViewport("visual", compactGrid, {renderRuler: renderCompactRuler});
       const shotCount = state.project.video?.plan?.rows?.length || 0;
-      compactScrub = h("div", {class: "compact-scrub-wrap is-visual-compact"},
-        h("div", {class: "compact-scrub-head"},
-          h("span", {class: "compact-scrub-title"},
-            h("strong", {}, "Visuals timeline"),
-            ` · ${shotCount} shot${shotCount === 1 ? "" : "s"}`),
-          h("span", {class: "spacer"}),
-          compactSyncControls,
-          compactZoomControls,
-          h("span", {class: "num compact-scrub-dur"}, clock(duration))),
-        compactScroll,
-        compactMap.minimap);
+      compactScrub = buildCompactScrub(
+        compact,
+        "Visuals timeline",
+        ` · ${shotCount} shot${shotCount === 1 ? "" : "s"}`,
+        {wrapClass: "is-visual-compact"},
+      );
     } else {
       const compactVoices = rows(result.lines);
       const compactLanes = [
@@ -1696,9 +1597,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
           style: {...place(line.start, line.end), "--row": compactVoices.placed[index], background: toneColor(speakerTone(line.speaker))},
           onclick: (event) => { event.stopPropagation(); pickedSound = null; pick(index, {seek: true}); },
           ondblclick: (event) => {
-            event.stopPropagation();
-            event.preventDefault();
-            window.getSelection()?.removeAllRanges();
+            clearDblClick(event);
             if (document.fullscreenElement === box) return;
             pickedSound = null;
             pick(index, {seek: true});
@@ -1710,76 +1609,17 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         class: "lanes compact-lanes",
         id: "compact-lanes",
         title: "Click or drag to scrub mix",
-        style: compactSpeechZoom > 1 ? {minWidth: `${compactSpeechZoom * 100}%`} : null,
       },
         compactLanes,
         h("span", {class: "compact-playhead", id: "compact-playhead", hidden: true, "aria-hidden": "true"}));
-      let compactDrag = null;
-      compactLanesBox.addEventListener("pointerdown", (event) => {
-        if (event.button !== 0) return;
-        compactDrag = {x: event.clientX, moved: false, id: event.pointerId};
-        if (!event.target.closest(".clip")) {
-          compactDrag.moved = true;
-          compactLanesBox.setPointerCapture?.(event.pointerId);
-          seekFromEvent(event, compactLanesBox);
-        }
-      });
-      compactLanesBox.addEventListener("pointermove", (event) => {
-        if (!compactDrag) return;
-        if (!compactDrag.moved && Math.abs(event.clientX - compactDrag.x) > 4) {
-          compactDrag.moved = true;
-          compactLanesBox.setPointerCapture?.(compactDrag.id);
-        }
-        if (compactDrag.moved) seekFromEvent(event, compactLanesBox, {behavior: "auto"});
-      });
-      const endCompactDrag = () => {
-        if (!compactDrag) return;
-        if (compactDrag.moved) compactLanesBox.releasePointerCapture?.(compactDrag.id);
-        compactDrag = null;
-      };
-      compactLanesBox.addEventListener("pointerup", endCompactDrag);
-      compactLanesBox.addEventListener("pointercancel", endCompactDrag);
-      compactLanesBox.addEventListener("click", (event) => {
-        if (event.target.closest(".clip")) return;
-        seekFromEvent(event, compactLanesBox);
-      });
-      const compactScroll = h("div", {class: `compact-speech-scroll${compactSpeechZoom > 1 ? " is-zoomed" : ""}`}, compactLanesBox);
-      bindManualScrollGuard(compactScroll);
-      const compactMap = buildMinimap(compactScroll, () => compactSpeechZoom);
-      compactScrollEl = compactScroll;
-      compactMinimapEl = compactMap.minimap;
-      compactMinimapThumbEl = compactMap.thumb;
-      compactMinimapHeadEl = compactMap.head;
-      const compactZoomControls = h("div", {class: "seg timeline-zoom", role: "group", "aria-label": "Speech timeline zoom"},
-        [1, 2, 4].map((level) => h("button", {
-          type: "button", "aria-pressed": String(compactSpeechZoom === level),
-          title: level === 1 ? "Fit full speech timeline" : `Zoom speech timeline ${level}×`,
-          onclick: () => {
-            if (compactSpeechZoom === level) return;
-            compactSpeechZoom = level;
-            if (compactLanesBox.style) compactLanesBox.style.minWidth = level > 1 ? `${level * 100}%` : "";
-            compactScroll.classList?.toggle?.("is-zoomed", level > 1);
-            for (const btn of compactZoomControls.querySelectorAll("button")) {
-              btn.setAttribute("aria-pressed", String(btn.textContent === (level === 1 ? "Fit" : `${level}×`)));
-            }
-            manualScrollUntil = 0;
-            syncTimelineScroll({time: getActiveFocusTime(), force: true, behavior: "auto", reason: "zoom"});
-            sync();
-          },
-        }, level === 1 ? "Fit" : `${level}×`)));
-      const compactSyncControls = buildAutoScrollControls("compact", () => compactSpeechZoom);
-      compactScrub = h("div", {class: "compact-scrub-wrap"},
-        h("div", {class: "compact-scrub-head"},
-          h("span", {class: "compact-scrub-title"},
-            h("strong", {}, "Exact timeline"),
-            ` · ${result.lines.length} line${result.lines.length === 1 ? "" : "s"}`),
-          h("span", {class: "spacer"}),
-          stereoStage ? stereoStage.cloneNode(true) : null,
-          compactSyncControls,
-          compactZoomControls,
-          h("span", {class: "num compact-scrub-dur"}, clock(duration))),
-        compactScroll,
-        compactMap.minimap);
+      bindScrub(compactLanesBox, {clips: ".clip", dragFromClip: true});
+      const compact = buildViewport("speech", compactLanesBox);
+      compactScrub = buildCompactScrub(
+        compact,
+        "Exact timeline",
+        ` · ${result.lines.length} line${result.lines.length === 1 ? "" : "s"}`,
+        {beforeSync: stereoStage ? stereoStage.cloneNode(true) : null},
+      );
     }
     let stageResizer = null;
     if (showingVideo && state.screen === "timeline") {
@@ -1879,8 +1719,8 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
       stageResizer.addEventListener("pointercancel", endResize);
     }
     const timelineWrap = h("div", {class: "player-timeline-wrap"},
-      scrollWrap,
-      fullMap.minimap,
+      full.el,
+      full.minimap,
       legend);
     const deck = h("div", {class: "player-deck"},
       stage,
@@ -1960,9 +1800,7 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
                      title: "Double-click to view on timeline",
                      onclick: () => { pickedSound = null; pick(index, {seek: true, scroll: false}); },
                      ondblclick: (event) => {
-                       event.stopPropagation();
-                       event.preventDefault();
-                       window.getSelection()?.removeAllRanges();
+                       clearDblClick(event);
                        pickedSound = null;
                        pick(index, {seek: true});
                        focusTimelineClip(`.clip[data-line="${index}"]`);
@@ -2031,22 +1869,8 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
         activeSounds.push(s);
       }
     }
-    const isRefPlaying = Boolean(castSpeaker?.clip && previewAudio && !previewAudio.paused && playingCastRefUrl === castSpeaker.clip);
-    const toggleCastRef = () => {
-      if (!previewAudio || !castSpeaker?.clip) return;
-      if (!previewAudio.paused && playingCastRefUrl === castSpeaker.clip) {
-        previewAudio.pause();
-        playingCastRefUrl = null;
-        renderInspector();
-        return;
-      }
-      playingCastRefUrl = castSpeaker.clip;
-      previewAudio.src = castSpeaker.clip;
-      previewAudio.onended = () => { playingCastRefUrl = null; renderInspector(); };
-      previewAudio.onpause = () => { if (playingCastRefUrl === castSpeaker.clip) { playingCastRefUrl = null; renderInspector(); } };
-      previewAudio.play().catch(() => { playingCastRefUrl = null; renderInspector(); });
-      renderInspector();
-    };
+    const isRefPlaying = castRefPreview.isPlaying(castSpeaker?.clip);
+    const toggleCastRef = () => castRefPreview.toggle(castSpeaker?.clip, renderInspector);
     const audioChain = h("div", {class: "audio-chain", "aria-label": "Linked audio chain"},
       h("button", {type: "button", class: "chain-link", title: "Open this line in Script", onclick: () => jumpToScript("line", state.picked)},
         scriptNum ? `1 Script L${scriptNum}` : "1 Script"),
@@ -2258,5 +2082,5 @@ export function createMix({state, api, retryHost, $, h, API, STATUS_LABELS, FILT
   }
 
   // -- Illustrated video -----------------------------------------------------
-  return {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, mountStageVideo, renderPlayer, showTimeline, resetStageViews, setStageLayout, focusTimelineClip, highlightTimeline, setTimelineSelection, renderTimelineSelectionBar, syncTimelineScroll, setTimelineAutoScroll, getTimelineAutoScroll: () => timelineAutoScroll, getTimelineZoomState: () => ({full: timelineZoom, speech: compactSpeechZoom, visual: compactVisualZoom}), wordNodes, renderFilters, renderLines, renderInspector, renderSettings};
+  return {setSubtitles, sizeLimit, setSubtitleSize, subtitleControls, mountStageVideo, renderPlayer, showTimeline, resetStageViews, setStageLayout, focusTimelineClip, highlightTimeline, setTimelineSelection, renderTimelineSelectionBar, syncTimelineScroll, setTimelineAutoScroll, getTimelineAutoScroll: () => timelineAutoScroll, getTimelineZoomState: () => ({...zoomLevels}), wordNodes, renderFilters, renderLines, renderInspector, renderSettings};
 }

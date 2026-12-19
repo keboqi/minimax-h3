@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {activeSoundCaptions, createUnifiedSubtitleRenderer} from "../h3_ui/soundstage/page/subtitle_renderer.js";
+import {activeSoundCaptions, createUnifiedSubtitleRenderer, fitMinCanvasSize} from "../h3_ui/soundstage/page/subtitle_renderer.js";
 
 import {
   DEFAULT_AVATAR_SIZE,
@@ -489,4 +489,11 @@ test("dialogue stage syncs canvas buffer immediately from live stage dimensions"
     delete globalThis.document;
     delete globalThis.window;
   }
+});
+
+test("fitMinCanvasSize preserves aspect ratio for landscape, portrait, and large dimensions", () => {
+  assert.deepEqual(fitMinCanvasSize(80, 45, 120), { w: 213, h: 120 });
+  assert.deepEqual(fitMinCanvasSize(45, 80, 120), { w: 120, h: 213 });
+  assert.deepEqual(fitMinCanvasSize(320, 180, 120), { w: 320, h: 180 });
+  assert.deepEqual(fitMinCanvasSize(0, 0, 68), { w: 68, h: 68 });
 });

@@ -1,22 +1,38 @@
+import {clearDblClick, createPreviewPlayer, prefersReducedMotion} from "./layout.js";
+
 // Cast view and local controls for Soundstage.
 export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}, openAvatarPicker = null, openAvatarCreator = null, avatarMeta = null, avatarThumb = null, openLine = () => {}, jumpToScriptLine = () => {}, focusTimelineSpeaker = () => {}, focusTimelineSound = () => {}, lineTakes = () => [], clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`, getCastLayout = () => "split", setCastLayout = () => {}, syncFinetuneSection = () => {}}) {
-  let playingUrl = null;
+  const preview = createPreviewPlayer(() => previewAudio);
   let slotTab = "source";
+  const wireLimit = () => (getCastLayout() === "finetune" ? 6 : 5);
   function toggleInlinePreview(event, url) {
     event.stopPropagation();
-    if (!previewAudio || !url) return;
-    if (!previewAudio.paused && playingUrl === url) {
-      previewAudio.pause();
-      playingUrl = null;
-      renderCastLists();
-      return;
-    }
-    playingUrl = url;
-    previewAudio.src = url;
-    previewAudio.onended = () => { playingUrl = null; renderCastLists(); };
-    previewAudio.onpause = () => { if (playingUrl === url) { playingUrl = null; renderCastLists(); } };
-    previewAudio.play().catch(() => { playingUrl = null; renderCastLists(); });
-    renderCastLists();
+    preview.toggle(url, renderCastLists);
+  }
+  function finetuneQuickBtn(kind, slot, title) {
+    return h("button", {
+      type: "button",
+      class: "btn btn-small cast-overview-quick-btn",
+      title,
+      onclick: (ev) => {
+        ev.stopPropagation();
+        pickSlot(kind, slot);
+        setCastLayout("finetune");
+      },
+    }, "Finetune →");
+  }
+  function detachSavedBanner(kind, slot, noun, name) {
+    return h("div", {class: "slot-detach-banner"},
+      h("span", {}, `Linked to saved ${noun} “${name}”. Detach to edit description.`),
+      h("button", {type: "button", class: "btn btn-small",
+        onclick: () => saveSlot(kind, slot, {source: "upload"}, {now: true})}, "Detach"));
+  }
+  function removeSlotBtn(noun, displayName, hasData, onRemove) {
+    return h("button", {type: "button", class: "danger-link",
+      onclick: () => {
+        if (hasData && typeof confirm === "function" && !confirm(`Remove ${noun} slot “${displayName}”?`)) return;
+        onRemove();
+      }}, `Remove this ${noun} slot`);
   }
   function castRunning() { return Boolean(state.castRun?.active) || autoRunning(); }
   /** The run making the cast: a cast job, or Auto while it makes voices and sounds. */
@@ -110,11 +126,10 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     renderCastLists();
     renderSlotEditor(true);
     if (getCastLayout() === "finetune") {
-      const reduced = Boolean(globalThis.window?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
       const target = kind === "voice"
         ? $("cast-grid")?.querySelector?.(`.cast-card[data-speaker-slot="${slot}"]`)
         : $("sound-table")?.querySelector?.(`tr[data-sound-slot="${slot}"]`);
-      target?.scrollIntoView?.({block: "nearest", behavior: reduced ? "auto" : "smooth"});
+      target?.scrollIntoView?.({block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth"});
     }
   }
 
@@ -153,7 +168,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       const source = speaker.source === "saved" ? `Saved voice${speaker.missing ? " (missing)" : ""}`
         : speaker.source === "clip" ? (speaker.transcript ? "Own clip · transcript ready" : "Own clip · needs a transcript")
         : speaker.description ? "Has a description" : "Needs a description";
-      const isPlaying = Boolean(speaker.clip && previewAudio && !previewAudio.paused && playingUrl === speaker.clip);
+      const isPlaying = preview.isPlaying(speaker.clip);
       const statusClass = working ? "" : speaker.needs_transcript ? "needs-transcript" : speaker.ready ? "ready" : "missing";
       const statusText = working ? "Working…" : speaker.needs_transcript ? "Needs transcript" : speaker.ready ? "Voice ready" : "No voice yet";
       const selected = pick?.kind === "voice" && pick.slot === speaker.slot;
@@ -177,9 +192,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         title: `${speaker.name} · double-click to view on Stage`,
         onclick: () => pickSlot("voice", speaker.slot),
         ondblclick: (ev) => {
-          ev.stopPropagation();
-          ev.preventDefault();
-          window.getSelection?.()?.removeAllRanges();
+          clearDblClick(ev);
           pickSlot("voice", speaker.slot);
           focusTimelineSpeaker(speaker.name);
         },
@@ -200,16 +213,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         mixStats?.flagged ? h("span", {class: "cast-mix-badge is-flagged"}, `${mixStats.flagged} flagged`)
           : mixStats?.matches.length ? h("span", {class: "cast-mix-badge"}, `${mixStats.matches.length} in mix`) : null),
       h("span", {class: "note"}, working ? (slotNote("voice", speaker.slot) || "Waiting for the GPU…") : source),
-      h("button", {
-        type: "button",
-        class: "btn btn-small cast-overview-quick-btn",
-        title: `Finetune ${speaker.name}'s voice`,
-        onclick: (ev) => {
-          ev.stopPropagation();
-          pickSlot("voice", speaker.slot);
-          setCastLayout("finetune");
-        },
-      }, "Finetune →"));
+      finetuneQuickBtn("voice", speaker.slot, `Finetune ${speaker.name}'s voice`));
     });
     const canAdd = project.speakers.length < state.boot.slots.voices;
     $("cast-grid").replaceChildren(...cards, canAdd ? h("button", {type: "button", class: "cast-add", onclick: () => resizeSlots("voice", true)},
@@ -245,15 +249,13 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         h("tbody", {}, filteredSounds.map((sound) => {
           const selected = pick?.kind === "sound" && pick.slot === sound.slot;
           const working = slotWorking("sound", sound.slot);
-          const isPlaying = Boolean(sound.clip && previewAudio && !previewAudio.paused && playingUrl === sound.clip);
+          const isPlaying = preview.isPlaying(sound.clip);
           const kind = sound.loop === true ? ["kind-loop", "Loop"] : sound.loop === false ? ["kind-shot", "One-shot"] : ["kind-unused", "Not in script"];
           const occ = soundOccurrences(sound.name);
           const occCount = occ.mixClips.length || occ.scriptLines.length;
           const onRowDblClick = (ev) => {
             if (ev.target?.closest?.(".inline-play")) return;
-            ev.stopPropagation();
-            ev.preventDefault();
-            window.getSelection?.()?.removeAllRanges();
+            clearDblClick(ev);
             pickSlot("sound", sound.slot);
             focusTimelineSound(sound.name);
           };
@@ -279,16 +281,8 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
             cell(h("span", {class: "num muted"}, `${sound.duration} s`)),
             cell(h("span", {class: working ? "" : sound.ready ? "state-ready" : "state-missing"},
               working ? "Working…" : sound.ready ? (sound.source === "saved" ? "Saved sound" : "Ready") : "Missing")),
-            h("td", {class: "sound-action-cell"}, h("button", {
-              type: "button",
-              class: "btn btn-small cast-overview-quick-btn",
-              title: `Finetune ${sound.name || `Sound ${sound.slot + 1}`}`,
-              onclick: (ev) => {
-                ev.stopPropagation();
-                pickSlot("sound", sound.slot);
-                setCastLayout("finetune");
-              },
-            }, "Finetune →")));
+            h("td", {class: "sound-action-cell"},
+              finetuneQuickBtn("sound", sound.slot, `Finetune ${sound.name || `Sound ${sound.slot + 1}`}`)));
         })));
     }
     $("add-sound").disabled = state.boot.slots.sounds != null && sounds.length >= state.boot.slots.sounds;
@@ -421,10 +415,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     ];
     if (chosen === "describe") {
       if (speaker.source === "saved") {
-        primary.push(h("div", {class: "slot-detach-banner"},
-          h("span", {}, `Linked to saved voice “${speaker.saved_name || speaker.name}”. Detach to edit description.`),
-          h("button", {type: "button", class: "btn btn-small",
-            onclick: () => saveSlot("voice", slot, {source: "upload"}, {now: true})}, "Detach")));
+        primary.push(detachSavedBanner("voice", slot, "voice", speaker.saved_name || speaker.name));
       }
       primary.push(
         field("Voice description", h("textarea", {rows: 3, value: speaker.description, disabled: speaker.source === "saved",
@@ -470,16 +461,13 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     }
     primary.push(noteBox("voice", slot));
     if (state.project.speakers.length > 1) {
-      primary.push(h("button", {type: "button", class: "danger-link",
-        onclick: () => {
-          const hasData = Boolean(speaker.clip || speaker.description || speaker.source === "saved");
-          if (hasData && typeof confirm === "function" && !confirm(`Remove speaker slot “${speaker.name}”?`)) return;
-          (deleteSlot ? deleteSlot("voice", slot) : resizeSlots("voice", false));
-        }},
-        "Remove this speaker slot"));
+      primary.push(removeSlotBtn("speaker", speaker.name,
+        Boolean(speaker.clip || speaker.description || speaker.source === "saved"),
+        () => (deleteSlot ? deleteSlot("voice", slot) : resizeSlots("voice", false))));
     }
     const spoken = lines.get(key) ?? [];
     const mixStats = speakerMixStats(speaker.name);
+    const limit = wireLimit();
     const secondary = [
       avatarBox,
       h("div", {class: "slot-lines", style: {"--slot-tone": toneColor(tone)}},
@@ -492,7 +480,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
             title: `Show all ${speaker.name} clips on Stage`,
             onclick: () => focusTimelineSpeaker(speaker.name),
           }, "Show on Stage") : null),
-        spoken.slice(0, getCastLayout() === "finetune" ? 6 : 5).map((entry, idx) => {
+        spoken.slice(0, limit).map((entry, idx) => {
           const mixMatch = mixStats?.matches?.[idx] || null;
           return h("div", {class: "slot-line-wire"},
             h("span", {class: "slot-line-text"}, entry.text),
@@ -506,7 +494,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
                 onclick: () => openLine(mixMatch.index),
               }, mixMatch.take?.status === "flagged" ? "Flagged" : "Speech") : null));
         }),
-        spoken.length > (getCastLayout() === "finetune" ? 6 : 5) ? h("span", {class: "muted small"}, `and ${spoken.length - (getCastLayout() === "finetune" ? 6 : 5)} more lines`) : null),
+        spoken.length > limit ? h("span", {class: "muted small"}, `and ${spoken.length - limit} more lines`) : null),
     ];
     return {primary, secondary};
   }
@@ -531,10 +519,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     ];
     if (chosen === "describe") {
       if (sound.source === "saved") {
-        primary.push(h("div", {class: "slot-detach-banner"},
-          h("span", {}, `Linked to saved sound “${sound.save_name || sound.name}”. Detach to edit description.`),
-          h("button", {type: "button", class: "btn btn-small",
-            onclick: () => saveSlot("sound", slot, {source: "upload"}, {now: true})}, "Detach")));
+        primary.push(detachSavedBanner("sound", slot, "sound", sound.save_name || sound.name));
       }
       primary.push(
         field("What it sounds like", h("textarea", {rows: 3, value: sound.description, disabled: sound.source === "saved",
@@ -564,11 +549,9 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     }
     primary.push(noteBox("sound", slot));
     if (deleteSlot) {
-      primary.push(h("button", {type: "button", class: "danger-link", onclick: () => {
-        const hasData = Boolean(sound.clip || sound.description || sound.source === "saved");
-        if (hasData && typeof confirm === "function" && !confirm(`Remove sound slot “${sound.name || `Sound ${sound.slot + 1}`}”?`)) return;
-        deleteSlot("sound", slot);
-      }}, "Remove this sound slot"));
+      primary.push(removeSlotBtn("sound", sound.name || `Sound ${sound.slot + 1}`,
+        Boolean(sound.clip || sound.description || sound.source === "saved"),
+        () => deleteSlot("sound", slot)));
     }
     const occ = soundOccurrences(sound.name);
     const secondary = [
@@ -581,7 +564,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
                 title: `Spotlight ${sound.name} on Stage`,
                 onclick: () => focusTimelineSound(sound.name),
               }, "Show on Stage") : null),
-            occ.scriptLines.slice(0, getCastLayout() === "finetune" ? 6 : 5).map((entry, idx) => {
+            occ.scriptLines.slice(0, wireLimit()).map((entry, idx) => {
               const clip = occ.mixClips[idx] || null;
               return h("div", {class: "slot-line-wire"},
                 h("span", {class: "slot-line-text"}, entry.text.replace(/<[^>]+>/g, "").trim() || sound.name),
