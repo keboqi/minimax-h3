@@ -11,85 +11,103 @@
 <p id="loading" class="loading muted">Opening the library…</p>
 <div id="app" class="app" hidden>
 
-  <!-- Unified Studio Command Bar -->
-  <header class="topbar panel" aria-label="Library command bar">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"></rect><circle cx="8.5" cy="9.5" r="1.5"></circle><path d="M21 15l-5-5L5 20"></path></svg>
-      </span>
-      <div class="brand-copy">
-        <strong>Media Library</strong>
-        <span class="muted" id="total-summary">Indexed studio outputs</span>
+  <!-- Tier 1: Slim Studio Command Header -->
+  <header class="topbar" aria-label="Library command bar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"></rect><circle cx="8.5" cy="9.5" r="1.5"></circle><path d="M21 15l-5-5L5 20"></path></svg>
+        </span>
+        <div class="brand-copy">
+          <strong>Media Library</strong>
+          <span class="muted mono" id="total-summary">Indexed studio outputs</span>
+        </div>
+      </div>
+
+      <div class="seg source-seg" role="group" aria-label="Media source" id="source-switch">
+        <button type="button" id="source-local" data-source="local" aria-pressed="true">Local</button>
+        <button type="button" id="source-remote" data-source="remote" aria-pressed="false">
+          <span class="source-dot" id="remote-dot" hidden aria-hidden="true"></span>
+          <span id="source-remote-label">Remote</span>
+        </button>
       </div>
     </div>
 
-    <div class="seg" role="group" aria-label="Media source" id="source-switch">
-      <button type="button" id="source-local" data-source="local" aria-pressed="true">Local</button>
-      <button type="button" id="source-remote" data-source="remote" aria-pressed="false">
-        <span class="source-dot" id="remote-dot" hidden aria-hidden="true"></span>
-        <span id="source-remote-label">Remote</span>
-      </button>
+    <div class="topbar-center">
+      <div class="seg mode-switch" role="group" aria-label="Workspace view" id="workspace-modes">
+        <button type="button" id="mode-browse" aria-pressed="true">Browse</button>
+        <button type="button" id="mode-compare" aria-pressed="false">
+          <span>Compare</span>
+          <span class="count" id="compare-mode-count">0/2</span>
+        </button>
+        <button type="button" id="mode-batch" aria-pressed="false" hidden>
+          <span>Batch</span>
+          <span class="count" id="batch-mode-count" hidden>0</span>
+        </button>
+      </div>
     </div>
 
-    <div class="seg" role="group" aria-label="Media type" id="kinds"></div>
-
-    <form class="search" role="search" id="search-form">
-      <label class="search-box">
-        <span class="sr-only">Search media</span>
-        <input type="search" id="query" placeholder="Filter filenames, prompts, tags, or models…" autocomplete="off">
-      </label>
-      <button type="button" class="search-clear" id="query-clear" aria-label="Clear search" title="Clear search" hidden>×</button>
-      <button type="submit" class="search-submit" aria-label="Search" title="Search">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+    <div class="topbar-right">
+      <button type="button" class="btn compact quiet ink-btn" id="upkeep-open" title="Scan &amp; upkeep">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3m0 12v3M4.9 4.9l2.1 2.1m10 10l2.1 2.1M3 12h3m12 0h3M4.9 19.1l2.1-2.1m10-10l2.1-2.1"></path></svg>
+        <span>Upkeep</span>
       </button>
-    </form>
-
-    <button type="button" class="btn star-filter" id="favorite-only" aria-pressed="false">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"></path></svg>
-      <span>Starred</span>
-    </button>
-
-    <label class="inline small muted filter-select">Engine <select class="field" id="engine"></select></label>
-    <label class="inline small muted filter-select">Sort <select class="field" id="sort"></select></label>
-
-    <span class="grow"></span>
-
-    <div class="seg mode-switch" role="group" aria-label="Workspace view" id="workspace-modes">
-      <button type="button" id="mode-browse" aria-pressed="true">Browse</button>
-      <button type="button" id="mode-compare" aria-pressed="false">
-        <span>Compare</span>
-        <span class="count" id="compare-mode-count">0/2</span>
+      <button type="button" class="btn quiet icon" id="refresh" aria-label="Refresh library" title="Refresh library">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>
       </button>
-      <button type="button" id="mode-batch" aria-pressed="false" hidden>
-        <span>Batch</span>
-        <span class="count" id="batch-mode-count" hidden>0</span>
+      <button type="button" class="btn compact" id="remote-open" aria-haspopup="dialog" title="Connect to a remote server or Tailscale Workshop">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"></rect><rect x="3" y="13" width="18" height="7" rx="2"></rect><path d="M7 7.5h2M7 16.5h2"></path></svg>
+        <span id="remote-open-label">Remote…</span>
+      </button>
+      <button type="button" class="btn compact primary" id="add-open" aria-haspopup="dialog">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+        <span>Add media</span>
       </button>
     </div>
-
-    <button type="button" class="btn quiet icon" id="refresh" aria-label="Refresh library" title="Refresh library">
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>
-    </button>
-    <button type="button" class="btn" id="remote-open" aria-haspopup="dialog" title="Connect to a remote server or Tailscale Workshop">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"></rect><rect x="3" y="13" width="18" height="7" rx="2"></rect><path d="M7 7.5h2M7 16.5h2"></path></svg>
-      <span id="remote-open-label">Remote…</span>
-    </button>
-    <button type="button" class="btn primary" id="add-open" aria-haspopup="dialog">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
-      <span>Add media</span>
-    </button>
   </header>
 
   <!-- Remote View-Only Banner -->
-  <div class="remote-banner panel" id="remote-banner" hidden>
-    <span class="run-dot" aria-hidden="true"></span>
+  <div class="remote-banner" id="remote-banner" hidden>
+    <span class="run-dot remote-dot" aria-hidden="true"></span>
     <div class="grow min-zero">
       <strong class="small" id="remote-banner-title">Viewing remote media · View only</strong>
-      <span class="small muted" id="remote-banner-sub"></span>
+      <span class="small" id="remote-banner-sub"></span>
     </div>
     <div class="row tight">
       <button type="button" class="btn compact" id="remote-banner-local">Back to Local</button>
       <button type="button" class="btn compact" id="remote-banner-change">Change server</button>
       <button type="button" class="btn compact quiet" id="remote-banner-disconnect">Disconnect</button>
+    </div>
+  </div>
+
+  <!-- Tier 2: Dedicated Filter & Facet Bar -->
+  <div class="filterbar" id="filterbar" role="region" aria-label="Library filters">
+    <div class="filterbar-left">
+      <div class="seg kind-seg" role="group" aria-label="Media type" id="kinds"></div>
+    </div>
+
+    <div class="filterbar-right">
+      <form class="search" role="search" id="search-form">
+        <label class="search-box">
+          <span class="sr-only">Search media</span>
+          <input type="search" id="query" placeholder="Filter filenames, prompts, tags, or models…" autocomplete="off">
+        </label>
+        <button type="button" class="search-clear" id="query-clear" aria-label="Clear search" title="Clear search" hidden>×</button>
+        <button type="submit" class="search-submit" aria-label="Search" title="Search">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+        </button>
+      </form>
+
+      <button type="button" class="btn compact star-filter" id="favorite-only" aria-pressed="false">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"></path></svg>
+        <span>Starred</span>
+      </button>
+
+      <label class="inline small muted filter-select">Engine <select class="field" id="engine"></select></label>
+      <label class="inline small muted filter-select">Sort <select class="field" id="sort"></select></label>
+
+      <button type="button" class="btn compact quiet density-btn" id="density-toggle" aria-pressed="false" title="Toggle grid density">Compact</button>
+      <button type="button" class="pill action-pill" id="reset-filters" hidden>Reset filters ×</button>
     </div>
   </div>
 
@@ -156,10 +174,17 @@
       <div class="diff-table" id="compare-diff-table">
         <div class="diff-head">
           <span>Field</span>
-          <span>Slot A</span>
-          <span>Slot B</span>
+          <span class="diff-col-a">Slot A</span>
+          <span class="diff-col-b">Slot B</span>
         </div>
         <div id="compare-diff-rows"></div>
+      </div>
+      <div class="diff-summary" id="compare-diff-summary" hidden>
+        <div class="row between">
+          <strong class="small">Parameters changed</strong>
+          <span class="mono small ink" id="compare-diff-count"></span>
+        </div>
+        <p class="small muted">Highlighted rows differ between the selected takes. Switch on Changed only to isolate variations.</p>
       </div>
       <div class="diff-actions" id="compare-decisions" hidden>
         <span class="small muted">Star the preferred take to find it quickly across projects.</span>
@@ -171,41 +196,38 @@
     </aside>
   </section>
 
+  <!-- Integrated Tier-2 Batch Action Strip -->
+  <div class="batch-bar" id="batch-toolbar" hidden>
+    <div class="row tight grow min-zero">
+      <strong class="batch-pill" id="batch-headline">Batch Actions</strong>
+      <span class="small batch-meta" id="batch-count" role="status">Click thumbnails in the order they should be processed.</span>
+      <button type="button" class="btn compact" id="batch-select-all">Select visible</button>
+      <button type="button" class="btn compact quiet" id="batch-clear" hidden>Clear</button>
+    </div>
+    <div class="row tight">
+      <button type="button" class="btn compact" id="batch-download" hidden>Download ZIP</button>
+      <button type="button" class="btn compact" id="batch-download-each" hidden>Download one by one</button>
+      <button type="button" class="btn compact primary" id="batch-transfer" hidden>Push to remote</button>
+      <button type="button" class="btn compact" id="batch-settings" hidden>Configure recipe →</button>
+      <button type="button" class="btn compact" id="batch-exit">Exit batch</button>
+    </div>
+  </div>
+
   <!-- ===================================================================== -->
-  <!-- MAIN SPLIT WORKAREA: CATALOG + WIDER STAGE INSPECTOR                  -->
+  <!-- MAIN SPLIT WORKAREA: CATALOG + DOCKED DARKROOM INSPECTOR              -->
   <!-- ===================================================================== -->
   <div class="workarea" id="browse-workarea">
     <div class="browse" id="browse-pane">
-      <div class="subbar panel">
-        <div class="row tight grow">
+      <div class="subbar">
+        <div class="row tight grow min-zero">
           <span id="status" class="small" role="status"></span>
-          <button type="button" class="pill action-pill" id="reset-filters" hidden>Reset filters ×</button>
         </div>
         <div class="row tight">
           <button type="button" class="btn compact" id="batch-toggle" aria-pressed="false" hidden>Select for batch</button>
-          <button type="button" class="btn compact quiet ink-btn" id="upkeep-open">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>
-            <span>Scan &amp; upkeep</span>
-          </button>
         </div>
       </div>
 
-      <section class="panel library" id="library-panel" aria-label="Library">
-        <div class="batch-bar" id="batch-toolbar" hidden>
-          <div class="grow">
-            <strong class="small" id="batch-headline">Batch GPU Queue</strong>
-            <span class="small muted" id="batch-count" role="status">Click thumbnails in the order they should be processed.</span>
-          </div>
-          <div class="row tight">
-            <button type="button" class="btn compact" id="batch-select-all">Select visible</button>
-            <button type="button" class="btn compact quiet" id="batch-clear" hidden>Clear</button>
-            <button type="button" class="btn compact" id="batch-download" hidden>Download ZIP</button>
-            <button type="button" class="btn compact" id="batch-download-each" hidden>Download one by one</button>
-            <button type="button" class="btn compact primary" id="batch-transfer" hidden>Push to remote</button>
-            <button type="button" class="btn compact" id="batch-settings" hidden>Configure recipe →</button>
-          </div>
-        </div>
-
+      <section class="library" id="library-panel" aria-label="Library">
         <div class="empty" id="empty" hidden>
           <strong>Nothing matches this view</strong>
           <span>Clear your active filters, import files from your computer, or scan historical studio folders.</span>
@@ -215,17 +237,25 @@
           </div>
         </div>
 
-        <div class="grid" id="grid"></div>
+        <div class="grid" id="grid" data-density="comfort"></div>
         <div class="center"><button type="button" class="btn" id="more" disabled>Show more</button></div>
       </section>
 
-      <!-- Sticky Compare Mini-Dock (replaces buried bottom tray while browsing) -->
+      <!-- Sticky Compare Mini-Dock -->
       <div class="compare-dock panel" id="compare-dock" role="region" aria-label="Active A/B comparison pair" hidden>
         <div class="dock-pair">
           <span class="dock-kicker">Compare Pair</span>
-          <span class="dock-slot"><strong class="dock-badge">A</strong> <span class="mono" id="dock-a-name">Empty</span></span>
+          <span class="dock-slot" data-slot="a">
+            <span class="dock-thumb" id="dock-a-thumb" hidden></span>
+            <strong class="dock-badge" data-slot="a">A</strong>
+            <span class="mono" id="dock-a-name">Empty</span>
+          </span>
           <span class="muted small">vs</span>
-          <span class="dock-slot"><strong class="dock-badge">B</strong> <span class="mono" id="dock-b-name">Empty</span></span>
+          <span class="dock-slot" data-slot="b">
+            <span class="dock-thumb" id="dock-b-thumb" hidden></span>
+            <strong class="dock-badge" data-slot="b">B</strong>
+            <span class="mono" id="dock-b-name">Empty</span>
+          </span>
           <span class="small muted dock-status" id="compare-dock-status"></span>
         </div>
         <div class="row tight">

@@ -9,12 +9,46 @@
   const {toast, guard} = createToast({duration: 3500, errorDuration: 6000});
 
   const STAR_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"></path></svg>';
+  const AUDIO_WAVE_SVG = '<svg viewBox="0 0 220 56" fill="none" role="img" aria-label="Audio waveform preview">'
+    + '<rect x="6" y="24" width="4" height="8" rx="2" fill="currentColor" opacity="0.5"></rect>'
+    + '<rect x="14" y="17" width="4" height="22" rx="2" fill="currentColor" opacity="0.7"></rect>'
+    + '<rect x="22" y="10" width="4" height="36" rx="2" fill="currentColor"></rect>'
+    + '<rect x="30" y="19" width="4" height="18" rx="2" fill="currentColor" opacity="0.82"></rect>'
+    + '<rect x="38" y="5" width="4" height="46" rx="2" fill="currentColor"></rect>'
+    + '<rect x="46" y="13" width="4" height="30" rx="2" fill="currentColor" opacity="0.9"></rect>'
+    + '<rect x="54" y="21" width="4" height="14" rx="2" fill="currentColor" opacity="0.7"></rect>'
+    + '<rect x="62" y="9" width="4" height="38" rx="2" fill="currentColor"></rect>'
+    + '<rect x="70" y="15" width="4" height="26" rx="2" fill="currentColor" opacity="0.9"></rect>'
+    + '<rect x="78" y="22" width="4" height="12" rx="2" fill="currentColor" opacity="0.65"></rect>'
+    + '<rect x="86" y="11" width="4" height="34" rx="2" fill="currentColor"></rect>'
+    + '<rect x="94" y="4" width="4" height="48" rx="2" fill="currentColor"></rect>'
+    + '<rect x="102" y="14" width="4" height="28" rx="2" fill="currentColor" opacity="0.85"></rect>'
+    + '<rect x="110" y="20" width="4" height="16" rx="2" fill="currentColor" opacity="0.75"></rect>'
+    + '<rect x="118" y="8" width="4" height="40" rx="2" fill="currentColor"></rect>'
+    + '<rect x="126" y="16" width="4" height="24" rx="2" fill="currentColor" opacity="0.8"></rect>'
+    + '<rect x="134" y="23" width="4" height="10" rx="2" fill="currentColor" opacity="0.45"></rect>'
+    + '<rect x="142" y="13" width="4" height="30" rx="2" fill="currentColor" opacity="0.6"></rect>'
+    + '<rect x="150" y="7" width="4" height="42" rx="2" fill="currentColor" opacity="0.7"></rect>'
+    + '<rect x="158" y="17" width="4" height="22" rx="2" fill="currentColor" opacity="0.55"></rect>'
+    + '<rect x="166" y="21" width="4" height="14" rx="2" fill="currentColor" opacity="0.45"></rect>'
+    + '<rect x="174" y="11" width="4" height="34" rx="2" fill="currentColor" opacity="0.65"></rect>'
+    + '<rect x="182" y="18" width="4" height="20" rx="2" fill="currentColor" opacity="0.55"></rect>'
+    + '<rect x="190" y="23" width="4" height="10" rx="2" fill="currentColor" opacity="0.4"></rect>'
+    + '<rect x="198" y="15" width="4" height="26" rx="2" fill="currentColor" opacity="0.55"></rect>'
+    + '<rect x="206" y="25" width="4" height="6" rx="2" fill="currentColor" opacity="0.4"></rect>'
+    + '</svg>';
   const NOUN = {All: "media item", Video: "video", Image: "image", Audio: "audio"};
+
+  const readSavedDensity = () => {
+    try { return localStorage.getItem("h3_media_density") === "compact" ? "compact" : "comfort"; }
+    catch { return "comfort"; }
+  };
 
   const app = {
     boot: null, source: "local", remote: null, remoteDialogMode: "url", remoteSwitchOnConnect: false,
     tsPeers: [], tsSelectedPeerId: null,
     mode: "All", query: "", favorite: false, engine: "", sort: "newest", limit: 48,
+    density: readSavedDensity(),
     counts: {Video: 0, Image: 0, Audio: 0}, view: "browse", compareZoom: "fit", diffOnly: false,
     items: [], selected: null, item: null, tab: "details", stage: "audio", batch: null,
     pair: {kind: null, a: null, b: null}, pairMessage: null,
@@ -100,6 +134,13 @@
     $("compare-dock").hidden = isCompare || isBatch || !hasPair;
     $("mobile-bar").hidden = isCompare || isBatch || !app.item || hasPair;
     if (app.item) $("mobile-selected-name").textContent = app.item.name;
+    const densityBtn = $("density-toggle");
+    if (densityBtn) {
+      const compact = app.density === "compact";
+      densityBtn.setAttribute("aria-pressed", String(compact));
+      densityBtn.textContent = compact ? "Compact" : "Comfort";
+      $("grid").dataset.density = app.density;
+    }
   };
 
   const setWorkspaceView = (nextView) => {
@@ -163,11 +204,20 @@
     const isSelected = inBatch ? batchOrder >= 0 : item.path === app.selected;
     const {engine, meta} = parseCardMeta(item);
 
+    const makeAudioWave = () => h("div", {class: "audio-wave-stage"},
+      h("span", {innerHTML: AUDIO_WAVE_SVG}),
+      h("span", {class: "audio-wave-meta", text: meta || "Audio"}));
     const itemMode = item.mode || app.mode;
-    const thumb = h("div", {class: "thumb"}, item.thumb ? h("img", {loading: "lazy", decoding: "async", alt: "", src: item.thumb}) : null);
-    if (mark) thumb.append(h("span", {class: "mark", text: mark}));
-    if (app.mode === "All" && itemMode && itemMode !== "All") {
-      thumb.append(h("span", {class: "kind-badge", text: itemMode}));
+    const thumbContent = item.thumb
+      ? h("img", {
+          loading: "lazy", decoding: "async", alt: "", src: item.thumb,
+          onerror: itemMode === "Audio" ? (e) => e.currentTarget.replaceWith(makeAudioWave()) : undefined,
+        })
+      : (itemMode === "Audio" ? makeAudioWave() : null);
+    const thumb = h("div", {class: "thumb"}, thumbContent);
+    if (mark) thumb.append(h("span", {class: "mark", "data-slot": isA ? "a" : "b", text: mark}));
+    if (!inBatch && app.mode === "All" && itemMode && itemMode !== "All") {
+      thumb.append(h("span", {class: "kind-badge", "data-kind": itemMode, text: itemMode}));
     }
     if (item.layered) thumb.append(h("span", {class: "feature-pill", text: "Layered"}));
     if (inBatch) {
@@ -216,12 +266,12 @@
       h("span", {class: "engine-chip", text: engine, title: engine}),
       canCompare && h("div", {class: "card-ab"},
         h("button", {
-          type: "button", class: "ab-btn", "aria-pressed": String(isA),
+          type: "button", class: "ab-btn", "data-slot": "a", "aria-pressed": String(isA),
           "aria-label": `Assign ${item.name} to compare slot A`, title: "Set as Compare Slot A", text: "A",
           onclick: (event) => { event.stopPropagation(); assignEntry("a", item); },
         }),
         h("button", {
-          type: "button", class: "ab-btn", "aria-pressed": String(isB),
+          type: "button", class: "ab-btn", "data-slot": "b", "aria-pressed": String(isB),
           "aria-label": `Assign ${item.name} to compare slot B`, title: "Set as Compare Slot B", text: "B",
           onclick: (event) => { event.stopPropagation(); assignEntry("b", item); },
         })));
@@ -489,6 +539,7 @@
     }
     $("lineage").replaceChildren(...steps.map((step) => h("li",
       {"aria-current": step.current ? "true" : null},
+      h("span", {class: "lineage-dot", "aria-hidden": "true"}),
       h("div", {class: "lineage-step-body"},
         h("strong", {text: step.name}),
         h("span", {text: step.note})),
@@ -677,8 +728,31 @@
     $("batch-settings").hidden = !(count >= 2 && enhMode);
     $("batch-selection").hidden = !batch;
     $("batch-picks").hidden = !count;
-    $("batch-picks").replaceChildren(...Array.from(batch?.values() ?? [], ({name, mode}) =>
-      h("li", {class: "mono", text: app.mode === "All" && mode ? `[${mode}] ${name}` : name})));
+    $("batch-picks").replaceChildren(...Array.from(batch?.values() ?? [], (entry, idx) =>
+      h("li", {class: "batch-pick-row"},
+        h("span", {class: "batch-pick-idx", text: `#${idx + 1}`}),
+        entry.thumb ? h("img", {
+          class: "batch-pick-thumb", src: entry.thumb, alt: "",
+          onerror: (e) => e.currentTarget.remove(),
+        }) : null,
+        h("span", {
+          class: "batch-pick-name mono",
+          title: entry.name,
+          text: app.mode === "All" && entry.mode ? `[${entry.mode}] ${entry.name}` : entry.name,
+        }),
+        h("button", {
+          type: "button",
+          class: "batch-pick-remove",
+          "aria-label": `Remove ${entry.name} from batch queue`,
+          text: "×",
+          onclick: () => {
+            if (!app.batch) return;
+            app.batch.delete(entry.path);
+            renderGrid();
+            renderSelection();
+            syncWorkspaceChrome();
+          },
+        }))));
 
     // Inspector Batch Transfer box
     $("batch-panel-title").textContent = remote ? "Batch Import from Remote" : "Batch Selection";
@@ -1560,6 +1634,12 @@
       await loadItems({reset: true});
     }));
     $("refresh").addEventListener("click", guard(() => loadItems({reset: true})));
+    $("density-toggle")?.addEventListener("click", () => {
+      app.density = app.density === "compact" ? "comfort" : "compact";
+      try { localStorage.setItem("h3_media_density", app.density); } catch { /* Storage unavailable. */ }
+      syncWorkspaceChrome();
+      queueFit();
+    });
     $("more").addEventListener("click", guard(async () => { await loadItems({more: true}); }));
 
     // Workspace View Switcher
@@ -1657,6 +1737,7 @@
     // Batch & Enhance
     $("method").addEventListener("change", renderMethod);
     $("batch-toggle").addEventListener("click", () => setWorkspaceView(app.batch ? "browse" : "batch"));
+    $("batch-exit")?.addEventListener("click", () => setWorkspaceView("browse"));
     $("batch-select-all").addEventListener("click", () => {
       if (!app.batch) app.batch = new Map();
       for (const entry of app.items) {

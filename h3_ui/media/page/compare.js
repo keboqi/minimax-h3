@@ -23,7 +23,10 @@
     const renderCompareDiff = () => {
       const {a, b} = app.pair;
       $("compare-diff-only").setAttribute("aria-pressed", String(app.diffOnly));
+      const summaryBox = $("compare-diff-summary");
+      const summaryCount = $("compare-diff-count");
       if (!a || !b) {
+        if (summaryBox) summaryBox.hidden = true;
         $("compare-diff-rows").replaceChildren(h("div", {
           class: "diff-empty",
           text: "Assign both Slot A and Slot B to compare their generation parameters.",
@@ -34,11 +37,17 @@
       const mapOf = (entry) => new Map((entry?.parameters || []).map((p) => [p.label, p.value]));
       const mapA = mapOf(a), mapB = mapOf(b);
       const labels = [...new Set(["Filename", ...mapA.keys(), ...mapB.keys()])];
-      const rows = labels.map((label) => {
+      const allRows = labels.map((label) => {
         const valA = label === "Filename" ? a.name : (mapA.get(label) ?? "—");
         const valB = label === "Filename" ? b.name : (mapB.get(label) ?? "—");
         return {label, valA, valB, changed: valA !== valB};
-      }).filter((row) => !app.diffOnly || row.changed);
+      });
+      const changedCount = allRows.filter((row) => row.changed).length;
+      if (summaryBox && summaryCount) {
+        summaryBox.hidden = false;
+        summaryCount.textContent = `${changedCount} of ${allRows.length} fields`;
+      }
+      const rows = allRows.filter((row) => !app.diffOnly || row.changed);
 
       if (!rows.length) {
         $("compare-diff-rows").replaceChildren(h("div", {
@@ -69,15 +78,16 @@
         const isA = app.pair.a?.path === entry.path;
         const isB = app.pair.b?.path === entry.path;
         return h("div", {class: "filmstrip-item", "data-active": String(isA || isB)},
+          entry.thumb ? h("img", {class: "filmstrip-thumb", src: entry.thumb, alt: ""}) : null,
           h("span", {class: "mono grow", text: entry.name, title: entry.name}),
           h("div", {class: "card-ab"},
             h("button", {
-              type: "button", class: "ab-btn", "aria-pressed": String(isA),
+              type: "button", class: "ab-btn", "data-slot": "a", "aria-pressed": String(isA),
               "aria-label": `Set ${entry.name} as slot A`, text: "A",
               onclick: () => assignEntry("a", entry, {autoCompare: true}),
             }),
             h("button", {
-              type: "button", class: "ab-btn", "aria-pressed": String(isB),
+              type: "button", class: "ab-btn", "data-slot": "b", "aria-pressed": String(isB),
               "aria-label": `Set ${entry.name} as slot B`, text: "B",
               onclick: () => assignEntry("b", entry, {autoCompare: true}),
             })));
@@ -89,13 +99,24 @@
       const statusText = app.pairMessage || pairStatus();
       $("dock-a-name").textContent = a ? a.name : "Empty";
       $("dock-b-name").textContent = b ? b.name : "Empty";
+      for (const [id, entry] of [["dock-a-thumb", a], ["dock-b-thumb", b]]) {
+        const holder = $(id);
+        if (!holder) continue;
+        if (entry?.thumb) {
+          holder.hidden = false;
+          holder.replaceChildren(h("img", {src: entry.thumb, alt: ""}));
+        } else {
+          holder.hidden = true;
+          holder.replaceChildren();
+        }
+      }
       $("compare-dock-status").textContent = statusText;
       $("compare-status").textContent = statusText;
       $("compare-run").disabled = !(a && b);
       $("tray-compare-run").disabled = !(a && b);
       $("compare-swap").disabled = !(a && b);
 
-      $("slots").replaceChildren(...[["a", a], ["b", b]].map(([slot, entry]) => h("div", {class: "slot"},
+      $("slots").replaceChildren(...[["a", a], ["b", b]].map(([slot, entry]) => h("div", {class: "slot", "data-slot": slot},
         h("div", {class: "slot-thumb"}, entry && h("img", {src: entry.thumb, alt: ""})),
         h("div", {class: "head"},
           h("span", {class: "badge", text: slot.toUpperCase()}),
@@ -184,8 +205,8 @@
       const range = h("input", {type: "range", min: "0", max: "100", value: "50", "aria-label": `Comparison ${kind} A / B`});
       const slider = h("div", {class: "slider"}, b, h("div", {class: "over"}, a),
         h("span", {class: "handle", "aria-hidden": "true"}),
-        h("span", {class: "tag", style: "left: 10px", text: "A"}),
-        h("span", {class: "tag", style: "right: 10px", text: "B"}), range);
+        h("span", {class: "tag", "data-slot": "a", style: "left: 10px", text: "A"}),
+        h("span", {class: "tag", "data-slot": "b", style: "right: 10px", text: "B"}), range);
       if (app.compareZoom === "200") slider.dataset.zoom = "200";
       range.addEventListener("input", () => slider.style.setProperty("--split", `${range.value}%`));
       return slider;
